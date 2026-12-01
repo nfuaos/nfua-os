@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: NFUA OS Discord Community
+    url: https://nfuaos.org/discord
+    about: Ask questions, share your desktop or benchmark scores, and get fast community help.
+  - name: NFUA-IDX v3.0 Leaderboard
+    url: https://nfuaos.org/leaderboard
+    about: Browse community rig scores, tier thresholds, and 1v1 hardware comparisons.
+  - name: Official Website & ISO Downloads
+    url: https://nfuaos.org
+    about: Download signed Standard and NVIDIA Edition ISOs.
