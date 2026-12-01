@@ -813,6 +813,59 @@ def test_safety_022():
                         "print(paths.config_dir('x'))" % ROOT], capture_output=True, text=True, timeout=60, env=clean)
     t.eq(r.stdout.strip(), os.path.join(REAL_HOME, ".config", "nfua", "x"), "outside a test (no marker): the real home as always", r.stderr[-200:])
 
+    # Shared test-switch packaging guard (Fable X-4)
+    t.eq(paths.is_packaged_entry(""), False, "is_packaged_entry('') is False")
+    t.eq(paths.is_packaged_entry(__file__), False, "is_packaged_entry(test file) is False")
+    t.eq(paths.is_packaged_entry("/usr/bin/nfua-taskbar"), True, "is_packaged_entry('/usr/bin/...') is True")
+    t.eq(paths.is_packaged_entry("/usr/lib/nfua/nfua-desktop/desktop.py"), True, "is_packaged_entry('/usr/lib/...') is True")
+    t.eq(paths.is_packaged_entry("/usr/libexec/nfua/helper"), True, "is_packaged_entry('/usr/libexec/...') is True")
+    sym_pkg = os.path.join(TMP, "pkg-link")
+    os.symlink("/usr/bin/python3", sym_pkg)
+    t.eq(paths.is_packaged_entry(sym_pkg), True, "is_packaged_entry resolves symlinks into /usr/")
+    os.unlink(sym_pkg)
+
+    t.eq(paths.allow_test_switches(environ=dict(mark), entry=__file__), True,
+         "allow_test_switches True in harness for non-packaged entry")
+    t.eq(paths.allow_test_switches(environ=dict(mark), entry="/usr/bin/nfua-taskbar"), False,
+         "allow_test_switches False for packaged /usr/bin entry even in harness")
+    t.eq(paths.allow_test_switches(environ=dict(mark), entry="/usr/lib/nfua/nfua-desktop/desktop.py"), False,
+         "allow_test_switches False for packaged /usr/lib entry even in harness")
+    t.eq(paths.test_env("NFUA_SAMPLE_SW", "fallback", environ=dict(mark, NFUA_SAMPLE_SW="val"), entry=__file__),
+         "val", "test_env returns test value in harness for non-packaged entry")
+    t.eq(paths.test_env("NFUA_SAMPLE_SW", "fallback", environ=dict(mark, NFUA_SAMPLE_SW="val"), entry="/usr/bin/nfua-taskbar"),
+         "fallback", "test_env returns default for packaged /usr/bin entry even with markers set")
+
+    # Simulate sys.argv[0] = /usr/bin/... and non-test subprocess
+    orig_argv0 = sys.argv[0]
+    try:
+        sys.argv[0] = "/usr/bin/nfua-packaged"
+        t.eq(paths.is_packaged_entry(), True, "is_packaged_entry() inspects sys.argv[0]")
+        t.eq(paths.allow_test_switches(environ=dict(mark)), False, "allow_test_switches() blocks when sys.argv[0] under /usr/")
+        t.eq(paths.test_env("NFUA_SAMPLE_SW", "def", environ=dict(mark, NFUA_SAMPLE_SW="1")), "def",
+             "test_env() returns default when sys.argv[0] under /usr/")
+    finally:
+        sys.argv[0] = orig_argv0
+
+    clean_sw = dict(clean, NFUA_SAMPLE_SW="should_ignore")
+    r_sw = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; sys.path.insert(0, %r); from nfua_common import paths; "
+         "print(paths.in_test(), paths.allow_test_switches(), paths.test_env('NFUA_SAMPLE_SW', 'def'))" % ROOT],
+        capture_output=True, text=True, timeout=60, env=clean_sw,
+    )
+    t.eq(r_sw.stdout.strip(), "False False def", "outside test harness: allow_test_switches=False and test_env=default", r_sw.stderr[-200:])
+
+    # Clean subprocess WITH NFUA_HARNESS but sys.argv[0] set to /usr/lib/...
+    r_pkg = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; sys.path.insert(0, %r); sys.argv[0] = '/usr/lib/nfua/app.py'; "
+         "from nfua_common import paths; "
+         "print(paths.in_test(), paths.is_packaged_entry(), paths.allow_test_switches(), paths.test_env('NFUA_SAMPLE_SW', 'def'))" % ROOT],
+        capture_output=True, text=True, timeout=60, env=dict(clean_sw, NFUA_HARNESS="noscreen"),
+    )
+    t.eq(r_pkg.stdout.strip(), "True True False def",
+         "in_test() stays True, packaged entry forces allow_test_switches=False and test_env=default", r_pkg.stderr[-200:])
+
     from nfua_common import homescan
     lines = ["home = pwd.getpwuid(os.getuid()).pw_dir",
              "home = os.environ.get('HOME') or pwd.getpwuid(os.getuid()).pw_dir",

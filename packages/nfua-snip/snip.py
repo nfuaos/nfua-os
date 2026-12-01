@@ -1054,19 +1054,24 @@ def full_shot(at, name, out):
             dy = max(m[2] - py, 0, py - (m[2] + m[4] - 1))
             return dx * dx + dy * dy
         mon = min(mons, key=dist)
-    screen = QGuiApplication.primaryScreen()
-    if screen is None:
-        return False, "no screen"
-    geo = screen.virtualGeometry()
-    shot = screen.grabWindow(0, geo.x(), geo.y(), geo.width(), geo.height())
-    if shot.isNull():
-        return False, "screen grab failed"
-    img = shot.toImage()
+    if mixed_screens():
+        img = xp.grab_root()
+        if img is None:
+            return False, "screen grab failed"
+    else:
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return False, "no screen"
+        geo = screen.virtualGeometry()
+        shot = screen.grabWindow(0, geo.x(), geo.y(), geo.width(), geo.height())
+        if shot.isNull():
+            return False, "screen grab failed"
+        img = shot.toImage()
+        shot = None
     kx, ky = img.width() / root[0], img.height() / root[1]     # 1.0 unless Qt scales oddly
     rect = QRect(round(mon[1] * kx), round(mon[2] * ky), round(mon[3] * kx), round(mon[4] * ky))
     img = img.copy(rect.intersected(img.rect()))
     img.setDevicePixelRatio(1.0)
-    shot = None
     buf = QBuffer()
     buf.open(QIODevice.OpenModeFlag.WriteOnly)
     img.save(buf, "PNG", setting("png_quality"))
@@ -1493,7 +1498,7 @@ class Snipper:
         self.host.delivered(self, None)
         Toast(f"Copied {color_text}", 1600)
 
-    def deliver(self, img, open_in_paint=False, show_bar=None, rect=None, dpr=1.0):
+    def deliver(self, img, open_in_paint=False, show_bar=None, rect=None, dpr=1.0, saved_path=None):
         """Save img, put it on the clipboard and stay alive as its owner.
         open_in_paint: then open the saved file in Paint (nfua-paint / `paint` on PATH, else the Paint folder found by the library)."""
         self.overlay = self.editor = None
@@ -1504,15 +1509,20 @@ class Snipper:
         cb = QGuiApplication.clipboard()
         cb.setMimeData(self.mime)
         QGuiApplication.sync()          # snip window is off screen first
-        png = self.mime.png()
-        path = None
-        try:
-            path = write_new_file(png)
-            log(f"saved {img.width()}x{img.height()} -> {path}")
-            if open_in_paint:
-                open_in_paint_app(path)
-        except OSError as e:
-            log(f"save failed: {e}")
+        path = saved_path
+        save_err = None
+        if path is None:
+            png = self.mime.png()
+            try:
+                path = write_new_file(png)
+                log(f"saved {img.width()}x{img.height()} -> {path}")
+            except OSError as e:
+                save_err = e
+                log(f"save failed: {e}")
+        if path is not None and open_in_paint:
+            open_in_paint_app(path)
+        if save_err is not None:
+            Toast(f"Could not save screenshot: {save_err.strerror or save_err}", 3500)
         want_bar = (setting("post_capture_bar") if show_bar is None else show_bar) and not open_in_paint
         if want_bar:
             PostCaptureBar(self, img, dpr, path, rect)
@@ -2645,14 +2655,33 @@ class Editor(QWidget):
         if not self.canvas.drawing and self.snipper.ocr_proc is None:
             self.snipper.ocr(self.canvas.base, keep_open=True)
 
+    def _show_save_error(self, err):
+        detail = err.strerror or str(err)
+        Toast(f"Could not save screenshot: {detail}", 3500)
+        QMessageBox.warning(
+            self, "Snip",
+            f"Could not save screenshot:\n{detail}\n\nYour drawing is still open and on the clipboard.",
+        )
+
     def save(self, open_in_paint=False):
         if self.saved or self.canvas.drawing:
-            return
-        self.saved = True
+            return False
         img, snipper = self.canvas.result(), self.snipper
+        img.setDevicePixelRatio(1.0)
+        snipper.put_on_clipboard(img)
+        png = snipper.mime.png()
+        try:
+            path = write_new_file(png)
+        except OSError as e:
+            log(f"save failed: {e}")
+            self._show_save_error(e)
+            return False
+        log(f"saved {img.width()}x{img.height()} -> {path}")
+        self.saved = True
         self.close()
         self.deleteLater()
-        QTimer.singleShot(0, lambda: snipper.deliver(img, open_in_paint))
+        QTimer.singleShot(0, lambda: snipper.deliver(img, open_in_paint, saved_path=path))
+        return True
 
     def _update_clipboard(self):
         if not self.saved:

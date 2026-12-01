@@ -149,10 +149,27 @@ def _send_to(path, message):
 
 
 def explorer(message):
-    """Hand one request to the resident Explorer, starting it first when it isn't running."""
-    if _send(message):
-        return True
-    import exwire  # noqa: F401
+    """Hand one request to the resident Explorer, starting it first when it isn't running.
+    Uses exact-once delivery (`exwire.deliver`) so a busy Explorer never receives duplicate
+    OPEN lines and is never killed/restarted mid-job."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import exwire
+    r = exwire.deliver(message)
+    if r is not None:
+        if r == "":
+            log(f"the Explorer did not answer within {exwire.HUNG_AFTER} s: {message.strip()!r}")
+            return False
+        return not r.startswith("ERR")
+    if exwire.instance.lock_pid(path=exwire.lock_path()) is not None:
+        log("the Explorer holds the lock but is not listening yet; waiting")
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            time.sleep(0.1)
+            r = exwire.deliver(message, wait=1.0)
+            if r is not None:
+                return bool(r) and not r.startswith("ERR")
+        return False
     from nfua_common import automation
     env = {k: v for k, v in os.environ.items() if not automation.is_marker(k)}
     try:
@@ -165,8 +182,9 @@ def explorer(message):
     end = time.monotonic() + 8
     while time.monotonic() < end:
         time.sleep(0.1)
-        if _send(message):
-            return True
+        r = exwire.deliver(message, wait=1.0)
+        if r is not None:
+            return bool(r) and not r.startswith("ERR")
     log(f"the Explorer didn't answer: {message.strip()!r}")
     return False
 

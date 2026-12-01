@@ -342,6 +342,12 @@ QVector<Ctl::Target> GroupModel::targets(const Node *n) const
         t.start = p->start;
         t.uid = p->uid;
         t.name = p->procName;
+        if (core.snap) {
+            if (const ProcRec *pr = core.snap->find(p->pid); pr && pr->start == p->start) {
+                t.exe = pr->exe;
+                t.cgroup = pr->cgroup;
+            }
+        }
         out.append(t);
     };
     if (n->type == NProc) {
@@ -391,7 +397,7 @@ void GroupModel::refresh()
         n->tg.resize(members.size());
         for (int k = 0; k < members.size(); ++k) {
             const ProcRec &p = ps[members[k]];
-            n->tg[k] = Ctl::Target{p.pid, p.start, p.uid, p.name};
+            n->tg[k] = Ctl::Target{p.pid, p.start, p.uid, p.name, p.exe, p.cgroup};
         }
         n->winIds.resize(g.wins.size());
         for (int k = 0; k < g.wins.size(); ++k)

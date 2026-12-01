@@ -210,24 +210,37 @@ def settle():
     return []
 
 
-def hotkey(toast):
+def _notify_splash(kind, **kw):
+    try:
+        from . import hotkeys
+        hotkeys.splash(kind, **kw)
+    except Exception:                                    # noqa: BLE001
+        pass
+
+
+def hotkey(toast, splash_fn=None):
     """The benchmark key (MangoHud logs on the same key inside the game)."""
     key = settings.load()["key_bench"]
+    notify = splash_fn if splash_fn is not None else _notify_splash
     done = settle()
     if done:                                             # the last log ended by itself; this press starts a new one
         r = done[-1]
+        notify("bench_saved", avg_fps=_n(r["avg_fps"]), low1_fps=_n(r["low1_fps"]))
         toast("Benchmark saved: %s FPS on average; a new run started" % _n(r["avg_fps"]))
-        start()
+        st = start()
+        notify("bench_started", label=st["label"])
         return 0
     if running():
         got = stop()
         if got:
             r = got[-1]
+            notify("bench_saved", avg_fps=_n(r["avg_fps"]), low1_fps=_n(r["low1_fps"]))
             toast("Benchmark saved: %s FPS on average, 1 %% low %s" % (_n(r["avg_fps"]), _n(r["low1_fps"])))
         else:
             toast("No frame log came: start the game with the overlay's launch option")
         return 0
     st = start()
+    notify("bench_started", label=st["label"])
     toast("Benchmark run started (%s): press %s again to end it" % (st["label"], key))
     return 0
 

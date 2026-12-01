@@ -53,6 +53,23 @@ def env_path():
     return os.path.join(installer.config_home(), "environment.d", ENV_NAME)
 
 
+def optout_path():
+    return os.path.join(installer.config_home(), APP, "auto-optout")
+
+
+def _set_optout(on):
+    p = optout_path()
+    if on:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("disabled by user --undo\n")
+    else:
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+
+
 def flag_paths():
     return [os.path.join(installer.config_home(), n) for n in FLAG_FILES]
 
@@ -256,6 +273,7 @@ def install(here, dry=False, out=print, env=None, browser=None):
         out("%s (dry run: nothing changed)" % msg)
         return 0
     automation.refuse("install.py --user")
+    _set_optout(False)
     _write_all(installer.Installer(APP, here=here), p, here, browsers, write_env=write_env)
     out("Done. Takes effect at the next sign-in%s. Undo: python3 install.py --user --undo"
         % (" (a browser: at its next start)" if browsers and not p["igpu"] else ""))
@@ -299,6 +317,29 @@ def refresh(here, out=print, env=None):
     return 0
 
 
+def auto(here, dry=False, out=print, env=None):
+    """Sign-in autostart entry (/etc/xdg/xdg-nfua/autostart/nfua-hwsetup-user.desktop): applies VA-API
+    and hybrid GPU user defaults automatically unless the user previously ran --user --undo, or refreshes
+    existing configuration when already installed. Quiet no-op when hardware needs nothing."""
+    if os.path.exists(optout_path()):
+        return 0
+    if installed(here):
+        if dry:
+            return 0
+        return refresh(here, out=out, env=env)
+    h = detect.hybrid(env)
+    p = plan.user_plan(h)
+    if not p["install"]:
+        return 0
+    write_env = bool(p["igpu"]) and not detect.is_nvidia_hybrid(h)
+    if dry:
+        out("Would write: %s (dry run: nothing changed)" % ", ".join(_files(p, here, write_env=write_env)))
+        return 0
+    automation.refuse("install.py --user --auto")
+    _write_all(installer.Installer(APP, here=here), p, here, write_env=write_env)
+    return 0
+
+
 def undo(here, dry=False, out=print):
     if dry:
         out("install.py --user --undo would remove %s, the lines this part added to %s and the autostart entry "
@@ -306,7 +347,11 @@ def undo(here, dry=False, out=print):
                                                                                  ELECTRON_FLAGS)] + browser_paths(here))))
         return 0
     automation.refuse("install.py --user --undo")
-    return installer.Installer(APP, here=here).undo()
+    was = installed(here)
+    ok = installer.Installer(APP, here=here).undo()
+    if was and ok is not False:
+        _set_optout(True)
+    return ok
 
 
 def status(here, env=None):

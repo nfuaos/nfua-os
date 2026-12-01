@@ -55,6 +55,7 @@ active seat's user (autocfg.active_seat_uid / read_user_state: no link, FIFO, de
 """
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -79,7 +80,7 @@ ERR = IFACE + ".Error."
 ACTION_REFRESH = "io.github.nfuaos.install.refresh"
 ACTION_CHANGE = "io.github.nfuaos.install.change"
 ACTION_AUTO = "io.github.nfuaos.install.auto"
-SET_OPS = ("install", "remove", "purge", "update", "update-all", "deb", "change")      # autoremove frees space: no set
+SET_OPS = ("install", "remove", "purge", "update", "update-all", "full-upgrade", "deb", "change")      # autoremove frees space: no set
 JOB_METHODS = ("Run", "Undo", "Clean", "SetAuto", "Language")
 ASK_SECONDS = 1800                                    # an unanswered package question: its default after 30 min
 LICENCE = re.compile(r"eula|licen[cs]e|accept", re.I)
@@ -375,6 +376,61 @@ class DebconfServer:
             pass
 
 
+_CORE_ARCHIVE = re.compile(
+    r"https?://([a-z0-9.-]+\.)?(archive|security|ports)\.ubuntu\.com/|https?://archive\.example\.invalid/", re.I)
+
+_INTEGRITY_OR_TLS_ERR = re.compile(
+    r"Hash Sum mismatch|"
+    r"File has unexpected size|Size mismatch|"
+    r"Certificate verification failed|certificate is NOT trusted|certificate has expired|"
+    r"server certificate verification|"
+    r"\b(?:TLS|SSL)\b.*(?:error|fail|handshake|alert)|Could not handshake|"
+    r"GPG error:|Clearsigned file isn't valid|"
+    r"The following signatures (?:were invalid|couldn't be verified)|"
+    r"\b(?:BADSIG|EXPKEYSIG|REVKEYSIG|NO_PUBKEY|ERRSIG)\b|"
+    r"uses weak (?:\w+ )?digest|is not signed|does not have a Release file",
+    re.I,
+)
+
+
+def _file_sha256(path):
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for b in iter(lambda: f.read(1 << 16), b""):
+                h.update(b)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _partial_refresh_ok(res, root):
+    """True when apt-get update failed ONLY with a transient fetch error on optional/vendor repositories
+    while core package lists exist. Security, GPG/signature, TLS/certificate, and hash/size failures
+    always fail closed (False)."""
+    if not res or res.get("cancelled") or res.get("rc") in (None, 0):
+        return False
+    if aptread.lists_empty(root):
+        return False
+    lines = list(res.get("_diag") or [])
+    seen = set(lines)
+    for l in (res.get("tail") or []):
+        if l not in seen:
+            lines.append(l)
+            seen.add(l)
+    if any(_INTEGRITY_OR_TLS_ERR.search(l) for l in lines):
+        return False
+    fetch_errs = [l for l in lines if l.startswith(("Err:", "E: Failed to fetch", "W: Failed to fetch"))]
+    if not fetch_errs:
+        return False
+    if any(_CORE_ARCHIVE.search(l) for l in fetch_errs):
+        return False
+    for l in lines:
+        if l.startswith("E: ") and not l.startswith(("E: Failed to fetch", "E: Some index files failed to download")):
+            return False
+    return True
+
+
 class Service:
     def __init__(self, conn, authority, root="", stop_pid=1, idle=IDLE_SECONDS, on_idle=None, env=None,
                  heartbeat=30):
@@ -384,6 +440,15 @@ class Service:
         self.env = dict(os.environ if env is None else env)
         self.heartbeat = heartbeat                        # seconds without a line before "Still working"
         self.state_dir = root + STATE_DIR
+        self._watched_files = {}
+        mods = (aptplan, aptread, autocfg, debfile, locales, names, rollback)
+        watch = [os.path.realpath(__file__),
+                 (root or "") + "/usr/libexec/nfua/nfua-install/nfua-install-helper"]
+        watch += [os.path.realpath(m.__file__) for m in mods if getattr(m, "__file__", None)]
+        for p in watch:
+            if p:
+                self._watched_files[p] = _file_sha256(p)
+        self._exit_after_reply = False
         self.busy = 0
         self.last = time.monotonic()
         self.job = None
@@ -396,6 +461,16 @@ class Service:
         if conn is not None:                              # None: the timer's --auto-run (no bus)
             info = Gio.DBusNodeInfo.new_for_xml(XML)
             self.reg = conn.register_object(OBJ, info.interfaces[0], self._call, None, None)
+
+    def _self_updated(self):
+        for p, old_hash in self._watched_files.items():
+            cur_hash = _file_sha256(p)
+            if old_hash is None:
+                if cur_hash is not None:
+                    return True
+            elif cur_hash is not None and cur_hash != old_hash:
+                return True
+        return False
 
     # ---------------------------------------------------------------- plumbing
     def log(self, uid, pid, method, args, result):
@@ -447,6 +522,9 @@ class Service:
                 invocation.return_value(value)
             self.busy -= 1
             self.last = time.monotonic()
+            if self._exit_after_reply and self.busy == 0 and self.job is None and self.on_idle:
+                self._exit_after_reply = False
+                GLib.idle_add(self.on_idle)
             return False
         GLib.idle_add(done)
 
@@ -709,8 +787,18 @@ class Service:
             finally:
                 if job.debconf is not None:
                     job.debconf.stop()
+            if req["op"] == "refresh" and not res["ok"] and _partial_refresh_ok(res, self.root):
+                msg = "Warning: an optional repository could not be refreshed; continuing with available package lists."
+                self.log(uid, pid, "Run", {"op": "refresh"}, "warning: optional repository failed (rc=%s)" % res["rc"])
+                self.emit("Output", (job.token, msg), "(ss)")
+                res["ok"] = True
+                res["partial"] = True
+                res["warning"] = msg
+            res.pop("_diag", None)
             self._close_set(st, res, job)
             st = None
+            if req["op"] != "refresh" and self._self_updated():
+                self._exit_after_reply = True
             if job.debconf is not None:
                 res["questions"] = job.debconf.asked
                 declined = job.debconf.declined()
@@ -785,6 +873,8 @@ class Service:
             if res["ok"]:
                 st["state"], st["undone"] = "undone", time.time()
                 rollback.write(st, self.root)
+            if self._self_updated():
+                self._exit_after_reply = True
             return res
         finally:
             self._end()
@@ -1060,10 +1150,17 @@ class Service:
         res = self._execute(job, {"op": "refresh", "packages": [], "accept": {"remove": [], "downgrade": []}},
                             None, uid, pid)
         if res.get("cancelled") or job.cancelled:
+            res.pop("_diag", None)
             return res
         if not res["ok"]:
-            raise Failure("Failed", "the package lists could not be updated after enabling i386 (apt-get exit %s)"
-                          % res["rc"])
+            if _partial_refresh_ok(res, self.root):
+                msg = "Warning: an optional repository could not be refreshed; continuing with available package lists."
+                self.log(uid, pid, "Run", {"op": "refresh", "for": "i386"},
+                         "warning: optional repository failed (rc=%s)" % res["rc"])
+                self.emit("Output", (job.token, msg), "(ss)")
+            else:
+                raise Failure("Failed", "the package lists could not be updated after enabling i386 (apt-get exit %s)"
+                              % res["rc"])
         job.cancelled, job.touched = False, False
         return {"refreshed": True}
 
@@ -1073,9 +1170,17 @@ class Service:
         res = self._execute(job, {"op": "refresh", "packages": [], "accept": {"remove": [], "downgrade": []}},
                             None, uid, pid)
         if res.get("cancelled") or job.cancelled:
+            res.pop("_diag", None)
             return res
         if not res["ok"]:
-            raise Failure("Failed", "the package catalog could not be refreshed (apt-get exit %s)" % res["rc"])
+            if _partial_refresh_ok(res, self.root):
+                msg = "Warning: an optional repository could not be refreshed; continuing with available package lists."
+                self.log(uid, pid, "Run", {"op": "refresh"},
+                         "warning: optional repository failed (rc=%s); continuing" % res["rc"])
+                self.emit("Output", (job.token, msg), "(ss)")
+                self.progress(job, "check", 100, "Continuing with available package lists")
+            else:
+                raise Failure("Failed", "the package catalog could not be refreshed (apt-get exit %s)" % res["rc"])
         job.cancelled, job.touched = False, False
         return None
 
@@ -1148,16 +1253,23 @@ class Service:
         beat = threading.Thread(target=self._heartbeat, args=(job, started), daemon=True)
         beat.start()
         tail = []
+        diag = []
         for raw in iter(job.proc.stdout.readline, b""):
             job.active = time.monotonic()
             line = raw.decode("utf-8", "replace").rstrip("\n")
             tail.append(line)
             del tail[:-400]
+            if req["op"] == "refresh" and (line.startswith(("Err:", "E:", "W:", " ")) or
+                                           _INTEGRITY_OR_TLS_ERR.search(line)):
+                diag.append(line)
+                del diag[:-400]
             self.emit("Output", (job.token, line[:2000]), "(ss)")
         rc = job.proc.wait()
         status.join(10)
         self.progress(job, "done", 100, "Finished" if rc == 0 else "Ended with code %d" % rc)
         res = self._result(job, rc, tail)
+        if req["op"] == "refresh":
+            res["_diag"] = diag
         self.log(uid, pid, "Run", {"op": req["op"], "packages": req["packages"]},
                  "rc=%s%s" % (rc, " cancelled" if job.cancelled else ""))
         return res
@@ -1316,8 +1428,11 @@ class AutoRun:
         empty = {"remove": [], "downgrade": []}
         res = svc._execute(job, {"op": "refresh", "packages": [], "accept": empty}, None, 0, "timer")
         if not res["ok"]:
-            return self.record(dict(base, result="failed", reason="checking for updates failed (apt-get exit %s)"
-                                    % res["rc"], tail=res["tail"][-10:]))
+            if _partial_refresh_ok(res, self.root):
+                svc.log(0, "timer", "AutoRun", "", "warning: optional repository failed (rc=%s)" % res["rc"])
+            else:
+                return self.record(dict(base, result="failed", reason="checking for updates failed (apt-get exit %s)"
+                                        % res["rc"], tail=res["tail"][-10:]))
         req = {"op": "update-all", "packages": [], "accept": empty}
         plan = aptplan.simulate(req, base_env=svc.env)
         if cfg["what"] == "security":
@@ -1360,12 +1475,68 @@ class AutoRun:
         return self.record(dict(base, result="failed", count=count, set=res.get("set"), reason="apt-get exit %s"
                                 % res["rc"], tail=res["tail"][-10:]))
 
+    def run_notify(self, now=None):
+        """Optional daily update-available notification (Fable I-1): never installs packages, respects
+        automation/test markers and skip checks, and notifies at most once per interval_hours."""
+        now = time.time() if now is None else float(now)
+        base = {"what": "security", "mode": "notify"}
+        if not self.root and any(os.environ.get(k) for k in ("NFUA_HARNESS", "NFUA_TEST", "PYTEST_CURRENT_TEST")):
+            return dict(base, result="skipped", reason="test session")
+        if not self.root and any(os.environ.get(k) for k in names.AGENT_ENV_PREFIXES):
+            return dict(base, result="skipped", reason="automation session")
+        ncfg = autocfg.load_notify(self.root)
+        if not ncfg.get("enabled"):
+            return self.record(dict(base, result="skipped", reason="update notifications are off"))
+        why = self.skip_reason()
+        if why:
+            return self.record(dict(base, result="skipped", reason=why))
+        state_path = os.path.join(self.dir, "notify-last.json")
+        interval = max(1, int(ncfg.get("interval_hours", 24))) * 3600
+        try:
+            with open(state_path, encoding="utf-8") as f:
+                prev = json.load(f)
+        except (OSError, ValueError):
+            prev = {}
+        job = Job("0" * 32, "timer", "refresh", 0)
+        try:
+            self.svc._begin(job)
+        except Failure:
+            return self.record(dict(base, result="skipped", reason="another package job was running"))
+        try:
+            empty = {"remove": [], "downgrade": []}
+            res = self.svc._execute(job, {"op": "refresh", "packages": [], "accept": empty}, None, 0, "timer")
+            if not res["ok"] and not _partial_refresh_ok(res, self.root):
+                return self.record(dict(base, result="failed", reason="checking for updates failed (apt-get exit %s)"
+                                        % res["rc"], tail=res["tail"][-10:]))
+            plan = aptplan.simulate({"op": "update-all", "packages": [], "accept": empty}, base_env=self.svc.env)
+            if not plan["ok"]:
+                return self.record(dict(base, result="failed", reason="; ".join(plan["errors"])[:500]))
+            rows = plan["upgrade"] + plan["install"]
+            count = len(rows)
+            sec_n = sum(1 for e in plan["upgrade"] if e.get("security"))
+            if not count:
+                return self.record(dict(base, result="up to date", count=0))
+            last_t = float(prev.get("time") or 0)
+            if (now - last_t) < interval and prev.get("count") == count and prev.get("security") == sec_n:
+                return self.record(dict(base, result="cooldown", count=count, security=sec_n))
+            title = "Security updates are available" if sec_n else "Updates are available"
+            body = ("%d security update%s (%d total) waiting. Open App Installer > Updates to install." %
+                    (sec_n, "" if sec_n == 1 else "s", count) if sec_n else
+                    "%d update%s waiting. Open App Installer > Updates to install." %
+                    (count, "" if count == 1 else "s"))
+            self.notify(title, body)
+            write_file(state_path, json.dumps({"time": now, "count": count, "security": sec_n}))
+            return self.record(dict(base, result="waiting", count=count, security=sec_n))
+        finally:
+            self.svc._end()
+
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv not in ([], ["--auto-run"]):
+    if argv not in ([], ["--auto-run"], ["--notify-check"]):
         print("usage: nfua-install-helper   (started by the system bus)\n"
-              "       nfua-install-helper --auto-run   (started by nfua-update.timer)", file=sys.stderr)
+              "       nfua-install-helper --auto-run      (started by nfua-update.timer)\n"
+              "       nfua-install-helper --notify-check  (optional daily update notice)", file=sys.stderr)
         return 2
     if os.geteuid() != 0:
         print("nfua-install-helper: runs as root, started by the system bus", file=sys.stderr)
@@ -1376,6 +1547,9 @@ def main(argv=None):
         del os.environ[k]
     if argv == ["--auto-run"]:
         AutoRun().run()
+        return 0
+    if argv == ["--notify-check"]:
+        AutoRun().run_notify()
         return 0
     from gi.repository import Gio, GLib
     loop = GLib.MainLoop()

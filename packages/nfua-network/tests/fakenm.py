@@ -962,7 +962,19 @@ class Fake:
                 sec = args[0]
                 raw = {s2: {k: v for k, v in keys.items() if (s2, k) in SECRET} for s2, keys in self.profiles[path]["raw"].items()
                        if (not sec or s2 == sec)}
-                return inv.return_value(GLib.Variant.new_tuple(GLib.Variant("a{sa{sv}}", {k: v for k, v in raw.items() if v})))
+                raw = {k: v for k, v in raw.items() if v}
+                ao = [s2 for s2, _k in self.agent_owned(self.profiles[path]["raw"]) if (not sec or s2 == sec)]
+                if ao and self.agents:
+                    def got(r, err):
+                        if r is not None and err is None:
+                            ag_sec = self.unpack_raw(r.get_child_value(0))
+                            for s2, keys in ag_sec.items():
+                                if not sec or s2 == sec:
+                                    raw.setdefault(s2, {}).update(keys)
+                        inv.return_value(GLib.Variant.new_tuple(GLib.Variant("a{sa{sv}}", {k: v for k, v in raw.items() if v})))
+                    self.to_agent("GetSecrets", self.secretless(path), path, sec or ao[0], [], 0, got)
+                    return
+                return inv.return_value(GLib.Variant.new_tuple(GLib.Variant("a{sa{sv}}", raw)))
             if method in ("Update", "Update2", "UpdateUnsaved"):
                 if self.denied(inv, "update"):
                     return
@@ -971,7 +983,11 @@ class Fake:
                 if bad:
                     return inv.return_dbus_error(ERR + "Settings.InvalidProperty", bad)
                 old = self.profiles[path]["raw"]
-                if self.agent_owned(new) and any((s2, k) in self.agent_owned(new) for s2, keys in new.items() for k in keys):
+                ao = self.agent_owned(new)
+                vpn_sec = new.get("vpn", {}).get("secrets")
+                vpn_sec_keys = vpn_sec.unpack() if vpn_sec is not None else {}
+                has_ao = any((s2 == "vpn" and k in vpn_sec_keys) or (s2 != "vpn" and k in new.get(s2, {})) for s2, k in ao)
+                if ao and has_ao:
                     self.to_agent("SaveSecrets", {k: dict(v) for k, v in new.items()}, path)
                     self.strip_agent_secrets(new)
                 if not any((s, k) in SECRET for s, keys in new.items() for k in keys):

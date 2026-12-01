@@ -2,6 +2,7 @@
 import grp
 import os
 import pwd
+import shlex
 
 DESTRUCTIVE_KEYWORDS = (
     "udisks2.modify-device",
@@ -43,12 +44,89 @@ DESTRUCTIVE_DETAIL_KEYS = (
     "partition",
 )
 
+REQUESTER_PID_KEYS = (
+    "polkit.subject-pid",
+    "polkit.requester-pid",
+    "requester-pid",
+    "requester_pid",
+    "polkit.caller-pid",
+    "pid",
+)
+
+
+def _split_cmdline(cmdline):
+    try:
+        return shlex.split(cmdline)
+    except ValueError:
+        return cmdline.split()
+
+
+def _unwrap_env_command(cmdline):
+    """Return the first non-env executable token from a `pkexec env ...` command line."""
+    tokens = _split_cmdline(cmdline)
+    if not tokens:
+        return ""
+    idx = 0
+    if os.path.basename(tokens[0]) == "env":
+        idx = 1
+    skip_next = False
+    while idx < len(tokens):
+        tok = tokens[idx]
+        idx += 1
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--":
+            return tokens[idx] if idx < len(tokens) else ""
+        if tok in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        if "=" in tok and not tok.startswith("/"):
+            continue
+        return tok
+    return tokens[0]
+
+
+def resolve_requester(details=None, proc_root="/proc"):
+    """Resolve requester PID, `/proc/<pid>/exe` path, and command metadata from Polkit details."""
+    det = details or {}
+    pid = None
+    for key in REQUESTER_PID_KEYS:
+        raw = str(det.get(key) or "").strip()
+        if raw.isascii() and raw.isdigit() and int(raw) > 0:
+            pid = int(raw)
+            break
+
+    exe = ""
+    comm = ""
+    if pid is not None:
+        pdir = os.path.join(proc_root, str(pid))
+        try:
+            exe = os.readlink(os.path.join(pdir, "exe"))
+        except OSError:
+            exe = ""
+        try:
+            with open(os.path.join(pdir, "comm"), encoding="utf-8", errors="replace") as f:
+                comm = f.read().strip()
+        except OSError:
+            comm = ""
+
+    return {
+        "pid": pid,
+        "exe": exe,
+        "comm": comm,
+        "program": (det.get("program") or "").strip(),
+        "command_line": (det.get("command-line") or "").strip(),
+    }
+
 
 def is_destructive(action_id, message="", details=None):
     """Return True when the Polkit request represents a destructive or disk-write action."""
     aid = (action_id or "").lower()
-    msg = (message or "").lower()
     det = details or {}
+    msg = ((message or "") + " " + str(det.get("polkit.message") or "")).lower()
     if any(tok in aid for tok in DESTRUCTIVE_KEYWORDS):
         return True
     if any(word in msg for word in ("format ", "erase ", "wipe ", "partition", "delete all", "destroy", "reclaim")):
@@ -65,14 +143,21 @@ def is_destructive(action_id, message="", details=None):
 def friendly_app_name(action_id, details=None):
     """Derive a clean human-readable application/component name from Polkit metadata."""
     det = details or {}
-    for key in ("program", "polkit.app_name", "command-line", "unit", "service"):
+    cmdline = (det.get("command-line") or "").strip()
+    prog = (det.get("program") or "").strip()
+    if prog:
+        base = os.path.basename(prog)
+        if base == "env" and cmdline:
+            unwrapped = _unwrap_env_command(cmdline)
+            if unwrapped:
+                return os.path.basename(unwrapped)
+        return base
+    for key in ("polkit.app_name", "command-line", "unit", "service"):
         val = (det.get(key) or "").strip()
         if val:
             if key == "command-line":
-                cmd = val.split()[0]
-                return os.path.basename(cmd)
-            if key == "program":
-                return os.path.basename(val)
+                cmd = _unwrap_env_command(val)
+                return os.path.basename(cmd) if cmd else val.split()[0]
             return val
     aid = (action_id or "").strip()
     if not aid:
@@ -147,10 +232,16 @@ def resolve_identities(raw_identities):
     return items
 
 
-def format_details(action_id, details=None):
+def format_details(action_id, details=None, requester=None):
     """Return clean [(label, value)] rows for the expandable Details section."""
     rows = [("Action ID", action_id or "—")]
     det = dict(details or {})
+    req = requester if requester is not None else resolve_requester(det)
+    if req.get("exe"):
+        val = "%s (PID %d)" % (req["exe"], req["pid"]) if req.get("pid") else req["exe"]
+        rows.append(("Requester", val))
+    elif req.get("comm") and req.get("pid"):
+        rows.append(("Requester", "%s (PID %d)" % (req["comm"], req["pid"])))
     for k in sorted(det):
         v = str(det[k]).strip()
         if not v:

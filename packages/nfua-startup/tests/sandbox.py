@@ -423,6 +423,7 @@ class Sandbox:
                  NFUA_STARTUP_SYSROOT=self.sysroot, NFUA_STARTUP_PROJECTS=self.projects,
                  FAKE_STATE=self.state, FAKE_LOG=self.logf, NFUA_STARTUP_SYSTEM_BUS=self.sysbus,
                  NFUA_STARTUP_SANDBOX_OWNER=str(self.owner), NFUA_STARTUP_SANDBOX_ROOT=self.root,
+                 NFUA_HARNESS=os.environ.get("NFUA_HARNESS", "sandbox"),
                  PATH=self.bin + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
                  DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent", PYTHONDONTWRITEBYTECODE="1",
                  XDG_CURRENT_DESKTOP=os.environ.get("NFUA_STARTUP_TEST_DESKTOP", "XFCE"))

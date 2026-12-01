@@ -63,7 +63,8 @@ def s_names():
     t.ok(client.installed(bus.address), "the client finds the helper")
     info = c.info()
     t.eq(info["version"], ih.VERSION, "GetInfo")
-    t.ok("dist-upgrade" not in info["operations"] and "full-upgrade" not in info["operations"], "no dist-upgrade operation")
+    t.ok("dist-upgrade" not in info["operations"] and "full-upgrade" in info["operations"],
+         "full-upgrade supported; raw dist-upgrade never exposed")
     t.eq(bus.polkit_calls(), [], "GetInfo asks polkit nothing")
 
 
@@ -229,7 +230,7 @@ def s_install():
     t.ok("--no-remove" in real and "--yes" in real, "the real run has --no-remove (nothing to remove was accepted)",
          real)
     t.ok(not any(a in real for a in ("--allow-change-held-packages", "--allow-remove-essential", "--force-yes",
-                                     "dist-upgrade", "full-upgrade")), "no forbidden option")
+                                     "dist-upgrade")), "no forbidden option")
     t.ok(any(a.startswith("APT::Status-Fd=") for a in real), "progress through Status-Fd")
     sims = [x["args"] for x in fx.calls("apt-get") if "-s" in x["args"]]
     t.ok(sims and sims[-1][-1] == "streamstudio", "the helper simulated the same job first as root")
@@ -496,6 +497,122 @@ def s_m186_auto_refresh():
          "offline .deb installs cleanly with empty apt lists", (res5, e5 and e5.message))
     up_after = sum(1 for c in fx.calls("apt-get") if c["args"][-1:] == ["update"])
     t.eq(up_after - up_before, 0, "offline .deb install never calls apt-get update")
+    # (5) HQ Override: partial vendor repo failure (update_fail_vendor) logs warning, keeps nfuaos.sources enabled,
+    #     and still lets Ubuntu archive packages install cleanly
+    os.makedirs(os.path.join(fx.root, "etc", "apt", "sources.list.d"), exist_ok=True)
+    nfua_src = os.path.join(fx.root, "etc", "apt", "sources.list.d", "nfuaos.sources")
+    src_body = "Types: deb\nURIs: https://repo.nfuaos.example/ubuntu\nSuites: resolute\nComponents: main\nEnabled: yes\n"
+    with open(nfua_src, "w") as f:
+        f.write(src_body)
+    fx.reset(update_fail_vendor="https://vendor.example.invalid")
+    lp = os.path.join(fx.root, "var", "lib", "apt", "lists", "standin_Packages")
+    if os.path.exists(lp):
+        os.remove(lp)
+    res5, _p5, out5, e5 = run(req("install", ["streamstudio"]))
+    t.ok(e5 is None and res5 and res5["ok"] and fx.pkgs()["streamstudio"]["installed"] == "30.0-1",
+         "HQ Override: partial vendor repo failure does not block Ubuntu archive install", (res5, e5 and e5.message))
+    t.ok("Enabled: yes" in open(nfua_src).read(), "HQ Override: nfuaos.sources stays Enabled: yes")
+    t.ok(any("optional repository could not be refreshed" in line for line in out5),
+         "HQ Override: partial failure logs warning", out5)
+
+    fx.reset()
+
+
+def s_wave_b1_full_upgrade_and_version():
+    # Guarded full-upgrade (P0-4): held-back package with needs_full_upgrade upgrades only in full-upgrade
+    w = fx.world()
+    w["packages"]["mediaplayer"]["candidate"] = "5.0-1"
+    w["packages"]["mediaplayer"]["needs_full_upgrade"] = True
+    w["packages"]["mediaplayer"]["new_conflicts"] = ["oldlib"]
+    fx._write(w)
+
+    # Regular update-all (upgrade --with-new-pkgs) leaves mediaplayer kept back
+    res_up, _p, _o, e_up = run(req("update-all", []))
+    t.ok(e_up is None and res_up["ok"], "regular update-all runs cleanly with kept-back package", e_up)
+    t.eq(fx.pkgs()["mediaplayer"]["installed"], "4.0-1", "regular upgrade does not upgrade full-upgrade-only package")
+
+    # full-upgrade without accepting removal -> PlanChanged naming oldlib
+    res_fu1, _p, _o, e_fu1 = run(req("full-upgrade", []))
+    t.eq(e_fu1 and e_fu1.kind, "PlanChanged", "full-upgrade requires explicit confirmation before removal", e_fu1)
+    bad, _plan = e_fu1.plan() if e_fu1 else ({}, None)
+    t.eq(bad.get("remove"), ["oldlib"], "full-upgrade PlanChanged names oldlib")
+
+    # full-upgrade with SESSION_CRITICAL package in accept.remove -> Invalid refusal
+    res_crit, _p, _o, e_crit = run(req("full-upgrade", [], accept={"remove": ["xorg"]}))
+    t.eq(e_crit and e_crit.kind, "Invalid", "full-upgrade hard-blocks SESSION_CRITICAL removal", e_crit)
+
+    # full-upgrade accepting oldlib removal -> succeeds cleanly with rollback set
+    res_fu2, _p, _o, e_fu2 = run(req("full-upgrade", [], accept={"remove": ["oldlib"]}))
+    t.ok(e_fu2 is None and res_fu2 and res_fu2["ok"], "full-upgrade succeeds after confirmation",
+         e_fu2 and e_fu2.message)
+    t.eq(fx.pkgs()["mediaplayer"]["installed"], "5.0-1", "mediaplayer upgraded by full-upgrade")
+    t.eq(fx.pkgs()["oldlib"]["installed"], None, "oldlib removed as accepted")
+    t.ok(bool(res_fu2.get("set")), "full-upgrade records rollback set", res_fu2)
+
+    # P1-4: client.helper_version() reads live GetInfo() from D-Bus rather than stale disk version
+    helper_disk = os.path.join(fx.root, "usr", "local", "libexec", "nfua-install", "nfua-install-helper")
+    os.makedirs(os.path.dirname(helper_disk), exist_ok=True)
+    with open(helper_disk, "w") as f:
+        f.write('VERSION = "9.9"\n')
+    try:
+        t.eq(client.helper_version(address=bus.address), ih.VERSION,
+             "P1-4: helper_version() queries live GetInfo() over D-Bus when active")
+        t.eq(client.helper_version(root=fx.root, address="unix:path=%s/no-bus" % W), "9.9",
+             "P1-4: helper_version(root) falls back to disk when offline/testing explicit root")
+    finally:
+        os.unlink(helper_disk)
+
+    # P1: _partial_refresh_ok rejects security/TLS/integrity errors while allowing transient vendor fetch errors
+    from nfua_install import aptplan as _ap, aptread as _ar, autocfg as _ac, debfile as _df, locales as _lc, names as _nm, rollback as _rb
+    base_tail = ["Reading package lists...", "Err:4 https://vendor.example.invalid resolute InRelease",
+                 "  Could not resolve 'vendor.example.invalid'",
+                 "E: Failed to fetch https://vendor.example.invalid/dists/resolute/InRelease  Could not resolve",
+                 "E: Some index files failed to download. They have been ignored, or old ones used instead."]
+    t.ok(ih._partial_refresh_ok({"ok": False, "rc": 100, "cancelled": False, "tail": base_tail}, fx.root),
+         "P1 partial_refresh: allows genuine offline DNS/timeout failure on optional vendor repo")
+    # Even if >60 benign lines push the error out of tail, _diag catches security/GPG/hash failures:
+    long_ok_tail = ["Hit:%d http://archive.example.invalid/standin test InRelease" % i for i in range(80)]
+    t.ok(ih._partial_refresh_ok({"ok": False, "rc": 100, "cancelled": False, "tail": long_ok_tail,
+                                 "_diag": base_tail}, fx.root),
+         "P1 partial_refresh: _diag captures transient vendor error past 60-line tail")
+    for label, bad_line in (
+        ("Hash Sum mismatch", "E: Failed to fetch https://vendor.example.invalid/Packages  Hash Sum mismatch"),
+        ("Certificate verification failed", "  Certificate verification failed: The certificate is NOT trusted."),
+        ("W: GPG error BADSIG", "W: GPG error: https://vendor.example.invalid resolute InRelease: The following signatures were invalid: BADSIG ABCDEF123456"),
+        ("REVKEYSIG", "W: GPG error: https://vendor.example.invalid resolute InRelease: The following signatures were invalid: REVKEYSIG ABCDEF123456"),
+        ("File has unexpected size", "E: Failed to fetch https://vendor.example.invalid/Packages  File has unexpected size (99 != 42). Mirror sync in progress?"),
+        ("Core Ubuntu archive failure", "Err:1 http://archive.ubuntu.com/ubuntu noble InRelease\n  Could not connect"),
+    ):
+        bad_lines = base_tail + bad_line.splitlines()
+        t.ok(not ih._partial_refresh_ok({"ok": False, "rc": 100, "cancelled": False, "tail": bad_lines}, fx.root),
+             "P1 partial_refresh: rejects %s" % label)
+        t.ok(not ih._partial_refresh_ok({"ok": False, "rc": 100, "cancelled": False, "tail": long_ok_tail,
+                                         "_diag": bad_lines}, fx.root),
+             "P1 partial_refresh: rejects %s even when pushed past 60 lines via _diag" % label)
+
+    # P1-4 + P2: helper self-exit detection for __file__, imported submodules, and newly installed packaged helper
+    svc = ih.Service(None, None, root=fx.root)
+    t.ok(not svc._self_updated(), "_self_updated is False right after Service init")
+    for mod in (_ap, _ar, _ac, _df, _lc, _nm, _rb):
+        t.ok(os.path.realpath(mod.__file__) in svc._watched_files,
+             "P2: Service watches imported helper submodule %s" % mod.__name__)
+    with open(helper_disk, "w") as f:
+        f.write("# v1\n")
+    svc._watched_files[helper_disk] = ih._file_sha256(helper_disk)
+    t.ok(not svc._self_updated(), "_self_updated is False when sha256 matches")
+    with open(helper_disk, "w") as f:
+        f.write("# v2 updated on disk\n")
+    t.ok(svc._self_updated(), "_self_updated detects replaced helper file on disk")
+    os.unlink(helper_disk)
+    pkg_helper = os.path.join(fx.root, "usr", "libexec", "nfua", "nfua-install", "nfua-install-helper")
+    os.makedirs(os.path.dirname(pkg_helper), exist_ok=True)
+    svc2 = ih.Service(None, None, root=fx.root)
+    t.ok(not svc2._self_updated(), "P2: missing _pkg_helper at startup does not trigger _self_updated")
+    with open(pkg_helper, "w") as f:
+        f.write("# newly installed packaged helper\n")
+    t.ok(svc2._self_updated(), "P2: newly appearing _pkg_helper triggers _self_updated")
+    os.unlink(pkg_helper)
+
     fx.reset()
 
 

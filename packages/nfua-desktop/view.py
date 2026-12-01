@@ -54,34 +54,6 @@ def free_area(avail, virt, g, dpr):
     return QRectF(wa[0] - virt.x(), wa[1] - virt.y(), wa[2], wa[3])
 
 
-class _XWindowAttributes(ctypes.Structure):
-    _fields_ = [
-        ("x", ctypes.c_int),
-        ("y", ctypes.c_int),
-        ("width", ctypes.c_int),
-        ("height", ctypes.c_int),
-        ("border_width", ctypes.c_int),
-        ("depth", ctypes.c_int),
-        ("visual", ctypes.c_void_p),
-        ("root", ctypes.c_ulong),
-        ("c_class", ctypes.c_int),
-        ("bit_gravity", ctypes.c_int),
-        ("win_gravity", ctypes.c_int),
-        ("backing_store", ctypes.c_int),
-        ("backing_planes", ctypes.c_ulong),
-        ("backing_pixel", ctypes.c_ulong),
-        ("save_under", ctypes.c_int),
-        ("colormap", ctypes.c_ulong),
-        ("map_installed", ctypes.c_int),
-        ("map_state", ctypes.c_int),
-        ("all_event_masks", ctypes.c_long),
-        ("your_event_masks", ctypes.c_long),
-        ("do_not_propagate_mask", ctypes.c_long),
-        ("override_redirect", ctypes.c_int),
-        ("screen", ctypes.c_void_p),
-    ]
-
-
 _X11_LIB = None
 _X11_ERR_CB = None
 
@@ -98,8 +70,6 @@ def _x11():
         lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
         lib.XOpenDisplay.restype = ctypes.c_void_p
         lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        lib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
-        lib.XGetWindowAttributes.restype = ctypes.c_int
         lib.XMoveResizeWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
                                           ctypes.c_uint, ctypes.c_uint]
         lib.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
@@ -114,22 +84,20 @@ def _x11_window_state(win_id):
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen" or not os.environ.get("DISPLAY") or not win_id:
         return None
     try:
-        x = _x11()
-        dpy = x.XOpenDisplay(None)
-        if not dpy:
+        from nfua_common import x11
+        xw = x11.cached_wins()
+        if xw is None or not xw.ok:
             return None
-        try:
-            attrs = _XWindowAttributes()
-            if not x.XGetWindowAttributes(dpy, int(win_id), ctypes.byref(attrs)):
-                return None
-            return {
-                "x": int(attrs.x), "y": int(attrs.y),
-                "width": int(attrs.width), "height": int(attrs.height),
-                "map_state": int(attrs.map_state),
-            }
-        finally:
-            x.XCloseDisplay(dpy)
-    except OSError:
+        geom = xw.window_geometry(int(win_id))
+        if geom is None:
+            return None
+        rx, ry, width, height, viewable = geom
+        return {
+            "x": int(rx), "y": int(ry),
+            "width": int(width), "height": int(height),
+            "map_state": 2 if viewable else 0,
+        }
+    except Exception:
         return None
 
 
@@ -1743,6 +1711,8 @@ class DesktopView(QAbstractItemView):
             self.clear_selection()
             self._hover = None
             self.viewport().update()
+            if on and hasattr(self.host, "refresh_trash_icon"):
+                self.host.refresh_trash_icon(local_only=True)
 
     def _clipboard_changed(self):
         """Files cut in another program (an Explorer window) look faded here too."""

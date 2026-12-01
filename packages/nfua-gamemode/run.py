@@ -72,7 +72,15 @@ def supervise(token):
     env = dict(os.environ, NFUA_GAMEMODE_SUPERVISOR=str(os.getpid()))
     child = subprocess.Popen([sys.executable, os.path.join(HERE, "run.py"), "--watch-loop", token], env=env)
 
+    stopping = False
+
     def stop(_sig, _frm):
+        nonlocal stopping
+        if stopping:
+            return
+        stopping = True
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, signal.SIG_IGN)
         core.off_if_token(token, "the watcher was stopped")
         try:
             child.terminate()

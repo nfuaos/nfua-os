@@ -42,6 +42,8 @@
 import glob
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 
@@ -192,6 +194,30 @@ def dry_run(opts):
     return True
 
 
+def _compile_cli_binary():
+    cc = shutil.which("gcc") or shutil.which("cc")
+    src = os.path.join(HERE, "native", "osd_cli.c")
+    if not cc or not os.path.isfile(src):
+        return None
+    out_dir = os.path.join(HERE, "build")
+    os.makedirs(out_dir, exist_ok=True)
+    out_bin = os.path.join(out_dir, APP)
+    defines = ['-DRUN_PY="%s"' % os.path.join(HERE, "run.py").replace("\\", "\\\\").replace('"', '\\"')]
+    if wire.LIBRARY:
+        defines.append('-DNFUA_COMMON_DIR="%s"' % wire.LIBRARY.replace("\\", "\\\\").replace('"', '\\"'))
+    subprocess.run([cc, "-O2", "-Wall", "-Wextra", "-Werror", "-s"] + defines + [src, "-o", out_bin], check=True)
+    with open(out_bin, "rb") as f:
+        return f.read()
+
+
+def _install_launcher(ins):
+    data = _compile_cli_binary()
+    if data is not None:
+        ins.write(ins.bin(APP), data, mode=0o755)
+    else:
+        ins.launcher(APP, ["/usr/bin/python3", os.path.join(HERE, "run.py")])
+
+
 def install(opts):
     if "--dry-run" in opts:
         return dry_run(opts)
@@ -203,7 +229,7 @@ def install(opts):
     autostart = "--autostart" in opts or (bool(OLD) and ins.autostart_path(OLD) in ins.state["files"]) \
         or ins.autostart_path(APP) in ins.state["files"]
     nightlight = "--nightlight" in opts or ins.autostart_path("nfua-nightlight") in ins.state["files"]
-    ins.launcher(APP, ["/usr/bin/python3", os.path.join(HERE, "run.py")])
+    _install_launcher(ins)
     if OLD:
         _forget_gone(ins, old_bin)               # the old command link: never made again
         _drop(ins, ins.autostart_path(OLD))
@@ -266,8 +292,10 @@ def status(opts):
 
 def system(st):
     """install.py --system --destdir DIR (nfua_common.installer.Stage): the files of the package nfua-osd."""
-    st.code(extra_skip=("packaging",), skip_globs=installer.CODE_SKIP_GLOBS + (".git",))
-    st.launcher(APP, script="run.py")
+    st.code(extra_skip=("packaging", "native", "build"), skip_globs=installer.CODE_SKIP_GLOBS + (".git",))
+    st.cc("/usr/bin/" + APP, [os.path.join("native", "osd_cli.c")],
+          defines={"RUN_PY": st.app_dir() + "/run.py"},
+          cflags=("-O2", "-Wall", "-Wextra", "-Werror", "-s"))
     st.autostart(APP, Name="Volume and brightness indicator",
                  Comment="Volume / brightness indicator on screen (resident, idle while hidden)",
                  Exec="%s --daemon" % APP)

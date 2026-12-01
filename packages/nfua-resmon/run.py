@@ -79,7 +79,7 @@ def parse_pid(text):
 def do_action(action, pid, yes):
     from nfua_resmon import actions, details, sampler
     try:
-        comm, _argv, warning = actions.check(pid)
+        comm, _argv, warning = actions.check(pid, action=action)
     except actions.Refused as e:
         print(json.dumps({"action": action, "pid": pid, "done": False, "why": str(e)}))
         return cli.REFUSED
@@ -87,7 +87,12 @@ def do_action(action, pid, yes):
         print(json.dumps({"action": action, "pid": pid, "done": False, "warning": warning,
                           "why": "protected: run again with --yes to go ahead"}))
         return cli.REFUSED
-    start = actions.identity(pid)[0]
+    ident = actions.identity(pid)
+    if ident is None:
+        print(json.dumps({"action": action, "pid": pid, "done": False,
+                          "why": "Process %d has already ended." % pid}))
+        return cli.REFUSED
+    start = ident[0]
     targets = [(pid, start)]
     if action == "end-tree":
         s = sampler.Sampler()

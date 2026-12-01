@@ -901,6 +901,7 @@ class StartTab(QWidget):
         for th in list(self._render_threads):
             th.quit()
             th.wait(5000)
+        self.renderer.cleanup()
 
     def closeEvent(self, e):
         self.stop_workers()

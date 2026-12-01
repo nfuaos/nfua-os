@@ -419,6 +419,7 @@ class TaskView:
         return self.open(when, why)
 
     def open(self, when=0, why="key", t_press=None):
+        t0 = t_press or time.perf_counter()
         if self.is_open:
             return {"open": True}
         if hasattr(self.sw, "is_locked"):
@@ -430,7 +431,6 @@ class TaskView:
                 return {"open": False, "why": "locked"}
         if self.sw.session is not None:
             return {"open": False, "why": "busy"}
-        t0 = t_press or time.perf_counter()
         if self.view is None:
             self.view = View(self)
         self._font()
@@ -568,7 +568,16 @@ class TaskView:
             self.thumbs.forget(xid)
         self.layout()
         if self.is_open and self.sw.cfg["live"] and self.thumbs.live:
-            self.queue = [w for w in self.all if w.mapped and w.xid not in self.thumbs.watched]
+            shown = [w for w, _t in zip(self.grid, self.tiles)]
+            composited = bool(getattr(self.x, "compositor_running", lambda: False)())
+            active_win = next((w for w in self.all if w.xid == self.windows.active), None)
+            reuse_cached = (not composited) and bool(active_win and (active_win.fullscreen or active_win.bypass))
+            self.queue = [
+                w for w in shown
+                if w.mapped and not w.minimized and not w.fullscreen and not w.bypass
+                and w.xid not in self.thumbs.watched
+                and not (reuse_cached and w.xid in self.thumbs.cache)
+            ]
         if self.view is not None and self.is_open:
             ax, ay, aw, ah = self.area
             if (self.view.x(), self.view.y(), self.view.width(), self.view.height()) != (ax, ay, aw, ah):

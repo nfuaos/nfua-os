@@ -1511,7 +1511,7 @@ class Win(QWidget):
             box.blockSignals(False)
 
     VERDICT = {"better": "better", "worse": "worse", "noise": "within noise",
-               "more runs": "needs 2+ runs of each"}
+               "more runs": "needs 5+ runs of each"}
     NAMES = (("avg_fps", "Average FPS"), ("low1_fps", "1 % low"), ("low01_fps", "0.1 % low"),
              ("worst_ms", "Worst frame (ms)"), ("stutters", "Stutters"))
 
@@ -1561,8 +1561,8 @@ class Win(QWidget):
         game.setEditable(True)
         game.addItems(games)
         per = QSpinBox()
-        per.setRange(2, 10)
-        per.setValue(3)
+        per.setRange(5, 15)
+        per.setValue(5)
         f.addRow(QLabel("Runs alternate between Normal and Game Mode. Play the same scene or benchmark "
                         "each time and record each run with Shift+F2."))
         f.addRow("Game (as in the log names):", game)

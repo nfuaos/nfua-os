@@ -47,6 +47,11 @@ class AutoSigninWidget(QWidget):
         lay.addWidget(self.where)
         self.warn = self._label("", "warn")
         lay.addWidget(self.warn)
+        self.keyring_note = self._label(
+            "When automatic sign-in is enabled, the local app keyring stays unlocked so browsers and apps "
+            "don't prompt on every launch.", "dim")
+        self.keyring_note.setObjectName("keyringNote")
+        lay.addWidget(self.keyring_note)
         self.migrate = self._label("", "warn")
         lay.addWidget(self.migrate)
         self.command = controls.selectable(self._label(""))

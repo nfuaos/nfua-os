@@ -284,9 +284,10 @@ def norm(obj, top):
     for text in ("glass 80 % moving \u00b7 90 % inactive \u00b7 contents while dragging",
                  "see-through while dragging \u00b7 window contents while dragging"):
         s = s.replace(json.dumps(text)[1:-1], "MAX-BEAUTY-TEXT")
-    # environment.d no longer gets the frame cap / DXVK_CONFIG (2026-11-20, on purpose, every card):
-    # the sign-in "when", file counts and the environment.d path in "files" are not compared
+    # environment.d no longer gets the frame cap / DXVK_CONFIG (2026-11-20) or OpenGL sync keys (2026-12-01, P1-28):
+    # the sign-in / launch-wrapper "when", file counts and the environment.d path in "files" are not compared
     s = s.replace(', "programs started after the next sign-in (environment.d)"', "")
+    s = s.replace(', "games started from now on (launch wrapper)"', "")
     # the wheel's new per-preset fields (2026-11-20, configurator): not in the baseline
     s = re.sub(r'"icon_file": null, ', "", s)
     s = re.sub(r', "show_text": true', "", s)
@@ -302,7 +303,7 @@ def norm_tree(tree):
     out = dict(tree)
     if ENVD in out:
         out[ENVD] = "\n".join(l for l in out[ENVD].split("\n")
-                              if not re.match(r"(%s)=" % "|".join(levers.ENVD_NEVER), l))
+                              if not re.match(r"(%s)=" % "|".join(levers.ENVD_RETIRE), l))
     for k in (US, MH):
         if k in out:
             out[k] = re.sub(r'\b(156|157)\b', 'AUTO_CAP', out[k])
@@ -331,15 +332,15 @@ for side, runpy in (("new", RUN), ("old", OLD_RUN)):
                           if c != ["nfua-power", "--plan"] and c[0] != "nfua-gamemode"
                           and not (len(c) >= 5 and c[0] == "xfconf-query" and c[4] in _BEAUTY_PROPS)]))
     if side == "new":
-        t.eq([c for c in standins.calls(top) if c[0] == "nfua-gamemode"], [],
-             "nvidia new: smooth leaves Game Mode untouched")
+        t.eq([c for c in standins.calls(top) if c[0] == "nfua-gamemode" and c[1:2] != ["--status"]], [],
+             "nvidia new: smooth leaves Game Mode untouched (read-only status check allowed)")
     results[side] = seq
 names = ["--plan smooth", "apply Max smoothness", "files after Max smoothness",
          "Normal", "files after Normal", "stand-in calls"]
 for i, label in enumerate(names):
     t.eq(results["new"][i], results["old"][i], "nvidia: %s identical to %s" % (label, BASELINE))
-e = json.loads(json.dumps(results["new"][2][1]))
-t.ok("__GL_SYNC_TO_VBLANK=1" in e[ENVD] and "vblank_mode" not in e[ENVD], "nvidia: __GL_SYNC_TO_VBLANK, no vblank_mode")
+rc_ge, ge, _ = run_json(env, "--game-env", "--json")
+t.eq((rc_ge, ge), (0, {}), "nvidia: Normal restores per-game V-Sync env to empty")
 
 # ---- every other tree: built-in presets apply and are put back ------------------------------
 print("--", "per card")
@@ -376,11 +377,13 @@ for n, keys in EXPECT.items():
         rc, res, err = run_json(env, "--apply", pid, "--quiet")
         t.eq((rc, res and res["ok"]), (0, True), "%s: %s applies cleanly" % (n, pid), err[-300:] + json.dumps(res)[-300:])
         e = envd(top)
-        got = {k for k in ("vblank_mode", "__GL_SYNC_TO_VBLANK") if k in e}
-        t.eq(got, keys, "%s: %s: OpenGL keys in environment.d" % (n, pid))
-        t.eq(e.get("vblank_mode"), gm, "%s: %s: vblank_mode=%s" % (n, pid, gm))
+        t.eq({k for k in ("vblank_mode", "__GL_SYNC_TO_VBLANK") if k in e}, set(),
+             "%s: %s: P1-28 no OpenGL keys in environment.d" % (n, pid))
+        rc_ge, ge, _ = run_json(env, "--game-env", "--json")
+        t.eq((rc_ge, set(ge.keys())), (0, keys), "%s: %s: per-game OpenGL keys via --game-env" % (n, pid))
+        t.eq(ge.get("vblank_mode"), gm, "%s: %s: vblank_mode=%s" % (n, pid, gm))
         if has_nv:
-            t.eq(e.get("__GL_SYNC_TO_VBLANK"), "0" if gm == "0" else "1", "%s: %s: __GL_SYNC_TO_VBLANK too" % (n, pid))
+            t.eq(ge.get("__GL_SYNC_TO_VBLANK"), "0" if gm == "0" else "1", "%s: %s: __GL_SYNC_TO_VBLANK too" % (n, pid))
         t.eq(e.get("DXVK_CONFIG"), None, "%s: %s: no DXVK_CONFIG in environment.d" % (n, pid))
         u = kvfile.read(os.path.join(top, "home", US), "py")
         t.eq(u.get("DXVK_CONFIG"), "dxgi.syncInterval=%s;d3d9.presentInterval=%s" % ((gm != "0") * 1, (gm != "0") * 1),

@@ -1494,6 +1494,11 @@ def main():
     lock = instance.lock(APP)
     if lock is None:
         return 0 if instance.hand_over(SOCK, "SHOW", wait=8) else 1
+    if not safety.gate():
+        try:
+            schedule.migrate_legacy(settings.load())
+        except (OSError, safety.Refused, ValueError):
+            pass
     app, win = build()
 
     def apply_setting(key, value):

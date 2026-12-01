@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
 from nfua_common.qt import widgets as qwidgets
 from nfua_common.qt import winstate as qws
 
-from .. import classify
+from .. import classify, harden_memory, wipe_bytearray
 from ..helper import HelperSession
 from . import kbd, look, shield
 
@@ -36,7 +36,10 @@ class PolkitAuthDialog(QDialog):
         self._submitting = False
         self._awaiting_pam_prompt = False
         self._destructive = classify.is_destructive(req.action_id, req.message, req.details)
+        self._requester = classify.resolve_requester(req.details)
         self._identities = classify.resolve_identities(req.identities)
+        if not self.demo:
+            harden_memory()
         self._helper = HelperSession(self)
         self._helper.prompt_requested.connect(self._on_pam_prompt)
         self._helper.error_message.connect(self._on_pam_error)
@@ -125,12 +128,54 @@ class PolkitAuthDialog(QDialog):
         self.app_badge.setTextFormat(Qt.TextFormat.PlainText)
         cl.addWidget(self.app_badge)
 
-        msg = (self.req.message or "").strip() or "Authentication is required to perform this action."
+        raw_msg = (self.req.message or "").strip()
+        polkit_msg = str((self.req.details or {}).get("polkit.message") or "").strip()
+        if polkit_msg and (not raw_msg or raw_msg.lower().startswith("authentication is required")):
+            msg = polkit_msg
+        else:
+            msg = raw_msg or polkit_msg or "Authentication is required to perform this action."
         self.msg_label = QLabel(msg, self.card)
         self.msg_label.setObjectName("actionMessage")
         self.msg_label.setTextFormat(Qt.TextFormat.PlainText)
         self.msg_label.setWordWrap(True)
         cl.addWidget(self.msg_label)
+
+        self.polkit_msg_label = None
+        if polkit_msg and polkit_msg != msg:
+            self.polkit_msg_label = QLabel(polkit_msg, self.card)
+            self.polkit_msg_label.setObjectName("polkitMessage")
+            self.polkit_msg_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.polkit_msg_label.setWordWrap(True)
+            cl.addWidget(self.polkit_msg_label)
+
+        req_exe = self._requester.get("exe", "")
+        req_comm = self._requester.get("comm", "")
+        req_pid = self._requester.get("pid")
+        req_text = ""
+        if req_exe and req_pid:
+            req_text = "Requested by: %s (PID %d)" % (req_exe, req_pid)
+        elif req_exe:
+            req_text = "Requested by: %s" % req_exe
+        elif req_comm and req_pid:
+            req_text = "Requested by: %s (PID %d)" % (req_comm, req_pid)
+        elif req_pid:
+            req_text = "Requested by: PID %d" % req_pid
+        self.requester_label = None
+        if req_text:
+            self.requester_label = QLabel(req_text, self.card)
+            self.requester_label.setObjectName("requesterLabel")
+            self.requester_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.requester_label.setWordWrap(True)
+            cl.addWidget(self.requester_label)
+
+        cmd_line = self._requester.get("command_line", "")
+        self.command_label = None
+        if cmd_line:
+            self.command_label = QLabel("Command: %s" % cmd_line, self.card)
+            self.command_label.setObjectName("commandLabel")
+            self.command_label.setTextFormat(Qt.TextFormat.PlainText)
+            self.command_label.setWordWrap(True)
+            cl.addWidget(self.command_label)
 
         rule = QFrame(self.card)
         rule.setObjectName("cardRule")
@@ -182,7 +227,7 @@ class PolkitAuthDialog(QDialog):
         dgrid.setContentsMargins(px(10), px(8), px(10), px(8))
         dgrid.setHorizontalSpacing(px(10))
         dgrid.setVerticalSpacing(px(4))
-        for r_idx, (dk, dv) in enumerate(classify.format_details(self.req.action_id, self.req.details)):
+        for r_idx, (dk, dv) in enumerate(classify.format_details(self.req.action_id, self.req.details, requester=self._requester)):
             kl = QLabel(dk + ":", self.details_pane)
             kl.setObjectName("detailKey")
             kl.setTextFormat(Qt.TextFormat.PlainText)
@@ -350,32 +395,49 @@ class PolkitAuthDialog(QDialog):
             self.info_banner.setVisible(False)
         self.adjustSize()
 
+    def _clear_secret_input(self):
+        n = len(self.secret_input.text())
+        if n > 0:
+            self.secret_input.blockSignals(True)
+            self.secret_input.setText("0" * n)
+            self.secret_input.clear()
+            self.secret_input.blockSignals(False)
+        else:
+            self.secret_input.clear()
+
     def _on_approve(self):
         if self._finished:
             return
-        secret = self.secret_input.text()
+        secret_text = self.secret_input.text()
         if self.demo:
             self.error_banner.setVisible(False)
             self.info_banner.setText("Preview mode: authorization dialog is ready (no system change).")
             self.info_banner.setVisible(True)
-            self.secret_input.clear()
+            self._clear_secret_input()
+            del secret_text
             self.adjustSize()
             return
+        secret_buf = bytearray(secret_text.encode("utf-8"))
+        del secret_text
+        self._clear_secret_input()
         if self._awaiting_pam_prompt:
             self._awaiting_pam_prompt = False
-            self.secret_input.clear()
             self._set_busy(True, "Verifying response...")
-            self._helper.submit_response(secret)
-            del secret
+            try:
+                self._helper.submit_response(secret_buf)
+            finally:
+                wipe_bytearray(secret_buf)
+                del secret_buf
             return
         if self._submitting:
+            wipe_bytearray(secret_buf)
+            del secret_buf
             return
         self.error_banner.setVisible(False)
         ident = self._selected_identity()
-        self.secret_input.clear()
         self._set_busy(True, "Verifying credentials...")
-        self._helper.start(ident["username"], self.req.cookie, initial_secret=secret)
-        del secret
+        self._helper.start(ident["username"], self.req.cookie, initial_secret=secret_buf)
+        del secret_buf
 
     def _on_pam_prompt(self, echo_on, prompt_text):
         if self._finished:
@@ -438,7 +500,7 @@ class PolkitAuthDialog(QDialog):
         self._finished = True
         self._helper.cancel(emit=False)
         self._kbd.close()
-        self.secret_input.clear()
+        self._clear_secret_input()
         self.hide()
         if notify_parent and self._on_done is not None:
             self._on_done(self.req, bool(ok), reason)

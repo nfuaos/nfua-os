@@ -163,6 +163,28 @@ def load_warning_for(bg_pct):
     return None
 
 
+_COMPILER_VERSION = None
+
+
+def compiler_version():
+    """Return first line of `gcc --version` / `cc --version` (cached)."""
+    global _COMPILER_VERSION
+    if _COMPILER_VERSION is not None:
+        return _COMPILER_VERSION
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if not cc:
+        _COMPILER_VERSION = ""
+        return _COMPILER_VERSION
+    try:
+        r = subprocess.run([cc, "--version"], capture_output=True, text=True,
+                           timeout=5, stdin=subprocess.DEVNULL)
+        first = (r.stdout or "").splitlines()[0].strip() if r.stdout else ""
+        _COMPILER_VERSION = first[:120]
+    except (OSError, subprocess.SubprocessError, IndexError):
+        _COMPILER_VERSION = ""
+    return _COMPILER_VERSION
+
+
 def build_hash():
     """Return public SHA-256 digest of core_binary() + INDEX_VERSION (zero embedded secrets)."""
     h = hashlib.sha256()
@@ -220,6 +242,7 @@ def run_all(quick=False, mount_path=None, progress_cb=None):
         "background_cpu_pct": bg_pct,
         "load_warning": load_warning_for(bg_pct),
         "build_hash": build_hash(),
+        "compiler": compiler_version(),
         "specs": specs,
         **scored,
     }

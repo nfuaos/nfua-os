@@ -38,6 +38,7 @@ from PyQt6.QtWidgets import QApplication, QMenu  # noqa: E402
 from nfua_overlay import bench, settings, stats  # noqa: E402
 from nfua_overlay.ui import look  # noqa: E402
 from nfua_overlay.ui import panel as panel_mod  # noqa: E402
+from nfua_overlay.ui import splash as splash_mod  # noqa: E402
 
 t = Checks("panel offscreen")
 
@@ -126,6 +127,18 @@ try:
     t.eq([w for w in app.topLevelWidgets() if w.isVisible()], [p], "single visible top-level window only")
     for k in ("replay", "record", "fps_cap", "fps_cap_menu", "vsync", "hud", "clips", "mic", "shot", "settings"):
         t.ok(not p.tiles[k].icon().isNull(), "tile %s has a crisp icon" % k)
+    # Repolished Alt+Z layout: fps_cap_menu is a full-width inline bottom pill (not a narrow side sliver)
+    cap_g = p.tiles["fps_cap"].geometry()
+    sub_g = p.tiles["fps_cap_menu"].geometry()
+    t.ok(sub_g.width() == cap_g.width() and sub_g.y() >= cap_g.y() + cap_g.height(),
+         "FPS Cap Presets pill sits cleanly below FPS Cap at full tile width (no side sliver)",
+         ((cap_g.x(), cap_g.y(), cap_g.width(), cap_g.height()),
+          (sub_g.x(), sub_g.y(), sub_g.width(), sub_g.height())))
+    t.ok("&&" in p.tiles["hud"].text() and "  " not in p.tiles["hud"].text().splitlines()[0],
+         "HUD & Bench escapes ampersand cleanly (no double-space mnemonic glitch)", p.tiles["hud"].text())
+    t.eq(p.tile_hints["record"][0].text(), "Alt+F9", "Record tile shows configured Alt+F9 hotkey hint")
+    t.eq(p.tile_hints["replay"][0].text(), "Alt+F10", "Replay tile shows configured Alt+F10 hotkey hint")
+    t.eq(p.tile_hints["hud"][0].text(), "Alt+R", "HUD tile shows configured Alt+R hotkey hint")
 
     # 2. GPU stats pill visibility toggle
     t.ok(p.gpu_badge.isVisible() and "55 \u00b0C" in p.stats.text() and "42 %" in p.stats.text() and "135 W" in p.stats.text(),
@@ -294,6 +307,86 @@ try:
     t.eq(stats.bench_settings()["vsync"], vs_before, "readonly blocks live vsync writes")
     p_ro.close_panel()
     p.close_panel()
+
+    # 9. Corner Splash Cards (click-through, non-focus-stealing, all 10 event cards + auto-dismiss)
+    sm = splash_mod.SplashManager(lk)
+    samples = [
+        ("recording_started", {"game": "Test Game"}, "Recording started", "Alt+F9"),
+        ("recording_saved", {"path": "/tmp/Test Game 2026.mkv", "seconds": 42}, "Recording saved", "0:42"),
+        ("replay_saved", {"path": "/tmp/Test Game replay.mkv", "seconds": 120}, "Instant Replay saved", "2 min"),
+        ("replay_on", {"waiting": False}, "Instant Replay ON", "2 min"),
+        ("replay_off", {}, "Instant Replay OFF", "stopped"),
+        ("screenshot_saved", {"path": "/tmp/Shot.png"}, "Screenshot saved", "Shot.png"),
+        ("mic_muted", {}, "Mic muted", "Alt+F8"),
+        ("mic_live", {}, "Mic live", "Microphone active"),
+        ("bench_started", {"label": "no cap"}, "Benchmark started", "Alt+Shift+F2"),
+        ("bench_saved", {"avg_fps": "144", "low1_fps": "112"}, "Benchmark saved", "144 avg"),
+    ]
+    for kind, kw, want_title, want_sub in samples:
+        spec = sm.show_event(kind, duration_ms=120, **kw)
+        app.processEvents()
+        st_sp = sm.state()
+        t.ok(st_sp["visible"] and st_sp["title"] == want_title and want_sub in st_sp["subtitle"],
+             "splash %s shows %r / %r" % (kind, want_title, want_sub), (spec, st_sp))
+        t.ok(bool(sm.card.windowFlags() & Qt.WindowType.WindowTransparentForInput)
+             and bool(sm.card.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+             and sm.card.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+             and sm.card.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents),
+             "splash %s is click-through and non-focus-stealing" % kind)
+    import time as _time
+    _time.sleep(0.20)
+    app.processEvents()
+    t.ok(not sm.state()["visible"], "splash card auto-dismisses cleanly after timer")
+    sm.hide_now()
+
+    # 10. Actions.bench_toggle() uses direct in-process SplashManager (never instance.ask self-deadlock)
+    from nfua_overlay import hotkeys as _hk  # noqa: E402
+    from nfua_overlay.ui import app as app_mod  # noqa: E402
+    ask_calls = []
+
+    def spy_ask(sock, line, timeout=0.5):
+        ask_calls.append((sock, line))
+        return None
+
+    instance.ask = spy_ask
+    os.makedirs(os.path.dirname(_hk.panel_sock()), exist_ok=True)
+    open(_hk.panel_sock(), "w").close()
+    try:
+        class _DummyShell:
+            splash = sm
+
+            def splash_for_command(self, line, res):
+                app_mod.Shell.splash_for_command(self, line, res)
+
+        dsh = _DummyShell()
+        actions = app_mod.Actions(dsh)
+        os.makedirs(stats.bench_logs_dir(), exist_ok=True)
+        # Start benchmark via Actions.bench_toggle() -> bench_started splash without instance.ask
+        actions.bench_toggle()
+        app.processEvents()
+        t.eq(sm.state()["kind"], "bench_started", "Actions.bench_toggle() shows bench_started splash directly")
+        t.eq([c for c in ask_calls if "SPLASH" in c[1]], [],
+             "Actions.bench_toggle() never calls instance.ask(panel_sock, SPLASH) on Qt main thread", ask_calls)
+        # Drop a fake MangoHud frame log and stop benchmark -> bench_saved splash directly
+        log_csv = os.path.join(stats.bench_logs_dir(), "TestGame_2026-12-01_12-00-00.csv")
+        with open(log_csv, "w") as f:
+            f.write("os,cpu\nLinux,CPU\nfps,frametime,elapsed\n" + "".join("120.0,8.333,0\n" for _ in range(20)))
+        actions.bench_toggle()
+        app.processEvents()
+        t.eq(sm.state()["kind"], "bench_saved", "Actions.bench_toggle() stop shows bench_saved splash directly")
+        t.eq([c for c in ask_calls if "SPLASH" in c[1]], [],
+             "Actions.bench_toggle() stop never calls instance.ask(panel_sock, SPLASH)", ask_calls)
+        # splash_for_command uses effective_replay_seconds when capped
+        dsh.splash_for_command("REPLAY on", {"replay": True, "effective_replay_seconds": 60, "replay_capped": True})
+        app.processEvents()
+        t.ok("1 min" in sm.state()["subtitle"],
+             "splash_for_command('REPLAY on') uses effective capped seconds", sm.state())
+        sm.hide_now()
+    finally:
+        try:
+            os.unlink(_hk.panel_sock())
+        except OSError:
+            pass
 finally:
     instance.ask = real_ask
     os.environ.pop("NFUA_OVERLAY_READONLY", None)

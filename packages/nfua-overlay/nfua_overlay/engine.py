@@ -239,6 +239,13 @@ class Engine:
         self.quit_flag = threading.Event()
         self.wake = threading.Event()
         self.first_run = True
+        self._last_state_json = None
+        self._last_state_path = None
+        self.effective_replay_seconds = None
+        self.replay_capped = False
+
+    def _effective_replay_seconds(self, s=None):
+        return plan.capped_replay_seconds(s or self.s(), self.env)
 
     # ---- settings
     def s(self):
@@ -344,12 +351,15 @@ class Engine:
         self.ring.refresh()
         self.ring.restart_list()
         s = self.s()
+        eff_secs, was_capped, _cap = self._effective_replay_seconds(s)
+        self.effective_replay_seconds = eff_secs
+        self.replay_capped = was_capped
         s = dict(s, mic=self.mic_wanted(s), mic_muted=self.mic_muted)
         if backend_choice(s, self.env) == "gsr":
             b = gsr.GsrBackend(self.spawner, lambda path, kind: self.files_q.put((path, kind)))
             try:
                 incoming = os.path.join(settings.clips_root(s, self.env), ".nfua-overlay-incoming")
-                b.start(s, self.display, size, incoming, s["replay_seconds"],
+                b.start(s, self.display, size, incoming, eff_secs,
                         os.path.join(state_dir(), "capture.log"))
                 self.backend = b
                 self.applies_later = False
@@ -389,6 +399,8 @@ class Engine:
         self.unneeded_since = None
         self.stop_deadline = None
         self.stop_when_idle = False
+        self.effective_replay_seconds = None
+        self.replay_capped = False
 
     def _restart_capture(self, why):
         self._stop_capture()
@@ -428,17 +440,35 @@ class Engine:
                 item = {"kind": kind, "game": g, "t": time.time(), "seconds": None,
                         "out": self._clip_path(g, kind)}
             titles = self.titles()
-            container = self.s()["container"]
+            s_now = self.s()
+            container = s_now["container"]
+            min_free = s_now["min_free_gb"] * 1e9
         out = item["out"]
         try:
             os.makedirs(os.path.dirname(out), exist_ok=True)
-            ok, res = ring.join([path], out, container, ffmpeg=plan.ffmpeg_bin(self.env),
-                                workdir=os.path.dirname(path), titles=titles)
-            if ok:
-                os.unlink(path)
-            else:                                        # keep gsr's own file, just move it
+            ext = os.path.splitext(path)[1].lstrip(".").lower()
+            same_ext = ext == container.lower()
+            need_copy = True
+            if same_ext and (not titles or (container == "mkv" and ring.mkv_set_titles_inplace(path, titles))
+                             or ring.titles_match(path, titles, ffmpeg=plan.ffmpeg_bin(self.env))):
                 shutil.move(path, out)
-                ok = True
+                ok, res, need_copy = True, out, False
+            elif same_ext:
+                try:
+                    fsize = os.path.getsize(path)
+                    if shutil.disk_usage(os.path.dirname(out)).free < fsize + min_free:
+                        shutil.move(path, out)
+                        ok, res, need_copy = True, out, False
+                except OSError:
+                    pass
+            if need_copy:
+                ok, res = ring.join([path], out, container, ffmpeg=plan.ffmpeg_bin(self.env),
+                                    workdir=os.path.dirname(path), titles=titles)
+                if ok and os.path.exists(path):
+                    os.unlink(path)
+                elif not ok:                                 # keep gsr's own file, just move it
+                    shutil.move(path, out)
+                    ok = True
         except OSError as e:
             ok, res = False, str(e)
         with self.lock:
@@ -491,9 +521,11 @@ class Engine:
                 self.focus_dirty = True
                 self.check_game()
                 if not self._replay_wants_capture():
+                    eff_secs, was_capped, _cap = self._effective_replay_seconds()
                     self.event("replay", "Instant replay ON \u00b7 starts when a game is in front" + self.mic_note())
                     self.wake.set()
-                    return {"replay": True, "waiting": True}
+                    return {"replay": True, "waiting": True,
+                            "effective_replay_seconds": eff_secs, "replay_capped": was_capped}
                 if not (self.backend and self.backend.alive()):
                     try:
                         self._start_capture()
@@ -502,8 +534,10 @@ class Engine:
                         self.last_error = str(e)
                         self.event("error", "Instant replay did not start: %s" % e)
                         raise
-                self.event("replay", "Instant replay ON \u00b7 keeping the last %s%s" %
-                           (length_text(self.s()["replay_seconds"]), self.mic_note()))
+                eff_secs = self.effective_replay_seconds or self._effective_replay_seconds()[0]
+                cap_note = " (5%% RAM cap)" if self.replay_capped else ""
+                self.event("replay", "Instant replay ON \u00b7 keeping the last %s%s%s" %
+                           (length_text(eff_secs), cap_note, self.mic_note()))
             else:
                 self.replay_on = False
                 self.game = None
@@ -522,7 +556,11 @@ class Engine:
                     self._clear_ring()
                 self.event("replay", "Instant replay OFF")
             self.wake.set()
-            return {"replay": self.replay_on}
+            res = {"replay": self.replay_on}
+            if self.replay_on:
+                res["effective_replay_seconds"] = self.effective_replay_seconds or self._effective_replay_seconds()[0]
+                res["replay_capped"] = self.replay_capped
+            return res
 
     def _clear_ring(self):
         if not self.holds:
@@ -543,7 +581,8 @@ class Engine:
                 self.pending.append({"kind": "replay", "out": out, "game": g, "t": time.time(), "seconds": want})
                 self.busy[out] = "saving"
                 return {"saving": out, "seconds": want, "game": g, "backend": "gsr"}
-            seconds = float(seconds or s["replay_seconds"])
+            eff_secs = self.effective_replay_seconds or self._effective_replay_seconds(s)[0]
+            seconds = float(seconds or eff_secs)
             self.ring.refresh()
             idx = self.ring.pick(seconds)
             cur = self.ring.current()
@@ -899,7 +938,8 @@ class Engine:
             protect = [self.rec["next"]] if self.rec else []
             protect += [r["next"] for r in self.finishing]
             protect += list(self.holds.values())
-            keep = self.s()["replay_seconds"] if self.replay_on else 0
+            eff_secs = self.effective_replay_seconds or self._effective_replay_seconds()[0]
+            keep = eff_secs if self.replay_on else 0
             self.ring.prune(keep + plan.SEGMENT_SECONDS, protect_from=min(protect) if protect else None)
             if self._needed() or self.busy or self.finishing:
                 self.idle_since = time.monotonic()
@@ -918,15 +958,20 @@ class Engine:
 
     def _status(self):
         s = self.s()
+        eff_secs, was_capped, cap_bytes = self._effective_replay_seconds(s)
+        eff_secs = self.effective_replay_seconds or eff_secs
+        eff_ring_bytes = int(plan.bytes_per_second(s) * (eff_secs + plan.SEGMENT_SECONDS))
         st = {"replay": self.replay_on, "recording": self.rec is not None,
               "capturing": bool(self.backend and self.backend.alive()),
               "mic_muted": self.mic_muted, "display": self.display,
               "ring_seconds": round(self._gsr_ring_seconds() if self.is_gsr() else self.ring.seconds(), 1),
-              "ring_bytes": int(plan.ring_bytes(s) * min(1.0, self._gsr_ring_seconds() / max(1, s["replay_seconds"])))
+              "ring_bytes": int(eff_ring_bytes * min(1.0, self._gsr_ring_seconds() / max(1, eff_secs)))
               if self.is_gsr() else self.ring.bytes(), "backend": self.backend.name if self.backend else None,
               "backend_choice": backend_choice(s, self.env), "gpu": _gpu_summary(self.env), "applies_later": self.applies_later,
               "game": self.game["name"] if self.game else None, "mic_open": self.mic_open(),
               "waiting": bool(self.replay_on and not self._replay_wants_capture()), "replay_mode": s["replay_mode"],
+              "effective_replay_seconds": eff_secs, "replay_capped": bool(self.replay_capped or was_capped),
+              "replay_ram_cap_bytes": cap_bytes,
               "hotkeys_enabled": bool(s.get("hotkeys_enabled", False)),
               "ring_dir": self.ring.dir, "busy": dict(self.busy), "last_saved": self.last_saved,
               "last_error": self.last_error, "seq": self.seq, "stopping": self.quit_flag.is_set()}
@@ -940,10 +985,12 @@ class Engine:
     def _gsr_ring_seconds(self):
         if not self.capture_since or not self.replay_on:
             return 0.0
-        return min(time.monotonic() - self.capture_since, self.s()["replay_seconds"])
+        eff_secs = self.effective_replay_seconds or self._effective_replay_seconds()[0]
+        return min(time.monotonic() - self.capture_since, eff_secs)
 
     def _write_state(self):
-        """$XDG_RUNTIME_DIR/nfua/overlay/state.json for readers (status dot, taskbar)."""
+        """$XDG_RUNTIME_DIR/nfua/overlay/state.json for readers (status dot, taskbar).
+        Writes only when the serialized state actually changed (zero steady-state writes/min)."""
         try:
             d = paths.runtime_dir(SHORT, create=True)
             p = os.path.join(d, "state.json")
@@ -955,10 +1002,15 @@ class Engine:
                     "hotkeys_enabled": bool(s.get("hotkeys_enabled", False)),
                     "mic_muted": self.mic_muted, "pid": os.getpid(), "seq": self.seq,
                     "event": self.events[-1] if self.events else None}
+            payload = json.dumps(data, ensure_ascii=False)
+            if payload == self._last_state_json and p == self._last_state_path:
+                return
             tmp = p + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
+                f.write(payload)
             os.replace(tmp, p)
+            self._last_state_json = payload
+            self._last_state_path = p
         except OSError:
             pass
 
@@ -1010,6 +1062,8 @@ class Engine:
             os.unlink(os.path.join(paths.runtime_dir(SHORT), "state.json"))
         except OSError:
             pass
+        self._last_state_json = None
+        self._last_state_path = None
         if not fast:
             self.spawner.close()
 

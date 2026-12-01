@@ -52,6 +52,29 @@ rows = classify.format_details("io.github.nfuaos.diskmgmt.format", {"device": "/
 t.eq(rows[0], ("Action ID", "io.github.nfuaos.diskmgmt.format"), "details first row is Action ID")
 t.ok(("Device", "/dev/nvme0n1p3") in rows, "details includes formatted device key")
 
+# X-1 / J-4: requester executable resolution, pkexec env unwrapping, polkit.message classification
+t.eq(
+    classify.friendly_app_name(
+        "org.freedesktop.policykit.exec",
+        {"program": "/usr/bin/env", "command-line": "/usr/bin/env FOO=bar -u BAZ /tmp/custom-tool --flag"},
+    ),
+    "custom-tool",
+    "friendly_app_name unwraps pkexec env instead of showing ENV",
+)
+t.ok(
+    classify.is_destructive("io.github.nfuaos.helper.run", "", {"polkit.message": "Wipe disk /dev/sdb"}),
+    "is_destructive inspects details['polkit.message']",
+)
+req_self = classify.resolve_requester({"polkit.subject-pid": str(os.getpid()), "command-line": "/usr/bin/env /bin/true"})
+t.eq(req_self["pid"], os.getpid(), "resolve_requester extracts subject PID")
+t.eq(req_self["exe"], os.path.realpath(sys.executable), "resolve_requester reads /proc/<pid>/exe")
+t.eq(req_self["command_line"], "/usr/bin/env /bin/true", "resolve_requester preserves full command-line")
+for bad_pid in ("²", "١٢٣", "-5", "0", "abc"):
+    req_bad = classify.resolve_requester({"polkit.subject-pid": bad_pid})
+    t.eq((req_bad["pid"], req_bad["exe"]), (None, ""), "resolve_requester ignores invalid/non-ASCII PID %r" % bad_pid)
+rows_req = classify.format_details("org.freedesktop.policykit.exec", {"polkit.subject-pid": str(os.getpid())})
+t.ok(any(k == "Requester" and req_self["exe"] in v for k, v in rows_req), "format_details includes Requester executable row", rows_req)
+
 # ------------------------------------------------------------------ 2. Qt event loop setup (offscreen)
 from PyQt6.QtCore import QCoreApplication, QEventLoop, QTimer  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
@@ -209,12 +232,70 @@ try:
     t.ok(is_test_mode(), "is_test_mode True with NFUA_POLKIT_TEST=1 and non-:0 NFUA_HIDDEN_DISPLAY")
     t.eq(agent.PolkitAgentService().bus_address, "unix:path=/tmp/fake-bus", "NFUA_POLKIT_BUS_ADDRESS honored in test mode")
     t.eq(agent._resolve_session_id(None), None, "NFUA_POLKIT_FORCE_PROCESS_SUBJECT honored in test mode")
+
+    # X-4 / J-3: packaged entry under /usr/ never honors test switches even with harness/env flags set
+    os.environ["NFUA_HARNESS"] = "hidden"
+    t.ok(not is_test_mode(entry="/usr/bin/nfua-polkit-agent"), "packaged /usr/bin entry ignores NFUA_POLKIT_TEST and harness")
+    t.ok(not is_test_mode(entry="/usr/lib/nfua/nfua-polkit-agent/run.py"), "packaged /usr/lib entry ignores NFUA_POLKIT_TEST and harness")
 finally:
     for k, v in saved_env.items():
         if v is None:
             os.environ.pop(k, None)
         else:
             os.environ[k] = v
+
+# J-5: harden_memory sets RLIMIT_CORE=0 and PR_SET_DUMPABLE=0, and HelperSession wipes bytearray buffers
+harden_probe = subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        (
+            "import ctypes, resource, sys; "
+            "sys.path.insert(0, %r); "
+            "import nfua_polkit_agent.wire; "
+            "from nfua_polkit_agent import harden_memory; "
+            "ok = harden_memory(force=True); "
+            "lim = resource.getrlimit(resource.RLIMIT_CORE); "
+            "dump = ctypes.CDLL('libc.so.6').prctl(3, 0, 0, 0, 0); "
+            "print(ok, lim[0], lim[1], dump); "
+            "sys.exit(0 if (ok and lim == (0, 0) and dump == 0) else 1)"
+        ) % ROOT,
+    ],
+    capture_output=True,
+    text=True,
+    timeout=5,
+)
+t.eq(harden_probe.returncode, 0, "harden_memory(force=True) sets RLIMIT_CORE=(0,0) and PR_SET_DUMPABLE=0", harden_probe.stdout + harden_probe.stderr)
+
+# P1: packaged /usr/ entry must harden even when NFUA_HARNESS=1 and NFUA_HIDDEN_DISPLAY are set
+harden_pkg_env = dict(os.environ, NFUA_HARNESS="1", NFUA_HIDDEN_DISPLAY=":105")
+harden_pkg_probe = subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        (
+            "import ctypes, resource, sys; "
+            "sys.path.insert(0, %r); "
+            "import nfua_polkit_agent.wire; "
+            "from nfua_polkit_agent import harden_memory; "
+            "ok = harden_memory(entry='/usr/bin/nfua-polkit-agent'); "
+            "lim = resource.getrlimit(resource.RLIMIT_CORE); "
+            "dump = ctypes.CDLL('libc.so.6').prctl(3, 0, 0, 0, 0); "
+            "print(ok, lim[0], lim[1], dump); "
+            "sys.exit(0 if (ok and lim == (0, 0) and dump == 0) else 1)"
+        ) % ROOT,
+    ],
+    env=harden_pkg_env,
+    capture_output=True,
+    text=True,
+    timeout=5,
+)
+t.eq(harden_pkg_probe.returncode, 0, "harden_memory(entry='/usr/bin/...') never skips under NFUA_HARNESS=1", harden_pkg_probe.stdout + harden_pkg_probe.stderr)
+
+secret_buf = bytearray(b"top-secret-pw-99")
+res_wipe, _, _, _ = run_helper_session("tester", "cookie-wipe", secret=secret_buf)
+t.eq(res_wipe, [(True, "")], "HelperSession accepts mutable bytearray secret")
+t.eq(secret_buf, bytearray(len(secret_buf)), "HelperSession zero-wipes bytearray secret buffer after send")
 
 # ------------------------------------------------------------------ 4. HelperSession via Unix socket stand-in
 sock_path = os.path.join(work, "agent-helper.sock")

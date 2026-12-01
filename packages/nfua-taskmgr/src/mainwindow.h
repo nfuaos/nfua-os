@@ -1,7 +1,9 @@
 #pragma once
 #include "tabs.h"
+#include <QAbstractNativeEventFilter>
 #include <QMainWindow>
 #include <QSystemTrayIcon>
+#include <memory>
 
 class QListWidget;
 class QTabWidget;
@@ -62,6 +64,9 @@ private:
     QByteArray testCommand(const QStringList &args);
     void acceptClient();
     void finishDeferred();
+    void ensureVisibilityWatch();
+    void updateBusyMarker();
+    bool effectivelyVisible() const;
 
     Core &core;
     QTabWidget *tabs = nullptr;
@@ -85,13 +90,20 @@ private:
     QAction *topAction = nullptr, *groupAction = nullptr;
     QVector<QAction *> speedActions;
     bool fewer = false, quitting = false, testMode = false;
+    bool windowObscured = false, fullscreenCovered = false, modalBlocked = false;
+    quint32 watchedWinId = 0;
+    QTimer *obscuredPollTimer = nullptr;
+    std::unique_ptr<QAbstractNativeEventFilter> x11Filter;
     int summary = 0;
     int listenFd = -1;
     QSocketNotifier *listenNotifier = nullptr;
     QVector<int> deferredFds;
-    QString sockPath;
+    QString sockPath, busyPath;
     float trayDrawn = -100;
     qint64 trayAt = 0;
+    QByteArray lastTrayPixels;
+    QString lastTrayTip;
+    int trayIconSets = 0, trayTipSets = 0;
     // stall detector (tests / NFUA_TASKMGR_STALL_LOG)
     QTimer *stallTimer = nullptr;
     QElapsedTimer stallClock;

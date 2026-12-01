@@ -71,24 +71,28 @@ def _read_pactl():
 _chosen = []
 
 
-def backend():
-    """The tool that answers, remembered for this process (a key is one process)."""
-    if _chosen:
-        return _chosen[0]
+def _probe():
     forced = os.environ.get("NFUA_OSD_AUDIO")
     order = [forced] if forced in ("wpctl", "pactl") else ["wpctl", "pactl"]
     for b in order:
-        if (_read_wpctl if b == "wpctl" else _read_pactl)() is not None:
+        r = (_read_wpctl if b == "wpctl" else _read_pactl)()
+        if r is not None:
             _chosen.append(b)
-            return b
-    return None                       # not remembered: a device may appear (headphones in)
+            return b, r
+    return None, None                       # not remembered: a device may appear (headphones in)
+
+
+def backend():
+    """The tool that answers, remembered for this process."""
+    if _chosen:
+        return _chosen[0]
+    return _probe()[0]
 
 
 def read():
-    b = backend()
-    if b is None:
-        return None
-    return _read_wpctl() if b == "wpctl" else _read_pactl()
+    if _chosen:
+        return _read_wpctl() if _chosen[0] == "wpctl" else _read_pactl()
+    return _probe()[1]
 
 
 def next_level(level, step, up):
@@ -123,27 +127,42 @@ def _write_mute(on):
         _run("set-mute", SINK, "1" if on else "0")
 
 
-def key(action, step=2):
+def apply_actions(now, actions, step=2):
+    """Apply a sequence of volume actions ('up'|'down'|'mute') to NOW=(level, muted).
+    Returns (new_level, new_muted, (orig_level, orig_muted)) or None."""
+    if now is None or not actions:
+        return None
+    level, muted = now
+    orig = (level, muted)
+    for action in actions:
+        if action == "mute":
+            muted = not muted
+        elif action in ("up", "down"):
+            level = next_level(level, step, action == "up")
+            if action == "up" and muted:      # classic: volume up unmutes
+                muted = False
+    return level, muted, orig
+
+
+def key_batch(actions, step=2):
+    """Apply a coalesced burst of ACTIONS under the volume lock with at most one write."""
     fd = _lock()
     try:
-        now = read()
-        if now is None:
+        res = apply_actions(read(), actions, step)
+        if res is None:
             return None
-        level, muted = now
-        if action == "mute":
-            _write_mute(not muted)
-            muted = not muted
-        else:
-            new = next_level(level, step, action == "up")
-            if new != level:
-                _write_level(new)
-                level = new
-            if action == "up" and muted:      # classic: volume up unmutes
-                _write_mute(False)
-                muted = False
+        level, muted, orig = res
+        if level != orig[0]:
+            _write_level(level)
+        if muted != orig[1]:
+            _write_mute(muted)
         return level, muted
     finally:
         os.close(fd)
+
+
+def key(action, step=2):
+    return key_batch([action], step)
 
 
 def set_level(level):

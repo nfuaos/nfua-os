@@ -66,15 +66,33 @@ def has_symtab(elf_path: str) -> bool:
     return any(" .symtab " in line or " .debug_" in line for line in r.stdout.splitlines())
 
 
+def list_source_files() -> list[str]:
+    if os.path.exists(os.path.join(HERE, ".git")):
+        r = subprocess.run(
+            ["git", "-C", HERE, "ls-files", "-z"],
+            capture_output=True,
+            check=True,
+            env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"),
+        )
+        return sorted(p for p in r.stdout.decode(errors="replace").split("\0") if p)
+    rels = []
+    for root, dirs, files in os.walk(HERE):
+        rel_root = os.path.relpath(root, HERE)
+        if rel_root == ".":
+            dirs[:] = [d for d in dirs if d not in (".git", "build", "build32", "logs", "__pycache__")]
+        elif rel_root == "tests":
+            dirs[:] = [d for d in dirs if d not in ("bin", "__pycache__")]
+        else:
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for n in files:
+            if n.endswith((".pyc", ".so", ".o")):
+                continue
+            rels.append(n if rel_root == "." else os.path.join(rel_root, n))
+    return sorted(rels)
+
+
 def copy_tracked_tree(dst: str) -> None:
-    r = subprocess.run(
-        ["git", "-C", HERE, "ls-files", "-z"],
-        capture_output=True,
-        check=True,
-        env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"),
-    )
-    rels = [p for p in r.stdout.decode(errors="replace").split("\0") if p]
-    for rel in rels:
+    for rel in list_source_files():
         src_p = os.path.join(HERE, rel)
         dst_p = os.path.join(dst, rel)
         os.makedirs(os.path.dirname(dst_p), exist_ok=True)
@@ -234,7 +252,7 @@ def main() -> int:
         rep = packaging.check_repo(HERE)
         unexpected_pkg_problems = [
             p for p in rep["problems"]
-            if p != "packaging/copyright: unknown file (only package.toml, preinst, postinst, prerm, postrm)"
+            if not p.startswith("packaging/copyright: unknown file ")
         ]
         t.eq(unexpected_pkg_problems, [], "packaging/package.toml has 0 unexpected problems")
         t.eq(
@@ -304,7 +322,8 @@ def main() -> int:
                 "root COPYING detected as GPL-2.0",
                 root_info,
             )
-            tracked = lic_mod.tracked(HERE)
+            in_git = os.path.exists(os.path.join(HERE, ".git"))
+            tracked = lic_mod.tracked(HERE) if in_git else list_source_files()
             shipped = lic_mod.shipped(
                 tracked,
                 extra=("CMakeLists.txt", "src/", "build/", "build32/", "install.py"),
@@ -316,16 +335,17 @@ def main() -> int:
             t.eq(classified["unknown"], [], "0 unknown-licence tracked files")
             t.eq(classified["root_licence"], "GPL-2.0", "classified root_licence is GPL-2.0")
 
-            bad_tracked = [
-                f for f in tracked
-                if f.startswith(("build/", "build32/", "logs/", "tests/bin/")) or f.endswith((".so", ".o"))
-            ]
-            t.eq(bad_tracked, [], "no build/logs/ELF artifacts tracked in git")
-            elf_tracked = [
-                f for f in tracked
-                if os.path.isfile(os.path.join(HERE, f)) and read_bytes(os.path.join(HERE, f))[:4] == b"\x7fELF"
-            ]
-            t.eq(elf_tracked, [], "0 tracked ELF files in git")
+            if in_git:
+                bad_tracked = [
+                    f for f in tracked
+                    if f.startswith(("build/", "build32/", "logs/", "tests/bin/")) or f.endswith((".so", ".o"))
+                ]
+                t.eq(bad_tracked, [], "no build/logs/ELF artifacts tracked in git")
+                elf_tracked = [
+                    f for f in tracked
+                    if os.path.isfile(os.path.join(HERE, f)) and read_bytes(os.path.join(HERE, f))[:4] == b"\x7fELF"
+                ]
+                t.eq(elf_tracked, [], "0 tracked ELF files in git")
 
         # M-110/M-126 automation gate checks on mutating --install/--undo
         inst_loader = importlib.machinery.SourceFileLoader("lgc_install", os.path.join(HERE, "install.py"))

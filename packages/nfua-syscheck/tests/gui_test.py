@@ -61,6 +61,21 @@ win.resize(lk.px(980), lk.px(660))
 win.show()
 QApplication.processEvents()
 
+# P2-04: run_all_scans returns immediately (non-blocking) and completes all 5 tabs on worker threads
+t0_scan = time.monotonic()
+win.run_all_scans()
+scan_call_dt = time.monotonic() - t0_scan
+t.ok(scan_call_dt < 0.25, "P2-04: run_all_scans does not block the Qt main thread", scan_call_dt)
+scan_deadline = 0
+while win.is_scanning() and scan_deadline < 200:
+    QApplication.processEvents()
+    time.sleep(0.05)
+    scan_deadline += 1
+QApplication.processEvents()
+t.ok(not win.is_scanning(), "P2-04: background scans complete cleanly")
+t.ok({"processes", "hw_audit", "gpu_display", "audio_net", "storage_mem", "shell"} <= set(win.data),
+     "P2-04: all 5 diagnostic tabs populated win.data asynchronously", sorted(win.data))
+
 t.ok(win.isVisible(), "SystemCheckWindow visible")
 t.eq(win.nav.count(), 5, "5 diagnostic tabs listed")
 t.ok(not win.chk_watchdog.isChecked(), "background watchdog checkbox is OFF by default")
@@ -138,11 +153,54 @@ t.ok(not win._ram_running, "Quick Live RAM Test finished without hanging")
 t.ok("Passed" in win.ram_test_lbl.text() or "Skipped" in win.ram_test_lbl.text(),
      "Quick Live RAM Test updated status", win.ram_test_lbl.text())
 
-# Test Support Report text generation (privacy scrubbed)
+# Test Support Report text generation (privacy scrubbed) and portal filedialog.save usage
 win.nav.setCurrentRow(4)
 QApplication.processEvents()
 rep = ui_app.shell_report.build_support_report(win.data)
 t.ok("NFUA OS System Check Support Report" in rep, "Support Report generated cleanly")
+
+saved_report_path = os.path.join(_sr, "exported-report.txt")
+orig_fd_save = ui_app.filedialog.save
+orig_qmb_info = ui_app.QMessageBox.information
+ui_app.filedialog.save = lambda *_a, **_kw: saved_report_path
+ui_app.QMessageBox.information = lambda *_a, **_kw: ui_app.QMessageBox.StandardButton.Ok
+try:
+    win._save_support_report()
+finally:
+    ui_app.filedialog.save = orig_fd_save
+    ui_app.QMessageBox.information = orig_qmb_info
+t.ok(os.path.isfile(saved_report_path) and "Support Report" in open(saved_report_path, encoding="utf-8").read(),
+     "P2-04: _save_support_report uses filedialog.save and writes report atomically")
+
+# P2-04: _restart_failed_service picks up stopped shell residents when failed systemd units are empty
+win.data["shell"] = {
+    "doctor": {"ok": False, "summary": "1 issue", "lines": [], "stopped_residents": ["taskbar"]},
+    "failed_units": {"user": [], "system": []},
+    "crashes": [],
+}
+restarted_targets = []
+orig_gate_svc = ui_app.safety.gate
+orig_qmb_q = ui_app.QMessageBox.question
+orig_restart_svc = ui_app.shell_report.restart_shell_service
+ui_app.safety.gate = lambda *_a, **_kw: None
+ui_app.QMessageBox.question = lambda *_a, **_kw: ui_app.QMessageBox.StandardButton.Yes
+ui_app.QMessageBox.information = lambda *_a, **_kw: ui_app.QMessageBox.StandardButton.Ok
+ui_app.shell_report.restart_shell_service = lambda target: (restarted_targets.append(target), {"ok": True, "message": "ok"})[1]
+try:
+    win._restart_failed_service()
+    dl_svc = 0
+    while not restarted_targets and dl_svc < 100:
+        QApplication.processEvents()
+        time.sleep(0.02)
+        dl_svc += 1
+    QApplication.processEvents()
+finally:
+    ui_app.safety.gate = orig_gate_svc
+    ui_app.QMessageBox.question = orig_qmb_q
+    ui_app.QMessageBox.information = orig_qmb_info
+    ui_app.shell_report.restart_shell_service = orig_restart_svc
+t.eq(restarted_targets, ["taskbar"],
+     "P2-04: _restart_failed_service restarts stopped shell resident from doctor report", restarted_targets)
 
 win.close()
 QApplication.processEvents()

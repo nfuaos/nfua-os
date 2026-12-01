@@ -17,6 +17,7 @@ the oldest unpinned automatic points are pruned first. While rsync runs, a watch
 free space reaches the floor, and the half-made point is removed: the disk is never filled.
 """
 
+import ctypes
 import errno
 import fcntl
 import glob
@@ -43,6 +44,260 @@ MARKERS = ("etc", "usr/bin", "var/lib/dpkg/status")      # a tree that lacks one
 BTRFS_SUBVOL_INO = 256                  # the root folder of every btrfs subvolume has this inode number
 ALLOWED_NESTED = frozenset(("var/lib/docker", "var/lib/containers", "var/lib/machines", "var/lib/portables"))
 LOG_MAX_BYTES = 1024 * 1024             # cap changes.log at 1 MiB (+ one rotated .1 backup)
+AT_FDCWD = -100
+RENAME_EXCHANGE = 2
+_SYS_RENAMEAT2 = {"x86_64": 316, "aarch64": 276, "riscv64": 276}
+
+
+def _rename_exchange(path_a, path_b):
+    """Atomically swap two existing paths via Linux renameat2(..., RENAME_EXCHANGE)."""
+    libc = None
+    for soname in ("libc.so.6", None):
+        try:
+            libc = ctypes.CDLL(soname, use_errno=True)
+            break
+        except OSError:
+            continue
+    if libc is None:
+        raise OSError(errno.ENOSYS, "C library unavailable for renameat2")
+    ba, bb = os.fsencode(path_a), os.fsencode(path_b)
+    fn = getattr(libc, "renameat2", None)
+    if fn is not None:
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(AT_FDCWD, ba, AT_FDCWD, bb, RENAME_EXCHANGE)
+    else:
+        arch = os.uname().machine
+        sysno = _SYS_RENAMEAT2.get(arch)
+        if sysno is None:
+            raise OSError(errno.ENOSYS, "renameat2 syscall number unknown for %s" % arch)
+        sc = libc.syscall
+        sc.restype = ctypes.c_long
+        rc = sc(ctypes.c_long(sysno), ctypes.c_int(AT_FDCWD), ctypes.c_char_p(ba),
+                ctypes.c_int(AT_FDCWD), ctypes.c_char_p(bb), ctypes.c_uint(RENAME_EXCHANGE))
+    if rc != 0:
+        err = ctypes.get_errno() or errno.EINVAL
+        raise OSError(err, os.strerror(err), path_a, None, path_b)
+
+
+def has_separate_boot(ctx):
+    """True when /boot is its own mount point (separate from /)."""
+    return "/boot" in ctx.mount_points()
+
+
+def _kernels_in_dir(boot_dir):
+    try:
+        names_ = os.listdir(boot_dir)
+    except OSError:
+        return []
+    return sorted(m.group(1) for m in (packages.KERNEL_RE.fullmatch(n) for n in names_) if m)
+
+
+def _has_modules_dep(tree, ver):
+    return any(os.path.isfile(os.path.join(tree, sub, ver, "modules.dep"))
+               for sub in ("usr/lib/modules", "lib/modules"))
+
+
+def verify_boot_modules(ctx, target_tree, boot_archive, pid):
+    """Verify kernel/module consistency before committing a restore when /boot is a separate mount."""
+    if not has_separate_boot(ctx):
+        return
+    has_arch = bool(boot_archive and os.path.isdir(boot_archive))
+    boot_dir = boot_archive if has_arch else ctx.p("/boot")
+    kernels = _kernels_in_dir(boot_dir)
+    if not kernels:
+        return
+    if not any(_has_modules_dep(target_tree, ver) for ver in kernels):
+        src_desc = "archived /boot in restore point %s" % pid if has_arch else "separate /boot"
+        raise Failure(
+            "Refused",
+            "%s kernel(s) (%s) have no matching modules.dep in restore point %s; "
+            "restoring would leave the system unbootable" % (src_desc, ", ".join(kernels), pid),
+        )
+
+
+def _device_tag(spec):
+    """Parse UUID=/PARTUUID=/LABEL=/PARTLABEL= or /dev/disk/by-* into (kind, value) or None."""
+    s = spec.strip()
+    for prefix, kind, lower in (
+        ("UUID=", "uuid", True),
+        ("PARTUUID=", "partuuid", True),
+        ("LABEL=", "label", False),
+        ("PARTLABEL=", "partlabel", False),
+    ):
+        if s.upper().startswith(prefix):
+            val = s[len(prefix):].strip().strip('"').strip("'").replace("\\040", " ")
+            return (kind, val.lower() if lower else val) if val else None
+    for prefix, kind, lower in (
+        ("/dev/disk/by-uuid/", "uuid", True),
+        ("/dev/disk/by-partuuid/", "partuuid", True),
+        ("/dev/disk/by-label/", "label", False),
+        ("/dev/disk/by-partlabel/", "partlabel", False),
+    ):
+        if s.startswith(prefix):
+            val = s[len(prefix):].strip()
+            return (kind, val.lower() if lower else val) if val else None
+    return None
+
+
+def _blkid_devices(ctx):
+    """Discover present block-device UUID/PARTUUID/LABEL/PARTLABEL tags via blkid and /dev/disk/by-*."""
+    known = {"uuid": set(), "partuuid": set(), "label": set(), "partlabel": set()}
+    probed = False
+    try:
+        r = ctx.run(["blkid", "-o", "export"], capture_output=True, text=True, timeout=15)
+        if r.returncode in (0, 2):
+            probed = r.returncode == 0
+            for raw in (r.stdout or "").splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                if "=" in line and ":" not in line.split("=", 1)[0]:
+                    k, _, v = line.partition("=")
+                    k_low = k.strip().lower()
+                    if k_low in known and v.strip():
+                        known[k_low].add(v.strip().lower() if k_low in ("uuid", "partuuid") else v.strip())
+                else:
+                    for tok in re.findall(r'\b(UUID|PARTUUID|LABEL|PARTLABEL)=("[^"]*"|\S+)', line):
+                        k_low = tok[0].lower()
+                        val = tok[1].strip('"')
+                        if val:
+                            known[k_low].add(val.lower() if k_low in ("uuid", "partuuid") else val)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    for sub, kind, lower in (
+        ("by-uuid", "uuid", True),
+        ("by-partuuid", "partuuid", True),
+        ("by-label", "label", False),
+        ("by-partlabel", "partlabel", False),
+    ):
+        d = ctx.p("/dev/disk/" + sub)
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        probed = True
+        for name in entries:
+            known[kind].add(name.lower() if lower else name)
+    return known, probed or any(known.values())
+
+
+def _table_entry(parts, kind):
+    if kind == "fstab":
+        if len(parts) < 4:
+            return None
+        key = ("swap",) if (parts[2] == "swap" or parts[1] == "swap") else ("mp", parts[1])
+        opts = [o.strip() for o in parts[3].split(",") if o.strip()]
+        return key, parts[0], parts[1], opts
+    if len(parts) < 2:
+        return None
+    opts = [o.strip() for o in parts[3].split(",") if o.strip()] if len(parts) >= 4 else []
+    return parts[0], parts[1], parts[0], opts
+
+
+def _reconcile_table(target_text, host_text, known, kind):
+    """Validate non-nofail UUID/PARTUUID/LABEL entries in target_text against blkid; preserve valid host lines."""
+    host_valid = {}
+    for line in (host_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parsed = _table_entry(stripped.split(), kind)
+        if not parsed:
+            continue
+        key, spec, _label, _opts = parsed
+        tag = _device_tag(spec)
+        if tag is None or tag[1] in known[tag[0]]:
+            host_valid[key] = line
+    out_lines = []
+    changed = False
+    preserved = []
+    unresolved = []
+    for line in (target_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            out_lines.append(line)
+            continue
+        parsed = _table_entry(stripped.split(), kind)
+        if not parsed:
+            out_lines.append(line)
+            continue
+        key, spec, label, opts = parsed
+        if "nofail" in opts or "noauto" in opts:
+            out_lines.append(line)
+            continue
+        tag = _device_tag(spec)
+        if tag is not None and tag[1] not in known[tag[0]]:
+            if key in host_valid:
+                out_lines.append(host_valid[key])
+                changed = True
+                preserved.append("%s %s (%s)" % (kind, label, spec))
+            else:
+                unresolved.append("%s %s (%s)" % (kind, label, spec))
+                out_lines.append(line)
+        else:
+            out_lines.append(line)
+    trailing = "\n" if (target_text or "").endswith("\n") and out_lines else ""
+    return ("\n".join(out_lines) + trailing if changed else None), preserved, unresolved
+
+
+def reconcile_boot_tables(ctx, target_tree, host_tree, pid):
+    """Validate target /etc/fstab and /etc/crypttab against active blkid devices; preserve working host UUIDs
+    for stale non-nofail entries, or raise Failure('Refused', ...) if any entry remains unresolved."""
+    known, probed = _blkid_devices(ctx)
+    if not probed:
+        return {"updates": {}, "preserved": []}
+    updates = {}
+    preserved = []
+    unresolved = []
+    for rel, kind in (("etc/fstab", "fstab"), ("etc/crypttab", "crypttab")):
+        t_path = os.path.join(target_tree, rel)
+        if not os.path.isfile(t_path):
+            continue
+        t_text = ctx.read(t_path)
+        h_text = ctx.read(os.path.join(host_tree, rel))
+        new_text, pres, unres = _reconcile_table(t_text, h_text, known, kind)
+        unresolved.extend(unres)
+        preserved.extend(pres)
+        if new_text is not None:
+            try:
+                mode = stat.S_IMODE(os.stat(t_path).st_mode)
+            except OSError:
+                mode = 0o644
+            updates[rel] = (new_text, t_text, mode)
+    if unresolved:
+        raise Failure(
+            "Refused",
+            "restore point %s references missing device(s) (%s); refusing to prevent an unbootable emergency shell"
+            % (pid, ", ".join(unresolved[:5])),
+        )
+    return {"updates": updates, "preserved": preserved}
+
+
+def _write_text_atomic(path, text, mode=0o644):
+    os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _apply_reconciled_tables(state_dir, dest_tree, plan, index, log=print):
+    updates = (plan or {}).get("updates") or {}
+    if not updates:
+        return
+    os.makedirs(state_dir, mode=0o755, exist_ok=True)
+    for rel, (new_text, orig_text, mode) in updates.items():
+        backup_name = os.path.basename(rel) + ".snapshot-backup"
+        _write_text_atomic(os.path.join(state_dir, backup_name), orig_text, 0o600)
+        _write_text_atomic(os.path.join(dest_tree, rel), new_text, mode)
+    msg = "preserved active host UUIDs in %s" % ", ".join(plan.get("preserved") or sorted(updates))
+    log(msg)
+    if index is not None:
+        index.log(msg)
 
 
 class Failure(Exception):
@@ -431,6 +686,48 @@ class Engine:
         if free < GB:
             raise Failure("NoSpace", "only %s free on the system disk: a restore needs room to work" % gb(free))
 
+    def _boot_rsync(self, argv):
+        r = self.ctx.run(argv, capture_output=True, text=True, timeout=1800)
+        return r.returncode, ((r.stderr or r.stdout or "").strip()[:300])
+
+    def _archive_boot(self, dst, link_dest=None):
+        boot_src = self.ctx.p("/boot")
+        if not has_separate_boot(self.ctx) or not os.path.isdir(boot_src):
+            return False
+        os.makedirs(dst, mode=0o700, exist_ok=True)
+        os.chmod(dst, 0o700)
+        if os.geteuid() == 0:
+            os.chown(dst, 0, 0)
+        argv = (["rsync", "-aHAXx", "--numeric-ids", "--modify-window=-1"]
+                + excludes.args(excludes.boot_archive_excludes()))
+        if link_dest and os.path.isdir(link_dest):
+            argv.append("--link-dest=" + link_dest)
+        argv += [boot_src.rstrip("/") + "/", dst.rstrip("/") + "/"]
+        rc, err = self._boot_rsync(argv)
+        if rc not in OK_RSYNC:
+            raise Failure("Failed", "could not archive separate /boot (code %d): %s" % (rc, err))
+        return True
+
+    def _restore_boot(self, src_archive, log=print):
+        if not has_separate_boot(self.ctx) or not os.path.isdir(src_archive):
+            return False
+        boot_dst = self.ctx.p("/boot")
+        os.makedirs(boot_dst, mode=0o755, exist_ok=True)
+        argv = (["rsync", "-aHAXx", "--numeric-ids", "--modify-window=-1", "--delete"]
+                + excludes.args(excludes.boot_restore_excludes())
+                + [src_archive.rstrip("/") + "/", boot_dst.rstrip("/") + "/"])
+        rc, err = self._boot_rsync(argv)
+        if rc != 0:
+            raise Failure("Failed", "could not restore separate /boot (code %d): %s" % (rc, err))
+        try:
+            r = self.ctx.run(["update-grub"], capture_output=True, text=True, timeout=120)
+            if r.returncode != 0:
+                log("update-grub returned %d after restoring /boot: %s" % (
+                    r.returncode, (r.stderr or "").strip()[:200]))
+        except (OSError, subprocess.SubprocessError) as e:
+            log("could not run update-grub after restoring /boot: %s" % e)
+        return True
+
 
 class RsyncEngine(Engine):
     kind = "rsync"
@@ -441,8 +738,49 @@ class RsyncEngine(Engine):
     def snap_root(self, pid):
         return os.path.join(self.snaps(), names.check_id(pid), "root")
 
+    def boot_archive(self, pid):
+        return os.path.join(self.snaps(), names.check_id(pid), ".nfua-boot-archive")
+
     def exists(self, pid):
         return os.path.isdir(os.path.join(self.snaps(), pid))
+
+    def non_root_excludes(self):
+        """Detect user-owned (uid >= 1000) or world-writable directories on the root filesystem (F-2)."""
+        tree = self.ctx.tree()
+        try:
+            root_st = os.lstat(tree)
+        except OSError:
+            return []
+        root_dev, tree_uid = root_st.st_dev, root_st.st_uid
+        skip = set(excludes.static_skip_dirs())
+        for p in list(self.cfg.get("extra_excludes") or ()) + list(self.swaps()):
+            skip.add("/" + str(p).strip("/"))
+        found = []
+        stack = [tree.rstrip("/") or "/"]
+        while stack:
+            d = stack.pop()
+            try:
+                it = os.scandir(d)
+            except OSError:
+                continue
+            with it:
+                for e in it:
+                    try:
+                        if not e.is_dir(follow_symlinks=False):
+                            continue
+                        st = os.lstat(e.path)
+                    except OSError:
+                        continue
+                    if st.st_dev != root_dev or not stat.S_ISDIR(st.st_mode):
+                        continue
+                    rel = "/" + os.path.relpath(e.path, tree).replace(os.sep, "/")
+                    if rel in skip:
+                        continue
+                    if (st.st_mode & 0o002) != 0 or (st.st_uid >= 1000 and (tree_uid == 0 or st.st_uid != tree_uid)):
+                        found.append(rel)
+                        continue
+                    stack.append(e.path)
+        return sorted(found)
 
     def prepare(self):
         d = self.snaps()
@@ -539,7 +877,9 @@ class RsyncEngine(Engine):
         partial = os.path.join(self.snaps(), ".partial-" + pid)
         os.makedirs(os.path.join(partial, "root"), mode=0o755)
         prev = [m for m in self.points() if os.path.isdir(self.snap_root(m["id"]))]
-        argv = self.rsync_base() + excludes.args(excludes.create_rules(self.cfg["extra_excludes"], self.swaps()))
+        auto_excl = self.non_root_excludes()
+        extra = list(self.cfg["extra_excludes"]) + auto_excl
+        argv = self.rsync_base() + excludes.args(excludes.create_rules(extra, self.swaps()))
         if prev:
             argv.append("--link-dest=" + self.snap_root(prev[-1]["id"]))
         argv += [self.ctx.tree(), os.path.join(partial, "root") + "/"]
@@ -563,8 +903,18 @@ class RsyncEngine(Engine):
         if missing:
             safe_rmtree(partial, self.snaps())
             raise Failure("Failed", "the copy is not a system (missing %s); nothing was kept" % ", ".join(missing))
+        prev_ba = self.boot_archive(prev[-1]["id"]) if prev else None
+        try:
+            boot_archived = self._archive_boot(os.path.join(partial, ".nfua-boot-archive"), link_dest=prev_ba)
+        except BaseException:
+            safe_rmtree(partial, self.snaps())
+            raise
         st = {k: v for k, v in stats.items() if k != "errors"}
         st["linked_to"] = prev[-1]["id"] if prev else None
+        if auto_excl:
+            st["auto_excludes"] = auto_excl
+        if boot_archived:
+            st["boot_archived"] = True
         meta = self.meta(pid, description, ptype, pinned, tree, st)
         pkgs = packages.read_status(tree) or {}
         write_json(os.path.join(partial, "point.json"), meta, 0o600)
@@ -623,20 +973,29 @@ class RsyncEngine(Engine):
         if missing:
             raise Failure("Damaged", "restore point %s is damaged (missing %s); it is never applied"
                           % (pid, ", ".join(missing)))
+        verify_boot_modules(self.ctx, tree, self.boot_archive(pid), pid)
+        reconcile_boot_tables(self.ctx, tree, self.ctx.tree(), pid)
         return m
 
-    def apply(self, pid, progress=None):
+    def apply(self, pid, progress=None, log=print):
         """Copy the point back over the system (rsync --delete); kept and left-out paths are not touched.
         Returns (ok, message)."""
         self.ctx.guard()
-        self.check_point(pid)
+        m = self.check_point(pid)
+        extra = sorted(set(self.cfg["extra_excludes"])
+                       | set(m.get("auto_excludes") or ())
+                       | set(self.non_root_excludes()))
         argv = self.rsync_base() + ["--delete"] + excludes.args(
-            excludes.restore_rules(self.cfg["extra_excludes"], self.swaps()))
+            excludes.restore_rules(extra, self.swaps()))
         argv += [self.snap_root(pid) + "/", self.ctx.tree()]
         rc, stats, _why = self._rsync(argv, progress, phase="restore")
-        if rc == 0:
-            return True, "%d files restored" % stats.get("new_files", 0)
-        return False, "rsync stopped with code %d: %s" % (rc, " / ".join(stats.get("errors", [])[-3:]))
+        if rc != 0:
+            return False, "rsync stopped with code %d: %s" % (rc, " / ".join(stats.get("errors", [])[-3:]))
+        try:
+            self._restore_boot(self.boot_archive(pid), log=log)
+        except Failure as e:
+            return False, e.message
+        return True, "%d files restored" % stats.get("new_files", 0)
 
     def restore(self, pid, progress=None, log=print, undo_id=None):
         """The whole restore: an undo point of the current state first (skipped when `undo_id` is given: an
@@ -644,6 +1003,7 @@ class RsyncEngine(Engine):
         applied back so nothing is changed. Returns the result dict."""
         target = self.check_point(pid)
         self.check_space_for_restore()
+        tables = reconcile_boot_tables(self.ctx, self.snap_root(pid), self.ctx.tree(), pid)
         res = {"id": pid, "description": target.get("description", ""), "engine": self.kind, "undo_id": undo_id,
                "ok": False, "changed": False}
         if undo_id is None:
@@ -658,6 +1018,7 @@ class RsyncEngine(Engine):
                 progress("undo-made", 100, u["id"])
         ok, msg = self.apply(pid, progress)
         if ok:
+            _apply_reconciled_tables(self.ctx.p(names.STATE_DIR), self.ctx.tree(), tables, self.index, log=log)
             res.update(ok=True, changed=True, message="Restored to %s. %s." % (pid, msg))
             self.index.log("restored %s (undo point %s)" % (pid, res["undo_id"]))
             return res
@@ -720,6 +1081,9 @@ class BtrfsEngine(Engine):
 
     def snap_root(self, pid):
         return os.path.join(self.store(), names.check_id(pid))
+
+    def boot_archive(self, pid, store=None):
+        return os.path.join(store or self.store(), ".nfua-boot-archive-" + names.check_id(pid))
 
     def exists(self, pid):
         return os.path.isdir(os.path.join(self.store(), pid))
@@ -798,7 +1162,21 @@ class BtrfsEngine(Engine):
         nested = self.nested(source)
         self.btrfs("subvolume", "snapshot", "-r", source.rstrip("/") or "/", self.snap_root(pid))
         tree = self.snap_root(pid)
-        meta = self.meta(pid, description, ptype, pinned, tree, {"new_bytes": None, "nested_subvolumes": nested})
+        ba = self.boot_archive(pid)
+        try:
+            boot_archived = self._archive_boot(ba)
+        except BaseException:
+            try:
+                self.btrfs("subvolume", "delete", tree)
+            except Failure:
+                pass
+            if os.path.lexists(ba):
+                safe_rmtree(ba, store)
+            raise
+        extra = {"new_bytes": None, "nested_subvolumes": nested}
+        if boot_archived:
+            extra["boot_archived"] = True
+        meta = self.meta(pid, description, ptype, pinned, tree, extra)
         self.index.put(meta, packages.read_status(tree) or {})
         self.index.log("created %s (%s) %r" % (pid, ptype, str(description)[:40]))
         if progress:
@@ -812,6 +1190,9 @@ class BtrfsEngine(Engine):
         names.check_id(pid)
         if self.exists(pid):
             self.btrfs("subvolume", "delete", self.snap_root(pid))
+        ba = self.boot_archive(pid)
+        if os.path.lexists(ba):
+            safe_rmtree(ba, self.store())
         self.index.drop(pid)
         self.index.log("deleted %s" % pid)
 
@@ -839,14 +1220,16 @@ class BtrfsEngine(Engine):
         fstab = self.ctx.read(self.ctx.p("/etc/fstab"))
         if re.search(r"^\S+\s+/\s+btrfs\s+\S*subvolid=", fstab, re.M):
             raise Failure("Refused", "/etc/fstab mounts / by subvolume number; restoring needs subvol=@")
+        tree = self.snap_root(pid)
+        verify_boot_modules(self.ctx, tree, self.boot_archive(pid), pid)
+        reconcile_boot_tables(self.ctx, tree, self.ctx.tree(), pid)
         return m
 
     def restore(self, pid, progress=None, log=print, undo_id=None):
-        """Swap @: the current @ becomes the Undo point (moved into the store), a writable snapshot of the point
-        becomes @, the kept paths are carried over and nested subvolumes moved. Takes effect at the next start;
-        the running system is not changed. When any step after the swap fails, the swap is undone (nested
-        subvolumes back, the half-built @ removed, the old @ back as @): "nothing was changed" is only said
-        when that worked."""
+        """Swap @ atomically: snapshot the target point to <top>/@.nfua-new, sync, exchange <top>/@ and
+        <top>/@.nfua-new via renameat2(..., RENAME_EXCHANGE), move the old @ to the Undo point, carry kept
+        paths over and move nested subvolumes. When any step after the swap fails, the swap is undone:
+        "nothing was changed" is only said when that worked."""
         self.ctx.guard()
         target = self.check_point(pid)
         top = self.mount_top()
@@ -854,35 +1237,92 @@ class BtrfsEngine(Engine):
         res = {"id": pid, "description": target.get("description", ""), "engine": self.kind, "ok": False,
                "changed": False, "undo_id": None}
         cur = os.path.join(top, "@")
+        staging = os.path.join(top, "@.nfua-new")
         nested = self.nested(cur) or []
         uid = self.new_id()
         undo = os.path.join(store, uid)
         src = os.path.join(store, pid)
+        src_boot = self.boot_archive(pid, store)
+        undo_boot = self.boot_archive(uid, store)
+        tables = reconcile_boot_tables(self.ctx, src, cur, pid)
+        undo_boot_saved = False
+        if has_separate_boot(self.ctx) and os.path.isdir(self.ctx.p("/boot")):
+            try:
+                undo_boot_saved = self._archive_boot(undo_boot)
+            except Failure as e:
+                if os.path.lexists(undo_boot):
+                    safe_rmtree(undo_boot, store)
+                res["message"] = "The restore did not start (%s). Nothing was changed." % e.message
+                return res
         try:
-            os.rename(cur, undo)
+            if os.path.lexists(staging):
+                if os.path.isdir(staging) and not os.path.islink(staging):
+                    self.btrfs("subvolume", "delete", staging)
+                else:
+                    os.unlink(staging)
+            self.btrfs("subvolume", "snapshot", src, staging)
+            os.sync()
+        except (Failure, OSError) as e:
+            why = e.message if isinstance(e, Failure) else str(e)
+            if os.path.lexists(undo_boot):
+                safe_rmtree(undo_boot, store)
+            res["message"] = "The restore did not start (%s). Nothing was changed." % why
+            return res
+        try:
+            _rename_exchange(cur, staging)
         except OSError as e:
+            try:
+                self.btrfs("subvolume", "delete", staging)
+            except Failure:
+                pass
+            if os.path.lexists(undo_boot):
+                safe_rmtree(undo_boot, store)
             res["message"] = "The restore did not start (%s). Nothing was changed." % e
             return res
-        moved, skipped = [], []
         try:
-            self.btrfs("subvolume", "snapshot", src, cur)
-        except Failure as e:
-            return self._failed(res, "the restore did not start (%s)" % e.message, top, store, uid, undo, cur,
-                                moved, nested, log)
+            os.rename(staging, undo)
+        except OSError as e:
+            try:
+                _rename_exchange(cur, staging)
+                self.btrfs("subvolume", "delete", staging)
+                if os.path.lexists(undo_boot):
+                    safe_rmtree(undo_boot, store)
+                res["message"] = "The restore did not start (%s). Nothing was changed." % e
+                return res
+            except (OSError, Failure) as e2:
+                return self._failed(res, "the restore did not start (%s / %s)" % (e, e2), top, store, uid,
+                                    staging, cur, [], nested, log)
+        moved, skipped = [], []
+        boot_restored = False
         try:
             self.carry_over(undo, cur)
             self.move_nested(undo, cur, nested, log, moved=moved, skipped=skipped)
-            meta = self.meta(uid, "Before restoring to: %s" % target.get("description", pid)[:80], "Undo", False,
-                             undo, {"new_bytes": None, "nested_subvolumes": nested})
             nxt = Index(self.ctx, os.path.join(cur, names.STATE_DIR.lstrip("/")))
+            _apply_reconciled_tables(nxt.dir, cur, tables, nxt, log=log)
+            if os.path.isdir(src_boot):
+                boot_restored = True
+                self._restore_boot(src_boot, log=log)
+            undo_extra = {"new_bytes": None, "nested_subvolumes": nested}
+            if undo_boot_saved:
+                undo_extra["boot_archived"] = True
+            meta = self.meta(uid, "Before restoring to: %s" % target.get("description", pid)[:80], "Undo", False,
+                             undo, undo_extra)
             nxt.put(meta, packages.read_status(undo) or {})
             extra = "; left in undo point: %s" % ", ".join(s["path"] for s in skipped) if skipped else ""
             nxt.log("restored %s (undo point %s; nested subvolumes moved: %s%s)"
                     % (pid, uid, ", ".join(moved) or "none", extra))
         except Exception as e:                            # noqa: BLE001 any failure after the swap is put back
+            if boot_restored and undo_boot_saved and os.path.isdir(undo_boot):
+                try:
+                    self._restore_boot(undo_boot, log=log)
+                except Failure as e2:
+                    log("could not restore separate /boot from undo archive: %s" % e2.message)
             why = e.message if isinstance(e, Failure) else "%s: %s" % (type(e).__name__, e)
-            return self._failed(res, "the restore did not finish (%s)" % why, top, store, uid, undo, cur, moved,
-                                nested, log)
+            out = self._failed(res, "the restore did not finish (%s)" % why, top, store, uid, undo, cur, moved,
+                               nested, log)
+            if not out.get("changed") and os.path.lexists(undo_boot):
+                safe_rmtree(undo_boot, store)
+            return out
         try:
             self.btrfs("property", "set", "-ts", undo, "ro", "true")
         except Failure as e:
@@ -971,7 +1411,10 @@ class BtrfsEngine(Engine):
         and are recorded in `skipped`. `moved` is filled as they go, so a failure later can move them back."""
         moved = [] if moved is None else moved
         skipped = [] if skipped is None else skipped
+        moved_prefixes = list(moved)
         for rel in nested:
+            if any(rel == m or rel.startswith(m + "/") for m in moved_prefixes):
+                continue
             rel_safe = re.sub(r"[\x00-\x1f\x7f]", "?", str(rel))[:120]
             ok, why = _check_nested_source(old, rel)
             if ok is None:
@@ -1011,6 +1454,7 @@ class BtrfsEngine(Engine):
                         continue
                 os.rename(a, b)
                 moved.append(rel)
+                moved_prefixes.append(rel)
             except OSError as e:
                 skipped.append({"path": rel_safe, "reason": str(e)})
                 log("nested subvolume %s left in the undo point: %s" % (rel_safe, e))
@@ -1057,7 +1501,7 @@ def _check_nested_source(old, rel):
     if not valid_nested_rel(rel):
         return False, "invalid relative path"
     parts = rel.split("/")
-    allow_listed = rel in ALLOWED_NESTED
+    allow_listed = any(rel == p or rel.startswith(p + "/") for p in ALLOWED_NESTED)
     chain = [old]
     cur = old
     for p in parts:

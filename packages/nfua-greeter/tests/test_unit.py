@@ -175,7 +175,8 @@ def launcher(greeter_body, env=None, wait=None, term_after=None):
     os.chmod(fb, 0o755)
     run = os.path.join(d, "run")
     os.makedirs(run)
-    e = {"PATH": "/usr/bin:/bin", "NFUA_GREETER_TEST": "1", "NFUA_GREETER_DIR": d, "NFUA_GREETER_FALLBACK": fb,
+    e = {"PATH": "/usr/bin:/bin", "NFUA_HARNESS": os.environ.get("NFUA_HARNESS", "noscreen"),
+         "NFUA_GREETER_TEST": "1", "NFUA_GREETER_DIR": d, "NFUA_GREETER_FALLBACK": fb,
          "XDG_RUNTIME_DIR": run, "MARK": d}
     if wait:
         e["NFUA_GREETER_WAIT"] = str(wait)
@@ -247,14 +248,19 @@ def launcher_tests():
 
 def guard_tests():
     base = {"PATH": "/usr/bin:/bin", "HOME": TMP}
-    r = subprocess.run(["/usr/bin/python3", "-I", GREETER], env=dict(base, NFUA_GREETER_TEST="1",
+    r = subprocess.run(["/usr/bin/python3", "-I", GREETER], env=dict(base, NFUA_HARNESS="noscreen", NFUA_GREETER_TEST="1",
                        DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket", DISPLAY=":77"),
                        capture_output=True, text=True, timeout=30)
     t.eq(r.returncode, 3, "test mode on the real system bus: refused (exit 3)", r.stderr)
-    r = subprocess.run(["/usr/bin/python3", "-I", GREETER], env=dict(base, NFUA_GREETER_TEST="1",
+    r = subprocess.run(["/usr/bin/python3", "-I", GREETER], env=dict(base, NFUA_HARNESS="noscreen", NFUA_GREETER_TEST="1",
                        DBUS_SYSTEM_BUS_ADDRESS="unix:path=/tmp/x", DISPLAY=":0"), capture_output=True, text=True,
                        timeout=30)
     t.eq(r.returncode, 3, "test mode on :0: refused (exit 3)")
+    r_no_h = subprocess.run(["/usr/bin/python3", "-I", GREETER], env=dict(base, NFUA_GREETER_TEST="1",
+                            DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket", DISPLAY=":77"),
+                            capture_output=True, text=True, timeout=30)
+    t.ok(r_no_h.returncode == 2 and "not started by LightDM" in r_no_h.stderr,
+         "X-4: NFUA_GREETER_TEST=1 without harness marker does not activate test mode", r_no_h.stderr)
     r = subprocess.run(["/usr/bin/python3", "-I", GREETER], env=base, capture_output=True, text=True, timeout=30)
     t.ok(r.returncode == 2 and "not started by LightDM" in r.stderr, "without LightDM's pipes: exit 2", r.stderr)
     r = subprocess.run(["/usr/bin/python3", "-I", GREETER, "--demo", "clock", "--shot", "/tmp/x.png"],
@@ -1130,8 +1136,50 @@ def avatar_tests():
         t.ok(cnt >= 8, "offscreen GreeterView render (%s) non-blank (%d colors)" % (key, cnt))
 
 
+def xkb_and_x4_tests():
+    """Hardware P2-5 (evdev.xml layout names) and Fable X-4 (test switch gating)."""
+    import xkb
+    import conf as C
+    from nfua_common import paths
+
+    t.eq(xkb.layout_name("es"), "Spanish", "P2-5: Spanish parsed from evdev.xml")
+    t.eq(xkb.layout_name("br"), "Portuguese (Brazil)", "P2-5: Brazilian Portuguese parsed from evdev.xml")
+    t.eq(xkb.layout_label("es"), "ES", "P2-5: short label from evdev.xml")
+    t.eq(xkb.layout_label("us", {"us": "ENG"}), "ENG", "P2-5: overrides keep ENG")
+    fb = xkb.layout_names(os.path.join(TMP, "missing-evdev.xml"))
+    t.eq(fb["us"], xkb.FALLBACK_NAMES["us"], "P2-5: missing evdev.xml falls back cleanly")
+    t.ok(xkb.layout_names(os.path.join(TMP, "missing-evdev.xml")) is fb, "P2-5: evdev.xml catalog cached")
+
+    t.ok(not paths.allow_test_switches(environ={"NFUA_HARNESS": "1"}, entry="/usr/lib/nfua/nfua-greeter/greeter.py"),
+         "X-4: packaged /usr entry refuses allow_test_switches")
+    saved = {k: os.environ.get(k) for k in ("NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY", "NFUA_GREETER_CONF")}
+    try:
+        os.environ.pop("NFUA_HARNESS", None)
+        os.environ.pop("NFUA_HIDDEN_DISPLAY", None)
+        os.environ["NFUA_GREETER_CONF"] = os.path.join(TMP, "evil.conf")
+        t.eq(C.path(), C.PATH, "X-4: conf.path() ignores NFUA_GREETER_CONF outside harness")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    # Launcher ignores NFUA_GREETER_TEST=1 when NFUA_HARNESS/NFUA_HIDDEN_DISPLAY are absent
+    fb = os.path.join(TMP, "x4-fb.sh")
+    fb_log = os.path.join(TMP, "x4-fb.log")
+    with open(fb, "w") as f:
+        f.write("#!/bin/sh\necho ran >> %s\nexit 0\n" % fb_log)
+    os.chmod(fb, 0o755)
+    r = subprocess.run(["/bin/sh", LAUNCH], env={"PATH": "/usr/bin:/bin", "NFUA_GREETER_TEST": "1",
+                       "NFUA_GREETER_DIR": os.path.join(TMP, "nonexistent-dir"),
+                       "NFUA_GREETER_FALLBACK": fb}, capture_output=True, text=True, timeout=10)
+    t.ok("nonexistent-dir" not in r.stderr and not os.path.exists(fb_log),
+         "X-4: launcher ignores test switches without harness marker", r.stderr)
+
+
 for fn in (conf_tests, prompt_tests, preselect_tests, launcher_tests, guard_tests, status_cli_tests, binding_tests, vendor_tests, vendor_licence_tests, vendor_snapshot_tests,
            cursor_tests, scale_tests, keep_tests,
-           agent_gate_tests, install_guard_tests, other_config_tests, font_tests, root_step_tests, reset_tests, avatar_tests):
+           agent_gate_tests, install_guard_tests, other_config_tests, font_tests, root_step_tests, reset_tests, avatar_tests, xkb_and_x4_tests):
     t.section(fn, fn.__name__)
 sys.exit(t.finish())

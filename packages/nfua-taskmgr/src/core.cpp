@@ -33,7 +33,16 @@ void Core::shutdown()
     history->save();
     thread.quit();
     thread.wait(1500);
+    sampler = nullptr;
     gpu.stop();
+}
+
+bool Core::isSnapStale() const
+{
+    if (!snap || speedIdx == 3)
+        return true;
+    const qint64 maxAge = qMax<qint64>(3000, qint64(intervalMs()) * 2);
+    return (U::monoMs() - snap->timeMs) > maxAge;
 }
 
 int Core::intervalMs() const
@@ -75,7 +84,8 @@ void Core::setDemand(bool vis, bool procs, bool tray)
         }
     }
     tickInterval = interval;
-    QMetaObject::invokeMethod(sampler, [s = sampler, interval, p, keep, vis, tray] { s->configure(interval, p, keep, vis, tray); }, Qt::QueuedConnection);
+    if (sampler)
+        QMetaObject::invokeMethod(sampler, [s = sampler, interval, p, keep, vis, tray] { s->configure(interval, p, keep, vis, tray); }, Qt::QueuedConnection);
     if (vis && (!wasVisible || procs))
         refreshNow();
 }

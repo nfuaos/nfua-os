@@ -14,6 +14,10 @@ from nfua_hwsetup import detect
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 XCONF = "/etc/X11/xorg.conf.d/31-nfua-hybrid-gpu-sleep.conf"
 BRIDGE_RULE = "/etc/udev/rules.d/80-nfua-hybrid-gpu-bridge-pm.rules"
+DGPU_PM_RULE = "/etc/udev/rules.d/80-nfua-hybrid-dgpu-pm.rules"
+NVIDIA_SLEEP_MODPROBE = "/etc/modprobe.d/60-nfua-nvidia-sleep.conf"
+NVIDIA_SLEEP_MARK = "# nfua-hwsetup, NVIDIA sleep memory preservation"
+NVIDIA_SLEEP_DIRS = ("/etc/modprobe.d", "/usr/lib/modprobe.d", "/lib/modprobe.d")
 SYSCTL = "/etc/sysctl.d/90-nfua-route-heal.conf"
 DISPATCHER = "/etc/NetworkManager/dispatcher.d/90-nfua-route-heal"
 ROUTE_SYSCTL = (("net.ipv4.conf.all.arp_ignore", "1"), ("net.ipv4.conf.all.arp_announce", "2"))
@@ -82,15 +86,15 @@ def bridge_rule_text(pairs):
     return ("\n".join(lines) + "\n").encode()
 
 
-def sysctl_text(n):
+def sysctl_text(n, keys=ROUTE_SYSCTL, undo=UNDO):
     names = ", ".join("%s (%s)" % (p["name"], p["kind"]) for p in n["physical"])
     return ("# nfua-hwsetup, dual network route protection. Installed because this computer has %d physical\n"
             "# network interfaces: %s. With two of them up on one subnet (cable + wireless on the same\n"
             "# network) the kernel answers ARP for every address on every interface, so the router learns the\n"
             "# wrong port and replies flip between them. arp_ignore=1: answer only on the interface that holds\n"
             "# the address; arp_announce=2: always use that interface's own address as the ARP source.\n"
-            "# Remove: %s\n" % (n["count"], names, UNDO)
-            + "".join("%s = %s\n" % kv for kv in ROUTE_SYSCTL)).encode()
+            "# Remove: %s\n" % (n["count"], names, undo)
+            + "".join("%s = %s\n" % kv for kv in keys)).encode()
 
 
 def dispatcher_bytes():
@@ -185,6 +189,93 @@ def bridge_plan(h, rule_now=None):
         p["attrs"][b["path"] + "/power/control"] = "auto"
     p["notes"] += skip
     p["notes"].append("The rule applies at every start; the port is set to \"auto\" now as well.")
+    return p
+
+
+def dgpu_pm_rule_text(cards, undo=UNDO):
+    """udev rule enabling runtime D3 (power/control=auto) on hybrid discrete GPU devices."""
+    lines = ["# nfua-hwsetup, hybrid GPU sleep: the discrete GPU may enter runtime D3 when idle",
+             "# (runtime power management \"auto\"). Remove: %s" % undo]
+    for d in cards:
+        lines.append("# %s (%s)" % (d["slot"], d.get("driver") or "no driver"))
+        match = ['ACTION=="add|bind|change"', 'SUBSYSTEM=="pci"', 'KERNEL=="%s"' % d["slot"]]
+        if d.get("vendor_id"):
+            match.append('ATTR{vendor}=="%s"' % d["vendor_id"])
+        if d.get("device_id"):
+            match.append('ATTR{device}=="%s"' % d["device_id"])
+        match.append('TEST=="power/control"')
+        lines.append(", ".join(match + ['ATTR{power/control}="auto"']))
+    return ("\n".join(lines) + "\n").encode()
+
+
+def dgpu_pm_plan(h, dgpu_controls=None, rule_now=None, undo=UNDO):
+    """Plan runtime D3 (power/control=auto) for non-sleeping hybrid discrete GPUs whose control is 'on'.
+    DGPU_CONTROLS: {slot: current_power_control_str} read without waking suspended GPUs."""
+    p = _part("dgpu-pm", "Hybrid GPU sleep: discrete GPU runtime power management (%s)" % DGPU_PM_RULE)
+    if h["verdict"] != "hybrid":
+        p["why"] = h["reason"]
+        return p
+    dgpu_controls = dgpu_controls or {}
+    owned = rule_slots(rule_now)
+    need, skip = [], []
+    for d in h["dgpus"]:
+        slot = d.get("slot")
+        if not slot:
+            continue
+        ctrl = dgpu_controls.get(slot)
+        asleep = d.get("power") in ("suspended", "suspending", "error")
+        if ctrl == "on" or (ctrl == "auto" and slot in owned) or (asleep and slot in owned):
+            need.append(d)
+        elif d.get("power") in ("suspended", "suspending"):
+            skip.append("%s (%s): already %s" % (d["card"], slot, d["power"]))
+        elif ctrl == "auto":
+            skip.append("%s (%s): power/control is already \"auto\"" % (d["card"], slot))
+        else:
+            skip.append("%s (%s): power/control unavailable" % (d["card"], slot))
+    if not need:
+        p["why"] = "nothing to do: " + ("; ".join(skip) or "no discrete GPU needing runtime D3")
+        return p
+    p["install"] = True
+    p["why"] = "; ".join(
+        "%s (%s): %s" % (
+            d["card"], d["slot"],
+            "power/control is %s" % dgpu_controls[d["slot"]]
+            if d["slot"] in dgpu_controls
+            else "runtime state %s (rule kept)" % d.get("power"),
+        )
+        for d in need
+    )
+    p["files"].append((DGPU_PM_RULE, dgpu_pm_rule_text(need, undo=undo), 0o644))
+    p["after"].append(["udevadm", "control", "--reload"])
+    for d in need:
+        if d.get("power") not in ("suspended", "suspending", "error"):
+            p["attrs"]["/sys/bus/pci/devices/%s/power/control" % d["slot"]] = "auto"
+    p["notes"] += skip
+    return p
+
+
+def nvidia_sleep_text(undo=UNDO):
+    return ("%s.\n"
+            "# Preserves GPU video memory allocations across suspend and hibernate.\n"
+            "# Remove: %s\n"
+            "options nvidia NVreg_PreserveVideoMemoryAllocations=1\n" % (NVIDIA_SLEEP_MARK, undo)).encode()
+
+
+def nvidia_sleep_plan(h, own=None, undo=UNDO):
+    """Preserve NVIDIA video memory across suspend when an nvidia GPU is present and no other modprobe.d
+    file already sets NVreg_PreserveVideoMemoryAllocations."""
+    p = _part("nvidia-sleep", "NVIDIA sleep memory preservation (%s)" % NVIDIA_SLEEP_MODPROBE)
+    nv = [c for c in h.get("cards", []) if c.get("real_gpu") and c.get("driver") == "nvidia"]
+    if not nv:
+        p["why"] = "no GPU on the nvidia driver: nothing to do"
+        return p
+    if own:
+        p["why"] = "NVreg_PreserveVideoMemoryAllocations is already configured (%s: %s): left alone" % own
+        return p
+    p["install"] = True
+    p["why"] = "GPU on the nvidia driver (%s) without NVreg_PreserveVideoMemoryAllocations" % ", ".join(
+        c["card"] for c in nv)
+    p["files"].append((NVIDIA_SLEEP_MODPROBE, nvidia_sleep_text(undo=undo), 0o644))
     return p
 
 

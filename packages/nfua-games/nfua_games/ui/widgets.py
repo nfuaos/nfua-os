@@ -2,6 +2,7 @@
 the navigation list, chips and the cover loader. Model B: every size is in device pixels."""
 import os
 import threading
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 from PyQt6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, pyqtSignal
@@ -344,14 +345,19 @@ class NavList(QWidget):
         p.end()
 
 
+DEFAULT_CACHE_BYTES = 48 * 1024 * 1024
+
+
 class CoverLoader(QObject):
     """Decodes cover pictures off the GUI thread at the size they are drawn; `loaded(key, image)`."""
     loaded = pyqtSignal(str, QImage)
 
-    def __init__(self, parent=None, workers=2):
+    def __init__(self, parent=None, workers=2, max_bytes=DEFAULT_CACHE_BYTES):
         super().__init__(parent)
         self.pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="nfua-games-cover")
-        self.cache = {}
+        self.cache = OrderedDict()
+        self.cache_bytes = 0
+        self.max_bytes = max(0, int(max_bytes))
         self.pending = set()
         self.lock = threading.Lock()
         self.sync = False             # tests: decode in the caller's thread
@@ -360,30 +366,49 @@ class CoverLoader(QObject):
     def key(path, w, h, mode):
         return "%s|%d|%d|%s" % (path, w, h, mode)
 
+    def _evict_locked(self):
+        while self.cache and self.cache_bytes > self.max_bytes:
+            _k, old = self.cache.popitem(last=False)
+            self.cache_bytes = max(0, self.cache_bytes - old.sizeInBytes())
+
+    def _put_locked(self, k, img):
+        nbytes = img.sizeInBytes()
+        old = self.cache.pop(k, None)
+        if old is not None:
+            self.cache_bytes = max(0, self.cache_bytes - old.sizeInBytes())
+        if nbytes <= self.max_bytes:
+            self.cache[k] = img
+            self.cache_bytes += nbytes
+            self._evict_locked()
+
+    def clear(self):
+        with self.lock:
+            self.cache.clear()
+            self.cache_bytes = 0
+
     def get(self, path, w, h, mode="crop"):
         """The decoded image when ready, else None (asked for; `loaded` follows)."""
         k = self.key(path, w, h, mode)
-        img = self.cache.get(k)
-        if img is not None:
-            return img
         with self.lock:
+            img = self.cache.get(k)
+            if img is not None:
+                self.cache.move_to_end(k)
+                return img
             if k in self.pending:
                 return None
             self.pending.add(k)
         if self.sync:
-            self._work(k, path, w, h, mode)
-            return self.cache.get(k)
+            return self._work(k, path, w, h, mode)
         self.pool.submit(self._work, k, path, w, h, mode)
         return None
 
     def _work(self, k, path, w, h, mode):
         img = decode(path, w, h, mode)
-        if len(self.cache) > 400:
-            self.cache.clear()
-        self.cache[k] = img
         with self.lock:
+            self._put_locked(k, img)
             self.pending.discard(k)
         self.loaded.emit(k, img)
+        return img
 
     def shutdown(self):
         self.pool.shutdown(wait=False, cancel_futures=True)

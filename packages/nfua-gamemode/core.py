@@ -332,13 +332,22 @@ def write_settings(d):
     os.replace(tmp, p)
 
 
+# Wine / Proton infrastructure and crash helpers: never count as an active game on their own
+GAME_HELPER_COMM = frozenset((
+    "wineserver", "wineboot.exe", "services.exe", "winedevice.exe",
+    "plugplay.exe", "svchost.exe", "rpcss.exe", "explorer.exe",
+    "conhost.exe", "tabtip.exe", "crashreporter", "crashpad_handler",
+    "breakpad", "bugsplat", "wine-crash",
+))
+AUDIO_EXEMPT = frozenset(("pipewire", "pipewire-pulse", "wireplumber"))
+
 # ------------------------------------------------------------------ processes
 class Proc:
-    __slots__ = ("pid", "ppid", "comm", "argv", "exe", "state", "game")
+    __slots__ = ("pid", "ppid", "comm", "argv", "exe", "state", "game", "jiffies")
 
-    def __init__(self, pid, ppid, comm, argv, exe, state, game):
+    def __init__(self, pid, ppid, comm, argv, exe, state, game, jiffies=0):
         self.pid, self.ppid, self.comm, self.argv = pid, ppid, comm, argv
-        self.exe, self.state, self.game = exe, state, game
+        self.exe, self.state, self.game, self.jiffies = exe, state, game, jiffies
 
 
 STATS = {"reads": 0, "affinity": 0}       # counters for the watcher's cost (tests)
@@ -366,7 +375,20 @@ def _is_game_env(env):
     return False
 
 
+def is_game_helper(comm, argv=None):
+    """True for Wine/Proton background daemons and crash reporters that can outlive the game."""
+    c = (comm or "").strip().lower()
+    if c in GAME_HELPER_COMM or any(len(h) > 15 and h[:15] == c for h in GAME_HELPER_COMM):
+        return True
+    if argv:
+        base = os.path.basename(str(argv[0]).replace("\\", "/")).lower()
+        if base in GAME_HELPER_COMM or base.removesuffix(".exe") in GAME_HELPER_COMM:
+            return True
+    return False
+
+
 _PCACHE = {}          # pid -> (start time, Proc): a known process costs one read of its stat line
+_PROT_CACHE = {"names": None, "at": 0.0}
 YOUNG_S = 10.0        # a process this young is read in full every time: exec keeps the start time,
                       # so a child seen between fork and exec would keep its parent's environment
 
@@ -399,12 +421,13 @@ def processes(cached=False):
         try:
             rest = stat[stat.rindex(")") + 2:].split()
             st, ppid, start = rest[0], int(rest[1]), rest[19]
+            jiffies = int(rest[11]) + int(rest[12])
         except (ValueError, IndexError):
             continue
         live.add(pid)
         if cached and pid in _PCACHE and _PCACHE[pid][0] == start and start.isdigit() and int(start) < young:
             p = _PCACHE[pid][1]
-            p.state, p.ppid = st, ppid
+            p.state, p.ppid, p.jiffies = st, ppid, jiffies
             out[pid] = p
             continue
         comm = (_read("/proc/%d/comm" % pid) or "").strip()
@@ -416,7 +439,7 @@ def processes(cached=False):
             exe = ""
         env = _read("/proc/%d/environ" % pid, binary=True) or b""
         game = comm == "cs2" or _is_game_env(env)
-        out[pid] = Proc(pid, ppid, comm, argv, exe, st, game)
+        out[pid] = Proc(pid, ppid, comm, argv, exe, st, game, jiffies)
         if cached:
             _PCACHE[pid] = (start, out[pid])
             _TIDS.pop(pid, None)
@@ -456,14 +479,126 @@ def tree(pid, kids):
     return out
 
 
+def _game_roots(procs, kids):
+    """Top-most p.game process PIDs whose subtree contains at least one non-helper game process."""
+    roots = []
+    for p in procs.values():
+        if not p.game:
+            continue
+        anc = procs.get(p.ppid)
+        is_sub = False
+        seen = 0
+        while anc is not None and seen < 512:
+            if anc.game:
+                is_sub = True
+                break
+            anc = procs.get(anc.ppid)
+            seen += 1
+        if is_sub:
+            continue
+        t = tree(p.pid, kids)
+        if any(procs[x].game and not is_game_helper(procs[x].comm, procs[x].argv) for x in t if x in procs):
+            roots.append((p.pid, t))
+    return roots
+
+
 def game_pids(procs=None):
     procs = procs if procs is not None else processes()
     kids = children_map(procs)
     out = set()
-    for p in procs.values():
-        if p.game:
-            out.update(tree(p.pid, kids))
+    for _root, t in _game_roots(procs, kids):
+        out.update(t)
     return out
+
+
+NO_WINDOW_GRACE_S = 600.0      # never count a process tree with no window for 10 minutes
+IDLE_AFTER_WINDOW_S = 15.0     # once a window closes, drop an idle lingering launcher after 15 s
+IDLE_NO_WINDOW_S = 120.0       # drop a tree that never opened a window and stays idle after 2 min
+ACTIVE_CPU_RATIO = 0.02        # 2% of 1 core counts as active CPU use
+WINDOW_POLL_S = 10.0
+_GAME_WATCH = {"trees": {}, "wins": {}, "win_at": 0.0, "roots": set()}
+
+
+def _proc_start_key(pid):
+    st = _PCACHE.get(pid)
+    if st:
+        return st[0]
+    _s, start = _proc_state_and_start(pid)
+    return start or ""
+
+
+def active_game_pids(procs=None, wins=None, now=None):
+    """(active_pids, has_window, cpu_active): filters out lingering Wine helpers / tray launchers
+    using window ownership, CPU activity, and the 10-minute no-window limit."""
+    procs = procs if procs is not None else processes()
+    now = time.time() if now is None else now
+    kids = children_map(procs)
+    roots = _game_roots(procs, kids)
+    if not roots:
+        _GAME_WATCH["trees"].clear()
+        _GAME_WATCH["roots"] = set()
+        return set(), False, False
+    root_keys = {(r, _proc_start_key(r)) for r, _t in roots}
+    if wins is None:
+        if now - _GAME_WATCH["win_at"] >= WINDOW_POLL_S or root_keys != _GAME_WATCH["roots"]:
+            _GAME_WATCH["wins"] = window_pids()
+            _GAME_WATCH["win_at"] = now
+            _GAME_WATCH["roots"] = root_keys
+        wins = _GAME_WATCH["wins"]
+    else:
+        _GAME_WATCH["roots"] = root_keys
+    win_pids = set(wins)
+    hz = float(os.sysconf("SC_CLK_TCK") or 100)
+    active = set()
+    any_win = False
+    any_cpu = False
+    live_keys = set()
+    for root_pid, t in roots:
+        key = (root_pid, _proc_start_key(root_pid))
+        live_keys.add(key)
+        real_pids = [x for x in t if x in procs and not is_game_helper(procs[x].comm, procs[x].argv)]
+        has_win = bool(set(real_pids) & win_pids)
+        jiffies = sum(procs[x].jiffies for x in real_pids)
+        info = _GAME_WATCH["trees"].get(key)
+        cpu_busy = False
+        if info is None:
+            info = {"first_seen": now, "had_window": has_win,
+                    "last_window": now if has_win else None,
+                    "last_cpu": now, "prev_jiffies": jiffies, "prev_t": now}
+            _GAME_WATCH["trees"][key] = info
+            cpu_busy = jiffies > 0
+        else:
+            dt = now - info["prev_t"]
+            if dt >= 0.5:
+                dj = jiffies - info["prev_jiffies"]
+                if dj >= 0 and (dj / (hz * dt)) >= ACTIVE_CPU_RATIO:
+                    info["last_cpu"] = now
+                    cpu_busy = True
+                info["prev_jiffies"] = jiffies
+                info["prev_t"] = now
+            elif now - info["last_cpu"] < 3.0:
+                cpu_busy = True
+            if has_win:
+                info["had_window"] = True
+                info["last_window"] = now
+        win_ref = info["last_window"] if info["last_window"] is not None else info["first_seen"]
+        if not has_win and (now - win_ref) >= NO_WINDOW_GRACE_S:
+            continue
+        if has_win:
+            tree_active = True
+        elif info["had_window"]:
+            tree_active = (now - max(info["last_cpu"], info["last_window"])) < IDLE_AFTER_WINDOW_S
+        else:
+            tree_active = (now - info["last_cpu"]) < IDLE_NO_WINDOW_S
+        if tree_active:
+            active.update(t)
+            if has_win:
+                any_win = True
+            if cpu_busy:
+                any_cpu = True
+    for gone in set(_GAME_WATCH["trees"]) - live_keys:
+        _GAME_WATCH["trees"].pop(gone, None)
+    return active, any_win, any_cpu
 
 
 _SHELL = {}
@@ -854,14 +989,22 @@ def split_now(state, procs=None, only_new=False):
     procs = procs if procs is not None else processes()
     games = game_pids(procs)
     kids = children_map(procs)
+    leave = set()
+    for r in state.get("leave_pids", []):
+        if r in procs:
+            leave.update(tree(r, kids))
     low = set()
     for r in state.get("low_pids", []):
         if r in procs:
             low.update(tree(r, kids))
+    low -= leave
     split = bool(state.get("split"))
     game_cpus = set(state.get("game_cpus") or GAME_CPUS)
     rest_cpus = set(state.get("rest_cpus") or REST_CPUS)
     low_cpus = set(state.get("low_cpus") or LOW_CPUS)
+    own_sets = tuple(s for s in (rest_cpus, game_cpus, low_cpus) if s and s != ALL_CPUS)
+    since = state.get("since")
+    prot_names = _protected_names()
     saved = state.setdefault("masks", {})
     moved = 0
     for pid in procs:
@@ -871,7 +1014,7 @@ def split_now(state, procs=None, only_new=False):
             want = low_cpus
         else:
             want = rest_cpus if split else None
-        if want is None or never_pinned(procs[pid]):
+        if want is None or never_pinned(procs[pid], prot_names):
             continue
         done = _TIDS.setdefault(pid, set()) if only_new else None
         for tid in tids(pid):
@@ -884,7 +1027,12 @@ def split_now(state, procs=None, only_new=False):
                 continue
             key = str(tid)
             if key not in saved:
-                saved[key] = sorted(cur)
+                # P0-4: if a thread born after `since` already inherited one of our split masks
+                # (e.g. a game launched from Steam while Game Mode is on), remember ALL_CPUS instead.
+                if cur in own_sets and started_after(pid, tid, since):
+                    saved[key] = sorted(ALL_CPUS)
+                else:
+                    saved[key] = sorted(cur)
             if _set(tid, want):
                 moved += 1
     return moved
@@ -914,33 +1062,67 @@ def started_after(pid, tid, since):
     return _BOOT["btime"] + ticks / float(_BOOT["hz"]) >= since - 1
 
 
-def never_pinned(p):
-    """The shell's protected processes (the library's list: X, the window manager, the session,
-    the lock screen ...) keep their CPUs whatever Game Mode does."""
+def _protected_names():
+    now = time.monotonic()
+    if _PROT_CACHE["names"] is None or now - _PROT_CACHE["at"] > 30.0:
+        try:
+            _PROT_CACHE["names"] = protected.names()
+        except Exception:                       # noqa: BLE001
+            _PROT_CACHE["names"] = frozenset()
+        _PROT_CACHE["at"] = now
+    return _PROT_CACHE["names"]
+
+
+def never_pinned(p, prot_names=None):
+    """The shell's protected processes (X, the window manager, the session, the lock screen...)
+    and the PipeWire audio stack keep their CPUs whatever Game Mode does."""
+    if p.comm in AUDIO_EXEMPT or (p.exe and os.path.basename(p.exe) in AUDIO_EXEMPT):
+        return True
     try:
-        return protected.matches(p.comm, p.argv)
+        names = prot_names if prot_names is not None else _protected_names()
+        if p.comm in names or any(len(n) > protected.COMM_LEN and n[:protected.COMM_LEN] == p.comm for n in names):
+            return True
+        if p.argv and len(p.argv) > 1 and os.path.basename(p.argv[0] or "").startswith("python"):
+            script = p.argv[1]
+            if script.startswith("-"):
+                return False
+            folder = os.path.basename(os.path.dirname(os.path.abspath(script)))
+            if folder in names or os.path.splitext(os.path.basename(script))[0] in names:
+                return True
+        return False
     except Exception:                       # noqa: BLE001
         return False
 
 
 def unsplit(state):
-    sets = [set(state.get(k) or d) for k, d in (("rest_cpus", REST_CPUS), ("game_cpus", GAME_CPUS),
-                                                ("low_cpus", LOW_CPUS))]
+    sets = [s for s in (set(state.get(k) or d) for k, d in (("rest_cpus", REST_CPUS), ("game_cpus", GAME_CPUS),
+                                                            ("low_cpus", LOW_CPUS))) if s and s != ALL_CPUS]
+    since = state.get("since")
     saved = state.get("masks", {})
+    missing_state = not since and not saved
+    if missing_state:
+        cpu = cpu_choice()
+        for s in (set(cpu.rest), set(cpu.game), set(cpu.low)):
+            if s and s != ALL_CPUS and s not in sets:
+                sets.append(s)
+    prot_names = _protected_names()
     back = 0
     procs = processes()
-    for pid in procs:
+    for pid, proc in procs.items():
+        prot = never_pinned(proc, prot_names)
         for tid in tids(pid):
             cur = _get(tid)
             if cur is None:
                 continue
             old = saved.get(str(tid))
             if old is not None:
-                if cur != set(old) and _set(tid, set(old)):
+                target = set(old)
+                if target in sets and started_after(pid, tid, since):
+                    target = ALL_CPUS
+                if cur != target and _set(tid, target):
                     back += 1
-            elif (cur in sets and cur != ALL_CPUS
-                  and started_after(pid, tid, state.get("since"))):
-                if _set(tid, ALL_CPUS):         # made during game mode: inherited the split
+            elif cur in sets and not prot and (missing_state or started_after(pid, tid, since)):
+                if _set(tid, ALL_CPUS):         # inherited the split, or state.json was lost/corrupt
                     back += 1
     state["masks"] = {}
     return back
@@ -1246,6 +1428,35 @@ def mode_at(t):
     return m
 
 
+def mode_between(t0, t1):
+    """'game', 'normal', or 'mixed' when Game Mode changed inside (t0, t1]."""
+    m = "normal"
+    seen = set()
+    try:
+        with open(modes_path()) as f:
+            for line in f:
+                parts = line.split(" ", 2)
+                try:
+                    when = float(parts[0])
+                except (ValueError, IndexError):
+                    continue
+                val = "game" if parts[1] == "on" else "normal"
+                if when <= t0:
+                    m = val
+                elif when <= t1:
+                    seen.add(m)
+                    seen.add(val)
+                    m = val
+                else:
+                    break
+    except OSError:
+        pass
+    return "mixed" if len(seen) > 1 else m
+
+
+mode_at.between = mode_between
+
+
 def watcher_alive(st=None):
     """True while the watcher of the current Game Mode runs (its pid is in the state)."""
     st = st if st is not None else read_state()
@@ -1318,19 +1529,23 @@ def on(settings=None, freeze_keys=None):
         al = apps(procs)
         keys = freeze_keys if freeze_keys is not None else chosen(al, settings)
         keys = [k for k in keys if not any(a["key"] == k and a.get("busy") for a in al)]
-        low_keys = [k for k in chosen(al, settings, tiers.LOWER) if k not in keys]
         by = {a["key"]: a for a in al}
+        low_keys = [k for k in chosen(al, settings, tiers.LOWER) if k not in keys]
+        leave_keys = [k for k in by if k not in keys and k not in low_keys]
         unit_keys = [k for k in keys if by[k].get("unit")]
         now = time.time()
         cpu = cpu_choice(settings)
         planned_units = [by[k]["unit"] for k in unit_keys]
         non_unit_pids = [p for k in keys if not by[k].get("unit") for p in by[k]["pids"]]
         all_freeze_pids = [p for k in keys for p in by[k]["pids"]]
-        st.update({"on": True, "since": now, "split": cpu.split, "cpu_kind": cpu.kind,
+        since = st["since"] if st.get("on") and st.get("since") else now
+        st.update({"on": True, "since": since, "split": cpu.split, "cpu_kind": cpu.kind,
                    "game_cpus": sorted(cpu.game), "rest_cpus": sorted(cpu.rest), "low_cpus": sorted(cpu.low),
-                   "apps": keys, "lowered": low_keys, "game_seen": bool(game_pids(procs)), "game_last": now,
+                   "apps": keys, "lowered": low_keys,
+                   "game_seen": bool(st.get("game_seen")) or bool(game_pids(procs)), "game_last": now,
                    "reminded": now, "kept": {a["key"]: a["busy"] for a in al if a.get("busy")},
-                   "low_pids": sorted({p for k in low_keys for p in by[k]["pids"]})})
+                   "low_pids": sorted({p for k in low_keys for p in by[k]["pids"]}),
+                   "leave_pids": sorted({p for k in leave_keys for p in by[k]["pids"]})})
         st["planned_units"] = sorted(set(st.get("planned_units", [])) | set(planned_units))
         st["planned_frozen"] = sorted(set(st.get("frozen", [])) | set(st.get("planned_frozen", [])) | set(non_unit_pids))
         _record_starts(all_freeze_pids, st)
@@ -1387,7 +1602,7 @@ def _off_locked(reason="user"):
     n = restore_units(st) + thaw(st)
     n += thaw_stopped_apps(skip_pids=tracked, skip_units=tracked_units, extra_keys=extra_keys)
     back = unsplit(st)
-    was = st.get("on", False) or n > 0
+    was = st.get("on", False) or n > 0 or back > 0
     paused = st.get("paused_jobs") or {}
     st = {"on": False}
     write_state(st)
@@ -1428,24 +1643,34 @@ def tick(full=None):
     if not st.get("on"):
         return st
     procs = processes(cached=True)
-    games = game_pids(procs)
+    now = time.time()
+    games, has_window, cpu_active = active_game_pids(procs, now=now)
     _TICKS["n"] += 1
     if full is None:
         full = _TICKS["n"] % FULL_EVERY == 0 or games != _TICKS["games"]
     _TICKS["games"] = games
     settings = read_settings()
     if games:
-        if not st.get("game_seen") or time.time() - (st.get("game_last") or 0) > 60:
+        if (not st.get("game_seen")
+                or (has_window and now - (st.get("game_window_last") or 0) > 60)
+                or ((has_window or cpu_active) and now - (st.get("game_last") or 0) > 60)):
             with Locked():                   # at most once a minute while a game runs
                 st = read_state()
+                if not st.get("on"):
+                    return st
                 st["game_seen"] = True
-                st["game_last"] = time.time()
+                if has_window:
+                    st["game_window_last"] = now
+                if has_window or cpu_active or not st.get("game_last"):
+                    st["game_last"] = now
                 write_state(st)
+        if not has_window:
+            remind(st, settings, now=now, window_only=True)
     elif st.get("game_seen") and settings.get("stop_with_game", True):
         _feedback(off("the game quit"))
         return read_state()
     else:
-        remind(st, settings)
+        remind(st, settings, now=now)
     if st.get("split") or st.get("low_pids"):
         with Locked():
             st = read_state()
@@ -1479,7 +1704,7 @@ def bench_next(runs=None, settings=None):
         return None
     import mangolog
     runs = runs if runs is not None else mangolog.runs(logs_dir(), mode_at)
-    return mangolog.next_mode(runs, b["game"], int(b.get("per_mode") or 3), float(b.get("since") or 0))
+    return mangolog.next_mode(runs, b["game"], int(b.get("per_mode") or 5), float(b.get("since") or 0))
 
 
 def run_begin(pid):
@@ -1547,14 +1772,17 @@ def _feedback(r):
         pass
 
 
-def remind(st, settings, now=None):
-    """While on with no game for `remind_after_min` minutes: one notification, then again after
-    the same time (Game Mode left on by mistake keeps apps frozen)."""
+def remind(st, settings, now=None, window_only=False):
+    """While on with no game (or no game window) for `remind_after_min` minutes: one notification,
+    then again after the same time (Game Mode left on by mistake keeps apps frozen)."""
     every = float(settings.get("remind_after_min") or 0) * 60
     if every <= 0:
         return False
     now = now if now is not None else time.time()
-    last_game = st.get("game_last") or st.get("since") or now
+    if window_only:
+        last_game = st.get("game_window_last") or st.get("since") or now
+    else:
+        last_game = st.get("game_last") or st.get("since") or now
     if now - last_game < every or now - (st.get("reminded") or 0) < every:
         return False
     n = len(st.get("frozen", []))

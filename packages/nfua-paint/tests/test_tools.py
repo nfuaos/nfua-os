@@ -834,6 +834,106 @@ def test_zoom_and_layout():
     close(w)
 
 
+def test_save_safety():
+    """P0-09/P0-10/P0-11: multi-image save guard, auto-ext overwrite confirm, lossless WebP + symlinks."""
+    from PIL import Image
+    from PyQt6.QtGui import QImageReader
+    import paint
+    import ui
+    from types import SimpleNamespace
+
+    # 1. Multi-page TIFF: Cancel keeps file intact; Save As writes copy; Overwrite allowed explicitly
+    mtiff = os.path.join(SANDBOX, "multi.tiff")
+    p1 = Image.new("RGB", (24, 16), (255, 0, 0))
+    p2 = Image.new("RGB", (24, 16), (0, 255, 0))
+    p1.save(mtiff, save_all=True, append_images=[p2])
+    w = window()
+    check("multi-tiff opens with multi_image=True", w.open_path(mtiff, ask=False) and w.doc.multi_image)
+    w.rotate(90)
+    orig_ask = ui.ask
+    asked = []
+    try:
+        ui.ask = lambda parent, title, text, buttons=("OK",), **k: asked.append((text, buttons)) or 2  # Cancel
+        check("multi-tiff save cancel keeps file intact",
+              w.save() is False and w.doc.modified and QImageReader(mtiff).imageCount() == 2)
+        check("multi-tiff prompt offers Save As / Overwrite / Cancel",
+              asked and asked[0][1] == ("Save &As...", "&Overwrite", "Cancel"))
+        save_as_hits = []
+        orig_save_as = w.save_as
+        w.save_as = lambda: save_as_hits.append(1) or False
+        ui.ask = lambda parent, title, text, buttons=("OK",), **k: 0  # Save As...
+        check("multi-tiff default button routes to save_as", w.save() is False and save_as_hits == [1])
+        w.save_as = orig_save_as
+        ui.ask = lambda parent, title, text, buttons=("OK",), **k: 1  # Overwrite
+        check("multi-tiff explicit overwrite succeeds",
+              w.save() is True and not w.doc.modified and not w.doc.multi_image and QImageReader(mtiff).imageCount() == 1)
+    finally:
+        ui.ask = orig_ask
+
+    # 2. Animated WebP: Ctrl+S blocked on Cancel and frames preserved
+    awp = os.path.join(SANDBOX, "anim.webp")
+    p1.save(awp, save_all=True, append_images=[p2], duration=100, loop=0)
+    check("anim-webp opens with multi_image=True", w.open_path(awp, ask=False) and w.doc.multi_image)
+    w.rotate(90)
+    try:
+        ui.ask = lambda parent, title, text, buttons=("OK",), **k: 2  # Cancel
+        check("anim-webp save cancel preserves animation",
+              w.save() is False and QImageReader(awp).imageCount() == 2)
+    finally:
+        ui.ask = orig_ask
+    w.doc.mark_saved()
+
+    # 3. Post-dialog extension-append overwrite confirmation
+    existing = os.path.join(SANDBOX, "report.v2.png")
+    D.save_image(filled(10, 10, "#112233"), existing, "png")
+    orig_fd_ask = paint.filedialog.ask
+    try:
+        paint.filedialog.ask = lambda *a, **k: SimpleNamespace(
+            cancelled=False, paths=[os.path.join(SANDBOX, "report.v2")], filter="PNG (*.png)"
+        )
+        asked.clear()
+        ui.ask = lambda parent, title, text, buttons=("OK",), **k: asked.append(text) or 1  # Cancel
+        p_out, f_out = w._file_dialog(True, "Save as", "x.png")
+        check("auto-ext overwrite prompt shown and cancel aborts", p_out is None and f_out is None and len(asked) == 1)
+        ui.ask = lambda parent, title, text, buttons=("OK",), **k: 0  # Replace
+        p_out, f_out = w._file_dialog(True, "Save as", "x.png")
+        check("auto-ext overwrite confirm returns target", p_out == existing and f_out == "png")
+        paint.filedialog.ask = lambda *a, **k: SimpleNamespace(
+            cancelled=False, paths=[os.path.join(SANDBOX, "brandnew.v2")], filter="PNG (*.png)"
+        )
+        asked.clear()
+        p_out, f_out = w._file_dialog(True, "Save as", "x.png")
+        check("auto-ext non-existing file skips overwrite prompt",
+              p_out == os.path.join(SANDBOX, "brandnew.v2.png") and not asked)
+    finally:
+        paint.filedialog.ask = orig_fd_ask
+        ui.ask = orig_ask
+
+    # 4. Lossless WebP with large ICCP chunk preserved on Ctrl+S even when webp_quality is lossy
+    lwp = os.path.join(SANDBOX, "lossless_iccp.webp")
+    src_im = Image.new("RGB", (32, 20), (17, 99, 201))
+    src_im.putpixel((3, 4), (240, 12, 88))
+    src_im.save(lwp, "WEBP", lossless=True, icc_profile=b"\x00" * 520)
+    w.s["webp_quality"] = 50
+    check("lossless webp with ICCP detected as quality=100",
+          w.open_path(lwp, ask=False) and w.doc.quality == 100 and not w.doc.multi_image)
+    w.rotate(90)
+    check("lossless webp Ctrl+S saves losslessly", w.save() is True and D.webp_is_lossless(lwp))
+    back, _ = D.load_image(lwp)
+    check("lossless webp pixel exact after Ctrl+S", back.pixelColor(15, 3) == QColor(240, 12, 88))
+
+    # 5. Symlink target preserved when saving through MainWindow.save()
+    real_target = os.path.join(SANDBOX, "sym_real.png")
+    sym_link = os.path.join(SANDBOX, "sym_link.png")
+    D.save_image(filled(12, 12, "#aa0000"), real_target, "png")
+    os.symlink(real_target, sym_link)
+    w.open_path(sym_link, ask=False)
+    w.invert()
+    check("window save through symlink preserves link and updates target",
+          w.save() is True and os.path.islink(sym_link) and D.load_image(real_target)[0].pixelColor(2, 2) == QColor("#55ffff"))
+    close(w)
+
+
 def test_about_dialog():
     from dialogs import AboutDialog, PAINT_SHORTCUTS
     from PyQt6.QtCore import QTimer
@@ -880,6 +980,7 @@ def main():
     test_exif()
     test_atomic_save()
     test_window_files()
+    test_save_safety()
     print(f"({time.perf_counter() - t0:.1f} s)")
     return summary("tools + files")
 

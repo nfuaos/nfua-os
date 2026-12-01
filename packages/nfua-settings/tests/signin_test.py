@@ -103,6 +103,9 @@ try:
     check("on, with the warning; the migration notice and its command; the switch greyed until then",
           w.switch.isChecked() and w.warn.isVisible() and w.migrate.isVisible() and
           w.command.text() == signin.migration_command() and not w.switch.isEnabled(), w.where.text())
+    check("autologin shows local app keyring unlock honesty note",
+          w.keyring_note.isVisible() and "local app keyring" in w.keyring_note.text() and "unlocked" in w.keyring_note.text(),
+          w.keyring_note.text())
     check("the page names where it is set and what AccountsService says", "50-local.conf" in w.where.text() and
           "AccountsService says: off" in w.where.text(), w.where.text())
     win.grab().save(os.path.join(SHOTS, "signin-migration-dark.png"))

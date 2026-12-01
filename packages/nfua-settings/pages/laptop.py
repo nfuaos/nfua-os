@@ -17,6 +17,11 @@ def _stored(prop):
     return STORED % (prop, prop.replace(" ", "_"))
 
 
+def has_battery():
+    """True when the computer has at least one system battery (/sys/class/power_supply/*)."""
+    return battery.present()
+
+
 def touchpad_page():
     why = touchpad.gate()                  # an automation session: every value shown, every row locked with the reason
     return [

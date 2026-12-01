@@ -41,7 +41,8 @@ CHANGED_ROOT = ["usr/local/libexec/nfua-install/nfua-install-helper",
                 "usr/local/libexec/nfua-install/nfua_install/aptplan.py",
                 "usr/local/libexec/nfua-install/nfua_install/aptread.py",
                 "usr/local/libexec/nfua-install/nfua_install/autocfg.py",
-                "usr/local/libexec/nfua-install/nfua_install/names.py"]
+                "usr/local/libexec/nfua-install/nfua_install/names.py",
+                "usr/local/libexec/nfua-install/nfua_install/rollback.py"]
 
 
 def collect(kind):

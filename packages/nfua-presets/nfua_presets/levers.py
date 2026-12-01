@@ -7,9 +7,9 @@ plain words, and WHEN it takes effect), and doing it.
                                    MangoHud.conf fps_limit (MangoHud re-reads its file)     now, in games that read it
     vsync       True / False       DXVK_CONFIG (dxgi.syncInterval, d3d9.presentInterval) in
                                    user_settings.py; MangoHud vsync / gl_vsync;
-                                   OpenGL in environment.d by card (gpu.py): NVIDIA's driver
-                                   __GL_SYNC_TO_VBLANK 1/0, Mesa (AMD / Intel / nouveau, or
-                                   no card) vblank_mode 3/0, both on a hybrid PC          games started from now on
+                                   OpenGL per-game in launch wrapper environment (gpu.py):
+                                   NVIDIA __GL_SYNC_TO_VBLANK 1/0, Mesa vblank_mode 3/0,
+                                   both on a hybrid PC (never written to environment.d)  games started from now on
     gpu_watts   N                  the Settings app's root helper io.github.nfuaos.Gpu1     now (password)
                                    only with an NVIDIA card on NVIDIA's driver, else "not on this GPU"
     power_plan  name               Power Options' command (--plan NAME)                     now
@@ -32,7 +32,7 @@ import os
 import re
 import subprocess
 
-from nfua_common import automation
+from nfua_common import automation, paths
 from nfua_presets import fence, gpu, kvfile, xfwm
 
 try:
@@ -65,6 +65,7 @@ WHEN_GM_ON = "the next time Game Mode turns on"
 
 ENVD_NAME = "proton-fps-limit.conf"
 ENVD_NEVER = ("DXVK_FRAME_RATE", "VKD3D_FRAME_RATE", "DXVK_CONFIG")   # never in environment.d (see above)
+ENVD_RETIRE = ENVD_NEVER + (GL_NVIDIA, GL_MESA)                      # P1-28: OpenGL V-Sync is per-game, never session-wide
 INHERIT_FROM = {"steam": "Steam", "xfce4-session": "the desktop"}     # /proc comm -> who carries it
 STEAM_ROOTS = (".steam/root", ".steam/steam", ".local/share/Steam",
                ".var/app/com.valvesoftware.Steam/data/Steam")
@@ -72,6 +73,7 @@ STEAM_ROOTS = (".steam/root", ".steam/steam", ".local/share/Steam",
 
 SHORT_WHEN = {WHEN_NOW: "now", WHEN_GM_ON: "when Game Mode turns on", WHEN_GAMES + " (Proton)": "Proton games: next start",
               WHEN_LIVE_MH: "MangoHud: live", WHEN_GAMES + " (MangoHud)": "MangoHud: next start",
+              WHEN_GAMES + " (launch wrapper)": "OpenGL games: per-game wrapper",
               WHEN_SIGNIN + " (environment.d)": "environment.d: after sign-in"}
 
 
@@ -220,6 +222,66 @@ class Ctx:
         self._cache["refresh"] = val
         return val
 
+    def vrr_active(self):
+        """True only when variable refresh (Adaptive Sync / FreeSync / G-SYNC) is active/supported
+        on the primary display (read-only; never modifies display or driver settings)."""
+        if "vrr" in self._cache:
+            return self._cache["vrr"]
+        val = False
+        given = paths.test_env("NFUA_PRESETS_VRR", environ=self.env)
+        if not given and fence.in_harness(self.env):
+            given = self.env.get("NFUA_PRESETS_VRR") or ""
+        if given:
+            low = given.strip().lower()
+            if low in ("1", "true", "on", "yes"):
+                val = True
+            elif low in ("0", "false", "off", "no"):
+                val = False
+            self._cache["vrr"] = val
+            return val
+
+        # 1. On NVIDIA X11: check read-only `gsync status` (G-SYNC: on vs off)
+        if self.has_nvidia() and self.env.get("DISPLAY"):
+            import shutil
+            gs_cmd = self.command("gsync") or shutil.which("gsync")
+            if gs_cmd and not fence.in_harness(self.env):
+                rc, out, _e = self.run([gs_cmd, "status"], timeout=5)
+                if rc == 0 and out:
+                    if "G-SYNC: on" in out:
+                        self._cache["vrr"] = True
+                        return True
+                    if "G-SYNC: off" in out:
+                        self._cache["vrr"] = False
+                        return False
+
+        # 2. Check XRandR connected output vrr_capable property (Mesa / modesetting)
+        if self.env.get("DISPLAY"):
+            try:
+                out = subprocess.run(["xrandr", "--current", "--prop"], capture_output=True, text=True, timeout=5,
+                                     env={k: v for k, v in self.env.items() if not automation.is_marker(k)}).stdout
+                for block in re.split(r"\n(?=\S)", out):
+                    head = block.split("\n", 1)[0]
+                    if " connected" in head and re.search(r"\bvrr_capable:\s*1\b", block):
+                        val = True
+                        break
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        # 3. Sysfs fallback (DRM connector vrr_capable) under NFUA_GPU_ROOT / NFUA_SYSROOT / /
+        if not val and not self.has_nvidia():
+            sys_root = self.env.get("NFUA_GPU_ROOT") or self.env.get("NFUA_SYSROOT") or "/"
+            drm_dir = os.path.join(sys_root, "sys", "class", "drm")
+            for p in sorted(glob.glob(os.path.join(drm_dir, "card*-*", "vrr_capable"))):
+                try:
+                    if open(p, encoding="utf-8").read().strip() == "1":
+                        val = True
+                        break
+                except OSError:
+                    continue
+
+        self._cache["vrr"] = val
+        return val
+
     # -- Steam's own environment ---------------------------------------------------------------
     def inherited_env(self):
         """{who: {var: value}} of the frame-cap / sync variables (ENVD_NEVER) a running Steam or the
@@ -315,8 +377,10 @@ def override_note(setting, value, ctx):
 
 
 # ---------------------------------------------------------------------------------------------
-def auto_cap_for_hz(hz):
-    """Safe game FPS cap for refresh rate HZ (Hz - 3; clamped to 1..1000)."""
+def auto_cap_for_hz(hz, vrr=None):
+    """Safe game FPS cap for refresh rate HZ: Hz - 3 when VRR is active/assumed, 0 when VRR is False."""
+    if vrr is False:
+        return 0
     if not hz or hz <= 0:
         return None
     return max(1, min(1000, int(round(hz)) - 3))
@@ -325,13 +389,15 @@ def auto_cap_for_hz(hz):
 def cap_value(value, ctx):
     """The number a fps_cap value means (0 = no cap) or None when 'auto' has no refresh rate."""
     if value == "auto":
-        return auto_cap_for_hz(ctx.refresh())
+        if not ctx.vrr_active():
+            return 0
+        return auto_cap_for_hz(ctx.refresh(), vrr=True)
     return int(value)
 
 
 def sync_fps_to_hz(hz=None, ctx=None, plan_only=False, force=False):
     """Update Proton/DXVK/VKD3D/MangoHud frame cap when auto_fps_sync is enabled or an auto-cap
-    preset is active (M-58). Never writes when plan_only=True or inside an agent session."""
+    preset is active (M-58). Uses Hz - 3 only when VRR is active; 0 (no cap) on fixed refresh."""
     from nfua_common import config
     from nfua_presets import store
     ctx = ctx or Ctx()
@@ -351,48 +417,62 @@ def sync_fps_to_hz(hz=None, ctx=None, plan_only=False, force=False):
     if not (auto_on or preset_auto or force):
         return {"ok": True, "synced": False, "skipped": True,
                 "reason": "auto FPS sync is disabled", "hz": hz_val}
-    cap = auto_cap_for_hz(hz_val)
+    vrr = ctx.vrr_active()
+    cap = auto_cap_for_hz(hz_val, vrr=vrr)
     targets = [(p, form, kind) for p, form, kind in ctx.file_targets()
                if (form != "py" or os.path.isfile(p)) and (kind != "envd" or os.path.isfile(p))]
     gate_why = fence.gate(ctx.env)
     if plan_only:
-        return {"ok": True, "plan": True, "synced": False, "hz": hz_val, "fps_cap": cap,
+        return {"ok": True, "plan": True, "synced": False, "hz": hz_val, "vrr": vrr, "fps_cap": cap,
                 "auto_fps_sync": auto_on, "preset_auto": preset_auto, "gate": gate_why,
                 "targets": [p for p, _f, _k in targets]}
     if gate_why:
-        return {"ok": False, "synced": False, "hz": hz_val, "fps_cap": cap, "refused": gate_why}
+        return {"ok": False, "synced": False, "hz": hz_val, "vrr": vrr, "fps_cap": cap, "refused": gate_why}
     changed = []
     for path, form, kind in targets:
         cur = kvfile.read(path, form)
         keys = file_keys("fps_cap", cap, kind, cur, ctx)
         if keys and kvfile.update(path, form, keys):
             changed.append(path)
-    return {"ok": True, "synced": True, "hz": hz_val, "fps_cap": cap, "files": changed}
+    return {"ok": True, "synced": True, "hz": hz_val, "vrr": vrr, "fps_cap": cap, "files": changed}
 
 
 def file_keys(setting, value, kind, current, ctx=None):
     """{key: new value} for one file; CURRENT = the file's keys now (for DXVK_CONFIG merging);
-    CTX decides the OpenGL key(s) by card (without one: NVIDIA's, as before)."""
+    CTX decides the OpenGL key(s) by card. environment.d never gets cap or V-Sync keys (P1-28)."""
     if setting == "fps_cap":
         n = str(value)
         if kind == "mangohud":
             return {"fps_limit": n}
         if kind == "envd":
-            return {k: None for k in ENVD_NEVER if k in current}      # never there (module notes)
+            return {k: None for k in ENVD_RETIRE if k in current}
         return {"DXVK_FRAME_RATE": n, "VKD3D_FRAME_RATE": n}
     if setting == "vsync":
         on = "1" if value else "0"
         if kind == "mangohud":
             return {"vsync": "3" if value else "1", "gl_vsync": on}
         if kind == "envd":
-            keys = {k: None for k in ENVD_NEVER if k in current}
-            for k in (ctx.gl_sync_keys() if ctx is not None else [GL_NVIDIA]):
-                keys[k] = on if k == GL_NVIDIA else ("3" if value else "0")
-            return keys
+            return {k: None for k in ENVD_RETIRE if k in current}
         keys = {"DXVK_CONFIG": kvfile.merge_dxvk(current.get("DXVK_CONFIG"),
                                                  {"dxgi.syncInterval": on, "d3d9.presentInterval": on})}
         return keys
     return {}
+
+
+def game_env(ctx=None, state=None):
+    """Per-game launch wrapper environment variables for the active preset (P1-28).
+    Returns {var: value} for OpenGL V-Sync without polluting session-wide environment.d."""
+    from nfua_presets import store
+    ctx = ctx or Ctx()
+    state = store.read_state() if state is None else state
+    active = state.get("active_settings") or {}
+    vs = active.get("vsync")
+    if vs is None:
+        return {}
+    out = {}
+    for k in ctx.gl_sync_keys():
+        out[k] = ("1" if vs else "0") if k == GL_NVIDIA else ("3" if vs else "0")
+    return out
 
 
 WHEN_BY_KIND = {"envd": WHEN_SIGNIN, "proton": WHEN_GAMES, "mangohud": WHEN_LIVE_MH}
@@ -412,6 +492,8 @@ def describe(setting, value, ctx=None):
         return "on" if value else "off"
     if setting == "fps_cap":
         if value == "auto":
+            if ctx is not None and not ctx.vrr_active():
+                return "no cap (VRR off)"
             n = cap_value(value, ctx) if ctx else None
             return "refresh rate - 3" + (" (%d)" % n if n else "")
         return "no cap" if int(value) == 0 else "%d FPS" % int(value)
@@ -420,6 +502,47 @@ def describe(setting, value, ctx=None):
     if setting == "power_plan":
         return PLAN_TITLES.get(value, value)
     return str(value)
+
+
+def _pid_alive(pid, proc_root):
+    try:
+        p = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if p <= 0:
+        return False
+    return os.path.isdir(os.path.join(proc_root, str(p)))
+
+
+def game_running(ctx, state=None):
+    """True when any game process is currently running (independent of Game Mode on/off, P0-7)."""
+    gs = gamemode_status(ctx)
+    if gs and (gs.get("game_running") or gs.get("game_pids")):
+        return True
+    proc_root = ctx.env.get("NFUA_PRESETS_PROC") or "/proc"
+    if state is None:
+        from nfua_presets import store
+        state = store.read_state()
+    sessions = state.get("active_sessions") or {}
+    if proc_root:
+        for s in sessions.values():
+            if isinstance(s, dict) and _pid_alive(s.get("pid"), proc_root):
+                return True
+        if not fence.in_harness(ctx.env):
+            from nfua_common import paths as _paths
+            try:
+                run_file = _paths.state_dir("games", "running.json", environ=ctx.env)
+                if os.path.isfile(run_file):
+                    data = json.load(open(run_file, encoding="utf-8"))
+                    if isinstance(data, dict):
+                        for entry in data.values():
+                            if isinstance(entry, dict) and _pid_alive(entry.get("pid"), proc_root):
+                                return True
+            except (OSError, ValueError):
+                pass
+    elif sessions:
+        return True
+    return False
 
 
 # ---- Game Mode -------------------------------------------------------------------------------
@@ -613,9 +736,11 @@ def plan(setting, value, ctx):
             p["notes"].append("no Proton user_settings.py found: Proton games keep their cap")
         if setting == "fps_cap":
             p["when"].append(WHEN_LIVE_MH)
+            if value == "auto" and not ctx.vrr_active():
+                p["notes"].append("refresh - 3 applies only when VRR / FreeSync / G-SYNC is active; left uncapped on fixed refresh")
         else:
             p["when"].append(WHEN_GAMES + " (MangoHud)")
-            p["when"].append(WHEN_SIGNIN + " (environment.d)")
+            p["when"].append(WHEN_GAMES + " (launch wrapper)")
         note = override_note(setting, value, ctx)
         if note:
             p["notes"].append(note)

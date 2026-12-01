@@ -4,16 +4,19 @@ Everything works on PHYSICAL cores (`topology/core_cpus_list`): both threads of 
 Hyper-Threading) always go to the same side, so the game gets whole cores.
 
 Auto, per kind of CPU:
-  hybrid    Intel P-cores + E-cores (/sys/devices/cpu_core + cpu_atom; else `cpu_capacity`;
-            else two clear clusters of max frequency): game on the P-cores, background on the
-            E-cores.
-  x3d       AMD with cache groups of different L3 size: game on the group with the larger L3
-            (the V-cache die), background on the others. The `amd_x3d_vcache` driver's mode is
-            shown read-only when present (changing it needs root).
-  ccds      several cache groups with the same L3 (e.g. 5950X): game on the first group,
-            background on the others.
-  single    one cache group, not hybrid: more than 4 physical cores -> the last physical core is
-            the background, the rest the game; 4 cores or fewer -> no split (Manual still can).
+  hybrid    Intel P-cores + E-cores (/sys/devices/cpu_core + cpu_atom; else `cpu_capacity` with
+            a >= 1.2x ratio): game on the P-cores when there are >= 6 P-cores (background on the
+            E-cores); if < 6 P-cores, game gets P + E cores while keeping 2 to 4 E-cores for
+            background.
+  x3d       AMD with cache groups of different L3 size (when the larger L3 group has >= 6
+            physical cores): game on the larger-L3 group (V-cache die), background on the others.
+            The `amd_x3d_vcache` driver's mode is shown read-only when present (needs root).
+  ccds      several cache groups with the same L3 and >= 6 physical cores per group (e.g. 5950X):
+            game on the first group, background on the others. Smaller L3 groups (e.g. Zen/Zen2
+            2x3 or 2x4 CCXs) fall through to the `single` rule across all physical cores.
+  single    one cache group (or small multi-CCX), not hybrid: more than 4 physical cores -> the
+            last max(2, 25%) physical cores are the background, the rest the game; 4 cores or
+            fewer -> no split (Manual still can).
 Manual: the user's own game cores (saved per machine). Off: no split.
 "Lower priority" apps get the last two physical cores of the background (all of it when it is
 smaller).
@@ -137,13 +140,22 @@ class Layout:
         covered = set().union(*[g for g, _s in groups]) if groups else set()
         return groups if covered == self.cpus else []
 
+    def phys_of(self, cpus):
+        """Physical core frozensets wholly contained in `cpus`."""
+        return [c for c in self.cores if c <= cpus]
+
     def _hybrid(self):
-        pc = parse_list(_read(os.path.join(_sys(), "devices", "cpu_core", "cpus"))) & self.cpus
-        ec = parse_list(_read(os.path.join(_sys(), "devices", "cpu_atom", "cpus"))) & self.cpus
+        core_dir = os.path.join(_sys(), "devices", "cpu_core")
+        atom_dir = os.path.join(_sys(), "devices", "cpu_atom")
+        pc = parse_list(_read(os.path.join(core_dir, "cpus"))) & self.cpus
+        ec = parse_list(_read(os.path.join(atom_dir, "cpus"))) & self.cpus
         if pc and ec:
             return self.whole(pc), set(self.cpus) - self.whole(pc), "core types"
-        for name, how, gap in (("cpu_capacity", "core capacity", 1.0),
-                               (os.path.join("cpufreq", "cpuinfo_max_freq"), "maximum frequency", 1.15)):
+        has_core_types = os.path.isdir(core_dir) and os.path.isdir(atom_dir)
+        checks = [("cpu_capacity", "core capacity", 1.2)]
+        if has_core_types:
+            checks.append((os.path.join("cpufreq", "cpuinfo_max_freq"), "maximum frequency", 1.15))
+        for name, how, gap in checks:
             vals = {}
             for c in self.cpus:
                 v = _read(os.path.join(self.base, "cpu%d" % c, name))
@@ -219,34 +231,54 @@ def auto(lay):
     ncores = len(lay.cores)
     smt = any(len(c) > 1 for c in lay.cores)
     if lay.p and lay.e:
-        p = [c for c in lay.cores if c <= lay.p]
-        e = [c for c in lay.cores if c <= lay.e]
-        return Topology(cpus, lay.p, lay.e, _low(lay, lay.e), True, "hybrid",
-                        "Hybrid CPU (%s): game on %s, background on %s" % (
-                            lay.hybrid_how, _cores(len(p), "P-core"), _cores(len(e), "E-core")))
+        p = lay.phys_of(lay.p)
+        e = lay.phys_of(lay.e)
+        if len(p) >= 6:
+            return Topology(cpus, lay.p, lay.e, _low(lay, lay.e), True, "hybrid",
+                            "Hybrid CPU (%s): game on %s, background on %s" % (
+                                lay.hybrid_how, _cores(len(p), "P-core"), _cores(len(e), "E-core")))
+        if ncores > 4 and len(e) >= 3:
+            need_e = max(1, 6 - len(p))
+            bg_count = min(len(e) - 1, max(2, min(4, len(e) - need_e)))
+            rest = set().union(*e[-bg_count:])
+            game = cpus - rest
+            game_e = len(e) - bg_count
+            return Topology(cpus, game, rest, _low(lay, rest), True, "hybrid",
+                            "Hybrid CPU (%s): game on %s + %s, background on %s" % (
+                                lay.hybrid_how, _cores(len(p), "P-core"), _cores(game_e, "E-core"),
+                                _cores(bg_count, "E-core")))
+        if ncores > 4 and len(e) >= 2:
+            return Topology(cpus, lay.p, lay.e, _low(lay, lay.e), True, "hybrid",
+                            "Hybrid CPU (%s): game on %s, background on %s" % (
+                                lay.hybrid_how, _cores(len(p), "P-core"), _cores(len(e), "E-core")))
     if len(lay.groups) >= 2:
         sizes = {s for _g, s in lay.groups}
         if len(sizes) > 1:
             g = max(lay.groups, key=lambda gs: (gs[1], -min(gs[0])))[0]
             game = lay.whole(g)
-            rest = cpus - game
-            mode = ("; the V-cache driver prefers %s (changing that needs root)" % lay.x3d_mode) if lay.x3d_mode else ""
-            return Topology(cpus, game, rest, _low(lay, rest), True, "x3d",
-                            "AMD X3D: game on the V-cache die (%s, %d MB L3), background on the other die%s" % (
-                                _cores(len([c for c in lay.cores if c <= game])), max(sizes) // 1024, mode))
-        game = lay.whole(lay.groups[0][0])
-        rest = cpus - game
-        return Topology(cpus, game, rest, _low(lay, rest), True, "ccds",
-                        "%d cache groups: game on the first (%s), background on the others (%s)" % (
-                            len(lay.groups), _cores(len([c for c in lay.cores if c <= game])),
-                            _cores(len([c for c in lay.cores if c <= rest]))))
+            if len(lay.phys_of(game)) >= 6:
+                rest = cpus - game
+                mode = ("; the V-cache driver prefers %s (changing that needs root)" % lay.x3d_mode) if lay.x3d_mode else ""
+                return Topology(cpus, game, rest, _low(lay, rest), True, "x3d",
+                                "AMD X3D: game on the V-cache die (%s, %d MB L3), background on the other die%s" % (
+                                    _cores(len(lay.phys_of(game))), max(sizes) // 1024, mode))
+        else:
+            game = lay.whole(lay.groups[0][0])
+            if len(lay.phys_of(game)) >= 6:
+                rest = cpus - game
+                return Topology(cpus, game, rest, _low(lay, rest), True, "ccds",
+                                "%d cache groups: game on the first (%s), background on the others (%s)" % (
+                                    len(lay.groups), _cores(len(lay.phys_of(game))),
+                                    _cores(len(lay.phys_of(rest)))))
     if ncores > 4:
-        last = lay.cores[-1]
-        rest = set(last)
+        bg_count = max(2, (ncores + 3) // 4)
+        rest = set().union(*lay.cores[-bg_count:])
         game = cpus - rest
-        return Topology(cpus, game, rest, rest, True, "single",
-                        "One cache group: game on %s, background on the last core (%s)%s" % (
-                            _cores(ncores - 1), span(rest), ", both threads" if len(last) > 1 else ""))
+        head = "One cache group" if len(lay.groups) <= 1 else "%d small cache groups" % len(lay.groups)
+        return Topology(cpus, game, rest, _low(lay, rest), True, "single",
+                        "%s: game on %s, background on the last %s (%s)%s" % (
+                            head, _cores(ncores - bg_count), _cores(bg_count), span(rest),
+                            ", both threads each" if smt else ""))
     return Topology(cpus, cpus, cpus, _low(lay, cpus), False, "small",
                     "%s%s: too few to split (Manual can still do it)" % (
                         _cores(ncores), " with SMT" if smt else ""))

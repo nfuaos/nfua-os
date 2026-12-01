@@ -344,6 +344,14 @@ static void fill_control_msg(struct gc_control_msg *msg, gc_client_t *client)
                    client->import_failures == IMPORT_LINEAR_HOST_MAPPED) ? 1 : 0;
     msg->map_host = (client->import_failures == IMPORT_LINEAR_HOST_MAPPED) ? 1 : 0;
     memcpy(msg->device_uuid, gl_device_uuid, 16);
+
+    struct obs_video_info ovi = {0};
+    if (obs_get_video_info(&ovi) && ovi.fps_num > 0 && ovi.fps_den > 0) {
+        msg->frame_interval_ns =
+            ((uint64_t)ovi.fps_den * UINT64_C(1000000000)) / (uint64_t)ovi.fps_num;
+    } else {
+        msg->frame_interval_ns = 0;
+    }
 }
 
 static void activate_client_locked(gc_client_t *client, bool activate)

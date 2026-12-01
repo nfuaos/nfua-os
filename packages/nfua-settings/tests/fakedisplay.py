@@ -64,16 +64,26 @@ def multi_listing(st):
     text = "Screen 0: minimum 8 x 8, current %d x %d, maximum 32767 x 32767\n" % (wmax, hmax)
     for n, o in enumerate(outs):
         cur = o.get("mode")
-        geo = ("%dx%d+%d+%d " % (cur[0], cur[1], o["pos"][0], o["pos"][1])) if cur else ""
+        rot = o.get("rotation", "normal")
+        if cur and rot in ("left", "right"):
+            geo = "%dx%d+%d+%d " % (cur[1], cur[0], o["pos"][0], o["pos"][1])
+        elif cur:
+            geo = "%dx%d+%d+%d " % (cur[0], cur[1], o["pos"][0], o["pos"][1])
+        else:
+            geo = ""
         prim = "primary " if st.get("primary") == o["output"] else ""
-        text += "%s connected %s%s(0x%x) normal (normal left inverted right x axis y axis) 700mm x 390mm\n" % (
-            o["output"], prim, geo, 0x1be + n)
+        text += "%s connected %s%s(0x%x) %s (normal left inverted right x axis y axis) 700mm x 390mm\n" % (
+            o["output"], prim, geo, 0x1be + n, rot)
         text += "\tIdentifier: 0x%x\n\tEDID: \n" % (0x1b0 + n)
         text += edid(o.get("name", "TEST MON"), o.get("range", [48, 60]))
-        for i, (w, h, rate) in enumerate(o["modes"]):
-            flags = " *current" if cur and [w, h, rate] == list(cur) else ""
+        for k, v in (o.get("xrandr_props") or {}).items():
+            text += "\t%s: %s\n" % (k, v)
+        for i, mitem in enumerate(o["modes"]):
+            w, h, rate = mitem[:3]
+            pclk = mitem[3] if len(mitem) > 3 else 594.0
+            flags = " *current" if cur and [w, h, rate] == list(cur[:3]) else ""
             flags += " +preferred" if i == 0 else ""
-            text += "  %dx%d (0x%x) 594.000MHz +HSync +VSync%s\n" % (w, h, 0x200 + 0x20 * n + i, flags)
+            text += "  %dx%d (0x%x) %.3fMHz +HSync +VSync%s\n" % (w, h, 0x200 + 0x20 * n + i, pclk, flags)
             text += "        h: width  %d start %d end %d total %d skew    0 clock 135.00KHz\n" % (w, w + 8, w + 40, w + 160)
             text += "        v: height %d start %d end %d total %d           clock %6.2fHz\n" % (h, h + 3, h + 8, h + 90, rate)
     text += "DP-5 disconnected (normal left inverted right x axis y axis)\n\tIdentifier: 0x1bd\n"
@@ -135,6 +145,8 @@ def multi_xrandr(args, st):
         o["mode"] = hit[0]
         if "--pos" in g:
             o["pos"] = [int(x) for x in g[g.index("--pos") + 1].split("x")]
+        if "--rotate" in g:
+            o["rotation"] = g[g.index("--rotate") + 1]
         if "--primary" in g:
             st["primary"] = name
     _dark(st)
@@ -171,13 +183,15 @@ def multi_meta(value, st):
         hit = [x for x in o["modes"] if (x[0], x[1]) == (w, h) and round(x[2]) == r and abs(x[2] - r) <= 0.05]
         if not hit:
             return "no mode %dx%d_%d on %s" % (w, h, r, o["output"])
-        plan.append((o, hit[0], [int(m.group(7)), int(m.group(8))]))
+        rm = re.search(r"Rotation=([A-Za-z0-9]+)", e)
+        rot = rm.group(1).lower() if rm else "normal"
+        plan.append((o, hit[0][:3], [int(m.group(7)), int(m.group(8))], rot))
     names = [p[0]["output"] for p in plan]
     for o in st["outputs"]:
         if o["output"] not in names:
             o["mode"] = None
-    for o, mode, pos in plan:
-        o["mode"], o["pos"] = mode, pos
+    for o, mode, pos, rot in plan:
+        o["mode"], o["pos"], o["rotation"] = mode, pos, rot
     if st.get("primary") not in names and names:
         st["primary"] = names[0]
     _dark(st)

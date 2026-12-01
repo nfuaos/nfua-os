@@ -28,7 +28,7 @@
  *   "rules": ["^nfua-explorer$=2", "cs2|steam_app=leave", "mpv=leave"]
  *   rule = EXPRESSION=LINES or EXPRESSION=leave (leave = 1, the plain wheel); expressions are
  *   extended regular expressions, no case, tried on class and instance name; first match wins.
- * Status: $XDG_RUNTIME_DIR/nfua-scroll_<display>.status.json (rewritten on changes and on SIGUSR1).
+ * Status: $XDG_RUNTIME_DIR/nfua-scroll_<display>.status.json (written at startup and on SIGUSR1).
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -286,7 +286,7 @@ static int pick_lines(const struct settings *s, int modifier_held, const char *c
 #define MAXDEV 16
 
 static struct settings cfg;
-static char cfg_path[1024], status_path[1024], run_dir[512], disp_id[32] = "none";
+static char cfg_path[1024], status_path[1024], watch_path[1024], run_dir[512], disp_id[32] = "none";
 static int run_fixed;               /* run_dir given by the environment (tests) */
 static int verbose, cfg_ok = 1;
 static volatile sig_atomic_t quit_flag, usr1_flag;
@@ -305,7 +305,7 @@ static int mods_held, cur_lines = 1, cur_rule = -1;
 static long n_sets, n_external, n_up, n_down, n_replug, n_restarts;
 static int replug_pending;      /* a mouse came, not counted yet: scan_devices() counts it once the property is there */
 static double notches_up, notches_down;
-static int confirm_pending, seen_key, seen_button;
+static int confirm_pending, seen_key, seen_button, status_watch;
 static long countdown;                  /* the guard's countdown we are in (its deadline), 0 = none */
 static long reported;                   /* the countdown we already reported input for and offered the prompt */
 static pid_t sup_pid;
@@ -351,6 +351,7 @@ static void paths(void)
     else if (xc && *xc) snprintf(cfg_path, sizeof cfg_path, "%s/nfua/scroll/config.json", xc);
     else snprintf(cfg_path, sizeof cfg_path, "%s/.config/nfua/scroll/config.json", home_dir());
     snprintf(status_path, sizeof status_path, "%s/nfua-scroll_%s.status.json", runtime_dir(), disp_id);
+    snprintf(watch_path, sizeof watch_path, "%s/nfua-scroll_%s.watch", runtime_dir(), disp_id);
     run_fixed = rd && *rd;
     snprintf(run_dir, sizeof run_dir, "%s", run_fixed ? rd : "/run/nfua-scroll");
 }
@@ -528,12 +529,29 @@ static int is_xtest(int id)
     return 0;
 }
 
+static int status_watch_open(void)
+{
+    int fd = open(watch_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int open_now = flock(fd, LOCK_EX | LOCK_NB) != 0 && (errno == EWOULDBLOCK || errno == EAGAIN);
+    if (!open_now) flock(fd, LOCK_UN);
+    close(fd);
+    return open_now;
+}
+
+static void check_status_watch(void)
+{
+    status_watch = status_watch_open();
+}
+
 static void select_events(void)
 {
     unsigned char all[XIMaskLen(XI_LASTEVENT)] = {0}, master[XIMaskLen(XI_LASTEVENT)] = {0};
     XISetMask(all, XI_HierarchyChanged); XISetMask(all, XI_PropertyEvent);
-    XISetMask(master, XI_RawButtonPress);                       /* counters: wheel steps delivered */
-    if (confirm_pending && !(seen_key && seen_button)) XISetMask(master, XI_RawKeyPress);
+    if ((confirm_pending && !(seen_key && seen_button)) || status_watch || verbose)
+        XISetMask(master, XI_RawButtonPress);                       /* counters while status view open, or driver confirm */
+    if (confirm_pending && !(seen_key && seen_button))
+        XISetMask(master, XI_RawKeyPress);
     XIEventMask m[2] = {{XIAllDevices, sizeof all, all}, {XIAllMasterDevices, sizeof master, master}};
     XISelectEvents(dpy, DefaultRootWindow(dpy), m, 2);
 }
@@ -689,6 +707,7 @@ static int worker(void)
     load_settings();
     scan_devices();
     check_pending();
+    check_status_watch();
     select_events();
     read_active();
     cur_lines = -1;
@@ -711,13 +730,13 @@ static int worker(void)
     /* pf[1] = the self-pipe (fd -1 = none: poll skips it), pf[2] = the settings folder */
     struct pollfd pf[3] = {{ConnectionNumber(dpy), POLLIN, 0}, {sig_pipe[0], POLLIN, 0}, {ino, POLLIN, 0}};
     while (!quit_flag) {
-        int dirty = 0, status = 0;
+        int dirty = 0;
         while (XPending(dpy)) {
             XEvent e;
             XNextEvent(dpy, &e);
             if (e.type == PropertyNotify) {
-                if (e.xproperty.window == root && e.xproperty.atom == a_active) { read_active(); dirty = status = 1; }
-                else if (e.xproperty.window == active_win && e.xproperty.atom == a_wmclass) { read_active(); dirty = status = 1; }
+                if (e.xproperty.window == root && e.xproperty.atom == a_active) { read_active(); dirty = 1; }
+                else if (e.xproperty.window == active_win && e.xproperty.atom == a_wmclass) { read_active(); dirty = 1; }
                 continue;
             }
             if (xkb_event >= 0 && e.type == xkb_event) {
@@ -741,7 +760,7 @@ static int worker(void)
                     if (he->flags & (XISlaveAdded | XIDeviceEnabled)) replug_pending = 1;
                     scan_devices();
                     if (before != ndev) { check_pending(); select_events(); }
-                    dirty = status = 1;
+                    dirty = 1;
                 }
                 continue;
             }
@@ -753,33 +772,43 @@ static int worker(void)
                 int known = 0;
                 for (int i = 0; i < ndev; i++) if (dev[i].id == id) {
                     float v; known = 1;
-                    if (!read_factor(id, &v)) { scan_devices(); status = 1; break; }
-                    if (v != dev[i].value) { dev[i].value = v; n_external++; dirty = status = 1; }   /* somebody else set it */
+                    if (!read_factor(id, &v)) { scan_devices(); break; }
+                    if (v != dev[i].value) { dev[i].value = v; n_external++; dirty = 1; }   /* somebody else set it */
                 }
-                if (!known) { scan_devices(); dirty = status = 1; }    /* the property appeared on a device */
+                if (!known) { scan_devices(); dirty = 1; }    /* the property appeared on a device */
                 continue;
             }
             XIRawEvent *re = ck->data;
             int detail = re->detail, src = re->sourceid, evtype = ck->evtype;
             XFreeEventData(dpy, ck);
             if (evtype == XI_RawButtonPress) {
-                double per = 1.0 / (ndev && cur_lines > 0 ? cur_lines : 1);
-                if (detail == 4) { n_up++; notches_up += per; }
-                else if (detail == 5) { n_down++; notches_down += per; }
+                if (status_watch || verbose) {
+                    double per = 1.0 / (ndev && cur_lines > 0 ? cur_lines : 1);
+                    if (detail == 4) { n_up++; notches_up += per; }
+                    else if (detail == 5) { n_down++; notches_down += per; }
+                }
                 if (confirm_pending && !seen_button && !is_xtest(src)) seen_button = 1;
+                if (!confirm_pending && !verbose && status_watch && !status_watch_open()) {
+                    status_watch = 0;
+                    select_events();
+                }
             } else if (evtype == XI_RawKeyPress) {
                 if (confirm_pending && !seen_key && !is_xtest(src)) seen_key = 1;
             } else continue;
             if (confirm_pending && seen_key && seen_button) {
                 input_seen();
                 confirm_pending = 0;
-                select_events();                                 /* no more key events needed */
-                status = 1;
+                select_events();                                 /* no more key/button confirm events needed */
             }
         }
         if (dirty) apply();
-        if (usr1_flag) { usr1_flag = 0; check_pending(); select_events(); status = 1; }
-        if (status || dirty) write_status();
+        if (usr1_flag) {
+            usr1_flag = 0;
+            check_pending();
+            check_status_watch();
+            select_events();
+            write_status();
+        }
         if (quit_flag) break;
         XFlush(dpy);
         test_pause("NFUA_SCROLL_TEST_WAIT_DELAY_MS", "before poll()");
@@ -795,7 +824,7 @@ static int worker(void)
                     if (ie->len && !strcmp(ie->name, base)) mine = 1;
                     q += sizeof *ie + ie->len;
                 }
-            if (mine) { load_settings(); apply(); write_status(); }
+            if (mine) { load_settings(); apply(); }
         }
         if (pf[0].revents & (POLLERR | POLLHUP)) _exit(3);
     }

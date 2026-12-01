@@ -131,6 +131,7 @@ def listing(values=False):
                                                   "pending_reboot", "managed_file", "managed_exists", "external_off",
                                                   "summary")}
     out["profiles"] = [{k: p[k] for k in ("name", "home", "current")} for p in sysinfo.profiles()]
+    out["remote"] = sysinfo.remote()
     return out
 
 
@@ -166,6 +167,15 @@ def print_listing(d):
     print("Swap: %d MB in %d areas" % (d["swap"]["total"] // 1048576, len(d["swap"]["areas"])))
     mit = d.get("mitigations") or {}
     print("CPU mitigations: current=%s  next=%s" % (mit.get("current_label"), mit.get("next_label")))
+    rem = d.get("remote") or {}
+    sun, moon = rem.get("sunshine") or {}, rem.get("moonlight") or {}
+    ssh, xrdp = rem.get("ssh") or {}, rem.get("xrdp") or {}
+    print("Remote: Sunshine=%s  Moonlight=%s  SSH=%s  xrdp=%s" % (
+        ("running" if sun.get("running") else "stopped") if sun.get("installed") else "not installed",
+        "installed" if moon.get("installed") else "not installed",
+        ssh.get("state", "not_installed"),
+        xrdp.get("state", "not_installed"),
+    ))
     print("Helper: %s" % json.dumps(d["helper"]))
 
 

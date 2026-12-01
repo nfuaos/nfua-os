@@ -61,7 +61,7 @@ static Window root, strip, preview[4];
 static int FRAMEPX = 13, CORNER = 24, IN_TOP = 13, OUT_FIXED = -1;   /* device px, see the top comment */
 static Atom A_CLIENT_LIST, A_ALLOWED, A_RESIZE, A_STATE, A_FULL, A_MAXV, A_MAXH, A_HIDDEN,
             A_TYPE, A_NORMAL, A_TOUCH, A_WORKAREA, A_DIALOG, A_UTILITY, A_MOVERESIZE,
-            A_CM, A_GTK_EXT, A_NET_FE;
+            A_CM, A_GTK_EXT, A_NET_FE, A_ACTIVE_WINDOW, A_TYPE_DESKTOP, A_TYPE_DOCK, A_MOTIF_HINTS;
 static Cursor cursors[8];
 static volatile sig_atomic_t quit_flag;
 
@@ -73,7 +73,8 @@ typedef struct { Window frame, client; int x, y, w, h;      /* frame rectangle *
 static Frame *frames; static int nframes;        /* managed, mapped, bottom -> top */
 static XRectangle *others;
 static Window *stack; static int nstack;         /* all mapped InputOutput root children, bottom->top */
-static int dirty = 1, debug;
+static int dirty = 1, pending = 0, debug;
+static int gated = -1;                           /* 1 = active window fullscreen/monitor-covering (Perf P0-2) */
 
 /* ---- Idle cost (2026-11-26) ----
  * Every X round trip (a question the program waits for) is one wake-up. Before, any window event
@@ -102,6 +103,7 @@ typedef struct { Window client, frame; int x, y, w, h; long ext[4];     /* frame
                  int pending; Rect vis; long old_ext[4]; double check_ms, quiet_until;
                  long fe[4]; int have_fe; } Track;  /* fe: _NET_FRAME_EXTENTS (xfwm4 draws the frame) */
 static Track *tracks; static int ntracks;
+static Track *track_of(Window client, Window frame);
 static Window *clist; static unsigned long nclist;  /* _NET_CLIENT_LIST as last read */
 static int track_retry;                             /* a client without a Track / frame: look again */
 
@@ -129,8 +131,20 @@ static int has_atom(Window w, Atom prop, Atom want) {
     return found;
 }
 
+/* ---- resizable(win) cache (Perf P0-2) ---- */
+#define RES_CACHE_CAP 128
+typedef struct { Window win; int val; unsigned long stamp; } ResEntry;
+static ResEntry res_cache[RES_CACHE_CAP];
+static unsigned long res_stamp;
+
+static void res_drop(Window w) {
+    if (!w) return;
+    for (int i = 0; i < RES_CACHE_CAP; i++)
+        if (res_cache[i].win == w) { res_cache[i].win = 0; return; }
+}
+
 /* resizable, normal-ish, not maximized/fullscreen/minimized */
-static int resizable(Window c) {
+static int resizable_uncached(Window c) {
     if (!has_atom(c, A_ALLOWED, A_RESIZE)) return 0;
     Atom type; int fmt; unsigned long n, after; unsigned char *data = NULL; int ok = 1;
     if (XGetWindowProperty(dpy, c, A_TYPE, 0, 16, False, XA_ATOM, &type, &fmt, &n, &after, &data) == Success && data) {
@@ -140,7 +154,31 @@ static int resizable(Window c) {
     if (!ok) return 0;
     if (has_atom(c, A_STATE, A_FULL) || has_atom(c, A_STATE, A_HIDDEN)) return 0;
     if (has_atom(c, A_STATE, A_MAXV) && has_atom(c, A_STATE, A_MAXH)) return 0;
+    XSizeHints sh; long sup = 0;
+    if (XGetWMNormalHints(dpy, c, &sh, &sup) && (sh.flags & (PMinSize | PMaxSize)) == (PMinSize | PMaxSize) &&
+        sh.min_width > 0 && sh.min_height > 0 && sh.min_width == sh.max_width && sh.min_height == sh.max_height)
+        return 0;
     return 1;
+}
+
+static int resizable(Window c) {
+    for (int i = 0; i < RES_CACHE_CAP; i++) {
+        if (res_cache[i].win == c) {
+            res_cache[i].stamp = ++res_stamp;
+            return res_cache[i].val;
+        }
+    }
+    int val = resizable_uncached(c);
+    if (debug > 1) fprintf(stderr, "resizable miss 0x%lx -> %d\n", c, val);
+    if (track_of(c, 0)) {
+        int slot = 0;
+        for (int i = 0; i < RES_CACHE_CAP; i++) {
+            if (!res_cache[i].win) { slot = i; break; }
+            if (res_cache[i].stamp < res_cache[slot].stamp) slot = i;
+        }
+        res_cache[slot] = (ResEntry){ .win = c, .val = val, .stamp = ++res_stamp };
+    }
+    return val;
 }
 
 static int inside(int px, int py, int x, int y, int w, int h) {
@@ -405,6 +443,7 @@ static void hide(void) {
 }
 
 static void sample(void) {
+    if (gated) { hide(); return; }
     Window r, c; int px, py, wx, wy; unsigned int mask;
     if (!query_ptr(&r, &c, &px, &py, &wx, &wy, &mask)) { hide(); return; }
     if (pend.active) return;                                  /* our own press: keep the strip (and the grab) */
@@ -424,7 +463,7 @@ static void sample(void) {
         if (f) d = zone_at(f, px, py, &piece);
         if (d == NONE) { if (over) break; continue; }
         int above = over;
-        if (!(shown && f->client == cur_client) && !resizable(f->client)) {
+        if (!resizable(f->client)) {
             if (debug > 1) fprintf(stderr, "  0x%lx dir %d not resizable\n", f->client, d);
             if (above) break;
             continue;
@@ -470,7 +509,7 @@ static void zone_press(int x, int y, Time t) {
     if (cur_dir == NONE) { XUngrabPointer(dpy, CurrentTime); hide(); return; }
     pend.active = 1; pend.x = x; pend.y = y; pend.dir = cur_dir; pend.client = cur_client;
     /* source 2 = a pager, so focus-stealing rules don't apply; xfwm4 raises on activation */
-    send_root(pend.client, XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False), 2, t, 0, 0, 0);
+    send_root(pend.client, A_ACTIVE_WINDOW, 2, t, 0, 0, 0);
     XFlush(dpy);
 }
 
@@ -704,6 +743,7 @@ static void restore_height(Window client, int frame_y, int frame_h) {
 }
 
 static void raw_press(Time t) {
+    if (gated) return;
     Window r, c; int px, py, wx, wy; unsigned int mask;
     drag.active = 0;
     if (!query_ptr(&r, &c, &px, &py, &wx, &wy, &mask)) return;
@@ -725,6 +765,7 @@ static void raw_press(Time t) {
  * for the whole drag of a top / bottom edge. */
 static int drag_moved;          /* raw motion while drag.active, not looked at yet */
 static void drag_motion(void) {
+    if (gated) { drag_moved = 0; hide_preview(); return; }
     Window r, c; int px, py, wx, wy; unsigned int mask;
     drag_moved = 0;
     if (!query_ptr(&r, &c, &px, &py, &wx, &wy, &mask)) return;
@@ -776,6 +817,121 @@ static void raw_release(Time t) {
         return;
     }
     lastclick.client = drag.client; lastclick.edge = drag.edge; lastclick.x = px; lastclick.y = py; lastclick.t = t;
+}
+
+/* ---- Fullscreen / monitor-covering active window gate (Perf P0-2) ---- */
+static Window active_win, active_frame;
+static int xi_selected = -1;
+
+static int is_own_win(Window w) {
+    return w == strip || w == preview[0] || w == preview[1] || w == preview[2] || w == preview[3];
+}
+
+static Window read_active(void) {
+    Atom type; int fmt; unsigned long n, after; unsigned char *data = NULL; Window w = 0;
+    if (XGetWindowProperty(dpy, root, A_ACTIVE_WINDOW, 0, 1, False, XA_WINDOW,
+                           &type, &fmt, &n, &after, &data) == Success && data) {
+        if (n) w = ((Window *)data)[0];
+        XFree(data);
+    }
+    return w;
+}
+
+static void set_xi_mask(int on) {
+    if (xi_selected == on) return;
+    unsigned char m[XIMaskLen(XI_LASTEVENT)] = {0};
+    if (on) {
+        XISetMask(m, XI_RawMotion);
+        XISetMask(m, XI_RawButtonPress);
+        XISetMask(m, XI_RawButtonRelease);
+    }
+    XIEventMask em = { XIAllMasterDevices, sizeof m, m };
+    XISelectEvents(dpy, root, &em, 1);
+    XFlush(dpy);
+    xi_selected = on;
+}
+
+static int active_is_gated(void) {
+    if (!active_win || active_win == root || is_own_win(active_win)) return 0;
+    XWindowAttributes ca;
+    if (!XGetWindowAttributes(dpy, active_win, &ca) || ca.map_state != IsViewable) return 0;
+    if (has_atom(active_win, A_TYPE, A_TYPE_DESKTOP) || has_atom(active_win, A_TYPE, A_TYPE_DOCK)) return 0;
+    if (has_atom(active_win, A_STATE, A_HIDDEN)) return 0;
+    if (has_atom(active_win, A_STATE, A_FULL)) return 1;
+
+    int fx, fy, fw, fh;
+    if (active_frame && active_frame != active_win) {
+        if (!frame_geo(active_frame, &fx, &fy, &fw, &fh)) return 0;
+    } else {
+        fx = ca.x; fy = ca.y;
+        fw = ca.width + 2 * ca.border_width;
+        fh = ca.height + 2 * ca.border_width;
+    }
+
+    int vx = fx, vy = fy, vw = fw, vh = fh;
+    Track *t = track_of(active_win, 0);
+    long fe[4] = {0}, ext[4] = {0};
+    if (t) {
+        if (!t->have_fe) read_fe(t);
+        memcpy(fe, t->fe, sizeof fe);
+        memcpy(ext, t->ext, sizeof ext);
+    } else if (!active_frame || active_frame == active_win) {
+        read_ext(active_win, ext);
+    }
+    if (!(fe[0] || fe[1] || fe[2] || fe[3])) {
+        int tx = fx + (int)ext[0], ty = fy + (int)ext[2];
+        int tw = fw - (int)ext[0] - (int)ext[1], th = fh - (int)ext[2] - (int)ext[3];
+        if (tw >= 1 && th >= 1) { vx = tx; vy = ty; vw = tw; vh = th; }
+    }
+
+    if (!wa_valid) wa_refresh();
+    if (nmons > 0) {
+        for (int i = 0; i < nmons; i++) {
+            if (vx <= mons[i].x && vy <= mons[i].y &&
+                vx + vw >= mons[i].x + mons[i].w && vy + vh >= mons[i].y + mons[i].h)
+                return 1;
+        }
+    } else {
+        int sw = DisplayWidth(dpy, DefaultScreen(dpy)), sh = DisplayHeight(dpy, DefaultScreen(dpy));
+        if (vx <= 0 && vy <= 0 && vx + vw >= sw && vy + vh >= sh) return 1;
+    }
+    return 0;
+}
+
+static void active_update(void) {
+    Window prev = active_win;
+    Window w = read_active();
+    if (w != prev) {
+        res_drop(prev);
+        res_drop(w);
+        active_win = w;
+        if (active_win && active_win != root && !is_own_win(active_win) && !track_of(active_win, 0))
+            XSelectInput(dpy, active_win, PropertyChangeMask);
+    }
+    if (active_win && active_win != root && !is_own_win(active_win)) {
+        Track *t = track_of(active_win, 0);
+        active_frame = (t && t->frame) ? t->frame : frame_of(active_win);
+        if (!active_frame) active_frame = active_win;
+    } else {
+        active_frame = 0;
+    }
+    int want = active_is_gated();
+    if (want != gated) {
+        int was = gated;
+        gated = want;
+        if (gated) {
+            pending = 0; drag_moved = 0; drag.active = 0;
+            hide_preview();
+            zone_lost("fullscreen");
+            hide();
+            set_xi_mask(0);
+            if (debug) fprintf(stderr, "fullscreen gate on: 0x%lx, raw motion unselected\n", active_win);
+        } else {
+            set_xi_mask(1);
+            if (was == 1) { dirty = 1; pending = 1; }
+            if (debug) fprintf(stderr, "fullscreen gate off: 0x%lx, raw motion selected\n", active_win);
+        }
+    }
 }
 
 /* ---- Snap Assist (2026-11-15): tell the task switcher (nfua-alttab) when a window landed in a half / quarter ----
@@ -870,12 +1026,7 @@ static void snap_check(void) {
     Window client = 0;
     for (int j = 0; j < nframes; j++) if (frames[j].frame == f) client = frames[j].client;
     if (!client) return;
-    Atom type; int fmt; unsigned long n, after; unsigned char *data = NULL; Window active = 0;
-    if (XGetWindowProperty(dpy, root, XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False), 0, 1, False, XA_WINDOW,
-                           &type, &fmt, &n, &after, &data) == Success && data) {
-        if (n) active = ((Window *)data)[0];
-        XFree(data);
-    }
+    Window active = read_active();
     if (client != active || has_atom(client, A_STATE, A_FULL)) return;
     int ax, ay, aw, ah; workarea(x + w / 2, y + h / 2, &ax, &ay, &aw, &ah);
     char line[160];
@@ -1125,6 +1276,7 @@ static void tracks_sync(void) {
         int there = 0;
         for (unsigned long j = 0; j < nc; j++) if (cl[j] == tracks[i].client) { there = 1; break; }
         if (there) { i++; continue; }
+        res_drop(tracks[i].client);
         tracks[i] = tracks[--ntracks];
     }
     for (unsigned long j = 0; j < nc; j++) {
@@ -1247,9 +1399,12 @@ int main(void) {
     ATOM(A_DIALOG, "_NET_WM_WINDOW_TYPE_DIALOG"); ATOM(A_UTILITY, "_NET_WM_WINDOW_TYPE_UTILITY");
     ATOM(A_MOVERESIZE, "_NET_WM_MOVERESIZE"); ATOM(A_TOUCH, "_EDGE_GRAB_TIME"); ATOM(A_WORKAREA, "_NET_WORKAREA");
     ATOM(A_STRUT, "_NET_WM_STRUT"); ATOM(A_STRUT_PARTIAL, "_NET_WM_STRUT_PARTIAL");
+    ATOM(A_ACTIVE_WINDOW, "_NET_ACTIVE_WINDOW"); ATOM(A_TYPE_DESKTOP, "_NET_WM_WINDOW_TYPE_DESKTOP");
+    ATOM(A_TYPE_DOCK, "_NET_WM_WINDOW_TYPE_DOCK"); ATOM(A_MOTIF_HINTS, "_MOTIF_WM_HINTS");
     { int rerr, rmaj = 0, rmin = 0;
       if (XRRQueryExtension(dpy, &rr_event, &rerr) && XRRQueryVersion(dpy, &rmaj, &rmin) && (rmaj > 1 || (rmaj == 1 && rmin >= 5))) {
-          rr_ok = 1; XRRSelectInput(dpy, root, RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask | RROutputChangeNotifyMask);
+          rr_ok = 1; XRRSelectInput(dpy, root, RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask |
+                                    RROutputChangeNotifyMask | RRResourceChangeNotifyMask);
       } }
     if (scale <= 0) zone_sizes(screen_scale());
     unsigned int shapes[8] = { XC_top_left_corner, XC_top_side, XC_top_right_corner, XC_right_side,
@@ -1280,10 +1435,7 @@ int main(void) {
     XSelectInput(dpy, root, SubstructureNotifyMask | PropertyChangeMask);
     tracks_sync();                      /* after the root's events are on: no client change is missed */
     wa_refresh();                       /* now, not at the first window event (Snap Assist asks for it there) */
-    unsigned char m[XIMaskLen(XI_LASTEVENT)] = {0};
-    XISetMask(m, XI_RawMotion); XISetMask(m, XI_RawButtonPress); XISetMask(m, XI_RawButtonRelease);
-    XIEventMask em = { XIAllMasterDevices, sizeof m, m };
-    XISelectEvents(dpy, root, &em, 1);
+    active_update();                    /* selects XI_RawMotion unless a fullscreen/monitor-covering window is active */
     XFlush(dpy);
 
     struct sigaction sg = { .sa_handler = on_sig }; sigaction(SIGTERM, &sg, 0); sigaction(SIGINT, &sg, 0); sigaction(SIGHUP, &sg, 0);
@@ -1292,7 +1444,8 @@ int main(void) {
     sigset_t blocked, waitmask;
     sigemptyset(&blocked); sigaddset(&blocked, SIGTERM); sigaddset(&blocked, SIGINT); sigaddset(&blocked, SIGHUP);
     sigprocmask(SIG_BLOCK, &blocked, &waitmask);
-    int fd = ConnectionNumber(dpy), pending = 0;
+    int fd = ConnectionNumber(dpy);
+    pending = 0;
     double last = 0;
     while (!quit_flag) {
         while (XPending(dpy)) {
@@ -1306,7 +1459,7 @@ int main(void) {
                         raw_release(re->time);
                         if (handed_client) stuck_check_ms = now_ms() + 40;
                     }
-                    else if (x.xcookie.evtype == XI_RawMotion) { pending = 1; if (drag.active) drag_moved = 1; }
+                    else if (x.xcookie.evtype == XI_RawMotion) { if (!gated) { pending = 1; if (drag.active) drag_moved = 1; } }
                     XFreeEventData(dpy, &x.xcookie);
                 }
             } else if (x.type == ButtonPress && x.xbutton.window == strip) {
@@ -1325,6 +1478,14 @@ int main(void) {
                            x.type == DestroyNotify ? x.xdestroywindow.window : x.type == ReparentNotify ? x.xreparent.window :
                            x.type == GravityNotify ? x.xgravity.window : x.xcirculate.window;
                 if (w == strip) continue;                     /* our own strip: nothing changed for us */
+                if (x.type == DestroyNotify) {
+                    res_drop(w);
+                    Track *tk = track_of(0, w);
+                    if (tk) res_drop(tk->client);
+                } else if (x.type == ReparentNotify) {
+                    Track *tk = track_of(x.xreparent.window, 0);
+                    if (tk) res_drop(tk->client);
+                }
                 if (x.type == ConfigureNotify && x.xconfigure.event == root)
                     snap_configure(x.xconfigure.window, x.xconfigure.x, x.xconfigure.y,
                                    x.xconfigure.width + 2 * x.xconfigure.border_width,
@@ -1338,34 +1499,46 @@ int main(void) {
                 int ours = w == preview[0] || w == preview[1] || w == preview[2] || w == preview[3];
                 int here = ours || kid_event(&x);             /* can it change what is under the pointer? */
                 dirty = 1;
-                if (here || shown) pending = 1;
+                if (!gated && (here || shown)) pending = 1;
                 if (nmons > 1) wa_valid = 0;                  /* one monitor: _NET_WORKAREA + RandR only */
-            } else if (x.type == PropertyNotify && x.xproperty.window == root &&
-                       (x.xproperty.atom == A_CLIENT_LIST || x.xproperty.atom == A_WORKAREA)) {
-                if (x.xproperty.atom == A_CLIENT_LIST) { dirty = 1; tracks_sync(); }
-                wa_valid = 0;
-            } else if (x.type == PropertyNotify && x.xproperty.window == root && x.xproperty.atom == A_SUPPORTED) {
-                borders_apply();                /* xfwm4 (re)started: take it out again */
-            } else if (x.type == PropertyNotify && (x.xproperty.atom == A_GTK_EXT || x.xproperty.atom == A_NET_FE)) {
-                Track *k = track_of(x.xproperty.window, 0);
-                if (k && x.xproperty.atom == A_GTK_EXT) { read_ext(k->client, k->ext); keep_touch(k); }
-                if (k && x.xproperty.atom == A_NET_FE) read_fe(k);
-                dirty = 1;                      /* the visible edge moved: zones follow */
-                Kid *f = k && k->frame ? kid_find(k->frame) : NULL;
-                if (k && (shown || !f || near_ptr(f))) pending = 1;
-            } else if (x.type == PropertyNotify && x.xproperty.window != root &&
-                       (x.xproperty.atom == A_STRUT || x.xproperty.atom == A_STRUT_PARTIAL || x.xproperty.atom == A_STATE)) {
-                if (nmons > 1) wa_valid = 0;    /* a dock's strut, or a hidden one: per-monitor work areas */
+                if (active_win && (w == active_win || w == active_frame) && x.type != CreateNotify)
+                    active_update();
+            } else if (x.type == PropertyNotify && x.xproperty.window == root) {
+                if (x.xproperty.atom == A_CLIENT_LIST) { dirty = 1; tracks_sync(); wa_valid = 0; active_update(); }
+                else if (x.xproperty.atom == A_WORKAREA) { wa_valid = 0; }
+                else if (x.xproperty.atom == A_SUPPORTED) { borders_apply(); }                /* xfwm4 (re)started: take it out again */
+                else if (x.xproperty.atom == A_ACTIVE_WINDOW) { active_update(); }
+            } else if (x.type == PropertyNotify && x.xproperty.window != root) {
+                Atom pa = x.xproperty.atom;
+                Window pw = x.xproperty.window;
+                if (pa == A_ALLOWED || pa == A_TYPE || pa == A_STATE ||
+                    pa == XA_WM_NORMAL_HINTS || pa == A_MOTIF_HINTS) {
+                    res_drop(pw);
+                    if (!gated && shown && pw == cur_client) pending = 1;
+                }
+                if (pa == A_GTK_EXT || pa == A_NET_FE) {
+                    Track *k = track_of(pw, 0);
+                    if (k && pa == A_GTK_EXT) { read_ext(k->client, k->ext); keep_touch(k); }
+                    if (k && pa == A_NET_FE) read_fe(k);
+                    dirty = 1;                      /* the visible edge moved: zones follow */
+                    Kid *f = k && k->frame ? kid_find(k->frame) : NULL;
+                    if (!gated && k && (shown || !f || near_ptr(f))) pending = 1;
+                }
+                if (pa == A_STRUT || pa == A_STRUT_PARTIAL || pa == A_STATE) {
+                    if (nmons > 1) wa_valid = 0;    /* a dock's strut, or a hidden one: per-monitor work areas */
+                }
+                if (pw == active_win && (pa == A_STATE || pa == A_TYPE || pa == A_GTK_EXT || pa == A_NET_FE))
+                    active_update();
             } else if (xf_ok && x.type == xf_event + XFixesSelectionNotify) {
                 XFixesSelectionNotifyEvent *se = (XFixesSelectionNotifyEvent *)&x;
                 if (se->selection == A_CM)
                     cm_changed(se->subtype == XFixesSetSelectionOwnerNotify && se->owner != None);
             } else if (rr_ok && (x.type == rr_event + RRScreenChangeNotify || x.type == rr_event + RRNotify)) {
-                XRRUpdateConfiguration(&x); wa_valid = 0;
+                XRRUpdateConfiguration(&x); wa_valid = 0; active_update();
             }
         }
         double t = now_ms();
-        if (pending && t - last >= 8) {
+        if (!gated && pending && t - last >= 8) {
             sample(); last = t; pending = 0;
             if (drag_moved && drag.active) drag_motion();
         }
@@ -1381,7 +1554,7 @@ int main(void) {
                 }
         }
         fd_set fds; FD_ZERO(&fds); FD_SET(fd, &fds);
-        double wait = pending ? 8 - (t - last) : -1;
+        double wait = (!gated && pending) ? 8 - (t - last) : -1;
         if (stuck_check_ms && (wait < 0 || stuck_check_ms - t < wait)) wait = stuck_check_ms - t;
         if (snap_check_ms && (wait < 0 || snap_check_ms - t < wait)) wait = snap_check_ms - t;
         if (keep_ms >= 0 && (wait < 0 || keep_ms - t < wait)) wait = keep_ms - t;

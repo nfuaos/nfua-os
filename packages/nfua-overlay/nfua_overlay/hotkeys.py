@@ -27,8 +27,22 @@ def panel_flag():
     return rt("panel.open")
 
 
+def splash_flag():
+    return rt("splash.open")
+
+
 def panel_sock():
     return instance.socket_path(APP + "-panel")
+
+
+def splash(kind, **data):
+    """If the Qt panel process is running, ask it to show a corner splash card."""
+    sock = panel_sock()
+    if not os.path.exists(sock):
+        return False
+    payload = dict(data, kind=kind)
+    r = instance.ask(sock, "SPLASH " + json.dumps(payload, ensure_ascii=False), timeout=0.4)
+    return bool(r and r.startswith("OK"))
 
 
 def toast(text, action=""):
@@ -83,7 +97,8 @@ def helper_argv(s=None, colours=None, factor=None):
     except Exception:                                    # noqa: BLE001
         family = "sans"
     argv += ["--state", rt("state.json"), "--toast", toast_path(), "--settings", settings.path(),
-             "--panel-flag", panel_flag(), "--panel-sock", panel_sock(), "--lock", rt("keys.lock"),
+             "--panel-flag", panel_flag(), "--panel-sock", panel_sock(), "--splash-flag", splash_flag(),
+             "--lock", rt("keys.lock"),
              "--corner", s["dot"], "--dot", str(int(round(7 * f))), "--margin", str(int(round(6 * f))),
              "--font", family, "--font-px", str(int(round(12 * f))),
              "--bg", c.get("window", "#2b2b2b"), "--fg", c.get("text", "#ffffff"),
@@ -283,7 +298,9 @@ def start_helper_unit(restart_running=False):
             os.kill(p, signal.SIGTERM)
     return restart.restart(run_prefix() + ["--key-helper"], UNIT, quit=quit_old,
                            alive=lambda: helper_pid() is not None, ready=lambda: helper_pid() is not None,
-                           env=env, description=UNIT_TEXT)
+                           env=env, restart_on_failure=True,
+                           properties=("RestartSec=2", "StartLimitIntervalSec=60", "StartLimitBurst=5"),
+                           description=UNIT_TEXT)
 
 
 def keys_text(action):
@@ -394,6 +411,7 @@ def screenshot():
         toast("Screenshot not taken: %s" % why)
         return 1
     remember(out)
+    splash("screenshot_saved", path=out)
     toast("Screenshot saved \u00b7 %s" % os.path.basename(out), action="open_last")
     return 0
 

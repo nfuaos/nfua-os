@@ -41,6 +41,7 @@ step policy    python3 -I tests/policy_check.py      # every polkit allow_* valu
 step service   nfua_noscreen python3 tests/test_service.py
 step envd      nfua_noscreen python3 tests/test_envd.py
 step bus       nfua_noscreen python3 tests/test_bus.py
+step remote    nfua_offscreen python3 tests/remote_test.py
 step gui       nfua_hidden --app nfua-sysprop --look fonts,icons,themes --timeout 500 -- python3 -u tests/gui_test.py
 step place     nfua_hidden --app nfua-sysprop --look fonts --timeout 200 -- python3 -u tests/place_test.py   # reopens at its last place (winstate.remember)
 step processes nfua_hidden --app nfua-sysprop --look fonts --timeout 300 -- bash tests/proc_test.sh

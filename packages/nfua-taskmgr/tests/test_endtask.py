@@ -287,6 +287,7 @@ def main():
         s.close()
     test_protected_list()
     test_generic_group_names()
+    test_paused_group_end_safety()
     return summary("end task")
 
 
@@ -449,6 +450,59 @@ def test_generic_group_names():
                                                          capture_output=True, text=True).stdout or s._has_window(t), 8)
             row = wait_for(lambda w=want: (s.refresh(), group_row(s, w))[1], 8)
             check(label, row is not None and row["section"] == 0 and row["name"] == want, row)
+    finally:
+        s.close()
+
+
+def test_paused_group_end_safety():
+    """P1-17: Group End task with update speed Paused MUST NOT kill unseen same-named processes
+    started after the snapshot (including 15-char comm collisions or separate copies)."""
+    import shutil
+    s = Session()
+    try:
+        bdir = os.path.join(s.tmp, "p117bin")
+        os.makedirs(bdir, exist_ok=True)
+        # Two distinct binaries sharing the exact same first 15 chars of basename: "tm-collide15ch_"
+        bin_a = os.path.join(bdir, "tm-collide15ch_alpha")
+        bin_b = os.path.join(bdir, "tm-collide15ch_beta")
+        shutil.copy(DUMMIES, bin_a)
+        shutil.copy(DUMMIES, bin_b)
+        s.start()
+        s.tab("processes")
+        # Spawn Group A: detached parent + 22 children (even exceeds bomb threshold >= 20!)
+        out = subprocess.run([bin_a, "22", "detach"], env=s.env, capture_output=True, text=True).stdout
+        grp_pid = int(out.split()[1])
+        s.own_pids.append(grp_pid)
+        wait_for(lambda: len(children(grp_pid)) >= 22, 10)
+        s.refresh()
+        row = wait_for(lambda: (s.refresh(), group_row(s, "tm-collide15ch_alpha"))[1], 8)
+        check("paused group test: Group A appears", row is not None and row["count"] >= 20, row)
+        # Pause updates so the snapshot stays frozen
+        s.tm("speed", 3)
+        time.sleep(0.3)
+        # Now spawn unseen processes WHILE PAUSED:
+        # 1) Unseen different binary colliding on 15-char comm ("tm-collide15ch_")
+        unseen_b = s.spawn([bin_b, "0"])
+        # 2) Unseen separate copy of the SAME binary (started after Pause)
+        unseen_a = s.spawn([bin_a, "0"])
+        check("unseen same-15char processes started while Paused",
+              wait_for(lambda: unseen_b.poll() is None and unseen_a.poll() is None
+                       and open(f"/proc/{unseen_b.pid}/comm").read().strip() == "tm-collide15ch_"
+                       and open(f"/proc/{unseen_a.pid}/comm").read().strip() == "tm-collide15ch_", 4))
+        if row:
+            s.tm("tabcmd", "end", row["key"])
+            dlg = s.wait_dialog("confirmEnd")
+            check("paused group: asks before ending", dlg is not None)
+            s.answer("confirmEnd", "yes")
+            check("paused group: Group A ended", wait_for(lambda: not alive(grp_pid), 6))
+            time.sleep(0.5)
+            check("paused group: unseen 15-char comm collision (different exe) SURVIVED",
+                  unseen_b.poll() is None and alive(unseen_b.pid), unseen_b.poll())
+            check("paused group: unseen same-exe process started while Paused SURVIVED",
+                  unseen_a.poll() is None and alive(unseen_a.pid), unseen_a.poll())
+        for p in (unseen_a, unseen_b):
+            if p.poll() is None:
+                p.kill()
     finally:
         s.close()
 

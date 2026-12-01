@@ -670,6 +670,11 @@ def bus_hotspot():
     actions.hotspot_save(c, snap(), "NFUA-test", "a-new-password-2", "")
     t.eq(S.state()["profiles"][path]["802-11-wireless"].get("band"), None, "band back to any")
     t.eq(actions.hotspot_password(c, snap()), "a-new-password-2", "the new password is saved")
+    actions.hotspot_save(c, snap(), "NFUA-renamed", "", "a")
+    t.eq(S.state()["profiles"][path]["802-11-wireless"]["ssid"], "NFUA-renamed", "hotspot_save updates SSID")
+    t.eq(S.state()["profiles"][path]["802-11-wireless"].get("band"), "a", "hotspot_save updates band")
+    t.eq(actions.hotspot_password(c, snap()), "a-new-password-2",
+         "hotspot_save with blank password keeps the existing hotspot PSK untouched")
     t.ok(all("phone-friendly-1" not in x and "a-new-password-2" not in x for x in journal.lines(300)), "no password in the log")
     actions.hotspot_off(c, snap())
     st2 = wait_dev("wlan0", lambda d: d["state"] == 30, 3)

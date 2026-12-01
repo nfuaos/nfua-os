@@ -80,11 +80,17 @@ class Job:
         argv = list(step["argv"])
         if step.get("sandbox"):
             sb = self.plan["sandbox"]
-            words = sandbox.argv(sb["writable"], sb.get("network"), (self.plan.get("tool") or {}).get("path"),
-                                 step.get("env", {}).get("STEAM_COMPAT_CLIENT_INSTALL_PATH"), self.env)
-            if words is None:
+            wrapped = sandbox.wrap(
+                argv, sb["writable"],
+                network=bool(sb.get("network")),
+                tool_path=(self.plan.get("tool") or {}).get("path"),
+                steam_root=step.get("env", {}).get("STEAM_COMPAT_CLIENT_INSTALL_PATH"),
+                environ=self.env,
+                installer_path=self.plan.get("file"),
+            )
+            if wrapped is None:
                 raise Failed("the sandbox needs bwrap, which is not installed")
-            argv = words + argv
+            argv = wrapped
         why = launch.fenced(argv, self.env)
         if why:
             raise Failed("refused in the test harness: %s" % why)

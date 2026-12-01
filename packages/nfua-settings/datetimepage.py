@@ -177,7 +177,13 @@ class DateTimeWidget(QWidget):
                                       "This PC keeps its own time." if st.get("can_ntp") else
                                       "No time synchronisation service is installed."), "err" if err else "dim")
         auto = timedate.auto_timezone()
-        self._set_toggle(self.auto, self.auto_state, auto, not self.busy)
+        gc_ok = timedate.geoclue_available()
+        effective_auto = bool(auto and gc_ok)
+        self._set_toggle(self.auto, self.auto_state, effective_auto, (not self.busy) and gc_ok)
+        if not gc_ok:
+            tw.say(self.auto_note, "Location service (GeoClue2) is not installed on this system.", "dim")
+        elif self.auto_note.text() == "Location service (GeoClue2) is not installed on this system.":
+            tw.say(self.auto_note, "", "dim")
         if self.zone.count() == 0:
             for z, text in timedate.zones():
                 self.zone.addItem(text, z)
@@ -187,8 +193,8 @@ class DateTimeWidget(QWidget):
             self.zone.addItem(timedate.zone_label(cur), cur)
             i = self.zone.findData(cur)
         self.zone.setCurrentIndex(i)
-        self.zone.setEnabled(free and not auto)
-        tw.say(self.zone_note, "Set automatically while the switch above is on." if auto else "", "dim")
+        self.zone.setEnabled(free and not effective_auto)
+        tw.say(self.zone_note, "Set automatically while the switch above is on." if effective_auto else "", "dim")
         self.fill_formats()
         self._set_toggle(self.rtc_switch, self.rtc_state, st.get("local_rtc"),
                          free and not self.rtc_confirm.isVisible())
@@ -287,6 +293,11 @@ class DateTimeWidget(QWidget):
         timedate.set_timezone(z, controls.if_alive(self, lambda err: self._finish(note, err, ok or "Time zone: %s." % z)))
 
     def flip_auto(self, on):
+        if on and not timedate.geoclue_available():
+            self._set_toggle(self.auto, self.auto_state, False, False)
+            tw.say(self.auto_note, "Location service (GeoClue2) is not installed on this system.", "dim")
+            self.done.emit()
+            return
         why = timedate.sysdbus.gate()
         if why:
             self._set_toggle(self.auto, self.auto_state, not on, True)

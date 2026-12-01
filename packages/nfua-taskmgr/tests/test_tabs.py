@@ -421,7 +421,7 @@ def test_waitchain_and_bridge():
             s.tab("details")
             s.refresh()
             s.tm("tabcmd", "waitchain", py)
-            dlg = s.wait_dialog("waitChain")
+            dlg = wait_for(lambda: next((x for x in s.dialogs() if x["name"] == "waitChain" and x.get("tree")), None), 8)
             tree = (dlg or {}).get("tree", [])
             check("wait chain dialog opens", dlg is not None)
             if can_read:
@@ -430,7 +430,7 @@ def test_waitchain_and_bridge():
                 check("summary says it waits for another process", dlg and "is waiting for another process" in dlg["text"], dlg and dlg["text"][:200])
             s.tm("answer", "waitChain", "yes")
             s.tm("tabcmd", "waitchain", sh)
-            dlg = s.wait_dialog("waitChain")
+            dlg = wait_for(lambda: next((x for x in s.dialogs() if x["name"] == "waitChain" and x.get("tree")), None), 8)
             tree = (dlg or {}).get("tree", [])
             if can_read:
                 check("shell: waiting for its child processes", tree and "child process" in tree[0]["c1"], tree[:1])
@@ -441,7 +441,7 @@ def test_waitchain_and_bridge():
             check("the app asked sudo -n cat for the system call (stand-in, no real root)",
                   ["-n", "cat", f"/proc/{py}/task/{py}/syscall"] in calls and all(c[:2] == ["-n", "cat"] for c in calls), calls)
             s.tm("tabcmd", "waitchain", sl)
-            dlg = s.wait_dialog("waitChain")
+            dlg = wait_for(lambda: next((x for x in s.dialogs() if x["name"] == "waitChain" and x.get("tree")), None), 8)
             tree = (dlg or {}).get("tree", [])
             check("refused read: says the details are not available (administrator rights)", tree and "not available" in tree[0]["c1"], tree[:1])
             s.tm("answer", "waitChain", "yes")
@@ -632,6 +632,45 @@ def test_history_migration():
         s.close()
 
 
+def test_history_pruning_and_no_unnecessary_write():
+    """P1-18: App history prunes stale entries (> 30 days) and caps total entries (<= 500),
+    and does NOT rewrite/fsync apphistory.json on disk when nothing changed."""
+    s = Session()
+    try:
+        data_dir = os.path.join(s.env["XDG_DATA_HOME"], "nfua", "taskmgr")
+        os.makedirs(data_dir, exist_ok=True)
+        now = int(time.time())
+        apps = [
+            {"key": "app:expired-old", "name": "Expired Old App", "icon": "", "cpu": 500.0, "gpu": 0, "net": 0, "seen": now - 40 * 86400},
+        ]
+        for i in range(510):
+            apps.append({"key": f"script:/tmp/low_{i}.py", "name": f"low_{i}.py", "icon": "", "cpu": 1.0 + i * 0.001, "gpu": 0, "net": 0, "seen": now})
+        for i in range(30):
+            apps.append({"key": f"app:heavy_{i}", "name": f"Heavy {i}", "icon": "", "cpu": 1000.0 + i, "gpu": 0, "net": 0, "seen": now})
+        hist_path = os.path.join(data_dir, "apphistory.json")
+        with open(hist_path, "w") as f:
+            json.dump({"since": "2026-11-01T10:00:00", "apps": apps}, f)
+        s.start()
+        s.client("--set", "appHistory", "false")
+        s.client("--hide")
+        time.sleep(0.5)
+        saved = json.load(open(hist_path))["apps"]
+        keys = {a["key"] for a in saved}
+        check("expired (>30d) entry pruned", "app:expired-old" not in keys, len(saved))
+        check("entries capped at <= 500", len(saved) <= 500, len(saved))
+        check("highest-usage entries retained after cap", all(f"app:heavy_{i}" in keys for i in range(30)), len(saved))
+        st1 = os.stat(hist_path)
+        time.sleep(0.2)
+        s.client("--show")
+        s.client("--hide")
+        time.sleep(0.3)
+        st2 = os.stat(hist_path)
+        check("identical apphistory payload is NOT rewritten/fsynced on hide",
+              (st1.st_ino, st1.st_mtime_ns) == (st2.st_ino, st2.st_mtime_ns), (st1.st_mtime_ns, st2.st_mtime_ns))
+    finally:
+        s.close()
+
+
 def main():
     which = sys.argv[1:] or ["services", "startup", "history", "waitchain", "freshpages", "resmon"]
     if "services" in which:
@@ -641,6 +680,7 @@ def main():
     if "history" in which:
         test_history()
         test_history_migration()
+        test_history_pruning_and_no_unnecessary_write()
     if "waitchain" in which:
         test_waitchain_and_bridge()
     if "freshpages" in which:

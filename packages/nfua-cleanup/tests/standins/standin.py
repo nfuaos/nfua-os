@@ -90,16 +90,22 @@ if name == "apt-get":
                 if f.endswith(".deb") and os.path.isfile(p):
                     os.unlink(p)
         sys.exit(0)
-    if args[:2] == ["-s", "purge"]:
-        pk = args[2:]
+    clean_args = [a for a in args if a != "--no-install-recommends"]
+    if clean_args[:2] == ["-s", "purge"]:
+        pk = clean_args[2:]
         extra = []
         if os.path.exists(at("/standin/apt-extra")):
             extra = open(at("/standin/apt-extra")).read().split()
+        inst = []
+        if os.path.exists(at("/standin/apt-inst")):
+            inst = open(at("/standin/apt-inst")).read().split()
+        for p in inst:
+            print("Inst %s [1.0]" % p)
         for p in pk + extra:
             print("Purg %s [1.0]" % p)
         sys.exit(0)
-    if args[:3] == ["purge", "-y", "-q"]:
-        pk = set(args[3:])
+    if clean_args[:3] == ["purge", "-y", "-q"]:
+        pk = set(clean_args[3:])
         dpkg_write([r for r in dpkg_rows() if r[0] not in pk])
         sys.exit(0)
     sys.exit(100)
@@ -156,6 +162,34 @@ if name == "flatpak":
     sys.exit(1)
 if name == "notify-send":
     sys.exit(0)
+if name == "systemctl":
+    sp = at("/standin/systemctl.json")
+    st = json.load(open(sp)) if os.path.exists(sp) else {"enabled": False, "active": False, "fail": ""}
+    if args[:1] != ["--user"]:
+        sys.exit(2)
+    sub = args[1:]
+    if st.get("fail") and sub and sub[0] in ("daemon-reload", "enable", "disable"):
+        sys.stderr.write(st["fail"] + "\n")
+        sys.exit(1)
+    if sub == ["daemon-reload"]:
+        sys.exit(0)
+    if sub[:2] == ["enable", "--now"] and len(sub) == 3:
+        st["enabled"] = True
+        st["active"] = True
+        json.dump(st, open(sp, "w"))
+        sys.exit(0)
+    if sub[:2] == ["disable", "--now"] and len(sub) == 3:
+        st["enabled"] = False
+        st["active"] = False
+        json.dump(st, open(sp, "w"))
+        sys.exit(0)
+    if sub[:1] == ["is-enabled"] and len(sub) == 2:
+        print("enabled" if st.get("enabled") else "disabled")
+        sys.exit(0 if st.get("enabled") else 1)
+    if sub[:1] == ["is-active"] and len(sub) == 2:
+        print("active" if st.get("active") else "inactive")
+        sys.exit(0 if st.get("active") else 3)
+    sys.exit(2)
 if name == "nfua-restore":
     # Restore points' command line: state in <root>/standin/restore.json {"enabled", "points" (newest first),
     # "used_bytes", "delete": "ok" | "NotAuthorized" | "Dismissed" | "Failed"}

@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import QApplication, QWidget
 
 import wire
 from nfua_common import config, instance, scale, theme, x11
-from nfua_common.qt import crisp, leave
+from nfua_common.qt import crisp, leave, widgets
 from nfua_common.qt import mode as qmode
 from nfua_common.qt.instance import QtLineServer
 
@@ -175,6 +175,7 @@ class Worker(QObject):
     """Runs blocking calls (wpctl, D-Bus) in short-lived threads; results come back as signals."""
     volume = pyqtSignal(object)          # (level, muted) or None
     media = pyqtSignal(object)           # dict or None
+    key_done = pyqtSignal(object)        # (level, muted) or None after key burst
 
     def run(self, fn, signal, *args):
         def job():
@@ -225,6 +226,10 @@ class Osd(QWidget):
         self.worker = Worker()
         self.worker.volume.connect(self._volume_read)
         self.worker.media.connect(self._media_read)
+        self.worker.key_done.connect(self._key_done)
+        self._pending_keys = []
+        self._key_busy = False
+        self._key_timer = QTimer(self, singleShot=True, interval=25, timeout=self._flush_keys)
         self.hide_timer = QTimer(self, singleShot=True, timeout=self.fade_out)
         self.fade = QVariantAnimation(self, duration=FADE_MS, startValue=1.0, endValue=0.0)
         self.fade.valueChanged.connect(self._fade_step)
@@ -465,8 +470,34 @@ class Osd(QWidget):
         if self.sub is None:
             return
         data = bytes(self.sub.readAllStandardOutput())
-        if b"on sink" in data or b"on server" in data:
+        # P2-14: match sink events ("on sink #N"), not per-stream "on sink-input #M" noise.
+        if b"on sink #" in data or b"on server" in data:
             self.reread.start()
+
+    def enqueue_key(self, action):
+        """Queue volume key ACTION ('up'|'down'|'mute') and coalesce repeats in 25 ms window."""
+        self._pending_keys.append(action)
+        if not self._key_busy and not self._key_timer.isActive():
+            self._key_timer.start()
+
+    def _flush_keys(self):
+        if self._key_busy or not self._pending_keys:
+            return
+        actions, self._pending_keys = self._pending_keys, []
+        self._key_busy = True
+        step = wire.settings()["step"]
+        self.worker.run(audio.key_batch, self.worker.key_done, actions, step)
+
+    def _key_done(self, r):
+        self._key_busy = False
+        if r is None:
+            if wire.settings()["enabled"]:
+                self.show_text("No audio output device", "", "audio-volume-muted")
+        else:
+            if wire.settings()["enabled"]:
+                self.show_kind("volume", r[0], r[1])
+        if self._pending_keys and not self._key_timer.isActive():
+            self._key_timer.start()
 
     def _reread(self):
         self.worker.run(audio.read, self.worker.volume)
@@ -831,6 +862,11 @@ def first_request(osd, first):
         if req:
             osd.show_text(**req)
         return
+    if first.startswith("KEY "):
+        action = first[4:].strip()
+        if action in ("up", "down", "mute"):
+            osd.enqueue_key(action)
+        return
     req = parse_show(first)
     if req:
         osd.show_kind(*req)
@@ -840,13 +876,14 @@ def main(first=None):
     from nfua_common import cli
     lock = instance.lock(APP)
     if lock is None:                       # another copy is starting: hand the request over
-        line = (first if first.startswith("TEXT ") else "SHOW " + first) if first else instance.PING
+        line = (first if (first.startswith("TEXT ") or first.startswith("KEY ")) else "SHOW " + first) if first else instance.PING
         return 0 if instance.hand_over(wire.SOCK, line, wait=8) else 1
     wire.quit_old()                        # a panel of the old build: this one takes over
     s = scale.qt_scaling_off(APP)
     s = scale.app_scale(APP) or s or 1.0
-    os.environ.setdefault("QT_QPA_PLATFORMTHEME", "generic")
-    app = QApplication(sys.argv[:1])
+    # P2-14: drop Qt XCB GL integration as well as qt6ct for this pure raster widget.
+    with widgets.plain_platform_theme(drop_gl=True):
+        app = QApplication(sys.argv[:1])
     from nfua_common.qt import crash
     crash.install(app, APP)
     app.setQuitOnLastWindowClosed(False)
@@ -863,6 +900,12 @@ def main(first=None):
                            apply=lambda k, v: apply_setting(osd, k, v), state=osd.state)
         if r is not None:
             return r
+        if line.startswith("KEY "):
+            action = line[4:].strip()
+            if action not in ("up", "down", "mute"):
+                return "ERR bad KEY line"
+            osd.enqueue_key(action)
+            return "OK" if wire.settings()["enabled"] else "OFF"
         if line.startswith("SHOW "):
             req = parse_show(line[5:])
             if req is None:

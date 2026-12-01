@@ -595,6 +595,23 @@ qint64 bootTimeMs()
     }
     return boot;
 }
+qint64 monoMs()
+{
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return qint64(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+    return QDateTime::currentMSecsSinceEpoch();
+}
+quint64 currentBootTicks()
+{
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        const double sec = double(ts.tv_sec) + double(ts.tv_nsec) / 1e9;
+        return static_cast<quint64>(sec * double(clockTicks()));
+    }
+    const double sec = qMax(0.0, double(QDateTime::currentMSecsSinceEpoch() - bootTimeMs()) / 1000.0);
+    return static_cast<quint64>(sec * double(clockTicks()));
+}
 namespace {
 struct AutomationData {
     std::vector<std::string> prefixes;

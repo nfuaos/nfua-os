@@ -2007,7 +2007,7 @@ def taskbar_pinned(app):
     except (OSError, ValueError):
         pins = None
     if pins is None:                                     # never changed: the taskbar's built-in pins
-        pins = ['nfua-explorer', 'google-chrome-canary', 'google-chrome']
+        pins = ['nfua-explorer', 'firefox', 'nfua-install', 'nfua-settings']
     if app['file'] in pins:
         return True
     # either name of a renamed launcher counts (the taskbar maps its own pins on its own schedule)
@@ -4030,8 +4030,14 @@ class StartMenu(QWidget):
             QTimer.singleShot(120 * i, lambda on=on: (not sip.isdeleted(row)) and tree.setCurrentItem(row if on else None))
 
     def is_locked(self):
-        """True while the session is locked or preparing for sleep."""
-        return (self.lockwatch is not None and self.lockwatch.locked) or lockwatch.is_session_locked()
+        """True while the session is locked or preparing for sleep (cached LockWatch, no busctl fork)."""
+        if paths.allow_test_switches():
+            raw = os.environ.get('NFUA_LOCK_STATE', '').strip().lower()
+            if raw in ('1', 'true', 'yes', 'locked'):
+                return True
+        if self.lockwatch is not None:
+            return self.lockwatch.is_locked()
+        return lockwatch.is_session_locked()
 
     def start_lockwatch(self, bus_env=None, env=None, backend='auto'):
         if self.lockwatch is not None:
@@ -4144,8 +4150,8 @@ class StartMenu(QWidget):
     def place(self):
         """Next to the taskbar wherever it is (its geometry file, read once per open); no file = the
         bottom-left corner of the free screen area, as before 2026-11-16."""
-        scr = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         geo = taskbar_geometry()
+        scr = _taskbar_screen(geo)
         if geo is not None:
             dpr = scr.devicePixelRatio() or 1.0
             mon = geo.get('monitor') or [0, 0, 0, 0]
@@ -4199,14 +4205,43 @@ class StartMenu(QWidget):
         p.end()
 
 
+def _taskbar_screen(geo=None):
+    """QScreen containing the taskbar's monitor (screen px in geo['monitor']), falling back to
+    the pointer screen or primaryScreen() when no taskbar geometry is present."""
+    if geo is not None:
+        mon = geo.get('monitor')
+        if isinstance(mon, (list, tuple)) and len(mon) == 4 and mon[2] > 0 and mon[3] > 0:
+            mx, my, mw, mh = mon
+            cx, cy = mx + mw // 2, my + mh // 2
+            best, best_score = None, None
+            for s in QGuiApplication.screens():
+                sg = s.geometry()
+                dpr = s.devicePixelRatio() or 1.0
+                for sx, sy, sw, sh in (
+                    (sg.x(), sg.y(), sg.width(), sg.height()),
+                    (sg.x() * dpr, sg.y() * dpr, sg.width() * dpr, sg.height() * dpr),
+                    (sg.x(), sg.y(), sg.width() * dpr, sg.height() * dpr),
+                ):
+                    if sx <= cx < sx + sw and sy <= cy < sy + sh:
+                        score = abs(sw - mw) + abs(sh - mh) + abs(sx - mx) + abs(sy - my)
+                        if best_score is None or score < best_score:
+                            best, best_score = s, score
+            if best is not None:
+                return best
+            scr = QGuiApplication.screenAt(QPoint(cx, cy))
+            if scr is not None:
+                return scr
+    return QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+
+
 def work_area_rect(scr=None):
     """Logical QRect of the usable work area on SCR (from the taskbar's geometry file if available
     on that screen, else Qt's availableGeometry)."""
-    scr = scr or QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+    geo = taskbar_geometry()
+    scr = scr or _taskbar_screen(geo)
     if scr is None:
         return QRect(0, 0, 1366, 768)
     avail = scr.availableGeometry()
-    geo = taskbar_geometry()
     try:
         wa = (geo.get('workarea') or geo['monitor']) if geo else None
         mon = (geo.get('monitor') or [0, 0, 0, 0]) if geo else None
@@ -4227,10 +4262,10 @@ def work_area_rect(scr=None):
 def work_height(scr=None):
     """The height (logical px) the menu may take on the screen it opens on: the taskbar's work area
     (its geometry file, screen px) when there is one, else Qt's available geometry. None = unknown."""
-    scr = scr or QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+    geo = taskbar_geometry()
+    scr = scr or _taskbar_screen(geo)
     if scr is None:
         return None
-    geo = taskbar_geometry()
     try:
         wa = (geo.get('workarea') or geo['monitor']) if geo else None
         if wa and wa[3] > 0:

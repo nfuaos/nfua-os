@@ -5,7 +5,7 @@ import shutil
 import subprocess
 
 from nfua_common import gpu as nfua_gpu
-from nfua_common import hw
+from nfua_common import hw, paths
 
 from . import privacy
 
@@ -114,7 +114,7 @@ def detect_virtualization():
         if token in joined:
             return {"is_vm": True, "virt": virt_name}
 
-    if not os.environ.get("NFUA_SYSROOT"):
+    if not paths.test_env("NFUA_SYSROOT"):
         sdv = shutil.which("systemd-detect-virt")
         if sdv:
             try:

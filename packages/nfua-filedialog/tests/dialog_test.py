@@ -510,4 +510,184 @@ pump()
 t.eq(uris(got[0][1]) if got else None, [os.path.join(DOCS, "Sub folder", "manual.txt")],
      "AUD-42 manual typing honours relative path")
 
+# ---------------------------------------------------------------- Wave A3: P0-03, P1-01, P1-02
+import core as EX_CORE  # noqa: E402
+import explorer as EX     # noqa: E402
+
+# P0-03: Search / Recent selection NEVER falls back to ~/basename
+home_invoice = os.path.join(HOME, "invoice.pdf")
+sub_invoice = os.path.join(DOCS, "Sub folder", "invoice.pdf")
+with open(home_invoice, "w") as f:
+    f.write("home")
+with open(sub_invoice, "w") as f:
+    f.write("client")
+
+for loc in (("search", DOCS, "invoice"), ("recent",)):
+    d, got = make("open", {"current_folder": DOCS.encode() + b"\0"})
+    d._stop_search()
+    d.loc = loc
+    d.model.set_entries([EX_CORE.Entry("invoice.pdf", sub_invoice, False, 6, 0, "PDF File")])
+    d.select_paths([sub_invoice])
+    pump()
+    t.eq((d.name.currentText(), d.name_edited, d._from_selection), ("invoice.pdf", False, True),
+         "P0-03: selecting in %s fills name without name_edited" % loc[0])
+    d.accept()
+    pump()
+    t.eq(uris(got[0][1]) if got else None, [sub_invoice],
+         "P0-03: %s Open resolves selected entry path, never ~/basename" % loc[0])
+
+# Typing/setting a relative name in Search/Recent with no selection must NOT resolve ~/invoice.pdf
+d, got = make("open", {"current_folder": DOCS.encode() + b"\0"})
+d._stop_search()
+d.loc = ("recent",)
+d.model.set_entries([])
+d.name.lineEdit().setFocus()
+QTest.keyClicks(d.name.lineEdit(), "invoice.pdf")
+ASKED.clear()
+d.accept()
+pump()
+t.ok(got == [] and ASKED and "File not found." in ASKED[-1][1],
+     "P0-03: typed relative name in Recent never falls back to ~/invoice.pdf")
+d.cancel()
+pump()
+
+# Select Folder in Quick Access / Search resolves selected folder directly
+home_other = os.path.join(HOME, "Other")
+os.makedirs(home_other, exist_ok=True)
+d, got = make("open", {"directory": True, "current_folder": DOCS.encode() + b"\0"})
+d.loc = ("qa",)
+sub_other = os.path.join(DOCS, "Other")
+d.model.set_entries([EX_CORE.Entry("Other", sub_other, True, 0, 0, "File folder")])
+d.select_paths([sub_other])
+pump()
+d.accept()
+pump()
+t.eq(uris(got[0][1]) if got else None, [sub_other],
+     "P0-03: Select Folder in QA resolves selected folder, never ~/Other")
+
+# P1-01: surrogateescape filename in dialog + _finish completion guard
+raw_name = os.fsdecode(b"bad\xffname.txt")
+raw_path = os.path.join(DOCS, raw_name)
+open(raw_path, "wb").write(b"x")
+d, got = make("open", {"current_folder": DOCS.encode() + b"\0"})
+d.select_paths([raw_path])
+pump()
+d.accept()
+pump()
+t.eq([(c, uris(r)) for c, r in got], [(0, [raw_path])], "P1-01: non-UTF-8 file opens and round-trips URI")
+os.unlink(raw_path)
+
+d, got = make("open", {"current_folder": DOCS.encode() + b"\0"})
+orig_answer = C.answer
+C.answer = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("encode boom"))
+try:
+    try:
+        d._finish(0, [os.path.join(DOCS, "a.txt")], DOCS)
+    except RuntimeError:
+        pass
+finally:
+    C.answer = orig_answer
+t.ok(not d._done and got == [], "P1-01: _done stays False when C.answer raises")
+d.cancel()
+pump()
+t.eq(got, [(1, {})], "P1-01: Cancel still works after failed _finish (no portal wedge)")
+
+# P1-02: multi-file selection with " and \
+q1 = os.path.join(DOCS, 'say "hi".txt')
+q2 = os.path.join(DOCS, "a\\b.txt")
+open(q1, "w").close()
+open(q2, "w").close()
+d, got = make("open", {"multiple": True, "current_folder": DOCS.encode() + b"\0"})
+d.select_paths([q1, q2])
+pump()
+t.eq(d.name.currentText(), C.format_names(["a\\b.txt", 'say "hi".txt']),
+     "P1-02: multi-file box escapes quotes and backslashes")
+d.accept()
+pump()
+t.eq(sorted(uris(got[0][1])) if got else None, sorted([q1, q2]),
+     "P1-02: multi-file Open returns files with quotes and backslashes")
+os.unlink(q1)
+os.unlink(q2)
+
+# P1-02: Recycle Bin blocks Enter (open_selected) and Accept
+trash_f = os.path.join(DOCS, "trashed.txt")
+open(trash_f, "w").close()
+d, got = make("open", {"current_folder": DOCS.encode() + b"\0"})
+d.loc = ("trash",)
+d.model.set_entries([EX_CORE.Entry("trashed.txt", trash_f, False, 1, 0, "Text Document")])
+d.select_paths([trash_f])
+pump()
+d.open_selected()
+pump()
+d.accept()
+pump()
+t.eq(got, [], "P1-02: Recycle Bin blocks open_selected and accept")
+d.cancel()
+pump()
+os.unlink(trash_f)
+
+# P1-02: MTP/AFC DevEntry folder routed through super().open_entry()
+d, got = make("open", {"current_folder": DOCS.encode() + b"\0"})
+d.loc = ("dev", "mtp://Phone/Internal", "")
+dev_dir = EX.DV.DevEntry("DCIM", "mtp://Phone/Internal/DCIM", True, 0, 0, "File folder")
+routed = []
+orig_super_open = EX.ExplorerWindow.open_entry
+EX.ExplorerWindow.open_entry = lambda self, e: routed.append(e.path)
+try:
+    d.model.set_entries([dev_dir])
+    d.select_paths([dev_dir.path])
+    pump()
+    d.open_selected()
+    d.open_entry(dev_dir)
+finally:
+    EX.ExplorerWindow.open_entry = orig_super_open
+t.eq(routed, ["mtp://Phone/Internal/DCIM", "mtp://Phone/Internal/DCIM"],
+     "P1-02: DevEntry folder routed via super().open_entry in open_selected and open_entry")
+t.eq(got, [], "P1-02: entering DevEntry folder does not finish dialog")
+d.cancel()
+pump()
+
+# P1-02: unwritable folder rejected on Save & SaveFiles, and writable=True enforced
+ro_sub = os.path.join(DOCS, "ro_sub")
+os.makedirs(ro_sub)
+ro_file = os.path.join(ro_sub, "ro_file.txt")
+open(ro_file, "w").close()
+os.chmod(ro_file, 0o444)
+os.chmod(ro_sub, 0o555)
+try:
+    ASKED.clear()
+    d, got = make("save", {"current_folder": ro_sub.encode() + b"\0"})
+    d.name.setEditText("out.txt")
+    d.accept()
+    pump()
+    t.ok(got == [] and ASKED and "can't save here" in ASKED[-1][1],
+         "P1-02: Save rejects unwritable folder")
+    d.cancel()
+    pump()
+
+    ASKED.clear()
+    d, got = make("savefiles", {"files": [b"out.txt\0"], "current_folder": ro_sub.encode() + b"\0"})
+    d.details.clearSelection()
+    d.name.setEditText("")
+    d.accept()
+    pump()
+    t.ok(got == [] and ASKED and "can't save here" in ASKED[-1][1],
+         "P1-02: SaveFiles rejects unwritable folder")
+    d.cancel()
+    pump()
+
+    ASKED.clear()
+    d, got = make("open", {"writable": True, "current_folder": ro_sub.encode() + b"\0"})
+    d.select_paths([ro_file])
+    pump()
+    d.accept()
+    pump()
+    t.ok(got == [] and ASKED and "read-only" in ASKED[-1][1],
+         "P1-02: Open with writable=True rejects read-only file")
+    d.cancel()
+    pump()
+finally:
+    os.chmod(ro_sub, 0o755)
+    os.chmod(ro_file, 0o644)
+
 testing.qt_exit(t)

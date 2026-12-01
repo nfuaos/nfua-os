@@ -354,6 +354,82 @@ try:
     t.ok(not [n for n in os.listdir(tempfile.gettempdir()) if n.startswith("nfua-install-gpg-")],
          "the throwaway GnuPG homes are removed")
 
+    # G-1: duplicate ar members, unexpected ar members, and EXPKEYSIG / REVKEYSIG
+    def make_ar(path, items):
+        out = bytearray(b"!<arch>\n")
+        for name, data in items:
+            nm = (name + "/").encode() if len(name) < 16 else name.encode()[:16]
+            hdr = nm.ljust(16, b" ") + b"0           0     0     100644  " + ("%d" % len(data)).ljust(10).encode() + b"`\n"
+            out += hdr + data + (b"\n" if len(data) % 2 else b"")
+        with open(path, "wb") as f:
+            f.write(out)
+
+    good_members = SC.ar_members(os.path.join(SIG, "signed-good.deb"))
+    dup_deb = os.path.join(W, "dup-member.deb")
+    make_ar(dup_deb, good_members + [("debian-binary", good_members[0][1])])
+    try:
+        SC.verify(dup_deb, KEY, FPR)
+        t.ok(False, "G-1: duplicate ar member should be refused")
+    except SC.Bad as ex:
+        t.ok("duplicate members" in str(ex), "G-1: duplicate ar member rejected", str(ex))
+
+    extra_deb = os.path.join(W, "extra-member.deb")
+    make_ar(extra_deb, good_members + [("evil.bin", b"payload")])
+    try:
+        SC.verify(extra_deb, KEY, FPR)
+        t.ok(False, "G-1: unexpected ar member should be refused")
+    except SC.Bad as ex:
+        t.ok("does not cover exactly" in str(ex), "G-1: unexpected ar member rejected", str(ex))
+
+    import hashlib as _hl, shutil as _sh, subprocess as _sp
+    g1_home = tempfile.mkdtemp(dir=W, prefix="g1-gpg-")
+    os.chmod(g1_home, 0o700)
+    try:
+        def gpg_run(args, data=None, faked=None):
+            cmd = ["gpg", "--homedir", g1_home, "--batch", "--no-tty", "--pinentry-mode", "loopback"]
+            if faked:
+                cmd += ["--faked-system-time", faked]
+            return _sp.run(cmd + args, input=data, stdout=_sp.PIPE, stderr=_sp.PIPE, check=True)
+
+        # Build an expired signing key (created 2020-01-01, expires 2d later -> expired at real time)
+        gpg_run(["--passphrase", "", "--quick-generate-key", "Expired Maker <exp@example.invalid>", "ed25519", "sign", "2d"],
+                faked="20200101T000000")
+        exp_fpr = [l.split(":")[9] for l in gpg_run(["--with-colons", "--list-keys"]).stdout.decode().splitlines()
+                   if l.startswith("fpr:")][0]
+        exp_pub = gpg_run(["--armor", "--export", exp_fpr]).stdout
+        others = [(n, d) for n, d in good_members if n != "_gpgbuilder"]
+        manifest = ("Format: 1\nFiles:\n" + "".join(
+            " %s %s %d %s\n" % (_hl.md5(d).hexdigest(), _hl.sha1(d).hexdigest(), len(d), n) for n, d in others)).encode()
+        exp_clear = gpg_run(["--passphrase", "", "-u", exp_fpr, "--clearsign"], data=manifest,
+                            faked="20200101T010000").stdout
+        exp_deb = os.path.join(W, "expired-key.deb")
+        make_ar(exp_deb, others + [("_gpgbuilder", exp_clear)])
+        try:
+            SC.verify(exp_deb, exp_pub, exp_fpr)
+            t.ok(False, "G-1: EXPKEYSIG should be refused")
+        except SC.Bad as ex:
+            t.ok("expired or been revoked" in str(ex), "G-1: EXPKEYSIG rejected", str(ex))
+
+        # Build a revoked signing key -> REVKEYSIG
+        gpg_run(["--passphrase", "", "--quick-generate-key", "Revoked Maker <rev@example.invalid>", "ed25519", "sign", "never"])
+        rev_fpr = [l.split(":")[9] for l in gpg_run(["--with-colons", "--list-keys", "Revoked Maker"]).stdout.decode().splitlines()
+                   if l.startswith("fpr:")][0]
+        rev_clear = gpg_run(["--passphrase", "", "-u", rev_fpr, "--clearsign"], data=manifest).stdout
+        rev_cert = open(os.path.join(g1_home, "openpgp-revocs.d", rev_fpr + ".rev"), "rb").read().replace(
+            b":-----BEGIN", b"-----BEGIN", 1)
+        gpg_run(["--import"], data=rev_cert)
+        rev_pub = gpg_run(["--armor", "--export", rev_fpr]).stdout
+        rev_deb = os.path.join(W, "revoked-key.deb")
+        make_ar(rev_deb, others + [("_gpgbuilder", rev_clear)])
+        try:
+            SC.verify(rev_deb, rev_pub, rev_fpr)
+            t.ok(False, "G-1: REVKEYSIG should be refused")
+        except SC.Bad as ex:
+            t.ok("expired or been revoked" in str(ex), "G-1: REVKEYSIG rejected", str(ex))
+    finally:
+        _sp.run(["gpgconf", "--homedir", g1_home, "--kill", "all"], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+        _sh.rmtree(g1_home, ignore_errors=True)
+
     def sig_entry(pid, deb):
         e_ = deb_entry(pid, "/sig/" + deb, package="zoomish")
         e_["route"]["signature"] = {"kind": "dpkg-sig", "key_url": "https://localhost:%d/sig/maker-key.asc" % PORT,
@@ -445,13 +521,61 @@ try:
             os.environ.pop("NFUA_INSTALL_PROGRAMS", None)
         else:
             os.environ["NFUA_INSTALL_PROGRAMS"] = old_prog_env
-    inet_ids = [a.get("program_id") for a in real_cats["internet"]["apps"][:6]]
-    t.eq(inet_ids, ["chrome", "firefox", "brave", "chromium", "discord", "telegram"],
-         "M-150: Internet category starts with Chrome, Firefox, Brave, Chromium, Discord, Telegram", inet_ids)
+    inet_ids = [a.get("program_id") for a in real_cats["internet"]["apps"][:7]]
+    t.eq(inet_ids, ["chrome", "firefox", "brave", "chromium", "ungoogled-chromium", "discord", "telegram"],
+         "M-150/Queue #11: Internet category starts with Chrome, Firefox, Brave, Chromium, Ungoogled Chromium, Discord, Telegram",
+         inet_ids)
     t.ok("vscode" in [a.get("program_id") for a in real_cats["system"]["apps"]],
          "M-150: VS Code is in System tools (Tools pill)")
     t.ok("spotify" in [a.get("program_id") for a in real_cats["video"]["apps"]],
          "M-150: Spotify is in Video, audio and streaming")
+
+    # ---------------------------------------------------------------- Queue #9 & #11: Sunshine, Moonlight, Ungoogled Chromium
+    t.eq(ids["sunshine"]["route"], {"via": "flathub", "id": "dev.lizardbyte.app.Sunshine", "verified": True},
+         "Queue #9: Sunshine uses verified Flathub dev.lizardbyte.app.Sunshine")
+    t.eq(ids["moonlight"]["route"], {"via": "flathub", "id": "com.moonlight_stream.Moonlight", "verified": True},
+         "Queue #9: Moonlight uses verified Flathub com.moonlight_stream.Moonlight")
+    t.eq(ids["ungoogled-chromium"]["route"],
+         {"via": "flathub", "id": "io.github.ungoogled_software.ungoogled_chromium",
+          "browser_flags": "chromium-flags.conf", "verified": True},
+         "Queue #11: Ungoogled Chromium uses verified Flathub + chromium-flags.conf")
+    voice_sec = next(s_ for s_ in secs if s_["id"] == "voice")
+    t.ok({"moonlight", "sunshine"} <= set(voice_sec["programs"]),
+         "Queue #9: gaming.json includes moonlight and sunshine under voice & remote play")
+    for q, want in (("sunshine", "sunshine"), ("moonlight", "moonlight"),
+                    ("ungoogled chromium", "ungoogled-chromium"), ("ungoogled", "ungoogled-chromium")):
+        m = P.match(q, real)
+        t.eq(m and m[0]["id"], want, "Queue #9/#11 match %r -> %s" % (q, want))
+
+    # ---------------------------------------------------------------- Fable X-4: packaged /usr refuses test env overrides
+    from nfua_common import paths as _paths
+    from nfua_install import alternatives as _alt, applaunch as _launch, browserflags as _bf, channel as _ch, client as _cl, extras as _ex
+    old_argv0 = sys.argv[0]
+    try:
+        sys.argv[0] = "/usr/lib/nfua/nfua-install/run.py"
+        t.eq(_paths.allow_test_switches(), False, "X-4: allow_test_switches() False for packaged /usr entry")
+        t.eq(P.load()["programs"], real["programs"],
+             "X-4: packaged /usr entry ignores NFUA_INSTALL_PROGRAMS and loads shipped programs.json")
+        t.eq(P.gaming(), P.gaming(P.GAMING),
+             "X-4: packaged /usr entry ignores NFUA_INSTALL_GAMING and loads shipped gaming.json")
+        t.eq(catalog.raw()["categories"], catalog.raw(catalog.FILE)["categories"],
+             "X-4: packaged /usr entry ignores NFUA_INSTALL_FEATURED")
+        t.eq(_alt.load()["items"], _alt.load(_alt.FILE)["items"],
+             "X-4: packaged /usr entry ignores NFUA_INSTALL_ALTERNATIVES")
+        t.eq(_ex.load(packaged=False)["components"], _ex.load(_ex.FILE, packaged=False)["components"],
+             "X-4: packaged /usr entry ignores NFUA_INSTALL_EXTRAS")
+        t.eq(aptread.root(), "", "X-4: aptread.root() ignores NFUA_INSTALL_ROOT under /usr")
+        t.eq(_ch.root(), "", "X-4: channel.root() ignores NFUA_INSTALL_ROOT under /usr")
+        t.eq(_launch._root_prefix(), "", "X-4: applaunch._root_prefix() ignores NFUA_INSTALL_ROOT under /usr")
+        t.eq(_bf.hwsetup_dir() != fx.hwsetup, True, "X-4: browserflags.hwsetup_dir() ignores NFUA_INSTALL_HWSETUP under /usr")
+        t.eq(_paths.test_env("NFUA_INSTALL_BUS_ADDRESS"), "",
+             "X-4: packaged /usr entry ignores NFUA_INSTALL_BUS_ADDRESS")
+        os.environ["NFUA_INSTALL_PACKAGED"] = "0"
+        t.eq(_ex.is_packaged(), False if os.path.isfile(os.path.join(_ex.REPO, "install.py")) else True,
+             "X-4: packaged /usr entry ignores NFUA_INSTALL_PACKAGED")
+    finally:
+        sys.argv[0] = old_argv0
+        os.environ.pop("NFUA_INSTALL_PACKAGED", None)
     feat_mix = os.path.join(W, "featured-prog.json")
     with open(feat_mix, "w") as f:
         json.dump({

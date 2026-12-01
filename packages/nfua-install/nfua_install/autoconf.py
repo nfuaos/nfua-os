@@ -10,11 +10,12 @@ import json
 import os
 import subprocess
 
+from nfua_common import paths
 from nfua_install import autocfg, names
 
 
 def root():
-    return os.environ.get("NFUA_INSTALL_ROOT", "")
+    return paths.test_env("NFUA_INSTALL_ROOT")
 
 
 def _timer_enabled():

@@ -71,8 +71,53 @@ for bad in ("../etc", "-y", "org.x", "org.example.Painter;rm", ""):
             pass
 t.ok(True, "bad application ids are refused before flatpak runs")
 calls = [c["args"] for c in fx.calls("flatpak")]
-t.ok(calls and all("--user" in c for c in calls if c != ["--version"]), "every flatpak call is --user")
-t.ok(not any("system" in " ".join(c) for c in calls), "never --system")
+t.ok(calls and all(("--user" in c or "--system" in c) for c in calls if c != ["--version"]),
+     "every flatpak call specifies --user or --system")
+
+# --system Flathub remote (Hardware P1-3): works identically when configured system-wide (as in ISO)
+cat_sys = json.loads(json.dumps(fp["catalog"]))
+cat_sys["org.example.Painter"]["version"] = "2.0"
+with open(fp_path, "w") as f:
+    json.dump({
+        "remotes": {},
+        "system_remotes": {"flathub": "https://dl.flathub.org/repo/"},
+        "catalog": cat_sys,
+        "installed": {},
+        "system_installed": {},
+    }, f)
+t.ok(flatpak.has_flathub(), "system Flathub remote is detected")
+t.eq([(r["id"], r["name"]) for r in flatpak.search("paint")], [("org.example.Painter", "Painter")],
+     "search finds apps from --system Flathub")
+t.ok(len(flatpak.permissions("org.example.Painter")) >= 1, "permissions read from --system Flathub")
+r = flatpak.install("org.example.Painter")
+t.ok(r["ok"], "install succeeds against --system Flathub")
+t.eq([(a["id"], a["version"]) for a in flatpak.installed()], [("org.example.Painter", "2.0")],
+     "--system installed app detected by installed()")
+fp_now = json.load(open(fp_path))
+fp_now["catalog"]["org.example.Painter"]["version"] = "2.2"
+json.dump(fp_now, open(fp_path, "w"))
+t.eq(flatpak.updates(), [{"id": "org.example.Painter", "version": "2.2"}], "updates() finds --system app update")
+t.ok(flatpak.update("org.example.Painter")["ok"] and flatpak.installed()[0]["version"] == "2.2",
+     "update(appid) updates --system app")
+t.ok(flatpak.remove("org.example.Painter")["ok"] and flatpak.installed() == [],
+     "remove(appid) removes --system app")
+
+# Preinstalled Mozilla .deb firefox detected as Installed + stale "Flatpak page" message gone
+from nfua_install import programs as _P  # noqa: E402
+real_progs = _P.load(_P.FILE)
+ff = _P.entry("firefox", real_progs)
+t.ok(ff and ff["route"].get("package") == "firefox", "firefox entry names .deb package fallback")
+st_ff_deb = _P.state(ff, show=lambda _n: {"firefox": {"name": "firefox", "installed": "148.0~build1",
+                                                       "snap_wrapper": False}},
+                     flatpak_state=lambda: (False, False, set()))
+t.ok(st_ff_deb["installed"] == "148.0~build1" and st_ff_deb["available"],
+     "preinstalled Mozilla .deb firefox shows as Installed even when Flatpak is off", st_ff_deb)
+st_ff_snap = _P.state(ff, show=lambda _n: {"firefox": {"name": "firefox", "installed": "1:1snap1",
+                                                        "snap_wrapper": True}},
+                      flatpak_state=lambda: (False, False, set()))
+t.ok(not st_ff_snap["installed"] and "Flatpak page" not in st_ff_snap["how"] and
+     "Sources & History" in st_ff_snap["how"],
+     "snap wrapper firefox is not treated as installed and stale 'Flatpak page' text is fixed", st_ff_snap)
 # ---------------------------------------------------------------- M-16: a Chromium-based browser from Flathub
 from nfua_install import browserflags, programs   # noqa: E402
 

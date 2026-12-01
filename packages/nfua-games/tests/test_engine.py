@@ -369,19 +369,27 @@ def test_plans():
          "Game Mode on: started through Game Mode's --run")
     env = pl["start"]["env"]
     t.eq((env.get("MANGOHUD"), env.get("DXVK_FRAME_RATE"), env.get("VKD3D_FRAME_RATE"), env.get("EXTRA_X")),
-         ("1", "90", "90", "7"), "MangoHud from Game Mode's line, frame cap, extra environment")
+         ("1", None, None, "7"), "MangoHud from Game Mode's line, single frame cap (no DXVK/VKD3D stacking), extra environment")
+    t.ok("DXVK_FRAME_RATE" in pl["start"]["unset"] and "VKD3D_FRAME_RATE" in pl["start"]["unset"],
+         "DXVK/VKD3D frame rate variables unset when MangoHud limiter is active")
     t.ok(env["MANGOHUD_CONFIG"].startswith("read_cfg,no_display") and env["MANGOHUD_CONFIG"].endswith("fps_limit=90"),
          "MangoHud's own frame cap added to Game Mode's settings")
+    pl = launch.plan(e, dict(profiles.DEFAULTS, hud="off", fps_cap=90), snap)
+    t.eq((pl["start"]["env"].get("MANGOHUD"), pl["start"]["env"].get("DXVK_FRAME_RATE"),
+          pl["start"]["env"].get("VKD3D_FRAME_RATE"), pl["start"]["unset"]),
+         ("0", "90", "90", ["MANGOHUD_CONFIG"]), "overlay off: uses DXVK/VKD3D frame cap instead of MangoHud")
     pl = launch.plan(e, dict(profiles.DEFAULTS, hud="off"), snap)
     t.eq((pl["start"]["env"].get("MANGOHUD"), pl["start"]["unset"]), ("0", ["MANGOHUD_CONFIG"]), "overlay off: no MangoHud")
     st = json.load(open(P["state"])) if os.path.exists(P["state"]) else {}
     snap_on = dict(snap, gamemode={"on": True})
     pl = launch.plan(e, dict(profiles.DEFAULTS, game_mode="off"), snap_on)
     t.eq([s["what"] for s in pl["before"]], ["Game Mode off (it is off for this game)"], "Game Mode off for this game")
+    t.eq([s["what"] for s in pl["after"]], ["Game Mode back on"], "... and restores Game Mode on exit")
     inner = dict(os.environ, NFUA_GAMEMODE_GAME="1")
     pl = launch.plan(e, dict(profiles.DEFAULTS, game_mode="on", fps_cap=60), snap, environ=inner)
     t.ok(pl["start"]["argv"][0].endswith("Epsilon.sh"), "inside Game Mode's --run (NFUA_GAMEMODE_GAME=1): not wrapped twice")
-    t.eq(pl["start"]["env"].get("DXVK_FRAME_RATE"), "60", "... the rest of the choices still apply")
+    t.eq(pl["start"]["env"].get("DXVK_FRAME_RATE"), None, "... no DXVK cap stacked when MangoHud is active")
+    t.ok("fps_limit=60" in pl["start"]["env"].get("MANGOHUD_CONFIG", ""), "... MangoHud cap still applies")
     t.ok(any("not added a second time" in n for n in pl["notes"]), "... and the plan says why")
     pl = launch.plan(e, dict(profiles.DEFAULTS, game_mode="off"), snap_on, environ=inner)
     t.eq(pl["before"], [], "inside Game Mode's --run: 'off for this game' does not switch it off from inside")
@@ -467,7 +475,8 @@ def test_play():
     t.ok(any(c.startswith("nfua-gamemode --set cpu_mode=manual") for c in calls), "CPUs set before the start")
     t.ok(any(c.startswith("nfua-gamemode --run") for c in calls), "the game ran through Game Mode's wrapper")
     started = [c for c in calls if c.startswith("epsilon-started")]
-    t.ok(started and "MANGOHUD=1" in started[0] and "DXVK_FRAME_RATE=75" in started[0], "the game got its environment")
+    t.ok(started and "MANGOHUD=1" in started[0] and "DXVK_FRAME_RATE= " in started[0] and "fps_limit=75" in started[0],
+         "the game got its single frame limiter environment", started)
     t.ok(calls and calls[-1] == "nfua-gamemode --set cpu_mode=auto", "CPUs put back after the game quit")
     lib = library.scan()
     g = library.find(lib, "local:epsilon")
@@ -546,7 +555,7 @@ def test_wrap():
     t.eq(r.returncode, 7, "the launch option passes the game's exit code on")
     t.ok("nfua-gamemode --set cpu_mode=manual" in calls, "steps before the game")
     t.ok(any(c.startswith("nfua-gamemode --run") for c in calls), "Game Mode's wrapper")
-    t.ok("fake-game DXVK=120 MANGO=1 -arg" in calls, "the game's environment and arguments")
+    t.ok("fake-game DXVK= MANGO=1 -arg" in calls, "the game's environment and single frame cap (no DXVK stacking)")
     cfg = [c for c in calls if c.startswith("cfg=")]
     t.ok(cfg and "custom_text_center=detailed" in cfg[0] and cfg[0].endswith("fps_limit=120"),
          "the game's own HUD layout and frame cap in MANGOHUD_CONFIG")
@@ -554,11 +563,12 @@ def test_wrap():
     t.eq(calls[-1], "nfua-gamemode --set cpu_mode=auto", "steps after the game")
     profiles.set_fields("steam:300", {"cpu_mode": "default"})
     fixtures.clear_calls(P)
-    r = cli("--run", game, "-arg", env={"SteamAppId": "300", "NFUA_GAMEMODE_GAME": "1"})
+    r = cli("--run", game, "-arg", env={"SteamAppId": "300", "NFUA_GAMEMODE_GAME": "1",
+                                       "DXVK_FRAME_RATE": "144", "VKD3D_FRAME_RATE": "144"})
     calls = fixtures.calls(P)
     t.eq(r.returncode, 7, "nested in Game Mode's line: exit code passed on")
     t.ok(not any(c.startswith("nfua-gamemode --run") for c in calls), "... Game Mode's wrapper is not added again")
-    t.ok("fake-game DXVK=120 MANGO=1 -arg" in calls, "... the game still gets its frame cap and MangoHud")
+    t.ok("fake-game DXVK= MANGO=1 -arg" in calls, "... inherited DXVK_FRAME_RATE stripped when MangoHud cap is active")
     t.ok(any(c.startswith("cfg=") and "custom_text_center=detailed" in c for c in calls), "... and its HUD layout")
     fixtures.clear_calls(P)
     r = cli("--run", game, env={"SteamAppId": "999999"})
@@ -653,11 +663,170 @@ def test_cli():
     t.ok("tile_size" in r.stdout, "--keys")
 
 
+def test_sessions_and_recovery():
+    """Perf P0-7: ref-counted on-disk sessions (overlapping games, first game's originals kept,
+    no mid-game restore, crash recovery via --recover / --steam-watch --start, subreaper wait)."""
+    from nfua_games import sessions
+    fixtures.clear_calls(P)
+    set_state(cpu_mode="auto", hud_preset="pro", gm_on=True)
+    if os.path.exists(sessions.session_file()):
+        os.remove(sessions.session_file())
+
+    # Two overlapping games: A (steam:300) starts first, B (steam:100) starts while A runs,
+    # A exits BEFORE B exits -> restore must wait until B exits and restore A's originals ("auto", "pro")!
+    profiles.set_fields("steam:300", {"cpu_mode": "manual", "hud": "minimal", "preset": "max-fps"})
+    profiles.set_fields("steam:100", {"cpu_mode": "off", "game_mode": "off"})
+    g_a = os.path.join(P["W"], "game-a.sh")
+    g_b = os.path.join(P["W"], "game-b.sh")
+    a_started = os.path.join(P["W"], "a.started")
+    a_stop = os.path.join(P["W"], "a.stop")
+    b_started = os.path.join(P["W"], "b.started")
+    b_stop = os.path.join(P["W"], "b.stop")
+    for p in (a_started, a_stop, b_started, b_stop):
+        if os.path.exists(p):
+            os.remove(p)
+    fixtures.write(g_a, "#!/bin/sh\ntouch '%s'\nwhile [ ! -f '%s' ]; do sleep 0.05; done\n" % (a_started, a_stop), 0o755)
+    fixtures.write(g_b, "#!/bin/sh\ntouch '%s'\nwhile [ ! -f '%s' ]; do sleep 0.05; done\n" % (b_started, b_stop), 0o755)
+
+    # MANGOHUD_CONFIG without read_cfg forces global hud_preset switch (saved & reverted via sessions)
+    env_a = dict(os.environ, SteamAppId="300", MANGOHUD="1", MANGOHUD_CONFIG="fps")
+    env_b = dict(os.environ, SteamAppId="100")
+    pa = subprocess.Popen(RUN + ["--run", g_a], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_a, text=True)
+    end = time.monotonic() + 10
+    while time.monotonic() < end and not os.path.exists(a_started):
+        time.sleep(0.05)
+    t.ok(os.path.exists(a_started) and os.path.isfile(sessions.session_file()),
+         "game A active: session record written on disk")
+    pb = subprocess.Popen(RUN + ["--run", g_b], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_b, text=True)
+    end = time.monotonic() + 10
+    while time.monotonic() < end and not os.path.exists(b_started):
+        time.sleep(0.05)
+    t.ok(os.path.exists(b_started), "game B started concurrently while A runs")
+    rec_mid = json.load(open(sessions.session_file()))
+    t.eq(len(rec_mid["active"]), 2, "two active sessions ref-counted on disk")
+    t.ok(any("cpu_mode=auto" in a for a in rec_mid["restore"]["cpu_mode"]["argv"]),
+         "first game's original cpu_mode=auto preserved (not overwritten by B)")
+    calls_before_a_exit = fixtures.calls(P)
+    t.ok(not any(c == "nfua-gamemode --off" for c in calls_before_a_exit),
+         "game B does not switch Game Mode off while game A is running")
+
+    # Stop A first while B is still running -> NO restore runs yet
+    open(a_stop, "w").close()
+    t.eq(pa.wait(timeout=10), 0, "game A exited cleanly")
+    calls_after_a = fixtures.calls(P)
+    t.ok(not any(c.startswith("nfua-presets --restore") for c in calls_after_a),
+         "game A exiting first does NOT restore presets under running game B")
+    t.ok(not any(c == "nfua-gamemode --set cpu_mode=auto" for c in calls_after_a),
+         "game A exiting first does NOT restore cpu_mode under running game B")
+    t.eq(len(json.load(open(sessions.session_file()))["active"]), 1, "one active session remains")
+
+    # Now stop B (last active session) -> all originals revert!
+    open(b_stop, "w").close()
+    t.eq(pb.wait(timeout=10), 0, "game B exited cleanly")
+    calls_end = fixtures.calls(P)
+    t.ok("nfua-gamemode --set cpu_mode=auto" in calls_end, "last game exit restores original cpu_mode=auto")
+    t.ok("nfua-overlay --set hud_preset=pro" in calls_end, "last game exit restores original hud_preset=pro")
+    t.ok("nfua-presets --restore --quiet" in calls_end, "last game exit restores presets")
+    t.ok(not os.path.exists(sessions.session_file()), "sessions.json removed once last active game exits")
+
+    # Crash recovery: kill wrapper with SIGKILL mid-game, verify --recover replays restore steps
+    for p in (a_started, a_stop):
+        if os.path.exists(p):
+            os.remove(p)
+    fixtures.clear_calls(P)
+    pk = subprocess.Popen(RUN + ["--run", g_a], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_a, text=True)
+    end = time.monotonic() + 10
+    while time.monotonic() < end and not os.path.exists(a_started):
+        time.sleep(0.05)
+    pk.kill()
+    pk.wait(timeout=5)
+    t.ok(os.path.isfile(sessions.session_file()), "after SIGKILL: session record remains on disk for recovery")
+    t.ok(not any("cpu_mode=auto" in c for c in fixtures.calls(P)), "... revert did not run yet")
+    r = cli("--recover")
+    t.eq(r.returncode, 0, "--recover exits 0", r.stderr)
+    calls_rec = fixtures.calls(P)
+    t.ok("nfua-gamemode --set cpu_mode=auto" in calls_rec and "nfua-overlay --set hud_preset=pro" in calls_rec
+         and "nfua-presets --restore --quiet" in calls_rec,
+         "--recover replays all saved restore steps after crash", calls_rec)
+    t.ok(not os.path.exists(sessions.session_file()), "... sessions.json cleaned up")
+
+    # Recovery via --steam-watch --start (sign-in path)
+    fixtures.clear_calls(P)
+    with open(sessions.session_file(), "w") as f:
+        json.dump({
+            "format": 1,
+            "active": [{"id": "dead-1", "game": "steam:300", "pid": 999999, "starttime": "1", "boot_id": "dead"}],
+            "restore": {"cpu_mode": {"what": "CPUs back", "argv": [os.path.join(P["bin"], "nfua-gamemode"), "--set", "cpu_mode=auto"]}},
+        }, f)
+    r = cli("--steam-watch", "--start", env={"NFUA_GAMES_STEAM_ROOT": os.path.join(P["W"], "no-steam")})
+    t.eq(r.returncode, 0, "--steam-watch --start recovers stale crashed sessions", r.stderr)
+    t.ok("nfua-gamemode --set cpu_mode=auto" in fixtures.calls(P), "... replayed restore on sign-in step")
+    t.ok(not os.path.exists(sessions.session_file()), "... stale sessions.json removed")
+
+    # Subreaper: a launcher that backgrounds its real game child and exits must still be waited on
+    bg_mark = os.path.join(P["W"], "bg.done")
+    if os.path.exists(bg_mark):
+        os.remove(bg_mark)
+    forker = os.path.join(P["W"], "forking-launcher.sh")
+    fixtures.write(forker, "#!/bin/sh\n(sleep 0.5; touch '%s') &\nexit 0\n" % bg_mark, 0o755)
+    fixtures.clear_calls(P)
+    r = cli("--run", forker, env={"SteamAppId": "300"})
+    t.eq(r.returncode, 0, "forking native launcher wrapper exits 0")
+    t.ok(os.path.exists(bg_mark), "PR_SET_CHILD_SUBREAPER waited until backgrounded game child exited before returning")
+
+    profiles.set_fields("steam:300", {"cpu_mode": "default", "hud": "default", "preset": ""})
+    profiles.set_fields("steam:100", {"cpu_mode": "default", "game_mode": "default"})
+    set_state(cpu_mode="auto", hud_preset="pro", gm_on=False)
+
+
+def test_steam_cold_start():
+    """Perf P1-23 / G-P0-1: Steam command staying open (cold start) must not abort at 60 s or block game detection."""
+    cold_bin = os.path.join(P["W"], "cold-bin")
+    os.makedirs(cold_bin, exist_ok=True)
+    cold_steam = os.path.join(cold_bin, "steam")
+    cold_marker = os.path.join(P["W"], "cold.steam.ran")
+    if os.path.exists(cold_marker):
+        os.remove(cold_marker)
+    # Stand-in cold-start steam client: stays alive for 2.5 s (never exits early like IPC),
+    # launches AppId=100 after 0.8 s, and runs AppId=100 for 0.8 s.
+    fixtures.write(cold_steam, (
+        "#!/usr/bin/python3\n"
+        "import os, subprocess, sys, time\n"
+        "open(%r, 'w').write('ran\\n')\n"
+        "time.sleep(0.8)\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.8)', 'AppId=100', %r],\n"
+        "                 start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "time.sleep(2.5)\n"
+    ) % (cold_marker, os.environ.get("NFUA_GAMES_APPID_MARKER", "")), 0o755)
+
+    fixtures.clear_calls(P)
+    set_state(hud_preset="pro")
+    profiles.set_fields("steam:100", {"hud": "minimal"})
+    old_path = os.environ["PATH"]
+    old_wait = os.environ.pop("NFUA_GAMES_WAIT_START", None)
+    os.environ["PATH"] = cold_bin + ":" + old_path
+    try:
+        a = lib_game("steam:100")
+        t0 = time.monotonic()
+        res = launch.play(a)
+        dt = time.monotonic() - t0
+    finally:
+        os.environ["PATH"] = old_path
+        if old_wait is not None:
+            os.environ["NFUA_GAMES_WAIT_START"] = old_wait
+        profiles.set_fields("steam:100", {"hud": "default"})
+    t.ok(os.path.exists(cold_marker), "cold-start stand-in steam ran")
+    t.ok(res["waited"] and dt >= 1.4, "waited through cold start + game duration (%.2fs)" % dt, res)
+    calls = fixtures.calls(P)
+    t.ok(calls and calls[-1] == "nfua-overlay --set hud_preset=pro",
+         "after cold-started game exited, overlay restored", calls)
+
+
 def test_untouched():
     t.eq(fixtures.steam_files(P), before, "Steam's files: not one written, renamed or touched")
 
 
 for fn in (test_vdf, test_steam, test_local, test_owned, test_wow64, test_library, test_profiles, test_links, test_plans, test_gate,
-           test_play, test_wrap, test_tools, test_cli, test_untouched):
+           test_play, test_wrap, test_sessions_and_recovery, test_steam_cold_start, test_tools, test_cli, test_untouched):
     t.section(fn)
 sys.exit(t.finish())

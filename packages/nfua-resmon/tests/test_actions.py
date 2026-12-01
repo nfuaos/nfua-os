@@ -107,10 +107,59 @@ try:
     rc, out = run("--end", pp.pid)
     t.ok(rc == 1 and out.get("warning") and standins.state(pp.pid) == "S",
          "a protected name (%s) needs --yes after the warning" % pname, out)
+    # protected session process must NEVER be suspended even with --yes
+    rc, out = run("--suspend", pp.pid, "--yes")
+    t.eq((rc, out.get("done"), standins.state(pp.pid)), (1, False, "S"),
+         "a protected name (%s) is hard-blocked from suspend even with --yes" % pname, out)
+    t.raises(actions.Refused, lambda: actions.suspend(pp.pid),
+             "actions.suspend refuses protected name %s" % pname)
+    rc, out = run("--plan", "suspend", pp.pid)
+    t.ok(rc == 0 and out.get("hard_block") and out.get("ok") is False,
+         "--plan suspend reports hard_block for protected name %s" % pname, out)
     rc, out = run("--end", pp.pid, "--yes")
     t.ok(rc == 0 and standins.gone(pp.pid), "with --yes the user's choice is done", out)
     pp.wait()
     os.remove(fake)
+
+    # ------------------------------------------------------------- suspend hard-blocks (self + desktop/audio daemons)
+    t.raises(actions.Refused, lambda: actions.suspend(os.getpid()),
+             "Resource Monitor hard-blocks suspending itself")
+    for daemon in ("pipewire", "wireplumber", "pulseaudio", "nfua-taskbar", "nfua-desktop",
+                   "nfua-lockscreen", "nfua-polkit-agent", "xfwm4"):
+        fake = os.path.join(folder, daemon)
+        with open(fake, "w") as f:
+            f.write("#!%s\nimport time\ntime.sleep(60)\n" % sys.executable)
+        os.chmod(fake, 0o755)
+        dp = subprocess.Popen([fake], env=dict(CLEAN, NFUA_RESMON_STANDIN="1"))
+        time.sleep(0.3)
+        rc, out = run("--suspend", dp.pid, "--yes")
+        t.eq((rc, out.get("done"), standins.state(dp.pid)), (1, False, "S"),
+             "daemon %s is hard-blocked from --suspend" % daemon, out)
+        t.raises(actions.Refused, lambda pid=dp.pid: actions.suspend(pid),
+                 "actions.suspend refuses %s" % daemon)
+        rc, out = run("--plan", "suspend", dp.pid)
+        t.ok(rc == 0 and out.get("hard_block") and out.get("ok") is False,
+             "--plan suspend reports hard_block for %s" % daemon, out)
+        # End is still permitted with confirmation / --yes
+        rc, out = run("--end", dp.pid, "--yes")
+        t.ok(rc == 0 and standins.gone(dp.pid), "%s can still be ended with --yes" % daemon, out)
+        dp.wait()
+        os.remove(fake)
+
+    # Python resident invocation (`python3 .../nfua-polkit-agent/run.py`) is also blocked from suspend
+    py_dir = os.path.join(folder, "nfua-polkit-agent")
+    os.makedirs(py_dir, exist_ok=True)
+    py_run = os.path.join(py_dir, "run.py")
+    with open(py_run, "w") as f:
+        f.write("import time\ntime.sleep(60)\n")
+    pyp = subprocess.Popen([sys.executable, py_run], env=dict(CLEAN, NFUA_RESMON_STANDIN="1"))
+    time.sleep(0.3)
+    t.raises(actions.Refused, lambda: actions.suspend(pyp.pid),
+             "actions.suspend refuses python3 resident nfua-polkit-agent/run.py")
+    pyp.kill()
+    pyp.wait()
+    os.remove(py_run)
+    os.rmdir(py_dir)
     os.rmdir(folder)
 
     # ------------------------------------------------------------- wait chain

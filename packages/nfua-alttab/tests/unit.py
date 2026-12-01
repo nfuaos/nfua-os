@@ -326,12 +326,70 @@ def test_end_and_taskview_repaint(t):
          "TaskView.close hides overlay, releases redirects, clears root area with overlay geometry, syncs")
 
 
+def test_lockwatch_and_watch_candidates(t):
+    import nfua_alttab
+    import windows as winmod
+    from nfua_common import lockwatch
+
+    _Session, Switcher = nfua_alttab._daemon_types()
+
+    # P0-1: is_locked uses cached LockWatch.is_locked() without calling lockwatch.is_session_locked()
+    fake_lw = MagicMock()
+    fake_lw.is_locked.return_value = False
+    sw_lock = types.SimpleNamespace(lockwatch=fake_lw)
+    with patch.object(lockwatch, "is_session_locked", side_effect=AssertionError("must not fork busctl")), \
+         patch.object(lockwatch, "_lockscreen_marker_up", return_value=False):
+        t.ok(Switcher.is_locked(sw_lock) is False, "Switcher.is_locked returns False from LockWatch.is_locked()")
+        fake_lw.is_locked.return_value = True
+        t.ok(Switcher.is_locked(sw_lock) is True, "Switcher.is_locked returns True when LockWatch.is_locked() is True")
+
+    with patch.object(lockwatch, "is_session_locked", side_effect=AssertionError("must not fork busctl")), \
+         patch.object(lockwatch, "_lockscreen_marker_up", return_value=True):
+        fake_lw.is_locked.return_value = False
+        t.ok(Switcher.is_locked(sw_lock) is True, "Switcher.is_locked detects live lockscreen marker without forking")
+
+    # P1-12: _watch_candidates redirects only shown tiles and reuses cached thumbnails under fullscreen uncomposited X11
+    def mkwin(xid, mapped=True, minimized=False, fullscreen=False, bypass=False):
+        w = winmod.Win()
+        w.xid, w.mapped, w.minimized, w.fullscreen, w.bypass = xid, mapped, minimized, fullscreen, bypass
+        return w
+
+    w_game = mkwin(1, fullscreen=True)
+    w_cached = mkwin(2)
+    w_uncached = mkwin(3)
+    w_minimized = mkwin(4, minimized=True)
+    w_unshown = mkwin(5)
+
+    sw_cand = types.SimpleNamespace(
+        x=types.SimpleNamespace(compositor_running=lambda: False),
+        windows=types.SimpleNamespace(active=1),
+        thumbs=types.SimpleNamespace(watched={}, cache={2: (b"x", 1, 1, 4)}),
+    )
+    wins = [w_game, w_cached, w_uncached, w_minimized, w_unshown]
+    tiles = [{"x": 0}, {"x": 1}, {"x": 2}, {"x": 3}]  # w_unshown has no tile
+    got_uncomp = [w.xid for w in Switcher._watch_candidates(sw_cand, wins, tiles)]
+    t.eq(got_uncomp, [3],
+         "uncomposited + active fullscreen reuses cached tile and skips fullscreen/minimized/unshown", got_uncomp)
+
+    sw_cand.x = types.SimpleNamespace(compositor_running=lambda: True)
+    got_comp = [w.xid for w in Switcher._watch_candidates(sw_cand, wins, tiles)]
+    t.eq(got_comp, [2, 3],
+         "composited X11 watches shown eligible tiles (still skips fullscreen/minimized/unshown)", got_comp)
+
+    sw_cand.x = types.SimpleNamespace(compositor_running=lambda: False)
+    sw_cand.windows.active = 2  # normal window active
+    got_norm = [w.xid for w in Switcher._watch_candidates(sw_cand, wins, tiles)]
+    t.eq(got_norm, [2, 3],
+         "uncomposited without active fullscreen watches shown normal tiles", got_norm)
+
+
 def main():
     t = Checks("nfua-alttab unit")
     test_is_valid_capture(t)
     test_thumbs_and_panel_fallback(t)
     test_x_clear_and_shrink_guards(t)
     test_end_and_taskview_repaint(t)
+    test_lockwatch_and_watch_candidates(t)
     return t.finish()
 
 

@@ -1,0 +1,12 @@
+# nfua-scroll preinst (K2 sh fragment): divert the distribution Xorg libinput driver before
+# our package files are unpacked, supporting $DPKG_ROOT cleanly.
+case "$1" in
+install|upgrade)
+    mkdir -p "${DPKG_ROOT:-}/usr/lib/xorg/modules/input"
+    if [ "$(dpkg-divert ${DPKG_ROOT:+--root="$DPKG_ROOT"} --listpackage /usr/lib/xorg/modules/input/libinput_drv.so)" != "nfua-scroll" ]; then
+        dpkg-divert ${DPKG_ROOT:+--root="$DPKG_ROOT"} --package nfua-scroll --add --rename \
+            --divert /usr/lib/xorg/modules/input/libinput_drv.so.nfua-orig \
+            /usr/lib/xorg/modules/input/libinput_drv.so
+    fi
+    ;;
+esac

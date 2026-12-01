@@ -272,7 +272,8 @@ def restore_last():
     installed, None when it has none or does not answer. Read only (no password)."""
     import shutil
     import subprocess
-    exe = shutil.which(os.environ.get("NFUA_INSTALL_RESTORE") or "nfua-restore")
+    from nfua_common import paths
+    exe = shutil.which(paths.test_env("NFUA_INSTALL_RESTORE") or "nfua-restore")
     if not exe:
         return False
     try:
@@ -395,8 +396,11 @@ def check(out, address=None):
     return EXIT_OK
 
 
-def build_request(pkgs, accept_remove=(), accept_downgrade=()):
-    req = {"op": "update" if pkgs else "update-all", "packages": list(pkgs),
+def build_request(pkgs, accept_remove=(), accept_downgrade=(), full_upgrade=False):
+    if full_upgrade and pkgs:
+        raise ValueError("--full-upgrade takes no package names")
+    op = "full-upgrade" if full_upgrade else ("update" if pkgs else "update-all")
+    req = {"op": op, "packages": list(pkgs),
            "accept": {"remove": list(accept_remove), "downgrade": list(accept_downgrade)},
            "token": "0" * 32}
     return names.check_request(req)
@@ -417,8 +421,12 @@ def _refresh_once(out, address=None):
     return True, None
 
 
-def install(out, pkgs=(), only=None, accept_remove=(), accept_downgrade=(), plan_only=False, address=None):
+def install(out, pkgs=(), only=None, accept_remove=(), accept_downgrade=(), plan_only=False, address=None,
+            full_upgrade=False):
     from nfua_install import aptread
+    if full_upgrade and (only or pkgs):
+        out("error", "", None, "--full-upgrade cannot be combined with package names or --only", kind="Invalid")
+        return EXIT_USAGE
     if only == "nfua" and not plan_only:
         from nfua_install import channel
         if channel.dev_install():
@@ -440,7 +448,7 @@ def install(out, pkgs=(), only=None, accept_remove=(), accept_downgrade=(), plan
             if not pkgs:
                 out("done", "", 100, "No %s updates waiting" % only, ok=True, nothing=True)
                 return EXIT_OK
-        req = build_request(pkgs, accept_remove, accept_downgrade)
+        req = build_request(pkgs, accept_remove, accept_downgrade, full_upgrade=full_upgrade)
     except (ValueError, names.Invalid) as e:
         out("error", "", None, str(e), kind="Invalid")
         return EXIT_USAGE
@@ -524,7 +532,8 @@ APT_HISTORY = "/var/log/apt/history.log"
 def apt_history(limit=50, path=None):
     """apt's own history.log (newest first): [{"start", "end", "command", "requested_by", "install", "upgrade",
     "remove", "purge", "downgrade", "error"}]. Only the current file (rotated ones are compressed)."""
-    path = path or (os.environ.get("NFUA_INSTALL_ROOT", "") + APT_HISTORY)
+    from nfua_common import paths
+    path = path or (paths.test_env("NFUA_INSTALL_ROOT") + APT_HISTORY)
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             text = f.read()
@@ -584,7 +593,7 @@ def main(argv):
         print(USAGE)
         return EXIT_OK if args else EXIT_USAGE
     action, rest = args[0], args[1:]
-    opts = {"only": None, "accept_remove": [], "accept_downgrade": [], "plan": False}
+    opts = {"only": None, "accept_remove": [], "accept_downgrade": [], "plan": False, "full_upgrade": False}
     pos = []
     it = iter(rest)
     try:
@@ -599,6 +608,8 @@ def main(argv):
                 opts["accept_downgrade"] += _names_arg(next(it))
             elif x == "--plan":
                 opts["plan"] = True
+            elif x == "--full-upgrade":
+                opts["full_upgrade"] = True
             elif x.startswith("-"):
                 pos.append(x)                             # action-specific options (auto, clean)
             else:
@@ -618,9 +629,10 @@ def main(argv):
     if action == "check":
         return _usage() if pos else check(out)
     if action == "install":
-        if opts["only"] and pos:
+        if (opts["only"] and pos) or (opts["full_upgrade"] and (opts["only"] or pos)):
             return _usage()
-        return install(out, pos, opts["only"], opts["accept_remove"], opts["accept_downgrade"], opts["plan"])
+        return install(out, pos, opts["only"], opts["accept_remove"], opts["accept_downgrade"], opts["plan"],
+                       full_upgrade=opts["full_upgrade"])
     if action == "history":
         h = history_all()
         if js:
@@ -666,6 +678,166 @@ def main(argv):
         except ImportError:
             return _usage()
         return clean.main(pos, out, js, opts["accept_remove"], opts["plan"])
+    if action == "notify":
+        return notify_main(pos, out, js)
+    return _usage()
+
+
+# --------------------------------------------------------------------------- daily update notice (I-1)
+def _notify_paths():
+    try:
+        from nfua_common import paths
+        cfg_d = paths.config_dir("install")
+        st_d = paths.state_dir("install")
+    except Exception:
+        cfg_d = os.path.join(os.path.expanduser("~"), ".config", "nfua", "install")
+        st_d = os.path.join(os.path.expanduser("~"), ".local", "state", "nfua", "install")
+    return os.path.join(cfg_d, "notify.json"), os.path.join(st_d, "notify-state.json")
+
+
+def notify_state():
+    """Optional daily update-available notification settings (Fable I-1; off by default)."""
+    cfg_p, st_p = _notify_paths()
+    out = {"enabled": False, "interval_hours": 24, "last_notified": None}
+    try:
+        with open(cfg_p, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            if isinstance(d.get("enabled"), bool):
+                out["enabled"] = d["enabled"]
+            ih = d.get("interval_hours")
+            if isinstance(ih, int) and not isinstance(ih, bool) and 1 <= ih <= 168:
+                out["interval_hours"] = ih
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(st_p, encoding="utf-8") as f:
+            sd = json.load(f)
+        if isinstance(sd, dict) and sd.get("time"):
+            out["last_notified"] = sd["time"]
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def set_notify(enabled=None, interval_hours=None):
+    """Persist optional daily update-available notification preference (refused in automation sessions)."""
+    why = gate.refusal()
+    if why:
+        raise ValueError(why)
+    st = notify_state()
+    if enabled is not None:
+        st["enabled"] = bool(enabled)
+    if interval_hours is not None:
+        ih = int(interval_hours)
+        if not 1 <= ih <= 168:
+            raise ValueError("interval_hours must be 1-168")
+        st["interval_hours"] = ih
+    cfg_p, _st_p = _notify_paths()
+    os.makedirs(os.path.dirname(cfg_p), exist_ok=True)
+    with open(cfg_p + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"enabled": st["enabled"], "interval_hours": st["interval_hours"]}, f, indent=1)
+    os.replace(cfg_p + ".tmp", cfg_p)
+    return st
+
+
+def _in_test_env():
+    if any(os.environ.get(k) for k in ("NFUA_HARNESS", "NFUA_TEST", "PYTEST_CURRENT_TEST")):
+        return True
+    try:
+        from nfua_common import paths
+        return paths.in_test()
+    except Exception:
+        return False
+
+
+def _send_notice(title, body):
+    import subprocess
+    try:
+        subprocess.run(["notify-send", "--app-name=App Installer", "--icon=nfua-install", title, body],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def daily_notify_check(notify=None, now=None, force=False):
+    """Check cached APT update state and notify once per day if security/regular updates are waiting.
+    Strictly gated by automation/test checks; never downloads or installs packages."""
+    why = gate.refusal()
+    if why:
+        return {"ran": False, "refused": True, "reason": why}
+    if notify is None and _in_test_env():
+        return {"ran": False, "refused": True, "reason": "disabled in test session"}
+    cfg = notify_state()
+    if not cfg["enabled"]:
+        return {"ran": False, "reason": "disabled"}
+    now = time.time() if now is None else float(now)
+    cfg_p, st_p = _notify_paths()
+    del cfg_p
+    try:
+        with open(st_p, encoding="utf-8") as f:
+            prev = json.load(f)
+    except (OSError, ValueError):
+        prev = {}
+    st = state()
+    if not st.get("ok"):
+        return {"ran": False, "reason": "could not read updates"}
+    total = st["counts"]["total"]
+    sec = st["counts"]["security"]
+    if not total:
+        return {"ran": True, "notified": False, "total": 0, "security": 0}
+    interval = cfg["interval_hours"] * 3600
+    if not force and (now - float(prev.get("time") or 0)) < interval and prev.get("total") == total and \
+            prev.get("security") == sec:
+        return {"ran": True, "notified": False, "reason": "cooldown", "total": total, "security": sec}
+    title = "Security updates are available" if sec else "Updates are available"
+    body = ("%d security update%s (%d total) waiting. Open App Installer > Updates to install." %
+            (sec, "" if sec == 1 else "s", total) if sec else
+            "%d update%s waiting. Open App Installer > Updates to install." % (total, "" if total == 1 else "s"))
+    send = notify or _send_notice
+    ok = bool(send(title, body))
+    if ok:
+        os.makedirs(os.path.dirname(st_p), exist_ok=True)
+        with open(st_p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"time": now, "total": total, "security": sec}, f)
+        os.replace(st_p + ".tmp", st_p)
+    return {"ran": True, "notified": ok, "title": title, "body": body, "total": total, "security": sec}
+
+
+def notify_main(pos, out, js):
+    if gate.refusal() and pos:
+        out("error", "", None, gate.refusal(), kind="AutomationSession")
+        return EXIT_REFUSED
+    if not pos:
+        st = notify_state()
+        if js:
+            print(json.dumps(st, indent=1))
+        else:
+            print("Daily update notifications: %s (every %dh)" % ("on" if st["enabled"] else "off",
+                                                                   st["interval_hours"]))
+        return EXIT_OK
+    if pos in (["--on"], ["--off"]):
+        try:
+            st = set_notify(enabled=(pos == ["--on"]))
+        except ValueError as e:
+            out("error", "", None, str(e), kind="AutomationSession" if gate.refusal() else "Invalid")
+            return EXIT_REFUSED if gate.refusal() else EXIT_USAGE
+        if js:
+            print(json.dumps(st, indent=1))
+        else:
+            print("Daily update notifications: %s" % ("on" if st["enabled"] else "off"))
+        return EXIT_OK
+    if pos == ["--check"]:
+        res = daily_notify_check()
+        if res.get("refused"):
+            out("error", "", None, res["reason"], kind="AutomationSession")
+            return EXIT_REFUSED
+        if js:
+            print(json.dumps(res, indent=1))
+        else:
+            print("Checked daily notice: %s" % (res.get("title") or res.get("reason") or "ok"))
+        return EXIT_OK
     return _usage()
 
 

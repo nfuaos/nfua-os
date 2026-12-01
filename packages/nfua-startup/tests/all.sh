@@ -25,6 +25,8 @@ echo "### package stage"           # install.py --system --destdir (a fresh fold
 python3 test_system_stage.py | grep -E 'FAIL|system stage:' ; [ ${PIPESTATUS[0]} -eq 0 ] || rc=1
 echo "### symbols"
 python3 symbols_test.py | grep -E 'FAIL|symbols:' ; [ ${PIPESTATUS[0]} -eq 0 ] || rc=1
+echo "### ui overhaul (offscreen)"
+python3 ui_overhaul_test.py | grep -E 'FAIL|ui_overhaul:|passed, [0-9]+ failed' ; [ ${PIPESTATUS[0]} -eq 0 ] || rc=1
 echo "### place"                    # reopens at its last place (winstate.remember), private hidden screen
 LIB=$(cd .. && python3 -c 'import wire; print(wire._LIB)')       # the library, as the app finds it
 ( . "$LIB/nfua_common/testing/hidden.sh"

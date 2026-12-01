@@ -30,12 +30,19 @@ PROFILES = {
         desc="Everything as the projects installed it: today's default, for desktops and laptops with 8 GB "
              "of memory or more.",
         off=[], keep=[], notes=[]),
+    "balanced": dict(
+        title="Balanced",
+        desc="Trim heavy standby preloaders (Photo Viewer, Search flyout, Sticky Notes, Presets, Steam watch) "
+             "while keeping Start menu, Explorer, Task Manager, Snip and OSD warm.",
+        off=["photoviewer", "searchflyout", "nfua-presets", "nfua-sticky", "nfua-games-steam-watch"],
+        keep=[],
+        notes=[]),
     "low-ram": dict(
         title="Low-RAM",
         desc="For computers with 4 GB of memory or less: the warm-standby helpers are not loaded at login; "
              "each one still starts on demand the first time it is used (a little slower once).",
         # every one starts on demand when used: Start press (the menu's front end becomes the menu),
-        # Win+S (the client starts the flyout unit), Alt+X / Ctrl+Shift+Esc (a launch with no
+        # Win+S (the client starts the flyout unit), Ctrl+Shift+Esc (a launch with no
         # instance starts it), the first volume key (starts the panel), Print (one-shot), Ctrl+Alt+Del,
         # middle-click (starts the Presets wheel), Sticky Notes / Game Library from Start menu
         off=["startmenu", "explorer", "photoviewer", "searchflyout", "taskmgr", "snipdaemon",
@@ -82,7 +89,8 @@ def resolve(name):
     if not isinstance(name, str):
         raise ProfileError("no profile named")
     k = name.strip().lower().replace("_", "-").replace(" ", "-")
-    alias = {"lowram": "low-ram", "low": "low-ram", "headless-server": "headless", "server": "headless"}
+    alias = {"lowram": "low-ram", "low": "low-ram", "lite": "low-ram",
+             "headless-server": "headless", "server": "headless", "minimal": "headless"}
     k = alias.get(k, k)
     if k in PROFILES:
         return k
@@ -276,23 +284,32 @@ def _children(pid):
 
 def proc_mem(pid):
     """Bytes the process holds: its proportional share of resident pages + of swapped pages
-    (smaps_rollup Pss + SwapPss); VmRSS when smaps_rollup can't be read."""
+    (smaps_rollup Pss + SwapPss); VmRSS / statm when smaps_rollup can't be read or lacks Pss."""
     text = _read(f"/proc/{pid}/smaps_rollup")
     if text:
         kb = 0
+        found = False
         for line in text.splitlines():
             if line.startswith(("Pss:", "SwapPss:")):
                 try:
                     kb += int(line.split()[1])
+                    found = True
                 except (IndexError, ValueError):
                     pass
-        return kb * 1024
+        if found:
+            return kb * 1024
     for line in (_read(f"/proc/{pid}/status") or "").splitlines():
         if line.startswith("VmRSS:"):
             try:
                 return int(line.split()[1]) * 1024
             except (IndexError, ValueError):
                 return 0
+    statm = (_read(f"/proc/{pid}/statm") or "").split()
+    if len(statm) >= 2:
+        try:
+            return int(statm[1]) * os.sysconf("SC_PAGESIZE")
+        except (ValueError, OSError):
+            pass
     return 0
 
 
@@ -404,6 +421,9 @@ def plan_undo(e):
 def apply(e, name, live=False):
     """Back up the managed items' state, then switch them to profile NAME.  Returns (report, changes).
     The caller has asked first (asks()); nothing here asks."""
+    why = e._agent_readonly_guard()
+    if why:
+        raise ProfileError(why)
     name = resolve(name)
     with e.locked():
         disk = disk_state(e)
@@ -435,6 +455,9 @@ def apply(e, name, live=False):
 def undo(e, live=False):
     """Back to the state saved by the newest apply: on disk and the saved choices exactly (a choice
     that was not saved before is removed again).  Returns (report, changes, backup)."""
+    why = e._agent_readonly_guard()
+    if why:
+        raise ProfileError(why)
     with e.locked():
         last, ch = plan_undo(e)
         report = e._apply(ch, live=live) if ch else []

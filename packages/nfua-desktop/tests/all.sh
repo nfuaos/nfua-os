@@ -17,6 +17,7 @@ nfua_offscreen python3 "$HERE/test_qtwarn.py" 2>/dev/null | tail -1; [ "${PIPEST
 nfua_noscreen python3 "$HERE/test_layouts.py" | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1
 nfua_noscreen python3 "$HERE/test_phase4.py" | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1
 nfua_offscreen python3 "$HERE/test_nettrash.py" 2>/dev/null | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1
+nfua_offscreen python3 "$HERE/test_trash_poll_gate.py" 2>/dev/null | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1
 nfua_noscreen python3 "$HERE/test_keys.py" | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1
 nfua_offscreen python3 "$HERE/test_cleannames.py" 2>/dev/null | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1
 # the launcher and desktop.py when X never answers (exit 75, bounded retry; stand-ins, dead display :987)

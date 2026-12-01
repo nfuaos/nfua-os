@@ -15,6 +15,7 @@
 #include <QDBusConnectionInterface>
 #include <QDBusServiceWatcher>
 #include <QSocketNotifier>
+#include <fcntl.h>
 #include <malloc.h>
 #include <sys/resource.h>
 #include <poll.h>
@@ -22,6 +23,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <xcb/xcb.h>
 
 static const char *kTabNames[] = {"processes", "performance", "history", "startup", "users", "details", "services"};
 static const struct { int n; const char *text; } kSpanPills[] = {
@@ -297,10 +299,42 @@ MainWindow::MainWindow(Core &c) : core(c)
         });
         stallTimer->start(4);
     }
+
+    struct VisibilityFilter : QAbstractNativeEventFilter {
+        MainWindow *mw;
+        explicit VisibilityFilter(MainWindow *w) : mw(w) {}
+        bool nativeEventFilter(const QByteArray &eventType, void *message, qintptr *) override
+        {
+            if (eventType == "xcb_generic_event_t" && message) {
+                const auto *ev = static_cast<const xcb_generic_event_t *>(message);
+                if ((ev->response_type & ~0x80) == XCB_VISIBILITY_NOTIFY) {
+                    const auto *vn = reinterpret_cast<const xcb_visibility_notify_event_t *>(ev);
+                    if (vn->window == mw->watchedWinId) {
+                        const bool obs = (vn->state == XCB_VISIBILITY_FULLY_OBSCURED);
+                        if (obs != mw->windowObscured) {
+                            mw->windowObscured = obs;
+                            mw->updateDemand();
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+    };
+    x11Filter = std::make_unique<VisibilityFilter>(this);
+    qApp->installNativeEventFilter(x11Filter.get());
+    Act::setBusyChanged([this] {
+        QMetaObject::invokeMethod(this, &MainWindow::updateBusyMarker, Qt::QueuedConnection);
+    });
 }
 
 MainWindow::~MainWindow()
 {
+    Act::setBusyChanged({});
+    if (x11Filter && qApp)
+        qApp->removeNativeEventFilter(x11Filter.get());
+    if (!busyPath.isEmpty())
+        ::unlink(busyPath.toUtf8().constData());
     if (listenFd >= 0) {
         ::close(listenFd);
         ::unlink(sockPath.toUtf8().constData());
@@ -480,17 +514,69 @@ void MainWindow::buildMenus()
 }
 
 // ------------------------------------------------------------------ state
+bool MainWindow::effectivelyVisible() const
+{
+    return isVisible() && !isMinimized() && !windowObscured && !fullscreenCovered;
+}
+
+void MainWindow::ensureVisibilityWatch()
+{
+    if (!isVisible())
+        return;
+    if (auto *x11 = qGuiApp->nativeInterface<QNativeInterface::QX11Application>()) {
+        if (xcb_connection_t *c = x11->connection()) {
+            const quint32 wid = static_cast<quint32>(winId());
+            if (wid && wid != watchedWinId) {
+                watchedWinId = wid;
+                windowObscured = false;
+                uint32_t mask = XCB_EVENT_MASK_VISIBILITY_CHANGE;
+                if (auto *ar = xcb_get_window_attributes_reply(c, xcb_get_window_attributes(c, wid), nullptr)) {
+                    mask |= ar->your_event_mask;
+                    free(ar);
+                }
+                xcb_change_window_attributes(c, wid, XCB_CW_EVENT_MASK, &mask);
+                xcb_flush(c);
+            }
+        }
+    }
+}
+
 void MainWindow::updateDemand()
 {
-    const bool vis = isVisible() && !isMinimized();
+    const bool mapped = isVisible() && !isMinimized();
+    if (!mapped) {
+        windowObscured = false;
+        fullscreenCovered = false;
+    } else {
+        ensureVisibilityWatch();
+        fullscreenCovered = core.x.otherFullscreenActive(quint32(winId()), screen() ? screen()->geometry() : QRect());
+    }
+    const bool vis = mapped && !windowObscured && !fullscreenCovered;
     const bool procs = fewer || currentTab()->needsProcs();
     core.setDemand(vis, procs, tray != nullptr);
+    Ctl::setVisiblePriority(vis);
+    if (mapped && (windowObscured || fullscreenCovered)) {
+        if (!obscuredPollTimer) {
+            obscuredPollTimer = new QTimer(this);
+            obscuredPollTimer->setInterval(2000);
+            connect(obscuredPollTimer, &QTimer::timeout, this, &MainWindow::updateDemand);
+        }
+        if (!obscuredPollTimer->isActive())
+            obscuredPollTimer->start();
+    } else if (obscuredPollTimer) {
+        obscuredPollTimer->stop();
+    }
 }
 
 void MainWindow::onUpdated()
 {
+    if (isVisible() && !isMinimized()) {
+        const bool fs = core.x.otherFullscreenActive(quint32(winId()), screen() ? screen()->geometry() : QRect());
+        if (fs != fullscreenCovered)
+            updateDemand();
+    }
     updateTray();
-    if (!isVisible() || isMinimized())
+    if (!effectivelyVisible())
         return;
     if (fewer)
         refreshFewer();
@@ -610,9 +696,7 @@ void MainWindow::endFewer()
         Act::EndRequest req;
         for (int i : g.procs) {
             const ProcRec &p = core.snap->procs[i];
-            req.targets << Ctl::Target{p.pid, p.start, p.uid, p.name};
-            if (!Apps::isInterpreter(p.name))
-                req.sweepNames.insert(p.name);
+            req.targets << Ctl::Target{p.pid, p.start, p.uid, p.name, p.exe, p.cgroup};
         }
         req.title = g.name;
         req.group = g.procs.size() > 1;
@@ -620,8 +704,11 @@ void MainWindow::endFewer()
         req.hasSelf = g.hasSelf;
         for (const WinInfo &w : g.wins)
             req.windows << w.id;
-        if (!req.group)
-            req.sweepNames.clear();
+        if (req.group && req.targets.size() >= 20) {
+            for (const Ctl::Target &t : std::as_const(req.targets))
+                if (!Apps::isInterpreter(t.name) || req.targets.size() > 50)
+                    req.sweepNames.insert(t.name);
+        }
         Act::endTask(this, core, req);
         return;
     }
@@ -753,6 +840,8 @@ void MainWindow::setTray(bool on)
         tray->show();
         trayDrawn = -100;
         trayAt = 0;
+        lastTrayPixels.clear();
+        lastTrayTip.clear();
     } else if (!on && tray) {
         tray->hide();
         if (QMenu *m = tray->contextMenu()) {
@@ -762,6 +851,8 @@ void MainWindow::setTray(bool on)
         tray->deleteLater();
         tray = nullptr;
         traySni = false;
+        lastTrayPixels.clear();
+        lastTrayTip.clear();
     }
     updateDemand();
 }
@@ -797,22 +888,44 @@ void MainWindow::updateTray()
 {
     if (!tray || !core.snap)
         return;
-    const float cpu = core.snap->sys.cpu;
+    if (fullscreenCovered)
+        return;
+    const SysStats &y = core.snap->sys;
+    const QString tip = QStringLiteral("CPU %1%   Memory %2%%3")
+                            .arg(qRound(y.cpu))
+                            .arg(y.memTotal > 0 ? qRound(100.0 * (y.memTotal - y.memAvail) / y.memTotal) : 0)
+                            .arg(core.snap->gpuLive && y.firstGpu() && y.firstGpu()->present
+                                     ? QStringLiteral("   GPU %1%").arg(qRound(y.firstGpu()->util3d))
+                                     : QString());
+    if (tip != lastTrayTip) {
+        lastTrayTip = tip;
+        tray->setToolTip(tip);
+        ++trayTipSets;
+    }
+    const float cpu = y.cpu;
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    // Redraw only when the picture would really differ: every redraw travels over D-Bus.
-    if (qAbs(cpu - trayDrawn) < 2.5f && now - trayAt < 5000)
+    // Skip rendering unless CPU changed enough or enough time elapsed.
+    if (!lastTrayPixels.isEmpty() && qAbs(cpu - trayDrawn) < 2.5f && now - trayAt < 5000)
         return;
     trayDrawn = cpu;
     trayAt = now;
     // Every size a tray may ask for, each drawn for its own pixel grid (the taskbar's slot is
     // 16 px at 200 % = 32 device px), so none of them is a blurry scaled copy.
     QIcon icon;
-    for (const int s : {16, 24, 32, 48})
-        icon.addPixmap(trayMeter(s, core.hist.cpu));
-    tray->setIcon(icon);
-    const SysStats &y = core.snap->sys;
-    tray->setToolTip(QStringLiteral("CPU %1%   Memory %2%%3").arg(qRound(y.cpu)).arg(y.memTotal > 0 ? qRound(100.0 * (y.memTotal - y.memAvail) / y.memTotal) : 0)
-                         .arg(core.snap->gpuLive && y.firstGpu() && y.firstGpu()->present ? QStringLiteral("   GPU %1%").arg(qRound(y.firstGpu()->util3d)) : QString()));
+    QByteArray pixels;
+    pixels.reserve(16 * 16 * 4 + 24 * 24 * 4 + 32 * 32 * 4 + 48 * 48 * 4);
+    for (const int s : {16, 24, 32, 48}) {
+        const QPixmap pm = trayMeter(s, core.hist.cpu);
+        icon.addPixmap(pm);
+        const QImage img = pm.toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        pixels.append(reinterpret_cast<const char *>(img.constBits()), img.sizeInBytes());
+    }
+    // Send the tray icon over D-Bus ONLY when the rendered pixels actually change.
+    if (pixels != lastTrayPixels) {
+        lastTrayPixels = std::move(pixels);
+        tray->setIcon(icon);
+        ++trayIconSets;
+    }
 }
 
 // ------------------------------------------------------------------ show / hide / quit
@@ -873,6 +986,8 @@ void MainWindow::quitApp()
         return;
     quitting = true;
     saveAll();
+    if (!busyPath.isEmpty())
+        ::unlink(busyPath.toUtf8().constData());
     for (int fd : std::as_const(deferredFds))
         ::close(fd);
     deferredFds.clear();
@@ -881,6 +996,25 @@ void MainWindow::quitApp()
     hide();
     core.shutdown();
     QCoreApplication::quit();
+}
+
+void MainWindow::updateBusyMarker()
+{
+    if (busyPath.isEmpty())
+        return;
+    const bool busy = Act::activeBackgroundJobs() > 0 || modalBlocked || QApplication::activeModalWidget() != nullptr;
+    const QByteArray bp = busyPath.toUtf8();
+    if (!busy) {
+        ::unlink(bp.constData());
+        return;
+    }
+    const QByteArray payload = QByteArray::number(qint64(::getpid())) + '\n';
+    const int fd = ::open(bp.constData(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        const ssize_t ignored = ::write(fd, payload.constData(), size_t(payload.size()));
+        (void) ignored;
+        ::close(fd);
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent *e)
@@ -902,6 +1036,12 @@ void MainWindow::changeEvent(QEvent *e)
             QTimer::singleShot(0, this, &MainWindow::hideWindow);
         else
             updateDemand();
+    } else if (e->type() == QEvent::ActivationChange) {
+        if (isVisible() && !isMinimized())
+            QTimer::singleShot(50, this, &MainWindow::updateDemand);
+    } else if (e->type() == QEvent::WindowBlocked || e->type() == QEvent::WindowUnblocked) {
+        modalBlocked = (e->type() == QEvent::WindowBlocked);
+        updateBusyMarker();
     }
 }
 void MainWindow::showEvent(QShowEvent *e)
@@ -936,6 +1076,8 @@ bool MainWindow::eventFilter(QObject *o, QEvent *e) { return QMainWindow::eventF
 bool MainWindow::listen(const QString &path)
 {
     sockPath = path;
+    busyPath = path + QStringLiteral(".busy");
+    ::unlink(busyPath.toUtf8().constData());
     listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (listenFd < 0)
         return false;
@@ -986,13 +1128,19 @@ void MainWindow::acceptClient()
             ::close(fd);
             continue;
         }
-        struct timeval tv{0, 300000};
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         struct timeval stv{2, 0};
         ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof stv);
         QByteArray line;
         char buf[4096];
+        QElapsedTimer readClock;
+        readClock.start();
         while (!line.contains('\n') && line.size() < 65536) {
+            const int left = int(300 - readClock.elapsed());
+            if (left <= 0)
+                break;
+            struct pollfd pfd{fd, POLLIN, 0};
+            if (::poll(&pfd, 1, left) <= 0)
+                break;
             const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
             if (n <= 0)
                 break;
@@ -1032,7 +1180,9 @@ QByteArray MainWindow::command(const QByteArray &line, int replyFd)
         QTimer::singleShot(600, this, &MainWindow::finishDeferred);
         return {};
     };
-    if (cmd == "toggle" || cmd.isEmpty()) {
+    if (cmd.isEmpty())
+        return "error empty command";
+    if (cmd == "toggle") {
         if (isVisible() && !isMinimized() && (isActiveWindow() || testMode)) {
             if (U::cfg().flag(QStringLiteral("keepRunning"), true))
                 hideWindow();
@@ -1331,6 +1481,11 @@ QByteArray MainWindow::testCommand(const QStringList &args)
     out["ok"] = true;
     if (cmd == QLatin1String("dump")) {
         out["visible"] = isVisible() && !isMinimized();
+        out["obscured"] = windowObscured || fullscreenCovered;
+        out["effectiveVisible"] = effectivelyVisible();
+        out["activeJobs"] = Act::activeBackgroundJobs();
+        out["trayIconSets"] = trayIconSets;
+        out["trayTipSets"] = trayTipSets;
         out["tab"] = QString::fromLatin1(kTabNames[tabs->currentIndex()]);
         out["fewer"] = fewer;
         out["summary"] = summary;
@@ -1678,6 +1833,10 @@ QByteArray MainWindow::testCommand(const QStringList &args)
     } else if (cmd == QLatin1String("screenshot")) { // screenshot <file>: the window as the X server shows it (what was really painted)
         QScreen *scr = screen();
         out["ok"] = scr && scr->grabWindow(winId()).save(args.value(1));
+    } else if (cmd == QLatin1String("stall")) {       // stall <ms>: test hook for non-killable busy instances
+        const int ms = qBound(0, args.value(1).toInt(), 10000);
+        if (ms > 0)
+            QTimer::singleShot(10, this, [ms] { QThread::msleep(static_cast<unsigned long>(ms)); });
     } else if (cmd == QLatin1String("shot")) {
         QWidget *target = this;
         for (QWidget *w : openDialogs(this))

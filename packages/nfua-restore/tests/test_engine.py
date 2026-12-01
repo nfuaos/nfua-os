@@ -1116,11 +1116,436 @@ def test_index_log_cap():
          "X-2: control chars stripped and new log file starts small", content)
 
 
+def test_separate_boot_protection():
+    """Upgrade P0-1: separate /boot archive+restore (excluding /boot/efi & kept grub files) and hard
+    vmlinuz vs modules.dep verification before committing."""
+    # 1. RsyncEngine with separate /boot
+    fx = world("sep-boot-rsync")
+    put(os.path.join(fx.proc, "self/mountinfo"),
+        "26 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme9n1p2 rw\n"
+        "28 26 259:3 / /boot rw,relatime shared:2 - ext4 /dev/nvme9n1p3 rw\n"
+        "27 26 259:1 / /boot/efi rw,relatime shared:3 - vfat /dev/nvme9n1p1 rw\n")
+    put(fx.r("/usr/lib/modules/6.8.0-50-generic/modules.dep"), "kernel/fs/ext4/ext4.ko:\n")
+    c = fx.ctx()
+    e = engine.engine_for(c)
+    t.ok(engine.has_separate_boot(c), "P0-1: separate /boot detected from mountinfo")
+    m1 = e.create("With sep boot", "Manual", log=quiet)
+    ba = e.boot_archive(m1["id"])
+    t.ok(m1.get("boot_archived") and os.path.isfile(os.path.join(ba, "vmlinuz-6.8.0-50-generic")),
+         "P0-1: separate /boot archived on create", m1)
+    t.ok(not os.path.exists(os.path.join(ba, "efi/EFI/ubuntu/grubx64.efi")),
+         "P0-1: /boot/efi excluded from boot archive")
+
+    # Simulate kernel upgrade on /boot + /usr/lib/modules removing old kernel
+    fx.tick()
+    os.unlink(fx.r("/boot/vmlinuz-6.8.0-50-generic"))
+    os.unlink(fx.r("/usr/lib/modules/6.8.0-50-generic/modules.dep"))
+    put(fx.r("/boot/vmlinuz-6.8.0-60-generic"), "kernel 60")
+    put(fx.r("/usr/lib/modules/6.8.0-60-generic/modules.dep"), "kernel/fs/ext4/ext4.ko:\n")
+    put(fx.r("/boot/grub/grubenv"), "next_entry=saved\n")
+    put(fx.r("/boot/efi/EFI/ubuntu/grubx64.efi"), "efi v3")
+    fx.decoys["/boot/efi/EFI/ubuntu/grubx64.efi"] = "efi v3"
+
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    fx.tick()
+    res = boot.run(c, e, log=quiet)
+    t.ok(res["ok"] and res["changed"], "P0-1: rsync restore with archived separate /boot succeeded", res)
+    t.ok(os.path.isfile(fx.r("/boot/vmlinuz-6.8.0-50-generic"))
+         and not os.path.exists(fx.r("/boot/vmlinuz-6.8.0-60-generic")),
+         "P0-1: separate /boot kernel rolled back to match restored modules")
+    t.eq(read(fx.r("/boot/grub/grubenv")), "next_entry=saved\n", "P0-1: kept grubenv preserved on separate /boot")
+    t.eq(fx.decoys_changed(), [], "P0-1: /boot/efi untouched during separate /boot restore")
+    t.ok(any(x["cmd"] == "update-grub" for x in fx.calls()), "P0-1: update-grub invoked after /boot restore")
+
+    # Legacy point without boot archive + kernel/module mismatch must be refused BEFORE touching /
+    fx.tick()
+    os.unlink(fx.r("/boot/vmlinuz-6.8.0-50-generic"))
+    os.unlink(fx.r("/usr/lib/modules/6.8.0-50-generic/modules.dep"))
+    put(fx.r("/boot/vmlinuz-6.8.0-60-generic"), "kernel 60")
+    put(fx.r("/usr/lib/modules/6.8.0-60-generic/modules.dep"), "kernel/fs/ext4/ext4.ko:\n")
+    shutil.rmtree(ba)
+    t.raises(engine.Failure, lambda: e.check_point(m1["id"]),
+             "P0-1: check_point refuses kernel/modules.dep mismatch when boot archive absent")
+    engine.write_json(boot.state(c, "pending.json"), {"id": m1["id"], "requested": c.now(), "by_uid": 1000})
+    put(fx.r("/etc/app.conf"), "setting=keep-untouched\n")
+    res_bad = boot.run(c, e, log=quiet)
+    t.ok(not res_bad["ok"] and not res_bad["changed"] and "modules.dep" in res_bad["message"],
+         "P0-1: boot.run refuses mismatched separate /boot before touching /", res_bad)
+    t.eq(read(fx.r("/etc/app.conf")), "setting=keep-untouched\n", "P0-1: root untouched after refusal")
+
+    # Matching kernel on separate /boot without boot archive succeeds
+    put(fx.r("/boot/vmlinuz-6.8.0-50-generic"), "kernel 50")
+    t.ok(e.check_point(m1["id"])["id"] == m1["id"],
+         "P0-1: matching vmlinuz on separate /boot passes hard check")
+
+    # 2. BtrfsEngine with separate /boot
+    bw = fixture.btrfs_world(os.path.join(BASE, "sep-boot-btrfs"), layout="nfua")
+    put(os.path.join(bw.proc, "self/mountinfo"),
+        "26 1 0:30 /@ / rw,relatime shared:1 - btrfs /dev/vda2 rw,subvol=/@\n"
+        "27 26 0:30 /@home /home rw,relatime shared:2 - btrfs /dev/vda2 rw,subvol=/@home\n"
+        "28 26 0:30 /@restore /var/lib/nfua-restore/snapshots rw - btrfs /dev/vda2 rw,subvol=/@restore\n"
+        "29 26 0:30 /@log /var/log rw - btrfs /dev/vda2 rw,subvol=/@log\n"
+        "30 26 259:3 / /boot rw - ext4 /dev/vda1 rw\n"
+        "31 30 259:1 / /boot/efi rw - vfat /dev/vda4 rw\n")
+    put(bw.r("/usr/lib/modules/6.8.0-50-generic/modules.dep"), "ext4.ko:\n")
+    cb = bw.ctx(env=bw.env(**bw.env_extra))
+    eb = engine.engine_for(cb)
+    mb = eb.create("Btrfs sep boot", "Manual", log=quiet)
+    bba = eb.boot_archive(mb["id"])
+    t.ok(mb.get("boot_archived") and os.path.isfile(os.path.join(bba, "vmlinuz-6.8.0-50-generic"))
+         and not os.path.exists(os.path.join(bba, "efi/EFI/ubuntu/grubx64.efi")),
+         "P0-1: btrfs create archives separate /boot excluding /boot/efi")
+    bw.tick()
+    os.unlink(bw.r("/boot/vmlinuz-6.8.0-50-generic"))
+    os.unlink(bw.r("/usr/lib/modules/6.8.0-50-generic/modules.dep"))
+    put(bw.r("/boot/vmlinuz-6.8.0-60-generic"), "kernel 60")
+    put(bw.r("/usr/lib/modules/6.8.0-60-generic/modules.dep"), "ext4.ko:\n")
+    with engine.Lock(cb):
+        boot.schedule(cb, eb, mb["id"], 1000)
+    bw.tick()
+    resb = boot.run(cb, engine.engine_for(cb), log=quiet)
+    t.ok(resb["ok"] and os.path.isfile(bw.r("/boot/vmlinuz-6.8.0-50-generic"))
+         and not os.path.exists(bw.r("/boot/vmlinuz-6.8.0-60-generic")),
+         "P0-1: btrfs restore rolls back separate /boot and runs update-grub", resb)
+    t.ok(any(x["cmd"] == "update-grub" for x in bw.calls()), "P0-1: btrfs restore invoked update-grub")
+
+    # Btrfs legacy point without boot archive refuses on mismatch before swapping @
+    shutil.rmtree(eb.boot_archive(mb["id"]))
+    os.unlink(bw.r("/boot/vmlinuz-6.8.0-50-generic"))
+    put(bw.r("/boot/vmlinuz-6.8.0-60-generic"), "kernel 60")
+    t.raises(engine.Failure, lambda: eb.check_point(mb["id"]),
+             "P0-1: btrfs check_point refuses mismatched separate /boot")
+    eb.delete(mb["id"])
+
+
+def test_fstab_crypttab_uuid_validation():
+    """Upgrade P0-2: validate non-nofail UUID=/PARTUUID= in fstab & crypttab against blkid; preserve active
+    host UUIDs when stale in snapshot, and refuse unresolvable stale entries before committing."""
+    # 1. RsyncEngine: stale snapshot swap/EFI/crypttab UUIDs replaced by valid active host lines
+    fx = world("uuid-rsync")
+    put(fx.r("/etc/fstab"),
+        "UUID=1111 / ext4 errors=remount-ro 0 1\n"
+        "UUID=2222 /boot/efi vfat umask=0077 0 1\n"
+        "UUID=OLD-SWAP none swap sw 0 0\n"
+        "UUID=OPT-USB /mnt/usb ext4 nofail 0 0\n")
+    put(fx.r("/etc/crypttab"), "cryptdata UUID=OLD-LUKS none luks\n")
+    env_old = fx.env(STANDIN_BLKID="UUID=1111\nUUID=2222\nUUID=OLD-SWAP\nUUID=OLD-LUKS\n")
+    c_old = fx.ctx(env=env_old)
+    e_old = engine.engine_for(c_old)
+    m1 = e_old.create("Before reformat", "Manual", log=quiet)
+
+    # Host reformats swap & LUKS volume -> active UUIDs change to NEW-SWAP / NEW-LUKS
+    fx.tick()
+    put(fx.r("/etc/fstab"),
+        "UUID=1111 / ext4 errors=remount-ro 0 1\n"
+        "UUID=2222 /boot/efi vfat umask=0077 0 1\n"
+        "UUID=NEW-SWAP none swap sw 0 0\n"
+        "UUID=OPT-USB /mnt/usb ext4 nofail 0 0\n")
+    put(fx.r("/etc/crypttab"), "cryptdata UUID=NEW-LUKS none luks\n")
+    put(fx.r("/etc/app.conf"), "setting=after\n")
+    env_new = fx.env(STANDIN_BLKID="UUID=1111\nUUID=2222\nUUID=NEW-SWAP\nUUID=NEW-LUKS\n")
+    c_new = fx.ctx(env=env_new)
+    e_new = engine.engine_for(c_new)
+    with engine.Lock(c_new):
+        boot.schedule(c_new, e_new, m1["id"], 1000)
+    fx.tick()
+    res = boot.run(c_new, e_new, log=quiet)
+    t.ok(res["ok"] and res["changed"], "P0-2: rsync restore succeeded preserving active UUIDs", res)
+    t.eq(read(fx.r("/etc/app.conf")), "setting=original\n", "P0-2: other files still rolled back")
+    fstab_now = read(fx.r("/etc/fstab")) or ""
+    crypt_now = read(fx.r("/etc/crypttab")) or ""
+    t.ok("UUID=NEW-SWAP" in fstab_now and "OLD-SWAP" not in fstab_now,
+         "P0-2: active host swap UUID preserved in /etc/fstab", fstab_now)
+    t.ok("UUID=OPT-USB" in fstab_now, "P0-2: nofail entry kept intact", fstab_now)
+    t.ok("UUID=NEW-LUKS" in crypt_now and "OLD-LUKS" not in crypt_now,
+         "P0-2: active host LUKS UUID preserved in /etc/crypttab", crypt_now)
+    t.ok("OLD-SWAP" in (read(fx.r("/var/lib/nfua-restore/fstab.snapshot-backup")) or ""),
+         "P0-2: snapshot fstab backup saved in /var/lib/nfua-restore")
+    t.ok("OLD-LUKS" in (read(fx.r("/var/lib/nfua-restore/crypttab.snapshot-backup")) or ""),
+         "P0-2: snapshot crypttab backup saved in /var/lib/nfua-restore")
+
+    # Unresolvable PARTUUID in snapshot (neither in blkid nor valid in host fstab) -> refuse before touching /
+    put(snap(fx, m1["id"], "/etc/fstab"),
+        "UUID=1111 / ext4 errors=remount-ro 0 1\n"
+        "PARTUUID=DEAD-PART /data ext4 defaults 0 2\n")
+    t.raises(engine.Failure, lambda: e_new.check_point(m1["id"]),
+             "P0-2: check_point refuses unresolvable non-nofail PARTUUID")
+    engine.write_json(boot.state(c_new, "pending.json"), {"id": m1["id"], "requested": c_new.now(), "by_uid": 1000})
+    put(fx.r("/etc/app.conf"), "setting=must-stay\n")
+    res_ref = boot.run(c_new, e_new, log=quiet)
+    t.ok(not res_ref["ok"] and not res_ref["changed"] and "DEAD-PART" in res_ref["message"],
+         "P0-2: boot.run refuses unresolvable PARTUUID before committing", res_ref)
+    t.eq(read(fx.r("/etc/app.conf")), "setting=must-stay\n", "P0-2: / untouched after refusal")
+
+    # 2. BtrfsEngine: preserve active host UUIDs and refuse unresolvable crypttab UUID before touching @
+    bw = fixture.btrfs_world(os.path.join(BASE, "uuid-btrfs"), layout="nfua")
+    put(bw.r("/etc/fstab"),
+        "UUID=1111 / btrfs defaults,subvol=@ 0 1\n"
+        "UUID=1111 /home btrfs subvol=@home 0 2\n"
+        "UUID=OLD-SWAP none swap sw 0 0\n")
+    put(bw.r("/etc/crypttab"), "cryptswap UUID=OLD-CSWAP none luks\n")
+    cb_old = bw.ctx(env=bw.env(STANDIN_BLKID="UUID=1111\nUUID=OLD-SWAP\nUUID=OLD-CSWAP\n", **bw.env_extra))
+    eb_old = engine.engine_for(cb_old)
+    mb = eb_old.create("Btrfs before reformat", "Manual", log=quiet)
+
+    bw.tick()
+    put(bw.r("/etc/fstab"),
+        "UUID=1111 / btrfs defaults,subvol=@ 0 1\n"
+        "UUID=1111 /home btrfs subvol=@home 0 2\n"
+        "UUID=NEW-SWAP none swap sw 0 0\n")
+    put(bw.r("/etc/crypttab"), "cryptswap UUID=NEW-CSWAP none luks\n")
+    cb_new = bw.ctx(env=bw.env(STANDIN_BLKID="UUID=1111\nUUID=NEW-SWAP\nUUID=NEW-CSWAP\n", **bw.env_extra))
+    eb_new = engine.engine_for(cb_new)
+    with engine.Lock(cb_new):
+        boot.schedule(cb_new, eb_new, mb["id"], 1000)
+    bw.tick()
+    resb = boot.run(cb_new, eb_new, log=quiet)
+    t.ok(resb["ok"] and resb["changed"], "P0-2: btrfs restore succeeded preserving active host UUIDs", resb)
+    t.ok("UUID=NEW-SWAP" in (read(os.path.join(bw.top, "@/etc/fstab")) or ""),
+         "P0-2: btrfs restored @ has active swap UUID")
+    t.ok("UUID=NEW-CSWAP" in (read(os.path.join(bw.top, "@/etc/crypttab")) or ""),
+         "P0-2: btrfs restored @ has active crypttab UUID")
+
+    # Unresolvable crypttab UUID on btrfs refuses without swapping @
+    put(bw.r("/etc/crypttab"), "cryptdead UUID=DEAD-LUKS none luks\n")
+    cb_dead = bw.ctx(env=bw.env(STANDIN_BLKID="UUID=1111\nUUID=NEW-SWAP\nUUID=NEW-CSWAP\n", **bw.env_extra))
+    eb_dead = engine.engine_for(cb_dead)
+    mb_bad = eb_dead.create("Bad crypttab", "Manual", log=quiet)
+    # Remove DEAD-LUKS from host crypttab too so it's unresolvable
+    put(bw.r("/etc/crypttab"), "")
+    t.raises(engine.Failure, lambda: eb_dead.check_point(mb_bad["id"]),
+             "P0-2: btrfs refuses unresolvable crypttab UUID before touching @")
+
+
+def test_btrfs_atomic_exchange():
+    """Upgrade P0-3: _rename_exchange swaps dirs via renameat2(RENAME_EXCHANGE); BtrfsEngine creates
+    <top>/@.nfua-new first, calls os.sync(), swaps atomically, and leaves no @.nfua-new behind."""
+    d_a = os.path.join(BASE, "ex-a")
+    d_b = os.path.join(BASE, "ex-b")
+    put(os.path.join(d_a, "marker"), "from-a")
+    put(os.path.join(d_b, "marker"), "from-b")
+    engine._rename_exchange(d_a, d_b)
+    t.eq((read(os.path.join(d_a, "marker")), read(os.path.join(d_b, "marker"))), ("from-b", "from-a"),
+         "P0-3: _rename_exchange atomically swaps two directories")
+    t.raises(OSError, lambda: engine._rename_exchange(d_a, os.path.join(BASE, "missing-dir")),
+             "P0-3: _rename_exchange raises OSError on missing path")
+
+    bw = fixture.btrfs_world(os.path.join(BASE, "btrfs-atomic"), layout="nfua")
+    c = bw.ctx(env=bw.env(**bw.env_extra))
+    e = engine.engine_for(c)
+    m1 = e.create("Atomic base", "Manual", log=quiet)
+    bw.tick()
+    put(bw.r("/etc/app.conf"), "setting=new\n")
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    bw.tick()
+
+    events = []
+    real_btrfs = engine.BtrfsEngine.btrfs
+    real_sync = engine.os.sync
+    real_ex = engine._rename_exchange
+    at_path = os.path.join(bw.top, "@")
+    stg_path = os.path.join(bw.top, "@.nfua-new")
+
+    def spy_btrfs(self, *args):
+        r = real_btrfs(self, *args)
+        if args[:2] == ("subvolume", "snapshot") and args[-1] == stg_path:
+            events.append(("snapshot_staging", os.path.isdir(at_path), os.path.isdir(stg_path)))
+        return r
+
+    def spy_sync():
+        events.append(("sync", os.path.isdir(at_path), os.path.isdir(stg_path)))
+        return real_sync()
+
+    def spy_ex(a, b):
+        events.append(("exchange", a == at_path and b == stg_path, os.path.isdir(at_path), os.path.isdir(stg_path)))
+        return real_ex(a, b)
+
+    engine.BtrfsEngine.btrfs = spy_btrfs
+    engine.os.sync = spy_sync
+    engine._rename_exchange = spy_ex
+    try:
+        res = boot.run(c, engine.engine_for(c), log=quiet)
+    finally:
+        engine.BtrfsEngine.btrfs = real_btrfs
+        engine.os.sync = real_sync
+        engine._rename_exchange = real_ex
+
+    t.ok(res["ok"] and res["changed"], "P0-3: atomic btrfs restore succeeded", res)
+    t.eq(events, [("snapshot_staging", True, True), ("sync", True, True), ("exchange", True, True, True)],
+         "P0-3: @.nfua-new created first, synced, then exchanged atomically with @", events)
+    t.ok(not os.path.lexists(stg_path), "P0-3: no @.nfua-new left at top level")
+
+    # Failure during _rename_exchange leaves @ untouched and removes @.nfua-new
+    bw.tick()
+    put(bw.r("/etc/app.conf"), "setting=stay-safe\n")
+    with engine.Lock(c):
+        boot.schedule(c, engine.engine_for(c), m1["id"], 1000)
+    bw.tick()
+
+    def fail_ex(a, b):
+        raise OSError(16, "Device or resource busy")
+
+    engine._rename_exchange = fail_ex
+    try:
+        res_f = boot.run(c, engine.engine_for(c), log=quiet)
+    finally:
+        engine._rename_exchange = real_ex
+    t.ok(not res_f["ok"] and not res_f["changed"] and "nothing was changed" in res_f["message"].lower(),
+         "P0-3: exchange failure reports nothing was changed", res_f)
+    t.eq(read(os.path.join(at_path, "etc/app.conf")), "setting=stay-safe\n",
+         "P0-3: @ remains intact when exchange fails")
+    t.ok(not os.path.lexists(stg_path), "P0-3: staging @.nfua-new cleaned up on exchange failure")
+
+
+def test_btrfs_nested_prefix_regression():
+    """Upgrade P1-1: ALLOWED_NESTED matches child subvolume prefixes and moved_prefixes skips children
+    under an already-moved parent subvolume without false stat-failed warnings."""
+    import stat as _stat
+    bw = fixture.btrfs_world(os.path.join(BASE, "btrfs-p1-1"), layout="nfua")
+    c = bw.ctx(env=bw.env(**bw.env_extra))
+    e = engine.engine_for(c)
+
+    # Create nested parent subvolume var/lib/machines AND child subvolume var/lib/machines/mybox,
+    # plus deep child subvolumes under var/lib/docker and var/lib/containers (non-root uid 100000)
+    put(bw.r("/var/lib/machines/.standin-subvol"), "")
+    put(bw.r("/var/lib/machines/mybox/.standin-subvol"), "")
+    put(bw.r("/var/lib/machines/mybox/rootfs.img"), "mybox-v1")
+    put(bw.r("/var/lib/docker/btrfs/subvolumes/layer1/.standin-subvol"), "")
+    put(bw.r("/var/lib/docker/btrfs/subvolumes/layer1/file.txt"), "docker-layer")
+    put(bw.r("/var/lib/containers/storage/btrfs/subvolumes/pod1/.standin-subvol"), "")
+    put(bw.r("/var/lib/containers/storage/btrfs/subvolumes/pod1/app.txt"), "podman-layer")
+
+    m1 = e.create("P1-1 baseline", "Manual", log=quiet)
+    bw.tick()
+    put(bw.r("/var/lib/machines/mybox/rootfs.img"), "mybox-v2")
+    put(bw.r("/etc/app.conf"), "setting=changed\n")
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    bw.tick()
+
+    # Simulate non-root UIDs (e.g. userns 100000) on container/machine subvolumes
+    real_lstat = os.lstat
+
+    def ns_lstat(path, *a, **kw):
+        st = real_lstat(path, *a, **kw)
+        np = os.path.normpath(str(path))
+        if np.startswith(bw.top) and any(seg in np for seg in ("/machines", "/layer1", "/pod1")):
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 100000, 100000,
+                                   st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    os.lstat = ns_lstat
+    try:
+        res = boot.run(c, engine.engine_for(c), log=quiet)
+    finally:
+        os.lstat = real_lstat
+
+    new_root = os.path.join(bw.top, "@")
+    t.ok(res["ok"] and res["changed"], "P1-1: btrfs restore with nested parent+child subvolumes succeeded", res)
+    t.eq(res.get("nested_skipped"), [], "P1-1: zero false skipped warnings for child subvolumes", res.get("nested_skipped"))
+    t.eq(res.get("warnings"), [], "P1-1: zero user warnings for moved parent+child subvolumes", res.get("warnings"))
+    t.eq(read(os.path.join(new_root, "var/lib/machines/mybox/rootfs.img")), "mybox-v2",
+         "P1-1: child subvolume under var/lib/machines moved cleanly with its parent")
+    t.eq(read(os.path.join(new_root, "var/lib/docker/btrfs/subvolumes/layer1/file.txt")), "docker-layer",
+         "P1-1: non-root child subvolume under var/lib/docker allowed by prefix match")
+    t.eq(read(os.path.join(new_root, "var/lib/containers/storage/btrfs/subvolumes/pod1/app.txt")), "podman-layer",
+         "P1-1: non-root child subvolume under var/lib/containers allowed by prefix match")
+
+    # Symlink attack inside ALLOWED_NESTED prefix is still blocked
+    old_dir = os.path.join(bw.top, "atk-old")
+    new_dir = os.path.join(bw.top, "atk-new")
+    os.makedirs(os.path.join(old_dir, "var/lib/docker/btrfs/subvolumes/evil"), exist_ok=True)
+    os.makedirs(os.path.join(new_dir, "etc"), exist_ok=True)
+    os.makedirs(os.path.join(new_dir, "var/lib/docker/btrfs"), exist_ok=True)
+    os.symlink("../../../etc", os.path.join(new_dir, "var/lib/docker/btrfs/subvolumes"))
+    sk = []
+    mv = engine.BtrfsEngine(bw.ctx(env=bw.env(**bw.env_extra))).move_nested(
+        old_dir, new_dir, ["var/lib/docker/btrfs/subvolumes/evil"], log=quiet, skipped=sk)
+    t.eq(mv, [], "P1-1: symlink inside allow-listed prefix destination still blocked")
+    t.eq([x["path"] for x in sk], ["var/lib/docker/btrfs/subvolumes/evil"],
+         "P1-1: blocked symlink destination recorded in skipped")
+
+
+def test_rsync_f2_non_root_exclusions():
+    """Fable F-2: rsync create & restore exclude static user-writable paths and dynamic non-root /
+    world-writable directories."""
+    fx = world("f2-rsync")
+    # Static F-2 trees
+    put(fx.r("/var/metrics/u/x/shadow"), "leaked-shadow")
+    put(fx.r("/var/lib/samba/usershares/myshare"), "share-def")
+    put(fx.r("/var/mail/alice"), "mail-1")
+    put(fx.r("/var/spool/mail/alice"), "mail-2")
+    # Dynamic world-writable directory (1777) outside static LEFT_OUT
+    put(fx.r("/var/worldbox/u/secret"), "world-secret")
+    os.chmod(fx.r("/var/worldbox"), 0o1777)
+    # Dynamic uid >= 1000 directory vs uid < 1000 system daemon directory (simulated via os.lstat)
+    put(fx.r("/opt/userapp/data.bin"), "user-data")
+    put(fx.r("/etc/colord/profile.icc"), "colord-icc")
+
+    real_lstat = os.lstat
+
+    def f2_lstat(path, *a, **kw):
+        st = real_lstat(path, *a, **kw)
+        np = os.path.normpath(str(path))
+        if np == fx.root or np.startswith(fx.root + "/"):
+            if np == os.path.join(fx.root, "opt/userapp"):
+                uid = 1000
+            elif np == os.path.join(fx.root, "etc/colord"):
+                uid = 977
+            else:
+                uid = 0
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, uid, uid,
+                                   st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    c = fx.ctx()
+    e = engine.engine_for(c)
+    os.lstat = f2_lstat
+    try:
+        excl = e.non_root_excludes()
+        t.ok("/var/worldbox" in excl and "/opt/userapp" in excl and "/etc/colord" not in excl,
+             "F-2: non_root_excludes catches world-writable and uid>=1000 dirs, keeps uid<1000 system dirs", excl)
+        m1 = e.create("F2 point", "Manual", log=quiet)
+    finally:
+        os.lstat = real_lstat
+
+    for rel in ("/var/metrics/u/x/shadow", "/var/lib/samba/usershares/myshare", "/var/mail/alice",
+                "/var/spool/mail/alice", "/var/worldbox/u/secret", "/opt/userapp/data.bin"):
+        t.ok(not os.path.exists(snap(fx, m1["id"], rel)), "F-2: excluded from snapshot: %s" % rel)
+    t.ok(os.path.isfile(snap(fx, m1["id"], "/etc/colord/profile.icc")),
+         "F-2: system service directory (uid < 1000) stays in snapshot")
+
+    # Even if a legacy snapshot poisoned /var/metrics or /opt/userapp exists only on host, restore protects both
+    put(snap(fx, m1["id"], "/var/metrics/u/x/shadow"), "poisoned-root-copy")
+    put(fx.r("/var/metrics/u/x/shadow"), "live-user-file")
+    put(fx.r("/opt/userapp/data.bin"), "keep-user-data")
+    put(fx.r("/var/worldbox/u/secret"), "keep-worldbox")
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    fx.tick()
+    os.lstat = f2_lstat
+    try:
+        res = boot.run(c, engine.engine_for(c), log=quiet)
+    finally:
+        os.lstat = real_lstat
+    t.ok(res["ok"] and res["changed"], "F-2: restore completes cleanly", res)
+    t.eq(read(fx.r("/var/metrics/u/x/shadow")), "live-user-file",
+         "F-2: restore does NOT overwrite /var/metrics from legacy poisoned snapshot")
+    t.eq(read(fx.r("/opt/userapp/data.bin")), "keep-user-data",
+         "F-2: restore does NOT delete user-owned /opt/userapp")
+    t.eq(read(fx.r("/var/worldbox/u/secret")), "keep-worldbox",
+         "F-2: restore does NOT delete world-writable /var/worldbox")
+
+
 for fn in (test_config, test_detect, test_guards, test_first_and_second_point, test_restore_and_undo,
            test_failed_restore_put_back, test_interrupted, test_space, test_prune_and_delete, test_btrfs,
            test_btrfs_nfua_layout, test_btrfs_store_permissions, test_btrfs_carry_over_fails, test_btrfs_home_inside,
            test_btrfs_nested_security, test_index_log_cap, test_failure_after_change, test_auto,
-           test_gamemode_reads, test_apt_hook_guard, test_console, test_console_auth, test_grub_entry):
+           test_gamemode_reads, test_apt_hook_guard, test_console, test_console_auth, test_grub_entry,
+           test_separate_boot_protection, test_fstab_crypttab_uuid_validation, test_btrfs_atomic_exchange,
+           test_btrfs_nested_prefix_regression, test_rsync_f2_non_root_exclusions):
     t.section(fn)
 shutil.rmtree(BASE, ignore_errors=True)
 sys.exit(t.finish())

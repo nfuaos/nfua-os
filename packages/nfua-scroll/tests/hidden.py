@@ -145,23 +145,27 @@ def main():
     check('status: driver patched, factor 3, default rule, error cleared', st.get('driver') == 'patched' and st.get('factor') == 3 and
           st.get('active_rule') == 'default lines' and st.get('last_error') == '', str(st))
 
-    # ---- exact step counts: 10 000 notches, both directions, as fast as the server takes them
+    # ---- exact step counts: 10 000 notches, both directions, as fast as the server takes them (while status view is open)
+    sw = subprocess.Popen([FRONT, '--status', '--watch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    before = json.loads(sw.stdout.readline())
     for lines in (1, 3, 10):
         front('--set', 'lines=%d' % lines)
         ok = wait_factor(lines)
-        before = status()
         t = time.monotonic()
         fd('notch=10000,0,4'); up = cnt.read()
         fd('notch=10000,0,5'); down = cnt.read()
         took = time.monotonic() - t
-        after = status()
+        sw.stdin.write('\n'); sw.stdin.flush()
+        after = json.loads(sw.stdout.readline())
         check('%d lines: 10 000 notches up = %d steps, 10 000 down = %d steps, none lost or doubled (%.1f s)' % (lines, 10000 * lines, 10000 * lines, took),
               ok and up[0] == 10000 * lines and up[1] == 0 and down[1] == 10000 * lines and down[0] == 0 and up[2] == up[0] and down[2] == down[1],
               'up %s down %s' % (up, down))
-        check('%d lines: helper counters agree (steps out %d + %d, notches in 10 000 + 10 000)' % (lines, 10000 * lines, 10000 * lines),
+        check('%d lines: helper counters agree while status view is open (steps out %d + %d, notches in 10 000 + 10 000)' % (lines, 10000 * lines, 10000 * lines),
               after['steps_out_up'] - before['steps_out_up'] == 10000 * lines and after['steps_out_down'] - before['steps_out_down'] == 10000 * lines
               and after['notches_in_up'] - before['notches_in_up'] == 10000 and after['notches_in_down'] - before['notches_in_down'] == 10000,
               '%s -> %s' % ({k: before[k] for k in before if 'steps' in k or 'notches' in k}, {k: after[k] for k in after if 'steps' in k or 'notches' in k}))
+        before = after
+    sw.stdin.close(); sw.wait(5)
     front('--set', 'lines=3'); wait_factor(3)
     fd('notch=300,100,4'); c = cnt.read()
     check('3 lines at a human rate (100 notches/s): 300 notches = 900 steps', c[0] == 900, str(c))
@@ -368,6 +372,33 @@ def main():
     fd('motion=5000'); time.sleep(0.2)
     b1 = switches(st['worker_pid'])
     check('5000 pointer motion events: the helper is not woken once (it is not in the path of motion)', b1 - b0 == 0, str(b1 - b0))
+
+    # ---- P1-25: no raw button wakeups when status view is closed; status written only on request
+    b0 = switches(st['worker_pid'])
+    fd(*(['devbtn=1'] * 100), 'notch=50,0,4', 'sleep=150')
+    b1 = switches(st['worker_pid'])
+    check('P1-25: mouse clicks and wheel steps with status view closed cause 0 worker wakeups', b1 - b0 == 0, str(b1 - b0))
+    st_stat0 = os.stat(STATUS)
+    for _ in range(10):
+        fd('kd=%d' % CTRL, 'sleep=20', 'ku=%d' % CTRL, 'sleep=20')
+    mw = window('cs2'); wait_factor(1); close(mw); wait_factor(3)
+    st_stat1 = os.stat(STATUS)
+    check('P1-25: modifier presses/releases and window switches do 0 background status rewrites',
+          (st_stat1.st_ino, st_stat1.st_mtime_ns) == (st_stat0.st_ino, st_stat0.st_mtime_ns),
+          '%s -> %s' % ((st_stat0.st_ino, st_stat0.st_mtime_ns), (st_stat1.st_ino, st_stat1.st_mtime_ns)))
+    st = status()
+    st_stat2 = os.stat(STATUS)
+    check('P1-25: explicit status request (--status) refreshes status file',
+          (st_stat2.st_ino, st_stat2.st_mtime_ns) != (st_stat0.st_ino, st_stat0.st_mtime_ns) and st.get('running') is True)
+    # Unclean kill of --status --watch auto-disarms XI_RawButtonPress on the next button press
+    sw = subprocess.Popen([FRONT, '--status', '--watch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    sw.stdout.readline()
+    sw.kill(); sw.wait(5)
+    fd('devbtn=1', 'sleep=100')
+    b0 = switches(st['worker_pid'])
+    fd(*(['devbtn=1'] * 100), 'sleep=150')
+    b1 = switches(st['worker_pid'])
+    check('P1-25: crashed status view auto-disarms raw button events (0 wakeups afterwards)', b1 - b0 == 0, str(b1 - b0))
     r = subprocess.run([WATCH], timeout=10)
     check('second copy exits 0 and the first keeps running', r.returncode == 0 and p.poll() is None and status()['pid'] == p.pid)
     r = front('--quit')

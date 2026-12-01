@@ -1,10 +1,10 @@
-"""The display, read and changed only through what this PC already uses (no Qt here):
+"""The display, read and changed cleanly (no Qt here):
 
-    xrandr            the monitor, its modes, the mode in force: to READ only
-    nvidia-settings   -q to read; -a to set SyncToVBlank, AllowFlipping, and the mode as a metamode that always
-                      carries AllowGSYNCCompatible=Off (never a bare xrandr mode set: it would drop that token)
+    xrandr            the monitor, its modes, the mode in force: to READ (and mode/VRR on non-NVIDIA)
+    nvidia-settings   -q to read; -a to set SyncToVBlank, AllowFlipping, VRR, and CurrentMetaMode
+                      (preserving Rotation, portrait ViewPortIn, and user/system VRR preference)
     nvidia-smi        GPU name, driver, power cap (read only)
-    gsync             G-SYNC: `gsync status`, `gsync on`, `gsync off` and nothing else
+    gsync             G-SYNC helper when installed: `gsync status`, `gsync on`, `gsync off`
     xfconf-query      xfwm4's compositor (/general/use_compositing), window scaling
     ~/.config/environment.d/proton-fps-limit.conf     the frame cap of Proton games (DXVK / VKD3D)
 
@@ -17,6 +17,7 @@ itself: the page reads when it is opened and changes only what the user clicked.
 harness ($NFUA_SETTINGS_CALLS set) only tools inside the sandbox ($W) are started, so a test
 can never reach the real screen, driver or G-SYNC, even when a stand-in is missing.
 """
+import glob
 import json
 import os
 import re
@@ -105,17 +106,27 @@ def edid_facts(hexdump):
 
 def parse_xrandr(text):
     """The connected outputs of `xrandr --verbose`:
-    [{"output", "primary", "connection", "width_mm", "height_mm", "name", "range", "modes": [{"w", "h", "rate",
-    "current", "preferred"}], "current": mode or None}]; the first one with a mode in force comes first."""
+    [{"output", "primary", "connection", "rotation", "props", "width_mm", "height_mm", "name", "range",
+    "modes": [{"w", "h", "rate", "pixel_clock_mhz", "current", "preferred"}], "current": mode or None}];
+    the first one with a mode in force comes first."""
     outs, cur, in_edid, mode = [], None, False, None
     for line in text.splitlines():
         m = re.match(r"^(\S+) (connected|disconnected)( primary)?(.*)$", line)
         if m:
             cur = None
             if m.group(2) == "connected":
-                mm = re.search(r"(\d+)mm x (\d+)mm", m.group(4))
-                pos = re.match(r"\s*(\d+)x(\d+)\+(\d+)\+(\d+)", m.group(4))
+                rest = m.group(4)
+                mm = re.search(r"(\d+)mm x (\d+)mm", rest)
+                pos = re.match(
+                    r"\s*(\d+)x(\d+)\+(\d+)\+(\d+)(?:\s+(?:\(0x[0-9a-f]+\)\s+)?(normal|left|inverted|right)(?=\s*\())?",
+                    rest,
+                )
+                rot = pos.group(5) if (pos and pos.group(5)) else None
+                if not rot:
+                    rm = re.search(r"\b(normal|left|inverted|right)\s+\(normal\b", rest)
+                    rot = rm.group(1) if rm else "normal"
                 cur = {"output": m.group(1), "primary": bool(m.group(3)), "modes": [], "edid": "",
+                       "props": {}, "rotation": rot,
                        "x": int(pos.group(3)) if pos else 0, "y": int(pos.group(4)) if pos else 0,
                        "connection": re.sub(r"-\d+(?:[-.]\d+)*$", "", m.group(1)),   # HDMI-0, DP-1-1, DP-0.1 (MST)
                        "width_mm": int(mm.group(1)) if mm else 0, "height_mm": int(mm.group(2)) if mm else 0}
@@ -132,10 +143,16 @@ def parse_xrandr(text):
                 cur["edid"] += line.strip()
                 continue
             in_edid = False
-        m = re.match(r"^  (\d+)x(\d+)(i?)\s+\(0x[0-9a-f]+\)\s+[\d.]+MHz(.*)$", line)
+        if mode is None:
+            pm = re.match(r"^\t(max bpc|Colorspace|Broadcast RGB):\s*(.+?)\s*$", line)
+            if pm:
+                cur["props"][pm.group(1)] = pm.group(2)
+                continue
+        m = re.match(r"^  (\d+)x(\d+)(i?)\s+\(0x[0-9a-f]+\)\s+([\d.]+)MHz(.*)$", line)
         if m:
             mode = {"w": int(m.group(1)), "h": int(m.group(2)), "interlaced": bool(m.group(3)), "rate": 0.0,
-                    "current": "*current" in m.group(4), "preferred": "+preferred" in m.group(4)}
+                    "pixel_clock_mhz": float(m.group(4)),
+                    "current": "*current" in m.group(5), "preferred": "+preferred" in m.group(5)}
             continue
         m = re.match(r"^\s+v:.*clock\s+([\d.]+)Hz", line)
         if m and mode is not None:
@@ -178,10 +195,8 @@ def rates(output, w, h):
 
 
 # ---------------------------------------------------------------- a mode change with its safety net
-# On this PC a mode is set through the driver, as a metamode that carries AllowGSYNCCompatible=Off
-# (as ~/.local/bin/display-fix and nvidia-login-display do). A bare `xrandr --mode --rate` would make
-# the driver build a metamode WITHOUT that token: G-SYNC permitted again, silently. So nothing here
-# ever sets a mode with xrandr; xrandr only lists.
+# On NVIDIA X11, modes are set as a metamode (preserving Rotation=..., portrait ViewPortIn, and any
+# user or system Xorg VRR setting). On other drivers, modes go through xrandr.
 KEEP_SECONDS = 15               # "Keep these display settings?" countdown
 GUARD = os.path.join(os.path.dirname(os.path.realpath(__file__)), "modeguard.py")
 TOKEN = "AllowGSYNCCompatible=Off"
@@ -190,7 +205,88 @@ DISPLAY_AUTOSTART = "nfua-display-mode.desktop"
 _GUARDED_MODES = {}             # guard folder -> mode details captured during guarded_set_mode
 # what the texts tell the user to do with a black screen (generic: no hotkey of one computer; Wave B2 X2)
 BLACK_FIX = "switch the monitor off and on, or unplug its cable and plug it in again"
-META = "%(dpy)s: %(w)dx%(h)d_%(r)d @%(w)dx%(h)d +%(x)d+%(y)d {ViewPortIn=%(w)dx%(h)d, ViewPortOut=%(w)dx%(h)d+0+0, " + TOKEN + "}"
+
+
+def _root_path(path):
+    r = os.environ.get("NFUA_DISPLAY_DEV_ROOT") or os.environ.get("NFUA_SETTINGS_ROOT") or ""
+    return os.path.join(r, path.lstrip("/")) if r else path
+
+
+def xorg_vrr_block():
+    """Detect whether an /etc/X11/xorg.conf.d/*no-gsync* config actively blocks G-SYNC Compatible at X startup."""
+    if os.environ.get("NFUA_SETTINGS_CALLS") and not (
+            os.environ.get("NFUA_DISPLAY_DEV_ROOT") or os.environ.get("NFUA_SETTINGS_ROOT")):
+        return {"blocked": False, "files": []}
+    hits = []
+    for path in sorted(glob.glob(_root_path("/etc/X11/xorg.conf.d/*no-gsync*"))):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        active = False
+        for line in lines:
+            code = line.split("#", 1)[0].strip()
+            if code and "allowgsynccompatible=off" in code.lower():
+                active = True
+                break
+        if active:
+            hits.append(path)
+    return {"blocked": bool(hits), "files": hits}
+
+
+def vrr_pref_file():
+    env = os.environ.get("NFUA_SETTINGS_DISPLAY_VRR")
+    if env:
+        import wire  # noqa: F401
+        from nfua_common import paths
+        return paths.guard(env)
+    return store.own_config("display-vrr.json")
+
+
+def load_vrr_pref():
+    """Saved user VRR opt-in/opt-out (True, False, or None when unset)."""
+    try:
+        with open(vrr_pref_file(), encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and isinstance(d.get("vrr"), bool):
+            return d["vrr"]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def save_vrr_pref(on):
+    path = vrr_pref_file()
+    store.atomic_write(path, json.dumps({"vrr": bool(on)}, indent=1) + "\n")
+
+
+def vrr_block_required():
+    """True when AllowGSYNCCompatible=Off must be kept (explicit user opt-out or active Xorg no-gsync config without override)."""
+    pref = load_vrr_pref()
+    if pref is False:
+        return True
+    if pref is True:
+        return False
+    return xorg_vrr_block()["blocked"]
+
+
+def vrr_metamode_token(live_entry=None, desired=None):
+    """Return the AllowGSYNCCompatible token to include in a metamode entry, or None to leave default VRR enabled."""
+    if desired is not None:
+        return "AllowGSYNCCompatible=Off" if desired is False else "AllowGSYNCCompatible=On"
+    pref = load_vrr_pref()
+    if pref is False:
+        return "AllowGSYNCCompatible=Off"
+    if pref is True:
+        return "AllowGSYNCCompatible=On"
+    if live_entry:
+        m = re.search(r"\bAllowGSYNCCompatible=(On|Off)\b", live_entry, re.I)
+        if m:
+            return "AllowGSYNCCompatible=" + ("On" if m.group(1).lower() == "on" else "Off")
+    if xorg_vrr_block()["blocked"]:
+        return "AllowGSYNCCompatible=Off"
+    return None
 
 
 def clean_rate(rate):
@@ -261,8 +357,10 @@ def xrandr_now(outs):
     for o in outs:
         c = o.get("current")
         if c:
+            rot = o.get("rotation")
+            rot_args = ["--rotate", rot] if rot in ("left", "right", "inverted") else []
             args += ["--output", o["output"], "--mode", "%dx%d" % (c["w"], c["h"]), "--rate", "%.2f" % c["rate"],
-                     "--pos", "%dx%d" % (o.get("x", 0), o.get("y", 0))] + (["--primary"] if o.get("primary") else [])
+                     "--pos", "%dx%d" % (o.get("x", 0), o.get("y", 0))] + rot_args + (["--primary"] if o.get("primary") else [])
         else:
             args += ["--output", o["output"], "--off"]
     return args
@@ -300,8 +398,71 @@ def same_display(name, aliases):
     return {name, conn} | {k for k, v in aliases.items() if v == conn}
 
 
-def metamode_for(w, h, r, dpy, x=0, y=0):
-    return META % {"dpy": dpy, "w": w, "h": h, "r": r, "x": x, "y": y}
+_UNSET = object()
+
+
+def _norm_rotation(rot):
+    if not rot:
+        return None
+    s = str(rot).strip()
+    low = s.lower()
+    if low in ("normal", "0", "none"):
+        return None
+    if low in ("left", "right", "inverted", "90", "180", "270"):
+        return low if low in ("left", "right", "inverted") else s
+    return None
+
+
+def _is_portrait_rotation(rot):
+    return str(rot or "").strip().lower() in ("left", "right", "90", "270")
+
+
+def _parse_meta_options(entry):
+    """Extract rotation, VRR token, ViewPortIn, and any extra driver options from a metamode entry."""
+    rot = None
+    vrr = None
+    vin = None
+    extras = []
+    if "{" in entry and "}" in entry:
+        inner = entry[entry.index("{") + 1:entry.rindex("}")]
+        for raw in inner.split(","):
+            tok = raw.strip()
+            if not tok:
+                continue
+            k, sep, v = tok.partition("=")
+            kl = k.strip().lower()
+            vl = v.strip()
+            if kl == "rotation" and sep:
+                rot = _norm_rotation(vl)
+            elif kl == "allowgsynccompatible" and sep:
+                vrr = "AllowGSYNCCompatible=" + ("On" if vl.lower() == "on" else "Off")
+            elif kl == "viewportin" and sep:
+                m = re.match(r"(\d+)x(\d+)", vl)
+                if m:
+                    vin = (int(m.group(1)), int(m.group(2)))
+            elif kl == "viewportout":
+                continue
+            else:
+                extras.append(tok)
+    return {"rotation": rot, "vrr": vrr, "vin": vin, "extras": extras}
+
+
+def metamode_for(w, h, r, dpy, x=0, y=0, rotation=None, vin=None, token=_UNSET, extra=None):
+    """Build an NVIDIA metamode entry preserving rotation, portrait ViewPortIn, and explicit VRR policy."""
+    rot = _norm_rotation(rotation)
+    if vin is None:
+        vw, vh = (h, w) if _is_portrait_rotation(rot) else (w, h)
+    else:
+        vw, vh = int(vin[0]), int(vin[1])
+    opts = ["ViewPortIn=%dx%d" % (vw, vh), "ViewPortOut=%dx%d+0+0" % (w, h)]
+    if rot:
+        opts.append("Rotation=%s" % rot)
+    tok = vrr_metamode_token() if token is _UNSET else token
+    if tok:
+        opts.append(tok)
+    if extra:
+        opts.extend(extra)
+    return "%s: %dx%d_%d @%dx%d +%d+%d {%s}" % (dpy, w, h, r, vw, vh, x, y, ", ".join(opts))
 
 
 def meta_entries(text):
@@ -322,29 +483,46 @@ def meta_entries(text):
     return out
 
 
-def with_token(text):
-    """A metamode string whose every display entry carries the token: unchanged when it does, else
-    with any AllowGSYNCCompatible value replaced by Off (or the token added) in each entry."""
+def with_token(text, token=TOKEN):
+    """A metamode string whose every display entry carries `token`."""
     parts = meta_entries(text)
     if len(parts) > 1:
-        return ", ".join(_with_token1(p) for p in parts)
-    return _with_token1(text)
+        return ", ".join(_with_token1(p, token) for p in parts)
+    return _with_token1(text, token)
 
 
-def _with_token1(text):
-    if TOKEN in text:
+def _with_token1(text, token=TOKEN):
+    if not token:
+        return text
+    if token in text:
         return text
     text = re.sub(r",?\s*AllowGSYNCCompatible=\w+", "", text)
     if "{" in text and "}" in text:
         inner = text[text.index("{") + 1:text.rindex("}")].strip().strip(",").strip()
-        return text[:text.index("{")] + "{" + (inner + ", " if inner else "") + TOKEN + "}"
-    return text.rstrip() + " {" + TOKEN + "}"
+        return text[:text.index("{")] + "{" + (inner + ", " if inner else "") + token + "}"
+    return text.rstrip() + " {" + token + "}"
+
+
+def with_vrr_policy(text):
+    """Apply AllowGSYNCCompatible=Off only when system Xorg config or user preference blocks VRR."""
+    if not vrr_block_required():
+        return text
+    parts = meta_entries(text)
+    out = []
+    for p in parts:
+        tok = vrr_metamode_token(p)
+        out.append(_with_token1(p, tok) if tok == TOKEN else p)
+    return ", ".join(out)
 
 
 def set_metamode(text):
-    """ONE mode set through the driver. Refuses a string without the token, whoever asks."""
-    if TOKEN not in text or any(TOKEN not in e for e in meta_entries(text)):
-        raise SetError("refused: a metamode without %s would permit variable refresh again" % TOKEN)
+    """Set CurrentMetaMode through the NVIDIA driver. Protects systems with an active Xorg no-gsync block."""
+    if not text or not text.strip():
+        raise SetError("refused: empty metamode")
+    if vrr_block_required():
+        entries = meta_entries(text)
+        if any(TOKEN not in e and "AllowGSYNCCompatible=On" not in e for e in entries):
+            raise SetError("refused: a metamode without %s would permit variable refresh" % TOKEN)
     try:
         rc, out, err = _run("nvidia-settings", ["-a", "CurrentMetaMode=" + text], timeout=20)
     except store.Missing as e:
@@ -354,19 +532,17 @@ def set_metamode(text):
         raise SetError(line[-1].strip() if line else "nvidia-settings refused the mode")
 
 
-def check_metamode(want_name=None, names=None):
-    """Read the metamode back. Returns it; raises SetError when the token is missing or (with
-    want_name "WxH_R") when the driver did not take that mode. NAMES (the set of names the changed display
-    goes by, same_display()): only that display's entry is checked for the mode, so another display that
-    happens to run the same mode never passes for it (H-34). Without NAMES, or with a one-display metamode,
-    the whole string is checked (the old single-display path)."""
+def check_metamode(want_name=None, names=None, require_token=_UNSET):
+    """Read the metamode back. Returns it; raises SetError when the driver did not take that mode
+    or when a required VRR token was stripped."""
     try:
         now = metamode()
     except store.Missing as e:
         raise SetError("the mode could not be read back (%s)" % e)
     entries = meta_entries(now)
-    if TOKEN not in now or any(TOKEN not in e for e in entries):
-        raise SetError("the metamode in force has no %s (variable refresh is permitted): %s" % (TOKEN, now))
+    req = (TOKEN if vrr_block_required() else None) if require_token is _UNSET else require_token
+    if req and any(req not in e for e in entries):
+        raise SetError("the metamode in force has no %s (variable refresh is permitted): %s" % (req, now))
     if want_name:
         where = now
         if names and len(entries) > 1:
@@ -382,17 +558,7 @@ def check_metamode(want_name=None, names=None):
 
 def guarded_set_mode(new, seconds=None, output=None):
     """Change the mode of ONE display with the revert helper armed FIRST. new = (w, h, R); output = its
-    xrandr name (None: the first / only one). Every other display keeps its mode and place.
-
-    Driver path: the metamode in force is read; only the entry of that display is replaced (the driver's
-    DPY-n names are matched through `nvidia-settings -q dpys`), every other entry stays verbatim, each with
-    the token; the old string goes to the helper, which restores it verbatim. xrandr path (no NVIDIA
-    driver): one `xrandr --output OUT --mode WxH --rate R`, the whole layout before handed to the helper.
-    Returns the helper's state folder: write "kept" or "revert" into it (guard_answer), else the helper
-    puts the old mode back by itself after `seconds` (also when Settings is gone by then).
-    Raises SetError when the helper could not be armed (nothing was changed then), when the change was
-    refused, or when what is read back afterwards is not what was asked for (or lacks the token): the
-    old mode is then put back at once and the helper is told there is nothing left to do."""
+    xrandr name (None: the first / only one). Every other display keeps its mode, place, and rotation."""
     if backend() == "xrandr":
         return _guarded_xrandr(new, seconds, output)
     try:
@@ -410,12 +576,10 @@ def guarded_set_mode(new, seconds=None, output=None):
     if not dpy:
         raise SetError("the metamode in force names no display (%s): the mode was not changed" % old)
     names = same_display(dpy, aliases) | ({output} if output else set())
-    pos = re.search(r"\+(\d+)\+(\d+)", re.sub(r"\{.*?\}", "", entries[idx]))
-    x, y = (int(pos.group(1)), int(pos.group(2))) if pos else (0, 0)
-    mine = metamode_for(new[0], new[1], new[2], dpy, x, y)
-    want = ", ".join(mine if n == idx else _with_token1(e) for n, e in enumerate(entries))
-    folder = guarded_change(with_token(old), lambda: set_metamode(want),
-                            lambda: check_metamode("%dx%d_%d" % new, names), seconds)
+    want = _build_nvidia_metamode(old, output or dpy, new[0], new[1], new[2])
+    req_tok = TOKEN if any(TOKEN in e for e in meta_entries(want)) else None
+    folder = guarded_change(with_vrr_policy(old), lambda: set_metamode(want),
+                            lambda: check_metamode("%dx%d_%d" % new, names, require_token=req_tok), seconds)
     out_name = output or (aliases or (dpy_aliases() if dpy.startswith("DPY-") else {})).get(dpy, dpy)
     _GUARDED_MODES[folder] = {
         "backend": "nvidia",
@@ -423,7 +587,7 @@ def guarded_set_mode(new, seconds=None, output=None):
         "w": int(new[0]),
         "h": int(new[1]),
         "rate": float(new[2]),
-        "metamode": with_token(want),
+        "metamode": with_vrr_policy(want),
     }
     store.log_change("display metamode", old, want, "nvidia-settings -a CurrentMetaMode")
     return folder
@@ -541,8 +705,10 @@ def restore(old):
         if want and lit != set(want):
             raise SetError("the layout read back shows %s, not %s" % (", ".join(sorted(lit)) or "nothing", ", ".join(want)))
         return
-    set_metamode(with_token(old))
-    check_metamode()
+    fixed = with_vrr_policy(old)
+    set_metamode(fixed)
+    req_tok = TOKEN if any(TOKEN in e for e in meta_entries(fixed)) else None
+    check_metamode(require_token=req_tok)
 
 
 def layout_names(old):
@@ -870,7 +1036,8 @@ def _xrandr_vrr():
 
 
 def gsync_status(nv_active=None):
-    """{"supported", "backend", "on", "indicator", "permission", "line"} from `gsync` if installed, else native VRR."""
+    """{"supported", "backend", "on", "indicator", "permission", "xorg_blocked", "line"}."""
+    blk = xorg_vrr_block()
     if nv_active is not False and nvidia_driver() and tool("gsync"):
         out = _out("gsync", ["status"], timeout=6)
         m = re.search(r"G-SYNC:\s*(\w+)", out)
@@ -881,19 +1048,23 @@ def gsync_status(nv_active=None):
         return {"supported": True, "backend": "gsync", "on": m.group(1).lower() == "on",
                 "indicator": bool(ind and ind.group(1).lower() == "on"),
                 "permission": bool(per and per.group(1).lower() == "yes"),
+                "xorg_blocked": blk["blocked"], "xorg_files": blk["files"],
                 "line": out.splitlines()[0].strip()}
     if nv_active is not False and nvidia_driver() and tool("nvidia-settings"):
         nv = _nv_vrr()
         if nv is not None:
             on, _attrs = nv
             return {"supported": True, "backend": "nvidia", "on": on, "indicator": False, "permission": True,
+                    "xorg_blocked": blk["blocked"], "xorg_files": blk["files"],
                     "line": "Variable refresh: %s (driver)" % ("on" if on else "off")}
     vrr = _xrandr_vrr()
     if vrr:
         on = any(o["on"] for o in vrr)
         line = ", ".join("%s: %s=%s" % (o["output"], o["prop"], "1" if o["on"] else "0") for o in vrr)
         return {"supported": True, "backend": "xrandr", "output": vrr[0]["output"], "prop": vrr[0]["prop"],
-                "on": on, "indicator": False, "permission": True, "line": line}
+                "on": on, "indicator": False, "permission": True,
+                "xorg_blocked": False, "xorg_files": [],
+                "line": line}
     raise store.Missing("variable refresh is not supported on this display")
 
 
@@ -907,6 +1078,17 @@ def vrr_supported():
         return False
 
 
+def _sync_metamode_vrr(on):
+    """Update AllowGSYNCCompatible=On/Off in the live CurrentMetaMode when present."""
+    live = _read_metamode_safe()
+    if not live:
+        return
+    tok = "AllowGSYNCCompatible=On" if on else "AllowGSYNCCompatible=Off"
+    updated = with_token(live, tok)
+    if updated != live:
+        set_metamode(updated)
+
+
 def gsync_set(on):
     if nvidia_driver() and tool("gsync"):
         try:
@@ -915,6 +1097,11 @@ def gsync_set(on):
             raise SetError(str(e))
         if rc != 0:
             raise SetError("gsync %s failed: %s" % ("on" if on else "off", (err or out)[-300:]))
+        if not xorg_vrr_block()["blocked"]:
+            try:
+                save_vrr_pref(bool(on))
+            except OSError:
+                pass
         store.log_change("G-SYNC", "off" if on else "on", "on" if on else "off", "gsync")
         return
     if nvidia_driver() and tool("nvidia-settings"):
@@ -933,6 +1120,15 @@ def gsync_set(on):
             if rc != 0 or "ERROR" in (out + err):
                 line = [x for x in (err or out).strip().splitlines() if x.strip()]
                 raise SetError(line[-1].strip() if line else "nvidia-settings refused variable refresh")
+            if not xorg_vrr_block()["blocked"]:
+                try:
+                    save_vrr_pref(bool(on))
+                except OSError:
+                    pass
+            try:
+                _sync_metamode_vrr(bool(on))
+            except SetError:
+                pass
             store.log_change("Variable refresh", "off" if on else "on", "on" if on else "off", "nvidia-settings -a")
             return
     vrr = _xrandr_vrr()
@@ -946,6 +1142,11 @@ def gsync_set(on):
             if rc != 0:
                 line = (err or out).strip().splitlines()
                 raise SetError(line[-1].strip() if line else "xrandr refused variable refresh")
+        if not xorg_vrr_block()["blocked"]:
+            try:
+                save_vrr_pref(bool(on))
+            except OSError:
+                pass
         store.log_change("Variable refresh", "off" if on else "on", "on" if on else "off", "xrandr --set")
         return
     raise SetError("variable refresh is not supported on this display")
@@ -1148,9 +1349,6 @@ def warnings(d):
                        (rate_text(o["current"]["rate"]), rate_text(best)))
     elif o is not None:
         out.append("The monitor has no mode in force (a black screen): %s." % BLACK_FIX)
-    meta = (d.get("nv") or {}).get("CurrentMetaMode")
-    if meta and TOKEN not in meta:
-        out.append("The X metamode has no %s: variable refresh is permitted (set the mode again here to block it)." % TOKEN)
     return out
 
 
@@ -1191,17 +1389,30 @@ def _read_metamode_safe():
 
 
 def _build_nvidia_metamode(live_meta, output, w, h, r):
-    """Build a metamode string with TOKEN on every entry, updating only `output` when multi-monitor."""
+    """Build a metamode string updating only `output` when multi-monitor, preserving rotation,
+    portrait ViewPortIn, extra driver options, and explicit user/system VRR policy."""
     entries = meta_entries(live_meta) if live_meta else []
     aliases = dpy_aliases() if (output and entries) else {}
     idx = entry_for(entries, same_display(output, aliases)) if (output and entries) else (0 if entries else None)
     if idx is None:
-        return with_token(metamode_for(w, h, r, output))
-    dpy = metamode_dpy(entries[idx]) or output
-    pos = re.search(r"\+(\d+)\+(\d+)", re.sub(r"\{.*?\}", "", entries[idx]))
+        return metamode_for(w, h, r, output)
+    entry = entries[idx]
+    dpy = metamode_dpy(entry) or output
+    pos = re.search(r"\+(\d+)\+(\d+)", re.sub(r"\{.*?\}", "", entry))
     x, y = (int(pos.group(1)), int(pos.group(2))) if pos else (0, 0)
-    mine = metamode_for(w, h, r, dpy, x, y)
-    return ", ".join(mine if n == idx else _with_token1(e) for n, e in enumerate(entries))
+    opts = _parse_meta_options(entry)
+    rot = opts["rotation"]
+    if rot is None and opts["vin"]:
+        # Infer portrait orientation if ViewPortIn was swapped relative to the entry's physical WxH
+        mm = re.search(r":\s*(\d+)x(\d+)_\d+", entry)
+        if mm and (int(mm.group(1)), int(mm.group(2))) == (opts["vin"][1], opts["vin"][0]) and int(mm.group(1)) != int(mm.group(2)):
+            rot = "left"
+    tok = vrr_metamode_token(entry)
+    mine = metamode_for(w, h, r, dpy, x, y, rotation=rot, token=tok, extra=opts["extras"])
+    def _keep_other(e):
+        t = vrr_metamode_token(e)
+        return _with_token1(e, t) if t == TOKEN and vrr_block_required() else e
+    return ", ".join(mine if n == idx else _keep_other(e) for n, e in enumerate(entries))
 
 
 def save_kept_mode(output=None, w=None, h=None, rate=None, backend_name=None, metamode=None, folder=None):
@@ -1238,7 +1449,7 @@ def save_kept_mode(output=None, w=None, h=None, rate=None, backend_name=None, me
             live = _read_metamode_safe()
             meta_str = _build_nvidia_metamode(live, output, w_i, h_i, r_clean)
         else:
-            meta_str = with_token(meta_str)
+            meta_str = with_vrr_policy(meta_str)
     else:
         meta_str = None
 
@@ -1281,7 +1492,7 @@ def _valid_saved_mode(data):
     if meta is not None:
         if not isinstance(meta, str):
             return None
-        meta = with_token(meta) if meta.strip() else None
+        meta = with_vrr_policy(meta) if meta.strip() else None
     return {
         "backend": b,
         "output": out.strip(),
@@ -1308,13 +1519,13 @@ def _select_nvidia_metamode(saved, out, w, h, rate):
     live = _read_metamode_safe()
     live_entries = meta_entries(live) if live else []
     if len(live_entries) > 1:
-        return with_token(_build_nvidia_metamode(live, out, w, h, r_clean))
+        return with_vrr_policy(_build_nvidia_metamode(live, out, w, h, r_clean))
     saved_meta = saved.get("metamode")
     if saved_meta:
         saved_entries = meta_entries(saved_meta)
         if len(saved_entries) == 1:
-            return with_token(saved_meta)
-    return with_token(_build_nvidia_metamode(live, out, w, h, r_clean))
+            return with_vrr_policy(saved_meta)
+    return with_vrr_policy(_build_nvidia_metamode(live, out, w, h, r_clean))
 
 
 def apply_saved_mode(plan_only=False):

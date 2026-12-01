@@ -4,6 +4,8 @@ import os
 from gi.repository import Gio, GLib
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from nfua_common import paths
+
 from . import BUS_AUTHORITY, IFACE_AGENT, IFACE_AUTHORITY, OBJECT_PATH, PATH_AUTHORITY, is_test_mode
 
 AGENT_XML = """
@@ -42,7 +44,7 @@ def _proc_start_time(pid=None):
 
 def _resolve_session_id(conn):
     """Best-effort logind session id for this process, or None."""
-    if is_test_mode() and os.environ.get("NFUA_POLKIT_FORCE_PROCESS_SUBJECT") == "1":
+    if is_test_mode() and paths.test_env("NFUA_POLKIT_FORCE_PROCESS_SUBJECT") == "1":
         return None
     env_sid = os.environ.get("XDG_SESSION_ID", "").strip()
     if env_sid:
@@ -149,7 +151,7 @@ class PolkitAgentService(QObject):
 
     def __init__(self, bus_address=None, parent=None):
         super().__init__(parent)
-        env_bus = os.environ.get("NFUA_POLKIT_BUS_ADDRESS") if is_test_mode() else None
+        env_bus = paths.test_env("NFUA_POLKIT_BUS_ADDRESS") if is_test_mode() else None
         self.bus_address = (bus_address or env_bus or "").strip() or None
         self.conn = None
         self._reg_id = 0

@@ -1,0 +1,15 @@
+# nfua-scroll postrm (K2 sh fragment): remove our driver symlink and restore the diverted
+# distribution libinput_drv.so on package removal, aborted install, or disappearance.
+case "$1" in
+remove|abort-install|disappear)
+    nfua_scroll_mod="${DPKG_ROOT:-}/usr/lib/xorg/modules/input/libinput_drv.so"
+    if [ "$(dpkg-divert ${DPKG_ROOT:+--root="$DPKG_ROOT"} --listpackage /usr/lib/xorg/modules/input/libinput_drv.so)" = "nfua-scroll" ]; then
+        if [ -L "$nfua_scroll_mod" ]; then
+            rm -f "$nfua_scroll_mod"
+        fi
+        dpkg-divert ${DPKG_ROOT:+--root="$DPKG_ROOT"} --package nfua-scroll --rename --remove \
+            --divert /usr/lib/xorg/modules/input/libinput_drv.so.nfua-orig \
+            /usr/lib/xorg/modules/input/libinput_drv.so
+    fi
+    ;;
+esac

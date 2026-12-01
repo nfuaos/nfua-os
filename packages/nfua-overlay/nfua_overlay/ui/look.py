@@ -215,12 +215,50 @@ QLabel#keycapPill {
     border-radius:%(r4)dpx;
     padding:%(kpad)s;
 }
+QFrame#statusDot {
+    background:%(hint)s;
+    border:none;
+    border-radius:%(r4)dpx;
+}
+QFrame#statusDot[state="on"] { background:%(good)s; }
+QFrame#statusDot[state="armed"] { background:%(armed)s; }
+QFrame#statusDot[state="rec"] { background:%(tile_rec_border)s; }
+QLabel#tileHint {
+    background:%(keycap_bg)s;
+    color:%(hint)s;
+    border:%(px1)dpx solid %(tile_border)s;
+    border-top:none;
+    border-bottom-left-radius:%(r6)dpx;
+    border-bottom-right-radius:%(r6)dpx;
+    padding:0px %(r4)dpx;
+}
 QToolButton#tile {
     background:%(tile)s;
     color:%(text)s;
     border:%(px1)dpx solid %(tile_border)s;
     border-radius:%(r6)dpx;
     padding:%(tpad)s;
+}
+QToolButton#tileTop {
+    background:%(tile)s;
+    color:%(text)s;
+    border:%(px1)dpx solid %(tile_border)s;
+    border-top-left-radius:%(r6)dpx;
+    border-top-right-radius:%(r6)dpx;
+    border-bottom-left-radius:0px;
+    border-bottom-right-radius:0px;
+    padding:%(tpad)s;
+}
+QToolButton#tilePill {
+    background:%(keycap_bg)s;
+    color:%(hint)s;
+    border:%(px1)dpx solid %(tile_border)s;
+    border-top:none;
+    border-top-left-radius:0px;
+    border-top-right-radius:0px;
+    border-bottom-left-radius:%(r6)dpx;
+    border-bottom-right-radius:%(r6)dpx;
+    padding:0px %(r6)dpx;
 }
 QToolButton#tileSub {
     background:%(tile)s;
@@ -243,27 +281,28 @@ QToolButton#utilBtn {
     border-radius:%(r6)dpx;
     padding:%(px1)dpx;
 }
-QToolButton#tile:hover, QToolButton#tileSub:hover, QToolButton#drawerBtn:hover, QToolButton#utilBtn:hover {
+QToolButton#tile:hover, QToolButton#tileTop:hover, QToolButton#tilePill:hover, QToolButton#tileSub:hover, QToolButton#drawerBtn:hover, QToolButton#utilBtn:hover {
     background:%(tile_hover)s;
     border-color:%(accent)s;
+    color:%(text)s;
 }
-QToolButton#tile:checked, QToolButton#drawerBtn:checked {
+QToolButton#tile:checked, QToolButton#tileTop:checked, QToolButton#drawerBtn:checked {
     background:%(tile_on)s;
     border:%(px1)dpx solid %(tile_on_border)s;
 }
-QToolButton#tile[drawer_open="true"], QToolButton#tileSub[drawer_open="true"] {
+QToolButton#tile[drawer_open="true"], QToolButton#tileTop[drawer_open="true"], QToolButton#tilePill[drawer_open="true"], QToolButton#tileSub[drawer_open="true"] {
     background:%(tile_open)s;
     border:%(px1)dpx solid %(tile_on_border)s;
 }
-QToolButton#tile[vsync="off"] {
+QToolButton#tile[vsync="off"], QToolButton#tileTop[vsync="off"] {
     background:%(tile)s;
     border:%(px1)dpx solid %(armed)s;
 }
-QToolButton#tile[vsync="on"] {
+QToolButton#tile[vsync="on"], QToolButton#tileTop[vsync="on"] {
     background:%(tile_on)s;
     border:%(px1)dpx solid %(tile_on_border)s;
 }
-QToolButton#tile[rec="true"], QToolButton#drawerBtn[rec="true"] {
+QToolButton#tile[rec="true"], QToolButton#tileTop[rec="true"], QToolButton#drawerBtn[rec="true"] {
     background:%(tile_rec)s;
     border:%(px1)dpx solid %(tile_rec_border)s;
 }
@@ -275,10 +314,10 @@ QToolButton#utilBtn[mic="off"] {
     background:%(mic_off_bg)s;
     border:%(px1)dpx solid %(mic_off_border)s;
 }
-QToolButton#tile[sel="true"], QToolButton#tileSub[sel="true"], QToolButton#drawerBtn[sel="true"], QToolButton#utilBtn[sel="true"] {
+QToolButton#tile[sel="true"], QToolButton#tileTop[sel="true"], QToolButton#tilePill[sel="true"], QToolButton#tileSub[sel="true"], QToolButton#drawerBtn[sel="true"], QToolButton#utilBtn[sel="true"] {
     border:%(tb)dpx solid %(accent)s;
 }
-QToolButton#tile:disabled, QToolButton#tileSub:disabled, QToolButton#drawerBtn:disabled, QToolButton#utilBtn:disabled {
+QToolButton#tile:disabled, QToolButton#tileTop:disabled, QToolButton#tilePill:disabled, QToolButton#tileSub:disabled, QToolButton#drawerBtn:disabled, QToolButton#utilBtn:disabled {
     color:%(text_disabled)s;
     border-color:%(card_border)s;
 }

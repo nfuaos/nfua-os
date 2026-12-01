@@ -152,6 +152,11 @@ def to_abs(view, home):
     return "/" + rest
 
 
+def escape_restic_pattern(path):
+    """Escape glob metacharacters so restic treats `path` as a literal path."""
+    return re.sub(r"([*?\[\]\\])", r"\\\1", path)
+
+
 def restic_excludes(lines, home):
     """rsync patterns (settings.DEFAULT_EXCLUDES form) -> restic patterns."""
     out = []
@@ -342,7 +347,7 @@ class ResticRepo:
         if not src:
             raise engine.Failed("Nothing to back up: none of the chosen folders exists.")
         abs_src = [os.path.join(home, p) if (k == "home" and p) else (home if k == "home" else p) for k, p in src]
-        ex = restic_excludes(engine._exclude_lines(self.s, self.target, src) + [self.repo], home)
+        ex = restic_excludes(engine._exclude_lines(self.s, self.target, src), home) + [escape_restic_pattern(self.repo)]
         exf = os.path.join(paths.cache_dir(CFG_APP, create=True), "restic-excludes")
         with open(exf, "w", encoding="utf-8") as f:
             f.write("\n".join(ex) + "\n")
@@ -495,9 +500,18 @@ class ResticRepo:
             parent = os.path.dirname(vp)
             kids.setdefault(parent, []).append((d.get("name"), d.get("type") == "dir", d.get("size") or 0,
                                                 _ts(d.get("mtime"))))
+        for k in list(kids):
+            if not k.startswith("root/"):
+                continue
+            cur = k
+            while "/" in cur:
+                parent, name = os.path.split(cur)
+                if not any(n == name for n, *_ in kids.get(parent, [])):
+                    kids.setdefault(parent, []).append((name, True, 0, None))
+                cur = parent
         if "home" in kids or any(k.startswith("home/") for k in kids):
             kids.setdefault("", []).append(("home", True, 0, None))
-        if "root" in kids:
+        if "root" in kids or any(k.startswith("root/") for k in kids):
             kids.setdefault("", []).append(("root", True, 0, None))
         self._ls[v["id"]] = kids
         return kids
@@ -535,7 +549,7 @@ class ResticRepo:
         try:
             inc = []
             for it in items:
-                inc += ["--include", to_abs(restore.check_item(it), home)]
+                inc += ["--include", escape_restic_pattern(to_abs(restore.check_item(it), home))]
             self.run("restore", "--no-lock", v["id"], "--target", stage, *inc, timeout=24 * 3600)
             h = os.path.join(stage, home.lstrip("/"))
             if os.path.isdir(h):

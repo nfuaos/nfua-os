@@ -126,6 +126,91 @@ def message_handler_installed():
     return prev is not None
 
 
+_EXCLUDED_COVER_CLASSES = frozenset({"nfua-desktop", "xfdesktop", "nfua-taskbar", "xfce4-panel"})
+
+
+def desktop_obscured(view):
+    """True when the desktop window is hidden, minimized, zero-sized,
+    or covered by the active X11 client window (maximized single-monitor or covering ::trash)."""
+    if view is None:
+        return True
+    if not view.isVisible() or view.isMinimized():
+        return True
+    if view.width() <= 0 or view.height() <= 0:
+        return True
+    try:
+        from nfua_common import x11
+        if not x11.platform_is_x11():
+            return False
+        xw = x11.cached_wins()
+        if xw is None or not xw.ok:
+            return False
+        wid = xw.active_window()
+        if not wid or wid < x11.MIN_CLIENT_XID:
+            return False
+        wtypes = xw.cardinals(wid, "_NET_WM_WINDOW_TYPE")
+        if wtypes and (xw.atom("_NET_WM_WINDOW_TYPE_DESKTOP") in wtypes
+                       or xw.atom("_NET_WM_WINDOW_TYPE_DOCK") in wtypes):
+            return False
+        res_name, res_class = xw.wm_class(wid)
+        if res_name.lower() in _EXCLUDED_COVER_CLASSES or res_class.lower() in _EXCLUDED_COVER_CLASSES:
+            return False
+        geom = xw.window_geometry(wid)
+        if geom is None:
+            return False
+        wx, wy, ww, wh, viewable = geom
+        if not viewable or ww <= 0 or wh <= 0:
+            return False
+        if len(xw.monitors()) <= 1:
+            states = xw.cardinals(wid, "_NET_WM_STATE")
+            if states and xw.atom("_NET_WM_STATE_MAXIMIZED_HORZ") in states \
+                    and xw.atom("_NET_WM_STATE_MAXIMIZED_VERT") in states:
+                return True
+        if getattr(view, "lay", None) is not None and "::trash" in getattr(view, "items", {}) \
+                and "::trash" in view.lay.pos:
+            dpr = float(view.devicePixelRatioF() or 1.0)
+            origin = view.geometry().topLeft()
+            rc = view.cell_rect("::trash")
+            tx1 = int(round((rc.x() + origin.x()) * dpr))
+            ty1 = int(round((rc.y() + origin.y()) * dpr))
+            tx2 = int(round((rc.x() + rc.width() + origin.x()) * dpr))
+            ty2 = int(round((rc.y() + rc.height() + origin.y()) * dpr))
+            if wx <= tx1 and wy <= ty1 and (wx + ww) >= tx2 and (wy + wh) >= ty2:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def should_poll_trash(view, game_active_fn=None):
+    """Gate for the periodic Recycle Bin poll (Perf P1-16): skip when desktop icons are hidden,
+    when the Recycle Bin icon is disabled, when Game Mode / fullscreen is active, or when obscured."""
+    if view is None or not view.shown():
+        return False
+    if not view.cfg.get("special", {}).get("trash", True):
+        return False
+    if desktop_obscured(view):
+        return False
+    if game_active_fn is None:
+        from nfua_common import gameactive
+        game_active_fn = gameactive.is_game_in_front
+    try:
+        if game_active_fn():
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def make_trash_poll_handler(view, host, game_active_fn=None):
+    """Return the gated local-only callback for the periodic Recycle Bin timer."""
+    def poll_trash():
+        if not should_poll_trash(view, game_active_fn=game_active_fn):
+            return False
+        return host.refresh_trash_icon(local_only=True)
+    return poll_trash
+
+
 def run():
     if not os.environ.get("DISPLAY"):
         print("no DISPLAY", file=sys.stderr)
@@ -269,7 +354,7 @@ def run():
 
     def watch_paths():
         want = [C.CONFIG_DIR, os.path.dirname(str(core.CFG_PATH))]
-        for d in XT.trash_dirs():
+        for d in bridge.local_trash_dirs():
             files = os.path.join(d, "files")
             want.append(files if os.path.isdir(files) else d)
         os.makedirs(C.CONFIG_DIR, exist_ok=True)
@@ -314,15 +399,14 @@ def run():
     state["ex_sig"] = sig(str(core.CFG_PATH))
     reload_cfg.timeout.connect(do_reload_cfg)
     follow_ex.timeout.connect(do_follow_ex)
-    trash_timer.timeout.connect(host.refresh_trash_icon)
-    # network shares' bins (audit H-10): the Explorer's code looks at them only on worker threads
-    # and tells when their part changed; the desktop never watches a share's folder itself (a
-    # sleeping server would hang the watch), so it asks again now and then (an Explorer older
-    # than that keeps the plain watch above)
+    trash_timer.timeout.connect(lambda: host.refresh_trash_icon(local_only=True))
+    # network shares' bins (audit H-10): Explorer announces changes via on_trash_full_change;
+    # the periodic desktop poll is strictly gated (icons visible, not fullscreen/Game Mode,
+    # not obscured) and local-only (Perf P1-16: never stats or probes network mounts on a timer).
     if hasattr(XT, "on_trash_full_change"):
         XT.on_trash_full_change(host.refresh_trash_icon)
         trash_poll = QTimer(interval=int(getattr(XT, "NET_FULL_TTL", 30) * 1000))
-        trash_poll.timeout.connect(host.refresh_trash_icon)
+        trash_poll.timeout.connect(make_trash_poll_handler(view, host))
         trash_poll.start()
     watcher.directoryChanged.connect(dir_changed)
     watch_paths()
@@ -618,6 +702,11 @@ def run():
     app.exec()
     view._save_positions()
     server.close()
+    try:
+        from nfua_common import x11
+        x11.close_cached_wins()
+    except Exception:
+        pass
     log("stopped")
     sys.stdout.flush()
     # leave at once: a worker stuck on a dead network share must not keep the process alive

@@ -181,6 +181,7 @@ class Notepad(QMainWindow):
         self.enc_note = ""
         self.disk = None                 # (size, mtime_ns) when loaded / saved
         self.loader = None
+        self._restoring_entry = None     # session Entry while async crash-recovery load is in flight
         self.find_dlg = None
         self.repl_dlg = None
         self.ed = E.TextView(self)
@@ -468,6 +469,24 @@ class Notepad(QMainWindow):
     def confirm_discard(self):
         """Save prompt before the document is replaced/closed. True = go ahead."""
         if self.loader is not None:
+            if self._restoring_entry is None:
+                return True
+            entry = self._restoring_entry
+            where = entry.meta.get("path") or entry.title
+            r = D.Prompt(self, "Notepad", f"Restoring unsaved text for {where}.",
+                         "Discard the restored text, or keep it for the next time Notepad starts?",
+                         buttons=("&Keep for Later", "&Discard", "Cancel"), default=0, cancel=2).ask()
+            if r == 2:
+                return False
+            self._restoring_entry = None
+            if r == 1:
+                self.app.writer.delete(entry.sid)
+                if self.sid == entry.sid:
+                    self._sess_entry = False
+            elif self.sid == entry.sid:
+                # Finished loading while the prompt was open: detach so session_delete() keeps it on disk
+                self.sid = SS.new_id()
+                self._sess_entry = False
             return True
         if not self.ed.is_modified():
             return True
@@ -619,6 +638,7 @@ class Notepad(QMainWindow):
         if self.loader is not None:
             self.loader.cancel.set()
             self.loader = None
+            self._restoring_entry = None
             self.ed.overlay = ""
             self.ed.read_only = False
 
@@ -642,6 +662,7 @@ class Notepad(QMainWindow):
         self.ed.overlay = ""
         self.ed.read_only = False
         if err is not None:
+            self._restoring_entry = None
             if err != "cancelled":
                 D.message(self, "Notepad", f"{self._load_path}\n\n{_os_error(err) if isinstance(err, OSError) else err}")
             self.ed.viewport().update()
@@ -718,20 +739,32 @@ class Notepad(QMainWindow):
         return self._write(path, T.BY_KEY[key])
 
     def save_with_encoding(self, key):
+        if self.loader is not None:
+            return False
         if self.path is None:
+            old_enc = self.enc
             self.enc = T.BY_KEY[key]
             self._update_status()
-            return self.file_save_as()
+            ok = self.file_save_as()
+            if not ok:
+                self.enc = old_enc
+                self._update_status()
+            return ok
+        if not self._check_disk_changed():
+            return False
         if self._write(self.path, T.BY_KEY[key]):
             self._update_status()
+            return True
+        return False
 
     def _write(self, path, enc, errors="npraw"):
+        allow_wide_raw = (not enc.wide) or (self.enc is not None and self.enc.codec == enc.codec)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            T.save_file(path, self.ed.buf, enc, errors)
+            T.save_file(path, self.ed.buf, enc, errors, allow_wide_raw=allow_wide_raw)
         except UnicodeEncodeError:
             QApplication.restoreOverrideCursor()
-            first, count = T.check_encodable(self.ed.buf, enc)
+            first, count = T.check_encodable(self.ed.buf, enc, allow_wide_raw=allow_wide_raw)
             where = f" (the first is “{first[2]}” on line {first[0] + 1:,})" if first else ""
             r = D.Prompt(self, "Notepad", f"{count:,}{'+' if count >= 1000 else ''} character(s) can't be saved as {enc.label}{where}.",
                          "Save as UTF-8 to keep them, or replace each of them with “?”.",
@@ -1147,13 +1180,17 @@ class Notepad(QMainWindow):
             r.buffer = buf
             r.restore_meta = meta
             return r
-        self.sid = entry.sid
-        self._sess_entry = True
+        self._restoring_entry = entry
         ld = Loader(None, None, fn=work)
         self._run_loader(ld, None)
         self.setWindowTitle(f"{title} - Notepad")
 
     def _restore_done(self, r):
+        entry = self._restoring_entry
+        self._restoring_entry = None
+        if entry is not None:
+            self.sid = entry.sid
+            self._sess_entry = True
         m = r.restore_meta
         self.path = m.get("path")
         self.enc = T.BY_KEY.get(m.get("enc") or "utf-8", T.BY_KEY["utf-8"])
@@ -1214,12 +1251,14 @@ class Notepad(QMainWindow):
                 self.app.windows.remove(self)
             self.deleteLater()
             return
+        restoring_keep = (self._restoring_entry is not None and self.settings["keep_on_close"]
+                          and self.settings["restore_unsaved"])
         keep = (self.settings["keep_on_close"] and self.settings["restore_unsaved"] and self.loader is None
                 and self.ed.is_modified())
         if keep:
             # No prompt, the unsaved text comes back next time
             self.autosave(closed=True)
-        elif not self.confirm_discard():
+        elif not restoring_keep and not self.confirm_discard():
             ev.ignore()
             return
         self._cancel_load()

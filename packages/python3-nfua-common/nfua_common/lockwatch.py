@@ -197,8 +197,8 @@ def _parse_bool_output(out):
     return None
 
 
-def _query_logind_locked(env, fail_closed=True, fail_closed_in_test=False):
-    obj = _session_object_path(env)
+def _query_logind_locked(env, fail_closed=True, fail_closed_in_test=False, session_path=None):
+    obj = session_path or _session_object_path(env)
     addr = env.get("NFUA_LOGIND_BUS")
     if addr:
         cmds = [
@@ -332,6 +332,7 @@ class LockWatch:
         self._backend_pref = (self._env.get("NFUA_LOCKWATCH_BACKEND") or backend or "auto").lower()
 
         self._state_lock = threading.Lock()
+        self._signal_seen = False
         self._locked = _lockscreen_marker_up(self._env)
         self.alive = False
         self.error = None
@@ -369,12 +370,19 @@ class LockWatch:
         with self._state_lock:
             return self._locked
 
-    def _set_locked(self, value):
+    def is_locked(self):
+        """Return cached session-lock state from memory without spawning subprocesses."""
+        with self._state_lock:
+            return bool(self._locked)
+
+    def _set_locked(self, value, from_signal=False):
         with self._state_lock:
             self._locked = bool(value)
+            if from_signal:
+                self._signal_seen = True
 
     def _emit_lock(self, reason):
-        self._set_locked(True)
+        self._set_locked(True, from_signal=True)
         if self.on_lock is None or not self.alive:
             return
         if self._on_lock_arg:
@@ -383,7 +391,7 @@ class LockWatch:
             self.on_lock()
 
     def _emit_unlock(self, reason):
-        self._set_locked(False)
+        self._set_locked(False, from_signal=True)
         if self.on_unlock is None or not self.alive:
             return
         if self._on_unlock_arg:
@@ -398,8 +406,12 @@ class LockWatch:
             check_env = dict(self._env)
             if self._system_addr:
                 check_env["NFUA_LOGIND_BUS"] = self._system_addr
+            if self.session_path and not check_env.get("XDG_SESSION_ID"):
+                check_env["NFUA_LOCKSCREEN_SESSION_PATH"] = self.session_path
             if not is_session_locked(env=check_env):
                 self._emit_unlock("wake")
+            else:
+                self._set_locked(True, from_signal=True)
 
     def _handle_session_lock(self, path):
         if self.session_path is None or path == self.session_path:
@@ -420,6 +432,10 @@ class LockWatch:
     def start(self):
         if self._thread is not None or self._closed:
             return self
+        if _lockscreen_marker_up(self._env):
+            with self._state_lock:
+                if not self._signal_seen:
+                    self._locked = True
         self.alive = True
         Gio, GLib = (None, None) if self._backend_pref == "gdbus" else _load_gio()
         if Gio is not None and GLib is not None:
@@ -557,6 +573,37 @@ class LockWatch:
                 conn, LOGIND, "org.freedesktop.DBus.Properties", "PropertiesChanged",
                 self.session_path, self._gio_props, arg0=LOGIND + ".Session",
             )
+            if self.session_path:
+                conn.call(
+                    LOGIND,
+                    self.session_path,
+                    "org.freedesktop.DBus.Properties",
+                    "Get",
+                    GLib.Variant("(ss)", (LOGIND + ".Session", "LockedHint")),
+                    GLib.VariantType("(v)"),
+                    self._gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                    self._gio_got_locked_hint,
+                )
+            else:
+                self._gio_flush_match(conn, "_system_done")
+        else:
+            self._system_done = True
+            self._mark_gio_ready()
+
+    def _gio_got_locked_hint(self, conn, res):
+        GLib = self._glib
+        hint = None
+        try:
+            hint = bool(conn.call_finish(res).unpack()[0])
+        except (GLib.Error, TypeError, ValueError, IndexError):
+            pass
+        if hint is not None and self.alive and not self._closed:
+            with self._state_lock:
+                if not self._signal_seen:
+                    self._locked = bool(hint) or _lockscreen_marker_up(self._env)
+        if self.alive and not self._closed:
             self._gio_flush_match(conn, "_system_done")
         else:
             self._system_done = True
@@ -741,6 +788,14 @@ class LockWatch:
 
             sys_ready.wait(2.5)
             sess_ready.wait(2.0)
+            if self.alive and not self._closed:
+                seed_env = dict(self._env)
+                if self._system_addr:
+                    seed_env["NFUA_LOGIND_BUS"] = self._system_addr
+                hint = _query_logind_locked(seed_env, fail_closed=False, session_path=self.session_path)
+                with self._state_lock:
+                    if not self._signal_seen:
+                        self._locked = bool(hint) or _lockscreen_marker_up(self._env)
         finally:
             self._ready_event.set()
 

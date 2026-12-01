@@ -46,36 +46,53 @@
 #define GC_SOCKET_FILENAME "gamecapture.sock"
 #define GC_MAX_CLIENTS 64
 
+static inline bool gc_validate_runtime_dir(const char *runtime_dir,
+                                           char *dir_out, size_t dir_out_size)
+{
+    if (!runtime_dir || runtime_dir[0] != '/' || !dir_out || dir_out_size == 0) {
+        return false;
+    }
+
+    size_t dir_len = strlen(runtime_dir);
+    while (dir_len > 1 && runtime_dir[dir_len - 1] == '/') {
+        --dir_len;
+    }
+    if (dir_len >= dir_out_size) {
+        return false;
+    }
+    memcpy(dir_out, runtime_dir, dir_len);
+    dir_out[dir_len] = '\0';
+
+    struct stat st;
+    if (lstat(dir_out, &st) != 0) {
+        dir_out[0] = '\0';
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        dir_out[0] = '\0';
+        return false;
+    }
+    if (st.st_uid != geteuid()) {
+        dir_out[0] = '\0';
+        return false;
+    }
+    if ((st.st_mode & 0777) != 0700) {
+        dir_out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
 static inline bool gc_validate_runtime_socket_path(const char *runtime_dir,
                                                    char *out, size_t out_size)
 {
-    if (!runtime_dir || runtime_dir[0] != '/' || !out || out_size == 0) {
+    if (!out || out_size == 0) {
         return false;
     }
 
     struct sockaddr_un dummy;
     char dir_buf[sizeof(dummy.sun_path)];
-    size_t dir_len = strlen(runtime_dir);
-    while (dir_len > 1 && runtime_dir[dir_len - 1] == '/') {
-        --dir_len;
-    }
-    if (dir_len >= sizeof(dir_buf)) {
-        return false;
-    }
-    memcpy(dir_buf, runtime_dir, dir_len);
-    dir_buf[dir_len] = '\0';
-
-    struct stat st;
-    if (lstat(dir_buf, &st) != 0) {
-        return false;
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        return false;
-    }
-    if (st.st_uid != geteuid()) {
-        return false;
-    }
-    if ((st.st_mode & 0777) != 0700) {
+    if (!gc_validate_runtime_dir(runtime_dir, dir_buf, sizeof(dir_buf))) {
         return false;
     }
 
@@ -117,7 +134,8 @@ struct gc_control_msg {
     uint8_t linear;
     uint8_t map_host;
     uint8_t device_uuid[16];
-    uint8_t padding[11];
+    uint64_t frame_interval_ns;
+    uint8_t padding[3];
 } __attribute__((packed));
 
 #define GC_CONTROL_MSG_SIZE 32

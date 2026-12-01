@@ -2,6 +2,7 @@
 #include <QImage>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 #include <xcb/xcb.h>
 
 XWins::XWins()
@@ -39,13 +40,24 @@ XWins::XWins()
     aChangeState = atom("WM_CHANGE_STATE");
     aMaxV = atom("_NET_WM_STATE_MAXIMIZED_VERT");
     aMaxH = atom("_NET_WM_STATE_MAXIMIZED_HORZ");
+    aFullscreen = atom("_NET_WM_STATE_FULLSCREEN");
     aTypeNormal = atom("_NET_WM_WINDOW_TYPE_NORMAL");
     aTypeDialog = atom("_NET_WM_WINDOW_TYPE_DIALOG");
+    aTypeDesktop = atom("_NET_WM_WINDOW_TYPE_DESKTOP");
+    aTypeDock = atom("_NET_WM_WINDOW_TYPE_DOCK");
 }
 XWins::~XWins()
 {
     if (conn)
         xcb_disconnect(conn);
+}
+
+void XWins::drainEvents()
+{
+    if (!conn)
+        return;
+    while (xcb_generic_event_t *ev = xcb_poll_for_event(conn))
+        free(ev);
 }
 
 quint32 XWins::atom(const char *name)
@@ -63,6 +75,7 @@ QVector<WinInfo> XWins::list()
         return out;
     if (xcb_connection_has_error(conn))
         return out;
+    drainEvents();
     xcb_get_property_reply_t *lr = xcb_get_property_reply(conn, xcb_get_property(conn, 0, root, aClientList, XCB_ATOM_WINDOW, 0, 4096), nullptr);
     if (!lr)
         return out;
@@ -194,7 +207,7 @@ void XWins::toggleMaximize(quint32 w, bool on) { clientMessage(w, aState, on ? 1
 
 quint32 XWins::activeWindow()
 {
-    if (!conn)
+    if (!conn || xcb_connection_has_error(conn))
         return 0;
     quint32 id = 0;
     if (auto *r = xcb_get_property_reply(conn, xcb_get_property(conn, 0, root, aActive, XCB_ATOM_WINDOW, 0, 1), nullptr)) {
@@ -203,4 +216,85 @@ quint32 XWins::activeWindow()
         free(r);
     }
     return id;
+}
+
+bool XWins::otherFullscreenActive(quint32 ownWindow, const QRect &screenGeo)
+{
+    if (!conn || xcb_connection_has_error(conn))
+        return false;
+    drainEvents();
+    const quint32 active = activeWindow();
+    if (!active || active == ownWindow)
+        return false;
+
+    auto rootRect = [&](quint32 win, QRect &out) -> bool {
+        auto *gr = xcb_get_geometry_reply(conn, xcb_get_geometry(conn, win), nullptr);
+        if (!gr)
+            return false;
+        const int w = gr->width, h = gr->height;
+        free(gr);
+        if (w <= 0 || h <= 0)
+            return false;
+        auto *tr = xcb_translate_coordinates_reply(conn, xcb_translate_coordinates(conn, win, root, 0, 0), nullptr);
+        if (!tr)
+            return false;
+        out = QRect(tr->dst_x, tr->dst_y, w, h);
+        free(tr);
+        return true;
+    };
+
+    const pid_t selfPid = ::getpid();
+    if (auto *pr = xcb_get_property_reply(conn, xcb_get_property(conn, 0, active, aPid, XCB_ATOM_CARDINAL, 0, 1), nullptr)) {
+        const bool ours = xcb_get_property_value_length(pr) >= 4 &&
+                          static_cast<pid_t>(*static_cast<const quint32 *>(xcb_get_property_value(pr))) == selfPid;
+        free(pr);
+        if (ours)
+            return false;
+    }
+    if (auto *tr = xcb_get_property_reply(conn, xcb_get_property(conn, 0, active, aType, XCB_ATOM_ATOM, 0, 8), nullptr)) {
+        const int k = xcb_get_property_value_length(tr) / 4;
+        const auto *a = static_cast<const quint32 *>(xcb_get_property_value(tr));
+        bool skip = false;
+        for (int i = 0; i < k; ++i)
+            if (a[i] == aTypeDesktop || a[i] == aTypeDock)
+                skip = true;
+        free(tr);
+        if (skip)
+            return false;
+    }
+    if (auto *ar = xcb_get_window_attributes_reply(conn, xcb_get_window_attributes(conn, active), nullptr)) {
+        const bool viewable = ar->map_state == XCB_MAP_STATE_VIEWABLE;
+        free(ar);
+        if (!viewable)
+            return false;
+    } else {
+        return false;
+    }
+
+    bool hasFs = false;
+    if (auto *sr = xcb_get_property_reply(conn, xcb_get_property(conn, 0, active, aState, XCB_ATOM_ATOM, 0, 16), nullptr)) {
+        const int k = xcb_get_property_value_length(sr) / 4;
+        const auto *a = static_cast<const quint32 *>(xcb_get_property_value(sr));
+        for (int i = 0; i < k; ++i)
+            if (a[i] == aFullscreen)
+                hasFs = true;
+        free(sr);
+    }
+
+    QRect aRect;
+    if (!rootRect(active, aRect))
+        return false;
+    bool coversMonitor = false;
+    if (screenGeo.isValid()) {
+        const QRect inter = aRect.intersected(screenGeo);
+        coversMonitor = inter.width() * 100 >= screenGeo.width() * 99 &&
+                        inter.height() * 100 >= screenGeo.height() * 99;
+    }
+    if (!hasFs && !coversMonitor)
+        return false;
+
+    QRect ownRect;
+    if (ownWindow && rootRect(ownWindow, ownRect))
+        return aRect.contains(ownRect);
+    return hasFs;
 }

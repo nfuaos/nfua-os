@@ -197,6 +197,33 @@ def changes_of(plan, installed):
     return out
 
 
+def available_versions(pkg_names, env=None, run=subprocess.run):
+    """{pkg_name: {version, ...}} present in apt's package indices (via `apt-cache madison`), or None if
+    apt-cache madison cannot be queried. Used by prepare() to skip futile `apt-get download` calls for old
+    package versions that are no longer published in any configured repository."""
+    names_ = sorted({n for n in pkg_names if n})
+    if not names_:
+        return {}
+    out = {}
+    for i in range(0, len(names_), 200):
+        chunk = names_[i:i + 200]
+        try:
+            r = run(["apt-cache", "madison", "--"] + chunk, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, env=env, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        for line in (r.stdout or "").splitlines():
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) < 3 or not parts[0] or not parts[1]:
+                continue
+            if parts[2].endswith("Sources"):
+                continue
+            out.setdefault(parts[0], set()).add(parts[1])
+    return out
+
+
 def prepare(plan, installed, op, packages, uid, source, root="", env=None, progress=None):
     """Make a new set for a job about to run: copy (hard link) or download the old versions' .debs.
     Returns the set dict (state "prepared")."""
@@ -207,17 +234,31 @@ def prepare(plan, installed, op, packages, uid, source, root="", env=None, progr
     changes = changes_of(plan, installed)
     missing = []
     olds = [c for c in changes if c["from"]]
+    cached = {}
+    uncached_names = []
+    for c in olds:
+        base = c.get("base", c["name"])
+        src = find_cached(base, c["from"], c["arch"], root)
+        cached[(c["name"], c["from"])] = src
+        if not src:
+            uncached_names.append(c["name"])
+            if base != c["name"]:
+                uncached_names.append(base)
+    avail = available_versions(uncached_names, env=env) if uncached_names else {}
     for k, c in enumerate(olds):
         if progress:
             progress(100.0 * k / max(1, len(olds)), "Keeping %s %s for Undo" % (c["name"], c["from"]))
         base = c.get("base", c["name"])
-        src = find_cached(base, c["from"], c["arch"], root)
+        src = cached.get((c["name"], c["from"]))
         dest = os.path.join(d, deb_name(base, c["from"], c["arch"] or "amd64"))
         if src:
             try:
                 os.link(src, dest)
             except OSError:
                 shutil.copy2(src, dest)
+        elif avail is not None and c["from"] not in avail.get(c["name"], ()) and \
+                not (c["arch"] in ("", "all", "amd64") and c["from"] in avail.get(base, ())):
+            dest = None
         else:
             got = download(c["name"], c["from"], d, env)
             if got:

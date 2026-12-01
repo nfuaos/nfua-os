@@ -7,6 +7,7 @@
 #include <QThread>
 #include <QWaitCondition>
 #include <atomic>
+#include <vector>
 
 // What the helper said last: one GpuStats per NVML device (NVML's order, `slot` = PCI slot).
 struct NvReading {
@@ -29,6 +30,7 @@ protected:
 private:
     bool spawn();
     void reap(bool kill);
+    void reapZombies();
     bool exchange(NvReading &out, int timeoutMs, bool procs);
     QMutex mutex;
     QWaitCondition cond, published;
@@ -37,6 +39,7 @@ private:
     bool wanted = false, wantProcs = false;
     std::atomic<bool> quit{false};
     std::atomic<int> child{0}, restartCount{0};
+    std::vector<pid_t> zombies;
     int toChild = -1, fromChild = -1;
     QString helperPath;
 };

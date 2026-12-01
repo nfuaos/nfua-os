@@ -41,6 +41,7 @@ case "$want" in *" neutral "*) run "translations (0.2.9)" nfua_noscreen python3 
 case "$want" in *" neutral "*) run "hardware (0.2.8)" nfua_noscreen python3 tests/test_hw.py;; esac
 case "$want" in *" neutral "*) run "Control Panel tree (0.2.3)" nfua_noscreen python3 tests/test_cpanel.py;; esac
 case "$want" in *" neutral "*) run "lock watch (0.2.51)" nfua_noscreen python3 tests/test_lockwatch.py;; esac
+case "$want" in *" neutral "*) run "gameactive (0.2.53)" nfua_noscreen python3 tests/test_gameactive.py;; esac
 case "$want" in *" qt "*) run "Qt offscreen suite" nfua_offscreen python3 tests/test_qt_offscreen.py;; esac
 case "$want" in *" qt "*) run "slot pictures under decode threads (0.2.18)" nfua_offscreen python3 tests/stress_slots.py 10 6;; esac
 case "$want" in *" hidden "*) run "display wait at a start (0.2.38, 0.2.40)" nfua_noscreen python3 tests/test_display_wait.py;; esac

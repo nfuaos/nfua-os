@@ -242,6 +242,9 @@ class Bus:
         with open(conf, "w") as f:
             f.write(BUS_CONF % sock)
         clean = {"PATH": "/usr/bin:/bin"}
+        for k in ("NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY"):
+            if k in os.environ:
+                clean[k] = os.environ[k]
         self.bus = subprocess.Popen(["dbus-daemon", "--config-file=" + conf, "--nofork", "--nopidfile",
                                      "--print-address=1"], stdout=subprocess.PIPE, text=True, env=clean,
                                     preexec_fn=pre)
@@ -269,6 +272,9 @@ class Bus:
         folder/helper-polkit.json. Never the system bus, never a real device."""
         env = os.environ if env is None else env
         clean = {"PATH": "/usr/bin:/bin"}
+        for k in ("NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY"):
+            if k in os.environ:
+                clean[k] = os.environ[k]
         root = os.path.dirname(TESTS)
         if root not in sys.path:
             sys.path.insert(0, root)

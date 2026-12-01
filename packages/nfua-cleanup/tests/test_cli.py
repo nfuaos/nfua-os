@@ -96,7 +96,7 @@ def s_storage_sense():
     rc, out, err = run("--storage-sense")
     d = json.loads(out)
     t.ok(rc == 0 and d.get("skipped") is True and d.get("enabled") is False, "M-23: --storage-sense skips when off", d)
-    # Plant an old (35d) and a fresh (2d) Trash item in fake HOME
+    # Plant an old (35d DeletionDate, fresh content) and a fresh (2d DeletionDate, 45d old content!) Trash item
     import time
     tfiles = os.path.join(H, ".local", "share", "Trash", "files")
     tinfo = os.path.join(H, ".local", "share", "Trash", "info")
@@ -108,31 +108,73 @@ def s_storage_sense():
         f.write(b"old-data" * 100)
     with open(new_p, "wb") as f:
         f.write(b"new-data" * 100)
-    with open(os.path.join(tinfo, "ancient.txt.trashinfo"), "w") as f:
-        f.write("[Trash Info]\nPath=/home/jdoe/ancient.txt\n")
     old_t = time.time() - 35 * 86400
     new_t = time.time() - 2 * 86400
-    os.utime(old_p, (old_t, old_t))
-    os.utime(new_p, (new_t, new_t))
-    # Enable Storage Sense
+    ancient_content_t = time.time() - 45 * 86400
+    with open(os.path.join(tinfo, "ancient.txt.trashinfo"), "w") as f:
+        f.write("[Trash Info]\nPath=/home/jdoe/ancient.txt\nDeletionDate=%s\n"
+                % time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(old_t)))
+    with open(os.path.join(tinfo, "recent.txt.trashinfo"), "w") as f:
+        f.write("[Trash Info]\nPath=/home/jdoe/recent.txt\nDeletionDate=%s\n"
+                % time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(new_t)))
+    os.utime(new_p, (ancient_content_t, ancient_content_t))
+    svc_p = os.path.join(H, ".config", "systemd", "user", "nfua-cleanup-sense.service")
+    tmr_p = os.path.join(H, ".config", "systemd", "user", "nfua-cleanup-sense.timer")
+    # Agent session gate refuses timer creation via --storage-sense --on
+    rc, out, err = run("--storage-sense", "--on", extra={"ANTIGRAVITY_AGENT": "1"})
+    t.ok(rc == 1 and "automation session" in err and not os.path.exists(tmr_p),
+         "P2-02: --storage-sense --on refused in agent session without writing timer", (rc, err))
+    # Enable Storage Sense -> creates & enables systemd user timer
+    before_set = len(fx.calls())
     rc, out, err = run("--set", "storage_sense=true")
+    set_calls = fx.calls()[before_set:]
     t.eq((rc, out.strip()), (0, "true"), "M-23: --set storage_sense=true")
-    # Agent session runs dry-run/plan without deleting or notifying
+    t.ok(os.path.isfile(svc_p) and os.path.isfile(tmr_p)
+         and any(c["cmd"] == "systemctl" and c["args"] == ["--user", "enable", "--now", "nfua-cleanup-sense.timer"]
+                 for c in set_calls),
+         "P2-02: --set storage_sense=true writes & enables nfua-cleanup-sense.timer", set_calls)
+    with open(svc_p) as f:
+        svc_txt = f.read()
+    with open(tmr_p) as f:
+        tmr_txt = f.read()
+    t.ok("--storage-sense" in svc_txt and "OnCalendar=daily" in tmr_txt and "Persistent=true" in tmr_txt,
+         "P2-02: unit files run --storage-sense daily with Persistent=true")
+    rc, out, err = run("--status")
+    st = json.loads(out)
+    t.ok(rc == 0 and st["timer"]["installed"] and st["timer"]["enabled"] and st["timer"]["active"],
+         "P2-02: --status reports installed/enabled/active timer", st)
+    # Agent session runs dry-run/plan without deleting or notifying (2 old fixture items + ancient.txt = 3)
     rc, out, err = run("--storage-sense", extra={"ANTIGRAVITY_AGENT": "1", "NFUA_CLEANUP_TEST_ROOT_FREE_PCT": "5"})
     d = json.loads(out)
-    t.ok(rc == 0 and d.get("dry_run") is True and d.get("read_only") is True and d.get("planned_items") == 1
+    t.ok(rc == 0 and d.get("dry_run") is True and d.get("read_only") is True and d.get("planned_items") == 3
          and d.get("would_notify") is True and os.path.exists(old_p),
          "M-23: agent mode runs --storage-sense as dry-run/plan without deleting", d)
-    # Normal user mode removes only >30d item and sends Action Center low-space notice when <10% free
+    # Normal user mode removes only >30d items and sends Action Center low-space notice when <10% free
     before_calls = len(fx.calls())
     rc, out, err = run("--storage-sense", extra={"NFUA_CLEANUP_TEST_ROOT_FREE_PCT": "7.5"})
     d = json.loads(out)
     calls = fx.calls()[before_calls:]
-    t.ok(rc == 0 and d.get("ran") is True and d.get("items_removed") == 1 and d.get("freed") > 0
+    t.ok(rc == 0 and d.get("ran") is True and d.get("items_removed") == 3 and d.get("freed") > 0
          and not os.path.exists(old_p) and not os.path.exists(os.path.join(tinfo, "ancient.txt.trashinfo"))
          and os.path.exists(new_p) and d.get("notified") is True
          and any(c["cmd"] == "notify-send" for c in calls),
-         "M-23: user mode deletes >30d Trash item, keeps 2d item, and notifies on <10% free", (d, calls))
+         "M-23/P0-02: user mode deletes >30d Trash items, keeps 2d item (even with 45d content mtime), notifies on <10% free",
+         (d, calls))
+    # Disable Storage Sense via --storage-sense --off -> disables & removes timer
+    before_off = len(fx.calls())
+    rc, out, err = run("--storage-sense", "--off")
+    off_calls = fx.calls()[before_off:]
+    t.ok(rc == 0 and not os.path.exists(tmr_p) and not os.path.exists(svc_p)
+         and any(c["cmd"] == "systemctl" and c["args"] == ["--user", "disable", "--now", "nfua-cleanup-sense.timer"]
+                 for c in off_calls),
+         "P2-02: --storage-sense --off disables & removes timer units", off_calls)
+    # Failed systemctl rolls back settings.json instead of persisting storage_sense=true
+    fixture.put(os.path.join(fx.root, "standin/systemctl.json"), data=b'{"fail":"mock systemctl failure"}')
+    rc, out, err = run("--storage-sense", "--on")
+    t.ok(rc == 1 and "mock systemctl failure" in err, "P2-02: --storage-sense --on fails when systemctl fails", err)
+    rc, out, err = run("--get", "storage_sense")
+    t.eq((rc, out.strip()), (0, "false"), "P2-02: settings.json rolled back on systemctl failure")
+    os.unlink(os.path.join(fx.root, "standin/systemctl.json"))
 
 
 def s_clean():

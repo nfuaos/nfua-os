@@ -35,5 +35,3 @@ xfdesktop4
 xfce4-power-manager
 network-manager-gnome
 xfce4-clipman-plugin
-# M-200: thermald is excluded from target hardware defaults
-thermald

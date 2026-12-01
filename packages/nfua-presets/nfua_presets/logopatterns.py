@@ -28,6 +28,7 @@ import json
 import os
 import re
 import tempfile
+import weakref
 
 from nfua_common import config, paths
 from nfua_presets import fence
@@ -301,7 +302,19 @@ class Renderer:
         self.ctx = ctx
         self.cmd = None
         self.why = ""
-        self.tmp = tempfile.mkdtemp(prefix="nfua-presets-logo-")
+        rt = ctx.env.get("XDG_RUNTIME_DIR") or ""
+        base = os.path.join(rt, "nfua", "presets") if rt and os.path.isdir(rt) else None
+        if base:
+            try:
+                os.makedirs(base, mode=0o700, exist_ok=True)
+            except OSError:
+                base = None
+        try:
+            self._tmp_obj = tempfile.TemporaryDirectory(prefix="nfua-presets-logo-", dir=base)
+        except OSError:
+            self._tmp_obj = tempfile.TemporaryDirectory(prefix="nfua-presets-logo-")
+        self.tmp = self._tmp_obj.name
+        self._finalizer = weakref.finalize(self, self._tmp_obj.cleanup)
         cmd = _taskbar(ctx)
         if not cmd:
             self.why = "the taskbar is not installed"
@@ -326,6 +339,10 @@ class Renderer:
                 return
         self.why = "this taskbar has no --logo-render yet"
 
+    def cleanup(self):
+        """Remove the temporary preview directory created for logo rendering."""
+        self._finalizer()
+
     def png(self, pattern, style, bar, scale, look, phase=None, tag=None):
         """Path of a PNG of the whole Start button with PATTERN (its glow as the bar draws it), or
         None. PATTERN: a pattern object or {"builtin": "<name>"}."""
@@ -344,6 +361,11 @@ class Renderer:
             rc, _o, _err = self.ctx.run(argv, timeout=10)
         except fence.Refused:
             return None
+        finally:
+            try:
+                os.remove(src)
+            except OSError:
+                pass
         return out if rc == 0 and os.path.isfile(out) else None
 
 

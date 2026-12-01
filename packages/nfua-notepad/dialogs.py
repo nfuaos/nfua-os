@@ -372,11 +372,27 @@ def _txt_rule(path, save, filter_name):
     return path
 
 
+def _confirm_appended_overwrite(parent, raw_path, final_path):
+    """If post-dialog '.txt' appending targeted an already existing file, confirm overwrite."""
+    if not final_path or final_path == raw_path or not os.path.lexists(final_path):
+        return True
+    name = os.path.basename(final_path)
+    r = Prompt(parent, "Confirm Save As", f"{name} already exists.",
+               "Do you want to replace it?",
+               buttons=("&Yes", "&No"), default=1, cancel=1).ask()
+    return r == 0
+
+
 def _own_dialog(parent, save, directory, enc_key, name):
     dlg = FileDialog(parent, save, directory, enc_key, name)
     if not dlg.exec():
         return None, None
     path = dlg.path()
+    if save and path:
+        files = dlg.selectedFiles()
+        raw = files[0] if files else path
+        if not _confirm_appended_overwrite(parent, raw, path):
+            return None, None
     return (path, dlg.encoding()) if path else (None, None)
 
 
@@ -412,7 +428,10 @@ def ask_file(parent, save, directory, enc_key=None, name=""):
             key = r.choices.get(ENC_CHOICE, default)
             if key == AUTO or key not in T.BY_KEY:
                 key = None if not save else (default if default in T.BY_KEY else "utf-8")
-            return _txt_rule(r.paths[0], save, r.filter), key
+            final = _txt_rule(r.paths[0], save, r.filter)
+            if save and not _confirm_appended_overwrite(parent, r.paths[0], final):
+                return None, None
+            return final, key
     return _own_dialog(parent, save, directory, enc_key, name)
 
 

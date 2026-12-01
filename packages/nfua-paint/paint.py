@@ -1222,7 +1222,8 @@ class MainWindow(QMainWindow):
             r = filedialog.ask("save", self, title, folder=start, name=name, filters=filters, current_filter=initial)
             if r.cancelled or not r.paths:
                 return None, None
-            path = r.paths[0]
+            orig_path = r.paths[0]
+            path = orig_path
             fmt = D.format_for_path(path)
             if fmt is None:
                 # the chosen filter's format; a filter that is none of ours (a dialog may add "All
@@ -1230,6 +1231,14 @@ class MainWindow(QMainWindow):
                 by_name = {v[2]: k for k, v in D.SAVE_FORMATS.items()}
                 fmt = by_name.get((r.filter or "").split(" ")[0]) or by_name[initial]
                 path += D.SAVE_FORMATS[fmt][0][0]
+            if path != orig_path and os.path.lexists(path):
+                ans = ui.ask(
+                    self, APP_NAME,
+                    f"{os.path.basename(path)} already exists.\n\nDo you want to replace it?",
+                    ("&Replace", "Cancel"), default=1, escape=1,
+                )
+                if ans != 0:
+                    return None, None
             self.s["last_dir"] = os.path.dirname(path)
             return path, fmt
         exts = " ".join("*" + e for e in D.OPEN_EXT)
@@ -1284,11 +1293,11 @@ class MainWindow(QMainWindow):
         if ask and not self.maybe_save():
             return False
         try:
-            img, fmt = D.load_image(path)
+            doc = D.load_document(path)
         except D.LoadError as e:
             ui.ask(self, APP_NAME, str(e))
             return False
-        self.set_document(D.Document(img, os.path.abspath(path), fmt))
+        self.set_document(doc)
         self._add_recent(path)
         return True
 
@@ -1317,8 +1326,23 @@ class MainWindow(QMainWindow):
             fmt = D.format_for_path(doc.path)
         if not doc.path or fmt is None:
             return self.save_as()
+        if doc.multi_image:
+            kind = "multiple pages" if fmt == "tiff" else "multiple frames"
+            ans = ui.ask(
+                self, APP_NAME,
+                f"{os.path.basename(doc.path)} contains {kind}.\n\n"
+                "Saving in place will overwrite the file and keep only the first image.",
+                ("Save &As...", "&Overwrite", "Cancel"), default=0, escape=2,
+            )
+            if ans == 0:
+                return self.save_as()
+            if ans != 1:
+                return False
         q = doc.quality if doc.quality is not None else self.s.get(f"{fmt}_quality") if fmt in D.LOSSY else None
-        return self._write(doc.path, fmt, q)
+        ok = self._write(doc.path, fmt, q)
+        if ok:
+            doc.multi_image = False
+        return ok
 
     def save_as(self):
         self.commit_tools()
@@ -1331,16 +1355,19 @@ class MainWindow(QMainWindow):
         q = None
         if fmt in D.LOSSY:
             from dialogs import QualityDialog
-            dlg = QualityDialog(self, D.SAVE_FORMATS[fmt][2], self.s.get(f"{fmt}_quality", 92), lossless=fmt == "webp")
+            q0 = doc.quality if (doc.quality is not None and doc.fmt == fmt) else self.s.get(f"{fmt}_quality", 92)
+            dlg = QualityDialog(self, D.SAVE_FORMATS[fmt][2], q0, lossless=fmt == "webp")
             if dlg.exec() != dlg.DialogCode.Accepted:
                 return False
             q = dlg.value()
-            self.s[f"{fmt}_quality"] = q
+            if not (fmt == "webp" and q == 100):
+                self.s[f"{fmt}_quality"] = q
         if not self._write(path, fmt, q):
             return False
         doc.path = os.path.abspath(path)
         doc.fmt = fmt
         doc.quality = q
+        doc.multi_image = False
         self._add_recent(path)
         self.update_title()
         return True
@@ -1707,8 +1734,7 @@ def main(argv=None):
         if path.startswith("file://"):
             path = QUrl(path).toLocalFile()
         try:
-            img, fmt = D.load_image(path)
-            doc = D.Document(img, os.path.abspath(path), fmt)
+            doc = D.load_document(path)
         except D.LoadError as e:
             error = str(e)
     if doc is None and want_clip:

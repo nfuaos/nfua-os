@@ -35,6 +35,10 @@ MANAGER_XML = """<node><interface name="org.freedesktop.systemd1.Manager">
  <method name="GetUnit"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
  <method name="LoadUnit"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
  <method name="StartUnit"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+ <method name="StopUnit"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+ <method name="EnableUnitFiles"><arg type="as" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="in"/><arg type="b" direction="out"/><arg type="a(sss)" direction="out"/></method>
+ <method name="DisableUnitFiles"><arg type="as" direction="in"/><arg type="b" direction="in"/><arg type="a(sss)" direction="out"/></method>
+ <method name="Reload"/>
 </interface></node>"""
 UNIT_XML = """<node>
 <interface name="org.freedesktop.systemd1.Unit">
@@ -172,11 +176,65 @@ def serve_systemd(conn, world, which):
                 if unit not in u[which]:
                     inv.return_dbus_error("org.freedesktop.systemd1.NoSuchUnit", "Unit %s not found." % unit)
                     return
-                u[which][unit].update({"ActiveState": "activating", "SubState": "start",
-                                       "ExecMainStartTimestamp": int(time.time() * USEC)})
-                world.save(u)
-            threading.Thread(target=finish_run, args=(unit,), daemon=True).start()
+                if unit.endswith(".timer") or unit.startswith(("nightly-", "cloud-")):
+                    u[which][unit].update({"ActiveState": "activating", "SubState": "start",
+                                           "ExecMainStartTimestamp": int(time.time() * USEC)})
+                    world.save(u)
+                    threading.Thread(target=finish_run, args=(unit,), daemon=True).start()
+                else:
+                    u[which][unit].update({"ActiveState": "active", "SubState": "running",
+                                           "ExecMainStartTimestamp": int(time.time() * USEC)})
+                    world.save(u)
             inv.return_value(GLib.Variant("(o)", ("/org/freedesktop/systemd1/job/%d" % int(time.time() * 1000 % 100000),)))
+            return
+        if method == "StopUnit":
+            unit, mode = a
+            flags = inv.get_message().get_flags()
+            interactive = bool(flags & Gio.DBusMessageFlags.ALLOW_INTERACTIVE_AUTHORIZATION)
+            verdict = world.verdict("manage-units") if which == "system" else "yes"
+            world.record(service="systemd-" + which, method="StopUnit", unit=unit, mode=mode,
+                         interactive=interactive, verdict=verdict)
+            if verdict != "yes":
+                inv.return_dbus_error("org.freedesktop.DBus.Error.InteractiveAuthorizationRequired" if verdict == "no"
+                                      else "org.freedesktop.DBus.Error.AccessDenied", "Access denied")
+                return
+            with world.units_lock:
+                u = world.units()
+                if unit not in u[which]:
+                    inv.return_dbus_error("org.freedesktop.systemd1.NoSuchUnit", "Unit %s not found." % unit)
+                    return
+                u[which][unit].update({"ActiveState": "inactive", "SubState": "dead",
+                                       "ExecMainExitTimestamp": int(time.time() * USEC)})
+                world.save(u)
+            inv.return_value(GLib.Variant("(o)", ("/org/freedesktop/systemd1/job/%d" % int(time.time() * 1000 % 100000),)))
+            return
+        if method == "EnableUnitFiles":
+            files, runtime, force = a
+            world.record(service="systemd-" + which, method="EnableUnitFiles", files=list(files),
+                         runtime=bool(runtime), force=bool(force))
+            with world.units_lock:
+                u = world.units()
+                for unit in files:
+                    if unit in u[which]:
+                        u[which][unit]["UnitFileState"] = "enabled"
+                world.save(u)
+            inv.return_value(GLib.Variant("(ba(sss))", (True, [])))
+            return
+        if method == "DisableUnitFiles":
+            files, runtime = a
+            world.record(service="systemd-" + which, method="DisableUnitFiles", files=list(files),
+                         runtime=bool(runtime))
+            with world.units_lock:
+                u = world.units()
+                for unit in files:
+                    if unit in u[which]:
+                        u[which][unit]["UnitFileState"] = "disabled"
+                world.save(u)
+            inv.return_value(GLib.Variant("(a(sss))", ([],)))
+            return
+        if method == "Reload":
+            world.record(service="systemd-" + which, method="Reload")
+            inv.return_value(None)
             return
         inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
     conn.register_object("/org/freedesktop/systemd1", Gio.DBusNodeInfo.new_for_xml(MANAGER_XML).interfaces[0],

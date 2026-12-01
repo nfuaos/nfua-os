@@ -1,14 +1,26 @@
-# nfua-scroll postinst (K2 sh fragment): divert the distribution Xorg libinput driver and point
-# /usr/lib/xorg/modules/input/libinput_drv.so to our patched build under /usr/lib/nfua/nfua-scroll/.
+# nfua-scroll postinst (K2 sh fragment): verify our patched driver against the diverted
+# distribution libinput_drv.so and installed Xorg/libinput versions; symlink our patched
+# build if verified, otherwise fall back safely to libinput_drv.so.nfua-orig.
 case "$1" in
-configure)
-    mkdir -p "$DPKG_ROOT/usr/lib/xorg/modules/input"
-    if [ "$(dpkg-divert --listpackage /usr/lib/xorg/modules/input/libinput_drv.so)" != "nfua-scroll" ]; then
-        dpkg-divert --package nfua-scroll --add --rename \
-            --divert /usr/lib/xorg/modules/input/libinput_drv.so.nfua-orig \
-            /usr/lib/xorg/modules/input/libinput_drv.so
+configure|triggered)
+    nfua_scroll_mod="${DPKG_ROOT:-}/usr/lib/xorg/modules/input/libinput_drv.so"
+    nfua_scroll_orig="${DPKG_ROOT:-}/usr/lib/xorg/modules/input/libinput_drv.so.nfua-orig"
+    nfua_scroll_drv="/usr/lib/nfua/nfua-scroll/libinput_drv.so"
+    nfua_scroll_info="/usr/lib/nfua/nfua-scroll/build-info.json"
+    nfua_scroll_tool="${DPKG_ROOT:-}/usr/lib/nfua/nfua-scroll/system/nfua-scroll-driver"
+    mkdir -p "${DPKG_ROOT:-}/usr/lib/xorg/modules/input"
+    nfua_scroll_err=""
+    if [ -x "$nfua_scroll_tool" ] && nfua_scroll_err=$(/usr/bin/python3 -I "$nfua_scroll_tool" verify \
+            ${DPKG_ROOT:+--root "$DPKG_ROOT"} --packaged \
+            "$nfua_scroll_drv" "$nfua_scroll_info" 2>&1); then
+        ln -sf "$nfua_scroll_drv" "$nfua_scroll_mod"
+    elif [ -e "$nfua_scroll_orig" ] || [ -L "$nfua_scroll_orig" ]; then
+        echo "nfua-scroll: driver verification failed; falling back to libinput_drv.so.nfua-orig" >&2
+        [ -n "$nfua_scroll_err" ] && printf '%s\n' "$nfua_scroll_err" >&2
+        ln -sf libinput_drv.so.nfua-orig "$nfua_scroll_mod"
+    else
+        echo "nfua-scroll: driver verification failed and no libinput_drv.so.nfua-orig found; leaving $nfua_scroll_mod untouched" >&2
+        [ -n "$nfua_scroll_err" ] && printf '%s\n' "$nfua_scroll_err" >&2
     fi
-    ln -sf /usr/lib/nfua/nfua-scroll/libinput_drv.so \
-        "$DPKG_ROOT/usr/lib/xorg/modules/input/libinput_drv.so"
     ;;
 esac

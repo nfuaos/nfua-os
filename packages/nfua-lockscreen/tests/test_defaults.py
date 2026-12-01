@@ -187,6 +187,28 @@ try:
             os.environ.pop("NFUA_SYSROOT", None)
         else:
             os.environ["NFUA_SYSROOT"] = old_sr
+
+    # Hardware P2-5: dynamic XKB layout names & labels from evdev.xml (cached + fallback)
+    evdev_xml = os.path.join(W, "evdev.xml")
+    with open(evdev_xml, "w") as f:
+        f.write("""<xkbConfigRegistry>
+  <layoutList>
+    <layout><configItem><name>us</name><shortDescription>en</shortDescription><description>English (US)</description></configItem></layout>
+    <layout><configItem><name>es</name><shortDescription>es</shortDescription><description>Spanish</description></configItem></layout>
+    <layout><configItem><name>jp</name><shortDescription>ja</shortDescription><description>Japanese</description></configItem></layout>
+  </layoutList>
+</xkbConfigRegistry>""")
+    S._CATALOG_CACHE.clear()
+    t.eq(S.layout_name("es", evdev_xml), "Spanish", "P2-5: evdev.xml layout name parsed dynamically")
+    t.eq(S.layout_name("jp", evdev_xml), "Japanese", "P2-5: another non-hardcoded layout parsed")
+    t.eq(S.layout_label("es", evdev_xml), "ES", "P2-5: evdev.xml shortDescription used for badge")
+    t.eq(S.layout_label("us", evdev_xml), "ENG", "P2-5: legacy override badge ENG preserved for us")
+    os.remove(evdev_xml)
+    t.eq(S.layout_name("es", evdev_xml), "Spanish", "P2-5: layout catalog is cached across calls")
+    S._CATALOG_CACHE.clear()
+    missing_xml = os.path.join(W, "missing-evdev.xml")
+    t.eq(S.layout_name("ua", missing_xml), "Ukrainian", "P2-5: fallback names used when evdev.xml is absent")
+    t.eq(S.layout_label("ua", missing_xml), "УКР", "P2-5: fallback label УКР preserved when evdev.xml absent")
 finally:
     shutil.rmtree(W, ignore_errors=True)
 sys.exit(t.finish())

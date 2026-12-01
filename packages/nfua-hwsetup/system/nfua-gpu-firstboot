@@ -97,11 +97,38 @@ reconcile_xconf() {
     fi
 }
 
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
+run_boot_quirks() {
+    hw_py=""
+    if [ -n "${NFUA_HWSETUP_DIR:-}" ] && [ -f "$NFUA_HWSETUP_DIR/install.py" ]; then
+        hw_py="$NFUA_HWSETUP_DIR/install.py"
+    else
+        for cand in \
+            "$R/usr/lib/nfua/nfua-hwsetup/install.py" \
+            "$SELF_DIR/../install.py" \
+            "$SELF_DIR/../../lib/nfua/nfua-hwsetup/install.py"; do
+            [ -f "$cand" ] && { hw_py=$cand; break; }
+        done
+    fi
+    [ -n "$hw_py" ] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    brc=0
+    if [ -n "$R" ]; then
+        bout=$(python3 -I -B "$hw_py" --boot --root "$R" 2>&1) || brc=$?
+    else
+        bout=$(python3 -I -B "$hw_py" --boot 2>&1) || brc=$?
+    fi
+    if [ "$brc" -ne 0 ]; then
+        say "hwsetup --boot exited $brc${bout:+: $bout}"
+    fi
+}
+
 old=$(cat "$FP" 2>/dev/null)
 if [ -n "$old" ] && [ "$old" = "$now" ]; then
     if [ "$gpu_count" -ge 2 ] && [ -n "$nv_dgpu" ] && [ -f "$XCONF" ] && [ ! -L "$XCONF" ]; then
         reconcile_xconf
     fi
+    run_boot_quirks
     say "graphics cards unchanged ($now): nothing to do"
     exit 0
 fi
@@ -200,11 +227,15 @@ case "$state" in
             say "$why; gpu-manager is not installed: nothing to run"
         fi ;;
 esac
-if [ -z "$keep" ]; then exit 0; fi
+if [ -z "$keep" ]; then
+    run_boot_quirks
+    exit 0
+fi
 mkdir -p "$STATE" 2>/dev/null
 if printf '%s' "$now" 2>/dev/null > "$FP.tmp" && mv -f "$FP.tmp" "$FP" 2>/dev/null; then
     :
 else
     say "could not keep the fingerprint in $FP"
 fi
+run_boot_quirks
 exit 0

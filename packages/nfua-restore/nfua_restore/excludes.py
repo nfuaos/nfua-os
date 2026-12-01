@@ -23,6 +23,9 @@ LEFT_OUT = (
     ("/var/lib/nfua-install/rollback/*", "App Installer's own update undo store"),
     ("/var/lib/docker/*", "container data"), ("/var/lib/containers/*", "container data"),
     ("/var/lib/snapd/cache/*", "snap cache"), ("/var/lib/flatpak/repo/tmp/*", "Flatpak cache"),
+    ("/var/metrics/*", "system metrics (user-writable)"),
+    ("/var/lib/samba/usershares/*", "Samba user shares"),
+    ("/var/mail/*", "user mail spools"), ("/var/spool/mail/*", "user mail spools"),
     ("/boot/efi/*", "EFI system partition (shared with other systems)"),
 )
 
@@ -76,6 +79,29 @@ def restore_rules(extra=(), swaps=()):
 
 def args(rules):
     return ["--exclude=" + r for r in rules]
+
+
+def boot_archive_excludes():
+    """Patterns excluded when archiving a separate /boot partition."""
+    return ["/efi", "/efi/*", "/lost+found"]
+
+
+def boot_restore_excludes():
+    """Patterns excluded when restoring an archived separate /boot partition."""
+    rules = boot_archive_excludes()
+    for pat, _w in KEPT_ON_RESTORE:
+        if pat.startswith("/boot/"):
+            rules.append(pat[len("/boot"):])
+    return rules
+
+
+def static_skip_dirs():
+    """Directory prefixes already excluded by LEFT_OUT (used to prune root scans)."""
+    out = set()
+    for pat, _w in LEFT_OUT:
+        if pat.endswith("/*") and not any(c in pat[:-2] for c in "*?["):
+            out.add(pat[:-2])
+    return out
 
 
 def describe():

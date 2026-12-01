@@ -1072,6 +1072,136 @@ def recent_history():
 
 
 @test
+def rotation_safety():
+    """P0-11 & P1-07: 32-bit RGBA BMP rotate, ICCP lossless WebP, symlinks, >4 GiB TIFF, static GIF, trash symlink undo."""
+    import struct
+    from PIL import Image
+    from PyQt6.QtGui import QImage, QImageReader, QColor
+
+    d = os.path.join(SANDBOX, "rot_safety")
+    os.makedirs(d, exist_ok=True)
+
+    # 1. 32-bit RGBA BMP rotate preserves alpha
+    bmp_p = os.path.join(d, "alpha32.bmp")
+    img32 = QImage(4, 2, QImage.Format.Format_ARGB32)
+    img32.fill(QColor(10, 20, 30, 128))
+    img32.setPixelColor(0, 0, QColor(255, 0, 0, 0))
+    img32.setPixelColor(3, 1, QColor(0, 255, 0, 200))
+    V._write_rgba_bmp(bmp_p, img32)
+    w = window(bmp_p)
+    w.rotate(1)
+    wait(lambda: not w.rotating, what="bmp32 rotation")
+    wait(lambda: shown(w))
+    back = QImageReader(bmp_p).read()
+    check(back.hasAlphaChannel() and (back.width(), back.height()) == (2, 4),
+          f"32-bit RGBA BMP alpha lost: hasAlpha={back.hasAlphaChannel()} size={back.width()}x{back.height()}")
+    # (0,0) rotated 90 CW moves to (1,0); (3,1) moves to (0,3)
+    c_tl = back.pixelColor(1, 0).getRgb()
+    c_br = back.pixelColor(0, 3).getRgb()
+    check(c_tl == (255, 0, 0, 0), f"32-bit BMP alpha(0) mismatch: {c_tl}")
+    check(c_br == (0, 255, 0, 200), f"32-bit BMP semi-alpha mismatch: {c_br}")
+
+    # 2. Lossless WebP with large ICCP chunk is classified lossless (rotates without lossy prompt)
+    lwp = os.path.join(d, "iccp_lossless.webp")
+    im = Image.new("RGB", (24, 16), (20, 80, 160))
+    im.putpixel((2, 3), (250, 10, 40))
+    im.save(lwp, "WEBP", lossless=True, icc_profile=b"\x00" * 520)
+    w.open_path(lwp)
+    wait(lambda: shown(w, "iccp_lossless.webp"))
+    check(V.rotation_kind(w.canvas.pic) == "lossless", f"ICCP lossless webp classified as {V.rotation_kind(w.canvas.pic)}")
+    ANSWER["lossy"] = "Cancel"
+    try:
+        w.rotate(1)
+        wait(lambda: not w.rotating, what="iccp webp rotation")
+        wait(lambda: shown(w))
+    finally:
+        ANSWER["lossy"] = "Rotate and save"
+    check(V._webp_lossless(lwp) and w.canvas.pic.width == 16, "ICCP lossless webp rotated losslessly")
+
+    # 3. Symlink targets updated in place without replacing symlinks (JPEG, PNG, TIFF)
+    base_rgb = Image.new("RGB", (300, 200), (40, 120, 200))
+    for name, fmt_pil in (("jpeg_basic.jpg", "JPEG"), ("png_rgb.png", "PNG"), ("tiff_rgb.tif", "TIFF")):
+        real_f = os.path.join(d, "real_" + name)
+        link_f = os.path.join(d, "link_" + name)
+        base_rgb.save(real_f, fmt_pil)
+        os.symlink(real_f, link_f)
+        w.open_path(link_f)
+        wait(lambda: shown(w, "link_" + name))
+        w.rotate(1)
+        wait(lambda: not w.rotating, what=f"symlink rotation {name}")
+        wait(lambda: shown(w))
+        check(os.path.islink(link_f), f"{name}: symlink was replaced instead of written through")
+        fresh = D.decode(real_f, (4000, 4000), full=True)
+        check(fresh.ok and (fresh.width, fresh.height) == (200, 300), f"{name}: symlink target not rotated")
+
+    # 4. >4 GiB TIFF (near 4 GiB without Orientation tag, and >= 4 GiB) refused before any write
+    big_tif = os.path.join(d, "near4g.tif")
+    # Header II*\0 + ifd0=8; IFD with 2 entries: ImageWidth(256)=10, ImageLength(257)=10
+    ifd = (struct.pack("<H", 2)
+           + struct.pack("<HHII", 256, 3, 1, 10)
+           + struct.pack("<HHII", 257, 3, 1, 10)
+           + struct.pack("<I", 0))
+    hdr = b"II*\x00" + struct.pack("<I", 8) + ifd
+    near_4g = 0x100000000 - 10
+    with open(big_tif, "wb") as f:
+        f.write(hdr)
+        f.truncate(near_4g)
+    try:
+        raised = False
+        try:
+            meta.rotate_tiff(big_tif, 1)
+        except meta.RotateError:
+            raised = True
+        check(raised and os.path.getsize(big_tif) == near_4g,
+              f"near-4GiB TIFF should raise RotateError without modifying file (size={os.path.getsize(big_tif)})")
+        over_4g = 0x100000008
+        with open(big_tif, "r+b") as f:
+            f.truncate(over_4g)
+        raised2 = False
+        try:
+            meta.rotate_tiff(big_tif, 1)
+        except meta.RotateError:
+            raised2 = True
+        check(raised2 and os.path.getsize(big_tif) == over_4g, "over-4GiB TIFF should raise RotateError")
+    finally:
+        if os.path.exists(big_tif):
+            os.remove(big_tif)
+
+    # 5. Static GIF rotate is view-only (never calls QImageWriter("gif")), animated GIF too
+    sgif = os.path.join(d, "static.gif")
+    Image.new("RGB", (30, 20), (10, 200, 30)).save(sgif, "GIF")
+    w.open_path(sgif)
+    wait(lambda: shown(w, "static.gif"))
+    check(V.rotation_kind(w.canvas.pic) == "view", f"static gif rotation_kind={V.rotation_kind(w.canvas.pic)}")
+    mt = os.stat(sgif).st_mtime_ns
+    w.rotate(1)
+    wait(lambda: not w.rotating)
+    check(w.canvas.pic.width == 20 and os.stat(sgif).st_mtime_ns == mt, "static gif turned on screen only")
+    gif_blocked = False
+    try:
+        V.rewrite_turned(sgif, "gif", 1, True)
+    except OSError:
+        gif_blocked = True
+    check(gif_blocked, "rewrite_turned refuses gif")
+
+    # 6. Symlinked-folder Undo Delete
+    real_dir = os.path.join(d, "real_photos")
+    link_dir = os.path.join(d, "link_photos")
+    os.makedirs(real_dir, exist_ok=True)
+    os.symlink(real_dir, link_dir)
+    base_rgb.save(os.path.join(real_dir, "pic.png"), "PNG")
+    sym_pic = os.path.join(link_dir, "pic.png")
+    w.open_path(sym_pic)
+    wait(lambda: shown(w, "pic.png"))
+    w.delete_current()
+    wait(lambda: not os.path.lexists(sym_pic), what="symlink-folder delete")
+    w.undo_last()
+    wait(lambda: os.path.lexists(sym_pic), what="symlink-folder undo delete")
+    check(os.path.exists(os.path.join(real_dir, "pic.png")), "undo delete restored file into symlinked folder")
+    close(w)
+
+
+@test
 def flip_thousands():
     if QUICK:
         return

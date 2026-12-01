@@ -87,7 +87,8 @@ def pct(free, total):
 
 # --------------------------------------------------------------------------------- sources
 def _env(name, env=None):
-    return (env if env is not None else os.environ).get(name) or ""
+    from nfua_common import paths
+    return paths.test_env(name, "", environ=env)
 
 
 def explorer_config(cfg_home, environ=None):

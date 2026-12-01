@@ -752,6 +752,11 @@ def logic_qrcode_and_vpn():
     rows = model.local_ips(snap)
     t.eq([r["iface"] for r in rows], ["eth0", "wlan0"], "local_ips skips loopback and orders primary first")
     t.eq(model.device_ip(snap["devices"][1]), "203.0.113.20", "device_ip extracts device IPv4")
+    t.eq(wifi.check_hotspot("MyHotspot", "", "")[0], "password", "check_hotspot rejects empty password by default")
+    t.eq(wifi.check_hotspot("MyHotspot", "", "", allow_empty_password=True), None,
+         "check_hotspot allows empty password only when keeping an unreadable existing key")
+    t.eq(wifi.check_hotspot("MyHotspot", "short", "", allow_empty_password=True)[0], "password",
+         "check_hotspot still rejects short non-empty passwords even when unreadable")
 
 
 for fn in (logic_radio_tier, logic_ipv4_checks, logic_ipv6_checks, logic_changes, logic_plan, logic_wifi, logic_gate,

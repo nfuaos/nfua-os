@@ -832,9 +832,9 @@ class Volume(Cell):
         def got(line):
             if not self._alive:
                 return
-            if line is None or "sink" in line or "server" in line:   # None = the sound server is back
+            if line is None or "on sink #" in line or "on server" in line:   # None = the sound server is back
                 if not self._query_timer:
-                    self._query_timer = GLib.timeout_add(25, self._query_now)
+                    self._query_timer = GLib.timeout_add(0 if line is None else 150, self._query_now)
         self._sub = pasub.listen(got)
 
     def _query_now(self):

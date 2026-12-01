@@ -7,7 +7,9 @@ import socket
 import stat
 from PyQt6.QtCore import QObject, QProcess, QSocketNotifier, QTimer, pyqtSignal
 
-from . import is_test_mode
+from nfua_common import paths
+
+from . import harden_memory, is_test_mode, wipe_bytearray
 
 DEFAULT_HELPER_PATHS = (
     "/usr/lib/polkit-1/polkit-agent-helper-1",
@@ -17,16 +19,29 @@ DEFAULT_HELPER_PATHS = (
 DEFAULT_HELPER_SOCKET = "/run/polkit/agent-helper.socket"
 DEFAULT_TIMEOUT_MS = 30000
 _BAD_WIRE_CHARS = ("\n", "\r", "\x00")
+_BAD_WIRE_BYTES = (10, 13, 0)
 
 
 def _has_bad_wire_chars(val):
+    if isinstance(val, (bytes, bytearray)):
+        return any(b in val for b in _BAD_WIRE_BYTES)
     return any(ch in val for ch in _BAD_WIRE_CHARS)
+
+
+def _to_secret_buffer(val):
+    if val is None:
+        return None
+    if isinstance(val, bytearray):
+        return val
+    if isinstance(val, bytes):
+        return bytearray(val)
+    return bytearray(str(val).encode("utf-8"))
 
 
 def find_helper_binary():
     """Return the path to the standard polkit-agent-helper-1 binary, or None."""
     if is_test_mode():
-        override = os.environ.get("NFUA_POLKIT_HELPER_PATH", "").strip()
+        override = paths.test_env("NFUA_POLKIT_HELPER_PATH").strip()
         if override:
             return override
     for path in DEFAULT_HELPER_PATHS:
@@ -38,8 +53,8 @@ def find_helper_binary():
 def find_helper_socket():
     """Return the path to the polkit agent helper socket if available."""
     if is_test_mode():
-        override_path = os.environ.get("NFUA_POLKIT_HELPER_PATH", "").strip()
-        override_sock = os.environ.get("NFUA_POLKIT_HELPER_SOCKET", "").strip()
+        override_path = paths.test_env("NFUA_POLKIT_HELPER_PATH").strip()
+        override_sock = paths.test_env("NFUA_POLKIT_HELPER_SOCKET").strip()
         if override_sock:
             return override_sock
         if override_path:
@@ -55,7 +70,7 @@ def find_helper_socket():
 
 def _timeout_ms():
     if is_test_mode():
-        raw = os.environ.get("NFUA_POLKIT_HELPER_TIMEOUT_MS", "").strip()
+        raw = paths.test_env("NFUA_POLKIT_HELPER_TIMEOUT_MS").strip()
         if raw.isdigit() and int(raw) > 0:
             return int(raw)
     return DEFAULT_TIMEOUT_MS
@@ -89,6 +104,7 @@ class HelperSession(QObject):
 
     def start(self, username, cookie, initial_secret=None):
         """Start authenticating USERNAME for COOKIE, optionally buffering INITIAL_SECRET for the first prompt."""
+        harden_memory()
         self.cancel(emit=False)
         self._finished = False
         self._saw_result = False
@@ -100,17 +116,22 @@ class HelperSession(QObject):
         raw_user = "" if username is None else str(username)
         raw_cookie = "" if cookie is None else str(cookie)
         if _has_bad_wire_chars(raw_user) or _has_bad_wire_chars(raw_cookie):
+            if isinstance(initial_secret, bytearray):
+                wipe_bytearray(initial_secret)
             self._finish(False, "Invalid authentication token or user.")
             return
-        if initial_secret is not None and _has_bad_wire_chars(str(initial_secret)):
+        secret_buf = _to_secret_buffer(initial_secret)
+        if secret_buf is not None and _has_bad_wire_chars(secret_buf):
+            wipe_bytearray(secret_buf)
             self._finish(False, "Invalid characters in authentication response.")
             return
 
         self._username = raw_user.strip()
         self._cookie = raw_cookie.strip()
-        self._pending_secret = initial_secret
+        self._pending_secret = secret_buf
 
         if not self._username or not self._cookie:
+            self._clear_pending_secret()
             self._finish(False, "Missing user identity or authorization token.")
             return
 
@@ -120,9 +141,15 @@ class HelperSession(QObject):
 
         helper_bin = find_helper_binary()
         if not helper_bin:
+            self._clear_pending_secret()
             self._finish(False, "Polkit authentication helper binary is not installed.")
             return
         self._start_process(helper_bin)
+
+    def _clear_pending_secret(self):
+        if self._pending_secret is not None:
+            wipe_bytearray(self._pending_secret)
+            self._pending_secret = None
 
     def _start_socket(self, sock_path):
         sock = None
@@ -169,31 +196,42 @@ class HelperSession(QObject):
     def submit_response(self, response):
         """Send a user response line to the active helper without logging or storing secrets."""
         if self._finished:
+            if isinstance(response, bytearray):
+                wipe_bytearray(response)
             return
-        text = "" if response is None else str(response)
+        buf = _to_secret_buffer("" if response is None else response)
         self._waiting_user = False
-        if self._write_line(text):
-            self._arm_timeout()
+        try:
+            if self._write_line(buf):
+                self._arm_timeout()
+        finally:
+            wipe_bytearray(buf)
 
     def _write_line(self, text):
-        raw = "" if text is None else str(text)
-        if _has_bad_wire_chars(raw):
+        raw_buf = _to_secret_buffer("" if text is None else text)
+        if _has_bad_wire_chars(raw_buf):
+            wipe_bytearray(raw_buf)
             self._finish(False, "Invalid characters in authentication response.")
             return False
-        data = (raw + "\n").encode("utf-8")
-        if self._sock is not None:
-            try:
-                self._sock.setblocking(True)
-                self._sock.sendall(data)
-                self._sock.setblocking(False)
+        payload = bytearray(raw_buf)
+        payload.append(10)
+        wipe_bytearray(raw_buf)
+        try:
+            if self._sock is not None:
+                try:
+                    self._sock.setblocking(True)
+                    self._sock.sendall(payload)
+                    self._sock.setblocking(False)
+                    return True
+                except OSError:
+                    self._finish(False, "Authentication helper connection closed unexpectedly.")
+                    return False
+            if self._proc is not None and self._proc.state() != QProcess.ProcessState.NotRunning:
+                self._proc.write(bytes(payload))
                 return True
-            except OSError:
-                self._finish(False, "Authentication helper connection closed unexpectedly.")
-                return False
-        if self._proc is not None and self._proc.state() != QProcess.ProcessState.NotRunning:
-            self._proc.write(data)
-            return True
-        return False
+            return False
+        finally:
+            wipe_bytearray(payload)
 
     def _arm_timeout(self):
         self._timer.start(_timeout_ms())
@@ -278,7 +316,7 @@ class HelperSession(QObject):
         if line == "SUCCESS":
             self._saw_result = True
             self._succeeded = True
-            self._pending_secret = None
+            self._clear_pending_secret()
             self._timer.stop()
             self._cleanup_io()
             self._finish(True, "")
@@ -286,7 +324,7 @@ class HelperSession(QObject):
         if line == "FAILURE":
             self._saw_result = True
             self._succeeded = False
-            self._pending_secret = None
+            self._clear_pending_secret()
             self._timer.stop()
             self._cleanup_io()
             self._finish(False, self._last_error or "Incorrect password. Please try again.")
@@ -296,8 +334,11 @@ class HelperSession(QObject):
             if self._pending_secret is not None:
                 secret = self._pending_secret
                 self._pending_secret = None
-                self._write_line(secret)
-                del secret
+                try:
+                    self._write_line(secret)
+                finally:
+                    wipe_bytearray(secret)
+                    del secret
                 self._arm_timeout()
             else:
                 self._waiting_user = True
@@ -367,13 +408,13 @@ class HelperSession(QObject):
         if self._finished:
             return
         self._finished = True
-        self._pending_secret = None
+        self._clear_pending_secret()
         self._cleanup_io()
         self.completed.emit(bool(ok), "" if ok else (error_text or "Authentication failed."))
 
     def cancel(self, emit=False):
         """Abort any active helper session and ensure zero leftover processes."""
-        self._pending_secret = None
+        self._clear_pending_secret()
         self._waiting_user = False
         self._cleanup_io()
         if emit and not self._finished:

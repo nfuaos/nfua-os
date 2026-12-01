@@ -4,6 +4,7 @@ import re
 import shutil
 import socket
 import subprocess
+import threading
 
 from . import safety, sysroot
 
@@ -105,7 +106,29 @@ def _default_gateway():
     return None, None
 
 
-def scan_network(probe_internet=False):
+def _probe_dns(host="deb.debian.org", port=443, timeout=3.0):
+    """Resolve `host` with a strict wall-clock timeout so offline DNS never stalls."""
+    res = {}
+    done = threading.Event()
+
+    def work():
+        try:
+            socket.getaddrinfo(host, port)
+            res["ok"] = True
+        except OSError as e:
+            res["err"] = str(e)
+        finally:
+            done.set()
+
+    threading.Thread(target=work, daemon=True).start()
+    if not done.wait(timeout):
+        return False, "Unreachable (DNS lookup timed out after %.1fs)" % timeout
+    if res.get("ok"):
+        return True, "Reachable (DNS resolved)"
+    return False, "Unreachable (%s)" % (res.get("err") or "DNS lookup failed")
+
+
+def scan_network(probe_internet=False, dns_timeout=3.0):
     """Step-by-step Link -> Router -> DNS -> Internet troubleshooter + stuck VPN DNS check."""
     ifaces = []
     for name in sysroot.listdir("/sys/class/net"):
@@ -139,12 +162,9 @@ def scan_network(probe_internet=False):
     dns_ok = bool(nameservers)
     internet_status = "Skipped (offline/fast scan)"
     if probe_internet and not sysroot.root():
-        try:
-            socket.getaddrinfo("deb.debian.org", 443)
+        ok_dns, internet_status = _probe_dns(timeout=dns_timeout)
+        if ok_dns:
             dns_ok = True
-            internet_status = "Reachable (DNS resolved)"
-        except OSError as e:
-            internet_status = "Unreachable (%s)" % e
 
     issues = []
     if not link_ok:

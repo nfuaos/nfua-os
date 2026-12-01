@@ -204,4 +204,44 @@ t.eq((bar.geometry() or {}).get("edge"), "top", "a live writer's file is read (u
 os.remove(c.TASKBAR_FILE)
 t.eq(bar.watch(lambda g: None), None, "test file set: no library watch")
 
+print("==", "P1-3 key batching + C socket dispatcher")
+c.sink(20)
+before_calls = len(c.calls())
+t.eq(audio.key_batch(["up"] * 10, 2), (40, False), "key_batch coalesces 10 steps (20 -> 40)")
+batch_calls = c.calls()[before_calls:]
+t.eq(sum(1 for l in batch_calls if "get-volume" in l), 1, "key_batch runs only 1 get-volume", batch_calls)
+t.eq(sum(1 for l in batch_calls if "set-volume" in l), 1, "key_batch runs only 1 set-volume", batch_calls)
+
+import subprocess  # noqa: E402
+import install as _inst  # noqa: E402
+cli_bytes = _inst._compile_cli_binary()
+cli_bin = os.path.join(c.ROOT, "build", "nfua-osd")
+t.ok(cli_bytes and cli_bytes.startswith(b"\x7fELF") and os.access(cli_bin, os.X_OK),
+     "C CLI launcher builds cleanly to build/nfua-osd")
+mock_sock = os.path.join(os.environ["XDG_RUNTIME_DIR"], "mock-osd.sock")
+mock_srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+mock_srv.bind(mock_sock)
+mock_srv.listen(4)
+mock_got = []
+
+
+def _mock_osd():
+    for _ in range(3):
+        conn, _ = mock_srv.accept()
+        mock_got.append(conn.makefile().readline().strip())
+        conn.sendall(b"OK\n")
+        conn.close()
+
+
+mth = _threading.Thread(target=_mock_osd, daemon=True)
+mth.start()
+menv = dict(os.environ, NFUA_OSD_SERVER=mock_sock)
+rcs = [subprocess.run([cli_bin, "volume", act], env=menv, capture_output=True).returncode
+       for act in ("up", "down", "mute")]
+mth.join(3)
+mock_srv.close()
+os.unlink(mock_sock)
+t.eq((rcs, mock_got), ([0, 0, 0], ["KEY up", "KEY down", "KEY mute"]),
+     "C CLI launcher sends KEY lines directly over Unix socket without Python")
+
 sys.exit(t.finish())

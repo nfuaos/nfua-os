@@ -68,9 +68,11 @@ elif name == "btrfs":
             return [n for n in names_ if os.path.isfile(os.path.join(d, n, ".standin-subvol"))]
         shutil.copytree(src, dst, symlinks=True, ignore=skip_nested)
         for d, dirs, _f in os.walk(src):
-            for n in dirs:
-                if os.path.isfile(os.path.join(d, n, ".standin-subvol")):
-                    os.makedirs(os.path.join(dst, os.path.relpath(os.path.join(d, n), src)), exist_ok=True)
+            sub_dirs = [n for n in sorted(dirs) if os.path.isfile(os.path.join(d, n, ".standin-subvol"))]
+            for n in sub_dirs:
+                os.makedirs(os.path.join(dst, os.path.relpath(os.path.join(d, n), src)), exist_ok=True)
+            if sub_dirs:
+                dirs[:] = [n for n in dirs if n not in sub_dirs]
         if ro:
             open(os.path.join(dst, ".standin-readonly"), "w").close()
     elif args[:3] == ["subvolume", "list", "-o"]:
@@ -117,6 +119,13 @@ elif name == "loginctl":
         print(uid)
     else:
         sys.exit(1)
+elif name == "blkid":
+    log()
+    rc = int(os.environ.get("STANDIN_BLKID_RC", "0"))
+    out = os.environ.get("STANDIN_BLKID", "")
+    if out:
+        sys.stdout.write(out if out.endswith("\n") else out + "\n")
+    sys.exit(rc)
 elif name in ("systemctl", "plymouth", "update-grub"):
     log()
     sys.exit(int(os.environ.get("STANDIN_%s_RC" % name.upper().replace("-", "_"), "0")))

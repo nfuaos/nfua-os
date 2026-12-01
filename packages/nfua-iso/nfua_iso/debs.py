@@ -21,7 +21,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
-from . import config, paths, runner
+from . import config, paths, pkgtoml, runner
 
 SRC = os.path.join(paths.REPO, "debs")
 SCRIPTS = ("preinst", "postinst", "prerm", "postrm")
@@ -247,6 +247,22 @@ def lint(deb):
                 c = subprocess.run(["sh", "-n", p], capture_output=True, text=True)
                 if c.returncode != 0:
                     out.append("%s: %s" % (s, c.stderr.strip()))
+            trg = os.path.join(ctl, "triggers")
+            if os.path.exists(trg):
+                trg_mode = stat.S_IMODE(os.stat(trg).st_mode)
+                if trg_mode != 0o644:
+                    out.append("triggers: must be mode 0644 (got %04o)" % trg_mode)
+                with open(trg, encoding="utf-8") as fh:
+                    ttext = fh.read()
+                if ttext.startswith("#!"):
+                    out.append("triggers: must not start with #!")
+                for lineno, line in enumerate(ttext.splitlines(), 1):
+                    body = line.split("#", 1)[0].strip()
+                    if not body:
+                        continue
+                    parts = body.split()
+                    if len(parts) != 2 or parts[0] not in pkgtoml.TRIGGER_DIRECTIVES:
+                        out.append("triggers:%d: invalid directive %r" % (lineno, body))
             if not os.path.exists(os.path.join(ctl, "md5sums")):
                 out.append("no md5sums")
             cf = os.path.join(ctl, "conffiles")

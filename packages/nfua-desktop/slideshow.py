@@ -123,21 +123,23 @@ def pictures(folder):
 
 
 def fullscreen_on_top():
-    """True when the active window is full screen (EWMH _NET_WM_STATE_FULLSCREEN)."""
+    """True when Game Mode is active or the active window is full screen / covers a monitor."""
+    try:
+        from nfua_common import gameactive
+        return bool(gameactive.is_game_in_front())
+    except ImportError:
+        pass
     if not os.environ.get("DISPLAY"):
         return False
     try:
         from nfua_common import x11
-    except ImportError:
-        return False
-    try:
-        with x11.Display() as d:
-            if not d.ok:
-                return False
-            act = d.cardinals(d.root, "_NET_ACTIVE_WINDOW")
-            if not act or not act[0]:
-                return False
-            return d.atom("_NET_WM_STATE_FULLSCREEN") in d.cardinals(act[0], "_NET_WM_STATE")
+        xw = x11.cached_wins()
+        if xw is None or not xw.ok:
+            return False
+        act = xw.active_window()
+        if not act:
+            return False
+        return xw.atom("_NET_WM_STATE_FULLSCREEN") in xw.cardinals(act, "_NET_WM_STATE")
     except Exception:
         return False
 

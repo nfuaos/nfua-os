@@ -370,8 +370,16 @@ def font_info(path, index=0):
                 if tag not in t:
                     return None
                 off, comp, orig = t[tag]
+                if comp > (16 << 20) or orig > (16 << 20):
+                    raise ValueError("table too large")
                 raw = read(off, comp)
-                return zlib.decompress(raw) if comp != orig else raw
+                if comp != orig:
+                    dc = zlib.decompressobj()
+                    data = dc.decompress(raw, orig + 1)
+                    if len(data) != orig or not dc.eof or dc.unconsumed_tail:
+                        raise ValueError("bad woff zlib length")
+                    return data
+                return raw
         else:
             base = 0
             if head == b"ttcf":
@@ -532,13 +540,25 @@ def hidden_files(path=None):
             text = f.read()
     except OSError:
         return []
-    from xml.sax.saxutils import unescape
-    return [unescape(m) for m in re.findall(r"<glob>(.*?)</glob>", text)]
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        from xml.sax.saxutils import unescape
+        return [unescape(m) for m in re.findall(r"<glob>(.*?)</glob>", text)]
+    out = []
+    for g in root.findall(".//rejectfont/glob"):
+        if g.text:
+            out.append(g.text)
+    for s in root.findall(".//rejectfont/pattern/patelt[@name='file']/string"):
+        if s.text:
+            out.append(s.text)
+    return out
 
 
 HIDDEN_HEAD = """<?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
-<!-- Written by nfua-fontmgr (Fonts folder: Hide / Show). Each <glob> is one hidden font
+<!-- Written by nfua-fontmgr (Fonts folder: Hide / Show). Each entry is one hidden font
      file: programs started after the change do not see it. Remove this file (or use
      Font settings > Restore default font settings) to show every font again. -->
 <fontconfig>
@@ -560,7 +580,10 @@ def write_hidden(paths):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     body = HIDDEN_HEAD + " <selectfont>\n  <rejectfont>\n"
     for p in paths:
-        body += "   <glob>%s</glob>\n" % escape(p)
+        if any(c in p for c in "*?[]"):
+            body += '   <pattern><patelt name="file"><string>%s</string></patelt></pattern>\n' % escape(p)
+        else:
+            body += "   <glob>%s</glob>\n" % escape(p)
     body += "  </rejectfont>\n </selectfont>\n</fontconfig>\n"
     fd, tmp = tempfile.mkstemp(prefix=".nfua-fontmgr-", dir=os.path.dirname(path))
     with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -645,6 +668,28 @@ def kind_name(path):
             ".woff": "WOFF"}.get(ext, "TrueType")
 
 
+def _norm(path):
+    return os.path.normpath(os.path.abspath(path))
+
+
+def _unique_dest(pl, claimed, user_dup_paths):
+    """Disambiguate pl.dest when another style/font already claims or occupies that filename."""
+    cand = pl.dest
+    c_norm = _norm(cand)
+    if c_norm not in claimed and (not os.path.lexists(cand) or c_norm in user_dup_paths):
+        return cand
+    folder = os.path.dirname(cand)
+    stem, ext = os.path.splitext(os.path.basename(cand))
+    style = re.sub(r"[/\x00\\]", "_", (pl.faces[0].style or "Style")).strip(" .") or "Style"
+    style_tag = re.sub(r"\s+", "-", style)[:40]
+    for suffix in [style_tag] + ["%s-%d" % (style_tag, n) for n in range(2, 1000)]:
+        alt = os.path.join(folder, "%s-%s%s" % (stem, suffix, ext))
+        a_norm = _norm(alt)
+        if a_norm not in claimed and (not os.path.lexists(alt) or a_norm in user_dup_paths):
+            return alt
+    return cand
+
+
 def plan_install(paths, faces=None):
     """One Plan per font file, with its duplicates found (same family + style, or a file of
     the same name already in the destination)."""
@@ -653,6 +698,7 @@ def plan_install(paths, faces=None):
     for f in faces:
         by_name.setdefault((f.family.casefold(), (f.style or "").casefold()), []).append(f)
     plans = []
+    claimed = set()
     for src in font_files(paths):
         pl = Plan(src)
         if pl.valid:
@@ -663,7 +709,10 @@ def plan_install(paths, faces=None):
                 dup = []
                 for nf in pl.faces:
                     dup += by_name.get((nf.family.casefold(), (nf.style or "").casefold()), [])
-                if os.path.exists(pl.dest):
+                user_dup_paths = {_norm(f.file) for f in dup if f.user} | {os.path.realpath(f.file) for f in dup if f.user}
+                pl.dest = _unique_dest(pl, claimed, user_dup_paths)
+                claimed.add(_norm(pl.dest))
+                if os.path.exists(pl.dest) and _norm(pl.dest) not in user_dup_paths:
                     dup += [f for f in faces if os.path.realpath(f.file) == os.path.realpath(pl.dest)] or \
                         [Face(family=pl.family, style="", file=pl.dest, index=0, user=True)]
                 if dup:
@@ -747,7 +796,7 @@ def _trash(path):
             name = "%s.%d%s" % (stem, n, ext)
     with os.fdopen(fd, "w") as f:
         f.write("[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (
-            urllib.parse.quote(os.path.abspath(path)),
+            urllib.parse.quote_from_bytes(os.fsencode(os.path.abspath(path)), safe=b"/"),
             datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")))
     dest = os.path.join(files, name)
     try:

@@ -182,6 +182,36 @@ def _probe_geometry_worker(scale_str):
     hdlg.deleteLater()
     QApplication.processEvents()
 
+    # X-1 / J-4: polkit.message, requester executable (/proc/<pid>/exe), and pkexec command-line rendering
+    req_x1 = agent.AuthRequest(
+        action_id="org.freedesktop.policykit.exec",
+        message="Authentication is required to run a program as another user",
+        icon_name="preferences-system",
+        details={
+            "program": "/usr/bin/env",
+            "command-line": "/usr/bin/env FOO=1 /usr/local/bin/example-tool --apply",
+            "polkit.message": "Run example-tool as administrator",
+            "polkit.subject-pid": str(os.getpid()),
+        },
+        cookie="smoke-x1",
+        identities=[("unix-user", {"uid": uid})],
+        invocation=None,
+    )
+    xdlg = dialog.PolkitAuthDialog(lk, req_x1, demo=True)
+    xdlg.show()
+    QApplication.processEvents()
+    t.eq(xdlg.app_badge.text(), "EXAMPLE-TOOL", "%sx X-1 unwraps pkexec env in app_badge" % scale_str)
+    t.eq(xdlg.msg_label.text(), "Run example-tool as administrator", "%sx X-1 promotes polkit.message over generic prompt" % scale_str)
+    t.ok(xdlg.requester_label is not None and os.path.realpath(sys.executable) in xdlg.requester_label.text(), "%sx X-1 shows requester /proc/<pid>/exe" % scale_str)
+    t.ok(xdlg.command_label is not None and "/usr/local/bin/example-tool --apply" in xdlg.command_label.text(), "%sx X-1 shows full pkexec command" % scale_str)
+    t.eq(xdlg.requester_label.textFormat(), Qt.TextFormat.PlainText, "%sx requester_label uses PlainText" % scale_str)
+    t.eq(xdlg.command_label.textFormat(), Qt.TextFormat.PlainText, "%sx command_label uses PlainText" % scale_str)
+    bad_x1 = clipcheck.find_clipped(xdlg, tolerance_px=1, include_labels=True)
+    t.eq(bad_x1, [], "%sx X-1 dialog has zero clipped controls/labels" % scale_str, bad_x1)
+    xdlg.close()
+    xdlg.deleteLater()
+    QApplication.processEvents()
+
     qt_exit(t)
 
 

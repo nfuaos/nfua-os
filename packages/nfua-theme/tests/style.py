@@ -185,12 +185,17 @@ for r in (6, 12):
           (hexc(im.getpixel((fx, fy + R))), hexc(im.getpixel((fx + R, fy + R)))))
     check(f'radius {r}: bottom corners square (xfwm4 always shapes the full client area)',
           im.getpixel((fx, fy + fh - 1)) == (0x4c, 0x4e, 0x51) == im.getpixel((fx + fw - 1, fy + fh - 1)))
-    # close button starts R px in from the edge: its hover red ends at the corner piece
+    # close button starts R px in from the edge: at radius > 0, hover uses a framed pill
+    # so the close red doesn't terminate abruptly against a dark right-edge gap
     mouse(fx + fw - R - 46, fy + 32)
     im2 = shot(f'radius{r}-hover')
-    check(f'radius {r}: close button inset, hover red ends {R} px before the edge',
-          im2.getpixel((fx + fw - R - 1, fy + 32)) == (0xc4, 0x2b, 0x1c) and im2.getpixel((fx + fw - R, fy + 32)) == (0, 0, 0),
-          (hexc(im2.getpixel((fx + fw - R - 1, fy + 32))), hexc(im2.getpixel((fx + fw - R, fy + 32)))))
+    check(f'radius {r}: close hover renders framed pill without flush right-edge cut-off',
+          im2.getpixel((fx + fw - R - 16, fy + 16)) == (0xc4, 0x2b, 0x1c)
+          and im2.getpixel((fx + fw - R - 1, fy + 32)) == (0, 0, 0)
+          and im2.getpixel((fx + fw - R, fy + 32)) == (0, 0, 0),
+          (hexc(im2.getpixel((fx + fw - R - 16, fy + 16))),
+           hexc(im2.getpixel((fx + fw - R - 1, fy + 32))),
+           hexc(im2.getpixel((fx + fw - R, fy + 32)))))
     mouse(3000, 2000)
     sec = frame_of('Second window')[0]
     check(f'radius {r}: inactive window rounded too', im.getpixel((sec[0], sec[1])) == GREEN
@@ -210,7 +215,7 @@ check('maximized: close button flush with the right screen edge (maximized_offse
       'maximized_offset=0' in installed_themerc())
 mouse(3839, 30)
 im = shot('maximized-hover')
-check('maximized: close hover red reaches the last column', im.getpixel((3839, 30)) == (0xc4, 0x2b, 0x1c), hexc(im.getpixel((3839, 30))))
+check('maximized: close hover pill lights up on right-edge click', im.getpixel((3839 - 16, 16)) == (0xc4, 0x2b, 0x1c), hexc(im.getpixel((3839 - 16, 16))))
 mouse(3000, 2000)
 os.kill(int(os.environ['MAIN_WIN_PID']), 12)       # SIGUSR2: unmaximize
 time.sleep(1.5)

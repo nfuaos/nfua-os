@@ -3,6 +3,7 @@
 
   nfua-scroll                   start the resident helper (nfua-scroll-watch) if it is not running
   nfua-scroll --status          JSON: running, pid, driver, factor in force, active rule, counters, last error
+  nfua-scroll --status --watch  stream status JSON while open (enables button counters until closed)
   nfua-scroll --get KEY         enabled | lines | modifier_once | rules
   nfua-scroll --set KEY=VALUE [KEY=VALUE ...]      taken over at once by the running helper
   nfua-scroll --rules           the per-application rules as JSON
@@ -39,7 +40,7 @@ def run_dir():
 
 
 _BASE = os.path.join(instance.runtime_dir(), 'nfua-scroll_%s' % instance.display_id())
-LOCK, STATUS = _BASE + '.lock', _BASE + '.status.json'
+LOCK, STATUS, WATCH_LOCK = _BASE + '.lock', _BASE + '.status.json', _BASE + '.watch'
 DEFAULT_RULES = ['^nfua-explorer$=2', 'cs2|steam_app=leave', 'mpv=leave']
 
 
@@ -349,6 +350,42 @@ def offer_confirm(timeout=3600):
     return rc
 
 
+def status_watch_cmd():
+    """Keep a shared lock on WATCH_LOCK while a status view is open so nfua-scroll-watch
+    enables raw button counters only for this duration; prints fresh status JSON on start
+    and on each newline read from stdin, then disarms on exit."""
+    import fcntl
+    prev_term = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    fd = os.open(WATCH_LOCK, os.O_RDONLY | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        def dump():
+            st = cli.status(KEYS, None, CFG, running=pid_running, stopped=status_fields)
+            print(json.dumps(st, ensure_ascii=False), flush=True)
+        dump()
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            dump()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+        pid = pid_running()
+        if pid and _is_helper(pid):
+            try:
+                os.kill(pid, signal.SIGUSR1)
+            except OSError:
+                pass
+    return 0
+
+
 def main(argv):
     if '--help' in argv or '-h' in argv:
         print(__doc__.strip())
@@ -358,6 +395,8 @@ def main(argv):
         return 0
     if argv[:1] == ['--rules']:
         return rules_cmd(argv[1:])
+    if argv == ['--status', '--watch'] or argv == ['--watch', '--status']:
+        return status_watch_cmd()
     rc = cli.run_hooks(argv, APP, KEYS, None, CFG, running=pid_running, stopped=status_fields)
     if rc is not None:
         return rc

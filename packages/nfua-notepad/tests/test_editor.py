@@ -850,6 +850,34 @@ def test_file_chooser():
         n, m = len(calls), len(own)
         answer.update(own_ok=0)
         check(w.file_save_as() is False and len(calls) == n and len(own) == m + 1, "NFUA_COMMON_FILEDIALOG=qt: own dialog")
+        # Save As post-dialog .txt append overwrite confirmation (portal + own dialog)
+        os.environ["NFUA_COMMON_FILEDIALOG"] = "auto"
+        existing_txt = C.write(os.path.join(SB, "already-here.txt"), b"KEEP ME")
+        existing_base = os.path.join(SB, "already-here")
+        SEEN.clear()
+        ANSWERS[:] = [1]                      # No: do not overwrite
+        answer["r"] = F.Result(paths=[existing_base], filter="Text Documents", choices={"encoding": "utf-8"})
+        check(w.file_save_as() is False and _rb(existing_txt) == b"KEEP ME"
+              and any("already exists" in s for s in SEEN),
+              f"portal Save As appended .txt overwrite declined {SEEN}")
+        SEEN.clear()
+        ANSWERS[:] = [0]                      # Yes: replace
+        check(w.file_save_as() is True and _rb(existing_txt) != b"KEEP ME",
+              "portal Save As appended .txt overwrite confirmed")
+        # Own fallback FileDialog with appended .txt
+        C.write(existing_txt, b"KEEP OWN")
+        os.environ["NFUA_COMMON_FILEDIALOG"] = "qt"
+        real_sel = D.FileDialog.selectedFiles
+        D.FileDialog.selectedFiles = lambda self: [existing_base]
+        try:
+            SEEN.clear()
+            ANSWERS[:] = [1]                  # No
+            answer.update(own_ok=1, own_path=existing_txt, own_enc="utf-8")
+            check(w.file_save_as() is False and _rb(existing_txt) == b"KEEP OWN"
+                  and any("already exists" in s for s in SEEN),
+                  f"own FileDialog appended .txt overwrite declined {SEEN}")
+        finally:
+            D.FileDialog.selectedFiles = real_sel
         os.environ["NFUA_COMMON_FILEDIALOG"] = "portal"
         answer.update(r=F.PortalMissing("none"))
         m = len(own)
@@ -971,7 +999,147 @@ def test_about_dialog():
     done(w)
 
 
-TESTS = [test_about_dialog, test_recent_history, test_file_chooser, test_xfce_session_args_and_logout_restore, test_super_mode, test_highlighter_consistency, test_print_pdf, test_load_cancel_and_binary_prompt, test_edit_menu_shortcuts_after_menu, test_typing_and_undo, test_navigation, test_mixed_eol_editing, test_clipboard, test_find_replace,
+def test_wide_raw_escape_and_save_with_encoding_guards():
+    # 1. UTF-8 with raw byte escape 0xFF -> Save with Encoding > UTF-16 LE must prompt, never byte-shift
+    raw_u8 = "Привіт ".encode("utf-8") * 3 + b"\xff\nImportant text"
+    p = C.write(os.path.join(SB, "raw_u8.log"), raw_u8)
+    w = window()
+    load(w, p)
+    check(w.enc.key == "utf-8", f"detected utf-8 with raw escape: {w.enc}")
+    SEEN.clear()
+    ANSWERS[:] = [2]                          # Cancel
+    check(w.save_with_encoding("utf-16-le") is False and _rb(p) == raw_u8 and w.enc.key == "utf-8"
+          and any("can't be saved as UTF-16 LE" in s for s in SEEN),
+          f"wide save cancel keeps UTF-8 bytes {SEEN}")
+    SEEN.clear()
+    ANSWERS[:] = [0]                          # Save as UTF-8
+    check(w.save_with_encoding("utf-16-le") is True and _rb(p) == raw_u8 and w.enc.key == "utf-8",
+          "wide save Save as UTF-8 keeps bytes lossless")
+    SEEN.clear()
+    ANSWERS[:] = [1]                          # Replace with ?
+    check(w.save_with_encoding("utf-16-le") is True and w.enc.key == "utf-16-le",
+          "wide save Replace with ? converts cleanly")
+    saved = _rb(p)
+    expected = b"\xff\xfe" + ("Привіт " * 3 + "?\nImportant text").encode("utf-16-le")
+    check(saved == expected, f"no 1-byte shift corruption on Replace with ? ({len(saved)} vs {len(expected)})")
+    done(w)
+
+    # 2. Odd-length UTF-16 file edited after trailing raw byte -> prompts instead of corrupting appended text
+    odd_p = C.write(os.path.join(SB, "odd16.txt"), b"\xff\xfe" + "abc".encode("utf-16-le") + b"\x00")
+    w = window()
+    load(w, odd_p)
+    check(w.enc.key == "utf-16-le", "odd UTF-16 opened as utf-16-le")
+    w.ed.set_cursor(w.ed.doc_end())
+    keys(w, "d")
+    SEEN.clear()
+    ANSWERS[:] = [2]                          # Cancel
+    check(w.file_save() is False and _rb(odd_p) == b"\xff\xfe" + "abc".encode("utf-16-le") + b"\x00",
+          "edited odd UTF-16 refuses unaligned mid-stream raw byte")
+    w.ed.undo()
+    w.ed.set_clean()
+    done(w)
+
+    # 3. save_with_encoding guards against active loader AND external disk modifications
+    p2 = C.write(os.path.join(SB, "swe.txt"), b"v1\n")
+    w = window()
+    load(w, p2)
+    # Active loader guard (with path and without path)
+    saved_loader = w.loader
+    w.loader = object()
+    try:
+        check(w.save_with_encoding("utf-16-le") is False and _rb(p2) == b"v1\n" and w.enc.key == "utf-8",
+              "save_with_encoding blocked while loader active (with path)")
+    finally:
+        w.loader = saved_loader
+    done(w)
+    w_un = window("untitled")
+    w_un.loader = object()
+    try:
+        check(w_un.save_with_encoding("cp1251") is False and w_un.enc.key == "utf-8",
+              "save_with_encoding blocked while loader active (untitled)")
+    finally:
+        w_un.loader = None
+    done(w_un)
+
+    # External disk change guard
+    w = window()
+    load(w, p2)
+    time.sleep(0.01)
+    C.write(p2, b"v2 external\n")
+    SEEN.clear()
+    ANSWERS[:] = [1]                          # Cancel external overwrite
+    check(w.save_with_encoding("utf-16-le") is False and _rb(p2) == b"v2 external\n"
+          and any("changed by another program" in s for s in SEEN),
+          f"save_with_encoding warns on external disk change {SEEN}")
+    ANSWERS[:] = [0]                          # Save Anyway
+    check(w.save_with_encoding("utf-16-le") is True and _rb(p2) == b"\xff\xfe" + "v1\n".encode("utf-16-le"),
+          "save_with_encoding Save Anyway proceeds")
+    done(w)
+
+
+def test_restore_entry_preserved_during_async_load():
+    import session as SS
+    import threading
+    d = SS.SESSIONS
+    wr = SS.Writer(d)
+    buf = T.Buffer(["precious crash text"], None, "\n")
+    sid = "asyncguard000001"
+    wr.submit(sid, {"path": None, "enc": "utf-8", "default_eol": "\n"}, SS.snapshot(buf))
+    wr.flush()
+    entry = next(e for e in SS.list_entries(d) if e.sid == sid)
+
+    gate = threading.Event()
+    orig_load = entry.load
+
+    def slow_load():
+        gate.wait(5)
+        return orig_load()
+
+    entry.load = slow_load
+    w = window()
+    w.restore_entry(entry)
+    check(w.loader is not None and not w._sess_entry and w.sid != sid,
+          "session id not attached before async restore finishes")
+    # Attempting File > New during load prompts and Keep for Later preserves the crash session on disk
+    SEEN.clear()
+    ANSWERS[:] = [0]                          # Keep for Later
+    w.file_new()
+    check(any("Restoring unsaved text" in s for s in SEEN), f"restore prompt shown on file_new: {SEEN}")
+    check(any(e.sid == sid for e in SS.list_entries(d)), "crash session preserved on disk (Keep for Later)")
+    gate.set()
+    for _ in range(50):
+        qa.processEvents()
+        time.sleep(0.005)
+    app.writer.flush()
+    check(any(e.sid == sid for e in SS.list_entries(d)), "crash session still on disk after cancel")
+    done(w)
+
+    # Restore completes normally -> attaches sid, then Cancel on close keeps it, Discard removes it
+    gate2 = threading.Event()
+    entry2 = next(e for e in SS.list_entries(d) if e.sid == sid)
+    orig_load2 = entry2.load
+    entry2.load = lambda: (gate2.wait(5), orig_load2())[1]
+    w2 = window()
+    w2.restore_entry(entry2)
+    SEEN.clear()
+    ANSWERS[:] = [2]                          # Cancel close
+    w2.close()
+    qa.processEvents()
+    check(w2 in app.windows and any(e.sid == sid for e in SS.list_entries(d)),
+          "Cancel close during async restore keeps window and session")
+    gate2.set()
+    while w2.loader is not None:
+        qa.processEvents()
+    check(w2.sid == sid and w2._sess_entry and w2.ed.buf.full_text() == "precious crash text",
+          "after async restore completes, window owns session and has restored text")
+    w2.ed.set_clean()
+    w2.session_delete()
+    done(w2)
+    app.writer.flush()
+    check(not any(e.sid == sid for e in SS.list_entries(d)), "session cleaned up after normal finish + delete")
+
+
+TESTS = [test_about_dialog, test_recent_history, test_file_chooser, test_wide_raw_escape_and_save_with_encoding_guards, test_restore_entry_preserved_during_async_load, test_xfce_session_args_and_logout_restore, test_super_mode, test_highlighter_consistency, test_print_pdf, test_load_cancel_and_binary_prompt, test_edit_menu_shortcuts_after_menu, test_typing_and_undo, test_navigation, test_mixed_eol_editing, test_clipboard, test_find_replace,
          test_matcher_windows, test_goto_and_timedate, test_wrap_navigation, test_editor_fuzz,
          test_save_prompts_and_files, test_unencodable_and_readonly, test_disk_changed, test_atomic_save,
          test_misc_window, test_settings_saved, test_window_place_on_screen]

@@ -417,6 +417,52 @@ def packaged_driver_status_tests(work, built_sha):
           r.returncode == 0 and st.get('driver_file') == 'patched' and sha(pkg_drv) == built_sha, r.stdout + r.stderr)
 
 
+def packaged_verify_tests(work, built_sha):
+    """nfua-scroll-driver verify --root DIR --packaged checks against diverted .nfua-orig and libinput.so.10."""
+    R = Root(work)
+    pkg_dir = R.p('usr/lib/nfua/nfua-scroll')
+    os.makedirs(pkg_dir, exist_ok=True)
+    shutil.copyfile(BUILT, os.path.join(pkg_dir, 'libinput_drv.so'))
+    info = json.load(open(INFO))
+    info['control_build_identical_to_ubuntu'] = None
+    json.dump(info, open(os.path.join(pkg_dir, 'build-info.json'), 'w'))
+    orig = R.mod + '.nfua-orig'
+    os.rename(R.mod, orig)
+    os.symlink('/usr/lib/nfua/nfua-scroll/libinput_drv.so', R.mod)
+    r = R.run('verify', '--root', R.r, '--packaged', '/usr/lib/nfua/nfua-scroll/libinput_drv.so',
+              '/usr/lib/nfua/nfua-scroll/build-info.json')
+    check('packaged verify: passes against .nfua-orig with minimal-root control=null',
+          r.returncode == 0 and 'verify: ok' in r.stdout, r.stdout + r.stderr)
+    r_alias = R.run('--verify', '--root=' + R.r, '--packaged', '/usr/lib/nfua/nfua-scroll/libinput_drv.so',
+                    '/usr/lib/nfua/nfua-scroll/build-info.json')
+    check('packaged verify: --verify alias and --root=DIR accepted', r_alias.returncode == 0, r_alias.stdout + r_alias.stderr)
+
+    # Missing libinput_* symbol in libinput.so.10 inside DPKG_ROOT
+    li_dir = R.p('usr/lib/x86_64-linux-gnu')
+    os.makedirs(li_dir, exist_ok=True)
+    li_stub_c = os.path.join(work, 'li_stub.c')
+    open(li_stub_c, 'w').write('int unrelated_fn(void) { return 1; }\n')
+    subprocess.run(['cc', '-shared', '-fPIC', '-o', os.path.join(li_dir, 'libinput.so.10'), li_stub_c], check=True)
+    r_li = R.run('verify', '--root', R.r, '--packaged', '/usr/lib/nfua/nfua-scroll/libinput_drv.so',
+                 '/usr/lib/nfua/nfua-scroll/build-info.json')
+    check('packaged verify: refuses when libinput.so.10 lacks imported libinput_* symbols',
+          r_li.returncode == 1 and 'lacks required symbol' in r_li.stdout, r_li.stdout + r_li.stderr)
+    os.unlink(os.path.join(li_dir, 'libinput.so.10'))
+
+    # Version mismatch for xserver-xorg-core / libinput10 / driver
+    R.versions['xserver-xorg-core'] = '2:21.99.0-1'; R.write_versions()
+    r_core = R.run('verify', '--root', R.r, '--packaged', '/usr/lib/nfua/nfua-scroll/libinput_drv.so',
+                   '/usr/lib/nfua/nfua-scroll/build-info.json')
+    check('packaged verify: refuses on xserver-xorg-core version mismatch', r_core.returncode == 1, r_core.stdout)
+    R.versions['xserver-xorg-core'] = info['xserver_xorg_core']; R.write_versions()
+
+    # Missing .nfua-orig
+    os.unlink(orig)
+    r_miss = R.run('verify', '--root', R.r, '--packaged', '/usr/lib/nfua/nfua-scroll/libinput_drv.so',
+                   '/usr/lib/nfua/nfua-scroll/build-info.json')
+    check('packaged verify: refuses when .nfua-orig is missing', r_miss.returncode == 1 and 'missing' in r_miss.stdout, r_miss.stdout)
+
+
 def root_tool_refusal_tests(work):
     """Refusal tests for install.py --root-tool outside a fake root (real sudo never called)."""
     R = Root(work)
@@ -772,6 +818,7 @@ def main(work):
           sha(R.mod) == built_sha and 'reinstall' in r.stdout, r.stdout)
 
     packaged_driver_status_tests(work, built_sha)
+    packaged_verify_tests(work, built_sha)
     root_tool_refusal_tests(work)
     gate_tests(work, built_sha)
     refresh_tool_tests(work)

@@ -477,6 +477,130 @@ Mount(0): Docs -> afc://00008110-001A2B3C4D5E801E:3/
     t.raises(OSError, lambda: importer.copy_one({"path": sym_dir}, {"path": sym_link}, os.path.join(w.root, "sym_copy.jpg")),
              "copy_one refuses symlink source via O_NOFOLLOW")
 
+    # ---- P0-01: folder import self-duplicate & same-file delete protection ----
+    # 1) Folder inside Pictures with delete=True must NOT match itself and delete the only copy
+    p01_dump = os.path.join(w.pictures, "CardDump")
+    p01_src = os.path.join(p01_dump, "IMG_P001.JPG")
+    p01_bytes = sandbox.jpeg(T(2026, 9, 6, 10), None, b"p01-card-dump")
+    sandbox.write(p01_src, p01_bytes, T(2026, 9, 6, 10))
+    d_p01 = dev(p01_dump)
+    p_p01, _ = listing.make_plan(d_p01, all_items=True)
+    res_p01 = importer.run(d_p01, p_p01, s=settings.load(), delete=True, st=state.State())
+    p01_dst = os.path.join(w.pictures, "2026", "2026-09-06", "IMG_P001.JPG")
+    t.eq((res_p01["imported"], res_p01["duplicates"], res_p01["deleted"], res_p01["failed"]),
+         (1, 0, 1, 0), "P0-01: folder inside Pictures is imported (not self-matched as duplicate)", res_p01)
+    t.ok(os.path.isfile(p01_dst) and open(p01_dst, "rb").read() == p01_bytes,
+         "P0-01: imported copy exists with intact bytes after source deletion")
+
+    # 2) Folder whose file is already recorded in hashes.json at the same path
+    p01_same = os.path.join(w.pictures, "2026", "2026-09-07")
+    p01_same_file = os.path.join(p01_same, "IMG_P002.JPG")
+    p01_same_bytes = sandbox.jpeg(T(2026, 9, 7, 11), None, b"p01-same-folder")
+    sandbox.write(p01_same_file, p01_same_bytes, T(2026, 9, 7, 11))
+    st_p01 = state.State()
+    p01_same_sha = importer.sha256_file(p01_same_file)
+    st_p01.add_hash(p01_same_sha, p01_same_file, len(p01_same_bytes))
+    t.eq(st_p01.known(p01_same_sha, skip={os.path.realpath(p01_same_file)}), None,
+         "P0-01: State.known skips normalized realpath of source file")
+    d_same = dev(p01_same)
+    p_same, _ = listing.make_plan(d_same, all_items=True)
+    res_same = importer.run(d_same, p_same, s=settings.load(), delete=False, st=st_p01)
+    t.eq((res_same["imported"], res_same["duplicates"]), (1, 0),
+         "P0-01: re-importing destination folder skips self in hashes.json and SizeIndex", res_same)
+    t.ok(os.path.isfile(p01_same_file) and os.path.isfile(os.path.join(p01_same, "IMG_P002 (2).JPG")),
+         "P0-01: both original and numbered copy present when delete=False")
+
+    # 3) Overlapping symlinked root / realpath skip propagation in SizeIndex & State.known
+    real_pics = os.path.join(w.root, "real-pics")
+    sym_pics = os.path.join(w.root, "sym-pics")
+    os.makedirs(real_pics, exist_ok=True)
+    os.symlink(real_pics, sym_pics)
+    sym_dump = os.path.join(real_pics, "SymDump")
+    sym_src = os.path.join(sym_dump, "IMG_SYM_OVERLAP.JPG")
+    sym_bytes = sandbox.jpeg(T(2026, 9, 8, 12), None, b"p01-sym-overlap")
+    sandbox.write(sym_src, sym_bytes, T(2026, 9, 8, 12))
+    sym_alias_src = os.path.join(sym_pics, "SymDump", "IMG_SYM_OVERLAP.JPG")
+    sym_sha = importer.sha256_file(sym_src)
+    idx_sym = importer.SizeIndex([sym_pics])
+    t.eq(idx_sym.find(len(sym_bytes), sym_sha, skip={sym_alias_src}), None,
+         "P0-01: SizeIndex.find skips matching file across symlinked root / unnormalized skip")
+    st_sym = state.State()
+    st_sym.add_hash(sym_sha, sym_alias_src, len(sym_bytes))
+    t.eq(st_sym.known(sym_sha, skip={os.path.realpath(sym_src)}), None,
+         "P0-01: State.known normalizes symlinked stored path against realpath skip")
+    s_sym = dict(settings.load(), pictures=sym_pics)
+    d_sym = dev(os.path.join(sym_pics, "SymDump"))
+    p_sym, _ = listing.make_plan(d_sym, all_items=True, s=s_sym)
+    res_sym = importer.run(d_sym, p_sym, s=s_sym, delete=True, st=st_sym)
+    sym_dst = os.path.join(real_pics, "2026", "2026-09-08", "IMG_SYM_OVERLAP.JPG")
+    t.eq((res_sym["imported"], res_sym["duplicates"], res_sym["deleted"]), (1, 0, 1),
+         "P0-01: symlinked Pictures import succeeds without self-duplicate deletion", res_sym)
+    t.ok(os.path.isfile(sym_dst) and open(sym_dst, "rb").read() == sym_bytes,
+         "P0-01: symlinked Pictures destination file intact")
+
+    # 4) Verify skip={os.path.realpath(f["path"])} is propagated for folder, empty for non-folder
+    prop_dir = os.path.join(w.root, "prop-src")
+    prop_file = os.path.join(prop_dir, "IMG_PROP.JPG")
+    sandbox.write(prop_file, sandbox.jpeg(T(2026, 9, 9, 8), None, b"p01-prop"), T(2026, 9, 9, 8))
+    d_prop = dev(prop_dir)
+    p_prop, _ = listing.make_plan(d_prop, all_items=True)
+    seen_skips = []
+    orig_find = importer.SizeIndex.find
+    orig_known = state.State.known
+
+    def spy_known(self, digest, skip=()):
+        seen_skips.append(("known", skip))
+        return orig_known(self, digest, skip=skip)
+
+    def spy_find(self, size, digest, skip=()):
+        seen_skips.append(("find", skip))
+        return orig_find(self, size, digest, skip=skip)
+
+    state.State.known = spy_known
+    importer.SizeIndex.find = spy_find
+    try:
+        importer.run(d_prop, p_prop, s=settings.load(), st=state.State())
+        t.eq(seen_skips, [("known", {os.path.realpath(prop_file)}), ("find", {os.path.realpath(prop_file)})],
+             "P0-01: folder import propagates normalized realpath skip to st.known and sizes.find")
+        seen_skips.clear()
+        d_card_prop = dev(w.card)
+        p_card_prop, _ = listing.make_plan(d_card_prop, all_items=True)
+        importer.run(d_card_prop, p_card_prop, s=settings.load(), st=state.State())
+        t.ok(seen_skips and all(sk == () for _, sk in seen_skips),
+             "P0-01: non-folder device passes empty skip", seen_skips)
+    finally:
+        state.State.known = orig_known
+        importer.SizeIndex.find = orig_find
+
+    # 5) _verify_before_delete hard-refuses identical / hardlinked / symlink-equal files & handles OSError
+    hl_dir = os.path.join(w.root, "hl-src")
+    hl_src = os.path.join(hl_dir, "IMG_HL.JPG")
+    hl_dup = os.path.join(w.pictures, "hl-existing.jpg")
+    hl_bytes = sandbox.jpeg(T(2026, 9, 10, 9), None, b"p01-hardlink")
+    sandbox.write(hl_src, hl_bytes, T(2026, 9, 10, 9))
+    os.link(hl_src, hl_dup)
+    hl_sha = importer.sha256_file(hl_src)
+    t.eq(importer._verify_before_delete({"kind": "folder"}, [[{"path": hl_src}, "", hl_sha, None, hl_src]]),
+         (False, "destination is identical to source"),
+         "P0-01: _verify_before_delete refuses exact same path")
+    t.eq(importer._verify_before_delete({"kind": "folder"}, [[{"path": sym_src}, "", sym_sha, None, sym_alias_src]]),
+         (False, "destination is identical to source"),
+         "P0-01: _verify_before_delete refuses symlink-aliased identical realpath")
+    t.eq(importer._verify_before_delete({"kind": "folder"}, [[{"path": hl_src}, "", hl_sha, hl_dup]]),
+         (False, "destination is identical to source"),
+         "P0-01: _verify_before_delete refuses hardlink samefile")
+    t.eq(importer._same_local_file(os.path.join(w.root, "no-such-a"), os.path.join(w.root, "no-such-b")),
+         False, "P0-01: _same_local_file handles missing files safely")
+    d_hl = dev(hl_dir)
+    p_hl, _ = listing.make_plan(d_hl, all_items=True)
+    res_hl = importer.run(d_hl, p_hl, s=settings.load(), delete=True, st=state.State())
+    t.eq((res_hl["deleted"], res_hl["kept_on_device"]), (0, 1),
+         "P0-01: hardlinked duplicate in Pictures refuses source deletion", res_hl)
+    t.ok(any("destination is identical to source" in e["why"] for e in res_hl["errors"]),
+         "P0-01: hardlink refusal records clear reason", res_hl["errors"])
+    t.ok(os.path.isfile(hl_src) and os.path.isfile(hl_dup),
+         "P0-01: hardlinked source and existing file both preserved")
+
     # ---- the hooks ----
     rc, out = cli("--status")
     t.eq(rc, 0, "--status works with the window closed")

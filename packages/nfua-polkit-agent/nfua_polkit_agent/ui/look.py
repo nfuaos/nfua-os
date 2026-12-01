@@ -156,6 +156,14 @@ QLabel#actionMessage {
     font-size:%(f_msg)dpx;
     font-weight:bold;
 }
+QLabel#polkitMessage {
+    color:%(text)s;
+    font-size:%(f_small)dpx;
+}
+QLabel#requesterLabel, QLabel#commandLabel {
+    color:%(text_dim)s;
+    font-size:%(f_small)dpx;
+}
 QLabel#dimLabel {
     color:%(text_dim)s;
     font-size:%(f_small)dpx;

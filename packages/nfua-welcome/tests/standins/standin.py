@@ -12,6 +12,7 @@
     nfua-frames    frames.json: --get corner_radius, --set corner_radius=...
     nmcli          network.json: state, connectivity, Wi-Fi radio / devices / networks, connect
     nfua-network   network-opened.json: the arguments it was started with (Network Settings)
+    nfua-devmgr    devmgr-opened.json: the arguments it was started with (Device Manager)
 
 Every call is appended to calls.log (one JSON line). No real program is ever started."""
 import json
@@ -182,8 +183,47 @@ if NAME == "nfua-install":
         else:
             print(json.dumps(st))
         sys.exit(0)
+    if "--catalog" in ARGS:
+        cat = load("catalog.json", None)
+        if cat is None:
+            sys.exit(2)
+        print(json.dumps(cat))
+        sys.exit(0)
+    if "--gaming" in ARGS:
+        gm = load("gaming.json", None)
+        if gm is None:
+            sys.exit(2)
+        print(json.dumps(gm))
+        sys.exit(0)
+    if "--ge-proton" in ARGS:
+        gp = load("geproton.json", None)
+        if gp is None:
+            sys.exit(2)
+        print(json.dumps(gp))
+        sys.exit(0)
     if "--page" in ARGS:
         save("install-opened.json", {"args": ARGS})
+        sys.exit(0)
+    sys.exit(2)
+
+if NAME == "xdg-mime":
+    if ARGS[:1] == ["default"] and len(ARGS) >= 3:
+        if any(k.startswith(("CLAUDE", "ANTIGRAVITY_", "AGY_")) for k in os.environ):
+            print("refused: Claude session", file=sys.stderr)
+            sys.exit(1)
+        save("default-browser.json", {"desktop": ARGS[1], "mimes": ARGS[2:]})
+        sys.exit(0)
+    sys.exit(2)
+
+if NAME == "nfua-taskbar":
+    if ARGS[:1] == ["--pin"] and len(ARGS) == 2:
+        if any(k.startswith(("CLAUDE", "ANTIGRAVITY_", "AGY_")) for k in os.environ):
+            print("refused: Claude session", file=sys.stderr)
+            sys.exit(1)
+        pins = load("taskbar-pins.json", {"pinned": []})
+        if ARGS[1] not in pins["pinned"]:
+            pins["pinned"].append(ARGS[1])
+        save("taskbar-pins.json", pins)
         sys.exit(0)
     sys.exit(2)
 
@@ -309,6 +349,10 @@ if NAME == "nfua-frames":
 
 if NAME == "nfua-network":
     save("network-opened.json", {"args": ARGS})
+    sys.exit(0)
+
+if NAME == "nfua-devmgr":
+    save("devmgr-opened.json", {"args": ARGS})
     sys.exit(0)
 
 if NAME == "nmcli":

@@ -479,6 +479,10 @@ class AutologinDialog(Form):
         self.bl.addWidget(_wrap(g))
         self.bl.addWidget(label("No password is needed here: the login screen (LightDM) signs the account in "
                                 "without one. Takes effect the next time the PC starts.", "dim", wrap=True))
+        kr = label("When automatic sign-in is enabled, the local app keyring stays unlocked so browsers and "
+                   "apps don't prompt on every launch.", "dim", wrap=True)
+        kr.setObjectName("keyringNote")
+        self.bl.addWidget(kr)
         self.finish_body()
 
     def submit(self):

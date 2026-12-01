@@ -108,6 +108,9 @@ check("... nfua-accounts --dialog password", spawned[-1] == [B + "nfua-accounts"
 sw = win.widget_for("signin.auto").control
 check("automatic sign-in off, read through nfua-accounts' autologin module", not sw.switch.isChecked() and
       "no automatic sign-in" in sw.where.text() and sw.switch.isEnabled(), sw.where.text())
+check("autologin shows local app keyring unlock honesty note",
+      sw.keyring_note.isVisible() and "local app keyring" in sw.keyring_note.text() and "unlocked" in sw.keyring_note.text(),
+      sw.keyring_note.text())
 sw.switch.click()
 check("on: nfua-accounts --autologin on ME --yes, the page reads it back",
       wait_for(sw.done) and calls()[-1] == "nfua-accounts --autologin on %s --yes" % ME and sw.switch.isChecked(), str(calls()[-1:]))

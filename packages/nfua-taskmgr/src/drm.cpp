@@ -1,4 +1,5 @@
 #include "drm.h"
+#include "procctl.h"
 #include <QElapsedTimer>
 #include <algorithm>
 #include <array>
@@ -9,6 +10,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -913,6 +915,14 @@ bool DrmReader::startPmuHelper(PmuSource &p, const std::string &slot)
     }
     if (pid == 0) {                               // child: async-signal-safe calls only
         ::signal(SIGPIPE, SIG_DFL);               // the app ignores it; the helper gets the usual default
+        ::setpriority(PRIO_PROCESS, 0, 0);
+        if (Ctl::originalNoFile > 0) {
+            struct rlimit rl{};
+            if (::getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+                rl.rlim_cur = static_cast<rlim_t>(Ctl::originalNoFile);
+                ::setrlimit(RLIMIT_NOFILE, &rl);
+            }
+        }
         ::dup2(in[0], STDIN_FILENO);
         ::dup2(out[1], STDOUT_FILENO);
         char *const argv[] = {const_cast<char *>(path.c_str()), const_cast<char *>(slot.c_str()), nullptr};

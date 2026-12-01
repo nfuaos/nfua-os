@@ -20,6 +20,7 @@ for selection. Brief: `<apps>/notes/briefs/nfua-games.md`.
     nfua-games --profile GAME [FIELD=VALUE ...]   (--profile-fields lists them)
     nfua-games --launch-option          Steam's launch option for the per-game choices
     nfua-games --run [--game ID] [--] COMMAND...  (Steam: `nfua-games --run %command%`)
+    nfua-games --recover                replay leftover restore steps from crashed sessions
     nfua-games --status | --get KEY | --set KEY=VALUE | --keys
 
 GAME = the id (`steam:570`, `local:<folder>`, `desktop:<name>`, `shortcut:<id>`), a Steam app id
@@ -339,16 +340,20 @@ Steam games get it through the launch option's environment.
   (e.g. `nfua-games --run -- keep-game-settings %command%`), arguments after `%command%` stay.
 - At the start (games the Game Library starts itself, and every game behind the launch option):
   Game Mode's own launch line (MangoHud variables + `nfua-gamemode --run`; never added twice
-  inside it: `NFUA_GAMEMODE_GAME=1`), `DXVK_FRAME_RATE` / `VKD3D_FRAME_RATE` and MangoHud's
-  `fps_limit` for the frame cap, `MANGOHUD=0` for overlay off, the extra environment.
+  inside it: `NFUA_GAMEMODE_GAME=1`), MangoHud's `fps_limit` when MangoHud is loaded (or
+  `DXVK_FRAME_RATE` / `VKD3D_FRAME_RATE` when MangoHud is off — never both at once), `MANGOHUD=0`
+  for overlay off, the extra environment.
 - Performance overlay layout per game: `nfua-overlay --hud-env PRESET` gives one line of MangoHud
   options; it is added to `MANGOHUD_CONFIG` (which keeps `read_cfg`, so live changes in the shared
   MangoHud.conf still reach the game), the frame cap after it. The overlay's own choice is not
   touched. Only when the line cannot reach the game (a Steam game without the launch option, an
   overlay without `--hud-env`, a MANGOHUD_CONFIG of the user's without `read_cfg`) the overlay's
   global `hud_preset` is switched for the game and put back after.
-- After the game quits (when "put everything back" is on): CPUs, a switched overlay layout and the
-  Normal preset back. Local games are waited for directly; Steam games by their `AppId=<id>` process.
+- After the game quits (when "put everything back" is on): active sessions are ref-counted on
+  disk (`sessions.json`), so pre-game originals (CPUs, switched overlay layout, Normal preset,
+  Game Mode) are saved on first start and put back only once the last active game exits (or on
+  crash recovery via `--recover` / `--steam-watch --start`). Local games are waited for directly;
+  Steam games by their `AppId=<id>` process (with `pidfd_open` + `select` and no 60 s cold-start abort).
 - Steam games are started by Steam, so the environment part reaches them only through the
   launch option `nfua-games --run %command%`, which the user pastes into Steam (Copy button).
   With it, the wrapper does everything for that game, also when it is started from Steam.
@@ -356,7 +361,8 @@ Steam games get it through the launch option's environment.
 
 Files: `~/.config/nfua/games/settings.json` (window), `profiles.json` (per-game choices, only
 fields that differ from the default), `games.json`; `~/.local/state/nfua/games/playtime.json`
-(play time of games started here, Steam counts its own) and `logs/<game>.log` (the last start's
+(play time of games started here, Steam counts its own), `sessions.json` (active sessions for
+ref-counted revert and crash recovery) and `logs/<game>.log` (the last start's
 output; `.1` the one before); `$XDG_RUNTIME_DIR/nfua/games/running.json`.
 
 ## Safety
@@ -391,7 +397,7 @@ setup file types (the NFUA session's `nfua-mimeapps.list` names it), the right-c
 the password check's polkit action `/usr/share/polkit-1/actions/io.github.nfuaos.games.policy` and the
 NFUA session's sign-in step `/etc/xdg/xdg-nfua/autostart/nfua-games.desktop` (`nfua-games
 --steam-watch --start`: it ends at once and starts no unit while the automatic Steam setup is off,
-its default). The packaged policy asks for the user's own password (`auth_self` / `auth_self_keep`, so
+its default). The packaged policy asks for the active player's own password (`allow_active=auth_self_keep`, so
 a standard account can install its own games); the repo's `data/` file that this PC's root launcher
 installs keeps `auth_admin_keep`. The user install above is unchanged (test `tests/system_stage.py`).
 

@@ -13,13 +13,14 @@ sets that cannot be undone any more, and the older undoable ones (the newest und
 import json
 import os
 
+from nfua_common import paths
 from nfua_install import aptplan, aptread, names, rollback
 
 KINDS = ("kernel", "cache", "set", "autoremove")
 
 
 def root():
-    return os.environ.get("NFUA_INSTALL_ROOT", "")
+    return paths.test_env("NFUA_INSTALL_ROOT")
 
 
 def plan():

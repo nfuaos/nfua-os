@@ -1,5 +1,6 @@
 # nfua-power: K2 package description (nfua-iso's reader; plan 2.3 step 5, 3.2 power, decision Q6).
 # The staged files come from `install.py --system --destdir DIR`.
+# Beta 1.2: rebuilt for systemd user unit postinst daemon-reload.
 [package]
 name = "nfua-power"
 summary = "Power Options and the power button handler"

@@ -129,10 +129,10 @@ def inner(shots):
     # ---- event watcher (Error Handler retired 2026-11-15: no warning any more)
     click_check("eventwatcher")
     answers.clear()
-    ANSWER["Save and apply now"] = 1      # cancel
+    ANSWER["Save & Apply"] = 1      # cancel
     w.b_apply.click()
     qa.processEvents()
-    check(answers == ["Save and apply now"] and w.pending() == {"eventwatcher": False} and not w.busy,
+    check(answers == ["Save & Apply"] and w.pending() == {"eventwatcher": False} and not w.busy,
           "apply now asks first; Cancel leaves it pending")
     lines, _clip = w._change_lines({"eventwatcher": False}, False)
     check(not any("Error Handler" in t for t, _c, _b in lines) and any("tray badge" in t for t, _c, _b in lines),
@@ -146,7 +146,62 @@ def inner(shots):
     check(wait(lambda: not w.busy, 60), "restore defaults finishes")
     check(not engine.is_hidden(engine.read(w.eng.item("startmenu")["file"])), "restore defaults: start menu on again")
     check(w.eng.cfg["choices"] == {}, "restore defaults: choices forgotten")
-    # ---- session profiles: the section shows the profile, Change profile… applies one after asking, Undo goes back
+    # ---- search, filter pills, sort, collapsible groups, inspector actions
+    w.fbar.search.setText("eventwatcher")
+    qa.processEvents()
+    vis = [p["id"] for k, _y, _h, p in lw.layout_rows if k == "row"]
+    check(vis == ["eventwatcher"], f"search filters rows ({vis})")
+    w.fbar.search.clear()
+    qa.processEvents()
+    w.fbar.filter_buttons["running"].click()
+    qa.processEvents()
+    vis_run = [p["id"] for k, _y, _h, p in lw.layout_rows if k == "row"]
+    check(bool(vis_run) and all(w.status[i].get("pids") or w.status[i].get("active") == "active" for i in vis_run),
+          f"Running filter shows running items ({len(vis_run)})")
+    w.fbar.filter_buttons["all"].click()
+    qa.processEvents()
+    w.fbar.sort_box.setCurrentIndex(1)  # RAM descending
+    qa.processEvents()
+    ram_ids = [p["id"] for k, _y, _h, p in lw.layout_rows if k == "row"]
+    ram_vals = [lw.item_pss(i) for i in ram_ids]
+    check(ram_vals == sorted(ram_vals, reverse=True), "RAM sort orders by PSS descending")
+    w.fbar.sort_box.setCurrentIndex(0)  # back to Category
+    qa.processEvents()
+    # collapsible group header
+    g0 = heads[0]
+    hr = lw.head_rect(g0)
+    w.scroll.ensureVisible(0, hr.center().y(), 0, hr.height())
+    qa.processEvents()
+    n_before = len([p for k, _y, _h, p in lw.layout_rows if k == "row"])
+    QTest.mouseClick(lw, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, hr.center())
+    qa.processEvents()
+    n_collapsed = len([p for k, _y, _h, p in lw.layout_rows if k == "row"])
+    check(lw.is_collapsed(g0) and n_collapsed < n_before, f"group header {g0!r} collapses ({n_before} -> {n_collapsed})")
+    QTest.mouseClick(lw, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, hr.center())
+    qa.processEvents()
+    check(not lw.is_collapsed(g0) and len([p for k, _y, _h, p in lw.layout_rows if k == "row"]) == n_before,
+          f"group header {g0!r} expands back")
+    # inspector impact badge + open .desktop + start/stop/restart
+    lw.select("clipboard")
+    qa.processEvents()
+    check(w.details.impact_badge is not None and "Optional" in w.details.impact_badge.text(),
+          "inspector shows Optional impact badge for clipboard")
+    check(w.details.b_open_file is not None and w.details.b_open_file.isEnabled(),
+          "inspector shows Open .desktop button")
+    w.details.b_open_file.click()
+    qa.processEvents()
+    check("clipboard" in w.msg.text().lower(), f"Open .desktop works in sandbox ({w.msg.text()})")
+    check(w.details.b_stop.isEnabled() and not w.details.b_start.isEnabled() and w.details.b_restart.isEnabled(),
+          "running item enables Stop & Restart, disables Start")
+    w.details.b_stop.click()
+    check(wait(lambda: not w.busy, 30) and not w.status["clipboard"].get("pids"), "Inspector Stop stops clipboard")
+    check(w.details.b_start.isEnabled() and not w.details.b_stop.isEnabled(), "stopped item enables Start, disables Stop")
+    w.details.b_start.click()
+    check(wait(lambda: not w.busy, 30) and bool(w.status["clipboard"].get("pids")), "Inspector Start starts clipboard")
+    lw.select(ids[0])
+    qa.processEvents()
+
+    # ---- session profiles: top segmented bar applies profile after asking, Undo goes back
     profile_pass(qa, w, engine, ANSWER, answers, wait, shots)
     # ---- a slow F5 read that started before a Save must not land after it (H-18)
     stale_read(qa, w, engine, click_check, wait)
@@ -199,36 +254,32 @@ def profile_pass(qa, w, engine, ANSWER, answers, wait, shots):
     choices0 = dict(w.eng.cfg["choices"])
     before = files()
     pb = w.pbar
-    check(pb.isVisible() and "Session profile: Full" in pb.lb.text(), f"profile section shows Full ({pb.lb.text()})")
-    check(pb.b_choose.isEnabled() and not pb.b_undo.isEnabled(), "Change profile… enabled, Undo profile not (nothing to undo)")
+    check(pb.isVisible() and pb.buttons["full"].isChecked(), f"top profile bar shows Full active ({pb.lb.text()})")
+    check(all(pb.buttons[k].isEnabled() for k in profiles.ORDER) and not pb.b_undo.isEnabled(),
+          "segmented profile pills enabled, Undo profile disabled (nothing to undo)")
     if shots:
         w.grab().save(os.path.join(shots, "7-profile-bar.png"))
     answers.clear()
-    ANSWER["Session profile"] = len(profiles.ORDER)           # Cancel
-    pb.b_choose.click()
-    qa.processEvents()
-    check(answers == ["Session profile"] and files() == before and not w.busy, "Cancel in the chooser changes nothing")
-    answers.clear()
-    ANSWER["Session profile"] = profiles.ORDER.index("low-ram")
     ANSWER["Apply Low-RAM"] = 1                                # Cancel at the confirmation
-    pb.b_choose.click()
+    pb.buttons["low-ram"].click()
     qa.processEvents()
-    check(answers == ["Session profile", "Apply Low-RAM"] and files() == before, "the apply asks with the list of changes; Cancel keeps all")
+    check(answers == ["Apply Low-RAM"] and files() == before and not w.busy,
+          "clicking Lite pill asks with the list of changes; Cancel keeps all")
     lines, _c = w._change_lines(profiles.changes_for(w.eng, "low-ram"), False)
     check(any("Ctrl+Alt+Del" in t for t, _col, _b in lines), "the confirmation names the items it turns off")
     ANSWER["Apply Low-RAM"] = 0
-    pb.b_choose.click()
+    pb.buttons["low-ram"].click()
     check(wait(lambda: not w.busy, 60), "Low-RAM applied")
     ids = [i for i in profiles.PROFILES["low-ram"]["off"] if i in {it["id"] for it in w.eng.items}]
     check(ids and not any(w.eng.enabled_on_disk(w.eng.item(i)) for i in ids), f"Low-RAM: {', '.join(ids)} off on disk")
-    check("Session profile: Low-RAM" in pb.lb.text() and pb.b_undo.isEnabled(), f"section shows Low-RAM, Undo enabled ({pb.lb.text()})")
+    check(pb.buttons["low-ram"].isChecked() and pb.b_undo.isEnabled(), f"Lite pill active, Undo enabled ({pb.lb.text()})")
     check(not w.pending(), "no pending changes after the profile")
     answers.clear()
     ANSWER["Undo profile"] = 0
     pb.b_undo.click()
     check(wait(lambda: not w.busy, 60), "Undo profile finishes")
     check(files() == before and w.eng.cfg["choices"] == choices0, "Undo profile: autostart files and choices exactly as before")
-    check("Session profile: Full" in pb.lb.text() and not pb.b_undo.isEnabled(), "section back to Full, nothing to undo")
+    check(pb.buttons["full"].isChecked() and not pb.b_undo.isEnabled(), "section back to Full, nothing to undo")
 
 
 def stale_read(qa, w, engine, click_check, wait):
@@ -308,7 +359,10 @@ def theme_pass(qa, appmod, future, wait, shots):
                  for t in ("text", "dim", "dim2")]
         pairs += [("primary_text", "accent"), ("text", "button"), ("text", "button_hover"), ("text", "button_down"),
                   ("banner_text", "banner"), ("heading", "bg"), ("green", "pane"), ("red", "dialog"),
-                  ("amber", "pane"), ("amber", "dialog"), ("text", "tooltip"), ("check_tick", "accent")]
+                  ("amber", "pane"), ("amber", "dialog"), ("text", "tooltip"), ("check_tick", "accent"),
+                  ("text", "input_bg"), ("text", "pill_bg"), ("text", "pill_hover"),
+                  ("badge_low_fg", "badge_low_bg"), ("badge_med_fg", "badge_med_bg"),
+                  ("badge_high_fg", "badge_high_bg"), ("badge_info_fg", "badge_info_bg")]
         lo += [f"{mode} {a}/{b} {theme.contrast(c[a], c[b]):.2f}" for a, b in pairs
                if theme.contrast(c[a], c[b]) < (4.45 if b == "accent" else 4.5)]   # white on #0078d7 = 4.497
     check(not lo, "light: text and glyph contrast >= 4.5 (white on the accent 4.497)" + ("\n    " + "\n    ".join(lo) if lo else ""))
@@ -339,10 +393,11 @@ def theme_pass(qa, appmod, future, wait, shots):
     check(wait(lambda: appmod.C_BG.name() == "#ffffff", 5), "file changed to light while open: window follows live")
     qa.processEvents()
     check(lw.sel == ids[3] and w.pending(), "selection and pending change kept across the switch")
-    img = w.grab().toImage()
-    px = img.pixelColor(img.width() // 4, img.height() // 2).name()
+    limg = lw.grab().toImage()
+    px = limg.pixelColor(2, 2).name()
     check(px == "#ffffff" or px == appmod.colours("light")["hover"] or px == appmod.colours("light")["sel"],
           f"list area painted light ({px})")
+    img = w.grab().toImage()
     cols = {img.pixelColor(x, y).name() for x in range(0, img.width(), 7) for y in range(0, img.height(), 7)}
     check(len(cols) > 8, f"light window is not one flat colour ({len(cols)} colours)")
     lab = w.details.labels[0]

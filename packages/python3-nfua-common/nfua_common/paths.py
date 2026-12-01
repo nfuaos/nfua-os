@@ -36,6 +36,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import time
 
 from nfua_common import legacy
@@ -46,6 +47,7 @@ MARK = ".migrated-from"
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 MARKERS = ("NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY")
 REAL_HOME_OK = "NFUA_TEST_REAL_HOME"
+PACKAGED_PREFIX = "/usr/"
 
 
 class RealHome(RuntimeError):
@@ -56,6 +58,39 @@ def in_test(environ=None):
     """True when a test harness marker is set (in ENVIRON or in this process's environment)."""
     envs = [os.environ] if environ is None or environ is os.environ else [environ, os.environ]
     return any(legacy.getenv(m, None, e) for e in envs for m in MARKERS)
+
+
+def is_packaged_entry(entry=None):
+    """True when ENTRY (default: `sys.argv[0]`, else `__main__.__file__`) resolves under `/usr/`."""
+    if entry is None:
+        raw = (sys.argv[0] if sys.argv else "") or ""
+        if not raw or raw in ("-c", "-m", "-"):
+            main = sys.modules.get("__main__")
+            raw = getattr(main, "__file__", "") or ""
+    else:
+        raw = entry
+    if not raw:
+        return False
+    return os.path.realpath(raw).startswith(PACKAGED_PREFIX)
+
+
+def allow_test_switches(environ=None, entry=None):
+    """True only when `in_test(environ)` is True AND `not is_packaged_entry(entry)`.
+
+    Packaged binaries installed under `/usr/` never honour test environment variables even if
+    harness markers are present in the user's environment.
+    """
+    return bool(in_test(environ)) and not is_packaged_entry(entry)
+
+
+def test_env(name, default="", environ=None, entry=None):
+    """Return environment variable NAME when `allow_test_switches(environ, entry)` is True,
+    else DEFAULT. Packaged binaries under `/usr/` always receive DEFAULT."""
+    if not allow_test_switches(environ=environ, entry=entry):
+        return default
+    env = os.environ if environ is None else environ
+    val = legacy.getenv(name, None, env)
+    return default if val is None else val
 
 
 def _real_home():

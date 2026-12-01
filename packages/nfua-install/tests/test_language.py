@@ -161,9 +161,12 @@ try:
     t.eq(rc, 2, "an unknown locale: usage")
     rc, rows = prog("frob", "de_DE")
     t.eq(rc, 2, "an unknown action: usage")
-    open(os.path.join(helper, "nfua-install-helper"), "w").write('VERSION = "1.0"\n')
-    rc, rows = prog("add", "ja_JP")
-    t.ok(rc == 4 and rows[-1]["kind"] == "Outdated", "helper 1.0: Outdated", rows[-1:])
+    bus_old = busfix.start(fx, version="1.0", name="bus10")
+    try:
+        rc, rows = prog("add", "ja_JP", NFUA_INSTALL_BUS_ADDRESS=bus_old.address)
+        t.ok(rc == 4 and rows[-1]["kind"] == "Outdated", "helper 1.0: Outdated", rows[-1:])
+    finally:
+        bus_old.stop()
     t.eq([c for c in fx.calls("locale-gen") if c["uid"] != os.getuid()], [], "the tools ran as the test's user only")
 finally:
     bus.stop()

@@ -486,10 +486,33 @@ mouse.scroll(-2, cx, g[1] + 150)
 t.ok(c.wait(lambda: c.sink() == (48, False), 3), "wheel down twice: 48", c.sink())
 away()
 
-# ---------------------------------------------------------------------------- live follow
+# ---------------------------------------------------------------------------- live follow + P2-14 + P1-3
 print("== follows changes made elsewhere while shown")
 subprocess.run([os.environ["NFUA_OSD_WPCTL"], "set-volume", "@DEFAULT_AUDIO_SINK@", "0.70"])
 t.ok(c.wait(lambda: st().get("level") == 70, 3), "a mixer change while shown: the panel shows 70")
+# P2-14: stream sink-input events must NOT trigger wpctl get-volume reads
+before_si = len(c.calls())
+with open(os.path.join(c.STUB, "events"), "a") as evf:
+    evf.write("Event 'change' on sink-input #77\n")
+time.sleep(0.15)
+t.eq([l for l in c.calls()[before_si:] if "get-volume" in l], [],
+     "P2-14: sink-input subscribe noise triggers 0 wpctl reads")
+
+# P1-3: burst of 15 KEY up requests via socket coalesces into minimal wpctl updates
+c.sink(20)
+before_burst = len(c.calls())
+import install as _inst  # noqa: E402
+_inst._compile_cli_binary()
+cli_bin = os.path.join(c.ROOT, "build", "nfua-osd")
+for _ in range(15):
+    t.eq(subprocess.run([cli_bin, "volume", "up"], env=os.environ, capture_output=True).returncode, 0,
+         "C binary KEY up exit 0")
+t.ok(c.wait(lambda: c.sink() == (50, False), 3), "P1-3: 15 coalesced presses reach 50", c.sink())
+t.ok(c.wait(lambda: st().get("level") == 50, 3), "P1-3: OSD reflects final level 50")
+burst_sets = [l for l in c.calls()[before_burst:] if "set-volume" in l]
+t.ok(len(burst_sets) <= 3, "P1-3: 15 rapid presses coalesced to <= 3 set-volume calls (%d)" % len(burst_sets),
+     burst_sets)
+
 send("HIDE")
 shows = st().get("shows")
 subprocess.run([os.environ["NFUA_OSD_WPCTL"], "set-volume", "@DEFAULT_AUDIO_SINK@", "0.30"])

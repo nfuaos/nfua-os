@@ -16,7 +16,8 @@ REAL_HOME = pwd.getpwuid(os.getuid()).pw_dir
 REAL_FILES = [os.path.join(REAL_HOME, ".config", "nfua", "backup"),
               os.path.join(REAL_HOME, ".local", "state", "nfua", "backup"),
               os.path.join(REAL_HOME, ".config", "systemd", "user", "nfua-backup.service"),
-              os.path.join(REAL_HOME, ".config", "systemd", "user", "nfua-backup.timer")]
+              os.path.join(REAL_HOME, ".config", "systemd", "user", "nfua-backup.timer"),
+              os.path.join(REAL_HOME, ".config", "systemd", "user", "nfua-backup.timer.d")]
 UUID = "0A1B-2C3D"
 
 

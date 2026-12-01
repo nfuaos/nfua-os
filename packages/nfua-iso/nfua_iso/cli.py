@@ -45,7 +45,7 @@ def _finalize_release(out_dir, fallback=None, collect_sources=True, sign=True, g
     release.prune_stale_isos(out_dir)
     present = release.variants_present(out_dir, fallback=fallback)
     iso_names = [config.iso_name(var) for var in present]
-    ver = present[0]["version"] if present else "beta1"
+    ver = present[0]["version"] if present else "beta1.2"
     for var in present:
         if gate.nvidia_variant(var) and os.path.isfile(image.tar_path(var)):
             release.write_nvidia_license(image.tar_path(var), out_dir)
@@ -130,11 +130,16 @@ def cmd_qemu(args):
                 keys.append((float(at) + 0.15 * i, combo))
         else:
             keys.append((float(at), spec.split("+")))
+    clicks = []
+    for item in args.click:                    # "SECONDS:X,Y"
+        at, _, pos = item.partition(":")
+        xs, _, ys = pos.partition(",")
+        clicks.append((float(at), (int(xs), int(ys))))
     shots = sorted({int(x) for x in args.shots.split(",")}) if args.shots else None
     res = qemu.boot(v, firmware=args.firmware, seconds=args.seconds, gpu=args.gpu,
                     size=args.size, direct=args.direct, name=args.name, keys=sorted(keys),
-                    shots=shots, memory=args.memory, disk_gb=args.disk_gb, from_disk=args.from_disk,
-                    reuse_disk=args.reuse_disk)
+                    clicks=sorted(clicks), shots=shots, memory=args.memory, disk_gb=args.disk_gb,
+                    from_disk=args.from_disk, reuse_disk=args.reuse_disk, iso=args.iso, net=args.net)
     print(res)
     return 0 if res.get("ok") else 1
 
@@ -236,11 +241,14 @@ def main(argv):
                    help="edit the GRUB entry over QMP to add a serial console (kernel log in serial.log)")
     p.add_argument("--kernel-args", default="", help="more kernel arguments for --serial-edit (start with a space)")
     p.add_argument("--key", action="append", default=[], help="SECONDS:qcode[+qcode] or SECONDS:'text', into the VM")
+    p.add_argument("--click", action="append", default=[], help="SECONDS:X,Y left-click into the VM")
     p.add_argument("--shots", default="", help="comma list of seconds for screenshots")
     p.add_argument("--memory", type=int, default=4096)
     p.add_argument("--disk-gb", type=int, default=0, help="add a fresh throwaway disk of this size")
     p.add_argument("--from-disk", action="store_true", help="boot the disk of the run NAME (no ISO)")
     p.add_argument("--reuse-disk", action="store_true", help="boot the ISO with the disk of the run NAME")
+    p.add_argument("--iso", default=None, help="ISO file to boot (default: build/out/<variant>.iso)")
+    p.add_argument("--net", choices=("none", "user"), default="none", help="VM networking mode")
     p = add("build", cmd_build, "tools + image + gate + ISO + gate")
     p.add_argument("--quick", action="store_true", help="zstd instead of xz (test builds, not releases)")
     p.add_argument("--licence-report", action="store_true",

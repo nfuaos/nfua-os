@@ -98,14 +98,22 @@ def s_list():
          "the Ubuntu section: the rest (a new package an update needs too)")
     t.eq((d["counts"]["total"], d["counts"]["security"], d["counts"]["nfua"]), (5, 1, 1), "counts")
     t.ok(d["held"] == ["heldpkg"] and "phasedpkg" in d["phased"], "held and phased named")
-    t.eq(d["helper"]["installed"], False, "no helper in the fake root: said so")
-    t.ok(d["last_checked"] > 0 and d["read_only"] is False, "last checked; not read-only")
+    no_bus = "unix:path=%s/no-bus" % W
+    d_off = json.loads(run("list", "--json", NFUA_INSTALL_BUS_ADDRESS=no_bus)[1])
+    t.eq(d_off["helper"]["installed"], False, "no helper in the fake root (offline): said so")
+    d_live = json.loads(run("list", "--json")[1])
+    t.eq((d_live["helper"]["installed"], d_live["helper"]["version"]), (True, "1.2"),
+         "P1-4: live GetInfo() reports active helper even before disk copy")
+    t.ok(d_live["last_checked"] > 0 and d_live["read_only"] is False, "last checked; not read-only")
     os.makedirs(os.path.join(fx.root, "usr/local/libexec/nfua-install"), exist_ok=True)
     with open(os.path.join(fx.root, "usr/local/libexec/nfua-install/nfua-install-helper"), "w") as f:
         f.write('"""x"""\nVERSION = "1.0"\n')
-    d = json.loads(run("list", "--json")[1])
+    d = json.loads(run("list", "--json", NFUA_INSTALL_BUS_ADDRESS=no_bus)[1])
     t.eq((d["helper"]["version"], d["helper"]["can"]["install"], d["helper"]["can"]["undo"]), ("1.0", True, False),
-         "helper 1.0 read from its file: can install, cannot undo yet")
+         "helper 1.0 read from its file when offline: can install, cannot undo yet")
+    d_live2 = json.loads(run("list", "--json")[1])
+    t.eq(d_live2["helper"]["version"], "1.2",
+         "P1-4: live GetInfo() still takes precedence over stale disk file")
     rc, out, err = run("list")
     t.ok(rc == 0 and "NFUA OS:" in out and "Ubuntu:" in out and "5 update(s) waiting, 1 security" in out,
          "list as text", out)
@@ -288,8 +296,71 @@ def s_apt_history():
     t.ok(rc == 0 and "apt 2026-11-19" in out, "history as text", out)
 
 
+def s_full_upgrade_and_notify():
+    # Guarded full-upgrade via --updates install --full-upgrade
+    w = fx.world()
+    w["packages"]["mediaplayer"]["candidate"] = "5.0-1"
+    w["packages"]["mediaplayer"]["needs_full_upgrade"] = True
+    w["packages"]["mediaplayer"]["new_conflicts"] = ["oldlib"]
+    fx._write(w)
+
+    # --plan shows plan cleanly; without --accept-remove it stops with exit 3 confirm
+    rc_p, out_p, _ = run("install", "--full-upgrade", "--plan", "--json-progress")
+    rows_p = lines(out_p)
+    t.eq((rc_p, rows_p[-1]["phase"]), (0, "done"), "--updates install --full-upgrade --plan succeeds", rows_p[-1:])
+    t.eq(rows_p[-1]["plan"]["remove"][0]["name"], "oldlib", "--full-upgrade --plan lists oldlib removal")
+    rc, out, err = run("install", "--full-upgrade", "--json-progress")
+    rows = lines(out)
+    t.eq((rc, rows[-1]["phase"]), (3, "confirm"), "--updates install --full-upgrade stops with confirm when removing", rows[-1:])
+    t.eq(rows[-1]["unaccepted"]["remove"], ["oldlib"], "--full-upgrade confirm names oldlib removal")
+    t.eq(fx.pkgs()["mediaplayer"]["installed"], "4.0-1", "confirm stop changed nothing")
+
+    # --accept-remove oldlib executes guarded full-upgrade
+    rc, out, err = run("install", "--full-upgrade", "--accept-remove", "oldlib", "--json-progress")
+    rows = lines(out)
+    t.eq((rc, rows[-1]["phase"]), (0, "done"), "--updates install --full-upgrade --accept-remove succeeds", rows[-1:])
+    t.eq(fx.pkgs()["mediaplayer"]["installed"], "5.0-1", "--full-upgrade upgraded mediaplayer")
+    t.eq(fx.pkgs()["oldlib"]["installed"], None, "--full-upgrade removed accepted oldlib")
+    fx.reset()
+
+    # I-1: optional daily update-available notification (strictly off by default & gated in automation/test sessions)
+    rc, out, err = run("notify", "--json")
+    nst = json.loads(out)
+    t.eq((rc, nst["enabled"], nst["interval_hours"]), (0, False, 24), "I-1: daily notify disabled by default", nst)
+
+    # CLI --on/--check gated in automation session
+    rc, out, err = run("notify", "--on", "--json-progress", CLAUDECODE="1")
+    t.eq((rc, lines(out)[-1]["kind"]), (4, "AutomationSession"), "I-1: notify --on refused in automation session")
+    rc, out, err = run("notify", "--check", "--json-progress")
+    t.eq((rc, lines(out)[-1]["kind"]), (4, "AutomationSession"), "I-1: notify --check refused in test harness without callback")
+
+    # Enable via CLI in user session, test daily_notify_check callback behavior (security title, 24h cooldown, disabled off)
+    rc, out, err = run("notify", "--on", "--json")
+    t.eq((rc, json.loads(out)["enabled"]), (0, True), "I-1: notify --on turns daily notice on")
+
+    sent = []
+    res1 = updates.daily_notify_check(notify=lambda title, body: sent.append((title, body)) or True, now=100000.0)
+    t.ok(res1["ran"] and res1["notified"] and len(sent) == 1, "I-1: notifies when enabled and updates wait", res1)
+    t.eq(sent[0][0], "Security updates are available", "I-1: prioritizes security updates in notice title", sent)
+
+    # Second check within 24h with same counts -> skipped by cooldown
+    res2 = updates.daily_notify_check(notify=lambda title, body: sent.append((title, body)) or True, now=103600.0)
+    t.ok(res2["ran"] and not res2["notified"] and res2["reason"] == "cooldown" and len(sent) == 1,
+         "I-1: 24h cooldown suppresses duplicate notice", res2)
+
+    # After 24h -> notifies again
+    res3 = updates.daily_notify_check(notify=lambda title, body: sent.append((title, body)) or True, now=200000.0)
+    t.ok(res3["ran"] and res3["notified"] and len(sent) == 2, "I-1: notifies again after 24h", res3)
+
+    # Disable -> does not notify
+    rc, out, err = run("notify", "--off", "--json")
+    t.eq((rc, json.loads(out)["enabled"]), (0, False), "I-1: notify --off disables daily notice")
+    res4 = updates.daily_notify_check(notify=lambda title, body: sent.append((title, body)) or True, now=300000.0)
+    t.eq((res4["ran"], len(sent)), (False, 2), "I-1: off state sends no notifications", res4)
+
+
 try:
-    for s in (s_units, s_list, s_check, s_install_all, s_named_and_only, s_confirm, s_refusals, s_cancel, s_step, s_apt_history):
+    for s in (s_units, s_list, s_check, s_install_all, s_named_and_only, s_confirm, s_refusals, s_cancel, s_step, s_apt_history, s_full_upgrade_and_notify):
         try:
             s()
         except Exception as ex:

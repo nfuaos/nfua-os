@@ -73,7 +73,9 @@ runs under a time limit and cannot stop the sign-in:
 2. `/usr/bin/nfua-filedialog-signin` (nfua-filedialog, `timeout 60`, output discarded): stops the
    portal units an earlier sign-in left running with its dead display, so D-Bus activation starts
    them fresh. It replaces the per-account `~/.xsessionrc` block of the development install.
-3. `/usr/libexec/nfua/nfua-session-start` (`timeout 30`): the Low-RAM start set (next section).
+3. `/usr/libexec/nfua/nfua-session-start` (`timeout 30`): autologin keyring initialization (when
+   LightDM automatic sign-in is active and no default keyring exists yet) and the Low-RAM start set
+   (next section).
 
 Known limit: an xfconfd still running from an earlier plain Xfce sign-in of the same account (the
 user's systemd manager outlives a sign-out) keeps that session's folders; the scale step's writes
@@ -121,6 +123,24 @@ as `<Control>` = `<Primary>` and a single letter's case do not matter), a row on
 window manager keys, unknown fields, a bad accelerator or modifier, a non-boolean
 `startup_notify`, a file that is not a JSON list. Without `--hotkeys` the table has no program
 keys. Output is sorted (row order does not matter) and byte-reproducible.
+
+## Autologin keyring & LightDM PAM
+
+- **Password sign-in (`/etc/pam.d/lightdm`):** relies on `libpam-gnome-keyring` (`-auth optional
+  pam_gnome_keyring.so` and `-session optional pam_gnome_keyring.so auto_start`) so entering the
+  account password at LightDM creates and unlocks `~/.local/share/keyrings/login.keyring`
+  automatically.
+- **Autologin (`nfua-session-start`):** LightDM autologin (`lightdm-autologin`) never receives a
+  password at sign-in, so `pam_gnome_keyring` cannot unlock or create `login.keyring` and the first
+  app requesting Secret Service (Chrome, Brave, Discord, etc.) triggers `gcr-prompter`'s raw
+  *"Choose password for new keyring"* popup. Before `xfce4-session` starts any apps,
+  `nfua-session-start` checks whether LightDM autologin is active for the current user (via
+  `lightdm.conf.d/*.conf` / `lightdm.conf`, with `AccountsService` fallback) and whether
+  `$XDG_DATA_HOME/keyrings/login.keyring` (or any configured default/existing `.keyring`) is still
+  absent. Only then does it create `keyrings/` (`0700`), a clean passwordless `login.keyring`
+  (`0600`), and `default` pointing to `login` (`0600`). Existing keyrings are never modified, and
+  test/automation sessions are skipped unless given both an isolated `NFUA_SYSROOT` and a non-real
+  home target.
 
 ## Low-RAM start set (K6, Q3)
 

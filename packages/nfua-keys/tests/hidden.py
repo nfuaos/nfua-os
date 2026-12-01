@@ -589,6 +589,28 @@ def cad_tests(p, counter):
         if os.path.exists(lmarker):
             os.unlink(lmarker)
     stop(p)
+    # P0-1: zero busctl forks on CAD & fallback menu loop, and fails OPEN when logind is broken/unknown without marker
+    busctl_dir = os.path.join(W, 'p01-fakebin')
+    os.makedirs(busctl_dir, exist_ok=True)
+    busctl_log = os.path.join(W, 'p01-busctl.log')
+    open(busctl_log, 'w').close()
+    for tool in ('busctl', 'gdbus'):
+        tp = os.path.join(busctl_dir, tool)
+        with open(tp, 'w') as f:
+            f.write('#!/bin/sh\necho "%s $*" >> "%s"\nexit 1\n' % (tool, busctl_log))
+        os.chmod(tp, 0o755)
+    p01_env = dict(env, PATH=busctl_dir + ':' + env.get('PATH', ''))
+    open(rows_log, 'w').close()
+    p = start(p01_env)
+    chord(); time.sleep(0.75); st = cst()
+    b_calls = open(busctl_log).read().strip()
+    check('cad P0-1: fails open to fallback menu when logind unavailable and no marker exists',
+          st.get('cad_menu_up') is True and st.get('cad_menu_opened', 0) >= 1, str(st))
+    check('cad P0-1: zero busctl/gdbus forks on CAD chord and 250ms fallback menu loop',
+          b_calls == '', repr(b_calls))
+    inject('d%d' % ESC, 'u%d' % ESC)
+    wait_for(lambda: cst().get('cad_menu_up') is False)
+    stop(p)
     p = start(env)
 
     # ---- idle again after the menu: no wake-ups

@@ -44,12 +44,20 @@ def loc_dec(text):
 def parse_pasted(text):
     """A pasted number in machine form ('1234.5', '1,234.5') or the region's ('1 234,5')."""
     r = fmt.current()
-    t = text.strip()
+    t = text.strip().replace(" ", "").replace("\u00a0", "").replace("\u202f", "")
+    if r.group and r.group != ".":
+        t = t.replace(r.group, "")
     if r.decimal != "." and r.decimal in t:
-        t = t.replace(".", "") if r.group == "." else t
-        if r.group:
-            t = t.replace(r.group, "")
-        t = t.replace(" ", "").replace("\u202f", "").replace(r.decimal, ".")
+        if r.decimal == "," and "." in t:
+            if t.rfind(",") < t.rfind("."):
+                t = t.replace(",", "")
+            else:
+                t = t.replace(".", "").replace(",", ".")
+        elif r.decimal == "," and t.count(",") > 1:
+            t = t.replace(",", "")
+        else:
+            t = t.replace(".", "") if r.group == "." else t
+            t = t.replace(r.decimal, ".")
     return E.parse_number(t)
 import hooks
 import ui

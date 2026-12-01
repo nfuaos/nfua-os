@@ -19,6 +19,7 @@
 #include <limits.h>
 #include <linux/fs.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -222,10 +223,23 @@ static void run_cpu_single(int quick, double *out_mops, double *out_ms, uint64_t
     *out_chk = w.checksum;
 }
 
+static int allowed_cpu_count(void) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        int cnt = CPU_COUNT(&set);
+        if (cnt > 0) {
+            return cnt;
+        }
+    }
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return (n > 0) ? (int)n : 1;
+}
+
 static void run_cpu_multi(int quick, int *out_threads, double *out_mops, double *out_first,
                           double *out_second, double *out_ms, uint64_t *out_chk) {
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    int threads = (n > 0 && n <= 256) ? (int)n : 1;
+    int n = allowed_cpu_count();
+    int threads = (n > 256) ? 256 : (n > 0 ? n : 1);
     cpu_worker_arg *args = calloc((size_t)threads, sizeof(cpu_worker_arg));
     pthread_t *tids = calloc((size_t)threads, sizeof(pthread_t));
     int *started = calloc((size_t)threads, sizeof(int));
@@ -359,8 +373,8 @@ static void run_memory(int quick, double *out_gb_s, double *out_lat_ns, int *out
         c[i] = 0ULL;
     }
 
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    int bw_threads = (ncpu > 0) ? ((ncpu > 16) ? 16 : (int)ncpu) : 1;
+    int ncpu = allowed_cpu_count();
+    int bw_threads = (ncpu > 16) ? 16 : (ncpu > 0 ? ncpu : 1);
     int passes = quick ? 4 : 16;
 
     double t_start = now_sec();
@@ -632,7 +646,7 @@ static void *seq_worker(void *arg) {
         if (w->is_write) {
             ssize_t n = pwrite_full(w->fd, w->buf, w->chunk_sz, off);
             if (n < 0) {
-                snprintf(w->err, sizeof(w->err), "seq write failed: %s", strerror(errno));
+                snprintf(w->err, sizeof(w->err), "seq write failed (errno=%d)", errno);
                 break;
             }
             done += (size_t)n;
@@ -645,7 +659,7 @@ static void *seq_worker(void *arg) {
         } else {
             ssize_t n = pread_full(w->fd, w->buf, w->chunk_sz, off);
             if (n < 0) {
-                snprintf(w->err, sizeof(w->err), "seq read failed: %s", strerror(errno));
+                snprintf(w->err, sizeof(w->err), "seq read failed (errno=%d)", errno);
                 break;
             }
             done += (size_t)n;
@@ -709,7 +723,7 @@ static void *rand_worker(void *arg) {
                 chk ^= words[0] ^ (uint64_t)off;
             } else {
                 if (pw < 0) {
-                    snprintf(w->err, sizeof(w->err), "qd32 rand write failed: %s", strerror(errno));
+                    snprintf(w->err, sizeof(w->err), "qd32 rand write failed (errno=%d)", errno);
                 } else {
                     snprintf(w->err, sizeof(w->err), "qd32 rand write short");
                 }
@@ -722,7 +736,7 @@ static void *rand_worker(void *arg) {
                 const uint64_t *words = (const uint64_t *)w->buf;
                 chk ^= words[0] ^ words[(w->blk_sz / sizeof(uint64_t)) - 1];
             } else if (pr < 0) {
-                snprintf(w->err, sizeof(w->err), "qd32 rand read failed: %s", strerror(errno));
+                snprintf(w->err, sizeof(w->err), "qd32 rand read failed (errno=%d)", errno);
                 break;
             } else {
                 break;
@@ -787,19 +801,18 @@ static int run_qd_seq_phase(int fd, int is_write, int n_threads, size_t num_chun
     double t0 = now_sec();
     if (active > 0) {
         if (active < n_threads) {
-            /* Adjust stripe stride only if thread spawn partially failed: run single-threaded safely. */
-            gate_release(&gate, active, &t0);
+            /* Re-index spawned workers before releasing gate so partial thread failure leaves no holes. */
+            int seq_id = 0;
             for (int t = 0; t < n_threads; ++t) {
-                if (started[t]) pthread_join(tids[t], NULL);
+                if (started[t]) {
+                    args[t].tid = seq_id++;
+                    args[t].n_threads = active;
+                }
             }
-            if (active == 0) {
-                args[0].n_threads = 1;
-            }
-        } else {
-            gate_release(&gate, active, &t0);
-            for (int t = 0; t < n_threads; ++t) {
-                if (started[t]) pthread_join(tids[t], NULL);
-            }
+        }
+        gate_release(&gate, active, &t0);
+        for (int t = 0; t < n_threads; ++t) {
+            if (started[t]) pthread_join(tids[t], NULL);
         }
     } else {
         args[0].tid = 0;
@@ -1069,6 +1082,9 @@ static void run_storage(int quick, const char *dir, double *out_seq_w, double *o
     unlink(g_tmp_path);
     g_tmp_active = 0;
 
+    /* Preallocate extents untimed so sequential write measures I/O rather than extent allocation. */
+    (void)posix_fallocate(fd, 0, (off_t)(file_mb * chunk_sz));
+
     double t_all = now_sec();
     uint64_t chk = 0;
     size_t written = 0;
@@ -1217,6 +1233,17 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
 
     int do_all = (strcmp(mode, "all") == 0);
+    if (!do_all &&
+        strcmp(mode, "cpu-single") != 0 &&
+        strcmp(mode, "cpu-multi") != 0 &&
+        strcmp(mode, "memory") != 0 &&
+        strcmp(mode, "storage") != 0) {
+        fprintf(stderr, "nfua-bench-core: unknown mode '%s'\n", mode);
+        return 2;
+    }
+
+    int allowed_cpus = allowed_cpu_count();
+    int qd32_threads = quick ? 4 : 16;
 
     double s_mops = 0, s_ms = 0;
     uint64_t s_chk = 0;
@@ -1254,19 +1281,20 @@ int main(int argc, char **argv) {
     printf("{\n");
     printf("  \"cpu_single\": {\"mops\": %.3f, \"elapsed_ms\": %.2f, \"checksum\": \"%llu\"},\n",
            s_mops, s_ms, (unsigned long long)s_chk);
-    printf("  \"cpu_multi\": {\"threads\": %d, \"mops\": %.3f, \"scaling\": %.3f, "
+    printf("  \"cpu_multi\": {\"threads\": %d, \"allowed_cpus\": %d, \"mops\": %.3f, \"scaling\": %.3f, "
            "\"first_half_mops\": %.3f, \"second_half_mops\": %.3f, \"throttle_pct\": %.2f, "
            "\"elapsed_ms\": %.2f, \"checksum\": \"%llu\"},\n",
-           m_threads, m_mops, scaling, m_first, m_second, throttle_pct, m_ms, (unsigned long long)m_chk);
+           m_threads, allowed_cpus, m_mops, scaling, m_first, m_second, throttle_pct, m_ms, (unsigned long long)m_chk);
     printf("  \"memory\": {\"bandwidth_gb_s\": %.3f, \"latency_ns\": %.2f, \"buffer_mb\": %d, "
            "\"lat_mb\": %d, \"bw_threads\": %d, \"elapsed_ms\": %.2f, \"checksum\": \"%llu\"},\n",
            mem_gb_s, mem_lat_ns, mem_buf_mb, mem_lat_mb, mem_bw_threads, mem_ms, (unsigned long long)mem_chk);
     printf("  \"storage\": {\"seq_write_mb_s\": %.2f, \"seq_read_mb_s\": %.2f, "
            "\"qd1_rand_read_iops\": %.1f, \"qd1_rand_write_iops\": %.1f, "
            "\"qd32_rand_read_iops\": %.1f, \"qd32_rand_write_iops\": %.1f, "
+           "\"qd32_threads\": %d, "
            "\"rand_read_iops\": %.1f, \"rand_write_iops\": %.1f, "
            "\"direct_io\": %s, \"file_mb\": %d, \"elapsed_ms\": %.2f, \"checksum\": \"%llu\", \"error\": ",
-           st_sw, st_sr, st_qd1_r, st_qd1_w, st_qd32_r, st_qd32_w, st_qd1_r, st_qd1_w,
+           st_sw, st_sr, st_qd1_r, st_qd1_w, st_qd32_r, st_qd32_w, qd32_threads, st_qd1_r, st_qd1_w,
            st_direct ? "true" : "false", st_mb, st_ms, (unsigned long long)st_chk);
     print_json_escaped(st_err);
     printf("}\n}\n");

@@ -4,11 +4,12 @@ automatic run left pending. The store itself is root's (rollback.py); this only 
 import json
 import os
 
+from nfua_common import paths
 from nfua_install import aptplan, aptread, names, rollback
 
 
 def root():
-    return os.environ.get("NFUA_INSTALL_ROOT", "")
+    return paths.test_env("NFUA_INSTALL_ROOT")
 
 
 def summary():

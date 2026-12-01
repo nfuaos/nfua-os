@@ -331,8 +331,8 @@ class MicWatch:
         def got(line):
             if not self.alive:
                 return
-            if line is None or "source" in line:    # source-output new / change / remove, sources; None = back
-                self.check_soon(0 if line is None else 60)
+            if line is None or "on source #" in line or "on source-output #" in line:
+                self.check_soon(0 if line is None else 150)
         self.sub = pasub.listen(got)
 
     def check_soon(self, ms):

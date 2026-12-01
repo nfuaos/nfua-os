@@ -4,6 +4,6 @@ Package: *
 Pin: release o=NFUA OS
 Pin-Priority: -1
 
-Package: nfua-* python3-nfua-common linux-gamecapture
+Package: nfua-* python3-nfua-* python3-nfua-common linux-gamecapture
 Pin: release o=NFUA OS
 Pin-Priority: 500

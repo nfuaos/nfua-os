@@ -595,8 +595,9 @@ class StandardCalc:
 def entry_text(entry):
     neg = entry.startswith("-")
     body = entry[1:] if neg else entry
-    ip, dot, fp = body.partition(".")
-    return ("-" if neg else "") + group_int(ip) + dot + fp
+    mant, e, ex = body.partition("e")
+    ip, dot, fp = mant.partition(".")
+    return ("-" if neg else "") + group_int(ip) + dot + fp + (("e" + ex) if e else "")
 
 
 # ------------------------------------------------------------------ Programmer
@@ -1414,6 +1415,9 @@ class ConverterState:
         return self.category == "Temperature"
 
     def digit(self, d):
+        if "e" in self.entry:
+            self.entry = str(d)
+            return
         neg = self.entry.startswith("-")
         body = self.entry.lstrip("-")
         ndig = sum(c.isdigit() for c in body.lstrip("0.")) if body.startswith("0") else sum(c.isdigit() for c in body)
@@ -1426,11 +1430,16 @@ class ConverterState:
         self.entry = ("-" if neg else "") + body
 
     def point(self):
+        if "e" in self.entry:
+            self.entry = "0."
+            return
         if "." not in self.entry:
             self.entry += "."
 
     def backspace(self):
         e = self.entry[:-1]
+        if e.endswith(("e+", "e-", "e")):
+            e = e.rpartition("e")[0]
         if e in ("", "-", "-0"):
             e = "0"
         self.entry = e
@@ -1462,9 +1471,11 @@ def entry_from_value(fr):
     if "e" in s:
         with localcontext() as c:
             c.prec = 40
-            s = format(to_decimal(Fraction(fr)).normalize(), "f")
-        if len(s.replace("-", "").replace(".", "").lstrip("0")) > MAX_DIGITS:
-            s = s[:MAX_DIGITS + 2].rstrip(".")
+            fixed = format(to_decimal(Fraction(fr)).normalize(), "f")
+        if "." in fixed:
+            fixed = fixed.rstrip("0").rstrip(".") or "0"
+        if fixed != "0" and len(fixed.replace("-", "").replace(".", "")) <= MAX_DIGITS:
+            return fixed
     return s
 
 

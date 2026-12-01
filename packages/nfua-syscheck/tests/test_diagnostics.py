@@ -849,7 +849,80 @@ def sec_pavilion_sleeping_amdgpu():
              "watchdog.preflight skips suspended card1 RAS without critical error", pre)
 
 
+def sec_p2_03_04_fixes():
+    import socket
+    import subprocess
+    import time
+
+    # P2-03: Zero direct pkexec calls in storage_mem.py
+    orig_run = subprocess.run
+    called = []
+
+    def spy_run(cmd, *a, **kw):
+        called.append(cmd)
+        return orig_run(cmd, *a, **kw)
+
+    orig_gate = safety.gate
+    safety.gate = lambda env=None, root=False, proc="/proc": None
+    subprocess.run = spy_run
+    try:
+        rp = storage_mem.repair_packages()
+        t.ok(not rp.get("ok") and not rp.get("refused") and "sudo dpkg" in rp.get("command", ""),
+             "P2-03: repair_packages returns Terminal instructions without pkexec", rp)
+        with tempfile.TemporaryDirectory(prefix="nfua-sc-p203-") as sr_mt:
+            _w(sr_mt, "/boot/grub/grub.cfg", "menuentry 'Memory test (memtest86+)' {}\n")
+            old_sr = os.environ.get("NFUA_SYSROOT")
+            os.environ["NFUA_SYSROOT"] = sr_mt
+            try:
+                bm = storage_mem.trigger_boot_memtest(reboot_now=True)
+            finally:
+                if old_sr is None:
+                    os.environ.pop("NFUA_SYSROOT", None)
+                else:
+                    os.environ["NFUA_SYSROOT"] = old_sr
+        t.ok(not bm.get("ok") and not bm.get("refused") and "sudo grub-reboot" in bm.get("command", ""),
+             "P2-03: trigger_boot_memtest returns Terminal instructions without pkexec", bm)
+        t.eq(called, [], "P2-03: neither repair_packages nor trigger_boot_memtest invokes pkexec", called)
+    finally:
+        subprocess.run = orig_run
+        safety.gate = orig_gate
+
+    # P2-04: Bounded DNS timeout in audio_net._probe_dns / scan_network
+    orig_gai = socket.getaddrinfo
+
+    def slow_gai(*_a, **_kw):
+        time.sleep(1.0)
+        return []
+
+    socket.getaddrinfo = slow_gai
+    try:
+        t0 = time.monotonic()
+        ok_dns, msg_dns = audio_net._probe_dns(timeout=0.15)
+        dt = time.monotonic() - t0
+        t.ok(dt < 0.7, "P2-04: DNS timeout bounds _probe_dns cleanly (< 0.7s)", dt)
+        t.ok(not ok_dns and "timed out" in msg_dns.lower(),
+             "P2-04: timed-out DNS reports timeout status", (ok_dns, msg_dns))
+    finally:
+        socket.getaddrinfo = orig_gai
+
+    # P2-04: shell_report.run_doctor extracts stopped shell residents from --doctor --json and text
+    stopped_json = _extract = shell_report._extract_stopped_residents(checks=[
+        {"check": "every resident app is running", "ok": False,
+         "detail": "nfua-taskbar: stopped; nfua-actioncenter: part not running: daemon"},
+    ])
+    t.eq(stopped_json, ["nfua-taskbar", "nfua-actioncenter"],
+         "P2-04: _extract_stopped_residents parses doctor JSON checks", stopped_json)
+    stopped_txt = shell_report._extract_stopped_residents(lines=[
+        "PROBLEM  every resident app is running",
+        "         - taskbar: stopped",
+        "         - actioncenter: unknown (timeout)",
+    ])
+    t.eq(stopped_txt, ["taskbar", "actioncenter"],
+         "P2-04: _extract_stopped_residents parses doctor text lines", stopped_txt)
+
+
 t.section(sec_bluetooth_lockup)
 t.section(sec_adversarial_regressions)
 t.section(sec_pavilion_sleeping_amdgpu)
+t.section(sec_p2_03_04_fixes)
 qt_exit(t)

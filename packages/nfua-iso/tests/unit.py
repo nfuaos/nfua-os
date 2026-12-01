@@ -14,16 +14,15 @@ class Config(unittest.TestCase):
     def test_variants_load(self):
         for name in ("standard", "nvidia"):
             v = config.variant(name)
-            self.assertEqual(v["version"], "beta1")
+            self.assertEqual(v["version"], "beta1.2")
             self.assertTrue(config.packages(v))
-            self.assertTrue(config.iso_name(v).endswith("-beta1-amd64.iso"))
+            self.assertTrue(config.iso_name(v).endswith("-beta1.2-amd64.iso"))
 
-    def test_m200_thermald_excluded(self):
-        self.assertIn("thermald", config.package_list("never"))
-        self.assertNotIn("thermald", config.package_list("base"))
-        self.assertNotIn("thermald", config.package_list("nfua-os-desktop", folder="meta"))
+    def test_m200_thermald_included_for_intel(self):
+        self.assertNotIn("thermald", config.package_list("never"))
+        self.assertIn("thermald", config.package_list("base"))
         for name in ("standard", "nvidia"):
-            self.assertNotIn("thermald", config.packages(config.variant(name)))
+            self.assertIn("thermald", config.packages(config.variant(name)))
 
     def test_firmware_is_listed(self):
         v = config.variant("standard")
@@ -1002,9 +1001,14 @@ class InstallWarning(unittest.TestCase):
     def test_window_script_gtk_polish_and_css(self):
         import importlib.util
         py = os.path.join(LIVE, "usr", "share", "nfua-live", "install-warning.py")
-        spec = importlib.util.spec_from_file_location("nfua_iso_test_install_warning", py)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        old_dwb = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec = importlib.util.spec_from_file_location("nfua_iso_test_install_warning", py)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = old_dwb
         self.assertEqual((mod.CONTINUE, mod.STOP), (0, 3))
         with open(py, encoding="utf-8") as f:
             src = f.read()
@@ -1042,6 +1046,85 @@ class InstallWarning(unittest.TestCase):
                 self.assertEqual(r.returncode, want, (py, xm))
                 with open(os.path.join(t, "log")) as f:
                     self.assertEqual("xmessage" in f.read(), xm_called, (py, xm))
+
+    def test_nvidia_secure_boot_or_pascal_banner(self):
+        import importlib.util
+        import subprocess
+        import tempfile
+        py = os.path.join(LIVE, "usr", "share", "nfua-live", "install-warning.py")
+        wrap = os.path.join(LIVE, "usr", "libexec", "nfua-live", "install-warning")
+        with open(os.path.join(LIVE, "usr", "libexec", "nfua-live", "session-start"), encoding="utf-8") as f:
+            self.assertIn("install-warning --check-nvidia", f.read())
+        old_dwb = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec = importlib.util.spec_from_file_location("nfua_iso_test_install_warning_nv", py)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = old_dwb
+        with tempfile.TemporaryDirectory(dir=paths.build_dir()) as t:
+            dev = os.path.join(t, "bus/pci/devices/0000:01:00.0")
+            os.makedirs(dev)
+            _write(os.path.join(dev, "vendor"), "0x10de\n")
+            _write(os.path.join(dev, "class"), "0x030000\n")
+            _write(os.path.join(dev, "device"), "0x1b80\n")
+            live_std = os.path.join(t, "live-std")
+            live_nv = os.path.join(t, "live-nv")
+            os.makedirs(live_std)
+            os.makedirs(live_nv)
+            _write(os.path.join(live_nv, "remove-nvidia.list"), "nvidia-driver-595-open\n")
+            cmd_norm = os.path.join(t, "cmdline-normal")
+            cmd_free = os.path.join(t, "cmdline-freegpu")
+            _write(cmd_norm, "BOOT_IMAGE=/casper/vmlinuz boot=casper quiet splash ---\n")
+            _write(cmd_free, "BOOT_IMAGE=/casper/vmlinuz boot=casper nfua.freegpu quiet splash ---\n")
+
+            # Standard ISO (no remove-nvidia.list): NEVER triggers banner or --check-nvidia
+            self.assertEqual(mod.nvidia_pci_warnings(sys_root=t, live_dir=live_std, cmdline_path=cmd_norm), [])
+            self.assertIsNone(mod.nvidia_banner_text(sys_root=t, live_dir=live_std, cmdline_path=cmd_norm))
+            # nfua.freegpu active: NEVER triggers banner even on NVIDIA ISO
+            self.assertEqual(mod.nvidia_pci_warnings(sys_root=t, live_dir=live_nv, cmdline_path=cmd_free), [])
+            self.assertIsNone(mod.nvidia_banner_text(sys_root=t, live_dir=live_nv, cmdline_path=cmd_free))
+
+            # NVIDIA ISO without nfua.freegpu and unbound GPU -> banner triggers
+            warnings = mod.nvidia_pci_warnings(sys_root=t, live_dir=live_nv, cmdline_path=cmd_norm)
+            self.assertEqual(warnings, [("0000:01:00.0", None)])
+            title, banner = mod.nvidia_banner_text(sys_root=t, live_dir=live_nv, cmdline_path=cmd_norm)
+            self.assertIn("NVIDIA", title)
+            self.assertIn("Secure Boot", banner)
+            self.assertIn("MOK", banner)
+            self.assertIn("GTX 10-series", banner)
+            # With NVIDIA unbound and no DISPLAY, --check-nvidia tries to display dialog and returns 4
+            env_nv = {
+                "PATH": "/usr/bin:/bin", "LANG": "C",
+                "NFUA_INSTALL_SYS": t, "NFUA_INSTALL_LIVE": live_nv, "NFUA_INSTALL_CMDLINE": cmd_norm,
+            }
+            r = subprocess.run(["python3", "-I", py, "--check-nvidia"], env=env_nv,
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 4, r.stderr)
+            # Verify wrapper `install-warning --check-nvidia` passes "$@" (1 arg) and returns 4 without bogus xmessage
+            fake_bin = os.path.join(t, "bin")
+            os.makedirs(fake_bin)
+            _write(os.path.join(fake_bin, "python3"),
+                   f'#!/bin/sh\necho "$*" > "{t}/wrap.args"\nexit 4\n')
+            _write(os.path.join(fake_bin, "xmessage"),
+                   f'#!/bin/sh\necho "XMSG:$*" > "{t}/wrap.xmsg"\nexit 0\n')
+            os.chmod(os.path.join(fake_bin, "python3"), 0o755)
+            os.chmod(os.path.join(fake_bin, "xmessage"), 0o755)
+            rw = subprocess.run(["sh", wrap, "--check-nvidia"],
+                                env={"PATH": fake_bin + ":/usr/bin:/bin"}, capture_output=True, text=True)
+            self.assertEqual(rw.returncode, 4)
+            with open(os.path.join(t, "wrap.args")) as f:
+                self.assertTrue(f.read().strip().endswith("install-warning.py --check-nvidia"))
+            self.assertFalse(os.path.exists(os.path.join(t, "wrap.xmsg")))
+
+            # When driver is nvidia, no warning is emitted and --check-nvidia exits 0 cleanly
+            os.symlink("/sys/bus/pci/drivers/nvidia", os.path.join(dev, "driver"))
+            self.assertEqual(mod.nvidia_pci_warnings(sys_root=t, live_dir=live_nv, cmdline_path=cmd_norm), [])
+            self.assertIsNone(mod.nvidia_banner_text(sys_root=t, live_dir=live_nv, cmdline_path=cmd_norm))
+            r_ok = subprocess.run(["python3", "-I", py, "--check-nvidia"], env=env_nv,
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
 
 
 CONFIG_FILES = os.path.join(paths.CONFIG, "files")
@@ -1541,7 +1624,8 @@ class GpuDriver(unittest.TestCase):
 
     def test_nvidia_card_on_the_free_driver_removes_it(self):
         # an older card (the live session's "open-source graphics driver" entry): nouveau stays
-        self.pci("0000:01:00.0", "0x10de", "0x030000", "nouveau")
+        self.modaliases(self.SUPPORTED)
+        self.pci("0000:01:00.0", "0x10de", "0x030000", "nouveau", self.OLD_CARD)
         os.makedirs(os.path.join(self.proc, "driver/nvidia/gpus"))   # module loaded, no card bound
         r, calls = self.run_step()
         rec, _log = self.assert_removed(r, calls)
@@ -1626,20 +1710,25 @@ class GpuDriver(unittest.TestCase):
         _r, calls = self.run_step()
         self.assert_kept(calls)
 
-    def test_without_safe_graphics_a_card_with_no_driver_still_removes_it(self):
+    def test_without_safe_graphics_supported_card_with_no_driver_keeps_it(self):
+        # P0-5: Secure Boot MOK / transient load failure on a supported Turing+ card must NOT purge nvidia-driver
         self.modaliases(self.SUPPORTED)
         self.cmdline("BOOT_IMAGE=/casper/vmlinuz boot=casper quiet splash ---")
         self.pci("0000:01:00.0", "0x10de", "0x030000", None, self.CARD)
+        _r, calls = self.run_step()
+        self.assert_kept(calls)
+        rec = self.text("var/lib/nfua-install/gpu-driver.record")
+        self.assertIn("reason supported NVIDIA card (driver not bound in live session)", rec)
+        self.assertNotIn("nomodeset", rec)
+
+    def test_without_safe_graphics_unsupported_card_still_removes_it(self):
+        # Unsupported card (e.g. Pascal / Maxwell) with look-alike kernel cmdline words is still purged
+        self.modaliases(self.SUPPORTED)
+        self.cmdline("boot=casper nomodeset=0 xnomodeset nomodeset2 quiet")
+        self.pci("0000:01:00.0", "0x10de", "0x030000", None, self.OLD_CARD)
         r, calls = self.run_step()
         rec, _log = self.assert_removed(r, calls)
         self.assertFalse([l for l in rec if "Safe Graphics" in l], rec)
-
-    def test_a_look_alike_word_is_not_safe_graphics(self):
-        self.modaliases(self.SUPPORTED)
-        self.cmdline("boot=casper nomodeset=0 xnomodeset nomodeset2 quiet")
-        self.pci("0000:01:00.0", "0x10de", "0x030000", None, self.CARD)
-        r, calls = self.run_step()
-        self.assert_removed(r, calls)
 
     def test_safe_graphics_on_an_unsupported_card_removes_it(self):
         self.modaliases(self.SUPPORTED)
@@ -1650,11 +1739,10 @@ class GpuDriver(unittest.TestCase):
         self.assertTrue([l for l in rec if l.startswith("reason ") and "not a card the image's NVIDIA driver supports" in l],
                         rec)
 
-    def test_safe_graphics_card_on_another_driver_removes_it(self):
-        # nouveau bound although nomodeset was given: the nvidia driver is not missing because of nomodeset
+    def test_safe_graphics_unsupported_card_on_another_driver_removes_it(self):
         self.modaliases(self.SUPPORTED)
         self.cmdline(self.SAFE)
-        self.pci("0000:01:00.0", "0x10de", "0x030000", "nouveau", self.CARD)
+        self.pci("0000:01:00.0", "0x10de", "0x030000", "nouveau", self.OLD_CARD)
         r, calls = self.run_step()
         self.assert_removed(r, calls)
 
@@ -2927,17 +3015,48 @@ class InstallOs(unittest.TestCase):
             return r, [json.loads(l) for l in f]
 
     def test_password_free_sudo(self):
-        r, calls = self.run_it(NFUA_SUDO_OK="1")
+        r, calls = self.run_it(
+            NFUA_SUDO_OK="1",
+            QT_SCREEN_SCALE_FACTORS="2",
+            QT_FONT_DPI="192",
+            QT_AUTO_SCREEN_SCALE_FACTOR="0",
+            QT_QPA_PLATFORMTHEME="qt6ct",
+            XCURSOR_SIZE="48",
+        )
         self.assertEqual(r.returncode, 0)
         self.assertEqual(calls[-1][0], "sudo")
         self.assertIn("calamares", calls[-1])
+        preserve = [a for a in calls[-1] if a.startswith("--preserve-env=")]
+        self.assertEqual(len(preserve), 1, calls[-1])
+        for k in ("QT_SCREEN_SCALE_FACTORS", "QT_FONT_DPI", "QT_AUTO_SCREEN_SCALE_FACTOR",
+                  "QT_QPA_PLATFORMTHEME", "XDG_CONFIG_DIRS", "XCURSOR_SIZE"):
+            self.assertIn(k, preserve[0])
         self.assertNotIn("pkexec", [c[0] for c in calls])
 
     def test_polkit_when_sudo_asks_for_a_password(self):
-        r, calls = self.run_it()
+        r, calls = self.run_it(
+            QT_SCREEN_SCALE_FACTORS="2",
+            QT_FONT_DPI="192",
+            QT_AUTO_SCREEN_SCALE_FACTOR="0",
+            QT_QPA_PLATFORMTHEME="qt6ct",
+            XDG_CONFIG_DIRS="/etc/xdg/xdg-nfua:/etc/xdg",
+            XCURSOR_SIZE="48",
+        )
         self.assertEqual(r.returncode, 0)
         pk = [c for c in calls if c[0] == "pkexec"]
-        self.assertEqual(pk, [["pkexec", "env", "DISPLAY=:123", "XAUTHORITY=", "LANG=C", "calamares"]])
+        self.assertEqual(pk, [[
+            "pkexec", "env",
+            "DISPLAY=:123",
+            "XAUTHORITY=",
+            "LANG=C",
+            "XDG_CONFIG_DIRS=/etc/xdg/xdg-nfua:/etc/xdg",
+            "QT_SCREEN_SCALE_FACTORS=2",
+            "QT_FONT_DPI=192",
+            "QT_AUTO_SCREEN_SCALE_FACTOR=0",
+            "QT_QPA_PLATFORMTHEME=qt6ct",
+            "XCURSOR_SIZE=48",
+            "calamares",
+        ]])
         self.assertNotIn("xmessage", [c[0] for c in calls])
 
     def test_dismissed_or_refused_prompt_is_told(self):
@@ -3073,7 +3192,7 @@ class NfuaRelease(unittest.TestCase):
 
     def test_built_and_lint_clean(self):
         self.assertEqual(debs.lint(self.deb), [])
-        self.assertEqual(os.path.basename(self.deb), "nfua-release_1.5_all.deb")
+        self.assertEqual(os.path.basename(self.deb), "nfua-release_26.04~beta1.2_all.deb")
         self.assertEqual(debs.names(), ["nfua-calamares-settings", "nfua-keyring", "nfua-live",
                                         "nfua-os-desktop", "nfua-os-nvidia", "nfua-release"])
 
@@ -3247,7 +3366,8 @@ class NfuaRelease(unittest.TestCase):
             pkgs_text = "".join(
                 f"Package: {p}\nVersion: 99.0\nArchitecture: amd64\n"
                 f"Filename: pool/{p}.deb\nSize: 10\nDescription: synthetic test package\n\n"
-                for p in ("bash", "sudo", "libc6", "nfua-settings", "python3-nfua-common", "linux-gamecapture")
+                for p in ("bash", "sudo", "libc6", "nfua-settings", "python3-nfua-common",
+                          "python3-nfua-demo", "linux-gamecapture")
             )
             pkg_bytes = pkgs_text.encode("utf-8")
             with open(os.path.join(repo, "dists/resolute/main/binary-amd64/Packages"), "wb") as f:
@@ -3272,7 +3392,8 @@ class NfuaRelease(unittest.TestCase):
                 "-o", "APT::Architectures=amd64",
             ]
             subprocess.run(["apt-get"] + cmd_base + ["update"], check=True, capture_output=True, text=True)
-            targets = ["bash", "sudo", "libc6", "nfua-settings", "python3-nfua-common", "linux-gamecapture"]
+            targets = ["bash", "sudo", "libc6", "nfua-settings", "python3-nfua-common",
+                       "python3-nfua-demo", "linux-gamecapture"]
             pol = subprocess.run(["apt-cache"] + cmd_base + ["policy"] + targets,
                                  check=True, capture_output=True, text=True).stdout
             blocks = {}
@@ -3287,7 +3408,7 @@ class NfuaRelease(unittest.TestCase):
                 txt = "\n".join(blocks[pkg])
                 self.assertIn("Candidate: (none)", txt, (pkg, txt))
                 self.assertRegex(txt, r"\b99\.0\s+-1\b", (pkg, txt))
-            for pkg in ("nfua-settings", "python3-nfua-common", "linux-gamecapture"):
+            for pkg in ("nfua-settings", "python3-nfua-common", "python3-nfua-demo", "linux-gamecapture"):
                 txt = "\n".join(blocks[pkg])
                 self.assertIn("Candidate: 99.0", txt, (pkg, txt))
                 self.assertRegex(txt, r"\b99\.0\s+500\b", (pkg, txt))
@@ -3299,17 +3420,29 @@ class NfuaRelease(unittest.TestCase):
         self.assertEqual(gate.apt_pin_problems(good), [])
         for bad in (
             "",
-            "Package: nfua-* python3-nfua-common linux-gamecapture\nPin: release o=NFUA OS\nPin-Priority: 500\n",
+            "Package: nfua-* python3-nfua-* python3-nfua-common linux-gamecapture\nPin: release o=NFUA OS\nPin-Priority: 500\n",
             "Package: *\nPin: release o=NFUA OS\nPin-Priority: 100\n\n"
-            "Package: nfua-* python3-nfua-common linux-gamecapture\nPin: release o=NFUA OS\nPin-Priority: 500\n",
+            "Package: nfua-* python3-nfua-* python3-nfua-common linux-gamecapture\nPin: release o=NFUA OS\nPin-Priority: 500\n",
             'Package: *\nPin: release o="NFUA OS"\nPin-Priority: -1\n\n'
-            'Package: nfua-* python3-nfua-common linux-gamecapture\nPin: release o="NFUA OS"\nPin-Priority: 500\n',
+            'Package: nfua-* python3-nfua-* python3-nfua-common linux-gamecapture\nPin: release o="NFUA OS"\nPin-Priority: 500\n',
             "Package: *\nPin: release o=NFUA OS\nPin-Priority: -1\n\n"
-            "Package: nfua-* python3-nfua-common\nPin: release o=NFUA OS\nPin-Priority: 500\n",
+            "Package: nfua-* python3-nfua-* python3-nfua-common\nPin: release o=NFUA OS\nPin-Priority: 500\n",
             "Package: *\nPin: release o=NFUA OS\nPin-Priority: -1\n\n"
-            "Package: nfua-* python3-nfua-common linux-gamecapture bash\nPin: release o=NFUA OS\nPin-Priority: 500\n",
+            "Package: nfua-* python3-nfua-common linux-gamecapture\nPin: release o=NFUA OS\nPin-Priority: 500\n",
+            "Package: *\nPin: release o=NFUA OS\nPin-Priority: -1\n\n"
+            "Package: nfua-* python3-nfua-* python3-nfua-common linux-gamecapture bash\nPin: release o=NFUA OS\nPin-Priority: 500\n",
         ):
             self.assertTrue(gate.apt_pin_problems(bad), bad)
+
+    def test_postinst_does_not_resurrect_admin_deleted_files(self):
+        # Debian Policy §10.7.3: if $rec exists (previously deployed) and admin deleted $dst, upgrade keeps it deleted.
+        self.install()
+        self.assertIsNotNone(self.read("/etc/apt/preferences.d/nfuaos-pin"))
+        os.remove(os.path.join(self.root, "etc/apt/preferences.d/nfuaos-pin"))
+        self.script("preinst", "upgrade", "1.5")
+        self.unpack()
+        self.script("postinst", "configure", "1.5")
+        self.assertIsNone(self.read("/etc/apt/preferences.d/nfuaos-pin"))
 
     def test_upgrade_is_idempotent(self):
         self.install()
@@ -3358,22 +3491,22 @@ class NfuaRelease(unittest.TestCase):
             with open(os.path.join(tools, "bin", "chroot"), "w") as f:
                 f.write("#!/bin/sh\nshift\n[ \"$1\" = dpkg-query ] || exit 9\n"
                         "v=\"$NFUA_FAKE_VERSION\"\n"
-                        "if [ \"$v\" = by-pkg ]; then case \" $* \" in *\" nfua-os-nvidia \"*) v=1.0 ;; *) v=1.5 ;; esac; fi\n"
+                        "if [ \"$v\" = by-pkg ]; then case \" $* \" in *\" nfua-os-nvidia \"*) v=26.04~beta1.2 ;; *) v=26.04~beta1.2 ;; esac; fi\n"
                         "printf 'install ok installed %s' \"$v\"\n")
             os.chmod(os.path.join(tools, "bin", "chroot"), 0o755)
             env = {"PATH": os.path.join(tools, "bin") + ":/usr/bin:/bin", "LANG": "C", "NFUA_ISO_CONFIG": paths.CONFIG,
-                   "NFUA_ISO_BUILD": paths.build_dir(), "NFUA_FAKE_VERSION": "1.5"}
+                   "NFUA_ISO_BUILD": paths.build_dir(), "NFUA_FAKE_VERSION": "26.04~beta1.2"}
             r = subprocess.run(["sh", hook, root], env=env, capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("the packages step did not run", r.stderr)
             have = localrepo.write([self.deb])
-            self.assertEqual(have, {"nfua-release": "1.5"})
+            self.assertEqual(have, {"nfua-release": "26.04~beta1.2"})
             r = subprocess.run(["sh", hook, root], env=env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("1 NFUA package(s) installed at the built versions", r.stdout)
             r = subprocess.run(["sh", hook, root], env=dict(env, NFUA_FAKE_VERSION="0.9"), capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("nfua-release 1.5 is not installed", r.stderr)
+            self.assertIn("nfua-release 26.04~beta1.2 is not installed", r.stderr)
             os.makedirs(os.path.join(tools, "debs"))
             nv_meta = debs.build("nfua-os-nvidia", os.path.join(tools, "debs"))
             self.assertEqual(debs.lint(nv_meta), [])
@@ -3950,14 +4083,17 @@ open(out, "w").write(str(len(cached)))
     def test_session_gets_every_hotkey(self):
         import json
         a = self.demo_repo()
+        sess_install = K1_INSTALL.replace("nfua-demo", "nfua-sess").replace("nfua/demo", "nfua/sess")
         b = self.demo_repo("nfua-sess", toml=K2_GOOD.replace('name = "nfua-demo"', 'name = "nfua-sess"')
-                           .replace('key = "<Super>d"', 'key = "<Super>s"'))
+                           .replace('key = "<Super>d"', 'key = "<Super>s"'),
+                           extra={"install.py": sess_install})
         b["session"] = True
         built = self.build([b, a])
         self.assertEqual([c["name"] for _r, c, _d in built], ["nfua-demo", "nfua-sess"])        # the session last
         with open(paths.sub("stage", "nfua-sess", "etc/xdg/xdg-nfua/hotkeys.json")) as f:
             self.assertEqual(sorted(h["key"] for h in json.load(f)), ["<Super>d", "<Super>s"])
-        b2 = self.demo_repo("nfua-sess", toml=K2_GOOD.replace('name = "nfua-demo"', 'name = "nfua-sess"'))
+        b2 = self.demo_repo("nfua-sess", toml=K2_GOOD.replace('name = "nfua-demo"', 'name = "nfua-sess"'),
+                            extra={"install.py": sess_install})
         b2["session"] = True
         with self.assertRaises(runner.BuildError) as e:                                     # both use <Super>d
             self.build([b2, a])
@@ -4112,12 +4248,14 @@ open(out, "w").write(str(len(cached)))
 
     def test_nfua_os_nvidia_metapackage(self):
         from nfua_iso import localrepo
-        want_deps = ["nvidia-driver-595-open", "linux-modules-nvidia-595-open-generic",
-                     "nvidia-settings", "nvidia-prime", "nvidia-vaapi-driver"]
+        want_depends = ["nvidia-settings", "nvidia-prime", "nvidia-vaapi-driver"]
+        want_recommends = ["nvidia-driver-595-open", "linux-modules-nvidia-595-open-generic"]
         nv_list = config.package_list("nvidia")
         nv_meta = config.package_list("nfua-os-nvidia", folder="meta")
-        self.assertEqual(nv_meta, want_deps)
-        self.assertEqual(nv_list, ["nfua-os-nvidia"] + want_deps)
+        nv_rec = config.package_list("nfua-os-nvidia-recommends", folder="meta")
+        self.assertEqual(nv_meta, want_depends)
+        self.assertEqual(nv_rec, want_recommends)
+        self.assertEqual(nv_list, ["nfua-os-nvidia"] + want_recommends + want_depends)
         self.assertNotIn("nfua-os-nvidia", config.package_list("nfua-os-desktop", folder="meta"))
         self.assertNotIn("nfua-os-nvidia", config.packages(config.variant("standard")))
         self.assertIn("nfua-os-nvidia", config.packages(config.variant("nvidia")))
@@ -4129,7 +4267,8 @@ open(out, "w").write(str(len(cached)))
         self.assertEqual(len(idx), 1)
         self.assertEqual(idx[0]["Package"], "nfua-os-nvidia")
         self.assertEqual(idx[0]["Section"], "metapackages")
-        self.assertEqual(idx[0]["Depends"].split(", "), want_deps)
+        self.assertEqual(idx[0]["Depends"].split(", "), want_depends)
+        self.assertEqual(idx[0]["Recommends"].split(", "), want_recommends)
         import shutil
         shutil.rmtree(localrepo.repo_dir(), ignore_errors=True)
 
@@ -4669,7 +4808,8 @@ class Wave3Acceptance(unittest.TestCase):
                 "arc-theme", "mesa-utils", "vulkan-tools", "vainfo", "fonts-noto-cjk"}
         self.assertTrue(want <= all_pkgs, sorted(want - all_pkgs))
         self.assertTrue(want <= meta, sorted(want - meta))
-        self.assertIn("thermald", set(config.package_list("never")))
+        self.assertNotIn("thermald", set(config.package_list("never")))
+        self.assertIn("thermald", base)
 
         unit = os.path.join(paths.CONFIG, "files/common/etc/systemd/system/cups-browsed.service.d/10-nfua-after.conf")
         self.assertFalse(os.path.exists(os.path.join(paths.CONFIG, "files/common/etc/systemd/system/cups-browsed.service")))
@@ -5580,6 +5720,346 @@ class Beta1FinalHardeningTests(unittest.TestCase):
                         tf.addfile(info, _io.BytesIO(payload))
                 with self.assertRaises(runner.BuildError, msg=bad_name):
                     gplsources.verify_nfua_tarballs(bad_dir, check_brand=False)
+
+
+class WaveB3Tests(unittest.TestCase):
+    """Wave B3 hardening checks: Calamares thresholds/emblem/QMP, live zram, guest agents/amdgpu,
+    breaks/triggers/systemd daemon-reload/overlap gate, multi-version apt retention & SHA check,
+    ~beta1.2 ordering, PAM keyring gate, and preserved nfuaos.sources Enabled: yes."""
+
+    def setUp(self):
+        import tempfile
+        self.apps_tmp = tempfile.TemporaryDirectory(prefix="nfua-iso-b3-", dir=paths.build_dir())
+        self.apps = self.apps_tmp.name
+        self._old_apps = os.environ.get("NFUA_ISO_APPS")
+        os.environ["NFUA_ISO_APPS"] = self.apps
+
+    def tearDown(self):
+        if self._old_apps is None:
+            os.environ.pop("NFUA_ISO_APPS", None)
+        else:
+            os.environ["NFUA_ISO_APPS"] = self._old_apps
+        self.apps_tmp.cleanup()
+
+    def _standin(self):
+        return _standin_tree(self)
+
+    def _repo(self, name="nfua-b3demo", toml=K2_GOOD, extra=None):
+        files = {
+            "LICENSE": UNLICENSE,
+            "install.py": K1_INSTALL,
+            "helper.py": "WORD = 'demo'\n",
+            "mode": "\n",
+            "run.py": "__version__ = \"1.0\"\n",
+            "packaging/package.toml": toml,
+            "tests/test_x.py": "x = 1\n",
+            "README.md": "# demo\n",
+        }
+        files.update(extra or {})
+        import shutil
+        shutil.rmtree(os.path.join(self.apps, name), ignore_errors=True)
+        commit = _git_repo(self.apps, name, files)
+        return {
+            "name": name, "package": name, "commit": commit, "stage": "install",
+            "dest": "", "subdir": "", "parts": [], "exclude": ["tests"], "needs": {}, "session": False,
+        }
+
+    def test_calamares_thresholds_emblem_and_live_zram(self):
+        w = _yaml(os.path.join(CAL, "modules", "welcome.conf"))
+        self.assertEqual(w["requirements"]["requiredStorage"], 18)
+        self.assertEqual(w["requirements"]["requiredRam"], 2.8)
+        p = _yaml(os.path.join(CAL, "modules", "partition.conf"))
+        self.assertEqual(p["efi"]["minimumSize"], "96MiB")
+        self.assertEqual(p["efi"]["recommendedSize"], "512MiB")
+        self.assertEqual(p["initialPartitioningChoice"], "none")
+        b = _yaml(os.path.join(CAL, "branding", "nfua", "branding.desc"))
+        emblem = os.path.join(CAL, "branding", "nfua", "nfua-emblem.svg")
+        self.assertTrue(os.path.isfile(emblem))
+        for k in ("productLogo", "productIcon", "productWelcome"):
+            self.assertEqual(b["images"][k], "/etc/calamares/branding/nfua/nfua-emblem.svg")
+            self.assertNotIn("Adwaita", b["images"][k])
+        zram_p = os.path.join(LIVE, "etc", "systemd", "zram-generator.conf")
+        self.assertTrue(os.path.isfile(zram_p))
+        with open(zram_p, encoding="utf-8") as f:
+            ztxt = f.read()
+        self.assertIn("zram-size = min(ram / 2, 4096)", ztxt)
+        self.assertIn("compression-algorithm = zstd", ztxt)
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=paths.build_dir()) as out:
+            for dname in ("nfua-calamares-settings", "nfua-live", "nfua-os-desktop", "nfua-os-nvidia", "nfua-release"):
+                deb = debs.build(dname, out)
+                self.assertEqual(debs.lint(deb), [], dname)
+                self.assertIn("_26.04~beta1.2_", os.path.basename(deb))
+        # Verify dpkg --compare-versions handles upgrade/downgrade vs older 1.x versions cleanly
+        import subprocess
+        for older in ("1.0", "1.1", "1.5"):
+            self.assertEqual(subprocess.call(["dpkg", "--compare-versions", "26.04~beta1.2", "gt", older]), 0)
+        self.assertEqual(subprocess.call(["dpkg", "--compare-versions", "26.04~beta1.2", "lt", "26.04"]), 0)
+        self.assertEqual(subprocess.call(["dpkg", "--compare-versions", "26.04~beta1.2", "gt", "26.04~beta1.1"]), 0)
+        # Preserve HQ override on nfuaos.sources
+        with open(os.path.join(RELEASE, "usr/share/nfua-release/etc/apt/sources.list.d/nfuaos.sources")) as f:
+            self.assertIn("Enabled: yes", f.read())
+
+    def test_guest_agents_and_amdgpu_xorg_conf(self):
+        desk = set(config.package_list("desktop"))
+        for pkg in ("xserver-xorg-video-amdgpu", "xserver-xorg-video-qxl", "xserver-xorg-video-vmware",
+                    "spice-vdagent", "qemu-guest-agent", "open-vm-tools-desktop"):
+            self.assertIn(pkg, desk)
+        amdgpu_cfg = os.path.join(REPO, "debs", "nfua-os-desktop", "usr/share/X11/xorg.conf.d/20-nfua-amdgpu.conf")
+        self.assertTrue(os.path.isfile(amdgpu_cfg))
+        with open(amdgpu_cfg, encoding="utf-8") as f:
+            txt = f.read()
+        self.assertIn('MatchDriver "amdgpu"', txt)
+        self.assertIn('"TearFree" "true"', txt)
+        self.assertIn('"VariableRefresh" "true"', txt)
+
+    def test_breaks_triggers_mode_0644_systemd_reload_and_overlap_gate(self):
+        import subprocess
+        import tarfile
+        import tempfile
+        from nfua_iso import packages, pkgtoml
+        with tempfile.TemporaryDirectory(dir=paths.build_dir()) as out:
+            src = os.path.join(out, "frag")
+            os.makedirs(src)
+            _write(os.path.join(src, "package.toml"), K2_GOOD + 'breaks = ["nfua-old (<< 2.0)"]\n')
+            _write(os.path.join(src, "triggers"), "interest-noawait /usr/share/nfua/icons\n")
+            frags = pkgtoml.fragments(src)
+            self.assertIn("triggers", frags)
+            _write(os.path.join(src, "triggers"), "#!/bin/sh\ninterest-noawait /usr/share/nfua/icons\n")
+            with self.assertRaises(pkgtoml.PackageTomlError):
+                pkgtoml.fragments(src)
+            _write(os.path.join(src, "triggers"), "bogus-directive /x\n")
+            with self.assertRaises(pkgtoml.PackageTomlError):
+                pkgtoml.fragments(src)
+
+        install_units = (
+            "import os, sys\n"
+            "dest = sys.argv[sys.argv.index('--destdir') + 1]\n"
+            "for p in ('usr/lib/systemd/system/nfua-b3demo.service', 'usr/lib/systemd/user/nfua-b3demo.service'):\n"
+            "    fp = os.path.join(dest, p)\n"
+            "    os.makedirs(os.path.dirname(fp), exist_ok=True)\n"
+            "    open(fp, 'w').write('[Unit]\\nDescription=demo\\n')\n"
+        )
+        toml_bt = (
+            K2_GOOD.replace('name = "nfua-demo"', 'name = "nfua-b3demo"')
+            .replace('recommends = ["nfua-explorer"]',
+                     'recommends = ["nfua-explorer"]\nbreaks = ["nfua-legacy (<< 2.0)"]\nreplaces = ["nfua-legacy (<< 2.0)"]')
+        )
+        r1 = self._repo("nfua-b3demo", toml=toml_bt, extra={
+            "install.py": install_units,
+            "packaging/triggers": "interest-noawait /usr/share/nfua/hooks\n",
+        })
+        tree, binds = self._standin()
+        sources.export(r1)
+        out_pkgs = paths.folder("pkgs-b3-test")
+        import shutil
+        shutil.rmtree(out_pkgs, ignore_errors=True)
+        os.makedirs(out_pkgs)
+        (_r, _cfg, deb1), = packages.build_all(None, [r1], out_pkgs, tree=tree, extra_binds=binds)
+        self.assertEqual(debs.lint(deb1), [])
+        raw = subprocess.run(["dpkg-deb", "-f", deb1], capture_output=True, text=True, check=True).stdout
+        ctl = debs.control(raw)
+        self.assertEqual(ctl["Breaks"], "nfua-legacy (<< 2.0)")
+        self.assertEqual(ctl["Replaces"], "nfua-legacy (<< 2.0)")
+        ctrl_tar = subprocess.run(["dpkg-deb", "--ctrl-tarfile", deb1], capture_output=True, check=True).stdout
+        import io
+        with tarfile.open(fileobj=io.BytesIO(ctrl_tar), mode="r:*") as tf:
+            tinfo = tf.getmember("triggers") if "triggers" in tf.getnames() else tf.getmember("./triggers")
+            self.assertEqual(tinfo.mode & 0o777, 0o644)
+            tbody = tf.extractfile(tinfo).read().decode("utf-8")
+            self.assertEqual(tbody, "interest-noawait /usr/share/nfua/hooks\n")
+            self.assertFalse(tbody.startswith("#!"))
+            pinfo = tf.getmember("postinst") if "postinst" in tf.getnames() else tf.getmember("./postinst")
+            pbody = tf.extractfile(pinfo).read().decode("utf-8")
+            self.assertIn("systemctl --system daemon-reload", pbody)
+            self.assertIn('systemctl --machine="${u##*/}@.host" --user daemon-reload', pbody)
+            exec_lines = "\n".join(l for l in pbody.splitlines() if not l.lstrip().startswith("#"))
+            self.assertNotIn("DISPLAY", exec_lines)
+
+        # Missing Breaks+Replaces when moving a path across packages in prev_manifest must fail
+        self.assertEqual(packages._rel_targets("nfua-old(<< 2.0), nfua-alt:amd64 (>= 1.0)"), {"nfua-old", "nfua-alt"})
+        with self.assertRaises(runner.BuildError):
+            packages.check_file_overlaps(
+                [deb1],
+                prev_manifest={"usr/lib/systemd/system/nfua-b3demo.service": "nfua-other"},
+            )
+        # debs.lint() rejects DEBIAN/triggers when mode != 0o644 (e.g. executable 0o755)
+        with tempfile.TemporaryDirectory(dir=paths.build_dir()) as ld:
+            st = os.path.join(ld, "st")
+            subprocess.run(["dpkg-deb", "-R", deb1, st], check=True, capture_output=True)
+            os.chmod(os.path.join(st, "DEBIAN", "triggers"), 0o755)
+            bad_deb = os.path.join(ld, "bad-0755.deb")
+            subprocess.run(["dpkg-deb", "--root-owner-group", "-b", st, bad_deb], check=True, capture_output=True)
+            self.assertTrue(any("triggers: must be mode 0644" in p for p in debs.lint(bad_deb)))
+        # Overlap between two repos in the same build_all run must fail
+        r2 = self._repo(
+            "nfua-b3dup",
+            toml=K2_GOOD.replace('name = "nfua-demo"', 'name = "nfua-b3dup"'),
+            extra={"install.py": install_units},
+        )
+        r2["name"] = "nfua-b3dup"
+        sources.export(r2)
+        with self.assertRaises(runner.BuildError) as err:
+            packages.build_all(None, [r1, r2], out_pkgs, tree=tree, extra_binds=binds)
+        self.assertIn("file overlap", str(err.exception))
+
+    def test_apt_repo_retains_prior_version_and_forbids_sha_mismatch(self):
+        import subprocess
+        import tempfile
+        from nfua_iso import localrepo, release
+        with tempfile.TemporaryDirectory(dir=paths.build_dir()) as d:
+            debs_v1 = os.path.join(d, "v1")
+            debs_v2 = os.path.join(d, "v2")
+            apt_dir = os.path.join(d, "apt")
+            os.makedirs(debs_v1)
+            os.makedirs(debs_v2)
+
+            def make_deb(dest, pkg, ver, payload):
+                st = os.path.join(d, f"stage-{pkg}-{ver}-{payload}")
+                os.makedirs(os.path.join(st, "DEBIAN"), exist_ok=True)
+                os.makedirs(os.path.join(st, "usr/share/doc", pkg), exist_ok=True)
+                _write(os.path.join(st, "usr/share/doc", pkg, "note.txt"), payload + "\n")
+                _write(os.path.join(st, "DEBIAN/control"),
+                       f"Package: {pkg}\nVersion: {ver}\nArchitecture: all\n"
+                       "Maintainer: NFUA OS <hinoobfromua@gmail.com>\nDescription: test pkg\n")
+                out_deb = os.path.join(dest, f"{pkg}_{ver}_all.deb")
+                subprocess.run(["dpkg-deb", "--root-owner-group", "-b", st, out_deb], check=True, capture_output=True)
+                return out_deb
+
+            make_deb(debs_v1, "nfua-retdemo", "1.0", "one")
+            release.build_apt_repo(debs_v1, apt_dir, sign=False)
+            make_deb(debs_v2, "nfua-retdemo", "2.0", "two")
+            release.build_apt_repo(debs_v2, apt_dir, sign=False)
+            idx_p = os.path.join(apt_dir, "dists/resolute/main/binary-amd64/Packages")
+            with open(idx_p, encoding="utf-8") as f:
+                stanzas = [debs.control(b) for b in f.read().split("\n\n") if b.strip()]
+            vers = [s["Version"] for s in stanzas if s["Package"] == "nfua-retdemo"]
+            self.assertEqual(set(vers), {"2.0", "1.0"})
+
+            # Reject reusing an existing (package, version) with different SHA-256
+            debs_bad = os.path.join(d, "bad")
+            os.makedirs(debs_bad)
+            make_deb(debs_bad, "nfua-retdemo", "2.0", "tampered")
+            with self.assertRaises(runner.BuildError) as e:
+                release.build_apt_repo(debs_bad, apt_dir, sign=False)
+            self.assertIn("different SHA-256", str(e.exception))
+            self.assertEqual(release._cmp_deb_version("0:1.0", "1.0"), 0)
+            self.assertEqual(release._cmp_deb_version("1.0", "0:1.0"), 0)
+
+    def test_gate_pam_keyring_and_qmp_click_flag(self):
+        import subprocess
+        self.assertTrue(gate._valid_live_zram("# live\n[zram0]\nzram-size = min(ram / 2, 4096)\ncompression-algorithm = zstd\n"))
+        self.assertFalse(gate._valid_live_zram("# zram-size = min(ram / 2, 4096)\n# compression-algorithm = zstd\n"))
+        self.assertFalse(gate._valid_live_zram("[zram0]\nzram-size = min(ram / 2, 4096)\ncompression-algorithm = zstd\nzram-size = 16384\n"))
+        self.assertEqual(
+            gate.pam_keyring_problems(
+                {"libpam-gnome-keyring"},
+                b"-auth optional pam_gnome_keyring.so\n-session optional pam_gnome_keyring.so auto_start\n",
+            ),
+            [],
+        )
+        self.assertEqual(len(gate.pam_keyring_problems(set(), b"auth optional pam_gnome_keyring.so\n")), 2)
+        with open(os.path.join(REPO, "tests", "install.sh"), encoding="utf-8") as f:
+            inst_sh = f.read()
+        self.assertIn("--disk-gb", inst_sh)
+        self.assertIn("--click 120:655,331", inst_sh)
+        r = subprocess.run([os.path.join(REPO, "nfua-iso"), "qemu", "--help"], capture_output=True, text=True, check=True)
+        self.assertIn("--click", r.stdout)
+        self.assertIn("--iso", r.stdout)
+        self.assertIn("--net", r.stdout)
+
+    def test_wave_e_upgrade_gate_session_start_and_pins(self):
+        import subprocess
+        import tempfile
+        import unittest.mock
+        from nfua_iso import qemu
+
+        # 1. Zero __pycache__ under debs/
+        debs_root = os.path.join(REPO, "debs")
+        pycaches = [os.path.join(d, n) for d, dirs, _fs in os.walk(debs_root) for n in dirs if n == "__pycache__"]
+        self.assertEqual(pycaches, [], f"unexpected __pycache__ in debs/: {pycaches}")
+
+        # 2. session-start nfua.test= regex matches word-start only
+        ss = os.path.join(LIVE, "usr", "libexec", "nfua-live", "session-start")
+        with open(ss, encoding="utf-8") as f:
+            ss_text = f.read()
+        self.assertIn("grep -qE '(^|[[:space:]])nfua\\.test=' /proc/cmdline", ss_text)
+        rx = r"(^|[[:space:]])nfua\.test="
+        for cmdline, want in (
+            ("boot=casper nfua.test=install quiet", 0),
+            ("nfua.test=inspect boot=casper", 0),
+            ("boot=casper foo_nfua.test=1", 1),
+            ("boot=casper quiet", 1),
+        ):
+            rc = subprocess.run(["grep", "-qE", rx], input=cmdline, text=True).returncode
+            self.assertEqual(rc, want, cmdline)
+
+        # 3. upgrade-beta1.1-to-1.2.sh executable, valid sh syntax, and required assertions
+        up_sh = os.path.join(REPO, "tests", "upgrade-beta1.1-to-1.2.sh")
+        self.assertTrue(os.access(up_sh, os.X_OK), "upgrade-beta1.1-to-1.2.sh must be executable")
+        subprocess.run(["sh", "-n", up_sh], check=True)
+        with open(up_sh, encoding="utf-8") as f:
+            up_text = f.read()
+        for tok in ("--iso", "--apt-dir", "--disk-gb", "--reuse-disk", "10.0.2.2:",
+                    "nfua-osd", "nfua-os-desktop", "nfua-release", "python3-nfua-common",
+                    "Enabled: yes", "0:0:755"):
+            self.assertIn(tok, up_text)
+
+        # 4. qemu.boot supports custom iso= and net="user"
+        with tempfile.TemporaryDirectory(dir=paths.build_dir()) as d:
+            fake_iso = os.path.join(d, "beta1.1.iso")
+            open(fake_iso, "wb").close()
+            captured = {}
+
+            class FakeProc:
+                returncode = 0
+                pid = 999999
+
+                def poll(self):
+                    return None
+
+                def wait(self, timeout=None):
+                    return 0
+
+            class FakeQMP:
+                def __init__(self, path, proc=None):
+                    pass
+
+                def cmd(self, name, **args):
+                    if name == "screendump":
+                        open(args["filename"], "wb").close()
+                    return {"return": {}}
+
+                def close(self):
+                    pass
+
+            def fake_popen(args, **kw):
+                captured["args"] = args
+                ser = args[args.index("-serial") + 1].removeprefix("file:")
+                with open(ser, "wb"):
+                    pass
+                return FakeProc()
+
+            with unittest.mock.patch.object(qemu.subprocess, "Popen", side_effect=fake_popen), \
+                 unittest.mock.patch.object(qemu, "QMP", FakeQMP), \
+                 unittest.mock.patch.object(qemu, "_wait_until"):
+                res = qemu.boot(config.variant("standard"), firmware="bios", name="unit-net-test",
+                                iso=fake_iso, net="user", shots=[1], seconds=2)
+            self.assertTrue(res["ok"])
+            self.assertIn("user,model=virtio-net-pci", captured["args"])
+            self.assertTrue(any(fake_iso in a for a in captured["args"]))
+
+        # 5. Pinned commits in config/repos.toml exist in sibling checkouts (when present)
+        for r in sources.repos():
+            try:
+                repo_dir = sources.repo_dir(r["name"])
+            except runner.BuildError:
+                continue
+            chk = subprocess.run(["git", "-C", repo_dir, "cat-file", "-t", r["commit"]],
+                                 capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, f"{r['name']}: missing pinned commit {r['commit']}")
+            self.assertEqual(chk.stdout.strip(), "commit")
+
 
 
 if __name__ == "__main__":

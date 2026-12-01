@@ -15,6 +15,8 @@ is shown and respected: Welcome then never adds a switch-key option of its own.
 import os
 import re
 
+from nfua_common import paths
+
 from . import safety
 
 RULES = "/usr/share/X11/xkb/rules/evdev.lst"
@@ -48,7 +50,7 @@ TOOL_RE = re.compile(r"(layout|xkb|keymap|setxkbmap)", re.I)
 
 # ------------------------------------------------------------------ the rules file
 def rules_path():
-    return os.environ.get("NFUA_WELCOME_XKB_RULES") or RULES
+    return paths.test_env("NFUA_WELCOME_XKB_RULES") or RULES
 
 
 POPULAR_LAYOUTS = (
@@ -155,7 +157,7 @@ def session_now():
 
 
 def system_keyboard_path():
-    return os.environ.get("NFUA_WELCOME_SYSTEM_KEYBOARD") or SYSTEM_KEYBOARD
+    return paths.test_env("NFUA_WELCOME_SYSTEM_KEYBOARD") or SYSTEM_KEYBOARD
 
 
 def system_default(path=None):
@@ -247,7 +249,7 @@ def _starts(keys):
 
 
 def proc_root():
-    return os.environ.get("NFUA_WELCOME_PROC") or "/proc"
+    return paths.test_env("NFUA_WELCOME_PROC") or "/proc"
 
 
 def _processes():

@@ -33,8 +33,10 @@ import sys
 TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "templates", "package.toml")
 WIRE_TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "templates", "wire.py")
 FILE = os.path.join("packaging", "package.toml")
-SCRIPTS = ("preinst", "postinst", "prerm", "postrm")
-RELATIONS = ("depends", "recommends", "suggests", "conflicts", "replaces", "provides", "enhances")
+SCRIPTS = ("preinst", "postinst", "prerm", "postrm", "triggers")
+TRIGGER_DIRECTIVES = frozenset({"interest", "interest-await", "interest-noawait",
+                                "activate", "activate-await", "activate-noawait"})
+RELATIONS = ("depends", "recommends", "suggests", "conflicts", "breaks", "replaces", "provides", "enhances")
 ARCHES = ("all", "amd64")
 # key -> (kind, required, default). 0.2.42 follow-up: the same rules as the ISO pipeline's reader
 # (nfua-iso nfua_iso/pkgtoml.py at 1a72f5d): description REQUIRED, optional `main`.
@@ -265,9 +267,29 @@ def _sh_check(path):
     return None if r.returncode == 0 else (r.stderr.strip() or "syntax error")
 
 
+def _triggers_check(path):
+    """None when PATH is valid UTF-8 Debian dpkg trigger directives (deb-triggers(5)), else error."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        return "cannot be read (%s)" % (e.strerror or e)
+    except UnicodeDecodeError:
+        return "not UTF-8 text"
+    for lineno, line in enumerate(lines, 1):
+        body = line.split("#", 1)[0].strip()
+        if not body:
+            continue
+        parts = body.split()
+        if len(parts) != 2 or parts[0] not in TRIGGER_DIRECTIVES:
+            return "line %d: invalid dpkg trigger directive %r" % (lineno, body)
+    return None
+
+
 def check_repo(repo):
-    """The packaging folder of REPO: package.toml against the schema, only known script parts next
-    to it, each part parses as POSIX sh. {"file", "data", "problems", "warnings", "scripts"}."""
+    """The packaging folder of REPO: package.toml against the schema, only known script parts (or
+    dpkg triggers) next to it, each script part parses as POSIX sh. {"file", "data", "problems",
+    "warnings", "scripts"}."""
     folder = os.path.join(repo, "packaging")
     path = os.path.join(folder, "package.toml")
     if os.path.isfile(repo) and repo.endswith(".toml"):
@@ -286,6 +308,11 @@ def check_repo(repo):
                 problems.append("packaging/%s: must be a regular file" % n)
                 continue
             scripts.append(n)
+            if n == "triggers":
+                why = _triggers_check(p)
+                if why:
+                    problems.append("packaging/%s: %s" % (n, why))
+                continue
             why = _sh_check(p)
             if why:
                 problems.append("packaging/%s: not POSIX sh (%s)" % (n, why))

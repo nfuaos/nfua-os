@@ -472,15 +472,16 @@ def _slug(name):
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "game"
 
 
-def running_appids(proc="/proc"):
-    """App ids of Steam games running now (Steam's reaper carries `AppId=<id>` on its command line)."""
-    out = set()
+def running_appid_pids(appid=None, proc="/proc"):
+    """{appid: [pid, ...]} of Steam games running now (or [pid, ...] when appid is given)."""
+    out = {}
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
-        return out
+        return [] if appid is not None else out
     uid = os.getuid()
     marker = os.environ.get("NFUA_GAMES_APPID_MARKER", "").encode()    # tests: only their own stand-in games
+    want = str(appid) if appid is not None else None
     for p in pids:
         try:
             if os.stat(os.path.join(proc, p)).st_uid != uid:
@@ -494,9 +495,14 @@ def running_appids(proc="/proc"):
         for part in cmd.split(b"\0"):
             if part.startswith(b"AppId="):
                 v = part[6:].decode("ascii", "replace")
-                if v.isdigit():
-                    out.add(v)
-    return out
+                if v.isdigit() and (want is None or v == want):
+                    out.setdefault(v, []).append(int(p))
+    return out.get(want, []) if want is not None else out
+
+
+def running_appids(proc="/proc"):
+    """App ids of Steam games running now (Steam's reaper carries `AppId=<id>` on its command line)."""
+    return set(running_appid_pids(proc=proc))
 
 
 def steam_pids(proc="/proc"):

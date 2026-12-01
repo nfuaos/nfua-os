@@ -7,14 +7,26 @@ $NFUA_INSTALL_ROOT (only used for the package-list folder's time)."""
 import os
 import re
 import subprocess
+import sys
 
 from nfua_install import aptplan
 
 LISTS = "/var/lib/apt/lists"
+_TEST_MARKERS = ("NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY")
+
+
+def _allow_test_switches():
+    if not any(os.environ.get(m) for m in _TEST_MARKERS):
+        return False
+    raw = (sys.argv[0] if sys.argv else "") or ""
+    if not raw or raw in ("-c", "-m", "-"):
+        main = sys.modules.get("__main__")
+        raw = getattr(main, "__file__", "") or ""
+    return not (raw and os.path.realpath(raw).startswith("/usr/"))
 
 
 def root():
-    return os.environ.get("NFUA_INSTALL_ROOT", "")
+    return os.environ.get("NFUA_INSTALL_ROOT", "") if _allow_test_switches() else ""
 
 
 def _run(argv, timeout=120):

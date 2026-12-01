@@ -45,12 +45,12 @@ LIB_NAMES = re.compile(r"^(lib|gir1\.2-|python3-|fonts-|language-pack-|hyphen-|q
 # Core non-removable desktop shell packages: hidden from the default user Uninstall list
 # (treated as system components and protected in protected.toml so the shell cannot be broken).
 CORE_SHELL_PACKAGES = frozenset({
-    "nfua-actioncenter", "nfua-alttab", "nfua-backgrounds", "nfua-boot-splash",
+    "nfua-accounts", "nfua-actioncenter", "nfua-alttab", "nfua-backgrounds", "nfua-boot-splash",
     "nfua-cad", "nfua-clipboard", "nfua-cursors", "nfua-desktop",
     "nfua-edge-grab", "nfua-explorer", "nfua-filedialog", "nfua-frames",
     "nfua-greeter", "nfua-hwsetup", "nfua-install", "nfua-keys",
     "nfua-lockscreen", "nfua-network", "nfua-os-desktop", "nfua-osd",
-    "nfua-power", "nfua-programs", "nfua-release", "nfua-run",
+    "nfua-polkit-agent", "nfua-power", "nfua-programs", "nfua-release", "nfua-run",
     "nfua-scroll", "nfua-search", "nfua-security", "nfua-session",
     "nfua-settings", "nfua-shell", "nfua-startmenu", "nfua-taskbar",
     "nfua-taskmgr", "nfua-theme", "nfua-tray", "nfua-window-memory",

@@ -24,17 +24,18 @@ from nfua_common.testing.check import Checks  # noqa: E402
 
 PKG = "nfua-osd"
 APP_DIR = "/usr/lib/nfua/" + PKG
-ARCH = "all"
+ARCH = "amd64"
 MUST = ["/usr/bin/nfua-osd", "/etc/xdg/xdg-nfua/autostart/nfua-osd.desktop", APP_DIR + "/assets/slots.json"] + [
     APP_DIR + "/" + n for n in ("run.py", "wire.py", "osd.py", "audio.py", "backlight.py", "bar.py", "glyphs.py",
                                 "media.py", "nightlight.py", "radios.py", "touchpad.py", "install.py")]
 # every staged file is one of these (prefixes): the code folder, the package's commands and entries
 ALLOWED = (APP_DIR + "/", "/usr/bin/nfua-osd", "/etc/xdg/xdg-nfua/autostart/nfua-osd.desktop")
-NOT_SHIPPED = (APP_DIR + "/packaging/", APP_DIR + "/.git", APP_DIR + "/tests/", APP_DIR + "/README.md")
+NOT_SHIPPED = (APP_DIR + "/packaging/", APP_DIR + "/native/", APP_DIR + "/build/",
+               APP_DIR + "/.git", APP_DIR + "/tests/", APP_DIR + "/README.md")
 AUTOSTART = {"nfua-osd": {"Exec": "nfua-osd --daemon", "OnlyShowIn": "XFCE;", "NoDisplay": "true",
                           "StartupNotify": "false", "Type": "Application"}}
 DESKTOP = {}                    # menu entries: {file name: {key: value}}
-WRAPPERS = {"/usr/bin/nfua-osd": APP_DIR + "/run.py"}
+ELFS = {"/usr/bin/nfua-osd": APP_DIR + "/run.py"}
 HOTKEYS = {"XF86AudioRaiseVolume": "nfua-osd volume up", "XF86AudioLowerVolume": "nfua-osd volume down",
            "XF86AudioMute": "nfua-osd volume mute", "XF86AudioPrev": "nfua-osd media prev",
            "XF86AudioPlay": "nfua-osd media play", "XF86AudioNext": "nfua-osd media next",
@@ -88,12 +89,12 @@ def main():
             got = desktop_keys(p) if os.path.isfile(p) else {}
             for k, v in want.items():
                 t.eq(got.get(k), v, "%s: %s=%s" % (os.path.basename(path), k, v))
-        for w, target in WRAPPERS.items():
+        for w, target in ELFS.items():
             p = run.dest + w
-            text = open(p, encoding="utf-8").read() if os.path.isfile(p) else ""
-            t.ok(text.startswith("#!") and target in text and os.access(p, os.X_OK),
-                 "%s is an executable wrapper of %s" % (w, target), text[:200])
-            t.ok(target in staged, "the wrapper's target %s is staged" % target)
+            head = open(p, "rb").read(4) if os.path.isfile(p) else b""
+            t.ok(head == b"\x7fELF" and os.access(p, os.X_OK),
+                 "%s is an executable ELF dispatcher for %s" % (w, target))
+            t.ok(target in staged, "the dispatcher's target %s is staged" % target)
         for name, sizes in ICONS.items():
             for size, src in sizes.items():
                 dest = "/usr/share/icons/hicolor/%dx%d/apps/%s.png" % (size, size, name)

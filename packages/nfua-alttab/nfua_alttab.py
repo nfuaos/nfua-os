@@ -339,7 +339,11 @@ def _daemon_types():
             self.pump()
 
         def is_locked(self):
-            return bool((self.lockwatch and self.lockwatch.locked) or lockwatch.is_session_locked())
+            if lockwatch._allow_override(os.environ, None) and os.environ.get("NFUA_LOCK_STATE") is not None:
+                return lockwatch.is_session_locked()
+            if self.lockwatch is not None:
+                return self.lockwatch.is_locked() or lockwatch._lockscreen_marker_up(os.environ)
+            return lockwatch.is_session_locked()
 
         def _on_lock(self, _reason=""):
             self.tv.close()
@@ -540,9 +544,9 @@ def _daemon_types():
 
         # ---- a switch ------------------------------------------------------------------------
         def begin(self, back, sticky, when):
+            t0 = time.perf_counter()
             if self.tv.is_open or self.is_locked():
                 return
-            t0 = time.perf_counter()
             wins = self.windows.list(self.cfg["this_workspace_only"])
             if not wins:
                 return
@@ -580,6 +584,22 @@ def _daemon_types():
             if self.session is not None and not self.session.shown:
                 self.show()
 
+        def _watch_candidates(self, wins, tiles=None):
+            """Shown window tiles that need live Composite redirect (skipping fullscreen/bypass/minimized,
+            and reusing cached thumbnails under uncomposited X11 when a fullscreen/bypass window is active)."""
+            shown = wins if tiles is None else [w for w, _t in zip(wins, tiles)]
+            composited = bool(getattr(self.x, "compositor_running", lambda: False)())
+            active_win = next((w for w in wins if w.xid == self.windows.active), None)
+            reuse_cached = (not composited) and bool(active_win and (active_win.fullscreen or active_win.bypass))
+            watched = self.thumbs.watched
+            cache = self.thumbs.cache
+            return [
+                w for w in shown
+                if w.mapped and not w.minimized and not w.fullscreen and not w.bypass
+                and w.xid not in watched
+                and not (reuse_cached and w.xid in cache)
+            ]
+
         def show(self):
             s = self.session
             if self.is_locked():
@@ -594,14 +614,19 @@ def _daemon_types():
             self.icons.prune(alive)
             self.panel.set_tiles(s.wins, s.sel, s.snap["free"] if s.snap else None)
             if not s.snap and s.wins[0].xid == self.windows.active and s.wins[0].mapped:
-                self.thumbs.snapshot(s.wins[0], *self.panel.thumb_box(0))      # it is in front: read it as shown
+                w0 = s.wins[0]
+                need_snap = w0.xid not in self.thumbs.cache or (
+                    not w0.fullscreen and not w0.bypass and not (self.cfg["live"] and self.thumbs.live)
+                )
+                if need_snap:
+                    self.thumbs.snapshot(w0, *self.panel.thumb_box(0))      # it is in front: read it as shown
             self.panel.on_first_paint = self._first_paint
             self.panel.show()
             if s.grabbed:
                 QApplication.sync()
                 s.grabbed = self.x.grab_keyboard(0, int(self.panel.winId()))
             if self.cfg["live"] and self.thumbs.live:
-                s.queue = [w for w in s.wins if w.mapped]
+                s.queue = self._watch_candidates(s.wins, self.panel.tiles)
                 s.timers.append(self._every(16, self._live))
             self.drain_soon()
 
@@ -742,9 +767,9 @@ def _daemon_types():
             ids = [w.xid for w in wins]
             s.sel = ids.index(sel_xid) if sel_xid in ids else min(s.sel, len(wins) - 1)
             s.wins = wins
-            s.queue = [w for w in wins if w.mapped and w.xid not in self.thumbs.watched] \
-                if self.cfg["live"] and self.thumbs.live else []
             self.panel.set_tiles(wins, s.sel, s.snap["free"] if s.snap else None)
+            s.queue = self._watch_candidates(wins, self.panel.tiles) \
+                if self.cfg["live"] and self.thumbs.live else []
             QTimer.singleShot(30, self.panel.pointer_moved)
 
         # ---- Snap Assist ------------------------------------------------------------------------

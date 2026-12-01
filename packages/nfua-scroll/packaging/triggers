@@ -1,0 +1,3 @@
+interest-noawait /usr/lib/xorg/modules
+interest-noawait /usr/lib/xorg/modules/input
+interest-noawait /usr/lib/x86_64-linux-gnu/libinput.so.10

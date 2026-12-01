@@ -182,6 +182,38 @@ def night_light():
     ]
 
 
+def _display_vrr():
+    """Explicit VRR / adaptive sync toggle on the Display page (hidden when unsupported, reflects Xorg block)."""
+    import display
+    has_vrr = display.vrr_supported()
+    blk = display.xorg_vrr_block()
+    if not has_vrr:
+        if blk["blocked"]:
+            return [
+                header("Variable refresh rate"),
+                note("Variable refresh rate is disabled at X startup by a system xorg.conf.d configuration file.",
+                     key="display.vrr-xorg-note"),
+            ]
+        return []
+    if blk["blocked"]:
+        desc = ("Blocked at X startup by a system xorg.conf.d configuration file; turning it on here applies to "
+                "this session only without modifying that file. Your monitor's own variable-refresh setting must match.")
+    else:
+        desc = ("Matches your monitor's refresh rate to game frame rates (adaptive sync / VRR) to reduce tearing. "
+                "Your monitor's own variable-refresh setting must match.")
+    reload_text = ("gsync on | off, at once; lasts until log-off"
+                   if display.nvidia_driver() and display.tool("gsync") else "at once")
+    return [
+        header("Variable refresh rate"),
+        toggle("Variable refresh rate", lambda: display.gsync_status()["on"], display.gsync_set, key="display.vrr",
+               desc=desc,
+               stored=("Blocked at X startup (xorg.conf.d)" if blk["blocked"]
+                       else "Driver / X11 VRR state (display-vrr.json)"),
+               reload=reload_text,
+               keywords="variable refresh rate adaptive sync vrr gsync freesync"),
+    ]
+
+
 def display():
     def brightness(win):
         import brightnesspage
@@ -209,6 +241,7 @@ def display():
              desc="Ends this session after you confirm: save your work first."),
         custom("Display resolution and refresh rate", mode, key="display-resolution",
                keywords="display resolution refresh rate hz mode monitor keep these display settings revert"),
+    ] + _display_vrr() + [
         header("Multiple displays"),
         link("Project to a second screen or TV (Win+P)", _project_open, key="display.project",
              desc="PC screen only, Duplicate, Extend or Second screen only, each with the 15-second keep-or-revert question.",
@@ -312,8 +345,9 @@ def advanced_display():
         link("Mouse", lambda: ("page", "mouse"), key="display-mouse", desc="Pointer speed and acceleration.",
              keywords="mouse pointer"),
     ] + ([link("Graphics driver settings", launcher("nvidia-settings"), key="display-nvidia",
-               desc="The driver's own window. Leave variable refresh to its switch on this page: it is blocked in "
-                    "the X configuration, and that switch is the one way it is allowed on.",
+               desc=("The driver's own window. Variable refresh is blocked at X startup by a system "
+                     "xorg.conf.d file; use the switch on this page to toggle it for this session."
+                     if display.xorg_vrr_block()["blocked"] else "The driver's own window."),
                keywords="nvidia settings graphics driver")]
          if has_nv else []) + [
         link("Xfce display settings", launcher("xfce4-display-settings"), key="display-xfce",
@@ -332,13 +366,16 @@ def advanced_display():
 
 def _vrr(display):
     """The variable refresh switch: shown when `gsync` or a native VRR backend is available."""
+    blk = display.xorg_vrr_block()
     reload_text = ("gsync on | off, at once; lasts until log-off"
-                   if display.nvidia_driver() and display.tool("gsync") else "at once; lasts until log-off")
+                   if display.nvidia_driver() and display.tool("gsync") else "at once")
+    stored_text = ("X server state; blocked at start by a file in the X configuration (xorg.conf.d)"
+                   if blk["blocked"] else "X server / display driver VRR state (display-vrr.json)")
     return [header("Variable refresh rate"),
             toggle("Variable refresh rate", lambda: display.gsync_status()["on"], display.gsync_set, key="gsync",
                    desc="The monitor's own variable-refresh switch (in its menu) must match. Changing that switch "
                         "while the desktop runs can black out the screen.",
-                   stored="X server state; blocked at start by a file in the X configuration (xorg.conf.d)",
+                   stored=stored_text,
                    reload=reload_text,
                    keywords="gsync g-sync vrr freesync variable refresh adaptive sync")]
 
@@ -863,25 +900,62 @@ def _minutes(m):
 def power_sleep():
     """System > Power & sleep through nfua-power (--status / --set); "Additional power settings"
     opens nfua-power's own window (Power Options)."""
+    import pages.laptop as laptop
+
     opts = [(m, _minutes(m)) for m in POWER_MINUTES]
 
-    def suspend_reason():
+    def power_caps():
         try:
-            cs = POWER.status().get("can_suspend")
+            st = POWER.status()
+            return st.get("can_suspend"), st.get("can_hibernate")
         except store.Missing:
-            return None
-        return None if cs == "yes" else "this PC cannot sleep, so the sleep timer is not offered"
+            return None, None
 
-    why = suspend_reason()
-    return [
-        header("Screen"),
-        POWER.choice("When plugged in, turn off after", opts, "display_off", reload="nfua-power takes it at once",
-                     keywords="screen off display timeout blank monitor turn off after"),
-        header("Sleep"),
-        POWER.choice("When plugged in, PC goes to sleep after", opts, "sleep_after", reload="nfua-power takes it at once",
+    cs, ch = power_caps()
+    why = None if (cs is None or cs == "yes") else "this PC cannot sleep, so the sleep timer is not offered"
+    has_bat = laptop.has_battery()
+
+    items = [header("Screen")]
+    if has_bat:
+        items.append(POWER.choice("On battery power, turn off after", opts, "display_off_battery",
+                                  reload="nfua-power takes it at once",
+                                  keywords="battery screen off display timeout blank monitor turn off after"))
+    items.append(POWER.choice("When plugged in, turn off after", opts, "display_off",
+                              reload="nfua-power takes it at once",
+                              keywords="screen off display timeout blank monitor turn off after"))
+    items.append(header("Sleep"))
+    if has_bat:
+        items.append(
+            POWER.choice("On battery power, PC goes to sleep after", opts, "sleep_after_battery",
+                         reload="nfua-power takes it at once",
+                         keywords="battery sleep suspend timeout idle", readonly=why) if why is None else
+            value("On battery power, PC goes to sleep after", lambda: "Never", key="power.sleep_after_battery",
+                  readonly=why, keywords="battery sleep suspend timeout idle")
+        )
+    items.append(
+        POWER.choice("When plugged in, PC goes to sleep after", opts, "sleep_after",
+                     reload="nfua-power takes it at once",
                      keywords="sleep suspend timeout idle", readonly=why) if why is None else
         value("When plugged in, PC goes to sleep after", lambda: "Never", key="power.sleep_after", readonly=why,
-              keywords="sleep suspend timeout idle"),
+              keywords="sleep suspend timeout idle")
+    )
+    if has_bat:
+        lid_opts = [("nothing", "Do nothing")]
+        if cs not in ("no", "na"):
+            lid_opts.append(("sleep", "Sleep"))
+        if ch not in ("no", "na"):
+            lid_opts.append(("hibernate", "Hibernate"))
+        lid_opts += [("shutdown", "Shut down"), ("display_off", "Turn off the display")]
+        items += [
+            header("Lid"),
+            POWER.choice("When I close the lid (on battery)", lid_opts, "lid_battery",
+                         reload="nfua-power takes it at once",
+                         keywords="lid close battery sleep hibernate shut down do nothing display"),
+            POWER.choice("When I close the lid (plugged in)", lid_opts, "lid",
+                         reload="nfua-power takes it at once",
+                         keywords="lid close plugged in sleep hibernate shut down do nothing display"),
+        ]
+    items += [
         header("Wake-up"),
         POWER.toggle("Password protection on wakeup", "wakeup_password", reload="nfua-power takes it at once",
                      desc="On: the lock screen locks before the PC sleeps, so waking it up asks for your password. "
@@ -892,6 +966,7 @@ def power_sleep():
              desc="Power plans and what the power buttons do.",
              keywords="power options plan power button powercfg"),
     ]
+    return items
 
 
 SOUND_HOOK = Hook(on_path("nfua-sound"), where="settings", eq=True, prefix="sound.",
@@ -957,7 +1032,8 @@ def sound_page():
 
 
 PAGES = [
-    Page("display", "Display", 0xE7F4, display, "brightness gsync compositor resolution monitor"),
+    Page("display", "Display", 0xE7F4, display,
+         "brightness gsync compositor resolution monitor variable refresh rate adaptive sync vrr freesync"),
     Page("advanced-display", "Advanced display", 0xE7F8, advanced_display,
          "advanced display monitor resolution refresh rate hz input lag latency g-sync gsync vrr compositor vsync "
          "sync to vblank allow flipping nvidia driver gpu power cap frame cap fps scale colour format",
@@ -967,7 +1043,8 @@ PAGES = [
     Page("sound", "Sound", 0xE767, sound_page,
          "sound audio master volume mute speakers headphones output input microphone mic device level mixer",
          aliases=("audio", "volume")),
-    Page("powersleep", "Power & sleep", 0xE7E8, power_sleep, "power sleep screen off display timeout",
+    Page("powersleep", "Power & sleep", 0xE7E8, power_sleep,
+         "power sleep screen off display timeout battery lid close plugged in hibernate shut down do nothing",
          aliases=("power-sleep", "powersleep-settings")),
     Page("storage", "Storage", 0xEDA2, storage_page,
          "disks drives space free used health smart temperature shares backups", aliases=("storagesense", "disks")),

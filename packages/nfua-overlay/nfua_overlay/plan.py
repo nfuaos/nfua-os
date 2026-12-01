@@ -285,14 +285,17 @@ def describe(s, env=None, display=None, size=None, ring="RING", resolve=True):
     from . import gpuinfo
     card = gpuinfo.summary(env)
     use_gsr = s.get("backend") != "ffmpeg" and bool(exe) and (s.get("backend") == "gsr" or gsr_ok(env))
+    eff_secs, was_capped, cap_bytes = capped_replay_seconds(s, env)
+    eff_bytes = int(bytes_per_second(s) * (eff_secs + SEGMENT_SECONDS))
     out = {"backend": "gsr" if use_gsr else "ffmpeg", "gsr": exe,
            "source": "focused window" if use_gsr else "whole screen",
            "display": display, "screen": list(size) if size else None, "fps": int(s["fps"]),
            "size": list(out_size(size, s["resolution"])) if size else None,
            "encoder": enc, "codec": used, "encoder_note": note, "bitrate_mbit": s["bitrate_now"], "quality": s["quality"],
            "tracks": [{k: t[k] for k in ("name", "title", "channels", "source")} for t in tl],
-           "ring_seconds": s["replay_seconds"],
-           "ring_bytes_estimate": ring_bytes(s), "argv": None,
+           "ring_seconds": eff_secs, "ring_requested_seconds": s["replay_seconds"],
+           "ring_bytes_estimate": eff_bytes, "ring_ram_cap_bytes": cap_bytes,
+           "ring_capped": was_capped, "argv": None,
            "gpu": {"vendor": card["capture_vendor"] if use_gsr else vendor_of(card),
                    "encoding": ("gpu-screen-recorder on " + card["capture_vendor"]) if use_gsr else
                    ("Intel QSV" if enc.endswith("_qsv") else {"nvenc": "NVENC", "vaapi": "VAAPI"}.get(card["encode"], "processor"))
@@ -302,7 +305,7 @@ def describe(s, env=None, display=None, size=None, ring="RING", resolve=True):
     if use_gsr and size:
         out["argv"] = gsr.argv(s, size, "<clips>/.nfua-overlay-incoming/replay", "<clips>/.nfua-overlay-incoming/recording",
                                [x for x in ((s["desktop_source"] or "default_output") if s["desktop_audio"] else None,
-                                            gsr.MIC_NODE if s["mic"] else None) if x], exe, s["replay_seconds"],
+                                            gsr.MIC_NODE if s["mic"] else None) if x], exe, eff_secs,
                                vendor=card["capture_vendor"])
         out["command"] = " ".join(shlex.quote(a) for a in out["argv"])
         return out
@@ -392,8 +395,69 @@ def game_area(display, env=None, wid=None, rect=None):
     return pick_monitor(mons, rect)
 
 
-def ring_bytes(s):
-    """Bytes the replay ring holds at its full length (video + sound)."""
+REPLAY_RAM_SHARE = 0.05
+
+
+def total_ram_bytes(env=None):
+    """Total physical system RAM in bytes (from $NFUA_OVERLAY_RAM_BYTES, /proc/meminfo, or sysconf)."""
+    env = os.environ if env is None else env
+    over = env.get("NFUA_OVERLAY_RAM_BYTES")
+    if over:
+        try:
+            v = int(over)
+            if v > 0:
+                return v
+        except ValueError:
+            pass
+    roots = [env.get("NFUA_SYSROOT"), env.get("NFUA_GPU_ROOT"), "/"]
+    for root in roots:
+        if not root:
+            continue
+        p = os.path.join(root, "proc", "meminfo")
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            return int(parts[1]) * 1024
+        except (OSError, ValueError):
+            continue
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (OSError, ValueError):
+        return None
+
+
+def replay_ram_cap_bytes(env=None, ram_bytes=None):
+    """Maximum bytes allowed for the Instant Replay RAM buffer: 5% of total system RAM."""
+    total = ram_bytes if ram_bytes is not None else total_ram_bytes(env)
+    if not total or total <= 0:
+        return None
+    return max(1, int(total * REPLAY_RAM_SHARE))
+
+
+def bytes_per_second(s):
+    """Estimated replay stream bytes per second (video + enabled audio tracks)."""
     per_s = s["bitrate_now"] * 1_000_000 / 8
     per_s += (160_000 / 8 if s["desktop_audio"] else 0) + (96_000 / 8 if s["mic"] else 0)
-    return int(per_s * (s["replay_seconds"] + SEGMENT_SECONDS))
+    return per_s
+
+
+def ring_bytes(s):
+    """Bytes the replay ring holds at its full length (video + sound)."""
+    return int(bytes_per_second(s) * (s["replay_seconds"] + SEGMENT_SECONDS))
+
+
+def capped_replay_seconds(s, env=None, ram_bytes=None):
+    """(effective_seconds, was_capped, cap_bytes): clamp Instant Replay length so the buffer
+    stays within 5% of total system RAM."""
+    req = int(s["replay_seconds"])
+    cap = replay_ram_cap_bytes(env, ram_bytes=ram_bytes)
+    per_s = bytes_per_second(s)
+    if cap is None or per_s <= 0:
+        return req, False, cap
+    max_secs = max(SEGMENT_SECONDS, int(cap // per_s) - SEGMENT_SECONDS)
+    if req <= max_secs:
+        return req, False, cap
+    return max_secs, True, cap

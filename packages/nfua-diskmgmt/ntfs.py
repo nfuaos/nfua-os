@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.join(HERE, "service"))
 import dmservice  # noqa: E402  (the reader's rules, the helper's names)
 
 import udisks  # noqa: E402
+from nfua_common import paths  # noqa: E402
 
 NTFS_TYPES = ("ntfs", "ntfs3")
 READ_ONLY_STATES = ("hibernated", "unclean")
@@ -63,7 +64,7 @@ NO_HELPER = ("The state of this NTFS volume cannot be read: the Disk Management 
 
 # ------------------------------------------------------------------------------------ the helper
 def helper_address():
-    return os.environ.get("NFUA_DISKMGMT_HELPER_BUS") or ""
+    return paths.test_env("NFUA_DISKMGMT_HELPER_BUS", "")
 
 
 class HelperError(Exception):
@@ -132,7 +133,7 @@ def _unescape(s):
 
 def mount_options(path=None):
     """{mount point: (options set, fstype)} from mountinfo (tests: a copy in their folder)."""
-    path = path or os.environ.get("NFUA_DISKMGMT_MOUNTINFO_FILE") or "/proc/self/mountinfo"
+    path = path or paths.test_env("NFUA_DISKMGMT_MOUNTINFO_FILE", "") or "/proc/self/mountinfo"
     out = {}
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -221,11 +222,11 @@ def status_word(st):
 
 # ------------------------------------------------------------------------------------ the driver
 def mount_options_path():
-    return os.environ.get("NFUA_DISKMGMT_MOUNT_OPTIONS") or dmservice.MOUNT_OPTIONS
+    return paths.test_env("NFUA_DISKMGMT_MOUNT_OPTIONS", "") or dmservice.MOUNT_OPTIONS
 
 
 def ntfs3g_installed():
-    forced = os.environ.get("NFUA_DISKMGMT_NTFS3G")
+    forced = paths.test_env("NFUA_DISKMGMT_NTFS3G", None)
     if forced is not None:
         return forced == "1"
     return any(os.path.exists(p) for p in ("/sbin/mount.ntfs-3g", "/usr/sbin/mount.ntfs-3g", "/usr/bin/ntfs-3g"))

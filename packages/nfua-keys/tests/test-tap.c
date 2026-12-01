@@ -322,9 +322,32 @@ prot_done:
             setenv("XDG_RUNTIME_DIR", fdir, 1);
             unsetenv("NFUA_KEYS_LOCKED");
             setenv("NFUA_KEYS_TEST", "1", 1);
-            CHECK("session_locked: fails closed (1) when D-Bus fails under NFUA_KEYS_TEST=1", session_locked() == 1);
+            CHECK("session_locked: fails open (0) when D-Bus fails under NFUA_KEYS_TEST=1 without marker", session_locked() == 0);
             unsetenv("NFUA_KEYS_TEST");
-            CHECK("session_locked: fails closed (1) when D-Bus fails without NFUA_KEYS_TEST", session_locked() == 1);
+            CHECK("session_locked: fails open (0) when D-Bus fails without NFUA_KEYS_TEST and without marker", session_locked() == 0);
+
+            /* inotify lock_watch: detects dynamic marker creation/removal with zero busctl forks */
+            struct lock_watch lw;
+            int cfg_dirty = 0;
+            lock_watch_init(&lw, -1);
+            CHECK("lock_watch: initialized inotify fd", lw.ino >= 0);
+            CHECK("lock_watch: fails open (0) with no marker and broken busctl",
+                  lock_watch_is_locked(&lw, -1, NULL, &cfg_dirty) == 0);
+            char n1[320], n2[340], nmk[380];
+            snprintf(n1, sizeof n1, "%s/nfua", fdir);
+            snprintf(n2, sizeof n2, "%s/nfua/lockscreen", fdir);
+            snprintf(nmk, sizeof nmk, "%s/locked-%d", n2, (int)getpid());
+            mkdir(n1, 0700);
+            mkdir(n2, 0700);
+            FILE *nmf = fopen(nmk, "w"); if (nmf) fclose(nmf);
+            CHECK("lock_watch: detects dynamic lockscreen marker via inotify -> 1",
+                  lock_watch_is_locked(&lw, -1, NULL, &cfg_dirty) == 1);
+            unlink(nmk);
+            CHECK("lock_watch: detects marker removal via inotify -> 0",
+                  lock_watch_is_locked(&lw, -1, NULL, &cfg_dirty) == 0);
+            rmdir(n2); rmdir(n1);
+            lock_watch_close(&lw);
+
             if (saved_path) { setenv("PATH", saved_path, 1); free(saved_path); }
             else unsetenv("PATH");
             if (saved_xdg2) { setenv("XDG_RUNTIME_DIR", saved_xdg2, 1); free(saved_xdg2); }

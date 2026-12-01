@@ -41,6 +41,10 @@
                                              driver, gpu-manager at the first start, the Wi-Fi country,
                                              the GRUB boot menu name
     python3 install.py --distro --target ROOT --undo [--dry-run]
+    python3 install.py --boot [--root DIR] [--dry-run [--json] | --undo [--dry-run]]
+                                             boot-time hardware and laptop quirks (run by nfua-gpu-firstboot):
+                                             hybrid GPU sleep + bridge PM / runtime D3, NVIDIA sleep memory
+                                             preservation, route-heal, dynamic /etc/skel VA-API flags
     python3 install.py --system --destdir DIR
                                              the package nfua-hwsetup (NFUA OS image, contract K1): writes only under
                                              DIR: this folder as /usr/lib/nfua/nfua-hwsetup (the installer's
@@ -81,13 +85,15 @@ from nfua_hwsetup import APP as APP_NAME, LIBRARY_VERSION, VERSION  # noqa: E402
 
 USAGE = ("usage: install.py --plan [--json] | --system [--dry-run | --undo | --status] [--skip ID[,ID] | --skip none] | "
          "--system --destdir DIR | "
-         "--user [--dry-run | --undo | --status | --refresh] [--browser APP-ID=NAME-flags.conf] | --version | "
-         "--distro --target ROOT [--ram-bytes N] [--locale L] [--timezone TZ] [--dry-run [--json] | --undo [--dry-run]]")
-MODES = ("--plan", "--system", "--user", "--version", "--distro")
+         "--user [--dry-run | --undo | --status | --refresh | --auto] [--browser APP-ID=NAME-flags.conf] | --version | "
+         "--distro --target ROOT [--ram-bytes N] [--locale L] [--timezone TZ] [--dry-run [--json] | --undo [--dry-run]] | "
+         "--boot [--root DIR] [--dry-run [--json] | --undo [--dry-run]]")
+MODES = ("--plan", "--system", "--user", "--version", "--distro", "--boot")
 MODIFIERS = {"--plan": ("--json",), "--system": ("--dry-run", "--undo", "--status", "--skip"),
-             "--user": ("--dry-run", "--undo", "--status", "--refresh", "--browser"), "--version": (),
-             "--distro": ("--target", "--ram-bytes", "--locale", "--timezone", "--dry-run", "--json", "--undo")}
-VALUED = ("--skip", "--target", "--ram-bytes", "--locale", "--timezone", "--browser")
+             "--user": ("--dry-run", "--undo", "--status", "--refresh", "--auto", "--browser"), "--version": (),
+             "--distro": ("--target", "--ram-bytes", "--locale", "--timezone", "--dry-run", "--json", "--undo"),
+             "--boot": ("--root", "--dry-run", "--json", "--undo")}
+VALUED = ("--skip", "--target", "--ram-bytes", "--locale", "--timezone", "--browser", "--root")
 
 
 def parse(argv):
@@ -134,6 +140,15 @@ def distro(opts):
     return d.main(opts.get("--target"), ram, opts.get("--locale"), opts.get("--timezone"), dry, js, und)
 
 
+def boot_cmd(opts, euid=None):
+    from nfua_hwsetup import boot as b
+    dry, js, und = "--dry-run" in opts, "--json" in opts, "--undo" in opts
+    if (js and not dry) or (und and js):
+        print(USAGE, file=sys.stderr)
+        return 2
+    return b.main(opts.get("--root"), dry=dry, js=js, do_undo=und, euid=euid)
+
+
 def plan_all(as_json):
     from nfua_hwsetup import plan, system
     h, n, parts = system.gather()
@@ -171,7 +186,19 @@ def system_stage(st):
     st.dbus_system_service(BUS, "/usr/bin/python3 -I -B " + st.helper_path(os.path.basename(plan_names()[0])))
     st.dbus_policy(BUS, source=os.path.join(HERE, "system", BUS + ".conf"))
     st.polkit(POLKIT_FILE, source=os.path.join(HERE, "system", POLKIT_FILE + ".policy"))
-    print("staged %d files under %s (code, helper %s, first-boot script, prime-run, D-Bus + polkit files)"
+    from nfua_hwsetup import distro as d
+    st.system_unit("nfua-gpu-firstboot.service", d.firstboot_unit_text(
+        st.helper_path(os.path.basename(plan_names()[1])),
+        mark="# Packaged by nfua-hwsetup (enabled in target by install.py --distro).",
+        undo=None,
+    ))
+    st.autostart(
+        "nfua-hwsetup-user",
+        Name="Hardware setup (video and hybrid GPU defaults)",
+        Comment="Applies VA-API video decoding and hybrid GPU defaults at sign-in (nfua-hwsetup)",
+        Exec="/usr/bin/python3 -I %s/install.py --user --auto" % st.app_dir(),
+    )
+    print("staged %d files under %s (code, helper %s, first-boot script + unit, autostart, prime-run, D-Bus + polkit)"
           % (len(st.files), st.destdir, helper_file[len(st.destdir):]))
     return 0
 
@@ -197,17 +224,19 @@ def main(argv, euid=None):
     if mode == "--version":
         print(VERSION)
         return 0
-    if (os.geteuid() if euid is None else euid) == 0 and mode != "--distro":
-        print("install.py %s: not as root. Under euid 0 only --distro runs (the installer writing into its "
-              "target); run %s as your own user (it asks sudo itself where it needs root)" % (mode, mode),
+    if (os.geteuid() if euid is None else euid) == 0 and mode not in ("--distro", "--boot"):
+        print("install.py %s: not as root. Under euid 0 only --distro and --boot run; "
+              "run %s as your own user (it asks sudo itself where it needs root)" % (mode, mode),
               file=sys.stderr)
         return 2
     nfua_common.require(1, LIBRARY_VERSION)
     if mode == "--distro":
         return distro(opts)
+    if mode == "--boot":
+        return boot_cmd(opts, euid=euid)
     if mode == "--plan":
         return plan_all("--json" in opts)
-    acts = set(opts) & {"--undo", "--status", "--refresh"}
+    acts = set(opts) & {"--undo", "--status", "--refresh", "--auto"}
     if len(acts) > 1 or ("--dry-run" in opts and acts & {"--status", "--refresh"}):
         print(USAGE, file=sys.stderr)
         return 2
@@ -236,6 +265,8 @@ def main(argv, euid=None):
             return installer.exit_code(user.undo(HERE, dry))
         if "--refresh" in opts:
             return user.refresh(HERE)
+        if "--auto" in opts:
+            return user.auto(HERE, dry)
         return user.install(HERE, dry, browser=opts.get("--browser"))
     except automation.Refused as e:
         return e.code

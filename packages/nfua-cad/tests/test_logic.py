@@ -622,9 +622,23 @@ try:
 
         _sub.run = fake_both_fail
         t.eq(cadapp._query_logind_locked(in_harness=True), False,
-             "_query_logind_locked: test harness fails safe to False on D-Bus failure")
-        t.eq(cadapp._query_logind_locked(in_harness=False), True,
-             "_query_logind_locked: real session fails closed to True on D-Bus failure")
+             "_query_logind_locked: test harness fails open to False on D-Bus failure")
+        t.eq(cadapp._query_logind_locked(in_harness=False), False,
+             "_query_logind_locked: real session fails open to False on D-Bus failure when no marker exists")
+        with tempfile.TemporaryDirectory() as rt2:
+            os.environ["XDG_RUNTIME_DIR"] = rt2
+            t.eq(cadapp.is_session_locked(refresh=True), False,
+                 "is_session_locked: fails open when logind unavailable and no lock-screen marker exists")
+            ldir2 = os.path.join(rt2, "nfua", "lockscreen")
+            os.makedirs(ldir2, mode=0o700)
+            m2 = os.path.join(ldir2, "locked-%d" % os.getpid())
+            open(m2, "w").close()
+            try:
+                t.eq(cadapp.is_session_locked(refresh=True), True,
+                     "is_session_locked: returns True when lock-screen marker exists even if logind fails")
+            finally:
+                os.unlink(m2)
+        os.environ.pop("XDG_RUNTIME_DIR", None)
     finally:
         _sub.run = orig_run
         os.environ.pop("XDG_SESSION_ID", None)
@@ -899,6 +913,20 @@ try:
              (True, False, False, False, True, False, True),
              "LockWatch lock signal immediately triggers Input._drop_on_lock() + Cad.hide()")
         t.eq(cad_lw._is_locked(), True, "Cad._is_locked() reflects LockWatch.locked")
+        # P0-1: with lockwatch attached, _is_locked(refresh=True) and _check_lock_timer never fork busctl
+        os.environ.pop("NFUA_CAD_LOCKED", None)
+        orig_is_sess = cadapp.is_session_locked
+        cadapp.is_session_locked = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not fork busctl"))
+        try:
+            cad_lw.lockwatch._set_locked(False, from_signal=True)
+            t.eq(cad_lw._is_locked(refresh=True), False, "Cad._is_locked(refresh=True) uses cached LockWatch.is_locked() with zero busctl")
+            cad_lw.shown = True
+            cad_lw._check_lock_timer()
+            t.eq(cad_lw.shown, True, "Cad._check_lock_timer stays open using cached LockWatch.is_locked()")
+            cad_lw.lockwatch._set_locked(True, from_signal=True)
+            t.eq(cad_lw._is_locked(refresh=True), True, "Cad._is_locked(refresh=True) sees cached LockWatch True")
+        finally:
+            cadapp.is_session_locked = orig_is_sess
         cad_lw.close()
         t.eq((cad_lw.lockwatch._closed, cad_lw.lockwatch.alive), (True, False),
              "Cad.close() cleanly closes LockWatch")

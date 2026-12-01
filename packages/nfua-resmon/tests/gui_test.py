@@ -372,6 +372,18 @@ try:
     mnu.close()
     win.gate_text = None
     st = win.sampler.procs[sleeper.pid].start
+    t.eq(win.do_action("suspend", sleeper.pid, st, confirm=False), "cancelled", "Suspend always confirms")
+    t.eq(standins.state(sleeper.pid) in ("S", "R"), True, "still running after Suspend Cancel")
+    self_pid = os.getpid()
+    if self_pid in win.sampler.procs:
+        self_mnu = win.process_menu({"pid": self_pid}, None)
+        susp_act = next(a for a in self_mnu.actions() if a.objectName() == "suspend")
+        t.ok(not susp_act.isEnabled(), "Suspend menu entry is disabled for Resource Monitor itself")
+        self_mnu.close()
+        t.eq(win.do_action("suspend", self_pid, win.sampler.procs[self_pid].start, confirm=True),
+             "refused", "Suspend refuses Resource Monitor itself")
+        if win.dialogs:
+            win.dialogs[-1].close()
     t.eq(win.do_action("suspend", sleeper.pid, st, confirm=True), "done", "Suspend from the window")
     t.ok(until(lambda: standins.state(sleeper.pid) == "T", 3), "the stand-in is stopped")
     win.tabs.setCurrentIndex(TABS.index("cpu"))

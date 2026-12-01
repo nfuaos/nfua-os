@@ -14,7 +14,9 @@ from PyQt6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPen
 
 _fonts = {}
 _cache = OrderedDict()
+_cache_bytes = 0
 CACHE_MAX = 600
+CACHE_MAX_BYTES = 8 * 1024 * 1024
 
 
 _family = []
@@ -147,11 +149,12 @@ def wrap(text, f, dpr, w, max_lines):
 
 
 def _render(text, f, color, dpr, w, h, flags):
+    global _cache_bytes
     key = (text, f.key(), color.rgba(), dpr, w, h, flags)
-    img = _cache.get(key)
-    if img is not None:
+    hit = _cache.get(key)
+    if hit is not None:
         _cache.move_to_end(key)
-        return img
+        return hit[0]
     df = device_font(f, dpr)
     img = QImage(max(1, w), max(1, h), QImage.Format.Format_ARGB32_Premultiplied)
     img.setDevicePixelRatio(1.0)
@@ -162,9 +165,12 @@ def _render(text, f, color, dpr, w, h, flags):
     p.drawText(QRect(0, 0, w, h), flags, text)
     p.end()
     img.setDevicePixelRatio(dpr)
-    _cache[key] = img
-    if len(_cache) > CACHE_MAX:
-        _cache.popitem(last=False)
+    nb = img.sizeInBytes()
+    _cache[key] = (img, nb)
+    _cache_bytes += nb
+    while len(_cache) > 1 and (_cache_bytes > CACHE_MAX_BYTES or len(_cache) > CACHE_MAX):
+        _, (_, old_b) = _cache.popitem(last=False)
+        _cache_bytes -= old_b
     return img
 
 
@@ -190,5 +196,11 @@ def draw(painter, rect, text, color, f, flags=Qt.AlignmentFlag.AlignLeft | Qt.Al
     painter.restore()
 
 
+def cache_bytes():
+    return _cache_bytes
+
+
 def clear_cache():
+    global _cache_bytes
     _cache.clear()
+    _cache_bytes = 0

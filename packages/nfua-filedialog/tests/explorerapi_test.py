@@ -18,7 +18,8 @@ import core, explorer as EX, features as F, look, widgets as W   # noqa: E402,E4
 
 NEED = {
     EX: ["ExplorerWindow", "PC", "VIEW_NAMES", "start_look", "maybe_quit", "make_spare", "open_window",
-         "pins_changed", "WINDOWS"],
+         "pins_changed", "WINDOWS", "DV"],
+    EX.DV: ["is_uri", "DevEntry"],
     EX.ExplorerWindow: ["navigate", "go_back", "go_forward", "go_up", "reload", "refresh_drives", "nav_rebuild",
                         "current_dir", "view", "file_view", "selected_entries", "selected_paths", "select_paths",
                         "set_view", "new_folder", "rename_selected", "delete", "show_properties", "copy", "paste",

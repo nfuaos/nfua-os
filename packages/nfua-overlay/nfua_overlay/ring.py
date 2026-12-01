@@ -190,19 +190,68 @@ def copy_partial(src, dest, min_bytes=TS_PACKET * 64):
     return True
 
 
+def mkv_set_titles_inplace(path, titles):
+    """Set Matroska audio track titles in-place with mkvpropedit (zero copy). Returns True on success."""
+    exe = shutil.which("mkvpropedit")
+    if not exe or not titles or not os.path.isfile(path):
+        return False
+    argv = [exe, os.path.abspath(path)]
+    for i, title in enumerate(titles, 1):
+        argv += ["--edit", "track:a%d" % i, "--set", "name=" + title]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def titles_match(path, titles, ffmpeg="ffmpeg"):
+    """True when `path`'s audio streams already carry the exact `titles` (avoids redundant remux)."""
+    if not titles:
+        return True
+    probe = os.path.join(os.path.dirname(ffmpeg), "ffprobe") if os.path.isabs(ffmpeg) else "ffprobe"
+    probe = probe if shutil.which(probe) or os.path.exists(probe) else "ffprobe"
+    try:
+        import json as _json
+        r = subprocess.run([probe, "-v", "error", "-select_streams", "a", "-show_entries",
+                            "stream_tags=title", "-of", "json", path],
+                           capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            return False
+        got = [(s.get("tags") or {}).get("title") for s in (_json.loads(r.stdout or "{}").get("streams") or [])]
+        return got == list(titles)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
 def join(parts, out, container, ffmpeg="ffmpeg", workdir=None, timeout=600, titles=None):
     """Join segment files into one clip (no re-encoding). Written as `<out>.part` and renamed,
-    so a clip with its final name is always whole. Returns (True, out) or (False, reason)."""
+    so a clip with its final name is always whole. Avoids temp concat lists and redundant copies
+    when a single file already matches the target container and metadata. Returns (True, out) or (False, reason)."""
     if not parts:
         return False, "nothing recorded yet"
     workdir = workdir or os.path.dirname(out)
-    fd, lst = tempfile.mkstemp(prefix="concat-", suffix=".txt", dir=workdir)
-    with os.fdopen(fd, "w") as f:
-        for p in parts:
-            f.write("file '%s'\n" % p.replace("'", "'\\''"))
+    ext = os.path.splitext(parts[0])[1].lstrip(".").lower()
+    if len(parts) == 1 and ext == container.lower() and container != "mp4":
+        if not titles or (container == "mkv" and mkv_set_titles_inplace(parts[0], titles)) \
+                or titles_match(parts[0], titles, ffmpeg=ffmpeg):
+            try:
+                if os.stat(parts[0]).st_dev == os.stat(os.path.dirname(os.path.abspath(out))).st_dev:
+                    os.replace(parts[0], out)
+                    return True, out
+            except OSError:
+                pass
+    lst = None
+    if len(parts) > 1:
+        fd, lst = tempfile.mkstemp(prefix="concat-", suffix=".txt", dir=workdir)
+        with os.fdopen(fd, "w") as f:
+            for p in parts:
+                f.write("file '%s'\n" % p.replace("'", "'\\''"))
+        inp_args = ["-f", "concat", "-safe", "0", "-i", lst]
+    else:
+        inp_args = ["-i", parts[0]]
     tmp = out + ".part"
-    argv = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
-            "-i", lst, "-map", "0", "-c", "copy"]
+    argv = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y"] + inp_args + ["-map", "0", "-c", "copy"]
     for i, title in enumerate(titles or []):
         argv += ["-metadata:s:a:%d" % i, "title=" + title]
     if container == "mp4":
@@ -218,10 +267,11 @@ def join(parts, out, container, ffmpeg="ffmpeg", workdir=None, timeout=600, titl
     except (OSError, subprocess.SubprocessError) as e:
         ok, why = False, str(e)
     finally:
-        try:
-            os.unlink(lst)
-        except OSError:
-            pass
+        if lst:
+            try:
+                os.unlink(lst)
+            except OSError:
+                pass
     if not ok:
         try:
             os.unlink(tmp)

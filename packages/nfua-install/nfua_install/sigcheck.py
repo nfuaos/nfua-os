@@ -57,8 +57,12 @@ def signed_text(clear):
     return "\n".join(l[2:] if l.startswith("- ") else l for l in text.splitlines())
 
 
+_CONTROL_MEMBER = re.compile(r"^control\.tar(\.(gz|xz|zst|bz2|lzma))?$")
+_DATA_MEMBER = re.compile(r"^data\.tar(\.(gz|xz|zst|bz2|lzma))?$")
+
+
 def listed_files(text):
-    """{name: (md5, sha1, size)} from the signed text's Files: section."""
+    """{name: (md5, sha1, size)} (or 4-part with sha256) from the verified signed text's Files: section."""
     files = {}
     on = False
     for line in text.splitlines():
@@ -66,9 +70,9 @@ def listed_files(text):
             on = True
             continue
         if on:
-            m = re.match(r"^\s+([0-9a-f]{32})\s+([0-9a-f]{40})\s+([0-9]+)\s+(\S+)\s*$", line)
+            m = re.match(r"^\s+([0-9a-f]{32})\s+([0-9a-f]{40})\s+([0-9]+)\s+(\S+)(?:\s+([0-9a-f]{64}))?\s*$", line)
             if m:
-                files[m.group(4)] = (m.group(1), m.group(2), int(m.group(3)))
+                files[m.group(4)] = (m.group(1), m.group(2), int(m.group(3)), m.group(5))
             elif line.strip():
                 on = False
     return files
@@ -86,12 +90,25 @@ def _gpg(home, args, data=None):
         raise Bad("gpg did not answer in time")
 
 
+def _check_deb_members(members):
+    """Enforce exact .deb + _gpgbuilder archive structure: reject duplicate ar members and unexpected entries."""
+    names = [n for n, _d in members]
+    if len(names) != len(set(names)):
+        raise Bad("the package archive contains duplicate members")
+    ctrl = [n for n in names if _CONTROL_MEMBER.match(n)]
+    data = [n for n in names if _DATA_MEMBER.match(n)]
+    if len(ctrl) != 1 or len(data) != 1 or "debian-binary" not in names or \
+            set(names) != {"debian-binary", ctrl[0], data[0], "_gpgbuilder"}:
+        raise Bad("the signature does not cover exactly the package's parts")
+
+
 def verify(path, key_bytes, fingerprint):
     want = re.sub(r"\s+", "", fingerprint).upper()
     members = ar_members(path)
     sigs = [d for n, d in members if n == "_gpgbuilder"]
     if len(sigs) != 1:
         raise Bad("the package carries no maker's signature" if not sigs else "the package carries two signatures")
+    _check_deb_members(members)
     clear = sigs[0].decode("utf-8", "replace")
     home = tempfile.mkdtemp(prefix="nfua-install-gpg-")
     try:
@@ -104,16 +121,28 @@ def verify(path, key_bytes, fingerprint):
         if want not in fprs:
             raise Bad("the key file does not hold the maker's key with the published fingerprint")
         sig = os.path.join(home, "builder.asc")
+        verified = os.path.join(home, "verified.txt")
         with open(sig, "w", encoding="utf-8") as f:
             f.write(clear)
-        _rc, status, _e = _gpg(home, ["--status-fd", "1", "--verify", sig])
-        ok = False
+        rc, status, _e = _gpg(home, ["--status-fd", "1", "--output", verified, "--verify", sig])
+        good = False
+        valid = False
         for line in status.splitlines():
             p = line.split()
-            if len(p) >= 3 and p[0] == "[GNUPG:]" and p[1] == "VALIDSIG" and want in (p[2], p[-1]):
-                ok = True
-        if not ok:
+            if len(p) < 2 or p[0] != "[GNUPG:]":
+                continue
+            if p[1] in ("EXPKEYSIG", "REVKEYSIG", "EXPSIG"):
+                raise Bad("the maker's signing key has expired or been revoked")
+            if p[1] in ("BADSIG", "ERRSIG"):
+                raise Bad("the package is not signed by the maker's key")
+            if p[1] == "GOODSIG":
+                good = True
+            if p[1] == "VALIDSIG" and len(p) >= 3 and want in (p[2], p[-1]):
+                valid = True
+        if rc != 0 or not (good and valid) or not os.path.isfile(verified):
             raise Bad("the package is not signed by the maker's key")
+        with open(verified, encoding="utf-8", errors="replace") as f:
+            verified_body = f.read()
     finally:
         try:
             subprocess.run(["gpgconf", "--homedir", home, "--kill", "all"], stdout=subprocess.DEVNULL,
@@ -121,12 +150,14 @@ def verify(path, key_bytes, fingerprint):
         except (OSError, subprocess.TimeoutExpired):
             pass
         shutil.rmtree(home, ignore_errors=True)
-    files = listed_files(signed_text(clear))
+    files = listed_files(verified_body)
     others = {n: d for n, d in members if n != "_gpgbuilder"}
     if set(files) != set(others):
         raise Bad("the signature does not cover exactly the package's parts")
     for n, d in others.items():
-        md5, sha1, size = files[n]
+        md5, sha1, size, sha256 = files[n]
         if (hashlib.md5(d).hexdigest(), hashlib.sha1(d).hexdigest(), len(d)) != (md5, sha1, size):
+            raise Bad("a part of the package (%s) was changed after it was signed" % n)
+        if sha256 is not None and hashlib.sha256(d).hexdigest() != sha256:
             raise Bad("a part of the package (%s) was changed after it was signed" % n)
     return True

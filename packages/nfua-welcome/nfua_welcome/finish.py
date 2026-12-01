@@ -1,10 +1,11 @@
 """What Finish does: the three steps in order, each one only when it was not skipped.
 
-A choice: {"keyboard": {...} | None, "look": {...} | None, "extras": [ids] | None}
+A choice: {"keyboard": {...} | None, "look": {...} | None, "extras": [ids] | None,
+           "apps": [ids] | None, "browser": {...} | None}
 (None = skipped). `plan(choice)` is the dry run (`--plan`, the "What Finish will do" view);
 `run(choice)` does it (gated) and writes the marker.
 """
-from . import extras, keyboard, marker, safety, studio
+from . import extras, keyboard, marker, safety, starter, studio
 
 PARTS = ("keyboard", "look", "extras")
 
@@ -15,6 +16,8 @@ def normal(choice):
     out["keyboard"] = keyboard.normal(c["keyboard"]) if c.get("keyboard") else None
     out["look"] = studio.normal(c["look"]) if c.get("look") else None
     out["extras"] = extras.normal(c.get("extras")) or None
+    out["apps"] = starter.normal_apps(c.get("apps")) or None
+    out["browser"] = starter.normal_browser(c.get("browser"))
     return out
 
 
@@ -23,13 +26,26 @@ def plan(choice, kb_state=None):
     p = {"gate": safety.gate(), "marker": marker.path(), "parts": {}}
     p["parts"]["keyboard"] = keyboard.plan(c["keyboard"], kb_state) if c["keyboard"] else {"skipped": True}
     p["parts"]["look"] = studio.plan(c["look"]) if c["look"] else {"skipped": True}
-    if c["extras"]:
-        ex = extras.plan(c["extras"])
-        ex["opens"] = extras.launch_argv(c["extras"])
-        ex["ids"] = c["extras"]
-        hk = extras.plan_speech_hotkeys(c["extras"], catalog=extras.now())
-        if hk:
-            ex["speech_hotkeys"] = hk
+    if c["extras"] or c["apps"] or c["browser"]:
+        if c["extras"]:
+            ex = extras.plan(c["extras"])
+            ex["opens"] = extras.launch_argv(c["extras"])
+            ex["ids"] = c["extras"]
+            hk = extras.plan_speech_hotkeys(c["extras"], catalog=extras.now())
+            if hk:
+                ex["speech_hotkeys"] = hk
+        else:
+            ex = {"ids": [], "opens": None}
+        if c["apps"] or c["browser"]:
+            sp = starter.plan_apps(c["apps"], c["browser"])
+            ex["apps"] = sp["queued"]
+            ex["apps_already"] = sp["already"]
+            if sp.get("browser"):
+                ex["browser"] = sp["browser"]
+            if not c["extras"] and sp["queued"]:
+                ex["opens"] = sp["queued"][0]["argv"]
+            if not sp["available"] and not c["extras"] and not ex.get("error"):
+                ex["error"] = "App Installer is not installed."
         p["parts"]["extras"] = ex
     else:
         p["parts"]["extras"] = {"skipped": True}
@@ -86,7 +102,12 @@ def text(p):
     elif ex.get("error"):
         lines.append("Components: %s" % ex["error"])
     else:
-        lines.append("Components (App Installer opens; it asks before it installs anything):")
+        has_ids = bool(ex.get("ids"))
+        has_apps = bool(ex.get("apps") or ex.get("apps_already") or ex.get("browser"))
+        if has_ids:
+            lines.append("Components (App Installer opens; it asks before it installs anything):")
+        elif has_apps:
+            lines.append("Apps & Browser (App Installer confirms before installing anything):")
         if ex.get("apt"):
             lines.append("  - packages: %s" % ", ".join(ex["apt"]))
         lines += ["  - then: %s" % s.get("name", "") for s in ex.get("steps", [])]
@@ -99,6 +120,18 @@ def text(p):
                 lines.append("  - keep shortcut %s (%s)" % (hk["keys"], hk["command"]))
             elif hk["do"] == "taken":
                 lines.append("  - shortcut %s already used by %s (left alone)" % (hk["keys"], hk.get("now") or "another shortcut"))
+        for a in ex.get("apps", []):
+            lines.append("  - open in App Installer: %s (%s)" % (a["title"], a["source"]))
+        for a in ex.get("apps_already", []):
+            lines.append("  - already installed: %s" % a["title"])
+        br = ex.get("browser") or {}
+        for act in br.get("actions", []):
+            if act["kind"] == "default":
+                lines.append("  - set %s as default web browser (%s)" % (br["title"], act["desktop"]))
+            elif act["kind"] == "pin":
+                lines.append("  - pin %s to the taskbar" % br["title"])
+        for note in br.get("notes", []):
+            lines.append("  - %s" % note)
     return lines
 
 
@@ -119,21 +152,46 @@ def run(choice, on_step=None):
         r = studio.apply(c["look"])
         res["parts"]["look"] = r
         res["ok"] &= r["ok"]
-    if c["extras"]:
+    has_step3 = bool(c["extras"] or c["apps"] or c["browser"])
+    if has_step3:
         if on_step:
             on_step("extras", "Opening App Installer...")
-        hk = extras.bind_speech_hotkeys(c["extras"], catalog=extras.now())
-        r = extras.launch(c["extras"])
-        r["ids"] = c["extras"]
-        if any(hk[k] for k in ("bound", "kept", "taken", "skipped", "failed")):
-            r["speech_hotkeys"] = hk
-            if not hk["ok"]:
-                r["ok"] = False
-                if not r.get("error"):
-                    r["error"] = "; ".join("%s: %s" % (f["keys"], f["error"]) for f in hk["failed"])
+        r = {"ok": True, "ids": list(c["extras"] or ()), "apps": [], "handed": False}
+        if c["extras"]:
+            hk = extras.bind_speech_hotkeys(c["extras"], catalog=extras.now())
+            r_ex = extras.launch(c["extras"])
+            r.update(r_ex)
+            r["ids"] = list(c["extras"])
+            if any(hk[k] for k in ("bound", "kept", "taken", "skipped", "failed")):
+                r["speech_hotkeys"] = hk
+                if not hk["ok"]:
+                    r["ok"] = False
+                    if not r.get("error"):
+                        r["error"] = "; ".join("%s: %s" % (f["keys"], f["error"]) for f in hk["failed"])
+        if c["apps"] or c["browser"]:
+            st_cat = starter.now()
+            sp = starter.plan_apps(c["apps"], c["browser"], state=st_cat)
+            r["apps"] = sp["queued"]
+            r["apps_already"] = sp["already"]
+            if sp["queued"] and not c["extras"]:
+                launch_res = starter.launch_entry(sp["queued"][0]["id"])
+                r["launched_entry"] = sp["queued"][0]["id"]
+                r["argv"] = launch_res.get("argv")
+                r["handed"] = bool(launch_res.get("ok"))
+                if not launch_res.get("ok"):
+                    r["ok"] = False
+                    r["error"] = launch_res.get("error") or "App Installer did not open."
+            if c["browser"]:
+                br_res = starter.apply_browser_actions(c["browser"], state=st_cat)
+                r["browser"] = br_res
+                if not br_res.get("ok"):
+                    r["ok"] = False
+                    err_msg = "; ".join("%s: %s" % (f["kind"], f["error"]) for f in br_res.get("failed", []))
+                    r["error"] = (r.get("error") + "; " if r.get("error") else "") + err_msg
         res["parts"]["extras"] = r
         res["ok"] &= r["ok"]
-    summary = {p: ("skipped" if not c[p] else ("done" if res["parts"][p].get("ok") else "failed")) for p in PARTS}
+    active = {"keyboard": bool(c["keyboard"]), "look": bool(c["look"]), "extras": has_step3}
+    summary = {p: ("skipped" if not active[p] else ("done" if res["parts"][p].get("ok") else "failed")) for p in PARTS}
     res["marker"] = marker.write("finished", {"parts": summary})
     return res
 

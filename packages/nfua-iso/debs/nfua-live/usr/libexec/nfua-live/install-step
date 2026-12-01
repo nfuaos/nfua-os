@@ -313,41 +313,49 @@ gpudriver|gpudriver-plan)
         warn "graphics driver: the PCI devices could not be read ($sys/bus/pci/devices): NVIDIA driver kept"
         exit 0
     fi
-    found=""; inuse=""; unbound=""
+    found=""; inuse=""; nv_devs=""
     for d in "$sys"/bus/pci/devices/*; do
         [ -r "$d/vendor" ] && [ -r "$d/class" ] || continue
         [ "$(cat "$d/vendor")" = 0x10de ] || continue
         case "$(cat "$d/class")" in 0x0300*|0x0302*) ;; *) continue ;; esac
+        nv_devs="$nv_devs $d"
         drv="$(readlink "$d/driver" 2>/dev/null || true)"
         drv="${drv##*/}"
         found="$found ${d##*/}:${drv:-no driver}"
         [ "$drv" = nvidia ] && inuse=1
-        [ -n "$drv" ] || unbound="$unbound $d"
     done
     if [ -z "$inuse" ] && [ -d "$proc/driver/nvidia/gpus" ] && [ -n "$(ls -A "$proc/driver/nvidia/gpus" 2>/dev/null)" ]; then
         inuse=1; found="$found (driver: $proc/driver/nvidia/gpus)"
     fi
-    # Safe Graphics (nomodeset): no graphics driver binds in this live session, so a card with no
-    # driver says nothing about the NVIDIA driver; keep it when the card is one the image's driver
-    # supports (the installed system starts without nomodeset). Not when nfua.freegpu was chosen:
-    # that entry explicitly selects the open-source driver and purges the NVIDIA driver. A card on
-    # another driver, an unsupported card, or no Modaliases list: the rules above and below decide
+    # Check nvidia_modaliases whenever no NVIDIA driver is bound and nfua.freegpu was not chosen
+    # (Safe Graphics nomodeset, or Secure Boot / module load failure falling back to nouveau or unbound),
+    # so supported Turing+ GPUs keep the NVIDIA driver instead of being silently purged.
     safe=""
     free=""
+    kept_reason=""
     if freegpu; then
         free="open-source graphics driver (nfua.freegpu)"
         note "graphics driver: $free"
     fi
-    if [ -z "$inuse" ] && [ -n "$unbound" ] && [ -z "$free" ] && safe_graphics; then
+    if safe_graphics; then
         safe="Safe Graphics (nomodeset)"
+    fi
+    if [ -z "$inuse" ] && [ -n "$nv_devs" ] && [ -z "$free" ]; then
         pats="$(nvidia_modaliases)"
         if [ -z "$pats" ]; then
-            warn "graphics driver: started with nomodeset, but the image's NVIDIA driver lists no supported PCI ids: the card could not be checked"
+            warn "graphics driver: ${safe:-NVIDIA device not bound to nvidia}, but the image's NVIDIA driver lists no supported PCI ids: the card could not be checked"
         fi
-        for d in $unbound; do
+        for d in $nv_devs; do
             ma="$(cat "$d/modalias" 2>/dev/null || true)"
             if [ -n "$pats" ] && [ -n "$ma" ] && alias_in "$ma" "$pats"; then
-                inuse=1; found="$found (supported by the driver, the live session started with nomodeset: ${d##*/})"
+                inuse=1
+                if [ -n "$safe" ]; then
+                    found="$found (supported by the driver, the live session started with nomodeset: ${d##*/})"
+                    kept_reason="safe-graphics nomodeset, a supported NVIDIA card"
+                else
+                    found="$found (supported by the driver, live session did not bind nvidia: ${d##*/})"
+                    kept_reason="supported NVIDIA card (driver not bound in live session)"
+                fi
             fi
         done
     fi
@@ -356,7 +364,7 @@ gpudriver|gpudriver-plan)
         if [ "$step" = gpudriver ]; then
             mkdir -p "${rec%/*}"
             printf 'decision keep\ndevices%s\n' "$found" > "$rec"
-            [ -z "$safe" ] || echo "reason safe-graphics nomodeset, a supported NVIDIA card" >> "$rec"
+            [ -z "$kept_reason" ] || echo "reason $kept_reason" >> "$rec"
         fi
         exit 0
     fi

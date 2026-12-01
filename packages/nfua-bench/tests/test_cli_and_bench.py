@@ -24,7 +24,7 @@ ROOT = os.path.dirname(TESTS)
 sys.path.insert(0, ROOT)
 from nfua_bench import wire  # noqa: E402,F401
 from nfua_bench import benchmarks, card, history, privacy, safety, scoring, sysinfo, upload  # noqa: E402
-from nfua_common import automation, instance, packaging, testing  # noqa: E402
+from nfua_common import automation, instance, packaging, paths, testing  # noqa: E402
 from nfua_common.testing.check import Checks  # noqa: E402
 
 t = Checks("cli and bench")
@@ -381,7 +381,7 @@ with tempfile.TemporaryDirectory(prefix="nfua-bench-test-") as tmp:
         t.eq(len(opened_paths), len(set(opened_paths)),
              "every temp file openat uses a distinct unique path (no filename reuse)", opened_paths)
 
-    # 5. Second run + --compare --json
+    # 5. Second run + --compare --json + P1-27/P2-17/X-4 checks
     r2 = run_cli(["--run", "--json", "--quick", "--mount", mount_dir], env=test_env)
     t.eq(r2.returncode, 0, "second --run --json --quick exits 0", r2.stderr)
     rcmp = run_cli(["--compare", "--json"], env=test_env)
@@ -390,6 +390,52 @@ with tempfile.TemporaryDirectory(prefix="nfua-bench-test-") as tmp:
     t.ok("delta_elo" in dcmp and "delta_pct" in dcmp and "delta_text" in dcmp,
          "--compare returns delta_elo, delta_pct, delta_text", dcmp)
     t.eq(len(dcmp.get("categories") or {}), 6, "--compare includes all 6 categories")
+
+    # P1-27: per-channel Elo slopes + raw-metric % delta (2x GPU = +100.0%, not +54.7%)
+    t.ok(245.0 <= scoring.CHANNEL_ELO_DOUBLING["graphics_3d"] <= 260.0,
+         "GPU Elo slope per doubling ~252", scoring.CHANNEL_ELO_DOUBLING["graphics_3d"])
+    t.ok(585.0 <= scoring.CHANNEL_ELO_DOUBLING["cpu_single"] <= 605.0,
+         "CPU single Elo slope per doubling ~594", scoring.CHANNEL_ELO_DOUBLING["cpu_single"])
+    base_raw = {
+        "cpu_single": {"mops": 5000.0},
+        "cpu_multi": {"threads": 8, "mops": 40000.0, "throttle_pct": 0.0},
+        "memory": {"bandwidth_gb_s": 40.0, "latency_ns": 70.0},
+        "graphics_3d": {"gl_available": True, "software_renderer": False, "fps": 200.0, "mpix_s": 300.0},
+        "storage": {"seq_read_mb_s": 3000.0, "seq_write_mb_s": 2500.0, "qd1_rand_read_iops": 40000.0, "direct_io": True},
+        "desktop_media": {"fps_1080p_eq": 800.0},
+    }
+    double_gpu_raw = dict(base_raw, graphics_3d={"gl_available": True, "software_renderer": False, "fps": 400.0, "mpix_s": 600.0})
+    r_base = dict(scoring.evaluate(base_raw, specs={"ram_gb": 32}), id="r_base", quick=False, build_hash="aaa", compiler="gcc 15")
+    r_2x = dict(scoring.evaluate(double_gpu_raw, specs={"ram_gb": 32}), id="r_2x", quick=False, build_hash="bbb", compiler="gcc 16")
+    cmp_2x = history.compare_runs(r_2x, r_base)
+    t.eq(cmp_2x["categories"]["graphics_3d"]["delta_pct"], 100.0,
+         "P1-27: 2x faster GPU prints +100.0% from raw mpix_s (never +54.7% from flat 400 ELO)", cmp_2x["categories"]["graphics_3d"])
+    t.eq(cmp_2x["build_mismatch"], True, "P2-17: build_hash mismatch flagged")
+    t.eq(cmp_2x["compiler_mismatch"], True, "P2-17: compiler mismatch flagged")
+
+    # P1-27: refuse cross-mode comparisons (Quick vs Full)
+    r_quick_cmp = dict(r_2x, id="r_quick", quick=True)
+    t.eq(history.compare_runs(r_quick_cmp, r_base), None, "P1-27: cross-mode Quick vs Full compare refused")
+
+    # P1-27: sched_getaffinity limits worker threads to allowed CPUs
+    taskset_bin = shutil.which("taskset")
+    if taskset_bin:
+        aff_res = subprocess.run(
+            [taskset_bin, "-c", "0-1", local_core_bin, "--mode", "cpu-multi", "--quick"],
+            capture_output=True, text=True, timeout=20,
+        )
+        t.eq(aff_res.returncode, 0, "taskset -c 0-1 bench_core cpu-multi exits 0")
+        aff_json = json.loads(aff_res.stdout)
+        t.eq((aff_json.get("cpu_multi") or {}).get("threads"), 2,
+             "P1-27: cpu_multi uses sched_getaffinity (2 threads under taskset -c 0-1)", aff_json.get("cpu_multi"))
+        t.eq((aff_json.get("cpu_multi") or {}).get("allowed_cpus"), 2,
+             "P1-27: allowed_cpus reports 2 under taskset -c 0-1", aff_json.get("cpu_multi"))
+
+    # Fable X-4: packaged entry ignores test env switches
+    t.eq(paths.test_env("NFUA_BENCH_EXPORT_JSON_PATH",
+                        environ={"NFUA_HARNESS": "1", "NFUA_BENCH_EXPORT_JSON_PATH": "/tmp/x.json"},
+                        entry="/usr/bin/nfua-bench"),
+         "", "Fable X-4: packaged /usr/bin/nfua-bench ignores NFUA_BENCH_EXPORT_JSON_PATH")
 
     # 5b. Upload gating, payload size < 15 KB, persistent salt, nonce fallback, and mock HTTP POST
     old_xdg_env = {k: os.environ.get(k) for k in ("HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME")}

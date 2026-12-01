@@ -166,11 +166,16 @@ class App(QObject):
         if not path:
             self.message("System Properties", "%s is not installed." % name, "error")
             return False
+        return self.launch_argv([path] + list(args), label=name, record=False)
+
+    def launch_argv(self, argv, label=None, record=True):
+        if record:
+            self.launched.append(list(argv))
         try:
-            restart.launch([path] + list(args))
+            restart.launch(list(argv), drop_prefixes=("NFUA_SYSPROP_",))
             return True
         except OSError as e:
-            self.message("System Properties", "Could not start %s: %s" % (name, e), "error")
+            self.message("System Properties", "Could not start %s: %s" % (label or argv[0], e), "error")
             return False
 
     def ask_restart(self, parent):

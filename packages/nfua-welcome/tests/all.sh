@@ -25,6 +25,8 @@ python3 -m py_compile run.py install.py nfua_welcome/*.py nfua_welcome/ui/*.py t
 nfua_check $? "everything compiles"
 want logic   && step logic   nfua_hidden --app nfua-welcome --no-wm --look fonts --timeout 300 -- python3 tests/test_logic.py
 want net     && step net     nfua_offscreen python3 tests/test_network.py
+want gpu     && step gpu     nfua_offscreen python3 tests/test_gpu.py
+want starter && step starter nfua_offscreen python3 tests/test_starter.py
 want dark    && step dark    nfua_hidden --app nfua-welcome --screen 3840x2160 --scale 2 --look fonts --timeout 300 -- python3 tests/gui_test.py dark
 want light   && step light   nfua_hidden --app nfua-welcome --screen 3840x2160 --scale 2 --look fonts --timeout 300 -- python3 tests/gui_test.py light
 want install && step install nfua_hidden --app nfua-welcome --no-wm --look fonts --timeout 120 -- bash tests/install_test.sh

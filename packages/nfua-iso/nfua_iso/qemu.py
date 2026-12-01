@@ -70,13 +70,17 @@ def _run_dir(name, fresh=True):
 
 
 def boot(v, firmware="uefi", seconds=150, gpu="std", size="1920x1080", direct=False, name=None,
-         shots=None, memory=4096, extra_args=(), keys=(), disk_gb=0, from_disk=False, reuse_disk=False):
+         shots=None, memory=4096, extra_args=(), keys=(), clicks=(), disk_gb=0, from_disk=False,
+         reuse_disk=False, iso=None, net="none"):
     """DISK_GB > 0 adds a fresh throwaway disk (build/vm/<name>/disk.qcow2); FROM_DISK boots that
     disk of an earlier run (same NAME, firmware variables kept) without the ISO; REUSE_DISK boots
-    the ISO with that disk attached (inspection runs)."""
-    iso = paths.sub("out", config.iso_name(v))
+    the ISO with that disk attached (inspection runs). ISO overrides the default build/out ISO path;
+    NET is 'none' (default) or 'user' (slirp user-mode networking)."""
+    iso = iso or paths.sub("out", config.iso_name(v))
     if not from_disk and not os.path.isfile(iso):
         raise runner.BuildError("no ISO yet: %s" % iso)
+    if net not in ("none", "user"):
+        raise runner.BuildError("unknown qemu net mode: %r" % net)
     name = name or "%s-%s-%s%s" % (v["variant"], firmware, gpu, "-direct" if direct else "")
     d = _run_dir(name, fresh=not (from_disk or reuse_disk))
     disk = os.path.join(d, "disk.qcow2")
@@ -91,11 +95,12 @@ def boot(v, firmware="uefi", seconds=150, gpu="std", size="1920x1080", direct=Fa
     tag = "disk-" if from_disk else ("inspect-" if reuse_disk else "")
     serial = os.path.join(d, tag + "serial.log")
     w, h = (int(x) for x in size.split("x"))
+    nic_args = ["-nic", "none"] if net == "none" else ["-nic", "user,model=virtio-net-pci"]
     args = ["qemu-system-x86_64", "-name", "nfua-iso-test", "-nodefaults",
             "-machine", "q35,accel=kvm" + (",smm=on" if firmware == "secureboot" else ""),
             "-cpu", "host", "-smp", "4", "-m", str(memory),
             "-display", "none", "-qmp", "unix:%s,server=on,wait=off" % qmp_path,
-            "-serial", "file:%s" % serial, "-nic", "none",
+            "-serial", "file:%s" % serial] + nic_args + [
             "-device", "qemu-xhci", "-device", "usb-tablet", "-device", "usb-kbd"] + GPU[gpu]
     if not from_disk:
         args += ["-drive", "file=%s,media=cdrom,readonly=on,if=none,id=cd0" % iso,
@@ -132,13 +137,27 @@ def boot(v, firmware="uefi", seconds=150, gpu="std", size="1920x1080", direct=Fa
     try:
         qmp = QMP(qmp_path, proc=proc)
         t0 = time.time()
-        # one timeline: a screenshot between two keys is taken at its own time (keys first at a tie)
-        events = sorted([(at, 0, combo) for at, combo in keys] + [(at, 1, None) for at in shots],
+        # one timeline: a screenshot between two keys/clicks is taken at its own time (inputs first at a tie)
+        events = sorted([(at, 0, combo) for at, combo in keys] +
+                        [(at, 0.5, pos) for at, pos in clicks] +
+                        [(at, 1, None) for at in shots],
                         key=lambda e: (e[0], e[1]))
         for at, kind, combo in events:
             _wait_until(t0 + at, proc)
             if kind == 0:                              # (seconds, [qcodes]) into the VM only
                 qmp.cmd("send-key", keys=[{"type": "qcode", "data": k} for k in combo])
+                continue
+            if kind == 0.5:                            # (seconds, (x, y)) absolute usb-tablet left click
+                px, py = combo
+                ax = max(0, min(32767, round(px * 32767 / max(1, w - 1))))
+                ay = max(0, min(32767, round(py * 32767 / max(1, h - 1))))
+                qmp.cmd("input-send-event", events=[
+                    {"type": "abs", "data": {"axis": "x", "value": ax}},
+                    {"type": "abs", "data": {"axis": "y", "value": ay}},
+                ])
+                qmp.cmd("input-send-event", events=[{"type": "btn", "data": {"down": True, "button": "left"}}])
+                time.sleep(0.05)
+                qmp.cmd("input-send-event", events=[{"type": "btn", "data": {"down": False, "button": "left"}}])
                 continue
             if proc.poll() is not None:
                 break

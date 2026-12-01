@@ -368,7 +368,10 @@ class ResMon(QMainWindow):
             a = m.addAction(text)
             a.setObjectName(key)
             if key == "suspend":
-                a.setEnabled(not ended and p.state not in ("T", "t"))
+                sb = None if (ended or p.state in ("T", "t")) else actions.suspend_block_reason(pid, p.comm, p.cmdline)
+                a.setEnabled(not ended and p.state not in ("T", "t") and sb is None)
+                if sb:
+                    a.setToolTip(sb)
             elif key == "resume":
                 a.setEnabled(not ended and p.state in ("T", "t"))
             else:
@@ -391,7 +394,7 @@ class ResMon(QMainWindow):
             return "gone"
         name = p.image
         try:
-            comm, argv, warning = actions.check(pid, start)
+            comm, argv, warning = actions.check(pid, start, action=key)
         except actions.Refused as e:
             self.message("Resource Monitor", str(e), warn=True)
             return "refused"
@@ -422,10 +425,13 @@ class ResMon(QMainWindow):
                     errs.append(e)
             QTimer.singleShot(2000, lambda t=list(targets): self._kill_left(t))
         elif key in ("suspend", "resume"):
-            if warning and key == "suspend":
+            if key == "suspend":
+                text = ("Suspending %s pauses it until you resume it. Any window or task waiting on it "
+                        "will stop responding." % name)
+                if warning:
+                    text = warning + "\n\n" + text
                 ok = confirm if confirm is not None else self.confirm(
-                    "Suspend %s?" % name, warning + "\n\nA suspended part of the session can freeze the desktop "
-                    "until it is resumed.", "Suspend", red=True)
+                    "Suspend %s?" % name, text, "Suspend", red=bool(warning))
                 if not ok:
                     return "cancelled"
             fn = actions.suspend if key == "suspend" else actions.resume

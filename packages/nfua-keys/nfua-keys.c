@@ -46,6 +46,7 @@
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
@@ -833,11 +834,12 @@ static int run_locked_query(char *const argv[], long deadline, int *timed_out)
     return -1;
 }
 
-/* 1 = session is locked or unknown (fail closed), 0 = unlocked.
+/* 1 = session is locked, 0 = unlocked or unknown (fail open when no lock-screen marker exists).
  * Checks $NFUA_KEYS_LOCKED first ONLY when $NFUA_KEYS_TEST=1 ("1"/"true" -> 1,
  * "0"/"false" -> 0), then nfua-lockscreen live marker files, else queries
  * logind LockedHint via busctl (with gdbus fallback) within a bounded 120 ms
- * timeout and clean waitpid. */
+ * timeout and clean waitpid. Used by one-shot CLI helpers (--toggle-top / --check-locked);
+ * the resident daemon uses resident_locked() backed by inotify (zero busctl forks). */
 static int session_locked(void)
 {
     const char *test_mode = getenv("NFUA_KEYS_TEST");
@@ -862,7 +864,165 @@ static int session_locked(void)
         rc = run_locked_query(gdbus_argv, deadline, &timed_out);
         if (rc >= 0) return rc;
     }
-    return 1;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- inotify lock-marker watcher
+ * Watches the lock screen's marker directories via inotify so the resident hot path
+ * (Ctrl+Alt+Del, fallback menu loop, Win tap) never forks busctl. */
+struct lock_watch {
+    int ino;
+    int owns_ino;
+    int wd_xdg;
+    int wd_nfua;
+    int wd_lock_xdg;
+    int wd_tmp;
+    int wd_lock_tmp;
+    char xdg_dir[1024];
+    char nfua_dir[1050];
+    char lock_xdg_dir[1080];
+    char lock_tmp_dir[128];
+    char lock_tmp_name[64];
+    int cached_locked;
+};
+
+static void lock_watch_sync(struct lock_watch *lw)
+{
+    if (!lw) return;
+    if (lw->ino >= 0) {
+        if (lw->xdg_dir[0]) {
+            if (lw->wd_xdg < 0)
+                lw->wd_xdg = inotify_add_watch(lw->ino, lw->xdg_dir, IN_CREATE | IN_MOVED_TO | IN_DELETE_SELF);
+            if (lw->wd_nfua < 0)
+                lw->wd_nfua = inotify_add_watch(lw->ino, lw->nfua_dir, IN_CREATE | IN_MOVED_TO | IN_DELETE_SELF);
+            if (lw->wd_lock_xdg < 0)
+                lw->wd_lock_xdg = inotify_add_watch(
+                    lw->ino, lw->lock_xdg_dir,
+                    IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_CLOSE_WRITE | IN_ATTRIB | IN_DELETE_SELF);
+        } else if (lw->wd_tmp < 0) {
+            lw->wd_tmp = inotify_add_watch(lw->ino, "/tmp", IN_CREATE | IN_MOVED_TO);
+        }
+        if (lw->wd_lock_tmp < 0)
+            lw->wd_lock_tmp = inotify_add_watch(
+                lw->ino, lw->lock_tmp_dir,
+                IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_CLOSE_WRITE | IN_ATTRIB | IN_DELETE_SELF);
+    }
+    lw->cached_locked = lockscreen_marker_up();
+}
+
+static void lock_watch_init(struct lock_watch *lw, int shared_ino)
+{
+    if (!lw) return;
+    memset(lw, 0, sizeof *lw);
+    lw->wd_xdg = lw->wd_nfua = lw->wd_lock_xdg = lw->wd_tmp = lw->wd_lock_tmp = -1;
+    if (shared_ino >= 0) {
+        lw->ino = shared_ino;
+        lw->owns_ino = 0;
+    } else {
+        lw->ino = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+        lw->owns_ino = (lw->ino >= 0);
+    }
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && *xdg) {
+        snprintf(lw->xdg_dir, sizeof lw->xdg_dir, "%s", xdg);
+        snprintf(lw->nfua_dir, sizeof lw->nfua_dir, "%s/nfua", xdg);
+        snprintf(lw->lock_xdg_dir, sizeof lw->lock_xdg_dir, "%s/nfua/lockscreen", xdg);
+    }
+    uid_t uid = getuid();
+    snprintf(lw->lock_tmp_name, sizeof lw->lock_tmp_name, "nfua-lockscreen-%d", (int)uid);
+    snprintf(lw->lock_tmp_dir, sizeof lw->lock_tmp_dir, "/tmp/%s", lw->lock_tmp_name);
+    lock_watch_sync(lw);
+}
+
+static void lock_watch_close(struct lock_watch *lw)
+{
+    if (!lw) return;
+    if (lw->owns_ino && lw->ino >= 0) close(lw->ino);
+    lw->ino = -1;
+    lw->owns_ino = 0;
+    lw->wd_xdg = lw->wd_nfua = lw->wd_lock_xdg = lw->wd_tmp = lw->wd_lock_tmp = -1;
+}
+
+/* Returns 0 = unrelated wd, 1 = matched no-op, 2 = matched and should re-sync lock state/watches. */
+static int lock_watch_event(struct lock_watch *lw, const struct inotify_event *ie)
+{
+    if (!lw || !ie) return 0;
+    int matched = 0, dirty = 0;
+    if (ie->wd == lw->wd_lock_xdg) {
+        matched = 1;
+        dirty = 1;
+        if (ie->mask & (IN_DELETE_SELF | IN_IGNORED)) lw->wd_lock_xdg = -1;
+    } else if (ie->wd == lw->wd_lock_tmp) {
+        matched = 1;
+        dirty = 1;
+        if (ie->mask & (IN_DELETE_SELF | IN_IGNORED)) lw->wd_lock_tmp = -1;
+    } else if (ie->wd == lw->wd_nfua) {
+        matched = 1;
+        if (ie->mask & (IN_DELETE_SELF | IN_IGNORED)) {
+            lw->wd_nfua = -1;
+            lw->wd_lock_xdg = -1;
+            dirty = 1;
+        } else if (ie->len && !strcmp(ie->name, "lockscreen")) {
+            dirty = 1;
+        }
+    } else if (ie->wd == lw->wd_xdg) {
+        matched = 1;
+        if (ie->mask & (IN_DELETE_SELF | IN_IGNORED)) {
+            lw->wd_xdg = -1;
+            lw->wd_nfua = -1;
+            lw->wd_lock_xdg = -1;
+            dirty = 1;
+        } else if (ie->len && !strcmp(ie->name, "nfua")) {
+            dirty = 1;
+        }
+    } else if (ie->wd == lw->wd_tmp) {
+        matched = 1;
+        if (ie->mask & IN_IGNORED) lw->wd_tmp = -1;
+        if (ie->len && !strcmp(ie->name, lw->lock_tmp_name)) dirty = 1;
+    }
+    if (!matched) return 0;
+    return dirty ? 2 : 1;
+}
+
+static void lock_watch_drain(struct lock_watch *lw, int cfg_wd, const char *cfg_base, int *cfg_dirty)
+{
+    if (!lw || lw->ino < 0) return;
+    char buf[4096] __attribute__((aligned(8)));
+    int lock_dirty = 0;
+    ssize_t n;
+    while ((n = read(lw->ino, buf, sizeof buf)) > 0) {
+        for (char *q = buf; q < buf + n;) {
+            struct inotify_event *ie = (struct inotify_event *)q;
+            if (cfg_wd >= 0 && cfg_base && ie->wd == cfg_wd && ie->len && !strcmp(ie->name, cfg_base)) {
+                if (cfg_dirty) *cfg_dirty = 1;
+            } else if (lock_watch_event(lw, ie) == 2) {
+                lock_dirty = 1;
+            }
+            q += sizeof *ie + ie->len;
+        }
+    }
+    if (lock_dirty) lock_watch_sync(lw);
+}
+
+static int lock_watch_is_locked(struct lock_watch *lw, int cfg_wd, const char *cfg_base, int *cfg_dirty)
+{
+    const char *test_mode = getenv("NFUA_KEYS_TEST");
+    const char *over = (test_mode && !strcmp(test_mode, "1")) ? getenv("NFUA_KEYS_LOCKED") : NULL;
+    if (over && *over) {
+        if (!strcmp(over, "1") || !strcasecmp(over, "true")) return 1;
+        if (!strcmp(over, "0") || !strcasecmp(over, "false")) return 0;
+    }
+    if (!lw || lw->ino < 0) return lockscreen_marker_up();
+    lock_watch_drain(lw, cfg_wd, cfg_base, cfg_dirty);
+    if (lw->cached_locked) {
+        lw->cached_locked = lockscreen_marker_up();
+        return lw->cached_locked;
+    }
+    if (lw->wd_lock_tmp < 0 && lw->lock_tmp_dir[0] && access(lw->lock_tmp_dir, F_OK) == 0) {
+        lock_watch_sync(lw);
+        return lw->cached_locked;
+    }
+    return 0;
 }
 
 #ifndef TEST
@@ -878,7 +1038,6 @@ static int session_locked(void)
 #include <X11/extensions/Xrandr.h>
 #include <X11/Xft/Xft.h>
 #include <sys/file.h>
-#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include "cadmenu.h"
@@ -902,6 +1061,14 @@ static char last_error[400];
 static time_t last_error_at, started_at;
 static int verbose, cfg_ok = 1;
 static volatile sig_atomic_t quit_flag;
+static struct lock_watch g_lockwatch;
+static int g_cfg_wd = -1, g_cfg_dirty;
+static const char *g_cfg_base;
+
+static int resident_locked(void)
+{
+    return lock_watch_is_locked(&g_lockwatch, g_cfg_wd, g_cfg_base, &g_cfg_dirty);
+}
 
 static void note(const char *fmt, ...)
 {
@@ -1306,7 +1473,7 @@ static void focused_info(Display *d)
 
 static int cad_menu_open(Display *d, long t_start)
 {
-    if (session_locked()) {
+    if (resident_locked()) {
         cadmenu_close(d);
         n_cad_ignored++;
         note("Ctrl+Alt+Del: fallback menu blocked (session locked)");
@@ -1329,7 +1496,7 @@ static int cad_menu_open(Display *d, long t_start)
  * `fallback`), and `nfua-cad --restart` when nobody listened at all. */
 static int cad_show(Display *d, unsigned long xtime, int fallback)
 {
-    if (session_locked()) {
+    if (resident_locked()) {
         cadmenu_close(d);
         n_cad_ignored++;
         note("Ctrl+Alt+Del: SHOW blocked (session locked)");
@@ -1399,14 +1566,14 @@ static int cad_show(Display *d, unsigned long xtime, int fallback)
     n_cad_fallback++;
     set_error("Ctrl+Alt+Del: the Ctrl+Alt+Del window %s%s%s%s", why, n ? " (\"" : "", n ? buf : "", n ? "\")" : "");
     if (fallback) {
-        if (session_locked()) {
+        if (resident_locked()) {
             cadmenu_close(d);
             n_cad_ignored++;
             note("Ctrl+Alt+Del: fallback and restart blocked (session locked)");
             return 0;
         }
         cad_menu_open(d, t0);
-        if (!listened && !session_locked()) {
+        if (!listened && !resident_locked()) {
             n_cad_restart++;
             cad_run("NFUA_KEYS_CAD_RESTART", "nfua-cad --restart");
         }
@@ -1430,7 +1597,7 @@ static void cad_kill(Display *d)
 
 static int cad_row(Display *d, int row)
 {
-    if (session_locked()) {
+    if (resident_locked()) {
         cadmenu_close(d);
         n_cad_ignored++;
         note("Ctrl+Alt+Del: row action blocked (session locked)");
@@ -1774,17 +1941,19 @@ int main(int argc, char **argv)
     last_active = active_window(d);
     XSync(d, False);
 
-    /* settings: watch the folder (the file is replaced by rename), created if missing */
+    /* settings + lockscreen marker dirs: watch via shared inotify fd */
     char dir[1024];
     snprintf(dir, sizeof dir, "%s", cfg_path);
     char *slash = strrchr(dir, '/');
     const char *base = cfg_path;
     if (slash) { *slash = 0; base = cfg_path + (slash - dir) + 1; mkdirs(dir); }
     int ino = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-    if (ino >= 0 && inotify_add_watch(ino, slash ? dir : ".", IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_CREATE) < 0) {
-        set_error("cannot watch %s: settings are read at start only", dir);
-        close(ino); ino = -1;
+    if (ino >= 0) {
+        g_cfg_base = base;
+        g_cfg_wd = inotify_add_watch(ino, slash ? dir : ".", IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_CREATE);
+        if (g_cfg_wd < 0) set_error("cannot watch %s: settings are read at start only", dir);
     }
+    lock_watch_init(&g_lockwatch, ino);
     if (pipe2(sig_pipe, O_CLOEXEC | O_NONBLOCK) != 0) { sig_pipe[0] = sig_pipe[1] = -1; set_error("pipe: %s", strerror(errno)); }
     struct sigaction sa = {0};
     sa.sa_handler = on_sig;
@@ -1871,8 +2040,8 @@ int main(int argc, char **argv)
             if (r == TAP_SPOILED) n_spoiled++;
             else if (r == TAP_LONG) n_long++;
             else if (!cfg.enabled) n_off++;
-            else if (session_locked()) note("tap ignored (session locked)");
             else if (active_excluded(d)) n_excluded++;
+            else if (resident_locked()) note("tap ignored (session locked)");
             else if (fire()) n_fired++;
             else n_failed++;
             note("tap %s (seen %ld fired %ld spoiled %ld long %ld excluded %ld failed %ld)",
@@ -1893,8 +2062,12 @@ int main(int argc, char **argv)
         }
         int pr = poll(pf, ino >= 0 ? 3 : 2, tmo);
         if (pr > 0 && (pf[1].revents & POLLIN)) { char b[64]; while (read(sig_pipe[0], b, sizeof b) > 0) {} }
+        if (ino >= 0 && pr > 0 && (pf[2].revents & POLLIN)) {
+            lock_watch_drain(&g_lockwatch, g_cfg_wd, g_cfg_base, &g_cfg_dirty);
+        }
+        if (g_cfg_dirty) { g_cfg_dirty = 0; load_settings(); write_status(); }
         if (cadmenu_up()) {
-            if (session_locked()) { cadmenu_close(d); write_status(); }
+            if (resident_locked()) { cadmenu_close(d); write_status(); }
             else cadmenu_raise(d);
         }
         if (cad_resend_at && mono_ms() >= cad_resend_at) {
@@ -1904,20 +2077,10 @@ int main(int argc, char **argv)
             write_status();
         }
         if (pr <= 0) continue;                 /* a signal, or a timer */
-        if (ino >= 0 && (pf[2].revents & POLLIN)) {
-            char buf[4096] __attribute__((aligned(8)));
-            int mine = 0;
-            ssize_t n;
-            while ((n = read(ino, buf, sizeof buf)) > 0)
-                for (char *q = buf; q < buf + n;) {
-                    struct inotify_event *ie = (struct inotify_event *)q;
-                    if (ie->len && !strcmp(ie->name, base)) mine = 1;
-                    q += sizeof *ie + ie->len;
-                }
-            if (mine) { load_settings(); write_status(); }
-        }
         if (pf[0].revents & (POLLERR | POLLHUP)) break;
     }
+    lock_watch_close(&g_lockwatch);
+    if (ino >= 0) close(ino);
     unlink(status_path);
     cadmenu_close(d);
     XCloseDisplay(d);

@@ -244,6 +244,9 @@ eq(disp(), "1" + NB + "000,5", "paste in the region's form")
 QGuiApplication.clipboard().setText("2000.25")
 key(Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
 eq(disp(), "2" + NB + "000,25", "paste in machine form")
+QGuiApplication.clipboard().setText("1,234.50")
+key(Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+eq(disp(), "1" + NB + "234,5", "live Ctrl+V of 1,234.50 in uk_UA")
 key(Qt.Key.Key_Escape)
 keys("3,5")
 eq(disp(), "3,5", "comma key types the decimal")
@@ -252,9 +255,25 @@ keys("3.5")
 eq(disp(), "3,5", "dot key types the decimal")
 eq(app.loc(std.history.items[0].result), "617,25", "history result localised")
 ok(app.parse_pasted("1 234,5") == E.Fraction(2469, 2), "parse_pasted uk_UA")
+ok(app.parse_pasted("1,234.50") == E.Fraction(2469, 2), "parse_pasted uk_UA handles machine/US grouped 1,234.50")
+ok(app.parse_pasted("1,234,567.89") == E.Fraction(123456789, 100), "parse_pasted uk_UA handles multi-comma + dot")
+ok(app.parse_pasted("1,234,567") == E.Fraction(1234567), "parse_pasted uk_UA handles multi-comma thousands")
+ok(app.parse_pasted("1.234,5") == E.Fraction(2469, 2), "parse_pasted uk_UA handles dot-grouped comma decimal")
+ok(app.parse_pasted("1,234.567.89") is None, "parse_pasted uk_UA rejects multiple decimal dots")
 os.environ["NFUA_SHELL_REGION"] = "de_DE"
 if app.fmt.current().decimal == ",":
     ok(app.parse_pasted("1.234,5") == E.Fraction(2469, 2), "parse_pasted de_DE")
+    ok(app.parse_pasted("2000.25") == E.Fraction(8001, 4), "parse_pasted de_DE keeps machine dot decimal")
+    ok(app.parse_pasted("1,234.50") == E.Fraction(2469, 2), "parse_pasted de_DE handles machine 1,234.50")
+from types import SimpleNamespace  # noqa: E402
+_orig_fmt_current = app.fmt.current
+app.fmt.current = lambda: SimpleNamespace(group=".", decimal=",")
+try:
+    ok(app.parse_pasted("1.234,5") == E.Fraction(2469, 2), "parse_pasted dot-group/comma-decimal 1.234,5")
+    ok(app.parse_pasted("2000.25") == E.Fraction(8001, 4), "parse_pasted dot-group/comma-decimal 2000.25")
+    ok(app.parse_pasted("1,234.50") == E.Fraction(2469, 2), "parse_pasted dot-group/comma-decimal 1,234.50")
+finally:
+    app.fmt.current = _orig_fmt_current
 os.environ["NFUA_SHELL_REGION"] = "en_US"
 w.region_changed()
 eq(disp(), "3.5", "back to en_US")

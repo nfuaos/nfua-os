@@ -276,7 +276,85 @@ def migrate():
         t.eq(json.load(f).get("view"), "details", "the old file is left as it was")
 
 
-for fn in (listing, packages, guard, install, hide_show, old_hidden, delete, cli, migrate):
+def same_basename_and_glob():
+    import shutil
+    import struct
+    import zlib
+    dl = FX["downloads"]
+    # 1. Same-basename multi-style collision (batch & sequential)
+    sb_dir = os.path.join(W, "samebase")
+    os.makedirs(os.path.join(sb_dir, "reg"), exist_ok=True)
+    os.makedirs(os.path.join(sb_dir, "bold"), exist_ok=True)
+    r_src = os.path.join(sb_dir, "reg", "font.ttf")
+    b_src = os.path.join(sb_dir, "bold", "font.ttf")
+    shutil.copyfile(os.path.join(dl, "LiberationSerif-Regular.ttf"), r_src)
+    shutil.copyfile(os.path.join(dl, "LiberationSerif-Bold.ttf"), b_src)
+
+    batch = fontdb.plan_install([r_src, b_src])
+    t.eq(len(batch), 2, "same-basename batch plans 2 files")
+    t.ok(batch[0].dest != batch[1].dest, "batch disambiguates dests: %s vs %s" % (batch[0].dest, batch[1].dest))
+    t.eq((batch[0].conflict, batch[1].conflict), (None, None), "no false conflict in same-basename batch")
+    fontdb.install(batch)
+    ls = fams().get("Liberation Serif")
+    t.ok(ls is not None and {"Regular", "Bold"}.issubset(set(ls.styles())),
+         "batch installs both Regular and Bold without overwriting")
+    fontdb.delete(ls.files)
+
+    # Sequential: Regular first, then Bold with same basename
+    p1 = fontdb.plan_install([r_src])
+    fontdb.install(p1)
+    p2 = fontdb.plan_install([b_src])
+    t.eq(p2[0].conflict, None, "sequential same-basename different style has no conflict")
+    t.ok(p2[0].dest != p1[0].dest, "sequential disambiguates dest: %s" % p2[0].dest)
+    fontdb.install(p2)
+    ls2 = fams().get("Liberation Serif")
+    t.ok(ls2 is not None and {"Regular", "Bold"}.issubset(set(ls2.styles())),
+         "sequential install preserves both Regular and Bold")
+
+    # Re-installing Bold targets Bold's disambiguated file, not Regular's
+    p3 = fontdb.plan_install([b_src])
+    t.eq(p3[0].conflict, "user", "re-installing Bold conflicts with user Bold copy")
+    t.eq(p3[0].dest, p2[0].dest, "re-installing Bold targets Bold file, not Regular")
+    p3[0].decision = "replace"
+    fontdb.install(p3)
+    t.ok(os.path.exists(p1[0].dest) and os.path.exists(p2[0].dest),
+         "replacing Bold leaves Regular intact on disk")
+    fontdb.delete(fams()["Liberation Serif"].files)
+
+    # 2. Variable font [wght] literal file matching in write_hidden / hidden_files + live fontconfig
+    if "Noto Sans Armenian" in fams():
+        fontdb.delete(fams()["Noto Sans Armenian"].files)
+    var_dir = os.path.join(fontdb.user_font_dir(), "VarBracketTest")
+    os.makedirs(var_dir, exist_ok=True)
+    var_font = os.path.join(var_dir, "TestFont[wght].ttf")
+    shutil.copyfile(os.path.join(dl, "NotoSansArmenian-Regular.ttf"), var_font)
+    fontdb.rebuild_cache()
+    t.ok("Noto Sans Armenian" in fams(), "bracketed filename font indexed by fontconfig")
+    fontdb.hide([var_font])
+    with open(fontdb.hidden_file()) as f:
+        xml_text = f.read()
+    t.ok('<patelt name="file"><string>' in xml_text and "TestFont[wght].ttf" in xml_text,
+         "write_hidden uses literal pattern match for bracketed [wght] path", xml_text)
+    t.ok(var_font in fontdb.hidden_files(), "hidden_files reads back bracketed path")
+    r_fc = subprocess.run(["fc-list", ":family=Noto Sans Armenian", "file"], capture_output=True, text=True)
+    t.eq(r_fc.stdout.strip(), "", "fontconfig hides bracketed [wght] font")
+    t.ok(fams()["Noto Sans Armenian"].hidden, "all_faces still lists hidden [wght] font")
+    fontdb.show([var_font])
+    t.ok(not fams()["Noto Sans Armenian"].hidden, "show restores hidden [wght] font")
+    fontdb.delete([var_font])
+
+    # 3. Bounded WOFF decompression bomb guard
+    bomb = zlib.compress(b"A" * 4096)
+    woff_p = os.path.join(W, "bomb.woff")
+    # WOFF1 header (44 bytes) + 1 table dir entry (20 bytes) + compressed payload
+    hdr = struct.pack(">4sIIHHIHHIIIII", b"wOFF", 0x00010000, 64 + len(bomb), 1, 0, 100, 1, 0, 0, 0, 0, 0, 0)
+    tbl = struct.pack(">4sIIII", b"name", 64, len(bomb), 16, 0)
+    with open(woff_p, "wb") as f:
+        f.write(hdr + tbl + bomb)
+    t.eq(fontdb.font_info(woff_p), {}, "WOFF zlib bomb rejected safely")
+
+
+for fn in (listing, packages, guard, install, hide_show, old_hidden, delete, same_basename_and_glob, cli, migrate):
     t.section(fn)
 stamp = None
 try:

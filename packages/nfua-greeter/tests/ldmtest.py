@@ -147,6 +147,8 @@ class LDM:
         genv = {"HOME": os.path.join(S, "greeter-home"), "XDG_CACHE_HOME": os.path.join(S, "greeter-home/.cache"),
                 "XDG_CONFIG_HOME": os.path.join(S, "greeter-home/.config"),
                 "XDG_RUNTIME_DIR": os.path.join(S, "greeter-run"), "DBUS_SYSTEM_BUS_ADDRESS": self.bus,
+                "NFUA_HARNESS": os.environ.get("NFUA_HARNESS", "hidden"),
+                "NFUA_COMMON": os.environ.get("NFUA_COMMON", ""),
                 "NFUA_GREETER_TEST": "1", "NFUA_GREETER_UI_STATE": self.ui_state, "NFUA_COMMON_HIDDEN": "1",
                 "QT_NO_XDG_DESKTOP_PORTAL": "1", "NO_AT_BRIDGE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
         genv.update(greeter_env or {})

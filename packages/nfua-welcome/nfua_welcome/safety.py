@@ -13,7 +13,7 @@ import os
 import shutil
 import subprocess
 
-from nfua_common import automation
+from nfua_common import automation, paths
 
 AGENT_GATE = ("Started from an %s: Welcome only shows what it would "
               "do. Nothing is changed. To set things up, open Welcome yourself." % automation.label())
@@ -24,9 +24,7 @@ class Refused(Exception):
 
 
 def in_harness(env=None):
-    env = os.environ if env is None else env
-    return any(env.get(k) for k in ("NFUA_HIDDEN_DISPLAY", "NFUA_HARNESS", "NFUA_COMMON_RESTART_TEST",
-                                     "NFUA_WELCOME_TEST"))
+    return bool(paths.allow_test_switches(environ=env))
 
 
 def gate(env=None):
@@ -55,7 +53,7 @@ def check_write(path):
     """Raise Refused unless writing at `path` is allowed (the harness fence)."""
     if not in_harness():
         return path
-    f = os.environ.get("NFUA_WELCOME_FENCE")
+    f = paths.test_env("NFUA_WELCOME_FENCE")
     if not f:
         raise Refused("test harness without $NFUA_WELCOME_FENCE: nothing is written")
     if not _inside(path, f):
@@ -67,7 +65,7 @@ def check_program(path):
     """Raise Refused unless `path` may be started (in a harness: stand-ins only)."""
     if not in_harness():
         return path
-    s = os.environ.get("NFUA_WELCOME_STANDINS")
+    s = paths.test_env("NFUA_WELCOME_STANDINS")
     if not s:
         raise Refused("test harness without $NFUA_WELCOME_STANDINS: no program is started")
     if not _inside(path, s):

@@ -39,18 +39,18 @@ struct NvSeen { QString name, driver; };     // what NVML said of the NVIDIA GPU
 
 double monoSec()
 {
-    static QElapsedTimer t = [] { QElapsedTimer e; e.start(); return e; }();
-    return t.nsecsElapsed() / 1e9;
+    return U::monoMs() / 1000.0;
 }
 }
 
 struct Sampler::State {
     int openFds = 0, fdBudget = 0;
-    // Reads a /proc/<pid>/... file through a descriptor that stays open while the process
-    // lives (within the descriptor budget); falls back to open-read-close.
+    bool keepFds = true;
+    // Reads a /proc/<pid>/... file through a descriptor that stays open while the window
+    // is visible (within the descriptor budget); falls back to open-read-close.
     ssize_t readKept(int &fd, const char *path, char *buf, size_t size)
     {
-        if (fd < 0 && openFds < fdBudget) {
+        if (fd < 0 && keepFds && openFds < fdBudget) {
             fd = ::openat(procFd, path, O_RDONLY | O_CLOEXEC);
             if (fd >= 0)
                 ++openFds;
@@ -77,7 +77,7 @@ struct Sampler::State {
             }
     }
     int procFd = -1;
-    unsigned gen = 0;
+    unsigned gen = 0, procGen = 0;
     uint myUid = ::getuid();
     double lastTick = 0, lastProcScan = 0;
     std::unordered_map<int, PState> procs;
@@ -95,10 +95,8 @@ struct Sampler::State {
     QHash<QString, NvSeen> nvSeen;
     bool nvGated = false;
     // Window closed: the GPUs of the last reading (kept, marked not fresh, on the ticks that read none),
-    // the hidden GPU ticks so far (NVML is asked at every second one) and the time per-process GPU use
-    // was last credited (what the next reading stands for).
+    // and the time per-process GPU use was last credited (what the next reading stands for).
     std::vector<GpuStats> lastGpus;
-    unsigned hiddenGpuTicks = 0;
     double lastGpuCredit = 0;
     long pageKb = sysconf(_SC_PAGESIZE) / 1024;
     std::vector<char> big = std::vector<char>(1 << 17);
@@ -123,8 +121,12 @@ Sampler::~Sampler()
 void Sampler::configure(int intervalMs, bool procs, bool bg, bool vis, bool tray)
 {
     background = bg;
-    if (windowVisible && !vis)
+    d->keepFds = vis;
+    if (windowVisible && !vis) {
         d->drm.windowClosed();                   // an open i915 busy event keeps the driver's sampling timer going
+        for (auto &kv : d->procs)
+            d->closeFds(kv.second);
+    }
     windowVisible = vis;
     trayOn = tray;
     if (!timer) {
@@ -150,44 +152,29 @@ void Sampler::tick()
     snap->dt = d->lastTick > 0 ? qMax(0.05, now - d->lastTick) : 1.0;
     d->lastTick = now;
     ++d->gen;
-    // Hidden (slow background ticks, one a minute): the GPU is read every second tick, by a helper
-    // that is started for it and leaves again.
-    const bool slowTick = timer && timer->interval() >= 20000;
     const bool scan = wantProcs || (background && now - d->lastProcScan > 59.0);
-    // Window closed: the GPUs are read only on the App history tick (the once-a-minute process scan,
-    // also inside the tray copy's ticks at the update speed) and at the very first tick (finds the
-    // cards). In between the tray copy reads no GPU file and asks NVML nothing: a reading every
-    // second keeps a laptop's discrete GPU from runtime-suspending. Except the tooltip's GPU figure
-    // when GPU 0 is an NVIDIA display card (boot_vga; it drives the screen, so it is awake anyway, like
-    // this PC's card): then NVIDIA's wake-free runtime_status and NVML at every tick, as before.
-    const bool hidden = !windowVisible;
-    const bool gpuTick = windowVisible || slowTick || scan || d->gen == 1;
-    const bool trayGpu = hidden && trayOn && d->drm.displayNvidiaFirst();
-    const bool nvTick = gpuTick || trayGpu;
-    // Cards and their sysfs numbers every GPU tick (a few small files; nothing of a card that sleeps);
-    // per-process fdinfo while the window is open or the list is read. NVIDIA cards are read by
-    // the helper. Hidden: the card list is looked at again only when its cardN entries change.
+    // Hidden / obscured / fullscreen-covered: NEVER poll DRM or NVML (nfua-taskmgr-gpu reaps
+    // after 20 s idle, saving ~20.8 MB PSS and avoiding driver locks while gaming).
+    const bool gpuTick = windowVisible;
+    const bool nvTick = windowVisible;
     if (gpuTick)
-        d->drm.update(now, windowVisible || scan, hidden);
-    else if (trayGpu)
-        d->drm.updateNvidiaPower();
+        d->drm.update(now, windowVisible || scan, false);
     // NVML (its start in the helper and every query) resumes a sleeping NVIDIA GPU: while any NVIDIA
     // GPU's runtime_status says it sleeps, NVML is not asked at all (audit H-19 / H-09); the cards
     // show "Powered down" / "Unavailable" with the name NVML gave while they were awake.
-    const bool nvGated = gpu && d->drm.nvidiaPresent() && d->drm.nvidiaAsleep();
+    const bool nvGated = nvTick && gpu && d->drm.nvidiaPresent() && d->drm.nvidiaAsleep();
     const bool haveNv = nvTick && gpu && d->drm.nvidiaPresent() && !nvGated;
     const bool woke = haveNv && d->nvGated;
     if (nvTick)
         d->nvGated = nvGated;
-    const bool slowNv = hidden && !trayGpu;           // the helper is started for this request and leaves again
-    const bool askGpu = haveNv && (!slowNv || d->hiddenGpuTicks++ % 2 == 0);
+    const bool askGpu = haveNv;
     if (askGpu)
         gpu->request(scan);                      // per-process GPU use only when the list is read
     readSystem(*snap, snap->dt);
     if (scan)
         scanProcs(*snap, now);
-    snap->gpuLive = windowVisible || trayGpu;
-    if (!nvTick) {                               // the last reading, not fresh: nothing of a GPU was touched
+    snap->gpuLive = windowVisible;
+    if (!nvTick) {                               // window hidden/obscured: nothing of any GPU was touched
         snap->gpuDt = 0;
         snap->sys.gpus = d->lastGpus;
         for (GpuStats &g : snap->sys.gpus) {
@@ -198,29 +185,17 @@ void Sampler::tick()
         emit snapshot(snap);
         return;
     }
-    if (windowVisible)
-        d->hiddenGpuTicks = 0;
     NvReading nv;
     if (haveNv) {
         // Only the very first reading (and the first after a sleep) is worth a (bounded) wait;
         // later ticks use what is there.
-        nv = gpu->latest(slowNv ? (askGpu ? 400 : 0) : d->gen <= 2 || woke ? 40 : 8);
-        if (slowNv && !askGpu)
-            for (GpuStats &g : nv.devs)
-                g.procs.clear();                 // no fresh per-process reading this time
+        nv = gpu->latest(d->gen <= 2 || woke ? 40 : 8);
     } else if (gpu) {
         nv.error = QStringLiteral("NVIDIA driver not available");
     }
-    // What the per-process GPU readings stand for: a tick while the window is open; closed, the time
-    // since the last credited reading (NVML's when it is asked: every second hidden GPU tick).
-    const bool credit = windowVisible || (scan && (askGpu || !haveNv));
-    snap->gpuDt = !credit ? 0 : windowVisible || d->lastGpuCredit <= 0 ? snap->dt : qBound(0.0, now - d->lastGpuCredit, 300.0);
-    if (credit)
-        d->lastGpuCredit = now;
+    snap->gpuDt = snap->dt;
+    d->lastGpuCredit = now;
     mergeGpus(*snap, nv, gpu != nullptr, nvGated);
-    if (!gpuTick)                                // tray tooltip tick: only NVML's numbers are new
-        for (GpuStats &g : snap->sys.gpus)
-            g.fresh = g.fresh && g.nvml && haveNv;
     d->lastGpus = snap->sys.gpus;
     snap->scanMs = cost.nsecsElapsed() / 1e6;
     emit snapshot(snap);
@@ -441,13 +416,19 @@ void Sampler::scanProcs(Snapshot &s, double now)
     const int procFd = st.procFd;
     if (procFd < 0)
         return;
-    DIR *dir = ::fdopendir(::dup(procFd));
-    if (!dir)
+    const int dfd = ::dup(procFd);
+    if (dfd < 0)
         return;
+    DIR *dir = ::fdopendir(dfd);
+    if (!dir) {
+        ::close(dfd);
+        return;
+    }
     ::rewinddir(dir);
+    s.bootTicks = U::currentBootTicks();
     const long hz = U::clockTicks();
     const int ncpu = U::cpuCount();
-    const unsigned gen = st.gen;
+    const unsigned gen = ++st.procGen;
     const bool kernelTick = gen % 4 == 0;      // kernel threads: every fourth tick is plenty
     s.procs.reserve(st.procs.size() + 32);
     std::vector<int> myPids;
@@ -533,6 +514,15 @@ void Sampler::scanProcs(Snapshot &s, double now)
             r.kernel = ps.kernel;
             r.mine = ps.mine;
         }
+        if (commChanged && !fresh) {
+            struct stat sb{};
+            if (::fstatat(procFd, e->d_name, &sb, 0) == 0) {
+                ps.uid = sb.st_uid;
+                ps.mine = ps.uid == st.myUid;
+                r.uid = ps.uid;
+                r.mine = ps.mine;
+            }
+        }
         // Test hook: the test's own dummy with this name stands in for another user's (root's)
         // process, so no test ever needs root to start one (only with the test hook on).
         static const QByteArray testForeign = qEnvironmentVariableIntValue("NFUA_TASKMGR_TEST")
@@ -571,8 +561,11 @@ void Sampler::scanProcs(Snapshot &s, double now)
                 snprintf(path, sizeof path, "%d/cgroup", pid);
                 n = U::readAt(procFd, path, buf, sizeof buf);
                 if (n > 0) {
-                    const char *c = strstr(buf, "0::");
-                    c = c ? c + 3 : buf;
+                    const char *c = (strncmp(buf, "0::", 3) == 0) ? buf : strstr(buf, "\n0::");
+                    if (c)
+                        c += (*c == '\n' ? 4 : 3);
+                    else
+                        c = buf;
                     const char *end = strchr(c, '\n');
                     r.cgroup = QString::fromUtf8(c, static_cast<int>(end ? end - c : strlen(c)));
                 }

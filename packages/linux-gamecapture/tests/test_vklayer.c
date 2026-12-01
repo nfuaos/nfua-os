@@ -400,6 +400,62 @@ int main(int argc, char **argv)
     close(srv);
     unlink(sockpath);
 
+    // Verify lazy inotify connection: start client BEFORE socket exists, then create socket
+    assert(gc_get_socket_path(sockpath, sizeof(sockpath)));
+    unlink(sockpath);
+    pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        unsetenv("OBS_VKCAPTURE");
+        unsetenv("DISABLE_GAME_CAPTURE");
+        execl(argv[0], argv[0], "--client", NULL);
+        _exit(127);
+    }
+    usleep(200000);
+    srv = start_mock_server(sockpath, sizeof(sockpath));
+    cfd = accept_for_pid(srv, pid, 2000);
+    assert(cfd >= 0);
+    memset(&cinfo, 0, sizeof(cinfo));
+    assert(recv(cfd, &cinfo, sizeof(cinfo), 0) == GC_CLIENT_INFO_SIZE);
+    assert(cinfo.has_swapchain == 1);
+    struct gc_control_msg ctrl_paced = {
+        .type = GC_MSG_CONTROL,
+        .capturing = 1,
+        .frame_interval_ns = UINT64_C(100000000),
+    };
+    assert(write(cfd, &ctrl_paced, sizeof(ctrl_paced)) == (ssize_t)sizeof(ctrl_paced));
+    int tex_count = 0;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        struct pollfd cp = {.fd = cfd, .events = POLLIN};
+        if (poll(&cp, 1, 200) <= 0) continue;
+        struct iovec io = {.iov_base = rbuf, .iov_len = sizeof(rbuf)};
+        struct msghdr msg = {
+            .msg_iov = &io,
+            .msg_iovlen = 1,
+            .msg_control = cmsg_buf,
+            .msg_controllen = sizeof(cmsg_buf),
+        };
+        ssize_t rn = recvmsg(cfd, &msg, 0);
+        if (rn == GC_TEXTURE_MSG_SIZE && rbuf[0] == GC_MSG_TEXTURE) {
+            struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+            if (cm && cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                size_t nfd = (cm->cmsg_len - sizeof(struct cmsghdr)) / sizeof(int);
+                int *fds = (int *)CMSG_DATA(cm);
+                for (size_t k = 0; k < nfd; ++k) close(fds[k]);
+            }
+            tex_count++;
+            break;
+        }
+    }
+    assert(tex_count >= 1);
+    ctrl_paced.capturing = 0;
+    assert(write(cfd, &ctrl_paced, sizeof(ctrl_paced)) == (ssize_t)sizeof(ctrl_paced));
+    waitpid(pid, &status, 0);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(cfd);
+    close(srv);
+    unlink(sockpath);
+
     printf("test_vklayer: ALL PASSED\n");
     return 0;
 }

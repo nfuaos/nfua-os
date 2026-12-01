@@ -176,7 +176,7 @@ def listing(as_json):
     return 0
 
 
-def apply(name, plan_only, quiet):
+def apply(name, plan_only, quiet, force=False):
     from nfua_presets import engine, feedback, fence, levers, store
     items, err = store.load()
     p = store.find(items, name)
@@ -189,7 +189,7 @@ def apply(name, plan_only, quiet):
     why = fence.gate(ctx.env)
     if why:
         return fail(why, 1)
-    res = engine.apply(p, ctx, items)
+    res = engine.apply(p, ctx, items, force=force)
     title, line = engine.summary(res)
     shown = "none"
     if not quiet and config.read(cfg_path()).get("osd", True) is not False:
@@ -236,18 +236,67 @@ def main(argv):
         return 0 if res.get("ok") else 1
     if a0 == "--list":
         return listing("--json" in argv[1:])
+    if a0 == "--game-env":
+        from nfua_presets import levers
+        env_map = levers.game_env(levers.Ctx())
+        if "--json" in argv[1:]:
+            print(json.dumps(env_map, indent=1, sort_keys=True))
+        else:
+            for k, v in sorted(env_map.items()):
+                print("%s=%s" % (k, v))
+        return 0
+    if a0 == "--acquire-session":
+        from nfua_presets import fence, store
+        rest = [x for x in argv[1:] if not x.startswith("--")]
+        if len(rest) not in (2, 3):
+            return fail("--acquire-session needs SESSION_ID PID [PRESET]")
+        try:
+            pid = int(rest[1])
+        except ValueError:
+            return fail("--acquire-session PID must be an integer")
+        why = fence.gate()
+        if why:
+            return fail(why, 1)
+        preset_id = rest[2] if len(rest) == 3 else None
+        proc_root = os.environ.get("NFUA_PRESETS_PROC") or "/proc"
+        sessions = store.acquire_session(rest[0], pid, preset_id, proc_root=proc_root)
+        print(json.dumps({"ok": True, "active_sessions": sessions}, indent=1))
+        return 0
+    if a0 == "--release-session":
+        from nfua_presets import fence, store
+        rest = [x for x in argv[1:] if not x.startswith("--")]
+        if len(rest) != 1:
+            return fail("--release-session needs SESSION_ID")
+        why = fence.gate()
+        if why:
+            return fail(why, 1)
+        proc_root = os.environ.get("NFUA_PRESETS_PROC") or "/proc"
+        sessions = store.release_session(rest[0], proc_root=proc_root)
+        print(json.dumps({"ok": True, "remaining": len(sessions),
+                          "active_sessions": sessions}, indent=1))
+        return 0
+    if a0 == "--recover":
+        from nfua_presets import engine, fence, levers, store
+        ctx = levers.Ctx()
+        why = fence.gate(ctx.env)
+        if why:
+            return fail(why, 1)
+        items, _e = store.load()
+        res = engine.recover(ctx, items)
+        print(json.dumps(res, indent=1, default=str))
+        return 0 if res.get("ok") else 1
     if a0 == "--apply":
         rest = [x for x in argv[1:] if not x.startswith("--")]
         if len(rest) != 1:
             return fail("--apply needs one preset name")
-        return apply(rest[0], "--plan" in argv, "--quiet" in argv)
+        return apply(rest[0], "--plan" in argv, "--quiet" in argv, force="--force" in argv)
     if a0 == "--restore":
         from nfua_presets import store
         items, _e = store.load()
         p = next((x for x in items if x["restore"]), None)
         if p is None:
             return fail("no preset puts back the saved settings", 1)
-        return apply(p["id"], "--plan" in argv, "--quiet" in argv)
+        return apply(p["id"], "--plan" in argv, "--quiet" in argv, force="--force" in argv)
     if a0 == "--configure":
         tab = argv[1] if len(argv) > 1 else "wheel"
         if tab not in ("wheel", "start"):

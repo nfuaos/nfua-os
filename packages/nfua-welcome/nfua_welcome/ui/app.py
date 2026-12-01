@@ -23,7 +23,7 @@ from nfua_common.qt import assets as qassets
 from nfua_common.qt import mode as qmode
 from nfua_common.qt.instance import QtLineServer
 
-from .. import APP, DISPLAY_NAME, extras, finish, keyboard, marker, network, restore, safety, studio
+from .. import APP, DISPLAY_NAME, extras, finish, gpu, keyboard, marker, network, restore, safety, starter, studio
 from . import look
 
 SOCK = instance.socket_path(APP)
@@ -521,10 +521,13 @@ class Wizard(QWidget):
         self.kb_cat = {"layouts": [], "variants": {}, "switch": []}
         self.look_state = None
         self.extras_state = None
+        self.starter_state = None
+        self.gpu_state = None
+        self.chosen_browser = None
         self.restore_state = None
         self.restore_busy = False
         self.restore_created_id = None
-        self.ready = {"network": False, "keyboard": False, "look": False, "extras": False}
+        self.ready = {"network": False, "keyboard": False, "look": False, "extras": False, "gpu": False}
         self.result = None
         self.busy = False
         self.chosen_mode = None
@@ -618,6 +621,34 @@ class Wizard(QWidget):
         col = QVBoxLayout(body)
         col.setContentsMargins(0, px(18), 0, px(12))
         col.setSpacing(px(8))
+
+        self.gpu_banner = QFrame()
+        self.gpu_banner.setObjectName("gpuBanner")
+        gb = QVBoxLayout(self.gpu_banner)
+        gb.setContentsMargins(px(12), px(8), px(12), px(8))
+        gb.setSpacing(px(4))
+        self.gpu_banner_title = label("NVIDIA graphics driver is not active", "gpuTitle", wrap=True)
+        gb.addWidget(self.gpu_banner_title)
+        self.gpu_banner_body = label("", wrap=True)
+        gb.addWidget(self.gpu_banner_body)
+        grow = QHBoxLayout()
+        grow.setSpacing(px(8))
+        self.gpu_devmgr_btn = button("Open Device Manager...")
+        self.gpu_devmgr_btn.setAccessibleName("Open Device Manager")
+        self.gpu_devmgr_btn.clicked.connect(self.open_gpu_devmgr)
+        self.gpu_guide_btn = button("Driver setup guide...")
+        self.gpu_guide_btn.setAccessibleName("Driver setup guide")
+        self.gpu_guide_btn.clicked.connect(self.show_gpu_guide)
+        grow.addWidget(self.gpu_devmgr_btn)
+        grow.addWidget(self.gpu_guide_btn)
+        grow.addStretch(1)
+        gb.addLayout(grow)
+        self.gpu_note = label("", "dim", wrap=True)
+        self.gpu_note.hide()
+        gb.addWidget(self.gpu_note)
+        self.gpu_banner.setVisible(False)
+        col.addWidget(self.gpu_banner)
+
         hero = QHBoxLayout()
         hero.setSpacing(px(12))
         self.icon = QLabel()
@@ -1522,15 +1553,31 @@ class Wizard(QWidget):
         v.addWidget(self.imp_box)
         v.addStretch(1)
         self.ex_checks = {}
+        self.app_checks = {}
+        self.pack_cards = {}
+        self.pack_btns = {}
+        self.browser_btns = {}
+        self.browser_default_pin = None
+        self.browser_note = None
+        self.entry_btns = {}
         return self.scroller(w)
 
-    def _add_extra_card(self, eid, title, subtitle, state=""):
+    def _clear_layout(self, lay):
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.deleteLater()
+            elif it.layout() is not None:
+                self._clear_layout(it.layout())
+
+    def _build_extra_card(self, eid, title, subtitle, state="", badge_text=None):
         px = self.lk.px
         card = QFrame()
         card.setObjectName("extraCard")
         row = QHBoxLayout(card)
         row.setContentsMargins(px(12), px(8), px(12), px(8))
-        row.setSpacing(px(10))
+        row.setSpacing(px(8))
         cb = QCheckBox(amp(title))
         cb.setAccessibleName(title)
         if state == "installed":
@@ -1544,13 +1591,124 @@ class Wizard(QWidget):
             self.ex_checks[eid] = cb
         col = QVBoxLayout()
         col.setSpacing(px(2))
-        col.addWidget(cb)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(px(6))
+        top_row.addWidget(cb, 1)
+        if badge_text and state not in ("installed", "not available"):
+            b_lbl = label(badge_text, "badgeSrc")
+            top_row.addWidget(b_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        col.addLayout(top_row)
         if subtitle and state != "not available":
             sub = label(subtitle, "small", wrap=True)
             sub.setContentsMargins(px(22), 0, 0, 0)
             col.addWidget(sub)
         row.addLayout(col, 1)
-        self.ex_box.addWidget(card)
+        return card
+
+    def _add_extra_card(self, eid, title, subtitle, state=""):
+        self.ex_box.addWidget(self._build_extra_card(eid, title, subtitle, state=state))
+
+    def _build_app_card(self, item):
+        px = self.lk.px
+        card = QFrame()
+        card.setObjectName("extraCard")
+        if item.get("prominent") and not item.get("installed"):
+            card.setProperty("prominent", "true")
+            card.style().unpolish(card)
+            card.style().polish(card)
+        col = QVBoxLayout(card)
+        col.setContentsMargins(px(10), px(8), px(10), px(8))
+        col.setSpacing(px(2))
+        top = QHBoxLayout()
+        top.setSpacing(px(6))
+        title = item["title"]
+        cb = QCheckBox(amp(title))
+        cb.setAccessibleName(title)
+        if item.get("installed"):
+            cb.setChecked(True)
+            cb.setEnabled(False)
+            badge = label("Installed", "badgeGood")
+        else:
+            self.app_checks[item["id"]] = cb
+            cb.toggled.connect(lambda _on: self._sync_pack_buttons())
+            if item.get("prominent"):
+                badge = label("Recommended", "badgeRec")
+            else:
+                badge = label(item.get("source") or "", "badgeSrc")
+        top.addWidget(cb, 1)
+        if badge.text():
+            top.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        col.addLayout(top)
+        if item.get("summary"):
+            sub = label(item["summary"], "small", wrap=True)
+            sub.setContentsMargins(px(22), 0, 0, 0)
+            col.addWidget(sub)
+        return card
+
+    def _pack_active(self, pack):
+        targets = [aid for aid in pack.get("apps", ()) if aid in self.app_checks and self.app_checks[aid].isEnabled()]
+        return bool(targets) and all(self.app_checks[aid].isChecked() for aid in targets)
+
+    def _sync_pack_buttons(self):
+        for pid, btn in self.pack_btns.items():
+            pack = starter.PACK_MAP.get(pid)
+            active = bool(pack) and self._pack_active(pack)
+            btn.blockSignals(True)
+            btn.setChecked(active)
+            btn.blockSignals(False)
+            btn.setText(amp("Selected ✓" if active else "Select pack"))
+            card = self.pack_cards.get(pid)
+            if card is not None:
+                card.setProperty("selected", "true" if active else "false")
+                card.style().unpolish(card)
+                card.style().polish(card)
+
+    def toggle_pack(self, pack_id):
+        pack = starter.PACK_MAP.get(pack_id)
+        if not pack:
+            return
+        targets = [aid for aid in pack.get("apps", ()) if aid in self.app_checks and self.app_checks[aid].isEnabled()]
+        turn_on = not (bool(targets) and all(self.app_checks[aid].isChecked() for aid in targets))
+        for aid in targets:
+            self.app_checks[aid].setChecked(turn_on)
+        self._sync_pack_buttons()
+
+    def pick_browser(self, browser_id):
+        if self.chosen_browser == browser_id:
+            self.chosen_browser = None
+        else:
+            self.chosen_browser = browser_id
+        for bid, btn in self.browser_btns.items():
+            btn.blockSignals(True)
+            btn.setChecked(bid == self.chosen_browser)
+            btn.blockSignals(False)
+        self._sync_browser_note()
+
+    def _sync_browser_note(self):
+        if self.browser_default_pin is None or self.browser_note is None:
+            return
+        bid = self.chosen_browser
+        if not bid:
+            self.browser_default_pin.setEnabled(False)
+            self.browser_note.setText("Optional — pick a browser to install or set as default.")
+            return
+        self.browser_default_pin.setEnabled(True)
+        info = starter.BROWSER_MAP.get(bid, {})
+        title = info.get("title", bid)
+        installed = starter.is_browser_installed(bid, self.starter_state)
+        want_dp = self.browser_default_pin.isChecked()
+        if installed:
+            if want_dp:
+                self.browser_note.setText("%s is installed — will be set as default and pinned on Finish." % title)
+            else:
+                self.browser_note.setText("%s is already installed." % title)
+        else:
+            if want_dp:
+                self.browser_note.setText(
+                    "%s will open in App Installer on Finish (set default & pin from Start after install)." % title
+                )
+            else:
+                self.browser_note.setText("%s will open in App Installer on Finish." % title)
 
     def open_import(self):
         try:
@@ -1565,20 +1723,131 @@ class Wizard(QWidget):
         self.imp_note.show()
 
     def ex_loaded(self, res):
-        self.extras_state = res
-        if not res.get("available") or res.get("error"):
-            self.ex_note.setText("%s Nothing to add here now; App Installer can add components later."
-                                 % (res.get("error") or "App Installer did not answer."))
+        if isinstance(res, dict) and "extras" in res and "starter" in res:
+            ex_res = res["extras"]
+            st_res = res["starter"]
         else:
-            if res["bundles"]:
+            ex_res = res if isinstance(res, dict) else {"available": False, "components": [], "bundles": []}
+            st_res = (starter.now() if ex_res.get("available")
+                      else {"available": False, "packs": [], "browsers": [], "categories": []})
+        self.extras_state = ex_res
+        self.starter_state = st_res
+        self.ex_checks = {}
+        self.app_checks = {}
+        self.pack_cards = {}
+        self.pack_btns = {}
+        self.browser_btns = {}
+        self.browser_default_pin = None
+        self.browser_note = None
+        self.chosen_browser = None
+        self._clear_layout(self.ex_box)
+
+        if not ex_res.get("available") or ex_res.get("error"):
+            self.ex_note.setText("%s Nothing to add here now; App Installer can add components later."
+                                 % (ex_res.get("error") or "App Installer did not answer."))
+        else:
+            px = self.lk.px
+            # 1. Quick Starter Packs
+            packs = st_res.get("packs") or []
+            if packs:
+                phead = QHBoxLayout()
+                phead.addWidget(label("Quick Starter Packs", "h2"))
+                phead.addWidget(label("(1-click select — adjust any app below)", "small"))
+                phead.addStretch(1)
+                self.ex_box.addLayout(phead)
+                prow = QHBoxLayout()
+                prow.setSpacing(px(8))
+                for p in packs:
+                    card = QFrame()
+                    card.setObjectName("packCard")
+                    pl = QVBoxLayout(card)
+                    pl.setContentsMargins(px(12), px(8), px(12), px(8))
+                    pl.setSpacing(px(6))
+                    pl.addWidget(label(p["title"], "h2"))
+                    pl.addWidget(label(p["subtitle"], "small", wrap=True), 1)
+                    btn = QPushButton(amp("Select pack"))
+                    btn.setObjectName("segBtn")
+                    btn.setCheckable(True)
+                    btn.setAccessibleName(p["title"])
+                    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn.clicked.connect(lambda _c=False, pid=p["id"]: self.toggle_pack(pid))
+                    pl.addWidget(btn, 0, Qt.AlignmentFlag.AlignLeft)
+                    self.pack_cards[p["id"]] = card
+                    self.pack_btns[p["id"]] = btn
+                    prow.addWidget(card, 1)
+                self.ex_box.addLayout(prow)
+
+            # 2. Browser Picker
+            browsers = st_res.get("browsers") or []
+            if browsers:
+                self.ex_box.addWidget(label("Web browser", "h2"))
+                bcard = QFrame()
+                bcard.setObjectName("extraCard")
+                bv = QVBoxLayout(bcard)
+                bv.setContentsMargins(px(12), px(8), px(12), px(8))
+                bv.setSpacing(px(6))
+                bgrid = QGridLayout()
+                bgrid.setSpacing(px(6))
+                for idx, b in enumerate(browsers):
+                    txt = "%s (installed)" % b["title"] if b.get("installed") else b["title"]
+                    btn = QPushButton(amp(txt))
+                    btn.setObjectName("segBtn")
+                    btn.setCheckable(True)
+                    btn.setAccessibleName(b["title"])
+                    btn.setToolTip("%s (%s)" % (b["summary"], b["source"]))
+                    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    btn.clicked.connect(lambda _c=False, bid=b["id"]: self.pick_browser(bid))
+                    self.browser_btns[b["id"]] = btn
+                    bgrid.addWidget(btn, idx // 3, idx % 3)
+                for col_i in range(3):
+                    bgrid.setColumnStretch(col_i, 1)
+                bv.addLayout(bgrid)
+                self.browser_default_pin = QCheckBox(amp("Set chosen browser as default and pin to taskbar"))
+                self.browser_default_pin.setAccessibleName("Set chosen browser as default and pin to taskbar")
+                self.browser_default_pin.setEnabled(False)
+                self.browser_default_pin.toggled.connect(lambda _on: self._sync_browser_note())
+                bv.addWidget(self.browser_default_pin)
+                self.browser_note = label("Optional — pick a browser to install or set as default.", "dim", wrap=True)
+                bv.addWidget(self.browser_note)
+                self.ex_box.addWidget(bcard)
+
+            # 3. Curated categories
+            voice_comp = next((c for c in ex_res.get("components", []) if c["id"] == "voice"), None)
+            used_comp_ids = set()
+            for cat in st_res.get("categories") or []:
+                self.ex_box.addWidget(label(cat["title"], "h2"))
+                prominent_items = [it for it in cat["items"] if it.get("prominent")]
+                grid_items = [it for it in cat["items"] if not it.get("prominent")]
+                for it in prominent_items:
+                    self.ex_box.addWidget(self._build_app_card(it))
+                cards_for_grid = [self._build_app_card(it) for it in grid_items]
+                if cat["id"] == "work" and voice_comp is not None:
+                    used_comp_ids.add("voice")
+                    cards_for_grid.append(self._build_extra_card(
+                        voice_comp["id"], voice_comp["name"], voice_comp.get("detail") or "",
+                        state=voice_comp.get("state", ""), badge_text="NFUA tool",
+                    ))
+                if cards_for_grid:
+                    grid = QGridLayout()
+                    grid.setSpacing(px(6))
+                    for idx, card in enumerate(cards_for_grid):
+                        grid.addWidget(card, idx // 2, idx % 2)
+                    grid.setColumnStretch(0, 1)
+                    grid.setColumnStretch(1, 1)
+                    self.ex_box.addLayout(grid)
+
+            # 4. System bundles & remaining components from nfua-install --extras --json
+            rem_components = [c for c in ex_res.get("components", []) if c["id"] not in used_comp_ids]
+            if ex_res.get("bundles"):
                 self.ex_box.addWidget(label("Ready-made sets", "h2"))
-            for b in res["bundles"]:
+            for b in ex_res.get("bundles", []):
                 parts = [p.split(":", 1)[1] if p.startswith("apt:") else self.ex_name(p) for p in b.get("parts", [])]
                 self._add_extra_card(b["id"], b["name"], ", ".join(parts))
-            if res["components"]:
+            if rem_components:
                 self.ex_box.addWidget(label("Single components", "h2"))
-            for c in res["components"]:
+            for c in rem_components:
                 self._add_extra_card(c["id"], c["name"], c.get("detail") or "", c.get("state", ""))
+            self._sync_pack_buttons()
             self.ex_note.setText("App Installer opens after Finish with your picks and confirms before installing.")
         self.ready["extras"] = True
         self.update_buttons()
@@ -1594,6 +1863,18 @@ class Wizard(QWidget):
             return None
         ids = [i for i, cb in self.ex_checks.items() if cb.isChecked() and cb.isEnabled()]
         return ids or None
+
+    def apps_choice(self):
+        if "extras" in self.skipped:
+            return None
+        ids = [i for i, cb in self.app_checks.items() if cb.isChecked() and cb.isEnabled()]
+        return ids or None
+
+    def browser_choice(self):
+        if "extras" in self.skipped or not self.chosen_browser:
+            return None
+        want = bool(self.browser_default_pin and self.browser_default_pin.isChecked())
+        return {"id": self.chosen_browser, "set_default": want, "pin": want}
 
     # ------------------------------------------------------------ working + done
     def page_working(self):
@@ -1719,15 +2000,62 @@ class Wizard(QWidget):
         offline = self.net_state is not None and self.net_state.get("online") is False
         self.ex_offline_banner.setVisible(offline)
 
+    def gpu_loaded(self, res):
+        self.gpu_state = res if isinstance(res, dict) else {"warning": False}
+        warn = bool(self.gpu_state.get("warning"))
+        if warn:
+            self.gpu_banner_body.setText(gpu.banner_message(self.gpu_state))
+            has_dm = bool(self.gpu_state.get("devmgr_app"))
+            self.gpu_devmgr_btn.setEnabled(has_dm)
+            self.gpu_devmgr_btn.setToolTip("" if has_dm else "Device Manager (nfua-devmgr) is not installed.")
+        self.gpu_banner.setVisible(warn)
+        self.ready["gpu"] = True
+
+    def open_gpu_devmgr(self):
+        if self.gate_text:
+            self._set_label_state(self.gpu_note, self.gate_text, "warn")
+            self.gpu_note.show()
+            return
+        try:
+            r = gpu.open_devmgr()
+        except safety.Refused as e:
+            r = {"ok": False, "error": str(e)}
+        self.gpu_devmgr_last = r
+        self._set_label_state(self.gpu_note,
+                              "Device Manager is open." if r.get("ok")
+                              else (r.get("error") or "Device Manager did not start."),
+                              "dim" if r.get("ok") else "warn")
+        self.gpu_note.show()
+
+    def show_gpu_guide(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("NVIDIA driver setup guide")
+        v = QVBoxLayout(dlg)
+        t = QTextEdit()
+        t.setObjectName("planText")
+        t.setReadOnly(True)
+        t.setPlainText(gpu.guide_text(self.gpu_state))
+        t.setMinimumSize(self.lk.px(580), self.lk.px(320))
+        v.addWidget(t)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(dlg.reject)
+        v.addWidget(bb)
+        self.gpu_guide_dialog = dlg
+        dlg.open()
+
     # ------------------------------------------------------------ reading
     def load_states(self):
         def kb():
             return {"state": keyboard.now(), "cat": keyboard.catalog()}
+
+        def ex():
+            return {"extras": extras.now(), "starter": starter.now()}
         self.worker.run(network.now, self.net_loaded)
         self.worker.run(kb, self.kb_loaded)
         self.worker.run(studio.now, self.look_loaded)
-        self.worker.run(extras.now, self.ex_loaded)
+        self.worker.run(ex, self.ex_loaded)
         self.worker.run(restore.now, self.restore_loaded)
+        self.worker.run(gpu.nvidia_driver_status, self.gpu_loaded)
 
     # ------------------------------------------------------------ moving
     def update_step_bar(self):
@@ -1766,7 +2094,7 @@ class Wizard(QWidget):
             self.sub.setText({"network": "Pick a Wi-Fi network or open Network Settings. You can also skip this step.",
                               "keyboard": "Choose the layouts you type with and how to switch between them.",
                               "look": "Pick your desktop style, theme, wallpaper and accent colour.",
-                              "extras": "Pick optional app bundles; App Installer confirms before installing."}[key])
+                              "extras": "Pick a starter pack, browser, or optional apps; App Installer confirms before installing."}[key])
             self.step_icon()
             if key == "extras" and self.net_state is not None and self.net_state.get("online") is False:
                 self.worker.run(network.now, self.net_loaded)
@@ -1837,7 +2165,13 @@ class Wizard(QWidget):
             self.start_finish()
 
     def choice(self):
-        return {"keyboard": self.kb_choice(), "look": self.look_choice(), "extras": self.ex_choice()}
+        return {
+            "keyboard": self.kb_choice(),
+            "look": self.look_choice(),
+            "extras": self.ex_choice(),
+            "apps": self.apps_choice(),
+            "browser": self.browser_choice(),
+        }
 
     def show_plan(self):
         dlg = QDialog(self)
@@ -1942,13 +2276,34 @@ class Wizard(QWidget):
             else:
                 hk = r.get("speech_hotkeys") or {}
                 hk_note = " (speech shortcuts bound)" if hk.get("bound") else ""
+                br = r.get("browser") or {}
+                br_done = br.get("done") or []
+                apps_list = r.get("apps") or []
                 if not r["ok"]:
                     self._add_summary_row(names[key], r.get("error", "App Installer did not open"), "warn")
-                elif r.get("handed"):
-                    self._add_summary_row(names[key], "App Installer opened with your picks" + hk_note, "good")
-                else:
-                    self._add_summary_row(names[key], "App Installer opened — tick: %s%s"
-                                          % (", ".join(self.ex_label(i) for i in r.get("ids", [])), hk_note), "good")
+                elif r.get("ids"):
+                    if r.get("handed"):
+                        self._add_summary_row(names[key], "App Installer opened with your picks" + hk_note, "good")
+                    else:
+                        self._add_summary_row(names[key], "App Installer opened — tick: %s%s"
+                                              % (", ".join(self.ex_label(i) for i in r.get("ids", [])), hk_note), "good")
+                elif r.get("launched_entry"):
+                    first_title = next((a["title"] for a in apps_list if a["id"] == r["launched_entry"]),
+                                       r["launched_entry"])
+                    self._add_summary_row(names[key], "App Installer opened on %s" % first_title, "good")
+                elif br_done:
+                    acts = []
+                    if "default" in br_done:
+                        acts.append("set as default")
+                    if "pin" in br_done:
+                        acts.append("pinned to taskbar")
+                    self._add_summary_row(names[key], "%s (%s)" % (br.get("title", "Browser"), ", ".join(acts)), "good")
+                elif r.get("apps_already"):
+                    self._add_summary_row(names[key], "Selected apps are already installed", "good")
+                if apps_list:
+                    self._add_done_apps_card(apps_list, r.get("launched_entry"))
+                for bnote in br.get("notes") or []:
+                    self._add_summary_row("Browser", bnote, "dim")
         if self.restore_state is None:
             self.worker.run(restore.now, self.restore_loaded)
         else:
@@ -1962,6 +2317,47 @@ class Wizard(QWidget):
             if b["id"] == cid:
                 return b["name"]
         return self.ex_name(cid)
+
+    def _add_done_apps_card(self, apps_list, launched_entry=None):
+        px = self.lk.px
+        card = QFrame()
+        card.setObjectName("extraCard")
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(px(14), px(10), px(14), px(10))
+        cv.setSpacing(px(6))
+        cv.addWidget(label("Selected apps for App Installer", "h2"))
+        self.done_apps_note = label("", "dim", wrap=True)
+        self.done_apps_note.hide()
+        self.entry_btns = {}
+        for item in apps_list:
+            aid = item["id"]
+            row = QHBoxLayout()
+            row.setSpacing(px(8))
+            suffix = " (opened)" if aid == launched_entry else ""
+            row.addWidget(label("%s%s" % (item["title"], suffix), wrap=True), 1)
+            row.addWidget(label(item.get("source") or "", "badgeSrc"))
+            btn = button("Open in App Installer...")
+            btn.setAccessibleName("Open %s in App Installer" % item["title"])
+            btn.clicked.connect(lambda _c=False, eid=aid, t=item["title"]: self.open_entry(eid, t))
+            self.entry_btns[aid] = btn
+            row.addWidget(btn)
+            cv.addLayout(row)
+        cv.addWidget(self.done_apps_note)
+        self.done_box.addWidget(card)
+
+    def open_entry(self, entry_id, title=None):
+        try:
+            r = starter.launch_entry(entry_id)
+        except safety.Refused as e:
+            r = {"ok": False, "entry": entry_id, "error": str(e)}
+        self.entry_last = r
+        if hasattr(self, "done_apps_note") and self.done_apps_note is not None:
+            name = title or entry_id
+            if r.get("ok"):
+                self._set_label_state(self.done_apps_note, "App Installer opened on %s." % name, "dim")
+            else:
+                self._set_label_state(self.done_apps_note, r.get("error") or "App Installer did not start.", "warn")
+            self.done_apps_note.show()
 
     # ------------------------------------------------------------ the rest
     def keyPressEvent(self, e):
@@ -2009,6 +2405,12 @@ class Wizard(QWidget):
                           "last": getattr(self, "net_last", None),
                           "settings_last": getattr(self, "net_open_last", None)},
               "import": {"shown": not self.imp_box.isHidden(), "last": getattr(self, "imp_last", None)},
+              "starter": {"apps": self.apps_choice() or [], "browser": self.chosen_browser,
+                          "entry_last": getattr(self, "entry_last", None)},
+              "gpu": {"warning": bool((self.gpu_state or {}).get("warning")),
+                      "banner_shown": not self.gpu_banner.isHidden(),
+                      "drivers": list((self.gpu_state or {}).get("drivers") or ()),
+                      "devmgr_last": getattr(self, "gpu_devmgr_last", None)},
               "restore": {"shown": not self.restore_box.isHidden(),
                           "offer": bool((self.restore_state or {}).get("offer")),
                           "created": self.restore_created_id,

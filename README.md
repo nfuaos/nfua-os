@@ -9,7 +9,7 @@
 **[Website &amp; Downloads](https://nfuaos.org)** · **[All 84 Apps](https://nfuaos.org/inside)** · **[Patch Notes](https://nfuaos.org/patches)** · **[Launch Video](https://youtu.be/ZPqpgnPlBuI)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
 [![Release](https://img.shields.io/github/v/release/nfuaos/nfua-os?label=release&style=flat-square&color=1f6feb)](https://github.com/nfuaos/nfua-os/releases/latest)
-[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%201.1-0ea5e9?style=flat-square)](https://nfuaos.org/patches)
+[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%201.2-0ea5e9?style=flat-square)](https://nfuaos.org/patches)
 [![License](https://img.shields.io/badge/license-Unlicense%20%2F%20GPL--2.0-2ea043?style=flat-square)](LICENSE)
 [![Base](https://img.shields.io/badge/base-Ubuntu%2026.04%20LTS-e95420?style=flat-square)](https://ubuntu.com)
 [![Desktop](https://img.shields.io/badge/desktop-Xfce%204.20%20%2F%20X11-00a8e8?style=flat-square)](https://xfce.org)
@@ -24,7 +24,7 @@
 </div>
 
 > [!IMPORTANT]
-> **NFUA OS 26.04 Beta 1.1** is a public beta ([read the visual Patch Notes](https://nfuaos.org/patches)). Try it from a live USB or secondary drive first, and back up important data before installing over an existing system. Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or drop by [Discord](https://nfuaos.org/discord).
+> **NFUA OS 26.04 Beta 1.2** is a public beta ([read the visual Patch Notes](https://nfuaos.org/patches)). Try it from a live USB or secondary drive first, and back up important data before installing over an existing system. Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or drop by [Discord](https://nfuaos.org/discord).
 
 ---
 
@@ -92,8 +92,8 @@ Download official, GPG-signed ISOs from **[nfuaos.org](https://nfuaos.org)** or 
 
 | Edition | Filename | Size | Best For |
 | :--- | :--- | :---: | :--- |
-| **NVIDIA Edition** | `nfua-os-nvidia-beta1-amd64.iso` | `2.18 GB` | NVIDIA GTX 16 / RTX 20–50 series — ships with `nvidia-driver-595-open`, 32-bit Vulkan/Steam libs, and GPU power-cap support out of the box |
-| **Standard Edition** | `nfua-os-beta1-amd64.iso` | `1.85 GB` | AMD Radeon, Intel Iris Xe / Arc, legacy GPUs, laptops, and VMs — uses open-source Mesa / Vulkan drivers |
+| **NVIDIA Edition** | `nfua-os-nvidia-beta1.2-amd64.iso` | `2.19 GB` | NVIDIA GTX 16 / RTX 20–50 series — ships with `nvidia-driver-595-open`, 32-bit Vulkan/Steam libs, and GPU power-cap support out of the box |
+| **Standard Edition** | `nfua-os-beta1.2-amd64.iso` | `1.86 GB` | AMD Radeon, Intel Iris Xe / Arc, legacy GPUs, laptops, and VMs — uses open-source Mesa / Vulkan drivers |
 
 ---
 
@@ -167,7 +167,7 @@ Every NFUA OS install includes an offline, deterministic 6-channel hardware benc
 
 ### 1. Download &amp; Verify GPG + SHA-256
 
-Download `SHA256SUMS`, `SHA256SUMS.asc`, and `NFUA-RELEASE-KEY.asc` from [`release/`](release/), the [GitHub Release](https://github.com/nfuaos/nfua-os/releases/latest), or `https://dl.nfuaos.org/beta1/`:
+Download `SHA256SUMS`, `SHA256SUMS.asc`, and `NFUA-RELEASE-KEY.asc` from [`release/`](release/), the [GitHub Release](https://github.com/nfuaos/nfua-os/releases/latest), or `https://dl.nfuaos.org/beta1.2/`:
 
 ```bash
 gpg --import NFUA-RELEASE-KEY.asc
@@ -183,7 +183,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 - **Rufus** or **balenaEtcher** on Windows / macOS
 - **Linux CLI** (replace `/dev/sdX` with your USB device):
   ```bash
-  sudo dd if=nfua-os-nvidia-beta1-amd64.iso of=/dev/sdX bs=4M status=progress oflag=sync
+  sudo dd if=nfua-os-nvidia-beta1.2-amd64.iso of=/dev/sdX bs=4M status=progress oflag=sync
   ```
 
 ### 3. Official APT Update Channel
@@ -192,6 +192,12 @@ Installed systems receive signed package updates from:
 
 ```text
 https://dl.nfuaos.org/apt   (Suite: resolute, Component: main)
+```
+
+Upgrade an existing Beta 1.1 install anytime via **App Installer → Updates** or:
+
+```bash
+sudo apt update && sudo apt full-upgrade
 ```
 
 Updates are always **manual** — NFUA OS never silently reboots or forces background upgrades while you play.

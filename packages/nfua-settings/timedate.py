@@ -317,8 +317,25 @@ def nearest_zone(lat, lon):
     return zone
 
 
+def geoclue_available():
+    """True when org.freedesktop.GeoClue2 is running or D-Bus-activatable on the system bus."""
+    try:
+        conn = sysdbus.bus()
+        owned = sysdbus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                             "NameHasOwner", "(s)", (GC_NAME,), "(b)", conn=conn)[0]
+        if owned:
+            return True
+        names = sysdbus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                             "ListActivatableNames", reply="(as)", conn=conn)[0]
+        return GC_NAME in names
+    except sysdbus.BusError:
+        return False
+
+
 def locate(timeout=20):
     """(lat, lon, accuracy) from GeoClue at city level; TimeError with a plain reason."""
+    if not geoclue_available():
+        raise TimeError("the location service (GeoClue2) is not installed on this system")
     try:
         conn = sysdbus.bus()
         client = sysdbus.call(GC_NAME, GC_MANAGER, GC_NAME + ".Manager", "GetClient", reply="(o)", conn=conn)[0]

@@ -33,11 +33,13 @@ from nfua_common.testing import stage  # noqa: E402
 from nfua_common.testing.check import Checks  # noqa: E402
 
 D = workdir("package")
-BASELINE = "124f74b"           # main before the package stage (2026-11-27)
+BASELINE = "f7768e9"           # main before boot-time quirks and staged autostart/unit wiring
 BUS = "io.github.nfuaos.HwSetup1"
 OTHER = {"/usr/libexec/nfua/nfua-hwsetup-helper", "/usr/libexec/nfua/nfua-gpu-firstboot", "/usr/bin/prime-run",
          "/usr/share/dbus-1/system-services/%s.service" % BUS, "/usr/share/dbus-1/system.d/%s.conf" % BUS,
-         "/usr/share/polkit-1/actions/io.github.nfuaos.hwsetup.policy"}
+         "/usr/share/polkit-1/actions/io.github.nfuaos.hwsetup.policy",
+         "/usr/lib/systemd/system/nfua-gpu-firstboot.service",
+         "/etc/xdg/xdg-nfua/autostart/nfua-hwsetup-user.desktop"}
 
 
 def shipped_repo_files():
@@ -96,7 +98,31 @@ check("Name=%s\n" % BUS in svc and "Exec=/usr/bin/python3 -I -B /usr/libexec/nfu
       and "User=root\n" in svc, "D-Bus activation: the packaged helper as root with python3 -I -B", svc)
 check(read(os.path.join(r.dest, "usr/share/dbus-1/system.d/%s.conf" % BUS), "rb") ==
       read(os.path.join(REPO, "system/%s.conf" % BUS), "rb"), "the bus policy in /usr/share/dbus-1/system.d (Q13)")
-check(not [p for p in r.staged if p.startswith(("/usr/local/", "/etc/"))], "nothing under /usr/local or /etc")
+unit_pkg = read(os.path.join(r.dest, "usr/lib/systemd/system/nfua-gpu-firstboot.service")) or ""
+check("Before=display-manager.service" in unit_pkg
+      and "ExecStart=-/bin/sh /usr/libexec/nfua/nfua-gpu-firstboot\n" in unit_pkg
+      and "ConditionPathExists=/usr/bin/gpu-manager" in unit_pkg,
+      "packaged systemd unit runs /usr/libexec/nfua/nfua-gpu-firstboot before display-manager", unit_pkg)
+auto_pkg = read(os.path.join(r.dest, "etc/xdg/xdg-nfua/autostart/nfua-hwsetup-user.desktop")) or ""
+check("OnlyShowIn=XFCE;" in auto_pkg and "install.py --user --auto" in auto_pkg and "NoDisplay=true" in auto_pkg,
+      "packaged autostart entry runs --user --auto in NFUA XFCE sessions only", auto_pkg)
+check(not [p for p in r.staged if p.startswith("/usr/local/")], "nothing under /usr/local")
+check([p for p in r.staged if p.startswith("/etc/")] == ["/etc/xdg/xdg-nfua/autostart/nfua-hwsetup-user.desktop"],
+      "/etc stages only the NFUA session autostart entry", [p for p in r.staged if p.startswith("/etc/")])
+
+# staged first-boot script resolves staged install.py (--boot) inside DESTDIR
+fb_root = fakesys.build(os.path.join(D, "staged-fb"), "older-hybrid-laptop")
+fakesys.w(os.path.join(fb_root, "usr/bin/gpu-manager"), "#!/bin/sh\nexit 0")
+os.chmod(os.path.join(fb_root, "usr/bin/gpu-manager"), 0o755)
+fb_p = subprocess.run(["/bin/sh", fb, "--root", fb_root],
+                      env={"PATH": "/usr/bin:/bin", "NFUA_COMMON": LIB},
+                      capture_output=True, text=True, timeout=60)
+check(fb_p.returncode == 0
+      and os.path.isfile(os.path.join(fb_root, "etc/udev/rules.d/80-nfua-hybrid-gpu-bridge-pm.rules"))
+      and os.path.isfile(os.path.join(fb_root, "etc/X11/xorg.conf.d/31-nfua-hybrid-gpu-sleep.conf"))
+      and os.path.isfile(os.path.join(fb_root, "etc/NetworkManager/dispatcher.d/90-nfua-route-heal"))
+      and os.path.isfile(os.path.join(fb_root, "etc/skel/.config/chromium-flags.conf")),
+      "staged nfua-gpu-firstboot invokes staged install.py --boot and applies laptop quirks", fb_p.stdout + fb_p.stderr)
 r.cleanup()
 
 env = env_for(os.path.join(D, "root-stage"))
@@ -191,21 +217,6 @@ if old is None:
     print("NOT TESTED this PC's modes against %s (no git history here)" % BASELINE)
 else:
     def norm_baseline(args, text):
-        if args == ["--plan", "--json"]:
-            js = json.loads(text)
-            for p in js.get("system", []):
-                if p.get("id") == "regdomain":
-                    p["files"] = [f for f in p.get("files", []) if f not in plan.HELPER_BUNDLE]
-            return json.dumps(js, indent=1, sort_keys=True)
-        if args == ["--system", "--dry-run"]:
-            for p in plan.HELPER_BUNDLE:
-                text = text.replace("  would write %s (644)\n" % p, "")
-            return text
-        if args == ["--system", "--status"]:
-            js = json.loads(text)
-            for p in plan.HELPER_BUNDLE:
-                js.get("files", {}).pop(p, None)
-            return json.dumps(js, indent=1, sort_keys=True)
         return text
 
     for profile in ("this-pc", "one-nic-laptop", "older-hybrid-laptop"):

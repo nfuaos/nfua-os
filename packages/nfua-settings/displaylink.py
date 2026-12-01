@@ -1,6 +1,7 @@
 """Strictly read-only Display Link & Cable Health Inspector (M-89).
 
 Probes DRM sysfs (/sys/class/drm), HDMI SCDC via connector-bound <conn>/ddc/i2c-dev/i2c-*
+or GPU-PCI-bound <conn>/device/device/i2c-* matched via EDID 0x50 bytes (NVIDIA DRM)
 using atomic I2C_RDWR repeated-start ioctl (0x54: 0x31, 0x40, 0x50-0x57, 0x58-0x5a),
 DisplayPort DPCD via connector-bound <conn>/drm_dp_aux* with O_RDONLY | O_NONBLOCK
 (0x00100 link rate/lanes, 0x00160 DSC_ENABLE, 0x00210-0x00217 symbol errors),
@@ -17,7 +18,9 @@ import os
 
 I2C_RDWR = 0x0707
 I2C_M_RD = 0x0001
+EDID_ADDR = 0x50
 SCDC_ADDR = 0x54
+FRL_PAYLOAD_FACTOR = 0.87
 
 HDMI_FRL_RATES = {
     0: ("TMDS (no FRL)", 0.0),
@@ -88,7 +91,8 @@ def _read_bytes(path):
 
 def parse_edid_link_caps(edid):
     """Extract monitor name, base bit depth, and HDMI max TMDS/FRL caps from EDID bytes (read-only)."""
-    info = {"name": "", "edid_bpc": None, "max_tmds_mhz": None, "max_frl_code": None}
+    info = {"name": "", "edid_bpc": None, "deep_color_bpc": None, "max_tmds_mhz": None,
+            "max_frl_code": None, "dsc_supported": False}
     if len(edid) < 128 or edid[:8] != b"\x00\xff\xff\xff\xff\xff\xff\x00":
         return info
     vid = edid[20]
@@ -111,16 +115,28 @@ def parse_edid_link_caps(edid):
             length = block[pos] & 0x1f
             payload = block[pos + 1:pos + 1 + length]
             pos += 1 + length
-            if tag == 3 and len(payload) >= 7 and payload[:3] == b"\x03\x0c\x00":
-                mhz = payload[6] * 5
-                if mhz > (info["max_tmds_mhz"] or 0):
-                    info["max_tmds_mhz"] = mhz
+            if tag == 3 and len(payload) >= 6 and payload[:3] == b"\x03\x0c\x00":
+                dc = payload[5]
+                if dc & 0x20:
+                    info["deep_color_bpc"] = max(info["deep_color_bpc"] or 0, 12)
+                elif dc & 0x10:
+                    info["deep_color_bpc"] = max(info["deep_color_bpc"] or 0, 10)
+                if len(payload) >= 7:
+                    mhz = payload[6] * 5
+                    if mhz > (info["max_tmds_mhz"] or 0):
+                        info["max_tmds_mhz"] = mhz
             elif tag == 3 and len(payload) >= 5 and payload[:3] == b"\xd8\x5d\xc4":
                 mhz = payload[4] * 5
                 if mhz > (info["max_tmds_mhz"] or 0):
                     info["max_tmds_mhz"] = mhz
                 if len(payload) >= 7:
                     info["max_frl_code"] = (payload[6] >> 4) & 0x0f
+                    if payload[6] & 0x02:
+                        info["deep_color_bpc"] = max(info["deep_color_bpc"] or 0, 12)
+                    elif payload[6] & 0x01:
+                        info["deep_color_bpc"] = max(info["deep_color_bpc"] or 0, 10)
+                if len(payload) >= 11 and (payload[10] & 0x80):
+                    info["dsc_supported"] = True
     return info
 
 
@@ -175,17 +191,25 @@ def _i2c_rdwr_read(fd, addr, reg, nbytes):
     return bytes(rbuf)
 
 
+def _read_scdc_fd(fd):
+    sink_ver = _i2c_rdwr_read(fd, SCDC_ADDR, 0x01, 1)[0]
+    if sink_ver != 0x01:
+        return None
+    regs = {0x01: sink_ver}
+    for start, length in ((0x31, 1), (0x40, 1), (0x50, 8), (0x58, 3)):
+        block = _i2c_rdwr_read(fd, SCDC_ADDR, start, length)
+        for off, b in enumerate(block):
+            regs[start + off] = b
+    return parse_scdc_bytes(regs)
+
+
 def _probe_i2c_scdc(bus_path):
     """Attempt read-only SCDC probe at 0x54 via I2C_RDWR repeated-start on connector's DDC bus."""
     fd = None
     try:
         fd = os.open(bus_path, os.O_RDWR | os.O_NONBLOCK)
-        regs = {}
-        for start, length in ((0x31, 1), (0x40, 1), (0x50, 8), (0x58, 3)):
-            block = _i2c_rdwr_read(fd, SCDC_ADDR, start, length)
-            for off, b in enumerate(block):
-                regs[start + off] = b
-        return parse_scdc_bytes(regs), None
+        res = _read_scdc_fd(fd)
+        return (res, None) if res is not None else (None, "unavailable")
     except PermissionError:
         return None, "permission"
     except OSError as e:
@@ -196,6 +220,64 @@ def _probe_i2c_scdc(bus_path):
                 os.close(fd)
             except OSError:
                 pass
+
+
+def _gpu_i2c_buses(conn_dir):
+    """Return sorted /dev/i2c-* nodes bound to this connector's GPU PCI device (<conn>/device/device/i2c-*).
+    Never scans arbitrary /dev/i2c-* nodes or unrelated PCI/SMBus controllers."""
+    pci_dir = os.path.join(conn_dir, "device", "device")
+    if not os.path.isdir(pci_dir):
+        return []
+    found = []
+    for p in glob.glob(os.path.join(pci_dir, "i2c-*")):
+        bus = os.path.basename(p)
+        if not bus.startswith("i2c-") or not bus[4:].isdigit():
+            continue
+        name = _read_text(os.path.join(p, "name")).lower()
+        if name and "smbus" in name and not any(k in name for k in ("nvidia", "amd", "intel", "drm", "hdmi", "dp")):
+            continue
+        node = _p("/dev/" + bus)
+        if os.path.exists(node):
+            found.append((int(bus[4:]), node))
+    found.sort()
+    return [node for _num, node in found]
+
+
+def _probe_gpu_i2c_by_edid(conn_dir, edid_bytes):
+    """Discover the NVIDIA GPU's DDC /dev/i2c-* bus matching `edid_bytes` at 0x50, then probe SCDC 0x54."""
+    if len(edid_bytes) < 16 or edid_bytes[:8] != b"\x00\xff\xff\xff\xff\xff\xff\x00":
+        return None, None
+    nbytes = 128 if len(edid_bytes) >= 128 else 16
+    perm_blocked = False
+    last_err = None
+    for bus_path in _gpu_i2c_buses(conn_dir):
+        fd = None
+        try:
+            fd = os.open(bus_path, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                got = _i2c_rdwr_read(fd, EDID_ADDR, 0x00, nbytes)
+            except OSError:
+                if nbytes > 16:
+                    got = _i2c_rdwr_read(fd, EDID_ADDR, 0x00, 16)
+                else:
+                    raise
+            if got != edid_bytes[:len(got)]:
+                continue
+            scdc = _read_scdc_fd(fd)
+            return (scdc, None) if scdc is not None else (None, "unavailable")
+        except PermissionError:
+            perm_blocked = True
+        except OSError as e:
+            last_err = str(e)
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    if perm_blocked:
+        return None, "permission"
+    return None, last_err
 
 
 def parse_dpcd_bytes(link_bytes, dsc_byte, err_bytes):
@@ -286,7 +368,7 @@ def _connector_bound_devices(conn_dir, kind):
     return []
 
 
-def _match_output_connector(out_name, connectors):
+def _match_output_connector(out_name, connectors, mon_name=""):
     if not connectors:
         return None
     if not out_name:
@@ -298,6 +380,10 @@ def _match_output_connector(out_name, connectors):
     kind = _connector_kind(out_name)
     same_kind = [c for c in connectors if _connector_kind(c["connector"]) == kind]
     if same_kind:
+        if mon_name:
+            for c in same_kind:
+                if c["caps"].get("name") and c["caps"]["name"] == mon_name:
+                    return c
         return same_kind[0]
     return connectors[0]
 
@@ -317,6 +403,7 @@ def inspect(outputs=None, nv=None):
                     "connector": name,
                     "kind": _connector_kind(name),
                     "path": path,
+                    "edid": edid_b,
                     "enabled": _read_text(os.path.join(path, "enabled")) or "unknown",
                     "dpms": _read_text(os.path.join(path, "dpms")) or "unknown",
                     "caps": caps,
@@ -328,7 +415,8 @@ def inspect(outputs=None, nv=None):
     outs = outputs or []
     out = next((o for o in outs if isinstance(o, dict) and o.get("current")), outs[0] if outs else None)
     out_name = out.get("output") if isinstance(out, dict) else None
-    primary = _match_output_connector(out_name, connectors)
+    out_mon = out.get("name", "") if isinstance(out, dict) else ""
+    primary = _match_output_connector(out_name, connectors, out_mon)
 
     probe_note = ""
     scdc = primary["scdc"] if primary else None
@@ -345,30 +433,74 @@ def inspect(outputs=None, nv=None):
                 if err == "permission":
                     perm_blocked = True
         elif kind == "hdmi":
-            for i2c in _connector_bound_devices(primary["path"], "hdmi"):
+            i2c_devs = _connector_bound_devices(primary["path"], "hdmi")
+            for i2c in i2c_devs:
                 res, err = _probe_i2c_scdc(i2c)
                 if res:
                     scdc = res
                     break
                 if err == "permission":
                     perm_blocked = True
+            if scdc is None and not i2c_devs:
+                res, err = _probe_gpu_i2c_by_edid(primary["path"], primary.get("edid") or b"")
+                if res:
+                    scdc = res
+                elif err == "permission":
+                    perm_blocked = True
+                elif err == "unavailable":
+                    probe_note = "Live SCDC register probe unavailable on this GPU I2C bridge; using EDID capability + pixel clock."
         if perm_blocked and scdc is None and dpcd is None:
             probe_note = "Direct SCDC/DPCD register read requires elevated permission; using DRM sysfs + driver state."
 
     cur = out.get("current") if isinstance(out, dict) else None
+    out_props = (out.get("props") or {}) if isinstance(out, dict) else {}
     mode_str = "%dx%d @ %.2f Hz" % (cur["w"], cur["h"], cur["rate"]) if cur else "Unknown"
-    color_sp = NV_COLOR_SPACES.get(str(nv.get("CurrentColorSpace")), "RGB (assumed)" if cur else "Unknown")
-    color_rng = NV_COLOR_RANGES.get(str(nv.get("ColorRange")), "Unknown")
-    dith = NV_DITHERING.get(str(nv.get("Dithering")), "Unknown")
-    dith_depth = NV_DITHER_DEPTH.get(str(nv.get("CurrentDitheringDepth")), "Unknown")
 
-    bpc = 10 if str(nv.get("CurrentDitheringDepth")) == "3" else (6 if str(nv.get("CurrentDitheringDepth")) == "1" else 8)
-    raw_gbps = None
-    if cur:
-        chroma = 2 if str(nv.get("CurrentColorSpace")) == "1" else (1.5 if str(nv.get("CurrentColorSpace")) == "3" else 3)
-        raw_gbps = (cur["w"] * cur["h"] * cur["rate"] * bpc * chroma * 1.15) / 1e9
+    nv_cs = str(nv.get("CurrentColorSpace")) if nv.get("CurrentColorSpace") is not None else ""
+    color_sp = NV_COLOR_SPACES.get(nv_cs, "")
+    if not color_sp and out_props.get("Colorspace") and out_props["Colorspace"] != "Default":
+        color_sp = str(out_props["Colorspace"])
 
+    nv_cr = str(nv.get("ColorRange")) if nv.get("ColorRange") is not None else ""
+    color_rng = NV_COLOR_RANGES.get(nv_cr, "")
+    if not color_rng and out_props.get("Broadcast RGB") and out_props["Broadcast RGB"] != "Automatic":
+        color_rng = str(out_props["Broadcast RGB"])
+
+    nv_dith = str(nv.get("Dithering")) if nv.get("Dithering") is not None else ""
+    dith = NV_DITHERING.get(nv_dith, "")
+
+    nv_dd = str(nv.get("CurrentDitheringDepth")) if nv.get("CurrentDitheringDepth") is not None else ""
+    max_bpc_prop = str(out_props.get("max bpc") or "").strip()
     caps = primary["caps"] if primary else {}
+    if max_bpc_prop.isdigit():
+        bpc = int(max_bpc_prop)
+        bpc_auto = False
+        dith_depth = "%d bpc (max)" % bpc
+    elif nv_dd in ("1", "2", "3"):
+        bpc = {"1": 6, "2": 8, "3": 10}[nv_dd]
+        bpc_auto = False
+        dith_depth = NV_DITHER_DEPTH[nv_dd]
+    elif caps.get("edid_bpc"):
+        bpc = int(caps["edid_bpc"])
+        bpc_auto = False
+        dith_depth = NV_DITHER_DEPTH.get(nv_dd, "%d bpc (EDID)" % bpc) if nv_dd else "%d bpc (EDID)" % bpc
+    else:
+        bpc = 8
+        bpc_auto = (nv_dd == "0") or bool(caps.get("deep_color_bpc") and caps["deep_color_bpc"] >= 10)
+        dith_depth = NV_DITHER_DEPTH.get(nv_dd, "") if nv_dd else ""
+
+    raw_gbps = None
+    raw_gbps_10 = None
+    if cur:
+        chroma = 2.0 if nv_cs == "1" else (1.5 if nv_cs == "3" else 3.0)
+        pclk = cur.get("pixel_clock_mhz")
+        if pclk and float(pclk) > 0:
+            raw_gbps = (float(pclk) * bpc * chroma) / 1000.0
+            raw_gbps_10 = (float(pclk) * 10 * chroma) / 1000.0 if (bpc_auto and bpc < 10) else raw_gbps
+        else:
+            raw_gbps = (cur["w"] * cur["h"] * cur["rate"] * bpc * chroma * 1.15) / 1e9
+            raw_gbps_10 = (cur["w"] * cur["h"] * cur["rate"] * 10 * chroma * 1.15) / 1e9 if (bpc_auto and bpc < 10) else raw_gbps
+
     errors = 0
     lane_bad = False
     if scdc:
@@ -379,55 +511,96 @@ def inspect(outputs=None, nv=None):
         errors += dpcd.get("symbol_errors", 0)
 
     dsc_active = False
+    dsc_likely = False
+    unverified_link = False
     if dpcd and dpcd.get("dsc_enabled") is True:
         dsc_active = True
     elif raw_gbps is not None:
         if scdc and scdc.get("frl_gbps"):
-            if raw_gbps > scdc["frl_gbps"] * 0.90:
+            frl_cap = scdc["frl_gbps"] * FRL_PAYLOAD_FACTOR
+            if raw_gbps > frl_cap:
+                dsc_active = True
+            elif bpc_auto and raw_gbps_10 > frl_cap:
+                dsc_likely = True
                 dsc_active = True
         elif dpcd and dpcd.get("link_gbps_per_lane") and dpcd.get("lanes"):
-            dp_data = dpcd["link_gbps_per_lane"] * dpcd["lanes"] * 0.8
+            eff = 0.967 if dpcd["link_gbps_per_lane"] >= 10.0 else 0.80
+            dp_data = dpcd["link_gbps_per_lane"] * dpcd["lanes"] * eff
             if raw_gbps > dp_data:
                 dsc_active = True
-        elif caps.get("max_tmds_mhz") and not caps.get("max_frl_code"):
+        elif caps.get("max_frl_code"):
+            frl_raw = HDMI_FRL_RATES.get(caps["max_frl_code"], ("", 0.0))[1]
+            if frl_raw:
+                frl_cap = frl_raw * FRL_PAYLOAD_FACTOR
+                if raw_gbps > frl_cap:
+                    dsc_active = True
+                elif bpc_auto and raw_gbps_10 > frl_cap:
+                    dsc_likely = True
+                    dsc_active = True
+                elif max(raw_gbps, raw_gbps_10 or raw_gbps) >= frl_cap * 0.70 or max(raw_gbps, raw_gbps_10 or raw_gbps) > 14.4:
+                    unverified_link = True
+        elif caps.get("max_tmds_mhz"):
             tmds_cap = caps["max_tmds_mhz"] * 0.024
             if raw_gbps > tmds_cap * 1.02:
                 dsc_active = True
+            elif raw_gbps >= tmds_cap * 0.85:
+                unverified_link = True
 
     if errors > 0 or lane_bad:
         badge, tone = "Cable Errors", "err"
+    elif dsc_likely:
+        badge, tone = "DSC Likely", "warn"
     elif dsc_active:
         badge, tone = "DSC Active", "warn"
+    elif unverified_link:
+        badge, tone = "Unverified Link", "warn"
     else:
         badge, tone = "Uncompressed", "ok"
 
     conn_name = primary["connector"] if primary else (out_name or "Unknown")
     link_desc = []
     if scdc and scdc.get("frl_name"):
-        link_desc.append(scdc["frl_name"])
+        desc = "%s (live)" % scdc["frl_name"]
+        if caps.get("max_frl_code") and scdc.get("frl_code") and scdc["frl_code"] != caps["max_frl_code"]:
+            edid_name = HDMI_FRL_RATES.get(caps["max_frl_code"], ("FRL", 0))[0]
+            desc += " · EDID max %s" % edid_name
+        link_desc.append(desc)
     elif dpcd and dpcd.get("link_rate"):
         link_desc.append("%s × %s lanes" % (dpcd["link_rate"], dpcd.get("lanes") or "?"))
     elif caps.get("max_frl_code"):
-        link_desc.append(HDMI_FRL_RATES.get(caps["max_frl_code"], ("FRL", 0))[0])
+        link_desc.append("EDID max %s (unverified link)" % HDMI_FRL_RATES.get(caps["max_frl_code"], ("FRL", 0))[0])
     elif caps.get("max_tmds_mhz"):
         link_desc.append("HDMI TMDS (EDID max %d MHz)" % caps["max_tmds_mhz"])
     if raw_gbps is not None:
-        link_desc.append("%.1f Gbps pixel stream" % raw_gbps)
+        if bpc_auto and raw_gbps_10 and abs(raw_gbps_10 - raw_gbps) > 0.1:
+            link_desc.append("%.1f–%.1f Gbps pixel stream (8–10 bpc)" % (raw_gbps, raw_gbps_10))
+        else:
+            link_desc.append("%.1f Gbps pixel stream" % raw_gbps)
 
     details = [
         ("Connector", conn_name),
         ("Active mode", mode_str),
         ("Link speed", ", ".join(link_desc) if link_desc else "DRM + driver standard link"),
-        ("Colour & range", "%s · %s" % (color_sp, color_rng)),
-        ("Bit depth & dithering", "%s · Dithering: %s" % (dith_depth, dith)),
-        ("Error counters", "%d errors%s" % (errors, " (lane lock lost)" if lane_bad else "")),
     ]
+    if color_sp or color_rng:
+        details.append(("Colour & range", " · ".join(x for x in (color_sp, color_rng) if x)))
+    if dith_depth or dith:
+        bits = [x for x in (dith_depth, ("Dithering: %s" % dith) if dith else "") if x]
+        details.append(("Bit depth & dithering", " · ".join(bits)))
+    details.append(("Error counters", "%d errors%s" % (errors, " (lane lock lost)" if lane_bad else "")))
     if probe_note:
         details.append(("Register probe", probe_note))
 
-    summary = "%s · %s" % (conn_name, link_desc[0] if link_desc else color_sp)
+    sum_parts = [conn_name]
+    if link_desc:
+        sum_parts.append(link_desc[0])
+    elif color_sp:
+        sum_parts.append(color_sp)
+    elif cur:
+        sum_parts.append(mode_str)
     if errors:
-        summary += " · %d cable errors" % errors
+        sum_parts.append("%d cable errors" % errors)
+    summary = " · ".join(sum_parts)
     return {
         "badge": badge,
         "tone": tone,
@@ -435,14 +608,19 @@ def inspect(outputs=None, nv=None):
         "connector": conn_name,
         "errors": errors,
         "dsc_active": dsc_active,
+        "dsc_likely": dsc_likely,
+        "unverified_link": unverified_link,
         "lane_bad": lane_bad,
         "raw_gbps": raw_gbps,
+        "raw_gbps_10": raw_gbps_10,
+        "bpc": bpc,
         "color_space": color_sp,
         "color_range": color_rng,
         "dithering": dith,
         "dither_depth": dith_depth,
         "scdc": scdc,
         "dpcd": dpcd,
+        "caps": caps,
         "details": details,
         "probe_note": probe_note,
     }

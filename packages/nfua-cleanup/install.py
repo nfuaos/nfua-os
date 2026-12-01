@@ -282,6 +282,14 @@ def helper_undo(dry):
     return True
 
 
+def _disable_sense_timer():
+    from nfua_cleanup import base, gate, sense
+    ctx = base.Ctx.for_user()
+    svc, tmr = sense.timer_paths(ctx)
+    if (os.path.lexists(svc) or os.path.lexists(tmr)) and not gate.refusal(ctx.env):
+        sense.sync_timer(ctx, False)
+
+
 def undo(opts=frozenset()):
     dry = "--dry-run" in opts
     if packaged_helpers():                           # dpkg owns the helper and /var/lib/nfua-cleanup: left alone
@@ -290,6 +298,7 @@ def undo(opts=frozenset()):
         if dry:
             print("install.py --undo: the user part would be removed")
             return True
+        _disable_sense_timer()
         return installer.Installer(APP, here=HERE).undo()
     if not read_manifest() and os.path.exists(R(ROOT_FILES[0][0])):
         print("install.py --undo: the root helper is installed, but not by this account's install.py --helper "
@@ -303,6 +312,7 @@ def undo(opts=frozenset()):
     if dry:
         print("install.py --undo: the user part would be removed")
         return True
+    _disable_sense_timer()
     return installer.Installer(APP, here=HERE).undo()
 
 

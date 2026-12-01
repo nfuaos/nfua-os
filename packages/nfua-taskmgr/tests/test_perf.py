@@ -437,10 +437,11 @@ def main():
         wake_tray = min(wakeups(s.app.pid) for _ in range(2 if quick else 3))
         check("hidden with default tray icon: at most 15 own wake-ups in 10 s (nfua-shell --doctor's idle check)", wake_tray <= 15, wake_tray)
         print(f"   hidden (default tray icon): {wake_tray} own wake-ups of the main thread in 10 s")
-        s.tm("option", "trayIcon", 0)                    # without tray icon: GPU helper stops and CPU drops to ~0
-        time.sleep(22)                                   # the GPU helper leaves 20 s after the last request
+        hp_tray = wait_for(lambda: helper_pid(s.app.pid) == 0, 25)
+        check("GPU helper leaves when hidden even with tray icon on (P0-10)", hp_tray, helper_pid(s.app.pid))
+        s.tm("option", "trayIcon", 0)                    # without tray icon: CPU drops to ~0
         hp = helper_pid(s.app.pid)
-        check("GPU helper leaves when the window is hidden", hp == 0, hp)
+        check("GPU helper stays gone when the window is hidden", hp == 0, hp)
         pct = cpu_percent(s, 20 if quick else 120)      # two of the once-a-minute background ticks
         M["cpu_percent_hidden"] = pct
         check("hidden: practically no CPU", pct is not None and pct <= 0.1, pct)

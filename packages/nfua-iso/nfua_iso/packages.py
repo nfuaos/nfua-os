@@ -254,13 +254,17 @@ def code_roots(tree):
     return [r for r in out if any(f.endswith(".py") for f in rel_files(os.path.join(tree, r.lstrip("/"))))]
 
 
-def scripts(frags, roots):
+EXEC_SCRIPTS = ("preinst", "postinst", "prerm", "postrm")
+
+
+def scripts(frags, roots, sys_units=False, user_units=False):
     """{script: text}: the repo's fragments wrapped (#!/bin/sh, set -e) with the Q10 byte-code
     steps first (postinst compiles the package's own folders on configure; prerm removes their
-    __pycache__ before the files go or are replaced)."""
+    __pycache__ before the files go or are replaced), plus systemd daemon-reload when shipping
+    system/user units, and verbatim `triggers` (deb-triggers(5), never #!/bin/sh)."""
     out = {}
     q = " ".join("'%s'" % r for r in roots)
-    for name in pkgtoml.SCRIPTS:
+    for name in EXEC_SCRIPTS:
         body = []
         if roots and name == "postinst":
             body += ["# byte code for the package's own Python folders (users cannot write there: Q10)",
@@ -276,8 +280,23 @@ def scripts(frags, roots):
                      "done"]
         if name in frags:
             body += ["# ---- the package's own %s part (packaging/) ----" % name, frags[name].rstrip("\n")]
+        if sys_units and name == "postinst":
+            body += ["# reload systemd manager configuration for shipped system units (never requires DISPLAY)",
+                     'if [ "$1" = configure ]; then',
+                     '    [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ] && systemctl --system daemon-reload >/dev/null 2>&1 || true',
+                     "fi"]
+        if user_units and name == "postinst":
+            body += ["# reload active user systemd managers for shipped user units (never requires DISPLAY)",
+                     'if [ "$1" = configure ] && [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then',
+                     "    for u in /run/user/[0-9]*; do",
+                     '        [ -S "$u/systemd/private" ] || continue',
+                     '        systemctl --machine="${u##*/}@.host" --user daemon-reload >/dev/null 2>&1 || true',
+                     "    done",
+                     "fi"]
         if body:
             out[name] = "#!/bin/sh\nset -e\n" + "\n".join(body) + "\n"
+    if "triggers" in frags:
+        out["triggers"] = frags["triggers"].rstrip("\n") + "\n"
     return out
 
 
@@ -285,8 +304,8 @@ def control_text(cfg, version, size, depends):
     lines = ["Package: " + cfg["name"], "Version: " + version, "Architecture: " + cfg["architecture"],
              "Maintainer: " + MAINTAINER, "Installed-Size: %d" % size]
     for key, field in (("depends", "Depends"), ("recommends", "Recommends"), ("suggests", "Suggests"),
-                       ("enhances", "Enhances"), ("conflicts", "Conflicts"), ("replaces", "Replaces"),
-                       ("provides", "Provides")):
+                       ("enhances", "Enhances"), ("conflicts", "Conflicts"), ("breaks", "Breaks"),
+                       ("replaces", "Replaces"), ("provides", "Provides")):
         val = depends if key == "depends" else cfg[key]
         if val:
             lines.append("%s: %s" % (field, ", ".join(val)))
@@ -318,7 +337,8 @@ def assemble(r, cfg, frags, staged, copyright_file, out_dir, when, commit_when):
         raise runner.BuildError("%s: the staged tree has a DEBIAN folder" % name)
     os.makedirs(ctl)
     sums, size, conf = [], 0, []
-    for rel in rel_files(staged):
+    rels = rel_files(staged)
+    for rel in rels:
         if rel.startswith("DEBIAN/"):
             continue
         p = os.path.join(staged, rel)
@@ -338,11 +358,13 @@ def assemble(r, cfg, frags, staged, copyright_file, out_dir, when, commit_when):
     files = {"md5sums": "".join(s + "\n" for s in sums), "control": control_text(cfg, version, size, depends)}
     if conf:
         files["conffiles"] = "".join(c + "\n" for c in conf)
-    files.update(scripts(frags, roots))
+    sys_units = any(rel.startswith("usr/lib/systemd/system/") for rel in rels)
+    user_units = any(rel.startswith("usr/lib/systemd/user/") for rel in rels)
+    files.update(scripts(frags, roots, sys_units=sys_units, user_units=user_units))
     for n, text in files.items():
         with open(os.path.join(ctl, n), "w", encoding="utf-8") as f:
             f.write(text)
-        os.chmod(os.path.join(ctl, n), 0o755 if n in pkgtoml.SCRIPTS else 0o644)
+        os.chmod(os.path.join(ctl, n), 0o755 if n in EXEC_SCRIPTS else 0o644)
         os.utime(os.path.join(ctl, n), (when, when))
     os.utime(ctl, (when, when))
     out = os.path.join(out_dir, "%s_%s_%s.deb" % (name, version, cfg["architecture"]))
@@ -460,7 +482,59 @@ def build_all(v, repos, out_dir, brand_check=None, stage_hook=None, tree=None, e
         deb = assemble(r, cfg, frags, staged, copyright_text(r, src), out_dir, when or cw, cw)
         built.append((r, cfg, deb))
         runner.say("packages: %s" % os.path.basename(deb))
+    check_file_overlaps([deb for _r, _c, deb in built])
     return built
+
+
+def _rel_targets(field_val):
+    out = set()
+    for item in (field_val or "").split(","):
+        s = item.strip()
+        if not s:
+            continue
+        out.add(s.split("(", 1)[0].strip().split()[0].split(":", 1)[0])
+    return out
+
+
+def check_file_overlaps(deb_paths, prev_manifest=None):
+    """Verify no two .deb archives in DEB_PATHS stage the same file or link path; when
+    PREV_MANIFEST ({rel_path: old_pkg}) is supplied, any path moved across packages must declare
+    both Breaks and Replaces on the previous owner."""
+    from . import debs
+    owners = {}
+    pkg_rels = {}
+    for deb in sorted(deb_paths):
+        r = subprocess.run(["dpkg-deb", "-f", deb, "Package", "Breaks", "Replaces"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            raise runner.BuildError("dpkg-deb -f failed for %s: %s" % (deb, r.stderr.strip()))
+        meta = debs.control(r.stdout)
+        pkg = meta.get("Package", os.path.basename(deb))
+        pkg_rels[pkg] = (_rel_targets(meta.get("Breaks")), _rel_targets(meta.get("Replaces")))
+        for m, _data in debs.data_members(deb):
+            if m.isdir():
+                continue
+            rel = m.name[2:] if m.name.startswith("./") else m.name.lstrip("/")
+            if not rel:
+                continue
+            if rel in owners:
+                raise runner.BuildError(
+                    "file overlap across packages: /%s shipped by both %s and %s"
+                    % (rel, owners[rel], pkg)
+                )
+            owners[rel] = pkg
+    if prev_manifest:
+        for rel, new_pkg in sorted(owners.items()):
+            norm_rel = rel.lstrip("/")
+            old_pkg = prev_manifest.get(norm_rel)
+            if old_pkg and old_pkg != new_pkg:
+                breaks, replaces = pkg_rels.get(new_pkg, (set(), set()))
+                if old_pkg not in breaks or old_pkg not in replaces:
+                    raise runner.BuildError(
+                        "file /%s moved from %s to %s without Breaks+Replaces on %s"
+                        % (norm_rel, old_pkg, new_pkg, old_pkg)
+                    )
+    return owners
 
 
 def _tail(log, n=5):
@@ -487,4 +561,4 @@ def known_names():
     return out
 
 
-__all__ = ["build_all", "metadata", "full_version", "assemble", "scripts", "own", "config"]
+__all__ = ["build_all", "check_file_overlaps", "metadata", "full_version", "assemble", "scripts", "own", "config"]

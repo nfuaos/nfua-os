@@ -84,6 +84,20 @@ try:
     t.ok(raw["meta"]["obs-studio"]["title"] == "OBS Studio" and raw["meta"]["gimp"]["title"] == "GIMP",
          "featured.json has OBS Studio and GIMP metadata")
 
+    # 4b. Queue #9 & #11 Flathub icon ID mapping + AppStream cache resolution
+    t.eq(appicons.flathub_id_for(pkg_name="sunshine"), "dev.lizardbyte.app.Sunshine",
+         "sunshine maps to dev.lizardbyte.app.Sunshine")
+    t.eq(appicons.flathub_id_for(pkg_name="moonlight"), "com.moonlight_stream.Moonlight",
+         "moonlight maps to com.moonlight_stream.Moonlight")
+    t.eq(appicons.flathub_id_for(pkg_name="ungoogled-chromium"), "io.github.ungoogled_software.ungoogled_chromium",
+         "ungoogled-chromium maps to io.github.ungoogled_software.ungoogled_chromium")
+    for appid in ("dev.lizardbyte.app.Sunshine", "com.moonlight_stream.Moonlight",
+                  "io.github.ungoogled_software.ungoogled_chromium"):
+        with open(os.path.join(fp_dir, "flathub", "x86_64", "active", "icons", "64x64", appid + ".png"), "wb") as f:
+            f.write(fixture.make_png(64, (0x44, 0x77, 0xbb)))
+        hit_fp = appicons.resolve_path(app_id=appid, desktop_dirs=[], theme_dirs=[], sw_dirs=[], flatpak_dirs=[fp_dir])
+        t.ok(hit_fp and os.path.isfile(hit_fp), "Flatpak AppStream icon resolved for %s" % appid, hit_fp)
+
     # 5. Fixture catalog.load() merges AppStream/Programs titles cleanly
     cats = catalog.load(with_details=True)
     vid = next(c for c in cats if c["id"] == "video")

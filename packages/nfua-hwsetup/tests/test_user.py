@@ -267,6 +267,61 @@ rc, out = run(["--user", "--refresh"], env)
 check(rc == 0 and "# user customization" in (read(env_p) or ""),
       "switch test: user-modified 60-nfua-hwsetup-igpu.conf is left alone", out)
 
+# ---------------------------------------------------------------- --user --auto (sign-in autostart)
+# 1. this-pc: --auto writes nothing at all
+d = os.path.join(D, "auto-pc")
+os.makedirs(d)
+e_pc = env_for(d, sysroot=fakesys.build(d, "this-pc"))
+rc, out = run(["--user", "--auto"], e_pc)
+check(rc == 0 and files_under(e_pc["HOME"]) == [], "--user --auto on this-pc writes nothing", (rc, out))
+
+# 2. intel-only-laptop: --auto writes VA-API chromium flags, respects --undo opt-out, re-enables on --user
+d = os.path.join(D, "auto-intel")
+os.makedirs(d)
+e_in = env_for(d, sysroot=fakesys.build(d, "intel-only-laptop"))
+rc, out = run(["--user", "--auto", "--dry-run"], e_in)
+check(rc == 0 and "Would write:" in out and files_under(e_in["HOME"]) == [],
+      "--user --auto --dry-run plans VA-API flags without writing", out)
+rc, out = run(["--user", "--auto"], e_in)
+cf = os.path.join(e_in["HOME"], ".config/chromium-flags.conf")
+check(rc == 0 and ("--enable-features=" + F) in (read(cf) or ""),
+      "--user --auto on intel laptop writes VA-API chromium flags", out)
+rc, out = run(["--user", "--undo"], e_in)
+check(rc == 0 and not os.path.exists(cf), "--user --undo removes VA-API flags")
+rc, out = run(["--user", "--auto"], e_in)
+check(rc == 0 and not os.path.exists(cf), "--user --auto respects opt-out after --user --undo", out)
+rc, out = run(["--user"], e_in)
+check(rc == 0 and os.path.exists(cf), "explicit --user re-enables and writes flags again", out)
+
+# 3. older-hybrid-laptop: --auto writes all hybrid + VA-API files and refreshes moved render node
+d = os.path.join(D, "auto-hybrid")
+os.makedirs(d)
+r_hy = fakesys.build(d, "older-hybrid-laptop")
+e_hy = env_for(d, sysroot=r_hy)
+rc, out = run(["--user", "--auto"], e_hy)
+cfg_hy = os.path.join(e_hy["HOME"], ".config")
+check(rc == 0
+      and "DRI_PRIME=pci-0000_00_02_0" in (read(os.path.join(cfg_hy, "environment.d/60-nfua-hwsetup-igpu.conf")) or "")
+      and "--render-node-override=/dev/dri/renderD129" in (read(os.path.join(cfg_hy, "chromium-flags.conf")) or "")
+      and "--render-node-override=/dev/dri/renderD129" in (read(os.path.join(cfg_hy, "electron-flags.conf")) or ""),
+      "--user --auto on hybrid laptop writes environment.d + chromium + electron flags", out)
+shutil.rmtree(r_hy)
+fakesys.build(d, "older-hybrid-laptop", igpu_render=128, dgpu_render=129)
+rc, out = run(["--user", "--auto"], e_hy)
+check(rc == 0 and "--render-node-override=/dev/dri/renderD128" in (read(os.path.join(cfg_hy, "chromium-flags.conf")) or ""),
+      "--user --auto refreshes moved render node on subsequent sign-in", out)
+
+# 4. --user --auto targeting real home from agent session is refused (exit 3)
+import pwd  # noqa: E402
+real_home_dir = pwd.getpwuid(os.getuid()).pw_dir
+refuse_env = env_for(os.path.join(D, "auto-refuse"),
+                     sysroot=fakesys.build(os.path.join(D, "auto-refuse"), "intel-only-laptop"))
+refuse_env["HOME"] = real_home_dir
+refuse_env["CLAUDE_X"] = "1"
+rc, out = run(["--user", "--auto"], refuse_env)
+check(rc == 3 and "refusing to change the real home" in out,
+      "--user --auto on real home from agent session is refused (exit 3)", (rc, out))
+
 check(read(os.path.join(D, "sudo-called")) is None, "the M-16 runs never call sudo")
 
 raise SystemExit(summary())

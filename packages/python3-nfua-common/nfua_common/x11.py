@@ -32,12 +32,22 @@ copies in nfua-taskbar/xutil.py, nfua-actioncenter/xwin.py, nfua-clipboard/xutil
 import ctypes
 import ctypes.util
 import os
+import select
+import threading
 from nfua_common import legacy
 
 ALL_DESKTOPS = 0xFFFFFFFF
 MIN_CLIENT_XID = 0x200000                  # X client windows start here; 1, 2, 3 are offscreen "ids"
 _SUBSTRUCTURE = (1 << 20) | (1 << 19)      # SubstructureRedirectMask | SubstructureNotifyMask
+_IS_VIEWABLE = 2
 _lib = None
+_xrr_lib = None
+_xrr_checked = False
+_own_displays = set()
+_previous_handler = None
+_x_err_lock = threading.Lock()
+_wins_lock = threading.Lock()
+_wins_cache = {}
 
 
 class _ClientMessage(ctypes.Structure):
@@ -51,6 +61,42 @@ class _Event(ctypes.Union):
     _fields_ = [("client", _ClientMessage), ("pad", ctypes.c_long * 24)]
 
 
+class _WindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int), ("y", ctypes.c_int),
+        ("width", ctypes.c_int), ("height", ctypes.c_int), ("border_width", ctypes.c_int),
+        ("depth", ctypes.c_int), ("visual", ctypes.c_void_p), ("root", ctypes.c_ulong),
+        ("c_class", ctypes.c_int), ("bit_gravity", ctypes.c_int), ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int), ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong), ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong), ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long), ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long), ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_ulong), ("primary", ctypes.c_int), ("automatic", ctypes.c_int),
+        ("noutput", ctypes.c_int), ("x", ctypes.c_int), ("y", ctypes.c_int),
+        ("width", ctypes.c_int), ("height", ctypes.c_int),
+        ("mwidth", ctypes.c_int), ("mheight", ctypes.c_int), ("outputs", ctypes.c_void_p),
+    ]
+
+
+_ERRFUNC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
+def _on_x_error(dpy, ev):
+    if dpy in _own_displays or not _previous_handler:
+        return 0
+    return _previous_handler(dpy, ev)
+
+
+_error_handler = _ERRFUNC(_on_x_error)
+
+
 def _x():
     global _lib
     if _lib is None:
@@ -60,6 +106,14 @@ def _x():
         lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
         lib.XDefaultRootWindow.restype = ctypes.c_ulong
         lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        lib.XDefaultScreen.restype = ctypes.c_int
+        lib.XDefaultScreen.argtypes = [ctypes.c_void_p]
+        lib.XDisplayWidth.restype = ctypes.c_int
+        lib.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.XDisplayHeight.restype = ctypes.c_int
+        lib.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.XConnectionNumber.restype = ctypes.c_int
+        lib.XConnectionNumber.argtypes = [ctypes.c_void_p]
         lib.XInternAtom.restype = ctypes.c_ulong
         lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
         lib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long,
@@ -72,8 +126,51 @@ def _x():
             ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
             ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
             ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte))]
+        lib.XGetWindowAttributes.restype = ctypes.c_int
+        lib.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_WindowAttributes)]
+        lib.XTranslateCoordinates.restype = ctypes.c_int
+        lib.XTranslateCoordinates.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
+        ]
+        lib.XSetErrorHandler.restype = _ERRFUNC
+        lib.XSetErrorHandler.argtypes = [_ERRFUNC]
         _lib = lib
     return _lib
+
+
+def _xrr():
+    global _xrr_lib, _xrr_checked
+    if not _xrr_checked:
+        _xrr_checked = True
+        try:
+            lib = ctypes.CDLL(ctypes.util.find_library("Xrandr") or "libXrandr.so.2")
+            lib.XRRQueryExtension.restype = ctypes.c_int
+            lib.XRRQueryExtension.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+            lib.XRRQueryVersion.restype = ctypes.c_int
+            lib.XRRQueryVersion.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+            lib.XRRGetMonitors.restype = ctypes.POINTER(_MonitorInfo)
+            lib.XRRGetMonitors.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+            lib.XRRFreeMonitors.restype = None
+            lib.XRRFreeMonitors.argtypes = [ctypes.POINTER(_MonitorInfo)]
+            _xrr_lib = lib
+        except (OSError, AttributeError):
+            _xrr_lib = None
+    return _xrr_lib
+
+
+def _register_own_display(dpy):
+    global _previous_handler
+    if not dpy:
+        return
+    with _x_err_lock:
+        _own_displays.add(dpy)
+        prev = _x().XSetErrorHandler(_error_handler)
+        if _previous_handler is None and prev:
+            prev_addr = ctypes.cast(prev, ctypes.c_void_p).value
+            ours_addr = ctypes.cast(_error_handler, ctypes.c_void_p).value
+            if prev_addr != ours_addr:
+                _previous_handler = prev
 
 
 def _debug(text):
@@ -107,6 +204,45 @@ def default_display():
         _debug("no display opened: this process is not on the xcb platform (DISPLAY=%s left alone)" % name)
         return ""
     return name
+
+
+def _read_cardinals(dpy, window, atom_id):
+    if not dpy or not window or not atom_id:
+        return []
+    x = _x()
+    typ, fmt = ctypes.c_ulong(), ctypes.c_int()
+    n, left = ctypes.c_ulong(), ctypes.c_ulong()
+    data = ctypes.POINTER(ctypes.c_ubyte)()
+    rc = x.XGetWindowProperty(dpy, window, atom_id, 0, 4096, 0, 0, ctypes.byref(typ),
+                              ctypes.byref(fmt), ctypes.byref(n), ctypes.byref(left), ctypes.byref(data))
+    if rc != 0 or not data:
+        return []
+    try:
+        if fmt.value != 32:
+            return []
+        arr = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))
+        return [arr[i] & 0xFFFFFFFF for i in range(n.value)]
+    finally:
+        x.XFree(data)
+
+
+def _read_text_bytes(dpy, window, atom_id):
+    if not dpy or not window or not atom_id:
+        return b""
+    x = _x()
+    typ, fmt = ctypes.c_ulong(), ctypes.c_int()
+    n, left = ctypes.c_ulong(), ctypes.c_ulong()
+    data = ctypes.POINTER(ctypes.c_ubyte)()
+    rc = x.XGetWindowProperty(dpy, window, atom_id, 0, 4096, 0, 0, ctypes.byref(typ),
+                              ctypes.byref(fmt), ctypes.byref(n), ctypes.byref(left), ctypes.byref(data))
+    if rc != 0 or not data:
+        return b""
+    try:
+        if fmt.value != 8:
+            return b""
+        return bytes(data[i] for i in range(n.value))
+    finally:
+        x.XFree(data)
 
 
 class Display:
@@ -145,40 +281,14 @@ class Display:
         """A CARDINAL / WINDOW / ATOM list property as Python ints ([] when unset)."""
         if not self.d:
             return []
-        x = _x()
-        typ, fmt = ctypes.c_ulong(), ctypes.c_int()
-        n, left = ctypes.c_ulong(), ctypes.c_ulong()
-        data = ctypes.POINTER(ctypes.c_ubyte)()
-        rc = x.XGetWindowProperty(self.d, window, self.atom(prop), 0, 4096, 0, 0, ctypes.byref(typ),
-                                  ctypes.byref(fmt), ctypes.byref(n), ctypes.byref(left), ctypes.byref(data))
-        if rc != 0 or not data:
-            return []
-        try:
-            if fmt.value != 32:
-                return []
-            arr = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))
-            return [arr[i] & 0xFFFFFFFF for i in range(n.value)]
-        finally:
-            x.XFree(data)
+        return _read_cardinals(self.d, window, self.atom(prop))
 
     def text(self, window, prop):
         """A text property (_NET_WM_NAME, WM_NAME, WM_CLASS) as str ('' when unset)."""
         if not self.d:
             return ""
-        x = _x()
-        typ, fmt = ctypes.c_ulong(), ctypes.c_int()
-        n, left = ctypes.c_ulong(), ctypes.c_ulong()
-        data = ctypes.POINTER(ctypes.c_ubyte)()
-        rc = x.XGetWindowProperty(self.d, window, self.atom(prop), 0, 4096, 0, 0, ctypes.byref(typ),
-                                  ctypes.byref(fmt), ctypes.byref(n), ctypes.byref(left), ctypes.byref(data))
-        if rc != 0 or not data:
-            return ""
-        try:
-            if fmt.value != 8:
-                return ""
-            return bytes(data[i] for i in range(n.value)).decode("utf-8", "replace").rstrip("\0")
-        finally:
-            x.XFree(data)
+        raw = _read_text_bytes(self.d, window, self.atom(prop))
+        return raw.decode("utf-8", "replace").rstrip("\0") if raw else ""
 
     def root_message(self, name, window, values):
         """A client message to the root window (how EWMH requests are made)."""
@@ -196,6 +306,219 @@ class Display:
         _x().XSendEvent(self.d, self.root, 0, _SUBSTRUCTURE, ctypes.byref(ev))
         _x().XFlush(self.d)
         return True
+
+
+class XWins:
+    """Persistent thread-safe X11 + RandR query connection (cached atoms, zero subprocesses)."""
+
+    def __init__(self, display=None):
+        self.name = display if display is not None else default_display()
+        self.d = None
+        self.root = 0
+        self.fd = -1
+        self._atoms = {}
+        self._lock = threading.RLock()
+        self._randr15 = False
+        self.open()
+
+    def open(self):
+        with self._lock:
+            if self.d:
+                return True
+            if not self.name:
+                return False
+            try:
+                dpy = _x().XOpenDisplay(self.name.encode())
+            except OSError:
+                dpy = None
+            if not dpy:
+                return False
+            _register_own_display(dpy)
+            self.d = dpy
+            self.root = _x().XDefaultRootWindow(dpy)
+            self.fd = _x().XConnectionNumber(dpy)
+            self._atoms.clear()
+            self._randr15 = False
+            xrr = _xrr()
+            if xrr is not None:
+                ev, er = ctypes.c_int(), ctypes.c_int()
+                if xrr.XRRQueryExtension(dpy, ctypes.byref(ev), ctypes.byref(er)):
+                    ma, mi = ctypes.c_int(), ctypes.c_int()
+                    if xrr.XRRQueryVersion(dpy, ctypes.byref(ma), ctypes.byref(mi)):
+                        self._randr15 = (ma.value, mi.value) >= (1, 5)
+            return True
+
+    def is_connected(self):
+        with self._lock:
+            if not self.d:
+                return False
+            if self.fd >= 0:
+                try:
+                    p = select.poll()
+                    p.register(self.fd, select.POLLERR | select.POLLHUP | select.POLLNVAL)
+                    if p.poll(0):
+                        with _x_err_lock:
+                            _own_displays.discard(self.d)
+                        self.d = None
+                        self.root = 0
+                        self.fd = -1
+                        self._atoms.clear()
+                        return False
+                except OSError:
+                    pass
+            return True
+
+    @property
+    def ok(self):
+        return self.is_connected()
+
+    def close(self):
+        with self._lock:
+            dpy = self.d
+            if not dpy:
+                return
+            alive = True
+            if self.fd >= 0:
+                try:
+                    p = select.poll()
+                    p.register(self.fd, select.POLLERR | select.POLLHUP | select.POLLNVAL)
+                    if p.poll(0):
+                        alive = False
+                except OSError:
+                    pass
+            self.d = None
+            self.root = 0
+            self.fd = -1
+            self._atoms.clear()
+            with _x_err_lock:
+                _own_displays.discard(dpy)
+            if alive:
+                try:
+                    _x().XCloseDisplay(dpy)
+                except OSError:
+                    pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def atom(self, name):
+        with self._lock:
+            if not self.is_connected():
+                return 0
+            a = self._atoms.get(name)
+            if a is None:
+                a = _x().XInternAtom(self.d, name.encode(), 0)
+                self._atoms[name] = a
+            return a
+
+    def cardinals(self, window, prop):
+        with self._lock:
+            if not self.is_connected():
+                return []
+            return _read_cardinals(self.d, window, self.atom(prop))
+
+    def text(self, window, prop):
+        with self._lock:
+            if not self.is_connected():
+                return ""
+            raw = _read_text_bytes(self.d, window, self.atom(prop))
+            return raw.decode("utf-8", "replace").rstrip("\0") if raw else ""
+
+    def wm_class(self, window):
+        """Return (res_name, res_class) from WM_CLASS."""
+        with self._lock:
+            if not self.is_connected():
+                return "", ""
+            raw = _read_text_bytes(self.d, window, self.atom("WM_CLASS"))
+            if not raw:
+                return "", ""
+            parts = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+            if len(parts) >= 2:
+                return parts[0], parts[1]
+            if len(parts) == 1:
+                return parts[0], ""
+            return "", ""
+
+    def active_window(self):
+        with self._lock:
+            if not self.is_connected():
+                return 0
+            v = _read_cardinals(self.d, self.root, self.atom("_NET_ACTIVE_WINDOW"))
+            return v[0] if v else 0
+
+    def window_geometry(self, window):
+        """Return (root_x, root_y, width, height, viewable) or None."""
+        with self._lock:
+            if not self.is_connected() or not window:
+                return None
+            x = _x()
+            attr = _WindowAttributes()
+            if not x.XGetWindowAttributes(self.d, window, ctypes.byref(attr)):
+                return None
+            rx, ry, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+            if not x.XTranslateCoordinates(self.d, window, self.root, 0, 0,
+                                           ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(child)):
+                return None
+            return (rx.value, ry.value, attr.width, attr.height, attr.map_state == _IS_VIEWABLE)
+
+    def monitors(self):
+        """Return [(x, y, width, height), ...] via RandR 1.5, falling back to screen size."""
+        with self._lock:
+            if not self.is_connected():
+                return []
+            xrr = _xrr()
+            if self._randr15 and xrr is not None:
+                n = ctypes.c_int()
+                m = xrr.XRRGetMonitors(self.d, self.root, 1, ctypes.byref(n))
+                if m:
+                    try:
+                        out = [
+                            (m[i].x, m[i].y, m[i].width, m[i].height)
+                            for i in range(n.value)
+                            if m[i].width > 0 and m[i].height > 0
+                        ]
+                        if out:
+                            return out
+                    finally:
+                        xrr.XRRFreeMonitors(m)
+            x = _x()
+            scr = x.XDefaultScreen(self.d)
+            w = x.XDisplayWidth(self.d, scr)
+            h = x.XDisplayHeight(self.d, scr)
+            return [(0, 0, w, h)] if w > 0 and h > 0 else []
+
+
+def cached_wins(display=None):
+    """Return a cached persistent XWins connection for DISPLAY (or default_display())."""
+    name = default_display() if display is None else display
+    if not name:
+        return None
+    with _wins_lock:
+        xw = _wins_cache.get(name)
+        if xw is not None and xw.is_connected():
+            return xw
+        xw = XWins(name)
+        if xw.ok:
+            _wins_cache[name] = xw
+        else:
+            _wins_cache.pop(name, None)
+        return xw
+
+
+def close_cached_wins(display=None):
+    """Close cached persistent XWins connection(s)."""
+    with _wins_lock:
+        if display is None:
+            items = list(_wins_cache.values())
+            _wins_cache.clear()
+        else:
+            xw = _wins_cache.pop(display, None)
+            items = [xw] if xw is not None else []
+    for xw in items:
+        xw.close()
 
 
 def activate(xid, time=0, switch_workspace=True, display=None):

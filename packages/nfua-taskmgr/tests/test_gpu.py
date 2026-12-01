@@ -1675,8 +1675,9 @@ def test_tray_hidden(base):
         f.close()
         s.close()
 
-    # this PC: one NVIDIA card that drives the screen (boot_vga 1, runtime PM never suspends it): the tooltip keeps
-    # its GPU figure and NVML stays asked at the tray copy's rate (one reading every 2 s while hidden); no other file than its wake-free runtime_status
+    # P0-10: desktop NVIDIA card (boot_vga 1) while hidden or covered by a fullscreen window:
+    # NVML is NOT polled every 2 s while hidden or obscured; tooltip has CPU / Memory without GPU,
+    # and the GPU helper reaps cleanly after its idle timeout.
     root, nlog, olog, f, s = tray_session(base, "tray-desktop", lambda r: (
         card(r, 1, "0x10de", "nvidia", DGPU_SLOT, 1, {"device/power/runtime_status": "active\n"}),
         put(os.path.join(r, "dev", "nvidiactl"), "")),
@@ -1686,13 +1687,45 @@ def test_tray_hidden(base):
         wait_for(lambda: devices(s).get("gpu", {}).get("line2"), 10)
         s.client("--hide")
         time.sleep(1.5)
-        opened, calls = counted(s, nlog, olog, 11)
-        check("tray desktop, hidden: NVML still asked for the tooltip, at the tray copy's 2 s rate (not every second)",
-              4 <= calls.count("util") <= 7, calls.count("util"))
-        check("tray desktop, hidden: only the card's wake-free runtime_status is opened",
-              opened and all(p.endswith("card1/device/power/runtime_status") for p in opened), sorted(set(opened)))
-        tip = wait_for(lambda: (lambda t: t if "GPU 37%" in t else None)(s.dump().get("trayTip", "")), 7) or s.dump().get("trayTip")
-        check("tray desktop, hidden: the tooltip keeps its GPU figure", tip and "GPU 37%" in tip and s.dump().get("gpuLive") is True, tip)
+        opened, calls = counted(s, nlog, olog, 8)
+        check("tray desktop, hidden: NVML NOT asked at all (P0-10)", calls == [], calls[:12])
+        check("tray desktop, hidden: no GPU file opened while hidden", opened == [], opened[:12])
+        d = s.dump()
+        tip = d.get("trayTip", "")
+        check("tray desktop, hidden: tooltip has CPU / Memory without GPU figure",
+              d.get("tray") is True and "CPU" in tip and "Memory" in tip and "GPU" not in tip and d.get("gpuLive") is False,
+              (tip, d.get("gpuLive")))
+
+        # Fullscreen window covering visible Task Manager also stops GPU / NVML polling (P0-10)
+        s.client("--show")
+        wait_for(lambda: s.dump().get("effectiveVisible") is True, 4)
+        fs_script = os.path.join(base, "fs_cover.py")
+        with open(fs_script, "w") as fp:
+            fp.write(
+                "import os, signal, sys\n"
+                "os.environ['QT_QPA_PLATFORMTHEME'] = 'generic'\n"
+                "os.environ.setdefault('QT_XCB_GL_INTEGRATION', 'none')\n"
+                "from PyQt6.QtWidgets import QApplication, QLabel\n"
+                "from PyQt6.QtCore import QTimer\n"
+                "app = QApplication([sys.argv[0], '-name', 'tmfscover'])\n"
+                "w = QLabel('fullscreen cover')\n"
+                "w.setWindowTitle('TM Fullscreen Cover')\n"
+                "w.showFullScreen()\n"
+                "signal.signal(signal.SIGTERM, lambda *a: app.quit())\n"
+                "t = QTimer(); t.timeout.connect(lambda: None); t.start(200)\n"
+                "sys.exit(app.exec())\n"
+            )
+        fs_proc = s.spawn(["python3", fs_script])
+        obscured = wait_for(lambda: s.dump().get("obscured") is True and s.dump().get("effectiveVisible") is False, 6)
+        check("fullscreen window covering Task Manager marks it obscured (effectiveVisible=False)", bool(obscured), s.dump())
+        time.sleep(1.5)
+        opened, calls = counted(s, nlog, olog, 5)
+        check("fullscreen-covered Task Manager: NVML NOT asked while covered (P0-10)", calls == [], calls[:12])
+        check("fullscreen-covered Task Manager: no GPU file opened while covered", opened == [], opened[:12])
+        fs_proc.terminate()
+        fs_proc.wait(3)
+        resumed = wait_for(lambda: s.dump().get("effectiveVisible") is True, 6)
+        check("fullscreen closed: effectiveVisible restored", bool(resumed), s.dump())
     finally:
         f.close()
         s.close()

@@ -407,13 +407,18 @@ class CleanupDialog(QDialog):
         self.total = QLabel()
         tot.addWidget(self.total)
         p.addLayout(tot)
+        cfg = sense.load_settings(app.ctx)
+        st = sense.timer_status(app.ctx)
         self.sense_check = QCheckBox("Storage Sense: auto-empty Recycle Bin items older than 30 days")
-        self.sense_check.setChecked(sense.load_settings(app.ctx).get("storage_sense", False))
-        why_sense = gate.refusal()
-        if why_sense:
-            self.sense_check.setToolTip(why_sense)
+        self.sense_check.setChecked(bool(cfg.get("storage_sense", False) and st.get("installed")
+                                         and st.get("enabled")))
         self.sense_check.toggled.connect(self.on_sense_toggled)
         p.addWidget(self.sense_check)
+        self.sense_status = QLabel()
+        self.sense_status.setWordWrap(True)
+        self.sense_status.setEnabled(False)
+        p.addWidget(self.sense_status)
+        self._update_sense_status(cfg, st)
         self.desc_box = QGroupBox("Description")
         dv = QVBoxLayout(self.desc_box)
         self.desc = QLabel()
@@ -656,6 +661,26 @@ class CleanupDialog(QDialog):
             self.list.blockSignals(False)
         self.update_total()
 
+    def _update_sense_status(self, cfg=None, st=None):
+        cfg = cfg if cfg is not None else sense.load_settings(self.app.ctx)
+        st = st if st is not None else sense.timer_status(self.app.ctx)
+        why_sense = gate.refusal()
+        if cfg.get("storage_sense") and st.get("installed") and st.get("enabled") and st.get("active"):
+            txt = "Schedule: daily (%s active)" % st["unit"]
+            tip = "Daily systemd user timer %s is enabled and active." % st["unit"]
+        elif cfg.get("storage_sense") and st.get("installed") and st.get("enabled"):
+            txt = "Schedule: daily (%s enabled)" % st["unit"]
+            tip = "Daily systemd user timer %s is enabled." % st["unit"]
+        elif cfg.get("storage_sense"):
+            txt = "Schedule: inactive — toggle Storage Sense to activate the daily timer"
+            tip = "Storage Sense setting is on, but %s is not active." % st["unit"]
+        else:
+            txt = "Schedule: off"
+            tip = "Enable Storage Sense to schedule a daily systemd user timer (%s)." % st["unit"]
+        self.sense_status.setText(txt)
+        self.sense_check.setToolTip(why_sense or tip)
+        self.sense_status.setToolTip(why_sense or tip)
+
     def on_sense_toggled(self, checked):
         why = gate.refusal()
         if why:
@@ -665,11 +690,13 @@ class CleanupDialog(QDialog):
             self.app.say(why)
             return
         try:
-            sense.save_settings(self.app.ctx, {"storage_sense": bool(checked)})
+            cfg = sense.save_settings(self.app.ctx, {"storage_sense": bool(checked)})
+            self._update_sense_status(cfg)
         except Exception as e:
             self.sense_check.blockSignals(True)
             self.sense_check.setChecked(not checked)
             self.sense_check.blockSignals(False)
+            self._update_sense_status()
             self.app.say(str(e))
 
     def on_view(self):

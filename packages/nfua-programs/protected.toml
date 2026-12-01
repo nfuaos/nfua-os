@@ -21,7 +21,7 @@ names = ["linux-image-*", "linux-modules-*", "linux-generic*", "linux-headers-*"
 
 [[packages]]
 why = "systemd, the device manager and the system bus"
-names = ["systemd", "systemd-*", "libsystemd*", "udev", "libudev1", "dbus", "dbus-*", "polkitd", "libpam-systemd",
+names = ["systemd", "systemd-*", "libsystemd*", "udev", "libudev1", "dbus", "dbus-*", "libpam-systemd",
          "init", "util-linux", "login", "passwd", "libc6", "libc-bin", "bash", "coreutils*"]
 
 [[packages]]
@@ -32,6 +32,19 @@ names = ["xserver-xorg*", "xorg", "xinit", "x11-xserver-utils", "x11-xkb-utils",
 [[packages]]
 why = "the login screen (LightDM and its greeter)"
 names = ["lightdm", "lightdm-gtk-greeter", "liblightdm-gobject-1-0"]
+
+[[packages]]
+why = "the lock screen (xsecurelock)"
+names = ["xsecurelock"]
+
+[[packages]]
+why = "user accounts and sign-in settings (AccountsService)"
+names = ["accountsservice", "libaccountsservice*"]
+
+[[packages]]
+why = "polkit authorization and password prompts"
+names = ["polkitd", "polkitd-*", "pkexec", "policykit-1", "policykit-1-*", "polkit-1-auth-agent",
+         "mate-polkit", "mate-polkit-*", "libpolkit-*"]
 
 [[packages]]
 why = "the Xfce core of this desktop"
@@ -75,12 +88,12 @@ names = ["gnome-keyring", "gnome-keyring-pkcs11", "libpam-gnome-keyring", "libse
 
 [[packages]]
 why = "core desktop shell components of this OS"
-names = ["nfua-actioncenter", "nfua-alttab", "nfua-backgrounds", "nfua-boot-splash",
+names = ["nfua-accounts", "nfua-actioncenter", "nfua-alttab", "nfua-backgrounds", "nfua-boot-splash",
          "nfua-cad", "nfua-clipboard", "nfua-cursors", "nfua-desktop",
          "nfua-edge-grab", "nfua-explorer", "nfua-filedialog", "nfua-frames",
          "nfua-greeter", "nfua-hwsetup", "nfua-install", "nfua-keys",
          "nfua-lockscreen", "nfua-network", "nfua-os-desktop", "nfua-osd",
-         "nfua-power", "nfua-programs", "nfua-release", "nfua-run",
+         "nfua-polkit-agent", "nfua-power", "nfua-programs", "nfua-release", "nfua-run",
          "nfua-scroll", "nfua-search", "nfua-security", "nfua-session",
          "nfua-settings", "nfua-shell", "nfua-startmenu", "nfua-taskbar",
          "nfua-taskmgr", "nfua-theme", "nfua-tray", "nfua-window-memory",

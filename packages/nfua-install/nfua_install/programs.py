@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
+from nfua_common import paths
 from nfua_install import alternatives, gate, names
 
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -39,7 +40,7 @@ class Problem(Exception):
 
 
 def load(path=None):
-    with open(path or os.environ.get("NFUA_INSTALL_PROGRAMS") or FILE, encoding="utf-8") as f:
+    with open(path or paths.test_env("NFUA_INSTALL_PROGRAMS") or FILE, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -65,6 +66,8 @@ def problems(data):
             from nfua_install import flatpak
             if not flatpak.valid_appid(r.get("id")):
                 out.append("%s: flathub route needs an app id" % i)
+            if r.get("package") is not None and not names.valid_package(r.get("package", "")):
+                out.append("%s: flathub package must be a valid package name" % i)
             bf = r.get("browser_flags")
             if bf is not None and not re.match(r"^[a-z][a-z0-9-]{0,40}-flags\.conf$", bf or ""):
                 out.append("%s: browser_flags is the name of the browser's flags file (NAME-flags.conf)" % i)
@@ -102,7 +105,7 @@ GAMING = os.path.join(REPO, "catalog", "gaming.json")
 
 def gaming(path=None):
     """The Gaming tab's sections: [{"id", "name", "programs": [ids]}]."""
-    with open(path or os.environ.get("NFUA_INSTALL_GAMING") or GAMING, encoding="utf-8") as f:
+    with open(path or paths.test_env("NFUA_INSTALL_GAMING") or GAMING, encoding="utf-8") as f:
         return json.load(f)["sections"]
 
 
@@ -194,10 +197,26 @@ def state(p, show=None, installed=None, flatpak_state=None):
         st["flatpak_on"], st["flathub"] = on, hub
         if r["id"] in have:
             st["installed"] = "Flathub"
-        st["available"] = on and hub
-        st["how"] = ("" if st["available"] else
-                     "Turn on Flatpak first (Flatpak page: the flatpak package, then Add Flathub)." if not on else
-                     "Add Flathub first (Flatpak page).")
+        elif r.get("package"):
+            d = show([r["package"]]).get(r["package"])
+            if d is not None:
+                if d.get("installed") and not d.get("snap_wrapper"):
+                    st["installed"] = d["installed"]
+                    st["package"] = r["package"]
+            else:
+                inst_map = installed if installed is not None else aptread.installed()
+                if r["package"] in inst_map:
+                    st["installed"] = inst_map[r["package"]].get("version")
+                    st["package"] = r["package"]
+        if st["installed"] and st["installed"] != "Flathub" and st.get("package"):
+            st["where"] = "Preinstalled system package (%s)" % st["package"]
+            st["available"] = True
+            st["how"] = ""
+        else:
+            st["available"] = on and hub
+            st["how"] = ("" if st["available"] else
+                         "Turn on Flatpak first (Set up Flatpak... -> Sources & History: the flatpak package, then Add Flathub)."
+                         if not on else "Add Flathub first (Set up Flatpak... -> Sources & History).")
     else:
         st["package"] = r["package"]
         host = urlparse(r["url"]).hostname

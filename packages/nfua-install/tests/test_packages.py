@@ -184,9 +184,15 @@ try:
                       (["--install", "a", "--reason", "x", "--from", "a", "--frob"], "an unknown option")):
         rc, rows = run(*bad)
         t.eq(rc, 2, "refused: %s" % what)
-    world(helper="1.1")
-    rc, rows = run(*(ARGS + ["--accept-remove", ",".join(OLD)]))
-    t.ok(rc == 4 and rows[-1]["kind"] == "Outdated", "helper 1.1: Outdated", rows[-1:])
+    bus_old = busfix.start(fx, version="1.1", name="bus11")
+    try:
+        e_old = fx.env(NFUA_INSTALL_BUS_ADDRESS=bus_old.address, NFUA_INSTALL_RESTORE=fixture.STANDINS + "/nfua-restore")
+        r_out = subprocess.run([sys.executable, os.path.join(REPO, "run.py"), "--packages", "--json-progress"] +
+                               ARGS + ["--accept-remove", ",".join(OLD)], capture_output=True, text=True, env=e_old, timeout=120)
+        rows = [json.loads(x) for x in r_out.stdout.splitlines() if x.strip()]
+        t.ok(r_out.returncode == 4 and rows[-1]["kind"] == "Outdated", "helper 1.1: Outdated", rows[-1:])
+    finally:
+        bus_old.stop()
 finally:
     bus.stop()
     fixture.remove(W)

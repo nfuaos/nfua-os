@@ -931,10 +931,20 @@ class FontsFolder(QMainWindow):
             q = "Are you sure you want to move “%s” to the Recycle Bin?" % sel[0].name
         else:
             q = "Are you sure you want to move these %d items to the Recycle Bin?" % len(sel)
-        detail = None
+        detail_parts = []
         if system:
-            detail = ("Only your own copies are deleted (%d file%s). The system copies stay: they "
-                      "are read-only here." % (len(files), "" if len(files) == 1 else "s"))
+            detail_parts.append("Only your own copies are deleted (%d file%s). The system copies stay: they "
+                                "are read-only here." % (len(files), "" if len(files) == 1 else "s"))
+        user_keys = {f.key for f in user}
+        file_reals = {os.path.realpath(p) for p in files}
+        shared = [f.name for f in getattr(self, "faces", [])
+                  if os.path.realpath(f.file) in file_reals and f.key not in user_keys]
+        if shared:
+            shown = ", ".join(dict.fromkeys(shared[:8]))
+            if len(shared) > 8:
+                shown += " (+%d more)" % (len(shared) - 8)
+            detail_parts.append("Deleting this font collection file will also remove other faces inside it: %s." % shown)
+        detail = "\n\n".join(detail_parts) if detail_parts else None
         a = dialogs.Box(self, self.look, "Delete Font", q, (("yes", "&Yes"), ("no", "&No")), detail=detail).ask()
         if a != "yes":
             self.last_action = ("delete-cancelled", len(files))
@@ -953,7 +963,11 @@ class FontsFolder(QMainWindow):
             return
         files = list(dict.fromkeys(f.file for e in sel for f in e.faces))
         if all(e.hidden for e in sel):
-            fontdb.show(files)
+            try:
+                fontdb.show(files)
+            except (fontdb.Refused, OSError) as ex:
+                dialogs.message(self, self.look, "Show Font", "Could not update hidden fonts.", detail=str(ex))
+                return
             self.last_action = ("shown", [e.name for e in sel])
             self.set_note("Shown again: programs started from now on can use %s." % self.names_text(sel))
         else:
@@ -967,7 +981,11 @@ class FontsFolder(QMainWindow):
                 if a != "yes":
                     self.last_action = ("hide-cancelled", ui)
                     return
-            fontdb.hide(files)
+            try:
+                fontdb.hide(files)
+            except (fontdb.Refused, OSError) as ex:
+                dialogs.message(self, self.look, "Hide Font", "Could not update hidden fonts.", detail=str(ex))
+                return
             self.last_action = ("hidden", [e.name for e in sel])
             self.set_note("Hidden: programs started from now on do not offer %s. It stays listed "
                           "here, faded; select it and press Show to bring it back." % self.names_text(sel))

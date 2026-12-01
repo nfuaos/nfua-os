@@ -21,6 +21,7 @@ import disks
 import ntfs
 import udisks
 import wire
+from nfua_common import paths
 
 MiB = 1024 * 1024
 GiB = 1024 ** 3
@@ -708,7 +709,7 @@ def _plan_label(lay, p, v, params):
 
 
 def fstab_path():
-    return os.environ.get("NFUA_DISKMGMT_FSTAB") or "/etc/fstab"
+    return paths.test_env("NFUA_DISKMGMT_FSTAB", "") or "/etc/fstab"
 
 
 def fstab_paths(v):
@@ -1192,7 +1193,7 @@ def fs_minimum(fstype, target):
     ntfsresize --info --no-action). `target` is a device, or an image file in tests. None when the
     tool cannot tell (a normal user cannot read a disk device)."""
     if udisks.in_harness():
-        img = os.environ.get("NFUA_DISKMGMT_IMAGES") or ""
+        img = paths.test_env("NFUA_DISKMGMT_IMAGES", "")
         rt = os.path.realpath(target)
         if not img or not rt.startswith(os.path.realpath(img) + "/") or not os.path.isfile(rt):
             return None                     # tests: image files in the throwaway folder only
@@ -1224,7 +1225,7 @@ def fs_minimum(fstype, target):
 
 def shrink_room(source, v):
     """The Shrink numbers: {"size", "max", "min_size", "how"} in bytes."""
-    img = os.environ.get("NFUA_DISKMGMT_IMAGES")
+    img = paths.test_env("NFUA_DISKMGMT_IMAGES", "")
     target = os.path.join(img, v.kname + ".img") if img and os.path.exists(os.path.join(img, v.kname + ".img")) else v.path
     mn = fs_minimum(v.fstype, target)
     how = "from %s" % ("resize2fs -P" if v.fstype.startswith("ext") else "ntfsresize --info") if mn else ""
@@ -1241,7 +1242,7 @@ def shrink_room(source, v):
 
 # --------------------------------------------------------------------------------- running
 def log_path():
-    p = os.environ.get("NFUA_DISKMGMT_CHANGES_LOG")
+    p = paths.test_env("NFUA_DISKMGMT_CHANGES_LOG", "")
     if p:
         return p
     return wire.config_dir("changes.log")
@@ -1400,12 +1401,12 @@ def _wipe_format(plan, fresh, st, path, values, client, source):
             if not _busy(e) or i == len(WIPE_BACKOFF):
                 raise
             plan.wipe_tries.append("try %d: busy" % (i + 1))
-            time.sleep(WIPE_BACKOFF[i] * float(os.environ.get("NFUA_DISKMGMT_BACKOFF_SCALE", "1")))
+            time.sleep(WIPE_BACKOFF[i] * float(paths.test_env("NFUA_DISKMGMT_BACKOFF_SCALE", "1")))
     raise udisks.UdisksError("busy")                 # not reached
 
 
 def sys_root():
-    return os.environ.get("NFUA_DISKMGMT_SYS") or "/sys"
+    return paths.test_env("NFUA_DISKMGMT_SYS", "") or "/sys"
 
 
 def holders(d):

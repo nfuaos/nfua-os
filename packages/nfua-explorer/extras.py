@@ -301,8 +301,9 @@ def list_trash():
             orig, deleted = "", 0
             try:
                 cp = configparser.ConfigParser(interpolation=None)
-                cp.read(inf, encoding="utf-8")
-                orig = urllib.parse.unquote(cp.get("Trash Info", "Path", fallback=""))
+                with open(inf, "r", encoding="utf-8", errors="surrogateescape") as _f:
+                    cp.read_file(_f)
+                orig = os.fsdecode(urllib.parse.unquote_to_bytes(cp.get("Trash Info", "Path", fallback="")))
                 if orig and not orig.startswith("/"):
                     orig = os.path.join(base, orig)
                 d = cp.get("Trash Info", "DeletionDate", fallback="")
@@ -320,7 +321,7 @@ def list_trash():
 def trash_size():
     total = 0
     for tdir in trash_dirs(network=True):
-        total += core.folder_stats([os.path.join(tdir, "files")], [])[0]
+        total += core.folder_stats([os.path.join(tdir, "files")], None)[0]
     return total
 
 
@@ -349,10 +350,28 @@ def restore_trash(entries):
 
 def _delete_trash_entries(entries):
     errors, failed_infos = [], set()
+
+    def _unlock_retry(fn, path, exc):
+        if not isinstance(exc, PermissionError):
+            raise exc
+        target = path if fn in (os.open, os.scandir) else os.path.dirname(path)
+        try:
+            st = os.lstat(target)
+            if st.st_uid == os.getuid() and not stat.S_ISLNK(st.st_mode):
+                os.chmod(target, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
+        except OSError:
+            raise exc
+        if fn in (os.open, os.scandir):
+            return
+        if fn is os.rmdir or fn is os.unlink or getattr(fn, "__qualname__", "").startswith("safe_rmtree."):
+            fn(path)
+        else:
+            raise exc
+
     for e in entries:
         try:
             if not os.path.islink(e.path):
-                core.safe_rmtree(e.path)
+                core.safe_rmtree(e.path, onexc=_unlock_retry)
             else:
                 os.unlink(e.path)
             try:
@@ -458,7 +477,7 @@ def partition_trash_targets(cfg, paths):
 
 def _dir_size(path):
     try:
-        return core.folder_stats([path], [])[0]
+        return core.folder_stats([path], None)[0]
     except Exception:
         return 0
 
@@ -617,6 +636,8 @@ class ArchiveJob(QThread):
         self.cancelled = False
         self.proc = None
         self.created, self.errors = [], []
+        self.created_mtimes = {}
+        self.no_undo = False
         import threading
         self._ev, self._answer, self._always, self.asking = threading.Event(), "skip", None, False
         self.failed = []                # items 7-Zip reported as not extracted (its own names)
@@ -674,38 +695,47 @@ class ArchiveJob(QThread):
         """feed: text for the program's standard input (the password: never an argument)."""
         if self._spawn(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        stdin=subprocess.DEVNULL if feed is None else subprocess.PIPE,
-                       text=True, bufsize=1, cwd=cwd) is None:
+                       text=True, errors="replace", bufsize=1, cwd=cwd) is None:
             return False
-        if feed is not None:
-            try:
-                self.proc.stdin.write(feed)
-                self.proc.stdin.close()
-            except OSError:
-                pass
-        tail = []
-        buf = ""
-        while True:
-            ch = self.proc.stdout.read(1)
-            if not ch:
-                break
-            if ch in "\r\n\b":
-                m = re.search(r"(\d+)%", buf)
-                if m:
-                    self.progress.emit(int(m.group(1)) / 100.0, self.headline(), f"Name: {name}")
-                elif buf.strip():
-                    tail.append(buf.strip())
-                    tail = tail[-6:]
-                    m = re.match(r"ERROR: (.+?) : (.+)$", buf.strip())     # "ERROR: CRC Failed : folder/file"
+        proc = self.proc
+        try:
+            if feed is not None:
+                try:
+                    proc.stdin.write(feed)
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            tail = []
+            buf = ""
+            while True:
+                ch = proc.stdout.read(1)
+                if not ch:
+                    break
+                if ch in "\r\n\b":
+                    m = re.search(r"(\d+)%", buf)
                     if m:
-                        self.failed.append(m.group(2).split(" : ", 1)[0])
-                buf = ""
-            else:
-                buf += ch
-        rc = self.proc.wait()
-        if rc != 0 and not self.cancelled:
-            self.errors.append(f"{name}: " + ("; ".join(t for t in tail if "ERROR" in t or "rror" in t)
-                                              or f"7-Zip stopped with code {rc}"))
-        return rc == 0
+                        self.progress.emit(int(m.group(1)) / 100.0, self.headline(), f"Name: {name}")
+                    elif buf.strip():
+                        tail.append(buf.strip())
+                        tail = tail[-6:]
+                        m = re.match(r"ERROR: (.+?) : (.+)$", buf.strip())     # "ERROR: CRC Failed : folder/file"
+                        if m:
+                            self.failed.append(m.group(2).split(" : ", 1)[0])
+                    buf = ""
+                else:
+                    buf += ch
+            rc = proc.wait()
+            if rc != 0 and not self.cancelled:
+                self.errors.append(f"{name}: " + ("; ".join(t for t in tail if "ERROR" in t or "rror" in t)
+                                                  or f"7-Zip stopped with code {rc}"))
+            return rc == 0
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
 
     def _extract_one(self, src):
         """7-Zip never writes into the destination itself: it extracts into a fresh folder next
@@ -720,10 +750,12 @@ class ArchiveJob(QThread):
         target, strip = self.dest, self.strip
         if self.fmt == "folder":
             target = os.path.join(self.dest, archive_stem(name))
-            if os.path.lexists(target) and not os.path.isdir(target):
+            if os.path.lexists(target) and (os.path.islink(target) or not os.path.isdir(target)):
                 target = core.unique_path(self.dest, archive_stem(name))
         elif self.fmt == "smart":                  # Extract here: the same rule as for zip and tar
             target, strip = archive.here_target(info["entries"], self.dest, name, core.unique_path)
+        elif os.path.islink(target):
+            raise archive.ArchiveError(f"A link named '{os.path.basename(target)}' is in the way")
         fresh = not os.path.lexists(target)
         if fresh:
             self.created.append(target)
@@ -733,7 +765,7 @@ class ArchiveJob(QThread):
         hold = tempfile.mkdtemp(prefix=".nfx-extract-", dir=target)
         try:
             self.progress.emit(-1.0, self.headline(), f"Name: {name}")
-            args = [SEVENZIP, "x", "-y", "-bsp1", "-bso0", f"-o{hold}", "--", src]
+            args = [SEVENZIP, "x", "-y", "-spd", "-bsp1", "-bso0", f"-o{hold}", "--", src]
             self._pipe(args + [m for m in (self.members or [])], name, feed=(self.pwd or "") + "\n")
             if self.cancelled:
                 return
@@ -769,10 +801,10 @@ class ArchiveJob(QThread):
                             self.errors.append(f"{n}: not a file or folder, left out")
                         elif st.st_mode & 0o7000:
                             os.chmod(p, stat.S_IMODE(st.st_mode) & 0o777)
-                if target not in self.created:          # Undo only takes what this job made
-                    self.created.extend(os.path.join(target, n) for n in os.listdir(base)
-                                        if n != os.path.basename(hold) and not os.path.lexists(os.path.join(target, n)))
-                self._merge(base, target)
+                new_items = [] if target not in self.created else None
+                self._merge(base, target, created_out=new_items)
+                if new_items:
+                    self.created.extend(new_items)
         finally:
             if os.path.basename(hold).startswith(".nfx-extract-") and os.path.dirname(hold) == target:
                 shutil.rmtree(hold, ignore_errors=True)
@@ -788,9 +820,14 @@ class ArchiveJob(QThread):
                     self.created = [c for c in self.created if c != target and not c.startswith(target + os.sep)]
                     self.targets = [t for t in self.targets if t != target]
 
-    def _merge(self, base, target):
+    def _merge(self, base, target, created_out=None):
         """Move the checked items into the destination; an existing file is only replaced
         after the Replace or Skip question."""
+        new_dirs = []
+
+        def _under_new(p):
+            return any(p == d or p.startswith(d + os.sep) for d in new_dirs)
+
         for dp, dn, fn in os.walk(base):
             rel = os.path.relpath(dp, base)
             tdir = target if rel == "." else os.path.join(target, rel)
@@ -798,7 +835,11 @@ class ArchiveJob(QThread):
                 self.errors.append(f"{rel}: a file with this name is in the way")
                 dn[:] = []
                 continue
+            dir_existed = os.path.lexists(tdir)
             os.makedirs(tdir, exist_ok=True)
+            if created_out is not None and not dir_existed and rel != "." and not _under_new(tdir):
+                new_dirs.append(tdir)
+                created_out.append(tdir)
             links = [n for n in dn if os.path.islink(os.path.join(dp, n))]
             dn[:] = [n for n in dn if n not in links]
             for n in sorted(fn + links):
@@ -806,7 +847,8 @@ class ArchiveJob(QThread):
                     return
                 src, dst = os.path.join(dp, n), os.path.join(tdir, n)
                 try:
-                    if os.path.lexists(dst):
+                    existed = os.path.lexists(dst)
+                    if existed:
                         if os.path.isdir(dst) and not os.path.islink(dst):
                             raise OSError("a folder with this name is in the way")
                         choice = self._ask(src, dst)
@@ -814,7 +856,10 @@ class ArchiveJob(QThread):
                             continue
                         if choice == "keep":
                             dst = core.unique_path(tdir, n)
+                            existed = False
                     os.replace(src, dst)
+                    if created_out is not None and not existed and not _under_new(dst):
+                        created_out.append(dst)
                 except OSError as ex:
                     self.errors.append(f"{n}: {ex.strerror or ex}")
 
@@ -828,28 +873,57 @@ class ArchiveJob(QThread):
                         break
                     self._extract_one(src)
             else:
+                import archive
                 dest, fmt = self.dest, self.fmt
-                self.created.append(dest)
                 folder = os.path.dirname(self.sources[0])
                 rel = [os.path.relpath(s, folder) for s in self.sources]
                 name = os.path.basename(dest)
-                self.progress.emit(-1.0, self.headline(), f"Name: {name}")
-                if fmt == "tar.gz":
-                    p = self._spawn(["tar", "-czf", dest, "--"] + rel, cwd=folder,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-                    _out, err = p.communicate() if p else ("", "")
-                    if p and p.returncode != 0 and not self.cancelled:
-                        self.errors.append(f"{name}: {err.strip()[:300]}")
-                else:
-                    self._pipe([SEVENZIP, "a", "-bsp1", "-bso0", "-t" + ("7z" if fmt == "7z" else "zip"),
-                                dest, "--"] + rel, name, cwd=folder)
-                if self.cancelled:
+                part = archive._part_name(dest)
+                if os.path.lexists(part):
                     try:
-                        os.unlink(dest)
+                        os.unlink(part)
                     except OSError:
                         pass
+                self.progress.emit(-1.0, self.headline(), f"Name: {name}")
+                try:
+                    ok = False
+                    if fmt == "tar.gz":
+                        p = self._spawn(["tar", "-czf", part, "--"] + rel, cwd=folder,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                        text=True, errors="replace")
+                        _out, err = p.communicate() if p else ("", "")
+                        if p and p.returncode != 0 and not self.cancelled:
+                            self.errors.append(f"{name}: {err.strip()[:300]}")
+                        ok = bool(p and p.returncode == 0 and not self.cancelled and os.path.isfile(part))
+                    else:
+                        ok = self._pipe([SEVENZIP, "a", "-spd", "-snl", "-bsp1", "-bso0",
+                                         "-t" + ("7z" if fmt == "7z" else "zip"),
+                                         part, "--"] + rel, name, cwd=folder)
+                        ok = ok and not self.cancelled and os.path.isfile(part)
+                    if ok:
+                        if os.path.lexists(dest):
+                            dest = core.unique_path(os.path.dirname(dest), name)
+                        os.replace(part, dest)
+                        self.dest = dest
+                        self.created.append(dest)
+                finally:
+                    if os.path.lexists(part):
+                        try:
+                            os.unlink(part)
+                        except OSError:
+                            pass
         except Exception as e:                     # noqa: BLE001
             self.errors.append(str(e))
+        if not self.no_undo and self.created:
+            mtimes = {}
+            for p in self.created:
+                try:
+                    st = os.lstat(p)
+                    if stat.S_ISREG(st.st_mode):
+                        mtimes[p] = st.st_mtime_ns
+                except OSError:
+                    pass
+            self.created_mtimes = mtimes
         self.finished_job.emit(self.created, self.errors)
 
 
@@ -908,6 +982,23 @@ class UndoStack:
         except OSError:
             return True
 
+    @staticmethod
+    def _edited_created_file(p, rec):
+        """True when a created regular file (not a symlink) was edited/filled since creation."""
+        if os.path.islink(p) or not os.path.isfile(p):
+            return False
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return True
+        orig_sz = (rec.get("sizes") or {}).get(p, 0)
+        orig_mt = (rec.get("mtimes") or {}).get(p)
+        if st.st_size != orig_sz:
+            return True
+        if orig_mt is not None and st.st_mtime_ns != orig_mt:
+            return True
+        return False
+
     @classmethod
     def reverse(cls, rec):
         """Undo one record.  Returns (redo record or None, touched paths, errors)."""
@@ -916,19 +1007,39 @@ class UndoStack:
             done, errors = cls._move([(d, s) for s, d in items])
             return dict(rec), done, errors
         if k == "rename":
-            done, errors = cls._move([(n, o) for o, n in items])
-            return dict(rec), done, errors
+            done, errors = core.rename_pairs([(n, o) for o, n in items])
+            redo = dict(rec, items=[(o, n) for n, o in done]) if done else None
+            return redo, [o for _n, o in done], errors
         if k in ("copy", "create"):
             t0 = time.time()
             live = [p for p in items if os.path.lexists(p)]
             errors = []
             if k == "create":
-                # a new folder that has been filled since is no longer "the new item": Undo
-                # leaves it alone, it never takes the user's files along
+                # a new folder or file that has been filled/edited since is no longer "the new item":
+                # Undo leaves it alone, it never takes the user's work along
                 full = [p for p in live if cls._filled_folder(p)]
-                live = [p for p in live if p not in full]
+                edited = [p for p in live if p not in full and cls._edited_created_file(p, rec)]
+                skip = set(full) | set(edited)
+                live = [p for p in live if p not in skip]
                 errors += [f"{os.path.basename(p)}: the folder is not empty any more, left as it is"
                            for p in full]
+                errors += [f"{os.path.basename(p)}: the file is not empty any more, left as it is"
+                           for p in edited]
+            elif k == "copy" and rec.get("mtimes"):
+                mtimes = rec["mtimes"]
+                modified = []
+                for p in live:
+                    if p in mtimes and not os.path.islink(p) and os.path.isfile(p):
+                        try:
+                            if os.lstat(p).st_mtime_ns != mtimes[p]:
+                                modified.append(p)
+                        except OSError:
+                            modified.append(p)
+                if modified:
+                    mod_set = set(modified)
+                    live = [p for p in live if p not in mod_set]
+                    errors += [f"{os.path.basename(p)}: the file has been modified since, left as it is"
+                               for p in modified]
             for i in range(0, len(live), 500):     # many items of a merge: argv stays small
                 r = _run(["gio", "trash", "--"] + live[i:i + 500])
                 if r is not None and r.returncode != 0:
@@ -943,9 +1054,12 @@ class UndoStack:
     def replay(cls, rec):
         """Redo one record that was undone."""
         k, items = rec["kind"], rec["items"]
-        if k in ("move", "rename"):
+        if k == "move":
             done, errors = cls._move(items)
             return done, errors
+        if k == "rename":
+            done, errors = core.rename_pairs(items)
+            return [n for _o, n in done], errors
         if k in ("copy", "create"):
             done, errors = restore_trash(find_trashed(items, rec.get("trashed_at", 0)))
             return done, errors

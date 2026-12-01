@@ -166,7 +166,7 @@ same name. A plain `install.py` and `--status` (`old_root_names_left`) point to 
   with Configure first" while protection is off). The row is read again when that window closes. Without
   nfua-restore (no row, buttons greyed "not installed") or without its root helper (greyed with the
   install hint). CLAUDE* is passed on, so nfua-restore's own gate keeps a Claude-started window read-only.
-- **Remote**: greyed (no Remote Desktop / SSH server installed).
+- **Remote**: Game & Desktop Streaming Host (**Sunshine** via `dev.lizardbyte.app.Sunshine` Flatpak, `sunshine` binary, or user `sunshine.service`: live Running/Stopped status, Start/Stop, Start at login, Open Pairing Web UI `https://localhost:47990`, Private Network Firewall shortcut to `nfua-firewall`, or 1-click **Install Sunshine…** via `nfua-install --page browse --entry sunshine`), **Moonlight** client (**Open Moonlight** or **Install Moonlight…** via `nfua-install --page browse --entry moonlight`), and read-only **OpenSSH / xrdp** status with a link to `nfua-services`. Service/autostart controls stay gated in an automation session (`CLAUDE*` / `$NFUA_SYSPROP_READONLY`).
 
 ## Environment Variables
 

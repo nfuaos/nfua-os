@@ -252,3 +252,51 @@ def write_state(st):
     st.setdefault("active_colour", None)          # the taskbar's contract: always present
     config.atomic_write(p, st)
     return st
+
+
+def prune_dead_sessions(st, proc_root="/proc"):
+    """Remove persisted game sessions whose PID is no longer alive in PROC_ROOT."""
+    sessions = dict(st.get("active_sessions") or {})
+    if not sessions:
+        return sessions, False
+    changed = False
+    for sid in list(sessions):
+        entry = sessions.get(sid)
+        pid = entry.get("pid") if isinstance(entry, dict) else None
+        try:
+            p = int(pid)
+        except (TypeError, ValueError):
+            p = 0
+        if p <= 0 or (proc_root and not os.path.isdir(os.path.join(proc_root, str(p)))):
+            sessions.pop(sid, None)
+            changed = True
+    return sessions, changed
+
+
+def acquire_session(session_id, pid, preset_id=None, proc_root="/proc"):
+    """Record an active game session PID atomically (persisted ref-count across concurrent games)."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise ValueError("session_id required")
+    p = int(pid)
+    if p <= 0:
+        raise ValueError("positive pid required")
+    st = read_state()
+    sessions, _ = prune_dead_sessions(st, proc_root=proc_root)
+    if not proc_root or os.path.isdir(os.path.join(proc_root, str(p))):
+        sessions[sid] = {"pid": p, "preset": preset_id, "at": time.time()}
+    st["active_sessions"] = sessions
+    write_state(st)
+    return sessions
+
+
+def release_session(session_id, proc_root="/proc"):
+    """Remove SESSION_ID and prune any dead PIDs; return remaining live sessions dict."""
+    sid = str(session_id or "").strip()
+    st = read_state()
+    sessions, _ = prune_dead_sessions(st, proc_root=proc_root)
+    if sid in sessions:
+        sessions.pop(sid, None)
+    st["active_sessions"] = sessions
+    write_state(st)
+    return sessions

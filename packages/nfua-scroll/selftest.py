@@ -6,7 +6,10 @@ says how many steps it is worth (120 units = 1 step). With the patched driver an
 event must be worth exactly N steps. The window shows notches seen, steps delivered, the factor
 the helper has set, and every event that was not a whole multiple.
 """
-import json, os, sys
+import fcntl, json, os, signal, sys, time
+
+
+_last_refresh = 0.0
 
 
 class Counter:
@@ -47,12 +50,64 @@ class Counter:
             ', '.join('%s x %d' % (k, v) for k, v in sorted(self.per_event.items())))
 
 
+def _refresh_status(base):
+    """Ask the running helper on this display to refresh status.json (rate-limited)."""
+    global _last_refresh
+    now = time.monotonic()
+    if now - _last_refresh < 0.15:
+        return
+    _last_refresh = now
+    try:
+        lfd = os.open(base + '.lock', os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return
+    pid = None
+    try:
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+        except OSError:
+            try:
+                pid = int(os.pread(lfd, 32, 0).split()[0])
+            except (OSError, ValueError, IndexError):
+                pid = None
+    finally:
+        os.close(lfd)
+    if not pid:
+        return
+    try:
+        exe = os.path.basename(os.readlink('/proc/%d/exe' % pid)).replace(' (deleted)', '')
+    except OSError:
+        return
+    if exe != 'nfua-scroll-watch':
+        return
+    st_path = base + '.status.json'
+    try:
+        before = os.stat(st_path).st_mtime_ns
+    except OSError:
+        before = 0
+    try:
+        os.kill(pid, signal.SIGUSR1)
+    except OSError:
+        return
+    end = time.monotonic() + 0.2
+    while time.monotonic() < end:
+        try:
+            if os.stat(st_path).st_mtime_ns != before:
+                break
+        except OSError:
+            pass
+        time.sleep(0.005)
+
+
 def helper_factor():
     """(factor in force or None, text) from the helper's status file. Read only."""
     rt = os.environ.get('XDG_RUNTIME_DIR') or '/tmp'
     disp = os.environ.get('DISPLAY', '').rpartition(':')[2].split('.')[0]
+    base = os.path.join(rt, 'nfua-scroll_%s' % (disp if disp.isdigit() else 'none'))
+    _refresh_status(base)
     try:
-        with open(os.path.join(rt, 'nfua-scroll_%s.status.json' % (disp if disp.isdigit() else 'none'))) as f:
+        with open(base + '.status.json') as f:
             d = json.load(f)
     except (OSError, ValueError):
         return None, 'helper not running'

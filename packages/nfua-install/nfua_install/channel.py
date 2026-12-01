@@ -11,6 +11,7 @@ the coordinator: read only here, and never touched by App Installer.
 import os
 import subprocess
 
+from nfua_common import paths
 from nfua_install import names
 
 DEV_WORDS = "Development install: updated by the coordinator"
@@ -19,11 +20,11 @@ HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 
 def root():
-    return os.environ.get("NFUA_INSTALL_ROOT", "")
+    return paths.test_env("NFUA_INSTALL_ROOT")
 
 
 def dev_install():
-    v = os.environ.get("NFUA_INSTALL_DEV_INSTALL")
+    v = paths.test_env("NFUA_INSTALL_DEV_INSTALL")
     if v in ("0", "1"):
         return v == "1"
     return os.path.exists(os.path.join(HERE, ".git"))

@@ -65,7 +65,7 @@ class SizeIndex:
     """Files already in the destination folders, by size; hashed only when a size matches."""
 
     def __init__(self, roots):
-        self.roots = [r for r in dict.fromkeys(roots) if r]
+        self.roots = list(dict.fromkeys(os.path.realpath(r) for r in roots if r))
         self.by_size = None
         self.hash_of = {}
 
@@ -86,13 +86,14 @@ class SizeIndex:
                         continue
                     n = st.st_size
                     if n > 0:
-                        self.by_size.setdefault(n, []).append(p)
+                        self.by_size.setdefault(n, []).append(os.path.realpath(p))
 
     def find(self, size, digest, skip=()):
         if self.by_size is None:
             self._build()
+        skip_real = {os.path.realpath(s) for s in skip if s}
         for p in self.by_size.get(size, []):
-            if p in skip:
+            if os.path.realpath(p) in skip_real:
                 continue
             if p not in self.hash_of:
                 try:
@@ -104,9 +105,10 @@ class SizeIndex:
         return None
 
     def add(self, p, size, digest):
+        rp = os.path.realpath(p)
         if self.by_size is not None:
-            self.by_size.setdefault(size, []).append(p)
-        self.hash_of[p] = digest
+            self.by_size.setdefault(size, []).append(rp)
+        self.hash_of[rp] = digest
 
 
 def _numbered(name, n):
@@ -167,9 +169,27 @@ def source_hash(dev, f):
     return gioio.sha256(f["uri"])
 
 
+def _same_local_file(a, b):
+    if not a or not b:
+        return False
+    try:
+        if os.path.realpath(a) == os.path.realpath(b):
+            return True
+    except OSError:
+        pass
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def _verify_before_delete(dev, staged):
     for x in staged:
         dest = x[4] if len(x) >= 5 else x[3]
+        if not dest:
+            return False, "destination file verification failed"
+        if dev.get("kind") == "folder" and _same_local_file(dest, x[0].get("path")):
+            return False, "destination is identical to source"
         _fsync_file(dest)
         _fsync_dir(os.path.dirname(dest))
         if sha256_file(dest) != x[2]:
@@ -240,7 +260,8 @@ def run(dev, plan, s=None, progress=None, cancel=None, st=None, delete=None):
                     if f["size"] and got != f["size"]:
                         raise OSError("copy of %s has %d bytes, the device says %d" % (f["name"], got, f["size"]))
                     digest = sha256_file(sp)
-                    dup = st.known(digest) or sizes.find(got, digest)
+                    skip = {os.path.realpath(f["path"])} if dev.get("kind") == "folder" and f.get("path") else ()
+                    dup = st.known(digest, skip=skip) or sizes.find(got, digest, skip=skip)
                     staged[-1][2:] = [digest, dup]
                     res["bytes"] += got
                     tell(i, f["name"])

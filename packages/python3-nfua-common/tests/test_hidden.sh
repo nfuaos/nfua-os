@@ -78,6 +78,14 @@ nfua_count "$out" "$rc"
 nfua_check $rc "spin box suite exit code is 0" "exit $rc: $(tail -3 "$BASE/n-$$.err" | tr '\n' ' ')"
 rm -f "$BASE/n-$$.err"
 
+# ---- 1c5b. gameactive fullscreen / monitor / Game Mode detection on real Xvfb + xfwm4 (0.2.53)
+WORK=$BASE/ga-$$
+out=$(nfua_hidden --app nfua-common --work "$WORK" --timeout 90 -- python3 tests/hidden_gameactive.py 2>"$BASE/ga-$$.err"); rc=$?
+printf '%s\n' "$out" | grep -v '[0-9] passed, [0-9]* failed'
+nfua_count "$out" "$rc"
+nfua_check $rc "gameactive hidden suite exit code is 0" "exit $rc: $(tail -3 "$BASE/ga-$$.err" | tr '\n' ' ')"
+rm -f "$BASE/ga-$$.err"
+
 # ---- 1c6. the shell's --profile small: screen size and scale from NFUA_TEST_SCREEN / NFUA_TEST_SCALE (0.2.10)
 WORK=$BASE/z-$$
 out=$(NFUA_TEST_SCREEN=1366x768 NFUA_TEST_SCALE=1 nfua_hidden --app nfua-common --work "$WORK" --timeout 60 -- \

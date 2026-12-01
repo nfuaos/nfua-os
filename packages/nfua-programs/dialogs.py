@@ -339,6 +339,10 @@ class ProgressDialog(Dialog):
                 self.append("\n[settings not deleted: %s]\n" % msg)
                 self.note = "The settings were kept: %s." % msg
                 return self.next_step()
+            if msg:
+                self.append("\n[%s]\n" % msg)
+                return self.next_step()
+            step = uninstall.purge_step(self.plan) or step
         try:
             uninstall.check_step(step, self.plan, self.purge)
         except uninstall.Refused as e:

@@ -7,7 +7,7 @@ into plain Python values (str, bool, int, list, tuple, bytes); `portal.py` does 
 import fnmatch
 import os
 import shlex
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote_from_bytes, unquote_to_bytes, urlparse
 
 OPEN, SAVE, SAVE_FILES, FOLDER = "open", "save", "savefiles", "folder"
 
@@ -107,12 +107,12 @@ def drop_access_key(label):
 
 
 def uri(path):
-    return "file://" + quote(os.path.abspath(path), safe="/")
+    return "file://" + quote_from_bytes(os.fsencode(os.path.abspath(path)), safe=b"/")
 
 
 def path_from_uri(text):
     u = urlparse(text)
-    return unquote(u.path) if u.scheme == "file" else None
+    return os.fsdecode(unquote_to_bytes(u.path)) if u.scheme == "file" else None
 
 
 # ------------------------------------------------------------------ MIME globs
@@ -319,7 +319,8 @@ class Request:
         if self.current_file and self.mode == SAVE:
             self.current_folder = self.current_folder or os.path.dirname(self.current_file)
             self.current_name = self.current_name or sanitize_name(self.current_file)
-        self.files = [s for s in (sanitize_name(f) for f in (o.get("files") or ())) if s] if self.mode == SAVE_FILES else []
+        self.writable = bool(o.get("writable", False))
+        self.files = [sanitize_name(f) or "untitled" for f in (o.get("files") or ())] if self.mode == SAVE_FILES else []
         label = str(o.get("accept_label") or "")
         self.accept_label = mnemonic(label) if label else {
             OPEN: "&Open", SAVE: "&Save", FOLDER: "Select Folder",
@@ -342,6 +343,11 @@ def answer(paths, req, filter_index=None):
 
 
 # ------------------------------------------------------------------ the File name box
+def format_names(names):
+    """Quote multiple file names for the File name box so split_names() recovers them."""
+    return " ".join('"%s"' % n.replace("\\", "\\\\").replace('"', '\\"') for n in names)
+
+
 def split_names(text):
     """`"a.txt" "b.txt"` -> ['a.txt', 'b.txt']; a name without quotes -> [it]. The classic dialog's
     multi-select box writes names in double quotes, separated by spaces."""
@@ -416,7 +422,13 @@ def interpret(text, folder, mode, flt=None, multiple=False, allow_path=True):
         return ("none",)
     if mode in (OPEN, SAVE) and is_pattern(t) and not t.startswith('"'):
         return ("filter", [p.strip() for p in t.split(";") if p.strip()])
-    names = split_names(t) if (mode == OPEN and multiple) else [t.strip('"') if t.count('"') == 2 and t.startswith('"') else t]
+    if mode == OPEN and multiple:
+        names = split_names(t)
+    elif t.startswith('"') and t.endswith('"') and t.count('"') >= 2:
+        parsed = split_names(t)
+        names = parsed if len(parsed) == 1 else [t[1:-1]]
+    else:
+        names = [t]
     if not names:
         return ("none",)
     if len(names) > 1:
@@ -445,6 +457,11 @@ def interpret(text, folder, mode, flt=None, multiple=False, allow_path=True):
     p = resolve(with_ext(names[0], flt), folder, allow_path=allow_path)
     if os.path.isdir(p):
         return ("navigate", p)
+    parent = os.path.dirname(p)
+    if not os.path.isdir(parent):
+        return ("error", None, "%s\nPath does not exist.\nCheck the path and try again." % parent)
+    if not os.access(parent, os.W_OK | os.X_OK):
+        return ("error", None, "%s\nYou can't save here. Please choose another location." % parent)
     if os.path.lexists(p):
         return ("replace", p)
     return ("accept", [p])
@@ -454,8 +471,25 @@ def replace_text(path):
     return "%s already exists.\nDo you want to replace it?" % os.path.basename(path)
 
 
+def _dedup_name(base, seen):
+    if base not in seen:
+        seen.add(base)
+        return base
+    stem, ext = os.path.splitext(base)
+    n = 2
+    while True:
+        cand = "%s (%d)%s" % (stem, n, ext)
+        if cand not in seen:
+            seen.add(cand)
+            return cand
+        n += 1
+
+
 def save_files_targets(folder, names):
     """SaveFiles: the paths in `folder` for the app's names, and which of them exist."""
-    clean = [sanitize_name(n) for n in names]
-    paths = [os.path.join(folder, c) for c in clean if c]
+    seen = set()
+    paths = []
+    for n in names:
+        base = _dedup_name(sanitize_name(n) or "untitled", seen)
+        paths.append(os.path.join(folder, base))
     return paths, [p for p in paths if os.path.lexists(p)]

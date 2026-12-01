@@ -10,13 +10,13 @@ import time
 from PyQt6.QtCore import QEvent, QMimeData, QPoint, QSize, Qt, QTimer
 from PyQt6.QtGui import (QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut,
                          QTextCharFormat, QTextCursor, QTextDocument, QTextListFormat)
-from PyQt6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QMenu, QSizeGrip, QTextEdit,
-                             QToolButton, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QMenu, QMessageBox, QSizeGrip,
+                             QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
 from nfua_common.qt import widgets
 from nfua_common.qt import winstate as qws
 
-from .. import store
+from .. import DISPLAY_NAME, store
 from . import look
 
 TEXT_SAVE_MS = 400
@@ -495,6 +495,15 @@ class NoteWindow(QWidget):
                 self.note = d
         except (PermissionError, OSError, ValueError) as ex:
             self.last_error = str(ex)
+            self.shell.last_error = str(ex)
+            if not quitting:
+                self.deleting = False
+                e.ignore()
+                QMessageBox.warning(
+                    self, DISPLAY_NAME,
+                    "Could not save this note:\n\n%s\n\nThe note was kept open so nothing is lost." % ex,
+                )
+                return
         self.text_timer.stop()
         self.place_timer.stop()
         self.dirty = False

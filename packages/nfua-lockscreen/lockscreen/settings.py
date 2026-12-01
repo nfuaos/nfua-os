@@ -25,6 +25,79 @@ KEYS = {
 DEFAULTS = {k: v.default for k, v in KEYS.items()}
 LAYOUT_LABELS = {"us": "ENG", "gb": "ENG", "ua": "УКР", "ru": "РУС", "de": "DEU", "fr": "FRA", "pl": "POL"}
 
+EVDEV_XML = "/usr/share/X11/xkb/rules/evdev.xml"
+FALLBACK_LAYOUT_NAMES = {
+    "us": "English (US)",
+    "gb": "English (UK)",
+    "ua": "Ukrainian",
+    "ru": "Russian",
+    "de": "German",
+    "fr": "French",
+    "pl": "Polish",
+}
+_CATALOG_CACHE = {}
+
+
+def load_layout_catalog(xml_path=None):
+    """Parse XKB layout metadata from evdev.xml once and cache by path."""
+    import xml.etree.ElementTree as ET
+
+    path = xml_path or EVDEV_XML
+    if path in _CATALOG_CACHE:
+        return _CATALOG_CACHE[path]
+    catalog = {}
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        root = None
+    if root is not None:
+        for layout in root.findall("./layoutList/layout"):
+            cfg = layout.find("configItem")
+            if cfg is None:
+                continue
+            code = (cfg.findtext("name") or "").strip()
+            if not code:
+                continue
+            desc = (cfg.findtext("description") or "").strip()
+            short = (cfg.findtext("shortDescription") or "").strip()
+            catalog[code] = (desc or code, short or code)
+    if not catalog:
+        for code, desc in FALLBACK_LAYOUT_NAMES.items():
+            catalog[code] = (desc, LAYOUT_LABELS.get(code, code[:3].upper()))
+    _CATALOG_CACHE[path] = catalog
+    return catalog
+
+
+def layout_names(xml_path=None):
+    """Return {layout_code: display_name} from evdev.xml (cached, fallback if missing)."""
+    return {code: desc for code, (desc, _short) in load_layout_catalog(xml_path).items()}
+
+
+def layout_name(code, xml_path=None):
+    """Return the human-readable name for an XKB layout code."""
+    code = (code or "").strip()
+    if not code:
+        return ""
+    entry = load_layout_catalog(xml_path).get(code)
+    if entry is not None:
+        return entry[0]
+    return FALLBACK_LAYOUT_NAMES.get(code, code.upper())
+
+
+def layout_label(code, xml_path=None):
+    """Return a short 2-3 letter uppercase badge label for an XKB layout code."""
+    code = (code or "").strip()
+    if not code:
+        return ""
+    if code in LAYOUT_LABELS:
+        return LAYOUT_LABELS[code]
+    entry = load_layout_catalog(xml_path).get(code)
+    if entry is not None:
+        short = entry[1].strip()
+        if short:
+            return short[:3].upper()
+    return code[:3].upper()
+
 
 _migrated = set()
 

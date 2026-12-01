@@ -138,15 +138,21 @@ def main():
         from nfua_bench import history
         delta = history.compare_latest()
         if delta is None:
+            runs = history.load()
+            reason = "no_compatible_baseline" if len(runs) >= 2 else "insufficient_runs"
             if as_json:
-                dump({"comparable": False, "runs": len(history.load())})
+                dump({"comparable": False, "runs": len(runs), "reason": reason})
             else:
-                print("Need at least 2 runs in history to compare.")
+                if len(runs) >= 2:
+                    print("Need at least 2 compatible runs in history (Quick vs Full cannot be compared).")
+                else:
+                    print("Need at least 2 runs in history to compare.")
             return 1
         if as_json:
             dump(delta)
         else:
-            print("Compare vs %s: %s" % (delta["baseline_time"], delta["delta_text"]))
+            note = (" [%s]" % "; ".join(delta["notes"])) if delta.get("notes") else ""
+            print("Compare vs %s: %s%s" % (delta["baseline_time"], delta["delta_text"], note))
         return 0
 
     if "--export-card" in args:
@@ -161,7 +167,7 @@ def main():
         run = history.find_run(run_id) if run_id else history.latest()
         if run is None:
             return fail("no benchmark run available to export (run --run --json first)", 1)
-        delta = history.compare_latest()
+        delta = history.compare_latest(run_id=run_id)
         try:
             card.save_png(run, out_path, delta=delta)
         except OSError as e:

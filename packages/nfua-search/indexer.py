@@ -121,19 +121,44 @@ class Store:
         self.c = conn
         self.paths = {}
         self.in_tx = False
+        self.tx_started = 0.0
         self.changes = 0            # rows written since the counter was last read (status)
         self.names_added = 0
+        self.entries_delta = 0
+        self.pending_delta = 0
+        self._tx_entries = 0
+        self._tx_pending = 0
+        self._tx_counted_entries = 0
+        self._tx_counted_pending = 0
 
     # ---- transactions
     def begin(self):
         if not self.in_tx:
             self.c.execute("BEGIN IMMEDIATE")
             self.in_tx = True
+            self.tx_started = time.monotonic()
+
+    def mark_counted(self):
+        """Record uncommitted deltas already observed by a direct SELECT count(*) on self.c."""
+        if self.in_tx:
+            self._tx_counted_entries = self._tx_entries
+            self._tx_counted_pending = self._tx_pending
 
     def commit(self):
         if self.in_tx:
             self.c.execute("COMMIT")
             self.in_tx = False
+            self.tx_started = 0.0
+            self.entries_delta += self._tx_entries - self._tx_counted_entries
+            self.pending_delta += self._tx_pending - self._tx_counted_pending
+            self._tx_entries = 0
+            self._tx_pending = 0
+            self._tx_counted_entries = 0
+            self._tx_counted_pending = 0
+
+    def commit_if_due(self, interval=30.0):
+        if self.in_tx and time.monotonic() - self.tx_started >= interval:
+            self.commit()
 
     def rollback(self):
         if self.in_tx:
@@ -142,6 +167,11 @@ class Store:
             except sqlite3.Error:
                 pass
             self.in_tx = False
+            self.tx_started = 0.0
+            self._tx_entries = 0
+            self._tx_pending = 0
+            self._tx_counted_entries = 0
+            self._tx_counted_pending = 0
             self.paths.clear()
 
     # ---- reading
@@ -180,6 +210,14 @@ class Store:
                               (eid,)).fetchone()
 
     # ---- writing
+    def _track_cstate(self, old_cstate, new_cstate):
+        if old_cstate is None or old_cstate == new_cstate:
+            return
+        if old_cstate == db.C_PENDING:
+            self._tx_pending -= 1
+        elif new_cstate == db.C_PENDING:
+            self._tx_pending += 1
+
     def insert(self, pid, name, flags, kind, size, mtime, cstate):
         cur = self.c.execute("INSERT INTO entries(parent, name, flags, kind, size, mtime, cstate) VALUES(?,?,?,?,?,?,?)",
                              (pid, name, flags, kind, size, mtime, cstate))
@@ -187,22 +225,27 @@ class Store:
         self.c.execute("INSERT INTO nfts(rowid, nm) VALUES(?,?)", (eid, name_text(name)))
         self.changes += 1
         self.names_added += 1
+        self._tx_entries += 1
+        if cstate == db.C_PENDING:
+            self._tx_pending += 1
         return eid
 
-    def update(self, eid, flags, kind, size, mtime, cstate):
+    def update(self, eid, flags, kind, size, mtime, cstate, old_cstate=None):
         self.c.execute("UPDATE entries SET flags=?, kind=?, size=?, mtime=?, cstate=? WHERE id=?",
                        (flags, kind, size, mtime, cstate, eid))
         self.changes += 1
+        self._track_cstate(old_cstate, cstate)
 
     def set_dir(self, eid, flags, mtime):
         self.c.execute("UPDATE entries SET flags=?, mtime=? WHERE id=?", (flags, mtime, eid))
 
-    def rename(self, eid, pid, name, flags, kind, cstate):
+    def rename(self, eid, pid, name, flags, kind, cstate, old_cstate=None):
         self.c.execute("UPDATE entries SET parent=?, name=?, flags=?, kind=?, cstate=? WHERE id=?",
                        (pid, name, flags, kind, cstate, eid))
         self.c.execute("INSERT OR REPLACE INTO nfts(rowid, nm) VALUES(?,?)", (eid, name_text(name)))
         self.changes += 1
         self.names_added += 1
+        self._track_cstate(old_cstate, cstate)
         if flags & F_DIR:
             self.dirs_changed()
 
@@ -234,6 +277,8 @@ class Store:
             self.c.executemany("DELETE FROM nfts WHERE rowid=?", ids)
             if gone:
                 self.c.executemany("INSERT OR IGNORE INTO gone(id) VALUES(?)", gone)
+            self._tx_entries -= len(part)
+            self._tx_pending -= sum(1 for r in part if r[2] == db.C_PENDING)
             if i + 8000 < len(rows) and self.in_tx:
                 self.commit()
                 self.begin()
@@ -293,25 +338,22 @@ class Scanner:
         except OSError:
             return False
 
-    def visit(self, did, path, root, deep):
-        """Bring folder `did` (at `path`) up to date.  Returns [(child dir id, path, force)] to walk next.
-        deep=False: when the folder's own modification time is unchanged only its known sub-folders
-        are returned (nothing inside is listed)."""
+    def collect(self, did, path, root, deep):
+        """Read folder metadata and directory listing in memory without holding a SQLite write lock."""
         st = self.st
         try:
             dst = os.lstat(path)
         except OSError as e:
-            return self._failed(did, path, root, e)
+            return ("err", did, path, e)
         if not stat.S_ISDIR(dst.st_mode):
-            self.remove(did)
-            return []
+            return ("not_dir", did, path, None)
         if dst.st_dev != root.dev:
             if path == root.path:
                 raise RootGone(root.path)
-            return []                                   # another file system mounted here: not walked
+            return ("skip", did, path, None)          # another file system mounted here: not walked
         row = st.row(did)
         if row is None:
-            return []
+            return ("skip", did, path, None)
         dflags = row[3]
         dmtime = int(dst.st_mtime)
         # private = this folder (or one above it) may only be entered by its owner
@@ -325,9 +367,9 @@ class Scanner:
             self.watch(did, path)                       # before listing, so nothing slips in between
         if not deep and row[5] == dmtime and dmtime != 0:
             if dflags & F_SKIPPED:
-                return []
+                return ("subs", did, path, [])
             base = path.rstrip("/") + "/"
-            return [(r[0], base + r[1], False) for r in st.subdirs(did) if not r[2] & F_SKIPPED]
+            return ("subs", did, path, [(r[0], base + r[1], False) for r in st.subdirs(did) if not r[2] & F_SKIPPED])
 
         ex = self.app.ex
         base = path.rstrip("/") + "/"
@@ -335,13 +377,10 @@ class Scanner:
             with os.scandir(path) as it:
                 listing = list(it)
         except OSError as e:
-            return self._failed(did, path, root, e)
+            return ("err", did, path, e)
         names = {de.name for de in listing}
-        known = st.children(did)
         skipped = ex.dir_marked(names)
-        if not listing and known and not self.root_alive(root):
-            raise RootGone(root.path)                   # an unmounted mount point looks like an empty folder
-        subs = []
+        records = []
         if not skipped:
             for de in listing:
                 name = de.name
@@ -351,6 +390,43 @@ class Scanner:
                     continue
                 if ex.name_excluded(name, is_dir) or ex.path_excluded(base + name) or not encodable(name):
                     continue
+                if is_dir:
+                    records.append((True, name, None))
+                    continue
+                try:
+                    fst = de.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not (stat.S_ISREG(fst.st_mode) or stat.S_ISLNK(fst.st_mode)):
+                    continue                            # pipes, sockets, devices
+                records.append((False, name, self.file_fields(name, fst, root, base + name, private)))
+        empty_alive = True
+        if not listing and not self.root_alive(root):
+            empty_alive = False
+        return ("dir", did, path, (bool(listing), empty_alive, dmtime, dflags, row[5], private, deep, skipped, records))
+
+    def apply_collected(self, item, root):
+        """Apply one collected folder snapshot to SQLite."""
+        kind_tag, did, path, payload = item
+        if kind_tag == "err":
+            return self._failed(did, path, root, payload)
+        if kind_tag == "not_dir":
+            self.remove(did)
+            return []
+        if kind_tag == "skip":
+            return []
+        if kind_tag == "subs":
+            return payload
+
+        st = self.st
+        has_listing, empty_alive, dmtime, dflags, old_mtime, private, deep, skipped, records = payload
+        known = st.children(did)
+        if not has_listing and known and not empty_alive:
+            raise RootGone(root.path)                   # an unmounted mount point looks like an empty folder
+        base = path.rstrip("/") + "/"
+        subs = []
+        if not skipped:
+            for is_dir, name, ffields in records:
                 old = known.pop(name, None)
                 if is_dir:
                     if old is not None and not old[1] & F_DIR:
@@ -363,13 +439,7 @@ class Scanner:
                     elif not old[1] & F_SKIPPED or deep:
                         subs.append((old[0], base + name, False))
                     continue
-                try:
-                    fst = de.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if not (stat.S_ISREG(fst.st_mode) or stat.S_ISLNK(fst.st_mode)):
-                    continue                            # pipes, sockets, devices
-                flags, kind, size, mtime, cstate = self.file_fields(name, fst, root, base + name, private)
+                flags, kind, size, mtime, cstate = ffields
                 if old is not None and old[1] & F_DIR:
                     self.remove(old[0])
                     old = None
@@ -378,12 +448,12 @@ class Scanner:
                 elif old[2] != size or old[3] != mtime or old[1] != flags:
                     if old[4] == db.C_DONE and cstate != db.C_PENDING:
                         st.gone(old[0])
-                    st.update(old[0], flags, kind, size, mtime, cstate)
+                    st.update(old[0], flags, kind, size, mtime, cstate, old_cstate=old[4])
                 elif old[4] != cstate and (cstate in (db.C_NONE, db.C_SECRET) or old[4] in (db.C_NONE, db.C_SECRET)):
                     # same file, but whether its content may be read changed (settings, location switch)
                     if old[4] == db.C_DONE:
                         st.gone(old[0])
-                    st.update(old[0], flags, kind, size, mtime, cstate)
+                    st.update(old[0], flags, kind, size, mtime, cstate, old_cstate=old[4])
         if known:
             if len(known) >= 50 and not self.root_alive(root):
                 raise RootGone(root.path)
@@ -395,10 +465,16 @@ class Scanner:
             dmtime = 0
         nflags = (dflags | F_SKIPPED) if skipped else (dflags & ~F_SKIPPED)
         nflags = (nflags | F_PRIVATE) if private else (nflags & ~F_PRIVATE)
-        if nflags != dflags or row[5] != dmtime:
+        if nflags != dflags or old_mtime != dmtime:
             st.set_dir(did, nflags, dmtime)
         subs.sort(key=lambda s: (os.path.basename(s[1]).startswith("."), os.path.basename(s[1]).lower()))
         return subs
+
+    def visit(self, did, path, root, deep):
+        """Bring folder `did` (at `path`) up to date.  Returns [(child dir id, path, force)] to walk next.
+        deep=False: when the folder's own modification time is unchanged only its known sub-folders
+        are returned (nothing inside is listed)."""
+        return self.apply_collected(self.collect(did, path, root, deep), root)
 
     def _failed(self, did, path, root, e):
         if not self.root_alive(root):
@@ -470,12 +546,21 @@ class IdSet:
         self.n = 0
 
 class Indexer:
+    CHURN_WINDOW_S = 60.0
+    CHURN_THRESHOLD = 4
+    CHURN_BACKOFF_MIN_S = 30.0
+    CHURN_BACKOFF_MAX_S = 300.0
+    COMMIT_INTERVAL_S = 30.0
+    OVERFLOW_COOLDOWN_S = 120.0
+    PAUSED_DEBOUNCE_S = 2.0
+
     def __init__(self):
         self.cfg = C.Config()
         jlog.setup(C.NAME + "-indexer", self.cfg["log_level"])
         self.stop = threading.Event()
         self.wake_content = threading.Event()
         self.wake_net = threading.Event()
+        self.db_yield = threading.Event()
         self.lock = threading.Lock()                 # roots list / jobs shared between threads
         self.roots = {}                              # path -> Root
         self.ex = C.Excluder(self.cfg)
@@ -494,8 +579,13 @@ class Indexer:
         self.unwatched_ids = IdSet()                 # folders with no watch (budget used up), each once
         self.watch_budget = 0
         self.pending = {}                            # (dir id, name) -> first seen (monotonic)
+        self.deferred_pending = {}                   # (dir id, name) -> ready_at (monotonic) for churning paths
+        self.path_churn = {}                         # (dir id, name) -> (window_start, touch_count, cooldown_s)
+        self.throttled_due = set()                   # keys flushed after backoff cooldown
+        self.deferred_rescans = set()                # dir ids deferred while paused
         self.moved = {}                              # cookie -> (dir id, name, is_dir)
         self.overflow = False
+        self.overflow_at = -1e9
         self.roots_dirty = True
         self.jobs = []                               # local scans, in order
         self.net_jobs = []
@@ -506,6 +596,7 @@ class Indexer:
         self.entries = 0
         self.entries_at = 0.0
         self.counts_dirty = True
+        self.full_count_due = True
         self.changes_seen = 0
         self.was_busy = False
         self.deferred_content = 0
@@ -549,6 +640,16 @@ class Indexer:
                 if attempt == 2:
                     raise
         self.store = Store(self.conn)
+        try:
+            self.entries = self.conn.execute("SELECT count(*) FROM entries").fetchone()[0]
+            self.pending_content = max(
+                0, self.conn.execute("SELECT count(*) FROM entries WHERE cstate=1").fetchone()[0] - self.deferred_content
+            )
+            self.entries_at = time.monotonic()
+            self.full_count_due = False
+            self.counts_dirty = False
+        except sqlite3.Error:
+            pass
         if self.cfg["watch"]["enabled"]:
             try:
                 self.inotify = ino.Inotify()
@@ -664,7 +765,6 @@ class Indexer:
         self.ex.set_roots(wanted)
         now = time.time()
         changed = False
-        st.begin()
         try:
             known = {r[1]: r for r in self.conn.execute(
                 "SELECT id, path, eid, state, online, last_full, last_quick, last_seen, fstype, network, content, mountpoint "
@@ -690,6 +790,7 @@ class Indexer:
                     root = self.roots[p] = Root(p)
                     changed = True
                 if row is None:
+                    st.begin()
                     cur = self.conn.execute("INSERT INTO roots(path, fstype, network, state, online, last_seen, mountpoint) "
                                             "VALUES(?,?,?,?,?,?,?)", (p, fstype, int(network), db.R_NEW, int(online), now,
                                                                       int(is_mount)))
@@ -701,8 +802,10 @@ class Indexer:
                     root.id, root.eid, root.state = row[0], row[2], row[3]
                     root.last_full, root.last_quick = row[5], row[6]
                     if is_mount and not row[11]:
+                        st.begin()
                         self.conn.execute("UPDATE roots SET mountpoint=1 WHERE id=?", (root.id,))
                     if st.row(root.eid) is None:         # lost its top entry (should not happen): start over
+                        st.begin()
                         root.eid = st.insert(0, p, F_DIR, db.K_FOLDER, 0, 0, 0)
                         self.conn.execute("UPDATE roots SET eid=?, state=? WHERE id=?", (root.eid, db.R_NEW, root.id))
                         root.state = db.R_NEW
@@ -717,6 +820,7 @@ class Indexer:
                 root.online = online
                 vals = (fstype, int(network), int(online), int(content))
                 if row is None or (row[8], row[9], row[4], row[10]) != vals or (online and now - row[7] > 3600):
+                    st.begin()
                     self.conn.execute("UPDATE roots SET fstype=?, network=?, online=?, content=?, last_seen=? WHERE id=?",
                                       vals + (now if online else (row[7] if row else now), root.id))
                 if online and not was_online:
@@ -733,6 +837,7 @@ class Indexer:
                 listed = cfg.location_listed(p)
                 if listed and cfg.location_enabled(p) and now - row[7] < keep_days * 86400:
                     if row[4]:
+                        st.begin()
                         self.conn.execute("UPDATE roots SET online=0 WHERE id=?", (row[0],))
                     r = self.roots.get(p)
                     if r is not None and r.online:
@@ -740,12 +845,14 @@ class Indexer:
                         self._went_offline(r)
                     continue
                 jlog.info("location %s is no longer indexed; removing its entries" % p)
+                st.begin()
                 self.cancel_jobs(p)
                 self.scanner.remove(row[2])
                 self.conn.execute("DELETE FROM roots WHERE id=?", (row[0],))
                 self.roots.pop(p, None)
                 changed = True
-            st.commit()
+            if st.in_tx:
+                st.commit()
         except BaseException:
             st.rollback()
             raise
@@ -806,6 +913,8 @@ class Indexer:
         reason = ""
         if self.manual_pause:
             reason = "paused by you"
+        elif sysmon._gameactive is not None and sysmon._gameactive.is_game_mode_active():
+            reason = "a full-screen window is in front (Game Mode)"
         elif p["fullscreen"] and self.fullscreen.active():
             reason = "a full-screen window is in front"
         else:
@@ -816,21 +925,90 @@ class Indexer:
         if reason:
             self.pause_reason = reason
             self.pause_until = now + (0 if self.manual_pause else p["resume_after_s"])
+            if self.store is not None and self.store.in_tx:
+                self.store.commit()
         elif self.pause_reason and now >= self.pause_until:
             self.pause_reason = ""
             self.wake_content.set()                      # the readers sleep while paused: go on now
             self.wake_net.set()
+            self._flush_deferred_rescans()
+
+    def _flush_deferred_rescans(self):
+        if not self.deferred_rescans:
+            return
+        dids, self.deferred_rescans = self.deferred_rescans, set()
+        for did in dids:
+            path = self.store.path_of(did)
+            r = self.root_of(path) if path else None
+            if r is not None and r.online:
+                self.rescan_dir(did, path, r)
+
+    def request_db_yield(self):
+        if self.store is not None and self.store.in_tx:
+            self.db_yield.set()
+            self.poke()
 
     @property
     def paused(self):
         return bool(self.pause_reason) or time.monotonic() < self.hold_until
 
     # ------------------------------------------------------------------------------ live events
+    def _record_touch(self, key, now, structural=False):
+        """Track write frequency per (dir_id, name). Returns True when throttled into backoff."""
+        if structural:
+            self.path_churn.pop(key, None)
+            self.deferred_pending.pop(key, None)
+            self.throttled_due.discard(key)
+            return False
+        rec = self.path_churn.get(key)
+        if rec is None or now - rec[0] > self.CHURN_WINDOW_S:
+            if len(self.path_churn) > 4096:
+                cutoff = now - max(self.CHURN_BACKOFF_MAX_S * 2.0, self.CHURN_WINDOW_S)
+                self.path_churn = {k: v for k, v in self.path_churn.items() if v[0] >= cutoff}
+            self.path_churn[key] = (now, 1, 0.0)
+            self.deferred_pending.pop(key, None)
+            self.throttled_due.discard(key)
+            return False
+        w0, count, cd = rec
+        count += 1
+        if count <= self.CHURN_THRESHOLD:
+            self.path_churn[key] = (w0, count, 0.0)
+            return False
+        cd = min(self.CHURN_BACKOFF_MAX_S, cd * 2.0) if cd > 0 else self.CHURN_BACKOFF_MIN_S
+        self.path_churn[key] = (now, count, cd)
+        self.deferred_pending[key] = max(self.deferred_pending.get(key, 0.0), now + cd)
+        self.pending.pop(key, None)
+        return True
+
+    def _queue_event(self, key, now, seen=None, structural=False):
+        if structural:
+            self._record_touch(key, now, structural=True)
+            if seen is not None:
+                seen.add(key)
+            self.pending.setdefault(key, now)
+            return
+        if seen is not None:
+            if key in seen:
+                return
+            seen.add(key)
+        if not self._record_touch(key, now):
+            self.pending.setdefault(key, now)
+
+    def _drain_deferred(self, now):
+        if not self.deferred_pending:
+            return
+        due = [k for k, ready_at in self.deferred_pending.items() if now >= ready_at]
+        for k in due:
+            self.deferred_pending.pop(k, None)
+            self.throttled_due.add(k)
+            self.pending.setdefault(k, now)
+
     def read_events(self):
         events = self.inotify.read()
         if not events:
             return
         now = time.monotonic()
+        seen = set()
         I = ino
         for wd, mask, cookie, name in events:
             if mask & I.IN_Q_OVERFLOW:
@@ -857,16 +1035,22 @@ class Indexer:
                     # but if the old parent is unwatched this is the only sign
                     row = self.store.row(did)
                     if row is not None:
-                        self.pending.setdefault((row[1], row[2]), now)
+                        self._queue_event((row[1], row[2]), now, seen, structural=True)
                 continue
             if not name:
                 continue
+            structural = bool(mask & (I.IN_ISDIR | I.IN_DELETE))
             if mask & I.IN_MOVED_FROM:
-                self.moved[cookie] = (did, name, now)
+                self.moved[cookie] = (did, name, now, structural)
                 continue
             if mask & I.IN_MOVED_TO:
                 src = self.moved.pop(cookie, None)
                 if src is not None:
+                    if not structural and (did, name) not in seen:
+                        seen.add((did, name))
+                        if self._record_touch((did, name), now):
+                            self.pending.setdefault((src[0], src[1]), now)
+                            continue
                     if self.pending:
                         self.apply_pending()
                     self.store.begin()
@@ -879,10 +1063,10 @@ class Indexer:
                         self.store.rollback()
                         raise
                     continue
-            self.pending.setdefault((did, name), now)
+            self._queue_event((did, name), now, seen, structural=structural)
         # moves whose other half never came: the source left the watched area
-        for cookie, (did, name, t) in list(self.moved.items()):
-            self.pending.setdefault((did, name), now)
+        for cookie, (did, name, _t, structural) in list(self.moved.items()):
+            self._queue_event((did, name), now, seen, structural=structural)
             del self.moved[cookie]
 
     def _root_gone_path(self, path):
@@ -944,6 +1128,7 @@ class Indexer:
     def apply_pending(self):
         """Bring every path that an event named into line with what is on disk now."""
         pending, self.pending = self.pending, {}
+        throttled_due, self.throttled_due = self.throttled_due, set()
         if not pending:
             return
         st, ex, sc = self.store, self.ex, self.scanner
@@ -954,23 +1139,32 @@ class Indexer:
                 p = st.path_of(did)
                 r = self.root_of(p) if p else None
                 if r is not None and r.online:
-                    self.rescan_dir(did, p, r)
+                    if self.pause_reason:
+                        self.deferred_rescans.add(did)
+                    else:
+                        self.rescan_dir(did, p, r)
             return
-        st.begin()
         woke = False
         try:
+            st.begin()
             for (did, name) in pending:
                 if not encodable(name):                  # a name that is not valid UTF-8 is never indexed
                     continue
                 parent = st.path_of(did)
                 if parent is None:
                     continue
+                prow = st.row(did)
+                if prow is not None and (prow[3] & F_SKIPPED) and name not in MARKERS:
+                    continue
                 path = parent.rstrip("/") + "/" + name
                 root = self.root_of(path)
                 if root is None or not root.online:
                     continue
                 if name in MARKERS:                      # the folder may have become (or stopped being) a skipped one
-                    self.rescan_dir(did, parent, root)
+                    if self.pause_reason:
+                        self.deferred_rescans.add(did)
+                    else:
+                        self.rescan_dir(did, parent, root)
                 try:
                     fst = os.lstat(path)
                 except OSError as e:
@@ -999,11 +1193,15 @@ class Indexer:
                         eid = st.insert(did, name, F_DIR | (F_HIDDEN if name.startswith(".") else 0), db.K_FOLDER, 0, 0, 0)
                     else:
                         eid = row[0]
-                    self.rescan_dir(eid, path, root)
+                    if self.pause_reason:
+                        self.deferred_rescans.add(eid)
+                    else:
+                        self.rescan_dir(eid, path, root)
                     continue
-                prow = st.row(did)
                 flags, kind, size, mtime, cstate = sc.file_fields(name, fst, root, path,
                                                                   bool(prow and prow[3] & F_PRIVATE))
+                if (did, name) in throttled_due and cstate == db.C_PENDING:
+                    cstate = db.C_NONE
                 if row is not None and row[1] & F_DIR:
                     sc.remove(row[0])
                     row = None
@@ -1012,7 +1210,7 @@ class Indexer:
                 elif row[2] != size or row[3] != mtime or row[1] != flags:
                     if row[4] == db.C_DONE and cstate != db.C_PENDING:
                         st.gone(row[0])
-                    st.update(row[0], flags, kind, size, mtime, cstate)
+                    st.update(row[0], flags, kind, size, mtime, cstate, old_cstate=row[4])
                 else:
                     continue
                 if cstate == db.C_PENDING:
@@ -1022,6 +1220,9 @@ class Indexer:
             self._root_gone_path(str(e))
         except BaseException:
             st.rollback()
+            for k, ts in pending.items():
+                self.pending.setdefault(k, ts)
+            self.throttled_due.update(throttled_due)
             raise
         if woke:
             self.wake_content.set()
@@ -1039,12 +1240,11 @@ class Indexer:
 
     # ------------------------------------------------------------------------------ scanning
     def next_job(self):
-        """The first queued local scan that may run now.  While paused only the light ones run: folders
-        named by live events, and the catch-up after a start (one look at each known folder, which is
-        also what puts the live watches in place)."""
+        """The first queued local scan that may run now.  While paused only the startup / mount
+        quick catch-up runs (putting live watches in place and picking up offline edits)."""
         with self.lock:
             for j in self.jobs:
-                if not self.paused or j.why == "event" or j.mode == "quick":
+                if not self.paused or (j.mode == "quick" and j.why in ("start", "came online")):
                     return j
         return None
 
@@ -1072,7 +1272,11 @@ class Indexer:
             done = not job.queue
             if done and not event:
                 self._finish(self.conn, job, root)
-            st.commit()
+            if done or self.db_yield.is_set():
+                self.db_yield.clear()
+                st.commit()
+            else:
+                st.commit_if_due(self.COMMIT_INTERVAL_S)
         except RootGone:
             self.root_gone(root)
             return True
@@ -1108,6 +1312,7 @@ class Indexer:
         jlog.info("%s scan of %s finished: %d folders in %.1f s (%.1f s of work)%s" % (
             job.mode, job.root.path, job.dirs, time.time() - job.started, job.busy_s,
             " [%s]" % job.why if job.why else ""))
+        self.full_count_due = True
         self.terms_at = 0                                # the dictionary is refreshed soon
         self.wake_content.set()
 
@@ -1308,21 +1513,32 @@ class Indexer:
         with self.lock:
             jobs = [(j.root.path, j.mode, len(j.queue), j.dirs) for j in self.jobs if j.why != "event"]
             jobs += [(j.root.path, j.mode, len(j.queue), j.dirs) for j in self.net_jobs]
+        if self.store.entries_delta or self.store.pending_delta:
+            self.entries = max(0, self.entries + self.store.entries_delta)
+            self.pending_content = max(0, self.pending_content + self.store.pending_delta)
+            self.store.entries_delta = 0
+            self.store.pending_delta = 0
         if self.store.changes != self.changes_seen:
             self.changes_seen = self.store.changes
             self.counts_dirty = True
-        # "idle" must never come from an old count: when nothing else is going on and the index changed
-        # since the last count, count now (a scan that just ended leaves files waiting for their contents)
-        settle = self.counts_dirty and not jobs and not busy and not self.pending_content
-        if settle or (self.counts_dirty and now - self.entries_at > 1.0) or now - self.entries_at > 60:
+        need_periodic = now - self.entries_at > 60 and (
+            self.counts_dirty or self.content_state != "idle" or self.pending_content > 0
+        )
+        if self.full_count_due or need_periodic:
+            self.full_count_due = False
             self.counts_dirty = bool(jobs)
             self.entries_at = now
             try:
                 self.entries = self.conn.execute("SELECT count(*) FROM entries").fetchone()[0]
                 n = self.conn.execute("SELECT count(*) FROM entries WHERE cstate=1").fetchone()[0]
                 self.pending_content = max(0, n - self.deferred_content)     # files of drives that are away wait
+                self.store.mark_counted()
+                self.store.entries_delta = 0
+                self.store.pending_delta = 0
             except sqlite3.Error:
                 pass
+        else:
+            self.counts_dirty = bool(jobs)
         if self.paused and (jobs or self.pending_content):
             state = "paused"
         elif jobs:
@@ -1389,22 +1605,36 @@ class Indexer:
             len(self.roots), self.watch_budget, "; memory cap on: " + self.cfg.cap["why"] if self.cfg.cap["on"] else ""))
         while not self.stop.is_set():
             debounce = self.cfg["watch"]["debounce_ms"] / 1000.0     # also after a "reload"
+            eff_debounce = max(debounce, self.PAUSED_DEBOUNCE_S) if self.paused else debounce
             work = self.next_job() is not None
+            now_t = time.monotonic()
+            next_def = min(self.deferred_pending.values()) if self.deferred_pending else None
             if self.pending:
                 first = min(self.pending.values())
-                timeout = max(0.0, first + debounce - time.monotonic())
+                timeout = max(0.0, first + eff_debounce - now_t)
                 if work:
                     timeout = 0
             elif work:
                 timeout = 0
-            elif self.busy_elsewhere() or self.paused or self.status_due or self.counts_dirty:
+            elif self.paused:
+                timeout = 3.0
+                if self.hold_until > now_t:
+                    timeout = max(0.05, self.hold_until - now_t + 0.01)
+            elif self.busy_elsewhere() or self.status_due or self.counts_dirty:
                 timeout = 1.0                            # content / share scans run, a pause may end
-                if self.hold_until > time.monotonic():
-                    timeout = max(0.05, self.hold_until - time.monotonic() + 0.01)
+                if next_def is not None:
+                    timeout = min(timeout, max(0.05, next_def - now_t))
+                if self.hold_until > now_t:
+                    timeout = max(0.05, self.hold_until - now_t + 0.01)
             else:
                 # idle: only the slow chores are due (locations 30 s, schedule and config fallback 60 s)
-                now = time.monotonic()
-                timeout = max(0.05, min(t_sched + 60, t_roots + 30, t_cfg + 60) - now)
+                next_due = min(t_sched + 60, t_roots + 30, t_cfg + 60)
+                if next_def is not None:
+                    next_due = min(next_due, next_def)
+                timeout = max(0.05, next_due - now_t)
+            if self.store.in_tx and (timeout > 0 or self.db_yield.is_set()):
+                self.db_yield.clear()
+                self.store.commit()
             try:
                 ready = poller.poll(int(timeout * 1000))
             except InterruptedError:
@@ -1441,14 +1671,19 @@ class Indexer:
                         self.hold_until = now + 0.5
                         t_pause = now - 2.5
                 was_active = active
-                if self.pending and now - min(self.pending.values()) >= debounce:
+                self._drain_deferred(now)
+                eff_debounce = max(debounce, self.PAUSED_DEBOUNCE_S) if self.paused else debounce
+                if self.pending and now - min(self.pending.values()) >= eff_debounce:
                     self.apply_pending()
-                if self.overflow:
+                if self.overflow and not self.paused and now - self.overflow_at >= self.OVERFLOW_COOLDOWN_S:
                     self.overflow = False
+                    self.overflow_at = now
                     jlog.warning("inotify queue overflowed (a burst of changes); re-checking every location")
                     for r in list(self.roots.values()):
                         if r.online and not r.network:
                             self.schedule(r, "quick", "event overflow")
+                if self.deferred_rescans and not self.paused:
+                    self._flush_deferred_rescans()
                 # mounts are seen at once (mountinfo); a location folder that comes back without a
                 # mount (renamed back, made again) is found by this re-check
                 if self.roots_dirty or now - t_roots > 30:
@@ -1462,10 +1697,17 @@ class Indexer:
                 if now - t_sched > 60:
                     t_sched = now
                     self.tick_schedule()
+                if self.db_yield.is_set():
+                    self.db_yield.clear()
+                    if self.store.in_tx:
+                        self.store.commit()
                 if self.jobs:
                     self.scan_slice(0.05)
+                if self.store.in_tx and (self.paused or not self.jobs):
+                    self.store.commit()
             except sqlite3.DatabaseError as e:
                 self.store.rollback()
+                self.full_count_due = True
                 msg = str(e)
                 if "malformed" in msg or "not a database" in msg or "corrupt" in msg:
                     jlog.error("index.db is damaged (%s); rebuilding the index" % msg)
@@ -1485,7 +1727,10 @@ class Indexer:
         for t in threads:
             t.join(3)
         try:
-            self.store.rollback()
+            if self.store.in_tx:
+                self.store.commit()
+            else:
+                self.store.rollback()
             db.meta_set(self.conn, "dirty", 0)
             self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
             self.conn.close()
@@ -1526,6 +1771,8 @@ class NetworkThread(threading.Thread):
                     if app.net_jobs:
                         job = app.net_jobs[0]
                 if job is None or app.paused:
+                    if store.in_tx:
+                        store.commit()
                     app.wake_net.wait(60 if job is None else 2)   # its chores are due every 10 min
                     app.wake_net.clear()
                     self.periodic()
@@ -1540,6 +1787,8 @@ class NetworkThread(threading.Thread):
                 jlog.exception("network scan failed")
                 app.stop.wait(5)
         try:
+            if store.in_tx:
+                store.commit()
             conn.close()
         except sqlite3.Error:
             pass
@@ -1590,18 +1839,34 @@ class NetworkThread(threading.Thread):
             app.cancel_jobs(root.path)
             return
         t0 = time.monotonic()
-        store.begin()
+        collected = []
+        dirs = 0
+        done = False
         try:
-            if job.dirs == 0 and job.mode == "deep":
-                conn.execute("UPDATE roots SET state=? WHERE id=? AND state<>?", (db.R_SCANNING, root.id, db.R_COMPLETE))
+            # Crawl and stat SMB shares outside any SQLite write transaction so slow network I/O
+            # never blocks main-thread live events or ContentThread past busy_timeout.
             while job.queue and time.monotonic() - t0 < 0.25 and not app.stop.is_set():
                 did, path, force = job.queue.popleft()
-                job.queue.extend(scanner.visit(did, path, root, job.mode == "deep" or force))
-                job.dirs += 1
+                item = scanner.collect(did, path, root, job.mode == "deep" or force)
+                dirs += 1
+                if item[0] == "subs":
+                    job.queue.extend(item[3])
+                else:
+                    collected.append(item)
             done = not job.queue
-            if done:
-                app._finish(conn, job, root)
-            store.commit()
+            if collected or done:
+                app.request_db_yield()
+                store.begin()
+                if job.dirs == 0 and job.mode == "deep":
+                    conn.execute("UPDATE roots SET state=? WHERE id=? AND state<>?",
+                                 (db.R_SCANNING, root.id, db.R_COMPLETE))
+                for item in collected:
+                    job.queue.extend(scanner.apply_collected(item, root))
+                done = not job.queue
+                if done:
+                    app._finish(conn, job, root)
+                store.commit()
+            job.dirs += dirs
         except RootGone:
             store.rollback()
             root.online = False
@@ -1689,6 +1954,7 @@ class ContentThread(threading.Thread):
                 uid = os.urandom(8).hex()
                 db.meta_set(cdb, "uid", uid)
             if db.meta_get(idx, "content_uid") != uid:
+                app.request_db_yield()
                 idx.execute("BEGIN IMMEDIATE")
                 idx.execute("UPDATE entries SET cstate=1 WHERE cstate=2")
                 db.meta_set(idx, "content_uid", uid)
@@ -1708,13 +1974,16 @@ class ContentThread(threading.Thread):
                     did = self.batch(idx, cdb)
                 if did:
                     app.content_state = "reading" if did > 0 else "idle"
+                    if did > 0:
+                        app.full_count_due = True
                     continue
                 if app.content_state != "idle":
                     app.content_state = "idle"
+                    app.full_count_due = True
                     trim_memory()                        # a long reading run is over: hand freed memory back
                 if not app.paused:
                     self.maybe_terms(idx, cdb)
-                app.wake_content.wait(60 if not app.names_dirty else 10)
+                app.wake_content.wait(60 if (app.paused or not app.names_dirty) else 10)
                 app.wake_content.clear()
             except sqlite3.DatabaseError as e:
                 msg = str(e)
@@ -1748,6 +2017,7 @@ class ContentThread(threading.Thread):
         cdb.execute("BEGIN IMMEDIATE")
         cdb.executemany("DELETE FROM cfts WHERE rowid=?", [(i,) for i in ids])
         cdb.execute("COMMIT")
+        self.app.request_db_yield()
         idx.execute("BEGIN IMMEDIATE")
         idx.executemany("DELETE FROM gone WHERE id=?", [(i,) for i in ids])
         idx.execute("COMMIT")
@@ -1814,6 +2084,7 @@ class ContentThread(threading.Thread):
         except BaseException:
             cdb.execute("ROLLBACK")
             raise
+        app.request_db_yield()
         idx.execute("BEGIN IMMEDIATE")
         try:
             # only when the file is still the one that was read; otherwise it stays pending

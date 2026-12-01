@@ -930,9 +930,13 @@ class HotspotPage(Page):
 
     def _edit(self, then_on=False):
         st = self._state()
+        if st["profile"] is not None and getattr(self, "_pw_for", None) != st["profile"]["path"]:
+            self._pw_for = st["profile"]["path"]
+            self._pw = actions.hotspot_password(self.ctl.client, self.ctl.snap)
         name = (st["profile"] or {}).get("ssid") or ""
         band = (st["profile"] or {}).get("band") or ""
-        d = HotspotDialog(self, name, self._pw if st["profile"] else "", band)
+        unreadable = bool(st["profile"] is not None and not self._pw)
+        d = HotspotDialog(self, name, self._pw if st["profile"] else "", band, unreadable=unreadable)
 
         def saved(r):
             if r != QDialog.DialogCode.Accepted:
@@ -966,7 +970,9 @@ class HotspotPage(Page):
         self.source.setText(("%s (%s)" % (src.get("connection_id") or src["iface"], model.kind_word(src["kind"]))) if src
                             else "No Internet connection to share right now.")
         prof = st["profile"]
-        if prof is not None and getattr(self, "_pw_for", None) != prof["path"]:
+        if prof is None:
+            self._pw, self._pw_for = "", None
+        elif getattr(self, "_pw_for", None) != prof["path"]:
             self._pw_for = prof["path"]                  # read once per profile (and again after Edit)
             self._pw = actions.hotspot_password(self.ctl.client, self.ctl.snap)
         pw = self._pw if self.show_pw.isChecked() else ("•" * len(self._pw) if self._pw else "(not readable here)")
@@ -986,10 +992,11 @@ class HotspotPage(Page):
 
 
 class HotspotDialog(QDialog):
-    def __init__(self, parent, name, password, band):
+    def __init__(self, parent, name, password, band, unreadable=False):
         QDialog.__init__(self, parent)
         from PyQt6.QtWidgets import QComboBox, QFormLayout, QLineEdit
         from .widgets import KeyField
+        self.unreadable = bool(unreadable)
         self.setWindowTitle("Edit network info")
         lay = QVBoxLayout(self)
         lay.addWidget(label("Edit network info", "sectionTitle"))
@@ -997,7 +1004,10 @@ class HotspotDialog(QDialog):
         self.name = QLineEdit(name or self.default_name())
         self.name.setAccessibleName("Network name")
         self.pw = KeyField()
-        self.pw.edit.setText(password or wifi.random_password())
+        if self.unreadable and not password:
+            self.pw.edit.setPlaceholderText("Leave blank to keep current password")
+        else:
+            self.pw.edit.setText(password or wifi.random_password())
         self.band = QComboBox()
         for key, text in wifi.BANDS:
             self.band.addItem(text, key)
@@ -1029,7 +1039,8 @@ class HotspotDialog(QDialog):
         return self.pw.text()
 
     def _ok(self):
-        bad = wifi.check_hotspot(self.name.text().strip(), self.pw.text(), self.band.currentData())
+        bad = wifi.check_hotspot(self.name.text().strip(), self.pw.text(), self.band.currentData(),
+                                 allow_empty_password=self.unreadable)
         if bad:
             self.err.setText(bad[1])
             return

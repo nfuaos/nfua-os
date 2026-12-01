@@ -49,7 +49,10 @@ def main():
     ap.add_argument("--root", required=True)
     ap.add_argument("--stop-pid", type=int, default=0)
     ap.add_argument("--idle", type=float, default=3600)
+    ap.add_argument("--version", default="")
     a = ap.parse_args()
+    if a.version:
+        ih.VERSION = a.version
     if "/run/" in a.bus or "system_bus_socket" in a.bus:
         print("refused: that is the system bus", file=sys.stderr)
         return 2

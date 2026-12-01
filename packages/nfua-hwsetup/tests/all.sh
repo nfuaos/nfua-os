@@ -30,6 +30,7 @@ step user      nfua_noscreen python3 tests/test_user.py
 step routeheal nfua_noscreen python3 tests/test_routeheal.py
 step distro    nfua_noscreen python3 tests/test_distro.py
 step firstboot nfua_noscreen python3 tests/test_firstboot.py
+step boot      nfua_noscreen python3 tests/test_boot.py
 step helper    nfua_noscreen python3 tests/test_helper.py
 step grubname  nfua_noscreen python3 tests/test_grubname.py
 step package   nfua_noscreen python3 tests/test_package.py

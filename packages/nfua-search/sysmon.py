@@ -6,6 +6,18 @@ import os
 import time
 
 
+def _load_gameactive():
+    try:
+        import libpath  # noqa: F401
+        from nfua_common import gameactive
+        return gameactive
+    except Exception:
+        return None
+
+
+_gameactive = _load_gameactive()
+
+
 class CpuMeter:
     """Share of all CPU time that was not idle since the previous call (0..100)."""
 
@@ -112,6 +124,8 @@ class Fullscreen:
             self.x.XFree(prop)
 
     def active(self):
+        if _gameactive is not None:
+            return _gameactive.is_game_in_front()
         if not self._open():
             return False
         try:

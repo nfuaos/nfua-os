@@ -327,6 +327,9 @@ def test_sandbox():
     t.eq(binds, [os.path.realpath(os.path.join(folder, "prefix")), os.path.realpath(os.path.join(folder, "game"))],
          "only prefix/ and game/ writable")
     t.ok(os.path.realpath(TOOL) in [a[i + 1] for i, x in enumerate(a) if x == "--ro-bind"], "the tool shown read only")
+    ro = [a[i + 1] for i, x in enumerate(a) if x == "--ro-bind"]
+    t.ok(os.path.realpath(f) in ro, "the installer exe itself is bound read only inside bwrap", ro)
+    t.ok(os.path.realpath(os.path.join(HOME, "Downloads")) not in ro, "... without exposing whole Downloads")
     t.ok(all(c["sandbox"] == "1" for c in calls("proton")), "the stand-in tool ran inside")
     text = open(os.path.join(folder, "launch.sh")).read()
     t.ok("bwrap" in text and "--unshare-net" in text and "--tmpfs" in text, "launch.sh starts it sandboxed")

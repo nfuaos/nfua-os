@@ -82,6 +82,30 @@ static bool isOurProcess(pid_t pid)
     return false;
 }
 
+static char procStateChar(pid_t pid)
+{
+    char path[64], buf[1024];
+    snprintf(path, sizeof path, "/proc/%d/stat", int(pid));
+    if (U::readFile(path, buf, sizeof buf) <= 0)
+        return '\0';
+    const char *close = strrchr(buf, ')');
+    return (close && close[1] == ' ' && close[2]) ? close[2] : '\0';
+}
+
+static bool busyFileActive(const std::string &busyPath, pid_t pid)
+{
+    const int fd = ::open(busyPath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    char buf[64]{};
+    const ssize_t n = ::read(fd, buf, sizeof buf - 1);
+    ::close(fd);
+    if (n <= 0)
+        return false;
+    buf[n] = '\0';
+    return atol(buf) == long(pid);
+}
+
 // Passes `cmd` to the running instance. 0 = done (reply in *reply), 1 = nobody is running,
 // 2 = the running copy was frozen and has been removed.
 static int askOne(const std::string &path, const std::string &cmd, std::string *reply)
@@ -105,35 +129,52 @@ static int askOne(const std::string &path, const std::string &cmd, std::string *
         return 1;
     }
     // A healthy instance answers within milliseconds (showing the window: after its first
-    // paint). No answer in 2.5 s = frozen: nobody should have to wait longer for a task manager.
+    // paint). No answer in 2.5 s = frozen, UNLESS a modal/background analysis job is active
+    // and the process is not stopped/dead.
     std::string data;
     const qint64 deadline = nowNs() + 2500000000LL;
     bool closed = false;
-    while (data.find('\n') == std::string::npos) {
-        const int left = int((deadline - nowNs()) / 1000000);
-        if (left <= 0)
-            break;
+    auto readMore = [&](int waitMs) -> bool {
         struct pollfd pfd{fd, POLLIN, 0};
-        if (::poll(&pfd, 1, left) <= 0)
-            continue;
+        if (::poll(&pfd, 1, waitMs) <= 0)
+            return false;
         char buf[65536];
         const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
         if (n <= 0) {
             closed = true;
-            break;
+            return false;
         }
         data.append(buf, size_t(n));
+        return true;
+    };
+    while (data.find('\n') == std::string::npos && !closed) {
+        const int left = int((deadline - nowNs()) / 1000000);
+        if (left <= 0)
+            break;
+        readMore(left);
+    }
+    const std::string busyPath = path + ".busy";
+    if (data.empty() && !closed && cred.pid > 0 && isOurProcess(cred.pid)) {
+        const qint64 busyDeadline = nowNs() + 15000000000LL;
+        while (data.find('\n') == std::string::npos && !closed && nowNs() < busyDeadline) {
+            const char st = procStateChar(cred.pid);
+            if (st == 'T' || st == 't' || st == 'Z' || st == '\0' || !busyFileActive(busyPath, cred.pid))
+                break;
+            readMore(200);
+        }
+        if (data.empty() && !closed) {
+            const char st = procStateChar(cred.pid);
+            if (st != 'T' && st != 't' && st != 'Z' && st != '\0' && busyFileActive(busyPath, cred.pid)) {
+                ::close(fd);
+                *reply = "ok busy";
+                return 0;                       // never SIGKILL an active modal/analysis instance
+            }
+        }
     }
     // Test replies can be long: read until the other side closes.
     while (!closed && data.find('\n') != std::string::npos) {
-        struct pollfd pfd{fd, POLLIN, 0};
-        if (::poll(&pfd, 1, 200) <= 0)
+        if (!readMore(200))
             break;
-        char buf[65536];
-        const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
-        if (n <= 0)
-            break;
-        data.append(buf, size_t(n));
     }
     ::close(fd);
     if (!data.empty()) {
@@ -150,6 +191,7 @@ static int askOne(const std::string &path, const std::string &cmd, std::string *
         for (int i = 0; i < 80 && ::kill(cred.pid, 0) == 0; ++i)
             ::usleep(25000);
         ::unlink(path.c_str());
+        ::unlink(busyPath.c_str());
         return 2;
     }
     return 1;
@@ -979,7 +1021,6 @@ int main(int argc, char *argv[])
     } else {
         w.updateDemand();
     }
-    Ctl::boostOwnPriority();
     QTimer::singleShot(4000, &app, [] { malloc_trim(0); });    // hand back what start-up needed
     const int rc = app.exec();
     U::cfg().saveNow();
@@ -987,5 +1028,6 @@ int main(int argc, char *argv[])
     // not be able to hold up the exit.
     fflush(nullptr);
     ::unlink(sock.c_str());
+    ::unlink((sock + ".busy").c_str());
     _exit(rc);
 }

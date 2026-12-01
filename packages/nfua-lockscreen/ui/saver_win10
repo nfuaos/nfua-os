@@ -1,8 +1,1 @@
-#!/bin/sh
-# xsecurelock saver module (the name must start with saver_): the lock-screen look.
-# If this dies, xsecurelock's black cover stays and the PC stays locked.
-# First, before Python starts: "<UI socket>.pid" = this pid (exec keeps it), so auth_nfua knows a
-# UI is on its way and waits for it boundedly instead of falling back to the plain prompt (a key
-# right after waking can come before the thawed UI listens).
-[ -n "${NFUA_LOCK_UI_SOCK:-}" ] && (umask 077; echo $$ > "$NFUA_LOCK_UI_SOCK.pid") 2>/dev/null
-exec /usr/bin/python3 "$(dirname "$(realpath "$0")")/lockui.py" --saver
+saver_nfua

@@ -85,7 +85,7 @@ class World:
     def env(self, **extra):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTIGRAVITY_", "AGY_"))}
         e.update(PATH=STANDINS + ":" + os.environ.get("PATH", "/usr/bin:/bin"), STANDIN_LOG=self.log,
-                 STANDIN_ROOT=self.folder)
+                 STANDIN_ROOT=self.folder, STANDIN_BLKID="UUID=1111\nUUID=2222\n")
         e.update(extra)
         return e
 

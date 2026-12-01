@@ -40,12 +40,13 @@ def check(name, ok, detail=""):
 import config  # noqa: E402
 
 OLD_PINS = ["nfua-explorer", "google-chrome-canary", "google-chrome", "nfua-settings"]     # 5e8d489
-NEW_PINS = ["nfua-explorer", "nfua-install", "nfua-settings"]
+NEW_PINS = ["nfua-explorer", "firefox", "nfua-install", "nfua-settings"]
 
-check("default pins: File Explorer, App Installer, Settings", config.DEFAULTS["tasks"]["pinned"] == NEW_PINS,
+check("default pins: File Explorer, Firefox, App Installer, Settings", config.DEFAULTS["tasks"]["pinned"] == NEW_PINS,
       config.DEFAULTS["tasks"]["pinned"])
-check("... no browser launcher among them",
-      not [p for p in config.DEFAULTS["tasks"]["pinned"] if "chrom" in p or "firefox" in p or "browser" in p])
+check("... stale google-chrome-canary removed and firefox included",
+      "google-chrome-canary" not in config.DEFAULTS["tasks"]["pinned"]
+      and "firefox" in config.DEFAULTS["tasks"]["pinned"])
 check("... App Installer is nfua-install's menu entry id (nfua-install.desktop)", "nfua-install" in NEW_PINS)
 os.makedirs(os.environ["NFUA_TASKBAR_CONFIG_DIR"], exist_ok=True)
 check("(the test's config folder is empty)", not os.path.exists(config.CONFIG_FILE), config.CONFIG_FILE)

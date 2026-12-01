@@ -729,18 +729,21 @@ def restore_reset_backup(client, folder, created=(), full=None, run=None):
         except NMError as e:
             if e.kind == "Refused":
                 raise
-    have = set()
+    have = {}
     for path in client.profiles():
         try:
-            have.add(client.profile(path).uuid)
+            have[client.profile(path).uuid] = path
         except NMError:
             pass
     added = 0
     for p in man["profiles"]:
-        if p["uuid"] in have:
+        uid = p["uuid"]
+        if uid in have:
+            if full and uid in full:
+                client.update_profile(have[uid], full[uid])
             continue
-        if full and p["uuid"] in full:
-            client.add_profile(full[p["uuid"]])
+        if full and uid in full:
+            client.add_profile(full[uid])
             added += 1
             continue
         with open(os.path.join(folder, p["file"])) as f:
@@ -1109,10 +1112,11 @@ def hotspot_tier(snap):
 
 def hotspot_save(client, snap, name, password, band=""):
     """Create the hotspot profile, or change name / password / band of the existing one. Returns its path."""
-    bad = wifi.check_hotspot(name, password, band)
+    prof = hotspot_find(snap)
+    keep_pw = prof is not None and (password is None or password == "")
+    bad = wifi.check_hotspot(name, password, band, allow_empty_password=keep_pw)
     if bad:
         raise NMError("Invalid", bad[1])
-    prof = hotspot_find(snap)
     dev = hotspot_device(snap)
     if prof is None:
         raw = Profile.from_plain(wifi.hotspot_profile(name, password, band, dev["iface"] if dev else "")).raw
@@ -1121,8 +1125,9 @@ def hotspot_save(client, snap, name, password, band=""):
         return path
     p = client.profile(prof["path"])
     journal.save_backup(p)
-    ch = {"802-11-wireless": {"ssid": name.encode("utf-8"), "band": band if band else DELETE},
-          "802-11-wireless-security": {"psk": password, "psk-flags": 0}}
+    ch = {"802-11-wireless": {"ssid": name.encode("utf-8"), "band": band if band else DELETE}}
+    if not keep_pw:
+        ch["802-11-wireless-security"] = {"psk": password, "psk-flags": 0}
     client.update_profile(prof["path"], p.changed(ch))
     journal.log("hotspot", name, "changed")
     return prof["path"]

@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import sys
+import tempfile
 import threading
 
 from PyQt6.QtCore import QEvent, QObject, QSize, Qt, QTimer, pyqtSignal
@@ -12,7 +13,6 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
-    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
@@ -35,7 +35,7 @@ from PyQt6.QtWidgets import (
 )
 
 from nfua_common import instance, scale
-from nfua_common.qt import accesskeys, crash, svgpaint, widgets
+from nfua_common.qt import accesskeys, crash, filedialog, svgpaint, widgets
 from nfua_common.qt import assets as qassets
 from nfua_common.qt import mode as qmode
 from nfua_common.qt import winstate as qws
@@ -211,6 +211,12 @@ def _fit_btn(btn, lk, obj_name=None):
 class WorkerBridge(QObject):
     ram_progress = pyqtSignal(int, int)
     ram_done = pyqtSignal(object)
+    tab1_done = pyqtSignal(int, object, object)
+    tab2_done = pyqtSignal(int, object)
+    tab3_done = pyqtSignal(int, object)
+    tab4_done = pyqtSignal(int, object)
+    tab5_done = pyqtSignal(int, object)
+    action_done = pyqtSignal(str, object)
 
 
 class SystemCheckWindow(QMainWindow):
@@ -221,11 +227,20 @@ class SystemCheckWindow(QMainWindow):
         self.mode_follow = mode_follow
         self.cfg = settings.load()
         self.data = {}
+        self._closing = False
+        self._tab_gen = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+        self._scans_inflight = 0
         self._ram_cancel = False
         self._ram_running = False
         self.bridge = WorkerBridge(self)
         self.bridge.ram_progress.connect(self._on_ram_progress)
         self.bridge.ram_done.connect(self._on_ram_done)
+        self.bridge.tab1_done.connect(self._on_tab1_done)
+        self.bridge.tab2_done.connect(self._on_tab2_done)
+        self.bridge.tab3_done.connect(self._on_tab3_done)
+        self.bridge.tab4_done.connect(self._on_tab4_done)
+        self.bridge.tab5_done.connect(self._on_tab5_done)
+        self.bridge.action_done.connect(self._on_action_done)
 
         self.setWindowTitle(DISPLAY_NAME)
         self.setWindowIcon(app_icon())
@@ -321,6 +336,13 @@ class SystemCheckWindow(QMainWindow):
         if ev.type() == QEvent.Type.StyleChange and hasattr(self, "nav"):
             self.restyle_icons()
         super().changeEvent(ev)
+
+    def closeEvent(self, ev):
+        self._closing = True
+        super().closeEvent(ev)
+
+    def is_scanning(self):
+        return self._scans_inflight > 0
 
     def _on_tab_changed(self, idx):
         if 0 <= idx < self.stack.count():
@@ -500,7 +522,7 @@ class SystemCheckWindow(QMainWindow):
         self.btn_scan_storage = _fit_btn(QPushButton("Check SMART && Packages"), lk, "secondary")
         self.btn_scan_storage.clicked.connect(lambda: self.refresh_tab4(run_smart=True))
         srow.addWidget(self.btn_scan_storage)
-        self.btn_repair_pkg = _fit_btn(QPushButton("Repair Packages (Polkit)"), lk, "secondary")
+        self.btn_repair_pkg = _fit_btn(QPushButton("Repair Packages"), lk, "secondary")
         self.btn_repair_pkg.clicked.connect(self._repair_packages)
         srow.addWidget(self.btn_repair_pkg)
         ls.addLayout(srow)
@@ -524,7 +546,7 @@ class SystemCheckWindow(QMainWindow):
         self.btn_ram_cancel.clicked.connect(self._cancel_ram_test)
         rbtns.addWidget(self.btn_ram_cancel)
 
-        self.btn_boot_memtest = _fit_btn(QPushButton("Restart && Run Full Boot Memory Test"), lk, "danger")
+        self.btn_boot_memtest = _fit_btn(QPushButton("Boot Memory Test && Instructions"), lk, "danger")
         self.btn_boot_memtest.clicked.connect(self._trigger_boot_memtest)
         rbtns.addWidget(self.btn_boot_memtest)
         rbtns.addStretch(1)
@@ -621,7 +643,38 @@ class SystemCheckWindow(QMainWindow):
         v.addStretch(1)
         self.stack.addWidget(_wrap_scroll(body))
 
-    # ---------------------------------------------------------------- Refreshes
+    # ---------------------------------------------------------------- Refreshes (off the UI thread)
+    def _begin_scan(self, tab_num, btn=None):
+        self._tab_gen[tab_num] += 1
+        gen = self._tab_gen[tab_num]
+        self._scans_inflight += 1
+        self.scan_btn.setEnabled(False)
+        self.scan_btn.setText("Scanning…")
+        if btn is not None:
+            btn.setEnabled(False)
+        return gen
+
+    def _end_scan(self, btn=None):
+        self._scans_inflight = max(0, self._scans_inflight - 1)
+        if btn is not None:
+            btn.setEnabled(True)
+        if self._scans_inflight == 0:
+            self.scan_btn.setEnabled(True)
+            self.scan_btn.setText("Run All Checks")
+
+    def _launch_tab_worker(self, tab_num, btn, fn, emit_fn):
+        gen = self._begin_scan(tab_num, btn)
+
+        def worker():
+            try:
+                res = fn()
+            except Exception as e:
+                res = {"__scan_error": str(e)}
+            if not self._closing:
+                emit_fn(gen, res)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def run_all_scans(self):
         self.refresh_tab1()
         self.refresh_tab2()
@@ -630,8 +683,28 @@ class SystemCheckWindow(QMainWindow):
         self.refresh_tab5()
 
     def refresh_tab1(self):
-        proc = processes.scan()
-        hw_aud = hw_audit.scan()
+        self.proc_summary.setText("Scanning processes and gaming hardware…")
+        self._launch_tab_worker(
+            1,
+            self.btn_scan_procs,
+            lambda: (processes.scan(), hw_audit.scan()),
+            lambda gen, res: self.bridge.tab1_done.emit(
+                gen,
+                None if isinstance(res, dict) and "__scan_error" in res else res[0],
+                res if isinstance(res, dict) and "__scan_error" in res else res[1],
+            ),
+        )
+
+    def _on_tab1_done(self, gen, proc, hw_aud):
+        if self._closing:
+            return
+        self._end_scan(self.btn_scan_procs)
+        if gen != self._tab_gen[1]:
+            return
+        if proc is None:
+            err = (hw_aud or {}).get("__scan_error", "Scan failed.")
+            self.proc_summary.setText("Scan failed: %s" % err)
+            return
         self.data["processes"] = proc
         self.data["hw_audit"] = hw_aud
 
@@ -670,7 +743,24 @@ class SystemCheckWindow(QMainWindow):
         self.hw_audit_table.fit_columns()
 
     def refresh_tab2(self):
-        gd = gpu_display.scan(include_display_links=True)
+        if not self.gpu_info_lbl.text():
+            self.gpu_info_lbl.setText("Scanning graphics, display links, and VRAM health…")
+        self._launch_tab_worker(
+            2,
+            self.btn_scan_gpu,
+            lambda: gpu_display.scan(include_display_links=True),
+            self.bridge.tab2_done.emit,
+        )
+
+    def _on_tab2_done(self, gen, gd):
+        if self._closing:
+            return
+        self._end_scan(self.btn_scan_gpu)
+        if gen != self._tab_gen[2]:
+            return
+        if "__scan_error" in gd:
+            self.gpu_info_lbl.setText("Graphics scan failed: %s" % gd["__scan_error"])
+            return
         self.data["gpu_display"] = gd
         card_names = ", ".join("%s (%s)" % (c["name"], c["driver"] or "none") for c in gd["cards"]) or "None"
         lines = [
@@ -723,7 +813,27 @@ class SystemCheckWindow(QMainWindow):
         self.disp_table.fit_columns()
 
     def refresh_tab3(self, probe_internet=False):
-        an = audio_net.scan(probe_internet=probe_internet)
+        if probe_internet:
+            self.net_lbl.setText("Testing link, gateway, DNS, and internet reachability…")
+        elif not self.audio_lbl.text():
+            self.audio_lbl.setText("Scanning audio stack…")
+            self.net_lbl.setText("Scanning network configuration…")
+        self._launch_tab_worker(
+            3,
+            self.btn_probe_net,
+            lambda: audio_net.scan(probe_internet=probe_internet),
+            self.bridge.tab3_done.emit,
+        )
+
+    def _on_tab3_done(self, gen, an):
+        if self._closing:
+            return
+        self._end_scan(self.btn_probe_net)
+        if gen != self._tab_gen[3]:
+            return
+        if "__scan_error" in an:
+            self.net_lbl.setText("Audio/network scan failed: %s" % an["__scan_error"])
+            return
         self.data["audio_net"] = an
         aud = an["audio"]
         alines = [
@@ -761,7 +871,24 @@ class SystemCheckWindow(QMainWindow):
         self.net_lbl.setText("\n".join(nlines))
 
     def refresh_tab4(self, run_smart=False):
-        sm = storage_mem.scan(run_smart=run_smart)
+        if run_smart or not self.storage_lbl.text():
+            self.storage_lbl.setText("Scanning storage, SMART, and package health…")
+        self._launch_tab_worker(
+            4,
+            self.btn_scan_storage,
+            lambda: storage_mem.scan(run_smart=run_smart),
+            self.bridge.tab4_done.emit,
+        )
+
+    def _on_tab4_done(self, gen, sm):
+        if self._closing:
+            return
+        self._end_scan(self.btn_scan_storage)
+        if gen != self._tab_gen[4]:
+            return
+        if "__scan_error" in sm:
+            self.storage_lbl.setText("Storage/memory scan failed: %s" % sm["__scan_error"])
+            return
         self.data["storage_mem"] = sm
         st = sm["storage"]
         pkg = sm["packages"]
@@ -784,9 +911,10 @@ class SystemCheckWindow(QMainWindow):
 
         ram = sm["ram"]
         dmi = ram["dmi"]
+        avail = "%d MB" % ram["available_mb"] if ram.get("available_mb") is not None else "Unknown"
         rlines = [
-            "Total RAM: %d MB | Available: %d MB | Channel mode: %s" % (
-                ram["total_mb"], ram["available_mb"], dmi.get("channel_mode"),
+            "Total RAM: %d MB | Available: %s | Channel mode: %s" % (
+                ram["total_mb"], avail, dmi.get("channel_mode"),
             ),
             "Tier 1 Health: EDAC CE=%d UE=%d | OOM kills=%d | MCE logs=%d | Boot memtest86+: %s" % (
                 ram["edac_ce"], ram["edac_ue"], ram["oom_kills"], len(ram["mce_errors"]),
@@ -798,13 +926,32 @@ class SystemCheckWindow(QMainWindow):
         self.ram_lbl.setText("\n".join(rlines))
 
     def refresh_tab5(self):
-        sh = shell_report.scan()
+        if not self.shell_lbl.text():
+            self.shell_lbl.setText("Running shell integrity checks…")
+        self._launch_tab_worker(
+            5,
+            self.btn_doctor,
+            shell_report.scan,
+            self.bridge.tab5_done.emit,
+        )
+
+    def _on_tab5_done(self, gen, sh):
+        if self._closing:
+            return
+        self._end_scan(self.btn_doctor)
+        if gen != self._tab_gen[5]:
+            return
+        if "__scan_error" in sh:
+            self.shell_lbl.setText("Shell check failed: %s" % sh["__scan_error"])
+            return
         self.data["shell"] = sh
         doc = sh["doctor"]
         fu = sh["failed_units"]
+        stopped = doc.get("stopped_residents") or []
         lines = [
             "nfua-shell --doctor: %s" % doc["summary"],
             "Failed systemd units: user=%s | system=%s" % (fu["user"] or "none", fu["system"] or "none"),
+            "Stopped shell residents: %s" % (", ".join(stopped) if stopped else "none"),
             "Recent crash logs (~/.cache/nfua/*/crash.log): %d app(s)" % len(sh["crashes"]),
         ]
         self.shell_lbl.setText("\n".join(lines))
@@ -876,6 +1023,31 @@ class SystemCheckWindow(QMainWindow):
                 )
             )
 
+    def _run_async_action(self, kind, fn, buttons=()):
+        for b in buttons:
+            b.setEnabled(False)
+
+        def worker():
+            try:
+                res = fn()
+            except Exception as e:
+                res = {"ok": False, "message": str(e)}
+            if not self._closing:
+                self.bridge.action_done.emit(kind, res)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_action_done(self, kind, res):
+        if self._closing:
+            return
+        for b in (self.btn_restart_audio, self.btn_flush_dns, self.btn_restart_svc):
+            b.setEnabled(True)
+        QMessageBox.information(self, DISPLAY_NAME, res.get("message", "Done."))
+        if kind in ("restart_audio", "flush_dns"):
+            self.refresh_tab3()
+        elif kind == "restart_shell":
+            self.refresh_tab5()
+
     def _restart_audio(self):
         why = safety.gate()
         if why:
@@ -888,34 +1060,22 @@ class SystemCheckWindow(QMainWindow):
             QMessageBox.StandardButton.No,
         )
         if ans == QMessageBox.StandardButton.Yes:
-            res = audio_net.restart_audio_stack()
-            QMessageBox.information(self, DISPLAY_NAME, res["message"])
-            self.refresh_tab3()
+            self._run_async_action("restart_audio", audio_net.restart_audio_stack, (self.btn_restart_audio,))
 
     def _flush_dns(self):
         why = safety.gate()
         if why:
             QMessageBox.warning(self, DISPLAY_NAME, why)
             return
-        res = audio_net.flush_dns()
-        QMessageBox.information(self, DISPLAY_NAME, res["message"])
-        self.refresh_tab3()
+        self._run_async_action("flush_dns", audio_net.flush_dns, (self.btn_flush_dns,))
 
     def _repair_packages(self):
         why = safety.gate(root=True)
         if why:
             QMessageBox.warning(self, DISPLAY_NAME, why)
             return
-        ans = QMessageBox.question(
-            self, DISPLAY_NAME,
-            "Run administrator package repair (dpkg --configure -a & apt-get install -f)? You will be prompted for your password.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ans == QMessageBox.StandardButton.Yes:
-            res = storage_mem.repair_packages()
-            QMessageBox.information(self, DISPLAY_NAME, res["message"])
-            self.refresh_tab4()
+        res = storage_mem.repair_packages()
+        QMessageBox.information(self, DISPLAY_NAME, res["message"])
 
     def _start_ram_test(self):
         if self._ram_running:
@@ -956,45 +1116,43 @@ class SystemCheckWindow(QMainWindow):
         if why:
             QMessageBox.warning(self, DISPLAY_NAME, why)
             return
-        entry = storage_mem.find_memtest_grub_entry()
-        if not entry:
-            QMessageBox.information(
-                self, DISPLAY_NAME,
-                "No memtest86+ GRUB entry was found. Install the 'memtest86+' package first.",
-            )
-            return
-        ans = QMessageBox.warning(
-            self, DISPLAY_NAME,
-            "Restart and run a full hardware memory test (%s) on the next boot?\n\n"
-            "Your PC will boot into memtest86+ once and automatically return to NFUA OS on the following boot." % entry,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ans == QMessageBox.StandardButton.Yes:
-            res = storage_mem.trigger_boot_memtest(reboot_now=True)
-            QMessageBox.information(self, DISPLAY_NAME, res["message"])
+        res = storage_mem.trigger_boot_memtest(reboot_now=True)
+        QMessageBox.information(self, DISPLAY_NAME, res["message"])
 
     def _restart_failed_service(self):
         why = safety.gate()
         if why:
             QMessageBox.warning(self, DISPLAY_NAME, why)
             return
-        fu = (self.data.get("shell") or {}).get("failed_units") or {}
+        sh = self.data.get("shell") or {}
+        fu = sh.get("failed_units") or {}
         user_failed = fu.get("user") or []
-        if not user_failed:
-            QMessageBox.information(self, DISPLAY_NAME, "No failed user systemd units detected.")
+        doc = sh.get("doctor") or {}
+        stopped_residents = doc.get("stopped_residents") or []
+        if user_failed:
+            target = user_failed[0]
+            prompt = "Restart failed user unit '%s'?" % target
+        elif stopped_residents:
+            target = stopped_residents[0]
+            prompt = "Restart stopped shell service '%s'?" % target
+        else:
+            QMessageBox.information(
+                self, DISPLAY_NAME,
+                "No failed user systemd units or stopped shell services detected.",
+            )
             return
-        unit = user_failed[0]
         ans = QMessageBox.question(
             self, DISPLAY_NAME,
-            "Restart failed user unit '%s'?" % unit,
+            prompt,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if ans == QMessageBox.StandardButton.Yes:
-            res = shell_report.restart_shell_service(unit)
-            QMessageBox.information(self, DISPLAY_NAME, res["message"])
-            self.refresh_tab5()
+            self._run_async_action(
+                "restart_shell",
+                lambda t=target: shell_report.restart_shell_service(t),
+                (self.btn_restart_svc,),
+            )
 
     def _on_watchdog_toggled(self, checked):
         why = safety.gate()
@@ -1023,22 +1181,44 @@ class SystemCheckWindow(QMainWindow):
 
     def _copy_support_report(self):
         if not self.data:
-            self.run_all_scans()
+            if not self.is_scanning():
+                self.run_all_scans()
+            QMessageBox.information(self, DISPLAY_NAME, "Diagnostics are scanning; please try again in a moment.")
+            return
         text = shell_report.build_support_report(self.data)
         QApplication.clipboard().setText(text)
         QMessageBox.information(self, DISPLAY_NAME, "Privacy-scrubbed Support Report copied to clipboard.")
 
     def _save_support_report(self):
         if not self.data:
-            self.run_all_scans()
+            if not self.is_scanning():
+                self.run_all_scans()
+            QMessageBox.information(self, DISPLAY_NAME, "Diagnostics are scanning; please try again in a moment.")
+            return
         text = shell_report.build_support_report(self.data)
-        out_path, _ = QFileDialog.getSaveFileName(
-            self, "Save Support Report", "nfua-syscheck-report.txt", "Text files (*.txt);;All files (*)"
+        out_path = filedialog.save(
+            self,
+            "Save Support Report",
+            name="nfua-syscheck-report.txt",
+            filters="Text files (*.txt);;All files (*)",
         )
         if not out_path:
             return
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(text)
+        parent = os.path.dirname(os.path.abspath(out_path)) or "."
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".syscheck-report-", dir=parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp_path, out_path)
+        except OSError as e:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            QMessageBox.warning(self, DISPLAY_NAME, "Could not save Support Report: %s" % e)
+            return
         QMessageBox.information(self, DISPLAY_NAME, "Saved Support Report to %s" % out_path)
 
 

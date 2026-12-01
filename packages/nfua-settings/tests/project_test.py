@@ -26,6 +26,7 @@ sys.path.insert(0, HERE)
 import wire  # noqa: E402,F401
 from nfua_common import testing  # noqa: E402
 os.environ["PATH"] = W + "/bin:" + os.environ["PATH"]
+os.environ["NFUA_SETTINGS_ROOT"] = W + "/root"
 os.environ["NFUA_SETTINGS_PROJECT_SERVER"] = W + "/run/project-test.sock"
 import fixtures  # noqa: E402
 fixtures.seed(W)
@@ -48,7 +49,7 @@ TV_MODES = [[3840, 2160, 60.0], [3840, 2160, 59.94], [3840, 2160, 30.0], [1920, 
             [1920, 1080, 59.94], [1280, 720, 60.0]]
 SMALL_MODES = [[1920, 1080, 60.0], [1920, 1080, 74.97], [1280, 1024, 60.02]]
 META0 = ("id=50, switchable=yes, source=xconfig :: DPY-0: 3840x2160_160 @3840x2160 +0+0 "
-         "{AllowGSYNCCompatible=Off, ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0}")
+         "{ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0}")
 CHANGERS = ("xrandr --output", "nvidia-settings -a", "gsync")
 
 
@@ -155,8 +156,8 @@ p = project.plan("extend", r["outs"], r["main"])
 check("Extend plan: main kept at 3840x2160 160, TV at its preferred 3840x2160 60 to the right",
       [(e["output"], e["w"], e["h"], e["r"], e["x"]) for e in p] == [("HDMI-0", 3840, 2160, 160, 0), ("DP-0", 3840, 2160, 60, 3840)], str(p))
 mm = project.metamode_of(p)
-check("its metamode: two entries, each with AllowGSYNCCompatible=Off", len(display.meta_entries(mm)) == 2
-      and all(display.TOKEN in e for e in display.meta_entries(mm)), mm)
+check("its metamode: two entries, fresh distro omits AllowGSYNCCompatible=Off", len(display.meta_entries(mm)) == 2
+      and all(display.TOKEN not in e for e in display.meta_entries(mm)), mm)
 
 k, m0 = len(calls()), len(metas())
 res = run_apply("extend", "kept")
@@ -180,8 +181,8 @@ check("... reads as Second screen only, the main screen is still HDMI-0 (remembe
 res = run_apply("pc", "kept")
 check("PC screen only from there: the main screen back at its remembered 160 Hz, the TV off",
       res == "kept" and lit() == {"HDMI-0": ([3840, 2160, 159.98], [0, 0])}, "%s %s" % (res, lit()))
-check("... the metamode names only HDMI-0, 3840x2160_160 with the token", metas()[-1].startswith("HDMI-0: 3840x2160_160 ")
-      and display.TOKEN in metas()[-1] and "DP-0" not in metas()[-1], metas()[-1])
+check("... the metamode names only HDMI-0, 3840x2160_160", metas()[-1].startswith("HDMI-0: 3840x2160_160 ")
+      and display.TOKEN not in metas()[-1] and "DP-0" not in metas()[-1], metas()[-1])
 
 # ---- Revert pressed / nobody answers
 res = run_apply("extend", "revert")
@@ -191,7 +192,7 @@ res = run_apply("extend", None, seconds=1)
 check("Extend, no answer (a black screen answers nothing): the helper puts the old layout back by itself",
       res == "reverted" and set(lit()) == {"HDMI-0"} and lit()["HDMI-0"][0] == [3840, 2160, 159.98], "%s %s" % (res, lit()))
 check("... after its countdown (not at once)", time.monotonic() - t0 >= 1.0, "%.2f" % (time.monotonic() - t0))
-check("... the metamode put back carries the token", display.TOKEN in state()["nv"]["CurrentMetaMode"], state()["nv"]["CurrentMetaMode"])
+check("... the metamode put back stays restored", "3840x2160_160" in state()["nv"]["CurrentMetaMode"], state()["nv"]["CurrentMetaMode"])
 
 # ---- a failing mode set
 st = state()
@@ -230,7 +231,7 @@ res = display.guard_result(res_folder, timeout=20)
 st = state()
 check("black through the revert: the helper woke the main screen (xrandr --output HDMI-0 --auto), then set the old metamode again",
       res == "reverted" and st.get("autos") == ["HDMI-0"] and set(lit()) == {"HDMI-0"}
-      and display.TOKEN in st["nv"]["CurrentMetaMode"], "%s autos=%s lit=%s" % (res, st.get("autos"), lit()))
+      and "3840x2160_160" in st["nv"]["CurrentMetaMode"], "%s autos=%s lit=%s" % (res, st.get("autos"), lit()))
 
 # ================================================================ a monitor without the main screen's size
 screens(out("DP-2", SMALL_MODES, mon="SMALL"))
@@ -269,19 +270,18 @@ check("PC screen only, no answer: the xrandr layout before is put back (TV on ag
       "%s %s %s" % (res, lit(), state()["xsets"][-1:]))
 
 # ================================================================ one display's mode, the others kept (audit 2026-11-19, HIGH)
-TOK = display.TOKEN
 screens(out("DP-2", SMALL_MODES, [1920, 1080, 60.0], (3840, 0), mon="SMALL"))
 st = state()
-st["nv"]["CurrentMetaMode"] = ("id=60, switchable=yes, source=xconfig :: DPY-0: 3840x2160_160 @3840x2160 +0+0 {" + TOK +
-                               ", ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0}, DPY-1: 1920x1080_60 @1920x1080 +3840+0 {"
-                               "ViewPortIn=1920x1080, ViewPortOut=1920x1080+0+0, " + TOK + "}")
+st["nv"]["CurrentMetaMode"] = ("id=60, switchable=yes, source=xconfig :: DPY-0: 3840x2160_160 @3840x2160 +0+0 {"
+                               "ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0}, DPY-1: 1920x1080_60 @1920x1080 +3840+0 {"
+                               "ViewPortIn=1920x1080, ViewPortOut=1920x1080+0+0}")
 save(st)
 check("the driver's DPY names map to connectors", display.dpy_aliases().get("DPY-1") == "DP-2"
       and display.dpy_aliases().get("DPY-0") == "HDMI-0", str(display.dpy_aliases()))
 m0 = len(metas())
 f = display.guarded_set_mode((3840, 2160, 144), seconds=8, output="HDMI-0")
-want = ("DPY-0: 3840x2160_144 @3840x2160 +0+0 {ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0, " + TOK + "}, "
-        "DPY-1: 1920x1080_60 @1920x1080 +3840+0 {ViewPortIn=1920x1080, ViewPortOut=1920x1080+0+0, " + TOK + "}")
+want = ("DPY-0: 3840x2160_144 @3840x2160 +0+0 {ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0}, "
+        "DPY-1: 1920x1080_60 @1920x1080 +3840+0 {ViewPortIn=1920x1080, ViewPortOut=1920x1080+0+0}")
 check("two monitors, the main one to 144 Hz: ONE metamode with the second monitor's entry kept verbatim",
       metas(m0) == [want] and lit() == {"HDMI-0": ([3840, 2160, 144.0], [0, 0]), "DP-2": ([1920, 1080, 60.0], [3840, 0])},
       "%s | %s" % (metas(m0), lit()))

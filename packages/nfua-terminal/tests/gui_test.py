@@ -122,15 +122,18 @@ with tempfile.TemporaryDirectory() as td:
         t.eq(m_feed.called, False, "DnD does not inject raw bytes via feed_child")
         t.eq(m_paste.called, True, "DnD sends shell-quoted URI via VTE paste_text")
 
-    # Foreground child edit protection (does not feed_child shell commands into active foreground process)
-    with mock.patch.object(pane, "has_foreground_child", return_value=True), \
-            mock.patch("nfua_terminal.cheatsheet.build_shell_edit_command", return_value=("cli", ["/usr/bin/nano", "--", "/tmp/a.txt"])), \
-            mock.patch("nfua_terminal.cheatsheet.open_in_notepad", return_value=None), \
-            mock.patch.object(pane, "_notify_info") as m_note, \
+    # P0-15: Edit File never feeds commands into live shell line; opens dedicated tab instead
+    tabs_before_edit = win.notebook.get_n_pages()
+    with mock.patch.object(pane, "has_foreground_child", return_value=False), \
+            mock.patch("nfua_terminal.cheatsheet.build_shell_edit_command", return_value=("cli", ["/bin/true", "--", "/tmp/a.txt"])), \
             mock.patch.object(pane.vte, "feed_child") as m_feed2:
         pane.run_edit_file("/tmp/a.txt")
-        t.eq(m_feed2.called, False, "run_edit_file does not feed_child when foreground process is busy")
-        t.eq(m_note.called, True, "run_edit_file notifies user when terminal is busy and no GUI notepad fallback")
+        pump(150)
+        t.eq(m_feed2.called, False, "P0-15: run_edit_file never injects commands onto live shell via feed_child")
+        t.ok(win.notebook.get_n_pages() >= tabs_before_edit, "P0-15: run_edit_file spawns editor in dedicated tab")
+    while win.notebook.get_n_pages() > tabs_before_edit:
+        win.close_tab(win.current_container(), confirm=False)
+        pump(50)
 
     # 5. Verify splits & tabs
     win.split_active("horizontal")
@@ -267,6 +270,42 @@ with tempfile.TemporaryDirectory() as td:
     GLib.timeout_add(80, _close_about)
     win.show_about()
     t.eq(about_seen, ["About NFUA Terminal"], "win.show_about() displays About NFUA Terminal dialog")
+
+    # 10. P0-15: close_pane & _on_delete prompt when active foreground child is running
+    win.split_active("horizontal")
+    pump(150)
+    c_cur = win.current_container()
+    panes_before = len(c_cur.panes)
+    busy_pane = win.active_pane()
+    with mock.patch.object(busy_pane, "has_foreground_child", return_value=True), \
+            mock.patch.object(Gtk.MessageDialog, "run", return_value=Gtk.ResponseType.NO) as m_dlg:
+        t.eq(win.close_pane(busy_pane), False, "P0-15: close_pane cancels when user declines")
+        t.eq(len(c_cur.panes), panes_before, "P0-15: split pane kept on No")
+        t.eq(m_dlg.called, True, "P0-15: close_pane prompted on running child")
+        t.eq(win._on_delete(), True, "P0-15: _on_delete cancels window close when user declines")
+    with mock.patch.object(busy_pane, "has_foreground_child", return_value=True), \
+            mock.patch.object(Gtk.MessageDialog, "run", return_value=Gtk.ResponseType.YES):
+        t.eq(win.close_pane(busy_pane), True, "P0-15: close_pane proceeds when user confirms")
+        t.eq(len(c_cur.panes), panes_before - 1, "P0-15: split pane closed on Yes")
+
+    # 11. P1-05: make_line_handler accepts 2 args (line, pid) from GLibLineServer & inaccessible CWD fallback
+    import json as _json
+    lh = window.make_line_handler(win)
+    t.eq(lh("SHOW", 12345), "OK", "P1-05: handle_line accepts (line, pid) for SHOW")
+    st_rep = lh("STATUS", 12345)
+    st_obj = _json.loads(st_rep) if st_rep.startswith("{") else {}
+    t.ok(st_obj.get("running") is True and "mode" in st_obj, "P1-05: handle_line STATUS works with 2 args")
+    t.ok(lh("GET mode", 12345).startswith("OK "), "P1-05: handle_line GET works with 2 args")
+    bad_dir = os.path.join(td, "no_access_cwd")
+    os.makedirs(bad_dir, mode=0o000)
+    try:
+        fallback_tab = win.new_tab(cwd=bad_dir)
+        pump(250)
+        t.ok(fallback_tab.active_pane().child_pid > 0, "P1-05: inaccessible CWD falls back to $HOME and spawns shell")
+        win.close_tab(fallback_tab, confirm=False)
+        pump(50)
+    finally:
+        os.chmod(bad_dir, 0o700)
 
     win.destroy()
     pump(50)

@@ -15,11 +15,12 @@ import os
 import re
 import sys
 
+from nfua_common import paths
 from nfua_install import aptplan, aptread, locales, names
 
 
 def root():
-    return os.environ.get("NFUA_INSTALL_ROOT", "")
+    return paths.test_env("NFUA_INSTALL_ROOT")
 
 
 def in_use():

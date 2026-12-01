@@ -209,6 +209,7 @@ class Main:
             p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True, cwd=os.path.expanduser("~"))
             self.applied.append((preset["id"], p.pid))
+            self.applied = self.applied[-20:]
             QTimer.singleShot(30000, p.poll)            # reap it later (no zombie)
         except OSError:
             pass

@@ -201,6 +201,58 @@ def check_lockwatch(w7, app):
         t.eq(menu.popup(), False, "popup() refuses when is_session_locked() is True")
         t.eq(menu.open_for_drag(), False, "open_for_drag() refuses when is_session_locked() is True")
         t.eq(menu.toggle(), False, "toggle() refuses when is_session_locked() is True")
+
+        # 4b) P0-1: is_locked() uses cached LockWatch.is_locked(), never calling lockwatch.is_session_locked()
+        os.environ["NFUA_LOCK_STATE"] = "0"
+        orig_isl = lockwatch.is_session_locked
+        lockwatch.is_session_locked = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("is_session_locked called"))
+        try:
+            menu.lockwatch._set_locked(False)
+            t.eq(menu.is_locked(), False, "P0-1: is_locked() False from cached LockWatch without subprocess")
+            menu.lockwatch._set_locked(True)
+            t.eq(menu.is_locked(), True, "P0-1: is_locked() True from cached LockWatch without subprocess")
+            menu.lockwatch._set_locked(False)
+        finally:
+            lockwatch.is_session_locked = orig_isl
+
+        # 4c) P1-6: _taskbar_screen resolves from geo['monitor'], not QCursor.pos()
+        class _FakeRect:
+            def __init__(self, x, y, w, h):
+                self._x, self._y, self._w, self._h = x, y, w, h
+            def x(self): return self._x
+            def y(self): return self._y
+            def width(self): return self._w
+            def height(self): return self._h
+        class _FakeScr:
+            def __init__(self, x, y, w, h, dpr):
+                self._g, self._dpr = _FakeRect(x, y, w, h), dpr
+            def geometry(self): return self._g
+            def devicePixelRatio(self): return self._dpr
+        s_4k = _FakeScr(0, 0, 1920, 1080, 2.0)
+        s_fhd = _FakeScr(1920, 0, 1920, 1080, 1.0)
+        orig_screens = w7.QGuiApplication.screens
+        orig_screenAt = w7.QGuiApplication.screenAt
+        w7.QGuiApplication.screens = staticmethod(lambda: [s_4k, s_fhd])
+        w7.QGuiApplication.screenAt = staticmethod(lambda _pt: s_fhd)
+        try:
+            t.ok(w7._taskbar_screen({"monitor": [0, 0, 3840, 2160]}) is s_4k,
+                 "P1-6: _taskbar_screen picks 4K HiDPI taskbar monitor even when cursor screenAt returns 1080p")
+            t.ok(w7._taskbar_screen({"monitor": [3840, 0, 1920, 1080]}) is s_fhd,
+                 "P1-6: _taskbar_screen picks secondary monitor when taskbar is placed there")
+        finally:
+            w7.QGuiApplication.screens = orig_screens
+            w7.QGuiApplication.screenAt = orig_screenAt
+
+        # 4d) P2-7: taskbar_pinned fallback matches nfua-taskbar defaults (no google-chrome-canary)
+        orig_other = w7.other_config
+        w7.other_config = lambda _name: os.path.join(os.environ["XDG_CONFIG_HOME"], "nonexistent-taskbar.json")
+        try:
+            for fid in ("nfua-explorer.desktop", "firefox.desktop", "nfua-install.desktop", "nfua-settings.desktop"):
+                t.ok(w7.taskbar_pinned({"file": fid}), "P2-7: taskbar_pinned fallback includes %s" % fid)
+            t.ok(not w7.taskbar_pinned({"file": "google-chrome-canary.desktop"}),
+                 "P2-7: taskbar_pinned fallback excludes stale google-chrome-canary")
+        finally:
+            w7.other_config = orig_other
     finally:
         os.environ.pop("NFUA_LOCK_STATE", None)
         menu.close_lockwatch()

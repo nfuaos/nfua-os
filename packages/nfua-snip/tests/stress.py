@@ -1363,6 +1363,26 @@ def mixed(e):
         except subprocess.TimeoutExpired:
             p.kill()
         app.kill()
+        # snip --full under mixed scales: real physical monitor pixels
+        for label, extra in (("left 100 %, right 200 %", {"QT_SCREEN_SCALE_FACTORS": "LEFT=1;RIGHT=2"}),
+                             ("left 200 %, right 100 %", {"QT_SCREEN_SCALE_FACTORS": "LEFT=2;RIGHT=1"}),
+                             ("left 150 %, right 200 %", {"QT_SCREEN_SCALE_FACTORS": "LEFT=1.5;RIGHT=2"})):
+            fenv = dict(base, SNIP_NO_DAEMON="1", **extra)
+            for mname, exp_sz, exp_c in (
+                ("LEFT", (1920, 1080), (0, 0, 1919, 1079)),
+                ("RIGHT", (1920, 2160), (1920, 0, 3839, 2159)),
+            ):
+                fout = os.path.join(e.dir, f"mixed-full-{mname}.png")
+                if os.path.exists(fout):
+                    os.remove(fout)
+                r = subprocess.run([PY, SNIP, "--full", "--monitor", mname, "--output", fout],
+                                   env=fenv, capture_output=True, text=True, timeout=15)
+                dec = subprocess.run([PY, "-c", DECODE, fout], env=dict(e.env, QT_QPA_PLATFORM="offscreen"),
+                                     capture_output=True, text=True)
+                vals = tuple(map(int, dec.stdout.split())) if dec.returncode == 0 else ()
+                check(f"{label}: --full --monitor {mname} exact physical pixels",
+                      r.returncode == 0 and len(vals) == 6 and tuple(vals[:2]) == exp_sz and tuple(vals[2:]) == exp_c,
+                      f"rc={r.returncode} vals={vals} err={r.stderr.strip()}")
     finally:
         mon.stdin.close()
         gone = mon.stdout.readline().strip()

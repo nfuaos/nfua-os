@@ -123,11 +123,11 @@ def icons():
 
 
 def packaged_policy():
-    """The polkit action file of the package: the repo's file with the package comment
-    (auth_admin / auth_admin_keep)."""
+    """The polkit action file of the package: allow_active uses auth_self_keep so standard
+    non-admin accounts can install games into ~/Games (matching README.md)."""
     with open(os.path.join(HERE, "data", POLICY + ".policy"), encoding="utf-8") as f:
         text = f.read()
-    for key, value in (("allow_any", "auth_admin"), ("allow_inactive", "auth_admin"), ("allow_active", "auth_admin_keep")):
+    for key, value in (("allow_any", "auth_admin"), ("allow_inactive", "auth_admin"), ("allow_active", "auth_self_keep")):
         text, n = re.subn(r"<%s>[a-z_]+</%s>" % (key, key), "<%s>%s</%s>" % (key, value, key), text)
         if n != 1:
             raise SystemExit("%s install --system: the policy file has no single <%s>" % (APP, key))

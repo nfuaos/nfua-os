@@ -13,7 +13,7 @@ from nfua_common.qt import mode as qmode
 from nfua_common.qt.instance import QtLineServer
 from nfua_common.qt.signals import quit_on_signals
 
-from .. import APP, DISPLAY_NAME, agent
+from .. import APP, DISPLAY_NAME, agent, harden_memory
 from . import dialog, look
 
 HERE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
@@ -157,6 +157,7 @@ class DaemonController:
 
 def run_daemon(bus_address=None):
     """Run the resident user-space Polkit agent daemon (0% idle CPU, no tray icon)."""
+    harden_memory()
     lock_fd = instance.lock(APP, display=False)
     if lock_fd is None:
         return 0

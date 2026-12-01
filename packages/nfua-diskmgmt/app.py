@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QHBoxLayo
                              QVBoxLayout, QWidget)
 
 import wire
+from nfua_common import paths
 from nfua_common import cli, config, fmt, instance, restart, scale, theme
 from nfua_common.qt import about, accesskeys, leave, widgets
 from nfua_common.qt import mode as qmode
@@ -129,7 +130,7 @@ class DiskManagement(QMainWindow):
         self.mount_fd = None
         self.debounce = QTimer(self)
         self.debounce.setSingleShot(True)
-        self.debounce.setInterval(int(os.environ.get("NFUA_DISKMGMT_DEBOUNCE_MS") or 400))
+        self.debounce.setInterval(int(paths.test_env("NFUA_DISKMGMT_DEBOUNCE_MS", "") or 400))
         self.debounce.timeout.connect(lambda: self.rescan(user=False))
         fmt.on_change(self.region_changed)
         qws.restore(self, st.get("geometry"), default=(look.px(860), look.px(620)))
@@ -703,7 +704,7 @@ class DiskManagement(QMainWindow):
         v = self.lay.item(vid) if self.lay else None
         if v is None or v.kind != "volume" or not v.mounted:
             return False
-        cmd = os.environ.get("NFUA_DISKMGMT_OPEN")
+        cmd = paths.test_env("NFUA_DISKMGMT_OPEN", "")
         argv = (shlex.split(cmd) if cmd else ["xdg-open"]) + [v.mount_point]
         try:
             restart.launch(argv, drop_prefixes=("NFUA_DISKMGMT_",))
@@ -715,7 +716,7 @@ class DiskManagement(QMainWindow):
 
     def write_image(self, device):
         """The USB image writer for this drive (its own window and process)."""
-        cmd = os.environ.get("NFUA_DISKMGMT_WRITER")
+        cmd = paths.test_env("NFUA_DISKMGMT_WRITER", "")
         argv = (shlex.split(cmd) if cmd else [sys.executable, os.path.join(wire.HERE, "run.py"), "--write-image"]) + \
             ["--to", device]
         if not cmd and udisks.in_harness():
@@ -733,7 +734,7 @@ class DiskManagement(QMainWindow):
         """The Disk Cleanup command for a mount point (NFUA_DISKMGMT_CLEANUP in tests, else
         nfua-cleanup found through nfua_common.apps), or None when it is not there. Inside the
         test harness the real program is never started."""
-        cmd = os.environ.get("NFUA_DISKMGMT_CLEANUP")
+        cmd = paths.test_env("NFUA_DISKMGMT_CLEANUP", "")
         if cmd:
             return shlex.split(cmd) + ["--drive", mount]
         if udisks.in_harness():
@@ -927,9 +928,9 @@ class DiskManagement(QMainWindow):
             dlg.open()
             return
         steps = []
-        if plan.question and os.environ.get("NFUA_DISKMGMT_CONFIRM", "1") != "0":
+        if plan.question and paths.test_env("NFUA_DISKMGMT_CONFIRM", "1") != "0":
             steps.append(lambda: dialogs.question_c(self, plan))
-        if plan.unmounts and plan.action not in ("unmount",) and os.environ.get("NFUA_DISKMGMT_CONFIRM", "1") != "0":
+        if plan.unmounts and plan.action not in ("unmount",) and paths.test_env("NFUA_DISKMGMT_CONFIRM", "1") != "0":
             steps.append(lambda: dialogs.in_use_box(self, plan))
         self._ask_chain(plan, steps)
 
@@ -1152,7 +1153,7 @@ class DiskManagement(QMainWindow):
 
     # ---------------------------------------------------------------- watching
     def start_watch(self):
-        cmd = os.environ.get("NFUA_DISKMGMT_MONITOR")
+        cmd = paths.test_env("NFUA_DISKMGMT_MONITOR", "")
         argv = shlex.split(cmd) if cmd else ["udevadm", "monitor", "--udev", "--subsystem-match=block"]
         if argv and argv[0] not in ("off", "none"):
             p = QProcess(self)
@@ -1160,7 +1161,7 @@ class DiskManagement(QMainWindow):
             p.readyReadStandardOutput.connect(self.monitor_output)
             p.start(argv[0], argv[1:])
             self.monitor = p
-        path = os.environ.get("NFUA_DISKMGMT_MOUNTINFO", "/proc/self/mountinfo")
+        path = paths.test_env("NFUA_DISKMGMT_MOUNTINFO", "") or "/proc/self/mountinfo"
         if path not in ("off", "none"):
             try:
                 self.mount_fd = os.open(path, os.O_RDONLY)

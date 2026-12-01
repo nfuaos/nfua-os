@@ -9,6 +9,7 @@ the greeter never fails because of its settings. $NFUA_GREETER_CONF points elsew
 """
 import configparser
 import os
+import sys
 
 INSTALL_DIR = "/usr/local/share/nfua-greeter"
 PACKAGE_DIR = "/usr/lib/nfua/nfua-greeter"
@@ -17,6 +18,44 @@ PACKAGE_CONF = "/etc/xdg/nfua/greeter/nfua-greeter.conf"
 # package's settings name it; while it is not installed the greeter draws the built-in blue.
 DISTRO_PICTURE = "/usr/share/backgrounds/nfua/nfua-crimson-chevron-4k.jpg"
 HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _paths_mod():
+    try:
+        from nfua_common import paths
+        return paths
+    except ImportError:
+        cands = [
+            os.path.join(os.path.dirname(os.path.dirname(HERE)), "nfua-common"),
+            os.environ.get("NFUA_COMMON") or "",
+        ]
+        for cand in cands:
+            if cand and os.path.isdir(os.path.join(cand, "nfua_common")) and cand not in sys.path:
+                sys.path.insert(0, cand)
+                break
+        try:
+            from nfua_common import paths
+            return paths
+        except ImportError:
+            return None
+
+
+def allow_test_switches():
+    """True only when running from a non-/usr checkout inside an active test harness."""
+    if os.path.realpath(__file__).startswith("/usr/"):
+        return False
+    p = _paths_mod()
+    return bool(p is not None and p.allow_test_switches())
+
+
+def test_env(name, default=""):
+    """Return test env var NAME only when allow_test_switches() is True."""
+    if os.path.realpath(__file__).startswith("/usr/"):
+        return default
+    p = _paths_mod()
+    if p is None:
+        return default
+    return p.test_env(name, default)
 
 
 def default_path(here=HERE):
@@ -90,7 +129,7 @@ def _value(kind, raw, default):
 
 
 def path():
-    return os.environ.get("NFUA_GREETER_CONF") or PATH
+    return test_env("NFUA_GREETER_CONF") or PATH
 
 
 def load(p=None):

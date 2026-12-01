@@ -264,7 +264,12 @@ def user_app(program, mime):
 
 
 def _quote(p):
-    return '"%s"' % p.replace("\\", "\\\\").replace('"', '\\"') if any(c in p for c in ' "\'\\$`') else p
+    p = p.replace("%", "%%")
+    if any(c in p for c in ' \t\n"\'\\$`><~|&;*?#()'):
+        for ch in ('\\', '"', '$', '`'):
+            p = p.replace(ch, '\\' + ch)
+        return '"%s"' % p
+    return p
 
 
 def launch(app, paths):

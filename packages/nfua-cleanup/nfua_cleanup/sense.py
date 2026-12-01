@@ -4,11 +4,16 @@ Off by default (`storage_sense = False`). All deletions go through `guard.Fence`
 following, no crossing mount boundaries). Agent sessions (`gate.refusal`) always dry-run/plan.
 """
 
+import datetime
 import json
 import os
+import shutil
 import stat
 
 from nfua_cleanup import base, gate, guard
+
+TIMER_UNIT = "nfua-cleanup-sense"
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 KEYS = {
     "storage_sense": {
@@ -80,23 +85,186 @@ def load_settings(ctx):
     return out
 
 
+def _write_json_atomic(path, data):
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _in_harness(env):
+    return any(env.get(k) for k in ("NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY",
+                                    "NFUA_COMMON_RESTART_TEST", "NFUA_TEST_NO_ROOT"))
+
+
+def unit_dir(ctx):
+    return os.path.join(ctx.config_home(), "systemd", "user")
+
+
+def timer_paths(ctx):
+    d = unit_dir(ctx)
+    return os.path.join(d, TIMER_UNIT + ".service"), os.path.join(d, TIMER_UNIT + ".timer")
+
+
+def _command(ctx):
+    try:
+        from nfua_common import apps
+        c = apps.command("nfua-cleanup", environ=ctx.env)
+    except Exception:
+        c = None
+    return [c] if c else ["/usr/bin/python3", os.path.join(HERE, "run.py")]
+
+
+def unit_texts(ctx):
+    cmd = " ".join('"%s"' % a if " " in a else a for a in _command(ctx) + ["--storage-sense"])
+    service = (
+        "[Unit]\n"
+        "Description=Disk Cleanup: Storage Sense automatic Recycle Bin cleanup\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "ExecStart=%s\n"
+        "Nice=10\n"
+        "IOSchedulingClass=best-effort\n"
+        "IOSchedulingPriority=7\n" % cmd
+    )
+    timer = (
+        "[Unit]\n"
+        "Description=Disk Cleanup: daily Storage Sense schedule\n\n"
+        "[Timer]\n"
+        "OnCalendar=daily\n"
+        "Persistent=true\n"
+        "RandomizedDelaySec=1h\n\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+    return service, timer
+
+
+def _systemctl_bin(ctx):
+    v = ctx.env.get("NFUA_CLEANUP_SYSTEMCTL")
+    if v:
+        return [v]
+    if ctx.runner is not base.default_run:
+        return ["systemctl"]
+    if _in_harness(ctx.env):
+        return None
+    b = shutil.which("systemctl", path=ctx.env.get("PATH"))
+    return [b] if b else None
+
+
+def _ctl(ctx, *args):
+    sc = _systemctl_bin(ctx)
+    if not sc:
+        return (None, "") if _in_harness(ctx.env) else (False, "systemctl is not available")
+    rc, out, err = ctx.run(sc + ["--user"] + list(args), timeout=30)
+    if rc == 0:
+        return True, out.strip()
+    return False, (err.strip() or out.strip() or "systemctl failed (%d)" % rc)
+
+
+def sync_timer(ctx, enabled):
+    """Create/enable or disable/remove the Storage Sense systemd user timer. Returns None or error text."""
+    why = gate.refusal(ctx.env)
+    if why:
+        raise ValueError(why)
+    d = unit_dir(ctx)
+    if not ctx.home or not guard.inside(d, ctx.home) or d == ctx.home:
+        raise guard.Refused("outside user config home: %s" % d)
+    svc, tmr = timer_paths(ctx)
+    if enabled:
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        if guard.has_link(d):
+            raise guard.Refused("symlink in systemd user dir: %s" % d)
+        service_txt, timer_txt = unit_texts(ctx)
+        for p, text in ((svc, service_txt), (tmr, timer_txt)):
+            if os.path.islink(p):
+                raise guard.Refused("refusing symlink unit path: %s" % p)
+            tmp = "%s.tmp.%d" % (p, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp, p)
+        ok, msg = _ctl(ctx, "daemon-reload")
+        if ok is False:
+            return msg
+        ok, msg = _ctl(ctx, "enable", "--now", TIMER_UNIT + ".timer")
+        if ok is False:
+            return msg
+        return None
+    if not os.path.lexists(tmr) and not os.path.lexists(svc):
+        return None
+    if guard.has_link(d):
+        raise guard.Refused("symlink in systemd user dir: %s" % d)
+    ok, msg = _ctl(ctx, "disable", "--now", TIMER_UNIT + ".timer")
+    for p in (tmr, svc):
+        if os.path.islink(p):
+            raise guard.Refused("refusing symlink unit path: %s" % p)
+        if os.path.exists(p):
+            os.unlink(p)
+    ok2, msg2 = _ctl(ctx, "daemon-reload")
+    if ok2 is False:
+        return msg2
+    if ok is False and "not loaded" not in msg and "does not exist" not in msg and "No such file" not in msg:
+        return msg
+    return None
+
+
+def timer_status(ctx):
+    """Status dict for the Storage Sense user timer."""
+    svc, tmr = timer_paths(ctx)
+    installed = (
+        os.path.isfile(svc) and not os.path.islink(svc)
+        and os.path.isfile(tmr) and not os.path.islink(tmr)
+    )
+    if not installed:
+        return {
+            "unit": TIMER_UNIT + ".timer",
+            "installed": False,
+            "enabled": False,
+            "active": False,
+            "simulated": False,
+        }
+    if not _systemctl_bin(ctx):
+        return {
+            "unit": TIMER_UNIT + ".timer",
+            "installed": True,
+            "enabled": True,
+            "active": True,
+            "simulated": True,
+        }
+    ok_en, out_en = _ctl(ctx, "is-enabled", TIMER_UNIT + ".timer")
+    ok_ac, out_ac = _ctl(ctx, "is-active", TIMER_UNIT + ".timer")
+    return {
+        "unit": TIMER_UNIT + ".timer",
+        "installed": True,
+        "enabled": bool(ok_en and out_en.strip() in ("enabled", "enabled-runtime", "static")),
+        "active": bool(ok_ac and out_ac.strip() == "active"),
+        "simulated": False,
+    }
+
+
 def save_settings(ctx, updates):
     why = gate.refusal(ctx.env)
     if why:
         raise ValueError(why)
     parsed = {k: parse_value(k, v) for k, v in updates.items()}
-    cur = load_settings(ctx)
+    prev = load_settings(ctx)
+    cur = dict(prev)
     cur.update(parsed)
     path = settings_path(ctx)
-    d = os.path.dirname(path)
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    tmp = "%s.tmp.%d" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cur, f, indent=1, sort_keys=True)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    _write_json_atomic(path, cur)
+    if "storage_sense" in parsed:
+        err = sync_timer(ctx, cur["storage_sense"])
+        if err:
+            try:
+                _write_json_atomic(path, prev)
+            except OSError:
+                pass
+            raise RuntimeError(err)
     return cur
 
 
@@ -104,15 +272,44 @@ def trash_root(ctx):
     return os.path.join(ctx.data_home(), "Trash")
 
 
-def _entry_age_size(entry_path, trash_dev):
-    """(newest_mtime, total_allocated_bytes) without following links or crossing mounts."""
+def _trash_deletion_time(info_p):
+    """Parse DeletionDate= from a .trashinfo file as epoch seconds, else None."""
+    try:
+        with open(info_p, encoding="utf-8", errors="replace") as f:
+            text = f.read(8192)
+    except OSError:
+        return None
+    in_section = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            in_section = (line == "[Trash Info]")
+            continue
+        if in_section and line.startswith("DeletionDate="):
+            val = line[len("DeletionDate="):].strip()
+            if "T" not in val:
+                return None
+            try:
+                dt = datetime.datetime.strptime(val, "%Y-%m-%dT%H:%M:%S")
+            except ValueError:
+                try:
+                    dt = datetime.datetime.fromisoformat(val)
+                except ValueError:
+                    return None
+            return dt.timestamp()
+    return None
+
+
+def _entry_size(entry_path, trash_dev):
+    """Total allocated bytes of `entry_path` without following links or crossing mounts, or None."""
     st = os.lstat(entry_path)
     if st.st_dev != trash_dev:
-        return None, 0
-    newest = st.st_mtime
+        return None
     total = guard.allocated(st)
     if not stat.S_ISDIR(st.st_mode):
-        return newest, total
+        return total
     for top, dirs, files in guard.walk(entry_path, trash_dev):
         for name in dirs + files:
             p = os.path.join(top, name)
@@ -122,22 +319,23 @@ def _entry_age_size(entry_path, trash_dev):
                 continue
             if cst.st_dev != trash_dev:
                 continue
-            if cst.st_mtime > newest:
-                newest = cst.st_mtime
             if not stat.S_ISDIR(cst.st_mode):
                 total += guard.allocated(cst)
-    return newest, total
+    return total
 
 
 def scan_old_trash(ctx, days=30):
-    """Return Recycle Bin entries whose mtime is >= `days` days old (safe, mount-bounded)."""
+    """Return Recycle Bin entries whose .trashinfo DeletionDate is >= `days` days old (safe, mount-bounded)."""
     root = trash_root(ctx)
     files_dir = os.path.join(root, "files")
     info_dir = os.path.join(root, "info")
-    if not os.path.isdir(files_dir) or guard.has_link(root) or guard.has_link(files_dir):
+    if (not os.path.isdir(files_dir) or not os.path.isdir(info_dir)
+            or guard.has_link(root) or guard.has_link(files_dir) or guard.has_link(info_dir)):
         return []
     try:
         trash_dev = os.lstat(files_dir).st_dev
+        if os.lstat(info_dir).st_dev != trash_dev:
+            return []
     except OSError:
         return []
     cutoff = days * base.DAY
@@ -147,18 +345,25 @@ def scan_old_trash(ctx, days=30):
     except OSError:
         return []
     for entry in entries:
+        info_p = os.path.join(info_dir, entry.name + ".trashinfo")
         try:
-            newest, size = _entry_age_size(entry.path, trash_dev)
+            ist = os.lstat(info_p)
         except OSError:
             continue
-        if newest is None:
+        if not stat.S_ISREG(ist.st_mode) or ist.st_dev != trash_dev:
             continue
-        age_s = ctx.now - newest
+        deleted_at = _trash_deletion_time(info_p)
+        if deleted_at is None:
+            continue
+        age_s = ctx.now - deleted_at
         if age_s < cutoff:
             continue
-        info_p = os.path.join(info_dir, entry.name + ".trashinfo")
-        if not (os.path.isfile(info_p) and not os.path.islink(info_p)):
-            info_p = None
+        try:
+            size = _entry_size(entry.path, trash_dev)
+        except OSError:
+            continue
+        if size is None:
+            continue
         out.append({
             "name": entry.name,
             "path": entry.path,

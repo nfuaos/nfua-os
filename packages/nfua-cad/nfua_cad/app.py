@@ -195,9 +195,9 @@ def _lockscreen_marker_up():
 
 def _query_logind_locked(in_harness=None):
     """Query logind Session.LockedHint (busctl with gdbus fallback on any error/timeout).
-    Test harnesses without logind fall back to False; real sessions fail closed (True) on
-    unexpected query failures so an unreadable locked session is not treated as unlocked."""
-    harness = _in_test_harness() if in_harness is None else bool(in_harness)
+    Fails open (False) when logind lock state is unknown (callers check the live lockscreen
+    marker separately so emergency Ctrl+Alt+Del rescue remains available under pressure)."""
+    _ = in_harness
     obj = _resolve_session_object_path()
     if obj is None:
         return False
@@ -215,20 +215,18 @@ def _query_logind_locked(in_harness=None):
             return True
         if toks[-1:] == ["false"] or "false" in low:
             return False
-    if harness:
-        return False
     global _warned_logind
     if not _warned_logind:
         _warned_logind = True
-        print("nfua-cad: warning: logind LockedHint unavailable; treating session as locked", file=sys.stderr)
-    return True
+        print("nfua-cad: warning: logind LockedHint unavailable; failing open without lockscreen marker", file=sys.stderr)
+    return False
 
 
 def _refresh_logind_locked():
     try:
         val = _query_logind_locked()
     except Exception:
-        val = not _in_test_harness()
+        val = False
     with _logind_lock:
         _logind_cache["locked"] = bool(val)
         _logind_cache["ts"] = time.monotonic()
@@ -535,9 +533,11 @@ class Cad(QObject):
                 return True
             if val in ("0", "false"):
                 return False
-        lw = self.__dict__.get("lockwatch")
-        if lw is not None and lw.locked:
+        if _lockscreen_marker_up():
             return True
+        lw = self.__dict__.get("lockwatch")
+        if lw is not None:
+            return lw.is_locked()
         return is_session_locked(refresh=refresh)
 
     def _emit_lock_signal(self, reason=""):
@@ -560,7 +560,7 @@ class Cad(QObject):
     def show(self, source="cli", mono=None, wait=None):
         """Returns the reply text, or an instance.Later answered after the paint."""
         self.stats["sources"][source] = self.stats["sources"].get(source, 0) + 1
-        if self._is_locked(refresh=True):
+        if self._is_locked():
             self.stats["blocked_locked"] += 1
             return "REFUSED locked"
         if self.shown or self.picking:
@@ -833,7 +833,7 @@ class Cad(QObject):
         self.page.update()
 
     def _power_fallback(self):
-        if not self.shown or is_session_locked():
+        if not self.shown or self._is_locked():
             return
         self.model.power_open = True
         self.model.focus_to(modelmod.POWER_ROWS[0][0])

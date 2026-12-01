@@ -15,6 +15,8 @@ import re
 import shutil
 from urllib.parse import urlparse
 
+from nfua_common import paths
+
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 FILE = os.path.join(REPO, "catalog", "alternatives.json")
 PRICES = {"free": "Free", "account": "Account", "paid": "Paid plan"}
@@ -27,7 +29,7 @@ APP_BROWSERS = ("google-chrome-stable", "google-chrome", "chromium", "chromium-b
 
 
 def load(path=None):
-    with open(path or os.environ.get("NFUA_INSTALL_ALTERNATIVES") or FILE, encoding="utf-8") as f:
+    with open(path or paths.test_env("NFUA_INSTALL_ALTERNATIVES") or FILE, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -187,7 +189,7 @@ def open_url(it):
 
 def app_browser():
     """A browser that opens an address in an app window (--app=URL), or None (then xdg-open)."""
-    want = os.environ.get("NFUA_INSTALL_APP_BROWSER")
+    want = paths.test_env("NFUA_INSTALL_APP_BROWSER", None)
     if want is not None:
         return shutil.which(want) if want else None
     for b in APP_BROWSERS:

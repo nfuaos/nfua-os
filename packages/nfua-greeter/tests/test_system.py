@@ -99,7 +99,8 @@ def staged_run():
 def self_check(run):
     home = os.path.join(SCRATCH, "lightdm-home")
     os.makedirs(home)
-    r = subprocess.run(["env", "-i", "PATH=/usr/bin:/bin", "HOME=" + home, "NFUA_GREETER_CONF=" + run.dest + CONF,
+    r = subprocess.run(["env", "-i", "PATH=/usr/bin:/bin", "HOME=" + home, "NFUA_HARNESS=noscreen",
+                        "NFUA_COMMON=" + LIB, "NFUA_GREETER_CONF=" + run.dest + CONF,
                         "PYTHONPATH=", "/usr/bin/python3", "-I", run.dest + APPDIR + "/greeter.py", "--check"],
                        capture_output=True, text=True, timeout=120)
     try:
@@ -126,7 +127,8 @@ def self_check(run):
             % (run.dest + APPDIR, standin, run.dest + APPDIR + "/greeter.py"))
 
     def check2():
-        r2 = subprocess.run(["env", "-i", "PATH=/usr/bin:/bin", "HOME=" + home, "NFUA_GREETER_CONF=" + conf2,
+        r2 = subprocess.run(["env", "-i", "PATH=/usr/bin:/bin", "HOME=" + home, "NFUA_HARNESS=noscreen",
+                             "NFUA_COMMON=" + LIB, "NFUA_GREETER_CONF=" + conf2,
                              "PYTHONPATH=", "/usr/bin/python3", "-I", "-c", loop], capture_output=True, text=True,
                             timeout=120)
         try:
@@ -276,13 +278,13 @@ def user_install_unchanged():
     old, new = ref["files"], now["files"]
     t.eq(sorted(new), sorted(old), "user --trial: the same files below the test root as %s" % BASE)
     differ = sorted(k for k in old if k in new and old[k] != new[k])
-    # conf.py: the packaging paths (+ DISTRO_PICTURE); greeter.py: --check names a missing DISTRO_PICTURE as a
-    # note (M3 W-DEFAULTS); screens.py: AUD-37 shared scaling with nfua_common.scale;
+    # conf.py: the packaging paths (+ DISTRO_PICTURE) & X-4 gate; greeter.py: --check names a missing DISTRO_PICTURE as a
+    # note (M3 W-DEFAULTS) & X-4/P2-5; nfua-greeter-launch: X-4 gate; xkb.py: evdev.xml P2-5; screens.py: AUD-37 shared scaling with nfua_common.scale;
     # vendor/lockui.py + vendor/x11.py + vendor/VENDOR.json: synced from nfua-lockscreen (M-144 avatar + MinuteClock/x11)
-    t.eq(differ, [PROG + "conf.py", PROG + "greeter.py", PROG + "screens.py",
-                  PROG + "vendor/VENDOR.json", PROG + "vendor/lockui.py", PROG + "vendor/x11.py"],
+    t.eq(differ, [PROG + "conf.py", PROG + "greeter.py", PROG + "nfua-greeter-launch", PROG + "screens.py",
+                  PROG + "vendor/VENDOR.json", PROG + "vendor/lockui.py", PROG + "vendor/x11.py", PROG + "xkb.py"],
          "user --trial: every file the same as %s (the manifest apart from time / commit) except conf.py, "
-         "greeter.py, screens.py and synced vendor files" % BASE, differ)
+         "greeter.py, nfua-greeter-launch, screens.py, xkb.py and synced vendor files" % BASE, differ)
     t.ok(not os.path.exists(os.path.join(SCRATCH, "sudo-calls")), "no sudo call in any of these runs")
 
 

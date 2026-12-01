@@ -82,6 +82,7 @@ class SystemProperties(QDialog):
         self.restart_needed = False
         self.refresh_name()
         self.refresh_protection()
+        self.refresh_remote()
         self.update_apply()
         self.setFixedSize(px(420), px(486))
 
@@ -453,35 +454,267 @@ class SystemProperties(QDialog):
         w, lay = page()
         lay.setContentsMargins(px(10), px(10), px(10), px(10))
         lay.setSpacing(px(8))
-        why = "Remote Desktop isn't installed on this PC."
-        g, gl = ui.group(self.look, "Remote Assistance")
-        gl.addWidget(ui.greyed(QCheckBox("Allow &Remote Assistance connections to this computer"),
-                               "Remote Assistance isn't installed on this PC."))
-        gl.addWidget(ui.greyed(ui.label("What happens when I enable Remote Assistance?", "link"),
-                               "Remote Assistance isn't installed on this PC."))
-        gl.addWidget(ui.greyed(ui.button(self.look, "Ad&vanced...", "btn_ra_adv"),
-                               "Remote Assistance isn't installed on this PC."), 0, Qt.AlignmentFlag.AlignRight)
+        # Game & Desktop Streaming Host (Sunshine)
+        g, gl = ui.group(self.look, "Game && Desktop Streaming Host (Sunshine)")
+        top = QHBoxLayout()
+        top.setSpacing(px(10))
+        top.addWidget(ui.icon_label(self.look, "remote", 32), 0, Qt.AlignmentFlag.AlignTop)
+        col = QVBoxLayout()
+        col.setSpacing(px(3))
+        col.addWidget(ui.label("Stream your desktop and games over your local network with hardware encoding.",
+                               wrap=True))
+        self.sunshine_status = ui.label("Checking status...", "sunshineStatus", wrap=True, select=True)
+        col.addWidget(self.sunshine_status)
+        top.addLayout(col, 1)
+        gl.addLayout(top)
+
+        self.sunshine_missing_box = QWidget()
+        self.sunshine_missing_box.setObjectName("sunshineMissingBox")
+        mb = QVBoxLayout(self.sunshine_missing_box)
+        mb.setContentsMargins(0, 0, 0, 0)
+        mb.setSpacing(px(6))
+        self.sunshine_install_btn = ui.button(self.look, "&Install Sunshine...", "btn_sunshine_install", width=130)
+        self.sunshine_install_btn.clicked.connect(lambda: self.install_remote_app("sunshine"))
+        row, _ = text_row(self.look, "Not installed. No streaming ports are open by default.", self.sunshine_install_btn)
+        mb.addLayout(row)
+        gl.addWidget(self.sunshine_missing_box)
+
+        self.sunshine_installed_box = QWidget()
+        self.sunshine_installed_box.setObjectName("sunshineInstalledBox")
+        ib = QVBoxLayout(self.sunshine_installed_box)
+        ib.setContentsMargins(0, 0, 0, 0)
+        ib.setSpacing(px(6))
+        row1 = QHBoxLayout()
+        row1.setSpacing(px(8))
+        self.sunshine_autostart = QCheckBox("&Start at login")
+        self.sunshine_autostart.setObjectName("chk_sunshine_autostart")
+        self.sunshine_autostart.clicked.connect(self.toggle_sunshine_autostart)
+        row1.addWidget(self.sunshine_autostart, 1)
+        self.sunshine_toggle = ui.button(self.look, "S&tart Sunshine", "btn_sunshine_toggle", width=115)
+        self.sunshine_toggle.clicked.connect(self.toggle_sunshine_service)
+        row1.addWidget(self.sunshine_toggle)
+        ib.addLayout(row1)
+        row2 = QHBoxLayout()
+        row2.setSpacing(px(8))
+        self.sunshine_webui = ui.button(self.look, "Open &Pairing Web UI...", "btn_sunshine_webui", width=155)
+        self.sunshine_webui.setToolTip(sysinfo.SUNSHINE_WEBUI_URL)
+        self.sunshine_webui.clicked.connect(self.open_sunshine_webui)
+        row2.addWidget(self.sunshine_webui)
+        row2.addStretch(1)
+        self.sunshine_fw = ui.button(self.look, "Private &Firewall...", "btn_sunshine_fw", width=130)
+        self.sunshine_fw.setToolTip("Allow Sunshine LAN ports (TCP 47984, 47989, 48010; UDP 47998-48000) on Private networks")
+        self.sunshine_fw.clicked.connect(self.open_sunshine_firewall)
+        row2.addWidget(self.sunshine_fw)
+        ib.addLayout(row2)
+        gl.addWidget(self.sunshine_installed_box)
+        self.sunshine_installed_box.setVisible(False)
         lay.addWidget(g)
-        g, gl = ui.group(self.look, "Remote Desktop")
-        gl.addWidget(ui.label("Choose an option, and then specify who can connect.", wrap=True))
-        r1 = ui.greyed(QRadioButton("Don't allow remote connections to this computer"), why)
-        r1.setChecked(True)
-        gl.addWidget(r1)
-        gl.addWidget(ui.greyed(QRadioButton("Allow remote connections to this computer"), why))
-        c = ui.greyed(QCheckBox("Allow connections only from computers running\nRemote Desktop with Network Level "
-                                "Authentication\n(recommended)"), why)
-        c.setChecked(True)
-        gl.addWidget(c)
+
+        # Moonlight Client
+        g, gl = ui.group(self.look, "Connect to Another PC (Moonlight)")
+        self.moonlight_status = ui.label("Connect to another PC running Sunshine or a compatible host.",
+                                         "moonlightStatus", wrap=True)
+        self.moonlight_btn = ui.button(self.look, "Install &Moonlight...", "btn_moonlight", width=130)
+        self.moonlight_btn.clicked.connect(self.moonlight_clicked)
         row = QHBoxLayout()
-        row.addWidget(ui.greyed(ui.label("Help me choose", "link"), why))
-        row.addStretch(1)
-        row.addWidget(ui.greyed(ui.button(self.look, "&Select Users...", "btn_users", width=95), why))
+        row.setSpacing(px(10))
+        row.addWidget(self.moonlight_status, 1)
+        row.addWidget(self.moonlight_btn, 0, Qt.AlignmentFlag.AlignBottom)
         gl.addLayout(row)
         lay.addWidget(g)
-        lay.addWidget(ui.label("Remote Desktop isn't installed on this PC (no xrdp, no SSH server). Parsec is "
-                               "installed as a client only.", "dim", wrap=True))
+
+        # Classic Remote Access (SSH / xrdp)
+        g, gl = ui.group(self.look, "Remote Desktop && SSH")
+        self.remote_classic_status = ui.label("Checking OpenSSH server and xrdp...", "remoteClassicStatus",
+                                              wrap=True, select=True)
+        self.remote_services_btn = ui.button(self.look, "Ser&vices...", "btn_remote_services", width=95)
+        self.remote_services_btn.clicked.connect(self.open_remote_services)
+        row = QHBoxLayout()
+        row.setSpacing(px(10))
+        row.addWidget(self.remote_classic_status, 1)
+        row.addWidget(self.remote_services_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        gl.addLayout(row)
+        lay.addWidget(g)
+
         lay.addStretch(1)
+        self.remote_st = None
+        self.remote_busy = False
         return w
+
+    def refresh_remote(self):
+        ui.Job(sysinfo.remote, self._remote_loaded, "remote", owner=self)
+
+    def _remote_loaded(self, st, e):
+        if e is not None or not isinstance(st, dict):
+            return
+        self.remote_st = st
+        self.sync_remote()
+
+    def sync_remote(self):
+        st = self.remote_st
+        if not st:
+            return
+        sun = st["sunshine"]
+        tools = st["tools"]
+        if not sun["installed"]:
+            self.sunshine_status.setText("Status: Not installed")
+            self.sunshine_missing_box.setVisible(True)
+            self.sunshine_installed_box.setVisible(False)
+            ui.gate(self.sunshine_install_btn,
+                    None if tools["installer"] else "App Installer (nfua-install) is not installed.")
+        else:
+            src = {"flatpak": "Flatpak", "native": "system", "unit": "user service"}.get(sun.get("source"), "")
+            word = "Running" if sun["running"] else "Stopped"
+            self.sunshine_status.setText("Status: %s%s" % (word, " (%s)" % src if src else ""))
+            self.sunshine_missing_box.setVisible(False)
+            self.sunshine_installed_box.setVisible(True)
+            self.sunshine_toggle.setText("S&top Sunshine" if sun["running"] else "S&tart Sunshine")
+            ui.gate(self.sunshine_toggle, self.gate or ("Working..." if self.remote_busy else None))
+            self.sunshine_autostart.blockSignals(True)
+            self.sunshine_autostart.setChecked(bool(sun["autostart"]))
+            self.sunshine_autostart.blockSignals(False)
+            ui.gate(self.sunshine_autostart, self.gate or ("Working..." if self.remote_busy else None))
+            ui.gate(self.sunshine_webui,
+                    None if tools["xdg_open"] else "No browser opener (xdg-open) is available.", keep_tip=True)
+            ui.gate(self.sunshine_fw,
+                    None if tools["firewall"] else "NFUA Firewall (nfua-firewall) is not installed.", keep_tip=True)
+
+        moon = st["moonlight"]
+        if moon["installed"]:
+            src = {"flatpak": "Flatpak", "native": "system"}.get(moon.get("source"), "")
+            self.moonlight_status.setText(
+                "Connect to another PC running Sunshine or a compatible host.\nStatus: Installed%s" % (
+                    " (%s)" % src if src else ""))
+            self.moonlight_btn.setText("&Open Moonlight")
+            ui.gate(self.moonlight_btn, None if moon.get("launch_argv") else "Moonlight launcher is not available.")
+        else:
+            self.moonlight_status.setText(
+                "Connect to another PC running Sunshine or a compatible host.\nStatus: Not installed")
+            self.moonlight_btn.setText("Install &Moonlight...")
+            ui.gate(self.moonlight_btn,
+                    None if tools["installer"] else "App Installer (nfua-install) is not installed.")
+
+        ssh, xrdp = st["ssh"], st["xrdp"]
+        ssh_word = {"running": "Running", "listening": "Listening (socket)", "stopped": "Stopped",
+                    "not_installed": "Not installed"}.get(ssh["state"], ssh["state"])
+        xrdp_word = {"running": "Running", "stopped": "Stopped",
+                     "not_installed": "Not installed"}.get(xrdp["state"], xrdp["state"])
+        self.remote_classic_status.setText("OpenSSH server: %s\nxrdp: %s" % (ssh_word, xrdp_word))
+        any_classic = bool(ssh["installed"] or xrdp["installed"])
+        svc_reason = (None if (any_classic and tools["services"])
+                      else ("NFUA Services (nfua-services) is not installed." if any_classic
+                            else "Neither OpenSSH server nor xrdp is installed."))
+        ui.gate(self.remote_services_btn, svc_reason)
+
+    def install_remote_app(self, entry_id):
+        self.app.launch("nfua-install", ["--page", "browse", "--entry", entry_id])
+
+    def moonlight_clicked(self):
+        st = self.remote_st or {}
+        moon = st.get("moonlight") or {}
+        if moon.get("installed") and moon.get("launch_argv"):
+            self.app.launch_argv(moon["launch_argv"], label="Moonlight")
+        else:
+            self.install_remote_app("moonlight")
+
+    def open_sunshine_webui(self):
+        self.app.launch("xdg-open", [sysinfo.SUNSHINE_WEBUI_URL])
+
+    def open_sunshine_firewall(self):
+        self.app.launch("nfua-firewall", [
+            "--page", "apps", "--allow-port", sysinfo.SUNSHINE_FIREWALL_PORTS, "--name", "Sunshine"
+        ])
+
+    def open_remote_services(self):
+        st = self.remote_st or {}
+        ssh, xrdp = st.get("ssh") or {}, st.get("xrdp") or {}
+        args = (["--select", ssh["unit"]] if ssh.get("installed")
+                else (["--select", xrdp["unit"]] if xrdp.get("installed") else []))
+        self.app.launch("nfua-services", args)
+
+    def toggle_sunshine_service(self):
+        if self.gate:
+            self.app.message("System Properties", self.gate, "warning", parent=self)
+            return
+        st = self.remote_st or {}
+        sun = st.get("sunshine") or {}
+        if not sun.get("installed") or self.remote_busy:
+            return
+        want_stop = bool(sun.get("running"))
+        self.remote_busy = True
+        self.sync_remote()
+
+        def work():
+            sd = sysbus.Systemd(user=True)
+            if want_stop:
+                if sun.get("unit_loaded"):
+                    sd.stop(sun["unit"])
+                elif sun.get("flatpak"):
+                    fp = sysinfo.tool("flatpak")
+                    if fp:
+                        sysinfo.run([fp, "kill", sysinfo.SUNSHINE_FLATPAK], timeout=10)
+            else:
+                if sun.get("unit_loaded"):
+                    sd.start(sun["unit"])
+                elif sun.get("launch_argv"):
+                    from nfua_common import restart, scale
+                    ok, detail = restart.start_unit(
+                        sun["launch_argv"], "sunshine",
+                        env=scale.child_env(drop_prefixes=("NFUA_SYSPROP_",)),
+                        fixed=True, description="Sunshine game streaming host")
+                    if not ok:
+                        raise RuntimeError(detail)
+                else:
+                    raise RuntimeError("No command found to start Sunshine.")
+
+        def done(_r, e):
+            self.remote_busy = False
+            if e is not None:
+                self.app.not_changed(self, "System Properties",
+                                     "Could not %s Sunshine." % ("stop" if want_stop else "start"), e)
+            self.refresh_remote()
+
+        ui.Job(work, done, "sunshine_service", owner=self)
+
+    def toggle_sunshine_autostart(self, checked=False):
+        if self.gate:
+            self.sunshine_autostart.blockSignals(True)
+            self.sunshine_autostart.setChecked(not bool(checked))
+            self.sunshine_autostart.blockSignals(False)
+            self.app.message("System Properties", self.gate, "warning", parent=self)
+            return
+        st = self.remote_st or {}
+        sun = st.get("sunshine") or {}
+        if not sun.get("installed") or self.remote_busy:
+            return
+        want = bool(self.sunshine_autostart.isChecked())
+        self.remote_busy = True
+        self.sync_remote()
+
+        def work():
+            if sun.get("autostart_mode") == "systemd":
+                sd = sysbus.Systemd(user=True)
+                if want:
+                    sd.enable(sun["unit"])
+                else:
+                    sd.disable(sun["unit"])
+            else:
+                if sun.get("flatpak"):
+                    exec_line = "flatpak run " + sysinfo.SUNSHINE_FLATPAK
+                elif sun.get("binary"):
+                    exec_line = sun["binary"]
+                else:
+                    exec_line = "sunshine"
+                sysinfo.set_sunshine_autostart_desktop(want, exec_line)
+
+        def done(_r, e):
+            self.remote_busy = False
+            if e is not None:
+                self.app.not_changed(self, "System Properties",
+                                     "Could not change Sunshine startup setting.", e)
+            self.refresh_remote()
+
+        ui.Job(work, done, "sunshine_autostart", owner=self)
 
     # ---------------------------------------------------------------- OK / Apply
     def update_apply(self, *_):
@@ -513,6 +746,8 @@ class SystemProperties(QDialog):
     def show_tab(self, key):
         if key in TABS:
             self.tabs.setCurrentIndex(TABS.index(key))
+            if key == "remote" and not getattr(self, "remote_busy", False):
+                self.refresh_remote()
 
     def done(self, r):
         if self.restart_needed:

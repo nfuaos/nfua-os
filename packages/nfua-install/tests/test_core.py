@@ -39,7 +39,8 @@ def base(op, pkgs=(), **kw):
 def s_requests():
     ok = names.check_request(base("install", ["obs-studio", "libfoo1:i386", "g++"]))
     t.eq(ok["packages"], ["obs-studio", "libfoo1:i386", "g++"], "package names with arch and +")
-    for r, what in ((base("dist-upgrade"), "dist-upgrade"), (base("full-upgrade"), "full-upgrade"),
+    for r, what in ((base("dist-upgrade"), "dist-upgrade"), (base("full-upgrade", ["vlc"]), "full-upgrade with names"),
+                    (base("full-upgrade", accept={"remove": ["python3"], "downgrade": []}), "full-upgrade critical"),
                     (base("hold", ["x"]), "a hold"), (base("install", ["--force-yes"]), "an option"),
                     (base("install", ["a b"]), "a space"), (base("install", ["x"] * 2), "a name twice"),
                     (base("install", ["n%d" % i for i in range(501)]), "too many"),
@@ -63,6 +64,12 @@ def s_commands():
     t.ok("--no-remove" not in real and "--allow-downgrades" in real, "accepted removals / downgrades", real)
     t.eq(aptplan.command(names.check_request(base("update-all")), True)[-2:], ["upgrade", "--with-new-pkgs"],
          "update all = upgrade --with-new-pkgs")
+    fu_sim = aptplan.command(names.check_request(base("full-upgrade")), True)
+    fu_real = aptplan.command(names.check_request(base("full-upgrade")), False)
+    fu_acc = aptplan.command(names.check_request(base("full-upgrade", accept={"remove": ["old"], "downgrade": []})), False)
+    t.eq(fu_sim[-1], "full-upgrade", "full-upgrade simulation command")
+    t.ok("full-upgrade" in fu_real and "--no-remove" in fu_real, "guarded full-upgrade keeps --no-remove without accepted removals", fu_real)
+    t.ok("full-upgrade" in fu_acc and "--no-remove" not in fu_acc, "guarded full-upgrade drops --no-remove when removal accepted", fu_acc)
     t.eq(aptplan.command(names.check_request(base("update", ["a"])), True)[-3:], ["install", "--only-upgrade", "a"],
          "update by name = install --only-upgrade")
     t.eq(aptplan.command(names.check_request(base("refresh")), False)[-1], "update", "refresh = apt-get update")

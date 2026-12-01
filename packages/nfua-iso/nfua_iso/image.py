@@ -79,6 +79,7 @@ def packages_step(v, licence_report=False):
         bad += ["%s: %s" % (os.path.basename(deb), p) for p in debs.lint(deb)]
     if bad:
         raise runner.BuildError("package lint:\n  " + "\n  ".join(bad))
+    packages.check_file_overlaps(built)
     have = localrepo.write(built)
     tools.ensure(v)
     log = runner.log_path("lintian")

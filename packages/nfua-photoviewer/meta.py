@@ -373,8 +373,9 @@ def copy_xattrs(src, dst):
 
 
 def replace_file(path, data):
-    """Write `data` over `path` atomically, keeping mode and extended attributes (tags)."""
-    d, name = os.path.split(path)
+    """Write `data` over `path` atomically, keeping mode, extended attributes (tags), and symlinks."""
+    target = os.path.realpath(path)
+    d, name = os.path.split(target)
     tmp = os.path.join(d, f".{name}.{os.getpid()}.pvtmp")
     try:
         with open(tmp, "wb") as f:
@@ -382,11 +383,11 @@ def replace_file(path, data):
             f.flush()
             os.fsync(f.fileno())
         try:
-            shutil.copymode(path, tmp)
+            shutil.copymode(target, tmp)
         except OSError:
             pass
-        copy_xattrs(path, tmp)
-        os.replace(tmp, path)
+        copy_xattrs(target, tmp)
+        os.replace(tmp, target)
     except BaseException:
         try:
             os.remove(tmp)
@@ -405,7 +406,8 @@ def _patch_in_place(path, pos, data):
 
 def rotate_jpeg(path, quarter_turns):
     """Turn a JPEG clockwise by changing its EXIF orientation.  Returns the new orientation."""
-    with open(path, "rb") as f:
+    target = os.path.realpath(path)
+    with open(target, "rb") as f:
         data = f.read()
     segs = jpeg_segments(data)
     if not segs:
@@ -419,8 +421,8 @@ def rotate_jpeg(path, quarter_turns):
             if tag == ORIENT and typ == 3 and count == 1:
                 cur = t.u16(p + 8)
                 new = turned(cur if cur in _MATS else 1, quarter_turns)
-                _patch_in_place(path, p + 8, struct.pack(t.e + "H", new))
-                _patch_xmp_file(path, data, segs, new)
+                _patch_in_place(target, p + 8, struct.pack(t.e + "H", new))
+                _patch_xmp_file(target, data, segs, new)
                 return new
         new = turned(1, quarter_turns)
         # no tag: a new IFD0 at the end of the EXIF block (old entries copied as they are)
@@ -446,7 +448,7 @@ def rotate_jpeg(path, quarter_turns):
             at = segs[0][1] + segs[0][2]
         out = data[:at] + app1 + data[at:]
     out = _xmp_fix(out, new)
-    replace_file(path, out)
+    replace_file(target, out)
     return new
 
 
@@ -486,34 +488,52 @@ def tiff_pages(data):
 
 def rotate_tiff(path, quarter_turns):
     """Turn a single-page TIFF clockwise through its Orientation tag."""
-    with open(path, "rb") as f:
-        data = f.read()
+    target = os.path.realpath(path)
     try:
-        t = Tiff(data)
-    except (ValueError, struct.error):
+        size = os.path.getsize(target)
+    except OSError as e:
+        raise RotateError(e.strerror or str(e))
+    if size < 8:
         raise RotateError("not a TIFF file")
-    if t.magic != 42:
-        raise RotateError("unsupported TIFF variant")
-    if tiff_pages(data) != 1:
-        raise RotateError("multi-page TIFF")
-    ents, nxt = t.entries(t.ifd0)
-    if not ents:
-        raise RotateError("damaged TIFF file")
-    for tag, typ, count, p in ents:
-        if tag == ORIENT and typ == 3 and count == 1:
-            new = turned(t.u16(p + 8) if t.u16(p + 8) in _MATS else 1, quarter_turns)
-            _patch_in_place(path, p + 8, struct.pack(t.e + "H", new))
-            return new
-    new = turned(1, quarter_turns)
-    end = len(data) + (len(data) % 2)
-    ifd = _ifd_with_orientation(t, ents, nxt, new, end)
-    with open(path, "r+b") as f:                     # append the new IFD, then point the header at it
-        f.seek(len(data))
-        f.write(b"\0" * (end - len(data)) + ifd)
+    if size >= 0x100000000:
+        raise RotateError("TIFF exceeds 4 GiB limit")
+    orient_patch = None
+    append_ifd = None
+    with _Mapped(target) as data:
+        try:
+            t = Tiff(data)
+        except (ValueError, struct.error):
+            raise RotateError("not a TIFF file")
+        if t.magic != 42:
+            raise RotateError("unsupported TIFF variant")
+        if tiff_pages(data) != 1:
+            raise RotateError("multi-page TIFF")
+        ents, nxt = t.entries(t.ifd0)
+        if not ents:
+            raise RotateError("damaged TIFF file")
+        for tag, typ, count, p in ents:
+            if tag == ORIENT and typ == 3 and count == 1:
+                new = turned(t.u16(p + 8) if t.u16(p + 8) in _MATS else 1, quarter_turns)
+                orient_patch = (p + 8, struct.pack(t.e + "H", new))
+                break
+        if orient_patch is None:
+            new = turned(1, quarter_turns)
+            end = size + (size % 2)
+            ifd = _ifd_with_orientation(t, ents, nxt, new, end)
+            if end + len(ifd) > 0xFFFFFFFF:
+                raise RotateError("TIFF exceeds 4 GiB limit")
+            append_ifd = (b"\0" * (end - size) + ifd, struct.pack(t.e + "I", end))
+    if orient_patch is not None:
+        _patch_in_place(target, orient_patch[0], orient_patch[1])
+        return new
+    payload, hdr_off = append_ifd
+    with open(target, "r+b") as f:                     # append the new IFD, then point the header at it
+        f.seek(size)
+        f.write(payload)
         f.flush()
         os.fsync(f.fileno())
         f.seek(4)
-        f.write(struct.pack(t.e + "I", end))
+        f.write(hdr_off)
         f.flush()
         os.fsync(f.fileno())
     return new

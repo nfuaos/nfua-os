@@ -318,8 +318,87 @@ def test_real_bwrap():
         t.ok(True, "no display in this run: the X check is left out")
 
 
+def test_installer_binds():
+    """Hardware P1-4: sandbox.wrap() binds installer_path cleanly (subdir whole ro, shared dir
+    only installer + sibling .bin/.cab/.pak/.msi archives, keeping unrelated $HOME/Downloads hidden)."""
+    dl = os.path.join(HOME, "Downloads")
+    sub = os.path.join(dl, "GOG_Pack")
+    ext = os.path.join(W, "media-usb", "GameDisc")
+    ssh = os.path.join(HOME, ".ssh")
+    for d in (dl, sub, ext, ssh):
+        os.makedirs(d, exist_ok=True)
+    setup_dl = os.path.join(dl, "setup_cyber.exe")
+    sib_bin = os.path.join(dl, "setup_cyber-1.bin")
+    sib_cab = os.path.join(dl, "data1.cab")
+    sib_pak = os.path.join(dl, "assets.pak")
+    sib_msi = os.path.join(dl, "extra.msi")
+    secret_pdf = os.path.join(dl, "bank_statement.pdf")
+    other_exe = os.path.join(dl, "other_tool.exe")
+    ssh_key = os.path.join(ssh, "id_rsa")
+    setup_sub = os.path.join(sub, "setup.exe")
+    sub_bin = os.path.join(sub, "setup-1.bin")
+    setup_ext = os.path.join(ext, "setup.exe")
+    ext_bin = os.path.join(ext, "disc1.bin")
+    for p, content in ((setup_dl, b"MZ-dl"), (sib_bin, b"BIN1"), (sib_cab, b"CAB1"), (sib_pak, b"PAK1"),
+                       (sib_msi, b"MSI1"), (secret_pdf, b"SECRET"), (other_exe, b"OTHER"), (ssh_key, b"PRIV"),
+                       (setup_sub, b"MZ-sub"), (sub_bin, b"SUBBIN"), (setup_ext, b"MZ-ext"), (ext_bin, b"EXTBIN")):
+        with open(p, "wb") as f:
+            f.write(content)
+
+    env = {"HOME": HOME, "XAUTHORITY": XA, "XDG_RUNTIME_DIR": RT, "PATH": os.environ["PATH"]}
+    # 1) Installer directly in ~/Downloads: file + sibling archives bound, NOT ~/Downloads itself
+    w_dl = sandbox.wrap([TOOL + "/proton", "run", setup_dl], [PFX, GDIR], tool_path=TOOL, environ=env,
+                        installer_path=setup_dl)
+    ro_dl = [x[1] for x in binds(w_dl) if x[0] == "--ro-bind"]
+    t.ok(os.path.realpath(setup_dl) in ro_dl, "Downloads installer: setup exe bound read-only", ro_dl)
+    for sib in (sib_bin, sib_cab, sib_pak, sib_msi):
+        t.ok(os.path.realpath(sib) in ro_dl, "Downloads installer: sibling %s bound" % os.path.basename(sib))
+    t.ok(os.path.realpath(dl) not in ro_dl, "Downloads folder itself is NOT bound whole", ro_dl)
+    t.ok(os.path.realpath(HOME) not in ro_dl, "HOME itself is NOT bound", ro_dl)
+    t.ok(os.path.realpath(secret_pdf) not in ro_dl and os.path.realpath(other_exe) not in ro_dl,
+         "unrelated files in Downloads are NOT bound")
+
+    # 2) Installer in a dedicated subfolder ~/Downloads/GOG_Pack: whole subfolder bound ro
+    w_sub = sandbox.wrap([TOOL + "/proton", "run", setup_sub], [PFX, GDIR], tool_path=TOOL, environ=env,
+                         installer_path=setup_sub)
+    ro_sub = [x[1] for x in binds(w_sub) if x[0] == "--ro-bind"]
+    t.ok(os.path.realpath(sub) in ro_sub, "subfolder in Downloads: subfolder bound read-only", ro_sub)
+    t.ok(os.path.realpath(dl) not in ro_sub, "... parent Downloads still hidden")
+
+    # 3) Installer on an external folder (outside HOME, e.g. /tmp/... or /run/media/...): dir bound ro
+    w_ext = sandbox.wrap([TOOL + "/proton", "run", setup_ext], [PFX, GDIR], tool_path=TOOL, environ=env,
+                         installer_path=setup_ext)
+    ro_ext = [x[1] for x in binds(w_ext) if x[0] == "--ro-bind"]
+    t.ok(os.path.realpath(ext) in ro_ext, "external installer folder bound read-only", ro_ext)
+
+    # 4) Real bwrap verification (when unprivileged bwrap works here)
+    if not os.access(REAL_BWRAP, os.X_OK):
+        return
+    probe_cmd = [sys.executable, "-I", "-c",
+                 "import json,os,sys; p=sys.argv[1]; "
+                 "print('INST ' + json.dumps({k: os.path.isfile(k) for k in sys.argv[1:]}))"]
+    for label, inst, check_yes, check_no in (
+        ("Downloads root", setup_dl, [setup_dl, sib_bin, sib_cab, sib_pak, sib_msi], [secret_pdf, other_exe, ssh_key]),
+        ("Downloads subdir", setup_sub, [setup_sub, sub_bin], [secret_pdf, ssh_key]),
+        ("External folder", setup_ext, [setup_ext, ext_bin], [secret_pdf, ssh_key]),
+    ):
+        words = sandbox.wrap(probe_cmd + check_yes + check_no, [PFX, GDIR], tool_path=TOOL, environ=env,
+                             installer_path=inst)
+        real_words = [REAL_BWRAP] + words[1:]
+        r = subprocess.run(real_words, capture_output=True, text=True, timeout=20, env=env)
+        line = [ln for ln in r.stdout.splitlines() if ln.startswith("INST ")]
+        if r.returncode != 0 and not line and "bwrap:" in r.stderr and ("uid map" in r.stderr or "namespace" in r.stderr):
+            t.ok(True, "SKIPPED real bwrap (%s): unprivileged bwrap unavailable" % label)
+            continue
+        t.ok(r.returncode == 0 and line, "real bwrap (%s) ran probe" % label, r.stderr[-300:])
+        if line:
+            got = json.loads(line[0][5:])
+            t.ok(all(got[p] for p in check_yes), "real bwrap (%s): installer & archives readable" % label, got)
+            t.ok(not any(got[p] for p in check_no), "real bwrap (%s): unrelated Downloads/.ssh hidden" % label, got)
+
+
 try:
-    for fn in (test_words, test_launcher, test_real_bwrap):
+    for fn in (test_words, test_launcher, test_real_bwrap, test_installer_binds):
         t.section(fn)
 finally:
     for s in LISTEN:

@@ -99,7 +99,8 @@ def main(argv):
     if a["mode"] == "status":
         from nfua_cleanup import client
         print(json.dumps({"app": scan.APP, "name": scan.NAME, "version": VERSION, "read_only": bool(gate.refusal()),
-                          "helper": client.installed(), "settings": sense.load_settings(ctx)}, indent=1))
+                          "helper": client.installed(), "settings": sense.load_settings(ctx),
+                          "timer": sense.timer_status(ctx)}, indent=1))
         return 0
     if a["mode"] == "keys":
         if a["json"]:
@@ -130,7 +131,7 @@ def main(argv):
             return 2
         try:
             res = sense.save_settings(ctx, {rest[0]: rest[1]})
-        except ValueError as e:
+        except (ValueError, RuntimeError, OSError) as e:
             print("nfua-cleanup: %s" % e, file=sys.stderr)
             return 1
         print(json.dumps(res[rest[0]]))
@@ -140,21 +141,19 @@ def main(argv):
         dry = a["dry_run"] or ("--dry-run" in rest) or ("--plan" in rest)
         force = a["force"] or ("--force" in rest)
         other = [x for x in rest if x not in ("--dry-run", "--plan", "--force", "--json")]
-        if other == ["--on"] or other == ["on"]:
+        if other in (["--on"], ["on"], ["--off"], ["off"]):
             why = gate.refusal()
             if why:
                 print("nfua-cleanup: " + why, file=sys.stderr)
                 return 1
-            sense.save_settings(ctx, {"storage_sense": True})
-            print(json.dumps({"ok": True, "enabled": True, "settings": sense.load_settings(ctx)}, indent=1))
-            return 0
-        if other == ["--off"] or other == ["off"]:
-            why = gate.refusal()
-            if why:
-                print("nfua-cleanup: " + why, file=sys.stderr)
+            enable = other[0] in ("--on", "on")
+            try:
+                cfg = sense.save_settings(ctx, {"storage_sense": enable})
+            except (ValueError, RuntimeError, OSError) as e:
+                print("nfua-cleanup: %s" % e, file=sys.stderr)
                 return 1
-            sense.save_settings(ctx, {"storage_sense": False})
-            print(json.dumps({"ok": True, "enabled": False, "settings": sense.load_settings(ctx)}, indent=1))
+            print(json.dumps({"ok": True, "enabled": enable, "settings": cfg,
+                              "timer": sense.timer_status(ctx)}, indent=1))
             return 0
         if other:
             return 2

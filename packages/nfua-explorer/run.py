@@ -207,8 +207,12 @@ def to_unit(args):
     this), nor inside a test sandbox without the library's restart test mode."""
     if "--in-unit" in args or os.environ.get("INVOCATION_ID"):
         return False
-    if wire.ask("PING", timeout=1.0):
-        return True                                   # an Explorer runs: nothing to start
+    if wire.ask("PING", timeout=1.0) is not None:
+        return True                                   # an Explorer runs (or is busy): never stop it
+    if wire.instance.lock_pid(path=wire.lock_path()) is not None:
+        return True                                   # lifetime lock held: never stop the holder
+    if wire.active_jobs() > 0:
+        return True                                   # active file copy/move job: never restart over it
     try:
         from nfua_common import restart
     except ImportError:
@@ -238,9 +242,15 @@ def main():
     silent = False
     if "--background" not in args and "--native-frame" not in args:
         if "--quit" in args:
-            r = wire.ask("QUIT")
+            force = "--force" in args
+            njobs = 0 if force else wire.active_jobs()
+            if njobs > 0:
+                sys.exit(fail("refusing to quit while %d file job(s) are running (pass --force to stop anyway)" % njobs))
+            r = wire.ask("QUIT\tforce" if force else "QUIT")
             if r == "":
                 sys.exit(fail(wire.instance.hung_text("nfua-explorer", 2.5) + " (--quit)"))
+            if r and r.startswith("ERR "):
+                sys.exit(fail(r[4:]))
             return
         arg = open_arg(plain[0] if plain else "", "--select" in args)
         r = wire.deliver("OPEN\t" + arg)

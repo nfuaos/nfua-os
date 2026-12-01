@@ -380,3 +380,10 @@ and the NFUA session's login entry `/etc/xdg/xdg-nfua/autostart/nfua-edge-grab.d
 `OnlyShowIn=XFCE;`; the name NFUA Startup's catalog uses). No `[[hotkey]]` rows. Any other `install.py` use
 prints its text and exits 2: the development PC keeps the hand deploy of "Fixed unit name".
 Test: `tests/system_stage.py`, run at the end of `tests/startunit.sh`.
+
+## Perf P0-2: fullscreen / monitor-covering gate and `resizable()` cache
+- Tracks `_NET_ACTIVE_WINDOW` plus active window `_NET_WM_STATE`, `_NET_WM_WINDOW_TYPE`, `_GTK_FRAME_EXTENTS`, geometry changes (`ConfigureNotify`/`MapNotify`/`UnmapNotify`/`DestroyNotify`), and RandR monitor layout changes.
+- When the active window has `_NET_WM_STATE_FULLSCREEN` or covers a whole RandR monitor (ignoring `_NET_WM_WINDOW_TYPE_DESKTOP`, `_NET_WM_WINDOW_TYPE_DOCK`, minimized windows, and own strips/previews), `edge-grab` unselects `XI_RawMotion` (`XISelectEvents` with an empty mask on root) and unmaps the InputOnly strip so raw mouse packets cause 0 wake-ups during 1k-8k Hz gaming.
+- Immediately reselects `XI_RawMotion` and restores normal strip tracking when the active window leaves fullscreen/monitor coverage or focus switches to a normal window.
+- Caches `resizable(win)` in a 128-entry LRU table invalidated on `WM_NORMAL_HINTS`, `_NET_WM_STATE`, `_MOTIF_WM_HINTS`, `_NET_WM_ALLOWED_ACTIONS`, `_NET_WM_WINDOW_TYPE`, active-window changes, and `DestroyNotify`/client removal.
+- Test: `tests/fullscreen.sh` (23 checks, chained from `tests/pressgrab.sh`; stand-in `tests/gatewin.c`).

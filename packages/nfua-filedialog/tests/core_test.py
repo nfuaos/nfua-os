@@ -125,10 +125,51 @@ t.eq(C.resolve("~/.bashrc", d, allow_path=True), os.path.expanduser("~/.bashrc")
 
 # Adversarial review regressions: SaveFiles traversal, malicious filter glob, bidi/control stripping
 r6 = C.Request("savefiles", "", {"files": [b"..\0", b"a/..\0", b".\0", b"a\\b\\c.txt\0", "ok.txt"]})
-t.eq(r6.files, ["c.txt", "ok.txt"], "SaveFiles Request sanitizes names and drops . / ..")
+t.eq(r6.files, ["untitled", "untitled", "untitled", "c.txt", "ok.txt"],
+     "P0-08: SaveFiles Request sanitizes names and keeps positional slots for . / ..")
 paths2, exist2 = C.save_files_targets(d, [b"..\0", b"a/..\0", b".\0", b"a\\b\\c.txt\0", "a.txt"])
-t.eq((paths2, exist2), ([os.path.join(d, "c.txt"), os.path.join(d, "a.txt")], [os.path.join(d, "a.txt")]),
-     "save_files_targets sanitizes and prevents folder escape")
+t.eq((paths2, exist2),
+     ([os.path.join(d, "untitled"), os.path.join(d, "untitled (2)"), os.path.join(d, "untitled (3)"),
+       os.path.join(d, "c.txt"), os.path.join(d, "a.txt")], [os.path.join(d, "a.txt")]),
+     "P0-08: save_files_targets prevents folder escape, preserves length, and deduplicates")
+dup_paths, dup_exist = C.save_files_targets(d, [b"a/index.html\0", b"b/index.html\0", b"c/index.html\0", "index (2).html"])
+t.eq(dup_paths,
+     [os.path.join(d, "index.html"), os.path.join(d, "index (2).html"),
+      os.path.join(d, "index (3).html"), os.path.join(d, "index (2) (2).html")],
+     "P0-08: intra-batch duplicate basenames deduplicated cleanly")
+
+# P1-01: surrogateescape non-UTF-8 filenames
+raw_p = os.fsdecode(b"/tmp/test\xff\xfe.txt")
+t.eq(C.uri(raw_p), "file:///tmp/test%FF%FE.txt", "P1-01: uri encodes raw non-UTF-8 bytes")
+t.eq(C.path_from_uri("file:///tmp/test%FF%FE.txt"), raw_p, "P1-01: path_from_uri decodes raw bytes")
+t.eq(C.answer([raw_p], C.Request("open", "", {})), {"uris": ["file:///tmp/test%FF%FE.txt"]},
+     "P1-01: answer handles surrogateescape path")
+t.eq(C.resolve("file:///tmp/test%FF%FE.txt", d, allow_path=True), raw_p, "P1-01: resolve preserves raw bytes")
+
+# P1-02: multi-file quoting with " and \, unwritable Save folder, Request.writable
+q1, q2 = 'say "hi".txt', "a\\b.txt"
+open(os.path.join(d, q1), "w").close()
+open(os.path.join(d, q2), "w").close()
+formatted = C.format_names([q1, q2])
+t.eq(C.split_names(formatted), [q1, q2], "P1-02: format_names/split_names round-trip quotes and backslashes")
+t.eq(C.interpret(formatted, d, "open", multiple=True),
+     ("accept", [os.path.join(d, q1), os.path.join(d, q2)]), "P1-02: interpret multi-file with quotes/backslash")
+t.eq(C.interpret(C.format_names([q1]), d, "open", multiple=False),
+     ("accept", [os.path.join(d, q1)]), "P1-02: interpret single quoted name with inner quotes")
+
+ro_dir = os.path.join(tmp, "ro_dir")
+os.makedirs(ro_dir)
+open(os.path.join(ro_dir, "locked.txt"), "w").close()
+os.chmod(ro_dir, 0o555)
+try:
+    err_new = C.interpret("out.txt", ro_dir, "save", txt)
+    err_exist = C.interpret("locked.txt", ro_dir, "save", txt)
+    t.ok(err_new[0] == "error" and "can't save here" in err_new[2], "P1-02: Save rejects unwritable folder")
+    t.ok(err_exist[0] == "error" and "can't save here" in err_exist[2], "P1-02: Save rejects replace in unwritable folder")
+finally:
+    os.chmod(ro_dir, 0o755)
+t.eq(C.Request("open", "", {"writable": True}).writable, True, "P1-02: Request decodes writable=True")
+t.eq(C.Request("open", "", {}).writable, False, "P1-02: Request writable defaults to False")
 
 bad_flt = C.Filter("Evil", [(0, "*.txt/../../evil")])
 t.eq(bad_flt.default_ext(), "", "Filter.default_ext rejects slash traversal")

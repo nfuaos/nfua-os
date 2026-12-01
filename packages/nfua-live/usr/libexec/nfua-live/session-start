@@ -12,11 +12,16 @@ if [ ! -e "$dst" ]; then
     chmod +x "$dst"
     gio set -t string "$dst" metadata::xfce-exe-checksum "$(sha256sum "$dst" | cut -d' ' -f1)" 2>/dev/null || true
 fi
+if ! grep -qE '(^|[[:space:]])nfua\.test=' /proc/cmdline && [ -n "${DISPLAY:-}" ] && [ -x /usr/libexec/nfua-live/install-warning ]; then
+    /usr/libexec/nfua-live/install-warning --check-nvidia >/dev/null 2>&1 &
+fi
 if grep -qw 'nfua.test=install' /proc/cmdline; then
     # the installer's output goes to a file the watcher copies to the serial console (the serial login
     # prompt hangs up the port, so a long-lived writer would lose everything after it)
     sudo -n sh -c 'mkdir -p /run/nfua-test && exec /usr/libexec/nfua-live/test-watch' > /dev/null 2>&1 &
-    sudo -n --preserve-env=DISPLAY,XAUTHORITY sh -c 'mkdir -p /run/nfua-test && exec calamares -D6 >> /run/nfua-test/calamares.log 2>&1' &
+    XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS:-/etc/xdg/xdg-nfua:/etc/xdg}"
+    export XDG_CONFIG_DIRS
+    sudo -n --preserve-env=DISPLAY,XAUTHORITY,LANG,LC_ALL,QT_SCREEN_SCALE_FACTORS,QT_FONT_DPI,QT_AUTO_SCREEN_SCALE_FACTOR,QT_QPA_PLATFORMTHEME,XDG_CONFIG_DIRS,XCURSOR_SIZE sh -c 'mkdir -p /run/nfua-test && exec calamares -D6 >> /run/nfua-test/calamares.log 2>&1' &
 fi
 if grep -qw 'nfua.test=inspect' /proc/cmdline; then
     # into a file first, then one fresh write to the port (the serial login prompt may hang a writer up)

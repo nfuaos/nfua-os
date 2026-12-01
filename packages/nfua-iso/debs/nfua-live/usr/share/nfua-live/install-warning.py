@@ -1,5 +1,6 @@
 """The installer's warning window (install-warning TITLE TEXT): exit 0 = continue (the default
 button, also when the window is closed), 3 = stop, 4 = no window could be shown."""
+import os
 import sys
 
 CONTINUE, STOP = 0, 3
@@ -62,7 +63,98 @@ button.nfua-btn-accent:active {
 """
 
 
-def main(title, text):
+def is_nvidia_iso(live_dir=None):
+    """True only on an NVIDIA live ISO (hook 77-nvidia-lists wrote a non-empty remove-nvidia.list)."""
+    base = live_dir or os.environ.get("NFUA_INSTALL_LIVE", "/usr/share/nfua-live")
+    try:
+        return os.path.getsize(os.path.join(base, "remove-nvidia.list")) > 0
+    except OSError:
+        return False
+
+
+def is_freegpu(cmdline_path=None):
+    """True when the user explicitly chose open-source graphics (`nfua.freegpu` on kernel cmdline)."""
+    path = cmdline_path or os.environ.get("NFUA_INSTALL_CMDLINE", "/proc/cmdline")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return "nfua.freegpu" in f.read().split()
+    except OSError:
+        return False
+
+
+def nvidia_pci_warnings(sys_root=None, live_dir=None, cmdline_path=None):
+    """Return [(pci_addr, driver_or_none)] for NVIDIA display GPUs (0x10de) with driver != 'nvidia',
+    guarded to NVIDIA live ISOs when `nfua.freegpu` is not active."""
+    if not is_nvidia_iso(live_dir) or is_freegpu(cmdline_path):
+        return []
+    sys_dir = sys_root or os.environ.get("NFUA_INSTALL_SYS", "/sys")
+    devs_dir = os.path.join(sys_dir, "bus", "pci", "devices")
+    if not os.path.isdir(devs_dir):
+        return []
+    out = []
+    for addr in sorted(os.listdir(devs_dir)):
+        d = os.path.join(devs_dir, addr)
+        try:
+            with open(os.path.join(d, "vendor"), encoding="utf-8") as f:
+                vendor = f.read().strip().lower()
+            with open(os.path.join(d, "class"), encoding="utf-8") as f:
+                cls = f.read().strip().lower()
+        except OSError:
+            continue
+        if vendor != "0x10de" or not cls.startswith(("0x0300", "0x0302")):
+            continue
+        drv = None
+        drv_link = os.path.join(d, "driver")
+        if os.path.islink(drv_link):
+            try:
+                drv = os.path.basename(os.readlink(drv_link))
+            except OSError:
+                drv = None
+        if drv != "nvidia":
+            out.append((addr, drv))
+    return out
+
+
+def nvidia_banner_text(sys_root=None, live_dir=None, cmdline_path=None):
+    """Return (title, body) warning banner when an NVIDIA GPU has driver != 'nvidia', else None."""
+    devs = nvidia_pci_warnings(sys_root=sys_root, live_dir=live_dir, cmdline_path=cmdline_path)
+    if not devs:
+        return None
+    listed = ", ".join("%s (%s)" % (addr, drv or "no driver") for addr, drv in devs)
+    title = "NVIDIA graphics driver is not active in this live session"
+    body = (
+        "Detected NVIDIA graphics device(s) not bound to the nvidia driver: %s.\n\n"
+        "- UEFI Secure Boot: if Secure Boot is blocking the kernel module, enroll the MOK key "
+        "when prompted or disable Secure Boot in firmware settings.\n"
+        "- GTX 10-series (Pascal) and older GPUs: the open kernel module driver (595-open) "
+        "supports Turing (GTX 1650 / RTX 20-series) and newer only; open Device Manager after "
+        "installing to switch to a compatible closed-module driver branch."
+        % listed
+    )
+    return title, body
+
+
+def _make_banner(parent, title, body_text=None):
+    from gi.repository import Gtk
+    banner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    banner.get_style_context().add_class("nfua-warning-banner")
+    head = Gtk.Label(label=title)
+    head.get_style_context().add_class("nfua-warning-title")
+    head.set_xalign(0.0)
+    head.set_line_wrap(True)
+    head.set_max_width_chars(56)
+    banner.pack_start(head, False, False, 0)
+    if body_text:
+        sub = Gtk.Label(label=body_text)
+        sub.get_style_context().add_class("nfua-warning-body")
+        sub.set_xalign(0.0)
+        sub.set_line_wrap(True)
+        sub.set_max_width_chars(58)
+        banner.pack_start(sub, False, False, 0)
+    parent.pack_start(banner, False, False, 0)
+
+
+def main(title, text, notice_only=False):
     try:
         import gi
         gi.require_version("Gtk", "3.0")
@@ -97,15 +189,7 @@ def main(title, text):
     content.set_margin_end(24)
     content.set_spacing(14)
 
-    banner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-    banner.get_style_context().add_class("nfua-warning-banner")
-    head = Gtk.Label(label=title)
-    head.get_style_context().add_class("nfua-warning-title")
-    head.set_xalign(0.0)
-    head.set_line_wrap(True)
-    head.set_max_width_chars(56)
-    banner.pack_start(head, False, False, 0)
-    content.pack_start(banner, False, False, 0)
+    _make_banner(content, title)
 
     body = Gtk.Label(label=text)
     body.get_style_context().add_class("nfua-warning-body")
@@ -115,11 +199,16 @@ def main(title, text):
     body.set_max_width_chars(62)
     content.pack_start(body, False, False, 0)
 
-    stop_btn = d.add_button("Stop installing", STOP)
-    stop_btn.set_always_show_image(False)
-    stop_btn.get_style_context().add_class("nfua-btn-secondary")
+    nv_warn = nvidia_banner_text()
+    if nv_warn and nv_warn[0] != title:
+        _make_banner(content, nv_warn[0], nv_warn[1])
 
-    cont_btn = d.add_button("Continue installing", CONTINUE)
+    if not notice_only:
+        stop_btn = d.add_button("Stop installing", STOP)
+        stop_btn.set_always_show_image(False)
+        stop_btn.get_style_context().add_class("nfua-btn-secondary")
+
+    cont_btn = d.add_button("OK" if notice_only else "Continue installing", CONTINUE)
     cont_btn.set_always_show_image(False)
     cont_btn.get_style_context().add_class("nfua-btn-accent")
     cont_btn.set_can_default(True)
@@ -136,8 +225,11 @@ def main(title, text):
     d.show_all()
     r = d.run()
     d.destroy()
-    return STOP if r == STOP else CONTINUE
+    return STOP if (not notice_only and r == STOP) else CONTINUE
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--check-nvidia":
+        nv = nvidia_banner_text()
+        sys.exit(0 if nv is None else main(nv[0], nv[1], notice_only=True))
     sys.exit(main(sys.argv[1], sys.argv[2]) if len(sys.argv) == 3 else 4)

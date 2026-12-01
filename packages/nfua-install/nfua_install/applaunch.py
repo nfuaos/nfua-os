@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import time
 
+from nfua_common import paths
+
 _FIELD_CODES = frozenset(("%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%i", "%c", "%k", "%v", "%m"))
 _STEAM_PKGS = frozenset(("steam-installer", "steam"))
 _DESKTOP_QUOTE_CHARS = set(" \t\n\"'\\><~|&;$*?#()`")
@@ -18,7 +20,7 @@ def _home(home=None):
 
 
 def _root_prefix():
-    return os.environ.get("NFUA_INSTALL_ROOT", "").rstrip("/")
+    return paths.test_env("NFUA_INSTALL_ROOT").rstrip("/")
 
 
 def _sanitize_field(s):
@@ -181,7 +183,7 @@ def _friendly_title(packages, flatpak_id=None):
                 return p["title"]
             if packages and r.get("package") in packages:
                 return p["title"]
-        meta_path = os.environ.get("NFUA_INSTALL_FEATURED") or catalog.FILE
+        meta_path = paths.test_env("NFUA_INSTALL_FEATURED") or catalog.FILE
         with open(meta_path, encoding="utf-8") as f:
             meta = json.load(f).get("meta") or {}
         for pkg in packages:
@@ -525,13 +527,12 @@ def _systemd_run_bin(env=None):
 
 def _can_use_systemd_run(env=None):
     """True when systemd-run --user can safely launch detached apps into the real session or a test fake."""
-    from nfua_common import paths
-    if os.environ.get("NFUA_INSTALL_NO_SYSTEMD_RUN") or (env and env.get("NFUA_INSTALL_NO_SYSTEMD_RUN")):
+    if paths.test_env("NFUA_INSTALL_NO_SYSTEMD_RUN") or (env and paths.test_env("NFUA_INSTALL_NO_SYSTEMD_RUN", environ=env)):
         return False
     sd_bin = _systemd_run_bin(env)
     if not sd_bin:
         return False
-    if _env_val("NFUA_INSTALL_TEST_SYSTEMD_RUN", env=env) == "1":
+    if paths.test_env("NFUA_INSTALL_TEST_SYSTEMD_RUN", environ=env) == "1":
         real_sd = os.path.realpath(sd_bin)
         return not real_sd.startswith(("/usr/", "/bin/", "/sbin/"))
     markers = ("NFUA_INSTALL_ROOT", "NFUA_TEST", "PYTEST_CURRENT_TEST", "NFUA_COMMON_RESTART_TEST") + tuple(paths.MARKERS)

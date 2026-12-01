@@ -191,6 +191,70 @@ eq((r.returncode, r.stdout), (0, '{"ok": true, "value": -1.0, "exact": "-1"}\n')
 r = subprocess.run(run + ["--eval", "tan(90)"], capture_output=True, text=True, timeout=20)
 eq((r.returncode, r.stdout), (1, '{"ok": false}\n'), "--eval tan(90) in DEG")
 
+# P1-06: DecimalException boundaries (DivisionByZero / InvalidOperation / Overflow never escape)
+c.clear()
+c.set_value(F(1) - F(1, 10 ** 75))
+c.apply("asin")
+eq((c.error, c.display), (None, "90"), "asin(1 - 1e-75) returns 90 without DivisionByZero")
+
+c.clear()
+c.set_value(F(1) - F(1, 10 ** 75))
+c.apply("acos")
+eq((c.error, c.display), (None, "0"), "acos(1 - 1e-75) returns 0 without DivisionByZero")
+
+c.clear()
+c.set_value(F(1) - F(1, 10 ** 75))
+c.apply("atanh")
+eq(c.error, S.ERR_INVALID, "atanh(1 - 1e-75) sets Invalid input cleanly")
+
+c.clear()
+c.set_value(F(10))
+c.operator("LOGB")
+c.set_value(F(1) + F(1, 10 ** 80))
+c.equals()
+eq(c.error, S.ERR_INVALID, "log_base(10, 1 + 1e-80) sets Invalid input cleanly")
+
+c.clear()
+c.set_value(F(10))
+c.operator("ROOT")
+c.set_value(F(1, 10 ** 10))
+c.equals()
+eq(c.error, S.ERR_OVERFLOW, "10 yroot 1e-10 sets Overflow cleanly without decimal.Overflow")
+
+c.clear()
+c.set_value(F(10) ** 30)
+c.apply("powe")
+eq(c.error, S.ERR_OVERFLOW, "exp(1e30) sets Overflow cleanly")
+
+c.clear()
+c.set_value(F(10) ** 30)
+c.apply("sinh")
+eq(c.error, S.ERR_OVERFLOW, "sinh(1e30) sets Overflow cleanly")
+
+c.clear()
+c.set_value(F(10) ** 9999)
+c.apply("dms")
+eq(c.error, None, "dms(1e9999) stays valid without error")
+try:
+    S.unary("dms", F(10) ** 10000)
+    FAIL.append("unary dms(1e10000) should overflow")
+except S.CalcError as _err:
+    eq(str(_err), S.ERR_OVERFLOW, "unary dms(1e10000) raises CalcError(ERR_OVERFLOW)")
+
+from decimal import InvalidOperation as _DecInv, Overflow as _DecOvf  # noqa: E402
+_orig_unary_raw = S._unary_raw
+try:
+    S._unary_raw = lambda *_a: (_ for _ in ()).throw(_DecOvf())
+    c.clear()
+    c.apply("sin")
+    eq(c.error, S.ERR_OVERFLOW, "ScientificCalc.apply maps decimal.Overflow to ERR_OVERFLOW")
+    S._unary_raw = lambda *_a: (_ for _ in ()).throw(_DecInv())
+    c.clear()
+    c.apply("sin")
+    eq(c.error, S.ERR_INVALID, "ScientificCalc.apply maps decimal.InvalidOperation to ERR_INVALID")
+finally:
+    S._unary_raw = _orig_unary_raw
+
 print("scientific: %d passed, %d failed" % (PASS, len(FAIL)))
 for f in FAIL[:60]:
     print("FAIL", f)

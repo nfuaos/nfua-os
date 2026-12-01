@@ -549,6 +549,203 @@ def sec_cli_contract():
 
 t.section(sec_cli_contract)
 
+
+def sec_audio_leave_inherited_and_linger():
+    """P0-3 (PipeWire exemption + Leave alone gets whole rest_cpus), P0-4 (mid-game off after
+    inheriting rest_cpus), and P1-2 (lingering Wine helper / tray launcher)."""
+    # 1. PipeWire / pipewire-pulse / wireplumber are exempted from affinity moves (never_pinned)
+    audio_procs = []
+    for cname in ("pipewire", "pipewire-pulse", "wireplumber"):
+        t.ok(core.never_pinned(core.Proc(9501, 1, cname, [], "/usr/bin/" + cname, "S", False)),
+             "%s is never_pinned" % cname)
+        ap = spawn([sys.executable, "-c",
+                    "import ctypes, time; ctypes.CDLL(None).prctl(15, %r, 0, 0, 0); time.sleep(300)" % cname.encode()])
+        audio_procs.append((cname, ap))
+    time.sleep(0.3)
+
+    # 2. Leave alone gets full rest_cpus (even if launched as child of a lowered process), while Lower gets low_cpus
+    if core.NCPU >= 4:
+        low_p = spawn([sys.executable, "-c", "import time; time.sleep(300)"])
+        leave_child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+        kids.append(leave_child)
+        # Re-parent test via explicit state + synthetic procs tree where leave_child descends from low_p
+        st_split = {
+            "on": True, "since": time.time() - 10, "split": True,
+            "game_cpus": sorted(core.GAME_CPUS), "rest_cpus": sorted(core.REST_CPUS),
+            "low_cpus": sorted(core.LOW_CPUS),
+            "low_pids": [low_p.pid], "leave_pids": [leave_child.pid], "masks": {},
+        }
+        fake_procs = {
+            low_p.pid: core.Proc(low_p.pid, os.getpid(), "lowerapp", [], "", "S", False),
+            leave_child.pid: core.Proc(leave_child.pid, low_p.pid, "obs", [], "", "S", False),
+        }
+        for cname, ap in audio_procs:
+            fake_procs[ap.pid] = core.Proc(ap.pid, os.getpid(), cname, [], "", "S", False)
+        before_audio = {cname: mask(ap.pid) for cname, ap in audio_procs}
+        core.split_now(st_split, procs=fake_procs)
+        t.eq(mask(low_p.pid), core.LOW_CPUS, "Lower priority app gets low_cpus")
+        t.eq(mask(leave_child.pid), core.REST_CPUS, "Leave alone app gets full rest_cpus (even under a lowered parent)")
+        for cname, ap in audio_procs:
+            t.eq(mask(ap.pid), before_audio[cname], "%s affinity mask untouched by split_now" % cname)
+        core.unsplit(st_split)
+        for p in (low_p, leave_child):
+            p.kill(); p.wait()
+
+    # 3. P0-4: game launched from a rest_cpus parent AFTER Game Mode is on inherits rest_cpus,
+    #    gets moved to game_cpus by tick(), and MUST get ALL_CPUS when Game Mode turns off mid-game!
+    if core.cpu_choice(FREEZE_APP).split:
+        core.on(FREEZE_APP)
+        st_on = core.read_state()
+        t.eq(mask(steam.pid), set(st_on["rest_cpus"]), "P0-4 setup: steam is on rest_cpus")
+        # Spawn a child inheriting our process's affinity after temporarily setting it to rest_cpus
+        orig_self_mask = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, set(st_on["rest_cpus"]))
+        try:
+            inherited_game = spawn([sys.executable, "-c", "import time; time.sleep(300)"],
+                                   env=dict(os.environ, SteamGameId="570"))
+        finally:
+            os.sched_setaffinity(0, orig_self_mask)
+        time.sleep(0.2)
+        t.eq(mask(inherited_game.pid), set(st_on["rest_cpus"]), "child started after on() inherited rest_cpus")
+        core.tick()
+        t.eq(mask(inherited_game.pid), set(st_on["game_cpus"]), "tick() moved inherited game to game_cpus")
+        st_after_tick = core.read_state()
+        t.eq(set(st_after_tick["masks"].get(str(inherited_game.pid), [])), core.ALL_CPUS,
+             "split_now() recorded ALL_CPUS instead of inherited rest_cpus")
+        core.off()
+        t.eq(mask(inherited_game.pid), core.ALL_CPUS,
+             "P0-4: mid-game off() restores ALL_CPUS instead of leaving game stuck on rest_cpus")
+        # Also verify unsplit() directly refuses to restore rest_cpus for a thread younger than since
+        young_p = spawn([sys.executable, "-c", "import time; time.sleep(300)"])
+        time.sleep(0.1)
+        os.sched_setaffinity(young_p.pid, set(st_on["game_cpus"]))
+        forged_state = {
+            "on": True, "since": time.time(), "split": True,
+            "game_cpus": sorted(st_on["game_cpus"]), "rest_cpus": sorted(st_on["rest_cpus"]),
+            "low_cpus": sorted(st_on["low_cpus"]),
+            "masks": {str(young_p.pid): sorted(st_on["rest_cpus"])},
+        }
+        core.unsplit(forged_state)
+        t.eq(mask(young_p.pid), core.ALL_CPUS, "unsplit() never restores rest_cpus for a thread younger than since")
+        inherited_game.kill(); inherited_game.wait()
+        young_p.kill(); young_p.wait()
+
+    for _cname, ap in audio_procs:
+        ap.kill(); ap.wait()
+
+    # 4. P1-2: lingering Wine helpers / crash reporters & idle launchers
+    # 4a. Orphaned wineserver / services.exe / crashreporter do not count as active games
+    winesrv = spawn([sys.executable, "-c",
+                     "import ctypes, time; ctypes.CDLL(None).prctl(15, b'wineserver', 0, 0, 0); time.sleep(300)"],
+                    env=dict(os.environ, WINEPREFIX="/tmp/fake-pfx"))
+    crashrep = spawn([sys.executable, "-c",
+                      "import ctypes, time; ctypes.CDLL(None).prctl(15, b'crashreporter', 0, 0, 0); time.sleep(300)"],
+                     env=dict(os.environ, SteamGameId="730"))
+    time.sleep(0.3)
+    procs_now = core.processes()
+    t.ok(winesrv.pid in procs_now and procs_now[winesrv.pid].game, "wineserver carries WINEPREFIX")
+    t.eq(core.game_pids(procs_now), set(), "orphaned wineserver and crashreporter do not keep game_pids() non-empty")
+    winesrv.kill(); winesrv.wait()
+    crashrep.kill(); crashrep.wait()
+
+    # 4b. Windowless idle launcher / post-window launcher expires and turns Game Mode off
+    launcher = core.Proc(9901, 1, "Launcher.exe", ["Launcher.exe"], "", "S", True, jiffies=100)
+    core._GAME_WATCH["trees"].clear()
+    act, has_w, cpu_a = core.active_game_pids({9901: launcher}, wins={9901: [("Launcher", "Game")]}, now=1000.0)
+    t.ok(9901 in act and has_w, "launcher with open window counts as active")
+    # Idle window stays open for >= 15s (last_cpu stays at 1000.0, last_window updates to 1020.0)
+    act_idle_win, has_w_idle, _ = core.active_game_pids(
+        {9901: launcher}, wins={9901: [("Launcher", "Game")]}, now=1020.0)
+    t.ok(9901 in act_idle_win and has_w_idle, "paused game / idle window at <2% CPU stays active while window open")
+    # Window closes at 1021.0: still gets full IDLE_AFTER_WINDOW_S grace anchored to last_window (1020.0)
+    act_grace, _, _ = core.active_game_pids({9901: launcher}, wins={}, now=1025.0)
+    t.ok(9901 in act_grace, "P1: closed idle window still gets full IDLE_AFTER_WINDOW_S grace")
+    # Past IDLE_AFTER_WINDOW_S after window closed: drops
+    act2, has_w2, _ = core.active_game_pids({9901: launcher}, wins={}, now=1020.0 + core.IDLE_AFTER_WINDOW_S + 1.0)
+    t.eq(act2, set(), "idle launcher whose window closed drops after IDLE_AFTER_WINDOW_S")
+    t.ok(not has_w2, "has_window is False after window closes")
+
+    # 4c. Process tree with NO window for >= 10 minutes (NO_WINDOW_GRACE_S) is dropped even if polling CPU
+    core._GAME_WATCH["trees"].clear()
+    poller = core.Proc(9902, 1, "EADesktop.exe", ["EADesktop.exe"], "", "S", True, jiffies=100)
+    core.active_game_pids({9902: poller}, wins={}, now=2000.0)
+    poller_busy = core.Proc(9902, 1, "EADesktop.exe", ["EADesktop.exe"], "", "S", True, jiffies=100 + 600 * 10)
+    act3, _, _ = core.active_game_pids({9902: poller_busy}, wins={}, now=2000.0 + core.NO_WINDOW_GRACE_S + 1.0)
+    t.eq(act3, set(), "windowless process tree never counts past 10-minute NO_WINDOW_GRACE_S")
+    core._GAME_WATCH["trees"].clear()
+
+    # 4d. tick() turns Game Mode off when only lingering wineserver remains after game_seen
+    linger = spawn([sys.executable, "-c",
+                    "import ctypes, time; ctypes.CDLL(None).prctl(15, b'wineserver', 0, 0, 0); time.sleep(300)"],
+                   env=dict(os.environ, WINEPREFIX="/tmp/fake-pfx2"))
+    time.sleep(0.2)
+    core.on(FREEZE_APP)
+    with core.Locked():
+        st_m = core.read_state()
+        st_m["game_seen"] = True
+        core.write_state(st_m)
+    st_tick = core.tick()
+    t.ok(not st_tick.get("on"), "tick() turns Game Mode off when only lingering wineserver remains")
+    linger.kill(); linger.wait()
+
+    # 5. Review P2 fixes: missing/corrupt state affinity recovery, on() preserves since, tick() rechecks on inside lock
+    if core.cpu_choice(FREEZE_APP).split:
+        stuck = spawn([sys.executable, "-c", "import time; time.sleep(300)"])
+        prot_stuck = spawn([sys.executable, "-c", "import ctypes, time; ctypes.CDLL(None).prctl(15, b'xfwm4', 0, 0, 0); time.sleep(300)"])
+        time.sleep(0.2)
+        os.sched_setaffinity(stuck.pid, core.REST_CPUS)
+        os.sched_setaffinity(prot_stuck.pid, core.REST_CPUS)
+        # Missing state.json: off() recovers pinned non-protected process back to ALL_CPUS
+        for sp in [core.state_path()] + core.old_state_paths():
+            if os.path.exists(sp):
+                os.unlink(sp)
+        r_rec = core.off()
+        t.ok(r_rec.get("restored_threads", 0) >= 1, "missing state.json: off() recovers pinned thread", r_rec)
+        t.eq(mask(stuck.pid), core.ALL_CPUS, "missing state.json: normal process restored to ALL_CPUS")
+        t.eq(mask(prot_stuck.pid), core.REST_CPUS, "missing state.json: protected process mask untouched")
+        # Corrupt state.json: off() also recovers pinned thread
+        os.sched_setaffinity(stuck.pid, core.GAME_CPUS)
+        with open(core.state_path(), "w") as f:
+            f.write("{corrupt")
+        r_cor = core.off()
+        t.ok(r_cor.get("restored_threads", 0) >= 1, "corrupt state.json: off() recovers pinned thread", r_cor)
+        t.eq(mask(stuck.pid), core.ALL_CPUS, "corrupt state.json: normal process restored to ALL_CPUS")
+        os.sched_setaffinity(prot_stuck.pid, core.ALL_CPUS)
+        stuck.kill(); stuck.wait()
+        prot_stuck.kill(); prot_stuck.wait()
+
+    # core.on() called while already on preserves original `since`
+    core.on(FREEZE_APP)
+    since1 = core.read_state().get("since")
+    time.sleep(0.05)
+    core.on(FREEZE_APP)
+    since2 = core.read_state().get("since")
+    t.eq(since2, since1, "core.on() while already on preserves original since")
+    core.off()
+
+    # core.tick() re-checks st.get("on") inside Locked() before writing game_seen
+    core.on(FREEZE_APP)
+    with core.Locked():
+        st_tmp = core.read_state()
+        st_tmp.pop("game_seen", None)
+        core.write_state(st_tmp)
+    # Turn state off just as active_game_pids returns a game (simulate concurrent off() racing before Locked())
+    real_active = core.active_game_pids
+    def race_active(procs=None, wins=None, now=None):
+        core.write_state({"on": False})
+        return ({99999}, True, True)
+    core.active_game_pids = race_active
+    try:
+        st_raced = core.tick()
+    finally:
+        core.active_game_pids = real_active
+    t.ok(not st_raced.get("on") and "game_seen" not in core.read_state(),
+         "tick() re-checks st.get('on') inside Locked() and does not resurrect off state", core.read_state())
+    core.off()
+
+
+t.section(sec_audio_leave_inherited_and_linger)
+
 for p in kids:
     try:
         p.send_signal(signal.SIGCONT); p.kill()

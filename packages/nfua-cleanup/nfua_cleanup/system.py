@@ -225,8 +225,13 @@ class Flatpak(Category):
         return res
 
 
-KPKG = re.compile(r"linux-(image|modules|modules-extra|headers|tools|cloud-tools|buildinfo)-(?:unsigned-)?"
-                  r"(\d+\.\d+(?:\.\d+)?-\d+)(?:-([a-z0-9]+))?")
+KPKG = re.compile(
+    r"linux-(?:"
+    r"(?:image|modules|modules-extra|headers|tools|cloud-tools|buildinfo)-(?:unsigned-)?"
+    r"|main-modules-[a-z0-9][a-z0-9.-]*-"
+    r"|(?:modules|objects|signatures)-nvidia-[a-z0-9][a-z0-9.-]*-"
+    r")(\d+\.\d+(?:\.\d+)?-\d+)(?:-([a-z][a-z0-9-]*))?"
+)
 VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?-\d+")
 
 
@@ -253,7 +258,8 @@ class Kernels(Category):
         """{version: {"packages": [...], "size": bytes}} of installed kernel packages."""
         rc, out, _err = ctx.run(["dpkg-query", "-W", "-f=${Package}\t${Status}\t${Installed-Size}\n",
                                  "linux-image-*", "linux-modules-*", "linux-headers-*", "linux-tools-*",
-                                 "linux-cloud-tools-*", "linux-buildinfo-*"])
+                                 "linux-cloud-tools-*", "linux-buildinfo-*", "linux-main-modules-*",
+                                 "linux-objects-nvidia-*", "linux-signatures-nvidia-*"])
         if rc == 127:
             return None
         found = {}
@@ -264,7 +270,7 @@ class Kernels(Category):
             m = KPKG.fullmatch(f[0])
             if not m:
                 continue
-            v = found.setdefault(m.group(2), {"packages": [], "size": 0})
+            v = found.setdefault(m.group(1), {"packages": [], "size": 0})
             v["packages"].append(f[0])
             v["size"] += int(f[2]) * 1024 if f[2].isdigit() else 0
         return found
@@ -324,16 +330,21 @@ class Kernels(Category):
         if not pkgs:
             out.detail = "no kernel chosen"
             return out
-        # what apt would really remove: only the listed packages, nothing else, or nothing at all
-        rc, sim, err = ctx.run(["apt-get", "-s", "purge"] + pkgs, timeout=300)
+        # what apt would really remove: only the listed packages, nothing else, and never install/upgrade anything
+        rc, sim, err = ctx.run(["apt-get", "-s", "--no-install-recommends", "purge"] + pkgs, timeout=300)
         gone = set(re.findall(r"^(?:Purg|Remv) (\S+)", sim, re.M))
+        inst = sorted(set(re.findall(r"^Inst (\S+)", sim, re.M)))
         extra = sorted(gone - set(pkgs))
-        if rc != 0 or extra:
-            out.problems.append("apt would also remove: %s" % ", ".join(extra) if extra else
-                                "apt-get -s purge: %s" % (err.strip() or rc))
+        if rc != 0 or extra or inst:
+            if extra:
+                out.problems.append("apt would also remove: %s" % ", ".join(extra))
+            if inst:
+                out.problems.append("apt would install or upgrade: %s" % ", ".join(inst))
+            if not extra and not inst:
+                out.problems.append("apt-get -s purge: %s" % (err.strip() or rc))
             out.detail = "nothing removed"
             return out
-        rc, _o, err = ctx.run(["apt-get", "purge", "-y", "-q"] + pkgs, timeout=1800)
+        rc, _o, err = ctx.run(["apt-get", "purge", "-y", "-q", "--no-install-recommends"] + pkgs, timeout=1800)
         if rc != 0:
             out.problems.append("apt-get purge: %s" % (err.strip()[-400:] or rc))
             return out

@@ -275,8 +275,10 @@ try:
     t.eq([index_for_angle(3, a) for a in (150, 30, 270)], [0, 1, 2], "3-slice index_for_angle")
     t.eq([index_for_angle(4, a) for a in (90, 0, 270, 180)], [0, 1, 2, 3], "4-slice index_for_angle unchanged")
     t.eq(short({"restore": True, "settings": {}}), "Restore Settings", "short() restore label")
-    t.eq(short({"restore": False, "settings": {"fps_cap": "auto", "vsync": True}}, hz=160),
-         "157 FPS · V-Sync on", "short() auto cap uses Hz - 3")
+    t.eq(short({"restore": False, "settings": {"fps_cap": "auto", "vsync": True}}, hz=160, vrr=True),
+         "157 FPS · V-Sync on", "short() auto cap uses Hz - 3 when VRR is active")
+    t.eq(short({"restore": False, "settings": {"fps_cap": "auto", "vsync": True}}, hz=160, vrr=False),
+         "No cap · V-Sync on", "P1-28: short() auto cap shows No cap when VRR is off")
     x0, y0 = int(cx - OUTER_BOUND * SCALE), int(cy - OUTER_BOUND * SCALE)
     img.copy(x0 - 20, y0 - 20, 2 * OUTER_BOUND * SCALE + 40, 2 * OUTER_BOUND * SCALE + 40).save(shot)
     instance.ask(SOCK, "CANCEL")

@@ -6,6 +6,7 @@ group is switched with XkbLockGroup (vendor/x11.py), never with setxkbmap.
 """
 import ctypes
 import ctypes.util
+import xml.etree.ElementTree as ET
 
 _x = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
 _x.XkbKeysymToModifiers.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
@@ -22,8 +23,62 @@ _x.XFlush.argtypes = [ctypes.c_void_p]
 XK_NUM_LOCK = 0xFF7F
 XKB_USE_CORE_KBD = 0x100
 
-NAMES = {"us": "English (United States)", "gb": "English (United Kingdom)", "ua": "Ukrainian",
-         "ru": "Russian", "de": "German", "fr": "French", "pl": "Polish"}
+EVDEV_XML = "/usr/share/X11/xkb/rules/evdev.xml"
+FALLBACK_NAMES = {"us": "English (United States)", "gb": "English (United Kingdom)", "ua": "Ukrainian",
+                  "ru": "Russian", "de": "German", "fr": "French", "pl": "Polish"}
+_CATALOG_CACHE = {}
+
+
+def load_catalog(xml_path=None):
+    """Return ({code: description}, {code: shortDescription}) parsed from evdev.xml (cached)."""
+    p = xml_path or EVDEV_XML
+    cached = _CATALOG_CACHE.get(p)
+    if cached is not None:
+        return cached
+    names = dict(FALLBACK_NAMES)
+    shorts = {}
+    try:
+        root = ET.parse(p).getroot()
+        for lay in root.findall(".//layoutList/layout"):
+            ci = lay.find("configItem")
+            if ci is None:
+                continue
+            code = (ci.findtext("name") or "").strip()
+            if not code:
+                continue
+            desc = (ci.findtext("description") or "").strip()
+            short = (ci.findtext("shortDescription") or "").strip()
+            if desc:
+                names[code] = desc
+            if short:
+                shorts[code] = short
+    except (OSError, ET.ParseError):
+        pass
+    res = (names, shorts)
+    _CATALOG_CACHE[p] = res
+    return res
+
+
+def layout_names(xml_path=None):
+    """Return {code: description} from evdev.xml (cached, with minimal fallback)."""
+    return load_catalog(xml_path)[0]
+
+
+def layout_name(code, xml_path=None):
+    """Human-readable display name for XKB layout `code`."""
+    return layout_names(xml_path).get(code, code)
+
+
+def layout_label(code, overrides=None, xml_path=None):
+    """Short uppercase badge label for XKB layout `code`."""
+    if overrides and code in overrides:
+        return overrides[code]
+    shorts = load_catalog(xml_path)[1]
+    short = shorts.get(code) or code
+    return short[:3].upper()
+
+
+NAMES = layout_names()
 
 
 def numlock_mask(x):

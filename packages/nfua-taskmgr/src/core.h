@@ -49,6 +49,7 @@ public:
     int intervalMs() const;
     static constexpr int kTrayHiddenMs = 2000;   // the tray copy's reading while the window is hidden / minimised
     int tickMs() const { return tickInterval; }  // the sampler's current interval (0 = stopped)
+    bool isSnapStale() const;                    // true when Paused or snapshot is older than 2 intervals (min 3 s)
     void refreshNow();
 
     SnapshotPtr snap;

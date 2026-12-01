@@ -34,7 +34,11 @@ AUTO = '/etc/xdg/xdg-nfua/autostart/%s-watch.desktop' % APP
 DRV_MOD = '/usr/lib/xorg/modules/input/libinput_drv.so'
 DRV_DIV = DRV_MOD + '.nfua-orig'
 PKG_DRV = LIBDIR + '/libinput_drv.so'
+PKG_INFO = LIBDIR + '/build-info.json'
+PKG_TOOL = LIBDIR + '/system/nfua-scroll-driver'
 TOOL = os.path.join(ROOT, 'system', 'nfua-scroll-driver')
+BUILT = os.path.join(ROOT, 'driver', 'out', 'libinput_drv.so')
+INFO = os.path.join(ROOT, 'driver', 'out', 'build-info.json')
 
 
 def keys(text):
@@ -45,7 +49,15 @@ def test_packaging_metadata(t):
     rep = packaging.check_repo(ROOT)
     t.eq(rep.get('problems'), [], 'packaging/package.toml has 0 problems')
     t.eq(rep.get('warnings'), [], 'packaging/package.toml has 0 warnings')
-    t.eq(sorted(rep.get('scripts') or []), ['postinst', 'prerm'], 'postinst and prerm maintainer fragments present')
+    t.eq(sorted(rep.get('scripts') or []), ['postinst', 'postrm', 'preinst', 'triggers'], 'preinst, postinst, postrm, and triggers files present')
+    t.ok(not os.path.exists(os.path.join(ROOT, 'packaging', 'prerm')), 'obsolete packaging/prerm removed')
+    trig_path = os.path.join(ROOT, 'packaging', 'triggers')
+    t.ok(os.path.isfile(trig_path), 'packaging/triggers present')
+    trig_lines = [l.strip() for l in open(trig_path).read().splitlines() if l.strip() and not l.strip().startswith('#')]
+    t.ok('interest-noawait /usr/lib/xorg/modules/input' in trig_lines and
+         'interest-noawait /usr/lib/xorg/modules' in trig_lines and
+         'interest-noawait /usr/lib/x86_64-linux-gnu/libinput.so.10' in trig_lines,
+         'packaging/triggers watches Xorg input modules and libinput10 with interest-noawait', trig_lines)
     pkg = rep['data'].get('package', rep['data'])
     t.eq(pkg.get('name'), APP, 'package name is nfua-scroll')
     t.eq(pkg.get('architecture'), 'amd64', 'architecture is amd64')
@@ -53,7 +65,7 @@ def test_packaging_metadata(t):
           'libinput10', 'libx11-6', 'libxi6', 'libc6'}
          <= set(pkg.get('depends', [])), 'runtime Depends include Python, nfua_common, Xorg input and C libs',
          pkg.get('depends'))
-    for script_name in ('postinst', 'prerm'):
+    for script_name in ('preinst', 'postinst', 'postrm'):
         path = os.path.join(ROOT, 'packaging', script_name)
         frag = open(path).read()
         t.ok(not frag.startswith('#!'), '%s has no #! shebang line' % script_name)
@@ -153,6 +165,7 @@ def test_system_stage(t):
         LIBDIR + '/selftest.py',
         LIBDIR + '/system/nfua-scroll-driver',
         LIBDIR + '/libinput_drv.so',
+        LIBDIR + '/build-info.json',
         LIBDIR + '/LICENSE',
         LIBDIR + '/driver/LICENSE',
     ]
@@ -203,87 +216,159 @@ def test_system_stage(t):
         run.cleanup()
 
 
+def _real_stock_bytes():
+    try:
+        st = json.load(open('/var/lib/nfua-scroll/state.json'))
+        if os.path.exists(st['stock_copy']):
+            return open(st['stock_copy'], 'rb').read()
+    except (OSError, ValueError, KeyError):
+        pass
+    return open(DRV_MOD, 'rb').read()
+
+
+def _write_dpkg_status(admin, vers):
+    with open(os.path.join(admin, 'status'), 'w') as f:
+        for pkg, ver in vers.items():
+            f.write('Package: %s\nStatus: install ok installed\nArchitecture: amd64\nVersion: %s\n'
+                    'Maintainer: Test <test@example.invalid>\nDescription: test stub\n\n' % (pkg, ver))
+
+
 def test_dpkg_divert_maintainer_scripts(t):
-    """Exercise packaging/postinst and packaging/prerm with real dpkg-divert inside fake DPKG_ROOT."""
+    """Exercise packaging/preinst, postinst, postrm with real dpkg-divert, DPKG_ROOT, and verify fallback."""
+    preinst_frag = open(os.path.join(ROOT, 'packaging', 'preinst')).read()
     postinst_frag = open(os.path.join(ROOT, 'packaging', 'postinst')).read()
-    prerm_frag = open(os.path.join(ROOT, 'packaging', 'prerm')).read()
-    stock_bytes = b'STOCK-XORG-LIBINPUT-DRIVER-V1\n'
+    postrm_frag = open(os.path.join(ROOT, 'packaging', 'postrm')).read()
+    stock_bytes = _real_stock_bytes()
     stock_v2 = b'STOCK-XORG-LIBINPUT-DRIVER-V2\n'
-    patched_bytes = b'PATCHED-NFUA-LIBINPUT-DRIVER\n'
+    patched_bytes = open(BUILT, 'rb').read()
+    info = json.load(open(INFO))
+    base_vers = {
+        'xserver-xorg-input-libinput': info['driver_version'],
+        'xserver-xorg-core': info['xserver_xorg_core'],
+        'libinput10': info['libinput10'],
+    }
+    host_div_before = open('/var/lib/dpkg/diversions', 'rb').read()
 
     with tempfile.TemporaryDirectory(prefix='nfua-scroll-divert.') as root:
         admin = os.path.join(root, 'var', 'lib', 'dpkg')
-        os.makedirs(admin)
+        os.makedirs(os.path.join(admin, 'updates'))
+        os.makedirs(os.path.join(admin, 'info'))
         open(os.path.join(admin, 'diversions'), 'w').close()
+        _write_dpkg_status(admin, base_vers)
+
+        preinst = os.path.join(root, 'preinst.sh')
         postinst = os.path.join(root, 'postinst.sh')
-        prerm = os.path.join(root, 'prerm.sh')
+        postrm = os.path.join(root, 'postrm.sh')
+        open(preinst, 'w').write('#!/bin/sh\nset -e\n' + preinst_frag)
         open(postinst, 'w').write('#!/bin/sh\nset -e\n' + postinst_frag)
-        open(prerm, 'w').write('#!/bin/sh\nset -e\n' + prerm_frag)
+        open(postrm, 'w').write('#!/bin/sh\nset -e\n' + postrm_frag)
         env = {'PATH': os.environ.get('PATH', '/usr/sbin:/usr/bin:/sbin:/bin'),
                'DPKG_ROOT': root, 'DPKG_ADMINDIR': admin, 'LANG': 'C.UTF-8'}
 
         mod = root + DRV_MOD
         div = root + DRV_DIV
         pkg = root + PKG_DRV
+        pkg_info = root + PKG_INFO
+        pkg_tool = root + PKG_TOOL
         os.makedirs(os.path.dirname(mod))
-        os.makedirs(os.path.dirname(pkg))
+        os.makedirs(os.path.dirname(pkg_tool))
         open(mod, 'wb').write(stock_bytes)
         open(pkg, 'wb').write(patched_bytes)
+        info_pkg = dict(info, control_build_identical_to_ubuntu=None)
+        open(pkg_info, 'w').write(json.dumps(info_pkg))
+        shutil.copy2(TOOL, pkg_tool)
 
         # Non-action maintainer states are no-ops
-        for act in ('abort-upgrade', 'abort-remove', 'abort-deconfigure'):
-            r = subprocess.run(['/bin/sh', postinst, act], env=env, capture_output=True, text=True)
-            t.eq(r.returncode, 0, 'postinst %s succeeds as no-op' % act, r.stderr)
-        t.ok(not os.path.islink(mod) and open(mod, 'rb').read() == stock_bytes, 'postinst non-configure leaves stock intact')
+        for scr, act in ((preinst, 'abort-upgrade'), (postinst, 'abort-upgrade'), (postinst, 'abort-remove'),
+                         (postinst, 'abort-deconfigure'), (postrm, 'upgrade'), (postrm, 'abort-upgrade')):
+            r = subprocess.run(['/bin/sh', scr, act], env=env, capture_output=True, text=True)
+            t.eq(r.returncode, 0, '%s %s succeeds as no-op' % (os.path.basename(scr), act), r.stderr)
+        t.ok(not os.path.islink(mod) and open(mod, 'rb').read() == stock_bytes, 'non-action states leave stock intact')
 
-        # 1. postinst configure diverts stock driver and symlinks our patched build
+        # 1. preinst install diverts stock driver with --root "$DPKG_ROOT"
+        r = subprocess.run(['/bin/sh', preinst, 'install'], env=env, capture_output=True, text=True)
+        t.eq(r.returncode, 0, 'preinst install exits 0', r.stdout + r.stderr)
+        lp = subprocess.run(['dpkg-divert', '--root=' + root, '--listpackage', DRV_MOD], env=env, capture_output=True, text=True).stdout.strip()
+        t.eq(lp, APP, 'dpkg-divert registers package nfua-scroll in DPKG_ROOT')
+        t.ok(not os.path.lexists(mod) and os.path.isfile(div) and open(div, 'rb').read() == stock_bytes,
+             'preinst moved stock driver to .nfua-orig')
+
+        # 2. postinst configure verifies and symlinks our patched build
         r = subprocess.run(['/bin/sh', postinst, 'configure'], env=env, capture_output=True, text=True)
         t.eq(r.returncode, 0, 'postinst configure exits 0', r.stdout + r.stderr)
-        lp = subprocess.run(['dpkg-divert', '--listpackage', DRV_MOD], env=env, capture_output=True, text=True).stdout.strip()
-        t.eq(lp, APP, 'dpkg-divert registers package nfua-scroll for libinput_drv.so')
         t.ok(os.path.islink(mod) and os.readlink(mod) == PKG_DRV, 'libinput_drv.so symlinks to /usr/lib/nfua/nfua-scroll/libinput_drv.so')
-        t.ok(os.path.isfile(div) and not os.path.islink(div) and open(div, 'rb').read() == stock_bytes,
-             'original stock driver preserved intact at .nfua-orig')
 
-        # 2. Idempotent reconfigure / package upgrade
+        # 3. Idempotent upgrade (preinst upgrade + postinst configure)
+        r_pu = subprocess.run(['/bin/sh', preinst, 'upgrade', '0.1'], env=env, capture_output=True, text=True)
         r = subprocess.run(['/bin/sh', postinst, 'configure', '0.1'], env=env, capture_output=True, text=True)
-        t.eq(r.returncode, 0, 'postinst configure is idempotent on upgrade', r.stdout + r.stderr)
-        t.ok(os.path.islink(mod) and open(div, 'rb').read() == stock_bytes, 'idempotent reconfigure keeps symlink and original stock')
+        t.eq((r_pu.returncode, r.returncode), (0, 0), 'preinst upgrade + postinst configure is idempotent', r_pu.stderr + r.stderr)
+        t.ok(os.path.islink(mod) and os.readlink(mod) == PKG_DRV and open(div, 'rb').read() == stock_bytes,
+             'idempotent upgrade keeps symlink and original stock')
 
-        # 3. Simulated distribution xserver-xorg-input-libinput update writes to --truename
-        truename = subprocess.run(['dpkg-divert', '--truename', DRV_MOD], env=env, capture_output=True, text=True).stdout.strip()
+        # 4. Simulated distribution xserver-xorg-input-libinput security update -> trigger falls back to .nfua-orig
+        truename = subprocess.run(['dpkg-divert', '--root=' + root, '--truename', DRV_MOD], env=env, capture_output=True, text=True).stdout.strip()
         t.eq(truename, DRV_DIV, 'dpkg-divert --truename points to .nfua-orig')
         open(root + truename, 'wb').write(stock_v2)
-        t.ok(os.path.islink(mod) and os.readlink(mod) == PKG_DRV, 'distribution update leaves patched symlink untouched')
+        _write_dpkg_status(admin, dict(base_vers, **{'xserver-xorg-input-libinput': '1.5.0-1ubuntu0.1'}))
+        rt = subprocess.run(['/bin/sh', postinst, 'triggered', '/usr/lib/xorg/modules/input'], env=env, capture_output=True, text=True)
+        t.eq(rt.returncode, 0, 'postinst triggered exits 0 on driver upgrade fallback', rt.stdout + rt.stderr)
+        t.ok(os.path.islink(mod) and os.readlink(mod) == 'libinput_drv.so.nfua-orig' and 'falling back' in rt.stderr,
+             'upstream driver update triggers safe fallback to libinput_drv.so.nfua-orig', rt.stderr)
 
-        # 4. prerm upgrade should keep diversion intact; prerm remove restores exact diverted driver
-        ru = subprocess.run(['/bin/sh', prerm, 'upgrade', '0.2'], env=env, capture_output=True, text=True)
-        t.eq(ru.returncode, 0, 'prerm upgrade succeeds cleanly')
-        t.ok(os.path.islink(mod) and os.path.isfile(div), 'prerm upgrade preserves active diversion')
+        # 5. Simulated xserver-xorg-core ABI/version update -> trigger falls back even with original .nfua-orig
+        open(div, 'wb').write(stock_bytes)
+        _write_dpkg_status(admin, base_vers)
+        subprocess.run(['/bin/sh', postinst, 'configure'], env=env, check=True)
+        t.eq(os.readlink(mod), PKG_DRV, 'restored patched symlink when versions match')
+        _write_dpkg_status(admin, dict(base_vers, **{'xserver-xorg-core': '2:21.99.0-1'}))
+        rc = subprocess.run(['/bin/sh', postinst, 'triggered', '/usr/lib/xorg/modules'], env=env, capture_output=True, text=True)
+        t.eq(rc.returncode, 0, 'postinst triggered exits 0 on xserver-xorg-core bump')
+        t.ok(os.path.islink(mod) and os.readlink(mod) == 'libinput_drv.so.nfua-orig',
+             'xserver-xorg-core bump triggers safe fallback to libinput_drv.so.nfua-orig')
 
-        rr = subprocess.run(['/bin/sh', prerm, 'remove'], env=env, capture_output=True, text=True)
-        t.eq(rr.returncode, 0, 'prerm remove exits 0', rr.stdout + rr.stderr)
-        lp_after = subprocess.run(['dpkg-divert', '--listpackage', DRV_MOD], env=env, capture_output=True, text=True).stdout.strip()
-        t.eq(lp_after, '', 'dpkg-divert entry removed cleanly on prerm remove')
+        # 6. Simulated libinput10 symbol mismatch -> trigger falls back to .nfua-orig
+        _write_dpkg_status(admin, base_vers)
+        subprocess.run(['/bin/sh', postinst, 'configure'], env=env, check=True)
+        li_dir = os.path.join(root, 'usr', 'lib', 'x86_64-linux-gnu')
+        os.makedirs(li_dir, exist_ok=True)
+        li_c = os.path.join(root, 'li_stub.c')
+        open(li_c, 'w').write('int unrelated_sym(void) { return 0; }\n')
+        subprocess.run(['cc', '-shared', '-fPIC', '-o', os.path.join(li_dir, 'libinput.so.10'), li_c], check=True)
+        rl = subprocess.run(['/bin/sh', postinst, 'triggered', '/usr/lib/x86_64-linux-gnu/libinput.so.10'],
+                            env=env, capture_output=True, text=True)
+        t.eq(rl.returncode, 0, 'postinst triggered exits 0 on libinput10 symbol mismatch')
+        t.ok(os.path.islink(mod) and os.readlink(mod) == 'libinput_drv.so.nfua-orig',
+             'libinput10 symbol mismatch triggers safe fallback to libinput_drv.so.nfua-orig')
+        os.unlink(os.path.join(li_dir, 'libinput.so.10'))
+
+        # 7. postrm remove restores exact diverted driver and removes diversion
+        open(div, 'wb').write(stock_v2)
+        rr = subprocess.run(['/bin/sh', postrm, 'remove'], env=env, capture_output=True, text=True)
+        t.eq(rr.returncode, 0, 'postrm remove exits 0', rr.stdout + rr.stderr)
+        lp_after = subprocess.run(['dpkg-divert', '--root=' + root, '--listpackage', DRV_MOD], env=env, capture_output=True, text=True).stdout.strip()
+        t.eq(lp_after, '', 'dpkg-divert entry removed cleanly on postrm remove')
         t.ok(not os.path.islink(mod) and os.path.isfile(mod) and open(mod, 'rb').read() == stock_v2 and not os.path.lexists(div),
              'stock driver (v2) restored to original path and .nfua-orig removed')
 
-        # 5. prerm deconfigure restores cleanly after fresh configure
+        # 8. preinst install + postrm abort-install restores cleanly
         open(mod, 'wb').write(stock_bytes)
-        subprocess.run(['/bin/sh', postinst, 'configure'], env=env, check=True)
-        rd = subprocess.run(['/bin/sh', prerm, 'deconfigure'], env=env, capture_output=True, text=True)
-        t.eq(rd.returncode, 0, 'prerm deconfigure exits 0', rd.stdout + rd.stderr)
+        subprocess.run(['/bin/sh', preinst, 'install'], env=env, check=True)
+        ra = subprocess.run(['/bin/sh', postrm, 'abort-install'], env=env, capture_output=True, text=True)
+        t.eq(ra.returncode, 0, 'postrm abort-install exits 0', ra.stderr)
         t.ok(not os.path.islink(mod) and open(mod, 'rb').read() == stock_bytes and not os.path.lexists(div),
-             'prerm deconfigure restores original driver')
+             'postrm abort-install restores original driver')
 
-        # 6. Install + remove when no stock driver file exists yet
+        # 9. Install + remove when no stock driver file exists yet
         os.unlink(mod)
+        subprocess.run(['/bin/sh', preinst, 'install'], env=env, check=True)
         r_no_stock = subprocess.run(['/bin/sh', postinst, 'configure'], env=env, capture_output=True, text=True)
-        t.eq(r_no_stock.returncode, 0, 'postinst configure succeeds even before stock file exists', r_no_stock.stderr)
-        t.ok(os.path.islink(mod), 'symlink placed when no prior stock file existed')
-        r_rm_no_stock = subprocess.run(['/bin/sh', prerm, 'remove'], env=env, capture_output=True, text=True)
-        t.eq(r_rm_no_stock.returncode, 0, 'prerm remove succeeds cleanly when no .nfua-orig existed', r_rm_no_stock.stderr)
-        t.ok(not os.path.lexists(mod), 'symlink cleanly removed')
+        t.eq(r_no_stock.returncode, 0, 'postinst configure exits cleanly when no stock file exists yet', r_no_stock.stderr)
+        t.ok(not os.path.lexists(mod), 'no dangling .nfua-orig symlink created when no stock file existed')
+        r_rm_no_stock = subprocess.run(['/bin/sh', postrm, 'remove'], env=env, capture_output=True, text=True)
+        t.eq(r_rm_no_stock.returncode, 0, 'postrm remove succeeds cleanly when no .nfua-orig existed', r_rm_no_stock.stderr)
+        t.ok(not os.path.lexists(mod), 'module path clean after remove')
+
+    t.eq(open('/var/lib/dpkg/diversions', 'rb').read(), host_div_before, 'host /var/lib/dpkg/diversions untouched')
 
 
 def main():

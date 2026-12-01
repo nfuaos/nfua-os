@@ -7,12 +7,14 @@ import fcntl
 import fnmatch
 import json
 import os
+import platform
 import re
 import shutil
 import stat
 import subprocess
 import threading
 import time
+import weakref
 
 import archive
 import exwire                               # the library path lines, before any library import
@@ -20,6 +22,7 @@ from pathlib import Path
 
 from nfua_common import config
 from nfua_common import fmt as _fmt
+from nfua_common import gameactive as _gameactive
 
 from PyQt6.QtCore import QObject, QRunnable, QSize, QThread, QThreadPool, pyqtSignal
 from PyQt6.QtCore import QPointF, QRect, Qt
@@ -484,12 +487,19 @@ class _Engine(QIconEngine):
     def clone(self):
         e = _Engine(self.name)
         e.cache = self.cache
-        _ENGINES.append(e)       # Qt owns it; keep the Python half alive too
+        _ENGINES.add(e)          # Qt owns it; keep a weak ref so trimmed pixmaps can be cleared
         return e
 
 
 _ICONS = {}
-_ENGINES = []
+_ENGINES = weakref.WeakSet()
+
+
+def clear_large_icon_cache(min_px=256):
+    """Drop cached icon pixmaps at or above `min_px` when the resident process trims memory."""
+    for eng in list(_ENGINES):
+        for k in [k for k in eng.cache if k[1] >= min_px]:
+            eng.cache.pop(k, None)
 
 
 DEVICE_SLOTS = {"drive_phone": "explorer.device_phone", "drive_iphone": "explorer.device_phone_afc",
@@ -583,7 +593,7 @@ def icon(name):
         _ICONS[name] = ic
     if ic is None:
         eng = _Engine(name)
-        _ENGINES.append(eng)
+        _ENGINES.add(eng)
         ic = QIcon(eng)
         _ICONS[name] = ic
     return ic
@@ -627,20 +637,110 @@ class _Task(QRunnable):
 _bridge = None
 _pool = None
 _thumb_pool = None
+_size_pool = None
+
+_MEM_TOTAL_CACHE = None
+_FULLSCREEN_HOOK = None
+_IOPRIO_NR = {"x86_64": 251, "amd64": 251, "aarch64": 30}.get(platform.machine().lower())
+
+
+class StopEvent(threading.Event):
+    """Real threading.Event stop signal whose truthiness matches is_set()."""
+
+    def __bool__(self):
+        return self.is_set()
+
+    def append(self, _value=1):
+        self.set()
+
+
+def _stop_requested(stop):
+    if stop is None:
+        return False
+    if isinstance(stop, threading.Event):
+        return stop.is_set()
+    if callable(stop):
+        return bool(stop())
+    return bool(stop)
+
+
+def mem_total_bytes():
+    """Physical RAM in bytes from /proc/meminfo (0 if unreadable)."""
+    global _MEM_TOTAL_CACHE
+    if _MEM_TOTAL_CACHE is not None:
+        return _MEM_TOTAL_CACHE
+    total = 0
+    try:
+        with open("/proc/meminfo", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        total = int(parts[1]) * 1024
+                    break
+    except OSError:
+        total = 0
+    _MEM_TOTAL_CACHE = total
+    return total
+
+
+def set_idle_io_priority(nice_val=19):
+    """Best-effort idle CPU and I/O priority for the current worker thread only."""
+    if threading.current_thread() is threading.main_thread():
+        return
+    try:
+        tid = threading.get_native_id()
+    except AttributeError:
+        return
+    try:
+        os.setpriority(os.PRIO_PROCESS, tid, int(nice_val))
+    except OSError:
+        pass
+    if _IOPRIO_NR is not None:
+        try:
+            _libc.syscall(_IOPRIO_NR, 1, tid, 3 << 13)    # IOPRIO_WHO_PROCESS, IOPRIO_CLASS_IDLE
+        except (OSError, NameError, AttributeError):
+            pass
+
+
+def is_gamemode_active():
+    """True when NFUA Game Mode has an active state file."""
+    try:
+        return bool(_gameactive.is_game_mode_active())
+    except Exception:
+        return False
+
+
+def is_fullscreen_active():
+    """True when Game Mode is active or the active X11 window is fullscreen or covers a monitor.
+    Delegates to `nfua_common.gameactive.is_game_in_front`; tests can override `_FULLSCREEN_HOOK`."""
+    hook = _FULLSCREEN_HOOK
+    if hook is not None:
+        try:
+            return bool(hook())
+        except Exception:
+            return False
+    try:
+        return bool(_gameactive.is_game_in_front())
+    except Exception:
+        return False
 
 
 def init_async():
-    global _bridge, _pool, _thumb_pool
+    global _bridge, _pool, _thumb_pool, _size_pool
     _bridge = _Bridge()
     _pool = QThreadPool()
     _pool.setMaxThreadCount(16)
     _thumb_pool = QThreadPool()
     _thumb_pool.setMaxThreadCount(4)
+    _size_pool = QThreadPool()
+    _size_pool.setMaxThreadCount(1)
 
 
-def run_async(fn, cb, thumbs=False):
+def run_async(fn, cb, thumbs=False, size=False):
     """Run fn() on a worker thread, then cb(result) on the UI thread."""
-    (_thumb_pool if thumbs else _pool).start(_Task(fn, cb))
+    pool = _size_pool if size and _size_pool is not None else (_thumb_pool if thumbs else _pool)
+    pool.start(_Task(fn, cb))
 
 
 # --------------------------------------------------------------------------
@@ -1290,17 +1390,29 @@ def terminate_handle_pids(pids, force=False, kill_fn=None, expected_starttimes=N
 # --------------------------------------------------------------------------
 
 class Entry:
-    __slots__ = ("name", "path", "is_dir", "size", "mtime", "type", "link", "icon")
+    __slots__ = ("name", "path", "is_dir", "size", "mtime", "type", "link", "icon", "_nat_key")
 
     def __init__(self, name, path, is_dir, size, mtime, link=False, type_=None, icon_=None):
         self.name, self.path, self.is_dir = name, path, is_dir
         self.size, self.mtime, self.link = size, mtime, link
         self.type = type_ or type_name(name, is_dir)
         self.icon = icon_ or icon_name_for(path, is_dir)
+        self._nat_key = None
 
     @property
     def hidden(self):
         return self.name.startswith(".")
+
+
+def natural_key_of(e):
+    k = getattr(e, "_nat_key", None)
+    if k is None:
+        k = natural_key(e.name)
+        try:
+            e._nat_key = k
+        except AttributeError:
+            pass
+    return k
 
 
 def make_entry(path, de=None):
@@ -1381,6 +1493,27 @@ def rename_noreplace(src, dst):
     if os.path.lexists(dst):
         raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst)
     os.rename(src, dst)
+
+
+def is_case_only_rename(src, target):
+    """True when `target` already exists solely because of case-insensitive lookup of `src`
+    itself (FAT32/exFAT/NTFS/SMB), never when `target` is another file or separate hardlink."""
+    s_name = os.path.basename(src)
+    t_name = os.path.basename(target)
+    if s_name == t_name or s_name.casefold() != t_name.casefold():
+        return False
+    try:
+        st_src = os.lstat(src)
+        st_dst = os.lstat(target)
+    except OSError:
+        return False
+    if not os.path.samestat(st_src, st_dst):
+        return False
+    try:
+        with os.scandir(os.path.dirname(src) or ".") as it:
+            return not any(de.name == t_name for de in it)
+    except OSError:
+        return False
 
 
 def rename_pairs(pairs, tag=None):
@@ -1991,6 +2124,8 @@ class FileJob(QThread):
         self.mode, self.sources, self.dest = mode, list(sources), dest
         self.cancelled = False
         self.errors, self.created = [], []
+        self.created_mtimes = {}
+        self.no_undo = False
         self.arc = {}            # options of an "unzip" job (see _run_unzip)
         self.targets = []        # unzip: the folder each archive went into
         self.pairs = []          # (source, destination) of each top-level item, for Undo
@@ -2012,6 +2147,8 @@ class FileJob(QThread):
         # in batches (FLUSH_FILES / FLUSH_BYTES); False = delete each right after copying
         self.flush_moves = True
         self._pending, self._pending_dirs, self._pending_bytes = [], [], 0
+        self._pace_queue, self._pace_inflight = [], []
+        self._pace_bytes = self._pace_inflight_bytes = 0
         self._late, self._netdev = [], {}      # network copies whose times are set later
         self._late_cv, self._late_busy = threading.Condition(), 0
         self._unlocked = {}      # read-only NTFS folders opened for this job -> their old mode
@@ -2165,7 +2302,7 @@ class FileJob(QThread):
         return total
 
     COPY_CHUNK = 16 * 1024 * 1024     # kernel copy step (progress / cancel granularity)
-    STEADY_MIN = 512 * 1024 * 1024    # files this big are written to disk as they are copied
+    STEADY_MIN = 32 * 1024 * 1024     # files this big are paced within the file; smaller ones across files
     STEADY_WINDOW = 64 * 1024 * 1024  # ... in steps of this size
     # How big files reach the disk (both switchable while copying):
     #   write_step_mb  size of each step sent to the disk; 0 = Linux's own RAM write cache
@@ -2226,6 +2363,97 @@ class FileJob(QThread):
     READ_CHUNK = 4 * 1024 * 1024      # fallback read/write step
     _NO_CFR = {errno.EXDEV, errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EBADF,
                errno.ETXTBSY, errno.EPERM}
+
+    def _effective_window(self, step):
+        base = self.STEADY_WINDOW
+        if base == 64 * 1024 * 1024:
+            mem = mem_total_bytes()
+            if mem > 0:
+                base = min(base, max(16 * 1024 * 1024, mem // 128))
+        return max(1, base * step // 64)
+
+    @staticmethod
+    def _close_pace_item(fi_d, fo_d, drop_cache=True):
+        if drop_cache:
+            for fd in (fo_d, fi_d):
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+        for fd in (fo_d, fi_d):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _pace_add(self, fi, fo, size, net):
+        """Pace smaller files across the job by cumulative bytes written so multi-file copies
+        cannot fill the page cache unbounded."""
+        step = self.write_step_mb
+        if step <= 0 or _sfr is None or size <= 0:
+            return
+        try:
+            fi_d = fcntl.fcntl(fi, fcntl.F_DUPFD_CLOEXEC, 0)
+            try:
+                fo_d = fcntl.fcntl(fo, fcntl.F_DUPFD_CLOEXEC, 0)
+            except BaseException:
+                os.close(fi_d)
+                raise
+        except OSError:
+            return
+        self._pace_queue.append((fi_d, fo_d, size, net))
+        self._pace_bytes += size
+        window = self._effective_window(step)
+        depth = max(1, min(8, self.write_depth))
+        if self._pace_bytes >= window:
+            while self._pace_queue:
+                q_fi, q_fo, q_sz, q_net = self._pace_queue.pop(0)
+                self._pace_bytes = max(0, self._pace_bytes - q_sz)
+                if not q_net:
+                    try:
+                        sync_range(q_fo, 0, q_sz, _SFR_WRITE)
+                    except OSError as e:
+                        if e.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ESPIPE):
+                            self._close_pace_item(q_fi, q_fo, drop_cache=False)
+                            raise
+                        self._close_pace_item(q_fi, q_fo, drop_cache=True)
+                        continue
+                self._pace_inflight.append((q_fi, q_fo, q_sz, q_net))
+                self._pace_inflight_bytes += q_sz
+        while len(self._pace_queue) > 24:
+            q_fi, q_fo, q_sz, _q_net = self._pace_queue.pop(0)
+            self._pace_bytes = max(0, self._pace_bytes - q_sz)
+            self._close_pace_item(q_fi, q_fo, drop_cache=True)
+        while self._pace_inflight and (self._pace_inflight_bytes > window * depth or len(self._pace_inflight) > 24):
+            o_fi, o_fo, o_sz, o_net = self._pace_inflight.pop(0)
+            self._pace_inflight_bytes = max(0, self._pace_inflight_bytes - o_sz)
+            try:
+                if not o_net:
+                    try:
+                        sync_range(o_fo, 0, o_sz, _SFR_WAIT_BEFORE | _SFR_WRITE | _SFR_WAIT_AFTER)
+                    except OSError as e:
+                        if e.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ESPIPE):
+                            raise
+            finally:
+                self._close_pace_item(o_fi, o_fo, drop_cache=True)
+
+    def _drain_pace(self, wait=True):
+        while self._pace_inflight:
+            o_fi, o_fo, o_sz, o_net = self._pace_inflight.pop(0)
+            self._pace_inflight_bytes = max(0, self._pace_inflight_bytes - o_sz)
+            try:
+                if wait and not o_net and self.write_step_mb > 0 and _sfr is not None:
+                    try:
+                        sync_range(o_fo, 0, o_sz, _SFR_WAIT_BEFORE | _SFR_WRITE | _SFR_WAIT_AFTER)
+                    except OSError as e:
+                        if e.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ESPIPE):
+                            raise
+            finally:
+                self._close_pace_item(o_fi, o_fo, drop_cache=True)
+        while self._pace_queue:
+            q_fi, q_fo, q_sz, _q_net = self._pace_queue.pop(0)
+            self._pace_bytes = max(0, self._pace_bytes - q_sz)
+            self._close_pace_item(q_fi, q_fo, drop_cache=True)
 
     def _copy_data(self, fi, fo, size, name, sparse=False, net=False):
         """Copy everything from fd fi to fd fo.  copy_file_range first: the kernel moves
@@ -2314,7 +2542,7 @@ class FileJob(QThread):
             self.done += n
             step = self.write_step_mb
             if steady and step > 0:
-                window = max(1, self.STEADY_WINDOW * step // 64)
+                window = self._effective_window(step)
                 depth = max(1, min(8, self.write_depth))
                 if copied - kicked >= window:
                     try:
@@ -2491,6 +2719,8 @@ class FileJob(QThread):
                 net = self._on_net(fo, os.path.dirname(dst))
                 self._copy_data(fi, fo, st.st_size, name, sparse, net)
                 self._copy_meta(fi, fo, st, net)
+                if self.write_step_mb > 0 and _sfr is not None and st.st_size < self.STEADY_MIN and st.st_size > 0:
+                    self._pace_add(fi, fo, st.st_size, net)
                 fo, fd = -1, fo
                 os.close(fd)            # network shares report delayed write errors here
             except BaseException:
@@ -2546,7 +2776,7 @@ class FileJob(QThread):
             cur_dev = st.st_dev if src_dev is None else src_dev
             merge = os.path.lexists(dst)
             if merge:
-                if not os.path.isdir(dst):
+                if os.path.islink(dst) or not os.path.isdir(dst):
                     raise OSError(f"A file named '{os.path.basename(dst)}' is in the way")
                 if os.path.samefile(src, dst):     # reached through a symlinked path
                     raise OSError("The source and the destination are the same folder")
@@ -2587,6 +2817,8 @@ class FileJob(QThread):
                 finally:
                     os.close(fd)
                 os.makedirs(dst, exist_ok=True)
+                if os.path.islink(dst):
+                    raise OSError(f"A file named '{os.path.basename(dst)}' is in the way")
                 if not merge and rec:            # a folder this job made: its content is all ours
                     self._record(src, dst, True)
                 ok = True
@@ -2680,15 +2912,21 @@ class FileJob(QThread):
             same_folder = os.path.realpath(os.path.dirname(src)) == real_dest
             if move and same_folder:
                 continue
-            real_src, real_dst = os.path.realpath(src), os.path.realpath(dest)
-            if os.path.isdir(src) and not os.path.islink(src) and \
-                    (real_dst == real_src or real_dst.startswith(real_src + os.sep)):
-                self.errors.append(f"{name}: The destination folder is a subfolder of the source folder.")
-                continue
             if same_folder:
                 dst = copy_name(dest, name, os.path.isdir(src))
             else:
                 dst = os.path.join(dest, name)
+            real_src = os.path.realpath(src)
+            src_prefix = real_src.rstrip(os.sep) + os.sep
+            if os.path.isdir(src) and not os.path.islink(src):
+                bad_sub = False
+                for cand in (real_dest, os.path.realpath(dst)):
+                    if cand == real_src or cand.startswith(src_prefix):
+                        bad_sub = True
+                        break
+                if bad_sub:
+                    self.errors.append(f"{name}: The destination folder is a subfolder of the source folder.")
+                    continue
             todo.append((src, dst))
         self.progress.emit(-1.0, self.headline(), "Calculating...")
         mounts = _mount_points()
@@ -2708,6 +2946,7 @@ class FileJob(QThread):
                 except Exception as e:
                     self.errors.append(f"{os.path.basename(src)}: {e}")
         finally:                     # also on cancel: what was fully copied is finished
+            self._drain_pace(wait=not self.cancelled)
             self._apply_late(final=True)
             if self._pending or self._pending_dirs:
                 self._flush_moved()
@@ -2769,6 +3008,7 @@ class FileJob(QThread):
         "smart" (Extract here: a new folder in dest, archive.here_target says which) or
         "exact" (straight into dest); members / strip / pwd as archive.extract_zip takes them."""
         opts = getattr(self, "arc", None) or {}
+        self.no_undo = (opts.get("undo") is False)
         how = opts.get("how", "folder")
         self._writable(self.dest)
         self._t0 = time.time()
@@ -2779,17 +3019,28 @@ class FileJob(QThread):
                 target, strip = archive.here_target(archive.inspect(src, opts.get("pwd"))["entries"], self.dest,
                                                     os.path.basename(src), unique_path)
                 made = [target]
-            if how == "folder":
+            elif how == "folder":
                 target = os.path.join(self.dest, archive.stem(os.path.basename(src)))
-                if os.path.lexists(target) and not os.path.isdir(target):
+                if os.path.lexists(target) and (os.path.islink(target) or not os.path.isdir(target)):
                     target = unique_path(self.dest, os.path.basename(target))
                 made = [target]
-            self.created.extend(p for p in made if not os.path.lexists(p))   # Undo never takes older files
+            elif how == "exact":
+                if os.path.islink(target):
+                    raise OSError(f"A file named '{os.path.basename(target)}' is in the way")
+            target_existed = os.path.lexists(target)
+            if made and not target_existed:
+                self.created.extend(made)
             self.targets.append(target)
+            new_items = [] if (target_existed or how == "exact") else None
             archive.extract(self, src, target, opts.get("members"), opts.get("pwd"), strip,
-                            allow_bomb=bool(opts.get("allow_bomb")))
+                            allow_bomb=bool(opts.get("allow_bomb")), created_out=new_items)
+            if how == "exact" and not target_existed and os.path.lexists(target):
+                self.created.append(target)
+            elif new_items and (how != "exact" or target_existed):
+                self.created.extend(new_items)
 
     def run(self):
+        set_idle_io_priority(10)
         try:
             if self.mode in ("copy", "move"):
                 self._run_transfer(self.mode == "move")
@@ -2806,28 +3057,100 @@ class FileJob(QThread):
         except Exception as e:
             self.errors.append(str(e))
         finally:
+            self._drain_pace(wait=False)
             self._relock()
+        if not self.no_undo and self.created:
+            mtimes = {}
+            for p in self.created:
+                try:
+                    st = os.lstat(p)
+                    if stat.S_ISREG(st.st_mode):
+                        mtimes[p] = st.st_mtime_ns
+                except OSError:
+                    pass
+            self.created_mtimes = mtimes
         self.finished_job.emit(self.created, self.errors)
 
 
-def folder_stats(paths, stop):
-    """(bytes, files, folders) below the given paths; stop is a list used as a flag."""
+def _net_mount_roots():
+    """Set of mounted network filesystem roots from /proc/self/mounts."""
+    out = set()
+    for mp, (_src, fs) in _mounted_table().items():
+        if fs in NET_FS or fs == "autofs":
+            out.add(os.path.normpath(mp))
+    return out
+
+
+def _is_skipped_stats_path(path, net_mounts):
+    np = os.path.normpath(path)
+    if np in ("/proc", "/sys", "/dev") or np.startswith(("/proc/", "/sys/", "/dev/")):
+        return True
+    for m in net_mounts:
+        if np == m or np.startswith(m.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def _wait_if_fullscreen(stop=None):
+    while is_fullscreen_active():
+        if _stop_requested(stop):
+            return True
+        if isinstance(stop, threading.Event):
+            stop.wait(0.25)
+        else:
+            time.sleep(0.25)
+    return _stop_requested(stop)
+
+
+def folder_stats(paths, stop=None):
+    """(bytes, files, folders) below the given paths.
+    `stop` may be a threading.Event / StopEvent or a legacy list flag.
+    Bounded to each top-level folder's st_dev, skips /proc, /sys, /dev, and network paths,
+    runs with idle worker priority, and pauses while a fullscreen app/game is active."""
+    set_idle_io_priority(19)
     size = files = folders = 0
+    net_mounts = _net_mount_roots()
+    mounts = _mount_points()
     for p in paths:
+        if _stop_requested(stop) or _wait_if_fullscreen(stop):
+            return size, files, folders
+        if _is_skipped_stats_path(p, net_mounts):
+            continue
         try:
-            if os.path.isdir(p) and not os.path.islink(p):
+            st_p = os.lstat(p)
+            if stat.S_ISDIR(st_p.st_mode) and not stat.S_ISLNK(st_p.st_mode):
+                root_dev = st_p.st_dev
                 for root, dirs, names in os.walk(p):
-                    if stop:
+                    if _stop_requested(stop) or _wait_if_fullscreen(stop):
                         return size, files, folders
-                    folders += len(dirs)
+                    kept_dirs = []
+                    for d in dirs:
+                        sub = os.path.join(root, d)
+                        if _is_skipped_stats_path(sub, net_mounts):
+                            continue
+                        try:
+                            st_d = os.lstat(sub)
+                        except OSError:
+                            continue
+                        if stat.S_ISLNK(st_d.st_mode):
+                            continue
+                        if st_d.st_dev != root_dev or sub in mounts or os.path.normpath(sub) in mounts:
+                            continue
+                        kept_dirs.append(d)
+                    dirs[:] = kept_dirs
+                    folders += len(kept_dirs)
                     files += len(names)
                     for n in names:
+                        if _stop_requested(stop):
+                            return size, files, folders
                         try:
-                            size += os.lstat(os.path.join(root, n)).st_size
+                            st_n = os.lstat(os.path.join(root, n))
+                            if stat.S_ISLNK(st_n.st_mode) or st_n.st_dev == root_dev:
+                                size += st_n.st_size
                         except OSError:
                             pass
             else:
-                size += os.lstat(p).st_size
+                size += st_p.st_size
                 files += 1
         except OSError:
             pass

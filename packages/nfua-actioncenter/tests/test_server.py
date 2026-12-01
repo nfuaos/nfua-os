@@ -194,8 +194,9 @@ st = wait_for(lambda: (stats().get("entries") or 0) >= 1 and stats())
 check(st and st.get("entries") == 1 and st.get("received") == 1, "notify-send lands in the history", repr(st and st.get("entries")))
 check(st and len(st.get("toasts") or []) == 1, "Win10 toast shown", repr(st and st.get("toasts")))
 alog = os.path.join(os.environ["NFUA_AC_STUB"], "actions.log")
-ok = wait_for(lambda: os.path.exists(alog) and "--plugin-event=genmon-25:refresh:bool:true" in open(alog).read(), 3)
-check(ok, "Xfce panel button asked to refresh on a new notification")
+time.sleep(0.25)
+spawned_xfce = os.path.exists(alog) and "xfce4-panel" in open(alog).read()
+check(not spawned_xfce, "dead xfce4-panel refresh spawn removed on new notification")
 r = subprocess.run(["gdbus", "call", "--session", "--dest", NAME, "--object-path", PATH, "--method",
                     f"{NAME}.Notify", "Tester", "0", "", "revoked", "x", "[]", "{}", "-1"],
                    env=ENV, capture_output=True, text=True, timeout=5)

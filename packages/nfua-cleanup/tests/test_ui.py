@@ -113,19 +113,34 @@ def s_gate_and_cancel():
         t.ok(app.message and "automation session" in app.message, "OK from %s: refused" % marker, app.message)
         app.last_box.close()
         del os.environ[marker]
-    # M-23 GUI toggle: off by default, toggles cleanly, reverts in agent session
+    # M-23 / P2-02 GUI toggle: off by default, toggles timer + status label cleanly, reverts in agent session
     from nfua_cleanup import sense
-    t.ok(not dlg.sense_check.isChecked(), "M-23 GUI: Storage Sense off by default")
+    t.ok(not dlg.sense_check.isChecked() and "off" in dlg.sense_status.text(),
+         "M-23/P2-02 GUI: Storage Sense off by default", dlg.sense_status.text())
     dlg.sense_check.setChecked(True)
-    t.eq(sense.load_settings(app.ctx)["storage_sense"], True, "M-23 GUI: toggling on saves setting")
+    svc_p, tmr_p = sense.timer_paths(app.ctx)
+    t.ok(sense.load_settings(app.ctx)["storage_sense"] is True and os.path.isfile(tmr_p) and os.path.isfile(svc_p)
+         and "daily" in dlg.sense_status.text() and "active" in dlg.sense_status.text(),
+         "M-23/P2-02 GUI: toggling on saves setting, creates timer, updates status", dlg.sense_status.text())
     dlg.sense_check.setChecked(False)
-    t.eq(sense.load_settings(app.ctx)["storage_sense"], False, "M-23 GUI: toggling off saves setting")
+    t.ok(sense.load_settings(app.ctx)["storage_sense"] is False and not os.path.exists(tmr_p)
+         and "off" in dlg.sense_status.text(),
+         "M-23/P2-02 GUI: toggling off disables/removes timer and updates status", dlg.sense_status.text())
     os.environ["ANTIGRAVITY_AGENT"] = "1"
     app.message = None
     dlg.sense_check.setChecked(True)
-    t.ok(not dlg.sense_check.isChecked() and app.message, "M-23 GUI: agent mode reverts toggle and refuses")
+    t.ok(not dlg.sense_check.isChecked() and app.message and not os.path.exists(tmr_p),
+         "M-23/P2-02 GUI: agent mode reverts toggle, refuses, creates no timer")
     app.last_box.close()
     del os.environ["ANTIGRAVITY_AGENT"]
+    # Settings=true without timer file: dialog honestly reflects inactive schedule
+    sense.save_settings(app.ctx, {"storage_sense": True})
+    os.unlink(tmr_p)
+    dlg2 = ui.CleanupDialog(app, dlg.rep)
+    t.ok(not dlg2.sense_check.isChecked() and "inactive" in dlg2.sense_status.text(),
+         "P2-02 GUI: settings=true without timer shows unchecked and inactive schedule", dlg2.sense_status.text())
+    dlg2.close()
+    sense.save_settings(app.ctx, {"storage_sense": False})
     answers.append(False)
     dlg.on_ok()
     c = app.confirmation

@@ -1,11 +1,13 @@
 #include "gpu.h"
 #include "gpuwire.h"
+#include "procctl.h"
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <csignal>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -88,6 +90,14 @@ bool GpuMonitor::spawn()
         return false;
     }
     if (pid == 0) {                 // child: async-signal-safe calls only
+        ::setpriority(PRIO_PROCESS, 0, 0);
+        if (Ctl::originalNoFile > 0) {
+            struct rlimit rl{};
+            if (::getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+                rl.rlim_cur = static_cast<rlim_t>(Ctl::originalNoFile);
+                ::setrlimit(RLIMIT_NOFILE, &rl);
+            }
+        }
         ::dup2(in[0], STDIN_FILENO);
         ::dup2(out[1], STDOUT_FILENO);
         char *const argv[] = {const_cast<char *>(path.constData()), nullptr};
@@ -121,6 +131,19 @@ void GpuMonitor::reap(bool killIt)
         ::usleep(5000);
         if (i == 20)
             ::kill(pid, SIGKILL);
+    }
+    if (::waitpid(pid, &status, WNOHANG) == 0 && zombies.size() < 64)
+        zombies.push_back(pid);
+}
+
+void GpuMonitor::reapZombies()
+{
+    for (auto it = zombies.begin(); it != zombies.end();) {
+        int status = 0;
+        if (::waitpid(*it, &status, WNOHANG) != 0)
+            it = zombies.erase(it);
+        else
+            ++it;
     }
 }
 
@@ -205,6 +228,7 @@ void GpuMonitor::run()
     qint64 lastSpawn = -100000;
     bool askProcs = false;
     while (!quit) {
+        reapZombies();
         {
             QMutexLocker lock(&mutex);
             // Nobody asked for 20 s (window hidden): let the helper go, with its ~20 MB. Without a
@@ -268,4 +292,5 @@ void GpuMonitor::run()
         published.wakeAll();
     }
     reap(false);
+    reapZombies();
 }

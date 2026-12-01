@@ -865,8 +865,16 @@ class SettingsWindow(QWidget):
         """Texts computed from the values (memory, MB per minute, file name example, keys)."""
         s = settings.load()
         from ..engine import length_text, stamp
-        self.labels["ram"].setText("Memory while the replay runs: about %s (%s at %s Mbit/s)." % (
-            fmt.size(plan.ring_bytes(s)), length_text(s["replay_seconds"]), s["bitrate_now"]))
+        eff_secs, was_capped, cap_bytes = plan.capped_replay_seconds(s)
+        eff_bytes = int(plan.bytes_per_second(s) * (eff_secs + plan.SEGMENT_SECONDS))
+        if was_capped and cap_bytes:
+            self.labels["ram"].setText(
+                "Memory while the replay runs: capped to %s (%s; %s requested at %s Mbit/s, 5%% RAM limit %s)." % (
+                    fmt.size(eff_bytes), length_text(eff_secs), length_text(s["replay_seconds"]),
+                    s["bitrate_now"], fmt.size(cap_bytes)))
+        else:
+            self.labels["ram"].setText("Memory while the replay runs: about %s (%s at %s Mbit/s)." % (
+                fmt.size(plan.ring_bytes(s)), length_text(s["replay_seconds"]), s["bitrate_now"]))
         self.labels["mbmin"].setText("About %s per minute of video (%s Mbit/s)." % (
             fmt.size(mb_per_minute(s["bitrate_now"]) * 1_000_000), s["bitrate_now"]))
         self.labels["naming"].setText("Every game gets its own folder, for example: %s" % os.path.join(

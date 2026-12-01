@@ -2,10 +2,12 @@
 NVIDIA-LICENSE.txt extraction, detached signatures for ISOs and SHA256SUMS, and apt Repo/Release signing."""
 import datetime
 import email.utils
+import functools
 import gzip
 import hashlib
 import lzma
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -73,13 +75,16 @@ def _release_version(variants=None, version=None):
     if version:
         return version
     if variants:
-        return variants[0].get("version", "beta1")
+        return variants[0].get("version", "beta1.2")
     return config.variant("standard")["version"]
 
 
 def _release_title(version):
     if version == "beta1":
         return "NFUA OS 26.04 Beta (beta1, amd64)"
+    m = re.fullmatch(r"beta(\d+(?:\.\d+)*)", version)
+    if m:
+        return "NFUA OS 26.04 Beta %s (%s, amd64)" % (m.group(1), version)
     if version.startswith("beta"):
         return "NFUA OS 26.04 %s (%s, amd64)" % (version.capitalize(), version)
     return "NFUA OS %s (based on Ubuntu 26.04 LTS, amd64)" % version
@@ -415,49 +420,167 @@ def _apt_stanza(deb_path, rel_filename):
     return "\n".join(out) + "\n", f
 
 
+def _cmp_deb_version(a, b):
+    """Compare Debian package versions A and B using dpkg --compare-versions (-1, 0, 1)."""
+    if a == b or subprocess.run(["dpkg", "--compare-versions", a, "eq", b], capture_output=True).returncode == 0:
+        return 0
+    r = subprocess.run(["dpkg", "--compare-versions", a, "lt", b], capture_output=True)
+    return -1 if r.returncode == 0 else 1
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _deb_meta(deb_path):
+    r = subprocess.run(["dpkg-deb", "-f", deb_path, "Package", "Version", "Architecture"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise runner.BuildError("dpkg-deb -f failed for %s: %s" % (deb_path, r.stderr.strip()))
+    meta = debs.control(r.stdout)
+    return meta.get("Package", ""), meta.get("Version", ""), meta.get("Architecture", "all")
+
+
+def _prior_packages_shas(prior_root, suite, component, arch):
+    """{(pkg, version, pkg_arch): sha256} recorded in an existing Packages index (if present)."""
+    out = {}
+    idx = os.path.join(prior_root, "dists", suite, component, "binary-" + arch, "Packages")
+    if not os.path.isfile(idx):
+        return out
+    with open(idx, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    for block in text.split("\n\n"):
+        if not block.strip():
+            continue
+        fields = debs.control(block)
+        pkg = fields.get("Package", "")
+        ver = fields.get("Version", "")
+        parch = fields.get("Architecture", "all")
+        sha = fields.get("SHA256", "").lower()
+        if pkg and ver and sha:
+            out[(pkg, ver, parch)] = sha
+    return out
+
+
+def _collect_pool_debs(root_dir):
+    out = []
+    if not root_dir or not os.path.isdir(root_dir):
+        return out
+    for d, dirs, files in os.walk(root_dir):
+        dirs.sort()
+        for n in sorted(files):
+            if n.endswith(".deb"):
+                out.append(os.path.join(d, n))
+    return out
+
+
 def build_apt_repo(debs_dir, out_apt_dir, suite="resolute", component="main", arch="amd64",
-                   gnupg_home=None, sign=True, valid_days=90, exclude=None):
-    """Build a complete structured & signed APT repository (pool/ + dists/<suite>/...)."""
+                   gnupg_home=None, sign=True, valid_days=90, exclude=None,
+                   retain_from=None, retain_versions=2):
+    """Build a complete structured & signed APT repository (pool/ + dists/<suite>/...), retaining
+    at least 1 prior version per (package, arch) from RETAIN_FROM (defaults to OUT_APT_DIR) and
+    refusing to reuse an identical (package, version) with a different SHA-256."""
     deb_paths = sorted(
         os.path.join(debs_dir, n) for n in os.listdir(debs_dir) if n.endswith(".deb")
     )
     if not deb_paths:
         raise runner.BuildError("no .deb packages in %s to publish to apt repo" % debs_dir)
     exclude_set = set(exclude or ())
-    tmp_dir = out_apt_dir + ".new"
-    runner.remove_tree(tmp_dir)
-    binary_dir = os.path.join(tmp_dir, "dists", suite, component, "binary-" + arch)
-    os.makedirs(binary_dir, exist_ok=True)
-    stanzas = []
-    seen = set()
+    retain_versions = max(1, int(retain_versions))
+    prior_root = out_apt_dir if retain_from is None else retain_from
+    prior_index_shas = _prior_packages_shas(prior_root, suite, component, arch) if prior_root else {}
+    prior_pool = os.path.join(prior_root, "pool") if prior_root else None
+    prior_debs = _collect_pool_debs(prior_pool if (prior_pool and os.path.isdir(prior_pool)) else prior_root)
+
+    new_by_pkg = {}     # (pkg, pkg_arch) -> {ver: (src_deb, sha256)}
     for src_deb in deb_paths:
         bn = os.path.basename(src_deb)
         pkg_probe = bn.split("_", 1)[0]
         if pkg_probe in exclude_set:
             continue
-        r = subprocess.run(["dpkg-deb", "-f", src_deb, "Package", "Architecture"], capture_output=True, text=True)
-        if r.returncode != 0:
-            raise runner.BuildError("dpkg-deb -f failed for %s: %s" % (src_deb, r.stderr.strip()))
-        meta = debs.control(r.stdout)
-        pkg = meta.get("Package", "")
-        pkg_arch = meta.get("Architecture", "all")
+        pkg, ver, pkg_arch = _deb_meta(src_deb)
         if pkg in exclude_set:
             continue
         if pkg_arch not in (arch, "all"):
             continue
-        if pkg in seen:
-            raise runner.BuildError("apt repo: duplicate package %s" % pkg)
-        seen.add(pkg)
-        rel = os.path.join("pool", component, _pool_prefix(pkg), pkg, bn).replace(os.sep, "/")
-        dst_deb = os.path.join(tmp_dir, rel)
-        os.makedirs(os.path.dirname(dst_deb), exist_ok=True)
-        shutil.copyfile(src_deb, dst_deb)
-        os.chmod(dst_deb, 0o644)
-        stanza, _ = _apt_stanza(dst_deb, rel)
-        stanzas.append((pkg, stanza))
+        sha = _sha256_file(src_deb)
+        prior_sha = prior_index_shas.get((pkg, ver, pkg_arch))
+        if prior_sha and prior_sha != sha:
+            raise runner.BuildError(
+                "apt repo: refusing to reuse %s %s (%s) with different SHA-256 (%s != %s)"
+                % (pkg, ver, pkg_arch, sha, prior_sha)
+            )
+        vers = new_by_pkg.setdefault((pkg, pkg_arch), {})
+        if ver in vers:
+            if vers[ver][1] != sha:
+                raise runner.BuildError(
+                    "apt repo: refusing to reuse %s %s (%s) with different SHA-256"
+                    % (pkg, ver, pkg_arch)
+                )
+            continue
+        vers[ver] = (src_deb, sha)
+
+    prior_by_pkg = {}   # (pkg, pkg_arch) -> {ver: (src_deb, sha256)}
+    for pdeb in prior_debs:
+        bn = os.path.basename(pdeb)
+        pkg_probe = bn.split("_", 1)[0]
+        if pkg_probe in exclude_set:
+            continue
+        pkg, ver, pkg_arch = _deb_meta(pdeb)
+        if pkg in exclude_set or pkg_arch not in (arch, "all"):
+            continue
+        sha = _sha256_file(pdeb)
+        prior_idx_sha = prior_index_shas.get((pkg, ver, pkg_arch))
+        if prior_index_shas:
+            if prior_idx_sha is None:
+                continue
+            if prior_idx_sha != sha:
+                raise runner.BuildError(
+                    "apt repo: retained %s %s (%s) pool SHA-256 mismatch against Packages index (%s != %s)"
+                    % (pkg, ver, pkg_arch, sha, prior_idx_sha)
+                )
+        new_entry = new_by_pkg.get((pkg, pkg_arch), {}).get(ver)
+        if new_entry is not None:
+            if new_entry[1] != sha:
+                raise runner.BuildError(
+                    "apt repo: refusing to reuse %s %s (%s) with different SHA-256 (%s != %s)"
+                    % (pkg, ver, pkg_arch, new_entry[1], sha)
+                )
+            continue
+        prior_by_pkg.setdefault((pkg, pkg_arch), {}).setdefault(ver, (pdeb, sha))
+
+    tmp_dir = out_apt_dir + ".new"
+    runner.remove_tree(tmp_dir)
+    binary_dir = os.path.join(tmp_dir, "dists", suite, component, "binary-" + arch)
+    os.makedirs(binary_dir, exist_ok=True)
+    stanzas = []
+    ver_key = functools.cmp_to_key(_cmp_deb_version)
+    all_keys = sorted(set(new_by_pkg) | set(prior_by_pkg))
+    for pkg, pkg_arch in all_keys:
+        new_vers = new_by_pkg.get((pkg, pkg_arch), {})
+        old_vers = prior_by_pkg.get((pkg, pkg_arch), {})
+        if not new_vers:
+            continue
+        keep = [(v, new_vers[v][0]) for v in sorted(new_vers, key=ver_key, reverse=True)]
+        slots = max(0, retain_versions - len(keep))
+        for v in sorted(old_vers, key=ver_key, reverse=True)[:slots]:
+            keep.append((v, old_vers[v][0]))
+        for ver, src_deb in keep:
+            bn = os.path.basename(src_deb)
+            rel = os.path.join("pool", component, _pool_prefix(pkg), pkg, bn).replace(os.sep, "/")
+            dst_deb = os.path.join(tmp_dir, rel)
+            os.makedirs(os.path.dirname(dst_deb), exist_ok=True)
+            shutil.copyfile(src_deb, dst_deb)
+            os.chmod(dst_deb, 0o644)
+            stanza, _ = _apt_stanza(dst_deb, rel)
+            stanzas.append((pkg, ver_key(ver), bn, stanza))
     if not stanzas:
         raise runner.BuildError("no eligible .deb packages for %s in %s" % (arch, debs_dir))
-    raw_pkg = ("\n".join(s for _p, s in sorted(stanzas))).encode("utf-8")
+    raw_pkg = ("\n".join(s for _p, _vk, _bn, s in sorted(stanzas))).encode("utf-8")
     with open(os.path.join(binary_dir, "Packages"), "wb") as f:
         f.write(raw_pkg)
     import io

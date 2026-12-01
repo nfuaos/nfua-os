@@ -50,6 +50,35 @@ def _legacy_runtime(short):
         return []
 
 
+def _legacy_exclude_paths():
+    """Pre-rebrand exclusion paths derived dynamically from nfua_common.apps."""
+    out = []
+    for app, base, suffix in (
+        ("nfua-clipboard", "~/.local/share", ()),
+        ("nfua-actioncenter", "~/.local/share", ()),
+        ("nfua-search", "~/.local/share", ()),
+        ("nfua-search", "~/.config", ()),
+        ("nfua-search", "~/.cache", ()),
+        ("nfua-overlay", "~/.local/share", ()),
+        ("nfua-overlay", "~/.cache", ()),
+        ("nfua-taskbar", "~/.config", ("calendars.json",)),
+        ("nfua-startup", "~/.config", ("backups",)),
+    ):
+        for old in _legacy_names(app, "folder"):
+            out.append("/".join([base, old, *suffix]))
+    return out
+
+
+def _legacy_path_map():
+    mapping = {}
+    for app in ("nfua-clipboard", "nfua-actioncenter", "nfua-search", "nfua-taskbar", "nfua-startup", "nfua-overlay"):
+        short = app.split("-", 1)[1]
+        for old in _legacy_names(app, "folder"):
+            for base in ("~/.config", "~/.local/share", "~/.cache", "~/.local/state"):
+                mapping[f"{base}/{old}"] = f"{base}/nfua/{short}"
+    return mapping
+
+
 _OLD_NAMES = _legacy_names(NAME, "folder")
 OLD_NAME = _OLD_NAMES[0] if _OLD_NAMES else ""
 
@@ -162,6 +191,7 @@ DEFAULTS = {
         "Cache", "cache", "Caches", "Code Cache", "GPUCache", "ShaderCache", "GrShaderCache", "DawnCache",
         "CachedData", "Service Worker", "CacheStorage", "blob_storage", "IndexedDB", "Local Storage",
         "Session Storage", "Crashpad", "Crash Reports", "shadercache", "steamapps", "compatdata",
+        ".nfua-overlay-incoming", ".nfua-overlay-rec-*",
         "$RECYCLE.BIN", "$Recycle.Bin", "System Volume Information", "lost+found", ".Trash", ".Trash-*",
         ".Trashes", ".thumbnails", ".fseventsd", ".Spotlight-V100", ".TemporaryItems", "$WinREAgent",
         "$SysReset", "Config.Msi", "MSOCache",
@@ -182,8 +212,10 @@ DEFAULTS = {
         "~/.local/share/icons", "~/.local/share/fonts", "~/.local/share/flatpak", "~/.local/lib",
         "~/.local/share/gvfs-metadata", "~/.local/share/recently-used.xbel*", "~/.local/state",
         "~/.local/share/nfua/clipboard", "~/.local/share/nfua/actioncenter", "~/.local/share/nfua/search",
+        "~/.local/share/nfua/overlay", "~/.cache/nfua/overlay",
         "~/.config/nfua/search", "~/.cache/nfua/search", "~/.config/nfua/taskbar/calendars.json",
         "~/.config/nfua/startup/backups",
+        *_legacy_exclude_paths(),
         "~/.local/share/xorg", "~/.local/share/user-session-migration", "~/.local/share/pki",
         "~/.config/pulse", "~/.config/dconf", "~/.config/ibus", "~/.config/procps",
         "~/.icons", "~/.themes", "~/.fonts", "~/.var/app/*/cache", "~/.var/app/*/.cache", "~/snap/*/common/.cache",
@@ -360,10 +392,42 @@ NETWORK_FS = {"cifs", "smb3", "smbfs", "nfs", "nfs4", "sshfs", "fuse.sshfs", "fu
               "ncpfs", "afs", "9p", "ceph", "glusterfs", "fuse.gvfsd-fuse", "curlftpfs", "fuse.curlftpfs"}
 
 
+_LIST_MERGE_KEYS = ("exclude_names", "exclude_files", "exclude_paths")
+
+
+def _migrate_path_list(items):
+    mapping = _legacy_path_map()
+    if not mapping:
+        return list(items)
+    out = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        out.append(item)
+        for old_prefix, new_prefix in mapping.items():
+            if item == old_prefix:
+                out.append(new_prefix)
+            elif item.startswith(old_prefix + "/"):
+                out.append(new_prefix + item[len(old_prefix):])
+    return out
+
+
+def _merge_lists(base_list, over_list, migrate_paths=False):
+    items = (*base_list, *(_migrate_path_list(over_list) if migrate_paths else over_list))
+    seen, out = set(), []
+    for item in items:
+        if isinstance(item, str) and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
 def _merge(base, over):
     for k, v in over.items():
         if isinstance(v, dict) and isinstance(base.get(k), dict) and k != "location_options":
             _merge(base[k], v)
+        elif k in _LIST_MERGE_KEYS and isinstance(v, list) and isinstance(base.get(k), list):
+            base[k] = _merge_lists(base[k], v, migrate_paths=(k == "exclude_paths"))
         else:
             base[k] = v
     return base

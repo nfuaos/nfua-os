@@ -23,7 +23,7 @@ world.check_harness()
 BEFORE = world.fingerprint()
 for k in automation.keys():
     del os.environ[k]
-from nfua_welcome import extras, finish, keyboard, marker, network, restore, safety, studio   # noqa: E402
+from nfua_welcome import extras, finish, gpu, keyboard, marker, network, restore, safety, studio   # noqa: E402
 
 t = Checks("logic")
 RUN = os.path.join(HERE, "run.py")
@@ -585,8 +585,8 @@ def t_cli():
     t.ok(rc == 0 and json.loads(out)["was_there"] and not marker.exists(), "--reset removes the marker")
     rc, out, err = cli(w, "--list", "--json")
     d = json.loads(out) if rc == 0 else {}
-    t.ok(rc == 0 and d["look"]["available"] and d["extras"]["bundles"] and d["keyboard"]["session"]["layouts"],
-         "--list --json shows all three steps")
+    t.ok(rc == 0 and d["look"]["available"] and d["extras"]["bundles"] and d["keyboard"]["session"]["layouts"]
+         and "gpu" in d, "--list --json shows all three steps plus gpu status")
     rc, out, err = cli(w, "--status")
     t.ok(rc == 0 and json.loads(out).get("running") is False, "--status of a closed Welcome")
     rc, out, err = cli(w, "--bogus")
@@ -699,8 +699,79 @@ def t_restore():
     w_missing.clean()
 
 
-for fn in (t_marker, t_rules, t_switchers, t_kb_plan, t_kb_apply, t_kb_system, t_look, t_extras, t_network, t_finish,
-           t_speech_hotkeys, t_restore, t_gate, t_fence, t_cli, t_fast_path):
+def t_gpu():
+    # 1. NVIDIA 0x10de with driver=nvidia -> no warning
+    w_ok = world.World(gpus=[{"slot": "0000:01:00.0", "vendor": "0x10de", "class": "0x030000",
+                              "device": "0x2786", "driver": "nvidia"}]).apply()
+    st_ok = gpu.nvidia_driver_status()
+    t.ok(len(st_ok["nvidia_gpus"]) == 1 and not st_ok["warning"] and st_ok["drivers"] == [],
+         "B3b: NVIDIA 0x10de with driver=nvidia raises no warning", st_ok)
+    w_ok.clean()
+
+    # 2. NVIDIA 0x10de with driver=nouveau + Secure Boot -> warning with Secure Boot MOK & Pascal guidance
+    w_nv = world.World(gpus=[{"slot": "0000:01:00.0", "vendor": "0x10de", "class": "0x030000",
+                              "device": "0x1c03", "driver": "nouveau"}], secure_boot=True).apply()
+    st_nv = gpu.nvidia_driver_status()
+    t.ok(st_nv["warning"] and st_nv["drivers"] == ["nouveau"] and st_nv["secure_boot"] is True,
+         "B3b: NVIDIA 0x10de with driver=nouveau raises warning", st_nv)
+    msg_nv = gpu.banner_message(st_nv)
+    t.ok("nouveau" in msg_nv and "Secure Boot" in msg_nv and "MOK" in msg_nv and "Pascal" in msg_nv,
+         "B3b: nouveau banner explains Secure Boot MOK and Pascal closed-module requirement", msg_nv)
+    gtxt = gpu.guide_text(st_nv)
+    t.ok("Secure Boot" in gtxt and "MOK" in gtxt and "GTX 10-series" in gtxt and "nfua-devmgr" in gtxt,
+         "B3b: guide text covers Secure Boot MOK and GTX 10-series Pascal")
+    r_dm = gpu.open_devmgr()
+    time.sleep(0.5)
+    t.ok(r_dm["ok"] and (w_nv.read("devmgr-opened.json") or {}).get("args") == ["--view", "drivers"],
+         "B3b: open_devmgr launches nfua-devmgr --view drivers via stand-in", r_dm)
+    t.eq([c for c in w_nv.calls() if c["prog"] == "sudo"], [], "B3b: never calls sudo")
+    os.environ["CLAUDE_CODE_ENTRYPOINT"] = "test"
+    try:
+        t.raises(safety.Refused, gpu.open_devmgr, "B3b: automation gate blocks open_devmgr")
+    finally:
+        os.environ.pop("CLAUDE_CODE_ENTRYPOINT", None)
+    w_nv.clean()
+
+    # 3. NVIDIA 0x10de 3D controller (0x030200) unbound + efifb -> warning
+    w_unb = world.World(gpus=[{"slot": "0000:01:00.0", "vendor": "0x10de", "class": "0x030200",
+                               "device": "0x1b80", "driver": ""}]).apply()
+    st_unb = gpu.nvidia_driver_status()
+    t.ok(st_unb["warning"] and st_unb["drivers"] == ["unbound"],
+         "B3b: unbound NVIDIA 3D controller raises warning", st_unb)
+    t.ok("unbound" in gpu.banner_message(st_unb), "B3b: unbound message names unbound state")
+    w_unb.clean()
+
+    w_efi = world.World(gpus=[{"slot": "0000:01:00.0", "vendor": "0x10de", "class": "0x030000",
+                               "device": "0x2786", "driver": "efifb"}]).apply()
+    st_efi = gpu.nvidia_driver_status()
+    t.ok(st_efi["warning"] and st_efi["drivers"] == ["efifb"],
+         "B3b: efifb NVIDIA VGA controller raises warning", st_efi)
+    w_efi.clean()
+
+    # 4. Non-NVIDIA GPUs (Intel, AMD) and non-display NVIDIA audio function (0x040300) -> no warning
+    w_non = world.World(gpus=[
+        {"slot": "0000:00:02.0", "vendor": "0x8086", "class": "0x030000", "device": "0x9a49", "driver": "i915"},
+        {"slot": "0000:03:00.0", "vendor": "0x1002", "class": "0x030000", "device": "0x73df", "driver": "amdgpu"},
+        {"slot": "0000:01:00.1", "vendor": "0x10de", "class": "0x040300", "device": "0x22bc", "driver": "snd_hda_intel"},
+    ]).apply()
+    st_non = gpu.nvidia_driver_status()
+    t.ok(not st_non["warning"] and st_non["nvidia_gpus"] == [],
+         "B3b: non-NVIDIA GPU and NVIDIA audio function do not trigger warning", st_non)
+    w_non.clean()
+
+    # 5. Missing nfua-devmgr degrades gracefully
+    w_nodm = world.World(programs=["xfconf-query", "setxkbmap"],
+                         gpus=[{"slot": "0000:01:00.0", "vendor": "0x10de", "class": "0x030000",
+                                "device": "0x1c03", "driver": "nouveau"}]).apply()
+    st_nodm = gpu.nvidia_driver_status()
+    t.ok(st_nodm["warning"] and not st_nodm["devmgr_app"], "B3b: missing nfua-devmgr reported cleanly")
+    r_nodm = gpu.open_devmgr()
+    t.ok(not r_nodm["ok"] and "not installed" in r_nodm["error"], "B3b: open_devmgr fails cleanly when missing")
+    w_nodm.clean()
+
+
+for fn in (t_marker, t_rules, t_switchers, t_kb_plan, t_kb_apply, t_kb_system, t_look, t_extras, t_network, t_gpu,
+           t_finish, t_speech_hotkeys, t_restore, t_gate, t_fence, t_cli, t_fast_path):
     t.section(fn)
 world.clear_home_state()
 t.eq(world.fingerprint(), BEFORE, "the real keyboard settings, Studio files and Welcome marker are unchanged")

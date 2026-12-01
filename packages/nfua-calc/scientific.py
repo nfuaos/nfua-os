@@ -12,7 +12,7 @@ angles in DEG / RAD / GRAD; up to 32 significant digits; F-E forces scientific n
 
 import math
 import random
-from decimal import Decimal, ROUND_FLOOR, localcontext
+from decimal import Decimal, DecimalException, Overflow, ROUND_FLOOR, localcontext
 from fractions import Fraction
 
 from engine import (CalcError, ERR_DIV0, ERR_INVALID, ERR_OVERFLOW, ERR_UNDEF, History, Memory, MINUS,
@@ -230,7 +230,11 @@ def atrig(name, x, unit="DEG"):
             a = pi_dec() / 2 * (1 if x > 0 else -1)
         else:
             d = _D(x)
-            a = _atan(d / (1 - d * d).sqrt())
+            radicand = 1 - d * d
+            if radicand <= 0:
+                a = pi_dec() / 2 * (1 if x > 0 else -1)
+            else:
+                a = _atan(d / radicand.sqrt())
         if name == "acos":
             a = pi_dec() / 2 - a
         return _to_unit(a, unit)
@@ -275,6 +279,8 @@ def hyp(name, x):
         if name == "atanh":
             if abs(x) >= 1:
                 raise CalcError(ERR_INVALID)
+            if 1 - d == 0 or 1 + d == 0:
+                raise CalcError(ERR_INVALID)
             return _F(((1 + d) / (1 - d)).ln() / 2)
     raise ValueError(name)
 
@@ -311,7 +317,10 @@ def log_base(x, b):
         raise CalcError(ERR_INVALID)
     with localcontext() as c:
         _ctx(c, 10)
-        return _F(_D(x).ln() / _D(b).ln())
+        den = _D(b).ln()
+        if den == 0:
+            raise CalcError(ERR_INVALID)
+        return _F(_D(x).ln() / den)
 
 
 def exp(x):
@@ -393,7 +402,12 @@ def root(x, y):
             return r if y > 0 else 1 / r
     with localcontext() as c:
         _ctx(c, 10)
-        return _F((_D(x).ln() / _D(y)).exp())
+        la = _D(x).ln() / _D(y)
+        if la > 23100:
+            raise CalcError(ERR_OVERFLOW)
+        if la < -23100:
+            return Fraction(0)
+        return _F(la.exp())
 
 
 def _iroot(n, k):
@@ -481,7 +495,7 @@ def to_dms(x):
     rem = (a - d) * 60
     m = math.floor(rem)
     s = (rem - m) * 60
-    return sign * (d + Fraction(m, 100) + s / 10000)
+    return check(sign * (d + Fraction(m, 100) + s / 10000))
 
 
 def to_deg(x):
@@ -493,7 +507,7 @@ def to_deg(x):
     rest = (a - d) * 100
     m = math.floor(rest)
     s = (rest - m) * 100
-    return sign * (d + Fraction(m, 60) + s / 3600)
+    return check(sign * (d + Fraction(m, 60) + s / 3600))
 
 
 def rand():
@@ -517,8 +531,19 @@ for _t in TRIG:
 ANGLE_MARK = {"DEG": "₀", "RAD": "ᵣ", "GRAD": "g"}
 
 
+def _decimal_error(exc):
+    return CalcError(ERR_OVERFLOW if isinstance(exc, Overflow) else ERR_INVALID)
+
+
 def unary(name, x, unit="DEG"):
     x = Fraction(x)
+    try:
+        return _unary_raw(name, x, unit)
+    except DecimalException as exc:
+        raise _decimal_error(exc)
+
+
+def _unary_raw(name, x, unit="DEG"):
     if name == "sqr":
         return check(x * x)
     if name == "cube":
@@ -574,6 +599,13 @@ SCI_SYMBOL = {"+": "+", "-": MINUS, "*": TIMES, "/": DIVIDE, "MOD": "Mod", "POW"
 
 def binary(a, op, b):
     a, b = Fraction(a), Fraction(b)
+    try:
+        return _binary_raw(a, op, b)
+    except DecimalException as exc:
+        raise _decimal_error(exc)
+
+
+def _binary_raw(a, op, b):
     if op in ("+", "-"):
         r = a + b if op == "+" else a - b
         # residue of a rounded root or function cancelling out (√2² − 2): the classic calculator shows 0
@@ -610,6 +642,8 @@ def fmt_sci_number(fr, fe=False):
         return fmt_number(fr, sig=SCI_DIGITS)
     with localcontext() as c:
         c.prec = SCI_DIGITS
+        c.Emax = 999999
+        c.Emin = -999999
         d = +to_decimal(abs(fr), 120)
         s = _sci(d.normalize())
     return ("-" if fr < 0 else "") + s
@@ -869,6 +903,9 @@ class ScientificCalc:
         except CalcError as err:
             self._fail(str(err), " ".join(self.parts + [text]))
             return
+        except DecimalException as err:
+            self._fail(str(_decimal_error(err)), " ".join(self.parts + [text]))
+            return
         self.entry = None
         self.cur_text = text
         self.has_operand = True
@@ -903,6 +940,9 @@ class ScientificCalc:
             except CalcError as err:
                 self._fail(str(err), " ".join(self.parts + [operand, sym]))
                 return
+            except DecimalException as err:
+                self._fail(str(_decimal_error(err)), " ".join(self.parts + [operand, sym]))
+                return
             ops.append(op)
             self.value = vals[-1]
             self.parts = self.parts + [operand, sym]
@@ -934,6 +974,9 @@ class ScientificCalc:
             self._reduce(vals, ops)
         except CalcError as err:
             self._fail(str(err), " ".join(self.parts + [operand, ")"]))
+            return
+        except DecimalException as err:
+            self._fail(str(_decimal_error(err)), " ".join(self.parts + [operand, ")"]))
             return
         self.frames.pop()
         inner = []
@@ -971,6 +1014,9 @@ class ScientificCalc:
             except CalcError as err:
                 self._fail(str(err), expr)
                 return
+            except DecimalException as err:
+                self._fail(str(_decimal_error(err)), expr)
+                return
             r = vals[-1]
         elif self.last_op is not None:
             left = self.value
@@ -979,6 +1025,9 @@ class ScientificCalc:
                 r = binary(left, self.last_op, self.last_operand)
             except CalcError as err:
                 self._fail(str(err), expr)
+                return
+            except DecimalException as err:
+                self._fail(str(_decimal_error(err)), expr)
                 return
         else:
             text = self._operand()

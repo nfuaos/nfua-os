@@ -233,8 +233,8 @@ def check_user_install(t):
 
 # ----------------------------------------------------------------------------- the package
 def check_policy(t, path):
-    """The polkit action: well-formed, the repo's action id, and auth_admin / auth_admin_keep
-    in both the repo file and the packaged policy."""
+    """The polkit action: well-formed, the repo's action id, allow_active=auth_self_keep in
+    the packaged policy (so standard accounts can install games), and auth_admin_keep in the repo file."""
     import xml.etree.ElementTree as ET
     try:
         root = ET.parse(path).getroot()
@@ -245,12 +245,12 @@ def check_policy(t, path):
     t.eq([a.get("id") for a in acts], ["io.github.nfuaos.games.install"], "polkit: one action, the password check's id")
     d = acts[0].find("defaults") if acts else None
     got = {k: (d.findtext(k) if d is not None else None) for k in ("allow_any", "allow_inactive", "allow_active")}
-    t.eq(got, {"allow_any": "auth_admin", "allow_inactive": "auth_admin", "allow_active": "auth_admin_keep"},
-         "polkit defaults: administrator confirmation (auth_admin / auth_admin_keep)")
+    t.eq(got, {"allow_any": "auth_admin", "allow_inactive": "auth_admin", "allow_active": "auth_self_keep"},
+         "polkit defaults: active player confirmation (auth_admin / auth_self_keep)")
     repo = ET.parse(os.path.join(HERE, "data", "io.github.nfuaos.games.policy")).getroot().find("action/defaults")
     repo_got = {k: (repo.findtext(k) if repo is not None else None) for k in ("allow_any", "allow_inactive", "allow_active")}
     t.eq(repo_got, {"allow_any": "auth_admin", "allow_inactive": "auth_admin", "allow_active": "auth_admin_keep"},
-         "the repo's own policy file also uses auth_admin / auth_admin_keep")
+         "the repo's own policy file keeps auth_admin / auth_admin_keep")
 
 
 def check_sign_in_step(t, run):

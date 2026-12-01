@@ -623,6 +623,27 @@ for k in "12345678901234567890":
     s.digit(k)
 eq(s.input_text, "1,234,567,890,123,456", "converter digit limit")
 
+# P1-06: converter swap() preserves very small & very large values (no 0-truncation or prefix slice)
+eq(E.entry_from_value(Fraction(10) ** -22), "1.e-22", "entry_from_value keeps 1e-22")
+eq(E.entry_from_value(Fraction(10) ** 38), "1.e+38", "entry_from_value keeps 1e+38")
+eq(E.entry_text("1e+38"), "1e+38", "entry_text never inserts commas in exponent")
+s.set_category("Energy")
+s.set_units(src="Electron volts", dst="Joules")
+s.digit("1")
+s.swap()
+eq(s.src, "Joules", "swap switches units")
+eq(s.input_text, "1.602176634e-19", "1 eV -> J swap preserves scientific notation")
+eq(s.output_text, "1", "swapping back 1.602176634e-19 J -> 1 eV round-trips")
+s.backspace()
+s.backspace()
+eq(s.entry, "1.602176634", "backspace across e- strips exponent cleanly without InvalidOperation")
+eq(s.value, Fraction("1.602176634"), "converter value stays valid after backspace on e-notation")
+s.backspace()
+eq(s.entry, "1.60217663", "subsequent backspace edits mantissa cleanly")
+s.set_value(Fraction(10) ** 38)
+s.digit("5")
+eq(s.entry, "5", "typing digit after scientific-notation entry starts fresh cleanly")
+
 # expression evaluator (nfua-calc --eval)
 for expr, want in [("15% of 80", "12"), ("2^10", "1024"), ("2**10", "1024"), ("sqrt(2)", "1.414213562373095"),
                    ("√16", "4"), ("0.1+0.2", "0.3"), ("1/3*3", "1"), ("-2^2", "-4"), ("2^3^2", "512"),

@@ -193,6 +193,150 @@ def s_flatpak():
     t.ok(r.freed > 0, "flatpak uninstall --unused", r.json())
 
 
-for fn in (s_scan_all, s_clean_user, s_clean_system, s_flatpak):
+def s_p0_02_trash_deletion_date():
+    import shutil as _sh
+    import time
+    from nfua_cleanup import sense
+    tw = tempfile.mkdtemp(prefix="nfua-cleanup-p002-")
+    try:
+        w2 = fixture.build(tw)
+        c2 = w2.ctx()
+        tfiles = os.path.join(w2.home, ".local/share/Trash/files")
+        tinfo = os.path.join(w2.home, ".local/share/Trash/info")
+        for d in (tfiles, tinfo):
+            for n in os.listdir(d):
+                p = os.path.join(d, n)
+                if os.path.isdir(p):
+                    _sh.rmtree(p)
+                else:
+                    os.unlink(p)
+        now = time.time()
+        # 1. File with 90-day-old content mtime, but trashed 1 day ago (P0-02): MUST NOT be selected
+        fresh_trash = os.path.join(tfiles, "tax-2025.pdf")
+        fixture.put(fresh_trash, 4096, age=90 * fixture.DAY)
+        fresh_dt = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now - 1 * fixture.DAY))
+        fixture.put(os.path.join(tinfo, "tax-2025.pdf.trashinfo"),
+                    data=("[Trash Info]\nPath=/home/jdoe/Documents/tax-2025.pdf\nDeletionDate=%s\n" % fresh_dt).encode())
+        # 2. Directory with 90-day-old content mtime, trashed 2 days ago: MUST NOT be selected
+        fresh_dir_file = os.path.join(tfiles, "old-proj/doc.txt")
+        fixture.put(fresh_dir_file, 2048, age=90 * fixture.DAY)
+        fixture.age_dir(os.path.join(tfiles, "old-proj"), 90 * fixture.DAY)
+        fixture.put(os.path.join(tinfo, "old-proj.trashinfo"),
+                    data=("[Trash Info]\nPath=/home/jdoe/old-proj\nDeletionDate=%s\n" % fresh_dt).encode())
+        # 3. Missing .trashinfo with 90-day-old content mtime: skipped cleanly
+        fixture.put(os.path.join(tfiles, "orphan.bin"), 1024, age=90 * fixture.DAY)
+        # 4. Malformed .trashinfo with 90-day-old content mtime: skipped cleanly
+        fixture.put(os.path.join(tfiles, "badinfo.bin"), 1024, age=90 * fixture.DAY)
+        fixture.put(os.path.join(tinfo, "badinfo.bin.trashinfo"),
+                    data=b"[Trash Info]\nPath=/home/jdoe/badinfo.bin\nDeletionDate=not-a-date\n", age=90 * fixture.DAY)
+        # 5. Missing DeletionDate= line with 90-day-old content mtime: skipped cleanly
+        fixture.put(os.path.join(tfiles, "nodate.bin"), 1024, age=90 * fixture.DAY)
+        fixture.put(os.path.join(tinfo, "nodate.bin.trashinfo"),
+                    data=b"[Trash Info]\nPath=/home/jdoe/nodate.bin\n", age=90 * fixture.DAY)
+        # 6. File with fresh content mtime, but trashed 35 days ago: MUST be selected
+        old_trash = os.path.join(tfiles, "expired.log")
+        fixture.put(old_trash, 2048, age=0)
+        old_dt = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now - 35 * fixture.DAY))
+        old_info = fixture.put(os.path.join(tinfo, "expired.log.trashinfo"),
+                               data=("[Trash Info]\nPath=/home/jdoe/expired.log\nDeletionDate=%s\n" % old_dt).encode())
+        # 7. Symlink .trashinfo pointing to an old .trashinfo: skipped cleanly
+        fixture.put(os.path.join(tfiles, "sym.bin"), 1024, age=90 * fixture.DAY)
+        os.symlink(old_info, os.path.join(tinfo, "sym.bin.trashinfo"))
+        items = sense.scan_old_trash(c2, days=30)
+        t.eq([i["name"] for i in items], ["expired.log"],
+             "P0-02: only DeletionDate >= 30d selected; old content mtime & missing/malformed/symlink trashinfo skipped",
+             items)
+        rep = sense.run(c2, force=True)
+        t.ok(rep["ok"] and rep["items_removed"] == 1 and not os.path.exists(old_trash) and os.path.exists(fresh_trash)
+             and os.path.exists(fresh_dir_file),
+             "P0-02: run() keeps newly trashed old-content files and removes only expired trash", rep)
+    finally:
+        _sh.rmtree(tw, ignore_errors=True)
+
+
+def s_p0_14_kernels_and_browsers():
+    import shutil as _sh
+    import socket as _sock
+    # 1. Ubuntu 26.04 kernel package names + Inst guard
+    for pkg, ver in (
+        ("linux-main-modules-v4l2loopback-7.0.0-42-generic", "7.0.0-42"),
+        ("linux-main-modules-doca-ofed-26.01-7.0.0-14-generic", "7.0.0-14"),
+        ("linux-modules-nvidia-595-open-7.0.0-43-generic", "7.0.0-43"),
+        ("linux-objects-nvidia-580-open-7.0.0-14-generic", "7.0.0-14"),
+        ("linux-signatures-nvidia-580-server-7.0.0-14-generic", "7.0.0-14"),
+    ):
+        m = system.KPKG.fullmatch(pkg)
+        t.ok(m is not None and m.group(1) == ver, "P0-14: KPKG matches %s -> %s" % (pkg, ver), m)
+    for meta in ("linux-modules-nvidia-595-open-generic", "linux-image-generic", "linux-headers-3.0"):
+        t.eq(system.KPKG.fullmatch(meta), None, "P0-14: KPKG ignores meta/non-ABI %s" % meta)
+
+    kw = tempfile.mkdtemp(prefix="nfua-cleanup-p014-")
+    try:
+        w3 = fixture.build(kw)
+        fixture.put(w3.root + "/standin/dpkg.tsv", data=(
+            "linux-image-7.0.0-41-generic\tinstall ok installed\t15000\n"
+            "linux-modules-7.0.0-41-generic\tinstall ok installed\t100000\n"
+            "linux-main-modules-v4l2loopback-7.0.0-41-generic\tinstall ok installed\t1000\n"
+            "linux-modules-nvidia-595-open-7.0.0-41-generic\tinstall ok installed\t50000\n"
+            "linux-objects-nvidia-595-open-7.0.0-41-generic\tinstall ok installed\t50000\n"
+            "linux-signatures-nvidia-595-open-7.0.0-41-generic\tinstall ok installed\t500\n"
+            "linux-image-7.0.0-42-generic\tinstall ok installed\t15000\n"
+            "linux-modules-7.0.0-42-generic\tinstall ok installed\t100000\n"
+            "linux-image-7.0.0-43-generic\tinstall ok installed\t15000\n"
+            "linux-modules-7.0.0-43-generic\tinstall ok installed\t100000\n").encode())
+        sctx3 = w3.ctx(uid=0)
+        sctx3.env["NFUA_CLEANUP_UNAME"] = "7.0.0-43-generic"
+        k = system.Kernels()
+        # Refuse if apt-get -s purge emits any ^Inst line (never trigger unattended upgrades!)
+        fixture.put(w3.root + "/standin/apt-inst", data=b"libssl3t64 tzdata")
+        before_calls = len(w3.calls())
+        r = k.clean(sctx3, {"versions": ["7.0.0-41"]})
+        calls_inst = w3.calls()[before_calls:]
+        t.ok(r.files == 0 and any("install or upgrade" in p and "libssl3t64" in p for p in r.problems)
+             and not any(c["cmd"] == "apt-get" and c["args"][:1] == ["purge"] for c in calls_inst),
+             "P0-14: ^Inst in apt-get -s purge refuses without running purge", (r.json(), calls_inst))
+        os.unlink(w3.root + "/standin/apt-inst")
+        # Now purge succeeds with --no-install-recommends and includes 26.04 nvidia/main-modules packages
+        before_calls = len(w3.calls())
+        r = k.clean(sctx3, {"versions": ["7.0.0-41"]})
+        calls_ok = w3.calls()[before_calls:]
+        t.ok(r.files == 6 and "7.0.0-41" not in {x["version"] for x in k.listing(sctx3)}
+             and any(c["cmd"] == "apt-get" and "--no-install-recommends" in c["args"] for c in calls_ok),
+             "P0-14: 26.04 kernel + nvidia/main-modules purged with --no-install-recommends", (r.json(), calls_ok))
+
+        # 2. Active browser temp sockets & Firefox XDG ~/.config/mozilla/firefox lock
+        cdir = os.path.join(w3.root, "tmp/com.google.Chrome.AbCdEf")
+        os.makedirs(cdir, exist_ok=True)
+        sock_p = os.path.join(cdir, "SingletonSocket")
+        srv = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+        try:
+            srv.bind(sock_p)
+            cookie_p = os.path.join(cdir, "SingletonCookie")
+            os.symlink("1234567890", cookie_p)
+            fixture.age_dir(cdir, fixture.OLD)
+            dot_chrome = fixture.put(os.path.join(w3.root, "tmp/.com.google.Chrome.XyZ123"), 64, age=fixture.OLD)
+            dbus_sock = fixture.put(os.path.join(w3.root, "tmp/dbus-abc123"), 32, age=fixture.OLD)
+            r_tmp = user.TempFiles().clean(w3.ctx())
+        finally:
+            srv.close()
+        t.ok(os.path.lexists(cookie_p) and os.path.lexists(sock_p) and os.path.exists(dot_chrome)
+             and os.path.exists(dbus_sock),
+             "P0-14: active browser temp sockets/cookies and dbus-* in /tmp are preserved", r_tmp.json())
+
+        # Firefox XDG ~/.config/mozilla/firefox/<profile>/lock
+        xdg_ff = os.path.join(w3.home, ".config/mozilla/firefox/xdgprof.default")
+        os.makedirs(xdg_ff, exist_ok=True)
+        _sh.rmtree(os.path.join(w3.home, ".mozilla/firefox"))
+        os.symlink("127.0.1.1:+%d" % os.getpid(), os.path.join(xdg_ff, "lock"))
+        ff = [c for c in user.BROWSERS if c.id == "browser-firefox"][0]
+        r_ff = ff.clean(w3.ctx())
+        t.ok(r_ff.skipped and os.path.exists(os.path.join(w3.home, ".cache/mozilla/firefox/abcd.default/cache2/entries/E1")),
+             "P0-14: Firefox running with XDG ~/.config/mozilla/firefox lock is detected and cache skipped", r_ff.json())
+    finally:
+        _sh.rmtree(kw, ignore_errors=True)
+
+
+for fn in (s_scan_all, s_clean_user, s_clean_system, s_flatpak, s_p0_02_trash_deletion_date,
+           s_p0_14_kernels_and_browsers):
     t.section(fn, fn.__name__ + " ran to the end")
 sys.exit(t.finish())

@@ -14,6 +14,11 @@ struct HistEntry {
 
 class AppHistory {
 public:
+    static constexpr qint64 kMaxAgeSec = 30LL * 86400;   // drop entries untouched for 30 days
+    static constexpr int kMaxEntries = 500;               // hard entry cap (keeps highest-usage/newest)
+    static constexpr qint64 kMaxFileBytes = 512 << 10;    // 512 KB serialized JSON budget
+    static constexpr qint64 kAutoSaveSec = 900;           // background flush at most every 15 minutes (and only on change)
+
     AppHistory();
     void account(const Snapshot &snap, const std::vector<Group> &groups);
     void save();
@@ -24,8 +29,11 @@ public:
 private:
     struct Last { quint64 start = 0, ticks = 0, net = 0; };
     QString file() const;
+    bool prune(qint64 nowSec);
+    QByteArray buildPayload() const;
     QHash<QString, HistEntry> map;
     std::unordered_map<int, Last> last;
-    bool first = true, dirty = false;
+    QByteArray lastWritten;
+    bool first = true, dirty = false, loadFailed = false;
     qint64 lastSave = 0;
 };

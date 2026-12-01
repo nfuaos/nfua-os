@@ -19,6 +19,8 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Wnck", "3.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango, Wnck   # noqa: E402
 
+import wire
+from nfua_common import gameactive
 import apps
 import xutil
 import jump
@@ -1474,7 +1476,8 @@ class TaskStrip(Gtk.Fixed):
         """Keep a picture of the window in front, for its preview once it is minimized."""
         self._snap_timer = 0
         a = self.active_window
-        if a is not None and a.get_xid() in self.by_xid and not a.is_fullscreen() and not self.list.get_visible():
+        if (a is not None and a.get_xid() in self.by_xid and not a.is_fullscreen()
+                and not self.list.get_visible() and not gameactive.is_game_in_front()):
             s = self.get_scale_factor()
             self.thumbs.capture(a.get_xid(), self.cfg["preview_width"] * s, self.cfg["preview_height"] * s)
         return False
@@ -1592,10 +1595,9 @@ class TaskStrip(Gtk.Fixed):
                 self.seen_alerts.add(a.get_xid())
                 g.button.refresh()
             self.show_group(g)               # activated by other means (Alt+Tab, a click): show its page
-        if self.cfg["previews"]:
-            if self._snap_timer:
-                GLib.source_remove(self._snap_timer)
-            self._snap_timer = GLib.timeout_add(700, self._snapshot_active)
+        if self._snap_timer:
+            GLib.source_remove(self._snap_timer)
+            self._snap_timer = 0
         for grp in self.order:
             grp.button.set_class("active", grp is g)
             if grp.button.pill is not None:
@@ -1638,6 +1640,9 @@ class TaskStrip(Gtk.Fixed):
 
     def activate_window(self, w, time, toggle=True):
         if toggle and w.is_active() and not w.is_minimized():
+            if self.cfg["previews"] and not w.is_fullscreen() and not gameactive.is_game_in_front():
+                s = self.get_scale_factor()
+                self.thumbs.capture(w.get_xid(), self.cfg["preview_width"] * s, self.cfg["preview_height"] * s)
             w.minimize()
             return
         ws = w.get_workspace()
@@ -2127,6 +2132,9 @@ class WindowRow(Cell):
         """Take a fresh picture of the window (or keep the last one if it can't be read)."""
         if self.picture is None:
             return
+        if (self.window is self.wlist.strip.active_window
+                and (self.window.is_fullscreen() or gameactive.is_game_in_front())):
+            return
         cfg, scale = self.wlist.strip.cfg, self.get_scale_factor()
         got = self.wlist.strip.thumbs.capture(self.window.get_xid(), cfg["preview_width"] * scale,
                                               cfg["preview_height"] * scale)
@@ -2280,8 +2288,9 @@ class WindowList(Gtk.Window):
         self.box.show_all()
         if self.previews:
             thumbs.release(keep=[w.get_xid() for w in g.windows])
+            game_front = gameactive.is_game_in_front()
             for w in g.windows:
-                if not w.is_minimized() and not w.is_fullscreen():
+                if not w.is_minimized() and not w.is_fullscreen() and not (game_front and w is self.strip.active_window):
                     thumbs.watch(w.get_xid())
             self._refresh_pictures()
             if not self._live_timer:

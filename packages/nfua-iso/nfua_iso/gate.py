@@ -115,8 +115,9 @@ NFUA_KEYRING_REL = "usr/share/keyrings/nfuaos-archive-keyring.gpg"
 NFUA_KEYRING_LINK = "usr/share/keyrings/nfuaos.gpg"
 NFUA_SOURCES_REL = "etc/apt/sources.list.d/nfuaos.sources"
 NFUA_PIN_REL = "etc/apt/preferences.d/nfuaos-pin"
-NFUA_PIN_ALLOW = ("nfua-*", "python3-nfua-common", "linux-gamecapture")
-_NFUA_PIN_TOKEN_RX = re.compile(r"^(?:nfua-\*|(?:nfua-|python3-nfua-)[a-z0-9+.-]+|linux-gamecapture)$")
+NFUA_PIN_ALLOW = ("nfua-*", "python3-nfua-*", "python3-nfua-common", "linux-gamecapture")
+_NFUA_PIN_TOKEN_RX = re.compile(r"^(?:nfua-\*|python3-nfua-\*|(?:nfua-|python3-nfua-)[a-z0-9+.-]+|linux-gamecapture)$")
+LIGHTDM_PAM = "etc/pam.d/lightdm"
 
 
 # M3 (plan 4.3): NFUA files must belong to a package; nothing in /usr/local; no development leftovers;
@@ -223,6 +224,55 @@ def apt_pin_problems(text):
     missing = [p for p in NFUA_PIN_ALLOW if p not in allowed]
     if missing:
         out.append("%s does not allow %s" % (NFUA_PIN_REL, ", ".join(missing)))
+    return out
+
+
+def _valid_live_zram(text):
+    """Parse zram-generator.conf INI key/values (ignoring comments) for nfua-live's default rule."""
+    section = None
+    kv = {}
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].split(";", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1].strip()
+            if sec != "zram0" or section is not None:
+                return False
+            section = sec
+            continue
+        if section != "zram0" or "=" not in line:
+            return False
+        k, v = line.split("=", 1)
+        k = k.strip().lower()
+        if k in kv:
+            return False
+        kv[k] = v.strip()
+    return (
+        section == "zram0"
+        and set(kv) == {"zram-size", "compression-algorithm"}
+        and kv.get("zram-size") == "min(ram / 2, 4096)"
+        and kv.get("compression-algorithm") == "zstd"
+    )
+
+
+def pam_keyring_problems(pkgs, pam_data):
+    """Verify libpam-gnome-keyring is installed and /etc/pam.d/lightdm unlocks gnome-keyring."""
+    out = []
+    if "libpam-gnome-keyring" not in pkgs:
+        out.append(("libpam-gnome-keyring", "libpam-gnome-keyring is not installed"))
+    if pam_data is None:
+        out.append((LIGHTDM_PAM, "missing from the image"))
+        return out
+    text = pam_data.decode("utf-8", "replace")
+    lines = [ln.split("#", 1)[0].strip() for ln in text.splitlines() if ln.split("#", 1)[0].strip()]
+    has_auth = any(re.match(r"^-?auth\b", ln) and "pam_gnome_keyring.so" in ln for ln in lines)
+    has_sess = any(re.match(r"^-?session\b", ln) and "pam_gnome_keyring.so" in ln and "auto_start" in ln
+                   for ln in lines)
+    if not has_auth:
+        out.append((LIGHTDM_PAM, "missing pam_gnome_keyring.so auth line"))
+    if not has_sess:
+        out.append((LIGHTDM_PAM, "missing pam_gnome_keyring.so session auto_start line"))
     return out
 
 
@@ -485,7 +535,7 @@ def check_image(v):
     sums, owned, own = dpkg_index(tar)
     seen, wiring = set(), {}
     nv = nvidia_variant(v)
-    removal = browser = remove_live = None
+    removal = browser = remove_live = lightdm_pam = None
     release = {p: None for p in RELEASE_FILES + RELEASE_GONE}
     diversions = ""
     fcfg = flatpak_config(v)
@@ -499,7 +549,10 @@ def check_image(v):
         for m in t:
             n = _norm(m.name)
             seen.add(n)
+            live_zram_ok = (n == "etc/systemd/zram-generator.conf" and own.get(n) == "nfua-live" and m.isreg())
             for label, glob in path_rules:
+                if label == "pc-tuning" and live_zram_ok:
+                    continue
                 if fnmatch.fnmatch(n, glob) and not _allowed(allow, label, n):
                     rep.hit(label, n)
             if n == NFUA_KEYRING_LINK and (m.isreg() or m.issym()):
@@ -510,6 +563,13 @@ def check_image(v):
                 rep.hit("too-large", n, "%d bytes (not read)" % m.size)
                 continue
             data = t.extractfile(m).read()
+            if live_zram_ok:
+                ztxt = data.decode("utf-8", "replace")
+                if not _valid_live_zram(ztxt):
+                    if not _allowed(allow, "pc-tuning", n):
+                        rep.hit("pc-tuning", n, "unexpected live zram config")
+            if n == LIGHTDM_PAM:
+                lightdm_pam = data
             if n == NVIDIA_REMOVAL:
                 removal = set(data.decode("utf-8", "replace").split())
             if n == LIVE_REMOVE_LIST:
@@ -550,6 +610,9 @@ def check_image(v):
             rep.hit("browser-policy", BROWSER_POLICY, problem)
     for problem in release_problems(release, diversions):
         rep.hit("release", "nfua-release", problem)
+    for path, detail in pam_keyring_problems(pkgs, lightdm_pam):
+        if not _allowed(allow, "pam-keyring", path):
+            rep.hit("pam-keyring", path, detail)
     if "flatpak" not in pkgs:
         rep.hit("flatpak-remote", "flatpak", "the flatpak package is not installed")
     if remote is None:
@@ -890,7 +953,8 @@ def selftest():
     trusted = b"archive file\n"
     status = (b"Package: base-files\nStatus: install ok installed\nVersion: 1\n"
               b"Conffiles:\n /etc/issue " + hashlib.md5(b"Ubuntu\n").hexdigest().encode() + b"\n\n"
-              b"Package: flatpak\nStatus: install ok installed\nVersion: 1\n\n")
+              b"Package: flatpak\nStatus: install ok installed\nVersion: 1\n\n"
+              b"Package: libpam-gnome-keyring\nStatus: install ok installed\nVersion: 1\n\n")
     repo_url = "https://repo.example.invalid/repo/"
     remote, remote_fpr = fake_flatpakrepo(repo_url)
     other_key, _x = fake_flatpakrepo(repo_url, seed=b"another key")
@@ -924,6 +988,7 @@ def selftest():
         "etc/issue": rel_file("usr/share/nfua-release/etc/issue"),
         "usr/share/doc/base-files/README": trusted,
         "var/lib/dpkg/status": status,
+        LIGHTDM_PAM: b"-auth optional pam_gnome_keyring.so\n-session optional pam_gnome_keyring.so auto_start\n",
         "usr/bin/file": b"\0ELF file\0",
         "var/lib/dpkg/info/base-files.md5sums":
             hashlib.md5(trusted).hexdigest().encode() + b"  usr/share/doc/base-files/README\n",
@@ -1014,6 +1079,12 @@ def selftest():
          {remote_path: remote.replace(repo_url.encode(), b"https://elsewhere.example.invalid/repo/")}, "flatpak-remote"),
         ("flatpak remote with a filter",
          {remote_path: remote + b"Filter=/etc/x\n"}, "flatpak-remote"),
+        ("libpam-gnome-keyring missing",
+         {"var/lib/dpkg/status": status.replace(b"libpam-gnome-keyring", b"other-pkg")}, "pam-keyring"),
+        ("lightdm PAM missing gnome-keyring auth",
+         {LIGHTDM_PAM: b"-session optional pam_gnome_keyring.so auto_start\n"}, "pam-keyring"),
+        ("lightdm PAM missing gnome-keyring auto_start",
+         {LIGHTDM_PAM: b"-auth optional pam_gnome_keyring.so\n-session optional pam_gnome_keyring.so\n"}, "pam-keyring"),
     ]
     # M3 (plan 4.3): a fake package of ours = its files + dpkg's .list / .md5sums + a status stanza
     dep5 = (debs.DEP5 + "\nUpstream-Name: x\n\nFiles: *\nCopyright: none\nLicense: Unlicense\n").encode()
@@ -1119,6 +1190,13 @@ def selftest():
         ("NVIDIA metapackage in the nvidia image",
          dict(with_pkgs(("nfua-os-nvidia", {})), **{NVIDIA_REMOVAL: b"nfua-os-nvidia\n"}),
          None, ["nvidia"]),
+        ("live zram config in nfua-live",
+         with_pkgs(("nfua-live", {"etc/systemd/zram-generator.conf":
+                                  b"[zram0]\nzram-size = min(ram / 2, 4096)\ncompression-algorithm = zstd\n"})),
+         None),
+        ("PC zram size disguised inside nfua-live",
+         with_pkgs(("nfua-live", {"etc/systemd/zram-generator.conf": b"[zram0]\nzram-size=16384\n"})),
+         "pc-tuning"),
     ]
     lines, ok = [], True
     for case in cases:

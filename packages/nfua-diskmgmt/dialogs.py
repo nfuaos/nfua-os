@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QFrame
 import actions
 import disks
 import look as looks
+from nfua_common import paths
 from nfua_common.qt import filedialog     # Browse: the shell's own dialog (portal), Qt's as fallback
 
 MiB = 1024 * 1024
@@ -86,7 +87,7 @@ NOFORMAT_WHY = "udisks creates and formats a new partition in one step."
 
 def confirm_delay():
     try:
-        return max(0.0, float(os.environ.get("NFUA_DISKMGMT_CONFIRM_DELAY", "5")))
+        return max(0.0, float(paths.test_env("NFUA_DISKMGMT_CONFIRM_DELAY", "5")))
     except ValueError:
         return 5.0
 

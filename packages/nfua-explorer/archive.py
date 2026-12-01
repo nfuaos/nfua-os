@@ -484,8 +484,18 @@ def _inside(root, path):
 
 
 def _part_name(dst):
+    """Hidden temp name next to dst, truncated by UTF-8 bytes so long Cyrillic/multibyte names
+    stay well within the 255-byte filesystem limit."""
     folder, base = os.path.split(dst)
-    return os.path.join(folder, "." + base[:200] + PART)
+    raw = os.fsencode(base)
+    if len(raw) > 200:
+        cut = raw[:200]
+        while cut and (cut[-1] & 0xC0) == 0x80:
+            cut = cut[:-1]
+        if cut and (cut[-1] & 0xC0) == 0xC0:
+            cut = cut[:-1]
+        base = os.fsdecode(cut or raw[:200])
+    return os.path.join(folder, "." + base + PART)
 
 
 def _unique(folder, name):
@@ -519,7 +529,7 @@ def here_target(entries, dest, arc_name, unique):
     return unique(dest, stem(arc_name)), ""
 
 
-def extract(job, src, target, members=None, pwd=None, strip="", allow_bomb=False):
+def extract(job, src, target, members=None, pwd=None, strip="", allow_bomb=False, created_out=None):
     """Extract the zip or tar archive `src` into the folder `target` (made if missing).
     members: None = everything, else entry names (files, or folders with all below them);
     strip: a folder prefix inside the archive that is left off the written paths."""
@@ -559,11 +569,36 @@ def extract(job, src, target, members=None, pwd=None, strip="", allow_bomb=False
         job.total += sel_total
         job.items_total += sum(not e.is_dir for e in entries)
         job.measured = True
+        if os.path.islink(target):
+            raise ArchiveError("leads outside the destination, skipped")
         os.makedirs(target, exist_ok=True)
         root = os.path.realpath(target)
         dir_times = []
         created_links = []
+        own_links = set()
+        new_dirs = []
         stream_written = 0
+
+        def _under_new_dir(path):
+            return any(path == d or path.startswith(d + os.sep) for d in new_dirs)
+
+        def _first_missing_component(parent_path):
+            rel_p = os.path.relpath(parent_path, root)
+            if rel_p in (".", "") or rel_p.startswith(".."):
+                return None
+            cur = root
+            for seg in rel_p.split(os.sep):
+                cur = os.path.join(cur, seg)
+                if os.path.islink(cur):
+                    if cur not in own_links:
+                        raise ArchiveError("leads outside the destination, skipped")
+                    cur = os.path.realpath(cur)
+                    if not _inside(root, cur):
+                        raise ArchiveError("leads outside the destination, skipped")
+                if not os.path.lexists(cur):
+                    return cur
+            return None
+
         for e in entries:
             job._check()
             job.done = expect = max(job.done, 0)
@@ -595,14 +630,20 @@ def extract(job, src, target, members=None, pwd=None, strip="", allow_bomb=False
                     made = os.path.dirname(made)
                 if not _inside(root, made):
                     raise ArchiveError("leads outside the destination, skipped")
+                first_missing = _first_missing_component(parent)
                 os.makedirs(parent, exist_ok=True)
-                if not _inside(root, parent) or not os.path.isdir(parent):
+                if not _inside(root, parent) or (os.path.islink(parent) and parent not in own_links) or not os.path.isdir(parent):
                     raise ArchiveError("leads outside the destination, skipped")
+                if first_missing and os.path.lexists(first_missing) and not _under_new_dir(first_missing):
+                    new_dirs.append(first_missing)
+                    if created_out is not None:
+                        created_out.append(first_missing)
                 if e.is_dir:
                     if e.mtime:
                         dir_times.append((dst, e.mtime))
                     continue
-                if os.path.lexists(dst):
+                existed = os.path.lexists(dst)
+                if existed:
                     if os.path.isdir(dst) and not os.path.islink(dst):
                         raise ArchiveError("a folder with this name is in the way")
                     virt = src + "/" + e.name
@@ -616,6 +657,7 @@ def extract(job, src, target, members=None, pwd=None, strip="", allow_bomb=False
                         continue
                     if choice == "keep":
                         dst = _unique(os.path.dirname(dst), base)
+                        existed = False
                 if e.is_link:
                     to = z.link_target(e, pwd_b)
                     if not to or "\x00" in to or os.path.isabs(to) or re.match(r"^[A-Za-z]:", to):
@@ -643,6 +685,9 @@ def extract(job, src, target, members=None, pwd=None, strip="", allow_bomb=False
                     os.symlink(to, part)
                     os.replace(part, dst)
                     created_links.append((dst, e.name))
+                    own_links.add(dst)
+                    if created_out is not None and not existed and not _under_new_dir(dst):
+                        created_out.append(dst)
                     job.items_done += 1
                     continue
                 part = _part_name(dst)
@@ -651,7 +696,9 @@ def extract(job, src, target, members=None, pwd=None, strip="", allow_bomb=False
                         os.unlink(part)
                     fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
                     entry_written = 0
+                    flushed_at = 0
                     with z.open(e, pwd_b) as f, os.fdopen(fd, "wb") as out:
+                        out_fd = out.fileno()
                         while True:
                             job._check()
                             block = f.read(CHUNK)
@@ -664,13 +711,29 @@ def extract(job, src, target, members=None, pwd=None, strip="", allow_bomb=False
                             if stream_written > MAX_TOTAL_BYTES or (not allow_bomb and _is_bomb(stream_written, packed)):
                                 raise _BombAbort("%s exceeded the decompression limit; extraction aborted" % label)
                             out.write(block)
+                            if entry_written - flushed_at >= (32 << 20):
+                                out.flush()
+                                try:
+                                    os.posix_fadvise(out_fd, flushed_at, entry_written - flushed_at,
+                                                     os.POSIX_FADV_DONTNEED)
+                                except OSError:
+                                    pass
+                                flushed_at = entry_written
                             job.done += len(block)
                             job._tick(base)
+                        if entry_written >= (32 << 20):
+                            out.flush()
+                            try:
+                                os.posix_fadvise(out_fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                            except OSError:
+                                pass
                     if e.mtime:
                         os.utime(part, (e.mtime, e.mtime))
                     if e.mode:
                         os.chmod(part, (e.mode | 0o600) & 0o777)
                     os.replace(part, dst)
+                    if created_out is not None and not existed and not _under_new_dir(dst):
+                        created_out.append(dst)
                 except BaseException:
                     try:
                         os.unlink(part)
@@ -866,3 +929,8 @@ def folders_of(path):
         _LISTS.clear()
     _LISTS[path] = (key, tree)
     return tree
+
+
+def trim_list_cache():
+    """Drop cached archive directory listings when memory is trimmed."""
+    _LISTS.clear()

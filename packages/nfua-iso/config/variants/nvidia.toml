@@ -1,7 +1,7 @@
 # NFUA OS NVIDIA ISO (README 7; M4): the standard image + the NVIDIA driver.
 name = "nfua-os-nvidia"
 title = "NFUA OS"
-version = "beta1"
+version = "beta1.2"
 suite = "resolute"
 snapshot = "20261120T000000Z"
 mirror = "https://snapshot.ubuntu.com/ubuntu/{snapshot}"

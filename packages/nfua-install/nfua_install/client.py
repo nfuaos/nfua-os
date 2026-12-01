@@ -7,6 +7,8 @@ import json
 import os
 import secrets
 
+from nfua_common import paths
+
 NAME = "Install"
 BUS_NAME = "io.github.nfuaos.Install1"
 OBJ = "/io/github/nfuaos/Install1"
@@ -24,8 +26,8 @@ WORDS = {
     "Failed": "The job did not finish: %s",
     "NotInstalled": "The system part of App Installer is not installed yet, so it cannot change packages. "
                     "Searching and checking what would change still work.",
-    "Outdated": "The system part of App Installer is older than this program and cannot do this yet. Install "
-                "its update first (the Desktop launcher). Nothing was changed.",
+    "Outdated": "The system part of App Installer is older than this program and cannot do this yet. "
+                "Finish installing pending updates or restart this PC first. Nothing was changed.",
     "ConnectionClosed": "The connection to App Installer's system part was closed. Nothing was changed; please "
                         "try again.",
     "Timeout": "App Installer's system part did not answer in time. Please try again.",
@@ -35,21 +37,40 @@ HELPER_FILE = "/usr/local/libexec/nfua-install/nfua-install-helper"
 PACKAGED_HELPER_FILE = "/usr/libexec/nfua/nfua-install/nfua-install-helper"      # the NFUA OS package's helper
 
 
-def helper_version(root=None):
-    """The installed helper's VERSION, read from its root-owned file (nothing is started), or None. The package's
-    copy (/usr/libexec/nfua) is read first, then this PC's /usr/local one."""
+def _live_helper_version(address=None):
+    """Return the running helper's VERSION via GetInfo() when BUS_NAME already has an owner (never activates)."""
+    try:
+        from gi.repository import GLib
+        c = _conn(address)
+        r = c.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner",
+                        GLib.Variant("(s)", (BUS_NAME,)), GLib.VariantType("(b)"), 0, 2000, None)
+        if not r.unpack()[0]:
+            return None
+        info_r = c.call_sync(BUS_NAME, OBJ, IFACE, "GetInfo", None, GLib.VariantType("(s)"), 0, 3000, None)
+        ver = json.loads(info_r.unpack()[0]).get("version")
+        return str(ver) if ver else None
+    except Exception:
+        return None
+
+
+def helper_version(root=None, address=None):
+    """The running helper's VERSION via GetInfo() on D-Bus when active; otherwise read from its root-owned
+    file (never starts the helper). Explicit `root` reads disk directly without touching D-Bus."""
     import re
-    root = os.environ.get("NFUA_INSTALL_ROOT", "") if root is None else root
+    if root is None:
+        live = _live_helper_version(address)
+        if live:
+            return live
+    r = paths.test_env("NFUA_INSTALL_ROOT") if root is None else root
     for path in (PACKAGED_HELPER_FILE, HELPER_FILE):
         try:
-            with open(root + path, encoding="utf-8") as f:
+            with open(r + path, encoding="utf-8") as f:
                 for line in f:
                     m = re.match(r'^VERSION = "([0-9.]+)"', line)
                     if m:
                         return m.group(1)
         except OSError:
             continue
-        return None
     return None
 
 
@@ -84,7 +105,7 @@ def new_token():
 
 def _conn(address=None, private=False):
     from gi.repository import Gio, GLib
-    address = address or os.environ.get("NFUA_INSTALL_BUS_ADDRESS")
+    address = address or paths.test_env("NFUA_INSTALL_BUS_ADDRESS")
     owns = False
     if address:
         c = Gio.DBusConnection.new_for_address_sync(

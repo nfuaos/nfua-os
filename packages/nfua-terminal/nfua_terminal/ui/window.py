@@ -316,6 +316,7 @@ class TerminalWindow(Gtk.Window):
             "on_split": self.split_active,
             "on_close_pane": self.close_pane,
             "on_edit_file": self.prompt_edit_file,
+            "on_open_command_tab": lambda argv, cwd=None: self.new_tab(cwd=cwd, argv=argv),
             "on_open_notepad": self.prompt_open_notepad,
             "on_preferences": self.show_preferences,
         }
@@ -389,35 +390,50 @@ class TerminalWindow(Gtk.Window):
         new_p = self._make_pane(cwd=ap.current_dir())
         c.split_pane(ap, new_p, orientation)
 
+    def _confirm_close_running(self, panes, kind="tab"):
+        if not self.cfg.get("confirm_close_running", True):
+            return True
+        if not any(p.has_foreground_child() for p in panes):
+            return True
+        titles = {
+            "pane": ("Close split pane with running command?", "A command is still running inside this pane."),
+            "tab": ("Close tab with running command?", "A command is still running inside this tab."),
+            "window": ("Close terminal window with running command?", "A command is still running inside this terminal."),
+        }
+        heading, body = titles.get(kind, titles["tab"])
+        dlg = Gtk.MessageDialog(
+            transient_for=self,
+            modal=True,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.YES_NO,
+            text=heading,
+        )
+        dlg.format_secondary_text(body)
+        resp = dlg.run()
+        dlg.destroy()
+        return resp == Gtk.ResponseType.YES
+
     def close_pane(self, pane):
         for i in range(self.notebook.get_n_pages()):
             c = self.notebook.get_nth_page(i)
             if pane.pane_id in c.panes:
                 if len(c.panes) > 1:
+                    if not self._confirm_close_running([pane], kind="pane"):
+                        return False
                     c.close_pane(pane.pane_id)
                 else:
                     self.close_tab(c, confirm=True)
-                return
+                return True
+        return False
 
     def close_tab(self, container, confirm=True):
-        if confirm and self.cfg.get("confirm_close_running", True):
-            if any(p.has_foreground_child() for p in container.all_panes()):
-                dlg = Gtk.MessageDialog(
-                    transient_for=self,
-                    modal=True,
-                    message_type=Gtk.MessageType.WARNING,
-                    buttons=Gtk.ButtonsType.YES_NO,
-                    text="Close tab with running command?",
-                )
-                dlg.format_secondary_text("A command is still running inside this tab.")
-                resp = dlg.run()
-                dlg.destroy()
-                if resp != Gtk.ResponseType.YES:
-                    return False
+        if confirm and not self._confirm_close_running(container.all_panes(), kind="tab"):
+            return False
         idx = self.notebook.page_num(container)
         if idx >= 0:
             self.notebook.remove_page(idx)
         if self.notebook.get_n_pages() == 0:
+            self._closing_last_tab = True
             self.close()
         return True
 
@@ -634,6 +650,9 @@ class TerminalWindow(Gtk.Window):
         return st
 
     def _on_delete(self, *_args):
+        if not getattr(self, "_closing_last_tab", False):
+            if not self._confirm_close_running(self.all_panes(), kind="window"):
+                return True
         self._save_geometry()
         return False
 
@@ -646,10 +665,8 @@ class TerminalWindow(Gtk.Window):
                     pass
 
 
-def run_gui(cwd=None, cmd=None, mode_override=None, title=None):
-    """Run the GTK3 main loop with GLibLineServer for CLI hooks."""
-    win = TerminalWindow(initial_cwd=cwd, initial_cmd=cmd, mode_override=mode_override, initial_title=title)
-
+def make_line_handler(win):
+    """Build the 2-arg GLibLineServer command callback for `win`."""
     def apply_setting(key, value):
         if key not in settings.KEYS:
             raise cli.Bad("unknown key %r" % key)
@@ -657,7 +674,7 @@ def run_gui(cwd=None, cmd=None, mode_override=None, title=None):
         win._persist_settings({key: parsed})
         return parsed
 
-    def handle_line(line):
+    def handle_line(line, _pid=None):
         if line == "SHOW":
             win.present()
             return "OK"
@@ -675,7 +692,13 @@ def run_gui(cwd=None, cmd=None, mode_override=None, title=None):
             return reply
         return "ERR unknown command"
 
-    srv = GLibLineServer(SOCK, handle_line)
+    return handle_line
+
+
+def run_gui(cwd=None, cmd=None, mode_override=None, title=None):
+    """Run the GTK3 main loop with GLibLineServer for CLI hooks."""
+    win = TerminalWindow(initial_cwd=cwd, initial_cmd=cmd, mode_override=mode_override, initial_title=title)
+    srv = GLibLineServer(SOCK, make_line_handler(win))
     listening = srv.listen()
 
     win.connect("destroy", lambda *_a: Gtk.main_quit())

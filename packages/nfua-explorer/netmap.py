@@ -618,7 +618,7 @@ def has_cifs_automount(target, fstab_path="/etc/fstab"):
 
 
 def install_cifs_automount(target, creds=None, fstab_path="/etc/fstab", run_priv=None):
-    """Disabled for Beta 1: unsafe pkexec /etc/fstab write path is turned off."""
+    """Disabled for Beta 1: unsafe privileged /etc/fstab write path is turned off."""
     return (False, "Disabled for Beta 1")
 
 
@@ -629,14 +629,15 @@ def remove_cifs_automount(target, fstab_path="/etc/fstab", run_priv=None):
         return None
     key = key_of(t)
     mp = cifs_mount_point(t)
-    if devices.in_test() and run_priv is None:
-        raise MapError("Privileged helper refused in test mode.")
-    runner = run_priv or (lambda cmd: subprocess.run(["pkexec"] + cmd, capture_output=True, text=True, timeout=60))
+    if run_priv is None:
+        if devices.in_test():
+            raise MapError("Privileged helper refused in test mode.")
+        return "Disabled: direct privileged /etc/fstab removal is turned off."
     script = os.path.abspath(__file__)
     cmd = [sys.executable, script, "--fstab-remove", key, mp]
     if fstab_path != "/etc/fstab":
         cmd.append(fstab_path)
-    r = runner(cmd)
+    r = run_priv(cmd)
     if getattr(r, "returncode", 1) != 0:
         return (getattr(r, "stderr", "") or getattr(r, "stdout", "")).strip() or "Failed to remove automount."
     remove_creds(key)
@@ -653,7 +654,7 @@ def _privileged_fstab_cli(argv):
                 return 2
             key, server, share, rest_json, mp, uid_s, gid_s, creds_file = argv[1:9]
             fstab_path = argv[9] if len(argv) == 10 else "/etc/fstab"
-            # When running as root (pkexec), enforce /etc/fstab strictly — never allow arbitrary file writes
+            # When running as root, enforce /etc/fstab strictly — never allow arbitrary file writes
             if os.geteuid() == 0 and fstab_path != "/etc/fstab":
                 sys.stderr.write("Only /etc/fstab is permitted when privileged\n")
                 return 2

@@ -82,6 +82,7 @@ BUNDLE_DIR = STATE_DIR + '/lib'
 GATE_TEST = not IS_ROOT and bool(ROOT) and os.environ.get('NFUA_SCROLL_GATE_TEST') == '1'
 MD5SUMS = ROOT + '/var/lib/dpkg/info/%s.md5sums' % PKG
 LIBC = '/usr/lib/x86_64-linux-gnu/libc.so.6'
+LIBINPUT = '/usr/lib/x86_64-linux-gnu/libinput.so.10'
 XORG_EXES = ('/usr/lib/xorg/Xorg', '/usr/libexec/Xorg', '/usr/bin/Xorg')   # what /proc/<pid>/exe of an X server names
 STAGE_MAX = {'libinput_drv.so': 64 << 20, 'build-info.json': 1 << 20}    # size caps of the staged copies
 DEFAULT_LIMIT = 300
@@ -167,8 +168,12 @@ def put(src, dst):
     os.replace(tmp, dst)
 
 
-def pkg_version(name):
-    r = run('dpkg-query', '-W', '-f=${Version}\\n', name)
+def pkg_version(name, root_dir=''):
+    args = ['dpkg-query']
+    if root_dir and not FAKE_BIN and not os.environ.get('DPKG_ADMINDIR'):
+        args.append('--root=' + root_dir)
+    args += ['-W', '-f=${Version}\\n', name]
+    r = run(*args)
     return r.stdout.split('\n')[0].strip() if r.returncode == 0 else ''
 
 
@@ -284,43 +289,66 @@ def facts(path):
                 module=e.module_info())
 
 
-def verify(built, info_path, quiet=False):
+def verify(built, info_path, quiet=False, root_dir='', packaged=False):
     """List of problems (empty = fine) and what the installed driver file is right now."""
     problems = []
     say = (lambda *_: None) if quiet else print
+    explicit_root = root_dir.rstrip('/') if root_dir and root_dir != '/' else ''
+    eff_root = explicit_root or ROOT
+    in_root = lambda p: (eff_root + p) if (eff_root and p.startswith('/') and not (p == eff_root or p.startswith(eff_root + '/'))) else p
+    built_file = in_root(built) if explicit_root else built
+    info_file = in_root(info_path) if explicit_root else info_path
     try:
-        info = json.load(open(info_path))
+        info = json.load(open(info_file))
     except (OSError, ValueError) as e:
-        return ['cannot read %s: %s' % (info_path, e)], '', {}
-    st = read_state()
-    now = sha256(MOD)
-    is_stock = md5(MOD) == stock_md5() != ''
-    is_ours = bool(st.get('patched_sha256')) and now == st['patched_sha256']
-    what = 'stock' if is_stock else 'patched' if is_ours else 'unknown'
-    say('installed driver file: %s (%s)' % (what, now[:16]))
+        return ['cannot read %s: %s' % (info_file, e)], '', {}
+    mod_path = eff_root + MOD_REAL
+    orig_path = mod_path + '.nfua-orig'
+    if packaged:
+        what = 'packaged'
+        if os.path.isfile(orig_path) and not os.path.islink(orig_path):
+            ref = orig_path
+        elif os.path.isfile(mod_path) and not os.path.islink(mod_path):
+            ref = mod_path
+        else:
+            return ['diverted stock driver %s is missing' % (MOD_REAL + '.nfua-orig')], what, info
+        say('packaged reference driver: %s (%s)' % (ref, sha256(ref)[:16]))
+    else:
+        st = read_state()
+        if not os.path.exists(mod_path):
+            return ['installed driver %s is missing' % MOD_REAL], 'missing', info
+        now = sha256(mod_path)
+        is_stock = md5(mod_path) == stock_md5() != ''
+        is_ours = bool(st.get('patched_sha256')) and now == st['patched_sha256']
+        what = 'stock' if is_stock else 'patched' if is_ours else 'unknown'
+        say('installed driver file: %s (%s)' % (what, now[:16]))
+        ref = mod_path
+        if not is_stock:
+            kept = st.get('stock_copy', '')
+            if is_ours and kept and os.path.exists(eff_root + kept) and sha256(eff_root + kept) == st.get('stock_sha256'):
+                ref = eff_root + kept
+            else:
+                problems.append('the installed driver file is neither the package\'s stock file nor our patched one: left alone')
+                return problems, what, info
     for pkg, key in ((PKG, 'driver_version'), ('xserver-xorg-core', 'xserver_xorg_core'), ('libinput10', 'libinput10')):
-        have = pkg_version(pkg)
+        have = pkg_version(pkg, eff_root)
         if have != info.get(key):
             problems.append('%s is %s, the build was made for %s: rebuild (driver/build.sh --fetch)' % (pkg, have or 'not installed', info.get(key)))
         else:
             say('ok  %s %s = the version the build was made for' % (pkg, have))
-    if sha256(built) != info.get('built_sha256'):
-        problems.append('%s is not the file build.sh made (checksum differs from build-info.json)' % built)
-    if info.get('control_build_identical_to_ubuntu') is not True:
-        problems.append("the control build without the patch was not identical to Ubuntu's binary")
-    else:
-        say("ok  control build without the patch had Ubuntu's machine code")
-    # the stock file to compare with: the installed one, or the kept copy when ours is installed
-    ref = MOD
-    if not is_stock:
-        kept = st.get('stock_copy', '')
-        if is_ours and kept and os.path.exists(ROOT + kept) and sha256(ROOT + kept) == st.get('stock_sha256'):
-            ref = ROOT + kept
-        else:
-            problems.append('the installed driver file is neither the package\'s stock file nor our patched one: left alone')
-            return problems, what, info
     try:
-        a, b = facts(ref), facts(built)
+        built_sum = sha256(built_file)
+    except OSError as e:
+        return problems + ['cannot read %s: %s' % (built_file, e)], what, info
+    if built_sum != info.get('built_sha256'):
+        problems.append('%s is not the file build.sh made (checksum differs from build-info.json)' % built_file)
+    ctrl_ok = info.get('control_build_identical_to_ubuntu')
+    if (ctrl_ok is False) if packaged else (ctrl_ok is not True):
+        problems.append("the control build without the patch was not identical to Ubuntu's binary")
+    elif ctrl_ok is True:
+        say("ok  control build without the patch had Ubuntu's machine code")
+    try:
+        a, b = facts(ref), facts(built_file)
     except (ValueError, OSError, struct.error, IndexError, KeyError) as e:
         problems.append('cannot read the module: %s' % e)
         return problems, what, info
@@ -337,7 +365,7 @@ def verify(built, info_path, quiet=False):
     # "built for X server N": Ubuntu's file may come from an older server release with the same ABI.
     # Ours must name the stock file's release or the INSTALLED server's, never a newer one (the
     # server warns about modules made for a newer server).
-    core = pkg_version('xserver-xorg-core').split(':')[-1].split('-')[0].split('+')[0].split('.')
+    core = pkg_version('xserver-xorg-core', eff_root).split(':')[-1].split('-')[0].split('+')[0].split('.')
     try:
         running = 10000000 + int(core[0]) * 100000 + int(core[1]) * 1000 + int(core[2])
     except (ValueError, IndexError):
@@ -352,8 +380,9 @@ def verify(built, info_path, quiet=False):
     extra = sorted(set(b['imported']) - set(a['imported']))
     gone = sorted(set(a['imported']) - set(b['imported']))
     if extra:
+        libc_path = (eff_root + LIBC) if (eff_root and os.path.exists(eff_root + LIBC)) else LIBC
         try:
-            libc = set(s[0] for s in Elf(LIBC).dynsyms() if s[1])
+            libc = set(s[0] for s in Elf(libc_path).dynsyms() if s[1])
         except (OSError, ValueError):
             libc = set()
         bad = [s for s in extra if s not in libc]
@@ -363,7 +392,18 @@ def verify(built, info_path, quiet=False):
             say('ok  extra imports are all C library functions: %s' % ', '.join(extra))
     else:
         say('ok  imported symbols: the stock list (%d)%s' % (len(a['imported']), ', minus ' + ', '.join(gone) if gone else ''))
-    if b'libinput Scroll Wheel Factor\0' not in open(built, 'rb').read():
+    li_path = (eff_root + LIBINPUT) if eff_root else LIBINPUT
+    if os.path.isfile(li_path):
+        try:
+            li_syms = set(s[0] for s in Elf(li_path).dynsyms() if s[1])
+            missing_li = [s for s in b['imported'] if s.startswith('libinput_') and s not in li_syms]
+            if missing_li:
+                problems.append('installed libinput10 lacks required symbol(s): %s' % ', '.join(missing_li))
+            else:
+                say('ok  installed libinput10 exports all imported libinput_* symbols')
+        except (OSError, ValueError, struct.error, IndexError) as e:
+            problems.append('cannot read %s: %s' % (li_path, e))
+    if b'libinput Scroll Wheel Factor\0' not in open(built_file, 'rb').read():
         problems.append('the build does not contain the "libinput Scroll Wheel Factor" property')
     return problems, what, info
 
@@ -989,8 +1029,29 @@ def main(argv):
         if why:
             print('nfua-scroll-driver: ' + why, file=sys.stderr)
             return 3
-    if cmd == 'verify' and len(rest) == 2:
-        problems, what, _ = verify(rest[0], rest[1])
+    if cmd in ('verify', '--verify'):
+        root_dir, packaged, pos = '', False, []
+        i = 0
+        while i < len(rest):
+            if rest[i] == '--packaged':
+                packaged = True
+                i += 1
+            elif rest[i] == '--root' and i + 1 < len(rest):
+                root_dir = rest[i + 1]
+                i += 2
+            elif rest[i].startswith('--root='):
+                root_dir = rest[i].split('=', 1)[1]
+                i += 1
+            elif rest[i].startswith('-'):
+                print('usage: nfua-scroll-driver verify [--root DIR] [--packaged] BUILT.so BUILD-INFO.json')
+                return 2
+            else:
+                pos.append(rest[i])
+                i += 1
+        if len(pos) != 2:
+            print('usage: nfua-scroll-driver verify [--root DIR] [--packaged] BUILT.so BUILD-INFO.json')
+            return 2
+        problems, what, _ = verify(pos[0], pos[1], root_dir=root_dir, packaged=packaged)
         for p in problems:
             print('PROBLEM: ' + p)
         print('verify: %s' % ('FAILED' if problems else 'ok'))

@@ -1,18 +1,32 @@
 #include "history.h"
 #include "util.h"
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonParseError>
 #include <QSaveFile>
+#include <algorithm>
+#include <vector>
 
 QString AppHistory::file() const { return U::cfg().dataDir() + QStringLiteral("/apphistory.json"); }
 
 AppHistory::AppHistory()
 {
-    const QJsonObject root = QJsonDocument::fromJson(U::slurp(file(), 8 << 20)).object();
+    const QString path = file();
+    const QByteArray raw = U::slurp(path, 32 << 20);
+    QJsonParseError parseErr{};
+    QJsonDocument doc;
+    if (!raw.isEmpty()) {
+        doc = QJsonDocument::fromJson(raw, &parseErr);
+        if (parseErr.error != QJsonParseError::NoError || !doc.isObject())
+            loadFailed = true;
+    }
+    const QJsonObject root = doc.object();
     since = QDateTime::fromString(root.value("since").toString(), Qt::ISODate);
     if (!since.isValid())
         since = QDateTime::currentDateTime();
+    const qint64 nowSec = QDateTime::currentSecsSinceEpoch();
     for (const QJsonValue &v : root.value("apps").toArray()) {
         const QJsonObject o = v.toObject();
         HistEntry e;
@@ -22,6 +36,8 @@ AppHistory::AppHistory()
         e.gpuSec = o.value("gpu").toDouble();
         e.netBytes = o.value("net").toDouble();
         e.lastSeen = qint64(o.value("seen").toDouble());
+        if (e.lastSeen <= 0)
+            e.lastSeen = nowSec;
         QString key = o.value("key").toString();
         for (const QString &old : U::legacyNames(QStringLiteral("folder"), QStringLiteral("nfua-taskmgr"))) {
             if (key == QStringLiteral("app:") + old) {   // Task Manager's own row before the rename
@@ -42,6 +58,47 @@ AppHistory::AppHistory()
             it->lastSeen = qMax(it->lastSeen, e.lastSeen);
         }
     }
+    if (prune(nowSec))
+        dirty = true;
+    if (!loadFailed && !raw.isEmpty() && !dirty)
+        lastWritten = raw;
+    lastSave = nowSec;
+}
+
+bool AppHistory::prune(qint64 nowSec)
+{
+    bool removed = false;
+    for (auto it = map.begin(); it != map.end();) {
+        const HistEntry &e = it.value();
+        const bool tooSmall = e.cpuSec < 0.05 && e.netBytes < 1 && e.gpuSec < 0.05;
+        const bool tooOld = e.lastSeen > 0 && nowSec - e.lastSeen > kMaxAgeSec;
+        if (tooSmall || tooOld) {
+            it = map.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (map.size() > kMaxEntries) {
+        // Keep the highest-usage / most-recently-seen entries within kMaxEntries.
+        struct Ranked { QString key; double score; qint64 seen; };
+        std::vector<Ranked> ranked;
+        ranked.reserve(map.size());
+        for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
+            const double s = it->cpuSec + it->gpuSec + it->netBytes / (1024.0 * 1024.0);
+            ranked.push_back({it.key(), s, it->lastSeen});
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const Ranked &a, const Ranked &b) {
+            if (a.score != b.score)
+                return a.score > b.score;
+            return a.seen > b.seen;
+        });
+        for (size_t i = kMaxEntries; i < ranked.size(); ++i) {
+            map.remove(ranked[i].key);
+            removed = true;
+        }
+    }
+    return removed;
 }
 
 void AppHistory::account(const Snapshot &snap, const std::vector<Group> &groups)
@@ -70,63 +127,100 @@ void AppHistory::account(const Snapshot &snap, const std::vector<Group> &groups)
             gpu += p.gpu / 100.0 * snap.gpuDt;
             now.emplace(p.pid, cur);
         }
-        if (cpu <= 0 && net <= 0 && gpu <= 0 && !map.contains(g.key))
+        if (cpu <= 0 && net <= 0 && gpu <= 0)
             continue;
         HistEntry &e = map[g.key];
         if (e.name != g.name || e.icon != g.icon) {
             e.name = g.name;
             e.icon = g.icon;
         }
-        if (cpu > 0 || net > 0 || gpu > 0) {
-            e.cpuSec += cpu;
-            e.netBytes += net;
-            e.gpuSec += gpu;
-            dirty = true;
-            ++revision;
-        }
+        e.cpuSec += cpu;
+        e.netBytes += net;
+        e.gpuSec += gpu;
         e.lastSeen = nowSec;
+        dirty = true;
+        ++revision;
     }
     last.swap(now);
     first = false;
-    if (dirty && nowSec - lastSave > 120)
+    if (dirty && nowSec - lastSave >= kAutoSaveSec)
         save();
 }
 
-void AppHistory::save()
+QByteArray AppHistory::buildPayload() const
 {
-    if (!dirty && QFile::exists(file()))
-        return;
     QJsonArray arr;
-    for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
-        if (it->cpuSec < 0.05 && it->netBytes < 1 && it->gpuSec < 0.05)
+    QStringList keys = map.keys();
+    keys.sort();
+    for (const QString &k : keys) {
+        const HistEntry &e = map.value(k);
+        if (e.cpuSec < 0.05 && e.netBytes < 1 && e.gpuSec < 0.05)
             continue;
         QJsonObject o;
-        o["key"] = it.key();
-        o["name"] = it->name;
-        o["icon"] = it->icon;
-        o["cpu"] = it->cpuSec;
-        o["gpu"] = it->gpuSec;
-        o["net"] = it->netBytes;
-        o["seen"] = double(it->lastSeen);
+        o["key"] = k;
+        o["name"] = e.name;
+        o["icon"] = e.icon;
+        o["cpu"] = e.cpuSec;
+        o["gpu"] = e.gpuSec;
+        o["net"] = e.netBytes;
+        o["seen"] = double(e.lastSeen);
         arr.append(o);
     }
     QJsonObject root;
     root["since"] = since.toString(Qt::ISODate);
     root["apps"] = arr;
+    return QJsonDocument(root).toJson(QJsonDocument::Compact);
+}
+
+void AppHistory::save()
+{
+    const qint64 nowSec = QDateTime::currentSecsSinceEpoch();
+    if (prune(nowSec)) {
+        dirty = true;
+        ++revision;
+    }
+    const bool exists = QFile::exists(file());
+    if (!dirty && exists)
+        return;
+    if (loadFailed && map.isEmpty())
+        return;                                          // never clobber an unreadable file unless cleared
+    QByteArray payload = buildPayload();
+    while (payload.size() > kMaxFileBytes && !map.isEmpty()) {
+        // Trim the lowest-usage entry until within the file size budget.
+        auto victim = map.begin();
+        double minScore = victim->cpuSec + victim->gpuSec + victim->netBytes / (1024.0 * 1024.0);
+        for (auto it = std::next(map.begin()); it != map.end(); ++it) {
+            const double s = it->cpuSec + it->gpuSec + it->netBytes / (1024.0 * 1024.0);
+            if (s < minScore || (s == minScore && it->lastSeen < victim->lastSeen)) {
+                victim = it;
+                minScore = s;
+            }
+        }
+        map.erase(victim);
+        dirty = true;
+        ++revision;
+        payload = buildPayload();
+    }
+    if (exists && payload == lastWritten) {
+        dirty = false;
+        return;                                          // identical serialized contents: skip fsync/write
+    }
     QDir().mkpath(U::cfg().dataDir());
     QSaveFile f(file());
     if (f.open(QIODevice::WriteOnly)) {
-        f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
-        f.commit();
+        f.write(payload);
+        if (f.commit())
+            lastWritten = payload;
     }
     dirty = false;
-    lastSave = QDateTime::currentSecsSinceEpoch();
+    lastSave = nowSec;
 }
 
 void AppHistory::clear()
 {
     map.clear();
     since = QDateTime::currentDateTime();
+    loadFailed = false;
     dirty = true;
     ++revision;
     save();

@@ -996,6 +996,8 @@ class Actions:
     def label(self, group):
         codes = self.layout_codes
         code = codes[group] if 0 <= group < len(codes) else (codes[0] if codes else "us")
+        if hasattr(S, "layout_label"):
+            return S.layout_label(code)
         return S.LAYOUT_LABELS.get(code, code[:3].upper())
 
     def next_layout(self):

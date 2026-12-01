@@ -247,7 +247,7 @@ def tile_click(st, tid):
 tile_click(st, "settings")
 check(wait_for(lambda: "nfua-settings" in actions_log()[len(log0):], 2), "All settings → nfua-settings",
       actions_log()[len(log0):])
-check("xfce4-panel --plugin-event=genmon-25:refresh:bool:true" in actions_log(), "panel button refreshed on count changes")
+check(not any("xfce4-panel" in line for line in actions_log()), "panel button xfce4-panel spawn removed on count changes")
 
 # ---------------------------------------------------------------- load, leaks, signals
 def cpu_ticks(pid):

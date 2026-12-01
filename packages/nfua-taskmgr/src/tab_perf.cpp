@@ -451,6 +451,7 @@ public:
         if (qEnvironmentVariableIntValue("NFUA_TASKMGR_NO_SUDO"))
             return;
         auto *p = new QProcess(this);
+        Ctl::configureChild(*p);
         connect(p, &QProcess::finished, this, [this, p, cache](int code, QProcess::ExitStatus) {
             const QByteArray out = p->readAllStandardOutput();
             p->deleteLater();
@@ -461,6 +462,10 @@ public:
             if (f.open(QIODevice::WriteOnly))
                 f.write(out);
             applyDmi(out);
+        });
+        connect(p, &QProcess::errorOccurred, this, [p](QProcess::ProcessError e) {
+            if (e == QProcess::FailedToStart)
+                p->deleteLater();
         });
         p->start(QStringLiteral("sudo"), {QStringLiteral("-n"), QStringLiteral("dmidecode"), QStringLiteral("-t"), QStringLiteral("17")});
     }

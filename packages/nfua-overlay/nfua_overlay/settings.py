@@ -170,8 +170,27 @@ def set_mic_muted(muted, env=None):
         pass
 
 
-def defaults():
-    return {k: v.default for k, v in cli.settings_of(KEYS).items()}
+LOW_RAM_BYTES = 8 * 1024 * 1024 * 1024
+
+
+def is_low_ram(env=None, ram_bytes=None):
+    """True on machines with <= 8 GB total RAM (where Instant Replay defaults to OFF)."""
+    from . import plan
+    total = ram_bytes if ram_bytes is not None else plan.total_ram_bytes(env)
+    return bool(total is not None and total <= LOW_RAM_BYTES)
+
+
+def default_replay_at_signin(env=None, ram_bytes=None):
+    """Default for replay_at_signin: always False (and explicitly OFF on <= 8 GB RAM)."""
+    if is_low_ram(env, ram_bytes=ram_bytes):
+        return False
+    return bool(KEYS["replay_at_signin"].default)
+
+
+def defaults(env=None, ram_bytes=None):
+    d = {k: v.default for k, v in cli.settings_of(KEYS).items()}
+    d["replay_at_signin"] = default_replay_at_signin(env, ram_bytes=ram_bytes)
+    return d
 
 
 def store():

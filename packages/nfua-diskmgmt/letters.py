@@ -17,6 +17,7 @@ import shlex
 import subprocess
 
 import udisks
+from nfua_common import paths
 
 DRIVE_KEYS = ("letter", "key", "label", "mount", "dev", "network", "mounted", "kind", "configured")
 UNAVAILABLE = ("The Explorer does not answer for drive letters yet (explorer --letters): "
@@ -24,7 +25,7 @@ UNAVAILABLE = ("The Explorer does not answer for drive letters yet (explorer --l
 
 
 def command():
-    c = os.environ.get("NFUA_DISKMGMT_EXPLORER")
+    c = paths.test_env("NFUA_DISKMGMT_EXPLORER", "")
     if c:
         return shlex.split(c), True
     from nfua_common import apps
@@ -64,7 +65,7 @@ def read():
 
 def gate():
     """Letters follow udisks' gate, but the stand-in here is the Explorer command."""
-    if os.environ.get("NFUA_DISKMGMT_EXPLORER") and udisks.in_harness():
+    if paths.test_env("NFUA_DISKMGMT_EXPLORER", "") and udisks.in_harness():
         return None
     if os.environ.get("NFUA_DISKMGMT_READONLY"):
         return "Read-only mode ($NFUA_DISKMGMT_READONLY): nothing is changed."

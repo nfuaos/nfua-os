@@ -8,6 +8,8 @@ behind (`expect`: e.g. fonts the package downloads while it is set up; missing =
 import json
 import os
 
+from nfua_common import paths
+
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 FILE = os.path.join(REPO, "catalog", "featured.json")
 PROG_PREFIX = "program:"
@@ -15,7 +17,7 @@ _SRC_BADGE = {"archive": "Archive", "flathub": "Flathub", "deb": "Official"}
 
 
 def raw(path=None):
-    with open(path or os.environ.get("NFUA_INSTALL_FEATURED") or FILE, encoding="utf-8") as f:
+    with open(path or paths.test_env("NFUA_INSTALL_FEATURED") or FILE, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -69,6 +71,8 @@ def load(with_details=True, path=None):
                     prog_pkgs.add(r["package"])
             elif pr["id"] in prog_ids and r.get("via") == "flathub":
                 need_fp = True
+                if r.get("package"):
+                    prog_pkgs.add(r["package"])
     except Exception:
         pass
     info = aptread.show(sorted(set(pkg_names) | prog_pkgs)) if with_details else {}
@@ -138,7 +142,7 @@ def expect_ok(e, root_=None):
     ex = e.get("expect")
     if not ex:
         return True, None
-    r = os.environ.get("NFUA_INSTALL_ROOT", "") if root_ is None else root_
+    r = paths.test_env("NFUA_INSTALL_ROOT") if root_ is None else root_
     try:
         found = [n for n in os.listdir(r + ex["folder"]) if fnmatch.fnmatch(n, ex.get("glob", "*"))]
     except OSError:

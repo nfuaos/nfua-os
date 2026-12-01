@@ -1,8 +1,10 @@
 #include "theme.h"
 #include "util.h"
 #include "apps.h"
+#include "procctl.h"
 #include <QApplication>
 #include <QFontDatabase>
+#include <QPointer>
 #include <QProcess>
 #include <QDir>
 #include <QSaveFile>
@@ -152,11 +154,13 @@ QString shellUiFamily()
 void askShellUiFamily(QObject *ctx, const std::function<void()> &changed)
 {
     auto *p = new QProcess(ctx);
+    Ctl::configureChild(*p);
     p->setProcessChannelMode(QProcess::SeparateChannels);
     p->setStandardInputFile(QProcess::nullDevice());
-    QTimer::singleShot(5000, p, [p] {                  // a library that hangs: give up, keep what we have
-        if (p->state() != QProcess::NotRunning)
-            p->kill();
+    QPointer<QProcess> guard(p);
+    QTimer::singleShot(5000, p, [guard] {                  // a library that hangs: give up, keep what we have
+        if (guard && guard->state() != QProcess::NotRunning)
+            guard->kill();
     });
     QObject::connect(p, &QProcess::finished, ctx, [p, changed](int code, QProcess::ExitStatus st) {
         const QString f = clean(QString::fromUtf8(p->readAllStandardOutput()));
@@ -177,6 +181,10 @@ void askShellUiFamily(QObject *ctx, const std::function<void()> &changed)
         if (g_choice.isEmpty())
             g_family = f;
         changed();
+    });
+    QObject::connect(p, &QProcess::errorOccurred, ctx, [p](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart)
+            p->deleteLater();
     });
     p->start(QStringLiteral("python3"), {Apps::bridgePath(), QStringLiteral("font"), QStringLiteral("ui")});
 }

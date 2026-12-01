@@ -228,7 +228,8 @@ def autologin(state, user, on):
     if on:
         return Verdict(target=target_of(user), level="red", warning=(
             "Sign in automatically as %s?\n\nAnyone who turns on this PC gets %s's desktop without a password. "
-            "The lock screen still protects it after Win+L. Takes effect the next time the PC starts."
+            "The lock screen still protects it after Win+L. The local app keyring also stays unlocked so "
+            "browsers and apps don't prompt on every launch. Takes effect the next time the PC starts."
             % (user.display, user.display)))
     return Verdict(target=target_of(user), level="confirm", warning=(
         "Ask for a user name and password when this PC starts? Takes effect the next time the PC starts."))

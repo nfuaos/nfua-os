@@ -109,8 +109,18 @@ _TIPS = {
     "memory": "Verify dual-channel RAM population and XMP/EXPO profile in firmware for higher bandwidth and lower latency.",
     "graphics_3d": "Hardware OpenGL is active; check GPU power profile, thermal headroom, or driver settings for higher GPU throughput.",
     "storage": "Use a low-latency NVMe SSD on PCIe Gen4/Gen5 with TRIM enabled and >=15% free space for top 4K IOPS.",
-    "desktop_media": "Verify display compositor settings and hardware acceleration for smoother 1080p UI pacing.",
+    "desktop_media": "Desktop & Media measures 1080p CPU 2D raster pacing and hardware video decode availability.",
 }
+
+
+def channel_elo_per_doubling(channel):
+    """Return exact Elo points per 2x raw metric doubling for CHANNEL."""
+    med, flag = _CHANNEL_PARAMS[channel]
+    sigma = max(0.05, (math.log(flag) - math.log(med)) / ELO_SIGMA_Z)
+    return ELO_SCALE * math.log(2.0) / sigma
+
+
+CHANNEL_ELO_DOUBLING = {k: round(channel_elo_per_doubling(k), 2) for k in CATEGORY_ORDER}
 
 
 def log_bell_elo(raw_val, channel):
@@ -123,15 +133,16 @@ def log_bell_elo(raw_val, channel):
     return max(ELO_MIN, min(ELO_MAX, round(ELO_MID + ELO_SCALE * z)))
 
 
-def elo_delta_pct(delta_elo):
-    """Convert an Elo difference into linear hardware speed % delta (+400 ELO = +100% / 2x)."""
-    return (math.pow(2.0, float(delta_elo) / ELO_K) - 1.0) * 100.0
+def elo_delta_pct(delta_elo, channel=None):
+    """Convert an Elo difference into linear % speed delta using per-channel slope when given."""
+    k_double = channel_elo_per_doubling(channel) if channel in _CHANNEL_PARAMS else ELO_K
+    return (math.pow(2.0, float(delta_elo) / k_double) - 1.0) * 100.0
 
 
-def format_elo_delta(delta_elo):
+def format_elo_delta(delta_elo, channel=None, pct_override=None):
     """Format Elo delta + linear % delta, e.g. '+65 ELO (+11.9%)'."""
     d = int(round(delta_elo))
-    pct = elo_delta_pct(d)
+    pct = elo_delta_pct(d, channel=channel) if pct_override is None else float(pct_override)
     sign = "+" if d > 0 else ""
     psign = "+" if pct > 0 else ""
     return "%s%d ELO (%s%.1f%%)" % (sign, d, psign, pct)
@@ -247,16 +258,23 @@ def _resolve_ram_gb(raw, ram_gb=None):
     return 32.0
 
 
-def score_memory(raw, ram_gb=None):
+def memory_composite(raw, ram_gb=None):
+    """Return composite linear memory metric or 0.0 when missing."""
     raw = raw or {}
     bw = float(raw.get("bandwidth_gb_s") or 0.0)
     lat = float(raw.get("latency_ns") or 0.0)
     if bw > 0 and lat > 0:
         ram_cap = max(4.0, min(128.0, _resolve_ram_gb(raw, ram_gb=ram_gb)))
-        composite = bw * ((70.0 / max(30.0, lat)) ** 0.4) * ((ram_cap / 32.0) ** 0.14)
-        elo = log_bell_elo(composite, "memory")
-    else:
-        elo = 0
+        return bw * ((70.0 / max(30.0, lat)) ** 0.4) * ((ram_cap / 32.0) ** 0.14)
+    return 0.0
+
+
+def score_memory(raw, ram_gb=None):
+    raw = raw or {}
+    bw = float(raw.get("bandwidth_gb_s") or 0.0)
+    lat = float(raw.get("latency_ns") or 0.0)
+    composite = memory_composite(raw, ram_gb=ram_gb)
+    elo = log_bell_elo(composite, "memory") if composite > 0 else 0
     return _with_elo_fields({
         "elo": elo,
         "summary": "%.1f GB/s · %.1f ns latency" % (bw, lat),
@@ -288,7 +306,9 @@ def score_graphics_3d(raw):
     })
 
 
-def score_storage(raw):
+def storage_composite(raw):
+    """Return (composite, direct, has_qd32, seq_r, seq_w, qd1_r, qd32_r) for storage."""
+    raw = raw or {}
     seq_r = float(raw.get("seq_read_mb_s") or 0.0)
     seq_w = float(raw.get("seq_write_mb_s") or 0.0)
     qd1_r = float(raw.get("qd1_rand_read_iops") if raw.get("qd1_rand_read_iops") is not None else (raw.get("rand_read_iops") or 0.0))
@@ -308,7 +328,12 @@ def score_storage(raw):
         composite = eff_qd1 * 0.65 + eff_seq * 8.0 * 0.35
 
     has_io = (seq_r > 0 or seq_w > 0 or qd1_r > 0 or qd32_r > 0)
-    elo = log_bell_elo(composite, "storage") if (has_io and composite > 0) else 0
+    return (composite if has_io else 0.0), direct, has_qd32, seq_r, seq_w, qd1_r, qd32_r
+
+
+def score_storage(raw):
+    composite, direct, has_qd32, seq_r, seq_w, qd1_r, qd32_r = storage_composite(raw)
+    elo = log_bell_elo(composite, "storage") if composite > 0 else 0
     mode_tag = "O_DIRECT" if direct else "Buffered"
     if has_qd32:
         summary = "%.0f / %.0f MB/s R/W · %s QD1 / %s QD32 4K IOPS (%s)" % (
@@ -323,6 +348,31 @@ def score_storage(raw):
         "direct_io": direct,
         "raw": raw,
     })
+
+
+def channel_raw_metric(channel, row, specs=None):
+    """Extract the linear measured metric used to score CHANNEL from a category ROW."""
+    if not isinstance(row, dict):
+        return None
+    raw = row.get("raw")
+    if not isinstance(raw, dict):
+        return None
+    if channel in ("cpu_single", "cpu_multi"):
+        return _parse_positive_float(raw.get("mops"))
+    if channel == "memory":
+        ram_gb = _extract_ram_gb(specs)
+        comp = memory_composite(raw, ram_gb=ram_gb if ram_gb > 0 else None)
+        return comp if comp > 0.0 and math.isfinite(comp) else None
+    if channel == "graphics_3d":
+        if not row.get("gl_available", raw.get("gl_available")):
+            return None
+        return _parse_positive_float(raw.get("mpix_s"))
+    if channel == "storage":
+        comp = storage_composite(raw)[0]
+        return comp if comp > 0.0 and math.isfinite(comp) else None
+    if channel == "desktop_media":
+        return _parse_positive_float(raw.get("fps_1080p_eq"))
+    return None
 
 
 def score_desktop_media(raw):
@@ -487,6 +537,7 @@ def evaluate(raw_metrics, specs=None, ram_gb=None):
         "flex_tags": compute_flex_tags(cats, specs=specs),
         "categories": cats,
         "weakest": _limiting_factor(cats),
+        "channel_elo_slopes": dict(CHANNEL_ELO_DOUBLING),
         "reference_comparison": reference_comparison(total_elo),
         "references": [{"name": n, "elo": e, "points": e} for n, e in REFERENCE_RIGS],
     }

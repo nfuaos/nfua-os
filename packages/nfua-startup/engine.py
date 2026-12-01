@@ -378,20 +378,54 @@ def processes():
     return out
 
 
-def proc_info(pid):
-    info = {"pid": pid}
+def _read_mem_kb(path, prefixes):
+    """Return {prefix: int_kb} for matching lines in a /proc/<pid>/* file."""
+    out = {}
     try:
-        with open(f"/proc/{pid}/status") as f:
+        with open(path, errors="replace") as f:
             for line in f:
-                if line.startswith("VmRSS:"):
-                    info["rss"] = int(line.split()[1]) * 1024
-                    break
-        with open(f"/proc/{pid}/stat") as f:
+                for p in prefixes:
+                    if line.startswith(p):
+                        try:
+                            out[p] = int(line.split()[1])
+                        except (IndexError, ValueError):
+                            pass
+                        break
+    except OSError:
+        pass
+    return out
+
+
+def proc_info(pid, proc_root="/proc"):
+    """Read per-process PSS (from /proc/<pid>/smaps_rollup Pss:), RSS fallback, CPU time, and uptime."""
+    info = {"pid": pid}
+    base = os.path.join(proc_root, str(pid))
+    rollup = _read_mem_kb(os.path.join(base, "smaps_rollup"), ("Pss:", "Rss:"))
+    status_mem = _read_mem_kb(os.path.join(base, "status"), ("VmRSS:",))
+    rss_kb = status_mem.get("VmRSS:", rollup.get("Rss:"))
+    if rss_kb is None:
+        try:
+            with open(os.path.join(base, "statm"), errors="replace") as f:
+                parts = f.read().split()
+            if len(parts) >= 2:
+                rss_kb = (int(parts[1]) * os.sysconf("SC_PAGESIZE")) // 1024
+        except (OSError, ValueError):
+            pass
+    if rss_kb is not None:
+        info["rss"] = rss_kb * 1024
+    if "Pss:" in rollup:
+        info["pss"] = rollup["Pss:"] * 1024
+        info["mem_source"] = "PSS"
+    elif rss_kb is not None:
+        info["pss"] = rss_kb * 1024
+        info["mem_source"] = "RSS"
+    try:
+        with open(os.path.join(base, "stat"), errors="replace") as f:
             fields = f.read().rsplit(")", 1)[1].split()
         tck = os.sysconf("SC_CLK_TCK")
         info["cpu"] = (int(fields[11]) + int(fields[12])) / tck
         start = int(fields[19]) / tck
-        with open("/proc/uptime") as f:
+        with open(os.path.join(proc_root, "uptime"), errors="replace") as f:
             info["age"] = float(f.read().split()[0]) - start
     except (OSError, ValueError, IndexError):
         pass
@@ -472,17 +506,18 @@ class Engine:
     def __init__(self, env=None, readonly=False):
         """readonly=True (run.py --status): never writes, renames or deletes any file."""
         self.p = Paths(env)
-        if not readonly:
-            self.p.settle(migrate=True)
         self.run = Runner(self.p, readonly=readonly)
         self._stamp = None
         self._units = {}
         self.readonly = readonly
+        self._init_ro = bool(readonly or self._agent_readonly_guard())
+        if not self._init_ro:
+            self.p.settle(migrate=True)
         # system units go through systemd's D-Bus interface + polkit (sysunits.py); True = the
         # administrator password may be asked (the window, run.py --set / --profile), False = never a
         # prompt (the login check at sign-in reports instead)
         self.interactive = False
-        if not readonly:
+        if not self._init_ro:
             self._clean_stale_temps()
         self.items = self._build_items()
         self.cfg = self._load_config()
@@ -597,11 +632,14 @@ class Engine:
             text = read(path) or ""
             sys_file = self.p.system_autostart([n])
             g = inifile.groups(text).get(DE, {})
-            has_exec = bool(g.get("Exec")) or sys_file is not None
+            is_bare_kept_off = (not g.get("Exec") and is_hidden(text) and
+                                (not sys_file or not sys_file.startswith(self.p.sys(SESSION_CONFIG_DIR) + os.sep)))
+            has_exec = bool(g.get("Exec")) or (sys_file is not None and not is_bare_kept_off)
             items.append(dict(id="other:" + n[:-8], group="Other", kind="xdg" if has_exec else "kept-off",
                               file=path, name=g.get("Name", n[:-8]).replace(" (disabled)", ""),
                               owner="not in the catalog", desc=g.get("Comment", "") or (g.get("Exec") or n),
-                              off_means="This entry is not started at login.", sys_file=sys_file))
+                              off_means="This entry is not started at login.",
+                              sys_file=None if is_bare_kept_off else sys_file))
             known.add(n)
         # the NFUA session's packaged entries no catalog item names (M3: a newer package's helper):
         # listed like the user's own unknown files; off = a Hidden=true copy in the user's folder
@@ -741,6 +779,9 @@ class Engine:
                 user.append(it["unit_auto"])
             if it.get("proof_unit"):
                 user.append(it["proof_unit"])
+            for u in it.get("stop_units") or ():
+                if u not in user:
+                    user.append(u)
         self._units = {}
         jobs = [(scope, units) for scope, units in (("--user", user), ("--system", system)) if units]
         res = {}
@@ -818,6 +859,18 @@ class Engine:
                 pass
             if unit.get("MainPID") not in (None, "", "0") and not st["pids"] and it["kind"] in ("user-unit",):
                 st["pids"] = [proc_info(int(unit["MainPID"]))]
+            if not st["pids"] and it.get("stop_units"):
+                for su in it["stop_units"]:
+                    su_props = self._units.get(("--user", su), {})
+                    mpid = su_props.get("MainPID")
+                    if su_props.get("ActiveState") == "active" and mpid not in (None, "", "0"):
+                        st["pids"] = [proc_info(int(mpid))]
+                        if not st.get("unit_loaded"):
+                            st["unit"] = su_props.get("Id") or su
+                            st["unit_loaded"] = su_props.get("LoadState") not in (None, "", "not-found")
+                            st["active"] = su_props.get("ActiveState")
+                            st["sub"] = su_props.get("SubState")
+                        break
             c = costs.get("items", {}).get(it["id"])
             if c:
                 st["cost"] = c
@@ -842,6 +895,11 @@ class Engine:
         # old and new names (rename waves): a process started before a rename still counts
         ex = norm_argv(ex) if ex else ex
         exs = [[v] + list(ex[1:]) for v in self.p.argv0_variants(ex[0])] if ex else []
+        for alt in it.get("match_alt") or ():
+            alt_n = norm_argv(alt)
+            if alt_n:
+                for v in self.p.argv0_variants(alt_n[0]):
+                    exs.append([v] + list(alt_n[1:]))
         scripts = self.p.argv0_variants(it["script"]) if it.get("script") else []
         pids = []
         for pid, argv in procs:
@@ -863,7 +921,7 @@ class Engine:
         except (OSError, ValueError):
             cfg = {}
             bad = os.path.exists(self.p.config_file)
-            if bad and not self.readonly:      # keep a damaged file for inspection, start fresh
+            if bad and not self._init_ro:      # keep a damaged file for inspection, start fresh
                 try:
                     os.replace(self.p.config_file, self.p.config_file + f".damaged-{now_stamp()}")
                 except OSError:
@@ -887,11 +945,14 @@ class Engine:
                 cfg["defaults"][it["id"]] = self.enabled_on_disk(it)
                 changed = True
         self.cfg = cfg
-        if changed and not self.readonly:
+        if changed and not self._init_ro:
             self.save_config()
         return cfg
 
     def save_config(self):
+        why = self._agent_readonly_guard()
+        if why:
+            raise RuntimeError(why)
         if self.readonly:
             raise RuntimeError("read-only engine")
         os.makedirs(self.p.app_config, exist_ok=True)
@@ -950,6 +1011,11 @@ class Engine:
 
     def set_disk(self, it, on):
         """Make the login-time state of ``it`` match ``on``.  Returns True when something changed."""
+        why = self._agent_readonly_guard()
+        if why:
+            raise RuntimeError(why)
+        if self.readonly:
+            raise RuntimeError("read-only engine")
         if self.enabled_on_disk(it) == on:
             return False
         k = it["kind"]
@@ -1017,6 +1083,22 @@ class Engine:
         return True
 
     # ----------------------------------------------------------------------- live start / stop
+    def _in_test_sandbox(self):
+        return bool(
+            self.p.fake_bin
+            and os.environ.get("NFUA_STARTUP_SANDBOX")
+            and libpaths.allow_test_switches()
+        )
+
+    def _agent_readonly_guard(self):
+        """Refuse disk/unit/process mutations from an agent session outside an explicit test sandbox."""
+        if self._in_test_sandbox():
+            return None
+        import sysunits
+        if sysunits.agent_in_tree():
+            return f"refused: read-only in an {automation.label()} (use a test sandbox)"
+        return None
+
     def wait_gone(self, pids, timeout):
         end = time.monotonic() + timeout
         left = list(pids)
@@ -1026,13 +1108,25 @@ class Engine:
                 time.sleep(0.05)
         return left
 
-    def stop_now(self, it):
+    def stop_now(self, it, standalone=False):
         """Stop the running copy: project quit command → autostart unit → exact argv match."""
+        why = self._agent_readonly_guard()
+        if why:
+            return why
         k = it["kind"]
         if k == "user-unit":
             self.run.run(["systemctl", "--user", "stop", it["unit"]])
+            self._units = {}
             return "stopped"
         if it.get("scheduled"):
+            if standalone and k == "system-unit":
+                import sysunits
+                try:
+                    sysunits.stop(it["unit"], interactive=self.interactive)
+                except Exception as e:       # noqa: BLE001
+                    return f"could not stop: {e}"
+                self._units = {}
+                return "timer stopped"
             return "timer stopped"          # set_disk already ran disable --now
         if k in ("system-unit", "kept-off") or it.get("oneshot"):
             return "takes effect at next login"
@@ -1064,9 +1158,13 @@ class Engine:
         return "stopped"
 
     def start_now(self, it):
+        why = self._agent_readonly_guard()
+        if why:
+            return why
         k = it["kind"]
         if k == "user-unit":
             self.run.run(["systemctl", "--user", "start", it["unit"]])
+            self._units = {}
             return "started"
         if k == "system-unit":
             import sysunits
@@ -1074,6 +1172,7 @@ class Engine:
                 sysunits.start(it["unit"], interactive=self.interactive)
             except Exception as e:       # noqa: BLE001 - the switch itself is done; say why it did not start
                 return f"could not start: {e}"
+            self._units = {}
             return "started"
         if k in ("kept-off", "dropin"):
             return "takes effect at next login"
@@ -1095,6 +1194,17 @@ class Engine:
         rc, _ = self.run.run(cmd + ["--"] + argv)
         self._units = {}
         return "started" if rc == 0 else "could not start"
+
+    def restart_now(self, it):
+        """Stop and re-start an item live."""
+        why = self._agent_readonly_guard()
+        if why:
+            return why
+        s1 = self.stop_now(it, standalone=True)
+        if s1.startswith(("could not", "refused", "takes effect")):
+            return s1
+        s2 = self.start_now(it)
+        return "restarted" if s2 == "started" else f"{s1}; {s2}"
 
     # ----------------------------------------------------------------------- apply
     @contextlib.contextmanager
@@ -1124,12 +1234,20 @@ class Engine:
             return None
 
     def apply(self, changes, live=False):
+        why = self._agent_readonly_guard()
+        if why:
+            return [(iid, f"failed: {why}") for iid in changes]
         with self.locked():
             return self._apply(changes, live)
 
     def _apply(self, changes, live=False):
         """changes = {id: bool}.  Writes the login-time state, saves the choices, and with
         live=True also stops/starts now.  Returns a list of (id, message) lines."""
+        why = self._agent_readonly_guard()
+        if why:
+            return [(iid, f"failed: {why}") for iid in changes]
+        if self.readonly:
+            raise RuntimeError("read-only engine")
         report = []
         self._stamp = None
         order = list(changes)
@@ -1165,10 +1283,18 @@ class Engine:
         return ch
 
     def restore_defaults(self, live=False):
+        why = self._agent_readonly_guard()
+        if why:
+            return [("restore_defaults", f"failed: {why}")]
         with self.locked():
             return self._restore_defaults(live)
 
     def _restore_defaults(self, live=False):
+        why = self._agent_readonly_guard()
+        if why:
+            return [("restore_defaults", f"failed: {why}")]
+        if self.readonly:
+            raise RuntimeError("read-only engine")
         rep = self._apply(self.restore_defaults_changes(), live=live)
         # defaults again: the projects' own installs decide from now on
         self.cfg["choices"] = {}
@@ -1179,6 +1305,9 @@ class Engine:
     # ----------------------------------------------------------------------- login check
     def check(self, live=True):
         """Run at login: saved choices win over a project that reinstalled its autostart file."""
+        why = self._agent_readonly_guard()
+        if why:
+            return []
         with self.locked():
             return self._check(live)
 
@@ -1229,6 +1358,8 @@ class Engine:
     def snapshot_costs(self):
         """CPU and memory each autostarted item used since login (taken ~30 s after login, so
         it is mostly start-up work)."""
+        if self._agent_readonly_guard() or self.readonly:
+            return {}
         self.refresh_units()
         items = {}
         for it in self.items:

@@ -196,9 +196,9 @@ DEFAULTS = {
     "tasks": {
         # launcher ids; one that is not installed is kept in the list and simply not shown.
         # A "pinned" list in config.json replaces this one: add to it with `nfua-taskbar --pin NAME`.
-        # A fresh account: File Explorer, App Installer (nfua-install), Settings; no browser (a fresh
-        # NFUA OS account has none until it installs one). This PC's config.json has its own list.
-        "pinned": ["nfua-explorer", "nfua-install", "nfua-settings"],
+        # A fresh account: File Explorer, Firefox, App Installer (nfua-install), Settings; an
+        # uninstalled launcher is hidden cleanly. This PC's config.json has its own list.
+        "pinned": ["nfua-explorer", "firefox", "nfua-install", "nfua-settings"],
         "button_width": "auto",        # classic pitch, 1.225 x height (49 at 40), less the gap
         "gap": 2,                      # between buttons (4 screen px)
         "icon_size": "auto",           # 60 % of the height (24 at 40)
@@ -356,15 +356,15 @@ DEFAULTS = {
         "seconds": False,              # show seconds (a tick every second only while on)
         "command": "",                 # run this on click instead of opening the calendar
     },
-    "solarclock": {                    # sky picture + time to the next sunrise / sunset (solar.py)
+    "solarclock": {                    # compact solar arc + time to the next sunrise / sunset (solar.py)
         "lat": None,                   # your place (degrees); None = worked out from the time zone
         "lon": None,                   # (solar.location(): the zone's own city, /usr/share/zoneinfo)
         "refresh": 60,                 # seconds: the longest wait (never below 60); it wakes when the countdown changes
-        "sky_width": 61,
-        "sky_height": 32,
-        "pad_left": 2,
-        "gap": 6,
-        "pad_right": 4,
+        "sky_width": 21,
+        "sky_height": 16,
+        "pad_left": 6,
+        "gap": 5,
+        "pad_right": 8,
     },
     "actioncenter": {
         "icon_size": 17,               # the bubble's ink 32 screen px
@@ -456,8 +456,8 @@ SIZES = {"small": {"height": 30, "icon": 16}, "normal": {"height": 40, "icon": 2
 # size small / large: the parts that do not follow the height by themselves. The notification
 # area and the system icons keep the small-icon size at every bar size (only the app buttons grow),
 # so they are not here.
-SMALL = {"clock": {"date": ""}, "solarclock": {"sky_width": 46, "sky_height": 24}}
-LARGE = {"solarclock": {"sky_width": 80, "sky_height": 42}}
+SMALL = {"clock": {"date": ""}, "solarclock": {"sky_width": 19, "sky_height": 14}}
+LARGE = {"solarclock": {"sky_width": 21, "sky_height": 16}}
 
 
 # The modern look (internally "w11"), normal size: a 48 px bar, 44 px app tiles with 24 px icons

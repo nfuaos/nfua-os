@@ -165,7 +165,8 @@ class Netplwiz(QDialog):
         if self.box_pending is None:
             self.must.setChecked(not auto)
         gate = self.ctrl.gate()
-        self.box_note.setText(("Signs in automatically as %s. Changes take effect the next time the PC starts."
+        self.box_note.setText(("Signs in automatically as %s. The local app keyring stays unlocked so browsers "
+                               "and apps don't prompt on every launch. Changes take effect the next time the PC starts."
                                % auto) if auto else "")
         self.box_note.setVisible(bool(auto))
         self.must.setEnabled(gate is None)

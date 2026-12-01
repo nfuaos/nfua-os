@@ -29,16 +29,99 @@ X_SOCKETS = "/tmp/.X11-unix"
 UDEV = "/run/udev"
 SOUND = os.path.join("pulse", "native")
 ARRAY = "NFUA_SB"
+INSTALLER_ARCHIVE_EXTS = (".bin", ".cab", ".pak", ".msi")
 
 
 def bwrap():
     return shutil.which("bwrap")
 
 
+def _home_dir(environ=None):
+    env = os.environ if environ is None else environ
+    return os.path.realpath(env.get("HOME") or os.path.expanduser("~"))
+
+
+def _under_any(path, roots):
+    rp = os.path.realpath(path)
+    return any(rp == r or (rp + os.sep).startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+
+def _shared_dirs(env, home):
+    from . import detect
+    dirs = {
+        "/",
+        "/tmp",
+        "/var/tmp",
+        "/run",
+        "/run/media",
+        home,
+        os.path.realpath(os.path.join(home, "Downloads")),
+        os.path.realpath(detect._user_dir("XDG_DOWNLOAD_DIR", "Downloads", env)),
+        os.path.realpath(detect._user_dir("XDG_DESKTOP_DIR", "Desktop", env)),
+        os.path.realpath(detect._user_dir("XDG_DOCUMENTS_DIR", "Documents", env)),
+    }
+    user = os.path.basename(home)
+    if user:
+        dirs.add(os.path.realpath(os.path.join("/run/media", user)))
+    return dirs
+
+
+def installer_binds(installer_path, writable=(), visible_paths=(), environ=None):
+    """Read-only (src, dest) pairs needed for an installer file to be readable inside the sandbox.
+
+    If the installer sits in its own folder (e.g. ~/Downloads/Game/setup.exe or /run/media/...),
+    bind that folder read-only. If it sits directly inside a shared folder ($HOME, ~/Downloads,
+    ~/Desktop, /tmp, ...), bind only the installer file and sibling archive files (.bin/.cab/.pak/.msi)
+    so unrelated files in $HOME or ~/Downloads remain hidden."""
+    if not installer_path:
+        return []
+    env = os.environ if environ is None else environ
+    abs_p = os.path.abspath(installer_path)
+    real_p = os.path.realpath(installer_path)
+    if not os.path.exists(real_p):
+        return []
+    home = _home_dir(env)
+    roots = [os.path.realpath(w) for w in writable] + [os.path.realpath(v) for v in visible_paths]
+    parent = os.path.dirname(real_p) if os.path.isfile(real_p) else real_p
+    binds = []
+
+    def add(src, dst):
+        if not _under_any(dst, roots) and (src, dst) not in binds:
+            binds.append((src, dst))
+
+    if parent not in _shared_dirs(env, home):
+        add(parent, parent)
+        if abs_p != real_p and os.path.isfile(real_p):
+            add(real_p, abs_p)
+        return binds
+
+    if os.path.isfile(real_p):
+        add(real_p, real_p)
+        if abs_p != real_p:
+            add(real_p, abs_p)
+    try:
+        entries = sorted(os.scandir(parent), key=lambda e: e.name)
+    except OSError:
+        entries = []
+    for ent in entries:
+        if not ent.name.lower().endswith(INSTALLER_ARCHIVE_EXTS):
+            continue
+        try:
+            if not ent.is_file(follow_symlinks=True):
+                continue
+        except OSError:
+            continue
+        src = os.path.realpath(ent.path)
+        add(src, ent.path)
+        if src != ent.path:
+            add(src, src)
+    return binds
+
+
 def visible(tool_path=None, steam_root=None, environ=None):
     """Folders of the home folder shown read only inside the sandbox (those that exist now)."""
     env = os.environ if environ is None else environ
-    home = os.path.expanduser("~")
+    home = _home_dir(env)
     cands = [tool_path, steam_root,
              os.path.join(env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "MangoHud"),
              os.path.join(home, ".local", "share", "fonts")]
@@ -51,19 +134,22 @@ def visible(tool_path=None, steam_root=None, environ=None):
     return out
 
 
-def base(writable, network=False, tool_path=None, steam_root=None, environ=None):
+def base(writable, network=False, tool_path=None, steam_root=None, environ=None, installer_path=None):
     """The bwrap words that do not depend on the sign-in (no trailing "--"), or None without bwrap."""
     bw = bwrap()
     if not bw:
         return None
-    home = os.path.realpath(os.path.expanduser("~"))
+    home = _home_dir(environ)
     a = [bw, "--ro-bind", "/", "/", "--dev", "/dev"]
     for d in DEVICES:
         a += ["--dev-bind-try", d, d]
     a += ["--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--ro-bind-try", UDEV, UDEV,
           "--tmpfs", home, "--ro-bind-try", X_SOCKETS, X_SOCKETS]
-    for p in visible(tool_path, steam_root, environ):
+    vis = visible(tool_path, steam_root, environ)
+    for p in vis:
         a += ["--ro-bind", p, p]
+    for src, dst in installer_binds(installer_path, writable, vis, environ):
+        a += ["--ro-bind", src, dst]
     for w in writable:
         r = os.path.realpath(w)
         a += ["--bind", r, r]
@@ -103,12 +189,20 @@ def session(network=False, environ=None):
     return w
 
 
-def argv(writable, network=False, tool_path=None, steam_root=None, environ=None):
+def argv(writable, network=False, tool_path=None, steam_root=None, environ=None, installer_path=None):
     """The bwrap words that go in front of a command, or None when bwrap is not installed."""
-    a = base(writable, network, tool_path, steam_root, environ)
+    a = base(writable, network, tool_path, steam_root, environ, installer_path=installer_path)
     if a is None:
         return None
     return a + session(network, environ) + ["--"]
+
+
+def wrap(cmd, writable, network=False, tool_path=None, steam_root=None, environ=None, installer_path=None):
+    """Prepend the bwrap sandbox arguments to CMD, or None when bwrap is not installed."""
+    a = argv(writable, network, tool_path, steam_root, environ, installer_path=installer_path)
+    if a is None:
+        return None
+    return a + list(cmd)
 
 
 def shell_lines(network=False):

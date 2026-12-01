@@ -111,13 +111,14 @@ def random_password(n=12):
 BANDS = (("", "Any available"), ("bg", "2.4 GHz"), ("a", "5 GHz"))
 
 
-def check_hotspot(name, password, band):
+def check_hotspot(name, password, band, allow_empty_password=False):
     bad = check_ssid(name)
     if bad:
         return ("name", bad)
-    bad = check_key("wpa-psk", password)
-    if bad:
-        return ("password", bad)
+    if not (allow_empty_password and not password):
+        bad = check_key("wpa-psk", password)
+        if bad:
+            return ("password", bad)
     if band not in [b for b, _l in BANDS]:
         return ("band", "Choose a band: any, 2.4 GHz or 5 GHz.")
     return None

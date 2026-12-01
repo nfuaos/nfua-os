@@ -41,6 +41,7 @@ want blight  && step blight  nfua_hidden --app nfua-games --screen 3840x2160 --s
 want small   && step small   nfua_hidden --app nfua-games --screen 1366x768 --scale 1 --look fonts --timeout 300 -- python3 tests/gui_small_test.py   # X5: 1366x768 at 100 %
 want clip    && step clip    nfua_hidden --app nfua-games --screen 3840x2160 --scale 1 --look fonts --timeout 300 -- python3 tests/gui_clip_test.py
 want place   && step place   nfua_hidden --app nfua-games --screen 3840x2160 --scale 2 --look fonts --timeout 300 -- python3 tests/gui_place_test.py
+want perfui  && step perfui  nfua_hidden --app nfua-games --screen 3840x2160 --scale 2 --look fonts --timeout 120 -- python3 tests/test_perf_ui.py
 want signal  && step signal  nfua_hidden --app nfua-games --look fonts --timeout 120 -- python3 tests/test_signal.py
 want install && step install nfua_hidden --app nfua-games --no-wm --look fonts --timeout 120 -- bash tests/install_test.sh
 want system  && step system  nfua_noscreen python3 tests/system_stage.py   # the package layout (install.py --system --destdir) + the user install unchanged

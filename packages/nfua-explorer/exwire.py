@@ -71,6 +71,35 @@ def lock_path():
     return (p[:-5] if p.endswith(".sock") else p) + ".lock"
 
 
+def jobs_path():
+    """Active file-jobs marker beside the socket: `x.sock` -> `x.jobs`."""
+    p = server_path()
+    return (p[:-5] if p.endswith(".sock") else p) + ".jobs"
+
+
+def active_jobs():
+    """Number of active file jobs recorded by the live instance (0 when none or stale)."""
+    import json
+    p = jobs_path()
+    try:
+        with open(p, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    pid = data.get("pid")
+    jobs = data.get("jobs", 0)
+    if not isinstance(pid, int) or pid <= 0 or not isinstance(jobs, int) or jobs <= 0:
+        return 0
+    holder = instance.lock_pid(path=lock_path())
+    if holder is not None and holder != pid:
+        return 0
+    if not os.path.isdir("/proc/%d" % pid):
+        return 0
+    return jobs
+
+
 def paths():
     """The sockets a client tries (one since H-29; a list for the callers)."""
     return [server_path()]

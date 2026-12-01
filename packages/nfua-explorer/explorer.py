@@ -14,10 +14,10 @@ if __name__ == "__main__":
     # the feature modules import this file as "explorer"; make that the running copy
     sys.modules["explorer"] = sys.modules[__name__]
 
-from PyQt6.QtCore import (QEvent, QFileSystemWatcher, QItemSelectionModel, QMimeData, QObject, QPoint,
-                          QRectF, Qt, QTimer, QUrl)
+from PyQt6.QtCore import (QEvent, QFileSystemWatcher, QItemSelection, QItemSelectionModel, QMimeData,
+                          QObject, QPoint, QRectF, Qt, QTimer, QUrl)
 from PyQt6.QtGui import (QAction, QActionGroup, QCursor, QIcon, QKeySequence, QPainterPath, QPalette,
-                         QRegion, QShortcut)
+                         QPixmapCache, QRegion, QShortcut)
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QFrame, QInputDialog, QHBoxLayout,
                              QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QSplitter, QStackedWidget,
                              QTabBar, QToolButton, QVBoxLayout, QWidget)
@@ -124,6 +124,14 @@ def trim_memory():
     if windows:
         return
     import gc
+    import threading
+    QPixmapCache.clear()
+    core.clear_large_icon_cache()
+    AR.trim_list_cache()
+    threading.Thread(
+        target=W.prune_disk_thumb_cache, args=(W.THUMB_DIR, W.THUMB_DISK_MAX_BYTES, False),
+        daemon=True, name="nfx-thumb-trim",
+    ).start()
     gc.collect()
     try:
         import ctypes
@@ -282,6 +290,30 @@ def open_job_folder(path):
     return open_window(cfg, job_link_loc(path))
 
 
+def _sync_jobs_file():
+    """Record active file job count beside the lock so restarts never kill an active copy/move."""
+    import json
+    p = EW.jobs_path()
+    n = len(JOBS)
+    if n <= 0 or QUITTING[0]:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+        return
+    tmp = "%s.%d.tmp" % (p, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "jobs": n}, f)
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
 class JobUI(QObject):
     """Connects one background file job to its progress window and the explorer.
 
@@ -297,6 +329,7 @@ class JobUI(QObject):
         job.conflict.connect(self.on_conflict, Qt.ConnectionType.QueuedConnection)
         job.finished_job.connect(self.on_done, Qt.ConnectionType.QueuedConnection)
         JOBS.append(self)
+        _sync_jobs_file()
         self.classic = CD.use_classic()       # original plain windows instead of the modern ones
         if queued:
             kind = PN.JobsWindow if self.classic else CD.JobsDialog
@@ -342,6 +375,7 @@ class JobUI(QObject):
         QUEUE.remove(self)
         if self in JOBS:
             JOBS.remove(self)
+        _sync_jobs_file()
         if self.win in windows and self in self.win.jobs:
             self.win.jobs.remove(self)
         self.deleteLater()
@@ -373,6 +407,7 @@ class JobUI(QObject):
             self.dlg.deleteLater()
         if self in JOBS:
             JOBS.remove(self)
+        _sync_jobs_file()
         if self.win in windows:
             self.win.record_job(self.job)
         if self.win in windows:
@@ -455,6 +490,9 @@ class Pane(QWidget):
         self.watcher = QFileSystemWatcher(self)
         self.reload_timer = QTimer(self)
         self.reload_timer.setSingleShot(True)
+        self._dirty_reload = False
+        self._reload_burst = 0
+        self._reload_first = 0.0
 
     def _on_local_filter(self, text):
         self.model.set_filter(text)
@@ -1061,7 +1099,36 @@ class ExplorerWindow(FeatureMixin, QWidget):
             self._frame_changed()
         if e.type() in (QEvent.Type.ActivationChange, QEvent.Type.WindowStateChange):
             self.header.update()
+            self._flush_dirty_reloads()
         super().changeEvent(e)
+
+    def _flush_dirty_reloads(self):
+        if not self.tabs or self.isMinimized() or core.is_fullscreen_active():
+            return
+        cur_page = self.tabs_stack.currentWidget()
+        for t in self.tabs:
+            if t["page"] is cur_page:
+                for p in t["panes"]:
+                    if getattr(p, "_dirty_reload", False):
+                        p._dirty_reload = False
+                        p.reload_timer.start(80)
+
+    def _on_dir_changed(self, p):
+        tab = self.tab_of(p)
+        hidden_tab = tab is not None and self.tabs_stack.currentWidget() is not tab["page"]
+        if hidden_tab or self.isMinimized() or core.is_fullscreen_active():
+            p._dirty_reload = True
+            return
+        import time as _t
+        now = _t.monotonic()
+        if not p.reload_timer.isActive():
+            p._reload_first = now
+            p._reload_burst = 1
+            delay = 350
+        else:
+            p._reload_burst += 1
+            delay = 50 if now - p._reload_first >= 2.5 else (350 if p._reload_burst <= 2 else 800)
+        p.reload_timer.start(delay)
 
     def toggle_maximize(self):
         self.showNormal() if self.isMaximized() else self.showMaximized()
@@ -1108,7 +1175,7 @@ class ExplorerWindow(FeatureMixin, QWidget):
         c.installEventFilter(self)
         p.details.selectionModel().selectionChanged.connect(on(self._selection_changed))
         p.details.header().sortIndicatorChanged.connect(on(self._sort_changed))
-        p.watcher.directoryChanged.connect(lambda _p: p.reload_timer.start(350))
+        p.watcher.directoryChanged.connect(lambda _p, p=p: self._on_dir_changed(p))
         p.reload_timer.timeout.connect(on(self._auto_reload))
         self._setup_pane_features(p)
         return p
@@ -1154,6 +1221,7 @@ class ExplorerWindow(FeatureMixin, QWidget):
             self.tabbar.setCurrentIndex(i)
             self.tabbar.blockSignals(False)
         self._activate(tab.get("active") or tab["panes"][0], force=True)
+        self._flush_dirty_reloads()
 
     def _tab_switched(self, i):
         self.switch_tab(i)
@@ -1175,6 +1243,8 @@ class ExplorerWindow(FeatureMixin, QWidget):
                 del self.closed_tabs[0]
         for p in tab["panes"]:
             self._in(p, self._stop_search)
+            p.model.cancel_pending()
+            p.model.clear_thumbs()
             p.gen += 1
         self.tabbar.blockSignals(True)
         self.tabbar.removeTab(i)
@@ -1280,6 +1350,8 @@ class ExplorerWindow(FeatureMixin, QWidget):
 
     def _close_pane(self, tab, pane):
         self._in(pane, self._stop_search)
+        pane.model.cancel_pending()
+        pane.model.clear_thumbs()
         pane.gen += 1
         tab["panes"].remove(pane)
         pane.setParent(None)
@@ -1375,6 +1447,8 @@ class ExplorerWindow(FeatureMixin, QWidget):
             self.terminal.stop()
         for p in self.panes():
             self._in(p, self._stop_search)
+            p.model.cancel_pending()
+            p.model.clear_thumbs()
             p.gen += 1                     # late results from worker threads are ignored
         g = qws.save(self, self.track)             # the normal place, also of a maximized window
         self.cfg["geometry"] = winstate.to_list(g)     # the file keeps its two keys
@@ -1583,7 +1657,7 @@ class ExplorerWindow(FeatureMixin, QWidget):
     def selected_entries(self):
         if self.stack.currentWidget() is self.pc:
             return []
-        rows = sorted({i.row() for i in self.details.selectionModel().selectedIndexes()})
+        rows = sorted(i.row() for i in self.details.selectionModel().selectedRows(0))
         return [self.model.rows[r] for r in rows if r < len(self.model.rows)]
 
     def selected_paths(self):
@@ -1591,22 +1665,35 @@ class ExplorerWindow(FeatureMixin, QWidget):
 
     def select_paths(self, paths, edit=False):
         sm = self.details.selectionModel()
-        sm.clearSelection()
-        first = None
-        for p in paths:
-            r = self.model.row_of(p)
-            if r < 0:
-                continue
-            idx = self.model.index(r, 0)
-            sm.select(idx, QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
-            first = first or idx
+        rows = sorted({r for r in (self.model.row_of(p) for p in paths) if r >= 0})
+        first = self.model.index(rows[0], 0) if rows else None
+        sm.blockSignals(True)
+        try:
+            sm.clearSelection()
+            if rows:
+                sel = QItemSelection()
+                start = end = rows[0]
+                for r in rows[1:]:
+                    if r == end + 1:
+                        end = r
+                    else:
+                        sel.select(self.model.index(start, 0), self.model.index(end, 0))
+                        start = end = r
+                sel.select(self.model.index(start, 0), self.model.index(end, 0))
+                sm.select(sel, QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+            if first is not None:
+                sm.setCurrentIndex(first, QItemSelectionModel.SelectionFlag.NoUpdate)
+        finally:
+            sm.blockSignals(False)
+        self.details.viewport().update()
+        self.icons.viewport().update()
         if first is not None:
             v = self.file_view()
-            sm.setCurrentIndex(first, QItemSelectionModel.SelectionFlag.NoUpdate)
             v.scrollTo(first)
             if edit:
                 v.setFocus()
                 v.edit(first)
+        self._selection_changed()
 
     # --------------------------------------------------------- navigation
     def loc_title(self, loc):
@@ -1680,6 +1767,8 @@ class ExplorerWindow(FeatureMixin, QWidget):
             self.model.filter = ""
             self.pc.canvas.filter = ""
         if changed:
+            self.model.cancel_pending()
+            self.pane._dirty_reload = False
             self._apply_folder_settings()
             if self.model.expanded:
                 self.model.reset_expanded()
@@ -1907,19 +1996,35 @@ class ExplorerWindow(FeatureMixin, QWidget):
             return
         for v in (self.details, self.icons):
             v.empty_text = "This folder is empty."
-        self.model.set_entries(result)
+        same_listing = (
+            self.loc and self.loc[0] == "dir" and self.loc[1] == path
+            and not self.after_load
+            and len(self.model.raw) == len(result)
+            and [(e.name, e.is_dir, e.size, e.mtime) for e in self.model.raw]
+            == [(e.name, e.is_dir, e.size, e.mtime) for e in result]
+        )
+        if not same_listing:
+            self.model.set_entries(result)
         if path not in self.watcher.directories():
             self.watcher.addPath(path)
-        if select:
-            self.select_paths(select)
-        if scroll is not None:
-            self.file_view().verticalScrollBar().setValue(scroll)
-        self._selection_changed()
+        if not same_listing:
+            if select:
+                self.select_paths(select)
+            if scroll is not None:
+                self.file_view().verticalScrollBar().setValue(scroll)
+            self._selection_changed()
         if self.after_load:
             fn, self.after_load = self.after_load, None
             fn()
 
     def _auto_reload(self):
+        tab = self.tab_of(self.pane)
+        hidden_tab = tab is not None and self.tabs_stack.currentWidget() is not tab["page"]
+        if hidden_tab or self.isMinimized() or core.is_fullscreen_active():
+            self.pane._dirty_reload = True
+            return
+        self.pane._dirty_reload = False
+        self.pane._reload_burst = 0
         if self.loc[0] in ("trash", "recent", "zip"):       # (not "dev": a phone is read on F5)
             self.load_special(self.loc)
             return
@@ -1947,9 +2052,10 @@ class ExplorerWindow(FeatureMixin, QWidget):
             self.navigate(self.loc, record=False)
 
     # ------------------------------------------------------------- drives
-    def refresh_drives(self):
-        if self._refreshing or self.isMinimized():
+    def refresh_drives(self, force=False):
+        if self._refreshing or self.isMinimized() or (not force and core.is_fullscreen_active()):
             return
+        self._flush_dirty_reloads()
         self._refreshing = True
         core.run_async(lambda: core.list_drives(self.cfg), self._drives_ready)
 
@@ -2676,7 +2782,11 @@ class ExplorerWindow(FeatureMixin, QWidget):
             except OSError as ex:
                 self.message("Paste", f"Could not save clipboard image.\n\n{ex}", "warning")
                 return False
-            self.record("create", [out])
+            try:
+                st = os.lstat(out)
+                self.record("create", [out], sizes={out: st.st_size}, mtimes={out: st.st_mtime_ns})
+            except OSError:
+                self.record("create", [out])
             self.reload(select=[out], edit=True)
             return True
         if md.hasText():
@@ -2690,7 +2800,11 @@ class ExplorerWindow(FeatureMixin, QWidget):
             except OSError as ex:
                 self.message("Paste", f"Could not save clipboard text.\n\n{ex}", "warning")
                 return False
-            self.record("create", [out])
+            try:
+                st = os.lstat(out)
+                self.record("create", [out], sizes={out: st.st_size}, mtimes={out: st.st_mtime_ns})
+            except OSError:
+                self.record("create", [out])
             self.reload(select=[out], edit=True)
             return True
         return False
@@ -2793,7 +2907,7 @@ class ExplorerWindow(FeatureMixin, QWidget):
             self.run_job("delete", paths)
             return
         to_trash, to_imm = XT.partition_trash_targets(self.cfg, paths)
-        if to_imm and self.cfg.get("confirm_trash", True):
+        if to_imm:
             what = f"'{os.path.basename(to_imm[0])}'" if len(to_imm) == 1 else f"these {len(to_imm)} items"
             r = self.message("Delete File" if len(to_imm) == 1 else "Delete Multiple Items",
                              f"Recycle Bin is set to immediate deletion for this drive. Permanently delete {what}?",
@@ -2865,11 +2979,20 @@ class ExplorerWindow(FeatureMixin, QWidget):
             self.message("Rename", "A file name can't contain any of the following characters:\n/", "warning")
             return
         target = os.path.join(os.path.dirname(e.path), new)
+        case_only = False
         if os.path.lexists(target):
-            self.message("Rename File", "There is already a file with the same name in this location.", "warning")
-            return
+            if core.is_case_only_rename(e.path, target):
+                case_only = True
+            else:
+                self.message("Rename File", "There is already a file with the same name in this location.", "warning")
+                return
         try:
-            os.rename(e.path, target)
+            if case_only:
+                done, errs = core.rename_pairs([(e.path, target)])
+                if errs or not done:
+                    raise OSError(errs[0] if errs else "Could not rename")
+            else:
+                os.rename(e.path, target)
         except OSError as ex:
             self.message("Rename", f"Could not rename {e.name}.\n\n{ex.strerror or ex}", "error")
             return
@@ -4179,7 +4302,13 @@ def hand_over(arg):
     """If an explorer is already running, ask it to open the window.  One shared
     process means every window sees the same pins and settings.  Returns False
     when nobody answers (no instance, or a silent one: README "A silent Explorer")."""
-    r = EW.deliver("QUIT" if arg == "--quit" else "OPEN\t" + (arg or ""))
+    if arg == "--quit":
+        force = "--force" in sys.argv
+        if not force and EW.active_jobs() > 0:
+            return False
+        r = EW.deliver("QUIT\tforce" if force else "QUIT")
+    else:
+        r = EW.deliver("OPEN\t" + (arg or ""))
     return bool(r) and not r.startswith("ERR")
 
 
@@ -4214,6 +4343,10 @@ def stop_serving(server):
             os.close(lock)
         except OSError:
             pass
+    try:
+        os.unlink(EW.jobs_path())
+    except OSError:
+        pass
 
 
 HOOK_CALLS = {"PROPS:COPY": lambda arg: hook_clip(arg, False), "PROPS:CUT": lambda arg: hook_clip(arg, True),
@@ -4234,6 +4367,8 @@ def command(cfg, server, line):
             return reply
         verb, _, arg = line.partition("\t")
         if verb == "QUIT":                 # run.py --quit: close every window normally
+            if JOBS and arg.strip() != "force":
+                return "ERR %d file job(s) are running" % len(JOBS)
             def quit_now():
                 # stop answering at once, so a launch right after --quit starts a new
                 # copy instead of handing its window to this one, which is closing
@@ -4380,6 +4515,11 @@ def main(handed_over=False, silent=False, options=None):
     app.exec()
     if server is not None:
         stop_serving(server)
+    else:
+        try:
+            os.unlink(EW.jobs_path())
+        except OSError:
+            pass
     core.save_config(cfg)
     EF.zip_temp_sweep(own=True)
     for t in list(THREADS):

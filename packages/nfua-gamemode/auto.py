@@ -120,29 +120,52 @@ def main(interval=None):
 
 
 class Scan:
-    """Game pids, reading only processes not seen before (their environment once)."""
+    """Game pids, re-reading young processes (fork->exec) and recycled PIDs."""
 
     def __init__(self):
-        self.known = set()
+        self.known = {}       # pid -> start_ticks_str
         self.game = set()
 
     def games(self):
         if core.test_root() is not None:          # tests: only the test's own stand-ins
-            return {p for p, v in core.processes().items() if v.game}
+            return {p for p, v in core.processes().items() if v.game
+                    and not core.is_game_helper(v.comm, v.argv)}
         try:
             pids = {int(n) for n in os.listdir("/proc") if n.isdigit()}
         except OSError:
             return set()
-        for pid in pids - self.known:
+        try:
+            up = float((core._read("/proc/uptime") or "0").split()[0])
+        except (ValueError, IndexError):
+            up = 0.0
+        young = (up - core.YOUNG_S) * (os.sysconf("SC_CLK_TCK") or 100)
+        new_known = {}
+        for pid in pids:
             try:
                 if os.stat("/proc/%d" % pid).st_uid != core.UID:
                     continue
             except OSError:
                 continue
+            stat = core._read("/proc/%d/stat" % pid)
+            if not stat:
+                continue
+            try:
+                start = stat[stat.rindex(")") + 2:].split()[19]
+            except (ValueError, IndexError):
+                continue
+            new_known[pid] = start
+            is_young = start.isdigit() and int(start) >= young
+            if self.known.get(pid) == start and not is_young:
+                continue
             comm = (core._read("/proc/%d/comm" % pid) or "").strip()
+            raw = core._read("/proc/%d/cmdline" % pid, binary=True) or b""
+            argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
             env = core._read("/proc/%d/environ" % pid, binary=True) or b""
-            if comm == "cs2" or core._is_game_env(env):
+            is_game = (comm == "cs2" or core._is_game_env(env)) and not core.is_game_helper(comm, argv)
+            if is_game:
                 self.game.add(pid)
-        self.known = pids
-        self.game &= pids
+            else:
+                self.game.discard(pid)
+        self.known = new_known
+        self.game &= set(new_known)
         return set(self.game)

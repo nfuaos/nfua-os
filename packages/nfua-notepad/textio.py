@@ -48,6 +48,7 @@ class Enc:
         self.short = short or label          # status bar text
         self.menu = menu or label            # name in lists
         self.wide = codec.startswith("utf-16") or codec.startswith("utf-32")
+        self.unit = 4 if codec.startswith("utf-32") else 2 if codec.startswith("utf-16") else 1
 
     def __repr__(self):
         return f"Enc({self.key})"
@@ -620,7 +621,7 @@ def decode_bytes(data, key, progress=None, cancel=None):
                 back = text.encode(e.codec)
             except UnicodeEncodeError:
                 escapes += sum(len(m) for m in ESC_RE.findall(text))
-                back = encode_text(text, e)
+                back = encode_text(text, e, allow_trailing=last)
             if lossless:
                 if data[pos:pos + len(back)] != back:
                     lossless = False
@@ -720,22 +721,33 @@ def load_file(path, key=None, progress=None, cancel=None, data=None):
 # Encoding / saving
 # --------------------------------------------------------------------------------------------
 
-def encode_text(text, e, errors="npraw"):
+def encode_text(text, e, errors="npraw", allow_trailing=True, allow_wide_raw=True):
     """Encode without BOM. Escape characters become their raw bytes. Raises UnicodeEncodeError
     (errors='npraw') when a character can't be represented in this encoding."""
+    if errors != "npraw":
+        return text.encode(e.codec, errors)
     if not e.wide:
         return text.encode(e.codec, errors)
     # UTF-16/32 encoders only take an even/aligned number of raw bytes from an error handler,
-    # so escapes are written piecewise.
+    # so escapes are written piecewise.  Never splice unaligned raw bytes mid-stream (which would
+    # byte-shift the remainder of the file) or raw bytes imported from another encoding.
     if not ESC_RE.search(text):
-        return text.encode(e.codec, "strict" if errors == "npraw" else errors)
+        return text.encode(e.codec, "strict")
     out = []
     pos = 0
     for m in ESC_RE.finditer(text):
-        out.append(text[pos:m.start()].encode(e.codec, "strict" if errors == "npraw" else errors))
+        if not allow_wide_raw:
+            raise UnicodeEncodeError(e.codec, text, m.start(), m.start() + 1,
+                                     "raw-byte escape cannot be saved in wide encoding")
+        aligned = len(m.group()) % e.unit == 0
+        at_eof = allow_trailing and m.end() == len(text)
+        if not aligned and not at_eof:
+            raise UnicodeEncodeError(e.codec, text, m.start(), m.start() + 1,
+                                     "unaligned raw-byte escape in wide encoding")
+        out.append(text[pos:m.start()].encode(e.codec, "strict"))
         out.append(bytes(ord(c) - ESC_LO for c in m.group()))
         pos = m.end()
-    out.append(text[pos:].encode(e.codec, "strict" if errors == "npraw" else errors))
+    out.append(text[pos:].encode(e.codec, "strict"))
     return b"".join(out)
 
 
@@ -745,14 +757,38 @@ class Unencodable(Exception):
         self.char, self.line, self.col, self.count = char, line, col, count
 
 
-def check_encodable(buffer, e, limit=1):
+def check_encodable(buffer, e, limit=1, allow_wide_raw=True):
     """Find characters that can't be stored in encoding e.  Returns (first (line, col, char), count)."""
     first = None
     count = 0
+    last_line = len(buffer) - 1
     for i, s in enumerate(buffer.lines_iter()):
+        if e.wide:
+            try:
+                encode_text(s, e, allow_trailing=(i == last_line), allow_wide_raw=allow_wide_raw)
+            except UnicodeEncodeError:
+                for m in ESC_RE.finditer(s):
+                    aligned = allow_wide_raw and len(m.group()) % e.unit == 0
+                    at_eof = allow_wide_raw and (i == last_line) and m.end() == len(s)
+                    if not aligned and not at_eof:
+                        for col in range(m.start(), m.end()):
+                            count += 1
+                            if first is None:
+                                first = (i, col, s[col])
+                for col, ch in enumerate(s):
+                    if not (ESC_LO <= ord(ch) <= ESC_HI):
+                        try:
+                            ch.encode(e.codec, "strict")
+                        except UnicodeEncodeError:
+                            count += 1
+                            if first is None:
+                                first = (i, col, ch)
+                if count >= 1000:
+                    break
+            continue
         try:
             encode_text(s, e)
-        except UnicodeEncodeError as ex:
+        except UnicodeEncodeError:
             for col, ch in enumerate(s):
                 try:
                     encode_text(ch, e)
@@ -765,10 +801,11 @@ def check_encodable(buffer, e, limit=1):
     return first, count
 
 
-def encoded_pieces(buffer, e, errors="npraw"):
+def encoded_pieces(buffer, e, errors="npraw", allow_wide_raw=True):
     yield e.bom
-    for piece in buffer.iter_text():
-        yield encode_text(piece, e, errors)
+    n = len(buffer.chunks)
+    for k, piece in enumerate(buffer.iter_text()):
+        yield encode_text(piece, e, errors, allow_trailing=(k == n - 1), allow_wide_raw=allow_wide_raw)
 
 
 class SaveError(Exception):
@@ -782,7 +819,7 @@ def _cache_dir():
     return d
 
 
-def save_file(path, buffer, e, errors="npraw", fsync=True):
+def save_file(path, buffer, e, errors="npraw", fsync=True, allow_wide_raw=True):
     """Save atomically: write a temporary file next to the target, fsync, rename over it.
     Keeps the target's permissions/owner; writes through symlinks; in-place (with a backup) when
     the folder isn't writable or the file has other hard links.  Raises SaveError / OSError;
@@ -801,17 +838,17 @@ def save_file(path, buffer, e, errors="npraw", fsync=True):
     if st is not None and not statmod.S_ISREG(st.st_mode):
         # a device / FIFO: just write to it
         with open(target, "wb") as f:
-            for b in encoded_pieces(buffer, e, errors):
+            for b in encoded_pieces(buffer, e, errors, allow_wide_raw=allow_wide_raw):
                 f.write(b)
         return
     in_place = st is not None and (st.st_nlink > 1 or not os.access(folder, os.W_OK | os.X_OK))
     if in_place:
-        return _save_in_place(target, buffer, e, errors, st, fsync)
+        return _save_in_place(target, buffer, e, errors, st, fsync, allow_wide_raw=allow_wide_raw)
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(target)[:80] + ".", suffix=".nptmp",
                                dir=folder)
     try:
         with os.fdopen(fd, "wb") as f:
-            for b in encoded_pieces(buffer, e, errors):
+            for b in encoded_pieces(buffer, e, errors, allow_wide_raw=allow_wide_raw):
                 f.write(b)
             f.flush()
             if fsync:
@@ -863,11 +900,11 @@ def _copy_meta(st, tmp, target):
         pass
 
 
-def _save_in_place(target, buffer, e, errors, st, fsync):
+def _save_in_place(target, buffer, e, errors, st, fsync, allow_wide_raw=True):
     """Rewrite the file itself (keeps hard links / works in read-only folders).  A copy of the old
     contents is kept in ~/.cache/nfua/notepad until the new data is safely on disk."""
     # encode first, so an unencodable character can't leave a half-written file
-    data = b"".join(encoded_pieces(buffer, e, errors))
+    data = b"".join(encoded_pieces(buffer, e, errors, allow_wide_raw=allow_wide_raw))
     backup = os.path.join(_cache_dir(), f"inplace-{os.getpid()}-{int(time.time() * 1000)}.bak")
     import shutil
     shutil.copyfile(target, backup)

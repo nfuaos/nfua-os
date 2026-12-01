@@ -305,6 +305,7 @@ def _run_lockwatch_backend(backend):
         t.eq(watch.backend, backend, "[%s] selected expected backend" % backend)
         t.eq(watch.session_path, "/org/freedesktop/login1/session/t1", "[%s] resolved session_path" % backend)
         t.eq(watch.locked, False, "[%s] starts unlocked" % backend)
+        t.eq(watch.is_locked(), False, "[%s] is_locked() starts False" % backend)
 
         def next_event(timeout=2.0):
             try:
@@ -358,6 +359,7 @@ def _run_lockwatch_backend(backend):
         )
         t.eq(next_event(), ("lock", "lock screen"), "[%s] session LockScreen.Locking triggers on_lock('lock screen')" % backend)
         t.eq(watch.locked, True, "[%s] watch.locked True after LockScreen.Locking" % backend)
+        t.eq(watch.is_locked(), True, "[%s] watch.is_locked() True after LockScreen.Locking" % backend)
     finally:
         if watch is not None:
             watch.close()
@@ -377,6 +379,128 @@ def _run_lockwatch_backend(backend):
 def test_lockwatch_backends():
     _run_lockwatch_backend("gio")
     _run_lockwatch_backend("gdbus")
+
+
+def _run_seed_and_zero_fork(backend):
+    sys_bus, sys_addr = _start_daemon("seed-" + backend)
+    fake_path = w(os.path.join(BASE, "fakelogind.py"), FAKE_LOGIND_SRC, 0o755)
+    fake = subprocess.Popen(
+        [sys.executable, fake_path, sys_addr],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    watch = None
+    try:
+        t.eq(fake.stdout.readline().strip(), "ready", "[%s] seed fakelogind ready" % backend)
+
+        def cmd(line):
+            fake.stdin.write(line + "\n")
+            fake.stdin.flush()
+            return fake.stdout.readline().strip()
+
+        # Seed LockedHint=True BEFORE LockWatch starts
+        t.eq(cmd("sethint true"), "ok", "[%s] preset LockedHint=true" % backend)
+        run_dir = os.path.join(BASE, "lw-seed-" + backend)
+        os.makedirs(run_dir, mode=0o700, exist_ok=True)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "XDG_SESSION_ID": "t1",
+            "NFUA_LOGIND_BUS": sys_addr,
+            "DBUS_SESSION_BUS_ADDRESS": lockwatch._NO_BUS,
+            "NFUA_LOCKSCREEN_RUNTIME_DIR": run_dir,
+            "NFUA_HARNESS": "noscreen",
+        }
+        events = queue.Queue()
+        watch = lockwatch.LockWatch(
+            on_lock=lambda why: events.put(("lock", why)),
+            on_unlock=lambda why: events.put(("unlock", why)),
+            env=env,
+            backend=backend,
+        )
+        t.ok(watch.wait_ready(timeout=5.0), "[%s] seed LockWatch wait_ready" % backend, watch.state())
+        t.eq(watch.locked, True, "[%s] startup seed LockedHint=True -> .locked True" % backend)
+        t.eq(watch.is_locked(), True, "[%s] startup seed LockedHint=True -> .is_locked() True" % backend)
+
+        # Verify zero subprocess calls after startup during is_locked() and signal updates
+        orig_run = subprocess.run
+        orig_popen = subprocess.Popen
+        orig_run_cmd = lockwatch._run_cmd
+        forks = []
+
+        def deny_run(*a, **kw):
+            forks.append(("run", a))
+            raise AssertionError("unexpected subprocess.run after startup: %r" % (a,))
+
+        def deny_popen(*a, **kw):
+            forks.append(("popen", a))
+            raise AssertionError("unexpected subprocess.Popen after startup: %r" % (a,))
+
+        def deny_cmd(*a, **kw):
+            forks.append(("_run_cmd", a))
+            raise AssertionError("unexpected lockwatch._run_cmd after startup: %r" % (a,))
+
+        subprocess.run = deny_run
+        subprocess.Popen = deny_popen
+        lockwatch._run_cmd = deny_cmd
+        try:
+            for _ in range(5):
+                t.eq(watch.is_locked(), True, "[%s] cached is_locked() True with zero forks" % backend)
+
+            cmd("unlock /org/freedesktop/login1/session/t1")
+            t.eq(events.get(timeout=2.0), ("unlock", "logind Unlock"), "[%s] Unlock event received" % backend)
+            t.eq((watch.locked, watch.is_locked()), (False, False), "[%s] Unlock updates cached state" % backend)
+
+            cmd("lock /org/freedesktop/login1/session/t1")
+            t.eq(events.get(timeout=2.0), ("lock", "logind Lock"), "[%s] Lock event received" % backend)
+            t.eq((watch.locked, watch.is_locked()), (True, True), "[%s] Lock updates cached state" % backend)
+
+            cmd("hint /org/freedesktop/login1/session/t1 false")
+            t.eq(events.get(timeout=2.0), ("unlock", "LockedHint"), "[%s] LockedHint=false received" % backend)
+            t.eq((watch.locked, watch.is_locked()), (False, False), "[%s] LockedHint=false updates cached state" % backend)
+
+            cmd("hint /org/freedesktop/login1/session/t1 true")
+            t.eq(events.get(timeout=2.0), ("lock", "LockedHint"), "[%s] LockedHint=true received" % backend)
+            t.eq((watch.locked, watch.is_locked()), (True, True), "[%s] LockedHint=true updates cached state" % backend)
+        finally:
+            subprocess.run = orig_run
+            subprocess.Popen = orig_popen
+            lockwatch._run_cmd = orig_run_cmd
+        t.eq(forks, [], "[%s] zero subprocess calls during cached checks and signal updates" % backend)
+    finally:
+        if watch is not None:
+            watch.close()
+        try:
+            fake.stdin.close()
+            fake.wait(timeout=2)
+        except Exception:
+            fake.kill()
+        sys_bus.terminate()
+        try:
+            sys_bus.wait(timeout=2)
+        except Exception:
+            sys_bus.kill()
+
+
+def test_lockwatch_startup_seed_and_zero_fork():
+    _run_seed_and_zero_fork("gio")
+    _run_seed_and_zero_fork("gdbus")
+
+    # Marker file seed synchronously at __init__ even with auto_start=False and no bus
+    run_dir = os.path.join(BASE, "lw-marker-sync")
+    os.makedirs(run_dir, mode=0o700, exist_ok=True)
+    mfile = w(os.path.join(run_dir, "locked-%d" % os.getpid()), "")
+    try:
+        w_sync = lockwatch.LockWatch(
+            on_lock=lambda _r: None,
+            auto_start=False,
+            env={"NFUA_LOCKSCREEN_RUNTIME_DIR": run_dir, "DBUS_SESSION_BUS_ADDRESS": lockwatch._NO_BUS, "NFUA_HARNESS": "noscreen"},
+        )
+        t.eq((w_sync.locked, w_sync.is_locked()), (True, True), "marker file seeds locked synchronously at __init__")
+        w_sync.close()
+    finally:
+        os.unlink(mfile)
 
 
 def test_lockwatch_zero_arg_callback():
@@ -452,6 +576,7 @@ for fn in (
     test_is_session_locked_overrides_and_markers,
     test_is_session_locked_logind_and_fail_closed,
     test_lockwatch_backends,
+    test_lockwatch_startup_seed_and_zero_fork,
     test_lockwatch_zero_arg_callback,
     test_lockwatch_immediate_close_no_proc_leak,
 ):

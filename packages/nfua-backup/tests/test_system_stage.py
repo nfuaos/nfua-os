@@ -27,7 +27,8 @@ def icon(z):
 runs = [stage.run(os.path.join(ROOT, "install.py")) for _ in range(2)]
 run = runs[0]
 must = ["/usr/bin/" + APP, "/usr/share/applications/%s.desktop" % APP, LIB + "/run.py",
-        LIB + "/nfua_backup/engine.py", LIB + "/nfua_backup/schedule.py", LIB + "/assets/slots.json"]
+        LIB + "/nfua_backup/engine.py", LIB + "/nfua_backup/schedule.py", LIB + "/assets/slots.json",
+        "/usr/lib/systemd/user/%s.service" % APP, "/usr/lib/systemd/user/%s.timer" % APP]
 must += [icon(z) for z in SIZES]
 stage.check(t, run, arch="all", must=must)
 staged = set(run.staged)
@@ -50,14 +51,19 @@ if run.rc == 0:
     if runs[1].rc == 0:
         t.ok([text(runs[1], icon(z), "rb") for z in SIZES] == pngs, "two builds draw the same icon bytes")
         t.eq(sorted(run.files), sorted(runs[1].files), "two builds stage the same files")
-    t.eq([p for p in staged if "/autostart/" in p or "/systemd/" in p], [],
-         "no autostart entry and no unit (the schedule's timer is the user's, made in the window)")
+    t.eq([p for p in staged if "/autostart/" in p], [], "no autostart entry")
+    t.eq([p for p in staged if "/systemd/" in p and (".wants/" in p or ".requires/" in p)], [],
+         "units are staged disabled (no .wants / .requires links)")
+    svc_txt = text(run, "/usr/lib/systemd/user/%s.service" % APP)
+    tmr_txt = text(run, "/usr/lib/systemd/user/%s.timer" % APP)
+    t.ok("ExecStart=/usr/bin/%s --scheduled\n" % APP in svc_txt, "static service runs packaged binary")
+    t.ok("WantedBy=timers.target" in tmr_txt and "Persistent=true" in tmr_txt, "static timer has Install + Persistent")
     repo_only = [p for p in staged if p.startswith(LIB + "/") and p[len(LIB) + 1:].split("/")[0] in
                  ("shots", "tests", "packaging", "install.py", ".git", "README.md")]
     t.eq(repo_only, [], "no repo-only part is staged (shots, tests, the installer, docs)")
     t.eq([p for p in staged if not p.startswith(("/usr/lib/nfua/", "/usr/bin/", "/usr/share/applications/",
-                                                  "/usr/share/icons/hicolor/"))], [],
-         "nothing outside the code folder, the wrapper, the menu entry and the icons")
+                                                  "/usr/share/icons/hicolor/", "/usr/lib/systemd/user/"))], [],
+         "nothing outside the code folder, the wrapper, the menu entry, the icons and static user units")
 for r in runs:
     r.cleanup()
 
@@ -71,21 +77,10 @@ t.eq(install.menu_keys(cmd), dict(
     Keywords=["backup", "restore", "history", "versions", "snapshot", "copy", "drive", "usb"]),
     "the user install's menu entry keys are unchanged")
 
-# the scheduled backup's unit runs the installed command on the distro (PATH has /usr/bin/nfua-backup)
 from nfua_backup import schedule  # noqa: E402
-import tempfile  # noqa: E402
-with tempfile.TemporaryDirectory(prefix="nfua-backup-stage-") as d:
-    os.makedirs(os.path.join(d, "usr", "bin"))
-    fake = os.path.join(d, "usr", "bin", APP)
-    with open(fake, "w") as f:
-        f.write("#!/bin/sh\n")
-    os.chmod(fake, 0o755)
-    old = os.environ.get("PATH")
-    os.environ["PATH"] = os.path.join(d, "usr", "bin")
-    try:
-        svc, _timer = schedule.texts({"schedule": "daily", "schedule_time": "19:00"})
-    finally:
-        os.environ["PATH"] = old or ""
-    t.ok("ExecStart=%s --scheduled\n" % fake in svc, "the timer's service runs the packaged command when it is on PATH",
-         svc)
+svc, tmr = schedule.static_texts()
+t.ok("ExecStart=/usr/bin/%s --scheduled\n" % APP in svc, "static service text uses /usr/bin/%s" % APP)
+t.ok("Persistent=true" in tmr, "static timer text has Persistent=true")
+drop = schedule.dropin_text({"schedule": "daily", "schedule_time": "19:00"})
+t.eq(drop, "[Timer]\nOnCalendar=\nOnCalendar=*-*-* 19:00:00\n", "drop-in clears and sets OnCalendar")
 sys.exit(t.finish())

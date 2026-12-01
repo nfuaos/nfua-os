@@ -13,8 +13,10 @@ start reaches them only through Steam's launch option `nfua-games --run %command
 Gate: refused in an automation session (nfua_common.automation), with $NFUA_GAMES_READONLY, and in a
 test harness unless $NFUA_GAMES_FENCE names a folder that holds every program that would run.
 """
+import ctypes
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -24,7 +26,7 @@ import time
 
 from nfua_common import apps, automation, paths, scale
 
-from . import APP, SHORT, library, links, local, profiles, steam
+from . import APP, SHORT, library, links, local, profiles, sessions, steam
 
 GATE_TEXT = ("This is an %s: the Game Library only lists and plans here. Starting a game, a "
              "prefix tool or changing a setting of another program is refused." % automation.label())
@@ -241,6 +243,8 @@ def plan(game, prof=None, snap=None, wrapped_cmd=None, environ=None, lookup=True
             notes.append("Started through Game Mode's own launch line: Game Mode stays as that line set it.")
         else:
             before.append(_step("Game Mode off (it is off for this game)", links.argv(links.GAMEMODE, "--off")))
+            if restore:
+                after.append(_step("Game Mode back on", links.argv(links.GAMEMODE, "--on"), "after"))
 
     # --- the start itself
     wow = {"set": False, "why": ""}
@@ -325,12 +329,17 @@ def plan(game, prof=None, snap=None, wrapped_cmd=None, environ=None, lookup=True
                 env["PROTON_USE_WOW64"] = "1"            # the 64-bit MangoHud loads in the 32-bit game
             if prof["fps_cap"]:
                 n = str(prof["fps_cap"])
-                env["DXVK_FRAME_RATE"] = n
-                env["VKD3D_FRAME_RATE"] = n
-                mc = env.get("MANGOHUD_CONFIG", env_now.get("MANGOHUD_CONFIG", ""))
                 if env.get("MANGOHUD", env_now.get("MANGOHUD")) == "1":
+                    mc = env.get("MANGOHUD_CONFIG", env_now.get("MANGOHUD_CONFIG", ""))
                     mc = ",".join(x for x in mc.split(",") if x and not x.startswith("fps_limit="))
                     env["MANGOHUD_CONFIG"] = (mc + "," if mc else "") + "fps_limit=" + n
+                    for k in ("DXVK_FRAME_RATE", "VKD3D_FRAME_RATE"):
+                        env.pop(k, None)
+                        if k not in unset:
+                            unset.append(k)
+                else:
+                    env["DXVK_FRAME_RATE"] = n
+                    env["VKD3D_FRAME_RATE"] = n
             try:
                 for k, v in profiles.parse_env(prof["env"]):
                     env[k] = v
@@ -380,6 +389,62 @@ def log_file(game):
     return os.path.join(paths.state_dir(SHORT, "logs"), "%s.log" % local.slug(game["id"].split(":", 1)[-1]))
 
 
+def recover(log=None):
+    """Replay leftover restore steps from crashed or killed game sessions (gated)."""
+    g = gate()
+    if g:
+        raise Refused(g)
+    return sessions.recover(lambda steps: run_steps(steps, log))
+
+
+def _wait_pids(pids):
+    fds = []
+    for pid in pids:
+        try:
+            fds.append(os.pidfd_open(pid))
+        except (OSError, AttributeError):
+            pass
+    if fds:
+        try:
+            select.select(fds, [], [])
+        finally:
+            for fd in fds:
+                os.close(fd)
+    else:
+        time.sleep(1)
+
+
+def _wait_steam_game(appid, proc):
+    """Wait for a Steam game (AppId=<appid>) to appear and then exit without aborting cold start at 60 s."""
+    wait_start = os.environ.get("NFUA_GAMES_WAIT_START")
+    hard_end = (time.monotonic() + float(wait_start)) if wait_start else None
+    gone_at = None
+    try:
+        while True:
+            if steam.running_appid_pids(appid):
+                break
+            now = time.monotonic()
+            if hard_end is not None and now >= hard_end:
+                break
+            steam_alive = (proc.poll() is None) or steam.steam_running()
+            if steam_alive:
+                gone_at = None
+            else:
+                if gone_at is None:
+                    gone_at = now
+                if now - gone_at >= float(wait_start or 5.0):
+                    break
+            time.sleep(1)
+        while True:
+            pids = steam.running_appid_pids(appid)
+            if not pids:
+                break
+            _wait_pids(pids)
+    finally:
+        if proc.poll() is None:
+            _reap(proc)
+
+
 def play(game, prof=None, snap=None, wait=True, log=None):
     """Start GAME as planned (gated). For a game the Game Library waits for (a local game, or a
     Steam game with steps to put back), this call waits until the game quits, counts play time
@@ -387,45 +452,73 @@ def play(game, prof=None, snap=None, wait=True, log=None):
     g = gate()
     if g:
         raise Refused(g)
+    recover(log)
     pl = plan(game, prof, snap)
     if pl["refused"]:
         raise Refused(pl["refused"])
     st = pl["start"]
     _check(st["argv"], "start")
-    res = {"game": game["id"], "before": run_steps(pl["before"], log), "after": [], "notes": pl["notes"]}
+    res = {"game": game["id"], "before": [], "after": [], "notes": list(pl["notes"])}
+    t0 = time.time()
     lf = log_file(game)
     os.makedirs(os.path.dirname(lf), exist_ok=True)
     if os.path.exists(lf):
         os.replace(lf, lf + ".1")
-    t0 = time.time()
-    with open(lf, "ab") as out:
-        out.write(("# %s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(shlex.quote(a) for a in st["argv"])))
-                  .encode())
-        out.flush()
-        p = subprocess.Popen(st["argv"], env=_child_env(st["env"], st["unset"]), cwd=st["cwd"] or None,
-                             stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
-    res["pid"] = p.pid
-    if game["source"] == "local":
-        library.mark_running(game["id"], p.pid)
+    header = ("# %s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(shlex.quote(a) for a in st["argv"]))).encode()
     if not wait or not pl["wait"]:
+        res["before"] = run_steps(pl["before"], log)
+        with open(lf, "ab") as out:
+            out.write(header)
+            out.flush()
+            if game["source"] == "local":
+                p = subprocess.Popen(st["argv"], env=_child_env(st["env"], st["unset"]), cwd=st["cwd"] or None,
+                                     stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+            else:
+                p = subprocess.Popen(st["argv"], env=_child_env(st["env"], st["unset"]), cwd=st["cwd"] or None,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True)
+        res["pid"] = p.pid
+        if game["source"] == "local":
+            library.mark_running(game["id"], p.pid)
         res["waited"] = False
         if not pl["wait"]:
             _reap(p)
         return res
-    if game["source"] == "local":
-        rc = _wait(p)
-        library.mark_running(game["id"], p.pid, on=False)
-        library.add_session(game["id"], time.time() - t0)
-        res["rc"] = rc
+
+    need_session = bool(pl["before"] or pl["after"] or sessions.has_active())
+    if need_session:
+        sid, eff_before, other_active = sessions.acquire(game["id"], pl["before"], pl["after"],
+                                                         lambda s: run_steps(s, log))
+        if other_active and len(eff_before) < len(pl["before"]):
+            res["notes"].append("Another game is running: Game Mode stays as it is.")
     else:
-        p.wait(timeout=60)
-        appid = game["appid"]
-        end = time.monotonic() + float(os.environ.get("NFUA_GAMES_WAIT_START") or WAIT_START)
-        while time.monotonic() < end and appid not in steam.running_appids():
-            time.sleep(1)
-        while appid in steam.running_appids():
-            time.sleep(2)
-    res["after"] = run_steps(pl["after"], log)
+        sid, eff_before = None, pl["before"]
+
+    try:
+        res["before"] = run_steps(eff_before, log)
+        with open(lf, "ab") as out:
+            out.write(header)
+            out.flush()
+            if game["source"] == "local":
+                p = subprocess.Popen(st["argv"], env=_child_env(st["env"], st["unset"]), cwd=st["cwd"] or None,
+                                     stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+            else:
+                p = subprocess.Popen(st["argv"], env=_child_env(st["env"], st["unset"]), cwd=st["cwd"] or None,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     start_new_session=True)
+        res["pid"] = p.pid
+        if game["source"] == "local":
+            library.mark_running(game["id"], p.pid)
+            try:
+                res["rc"] = _wait(p)
+            finally:
+                library.mark_running(game["id"], p.pid, on=False)
+                library.add_session(game["id"], time.time() - t0)
+        else:
+            _wait_steam_game(game["appid"], p)
+    finally:
+        if sid:
+            res["after"] = sessions.release(sid, lambda s: run_steps(s, log))
     res["waited"] = True
     res["seconds"] = int(time.time() - t0)
     return res
@@ -451,6 +544,43 @@ def _wait(p):
             signal.signal(s, h)
 
 
+def _set_subreaper(on):
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(36, 1 if on else 0, 0, 0, 0)
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+def _wait_subreaper(argv, env):
+    """Wait for ARGV and any descendants reparented via PR_SET_CHILD_SUBREAPER."""
+    sub = _set_subreaper(True)
+    p = subprocess.Popen(argv, env=env, start_new_session=True)
+
+    def fwd(sig, _f):
+        try:
+            os.killpg(p.pid, sig)
+        except OSError:
+            pass
+
+    old = {s: signal.signal(s, fwd) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    try:
+        rc = p.wait()
+        if sub:
+            while True:
+                try:
+                    _wpid, _wst = os.waitpid(-1, 0)
+                except ChildProcessError:
+                    break
+        return rc
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+        if sub:
+            _set_subreaper(False)
+
+
 def wrap(cmd, game_id=None, environ=None):
     """`nfua-games --run %command%` (Steam's launch option): find the game from Steam's
     variables, run the before steps, run CMD with the game's environment, wait, run the after
@@ -474,8 +604,8 @@ def wrap(cmd, game_id=None, environ=None):
             e = dict(env)
             e.update(default_mango(env, links.split_line(links.gamemode_line() or "")[0]))
         return _wait(subprocess.Popen(cmd, env=e, start_new_session=True))
+    recover()
     pl = plan(game, wrapped_cmd=cmd, environ=env)
-    run_steps(pl["before"])
     st = pl["start"]
     why = fenced(st["argv"], env)
     if why:
@@ -485,10 +615,17 @@ def wrap(cmd, game_id=None, environ=None):
     for k in st["unset"]:
         e.pop(k, None)
     e.update(st["env"])
-    p = subprocess.Popen(st["argv"], env=e, start_new_session=True)
-    rc = _wait(p)
-    run_steps(pl["after"])
-    return rc
+    need_session = bool(pl["before"] or pl["after"] or sessions.has_active())
+    if need_session:
+        sid, eff_before, _other = sessions.acquire(game["id"], pl["before"], pl["after"], run_steps)
+    else:
+        sid, eff_before = None, pl["before"]
+    try:
+        run_steps(eff_before)
+        return _wait_subreaper(st["argv"], e)
+    finally:
+        if sid:
+            sessions.release(sid, run_steps)
 
 
 # ---- install / uninstall through Steam's own dialogs ------------------------------------------

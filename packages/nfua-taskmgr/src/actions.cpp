@@ -6,16 +6,40 @@
 #include <QDBusPendingCallWatcher>
 #include <QFileSystemWatcher>
 #include <QPointer>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <dirent.h>
+#include <memory>
 #include <sys/stat.h>
 
 namespace Act {
 
+namespace {
+std::atomic<int> g_activeJobs{0};
+std::function<void()> g_busyCb;
+
+void notifyBusy()
+{
+    if (g_busyCb)
+        g_busyCb();
+}
+
+struct BusyGuard {
+    BusyGuard() { g_activeJobs.fetch_add(1); notifyBusy(); }
+    ~BusyGuard() { g_activeJobs.fetch_sub(1); notifyBusy(); }
+    BusyGuard(const BusyGuard &) = delete;
+    BusyGuard &operator=(const BusyGuard &) = delete;
+};
+} // namespace
+
+int activeBackgroundJobs() { return g_activeJobs.load(); }
+void setBusyChanged(std::function<void()> cb) { g_busyCb = std::move(cb); }
+
 int ask(QWidget *parent, const QString &name, const QString &title, const QString &text, const QString &infoText,
         const QString &yes, const QString &no, bool warning)
 {
+    BusyGuard busy;
     QMessageBox box(parent);
     box.setObjectName(name);
     box.setWindowTitle(title);
@@ -33,6 +57,7 @@ int ask(QWidget *parent, const QString &name, const QString &title, const QStrin
 }
 void info(QWidget *parent, const QString &title, const QString &text)
 {
+    BusyGuard busy;
     QMessageBox box(parent);
     box.setObjectName(QStringLiteral("info"));
     box.setWindowTitle(title);
@@ -68,20 +93,21 @@ static void reportResult(QWidget *parent, const Ctl::Result &r, const QString &t
                              QStringLiteral("The operation could not be completed for %1.\n\n%2").arg(title, r.errors.join(QLatin1Char('\n'))));
 }
 
-static void killInBackground(QWidget *parent, Core &core, const EndRequest &req)
+static void killInBackground(QWidget *parent, Core &core, const EndRequest &req,
+                             const QHash<pid_t, quint64> &known, quint64 minStart)
 {
     // Off the GUI thread: sweeping /proc for a fork bomb's children can take a while.
     auto *result = new Ctl::Result;
-    QSet<pid_t> known;
-    if (core.snap)
-        for (const ProcRec &p : core.snap->procs)
-            known.insert(p.pid);
-    QThread *t = QThread::create([req, result, known] {
-        *result = req.group ? Ctl::killGroup(req.targets, req.sweepNames, known) : Ctl::signalTargets(req.targets, SIGKILL);
+    g_activeJobs.fetch_add(1);
+    notifyBusy();
+    QThread *t = QThread::create([req, result, known, minStart] {
+        *result = req.group ? Ctl::killGroup(req.targets, req.sweepNames, known, minStart) : Ctl::signalTargets(req.targets, SIGKILL);
     });
     QPointer<QWidget> guard(parent);
     Core *c = &core;
     QObject::connect(t, &QThread::finished, c, [t, result, guard, c, title = req.title] {
+        g_activeJobs.fetch_sub(1);
+        notifyBusy();
         if (guard)
             reportResult(guard, *result, title);
         delete result;
@@ -110,11 +136,25 @@ bool endTask(QWidget *parent, Core &core, EndRequest req)
             for (const ProcRec &p : core.snap->procs)
                 if (!have.contains(p.pid) && have.contains(p.ppid) && !p.kernel) {
                     have.insert(p.pid);
-                    req.targets.append(Ctl::Target{p.pid, p.start, p.uid, p.name});
+                    req.targets.append(Ctl::Target{p.pid, p.start, p.uid, p.name, p.exe, p.cgroup});
                     grew = true;
                 }
         }
         req.group = true;
+    }
+    QHash<pid_t, quint64> known;
+    quint64 minStart = 0;
+    if (req.group && !req.sweepNames.isEmpty()) {
+        const quint64 hz = static_cast<quint64>(qMax(1L, U::clockTicks()));
+        if (core.isSnapStale()) {
+            known = Ctl::readKnownProcs();
+            const quint64 nowTicks = U::currentBootTicks();
+            minStart = nowTicks > hz ? nowTicks - hz : 0;
+        } else if (core.snap) {
+            for (const ProcRec &p : core.snap->procs)
+                known.insert(p.pid, p.start);
+            minStart = core.snap->bootTicks > hz ? core.snap->bootTicks - hz : 0;
+        }
     }
     const bool risky = req.critical || req.hasSelf || !others.isEmpty();
     if (risky || U::cfg().flag(QStringLiteral("confirmEndTask"), true)) {
@@ -147,10 +187,10 @@ bool endTask(QWidget *parent, Core &core, EndRequest req)
         Core *c = &core;
         req.windows.clear();
         req.group = true;
-        QTimer::singleShot(2000, c, [guard, c, req] { killInBackground(guard, *c, req); });
+        QTimer::singleShot(2000, c, [guard, c, req, known, minStart] { killInBackground(guard, *c, req, known, minStart); });
         return true;
     }
-    killInBackground(parent, core, req);
+    killInBackground(parent, core, req, known, minStart);
     return true;
 }
 
@@ -402,13 +442,22 @@ void restartClone(QWidget *parent, Core &core, int idx)
              QStringLiteral("Restart"), QStringLiteral("Cancel"), c.essential))
         return;
     auto *proc = new QProcess(parent);
+    Ctl::configureChild(*proc);
     QPointer<QWidget> guard(parent);
     Core *cp = &core;
     QObject::connect(proc, &QProcess::finished, proc, [proc, guard, cp, name = c.name](int code, QProcess::ExitStatus) {
         const QString err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+        proc->deleteLater();
         if (code != 0 && guard)
             QMessageBox::warning(guard, QStringLiteral("Restart"), QStringLiteral("\"%1\" could not be restarted.\n\n%2").arg(name, err.right(600)));
+        cp->refreshNow();
+    });
+    QObject::connect(proc, &QProcess::errorOccurred, proc, [proc, guard, cp, name = c.name](QProcess::ProcessError e) {
+        if (e != QProcess::FailedToStart)
+            return;
         proc->deleteLater();
+        if (guard)
+            QMessageBox::warning(guard, QStringLiteral("Restart"), QStringLiteral("\"%1\" could not be restarted.\n\npython3 could not be started.").arg(name));
         cp->refreshNow();
     });
     proc->start(QStringLiteral("python3"), {Apps::bridgePath(), QStringLiteral("restart"), c.id});
@@ -730,37 +779,53 @@ struct Wait {
     bool blocked = false;       // true = held up by something specific (not just idle)
 };
 
-// sudo said no (a password is needed) during this look at the chain: no more asks until the next one.
-bool g_sudoRefused = false;
-
-QByteArray readPriv(const QString &path, bool *usedSudo)
+QByteArray readPriv(const QString &path, bool *usedSudo, bool &sudoRefused, const std::atomic<bool> &cancel)
 {
     QByteArray data = U::slurp(path, 8192);
-    if (!data.isEmpty() || g_sudoRefused)
+    if (!data.isEmpty() || sudoRefused || cancel.load())
         return data;
     // Reading another process's current system call needs ptrace rights. A read-only look: sudo -n
     // (never prompts) where it works without a password; anywhere else the details are "not
     // available" (asked once per look, not once per thread: every refusal is a line in the auth log).
     QProcess p;
+    Ctl::configureChild(p);
     p.start(QStringLiteral("sudo"), {QStringLiteral("-n"), QStringLiteral("cat"), path});
-    if (p.waitForFinished(1500) && p.exitCode() == 0) {
+    if (!p.waitForStarted(500)) {
+        sudoRefused = true;
+        return {};
+    }
+    int waited = 0;
+    while (p.state() != QProcess::NotRunning && waited < 1500) {
+        if (cancel.load()) {
+            p.kill();
+            p.waitForFinished(200);
+            return {};
+        }
+        if (p.waitForFinished(50))
+            break;
+        waited += 50;
+    }
+    if (p.state() == QProcess::NotRunning && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) {
         if (usedSudo)
             *usedSudo = true;
         return p.readAllStandardOutput();
     }
     if (p.state() == QProcess::NotRunning && p.readAllStandardError().contains("sudo:"))
-        g_sudoRefused = true;                  // sudo itself refused (not cat: the thread may just have ended)
+        sudoRefused = true;                  // sudo itself refused (not cat: the thread may just have ended)
     p.kill();
     p.waitForFinished(200);
     return {};
 }
 
 // Other processes that have the same pipe / file open (the far end of a pipe).
-QVector<int> holdersOf(const QString &link, int notPid, const Snapshot &snap, bool wantWriters, bool wantReaders)
+QVector<int> holdersOf(const QString &link, int notPid, const Snapshot &snap, bool wantWriters, bool wantReaders,
+                       const std::atomic<bool> &cancel)
 {
     QVector<int> out;
     const QByteArray target = link.toUtf8();
     for (const ProcRec &p : snap.procs) {
+        if (cancel.load())
+            break;
         if (p.pid == notPid || p.kernel || !p.mine)
             continue;
         const QString dirPath = QStringLiteral("/proc/%1/fd").arg(p.pid);
@@ -789,9 +854,11 @@ QVector<int> holdersOf(const QString &link, int notPid, const Snapshot &snap, bo
     return out;
 }
 
-Wait analyzeThread(int pid, int tid, const Snapshot &snap, bool *usedSudo)
+Wait analyzeThread(int pid, int tid, const Snapshot &snap, bool *usedSudo, bool &sudoRefused, const std::atomic<bool> &cancel)
 {
     Wait w;
+    if (cancel.load())
+        return w;
     const QByteArray stat = U::slurp(QStringLiteral("/proc/%1/task/%2/stat").arg(pid).arg(tid), 1024);
     const int close = stat.lastIndexOf(')');
     const char state = close > 0 && close + 2 < stat.size() ? stat[close + 2] : '?';
@@ -809,7 +876,9 @@ Wait analyzeThread(int pid, int tid, const Snapshot &snap, bool *usedSudo)
         return w;
     }
     const QString wchan = QString::fromLatin1(U::slurp(QStringLiteral("/proc/%1/task/%2/wchan").arg(pid).arg(tid), 128)).trimmed();
-    const QByteArray sc = readPriv(QStringLiteral("/proc/%1/task/%2/syscall").arg(pid).arg(tid), usedSudo).trimmed();
+    const QByteArray sc = readPriv(QStringLiteral("/proc/%1/task/%2/syscall").arg(pid).arg(tid), usedSudo, sudoRefused, cancel).trimmed();
+    if (cancel.load())
+        return w;
     if (state == 'D') {
         w.summary = QStringLiteral("Waiting for the disk or a device (uninterruptible)") + (wchan.isEmpty() || wchan == QLatin1String("0") ? QString() : QStringLiteral(" in %1").arg(wchan));
         w.blocked = true;
@@ -870,7 +939,7 @@ Wait analyzeThread(int pid, int tid, const Snapshot &snap, bool *usedSudo)
             w.summary = waits ? QStringLiteral("Waiting for a file lock on %1").arg(raw.isEmpty() ? QStringLiteral("a file") : raw) : QStringLiteral("In %1 on %2").arg(call, raw);
             w.blocked = waits;
         } else if (raw.startsWith(QLatin1String("pipe:"))) {
-            w.blockers = holdersOf(raw, pid, snap, reading, !reading);
+            w.blockers = holdersOf(raw, pid, snap, reading, !reading, cancel);
             w.summary = reading ? QStringLiteral("Waiting to read from a pipe") : QStringLiteral("Waiting to write to a pipe (the reader is not taking the data)");
             w.blocked = true;
         } else if (raw.startsWith(QLatin1String("socket:"))) {
@@ -889,52 +958,99 @@ Wait analyzeThread(int pid, int tid, const Snapshot &snap, bool *usedSudo)
     return w;
 }
 
-void addChain(QTreeWidgetItem *parentItem, QTreeWidget *tree, int pid, const Snapshot &snap, Core &core, QSet<int> &seen, int depth, bool *usedSudo, bool *anyBlocked)
+struct WaitNode {
+    int pid = 0;
+    QString threadLabel;        // non-empty for thread rows
+    int threadCount = 0;
+    bool ended = false;
+    bool alreadyListed = false;
+    QString status;
+    QVector<WaitNode> children;
+};
+
+struct WaitJobResult {
+    WaitNode root;
+    bool anyBlocked = false;
+    bool waitsForOthers = false;
+};
+
+WaitNode buildChain(int pid, const Snapshot &snap, QSet<int> &seen, int depth, bool *usedSudo,
+                    bool &sudoRefused, bool *anyBlocked, const std::atomic<bool> &cancel)
 {
+    WaitNode node;
+    node.pid = pid;
+    if (cancel.load())
+        return node;
     const ProcRec *p = snap.find(pid);
-    auto *item = parentItem ? new QTreeWidgetItem(parentItem) : new QTreeWidgetItem(tree);
-    item->setData(0, Qt::UserRole, pid);
     if (!p) {
-        item->setText(0, QStringLiteral("PID %1 (ended)").arg(pid));
-        return;
+        node.ended = true;
+        return node;
     }
-    item->setText(0, QStringLiteral("%1 (PID %2)").arg(core.apps.identify(*p).name).arg(pid));
     if (seen.contains(pid)) {
-        item->setText(1, QStringLiteral("Already listed above"));
-        return;
+        node.alreadyListed = true;
+        node.status = QStringLiteral("Already listed above");
+        return node;
     }
     seen.insert(pid);
     // Main thread first; other threads are summarised when they wait on something specific.
     QStringList tids = QDir(QStringLiteral("/proc/%1/task").arg(pid)).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     std::sort(tids.begin(), tids.end(), [](const QString &a, const QString &b) { return a.toInt() < b.toInt(); });
-    const Wait main = analyzeThread(pid, pid, snap, usedSudo);
-    item->setText(1, main.summary);
+    node.threadCount = tids.size();
+    const Wait main = analyzeThread(pid, pid, snap, usedSudo, sudoRefused, cancel);
+    node.status = main.summary;
     if (main.blocked && anyBlocked)
         *anyBlocked = true;
     QVector<int> next = main.blockers;
-    int extra = 0;
+    int extra = 0, inspected = 0;
     for (const QString &t : std::as_const(tids)) {
+        if (cancel.load() || extra >= 12 || inspected >= 32)
+            break;
         const int tid = t.toInt();
-        if (tid == pid || extra >= 12)
+        if (tid == pid)
             continue;
-        const Wait w = analyzeThread(pid, tid, snap, usedSudo);
+        ++inspected;
+        const Wait w = analyzeThread(pid, tid, snap, usedSudo, sudoRefused, cancel);
         if (!w.blocked)
             continue;
         ++extra;
         const QString comm = QString::fromUtf8(U::slurp(QStringLiteral("/proc/%1/task/%2/comm").arg(pid).arg(tid), 64)).trimmed();
-        auto *ti = new QTreeWidgetItem(item);
-        ti->setData(0, Qt::UserRole, pid);
-        ti->setText(0, QStringLiteral("Thread %1 (%2)").arg(tid).arg(comm));
-        ti->setText(1, w.summary);
+        WaitNode tn;
+        tn.pid = pid;
+        tn.threadLabel = QStringLiteral("Thread %1 (%2)").arg(tid).arg(comm);
+        tn.status = w.summary;
+        node.children.append(std::move(tn));
         for (int b : w.blockers)
             if (!next.contains(b))
                 next << b;
     }
-    if (tids.size() > 1)
-        item->setText(0, item->text(0) + QStringLiteral(", %1 threads").arg(tids.size()));
     if (depth < 5)
-        for (int i = 0; i < next.size() && i < 12; ++i)
-            addChain(item, tree, next[i], snap, core, seen, depth + 1, usedSudo, anyBlocked);
+        for (int i = 0; i < next.size() && i < 12 && !cancel.load(); ++i)
+            node.children.append(buildChain(next[i], snap, seen, depth + 1, usedSudo, sudoRefused, anyBlocked, cancel));
+    return node;
+}
+
+void populateWaitTree(QTreeWidgetItem *parentItem, QTreeWidget *tree, const WaitNode &node, const Snapshot &snap, Core &core)
+{
+    auto *item = parentItem ? new QTreeWidgetItem(parentItem) : new QTreeWidgetItem(tree);
+    item->setData(0, Qt::UserRole, node.pid);
+    if (!node.threadLabel.isEmpty()) {
+        item->setText(0, node.threadLabel);
+        item->setText(1, node.status);
+        return;
+    }
+    if (node.ended) {
+        item->setText(0, QStringLiteral("PID %1 (ended)").arg(node.pid));
+        return;
+    }
+    const ProcRec *p = snap.find(node.pid);
+    QString title = p ? QStringLiteral("%1 (PID %2)").arg(core.apps.identify(*p).name).arg(node.pid)
+                      : QStringLiteral("PID %1").arg(node.pid);
+    if (node.threadCount > 1)
+        title += QStringLiteral(", %1 threads").arg(node.threadCount);
+    item->setText(0, title);
+    item->setText(1, node.status);
+    for (const WaitNode &child : node.children)
+        populateWaitTree(item, tree, child, snap, core);
     item->setExpanded(true);
 }
 
@@ -974,26 +1090,73 @@ void analyzeWaitChain(QWidget *parent, Core &core, int pid)
     row->addWidget(end);
     row->addWidget(closeBtn);
     lay->addLayout(row);
+
+    struct JobState {
+        std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
+        uint64_t gen = 0;
+    };
+    auto state = std::make_shared<JobState>();
+    QObject::connect(d, &QObject::destroyed, d, [state] {
+        state->cancel->store(true);
+    });
+
     Core *c = &core;
-    auto fill = [=] {
+    auto fill = [d, head, tree, refresh, end, c, pid, state] {
+        state->cancel->store(true);
+        state->cancel = std::make_shared<std::atomic<bool>>(false);
+        const uint64_t myGen = ++state->gen;
+        auto cancel = state->cancel;
+
         tree->clear();
-        if (!c->snap)
-            return;
-        QSet<int> seen;
-        bool sudo = false, blocked = false;
-        g_sudoRefused = qEnvironmentVariableIntValue("NFUA_TASKMGR_NO_SUDO") != 0;
-        addChain(nullptr, tree, pid, *c->snap, *c, seen, 0, &sudo, &blocked);
-        const ProcRec *p = c->snap->find(pid);
-        const QString name = p ? c->apps.identify(*p).name : QString::number(pid);
-        const QTreeWidgetItem *top = tree->topLevelItem(0);
-        bool waitsForOthers = false;
-        for (int i = 0; top && i < top->childCount(); ++i)
-            if (top->child(i)->data(0, Qt::UserRole).toInt() != pid)
-                waitsForOthers = true;
-        head->setText(waitsForOthers ? QStringLiteral("\"%1\" is waiting for another process. The processes below it in the tree are the ones it waits for; ending one of them may let it continue.").arg(name)
-                      : blocked ? QStringLiteral("\"%1\" is held up, but not by another process.").arg(name)
-                                : QStringLiteral("\"%1\" is not waiting for another process.").arg(name));
         end->setEnabled(false);
+        const SnapshotPtr snap = c->snap;
+        if (!snap)
+            return;
+        head->setText(QStringLiteral("Analyzing wait chain..."));
+        refresh->setEnabled(false);
+        const bool noSudo = qEnvironmentVariableIntValue("NFUA_TASKMGR_NO_SUDO") != 0;
+        const int testDelayMs = qEnvironmentVariableIntValue("NFUA_TASKMGR_TEST")
+            ? qEnvironmentVariableIntValue("NFUA_TASKMGR_TEST_WAITCHAIN_DELAY_MS") : 0;
+
+        auto *res = new WaitJobResult;
+        g_activeJobs.fetch_add(1);
+        notifyBusy();
+        QThread *worker = QThread::create([pid, snap, noSudo, testDelayMs, cancel, res] {
+            if (testDelayMs > 0) {
+                for (int elapsed = 0; elapsed < testDelayMs && !cancel->load(); elapsed += 50)
+                    QThread::msleep(static_cast<unsigned long>(qMin(50, testDelayMs - elapsed)));
+            }
+            if (cancel->load())
+                return;
+            QSet<int> seen;
+            bool usedSudo = false;
+            bool sudoRefused = noSudo;
+            res->root = buildChain(pid, *snap, seen, 0, &usedSudo, sudoRefused, &res->anyBlocked, *cancel);
+            for (const WaitNode &child : res->root.children)
+                if (child.pid != pid)
+                    res->waitsForOthers = true;
+        });
+        QPointer<QDialog> guard(d);
+        QObject::connect(worker, &QThread::finished, qApp, [worker, res, guard, head, tree, refresh, end, c, pid, snap, state, myGen, cancel] {
+            g_activeJobs.fetch_sub(1);
+            notifyBusy();
+            worker->deleteLater();
+            if (!guard || myGen != state->gen || cancel->load()) {
+                delete res;
+                return;
+            }
+            tree->clear();
+            populateWaitTree(nullptr, tree, res->root, *snap, *c);
+            const ProcRec *p = snap->find(pid);
+            const QString name = p ? c->apps.identify(*p).name : QString::number(pid);
+            head->setText(res->waitsForOthers ? QStringLiteral("\"%1\" is waiting for another process. The processes below it in the tree are the ones it waits for; ending one of them may let it continue.").arg(name)
+                          : res->anyBlocked ? QStringLiteral("\"%1\" is held up, but not by another process.").arg(name)
+                                            : QStringLiteral("\"%1\" is not waiting for another process.").arg(name));
+            refresh->setEnabled(true);
+            end->setEnabled(false);
+            delete res;
+        });
+        worker->start();
     };
     QObject::connect(refresh, &QPushButton::clicked, d, fill);
     QObject::connect(closeBtn, &QPushButton::clicked, d, &QDialog::close);
@@ -1005,7 +1168,7 @@ void analyzeWaitChain(QWidget *parent, Core &core, int pid)
             return;
         const Ident &id = c->apps.identify(*p);
         EndRequest req;
-        req.targets << Ctl::Target{p->pid, p->start, p->uid, p->name};
+        req.targets << Ctl::Target{p->pid, p->start, p->uid, p->name, p->exe, p->cgroup};
         req.title = id.name;
         req.critical = id.critical || id.sessionPart;
         req.hasSelf = p->pid == ::getpid();

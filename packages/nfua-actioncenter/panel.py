@@ -655,6 +655,11 @@ class Panel(QWidget):
         self._grab_timer.stop()
         self._clock.stop()
         self.closed_at = time.monotonic()
+        self._pix.clear()
+        self._app_pix.clear()
+        self._lay.clear()
+        self.media_pix = QPixmap()
+        crisp.clear_cache()
         super().hideEvent(e)
         self.hidden.emit()
 

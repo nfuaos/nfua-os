@@ -246,7 +246,7 @@ class Document(QObject):
     reshaped = pyqtSignal(object)          # size/picture replaced; arg = (dx, dy) shift hint or None
     history = pyqtSignal()                 # undo state, modified flag
 
-    def __init__(self, image=None, path=None, fmt=None):
+    def __init__(self, image=None, path=None, fmt=None, multi_image=False, quality=None):
         super().__init__()
         if image is None:
             image = QImage(1280, 720, F.Format_RGB32)
@@ -254,7 +254,8 @@ class Document(QObject):
         self.image = normalize(image)
         self.path = path
         self.fmt = fmt                     # format name of the file on disk
-        self.quality = None                # JPEG / WebP quality used last
+        self.quality = quality             # JPEG / WebP quality used last (100 = lossless WebP)
+        self.multi_image = bool(multi_image)
         self.undo_stack = []
         self.index = 0                     # commands [0:index] are applied
         self.saved_index = 0
@@ -714,8 +715,48 @@ def inspect_image_header(path):
             _load_fail(label, str(e))
 
 
-def load_image(path):
-    """(QImage, format name) for a file; EXIF orientation applied, first frame / page."""
+def _probe_webp(path):
+    """Inspect RIFF chunks of a WebP file: returns (is_lossless, is_animated)."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+            if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+                return False, False
+            animated = False
+            for _ in range(64):
+                ch = f.read(8)
+                if len(ch) < 8:
+                    break
+                cid, clen = struct.unpack("<4sI", ch)
+                if cid == b"VP8X" and clen >= 1:
+                    flags = f.read(1)
+                    if flags and (flags[0] & 0x02):
+                        animated = True
+                    skip = clen - 1 + (clen & 1)
+                    if skip > 0:
+                        f.seek(skip, os.SEEK_CUR)
+                    continue
+                if cid in (b"ANIM", b"ANMF"):
+                    return False, True
+                if cid == b"VP8L":
+                    return not animated, animated
+                if cid == b"VP8 ":
+                    return False, animated
+                if clen > 256 * 1024 * 1024:
+                    break
+                f.seek(clen + (clen & 1), os.SEEK_CUR)
+    except OSError:
+        pass
+    return False, False
+
+
+def webp_is_lossless(path):
+    """True when `path` is a non-animated lossless (VP8L) WebP file."""
+    return _probe_webp(path)[0]
+
+
+def load_image_info(path):
+    """(QImage, format name, info dict) for a file; EXIF orientation applied, first frame / page."""
     QImageReader.setAllocationLimit(_alloc_limit_mb())
     inspect_image_header(path)
     label = os.path.basename(path)
@@ -723,6 +764,7 @@ def load_image(path):
     r.setAutoTransform(True)
     r.setDecideFormatFromContent(True)
     fmt = bytes(r.format()).decode("ascii", "replace").lower()
+    multi = r.imageCount() > 1 or r.supportsAnimation()
     s = r.size()
     if s.isValid() and (s.width() > 0 or s.height() > 0):
         check_dimensions(s.width(), s.height(), label=label)
@@ -742,7 +784,27 @@ def load_image(path):
         exact = _tiff_straight(path, img.size())
         if exact is not None:
             img = exact
-    return normalize(img), fmt
+    quality = None
+    if fmt == "webp":
+        lossless, anim = _probe_webp(path)
+        if anim:
+            multi = True
+        elif lossless and not multi:
+            quality = 100
+    return normalize(img), fmt, {"multi_image": bool(multi), "quality": quality}
+
+
+def load_image(path):
+    """(QImage, format name) for a file; EXIF orientation applied, first frame / page."""
+    img, fmt, _info = load_image_info(path)
+    return img, fmt
+
+
+def load_document(path):
+    """Open `path` into a Document, preserving multi-image and lossless WebP metadata."""
+    img, fmt, info = load_image_info(path)
+    return Document(img, os.path.abspath(path), fmt,
+                    multi_image=info["multi_image"], quality=info["quality"])
 
 
 def _tiff_straight(path, size):

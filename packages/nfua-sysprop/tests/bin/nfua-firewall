@@ -1,0 +1,5 @@
+#!/usr/bin/python3
+# stand-in nfua-firewall (tests): records the call
+import json, os, sys
+open(os.path.join(os.environ["NFUA_SP_TOOLS_STATE"], "calls.jsonl"), "a").write(
+    json.dumps({"tool": "nfua-firewall", "argv": sys.argv[1:]}) + "\n")

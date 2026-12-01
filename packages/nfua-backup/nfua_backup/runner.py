@@ -14,7 +14,7 @@ import time
 
 from nfua_common import config, paths
 
-from . import CFG_APP, conditions, drives, engine, keyring, notify, safety, settings
+from . import CFG_APP, conditions, drives, engine, keyring, notify, safety, schedule, settings
 
 HISTORY = 30
 
@@ -170,6 +170,10 @@ def run(scheduled=False, anyway=False, out=None):
     why = safety.gate()
     if why:
         return 1, {"done": False, "why": why}
+    try:
+        schedule.migrate_legacy(settings.load())
+    except (OSError, safety.Refused, ValueError):
+        pass
     fd = take_lock()
     if fd is None:
         return 1, {"done": False, "why": "a backup is already running"}

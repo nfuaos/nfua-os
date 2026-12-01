@@ -435,6 +435,8 @@ t.ok([c for c in calls if c["op"] == "stop" and c["unit"] == "nfua-overlay-keys"
      "numbered leftovers nfua-overlay-keys-<n>)", calls)
 t.ok("--unit=nfua-overlay-keys" in starts[0]["command"] and "--description=Overlay hotkeys" in starts[0]["command"],
      "systemd-run line: the fixed name and a plain description", starts[0]["command"][:6] if starts else None)
+t.ok(starts[0].get("restart_on_failure") is True and "Restart=on-failure" in starts[0]["command"],
+     "Perf P1-11: nfua-overlay-keys unit uses Restart=on-failure with clean backoff", starts[0]["command"])
 newpid = wait(hotkeys.helper_pid, 10)
 t.ok(newpid and newpid != old, "a new helper runs (from the unit's command)", newpid)
 
@@ -620,5 +622,81 @@ time.sleep(0.6)
 t.ok(not mapped("nfua-overlay dot") and not mapped("nfua-overlay toast") and logged()[n:] == [],
      "D-Bus error fails closed: dot/toast unmapped and hotkeys ignored")
 hf.stop()
+
+# ---------------------------------------------------------------- Perf P0-1 & P1-11: zero hot-path busctl + X error handler
+print("--", "Perf P0-1 zero hot-path busctl + inotify lock + X error handler")
+bus_log = os.path.join(W, "busctl-calls.log")
+fake_bin_count = os.path.join(W, "fake-bus-count")
+os.makedirs(fake_bin_count, exist_ok=True)
+for cmd, out in (("busctl", "b false"), ("gdbus", "(false,)")):
+    p_cmd = os.path.join(fake_bin_count, cmd)
+    with open(p_cmd, "w") as f:
+        f.write('#!/bin/sh\necho "%s $*" >> "%s"\necho "%s"\n' % (cmd, bus_log, out))
+    os.chmod(p_cmd, 0o755)
+
+
+def bus_calls():
+    try:
+        with open(bus_log) as f:
+            return [ln.strip() for ln in f if ln.strip()]
+    except OSError:
+        return []
+
+
+hp = Helper({"NFUA_OVERLAY_LOCKED": None, "PATH": fake_bin_count + ":" + os.environ["PATH"]})
+t.ok(hp.seen("READY"), "perf helper ready")
+t.eq(len(bus_calls()), 1, "exactly 1 startup logind seed call", bus_calls())
+
+# Unbound key presses (e.g. game movement keys) and state writes trigger ZERO busctl forks
+for _ in range(5):
+    keys.press("w")
+    keys.press("a")
+    keys.press("space")
+write_state(replay=True, capturing=True, seq=101, event=None)
+write_state(replay=True, recording=True, capturing=True, rec_since=time.time() - 5, seq=102, event=None)
+time.sleep(0.6)
+t.eq(len(bus_calls()), 1, "Perf P0-1: unbound keys & state updates trigger ZERO busctl forks", bus_calls())
+
+# Bound hotkey triggers action with ZERO busctl forks (lock state tracked via inotify)
+n_act = len(logged())
+keys.press("alt+F7")
+t.ok(wait(lambda: "--hotkey save_replay" in logged()[n_act:]), "bound hotkey works without busctl fork")
+t.eq(len(bus_calls()), 1, "Perf P0-1: bound hotkey uses cached/inotify lock state (0 extra busctl calls)", bus_calls())
+
+# Creating lockscreen marker inotify-unmaps dot and blocks bound hotkey with 0 busctl calls
+sleeper2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+marker2 = os.path.join(marker_dir, "locked-%d" % sleeper2.pid)
+with open(marker2, "w") as f:
+    f.write(str(sleeper2.pid))
+t.ok(wait(lambda: not mapped("nfua-overlay dot"), 3.0), "inotify marker creation unmaps dot immediately")
+n_act = len(logged())
+keys.press("alt+F7")
+time.sleep(0.4)
+t.eq(logged()[n_act:], [], "inotify marker blocks bound hotkey")
+t.eq(len(bus_calls()), 1, "still 0 extra busctl calls on lock marker", bus_calls())
+os.unlink(marker2)
+sleeper2.terminate()
+sleeper2.wait(timeout=5)
+time.sleep(0.3)
+n_act = len(logged())
+keys.press("alt+F7")
+t.ok(wait(lambda: "--hotkey save_replay" in logged()[n_act:]), "inotify marker removal unlocks without restart")
+
+# Perf P1-11: transient BadWindow (dead _NET_ACTIVE_WINDOW) never crashes overlayx
+dead_w = X.XCreateSimpleWindow(gd, X.XDefaultRootWindow(gd), 0, 0, 100, 100, 0, 0, 0)
+X.XSync(gd, 0)
+atom_act = X.XInternAtom(gd, b"_NET_ACTIVE_WINDOW", 0)
+atom_win = X.XInternAtom(gd, b"WINDOW", 0)
+X.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+                              ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+X.XDestroyWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+val = ctypes.c_ulong(dead_w)
+X.XChangeProperty(gd, X.XDefaultRootWindow(gd), atom_act, atom_win, 32, 0, ctypes.byref(val), 1)
+X.XDestroyWindow(gd, dead_w)
+X.XSync(gd, 0)
+write_state(replay=True, capturing=True, seq=103, event={"text": "After BadWindow"})
+t.ok(hp.seen("TOAST After BadWindow") and hp.p.poll() is None,
+     "Perf P1-11: transient BadWindow does not crash overlayx", hp.p.poll())
+hp.stop()
 
 sys.exit(t.finish())

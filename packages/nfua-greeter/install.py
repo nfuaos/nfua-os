@@ -704,7 +704,11 @@ def self_check(p):
         home = os.path.join(p.root, "var/lib/lightdm")
         os.makedirs(home, exist_ok=True)
         cmd = ["env", "-i", "PATH=/usr/bin:/bin", "HOME=" + home, "NFUA_GREETER_CONF=" + p.conf,
-               "/usr/bin/python3", "-I", gp, "--check"]
+               "NFUA_HARNESS=" + (os.environ.get("NFUA_HARNESS") or "1")]
+        lib = _common_lib()
+        if lib:
+            cmd.append("NFUA_COMMON=" + lib)
+        cmd += ["/usr/bin/python3", "-I", gp, "--check"]
     else:
         cmd = as_user("lightdm", ["env", "-i", "PATH=/usr/bin:/bin", "HOME=/var/lib/lightdm",
                                   "/usr/bin/python3", "-I", gp, "--check"])

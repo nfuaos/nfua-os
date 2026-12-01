@@ -6,7 +6,7 @@ the root helper loads a root-owned copy of this file.
 A request (what the window sends to the helper, JSON):
     {"op": OP, "packages": [NAME...], "deb": PATH, "sha256": HEX, "token": HEX,
      "accept": {"remove": [NAME...], "downgrade": [NAME...]}}
-OP is one of OPS. There is no release upgrade, no dist-upgrade / full-upgrade and no way to change a hold.
+OP is one of OPS. There is no release upgrade, no dist-upgrade and no way to change a hold.
 """
 
 import os
@@ -24,6 +24,7 @@ OPS = {
     "purge": "Remove packages with their system-wide settings files",
     "update": "Update the named packages",
     "update-all": "Update everything that can be updated without removing anything",
+    "full-upgrade": "Update everything, allowing package replacements or removals when confirmed",
     "deb": "Install a package file (.deb)",
     "autoremove": "Remove packages that nothing needs any more (only the exact list shown)",
     "reinstall": "Install the same version again (runs its set-up again, e.g. a download that failed)",
@@ -320,7 +321,7 @@ def restore_label(op, plan=None, packages=(), note="", extra=""):
         return [e["name"] if isinstance(e, dict) else e for e in plan.get(key, [])]
     if note:
         text = note
-    elif op in ("update", "update-all"):
+    elif op in ("update", "update-all", "full-upgrade"):
         n = len(plan.get("upgrade", [])) + len(plan.get("install", []))
         text = "Update: %s" % (few(pn("upgrade") + pn("install")) if op == "update" or n <= 4 else
                                "%d packages" % n)
@@ -340,4 +341,4 @@ def restore_label(op, plan=None, packages=(), note="", extra=""):
     if extra:
         text = "%s %s" % (text, extra)
     text = " ".join(text.split())[:200]
-    return ("Update" if op in ("update", "update-all") else None), text
+    return ("Update" if op in ("update", "update-all", "full-upgrade") else None), text

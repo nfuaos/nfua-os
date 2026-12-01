@@ -266,4 +266,62 @@ r_fc = subprocess.run([sys.executable, RUN, "--hotkey", "replay"], capture_outpu
 t.ok(r_fc.returncode == 1 and "locked" in r_fc.stderr.lower(),
      "run.py --hotkey fails closed when logind is unreachable", (r_fc.returncode, r_fc.stderr))
 
+# ---------------------------------------------------------------- Perf P1-9: 5% RAM cap & <=8 GB default OFF
+print("--", "ram cap & state write-on-change")
+GB = 1024 * 1024 * 1024
+t.eq(plan.replay_ram_cap_bytes(ram_bytes=8 * GB), int(8 * GB * 0.05), "5% cap on 8 GB RAM")
+t.eq(settings.is_low_ram(ram_bytes=8 * GB), True, "8 GB counts as low RAM")
+t.eq(settings.is_low_ram(ram_bytes=4 * GB), True, "4 GB counts as low RAM")
+t.eq(settings.is_low_ram(ram_bytes=16 * GB), False, "16 GB is not low RAM")
+t.eq(settings.default_replay_at_signin(ram_bytes=8 * GB), False, "replay_at_signin defaults OFF on <= 8 GB RAM")
+t.eq(settings.defaults(ram_bytes=8 * GB)["replay_at_signin"], False, "defaults() keeps replay_at_signin OFF on 8 GB")
+
+s_bal = settings.complete({"quality": "balanced", "replay_seconds": 120})
+eff64, cap64, _ = plan.capped_replay_seconds(s_bal, ram_bytes=64 * GB)
+t.ok(not cap64 and eff64 == 120, "64 GB RAM keeps default 120 s @ 35 Mbit/s uncapped", (eff64, cap64))
+
+eff8, cap8, lim8 = plan.capped_replay_seconds(s_bal, ram_bytes=8 * GB)
+t.ok(cap8 and eff8 < 120 and int(plan.bytes_per_second(s_bal) * (eff8 + plan.SEGMENT_SECONDS)) <= lim8,
+     "8 GB RAM caps 120 s @ 35 Mbit/s within 5% RAM", (eff8, cap8, lim8))
+
+s_max = settings.complete({"quality": "custom", "bitrate": 200, "replay_seconds": 1200})
+eff_max, cap_max, lim64 = plan.capped_replay_seconds(s_max, ram_bytes=64 * GB)
+t.ok(cap_max and eff_max < 1200 and int(plan.bytes_per_second(s_max) * (eff_max + plan.SEGMENT_SECONDS)) <= lim64,
+     "64 GB RAM caps 20 min @ 200 Mbit/s within 5% RAM", (eff_max, cap_max, lim64))
+
+# ring.join single-file fast move without remux when no titles are needed
+one_src = os.path.join(JR, "single_fast.mkv")
+shutil_src = os.path.join(JR, "clip.mkv")
+import shutil as _shutil  # noqa: E402
+_shutil.copyfile(shutil_src, one_src)
+one_dst = os.path.join(JR, "single_fast_out.mkv")
+ok_fast, res_fast = ring.join([one_src], one_dst, "mkv", workdir=JR, titles=None)
+t.ok(ok_fast and os.path.isfile(one_dst) and not os.path.exists(one_src),
+     "single-file same-container join without titles moves in-place without remux", (ok_fast, res_fast))
+
+# ---------------------------------------------------------------- Perf P1-10: state.json write on change only
+from nfua_overlay import engine  # noqa: E402
+eng = engine.Engine(display="")
+eng._write_state()
+st_file = os.path.join(hotkeys.rt("state.json"))
+t.ok(os.path.isfile(st_file), "state.json created on first _write_state()")
+stat1 = os.stat(st_file)
+eng._write_state()
+eng._write_state()
+stat2 = os.stat(st_file)
+t.eq((stat1.st_ino, stat1.st_mtime_ns), (stat2.st_ino, stat2.st_mtime_ns),
+     "steady-state _write_state() does NOT rewrite state.json when unchanged", (stat1.st_ino, stat2.st_ino))
+eng.seq += 1
+eng._write_state()
+stat3 = os.stat(st_file)
+t.ok(stat3.st_ino != stat2.st_ino or stat3.st_mtime_ns != stat2.st_mtime_ns,
+     "_write_state() updates state.json when serialized state changes")
+
+# _stop_capture() resets effective_replay_seconds & replay_capped
+eng.effective_replay_seconds = 60
+eng.replay_capped = True
+eng._stop_capture()
+t.ok(eng.effective_replay_seconds is None and eng.replay_capped is False,
+     "_stop_capture() resets effective_replay_seconds and replay_capped")
+
 sys.exit(t.finish())

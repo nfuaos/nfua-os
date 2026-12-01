@@ -461,7 +461,7 @@ void DetailsTab::endCurrent(bool tree)
         return;
     const Ident &id = core.apps.identify(*p);
     Act::EndRequest req;
-    req.targets << Ctl::Target{p->pid, p->start, p->uid, p->name};
+    req.targets << Ctl::Target{p->pid, p->start, p->uid, p->name, p->exe, p->cgroup};
     req.title = tree ? QStringLiteral("%1 and the processes it started").arg(p->name) : p->name;
     req.critical = id.critical || id.sessionPart;
     req.hasSelf = p->pid == ::getpid();
@@ -477,7 +477,7 @@ void DetailsTab::contextMenu(const QPoint &pos)
         return;
     view->setCurrentIndex(idx);
     const ProcRec p = *pp;                      // by value: the snapshot moves on while the menu is open
-    const Ctl::Target target{p.pid, p.start, p.uid, p.name};
+    const Ctl::Target target{p.pid, p.start, p.uid, p.name, p.exe, p.cgroup};
     const Ident id = core.apps.identify(p);
     QMenu menu(this);
     menu.setObjectName(QStringLiteral("contextMenu"));
@@ -640,7 +640,7 @@ bool DetailsTab::testCommand(const QString &cmd, const QStringList &args)
     }
     if (!pp)
         return false;
-    const Ctl::Target target{pp->pid, pp->start, pp->uid, pp->name};
+    const Ctl::Target target{pp->pid, pp->start, pp->uid, pp->name, pp->exe, pp->cgroup};
     if (cmd == QLatin1String("select")) {
         selectPid(pid);
         return true;
@@ -653,7 +653,7 @@ bool DetailsTab::testCommand(const QString &cmd, const QStringList &args)
     if (cmd == QLatin1String("endwrongstart")) {
         // As if the PID had been reused since the list was read: the start time no longer matches.
         Act::EndRequest req;
-        req.targets << Ctl::Target{pp->pid, pp->start + 1, pp->uid, pp->name};
+        req.targets << Ctl::Target{pp->pid, pp->start + 1, pp->uid, pp->name, pp->exe, pp->cgroup};
         req.title = pp->name;
         QTimer::singleShot(0, this, [this, req] { Act::endTask(window(), core, req); });
         return true;

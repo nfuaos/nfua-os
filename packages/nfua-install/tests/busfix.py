@@ -27,7 +27,7 @@ BUS_CONF = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configur
 
 
 class Fixture:
-    def __init__(self, fx, idle=3600, name="bus"):
+    def __init__(self, fx, idle=3600, name="bus", version=None):
         self.root = fx.root
         sock = os.path.join(fx.folder, name)
         conf = os.path.join(fx.folder, name + ".conf")
@@ -39,9 +39,11 @@ class Fixture:
                                      "--print-address=1"], stdout=subprocess.PIPE, text=True,
                                     env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "XDG_RUNTIME_DIR": run})
         self.address = self.bus.stdout.readline().strip()
-        self.svc = subprocess.Popen([sys.executable, os.path.join(HERE, "svc_main.py"), "--bus", self.address,
-                                     "--root", self.root, "--stop-pid", str(os.getpid()), "--idle", str(idle)],
-                                    stdout=subprocess.PIPE, text=True, env=fx.env(NFUA_STANDIN_AS_ROOT="1"))
+        cmd = [sys.executable, os.path.join(HERE, "svc_main.py"), "--bus", self.address,
+               "--root", self.root, "--stop-pid", str(os.getpid()), "--idle", str(idle)]
+        if version:
+            cmd += ["--version", str(version)]
+        self.svc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, env=fx.env(NFUA_STANDIN_AS_ROOT="1"))
         line = self.svc.stdout.readline().strip()
         if not line.startswith("READY"):
             self.stop()

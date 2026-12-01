@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFrame
                              QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QTreeWidget, QTreeWidgetItem,
                              QVBoxLayout, QWidget)
 
-from nfua_common import assets, fmt, fonts, theme
+from nfua_common import assets, fmt, fonts, paths, theme
 from nfua_common.qt import accesskeys, filedialog, leave, widgets
 from nfua_common.qt import assets as qassets
 from nfua_common.qt import mode as qmode
@@ -41,7 +41,8 @@ PAGES = (
     ("sources", "Sources && History", "install.history"),
 )
 OP_WORDS = {"refresh": "Checking for updates", "install": "Installing", "remove": "Removing", "purge": "Removing",
-            "update": "Updating", "update-all": "Updating", "deb": "Installing the package file",
+            "update": "Updating", "update-all": "Updating", "full-upgrade": "Full system upgrade",
+            "deb": "Installing the package file",
             "autoremove": "Removing packages that are no longer needed", "undo": "Undoing an update",
             "clean": "Removing old files", "auto": "Changing automatic updates"}
 PHASE_WORDS = {"authorize": "Waiting for your password", "check": "Checking what will change",
@@ -101,7 +102,7 @@ def colours():
 
 
 def no_modal():
-    return bool(os.environ.get("NFUA_INSTALL_NO_MODAL"))
+    return bool(paths.test_env("NFUA_INSTALL_NO_MODAL"))
 
 
 class _SlotEngine(QIconEngine):
@@ -842,10 +843,16 @@ class UpdatesPage(Page):
         self.all = button("Update &all")
         self.all.setIcon(ic.icon("install.shield"))
         self.all.clicked.connect(lambda: app.update(None))
+        self.full_b = button("Full &upgrade...")
+        self.full_b.setIcon(ic.icon("install.shield"))
+        self.full_b.setToolTip("Update held-back packages (may replace or remove obsolete packages after confirmation)")
+        self.full_b.setVisible(False)
+        self.full_b.clicked.connect(lambda: app.update(None, full=True))
         self.some = button("Update &selected")
         self.some.clicked.connect(lambda: app.update(self.ticked()))
         row.addWidget(self.check)
         row.addWidget(self.all)
+        row.addWidget(self.full_b)
         row.addWidget(self.some)
         row.addStretch(1)
         self.last = label("", "dim", wrap=False)
@@ -948,8 +955,9 @@ class UpdatesPage(Page):
     def set_busy(self, text):
         self.tree.clear()
         self.note.setText(text)
-        for b in (self.all, self.some, self.review):
+        for b in (self.all, self.full_b, self.some, self.review):
             b.setEnabled(False)
+        self.full_b.setVisible(False)
         self.unneeded.setText("")
         self.review.setVisible(False)
 
@@ -1052,6 +1060,8 @@ class UpdatesPage(Page):
             lines.append("Held, they stay as they are: %s." % ", ".join(data["held"]))
         self.note.setText(" ".join(lines))
         self.all.setEnabled(p["ok"] and bool(n or p["install"]))
+        self.full_b.setVisible(bool(p["kept_back"]))
+        self.full_b.setEnabled(p["ok"] and bool(p["kept_back"]))
         self.some.setEnabled(False)
         t = data.get("last_checked")
         self.last.setText("Last checked: %s" % (fmt.datetime(t) if t else "never"))
@@ -1180,14 +1190,16 @@ TILE_PRIORITY = {
     "vkbasalt": 12,
     "prog:vkbasalt": 12,
     "prog:gpu-screen-recorder": 13,
+    "ttf-mscorefonts-installer": 14,
     "prog:chrome": 20,
     "prog:firefox": 21,
     "prog:brave": 22,
     "prog:chromium": 23,
-    "prog:discord": 24,
-    "prog:telegram": 25,
-    "prog:spotify": 26,
-    "prog:vscode": 27,
+    "prog:ungoogled-chromium": 24,
+    "prog:discord": 25,
+    "prog:telegram": 26,
+    "prog:spotify": 27,
+    "prog:vscode": 28,
     "gimp": 30,
     "inkscape": 31,
     "krita": 32,
@@ -1217,6 +1229,7 @@ _PROG_CATS = {
     "firefox": "internet",
     "brave": "internet",
     "chromium": "internet",
+    "ungoogled-chromium": "internet",
     "discord": "internet",
     "telegram": "internet",
     "signal": "internet",
@@ -1833,9 +1846,12 @@ class BrowsePage(Page):
                     action = "Installed \u2713" if p.get("installed") else (
                         "Set up..." if (p["via"] == "flathub" and not p["available"]) else "Install")
                     note = p.get("note") or (OBS_GAMECAPTURE_NOTE if p["id"] == "obs" else None)
+                    src_badge = ("Official" if (p["via"] == "flathub" and p.get("installed") and
+                                                p.get("installed") != "Flathub" and p.get("package"))
+                                 else src_map.get(p["via"], "Official"))
                     it = ensure_item(
                         key, p["title"], p.get("package") or p.get("flatpak") or "",
-                        p["about"], src_map.get(p["via"], "Official"),
+                        p["about"], src_badge,
                         {"pkg": p.get("package"), "app_id": p.get("flatpak"), "hint": p["id"], "category": nc},
                         installed=bool(p.get("installed")), action_text=action, note=note, program=p, cat=nc,
                         prog_id=p["id"], aliases=([p.get("package")] if p.get("package") else ()),
@@ -1936,8 +1952,44 @@ class BrowsePage(Page):
         items = self._build_unified_items(cats, gaming_items, ge_state)
         self.programs = {it["program"]["id"]: it["program"] for it in items if it.get("program")}
         shown = 0
-        filtered = [it for it in items if _category_matches(it["cats"], self.active_category)]
+        essential_keys = set()
+        curated_pkgs = {e["package"] for e in curated if e.get("package")}
+        if curated and self.active_category == "all":
+            self._add_section_header("Essentials")
+            _rgrid, rbucket = self._begin_tile_grid()
+            for e in curated:
+                meta = {"key": "entry:" + e["id"], "pkg": e["package"], "hint": e["id"], "aliases": (e["id"],)}
+                self._add_card(
+                    "entry:" + e["id"], e["title"], e["package"], e.get("subtitle", ""),
+                    "Recommended", {"pkg": e["package"], "hint": e["id"], "category": "office"},
+                    installed=bool(e.get("installed")), meta=meta, grid_bucket=rbucket,
+                )
+                shown += 1
+            by_k = {it["key"]: it for it in items}
+            for ek in ("steam-installer", "prog:discord", "prog:chrome", "obs-studio"):
+                it = by_k.get(ek)
+                if it is None:
+                    continue
+                essential_keys.add(ek)
+                meta = {
+                    "key": it["key"],
+                    "pkg": it["pkg_id"],
+                    "prog_id": it.get("prog_id"),
+                    "hint": it["icon_spec"].get("hint"),
+                    "aliases": tuple(sorted(it.get("aliases") or ())),
+                }
+                self._add_card(
+                    it["key"], it["title"], it["pkg_id"], it["summary"], it["source"], it["icon_spec"],
+                    installed=it["installed"], action_text=it["action_text"], note=it["note"],
+                    meta=meta, grid_bucket=rbucket,
+                )
+                shown += 1
+            essential_keys |= curated_pkgs
+        filtered = [it for it in items if _category_matches(it["cats"], self.active_category) and
+                    it["key"] not in essential_keys]
         if filtered:
+            if essential_keys and self.active_category == "all":
+                self._add_section_header("All apps")
             _grid, bucket = self._begin_tile_grid()
             for it in filtered:
                 meta = {
@@ -1951,17 +2003,6 @@ class BrowsePage(Page):
                     it["key"], it["title"], it["pkg_id"], it["summary"], it["source"], it["icon_spec"],
                     installed=it["installed"], action_text=it["action_text"], note=it["note"],
                     meta=meta, grid_bucket=bucket,
-                )
-                shown += 1
-        if curated and self.active_category == "all":
-            self._add_section_header("Recommended")
-            _rgrid, rbucket = self._begin_tile_grid()
-            for e in curated:
-                meta = {"key": "entry:" + e["id"], "pkg": e["package"], "hint": e["id"], "aliases": (e["id"],)}
-                self._add_card(
-                    "entry:" + e["id"], e["title"], e["package"], e.get("subtitle", ""),
-                    "Recommended", {"pkg": e["package"], "hint": e["id"], "category": "office"},
-                    installed=bool(e.get("installed")), meta=meta, grid_bucket=rbucket,
                 )
                 shown += 1
         self.cards_layout.addStretch(1)
@@ -2514,11 +2555,19 @@ class BrowsePage(Page):
             self.d_desc.setText(desc.strip())
             if p["via"] == "flathub":
                 self.flathub_id = p["flatpak"]
-                self.b_flathub.setVisible(p["available"] and not p["installed"])
-                self.b_setup.setVisible(not p["available"])
-                if p["installed"]:
-                    self._launch_info = applaunch.resolve_app(flatpak_id=p["flatpak"], title=p["title"])
-                    self.b_launch.setVisible(bool(self._launch_info))
+                if p.get("installed") and p.get("installed") != "Flathub" and p.get("package"):
+                    self.b_flathub.setVisible(False)
+                    self.b_setup.setVisible(False)
+                    self.b_remove.setVisible(not names.critical([p["package"]]))
+                    self._launch_info = applaunch.resolve_app([p["package"]], title=p["title"])
+                    self.b_launch.setVisible(bool(self._launch_info and (self._launch_info.get("exec")
+                                                                         or self._launch_info.get("desktop"))))
+                else:
+                    self.b_flathub.setVisible(p["available"] and not p["installed"])
+                    self.b_setup.setVisible(not p["available"] and not p["installed"])
+                    if p["installed"]:
+                        self._launch_info = applaunch.resolve_app(flatpak_id=p["flatpak"], title=p["title"])
+                        self.b_launch.setVisible(bool(self._launch_info))
             else:
                 self.b_install.setVisible(p["available"] and not p["installed"])
                 self.b_remove.setVisible(bool(p["installed"]) and bool(p.get("package")))
@@ -3793,7 +3842,9 @@ class App:
                      OP_WORDS["refresh"], after=lambda *a: (self.load_updates(), self.check_makers(), self.check_geproton()),
                      hooks_after=False)
 
-    def update(self, pkgs):
+    def update(self, pkgs, full=False):
+        if full:
+            return self.change("full-upgrade", [])
         if pkgs is None:
             return self.change("update-all", [])
         if pkgs:

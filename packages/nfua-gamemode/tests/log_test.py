@@ -82,19 +82,72 @@ def R(game, mode, avg, low=None, t0=0.0, src="log"):
             "worst_ms": None, "stutters": None, "t": t0, "source": src}
 
 
-rs = [R("a", "normal", v) for v in (300, 302, 298, 301)] + [R("a", "game", v) for v in (320, 318, 322, 321)]
-rs += [R("b", "normal", v) for v in (100, 140)] + [R("b", "game", v) for v in (120, 125)]
+rs = [R("a", "normal", v) for v in (300, 302, 298, 301, 299)] + [R("a", "game", v) for v in (320, 318, 322, 321, 319)]
+rs += [R("b", "normal", v) for v in (100, 140, 110, 130, 120)] + [R("b", "game", v) for v in (120, 125, 118, 122, 121)]
 c = mangolog.compare(rs, "a")
-t.eq(c["counts"], {"game": 4, "normal": 4}, "only the chosen game's runs are compared")
-t.eq(c["verdict"]["avg_fps"], "better", "a clear gain beyond the scatter: better")
+t.eq(c["counts"], {"game": 5, "normal": 5}, "only the chosen game's runs are compared")
+t.eq(c["verdict"]["avg_fps"], "better", "a clear gain beyond the scatter (5+ runs, t-adjusted): better")
 t.ok(c["spread"]["normal"]["avg_fps"] and c["spread"]["normal"]["avg_fps"] < 3, "spread computed", c["spread"])
 t.eq(mangolog.compare(rs, "b")["verdict"]["avg_fps"], "noise", "a gain smaller than the scatter: within noise")
 t.eq(mangolog.compare(rs, "a")["verdict"]["low1_fps"], "more runs", "no values: more runs needed")
-rs2 = [R("a", "normal", 300), R("a", "game", 310)]
-t.eq(mangolog.compare(rs2)["verdict"]["avg_fps"], "more runs", "one run of each: more runs needed")
-w = [R("a", "normal", v) for v in (300, 301, 299)] + [R("a", "game", v) for v in (280, 281, 279)]
+rs4 = [R("a", "normal", v) for v in (300, 301, 299, 300)] + [R("a", "game", v) for v in (350, 351, 349, 350)]
+t.eq(mangolog.compare(rs4)["verdict"]["avg_fps"], "more runs", "fewer than 5 runs per side: more runs needed")
+w = [R("a", "normal", v) for v in (300, 301, 299, 300, 300)] + [R("a", "game", v) for v in (280, 281, 279, 280, 280)]
 t.eq(mangolog.compare(w)["verdict"]["avg_fps"], "worse", "a clear loss: worse")
-t.eq(mangolog.games(rs), [("a", 8), ("b", 4)], "games, most runs first")
+
+# Student's t critical value + multiple-metric Holm-Bonferroni adjustment (P1-26)
+t.ok(abs(mangolog.t_crit(0.05, 1) - 12.7062) < 0.001, "t_crit(0.05, df=1)")
+t.ok(abs(mangolog.t_crit(0.05, 4) - 2.7764) < 0.001, "t_crit(0.05, df=4)")
+t.ok(abs(mangolog.t_crit(0.05, 8) - 2.3060) < 0.001, "t_crit(0.05, df=8)")
+# Difference ~2.12 * SE at df=8: flat 2*SE would falsely say "better", exact t(df=8)=2.306 says "noise"
+# normal: mean=100, sd=10 (n=5 -> v=20); game: mean=113.4, sd=10 (n=5 -> v=20); SE=sqrt(40)=6.3245; t=2.119 < 2.306
+border = ([R("t", "normal", v) for v in (90, 95, 100, 105, 110)]
+          + [R("t", "game", v) for v in (103.4, 108.4, 113.4, 118.4, 123.4)])
+# note: stdev([90,95,100,105,110]) = 7.9057, SE=5.0, t = 13.4/5 = 2.68 -> scale diff for t=2.12: diff=10.6
+border = ([R("t", "normal", v) for v in (90, 95, 100, 105, 110)]
+          + [R("t", "game", v) for v in (100.6, 105.6, 110.6, 115.6, 120.6)])
+t.eq(mangolog.compare(border, "t")["verdict"]["avg_fps"], "noise",
+     "2.12 * SE at df=8: rejected by Student's t critical value (not 2*SE)")
+
+# Multiple-metric Holm-Bonferroni adjustment: 5 metrics tested; one borderline p~0.03 is noise at alpha/5=0.01
+def RM(mode, vals):
+    return {"game": "m", "mode": mode, "t": 0.0, "source": "log",
+            "avg_fps": vals[0], "low1_fps": vals[1], "low01_fps": vals[2], "worst_ms": vals[3], "stutters": vals[4]}
+# avg_fps has t ~ 2.68 (p ~ 0.028 < 0.05, > 0.01); other 4 metrics identical means -> 5 tested metrics
+multi = ([RM("normal", (100 + d, 80 + d, 60 + d, 20 + d * 0.1, 10 + d * 0.1)) for d in (-10, -5, 0, 5, 10)]
+         + [RM("game", (113.4 + d, 80 + d, 60 + d, 20 + d * 0.1, 10 + d * 0.1)) for d in (-10, -5, 0, 5, 10)])
+t.eq(mangolog.compare(multi, "m")["verdict"]["avg_fps"], "noise",
+     "multiple metrics (5 tested): Holm-Bonferroni rejects borderline p~0.028 > 0.01")
+
+# Mid-run mode switch rejection across the whole run window (P1-26)
+M = tempfile.mkdtemp(prefix="nfua-gamemode-mixtest-")
+atexit.register(shutil.rmtree, M, True)
+D0 = D; D = M
+# 60s run: 1500 frames * 40ms = 60s
+write("mixgame_2026-11-18_10-00-00.csv", [40.0] * 1500)
+write("mixgame_2026-11-18_11-00-00.csv", [40.0] * 1500)
+D = D0
+t_run1 = time.mktime(time.strptime("2026-11-18 10-00-00", "%Y-%m-%d %H-%M-%S"))
+t_run2 = time.mktime(time.strptime("2026-11-18 11-00-00", "%Y-%m-%d %H-%M-%S"))
+# Mode switched at t_run1 + 25s (mid-run!), stayed constant throughout run2
+mid_switch = lambda when: "game" if when >= t_run1 + 25 else "normal"
+rs_mix = mangolog.runs(M, mid_switch)
+t.eq([r["id"] for r in rs_mix], ["mixgame_2026-11-18_11-00-00.csv"],
+     "mid-run Game Mode switch excludes contaminated run", [r["id"] for r in rs_mix])
+# Also test core.mode_at.between directly with a journal file
+jpath = os.path.join(M, "modes.log")
+with open(jpath, "w") as f:
+    f.write("%.3f on {}\n%.3f off {}\n" % (t_run1 + 25, t_run2 - 10))
+import core as _core_mod
+old_modes_path = _core_mod.modes_path
+_core_mod.modes_path = lambda: jpath
+try:
+    rs_j = mangolog.runs(M, _core_mod.mode_at)
+finally:
+    _core_mod.modes_path = old_modes_path
+t.eq([r["id"] for r in rs_j], ["mixgame_2026-11-18_11-00-00.csv"],
+     "core.mode_at.between rejects mid-run switch and keeps clean run", [r["id"] for r in rs_j])
+t.eq(mangolog.games(rs), [("a", 10), ("b", 10)], "games, most runs first")
 seq = []
 done = []
 for _ in range(7):

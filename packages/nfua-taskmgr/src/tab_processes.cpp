@@ -83,13 +83,14 @@ void ProcessesTab::endNode(const Node *n)
         req.group = req.targets.size() > 1;
         if (n->section == SecApps && !n->partial)
             req.windows = n->winIds;
-        // New same-named processes are swept too (fork bombs that detach from their parent),
-        // but never by an interpreter's name unless the group already looks like a bomb.
-        for (const Ctl::Target &t : std::as_const(req.targets))
-            if (!Apps::isInterpreter(t.name) || req.targets.size() > 50)
-                req.sweepNames.insert(t.name);
-        if (!req.group)
-            req.sweepNames.clear();
+        // New same-named processes are swept ONLY for bomb-shaped groups (>= 20 members,
+        // or > 50 for interpreters) and even then strictly matched by exe + cgroup + start time.
+        const bool bombShaped = req.targets.size() >= 20;
+        if (req.group && bombShaped) {
+            for (const Ctl::Target &t : std::as_const(req.targets))
+                if (!Apps::isInterpreter(t.name) || req.targets.size() > 50)
+                    req.sweepNames.insert(t.name);
+        }
     }
     Act::endTask(window(), core, req);
 }

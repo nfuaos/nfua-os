@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
+from nfua_common import paths
 from nfua_install import gate
 
 API_URL = "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases/latest"
@@ -69,7 +70,7 @@ def _downloads_dir():
 def compat_dirs(home=None, env=None):
     """All detected Steam compatibilitytools.d folders (deduplicated by realpath)."""
     e = os.environ if env is None else env
-    override = e.get("NFUA_INSTALL_COMPAT_DIR")
+    override = paths.test_env("NFUA_INSTALL_COMPAT_DIR", environ=e)
     if override:
         return [os.path.abspath(os.path.expanduser(override))]
     h = os.path.expanduser("~") if home is None else home
@@ -87,7 +88,7 @@ def compat_dirs(home=None, env=None):
 def target_compat_dir(home=None, env=None):
     """Where new GE-Proton builds are extracted (~/.steam/root/compatibilitytools.d or existing Steam dir)."""
     e = os.environ if env is None else env
-    override = e.get("NFUA_INSTALL_COMPAT_DIR")
+    override = paths.test_env("NFUA_INSTALL_COMPAT_DIR", environ=e)
     if override:
         return os.path.abspath(os.path.expanduser(override))
     existing = compat_dirs(home=home, env=e)
@@ -162,7 +163,7 @@ def newer(installed_ver, latest_ver):
 def _effective_hosts(api_url, hosts):
     h = set(ALLOWED_HOSTS if hosts is None else hosts)
     pu = urlparse(api_url or "")
-    if pu.hostname in ("localhost", "127.0.0.1") and hosts is None:
+    if pu.hostname in ("localhost", "127.0.0.1") and hosts is None and paths.allow_test_switches():
         h |= {"localhost", "127.0.0.1"}
     return h
 
@@ -234,7 +235,7 @@ def latest_release(api_url=None, hosts=None):
     why = gate.refusal()
     if why:
         raise Problem(why)
-    url = api_url or os.environ.get("NFUA_INSTALL_GEPROTON_API") or API_URL
+    url = api_url or paths.test_env("NFUA_INSTALL_GEPROTON_API") or API_URL
     eff_hosts = _effective_hosts(url, hosts)
     with _get(url, eff_hosts, headers={"Accept": "application/vnd.github+json"}) as resp:
         try:
@@ -397,7 +398,7 @@ def install(release=None, api_url=None, hosts=None, compat_dir=None, on_progress
     if why:
         raise Problem(why)
     dest_parent = compat_dir or target_compat_dir(home=home, env=env)
-    eff_hosts = _effective_hosts(api_url or os.environ.get("NFUA_INSTALL_GEPROTON_API") or API_URL, hosts)
+    eff_hosts = _effective_hosts(api_url or paths.test_env("NFUA_INSTALL_GEPROTON_API") or API_URL, hosts)
     rel = release or latest_release(api_url=api_url, hosts=hosts)
     _check_url(rel["tarball_url"], eff_hosts)
     _check_url(rel["sha512_url"], eff_hosts)

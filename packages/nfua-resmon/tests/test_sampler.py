@@ -199,4 +199,124 @@ ch = details.children(tree, 100)
 t.eq(sorted(ch), [101, 102, 103], "end tree: every descendant")
 t.ok(ch.index(102) < ch.index(101), "end tree: children before their parents")
 t.eq(socket.AF_INET6, 10, "family number used for IPv6")
+
+# high-FD rolling window in _files(): caps per-tick syscalls, discovers all FDs, pins active FDs
+P2 = os.path.join(base, "proc_highfd")
+S2 = os.path.join(base, "sys_highfd")
+fp.system(P2, S2, cpu=(100, 0, 100, 800, 0, 0, 0, 0), cores=[(50, 0, 50, 400, 0, 0, 0, 0)] * 2,
+          mem=MEM, majfault=0, disk={"sda": (0, 0, 0, 0, 0, 0, 0)}, net={"lo": (0, 0), "eth0": (0, 0)})
+N_FDS = 600
+fp.proc(P2, 20, "highfd", start=900, io=(0, 0))
+fd_dir = os.path.join(P2, "20", "fd")
+fdi_dir = os.path.join(P2, "20", "fdinfo")
+os.makedirs(fdi_dir, exist_ok=True)
+target_dir = os.path.join(base, "fd_targets")
+os.makedirs(target_dir, exist_ok=True)
+for i in range(N_FDS):
+    os.symlink(os.path.join(target_dir, "f%d.dat" % i), os.path.join(fd_dir, str(i)))
+    fp.w(os.path.join(fdi_dir, str(i)), "pos:\t0\nflags:\t0100000\n")
+
+dir_order = os.listdir(fd_dir)
+active_a, active_b = dir_order[5], dir_order[400]
+active_paths = {os.path.join(target_dir, "f%s.dat" % active_a),
+                os.path.join(target_dir, "f%s.dat" % active_b)}
+idle_fd = dir_order[10]
+idle_key = (20, 900, int(idle_fd), os.path.join(target_dir, "f%s.dat" % idle_fd))
+
+s_fd = sampler.Sampler(root=P2, sys_root=S2, ncpu=2)
+s_fd.tick(("procs", "io", "files"), now=100.0)
+
+real_open = os.open
+real_readlink = os.readlink
+discovered = set()
+max_readlinks = 0
+max_opens = 0
+active_always_probed = True
+active_always_reported = True
+idle_hist_fresh = True
+
+for k in range(1, 9):
+    fp.proc(P2, 20, "highfd", start=900, io=(k * 4096, 0))
+    for afd in (active_a, active_b):
+        fp.w(os.path.join(fdi_dir, afd), "pos:\t%d\nflags:\t0100000\n" % (k * 4096))
+    probed = []
+    dir_opens = [0]
+
+    def _cnt_readlink(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None:
+            probed.append(path)
+        return real_readlink(path, *args, **kwargs)
+
+    def _cnt_open(path, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None:
+            dir_opens[0] += 1
+        return real_open(path, *args, **kwargs)
+
+    os.readlink = _cnt_readlink
+    os.open = _cnt_open
+    try:
+        s_fd.tick(("procs", "io", "files"), now=100.0 + k)
+    finally:
+        os.readlink = real_readlink
+        os.open = real_open
+
+    max_readlinks = max(max_readlinks, len(probed))
+    max_opens = max(max_opens, dir_opens[0])
+    discovered.update(probed)
+    if k == 3:
+        t.eq(len(discovered), N_FDS, "high-FD rolling scan discovers all 600 FDs across 3 ticks")
+        t.eq(sum(1 for key in s_fd._file_pos if key[0] == 20), N_FDS,
+             "high-FD rolling scan keeps all 600 tracked positions across rotation")
+        t.eq(sum(1 for key in s_fd.file_hist if key[0] == 20), N_FDS,
+             "high-FD rolling scan keeps all 600 file_hist entries across rotation")
+    if idle_key in s_fd.file_hist:
+        if s_fd.file_hist[idle_key][-1][0] != 100.0 + k:
+            idle_hist_fresh = False
+    if k >= 6:
+        if active_a not in probed or active_b not in probed:
+            active_always_probed = False
+        seen_files = {r["file"] for r in s_fd.file_activity if r["pid"] == 20 and r["read_bps"] > 0}
+        if not active_paths.issubset(seen_files):
+            active_always_reported = False
+
+t.ok(max_readlinks <= sampler.FD_BATCH + 2,
+     "high-FD per-tick readlink() calls capped (%d <= %d)" % (max_readlinks, sampler.FD_BATCH + 2))
+t.ok(max_opens <= sampler.FD_BATCH + 2,
+     "high-FD per-tick dir_fd open() calls capped (%d <= %d)" % (max_opens, sampler.FD_BATCH + 2))
+t.ok(idle_hist_fresh, "carried-forward idle FDs keep file_hist timestamp fresh every tick")
+t.ok(active_always_probed, "active FDs (>0 rate) are probed every tick regardless of rolling cursor")
+t.ok(active_always_reported, "active FDs appear in file_activity with read_bps > 0 every tick")
+
+shutil.rmtree(os.path.join(P2, "20"))
+s_fd.tick(("procs", "io", "files"), now=120.0)
+s_fd.tick(("procs", "io", "files"), now=125.0)
+t.ok((20, 900) not in s_fd._fd_cursor, "_fd_cursor is pruned when process exits")
+t.eq(sum(1 for key in s_fd.file_hist if key[0] == 20), 0, "file_hist pruned when process exits")
+
+# <= 256 FDs: scans every FD every tick and stores no cursor
+fp.proc(P2, 21, "smallfd", start=901, io=(0, 0))
+fd21 = os.path.join(P2, "21", "fd")
+fdi21 = os.path.join(P2, "21", "fdinfo")
+os.makedirs(fdi21, exist_ok=True)
+for i in range(16):
+    os.symlink(os.path.join(target_dir, "s%d.dat" % i), os.path.join(fd21, str(i)))
+    fp.w(os.path.join(fdi21, str(i)), "pos:\t0\nflags:\t0100000\n")
+s_fd.tick(("procs", "io", "files"), now=130.0)
+fp.proc(P2, 21, "smallfd", start=901, io=(4096, 0))
+small_probed = []
+small_opens = [0]
+os.readlink = lambda path, *a, **kw: (small_probed.append(path) if kw.get("dir_fd") is not None else None,
+                                      real_readlink(path, *a, **kw))[1]
+os.open = lambda path, *a, **kw: (small_opens.__setitem__(0, small_opens[0] + 1)
+                                  if kw.get("dir_fd") is not None else None,
+                                  real_open(path, *a, **kw))[1]
+try:
+    s_fd.tick(("procs", "io", "files"), now=131.0)
+finally:
+    os.readlink = real_readlink
+    os.open = real_open
+t.eq(len(small_probed), 16, "<= 256 FDs scans all FDs every tick")
+t.eq(small_opens[0], 16, "<= 256 FDs opens all fdinfo entries every tick")
+t.ok((21, 901) not in s_fd._fd_cursor, "<= 256 FDs leaves no rolling cursor")
+
 sys.exit(t.finish())

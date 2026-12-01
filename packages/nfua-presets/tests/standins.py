@@ -199,7 +199,7 @@ def make(top, desktop_has_set=True, osd=True, gpu="nvidia"):
     env = {k: v for k, v in os.environ.items() if not automation.is_marker(k) and not k.startswith("NFUA_PRESETS_")}
     env.update(HOME=home, XDG_CONFIG_HOME=cfg, XDG_STATE_HOME=os.path.join(home, ".local", "state"),
                XDG_DATA_HOME=os.path.join(home, ".local", "share"), XDG_CACHE_HOME=os.path.join(home, ".cache"),
-               NFUA_PRESETS_FENCE=top, NFUA_PRESETS_REFRESH="160",
+               NFUA_PRESETS_FENCE=top, NFUA_PRESETS_REFRESH="160", NFUA_PRESETS_VRR="1",
                PATH=os.path.join(home, ".local", "bin") + ":/usr/bin:/bin")
     env.pop("NFUA_GPU_ROOT", None)
     if gpu:

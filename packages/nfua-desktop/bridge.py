@@ -18,6 +18,7 @@ What is different from an Explorer window, and why:
 import getpass
 import json
 import os
+import re
 import socket
 import sys
 
@@ -393,6 +394,162 @@ def all_trash_dirs():
         return XT.trash_dirs()
 
 
+# Remote / network filesystem types and mount paths that must NEVER be stat()-ed or probed
+# on a background timer (Perf P1-16).
+REMOTE_FS = frozenset({
+    "cifs", "smb", "smb3", "smbfs", "nfs", "nfs3", "nfs4",
+    "fuse.sshfs", "sshfs", "fuse.gvfsd-fuse", "gvfsd-fuse",
+    "fuse.rclone", "rclone", "fuse.curlftpfs", "curlftpfs",
+    "9p", "davfs", "davfs2", "fuse.davfs", "afs", "ncpfs",
+    "ceph", "fuse.ceph", "glusterfs", "fuse.glusterfs",
+    "lustre", "ocfs2", "gfs2", "fuse.s3fs", "s3fs", "fuse.gcsfuse",
+    "autofs",
+})
+_REMOTE_FS_PREFIXES = ("fuse.gvfs", "nfs", "smb", "cifs")
+_PSEUDO_FS = frozenset({
+    "proc", "sysfs", "tmpfs", "devtmpfs", "cgroup2", "fuse.portal",
+    "squashfs", "overlay", "devpts", "securityfs", "pstore", "efivarfs",
+    "hugetlbfs", "mqueue", "debugfs", "tracefs", "configfs", "fusectl",
+    "bpf", "binfmt_misc", "ramfs", "rpc_pipefs", "nfsd",
+})
+
+
+def _unescape_mount(s):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+
+
+def is_remote_fstype(fstype):
+    """Return True if FSTYPE represents a network, remote, GVFS, or automount filesystem."""
+    fs = (fstype or "").strip().lower()
+    if not fs:
+        return False
+    net_fs = {str(x).lower() for x in getattr(core, "NET_FS", ())}
+    return fs in REMOTE_FS or fs in net_fs or fs.startswith(_REMOTE_FS_PREFIXES)
+
+
+def _path_under_prefix(path, prefix):
+    p = os.path.normpath(path)
+    r = os.path.normpath(prefix)
+    if r == "/":
+        return False
+    return p == r or p.startswith(r + "/")
+
+
+def is_remote_mount_path(path, remote_mounts=()):
+    """Pure string check (no stat) for known remote/GVFS mount prefixes and mounted remote roots."""
+    if not path:
+        return False
+    p = os.path.normpath(path)
+    if p == "/mnt/desktop" or p.startswith("/mnt/desktop/"):
+        return True
+    if p.startswith("/run/user/") and (p.endswith("/gvfs") or "/gvfs/" in p):
+        return True
+    if p.endswith("/.gvfs") or "/.gvfs/" in p:
+        return True
+    return any(_path_under_prefix(p, rmp) for rmp in remote_mounts if rmp)
+
+
+def _mount_tables(mounts_path=None, drive_roots=None):
+    """Return (local_mounts, remote_mounts) without stat()-ing any mount point."""
+    roots = tuple(drive_roots if drive_roots is not None
+                  else getattr(XT, "DRIVE_ROOTS", ("/run/media/", "/media/", "/mnt/")))
+    if mounts_path is None:
+        try:
+            import exwire
+            fake = exwire.env("FAKE_DRIVES")
+        except Exception:
+            fake = ""
+        if fake:
+            try:
+                with open(fake, encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                return [], set()
+            remote = {os.path.normpath(d["mount"]) for d in data.get("network", []) if d.get("mount")}
+            local = []
+            for d in data.get("local", []):
+                mp = d.get("mount")
+                if not mp or not d.get("mounted", True):
+                    continue
+                if is_remote_fstype(d.get("fstype", "")) or is_remote_mount_path(mp, remote):
+                    remote.add(os.path.normpath(mp))
+                    continue
+                if mp not in local:
+                    local.append(mp)
+            return local, remote
+    path = mounts_path if mounts_path is not None else getattr(XT, "MOUNTS", "/proc/self/mounts")
+    if path == "/proc/self/mounts":
+        try:
+            import devices
+            if devices.in_test():
+                return [], set()
+        except Exception:
+            pass
+    remote = set()
+    candidates = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mp = _unescape_mount(parts[1])
+                fs = parts[2]
+                if is_remote_fstype(fs) or is_remote_mount_path(mp):
+                    remote.add(os.path.normpath(mp))
+                elif fs.lower() not in _PSEUDO_FS and any(mp.startswith(r) for r in roots):
+                    candidates.append(mp)
+    except OSError:
+        return [], set()
+    local = []
+    for mp in candidates:
+        if is_remote_mount_path(mp, remote) or mp in local:
+            continue
+        local.append(mp)
+    return local, remote
+
+
+def _dir_has_items(folder):
+    try:
+        with os.scandir(folder) as it:
+            return next(it, None) is not None
+    except OSError:
+        return False
+
+
+def local_trash_dirs(mounts_path=None, home=None, uid=None, drive_roots=None):
+    """Return only local Recycle Bin directories (~/.local/share/Trash + local drives' .Trash).
+    Never stats or probes network / remote / GVFS mounts."""
+    base_home = core.HOME if home is None else home
+    uid = os.getuid() if uid is None else uid
+    local_mounts, remote_mounts = _mount_tables(mounts_path=mounts_path, drive_roots=drive_roots)
+    dirs = []
+    home_trash = os.path.join(base_home, ".local/share/Trash")
+    if not is_remote_mount_path(home_trash, remote_mounts):
+        dirs.append(home_trash)
+    for mp in local_mounts:
+        for cand in (os.path.join(mp, f".Trash-{uid}"), os.path.join(mp, ".Trash", str(uid))):
+            if os.path.isdir(os.path.join(cand, "files")):
+                dirs.append(cand)
+    return dirs
+
+
+def local_trash_full(mounts_path=None, home=None, uid=None, drive_roots=None):
+    """True when ~/.local/share/Trash or any local mount's .Trash has items.
+    Never stats or probes network / remote / GVFS mounts."""
+    base_home = core.HOME if home is None else home
+    uid = os.getuid() if uid is None else uid
+    local_mounts, remote_mounts = _mount_tables(mounts_path=mounts_path, drive_roots=drive_roots)
+    home_files = os.path.join(base_home, ".local/share/Trash", "files")
+    if not is_remote_mount_path(home_files, remote_mounts) and _dir_has_items(home_files):
+        return True
+    for mp in local_mounts:
+        for cand in (os.path.join(mp, f".Trash-{uid}"), os.path.join(mp, ".Trash", str(uid))):
+            if _dir_has_items(os.path.join(cand, "files")):
+                return True
+    return False
+
+
 def make_special(ident, names=None):
     name, icon_name, tname = SPECIAL[ident]
     name = (names or {}).get(SPECIAL_KEYS[ident]) or name
@@ -510,6 +667,13 @@ class Host(EX.ExplorerWindow):
             result = self.filter_entries(result)
         super()._loaded(gen, path, result, select, scroll)
         self.model.thumbs = True
+        trash_ent = next((e for e in result if e.path == "::trash"), None)
+        if trash_ent is not None:
+            for r, e in enumerate(self.model.rows):
+                if e.path == "::trash" and e.icon != trash_ent.icon:
+                    e.icon = trash_ent.icon
+                    idx = self.model.index(r, 0)
+                    self.model.dataChanged.emit(idx, idx)
 
     # ------------------------------------------------------------ nothing opens in here
     def navigate(self, loc, record=True, select=None):
@@ -651,8 +815,11 @@ class Host(EX.ExplorerWindow):
         if self.desk is not None and free and os.path.lexists(target) and not os.path.lexists(e.path):
             self.desk.note_rename(e.name, new)          # the icon keeps its place under the new name
 
-    def refresh_trash_icon(self):
-        full = EF.FeatureMixin._trash_full()
+    def refresh_trash_icon(self, local_only=False):
+        if local_only:
+            full = local_trash_full() or bool(getattr(XT, "_net_full", {}).get("value", False))
+        else:
+            full = EF.FeatureMixin._trash_full()
         for r, e in enumerate(self.model.rows):
             if e.path == "::trash":
                 want = "trash_full" if full else "trash_empty"

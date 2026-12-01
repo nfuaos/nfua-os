@@ -152,6 +152,14 @@ def explorer_cfg():
 
 
 # ------------------------------------------------------------------ the dialog's own settings
+def _utf8_ok(text):
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 class Settings:
     """~/.config/nfua/filedialog/config.json (fdwire.config_file) through nfua_common.config (changed keys only)."""
     DEFAULTS = {"view": "details", "size": list(DEFAULT_SIZE), "save_collapsed": False,
@@ -172,14 +180,14 @@ class Settings:
 
     def remember(self, app_id, folder, name=None):
         key = app_id or "-"
-        lf = dict(self.get("last_folder") or {})
-        if folder:
+        if folder and _utf8_ok(folder):
+            lf = dict(self.get("last_folder") or {})
             lf.pop(key, None)
             lf[key] = folder
             while len(lf) > 200:
                 lf.pop(next(iter(lf)))
             self.set("last_folder", lf)
-        if name:
+        if name and _utf8_ok(name):
             names = dict(self.get("names") or {})
             lst = [n for n in names.get(key, []) if n != name]
             names[key] = ([name] + lst)[:12]
@@ -356,6 +364,8 @@ class Chooser(EX.ExplorerWindow):
         self._done = False
         self._typed = None                    # patterns typed in the name box ("*.py")
         self.name_edited = False              # True only when user manually edited the File name box
+        self._from_selection = False          # True while File name holds text populated from selection
+        self._setting_name = False
         self._booting = True
         self._foreign = None
         self.t_built = None
@@ -433,6 +443,7 @@ class Chooser(EX.ExplorerWindow):
         self.name = Field(editable=True)
         self.name.lineEdit().returnPressed.connect(self.accept)
         self.name.lineEdit().textEdited.connect(self._name_typed)
+        self.name.lineEdit().textChanged.connect(self._name_changed)
         self.name_label.setBuddy(self.name)
         for n in (self.store.get("names") or {}).get(r.app_id or "-", []) if r.mode in (C.OPEN, C.SAVE) else []:
             self.name.addItem(n)
@@ -525,7 +536,7 @@ class Chooser(EX.ExplorerWindow):
             alt_n = QShortcut(QKeySequence("Alt+N"), self)  # the box (one owner: the label has no N)
             alt_n.activated.connect(lambda: self.name_label.event(QEvent(QEvent.Type.Shortcut)))
         if r.mode == C.SAVE and r.current_name:
-            self.name.setEditText(r.current_name)
+            self._set_name_text(r.current_name)
         if r.mode == C.SAVE:
             QTimer.singleShot(0, self._select_stem)
 
@@ -629,8 +640,7 @@ class Chooser(EX.ExplorerWindow):
         if self._typed and C.is_pattern(text) and not text.startswith('"'):
             return
         if text:
-            self.name.setEditText("")
-            self.name_edited = False
+            self._set_name_text("")
 
     def new_folder(self):
         """"New folder" / Ctrl+Shift+N: only in a folder; elsewhere (This PC, Quick access, Network,
@@ -649,27 +659,31 @@ class Chooser(EX.ExplorerWindow):
         """Double-click: a folder (or drive, link to a folder) is entered; a file is chosen."""
         if e is None:
             return
-        if e.is_dir or e.path.startswith(("smb://", "::search:")) or (self.loc and self.loc[0] == "trash"):
+        if e.is_dir or EX.DV.is_uri(e.path) or e.path.startswith("::search:") or (self.loc and self.loc[0] == "trash"):
             return super().open_entry(e)
         if self.req.mode in (C.FOLDER, C.SAVE_FILES):
             return
         if self.req.mode == C.OPEN:
             self._finish_paths([e.path])
         else:
-            self.name.setEditText(e.name)
-            self.name_edited = False
+            self._set_name_text(e.name)
             self.accept()
 
     def open_selected(self):
         """Enter in the file list: one folder is entered; files are chosen."""
+        if self.loc and self.loc[0] == "trash":
+            return
         entries = self.selected_entries()
         dirs = [e for e in entries if e.is_dir]
         if len(entries) == 1 and dirs:
-            return self.navigate(("dir", dirs[0].path))
+            return self.open_entry(dirs[0])
         if self.req.mode == C.OPEN:
-            files = [e.path for e in entries if not e.is_dir]
-            if files:
-                self._finish_paths(files if self.req.multiple else files[:1])
+            files = [e for e in entries if not e.is_dir and not e.path.startswith("::")]
+            if len(files) == 1 and EX.DV.is_uri(files[0].path):
+                return self.open_entry(files[0])
+            paths = [e.path for e in files if not EX.DV.is_uri(e.path)]
+            if paths:
+                self._finish_paths(paths if self.req.multiple else paths[:1])
             return
         self.accept()
 
@@ -721,12 +735,28 @@ class Chooser(EX.ExplorerWindow):
         self._apply_type_filter()
 
     # ---------------------------------------------------------------- the name box
+    def _set_name_text(self, text, from_selection=False):
+        self._setting_name = True
+        try:
+            self.name.setEditText(text)
+        finally:
+            self._setting_name = False
+        self.name_edited = False
+        self._from_selection = from_selection
+
     def _name_typed(self, _text):
         self._user_typed = True
         self.name_edited = True
+        self._from_selection = False
+
+    def _name_changed(self, _text):
+        if not self._setting_name:
+            self._from_selection = False
 
     def _selection_to_name(self):
         if self.name.lineEdit().hasFocus():
+            return
+        if self.loc and self.loc[0] == "trash":
             return
         entries = [e for e in self.selected_entries() if not e.path.startswith("::")]
         here = self.current_dir()
@@ -736,19 +766,19 @@ class Chooser(EX.ExplorerWindow):
         if mode in (C.FOLDER, C.SAVE_FILES):
             dirs = [e for e in entries if e.is_dir]
             if len(dirs) == 1:
-                self.name.setEditText(dirs[0].name)
-                self.name_edited = False
+                self._set_name_text(dirs[0].name, from_selection=True)
             return
         files = [e for e in entries if not e.is_dir]
         if not files:
+            if mode == C.OPEN and self._from_selection and not self._typed:
+                self._set_name_text("", from_selection=False)
             return
         if mode == C.SAVE:
-            self.name.setEditText(files[0].name)
+            self._set_name_text(files[0].name, from_selection=True)
         elif len(files) == 1 or not self.req.multiple:
-            self.name.setEditText(files[0].name)
+            self._set_name_text(files[0].name, from_selection=True)
         else:
-            self.name.setEditText(" ".join('"%s"' % e.name for e in files))
-        self.name_edited = False
+            self._set_name_text(C.format_names([e.name for e in files]), from_selection=True)
 
     # ---------------------------------------------------------------- accepting
     def _folder(self):
@@ -757,10 +787,25 @@ class Chooser(EX.ExplorerWindow):
     def accept(self):
         if self._done:
             return
+        if self.loc and self.loc[0] == "trash" and not self.name_edited:
+            QApplication.beep()
+            return
         r, text = self.req, self.name.currentText().strip()
         folder = self._folder()
+        entries = [e for e in self.selected_entries() if not e.path.startswith("::")]
+        if not self.name_edited and self._from_selection and entries:
+            if r.mode in (C.FOLDER, C.SAVE_FILES):
+                dirs = [e.path for e in entries if e.is_dir]
+                if len(dirs) == 1:
+                    return self._finish_folder(dirs[0])
+            elif r.mode == C.OPEN:
+                dirs = [e for e in entries if e.is_dir]
+                if len(entries) == 1 and dirs:
+                    return self.open_entry(dirs[0])
+                files = [e.path for e in entries if not e.is_dir]
+                if files:
+                    return self._finish_paths(files if r.multiple else files[:1])
         if not text:
-            entries = [e for e in self.selected_entries() if not e.path.startswith("::")]
             if r.mode in (C.FOLDER, C.SAVE_FILES):
                 dirs = [e.path for e in entries if e.is_dir]
                 if len(dirs) == 1:
@@ -771,16 +816,21 @@ class Chooser(EX.ExplorerWindow):
             if r.mode == C.OPEN:
                 dirs = [e for e in entries if e.is_dir]
                 if len(entries) == 1 and dirs:
-                    return self.navigate(("dir", dirs[0].path))
+                    return self.open_entry(dirs[0])
                 files = [e.path for e in entries if not e.is_dir]
                 if files:
                     return self._finish_paths(files if r.multiple else files[:1])
             QApplication.beep()
             return
-        if folder is None and (not self.name_edited or (not os.path.isabs(os.path.expanduser(text)) and not text.startswith("file://"))):
-            if r.mode == C.SAVE:
+        if folder is None:
+            if r.mode == C.SAVE and (not self.name_edited or (not os.path.isabs(os.path.expanduser(text)) and not text.startswith("file://"))):
                 return self._error("You can't save here. Please choose another location.")
-            folder = core.HOME
+            is_pat = r.mode in (C.OPEN, C.SAVE) and C.is_pattern(text) and not text.startswith('"')
+            is_abs = self.name_edited and (os.path.isabs(os.path.expanduser(text)) or text.startswith("file://"))
+            if not is_pat and not is_abs:
+                if r.mode in (C.FOLDER, C.SAVE_FILES):
+                    return self._error("%s\nPath does not exist.\nCheck the path and try again." % text)
+                return self._error("%s\nFile not found.\nCheck the file name and try again." % text)
         what = C.interpret(text, folder, r.mode, self.current_filter(), r.multiple, allow_path=self.name_edited)
         kind = what[0]
         if kind == "none":
@@ -790,8 +840,7 @@ class Chooser(EX.ExplorerWindow):
             self._apply_type_filter()
             return
         if kind == "navigate":
-            self.name.setEditText("")
-            self.name_edited = False
+            self._set_name_text("")
             return self.navigate(("dir", what[1]))
         if kind == "error":
             return self._error(what[2])
@@ -804,11 +853,17 @@ class Chooser(EX.ExplorerWindow):
         return self._finish_paths(what[1])
 
     def _finish_folder(self, folder):
+        if not os.path.isdir(folder):
+            return self._error("%s\nPath does not exist.\nCheck the path and try again." % folder)
         if self.req.mode == C.SAVE_FILES:
+            if not os.access(folder, os.W_OK | os.X_OK):
+                return self._error("%s\nYou can't save here. Please choose another location." % folder)
             paths, exist = C.save_files_targets(folder, self.req.files)
             if exist and not self.ask_replace(exist[0] if len(exist) == 1 else None, len(exist), folder):
                 return
             return self._finish(0, paths, folder)
+        if self.req.writable and not os.access(folder, os.W_OK | os.X_OK):
+            return self._error("%s\nYou can't save here. Please choose another location." % folder)
         return self._finish(0, [folder], folder)
 
     def _finish_paths(self, paths):
@@ -817,13 +872,24 @@ class Chooser(EX.ExplorerWindow):
             missing = [p for p in paths if not os.path.exists(p)]
             if missing:
                 return self._error("%s\nFile not found.\nCheck the file name and try again." % os.path.basename(missing[0]))
+            if self.req.writable:
+                ro = [p for p in paths if not os.access(p, os.W_OK)]
+                if ro:
+                    return self._error("%s\nThis file is read-only. Please choose a writable file." % os.path.basename(ro[0]))
+        elif self.req.mode == C.SAVE:
+            for p in paths:
+                parent = os.path.dirname(p)
+                if not os.path.isdir(parent):
+                    return self._error("%s\nPath does not exist.\nCheck the path and try again." % parent)
+                if not os.access(parent, os.W_OK | os.X_OK):
+                    return self._error("%s\nYou can't save here. Please choose another location." % parent)
         return self._finish(0, paths, folder)
 
     def _finish(self, code, paths, folder=None):
         if self._done:
             return
-        self._done = True
         res = C.answer(paths, self.req, self.types.currentIndex() if self.req.filters else None) if code == 0 else {}
+        self._done = True
         if code == 0:
             name = os.path.basename(paths[0]) if (paths and self.req.mode in (C.OPEN, C.SAVE) and len(paths) == 1) else None
             self.store.remember(self.req.app_id, folder, name)

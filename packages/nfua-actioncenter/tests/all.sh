@@ -44,5 +44,6 @@ run appicon H python3 appicon_test.py
 run system-stage H python3 test_system_stage.py
 run wave-c2c H python3 test_wave_c2c.py
 run lockwatch H python3 test_lockwatch.py
+run perf-ac H python3 test_perf_actioncenter.py
 run hidden-xfce ./run-hidden-xfce.sh
 [ $R = 0 ] && echo "ALL PASSED" || { echo "SOME FAILED"; exit 1; }

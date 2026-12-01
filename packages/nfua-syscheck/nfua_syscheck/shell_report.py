@@ -1,6 +1,8 @@
 """Tab 5: Shell Integrity (`nfua-shell --doctor`, failed units, crashes) & Privacy-Scrubbed Support Export."""
 import glob
+import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -18,17 +20,77 @@ def _find_nfua_shell():
     return cand if os.path.isfile(cand) else None
 
 
+_RESIDENT_ISSUE_RX = re.compile(r"^([A-Za-z0-9_.-]+):\s*(?:stopped|unknown|part not running)\b")
+
+
+def _extract_stopped_residents(checks=None, lines=None):
+    """Extract stopped/broken shell resident IDs reported by `nfua-shell --doctor`."""
+    out = []
+    if checks is not None:
+        for c in checks:
+            if not isinstance(c, dict):
+                continue
+            if c.get("check") == "every resident app is running" and not c.get("ok"):
+                for part in str(c.get("detail") or "").split("; "):
+                    m = _RESIDENT_ISSUE_RX.match(part.strip())
+                    if m and m.group(1) not in out:
+                        out.append(m.group(1))
+        return out
+    for ln in lines or ():
+        s = ln.strip()
+        if s.startswith("- "):
+            s = s[2:].strip()
+        m = _RESIDENT_ISSUE_RX.match(s)
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
 def run_doctor():
     """Run `nfua-shell --doctor` cleanly (read-only; skipped in test mode unless explicitly allowed)."""
     if sysroot.root() or (paths.in_test() and not os.environ.get("NFUA_SYSCHECK_ALLOW_DOCTOR")):
-        return {"ran": False, "ok": True, "summary": "Skipped in test environment.", "lines": []}
+        return {"ran": False, "ok": True, "summary": "Skipped in test environment.", "lines": [],
+                "stopped_residents": []}
     exe = _find_nfua_shell()
     if not exe:
-        return {"ran": False, "ok": False, "summary": "nfua-shell not found.", "lines": []}
+        return {"ran": False, "ok": False, "summary": "nfua-shell not found.", "lines": [],
+                "stopped_residents": []}
     try:
-        r = subprocess.run([exe, "--doctor"], capture_output=True, text=True, timeout=8.0)
+        r = subprocess.run([exe, "--doctor", "--json"], capture_output=True, text=True, errors="replace", timeout=8.0)
+        raw = (r.stdout or "").strip()
+        checks = None
+        if raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    checks = parsed
+            except ValueError:
+                checks = None
+        if checks is not None:
+            lines = []
+            bad = []
+            for c in checks:
+                if not isinstance(c, dict) or c.get("skipped"):
+                    continue
+                word = "UNKNOWN" if c.get("unknown") else "KNOWN" if c.get("known") else "OK" if c.get("ok") else "PROBLEM"
+                line = "%-8s %s: %s" % (word, c.get("check", ""), c.get("detail", ""))
+                lines.append(line)
+                if not c.get("ok"):
+                    bad.append(line)
+            stopped = _extract_stopped_residents(checks=checks)
+            return {
+                "ran": True,
+                "ok": r.returncode == 0 and not bad,
+                "returncode": r.returncode,
+                "summary": "All shell checks OK" if (r.returncode == 0 and not bad) else "%d issue(s) reported" % max(1, len(bad)),
+                "lines": lines[:80],
+                "problems": bad[:20],
+                "stopped_residents": stopped,
+            }
+        r = subprocess.run([exe, "--doctor"], capture_output=True, text=True, errors="replace", timeout=8.0)
         lines = [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
         bad = [ln for ln in lines if "PROBLEM" in ln or "FAIL" in ln or "DOWN" in ln]
+        stopped = _extract_stopped_residents(lines=lines)
         return {
             "ran": True,
             "ok": r.returncode == 0 and not bad,
@@ -36,9 +98,11 @@ def run_doctor():
             "summary": "All shell checks OK" if (r.returncode == 0 and not bad) else "%d issue(s) reported" % max(1, len(bad)),
             "lines": lines[:80],
             "problems": bad[:20],
+            "stopped_residents": stopped,
         }
     except (OSError, subprocess.SubprocessError) as e:
-        return {"ran": False, "ok": False, "summary": "nfua-shell --doctor failed: %s" % e, "lines": []}
+        return {"ran": False, "ok": False, "summary": "nfua-shell --doctor failed: %s" % e, "lines": [],
+                "stopped_residents": []}
 
 
 def failed_units():

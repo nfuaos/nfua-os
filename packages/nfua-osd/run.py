@@ -122,6 +122,10 @@ def volume(action):
     if action not in ("up", "down", "mute"):
         print(USAGE, file=sys.stderr)
         return cli.USAGE
+    r = instance.ask(wire.SOCK, "KEY " + action, timeout=2.5)
+    if r is not None:
+        if r.startswith(("OK", "OFF")):
+            return 0
     import audio
     s = wire.settings()
     r = audio.key(action, s["step"])

@@ -1,8 +1,9 @@
 Package: nfua-os-nvidia
-Version: 1.0
+Version: 26.04~beta1.2
 Architecture: all
 Maintainer: NFUA OS <hinoobfromua@gmail.com>
 Depends: @DEPENDS@
+Recommends: @RECOMMENDS@
 Section: metapackages
 Priority: optional
 Multi-Arch: foreign

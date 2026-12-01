@@ -15,6 +15,7 @@ against Game Mode, with the same answer as before).
 
 import csv
 import json
+import math
 import os
 import re
 import statistics
@@ -196,8 +197,26 @@ def remove(folder, run_id):
 _CACHE = {}
 
 
+def _run_mode(path, t, dur, mode_at):
+    """Mode across the run's duration: 'game', 'normal', or 'mixed' if Game Mode changed mid-run."""
+    if NAME_TIME.search(os.path.basename(path)):
+        t0 = t + min(1.0, dur * 0.25)
+        t1 = max(t0, t + dur)
+    else:
+        t0 = max(0.0, t - dur)
+        t1 = t
+    between = getattr(mode_at, "between", None)
+    if callable(between):
+        return between(t0, t1)
+    if t1 <= t0:
+        return mode_at(t0)
+    n_steps = min(120, max(2, int(math.ceil(t1 - t0)) + 1))
+    modes = {mode_at(t0 + (t1 - t0) * i / (n_steps - 1)) for i in range(n_steps)}
+    return "mixed" if len(modes) > 1 else next(iter(modes))
+
+
 def runs(folder, mode_at):
-    """All runs, newest first: logs and typed results."""
+    """All valid runs, newest first: logs and typed results (excludes runs where Game Mode changed mid-run)."""
     labels = _json(labels_path(folder), {})
     out = []
     try:
@@ -224,7 +243,10 @@ def runs(folder, mode_at):
         if not s:
             continue
         t = start_time(path)
-        auto = mode_at(t + 1)
+        dur = float(s.get("seconds") or 0.0)
+        auto = _run_mode(path, t, dur, mode_at)
+        if auto == "mixed":
+            continue
         lab = clean_label(labels.get(name))
         out.append(dict(s, id=name, t=t, mode=lab if lab in BUILTIN else auto, label=lab or auto,
                         auto=lab is None, source="log", game=game_of(name), path=path))
@@ -240,6 +262,97 @@ def runs(folder, mode_at):
 
 FIELDS = ("avg_fps", "low1_fps", "low01_fps", "worst_ms", "stutters")
 HIGHER_BETTER = {"avg_fps": True, "low1_fps": True, "low01_fps": True, "worst_ms": False, "stutters": False}
+MIN_RUNS = 5
+ALPHA = 0.05
+
+
+def _betacf(a, b, x):
+    """Continued fraction for incomplete beta function I_x(a, b)."""
+    eps = 3e-14
+    fpmin = 1e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, 201):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _betainc(a, b, x):
+    """Regularized incomplete beta function I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def t_pvalue(t_stat, df):
+    """Two-tailed Student's t p-value for real degrees of freedom df > 0."""
+    if df <= 0:
+        return 1.0
+    x = df / (df + t_stat * t_stat)
+    return min(1.0, max(0.0, _betainc(df / 2.0, 0.5, x)))
+
+
+def t_crit(alpha, df):
+    """Two-tailed Student's t critical value for significance level alpha in (0, 1) and df > 0."""
+    lo, hi = 0.0, 1.0
+    while t_pvalue(hi, df) > alpha and hi < 1e9:
+        hi *= 2.0
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if t_pvalue(mid, df) > alpha:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def _welch_test(mg, mn, sg, sn, ng, nn):
+    """Return (diff, p_value, df) for Welch's two-sample t-test, or None if insufficient runs."""
+    if mg is None or mn is None or ng < MIN_RUNS or nn < MIN_RUNS or sg is None or sn is None:
+        return None
+    diff = mg - mn
+    vg = sg * sg / ng
+    vn = sn * sn / nn
+    se2 = vg + vn
+    if se2 <= 0.0:
+        return diff, (1.0 if diff == 0.0 else 0.0), float(ng + nn - 2)
+    denom = (vg * vg / (ng - 1)) + (vn * vn / (nn - 1))
+    df = (se2 * se2 / denom) if denom > 0.0 else float(ng + nn - 2)
+    t_stat = abs(diff) / math.sqrt(se2)
+    return diff, t_pvalue(t_stat, df), df
 
 
 def games(run_list):
@@ -265,10 +378,11 @@ def labels(run_list, game=None):
 def compare(run_list, game=None, a="normal", b="game"):
     """Label B against label A (default Game Mode against Normal): per label mean, spread
     (sample standard deviation) and count of each measure; B's change against A in %; and a
-    verdict per measure:
-      "better" / "worse"  the difference is larger than twice its standard error (about 95 %),
-      "noise"             it is not,
-      "more runs"         fewer than 2 runs of a label (no spread to judge by).
+    verdict per measure using Welch's t-test with exact Student's t critical value for the true
+    degrees of freedom and Holm-Bonferroni adjustment across tested metrics:
+      "better" / "worse"  statistically significant after multiple-metric adjustment (alpha=0.05),
+      "noise"             not distinguishable from run-to-run noise,
+      "more runs"         fewer than 5 runs of a label.
     Only runs of `game` when given: compare like with like.
     The answer: "a", "b" (the labels), "groups" {label: {measure: mean}}, "counts", "spread", "n"
     (keyed by label), "change", "verdict" (per measure), "game_name"; the built-in labels'
@@ -278,39 +392,64 @@ def compare(run_list, game=None, a="normal", b="game"):
         run_list = [r for r in run_list if r["game"] == game]
     by = {b: [], a: []}
     for r in run_list:
+        if r.get("mixed") or r.get("mode") == "mixed":
+            continue
         lab = r.get("label") or r["mode"]
         if lab in by:
             by[lab].append(r)
     out = {"counts": {k: len(v) for k, v in by.items()}, "game": game, "spread": {}, "n": {},
            "verdict": {}, "change": {}, "a": a, "b": b, "groups": {}}
+    raw = {b: {}, a: {}}
     for k, rs in by.items():
         g, out["spread"][k], out["n"][k] = {}, {}, {}
         for f in FIELDS:
             vals = [r[f] for r in rs if r.get(f) is not None]
-            g[f] = round(statistics.mean(vals), 1) if vals else None
-            out["spread"][k][f] = round(statistics.stdev(vals), 2) if len(vals) >= 2 else None
+            mean = statistics.mean(vals) if vals else None
+            stdev = statistics.stdev(vals) if len(vals) >= 2 else None
+            raw[k][f] = (mean, stdev, len(vals))
+            g[f] = round(mean, 1) if mean is not None else None
+            out["spread"][k][f] = round(stdev, 2) if stdev is not None else None
             out["n"][k][f] = len(vals)
         out["groups"][k] = g
     for k in BUILTIN:                                  # the form callers knew (game / normal at the top)
         out[k] = out["groups"].get(k, {f: None for f in FIELDS})
     out["game_name"] = game
+    tested = []
     for f in FIELDS:
         gb, ga = out["groups"][b].get(f), out["groups"][a].get(f)
         out["change"][f] = round((gb - ga) * 100.0 / ga, 1) if gb is not None and ga else None
-        out["verdict"][f] = _verdict(f, out)
+        mg, sg, ng = raw[b][f]
+        mn, sn, nn = raw[a][f]
+        res = _welch_test(mg, mn, sg, sn, ng, nn)
+        if res is None:
+            out["verdict"][f] = "more runs"
+        else:
+            diff, p, _df = res
+            tested.append((p, f, diff))
+    m = len(tested)
+    if m:
+        tested.sort(key=lambda item: item[0])
+        rejected = True
+        for idx, (p, f, diff) in enumerate(tested):
+            if rejected and p <= ALPHA / (m - idx) and diff != 0.0:
+                good = diff > 0 if HIGHER_BETTER[f] else diff < 0
+                out["verdict"][f] = "better" if good else "worse"
+            else:
+                rejected = False
+                out["verdict"][f] = "noise"
     return out
 
 
-def _verdict(f, c):
+def _verdict(f, c, alpha=ALPHA):
     a, b = c["a"], c["b"]
     g, n = c["groups"][b].get(f), c["groups"][a].get(f)
     sg, sn = c["spread"][b].get(f), c["spread"][a].get(f)
     ng, nn = c["n"][b].get(f, 0), c["n"][a].get(f, 0)
-    if g is None or n is None or ng < 2 or nn < 2 or sg is None or sn is None:
+    res = _welch_test(g, n, sg, sn, ng, nn)
+    if res is None:
         return "more runs"
-    se = (sg * sg / ng + sn * sn / nn) ** 0.5
-    diff = g - n
-    if abs(diff) <= 2 * se:
+    diff, p, _df = res
+    if diff == 0.0 or p > alpha:
         return "noise"
     good = diff > 0 if HIGHER_BETTER[f] else diff < 0
     return "better" if good else "worse"
@@ -319,7 +458,8 @@ def _verdict(f, c):
 def next_mode(run_list, game, per_mode, since):
     """The guided comparison: which mode the next run of `game` should use, alternating and
     starting with Normal, until `per_mode` runs of each since `since`. None when done."""
-    rs = [r for r in run_list if r["game"] == game and r["t"] >= since and r["source"] == "log"]
+    rs = [r for r in run_list if r["game"] == game and r["t"] >= since and r["source"] == "log"
+          and not r.get("mixed") and r.get("mode") != "mixed"]
     ng = sum(1 for r in rs if (r.get("label") or r["mode"]) == "game")
     nn = sum(1 for r in rs if (r.get("label") or r["mode"]) == "normal")
     if ng >= per_mode and nn >= per_mode:

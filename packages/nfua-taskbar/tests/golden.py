@@ -108,9 +108,12 @@ def setup():
 
 def write_config(over=None):
     cfg = config()
-    # the clock is blanked, but its width (the time alone on a small bar) moves the parts left of
-    # it: a fixed text, so the pictures do not depend on the time of the run
-    cfg["clock"] = dict(cfg.get("clock") or {}, time="10:00")
+    # the clock is blanked, but its width (time + date) moves the parts left of it: pin both
+    # so the pictures do not depend on the time or calendar date of the run
+    clk = dict(cfg.get("clock") or {}, time="10:00")
+    if not (over and over.get("size") == "small"):
+        clk["date"] = "29.11.2026"
+    cfg["clock"] = clk
     cfg.update(over or {})
     with open(os.path.join(os.environ["NFUA_TASKBAR_CONFIG_DIR"], "config.json"), "w") as f:
         json.dump(cfg, f)

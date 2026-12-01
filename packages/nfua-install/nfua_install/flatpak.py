@@ -1,8 +1,9 @@
 """Flatpak, opt-in. Off until the user turns it on: installing the `flatpak` package is an apt job through the
 root helper (the usual plan and password); Flathub is added only on the user's click (`--user`, its own
-signed .flatpakrepo address shown first). Every app is installed for the user only (`--user`): no password,
-nothing outside the home folder. Before Install the app's sandbox permissions are shown. Nothing updates by
-itself: "Check for updates" and "Update" run only on a click (flatpak has no timer of its own here).
+signed .flatpakrepo address shown first) or preconfigured at `--system` scope. Queries check both `--user`
+and `--system` remotes/installs so apps work regardless of remote scope. Before Install the app's sandbox
+permissions are shown. Nothing updates by itself: "Check for updates" and "Update" run only on a click
+(flatpak has no timer of its own here).
 
 Programs installed this way appear in the menu after the next sign-in (flatpak adds its folder to
 XDG_DATA_DIRS at sign-in)."""
@@ -61,14 +62,36 @@ def _rows(text, n):
     return out
 
 
-def remotes():
-    """[{"name", "url"}] of the user's remotes."""
-    rc, out, _e = _run(["remotes", "--user", "--columns=name,url"])
+def _remotes_for(scope):
+    rc, out, _e = _run(["remotes", "--" + scope, "--columns=name,url"])
     return [{"name": n, "url": u} for n, u in _rows(out, 2)] if rc == 0 else []
 
 
-def has_flathub():
-    return any(r["name"] == FLATHUB for r in remotes())
+def remotes(scope=None):
+    """[{"name", "url"}] of the user's and system's remotes."""
+    if scope in ("user", "system"):
+        return _remotes_for(scope)
+    out, seen = [], set()
+    for sc in ("user", "system"):
+        for r in _remotes_for(sc):
+            key = (r["name"], r["url"])
+            if key not in seen:
+                seen.add(key)
+                out.append(r)
+    return out
+
+
+def has_flathub(rems=None):
+    rems = remotes() if rems is None else rems
+    return any(r["name"] == FLATHUB or "flathub.org" in r.get("url", "") for r in rems)
+
+
+def _remote_scope(remote=FLATHUB):
+    """Prefer --user when `remote` is configured there, else --system if configured there."""
+    for sc in ("user", "system"):
+        if any(r["name"] == remote for r in _remotes_for(sc)):
+            return sc
+    return "user"
 
 
 def add_flathub():
@@ -79,27 +102,56 @@ def add_flathub():
     return True
 
 
-def installed():
-    """[{"id", "name", "version", "origin"}] of the user's apps."""
-    rc, out, _e = _run(["list", "--user", "--app", "--columns=application,name,version,origin"])
+def _installed_for(scope):
+    rc, out, _e = _run(["list", "--" + scope, "--app", "--columns=application,name,version,origin"])
     return [{"id": a, "name": n, "version": v, "origin": o} for a, n, v, o in _rows(out, 4)] if rc == 0 else []
 
 
+def installed(scope=None):
+    """[{"id", "name", "version", "origin"}] of installed apps (both --user and --system)."""
+    if scope in ("user", "system"):
+        return _installed_for(scope)
+    out, seen = [], set()
+    for sc in ("user", "system"):
+        for r in _installed_for(sc):
+            if r["id"] not in seen:
+                seen.add(r["id"])
+                out.append(r)
+    return out
+
+
+def _installed_scope(appid):
+    for sc in ("user", "system"):
+        if any(r["id"] == appid for r in _installed_for(sc)):
+            return sc
+    return "user"
+
+
 def search(text):
-    """[{"id", "name", "summary", "version", "remote"}] (from the remotes' app data; empty text: nothing)."""
+    """[{"id", "name", "summary", "version", "remote"}] (from --user and --system remotes; empty text: nothing)."""
     words = text.strip()
     if not words:
         return []
-    rc, out, _e = _run(["search", "--user", "--columns=application,name,description,version,remotes", "--", words])
-    rows = [{"id": a, "name": n, "summary": d, "version": v, "remote": r} for a, n, d, v, r in _rows(out, 5)]
-    return [r for r in rows if valid_appid(r["id"])]
+    out, seen = [], set()
+    for sc in ("user", "system"):
+        rc, raw, _e = _run(["search", "--" + sc, "--columns=application,name,description,version,remotes", "--", words])
+        if rc != 0:
+            continue
+        for a, n, d, v, r in _rows(raw, 5):
+            if valid_appid(a) and a not in seen:
+                seen.add(a)
+                out.append({"id": a, "name": n, "summary": d, "version": v, "remote": r})
+    return out
 
 
 def permissions(appid, remote=FLATHUB):
     """The app's sandbox permissions in plain words, from its metadata (nothing is installed)."""
     if not valid_appid(appid):
         raise Problem("not an application id")
-    rc, out, err = _run(["remote-info", "--user", "--show-metadata", remote, appid], timeout=120)
+    sc = _remote_scope(remote)
+    rc, out, err = _run(["remote-info", "--" + sc, "--show-metadata", remote, appid], timeout=120)
+    if rc != 0 and sc == "user" and any(r["name"] == remote for r in _remotes_for("system")):
+        rc, out, err = _run(["remote-info", "--system", "--show-metadata", remote, appid], timeout=120)
     if rc != 0:
         raise Problem((err or out).strip() or "flatpak remote-info ended with code %d" % rc)
     meta = out[out.find("["):] if "[" in out else ""
@@ -156,22 +208,42 @@ def _job(args, on_line=None, timeout=7200):
 def install(appid, remote=FLATHUB, on_line=None):
     if not valid_appid(appid):
         raise Problem("not an application id")
-    return _job(["install", "--user", "--noninteractive", "-y", remote, appid], on_line)
+    return _job(["install", "--" + _remote_scope(remote), "--noninteractive", "-y", remote, appid], on_line)
 
 
 def remove(appid, on_line=None):
     if not valid_appid(appid):
         raise Problem("not an application id")
-    return _job(["uninstall", "--user", "--noninteractive", "-y", appid], on_line)
+    return _job(["uninstall", "--" + _installed_scope(appid), "--noninteractive", "-y", appid], on_line)
 
 
 def updates():
-    """[{"id", "version"}] that an update would change (asks the remotes; nothing is installed)."""
-    rc, out, _e = _run(["remote-ls", "--user", "--updates", "--app", "--columns=application,version"])
-    return [{"id": a, "version": v} for a, v in _rows(out, 2)] if rc == 0 else []
+    """[{"id", "version"}] that an update would change (asks --user and --system remotes; nothing is installed)."""
+    out, seen = [], set()
+    for sc in ("user", "system"):
+        rc, raw, _e = _run(["remote-ls", "--" + sc, "--updates", "--app", "--columns=application,version"])
+        if rc != 0:
+            continue
+        for a, v in _rows(raw, 2):
+            if a not in seen:
+                seen.add(a)
+                out.append({"id": a, "version": v})
+    return out
 
 
 def update(appid=None, on_line=None):
-    if appid is not None and not valid_appid(appid):
-        raise Problem("not an application id")
-    return _job(["update", "--user", "--noninteractive", "-y"] + ([appid] if appid else []), on_line)
+    if appid is not None:
+        if not valid_appid(appid):
+            raise Problem("not an application id")
+        return _job(["update", "--" + _installed_scope(appid), "--noninteractive", "-y", appid], on_line)
+    scopes = [sc for sc in ("user", "system") if _installed_for(sc)] or ["user"]
+    tail = []
+    ok = True
+    last_rc = 0
+    for sc in scopes:
+        res = _job(["update", "--" + sc, "--noninteractive", "-y"], on_line)
+        tail.extend(res.get("tail") or ())
+        if not res["ok"]:
+            ok = False
+            last_rc = res["rc"]
+    return {"ok": ok, "rc": 0 if ok else last_rc, "tail": tail[-60:]}

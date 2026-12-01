@@ -32,7 +32,7 @@ import look
 import notifyprune
 import taskbar_geom
 import options as options_mod
-from nfua_common import apps, automation, cli, config, instance, lockwatch, theme
+from nfua_common import apps, automation, cli, config, gameactive, instance, lockwatch, paths, theme
 from nfua_common.qt.instance import QtLineServer
 from nfua_common.qt.tray import TrayIcon
 import store as store_mod
@@ -399,16 +399,59 @@ class Daemon:
         self._arm_snooze()
         self._dnd_check()
         self.lockwatch = lockwatch.LockWatch(on_lock=self.bridge.locked.emit)
+        import xwin as xwin_mod
+        self._win_watch = xwin_mod.ActiveWindowWatcher(self._on_active_window_changed)
+        self._toast_fs_timer = QTimer(interval=500, timeout=self._toast_fs_check)
         app.aboutToQuit.connect(self._close_lockwatch)
 
     def _close_lockwatch(self):
+        if getattr(self, "_toast_fs_timer", None) is not None:
+            self._toast_fs_timer.stop()
+        if getattr(self, "_win_watch", None) is not None:
+            self._win_watch.close()
+            self._win_watch = None
         if getattr(self, "lockwatch", None) is not None:
             self.lockwatch.close()
             self.lockwatch = None
 
     def is_locked(self):
         """True while the session is locked or preparing for sleep."""
-        return (getattr(self, "lockwatch", None) is not None and self.lockwatch.locked) or lockwatch.is_session_locked()
+        if getattr(self, "lockwatch", None) is not None and self.lockwatch.is_locked():
+            return True
+        if paths.allow_test_switches():
+            override = os.environ.get("NFUA_LOCK_STATE")
+            if override is not None:
+                return override.strip().lower() in ("1", "true", "yes", "on", "locked")
+        return False
+
+    def _game_in_front(self, fresh=False):
+        if fresh:
+            gameactive.clear_cache()
+        try:
+            return bool(gameactive.is_game_in_front(
+                exclude_classes=("nfua-actioncenter",),
+                max_age=0.0 if fresh else 0.25,
+            ))
+        except Exception:
+            return False
+
+    def _on_toasts_changed(self):
+        if not self.toasts.shown:
+            self._toast_fs_timer.stop()
+        elif not self.settings.get("toasts_over_fullscreen") and not self._toast_fs_timer.isActive():
+            self._toast_fs_timer.start()
+
+    def _toast_fs_check(self):
+        if not self.toasts.shown or self.settings.get("toasts_over_fullscreen"):
+            self._toast_fs_timer.stop()
+            return
+        if self._game_in_front(fresh=True):
+            self.toasts.hide_all()
+
+    def _on_active_window_changed(self):
+        if self.toasts.shown and not self.settings.get("toasts_over_fullscreen"):
+            if self._game_in_front(fresh=True):
+                self.toasts.hide_all()
 
     def _on_lock(self, _reason=""):
         """Close the panel, any open QMenus, and all toasts on session lock or sleep."""
@@ -610,14 +653,9 @@ class Daemon:
             return
         if e["key"] in _tray_popups_off() or e["app"] in _tray_popups_off():
             return
-        if not self.settings.get("toasts_over_fullscreen"):
-            try:
-                import xwin
-                if xwin.is_fullscreen(xwin.active_window()):
-                    self.toasts.suppressed += 1
-                    return
-            except (OSError, AttributeError):
-                pass
+        if not self.settings.get("toasts_over_fullscreen") and self._game_in_front():
+            self.toasts.suppressed += 1
+            return
         if replaces:
             e = dict(e, replaced_nid=replaces)
         self.toasts.notify(e)
@@ -733,25 +771,9 @@ class Daemon:
                 log(f"cannot save history: {e}")
 
     def _publish(self):
-        self._xfce_button_refresh()
         if self.svc:
             self.svc.update(Unseen=self.unseen(), Total=self.store.visible_count(),
                             FocusAssist=self.dnd_active(), Visible=self.panel.isVisible())
-
-    def _xfce_button_refresh(self):
-        """Xfce: the taskbar button is a genmon plugin (xfce/panel-button); make it re-read
-        the count right away instead of waiting for its period.  Debounced, changes only."""
-        plug = self.settings.get("xfce_button") or ""
-        if not plug:
-            return
-        n = self.unseen()
-        if n == getattr(self, "_xfce_last", None):
-            return
-        self._xfce_last = n
-        if not hasattr(self, "_xfce_timer"):
-            self._xfce_timer = QTimer(singleShot=True, interval=150, timeout=lambda: tiles_mod.spawn(
-                ["xfce4-panel", f"--plugin-event={self.settings.get('xfce_button')}:refresh:bool:true"]))
-        self._xfce_timer.start()
 
     def unseen(self):
         s = self.settings.get("seen_uid", 0)
@@ -1087,7 +1109,8 @@ class Daemon:
             self._focus_missed = 0
         elif was and not now and self._focus_missed:
             n, self._focus_missed = self._focus_missed, 0
-            if not self.panel.isVisible() and not self.is_locked():         # what was held back, in one toast
+            if (not self.panel.isVisible() and not self.is_locked()
+                    and (self.settings.get("toasts_over_fullscreen") or not self._game_in_front())):
                 self.toasts.notify({"uid": -2, "key": "nfua-actioncenter", "app": "Notification Center",
                                     "summary": "Focus assist is off",
                                     "body": f"{n} notification" + ("s" if n != 1 else "") + " arrived while it was on.",

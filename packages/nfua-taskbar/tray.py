@@ -350,6 +350,18 @@ def theme_candidates(name, want):
     return [(px, 1, loader(px)) for px in sizes]
 
 
+_SIGNAL_PROPS = {
+    "NewTitle": ("Title",),
+    "NewToolTip": ("ToolTip",),
+    "NewStatus": ("Status",),
+    "NewIcon": ("IconName", "IconPixmap", "IconThemePath"),
+    "NewAttentionIcon": ("AttentionIconName", "AttentionIconPixmap"),
+    "NewOverlayIcon": (),
+}
+_ICON_PROPS = frozenset(("Status", "IconName", "IconPixmap", "IconThemePath",
+                         "AttentionIconName", "AttentionIconPixmap"))
+
+
 # ------------------------------------------------------------------------------------------
 class Item:
     def __init__(self, tray, service):
@@ -363,6 +375,10 @@ class Item:
         self.dead = False
         self.icon = TrayIcon(tray, self)
         self._fetch_timer = 0
+        self._dirty_props = set()
+        self._dirty_all = False
+        self._deferred_props = set()
+        self._deferred_all = False
         self._sub = self.conn.signal_subscribe(self.bus, SNI, None, self.path, None,
                                                Gio.DBusSignalFlags.NONE, self._signal)
         self.fetch()
@@ -375,19 +391,95 @@ class Item:
             self._fetch_timer = 0
         self.icon.destroy()
 
+    def is_hidden(self):
+        """True when this item sits in the overflow grid and the overflow flyout is closed."""
+        return (getattr(self.tray, "grid", None) is not None
+                and self.icon.get_parent() is self.tray.grid
+                and not self.tray.flyout.get_visible())
+
     # ---- properties
-    def _signal(self, *_a):
-        if not self._fetch_timer and not self.dead:
+    def _signal(self, _conn=None, _sender=None, _path=None, _iface=None, signal=None, _params=None):
+        if self.dead:
+            return
+        if not self.ready:
+            self._dirty_all = True
+            if not self._fetch_timer:
+                self._fetch_timer = GLib.timeout_add(40, self._fetch_now)
+            return
+        props = _SIGNAL_PROPS.get(signal)
+        if props == ():
+            return
+        if self.is_hidden():
+            if props is None:
+                self._deferred_all = True
+                return
+            if signal == "NewStatus":
+                self._dirty_props.update(props)
+            else:
+                self._deferred_props.update(props)
+                return
+        else:
+            if props is None:
+                self._dirty_all = True
+            else:
+                self._dirty_props.update(props)
+        if not self._fetch_timer:
             self._fetch_timer = GLib.timeout_add(40, self._fetch_now)
 
     def _fetch_now(self):
         self._fetch_timer = 0
-        self.fetch()
+        if not self.ready or self._dirty_all:
+            self._dirty_all = False
+            self._dirty_props.clear()
+            self.fetch()
+        elif self._dirty_props:
+            names = sorted(self._dirty_props)
+            self._dirty_props.clear()
+            self._fetch_props(names)
         return False
+
+    def flush_deferred(self):
+        """Fetch any SNI properties deferred while this item was hidden in the closed overflow."""
+        if self.dead or not self.ready or (not self._deferred_all and not self._deferred_props):
+            return
+        if self._deferred_all:
+            self._dirty_all = True
+            self._deferred_all = False
+            self._deferred_props.clear()
+        else:
+            self._dirty_props.update(self._deferred_props)
+            self._deferred_props.clear()
+        if not self._fetch_timer:
+            self._fetch_timer = GLib.timeout_add(1, self._fetch_now)
 
     def fetch(self):
         self.conn.call(self.bus, self.path, PROPS, "GetAll", GLib.Variant("(s)", (SNI,)),
                        GLib.VariantType("(a{sv})"), Gio.DBusCallFlags.NONE, 5000, None, self._got_all)
+
+    def _fetch_props(self, names):
+        """Fetch only the SNI properties named in `names` via Properties.Get."""
+        left = [len(names)]
+        got_vals = {}
+        missing = set()
+
+        def got(conn, res, name):
+            try:
+                got_vals[name] = conn.call_finish(res).get_child_value(0).get_variant()
+            except GLib.Error as e:
+                msg = str(e)
+                if "InvalidArgs" in msg or "UnknownProperty" in msg:
+                    missing.add(name)
+            left[0] -= 1
+            if left[0] == 0 and not self.dead:
+                for k, v in got_vals.items():
+                    self.props[k] = v
+                for k in missing:
+                    self.props.pop(k, None)
+                self._changed(set(names))
+
+        for n in names:
+            self.conn.call(self.bus, self.path, PROPS, "Get", GLib.Variant("(ss)", (SNI, n)),
+                           GLib.VariantType("(v)"), Gio.DBusCallFlags.NONE, 5000, None, got, n)
 
     def _got_all(self, conn, res):
         try:
@@ -446,13 +538,14 @@ class Item:
                 return title, body
         return self.text("Title") or self.text("Id"), ""
 
-    def _changed(self):
+    def _changed(self, changed=None):
         first = not self.ready
         self.ready = True
-        self.icon.refresh()
+        if (changed is None or (changed & _ICON_PROPS)) and not self.is_hidden():
+            self.icon.refresh()
         if first:
             self.tray.item_ready(self)
-        elif self.tray.cfg["hide_passive"]:
+        elif self.tray.cfg["hide_passive"] and (changed is None or "Status" in changed):
             self.tray.arrange()
         else:
             self.tray.update_chevron()
@@ -550,6 +643,8 @@ class TrayIcon(Cell):
         if hasattr(it, "render"):                   # an old-style icon: its picture comes from xembed.py
             self.set_class("attention", False)
             it.render(self)
+            return
+        if hasattr(it, "is_hidden") and it.is_hidden():
             return
         size, scale = self.tray.cfg["icon_size"], self.get_scale_factor()
         want = size * scale                       # 16 logical px = 32 screen px at 200 %
@@ -1053,6 +1148,12 @@ class Tray(Gtk.Box):
         self.empty.set_no_show_all(bool(hidden))
         self.chevron.set_visible(bool(hidden) or self._dragging is not None)
         self.update_chevron()
+        for it in ready:
+            if it.icon.get_parent() is self.icons or self.flyout.get_visible():
+                if hasattr(it, "flush_deferred"):
+                    it.flush_deferred()
+                if hasattr(it.icon, "refresh"):
+                    it.icon.refresh()
         if self.flyout.get_visible():
             if not hidden and self._dragging is None:
                 self.flyout.close()
@@ -1074,6 +1175,12 @@ class Tray(Gtk.Box):
 
     def open_flyout(self):
         self.flyout.open_above(self.chevron, grab=self._dragging is None)
+        for it in list(self.items.values()):
+            if it.ready and it.icon.get_parent() is self.grid:
+                if hasattr(it, "flush_deferred"):
+                    it.flush_deferred()
+                if hasattr(it.icon, "refresh"):
+                    it.icon.refresh()
 
     def toggle_flyout(self):
         if self.flyout.get_visible():

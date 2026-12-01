@@ -410,6 +410,13 @@ def test_netplwiz():
     st = net.status()
     t.eq(st["users"], ["alice", "anna", "bob", "max"], "netplwiz: users listed")
     t.ok(not st["must_sign_in"], "netplwiz: box unticked (automatic sign-in as alice via 50-local.conf)")
+    t.ok("local app keyring" in net.box_note.text() and "unlocked" in net.box_note.text(),
+         "netplwiz: autologin note explains keyring stays unlocked", net.box_note.text())
+    adlg = AD.AutologinDialog(APP.look, net, APP.ctrl, preselect="anna")
+    kn = find(adlg, QLabel, "keyringNote")
+    t.ok(kn is not None and "local app keyring" in kn.text() and "unlocked" in kn.text(),
+         "AutologinDialog: shows keyring unlock honesty note", kn.text() if kn else None)
+    adlg.close()
     for m in ("dark", "light"):
         set_mode(m)
         t.ok(grab(net, "netplwiz-%s.png" % m), "picture: netplwiz (%s)" % m)

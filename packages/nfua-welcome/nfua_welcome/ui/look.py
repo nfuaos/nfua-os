@@ -86,7 +86,14 @@ QLabel#h2 { color:%(heading)s; font-size:%(h2)dpx; font-weight:bold; }
 QLabel#sub, QLabel#dim { color:%(text_dim)s; font-size:%(sub)dpx; }
 QLabel#small { color:%(text_dim)s; }
 QLabel#warn { color:%(warn)s; }
+QLabel#gpuTitle { color:%(warn)s; font-weight:bold; }
 QLabel#good { color:%(good)s; }
+QLabel#badgeRec { background:%(accent)s; color:#ffffff; font-size:%(step)dpx; font-weight:bold;
+    border-radius:%(r)dpx; padding:%(px1)dpx %(rsm)dpx; }
+QLabel#badgeSrc { background:%(pill_bg)s; color:%(text_dim)s; font-size:%(step)dpx;
+    border:%(px1)dpx solid %(pill_border)s; border-radius:%(r)dpx; padding:%(px1)dpx %(rsm)dpx; }
+QLabel#badgeGood { background:%(pill_bg)s; color:%(good)s; font-size:%(step)dpx; font-weight:bold;
+    border:%(px1)dpx solid %(pill_border)s; border-radius:%(r)dpx; padding:%(px1)dpx %(rsm)dpx; }
 QLabel#stepOn { background:%(accent)s; color:#ffffff; font-size:%(step)dpx; font-weight:bold;
     border-radius:%(rpill)dpx; padding:%(spad)s; }
 QLabel#stepDone { background:%(pill_bg)s; color:%(good)s; font-size:%(step)dpx; font-weight:bold;
@@ -94,9 +101,11 @@ QLabel#stepDone { background:%(pill_bg)s; color:%(good)s; font-size:%(step)dpx; 
 QLabel#stepOff { background:%(pill_bg)s; color:%(step_off)s; font-size:%(step)dpx;
     border:%(px1)dpx solid %(pill_border)s; border-radius:%(rpill)dpx; padding:%(spad)s; }
 QLabel#banner { background:%(banner)s; color:%(banner_text)s; padding:%(pad)s; border-radius:%(rsm)dpx; }
-QFrame#panel, QFrame#extraCard, QFrame#summaryRow { background:%(panel)s; border:%(px1)dpx solid %(panel_line)s;
+QFrame#panel, QFrame#extraCard, QFrame#packCard, QFrame#summaryRow { background:%(panel)s; border:%(px1)dpx solid %(panel_line)s;
     border-radius:%(rsm)dpx; }
+QFrame#packCard[selected="true"], QFrame#extraCard[prominent="true"] { border:%(px1)dpx solid %(accent)s; }
 QFrame#offlineBanner { background:%(panel)s; border:%(px1)dpx solid %(warn)s; border-radius:%(rsm)dpx; }
+QFrame#gpuBanner { background:%(panel)s; border:%(px1)dpx solid %(warn)s; border-radius:%(rsm)dpx; }
 QFrame#layoutPill { background:%(pill_bg)s; border:%(px1)dpx solid %(pill_border)s; border-radius:%(rpill)dpx; }
 QFrame#layoutPill[primary="true"] { border:%(px1)dpx solid %(accent)s; }
 QFrame#bottom { background:%(card_footer)s; border-top:%(px1)dpx solid %(panel_line)s;

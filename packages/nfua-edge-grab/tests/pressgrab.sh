@@ -115,5 +115,11 @@ ok "... released there: maximized vertically" 'xprop -id $C _NET_WM_STATE | grep
 ok "... preview hidden again" '! preview_up'
 
 echo "work folder: $W (eg.log, counts.txt)"
+cleanup
+trap - EXIT
+out=$(env -u DISPLAY -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS bash tests/fullscreen.sh "" "$G" 2>&1)
+echo "$out" | grep -vE "^[0-9]+ passed, [0-9]+ failed$"
+n=$(echo "$out" | sed -n 's/^\([0-9]*\) passed, \([0-9]*\) failed$/\1 \2/p' | tail -1)
+if [ -n "$n" ]; then pass=$((pass + ${n% *})); fails=$((fails + ${n#* })); else echo "FAIL tests/fullscreen.sh printed no result line"; fails=$((fails + 1)); fi
 echo "$pass passed, $fails failed"
 [ $fails = 0 ]

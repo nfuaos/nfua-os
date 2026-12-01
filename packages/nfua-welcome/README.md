@@ -104,6 +104,7 @@ CHOICE: --layouts us,ua [--variants ,phonetic] [--switch keep|none|grp:...] [--s
 | `nfua_welcome/marker.py` | the marker, existing-setup check |
 | `nfua_welcome/safety.py` | the gate, the harness fence, running programs |
 | `nfua_welcome/network.py` | connectivity / Wi-Fi check, connect and Network Settings launch |
+| `nfua_welcome/gpu.py` | read-only NVIDIA PCI driver check (`0x10de`, `driver != nvidia` banner + Device Manager launch) |
 | `nfua_welcome/keyboard.py` | rules file, current state, other switchers, plan + apply |
 | `nfua_welcome/studio.py` | the look through Studio presets |
 | `nfua_welcome/extras.py` | components through App Installer |

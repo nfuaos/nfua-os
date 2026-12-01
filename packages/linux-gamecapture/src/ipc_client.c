@@ -13,9 +13,11 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdalign.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -44,6 +46,7 @@ static struct {
 
 static atomic_bool g_want_capture = false;
 static atomic_uint_least32_t g_control_gen = 1;
+static atomic_uint_least64_t g_frame_interval_ns = 0;
 
 static void wakeup_thread_locked(void)
 {
@@ -121,8 +124,131 @@ static void handle_control_msg(const struct gc_control_msg *ctrl)
     memcpy(ipc.device_uuid, ctrl->device_uuid, 16);
     pthread_mutex_unlock(&ipc.mutex);
 
+    atomic_store_explicit(&g_frame_interval_ns,
+                          (ctrl->capturing == 1) ? ctrl->frame_interval_ns : 0,
+                          memory_order_release);
     atomic_store_explicit(&g_want_capture, ctrl->capturing == 1, memory_order_release);
     atomic_fetch_add_explicit(&g_control_gen, 1, memory_order_acq_rel);
+}
+
+static int setup_runtime_inotify(void)
+{
+    char dir_buf[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    if (!gc_validate_runtime_dir(getenv("XDG_RUNTIME_DIR"), dir_buf, sizeof(dir_buf))) {
+        return -1;
+    }
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (ifd < 0) {
+        return -1;
+    }
+    int wd = inotify_add_watch(ifd, dir_buf, IN_CREATE | IN_MOVED_TO | IN_ATTRIB);
+    if (wd < 0) {
+        close(ifd);
+        return -1;
+    }
+    return ifd;
+}
+
+static bool drain_inotify_for_socket(int ifd, bool *watch_lost)
+{
+    alignas(struct inotify_event) char buf[4096];
+    bool socket_event = false;
+    *watch_lost = false;
+
+    for (;;) {
+        ssize_t n = read(ifd, buf, sizeof(buf));
+        if (n <= 0) {
+            break;
+        }
+        const char *p = buf;
+        while (p < buf + n) {
+            const struct inotify_event *ev = (const struct inotify_event *)p;
+            if (ev->mask & IN_IGNORED) {
+                *watch_lost = true;
+            }
+            if (ev->mask & IN_Q_OVERFLOW) {
+                socket_event = true;
+            }
+            if (ev->len > 0 && strcmp(ev->name, GC_SOCKET_FILENAME) == 0) {
+                socket_event = true;
+            }
+            p += sizeof(struct inotify_event) + ev->len;
+        }
+    }
+    return socket_event;
+}
+
+static int wait_for_socket_or_quit(int efd)
+{
+    int ifd = setup_runtime_inotify();
+    int fd = try_connect_socket();
+    if (fd >= 0) {
+        if (ifd >= 0) close(ifd);
+        return fd;
+    }
+
+    for (;;) {
+        pthread_mutex_lock(&ipc.mutex);
+        bool should_quit = ipc.quit;
+        pthread_mutex_unlock(&ipc.mutex);
+        if (should_quit) {
+            break;
+        }
+
+        struct pollfd pfds[2] = {
+            {.fd = efd, .events = POLLIN},
+            {.fd = ifd, .events = POLLIN},
+        };
+        nfds_t nfds = (ifd >= 0) ? 2 : 1;
+        int pr = poll(pfds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
+        if (pfds[0].revents & POLLIN) {
+            uint64_t val;
+            ssize_t r = read(efd, &val, sizeof(val));
+            (void)r;
+            pthread_mutex_lock(&ipc.mutex);
+            should_quit = ipc.quit;
+            pthread_mutex_unlock(&ipc.mutex);
+            if (should_quit) {
+                break;
+            }
+            if (ifd < 0) {
+                ifd = setup_runtime_inotify();
+                fd = try_connect_socket();
+                if (fd >= 0) {
+                    break;
+                }
+            }
+        }
+
+        if (ifd >= 0 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
+            bool watch_lost = false;
+            bool sock_ev = drain_inotify_for_socket(ifd, &watch_lost);
+            if (sock_ev) {
+                fd = try_connect_socket();
+                if (fd >= 0) {
+                    break;
+                }
+            }
+            if (watch_lost) {
+                close(ifd);
+                ifd = setup_runtime_inotify();
+                fd = try_connect_socket();
+                if (fd >= 0) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (ifd >= 0) {
+        close(ifd);
+    }
+    return fd;
 }
 
 static void *ipc_thread_main(void *arg)
@@ -143,7 +269,7 @@ static void *ipc_thread_main(void *arg)
         }
 
         if (fd < 0) {
-            fd = try_connect_socket();
+            fd = wait_for_socket_or_quit(efd);
             if (fd >= 0) {
                 pthread_mutex_lock(&ipc.mutex);
                 ipc.connfd = fd;
@@ -154,13 +280,6 @@ static void *ipc_thread_main(void *arg)
                 gc_log("Connected to OBS server (exe=%s, winid=0x%x)", cinfo_copy.exe, cinfo_copy.winid);
                 send_client_info_fd(fd, &cinfo_copy);
             } else {
-                struct pollfd pfd = {.fd = efd, .events = POLLIN};
-                int pr = poll(&pfd, 1, 1000);
-                if (pr > 0 && (pfd.revents & POLLIN)) {
-                    uint64_t val;
-                    ssize_t r = read(efd, &val, sizeof(val));
-                    (void)r;
-                }
                 continue;
             }
         } else if (info_dirty) {
@@ -203,6 +322,7 @@ static void *ipc_thread_main(void *arg)
                     ipc.connfd = -1;
                 }
                 pthread_mutex_unlock(&ipc.mutex);
+                atomic_store_explicit(&g_frame_interval_ns, 0, memory_order_release);
                 atomic_store_explicit(&g_want_capture, false, memory_order_release);
                 atomic_fetch_add_explicit(&g_control_gen, 1, memory_order_acq_rel);
                 gc_log("Disconnected from OBS server");
@@ -304,6 +424,11 @@ void gc_ipc_update_swapchain(uint32_t winid, uint32_t width, uint32_t height, bo
 bool gc_ipc_want_capture(void)
 {
     return atomic_load_explicit(&g_want_capture, memory_order_acquire);
+}
+
+uint64_t gc_ipc_frame_interval_ns(void)
+{
+    return atomic_load_explicit(&g_frame_interval_ns, memory_order_acquire);
 }
 
 uint32_t gc_ipc_control_gen(void)

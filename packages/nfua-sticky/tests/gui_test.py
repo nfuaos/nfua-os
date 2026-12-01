@@ -466,6 +466,48 @@ def gate():
         t.ok(opaque == {want_hex} and gray, "M-116 tray icon %s monochrome ink" % mode, opaque)
 
 
+def close_save_error():
+    """ENOSPC / save failure on closeEvent must warn and keep the note open without losing content."""
+    import errno
+    from PyQt6.QtWidgets import QMessageBox
+    w = sh.new_note("keep on disk failure")
+    t.ok(w is not None and w.nid in sh.windows, "note created for close error test")
+    nid = w.nid
+    w.edit.moveCursor(QTextCursor.MoveOperation.End)
+    w.edit.insertPlainText(" + unsaved edit")
+    warnings = []
+    real_save = store.save
+    real_warn = QMessageBox.warning
+
+    def fail_save(_note):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    store.save = fail_save
+    QMessageBox.warning = lambda parent, title, text, *a, **kw: warnings.append((title, text)) or QMessageBox.StandardButton.Ok
+    try:
+        w.close()
+        spin(50)
+        t.ok(nid in sh.windows and w.isVisible(), "closeEvent ENOSPC: note stays open")
+        t.ok(w.dirty, "closeEvent ENOSPC: note stays dirty")
+        t.eq(w.edit.toPlainText(), "keep on disk failure + unsaved edit", "closeEvent ENOSPC: content intact")
+        t.ok("No space left on device" in w.last_error, "closeEvent ENOSPC: last_error recorded", w.last_error)
+        t.ok(warnings and "No space left on device" in warnings[-1][1], "closeEvent ENOSPC: warning shown", warnings)
+        # Delete when save fails also refuses to discard the note
+        warnings.clear()
+        w.delete()
+        spin(50)
+        t.ok(nid in sh.windows and w.isVisible() and not w.deleting and warnings,
+             "delete ENOSPC: note stays open and deleting reset")
+    finally:
+        store.save = real_save
+        QMessageBox.warning = real_warn
+    w.flush(force=True)
+    t.eq(disk(nid)["text"], "keep on disk failure + unsaved edit", "after error clears, flush saves content")
+    w.delete()
+    spin(50)
+    sh.forget_notes([nid])
+
+
 def quitting():
     w = next(iter(sh.windows.values()))
     nid = w.nid
@@ -488,6 +530,6 @@ def quitting():
 
 
 for fn in (first_start, typing, formatting, context_menu, colours, place_and_reopen, notes_list, swatches, theme_live,
-           gate, quitting):
+           gate, close_save_error, quitting):
     t.section(fn)
 testing.qt_exit(t)

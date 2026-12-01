@@ -15,7 +15,7 @@ import threading
 
 import wire  # noqa: F401
 from gi.repository import Gio, GLib
-from nfua_common import automation
+from nfua_common import automation, paths
 
 BUS_NAME = "org.freedesktop.UDisks2"
 ROOT = "/org/freedesktop/UDisks2"
@@ -40,13 +40,15 @@ ERRORS = {
 
 
 def standin_address():
-    return os.environ.get("NFUA_DISKMGMT_UDISKS_BUS") or ""
+    return paths.test_env("NFUA_DISKMGMT_UDISKS_BUS", "")
 
 
 def in_harness():
+    if not paths.allow_test_switches():
+        return False
     from nfua_common import legacy        # the harness's old names count too (an older harness)
     return bool(legacy.getenv("NFUA_COMMON_RESTART_TEST") or legacy.getenv("NFUA_NO_BUS")
-                or legacy.getenv("NFUA_HIDDEN_DISPLAY") or os.environ.get("NFUA_DISKMGMT_FAKE"))
+                or legacy.getenv("NFUA_HIDDEN_DISPLAY") or paths.test_env("NFUA_DISKMGMT_FAKE", ""))
 
 
 def agent_ancestry(pid=None, proc_env=None):

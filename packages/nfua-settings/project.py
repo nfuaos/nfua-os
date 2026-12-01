@@ -7,8 +7,8 @@ screen is still dark after that it wakes it: each dark output once more, then th
 
 Two ways to change the layout:
     NVIDIA driver (nvidia-settings answers CurrentMetaMode): ONE metamode with every display that
-        stays on, each entry carrying AllowGSYNCCompatible=Off (never a bare xrandr mode set: that
-        would drop the token and permit G-SYNC again); the outputs it leaves out are off.
+        stays on (preserving Rotation=..., portrait ViewPortIn, and user/system VRR settings);
+        the outputs it leaves out are off.
     otherwise: one `xrandr --output … --mode … --rate … --pos … / --off` call.
 G-SYNC / VRR are never touched. The main screen keeps its mode in force;
 an added screen gets its preferred mode. Duplicate gives a screen without the main screen's size
@@ -157,7 +157,8 @@ def plan(choice, outs, main, st=None):
     mm = main_mode(m, st)
     if not mm and choice != "second":
         raise SetError("%s offers no mode with a clean refresh rate" % main)
-    entry = lambda o, mode, x: {"output": o["output"], "w": mode[0], "h": mode[1], "r": mode[2], "x": x, "y": 0, "vin": None}
+    entry = lambda o, mode, x: {"output": o["output"], "w": mode[0], "h": mode[1], "r": mode[2],
+                                "x": x, "y": 0, "vin": None, "rotation": o.get("rotation", "normal")}
     if choice == "pc":
         return [entry(m, mm, 0)]
     if choice == "duplicate":
@@ -176,24 +177,39 @@ def plan(choice, outs, main, st=None):
         return out
     out, x = [], 0
     if choice == "extend":
-        out.append(entry(m, mm, 0))
-        x = mm[0]
+        e = entry(m, mm, 0)
+        out.append(e)
+        x = mm[1] if e["rotation"] in ("left", "right") else mm[0]
     for o in others:
         b = best_mode(o)
         if not b:
             raise SetError("%s offers no mode with a clean refresh rate" % o["output"])
-        out.append(entry(o, b, x))
-        x += b[0]
+        e = entry(o, b, x)
+        out.append(e)
+        x += b[1] if e["rotation"] in ("left", "right") else b[0]
     return out
 
 
-def metamode_of(p):
-    """The driver's metamode for a plan: every entry with the token."""
+def metamode_of(p, live_meta=None):
+    """The driver's metamode for a plan, preserving rotation, portrait ViewPortIn, and VRR policy."""
+    live_entries = display.meta_entries(live_meta) if live_meta else []
+    aliases = display.dpy_aliases() if live_entries else {}
     parts = []
     for e in p:
-        vin = e["vin"] or (e["w"], e["h"])
-        parts.append("%s: %dx%d_%d @%dx%d +%d+%d {ViewPortIn=%dx%d, ViewPortOut=%dx%d+0+0, %s}" % (
-            e["output"], e["w"], e["h"], e["r"], vin[0], vin[1], e["x"], e["y"], vin[0], vin[1], e["w"], e["h"], display.TOKEN))
+        live_e = None
+        if live_entries:
+            idx = display.entry_for(live_entries, display.same_display(e["output"], aliases))
+            if idx is not None:
+                live_e = live_entries[idx]
+        opts = display._parse_meta_options(live_e) if live_e else {"rotation": None, "extras": []}
+        rot = e.get("rotation")
+        if not rot or rot == "normal":
+            rot = opts["rotation"]
+        tok = display.vrr_metamode_token(live_e)
+        parts.append(display.metamode_for(
+            e["w"], e["h"], e["r"], e["output"], e["x"], e["y"],
+            rotation=rot, vin=e["vin"], token=tok, extra=opts["extras"],
+        ))
     return ", ".join(parts)
 
 
@@ -213,6 +229,8 @@ def xrandr_args_of(p, outs, main):
     for e in p:
         args += ["--output", e["output"], "--mode", "%dx%d" % (e["w"], e["h"]),
                  "--rate", "%.2f" % _rate_of(by[e["output"]], e["w"], e["h"], e["r"]), "--pos", "%dx%d" % (e["x"], e["y"])]
+        if e.get("rotation") in ("left", "right", "inverted"):
+            args += ["--rotate", e["rotation"]]
         if e["vin"]:
             args += ["--scale-from", "%dx%d" % e["vin"]]
         if e["output"] == main or (main not in names and e is p[0]):
@@ -257,12 +275,13 @@ def guarded_apply(choice, seconds=None):
             old = display.metamode()
         except store.Missing as e:
             raise SetError("%s: nothing was changed" % e)
-        new = metamode_of(p)
+        new = metamode_of(p, live_meta=old)
+        req_tok = display.TOKEN if any(display.TOKEN in e for e in display.meta_entries(new)) else None
 
         def check():
-            display.check_metamode()
+            display.check_metamode(require_token=req_tok)
             lit_check()
-        folder = display.guarded_change(display.with_token(old), lambda: display.set_metamode(new), check, seconds)
+        folder = display.guarded_change(display.with_vrr_policy(old), lambda: display.set_metamode(new), check, seconds)
         store.log_change("Project: %s" % TITLES[choice], old, new, "nvidia-settings -a CurrentMetaMode")
         return folder
     old = display.XR_PREFIX + json.dumps(xrandr_now(outs))

@@ -20,7 +20,7 @@
 # the shared library: its own K1 stage (library rule H-31: no install.py at its root)
 name = "nfua-common"
 package = "python3-nfua-common"
-commit = "a4778fce53076a930991a745dd6f8824ff17e36d"
+commit = "d1791a57c8b551157f39b5da977e7e0f32b14a26"
 installer = "install-library.py"
 # the rename's table of pre-rebrand names stays out of the image (gate B label legacy-names)
 exclude = ["nfua_common/data/legacy-names.txt"]
@@ -34,7 +34,7 @@ commit = "377118eccc822cb3c245f893ee8d1a5b2d81dafd"
 [[repo]]
 name = "nfua-session"
 package = "nfua-session"
-commit = "25f2f113ec1627c56d20735e0f7666f7917b0b87"
+commit = "e4488f5aa5f277752b10a872da0966d3cfb1ba9f"
 session = true
 needs = { "install.py" = "--hotkeys" }
 
@@ -51,12 +51,12 @@ commit = "dc3136024468c168ea92bf71479d32ef79a29e12"
 [[repo]]
 name = "nfua-frames"
 package = "nfua-theme"
-commit = "73883dbd036b8f5a7a9c4478449ee189cc961a99"
+commit = "080c4fb95b69b13d892480134a206586b7765de7"
 
 [[repo]]
 name = "nfua-hwsetup"
 package = "nfua-hwsetup"
-commit = "f7768e9eafb074158aa1aa3aee2073dc3674b908"
+commit = "a5b606b7e9bf063fcfe8f3ce65271cf594443ad6"
 needs = { "install.py" = "--distro", "nfua_hwsetup/plan.py" = "60-nfua-distributor.cfg" }
 
 [[repo]]
@@ -67,22 +67,22 @@ commit = "a13fb80640c5e8824c409cd98bb721201dbf579d"
 [[repo]]
 name = "nfua-explorer"
 package = "nfua-explorer"
-commit = "195833a9f224dd622d373fff14cb03fe2308c6c7"
+commit = "df755952479e1bd5d0405c76b063115074f29da9"
 
 [[repo]]
 name = "nfua-desktop"
 package = "nfua-desktop"
-commit = "e8ccba7e45a2439c30248935658c1d79cacdaa16"
+commit = "17fdf0f1e20674f536b56e626a403b49981f1223"
 
 [[repo]]
 name = "nfua-filedialog"
 package = "nfua-filedialog"
-commit = "b2377a0341cd4edb9dce2954b1f9a73b9ef0552e"
+commit = "e485bc3ce03ad39f6ae4bc3447d19cb1175094f9"
 
 [[repo]]
 name = "nfua-taskbar"
 package = "nfua-taskbar"
-commit = "d34a81e81ccf9755ac0739e5dedb42b5156db71c"
+commit = "dede72c38051a5c3fb5dfbe3937c99b96b6cf371"
 
 [[repo]]
 name = "nfua-tray"
@@ -92,42 +92,42 @@ commit = "037168396092cc741a1ee693fd8e0f09fa022b7c"
 [[repo]]
 name = "nfua-startmenu"
 package = "nfua-startmenu"
-commit = "7a11aadd88a9e13ff38da8e858f434818d249b8d"
+commit = "6299c467c22cab7f4dcb71f04645a2d79301af8c"
 
 [[repo]]
 name = "nfua-lockscreen"
 package = "nfua-lockscreen"
-commit = "dbe2340dfafc29bccbaacff9b9262625bd126078"
+commit = "f5e580ca33a41de08023b0c32cc4800f48fccc4c"
 
 [[repo]]
 name = "nfua-greeter"
 package = "nfua-greeter"
-commit = "398e167e51d095d944a8244a9cf6cb0b80a4fb3f"
+commit = "02e3d037d1316c99f7302ed6849b46d43d57acb9"
 
 [[repo]]
 name = "nfua-power"
 package = "nfua-power"
-commit = "429cb0a747c1c04521fab8074009e205ab0506da"
+commit = "617f07f873060bd28b94695363de20a55e79e736"
 
 [[repo]]
 name = "nfua-welcome"
 package = "nfua-welcome"
-commit = "79ca252b3a8c5a40725e8cbde35705b83f9aa48d"
+commit = "b5e258c1cd365d09ffc3a1251df85b6028f84990"
 
 [[repo]]
 name = "nfua-actioncenter"
 package = "nfua-actioncenter"
-commit = "f0ddce748465982c106a1ba7a591de6dbffd158b"
+commit = "05f8fd288a79b6f7984b1b3d391c53cfbc7396a0"
 
 [[repo]]
 name = "nfua-search"
 package = "nfua-search"
-commit = "59a9be5fd70a1bf78ad2789dbf63330d0c4a4449"
+commit = "e1650b0d74c5c143bdcd5d1acd98afba6dc6bb54"
 
 [[repo]]
 name = "nfua-network"
 package = "nfua-network"
-commit = "65ae23cb9e5aa465cf0281cabd07b3c84ce06c5a"
+commit = "b454d1e7181e7e067ef550987114c227da176b5c"
 
 [[repo]]
 name = "nfua-sound"
@@ -137,17 +137,17 @@ commit = "9149232b7abce02126c0e9ed5ca9cbcaebd87df7"
 [[repo]]
 name = "nfua-settings"
 package = "nfua-settings"
-commit = "ffede83a4c7a0e756538034219b315cbc05b0020"
+commit = "b2a9b08efa4bbd405d181f95cfda5d0e46088a0b"
 
 [[repo]]
 name = "nfua-alttab"
 package = "nfua-alttab"
-commit = "9bbb929dd1430d265e24af352610eff6a86a8792"
+commit = "082a5ef18d4179ddd1e5f4c0d7007ebd0e03deab"
 
 [[repo]]
 name = "nfua-osd"
 package = "nfua-osd"
-commit = "924bb6dcceba186ac78dc7ca078696d436aa801b"
+commit = "419310df22374a0dd11f9f8975044de4b69d0b08"
 
 [[repo]]
 name = "nfua-clipboard"
@@ -162,17 +162,17 @@ commit = "d878c6a2db376ca06d188a85de7914788e2fd558"
 [[repo]]
 name = "nfua-cad"
 package = "nfua-cad"
-commit = "995af9d3453cf01840ea1ac0ff12883faacf4ff0"
+commit = "cc342450d6e21392ce32f0c91e917bed03374d81"
 
 [[repo]]
 name = "nfua-keys"
 package = "nfua-keys"
-commit = "19c2889a348f2a014dbebf00b72295f8add0f33e"
+commit = "04efbe0ece222d621f8a300266e65f2456c20874"
 
 [[repo]]
 name = "nfua-edge-grab"
 package = "nfua-edge-grab"
-commit = "b10fa55262d0eae547b0e9cbf04e6bb198302b67"
+commit = "a24792f5dcd91e9e6db67bc726ca2b39c2468041"
 
 [[repo]]
 name = "nfua-devmgr"
@@ -197,7 +197,7 @@ commit = "7fe9306f43334d09a411d530210e489eeb57afd0"
 [[repo]]
 name = "nfua-diskmgmt"
 package = "nfua-diskmgmt"
-commit = "fa01611c2a8b1996f0b19de4bc131e0ee8063847"
+commit = "ca43fb246702e922416ec629df57753615cb7366"
 
 [[repo]]
 name = "nfua-firewall"
@@ -212,37 +212,37 @@ commit = "b34dbd3d1adc672b9203431deccc2f96ae43e2bc"
 [[repo]]
 name = "nfua-accounts"
 package = "nfua-accounts"
-commit = "f78ccaeb29b5dd6aa35c0c0a2b146a95e8ee16ae"
+commit = "e333cacdb997ba1aaee9cff29a68d4e8aa9c340f"
 
 [[repo]]
 name = "nfua-sysprop"
 package = "nfua-sysprop"
-commit = "8598f81e0c848369fcaa4e722d478adce10d827e"
+commit = "6a8b619026d548029efa33cacba0ed2678ff9a11"
 
 [[repo]]
 name = "nfua-cleanup"
 package = "nfua-cleanup"
-commit = "ea4178df3ba20ad2ecb41b96b9807c63f87226fb"
+commit = "9941a6cce0c10bc8ae181d2bbeb1f1667cbfbd35"
 
 [[repo]]
 name = "nfua-restore"
 package = "nfua-restore"
-commit = "b45363d9f1dacb4388dae0a5bd784f86a15430a8"
+commit = "ee2b42a7233e35f6ab959190d412255f88fcf6a6"
 
 [[repo]]
 name = "nfua-install"
 package = "nfua-install"
-commit = "84a4cb7a67f3b7e3186f38160c3f374d65f69a4e"
+commit = "0475d0f75e9509971fa98bdc847756141c58a393"
 
 [[repo]]
 name = "nfua-programs"
 package = "nfua-programs"
-commit = "11865b3ff72b7e1a573aa6ecae90077fea8f1a58"
+commit = "d9727fe28d7d93f5f08aca863a0b8ba15b52c67f"
 
 [[repo]]
 name = "nfua-taskmgr"
 package = "nfua-taskmgr"
-commit = "1ed2218f8262ea728f7347479dd73f7e81921256"
+commit = "cd0473b29a245ab1756d00dd1d67e4fb83770be5"
 
 [[repo]]
 name = "nfua-services"
@@ -267,17 +267,17 @@ commit = "39c2abc23e674bcbb7f369b1e2441ae6337bd8d4"
 [[repo]]
 name = "nfua-fontmgr"
 package = "nfua-fontmgr"
-commit = "dc66650aeeff63cf3cf5ff8141d8fc3d3b60de09"
+commit = "27f6d5e3bb5518220e3a05107663944cc0f94803"
 
 [[repo]]
 name = "nfua-resmon"
 package = "nfua-resmon"
-commit = "9bfaf6d2a241cbd1e9de9ca0d8efd3e50723036e"
+commit = "69c53073af8d6eca3ede2e3078e5c77c69fa353c"
 
 [[repo]]
 name = "nfua-startup"
 package = "nfua-startup"
-commit = "33896ec49c08326b4ca1e17855e83a878d7712cb"
+commit = "e8c510814a8c89163e17fcea6ed37c8be0b902a8"
 
 [[repo]]
 name = "nfua-security"
@@ -287,7 +287,7 @@ commit = "f0f98af9a5c2a0467342c8b90d3703261df969bb"
 [[repo]]
 name = "nfua-backup"
 package = "nfua-backup"
-commit = "92b9ef2918496c2fec1c17dcbafaf1ea07b6776a"
+commit = "e75c65168afc4abe0ac25385221e856746b3e457"
 
 [[repo]]
 name = "nfua-keybinder"
@@ -302,22 +302,22 @@ commit = "2ce3c6b07626ccd7de1259177ea155f2e36fe3d8"
 [[repo]]
 name = "nfua-calc"
 package = "nfua-calc"
-commit = "bfab4f336a923df6da00779fd444c871fadb0d60"
+commit = "b66531324b39e76ac4db75b848766c37bc5e2295"
 
 [[repo]]
 name = "nfua-notepad"
 package = "nfua-notepad"
-commit = "b0c4041468e1ce3eda540db94bfbf09014fa79cc"
+commit = "f7f9b690fef8ca2e9d139b1c6152f982f2f02300"
 
 [[repo]]
 name = "nfua-paint"
 package = "nfua-paint"
-commit = "44dec4617010f9371113bc93f6bd9c3b6bcd6572"
+commit = "a03fcd26dbbb7e4ec0403e4efc68384587a226bf"
 
 [[repo]]
 name = "nfua-photoviewer"
 package = "nfua-photoviewer"
-commit = "52846a15ddb6827ea176aba31bb7702ae5dce951"
+commit = "9a87322310e13348afe105080ea3a77d8be1a5ee"
 
 [[repo]]
 name = "nfua-clock"
@@ -327,62 +327,62 @@ commit = "bc2939d1ad42dc794f2d638c6500eb9f2e78cf15"
 [[repo]]
 name = "nfua-sticky"
 package = "nfua-sticky"
-commit = "c1bf067e9c6c9ead6309fc0a24521e7f1ea66417"
+commit = "dc3ab30d69b4e1d7c882b2ebaf8e67266a620fb0"
 
 [[repo]]
 name = "nfua-import"
 package = "nfua-import"
-commit = "03e3493efdabda75b98e7b84d78b968436be1cf6"
+commit = "1ea7705d831166db039b03c7373d240faf66d776"
 
 [[repo]]
 name = "nfua-presets"
 package = "nfua-presets"
-commit = "a7c1b9e8ef6b78bc05175856b5db91dabb4aa7c8"
+commit = "19f2e5e93996c7b00047a7384eddf45e6c9bf0de"
 
 [[repo]]
 name = "nfua-games"
 package = "nfua-games"
-commit = "c1a1210a2f09b9240d004e47d2925703a7b8f88f"
+commit = "3d6236ebe465494d53f3bbd587e202a1357b8d10"
 
 [[repo]]
 name = "nfua-gamemode"
 package = "nfua-gamemode"
-commit = "0fd730e60a5fc6a2dcf1911cde081b927d676edd"
+commit = "51bc159f4ecbd882a58890bd781aa8e698d6bb9e"
 
 [[repo]]
 name = "nfua-bench"
 package = "nfua-bench"
-commit = "1d50109a3bea179fbd999db306a06ee18a6f4bec"
+commit = "de9480a8fd6bcc4924932f58dd95c56a4b0c8ed6"
 
 [[repo]]
 name = "snip"
 package = "nfua-snip"
-commit = "aff9f49c2ff350873403b734c74ff12deebe7e12"
+commit = "0007b2eeacad36c154a30454b5530fdccf628d2c"
 
 [[repo]]
 name = "nfua-polkit-agent"
 package = "nfua-polkit-agent"
-commit = "7e8c6b04dc0fe6c7d3f6d94277db1fcba5f3fd1b"
+commit = "024795797713a4386113e8c61d630bd4fa4137d9"
 
 [[repo]]
 name = "nfua-terminal"
 package = "nfua-terminal"
-commit = "ddd4649c49db9876d79a96bc6052edd0cfb58e4c"
+commit = "85886bfe0e5311242d526e73ac2e48f53aae479a"
 
 [[repo]]
 name = "nfua-syscheck"
 package = "nfua-syscheck"
-commit = "e0f9c8d75512dbf3b7b259c27d4d01fa813f1417"
+commit = "f313294d78cb720949e4daf41a954cb8521b4e21"
 
 [[repo]]
 name = "nfua-scroll"
 package = "nfua-scroll"
-commit = "72cb60a2df071adfe5014c7de0d98baeed3ff5a6"
+commit = "1ed6bbcb0e6c46fc6604f05826be6cdc8f197e39"
 
 [[repo]]
 name = "nfua-overlay"
 package = "nfua-overlay"
-commit = "ee6c3e224e1bbe6c41ad9bf1116c95e806dd1977"
+commit = "d1785dc71ca001b8f473c7ae1863eaa7d9508cd0"
 
 [[repo]]
 name = "nfua-window-memory"
@@ -407,4 +407,4 @@ commit = "644e8a5960022dff4c20805e5add3667370e0908"
 [[repo]]
 name = "linux-gamecapture"
 package = "linux-gamecapture"
-commit = "24d400e0ea0c78277f49787782aa01b5a0213b61"
+commit = "6bb29276b8d933a8ac984238f9c823ca84ca4066"

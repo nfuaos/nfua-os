@@ -12,6 +12,8 @@ import json
 import os
 import subprocess
 
+from nfua_common import paths
+
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 FILE = os.path.join(REPO, "catalog", "extras.json")
 SELF = "nfua-install"
@@ -19,12 +21,12 @@ GAMECAPTURE_SO = "/usr/lib/x86_64-linux-gnu/obs-plugins/linux-gamecapture.so"
 
 
 def _root_prefix():
-    return os.environ.get("NFUA_INSTALL_ROOT", "").rstrip("/")
+    return paths.test_env("NFUA_INSTALL_ROOT").rstrip("/")
 
 
 def is_packaged():
     """True when running from a packaged distro install rather than a dev git checkout."""
-    ov = os.environ.get("NFUA_INSTALL_PACKAGED")
+    ov = paths.test_env("NFUA_INSTALL_PACKAGED")
     if ov == "1":
         return True
     if ov == "0":
@@ -127,7 +129,7 @@ def filter_packaged(data, inst=None, avail=None):
 
 
 def load(path=None, packaged=None, inst=None, avail=None):
-    with open(path or os.environ.get("NFUA_INSTALL_EXTRAS") or FILE, encoding="utf-8") as f:
+    with open(path or paths.test_env("NFUA_INSTALL_EXTRAS") or FILE, encoding="utf-8") as f:
         data = json.load(f)
     if is_packaged() if packaged is None else packaged:
         return filter_packaged(data, inst=inst, avail=avail)

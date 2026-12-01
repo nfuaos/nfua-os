@@ -50,8 +50,8 @@ def index_for_angle(n, ang):
     return int(rel // span) % n
 
 
-def short(preset, hz=None):
-    """The one line under a slice's name (HZ: the screen's refresh rate for the "auto" cap)."""
+def short(preset, hz=None, vrr=None):
+    """The one line under a slice's name (HZ: refresh rate; VRR: active variable refresh support)."""
     if preset["restore"]:
         return "Restore Settings"
     st = preset["settings"]
@@ -59,8 +59,13 @@ def short(preset, hz=None):
     if st.get("fps_cap") is not None:
         v = st["fps_cap"]
         if v == "auto":
-            cap = levers.auto_cap_for_hz(hz) if hz else None
-            bits.append("%d FPS" % cap if cap is not None else "cap: refresh - 3")
+            if vrr is None:
+                vrr = levers.Ctx().vrr_active()
+            cap = levers.auto_cap_for_hz(hz, vrr=vrr) if hz else None
+            if not cap:
+                bits.append("cap: refresh - 3" if (vrr and not hz) else "No cap")
+            else:
+                bits.append("%d FPS" % cap)
         else:
             bits.append("No cap" if v == 0 else "%d FPS" % v)
     if st.get("vsync") is not None:
@@ -158,6 +163,7 @@ class Wheel(QWidget):
         self.setFixedSize(side, side)
         self.setMask(QRegion(0, 0, side, side, QRegion.RegionType.Ellipse))
         self.under = None              # QPixmap of the screen under the wheel (device pixels)
+        self._vrr = levers.Ctx().vrr_active()
         self.presets = []
         self.active = None
         self.hover = None              # index, "centre" or None
@@ -189,6 +195,7 @@ class Wheel(QWidget):
     # -- showing -------------------------------------------------------------------------------
     def popup(self, presets, active=None, at=None, asked_at=None):
         self.presets = store.filter_visible(presets)[:6]
+        self._vrr = levers.Ctx().vrr_active()
         self.active = active
         self.hover = None
         self.last = None
@@ -247,6 +254,7 @@ class Wheel(QWidget):
         if h is not None:
             h.setMouseGrabEnabled(False)
             h.setKeyboardGrabEnabled(False)
+        self.under = None
         self.hide()
 
     def choose(self, i):
@@ -408,7 +416,8 @@ class Wheel(QWidget):
         show_text = pr.get("show_text", True) is not False
         isz = 24 if show_text else 32
         num_prefix = "%d | " % (i + 1)
-        raw_lines = [(True, pr["name"], self.f_name, fg), (False, short(pr, self.hz()), self.f_sub, dim)] if show_text else []
+        raw_lines = [(True, pr["name"], self.f_name, fg),
+                     (False, short(pr, self.hz(), vrr=self._vrr), self.f_sub, dim)] if show_text else []
 
         def layout(items):
             hs = [crisp.line_height(f, self) for _t_is_title, _t, f, _c in items]

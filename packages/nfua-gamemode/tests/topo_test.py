@@ -114,10 +114,46 @@ t.ok("96 MB" in r.reason and "frequency" in r.reason and "root" in r.reason, "..
 r = read(make2("7950x3d-b", 16, [set(range(8)), set(range(8, 16))], sizes={0: "32768K", 1: "98304K"}))
 t.eq(sorted(r.game), list(range(8, 16)), "the V-cache die found wherever it is")
 
-# 7800X3D: one CCD (one cache group), 8 cores with SMT
+# 7800X3D: one CCD (one cache group), 8 cores with SMT -> background gets max(2, 25%) = 2 cores
 r = read(make2("7800x3d", 16, [set(range(16))], siblings=pairs(8, 8), sizes={0: "98304K"}))
-t.eq((r.kind, r.split, sorted(r.rest)), ("single", True, [7, 15]), "7800X3D: one die: the last core (both threads) is the background")
-t.eq(sorted(r.game), [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14], "...the game gets the other 7 whole cores")
+t.eq((r.kind, r.split, sorted(r.rest)), ("single", True, [6, 7, 14, 15]), "7800X3D: one die: last 2 cores (4 threads) are background")
+t.eq(sorted(r.game), [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13], "...the game gets the other 6 whole cores")
+
+# Zen/Zen2 dual-CCX CPUs with < 6 cores per L3 group fall through to single rule (never cut to 3 or 4 cores!)
+# Ryzen 5 3600: 6C/12T, 2x3 CCX (L3 16 MB each)
+r = read(make2("r5-3600", 12, [set(range(3)) | set(range(6, 9)), set(range(3, 6)) | set(range(9, 12))],
+               siblings=pairs(6, 6), sizes={0: "16384K", 1: "16384K"}))
+t.eq((r.kind, r.split, len(r.layout.phys_of(r.game)) if r.layout else len([c for c in topo.Layout().cores]), sorted(r.rest)),
+     ("single", True, 4, [4, 5, 10, 11]), "Ryzen 5 3600 (2x3 CCX): falls back to single (4 game cores, 2 bg cores)")
+# Verify directly with explicit layout on r5-3600
+os.environ["NFUA_GAMEMODE_SYS"] = os.path.join(ROOT, "r5-3600")
+r3600 = topo.choose({}, layout=topo.Layout())
+os.environ.pop("NFUA_GAMEMODE_SYS")
+t.eq((r3600.kind, len(r3600.layout.phys_of(r3600.game)), len(r3600.layout.phys_of(r3600.rest))),
+     ("single", 4, 2), "Ryzen 5 3600: 4 physical cores for game, 2 for background")
+
+# Ryzen 7 3700X: 8C/16T, 2x4 CCX (L3 16 MB each) -> falls back to single (6 game, 2 bg)
+r = read(make2("r7-3700x", 16, [set(range(4)) | set(range(8, 12)), set(range(4, 8)) | set(range(12, 16))],
+               siblings=pairs(8, 8), sizes={0: "16384K", 1: "16384K"}))
+t.eq((r.kind, r.split, sorted(r.rest)), ("single", True, [6, 7, 14, 15]),
+     "Ryzen 7 3700X (2x4 CCX): falls back to single (6 game cores, 2 bg cores)")
+
+# Ryzen 3 3100: 4C/8T, 2x2 CCX -> falls back to small (no split)
+r = read(make2("r3-3100", 8, [{0, 1, 4, 5}, {2, 3, 6, 7}], siblings=pairs(4, 4), sizes={0: "16384K", 1: "16384K"}))
+t.eq((r.kind, r.split), ("small", False), "Ryzen 3 3100 (2x2 CCX): no split")
+
+# 5900X: 12C/24T, 2x6 CCD -> >= 6 cores per group, keeps ccds
+r = read(make2("5900x", 24, [set(range(6)) | set(range(12, 18)), set(range(6, 12)) | set(range(18, 24))],
+               siblings=pairs(12, 12)))
+t.eq((r.kind, r.split, sorted(r.game)), ("ccds", True, list(range(6)) + list(range(12, 18))),
+     "5900X (2x6 CCD): keeps ccds split")
+
+# 6-core single CCD (e.g. 5600X) and 12-core single group: max(2 cores, 25%) background
+r = read(make2("6c-single", 6, [set(range(6))]))
+t.eq((r.kind, sorted(r.game), sorted(r.rest)), ("single", [0, 1, 2, 3], [4, 5]), "6-core single: 4 game, 2 bg")
+r = read(make2("12c-single", 12, [set(range(12))]))
+t.eq((r.kind, sorted(r.game), sorted(r.rest)), ("single", list(range(9)), [9, 10, 11]),
+     "12-core single: 25% = 3 bg cores, 9 game cores")
 
 # Intel 8P (HT) + 16E: P-cores 0-15 (pairs 0/1 ...), E-cores 16-31
 psib = [{2 * i, 2 * i + 1} for i in range(8)]
@@ -125,12 +161,25 @@ r = read(make2("intel-8p16e", 32, [set(range(32))], siblings=psib, hybrid=(set(r
 t.eq((r.kind, sorted(r.game), sorted(r.rest), sorted(r.low)), ("hybrid", list(range(16)), list(range(16, 32)), [30, 31]),
      "Intel 8P+16E: game on the P-cores, background on the E-cores")
 t.ok("8 P-cores" in r.reason and "16 E-cores" in r.reason, "...in one plain line", r.reason)
-# hybrid without the cpu_core / cpu_atom folders: cpu_capacity, then max frequency
+
+# Intel 2P (HT) + 8E (12 threads): P < 6 -> game gets P + E, background keeps 2..4 E-cores
+r = read(make2("intel-2p8e", 12, [set(range(12))], siblings=[{0, 1}, {2, 3}], hybrid=(set(range(4)), set(range(4, 12)))))
+t.eq((r.kind, r.split, sorted(r.game), sorted(r.rest)), ("hybrid", True, list(range(8)), [8, 9, 10, 11]),
+     "Intel 2P+8E: P < 6 gives game 2P + 4E, keeps 4 E-cores for background")
+
+# hybrid without cpu_core / cpu_atom: cpu_capacity (>= 1.2x gap); 4P+4E shares E-cores so game >= 6 cores
 r = read(make2("cap", 12, [set(range(12))], siblings=[{2 * i, 2 * i + 1} for i in range(4)],
                capacity=lambda c: 1024 if c < 8 else 600))
-t.eq((r.kind, sorted(r.game)), ("hybrid", list(range(8))), "hybrid found by core capacity")
-r = read(make2("freq", 12, [set(range(12))], freq=lambda c: 5400000 if c < 6 else 4000000))
-t.eq((r.kind, sorted(r.game)), ("hybrid", list(range(6))), "hybrid found by two clear frequency clusters")
+t.eq((r.kind, sorted(r.game), sorted(r.rest)), ("hybrid", list(range(10)), [10, 11]),
+     "hybrid found by core capacity (>= 1.2x), 4P+4E gives game 4P+2E and keeps 2 E-cores")
+r = read(make2("cap-close", 12, [set(range(12))], capacity=lambda c: 1024 if c < 4 else 900))
+t.eq(r.kind, "single", "small cpu_capacity difference (< 1.2x) is not hybrid")
+# Max frequency without cpu_core/cpu_atom (e.g. AMD dense-core APU) is NOT hybrid
+r = read(make2("freq-no-types", 12, [set(range(12))], freq=lambda c: 5400000 if c < 4 else 4000000))
+t.eq(r.kind, "single", "max frequency without cpu_core/cpu_atom is not hybrid")
+# Max frequency WITH cpu_core/cpu_atom dirs present still works as fallback
+r = read(make2("freq-with-types", 12, [set(range(12))], hybrid=(set(), set()), freq=lambda c: 5400000 if c < 6 else 4000000))
+t.eq((r.kind, sorted(r.game)), ("hybrid", list(range(6))), "max frequency with core type dirs still classifies hybrid")
 r = read(make2("freq-close", 12, [set(range(12))], freq=lambda c: 4900000 if c < 2 else 4700000))
 t.eq(r.kind, "single", "small boost differences (preferred cores) are not hybrid")
 

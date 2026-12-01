@@ -505,7 +505,10 @@ def check_step(step, pl, purge=False):
         names = rest[len(APT_OPTIONS) + len(extra):]
         allowed = {"remove": sorted(pl.names()), "purge": sorted(pl.main),
                    "install": getattr(pl, "repair_names", None)}.get(verb)
-        if allowed is None or names != allowed or not names:
+        if verb == "purge":
+            if not names or sorted(set(names)) != names or not (set(names) <= set(pl.main)):
+                raise Refused("the packages are not from the program's own package list")
+        elif allowed is None or names != allowed or not names:
             raise Refused("the packages are not exactly the ones the simulation listed")
         for n in names:
             if not PKG_NAME.fullmatch(n.split("=", 1)[0]) or any(c in n for c in "*?[]{}$`'\" \t;|&<>()\\"):
@@ -533,19 +536,63 @@ def check_step(step, pl, purge=False):
             raise Refused("forbidden word in the command line: %s" % x)
 
 
-def purge_check(pl):
-    """Between the removal and the deletion of the settings: the purge must touch exactly the
-    program's own (now removed) packages. -> (ok, message)"""
+def _remaining_for_purge(names):
+    """Subset of NAMES that dpkg still holds (e.g. 'rc' conffiles left) after removal."""
     try:
-        sim = simulate("purge", sorted(pl.main))
+        rc, out, _err = tools.run("dpkg-query", ["-W", "-f=${binary:Package}\\t${db:Status-Abbrev}\\n"])
+    except (Refused, tools.ToolMissing):
+        return None
+    if rc != 0:
+        return None
+    states = {}
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        pkg, st = parts[0], parts[1].strip()
+        states[pkg] = st
+        states.setdefault(pkg.split(":", 1)[0], st)
+    left = []
+    for n in names:
+        st = states.get(n)
+        if st is None and ":" not in n:
+            st = states.get(n.split(":", 1)[0])
+        if st and st[1:2] not in ("n", ""):
+            left.append(n)
+    return left
+
+
+def purge_check(pl):
+    """Between the removal and the deletion of the settings: the purge may only touch the
+    program's own (now removed) packages. -> (ok, message)"""
+    remaining = _remaining_for_purge(sorted(pl.main))
+    if remaining == []:
+        return True, "no configuration files left to delete"
+    targets = remaining if remaining is not None else sorted(pl.main)
+    try:
+        sim = simulate("purge", targets)
     except (Refused, tools.ToolMissing) as e:
         return False, str(e)
     if sim.rc != 0 or sim.errors:
         return False, "; ".join(sim.errors) or "the simulation failed"
     touched = sorted(n.split(":", 1)[0] for n, v in sim.gone)
-    if sim.install or touched != sorted(n.split(":", 1)[0] for n in pl.main):
+    allowed = {n.split(":", 1)[0] for n in pl.main}
+    if sim.install or not (set(touched) <= allowed):
         return False, "deleting the settings would touch other packages (%s); skipped" % ", ".join(touched)
+    if not touched:
+        return True, "no configuration files left to delete"
     return True, ""
+
+
+def purge_step(pl):
+    """Rebuild the purge step for only the packages that still have configuration files left."""
+    remaining = _remaining_for_purge(sorted(pl.main))
+    targets = remaining if remaining is not None else sorted(pl.main)
+    if not targets:
+        return None
+    s = Step("Deleting the settings of %s" % pl.title, apt_argv("purge", targets), root=True, expect=targets)
+    check_step(s, pl, purge=True)
+    return s
 
 
 # ------------------------------------------------------------------ Repair (debs only)

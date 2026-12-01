@@ -140,9 +140,11 @@ rc, out, err = run_json(env, "--apply", "Max FPS")
 t.eq(rc, 0, "Max FPS applied (exit 0): " + err[-200:])
 t.eq(standins.state(top, "nfua-gamemode")["on"], False, "Max FPS leaves Game Mode untouched")
 e = kvfile.read(os.path.join(top, "home", ENVD))
-t.eq((e.get("DXVK_FRAME_RATE"), e.get("VKD3D_FRAME_RATE"), e.get("__GL_SYNC_TO_VBLANK")), (None, None, "0"),
-     "environment.d: the old cap lines (141) removed, only OpenGL sync off written")
+t.eq((e.get("DXVK_FRAME_RATE"), e.get("VKD3D_FRAME_RATE"), e.get("__GL_SYNC_TO_VBLANK")), (None, None, None),
+     "P1-28 environment.d: the old cap and OpenGL sync keys are removed, never written session-wide")
 t.eq(e.get("DXVK_CONFIG"), None, "environment.d: no DXVK_CONFIG")
+rc_ge, ge, _ = run_json(env, "--game-env", "--json")
+t.eq((rc_ge, ge), (0, {"__GL_SYNC_TO_VBLANK": "0"}), "P1-28: --game-env supplies per-game OpenGL V-Sync off")
 t.ok(out["steps"] and not any(s.get("warning") for s in out["steps"]), "no inherited cap: no warning")
 u = kvfile.read(os.path.join(top, "home", US), "py")
 t.eq((u["DXVK_FRAME_RATE"], u["PROTON_LOG"], u["DXVK_CONFIG"]), ("0", "0", "dxgi.syncInterval=0;d3d9.presentInterval=0"),
@@ -159,8 +161,10 @@ t.eq(standins.state(top, "nfua-power")["active"], "performance", "M-201: Max FPS
 rc, out, err = run_json(env, "--apply", "2")
 t.eq(rc, 0, "Max smoothness applied by number")
 e = kvfile.read(os.path.join(top, "home", ENVD))
-t.eq((e.get("DXVK_FRAME_RATE"), e.get("VKD3D_FRAME_RATE"), e["__GL_SYNC_TO_VBLANK"], e.get("DXVK_CONFIG")),
-     (None, None, "1", None), "environment.d: still no cap / DXVK_CONFIG, OpenGL sync on")
+t.eq((e.get("DXVK_FRAME_RATE"), e.get("VKD3D_FRAME_RATE"), e.get("__GL_SYNC_TO_VBLANK"), e.get("DXVK_CONFIG")),
+     (None, None, None, None), "P1-28 environment.d: still no cap / DXVK_CONFIG / OpenGL key")
+rc_ge, ge, _ = run_json(env, "--game-env", "--json")
+t.eq((rc_ge, ge), (0, {"__GL_SYNC_TO_VBLANK": "1"}), "P1-28: --game-env supplies per-game OpenGL V-Sync on")
 u = kvfile.read(os.path.join(top, "home", US), "py")
 t.eq((u["DXVK_FRAME_RATE"], u["VKD3D_FRAME_RATE"], u["DXVK_CONFIG"]),
      ("157", "157", "dxgi.syncInterval=1;d3d9.presentInterval=1"), "user_settings.py: cap 157, sync on")
@@ -540,8 +544,8 @@ for d, _dirs, files in os.walk(os.path.join(HERE, "nfua_presets")):
             src += text
             if re.search(r"use_compositing", text):
                 comp.append(f)
-t.ok(not re.search(r"gsync|G-SYNC on|__GL_GSYNC|VRR_|AllowGSYNC|vrr", src.replace("G-SYNC / VRR", ""), re.I),
-     "no code touches G-SYNC or VRR")
+t.ok(not re.search(r"gsync\s+(on|off)|--set.*vrr|__GL_GSYNC|VRR_ENABLED|AllowGSYNC|AllowVRR", src, re.I),
+     "no code changes or enables G-SYNC or VRR (read-only VRR detection only)")
 t.eq(comp, ["xfwm.py"], "the compositor key is written only by xfwm.py")
 
 
@@ -701,9 +705,54 @@ e = kvfile.read(os.path.join(top, "home", ENVD))
 t.eq((u.get("DXVK_FRAME_RATE"), u.get("VKD3D_FRAME_RATE"), m.get("fps_limit"), e.get("DXVK_FRAME_RATE")),
      ("141", "141", "141", None),
      "M-58: Proton user_settings.py, MangoHud.conf updated to 141 and environment.d cap cleared")
-t.eq((levers.auto_cap_for_hz(144), levers.auto_cap_for_hz(160), levers.auto_cap_for_hz(120), levers.auto_cap_for_hz(60)),
-     (141, 157, 117, 57), "auto_cap_for_hz: always Hz - 3 (144->141, 160->157, 120->117, 60->57)")
-t.eq(levers.auto_cap_for_hz(3), 1, "M-58: low Hz clamped safely to >=1")
+t.eq((levers.auto_cap_for_hz(144, vrr=True), levers.auto_cap_for_hz(160, vrr=True),
+      levers.auto_cap_for_hz(120, vrr=True), levers.auto_cap_for_hz(60, vrr=True)),
+     (141, 157, 117, 57), "auto_cap_for_hz (VRR on): Hz - 3 (144->141, 160->157, 120->117, 60->57)")
+t.eq((levers.auto_cap_for_hz(144, vrr=False), levers.auto_cap_for_hz(160, vrr=False)),
+     (0, 0), "P1-28 auto_cap_for_hz (VRR off): returns 0 (no cap on fixed-refresh monitor)")
+t.eq(levers.auto_cap_for_hz(3, vrr=True), 1, "M-58: low Hz clamped safely to >=1")
+
+# ---- P0-7 & P1-28: VRR-off cap, restore guard while game running, ref-counted sessions -------
+print("--", "p0-7 & p1-28")
+nv_env = dict(env, NFUA_PRESETS_VRR="0")
+rc, out, err = run_json(nv_env, "--apply", "smooth", "--plan")
+sm_nv = {s["setting"]: s for s in out["steps"]}
+t.eq((rc, sm_nv["fps_cap"]["value"], sm_nv["fps_cap"]["text"], levers.cap_value("auto", levers.Ctx(nv_env))),
+     (0, "auto", "no cap (VRR off)", 0), "P1-28: fixed-refresh (VRR off) resolves auto fps_cap to no cap")
+
+ptop, penv = fresh("p07")
+set_xf(ptop, use_compositing=True)
+rc, _, err = run_json(penv, "--apply", "max-fps", "--quiet")
+t.eq(rc, 0, "P0-7: Max FPS applied", err)
+gm_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+try:
+    rc, acq, err = run_json(penv, "--acquire-session", "game-1", str(gm_proc.pid), "max-fps")
+    t.eq((rc, list(acq["active_sessions"].keys())), (0, ["game-1"]), "P0-7: session acquired")
+    rc, out, err = run_json(penv, "--restore", "--quiet")
+    t.ok(rc == 1 and "still running" in (out.get("refused") or ""),
+         "P0-7: --restore refused while tracked game PID is still alive", (rc, out))
+    t.eq(xf(ptop)["/general/use_compositing"], False, "P0-7: compositor stays off while game runs")
+    rc, _, _ = run_json(penv, "--apply", "normal", "--force", "--quiet")
+    t.eq(rc, 0, "P0-7: --force allows explicit restore even during active session")
+finally:
+    gm_proc.terminate()
+    gm_proc.wait(timeout=5)
+run_json(penv, "--apply", "max-fps", "--quiet")
+crashed = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+rc, acq2, _ = run_json(penv, "--acquire-session", "game-2", str(crashed.pid), "max-fps")
+t.eq((rc, list(acq2["active_sessions"].keys())), (0, ["game-2"]), "P0-7: second session acquired cleanly")
+crashed.terminate()
+crashed.wait(timeout=5)
+rc, acq3, _ = run_json(penv, "--acquire-session", "game-dead", "99999999", "max-fps")
+t.eq(acq3["active_sessions"], {}, "P0-7: dead PIDs (crashed and nonexistent) are pruned cleanly on acquire")
+crashed2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+run_json(penv, "--acquire-session", "game-3", str(crashed2.pid), "max-fps")
+crashed2.terminate()
+crashed2.wait(timeout=5)
+rc, rec, err = run_json(penv, "--recover")
+t.eq((rc, rec.get("ok"), rec.get("recovered")), (0, True, True),
+     "P0-7: --recover prunes dead game session and restores levers once no game processes remain", (rc, rec))
+t.eq(xf(ptop)["/general/use_compositing"], True, "P0-7: --recover restored compositor")
 
 # ---- Game Mode legacy migration ------------------------------------------------------------
 print("--", "gamemode migration")

@@ -393,7 +393,7 @@ p = subprocess.run(["python3", "-I", "-B", os.path.join(inst, "install.py"), "--
                    cwd="/", env=iso_env, capture_output=True, text=True, timeout=120)
 check(p.returncode == 2 and "running system's own root" in p.stdout, "the ISO's call with --target /: refused", p.stdout)
 
-# ---------------------------------------------------------------- euid 0: only --distro runs
+# ---------------------------------------------------------------- euid 0: only --distro and --boot run
 import install  # noqa: E402
 import contextlib  # noqa: E402
 import io  # noqa: E402
@@ -401,7 +401,16 @@ for args in (["--system", "--dry-run"], ["--plan"], ["--user", "--dry-run"], ["-
     buf = io.StringIO()
     with contextlib.redirect_stderr(buf):
         rc = install.main(args, euid=0)
-    check(rc == 2 and "only --distro runs" in buf.getvalue(), "euid 0: %s refused" % " ".join(args), buf.getvalue())
+    check(rc == 2 and "only --distro and --boot run" in buf.getvalue(), "euid 0: %s refused" % " ".join(args), buf.getvalue())
+buf = io.StringIO()
+os.environ["NFUA_SYSROOT"] = sysroot("refuse")
+try:
+    with contextlib.redirect_stdout(buf):
+        rc = install.main(["--boot", "--root", t, "--dry-run", "--json"], euid=0)
+finally:
+    os.environ.pop("NFUA_SYSROOT")
+check(rc == 0 and json.loads(buf.getvalue()).get("root") == os.path.realpath(t), "euid 0: --boot --dry-run runs",
+      buf.getvalue()[:300])
 buf = io.StringIO()
 os.environ["NFUA_SYSROOT"] = sysroot("refuse")
 try:

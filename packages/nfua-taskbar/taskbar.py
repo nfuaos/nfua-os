@@ -884,10 +884,13 @@ class Bar(Gtk.Window):
             size = {"bottom": screen_h - (g.y + g.height) + t, "top": g.y + t, "left": g.x + t,
                     "right": screen_w - (g.x + g.width) + t}[edge]
             span = (g.x, g.x + g.width) if edge in ("bottom", "top") else (g.y, g.y + g.height)
+            full_edge = (0, screen_w) if edge in ("bottom", "top") else (0, screen_h)
+            legacy_size = False if (len(mons) > 1 and (size != t or span != full_edge)) else t * scale
             if self.autohide.on:                     # hidden or not, it reserves nothing
                 self.x.set_strut(win.get_xid(), edge, 0, 0, 0)
             elif not self._moving:                   # while the pointer holds the bar: once, at the end
-                self.x.set_strut(win.get_xid(), edge, size * scale, span[0] * scale, span[1] * scale - 1)
+                self.x.set_strut(win.get_xid(), edge, size * scale, span[0] * scale, span[1] * scale - 1,
+                                 legacy_size=legacy_size)
             self.geometry_soon()
             self.repark_xembed_soon()
             if self.edge is not None and not self._moving:   # the hard edge (edge.py)

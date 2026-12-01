@@ -18,12 +18,14 @@ launcher, nothing resident; one installer with five parts for an installed machi
 | `python3 install.py --system --status` | per file: installed / older than this version / changed since / not installed (JSON) | none |
 | `python3 install.py --user [--dry-run \| --undo \| --status]` | the user part (home folder only) | none |
 | `python3 install.py --user --refresh` | run by the sign-in autostart: rewrites the render node when it moved | none |
+| `python3 install.py --user --auto [--dry-run]` | run by the packaged session autostart: applies or refreshes user defaults on matching hardware unless `--user --undo` opted out | none |
 | `python3 install.py --user --browser APP-ID=NAME-flags.conf [--dry-run]` | the user part + that sandboxed browser's own flags file `~/.var/app/APP-ID/config/NAME-flags.conf` (App Installer runs it after it installed a Chromium-based browser); nothing on a computer that gets neither half | none |
 | `python3 install.py --distro --target ROOT [--ram-bytes N] [--locale L] [--timezone TZ] [--dry-run [--json]]` | the distro defaults into an installed system's root (below) | the ISO installer, **as root** |
 | `python3 install.py --distro --target ROOT --undo [--dry-run]` | removes / restores what `--distro` wrote there | as root |
+| `python3 install.py --boot [--root DIR] [--dry-run [--json] \| --undo [--dry-run]]` | boot-time hardware & laptop quirks (`xconf`, `bridge`, `dgpu-pm`, `nvidia-sleep`, `route`, `skel-vaapi`), invoked by `nfua-gpu-firstboot` | **as root** (or `--root DIR` in tests) |
 | `python3 install.py --system --destdir DIR` | the package `nfua-hwsetup` (NFUA OS image, contract K1; below): writes only under DIR | none; also as root of the image build's user namespace |
 
-Under euid 0 only `--distro` (and `--version`) runs; everything else refuses (the `--system` record belongs
+Under euid 0 only `--distro`, `--boot` (and `--version`) run; everything else refuses (the `--system` record belongs
 in the user's home). An automation session may only use `--plan`, `--dry-run`, `--status` and `--system --skip`
 (the record alone); a test harness or a HOME that is not the account's own never changes the real system.
 
@@ -112,8 +114,8 @@ word are refused) writes only under DIR:
   the user installer keeps `/etc/dbus-1/system.d` on a development PC) and the polkit action
   `/usr/share/polkit-1/actions/io.github.nfuaos.hwsetup.policy`: the Wi-Fi country helper is bus-activated on
   every NFUA OS system (it does nothing until Network Settings calls it; the password every time).
-- `/usr/libexec/nfua/nfua-gpu-firstboot` (755): `--distro`'s first-boot unit runs this copy when the target has it,
-  so an installed NFUA OS keeps `/usr/local` empty.
+- `/usr/libexec/nfua/nfua-gpu-firstboot` (755) + `/usr/lib/systemd/system/nfua-gpu-firstboot.service`: `--distro`'s first-boot unit runs this copy when the target has it (applying `gpu-manager` and `install.py --boot` quirks), so an installed NFUA OS keeps `/usr/local` empty.
+- `/etc/xdg/xdg-nfua/autostart/nfua-hwsetup-user.desktop`: NFUA session autostart running `install.py --user --auto` so each account gets VA-API and hybrid GPU defaults at sign-in.
 - `/usr/bin/prime-run` (755): PRIME render offload wrapper (`__NV_PRIME_RENDER_OFFLOAD=1` etc.) for discrete
   NVIDIA GPUs (`nvidia-prime` does not ship `/usr/bin/prime-run`).
 Package description: `packaging/package.toml` (architecture all; Depends python3, python3-nfua-common, python3-gi,

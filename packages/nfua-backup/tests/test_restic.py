@@ -254,6 +254,44 @@ try:
     t.eq(rc, 0, "back to plain folders")
     rc, ls = cli("--list", "--json")
     t.eq((ls.get("kind"), ls.get("versions")), ("folders", []), "plain folders: its own (empty) list")
+
+    # P0-13: restic glob escaping for [ ] * ?, out-of-$HOME repo exclude, and /home/shared listing
+    print("--", "P0-13 restic globs & listing")
+    cli("--set", "kind=encrypted")
+    bracket_file = os.path.join(w.home, "Documents", "Tax [2026].pdf")
+    sandbox.write(bracket_file, "tax-data-2026\n")
+    time.sleep(1.1)
+    rc, rb = cli("--run")
+    t.eq(rc, 0, "encrypted backup with bracketed filename: %s" % rb.get("why"))
+    os.unlink(bracket_file)
+    rc, rr = cli("--restore", "latest", "--item", "home/Documents/Tax [2026].pdf", "--yes")
+    t.eq(rc, 0, "restore bracketed filename: %s" % (rr.get("why") or rr.get("errors")))
+    t.ok(os.path.isfile(bracket_file) and open(bracket_file).read() == "tax-data-2026\n",
+         "Tax [2026].pdf restored (not 0 files)")
+    t.eq(bk_repo.escape_restic_pattern("/a/Tax [2026]*?.pdf"), r"/a/Tax \[2026\]\*\?.pdf",
+         "escape_restic_pattern escapes [, ], *, ?")
+
+    # Out-of-$HOME repo path must not get $HOME prepended in restic_excludes
+    ext_repo = "/run/media/jdoe/Dawn7/NFUA Backup/jdoe-testpc.encrypted"
+    ex_lines = bk_repo.restic_excludes(["/home_rel", "*.tmp"], "/home/jdoe") + [bk_repo.escape_restic_pattern(ext_repo)]
+    t.ok(ext_repo in ex_lines and not any(x.startswith("/home/jdoe/run/") for x in ex_lines),
+         "out-of-HOME repo exclude keeps absolute path")
+
+    # /home/shared listing visibility
+    fake_rp = bk_repo.ResticRepo(bk_settings.load(), w.usb, password=PW)
+    class _FakeRes:
+        stdout = "\n".join([
+            json.dumps({"struct_type": "node", "path": "/home", "name": "home", "type": "dir"}),
+            json.dumps({"struct_type": "node", "path": "/home/shared", "name": "shared", "type": "dir"}),
+            json.dumps({"struct_type": "node", "path": "/home/shared/doc.txt", "name": "doc.txt", "type": "file", "size": 5}),
+        ])
+    fake_rp.run = lambda *a, **kw: _FakeRes()
+    kids = fake_rp.listing({"id": "snap1", "home": "/home/jdoe"})
+    t.ok(any(n == "root" for n, *_ in kids.get("", [])), "/home/shared surfaces root in top listing")
+    t.ok(any(n == "home" for n, *_ in kids.get("root", [])), "/home/shared surfaces home under root")
+    t.ok(any(n == "shared" for n, *_ in kids.get("root/home", [])), "/home/shared surfaces shared under root/home")
+    t.ok(any(n == "doc.txt" for n, *_ in kids.get("root/home/shared", [])), "doc.txt visible under root/home/shared")
+    cli("--set", "kind=folders")
 finally:
     w.close()
     t.eq(sandbox.fingerprint(), before, "the real settings / state / timer files are unchanged")

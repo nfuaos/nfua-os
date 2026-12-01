@@ -372,6 +372,77 @@ def a_unregister():
     t.eq(S.control({"op": "agents"}), [], "stop() unregisters from NetworkManager")
 
 
+def a_reset_revert_keyring():
+    """Network Reset -> Revert must preserve and restore Gnome Keyring Wi-Fi and VPN secrets."""
+    os.environ["NFUA_NETWORK_GSETTINGS"] = "memory"
+    from nfua_network import actions
+    run = [sys.executable, os.path.join(ROOT, "run.py")]
+    p = subprocess.Popen(run + ["--agent"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        end = time.time() + 15
+        while time.time() < end:
+            r = subprocess.run(run + ["--agent-status"], capture_output=True, text=True, timeout=10)
+            try:
+                if json.loads(r.stdout).get("registered"):
+                    break
+            except ValueError:
+                pass
+            time.sleep(0.2)
+        S.control({"op": "ap_password", "ssid": "HomeNet", "password": "wifi-keyring-secret"})
+        wp = wifi_profile("KeyringWiFi", "HomeNet", 1, "wifi-keyring-secret")
+        w_uuid = c.profile(wp).uuid
+        vp_prof = Profile.from_plain({
+            "connection": {"id": "KeyringVPN", "uuid": str(__import__("uuid").uuid4()), "type": "vpn", "autoconnect": False},
+            "vpn": {"service-type": "org.freedesktop.NetworkManager.openvpn",
+                    "data": {"connection-type": "password", "remote": "vpn.example:1194", "password-flags": "1"},
+                    "secrets": {}},
+            "ipv4": {"method": "auto"},
+        })
+        vp = actions.vpn_add(c, model.snapshot(c), vp_prof, username="jdoe", password="vpn-keyring-secret", store="keyring")
+        v_uuid = c.profile(vp).uuid
+        spin(3.0, lambda: (
+            any(i["attributes"].get("connection-uuid") == w_uuid for i in items())
+            and any(i["attributes"].get("connection-uuid") == v_uuid for i in items())
+        ))
+        dev = model.find_device(model.snapshot(c), "wlan0")
+        c.activate(wp, dev["path"])
+        spin(4.0, lambda: wlan_state()["state"] == 100)
+        t.eq(wlan_state()["active_profile"], "KeyringWiFi", "KeyringWiFi connected before reset")
+
+        pend = actions.network_reset(c, model.snapshot(c), keep_seconds=30)
+        spin(2.0, lambda: (
+            not any(i["attributes"].get("connection-uuid") == w_uuid for i in items())
+            and not any(i["attributes"].get("connection-uuid") == v_uuid for i in items())
+        ))
+        t.ok(not any(i["attributes"].get("connection-uuid") in (w_uuid, v_uuid) for i in items()),
+             "Network Reset deletes Wi-Fi and VPN secrets from keyring")
+
+        actions.revert_reset(c, pend)
+        spin(4.0, lambda: (
+            any(i["attributes"].get("connection-uuid") == w_uuid and i["value"] == "wifi-keyring-secret" for i in items())
+            and any(i["attributes"].get("connection-uuid") == v_uuid and i["value"] == "vpn-keyring-secret" for i in items())
+        ))
+        w_it = [i for i in items() if i["attributes"].get("connection-uuid") == w_uuid]
+        v_it = [i for i in items() if i["attributes"].get("connection-uuid") == v_uuid]
+        t.ok(w_it and w_it[0]["value"] == "wifi-keyring-secret",
+             "Network Reset -> Revert restores active Wi-Fi secret in Gnome Keyring", w_it)
+        t.ok(v_it and v_it[0]["value"] == "vpn-keyring-secret",
+             "Network Reset -> Revert restores VPN secret in Gnome Keyring", v_it)
+        # Verify restored profiles can be cleaned up cleanly
+        for uid in (w_uuid, v_uuid):
+            try:
+                c.delete_profile(c.profile_by_uuid(uid))
+            except Exception:
+                pass
+        spin(1.0)
+    finally:
+        subprocess.run(run + ["--agent-stop"], capture_output=True, text=True, timeout=10)
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+
 app_path = [None]
 for fn in (a_register,):
     t.section(fn)
@@ -384,7 +455,8 @@ for fn in (a_save_and_get,):
 if app_path[0]:
     for fn in (a_wrong_then_right, a_cancel, a_nm_cancels):
         t.section(lambda fn=fn: fn(app_path[0]))
-for fn in (lambda: a_delete(a_not_saved()), a_vpn, a_import_keyring, a_no_interaction, a_locked, a_gate_and_cli, a_unregister):
+for fn in (lambda: a_delete(a_not_saved()), a_vpn, a_import_keyring, a_no_interaction, a_locked, a_gate_and_cli,
+           a_unregister, a_reset_revert_keyring):
     t.section(fn)
 S.stop()
 testing.qt_exit(t)

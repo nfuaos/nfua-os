@@ -102,10 +102,10 @@ struct SysStats {
 
 struct Snapshot {
     qint64 timeMs = 0;            // monotonic
+    quint64 bootTicks = 0;        // clock ticks since boot when scanProcs ran
     double dt = 1;                // seconds since the previous snapshot
     double gpuDt = 1;             // seconds the per-process GPU readings stand for (0 = none this time)
-    bool gpuLive = true;          // GPU 0's figure is read at every tick: the window is open, or the tray
-                                  // copy reads it for its tooltip (GPU 0 = an NVIDIA display card)
+    bool gpuLive = true;          // GPU 0's figure is read at every tick while visible
     bool hasProcs = false;
     std::vector<ProcRec> procs;   // sorted by pid
     SysStats sys;

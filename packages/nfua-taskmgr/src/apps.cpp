@@ -1,4 +1,5 @@
 #include "apps.h"
+#include "procctl.h"
 #include "theme.h"
 #include "util.h"
 #include <QDir>
@@ -313,6 +314,7 @@ void Apps::loadAsync()
         if (pi.exists() && bi.exists() && (!ci.exists() || ci.lastModified() < pi.lastModified() || ci.lastModified() < bi.lastModified())) {
             QDir().mkpath(U::cfg().cacheDir());
             QProcess p;
+            Ctl::configureChild(p);
             p.start(QStringLiteral("python3"), {bridge, QStringLiteral("catalog"), QStringLiteral("--out"), cache});
             p.waitForFinished(15000);
         }

@@ -79,8 +79,12 @@ def lines(d):
         if o["range"]:
             text = "%d to %d Hz (from the EDID)" % o["range"]
             meta = nv.get("CurrentMetaMode") or ""
+            xorg_blk = display.xorg_vrr_block()["blocked"]
             if "AllowGSYNCCompatible=Off" in meta:
-                text += "   ·   variable refresh is blocked in the X configuration"
+                text += "   ·   %s" % ("blocked in the X configuration (xorg.conf.d)" if xorg_blk
+                                      else "disabled in the X metamode")
+            elif xorg_blk and not (d.get("gsync") or {}).get("on"):
+                text += "   ·   blocked in the X configuration (xorg.conf.d)"
             elif nv.get("DisplayVRREnabled") == "1":
                 text += "   ·   in use now"
             out["vrr"] = text
@@ -93,8 +97,6 @@ def lines(d):
     meta = nv.get("CurrentMetaMode")
     if meta:
         out["metamode"] = meta.split("::", 1)[1].strip() if "::" in meta else meta.strip()
-        if display.TOKEN not in meta:
-            out["metamode"] += "   ·   NO %s: G-SYNC is permitted" % display.TOKEN
     if nv.get("CurrentColorSpace") is not None:
         bits = [display.COLOUR_SPACE.get(nv["CurrentColorSpace"], "format %s" % nv["CurrentColorSpace"])]
         if nv.get("ColorRange") is not None:
@@ -144,7 +146,11 @@ def lines(d):
         out["link"] = "%s   ·   %s" % (lk["badge"], lk.get("summary", ""))
         if lk.get("probe_note"):
             out["link"] += "   (%s)" % lk["probe_note"]
-        out["colour_depth"] = "%s · Dithering: %s" % (lk.get("dither_depth", "Unknown"), lk.get("dithering", "Unknown"))
+        bits = [x for x in (lk.get("dither_depth"), ("Dithering: %s" % lk["dithering"]) if lk.get("dithering") else "") if x]
+        if bits:
+            out["colour_depth"] = " · ".join(bits)
+        if out.get("colour") == NA and (lk.get("color_space") or lk.get("color_range")):
+            out["colour"] = ", ".join(x for x in (lk.get("color_space"), lk.get("color_range")) if x)
     return out
 
 
@@ -220,13 +226,6 @@ class AdvancedDisplayWidget(QWidget):
             self.values["link"].setStyleSheet("")
             self.values["link"].style().unpolish(self.values["link"])
             self.values["link"].style().polish(self.values["link"])
-        bad = bool((d.get("nv") or {}).get("CurrentMetaMode")) and display.TOKEN not in d["nv"]["CurrentMetaMode"]
-        if bad != getattr(self, "_meta_bad", False):          # amber while the token is missing
-            self._meta_bad = bad
-            self.values["metamode"].setObjectName("warn" if bad else "")
-            self.values["metamode"].setStyleSheet("")
-            self.values["metamode"].style().unpolish(self.values["metamode"])
-            self.values["metamode"].style().polish(self.values["metamode"])
         g = d.get("gsync")
         show_gsync = bool(g and g.get("supported", True))
         self.labels["gsync"].setVisible(show_gsync)
@@ -395,10 +394,9 @@ MODE_NOTE = ("Some monitors go black for a moment on a mode change (the cable li
              "screen stays black, wait: the previous mode comes back by itself after %d seconds. If it does not, "
              "switch the monitor off and on, or unplug its cable and plug it in again.")
 MODE_STORED = ("Stored: the X server's state, set through the driver as a metamode (nvidia-settings -a CurrentMetaMode=…, "
-               "always with AllowGSYNCCompatible=Off; never with xrandr)   ·   applied at once; lasts until log-off "
-               "(the next login starts at the mode of the X configuration). Only refresh rates with a clean driver "
-               "mode name (whole numbers) are offered; after a change the metamode is read back, and without the "
-               "token the previous one is put back.")
+               "preserving rotation and variable refresh settings)   ·   applied at once and saved for sign-in "
+               "(~/.config/nfua/settings/display-mode.json). Only refresh rates with a clean driver "
+               "mode name (whole numbers) are offered.")
 
 
 class KeepDialog(QDialog):

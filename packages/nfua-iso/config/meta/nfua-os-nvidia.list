@@ -1,7 +1,5 @@
-# Depends of the nfua-os-nvidia metapackage (debs/nfua-os-nvidia; AUD-54, AUD-92): the NVIDIA
-# driver, settings, PRIME profile switcher, and VA-API driver shipped on the NVIDIA ISO.
-nvidia-driver-595-open
-linux-modules-nvidia-595-open-generic
+# Depends of the nfua-os-nvidia metapackage (debs/nfua-os-nvidia; AUD-54, AUD-92, Upgrade P1-7):
+# driver branch packages live in nfua-os-nvidia-recommends.list so switching branches does not remove this metapackage.
 nvidia-settings
 nvidia-prime
 nvidia-vaapi-driver

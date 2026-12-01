@@ -411,6 +411,11 @@ class Toasts:
         del self.queue[:-QUEUE_MAX]
         self._fill()
 
+    def _notify_active_toasts(self):
+        cb = getattr(self.d, "_on_toasts_changed", None)
+        if cb is not None:
+            cb()
+
     def _fill(self):
         while self.queue and len(self.shown) < MAX_VISIBLE:
             e = self.queue.pop(0)
@@ -424,6 +429,7 @@ class Toasts:
             t.restart_timer()
             self.count += 1
         self._place()
+        self._notify_active_toasts()
 
     def _place(self):
         # the taskbar's monitor (where the clock is; audit H-24), else the primary screen
@@ -488,6 +494,12 @@ class Toasts:
                 self.shown.remove(t)
         self.queue = [e for e in self.queue if e["uid"] != uid]
         self._fill()
+        panel = getattr(self.d, "panel", None)
+        if panel is not None and not panel.isVisible():
+            panel._pix.pop(uid, None)
+            if not self.shown:
+                panel._app_pix.clear()
+                crisp.clear_cache()
 
     def remove_key(self, key):
         for t in list(self.shown):

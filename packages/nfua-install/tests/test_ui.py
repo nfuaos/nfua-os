@@ -110,9 +110,10 @@ def s_updates():
     t.ok(page.all.isEnabled() and not page.some.isEnabled(), "Update all on, Update selected off until a tick")
     t.ok("only looked for and installed when you click" in page.sub.text(), "the page says nothing runs by itself")
     t.ok(spin(20, lambda: page.engine is not None), "automatic updates / update sets read")
-    t.ok("off" in page.auto_text.text() and "updated system part" in page.auto_text.text() and
-         not page.auto_b.isEnabled() and not page.clean_b.isEnabled(),
-         "helper 1.0 / none: automatic updates and Remove old greyed, said why", page.auto_text.text())
+    t.ok("Automatic updates are off." in page.auto_text.text() and not page.auto_b.isEnabled() and
+         page.clean_b.isEnabled(),
+         "live helper 1.2 from GetInfo: Remove old enabled; auto button stays off until timer exists",
+         page.auto_text.text())
     t.eq(real_runs(), [], "opening the window ran nothing for real")
     shot(win, "updates")
 
@@ -800,13 +801,23 @@ def s_curated():
     helper_file = os.path.join(R, "usr/local/libexec/nfua-install/nfua-install-helper")
     open(helper_file, "w").write('VERSION = "1.1"\n')
     world(False, ["ok"])
-    n = len(app.jobs)
-    msgs = len(app.messages)
-    app.install_entry("core-fonts")
-    t.ok(spin(5, lambda: len(app.messages) > msgs) and "older" in app.messages[-1] and len(app.jobs) == n,
-         "helper 1.1: the entry is not installed half (no licence, no font check): said so", app.messages[-1:])
-    app.retry_entry("core-fonts")
-    t.ok(len(app.jobs) == n and "older" in app.messages[-1], "Retry with helper 1.1: the same")
+    old_bus = os.environ.get("NFUA_INSTALL_BUS_ADDRESS")
+    bus11 = busfix.start(fx, version="1.1", name="bus11")
+    os.environ["NFUA_INSTALL_BUS_ADDRESS"] = bus11.address
+    try:
+        n = len(app.jobs)
+        msgs = len(app.messages)
+        app.install_entry("core-fonts")
+        t.ok(spin(5, lambda: len(app.messages) > msgs) and "older" in app.messages[-1] and len(app.jobs) == n,
+             "helper 1.1: the entry is not installed half (no licence, no font check): said so", app.messages[-1:])
+        app.retry_entry("core-fonts")
+        t.ok(len(app.jobs) == n and "older" in app.messages[-1], "Retry with helper 1.1: the same")
+    finally:
+        if old_bus is None:
+            os.environ.pop("NFUA_INSTALL_BUS_ADDRESS", None)
+        else:
+            os.environ["NFUA_INSTALL_BUS_ADDRESS"] = old_bus
+        bus11.stop()
     if app.last_box:
         app.last_box.close()
     open(helper_file, "w").write('VERSION = "1.2"\n')
@@ -1805,6 +1816,9 @@ def s_m195_entry_deep_link():
             ("heroics", "prog:heroic"),
             ("discord", "prog:discord"),
             ("chrome", "prog:chrome"),
+            ("ungoogled-chromium", "prog:ungoogled-chromium"),
+            ("moonlight", "prog:moonlight"),
+            ("sunshine", "prog:sunshine"),
             ("zoom", "prog:zoom"),
             ("ge-proton", "ge-proton"),
         )
@@ -1818,11 +1832,12 @@ def s_m195_entry_deep_link():
         # Non-gaming programs.json entries like zoom appear under Internet pill, discord under both Gaming & Internet
         b.cat_buttons["internet"].click()
         t.ok(spin(5, lambda: b.find_card("prog:zoom") is not None and b.find_card("prog:discord") is not None and
-                  b.find_card("prog:chrome") is not None),
-             "M-195: Internet pill includes zoom, discord, and chrome")
+                  b.find_card("prog:chrome") is not None and b.find_card("prog:ungoogled-chromium") is not None),
+             "M-195/Queue #11: Internet pill includes zoom, discord, chrome, and ungoogled-chromium")
         b.cat_buttons["gaming"].click()
-        t.ok(spin(5, lambda: b.find_card("prog:discord") is not None and b.find_card("prog:zoom") is None),
-             "M-195: Gaming pill includes discord and filters out zoom")
+        t.ok(spin(5, lambda: b.find_card("prog:discord") is not None and b.find_card("prog:sunshine") is not None and
+                  b.find_card("prog:moonlight") is not None and b.find_card("prog:zoom") is None),
+             "M-195/Queue #9: Gaming pill includes discord, sunshine, and moonlight, and filters out zoom")
         b.cat_buttons["all"].click()
 
         # Unknown entry still sets exact fallback status and closes stale details
@@ -1840,13 +1855,152 @@ def s_m195_entry_deep_link():
         fx.reset()
 
 
+def s_wave_b1_ui_fixes():
+    """Wave B1 end-to-end UI checks: P1-3 (.deb firefox + --system Flathub + no 'Flatpak page'),
+    Queue Item #4 (Classic web fonts in top Essentials), P0-4 (Full upgrade button & guarded confirmation),
+    and HQ Override (empty lists + update_fail_vendor installs Ubuntu archive pkg)."""
+    # 1) Queue Item #4: Classic web fonts / curated font entry rendered FIRST in top Essentials, no duplicate
+    real_feat = json.load(open(os.path.join(REPO, "catalog", "featured.json")))
+    t.eq(real_feat["categories"][0]["id"], "fonts", "Queue #4: fonts category is first in catalog/featured.json")
+    t.eq(ui.TILE_PRIORITY.get("ttf-mscorefonts-installer"), 14, "Queue #4: TILE_PRIORITY promotes ttf-mscorefonts-installer")
+
+    win.show_page("browse")
+    b = win.pages["browse"]
+    b._featured_cache = None
+    b.refresh()
+    t.ok(spin(20, lambda: "entry:core-fonts" in b.cards and "streamstudio" in b.cards),
+         "Queue #4: Browse cards loaded")
+    tiles = b.tile_keys()
+    t.eq(tiles[0], "entry:core-fonts", "Queue #4: curated font entry is the very first card in Browse Essentials", tiles[:6])
+
+    # 2) P1-3: preinstalled .deb firefox on a flathub route shows Installed even with Flatpak off,
+    #    and --system Flathub remote enables other flathub apps cleanly without stale 'Flatpak page' text
+    progs_bak = open(fx.programs).read()
+    fp_path = os.path.join(fx.root, "standin", "flatpak.json")
+    try:
+        w = fx.world()
+        w["packages"]["firefox"] = fixture.pkg("135.0-1", "135.0-1", "Mozilla Firefox web browser")
+        w["packages"]["flatpak"] = fixture.pkg("1.16.6-1", "1.16.6-1", "application deployment framework")
+        fx._write(w)
+        fp = json.load(open(fp_path))
+        fp["remotes"] = {}
+        fp["system_remotes"] = {"flathub": "https://flathub.org/repo/flathub.flatpakrepo"}
+        fp["installed"] = {}
+        fp["system_installed"] = {}
+        with open(fp_path, "w") as f:
+            json.dump(fp, f)
+        progs = json.load(open(fx.programs))
+        progs["programs"].append({
+            "id": "firefox", "title": "Firefox", "names": ["firefox"], "publisher": "Mozilla",
+            "about": "Web browser",
+            "route": {"via": "flathub", "id": "org.mozilla.firefox", "package": "firefox"},
+        })
+        progs["programs"].append({
+            "id": "notesfp", "title": "Notes Flatpak", "names": ["notesfp"], "publisher": "Example",
+            "about": "Notes app",
+            "route": {"via": "flathub", "id": "org.example.Notes"},
+        })
+        fx.set_programs(progs)
+        b._featured_cache = None
+        b.refresh()
+        t.ok(spin(20, lambda: "prog:firefox" in b.cards and "prog:notesfp" in b.cards),
+             "P1-3: firefox and notesfp cards loaded", list(b.cards)[:15])
+        ff_card = b.cards["prog:firefox"]
+        t.ok(ff_card.action_btn.text() == "Installed \u2713",
+             "P1-3: .deb firefox detected as Installed on card", ff_card.action_btn.text())
+        b.pick_key("prog:firefox")
+        t.ok(spin(10, lambda: b.current == "prog:firefox" and "Installed: 135.0-1" in b.d_facts.text() and
+                  b.b_remove.isVisibleTo(win) and not b.b_setup.isVisibleTo(win) and not b.b_flathub.isVisibleTo(win)),
+             "P1-3: picking .deb firefox shows Installed, Remove visible, Set up / Flathub hidden",
+             (b.d_facts.text(), b.b_remove.isVisibleTo(win), b.b_setup.isVisibleTo(win)))
+
+        # System Flathub remote enables notesfp cleanly (b_setup hidden, b_flathub visible+enabled)
+        b.pick_key("prog:notesfp")
+        t.ok(spin(10, lambda: b.current == "prog:notesfp" and not b.b_setup.isVisibleTo(win) and
+                  b.b_flathub.isVisibleTo(win) and b.b_flathub.isEnabled()),
+             "P1-3: --system Flathub remote enables Flathub install button directly",
+             (b.b_setup.isVisibleTo(win), b.b_flathub.isVisibleTo(win), b.d_facts.text()))
+
+        # Without Flathub remote, un-installed Flathub app never mentions stale 'Flatpak page'
+        fp["system_remotes"] = {}
+        with open(fp_path, "w") as f:
+            json.dump(fp, f)
+        b._featured_cache = None
+        b.refresh()
+        t.ok(spin(20, lambda: "prog:notesfp" in b.cards), "P1-3: notesfp reloaded without Flathub")
+        b.pick_key("prog:notesfp")
+        t.ok(spin(10, lambda: b.current == "prog:notesfp" and b.b_setup.isVisibleTo(win) and
+                  "Flatpak page" not in b.d_desc.text() and "Sources & History" in b.d_desc.text()),
+             "P1-3: no stale 'Flatpak page' wording when Flathub needs setup", b.d_desc.text())
+    finally:
+        with open(fx.programs, "w") as f:
+            f.write(progs_bak)
+        fp = json.load(open(fp_path))
+        fp.pop("system_remotes", None)
+        fp.pop("system_installed", None)
+        fp["remotes"] = {}
+        fp["installed"] = {}
+        with open(fp_path, "w") as f:
+            json.dump(fp, f)
+        fx.reset()
+
+    # 3) P0-4: UpdatesPage Full upgrade... button appears when kept_back is non-empty and runs guarded full-upgrade
+    lists_p = os.path.join(fx.root, "var", "lib", "apt", "lists", "standin_Packages")
+    os.makedirs(os.path.dirname(lists_p), exist_ok=True)
+    open(lists_p, "w").write("standin\n")
+    win.show_page("updates")
+    up = win.pages["updates"]
+    w = fx.world()
+    w["packages"]["mediaplayer"]["candidate"] = "5.0-1"
+    w["packages"]["mediaplayer"]["needs_full_upgrade"] = True
+    w["packages"]["mediaplayer"]["new_conflicts"] = ["oldlib"]
+    fx._write(w)
+    app.load_updates()
+    t.ok(spin(20, lambda: up.full_b.isVisibleTo(win) and up.full_b.isEnabled()),
+         "P0-4: UpdatesPage shows Full upgrade... button when updates are held back")
+    answers.append("tick")
+    n = len(app.jobs)
+    up.full_b.click()
+    job = wait_job(n, 60)
+    dlg = seen[-1]
+    t.ok("Will be REMOVED" in dlg.groups and "Will be updated" in dlg.groups,
+         "P0-4: Full upgrade confirmation lists removal in red", list(dlg.groups))
+    t.ok(job and job["result"]["ok"] and fx.pkgs()["mediaplayer"]["installed"] == "5.0-1" and
+         fx.pkgs()["oldlib"]["installed"] is None,
+         "P0-4: UI guarded full-upgrade installs held-back upgrade after red confirmation", job and job["result"])
+    job["dialog"].accept()
+    fx.reset()
+
+    # 4) HQ Override: empty lists + failing vendor repo installs Ubuntu archive app cleanly from Browse
+    os.makedirs(os.path.join(fx.root, "etc", "apt", "sources.list.d"), exist_ok=True)
+    nfua_src = os.path.join(fx.root, "etc", "apt", "sources.list.d", "nfuaos.sources")
+    with open(nfua_src, "w") as f:
+        f.write("Types: deb\nURIs: https://repo.nfuaos.example/ubuntu\nSuites: resolute\nComponents: main\nEnabled: yes\n")
+    fx.reset(update_fail_vendor="https://vendor.example.invalid")
+    if os.path.exists(lists_p):
+        os.remove(lists_p)
+    answers.append(True)
+    n = len(app.jobs)
+    app.change("install", ["streamstudio"])
+    t.ok(spin(60, lambda: len(app.jobs) >= n + 2 and app.jobs[-1]["result"] is not None),
+         "HQ Override: empty lists triggered partial refresh + install job",
+         [(j["req"]["op"], j["result"]) for j in app.jobs[n:]])
+    job = app.jobs[-1]
+    t.ok(job["result"]["ok"] and fx.pkgs()["streamstudio"]["installed"] == "30.0-1",
+         "HQ Override: empty lists + vendor repo error still installs Ubuntu archive pkg", job["result"])
+    t.ok("Enabled: yes" in open(nfua_src).read(), "HQ Override: nfuaos.sources kept Enabled: yes")
+    job["dialog"].accept()
+    fx.reset()
+
+
 for fn in (s_updates, s_check, s_update_selected, s_update_all_and_fix, s_browse_install,
            s_red_removal, s_autoremove, s_deb, s_appimage, s_cancel, s_extras, s_select, s_flatpak, s_history,
            s_gate, s_no_helper, s_second_start, s_engine, s_licence, s_curated, s_smart_search, s_programs,
            s_gaming, s_geproton_m03, s_maker_updates, s_package_link, s_wave_b1, s_browse_store_m91,
-           s_m91_addendum, s_wave_b2, s_m188_four_tabs_and_tiles, s_m186_auto_refresh, s_m195_entry_deep_link):
+           s_m91_addendum, s_wave_b2, s_m188_four_tabs_and_tiles, s_m186_auto_refresh, s_m195_entry_deep_link,
+           s_wave_b1_ui_fixes):
     t.section(fn, fn.__name__ + " ran to the end")
-t.eq([a for r in real_runs() for a in r if a in ("dist-upgrade", "full-upgrade", "--allow-change-held-packages")], [],
+t.eq([a for r in real_runs() for a in r if a in ("dist-upgrade", "--allow-change-held-packages")], [],
      "no forbidden apt word in any real run")
 bus.stop()
 fixture.remove(W)

@@ -73,6 +73,20 @@
 @define-color link_hover     #d6ecff;
 @define-color note           #ffd76a;
 @define-color error          #ff9a8a;
+@define-color solar_sunset   #f2b25c;
+@define-color solar_sunrise  #8cbcf2;
+@define-color solar_fly_bg   #111827;
+@define-color solar_fly_edge #28364e;
+@define-color solar_fly_text #f1f5f9;
+@define-color solar_fly_hi   #f8fafc;
+@define-color solar_fly_dim  #94a3b8;
+@define-color solar_fly_sub  #7e90aa;
+@define-color solar_fly_prog #cbd5e1;
+@define-color solar_fly_card #182235;
+@define-color solar_fly_c_edge #26344a;
+@define-color solar_fly_title #8899b4;
+@define-color solar_fly_amber #f2b25c;
+@define-color solar_fly_blue #8cbcf2;
 @define-color accent         #0078d7;
 @define-color accent_fill    #0078d7;
 @define-color accent_edge    #3a9bea;
@@ -266,6 +280,12 @@
 }
 .bar .solarclock:hover { background-color: alpha(@veil, 0.12); }
 .bar .solarclock:active { background-color: alpha(@veil, 0.06); }
+.bar .solarclock .solar-countdown { color: @text; font-size: 9pt; }
+.bar .solarclock .solar-event { font-size: 9pt; }
+.bar .solarclock .solar-event.sunset { color: @solar_sunset; }
+.bar .solarclock .solar-event.sunrise { color: @solar_sunrise; }
+.bar .solarclock.compact .solar-countdown,
+.bar .solarclock.compact .solar-event { font-size: 8pt; }
 .bar .peek {
     border-left: 1px solid @mid_line;
 }
@@ -477,12 +497,26 @@
 .layout-flyout .layout-link > box { margin: 8px 14px; }
 .layout-flyout .link { color: @link; font-size: 9pt; }
 .layout-flyout .layout-link:hover .link { color: @link_hover; }
-.solar-flyout { background-color: @popup_bg; border: 1px solid @flyout_edge; }
+.solar-flyout { background-color: @solar_fly_bg; border: 1px solid @solar_fly_edge; color: @solar_fly_text; }
 .solar-flyout > box { margin: 14px; }
-.solar-flyout .time { font-size: 22.5pt; }                       /* 30 px */
-.solar-flyout .dim { color: @dim_text; }
+.solar-flyout .time { font-size: 22pt; color: @solar_fly_hi; font-weight: bold; }
+.solar-flyout .dim { color: @solar_fly_dim; font-size: 9pt; }
+.solar-flyout .subdim { color: @solar_fly_sub; font-size: 8.5pt; }
 .solar-flyout .bold { font-weight: bold; }
-.solar-flyout .line { background-color: @line; min-height: 1px; }
+.solar-flyout .prog-title { color: @solar_fly_prog; font-size: 8.5pt; }
+.solar-flyout .prog-rem { font-size: 8.5pt; color: @solar_fly_amber; }
+.solar-flyout .prog-rem.night { color: @solar_fly_blue; }
+.solar-flyout .solar-card {
+    background-color: @solar_fly_card;
+    border: 1px solid @solar_fly_c_edge;
+    border-radius: 6px;
+}
+.solar-flyout .solar-card > box { margin: 9px 11px; }
+.solar-flyout .card-title { color: @solar_fly_title; font-size: 7.5pt; font-weight: bold; letter-spacing: 0.6px; }
+.solar-flyout .card-value { color: @solar_fly_hi; font-size: 11.5pt; font-weight: bold; }
+.solar-flyout .card-sub { color: @solar_fly_dim; font-size: 8.5pt; }
+.solar-flyout .card-sub.sunset { color: @solar_fly_amber; }
+.solar-flyout .card-sub.sunrise { color: @solar_fly_blue; }
 /* calendar (click the system clock) */
 .calendar-flyout { background-color: @flyout_bg; border: 1px solid @flyout_edge; }
 .calendar-flyout .head { margin: 16px 20px 14px 20px; }

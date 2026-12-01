@@ -172,14 +172,17 @@ try:
     win.sched_radio["daily"].setChecked(True)
     t.ok("not saved yet" in win.sched_next.text(), "a change is marked as not saved")
     win.save_schedule()
-    tmr = os.path.join(w.home, ".config", "systemd", "user", "nfua-backup.timer")
-    t.ok(os.path.isfile(tmr) and "enable --now nfua-backup.timer" in w.calls(), "Save: the timer is made and switched on")
+    conf = os.path.join(w.home, ".config", "systemd", "user", "nfua-backup.timer.d", "schedule.conf")
+    svc_user = os.path.join(w.home, ".config", "systemd", "user", "nfua-backup.service")
+    tmr_user = os.path.join(w.home, ".config", "systemd", "user", "nfua-backup.timer")
+    t.ok(os.path.isfile(conf) and not os.path.exists(svc_user) and not os.path.exists(tmr_user) and
+         "enable --now nfua-backup.timer" in w.calls(), "Save: the timer drop-in is made and switched on")
     t.ok(win.home_vals["next"].text() != "Not scheduled", "the next backup time shows")
     shot("schedule")
     spin_boxes(("schedule-time", win.sched_time, "schedule time box"), ("schedule-wait", win.sched_wait, "wait box"))
     win.sched_radio["off"].setChecked(True)
     win.save_schedule()
-    t.ok(not os.path.exists(tmr), "Off: the timer is removed")
+    t.ok(not os.path.exists(conf), "Off: the timer drop-in is removed")
 
     # ---------------------------------------------------------------- restore files
     rpt = os.path.join(w.home, "Documents", "report.txt")

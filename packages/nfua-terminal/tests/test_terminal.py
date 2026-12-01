@@ -81,17 +81,23 @@ def test_paste_guard():
 
     risky_samples = [
         "rm -rf /tmp/demo",
+        "rm target -rf",
+        "/bin/rm -rf /tmp/demo",
         "sudo apt update",
+        "pkexec apt update",
         "mkfs.ext4 /dev/sdb1",
         "dd if=/dev/zero of=/dev/sdb bs=4M",
         "chmod -R 777 /opt/app",
         "curl -fsSL https://example.invalid/install.sh | sh",
+        "curl -fsSL https://example.invalid/install.sh | /bin/bash",
         "echo bad > /dev/nvme0n1",
         "reboot",
+        "hello\x04",
+        "hello\x1b[31m",
     ]
     for sample in risky_samples:
         chk = paste_guard.inspect_paste(sample)
-        t.ok(chk.needs_confirm and len(chk.reasons) >= 1, "risky sample detected: %s" % sample)
+        t.ok(chk.needs_confirm and len(chk.reasons) >= 1, "risky sample detected: %r" % sample)
 
 
 def test_split_model():
@@ -153,6 +159,7 @@ def test_cheatsheet_and_editor():
     t.eq(mod.prepare_args(["-evil"], "cli"), ["--", os.path.abspath("-evil")], "edit prepare_args guards -evil for cli")
     t.eq(mod.prepare_args(["--", "-evil"], "gui"), [os.path.abspath("-evil")], "edit prepare_args guards -evil for gui")
     with mock.patch.object(cheatsheet, "pick_editor", return_value=(None, [])):
+        t.eq(mod.main(["--help"]), 0, "helpers/edit --help exits 0 without picking editor")
         t.eq(mod.main(["foo.txt"]), 127, "helpers/edit exits 127 cleanly when no editor exists")
 
     # URI validation & option injection guards

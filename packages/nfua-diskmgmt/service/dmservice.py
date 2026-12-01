@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import resource
 import stat
 import struct
 import subprocess
@@ -140,6 +141,15 @@ def fixup(buf, what, stride=512):
     return bytes(b)
 
 
+MAX_RUNS = 65536
+MAX_LIST_ENTRIES = 4096
+MAX_EXT_RECORDS = 512
+PROBE_AS_LIMIT = 128 * 1024 * 1024
+PROBE_CPU_LIMIT = 5
+PROBE_TIMEOUT_S = 5.0
+_RUN_SORT_KEY = lambda r: (r[0], -1 if r[1] is None else r[1], r[2])
+
+
 def decode_runs(b, off, end=None):
     """A mapping-pairs array → [(vcn, lcn or None for sparse, length)]."""
     runs, vcn, lcn = [], 0, 0
@@ -151,6 +161,8 @@ def decode_runs(b, off, end=None):
         ln, lo = h & 0x0F, h >> 4
         if ln == 0 or ln > 8 or lo > 8 or off + 1 + ln + lo > len(b):
             raise NtfsError("bad run list")
+        if len(runs) >= MAX_RUNS:
+            raise NtfsError("run list too large")
         length = int.from_bytes(b[off + 1:off + 1 + ln], "little")
         if lo:
             lcn += int.from_bytes(b[off + 1 + ln:off + 1 + ln + lo], "little", signed=True)
@@ -170,10 +182,14 @@ class Attr:
             raise NtfsError("bad attribute length")
         self.nonres = rec[off + 8]
         nl, no = rec[off + 9], _u("H", rec, off + 10)
+        if nl and off + no + 2 * nl > off + self.length:
+            raise NtfsError("bad attribute name")
         self.name = rec[off + no:off + no + 2 * nl].decode("utf-16-le", "replace") if nl else ""
         if self.nonres:
             self.lowest_vcn = _u("Q", rec, off + 0x10)
             mp = _u("H", rec, off + 0x20)
+            if mp >= self.length:
+                raise NtfsError("bad attribute mapping offset")
             self.data_size = _u("Q", rec, off + 0x30)
             self.runs = decode_runs(rec, off + mp, off + self.length)
             self.value = None
@@ -216,7 +232,10 @@ class Ntfs:
         if any(a.type == 0x20 for a in self.attrs(rec0)):          # a fragmented $MFT: more runs elsewhere
             more = self._list_runs(rec0, 0, 0x80, "", skip_base=True)
             if more:
-                self.mft_runs = sorted(self.mft_runs + more)
+                combined = self.mft_runs + more
+                if len(combined) > MAX_RUNS:
+                    raise NtfsError("too many $MFT runs")
+                self.mft_runs = sorted(combined, key=_RUN_SORT_KEY)
 
     def _size(self, v):
         return v * self.cluster if v > 0 else 1 << (-v)
@@ -232,8 +251,11 @@ class Ntfs:
         if off < 0 or n < 0:
             raise NtfsError("bad offset")
         self._count(n)
-        self.f.seek(off)
-        b = self.f.read(n)
+        try:
+            self.f.seek(off)
+            b = self.f.read(n)
+        except (OverflowError, OSError) as e:
+            raise NtfsError("read failed at %d: %s" % (off, e))
         if len(b) != n:
             raise NtfsError("short read at %d" % off)
         return b
@@ -305,21 +327,30 @@ class Ntfs:
         out, off = [], 0
         while off + 26 <= len(val):
             t, ln = _u("I", val, off), _u("H", val, off + 4)
-            if ln < 26:
+            if ln < 26 or off + ln > len(val):
                 break
             nl, no = val[off + 6], val[off + 7]
+            if nl and off + no + 2 * nl > off + ln:
+                raise NtfsError("bad $ATTRIBUTE_LIST entry")
             nm = val[off + no:off + no + 2 * nl].decode("utf-16-le", "replace") if nl else ""
             out.append((t, nm, _u("Q", val, off + 8), _u("Q", val, off + 16) & 0xFFFFFFFFFFFF))
+            if len(out) >= MAX_LIST_ENTRIES:
+                raise NtfsError("$ATTRIBUTE_LIST too large")
             off += ln
         return out
 
     def _list_runs(self, base, base_num, atype, name, skip_base=False):
         """Runs of attribute (atype, name) held in extension records (via $ATTRIBUTE_LIST)."""
-        runs = []
+        runs, seen_refs = [], set()
         for t, nm, _vcn, ref in self._list_entries(base):
-            if t == atype and nm == name and ref != base_num:
+            if t == atype and nm == name and ref != base_num and ref not in seen_refs:
+                seen_refs.add(ref)
+                if len(seen_refs) > MAX_EXT_RECORDS:
+                    raise NtfsError("too many extension records")
                 for x in self.attrs(self.record(ref)):
                     if x.type == atype and x.name == name and x.nonres:
+                        if len(runs) + len(x.runs) > MAX_RUNS:
+                            raise NtfsError("too many attribute runs")
                         runs += x.runs
         return runs
 
@@ -337,7 +368,10 @@ class Ntfs:
         if a is not None and a.nonres:
             more = self._list_runs(rec, num, atype, name)
             if more:
-                a.runs = sorted(set(a.runs + more))
+                combined = set(a.runs + more)
+                if len(combined) > MAX_RUNS:
+                    raise NtfsError("too many attribute runs")
+                a.runs = sorted(combined, key=_RUN_SORT_KEY)
         return a
 
     def value(self, a, n):
@@ -577,7 +611,21 @@ HARNESS_ENV = ("NFUA_HARNESS", "NFUA_COMMON_RESTART_TEST", "NFUA_NO_BUS", "NFUA_
                "NFUA_DISKMGMT_FAKE")
 
 
+def _allow_test_switches():
+    """True only inside a test harness and never when running packaged under /usr/."""
+    try:
+        from nfua_common import paths as _paths
+        return _paths.allow_test_switches()
+    except Exception:
+        raw = (sys.argv[0] if sys.argv else "") or getattr(sys.modules.get("__main__"), "__file__", "") or ""
+        if raw and os.path.realpath(raw).startswith("/usr/"):
+            return False
+        return any(os.environ.get(k) for k in ("NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY"))
+
+
 def _in_test_env():
+    if not _allow_test_switches():
+        return False
     return any(os.environ.get(k) for k in HARNESS_ENV) or any(
         os.environ.get(k) and k.endswith(("_HARNESS", "_NO_BUS", "_HIDDEN", "_HIDDEN_DISPLAY", "_RESTART_TEST"))
         for k in os.environ
@@ -767,6 +815,60 @@ class Paths:
         return os.path.join(self.state_dir, "changes.log")
 
 
+def _probe_child_limits(as_limit=PROBE_AS_LIMIT, cpu_limit=PROBE_CPU_LIMIT):
+    for res, val in (
+        (resource.RLIMIT_AS, as_limit),
+        (resource.RLIMIT_CPU, cpu_limit),
+        (resource.RLIMIT_CORE, 1),
+    ):
+        try:
+            _soft, hard = resource.getrlimit(res)
+            lim = val if hard in (resource.RLIM_INFINITY, -1) else min(val, hard)
+            resource.setrlimit(res, (lim, lim))
+        except (OSError, ValueError):
+            pass
+
+
+def probe_fd_bounded(fd, device="", timeout=PROBE_TIMEOUT_S, as_limit=PROBE_AS_LIMIT):
+    """Run probe_ntfs in an isolated -I -B child process with RLIMIT_AS and short timeout."""
+    cmd = [sys.executable, "-I", "-B", os.path.realpath(__file__), "--probe-fd", str(fd)]
+    try:
+        res = subprocess.run(
+            cmd,
+            pass_fds=(fd,),
+            close_fds=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            preexec_fn=lambda: _probe_child_limits(as_limit=as_limit),
+        )
+    except subprocess.TimeoutExpired:
+        out = probe_ntfs_error("NTFS probe timed out")
+        if device:
+            out["device"] = device
+        return out
+    except OSError as e:
+        out = probe_ntfs_error("NTFS probe failed: %s" % (e.strerror or e))
+        if device:
+            out["device"] = device
+        return out
+    if res.returncode != 0:
+        out = probe_ntfs_error("NTFS probe stopped safely (exit %d)" % res.returncode)
+        if device:
+            out["device"] = device
+        return out
+    try:
+        out = json.loads(res.stdout)
+        if not isinstance(out, dict):
+            raise ValueError("expected JSON object")
+    except (ValueError, TypeError):
+        out = probe_ntfs_error("NTFS probe returned invalid data")
+    if device:
+        out["device"] = device
+    return out
+
+
 class DiskMgmt:
     def __init__(self, paths=None, verify_fstab=None, findmnt_cmd="findmnt"):
         self.paths = paths or Paths()
@@ -799,10 +901,13 @@ class DiskMgmt:
             fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
         except OSError as e:
             return dict(probe_ntfs_error("could not open %s: %s" % (device, e.strerror or e)), device=device)
-        with os.fdopen(fd, "rb", buffering=0) as f:
-            out = probe_ntfs(f)
-        out["device"] = device
-        return out
+        try:
+            return probe_fd_bounded(fd, device=device)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def driver_state(self):
         p = self.paths.mount_options
@@ -1313,6 +1418,8 @@ class FileAuthority:
     """Tests: polkit's answers from a JSON file {"deny": [...], "dismiss": [...]} (actions)."""
 
     def __init__(self, path):
+        if not _allow_test_switches():
+            raise PermissionError("FileAuthority is only allowed inside a test harness")
         self.path = path
         self.asked = []
 
@@ -1463,11 +1570,22 @@ def serve(conn, svc_logic, authority, stop_pid=1, idle=IDLE_SECONDS):
 
 
 def main(argv):
+    if argv[:1] == ["--probe-fd"] and len(argv) == 2:
+        try:
+            fd = int(argv[1])
+        except ValueError:
+            return 2
+        with os.fdopen(fd, "rb", buffering=0) as f:
+            print(json.dumps(probe_ntfs(f)))
+        return 0
     if argv[:1] == ["--probe"] and len(argv) == 2:              # the reader alone (read-only)
         with open(argv[1], "rb", buffering=0) as f:
             print(json.dumps(probe_ntfs(f), indent=1))
         return 0
     if argv[:1] == ["--test-bus"]:                               # tests: a private bus, a fake root
+        if not _allow_test_switches():
+            print("dmservice: --test-bus is disabled outside test harnesses", file=sys.stderr)
+            return 2
         import argparse
         ap = argparse.ArgumentParser()
         ap.add_argument("--test-bus", required=True)

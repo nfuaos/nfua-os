@@ -1,6 +1,6 @@
-"""The optional schedule: a user timer of its own (`nfua-backup.timer` + `nfua-backup.service`
-in ~/.config/systemd/user), off by default. The service runs `nfua-backup --scheduled` at low
-priority; Persistent=true catches a time missed while the computer was off.
+"""The optional schedule: static user units (`/usr/lib/systemd/user/nfua-backup.{service,timer}`)
+and a per-user drop-in override (`~/.config/systemd/user/nfua-backup.timer.d/schedule.conf`), off
+by default. Persistent=true catches a time missed while the computer was off.
 
 systemctl is $NFUA_BACKUP_SYSTEMCTL when set (tests: a stand-in that only logs); inside a test
 harness without it nothing is started.
@@ -10,12 +10,12 @@ import os
 import shutil
 import subprocess
 
-
 from . import APP, DISPLAY_NAME, safety
 from .settings import DAYS
 
 UNIT = APP
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+STATIC_UNIT_DIRS = ("/usr/lib/systemd/user", "/lib/systemd/user")
 
 
 def unit_dir():
@@ -26,6 +26,14 @@ def unit_dir():
 def unit_paths():
     d = unit_dir()
     return os.path.join(d, UNIT + ".service"), os.path.join(d, UNIT + ".timer")
+
+
+def dropin_dir():
+    return os.path.join(unit_dir(), UNIT + ".timer.d")
+
+
+def dropin_path():
+    return os.path.join(dropin_dir(), "schedule.conf")
 
 
 def on_calendar(s):
@@ -50,14 +58,73 @@ def command():
     return [c] if c else ["/usr/bin/python3", os.path.join(HERE, "run.py")]
 
 
-def texts(s):
-    cmd = " ".join('"%s"' % a if " " in a else a for a in command() + ["--scheduled"])
-    service = ("[Unit]\nDescription=%s: scheduled backup\n\n[Service]\nType=oneshot\nExecStart=%s\n"
-               "Nice=10\nIOSchedulingClass=best-effort\nIOSchedulingPriority=7\nTimeoutStartSec=infinity\n"
-               % (DISPLAY_NAME, cmd))
-    timer = ("[Unit]\nDescription=%s: when to back up\n\n[Timer]\nOnCalendar=%s\nPersistent=true\n"
-             "RandomizedDelaySec=60\n\n[Install]\nWantedBy=timers.target\n" % (DISPLAY_NAME, on_calendar(s)))
+def _unit_texts(exec_argv):
+    cmd = " ".join('"%s"' % a if " " in a else a for a in exec_argv)
+    service = (
+        "[Unit]\n"
+        "Description=%s: scheduled backup\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "ExecStart=%s\n"
+        "Nice=10\n"
+        "IOSchedulingClass=best-effort\n"
+        "IOSchedulingPriority=7\n"
+        "TimeoutStartSec=infinity\n"
+        % (DISPLAY_NAME, cmd)
+    )
+    timer = (
+        "[Unit]\n"
+        "Description=%s: when to back up\n\n"
+        "[Timer]\n"
+        "OnCalendar=daily\n"
+        "Persistent=true\n"
+        "RandomizedDelaySec=60\n\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+        % DISPLAY_NAME
+    )
     return service, timer
+
+
+def static_texts():
+    """Static /usr/lib/systemd/user unit texts shipped by the package (timer staged disabled)."""
+    return _unit_texts(["/usr/bin/%s" % APP, "--scheduled"])
+
+
+def user_texts():
+    """User-level unit texts for non-packaged (user-installed) hosts."""
+    return _unit_texts(command() + ["--scheduled"])
+
+
+def dropin_text(s):
+    """Per-user schedule override written to nfua-backup.timer.d/schedule.conf."""
+    cal = on_calendar(s)
+    if not cal:
+        return None
+    return "[Timer]\nOnCalendar=\nOnCalendar=%s\n" % cal
+
+
+def _has_static_units(static_dirs=None):
+    if static_dirs is not None:
+        dirs = static_dirs
+    elif "NFUA_BACKUP_STATIC_UNIT_DIRS" in os.environ:
+        dirs = [d for d in os.environ["NFUA_BACKUP_STATIC_UNIT_DIRS"].split(os.pathsep) if d]
+    elif os.environ.get("NFUA_BACKUP_SYSTEMCTL") or safety.in_harness():
+        return True
+    else:
+        dirs = STATIC_UNIT_DIRS
+    return any(
+        os.path.isfile(os.path.join(d, UNIT + ".service")) and os.path.isfile(os.path.join(d, UNIT + ".timer"))
+        for d in dirs
+    )
+
+
+def _rmdir_if_empty(d):
+    try:
+        if os.path.isdir(d) and not os.listdir(d):
+            os.rmdir(d)
+    except OSError:
+        pass
 
 
 def systemctl():
@@ -81,24 +148,89 @@ def _ctl(*args):
     return None if r.returncode == 0 else (r.stderr.strip() or "systemctl failed (%d)" % r.returncode)
 
 
-def sync(s):
-    """Make the timer match the settings. Returns None or an error text."""
+def _remove_legacy_units():
+    svc, tmr = unit_paths()
+    removed = False
+    for p in (svc, tmr):
+        if os.path.lexists(p):
+            safety.check_write(p)
+            os.unlink(p)
+            removed = True
+    return removed
+
+
+def migrate_legacy(s=None, static_dirs=None):
+    """Migrate legacy ~/.config/systemd/user/nfua-backup.{service,timer} to the drop-in.
+
+    Returns True if migration ran, False otherwise.
+    """
+    if safety.gate():
+        return False
+    svc, tmr = unit_paths()
+    if not os.path.lexists(svc) and not os.path.lexists(tmr):
+        return False
+    if s is None:
+        from . import settings
+        s = settings.load()
+    enabled = s.get("schedule", "off") != "off"
+    if enabled and not _has_static_units(static_dirs):
+        return False
+    safety.require()
+    conf = dropin_path()
+    if enabled:
+        text = dropin_text(s)
+        if text is None:
+            raise ValueError("invalid schedule: %r" % (s.get("schedule"),))
+        os.makedirs(dropin_dir(), exist_ok=True)
+        safety.check_write(conf)
+        _write(conf, text)
+        _ctl("disable", UNIT + ".timer")
+        _remove_legacy_units()
+        _ctl("daemon-reload")
+        _ctl("enable", "--now", UNIT + ".timer")
+    else:
+        _ctl("disable", "--now", UNIT + ".timer")
+        _remove_legacy_units()
+        if os.path.lexists(conf):
+            safety.check_write(conf)
+            os.unlink(conf)
+        _rmdir_if_empty(dropin_dir())
+        _ctl("daemon-reload")
+    return True
+
+
+def sync(s, static_dirs=None):
+    """Make the timer (and drop-in) match the settings. Returns None or an error text."""
     safety.require()
     svc, tmr = unit_paths()
+    conf = dropin_path()
+    has_legacy = os.path.lexists(svc) or os.path.lexists(tmr)
     if s.get("schedule", "off") == "off":
-        if not os.path.exists(tmr) and not os.path.exists(svc):
+        if not os.path.lexists(conf) and not has_legacy:
             return None
         err = _ctl("disable", "--now", UNIT + ".timer")
-        for p in (tmr, svc):
-            if os.path.exists(p):
-                safety.check_write(p)
-                os.unlink(p)
+        _remove_legacy_units()
+        if os.path.lexists(conf):
+            safety.check_write(conf)
+            os.unlink(conf)
+        _rmdir_if_empty(dropin_dir())
         return _ctl("daemon-reload") or (err if err and "not loaded" not in err and "does not exist" not in err else None)
-    service, timer = texts(s)
-    os.makedirs(unit_dir(), exist_ok=True)
-    for p, text in ((svc, service), (tmr, timer)):
-        safety.check_write(p)
-        _write(p, text)
+    text = dropin_text(s)
+    if text is None:
+        raise ValueError("invalid schedule: %r" % (s.get("schedule"),))
+    os.makedirs(dropin_dir(), exist_ok=True)
+    safety.check_write(conf)
+    _write(conf, text)
+    if _has_static_units(static_dirs):
+        if has_legacy:
+            _ctl("disable", UNIT + ".timer")
+            _remove_legacy_units()
+    else:
+        service, timer = user_texts()
+        os.makedirs(unit_dir(), exist_ok=True)
+        for p, body in ((svc, service), (tmr, timer)):
+            safety.check_write(p)
+            _write(p, body)
     return _ctl("daemon-reload") or _ctl("enable", "--now", UNIT + ".timer")
 
 
@@ -110,8 +242,7 @@ def _write(p, text):
 
 
 def installed():
-    svc, tmr = unit_paths()
-    return os.path.exists(tmr)
+    return os.path.exists(dropin_path()) or os.path.exists(unit_paths()[1])
 
 
 def next_run(s, now=None):

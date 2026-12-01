@@ -80,6 +80,8 @@ QString userName(uint uid);
 int cpuCount();
 long clockTicks();
 qint64 bootTimeMs();                                       // wall clock of boot (ms since epoch)
+qint64 monoMs();                                           // monotonic milliseconds
+quint64 currentBootTicks();                                // clock ticks since boot (matches /proc/<pid>/stat starttime)
 QString shellQuote(const QString &s);
 // True when an environment variable name or "NAME=VALUE" entry marks an automation session
 // (loaded from nfua_common/data/automation.txt).

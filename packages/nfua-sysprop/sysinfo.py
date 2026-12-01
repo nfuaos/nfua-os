@@ -65,7 +65,8 @@ def tool(name):
     """A program by name: $NFUA_SYSPROP_TOOLS_DIR first (tests, new name first), else
     nfua_common.apps.command (PATH and ~/.local/bin, new name first, old ones as its fallback).
     Inside a test harness without $NFUA_SYSPROP_TOOLS_DIR nothing is found: a test never starts a real program (xfce4-session-logout, nfua-fonts, xfconf-query, ...)."""
-    d = os.environ.get("NFUA_SYSPROP_TOOLS_DIR")
+    from nfua_common import paths
+    d = paths.test_env("NFUA_SYSPROP_TOOLS_DIR")
     names = tool_names(name)
     if d:
         for n in names:
@@ -339,3 +340,190 @@ def set_effects(changes):
 
 def now():
     return time.time()
+
+
+# --------------------------------------------------------------------------- remote access & game streaming
+SUNSHINE_FLATPAK = "dev.lizardbyte.app.Sunshine"
+MOONLIGHT_FLATPAK = "com.moonlight_stream.Moonlight"
+SUNSHINE_UNIT = "sunshine.service"
+SUNSHINE_AUTOSTART = "nfua-sunshine.desktop"
+SUNSHINE_WEBUI_URL = "https://localhost:47990"
+SUNSHINE_FIREWALL_PORTS = "any/47984,47989,47998-48000,48010"
+
+
+def flatpak_apps():
+    """(flatpak_cmd_or_None, set_of_installed_app_ids) via sysinfo.tool('flatpak')."""
+    fp = tool("flatpak")
+    if not fp:
+        return None, set()
+    rc, out, _err = run([fp, "list", "--app", "--columns=application"], timeout=6)
+    if rc != 0:
+        return fp, set()
+    ids = set()
+    for line in out.splitlines():
+        app_id = line.strip().split("\t")[0].strip()
+        if app_id and app_id != "Application ID":
+            ids.add(app_id)
+    return fp, ids
+
+
+def _proc_running(names, arg_substrs=()):
+    """True if this user has a live process matching NAMES or ARG_SUBSTRS (outside test harness)."""
+    if sysbus.in_harness():
+        return False
+    uid = os.getuid()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        base = "/proc/" + pid
+        try:
+            if os.stat(base).st_uid != uid:
+                continue
+            with open(base + "/comm", "r", encoding="utf-8", errors="replace") as f:
+                comm = f.read().strip()
+            if comm in names:
+                return True
+            if arg_substrs:
+                with open(base + "/cmdline", "rb") as f:
+                    cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+                if any(s in cmd for s in arg_substrs):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def sunshine_autostart_path():
+    from nfua_common import legacy, paths
+    return paths.guard(os.path.join(legacy.xdg_base("config"), "autostart", SUNSHINE_AUTOSTART))
+
+
+def set_sunshine_autostart_desktop(enabled, exec_line):
+    p = sunshine_autostart_path()
+    if not enabled:
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+        return
+    os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+    content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Sunshine\n"
+        "Comment=Game and desktop streaming host\n"
+        "Exec=%s\n"
+        "Terminal=false\n"
+        "X-NFUA-Managed=nfua-sysprop\n"
+    ) % exec_line
+    tmp = p + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, p)
+
+
+def _unit_state(sd, names):
+    for u in names:
+        try:
+            p = sd.props(u, ("Unit",))
+        except sysbus.ServiceError as e:
+            if e.kind == "Refused":
+                return {"unit": u, "loaded": False, "active": "", "file_state": "", "error": e.message}
+            continue
+        if p.get("LoadState") == "loaded":
+            return {"unit": u, "loaded": True, "active": p.get("ActiveState") or "",
+                    "sub": p.get("SubState") or "", "file_state": p.get("UnitFileState") or "", "error": None}
+    return {"unit": names[0], "loaded": False, "active": "", "sub": "", "file_state": "", "error": None}
+
+
+def _sys_bin_exists(path):
+    if sysbus.in_harness() and not sysbus.stand_in():
+        return False
+    return os.path.exists(sysbus.real_path(path))
+
+
+def remote():
+    """Remote desktop & game streaming state (Sunshine host, Moonlight client, OpenSSH, xrdp)."""
+    fp_cmd, fp_apps = flatpak_apps()
+    # Sunshine
+    sun_bin = tool("sunshine")
+    sun_fp = SUNSHINE_FLATPAK in fp_apps
+    u_sd = sysbus.Systemd(user=True)
+    sun_u = _unit_state(u_sd, (SUNSHINE_UNIT,))
+    sun_loaded = sun_u["loaded"]
+    sun_installed = bool(sun_fp or sun_bin or sun_loaded)
+    sun_source = "flatpak" if sun_fp else ("native" if sun_bin else ("unit" if sun_loaded else None))
+    sun_running = sun_u["active"] in ("active", "activating")
+    if sun_installed and not sun_running:
+        sun_running = _proc_running(("sunshine",), (SUNSHINE_FLATPAK,))
+    sun_fstate = sun_u["file_state"]
+    if sun_loaded and sun_fstate not in ("", "transient", "not-found", "static", "indirect"):
+        sun_auto_mode = "systemd"
+        sun_auto = sun_fstate in ("enabled", "enabled-runtime")
+    elif sun_installed:
+        sun_auto_mode = "desktop"
+        try:
+            sun_auto = os.path.isfile(sunshine_autostart_path())
+        except Exception:
+            sun_auto = False
+    else:
+        sun_auto_mode = None
+        sun_auto = False
+    sun_launch = ([sun_bin] if sun_bin else
+                  ([fp_cmd, "run", SUNSHINE_FLATPAK] if sun_fp and fp_cmd else None))
+    # Moonlight
+    moon_bin = tool("moonlight") or tool("moonlight-qt")
+    moon_fp = MOONLIGHT_FLATPAK in fp_apps
+    moon_installed = bool(moon_fp or moon_bin)
+    moon_source = "native" if moon_bin else ("flatpak" if moon_fp else None)
+    moon_launch = ([moon_bin] if moon_bin else
+                   ([fp_cmd, "run", MOONLIGHT_FLATPAK] if moon_fp and fp_cmd else None))
+    # Classic SSH / xrdp (read-only)
+    s_sd = sysbus.Systemd(user=False)
+    ssh_u = _unit_state(s_sd, ("ssh.service", "sshd.service"))
+    ssh_sock = _unit_state(s_sd, ("ssh.socket",))
+    ssh_installed = bool(ssh_u["loaded"] or ssh_sock["loaded"] or _sys_bin_exists("/usr/sbin/sshd"))
+    if ssh_u["active"] in ("active", "activating"):
+        ssh_state = "running"
+    elif ssh_sock["active"] in ("active", "activating"):
+        ssh_state = "listening"
+    elif ssh_installed:
+        ssh_state = "stopped"
+    else:
+        ssh_state = "not_installed"
+    ssh_unit = ssh_u["unit"] if ssh_u["loaded"] else (ssh_sock["unit"] if ssh_sock["loaded"] else "ssh.service")
+    xrdp_u = _unit_state(s_sd, ("xrdp.service",))
+    xrdp_installed = bool(xrdp_u["loaded"] or _sys_bin_exists("/usr/sbin/xrdp"))
+    if xrdp_u["active"] in ("active", "activating"):
+        xrdp_state = "running"
+    elif xrdp_installed:
+        xrdp_state = "stopped"
+    else:
+        xrdp_state = "not_installed"
+    return {
+        "sunshine": {
+            "installed": sun_installed, "source": sun_source, "flatpak": sun_fp,
+            "binary": sun_bin, "unit": SUNSHINE_UNIT, "unit_loaded": sun_loaded,
+            "active_state": sun_u["active"], "unit_file_state": sun_fstate,
+            "running": sun_running, "autostart": sun_auto, "autostart_mode": sun_auto_mode,
+            "launch_argv": sun_launch, "webui_url": SUNSHINE_WEBUI_URL,
+        },
+        "moonlight": {
+            "installed": moon_installed, "source": moon_source, "flatpak": moon_fp,
+            "binary": moon_bin, "launch_argv": moon_launch,
+        },
+        "ssh": {
+            "installed": ssh_installed, "state": ssh_state, "unit": ssh_unit,
+        },
+        "xrdp": {
+            "installed": xrdp_installed, "state": xrdp_state, "unit": "xrdp.service",
+        },
+        "tools": {
+            "installer": bool(tool("nfua-install")),
+            "firewall": bool(tool("nfua-firewall")),
+            "services": bool(tool("nfua-services")),
+            "xdg_open": bool(tool("xdg-open")),
+        },
+    }

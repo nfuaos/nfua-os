@@ -925,8 +925,84 @@ def install_record_and_copy():
     os.unlink(root + "/var/lib/nfua-diskmgmt/out-link")
 
 
+def security_probe_and_test_switches():
+    sec("Fable A-1: bounded NTFS parser & child probe (--probe-fd / RLIMIT_AS)")
+    import io
+    import struct
+    try:
+        dmservice.decode_runs(b"\x11\x01\x01" * (dmservice.MAX_RUNS + 5), 0)
+        t.ok(False, "run list exceeding MAX_RUNS raises NtfsError")
+    except dmservice.NtfsError as e:
+        t.ok("too large" in str(e), "run list exceeding MAX_RUNS raises NtfsError", str(e))
+
+    # Sparse + non-sparse runs at identical VCN sort cleanly via _RUN_SORT_KEY
+    mixed = [(0, 10, 2), (0, None, 1)]
+    t.eq(sorted(mixed, key=dmservice._RUN_SORT_KEY), [(0, None, 1), (0, 10, 2)],
+         "mixed sparse/non-sparse runs sort without TypeError")
+
+    # Huge MFT offset triggers NtfsError cleanly (never uncaught OverflowError)
+    bs = bytearray(512)
+    bs[3:11] = b"NTFS    "
+    struct.pack_into("<H", bs, 0x0B, 512)
+    bs[0x0D] = 8
+    struct.pack_into("<Q", bs, 0x30, (1 << 58))
+    bs[0x40] = (-10) & 0xFF
+    bs[0x44] = (-12) & 0xFF
+    out_ov = dmservice.probe_ntfs(io.BytesIO(bytes(bs)))
+    t.ok(out_ov["state"] == "unknown" and out_ov.get("error"), "extreme MFT offset yields unknown/error state cleanly", out_ov)
+
+    # Bounded child probe via --probe-fd works cleanly on valid image and rejects tiny RLIMIT_AS
+    good_img = os.path.join(W, "bounded-good.img")
+    ntfsimage.build(good_img)
+    fd = os.open(good_img, os.O_RDONLY)
+    try:
+        res_ok = dmservice.probe_fd_bounded(fd, device="/dev/fakeprobe")
+    finally:
+        os.close(fd)
+    t.eq((res_ok.get("state"), res_ok.get("device")), ("clean", "/dev/fakeprobe"),
+         "probe_fd_bounded returns valid state from isolated -I -B child", res_ok)
+
+    fd2 = os.open(good_img, os.O_RDONLY)
+    try:
+        res_oom = dmservice.probe_fd_bounded(fd2, device="/dev/fakeoom", as_limit=2 * 1024 * 1024)
+    finally:
+        os.close(fd2)
+    t.eq(res_oom.get("state"), "unknown",
+         "probe_fd_bounded handles tight RLIMIT_AS child failure without crashing parent", res_oom)
+
+    sec("Fable X-4: allow_test_switches() / --test-bus / FileAuthority gating")
+    from nfua_common import paths
+    t.ok(paths.allow_test_switches(environ={"NFUA_HARNESS": "1"}, entry="/usr/libexec/nfua/nfua-diskmgmt-service") is False,
+         "allow_test_switches() returns False for packaged /usr/ binary even when NFUA_HARNESS=1")
+    t.eq(paths.test_env("NFUA_DISKMGMT_UDISKS_BUS", "",
+                        environ={"NFUA_HARNESS": "1", "NFUA_DISKMGMT_UDISKS_BUS": "unix:path=/tmp/x"},
+                        entry="/usr/bin/nfua-diskmgmt"),
+         "", "test_env returns empty for packaged /usr/ binary")
+
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY")}
+    r_tb = subprocess.run([sys.executable, os.path.join(HERE, "service", "dmservice.py"),
+                           "--test-bus", "unix:path=/tmp/no", "--root", W, "--devdir", W, "--polkit", W],
+                          capture_output=True, text=True, timeout=30, env=clean_env)
+    t.ok(r_tb.returncode == 2 and "disabled" in r_tb.stderr,
+         "dmservice --test-bus refuses outside test harness", (r_tb.returncode, r_tb.stderr))
+
+    saved_marks = {k: os.environ.pop(k, None) for k in ("NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY")}
+    try:
+        raised = False
+        try:
+            dmservice.FileAuthority(os.path.join(W, "pk.json"))
+        except PermissionError:
+            raised = True
+        t.ok(raised, "FileAuthority refuses outside test harness")
+    finally:
+        for k, v in saved_marks.items():
+            if v is not None:
+                os.environ[k] = v
+
+
 try:
-    for fn in (tree_walk, helper, model_and_mount, repair, driver, cli, install, install_record_and_copy):
+    for fn in (tree_walk, helper, model_and_mount, repair, driver, cli, install,
+               install_record_and_copy, security_probe_and_test_switches):
         t.section(fn)
     sec("nothing real touched")
     t.eq(fixture.log(F, "traps.log"), [], "no disk or NTFS tool reached (ntfsfix, ntfs-3g, mount, sudo... are traps)")

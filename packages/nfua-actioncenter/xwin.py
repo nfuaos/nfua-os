@@ -271,3 +271,121 @@ def round_shape(win, w, h, r):
     _xext.XShapeCombineRectangles(dpy, int(win), 0, 0, 0, arr, len(rows), 0, 0)   # ShapeBounding, ShapeSet
     _x11.XFlush(dpy)
     return len(rows)
+
+
+class _XPropertyEvent(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong),
+                ("atom", ctypes.c_ulong), ("time", ctypes.c_ulong), ("state", ctypes.c_int)]
+
+
+class _XAnyEvent(ctypes.Union):
+    _fields_ = [("type", ctypes.c_int), ("xproperty", _XPropertyEvent), ("pad", ctypes.c_long * 24)]
+
+
+class ActiveWindowWatcher:
+    """Watches root PropertyNotify for _NET_ACTIVE_WINDOW changes using QSocketNotifier."""
+
+    def __init__(self, on_change):
+        self._cb = on_change
+        self._x = None
+        self._dpy = None
+        self._fd = -1
+        self._notifier = None
+        self._atom_active = 0
+        self._dead = False
+        self._io_cb = None
+        try:
+            from nfua_common import x11 as common_x11
+            if not common_x11.platform_is_x11():
+                return
+        except Exception:
+            import os
+            if not os.environ.get("DISPLAY"):
+                return
+        try:
+            from PyQt6.QtCore import QSocketNotifier
+            x = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+            x.XOpenDisplay.restype = ctypes.c_void_p
+            x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x.XDefaultRootWindow.restype = ctypes.c_ulong
+            x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            x.XInternAtom.restype = ctypes.c_ulong
+            x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            x.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+            x.XConnectionNumber.restype = ctypes.c_int
+            x.XConnectionNumber.argtypes = [ctypes.c_void_p]
+            x.XPending.restype = ctypes.c_int
+            x.XPending.argtypes = [ctypes.c_void_p]
+            x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XAnyEvent)]
+            x.XFlush.argtypes = [ctypes.c_void_p]
+            x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x.XSetErrorHandler.restype = ctypes.c_void_p
+            x.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+            x.XSetErrorHandler(ctypes.cast(_IGNORE, ctypes.c_void_p))
+            dpy = x.XOpenDisplay(None)
+            if not dpy:
+                return
+            self._x = x
+            self._dpy = dpy
+            if hasattr(x, "XSetIOErrorExitHandler"):
+                ioh = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+                self._io_cb = ioh(self._on_io_error)
+                x.XSetIOErrorExitHandler.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+                x.XSetIOErrorExitHandler(dpy, ctypes.cast(self._io_cb, ctypes.c_void_p), None)
+            root_win = x.XDefaultRootWindow(dpy)
+            self._atom_active = x.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0)
+            x.XSelectInput(dpy, root_win, 1 << 22)  # PropertyChangeMask
+            x.XFlush(dpy)
+            if self._dead:
+                self.close()
+                return
+            self._fd = x.XConnectionNumber(dpy)
+            self._notifier = QSocketNotifier(self._fd, QSocketNotifier.Type.Read)
+            self._notifier.activated.connect(self._drain)
+        except Exception:
+            self.close()
+
+    def _on_io_error(self, _dpy, _data):
+        self._dead = True
+        self._dpy = None
+
+    def _drain(self):
+        if self._dead or not self._dpy or not self._x or self._fd < 0:
+            self.close()
+            return
+        try:
+            import select
+            p = select.poll()
+            p.register(self._fd, select.POLLIN | select.POLLERR | select.POLLHUP | select.POLLNVAL)
+            ready = p.poll(0)
+            if ready and (ready[0][1] & (select.POLLERR | select.POLLHUP | select.POLLNVAL)):
+                self.close()
+                return
+            ev = _XAnyEvent()
+            changed = False
+            while self._dpy and not self._dead and self._x.XPending(self._dpy) > 0:
+                self._x.XNextEvent(self._dpy, ctypes.byref(ev))
+                if ev.type == 28 and ev.xproperty.atom == self._atom_active:  # PropertyNotify = 28
+                    changed = True
+            if self._dead or not self._dpy:
+                self.close()
+                return
+            if changed:
+                self._cb()
+        except Exception:
+            self.close()
+
+    def close(self):
+        if self._notifier is not None:
+            self._notifier.setEnabled(False)
+            self._notifier.deleteLater()
+            self._notifier = None
+        if self._dpy and self._x and not self._dead:
+            try:
+                self._x.XCloseDisplay(self._dpy)
+            except Exception:
+                pass
+        self._dpy = None
+        self._x = None
+        self._fd = -1

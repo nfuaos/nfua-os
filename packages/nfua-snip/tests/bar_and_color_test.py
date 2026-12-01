@@ -381,6 +381,102 @@ try:
         sn5.start()
         check(sn5.overlay is None and d.snipper is None,
               "Lock during 150ms Countdown.now transition aborts Snipper.start cleanly")
+
+        # 11. Editor.save() keeps Editor open & surfaces ENOSPC/EACCES before deliver()
+        import errno as _errno
+        from PyQt6.QtWidgets import QMessageBox as _QMB
+        sn6 = snip.Snipper(d)
+        d.snipper = sn6
+        ed_img = QImage(64, 48, QImage.Format.Format_RGB32)
+        ed_img.fill(QColor("#336699"))
+        sn6.edit(ed_img, 1.0)
+        ed = sn6.editor
+        orig_wnf = snip.write_new_file
+        orig_warn = _QMB.warning
+        warned = []
+        _QMB.warning = lambda *a, **kw: warned.append(a[2] if len(a) > 2 else "")
+        snip.Toast.LIVE.clear()
+        try:
+            def fail_enospc(_png):
+                raise OSError(_errno.ENOSPC, "No space left on device")
+            snip.write_new_file = fail_enospc
+            ok = ed.save(open_in_paint=True)
+            app.processEvents()
+            check(ok is False and not ed.saved and ed.isVisible() and sn6.editor is ed,
+                  "Editor stays open and unsaved when ENOSPC occurs")
+            check(len(warned) == 1 and "No space left on device" in warned[0]
+                  and any("No space left on device" in t.text for t in snip.Toast.LIVE),
+                  "ENOSPC error surfaced via dialog and toast", (warned, [t.text for t in snip.Toast.LIVE]))
+            # Quick-capture deliver() also surfaces OSError via Toast
+            snip.Toast.LIVE.clear()
+            sn7 = snip.Snipper(d)
+            d.snipper = sn7
+            def fail_eacces(_png):
+                raise OSError(_errno.EACCES, "Permission denied")
+            snip.write_new_file = fail_eacces
+            sn7.deliver(ed_img, open_in_paint=False, show_bar=False)
+            check(any("Permission denied" in t.text for t in snip.Toast.LIVE),
+                  "deliver() surfaces EACCES via Toast", [t.text for t in snip.Toast.LIVE])
+            # Retry Editor.save() once writable succeeds and closes editor
+            snip.Toast.LIVE.clear()
+            saved_out = os.path.join(TMP, "editor_ok.png")
+            snip.write_new_file = lambda png: (open(saved_out, "wb").write(png), saved_out)[1]
+            ok2 = ed.save(open_in_paint=False)
+            app.processEvents()
+            _time.sleep(0.05)
+            app.processEvents()
+            check(ok2 is True and ed.saved and os.path.exists(saved_out),
+                  "Editor.save() succeeds and closes on retry")
+        finally:
+            snip.write_new_file = orig_wnf
+            _QMB.warning = orig_warn
+            try:
+                if ed is not None and ed.isVisible():
+                    ed.close()
+            except RuntimeError:
+                pass
+            for t in list(snip.Toast.LIVE):
+                try:
+                    t.hide()
+                except RuntimeError:
+                    pass
+            snip.Toast.LIVE.clear()
+
+        # 12. full_shot() uses xp.grab_root() on mixed_screens() and crops exact physical monitor coords
+        orig_mixed = snip.mixed_screens
+        orig_xp = snip.xpointer
+        orig_mons = snip.list_monitors
+        orig_rec = snip._record_recent
+        try:
+            root_img = QImage(3840, 2160, QImage.Format.Format_RGB32)
+            root_img.fill(QColor("#111111"))
+            from PyQt6.QtGui import QPainter as _QP
+            _qp = _QP(root_img)
+            _qp.fillRect(1920, 0, 1920, 2160, QColor("#2288cc"))
+            _qp.end()
+            class _FakeXP:
+                def root_size(self):
+                    return (3840, 2160)
+                def query(self):
+                    return ((2500, 500), 0)
+                def grab_root(self):
+                    return root_img
+            snip.mixed_screens = lambda: True
+            snip.xpointer = lambda: _FakeXP()
+            snip.list_monitors = lambda: [("LEFT", 0, 0, 1920, 1080), ("RIGHT", 1920, 0, 1920, 2160)]
+            snip._record_recent = lambda _p: False
+            out_r = os.path.join(TMP, "mixed_right.png")
+            ok_r, msg_r = snip.full_shot(None, "RIGHT", out_r)
+            got_r = QImage(out_r)
+            check(ok_r and (got_r.width(), got_r.height()) == (1920, 2160)
+                  and got_r.pixelColor(10, 10) == QColor("#2288cc"),
+                  "full_shot crops physical RIGHT monitor on mixed_screens()",
+                  (ok_r, msg_r, got_r.width(), got_r.height()))
+        finally:
+            snip.mixed_screens = orig_mixed
+            snip.xpointer = orig_xp
+            snip.list_monitors = orig_mons
+            snip._record_recent = orig_rec
     finally:
         d.close()
         d.server.close()

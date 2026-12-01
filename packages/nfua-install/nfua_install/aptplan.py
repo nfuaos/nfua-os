@@ -4,7 +4,7 @@ Standard library only: the root helper loads a root-owned copy of this file and 
 line with the SAME function the window uses for its simulation, so the plan the user saw and the command
 that runs differ only in `-s` / `--yes`.
 
-Never built here: dist-upgrade / full-upgrade / a release upgrade, --allow-change-held-packages,
+Never built here: dist-upgrade / a release upgrade, --allow-change-held-packages,
 --allow-remove-essential, --allow-unauthenticated, --force-yes. `--no-remove` is added whenever the user
 accepted no removal, so apt itself stops instead of removing something nobody saw.
 """
@@ -17,7 +17,7 @@ APT_ENV = {"LC_ALL": "C.UTF-8", "LANG": "C.UTF-8", "LANGUAGE": "C", "DEBIAN_FRON
            "APT_LISTCHANGES_FRONTEND": "none", "APT_LISTBUGS_FRONTEND": "none", "NEEDRESTART_MODE": "l"}
 REAL_OPTIONS = ["--yes", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold",
                 "-o", "Dpkg::Use-Pty=0", "-o", "APT::Color=0"]
-FORBIDDEN = ("dist-upgrade", "full-upgrade", "--allow-change-held-packages", "--allow-remove-essential",
+FORBIDDEN = ("dist-upgrade", "--allow-change-held-packages", "--allow-remove-essential",
              "--allow-unauthenticated", "--force-yes", "do-release-upgrade", "--allow-insecure-repositories")
 
 
@@ -58,6 +58,8 @@ def command(req, simulate, deb_path=None, status_fd=None):
         argv += ["install"] + pkgs + ["%s-" % n for n in req.get("remove", [])]
     elif op == "update-all":
         argv += ["upgrade", "--with-new-pkgs"]
+    elif op == "full-upgrade":
+        argv += ["full-upgrade"]
     elif op == "deb":
         path = deb_path or req["deb"]
         if not path.startswith("/"):

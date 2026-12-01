@@ -1,5 +1,4 @@
-# NFUA OS installer branding. Pictures are placeholders (the archive's Adwaita disk icon) until
-# the user assigns the slots installer.logo, installer.icon and installer.welcome (README 6).
+# NFUA OS installer branding. Uses the original NFUA OS vector emblem.
 ---
 componentName: nfua
 welcomeStyleCalamares: false
@@ -25,9 +24,9 @@ strings:
     donateUrl:           ""
 
 images:
-    productLogo:    "/usr/share/icons/Adwaita/scalable/devices/drive-harddisk.svg"
-    productIcon:    "/usr/share/icons/Adwaita/scalable/devices/drive-harddisk.svg"
-    productWelcome: "/usr/share/icons/Adwaita/scalable/devices/drive-harddisk.svg"
+    productLogo:    "/etc/calamares/branding/nfua/nfua-emblem.svg"
+    productIcon:    "/etc/calamares/branding/nfua/nfua-emblem.svg"
+    productWelcome: "/etc/calamares/branding/nfua/nfua-emblem.svg"
 
 slideshow: "show.qml"
 slideshowAPI: 2

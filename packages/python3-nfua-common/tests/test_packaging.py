@@ -1148,6 +1148,59 @@ def test_enhances_0247():
         t.ok(any(needle in x for x in p), "M-139: enhances rejects %s" % label, p)
 
 
+def test_breaks_b0():
+    """Wave B0 (P0-4): packaging.RELATIONS includes 'breaks' and validates it via RELATION_RX without alternatives."""
+    t.ok("breaks" in packaging.RELATIONS, "B0: 'breaks' is in packaging.RELATIONS", packaging.RELATIONS)
+    t.ok("breaks" not in packaging.ALTERNATIVES, "B0: 'breaks' does not allow alternatives", packaging.ALTERNATIVES)
+    t.eq(packaging.PACKAGE_KEYS.get("breaks"), ("list", False, []), "B0: 'breaks' registered in PACKAGE_KEYS")
+    good = '[package]\nname = "nfua-x"\nsummary = "x"\ndescription = "x"\nbreaks = ["other-pkg (<< 1.2)"]\n'
+    d, probs, _w = packaging.validate(packaging.parse_text(good)[0])
+    t.eq((probs, d["breaks"]), ([], ["other-pkg (<< 1.2)"]), "B0: valid breaks = ['other-pkg (<< 1.2)'] accepted")
+    good2 = '[package]\nname = "nfua-x"\nsummary = "x"\ndescription = "x"\nbreaks = ["other-pkg (<< 1.2)", "another-pkg:any (>= 0.1)", "third-pkg"]\n'
+    d2, probs2, _w = packaging.validate(packaging.parse_text(good2)[0])
+    t.eq((probs2, d2["breaks"]), ([], ["other-pkg (<< 1.2)", "another-pkg:any (>= 0.1)", "third-pkg"]),
+         "B0: valid multi-entry breaks list accepted")
+    d_def, probs_def, _w = packaging.validate(packaging.parse_text('[package]\nname = "nfua-x"\nsummary = "x"\ndescription = "x"\n')[0])
+    t.eq((probs_def, d_def["breaks"]), ([], []), "B0: breaks defaults to []")
+    for label, text, needle in (
+        ("wrong type", '[package]\nname = "nfua-x"\nsummary = "x"\ndescription = "x"\nbreaks = "other-pkg"\n', "breaks: must be a list of strings"),
+        ("bad relation", '[package]\nname = "nfua-x"\nsummary = "x"\ndescription = "x"\nbreaks = ["bad pkg"]\n', "breaks: 'bad pkg' is not one Debian relation"),
+        ("bad operator", '[package]\nname = "nfua-x"\nsummary = "x"\ndescription = "x"\nbreaks = ["other-pkg (== 1.2)"]\n', "breaks: 'other-pkg (== 1.2)' is not one Debian relation"),
+        ("bad version", '[package]\nname = "nfua-x"\nsummary = "x"\ndescription = "x"\nbreaks = ["other-pkg (<< v1)"]\n', "breaks: 'other-pkg (<< v1)' is not one Debian relation"),
+        ("alternatives", '[package]\nname = "nfua-x"\nsummary = "x"\ndescription = "x"\nbreaks = ["a1 | b1"]\n', "no alternatives"),
+        ("duplicate", '[package]\nname = "nfua-x"\nsummary = "x"\ndescription = "x"\nbreaks = ["a1", "a1"]\n', "breaks lists a package twice"),
+    ):
+        _d, p, _w = packaging.validate(packaging.parse_text(text)[0])
+        t.ok(any(needle in x for x in p), "B0: breaks rejects %s" % label, p)
+
+
+def test_triggers_b0():
+    """Wave B0/B4: packaging/triggers is accepted in SCRIPTS without shebang/+x and validates directives."""
+    t.ok("triggers" in packaging.SCRIPTS, "B0: 'triggers' is in packaging.SCRIPTS", packaging.SCRIPTS)
+    repo = os.path.join(TMP, "repo-triggers")
+    w(os.path.join(repo, "packaging", "package.toml"),
+      '[package]\nname = "nfua-trig"\nsummary = "Trigger test"\ndescription = "Tests triggers."\n')
+    w(os.path.join(repo, "packaging", "triggers"),
+      "# watch xorg input modules\n\ninterest-noawait /usr/lib/xorg/modules/input\n"
+      "activate-noawait ldconfig # inline comment\n", mode=0o644)
+    rep = packaging.check_repo(repo)
+    t.eq((rep["problems"], rep["scripts"]), ([], ["triggers"]),
+         "B0: check_repo accepts valid non-executable packaging/triggers without shebang", rep)
+    r = subprocess.run([sys.executable, "-m", "nfua_common.packaging", "check", repo],
+                       capture_output=True, text=True, timeout=60, cwd=ROOT,
+                       env={"PATH": "/usr/bin:/bin", "PYTHONPATH": ROOT})
+    t.eq(r.returncode, 0, "B0: packaging check CLI exits 0 on repo with packaging/triggers", r.stdout + r.stderr)
+    for label, content in (
+        ("unknown directive", "watch /usr/lib/xorg/modules\n"),
+        ("missing trigger name", "interest-noawait\n"),
+        ("extra argument", "interest /a /b\n"),
+    ):
+        w(os.path.join(repo, "packaging", "triggers"), content, mode=0o644)
+        bad_rep = packaging.check_repo(repo)
+        t.ok(any("packaging/triggers:" in x for x in bad_rep["problems"]),
+             "B0: packaging/triggers rejects %s" % label, bad_rep["problems"])
+
+
 def test_automation_systemd_user_0248():
     """0.2.48 (M-126 follow-up): non-root in_tree stops cleanly (None) at PID-1-parented
     `systemd --user` with unreadable environ, while arbitrary same-UID unreadable processes,
@@ -1310,7 +1363,7 @@ def test_automation_nondumpable_ssh_0249():
 
 for fn in (test_automation, test_automation_uid_boundary_0247, test_automation_systemd_user_0248,
            test_automation_nondumpable_ssh_0249, test_helper_path, test_is_live, test_stage_ext, test_lint_bad,
-           test_stage_helper_catches, test_package_toml, test_enhances_0247, test_resolve_version, test_wire_template, test_fonts_q5,
+           test_stage_helper_catches, test_package_toml, test_enhances_0247, test_breaks_b0, test_triggers_b0, test_resolve_version, test_wire_template, test_fonts_q5,
            test_stage_043, test_stage_045, test_library_stage):
     t.section(fn)
 shutil.rmtree(TMP, ignore_errors=True)

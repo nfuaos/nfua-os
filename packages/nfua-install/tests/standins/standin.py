@@ -112,6 +112,20 @@ if name == "apt-cache":
             print("%s:\n  Installed: %s\n  Candidate: %s" % (n, p.get("installed") or "(none)",
                                                               p.get("candidate") or "(none)"))
         sys.exit(0)
+    if a[:1] == ["madison"]:
+        for n in [x for x in a[1:] if not x.startswith("--")]:
+            p = w.get(n)
+            if not p:
+                continue
+            vers = []
+            if p.get("candidate"):
+                vers.append(p["candidate"])
+            for v in p.get("archive", []):
+                if v not in vers:
+                    vers.append(v)
+            for v in vers:
+                print("%10s | %10s | http://archive.example.invalid/standin test/main amd64 Packages" % (n, v))
+        sys.exit(0)
     sys.stderr.write("apt-cache stand-in: unsupported %s\n" % a)
     sys.exit(2)
 
@@ -345,14 +359,21 @@ if name == "flatpak":
     if a == ["--version"]:
         print("Flatpak 1.16.6")
         sys.exit(0)
-    if "--user" not in a:
-        sys.stderr.write("flatpak stand-in: refused, only --user installs here\n")
+    if "--user" in a:
+        scope = "user"
+        a.remove("--user")
+    elif "--system" in a:
+        scope = "system"
+        a.remove("--system")
+    else:
+        sys.stderr.write("flatpak stand-in: refused, explicit --user or --system required\n")
         sys.exit(2)
-    a.remove("--user")
+    rems = fp.setdefault("remotes" if scope == "user" else "system_remotes", {})
+    inst = fp.setdefault("installed" if scope == "user" else "system_installed", {})
     words = [x for x in a if not x.startswith("-")]
     cmd = words[0] if words else ""
     if cmd == "remotes":
-        for n, u in fp["remotes"].items():
+        for n, u in rems.items():
             print("%s\t%s" % (n, u))
         sys.exit(0)
     if cmd == "remote-add":
@@ -360,14 +381,14 @@ if name == "flatpak":
         if u != "https://dl.flathub.org/repo/flathub.flatpakrepo":
             print("error: stand-in knows only Flathub")
             sys.exit(1)
-        fp["remotes"][n] = "https://dl.flathub.org/repo/"
+        rems[n] = "https://dl.flathub.org/repo/"
         fsave()
         sys.exit(0)
-    if "flathub" not in fp["remotes"] and cmd in ("search", "remote-info", "install", "remote-ls", "update"):
+    if "flathub" not in rems and cmd in ("search", "remote-info", "install", "remote-ls", "update"):
         print("error: No remote refs found for 'flathub'" if cmd != "search" else "")
         sys.exit(1 if cmd != "search" else 0)
     if cmd == "list":
-        for i, v in sorted(fp["installed"].items()):
+        for i, v in sorted(inst.items()):
             print("%s\t%s\t%s\tflathub" % (i, fp["catalog"].get(i, {}).get("name", i), v))
         sys.exit(0)
     if cmd == "search":
@@ -389,32 +410,32 @@ if name == "flatpak":
             print("error: Nothing matches %s in remote flathub" % i)
             sys.exit(1)
         print("Installing %s" % i)
-        fp["installed"][i] = fp["catalog"][i]["version"]
+        inst[i] = fp["catalog"][i]["version"]
         fsave()
         print("Installation complete.")
         sys.exit(0)
     if cmd == "uninstall":
         i = words[1]
-        if i not in fp["installed"]:
+        if i not in inst:
             print("error: %s not installed" % i)
             sys.exit(1)
-        del fp["installed"][i]
+        del inst[i]
         fsave()
         print("Uninstall complete.")
         sys.exit(0)
     if cmd == "remote-ls":
-        for i, v in sorted(fp["installed"].items()):
+        for i, v in sorted(inst.items()):
             nv = fp["catalog"].get(i, {}).get("version")
             if nv and nv != v:
                 print("%s\t%s" % (i, nv))
         sys.exit(0)
     if cmd == "update":
-        todo = words[1:] or list(fp["installed"])
+        todo = words[1:] or list(inst)
         for i in todo:
             nv = fp["catalog"].get(i, {}).get("version")
-            if i in fp["installed"] and nv and nv != fp["installed"][i]:
+            if i in inst and nv and nv != inst[i]:
                 print("Updating %s" % i)
-                fp["installed"][i] = nv
+                inst[i] = nv
         fsave()
         print("Updates complete.")
         sys.exit(0)
@@ -487,7 +508,7 @@ if cmd == "download":
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print("Get:1 http://archive.example.invalid/standin %s amd64 %s [1000 B]" % (n, v))
     sys.exit(0)
-if cmd not in ("install", "remove", "purge", "upgrade", "autoremove", "update"):
+if cmd not in ("install", "remove", "purge", "upgrade", "full-upgrade", "autoremove", "update"):
     print("E: stand-in: refused command %r" % cmd)
     sys.exit(100)
 if not sim and os.environ.get("NFUA_STANDIN_AS_ROOT") != "1":
@@ -542,6 +563,12 @@ if cmd == "update":
     save(world)
     with open(os.path.join(lists, "standin_Packages"), "w") as f:
         f.write("updated %f\n" % time.time())
+    vendor = world.get("update_fail_vendor")
+    if vendor:
+        print("Err:4 %s resolute InRelease\n  Could not connect" % vendor)
+        print("E: Failed to fetch %s/dists/resolute/InRelease  Could not connect" % vendor.rstrip("/"))
+        print("E: Some index files failed to download. They have been ignored, or old ones used instead.")
+        sys.exit(100)
     print("Reading package lists... Done")
     sys.exit(0)
 print("Building dependency tree...\nReading state information...")
@@ -666,7 +693,7 @@ elif cmd in ("remove", "purge"):
         for m in [n] + rdeps(n, []):
             if m not in [r[0] for r in remv]:
                 remv.append((m, P[m]["installed"]))
-elif cmd == "upgrade":
+elif cmd in ("upgrade", "full-upgrade"):
     for n in sorted(P):
         p = P[n]
         if p.get("installed") and p.get("candidate") and newer(p["candidate"], p["installed"]):
@@ -674,7 +701,7 @@ elif cmd == "upgrade":
                 kept.append(n)
             elif p.get("phased"):
                 phased.append(n)
-            elif p.get("new_depends") and "--with-new-pkgs" not in flags:
+            elif cmd == "upgrade" and (p.get("needs_full_upgrade") or (p.get("new_depends") and "--with-new-pkgs" not in flags)):
                 kept.append(n)
             else:
                 inst.append((n, p["installed"], p["candidate"], origin(p)))

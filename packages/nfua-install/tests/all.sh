@@ -25,7 +25,7 @@ bash -n tools/vkcapture-build.sh && bash -n tools/gamecapture-build.sh; nfua_che
 python3 -I tests/stdlib_only.py; nfua_check $? "names, aptplan, debfile and the helper import only the standard library (and gi)"
 ! grep -nE "shell=True|os\.system|\[\"(sudo|pkexec)\"|pkexec " nfua_install/*.py nfua_install/ui/*.py service/*.py
 nfua_check $? "no shell, sudo or pkexec in the code"
-! grep -nE "dist-upgrade|full-upgrade|do-release-upgrade|allow-change-held" nfua_install/*.py nfua_install/ui/*.py service/*.py install.py | grep -vE 'FORBIDDEN|Never built|no release upgrade|no dist-upgrade|"--allow-unauthenticated"'
+! grep -nE "dist-upgrade|do-release-upgrade|allow-change-held" nfua_install/*.py nfua_install/ui/*.py service/*.py install.py | grep -vE 'FORBIDDEN|Never built|no release upgrade|no dist-upgrade|"--allow-unauthenticated"'
 nfua_check $? "no release upgrade, dist-upgrade or hold change anywhere (only in the forbidden list and texts)"
 ! grep -nE '\.autostart\(|xfce_hotkey|"unattended-upgrade|"pkcon"|"packagekitd?"|setInterval' install.py nfua_install/*.py nfua_install/ui/*.py service/*.py
 nfua_check $? "no autostart, unattended-upgrades, PackageKit or repeating check"

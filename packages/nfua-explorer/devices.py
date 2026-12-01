@@ -292,8 +292,11 @@ def remove(uris):
 
 
 def read_to(uri, path, job=None, mtime=None):
-    """Copy one file of the device to `path` (written as <path>.part, then renamed)."""
-    part = path + ".part"
+    """Copy one file of the device to `path` (written as a temp .part file, then renamed)."""
+    if len(os.fsencode(os.path.basename(path))) > 240:
+        part = os.path.join(os.path.dirname(path), "." + os.urandom(6).hex() + ".part")
+    else:
+        part = path + ".part"
     try:
         p = subprocess.Popen(["gio", "cat", uri], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              stdin=subprocess.DEVNULL)
@@ -306,7 +309,10 @@ def read_to(uri, path, job=None, mtime=None):
         except FileNotFoundError:
             pass
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        written = 0
+        flushed_at = 0
         with os.fdopen(fd, "wb") as f:
+            out_fd = f.fileno()
             while True:
                 if job is not None:
                     job._check()
@@ -314,9 +320,23 @@ def read_to(uri, path, job=None, mtime=None):
                 if not b:
                     break
                 f.write(b)
+                written += len(b)
+                if written - flushed_at >= (32 << 20):
+                    f.flush()
+                    try:
+                        os.posix_fadvise(out_fd, flushed_at, written - flushed_at, os.POSIX_FADV_DONTNEED)
+                    except OSError:
+                        pass
+                    flushed_at = written
                 if job is not None:
                     job.done += len(b)
                     job._tick(name_of(uri))
+            if written >= (32 << 20):
+                f.flush()
+                try:
+                    os.posix_fadvise(out_fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
         rc = p.wait(timeout=30)
         if rc != 0:
             raise DeviceError(friendly(_err_text(subprocess.CompletedProcess([], rc, b"", p.stderr.read())), uri))
@@ -391,6 +411,8 @@ class CopyOutJob(core.FileJob):
             for d in dirs:
                 if not self._inside_dest(dest_real, d):
                     raise DeviceError("Destination escapes target folder: %r" % (d,))
+                if os.path.islink(d):
+                    raise DeviceError(f"A link named '{os.path.basename(d)}' is in the way")
                 if not os.path.isdir(d):
                     os.makedirs(d, exist_ok=True)
                     self.created.append(d)
@@ -398,15 +420,20 @@ class CopyOutJob(core.FileJob):
                 self._check()
                 if not self._inside_dest(dest_real, path):
                     raise DeviceError("Destination escapes target folder: %r" % (path,))
-                if os.path.lexists(path):
+                existed = os.path.lexists(path)
+                if existed:
+                    if os.path.islink(path) or os.path.isdir(path):
+                        raise DeviceError(f"A folder or link named '{os.path.basename(path)}' is in the way")
                     choice = self._ask(uri, path)
                     if choice == "skip":
                         continue
                     if choice == "keep":
                         path = core.unique_path(os.path.dirname(path), os.path.basename(path))
+                        existed = False
                 try:
                     read_to(uri, path, self, mtime)
-                    self.created.append(path)
+                    if not existed:
+                        self.created.append(path)
                 except DeviceError as ex:
                     self.errors.append(f"{os.path.basename(path)}: {ex}")
                 except OSError as ex:

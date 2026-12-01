@@ -254,6 +254,20 @@ try:
     r2 = subprocess.run([sys.executable, os.path.join(REPO, "run.py"), "--ge-proton", "--check"],
                         capture_output=True, text=True, env=fx.env(CLAUDECODE="1"), timeout=60)
     t.eq(r2.returncode, 4, "--ge-proton --check refused from Claude session with exit 4", r2.stderr)
+
+    # 10. Fable X-4: packaged /usr refuses test env overrides and localhost API host
+    old_argv0 = sys.argv[0]
+    try:
+        sys.argv[0] = "/usr/lib/nfua/nfua-install/run.py"
+        t.ok("localhost" not in geproton._effective_hosts("https://localhost:%d/releases/latest" % PORT, None),
+             "X-4: packaged /usr entry never allows localhost in _effective_hosts")
+        t.eq(geproton.compat_dirs(home=W, env={"NFUA_INSTALL_COMPAT_DIR": compat}), [],
+             "X-4: packaged /usr entry ignores NFUA_INSTALL_COMPAT_DIR")
+        t.eq(geproton.target_compat_dir(home=W, env={"NFUA_INSTALL_COMPAT_DIR": compat}),
+             os.path.join(W, ".steam", "root", "compatibilitytools.d"),
+             "X-4: packaged /usr target_compat_dir ignores NFUA_INSTALL_COMPAT_DIR")
+    finally:
+        sys.argv[0] = old_argv0
 finally:
     srv.shutdown()
     fixture.remove(W)

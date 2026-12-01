@@ -21,6 +21,52 @@ AUTOMATION_GATE = ("Started from an automation session (agent-session variables)
                    "here. To end, suspend or resume a process, open Resource Monitor yourself.")
 STANDIN_MARK = b"NFUA_RESMON_STANDIN="
 PF_KTHREAD = 0x00200000
+COMM_LEN = 15
+
+# Desktop shell, window manager, polkit, portal, and audio daemons whose suspension with SIGSTOP
+# would deadlock the desktop session or freeze every audio/video client.
+SUSPEND_BLOCKED_NAMES = frozenset({
+    "pipewire",
+    "pipewire-pulse",
+    "wireplumber",
+    "pulseaudio",
+    "nfua-taskbar",
+    "nfua-desktop",
+    "nfua-lockscreen",
+    "nfua-polkit-agent",
+    "nfua-actioncenter",
+    "nfua-alttab",
+    "nfua-cad",
+    "nfua-clipboard",
+    "nfua-edge-grab",
+    "nfua-filedialog",
+    "nfua-greeter",
+    "nfua-keys",
+    "nfua-keys-watch",
+    "nfua-osd",
+    "nfua-power",
+    "nfua-scroll",
+    "nfua-scroll-watch",
+    "nfua-search",
+    "nfua-startmenu",
+    "nfua-tray",
+    "nfua-window-memory",
+    "nfua-overlay",
+    "nfua-dictate",
+    "nfua-voice",
+    "nfua-session",
+    "nfua-shell",
+    "xfwm4",
+    "xfce4-session",
+    "xfsettingsd",
+    "xfdesktop",
+    "xfce4-panel",
+    "mate-polkit",
+    "polkitd",
+    "gnome-keyring-daemon",
+    "xdg-desktop-portal",
+    "at-spi-bus-launcher",
+})
 
 
 def in_harness(env=None):
@@ -72,15 +118,54 @@ def protected_reason(pid, comm, argv):
     return None
 
 
-def hard_block(pid, flags):
+def _matches_name_set(comm, argv, names):
+    """True when `comm` (including 15-byte kernel truncation) or `argv` targets a name in `names`."""
+    if comm in names or any(len(n) > COMM_LEN and n[:COMM_LEN] == comm for n in names):
+        return True
+    if argv and argv[0]:
+        base0 = os.path.basename(argv[0])
+        if base0 in names:
+            return True
+        if base0.startswith("python") and len(argv) > 1:
+            if argv[1] == "-m" and len(argv) > 2:
+                mod = argv[2].split(".")[0].replace("_", "-")
+                if mod in names:
+                    return True
+            elif not argv[1].startswith("-"):
+                script = argv[1]
+                folder = os.path.basename(os.path.dirname(os.path.abspath(script)))
+                stem = os.path.splitext(os.path.basename(script))[0]
+                if folder in names or stem in names:
+                    return True
+    return False
+
+
+def suspend_block_reason(pid, comm, argv):
+    """Why suspending this process with SIGSTOP is hard-blocked, or None."""
+    if pid == os.getpid():
+        return "Resource Monitor cannot suspend itself (it would freeze and could not be resumed)."
+    try:
+        from nfua_common import protected
+        if protected.matches(comm, argv):
+            return "%s is a session-critical process and cannot be suspended." % (comm or "Process")
+    except ImportError:
+        pass
+    if _matches_name_set(comm, argv, SUSPEND_BLOCKED_NAMES):
+        return "%s is a desktop shell or audio daemon and cannot be suspended." % (comm or "Process")
+    return None
+
+
+def hard_block(pid, flags, action=None, comm=None, argv=None):
     if pid == 1:
         return "Process 1 starts and keeps the whole system: it cannot be ended."
     if flags & PF_KTHREAD:
         return "Kernel threads are part of the kernel: they cannot be ended."
+    if action == "suspend":
+        return suspend_block_reason(pid, comm or "", argv)
     return None
 
 
-def check(pid, start=None, root=None):
+def check(pid, start=None, root=None, action=None):
     """The checks before a signal. Returns (comm, argv, warning or None); raises Refused."""
     why = gate()
     if why:
@@ -91,7 +176,7 @@ def check(pid, start=None, root=None):
     st, comm, argv, flags = ident
     if start is not None and st != start:
         raise Refused("Process %d has ended; its number now belongs to another program (%s)." % (pid, comm))
-    hb = hard_block(pid, flags)
+    hb = hard_block(pid, flags, action=action, comm=comm, argv=argv)
     if hb:
         raise Refused(hb)
     if in_harness() and not is_standin(pid, root):
@@ -110,11 +195,12 @@ def plan(action, pid, start=None, procs_by_pid=None):
     if action == "end-tree" and procs_by_pid is not None:
         from . import details
         targets = details.children(procs_by_pid, pid) + [pid]
+    hb = hard_block(pid, flags, action=action, comm=comm, argv=argv)
     out = {"action": action, "pid": pid, "image": comm, "targets": targets,
            "signal": {"end": "SIGTERM, then SIGKILL after 2 s", "end-tree": "SIGTERM, then SIGKILL after 2 s",
                       "suspend": "SIGSTOP", "resume": "SIGCONT"}.get(action),
-           "hard_block": hard_block(pid, flags), "warning": protected_reason(pid, comm, argv),
-           "gate": gate(), "ok": True}
+           "hard_block": hb, "warning": protected_reason(pid, comm, argv),
+           "gate": gate(), "ok": hb is None}
     if start is not None and st != start:
         out.update(ok=False, why="the pid belongs to another program now")
     return out
@@ -122,7 +208,8 @@ def plan(action, pid, start=None, procs_by_pid=None):
 
 def send(pid, sig, start=None, root=None):
     """Checks, then the signal. Returns '' or an error text (permission, gone)."""
-    check(pid, start, root)
+    action = "suspend" if sig == signal.SIGSTOP else None
+    check(pid, start, root, action=action)
     try:
         os.kill(pid, sig)
     except ProcessLookupError:

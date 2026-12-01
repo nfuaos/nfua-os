@@ -303,6 +303,133 @@ try:
     rewrap_pos = grid_pos(tr.grid, [items_map[ch].icon for ch in "efgh"])
     check("tray overflow re-wraps existing hidden icons when flyout_columns changes",
           rewrap_pos == [(0, 0), (1, 0), (0, 1), (1, 1)], rewrap_pos)
+
+    # ---- Perf P1-4: exact pactl subscribe matching + 150 ms debounce
+    import items as items_mod
+    import logostate as logostate_mod
+    import pasub as pasub_mod
+    vol_src = items_mod.Volume.__new__(items_mod.Volume)
+    vol_src._alive = True
+    vol_src._query_timer = 0
+    vol_src._sub = None
+    orig_listen = pasub_mod.listen
+    orig_ta = items_mod.GLib.timeout_add
+    cb_holder = {}
+    timers = []
+    pasub_mod.listen = lambda cb: cb_holder.setdefault("vol", cb) or 1
+    items_mod.GLib.timeout_add = lambda ms, fn: (timers.append(ms) or len(timers))
+    try:
+        vol_src._subscribe()
+        cb_holder["vol"]("Event 'new' on sink-input #12")
+        cb_holder["vol"]("Event 'change' on sink-input #12")
+        check("P1-4: Volume ignores sink-input stream events", timers == [], timers)
+        cb_holder["vol"]("Event 'change' on sink #0")
+        check("P1-4: Volume debounces 'on sink #' at 150 ms", timers == [150], timers)
+    finally:
+        pasub_mod.listen = orig_listen
+        items_mod.GLib.timeout_add = orig_ta
+
+    mw = logostate_mod.MicWatch.__new__(logostate_mod.MicWatch)
+    mw.alive = True
+    mw.timer = 0
+    mw.sub = None
+    timers.clear()
+    pasub_mod.listen = lambda cb: cb_holder.setdefault("mic", cb) or 2
+    logostate_mod.GLib.timeout_add = lambda ms, fn: (timers.append(ms) or len(timers))
+    try:
+        mw._subscribe()
+        cb_holder["mic"]("Event 'change' on module #9 (source=foo)")
+        check("P1-4: MicWatch ignores non-source/source-output lines", timers == [], timers)
+        cb_holder["mic"]("Event 'new' on source-output #7")
+        check("P1-4: MicWatch matches 'on source-output #' with 150 ms debounce", timers == [150], timers)
+    finally:
+        pasub_mod.listen = orig_listen
+        logostate_mod.GLib.timeout_add = orig_ta
+
+    # ---- Perf P1-5: no 700ms capture on focus switch + skip when gameactive.is_game_in_front()
+    import tasks as tasks_mod, types
+    ts = tasks_mod.TaskStrip.__new__(tasks_mod.TaskStrip)
+    ts.cfg = {"previews": True, "preview_width": 200, "preview_height": 120}
+    ts._snap_timer = 0
+    ts.by_xid = {101: types.SimpleNamespace(last_active=None)}
+    ts.order = []
+    ts.seen_alerts = set()
+    ts.list = type("L", (), {"get_visible": lambda self: False, "mark_active": lambda self: None})()
+    captured = []
+    ts.thumbs = type("T", (), {"capture": lambda self, xid, w, h: captured.append(xid)})()
+    ts.get_scale_factor = lambda: 2
+    fake_win = type("W", (), {"get_xid": lambda self: 101, "is_fullscreen": lambda self: False,
+                              "needs_attention": lambda self: False, "is_active": lambda self: True,
+                              "is_minimized": lambda self: False, "minimize": lambda self: None})()
+    ts.active_window = fake_win
+    ts.screen = type("S", (), {"get_active_workspace": lambda self: None,
+                               "get_active_window": lambda self: fake_win})()
+    ts._active_changed()
+    check("P1-5: _active_changed does not arm 700 ms focus-switch snapshot timer", ts._snap_timer == 0, ts._snap_timer)
+    orig_gif = tasks_mod.gameactive.is_game_in_front
+    tasks_mod.gameactive.is_game_in_front = lambda *a, **kw: True
+    try:
+        ts._snapshot_active()
+        ts.activate_window(fake_win, 0, toggle=True)
+        check("P1-5: skips capture when gameactive.is_game_in_front() is True", captured == [], captured)
+        tasks_mod.gameactive.is_game_in_front = lambda *a, **kw: False
+        ts.activate_window(fake_win, 0, toggle=True)
+        check("P1-5: captures before minimize when no game is in front", captured == [101], captured)
+    finally:
+        tasks_mod.gameactive.is_game_in_front = orig_gif
+
+    # ---- Perf P1-6: tray fetches only changed property and skips hidden items
+    it_sni = tray.Item.__new__(tray.Item)
+    it_sni.tray = tr
+    it_sni.service = "svc-sni"
+    it_sni.bus = ":1.99"
+    it_sni.path = "/StatusNotifierItem"
+    it_sni.props = {}
+    it_sni.ready = True
+    it_sni.dead = False
+    it_sni._fetch_timer = 0
+    it_sni._dirty_props = set()
+    it_sni._dirty_all = False
+    it_sni._deferred_props = set()
+    it_sni._deferred_all = False
+    it_sni.icon = Gtk.EventBox()
+    tr.icons.pack_start(it_sni.icon, False, False, 0)
+    orig_tray_ta = tray.GLib.timeout_add
+    tray_timers = []
+    tray.GLib.timeout_add = lambda ms, fn: (tray_timers.append(ms) or len(tray_timers))
+    fetched_calls = []
+    it_sni.fetch = lambda: fetched_calls.append("GetAll")
+    it_sni._fetch_props = lambda names: fetched_calls.append(("Get", sorted(names)))
+    try:
+        it_sni._signal(None, None, None, None, "NewToolTip", None)
+        it_sni._fetch_now()
+        check("P1-6: NewToolTip fetches ONLY ToolTip (no GetAll/pixmap)",
+              fetched_calls == [("Get", ["ToolTip"])], fetched_calls)
+        fetched_calls.clear()
+        tr.icons.remove(it_sni.icon)
+        tr.grid.attach(it_sni.icon, 0, 2, 1, 1)
+        tray_timers.clear()
+        it_sni._signal(None, None, None, None, "NewIcon", None)
+        check("P1-6: hidden item NewIcon skips D-Bus fetch while overflow closed",
+              tray_timers == [] and it_sni._deferred_props == {"IconName", "IconPixmap", "IconThemePath"},
+              (tray_timers, it_sni._deferred_props))
+        it_sni._signal(None, None, None, None, "NewStatus", None)
+        check("P1-6: hidden item NewStatus still fetches Status for chevron",
+              len(tray_timers) == 1 and it_sni._dirty_props == {"Status"},
+              (tray_timers, it_sni._dirty_props))
+    finally:
+        tray.GLib.timeout_add = orig_tray_ta
+
+    # ---- Hardware P1-6: multi-monitor strut omits legacy _NET_WM_STRUT
+    import xutil as xutil_mod
+    xu = xutil_mod.X.__new__(xutil_mod.X)
+    strut_calls = []
+    xu.set_cardinals = lambda xid, prop, vals: strut_calls.append((prop, list(vals)))
+    xu.delete_property = lambda xid, prop: strut_calls.append(("DEL", prop))
+    xu.set_strut(99, "bottom", 960, 0, 3839, legacy_size=False)
+    check("Hardware P1-6: multi-monitor strut sets _NET_WM_STRUT_PARTIAL and deletes _NET_WM_STRUT",
+          ("_NET_WM_STRUT_PARTIAL", [0, 0, 0, 960, 0, 0, 0, 0, 0, 0, 0, 3839]) in strut_calls
+          and ("DEL", "_NET_WM_STRUT") in strut_calls, strut_calls)
 finally:
     for p in list(procs):
         p.terminate()

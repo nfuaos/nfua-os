@@ -12,6 +12,7 @@ import sys
 import stat as statmod
 import threading
 import time
+import weakref
 
 from PyQt6.QtCore import (QBuffer, QByteArray, QElapsedTimer, QObject, QAbstractTableModel, QEvent, QIODevice,
                           QItemSelection, QItemSelectionModel, QMimeData, QModelIndex, QPoint, QPointF, QRect, QSizeF,
@@ -1591,6 +1592,10 @@ class PCView(QScrollArea):
 
 import exwire as _EW                                   # noqa: E402
 THUMB_DIR = _EW.cache_path("thumbs")
+THUMB_DISK_MAX_BYTES = 256 * 1024 * 1024
+_DISK_PRUNE_EVERY = 64
+_DISK_WRITES = 0
+_DISK_PRUNE_LOCK = threading.Lock()
 THUMB_MAX_BYTES = 128 * 1024 * 1024
 THUMB_MAX_SVG_BYTES = 16 * 1024 * 1024
 THUMB_MAX_PDF_BYTES = 128 * 1024 * 1024
@@ -1638,6 +1643,84 @@ def _ensure_thumb_dir():
     os.chmod(THUMB_DIR, 0o700)
 
 
+def _touch_thumb_cache(path):
+    """Refresh mtime on cache hits (at most once a minute) so LRU eviction drops cold entries."""
+    try:
+        st = os.stat(path)
+        if time.time() - st.st_mtime > 60.0:
+            os.utime(path, None)
+    except OSError:
+        pass
+
+
+def prune_disk_thumb_cache(thumb_dir=None, max_bytes=None, blocking=True):
+    """Enforce a size cap on the disk thumbnail cache via mtime LRU eviction.
+    Returns (removed_count, freed_bytes)."""
+    d = thumb_dir or THUMB_DIR
+    cap = THUMB_DISK_MAX_BYTES if max_bytes is None else int(max_bytes)
+    if cap <= 0 or not os.path.isdir(d):
+        return 0, 0
+    if not _DISK_PRUNE_LOCK.acquire(blocking=blocking):
+        return 0, 0
+    removed = freed = 0
+    try:
+        core.set_idle_io_priority(19)
+        entries = []
+        total = 0
+        now = time.time()
+        try:
+            with os.scandir(d) as it:
+                for de in it:
+                    name = de.name
+                    try:
+                        st = de.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not statmod.S_ISREG(st.st_mode):
+                        continue
+                    if name.endswith(".tmp"):
+                        if now - st.st_mtime > 3600:
+                            try:
+                                os.unlink(de.path)
+                            except OSError:
+                                pass
+                        continue
+                    if not (name.endswith(".png") or name.endswith(".none")):
+                        continue
+                    total += st.st_size
+                    entries.append((st.st_mtime_ns, st.st_size, de.path))
+        except OSError:
+            return 0, 0
+        if total <= cap:
+            return 0, 0
+        target = int(cap * 0.85)
+        entries.sort(key=lambda item: item[0])
+        for _mt, sz, path in entries:
+            if total <= target:
+                break
+            try:
+                os.unlink(path)
+                total -= sz
+                removed += 1
+                freed += sz
+            except OSError:
+                pass
+    finally:
+        _DISK_PRUNE_LOCK.release()
+    return removed, freed
+
+
+def _note_disk_cache_write():
+    global _DISK_WRITES
+    _DISK_WRITES += 1
+    if _DISK_WRITES >= _DISK_PRUNE_EVERY:
+        _DISK_WRITES = 0
+        threading.Thread(
+            target=prune_disk_thumb_cache, args=(THUMB_DIR, THUMB_DISK_MAX_BYTES, False),
+            daemon=True, name="nfx-thumb-prune",
+        ).start()
+
+
 def _save_thumb_png(img, cache):
     _ensure_thumb_dir()
     ba = QByteArray()
@@ -1656,6 +1739,7 @@ def _save_thumb_png(img, cache):
             f.write(bytes(ba))
         os.chmod(part, 0o600)
         os.replace(part, cache)
+        _note_disk_cache_write()
     except BaseException:
         try:
             os.unlink(part)
@@ -1790,9 +1874,12 @@ def _pdf_page1(path, side, timeout=THUMB_PDF_TIMEOUT):
     return img
 
 
-def _load_thumb(path, plain=False):
+def _load_thumb(path, plain=False, cancel_check=None):
     """Preview image for a picture, video (a frame), audio file (cover art), or PDF page 1.
     plain: a video frame as it is, uncropped and without the film strip."""
+    core.set_idle_io_priority(19)
+    if core._wait_if_fullscreen(cancel_check):
+        return None
     ext = core.ext_of(os.path.basename(path))
     if ext == "pdf" and not PDFTOPPM:
         return None
@@ -1807,7 +1894,10 @@ def _load_thumb(path, plain=False):
     if os.path.exists(cache):
         img = QImage(cache)
         if not img.isNull():
+            _touch_thumb_cache(cache)
             return img
+    if core._wait_if_fullscreen(cancel_check):
+        return None
     img = None
     if ext == "pdf":
         img = _pdf_page1(path, side)
@@ -1835,8 +1925,10 @@ def _load_thumb(path, plain=False):
                     proc.kill()
                     proc.wait(timeout=1)
                 seek = 0.0
+        if cancel_check and cancel_check():
+            return None
         img = _ffmpeg_frame(path, seek, video and not plain, side)
-        if img is None and seek:
+        if img is None and seek and not (cancel_check and cancel_check()):
             img = _ffmpeg_frame(path, 0.0, video and not plain, side)
         if img is None:
             return None
@@ -1864,6 +1956,8 @@ def _load_thumb(path, plain=False):
                 or img.width() * img.height() > THUMB_MAX_PIXELS):
             return None
         save = st.st_size > 512 * 1024      # small pictures are quick to read again
+    if cancel_check and cancel_check():
+        return None
     if save:
         try:
             _save_thumb_png(img, cache)
@@ -2037,8 +2131,11 @@ def _folder_media_list(path, n=3):
     return out[:n]
 
 
-def _load_folder_thumb(path):
+def _load_folder_thumb(path, cancel_check=None):
     """Folder icon with a preview of its contents; None when it holds no media."""
+    core.set_idle_io_priority(19)
+    if core._wait_if_fullscreen(cancel_check):
+        return None
     try:
         st = os.stat(path)
     except OSError:
@@ -2049,10 +2146,17 @@ def _load_folder_thumb(path):
     if os.path.exists(cache):
         img = QImage(cache)
         if not img.isNull():
+            _touch_thumb_cache(cache)
             return img
     if os.path.exists(none_mark):
+        _touch_thumb_cache(none_mark)
         return None
-    pics = [x for x in (_load_thumb(m, plain=True) for m in _folder_media_list(path)) if x is not None]
+    if core._wait_if_fullscreen(cancel_check):
+        return None
+    pics = [x for x in (_load_thumb(m, plain=True, cancel_check=cancel_check) for m in _folder_media_list(path))
+            if x is not None]
+    if cancel_check and cancel_check():
+        return None
     try:
         _ensure_thumb_dir()
     except OSError:
@@ -2062,6 +2166,7 @@ def _load_folder_thumb(path):
             fd = os.open(none_mark, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
             os.close(fd)
             os.chmod(none_mark, 0o600)
+            _note_disk_cache_write()
         except OSError:
             pass
         return None
@@ -2101,8 +2206,18 @@ def renamable_entry(e):
 # Before 2026-11-26 a view kept up to 3000 of them across every folder it had shown (1.2 to 3 GB
 # per view; the resident Explorer peaked at 15.8 GB in a long session).  An evicted picture comes
 # back from the disk cache (THUMB_DIR) when it is shown again.
-THUMB_BUDGET = 160 * 1024 * 1024
+def _default_thumb_budget():
+    total = core.mem_total_bytes()
+    if total > 0:
+        return min(160 * 1024 * 1024, max(32 * 1024 * 1024, total // 64))
+    return 160 * 1024 * 1024
+
+
+THUMB_BUDGET = _default_thumb_budget()
 THUMB_MAX_ENTRIES = 20000     # "no preview" marks too (they hold no pixels)
+
+_PROC_THUMBS = OrderedDict()   # (id(model), key) -> (weakref.ref(model), key, nbytes)
+_PROC_THUMB_BYTES = 0
 
 
 class FileModel(QAbstractTableModel):
@@ -2114,6 +2229,7 @@ class FileModel(QAbstractTableModel):
         super().__init__(parent)
         self.cfg = cfg
         self.raw, self.rows = [], []
+        self._row_map = {}
         self.filter = ""
         self.cut = set()
         self.readonly = False
@@ -2124,29 +2240,52 @@ class FileModel(QAbstractTableModel):
         self.sort_col, self.sort_desc = cfg["sort"][0], bool(cfg["sort"][1])
         self._thumbs, self._pending = OrderedDict(), set()   # (path, mtime) -> QIcon | False, oldest first
         self._thumb_px, self._thumb_bytes = {}, 0                # key -> bytes of its picture; their sum
+        self._thumb_gen = 0
         # optional features (set by the window)
         self.result_filter = None             # search filters: entry -> bool
         self.expand_enabled = False           # expandable folders (Details only)
         self.expanded, self.children, self.depth = set(), {}, {}
         self.dir_sizes = False                # folder sizes in the Size column
         self._dir_size, self._dir_pending = {}, set()
+        self._dir_stop, self._dir_gen = core.StopEvent(), 0
         self.tags_enabled = False
         self._tag_cache = {}
         self.date_label = "Date modified"
 
-    # ---- content
-    def icons_changed(self):
-        """The folder icon set changed: folder pictures are made again, every row redrawn."""
+    def cancel_pending(self):
+        """Cancel any queued/running folder-size walks and pending thumbnail jobs for this view."""
+        self._dir_stop.set()
+        self._dir_stop = core.StopEvent()
+        self._dir_pending.clear()
+        self._dir_gen += 1
+        self._pending.clear()
+        self._thumb_gen += 1
+
+    def clear_thumbs(self):
+        """Drop all cached thumbnails owned by this view and release their process budget."""
+        global _PROC_THUMB_BYTES
+        mid = id(self)
+        for pk in [pk for pk in _PROC_THUMBS if pk[0] == mid]:
+            entry = _PROC_THUMBS.pop(pk, None)
+            if entry is not None:
+                _PROC_THUMB_BYTES = max(0, _PROC_THUMB_BYTES - entry[2])
         self._thumbs.clear()
         self._thumb_px.clear()
         self._thumb_bytes = 0
+
+    # ---- content
+    def icons_changed(self):
+        """The folder icon set changed: folder pictures are made again, every row redrawn."""
+        self.clear_thumbs()
         self._pending.clear()
+        self._thumb_gen += 1
         self._icon_gen = getattr(self, "_icon_gen", 0) + 1   # pictures still being made: dropped
         if self.rows:
             self.dataChanged.emit(self.index(0, 0), self.index(len(self.rows) - 1, 0),
                                   [Qt.ItemDataRole.DecorationRole])
 
     def set_entries(self, entries):
+        self.cancel_pending()
         self.beginResetModel()
         self.raw = list(entries)
         self._apply()
@@ -2193,6 +2332,7 @@ class FileModel(QAbstractTableModel):
                         add(self._sorted([c for c in self.children[e.path] if self._visible(c, False)]), d + 1)
             add(self.rows, 0)
             self.rows = out
+        self._row_map = {e.path: r for r, e in enumerate(self.rows)}
 
     def _sort_rows(self):
         self._apply()
@@ -2202,18 +2342,18 @@ class FileModel(QAbstractTableModel):
         if col == 1:
             key = lambda e: e.mtime
         elif col == 2:
-            key = lambda e: (e.type.lower(), core.natural_key(e.name))
+            key = lambda e: (e.type.lower(), core.natural_key_of(e))
         elif col == 3:
             key = lambda e: (self._dir_size.get(e.path, (0, 0))[1] if e.is_dir else e.size,
-                             core.natural_key(e.name))
+                             core.natural_key_of(e))
         elif col == 4:
-            key = lambda e: (os.path.dirname(getattr(e, "orig", "") or e.path).lower(), core.natural_key(e.name))
+            key = lambda e: (os.path.dirname(getattr(e, "orig", "") or e.path).lower(), core.natural_key_of(e))
         elif col == 5:
-            key = lambda e: (", ".join(self.tags_of(e)).lower(), core.natural_key(e.name))
+            key = lambda e: (", ".join(self.tags_of(e)).lower(), core.natural_key_of(e))
         elif col == 6:
-            key = lambda e: (self.rating_of(e), core.natural_key(e.name))
+            key = lambda e: (self.rating_of(e), core.natural_key_of(e))
         else:
-            key = lambda e: core.natural_key(e.name)
+            key = core.natural_key_of
         dirs = sorted((e for e in rows if e.is_dir), key=key, reverse=self.sort_desc)
         files = sorted((e for e in rows if not e.is_dir), key=key, reverse=self.sort_desc)
         # "Folders first" (Sort by menu, on by default): folders stay on top in both
@@ -2282,20 +2422,25 @@ class FileModel(QAbstractTableModel):
         if e.path not in self._dir_pending and len(self._dir_pending) < 64:
             self._dir_pending.add(e.path)
             path, mtime = e.path, e.mtime
+            stop, gen = self._dir_stop, self._dir_gen
 
             def work():
+                if stop.is_set() or gen != self._dir_gen:
+                    return None
                 if _is_network_path(path):
                     return None
-                return core.folder_stats([path], [])[0]
+                return core.folder_stats([path], stop)[0]
 
             def got(size):
                 self._dir_pending.discard(path)
+                if gen != self._dir_gen or stop.is_set():
+                    return
                 if isinstance(size, int):
                     self._dir_size[path] = (mtime, size)
                     r = self.row_of(path)
                     if r >= 0:
                         self.dataChanged.emit(self.index(r, 3), self.index(r, 3))
-            core.run_async(work, got, thumbs=True)
+            core.run_async(work, got, size=True)
         return ""
 
     # ---- tags and ratings
@@ -2340,8 +2485,12 @@ class FileModel(QAbstractTableModel):
         return self.rows[index.row()] if index.isValid() and index.row() < len(self.rows) else None
 
     def row_of(self, path):
+        r = self._row_map.get(path)
+        if r is not None and r < len(self.rows) and self.rows[r].path == path:
+            return r
         for r, e in enumerate(self.rows):
             if e.path == path:
+                self._row_map[path] = r
                 return r
         return -1
 
@@ -2409,14 +2558,26 @@ class FileModel(QAbstractTableModel):
                 th = self._thumbs.get(key)
                 if th is not None:
                     self._thumbs.move_to_end(key)     # shown now: the last to be dropped
+                    pk = (id(self), key)
+                    if pk in _PROC_THUMBS:
+                        _PROC_THUMBS.move_to_end(pk)
                 if th:
                     return th
                 if th is None and key not in self._pending and len(self._pending) < 400:
                     self._pending.add(key)
+                    tg = self._thumb_gen
+                    ig = getattr(self, "_icon_gen", 0)
                     load = _load_folder_thumb if folder else _load_thumb
-                    core.run_async(lambda p=e.path: load(p),
-                                   lambda img, key=key, g=getattr(self, "_icon_gen", 0):
-                                   self._thumb_ready(key, img) if g == getattr(self, "_icon_gen", 0) else None,
+
+                    def _work(p=e.path, tg=tg, ig=ig, load=load):
+                        if tg != self._thumb_gen or ig != getattr(self, "_icon_gen", 0):
+                            return None
+                        return load(p, cancel_check=lambda: tg != self._thumb_gen or ig != getattr(self, "_icon_gen", 0))
+
+                    core.run_async(_work,
+                                   lambda img, key=key, tg=tg, ig=ig:
+                                   self._thumb_ready(key, img, tg)
+                                   if tg == self._thumb_gen and ig == getattr(self, "_icon_gen", 0) else None,
                                    thumbs=True)
             return icon(e.icon)          # meanwhile (and without a picture): the set's own folder
         if role == Qt.ItemDataRole.TextAlignmentRole and col == 3:
@@ -2430,7 +2591,9 @@ class FileModel(QAbstractTableModel):
             return e
         return None
 
-    def _thumb_ready(self, key, img):
+    def _thumb_ready(self, key, img, thumb_gen=None):
+        if thumb_gen is not None and thumb_gen != self._thumb_gen:
+            return
         self._pending.discard(key)
         if img is None or isinstance(img, Exception):
             self._keep_thumb(key, False, 0)     # no preview: keep the type icon, do not retry
@@ -2449,16 +2612,47 @@ class FileModel(QAbstractTableModel):
 
     def _keep_thumb(self, key, value, nbytes):
         """Keep one preview (or a "none" mark), then drop the least recently shown ones while the
-        pictures pass THUMB_BUDGET bytes or the marks THUMB_MAX_ENTRIES (never the new one)."""
-        self._thumb_bytes -= self._thumb_px.pop(key, 0)
+        process-wide memory budget passes THUMB_BUDGET bytes or per-view marks pass THUMB_MAX_ENTRIES."""
+        global _PROC_THUMB_BYTES
+        old_b = self._thumb_px.pop(key, 0)
+        self._thumb_bytes -= old_b
+        pk = (id(self), key)
+        prev = _PROC_THUMBS.pop(pk, None)
+        if prev is not None:
+            _PROC_THUMB_BYTES = max(0, _PROC_THUMB_BYTES - prev[2])
         self._thumbs[key] = value
         self._thumbs.move_to_end(key)
         if nbytes:
             self._thumb_px[key] = nbytes
             self._thumb_bytes += nbytes
-        while len(self._thumbs) > 1 and (self._thumb_bytes > THUMB_BUDGET or len(self._thumbs) > THUMB_MAX_ENTRIES):
-            old, _v = self._thumbs.popitem(last=False)
-            self._thumb_bytes -= self._thumb_px.pop(old, 0)
+        _PROC_THUMBS[pk] = (weakref.ref(self), key, nbytes)
+        _PROC_THUMBS.move_to_end(pk)
+        _PROC_THUMB_BYTES += nbytes
+        # Prune any dead FileModel instances first
+        for dead_pk in [k for k, (ref, _ok, _ob) in _PROC_THUMBS.items() if ref() is None]:
+            dead = _PROC_THUMBS.pop(dead_pk, None)
+            if dead is not None:
+                _PROC_THUMB_BYTES = max(0, _PROC_THUMB_BYTES - dead[2])
+        while len(self._thumbs) > 1 and len(self._thumbs) > THUMB_MAX_ENTRIES:
+            old_k, _v = self._thumbs.popitem(last=False)
+            if old_k == key:
+                self._thumbs[old_k] = _v
+                break
+            self._thumb_bytes = max(0, self._thumb_bytes - self._thumb_px.pop(old_k, 0))
+            ent = _PROC_THUMBS.pop((id(self), old_k), None)
+            if ent is not None:
+                _PROC_THUMB_BYTES = max(0, _PROC_THUMB_BYTES - ent[2])
+        while len(_PROC_THUMBS) > 1 and _PROC_THUMB_BYTES > THUMB_BUDGET:
+            old_pk, (ref, ok, ob) = next(iter(_PROC_THUMBS.items()))
+            if old_pk == pk:
+                _PROC_THUMBS.move_to_end(old_pk)
+                old_pk, (ref, ok, ob) = next(iter(_PROC_THUMBS.items()))
+            _PROC_THUMBS.pop(old_pk)
+            _PROC_THUMB_BYTES = max(0, _PROC_THUMB_BYTES - ob)
+            owner = ref()
+            if owner is not None:
+                owner._thumbs.pop(ok, None)
+                owner._thumb_bytes = max(0, owner._thumb_bytes - owner._thumb_px.pop(ok, 0))
 
     def flags(self, index):
         e = self.entry(index)
@@ -3669,7 +3863,7 @@ class PropertiesDialog(QDialog):
 
     def __init__(self, paths, drive=None, parent=None, extra=None):
         super().__init__(parent)
-        self._stop = []
+        self._stop = core.StopEvent()
         self.on_accept = []
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
         lay = QVBoxLayout(self)
@@ -3727,7 +3921,10 @@ class PropertiesDialog(QDialog):
         self.setMinimumWidth(380)
 
     def done(self, r):
-        self._stop.append(1)
+        if isinstance(self._stop, core.threading.Event):
+            self._stop.set()
+        else:
+            self._stop.append(1)
         if r:
             for fn in self.on_accept:
                 fn()
@@ -3823,7 +4020,7 @@ class PropertiesDialog(QDialog):
                 if contains_label is not None:
                     contains_label.setText(f"{core.fmt_num(files)} Files, {core.fmt_num(folders)} Folders")
         stop = self._stop
-        core.run_async(lambda: core.folder_stats(paths, stop), got)
+        core.run_async(lambda: core.folder_stats(paths, stop), got, size=True)
 
     def _single(self, path):
         e = core.make_entry(path)

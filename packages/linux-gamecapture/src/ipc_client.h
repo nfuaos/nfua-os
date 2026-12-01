@@ -14,6 +14,8 @@ void gc_ipc_update_swapchain(uint32_t winid, uint32_t width, uint32_t height, bo
 
 bool gc_ipc_want_capture(void);
 
+uint64_t gc_ipc_frame_interval_ns(void);
+
 uint32_t gc_ipc_control_gen(void);
 
 void gc_ipc_get_alloc_flags(bool *no_modifiers, bool *linear, bool *map_host,

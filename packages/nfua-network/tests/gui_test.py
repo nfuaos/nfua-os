@@ -737,6 +737,7 @@ def gui_vpn():
 
 def gui_hotspot():
     import time as _t
+    from nfua_network import actions
     leases = os.path.join(S.sysfs, "leases")
     os.makedirs(leases, exist_ok=True)
     with open(os.path.join(leases, "dnsmasq-wlan0.leases"), "w") as f:
@@ -779,6 +780,32 @@ def gui_hotspot():
     pg.switch.click()
     spin(3.0, lambda: state()["devices"]["wlan0"]["state"] == 30)
     t.eq(state()["devices"]["wlan0"]["state"], 30, "switch off: hotspot off")
+    # Unreadable PSK when editing an existing hotspot must not overwrite with a random password
+    S.control({"op": "deny", "what": ["secrets"]})
+    try:
+        pg._pw, pg._pw_for = "", None
+        pg.refresh()
+        t.ok("(not readable here)" in pg.info.text(), "unreadable hotspot password is shown as unreadable")
+        pg.edit.click()
+        d2 = wait_top(HotspotDialog, 2)
+        t.ok(d2 is not None, "Edit opens when hotspot PSK is unreadable")
+        if d2 is not None:
+            t.eq(d2.pw.text(), "", "unreadable hotspot PSK leaves password empty (never generates random password)")
+            d2.name.setText("NFUA-kept-psk")
+            d2._ok()
+            spin(3.0, lambda: any(p.get("hotspot") and p.get("ssid") == "NFUA-kept-psk"
+                                  for p in ctl.snap["profiles"]))
+    finally:
+        S.control({"op": "deny", "what": []})
+    settle()
+    t.eq(actions.hotspot_password(ctl.client, ctl.snap), "phone-friendly-1",
+         "saving Edit with unreadable PSK keeps original hotspot password intact")
+    t.eq(state()["devices"]["wlan0"]["active_profile"] if state()["devices"]["wlan0"]["state"] == 100 else None, None,
+         "hotspot remains off after editing")
+    prof_hs = next(p for p in ctl.snap["profiles"] if p.get("hotspot"))
+    t.eq(prof_hs["ssid"], "NFUA-kept-psk", "SSID updated while preserving unreadable PSK")
+    ctl.client.delete_profile(prof_hs["path"])
+    settle()
     win.set_page("status")
 
 

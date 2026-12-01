@@ -510,7 +510,28 @@ def solid(w, h, col):
     return Image.new('RGB', (w, h), col)
 
 
-def button(kind, state):
+def _draw_pill(im, rect, radius, bg, fill):
+    """Paint an anti-aliased rounded pill inside `im` over `bg`."""
+    from PIL import Image, ImageDraw
+    x0, y0, x1, y1 = rect
+    w, h = x1 - x0, y1 - y0
+    if w <= 0 or h <= 0:
+        return
+    ss = 4
+    mask_hi = Image.new('L', (w * ss, h * ss), 0)
+    ImageDraw.Draw(mask_hi).rounded_rectangle(
+        (0, 0, w * ss - 1, h * ss - 1), radius=max(1, radius * ss), fill=255)
+    mask = mask_hi.resize((w, h), Image.Resampling.LANCZOS)
+    px_im = im.load()
+    px_m = mask.load()
+    for y in range(h):
+        for x in range(w):
+            a = px_m[x, y]
+            if a:
+                px_im[x0 + x, y0 + y] = mix(bg, fill, a)
+
+
+def button(kind, state, flush=False):
     line = LINES['active' if state != 'inactive' else 'inactive']
     hot = state in ('prelight', 'pressed')
     base_bg = BG['inactive' if state == 'inactive' else 'active']
@@ -526,6 +547,7 @@ def button(kind, state):
             frac = HOVER_A if state == 'prelight' else PRESSED_A
             bg = tuple(int(b + (t - b) * frac + 0.5) for b, t in zip(BG['active'], target))
     box = None
+    pill = RADIUS > 0 and not flush and STYLE == 'current'
     if STYLE == 'flat':                 # no fills: the glyph takes the colour
         fill = base_bg
         if hot:
@@ -542,17 +564,35 @@ def button(kind, state):
         im.paste(edge, (bx, by, bx + bw, by + bh))
         im.paste(bg if hot else base_bg, (bx + t, by + t, bx + bw - t, by + bh - t))
         box = (bx + t, by + t, bx + bw - t, by + bh - t)
+    elif pill:
+        # Stock xfwm4 insets buttons inside top-right/top-left corners; use a framed rounded pill
+        # so close hover/pressed never leaves an awkward detached dark gap against the curve.
+        im = solid(BTN_W, TOP, base_bg)
+        if hot:
+            pad_x = px(8)
+            pad_y = min(px(8), max(1, (TITLE - px(28)) // 2))
+            bx, by = pad_x, BORDER + pad_y
+            bw, bh = max(px(20), BTN_W - 2 * pad_x), max(px(20), TITLE - 2 * pad_y)
+            pr = min(px(8), RADIUS, bh // 3)
+            _draw_pill(im, (bx, by, bx + bw, by + bh), pr, base_bg, bg)
+            box = (bx + 2, by + 2, bx + bw - 2, by + bh - 2)
     else:
         im = solid(BTN_W, TOP, bg)
     im.paste(line, (0, 0, BTN_W, BORDER))             # the top border runs over the buttons
     amap, gx, gy = GLYPHS[kind]
     gy += BORDER
-    gbg = bg if (STYLE != 'outline' or hot) else base_bg
+    gbg = bg if (STYLE not in ('outline', 'current') or not pill and STYLE == 'current' or hot) else base_bg
     px_ = im.load()
     for y, row in enumerate(amap):
         for x, a in enumerate(row):
             if a:
-                px_[gx + x, gy + y] = mix(gbg, fg, a)
+                cx, cy = gx + x, gy + y
+                cbg = bg if (box is None or (box[0] <= cx < box[2] and box[1] <= cy < box[3])) else base_bg
+                if STYLE == 'outline' and not hot:
+                    cbg = base_bg
+                elif pill and not hot:
+                    cbg = base_bg
+                px_[cx, cy] = mix(cbg, fg, a)
     return im
 
 
@@ -666,7 +706,8 @@ def main(out, quiet=False):
             im = button(kind, st)
             save(im, f'{kind}-{st}')
             if kind in edges:    # read only by the patched xfwm4 (top_corner_radius in themerc)
-                save(round_button(im, edges[kind], LINES['active' if st != 'inactive' else 'inactive']),
+                im_flush = button(kind, st, flush=True)
+                save(round_button(im_flush, edges[kind], LINES['active' if st != 'inactive' else 'inactive']),
                      f'{kind}-round-{st}')
     for st in ('active', 'inactive', 'prelight', 'pressed'):
         save(solid(MENU_W, MENU_H, BG['inactive' if st == 'inactive' else 'active']), f'menu-{st}')

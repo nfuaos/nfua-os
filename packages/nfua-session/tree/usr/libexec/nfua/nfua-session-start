@@ -1,10 +1,17 @@
 #!/usr/bin/python3 -I
-"""nfua-session-start: the NFUA session's early start step (Low-RAM start set, decision Q3).
+"""nfua-session-start: the NFUA session's early start steps (autologin keyring + Low-RAM start set).
 
 Run once per sign-in by /etc/X11/Xsession.d/70nfua-session-start, before xfce4-session reads the
-autostart folders. On a computer with 4.5 GiB of memory or less (MemTotal <= 4718592 kB, the same
-limit as NFUA Startup's own recommendation) and an account that never chose a start profile, it
-applies NFUA Startup's Low-RAM start set:
+autostart folders or starts any client:
+
+1. Autologin keyring: when LightDM automatic sign-in is active for this user and no login.keyring
+   (or default keyring) exists yet under $XDG_DATA_HOME/keyrings, pre-initialize an unlocked
+   passwordless login.keyring and default="login" so browsers/apps never trigger the raw keyring
+   creation prompt on first launch. Existing keyrings are never modified, and automation / test
+   harnesses without an isolated NFUA_SYSROOT + non-real-home target are skipped.
+2. Low-RAM start set (decision Q3): on a computer with 4.5 GiB of memory or less
+   (MemTotal <= 4718592 kB, the same limit as NFUA Startup's own recommendation) and an account
+   that never chose a start profile, it applies NFUA Startup's Low-RAM start set:
 
     nfua-startup --profile apply low-ram --yes
 
@@ -20,23 +27,209 @@ yet, an error) writes nothing, so the next sign-in tries again.
     nfua-session-start            the sign-in step (quiet unless something happens)
     nfua-session-start --dry-run  print the decision, change nothing
 
-Tests: $NFUA_SYSROOT (a folder) is put in front of /proc/meminfo; NFUA Startup is found on PATH.
-Exit 0 always for the sign-in step (it must never stop a sign-in), 2 for a usage error.
+Tests: $NFUA_SYSROOT (a folder) is put in front of /proc/meminfo and /etc/lightdm; NFUA Startup is
+found on PATH. Exit 0 always for the sign-in step (it must never stop a sign-in), 2 for a usage error.
 """
+import configparser
+import glob
 import json
 import os
+import pwd
 import subprocess
 import sys
 import time
+
+try:
+    from nfua_common import automation as _automation
+except ImportError:
+    _automation = None
 
 LOW_RAM_KB = int(4.5 * 1024 * 1024)
 PROFILE = "low-ram"
 STARTUP = "nfua-startup"
 TIMEOUT = 20
+LIGHTDM_SEATS = ("Seat:*", "SeatDefaults")
+HARNESS_VARS = ("NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY", "NFUA_COMMON_RESTART_TEST", "NFUA_COMMON_HIDDEN")
 
 
 def say(msg):
     print("nfua-session-start: " + msg, file=sys.stderr, flush=True)
+
+
+def _sysroot():
+    return os.environ.get("NFUA_SYSROOT") or "/"
+
+
+def current_user():
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return os.environ.get("USER") or ""
+
+
+def _real_home():
+    try:
+        return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return None
+
+
+def keyrings_dir():
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "keyrings")
+
+
+def _in_automation():
+    if _automation is not None:
+        try:
+            if _automation.in_environ() or _automation.agent_in_tree() is not None:
+                return True
+        except RuntimeError:
+            return True
+    return False
+
+
+def _in_harness():
+    if any(os.environ.get(k) for k in HARNESS_VARS):
+        return True
+    return os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+
+
+def _keyring_gate(kr_dir):
+    """Return a skip reason if running in automation/test harness without isolated sysroot + non-real home."""
+    if not (_in_automation() or _in_harness()):
+        return None
+    sysroot = os.environ.get("NFUA_SYSROOT")
+    if not sysroot or os.path.realpath(sysroot) == os.sep:
+        return "keyring initialization skipped in test/automation session (no isolated NFUA_SYSROOT)"
+    real_home = _real_home()
+    kr_real = os.path.realpath(kr_dir)
+    if real_home and (kr_real == real_home or kr_real.startswith(real_home + os.sep)):
+        return "keyring initialization skipped in test/automation session (real home target)"
+    return None
+
+
+def _read_lightdm_seat_items(path):
+    cp = configparser.RawConfigParser(strict=False, interpolation=None, comment_prefixes=("#", ";"))
+    cp.optionxform = str
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            cp.read_file(f)
+    except (OSError, configparser.Error):
+        return []
+    out = []
+    for sec in LIGHTDM_SEATS:
+        if cp.has_section(sec):
+            out.extend((k, v.strip()) for k, v in cp.items(sec))
+    return out
+
+
+def lightdm_autologin_user(sysroot=None):
+    """Return (explicitly_configured, effective_autologin_user) from LightDM configs under sysroot."""
+    root = sysroot or _sysroot()
+    files = (
+        sorted(glob.glob(os.path.join(root, "usr/share/lightdm/lightdm.conf.d", "*.conf")))
+        + sorted(glob.glob(os.path.join(root, "etc/lightdm/lightdm.conf.d", "*.conf")))
+        + [os.path.join(root, "etc/lightdm/lightdm.conf")]
+    )
+    saw = False
+    user = ""
+    for path in files:
+        for k, v in _read_lightdm_seat_items(path):
+            if k == "autologin-user":
+                saw = True
+                user = v
+    return saw, user
+
+
+def accountsservice_autologin(sysroot, user):
+    """Fallback check of AccountsService user file when readable (e.g., isolated test sysroot)."""
+    path = os.path.join(sysroot, "var/lib/AccountsService/users", user)
+    cp = configparser.RawConfigParser(strict=False, interpolation=None, comment_prefixes=("#", ";"))
+    cp.optionxform = str
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            cp.read_file(f)
+    except (OSError, configparser.Error):
+        return False
+    if not cp.has_section("User"):
+        return False
+    for key in ("AutomaticLogin", "AutomaticLoginEnable"):
+        val = cp.get("User", key, fallback="").strip().lower()
+        if val in ("true", "yes", "1"):
+            return True
+    return False
+
+
+def autologin_active():
+    me = current_user()
+    if not me:
+        return False
+    root = _sysroot()
+    saw, user = lightdm_autologin_user(root)
+    if saw:
+        return user == me
+    return accountsservice_autologin(root, me)
+
+
+def _read_trimmed(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _write_private(path, text):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+
+
+def ensure_autologin_keyring(dry):
+    """Initialize a passwordless login.keyring + default='login' on autologin when none exists yet."""
+    kr_dir = keyrings_dir()
+    blocked = _keyring_gate(kr_dir)
+    if blocked:
+        return "skip", blocked
+    if not autologin_active():
+        return "skip", "autologin not active"
+    login_path = os.path.join(kr_dir, "login.keyring")
+    default_path = os.path.join(kr_dir, "default")
+    if os.path.lexists(login_path):
+        return "skip", "login.keyring already exists"
+    if os.path.isdir(kr_dir):
+        if os.path.isfile(default_path):
+            default_name = _read_trimmed(default_path)
+            if default_name and default_name != "login" and os.path.lexists(os.path.join(kr_dir, default_name + ".keyring")):
+                return "skip", "default keyring (%s) already exists" % default_name
+        try:
+            if any(name.endswith(".keyring") for name in os.listdir(kr_dir)):
+                return "skip", "existing keyring already present"
+        except OSError:
+            pass
+    if dry:
+        return "init", "autologin active and no login.keyring: would initialize unlocked default keyring"
+    os.makedirs(kr_dir, mode=0o700, exist_ok=True)
+    os.chmod(kr_dir, 0o700)
+    now = int(time.time())
+    _write_private(
+        login_path,
+        "[keyring]\ndisplay-name=login\nctime=%d\nmtime=%d\nlock-on-idle=false\nlock-after=false\n" % (now, now),
+    )
+    if not os.path.lexists(default_path) or (os.path.isfile(default_path) and not _read_trimmed(default_path)):
+        _write_private(default_path, "login")
+    return "init", "initialized unlocked login.keyring for autologin"
 
 
 def mem_total_kb():
@@ -148,12 +341,13 @@ def main(argv):
         print("usage: nfua-session-start [--dry-run]", file=sys.stderr)
         return 2
     dry = argv == ["--dry-run"]
-    try:
-        what, msg = decide(dry)
-    except Exception as e:        # noqa: BLE001  (a sign-in step never fails the sign-in)
-        what, msg = "error", "%s: %s" % (type(e).__name__, e)
-    if dry or what != "skip":
-        say(("dry run: " if dry else "") + msg)
+    for step in (ensure_autologin_keyring, decide):
+        try:
+            what, msg = step(dry)
+        except Exception as e:        # noqa: BLE001  (a sign-in step never fails the sign-in)
+            what, msg = "error", "%s: %s" % (type(e).__name__, e)
+        if dry or what != "skip":
+            say(("dry run: " if dry else "") + msg)
     return 0
 
 

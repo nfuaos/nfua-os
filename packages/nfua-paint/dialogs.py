@@ -286,6 +286,8 @@ class QualityDialog(QDialog):
             self.lossless = ui.CheckBox("Lossless (exact pixels, bigger file)")
             self.lossless.toggled.connect(lambda on: (self.slider.setEnabled(not on), self.spin.setEnabled(not on)))
             lay.addWidget(self.lossless)
+            if int(quality) >= 100:
+                self.lossless.setChecked(True)
         lay.addWidget(_buttons(self, "Save"))
         self.setMinimumWidth(380)
 

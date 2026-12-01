@@ -11,7 +11,7 @@ paragraphs separated by " .").
     description = \"\"\"Longer text (paragraphs).\"\"\"   # required
     section = "x11"                  # default "misc"
     architecture = "all"             # "all" (default) or "amd64"
-    depends = [] / recommends / suggests / enhances / conflicts / replaces / provides
+    depends = [] / recommends / suggests / enhances / conflicts / breaks / replaces / provides
     version = "auto"                 # "auto" = VERSION file, else __version__ in `main`, else "0"
     main = "run.py"                  # optional: the file whose module-level __version__ "auto" reads
     [[hotkey]]                       # optional, 0..n
@@ -21,6 +21,7 @@ paragraphs separated by " .").
 
 Maintainer script parts next to it (packaging/preinst, postinst, prerm, postrm) are POSIX sh fragments:
 fragments() reads and checks them; the package builder wraps them (Q10 byte-code steps added there).
+packaging/triggers holds Debian dpkg trigger directives (copied verbatim at mode 0644).
 """
 import os
 import re
@@ -38,11 +39,13 @@ SECTIONS = {"admin", "devel", "doc", "fonts", "games", "gnome", "graphics", "int
             "otherosfs", "science", "localization", "shells", "editors", "mail", "database", "httpd",
             "electronics", "embedded", "hamradio", "news", "perl", "tex", "vcs", "debug", "introspection"}
 ARCHES = ("all", "amd64")
-LISTS = ("depends", "recommends", "suggests", "enhances", "conflicts", "replaces", "provides")
+LISTS = ("depends", "recommends", "suggests", "enhances", "conflicts", "breaks", "replaces", "provides")
 PACKAGE_KEYS = {"name", "summary", "description", "section", "architecture", "version", "main"} | set(LISTS)
 HOTKEY_KEYS = {"key", "command", "startup_notify"}
 TOP_KEYS = {"package", "hotkey"}
-SCRIPTS = ("preinst", "postinst", "prerm", "postrm")
+SCRIPTS = ("preinst", "postinst", "prerm", "postrm", "triggers")
+TRIGGER_DIRECTIVES = frozenset({"interest", "interest-await", "interest-noawait",
+                                "activate", "activate-await", "activate-noawait"})
 MAIN_RX = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._/-]*$")
 KEY_RX = re.compile(r"^(?:<(?:Primary|Control|Shift|Alt|Super|Mod[1-5]|Hyper|Meta)>)*[A-Za-z0-9_]+$")
 COMMAND_RX = re.compile(r"^[A-Za-z0-9/][^\n\r\t]*$")
@@ -175,8 +178,9 @@ def load(path, brand_check=None):
 
 
 def fragments(folder):
-    """{script: text} of the maintainer script parts in FOLDER (packaging/): POSIX sh fragments, no
-    shebang (the builder adds it), valid for `sh -n`."""
+    """{script: text} of the maintainer script parts and triggers in FOLDER (packaging/): POSIX sh
+    fragments without shebang (the builder adds it), valid for `sh -n`, plus optional `triggers`
+    checked against deb-triggers(5)."""
     out = {}
     if not os.path.isdir(folder):
         return out
@@ -190,6 +194,16 @@ def fragments(folder):
             text = f.read()
         if text.startswith("#!"):
             raise PackageTomlError("%s: a fragment has no #! line (the pipeline writes the script around it)" % p)
+        if n == "triggers":
+            for lineno, line in enumerate(text.splitlines(), 1):
+                body = line.split("#", 1)[0].strip()
+                if not body:
+                    continue
+                parts = body.split()
+                if len(parts) != 2 or parts[0] not in TRIGGER_DIRECTIVES:
+                    raise PackageTomlError("%s: line %d: invalid dpkg trigger directive %r" % (p, lineno, body))
+            out[n] = text
+            continue
         r = subprocess.run(["sh", "-n", p], capture_output=True, text=True)
         if r.returncode != 0:
             raise PackageTomlError("%s: %s" % (p, r.stderr.strip()))

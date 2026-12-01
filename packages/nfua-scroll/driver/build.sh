@@ -141,7 +141,7 @@ fi
 one_build patch yes
 SRC=$WORK/build/patch
 cp "$SRC/_b/src/.libs/libinput_drv.so" "$OUT/libinput_drv.so"
-strip --strip-unneeded "$OUT/libinput_drv.so"
+strip --remove-section=.comment --remove-section=.note --strip-unneeded "$OUT/libinput_drv.so"
 grep -E '^#define (HAVE_|PACKAGE_VERSION)' "$SRC/_b/config.h" | sort > "$OUT/config-defines.txt"
 cat > "$OUT/build-info.json" <<J
 {

@@ -22,6 +22,8 @@ import re
 import stat
 
 CONF = "/etc/nfua-install/auto.json"
+NOTIFY_CONF = "/etc/nfua-install/notify.json"
+NOTIFY_DEFAULTS = {"enabled": False, "interval_hours": 24}
 TIMER = "nfua-update.timer"
 SERVICE = "nfua-update.service"
 UNIT_DIR = "/etc/systemd/system"
@@ -97,6 +99,23 @@ def load(root=""):
             return check({}, json.load(f))
     except (OSError, ValueError):
         return dict(DEFAULTS)
+
+
+def load_notify(root=""):
+    """Optional daily update-available notification settings (Fable I-1; off by default)."""
+    out = dict(NOTIFY_DEFAULTS)
+    try:
+        with open(root + NOTIFY_CONF, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            if isinstance(d.get("enabled"), bool):
+                out["enabled"] = d["enabled"]
+            ih = d.get("interval_hours")
+            if isinstance(ih, int) and not isinstance(ih, bool) and 1 <= ih <= 168:
+                out["interval_hours"] = ih
+    except (OSError, ValueError):
+        pass
+    return out
 
 
 def on_calendar(cfg):

@@ -6,6 +6,7 @@
 #include <QHash>
 #include <QProcess>
 #include <QThread>
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <dirent.h>
@@ -131,7 +132,8 @@ Result signalTargets(const QVector<Target> &targets, int sig)
     return r;
 }
 
-Result killGroup(const QVector<Target> &targets, const QSet<QString> &sweepNames, const QSet<pid_t> &known)
+Result killGroup(const QVector<Target> &targets, const QSet<QString> &sweepNames,
+                 const QHash<pid_t, quint64> &known, quint64 minStart)
 {
     Result r;
     const int fd = openProc();
@@ -140,11 +142,39 @@ Result killGroup(const QVector<Target> &targets, const QSet<QString> &sweepNames
     const pid_t self = ::getpid();
     QHash<pid_t, Target> all;
     QSet<uint> uids;
-    QSet<QByteArray> names;
+    QSet<QByteArray> names, targetExes, targetCgroups;
     for (const QString &n : sweepNames)
         names.insert(n.toUtf8().left(15));
-    for (const Target &t : targets)
+    for (const Target &t : targets) {
         uids.insert(t.uid);
+        if (!t.exe.isEmpty())
+            targetExes.insert(t.exe.toUtf8());
+        if (!t.cgroup.isEmpty())
+            targetCgroups.insert(t.cgroup.toUtf8());
+    }
+    auto readCgroup = [](int procFd, pid_t pid) -> QByteArray {
+        char path[40], buf[1024];
+        snprintf(path, sizeof path, "%d/cgroup", static_cast<int>(pid));
+        const ssize_t n = U::readAt(procFd, path, buf, sizeof buf);
+        if (n <= 0)
+            return {};
+        const char *p = (strncmp(buf, "0::", 3) == 0) ? buf : strstr(buf, "\n0::");
+        if (!p)
+            return {};
+        if (*p == '\n')
+            ++p;
+        p += 3;
+        const char *end = strchr(p, '\n');
+        return QByteArray(p, end ? static_cast<int>(end - p) : static_cast<int>(strlen(p))).trimmed();
+    };
+    auto readExe = [](int procFd, pid_t pid) -> QByteArray {
+        char path[40], buf[1024];
+        snprintf(path, sizeof path, "%d/exe", static_cast<int>(pid));
+        const ssize_t n = ::readlinkat(procFd, path, buf, sizeof buf - 1);
+        if (n <= 0)
+            return {};
+        return QByteArray(buf, static_cast<int>(n));
+    };
     QVector<Target> fresh = targets;
     // A stopped process cannot fork, so each round can only find what was started before
     // the previous round's SIGSTOPs landed: this converges.
@@ -152,13 +182,22 @@ Result killGroup(const QVector<Target> &targets, const QSet<QString> &sweepNames
         for (const Target &t : std::as_const(fresh)) {
             if (t.pid == self || t.pid <= 1 || all.contains(t.pid))
                 continue;
+            const int stopRc = signalChecked(fd, t.pid, t.start, SIGSTOP);
+            if (stopRc == 1) {
+                ++r.gone;
+                continue;
+            }
             all.insert(t.pid, t);
-            signalChecked(fd, t.pid, t.start, SIGSTOP);
         }
         fresh.clear();
-        DIR *dir = ::fdopendir(::dup(fd));
-        if (!dir)
+        const int dfd = ::dup(fd);
+        if (dfd < 0)
             break;
+        DIR *dir = ::fdopendir(dfd);
+        if (!dir) {
+            ::close(dfd);
+            break;
+        }
         ::rewinddir(dir);
         while (const struct dirent *e = ::readdir(dir)) {
             if (e->d_name[0] < '1' || e->d_name[0] > '9')
@@ -170,14 +209,31 @@ Result killGroup(const QVector<Target> &targets, const QSet<QString> &sweepNames
             if (!info.ok)
                 continue;
             const bool child = all.contains(info.ppid);
-            const bool sameName = !child && !names.isEmpty() && !known.contains(pid) && names.contains(QByteArray(info.comm));
+            bool sameName = false;
+            if (!child && !names.isEmpty() && names.contains(QByteArray(info.comm))) {
+                const bool seenBefore = known.contains(pid) && known.value(pid) == info.start;
+                if (!seenBefore && (minStart == 0 || info.start >= minStart))
+                    sameName = true;
+            }
             if (!child && !sameName)
                 continue;
             struct stat sb{};
             if (::fstatat(fd, e->d_name, &sb, 0) != 0)
                 continue;
-            if (sameName && !uids.contains(sb.st_uid))
-                continue;
+            if (sameName) {
+                if (!uids.contains(sb.st_uid))
+                    continue;
+                if (!targetExes.isEmpty()) {
+                    const QByteArray exe = readExe(fd, pid);
+                    if (exe.isEmpty() || !targetExes.contains(exe))
+                        continue;
+                }
+                if (!targetCgroups.isEmpty()) {
+                    const QByteArray cg = readCgroup(fd, pid);
+                    if (cg.isEmpty() || !targetCgroups.contains(cg))
+                        continue;
+                }
+            }
             Target t;
             t.pid = pid;
             t.start = info.start;
@@ -203,6 +259,31 @@ Result killGroup(const QVector<Target> &targets, const QSet<QString> &sweepNames
     }
     ::close(fd);
     return r;
+}
+
+QHash<pid_t, quint64> readKnownProcs()
+{
+    QHash<pid_t, quint64> out;
+    const int fd = openProc();
+    if (fd < 0)
+        return out;
+    DIR *dir = ::fdopendir(fd);
+    if (!dir) {
+        ::close(fd);
+        return out;
+    }
+    while (const struct dirent *e = ::readdir(dir)) {
+        if (e->d_name[0] < '1' || e->d_name[0] > '9')
+            continue;
+        const pid_t pid = static_cast<pid_t>(atoi(e->d_name));
+        if (pid <= 1)
+            continue;
+        const StatInfo info = readStat(fd, pid);
+        if (info.ok)
+            out.insert(pid, info.start);
+    }
+    ::closedir(dir);
+    return out;
 }
 
 bool renice(const Target &t, int nice, QString *error)
@@ -294,46 +375,69 @@ static bool rtkitRaise(QDBusConnection &bus, qulonglong pid, qulonglong tid, int
     return bus.call(m, QDBus::Block, 3000).type() == QDBusMessage::ReplyMessage;
 }
 
-void boostOwnPriority()
+static std::atomic<bool> g_wantBoost{false};
+static std::atomic<bool> g_boostInFlight{false};
+
+void setVisiblePriority(bool visible)
 {
     constexpr int kNice = -10;
-    if (qEnvironmentVariableIntValue("NFUA_TASKMGR_NO_BOOST") != 0)
-        return;
-    if (::getpriority(PRIO_PROCESS, 0) <= kNice)
-        return;
-    if (::setpriority(PRIO_PROCESS, 0, kNice) == 0) {
-        // root or a raised RLIMIT_NICE: do the already running threads too
+    const pid_t pid = ::getpid();
+    if (!visible || qEnvironmentVariableIntValue("NFUA_TASKMGR_NO_BOOST") != 0) {
+        g_wantBoost.store(false);
         const QStringList tids = QDir(QStringLiteral("/proc/self/task")).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
-        for (const QString &tid : tids)
-            ::setpriority(PRIO_PROCESS, tid.toUInt(), kNice);
+        for (const QString &t : tids) {
+            const id_t tid = static_cast<id_t>(t.toUInt());
+            if (tid && ::getpriority(PRIO_PROCESS, tid) < 0)
+                ::setpriority(PRIO_PROCESS, tid, 0);
+        }
+        if (::getpriority(PRIO_PROCESS, 0) < 0)
+            ::setpriority(PRIO_PROCESS, 0, 0);
         return;
     }
-    const qulonglong pid = static_cast<qulonglong>(::getpid());
+    g_wantBoost.store(true);
+    if (::getpriority(PRIO_PROCESS, static_cast<id_t>(pid)) <= kNice)
+        return;
+    // Raise ONLY the main GUI thread (never sampler or gpu threads).
+    if (::setpriority(PRIO_PROCESS, static_cast<id_t>(pid), kNice) == 0)
+        return;
+    if (g_boostInFlight.exchange(true))
+        return;
+    const qulonglong upid = static_cast<qulonglong>(pid);
     // On a helper thread with a private connection: a system bus that does not answer may
     // only ever stall this helper, never the window.
-    QThread *helper = QThread::create([pid] {
+    QThread *helper = QThread::create([upid, pid] {
         const QString name = QStringLiteral("nfua-taskmgr-rtkit");
         {
             QDBusConnection bus = QDBusConnection::connectToBus(QDBusConnection::SystemBus, name);
-            if (bus.isConnected() && rtkitRaise(bus, pid, pid, kNice)) {
-                const QStringList tids = QDir(QStringLiteral("/proc/self/task")).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
-                int done = 0;
-                for (const QString &t : tids) {
-                    const qulonglong tid = t.toULongLong();
-                    if (!tid || tid == pid)
-                        continue;
-                    if (++done > 8 || !rtkitRaise(bus, pid, tid, kNice))
-                        break;      // RealtimeKit allows only a handful of requests per burst
-                }
-            }
+            if (bus.isConnected() && g_wantBoost.load())
+                rtkitRaise(bus, upid, upid, kNice);
         }
         QDBusConnection::disconnectFromBus(name);
+        if (!g_wantBoost.load())
+            ::setpriority(PRIO_PROCESS, static_cast<id_t>(pid), 0);
+        g_boostInFlight.store(false);
     });
     QObject::connect(helper, &QThread::finished, helper, &QObject::deleteLater);
     helper->start();
 }
 
+void boostOwnPriority() { setVisiblePriority(true); }
+
 long originalNoFile = -1;
+
+void configureChild(QProcess &p)
+{
+    p.setChildProcessModifier([] {
+        ::setpriority(PRIO_PROCESS, 0, 0);
+        if (originalNoFile > 0) {
+            struct rlimit rl{};
+            if (::getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+                rl.rlim_cur = static_cast<rlim_t>(originalNoFile);
+                ::setrlimit(RLIMIT_NOFILE, &rl);
+            }
+        }
+    });
+}
 
 bool startDetached(const QString &program, const QStringList &args, const QString &cwd)
 {
@@ -347,16 +451,7 @@ bool startDetached(const QString &program, const QStringList &args, const QStrin
     p.setStandardOutputFile(QProcess::nullDevice());
     p.setStandardErrorFile(QProcess::nullDevice());
     // Runs between fork and exec: async-signal-safe calls only.
-    p.setChildProcessModifier([] {
-        ::setpriority(PRIO_PROCESS, 0, 0);
-        if (originalNoFile > 0) {               // and the usual descriptor limit
-            struct rlimit rl{};
-            if (::getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-                rl.rlim_cur = static_cast<rlim_t>(originalNoFile);
-                ::setrlimit(RLIMIT_NOFILE, &rl);
-            }
-        }
-    });
+    configureChild(p);
     return p.startDetached();
 }
 

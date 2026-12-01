@@ -191,7 +191,7 @@ check("warning: no mode in force says what to do (generic, no hotkey of one comp
 t = displaypage.lines(d)
 check("the lines in words", t["monitor"] == "TEST MON (700 × 390 mm)" and t["connection"] == "HDMI (HDMI-0)" and t["resolution"] == "3840 × 2160"
       and t["rate"].startswith("159.98 Hz") and "highest" in t["rate"] and t["colour"] == "RGB, full range, dithering off"
-      and t["scale"].startswith("200 %") and t["gsync"].startswith("Off") and "48 to 160 Hz" in t["vrr"] and "blocked in the X configuration" in t["vrr"]
+      and t["scale"].startswith("200 %") and t["gsync"].startswith("Off") and "48 to 160 Hz" in t["vrr"] and "disabled in the X metamode" in t["vrr"]
       and t["compositor"] == "Off" and t["vsync"] == "On" and t["flipping"] == "On" and t["gpu"] == "NVIDIA GeForce Test GPU"
       and t["driver"] == "nvidia 595.99.02" and t["power"].startswith("240 W") and t["cap"].startswith("156 fps")
       and "environment.d/proton-fps-limit.conf" in t["cap"], str(t))
@@ -275,8 +275,9 @@ settle()
 n_mode = len(calls())
 
 
-def meta(w, h, r):
-    return "DPY-0: %dx%d_%d @%dx%d +0+0 {ViewPortIn=%dx%d, ViewPortOut=%dx%d+0+0, AllowGSYNCCompatible=Off}" % (w, h, r, w, h, w, h, w, h)
+def meta(w, h, r, tok=None):
+    t = (", " + tok) if tok else ""
+    return "DPY-0: %dx%d_%d @%dx%d +0+0 {ViewPortIn=%dx%d, ViewPortOut=%dx%d+0+0%s}" % (w, h, r, w, h, w, h, w, h, t)
 
 
 def helper_pid():
@@ -308,37 +309,39 @@ def in_force():
 
 check("a refresh rate has a clean driver mode name only as a whole number", display.clean_rate(159.98) == 160 and display.clean_rate(144.0) == 144
       and display.clean_rate(120.01) == 120 and display.clean_rate(119.88) is None and display.clean_rate(59.94) is None and display.clean_rate(0) is None)
-check("the metamode string has the exact form of display-fix / nvidia-login-display", display.metamode_for(3840, 2160, 160, "DPY-0") ==
-      "DPY-0: 3840x2160_160 @3840x2160 +0+0 {ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0, AllowGSYNCCompatible=Off}")
-check("the token is made sure of in a string to restore", display.with_token(START) == START
+check("fresh distro metamode omits AllowGSYNCCompatible=Off when no xorg no-gsync block exists",
+      display.metamode_for(3840, 2160, 160, "DPY-0") ==
+      "DPY-0: 3840x2160_160 @3840x2160 +0+0 {ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0}")
+check("the token helper adds AllowGSYNCCompatible=Off when explicitly requested", display.with_token(START) == START
       and display.with_token("DPY-0: 3840x2160_144 @3840x2160 +0+0 {ViewPortIn=3840x2160, AllowGSYNCCompatible=On}").endswith("{ViewPortIn=3840x2160, AllowGSYNCCompatible=Off}")
       and display.with_token("DPY-0: 3840x2160_144 +0+0") == "DPY-0: 3840x2160_144 +0+0 {AllowGSYNCCompatible=Off}"
       and display.with_token("DPY-0: 1920x1080_60 +0+0 {}").endswith("{AllowGSYNCCompatible=Off}"))
 k = len(metas())
-try:
-    display.set_metamode("DPY-0: 3840x2160_144 @3840x2160 +0+0 {ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0}")
-    refused = False
-except Exception as e:
-    refused = "refused" in str(e)
-check("a metamode without the token is refused before the driver is asked, whoever calls", refused and metas(k) == [])
+display.set_metamode("DPY-0: 3840x2160_144 @3840x2160 +0+0 {ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0}")
+check("fresh distro: metamode without AllowGSYNCCompatible=Off is accepted cleanly", len(metas(k)) == 1)
+# Restore START for subsequent fixture checks
+display.set_metamode(START)
 check("no function sets a mode through xrandr any more", not hasattr(display, "set_mode") and not hasattr(display, "mode_args"))
-check("the metamode readout shows the string in force", val("metamode") == START and bw.values["metamode"].objectName() != "warn")
+check("the metamode readout shows the string in force with no false amber warning",
+      val("metamode") == START and bw.values["metamode"].objectName() != "warn")
 check("resolution list: only what has a clean mode name, largest first and marked", [mw.size.itemText(i) for i in range(mw.size.count())] ==
       ["3840 × 2160 (Recommended)", "2560 × 1440", "1920 × 1080"] and tuple(mw.size.currentData()) == (3840, 2160))
 check("refresh rates of that resolution as the driver names them, the one in force chosen", [mw.rate.itemText(i) for i in range(mw.rate.count())] ==
       ["160 Hz", "144 Hz", "120 Hz", "60 Hz"] and mw.rate.currentData() == 160)
 check("Apply is off until something else is chosen", not mw.apply.isEnabled())
 check("the note says what to do with a black screen (generic: no HDMI / hotkey / refresh rate of one computer); the "
-      "line says how it is set and that it lasts until log-off",
+      "line says how it is set and saved for sign-in",
       any("switch the monitor off and on" in l.text() for l in mw.findChildren(type(mw.msg)))
       and not any(x in l.text() for l in mw.findChildren(type(mw.msg)) for x in ("Ctrl+Alt+Home", "HDMI", "160 Hz", "This PC"))
-      and any("until log-off" in l.text() and "CurrentMetaMode" in l.text() and TOKEN in l.text() for l in mw.findChildren(type(mw.msg))))
+      and any("CurrentMetaMode" in l.text() and "display-mode.json" in l.text() and TOKEN not in l.text()
+              for l in mw.findChildren(type(mw.msg))))
 k = len(metas())
 pick(rate=144)
 check("choosing alone changes nothing", mw.apply.isEnabled() and metas(k) == [] and mode_now() == [3840, 2160, 159.98])
 QTest.mouseClick(mw.apply, Qt.MouseButton.LeftButton)
-check("Apply: the question appears; the mode was set through the driver as a metamode with the token", until(lambda: mw.dialog is not None and mw.dialog.isVisible())
-      and mode_now() == [3840, 2160, 144.0] and metas(k) == [meta(3840, 2160, 144)] and in_force() == meta(3840, 2160, 144), str(metas(k)))
+check("Apply: the question appears; the mode was set through the driver as a metamode (preserving existing token)",
+      until(lambda: mw.dialog is not None and mw.dialog.isVisible())
+      and mode_now() == [3840, 2160, 144.0] and metas(k) == [meta(3840, 2160, 144, TOKEN)] and in_force() == meta(3840, 2160, 144, TOKEN), str(metas(k)))
 hp = helper_pid()
 check("the revert helper was armed (its own process), holding the full metamode from before", hp > 0 and alive(hp) and hp != os.getpid()
       and os.path.exists(mw.folder + "/armed") and START in open("/proc/%d/cmdline" % hp).read().replace("\0", " "))
@@ -358,15 +361,15 @@ saved_doc = display.load_saved_mode(saved_json_path)
 auto_txt = open(saved_auto_path, encoding="utf-8").read() if os.path.isfile(saved_auto_path) else ""
 check("Keep changes: the mode stays, the helper leaves without touching anything, and mode is persisted for sign-in",
       until(lambda: not alive(hp)) and mode_now() == [3840, 2160, 144.0]
-      and metas(k) == [meta(3840, 2160, 144)]
+      and metas(k) == [meta(3840, 2160, 144, TOKEN)]
       and mw.msg.text() == "Saved: kept now and restored at every sign-in." and mw.msg.objectName() == "ok"
       and ("display-mode", True) in kept_signals
-      and saved_doc == {"backend": "nvidia", "output": "HDMI-0", "w": 3840, "h": 2160, "rate": 144.0, "metamode": meta(3840, 2160, 144)}
+      and saved_doc == {"backend": "nvidia", "output": "HDMI-0", "w": 3840, "h": 2160, "rate": 144.0, "metamode": meta(3840, 2160, 144, TOKEN)}
       and "Exec=nfua-settings --apply-display-mode\n" in auto_txt and "OnlyShowIn=XFCE;\n" in auto_txt
       and not os.path.exists(folder) and mw.folder is None,
       "%s | %s | %s | %s" % (metas(k), mw.msg.text(), kept_signals, saved_doc))
 check("the page shows the new mode, its metamode, and warns about the lower rate", val("rate").startswith("144 Hz") and "144 Hz" in bw.lag.text()
-      and val("metamode") == meta(3840, 2160, 144) and mw.rate.currentData() == 144 and not mw.apply.isEnabled())
+      and val("metamode") == meta(3840, 2160, 144, TOKEN) and mw.rate.currentData() == 144 and not mw.apply.isEnabled())
 k = len(metas())
 pick(size=(2560, 1440))
 check("another resolution lists its own rates", [mw.rate.itemData(i) for i in range(mw.rate.count())] == [120])
@@ -381,7 +384,7 @@ hp = helper_pid()
 QTest.mouseClick(mw.dialog.revert, Qt.MouseButton.LeftButton)
 settle()
 check("Revert: the helper restores the metamode from before, verbatim", until(lambda: mode_now() == [3840, 2160, 144.0] and not alive(hp)) and
-      metas(k) == [meta(2560, 1440, 120), meta(3840, 2160, 144)] and in_force() == meta(3840, 2160, 144)
+      metas(k) == [meta(2560, 1440, 120, TOKEN), meta(3840, 2160, 144, TOKEN)] and in_force() == meta(3840, 2160, 144, TOKEN)
       and mw.msg.text() == "The previous mode is back." and tuple(mw.size.currentData()) == (3840, 2160), "%s %s" % (metas(k), mw.msg.text()))
 k = len(metas())
 pick(rate=60)
@@ -391,7 +394,7 @@ dlg = mw.dialog
 check("nobody answers: the count runs down ...", until(lambda: mw.dialog is None, 6) and not dlg.isVisible())
 settle()
 check("... and the previous metamode comes back by itself", until(lambda: mode_now() == [3840, 2160, 144.0]) and mw.msg.text() == "The previous mode is back."
-      and metas(k) == [meta(3840, 2160, 60), meta(3840, 2160, 144)], str(metas(k)))
+      and metas(k) == [meta(3840, 2160, 60, TOKEN), meta(3840, 2160, 144, TOKEN)], str(metas(k)))
 k = len(metas())
 pick(rate=160)
 QTest.mouseClick(mw.apply, Qt.MouseButton.LeftButton)
@@ -411,7 +414,7 @@ st.pop("mode_fail")
 fixtures.w(W + "/display.json", json.dumps(st))
 pump(1500)
 check("... and its helper left without a mode set of its own", len(metas(k)) == 1)
-# ---- the driver takes the call but not the mode (as on 2026-11-10), or drops the token
+# ---- the driver takes the call but not the mode (as on 2026-11-10), or drops the token when xorg blocks VRR
 k = len(metas())
 poke(meta_ignore=True)
 pick(rate=160)
@@ -419,22 +422,27 @@ QTest.mouseClick(mw.apply, Qt.MouseButton.LeftButton)
 settle()
 check("the driver silently keeps the old mode: read back, said in red, no question", mw.dialog is None and "did not take 3840x2160_160" in mw.msg.text()
       and mw.msg.objectName() == "err" and mw.folder is None, mw.msg.text())
-poke(meta_ignore=False, meta_strip_token=True)
+poke(meta_ignore=False)
+# With an active Xorg no-gsync config, stripping the token is caught and reverted; without it, no false warning
+xorg_nogsync = W + "/root/etc/X11/xorg.conf.d/20-nvidia-no-gsync.conf"
+fixtures.w(xorg_nogsync, 'Section "OutputClass"\n    Option "MetaModes" "HDMI-0: 3840x2160_144 +0+0 {AllowGSYNCCompatible=Off}"\nEndSection\n')
+poke(meta_strip_token=True)
 k = len(metas())
 pick(rate=160)
 QTest.mouseClick(mw.apply, Qt.MouseButton.LeftButton)
 settle()
-check("the metamode read back lacks the token: said in red, the previous metamode is put back at once, no question",
+check("with xorg no-gsync active, stripped token is caught and previous metamode is put back at once",
       mw.dialog is None and "has no AllowGSYNCCompatible=Off" in mw.msg.text() and "previous mode" in mw.msg.text() and mw.msg.objectName() == "err"
-      and metas(k) == [meta(3840, 2160, 160), meta(3840, 2160, 144)], "%s | %s" % (mw.msg.text(), metas(k)))
-check("... and while it is missing the readout row and the top line are amber", until(lambda: bw.values["metamode"].objectName() == "warn"
-      and "NO AllowGSYNCCompatible=Off" in val("metamode") and "X metamode has no" in bw.lag.text()), "%s | %s" % (val("metamode"), bw.lag.text()))
+      and metas(k) == [meta(3840, 2160, 160, TOKEN), meta(3840, 2160, 144, TOKEN)], "%s | %s" % (mw.msg.text(), metas(k)))
 poke(meta_strip_token=False)
+os.unlink(xorg_nogsync)
 display.set_metamode(meta(3840, 2160, 144))
 bw.reread()
 settle()
-check("the token is back: no amber for it", bw.values["metamode"].objectName() != "warn" and "X metamode" not in bw.lag.text())
-# ---- the mode before had no token (G-SYNC permitted for the session): the way back still carries it
+check("fresh distro without AllowGSYNCCompatible=Off: no false amber metamode or Xorg VRR warning",
+      bw.values["metamode"].objectName() != "warn" and "NO AllowGSYNCCompatible=Off" not in val("metamode")
+      and "X metamode" not in bw.lag.text(), "%s | %s" % (val("metamode"), bw.lag.text()))
+# ---- fresh distro: a metamode with AllowGSYNCCompatible=On keeps =On on revert (never forces =Off)
 st = state()
 st["nv"]["CurrentMetaMode"] = "id=50, switchable=yes, source=nv-control :: DPY-0: 3840x2160_144 @3840x2160 +0+0 {ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0, AllowGSYNCCompatible=On}"
 fixtures.w(W + "/display.json", json.dumps(st))
@@ -446,8 +454,9 @@ QTest.mouseClick(mw.apply, Qt.MouseButton.LeftButton)
 until(lambda: mw.dialog is not None and mw.dialog.isVisible())
 QTest.mouseClick(mw.dialog.revert, Qt.MouseButton.LeftButton)
 settle()
-check("an old metamode without the token is restored WITH it (never written as it was)", len(metas(k)) == 2 and all(TOKEN in m for m in metas(k))
-      and "3840x2160_144" in metas(k)[1] and "=On" not in metas(k)[1], str(metas(k)))
+check("fresh distro: metamode with AllowGSYNCCompatible=On keeps =On across change and revert",
+      len(metas(k)) == 2 and all("AllowGSYNCCompatible=On" in m for m in metas(k))
+      and "3840x2160_144" in metas(k)[1] and "=Off" not in metas(k)[1], str(metas(k)))
 # ---- Settings killed in the middle of the countdown
 k = len(metas())
 code = ("import sys, time; sys.path.insert(0, %r); import display; "
@@ -460,7 +469,7 @@ proc.kill()                                     # Settings dies: by its pid, the
 proc.wait()
 check("Settings killed mid-countdown: the helper lives on ...", alive(hp))
 check("... and puts the previous metamode back when the time is up", until(lambda: mode_now() == [3840, 2160, 144.0], 6) and until(lambda: not alive(hp))
-      and len(metas(k)) == 2 and metas(k)[0] == meta(3840, 2160, 60) and "3840x2160_144" in metas(k)[1]
+      and len(metas(k)) == 2 and metas(k)[0] == meta(3840, 2160, 60, "AllowGSYNCCompatible=On") and "3840x2160_144" in metas(k)[1]
       and display.guard_result(folder, 2) == "reverted", str(metas(k)))
 # ---- the helper cannot put the mode back
 pick(rate=60)
@@ -481,7 +490,8 @@ st["nv"]["CurrentMetaMode"] = "id=50, switchable=yes, source=xconfig :: " + STAR
 fixtures.w(W + "/display.json", json.dumps(st))
 bw.reread()
 settle()
-check("EVERY metamode string ever written carries the token", metas() != [] and all(TOKEN in m for m in metas()), str([m for m in metas() if TOKEN not in m]))
+check("fresh distro: metamodes built without xorg no-gsync do not force AllowGSYNCCompatible=Off",
+      metas() != [] and all("AllowGSYNCCompatible=Off" not in m for m in metas(k)), str(metas(k)))
 check("NO apply or revert path ever called xrandr to set a mode", not [c for c in calls() if c.startswith("xrandr") and ("--output" in c or "--mode" in c or "--rate" in c)]
       and state().get("sets", []) == [], str([c for c in calls() if c.startswith("xrandr") and "--verbose" not in c]))
 check("xrandr was only ever asked to list", {c for c in calls() if c.startswith("xrandr")} <= {"xrandr --verbose", "xrandr --verbose --current"},
@@ -531,7 +541,7 @@ st = state()
 st.update(meta_dark=0, auto_dead=False, mode=[3840, 2160, 159.98])
 st["nv"]["CurrentMetaMode"] = "id=50, switchable=yes, source=xconfig :: " + START
 fixtures.w(W + "/display.json", json.dumps(st))
-check("every metamode written while waking the screen carries the token too", all(TOKEN in m for m in metas()))
+check("metamode written while waking the screen preserves the existing token", all(TOKEN in m for m in metas()[-2:]))
 display.KEEP_SECONDS = 15
 # ---- Display > Graphics: the power limit through the root helper (private bus, stand-in card on $W/root)
 import gpufix  # noqa: E402
@@ -888,8 +898,8 @@ a_file = display.autostart_file()
 check("saved_mode_file lives under sandbox config/nfua/settings/display-mode.json",
       p_file == os.path.join(os.environ["XDG_CONFIG_HOME"], "nfua", "settings", "display-mode.json"), p_file)
 
-# 1) Save/load atomic JSON + AllowGSYNCCompatible=Off enforcement + autostart .desktop creation
-for f_ in (p_file, a_file):
+# 1) Save/load atomic JSON + fresh-distro VRR preservation + autostart .desktop creation
+for f_ in (p_file, a_file, display.vrr_pref_file()):
     if os.path.exists(f_):
         os.unlink(f_)
 res_missing = display.apply_saved_mode()
@@ -904,10 +914,10 @@ saved = display.save_kept_mode(
     metamode="DPY-0: 3840x2160_144 @3840x2160 +0+0 {ViewPortIn=3840x2160, AllowGSYNCCompatible=On}",
 )
 loaded = display.load_saved_mode()
-check("save_kept_mode enforces AllowGSYNCCompatible=Off atomically and leaves no temp files",
+check("fresh distro: save_kept_mode preserves AllowGSYNCCompatible=On atomically and leaves no temp files",
       loaded == saved and loaded["backend"] == "nvidia" and loaded["output"] == "HDMI-0"
       and (loaded["w"], loaded["h"], loaded["rate"]) == (3840, 2160, 144.0)
-      and TOKEN in loaded["metamode"] and "=On" not in loaded["metamode"]
+      and "AllowGSYNCCompatible=On" in loaded["metamode"] and TOKEN not in loaded["metamode"]
       and not [n for n in os.listdir(os.path.dirname(p_file)) if n.startswith(".nfua-settings-")],
       str(loaded))
 auto_body = open(a_file, encoding="utf-8").read()
@@ -934,7 +944,7 @@ c0 = len(calls())
 r_already = display.apply_saved_mode()
 check("already-active mode within 0.05 Hz is a zero-blink no-op", "already" in r_already.lower() and changes(c0) == [], (r_already, changes(c0)))
 
-# 5) NVIDIA apply enforces AllowGSYNCCompatible=Off even if JSON had =On or lacked token
+# 5) NVIDIA apply preserves AllowGSYNCCompatible=On on fresh distro, enforces =Off when Xorg no-gsync active
 fixtures.w(p_file, json.dumps({
     "backend": "nvidia",
     "output": "HDMI-0",
@@ -945,32 +955,32 @@ fixtures.w(p_file, json.dumps({
 }))
 m0 = len(metas())
 r_nv = display.apply_saved_mode()
-check("NVIDIA apply restores mode and enforces AllowGSYNCCompatible=Off",
+check("fresh distro: NVIDIA apply restores mode and preserves AllowGSYNCCompatible=On",
       "Applied" in r_nv and mode_now() == [3840, 2160, 144.0]
-      and len(metas(m0)) == 1 and TOKEN in metas(m0)[0] and "=On" not in metas(m0)[0],
+      and len(metas(m0)) == 1 and "AllowGSYNCCompatible=On" in metas(m0)[0] and "=Off" not in metas(m0)[0],
       (r_nv, metas(m0)))
 
-# 6) NVIDIA multi-monitor: updates only the saved display entry and keeps the other display verbatim with token
+# 6) NVIDIA multi-monitor: updates only the saved display entry and keeps the other display verbatim (preserving Rotation)
 multi_st = json.loads(json.dumps(fixtures.DISPLAY))
 multi_st["outputs"] = [
     {"output": "HDMI-0", "name": "MAIN", "range": [48, 160], "modes": fixtures.DISPLAY_MODES, "mode": [3840, 2160, 159.98], "pos": [0, 0]},
-    {"output": "DP-2", "name": "SIDE", "range": [48, 75], "modes": [[1920, 1080, 60.0]], "mode": [1920, 1080, 60.0], "pos": [3840, 0]},
+    {"output": "DP-2", "name": "SIDE", "range": [48, 75], "modes": [[1920, 1080, 60.0]], "mode": [1920, 1080, 60.0], "pos": [3840, 0], "rotation": "left"},
 ]
 multi_st["primary"] = "HDMI-0"
 multi_st["nv"]["CurrentMetaMode"] = (
     "id=60, switchable=yes, source=xconfig :: "
-    "DPY-0: 3840x2160_160 @3840x2160 +0+0 {ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0, AllowGSYNCCompatible=Off}, "
-    "DPY-1: 1920x1080_60 @1920x1080 +3840+0 {ViewPortIn=1920x1080, ViewPortOut=1920x1080+0+0}"
+    "DPY-0: 3840x2160_160 @3840x2160 +0+0 {ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0}, "
+    "DPY-1: 1920x1080_60 @1080x1920 +3840+0 {ViewPortIn=1080x1920, ViewPortOut=1920x1080+0+0, Rotation=left}"
 )
 fixtures.w(W + "/display.json", json.dumps(multi_st))
 display.save_kept_mode("HDMI-0", 3840, 2160, 144.0, backend_name="nvidia", metamode=meta(3840, 2160, 144))
 m0 = len(metas())
 r_multi = display.apply_saved_mode()
 want_multi = (
-    "DPY-0: 3840x2160_144 @3840x2160 +0+0 {ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0, AllowGSYNCCompatible=Off}, "
-    "DPY-1: 1920x1080_60 @1920x1080 +3840+0 {ViewPortIn=1920x1080, ViewPortOut=1920x1080+0+0, AllowGSYNCCompatible=Off}"
+    "DPY-0: 3840x2160_144 @3840x2160 +0+0 {ViewPortIn=3840x2160, ViewPortOut=3840x2160+0+0}, "
+    "DPY-1: 1920x1080_60 @1080x1920 +3840+0 {ViewPortIn=1080x1920, ViewPortOut=1920x1080+0+0, Rotation=left}"
 )
-check("NVIDIA multi-monitor apply updates only saved output and enforces token on all entries",
+check("NVIDIA multi-monitor apply updates only saved output and keeps portrait second display verbatim",
       "Applied" in r_multi and metas(m0) == [want_multi], (r_multi, metas(m0)))
 
 # 7) xrandr apply + run.py --apply-display-mode + --dry-run + automation-session refusal

@@ -22,24 +22,26 @@ def logo_state(pid):
 
 REFUSED_GM = "Game Mode is on and was not started by a preset: the compositor stays off while it is on"
 REFUSED_GAME = "a game is running: the compositor stays off while it runs"
+REFUSED_RESTORE_GAME = "a game is running: settings cannot be reverted while a game is still running"
 
 
-def gamemode_check(preset, ctx, state):
-    """(refused, ends) for a preset that turns the compositor / window effects on.
-    refused: the reason it may not be applied now (a game runs, or a Game Mode the user started
-    by hand is on), else None. ends: the name of the preset that started the Game Mode in force
-    (state "gamemode_owner", valid while Game Mode's "since" is unchanged): this preset ends it
-    first. (None, None) for every other preset."""
+def gamemode_check(preset, ctx, state, force=False):
+    """(refused, ends) for a preset that turns the compositor / window effects on, or restores
+    saved settings while a game is running (P0-7)."""
+    if preset.get("restore"):
+        if not force and state.get("snapshot") and levers.game_running(ctx, state):
+            return REFUSED_RESTORE_GAME, None
+        return None, None
     st = preset.get("settings") or {}
     turns_on = st.get("compositor") is True or (levers.beauty and st.get(levers.beauty.SETTING))
-    if preset.get("restore") or not turns_on:
+    if not turns_on:
         return None, None
+    b = levers.beauty
+    if not force and levers.game_running(ctx, state):
+        return (b.REFUSED_GAME if b else REFUSED_GAME), None
     gs = levers.gamemode_status(ctx)
     if not gs or not gs.get("on"):
         return None, None
-    b = levers.beauty
-    if gs.get("game_running"):
-        return (b.REFUSED_GAME if b else REFUSED_GAME), None
     if st.get("gamemode") is False:
         return None, None
     own = state.get("gamemode_owner") or {}
@@ -68,6 +70,9 @@ def plan(preset, ctx=None, state=None):
            "gate": fence.gate(ctx.env), "steps": []}
     snap = state.get("snapshot")
     if preset["restore"]:
+        why, _ends = gamemode_check(preset, ctx, state)
+        if why:
+            out["refused"] = why
         if not snap:
             out["steps"].append({"setting": None, "title": "Nothing to put back",
                                  "text": "no preset has changed anything yet", "when": [], "available": True,
@@ -155,7 +160,7 @@ def _record_files(snap, setting, value, ctx):
     return work
 
 
-def apply(preset, ctx=None, presets=None):
+def apply(preset, ctx=None, presets=None, force=False):
     """Apply PRESET now (PRESETS: the whole list, for the first snapshot and the logo). Returns the
     result dict (also kept in state.json as "last")."""
     ctx = ctx or levers.Ctx()
@@ -166,17 +171,15 @@ def apply(preset, ctx=None, presets=None):
         res.update(ok=False, refused=why)
         return res
     state = store.read_state()
+    why, ends = gamemode_check(preset, ctx, state, force=force)
+    if why:
+        res.update(ok=False, refused=why)
+        return res
     try:
         store.write_state(state)                  # the state file must be writable before anything changes
     except (OSError, fence.Refused) as e:
         res.update(ok=False, refused=str(e))
         return res
-    ends = None
-    if not preset["restore"]:
-        why, ends = gamemode_check(preset, ctx, state)
-        if why:
-            res.update(ok=False, refused=why)
-            return res
     before = state.get("active")
     if preset["restore"]:
         _restore(state, ctx, res)
@@ -295,8 +298,8 @@ def _restore(state, ctx, res):
                     files.pop(path, None)
                     continue
                 keys = rec["keys"]
-                if rec.get("kind") == "envd":     # never put back into environment.d (levers notes)
-                    keys = {k: (None if k in levers.ENVD_NEVER else v) for k, v in keys.items()}
+                if rec.get("kind") == "envd":     # never put back into environment.d (levers notes, P1-28)
+                    keys = {k: (None if k in levers.ENVD_RETIRE else v) for k, v in keys.items()}
                 if kvfile.update(path, rec["form"], keys):
                     changed.append(path)
                 if not rec.get("existed") and kvfile.only_header_left(path):
@@ -324,6 +327,31 @@ def _restore(state, ctx, res):
         res["steps"].append(step)
     if not files and not commands:
         state["snapshot"] = None
+
+
+def recover(ctx=None, presets=None):
+    """Prune dead tracked game sessions; if a snapshot remains and no game is running, restore Normal."""
+    ctx = ctx or levers.Ctx()
+    why = fence.gate(ctx.env)
+    if why:
+        return {"ok": False, "recovered": False, "refused": why}
+    state = store.read_state()
+    proc_root = ctx.env.get("NFUA_PRESETS_PROC") or "/proc"
+    sessions, pruned = store.prune_dead_sessions(state, proc_root=proc_root)
+    if pruned:
+        state["active_sessions"] = sessions
+        store.write_state(state)
+    if not state.get("snapshot"):
+        return {"ok": True, "recovered": False, "reason": "no pending snapshot"}
+    if levers.game_running(ctx, state):
+        return {"ok": True, "recovered": False, "reason": "game still running"}
+    items = list(presets) if presets is not None else store.load()[0]
+    norm = next((x for x in items if x.get("restore")), None)
+    if norm is None:
+        return {"ok": False, "recovered": False, "reason": "no restore preset"}
+    res = apply(norm, ctx=ctx, presets=items)
+    res["recovered"] = bool(res.get("ok"))
+    return res
 
 
 def _command_order(cmds):

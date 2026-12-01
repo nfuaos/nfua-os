@@ -10,6 +10,9 @@ mkdir -p "${BIN_DIR}"
 export TEST_HARNESS=1
 
 echo "==> Building project targets in ${BUILD_DIR}"
+if [ -f "${BUILD_DIR}/CMakeCache.txt" ] && ! grep -Fxq "CMAKE_HOME_DIRECTORY:INTERNAL=${REPO_DIR}" "${BUILD_DIR}/CMakeCache.txt"; then
+    rm -rf "${BUILD_DIR}"
+fi
 CMAKE_GEN=(-G "Unix Makefiles")
 if command -v ninja >/dev/null 2>&1; then
     CMAKE_GEN=(-G Ninja)

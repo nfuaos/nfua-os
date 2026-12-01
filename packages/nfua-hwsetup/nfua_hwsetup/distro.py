@@ -324,15 +324,18 @@ def firstboot_script_path(root):
     return FIRSTBOOT_PACKAGED if os.path.isfile(at(root, FIRSTBOOT_PACKAGED)) else FIRSTBOOT_SCRIPT
 
 
-def firstboot_unit_text(script=FIRSTBOOT_SCRIPT):
-    return ("%s\n# gpu-manager once at the first start and again when the graphics cards change, before the display\n"
-            "# manager. It never holds up or fails the start: the script gives gpu-manager at most 60 s and always\n"
-            "# exits 0, the unit itself is stopped after 90 s, and the display manager only wants it.\n"
-            "# Remove: %s\n"
+def firstboot_unit_text(script=FIRSTBOOT_SCRIPT, mark=None, undo=UNDO):
+    head = [mark or MARK,
+            "# gpu-manager once at the first start and again when the graphics cards change, before the display",
+            "# manager. It never holds up or fails the start: the script gives gpu-manager at most 60 s and always",
+            "# exits 0, the unit itself is stopped after 90 s, and the display manager only wants it."]
+    if undo:
+        head.append("# Remove: %s" % undo)
+    return ("\n".join(head) + "\n"
             "[Unit]\nDescription=Graphics detection at the first start and after a graphics card change\n"
             "Before=display-manager.service\nConditionPathExists=%s\n\n"
             "[Service]\nType=oneshot\nExecStart=-/bin/sh %s\nTimeoutStartSec=90\nStandardOutput=journal\n\n"
-            "[Install]\nWantedBy=display-manager.service\n" % (MARK, UNDO, GPU_MANAGER, script)).encode()
+            "[Install]\nWantedBy=display-manager.service\n" % (GPU_MANAGER, script)).encode()
 
 
 def firstboot_script():

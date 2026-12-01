@@ -167,17 +167,17 @@ def scan_packages():
 
 
 def repair_packages():
-    """User-confirmed Polkit repair (`pkexec dpkg --configure -a` + `apt-get install -f`)."""
+    """Return safe Terminal repair instructions without calling pkexec directly."""
     why = safety.gate(root=True)
     if why:
         return {"ok": False, "refused": True, "message": why}
-    if not shutil.which("pkexec"):
-        return {"ok": False, "refused": False, "message": "pkexec not found."}
-    cmd = ["pkexec", "/bin/sh", "-c", "dpkg --configure -a && apt-get install -f -y"]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-    if r.returncode != 0:
-        return {"ok": False, "refused": False, "message": (r.stderr or r.stdout).strip() or "Repair failed."}
-    return {"ok": True, "refused": False, "message": "Package configuration and dependencies repaired."}
+    cmd = "sudo dpkg --configure -a && sudo apt-get install -f"
+    return {
+        "ok": False,
+        "refused": False,
+        "command": cmd,
+        "message": "Direct pkexec elevation is disabled. Run in Terminal: %s" % cmd,
+    }
 
 
 def parse_dmi_memory(text):
@@ -377,7 +377,7 @@ def find_memtest_grub_entry():
 
 
 def trigger_boot_memtest(reboot_now=False):
-    """Tier 3: 1-click Restart & Run Full Boot Memory Test (`pkexec grub-reboot <entry>`).
+    """Tier 3: Return one-shot memtest86+ boot instructions without calling pkexec directly.
 
     STRICTLY refused in agent sessions (M-110, including cleared-env /proc ancestors) and test harnesses.
     """
@@ -388,16 +388,16 @@ def trigger_boot_memtest(reboot_now=False):
     if not entry:
         return {"ok": False, "refused": False,
                 "message": "No memtest86+ boot entry found in /boot/grub/grub.cfg (install package memtest86+)."}
-    if not shutil.which("pkexec") or not shutil.which("grub-reboot"):
-        return {"ok": False, "refused": False, "message": "pkexec or grub-reboot not available."}
-    cmd = "grub-reboot " + shlex.quote(entry)
+    cmd = "sudo grub-reboot " + shlex.quote(entry)
     if reboot_now:
-        cmd += " && systemctl reboot"
-    r = subprocess.run(["pkexec", "/bin/sh", "-c", cmd], capture_output=True, text=True, timeout=60)
-    if r.returncode != 0:
-        return {"ok": False, "refused": False, "message": (r.stderr or r.stdout).strip() or "grub-reboot failed."}
-    return {"ok": True, "refused": False,
-            "message": "Next boot set once to '%s' (automatically returns to NFUA OS afterwards)." % entry}
+        cmd += " && sudo systemctl reboot"
+    return {
+        "ok": False,
+        "refused": False,
+        "entry": entry,
+        "command": cmd,
+        "message": "Direct pkexec elevation is disabled. To boot '%s' once, run in Terminal: %s" % (entry, cmd),
+    }
 
 
 def scan(run_smart=False):

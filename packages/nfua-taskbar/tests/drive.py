@@ -568,9 +568,12 @@ def main():
     if want("solar"):
         st = state()
         sc = st["solarclock"]
-        check("built-in solar clock shows the time to the next sunrise / sunset",
-              bool(re.fullmatch(r"(\d+h \d\dm|\d+m)", sc["text"])) and "Sunrise" in sc["tooltip"], sc)
-        check("it is 122 px of sky + text wide, on the bar", st["parts"]["solarclock"][2] > 150, st["parts"]["solarclock"])
+        check("built-in solar clock shows pure 2-line countdown over next sunrise / sunset (no wall clock)",
+              bool(re.fullmatch(r"(\d+h \d\dm|\d+m)\n(Sunrise \d\d:\d\d|Sunset \d\d:\d\d)", sc["text"]))
+              and "Sunrise" in sc["tooltip"], sc)
+        check("it has a compact ~38-42 px solar arc and fits cleanly on the bar",
+              sc.get("sky") and 36 <= sc["sky"][2] <= 46 and st["parts"]["solarclock"][2] > 150,
+              (sc.get("sky"), st["parts"]["solarclock"]))
         check("its timer wakes when the countdown's minute changes, never sooner than that, at most a minute "
               "apart (no 10 s refresh)", bool(sc.get("waits_ms")) and all(0 < w <= 60040 for w in sc["waits_ms"]),
               sc.get("waits_ms"))
@@ -600,7 +603,15 @@ def main():
         fly = wait(lambda: state()["solarclock"]["flyout"] and state()["flyout"])
         check("click opens the details flyout above the bar",
               bool(fly) and "solar-flyout" in fly["classes"] and fly["rect"][1] + fly["rect"][3] == 2068, fly)
-        sh(sys.executable, os.path.join(HERE, "shot.py"), os.path.join(W, "solar.png"), "2800", "1400", "1040", "760")
+        fd = state()["solarclock"].get("flyout_details") or {}
+        cards = fd.get("cards") or {}
+        check("flyout has daylight progress bar, 2x2 stat cards (Sunrise/Sunset/Daylight/Moon), and moon-phase icon",
+              bool(fd.get("progress_bar")) and bool(fd.get("moon_icon"))
+              and "elapsed" in fd.get("progress_title", "")
+              and set(cards) == {"sunrise", "sunset", "daylight", "moon"}
+              and "Solar noon" in (cards.get("daylight") or ["", ""])[1]
+              and "illuminated" in (cards.get("moon") or ["", ""])[1], fd)
+        sh(sys.executable, os.path.join(HERE, "shot.py"), os.path.join(W, "solar.png"), "2800", "1260", "1040", "900")
         key("Escape")
         check("Esc closes it", wait(lambda: not state()["solarclock"]["flyout"]))
 

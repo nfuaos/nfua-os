@@ -12,7 +12,7 @@ How an app finds the package (the ONE way, see README.md "Finding the library"):
                     os.path.join(pwd.getpwuid(os.getuid()).pw_dir, "<apps>", "nfua-common"))
 """
 
-__version__ = "0.2.52"
+__version__ = "0.2.53"
 API = 1          # raised only when an existing call changes meaning; apps may check `require()`
 
 

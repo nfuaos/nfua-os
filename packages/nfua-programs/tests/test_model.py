@@ -195,6 +195,18 @@ t.ok("xfsettingsd" in (pr.why("xfce4-settings") or "") or "Xfce core" in (pr.why
 t.ok(pr.why("notes-app") is None, "a running APPLICATION does not protect its package")
 t.ok(pr.why("media-player") is None and pr.why("cli-tool") is None, "ordinary programs are not protected")
 t.ok(pr.why("libmulti1:i386") is None, "an unrelated library is not protected")
+# Lockscreen, accounts, and polkit packages must be statically protected even when not running as user UID
+_crit_inv = inventory.Inventory()
+for _cname in ("xsecurelock", "nfua-lockscreen", "accountsservice", "libaccountsservice0", "nfua-accounts",
+               "polkitd", "pkexec", "policykit-1", "polkit-1-auth-agent", "mate-polkit", "libpolkit-agent-1-0",
+               "nfua-polkit-agent"):
+    _crit_inv.pkgs[_cname] = inventory.Pkg(_cname, "1.0", 100, "optional", "no", "admin", "Maint", "", "")
+_crit_pr = protect.Protection(_crit_inv)
+for _cname in list(_crit_inv.pkgs):
+    t.ok(_crit_pr.why(_cname) is not None, "critical package %s is protected in protected.toml" % _cname)
+    _prog = inventory.Program("deb:" + _cname, "deb", _cname, packages=[_cname])
+    _pl = uninstall.plan(_prog, _crit_inv, _crit_pr, 10, {}, [])
+    t.ok(_prog.protected and not _pl.ok, "uninstalling %s is refused" % _cname)
 t.ok(rows["Calculator"].protected and rows["Taskbar"].protected, "the user's shell apps are protected rows")
 t.ok(rows["Claude"].protected, "the Claude app is a protected row")
 t.ok(rows["Video Tool"].protected and "Video Tool" in rows["Video Tool"].protected[0], "a protected folder from the user's own list file")
@@ -462,9 +474,38 @@ t.eq(d["media-player"]["status"], "rc", "removed, configuration kept")
 t.ok("media-player-plugins" not in d, "the dependent package is gone")
 t.ok("libmedia1" in d, "the automatic library was NOT removed (no autoremove)")
 ok, msg = uninstall.purge_check(pl)
-t.ok(ok, "the purge check passes (only the program's own package)", msg)
+t.ok(ok and msg == "", "the purge check passes (only the program's own package)", msg)
+# Multi-package purge where one package has conffiles (rc) and another had none (already gone)
+_mix_pl = uninstall.Plan(inventory.Program("group:media-player,already-gone", "deb", "mix",
+                                           packages=["media-player", "already-gone"]))
+_mix_pl.main = ["media-player", "already-gone"]
+ok_mix, msg_mix = uninstall.purge_check(_mix_pl)
+t.ok(ok_mix and msg_mix == "", "multi-package purge_check succeeds when subset has rc conffiles", msg_mix)
+_mix_step = uninstall.purge_step(_mix_pl)
+t.ok(_mix_step is not None and _mix_step.argv[-1:] == ["media-player"],
+     "purge_step narrows purge to remaining rc packages", _mix_step.argv if _mix_step else None)
+_bad_step = uninstall.Step("Purge", uninstall.apt_argv("purge", ["media-player", "xfwm4"]), root=True, expect=["media-player", "xfwm4"])
+try:
+    uninstall.check_step(_bad_step, _mix_pl, purge=True)
+    t.ok(False, "check_step refuses purge naming non-plan package")
+except uninstall.Refused:
+    t.ok(True, "check_step refuses purge naming non-plan package")
+# Simulated purge touching an unrelated package is still refused
+_orig_sim = uninstall.simulate
+try:
+    uninstall.simulate = lambda verb, names, extra=(): uninstall.Sim(
+        0, "Purg media-player [1.0]\nPurg unrelated-pkg [1.0]\n", "", ["apt-get"])
+    ok_extra, msg_extra = uninstall.purge_check(pl)
+    t.ok(not ok_extra and "unrelated-pkg" in msg_extra, "purge_check refuses when another package would be touched", msg_extra)
+finally:
+    uninstall.simulate = _orig_sim
 rc, out = run(st2[1])
 t.ok(rc == 0 and "Purging configuration files for media-player" in out and "media-player" not in db()["packages"], "the purge step deletes the settings", out)
+# Package with no conffiles left after remove (91.8% of real .deb packages): purge_check skips cleanly without false error
+_noconf_pl = uninstall.Plan(inventory.Program("deb:media-player", "deb", "Media Player", packages=["media-player"]))
+_noconf_pl.main = ["media-player"]
+ok_none, msg_none = uninstall.purge_check(_noconf_pl)
+t.ok(ok_none and bool(msg_none), "purge_check returns ok=True with skip note when no conffiles remain", (ok_none, msg_none))
 last = [c for c in calls("pkexec")][-1]
 t.eq(last["argv"][:2], ["--disable-internal-agent", "/usr/bin/env"], "the root steps ran through pkexec (polkit)")
 t.eq(calls("sudo"), [], "sudo was never called")
@@ -636,9 +677,9 @@ try:
     root2, home2 = os.path.join(work2, "root"), os.path.join(work2, "home")
     shell2 = os.path.join(root2, "usr", "lib", "nfua")
     core_pkgs = [
-        "nfua-actioncenter", "nfua-alttab", "nfua-clipboard", "nfua-cad",
+        "nfua-accounts", "nfua-actioncenter", "nfua-alttab", "nfua-clipboard", "nfua-cad",
         "nfua-desktop", "nfua-taskbar", "nfua-startmenu", "nfua-explorer",
-        "nfua-session", "nfua-lockscreen", "nfua-greeter", "nfua-power",
+        "nfua-session", "nfua-lockscreen", "nfua-greeter", "nfua-polkit-agent", "nfua-power",
         "nfua-osd", "nfua-keys", "nfua-search", "nfua-frames", "nfua-theme",
         "nfua-cursors", "nfua-backgrounds", "nfua-hwsetup", "nfua-boot-splash",
         "nfua-filedialog", "nfua-shell", "nfua-release", "nfua-os-desktop",
@@ -647,7 +688,7 @@ try:
     P2 = {}
     for cp in core_pkgs:
         files = ["/usr/lib/nfua/%s/run.py" % cp]
-        if cp in ("nfua-explorer", "nfua-power", "nfua-search", "nfua-taskbar", "nfua-startmenu"):
+        if cp in ("nfua-accounts", "nfua-explorer", "nfua-power", "nfua-search", "nfua-taskbar", "nfua-startmenu"):
             files.append("/usr/share/applications/%s.desktop" % cp)
         P2[cp] = fixture.pkg("1.0-1", 500, section="x11", origin="NFUA OS",
                              maintainer="NFUA OS Maintainers <dev@nfua.example>", files=files)

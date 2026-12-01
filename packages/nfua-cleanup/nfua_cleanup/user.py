@@ -2,6 +2,7 @@
 
 import os
 import re
+import stat
 import urllib.parse
 
 from nfua_cleanup import base, guard
@@ -73,7 +74,14 @@ class TempFiles(FileCategory):
     min_age_days = 7
     owner_only = True
     keep_dirs = False
-    SKIP = re.compile(r"(\.X\d*-?lock|\.X11-unix|\.ICE-unix|\.XIM-unix|\.font-unix|\.Test-unix|systemd-private-.*)")
+    SKIP = re.compile(
+        r"(\.X\d*-?lock|\.X11-unix|\.ICE-unix|\.XIM-unix|\.font-unix|\.Test-unix|"
+        r"\.xfsm-ICE-.*|systemd-private-.*|"
+        r"\.?com\.google\.Chrome\..*|\.?org\.chromium\.Chromium\..*|"
+        r"\.?com\.brave\.Browser\..*|\.?com\.vivaldi\.Vivaldi\..*|"
+        r"dbus-.*|ssh-.*|tmux-.*)"
+    )
+    SINGLETON_FILES = ("SingletonCookie", "SingletonLock", "SingletonSocket")
 
     def roots(self, ctx):
         return [ctx.at("/tmp"), ctx.at("/var/tmp")]
@@ -85,6 +93,11 @@ class TempFiles(FileCategory):
                     first = path[len(r):].lstrip("/").split("/")[0]
                     if self.SKIP.fullmatch(first):
                         return False
+            if os.path.basename(path) in self.SINGLETON_FILES:
+                return False
+            if not stat.S_ISDIR(st.st_mode) and os.path.lexists(
+                    os.path.join(os.path.dirname(path), "SingletonSocket")):
+                return False
         return super().wanted(ctx, path, st)
 
 
@@ -190,13 +203,19 @@ class BrowserCache(FileCategory):
         if self.kind == "singleton":
             locks = [os.path.join(ctx.config_home(), self.config, "SingletonLock")]
         else:
-            prof = os.path.join(ctx.home, self.config)
+            prof_dirs = [os.path.join(ctx.home, self.config)]
+            xdg_sub = self.config.lstrip(".")
+            if xdg_sub:
+                xdg_prof = os.path.join(ctx.config_home(), xdg_sub)
+                if xdg_prof not in prof_dirs:
+                    prof_dirs.append(xdg_prof)
             locks = []
-            try:
-                for n in sorted(os.listdir(prof)):
-                    locks.append(os.path.join(prof, n, "lock"))
-            except OSError:
-                pass
+            for prof in prof_dirs:
+                try:
+                    for n in sorted(os.listdir(prof)):
+                        locks.append(os.path.join(prof, n, "lock"))
+                except OSError:
+                    pass
         for lk in locks:
             try:
                 target = os.readlink(lk)

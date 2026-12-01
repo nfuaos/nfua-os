@@ -146,8 +146,10 @@ class TerminalPane(Gtk.Box):
 
     def spawn(self, cwd=None, argv=None):
         """Spawn the shell or command asynchronously via Vte.Terminal.spawn_async."""
-        work_dir = cwd if cwd and os.path.isdir(cwd) else os.path.expanduser("~")
+        home = os.path.expanduser("~")
+        work_dir = cwd if (cwd and os.path.isdir(cwd) and os.access(cwd, os.X_OK)) else home
         cmd = list(argv) if argv else [default_shell()]
+        self._spawn_retry = (work_dir != home, cmd)
         flags = GLib.SpawnFlags.SEARCH_PATH
         self.vte.spawn_async(
             pty_flags=Vte.PtyFlags.DEFAULT,
@@ -163,10 +165,16 @@ class TerminalPane(Gtk.Box):
 
     def _on_spawn_done(self, _vte, pid, error, *_user_data):
         if error:
+            can_retry, cmd = getattr(self, "_spawn_retry", (False, None))
+            if can_retry:
+                self._spawn_retry = (False, None)
+                self.spawn(cwd=os.path.expanduser("~"), argv=cmd)
+                return
             msg = "\r\n[nfua-terminal: failed to start process: %s]\r\n" % error.message
             self.vte.feed(msg.encode("utf-8"))
             self.child_pid = -1
         else:
+            self._spawn_retry = (False, None)
             self.child_pid = int(pid)
 
     def _on_child_exited(self, _vte, _status):
@@ -263,17 +271,16 @@ class TerminalPane(Gtk.Box):
             from nfua_common import restart
             restart.launch(argv, env=scale.child_env())
             return
-        if self.has_foreground_child():
-            if cheatsheet.open_in_notepad(file_path) is not None:
-                return
-            self._notify_info(
-                "Terminal Busy",
-                "A command is currently running in this pane. Exit it before running the CLI editor.",
-            )
+        open_tab = self.callbacks.get("on_open_command_tab")
+        if open_tab:
+            open_tab(argv, cwd=self.current_dir())
             return
-        cmd_line = " " + " ".join(shlex.quote(a) for a in argv) + "\n"
-        self.vte.feed_child(cmd_line.encode("utf-8"))
-        self.vte.grab_focus()
+        if cheatsheet.open_in_notepad(file_path) is not None:
+            return
+        self._notify_info(
+            "Cannot Open Editor",
+            "No dedicated tab handler is available to launch the CLI editor safely.",
+        )
 
     def _notify_info(self, title, body):
         parent = self.get_toplevel()

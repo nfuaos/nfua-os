@@ -1584,8 +1584,6 @@ def rotation_kind(pic):
         return "tiff"
     if f in LOSSLESS_WRITE:
         return "lossless"
-    if f == "gif":
-        return "lossless"
     if f == "webp":
         return "lossless" if _webp_lossless(pic.path) else "lossy"
     if f in LOSSY_WRITE:
@@ -1602,19 +1600,67 @@ def describe_kind(pic):
 
 
 def _webp_lossless(path):
+    import struct
     try:
         with open(path, "rb") as f:
-            head = f.read(64)
+            head = f.read(12)
+            if len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+                return False
+            for _ in range(64):
+                ch = f.read(8)
+                if len(ch) < 8:
+                    break
+                cid, clen = struct.unpack("<4sI", ch)
+                if cid == b"VP8L":
+                    return True
+                if cid in (b"VP8 ", b"ANIM", b"ANMF"):
+                    return False
+                if clen > 256 * 1024 * 1024:
+                    break
+                f.seek(clen + (clen & 1), os.SEEK_CUR)
     except OSError:
         return False
-    return b"VP8L" in head[:40] and b"VP8 " not in head[:40]
+    return False
+
+
+def _write_rgba_bmp(path, img):
+    """Write a 32-bit BGRA BMP with BITMAPV4HEADER so straight RGBA alpha is preserved."""
+    import struct
+    img = img.convertToFormat(QImage.Format.Format_ARGB32)
+    w, h = img.width(), img.height()
+    bpl = img.bytesPerLine()
+    row_bytes = w * 4
+    ptr = img.constBits()
+    ptr.setsize(img.sizeInBytes())
+    mv = memoryview(ptr)
+    pix_off = 122
+    img_size = row_bytes * h
+    fh = struct.pack("<2sIHHI", b"BM", pix_off + img_size, 0, 0, pix_off)
+    v4 = struct.pack(
+        "<IiiHHIIIIIIIIII4s",
+        108, w, h, 1, 32, 3, img_size, 2835, 2835, 0, 0,
+        0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000, b"BGRs",
+    ) + b"\x00" * 48
+    with open(path, "wb") as f:
+        f.write(fh)
+        f.write(v4)
+        for y in range(h - 1, -1, -1):
+            start = y * bpl
+            f.write(mv[start:start + row_bytes])
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def rewrite_turned(path, fmt, q, lossless):
     """Save the picture again, turned clockwise q times (pixels as they are: depth,
     palette, ICC profile and text kept by Qt's writers)."""
-    r = QImageReader(path)
+    if fmt == "gif":
+        raise OSError("GIF files cannot be saved turned.")
+    target = os.path.realpath(path)
+    r = QImageReader(target)
     r.setAutoTransform(True)
+    if r.imageCount() > 1 or r.supportsAnimation():
+        raise OSError("Animated or multi-page files cannot be saved turned.")
     img = r.read()
     if img.isNull():
         raise OSError(r.errorString())
@@ -1624,24 +1670,27 @@ def rewrite_turned(path, fmt, q, lossless):
     out.setColorSpace(img.colorSpace())
     for k, v in texts.items():
         out.setText(k, v)
-    d, name = os.path.split(path)
+    d, name = os.path.split(target)
     tmp = os.path.join(d, f".{name}.{os.getpid()}.pvtmp")
-    w = QImageWriter(tmp, fmt.encode())
-    if fmt == "webp" and lossless:
-        w.setQuality(100)
-    elif not lossless:
-        w.setQuality(95)
     try:
-        if not w.write(out):
-            raise OSError(w.errorString())
-        with open(tmp, "rb") as f:
-            os.fsync(f.fileno())
+        if fmt == "bmp" and out.hasAlphaChannel():
+            _write_rgba_bmp(tmp, out)
+        else:
+            w = QImageWriter(tmp, fmt.encode())
+            if fmt == "webp" and lossless:
+                w.setQuality(100)
+            elif not lossless:
+                w.setQuality(95)
+            if not w.write(out):
+                raise OSError(w.errorString())
+            with open(tmp, "rb") as f:
+                os.fsync(f.fileno())
         try:
-            shutil.copymode(path, tmp)
+            shutil.copymode(target, tmp)
         except OSError:
             pass
-        meta.copy_xattrs(path, tmp)
-        os.replace(tmp, path)
+        meta.copy_xattrs(target, tmp)
+        os.replace(tmp, target)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)

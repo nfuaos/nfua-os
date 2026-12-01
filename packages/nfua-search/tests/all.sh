@@ -58,7 +58,8 @@ layout_cases() {   # the real flyout Full / Compact (flyout.layout, Wave A item 
 }
 for t in $WANT; do
     case $t in
-    daemon)        count test_daemon.py "$(nfua_noscreen python3 tests/test_daemon.py 2>&1)" ;;
+    daemon)        count test_daemon.py "$(nfua_noscreen python3 tests/test_daemon.py 2>&1)"
+                   count test_perf_search.py "$(nfua_noscreen python3 tests/test_perf_search.py 2>&1)" ;;
     explorer-hook) explorer_clean && count test_explorer_hook.py "$(nfua_offscreen python3 tests/test_explorer_hook.py 2>&1)" ;;
     explorer-ui)   explorer_clean && count test_explorer_ui.py "$(nfua_offscreen python3 tests/test_explorer_ui.py 2>&1)" ;;
     flyout|pin|pause)

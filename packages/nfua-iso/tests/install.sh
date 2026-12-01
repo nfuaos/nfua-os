@@ -1,12 +1,30 @@
 #!/bin/bash
-# Install test (slow, needs the built ISO): FIRMWARE = uefi | secureboot | bios.
-#   1 boot the ISO with a fresh 40 GB throwaway disk, the installer opens by itself
-#     (nfua.test=install) and is driven by keys sent into the VM over QMP
+# Install test (slow, needs the built ISO): [FIRMWARE] [--disk-gb N]
+# FIRMWARE = uefi | secureboot | bios (default uefi); --disk-gb N defaults to 40 (20+ supported).
+#   1 boot the ISO with a fresh throwaway disk, the installer opens by itself
+#     (nfua.test=install) and is driven by QMP keys/clicks sent into the VM
 #   2 boot the installed disk alone (the login screen must come up)
 #   3 boot the ISO again with that disk (nfua.test=inspect) and check the installed layout
 # Test account inside the throwaway VM only: "Test User" / login testu.
 set -u
-fw="${1:-uefi}"
+fw="uefi"
+disk_gb="${NFUA_INSTALL_DISK_GB:-40}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --disk-gb)
+            disk_gb="${2:-}"
+            shift 2 || { echo "tests/install.sh: --disk-gb needs a number" >&2; exit 2; } ;;
+        --disk-gb=*)
+            disk_gb="${1#--disk-gb=}"
+            shift ;;
+        uefi|secureboot|bios)
+            fw="$1"
+            shift ;;
+        *)
+            echo "tests/install.sh: unknown argument '$1' (expected uefi|secureboot|bios or --disk-gb N)" >&2
+            exit 2 ;;
+    esac
+done
 here="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$here" || exit 1
 if [ -z "${NFUA_ISO_BUILD:-}" ] && [ ! -d "$here/build" ]; then
@@ -21,9 +39,9 @@ bad()  { echo "FAIL $1"; fail=$((fail + 1)); }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 pw="nfua-test"
 
-./nfua-iso qemu --firmware "$fw" --name "$run" --disk-gb 40 --memory 6144 --serial-edit \
+./nfua-iso qemu --firmware "$fw" --name "$run" --disk-gb "$disk_gb" --memory 6144 --serial-edit \
     --kernel-args " nfua.test=install" --seconds 480 \
-    --key 95:alt+n --key 105:alt+n --key 115:alt+n --key 128:alt+n \
+    --key 95:alt+n --key 105:alt+n --key 115:alt+n --click 120:655,331 --key 128:alt+n \
     --key "135:'Test User'" --key 140:tab --key 140.5:tab --key 141:tab --key "143:'$pw'" \
     --key 146:tab --key "147:'$pw'" --key 152:alt+n --key 165:alt+i --key 172:alt+i \
     --shots 125,160,170,300,480 > "$D.install.out" 2>&1

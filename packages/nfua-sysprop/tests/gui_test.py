@@ -871,10 +871,79 @@ def protection():
 
 def remote():
     P.show_tab("remote")
-    pg = P.pages["remote"]
-    from PyQt6.QtWidgets import QAbstractButton
-    t.ok(all(not b.isEnabled() for b in pg.findChildren(QAbstractButton)), "Remote: everything greyed")
+    t.ok(until(lambda: P.remote_st is not None), "Remote: state loaded")
+    t.ok(P.sunshine_missing_box.isVisible() and not P.sunshine_installed_box.isVisible(),
+         "Remote (missing): install Sunshine prompt shown")
+    t.ok("Not installed" in P.sunshine_status.text(), "Remote (missing): Sunshine not installed")
+    t.ok(P.sunshine_install_btn.isEnabled() and P.moonlight_btn.isEnabled(),
+         "Remote (missing): Install Sunshine / Moonlight enabled")
+    t.ok(not P.remote_services_btn.isEnabled(), "Remote (missing): Services button disabled when no SSH/xrdp")
+    n_inst = len(tool_calls("nfua-install"))
+    P.sunshine_install_btn.click()
+    t.ok(until(lambda: len(tool_calls("nfua-install")) >= n_inst + 1), "Install Sunshine launches nfua-install")
+    c_sun = tool_calls("nfua-install")[-1]
+    t.eq(c_sun["argv"], ["--page", "browse", "--entry", "sunshine"], "exact args for Sunshine entry")
+    t.ok(not c_sun["env_has_agent"] and not c_sun["env_has_sysprop"], "nfua-install receives clean stripped env", c_sun)
+    P.moonlight_btn.click()
+    t.ok(until(lambda: len(tool_calls("nfua-install")) >= n_inst + 2), "Install Moonlight launches nfua-install")
+    t.eq(tool_calls("nfua-install")[-1]["argv"], ["--page", "browse", "--entry", "moonlight"],
+         "exact args for Moonlight entry")
     grab(P, "tab-remote")
+
+    # Installed state: Flatpak Sunshine + Moonlight + user sunshine.service + system ssh.service
+    fp_file = os.path.join(guienv.STATE, "flatpak-apps.txt")
+    units_path = os.path.join(FX.work, "units.json")
+    orig_units = open(units_path).read()
+    try:
+        with open(fp_file, "w") as f:
+            f.write(sysinfo.SUNSHINE_FLATPAK + "\n" + sysinfo.MOONLIGHT_FLATPAK + "\n")
+        u = json.loads(orig_units)
+        u["user"]["sunshine.service"] = {
+            "Description": "Sunshine game streaming host", "LoadState": "loaded",
+            "ActiveState": "inactive", "SubState": "dead", "UnitFileState": "disabled",
+        }
+        u["system"]["ssh.service"] = {
+            "Description": "OpenBSD Secure Shell server", "LoadState": "loaded",
+            "ActiveState": "active", "SubState": "running", "UnitFileState": "enabled",
+        }
+        with open(units_path, "w") as f:
+            json.dump(u, f, indent=1)
+        P.refresh_remote()
+        t.ok(until(lambda: P.sunshine_installed_box.isVisible() and not P.sunshine_missing_box.isVisible()),
+             "Remote (installed): Sunshine controls shown")
+        t.ok("Stopped" in P.sunshine_status.text() and P.sunshine_toggle.text() == "S&tart Sunshine",
+             "Remote (installed): Sunshine stopped", P.sunshine_status.text())
+        t.eq(P.moonlight_btn.text(), "&Open Moonlight", "Remote (installed): Open Moonlight button")
+        t.ok("OpenSSH server: Running" in P.remote_classic_status.text() and P.remote_services_btn.isEnabled(),
+             "Remote (installed): OpenSSH Running and Services button enabled", P.remote_classic_status.text())
+        P.sunshine_toggle.click()
+        t.ok(until(lambda: "Running" in P.sunshine_status.text() and P.sunshine_toggle.text() == "S&top Sunshine"),
+             "Start Sunshine -> Running", P.sunshine_status.text())
+        P.sunshine_autostart.click()
+        t.ok(until(lambda: any(c.get("method") == "EnableUnitFiles" and c.get("files") == ["sunshine.service"]
+                               for c in FX.stand_in_calls())), "Start at login -> EnableUnitFiles")
+        P.sunshine_webui.click()
+        t.ok(until(lambda: tool_calls("xdg-open")), "Pairing Web UI opens xdg-open")
+        t.eq(tool_calls("xdg-open")[-1]["argv"], [sysinfo.SUNSHINE_WEBUI_URL], "exact Pairing Web UI URL")
+        P.sunshine_fw.click()
+        t.ok(until(lambda: tool_calls("nfua-firewall")), "Private Firewall launches nfua-firewall")
+        t.eq(tool_calls("nfua-firewall")[-1]["argv"],
+             ["--page", "apps", "--allow-port", sysinfo.SUNSHINE_FIREWALL_PORTS, "--name", "Sunshine"],
+             "exact nfua-firewall args")
+        P.moonlight_btn.click()
+        t.ok(until(lambda: any(c["argv"][:2] == ["run", sysinfo.MOONLIGHT_FLATPAK] for c in tool_calls("flatpak"))),
+             "Open Moonlight runs flatpak com.moonlight_stream.Moonlight")
+        P.remote_services_btn.click()
+        t.ok(until(lambda: tool_calls("nfua-services")), "Services launches nfua-services")
+        t.eq(tool_calls("nfua-services")[-1]["argv"], ["--select", "ssh.service"], "selects ssh.service")
+        grab(P, "tab-remote-installed")
+    finally:
+        if os.path.exists(fp_file):
+            os.unlink(fp_file)
+        with open(units_path, "w") as f:
+            f.write(orig_units)
+        P.refresh_remote()
+        until(lambda: P.sunshine_missing_box.isVisible())
 
 
 # --------------------------------------------------------------------------- the light look

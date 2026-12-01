@@ -117,6 +117,7 @@ REAL_WATCH = [
     os.path.join(REAL_HOME, ".config/qt6ct/qt6ct.conf"),
     os.path.join(REAL_HOME, ".config/xfce4/helpers.rc"),
     os.path.join(REAL_HOME, ".local/state/nfua/session"),
+    os.path.join(REAL_HOME, ".local/share/keyrings"),
 ] + [os.path.join(REAL_HOME, ".config/xfce4/xfconf/xfce-perchannel-xml", c + ".xml")
      for c in ("accessibility", "xfce4-session", "xfwm4", "xsettings", "xfce4-keyboard-shortcuts")]
 
@@ -1694,6 +1695,269 @@ def t_environment_d(d):
               "%d %r %r" % (r.returncode, (got.get("EDITOR"), got.get("VISUAL")), r.stderr))
 
 
+def t_autologin_keyring(d):
+    """B5: autologin keyring pre-initialization, existing-keyring preservation, harness gating, and PAM check."""
+    import pwd
+    me = pwd.getpwuid(os.getuid()).pw_name
+    starter = os.path.join(d, STARTER)
+
+    def run_kr(name, lightdm_files=None, acct_body=None, pre_files=None, args=(), extra_env=None, big_ram=True):
+        case = tempfile.mkdtemp(prefix="kr-%s-" % name, dir=TMP)
+        home = os.path.join(case, "home")
+        root = os.path.join(case, "root")
+        os.makedirs(os.path.join(root, "proc"))
+        os.makedirs(home)
+        kb = 16 * 1024 * 1024 if big_ram else 3 * 1024 * 1024
+        with open(os.path.join(root, "proc/meminfo"), "w") as f:
+            f.write("MemTotal:       %d kB\nMemFree:         100000 kB\n" % kb)
+        for rel, body in (lightdm_files or {}).items():
+            p = os.path.join(root, rel.lstrip("/"))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(body)
+        if acct_body is not None:
+            p = os.path.join(root, "var/lib/AccountsService/users", me)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(acct_body)
+        kr = os.path.join(home, ".local/share/keyrings")
+        if pre_files:
+            os.makedirs(kr, mode=0o700, exist_ok=True)
+            for fname, body in pre_files.items():
+                p = os.path.join(kr, fname)
+                with open(p, "w") as f:
+                    f.write(body)
+                os.chmod(p, 0o600)
+        e = {"PATH": "/usr/bin:/bin", "HOME": home, "XDG_DATA_HOME": os.path.join(home, ".local/share"),
+             "NFUA_SYSROOT": root, "LANG": "C.UTF-8"}
+        if extra_env:
+            e.update(extra_env)
+        r = subprocess.run([starter] + list(args), capture_output=True, text=True, env=e, timeout=60)
+        return r, home, kr, root, e
+
+    # 1. Active autologin via lightdm.conf creates 0700 dir + 0600 passwordless login.keyring + default
+    r, home, kr, _root, e1 = run_kr(
+        "active",
+        lightdm_files={"etc/lightdm/lightdm.conf": "[LightDM]\n[Seat:*]\nautologin-user=%s\n" % me},
+    )
+    lp, dp = os.path.join(kr, "login.keyring"), os.path.join(kr, "default")
+    check("keyring (autologin active, 16 GiB): exit 0 and initialized login.keyring + default",
+          r.returncode == 0 and os.path.isfile(lp) and os.path.isfile(dp)
+          and (os.stat(kr).st_mode & 0o777) == 0o700
+          and (os.stat(lp).st_mode & 0o777) == 0o600
+          and (os.stat(dp).st_mode & 0o777) == 0o600
+          and read(dp).strip() == "login",
+          "%d %r %r" % (r.returncode, r.stderr, files_under(home)))
+    lt = read(lp)
+    check("keyring: login.keyring is unlocked passwordless format (display-name=login, lock-on-idle=false)",
+          "[keyring]" in lt and "display-name=login" in lt and "lock-on-idle=false" in lt and "lock-after=false" in lt,
+          lt)
+
+    # 2. Idempotent second run leaves existing login.keyring untouched and silent
+    h_before = sha(lp)
+    r2 = subprocess.run([starter], capture_output=True, text=True, env=e1, timeout=60)
+    check("keyring: second run keeps existing login.keyring unchanged and silent",
+          r2.returncode == 0 and sha(lp) == h_before and not r2.stderr, "%r %r" % (r2.stderr, sha(lp)))
+
+    # 3. Overridden/cleared autologin in lightdm.conf wins over conf.d -> no keyring created
+    r_clr, h_clr, _, _, _ = run_kr(
+        "cleared",
+        lightdm_files={
+            "etc/lightdm/lightdm.conf.d/10-auto.conf": "[Seat:*]\nautologin-user=%s\n" % me,
+            "etc/lightdm/lightdm.conf": "[Seat:*]\nautologin-user=\n",
+        },
+    )
+    check("keyring: autologin-user= in lightdm.conf clears conf.d -> nothing created",
+          r_clr.returncode == 0 and files_under(h_clr) == [] and not r_clr.stderr,
+          "%r %r" % (files_under(h_clr), r_clr.stderr))
+
+    # 4. Autologin for a different user -> nothing created
+    r_oth, h_oth, _, _, _ = run_kr(
+        "other-user",
+        lightdm_files={"etc/lightdm/lightdm.conf": "[Seat:*]\nautologin-user=%s_other\n" % me},
+    )
+    check("keyring: autologin for another user -> nothing created",
+          r_oth.returncode == 0 and files_under(h_oth) == [] and not r_oth.stderr,
+          str(files_under(h_oth)))
+
+    # 5. Non-autologin (commented out) -> nothing created
+    r_off, h_off, _, _, _ = run_kr(
+        "off",
+        lightdm_files={"etc/lightdm/lightdm.conf": "[Seat:*]\n#autologin-user=%s\n" % me},
+    )
+    check("keyring: commented autologin-user (password login) -> nothing created",
+          r_off.returncode == 0 and files_under(h_off) == [], str(files_under(h_off)))
+
+    # 6. AccountsService AutomaticLoginEnable=true fallback when lightdm.conf sets no autologin-user
+    r_as, h_as, kr_as, _, _ = run_kr(
+        "acct",
+        lightdm_files={"etc/lightdm/lightdm.conf": "[LightDM]\n[Seat:*]\nuser-session=nfua\n"},
+        acct_body="[User]\nAutomaticLoginEnable=true\n",
+    )
+    check("keyring: AccountsService fallback initializes keyring when LightDM has no autologin-user",
+          r_as.returncode == 0 and os.path.isfile(os.path.join(kr_as, "login.keyring"))
+          and read(os.path.join(kr_as, "default")).strip() == "login", r_as.stderr)
+
+    # 7. Existing login.keyring or custom default keyring is NEVER altered
+    sentinel = "[keyring]\ndisplay-name=login\ncustom-encrypted=1\n"
+    r_ex, _, kr_ex, _, _ = run_kr(
+        "existing",
+        lightdm_files={"etc/lightdm/lightdm.conf": "[Seat:*]\nautologin-user=%s\n" % me},
+        pre_files={"login.keyring": sentinel},
+    )
+    check("keyring: existing login.keyring is never modified (even without default file)",
+          r_ex.returncode == 0 and read(os.path.join(kr_ex, "login.keyring")) == sentinel
+          and not os.path.exists(os.path.join(kr_ex, "default")), r_ex.stderr)
+
+    r_cust, _, kr_cust, _, _ = run_kr(
+        "custom-default",
+        lightdm_files={"etc/lightdm/lightdm.conf": "[Seat:*]\nautologin-user=%s\n" % me},
+        pre_files={"default": "work", "work.keyring": "[keyring]\ndisplay-name=work\n"},
+    )
+    check("keyring: existing custom default keyring is never altered",
+          r_cust.returncode == 0 and not os.path.exists(os.path.join(kr_cust, "login.keyring"))
+          and read(os.path.join(kr_cust, "default")) == "work", r_cust.stderr)
+
+    # 8. user.keystore alone (no *.keyring) still allows creating login.keyring + default
+    r_ks, _, kr_ks, _, _ = run_kr(
+        "keystore",
+        lightdm_files={"etc/lightdm/lightdm.conf": "[Seat:*]\nautologin-user=%s\n" % me},
+        pre_files={"user.keystore": "trust-data"},
+    )
+    check("keyring: user.keystore alone does not block login.keyring creation",
+          r_ks.returncode == 0 and os.path.isfile(os.path.join(kr_ks, "login.keyring"))
+          and read(os.path.join(kr_ks, "user.keystore")) == "trust-data", r_ks.stderr)
+
+    # 9. --dry-run writes nothing
+    r_dry, h_dry, _, _, _ = run_kr(
+        "dry",
+        lightdm_files={"etc/lightdm/lightdm.conf": "[Seat:*]\nautologin-user=%s\n" % me},
+        args=["--dry-run"],
+    )
+    check("keyring: --dry-run prints plan and writes nothing",
+          r_dry.returncode == 0 and "would initialize unlocked default keyring" in r_dry.stderr
+          and files_under(h_dry) == [], "%r %r" % (r_dry.stderr, files_under(h_dry)))
+
+    # 10. Test harness / automation gating: missing NFUA_SYSROOT or real home target is blocked
+    case_g = tempfile.mkdtemp(prefix="kr-gate-", dir=TMP)
+    home_g = os.path.join(case_g, "home")
+    os.makedirs(home_g)
+    for gvar in ({"NFUA_HARNESS": "1"}, {"QT_QPA_PLATFORM": "offscreen"}):
+        eg = {"PATH": "/usr/bin:/bin", "HOME": home_g, "XDG_DATA_HOME": os.path.join(home_g, ".local/share"),
+              "LANG": "C.UTF-8", **gvar}
+        rg = subprocess.run([starter], capture_output=True, text=True, env=eg, timeout=60)
+        check("keyring gate (%s without NFUA_SYSROOT): skipped, writes nothing" % next(iter(gvar)),
+              rg.returncode == 0 and files_under(home_g) == [], "%r %r" % (files_under(home_g), rg.stderr))
+    # Also test real-home guard via direct import of _keyring_gate (never touching real HOME)
+    gate_code = (
+        "import importlib.machinery, importlib.util, os\n"
+        "loader = importlib.machinery.SourceFileLoader('sess', %r)\n"
+        "spec = importlib.util.spec_from_loader('sess', loader)\n"
+        "m = importlib.util.module_from_spec(spec); loader.exec_module(m)\n"
+        "os.environ['NFUA_HARNESS'] = '1'\n"
+        "os.environ['NFUA_SYSROOT'] = '/tmp/fake-sysroot'\n"
+        "print('REAL:', bool(m._keyring_gate(os.path.join(%r, '.local/share/keyrings'))))\n"
+        "print('FAKE:', m._keyring_gate(%r))\n"
+    ) % (starter, REAL_HOME, os.path.join(home_g, ".local/share/keyrings"))
+    rg2 = run([sys.executable, "-I", "-B", "-c", gate_code])
+    check("keyring gate: blocks real-home target even when NFUA_SYSROOT is set, allows fake home",
+          rg2.returncode == 0 and "REAL: True" in rg2.stdout and "FAKE: None" in rg2.stdout,
+          rg2.stdout + rg2.stderr)
+    lib = signin_library()
+    if lib is not None:
+        r_keys = run([sys.executable, "-I", "-B", "-c",
+                      "import sys, json; sys.path.insert(0, %r); from nfua_common import automation; "
+                      "print(json.dumps({'keys': automation.keys(), 'tree': automation.agent_in_tree()}))" % lib])
+        info = json.loads(r_keys.stdout) if r_keys.returncode == 0 and r_keys.stdout.strip() else {}
+        akeys = info.get("keys", [])
+        ea = {"PATH": "/usr/bin:/bin", "HOME": home_g, "XDG_DATA_HOME": os.path.join(home_g, ".local/share"),
+              "LANG": "C.UTF-8", "PYTHONPATH": lib}
+        ea.update({k: os.environ[k] for k in akeys if k in os.environ})
+        ra = subprocess.run([sys.executable, "-B", starter], capture_output=True, text=True, env=ea, timeout=60)
+        check("keyring gate (automation env without NFUA_SYSROOT): skipped, writes nothing",
+              ra.returncode == 0 and files_under(home_g) == [], "%r %r" % (files_under(home_g), ra.stderr))
+
+        # Run WITHOUT agent env vars and WITH PYTHONPATH=nfua-common so _in_automation() exercises agent_in_tree()
+        case_lib = tempfile.mkdtemp(prefix="kr-lib-", dir=TMP)
+        home_lib = os.path.join(case_lib, "home")
+        root_lib = os.path.join(case_lib, "root")
+        os.makedirs(os.path.join(root_lib, "proc"))
+        os.makedirs(os.path.join(root_lib, "etc/lightdm"))
+        os.makedirs(home_lib)
+        with open(os.path.join(root_lib, "proc/meminfo"), "w") as f:
+            f.write("MemTotal:       16777216 kB\nMemFree:         100000 kB\n")
+        with open(os.path.join(root_lib, "etc/lightdm/lightdm.conf"), "w") as f:
+            f.write("[Seat:*]\nautologin-user=%s\n" % me)
+        e_notree_env = {"PATH": "/usr/bin:/bin", "HOME": home_lib,
+                        "XDG_DATA_HOME": os.path.join(home_lib, ".local/share"),
+                        "NFUA_SYSROOT": root_lib, "LANG": "C.UTF-8", "PYTHONPATH": lib}
+        rl = subprocess.run([sys.executable, "-B", starter], capture_output=True, text=True, env=e_notree_env, timeout=60)
+        check("keyring (with nfua_common, no agent env vars, isolated NFUA_SYSROOT + fake HOME): agent_in_tree() works cleanly",
+              rl.returncode == 0 and "TypeError" not in rl.stderr
+              and os.path.isfile(os.path.join(home_lib, ".local/share/keyrings/login.keyring"))
+              and os.path.isfile(os.path.join(home_lib, ".local/share/keyrings/default")),
+              "%d %r" % (rl.returncode, rl.stderr))
+        if info.get("tree") is not None:
+            home_g2 = os.path.join(case_lib, "home-no-sysroot")
+            os.makedirs(home_g2)
+            e_nosys = {"PATH": "/usr/bin:/bin", "HOME": home_g2,
+                       "XDG_DATA_HOME": os.path.join(home_g2, ".local/share"),
+                       "LANG": "C.UTF-8", "PYTHONPATH": lib}
+            rns = subprocess.run([sys.executable, "-B", starter], capture_output=True, text=True, env=e_nosys, timeout=60)
+            check("keyring gate (agent_in_tree active, no agent env vars, no NFUA_SYSROOT): skipped, writes nothing",
+                  rns.returncode == 0 and "TypeError" not in rns.stderr and files_under(home_g2) == [],
+                  "%r %r" % (files_under(home_g2), rns.stderr))
+
+    # 11. End-to-end Secret Service test in isolated dbus-run-session (no gcr-prompter popup!)
+    if all(shutil.which(cmd) for cmd in ("dbus-run-session", "gdbus", "secret-tool", "gnome-keyring-daemon")):
+        r_e2e, h_e2e, _kr_e2e, _root_e2e, _e_e2e = run_kr(
+            "e2e",
+            lightdm_files={"etc/lightdm/lightdm.conf": "[Seat:*]\nautologin-user=%s\n" % me},
+        )
+        run_dir = tempfile.mkdtemp(prefix="nfkr-", dir="/tmp")
+        os.chmod(run_dir, 0o700)
+        try:
+            e_bus = {
+                "PATH": "/usr/bin:/bin", "HOME": h_e2e,
+                "XDG_DATA_HOME": os.path.join(h_e2e, ".local/share"),
+                "XDG_CONFIG_HOME": os.path.join(h_e2e, ".config"),
+                "XDG_RUNTIME_DIR": run_dir, "LANG": "C.UTF-8",
+            }
+            script = (
+                "set -e\n"
+                "gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets "
+                "--method org.freedesktop.Secret.Service.ReadAlias default\n"
+                "gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets "
+                "--method org.freedesktop.Secret.Service.Unlock \"[objectpath '/org/freedesktop/secrets/collection/login']\"\n"
+                "gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets/collection/login "
+                "--method org.freedesktop.DBus.Properties.Get org.freedesktop.Secret.Collection Locked\n"
+                "printf 'browser-secret' | secret-tool store --label='Browser Safe Storage' application browser_test\n"
+                "echo GOT=$(secret-tool lookup application browser_test)\n"
+            )
+            rb = subprocess.run(["dbus-run-session", "--", "sh", "-c", script],
+                                env=e_bus, capture_output=True, text=True, timeout=30)
+            check("keyring e2e (dbus-run-session + secret-tool): unlocks without prompt and stores/reads secrets",
+                  r_e2e.returncode == 0 and rb.returncode == 0
+                  and "/org/freedesktop/secrets/collection/login" in rb.stdout
+                  and "(<false>,)" in rb.stdout and "GOT=browser-secret" in rb.stdout,
+                  "%s\n%s" % (rb.stdout, rb.stderr))
+        finally:
+            shutil.rmtree(run_dir, ignore_errors=True)
+    else:
+        print("SKIP keyring e2e (dbus-run-session / gdbus / secret-tool / gnome-keyring-daemon not installed)")
+
+    # 12. PAM verification on host (read-only): /etc/pam.d/lightdm unlocks password logins
+    pam_lightdm = "/etc/pam.d/lightdm"
+    if os.path.isfile(pam_lightdm):
+        pam_txt = read(pam_lightdm)
+        has_auth = re.search(r"^\s*-?auth\s+.*\bpam_gnome_keyring\.so\b", pam_txt, re.M) is not None
+        has_sess = re.search(r"^\s*-?session\s+.*\bpam_gnome_keyring\.so\b.*\bauto_start\b", pam_txt, re.M) is not None
+        check("PAM (/etc/pam.d/lightdm, read-only): auth + session pam_gnome_keyring.so auto_start present",
+              has_auth and has_sess, pam_txt)
+    else:
+        print("SKIP /etc/pam.d/lightdm not present")
+
+
 def t_real_untouched():
     after = fingerprint()
     diff = [p for p in REAL_WATCH if BEFORE[p] != after[p]]
@@ -1732,6 +1996,7 @@ def main():
         t_touchpad(d)
         t_xsession_helpers(d)
         t_environment_d(d)
+        t_autologin_keyring(d)
     except Exception as e:      # noqa: BLE001  (one line, no traceback: the harness counts it)
         import traceback
         tb = traceback.extract_tb(e.__traceback__)[-1]

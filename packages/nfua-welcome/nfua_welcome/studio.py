@@ -14,6 +14,8 @@ import shutil
 import tempfile
 import zipfile
 
+from nfua_common import paths
+
 from . import safety
 
 KEEP_PRESET = ""
@@ -64,7 +66,7 @@ DEFAULT_WALLPAPER_ID = "nfua-midnight-silk-4k"
 
 def wallpaper_dirs():
     dirs = []
-    env_dir = os.environ.get("NFUA_WELCOME_BACKGROUNDS")
+    env_dir = paths.test_env("NFUA_WELCOME_BACKGROUNDS")
     if env_dir:
         dirs.append(env_dir)
     dirs.append("/usr/share/backgrounds/nfua")
@@ -320,7 +322,7 @@ def build(choice, folder):
 
 
 def _tempdir():
-    base = os.environ.get("NFUA_WELCOME_FENCE") if safety.in_harness() else None
+    base = paths.test_env("NFUA_WELCOME_FENCE") or None if safety.in_harness() else None
     return tempfile.mkdtemp(prefix="nfua-welcome-look-", dir=base)
 
 

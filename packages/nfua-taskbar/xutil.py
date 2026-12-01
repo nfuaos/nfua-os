@@ -16,6 +16,7 @@ _x.XDefaultRootWindow.argtypes = [c_void_p]
 _x.XInternAtom.restype = c_ulong
 _x.XInternAtom.argtypes = [c_void_p, c_char_p, c_int]
 _x.XChangeProperty.argtypes = [c_void_p, c_ulong, c_ulong, c_ulong, c_int, c_int, c_void_p, c_int]
+_x.XDeleteProperty.argtypes = [c_void_p, c_ulong, c_ulong]
 _x.XGetWindowProperty.argtypes = [c_void_p, c_ulong, c_ulong, c_long, c_long, c_int, c_ulong,
                                   POINTER(c_ulong), POINTER(c_int), POINTER(c_ulong),
                                   POINTER(c_ulong), POINTER(c_void_p)]
@@ -216,6 +217,10 @@ class X:
         _x.XChangeProperty(self.d, xid, self.atom(prop), self.atom("CARDINAL"), 32, 0, arr, len(values))
         _x.XFlush(self.d)
 
+    def delete_property(self, xid, prop):
+        _x.XDeleteProperty(self.d, xid, self.atom(prop))
+        _x.XFlush(self.d)
+
     def _get(self, xid, prop, length=4096):
         t, f, n, rest, data = c_ulong(), c_int(), c_ulong(), c_ulong(), c_void_p()
         r = _x.XGetWindowProperty(self.d, xid, self.atom(prop), 0, length, 0, 0,
@@ -340,14 +345,19 @@ class X:
         _x.XFlush(self.d)
         return b
 
-    def set_strut(self, xid, edge, size, start, end):
+    def set_strut(self, xid, edge, size, start, end, legacy_size=None):
         """Reserve `size` screen px along one edge of the screen, from start to end on that edge."""
         i = {"left": 0, "right": 1, "top": 2, "bottom": 3}[edge]
-        strut, partial = [0, 0, 0, 0], [0] * 12
-        strut[i] = partial[i] = int(size)
+        partial = [0] * 12
+        partial[i] = int(size)
         partial[4 + 2 * i], partial[5 + 2 * i] = int(start), int(end)
-        self.set_cardinals(xid, "_NET_WM_STRUT", strut)
         self.set_cardinals(xid, "_NET_WM_STRUT_PARTIAL", partial)
+        if legacy_size is False:
+            self.delete_property(xid, "_NET_WM_STRUT")
+        else:
+            strut = [0, 0, 0, 0]
+            strut[i] = int(size if legacy_size is None else legacy_size)
+            self.set_cardinals(xid, "_NET_WM_STRUT", strut)
 
     def barrier_destroy(self, barrier):
         if barrier:

@@ -76,8 +76,9 @@ def fingerprint():
 
 class World:
     def __init__(self, xkb=None, xfconf=None, shortcuts=None, studio=None, explorer=None, frames=None,
-                 install=None, select=False, autostart=None, procs=None, programs=None, system_keyboard=None,
-                 locale1=None, network=None, restore=None):
+                 install=None, select=False, catalog=None, gaming=None, ge_proton=None, desktops=None,
+                 autostart=None, procs=None, programs=None, system_keyboard=None,
+                 locale1=None, network=None, restore=None, gpus=None, secure_boot=None):
         check_harness()
         self.root = tempfile.mkdtemp(prefix="world-", dir=os.environ["W"])
         self.state = os.path.join(self.root, "state")
@@ -112,6 +113,17 @@ class World:
             self.write("frames.json", frames)
         if install is not None:
             self.write("install.json", install)
+        if catalog is not None:
+            self.write("catalog.json", catalog)
+        if gaming is not None:
+            self.write("gaming.json", gaming)
+        if ge_proton is not None:
+            self.write("geproton.json", ge_proton)
+        self.app_dir = os.path.join(self.root, "apps")
+        os.makedirs(self.app_dir, exist_ok=True)
+        for dname in desktops or ():
+            with open(os.path.join(self.app_dir, dname), "w") as f:
+                f.write("[Desktop Entry]\nType=Application\nName=%s\n" % dname)
         if network is not None:
             self.write("network.json", network)
         if restore is not None:
@@ -127,8 +139,34 @@ class World:
                     "NFUA_WELCOME_FENCE": os.environ["W"], "NFUA_WELCOME_TEST": "1",
                     "NFUA_WELCOME_PROC": self.proc, "NFUA_WELCOME_XKB_RULES": RULES,
                     "NFUA_WELCOME_SYSTEM_KEYBOARD": self.system_keyboard,
+                    "NFUA_WELCOME_SYSROOT": None,
+                    "NFUA_WELCOME_APP_DIRS": self.app_dir,
                     "XDG_CONFIG_DIRS": self.xdg, "PATH": self.bin + ":/usr/bin:/bin",
                     "NFUA_WELCOME_STANDIN_SELECT": "1" if select else "0"}
+        if gpus is not None or secure_boot is not None:
+            sysroot = os.path.join(self.root, "sysroot")
+            pci = os.path.join(sysroot, "sys", "bus", "pci", "devices")
+            os.makedirs(pci, exist_ok=True)
+            for idx, g in enumerate(gpus or ()):
+                slot = g.get("slot") or ("0000:0%d:00.0" % (idx + 1))
+                d = os.path.join(pci, slot)
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, "vendor"), "w") as f:
+                    f.write(str(g.get("vendor", "0x10de")) + "\n")
+                with open(os.path.join(d, "class"), "w") as f:
+                    f.write(str(g.get("class", "0x030000")) + "\n")
+                if g.get("device") is not None:
+                    with open(os.path.join(d, "device"), "w") as f:
+                        f.write(str(g["device"]) + "\n")
+                drv = g.get("driver") or ""
+                if drv:
+                    os.symlink("../../../../bus/pci/drivers/" + drv, os.path.join(d, "driver"))
+            if secure_boot is not None:
+                efi = os.path.join(sysroot, "sys", "firmware", "efi", "efivars")
+                os.makedirs(efi, exist_ok=True)
+                with open(os.path.join(efi, "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"), "wb") as f:
+                    f.write(b"\x06\x00\x00\x00" + (b"\x01" if secure_boot else b"\x00"))
+            self.env["NFUA_WELCOME_SYSROOT"] = sysroot
         from nfua_common import automation
         for k in automation.keys():
             self.env[k] = None

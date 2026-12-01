@@ -105,8 +105,12 @@ def s_auto_switch():
          "the timer not installed", d)
     t.eq(set(d) >= {"enabled", "installed", "schedule", "day", "time", "what", "mode", "timer", "last_run"}, True,
          "auto: every key Settings shows")
-    rc, rows, err = prog("auto", "on")
-    t.ok(rc == 4 and rows[-1]["kind"] == "Outdated", "helper 1.0: auto on says the helper is too old", rows[-1:])
+    bus_old = busfix.start(fx, version="1.0", name="bus10")
+    try:
+        rc, rows, err = prog("auto", "on", NFUA_INSTALL_BUS_ADDRESS=bus_old.address)
+        t.ok(rc == 4 and rows[-1]["kind"] == "Outdated", "helper 1.0: auto on says the helper is too old", rows[-1:])
+    finally:
+        bus_old.stop()
     helper_file("1.1")
     rc, rows, err = prog("auto", "on")
     t.ok(rc == 1 and "not installed" in rows[-1].get("detail", "") + rows[-1]["message"],
@@ -585,8 +589,69 @@ def s_info():
     t.ok("--auto-run" in svc and "unattended" not in svc.lower(), "the service runs the helper's --auto-run")
 
 
+def s_wave_b1_engine():
+    # P1-2: rollback.prepare() avoids apt-get download spam for prior versions missing from APT indices
+    fx.reset()
+    calls_before = len(fx.calls("apt-get"))
+    plan_missing = {"install": [], "downgrade": [], "remove": [], "upgrade": [
+        {"name": "libfoo1", "from": "0.9-missing", "version": "1.1-1", "arch": "amd64"},
+        {"name": "foo-tools", "from": "0.9-missing", "version": "1.1-1", "arch": "amd64"},
+    ]}
+    installed = {"libfoo1": {"installed": "0.9-missing", "arch": "amd64"},
+                 "foo-tools": {"installed": "0.9-missing", "arch": "amd64"}}
+    prep = rollback.prepare(plan_missing, installed, "upgrade", [], os.getuid(), "manual", root=R, env=fx.env())
+    try:
+        calls_after = fx.calls("apt-get")[calls_before:]
+        dl_calls = [c for c in calls_after if "download" in c["args"]]
+        t.eq(dl_calls, [], "P1-2: no apt-get download spawned when prior versions are absent from apt-cache madison", dl_calls)
+        t.eq(prep["missing"], ["libfoo1", "foo-tools"],
+             "P1-2: missing prior versions recorded cleanly", prep)
+    finally:
+        rollback.delete(prep["id"], R)
+
+    # Cached prior version still works without calling apt-get download
+    cache_deb = fx.deb("libfoo1", "1.0-1")
+    shutil.copy2(cache_deb, os.path.join(R, "var/cache/apt/archives/libfoo1_1.0-1_amd64.deb"))
+    calls_before2 = len(fx.calls("apt-get"))
+    plan_mix = {"install": [], "downgrade": [], "remove": [], "upgrade": [
+        {"name": "libfoo1", "from": "1.0-1", "version": "1.1-1", "arch": "amd64"},
+        {"name": "foo-tools", "from": "0.9-missing", "version": "1.1-1", "arch": "amd64"},
+    ]}
+    installed2 = {"libfoo1": {"installed": "1.0-1", "arch": "amd64"},
+                  "foo-tools": {"installed": "0.9-missing", "arch": "amd64"}}
+    prep2 = rollback.prepare(plan_mix, installed2, "upgrade", [], os.getuid(), "manual", root=R, env=fx.env())
+    try:
+        dl_calls2 = [c for c in fx.calls("apt-get")[calls_before2:] if "download" in c["args"]]
+        t.eq(dl_calls2, [], "P1-2: cached deb picked up locally without apt-get download")
+        t.ok(any(c["name"] == "libfoo1" and c.get("deb") for c in prep2["changes"]) and
+             prep2["missing"] == ["foo-tools"],
+             "P1-2: mixes cached deb + cleanly missing prior version", prep2)
+    finally:
+        rollback.delete(prep2["id"], R)
+
+    # I-1: AutoRun.run_notify() off by default, notifies when enabled, respects 24h cooldown, never installs
+    notices = []
+    ar = ih.AutoRun(root=R, env=fx.env(NFUA_STANDIN_AS_ROOT="1"), metered=lambda: False,
+                    notify=lambda title, body: notices.append((title, body)), seat=lambda: os.getuid())
+    r_off = ar.run_notify(now=100000.0)
+    t.eq((r_off["result"], notices), ("skipped", []), "I-1 helper: run_notify skipped when notify config off", r_off)
+
+    cfg_p = os.path.join(R, autocfg.NOTIFY_CONF.lstrip("/"))
+    os.makedirs(os.path.dirname(cfg_p), exist_ok=True)
+    with open(cfg_p, "w") as f:
+        json.dump({"enabled": True, "interval_hours": 24}, f)
+    r_on = ar.run_notify(now=100000.0)
+    t.eq((r_on["result"], notices[0][0]), ("waiting", "Security updates are available"),
+         "I-1 helper: run_notify notifies on waiting security updates without installing", r_on)
+    t.eq(fx.pkgs()["libfoo1"]["installed"], "1.0-1", "I-1 helper: run_notify installed nothing")
+
+    r_cd = ar.run_notify(now=100500.0)
+    t.eq((r_cd["result"], len(notices)), ("cooldown", 1), "I-1 helper: 24h cooldown avoids duplicate notice", r_cd)
+    os.unlink(cfg_p)
+
+
 try:
-    for s in (s_info, s_auto_switch, s_auto_concurrent, s_auto_run, s_sets_undo, s_clean, s_clean_validates_first):
+    for s in (s_info, s_auto_switch, s_auto_concurrent, s_auto_run, s_sets_undo, s_clean, s_clean_validates_first, s_wave_b1_engine):
         try:
             s()
         except Exception as ex:

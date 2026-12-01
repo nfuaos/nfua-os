@@ -95,13 +95,15 @@ class Panel(QWidget):
         self.mouse_grabbed = False
         self.tiles = {}
         self.hints = {}
+        self.tile_hints = {}
+        self.footer_hints = []
         self.drawers = {}
         self.drawer_rows = {}
         self.open_drawer = None
         self.focus_key = "replay"
 
         px = lk.px
-        self.setFixedWidth(px(820))
+        self.setFixedWidth(px(840))
         s = settings.load()
         outer = QVBoxLayout(self)
         outer.setContentsMargins(px(10), px(8), px(10), px(8))
@@ -153,47 +155,53 @@ class Panel(QWidget):
         top.addWidget(self.closeb)
         outer.addWidget(header)
 
-        # ---- Main row: 5 icon-first tiles + compact right utility column
+        # ---- Main row: 5 unified icon-first tiles + compact right utility column
         main_row = QHBoxLayout()
-        main_row.setSpacing(px(6))
+        main_row.setSpacing(px(8))
 
-        tile_h = px(94)
-        self._add_main_tile(main_row, "replay", "Instant Replay\nOff", tile_h, checkable=True)
-        self._add_main_tile(main_row, "record", "Record\nOff", tile_h)
+        tile_h = px(106)
+        pill_h = px(22)
+        top_h = tile_h - pill_h
+        self._add_main_tile(main_row, "replay", "Instant Replay\nOff", top_h, pill_h, hk_name="save_replay", s=s,
+                            checkable=True)
+        self._add_main_tile(main_row, "record", "Record\nOff", top_h, pill_h, hk_name="record", s=s)
 
-        # Split tile: FPS Cap (1-click toggle) + chevron sub-button (drawer)
-        fps_box = QHBoxLayout()
+        # Unified FPS Cap tile: 1-click toggle top + integrated full-width Presets pill bottom
+        fps_box = QVBoxLayout()
         fps_box.setContentsMargins(0, 0, 0, 0)
-        fps_box.setSpacing(px(2))
-        b_cap = self._make_button("fps_cap", "FPS Cap\nOff", obj="tile", min_h=tile_h, checkable=True,
+        fps_box.setSpacing(0)
+        b_cap = self._make_button("fps_cap", "FPS Cap\nOff", obj="tileTop", min_h=top_h, checkable=True,
                                   tool_style=Qt.ToolButtonStyle.ToolButtonTextUnderIcon, icon_kind="fps_cap")
         b_cap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        b_sub = self._make_button("fps_cap_menu", "", obj="tileSub", min_h=tile_h, min_w=px(24),
-                                  tool_style=Qt.ToolButtonStyle.ToolButtonIconOnly, icon_kind="chevron", icon_px=12)
-        b_sub.setFixedWidth(px(24))
+        b_cap.setFixedHeight(top_h)
+        b_sub = self._make_button("fps_cap_menu", "Presets", obj="tilePill", min_h=pill_h,
+                                  tool_style=Qt.ToolButtonStyle.ToolButtonTextBesideIcon, icon_kind="chevron",
+                                  icon_px=10, font_sz=9)
+        b_sub.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        b_sub.setFixedHeight(pill_h)
         b_sub.setToolTip("Choose FPS cap")
-        fps_box.addWidget(b_cap, 1)
-        fps_box.addWidget(b_sub, 0)
+        fps_box.addWidget(b_cap)
+        fps_box.addWidget(b_sub)
         main_row.addLayout(fps_box, 1)
 
-        self._add_main_tile(main_row, "vsync", "V-Sync\nGame", tile_h, checkable=True)
-        self._add_main_tile(main_row, "hud", "HUD & Bench\nPro", tile_h, checkable=True)
+        self._add_main_tile(main_row, "vsync", "V-Sync\nGame", top_h, pill_h, static_hint="Per-game", checkable=True)
+        self._add_main_tile(main_row, "hud", "HUD && Bench\nPro", top_h, pill_h, hk_name="fps", s=s, checkable=True)
 
         # Right utility column: Clips tile over 3 square icon buttons (Mic · Screenshot · Settings)
         util_col = QVBoxLayout()
         util_col.setContentsMargins(0, 0, 0, 0)
         util_col.setSpacing(px(6))
-        util_w = px(138)
-        b_clips = self._make_button("clips", "Clips\nNo clips", obj="tile", min_h=px(48),
+        sq_w, sq_h = px(46), px(44)
+        util_w = sq_w * 3 + px(6) * 2
+        b_clips = self._make_button("clips", "Clips\nNo clips", obj="tile", min_h=tile_h - sq_h - px(6),
                                     tool_style=Qt.ToolButtonStyle.ToolButtonTextBesideIcon, icon_kind="clips",
                                     icon_px=18, font_sz=11)
-        b_clips.setFixedSize(util_w, px(48))
+        b_clips.setFixedSize(util_w, tile_h - sq_h - px(6))
         util_col.addWidget(b_clips)
 
         sq_row = QHBoxLayout()
         sq_row.setContentsMargins(0, 0, 0, 0)
         sq_row.setSpacing(px(6))
-        sq_w, sq_h = px(42), px(40)
         for k, tip in (("mic", "Microphone"), ("shot", "Screenshot"), ("settings", "Settings")):
             ub = self._make_button(k, "", obj="utilBtn", min_w=sq_w, min_h=sq_h, checkable=(k == "mic"),
                                    tool_style=Qt.ToolButtonStyle.ToolButtonIconOnly, icon_kind=k, icon_px=18)
@@ -214,22 +222,33 @@ class Panel(QWidget):
         self._build_drawers(dh_lay, s)
         outer.addWidget(self.drawer_host)
 
-        # ---- Compact footer strip
+        # ---- Compact footer strip: active-state indicator + status + clean hotkey pills
         footer = QFrame()
         footer.setObjectName("footerCard")
         fl = QVBoxLayout(footer)
-        fl.setContentsMargins(px(10), px(4), px(10), px(4))
+        fl.setContentsMargins(px(10), px(5), px(10), px(5))
         fl.setSpacing(px(2))
         status_row = QHBoxLayout()
-        status_row.setSpacing(px(8))
-        ftag = QLabel("STATUS")
-        ftag.setObjectName("footerTag")
-        ftag.setFont(lk.heading(8, spacing=0.7))
-        status_row.addWidget(ftag)
+        status_row.setSpacing(px(7))
+        self.status_dot = QFrame()
+        self.status_dot.setObjectName("statusDot")
+        self.status_dot.setFixedSize(px(8), px(8))
+        self.status_dot.setProperty("state", "off")
+        status_row.addWidget(self.status_dot)
         self.status = QLabel("")
         self.status.setFont(lk.font(10))
         self.status.setWordWrap(False)
         status_row.addWidget(self.status, 1)
+        self.hotkeys_pill = QLabel("")
+        self.hotkeys_pill.setObjectName("keycapPill")
+        self.hotkeys_pill.setFont(lk.font(9))
+        status_row.addWidget(self.hotkeys_pill)
+        for hk_key, lbl in (("record", "Rec"), ("save_replay", "Save"), ("fps", "HUD")):
+            p = QLabel("")
+            p.setObjectName("keycapPill")
+            p.setFont(lk.font(9))
+            status_row.addWidget(p)
+            self.footer_hints.append((p, hk_key, lbl))
         fl.addLayout(status_row)
         self.note = QLabel("")
         self.note.setObjectName("warn")
@@ -258,7 +277,7 @@ class Panel(QWidget):
         b = QToolButton()
         b.setObjectName(obj)
         b.setText(text)
-        b.setFont(self.lk.font(font_sz, bold=(obj == "tile")))
+        b.setFont(self.lk.font(font_sz, bold=(obj in ("tile", "tileTop"))))
         if min_w or min_h:
             b.setMinimumSize(min_w, min_h)
         b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -272,12 +291,26 @@ class Panel(QWidget):
         self.tiles[key] = b
         return b
 
-    def _add_main_tile(self, parent_layout, key, text, height, checkable=False):
-        b = self._make_button(key, text, obj="tile", min_h=height, checkable=checkable,
+    def _add_main_tile(self, parent_layout, key, text, top_h, pill_h, hk_name=None, s=None,
+                       static_hint="", checkable=False):
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        b = self._make_button(key, text, obj="tileTop", min_h=top_h, checkable=checkable,
                               tool_style=Qt.ToolButtonStyle.ToolButtonTextUnderIcon, icon_kind=key, icon_px=20, font_sz=11)
         b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        b.setFixedHeight(height)
-        parent_layout.addWidget(b, 1)
+        b.setFixedHeight(top_h)
+        col.addWidget(b)
+        txt = (s.get("key_" + hk_name, "") if (hk_name and s) else "") or static_hint or "\u2014"
+        hint = QLabel(txt)
+        hint.setObjectName("tileHint")
+        hint.setFont(self.lk.font(9))
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setFixedHeight(pill_h)
+        col.addWidget(hint)
+        if hk_name:
+            self.tile_hints[key] = (hint, hk_name)
+        parent_layout.addLayout(col, 1)
         return b
 
     def _keycap(self, lay, key, hk_name, s):
@@ -453,6 +486,16 @@ class Panel(QWidget):
                 h.setObjectName(want_name)
                 h.style().unpolish(h)
                 h.style().polish(h)
+        for _key, (h, hk) in self.tile_hints.items():
+            txt = s.get("key_" + hk, "") or "\u2014"
+            if h.text() != txt:
+                h.setText(txt)
+        hk_on = bool(s.get("hotkeys_enabled", False))
+        self.hotkeys_pill.setText("Hotkeys ON" if hk_on else "Hotkeys off")
+        for p, hk_key, lbl in self.footer_hints:
+            kv = s.get("key_" + hk_key, "")
+            p.setText("%s: %s" % (lbl, kv))
+            p.setVisible(bool(kv))
 
     def _set_prop(self, w, name, val):
         if w.property(name) != val:
@@ -464,6 +507,8 @@ class Panel(QWidget):
         if self.state_badge.text() != text:
             self.state_badge.setText(text)
         self._set_prop(self.state_badge, "state", state)
+        if hasattr(self, "status_dot"):
+            self._set_prop(self.status_dot, "state", state)
 
     # ---- navigation & selection
     def _nav_rows(self):
@@ -738,7 +783,7 @@ class Panel(QWidget):
         pname = PRESET_LABELS.get(preset, "Pro")
         bench_on = bool(self.act.bench_state() if hasattr(self.act, "bench_state") else False)
         t["hud"].setChecked(bench_on)
-        t["hud"].setText("HUD & Bench\n%s%s" % (pname, " \u00b7 Bench" if bench_on else ""))
+        t["hud"].setText("HUD && Bench\n%s%s" % (pname, " \u00b7 Bench" if bench_on else ""))
         for k, val in PRESET_TILES.items():
             t[k].setChecked(val == preset)
         t["toggle_hud"].setChecked(s.get("hud_start") == "shown")

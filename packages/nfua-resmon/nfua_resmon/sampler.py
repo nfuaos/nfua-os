@@ -26,6 +26,8 @@ AVG_SPAN = 60.0
 ENDED_KEEP = 3.0
 HISTORY = 120                         # graph samples kept (the widest graph shows 60)
 SECTOR = 512
+FD_BATCH = 256                        # rolling FD scan batch size for high-FD processes
+FD_ACTIVE_CAP = 128                   # max already-active FDs pinned per high-FD tick
 
 
 class Proc:
@@ -252,6 +254,7 @@ class Sampler:
         self.sock_hist = {}               # inode -> deque for 60 s averages
         self.fd_prev = {}                 # (pid, fd) -> (path, pos, flags)
         self.file_hist = {}
+        self._fd_cursor = {}              # (pid, start) -> rolling offset into /proc/<pid>/fd
         self._desktop = None
         self.my_uid = os.getuid()
         self.costs = {}
@@ -640,28 +643,64 @@ class Sampler:
                             "family": "IPv6" if r["family"] == 10 else "IPv4", "inode": r["inode"]})
             self.listen = out
 
+    def _active_fds(self, proc_last, names_set):
+        """Up to FD_ACTIVE_CAP active FD strings still in names_set and their set."""
+        active_rates = []
+        for key, _val in proc_last:
+            fd_s = str(key[2])
+            if fd_s not in names_set:
+                continue
+            h = self.file_hist.get(key)
+            if h and len(h) >= 2 and h[-1][0] > h[0][0] and h[-1][1] > h[0][1]:
+                rate = (h[-1][1] - h[0][1]) / (h[-1][0] - h[0][0])
+                active_rates.append((rate, fd_s))
+        if len(active_rates) > FD_ACTIVE_CAP:
+            active_rates.sort(reverse=True)
+        active = []
+        active_set = set()
+        for _rate, fd_s in active_rates:
+            if fd_s not in active_set:
+                active.append(fd_s)
+                active_set.add(fd_s)
+                if len(active) >= FD_ACTIVE_CAP:
+                    break
+        return active, active_set
+
     # ------------------------------------------------------------ files (Disk tab)
     def _files(self, now):
         """Per-file activity of processes that moved disk bytes in the last minute, from the
         position of their open regular files (fdinfo 'pos'). Seen: sequential reads / writes
         through a file descriptor. Not seen: positioned I/O (pread / pwrite), mapped files,
         other users' processes (their fd folder is not readable without root)."""
-        busy = [p for p in self.live() if (p.rd + p.wr) > 0 and p.io_ok]
+        live = self.live()
+        live_keys = {(p.pid, p.start) for p in live}
+        cursors = getattr(self, "_fd_cursor", None)
+        if cursors is None:
+            cursors = self._fd_cursor = {}
+        for pk in list(cursors):
+            if pk not in live_keys:
+                del cursors[pk]
+        busy = [p for p in live if (p.rd + p.wr) > 0 and p.io_ok]
         seen = set()
         acts = []
         last = getattr(self, "_file_pos", {})
+        by_proc = collections.defaultdict(list)
+        for item in last.items():
+            k = item[0]
+            by_proc[(k[0], k[1])].append(item)
         now_pos = {}
+        cloexec = getattr(os, "O_CLOEXEC", 0)
         for pr in busy:
+            proc_key = (pr.pid, pr.start)
+            proc_last = by_proc.get(proc_key, ())
             if not pr.io_moved:                     # nothing read or written: positions unchanged
-                for key, (pos, acc) in last.items():
-                    if key[0] == pr.pid and key[1] == pr.start:
-                        now_pos[key] = (pos, acc)
-                        seen.add(key)
-                        self._file_row(acts, pr, key, pos, acc, now)
+                for key, (pos, acc) in proc_last:
+                    now_pos[key] = (pos, acc)
+                    seen.add(key)
+                    self._file_row(acts, pr, key, pos, acc, now)
                 continue
             fdd = self.p(pr.pid, "fd")
             fdi = self.p(pr.pid, "fdinfo")
-            cloexec = getattr(os, "O_CLOEXEC", 0)
             df = di = -1
             try:
                 try:
@@ -670,7 +709,30 @@ class Sampler:
                     names = os.listdir(df)
                 except OSError:
                     continue
-                for n in names:
+                n_total = len(names)
+                if n_total <= FD_BATCH:
+                    cursors.pop(proc_key, None)
+                    batch = names
+                    carry = ()
+                else:
+                    names_set = set(names)
+                    active, active_set = self._active_fds(proc_last, names_set)
+                    cur = cursors.get(proc_key, 0) % n_total
+                    end = cur + FD_BATCH
+                    if end <= n_total:
+                        rolling = names[cur:end]
+                    else:
+                        rolling = names[cur:] + names[:end - n_total]
+                    cursors[proc_key] = end % n_total
+                    batch = active + [n for n in rolling if n not in active_set]
+                    probed = set(batch)
+                    carry = [(key, val) for key, val in proc_last
+                             if (fd_s := str(key[2])) in names_set and fd_s not in probed]
+                for key, (pos, acc) in carry:
+                    now_pos[key] = (pos, acc)
+                    seen.add(key)
+                    self._file_row(acts, pr, key, pos, acc, now)
+                for n in batch:
                     try:
                         path = os.readlink(n, dir_fd=df)
                     except OSError:

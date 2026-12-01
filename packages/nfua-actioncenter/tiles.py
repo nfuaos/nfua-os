@@ -13,6 +13,8 @@ tile reads <dir>/<id> ("1"/"0"/text, missing = off) and writes it back on activa
 action is appended to <dir>/actions.log.  The volume uses <dir>/volume ("0.30 0").
 """
 
+import ctypes
+import ctypes.util
 import json
 import os
 import re
@@ -1083,25 +1085,75 @@ def _gpu_busy_files(dev):
     return out
 
 
+class _NvmlUtil(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+_nvml = None
+_nvml_init = False
+_nvml_fail_at = -1e9
+_nvml_smi_at = -1e9
+
+
+def _nvml_busy():
+    """Read NVIDIA GPU utilization in-process via libnvidia-ml.so.1 (zero subprocess spawns)."""
+    global _nvml, _nvml_init, _nvml_fail_at
+    now = time.monotonic()
+    if not _nvml_init and now - _nvml_fail_at < 60.0:
+        return None
+    try:
+        if _nvml is None:
+            lib = ctypes.CDLL(ctypes.util.find_library("nvidia-ml") or "libnvidia-ml.so.1")
+            lib.nvmlInit_v2.restype = ctypes.c_int
+            lib.nvmlDeviceGetCount_v2.argtypes = [ctypes.POINTER(ctypes.c_uint)]
+            lib.nvmlDeviceGetCount_v2.restype = ctypes.c_int
+            lib.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+            lib.nvmlDeviceGetHandleByIndex_v2.restype = ctypes.c_int
+            lib.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlUtil)]
+            lib.nvmlDeviceGetUtilizationRates.restype = ctypes.c_int
+            _nvml = lib
+        if not _nvml_init:
+            if _nvml.nvmlInit_v2() != 0:
+                _nvml_fail_at = now
+                return None
+            _nvml_init = True
+        cnt = ctypes.c_uint()
+        if _nvml.nvmlDeviceGetCount_v2(ctypes.byref(cnt)) != 0 or cnt.value == 0:
+            return None
+        vals = []
+        handle = ctypes.c_void_p()
+        util = _NvmlUtil()
+        for idx in range(cnt.value):
+            if _nvml.nvmlDeviceGetHandleByIndex_v2(idx, ctypes.byref(handle)) == 0:
+                if _nvml.nvmlDeviceGetUtilizationRates(handle, ctypes.byref(util)) == 0:
+                    vals.append(int(util.gpu))
+        return max(vals) if vals else None
+    except (OSError, AttributeError):
+        _nvml_fail_at = now
+        return None
+
+
 def gpu_busy():
-    """GPU load in percent: NVIDIA (nvidia-smi), else the kernel's gpu_busy_percent / gt_busy_percent
-    (AMD / Intel), else None (the header hides the GPU chip).
-    A sleeping card is never woken (audit H-09): its power/runtime_status (answered from memory)
-    is read first; "suspended" / "suspending" counts as 0 % without opening gpu_busy_percent (that
-    read resumes the card), "error" is left out.
-    nvidia-smi runs only when NVIDIA's driver really drives a card that is awake (audit H-19,
-    nfua_common.gpu.nvidia_present): an installed nvidia-smi or a bare /dev/nvidiactl on a computer
-    without an NVIDIA GPU made the kernel log "NVRM: No NVIDIA GPU found" on every run, and on a
-    laptop it woke the sleeping discrete card every 2 s."""
+    """GPU load in percent: NVIDIA (in-process NVML on real /sys, test stand-in nvidia-smi), else
+    the kernel's gpu_busy_percent / gt_busy_percent (AMD / Intel), else None.
+    A sleeping card is never woken (audit H-09)."""
+    global _nvml_smi_at
     vals = []
     nv = nvidia_state()
-    if nv == "awake" and shutil.which("nvidia-smi"):
-        rc, txt = _run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"], timeout=2)
-        try:
-            if rc == 0:
-                return int(txt.strip().splitlines()[0])
-        except (ValueError, IndexError):
-            pass
+    if nv == "awake":
+        real_sys = SYSFS == "/sys" and not STUB and not os.environ.get("NFUA_GPU_ROOT")
+        if real_sys:
+            busy = _nvml_busy()
+            if busy is not None:
+                return busy
+        if (not real_sys or time.monotonic() - _nvml_smi_at >= 30.0) and shutil.which("nvidia-smi"):
+            _nvml_smi_at = time.monotonic()
+            rc, txt = _run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"], timeout=2)
+            try:
+                if rc == 0:
+                    return int(txt.strip().splitlines()[0])
+            except (ValueError, IndexError):
+                pass
     elif nv == "asleep":
         vals.append(0)                        # a sleeping NVIDIA card: 0 %, nothing run
     base = os.path.join(SYSFS, "class", "drm")

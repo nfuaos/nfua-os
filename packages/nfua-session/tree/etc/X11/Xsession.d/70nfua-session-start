@@ -15,8 +15,10 @@
 #     nfua-sysprop's own 45nfua-sysprop-signin.)
 #  2. nfua-filedialog-signin (nfua-filedialog): stops the desktop portal units an earlier sign-in
 #     left running with its dead display, so D-Bus activation starts them fresh for this one.
-#  3. nfua-session-start: the Low-RAM start set on small computers; it must run before
-#     xfce4-session reads the autostart folders (xfce4-session cannot order its autostart entries).
+#  3. nfua-session-start: pre-initializes an unlocked login.keyring when LightDM autologin is
+#     active and no default keyring exists yet (so browsers/apps do not trigger a raw keyring
+#     password prompt), and applies the Low-RAM start set on small computers before xfce4-session
+#     reads the autostart folders (xfce4-session cannot order its autostart entries).
 if [ "${DESKTOP_SESSION:-}" = nfua ]; then
     XCURSOR_THEME=NFUA-Cursors
     : "${QT_QPA_PLATFORMTHEME:=qt6ct}"

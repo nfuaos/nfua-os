@@ -11,7 +11,7 @@ from PyQt6.QtGui import QAction, QIcon, QKeySequence, QPainter, QPen, QShortcut
 from PyQt6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QScrollArea,
                              QSizePolicy, QToolButton, QVBoxLayout, QWidget)
 
-from nfua_common import restart
+from nfua_common import gameactive, restart
 
 from .. import APP, DISPLAY_NAME, launch, library, links, local, profiles, store
 from . import look, widgets
@@ -44,6 +44,9 @@ class Worker(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.sync = False
+        self._scan_lock = threading.Lock()
+        self._scan_busy = False
+        self._scan_again = False
 
     def steam_apply(self, close=False):
         """Steam launch options: apply in the background (close=True: Steam is closed for a moment
@@ -62,13 +65,32 @@ class Worker(QObject):
         self._go(job)
 
     def scan(self):
-        def job():
+        if self.sync:
             try:
                 lib = library.scan()
             except Exception as e:          # a broken file must never take the window down
                 lib = {"games": [], "steam": {}, "counts": {}, "error": "%s: %s" % (type(e).__name__, e)}
             self.library.emit(lib)
-        self._go(job)
+            return
+        with self._scan_lock:
+            if self._scan_busy:
+                self._scan_again = True
+                return
+            self._scan_busy = True
+
+        def job():
+            while True:
+                try:
+                    lib = library.scan()
+                except Exception as e:          # a broken file must never take the window down
+                    lib = {"games": [], "steam": {}, "counts": {}, "error": "%s: %s" % (type(e).__name__, e)}
+                self.library.emit(lib)
+                with self._scan_lock:
+                    if not self._scan_again:
+                        self._scan_busy = False
+                        return
+                    self._scan_again = False
+        threading.Thread(target=job, daemon=True, name="nfua-games-read").start()
 
     def ask_links(self):
         def job():
@@ -252,6 +274,7 @@ class LibraryWindow(QMainWindow):
         self.last_scan = 0.0
         self.pending_select = None
         self.started = {}                  # game id -> monotonic time of a start from here
+        self._fsw_dirty = False
         px = lk.px
         self.setWindowTitle(DISPLAY_NAME)
         self.setWindowIcon(app_icon())
@@ -532,16 +555,16 @@ class LibraryWindow(QMainWindow):
 
     def _watch_steam(self):
         """Steam's install folders: a new or changed appmanifest (install / uninstall / progress)
-        reads the libraries again (after a short pause; no polling)."""
+        reads the libraries again (after a short pause; paused while hidden or covered)."""
         from PyQt6.QtCore import QFileSystemWatcher
         if getattr(self, "fsw", None) is None:
             self.fsw = QFileSystemWatcher(self)
             self.fsw_timer = QTimer(self)
             self.fsw_timer.setSingleShot(True)
             self.fsw_timer.setInterval(1500)
-            self.fsw_timer.timeout.connect(self.worker.scan)
-            self.fsw.directoryChanged.connect(lambda *_: self.fsw_timer.start())
-            self.fsw.fileChanged.connect(lambda *_: self.fsw_timer.start())
+            self.fsw_timer.timeout.connect(self._fsw_fire)
+            self.fsw.directoryChanged.connect(self._fsw_event)
+            self.fsw.fileChanged.connect(self._fsw_event)
         want = set()
         for lb in (self.lib.get("steam") or {}).get("libraries") or []:
             d = os.path.join(lb["path"], "steamapps")
@@ -972,6 +995,8 @@ class LibraryWindow(QMainWindow):
         from .. import webapi
         if launch.gate() or getattr(self, "_covers_busy", False):
             return False
+        if gameactive.is_game_in_front(exclude_classes=("nfua-games",)):
+            return False
         self._covers_busy = True
         todo = [(g["appid"], g.get("assets")) for g in self.lib.get("games", [])
                 if g.get("installed") is False and not g["covers"].get("portrait") and g.get("appid")]
@@ -984,6 +1009,8 @@ class LibraryWindow(QMainWindow):
                 items = todo or [(g["appid"], g.get("assets")) for g in lib["games"]
                                  if g.get("installed") is False and not g["covers"].get("portrait")]
                 for aid, assets in items[:limit]:
+                    if gameactive.is_game_in_front(exclude_classes=("nfua-games",)):
+                        break
                     try:
                         path = webapi.fetch_cover(aid, assets)
                     except (webapi.Error, launch.Refused):
@@ -1330,28 +1357,72 @@ class LibraryWindow(QMainWindow):
         self._menu = m
         m.popup(pos)
 
-    # --- running state: polled only while a game runs or a start is pending, and the window shows
+    # --- running state: polled only while a game runs or a start is pending, and the window is in front
+    def _window_in_front(self):
+        return (self.isVisible() and not self.isMinimized() and self.isActiveWindow()
+                and not gameactive.is_game_in_front(exclude_classes=("nfua-games",)))
+
+    def _fsw_event(self, *_):
+        if self._window_in_front():
+            self.fsw_timer.start()
+        else:
+            self._fsw_dirty = True
+
+    def _fsw_fire(self):
+        if not self._window_in_front():
+            self._fsw_dirty = True
+            return
+        self._fsw_dirty = False
+        self.worker.scan()
+
     def _update_poll(self):
         now = time.monotonic()
         self.started = {k: t for k, t in self.started.items() if now - t < 240}
-        want = self.isVisible() and (bool(self.started) or (self.lib.get("counts") or {}).get("running"))
+        want = self._window_in_front() and (bool(self.started) or bool((self.lib.get("counts") or {}).get("running")))
         if want and not self.poll.isActive():
             self.poll.start()
         elif not want and self.poll.isActive():
             self.poll.stop()
 
     def _poll(self):
+        if not self._window_in_front():
+            self.poll.stop()
+            self.loader.clear()
+            return
         self.worker.scan()
 
     def changeEvent(self, e):
-        from PyQt6.QtCore import QEvent
-        if e.type() == QEvent.Type.ActivationChange and self.isActiveWindow() and self.last_scan \
-                and time.monotonic() - self.last_scan > 30:
-            self.reload()
+        if e.type() in (QEvent.Type.ActivationChange, QEvent.Type.WindowStateChange):
+            if self._window_in_front():
+                running = bool((self.lib.get("counts") or {}).get("running")) or bool(self.started)
+                if self._fsw_dirty:
+                    self._fsw_dirty = False
+                    self.worker.scan()
+                elif self.last_scan and time.monotonic() - self.last_scan > (4 if running else 30):
+                    if running:
+                        self.worker.scan()
+                    else:
+                        self.reload()
+            else:
+                self.poll.stop()
+                if getattr(self, "fsw_timer", None) is not None and self.fsw_timer.isActive():
+                    self.fsw_timer.stop()
+                    self._fsw_dirty = True
+                if (self.started or (self.lib.get("counts") or {}).get("running")) and not self._window_in_front():
+                    self.loader.clear()
+            self._update_poll()
         super().changeEvent(e)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._update_poll()
 
     def hideEvent(self, e):
         self.poll.stop()
+        if getattr(self, "fsw_timer", None) is not None and self.fsw_timer.isActive():
+            self.fsw_timer.stop()
+            self._fsw_dirty = True
+        self.loader.clear()
         super().hideEvent(e)
 
     def resizeEvent(self, e):

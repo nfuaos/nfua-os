@@ -68,7 +68,7 @@ def install():
 
 def undo():
     from nfua_backup import safety, schedule
-    if os.path.exists(schedule.unit_paths()[1]) and not safety.gate():
+    if schedule.installed() and not safety.gate():
         schedule.sync({"schedule": "off"})
     return ins().undo()
 
@@ -87,12 +87,16 @@ SYSTEM_SKIP_FILES = ("install.py", ".git")      # the user installer; a worktree
 
 
 def system(st):
-    """The package's layout under st.destdir: no timer, no home folder, nothing started."""
+    """The package's layout under st.destdir: static user units (disabled), no home folder, nothing started."""
+    from nfua_backup import schedule
     st.code(extra_skip=SYSTEM_SKIP, skip_globs=installer.CODE_SKIP_GLOBS + SYSTEM_SKIP_FILES)
     st.launcher(APP, script="run.py")
     for z, data in sorted(icons().items()):
         st.icon_bytes(APP, z, data)
     st.desktop_entry(APP, **menu_keys(APP))
+    svc_text, tmr_text = schedule.static_texts()
+    st.user_unit(APP + ".service", svc_text)
+    st.user_unit(APP + ".timer", tmr_text)
     return 0
 
 

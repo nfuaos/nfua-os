@@ -160,8 +160,12 @@ def main():
                 except Exception:                        # noqa: BLE001
                     pass
                 robj.dlg = None
-                ok(dbus.UInt32(code), typed_results(res) if code == 0 else dbus.Dictionary({}, signature="sv"))
                 QTimer.singleShot(0, idle_check)
+                try:
+                    payload = typed_results(res) if code == 0 else dbus.Dictionary({}, signature="sv")
+                    ok(dbus.UInt32(code), payload)
+                except Exception as e:                   # noqa: BLE001
+                    err(dbus.exceptions.DBusException("org.freedesktop.portal.Error.Failed", str(e)))
             dlg.finished.connect(done)
             if req.modal and parent.startswith("x11:"):
                 from PyQt6.QtCore import Qt

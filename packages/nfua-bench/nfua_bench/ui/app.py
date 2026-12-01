@@ -909,7 +909,7 @@ class BenchWindow(QMainWindow):
         title.setWordWrap(True)
         lay.addWidget(title)
 
-        sub = QLabel("At-a-glance hardware ladder · Every +400 ELO = 2× real-world speed · Zero resets for future GPUs & CPUs")
+        sub = QLabel("At-a-glance hardware ladder · +400 composite ELO ≈ 2× balanced system speed · Zero resets for future GPUs & CPUs")
         sub.setObjectName("dim")
         sub.setWordWrap(True)
         lay.addWidget(sub)
@@ -967,8 +967,8 @@ class BenchWindow(QMainWindow):
         f_lay.setSpacing(px(10))
 
         bullets = (
-            ("Logarithmic Elo Scale (K = 400):",
-             "Every +400 ELO equals 2× faster hardware (+100 ELO ≈ +19%). 3,000 ELO anchors to a 2026 OC Flagship — next-gen GPUs & CPUs climb past 3,200+ with zero resets."),
+            ("Logarithmic Elo Scale (Composite K ≈ 400):",
+             "Every +400 composite ELO corresponds to ~2× balanced overall hardware speed; Compare mode computes per-channel % deltas directly from raw measured metrics (no flat-slope distortion)."),
             ("6 Hardware Channels & Bottlenecks:",
              "Weighted average across CPU Single, CPU Multi, Memory (RAM), GPU, Primary Storage (QD1 + QD32 4K IOPS + sequential), and Desktop & Media — exposes exact Elo drag."),
             ("World Percentile & Hardware Tags:",
@@ -1244,6 +1244,7 @@ class BenchWindow(QMainWindow):
                 "background_cpu_pct": bg_pct,
                 "load_warning": benchmarks.load_warning_for(bg_pct),
                 "build_hash": benchmarks.build_hash(),
+                "compiler": benchmarks.compiler_version(),
                 "specs": specs,
                 **scored,
             }
@@ -1333,7 +1334,7 @@ class BenchWindow(QMainWindow):
     def _export_json_leaderboard(self, out_path=None):
         if not self.current_result:
             return None
-        out = out_path or os.environ.get("NFUA_BENCH_EXPORT_JSON_PATH")
+        out = out_path or paths.test_env("NFUA_BENCH_EXPORT_JSON_PATH") or None
         if not out:
             desk = os.path.expanduser("~/Desktop")
             base_dir = desk if os.path.isdir(desk) else os.path.expanduser("~")
@@ -1359,14 +1360,16 @@ class BenchWindow(QMainWindow):
         self.hist_table.setRowCount(len(runs))
         self.base_cb.blockSignals(True)
         self.base_cb.clear()
+        ref_run = self.current_result or (runs[0] if runs else None)
         for r_idx, r in enumerate(runs):
             cats = r.get("categories") or {}
             tot = int(r.get("total_elo") if r.get("total_elo") is not None else (r.get("total_points") or 0))
             def _ce(k):
                 row = cats.get(k) or {}
                 return str(int(row.get("elo") if row.get("elo") is not None else (row.get("points") or 0)))
+            mode_tag = "Quick" if r.get("quick") else "Full"
             vals = (
-                r.get("iso_time", ""),
+                "%s [%s]" % (r.get("iso_time", ""), mode_tag),
                 "{:,} ELO".format(tot),
                 str(r.get("tier") or ""),
                 _ce("cpu_single"),
@@ -1381,20 +1384,26 @@ class BenchWindow(QMainWindow):
                     it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 it.setData(Qt.ItemDataRole.UserRole, r.get("id"))
                 self.hist_table.setItem(r_idx, c_idx, it)
-            if r_idx > 0:
-                self.base_cb.addItem("%s (%s ELO)" % (r.get("iso_time", ""), "{:,}".format(tot)), r.get("id"))
+            if r_idx > 0 and ref_run is not None and history.is_compatible(ref_run, r):
+                self.base_cb.addItem("%s [%s] (%s ELO)" % (r.get("iso_time", ""), mode_tag, "{:,}".format(tot)), r.get("id"))
         self.base_cb.blockSignals(False)
         self._refresh_compare()
 
     def _refresh_compare(self):
         if not self.current_result or self.base_cb.count() == 0:
-            self.cmp_summary.setText("Need at least 2 runs to compare.")
+            if self.current_result and len(history.load()) >= 2:
+                self.cmp_summary.setText("No compatible baseline run (Quick vs Full cannot be compared).")
+            else:
+                self.cmp_summary.setText("Need at least 2 runs to compare.")
             return
         delta = self._active_delta()
         if not delta:
             self.cmp_summary.setText("Select a compatible baseline run.")
             return
-        self.cmp_summary.setText("vs baseline: %s" % delta["delta_text"])
+        msg = "vs baseline: %s" % delta["delta_text"]
+        if delta.get("notes"):
+            msg += " · Note: %s" % "; ".join(delta["notes"])
+        self.cmp_summary.setText(msg)
         self._apply_result(self.current_result, delta)
 
     def _export_selected_history(self):

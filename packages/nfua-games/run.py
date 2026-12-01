@@ -83,6 +83,7 @@
                                        enabled, log), --stop (SIGTERM to its own pid)
     nfua-games --run [--game ID] [--] COMMAND...
                                        Steam's launch option: nfua-games --run %command%
+    nfua-games --recover               replay leftover restore steps from crashed game sessions
     nfua-games --status | --get KEY | --set KEY=VALUE | --keys
     nfua-games --version
 
@@ -458,6 +459,10 @@ def steam_watch(rest):
     if rest == ["--start"]:
         if not launch.gate():
             try:
+                launch.recover()
+            except Exception:
+                pass
+            try:
                 shaders.apply_default_once()
             except Exception:
                 pass
@@ -628,6 +633,15 @@ def main(argv=None):
         return steam_library(args[1:])
     if a0 == "--shader-precaching":
         return shader_precaching_cmd(args[1:])
+    if a0 == "--recover":
+        if len(args) != 1:
+            return fail("--recover")
+        from nfua_games import launch
+        try:
+            say({"recovered": launch.recover()})
+        except launch.Refused as e:
+            return fail(str(e), cli.REFUSED)
+        return 0
     if a0 == "--run":
         from nfua_games import launch
         rest = args[1:]

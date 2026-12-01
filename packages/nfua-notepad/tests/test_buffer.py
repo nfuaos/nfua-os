@@ -94,8 +94,50 @@ def roundtrip():
                 assert out == data, (k, data[:40], out[:40], r.enc, r.fallback)
     T.STEP = 4 << 20
 
+
+def wide_escape_guards():
+    """Raw-byte U+DC00..U+DCFF escapes must not silently byte-shift wide UTF-16/UTF-32 streams."""
+    for key in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
+        e = T.BY_KEY[key]
+        # Mid-stream 1-byte raw escape -> must raise UnicodeEncodeError
+        for sample in ("Header\udcff\nImportant text", "abc\udc00d"):
+            raised = False
+            try:
+                T.encode_text(sample, e)
+            except UnicodeEncodeError:
+                raised = True
+            assert raised, f"{key}: mid-stream unaligned raw escape must raise for {sample!r}"
+        # Disallowed cross-encoding raw escapes -> even aligned or EOF escapes must raise
+        for sample in ("Header\udcff", "Header\udcff\udcfe\nBody", "a\udc00\udc01\udc02\udc03b"):
+            raised = False
+            try:
+                T.encode_text(sample, e, allow_wide_raw=False)
+            except UnicodeEncodeError:
+                raised = True
+            assert raised, f"{key}: allow_wide_raw=False must raise for {sample!r}"
+        # errors="replace" must emit encoded '?', never splice a 1-byte raw byte
+        rep = T.encode_text("a\udcffb", e, errors="replace")
+        assert rep == "a?b".encode(e.codec), (key, rep)
+    # Multi-line buffer where line 0 ends in an unaligned escape -> check_encodable & save_file catch it
+    buf = T.Buffer(["abc\udc00", "def"], ["\n", "\n"], "\n")
+    first, cnt = T.check_encodable(buf, T.BY_KEY["utf-16-le"], allow_wide_raw=True)
+    assert first == (0, 3, "\udc00") and cnt == 1, (first, cnt)
+    raised = False
+    try:
+        b"".join(T.encoded_pieces(buf, T.BY_KEY["utf-16-le"], allow_wide_raw=True))
+    except UnicodeEncodeError:
+        raised = True
+    assert raised, "unaligned escape at end of non-final line must raise"
+    # Native UTF-16 trailing odd byte and aligned 2-byte surrogate still round-trip when allow_wide_raw=True
+    assert T.encode_text("abc\udc00", T.BY_KEY["utf-16-le"], allow_trailing=True, allow_wide_raw=True) == \
+        "abc".encode("utf-16-le") + b"\x00"
+    assert T.encode_text("ab\udc00\udcd8cd", T.BY_KEY["utf-16-le"], allow_trailing=False, allow_wide_raw=True) == \
+        "ab".encode("utf-16-le") + b"\x00\xd8" + "cd".encode("utf-16-le")
+
+
 if __name__ == "__main__":
     for seed in range(300):
         fuzz(seed, random.Random(seed).choice([1, 2, 3, 1024]))
     roundtrip()
+    wide_escape_guards()
     print("buffer fuzz + round trips OK")

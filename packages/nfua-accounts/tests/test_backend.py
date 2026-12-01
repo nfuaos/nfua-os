@@ -184,7 +184,10 @@ def main():
             bad = [w for w in ("Chrome", "Claude", "Windows", "antigravity") if any(w in x for x in texts)]
             t.eq(bad, [], "warnings and notes: no brand / PC-specific words")
             t.eq(rules.password(st, anna, empty=True, admin_after=True).level, "red", "empty password on an admin: red")
-            t.eq(rules.autologin(st, anna, True).level, "red", "automatic sign-in: red")
+            auto_v = rules.autologin(st, anna, True)
+            t.eq(auto_v.level, "red", "automatic sign-in: red")
+            t.ok("local app keyring" in auto_v.warning and "unlocked" in auto_v.warning,
+                 "automatic sign-in warning: includes keyring unlock honesty note")
             t.ok(not rules.group_member(st, anna, "lpadmin", True, False), "group edit without the helper: greyed")
             t.ok(not rules.group_delete(st, "sudo", True), "built-in group can't be deleted")
 

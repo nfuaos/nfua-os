@@ -217,7 +217,10 @@ class InfoPanel(QFrame):
         while the user moved on (wave B2)."""
         st = getattr(self, "_stop", None)
         if st is not None:
-            st.append(1)
+            if isinstance(st, core.threading.Event):
+                st.set()
+            else:
+                st.append(1)
         self._stop = None
 
     def _read_tags(self, entries, gen):
@@ -294,18 +297,20 @@ class InfoPanel(QFrame):
             self.preview.setPixmap(pm)
         ext = core.ext_of(e.name)
         if e.is_dir and e.icon == "folder" and self.cfg.get("folder_previews", True):
-            core.run_async(lambda: W._load_folder_thumb(path), got_thumb, thumbs=True)
+            core.run_async(lambda: W._load_folder_thumb(path, cancel_check=lambda: gen != self.gen),
+                           got_thumb, thumbs=True)
         elif not e.is_dir and W.can_thumb(ext):
-            core.run_async(lambda: W._load_thumb(path, plain=True), got_thumb, thumbs=True)
+            core.run_async(lambda: W._load_thumb(path, plain=True, cancel_check=lambda: gen != self.gen),
+                           got_thumb, thumbs=True)
         if e.is_dir:
             size = self._row("Size", "Calculating...")
-            stop = []
+            stop = core.StopEvent()
             self._stop = stop
 
             def got_size(r):
-                if gen == self.gen and isinstance(r, tuple):
+                if gen == self.gen and not stop.is_set() and isinstance(r, tuple):
                     size.setText(f"{core.fmt_size(r[0])}  ({core.fmt_num(r[1])} files)")
-            core.run_async(lambda: core.folder_stats([path], stop), got_size)
+            core.run_async(lambda: core.folder_stats([path], stop), got_size, size=True)
         elif self.feat("media_info"):
             def got_media(rows):
                 if gen != self.gen or not isinstance(rows, list):
@@ -2142,7 +2147,9 @@ class QuickLookDialog(QDialog):
 
             def load_arc():
                 try:
-                    return archive.list_entries(p) or []
+                    return archive.inspect(p).get("entries") or []
+                except archive.NeedsPassword:
+                    return None
                 except Exception:
                     return []
 
@@ -2150,10 +2157,15 @@ class QuickLookDialog(QDialog):
                 if gen != self._gen or not self.isVisible():
                     return
                 lw.clear()
+                if entries is None:
+                    lw.addItem("Password-protected archive.")
+                    return
                 for ent in entries[:250]:
-                    lw.addItem("%s   (%s)" % (ent.rel, "Folder" if ent.is_dir else core.fmt_size(ent.size)))
+                    lw.addItem("%s   (%s)" % (ent.name or ent.raw, "Folder" if ent.is_dir else core.fmt_size(ent.size)))
                 if not entries:
                     lw.addItem("Empty archive.")
+                elif len(entries) > 250:
+                    lw.addItem("... and %d more items" % (len(entries) - 250))
                 self.meta_lbl.setText("%d items  ·  %s" % (len(entries), self.meta_lbl.text()))
 
             if core._bridge is not None:

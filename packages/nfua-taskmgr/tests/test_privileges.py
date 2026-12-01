@@ -273,13 +273,51 @@ def test_wait_chain_sudo_once():
         time.sleep(1.2)                                    # the next snapshot has it
         s.refresh()
         s.tm("tabcmd", "waitchain", p.pid)
-        dlg = s.wait_dialog("waitChain")
+        dlg = wait_for(lambda: next((x for x in s.dialogs() if x["name"] == "waitChain" and x.get("tree")), None), 8)
         tree = (dlg or {}).get("tree", [])
         asked = [c for c in s.sudo_calls() if c[:2] == ["-n", "cat"]]
         check("password sudo: the wait chain asks sudo once per look, not once per thread (5 threads)", dlg and len(asked) == 1, (len(asked), asked[:3]))
         check("an unreadable thread says the details are not available (administrator rights)",
               tree and all("not available" in r["c1"] and "administrator" in r["c1"] for r in tree if r["depth"] == 0 or "Thread" in r.get("c0", "")), tree[:3])
         s.tm("answer", "waitChain", "yes")
+    finally:
+        s.close()
+
+
+def test_wait_chain_async_and_no_self_kill():
+    """P1-19: wait-chain analysis runs off the GUI thread, supports cancellation, and an active
+    analysis/modal job is NEVER self-killed by a second launch after 2.5 s."""
+    s = Session(extra_env={"NFUA_TASKMGR_TEST_WAITCHAIN_DELAY_MS": "3500"})
+    try:
+        s.start()
+        me = s.app.pid
+        target = s.spawn(["python3", "-c", "import time; time.sleep(300)"])
+        s.tab("details")
+        s.refresh()
+        time.sleep(1.1)
+        s.refresh()
+        # 1. Off-GUI responsiveness & cancellation
+        s.tm("tabcmd", "waitchain", target.pid)
+        dlg_early = s.wait_dialog("waitChain", 2)
+        check("wait chain opens immediately while worker runs in background",
+              dlg_early is not None and "Analyzing" in (dlg_early.get("text") or ""), dlg_early)
+        rc, _, took = s.client("--status")
+        check("GUI thread stays responsive during wait-chain worker (< 0.5 s)", rc == 0 and took < 0.5, (rc, took))
+        # Cancel while running by closing the dialog
+        s.tm("answer", "waitChain", "close")
+        check("cancelling closes dialog cleanly", wait_for(lambda: not s.dialogs(), 3))
+
+        # 2. Active job protects instance from 2.5 s self-kill even during a >2.5 s stall
+        s.tm("tabcmd", "waitchain", target.pid)
+        s.wait_dialog("waitChain", 2)
+        s.tm("stall", 3200)
+        rc2, out2, took2 = s.client("--status")
+        check("second launch waits instead of killing active analysis instance (P1-19)",
+              rc2 == 0 and alive(me) and s.app.pid == me and '"running":true' in out2.replace(" ", ""), (rc2, took2, alive(me)))
+        dlg_done = wait_for(lambda: next((x for x in s.dialogs() if x["name"] == "waitChain" and x.get("tree")), None), 6)
+        check("wait chain completes after stall/delay", dlg_done is not None and bool(dlg_done.get("tree")), dlg_done)
+        if dlg_done:
+            s.tm("answer", "waitChain", "yes")
     finally:
         s.close()
 
@@ -301,13 +339,15 @@ def test_font_menu_ampersand():
 
 
 def main():
-    which = sys.argv[1:] or ["admin", "services", "waitchain", "font"]
+    which = sys.argv[1:] or ["admin", "services", "waitchain", "asyncwait", "font"]
     if "admin" in which:
         test_run_as_admin()
     if "services" in which:
         test_services_polkit()
     if "waitchain" in which:
         test_wait_chain_sudo_once()
+    if "asyncwait" in which:
+        test_wait_chain_async_and_no_self_kill()
     if "font" in which:
         test_font_menu_ampersand()
     return summary("privileges")

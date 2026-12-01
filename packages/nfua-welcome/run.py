@@ -10,7 +10,7 @@
         --layouts us,ua [--variants ,] [--switch keep|none|grp:...] [--system-keyboard]
         --mode light|dark  --accent '#rrggbb'  --accent-surfaces yes|no
         --style classic|modern  --folder-icons classic|esports  --corner-radius 0|4|8|12
-        --extras ID[,ID...]
+        --extras ID[,ID...]  --apps ID[,ID...]  --browser ID [--default-browser] [--pin-browser]
     nfua-welcome --finish [CHOICE] --yes   do it without the window (refused from an automation session)
     nfua-welcome --list --json         what the three steps would show now
     nfua-welcome --status | --quit | --version
@@ -94,6 +94,17 @@ def choice_from(args):
         c["look"] = look
     if "--extras" in args:
         c["extras"] = opt(args, "--extras")
+    if "--apps" in args:
+        c["apps"] = opt(args, "--apps")
+    if "--browser" in args or "--default-browser" in args or "--pin-browser" in args:
+        bid = opt(args, "--browser")
+        if not bid:
+            raise SystemExit(fail("--default-browser / --pin-browser needs --browser ID"))
+        c["browser"] = {
+            "id": bid,
+            "set_default": "--default-browser" in args,
+            "pin": "--pin-browser" in args,
+        }
     return c
 
 
@@ -126,7 +137,7 @@ def main():
         r = instance.ask(SOCK, "QUIT")
         print("OK" if r else "not running")
         return 0
-    from nfua_welcome import finish, keyboard, marker, network, restore, safety, studio, extras
+    from nfua_welcome import finish, gpu, keyboard, marker, network, restore, safety, starter, studio, extras
     if args[:1] == ["--reset"]:
         why = safety.gate()
         if why:
@@ -142,7 +153,8 @@ def main():
               "network": network.now(), "keyboard": kb, "switch_keys": keyboard.SWITCH_KEYS,
               "look": studio.now(), "styles": studio.STYLES, "folder_styles": studio.FOLDER_STYLES,
               "corner_radii": studio.CORNER_RADII, "wallpapers": studio.wallpapers(),
-              "accents": studio.ACCENTS, "extras": extras.now(), "restore": restore.now()})
+              "accents": studio.ACCENTS, "extras": extras.now(), "starter": starter.now(),
+              "restore": restore.now(), "gpu": gpu.nvidia_driver_status()})
         return 0
     if args[:1] in (["--plan"], ["--finish"]):
         try:

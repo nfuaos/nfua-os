@@ -150,6 +150,7 @@ def system(st):
              cwd=os.path.join(HERE, 'driver'),
              env={'NFUA_SCROLL_DL': dl, 'NFUA_SCROLL_WORK': work, 'NFUA_SCROLL_OUT': out})
     st.file(app + '/libinput_drv.so', os.path.join(out, 'libinput_drv.so'), 0o644)
+    st.file(app + '/build-info.json', os.path.join(out, 'build-info.json'), 0o644)
     st.launcher('nfua-scroll', script='nfua-scroll')
     st.launcher('nfua-scroll-watch', argv=[app + '/nfua-scroll-watch'])
     st.autostart('nfua-scroll-watch', Name='Mouse wheel speed',

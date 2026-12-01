@@ -1020,6 +1020,33 @@ def purge():
     t.eq(job.commands[1][-1], "notes-app", "the purge names only the program's own package")
     t.ok("notes-app" not in db()["packages"], "the settings are gone too")
     job.cancel.click()
+    idle()
+    # Package with no conffiles + "Also delete its settings" checked must skip purge cleanly with no false error
+    x = db()
+    x["packages"]["noconf-app"] = {
+        "version": "1.0-1", "size_kb": 120, "origin": "Ubuntu",
+        "files": ["/usr/share/applications/noconf-app.desktop"],
+    }
+    with open(ROOT + "/fakedb.json", "w") as f:
+        json.dump(x, f)
+    fixture.write(ROOT + "/var/lib/dpkg/info/noconf-app.list", "/usr/share/applications/noconf-app.desktop\n")
+    fixture.write(ROOT + "/usr/share/applications/noconf-app.desktop",
+                  fixture.desktop("NoConf App", "noconf-app", "applications-utilities"))
+    win.reload()
+    idle()
+    select("NoConf App")
+    win.request_uninstall()
+    dlg2 = dialog("confirm")
+    dlg2.purge.setChecked(True)
+    dlg2.buttons["ok"].click()
+    job2 = dialog("progress")
+    t.ok(job2 is not None and until(lambda: job2.state == "done", 15),
+         "uninstall non-conffile deb with 'Also delete its settings' succeeds", job2.result_text if job2 else "")
+    t.eq([c[6] for c in job2.commands], ["remove"], "no second pkexec purge command when no conffiles remain")
+    t.ok("settings were kept" not in job2.result_text and "touch other packages" not in job2.result_text,
+         "no false purge refusal message on non-conffile deb", job2.result_text)
+    t.ok("noconf-app" not in db()["packages"], "non-conffile deb is completely removed")
+    job2.cancel.click()
 
 
 def other_kinds():

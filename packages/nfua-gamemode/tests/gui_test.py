@@ -83,7 +83,7 @@ t.eq(d.values()[4], "cs2", "...and offers the known games")
 t.eq([b.text() for b in win.nav_btns], ["Overview", "CPU Split", "Background Jobs", "Benchmark"], "four sidebar pages")
 BENCH = 3
 t.eq(win.game_pick.currentData(), "cs2", "the game picker shows the game with runs")
-t.ok("within noise" in win.cmp.text() or "needs 2+ runs" in win.cmp.text(), "a verdict is shown", win.cmp.text())
+t.ok("within noise" in win.cmp.text() or "needs 5+ runs" in win.cmp.text(), "a verdict is shown", win.cmp.text())
 # a setting changed from outside (--set) shows in the open window and survives its next save
 RUN = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "run.py")
 import subprocess as _sp, json

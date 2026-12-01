@@ -18,11 +18,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <time.h>
 #include <unistd.h>
 #include <vulkan/vk_layer.h>
 
 #define GET_LDT(x) (*(void **)x)
 #define MAX_PRESENT_SWAP_SEMAPHORE_COUNT 32
+#define GC_FENCE_TIMEOUT_NS UINT64_C(100000000)
 
 static VkPipelineStageFlagBits semaphore_dst_stage_masks[MAX_PRESENT_SWAP_SEMAPHORE_COUNT];
 static bool layer_initialized = false;
@@ -96,6 +98,7 @@ struct vk_data {
     bool capturing;
     uint32_t captured_gen;
     uint32_t failed_gen;
+    uint64_t next_capture_ns;
 
     struct vk_device_funcs funcs;
     VkPhysicalDevice phy_device;
@@ -214,13 +217,23 @@ static void add_queue_data(struct vk_data *data, VkQueue queue, uint32_t fam_idx
     }
 }
 
-static void vk_shtex_clear_fence(const struct vk_data *data, struct vk_frame_data *fd)
+static bool vk_shtex_clear_fence(const struct vk_data *data, struct vk_frame_data *fd)
 {
-    if (fd->cmd_buffer_busy) {
-        data->funcs.WaitForFences(data->device, 1, &fd->fence, VK_TRUE, ~0ull);
-        data->funcs.ResetFences(data->device, 1, &fd->fence);
-        fd->cmd_buffer_busy = false;
+    if (!fd->cmd_buffer_busy) {
+        return true;
     }
+    VkResult res = data->funcs.WaitForFences(data->device, 1, &fd->fence, VK_TRUE, GC_FENCE_TIMEOUT_NS);
+    if (res != VK_SUCCESS) {
+        gc_log("WaitForFences bounded wait failed: %s", gc_vk_result_str(res));
+        return false;
+    }
+    res = data->funcs.ResetFences(data->device, 1, &fd->fence);
+    if (res != VK_SUCCESS) {
+        gc_log("ResetFences failed: %s", gc_vk_result_str(res));
+        return false;
+    }
+    fd->cmd_buffer_busy = false;
+    return true;
 }
 
 static void vk_shtex_wait_until_idle(struct vk_data *data)
@@ -278,6 +291,7 @@ static void vk_shtex_free(struct vk_data *data)
 
     data->cur_swap = NULL;
     data->capturing = false;
+    data->next_capture_ns = 0;
 }
 
 static bool allow_modifier(const struct vk_data *data, uint64_t modifier)
@@ -600,6 +614,7 @@ static bool vk_shtex_init(struct vk_data *data, struct vk_swap_data *swap)
     data->capturing = true;
     data->captured_gen = gen;
     data->failed_gen = 0;
+    data->next_capture_ns = 0;
     gc_log("Vulkan capture started (%ux%u, mod=%" PRIu64 ", planes=%d)",
            swap->image_extent.width, swap->image_extent.height,
            swap->dmabuf_modifier, swap->dmabuf_nfd);
@@ -653,7 +668,11 @@ static void vk_shtex_capture(struct vk_data *data, struct vk_device_funcs *funcs
     VkImage cur_backbuffer = swap->swap_images[image_index];
 
     struct vk_queue_data *qd = (struct vk_queue_data *)get_obj_data(&data->queues, (uintptr_t)queue);
-    if (!qd) return;
+    if ((!qd || !qd->supports_transfer) && data->graphics_queue) {
+        queue = data->graphics_queue;
+        qd = (struct vk_queue_data *)get_obj_data(&data->queues, (uintptr_t)queue);
+    }
+    if (!qd || !qd->supports_transfer) return;
 
     if (qd->frame_count < swap->image_count) {
         if (qd->frame_count > 0) {
@@ -665,7 +684,11 @@ static void vk_shtex_capture(struct vk_data *data, struct vk_device_funcs *funcs
 
     struct vk_frame_data *fd = &qd->frames[qd->frame_index];
     qd->frame_index = (qd->frame_index + 1) % qd->frame_count;
-    vk_shtex_clear_fence(data, fd);
+    if (!vk_shtex_clear_fence(data, fd)) {
+        data->failed_gen = gc_ipc_control_gen();
+        vk_shtex_free(data);
+        return;
+    }
 
     funcs->ResetCommandPool(data->device, fd->cmd_pool, 0);
     VkCommandBufferBeginInfo bi = {
@@ -765,6 +788,28 @@ static inline bool valid_rect(const struct vk_swap_data *swap)
     return swap && swap->image_extent.width >= 64 && swap->image_extent.height >= 64;
 }
 
+static uint64_t monotonic_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t resolve_capture_interval_ns(void)
+{
+    uint64_t interval_ns = gc_ipc_frame_interval_ns();
+    if (interval_ns == 0) {
+        const char *fps_env = getenv("GC_CAPTURE_FPS");
+        if (fps_env && fps_env[0]) {
+            double fps = atof(fps_env);
+            if (fps > 0.0 && fps <= 1000.0) {
+                interval_ns = (uint64_t)(1000000000.0 / fps);
+            }
+        }
+    }
+    return interval_ns;
+}
+
 static void gc_vk_capture(struct vk_data *data, VkQueue queue, VkPresentInfoKHR *info)
 {
     struct vk_swap_data *swap = (struct vk_swap_data *)get_obj_data(&data->swaps, (uint64_t)info->pSwapchains[0]);
@@ -772,6 +817,10 @@ static void gc_vk_capture(struct vk_data *data, VkQueue queue, VkPresentInfoKHR 
 
     const bool want = gc_ipc_want_capture();
     const uint32_t cur_gen = gc_ipc_control_gen();
+
+    if (data->capturing && swap != data->cur_swap && !valid_rect(swap)) {
+        return;
+    }
 
     if (data->capturing && (!want || data->captured_gen != cur_gen || swap != data->cur_swap)) {
         vk_shtex_free(data);
@@ -786,6 +835,22 @@ static void gc_vk_capture(struct vk_data *data, VkQueue queue, VkPresentInfoKHR 
     }
 
     if (data->capturing && swap == data->cur_swap) {
+        uint64_t interval_ns = resolve_capture_interval_ns();
+        if (interval_ns > 0) {
+            uint64_t now = monotonic_now_ns();
+            uint64_t tol = interval_ns / 10;
+            if (tol > UINT64_C(2000000)) {
+                tol = UINT64_C(2000000);
+            }
+            if (data->next_capture_ns != 0 && now + tol < data->next_capture_ns) {
+                return;
+            }
+            if (data->next_capture_ns == 0 || now > data->next_capture_ns + interval_ns) {
+                data->next_capture_ns = now + interval_ns;
+            } else {
+                data->next_capture_ns += interval_ns;
+            }
+        }
         vk_shtex_capture(data, &data->funcs, swap, 0, queue, info);
     }
 }
@@ -803,7 +868,7 @@ static VkResult VKAPI_CALL GC_QueuePresentKHR(VkQueue queue, const VkPresentInfo
     }
 
     VkPresentInfoKHR api = *info;
-    gc_vk_capture(data, data->graphics_queue ? data->graphics_queue : queue, &api);
+    gc_vk_capture(data, queue, &api);
     return data->funcs.QueuePresentKHR(queue, &api);
 }
 
@@ -1263,6 +1328,9 @@ static VkResult VKAPI_CALL GC_CreateSwapchainKHR(VkDevice device,
                                                  VkSwapchainKHR *p_sc)
 {
     struct vk_data *data = get_device_data(device);
+    if (!data) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     struct vk_device_funcs *funcs = &data->funcs;
     if (!data->valid) {
         return funcs->CreateSwapchainKHR(device, cinfo, ac, p_sc);
@@ -1314,6 +1382,9 @@ static void VKAPI_CALL GC_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR sc
                                               const VkAllocationCallbacks *ac)
 {
     struct vk_data *data = get_device_data(device);
+    if (!data) {
+        return;
+    }
     PFN_vkDestroySwapchainKHR destroy = data->funcs.DestroySwapchainKHR;
 
     if (sc != VK_NULL_HANDLE && data->valid) {
@@ -1479,7 +1550,8 @@ VKAPI_ATTR VkResult VKAPI_CALL GameCapture_Negotiate(VkNegotiateLayerInterface *
         init_obj_list(&devices);
 
         const char *dis = getenv("DISABLE_GAME_CAPTURE");
-        if (dis && atoi(dis) == 1) {
+        const char *en = getenv("NFUA_GAMECAPTURE");
+        if ((dis && atoi(dis) == 1) || (en && strcmp(en, "0") == 0)) {
             layer_disabled = true;
         } else {
             char self_exe[128] = {0};

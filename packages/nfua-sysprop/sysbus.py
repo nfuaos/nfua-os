@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import wire                                     # noqa: E402  (finds nfua_common)
-from nfua_common import automation              # noqa: E402
+from nfua_common import automation, paths              # noqa: E402
 INSTALL_HINT = "The System Properties helper is not installed: run %s" % os.path.join(HERE, "install.py")
 sys.path.insert(0, os.path.join(HERE, "service"))
 import spservice as sp                          # noqa: E402
@@ -51,13 +51,13 @@ class BusRefused(Exception):
 
 
 def stand_in(user=False):
-    return os.environ.get("NFUA_SYSPROP_USER_BUS_ADDRESS" if user else "NFUA_SYSPROP_BUS_ADDRESS") or None
+    return paths.test_env("NFUA_SYSPROP_USER_BUS_ADDRESS" if user else "NFUA_SYSPROP_BUS_ADDRESS") or None
 
 
 def real_path(path):
     """A system file the window reads itself (/etc/environment, /etc/hostname, ...): under the test
     root while the stand-in bus is in use, else the path itself."""
-    root = os.environ.get("NFUA_SYSPROP_ROOT") if stand_in() else None
+    root = paths.test_env("NFUA_SYSPROP_ROOT") if stand_in() else None
     return os.path.join(root, path.lstrip("/")) if root else path
 
 
@@ -327,3 +327,24 @@ class Systemd:
     def start(self, unit):
         return self.bus.call(self.NAME, self.PATH, self.MANAGER, "StartUnit", GLib.Variant("(ss)", (unit, "replace")),
                              "(o)", timeout=AUTH_TIMEOUT, interactive=True)[0]
+
+    def stop(self, unit):
+        return self.bus.call(self.NAME, self.PATH, self.MANAGER, "StopUnit", GLib.Variant("(ss)", (unit, "replace")),
+                             "(o)", timeout=AUTH_TIMEOUT, interactive=True)[0]
+
+    def reload(self):
+        self.bus.call(self.NAME, self.PATH, self.MANAGER, "Reload", None, None, timeout=READ_TIMEOUT, interactive=True)
+
+    def enable(self, unit):
+        res = self.bus.call(self.NAME, self.PATH, self.MANAGER, "EnableUnitFiles",
+                            GLib.Variant("(asbb)", ([unit], False, True)), "(ba(sss))",
+                            timeout=AUTH_TIMEOUT, interactive=True)
+        self.reload()
+        return res
+
+    def disable(self, unit):
+        res = self.bus.call(self.NAME, self.PATH, self.MANAGER, "DisableUnitFiles",
+                            GLib.Variant("(asb)", ([unit], False)), "(a(sss))",
+                            timeout=AUTH_TIMEOUT, interactive=True)
+        self.reload()
+        return res

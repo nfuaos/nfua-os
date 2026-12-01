@@ -441,6 +441,10 @@ def watch(once=False, lock_name="steam-watch"):
     last = None
     _IN_WATCHER[0] = True
     try:
+        try:
+            launch.recover()
+        except Exception as e:
+            log("session-recover error: %s: %s" % (type(e).__name__, e))
         while enabled():
             pids = steam.steam_pids()
             if pids:

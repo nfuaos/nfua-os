@@ -52,7 +52,8 @@ def _status_report(here=HERE):
                      "/usr/share/lightdm/lightdm.conf.d/60-nfua-greeter.conf") if os.path.isfile(p)),
         None,
     )
-    env_conf = os.environ.get("NFUA_GREETER_CONF")
+    in_harness = bool(os.environ.get("NFUA_HARNESS") or os.environ.get("NFUA_HIDDEN_DISPLAY"))
+    env_conf = os.environ.get("NFUA_GREETER_CONF") if (in_harness and not os.path.realpath(__file__).startswith("/usr/")) else None
     conf_order = ([env_conf] if env_conf else []) + ([pkg_conf, local_conf] if packaged else [local_conf, pkg_conf])
     settings_conf = next((p for p in conf_order if os.path.isfile(p)), None)
     log_path = "/var/log/lightdm/seat0-greeter.log"
@@ -73,8 +74,9 @@ if __name__ == "__main__" and sys.argv[1:] == ["--status"]:
     sys.exit(EXIT_OK)
 
 
+import conf as _conf
 OLD_APP = "win" + "10greeter"       # cache folder name before the rename (read fallback only)
-TEST = os.environ.get("NFUA_GREETER_TEST") == "1"
+TEST = _conf.allow_test_switches() and os.environ.get("NFUA_GREETER_TEST") == "1"
 MODIFIER_KEYS = (0x01000020, 0x01000021, 0x01000023, 0x01000022)   # Shift Control Alt Meta (codes only)
 
 
@@ -320,7 +322,7 @@ class Controller:
         self.sync_timer.timeout.connect(self.sync_screens)
         self.watch_screens()
         self.v.power_items = self.power_items()
-        self.v.layout_items = [(self.label(code), xkb.NAMES.get(code, code)) for code in self.layout_codes]
+        self.v.layout_items = [(self.label(code), xkb.layout_name(code)) for code in self.layout_codes]
         self.idle = QTimer()
         self.idle.setSingleShot(True)
         self.idle.timeout.connect(self.idle_timeout)
@@ -858,7 +860,7 @@ class Controller:
     # -- keyboard layout
     def label(self, code):
         from lockscreen import settings as S
-        return S.LAYOUT_LABELS.get(code, code[:3].upper())
+        return self.xkb.layout_label(code, S.LAYOUT_LABELS)
 
     def refresh_kbd(self):
         try:

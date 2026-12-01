@@ -13,12 +13,14 @@ import os
 import subprocess
 import sys
 
+from nfua_common import paths
+
 SYSTEM_DIR = "/usr/lib/nfua/nfua-hwsetup"
 TIMEOUT = 60
 
 
 def hwsetup_dir():
-    d = os.environ.get("NFUA_INSTALL_HWSETUP")
+    d = paths.test_env("NFUA_INSTALL_HWSETUP")
     cands = [d] if d else []
     if not d:
         try:

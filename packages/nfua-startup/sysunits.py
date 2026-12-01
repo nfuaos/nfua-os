@@ -154,3 +154,8 @@ def disable(unit, now=False, interactive=True):
 def start(unit, interactive=True):
     from gi.repository import GLib
     _call("StartUnit", GLib.Variant("(ss)", (unit, "replace")), "(o)", interactive)
+
+
+def stop(unit, interactive=True):
+    from gi.repository import GLib
+    _call("StopUnit", GLib.Variant("(ss)", (unit, "replace")), "(o)", interactive)

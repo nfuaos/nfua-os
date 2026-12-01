@@ -61,7 +61,9 @@ class World:
              if not automation.is_marker(k) and not k.startswith(("XDG_CACHE", "XDG_DATA_HOME",
                                                                    "XDG_STATE", "XDG_CONFIG_HOME"))}
         e.update(HOME=self.home, NFUA_CLEANUP_ROOT=self.root, NFUA_CLEANUP_PROC=self.proc,
-                 NFUA_CLEANUP_UNAME="6.8.0-50-generic", STANDIN_LOG=self.log,
+                 NFUA_CLEANUP_UNAME="6.8.0-50-generic",
+                 NFUA_CLEANUP_SYSTEMCTL=os.path.join(STANDINS, "systemctl"),
+                 STANDIN_LOG=self.log,
                  PATH=STANDINS + ":" + os.environ.get("PATH", "/usr/bin:/bin"))
         e.update(extra)
         return e

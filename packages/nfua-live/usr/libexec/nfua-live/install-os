@@ -2,13 +2,27 @@
 # Start the installer as root. The live user has password-free sudo in the live session; where it
 # has not (a changed live system), polkit asks for the administrator password (pkexec, through the
 # session's authentication agent). When neither works the user is told so, never left with nothing.
+xdg_dirs="${XDG_CONFIG_DIRS:-/etc/xdg/xdg-nfua:/etc/xdg}"
 if sudo -n true 2>/dev/null; then
-    exec sudo -n --preserve-env=DISPLAY,XAUTHORITY,LANG,LC_ALL calamares "$@"
+    XDG_CONFIG_DIRS="$xdg_dirs"
+    export XDG_CONFIG_DIRS
+    exec sudo -n --preserve-env=DISPLAY,XAUTHORITY,LANG,LC_ALL,QT_SCREEN_SCALE_FACTORS,QT_FONT_DPI,QT_AUTO_SCREEN_SCALE_FACTOR,QT_QPA_PLATFORMTHEME,XDG_CONFIG_DIRS,XCURSOR_SIZE calamares "$@"
 fi
 why="no password-free sudo, and pkexec is missing"
 if command -v pkexec >/dev/null 2>&1; then
     rc=0
-    pkexec env DISPLAY="${DISPLAY:-}" XAUTHORITY="${XAUTHORITY:-}" LANG="${LANG:-C.UTF-8}" calamares "$@" || rc=$?
+    set -- calamares "$@"
+    [ -n "${XCURSOR_SIZE:-}" ] && set -- "XCURSOR_SIZE=$XCURSOR_SIZE" "$@"
+    [ -n "${QT_QPA_PLATFORMTHEME:-}" ] && set -- "QT_QPA_PLATFORMTHEME=$QT_QPA_PLATFORMTHEME" "$@"
+    [ -n "${QT_AUTO_SCREEN_SCALE_FACTOR:-}" ] && set -- "QT_AUTO_SCREEN_SCALE_FACTOR=$QT_AUTO_SCREEN_SCALE_FACTOR" "$@"
+    [ -n "${QT_FONT_DPI:-}" ] && set -- "QT_FONT_DPI=$QT_FONT_DPI" "$@"
+    [ -n "${QT_SCREEN_SCALE_FACTORS:-}" ] && set -- "QT_SCREEN_SCALE_FACTORS=$QT_SCREEN_SCALE_FACTORS" "$@"
+    pkexec env \
+        DISPLAY="${DISPLAY:-}" \
+        XAUTHORITY="${XAUTHORITY:-}" \
+        LANG="${LANG:-C.UTF-8}" \
+        XDG_CONFIG_DIRS="$xdg_dirs" \
+        "$@" || rc=$?
     case "$rc" in
     126) why="the password prompt was closed" ;;
     127) why="the administrator password was not given (or no password prompt could be shown)" ;;

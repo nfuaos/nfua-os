@@ -209,6 +209,7 @@ void StartupTab::load()
     ++loads;
     shownLight = Theme::light();
     loader = new QProcess(this);
+    Ctl::configureChild(*loader);
     QPointer<StartupTab> self(this);
     connect(loader, &QProcess::finished, this, [self](int code, QProcess::ExitStatus) {
         if (!self || !self->loader)
@@ -309,6 +310,7 @@ void StartupTab::action()
         }
     }
     auto *p = new QProcess(this);
+    Ctl::configureChild(*p);
     ++pendingToggles;
     emit stateChanged();
     connect(p, &QProcess::finished, this, [self, p, name](int code, QProcess::ExitStatus) {
@@ -425,6 +427,7 @@ void UsersTab::loadSessions()
 {
     sessionsAt = QDateTime::currentMSecsSinceEpoch();
     auto *p = new QProcess(this);
+    Ctl::configureChild(*p);
     connect(p, &QProcess::finished, this, [this, p](int code, QProcess::ExitStatus) {
         const QByteArray out = p->readAllStandardOutput();
         p->deleteLater();
@@ -457,6 +460,10 @@ void UsersTab::loadSessions()
             return;
         model->users = users;
         refresh();
+    });
+    connect(p, &QProcess::errorOccurred, this, [p](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart)
+            p->deleteLater();
     });
     p->start(QStringLiteral("loginctl"), {QStringLiteral("list-sessions"), QStringLiteral("--output=json"), QStringLiteral("--no-pager")});
 }
@@ -584,6 +591,7 @@ void ServicesTab::load()
         if (procs[user])
             continue;
         auto *p = new QProcess(this);
+        Ctl::configureChild(*p);
         procs[user] = p;
         connect(p, &QProcess::finished, this, [this, p, user](int, QProcess::ExitStatus) {
             parse(user, p->readAllStandardOutput());
@@ -756,11 +764,19 @@ void ServicesTab::control(const QString &verb)
     }
     // The user's own services: their own manager, no rights needed.
     auto *p = new QProcess(this);
+    Ctl::configureChild(*p);
     connect(p, &QProcess::finished, this, [this, p, unit, verb](int code, QProcess::ExitStatus) {
         const QString err = QString::fromUtf8(p->readAllStandardError()).trimmed();
         p->deleteLater();
         if (code != 0)
             serviceFailed(unit, verb, err.right(500));
+        load();
+    });
+    connect(p, &QProcess::errorOccurred, this, [this, p, unit, verb](QProcess::ProcessError e) {
+        if (e != QProcess::FailedToStart)
+            return;
+        p->deleteLater();
+        serviceFailed(unit, verb, QStringLiteral("systemctl could not be started."));
         load();
     });
     p->start(systemctlProgram(), {QStringLiteral("--user"), verb, unit});

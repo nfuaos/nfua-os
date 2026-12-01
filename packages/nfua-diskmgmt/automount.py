@@ -19,13 +19,14 @@ import dmservice  # noqa: E402
 import disks  # noqa: E402
 import ntfs  # noqa: E402
 import udisks  # noqa: E402
+from nfua_common import paths  # noqa: E402
 
 AUTOMOUNT_DIR = dmservice.AUTOMOUNT_DIR
 AUTOMOUNT_OPTS = dmservice.AUTOMOUNT_OPTS
 
 
 def fstab_path():
-    return os.environ.get("NFUA_DISKMGMT_FSTAB") or dmservice.FSTAB
+    return paths.test_env("NFUA_DISKMGMT_FSTAB", "") or dmservice.FSTAB
 
 
 def eligible_why(vol):

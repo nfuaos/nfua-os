@@ -133,6 +133,16 @@ t.ok("Replay off" in st.get("status", ""), "status line", st.get("status"))
 t.ok(os.path.exists(hotkeys.panel_flag()), "panel.open marker written")
 t.ok(shot("panel"), "picture of the panel")
 
+# Verify live X11 Corner Splash Card: XShape click-through + auto-dismiss
+r_sp = instance.ask(PSOCK, "SPLASH " + json.dumps({"kind": "recording_started", "game": "Test Game"}), timeout=3)
+t.eq(r_sp, "OK", "SPLASH command accepted on panel socket")
+st_sp = wait(lambda: state().get("splash") if (state().get("splash") or {}).get("visible") else None, 3) or {}
+t.ok(st_sp.get("visible") and st_sp.get("x11_shaped") and st_sp.get("title") == "Recording started",
+     "live X11 corner splash card mapped with XShape click-through", st_sp)
+t.ok(state().get("open") and state().get("grabbed"), "splash card did not steal focus/grab from panel")
+t.ok(wait(lambda: not (state().get("splash") or {}).get("visible"), 4.5),
+     "live corner splash card auto-dismisses within ~2.5 s")
+
 # ---------------------------------------------------------------- keys while it holds the keyboard + inline drawers
 t.eq(state().get("focus"), "replay", "focus starts on Instant Replay")
 keys.press("Right")

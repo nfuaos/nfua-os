@@ -97,19 +97,21 @@ ITEMS = [
                    "(about half a second) and it stays loaded after that."),
     dict(id="taskmgr", group="Shell & UI", kind="xdg", file="{config}/autostart/nfua-taskmgr.desktop",
          name="Task Manager (background)", owner="NFUA OS",
-         desc="Keeps Task Manager loaded (hidden, practically no CPU) so Alt+X / Ctrl+Shift+Esc open it at once "
+         desc="Keeps Task Manager loaded (hidden, practically no CPU) so Ctrl+Shift+Esc opens it at once "
               "and App history counts from login",
          script="{home}/.local/bin/nfua-taskmgr",
          quit=["{home}/.local/bin/nfua-taskmgr", "--quit"],
          closes_windows=True,
-         off_means="Task Manager still opens with Alt+X / Ctrl+Shift+Esc: the first press after login starts it "
+         off_means="Task Manager still opens with Ctrl+Shift+Esc: the first press after login starts it "
                    "(about 70 ms) and it stays loaded after that. App history then counts only from that first "
                    "press. Stopping it now closes an open Task Manager window."),
     dict(id="alttab", group="Shell & UI", kind="xdg", file="{config}/autostart/nfua-alttab.desktop",
          name="Alt+Tab task switcher", owner="NFUA OS",
          desc="The Alt+Tab window switcher (its autostart entry starts it as a user unit)",
-         script="{projects}/nfua-alttab/nfua-alttab.py", match_args=["--daemon"],
-         quit=["python3", "{projects}/nfua-alttab/nfua-alttab.py", "--quit"],
+         script="{projects}/nfua-alttab/nfua_alttab.py", match_args=["--daemon"],
+         match_alt=[["nfua-alttab", "--daemon"]],
+         quit=["python3", "{projects}/nfua-alttab/nfua_alttab.py", "--quit"],
+         stop_units=["nfua-alttab.service"],
          off_means="The switcher won't start at login and Alt+Tab does nothing: xfwm4's own Alt+Tab "
                    "binding was removed when it was installed.",
          warn="To get xfwm4's own switcher back run {projects}/nfua-alttab/install.py --undo instead "
@@ -117,15 +119,14 @@ ITEMS = [
     # ------------------------------------------------------------------ Tray apps
     dict(id="clipboard", group="Tray apps", kind="xdg", file="{config}/autostart/nfua-clipboard.desktop",
          name="Clipboard History (Win+V)", owner="NFUA OS",
-         desc="Win+V / Insert clipboard flyout and history",
+         desc="Win+V clipboard flyout and history",
          script="{projects}/nfua-clipboard/run.py",
          quit=["python3", "{projects}/nfua-clipboard/run.py", "--quit"],
          off_means="The daemon stops and won't start at login. Xfce's own Clipman stays off. "
-                        "Insert and Super+V stay bound in Xfce's keyboard shortcuts "
-                        "(xfce-move/bin/apply-hotkeys.sh), so pressing one starts the daemon again."),
+                   "Win+V stays bound in keyboard shortcuts, so pressing it starts the daemon again."),
     dict(id="actioncenter", group="Tray apps", kind="xdg", file="{config}/autostart/nfua-actioncenter.desktop",
          name="Action Center", owner="NFUA OS",
-         desc="Notification history and the Meta+A panel",
+         desc="Notification history and the Win+A panel",
          script="{projects}/nfua-actioncenter/run.py",
          quit=["python3", "{projects}/nfua-actioncenter/run.py", "--quit"],
          off_means="The Action Center is the notification server: with its autostart off, D-Bus "
@@ -278,7 +279,7 @@ ITEMS = [
     dict(id="xfce-session-target", group="Xfce session", kind="xdg", optional=True,   # a development PC's own entry
          file="{config}/autostart/xfce-session-target.desktop", oneshot=True, essential=True,
          proof_unit="xfce-graphical-session.target",
-         name="systemd session target (Xfce)", owner="xfce-move",
+         name="systemd session target (Xfce)", owner="Xfce session",
          desc="Starts graphical-session.target under Xfce for user units ordered after it",
          confirm="Xfce starts no graphical-session.target by itself: without this, user units ordered "
                  "after it start without the graphical session being marked up.",
@@ -310,14 +311,14 @@ ITEMS = [
     # ends that lock (a recovery step, never routine), so they are not catalog items.
     dict(id="xfce-lock", group="Xfce session", kind="kept-off", optional=True, essential=True,
          file="{config}/autostart/xfce4-screensaver.desktop",
-         name="Xfce screen locker (old)", owner="xfce-move",
+         name="Xfce screen locker (old)", owner="Xfce session",
          desc="xfce4-screensaver as a lock-only locker, the one before the lock screen: the lock screen's "
               "install.py turned its autostart off (undo = install.py --undo)",
          warn_on="Replaced by the lock screen: turning it back on while the lock screen runs gives two lockers. "
                  "To go back use {projects}/nfua-lockscreen/install.py --undo instead.",
          off_means="Under Xfce Lock and Win+L do nothing (xflock4 / loginctl lock-session find no locker). "
                    "Turning it off writes a Hidden=true override; the system entry stays."),
-    # volume-osd (old volume pop-up, xfce-move): removed 2026-11-16 with its script; the indicator replaces it.
+    # volume-osd (old volume pop-up): removed 2026-11-16 with its script; the indicator replaces it.
     # ------------------------------------------------------------------ System items kept off
     dict(id="sys-geoclue", group="System items kept off", kind="kept-off", optional=True, file="{config}/autostart/geoclue-demo-agent.desktop",
          name="GeoClue agent", owner="system (turned off)", desc="Location service agent",

@@ -42,6 +42,7 @@ def status_json(e):
             "owner": it.get("owner", ""), "on": bool(s["on_disk"]),
             "saved_choice": e.cfg["choices"].get(it["id"]),
             "running": bool(s["pids"]), "pids": [p["pid"] for p in s["pids"]],
+            "pss": sum(p.get("pss", p.get("rss", 0)) for p in s["pids"]),
             "next_run": s.get("next") or None, "only": s.get("only") or None,
             "essential": bool(it.get("essential")),
             "off_means": it.get("off_means", ""),

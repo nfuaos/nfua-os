@@ -80,7 +80,10 @@ def restore(path, trashed_at=None):
                 continue
             if base is not None and not orig.startswith("/"):
                 orig = os.path.join(base, orig)
-            if os.path.normpath(orig) != os.path.normpath(path):
+            if os.path.normpath(orig) != os.path.normpath(path) and not (
+                os.path.basename(orig) == name
+                and os.path.realpath(os.path.dirname(orig)) == os.path.realpath(os.path.dirname(path))
+            ):
                 continue
             try:
                 ts = time.mktime(time.strptime(date, "%Y-%m-%dT%H:%M:%S")) if date else 0

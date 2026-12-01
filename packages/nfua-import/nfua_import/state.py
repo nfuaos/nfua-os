@@ -70,21 +70,27 @@ class State:
         d.setdefault("imported", [])
         self.dirty = True
 
-    def known(self, digest):
+    def known(self, digest, skip=()):
         """The path of an earlier copy with this content (still there, same size), or None."""
         e = self.hashes.get(digest)
         if not e:
             return None
         p, size = e.get("path"), e.get("size")
+        if not p:
+            return None
+        rp = os.path.realpath(p)
+        skip_real = {os.path.realpath(s) for s in skip if s}
+        if rp in skip_real:
+            return None
         try:
-            if p and os.path.getsize(p) == size:
-                return p
+            if os.path.getsize(rp) == size:
+                return rp
         except OSError:
             pass
         return None
 
     def add_hash(self, digest, path, size):
-        self.hashes[digest] = {"path": path, "size": int(size)}
+        self.hashes[digest] = {"path": os.path.realpath(path), "size": int(size)}
         self.dirty = True
 
     def save(self):

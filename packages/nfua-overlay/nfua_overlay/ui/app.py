@@ -33,6 +33,8 @@ class Actions:
         rc, res = client.send(line)
         if rc != 0:
             hotkeys.toast(res.get("why", "not done"))
+        else:
+            self.shell.splash_for_command(line, res)
         return rc, res
 
     def screenshot(self):
@@ -66,7 +68,7 @@ class Actions:
 
     def bench_toggle(self):
         from .. import bench
-        bench.hotkey(hotkeys.toast)
+        bench.hotkey(hotkeys.toast, splash_fn=self.shell.splash.show_event)
 
     def bench_state(self):
         try:
@@ -122,6 +124,9 @@ class Shell:
         self.lk = look.Look(s if s and s >= 1 else 1.0)
         app.setFont(self.lk.font())
 
+        from .splash import SplashManager
+        self.splash = SplashManager(self.lk, parent=app)
+
         def restyle(c, m):
             look.use(m)
             app.setStyleSheet(self.lk.qss())
@@ -130,6 +135,8 @@ class Shell:
                 if callable(own):
                     own()
                 w.update()
+            if getattr(self, "splash", None):
+                self.splash.restyle()
 
         self.follow = qmode.follow(app, restyle, which="apps", colours=look.table)
         from .icons import app_icon
@@ -215,8 +222,29 @@ class Shell:
         except OSError:
             pass
 
+    def splash_for_command(self, line, res):
+        verb = (line or "").strip().split(" ", 1)[0].upper()
+        if verb == "REPLAY":
+            if res.get("replay"):
+                from .. import plan
+                secs = res.get("effective_replay_seconds") or plan.capped_replay_seconds(settings.load())[0]
+                self.splash.show_event("replay_on", waiting=bool(res.get("waiting")), seconds=secs)
+            else:
+                self.splash.show_event("replay_off")
+        elif verb == "RECORD":
+            if res.get("recording"):
+                self.splash.show_event("recording_started", path=res.get("file"))
+            else:
+                self.splash.show_event("recording_saved", path=res.get("file"))
+        elif verb == "SAVE":
+            self.splash.show_event("replay_saved", path=res.get("saving"), seconds=res.get("seconds"),
+                                   game=res.get("game"))
+        elif verb == "MIC":
+            self.splash.show_event("mic_muted" if res.get("mic_muted") else "mic_live")
+
     def quit(self):
         self.drop_flag()
+        self.splash.hide_now()
         try:
             self.panel.close_lock_watch()
             self.panel.releaseKeyboard()
@@ -255,6 +283,16 @@ class Shell:
         if verb == "KEY":
             self.panel.raw_key(rest)
             return "OK"
+        if verb == "SPLASH":
+            try:
+                data = json.loads(rest or "{}")
+            except ValueError as e:
+                return "ERR %s" % e
+            kind = data.pop("kind", "")
+            if not kind:
+                return "ERR missing splash kind"
+            self.splash.show_event(kind, **data)
+            return "OK"
         if verb == "STATE":
             focus = self.panel.focus()
 
@@ -276,6 +314,7 @@ class Shell:
                                "geometry": [self.panel.x(), self.panel.y(), self.panel.width(), self.panel.height()],
                                "status": self.panel.status.text(), "stats": self.panel.stats.text(),
                                "note": self.panel.note.text(),
+                               "splash": self.splash.state(),
                                "tiles": {k: [b.text(), b.isEnabled(), b.isChecked() if hasattr(b, "isChecked") else False]
                                          for k, b in self.panel.tiles.items()}})
         if verb == "TESTBLOCK" and gate.in_harness():   # tests only: the main thread stuck in C

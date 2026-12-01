@@ -485,14 +485,15 @@ class FeatureMixin:
 
     def record_job(self, job):
         """After a file job: remember it for Undo."""
-        if not self.feat("undo") or getattr(job, "cancelled", False):
+        if not self.feat("undo") or getattr(job, "cancelled", False) or getattr(job, "no_undo", False):
             return
         mode = job.mode
         if mode == "move":
             pairs = [(s, d) for s, d in getattr(job, "pairs", []) if os.path.lexists(d) and not os.path.lexists(s)]
             self.record("move", pairs)
         elif mode in ("copy", "zip", "unzip", "extract", "compress"):
-            self.record("copy", [p for p in job.created if os.path.lexists(p)])
+            mtimes = dict(getattr(job, "created_mtimes", None) or {})
+            self.record("copy", [p for p in job.created if os.path.lexists(p)], mtimes=mtimes)
         elif mode == "trash":
             self.record("trash", [p for p in job.sources if not os.path.lexists(p)], t=job.started)
 
@@ -554,7 +555,7 @@ class FeatureMixin:
         elif other:
             self.run_archive("extract", other, dest, how)
 
-    def extract_native(self, paths, dest, how, show=False, done=None, members=None, strip="", opened=None):
+    def extract_native(self, paths, dest, how, show=False, done=None, members=None, strip="", opened=None, undo=True):
         """Look into the archives on a worker thread (nothing is written), ask what has to be
         asked (suspicious size, password), then start the extraction as a file job.
         show: open the destination afterwards; done: called when all is over (or nothing started);
@@ -643,10 +644,13 @@ class FeatureMixin:
             for p, pwd, bomb in tools:                # 7z, rar: the installed 7-Zip does the work
                 job = X.ArchiveJob("extract", [p], dest, how)
                 job.members, job.strip, job.pwd, job.allow_bomb = members, strip.strip("/"), pwd, bomb
+                if not undo:
+                    job.no_undo = True
                 ui = self._start_job(job)
                 ui.after = lambda ui=ui: over(ui)
             for group, pwd, bomb in jobs:
-                self._job_opts = {"how": how, "pwd": pwd, "members": members, "strip": strip, "allow_bomb": bomb}
+                self._job_opts = {"how": how, "pwd": pwd, "members": members, "strip": strip,
+                                  "allow_bomb": bomb, "undo": bool(undo)}
                 ui = self.run_job("unzip", group, dest)
                 ui.after = lambda ui=ui: over(ui)
         core.run_async(look, go)
@@ -676,7 +680,7 @@ class FeatureMixin:
                     self.message("File Explorer", f"Could not open {e.name}.", "error")
             finally:
                 core._SKIP_RECENT.discard(target)
-        self.extract_native([e.arc], folder, "exact", members=[e.member], strip=e.inner, opened=opened)
+        self.extract_native([e.arc], folder, "exact", members=[e.member], strip=e.inner, opened=opened, undo=False)
 
     def zip_extract_selected(self, dest=None):
         """Extract the selected entries of the open archive (all of this folder when none)."""
@@ -1033,7 +1037,8 @@ class FeatureMixin:
         pairs = d.pairs()
         targets = {n for _o, n in pairs}
         sources = {o for o, _n in pairs}
-        clash = [n for n in targets if os.path.lexists(n) and n not in sources]
+        same_ci = {n for o, n in pairs if core.is_case_only_rename(o, n)}
+        clash = [n for n in targets if os.path.lexists(n) and n not in sources and n not in same_ci]
         if clash:
             self.message("Rename", "These names are taken already:\n\n" +
                          "\n".join(os.path.basename(c) for c in clash[:8]), "warning")

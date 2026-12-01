@@ -3,6 +3,7 @@
 #include "core.h"
 #include "procctl.h"
 #include <QWidget>
+#include <functional>
 
 namespace Act {
 
@@ -47,5 +48,7 @@ QString describeTargets(const QVector<Ctl::Target> &targets);
 int ask(QWidget *parent, const QString &name, const QString &title, const QString &text, const QString &info,
         const QString &yes, const QString &no, bool warning = false);
 void info(QWidget *parent, const QString &title, const QString &text);
+int activeBackgroundJobs();
+void setBusyChanged(std::function<void()> cb);
 
 } // namespace Act

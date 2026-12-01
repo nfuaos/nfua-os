@@ -125,6 +125,7 @@ _sig(_x, "XFreePixmap", c_int, D, c_ulong)
 _sig(_x, "XClearArea", c_int, D, W, c_int, c_int, c_uint, c_uint, c_int)
 _sig(_x, "XGetImage", POINTER(XImage), D, c_ulong, c_int, c_int, c_uint, c_uint, c_ulong, c_int)
 _sig(_x, "XDestroyImage", c_int, POINTER(XImage))
+_sig(_x, "XGetSelectionOwner", W, D, A)
 
 _ERRFUNC = ctypes.CFUNCTYPE(c_int, c_void_p, c_void_p)
 _x.XSetErrorHandler.restype = _ERRFUNC
@@ -264,6 +265,10 @@ class X:
         """Events of one more window on this connection (0 = none again)."""
         _x.XSelectInput(self.d, xid, mask)
         _x.XFlush(self.d)
+
+    def compositor_running(self, screen=0):
+        """True when a compositing manager owns `_NET_WM_CM_S<screen>`."""
+        return bool(_x.XGetSelectionOwner(self.d, self.atom("_NET_WM_CM_S%d" % screen)))
 
     # ---- properties
     def _get(self, xid, prop, length=1024):

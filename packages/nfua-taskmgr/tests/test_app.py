@@ -490,15 +490,29 @@ def main():
     finally:
         s.close()
 
-    # ---------------------------------------------------------------- priority boost (own instance, real RealtimeKit)
+    # ---------------------------------------------------------------- priority boost (visible-only nice -10, child nice 0)
     s = Session(extra_env={"NFUA_TASKMGR_NO_BOOST": "0"})
     try:
-        s.start()
+        s.start("--hidden")
+        st_hidden = json.loads(s.client("--status")[1])
+        check("hidden start: runs at nice 0 (not boosted while hidden)", st_hidden.get("nice") == 0, st_hidden)
+        s.client("--show")
         st = wait_for(lambda: (lambda j: j if j.get("nice") == -10 else None)(json.loads(s.client("--status")[1])), 5)
         if st is None and subprocess.run(["systemctl", "is-active", "rtkit-daemon"], capture_output=True, text=True).stdout.strip() != "active":
             print("   RealtimeKit is not running: boost not tested")
         else:
-            check("runs at nice -10 through RealtimeKit", st is not None, s.client("--status")[1])
+            check("visible: runs at nice -10 through RealtimeKit", st is not None, s.client("--status")[1])
+            # sampler and gpu threads must stay at nice 0 (only GUI thread boosted)
+            worker_nices = {}
+            for tid in os.listdir(f"/proc/{s.app.pid}/task"):
+                try:
+                    comm = open(f"/proc/{s.app.pid}/task/{tid}/comm").read().strip()
+                    if comm in ("sampler", "gpu"):
+                        worker_nices[comm] = int(open(f"/proc/{s.app.pid}/task/{tid}/stat").read().rsplit(") ", 1)[1].split()[16])
+                except OSError:
+                    pass
+            check("sampler and gpu threads remain at nice 0 while GUI is visible",
+                  worker_nices and all(v == 0 for v in worker_nices.values()), worker_nices)
             import shutil
             bdir = os.path.join(s.tmp, "bin")
             os.makedirs(bdir, exist_ok=True)
@@ -514,6 +528,34 @@ def main():
                 os.kill(int(p), signal.SIGKILL)
             helper = subprocess.run(["pgrep", "-P", str(s.app.pid)], capture_output=True, text=True).stdout.split()
             check("GPU helper is a child process", any(open(f"/proc/{p}/comm").read().strip() == "nfua-taskmgr-gp" for p in helper), helper)
+            helper_nice = [int(open(f"/proc/{p}/stat").read().rsplit(") ", 1)[1].split()[16]) for p in helper if open(f"/proc/{p}/comm").read().strip() == "nfua-taskmgr-gp"]
+            check("GPU helper runs at nice 0 (never inherits -10)", helper_nice and all(n == 0 for n in helper_nice), helper_nice)
+            s.client("--hide")
+            dropped = wait_for(lambda: (lambda j: j if j.get("nice") == 0 else None)(json.loads(s.client("--status")[1])), 4)
+            check("hidden again: priority drops back to nice 0", dropped is not None, s.client("--status")[1])
+            s.client("--show")
+            reboosted = wait_for(lambda: (lambda j: j if j.get("nice") == -10 else None)(json.loads(s.client("--status")[1])), 5)
+            check("shown again: priority raises back to nice -10", reboosted is not None, s.client("--status")[1])
+    finally:
+        s.close()
+
+    # ---------------------------------------------------------------- tray icon pixel-diff D-Bus suppression (P1-18)
+    s = Session()
+    try:
+        s.start("--hidden")
+        s.client("--set", "appHistory", "false")
+        s.tm("option", "trayIcon", 1)
+        wait_for(lambda: s.dump().get("trayIconSets", 0) >= 1, 5)
+        time.sleep(2.5)
+        sets0 = s.dump().get("trayIconSets", 0)
+        time.sleep(6.0)
+        sets1 = s.dump().get("trayIconSets", 0)
+        # On an idle system (< 4% CPU), bars are all 1 px high, so the pixmap pixels do not change across ticks.
+        cpu_now = float(s.dump().get("trayTip", "CPU 0%").split()[1].rstrip("%"))
+        if cpu_now < 4.0:
+            check("tray icon not re-sent over D-Bus when pixmap pixels do not change (P1-18)", sets1 == sets0, (sets0, sets1, cpu_now))
+        else:
+            check("trayIconSets counter advances only on real changes", sets1 >= sets0, (sets0, sets1, cpu_now))
     finally:
         s.close()
     return summary("app")

@@ -29,7 +29,7 @@ T = tempfile.mkdtemp(prefix="nfua-settings-hardening3-")
 W = os.path.join(T, "w")
 os.makedirs(os.path.join(W, "bin"))
 CALLS = os.path.join(W, "calls.log")
-os.environ.update(W=W, NFUA_SETTINGS_CALLS=CALLS, HOME=os.path.join(W, "home"),
+os.environ.update(W=W, NFUA_SETTINGS_CALLS=CALLS, NFUA_SETTINGS_ROOT=W + "/root", HOME=os.path.join(W, "home"),
                   XDG_CONFIG_HOME=os.path.join(W, "home", ".config"), XDG_DATA_HOME=os.path.join(W, "home", ".local", "share"),
                   XDG_RUNTIME_DIR=os.path.join(T, "run"),
                   PATH=os.path.join(W, "bin") + ":" + os.environ.get("PATH", ""))
@@ -89,8 +89,7 @@ def meta_now():
 
 
 def entry(dpy, w, h, r, x, y):
-    return "%s: %dx%d_%d @%dx%d +%d+%d {ViewPortIn=%dx%d, ViewPortOut=%dx%d+0+0, %s}" % (dpy, w, h, r, w, h, x, y, w, h,
-                                                                                          w, h, TOK)
+    return "%s: %dx%d_%d @%dx%d +%d+%d {ViewPortIn=%dx%d, ViewPortOut=%dx%d+0+0}" % (dpy, w, h, r, w, h, x, y, w, h, w, h)
 
 
 def screens(outs, meta, **more):

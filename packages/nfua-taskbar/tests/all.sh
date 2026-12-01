@@ -31,6 +31,7 @@ for s in "$@"; do case "$s" in golden) GOLDEN=1; COMPOSITOR=1; GUARDS=1;; peek) 
 if [ $# -eq 0 ]; then
     mkdir -p "$W/logo-home" && mkdir -p -m 700 "$W/logo-run"
     env -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$W/logo-home" XDG_RUNTIME_DIR="$W/logo-run" python3 "$HERE/test_logo.py" || RC=1
+    env -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$W/logo-home" XDG_RUNTIME_DIR="$W/logo-run" python3 "$HERE/test_solar.py" || RC=1
     env -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$W/logo-home" XDG_RUNTIME_DIR="$W/logo-run" python3 "$HERE/test_symbols.py" || RC=1   # close / pin / unpin = shared slots
     env -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$W/logo-home" XDG_RUNTIME_DIR="$W/logo-run" python3 "$HERE/test_release_files.py" || RC=1   # design mock-ups are made locally, never kept in git (H-12)
     env -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$W/logo-home" XDG_RUNTIME_DIR="$W/logo-run" python3 "$HERE/test_battery.py" || RC=1   # laptop battery part (stand-in power_supply folder)

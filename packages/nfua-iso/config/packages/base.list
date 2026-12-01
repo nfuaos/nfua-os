@@ -112,6 +112,7 @@ fwupd
 ubuntu-drivers-common
 ddcutil
 lm-sensors
+thermald
 # security confinement, POSIX ACL tools, crash capture (G-02, G-03, N-06)
 apparmor
 acl

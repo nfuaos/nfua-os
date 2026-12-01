@@ -19,7 +19,7 @@ def in_harness(env=None):
 def gate(env=None, root=False, proc="/proc"):
     """None when user-confirmed fixes / mutations are permitted, else human-readable refusal reason.
 
-    When `root=True` (for privileged pkexec actions), also walks `/proc` ancestors via
+    When `root=True` (for privileged system-action guards), also walks `/proc` ancestors via
     `automation.in_tree(os.getpid(), proc=proc)` and fails closed (-1) if the tree cannot be read.
     """
     e = os.environ if env is None else env
