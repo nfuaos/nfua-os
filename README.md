@@ -78,7 +78,7 @@
 
 ## Why X11 and a Classic-Feel Shell?
 
-- **Lowest possible input latency:** X11 with the window compositor **OFF by default** (`F12` toggles it on demand) eliminates forced compositor buffering and frame-pacing overhead in competitive shooters and MOBAs.
+- **Lowest possible input latency:** X11 with the window compositor **OFF by default** (toggleable anytime in **Settings → Visual effects** or via the **Presets Wheel**) eliminates forced compositor buffering and frame-pacing overhead in competitive shooters and MOBAs.
 - **Game Mode (`Win+G`):** Freezes selected background applications (`SIGSTOP`) and isolates CPU cores cleanly between the game and system background tasks, automatically restoring everything when the game exits.
 - **Familiar power-user workflow, zero relearning:** Classic bottom-left Start Menu, sharp taskbar, Alt+Tab switcher, `Win+R` Run box, `Win+V` Clipboard history, `Win+Shift+S` Snip tool, `Ctrl+Alt+Del` hardware-level rescue screen (works even over frozen fullscreen games), File Explorer, native C++/Qt6 Task Manager, Device Manager, Disk Management, Services, Event Viewer, Task Scheduler, Firewall, and Registry Editor (over Xfce/dconf/shell keys with full undo history).
 - **Full control with guardrails:** No hidden telemetry, no forced updates, no forced online accounts. System-changing tools use explicit confirmations, Polkit privilege elevation, and Btrfs restore points so you stay in charge.
