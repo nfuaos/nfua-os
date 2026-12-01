@@ -41,9 +41,10 @@ LOCK_WAIT = 60
 GEN_TIMEOUT = 300
 IDLE_SECONDS = 60
 MAX_REQUESTS = 4                # requests in work at once (each may wait minutes for the password)
+MAX_LOG_BYTES = 256 * 1024
 BUSY_WORDS = "Settings' system part is busy with %d other requests: try again in a moment"
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-NAME_RX = re.compile(r"^[a-z]{2,3}(_[A-Z]{2})?(@[a-z]{2,10})?$")
+NAME_RX = re.compile(r"[a-z]{2,3}(_[A-Z]{2})?(@[a-z]{2,10})?")
 AUTOMATION_WORDS = ("formats are not added for an automation session or its terminal (process %s has "
                     "automation session variables); open Settings from the Start menu")
 
@@ -89,7 +90,7 @@ def supported(ctx):
                 if len(parts) != 2 or parts[1] != "UTF-8":
                     continue
                 full = parts[0]
-                m = re.match(r"^([a-z]{2,3}(?:_[A-Z]{2})?)\.UTF-8(@[a-z]{2,10})?$", full)
+                m = re.fullmatch(r"([a-z]{2,3}(?:_[A-Z]{2})?)\.UTF-8(@[a-z]{2,10})?", full)
                 if m:
                     out[m.group(1) + (m.group(2) or "")] = full
     except OSError:
@@ -99,11 +100,11 @@ def supported(ctx):
 
 def check_name(name, ctx):
     """The checked full name ("uk_UA.UTF-8") or Invalid; before any password prompt."""
-    if not isinstance(name, str) or len(name) > 24 or not NAME_RX.match(name):
-        raise Invalid("not a locale name: %r" % (name,)[:40])
+    if not isinstance(name, str) or len(name) > 24 or not NAME_RX.fullmatch(name):
+        raise Invalid("not a locale name: %r" % (str(name)[:40],))
     full = supported(ctx).get(name)
     if not full:
-        raise Invalid("%s is not in the C library's list of locales that can be made" % name)
+        raise Invalid("%s is not in the C library's list of locales that can be made" % str(name)[:40])
     return full
 
 
@@ -239,6 +240,10 @@ class PolkitAuthority:
         return "no", "not authorized"
 
 
+def _short(val, limit=40):
+    return val if isinstance(val, (int, float, bool)) else str(val)[:limit]
+
+
 class Service:
     def __init__(self, conn, ctx, authority, stop_pid=1, idle=IDLE_SECONDS, on_idle=None):
         from gi.repository import Gio
@@ -247,17 +252,28 @@ class Service:
         self.busy = 0
         self.last = time.monotonic()
         self.slots = threading.BoundedSemaphore(MAX_REQUESTS)
+        self._log_lock = threading.Lock()
         info = Gio.DBusNodeInfo.new_for_xml(XML)
         self.reg = conn.register_object(OBJ, info.interfaces[0], self._call, None, None)
 
     def log(self, uid, pid, method, args, result):
-        line = "%s uid=%s pid=%s %s %s -> %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), uid, pid, method,
-                                                    json.dumps(args, default=str)[:120], result)
+        safe_args = [_short(a) for a in args] if isinstance(args, (tuple, list)) else _short(args)
+        safe_res = str(result).replace("\r", " ").replace("\n", " ")[:200]
+        line = "%s uid=%s pid=%s %s %s -> %s\n" % (
+            time.strftime("%Y-%m-%dT%H:%M:%S"), uid, pid, _short(method),
+            json.dumps(safe_args, default=str)[:120], safe_res)
         try:
             d = self.ctx.at(STATE_DIR)
             os.makedirs(d, mode=0o755, exist_ok=True)
-            with open(os.path.join(d, "locale-changes.log"), "a", encoding="utf-8") as f:
-                f.write(line)
+            p = os.path.join(d, "locale-changes.log")
+            with self._log_lock:
+                try:
+                    if os.path.getsize(p) >= MAX_LOG_BYTES:
+                        os.replace(p, p + ".1")
+                except OSError:
+                    pass
+                with open(p, "a", encoding="utf-8") as f:
+                    f.write(line)
         except OSError:
             pass
 
@@ -305,20 +321,19 @@ class Service:
     def _work(self, sender, method, args, invocation):
         from gi.repository import GLib
         uid = pid = "?"
+        authed = False
         try:
             if method == "GetInfo":
                 return self._finish(invocation, GLib.Variant("(s)", (json.dumps(
                     {"version": VERSION, "generator": self.ctx.generator()}),)))
             if method != "AddLocale":
-                return self._finish(invocation, error=("Invalid", "unknown method %s" % method))
+                return self._finish(invocation, error=("Invalid", "unknown method %s" % str(method)[:40]))
             pid, uid = self._caller(sender)
             who = automation_in_tree(pid, self.stop_pid)
             if who is not None:
-                self.log(uid, pid, method, args, "refused (automation session, pid %s)" % who)
                 return self._finish(invocation, error=("AutomationSession", AUTOMATION_WORDS % who))
-            full = check_name(args[0], self.ctx)              # before the password prompt
+            full = check_name(args[0] if args else "", self.ctx)   # before the password prompt
             if installed(self.ctx, full) and self.ctx.root == "/":
-                self.log(uid, pid, method, args, "already there")
                 return self._finish(invocation, GLib.Variant("(s)", (json.dumps(
                     {"added": full, "already": True, "detail": "already installed"}),)))
             verdict, why = self.authority.check(sender, ACTION, True)
@@ -326,17 +341,20 @@ class Service:
                 self.log(uid, pid, method, args, verdict)
                 return self._finish(invocation, error=("Dismissed" if verdict == "dismissed" else "NotAuthorized",
                                                        why or "not authorized"))
+            authed = True
             _ok, detail = generate(self.ctx, full)
             self.log(uid, pid, method, args, "added %s (%s)" % (full, detail))
             return self._finish(invocation, GLib.Variant("(s)", (json.dumps(
                 {"added": full, "already": False, "detail": detail}),)))
         except Invalid as e:
-            self.log(uid, pid, method, args, "invalid: %s" % e)
+            if authed:
+                self.log(uid, pid, method, args, "invalid: %s" % str(e)[:120])
             return self._finish(invocation, error=("Invalid", str(e)))
         except Exception as e:                                # never leave a caller hanging
-            self.log(uid, pid, method, args, "error: %r" % e)
-            return self._finish(invocation, error=("Failed", str(e) if isinstance(e, Failed)
-                                                   else "%s: %s" % (type(e).__name__, e)))
+            if authed:
+                self.log(uid, pid, method, args, "error: %r" % (str(e)[:120],))
+            return self._finish(invocation, error=("Failed", str(e)[:200] if isinstance(e, Failed)
+                                                   else "%s: %s" % (type(e).__name__, str(e)[:120])))
 
     def idle_check(self):
         if self.busy == 0 and time.monotonic() - self.last > self.idle:

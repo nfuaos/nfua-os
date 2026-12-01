@@ -42,8 +42,8 @@ AUTOMATIC = tuple(t for t in TYPES if t != MANUAL)
 TYPE_WORDS = {"Manual": "Manual", "Install": "Install", "Update": "Update", "Driver": "Driver",
               "Settings": "Settings", "Scheduled": "Scheduled", "Undo": "Undo"}
 
-ID_RE = re.compile(r"^\d{8}-\d{6}(-\d{1,3})?$")
-TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+ID_RE = re.compile(r"\A\d{8}-\d{6}(-\d{1,3})?\Z")
+TOKEN_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,64}\Z")
 DESC_MAX = 120
 
 
@@ -91,14 +91,14 @@ class Invalid(ValueError):
 
 
 def check_id(v):
-    if not isinstance(v, str) or not ID_RE.match(v):
-        raise Invalid("not a restore point id: %r" % (v,))
+    if not isinstance(v, str) or not ID_RE.fullmatch(v):
+        raise Invalid("not a restore point id: %r" % (str(v)[:40],))
     return v
 
 
 def check_token(req):
     t = req.get("token", "")
-    if not isinstance(t, str) or not TOKEN_RE.match(t):
+    if not isinstance(t, str) or not TOKEN_RE.fullmatch(t):
         raise Invalid("token missing or not valid")
     return t
 
@@ -123,7 +123,7 @@ def check_create(req):
     req = _obj(req)
     t = req.get("type", MANUAL)
     if t not in TYPES or t == "Undo":
-        raise Invalid("unknown restore point type %r" % (t,))
+        raise Invalid("unknown restore point type %r" % (str(t)[:40],))
     return {"token": check_token(req), "description": clean_description(req.get("description")), "type": t,
             "pinned": bool(req.get("pinned", False))}
 

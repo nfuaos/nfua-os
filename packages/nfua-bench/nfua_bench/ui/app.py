@@ -1,4 +1,5 @@
 """Main Qt6 window for NFUA Performance Index (`nfua-bench`, NFUA-IDX v3.0)."""
+import html
 import json
 import os
 import shutil
@@ -830,6 +831,7 @@ class BenchWindow(QMainWindow):
         self.share_url_lbl = QLabel("")
         self.share_url_lbl.setObjectName("small")
         self.share_url_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.share_url_lbl.setTextFormat(Qt.TextFormat.RichText)
         self.share_url_lbl.setOpenExternalLinks(True)
         self.share_url_lbl.setWordWrap(True)
         self.share_url_lbl.hide()
@@ -1144,11 +1146,13 @@ class BenchWindow(QMainWindow):
         else:
             self.submit_btn.setText("Submit to Leaderboard")
 
-        share_url = res.get("share_url") or ""
+        share_url = upload.sanitize_share_url(res.get("share_url"))
         if share_url:
-            self.share_url_lbl.setText('<a href="%s">%s</a>' % (share_url, share_url))
+            esc_url = html.escape(share_url, quote=True)
+            self.share_url_lbl.setText('<a href="%s">%s</a>' % (esc_url, esc_url))
             self.share_url_lbl.show()
         else:
+            self.share_url_lbl.setText("")
             self.share_url_lbl.hide()
 
     def start_benchmark(self, quick=False):
@@ -1314,14 +1318,17 @@ class BenchWindow(QMainWindow):
             updated = dict(self.current_result)
             updated["world_percentile"] = resp["world_percentile"]
             updated["world_label"] = "Top %d%% in the world" % resp["world_percentile"]
-            if resp.get("share_url"):
-                updated["share_url"] = resp["share_url"]
+            share_url = upload.sanitize_share_url(resp.get("share_url"))
+            if share_url:
+                updated["share_url"] = share_url
             self._apply_result(updated, self._active_delta())
             self._refresh_history()
             msg = "Submitted! Standing: Top %d%% in the world." % resp["world_percentile"]
-            if resp.get("share_url"):
-                msg += "\nShare URL: %s" % resp["share_url"]
-            QMessageBox.information(self, DISPLAY_NAME, msg)
+            if share_url:
+                msg += "\nShare URL: %s" % share_url
+            box = QMessageBox(QMessageBox.Icon.Information, DISPLAY_NAME, msg, QMessageBox.StandardButton.Ok, self)
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.exec()
 
     def _export_json_leaderboard(self, out_path=None):
         if not self.current_result:

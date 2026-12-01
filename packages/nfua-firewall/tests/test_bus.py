@@ -470,8 +470,70 @@ def vpn_kill_switch_bus():
     t.eq(c.get_vpn_kill_switch()["active"], False, "SetVpnKillSwitch(False) turns it off")
 
 
+def security_guards_and_logging():
+    """B-1, B-2, X-2 over D-Bus: pre-auth refusals do not append to changes.log, caller values are
+    truncated/sanitized before formatting, and SetAllowedApp/AddRule cannot bypass protected rules."""
+    log_path = os.path.join(fx.work, "state", "changes.log")
+    log_before = open(log_path, encoding="utf-8").read() if os.path.exists(log_path) else ""
+
+    # Pre-auth polkit refusals & AutomationSession refusal must NOT append to changes.log
+    fx.polkit(change="no")
+    try:
+        c.add_rule({"name": "PreAuthNo"})
+        t.ok(False, "polkit no")
+    except model.ServiceError as e:
+        t.eq(e.kind, "NotAuthorized", "pre-auth no -> NotAuthorized")
+    fx.polkit(change="dismissed")
+    try:
+        c.set_logging("high")
+        t.ok(False, "polkit dismissed")
+    except model.ServiceError as e:
+        t.eq(e.kind, "Dismissed", "pre-auth dismissed -> Dismissed")
+    fx.polkit()
+    out = subprocess.run([sys.executable, "-c", CLIENT % ROOT],
+                         env={"PATH": os.environ["PATH"], "NFUA_FIREWALL_BUS_ADDRESS": fx.address,
+                              "HOME": os.environ.get("HOME", "/tmp"), "CLAUDECODE": "1"},
+                         capture_output=True, text=True).stdout.split()
+    t.eq(out, ["read-ok", "change", "AutomationSession"], "automation session refused")
+    log_after_refusals = open(log_path, encoding="utf-8").read() if os.path.exists(log_path) else ""
+    t.eq(log_after_refusals, log_before, "X-2: pre-auth refusals did not append to changes.log")
+
+    # B-1 & B-2 over D-Bus
+    c.set_vpn_kill_switch(True, {"vpn_name": "wg-bus", "allow_lan": False,
+                                 "interfaces": ["wg0"], "endpoints": ["198.51.100.10:51820/udp"]})
+    try:
+        c.set_allowed_app("rule:killswitch-deny", False, False)
+        t.ok(False, "B-1 over D-Bus must refuse")
+    except model.ServiceError as e:
+        t.eq(e.kind, "Invalid", "B-1: SetAllowedApp on killswitch-deny -> Invalid over D-Bus")
+    try:
+        c.add_rule({"name": "BusAlias", "action": "deny", "direction": "out"})
+        t.ok(False, "B-2 over D-Bus must refuse")
+    except model.ServiceError as e:
+        t.eq(e.kind, "Invalid", "B-2: AddRule aliasing killswitch-deny -> Invalid over D-Bus")
+    c.set_vpn_kill_switch(False)
+
+    # X-2: oversized caller field key and newline injection in description are truncated & sanitized
+    long_key = "K" * 200 + "\nINJECT"
+    try:
+        c.add_rule({"name": "BadKey", long_key: "v"})
+        t.ok(False, "unknown oversized key refused")
+    except model.ServiceError as e:
+        t.ok(e.kind == "Invalid" and "KKKK..." in e.message and "INJECT" not in e.message,
+             "X-2: caller-supplied unknown key truncated before error formatting", e.message)
+    rid = c.add_rule({"name": "DescNewline", "description": "line1\n2099-01-01 FAKE_LOG_ENTRY",
+                      "protocol": "tcp", "local_ports": "44444"})
+    c.delete_rules([rid])
+    log_now = open(log_path, encoding="utf-8").read()
+    new_lines = log_now[len(log_before):].splitlines()
+    t.ok(not any(ln.startswith("2099-01-01") for ln in new_lines),
+         "X-2: newline in caller description cannot inject a forged log line", new_lines)
+    t.ok(not any("INJECT" in ln for ln in new_lines),
+         "X-2: oversized caller field truncated in changes.log", new_lines)
+
+
 for fn in (reading, changes, refusals, claude_gate, gate_words, not_installed, idle_exit, plan_and_verdicts, views,
-           sharing_hook, old_names, sysctl, vpn_kill_switch_bus, busy):
+           sharing_hook, old_names, sysctl, vpn_kill_switch_bus, security_guards_and_logging, busy):
     t.section(fn)
 fx.stop()
 t.eq(sandbox.host_checks(), before, "host untouched")

@@ -29,6 +29,8 @@ echo "== distro lock picture: the package's copy shows nfua-backgrounds' picture
 out=$(nfua_noscreen python3 tests/test_defaults.py 2>&1); echo "$out" | grep -E '^(PASS|FAIL)'; nfua_count "$out"
 echo "== Wave 3A hardening: force-grab escalation and idle must-lock (no screen)"
 out=$(nfua_noscreen python3 tests/test_hardening.py 2>&1); echo "$out" | grep -E '^(PASS|FAIL)'; nfua_count "$out"
+echo "== E-1 / E-3 / E-4 security fixes (was-locked marker, best-effort state, waitpid fail-closed)"
+out=$(nfua_offscreen python3 tests/test_security_fixes.py 2>&1); echo "$out" | grep -E '^(PASS|FAIL)'; nfua_count "$out"
 echo "== avatar: default beveled octagon frame + visor silhouette across 100%-200% DPI (offscreen)"
 out=$(nfua_offscreen python3 tests/test_avatar.py 2>&1); echo "$out" | grep -E '^(PASS|FAIL)'; nfua_count "$out"
 echo "== lock: no window manager"

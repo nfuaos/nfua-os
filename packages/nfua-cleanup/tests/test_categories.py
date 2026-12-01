@@ -155,9 +155,14 @@ def s_clean_system():
          "snaps: only the disabled revision removed; the one in use is not even tried", r.json())
     t.ok(not any(c["cmd"] == "snap" and "--revision=120" in c["args"] for c in fx.calls()), "snap remove never ran for 120")
     k = system.Kernels()
+    t.eq(system.VERSION_RE.fullmatch("6.8.0-40\n"), None, "X-3: VERSION_RE rejects trailing newline")
+    t.eq(system.KPKG.fullmatch("linux-image-6.8.0-40-generic\n"), None, "X-3: KPKG rejects trailing newline")
+    t.eq(system.NAME_RE.fullmatch("core22\n"), None, "X-3: NAME_RE rejects trailing newline")
+    t.eq(user.TempFiles.SKIP.fullmatch(".X11-unix\n"), None, "X-3: TempFiles.SKIP rejects trailing newline")
+    t.eq(user.ShellLogs.LOG.search("foo.log\n"), None, "X-3: ShellLogs.LOG rejects trailing newline")
     apt_before = sum(c["cmd"] == "apt-get" for c in fx.calls())
-    r = k.clean(sctx, {"versions": ["6.8.0-50", "6.8.0-45", "../../x", "6.8.0-99"]})
-    t.ok(r.files == 0 and len(r.skipped) == 4 and any(s.startswith("6.8.0-45: ") and "way back" in s for s in r.skipped),
+    r = k.clean(sctx, {"versions": ["6.8.0-50", "6.8.0-45", "../../x", "6.8.0-99", "6.8.0-40\n"]})
+    t.ok(r.files == 0 and len(r.skipped) == 5 and any(s.startswith("6.8.0-45: ") and "way back" in s for s in r.skipped),
          "kernels: the running one, the fallback, a bad and an unknown version refused", r.json())
     t.eq(sum(c["cmd"] == "apt-get" for c in fx.calls()), apt_before, "apt-get never ran for refused kernels")
     rctx = fx.ctx(uid=0)

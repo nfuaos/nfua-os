@@ -17,6 +17,7 @@ the oldest unpinned automatic points are pruned first. While rsync runs, a watch
 free space reaches the floor, and the half-made point is removed: the disk is never filled.
 """
 
+import errno
 import fcntl
 import glob
 import json
@@ -40,6 +41,8 @@ PERCENT = re.compile(r"\s(\d{1,3})%")
 HARNESS_VARS = ("NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY", "NFUA_COMMON_RESTART_TEST", "NFUA_TEST_NO_ROOT")
 MARKERS = ("etc", "usr/bin", "var/lib/dpkg/status")      # a tree that lacks one is never restored
 BTRFS_SUBVOL_INO = 256                  # the root folder of every btrfs subvolume has this inode number
+ALLOWED_NESTED = frozenset(("var/lib/docker", "var/lib/containers", "var/lib/machines", "var/lib/portables"))
+LOG_MAX_BYTES = 1024 * 1024             # cap changes.log at 1 MiB (+ one rotated .1 backup)
 
 
 class Failure(Exception):
@@ -270,7 +273,7 @@ class Index:
         except OSError:
             return out
         for i in ids:
-            if names.ID_RE.match(i):
+            if names.ID_RE.fullmatch(i):
                 m = read_json(os.path.join(self.points_dir(), i, "point.json"))
                 if m and m.get("id") == i and m.get("complete"):
                     out.append(m)
@@ -312,8 +315,15 @@ class Index:
     def log(self, line):
         try:
             os.makedirs(self.dir, mode=0o755, exist_ok=True)
-            with open(os.path.join(self.dir, "changes.log"), "a", encoding="utf-8") as f:
-                f.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.ctx.now())), line))
+            path = os.path.join(self.dir, "changes.log")
+            try:
+                if os.path.getsize(path) >= LOG_MAX_BYTES:
+                    os.replace(path, path + ".1")
+            except OSError:
+                pass
+            clean = re.sub(r"[\x00-\x1f\x7f]", " ", str(line))[:1000]
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.ctx.now())), clean))
         except OSError:
             pass
 
@@ -560,7 +570,7 @@ class RsyncEngine(Engine):
         write_json(os.path.join(partial, "point.json"), meta, 0o600)
         os.rename(partial, os.path.join(self.snaps(), pid))
         self.index.put(meta, pkgs)
-        self.index.log("created %s (%s) %r" % (pid, ptype, description))
+        self.index.log("created %s (%s) %r" % (pid, ptype, str(description)[:40]))
         if prune:
             self.prune(keep=(pid,), log=log)
         self.measure()
@@ -748,12 +758,17 @@ class BtrfsEngine(Engine):
             m = re.search(r" path (.+)$", line)
             if not m:
                 continue
-            rel = m.group(1).strip()
+            raw = m.group(1)
+            if any(ord(c) < 32 or ord(c) == 127 for c in raw):
+                continue
+            rel = raw.strip()
             for pre in ("<FS_TREE>/", "@/"):
                 if rel.startswith(pre):
                     rel = rel[len(pre):]
             if rel.startswith("@/"):
                 rel = rel[2:]
+            if not valid_nested_rel(rel):
+                continue
             out.append(rel)
         return sorted(out)
 
@@ -785,7 +800,7 @@ class BtrfsEngine(Engine):
         tree = self.snap_root(pid)
         meta = self.meta(pid, description, ptype, pinned, tree, {"new_bytes": None, "nested_subvolumes": nested})
         self.index.put(meta, packages.read_status(tree) or {})
-        self.index.log("created %s (%s) %r" % (pid, ptype, description))
+        self.index.log("created %s (%s) %r" % (pid, ptype, str(description)[:40]))
         if progress:
             progress("copy", 100, "")
         if prune:
@@ -848,7 +863,7 @@ class BtrfsEngine(Engine):
         except OSError as e:
             res["message"] = "The restore did not start (%s). Nothing was changed." % e
             return res
-        moved = []
+        moved, skipped = [], []
         try:
             self.btrfs("subvolume", "snapshot", src, cur)
         except Failure as e:
@@ -856,13 +871,14 @@ class BtrfsEngine(Engine):
                                 moved, nested, log)
         try:
             self.carry_over(undo, cur)
-            self.move_nested(undo, cur, nested, log, moved=moved)
+            self.move_nested(undo, cur, nested, log, moved=moved, skipped=skipped)
             meta = self.meta(uid, "Before restoring to: %s" % target.get("description", pid)[:80], "Undo", False,
                              undo, {"new_bytes": None, "nested_subvolumes": nested})
             nxt = Index(self.ctx, os.path.join(cur, names.STATE_DIR.lstrip("/")))
             nxt.put(meta, packages.read_status(undo) or {})
-            nxt.log("restored %s (undo point %s; nested subvolumes moved: %s)"
-                    % (pid, uid, ", ".join(moved) or "none"))
+            extra = "; left in undo point: %s" % ", ".join(s["path"] for s in skipped) if skipped else ""
+            nxt.log("restored %s (undo point %s; nested subvolumes moved: %s%s)"
+                    % (pid, uid, ", ".join(moved) or "none", extra))
         except Exception as e:                            # noqa: BLE001 any failure after the swap is put back
             why = e.message if isinstance(e, Failure) else "%s: %s" % (type(e).__name__, e)
             return self._failed(res, "the restore did not finish (%s)" % why, top, store, uid, undo, cur, moved,
@@ -871,8 +887,13 @@ class BtrfsEngine(Engine):
             self.btrfs("property", "set", "-ts", undo, "ro", "true")
         except Failure as e:
             log("could not make the undo point read-only: %s" % e.message)
-        res.update(ok=True, changed=True, undo_id=uid, message="Restored to %s." % pid, next_state_dir=nxt.dir,
-                   nested_moved=moved)
+        warnings = ["Nested subvolume %s was left in undo point %s (%s)." % (s["path"], uid, s["reason"])
+                    for s in skipped]
+        msg = "Restored to %s." % pid
+        if warnings:
+            msg += " %d nested subvolume(s) left in undo point %s." % (len(warnings), uid)
+        res.update(ok=True, changed=True, undo_id=uid, message=msg, next_state_dir=nxt.dir,
+                   nested_moved=moved, nested_skipped=skipped, warnings=warnings)
         return res
 
     def _failed(self, res, why, top, store, uid, undo, cur, moved, nested, log):
@@ -944,26 +965,57 @@ class BtrfsEngine(Engine):
                 log("the half-restored copy %s could not be removed: %s" % (aside, e.message))
         return None
 
-    def move_nested(self, old, new, nested, log=print, moved=None):
-        """Nested subvolumes (container data) go from the old @ to the new @ (an instant rename); the empty
-        folder a snapshot leaves in their place is replaced. `moved` (a list) is filled as they go, so a
-        failure later can move them back."""
+    def move_nested(self, old, new, nested, log=print, moved=None, skipped=None):
+        """Nested subvolumes (allow-listed container/machine paths or root-owned non-writable chains) go from
+        the old @ to the new @ without following symlinks; unsafe or non-matching ones stay in the Undo point
+        and are recorded in `skipped`. `moved` is filled as they go, so a failure later can move them back."""
         moved = [] if moved is None else moved
+        skipped = [] if skipped is None else skipped
         for rel in nested:
+            rel_safe = re.sub(r"[\x00-\x1f\x7f]", "?", str(rel))[:120]
+            ok, why = _check_nested_source(old, rel)
+            if ok is None:
+                continue
+            if not ok:
+                skipped.append({"path": rel_safe, "reason": why})
+                log("nested subvolume %s left in the undo point: %s" % (rel_safe, why))
+                continue
             a, b = os.path.join(old, rel), os.path.join(new, rel)
-            if not os.path.isdir(a):
+            try:
+                parent_fd, leaf = _open_dest_parent(new, rel)
+            except OSError as e:
+                why = "unsafe destination parent (%s)" % (e.strerror or e)
+                skipped.append({"path": rel_safe, "reason": why})
+                log("nested subvolume %s left in the undo point: %s" % (rel_safe, why))
                 continue
             try:
-                if os.path.isdir(b) and not os.path.islink(b) and not os.listdir(b):
-                    os.rmdir(b)
-                if os.path.lexists(b):
-                    log("nested subvolume %s left in the undo point: %s is not empty in the restored system" % (rel, rel))
-                    continue
-                os.makedirs(os.path.dirname(b), exist_ok=True)
+                try:
+                    st_b = os.lstat(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    st_b = None
+                if st_b is not None:
+                    empty_dir = False
+                    if stat.S_ISDIR(st_b.st_mode):
+                        b_fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC,
+                                       dir_fd=parent_fd)
+                        try:
+                            empty_dir = not os.listdir(b_fd)
+                        finally:
+                            os.close(b_fd)
+                    if empty_dir:
+                        os.rmdir(leaf, dir_fd=parent_fd)
+                    else:
+                        skipped.append({"path": rel_safe, "reason": "not empty in the restored system"})
+                        log("nested subvolume %s left in the undo point: %s is not empty in the restored system"
+                            % (rel_safe, rel_safe))
+                        continue
                 os.rename(a, b)
                 moved.append(rel)
             except OSError as e:
-                log("nested subvolume %s left in the undo point: %s" % (rel, e))
+                skipped.append({"path": rel_safe, "reason": str(e)})
+                log("nested subvolume %s left in the undo point: %s" % (rel_safe, e))
+            finally:
+                os.close(parent_fd)
         return moved
 
     def carry_over(self, old, new):
@@ -986,6 +1038,81 @@ class BtrfsEngine(Engine):
                 os.unlink(os.path.join(new, names.STATE_DIR.lstrip("/"), n))
             except OSError:
                 pass
+
+
+def valid_nested_rel(rel):
+    """True when `rel` is a safe relative path inside `@` (no leading `/`, `..`, `.`, empty segment, or
+    control character)."""
+    if not isinstance(rel, str) or not rel or rel.startswith("/"):
+        return False
+    if any(ord(c) < 32 or ord(c) == 127 for c in rel):
+        return False
+    parts = rel.split("/")
+    return not any(p in ("", ".", "..") for p in parts)
+
+
+def _check_nested_source(old, rel):
+    """Verify the source path `old`/`rel` has no symlinks from `old` up to the subvolume root and meets the
+    allow-list or root-owned non-writable policy. Returns (ok, reason), or (None, 'missing') if absent."""
+    if not valid_nested_rel(rel):
+        return False, "invalid relative path"
+    parts = rel.split("/")
+    allow_listed = rel in ALLOWED_NESTED
+    chain = [old]
+    cur = old
+    for p in parts:
+        cur = os.path.join(cur, p)
+        chain.append(cur)
+    stats = []
+    for idx, p in enumerate(chain):
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            return (None, "missing") if idx == len(chain) - 1 else (False, "missing parent along source path")
+        except OSError as e:
+            return False, str(e)
+        if stat.S_ISLNK(st.st_mode):
+            return False, "symlink along source path"
+        if not stat.S_ISDIR(st.st_mode):
+            return False, "non-directory along source path"
+        stats.append(st)
+    if not allow_listed:
+        for st in stats:
+            if st.st_uid != 0 or (stat.S_IMODE(st.st_mode) & 0o022) != 0:
+                return False, "not allow-listed and not root-owned non-writable"
+    return True, ""
+
+
+def _open_dest_parent(new, rel):
+    """Safely open (creating missing directories under `new`) the destination parent directory of `new`/`rel`
+    without following symlinks. Returns `(parent_fd, leaf_name)`."""
+    parts = rel.split("/")
+    parent_parts, leaf = parts[:-1], parts[-1]
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC
+    fd = os.open(new, flags)
+    try:
+        for part in parent_parts:
+            try:
+                nxt = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                nxt = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        new_real = os.path.realpath(new)
+        parent_rel = os.path.dirname(rel)
+        expected_parent = os.path.join(new_real, parent_rel) if parent_rel else new_real
+        b = os.path.join(new, rel)
+        actual_parent = os.path.realpath(os.path.dirname(b))
+        if actual_parent != expected_parent:
+            raise OSError(errno.ELOOP, "destination parent resolved outside target", actual_parent)
+        return fd, leaf
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _logical(ctx, path, hops=8):

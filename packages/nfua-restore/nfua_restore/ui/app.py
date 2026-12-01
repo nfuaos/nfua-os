@@ -889,11 +889,15 @@ class ResultDialog(QDialog):
         top.addWidget(app.icons.label("restore.ok" if ok else "restore.error", 32,
                                       colour="accent" if ok else colours()["critical"]), 0, Qt.AlignmentFlag.AlignTop)
         col = QVBoxLayout()
-        m = engine.Index(app.ctx).get(r["id"]) if r.get("id") and names.ID_RE.match(r["id"]) else None
+        m = engine.Index(app.ctx).get(r["id"]) if r.get("id") and names.ID_RE.fullmatch(r["id"]) else None
         if ok:
             col.addWidget(text("System Restore completed successfully.", "heading"))
             col.addWidget(text("The system has been restored to %s (%s). Your documents have not been affected." % (
                 when(m) if m else r.get("id"), (m or {}).get("description", r.get("description", "")))))
+            if r.get("warnings"):
+                wlab = text("\n".join(str(w) for w in r["warnings"]), "warn")
+                wlab.setTextFormat(Qt.TextFormat.PlainText)
+                col.addWidget(wlab)
         else:
             col.addWidget(text("System Restore did not complete successfully.", "heading"))
             col.addWidget(text(r.get("message", ""), "warn"))

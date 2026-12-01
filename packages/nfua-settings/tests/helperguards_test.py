@@ -453,6 +453,94 @@ with open(os.path.join(np_dir, "90", "stat"), "w") as f:
     f.write("90 (x) S 0 90 1\n")
 check("netedit: ppid<=0 fails closed (True)", netedit._ancestors_env_automation(100, proc=np_dir) is True)
 
+# ---- X-2 + X-3: truncation before formatting, fullmatch against trailing newline, log cap/rotation, no pre-auth state logs
+x_root = os.path.join(T, "x23")
+os.makedirs(os.path.join(x_root, "usr/share/i18n"), exist_ok=True)
+with open(os.path.join(x_root, "usr/share/i18n/SUPPORTED"), "w") as f:
+    f.write("de_AT.UTF-8 UTF-8\n")
+check("locale X-3: trailing newline is rejected by NAME_RX.fullmatch", lh.NAME_RX.fullmatch("de_AT\n") is None)
+try:
+    lh.check_name("de_AT\n", lh.Ctx(x_root))
+    check("locale X-3: check_name rejects trailing newline", False)
+except lh.Invalid as e:
+    check("locale X-3: check_name rejects trailing newline", "de_AT\\n" in str(e), str(e))
+try:
+    lh.check_name("z" * 250, lh.Ctx(x_root))
+    check("locale X-2: >200-char name raises Invalid", False)
+except lh.Invalid as e:
+    msg = str(e)
+    check("locale X-2: >200-char name truncated to <=40 before %r formatting",
+          "z" * 40 in msg and "z" * 41 not in msg, msg)
+try:
+    lh.check_name("\n" * 250, lh.Ctx(x_root))
+    check("locale X-2: >200-char control chars raises Invalid", False)
+except lh.Invalid as e:
+    msg = str(e)
+    check("locale X-2: >200-char control chars truncated to <=40 before %r", msg.count("\\n") == 40, msg)
+
+LOG_FILES = {
+    "chargelimit": "chargelimit-changes.log",
+    "gpu": "gpu-changes.log",
+    "locale": "locale-changes.log",
+}
+
+
+class _CallerConn:
+    def __init__(self, pid=42, uid=1000):
+        self.pid, self.uid = pid, uid
+
+    def register_object(self, *a):
+        return 1
+
+    def call_sync(self, dest, path, iface, method, params, *a):
+        if method == "GetConnectionUnixProcessID":
+            return GLib.Variant("(u)", (self.pid,))
+        if method == "GetConnectionUnixUser":
+            return GLib.Variant("(u)", (self.uid,))
+        raise RuntimeError("unexpected call: %s" % method)
+
+
+class _NoPolkit:
+    def __init__(self):
+        self.calls = 0
+
+    def check(self, *a):
+        self.calls += 1
+        return "yes", ""
+
+
+for name, mod, method, _args in HELPERS:
+    fr = os.path.join(x_root, "svc-" + name)
+    os.makedirs(fr, exist_ok=True)
+    log_path = os.path.join(fr, mod.STATE_DIR.lstrip("/"), LOG_FILES[name])
+    # 1) Pre-auth refusals (unknown method, AutomationSession) must not write state log
+    for pid_val in (999999, os.getpid()):
+        conn = _CallerConn(pid=pid_val, uid=1000)
+        auth = _NoPolkit()
+        svc = mod.Service(conn, mod.Ctx(fr), authority=auth, stop_pid=os.getpid())
+        for m_name, arg_tup in (("BadMethod", ("x" * 250,)), (method, ("q" * 250,))):
+            inv = FakeInvocation()
+            svc._work(":1.1", m_name, arg_tup, inv)
+            pump(lambda: inv.reply is not None, timeout=5)
+            check("%s X-2: pre-auth pid=%s %s does not write state log" % (name, pid_val, m_name),
+                  inv.reply and inv.reply[0] == "error" and not os.path.exists(log_path) and auth.calls == 0,
+                  str((inv.reply, os.path.exists(log_path), auth.calls)))
+            if inv.reply and len(arg_tup[0]) > 200:
+                check("%s X-2: pre-auth error truncates >200-char input (pid=%s)" % (name, pid_val),
+                      "q" * 41 not in inv.reply[2] and "x" * 41 not in inv.reply[2], str(inv.reply))
+    # Service.log truncates >200-char caller args to <=40 before formatting, sanitizes newlines, and rotates at MAX_LOG_BYTES
+    svc.log(1000, 42, method, ("w" * 250,), "ok\nline2")
+    content = open(log_path, encoding="utf-8").read()
+    check("%s X-2: Service.log truncates >200-char arg to <=40 and strips newlines" % name,
+          "w" * 40 in content and "w" * 41 not in content and content.count("\n") == 1, content)
+    with open(log_path, "w", encoding="utf-8") as f:
+        f.write("x" * mod.MAX_LOG_BYTES)
+    svc.log(1000, 42, method, ("de_AT",), "rotated")
+    check("%s X-2: log rotates to .1 when reaching MAX_LOG_BYTES" % name,
+          os.path.isfile(log_path + ".1") and os.path.getsize(log_path) < mod.MAX_LOG_BYTES
+          and "rotated" in open(log_path, encoding="utf-8").read(),
+          str((os.path.isfile(log_path + ".1"), os.path.getsize(log_path))))
+
 shutil.rmtree(T, ignore_errors=True)
 print("helperguards: %d checks, %s" % (checks, "ALL OK" if not fails else "%d failed" % fails))
 sys.exit(1 if fails else 0)

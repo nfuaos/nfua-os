@@ -1,0 +1,9 @@
+# Restrict the NFUA OS archive to NFUA OS packages only so it cannot
+# override base distribution packages.
+Package: *
+Pin: release o=NFUA OS
+Pin-Priority: -1
+
+Package: nfua-* python3-nfua-common linux-gamecapture
+Pin: release o=NFUA OS
+Pin-Priority: 500

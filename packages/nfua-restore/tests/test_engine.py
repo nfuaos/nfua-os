@@ -954,16 +954,173 @@ def test_config():
     t.eq(names.check_create({"token": "a", "description": "a\nb\tc" + "x" * 300})["description"][:5], "a b c",
          "descriptions become one clean line")
     t.raises(names.Invalid, lambda: names.check_restore({"token": "a", "id": "../../etc"}), "ids are checked")
+    # X-3: trailing newline must not bypass regex validators
+    t.raises(names.Invalid, lambda: names.check_id("20261201-050000\n"), "X-3: check_id rejects trailing newline")
+    t.eq(names.ID_RE.match("20261201-050000\n"), None, "X-3: ID_RE rejects trailing newline")
+    t.raises(names.Invalid, lambda: names.check_token({"token": "abc123\n"}), "X-3: check_token rejects trailing newline")
+    t.eq(names.TOKEN_RE.match("abc123\n"), None, "X-3: TOKEN_RE rejects trailing newline")
+    t.eq(packages.KERNEL_RE.match("vmlinuz-6.8.0-50-generic\n"), None, "X-3: KERNEL_RE rejects trailing newline")
     t.eq(excludes.swap_files("Filename Type\n/swap\\040file file 1 0 -1\n/dev/zram0 partition 1 0 1\n"),
          ["/swap file"], "swap files from /proc/swaps")
     t.ok("--exclude=/var/lib/nfua-restore/*" in excludes.args(excludes.create_rules()), "the store is left out")
 
 
+def test_btrfs_nested_security():
+    """F-1: nested subvolume validation, allow-list, root-owned non-writable chain, symlink escape, and
+    leaving unsafe subvolumes in the Undo point with result warnings."""
+    import stat as _stat
+    import subprocess as _sp
+
+    # 1. Path validation (.., leading /, control chars)
+    for bad in ("", "/", "/var/lib/docker", "../etc/evil", "var/../etc", "./var", "var//lib", "var/lib/",
+                "var/lib/\nfoo", "var/lib/\x07foo", "var/lib/\x7ffoo", "var/lib/\x00foo"):
+        t.eq(engine.valid_nested_rel(bad), False, "F-1: valid_nested_rel rejects %r" % (bad,))
+    for good in ("var/lib/docker", "var/lib/containers", "var/lib/machines", "var/lib/portables",
+                 "opt/custom/sub", "topsub"):
+        t.eq(engine.valid_nested_rel(good), True, "F-1: valid_nested_rel accepts %r" % (good,))
+
+    # nested() filters out unsafe paths from btrfs output
+    bw_n = fixture.btrfs_world(os.path.join(BASE, "btrfs-nested-parse"), layout="nfua")
+    c_n = bw_n.ctx(env=bw_n.env(**bw_n.env_extra))
+    e_n = engine.engine_for(c_n)
+    real_run = c_n.run
+
+    def fake_list(argv, **kw):
+        if argv[:3] == ["btrfs", "subvolume", "list"]:
+            return _sp.CompletedProcess(
+                argv, 0,
+                stdout=(
+                    "ID 301 gen 10 top level 256 path @/var/lib/docker\n"
+                    "ID 302 gen 10 top level 256 path ../etc/evil\n"
+                    "ID 303 gen 10 top level 256 path /abs/sub\n"
+                    "ID 304 gen 10 top level 256 path var/tmp/bad\x07name\n"
+                ),
+                stderr="",
+            )
+        return real_run(argv, **kw)
+    c_n.run = fake_list
+    t.eq(e_n.nested(bw_n.r("/")), ["var/lib/docker"], "F-1: nested() rejects .., leading /, and control chars")
+
+    # 2. End-to-end F-1 exploit prevention: symlink planted in point + user-created nested subvol in /var/tmp
+    bw = fixture.btrfs_world(os.path.join(BASE, "btrfs-f1"), layout="nfua")
+    c = bw.ctx(env=bw.env(**bw.env_extra))
+    e = engine.engine_for(c)
+    os.makedirs(bw.r("/etc/systemd/system"), exist_ok=True)
+    os.makedirs(bw.r("/var/tmp/a"), exist_ok=True)
+    os.symlink("../../../etc/systemd/system", bw.r("/var/tmp/a/d"))
+    m1 = e.create("point with planted link", "Manual", log=quiet)
+    bw.tick()
+    # Replace symlink in live @ with a real directory holding an attacker-created nested subvolume
+    os.unlink(bw.r("/var/tmp/a/d"))
+    os.makedirs(bw.r("/var/tmp/a/d/cron.service.d"), exist_ok=True)
+    put(bw.r("/var/tmp/a/d/cron.service.d/.standin-subvol"), "")
+    put(bw.r("/var/tmp/a/d/cron.service.d/x.conf"), "[Service]\nExecStartPre=/tmp/pwn\n")
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    bw.tick()
+    res = boot.run(c, engine.engine_for(c), log=quiet)
+    new_root = os.path.join(bw.top, "@")
+    undo = os.path.join(bw.top, "@restore", res["undo_id"])
+    t.ok(res["ok"] and res["changed"], "F-1: restore completes without moving unsafe nested subvol", res)
+    t.ok(not os.path.exists(os.path.join(new_root, "etc/systemd/system/cron.service.d")),
+         "F-1: attacker drop-in did NOT land in restored /etc/systemd/system")
+    t.ok(not os.path.exists(os.path.join(new_root, "var/tmp/a/d/cron.service.d")),
+         "F-1: user nested subvol was NOT moved into restored @")
+    t.ok(os.path.isfile(os.path.join(undo, "var/tmp/a/d/cron.service.d/x.conf")),
+         "F-1: user nested subvol stayed in the Undo point")
+    t.eq(res.get("nested_moved"), ["var/lib/docker"], "F-1: allow-listed var/lib/docker still moved")
+    t.eq([s["path"] for s in res.get("nested_skipped", [])], ["var/tmp/a/d/cron.service.d"],
+         "F-1: skipped subvol recorded in result", res.get("nested_skipped"))
+    t.ok(any("var/tmp/a/d/cron.service.d" in w and res["undo_id"] in w for w in res.get("warnings", [])),
+         "F-1: warning names skipped subvol and undo point", res.get("warnings"))
+
+    # 3. Allow-listed subvolumes, root-owned non-writable chain, writable parent, symlink destination, empty dirname
+    bw2 = fixture.btrfs_world(os.path.join(BASE, "btrfs-f1-policy"), layout="nfua")
+    c2 = bw2.ctx(env=bw2.env(**bw2.env_extra))
+    e2 = engine.engine_for(c2)
+    old_dir = os.path.join(bw2.top, "old")
+    new_dir = os.path.join(bw2.top, "new")
+    os.makedirs(old_dir, mode=0o755)
+    os.makedirs(new_dir, mode=0o755)
+    # Allow-listed (owned by current non-root user)
+    for rel in ("var/lib/docker", "var/lib/containers", "var/lib/machines", "var/lib/portables"):
+        put(os.path.join(old_dir, rel, "data.txt"), rel)
+    # Root-owned non-writable chain (via os.lstat simulation) + top-level empty dirname + writable parent + symlink dest
+    put(os.path.join(old_dir, "opt/custom/sub/ok.txt"), "root-ok")
+    put(os.path.join(old_dir, "topsub/top.txt"), "top-ok")
+    put(os.path.join(old_dir, "opt/writable/sub/bad.txt"), "writable-parent")
+    put(os.path.join(old_dir, "opt/destlink/sub/bad2.txt"), "dest-symlink")
+    os.makedirs(os.path.join(old_dir, "opt/srclink_real"), mode=0o755)
+    os.symlink("srclink_real", os.path.join(old_dir, "opt/srclink"))
+    os.makedirs(os.path.join(new_dir, "opt/real_target"), mode=0o755)
+    os.symlink("real_target", os.path.join(new_dir, "opt/destlink"))
+
+    writable_path = os.path.normpath(os.path.join(old_dir, "opt/writable"))
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *a, **kw):
+        st = real_lstat(path, *a, **kw)
+        np = os.path.normpath(str(path))
+        if np.startswith(bw2.top) and not _stat.S_ISLNK(st.st_mode):
+            mode = _stat.S_IFMT(st.st_mode) | (0o775 if np == writable_path else 0o755)
+            return os.stat_result((mode, st.st_ino, st.st_dev, st.st_nlink, 0, 0,
+                                   st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    os.lstat = fake_lstat
+    try:
+        moved, skipped, msgs = [], [], []
+        e2.move_nested(
+            old_dir,
+            new_dir,
+            [
+                "var/lib/docker", "var/lib/containers", "var/lib/machines", "var/lib/portables",
+                "opt/custom/sub", "topsub", "opt/writable/sub", "opt/destlink/sub",
+                "opt/srclink/sub", "../etc/escape", "/abs/escape", "bad\x07ctrl",
+            ],
+            log=msgs.append,
+            moved=moved,
+            skipped=skipped,
+        )
+    finally:
+        os.lstat = real_lstat
+
+    t.eq(moved, ["var/lib/docker", "var/lib/containers", "var/lib/machines", "var/lib/portables",
+                 "opt/custom/sub", "topsub"],
+         "F-1: allow-listed, root-owned non-writable chain, and empty-dirname subvol moved", moved)
+    t.ok(os.path.isfile(os.path.join(new_dir, "opt/custom/sub/ok.txt")), "F-1: root-owned non-writable moved")
+    t.ok(os.path.isfile(os.path.join(new_dir, "topsub/top.txt")), "F-1: empty-dirname top-level subvol moved")
+    t.ok(os.path.isfile(os.path.join(old_dir, "opt/writable/sub/bad.txt")),
+         "F-1: group-writable parent stays in old/undo")
+    t.ok(os.path.isfile(os.path.join(old_dir, "opt/destlink/sub/bad2.txt"))
+         and not os.path.exists(os.path.join(new_dir, "opt/real_target/sub")),
+         "F-1: symlink parent in destination rejected and not moved")
+    skip_paths = [s["path"] for s in skipped]
+    for expected in ("opt/writable/sub", "opt/destlink/sub", "opt/srclink/sub", "../etc/escape", "/abs/escape"):
+        t.ok(expected in skip_paths, "F-1: %s recorded in skipped" % expected, skip_paths)
+    t.ok(any("bad?ctrl" in p for p in skip_paths), "F-1: control char rel sanitized in skipped", skip_paths)
+
+
+def test_index_log_cap():
+    """X-2: Index.log caps and rotates changes.log and strips control characters."""
+    fx = world("logcap")
+    idx = engine.Index(fx.ctx())
+    os.makedirs(idx.dir, exist_ok=True)
+    log_path = os.path.join(idx.dir, "changes.log")
+    with open(log_path, "wb") as f:
+        f.write(b"x" * engine.LOG_MAX_BYTES)
+    idx.log("line1\nforged line\r\x07end")
+    t.ok(os.path.isfile(log_path + ".1"), "X-2: oversized changes.log rotates to changes.log.1")
+    content = read(log_path)
+    t.ok(content and "line1 forged line  end" in content and content.count("\n") == 1,
+         "X-2: control chars stripped and new log file starts small", content)
+
+
 for fn in (test_config, test_detect, test_guards, test_first_and_second_point, test_restore_and_undo,
            test_failed_restore_put_back, test_interrupted, test_space, test_prune_and_delete, test_btrfs,
            test_btrfs_nfua_layout, test_btrfs_store_permissions, test_btrfs_carry_over_fails, test_btrfs_home_inside,
-           test_failure_after_change, test_auto, test_gamemode_reads, test_apt_hook_guard, test_console,
-           test_console_auth, test_grub_entry):
+           test_btrfs_nested_security, test_index_log_cap, test_failure_after_change, test_auto,
+           test_gamemode_reads, test_apt_hook_guard, test_console, test_console_auth, test_grub_entry):
     t.section(fn)
 shutil.rmtree(BASE, ignore_errors=True)
 sys.exit(t.finish())

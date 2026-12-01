@@ -15,7 +15,7 @@ import pwd
 import re
 
 NAME_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
-NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
 SYSTEM_DIRS = ("/etc/environment.d", "/run/environment.d", "/usr/local/lib/environment.d", "/usr/lib/environment.d")
 def legacy_app_names(app="nfua-sysprop"):
     """Old app names from the shell transition table (stdlib only, no nfua_common import)."""
@@ -51,7 +51,7 @@ NEWLINE = "\n\r"
 
 
 def name_ok(name):
-    return bool(NAME_RE.match(name or ""))
+    return isinstance(name, str) and bool(NAME_RE.fullmatch(name))
 
 
 def home():

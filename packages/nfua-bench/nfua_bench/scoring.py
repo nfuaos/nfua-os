@@ -226,11 +226,34 @@ def score_cpu_multi(raw):
     })
 
 
-def score_memory(raw):
+def _parse_positive_float(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(num) and num > 0.0:
+        return num
+    return None
+
+
+def _resolve_ram_gb(raw, ram_gb=None):
+    """Match _worker.js computeV3FromRaw(): Number(ramGb || raw?.memory?.ram_gb || 32)."""
+    for candidate in (ram_gb, raw.get("ram_gb") if isinstance(raw, dict) else None):
+        parsed = _parse_positive_float(candidate)
+        if parsed is not None:
+            return parsed
+    return 32.0
+
+
+def score_memory(raw, ram_gb=None):
+    raw = raw or {}
     bw = float(raw.get("bandwidth_gb_s") or 0.0)
     lat = float(raw.get("latency_ns") or 0.0)
     if bw > 0 and lat > 0:
-        composite = (bw ** 0.6) * ((55.0 / max(22.0, lat)) ** 0.4) * 1.15
+        ram_cap = max(4.0, min(128.0, _resolve_ram_gb(raw, ram_gb=ram_gb)))
+        composite = bw * ((70.0 / max(30.0, lat)) ** 0.4) * ((ram_cap / 32.0) ** 0.14)
         elo = log_bell_elo(composite, "memory")
     else:
         elo = 0
@@ -423,7 +446,7 @@ def _limiting_factor(cats):
     }
 
 
-def evaluate(raw_metrics, specs=None):
+def evaluate(raw_metrics, specs=None, ram_gb=None):
     """Score all 6 raw benchmark outputs into a complete NFUA-IDX v3.0 report."""
     cpu_s = dict(raw_metrics.get("cpu_single") or {})
     cpu_m = dict(raw_metrics.get("cpu_multi") or {})
@@ -432,10 +455,15 @@ def evaluate(raw_metrics, specs=None):
     if s_mops > 1e-6 and m_mops > 0.0:
         cpu_m["scaling"] = round(m_mops / s_mops, 3)
 
+    eff_ram_gb = _parse_positive_float(ram_gb)
+    if eff_ram_gb is None:
+        extracted_ram = _extract_ram_gb(specs)
+        eff_ram_gb = extracted_ram if extracted_ram > 0.0 else None
+
     cats = {
         "cpu_single": score_cpu_single(cpu_s),
         "cpu_multi": score_cpu_multi(cpu_m),
-        "memory": score_memory(raw_metrics.get("memory") or {}),
+        "memory": score_memory(raw_metrics.get("memory") or {}, ram_gb=eff_ram_gb),
         "graphics_3d": score_graphics_3d(raw_metrics.get("graphics_3d") or {}),
         "storage": score_storage(raw_metrics.get("storage") or {}),
         "desktop_media": score_desktop_media(raw_metrics.get("desktop_media") or {}),

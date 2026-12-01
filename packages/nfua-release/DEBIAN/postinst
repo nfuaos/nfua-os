@@ -7,6 +7,7 @@ SHARE=/usr/share/nfua-release
 STATE=/var/lib/nfua-release
 COPIED="/etc/lsb-release /etc/issue /etc/issue.net /etc/legal"
 SOURCES=/etc/apt/sources.list.d/nfuaos.sources
+PIN=/etc/apt/preferences.d/nfuaos-pin
 TIMER=/etc/systemd/system/motd-news.timer
 sum() { sha256sum < "$1" | cut -d' ' -f1; }
 case "$1" in
@@ -17,7 +18,7 @@ configure)
     fi
     chmod 0755 "$root_dir"
     mkdir -p "$DPKG_ROOT$STATE"
-    for f in $COPIED $SOURCES; do
+    for f in $COPIED $SOURCES $PIN; do
         dst="$DPKG_ROOT$f"
         rec="$DPKG_ROOT$STATE/$(echo "${f#/}" | tr / _).sha256"
         mkdir -p "${dst%/*}"

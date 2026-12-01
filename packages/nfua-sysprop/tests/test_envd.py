@@ -349,6 +349,8 @@ def old_names():
     with open(old, "w") as f:
         f.write("A=1\n")
     t.eq(envd.own_path(d), old, "only the old-named file: it stays the one written (never both)")
+    t.ok(envd.name_ok("FOO") and envd.name_ok("_A1") and not envd.name_ok("FOO\n") and not envd.name_ok("1A"),
+         "envd.name_ok rejects trailing newline and invalid names")
     t.ok(envd.is_own(old) and envd.is_own(os.path.join(d, envd.OWN_FILE)) and not envd.is_own(os.path.join(d, "x.conf")),
          "is_own: the new and the old name, nothing else")
     t.ok(signin.in_scope(old, "user", False), "import_all off: the old-named own file is still imported")

@@ -146,8 +146,19 @@ full_eval = scoring.evaluate({
 full_eval["index_version"] = "NFUA-IDX v3.0"
 full_eval["quick"] = False
 full_eval["load_warning"] = "High background CPU load (22.4%) detected — close heavy apps for best accuracy."
+full_eval["share_url"] = "http://insecure.example/leaderboard?rig=bad"
 win._apply_result(full_eval)
 QApplication.processEvents()
+t.ok(not win.share_url_lbl.isVisible() and win.share_url_lbl.text() == "",
+     "H-1: http:// share_url rejected and share_url_lbl hidden")
+
+full_eval["share_url"] = 'https://nfuaos.org/leaderboard?rig=1&tag="<b>x</b>"'
+win._apply_result(full_eval)
+QApplication.processEvents()
+t.ok(win.share_url_lbl.isVisible(), "H-1: https:// share_url shown in share_url_lbl")
+lbl_txt = win.share_url_lbl.text()
+t.ok("&amp;" in lbl_txt and "&quot;" in lbl_txt and "&lt;b&gt;" in lbl_txt and "<b>" not in lbl_txt,
+     "H-1: share_url HTML special chars are escaped in rich-text label", lbl_txt)
 t.ok(win.load_warn_banner.isVisible(), "CPU load_warning banner visible when > 15%")
 t.ok(win.flex_box.isVisible(), "Flex badges container visible for 64GB + Flagship GPU")
 t.eq(win.tier_pill.text(), "SUPERCOMPUTER", "Hero tier pill shows SUPERCOMPUTER")

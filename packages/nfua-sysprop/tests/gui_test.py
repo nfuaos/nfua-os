@@ -384,7 +384,7 @@ def env_refusals():
     answer("editVar", bad_value)
     E.new("system")
     t.ok(st2.get("ok") is False and "pam_env" in st2.get("problem", ""), "a $ in a system value is refused with why", st2)
-    FX.polkit(**{"system-env": "no"})
+    FX.polkit(**{"system-env": "no", "system-env-risky": "no"})
     before_env = rd("etc/environment")
     answer("systemWarning", lambda w: (grab(w, "system-warning"), w.go.click()))
     E.ok()

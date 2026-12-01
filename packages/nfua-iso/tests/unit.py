@@ -3073,7 +3073,7 @@ class NfuaRelease(unittest.TestCase):
 
     def test_built_and_lint_clean(self):
         self.assertEqual(debs.lint(self.deb), [])
-        self.assertEqual(os.path.basename(self.deb), "nfua-release_1.4_all.deb")
+        self.assertEqual(os.path.basename(self.deb), "nfua-release_1.5_all.deb")
         self.assertEqual(debs.names(), ["nfua-calamares-settings", "nfua-keyring", "nfua-live",
                                         "nfua-os-desktop", "nfua-os-nvidia", "nfua-release"])
 
@@ -3157,6 +3157,9 @@ class NfuaRelease(unittest.TestCase):
         self.assertIn("Architectures: amd64", src)
         self.assertIn("https://dl.nfuaos.org/apt", src)
         self.assertIn("/usr/share/keyrings/nfuaos-archive-keyring.gpg", src)
+        pin = self.read("/etc/apt/preferences.d/nfuaos-pin")
+        with open(os.path.join(RELEASE, "usr/share/nfua-release/etc/apt/preferences.d/nfuaos-pin")) as f:
+            self.assertEqual(pin, f.read())
         # the image gate's view of the result
         files = {p: self.read_bytes("/" + p) for p in gate.RELEASE_FILES + gate.RELEASE_GONE}
         with open(os.path.join(self.root, "var/lib/dpkg/diversions")) as f:
@@ -3172,6 +3175,7 @@ class NfuaRelease(unittest.TestCase):
             self.assertEqual(self.read(p), text, p)
         self.assertIsNone(self.read("/etc/systemd/system/motd-news.timer"))
         self.assertIsNone(self.read("/etc/apt/sources.list.d/nfuaos.sources"))
+        self.assertIsNone(self.read("/etc/apt/preferences.d/nfuaos-pin"))
         self.assertIsNone(self.read("/usr/share/keyrings/nfuaos.gpg"))
         for gone in ("usr/lib/nfua-release", "var/lib/nfua-release", "var/backups/nfua-release"):
             self.assertFalse(os.path.lexists(os.path.join(self.root, gone)), gone)
@@ -3187,18 +3191,125 @@ class NfuaRelease(unittest.TestCase):
         self.install()
         self.put("/etc/issue", "my own login line\n")
         self.put("/etc/apt/sources.list.d/nfuaos.sources", "Enabled: yes\n")
-        self.script("preinst", "upgrade", "1.1")                # an upgrade leaves the edit
+        self.put("/etc/apt/preferences.d/nfuaos-pin", "Package: *\nPin-Priority: 100\n")
+        self.script("preinst", "upgrade", "1.4")                # an upgrade leaves the edit
         self.unpack()
-        r = self.script("postinst", "configure", "1.1")
+        r = self.script("postinst", "configure", "1.4")
         self.assertIn("/etc/issue was changed by hand", r.stderr)
+        self.assertIn("/etc/apt/preferences.d/nfuaos-pin was changed by hand", r.stderr)
         self.assertEqual(self.read("/etc/issue"), "my own login line\n")
         self.assertEqual(self.read("/etc/apt/sources.list.d/nfuaos.sources"), "Enabled: yes\n")
+        self.assertEqual(self.read("/etc/apt/preferences.d/nfuaos-pin"), "Package: *\nPin-Priority: 100\n")
         self.remove_files()
         r = self.script("postrm", "remove")
         self.assertIn("kept as /var/backups/nfua-release/etc/issue", r.stderr)
         self.assertEqual(self.read("/var/backups/nfua-release/etc/issue"), "my own login line\n")
         self.assertEqual(self.read("/var/backups/nfua-release/etc/apt/sources.list.d/nfuaos.sources"), "Enabled: yes\n")
+        self.assertEqual(self.read("/var/backups/nfua-release/etc/apt/preferences.d/nfuaos-pin"),
+                         "Package: *\nPin-Priority: 100\n")
         self.assertEqual(self.read("/etc/issue"), BASE_FILES["/etc/issue"])
+
+    def test_unmodified_pin_updates_on_upgrade_and_removes_on_purge(self):
+        import hashlib
+        self.install()
+        stale = "Package: *\nPin: release o=NFUA OS\nPin-Priority: -1\n"
+        self.put("/etc/apt/preferences.d/nfuaos-pin", stale)
+        self.put("/var/lib/nfua-release/etc_apt_preferences.d_nfuaos-pin.sha256",
+                 hashlib.sha256(stale.encode()).hexdigest() + "\n")
+        self.script("preinst", "upgrade", "1.4")
+        self.unpack()
+        r = self.script("postinst", "configure", "1.4")
+        self.assertNotIn("nfuaos-pin was changed by hand", r.stderr)
+        with open(os.path.join(RELEASE, "usr/share/nfua-release/etc/apt/preferences.d/nfuaos-pin")) as f:
+            expected = f.read()
+        self.assertEqual(self.read("/etc/apt/preferences.d/nfuaos-pin"), expected)
+        self.remove_files()
+        self.script("postrm", "remove")
+        self.assertIsNone(self.read("/etc/apt/preferences.d/nfuaos-pin"))
+        self.script("postrm", "purge")
+        self.assertFalse(os.path.lexists(os.path.join(self.root, "var/lib/nfua-release")))
+
+    def test_nfuaos_pin_apt_cache_policy(self):
+        import hashlib
+        import re
+        import shutil
+        import subprocess
+        import tempfile
+        if not shutil.which("apt-cache") or not shutil.which("apt-get"):
+            self.skipTest("apt-cache/apt-get missing")
+        with tempfile.TemporaryDirectory(prefix="nfua-iso-aptpin-", dir=paths.build_dir()) as d:
+            for sub in ("etc/apt/sources.list.d", "etc/apt/preferences.d", "var/lib/apt/lists/partial",
+                        "var/lib/dpkg", "var/cache/apt/archives/partial"):
+                os.makedirs(os.path.join(d, sub), exist_ok=True)
+            open(os.path.join(d, "var/lib/dpkg/status"), "w").close()
+            repo = os.path.join(d, "repo")
+            os.makedirs(os.path.join(repo, "dists/resolute/main/binary-amd64"), exist_ok=True)
+            pkgs_text = "".join(
+                f"Package: {p}\nVersion: 99.0\nArchitecture: amd64\n"
+                f"Filename: pool/{p}.deb\nSize: 10\nDescription: synthetic test package\n\n"
+                for p in ("bash", "sudo", "libc6", "nfua-settings", "python3-nfua-common", "linux-gamecapture")
+            )
+            pkg_bytes = pkgs_text.encode("utf-8")
+            with open(os.path.join(repo, "dists/resolute/main/binary-amd64/Packages"), "wb") as f:
+                f.write(pkg_bytes)
+            with open(os.path.join(repo, "dists/resolute/Release"), "w", encoding="utf-8") as f:
+                f.write(
+                    "Origin: NFUA OS\nLabel: NFUA OS\nSuite: resolute\nCodename: resolute\n"
+                    "Date: Mon, 30 Nov 2026 23:36:05 UTC\nArchitectures: amd64\nComponents: main\n"
+                    f"MD5Sum:\n {hashlib.md5(pkg_bytes).hexdigest()} {len(pkg_bytes):16d} main/binary-amd64/Packages\n"
+                    f"SHA256:\n {hashlib.sha256(pkg_bytes).hexdigest()} {len(pkg_bytes):16d} main/binary-amd64/Packages\n"
+                )
+            with open(os.path.join(d, "etc/apt/sources.list"), "w", encoding="utf-8") as f:
+                f.write(f"deb [trusted=yes] file://{repo} resolute main\n")
+            shutil.copyfile(
+                os.path.join(RELEASE, "usr/share/nfua-release/etc/apt/preferences.d/nfuaos-pin"),
+                os.path.join(d, "etc/apt/preferences.d/nfuaos-pin"),
+            )
+            cmd_base = [
+                "-o", f"Dir={d}",
+                "-o", f"Dir::State::status={d}/var/lib/dpkg/status",
+                "-o", "APT::Architecture=amd64",
+                "-o", "APT::Architectures=amd64",
+            ]
+            subprocess.run(["apt-get"] + cmd_base + ["update"], check=True, capture_output=True, text=True)
+            targets = ["bash", "sudo", "libc6", "nfua-settings", "python3-nfua-common", "linux-gamecapture"]
+            pol = subprocess.run(["apt-cache"] + cmd_base + ["policy"] + targets,
+                                 check=True, capture_output=True, text=True).stdout
+            blocks = {}
+            cur = None
+            for line in pol.splitlines():
+                if line and not line.startswith(" ") and line.endswith(":"):
+                    cur = line[:-1]
+                    blocks[cur] = []
+                elif cur is not None:
+                    blocks[cur].append(line)
+            for pkg in ("bash", "sudo", "libc6"):
+                txt = "\n".join(blocks[pkg])
+                self.assertIn("Candidate: (none)", txt, (pkg, txt))
+                self.assertRegex(txt, r"\b99\.0\s+-1\b", (pkg, txt))
+            for pkg in ("nfua-settings", "python3-nfua-common", "linux-gamecapture"):
+                txt = "\n".join(blocks[pkg])
+                self.assertIn("Candidate: 99.0", txt, (pkg, txt))
+                self.assertRegex(txt, r"\b99\.0\s+500\b", (pkg, txt))
+
+    def test_gate_apt_pin_rejects_missing_or_weak(self):
+        with open(os.path.join(RELEASE, "usr/share/nfua-release/etc/apt/preferences.d/nfuaos-pin"),
+                  encoding="utf-8") as f:
+            good = f.read()
+        self.assertEqual(gate.apt_pin_problems(good), [])
+        for bad in (
+            "",
+            "Package: nfua-* python3-nfua-common linux-gamecapture\nPin: release o=NFUA OS\nPin-Priority: 500\n",
+            "Package: *\nPin: release o=NFUA OS\nPin-Priority: 100\n\n"
+            "Package: nfua-* python3-nfua-common linux-gamecapture\nPin: release o=NFUA OS\nPin-Priority: 500\n",
+            'Package: *\nPin: release o="NFUA OS"\nPin-Priority: -1\n\n'
+            'Package: nfua-* python3-nfua-common linux-gamecapture\nPin: release o="NFUA OS"\nPin-Priority: 500\n',
+            "Package: *\nPin: release o=NFUA OS\nPin-Priority: -1\n\n"
+            "Package: nfua-* python3-nfua-common\nPin: release o=NFUA OS\nPin-Priority: 500\n",
+            "Package: *\nPin: release o=NFUA OS\nPin-Priority: -1\n\n"
+            "Package: nfua-* python3-nfua-common linux-gamecapture bash\nPin: release o=NFUA OS\nPin-Priority: 500\n",
+        ):
+            self.assertTrue(gate.apt_pin_problems(bad), bad)
 
     def test_upgrade_is_idempotent(self):
         self.install()
@@ -3247,22 +3358,22 @@ class NfuaRelease(unittest.TestCase):
             with open(os.path.join(tools, "bin", "chroot"), "w") as f:
                 f.write("#!/bin/sh\nshift\n[ \"$1\" = dpkg-query ] || exit 9\n"
                         "v=\"$NFUA_FAKE_VERSION\"\n"
-                        "if [ \"$v\" = by-pkg ]; then case \" $* \" in *\" nfua-os-nvidia \"*) v=1.0 ;; *) v=1.4 ;; esac; fi\n"
+                        "if [ \"$v\" = by-pkg ]; then case \" $* \" in *\" nfua-os-nvidia \"*) v=1.0 ;; *) v=1.5 ;; esac; fi\n"
                         "printf 'install ok installed %s' \"$v\"\n")
             os.chmod(os.path.join(tools, "bin", "chroot"), 0o755)
             env = {"PATH": os.path.join(tools, "bin") + ":/usr/bin:/bin", "LANG": "C", "NFUA_ISO_CONFIG": paths.CONFIG,
-                   "NFUA_ISO_BUILD": paths.build_dir(), "NFUA_FAKE_VERSION": "1.4"}
+                   "NFUA_ISO_BUILD": paths.build_dir(), "NFUA_FAKE_VERSION": "1.5"}
             r = subprocess.run(["sh", hook, root], env=env, capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("the packages step did not run", r.stderr)
             have = localrepo.write([self.deb])
-            self.assertEqual(have, {"nfua-release": "1.4"})
+            self.assertEqual(have, {"nfua-release": "1.5"})
             r = subprocess.run(["sh", hook, root], env=env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("1 NFUA package(s) installed at the built versions", r.stdout)
             r = subprocess.run(["sh", hook, root], env=dict(env, NFUA_FAKE_VERSION="0.9"), capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("nfua-release 1.4 is not installed", r.stderr)
+            self.assertIn("nfua-release 1.5 is not installed", r.stderr)
             os.makedirs(os.path.join(tools, "debs"))
             nv_meta = debs.build("nfua-os-nvidia", os.path.join(tools, "debs"))
             self.assertEqual(debs.lint(nv_meta), [])

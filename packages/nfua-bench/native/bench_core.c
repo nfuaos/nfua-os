@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
@@ -947,6 +948,59 @@ static size_t pick_storage_file_mb(int quick, const char *dir) {
     return file_mb;
 }
 
+static int fill_unique_tmp_path(const char *dir, char *buf, size_t buf_sz, uint64_t seq) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t rnd = 0;
+    if (getrandom(&rnd, sizeof(rnd), GRND_NONBLOCK) != (ssize_t)sizeof(rnd)) {
+        rnd = 0;
+    }
+    uint64_t tag = splitmix64(
+        rnd ^ ((uint64_t)getpid() << 32) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 16) ^ seq
+    );
+    int sn = snprintf(buf, buf_sz, "%s/.nfua-bench-%ld-%016llx.tmp",
+                      dir, (long)getpid(), (unsigned long long)tag);
+    return (sn > 0 && (size_t)sn < buf_sz) ? 0 : -1;
+}
+
+static int open_unique_tmp_file(const char *dir, int direct, int *out_err_no,
+                                char *out_err, size_t err_sz) {
+    static uint64_t s_seq = 0;
+    int flags = O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | (direct ? O_DIRECT : 0);
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        g_tmp_active = 0;
+        if (fill_unique_tmp_path(dir, g_tmp_path, sizeof(g_tmp_path), ++s_seq) != 0) {
+            g_tmp_path[0] = '\0';
+            if (out_err_no) {
+                *out_err_no = ENAMETOOLONG;
+            }
+            snprintf(out_err, err_sz, "target path too long");
+            return -1;
+        }
+        int fd = open(g_tmp_path, flags, 0600);
+        if (fd >= 0) {
+            g_tmp_active = 1;
+            return fd;
+        }
+        int e = errno;
+        if (e == EEXIST) {
+            continue;
+        }
+        g_tmp_path[0] = '\0';
+        if (out_err_no) {
+            *out_err_no = e;
+        }
+        snprintf(out_err, err_sz, "open failed: %s", strerror(e));
+        return -1;
+    }
+    g_tmp_path[0] = '\0';
+    if (out_err_no) {
+        *out_err_no = EEXIST;
+    }
+    snprintf(out_err, err_sz, "open failed: could not allocate unique temp file");
+    return -1;
+}
+
 static void run_storage(int quick, const char *dir, double *out_seq_w, double *out_seq_r,
                         double *out_qd1_r_iops, double *out_qd1_w_iops,
                         double *out_qd32_r_iops, double *out_qd32_w_iops,
@@ -958,14 +1012,6 @@ static void run_storage(int quick, const char *dir, double *out_seq_w, double *o
     out_err[0] = '\0';
     *out_chk = 0;
 
-    int sn = snprintf(g_tmp_path, sizeof(g_tmp_path), "%s/.nfua-bench-%ld-%llu.tmp",
-                      dir, (long)getpid(), (unsigned long long)(now_sec() * 1e6));
-    if (sn < 0 || (size_t)sn >= sizeof(g_tmp_path)) {
-        snprintf(out_err, err_sz, "target path too long");
-        g_tmp_path[0] = '\0';
-        return;
-    }
-
     void *blk_buf = NULL;
     if (posix_memalign(&blk_buf, 4096, blk_sz) != 0) {
         snprintf(out_err, err_sz, "memory allocation failed");
@@ -974,23 +1020,15 @@ static void run_storage(int quick, const char *dir, double *out_seq_w, double *o
     fill_incompressible(blk_buf, blk_sz, 0xd1b54a32d192ed03ULL);
 
     int direct = 1;
-    g_tmp_active = 1;
-    int fd = open(g_tmp_path, O_CREAT | O_RDWR | O_TRUNC | O_DIRECT, 0600);
+    int open_err = 0;
+    int fd = open_unique_tmp_file(dir, 1, &open_err, out_err, err_sz);
     if (fd < 0) {
-        int e = errno;
-        if (e == EINVAL || e == EOPNOTSUPP || e == ENOTSUP) {
+        if (open_err == EINVAL || open_err == EOPNOTSUPP || open_err == ENOTSUP) {
             direct = 0;
-            fd = open(g_tmp_path, O_CREAT | O_RDWR | O_TRUNC, 0600);
-            if (fd < 0) {
-                e = errno;
-                g_tmp_active = 0;
-                snprintf(out_err, err_sz, "open failed: %s", strerror(e));
-                free(blk_buf);
-                return;
-            }
-        } else {
-            g_tmp_active = 0;
-            snprintf(out_err, err_sz, "open failed: %s", strerror(e));
+            out_err[0] = '\0';
+            fd = open_unique_tmp_file(dir, 0, &open_err, out_err, err_sz);
+        }
+        if (fd < 0) {
             free(blk_buf);
             return;
         }
@@ -1003,13 +1041,10 @@ static void run_storage(int quick, const char *dir, double *out_seq_w, double *o
             int e = errno;
             if (e == EINVAL || e == EOPNOTSUPP || e == ENOTSUP) {
                 close(fd);
-                unlink(g_tmp_path);
+                cleanup_tmp_file();
                 direct = 0;
-                fd = open(g_tmp_path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+                fd = open_unique_tmp_file(dir, 0, &open_err, out_err, err_sz);
                 if (fd < 0) {
-                    e = errno;
-                    g_tmp_active = 0;
-                    snprintf(out_err, err_sz, "reopen failed: %s", strerror(e));
                     free(blk_buf);
                     return;
                 }

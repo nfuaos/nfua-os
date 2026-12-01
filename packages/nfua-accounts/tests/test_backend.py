@@ -67,6 +67,8 @@ def test_names():
     t.eq(names.login_from("Empower"), "empower1", "reserved empower avoided for generated login")
     t.ok(names.problem("lpadmin", [], ["lpadmin"]) is not None, "an existing group name refused")
     t.ok(names.problem("a" * 33) is not None, "33 characters refused")
+    t.ok(names.problem("olena\n") is not None, "X-3: trailing newline in sign-in name refused")
+    t.ok(names.group_problem("gamers\n") is not None, "X-3: trailing newline in group name refused")
     t.ok(names.display_problem("Anna: K") is not None, "':' refused in a display name")
     t.eq(names.display_problem("Олена Петренко"), None, "Cyrillic display name fine")
 

@@ -57,6 +57,25 @@ def rules():
     t.eq(s.check_env_request({"PYTHONPATH": "/tmp", "EDITOR": "nano"}, [], ["PYTHONPATH"]), {"PYTHONPATH": "loader"},
          "PYTHONPATH confirmed = a risky request (ACTION_ENV_RISKY)")
     t.eq(s.check_env_request({"EDITOR": "nano"}, [], []), {}, "a plain request stays the cached tier")
+    for safe_name in ("LANG", "LC_ALL", "LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_MESSAGES",
+                      "TZ", "JAVA_HOME", "EDITOR", "VISUAL", "PAGER", "TERM", "COLORTERM", "NO_COLOR"):
+        t.eq(s.env_action({safe_name: "v"}, [], []), sp.ACTION_ENV, "%s stays on cached system-env tier" % safe_name)
+        t.eq(s.env_action({}, [safe_name], []), sp.ACTION_ENV, "removing %s stays on cached tier" % safe_name)
+    for prot_name in ("LC_", "LC_all", "LC_ALL_x", "FOO", "CUSTOM_VAR", "PROMPT_COMMAND", "LESSOPEN",
+                      "PYTHONPYCACHEPREFIX", "OPENSSL_CONF", "NODE_PATH", "GIT_SSH_COMMAND",
+                      "HTTP_PROXY", "SSL_CERT_FILE"):
+        t.eq(s.env_action({prot_name: "v"}, [], []), sp.ACTION_ENV_RISKY,
+             "%s requires non-cached system-env-risky tier" % prot_name)
+        t.eq(s.env_action({}, [prot_name], []), sp.ACTION_ENV_RISKY,
+             "removing %s requires non-cached system-env-risky tier" % prot_name)
+    t.eq(s.env_action({"EDITOR": "nano", "FOO": "1"}, [], []), sp.ACTION_ENV_RISKY,
+         "mixed safe and non-safe variable requires non-cached tier")
+    t.eq(s.env_action({"EDITOR": "nano"}, ["FOO"], []), sp.ACTION_ENV_RISKY,
+         "safe set with non-safe removal requires non-cached tier")
+    t.eq(s.env_action({"LD_PRELOAD": "/x.so"}, [], ["LD_PRELOAD"]), sp.ACTION_ENV_RISKY,
+         "confirmed LD_PRELOAD requires non-cached tier")
+    t.eq(s.env_action({}, ["LD_PRELOAD"], []), sp.ACTION_ENV_RISKY,
+         "removing LD_PRELOAD requires non-cached tier")
     t.eq(sp.risk("PATH", "/usr/local/bin:/usr/bin:/bin"), None, "PATH with /usr/bin and /bin is plain")
     t.eq(sp.risk("PATH", "/usr/local/bin:/usr/bin/"), "path", "PATH without /bin is risky")
     t.eq(sp.risk("PATH", None), "path", "removing PATH is risky")
@@ -64,13 +83,21 @@ def rules():
     t.raises(sp.Invalid, lambda: sp.check_name("1ABC"), "a name may not start with a digit")
     t.raises(sp.Invalid, lambda: sp.check_name("A-B"), "no hyphen in names")
     t.raises(sp.Invalid, lambda: sp.check_name("A B"), "no space in names")
+    for bad_nl in ("PATH\n", "EDITOR\n", "A\nB"):
+        t.raises(sp.Invalid, lambda b=bad_nl: sp.check_name(b), "trailing/embedded newline rejected in name: %r" % bad_nl)
     for bad in ("a$b", 'a"b', "a'b", "a\\b", "a`b", "a\nb", "a\x01b"):
         t.raises(sp.Invalid, lambda b=bad: sp.check_system_value("X", b), "system value refused: %r" % bad)
     t.eq(sp.check_system_value("X", "two words ok"), "two words ok", "spaces are fine in a system value")
     for good in ("example-pc", "GAMER", "a", "pc2", "x" * 63):
         t.eq(sp.check_hostname(good), good, "computer name allowed: %s" % good[:20])
-    for bad in ("-pc", "pc-", "my pc", "pc.local", "123", "x" * 64, "", "tоss"):      # last one has a Cyrillic о
+    for bad in ("-pc", "pc-", "my pc", "pc.local", "123", "x" * 64, "", "tоss", "pc\n", "a\n"):      # Cyrillic о + trailing newline
         t.raises(sp.Invalid, lambda b=bad: sp.check_hostname(b), "computer name refused: %r" % bad[:20])
+    t.raises(sp.Invalid, lambda: s.check_base(s.paths.environment, "\n", "/etc/environment"), "base rejects newline")
+    t.raises(sp.Invalid, lambda: s.check_base(s.paths.environment, ("a" * 64) + "\n", "/etc/environment"),
+             "base rejects trailing newline after sha256")
+    t.raises(sp.Invalid, lambda: s.restore_backup("boot", "2026-11-17T10-00-00\n"),
+             "restore_backup rejects trailing newline in backup name")
+    t.eq(sp.grub_quote("0\n"), "'0\n'", "grub_quote does not treat trailing newline digits as unquoted")
 
 
 def environment():
@@ -310,6 +337,32 @@ def hostname():
 def logging():
     t.eq(sp.log_args("SetSystemEnvironment", ({"TOKEN": "secret-value"}, ["X"], ["TOKEN"], "b")),
          {"set": ["TOKEN"], "remove": ["X"], "confirmed": ["TOKEN"]}, "the log keeps names, never values")
+    long_str = "A" * 120
+    la_env = sp.log_args("SetSystemEnvironment", ({long_str: "val"}, [long_str], [long_str], "b"))
+    t.eq(la_env, {"set": ["A" * 40], "remove": ["A" * 40], "confirmed": ["A" * 40]},
+         "log_args truncates SetSystemEnvironment names to 40 chars")
+    t.eq(sp.log_args("SetComputerName", (long_str, "b")), {"name": "A" * 40},
+         "log_args truncates SetComputerName to 40 chars")
+    t.eq(sp.log_args("RestoreBackup", (long_str, "B" * 100)), {"kind": "A" * 40, "name": "B" * 40},
+         "log_args truncates RestoreBackup args to 40 chars")
+    t.eq(sp.log_args("SetBootSettings", ({long_str: "B" * 100, "base": "0" * 64},)), {"A" * 40: "B" * 40},
+         "log_args truncates SetBootSettings keys/values to 40 chars")
+    for fn in (lambda: sp.check_name(long_str + "!"), lambda: sp.check_hostname(long_str + "!"),
+               lambda: sp.boot_values({"default": long_str}, [])):
+        try:
+            fn()
+            t.ok(False, "expected Invalid")
+        except sp.Invalid as e:
+            t.ok("A" * 41 not in str(e), "error message truncates caller value to 40 chars", str(e))
+    import types
+    _root, s = fresh("logcap")
+    os.makedirs(s.paths.state_dir, exist_ok=True)
+    with open(s.paths.log_file, "w") as f:
+        f.write("x" * sp.MAX_LOG_BYTES)
+    sp.Service.log(types.SimpleNamespace(sp=s), 1000, 123, "SetComputerName", (long_str, "b"), "done")
+    t.ok(os.path.isfile(s.paths.log_file + ".1"), "changes.log rotates at MAX_LOG_BYTES")
+    new_log = rd(s.paths.log_file)
+    t.ok("A" * 40 in new_log and "A" * 41 not in new_log, "Service.log truncates caller name to 40 chars", new_log)
 
 
 def hardening():
@@ -332,7 +385,9 @@ def hardening():
     t.eq(s.check_env_request({"PATH": evil}, [], ["PATH"]), {"PATH": "path"},
          "a system PATH prepend confirmed = a risky request (ACTION_ENV_RISKY, password every time)")
     t.eq(s.check_env_request({"PATH": evil.split(":", 1)[1] + ":/opt/x/bin"}, [], []), {},
-         "the same folder appended stays the cached tier")
+         "the same folder appended needs no typed confirmation")
+    t.eq(s.env_action({"PATH": evil.split(":", 1)[1] + ":/opt/x/bin"}, [], []), sp.ACTION_ENV_RISKY,
+         "system PATH always requires non-cached ACTION_ENV_RISKY even when appended")
     # RestoreBackup of a boot backup: update-grub inside, a failure puts the files back
     root, s = fresh("restore")
     st = s.boot_state()

@@ -242,7 +242,38 @@ try:
     t.ok(d["deleted"] == [m["id"]] and index() == [], "a pinned point can be deleted too")
     t.eq(bus.polkit_calls()[-1]["action"], "io.github.nfuaos.restore.delete", "Delete asks polkit (delete)")
     log = bus.log()
-    t.ok("Create" in log and "Delete" in log and "refused (automation session" in log, "changes.log records the calls")
+    t.ok("Create" in log and "Delete" in log, "changes.log records authorized calls")
+    t.ok("refused (automation session" not in log and "NotAuthorized" not in log and "Dismissed" not in log
+         and "Invalid" not in log, "X-2: pre-auth refusals are not written to changes.log", log)
+
+    # X-2: long caller-supplied values truncated (<= 40 chars) and pre-auth refusals rate-limited to stderr
+    long_tok = "T" * 120
+    long_id = "X" * 120
+    t.eq(err(lambda: c.job("Restore", {"token": long_tok, "id": long_id})), "Invalid",
+         "X-2: oversized invalid id refused")
+    t.eq(err(lambda: c.job("Create", {"token": "a", "description": "D" * 120, "type": "B" * 120})), "Invalid",
+         "X-2: oversized invalid type refused")
+    t.eq(err(lambda: c.job("Restore", {"token": "a", "id": "20261201-050000\n"})), "Invalid",
+         "X-3: D-Bus Restore rejects trailing newline in id")
+    from gi.repository import GLib
+    t.eq(err(lambda: c._small("CancelRestore", GLib.Variant("(s)", ("tok\n",)), "(b)")), "Invalid",
+         "X-3: D-Bus CancelRestore rejects trailing newline in token")
+    log_after = bus.log()
+    t.eq(log_after, log, "X-2: pre-auth invalid calls do not append to changes.log")
+    errlog_path = os.path.join(fx.folder, "bus-stderr.log")
+    err_before = read(errlog_path) or ""
+    for _ in range(15):
+        err(lambda: c.job("Restore", {"token": "a", "id": "Z" * 120}))
+    err_after = (read(errlog_path) or "")[len(err_before):]
+    t.ok("Z" * 41 not in err_after and "X" * 41 not in (read(errlog_path) or ""),
+         "X-2: caller-supplied values truncated to <= 40 chars in helper logs")
+    t.ok(err_after.count("nfua-restore-helper:") <= 10,
+         "X-2: pre-auth refusal logs to stderr are rate-limited", err_after.count("nfua-restore-helper:"))
+    long_created = c.create("Q" * 100)
+    log_created = bus.log()
+    t.ok("Q" * 40 in log_created and "Q" * 41 not in log_created,
+         "X-2: post-auth Create truncates caller description to 40 chars in changes.log")
+    c.delete([long_created["id"]])
 
     # M-117 regression: 2 sequential jobs on the shared Gio.bus_get_sync(SYSTEM) singleton (no NFUA_RESTORE_BUS_ADDRESS)
     seq_script = (

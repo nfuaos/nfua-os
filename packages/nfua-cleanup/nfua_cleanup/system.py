@@ -79,10 +79,10 @@ class Journal(Category):
             raise ValueError("choose one of vacuum_size / vacuum_time")
         if "vacuum_size" in o:
             if o["vacuum_size"] not in cls.SIZES:
-                raise ValueError("size not offered: %r" % (o["vacuum_size"],))
+                raise ValueError("size not offered: %r" % (str(o["vacuum_size"])[:40],))
             return "--vacuum-size=%s" % o["vacuum_size"]
         if o["vacuum_time"] not in cls.AGES:
-            raise ValueError("age not offered: %r" % (o["vacuum_time"],))
+            raise ValueError("age not offered: %r" % (str(o["vacuum_time"])[:40],))
         return "--vacuum-time=%s" % o["vacuum_time"]
 
     def clean(self, ctx, options=None, report=None):
@@ -122,7 +122,7 @@ class Coredumps(FileCategory):
         return [ctx.at("/var/lib/systemd/coredump")]
 
 
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 
 
 class Snaps(Category):
@@ -144,7 +144,7 @@ class Snaps(Category):
         rows = []
         for line in out.splitlines()[1:]:
             f = line.split()
-            if len(f) >= 6 and "disabled" in f[-1].split(",") and NAME_RE.match(f[0]) and f[2].isdigit():
+            if len(f) >= 6 and "disabled" in f[-1].split(",") and NAME_RE.fullmatch(f[0]) and f[2].isdigit():
                 rows.append((f[0], f[2]))
         return rows
 
@@ -225,9 +225,9 @@ class Flatpak(Category):
         return res
 
 
-KPKG = re.compile(r"^linux-(image|modules|modules-extra|headers|tools|cloud-tools|buildinfo)-(?:unsigned-)?"
-                  r"(\d+\.\d+(?:\.\d+)?-\d+)(?:-([a-z0-9]+))?$")
-VERSION_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?-\d+$")
+KPKG = re.compile(r"linux-(image|modules|modules-extra|headers|tools|cloud-tools|buildinfo)-(?:unsigned-)?"
+                  r"(\d+\.\d+(?:\.\d+)?-\d+)(?:-([a-z0-9]+))?")
+VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?-\d+")
 
 
 def vkey(v):
@@ -261,7 +261,7 @@ class Kernels(Category):
             f = line.split("\t")
             if len(f) < 3 or not f[1].endswith(" installed") or f[1].split()[0] not in ("install", "hold"):
                 continue
-            m = KPKG.match(f[0])
+            m = KPKG.fullmatch(f[0])
             if not m:
                 continue
             v = found.setdefault(m.group(2), {"packages": [], "size": 0})
@@ -313,7 +313,7 @@ class Kernels(Category):
         pkgs = []
         size = 0
         for v in want:
-            if not isinstance(v, str) or not VERSION_RE.match(v) or v not in rows:
+            if not isinstance(v, str) or not VERSION_RE.fullmatch(v) or v not in rows:
                 out.skipped.append("%s: not installed" % (v,))
                 continue
             if rows[v]["blocked"]:

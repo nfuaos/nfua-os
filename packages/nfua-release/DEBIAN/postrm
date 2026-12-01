@@ -6,12 +6,13 @@ BASE=/usr/lib/nfua-release/base-files
 STATE=/var/lib/nfua-release
 COPIED="/etc/lsb-release /etc/issue /etc/issue.net /etc/legal"
 SOURCES=/etc/apt/sources.list.d/nfuaos.sources
+PIN=/etc/apt/preferences.d/nfuaos-pin
 DIVERTED="/usr/lib/os-release /etc/lsb-release /etc/issue /etc/issue.net /etc/legal /etc/update-motd.d/10-help-text"
 TIMER=/etc/systemd/system/motd-news.timer
 sum() { sha256sum < "$1" | cut -d' ' -f1; }
 case "$1" in
 remove|abort-install|disappear)
-    for f in $COPIED $SOURCES; do
+    for f in $COPIED $SOURCES $PIN; do
         dst="$DPKG_ROOT$f"
         rec="$DPKG_ROOT$STATE/$(echo "${f#/}" | tr / _).sha256"
         if [ -e "$dst" ] || [ -L "$dst" ]; then

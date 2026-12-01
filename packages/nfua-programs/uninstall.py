@@ -27,11 +27,11 @@ import tools
 from nfua_common import paths
 from tools import HOME, ENV_TOOL
 
-PKG_NAME = re.compile(r"^[a-z0-9][a-z0-9+.\-]*(:[a-z0-9][a-z0-9\-]*)?$")
-PKG_VERSION = re.compile(r"^[A-Za-z0-9.+~:\-]+$")
-SNAP_NAME = re.compile(r"^[a-z0-9][a-z0-9\-]*$")
-FLATPAK_REF = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-/]*$")
-STEAM_ID = re.compile(r"^[0-9]{1,10}$")
+PKG_NAME = re.compile(r"\A[a-z0-9][a-z0-9+.\-]*(:[a-z0-9][a-z0-9\-]*)?\Z")
+PKG_VERSION = re.compile(r"\A[A-Za-z0-9.+~:\-]+\Z")
+SNAP_NAME = re.compile(r"\A[a-z0-9][a-z0-9\-]*\Z")
+FLATPAK_REF = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.\-/]*\Z")
+STEAM_ID = re.compile(r"\A[0-9]{1,10}\Z")
 
 # Options of every apt-get call, simulated or real (the same list, so the real run solves the
 # same problem the simulation showed):
@@ -112,7 +112,7 @@ def norm(name, pkgs):
 def simulate(verb, names, extra=()):
     """`apt-get -s <verb> names`: changes nothing, needs no root."""
     for n in names:
-        if not PKG_NAME.match(n):
+        if not PKG_NAME.fullmatch(n):
             raise Refused("not a package name: %r" % n)
     args = ["-s"] + APT_OPTIONS + list(extra) + [verb] + list(names)
     rc, out, err = tools.run("apt-get", args, timeout=180)
@@ -232,7 +232,7 @@ def plan(program, inv, prot, limit, patches=None, base_orphans=None):
         _plan_files(pl, program)
     elif program.kind == "snap":
         name = program.key[5:]
-        if not SNAP_NAME.match(name):
+        if not SNAP_NAME.fullmatch(name):
             pl.refused.append(("Not a snap name: %r" % name, []))
         pl.main = [name]
         pl.freed = program.size
@@ -242,7 +242,7 @@ def plan(program, inv, prot, limit, patches=None, base_orphans=None):
                         "when another snap needs it.")
     elif program.kind == "flatpak":
         ref = program.extra.get("ref", "")
-        if not FLATPAK_REF.match(ref) or program.extra.get("installation") not in ("user", "system"):
+        if not FLATPAK_REF.fullmatch(ref) or program.extra.get("installation") not in ("user", "system"):
             pl.refused.append(("Not a flatpak reference: %r" % ref, []))
         pl.main = [ref]
         pl.freed = program.size
@@ -251,7 +251,7 @@ def plan(program, inv, prot, limit, patches=None, base_orphans=None):
         pl.notes.append("flatpak has no simulation: it removes this application only; runtimes stay.")
     elif program.kind == "steam":
         appid = program.extra.get("appid", "")
-        if not STEAM_ID.match(appid) or not tools.have("steam"):
+        if not STEAM_ID.fullmatch(appid) or not tools.have("steam"):
             pl.refused.append(("Steam is not installed or the game has no id.", []))
         pl.handoff = [tools.tool("steam") or "steam", "steam://uninstall/" + appid]
         pl.freed = program.size
@@ -426,9 +426,9 @@ def apt_argv(verb, names, extra=()):
         raise Refused("no package named")
     for n in names:
         base = n.split("=", 1)[0] if verb == "install" else n
-        if not PKG_NAME.match(base) or n.startswith("-"):
+        if not PKG_NAME.fullmatch(base) or n.startswith("-"):
             raise Refused("not a package name: %r" % n)
-        if verb == "install" and ("=" not in n or not PKG_VERSION.match(n.split("=", 1)[1])):
+        if verb == "install" and ("=" not in n or not PKG_VERSION.fullmatch(n.split("=", 1)[1])):
             raise Refused("a repair names the exact installed version: %r" % n)
     apt = tools.tool("apt-get")
     if apt is None:
@@ -450,7 +450,7 @@ def steps(pl, purge=False):
                             root=True, expect=sorted(pl.main)))
     elif pl.kind == "snap":
         snap = tools.tool("snap")
-        if snap is None or not SNAP_NAME.match(pl.main[0]):
+        if snap is None or not SNAP_NAME.fullmatch(pl.main[0]):
             raise Refused("snap is not installed")
         out.append(Step("Uninstalling %s" % pl.title,
                         root_prefix() + [snap, "remove"] + (["--purge"] if purge else []) + [pl.main[0]],
@@ -458,7 +458,7 @@ def steps(pl, purge=False):
     elif pl.kind == "flatpak":
         fp = tools.tool("flatpak")
         inst = pl.program.extra.get("installation")
-        if fp is None or not FLATPAK_REF.match(pl.main[0]) or inst not in ("user", "system"):
+        if fp is None or not FLATPAK_REF.fullmatch(pl.main[0]) or inst not in ("user", "system"):
             raise Refused("flatpak is not installed")
         argv = [fp, "uninstall", "--noninteractive", "-y", "--" + inst] + (["--delete-data"] if purge else []) + [pl.main[0]]
         out.append(Step("Uninstalling %s" % pl.title, (root_prefix() + argv) if inst == "system" else argv,
@@ -508,7 +508,7 @@ def check_step(step, pl, purge=False):
         if allowed is None or names != allowed or not names:
             raise Refused("the packages are not exactly the ones the simulation listed")
         for n in names:
-            if not PKG_NAME.match(n.split("=", 1)[0]) or any(c in n for c in "*?[]{}$`'\" \t;|&<>()\\"):
+            if not PKG_NAME.fullmatch(n.split("=", 1)[0]) or any(c in n for c in "*?[]{}$`'\" \t;|&<>()\\"):
                 raise Refused("not a package name: %r" % n)
         if verb == "purge" and not purge:
             raise Refused("settings are only deleted when asked")
@@ -594,7 +594,7 @@ def repair_plan(program, inv, prot, patches=None):
 
 def _sim_repair(target):
     base = target.split("=", 1)[0]
-    if not PKG_NAME.match(base) or not PKG_VERSION.match(target.split("=", 1)[1]):
+    if not PKG_NAME.fullmatch(base) or not PKG_VERSION.fullmatch(target.split("=", 1)[1]):
         raise Refused("not a package name: %r" % target)
     args = ["-s"] + APT_OPTIONS + ["--reinstall", "--no-download", "install", target]
     rc, out, err = tools.run("apt-get", args, timeout=180)

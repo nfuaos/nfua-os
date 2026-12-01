@@ -5,8 +5,11 @@ privacy redaction, --compare, and packaging check."""
 import hashlib
 import http.server
 import json
+import math
 import os
 import pwd
+import re
+import shutil
 import signal
 import socket
 import struct
@@ -175,6 +178,39 @@ with tempfile.TemporaryDirectory(prefix="nfua-bench-test-") as tmp:
     t.eq(flagship["categories"]["desktop_media"]["elo"], 3000, "2026 OC Flagship Media = 3,000 ELO")
     t.ok(flagship["categories"]["storage"]["elo"] >= 2850, "2026 OC Flagship Storage >= 2850 ELO", flagship["categories"]["storage"]["elo"])
 
+    # Memory ELO 1:1 parity with _worker.js computeV3FromRaw()
+    def _expected_mem_elo(bw, lat, ram_gb):
+        ram_cap = max(4.0, min(128.0, float(ram_gb if (ram_gb is not None and ram_gb > 0) else 32.0)))
+        comp = bw * ((70.0 / max(30.0, lat)) ** 0.4) * ((ram_cap / 32.0) ** 0.14)
+        sigma = max(0.05, (math.log(95.0) - math.log(28.0)) / 2.3377)
+        z = (math.log(comp) - math.log(28.0)) / sigma
+        return max(100, min(3999, round(2100 + 385 * z)))
+
+    t.eq(scoring._CHANNEL_PARAMS["memory"], (28.0, 95.0), "memory channel params match _worker.js (28.0, 95.0)")
+    mem_sample = {"bandwidth_gb_s": 62.5, "latency_ns": 58.0}
+    for test_ram in (16, 32, 64, 128, None, 0, -8, 2, 256):
+        sm = scoring.score_memory(mem_sample, ram_gb=test_ram)
+        exp = _expected_mem_elo(62.5, 58.0, test_ram)
+        t.eq(sm["elo"], exp, "score_memory matches _worker.js for ram_gb=%r" % (test_ram,))
+        ev = scoring.evaluate({"memory": mem_sample}, specs={"ram_gb": test_ram} if test_ram is not None else None)
+        t.eq(ev["categories"]["memory"]["elo"], exp, "evaluate(specs) threads ram_gb=%r 1:1" % (test_ram,))
+    t.ok(scoring.score_memory(mem_sample, ram_gb=128)["elo"]
+         > scoring.score_memory(mem_sample, ram_gb=64)["elo"]
+         > scoring.score_memory(mem_sample, ram_gb=32)["elo"]
+         > scoring.score_memory(mem_sample, ram_gb=16)["elo"],
+         "Memory ELO scales monotonically across 16/32/64/128 GB")
+    t.eq(scoring.score_memory({"bandwidth_gb_s": 28.0, "latency_ns": 70.0}, ram_gb=32)["elo"], 2100,
+         "28 GB/s @ 70 ns @ 32 GB anchors at median 2,100 ELO")
+    t.eq(scoring.score_memory({"bandwidth_gb_s": 62.5, "latency_ns": 20.0}, ram_gb=32)["elo"],
+         scoring.score_memory({"bandwidth_gb_s": 62.5, "latency_ns": 30.0}, ram_gb=32)["elo"],
+         "Memory latency floor clamps at 30.0 ns matching _worker.js")
+    t.eq(scoring.score_memory({"bandwidth_gb_s": 62.5, "latency_ns": 58.0, "ram_gb": 64})["elo"],
+         _expected_mem_elo(62.5, 58.0, 64),
+         "score_memory falls back to raw.ram_gb when ram_gb arg is omitted")
+    t.eq(scoring.evaluate({"memory": mem_sample}, specs={"ram": "64 GB DDR5"})["categories"]["memory"]["elo"],
+         _expected_mem_elo(62.5, 58.0, 64),
+         "evaluate extracts ram_gb from specs['ram'] when specs['ram_gb'] absent")
+
     # Next-gen uncapped > 3,000 ELO (clamped <= 3,999)
     nextgen = scoring.evaluate({
         "cpu_single": {"mops": 18000.0},
@@ -297,6 +333,54 @@ with tempfile.TemporaryDirectory(prefix="nfua-bench-test-") as tmp:
     ro_json = json.loads(ro_res.stdout)
     t.ok(bool((ro_json.get("storage") or {}).get("error")), "storage error field populated on open fail", ro_json)
 
+    # 4b. H-2: O_CREAT | O_EXCL | O_NOFOLLOW temp file safety + symlink target refusal
+    with open(os.path.join(ROOT, "native", "bench_core.c"), "r", encoding="utf-8") as cf:
+        c_src_txt = cf.read()
+    t.ok("O_CREAT | O_EXCL | O_NOFOLLOW" in c_src_txt, "bench_core.c opens temp file with O_CREAT | O_EXCL | O_NOFOLLOW")
+    t.ok(c_src_txt.count("open(") == 1, "bench_core.c routes all temp opens through open_unique_tmp_file()", c_src_txt.count("open("))
+
+    local_core_bin = os.path.join(ROOT, "build", "nfua-bench-core")
+    t.ok(os.path.isfile(local_core_bin) and os.access(local_core_bin, os.X_OK),
+         "compiled build/nfua-bench-core exists and is executable", local_core_bin)
+
+    sym_dir = os.path.join(tmp, "symtest")
+    os.makedirs(sym_dir, exist_ok=True)
+    secret_target = os.path.join(tmp, "victim-secret.txt")
+    with open(secret_target, "w", encoding="utf-8") as sf:
+        sf.write("DO-NOT-OVERWRITE")
+    sym_link = os.path.join(sym_dir, "planted-link")
+    os.symlink(secret_target, sym_link)
+    try:
+        os.open(sym_link, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+        sym_refused = False
+    except (FileExistsError, OSError):
+        sym_refused = True
+    t.ok(sym_refused, "O_CREAT | O_EXCL | O_NOFOLLOW refuses pre-existing symlink target")
+    sym_mount_res = subprocess.run([local_core_bin, "--mode", "storage", "--quick", "--mount", sym_link],
+                                   capture_output=True, text=True, timeout=10)
+    t.eq(sym_mount_res.returncode, 0, "bench_core exits cleanly when --mount is a symlink to a file")
+    t.ok(bool((json.loads(sym_mount_res.stdout).get("storage") or {}).get("error")),
+         "bench_core refuses symlink-to-file mount without touching target")
+    with open(secret_target, "r", encoding="utf-8") as sf:
+        t.eq(sf.read(), "DO-NOT-OVERWRITE", "symlink target file remains untouched")
+
+    strace_bin = shutil.which("strace")
+    if strace_bin:
+        st_dir = os.path.join(tmp, "stracemount")
+        os.makedirs(st_dir, exist_ok=True)
+        st_out = subprocess.run(
+            [strace_bin, "-f", "-e", "trace=openat", local_core_bin, "--mode", "storage", "--quick", "--mount", st_dir],
+            capture_output=True, text=True, timeout=20,
+        )
+        t.eq(st_out.returncode, 0, "strace run of build/nfua-bench-core succeeded")
+        open_lines = [ln for ln in st_out.stderr.splitlines() if ".nfua-bench-" in ln and "openat(" in ln]
+        t.ok(len(open_lines) >= 1, "strace observed storage temp file openat call(s)", open_lines)
+        t.ok(all("O_CREAT" in ln and "O_EXCL" in ln and "O_NOFOLLOW" in ln and "0600" in ln for ln in open_lines),
+             "every temp file openat uses O_CREAT|O_EXCL|O_NOFOLLOW mode 0600", open_lines)
+        opened_paths = [m.group(1) for ln in open_lines for m in [re.search(r'"([^"]+\.nfua-bench-[^"]+)"', ln)] if m]
+        t.eq(len(opened_paths), len(set(opened_paths)),
+             "every temp file openat uses a distinct unique path (no filename reuse)", opened_paths)
+
     # 5. Second run + --compare --json
     r2 = run_cli(["--run", "--json", "--quick", "--mount", mount_dir], env=test_env)
     t.eq(r2.returncode, 0, "second --run --json --quick exits 0", r2.stderr)
@@ -359,6 +443,27 @@ with tempfile.TemporaryDirectory(prefix="nfua-bench-test-") as tmp:
         received = []
         nonce_methods = []
         nonce_mode = {"code": 200}
+        server_share_url = {"val": "https://nfuaos.org/leaderboard?rig=rig-test123"}
+
+        # H-1: share_url validation rejects http://, javascript:, file://, empty/whitespace, malformed
+        t.eq(upload.sanitize_share_url("https://nfuaos.org/leaderboard?rig=1"),
+             "https://nfuaos.org/leaderboard?rig=1", "sanitize_share_url accepts valid https:// URL")
+        t.eq(upload.sanitize_share_url("HTTPS://nfuaos.org/leaderboard?rig=1"),
+             "https://nfuaos.org/leaderboard?rig=1", "sanitize_share_url normalizes HTTPS:// scheme")
+        for bad_url in (
+            "", "   \n ", None,
+            "http://nfuaos.org/leaderboard?rig=1",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "https://",
+            "https:///path",
+            "https://:443/path",
+            "https://[invalid",
+            "https://nfuaos.org/with space",
+            "https://nfuaos.org/with\nnewline",
+        ):
+            t.eq(upload.sanitize_share_url(bad_url), "", "sanitize_share_url rejects %r" % (bad_url,))
 
         class MockHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -403,7 +508,7 @@ with tempfile.TemporaryDirectory(prefix="nfua-bench-test-") as tmp:
                         "tier_name": "Gaming PC",
                         "top_pct": 12,
                         "better_than_pct": 88,
-                        "share_url": "https://nfuaos.org/leaderboard?rig=rig-test123",
+                        "share_url": server_share_url["val"],
                     }).encode("utf-8"))
                     return
                 self.send_response(404)
@@ -433,12 +538,16 @@ with tempfile.TemporaryDirectory(prefix="nfua-bench-test-") as tmp:
                 t.eq(updated_hist.get("top_pct_label"), "Top 12% in the world", "history.json updated with top_pct_label")
                 t.eq(updated_hist.get("share_url"), "https://nfuaos.org/leaderboard?rig=rig-test123", "history.json updated with share_url")
 
-                # Test 404 fallback on POST /api/leaderboard/nonce
+                # Test 404 fallback on POST /api/leaderboard/nonce + H-1 rejection of http:// share_url
                 nonce_mode["code"] = 404
-                up2 = upload.submit(saved_mock, display_handle="Tester99", form_factor="desktop",
+                server_share_url["val"] = "http://insecure.example/leaderboard?rig=bad"
+                saved_mock_no_url = dict(saved_mock)
+                saved_mock_no_url.pop("share_url", None)
+                up2 = upload.submit(saved_mock_no_url, display_handle="Tester99", form_factor="desktop",
                                     base_url="http://127.0.0.1:%d" % port)
                 t.eq(up2["ok"], True, "mock upload succeeded with POST nonce=404 graceful fallback")
                 t.eq(received[-1]["nonce"], "", "nonce=404 falls back gracefully to empty nonce")
+                t.eq(up2["share_url"], "", "upload.submit rejects http:// share_url")
             finally:
                 os.environ.update(saved_auto)
         finally:

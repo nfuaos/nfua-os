@@ -161,6 +161,9 @@ class Daemon:
             self.idle_unit, tick = 1000, 1          # tests: "minutes" count as seconds
         GLib.timeout_add_seconds(tick, self.idle_tick)
         self.xss = None
+        if locker.has_was_locked():
+            self.log("was-locked marker present at startup: locking immediately")
+            self.lock("was-locked on startup", must=True)
 
     def log(self, text):
         print("nfua-lockscreen: " + text, file=sys.stderr, flush=True)

@@ -31,7 +31,7 @@ def human(n):
 
 
 def size_of(t):
-    m = re.match(r"^(\d+)([KMG]?)$", t)
+    m = re.fullmatch(r"(\d+)([KMG]?)", t)
     return int(m.group(1)) * {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}[m.group(2)]
 
 

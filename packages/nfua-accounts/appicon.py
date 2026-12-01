@@ -11,14 +11,14 @@ FOLDER = os.path.join(HERE, "icons", "app")
 NAME = "admin-accounts"
 SLOT = "accounts.app"
 SOURCE = "Apps & Admin Tools/png-full/" + NAME
-_RX = re.compile(r"^%s_(\d+)\.png$" % re.escape(NAME))
+_RX = re.compile(r"\A%s_(\d+)\.png\Z" % re.escape(NAME))
 
 
 def files():
     """{size: path} of the carried PNGs, smallest first."""
     out = {}
     for n in os.listdir(FOLDER):
-        m = _RX.match(n)
+        m = _RX.fullmatch(n)
         if m:
             out[int(m.group(1))] = os.path.join(FOLDER, n)
     return dict(sorted(out.items()))

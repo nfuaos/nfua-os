@@ -66,6 +66,8 @@ def s_authorize():
 
 
 def s_refusals():
+    log_file = os.path.join(R, "var/lib/nfua-cleanup/changes.log")
+    before_log = open(log_file, encoding="utf-8").read() if os.path.exists(log_file) else ""
     n = len(bus.polkit_calls())
     for cat, opts, what in (("thumbnails", {}, "a user category"), ("../../etc", {}, "a path as category"),
                             ("/var/crash", {}, "a folder as category"), ("apt", {"path": "/etc"}, "a path option"),
@@ -76,6 +78,15 @@ def s_refusals():
                             ("kernels", {"packages": ["bash"]}, "a package name")):
         e = err(c.clean, cat, opts)
         t.eq(e and e.kind, "Invalid", "refused: " + what)
+    e_big_cat = err(c.clean, "x" * 2000, {})
+    t.ok(e_big_cat and e_big_cat.kind == "Invalid" and len(e_big_cat.message) < 120,
+         "oversized category is refused and truncated", e_big_cat and len(e_big_cat.message))
+    e_big_opt = err(c.clean, "apt", {"k" * 2000: 1})
+    t.ok(e_big_opt and e_big_opt.kind == "Invalid" and len(e_big_opt.message) < 120,
+         "oversized option key is refused and truncated", e_big_opt and len(e_big_opt.message))
+    e_big_j = err(c.clean, "journal", {"vacuum_size": "z" * 2000})
+    t.ok(e_big_j and e_big_j.kind == "Invalid" and len(e_big_j.message) < 120,
+         "oversized journal choice is refused and truncated", e_big_j and len(e_big_j.message))
     t.eq(len(bus.polkit_calls()), n, "no password prompt for a refused request")
     # the helper's own words reach the user (not "True", not the GDBus prefix)
     e = err(c.clean, "journal", {"vacuum_size": "1K"})
@@ -107,6 +118,9 @@ def s_refusals():
     bus.polkit(clean="yes")
     t.ok(os.path.exists(R + "/var/cache/apt/archives/pkg_1.0_amd64.deb") and
          os.path.exists(R + "/var/lib/systemd/coredump/core.app.1000.zst"), "nothing cleaned by the refusals")
+    after_log = open(log_file, encoding="utf-8").read() if os.path.exists(log_file) else ""
+    t.eq(after_log, before_log,
+         "pre-auth and unauthenticated refusals do not write to changes.log")
 
 
 def s_clean():
@@ -122,7 +136,8 @@ def s_clean():
     r = c.clean("coredumps")
     t.ok(r["files"] == 1, "coredumps", r)
     log = open(os.path.join(R, "var/lib/nfua-cleanup/changes.log")).read()
-    t.ok("Clean" in log and "refused (automation session" in log and "invalid:" in log, "changes.log records it all")
+    t.ok("Clean" in log and "freed " in log and "refused (automation session" not in log and "invalid:" not in log,
+         "changes.log records authenticated cleans only (no pre-auth refusals)")
     # the command line through the helper
     env = dict(fx.env(), NFUA_CLEANUP_BUS_ADDRESS=bus.address)
     p = subprocess.run([sys.executable, os.path.join(REPO, "run.py"), "--clean", "crash-system", "--yes"], env=env,

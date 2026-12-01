@@ -103,6 +103,7 @@ FLATPAK_REPO_CONFIG = "var/lib/flatpak/repo/config"
 # distribution's help links out of the login message, plus the NFUA OS apt channel keyring & source.
 RELEASE_FILES = ("usr/lib/os-release", "etc/lsb-release", "etc/issue", "etc/issue.net", "etc/legal",
                  "etc/apt/sources.list.d/nfuaos.sources",
+                 "etc/apt/preferences.d/nfuaos-pin",
                  "usr/share/keyrings/nfuaos-archive-keyring.gpg",
                  "usr/share/keyrings/nfuaos.gpg")
 RELEASE_DIVERTED = ("/usr/lib/os-release", "/etc/lsb-release", "/etc/issue", "/etc/issue.net", "/etc/legal",
@@ -113,6 +114,9 @@ RELEASE_FIELDS = {"NAME": "NFUA OS", "ID": "nfuaos", "ID_LIKE": "ubuntu debian",
 NFUA_KEYRING_REL = "usr/share/keyrings/nfuaos-archive-keyring.gpg"
 NFUA_KEYRING_LINK = "usr/share/keyrings/nfuaos.gpg"
 NFUA_SOURCES_REL = "etc/apt/sources.list.d/nfuaos.sources"
+NFUA_PIN_REL = "etc/apt/preferences.d/nfuaos-pin"
+NFUA_PIN_ALLOW = ("nfua-*", "python3-nfua-common", "linux-gamecapture")
+_NFUA_PIN_TOKEN_RX = re.compile(r"^(?:nfua-\*|(?:nfua-|python3-nfua-)[a-z0-9+.-]+|linux-gamecapture)$")
 
 
 # M3 (plan 4.3): NFUA files must belong to a package; nothing in /usr/local; no development leftovers;
@@ -148,6 +152,80 @@ def os_release(text):
     return out
 
 
+def _pin_matches_nfua(pin):
+    if not pin.startswith("release "):
+        return False
+    body = pin[len("release "):].strip()
+    if '"' in body or "'" in body:
+        return False
+    fields = [f.strip() for f in body.split(",") if f.strip()]
+    return any(f == "o=NFUA OS" for f in fields)
+
+
+def apt_pin_problems(text):
+    """[problem] of /etc/apt/preferences.d/nfuaos-pin (must deny * from NFUA OS and allow only NFUA packages)."""
+    out = []
+    stanzas = []
+    cur = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("#"):
+            continue
+        if not line:
+            if cur:
+                stanzas.append(cur)
+                cur = {}
+            continue
+        if ":" not in line:
+            return ["%s has malformed line %r" % (NFUA_PIN_REL, line)]
+        k, v = line.split(":", 1)
+        key = k.strip().lower()
+        if key in cur:
+            return ["%s has duplicate %s in stanza" % (NFUA_PIN_REL, key)]
+        cur[key] = v.strip()
+    if cur:
+        stanzas.append(cur)
+    if not stanzas:
+        return ["%s is empty" % NFUA_PIN_REL]
+    saw_deny = False
+    allowed = set()
+    for st in stanzas:
+        if not {"package", "pin", "pin-priority"} <= set(st):
+            out.append("%s stanza missing Package/Pin/Pin-Priority" % NFUA_PIN_REL)
+            continue
+        if not _pin_matches_nfua(st["pin"]):
+            out.append("%s stanza pin %r does not match unquoted o=NFUA OS" % (NFUA_PIN_REL, st["pin"]))
+            continue
+        try:
+            prio = int(st["pin-priority"])
+        except ValueError:
+            out.append("%s has invalid Pin-Priority %r" % (NFUA_PIN_REL, st["pin-priority"]))
+            continue
+        pkgs = st["package"].split()
+        if not pkgs:
+            out.append("%s stanza has empty Package list" % NFUA_PIN_REL)
+            continue
+        if "*" in pkgs:
+            if prio >= 0:
+                out.append("%s allows Package: * at Pin-Priority %d" % (NFUA_PIN_REL, prio))
+            else:
+                saw_deny = True
+        elif prio > 0:
+            if prio > 500:
+                out.append("%s Pin-Priority %d exceeds 500" % (NFUA_PIN_REL, prio))
+            for tok in pkgs:
+                if not _NFUA_PIN_TOKEN_RX.match(tok):
+                    out.append("%s allows unexpected package pattern %r" % (NFUA_PIN_REL, tok))
+                else:
+                    allowed.add(tok)
+    if not saw_deny:
+        out.append("%s lacks negative Pin-Priority for Package: *" % NFUA_PIN_REL)
+    missing = [p for p in NFUA_PIN_ALLOW if p not in allowed]
+    if missing:
+        out.append("%s does not allow %s" % (NFUA_PIN_REL, ", ".join(missing)))
+    return out
+
+
 def release_problems(files, diversions):
     """[problem] of the release files (FILES: {path: bytes or None}) and the dpkg diversions file's text."""
     out = []
@@ -173,6 +251,11 @@ def release_problems(files, diversions):
         stext = src.decode("utf-8", "replace")
         if ("/" + NFUA_KEYRING_REL) not in stext and ("/" + NFUA_KEYRING_LINK) not in stext:
             out.append("%s does not reference the NFUA OS keyring" % NFUA_SOURCES_REL)
+    pin = files.get(NFUA_PIN_REL)
+    if pin is None:
+        out.append("%s is missing" % NFUA_PIN_REL)
+    else:
+        out.extend(apt_pin_problems(pin.decode("utf-8", "replace")))
     for p in RELEASE_GONE:
         if files.get(p) is not None:
             out.append("%s still runs at login" % p)
@@ -832,6 +915,7 @@ def selftest():
         "etc/issue.net": rel_file("usr/share/nfua-release/etc/issue.net"),
         "etc/legal": rel_file("usr/share/nfua-release/etc/legal"),
         NFUA_SOURCES_REL: rel_file("usr/share/nfua-release/etc/apt/sources.list.d/nfuaos.sources"),
+        NFUA_PIN_REL: rel_file("usr/share/nfua-release/etc/apt/preferences.d/nfuaos-pin"),
         NFUA_KEYRING_REL: rel_file(NFUA_KEYRING_REL, base=key_dir),
         NFUA_KEYRING_LINK: ("link", "nfuaos-archive-keyring.gpg"),
         "var/lib/dpkg/diversions": diversions,
@@ -913,6 +997,14 @@ def selftest():
         ("release files not diverted", {"var/lib/dpkg/diversions": b""}, "release"),
         ("NFUA OS keyring missing", {NFUA_KEYRING_REL: None}, "release"),
         ("NFUA OS sources missing", {NFUA_SOURCES_REL: None}, "release"),
+        ("NFUA OS apt pin missing", {NFUA_PIN_REL: None}, "release"),
+        ("NFUA OS apt pin weak",
+         {NFUA_PIN_REL: b"Package: nfua-* python3-nfua-common linux-gamecapture\nPin: release o=NFUA OS\nPin-Priority: 500\n"},
+         "release"),
+        ("NFUA OS apt pin quoted origin",
+         {NFUA_PIN_REL: b'Package: *\nPin: release o="NFUA OS"\nPin-Priority: -1\n\n'
+                        b'Package: nfua-* python3-nfua-common linux-gamecapture\nPin: release o="NFUA OS"\nPin-Priority: 500\n'},
+         "release"),
         # the pre-enabled Flatpak remote (README 4.1, M-26, G-07)
         ("flatpak remote missing", {remote_path: None}, "flatpak-remote"),
         ("flatpak remote not applied to repo config", {FLATPAK_REPO_CONFIG: b"[core]\nrepo_version=1\n"}, "flatpak-remote"),

@@ -1,5 +1,5 @@
 Package: nfua-release
-Version: 1.4
+Version: 1.5
 Architecture: all
 Maintainer: NFUA OS <hinoobfromua@gmail.com>
 Depends: base-files (>= 14), nfua-keyring

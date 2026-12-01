@@ -4,7 +4,7 @@ Standard library only (the root helper writes packages.tsv with it)."""
 import os
 import re
 
-KERNEL_RE = re.compile(r"^vmlinuz-(.+)$")
+KERNEL_RE = re.compile(r"\Avmlinuz-(.+)\Z")
 
 
 def parse_status(text):
@@ -52,7 +52,7 @@ def kernels(tree):
         names = os.listdir(os.path.join(tree, "boot"))
     except OSError:
         return []
-    return sorted(m.group(1) for m in (KERNEL_RE.match(n) for n in names) if m)
+    return sorted(m.group(1) for m in (KERNEL_RE.fullmatch(n) for n in names) if m)
 
 
 def short(key):

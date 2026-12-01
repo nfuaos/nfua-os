@@ -219,8 +219,107 @@ def s_isolated_helper():
     t.eq(d2.get("clean"), -1, "missing automation.txt fails closed (-1) even on clean chain", d2)
 
 
+def s_truncation_and_logging():
+    """X-2: caller strings are truncated before formatting, pre-auth refusals never append to
+    changes.log, and changes.log is line-capped and rotated."""
+    for bad_cat in ("a" * 5000, "\n\r\t" * 500, 123456):
+        try:
+            ch.check_request(bad_cat, "{}")
+            t.ok(False, "check_request rejects %r" % (str(bad_cat)[:20],))
+        except ch.Invalid as e:
+            t.ok(len(str(e)) < 120, "unknown category message truncated (%d chars)" % len(str(e)))
+    try:
+        ch.check_request("apt", json.dumps({"opt_" + "x" * 2000: 1}))
+        t.ok(False, "oversized extra option key rejected")
+    except ch.Invalid as e:
+        t.ok(len(str(e)) < 120, "extra option key truncated (%d chars)" % len(str(e)))
+    try:
+        ch.check_request("apt", json.dumps({"k%02d" % i: 1 for i in range(50)}))
+        t.ok(False, "many extra option keys rejected")
+    except ch.Invalid as e:
+        t.ok("..." in str(e) and len(str(e)) < 200, "extra option keys capped at 10", str(e))
+    try:
+        ch.check_request("journal", json.dumps({"vacuum_size": "z" * 2000}))
+        t.ok(False, "oversized journal option rejected")
+    except ch.Invalid as e:
+        t.ok(len(str(e)) < 120, "journal error message truncated (%d chars)" % len(str(e)))
+    try:
+        ch.check_request("apt", "{" + " " * (ch.MAX_OPTIONS_LEN + 10) + "}")
+        t.ok(False, "oversized options JSON rejected")
+    except ch.Invalid as e:
+        t.ok("too large" in str(e), "oversized options JSON rejected early", str(e))
+
+    state_dir = os.path.join(W, "log-state")
+    log_path = os.path.join(state_dir, "changes.log")
+
+    class SyncConn:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def register_object(self, *a):
+            return 1
+
+        def call_sync(self, dest, path, iface, method, params, rtype, flags, timeout, cancel):
+            return GLib.Variant("(u)", (self.pid if method == "GetConnectionUnixProcessID" else os.getuid(),))
+
+    class SyncAuthority:
+        def __init__(self, verdict="no", why="not authorized"):
+            self.verdict, self.why = verdict, why
+
+        def check(self, sender, action, interactive):
+            return self.verdict, self.why
+
+    proc_clean = tree("log-proc-clean", [(2001, 1, b"PATH=/usr/bin\0")])
+    proc_auto = tree("log-proc-auto", [(2002, 1, b"CLAUDECODE=1\0")])
+    orig_auto = ch.automation_in_tree
+    orig_idle = GLib.idle_add
+    GLib.idle_add = lambda fn: fn()
+    try:
+        auth = SyncAuthority("no", "not authorized")
+        conn = SyncConn(2001)
+        svc = ch.Service(conn, None, auth, stop_pid=1, state_dir=state_dir)
+        ch.automation_in_tree = lambda pid, stop_pid=1: orig_auto(pid, stop_pid, proc_clean)
+        # pre-auth: unknown method, invalid category, oversized options, not authorized, dismissed
+        for meth, args in (("Bogus", ()), ("Clean", ("bad_" + "x" * 500, "{}")),
+                           ("Clean", ("apt", "{bad")), ("Authorize", ()), ("Clean", ("apt", "{}"))):
+            svc._work(":1.1", meth, args, Invocation())
+        auth.verdict, auth.why = "dismissed", "dismissed"
+        svc._work(":1.1", "Clean", ("apt", "{}"), Invocation())
+        # pre-auth automation refusal
+        ch.automation_in_tree = lambda pid, stop_pid=1: orig_auto(pid, stop_pid, proc_auto)
+        svc._work(":1.1", "Clean", ("apt", "{}"), Invocation())
+        t.ok(not os.path.exists(log_path), "pre-auth and unauthenticated refusals never create changes.log")
+
+        # authenticated Authorize("yes") DOES log
+        ch.automation_in_tree = lambda pid, stop_pid=1: orig_auto(pid, stop_pid, proc_clean)
+        auth.verdict, auth.why = "yes", ""
+        svc._work(":1.1", "Authorize", (), Invocation())
+        t.ok(os.path.isfile(log_path), "authenticated Authorize writes to changes.log")
+        lines = open(log_path, encoding="utf-8").read().splitlines()
+        t.eq(len(lines), 1, "only the 1 authenticated call is in changes.log", lines)
+        t.ok("Authorize [] -> yes" in lines[0], "changes.log recorded Authorize -> yes", lines[0])
+
+        # log line truncation & newline stripping + rotation cap
+        svc.log(1000, 2001, "Clean\nFAKE", ["apt", "a" * 2000], "line1\nline2\r" + "b" * 2000)
+        all_lines = open(log_path, encoding="utf-8").read().splitlines()
+        t.eq(len(all_lines), 2, "log entry with embedded newlines is written as a single line", len(all_lines))
+        last = all_lines[-1]
+        t.ok("Clean FAKE" in last and "line1 line2" in last, "newlines in method/result are flattened")
+        t.ok(len(last) < 1000, "log line length is capped (%d)" % len(last))
+        # fill until rotation
+        for i in range(900):
+            svc.log(1000, 2001, "Clean", ["apt", "{}"], "x" * 350)
+            if os.path.exists(log_path + ".1"):
+                break
+        t.ok(os.path.exists(log_path + ".1"), "changes.log rotates to changes.log.1 at LOG_MAX_BYTES")
+        t.ok(os.path.getsize(log_path) <= ch.LOG_MAX_BYTES + 1024, "rotated changes.log stays bounded")
+    finally:
+        ch.automation_in_tree = orig_auto
+        GLib.idle_add = orig_idle
+
+
 try:
-    for fn in (s_slots, s_depth, s_isolated_helper):
+    for fn in (s_slots, s_depth, s_isolated_helper, s_truncation_and_logging):
         t.section(fn, fn.__name__ + " ran to the end")
 finally:
     import shutil

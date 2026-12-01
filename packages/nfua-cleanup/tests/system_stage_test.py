@@ -198,7 +198,8 @@ def user_install_unchanged():
         t.ok(ir_key in now["snapshots"][1]["home"], "installed home snapshot has install-root.json")
         now["snapshots"][1]["home"].pop(ir_key, None)
         ref["snapshots"][1]["home"].pop(ir_key, None)
-    ui.compare(t, ref, now, BASE, changed=("usr/local/libexec/nfua-cleanup/nfua-cleanup-helper",))
+    ui.compare(t, ref, now, BASE, changed=("usr/local/libexec/nfua-cleanup/nfua-cleanup-helper",
+                                           "usr/local/libexec/nfua-cleanup/nfua_cleanup/system.py"))
 
 
 try:

@@ -43,7 +43,8 @@ SCENARIO = (["--status"], ["--dry-run"], [], "SNAP", ["--helper", "--dry-run"], 
 # the helper modules this wave changed (packaged helper folder, kept paths, the boot step's enable): the user
 # install's --helper copies them as before, with the new content (this PC's helper is then "older" until --helper)
 CHANGED_ROOT = ["usr/local/libexec/nfua-restore/nfua-restore-helper", "etc/apt/apt.conf.d/80nfua-restore"] + [
-    "usr/local/libexec/nfua-restore/nfua_restore/%s.py" % m for m in ("boot", "console", "engine", "excludes", "names")
+    "usr/local/libexec/nfua-restore/nfua_restore/%s.py" % m
+    for m in ("boot", "config", "console", "engine", "excludes", "names", "packages")
 ]
 
 

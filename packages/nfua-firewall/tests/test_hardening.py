@@ -196,7 +196,42 @@ def depth():
     t.eq(fs.MAX_CALLS, 16, "16 calls at once at most (Busy beyond)")
 
 
-for fn in (profile_ports, import_rollback, depth):
+def log_clipping_and_rotation():
+    """X-2: _short / _clip_log_value bound strings/collections without tuple-slicing bugs, sanitize
+    newlines, and Service.log caps/rotates changes.log at LOG_MAX_BYTES."""
+    p, _ufw, fw = layout("log-x2")
+    s1 = "A" * 120 + "\nB\rC"
+    clipped = fs._short(s1, 40)
+    t.eq(len(clipped), 43, "_short slices string to 40 + '...' (no tuple slice bug)", clipped)
+    t.ok("\n" not in clipped and "\r" not in clipped, "_short strips CR/LF")
+
+    args = [{"name": "N" * 200, "extra": ["X" * 200] * 30, "k" * 100: "V" * 200}]
+    cv = fs._clip_log_value(args)
+    t.eq(len(cv[0]["name"]), 83, "_clip_log_value caps string values at 80 + '...'")
+    t.eq(len(cv[0]["extra"]), 17, "_clip_log_value caps lists at 16 + summary")
+    t.ok(("k" * 40 + "...") in cv[0], "_clip_log_value caps dict keys at 40 + '...'")
+
+    class FakeConn:
+        def register_object(self, *a):
+            return 1
+
+    saved_cap = fs.LOG_MAX_BYTES
+    fs.LOG_MAX_BYTES = 200
+    try:
+        svc = fs.Service(FakeConn(), fw, None)
+        for i in range(6):
+            svc.log(1000, 42, "AddRule\nINJECT", [{"name": "R" * 150}], "done\nFAKE")
+        log_text = rd(p.log_file)
+        rot_text = rd(p.log_file + ".1")
+        t.ok(os.path.getsize(p.log_file) < 400 and len(rot_text) >= 200,
+             "Service.log rotates changes.log to changes.log.1 once LOG_MAX_BYTES is reached")
+        t.ok(not any(ln.startswith(("INJECT", "FAKE")) for ln in (log_text + rot_text).splitlines()),
+             "Service.log sanitizes newlines in method and result")
+    finally:
+        fs.LOG_MAX_BYTES = saved_cap
+
+
+for fn in (profile_ports, import_rollback, depth, log_clipping_and_rotation):
     t.section(fn)
 t.eq(sandbox.host_checks(), before, "the host's ufw files did not change")
 sys.exit(t.finish())

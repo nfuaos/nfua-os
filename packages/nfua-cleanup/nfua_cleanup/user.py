@@ -73,7 +73,7 @@ class TempFiles(FileCategory):
     min_age_days = 7
     owner_only = True
     keep_dirs = False
-    SKIP = re.compile(r"^(\.X\d*-?lock|\.X11-unix|\.ICE-unix|\.XIM-unix|\.font-unix|\.Test-unix|systemd-private-.*)$")
+    SKIP = re.compile(r"(\.X\d*-?lock|\.X11-unix|\.ICE-unix|\.XIM-unix|\.font-unix|\.Test-unix|systemd-private-.*)")
 
     def roots(self, ctx):
         return [ctx.at("/tmp"), ctx.at("/var/tmp")]
@@ -83,7 +83,7 @@ class TempFiles(FileCategory):
             for r in self.roots(ctx):
                 if guard.inside(path, r) and path != r:
                     first = path[len(r):].lstrip("/").split("/")[0]
-                    if self.SKIP.match(first):
+                    if self.SKIP.fullmatch(first):
                         return False
         return super().wanted(ctx, path, st)
 
@@ -202,7 +202,7 @@ class BrowserCache(FileCategory):
                 target = os.readlink(lk)
             except OSError:
                 continue
-            m = re.search(r"(\d+)$", target)
+            m = re.search(r"(\d+)\Z", target)
             if m and base.pid_alive(ctx, m.group(1)):
                 return int(m.group(1))
         return None
@@ -251,7 +251,7 @@ class ShellLogs(FileCategory):
     default = True
     min_age_days = 7
     keep_dirs = True
-    LOG = re.compile(r"(\.log|\.log\.\d+|\.log\.gz|\.log\.old|\.old)$")
+    LOG = re.compile(r"(\.log|\.log\.\d+|\.log\.gz|\.log\.old|\.old)\Z")
 
     def roots(self, ctx):
         return [os.path.join(ctx.state_home(), "nfua"), os.path.join(ctx.cache_home(), "nfua")]

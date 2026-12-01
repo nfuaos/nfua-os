@@ -389,12 +389,39 @@ t.ok(not any(x in ("purge", "--purge") for x in a), "purge is off by default")
 st2 = uninstall.steps(pl, purge=True)
 t.eq([uninstall.apt_verb(s) for s in st2], ["remove", "purge"], "with 'delete settings': remove, then purge")
 t.eq(st2[1].argv[-1:], ["media-player"], "... the purge names only the program's own package")
-for bad in ("foo*", "-o", "foo bar", "foo;rm", "../x", "Foo", "foo=1", "", "$(id)", "a/b"):
+for bad in ("foo*", "-o", "foo bar", "foo;rm", "../x", "Foo", "foo=1", "", "$(id)", "a/b", "htop\n", "htop:amd64\n"):
     try:
         uninstall.apt_argv("remove", [bad])
         t.ok(False, "bad package name %r refused" % bad)
     except uninstall.Refused:
         t.ok(True, "bad package name %r refused" % bad)
+for rx, good, bad in (
+    (uninstall.PKG_NAME, "htop", "htop\n"),
+    (uninstall.PKG_VERSION, "1.0-1", "1.0-1\n"),
+    (uninstall.SNAP_NAME, "hello-snap", "hello-snap\n"),
+    (uninstall.FLATPAK_REF, "app/org.example.Paint/x86_64/stable", "app/org.example.Paint/x86_64/stable\n"),
+    (uninstall.STEAM_ID, "730", "730\n"),
+):
+    t.ok(rx.fullmatch(good) is not None and rx.match(good) is not None, "validator accepts %r" % good)
+    t.ok(rx.fullmatch(bad) is None and rx.match(bad) is None, "validator rejects trailing newline %r" % bad)
+try:
+    uninstall.apt_argv("install", ["htop=1.0-1\n"])
+    t.ok(False, "bad repair version with trailing newline refused")
+except uninstall.Refused:
+    t.ok(True, "bad repair version with trailing newline refused")
+try:
+    uninstall.simulate("remove", ["htop\n"])
+    t.ok(False, "simulate refuses package name with trailing newline")
+except uninstall.Refused:
+    t.ok(True, "simulate refuses package name with trailing newline")
+for kind, key, extra in (
+    ("snap", "snap:hello-snap\n", {}),
+    ("flatpak", "flatpak:app/org.example.Paint/x86_64/stable\n",
+     {"ref": "app/org.example.Paint/x86_64/stable\n", "installation": "user"}),
+    ("steam", "steam:730\n", {"appid": "730\n"}),
+):
+    bad_prog = inventory.Program(key, kind, "Bad " + kind, extra=extra)
+    t.ok(not uninstall.plan(bad_prog, inv, pr, 10).ok, "plan refuses %s id with trailing newline" % kind)
 for verb in ("autoremove", "upgrade", "dist-upgrade", "update", "full-upgrade"):
     try:
         uninstall.apt_argv(verb, ["htop"])

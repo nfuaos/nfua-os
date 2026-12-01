@@ -1,6 +1,7 @@
 """Visual building blocks of the file explorer."""
 
 import hashlib
+import itertools
 import os
 from collections import OrderedDict
 import pwd
@@ -1873,42 +1874,75 @@ def _load_thumb(path, plain=False):
 
 # ---- folders: a picture of what is inside, tucked into the folder icon
 _COVER_NAMES = ("cover", "folder", "poster", "front", "thumb", "albumart")
-_FOLDER_SCAN = 300          # entries looked at per folder
+_FOLDER_SCAN_LOCAL = 2000   # entries looked at per local folder
+_FOLDER_SCAN_NET = 300      # entries looked at per network folder
+_FOLDER_SCAN = _FOLDER_SCAN_NET
 _FOLDER_SUBDIRS = 4         # sub-folders tried when the folder itself has no media
 
 
-def _folder_media(path, depth=1):
-    """The file that best shows what a folder holds: a cover picture, else its largest
-    video, else its first picture, else the same from one of its first sub-folders."""
+def _sort_folder_images(entries, net):
+    """Order candidate images: natural filename order on network shares (no stat flood),
+    newest st_mtime_ns first with deterministic filename/path tie-breaker locally."""
+    if net:
+        return sorted((e.path for e in entries), key=lambda p: (core.natural_key(os.path.basename(p)), p))
+    timed = []
+    for e in entries:
+        try:
+            timed.append((e.stat().st_mtime_ns, e.path))
+        except OSError:
+            continue
+    return [p for _, p in sorted(
+        timed,
+        key=lambda item: (-item[0], core.natural_key(os.path.basename(item[1])), item[1]),
+    )]
+
+
+def _scan_folder_media(path, collect_subdirs=False):
+    """Scan up to _FOLDER_SCAN_LOCAL (or _FOLDER_SCAN_NET on network paths) entries."""
+    net = _is_network_path(path)
+    scan_cap = _FOLDER_SCAN_NET if net else _FOLDER_SCAN_LOCAL
     covers, videos, images, subdirs = [], [], [], []
     try:
         with os.scandir(path) as it:
-            for n, e in enumerate(it):
-                if n >= _FOLDER_SCAN:
-                    break
+            for e in itertools.islice(it, scan_cap):
                 name = e.name
                 if name.startswith("."):
                     continue
                 try:
                     if e.is_dir():
-                        subdirs.append(e.path)
+                        if collect_subdirs:
+                            subdirs.append(e.path)
+                        continue
+                    if not e.is_file():
                         continue
                     ext = core.ext_of(name)
                     if ext in core.THUMB_EXT:
                         stem = name.rsplit(".", 1)[0].lower()
-                        (covers if stem in _COVER_NAMES else images).append(e.path)
-                    elif ext in core.VIDEO_EXT and "sample" not in name.lower():
+                        (covers if stem in _COVER_NAMES else images).append(e)
+                    elif FFMPEG and ext in core.VIDEO_EXT and "sample" not in name.lower():
                         videos.append((e.stat().st_size, e.path))
                 except OSError:
                     continue
     except OSError:
         return None
+    return net, [e.path for e in covers], images, videos, subdirs
+
+
+def _folder_media(path, depth=1):
+    """The file that best shows what a folder holds: a cover picture, else its largest
+    video, else its newest local (or first network) picture, else from a sub-folder."""
+    scanned = _scan_folder_media(path, collect_subdirs=depth > 0)
+    if scanned is None:
+        return None
+    net, covers, images, videos, subdirs = scanned
     if covers:
         return sorted(covers)[0]
     if videos and FFMPEG:
         return max(videos)[1]
     if images:
-        return sorted(images, key=lambda p: core.natural_key(os.path.basename(p)))[0]
+        ordered = _sort_folder_images(images, net)
+        if ordered:
+            return ordered[0]
     if depth > 0:
         for d in sorted(subdirs, key=lambda p: core.natural_key(os.path.basename(p)))[:_FOLDER_SUBDIRS]:
             found = _folder_media(d, depth - 1)
@@ -1986,24 +2020,15 @@ def _folder_with_pictures(pics):
 
 
 def _folder_media_list(path, n=3):
-    """Up to n files that show what a folder holds: a cover first, then its pictures (or the
-    largest video), else what _folder_media finds in a sub-folder."""
-    covers, images, videos = [], [], []
-    try:
-        with os.scandir(path) as it:
-            for k, e in enumerate(it):
-                if k >= _FOLDER_SCAN:
-                    break
-                if e.name.startswith(".") or not e.is_file():
-                    continue
-                ext = core.ext_of(e.name)
-                if ext in core.THUMB_EXT:
-                    (covers if e.name.rsplit(".", 1)[0].lower() in _COVER_NAMES else images).append(e.path)
-                elif ext in core.VIDEO_EXT and "sample" not in e.name.lower():
-                    videos.append((e.stat().st_size, e.path))
-    except OSError:
+    """Up to n files that show what a folder holds: a cover first, then its pictures (newest
+    mtime first locally, natural order on network paths), or the largest video, else from a sub-folder."""
+    scanned = _scan_folder_media(path, collect_subdirs=False)
+    if scanned is None:
         return []
-    out = sorted(covers)[:1] + sorted(images, key=lambda q: core.natural_key(os.path.basename(q)))
+    net, covers, images, videos, _ = scanned
+    out = sorted(covers)[:1]
+    if len(out) < n and images:
+        out.extend(_sort_folder_images(images, net))
     if not out and videos and FFMPEG:
         out = [max(videos)[1]]
     if not out:

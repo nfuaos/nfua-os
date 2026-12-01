@@ -27,7 +27,7 @@ def check(settings):
     out = {}
     for k, v in settings.items():
         if k not in DEFAULTS:
-            raise names.Invalid("unknown setting %r" % (k,))
+            raise names.Invalid("unknown setting %r" % (str(k)[:40],))
         if k in ("enabled", "auto_before_changes"):
             if not isinstance(v, bool):
                 raise names.Invalid("%s must be true or false" % k)
@@ -45,7 +45,7 @@ def check(settings):
             for p in v:
                 if (not isinstance(p, str) or not p.startswith("/") or "\n" in p or len(p) > 400
                         or any(c in p for c in "*?[\\") or ".." in p.split("/")):
-                    raise names.Invalid("not a plain absolute folder: %r" % (p,))
+                    raise names.Invalid("not a plain absolute folder: %r" % (str(p)[:40],))
                 p = "/" + p.strip("/")
                 if p in PROTECTED:
                     raise names.Invalid("%s cannot be left out of a restore point" % p)
@@ -58,7 +58,7 @@ def check(settings):
 def parse_value(key, text):
     """KEY=VALUE from a command line into the right type (names.Invalid on nonsense)."""
     if key not in DEFAULTS:
-        raise names.Invalid("unknown setting %r (known: %s)" % (key, ", ".join(sorted(DEFAULTS))))
+        raise names.Invalid("unknown setting %r (known: %s)" % (str(key)[:40], ", ".join(sorted(DEFAULTS))))
     d = DEFAULTS[key]
     if isinstance(d, bool):
         t = text.strip().lower()

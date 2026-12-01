@@ -57,7 +57,7 @@ python3 <repo>/install.py --helper
 It writes a root-owned copy of `helper/accounts_helper.py` to
 `/usr/local/libexec/nfua-accounts/nfua-accounts-helper`, the D-Bus activation file
 (`io.github.nfuaos.Accounts1`), the system.d policy, the polkit actions
-(`io.github.nfuaos.accounts.groups` / `.user-flags` = auth_admin_keep, `.keep-files` = auth_admin)
+(`io.github.nfuaos.accounts.groups` / `.user-flags` = auth_admin_keep, `.admin-groups` / `.keep-files` = auth_admin)
 and `/var/lib/nfua-accounts/` (`descriptions.json`, `changes.log`), then reloads the system bus.
 The helper works at most 16 calls at once (each may wait for the password); one more is answered
 `Busy` at once. A caller whose process chain cannot be read or is deeper than 128 parents is refused

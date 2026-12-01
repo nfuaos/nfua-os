@@ -14,7 +14,7 @@ Methods (typed values, never command text):
     CreateGroup(s name, s description)            groupadd                  .groups
     DeleteGroup(s name)                           groupdel                  .groups
     RenameGroup(s old, s new)                     groupmod -n               .groups
-    SetMembers(s group, as add, as remove)        gpasswd -a / -d           .groups
+    SetMembers(s group, as add, as remove)        gpasswd -a / -d           .groups / .admin-groups
     SetDescription(s kind, s name, s text)        descriptions.json         .groups / .user-flags
     ExpirePassword(s user, b on)                  chage -d 0 / -d today     .user-flags
     KeepFiles(s user, s owner) -> s path          copy the home folder to the CALLER's Desktop  .keep-files
@@ -24,7 +24,7 @@ answered Busy at once, so a flood of calls never starts a flood of root threads.
 
 Every change: the caller (and its parents) must not carry an automation-session marker variable (a process that cannot be
 read, or a parent chain deeper than 128, refuses: fail closed); polkit decides
-(auth_admin_keep, Keep Files auth_admin); the arguments are checked; argv is built here and run
+(auth_admin_keep, privileged groups and Keep Files auth_admin); the arguments are checked; argv is built here and run
 without a shell and with a fixed environment; the outcome goes to
 /var/lib/nfua-accounts/changes.log. Hard blocks repeated here: no change to built-in groups
 (gid < 1000) except membership, never the last usable administrator out of sudo/admin, never
@@ -49,8 +49,12 @@ IFACE = "io.github.nfuaos.Accounts1"
 ERR = "io.github.nfuaos.Accounts1.Error."
 POLKIT = "io.github.nfuaos.accounts."
 IDLE_SECONDS = 60
-NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+NAME_RE = re.compile(r"\A[a-z][a-z0-9_-]{0,31}\Z")
 ADMIN_GROUPS = ("sudo", "admin")
+PRIVILEGED_GROUPS = frozenset(("sudo", "admin", "adm", "shadow", "disk", "root", "docker", "lxd", "libvirt", "kvm"))
+LOG_MAX_BYTES = 1024 * 1024
+REFUSAL_LOG_INTERVAL = 1.0
+VALUE_LOG_LIMIT = 40
 UID_MIN, UID_MAX = 1000, 60000
 MAX_REQUESTS = 16               # calls in work at once (each may wait minutes for the password)
 BUSY_WORDS = "The accounts helper is busy with %d other requests: try again in a moment"
@@ -90,9 +94,24 @@ def _agent_prefixes():
             return tuple(prefixes)
     return ()
 ACTIONS = {"CreateGroup": POLKIT + "groups", "DeleteGroup": POLKIT + "groups",
-           "RenameGroup": POLKIT + "groups", "SetMembers": POLKIT + "groups",
+           "RenameGroup": POLKIT + "groups", "SetMembers": None,
            "SetDescription": None, "ExpirePassword": POLKIT + "user-flags",
            "KeepFiles": POLKIT + "keep-files", "GetDescriptions": None}
+
+
+def polkit_action(method, args):
+    """Choose the polkit action on the root side; privileged group changes never share the cached tier."""
+    if method in ("SetMembers", "CreateGroup", "DeleteGroup"):
+        group = args[0] if args else ""
+        return POLKIT + ("admin-groups" if group in PRIVILEGED_GROUPS else "groups")
+    if method == "RenameGroup":
+        old = args[0] if len(args) > 0 else ""
+        new = args[1] if len(args) > 1 else ""
+        return POLKIT + ("admin-groups" if (old in PRIVILEGED_GROUPS or new in PRIVILEGED_GROUPS) else "groups")
+    if method == "SetDescription":
+        kind = args[0] if args else ""
+        return POLKIT + ("groups" if kind == "group" else "user-flags")
+    return ACTIONS[method]
 
 XML = """<node>
  <interface name="%s">
@@ -232,8 +251,8 @@ class Accounts:
         return p.stdout
 
     def name(self, n, what="name"):
-        if not isinstance(n, str) or not NAME_RE.match(n):
-            raise Invalid("not a valid %s: %r" % (what, n))
+        if not isinstance(n, str) or not NAME_RE.fullmatch(n):
+            raise Invalid("not a valid %s: %r" % (what, str(n)[:VALUE_LOG_LIMIT]))
         return n
 
     # descriptions
@@ -566,6 +585,23 @@ class PolkitAuthority:
         return "no", "not authorized"
 
 
+class _NoLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+_NULL_LOCK = _NoLock()
+
+
+def _short_arg(val, limit=VALUE_LOG_LIMIT):
+    if isinstance(val, (list, tuple)):
+        return [_short_arg(v, limit) for v in val[:16]]
+    return str(val)[:limit]
+
+
 # --------------------------------------------------------------------------- D-Bus
 class Service:
     def __init__(self, conn, accounts, authority, stop_pid=1, idle=IDLE_SECONDS, on_idle=None, gate=True):
@@ -580,6 +616,9 @@ class Service:
         self.busy = 0
         self.last = time.monotonic()
         self.slots = threading.BoundedSemaphore(MAX_REQUESTS)
+        self._log_lock = threading.Lock()
+        self._last_refusal_log = 0.0
+        self._suppressed_refusals = 0
         info = Gio.DBusNodeInfo.new_for_xml(xml(IFACE))
         self.reg = conn.register_object(OBJ, info.interfaces[0], self._call, self._prop, None)
 
@@ -599,14 +638,43 @@ class Service:
         return pid, r.unpack()[0]
 
     def log(self, uid, pid, method, args, result):
-        line = "%s uid=%s pid=%s %s %s -> %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), uid, pid, method,
-                                                    json.dumps(args, default=str, ensure_ascii=False)[:400], result)
-        try:
-            os.makedirs(self.acc.paths.state_dir, mode=0o755, exist_ok=True)
-            with open(self.acc.paths.log_file, "a", encoding="utf-8") as f:
-                f.write(line)
-        except OSError:
-            pass
+        safe_method = str(method)[:VALUE_LOG_LIMIT]
+        safe_args = json.dumps(_short_arg(args), default=str, ensure_ascii=False)[:400]
+        safe_result = str(result).replace("\r", "\\r").replace("\n", "\\n")[:240]
+        line = "%s uid=%s pid=%s %s %s -> %s\n" % (
+            time.strftime("%Y-%m-%dT%H:%M:%S"), uid, pid, safe_method, safe_args, safe_result)
+        lock = getattr(self, "_log_lock", None)
+        with lock if lock is not None else _NULL_LOCK:
+            try:
+                os.makedirs(self.acc.paths.state_dir, mode=0o755, exist_ok=True)
+                log_file = self.acc.paths.log_file
+                try:
+                    if os.path.getsize(log_file) >= LOG_MAX_BYTES:
+                        os.replace(log_file, log_file + ".1")
+                except OSError:
+                    pass
+                with open(log_file, "a", encoding="utf-8") as f:
+                    f.write(line)
+            except OSError:
+                pass
+
+    def _log_refusal(self, uid, pid, method, reason):
+        """Rate-limited stderr (journal) log for pre-auth refusals; never writes to changes.log."""
+        now = time.monotonic()
+        lock = getattr(self, "_log_lock", None)
+        with lock if lock is not None else _NULL_LOCK:
+            last = getattr(self, "_last_refusal_log", 0.0)
+            if now - last < REFUSAL_LOG_INTERVAL:
+                self._suppressed_refusals = getattr(self, "_suppressed_refusals", 0) + 1
+                return
+            suppressed = getattr(self, "_suppressed_refusals", 0)
+            self._last_refusal_log = now
+            self._suppressed_refusals = 0
+        extra = " (+%d suppressed)" % suppressed if suppressed else ""
+        safe_method = str(method)[:VALUE_LOG_LIMIT]
+        safe_reason = str(reason).replace("\r", "\\r").replace("\n", "\\n")[:120]
+        print("nfua-accounts-helper: refused uid=%s pid=%s %s: %s%s" % (uid, pid, safe_method, safe_reason, extra),
+              file=sys.stderr, flush=True)
 
     def _call(self, conn, sender, path, iface, method, params, invocation):
         if not self.slots.acquire(blocking=False):           # at most MAX_REQUESTS worker threads, never a flood
@@ -644,9 +712,10 @@ class Service:
     def _work(self, sender, method, args, invocation):
         from gi.repository import GLib
         uid = pid = "?"
+        authorized = False
         try:
             if method not in ACTIONS:
-                raise Invalid("unknown method %s" % method)
+                raise Invalid("unknown method %s" % str(method)[:VALUE_LOG_LIMIT])
             if method == "GetDescriptions":
                 return self._finish(invocation, GLib.Variant("(s)", (json.dumps(self.acc.descriptions(),
                                                                                 ensure_ascii=False),)))
@@ -654,14 +723,15 @@ class Service:
             if self.gate:
                 who = automation_in_tree(pid, self.stop_pid)
                 if who is not None:
-                    self.log(uid, pid, method, args, "refused (automation session, pid %s)" % who)
+                    self._log_refusal(uid, pid, method, "automation session pid %s" % who)
                     return self._finish(invocation, error=("AutomationSession", AUTOMATION_WORDS % who))
-            action = ACTIONS[method] or (POLKIT + "groups" if args[0] == "group" else POLKIT + "user-flags")
+            action = polkit_action(method, args)
             verdict, why = self.authority.check(sender, action)
             if verdict != "yes":
-                self.log(uid, pid, method, args, verdict)
+                self._log_refusal(uid, pid, method, verdict)
                 return self._finish(invocation, error=("Dismissed" if verdict == "dismissed" else "NotAuthorized",
                                                        why or "not authorized"))
+            authorized = True
             caller = Db(self.acc.paths).name_of_uid(uid)
             with self.acc.lock:
                 value = self._do(method, args, caller)
@@ -669,13 +739,22 @@ class Service:
             self.conn.emit_signal(None, OBJ, IFACE, "Changed", GLib.Variant("(s)", (method,)))
             return self._finish(invocation, value=value)
         except Invalid as e:
-            self.log(uid, pid, method, args, "invalid: %s" % e)
+            if authorized:
+                self.log(uid, pid, method, args, "invalid: %s" % e)
+            else:
+                self._log_refusal(uid, pid, method, "invalid: %s" % e)
             return self._finish(invocation, error=("Invalid", str(e)))
         except Failed as e:
-            self.log(uid, pid, method, args, "failed: %s" % e)
+            if authorized:
+                self.log(uid, pid, method, args, "failed: %s" % e)
+            else:
+                self._log_refusal(uid, pid, method, "failed: %s" % e)
             return self._finish(invocation, error=("Failed", str(e)))
         except Exception as e:                         # never leave a caller hanging
-            self.log(uid, pid, method, args, "error: %r" % e)
+            if authorized:
+                self.log(uid, pid, method, args, "error: %r" % e)
+            else:
+                self._log_refusal(uid, pid, method, "error: %s" % type(e).__name__)
             return self._finish(invocation, error=("Failed", "%s: %s" % (type(e).__name__, e)))
 
     def _do(self, method, a, caller):

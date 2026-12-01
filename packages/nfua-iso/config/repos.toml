@@ -67,7 +67,7 @@ commit = "a13fb80640c5e8824c409cd98bb721201dbf579d"
 [[repo]]
 name = "nfua-explorer"
 package = "nfua-explorer"
-commit = "14f9952f75dd47f84a00b58b932b51a63445f749"
+commit = "195833a9f224dd622d373fff14cb03fe2308c6c7"
 
 [[repo]]
 name = "nfua-desktop"
@@ -97,7 +97,7 @@ commit = "7a11aadd88a9e13ff38da8e858f434818d249b8d"
 [[repo]]
 name = "nfua-lockscreen"
 package = "nfua-lockscreen"
-commit = "960fd4cd941baf2db6030e50cd32a031c90cdf46"
+commit = "dbe2340dfafc29bccbaacff9b9262625bd126078"
 
 [[repo]]
 name = "nfua-greeter"
@@ -137,7 +137,7 @@ commit = "9149232b7abce02126c0e9ed5ca9cbcaebd87df7"
 [[repo]]
 name = "nfua-settings"
 package = "nfua-settings"
-commit = "64b44c7d9b1ed2a13b897fcc0fdcf48232e6c29b"
+commit = "ffede83a4c7a0e756538034219b315cbc05b0020"
 
 [[repo]]
 name = "nfua-alttab"
@@ -202,7 +202,7 @@ commit = "fa01611c2a8b1996f0b19de4bc131e0ee8063847"
 [[repo]]
 name = "nfua-firewall"
 package = "nfua-firewall"
-commit = "b5b1473921c66f17c1a3cc51643c6e19ba3fa175"
+commit = "3a1f73c49d8704f218f6e3bf8f632295071b793c"
 
 [[repo]]
 name = "nfua-sharing"
@@ -212,22 +212,22 @@ commit = "b34dbd3d1adc672b9203431deccc2f96ae43e2bc"
 [[repo]]
 name = "nfua-accounts"
 package = "nfua-accounts"
-commit = "066d51356b2f0007613932573e97129e0ffc9f44"
+commit = "f78ccaeb29b5dd6aa35c0c0a2b146a95e8ee16ae"
 
 [[repo]]
 name = "nfua-sysprop"
 package = "nfua-sysprop"
-commit = "c15f91d455fa31a77d0b4065ee8fa48e4862496f"
+commit = "8598f81e0c848369fcaa4e722d478adce10d827e"
 
 [[repo]]
 name = "nfua-cleanup"
 package = "nfua-cleanup"
-commit = "2f8ef20ecb997c1d4bcf4d73cfe233f237d50ba8"
+commit = "ea4178df3ba20ad2ecb41b96b9807c63f87226fb"
 
 [[repo]]
 name = "nfua-restore"
 package = "nfua-restore"
-commit = "79929a8f460c4e965b24dcc8b4649a57e1dd197d"
+commit = "b45363d9f1dacb4388dae0a5bd784f86a15430a8"
 
 [[repo]]
 name = "nfua-install"
@@ -237,7 +237,7 @@ commit = "84a4cb7a67f3b7e3186f38160c3f374d65f69a4e"
 [[repo]]
 name = "nfua-programs"
 package = "nfua-programs"
-commit = "9d54ad31c1a98307bbfebb32a9a23c5adfa9c3dd"
+commit = "11865b3ff72b7e1a573aa6ecae90077fea8f1a58"
 
 [[repo]]
 name = "nfua-taskmgr"
@@ -352,7 +352,7 @@ commit = "0fd730e60a5fc6a2dcf1911cde081b927d676edd"
 [[repo]]
 name = "nfua-bench"
 package = "nfua-bench"
-commit = "2b495ee54d2ab0c958f7b9295c92084e1ecbba4a"
+commit = "1d50109a3bea179fbd999db306a06ee18a6f4bec"
 
 [[repo]]
 name = "snip"

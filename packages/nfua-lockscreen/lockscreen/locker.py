@@ -79,13 +79,101 @@ def read_state():
         return {}
 
 
+_state_warned = False
+
+
+def _warn_state(msg):
+    global _state_warned
+    if not _state_warned:
+        _state_warned = True
+        print("nfua-lockscreen: warning: %s" % msg, file=sys.stderr, flush=True)
+
+
 def write_state(**changes):
-    d = read_state()
-    d.update(changes)
-    tmp = state_path() + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(d, f, indent=1)
-    os.replace(tmp, state_path())
+    """Best-effort state persistence: never raise OSError (full disk or read-only state dir)
+    so locking and sleep-missed notifications are never blocked."""
+    tmp = None
+    try:
+        path = state_path()
+        d = read_state()
+        d.update(changes)
+        tmp = "%s.tmp.%d" % (path, os.getpid())
+        with open(tmp, "w") as f:
+            json.dump(d, f, indent=1)
+        os.replace(tmp, path)
+        return True
+    except OSError as e:
+        _warn_state("cannot write state.json (%s)" % e)
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+
+
+def was_locked_path(create=False):
+    if create:
+        return os.path.join(S.state_dir(), "was-locked")
+    S.migrate(("state",))
+    from nfua_common import paths
+    return os.path.join(paths.state_dir(S.FILES, create=False), "was-locked")
+
+
+def mark_was_locked():
+    """Atomically write a persistent marker before a lock-screen power action so autologin boot
+    re-locks immediately; cleared only after a password unlock."""
+    tmp = None
+    try:
+        p = was_locked_path(create=True)
+        d = os.path.dirname(p)
+        tmp = "%s.tmp.%d" % (p, os.getpid())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, (now_text() + "\n").encode("utf-8"))
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+        os.replace(tmp, p)
+        tmp = None
+        try:
+            dfd = os.open(d, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+        return True
+    except OSError as e:
+        _warn_state("cannot write was-locked marker (%s)" % e)
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+
+
+def has_was_locked():
+    try:
+        return os.path.exists(was_locked_path(create=False))
+    except OSError:
+        return False
+
+
+def clear_was_locked():
+    try:
+        os.unlink(was_locked_path(create=False))
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError as e:
+        _warn_state("cannot clear was-locked marker (%s)" % e)
+        return False
 
 
 def now_text():
@@ -323,6 +411,8 @@ def run(test=False, max_wait=10.0, on_locked=None):
     def unlocked(by):
         write_state(locked=False, locking=False, last_unlock=now_text(), last_unlock_by=by,
                     xsecurelock_pid=None)
+        if by == "password":
+            clear_was_locked()
         locked_hint(False)
         return 0
 

@@ -38,6 +38,7 @@ open holds nothing and locks nobody out. Every request is logged in /var/lib/nfu
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -61,6 +62,13 @@ IDLE_SECONDS = 60
 MAX_REQUESTS = 16               # requests in work at once (each may wait minutes for the password); one more = Busy
 ANCESTOR_DEPTH = 128            # parent processes walked for the automation gate; a deeper chain is refused (fail closed)
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+CALLER_LOG_LEN = 40
+REFUSAL_WINDOW = 60.0
+REFUSAL_BURST = 10
+
+
+def _short(val, limit=CALLER_LOG_LEN):
+    return re.sub(r"[\x00-\x1f\x7f]", " ", str(val))[:limit]
 
 XML = """
 <node>
@@ -165,15 +173,50 @@ class Service:
         self.last = time.monotonic()
         self.job = None
         self.waiting = []                     # jobs whose caller polkit is still asked about (H-13)
+        self._refusals = {}                   # uid -> recent pre-auth refusal timestamps (rate-limit stderr)
         self.lock = threading.Lock()
         self.slots = threading.BoundedSemaphore(MAX_REQUESTS)
         info = Gio.DBusNodeInfo.new_for_xml(XML)
         self.reg = conn.register_object(OBJ, info.interfaces[0], self._call, None, None)
 
     # ---------------------------------------------------------------- plumbing
+    def _summarize_args(self, args):
+        if not args:
+            return ""
+        if isinstance(args, dict):
+            out = {}
+            for k, v in args.items():
+                ks = _short(k)
+                if isinstance(v, str):
+                    out[ks] = _short(v)
+                elif isinstance(v, list):
+                    items = [_short(x) for x in v[:5]]
+                    if len(v) > 5:
+                        items.append("...(%d total)" % len(v))
+                    out[ks] = items
+                else:
+                    out[ks] = v
+            return json.dumps(out, default=str)[:200]
+        return _short(args)
+
+    def _warn_refusal(self, uid, pid, method, detail):
+        now = time.monotonic()
+        with self.lock:
+            if len(self._refusals) > 1024:
+                self._refusals.clear()
+            times = [t for t in self._refusals.get(uid, ()) if now - t < REFUSAL_WINDOW]
+            if len(times) >= REFUSAL_BURST:
+                self._refusals[uid] = times
+                return False
+            times.append(now)
+            self._refusals[uid] = times
+        print("nfua-restore-helper: uid=%s pid=%s %s -> %s" % (uid, pid, _short(method), _short(detail, 200)),
+              file=sys.stderr, flush=True)
+        return True
+
     def log(self, uid, pid, method, args, result):
-        engine.Index(self.ctx).log("uid=%s pid=%s %s %s -> %s" % (uid, pid, method,
-                                                                    json.dumps(args, default=str)[:400], result))
+        engine.Index(self.ctx).log("uid=%s pid=%s %s %s -> %s" % (
+            uid, pid, _short(method), self._summarize_args(args), _short(result, 200)))
 
     def _caller(self, sender):
         from gi.repository import GLib
@@ -238,22 +281,26 @@ class Service:
     def _work(self, sender, method, args, invocation):
         from gi.repository import GLib
         uid = pid = "?"
+        authed = False
         try:
             if method == "GetInfo":
                 return self._finish(invocation, GLib.Variant("(s)", (json.dumps(self.info()),)))
             if method not in JOB_METHODS + ("CancelRestore", "Cancel"):
-                return self._finish(invocation, error=("Invalid", "unknown method %s" % method))
+                self._warn_refusal(uid, pid, method, "unknown method")
+                return self._finish(invocation, error=("Invalid", "unknown method %s" % _short(method)))
             pid, uid = self._caller(sender)
             who = automation_in_tree(pid, self.stop_pid)
             if who is not None:
-                self.log(uid, pid, method, "", "refused (automation session, pid %s)" % who)
+                self._warn_refusal(uid, pid, method, "refused (automation session, pid %s)" % who)
                 return self._finish(invocation, error=("AutomationSession", automation_words(who)))
             if method == "Cancel":
-                return self._finish(invocation, GLib.Variant("(b)", (self.cancel(args[0], uid, pid),)))
+                tok = args[0] if args and isinstance(args[0], str) else ""
+                return self._finish(invocation, GLib.Variant("(b)", (self.cancel(tok, uid, pid),)))
             if method == "CancelRestore":
-                if not names.TOKEN_RE.match(args[0] or ""):
+                if not args or not isinstance(args[0], str) or not names.TOKEN_RE.fullmatch(args[0]):
                     raise engine.Failure("Invalid", "token missing or not valid")
                 self.authorize(sender, method, uid, pid)
+                authed = True
                 with engine.Lock(self.ctx, wait=30):
                     done = boot.cancel(self.ctx, engine.engine_for(self.ctx))
                 self.log(uid, pid, method, "", "cancelled" if done else "nothing pending")
@@ -261,24 +308,32 @@ class Service:
             check = {"Create": names.check_create, "Delete": names.check_delete, "Pin": names.check_pin,
                      "Restore": names.check_restore, "Configure": names.check_configure}[method]
             try:
+                if not args or not isinstance(args[0], str):
+                    raise ValueError("request must be a JSON string")
                 req = check(json.loads(args[0]))
             except ValueError as e:                       # json errors and names.Invalid alike
                 raise engine.Failure("Invalid", str(e))
             res = getattr(self, method.lower())(sender, req, uid, pid)
             return self._finish(invocation, GLib.Variant("(s)", (json.dumps(res),)))
         except engine.Failure as e:
-            self.log(uid, pid, method, "", "%s: %s" % (e.kind, e.message[:300]))
+            if authed or getattr(e, "authed", False):
+                self.log(uid, pid, method, "", "%s: %s" % (e.kind, _short(e.message, 200)))
+            else:
+                self._warn_refusal(uid, pid, method, "%s: %s" % (e.kind, _short(e.message, 200)))
             return self._finish(invocation, error=(e.kind, e.message))
         except Exception as e:                            # never leave a caller hanging
-            self.log(uid, pid, method, "", "error: %r" % e)
-            return self._finish(invocation, error=("Failed", "%s: %s" % (type(e).__name__, e)))
+            msg = _short(e)
+            if authed:
+                self.log(uid, pid, method, "", "error: %s: %r" % (type(e).__name__, msg))
+            else:
+                self._warn_refusal(uid, pid, method, "error: %s: %r" % (type(e).__name__, msg))
+            return self._finish(invocation, error=("Failed", "%s: %s" % (type(e).__name__, msg)))
 
     def authorize(self, sender, method, uid, pid, token=None):
         if token:
             self.emit(token, "authorize", 0, "Waiting for permission")
         verdict, why = self.authority.check(sender, ACTION[method], True)
         if verdict != "yes":
-            self.log(uid, pid, method, "", verdict)
             raise engine.Failure("Dismissed" if verdict == "dismissed" else "NotAuthorized", why or "not authorized")
 
     def _claim(self, sender, method, uid, pid, token):
@@ -337,6 +392,9 @@ class Service:
             self.log(uid, pid, "Create", req, "created %s" % meta["id"])
             self.emit(job.token, "done", 100, meta["id"])
             return meta
+        except engine.Failure as e:
+            e.authed = True
+            raise
         finally:
             self._end()
 
@@ -359,15 +417,22 @@ class Service:
                     eng.measure()
             self.log(uid, pid, "Delete", req, "deleted %s" % gone)
             return {"deleted": gone, "missing": missing}
+        except engine.Failure as e:
+            e.authed = True
+            raise
         finally:
             self._end()
 
     def pin(self, sender, req, uid, pid):
         self.authorize(sender, "Pin", uid, pid)
-        with engine.Lock(self.ctx, wait=30):
-            m = engine.engine_for(self.ctx).set_pinned(req["id"], req["pinned"])
-        self.log(uid, pid, "Pin", req, "ok")
-        return m
+        try:
+            with engine.Lock(self.ctx, wait=30):
+                m = engine.engine_for(self.ctx).set_pinned(req["id"], req["pinned"])
+            self.log(uid, pid, "Pin", req, "ok")
+            return m
+        except engine.Failure as e:
+            e.authed = True
+            raise
 
     def restore(self, sender, req, uid, pid):
         self._claim(sender, "Restore", uid, pid, req["token"])
@@ -378,19 +443,26 @@ class Service:
                 p = boot.schedule(self.ctx, eng, req["id"], uid)
             self.log(uid, pid, "Restore", req, "scheduled for the next start")
             return {"pending": p, "restart_needed": True}
+        except engine.Failure as e:
+            e.authed = True
+            raise
         finally:
             self._end()
 
     def configure(self, sender, req, uid, pid):
         self.authorize(sender, "Configure", uid, pid)
-        with engine.Lock(self.ctx, wait=30):
-            before = config.load(self.ctx.root)
-            now = config.save(self.ctx.root, req["settings"])
-            timer = None
-            if "schedule" in req["settings"] or "enabled" in req["settings"]:
-                timer = self.apply_schedule(now)
-        self.log(uid, pid, "Configure", req, "ok (was %s)" % {k: before.get(k) for k in req["settings"]})
-        return {"settings": now, "timer": timer}
+        try:
+            with engine.Lock(self.ctx, wait=30):
+                before = config.load(self.ctx.root)
+                now = config.save(self.ctx.root, req["settings"])
+                timer = None
+                if "schedule" in req["settings"] or "enabled" in req["settings"]:
+                    timer = self.apply_schedule(now)
+            self.log(uid, pid, "Configure", req, "ok (was %s)" % {k: before.get(k) for k in req["settings"]})
+            return {"settings": now, "timer": timer}
+        except engine.Failure as e:
+            e.authed = True
+            raise
 
     def apply_schedule(self, cfg):
         """The timer's drop-in follows the schedule; enabled only when protection is on and a schedule is set."""

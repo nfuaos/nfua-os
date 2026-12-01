@@ -28,7 +28,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 import lockscreen as L  # noqa: E402
-from lockscreen import APP, settings as S  # noqa: E402
+from lockscreen import APP, locker, settings as S  # noqa: E402
 
 
 _UI_FAMILY = []
@@ -1040,6 +1040,7 @@ class Actions:
         if what != "Sleep":
             v.state, v.bye_text = "bye", "Shutting down" if what == "Shut down" else "Restarting"
         log("power: %s" % " ".join(cmd))
+        locker.mark_was_locked()
         try:
             p = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

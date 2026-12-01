@@ -127,7 +127,8 @@ try:
     check("a second change keeps the FIRST original and only replaces the number", e is None
           and open(keep).read() == before and u250.replace("nvidia-smi -pl 250", "nvidia-smi -pl 285") == unit())
     log = open(os.path.join(R, "var/lib/nfua-settings/gpu-changes.log")).read()
-    check("every request is in the helper's log", "set 250 W" in log and "invalid:" in log and "refused (automation session" in log)
+    check("post-auth requests are in the helper's log; pre-auth refusals are not",
+          "set 250 W" in log and "invalid:" not in log and "refused (automation session" not in log, log[-300:])
     # ---- AUD-52: partial ConditionPathExists or missing [Unit] gets all 3 conditions added
     partial = ("[Unit]\nDescription=Custom\nConditionPathExists=/dev/nvidiactl\n\n"
                "[Service]\nExecStart=/usr/bin/nvidia-smi -pl 240\n")

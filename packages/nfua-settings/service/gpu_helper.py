@@ -46,6 +46,7 @@ UNIT = "/etc/systemd/system/gpu-power-limit.service"
 STATE_DIR = "/var/lib/nfua-settings"
 IDLE_SECONDS = 60
 MAX_REQUESTS = 4                # requests in work at once (each may wait minutes for the password)
+MAX_LOG_BYTES = 256 * 1024
 BUSY_WORDS = "Settings' system part is busy with %d other requests: try again in a moment"
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 EXEC_RE = re.compile(r"^(ExecStart=\S*nvidia-smi(?:\s+-i\s+(\S+))?\s+-pl\s+)(\d+(?:\.\d+)?)(\s*)$", re.M)
@@ -353,6 +354,10 @@ class PolkitAuthority:
         return "no", "not authorized"
 
 
+def _short(val, limit=40):
+    return val if isinstance(val, (int, float, bool)) else str(val)[:limit]
+
+
 class Service:
     def __init__(self, conn, ctx, authority, stop_pid=1, idle=IDLE_SECONDS, on_idle=None):
         from gi.repository import Gio
@@ -363,17 +368,28 @@ class Service:
         self.last = time.monotonic()
         self.slots = threading.BoundedSemaphore(MAX_REQUESTS)
         self.one = threading.Lock()
+        self._log_lock = threading.Lock()
         info = Gio.DBusNodeInfo.new_for_xml(XML)
         self.reg = conn.register_object(OBJ, info.interfaces[0], self._call, None, None)
 
     def log(self, uid, pid, method, args, result):
-        line = "%s uid=%s pid=%s %s %s -> %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), uid, pid, method,
-                                                    json.dumps(args, default=str)[:200], result)
+        safe_args = [_short(a) for a in args] if isinstance(args, (tuple, list)) else _short(args)
+        safe_res = str(result).replace("\r", " ").replace("\n", " ")[:200]
+        line = "%s uid=%s pid=%s %s %s -> %s\n" % (
+            time.strftime("%Y-%m-%dT%H:%M:%S"), uid, pid, _short(method),
+            json.dumps(safe_args, default=str)[:120], safe_res)
         try:
             d = self.ctx.at(self.state_dir)
             os.makedirs(d, mode=0o755, exist_ok=True)
-            with open(os.path.join(d, "gpu-changes.log"), "a", encoding="utf-8") as f:
-                f.write(line)
+            p = os.path.join(d, "gpu-changes.log")
+            with self._log_lock:
+                try:
+                    if os.path.getsize(p) >= MAX_LOG_BYTES:
+                        os.replace(p, p + ".1")
+                except OSError:
+                    pass
+                with open(p, "a", encoding="utf-8") as f:
+                    f.write(line)
         except OSError:
             pass
 
@@ -428,24 +444,28 @@ class Service:
     def _work(self, sender, method, args, invocation):
         from gi.repository import GLib
         uid = pid = "?"
+        authed = False
         try:
             if method == "GetInfo":
                 return self._finish(invocation, GLib.Variant("(s)", (json.dumps(self.info()),)))
             if method != "SetPowerLimit":
-                return self._finish(invocation, error=("Invalid", "unknown method %s" % method))
+                return self._finish(invocation, error=("Invalid", "unknown method %s" % str(method)[:40]))
             pid, uid = self._caller(sender)
             who = automation_in_tree(pid, self.stop_pid)
             if who is not None:
-                self.log(uid, pid, method, args, "refused (automation session, pid %s)" % who)
                 return self._finish(invocation, error=("AutomationSession", AUTOMATION_WORDS % who))
+            raw = args[0] if args else None
+            if isinstance(raw, str) and len(raw) > 24:
+                raise Invalid("watts must be a whole number: %r" % (raw[:40],))
             c = card(self.ctx)
             limits = read_limits(self.ctx, c)
-            watts = check_watts(int(args[0]), limits)        # before the password prompt
+            watts = check_watts(int(raw), limits)             # before the password prompt
             verdict, why = self.authority.check(sender, ACTION, True)
             if verdict != "yes":
                 self.log(uid, pid, method, args, verdict)
                 return self._finish(invocation, error=("Dismissed" if verdict == "dismissed" else "NotAuthorized",
                                                        why or "not authorized"))
+            authed = True
             with self.one:
                 rc, out, err = self.ctx.run("nvidia-smi", ["-i", c["bus"], "-pl", str(watts)])
                 if rc != 0:
@@ -457,12 +477,14 @@ class Service:
             self.log(uid, pid, method, args, "set %d W (was %s); %s" % (watts, limits["current"], detail))
             return self._finish(invocation, GLib.Variant("(s)", (json.dumps(res),)))
         except Invalid as e:
-            self.log(uid, pid, method, args, "invalid: %s" % e)
+            if authed:
+                self.log(uid, pid, method, args, "invalid: %s" % str(e)[:120])
             return self._finish(invocation, error=("Invalid", str(e)))
         except Exception as e:                                # never leave a caller hanging
-            self.log(uid, pid, method, args, "error: %r" % e)
-            return self._finish(invocation, error=("Failed", str(e) if isinstance(e, Failed)
-                                                   else "%s: %s" % (type(e).__name__, e)))
+            if authed:
+                self.log(uid, pid, method, args, "error: %r" % (str(e)[:120],))
+            return self._finish(invocation, error=("Failed", str(e)[:200] if isinstance(e, Failed)
+                                                   else "%s: %s" % (type(e).__name__, str(e)[:120])))
 
     def idle_check(self):
         if self.busy == 0 and time.monotonic() - self.last > self.idle:

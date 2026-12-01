@@ -453,9 +453,81 @@ def vpn_kill_switch():
     fw.set_enabled(False)
 
 
+def protected_rule_guards():
+    """B-1 & B-2: SetAllowedApp cannot touch block-all/killswitch rules, and AddRule/UpdateRule/
+    SetRulesEnabled/DeleteRules cannot alias or tear down protected UFW rules."""
+    fw.set_network_category("enp1s0", "private")
+    fw.set_block_all("private", True)
+    tp_before = tuples()
+    t.raises(fs.Invalid, lambda: fw.set_allowed_app("rule:block-all-private", False, False),
+             "B-1: SetAllowedApp cannot disable block-all-private")
+    t.raises(fs.Invalid, lambda: fw.set_allowed_app("rule:block-all-private", False, True),
+             "B-1: SetAllowedApp cannot move block-all-private to public")
+    t.eq(fw.state()["block_all"]["private"], True, "block-all-private remains active")
+    t.eq(tuples(), tp_before, "block-all-private UFW rule untouched")
+
+    # B-2 against block-all-private (profile match and explicit interface match)
+    for bad in (
+        {"name": "dup-priv", "action": "deny", "direction": "in", "profiles": ["private"]},
+        {"name": "dup-iface", "action": "deny", "direction": "in", "interface": "enp1s0"},
+        {"name": "dup-disabled", "action": "deny", "direction": "in", "interface": "enp1s0",
+         "local_addresses": "0.0.0.0/0", "remote_addresses": "::/0", "enabled": False},
+    ):
+        t.raises(fs.Invalid, lambda b=bad: fw.add_rule(b), "B-2: AddRule aliasing block-all refused (%s)" % bad["name"])
+
+    # Enable kill switch and test B-1 + B-2 against all kill switch rules
+    fw.set_vpn_kill_switch(True, {"vpn_name": "wg-guard", "allow_lan": True,
+                                  "interfaces": ["wg0"], "endpoints": ["198.51.100.10:51820/udp"]})
+    t.raises(fs.Invalid, lambda: fw.set_allowed_app("rule:killswitch-deny", False, False),
+             "B-1: SetAllowedApp cannot disable killswitch-deny")
+    t.raises(fs.Invalid, lambda: fw.set_allowed_app("rule:killswitch-lan4", True, False),
+             "B-1: SetAllowedApp cannot edit killswitch-lan4")
+    t.raises(fs.Invalid, lambda: fw.set_allowed_app("rule:killswitch-iface-0", False, False),
+             "B-1: SetAllowedApp cannot edit killswitch-iface-0")
+
+    for bad in (
+        {"name": "ks-deny-1", "action": "deny", "direction": "out"},
+        {"name": "ks-deny-2", "action": "deny", "direction": "out",
+         "local_addresses": "0.0.0.0/0", "remote_addresses": "::/0", "local_ports": "any"},
+        {"name": "ks-iface", "action": "allow", "direction": "out", "interface": "wg0"},
+        {"name": "ks-ep", "action": "allow", "direction": "out", "protocol": "udp",
+         "remote_ports": "051820", "remote_addresses": "198.51.100.10/32"},
+        {"name": "ks-dhcp", "action": "allow", "direction": "out", "protocol": "udp",
+         "local_ports": "068", "remote_ports": "67"},
+        {"name": "ks-lan4", "action": "allow", "direction": "out", "remote_addresses": "10.1.2.3/8"},
+        {"name": "ks-lan6", "action": "allow", "direction": "out", "remote_addresses": "FE80:0000::/10"},
+    ):
+        t.raises(fs.Invalid, lambda b=bad: fw.add_rule(b), "B-2: AddRule aliasing killswitch refused (%s)" % bad["name"])
+
+    # UpdateRule cannot mutate a normal rule into an alias of a protected rule
+    nrid = fw.add_rule({"name": "Normal out", "direction": "out", "action": "allow",
+                        "protocol": "tcp", "remote_ports": "443"})
+    t.raises(fs.Invalid, lambda: fw.update_rule(nrid, {"name": "Normal out", "action": "deny", "direction": "out"}),
+             "B-2: UpdateRule cannot alias killswitch-deny")
+    fw.delete_rules([nrid])
+
+    # A non-aliasing rule (protocol=tcp vs killswitch-deny's any) is allowed and deleting it preserves killswitch-deny
+    drid = fw.add_rule({"name": "Distinct tcp deny out", "action": "deny", "direction": "out", "protocol": "tcp"})
+    fw.delete_rules([drid])
+    t.ok(any("deny any any 0.0.0.0/0 any 0.0.0.0/0 out" in x for x in tuples()),
+         "killswitch-deny UFW rule still present after deleting distinct tcp rule")
+
+    fw.set_vpn_kill_switch(False)
+    fw.set_block_all("private", False)
+
+    # Pre-existing normal rule sharing a spec with a later-enabled block-all-private must not delete block-all's UFW rule
+    pre_id = fw.add_rule({"name": "Pre-existing block", "action": "deny", "direction": "in", "profiles": ["private"]})
+    fw.set_block_all("private", True)
+    fw.delete_rules([pre_id])
+    t.ok(any("deny any any 0.0.0.0/0 any 0.0.0.0/0 in_enp1s0" in x for x in tuples()),
+         "B-2: deleting pre-existing overlapping rule leaves block-all-private UFW rule intact")
+    fw.set_block_all("private", False)
+    fw.set_enabled(False)
+
+
 for fn in (first_state, networks, add_rules, validation, allowed_apps, enable_disable_update_delete, foreign_rules,
            odd_names, file_sharing, phone_link, block_all_and_enable, app_profile_update, export_restore_import,
-           vpn_kill_switch, claude_gate):
+           vpn_kill_switch, protected_rule_guards, claude_gate):
     t.section(fn)
 sb.close()
 after = sandbox.host_checks()

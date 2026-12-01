@@ -123,6 +123,8 @@ OUR_PROFILE_PREFIXES = (OUR_PROFILE_PREFIX,) + ((OLD_PROFILE_PREFIX,) if OLD_PRO
 IDLE_SECONDS = 60
 MAX_CALLS = 16           # calls in flight at once (one thread each); more get ...Error.Busy at once (audit H5)
 MAX_DEPTH = 128          # parents agent_in_tree reads; a deeper chain is refused (fail closed)
+LOG_MAX_BYTES = 1024 * 1024
+PROTECTED_PREFIXES = ("block-all-", "killswitch-")
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
 PROFILES = ("private", "public")
 # Application profiles that are only ever allowed from the networks' own subnets (the
@@ -471,24 +473,64 @@ FIELDS = {"name": str, "description": str, "group": str, "direction": str, "acti
           "profiles": list, "app": str, "program": str, "interface": str, "enabled": bool}
 
 
+def _short(v, limit=40):
+    """Truncate and sanitize caller-supplied values before formatting."""
+    if isinstance(v, str):
+        s = v[:limit] + ("..." if len(v) > limit else "")
+    elif isinstance(v, (int, float, bool)) or v is None:
+        s = str(v)
+    elif isinstance(v, BaseException):
+        raw = str(v)
+        s = raw[:limit] + ("..." if len(raw) > limit else "")
+    else:
+        s = "<%s>" % type(v).__name__
+    return s.replace("\r", " ").replace("\n", " ")
+
+
+def _clip_log_value(v, limit=80, depth=0):
+    """Bound caller-supplied argument structures before serializing to changes.log."""
+    if depth >= 4:
+        return "..."
+    if isinstance(v, str):
+        return _short(v, limit)
+    if isinstance(v, (list, tuple)):
+        out = [_clip_log_value(x, limit, depth + 1) for x in v[:16]]
+        if len(v) > 16:
+            out.append("...(%d more)" % len(v))
+        return out
+    if isinstance(v, dict):
+        out = {}
+        for i, (k, val) in enumerate(v.items()):
+            if i >= 16:
+                out["..."] = "(%d more)" % len(v)
+                break
+            out[_short(k, 40)] = _clip_log_value(val, limit, depth + 1)
+        return out
+    if isinstance(v, (int, float, bool)) or v is None:
+        return v
+    return _short(v, limit)
+
+
 def check_ports(s):
     s = (s or "").replace(" ", "")
     if s in ("", "any"):
         return ""
     if not PORTS_RE.match(s):
-        raise Invalid("ports must be numbers, ranges like 27031:27036 and commas: %r" % s)
+        raise Invalid("ports must be numbers, ranges like 27031:27036 and commas: %r" % (_short(s),))
     count = 0
+    norm = []
     for part in s.split(","):
         a, _, b = part.partition(":")
         lo, hi = int(a), int(b or a)
         if not (1 <= lo <= 65535 and 1 <= hi <= 65535):
-            raise Invalid("ports run from 1 to 65535: %r" % part)
+            raise Invalid("ports run from 1 to 65535: %r" % (_short(part),))
         if b and lo >= hi:
-            raise Invalid("a range must go up: %r" % part)
+            raise Invalid("a range must go up: %r" % (_short(part),))
         count += 2 if b else 1
+        norm.append("%d:%d" % (lo, hi) if b else str(lo))
     if count > 15:
         raise Invalid("ufw takes at most 15 ports in one rule (a range counts as 2)")
-    return s
+    return ",".join(norm)
 
 
 def check_addresses(s):
@@ -500,7 +542,7 @@ def check_addresses(s):
         try:
             a = norm_addr(part)
         except ValueError:
-            raise Invalid("not an IP address or network: %r" % part)
+            raise Invalid("not an IP address or network: %r" % (_short(part),))
         if a != "any" and a not in out:
             out.append(a)
     if len(out) > 10:
@@ -518,9 +560,9 @@ def validate_rule(fields, profiles_known):
         raise Invalid("a rule is a dictionary")
     for k, v in fields.items():
         if k not in FIELDS:
-            raise Invalid("unknown field %r" % k)
+            raise Invalid("unknown field %r" % (_short(k),))
         if not isinstance(v, FIELDS[k]):
-            raise Invalid("field %r has the wrong type" % k)
+            raise Invalid("field %r has the wrong type" % (_short(k),))
     r = {}
     r["name"] = fields.get("name", "").strip()
     if not NAME_RE.match(r["name"]):
@@ -538,7 +580,7 @@ def validate_rule(fields, profiles_known):
     r["app"] = fields.get("app", "").strip()
     if r["app"]:
         if not PROFILE_NAME_RE.match(r["app"]) or r["app"] not in profiles_known:
-            raise Invalid("no ufw application profile is called %r" % r["app"])
+            raise Invalid("no ufw application profile is called %r" % (_short(r["app"]),))
     r["protocol"] = fields.get("protocol", "any")
     if r["protocol"] not in PROTOCOLS:
         raise Invalid("protocol is any, tcp or udp")
@@ -567,7 +609,7 @@ def validate_rule(fields, profiles_known):
         raise Invalid("a program is a full path")
     r["interface"] = fields.get("interface", "").strip()
     if r["interface"] and (not IFACE_RE.match(r["interface"]) or r["interface"].lower() in UFW_WORDS):
-        raise Invalid("not an interface name: %r" % r["interface"])
+        raise Invalid("not an interface name: %r" % (_short(r["interface"]),))
     r["enabled"] = bool(fields.get("enabled", True))
     if r["action"] == "limit" and r["direction"] != "in":
         raise Invalid("rate-limited rules are for incoming connections")
@@ -618,8 +660,11 @@ def spec_key(s):
         proto, dport, sport = "app", s["app"], "any"
     else:
         proto, dport, sport = s.get("proto") or "any", s.get("dport") or "any", s.get("sport") or "any"
-    return "|".join([s["action"], s["direction"], s.get("iface", ""), proto, s.get("src") or "any", sport,
-                     s.get("dst") or "any", dport])
+    src = s.get("src") or "any"
+    dst = s.get("dst") or "any"
+    return "|".join([s["action"], s["direction"], s.get("iface", ""), proto,
+                     "any" if is_any(src) else src, sport,
+                     "any" if is_any(dst) else dst, dport])
 
 
 def spec_from_tuple(t):
@@ -981,9 +1026,37 @@ class Firewall:
 
     def _unapply_rule(self, store, rid):
         r = store.rules[rid]
+        still_owned = set()
+        for other_id, other in store.rules.items():
+            if other_id != rid and other.get("enabled"):
+                for s in other.get("applied", []):
+                    still_owned.add(spec_key(s))
         for s in list(r.get("applied", [])):
-            self.remove_spec(s)
+            if spec_key(s) not in still_owned:
+                self.remove_spec(s)
         r["applied"] = []
+
+    def _protected_spec_keys(self, store, cats, present):
+        """Normalized UFW spec keys belonging to built-in protected switch rules."""
+        keys = set()
+        for pid, pr in store.rules.items():
+            if not pid.startswith(PROTECTED_PREFIXES):
+                continue
+            for s in pr.get("applied", []):
+                keys.add(spec_key(s))
+            if pr.get("enabled"):
+                for s in specs_for(pr, cats, present):
+                    keys.add(spec_key(s))
+        return keys
+
+    def _check_protected_alias(self, store, rule, cats, present):
+        """Refuse any user rule whose normalized UFW spec key aliases a protected rule."""
+        prot = self._protected_spec_keys(store, cats, present)
+        if not prot:
+            return
+        for s in specs_for(rule, cats, present):
+            if spec_key(s) in prot:
+                raise Invalid("this rule conflicts with a protected built-in switch rule (Block all or VPN Kill Switch)")
 
     def _known_profiles(self):
         return {p["name"] for p in read_profiles(self.paths)}
@@ -994,7 +1067,7 @@ class Firewall:
         st_rules = {r["id"]: r for r in self._foreign(cats, store)}
         t = st_rules.get(rid)
         if t is None:
-            raise Invalid("no rule %s" % rid)
+            raise Invalid("no rule %s" % _short(rid))
         rule = rule_from_tuple(t["tuple"], cats)
         rule["name"] = rule["name"] or describe(rule)
         self.remove_spec(spec_from_tuple(t["tuple"]))
@@ -1023,18 +1096,21 @@ class Firewall:
             if f is not None and f["tuple"].get("route"):
                 raise Invalid("routed rules (ufw route) are shown only; change them with the ufw command")
             return self._adopt(store, rid, cats)
-        raise Invalid("no rule %s" % rid)
+        raise Invalid("no rule %s" % _short(rid))
 
     def add_rule(self, fields):
         with self.lock:
             store = Store(self.paths)
+            cats = self.categories(store)
+            present = self.present()
             r = validate_rule(fields, self._known_profiles())
+            self._check_protected_alias(store, r, cats, present)
             rid = new_id(r, store.rules)
             r["applied"] = []
             store.rules[rid] = r
             store.data["order"].append(rid)
             try:
-                self._apply_rule(store, rid, self.categories(store), self.present())
+                self._apply_rule(store, rid, cats, present)
             except Failed:
                 store.rules.pop(rid, None)
                 store.save()
@@ -1046,23 +1122,25 @@ class Firewall:
         with self.lock:
             store = Store(self.paths)
             cats = self.categories(store)
+            present = self.present()
             r = validate_rule(fields, self._known_profiles())
             rid = self._resolve(store, rid, cats)
             if rid.startswith("block-all-"):
                 raise Invalid("this rule belongs to 'Block all incoming connections' (Turn on or off)")
             if rid.startswith("killswitch-"):
                 raise Invalid("this rule belongs to the VPN Kill Switch (use Turn off Kill Switch)")
+            self._check_protected_alias(store, r, cats, present)
             old = store.rules[rid]
             self._unapply_rule(store, rid)
             r["applied"] = []
             store.rules[rid] = r
             try:
-                self._apply_rule(store, rid, cats, self.present())
+                self._apply_rule(store, rid, cats, present)
             except Failed:
                 store.rules[rid] = old          # put the old one back as it was
                 old["applied"] = []
                 try:
-                    self._apply_rule(store, rid, cats, self.present())
+                    self._apply_rule(store, rid, cats, present)
                 finally:
                     store.save()
                 raise
@@ -1076,9 +1154,11 @@ class Firewall:
             present = self.present()
             for rid in ids:
                 rid = self._resolve(store, rid, cats)
-                if rid.startswith(("block-all-", "killswitch-")):
+                if rid.startswith(PROTECTED_PREFIXES):
                     raise Invalid("built-in switch rules cannot be edited directly; use their switch instead")
                 r = store.rules[rid]
+                if on:
+                    self._check_protected_alias(store, r, cats, present)
                 if bool(r.get("enabled")) == bool(on) and (not on or r.get("applied")):
                     continue
                 self._unapply_rule(store, rid)
@@ -1094,7 +1174,7 @@ class Firewall:
             foreign = {r["id"]: r for r in self._foreign(cats, store)}
             for rid in ids:
                 if rid in store.rules:
-                    if rid.startswith(("block-all-", "killswitch-")):
+                    if rid.startswith(PROTECTED_PREFIXES):
                         raise Invalid("built-in switch rules cannot be deleted directly; use their switch instead")
                     self._unapply_rule(store, rid)
                     del store.rules[rid]
@@ -1104,7 +1184,7 @@ class Firewall:
                         raise Invalid("routed rules (ufw route) are shown only; change them with the ufw command")
                     self.remove_spec(spec_from_tuple(foreign[rid]["tuple"]))
                 else:
-                    raise Invalid("no rule %s" % rid)
+                    raise Invalid("no rule %s" % _short(rid))
             store.save()
 
     def set_allowed_app(self, key, private, public):
@@ -1116,8 +1196,14 @@ class Firewall:
             profs = [p for p, on in (("private", private), ("public", public)) if on]
             kind, _, name = key.partition(":")
             if kind == "rule":
+                if name.startswith(PROTECTED_PREFIXES):
+                    raise Invalid("built-in switch rules cannot be edited directly; use their switch instead")
                 rid = self._resolve(store, name, cats)
+                if rid.startswith(PROTECTED_PREFIXES):
+                    raise Invalid("built-in switch rules cannot be edited directly; use their switch instead")
                 r = store.rules[rid]
+                if profs:
+                    self._check_protected_alias(store, dict(r, profiles=profs, enabled=True), cats, present)
                 self._unapply_rule(store, rid)
                 if profs:
                     r["profiles"] = profs
@@ -1126,7 +1212,7 @@ class Firewall:
                 store.save()
                 return
             if kind != "app" or name not in self._known_profiles():
-                raise Invalid("no application profile %r" % name)
+                raise Invalid("no application profile %r" % (_short(name),))
             self._allow_app(store, cats, present, name, profs)
             store.save()
 
@@ -1403,11 +1489,11 @@ class Firewall:
         if s.startswith("["):
             host, sep, rest = s[1:].partition("]")
             if not sep:
-                raise Invalid("bad IPv6 endpoint: %r" % raw)
+                raise Invalid("bad IPv6 endpoint: %r" % (_short(raw),))
             if rest.startswith(":"):
                 port = check_ports(rest[1:])
             elif rest:
-                raise Invalid("bad IPv6 endpoint: %r" % raw)
+                raise Invalid("bad IPv6 endpoint: %r" % (_short(raw),))
         elif s.count(":") == 1:
             host, _, p = s.partition(":")
             port = check_ports(p)
@@ -1416,7 +1502,7 @@ class Firewall:
         try:
             addr = norm_addr(host)
         except ValueError:
-            raise Invalid("not an IP address or network: %r" % host)
+            raise Invalid("not an IP address or network: %r" % (_short(host),))
         if addr == "any":
             raise Invalid("VPN endpoint cannot be 'any'")
         return addr, port, proto
@@ -1440,7 +1526,7 @@ class Firewall:
         for x in raw_ifaces:
             iface = str(x or "").strip()
             if not iface or not TUN_IFACE_RE.match(iface) or iface.lower() in UFW_WORDS:
-                raise Invalid("invalid tunnel interface: %r" % x)
+                raise Invalid("invalid tunnel interface: %r" % (_short(x),))
             if iface not in ifaces:
                 ifaces.append(iface)
         if not ifaces:
@@ -1834,11 +1920,19 @@ class Service:
         return pid, r.unpack()[0]
 
     def log(self, uid, pid, method, args, result):
-        line = "%s uid=%s pid=%s %s %s -> %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), uid, pid, method,
-                                                    json.dumps(args, default=str)[:400], result)
+        safe_args = json.dumps(_clip_log_value(args), default=str)[:400]
+        line = "%s uid=%s pid=%s %s %s -> %s\n" % (
+            time.strftime("%Y-%m-%dT%H:%M:%S"), uid, pid,
+            _short(method, 64), safe_args, _short(result, 240))
         try:
             os.makedirs(self.fw.paths.state_dir, mode=0o755, exist_ok=True)
-            with open(self.fw.paths.log_file, "a", encoding="utf-8") as f:
+            log_path = self.fw.paths.log_file
+            try:
+                if os.path.getsize(log_path) >= LOG_MAX_BYTES:
+                    os.replace(log_path, log_path + ".1")
+            except OSError:
+                pass
+            with open(log_path, "a", encoding="utf-8") as f:
                 f.write(line)
         except OSError:
             pass
@@ -1881,33 +1975,36 @@ class Service:
     def _work(self, sender, method, args, invocation):
         action = METHOD_ACTIONS.get(method)
         uid = pid = "?"
+        authorized = False
         try:
             pid, uid = self._caller(sender)
             if action != ACTION_READ:
                 who = agent_in_tree(pid, self.stop_pid)
                 if who is not None:
-                    self.log(uid, pid, method, args, "refused (%s, pid %s)" % (AGENT_LABEL, who))
                     return self._finish(invocation, error=("AutomationSession", AGENT_WORDS % who))
             verdict, why = self.authority.check(sender, action, action != ACTION_READ)
             if verdict != "yes":
-                if action != ACTION_READ:
-                    self.log(uid, pid, method, args, verdict)
                 return self._finish(invocation, error=("Dismissed" if verdict == "dismissed" else "NotAuthorized",
                                                        why or "not authorized"))
+            authorized = True
             value = self._do(method, args)
             if action != ACTION_READ:
                 self.log(uid, pid, method, args, "done")
                 self.changed(method)
             return self._finish(invocation, value=value)
         except Invalid as e:
-            self.log(uid, pid, method, args, "invalid: %s" % e)
+            if authorized and action != ACTION_READ:
+                self.log(uid, pid, method, args, "invalid: %s" % _short(e, 160))
             return self._finish(invocation, error=("Invalid", str(e)))
         except Failed as e:
-            self.log(uid, pid, method, args, "failed: %s" % e)
-            self.changed(method)
+            if authorized and action != ACTION_READ:
+                self.log(uid, pid, method, args, "failed: %s" % _short(e, 160))
+            if authorized:
+                self.changed(method)
             return self._finish(invocation, error=("Failed", str(e)))
         except Exception as e:                         # never leave a caller hanging
-            self.log(uid, pid, method, args, "error: %r" % e)
+            if authorized and action != ACTION_READ:
+                self.log(uid, pid, method, args, "error: %s: %s" % (type(e).__name__, _short(e, 120)))
             return self._finish(invocation, error=("Failed", "%s: %s" % (type(e).__name__, e)))
 
     def _do(self, method, a):
@@ -1962,7 +2059,7 @@ class Service:
             return s(fw.restore_defaults())
         if method == "ImportPolicy":
             return s(fw.import_policy(a[0]))
-        raise Invalid("unknown method %s" % method)
+        raise Invalid("unknown method %s" % _short(method))
 
     def idle_check(self):
         if self.busy == 0 and time.monotonic() - self.last > self.idle:

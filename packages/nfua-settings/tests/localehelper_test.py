@@ -87,9 +87,13 @@ try:
     check("a modifier name: its SUPPORTED form", rc == 0 and gen_calls()[-1] == "sr_RS.UTF-8@latin", str(gen_calls()))
     n_gen, n_pol = len(gen_calls()), len(polkit_calls())
     for bad in ("de_AT; rm -rf /", "../../etc", "de_AT.UTF-8", "xx_YY", "fr_FR@euro", "", "de_AT --purge",
-                "a" * 40, "-h"):
+                "a" * 40, "x" * 250, "\n" * 250, "de_AT\n", "-h"):
         rc, out = gdbus("AddLocale", json.dumps(bad))         # a quoted string (gdbus would read -h itself)
         check("refused before polkit: %r" % bad[:20], rc != 0 and "Invalid" in out, out[:160])
+        if len(bad) > 200 and bad[0] == "x":
+            check("long invalid input truncated to <=40 before formatting", "x" * 40 in out and "x" * 41 not in out, out[:160])
+        if len(bad) > 200 and bad[0] == "\n":
+            check("long newline input truncated to <=40 before %r", out.count("\\n") == 40, out[:200])
     check("... none ran the generator nor asked polkit", len(gen_calls()) == n_gen and len(polkit_calls()) == n_pol,
           str(gen_calls()[n_gen:]))
     gpufix._w(os.path.join(R, "polkit.json"), json.dumps({"add": "no"}))
@@ -112,7 +116,10 @@ try:
     rc, out = gdbus("AddLocale", "uk_UA", env=env)
     check("a caller from an automation session is refused", rc != 0 and "AutomationSession" in out, out[:160])
     log = open(os.path.join(R, "var/lib/nfua-settings/locale-changes.log")).read()
-    check("every request is logged", log.count("AddLocale") >= 14, log[-300:])
+    check("post-auth requests are logged; pre-auth refusals are not",
+          "added de_AT.UTF-8" in log and "added sr_RS.UTF-8@latin" in log
+          and "invalid:" not in log and "refused (automation session" not in log
+          and "xxxx" not in log and "de_AT; rm" not in log, log[-300:])
     # the helper's code: standard library + gi, no shell
     tree = ast.parse(open(os.path.join(ROOT, "service", "locale_helper.py")).read())
     mods = {n.names[0].name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import)} | \

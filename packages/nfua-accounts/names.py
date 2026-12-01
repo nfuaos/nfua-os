@@ -8,7 +8,7 @@ Ukrainian and Russian letters transliterated), and the checks the dialogs show i
 import re
 
 # adduser's default NAME_REGEX (adduser.conf has no active lines here)
-NAME_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+NAME_RE = re.compile(r"\A[a-z][a-z0-9_-]*\Z")
 MAX_LEN = 32
 RESERVED = {"root", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news", "uucp", "proxy",
             "www-data", "backup", "list", "irc", "gnats", "nobody", "systemd-network", "systemd-resolve",
@@ -69,7 +69,7 @@ def problem(name, taken=(), groups=()):
         return "Type a sign-in name."
     if len(name) > MAX_LEN:
         return "A sign-in name can be at most %d characters long." % MAX_LEN
-    if not NAME_RE.match(name):
+    if not NAME_RE.fullmatch(name):
         return ("Use only small letters a-z, digits, - and _ in a sign-in name, starting with a letter "
                 "(for example olena or anna_k).")
     if name in RESERVED:
@@ -97,7 +97,7 @@ def group_problem(name, taken_groups=(), users=()):
         return "Type a group name."
     if len(name) > MAX_LEN:
         return "A group name can be at most %d characters long." % MAX_LEN
-    if not NAME_RE.match(name):
+    if not NAME_RE.fullmatch(name):
         return "Use only small letters a-z, digits, - and _ in a group name, starting with a letter."
     if name in set(taken_groups):
         return "The group %s already exists." % name

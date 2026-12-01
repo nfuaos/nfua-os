@@ -101,6 +101,22 @@ def changes():
     h.set_system_env({"PYTHONPATH": "/tmp/x"}, [], ["PYTHONPATH"], base)
     k = since(n)
     t.ok(len(k) == 1 and k[0]["action"] == sp.ACTION_ENV_RISKY, "confirmed PYTHONPATH: .system-env-risky, not the cached .system-env", k)
+    # C-3: only the safe data-only allow-list uses cached .system-env; all other names use .system-env-risky
+    for safe_name in ("LANG", "LC_ALL", "LC_CTYPE", "TZ", "JAVA_HOME", "EDITOR", "VISUAL", "PAGER", "TERM",
+                      "COLORTERM", "NO_COLOR"):
+        b_now = sp.sha256_file(os.path.join(R, "etc/environment"))
+        n = len(fx.polkit_calls())
+        h.set_system_env({safe_name: "v"}, [], [], b_now)
+        k = since(n)
+        t.ok(len(k) == 1 and k[0]["action"] == sp.ACTION_ENV, "safe allow-listed %s asks .system-env" % safe_name, k)
+    for prot_name, val in (("FOO", "bar"), ("CUSTOM_VAR", "1"), ("PROMPT_COMMAND", "id"),
+                           ("PATH", "/usr/local/bin:/usr/bin:/bin:/opt/x")):
+        b_now = sp.sha256_file(os.path.join(R, "etc/environment"))
+        n = len(fx.polkit_calls())
+        h.set_system_env({prot_name: val}, [], [], b_now)
+        k = since(n)
+        t.ok(len(k) == 1 and k[0]["action"] == sp.ACTION_ENV_RISKY,
+             "non-allow-listed %s requires .system-env-risky" % prot_name, k)
     try:
         h.set_system_env({"A": "1"}, [], [], base)
         t.ok(False, "stale base")
@@ -148,13 +164,20 @@ def changes():
 def refusals():
     p = os.path.join(R, "etc/environment")
     keep = rd("etc/environment")
+    log_before = rd("var/lib/nfua-sysprop/changes.log")
     for verdict, kind in (("no", "NotAuthorized"), ("dismissed", "Dismissed")):
         fx.polkit(**{"system-env": verdict})
         try:
-            h.set_system_env({"X": "1"}, [], [], sp.sha256_file(p))
-            t.ok(False, "polkit %s refuses" % verdict)
+            h.set_system_env({"TZ": "UTC"}, [], [], sp.sha256_file(p))
+            t.ok(False, "polkit %s refuses safe env" % verdict)
         except sysbus.ServiceError as e:
-            t.eq(e.kind, kind, "polkit %s -> %s" % (verdict, kind))
+            t.eq(e.kind, kind, "polkit %s on system-env -> %s" % (verdict, kind))
+        fx.polkit(**{"system-env-risky": verdict})
+        try:
+            h.set_system_env({"X": "1"}, [], [], sp.sha256_file(p))
+            t.ok(False, "polkit %s refuses non-allow-listed env" % verdict)
+        except sysbus.ServiceError as e:
+            t.eq(e.kind, kind, "polkit %s on system-env-risky -> %s" % (verdict, kind))
     fx.polkit(boot="no")
     try:
         h.set_boot({"timeout": 5, "menu": True, "base": h.boot_state()["base"]})
@@ -169,10 +192,17 @@ def refusals():
     except sysbus.ServiceError as e:
         t.ok(e.kind == "Invalid" and "not allowed" in e.message, "bad name -> Invalid with the reason", e.message)
     try:
+        h.set_system_env({"PATH\n": "/usr/bin:/bin"}, [], [], sp.sha256_file(p))
+        t.ok(False, "newline in name")
+    except sysbus.ServiceError as e:
+        t.eq(e.kind, "Invalid", "trailing newline in env name refused over D-Bus")
+    try:
         h.call("NoSuchMethod")
         t.ok(False, "unknown method")
     except sysbus.ServiceError as e:
         t.ok(e.kind in ("Bus", "Invalid"), "unknown method refused", e.kind)
+    t.eq(rd("var/lib/nfua-sysprop/changes.log"), log_before,
+         "X-2: pre-auth refusals (polkit/invalid) are not appended to changes.log")
 
 
 CLIENT = r"""
@@ -212,7 +242,8 @@ def claude_gate():
                          text=True, timeout=30).stdout
     t.ok("change AutomationSession" in out, "a clean child of a Claude process may not change either", out)
     t.ok("FROM_CLAUDE" not in rd("etc/environment"), "nothing written from a Claude process")
-    t.ok("refused (automation session" in rd("var/lib/nfua-sysprop/changes.log"), "the refusal is logged")
+    t.ok("refused (automation session" not in rd("var/lib/nfua-sysprop/changes.log"),
+         "X-2: pre-auth automation refusal is not appended to changes.log")
     # the window's own gate
     probe = "import sysbus; print(repr(sysbus.gate()))"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTIGRAVITY_", "AGY_", "NFUA_SYSPROP_"))}

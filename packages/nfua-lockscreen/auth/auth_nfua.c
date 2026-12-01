@@ -400,9 +400,12 @@ static int attempt(void) {
   }
   close(out);
   close(in);
-  int st;
-  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-  if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && !cancelled) result = 0;
+  int st = -1;
+  pid_t wr;
+  do {
+    wr = waitpid(pid, &st, 0);
+  } while (wr < 0 && errno == EINTR);
+  if (wr == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 && !cancelled) result = 0;
   if (cancelled) return -1;
   return result;
 }

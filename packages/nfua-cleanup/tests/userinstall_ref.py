@@ -20,7 +20,7 @@ TRAPS = ("sudo", "pkexec", "systemctl", "busctl", "dbus-send", "update-grub", "g
 TIME_RE = re.compile(rb"\d{4}-?\d{2}-?\d{2}[-T ]?\d{2}[-:]?\d{2}[-:]?\d{2}(-\d+)?")
 TIME_KEYS = ("time", "installed", "date", "when", "stamp")
 RAND_RE = re.compile(rb"<time>-[A-Za-z0-9_]{8}\b")          # mkdtemp's random suffix after a time stamp
-SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA_RE = re.compile(r"[0-9a-f]{64}")
 HEX64_RE = re.compile(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")   # a sha256 (before the time pattern sees its digits)
 
 
@@ -44,7 +44,7 @@ def _drop_times(v):
         return {k: ("<time>" if any(t in k.lower() for t in TIME_KEYS) else _drop_times(x)) for k, x in v.items()}
     if isinstance(v, list):
         return [_drop_times(x) for x in v]
-    if isinstance(v, str) and SHA_RE.match(v):
+    if isinstance(v, str) and SHA_RE.fullmatch(v):
         return "<sha256>"         # a recorded hash of a file whose text names the throwaway folder (checked as a file)
     return v
 

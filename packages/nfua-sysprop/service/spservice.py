@@ -6,8 +6,8 @@ the window calls it, gone again after 60 s without calls. Nothing resident.
 
 Every call is decided by polkit for the caller (administrator prompt):
   io.github.nfuaos.sysprop.read              GetBootEntries, PreviewBootSettings, ListBackups (no prompt)
-  io.github.nfuaos.sysprop.system-env        /etc/environment                         (password, kept 5 min)
-  io.github.nfuaos.sysprop.system-env-risky  /etc/environment with a confirmed risky name (password every time)
+  io.github.nfuaos.sysprop.system-env        /etc/environment (safe data-only names)     (password, kept 5 min)
+  io.github.nfuaos.sysprop.system-env-risky  /etc/environment (other names or risky edits) (password every time)
   io.github.nfuaos.sysprop.boot              /etc/default/grub + update-grub           (password every time)
   io.github.nfuaos.sysprop.hostname          /etc/hostname + /etc/hosts, at the restart (password every time)
   io.github.nfuaos.sysprop.hostname-tidy     drop the old name from /etc/hosts after the restart (kept 5 min)
@@ -57,6 +57,8 @@ IDLE_SECONDS = 60
 MAX_CALLS = 16           # calls in flight at once (one thread each); more get ...Error.Busy at once (audit H5)
 MAX_DEPTH = 128          # parents agent_in_tree reads; a deeper chain is refused (fail closed)
 KEEP_BACKUPS = 30
+MAX_LOG_BYTES = 1024 * 1024
+PREAUTH_LOG_INTERVAL = 5.0
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
 
 XML = """
@@ -149,14 +151,17 @@ class Failed(Exception):
 
 
 # --------------------------------------------------------------------------- shared rules
-NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+SAFE_ENV_NAMES = frozenset({
+    "LANG", "TZ", "JAVA_HOME", "EDITOR", "VISUAL", "PAGER", "TERM", "COLORTERM", "NO_COLOR",
+})
+SAFE_LC_RE = re.compile(r"\ALC_[A-Z0-9_]+\Z")
 SESSION_NAMES = ("DISPLAY", "XAUTHORITY", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "SESSION_MANAGER")
 SESSION_PREFIXES = ("DBUS_", "XDG_")
-SCALE_NAMES = ("QT_SCREEN_SCALE_FACTORS", "QT_QPA_PLATFORMTHEME", "XCURSOR_THEME", "XCURSOR_SIZE")
 # 'loader': names that make programs load or run extra code at start (a library, a module, a plugin
-# folder, a start-up script). In /etc/environment they reach root sign-ins too (su -, a console log-in),
-# so they get the red warning + typed name and a password every time (ACTION_ENV_RISKY), never the
-# 5-minute cached one. Every LD_* name counts (the dynamic loader's own); the others by name.
+# folder, a start-up script). In /etc/environment they require red warning + typed confirmation,
+# and only explicit safe data-only names (SAFE_ENV_NAMES / LC_*) may use the cached ACTION_ENV tier.
+SCALE_NAMES = ("QT_SCREEN_SCALE_FACTORS", "QT_QPA_PLATFORMTHEME", "XCURSOR_THEME", "XCURSOR_SIZE")
 LOADER_PREFIXES = ("LD_",)
 LOADER_NAMES = (
     "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",                           # dynamic loader (also via the prefix)
@@ -184,6 +189,11 @@ def is_session_name(name):
 
 def is_loader_name(name):
     return name in LOADER_NAMES or name.startswith(LOADER_PREFIXES)
+
+
+def is_safe_env_name(name):
+    """True only for explicit safe data-only variable names allowed on the cached system-env tier."""
+    return isinstance(name, str) and (name in SAFE_ENV_NAMES or bool(SAFE_LC_RE.fullmatch(name)))
 
 
 def path_prepends(value):
@@ -218,34 +228,35 @@ def risk(name, value=None, system=False):
 
 
 def check_name(name):
-    if not isinstance(name, str) or not NAME_RE.match(name) or len(name) > 255:
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name) or len(name) > 255:
         raise Invalid("the variable name %r is not allowed: letters, digits and _ only, not starting with a digit"
-                      % (name,))
+                      % (str(name)[:40],))
     return name
 
 
 def check_system_value(name, value):
     """A value /etc/environment can carry so that pam_env, systemd and a shell read it the same."""
+    shown_name = str(name)[:40]
     if not isinstance(value, str):
-        raise Invalid("the value of %s is not text" % name)
+        raise Invalid("the value of %s is not text" % shown_name)
     if len(value) > MAX_VALUE:
-        raise Invalid("the value of %s is longer than %d characters" % (name, MAX_VALUE))
+        raise Invalid("the value of %s is longer than %d characters" % (shown_name, MAX_VALUE))
     bad = sorted(set(c for c in value if c in SYSTEM_BAD or ord(c) < 32 or ord(c) == 127))
     if bad:
         shown = " ".join("newline" if c == "\n" else ("tab" if c == "\t" else
                                                        (c if ord(c) >= 32 else "\\x%02x" % ord(c))) for c in bad)
         raise Invalid("the value of %s has characters a system variable cannot hold (%s): the sign-in (pam_env) "
-                      "and systemd would read them differently" % (name, shown))
+                      "and systemd would read them differently" % (shown_name, shown))
     return value
 
 
-HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+HOST_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 
 
 def check_hostname(name):
-    if not isinstance(name, str) or not HOST_RE.match(name) or name.isdigit():
+    if not isinstance(name, str) or not HOST_RE.fullmatch(name) or name.isdigit():
         raise Invalid("the computer name %r is not allowed: 1 to 63 letters, digits and hyphens, not starting or "
-                      "ending with a hyphen, not only digits" % (name,))
+                      "ending with a hyphen, not only digits" % (str(name)[:40],))
     return name
 
 
@@ -603,7 +614,7 @@ def read_mitigations_state(paths):
 
 
 def grub_quote(value):
-    if re.match(r"^[0-9]+$", value) or value in ("menu", "hidden", "countdown", "saved", "true", "false"):
+    if re.fullmatch(r"[0-9]+", value) or value in ("menu", "hidden", "countdown", "saved", "true", "false"):
         return value
     return "'%s'" % value
 
@@ -662,7 +673,7 @@ def boot_values(req, entries):
             raise Invalid("default is not text")
         e = match_default(entries, d)
         if e is None or not e["os"]:
-            raise Invalid("%r is not an operating system in the boot menu (/boot/grub/grub.cfg)" % d)
+            raise Invalid("%r is not an operating system in the boot menu (/boot/grub/grub.cfg)" % (str(d)[:40],))
         if d != "0":
             for part in d.split(">"):
                 check_grub_title_value(part)
@@ -911,7 +922,7 @@ class SysProp:
         return "%s/%s" % (kind, name)
 
     def check_base(self, path, base, what):
-        if not isinstance(base, str) or not re.match(r"^[0-9a-f]{64}$|^$", base):
+        if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{64}|", base):
             raise Invalid("base is not a SHA-256")
         now = sha256_file(path)
         if now != base:
@@ -1197,6 +1208,13 @@ class SysProp:
                           % (", ".join(missing), ", ".join(risky[n] for n in missing)))
         return risky
 
+    def env_action(self, set_vars, remove, confirmed):
+        """Validate SetSystemEnvironment and pick cached ACTION_ENV only when every variable is allow-listed."""
+        risky = self.check_env_request(set_vars, remove, confirmed)
+        if risky or any(not is_safe_env_name(n) for n in set_vars) or any(not is_safe_env_name(n) for n in remove):
+            return ACTION_ENV_RISKY
+        return ACTION_ENV
+
     def set_system_env(self, set_vars, remove, confirmed, base):
         with self.lock:
             set_vars = dict(set_vars)
@@ -1288,12 +1306,12 @@ class SysProp:
     def restore_backup(self, kind, name):
         with self.lock:
             if kind not in self.KINDS:
-                raise Invalid("no backups of kind %r" % (kind,))
-            if not re.match(r"^[0-9T:-]+(-[0-9]+)?$", name or ""):
+                raise Invalid("no backups of kind %r" % (str(kind)[:40],))
+            if not isinstance(name, str) or not re.fullmatch(r"[0-9T:-]+(?:-[0-9]+)?", name):
                 raise Invalid("bad backup name")
             folder = os.path.join(self.paths.backups, kind, name)
             if not os.path.isdir(folder):
-                raise Invalid("there is no backup %s/%s" % (kind, name))
+                raise Invalid("there is no backup %s/%s" % (kind, str(name)[:40]))
             targets = {"environment": self.paths.environment, "grub": self.paths.default_grub,
                        "grub.cfg": self.paths.grub_cfg, "hostname": self.paths.hostname, "hosts": self.paths.hosts}
             labels = [x for x in self.KINDS[kind] if os.path.exists(os.path.join(folder, x))]
@@ -1389,16 +1407,23 @@ class PolkitAuthority:
 
 
 # --------------------------------------------------------------------------- D-Bus
+def _trunc(v, limit=40):
+    return str(v)[:limit]
+
+
 def log_args(method, a):
     """What the log keeps of a call: never a variable's value (it can hold a token)."""
     if method == "SetSystemEnvironment":
-        return {"set": sorted(a[0]), "remove": list(a[1]), "confirmed": list(a[2])}
+        return {"set": sorted(_trunc(k) for k in list(a[0])[:200]),
+                "remove": [_trunc(k) for k in list(a[1])[:200]],
+                "confirmed": [_trunc(k) for k in list(a[2])[:200]]}
     if method in ("SetBootSettings", "PreviewBootSettings"):
-        return {k: v for k, v in dict(a[0]).items() if k != "base"}
+        return {_trunc(k): (_trunc(v) if isinstance(v, str) else v)
+                for k, v in dict(a[0]).items() if k != "base"}
     if method == "SetComputerName":
-        return {"name": a[0]}
+        return {"name": _trunc(a[0])}
     if method == "RestoreBackup":
-        return {"kind": a[0], "name": a[1]}
+        return {"kind": _trunc(a[0]), "name": _trunc(a[1])}
     if method == "SetMitigations":
         return {"enabled": bool(a[0])}
     return {}
@@ -1417,6 +1442,9 @@ class Service:
         self.last = time.monotonic()
         self.calls = 0
         self.slots = threading.BoundedSemaphore(MAX_CALLS)
+        self._preauth_lock = threading.Lock()
+        self._last_preauth_warn = 0.0
+        self._preauth_suppressed = 0
         info = Gio.DBusNodeInfo.new_for_xml(XML % IFACE)
         self.reg = conn.register_object(OBJ, info.interfaces[0], self._call, None, None)
 
@@ -1431,15 +1459,38 @@ class Service:
                                 GLib.VariantType("(u)"), 0, 5000, None)
         return pid, r.unpack()[0]
 
+    def _warn_preauth(self, uid, pid, method, reason):
+        now = time.monotonic()
+        with self._preauth_lock:
+            if now - self._last_preauth_warn < PREAUTH_LOG_INTERVAL:
+                self._preauth_suppressed += 1
+                return
+            suppressed = self._preauth_suppressed
+            self._preauth_suppressed = 0
+            self._last_preauth_warn = now
+        extra = " (+%d suppressed)" % suppressed if suppressed else ""
+        msg = "uid=%s pid=%s %s -> %s%s\n" % (
+            uid, pid, _trunc(method), str(reason).replace("\n", " ")[:120], extra)
+        try:
+            sys.stderr.write(msg)
+            sys.stderr.flush()
+        except OSError:
+            pass
+
     def log(self, uid, pid, method, args, result):
         try:
             shown = json.dumps(log_args(method, args), default=str)[:400]
         except Exception:
             shown = "?"
-        line = "%s uid=%s pid=%s %s %s -> %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), uid, pid, method, shown,
-                                                    str(result).replace("\n", " ")[:300])
+        line = "%s uid=%s pid=%s %s %s -> %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), uid, pid, _trunc(method),
+                                                    shown, str(result).replace("\n", " ")[:300])
         try:
             os.makedirs(self.sp.paths.state_dir, mode=0o755, exist_ok=True)
+            try:
+                if os.path.getsize(self.sp.paths.log_file) >= MAX_LOG_BYTES:
+                    os.replace(self.sp.paths.log_file, self.sp.paths.log_file + ".1")
+            except FileNotFoundError:
+                pass
             with open(self.sp.paths.log_file, "a", encoding="utf-8") as f:
                 f.write(line)
         except OSError:
@@ -1482,48 +1533,56 @@ class Service:
 
     def _action(self, method, args):
         if method == "SetSystemEnvironment":
-            risky = self.sp.check_env_request(dict(args[0]), list(args[1]), list(args[2]))
-            return ACTION_ENV_RISKY if risky else ACTION_ENV
+            return self.sp.env_action(dict(args[0]), list(args[1]), list(args[2]))
         if method not in STATIC_ACTIONS:
-            raise Invalid("unknown method %s" % method)
+            raise Invalid("unknown method %s" % (_trunc(method),))
         return STATIC_ACTIONS[method]
 
     def _work(self, sender, method, args, invocation):
         from gi.repository import GLib
         uid = pid = "?"
         action = None
+        authed = False
         try:
             pid, uid = self._caller(sender)
             action = self._action(method, args)
             if action != ACTION_READ:
                 who = agent_in_tree(pid, self.stop_pid)
                 if who is not None:
-                    self.log(uid, pid, method, args, "refused (automation session, pid %s)" % who)
+                    self._warn_preauth(uid, pid, method, "refused (automation session, pid %s)" % who)
                     return self._finish(invocation, error=("AutomationSession", AGENT_WORDS % who))
             verdict, why = self.authority.check(sender, action, action != ACTION_READ)
             if verdict != "yes":
                 if action != ACTION_READ:
-                    self.log(uid, pid, method, args, verdict)
+                    self._warn_preauth(uid, pid, method, verdict)
                 return self._finish(invocation, error=("Dismissed" if verdict == "dismissed" else "NotAuthorized",
                                                        why or "not authorized"))
+            authed = True
             value = self._do(method, args)
             if action != ACTION_READ:
                 self.log(uid, pid, method, args, "done")
                 self.changed(method)
             return self._finish(invocation, value=value)
         except Invalid as e:
-            if action and action != ACTION_READ:
+            if authed and action and action != ACTION_READ:
                 self.log(uid, pid, method, args, "invalid: %s" % e)
+            elif not authed:
+                self._warn_preauth(uid, pid, method, "invalid: %s" % e)
             return self._finish(invocation, error=("Invalid", str(e)))
         except Changed as e:
-            self.log(uid, pid, method, args, "changed: %s" % e)
+            if authed:
+                self.log(uid, pid, method, args, "changed: %s" % e)
             return self._finish(invocation, error=("Changed", str(e)))
         except Failed as e:
-            self.log(uid, pid, method, args, "failed: %s" % str(e).splitlines()[0])
+            if authed:
+                self.log(uid, pid, method, args, "failed: %s" % (str(e).splitlines() or [""])[0][:200])
             self.changed(method)
             return self._finish(invocation, error=("Failed", str(e)))
         except Exception as e:                         # never leave a caller hanging
-            self.log(uid, pid, method, args, "error: %r" % e)
+            if authed:
+                self.log(uid, pid, method, args, "error: %s" % repr(e)[:200])
+            else:
+                self._warn_preauth(uid, pid, method, "error: %s" % type(e).__name__)
             return self._finish(invocation, error=("Failed", "%s: %s" % (type(e).__name__, e)))
 
     def _do(self, method, a):
@@ -1552,7 +1611,7 @@ class Service:
             return s(json.dumps(sp.mitigations_state()))
         if method == "SetMitigations":
             return s(json.dumps(sp.set_mitigations(bool(a[0]), a[1])))
-        raise Invalid("unknown method %s" % method)
+        raise Invalid("unknown method %s" % (_trunc(method),))
 
     def changed(self, method):
         from gi.repository import GLib

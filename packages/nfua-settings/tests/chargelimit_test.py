@@ -164,7 +164,8 @@ try:
     r, e = try_set(100)
     check("100 %: no limit, said so", e is None and ends() == ["100", "100"] and "charges to 100 %" in r, (r, e))
     log = open(os.path.join(R, "var/lib/nfua-settings/chargelimit-changes.log")).read()
-    check("every request is in the helper's log", "set 80 %" in log and "invalid:" in log and "refused (automation session" in log)
+    check("post-auth requests are in the helper's log; pre-auth refusals are not",
+          "set 80 %" in log and "invalid:" not in log and "refused (automation session" not in log, log[-300:])
     # a driver that refuses the value: said, nothing kept
     os.chmod(chargefix.end_file(R, 1), 0o444)
     if os.access(chargefix.end_file(R, 1), os.W_OK):          # running as root (never here): skip this check

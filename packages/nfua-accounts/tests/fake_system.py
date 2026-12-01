@@ -452,14 +452,14 @@ PK_KEEP = {}
 
 
 def polkit_call(conn, sender, path, iface, method, params, inv):
-    """The stand-in polkit authority for the helper: SB/polkit decides; *.keep-files is asked every time."""
+    """The stand-in polkit authority for the helper: SB/polkit decides; *.keep-files and *.admin-groups are asked every time."""
     subject, action, details, flags, cancel = params.unpack()
     now = time.time()
     forget = os.path.join(SB, "forget-pk")
     if os.path.exists(forget):
         PK_KEEP.clear()
         os.remove(forget)
-    keep = not action.endswith("keep-files")
+    keep = not action.endswith(("keep-files", "admin-groups"))
     if keep and now - PK_KEEP.get(action, 0) < 300:
         ans = "kept"
     else:

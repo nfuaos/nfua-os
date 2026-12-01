@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from nfua_common import paths
@@ -136,6 +137,22 @@ def fetch_nonce(base_url=DEFAULT_BASE_URL, timeout=5.0):
     except (ValueError, OSError) as e:
         raise RuntimeError("Invalid leaderboard nonce response: %s" % e) from e
     return ""
+
+
+def sanitize_share_url(url):
+    """Accept only well-formed https:// URLs with a non-empty host; return '' otherwise."""
+    s = str(url or "").strip()
+    if not s or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in s):
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(s)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() != "https" or not parsed.netloc or not parsed.hostname:
+        return ""
+    if s[:8].lower() != "https://":
+        return ""
+    return "https://" + s[8:]
 
 
 def _normalize_form_factor(form_factor, is_vm=False):
@@ -367,9 +384,7 @@ def submit(result, display_handle="", form_factor=None, base_url=DEFAULT_BASE_UR
         out_pct = fallback_wp
 
     top_pct_label = "Top %d%% in the world" % out_pct
-    share_url = str(resp_data.get("share_url") or "").strip()
-    if share_url and not share_url.startswith(("https://", "http://")):
-        share_url = ""
+    share_url = sanitize_share_url(resp_data.get("share_url"))
 
     updates = {
         "world_percentile": out_pct,

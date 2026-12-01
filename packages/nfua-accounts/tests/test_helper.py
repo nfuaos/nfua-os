@@ -293,11 +293,16 @@ def main():
             t.ok(ok and len(started) == HH.MAX_REQUESTS, "busy: every slot comes back when the work ends", len(started))
 
         def section_polkit():
+            log_path = os.path.join(sb.sb, "helper-state", "changes.log")
+            before_log = open(log_path).read() if os.path.exists(log_path) else ""
             sb.set_polkit("deny")
             t.ok("NotAuthorized" in (err("CreateGroup", "(ss)", ["nope", ""]) or ""), "polkit no: NotAuthorized")
             sb.set_polkit("cancel")
             t.ok("Dismissed" in (err("CreateGroup", "(ss)", ["nope", ""]) or ""), "polkit cancel: Dismissed")
             t.ok("nope" not in sb.db()["groups"], "nothing made")
+            t.ok(err("BogusMethod", None, ()) is not None, "unknown method refused")
+            after_preauth = open(log_path).read() if os.path.exists(log_path) else ""
+            t.eq(after_preauth, before_log, "X-2: pre-auth refusals (polkit deny/cancel, unknown method) do not append to changes.log")
             sb.set_polkit("allow")
             call("CreateGroup", "(ss)", ["kept1", ""])
             sb.set_polkit("deny", forget=False)
@@ -307,6 +312,108 @@ def main():
             calls = open(os.path.join(sb.sb, "calls.log")).read()
             t.ok("polkit io.github.nfuaos.accounts.groups" in calls and "polkit %s." % OLD_PREFIX not in calls,
                  "the helper asks polkit for the new action ids")
+
+        def section_admin_groups():
+            """C-2: root-equivalent / privileged groups route to non-cached .admin-groups, ordinary groups to .groups."""
+            import fakedb
+            db = sb.db()
+            next_gid = 900
+            for g in ("disk", "shadow", "docker", "admin", "lxd", "libvirt", "kvm"):
+                if g not in db["groups"]:
+                    db["groups"][g] = {"gid": next_gid, "members": []}
+                    next_gid += 1
+            if "ordinary" not in db["groups"]:
+                db["groups"]["ordinary"] = {"gid": 1500, "members": []}
+            sb.put_db(db)
+            fakedb.save(sb.sb, db)
+
+            # Ordinary group uses cached .groups
+            sb.clear_calls()
+            sb.set_polkit("allow")
+            call("SetMembers", "(sasas)", ["ordinary", ["anna"], []])
+            t.ok(any("polkit io.github.nfuaos.accounts.groups" in c for c in sb.calls()),
+                 "C-2: ordinary group SetMembers uses .groups")
+            sb.set_polkit("deny", forget=False)
+            call("SetMembers", "(sasas)", ["ordinary", [], ["anna"]])
+            t.ok("anna" not in sb.db()["groups"]["ordinary"]["members"],
+                 "C-2: ordinary group SetMembers uses cached .groups")
+
+            # While .groups is still cached, SetMembers on sudo/disk/shadow/docker/root must ask .admin-groups and fail under deny!
+            for g in ("sudo", "disk", "shadow", "docker", "root"):
+                sb.clear_calls()
+                e = err("SetMembers", "(sasas)", [g, ["anna"], []])
+                t.ok("NotAuthorized" in (e or ""), "C-2: %s does not reuse cached .groups grant" % g, e)
+                t.ok(any("polkit io.github.nfuaos.accounts.admin-groups" in c for c in sb.calls()),
+                     "C-2: %s routed to io.github.nfuaos.accounts.admin-groups" % g, sb.calls())
+
+            # Allowing once on docker must NOT cache .admin-groups for a second call
+            sb.clear_calls()
+            sb.set_polkit("allow")
+            call("SetMembers", "(sasas)", ["docker", ["anna"], []])
+            t.ok("anna" in sb.db()["groups"]["docker"]["members"], "C-2: docker add allowed with auth")
+            sb.set_polkit("deny", forget=False)
+            e = err("SetMembers", "(sasas)", ["docker", [], ["anna"]])
+            t.ok("NotAuthorized" in (e or ""), "C-2: docker remove asks again (auth_admin, not cached)", e)
+            sb.set_polkit("allow")
+            call("SetMembers", "(sasas)", ["docker", [], ["anna"]])
+
+        def section_newline_and_log():
+            """X-3: trailing newline rejection; X-2: truncation, newline escaping, log rotation."""
+            sys.path.insert(0, os.path.join(ROOT, "helper"))
+            import accounts_helper as HH
+            sb.set_polkit("allow")
+            for bad in ("anna\n", "gamers\n", "sudo\n", "alice\n"):
+                try:
+                    HH.Accounts(HH.Paths()).name(bad)
+                    t.ok(False, "X-3: Accounts.name rejected %r" % bad)
+                except HH.Invalid:
+                    t.ok(True, "X-3: Accounts.name rejected %r" % bad)
+            t.ok("Invalid" in (err("CreateGroup", "(ss)", ["badgrp\n", ""]) or ""), "X-3: CreateGroup rejects trailing newline")
+            t.ok("badgrp\n" not in sb.db()["groups"], "X-3: badgrp\\n not created")
+            t.ok("Invalid" in (err("SetMembers", "(sasas)", ["gamers\n", ["anna"], []]) or ""), "X-3: SetMembers group rejects trailing newline")
+            t.ok("Invalid" in (err("SetMembers", "(sasas)", ["sudo", ["anna\n"], []]) or ""), "X-3: SetMembers user rejects trailing newline")
+            t.ok("Invalid" in (err("DeleteGroup", "(s)", ["gamers\n"]) or ""), "X-3: DeleteGroup rejects trailing newline")
+            t.ok("Invalid" in (err("RenameGroup", "(ss)", ["gamers", "newgrp\n"]) or ""), "X-3: RenameGroup rejects trailing newline")
+            t.ok("Invalid" in (err("ExpirePassword", "(sb)", ["anna\n", True]) or ""), "X-3: ExpirePassword rejects trailing newline")
+            t.ok("Invalid" in (err("KeepFiles", "(ss)", ["anna\n", "alice"]) or ""), "X-3: KeepFiles rejects trailing newline")
+
+            # X-2: Accounts.name error truncates caller input to 40 chars
+            huge = "A" * 200
+            try:
+                HH.Accounts(HH.Paths()).name(huge)
+                t.ok(False, "X-2: Accounts.name rejected huge string")
+            except HH.Invalid as exc:
+                t.ok("A" * 40 in str(exc) and "A" * 41 not in str(exc),
+                     "X-2: Accounts.name error truncates caller value to 40 chars", str(exc))
+
+            # X-2: Service.log truncates caller values (no tuple slicing bug), escapes newlines, and rotates
+            import threading
+            svc = HH.Service.__new__(HH.Service)
+            paths = HH.Paths()
+            paths.state_dir = os.path.join(WORK, "log-test-state")
+            svc.acc = HH.Accounts(paths)
+            svc._log_lock = threading.Lock()
+            svc.gate = False
+            svc.authority = types.SimpleNamespace(check=lambda s, a: ("no", "not authorized"))
+            svc._finish = lambda inv, value=None, error=None: error
+            svc._caller = lambda s: (1234, 1000)
+            svc._work(None, "BogusMethod", ("x" * 100,), None)
+            svc._work(None, "CreateGroup", ("x" * 100, ""), None)
+            t.ok(not os.path.exists(paths.log_file), "X-2: direct pre-auth refusals do not create or append to changes.log")
+            svc.log(1000, 42, "CreateGroup", ["X" * 150, "line1\nline2\rline3"], "bad\nresult")
+            lines = open(paths.log_file, encoding="utf-8").read().splitlines()
+            t.eq(len(lines), 1, "X-2: one log call writes exactly one line even with newlines in args/result")
+            t.ok("X" * 40 in lines[0] and "X" * 41 not in lines[0],
+                 "X-2: Service.log truncates caller arg to 40 chars", lines[0])
+            t.ok("\\n" in lines[0] and "bad\\nresult" in lines[0],
+                 "X-2: Service.log escapes newlines in result", lines[0])
+
+            # Rotation at LOG_MAX_BYTES
+            with open(paths.log_file, "w", encoding="utf-8") as f:
+                f.write("z" * HH.LOG_MAX_BYTES)
+            svc.log(1000, 42, "CreateGroup", ["short", ""], "done")
+            t.ok(os.path.isfile(paths.log_file + ".1"), "X-2: changes.log rotates to changes.log.1 at LOG_MAX_BYTES")
+            t.ok(os.path.getsize(paths.log_file) < 500, "X-2: new changes.log starts small after rotation")
 
         def section_old_name():
             old_name = OLD_PREFIX + ".Accounts1"
@@ -321,6 +428,8 @@ def main():
                      "the old object path / interface is not served any more")
 
         def section_gate():
+            log_path = os.path.join(sb.sb, "helper-state", "changes.log")
+            before_log = open(log_path).read() if os.path.exists(log_path) else ""
             code = ("import sys; sys.path[:0]=%r; import accounts as A; from gi.repository import GLib\n"
                     "b=A.Bus()\n"
                     "try:\n b.call('io.github.nfuaos.Accounts1','/io/github/nfuaos/Accounts1','io.github.nfuaos.Accounts1',"
@@ -332,8 +441,8 @@ def main():
                 t.ok("AutomationSession" in p.stdout, "a caller with %s is refused by the helper itself" % k,
                      p.stdout + p.stderr[-200:])
             t.ok("fromclaude" not in sb.db()["groups"], "nothing made for it")
-            log = open(os.path.join(sb.sb, "helper-state", "changes.log")).read()
-            t.ok("refused (automation session" in log, "the refusal is in the helper's log")
+            after_log = open(log_path).read() if os.path.exists(log_path) else ""
+            t.eq(after_log, before_log, "X-2: pre-auth automation refusals are not appended to changes.log")
 
         def section_changes():
             ch = C.Changes(bus)
@@ -350,7 +459,7 @@ def main():
             t.raises(C.Refused, lambda: ch.must_change("alice", True), "changes: must-change on alice refused")
 
         for fn in (section_basic, section_admins, section_flags, section_keep, section_keep_links, section_keep_order,
-                   section_busy, section_polkit,
+                   section_busy, section_polkit, section_admin_groups, section_newline_and_log,
                    section_old_name, section_gate,
                    section_changes):
             t.section(fn)
@@ -404,9 +513,27 @@ def main():
             for (obj, name), fn in saved.items():
                 setattr(obj, name, fn)
         t.eq((rc, asked), (0, ["io.github.nfuaos.Accounts1"]), "the helper's main() requests only the new bus name")
-        pol = open(os.path.join(ROOT, "system", "io.github.nfuaos.accounts.policy")).read()
-        t.ok(all('action id="io.github.nfuaos.accounts.%s"' % a in pol for a in ("groups", "user-flags", "keep-files")),
+        import xml.etree.ElementTree as ET
+        pol_path = os.path.join(ROOT, "system", "io.github.nfuaos.accounts.policy")
+        pol = open(pol_path).read()
+        t.ok(all('action id="io.github.nfuaos.accounts.%s"' % a in pol
+                 for a in ("groups", "admin-groups", "user-flags", "keep-files")),
              "the polkit file defines the new action ids")
+        tree_pol = ET.parse(pol_path)
+        actions_xml = {}
+        for act in tree_pol.findall(".//action"):
+            defs = act.find("defaults")
+            actions_xml[act.attrib.get("id")] = {
+                tag: (defs.findtext(tag) if defs is not None else None)
+                for tag in ("allow_any", "allow_inactive", "allow_active")
+            }
+        want_xml = {
+            "io.github.nfuaos.accounts.groups": {"allow_any": "auth_admin", "allow_inactive": "auth_admin", "allow_active": "auth_admin_keep"},
+            "io.github.nfuaos.accounts.admin-groups": {"allow_any": "auth_admin", "allow_inactive": "auth_admin", "allow_active": "auth_admin"},
+            "io.github.nfuaos.accounts.user-flags": {"allow_any": "auth_admin", "allow_inactive": "auth_admin", "allow_active": "auth_admin_keep"},
+            "io.github.nfuaos.accounts.keep-files": {"allow_any": "auth_admin", "allow_inactive": "auth_admin", "allow_active": "auth_admin"},
+        }
+        t.eq(actions_xml, want_xml, "C-2: policy XML actions and non-cached auth_admin defaults verified")
         svc = open(os.path.join(ROOT, "system", "io.github.nfuaos.Accounts1.service")).read()
         t.ok(exe in svc and "User=root" in svc,
              "activation file runs the root-owned copy, not the repo")

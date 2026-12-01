@@ -20,7 +20,8 @@ against it. Every file goes through the category's Fence.
 Gates before polkit: a caller with an automation-session variable in its environment or a parent's is
 refused (fail closed when agent prefixes cannot be loaded, a process cannot be read, or the parent chain is
 deeper than 128 levels). At most 16 requests are worked at once; one more is answered Busy at once (no thread
-flood). Every request is logged in /var/lib/nfua-cleanup/changes.log.
+flood). Authenticated actions are logged in /var/lib/nfua-cleanup/changes.log (capped and rotated); pre-auth
+refusals are not written to the state log file.
 """
 
 import json
@@ -48,6 +49,10 @@ MAX_REQUESTS = 16               # requests in work at once (each may wait minute
 ANCESTOR_DEPTH = 128            # parent processes walked for the automation gate; a deeper chain is refused (fail closed)
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 OPTION_KEYS = {"journal": {"vacuum_size", "vacuum_time"}, "snaps": {"revisions"}, "kernels": {"versions"}}
+MAX_CATEGORY_LEN = 64
+MAX_OPTIONS_LEN = 32768
+LOG_MAX_BYTES = 256 * 1024
+STDERR_REFUSAL_INTERVAL = 5.0
 
 XML = """
 <node>
@@ -109,10 +114,19 @@ class Invalid(Exception):
     pass
 
 
+def _short(val, limit=40):
+    """Truncate a caller-supplied value before formatting into logs or errors."""
+    return str(val)[:limit]
+
+
 def check_request(category, options_text):
     """(category object, options dict) or Invalid. Only known ids, only that category's keys."""
-    if not isinstance(category, str) or category not in system.BY_ID:
-        raise Invalid("unknown category %r" % (category,))
+    if not isinstance(category, str) or len(category) > MAX_CATEGORY_LEN or category not in system.BY_ID:
+        raise Invalid("unknown category %r" % (_short(category),))
+    if options_text is not None and not isinstance(options_text, str):
+        raise Invalid("options are not JSON")
+    if options_text and len(options_text) > MAX_OPTIONS_LEN:
+        raise Invalid("options are too large")
     try:
         opts = json.loads(options_text or "{}")
     except ValueError:
@@ -122,7 +136,10 @@ def check_request(category, options_text):
     allowed = OPTION_KEYS.get(category, set())
     extra = set(opts) - allowed
     if extra:
-        raise Invalid("%s takes no option %s" % (category, ", ".join(sorted(extra))))
+        bad = ", ".join("%r" % (_short(k),) for k in sorted(extra)[:10])
+        if len(extra) > 10:
+            bad += ", ..."
+        raise Invalid("%s takes no option %s" % (category, bad))
     for k in ("revisions", "versions"):
         if k in opts and (not isinstance(opts[k], list) or not all(isinstance(x, str) and len(x) < 100
                                                                   for x in opts[k]) or len(opts[k]) > 100):
@@ -131,7 +148,7 @@ def check_request(category, options_text):
         try:
             system.Journal.option_args(opts or None)
         except ValueError as e:
-            raise Invalid(str(e))
+            raise Invalid(_short(e, 200))
     return system.BY_ID[category], opts
 
 
@@ -203,17 +220,42 @@ class Service:
         self.busy = 0
         self.last = time.monotonic()
         self.one = threading.Lock()                       # one clean at a time
+        self._log_lock = threading.Lock()
+        self._last_refusal_log = 0.0
         self.slots = threading.BoundedSemaphore(MAX_REQUESTS)
         info = Gio.DBusNodeInfo.new_for_xml(XML)
         self.reg = conn.register_object(OBJ, info.interfaces[0], self._call, None, None)
 
     def log(self, uid, pid, method, args, result):
-        line = "%s uid=%s pid=%s %s %s -> %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), uid, pid, method,
-                                                    json.dumps(args, default=str)[:400], result)
+        safe_method = _short(method).replace("\n", " ").replace("\r", " ")
+        safe_args = json.dumps(args, default=str)[:400].replace("\n", " ").replace("\r", " ")
+        safe_res = _short(result, 400).replace("\n", " ").replace("\r", " ")
+        line = "%s uid=%s pid=%s %s %s -> %s\n" % (
+            time.strftime("%Y-%m-%dT%H:%M:%S"), uid, pid, safe_method, safe_args, safe_res)
+        path = os.path.join(self.state_dir, "changes.log")
         try:
-            os.makedirs(self.state_dir, mode=0o755, exist_ok=True)
-            with open(os.path.join(self.state_dir, "changes.log"), "a", encoding="utf-8") as f:
-                f.write(line)
+            with self._log_lock:
+                os.makedirs(self.state_dir, mode=0o755, exist_ok=True)
+                try:
+                    if os.path.getsize(path) >= LOG_MAX_BYTES:
+                        os.replace(path, path + ".1")
+                except OSError:
+                    pass
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(line)
+        except OSError:
+            pass
+
+    def _log_refusal(self, uid, pid, method, reason):
+        now = time.monotonic()
+        with self._log_lock:
+            if now - self._last_refusal_log < STDERR_REFUSAL_INTERVAL:
+                return
+            self._last_refusal_log = now
+        safe_reason = _short(reason, 200).replace("\n", " ").replace("\r", " ")
+        try:
+            print("nfua-cleanup-helper: uid=%s pid=%s %s -> %s" % (uid, pid, _short(method), safe_reason),
+                  file=sys.stderr, flush=True)
         except OSError:
             pass
 
@@ -237,7 +279,7 @@ class Service:
         except Exception as e:                            # no thread: the slot back, the caller answered
             self.slots.release()
             self.busy -= 1
-            invocation.return_dbus_error(ERR + "Failed", "could not start the request: %s" % e)
+            invocation.return_dbus_error(ERR + "Failed", "could not start the request: %s" % _short(e, 200))
 
     def _slot(self, sender, method, args, invocation):
         try:
@@ -261,27 +303,32 @@ class Service:
     def _work(self, sender, method, args, invocation):
         from gi.repository import GLib
         uid = pid = "?"
+        authed = False
         try:
             if method == "GetInfo":
                 return self._finish(invocation, GLib.Variant("(s)", (json.dumps(
                     {"version": VERSION, "categories": [c.id for c in system.CATEGORIES]}),)))
             if method not in ("Authorize", "Clean"):
-                return self._finish(invocation, error=("Invalid", "unknown method %s" % method))
+                return self._finish(invocation, error=("Invalid", "unknown method %r" % (_short(method),)))
             pid, uid = self._caller(sender)
             who = automation_in_tree(pid, self.stop_pid)
             if who is not None:
-                self.log(uid, pid, method, args, "refused (automation session, pid %s)" % who)
+                self._log_refusal(uid, pid, method, "refused (automation session, pid %s)" % who)
                 return self._finish(invocation, error=("AutomationSession", automation_words(who)))
             if method == "Clean":
                 cat, opts = check_request(*args)              # before the password prompt: no prompt for nonsense
             verdict, why = self.authority.check(sender, ACTION, True)
+            authed = (verdict == "yes")
             if method == "Authorize":
-                self.log(uid, pid, method, args, verdict)
+                if authed:
+                    self.log(uid, pid, method, args, verdict)
+                else:
+                    self._log_refusal(uid, pid, method, "auth %s" % _short(verdict))
                 if verdict == "dismissed":
                     return self._finish(invocation, error=("Dismissed", why))
-                return self._finish(invocation, GLib.Variant("(b)", (verdict == "yes",)))
-            if verdict != "yes":
-                self.log(uid, pid, method, args, verdict)
+                return self._finish(invocation, GLib.Variant("(b)", (authed,)))
+            if not authed:
+                self._log_refusal(uid, pid, method, "auth %s" % _short(verdict))
                 return self._finish(invocation, error=("Dismissed" if verdict == "dismissed" else "NotAuthorized",
                                                        why or "not authorized"))
             with self.one:
@@ -290,11 +337,15 @@ class Service:
                                                                                  len(res.problems)))
             return self._finish(invocation, GLib.Variant("(s)", (json.dumps(res.json()),)))
         except Invalid as e:
-            self.log(uid, pid, method, args, "invalid: %s" % e)
+            self._log_refusal(uid, pid, method, "invalid: %s" % _short(e, 200))
             return self._finish(invocation, error=("Invalid", str(e)))
         except Exception as e:                                # never leave a caller hanging
-            self.log(uid, pid, method, args, "error: %r" % e)
-            return self._finish(invocation, error=("Failed", "%s: %s" % (type(e).__name__, e)))
+            msg = "%s: %r" % (type(e).__name__, _short(e, 200))
+            if authed:
+                self.log(uid, pid, method, args, "error: %s" % msg)
+            else:
+                self._log_refusal(uid, pid, method, "error: %s" % msg)
+            return self._finish(invocation, error=("Failed", "%s: %s" % (type(e).__name__, _short(e, 200))))
 
     def idle_check(self):
         if self.busy == 0 and time.monotonic() - self.last > self.idle:
