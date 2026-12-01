@@ -6,9 +6,10 @@
 
 ### A fast, classic-feel Linux desktop built on X11 for zero-latency gaming, native hardware benchmarking, and total user control.
 
-**[Website &amp; Downloads](https://nfuaos.org)** · **[Watch Launch Video](https://youtu.be/ZPqpgnPlBuI)** · **[NFUA-IDX v3.0 Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord Community](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
+**[Website &amp; Downloads](https://nfuaos.org)** · **[All 84 Apps](https://nfuaos.org/inside)** · **[Patch Notes](https://nfuaos.org/patches)** · **[Launch Video](https://youtu.be/ZPqpgnPlBuI)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
 [![Release](https://img.shields.io/github/v/release/nfuaos/nfua-os?label=release&style=flat-square&color=1f6feb)](https://github.com/nfuaos/nfua-os/releases/latest)
+[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%201.1-0ea5e9?style=flat-square)](https://nfuaos.org/patches)
 [![License](https://img.shields.io/badge/license-Unlicense%20%2F%20GPL--2.0-2ea043?style=flat-square)](LICENSE)
 [![Base](https://img.shields.io/badge/base-Ubuntu%2026.04%20LTS-e95420?style=flat-square)](https://ubuntu.com)
 [![Desktop](https://img.shields.io/badge/desktop-Xfce%204.20%20%2F%20X11-00a8e8?style=flat-square)](https://xfce.org)
@@ -23,7 +24,7 @@
 </div>
 
 > [!IMPORTANT]
-> **NFUA OS 26.04 Beta 1.1** is a public beta. Try it from a live USB or secondary drive first, and back up important data before installing over an existing system. Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or drop by [Discord](https://nfuaos.org/discord).
+> **NFUA OS 26.04 Beta 1.1** is a public beta ([read the visual Patch Notes](https://nfuaos.org/patches)). Try it from a live USB or secondary drive first, and back up important data before installing over an existing system. Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or drop by [Discord](https://nfuaos.org/discord).
 
 ---
 
