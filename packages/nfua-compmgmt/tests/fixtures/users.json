@@ -1,0 +1,11 @@
+{"login_defs": {"UID_MIN": 1000, "UID_MAX": 60000},
+ "passwd": ["root:x:0:0:root:/root:/bin/bash",
+            "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin",
+            "syslog:x:102:102::/nonexistent:/usr/sbin/nologin",
+            "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin",
+            "alice:x:1000:1000:Alice Example,,,:/home/alice:/bin/bash",
+            "bob:x:1001:1001:Bob Example,,,:/home/bob:/bin/bash",
+            "kiosk:x:1002:1002:Kiosk:/home/kiosk:/usr/sbin/nologin"],
+ "group": ["root:x:0:", "daemon:x:1:", "adm:x:4:syslog,alice", "sudo:x:27:alice",
+           "syslog:x:102:", "nogroup:x:65534:", "alice:x:1000:", "bob:x:1001:", "kiosk:x:1002:",
+           "lpadmin:x:122:alice", "sambashare:x:132:alice,bob", "plugdev:x:46:alice,bob"]}

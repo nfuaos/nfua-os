@@ -1,0 +1,235 @@
+{
+ "base": "9627b00",
+ "rows": [
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-clock\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-clock.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-clock.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-clock.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-clock.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-clock.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-clock.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-clock.png\ninstalled <home>/.local/share/applications/nfua-clock.desktop\ninstalled <home>/.config/autostart/nfua-clock.desktop\n",
+   {
+    ".config/autostart/nfua-clock.desktop": [
+     "file",
+     "644",
+     "d32a64bd5da688c266d03f64d5cb6a5ec95a46fba2e6c8c6f0039ead6ba53103"
+    ],
+    ".config/nfua/clock/install-state.json": [
+     "file",
+     "664",
+     "13a28909b380c936615248a3d0bed61fb9b91b15d2124e6bc708d24102ba6ae7"
+    ],
+    ".local/bin/nfua-clock": [
+     "file",
+     "755",
+     "0531002206ffb10602988b61ea23f0a58426df4150c0e5125c24afa0352775e9"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ],
+    ".local/share/applications/nfua-clock.desktop": [
+     "file",
+     "644",
+     "a5712816fc58a5de7d73cd8fe60ac9fb9d238c17211ce12a34a68999a2b1a8f3"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "f429847350e3db2a63b97f3369a04ecb4c744c787cf339990e7204e68c4cee3a"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "910c9fe6ea1348b14e48902b6b7f223dcd20347b9ecee800cd119787fb1273a2"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "9a233119cebb4ef0ab8adb38c2cbe0d07e294be9295ff11a0f38924d4ea0e236"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "5d97c303be69684c62083616df2414de5c479a5d10e6bc74a382543a2a87e48a"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "630c741d1622380e18d3723681cc2167f4b3f19284f48eab248b340d15761b53"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "7f7e3e431fdcd8109f4b62fa0c27d647db2b232f99a111619f0ad37e7537308b"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "1b3e49374cc0e796d23fa5fb9bcc99024b8c178fc66f46531608d3e032c65afb"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "cache"
+    ]
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "installed  <home>/.local/bin/nfua-clock\ninstalled  <home>/.local/share/icons/hicolor/16x16/apps/nfua-clock.png\ninstalled  <home>/.local/share/icons/hicolor/24x24/apps/nfua-clock.png\ninstalled  <home>/.local/share/icons/hicolor/32x32/apps/nfua-clock.png\ninstalled  <home>/.local/share/icons/hicolor/48x48/apps/nfua-clock.png\ninstalled  <home>/.local/share/icons/hicolor/64x64/apps/nfua-clock.png\ninstalled  <home>/.local/share/icons/hicolor/128x128/apps/nfua-clock.png\ninstalled  <home>/.local/share/icons/hicolor/256x256/apps/nfua-clock.png\ninstalled  <home>/.local/share/applications/nfua-clock.desktop\ninstalled  <home>/.config/autostart/nfua-clock.desktop\n",
+   {
+    ".config/autostart/nfua-clock.desktop": [
+     "file",
+     "644",
+     "d32a64bd5da688c266d03f64d5cb6a5ec95a46fba2e6c8c6f0039ead6ba53103"
+    ],
+    ".config/nfua/clock/install-state.json": [
+     "file",
+     "664",
+     "13a28909b380c936615248a3d0bed61fb9b91b15d2124e6bc708d24102ba6ae7"
+    ],
+    ".local/bin/nfua-clock": [
+     "file",
+     "755",
+     "0531002206ffb10602988b61ea23f0a58426df4150c0e5125c24afa0352775e9"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ],
+    ".local/share/applications/nfua-clock.desktop": [
+     "file",
+     "644",
+     "a5712816fc58a5de7d73cd8fe60ac9fb9d238c17211ce12a34a68999a2b1a8f3"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "f429847350e3db2a63b97f3369a04ecb4c744c787cf339990e7204e68c4cee3a"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "910c9fe6ea1348b14e48902b6b7f223dcd20347b9ecee800cd119787fb1273a2"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "9a233119cebb4ef0ab8adb38c2cbe0d07e294be9295ff11a0f38924d4ea0e236"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "5d97c303be69684c62083616df2414de5c479a5d10e6bc74a382543a2a87e48a"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "630c741d1622380e18d3723681cc2167f4b3f19284f48eab248b340d15761b53"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "7f7e3e431fdcd8109f4b62fa0c27d647db2b232f99a111619f0ad37e7537308b"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "1b3e49374cc0e796d23fa5fb9bcc99024b8c178fc66f46531608d3e032c65afb"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "cache"
+    ]
+   }
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-clock\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-clock.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-clock.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-clock.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-clock.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-clock.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-clock.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-clock.png\ninstalled <home>/.local/share/applications/nfua-clock.desktop\ninstalled <home>/.config/autostart/nfua-clock.desktop\n",
+   {
+    ".config/autostart/nfua-clock.desktop": [
+     "file",
+     "644",
+     "d32a64bd5da688c266d03f64d5cb6a5ec95a46fba2e6c8c6f0039ead6ba53103"
+    ],
+    ".config/nfua/clock/install-state.json": [
+     "file",
+     "664",
+     "13a28909b380c936615248a3d0bed61fb9b91b15d2124e6bc708d24102ba6ae7"
+    ],
+    ".local/bin/nfua-clock": [
+     "file",
+     "755",
+     "0531002206ffb10602988b61ea23f0a58426df4150c0e5125c24afa0352775e9"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ],
+    ".local/share/applications/nfua-clock.desktop": [
+     "file",
+     "644",
+     "a5712816fc58a5de7d73cd8fe60ac9fb9d238c17211ce12a34a68999a2b1a8f3"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "f429847350e3db2a63b97f3369a04ecb4c744c787cf339990e7204e68c4cee3a"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "910c9fe6ea1348b14e48902b6b7f223dcd20347b9ecee800cd119787fb1273a2"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "9a233119cebb4ef0ab8adb38c2cbe0d07e294be9295ff11a0f38924d4ea0e236"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "5d97c303be69684c62083616df2414de5c479a5d10e6bc74a382543a2a87e48a"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "630c741d1622380e18d3723681cc2167f4b3f19284f48eab248b340d15761b53"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "7f7e3e431fdcd8109f4b62fa0c27d647db2b232f99a111619f0ad37e7537308b"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-clock.png": [
+     "file",
+     "644",
+     "1b3e49374cc0e796d23fa5fb9bcc99024b8c178fc66f46531608d3e032c65afb"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "cache"
+    ]
+   }
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-clock\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-clock.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-clock.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-clock.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-clock.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-clock.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-clock.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-clock.png\nremoved <home>/.local/share/applications/nfua-clock.desktop\nremoved <home>/.config/autostart/nfua-clock.desktop\n",
+   {
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ]
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   1,
+   "not installed\n",
+   {
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ]
+   }
+  ]
+ ]
+}

@@ -1,0 +1,17 @@
+# packaging/package.toml of Backup and Restore (contract K2). Staged by `install.py --system --destdir DIR`.
+# Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-backup"
+summary = "Versioned backups of files and settings to a drive or folder, restore by date"
+description = """Backup and Restore of the NFUA desktop: versioned backups of the user's files and
+settings to any folder or drive (USB, a second disk, a network share), incremental by hard
+links so every version is complete, keep rules for older versions, an optional schedule (off
+until the user turns it on; a user timer), and restore of single files, folders or the
+settings of a chosen date. The optional encrypted type keeps a restic repository with the
+password in the keyring. Run it as nfua-backup."""
+section = "admin"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "rsync"]
+recommends = ["restic", "libsecret-tools", "udisks2", "libnotify-bin", "systemd"]
+version = "auto"
+main = "nfua_backup/__init__.py"

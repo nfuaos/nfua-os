@@ -1,0 +1,126 @@
+/* The LIGHT look of the taskbar (theme mode "light", ~/.config/nfua/shell/theme.json key "shell").
+   Loaded on top of style.css only in light mode: the same colour names with their light values,
+   and the dark twins of the white glyph pictures. Light taskbar: light grey bar,
+   black text and glyphs. Your own ~/.config/nfua/taskbar/style.css still wins over both. */
+
+@define-color bar_bg         #cccccc;
+@define-color bar_edge       #9a9a9a;
+@define-color hover_bg       #e0e0e0;
+@define-color press_bg       #b2b2b2;
+@define-color run_bg         #ececec;
+@define-color run_line       #555555;
+@define-color run_mark       #3c3c3c;
+@define-color progress_fill  #73bf81;
+@define-color progress_paused #f5d377;
+@define-color progress_error  #eb7f88;
+@define-color w11_paused     #fcb900;
+@define-color w11_error      #e81123;
+/* tasks.progress_look (fill / paused / error) */
+@define-color pw_fill   #107c10;
+@define-color pw_paused #8a6a00;
+@define-color pw_error  #c50f1f;
+@define-color pb_fill   #0e6b0e;
+@define-color pb_paused #7a5c00;
+@define-color pb_error  #a80000;
+@define-color pp_fill   #107c10;
+@define-color pp_paused #8a6a00;
+@define-color pp_error  #c50f1f;
+@define-color pe_fill   #107c10;
+@define-color pe_paused #8a6a00;
+@define-color pe_error  #c50f1f;
+@define-color pi_fill   #0e6b0e;
+@define-color pi_paused #7a5c00;
+@define-color pi_error  #a80000;
+@define-color pe_track   #ffffff;
+@define-color run_hover      #ffffff;
+@define-color run_press      #d6d6d6;
+@define-color active_bg      #9fcdf0;
+@define-color active_line    #005a9e;
+@define-color active_hover   #bcdcf5;
+@define-color active_press   #84bfec;
+@define-color alert_bg       #f5a45b;
+@define-color alert_line     #8f3a00;
+@define-color popup_bg       #f2f2f2;
+@define-color popup_edge     #999999;
+@define-color popup_hover    #d0d0d0;
+@define-color popup_sel      #bcd9f1;
+@define-color flyout_bg      #eeeeee;
+@define-color flyout_edge    #7a7a7a;
+@define-color dialog_bg      #f0f0f0;
+@define-color line           #b4b4b4;
+@define-color mid_line       #6e6e6e;
+@define-color track          #767676;
+@define-color tooltip_edge   #767676;
+@define-color text           #000000;
+@define-color strong         #000000;
+@define-color glyph          #000000;
+@define-color battery_low      #9a6b00;
+@define-color battery_critical #c4231a;
+@define-color veil           #000000;
+@define-color on_accent      #ffffff;
+@define-color soft_text      #333333;
+@define-color soft_text2     #404040;
+@define-color dim_text       #575757;
+@define-color hint_text      #575757;
+@define-color heading_text   #505050;
+@define-color faint_text     #5f5f5f;
+@define-color disabled_text  #6d6d6d;
+@define-color link           #005a9e;
+@define-color link_hover     #003e6e;
+@define-color note           #6b4e00;
+@define-color error          #a80000;
+@define-color accent         #0078d7;
+@define-color accent_fill    #0067c0;
+@define-color accent_edge    #005a9e;
+@define-color close_hover    #c42b1c;
+@define-color meter          #1f7a2c;
+@define-color tile_bg        #ffffff;
+@define-color tile_hover     #d8d8d8;
+@define-color tile_on        #8cc4ee;
+@define-color tile_on_hover  #b0d7f5;
+@define-color button_bg      #dddddd;
+@define-color button_edge    #8c8c8c;
+@define-color button_hover   #c5e1f7;
+@define-color button_press   #9dcdf2;
+@define-color button2_bg     #c8c8c8;
+@define-color button2_press  #a8a8a8;
+@define-color entry_bg       #ffffff;
+@define-color search_bg      #ffffff;
+@define-color search_edge    #c8c8c8;
+@define-color search_text    #555555;
+@define-color badge_bg       #0063b1;
+@define-color badge_text     #ffffff;
+@define-color w11_bg         #eeeeee;
+@define-color w11_edge       #d9d9d9;
+@define-color w11_hover      #e0e0e0;
+@define-color w11_press      #e6e6e6;
+@define-color w11_active     #e3e3e3;
+@define-color w11_pill       #767676;
+@define-color w11_accent     #005fb8;
+@define-color accent_bar     #0b3b66;
+@define-color acc_line       #000000;
+
+
+.bar .grip { background-image: url("icons/light/grip.png"), linear-gradient(@bar_edge, @bar_edge); }
+.bar.edge-left .grip, .bar.edge-right .grip { background-image: url("icons/light/grip-h.png"), linear-gradient(@bar_edge, @bar_edge); }
+.bar .chevron { background-image: url("icons/light/chevron-up.png"), linear-gradient(@bar_edge, @bar_edge); }
+.bar.edge-top .chevron { background-image: url("icons/light/chevron-down.png"), linear-gradient(@bar_edge, @bar_edge); }
+.bar.edge-left .chevron { background-image: url("icons/light/chevron-right.png"), linear-gradient(@bar_edge, @bar_edge); }
+.bar.edge-right .chevron { background-image: url("icons/light/chevron-left.png"), linear-gradient(@bar_edge, @bar_edge); }
+.bar .pager-arrow.up { background-image: url("icons/light/pager-up-16.png"), linear-gradient(@bar_edge, @bar_edge); }
+.bar .pager-arrow.down { background-image: url("icons/light/pager-down-16.png"); }
+.bar.edge-top .pager-arrow.up, .bar.edge-left .pager-arrow.up, .bar.w11 .pager-arrow.up { background-image: url("icons/light/pager-up-16.png"); }
+.bar.edge-top .pager-arrow.down, .bar.edge-left .pager-arrow.down { background-image: url("icons/light/pager-down-16.png"), linear-gradient(@bar_edge, @bar_edge); }
+.bar.w11 .pager-arrow.down { background-image: url("icons/light/pager-down-16.png"); }
+.mixer .mixer-arrow { background-image: url("icons/light/pager-down-16.png"); }
+menu menuitem arrow { color: @text; }                 /* the submenu arrow (the dark look leaves it to the desktop theme) */
+
+/* the modern look */
+.bar.w11 .chevron, .bar.w11 .chevron:hover, .bar.w11 .chevron:active, .bar.w11 .chevron.attention {
+    background-image: url("icons/light/chevron-up.png"); }
+.bar.w11.edge-top .chevron, .bar.w11.edge-top .chevron:hover, .bar.w11.edge-top .chevron:active,
+.bar.w11.edge-top .chevron.attention { background-image: url("icons/light/chevron-down.png"); }
+.bar.w11.edge-left .chevron, .bar.w11.edge-left .chevron:hover, .bar.w11.edge-left .chevron:active,
+.bar.w11.edge-left .chevron.attention { background-image: url("icons/light/chevron-right.png"); }
+.bar.w11.edge-right .chevron, .bar.w11.edge-right .chevron:hover, .bar.w11.edge-right .chevron:active,
+.bar.w11.edge-right .chevron.attention { background-image: url("icons/light/chevron-left.png"); }

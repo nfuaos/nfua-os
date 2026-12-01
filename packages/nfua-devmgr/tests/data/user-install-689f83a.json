@@ -1,0 +1,216 @@
+{
+ "base": "689f83a",
+ "files": [
+  {
+   "home": {},
+   "root": {}
+  },
+  {
+   "home": {
+    ".config/nfua/devmgr/install-state.json": "664 64b5b49203cbc61f",
+    ".local/bin/nfua-devmgr": "755 3a456ce4b4a0f8ab",
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/applications/nfua-devmgr.desktop": "644 a4db3ca18daf8f0e",
+    ".local/share/icons/hicolor/128x128/apps/nfua-devmgr.png": "644 b7efd72bd3f87743",
+    ".local/share/icons/hicolor/16x16/apps/nfua-devmgr.png": "644 1272c45f25bb6379",
+    ".local/share/icons/hicolor/22x22/apps/nfua-devmgr.png": "644 f60777f2af806be7",
+    ".local/share/icons/hicolor/24x24/apps/nfua-devmgr.png": "644 fbab524f8d89d6ff",
+    ".local/share/icons/hicolor/256x256/apps/nfua-devmgr.png": "644 7e0a479c6271d38d",
+    ".local/share/icons/hicolor/32x32/apps/nfua-devmgr.png": "644 a8c4ddc567594c04",
+    ".local/share/icons/hicolor/48x48/apps/nfua-devmgr.png": "644 326b0fd7bcfa4085",
+    ".local/share/icons/hicolor/64x64/apps/nfua-devmgr.png": "644 8a1d9b1810e61672",
+    ".local/share/icons/hicolor/96x96/apps/nfua-devmgr.png": "644 24dabea1cd912385",
+    ".local/share/icons/hicolor/icon-theme.cache": "(cache)"
+   },
+   "root": {}
+  },
+  {
+   "home": {
+    ".config/nfua/devmgr/install-state.json": "664 64b5b49203cbc61f",
+    ".local/bin/nfua-devmgr": "755 3a456ce4b4a0f8ab",
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/applications/nfua-devmgr.desktop": "644 a4db3ca18daf8f0e",
+    ".local/share/icons/hicolor/128x128/apps/nfua-devmgr.png": "644 b7efd72bd3f87743",
+    ".local/share/icons/hicolor/16x16/apps/nfua-devmgr.png": "644 1272c45f25bb6379",
+    ".local/share/icons/hicolor/22x22/apps/nfua-devmgr.png": "644 f60777f2af806be7",
+    ".local/share/icons/hicolor/24x24/apps/nfua-devmgr.png": "644 fbab524f8d89d6ff",
+    ".local/share/icons/hicolor/256x256/apps/nfua-devmgr.png": "644 7e0a479c6271d38d",
+    ".local/share/icons/hicolor/32x32/apps/nfua-devmgr.png": "644 a8c4ddc567594c04",
+    ".local/share/icons/hicolor/48x48/apps/nfua-devmgr.png": "644 326b0fd7bcfa4085",
+    ".local/share/icons/hicolor/64x64/apps/nfua-devmgr.png": "644 8a1d9b1810e61672",
+    ".local/share/icons/hicolor/96x96/apps/nfua-devmgr.png": "644 24dabea1cd912385",
+    ".local/share/icons/hicolor/icon-theme.cache": "(cache)"
+   },
+   "root": {}
+  },
+  {
+   "home": {
+    ".config/nfua/devmgr/install-state.json": "664 64b5b49203cbc61f",
+    ".local/bin/nfua-devmgr": "755 3a456ce4b4a0f8ab",
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/applications/nfua-devmgr.desktop": "644 a4db3ca18daf8f0e",
+    ".local/share/icons/hicolor/128x128/apps/nfua-devmgr.png": "644 b7efd72bd3f87743",
+    ".local/share/icons/hicolor/16x16/apps/nfua-devmgr.png": "644 1272c45f25bb6379",
+    ".local/share/icons/hicolor/22x22/apps/nfua-devmgr.png": "644 f60777f2af806be7",
+    ".local/share/icons/hicolor/24x24/apps/nfua-devmgr.png": "644 fbab524f8d89d6ff",
+    ".local/share/icons/hicolor/256x256/apps/nfua-devmgr.png": "644 7e0a479c6271d38d",
+    ".local/share/icons/hicolor/32x32/apps/nfua-devmgr.png": "644 a8c4ddc567594c04",
+    ".local/share/icons/hicolor/48x48/apps/nfua-devmgr.png": "644 326b0fd7bcfa4085",
+    ".local/share/icons/hicolor/64x64/apps/nfua-devmgr.png": "644 8a1d9b1810e61672",
+    ".local/share/icons/hicolor/96x96/apps/nfua-devmgr.png": "644 24dabea1cd912385",
+    ".local/share/icons/hicolor/icon-theme.cache": "(cache)"
+   },
+   "root": {}
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)"
+   },
+   "root": {}
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)"
+   },
+   "root": {}
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)"
+   },
+   "root": {}
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/nfua/devmgr/install-root.json": "664 c32ab103221ca264"
+   },
+   "root": {
+    "etc/dbus-1/system.d/io.github.nfuaos.DevMgr1.conf": "644 6075f97633bd7005",
+    "usr/local/libexec/nfua-devmgr/nfua-devmgr-helper": "= service/devservice.py of the same commit",
+    "usr/share/dbus-1/system-services/io.github.nfuaos.DevMgr1.service": "644 8700058a40be1c8a",
+    "usr/share/polkit-1/actions/io.github.nfuaos.devmgr.policy": "644 37824728d06088f4"
+   }
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/nfua/devmgr/install-root.json": "664 c32ab103221ca264"
+   },
+   "root": {
+    "etc/dbus-1/system.d/io.github.nfuaos.DevMgr1.conf": "644 6075f97633bd7005",
+    "usr/local/libexec/nfua-devmgr/nfua-devmgr-helper": "= service/devservice.py of the same commit",
+    "usr/share/dbus-1/system-services/io.github.nfuaos.DevMgr1.service": "644 8700058a40be1c8a",
+    "usr/share/polkit-1/actions/io.github.nfuaos.devmgr.policy": "644 37824728d06088f4"
+   }
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/nfua/devmgr/install-root.json": "664 c32ab103221ca264"
+   },
+   "root": {
+    "etc/dbus-1/system.d/io.github.nfuaos.DevMgr1.conf": "644 6075f97633bd7005",
+    "usr/local/libexec/nfua-devmgr/nfua-devmgr-helper": "= service/devservice.py of the same commit",
+    "usr/share/dbus-1/system-services/io.github.nfuaos.DevMgr1.service": "644 8700058a40be1c8a",
+    "usr/share/polkit-1/actions/io.github.nfuaos.devmgr.policy": "644 37824728d06088f4"
+   }
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)"
+   },
+   "root": {}
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)"
+   },
+   "root": {}
+  }
+ ],
+ "rows": [
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {},\n \"helper\": {\n  \"/usr/local/libexec/nfua-devmgr/nfua-devmgr-helper\": \"missing\",\n  \"/usr/share/dbus-1/system-services/io.github.nfuaos.DevMgr1.service\": \"missing\",\n  \"/etc/dbus-1/system.d/io.github.nfuaos.DevMgr1.conf\": \"missing\",\n  \"/usr/share/polkit-1/actions/io.github.nfuaos.devmgr.policy\": \"missing\"\n },\n \"helper_installed_by\": false,\n \"old_names_present\": [],\n \"old_names_retired\": false,\n \"rules\": false\n}\n"
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-devmgr\ninstalled <home>/.local/share/applications/nfua-devmgr.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/22x22/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-devmgr.png\n"
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {\n  \"<home>/.local/bin/nfua-devmgr\": \"installed\",\n  \"<home>/.local/share/applications/nfua-devmgr.desktop\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-devmgr.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/22x22/apps/nfua-devmgr.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-devmgr.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-devmgr.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-devmgr.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-devmgr.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/96x96/apps/nfua-devmgr.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-devmgr.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-devmgr.png\": \"installed\"\n },\n \"helper\": {\n  \"/usr/local/libexec/nfua-devmgr/nfua-devmgr-helper\": \"missing\",\n  \"/usr/share/dbus-1/system-services/io.github.nfuaos.DevMgr1.service\": \"missing\",\n  \"/etc/dbus-1/system.d/io.github.nfuaos.DevMgr1.conf\": \"missing\",\n  \"/usr/share/polkit-1/actions/io.github.nfuaos.devmgr.policy\": \"missing\"\n },\n \"helper_installed_by\": false,\n \"old_names_present\": [],\n \"old_names_retired\": false,\n \"rules\": false\n}\n"
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-devmgr\ninstalled <home>/.local/share/applications/nfua-devmgr.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/22x22/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-devmgr.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-devmgr.png\n"
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-devmgr\nremoved <home>/.local/share/applications/nfua-devmgr.desktop\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-devmgr.png\nremoved <home>/.local/share/icons/hicolor/22x22/apps/nfua-devmgr.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-devmgr.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-devmgr.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-devmgr.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-devmgr.png\nremoved <home>/.local/share/icons/hicolor/96x96/apps/nfua-devmgr.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-devmgr.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-devmgr.png\n"
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {},\n \"helper\": {\n  \"/usr/local/libexec/nfua-devmgr/nfua-devmgr-helper\": \"missing\",\n  \"/usr/share/dbus-1/system-services/io.github.nfuaos.DevMgr1.service\": \"missing\",\n  \"/etc/dbus-1/system.d/io.github.nfuaos.DevMgr1.conf\": \"missing\",\n  \"/usr/share/polkit-1/actions/io.github.nfuaos.devmgr.policy\": \"missing\"\n },\n \"helper_installed_by\": false,\n \"old_names_present\": [],\n \"old_names_retired\": false,\n \"rules\": false\n}\n"
+  ],
+  [
+   [
+    "--helper",
+    "--dry-run"
+   ],
+   0,
+   "System part for Enable / Disable device (sudo) in <root>:\n  would write /usr/local/libexec/nfua-devmgr/nfua-devmgr-helper (755)\n  would write /usr/share/dbus-1/system-services/io.github.nfuaos.DevMgr1.service (644)\n  would write /etc/dbus-1/system.d/io.github.nfuaos.DevMgr1.conf (644)\n  would write /usr/share/polkit-1/actions/io.github.nfuaos.devmgr.policy (644)\n  would run: install -d -o root -g root -m 755 <root>/var/lib/nfua-devmgr\n  would run: /usr/bin/python3 -I /usr/local/libexec/nfua-devmgr/nfua-devmgr-helper --migrate\nDone (dry run: nothing changed). Device Manager can now enable and disable devices (your password is asked each time).\n"
+  ],
+  [
+   [
+    "--helper"
+   ],
+   0,
+   "System part for Enable / Disable device (sudo) in <root>:\n  /usr/local/libexec/nfua-devmgr/nfua-devmgr-helper (755)\n  /usr/share/dbus-1/system-services/io.github.nfuaos.DevMgr1.service (644)\n  /etc/dbus-1/system.d/io.github.nfuaos.DevMgr1.conf (644)\n  /usr/share/polkit-1/actions/io.github.nfuaos.devmgr.policy (644)\n  migrate: nothing to move\nDone. Device Manager can now enable and disable devices (your password is asked each time).\n"
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {},\n \"helper\": {\n  \"/usr/local/libexec/nfua-devmgr/nfua-devmgr-helper\": \"current\",\n  \"/usr/share/dbus-1/system-services/io.github.nfuaos.DevMgr1.service\": \"current\",\n  \"/etc/dbus-1/system.d/io.github.nfuaos.DevMgr1.conf\": \"current\",\n  \"/usr/share/polkit-1/actions/io.github.nfuaos.devmgr.policy\": \"current\"\n },\n \"helper_installed_by\": true,\n \"old_names_present\": [],\n \"old_names_retired\": false,\n \"rules\": false\n}\n"
+  ],
+  [
+   [
+    "--undo",
+    "--dry-run"
+   ],
+   0,
+   "System part (sudo) in <root>:\n  would run: rm -f -- <root>/etc/dbus-1/system.d/io.github.nfuaos.DevMgr1.conf\n  would run: rm -f -- <root>/etc/udev/rules.d/61-nfua-devmgr-disabled.rules\n  would run: rm -f -- <root>/etc/udev/rules.d/61-<old app>-disabled.rules\n  would run: rm -f -- <root>/usr/local/libexec/nfua-devmgr/nfua-devmgr-helper\n  would run: rm -f -- <root>/usr/share/dbus-1/system-services/io.github.nfuaos.DevMgr1.service\n  would run: rm -f -- <root>/usr/share/polkit-1/actions/io.github.nfuaos.devmgr.policy\n  would run: rm -rf -- <root>/var/lib/nfua-devmgr\ninstall.py --undo: the user part would be removed\n"
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "System part (sudo) in <root>:\n  a copy of /var/lib/nfua-devmgr is in <home>/.local/share/nfua/devmgr/removed-state-nfua-devmgr-<stamp>\n  rm -f -- <root>/etc/dbus-1/system.d/io.github.nfuaos.DevMgr1.conf\n  rm -f -- <root>/usr/local/libexec/nfua-devmgr/nfua-devmgr-helper\n  rm -f -- <root>/usr/share/dbus-1/system-services/io.github.nfuaos.DevMgr1.service\n  rm -f -- <root>/usr/share/polkit-1/actions/io.github.nfuaos.devmgr.policy\n  rmdir -- <root>/usr/local/libexec/nfua-devmgr\n  rm -rf -- <root>/var/lib/nfua-devmgr\n"
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {},\n \"helper\": {\n  \"/usr/local/libexec/nfua-devmgr/nfua-devmgr-helper\": \"missing\",\n  \"/usr/share/dbus-1/system-services/io.github.nfuaos.DevMgr1.service\": \"missing\",\n  \"/etc/dbus-1/system.d/io.github.nfuaos.DevMgr1.conf\": \"missing\",\n  \"/usr/share/polkit-1/actions/io.github.nfuaos.devmgr.policy\": \"missing\"\n },\n \"helper_installed_by\": false,\n \"old_names_present\": [],\n \"old_names_retired\": false,\n \"rules\": false\n}\n"
+  ]
+ ]
+}

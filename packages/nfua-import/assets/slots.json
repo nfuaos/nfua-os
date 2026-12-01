@@ -1,0 +1,139 @@
+{
+ "format": 1,
+ "app": "import",
+ "root": "..",
+ "slots": [
+  {
+   "id": "import.app",
+   "where": "window icon and taskbar button of Import photos and videos; menu / launcher icon; notifications",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:image_arrow_forward",
+   "tint": false
+  },
+  {
+   "id": "import.phone",
+   "where": "device list and header: an Android phone (MTP)",
+   "sizes": [
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:phone",
+   "tint": true
+  },
+  {
+   "id": "import.iphone",
+   "where": "device list and header: an iPhone",
+   "sizes": [
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:phone",
+   "tint": true
+  },
+  {
+   "id": "import.camera",
+   "where": "device list and header: a camera (gphoto2)",
+   "sizes": [
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:camera",
+   "tint": true
+  },
+  {
+   "id": "import.card",
+   "where": "device list and header: a memory card or camera drive",
+   "sizes": [
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:usb_stick",
+   "tint": true
+  },
+  {
+   "id": "import.folder",
+   "where": "device list and header: a folder named with --device",
+   "sizes": [
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:folder",
+   "tint": true
+  },
+  {
+   "id": "import.photo",
+   "where": "review page: a photo whose preview is not readable yet",
+   "sizes": [
+    48,
+    64
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:image",
+   "tint": true
+  },
+  {
+   "id": "import.video",
+   "where": "review page: a video (no preview is made of videos)",
+   "sizes": [
+    48,
+    64
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:video",
+   "tint": true
+  },
+  {
+   "id": "import.locked",
+   "where": "the 'Unlock your iPhone and tap Trust' page",
+   "sizes": [
+    48,
+    64
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:lock_closed",
+   "tint": true
+  },
+  {
+   "id": "import.done",
+   "where": "the done page",
+   "sizes": [
+    48,
+    64
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:checkmark_circle",
+   "tint": true
+  }
+ ]
+}

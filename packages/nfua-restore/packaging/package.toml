@@ -1,0 +1,28 @@
+# packaging/package.toml of Restore points (contract K2). Staged by `install.py --system --destdir DIR`: the window,
+# the root helper (bus-activated, polkit; plan 3.3), its units (none enabled), the apt hook and the boot menu entry
+# (conffiles). System protection stays off until the user turns it on.
+[package]
+name = "nfua-restore"
+summary = "Restore points: go back to an earlier state of the system files"
+description = """Restore points of the system part of the computer (everything but personal folders),
+made by hand, on a schedule, and automatically before package installs, updates and driver changes.
+A restore runs at the next start, before the desktop, makes an undo point first, never touches
+personal files and can always be undone.
+
+On btrfs (the NFUA OS layout: @ for the system, @restore for the points) a point is a read-only
+snapshot; on ext4 it is a copy with hard links (rsync). The boot menu entry "NFUA OS: restore
+points" opens a text console that lists the points and schedules one when the desktop does not
+start. Every change goes through a root helper on the system bus that asks polkit first.
+
+System protection is off until the user turns it on (System Protection > Configure)."""
+section = "admin"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0", "polkitd", "systemd",
+           "rsync"]
+recommends = ["btrfs-progs", "grub2-common", "plymouth"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+main = "nfua_restore/names.py"

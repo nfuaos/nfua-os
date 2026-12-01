@@ -1,0 +1,21 @@
+# packaging/package.toml of nfua-services (contract K2, nfua_common 0.2.42). The files come from
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-services"
+summary = "Services console: start, stop and set up the system's services"
+description = """The classic Services console of the NFUA desktop for systemd: every system service
+and the user's own, with status, startup type, the account it runs as, its dependencies and its
+recovery actions. Start, Stop, Restart, Pause and the startup type are changed through systemd's own
+D-Bus interface, where polkit asks for the password; services the running session cannot do without
+are refused, others get a red warning first. Every change is written to its log.
+
+Run it as nfua-services or services.msc from the Run box."""
+section = "admin"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0", "systemd"]
+recommends = []
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

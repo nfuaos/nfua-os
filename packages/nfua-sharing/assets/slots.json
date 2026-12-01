@@ -1,0 +1,30 @@
+{
+ "format": 1,
+ "app": "sharing",
+ "root": "..",
+ "slots": [
+  {
+   "id": "sharing.app",
+   "where": "window icon of Advanced sharing settings and of the sharing dialogs (also shown inside the Explorer), taskbar button, menu entry",
+   "sizes": [
+    16,
+    20,
+    22,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/admin-sharing_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools/png-full/admin-sharing",
+   "fallback": null,
+   "tint": false
+  }
+ ]
+}

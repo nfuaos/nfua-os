@@ -1,0 +1,26 @@
+NOTE: This is only a simulation!
+      apt-get needs root privileges for real execution.
+      Keep also in mind that locking is deactivated,
+      so don't depend on the relevance to the real current situation!
+Reading package lists...
+Building dependency tree...
+Reading state information...
+Solving dependencies...
+Some packages could not be installed. This may mean that you have
+requested an impossible situation or if you are using the unstable
+distribution that some required packages have not yet been created
+or been moved out of Incoming.
+The following information may help to resolve the situation:
+
+The following packages have unmet dependencies:
+ 3cpio : Depends: libc6 (>= 2.39) but it is not going to be installed
+ 7zip : Depends: libc6 (>= 2.34) but it is not going to be installed
+ accountsservice : Depends: libc6 (>= 2.34) but it is not going to be installed
+ acl : Depends: libc6 (>= 2.38) but it is not going to be installed
+ aha : Depends: libc6 (>= 2.34) but it is not going to be installed
+ ...
+E: Unable to satisfy dependencies. Reached two conflicting assignments:
+   1. dpkg:amd64 is selected for install
+   2. dpkg:amd64 PreDepends libc6 (>= 2.38)
+      but none of the choices are installable:
+      - libc6:amd64 is selected for removal

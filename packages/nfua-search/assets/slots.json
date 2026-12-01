@@ -1,0 +1,29 @@
+{
+ "format": 1,
+ "app": "search",
+ "root": "..",
+ "slots": [
+  {
+   "id": "search.app",
+   "where": "window icon of Search settings, the launchers (Search, Search settings, flyout autostart), icon theme entry",
+   "sizes": [
+    16,
+    20,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/app-search_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools/png-full/app-search",
+   "fallback": null,
+   "tint": false
+  }
+ ]
+}

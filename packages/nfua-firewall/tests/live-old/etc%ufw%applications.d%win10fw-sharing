@@ -1,0 +1,9 @@
+[File and Printer Sharing]
+title=File and Printer Sharing
+description=Folders shared from this PC (Samba usershares, SMB): local network only
+ports=445/tcp
+
+[Network Discovery]
+title=Network Discovery
+description=Lets Windows and other computers on the local network find this PC (WS-Discovery, wsdd): local network only
+ports=3702/udp|5357/tcp

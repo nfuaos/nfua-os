@@ -1,0 +1,1019 @@
+#!/usr/bin/python3 -I
+"""nfua-scroll-driver: the only part of nfua-scroll that runs as root.
+
+  verify BUILT.so BUILD-INFO.json     checks only, any user: is this build safe to put in place?
+  install BUILT.so BUILD-INFO.json [--limit SECONDS]
+                                      root: keep the stock driver, arm the fall-back guard, put the
+                                      patched driver in place (active at the next X start). Both
+                                      files are first copied into a root-only folder (0700, under
+                                      /var/lib/nfua-scroll); only that copy is checked and put in
+                                      place, so the user's file cannot be swapped after the check
+  guard                               root, run by nfua-scroll-guard.service: wait for an X server
+                                      that runs the patched driver, then for the confirmation; when
+                                      none comes in time put the stock driver back and restart the
+                                      display manager ONCE, then disarm
+  restore                             root: stock driver back, guard and this tool removed (undo)
+  status                              any user: JSON of the state
+  refresh-tool [--undo] [--dry-run]   root: the installed copy /usr/local/sbin/nfua-scroll-driver
+                                      replaced by this file (the old copy kept in
+                                      /var/backups/nfua-scroll-tool); --undo puts the newest kept
+                                      copy back. Nothing else is touched (driver file, guard, unit).
+
+Automation sessions: every command that changes something (install, guard, restore, refresh-tool;
+not status, verify or --dry-run) refuses as root (exit 3) when this
+process or any of its parent processes up to pid 1 has an automation-session marker variable: sudo
+drops them from this process's environment, the parents keep them. An ancestor whose /proc entries
+cannot be read refuses too (fail closed). Uses `nfua_common.automation` (from the installed library,
+the checkout sibling, or the minimal bundle kept beside the dev root helper); if it cannot be
+loaded, changing commands fail closed.
+
+The driver file:   /usr/lib/xorg/modules/input/libinput_drv.so
+Kept stock copy:   /var/lib/nfua-scroll/libinput_drv.so.stock-<version> (+ .sha256)
+check-patches:     /usr/lib/x86_64-linux-gnu/local-patches-backup/libinput_drv.so.<version>.bak (stock)
+                   and .patched (our build, written only after the confirmation, removed by a
+                   fall-back or an undo, so an unconfirmed build can never be re-applied)
+Guard state, log:  /var/lib/nfua-scroll/state.json, /var/lib/nfua-scroll/guard.log
+Confirmation:      the user's session writes /run/nfua-scroll/drop/confirm (nfua-scroll --confirm)
+This tool:         /usr/local/sbin/nfua-scroll-driver, unit nfua-scroll-guard.service
+
+Tests run it as an ordinary user against a throwaway tree: $NFUA_SCROLL_ROOT prefixes every
+path and $NFUA_SCROLL_BIN holds stand-ins for systemctl / logger / dpkg-query;
+$NFUA_SCROLL_GATE_TEST=1 with $NFUA_SCROLL_GATE_PID runs the automation-session gate
+against the fake root's proc/ tree, starting at that stand-in pid, as if run as root (it can only
+add refusals). All of them are IGNORED when it runs as root.
+"""
+import hashlib, json, os, shutil, stat, struct, subprocess, sys, tempfile, time
+sys.dont_write_bytecode = True
+
+IS_ROOT = os.geteuid() == 0
+
+
+def _env(name):
+    return '' if IS_ROOT else (os.environ.get(name) or '')
+
+
+ROOT = _env('NFUA_SCROLL_ROOT')
+FAKE_BIN = _env('NFUA_SCROLL_BIN')
+CHANGING = ('install', 'guard', 'restore', 'refresh-tool')
+if (not IS_ROOT and not ROOT and len(sys.argv) > 1 and sys.argv[1] in CHANGING
+        and '--dry-run' not in sys.argv[2:]):
+    sys.exit('nfua-scroll-driver: %s needs root (sudo)' % sys.argv[1])
+
+PKG = 'xserver-xorg-input-libinput'
+MOD_REAL = '/usr/lib/xorg/modules/input/libinput_drv.so'       # the name X servers map
+MOD = ROOT + MOD_REAL
+PACKAGED_REAL = '/usr/lib/nfua/nfua-scroll/libinput_drv.so'
+PACKAGED = ROOT + PACKAGED_REAL
+KB = ROOT + '/usr/lib/x86_64-linux-gnu/local-patches-backup'   # check-patches' reference copies
+SYSTEMD = ROOT + '/etc/systemd/system'
+NEW = dict(name='nfua-scroll', state='/var/lib/nfua-scroll', tool='/usr/local/sbin/nfua-scroll-driver',
+           unit='nfua-scroll-guard.service', run='/run/nfua-scroll', tag='nfua-scroll-guard')
+LAYOUT = NEW
+STATE_DIR = ROOT + LAYOUT['state']
+STATE, LOG = STATE_DIR + '/state.json', STATE_DIR + '/guard.log'
+TOOL = ROOT + LAYOUT['tool']
+UNIT_NAME = LAYOUT['unit']
+UNIT = SYSTEMD + '/' + UNIT_NAME
+RUN = ROOT + LAYOUT['run']
+
+PROC = ROOT + '/proc'
+TOOL_BACKUP = ROOT + '/var/backups/nfua-scroll-tool'
+BUNDLE_DIR = STATE_DIR + '/lib'
+GATE_TEST = not IS_ROOT and bool(ROOT) and os.environ.get('NFUA_SCROLL_GATE_TEST') == '1'
+MD5SUMS = ROOT + '/var/lib/dpkg/info/%s.md5sums' % PKG
+LIBC = '/usr/lib/x86_64-linux-gnu/libc.so.6'
+XORG_EXES = ('/usr/lib/xorg/Xorg', '/usr/libexec/Xorg', '/usr/bin/Xorg')   # what /proc/<pid>/exe of an X server names
+STAGE_MAX = {'libinput_drv.so': 64 << 20, 'build-info.json': 1 << 20}    # size caps of the staged copies
+DEFAULT_LIMIT = 300
+POLL = float(_env('NFUA_SCROLL_POLL') or 0)
+
+UNIT_TEMPLATE = """[Unit]
+Description=%s: stock X input driver comes back unless the patched one is confirmed
+After=display-manager.service
+
+[Service]
+Type=simple
+ExecStart=%s guard
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
+"""
+UNIT_TEXT = UNIT_TEMPLATE % (LAYOUT['name'], LAYOUT['tool'])
+
+
+def tool(name):
+    return os.path.join(FAKE_BIN, name) if FAKE_BIN else '/usr/bin/' + name
+
+
+def run(*argv):
+    return subprocess.run([tool(argv[0])] + list(argv[1:]), capture_output=True, text=True)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def md5(path):
+    h = hashlib.md5()
+    with open(path, 'rb') as f:
+        h.update(f.read())
+    return h.hexdigest()
+
+
+def log(text, error=False):
+    line = '%s %s' % (time.strftime('%Y-%m-%d %H:%M:%S'), text)
+    print(line, flush=True)
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(LOG, 'a') as f:
+            f.write(line + '\n')
+    except OSError:
+        pass
+    run('logger', '-t', LAYOUT['tag'], '-p', 'daemon.err' if error else 'daemon.notice', text)
+
+
+def read_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(st):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(st, f, indent=1)
+        f.write('\n')
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATE)
+
+
+def put(src, dst):
+    """Copy src over dst by rename (a running X server keeps its loaded copy), root:root 0644."""
+    tmp = dst + '.nfua-scroll-new'
+    shutil.copyfile(src, tmp)
+    os.chmod(tmp, 0o644)
+    if IS_ROOT:
+        os.chown(tmp, 0, 0)
+    with open(tmp, 'rb') as f:
+        os.fsync(f.fileno())
+    os.replace(tmp, dst)
+
+
+def pkg_version(name):
+    r = run('dpkg-query', '-W', '-f=${Version}\\n', name)
+    return r.stdout.split('\n')[0].strip() if r.returncode == 0 else ''
+
+
+def stock_md5():
+    """md5 of the driver file as the installed package ships it."""
+    try:
+        for line in open(MD5SUMS):
+            m, _, name = line.strip().partition('  ')
+            if name == MOD_REAL.lstrip('/'):
+                return m
+    except OSError:
+        pass
+    return ''
+
+
+# ---------------------------------------------------------------- reading an X module without loading it
+
+class Elf:
+    """Just enough of ELF64 little-endian to read the dynamic symbols and XF86ModuleVersionInfo."""
+    def __init__(self, path):
+        self.d = d = open(path, 'rb').read()
+        if d[:6] != b'\x7fELF\x02\x01':
+            raise ValueError('not a 64-bit little-endian ELF file')
+        (self.etype, self.machine) = struct.unpack_from('<HH', d, 16)
+        phoff, shoff = struct.unpack_from('<QQ', d, 32)
+        phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from('<HHHHH', d, 54)
+        self.loads, self.dynamic = [], None
+        for i in range(phnum):
+            t, _fl, off, vaddr, _pa, filesz, _memsz, _al = struct.unpack_from('<IIQQQQQQ', d, phoff + i * phentsize)
+            if t == 1:
+                self.loads.append((vaddr, off, filesz))
+            elif t == 2:
+                self.dynamic = (off, filesz)
+        self.sections = []
+        for i in range(shnum):
+            name, typ, _fl, addr, off, size, link, _info, _al, entsize = struct.unpack_from('<IIQQQQIIQQ', d, shoff + i * shentsize)
+            self.sections.append(dict(name=name, type=typ, addr=addr, off=off, size=size, link=link, entsize=entsize))
+        strs = self.sections[shstrndx]
+        for s in self.sections:
+            s['name'] = self.cstr(strs['off'] + s['name'])
+
+    def cstr(self, off):
+        return self.d[off:self.d.index(b'\0', off)].decode('latin-1')
+
+    def off(self, vaddr):
+        for v, o, n in self.loads:
+            if v <= vaddr < v + n:
+                return o + vaddr - v
+        raise ValueError('address 0x%x is not in the file' % vaddr)
+
+    def section(self, name):
+        return next((s for s in self.sections if s['name'] == name), None)
+
+    def dynsyms(self):
+        """[(name, defined, kind)] of .dynsym; kind 1 = data, 2 = function."""
+        ds = self.section('.dynsym')
+        st = self.sections[ds['link']]
+        out = []
+        for i in range(1, ds['size'] // 24):
+            name, info, _other, shndx, value, size = struct.unpack_from('<IBBHQQ', self.d, ds['off'] + i * 24)
+            out.append((self.cstr(st['off'] + name), shndx != 0, info & 15, value, size))
+        return out
+
+    def needed(self):
+        off, size = self.dynamic
+        strtab = None
+        vals = []
+        for i in range(size // 16):
+            tag, val = struct.unpack_from('<qQ', self.d, off + i * 16)
+            if tag == 5:
+                strtab = val
+            elif tag in (1, 14):
+                vals.append((tag, val))
+        base = self.off(strtab)
+        return sorted(self.cstr(base + v) for t, v in vals if t == 1), next((self.cstr(base + v) for t, v in vals if t == 14), '')
+
+    def relative(self):
+        """{address: target} of the R_X86_64_RELATIVE relocations (how pointers are stored)."""
+        out = {}
+        for s in self.sections:
+            if s['type'] == 4:                                     # SHT_RELA
+                for i in range(s['size'] // 24):
+                    r_off, info, addend = struct.unpack_from('<QQq', self.d, s['off'] + i * 24)
+                    if info & 0xffffffff == 8:
+                        out[r_off] = addend
+        return out
+
+    def module_info(self, symbol='libinputModuleData'):
+        sym = next((s for s in self.dynsyms() if s[0] == symbol and s[1]), None)
+        if not sym:
+            raise ValueError('no %s in the module' % symbol)
+        rel = self.relative()
+        vers = rel.get(sym[3])
+        if vers is None:
+            raise ValueError('%s has no version record' % symbol)
+        ptr = lambda at: self.cstr(self.off(rel[at])) if at in rel else ''
+        u32 = lambda at: struct.unpack_from('<I', self.d, self.off(at))[0]
+        b = self.d[self.off(vers + 28):self.off(vers + 28) + 4]
+        return dict(modname=ptr(vers), vendor=ptr(vers + 8), modinfo1=u32(vers + 16), modinfo2=u32(vers + 20),
+                    xf86version=u32(vers + 24), version='%d.%d.%d' % (b[0], b[1], struct.unpack('<H', b[2:4])[0]),
+                    abiclass=ptr(vers + 32), abiversion='%d.%d' % (u32(vers + 40) >> 16, u32(vers + 40) & 0xffff),
+                    moduleclass=ptr(vers + 48), has_setup=(sym[3] + 8) in rel, has_teardown=(sym[3] + 16) in rel)
+
+
+def facts(path):
+    e = Elf(path)
+    syms = e.dynsyms()
+    needed, soname = e.needed()
+    return dict(needed=needed, soname=soname, machine=e.machine, etype=e.etype,
+                exported=sorted(s[0] for s in syms if s[1]),
+                imported=sorted(set(s[0] for s in syms if not s[1])),
+                imported_data=sorted(set(s[0] for s in syms if not s[1] and s[2] == 1)),
+                module=e.module_info())
+
+
+def verify(built, info_path, quiet=False):
+    """List of problems (empty = fine) and what the installed driver file is right now."""
+    problems = []
+    say = (lambda *_: None) if quiet else print
+    try:
+        info = json.load(open(info_path))
+    except (OSError, ValueError) as e:
+        return ['cannot read %s: %s' % (info_path, e)], '', {}
+    st = read_state()
+    now = sha256(MOD)
+    is_stock = md5(MOD) == stock_md5() != ''
+    is_ours = bool(st.get('patched_sha256')) and now == st['patched_sha256']
+    what = 'stock' if is_stock else 'patched' if is_ours else 'unknown'
+    say('installed driver file: %s (%s)' % (what, now[:16]))
+    for pkg, key in ((PKG, 'driver_version'), ('xserver-xorg-core', 'xserver_xorg_core'), ('libinput10', 'libinput10')):
+        have = pkg_version(pkg)
+        if have != info.get(key):
+            problems.append('%s is %s, the build was made for %s: rebuild (driver/build.sh --fetch)' % (pkg, have or 'not installed', info.get(key)))
+        else:
+            say('ok  %s %s = the version the build was made for' % (pkg, have))
+    if sha256(built) != info.get('built_sha256'):
+        problems.append('%s is not the file build.sh made (checksum differs from build-info.json)' % built)
+    if info.get('control_build_identical_to_ubuntu') is not True:
+        problems.append("the control build without the patch was not identical to Ubuntu's binary")
+    else:
+        say("ok  control build without the patch had Ubuntu's machine code")
+    # the stock file to compare with: the installed one, or the kept copy when ours is installed
+    ref = MOD
+    if not is_stock:
+        kept = st.get('stock_copy', '')
+        if is_ours and kept and os.path.exists(ROOT + kept) and sha256(ROOT + kept) == st.get('stock_sha256'):
+            ref = ROOT + kept
+        else:
+            problems.append('the installed driver file is neither the package\'s stock file nor our patched one: left alone')
+            return problems, what, info
+    try:
+        a, b = facts(ref), facts(built)
+    except (ValueError, OSError, struct.error, IndexError, KeyError) as e:
+        problems.append('cannot read the module: %s' % e)
+        return problems, what, info
+    for key, label in (('machine', 'machine type'), ('etype', 'file type'), ('needed', 'needed libraries'), ('soname', 'library name'),
+                       ('exported', 'exported symbols'), ('imported_data', 'imported data symbols')):
+        if a[key] != b[key]:
+            problems.append('%s differ: stock %s, built %s' % (label, a[key], b[key]))
+        else:
+            say('ok  %s equal: %s' % (label, a[key] if key not in ('machine', 'etype') else a[key]))
+    for key in ('modname', 'vendor', 'version', 'abiclass', 'abiversion', 'moduleclass', 'modinfo1', 'modinfo2',
+                'has_setup', 'has_teardown'):
+        if a['module'][key] != b['module'][key]:
+            problems.append('module record %s differs: stock %r, built %r' % (key, a['module'][key], b['module'][key]))
+    # "built for X server N": Ubuntu's file may come from an older server release with the same ABI.
+    # Ours must name the stock file's release or the INSTALLED server's, never a newer one (the
+    # server warns about modules made for a newer server).
+    core = pkg_version('xserver-xorg-core').split(':')[-1].split('-')[0].split('+')[0].split('.')
+    try:
+        running = 10000000 + int(core[0]) * 100000 + int(core[1]) * 1000 + int(core[2])
+    except (ValueError, IndexError):
+        running = -1
+    if b['module']['xf86version'] not in (a['module']['xf86version'], running):
+        problems.append('module record: built for X server %d, stock %d, installed server %d' % (
+            b['module']['xf86version'], a['module']['xf86version'], running))
+    else:
+        say('ok  built for X server %d (stock file: %d, installed server: %d)' % (b['module']['xf86version'], a['module']['xf86version'], running))
+    say('ok  module record: %(modname)s %(version)s, ABI class "%(abiclass)s" version %(abiversion)s' % b['module']
+        if not any('module record' in p for p in problems) else '!!  module record differs')
+    extra = sorted(set(b['imported']) - set(a['imported']))
+    gone = sorted(set(a['imported']) - set(b['imported']))
+    if extra:
+        try:
+            libc = set(s[0] for s in Elf(LIBC).dynsyms() if s[1])
+        except (OSError, ValueError):
+            libc = set()
+        bad = [s for s in extra if s not in libc]
+        if bad:
+            problems.append('the build imports symbols the stock file does not, and the C library does not have them: %s' % ', '.join(bad))
+        else:
+            say('ok  extra imports are all C library functions: %s' % ', '.join(extra))
+    else:
+        say('ok  imported symbols: the stock list (%d)%s' % (len(a['imported']), ', minus ' + ', '.join(gone) if gone else ''))
+    if b'libinput Scroll Wheel Factor\0' not in open(built, 'rb').read():
+        problems.append('the build does not contain the "libinput Scroll Wheel Factor" property')
+    return problems, what, info
+
+
+# ---------------------------------------------------------------- install / restore
+
+def boot_id():
+    try:
+        return open(PROC + '/sys/kernel/random/boot_id').read().strip()
+    except OSError:
+        return ''
+
+
+def _root_only_dir(d):
+    """'' when d is a real folder that only root can change (in a test tree: the test user), else why not."""
+    try:
+        s = os.lstat(d)
+    except OSError as e:
+        return 'cannot read %s: %s' % (d, e.strerror)
+    if not stat.S_ISDIR(s.st_mode):
+        return '%s is not a folder (a link or a file)' % d
+    if s.st_uid != (0 if IS_ROOT else os.getuid()) or s.st_mode & 0o022:
+        return '%s can be changed by others (owner %d, mode %o)' % (d, s.st_uid, stat.S_IMODE(s.st_mode))
+    return ''
+
+
+def stage(paths):
+    """Root-only copies of the user's build output, made BEFORE anything is checked (no swap between the
+    check and put()): a new 0700 folder in the state folder, each source opened without following a link
+    and without blocking (O_NOFOLLOW | O_NONBLOCK | O_NOCTTY), a regular file, size-capped, copied by its
+    open descriptor. Returns (folder, [copies]); raises ValueError with the reason."""
+    os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+    why = _root_only_dir(STATE_DIR)
+    if why:
+        raise ValueError(why)
+    d = tempfile.mkdtemp(prefix='.stage-', dir=STATE_DIR)          # 0700, owned by root
+    out = []
+    try:
+        for src, name in paths:
+            fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+            try:
+                s = os.fstat(fd)
+                if not stat.S_ISREG(s.st_mode):
+                    raise ValueError('%s is not a regular file' % src)
+                if s.st_size > STAGE_MAX[name]:
+                    raise ValueError('%s is larger than %d bytes' % (src, STAGE_MAX[name]))
+                dst = os.path.join(d, name)
+                wfd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                try:
+                    total = 0
+                    while True:
+                        block = os.read(fd, 1 << 20)
+                        if not block:
+                            break
+                        total += len(block)
+                        if total > STAGE_MAX[name]:
+                            raise ValueError('%s grew past %d bytes while it was copied' % (src, STAGE_MAX[name]))
+                        view = memoryview(block)
+                        while view:
+                            view = view[os.write(wfd, view):]
+                    os.fsync(wfd)
+                finally:
+                    os.close(wfd)
+            finally:
+                os.close(fd)
+            out.append(dst)
+    except (OSError, ValueError) as e:
+        shutil.rmtree(d, ignore_errors=True)
+        raise ValueError(str(e) if isinstance(e, ValueError) else 'cannot copy %s: %s' % (src, e.strerror or e))
+    return d, out
+
+
+def cmd_install(built, info_path, limit):
+    try:
+        stage_dir, (built, info_path) = stage([(built, 'libinput_drv.so'), (info_path, 'build-info.json')])
+    except ValueError as e:
+        print('NOT installed: %s' % e)
+        return 1
+    try:
+        return _install_staged(built, info_path, limit)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _install_staged(built, info_path, limit):
+    """cmd_install on the root-only copies: everything below reads only those."""
+    problems, what, info = verify(built, info_path)
+    if problems:
+        print('NOT installed:')
+        for p in problems:
+            print('  - ' + p)
+        return 1
+    ver = info['driver_version']
+    st = read_state()
+    os.makedirs(STATE_DIR, exist_ok=True)
+    os.makedirs(KB, exist_ok=True)
+    stock_copy = LAYOUT['state'] + '/libinput_drv.so.stock-%s' % ver
+    if what == 'stock':
+        put(MOD, ROOT + stock_copy)
+        stock_sha = sha256(MOD)
+        with open(ROOT + stock_copy + '.sha256', 'w') as f:
+            f.write('%s  %s\n' % (stock_sha, os.path.basename(stock_copy)))
+        put(MOD, '%s/libinput_drv.so.%s.bak' % (KB, ver))
+    else:                                   # ours is in place already (a rebuilt patch): the kept copy stays
+        stock_sha = st['stock_sha256']
+    # check-patches' ".patched" reference (what its --fix would put back after a package update)
+    # is written only once the user has CONFIRMED this build: see confirmed_reference().
+    drop_reference(ver)
+    uid = int(os.environ.get('SUDO_UID') or os.getuid())
+    st = dict(driver_version=ver, stock_copy=stock_copy, stock_sha256=stock_sha, patched_sha256=sha256(built),
+              installed_at=time.strftime('%Y-%m-%d %H:%M:%S'), armed=True, armed_boot_id=boot_id(), uid=uid,
+              limit=int(limit), fell_back='', confirmed='')
+    write_state(st)
+    # the guard first, the driver file last
+    os.makedirs(os.path.dirname(TOOL), exist_ok=True)
+    if os.path.realpath(__file__) != os.path.realpath(TOOL):
+        put(os.path.realpath(__file__), TOOL)
+    os.chmod(TOOL, 0o755)
+    _bundle_automation()
+    os.makedirs(os.path.dirname(UNIT), exist_ok=True)
+    with open(UNIT + '.tmp', 'w') as f:
+        f.write(UNIT_TEXT)
+    os.replace(UNIT + '.tmp', UNIT)
+    for args in (('daemon-reload',), ('enable', UNIT_NAME), ('restart', UNIT_NAME)):
+        r = run('systemctl', *args)
+        if r.returncode != 0:
+            st['armed'] = False
+            write_state(st)
+            print('systemctl %s failed (%s): the guard is not armed, the driver file was NOT replaced' % (' '.join(args), r.stderr.strip()))
+            return 1
+    put(built, MOD)
+    log('patched driver %s put in place (stock copy %s); guard armed, limit %d s' % (ver, stock_copy, int(limit)))
+    print('The patched driver is active from the next X start (log off and on, or restart).')
+    return 0
+
+
+def confirmed_reference(st):
+    """The user confirmed: from now on check-patches may re-apply exactly this build."""
+    ver = st.get('driver_version', '')
+    if ver and os.path.exists(MOD) and sha256(MOD) == st.get('patched_sha256'):
+        os.makedirs(KB, exist_ok=True)
+        put(MOD, '%s/libinput_drv.so.%s.patched' % (KB, ver))
+
+
+def drop_reference(ver):
+    """Not confirmed, fallen back or undone: check-patches must not be able to re-apply it."""
+    try:
+        os.unlink('%s/libinput_drv.so.%s.patched' % (KB, ver))
+    except OSError:
+        pass
+
+
+def disarm(st, **more):
+    st.update(armed=False, **more)
+    write_state(st)
+    run('systemctl', 'disable', UNIT_NAME)
+
+
+def stock_back(st):
+    """Put the stock file back from a kept copy whose checksum is right. True = the stock file is in place."""
+    want = st.get('stock_sha256', '')
+    if want and os.path.exists(MOD) and sha256(MOD) == want:
+        return True
+    for src in (ROOT + st.get('stock_copy', '/nonexistent'), '%s/libinput_drv.so.%s.bak' % (KB, st.get('driver_version', ''))):
+        if os.path.exists(src) and want and sha256(src) == want:
+            put(src, MOD)
+            return True
+    return False
+
+
+def cmd_restore():
+    st = read_state()
+    rc = 0
+    if st:
+        now = sha256(MOD) if os.path.exists(MOD) else ''
+        if now == st.get('patched_sha256'):
+            if stock_back(st):
+                log('undo: stock driver put back from %s' % st.get('stock_copy'))
+            else:
+                log('undo: NO kept stock copy with the right checksum: driver file left as it is. '
+                    'Get the stock file with: sudo apt install --reinstall %s' % PKG, error=True)
+                rc = 1
+        elif now == st.get('stock_sha256'):
+            print('the stock driver file is in place already')
+        else:
+            print('the driver file is neither our patched file nor the kept stock file (a package update?): left alone')
+        st.update(armed=False)
+        write_state(st)
+        drop_reference(st.get('driver_version', ''))
+    else:
+        print('nfua-scroll was not installed (no state)')
+    run('systemctl', 'disable', '--now', UNIT_NAME)
+    for p in (UNIT, RUN + '/pending'):
+        if os.path.exists(p):
+            os.unlink(p)
+    run('systemctl', 'daemon-reload')
+    if rc == 0:
+        if os.path.exists(STATE):
+            os.unlink(STATE)
+        if os.path.exists(TOOL) and os.path.realpath(__file__) != os.path.realpath(TOOL):
+            os.unlink(TOOL)
+        elif os.path.exists(TOOL):
+            os.unlink(TOOL)                 # running from the installed copy: the file can go, we are loaded
+        if os.path.isdir(BUNDLE_DIR):
+            shutil.rmtree(BUNDLE_DIR, ignore_errors=True)
+        print('undo done. The stock driver is active from the next X start. Kept: %s (stock copy, log)' % STATE_DIR[len(ROOT):])
+    return rc
+
+
+# ---------------------------------------------------------------- the guard
+
+def is_root_x_server(pid):
+    """Is process `pid` an X server run by root? Its /proc entry is root's, every uid of its status line
+    (real, effective, saved, file system) is 0, and its executable is the X server's binary. A name
+    (comm) can be set by any program and the owner of the files under /proc/<pid> can be made root's by
+    any program (prctl PR_SET_DUMPABLE 0), so neither counts alone; the status line's uids cannot be set."""
+    base = '%s/%s' % (PROC, pid)
+    try:
+        if os.stat(base).st_uid != (0 if IS_ROOT or not ROOT else os.getuid()):
+            return False
+        uids = None
+        with open(base + '/status') as f:
+            for line in f:
+                if line.startswith('Uid:'):
+                    uids = line.split()[1:]
+                    break
+        if not uids or any(u != '0' for u in uids):
+            return False
+        exe = os.readlink(base + '/exe')
+    except OSError:
+        return False
+    if exe.endswith(' (deleted)'):              # the X server's binary replaced by an update while it runs
+        exe = exe[:-len(' (deleted)')]
+    return exe in XORG_EXES
+
+
+def x_runs_patched():
+    """Does a root X server map the driver file that is in place NOW (not a replaced, deleted one)?"""
+    # A file replaced by rename stays mapped under its old name plus " (deleted)", so the exact
+    # name without that suffix means: this X server loaded the file that is in place now.
+    for name in os.listdir(PROC):
+        if not name.isdigit():
+            continue
+        try:
+            if not is_root_x_server(name):
+                continue
+            for line in open('%s/%s/maps' % (PROC, name)):
+                f = line.split(None, 5)
+                if len(f) == 6 and f[5].strip() == MOD_REAL:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def flag(name, uid):
+    p = os.path.join(RUN, name)
+    try:
+        s = os.lstat(p)
+    except OSError:
+        return False
+    return stat.S_ISREG(s.st_mode) and (s.st_uid == uid or s.st_uid == 0 or bool(ROOT))
+
+
+def cmd_guard():
+    st = read_state()
+    if not st.get('armed'):
+        print('guard: not armed, nothing to do')
+        return 0
+    if not os.path.exists(MOD) or sha256(MOD) != st.get('patched_sha256'):
+        log('guard: the driver file is no longer the patched one (package update or undo): disarmed')
+        disarm(st)
+        return 0
+    uid, limit = int(st.get('uid', 0)), int(st.get('limit', DEFAULT_LIMIT))
+    nap = lambda s: time.sleep(POLL or s)
+    os.makedirs(RUN, exist_ok=True)
+    os.chmod(RUN, 0o755)
+    for n in ('confirm', 'input-seen', 'pending'):
+        try:
+            os.unlink(os.path.join(RUN, n))
+        except OSError:
+            pass
+    if boot_id() == st.get('armed_boot_id'):
+        log('guard: armed; waiting for an X server that runs the patched driver (log off / on)')
+        while not x_runs_patched():
+            nap(5)
+            st = read_state()
+            if not st.get('armed'):
+                return 0
+        log('guard: an X server runs the patched driver: %d s to confirm (nfua-scroll --confirm)' % limit)
+    else:
+        log('guard: first start since the switch: %d s to confirm (nfua-scroll --confirm)' % limit)
+    # the user's session may write here, nobody else
+    drop = os.path.join(RUN, 'drop')
+    os.makedirs(drop, exist_ok=True)
+    if IS_ROOT:
+        os.chown(drop, uid, 0)
+    os.chmod(drop, 0o700)
+    for n in ('confirm', 'input-seen'):                 # only what is written during THIS countdown counts
+        try:
+            os.unlink(os.path.join(drop, n))
+        except OSError:
+            pass
+    global_flag = lambda n: flag(os.path.join('drop', n), uid)
+    deadline = time.time() + limit
+    with open(os.path.join(RUN, 'pending'), 'w') as f:
+        json.dump(dict(deadline=int(deadline), limit=limit, driver_version=st.get('driver_version')), f)
+    os.chmod(os.path.join(RUN, 'pending'), 0o644)
+    waiting_said = False
+    while True:
+        if global_flag('confirm'):
+            st = read_state()
+            confirmed_reference(st)
+            disarm(st, confirmed=time.strftime('%Y-%m-%d %H:%M:%S'))
+            log('guard: confirmed by the user: the patched driver stays, guard disarmed')
+            for n in ('pending',):
+                try:
+                    os.unlink(os.path.join(RUN, n))
+                except OSError:
+                    pass
+            return 0
+        if not read_state().get('armed'):
+            return 0
+        if time.time() >= deadline:
+            if global_flag('input-seen'):
+                # the session reported real keyboard AND mouse events through the patched driver:
+                # input is not dead, so a logged-in session is never thrown out. Still not confirmed.
+                if not waiting_said:
+                    log('guard: time is up but the session reports working keyboard and mouse: no fall-back, '
+                        'still waiting for nfua-scroll --confirm (a new countdown starts at the next boot)')
+                    waiting_said = True
+                nap(5)
+                continue
+            break
+        nap(2)
+    # ---- fall back, once
+    st = read_state()
+    ok = stock_back(st)
+    drop_reference(st.get('driver_version', ''))
+    disarm(st, fell_back=time.strftime('%Y-%m-%d %H:%M:%S'))          # disarmed BEFORE the restart: never a loop
+    try:
+        os.unlink(os.path.join(RUN, 'pending'))
+    except OSError:
+        pass
+    if not ok:
+        log('guard: NOT confirmed within %d s, but no kept stock copy has the right checksum: driver file left alone. '
+            'Recover with: sudo apt install --reinstall %s' % (limit, PKG), error=True)
+        return 1
+    log('guard: patched driver NOT confirmed within %d s: stock driver put back, display manager restarted once, '
+        'guard disarmed. nfua-scroll now reports a plain wheel; run its install.py again to retry.' % limit, error=True)
+    run('systemctl', 'restart', 'display-manager.service')
+    return 0
+
+
+# ---------------------------------------------------------------- helpers (shared by refresh-tool)
+
+def _unique(path):
+    to, n = path, 1
+    while os.path.lexists(to):
+        n += 1
+        to = '%s-%d' % (path, n)
+    return to
+
+
+def _real_file(p):
+    return os.path.isfile(p) and not os.path.islink(p)
+
+
+def _shown(p):
+    """A real path for the messages (the fake root prefix taken off)."""
+    return p[len(ROOT):] if ROOT and p.startswith(ROOT) else p
+
+
+def _write(path, data, mode):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.nfua-scroll-new'
+    with open(tmp, 'wb') as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, mode)
+    if IS_ROOT:
+        os.chown(tmp, 0, 0)
+    os.replace(tmp, path)
+
+
+def _read(path):
+    with open(path, 'rb') as f:
+        return f.read()
+
+
+def _note(text):
+    """Journal only: guard.log stays as it was."""
+    print(text, flush=True)
+    run('logger', '-t', NEW['tag'], '-p', 'daemon.notice', text)
+
+
+def _busy(L):
+    """'' when the guard is idle; else why refresh-tool must wait (the fail-safe comes first)."""
+    st = read_state()
+    if st.get('armed'):
+        return ('the fall-back guard is armed (the switch is not confirmed yet): confirm first '
+                '(nfua-scroll --confirm, or wait for the fall-back), then try again')
+    if os.path.exists(RUN + '/pending'):
+        return 'a confirmation countdown is running (%s/pending): wait for it to end' % L['run']
+    return ''
+
+
+# ---------------------------------------------------------------- automation-session gate (root only)
+_SYSTEM_DIST = ('/usr/lib/python3/dist-packages', '/usr/lib/python3/site-packages')
+
+
+def _automation_pkg_dir():
+    """Directory holding nfua_common/ (__init__.py, automation.py, data/automation.txt), or None."""
+    cands = []
+    if not IS_ROOT and os.environ.get('NFUA_COMMON'):
+        cands.append(os.environ['NFUA_COMMON'])
+    apps_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    cands.append(os.path.join(apps_root, 'nfua-common'))
+    cands.append(BUNDLE_DIR)
+    for d in cands:
+        if (d and os.path.isfile(os.path.join(d, 'nfua_common', '__init__.py'))
+                and os.path.isfile(os.path.join(d, 'nfua_common', 'automation.py'))
+                and os.path.isfile(os.path.join(d, 'nfua_common', 'data', 'automation.txt'))):
+            return d
+    return None
+
+
+def _load_automation():
+    """Load nfua_common.automation (installed, sibling checkout, or dev bundle), or None."""
+    try:
+        from nfua_common import automation
+        automation.prefixes()
+        return automation
+    except Exception:
+        pass
+    d = _automation_pkg_dir()
+    if not d:
+        return None
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    try:
+        from nfua_common import automation
+        automation.prefixes()
+        return automation
+    except Exception:
+        return None
+
+
+def _bundle_automation():
+    """Bundle minimal nfua_common (__init__.py, automation.py, data/automation.txt) for the dev root helper."""
+    mod = _load_automation()
+    if mod is None:
+        return
+    pkg_dir = os.path.dirname(os.path.realpath(mod.__file__))
+    parent = os.path.dirname(pkg_dir)
+    if any(os.path.realpath(p) == parent for p in _SYSTEM_DIST):
+        return
+    dst_pkg = os.path.join(BUNDLE_DIR, 'nfua_common')
+    dst_data = os.path.join(dst_pkg, 'data')
+    for d in (BUNDLE_DIR, dst_pkg, dst_data):
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        os.chmod(d, 0o755)
+        if IS_ROOT:
+            os.chown(d, 0, 0)
+    for rel in ('__init__.py', 'automation.py', os.path.join('data', 'automation.txt')):
+        src = os.path.join(pkg_dir, rel)
+        dst = os.path.join(dst_pkg, rel)
+        data = _read(src)
+        try:
+            if os.path.isfile(dst) and _read(dst) == data:
+                continue
+        except OSError:
+            pass
+        _write(dst, data, 0o644)
+
+
+def ancestor_problem(proc, pid):
+    """From `pid` up to pid 1 through <proc>/<pid>/status PPid: the first process whose
+    <proc>/<pid>/environ has an automation-session marker variable, as a reason; '' when none.
+    Fail closed: missing automation data, invalid pid/ppid or unreadable environ/status refuses too."""
+    automation = _load_automation()
+    if automation is None:
+        return 'nfua_common.automation is not available (fail closed)'
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return 'invalid pid %r (fail closed)' % (pid,)
+    seen = set()
+    while pid > 1:
+        if pid in seen or len(seen) >= 128:
+            return 'the parent chain loops or exceeds depth 128 at pid %d (fail closed)' % pid
+        seen.add(pid)
+        base = '%s/%d' % (proc, pid)
+        try:
+            with open(base + '/environ', 'rb') as f:
+                hit = automation.env_keys(f.read())
+        except OSError as e:
+            return 'cannot read %s/environ (%s): refusing (fail closed)' % (_shown(base), e.strerror or e)
+        if hit:
+            try:
+                with open(base + '/comm') as f:
+                    name = f.read().strip()
+            except OSError:
+                name = '?'
+            return 'process %d (%s) has %s' % (pid, name, hit[0])
+        try:
+            with open(base + '/status') as f:
+                ppid = next(int(l.split()[1]) for l in f if l.startswith('PPid:'))
+        except (OSError, ValueError, IndexError, StopIteration) as e:
+            return 'cannot read the parent of pid %d from %s/status (%s): refusing (fail closed)' % (
+                pid, _shown(base), getattr(e, 'strerror', None) or e.__class__.__name__)
+        if ppid <= 0:
+            return 'invalid parent pid %d of pid %d (fail closed)' % (ppid, pid)
+        pid = ppid
+    return ''
+
+
+def agent_gate(cmd):
+    """'' when `cmd` may run; else why not. Only as root (or the tests' stand-in for it): any
+    automation-session marker variable in this process's environment, or in any parent's up to pid 1."""
+    automation = _load_automation()
+    if automation is None:
+        return ('%s refused as root: nfua_common.automation is not available (fail closed). '
+                'Nothing was changed.' % cmd)
+    if IS_ROOT:
+        own = automation.keys(os.environ)
+        why = ('this process has %s' % own[0]) if own else ancestor_problem('/proc', os.getppid())
+    elif GATE_TEST:
+        try:
+            start = int(os.environ.get('NFUA_SCROLL_GATE_PID', ''))
+        except ValueError:
+            return 'NFUA_SCROLL_GATE_PID is not a pid'
+        why = ancestor_problem(PROC, start)
+    else:
+        return ''
+    if not why:
+        return ''
+    return ('%s refused as root from an %s: %s. Nothing was changed. The user runs root steps '
+            'from their own session (a Desktop launcher or their own terminal).' % (cmd, automation.label(), why))
+
+
+def cmd_refresh_tool(undo=False, dry=False):
+    """The installed copy of this tool replaced by this file (or, --undo, the newest kept copy back).
+    Needs an installed tool (an install or a rename put it there); touches nothing else."""
+    me = os.path.realpath(__file__)
+    if not _real_file(TOOL):
+        print('no installed tool at %s: nothing to do (the switch installs it)' % _shown(TOOL))
+        return 0
+    busy = _busy(LAYOUT)
+    if busy:
+        print('not now: %s' % busy)
+        return 1
+    if undo:
+        kept = sorted(n for n in (os.listdir(TOOL_BACKUP) if os.path.isdir(TOOL_BACKUP) else []) if n.startswith('nfua-scroll-driver.'))
+        if not kept:
+            print('nothing to undo: no kept copy in %s' % _shown(TOOL_BACKUP))
+            return 0
+        src = os.path.join(TOOL_BACKUP, kept[-1])
+        print('%s%s -> %s' % ('dry run: ' if dry else '', _shown(src), _shown(TOOL)))
+        if dry:
+            return 0
+        _write(TOOL, _read(src), 0o755)
+        os.unlink(src)
+        if not os.listdir(TOOL_BACKUP):
+            os.rmdir(TOOL_BACKUP)
+        _note('nfua-scroll-driver: installed tool put back from the kept copy %s' % kept[-1])
+        return 0
+    if os.path.realpath(TOOL) == me:
+        print('this is the installed copy itself: run the repository copy (install.py --root-tool)')
+        return 1
+    new = _read(me)
+    if _read(TOOL) == new:
+        print('the installed tool %s is already this version: nothing to do' % _shown(TOOL))
+        return 0
+    keep = _unique(os.path.join(TOOL_BACKUP, 'nfua-scroll-driver.' + time.strftime('%Y%m%d-%H%M%S')))
+    print('%skeep %s as %s, then %s -> %s' % ('dry run: ' if dry else '', _shown(TOOL), _shown(keep), me, _shown(TOOL)))
+    if dry:
+        return 0
+    os.makedirs(TOOL_BACKUP, mode=0o700, exist_ok=True)
+    _write(keep, _read(TOOL), 0o600)
+    _write(TOOL, new, 0o755)
+    _bundle_automation()
+    _note('nfua-scroll-driver: installed tool refreshed (old copy kept as %s)' % _shown(keep))
+    return 0
+
+
+def _mod_target():
+    """MOD resolved inside ROOT when MOD is an absolute symlink (fake-root / DPKG_ROOT tests)."""
+    if ROOT and os.path.islink(MOD):
+        t = os.readlink(MOD)
+        if os.path.isabs(t):
+            return ROOT + t
+        return os.path.normpath(os.path.join(os.path.dirname(MOD), t))
+    return MOD
+
+
+def cmd_status():
+    st = read_state()
+    out = dict(installed=bool(st), state=st, guard_pending=None, driver_file='missing',
+               names='new', state_dir=LAYOUT['state'], run_dir=LAYOUT['run'],
+               unit=LAYOUT['unit'], tool=LAYOUT['tool'])
+    mod = _mod_target()
+    if os.path.exists(mod):
+        now = sha256(mod)
+        pkg_patched = os.path.exists(PACKAGED) and now == sha256(PACKAGED)
+        out['driver_file'] = ('patched' if (now == st.get('patched_sha256') or pkg_patched)
+                              else 'stock (kept copy)' if now == st.get('stock_sha256')
+                              else 'stock' if md5(mod) == stock_md5() != '' else 'unknown')
+    try:
+        out['guard_pending'] = json.load(open(os.path.join(RUN, 'pending')))
+    except (OSError, ValueError):
+        pass
+    print(json.dumps(out, indent=1))
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ('-h', '--help'):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd in CHANGING and '--dry-run' not in rest:
+        why = agent_gate(cmd)
+        if why:
+            print('nfua-scroll-driver: ' + why, file=sys.stderr)
+            return 3
+    if cmd == 'verify' and len(rest) == 2:
+        problems, what, _ = verify(rest[0], rest[1])
+        for p in problems:
+            print('PROBLEM: ' + p)
+        print('verify: %s' % ('FAILED' if problems else 'ok'))
+        return 1 if problems else 0
+    if cmd == 'install' and len(rest) in (2, 4):
+        limit = DEFAULT_LIMIT
+        if len(rest) == 4:
+            if rest[2] != '--limit' or not rest[3].isdigit() or not 60 <= int(rest[3]) <= 3600:
+                print('--limit SECONDS: 60 to 3600')
+                return 2
+            limit = int(rest[3])
+        return cmd_install(rest[0], rest[1], limit)
+    if cmd == 'guard' and not rest:
+        return cmd_guard()
+    if cmd == 'restore' and not rest:
+        return cmd_restore()
+    if cmd == 'status' and not rest:
+        return cmd_status()
+    if cmd == 'refresh-tool' and set(rest) <= {'--undo', '--dry-run'} and len(set(rest)) == len(rest):
+        return cmd_refresh_tool(undo='--undo' in rest, dry='--dry-run' in rest)
+    print('usage: nfua-scroll-driver verify|install BUILT.so BUILD-INFO.json [--limit S] | guard | restore | status | refresh-tool [--undo] [--dry-run]')
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

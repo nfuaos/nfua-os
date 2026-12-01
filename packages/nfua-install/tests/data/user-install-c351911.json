@@ -1,0 +1,135 @@
+{
+ "base": "c351911",
+ "rows": [
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {},\n \"helper\": {\n  \"/usr/local/libexec/nfua-install/nfua-install-helper\": \"missing\",\n  \"/usr/local/libexec/nfua-install/nfua_install/__init__.py\": \"missing\",\n  \"/usr/local/libexec/nfua-install/nfua_install/names.py\": \"missing\",\n  \"/usr/local/libexec/nfua-install/nfua_install/aptplan.py\": \"missing\",\n  \"/usr/local/libexec/nfua-install/nfua_install/debfile.py\": \"missing\",\n  \"/usr/local/libexec/nfua-install/nfua_install/aptread.py\": \"missing\",\n  \"/usr/local/libexec/nfua-install/nfua_install/autocfg.py\": \"missing\",\n  \"/usr/local/libexec/nfua-install/nfua_install/rollback.py\": \"missing\",\n  \"/usr/local/libexec/nfua-install/nfua_install/locales.py\": \"missing\",\n  \"/etc/systemd/system/nfua-update.timer\": \"missing\",\n  \"/etc/systemd/system/nfua-update.service\": \"missing\",\n  \"/usr/share/dbus-1/system-services/io.github.nfuaos.Install1.service\": \"missing\",\n  \"/etc/dbus-1/system.d/io.github.nfuaos.Install1.conf\": \"missing\",\n  \"/usr/share/polkit-1/actions/io.github.nfuaos.install.policy\": \"missing\"\n },\n \"helper_installed_by\": false,\n \"record\": {\n  \"record\": \"<home>/.local/share/nfua-install/install-root.json\",\n  \"time\": null,\n  \"state\": \"none\",\n  \"installed\": []\n },\n \"default_opener\": false\n}\n"
+  ],
+  [
+   [
+    "--dry-run"
+   ],
+   0,
+   "install.py: the user part would be installed (launcher, menu entry, icons)\n"
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-install\ninstalled <home>/.local/share/applications/nfua-install.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-install.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-install.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-install.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-install.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-install.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-install.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-install.png\n"
+  ],
+  [
+   [
+    "--helper",
+    "--dry-run"
+   ],
+   0,
+   "System part for installing and updating packages (sudo) in <root>:\n  would write /usr/local/libexec/nfua-install/nfua-install-helper (755)\n  would write /usr/local/libexec/nfua-install/nfua_install/__init__.py (644)\n  would write /usr/local/libexec/nfua-install/nfua_install/names.py (644)\n  would write /usr/local/libexec/nfua-install/nfua_install/aptplan.py (644)\n  would write /usr/local/libexec/nfua-install/nfua_install/debfile.py (644)\n  would write /usr/local/libexec/nfua-install/nfua_install/aptread.py (644)\n  would write /usr/local/libexec/nfua-install/nfua_install/autocfg.py (644)\n  would write /usr/local/libexec/nfua-install/nfua_install/rollback.py (644)\n  would write /usr/local/libexec/nfua-install/nfua_install/locales.py (644)\n  would write /etc/systemd/system/nfua-update.timer (644)\n  would write /etc/systemd/system/nfua-update.service (644)\n  would write /usr/share/dbus-1/system-services/io.github.nfuaos.Install1.service (644)\n  would write /etc/dbus-1/system.d/io.github.nfuaos.Install1.conf (644)\n  would write /usr/share/polkit-1/actions/io.github.nfuaos.install.policy (644)\n  would run: install -d -o root -g root -m 755 <root>/var/lib/nfua-install\n  (fake root: systemctl daemon-reload not run)\nDone (dry run: nothing changed). App Installer can now install, remove and update packages (your password is asked first).\n"
+  ],
+  [
+   [
+    "--helper"
+   ],
+   0,
+   "System part for installing and updating packages (sudo) in <root>:\n  /usr/local/libexec/nfua-install/nfua-install-helper (755)\n  /usr/local/libexec/nfua-install/nfua_install/__init__.py (644)\n  /usr/local/libexec/nfua-install/nfua_install/names.py (644)\n  /usr/local/libexec/nfua-install/nfua_install/aptplan.py (644)\n  /usr/local/libexec/nfua-install/nfua_install/debfile.py (644)\n  /usr/local/libexec/nfua-install/nfua_install/aptread.py (644)\n  /usr/local/libexec/nfua-install/nfua_install/autocfg.py (644)\n  /usr/local/libexec/nfua-install/nfua_install/rollback.py (644)\n  /usr/local/libexec/nfua-install/nfua_install/locales.py (644)\n  /etc/systemd/system/nfua-update.timer (644)\n  /etc/systemd/system/nfua-update.service (644)\n  /usr/share/dbus-1/system-services/io.github.nfuaos.Install1.service (644)\n  /etc/dbus-1/system.d/io.github.nfuaos.Install1.conf (644)\n  /usr/share/polkit-1/actions/io.github.nfuaos.install.policy (644)\n  (fake root: systemctl daemon-reload not run)\nDone. App Installer can now install, remove and update packages (your password is asked first).\n"
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {\n  \"<home>/.local/bin/nfua-install\": \"installed\",\n  \"<home>/.local/share/applications/nfua-install.desktop\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-install.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-install.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-install.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-install.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-install.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-install.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-install.png\": \"installed\"\n },\n \"helper\": {\n  \"/usr/local/libexec/nfua-install/nfua-install-helper\": \"current\",\n  \"/usr/local/libexec/nfua-install/nfua_install/__init__.py\": \"current\",\n  \"/usr/local/libexec/nfua-install/nfua_install/names.py\": \"current\",\n  \"/usr/local/libexec/nfua-install/nfua_install/aptplan.py\": \"current\",\n  \"/usr/local/libexec/nfua-install/nfua_install/debfile.py\": \"current\",\n  \"/usr/local/libexec/nfua-install/nfua_install/aptread.py\": \"current\",\n  \"/usr/local/libexec/nfua-install/nfua_install/autocfg.py\": \"current\",\n  \"/usr/local/libexec/nfua-install/nfua_install/rollback.py\": \"current\",\n  \"/usr/local/libexec/nfua-install/nfua_install/locales.py\": \"current\",\n  \"/etc/systemd/system/nfua-update.timer\": \"current\",\n  \"/etc/systemd/system/nfua-update.service\": \"current\",\n  \"/usr/share/dbus-1/system-services/io.github.nfuaos.Install1.service\": \"current\",\n  \"/etc/dbus-1/system.d/io.github.nfuaos.Install1.conf\": \"current\",\n  \"/usr/share/polkit-1/actions/io.github.nfuaos.install.policy\": \"current\"\n },\n \"helper_installed_by\": true,\n \"record\": {\n  \"record\": \"<home>/.local/share/nfua-install/install-root.json\",\n  \"time\": \"<time>\",\n  \"changed\": [],\n  \"gone\": [],\n  \"unrecorded\": [],\n  \"state\": \"matches\"\n },\n \"default_opener\": false\n}\n"
+  ],
+  [
+   [
+    "--default-opener",
+    "--dry-run"
+   ],
+   0,
+   "install.py --default-opener: would make App Installer the program for application/vnd.debian.binary-package, application/x-deb, application/x-debian-package, application/vnd.appimage, application/x-iso9660-appimage\n"
+  ],
+  [
+   [
+    "--undo",
+    "--dry-run"
+   ],
+   0,
+   "System part (sudo) in <root>:\n  (fake root: systemctl disable --now nfua-update.timer not run)\n  would run: rm -rf <root>/etc/systemd/system/nfua-update.timer.d\n  would run: rm -rf <root>/etc/nfua-install\n  would run: rm -f <root>/usr/local/libexec/nfua-install/nfua-install-helper\n  would run: rm -f <root>/usr/local/libexec/nfua-install/nfua_install/__init__.py\n  would run: rm -f <root>/usr/local/libexec/nfua-install/nfua_install/names.py\n  would run: rm -f <root>/usr/local/libexec/nfua-install/nfua_install/aptplan.py\n  would run: rm -f <root>/usr/local/libexec/nfua-install/nfua_install/debfile.py\n  would run: rm -f <root>/usr/local/libexec/nfua-install/nfua_install/aptread.py\n  would run: rm -f <root>/usr/local/libexec/nfua-install/nfua_install/autocfg.py\n  would run: rm -f <root>/usr/local/libexec/nfua-install/nfua_install/rollback.py\n  would run: rm -f <root>/usr/local/libexec/nfua-install/nfua_install/locales.py\n  would run: rm -f <root>/etc/systemd/system/nfua-update.timer\n  would run: rm -f <root>/etc/systemd/system/nfua-update.service\n  would run: rm -f <root>/usr/share/dbus-1/system-services/io.github.nfuaos.Install1.service\n  would run: rm -f <root>/etc/dbus-1/system.d/io.github.nfuaos.Install1.conf\n  would run: rm -f <root>/usr/share/polkit-1/actions/io.github.nfuaos.install.policy\n  would run: rm -rf <root>/usr/local/libexec/nfua-install\n  would run: rm -rf <root>/var/lib/nfua-install\n  (fake root: systemctl daemon-reload not run)\ninstall.py --undo: the user part would be removed\n"
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "System part (sudo) in <root>:\n  a copy of /var/lib/nfua-install (logs, automatic runs; not the kept .debs) is in <home>/.local/share/nfua-install/removed-state-<time>\n  (fake root: systemctl disable --now nfua-update.timer not run)\n  rm -f <root>/usr/local/libexec/nfua-install/nfua-install-helper\n  rm -f <root>/usr/local/libexec/nfua-install/nfua_install/__init__.py\n  rm -f <root>/usr/local/libexec/nfua-install/nfua_install/names.py\n  rm -f <root>/usr/local/libexec/nfua-install/nfua_install/aptplan.py\n  rm -f <root>/usr/local/libexec/nfua-install/nfua_install/debfile.py\n  rm -f <root>/usr/local/libexec/nfua-install/nfua_install/aptread.py\n  rm -f <root>/usr/local/libexec/nfua-install/nfua_install/autocfg.py\n  rm -f <root>/usr/local/libexec/nfua-install/nfua_install/rollback.py\n  rm -f <root>/usr/local/libexec/nfua-install/nfua_install/locales.py\n  rm -f <root>/etc/systemd/system/nfua-update.timer\n  rm -f <root>/etc/systemd/system/nfua-update.service\n  rm -f <root>/usr/share/dbus-1/system-services/io.github.nfuaos.Install1.service\n  rm -f <root>/etc/dbus-1/system.d/io.github.nfuaos.Install1.conf\n  rm -f <root>/usr/share/polkit-1/actions/io.github.nfuaos.install.policy\n  rm -rf <root>/usr/local/libexec/nfua-install\n  rm -rf <root>/var/lib/nfua-install\n  (fake root: systemctl daemon-reload not run)\nremoved <home>/.local/bin/nfua-install\nremoved <home>/.local/share/applications/nfua-install.desktop\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-install.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-install.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-install.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-install.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-install.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-install.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-install.png\n"
+  ],
+  [
+   [
+    "--bogus"
+   ],
+   2,
+   "usage: install.py [--undo | --status | --helper | --default-opener] [--dry-run]\n"
+  ]
+ ],
+ "snapshots": [
+  {
+   "home": {
+    ".config/nfua-install/install-state.json": "3ffea279545bd86f 664",
+    ".local/bin/nfua-install": "32280e78c0bb2e4b 755",
+    ".local/share/applications/mimeinfo.cache": "a2dc34afce5d45bd 664",
+    ".local/share/applications/nfua-install.desktop": "4396fa0ae45dc7fb 644",
+    ".local/share/icons/hicolor/128x128/apps/nfua-install.png": "74c0c984e5584db5 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-install.png": "c60d316c649888f5 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-install.png": "c643cc6c9293a4f5 644",
+    ".local/share/icons/hicolor/256x256/apps/nfua-install.png": "5a6d9ca8beadc045 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-install.png": "73dfff6f5cde1269 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-install.png": "28f6bf8366dc29de 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-install.png": "3812e7457177b9bf 644",
+    ".local/share/icons/hicolor/icon-theme.cache": "d824ed157a44a03e 644"
+   },
+   "root": {}
+  },
+  {
+   "home": {
+    ".config/nfua-install/install-state.json": "3ffea279545bd86f 664",
+    ".local/bin/nfua-install": "32280e78c0bb2e4b 755",
+    ".local/share/applications/mimeinfo.cache": "a2dc34afce5d45bd 664",
+    ".local/share/applications/nfua-install.desktop": "4396fa0ae45dc7fb 644",
+    ".local/share/icons/hicolor/128x128/apps/nfua-install.png": "74c0c984e5584db5 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-install.png": "c60d316c649888f5 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-install.png": "c643cc6c9293a4f5 644",
+    ".local/share/icons/hicolor/256x256/apps/nfua-install.png": "5a6d9ca8beadc045 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-install.png": "73dfff6f5cde1269 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-install.png": "28f6bf8366dc29de 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-install.png": "3812e7457177b9bf 644",
+    ".local/share/icons/hicolor/icon-theme.cache": "d824ed157a44a03e 644",
+    ".local/share/nfua-install/install-root.json": "67d731b39e65037c 664"
+   },
+   "root": {
+    "etc/dbus-1/system.d/io.github.nfuaos.Install1.conf": "664eea08513adb68 644",
+    "etc/systemd/system/nfua-update.service": "73585c800c65db38 644",
+    "etc/systemd/system/nfua-update.timer": "0e3a36df43861a13 644",
+    "usr/local/libexec/nfua-install/nfua-install-helper": "d76362c1f7c73c00 755",
+    "usr/local/libexec/nfua-install/nfua_install/__init__.py": "e3b0c44298fc1c14 644",
+    "usr/local/libexec/nfua-install/nfua_install/aptplan.py": "64aafc8b4fe8ba0c 644",
+    "usr/local/libexec/nfua-install/nfua_install/aptread.py": "619d248b26cce7a8 644",
+    "usr/local/libexec/nfua-install/nfua_install/autocfg.py": "76b1a125f9db1a20 644",
+    "usr/local/libexec/nfua-install/nfua_install/debfile.py": "c45444d9cc1f37e2 644",
+    "usr/local/libexec/nfua-install/nfua_install/locales.py": "e405a868b77d8fe2 644",
+    "usr/local/libexec/nfua-install/nfua_install/names.py": "28c1b2180fcd20f1 644",
+    "usr/local/libexec/nfua-install/nfua_install/rollback.py": "406c1ea6e6abc482 644",
+    "usr/share/dbus-1/system-services/io.github.nfuaos.Install1.service": "f6c2b9f8aa9d2e79 644",
+    "usr/share/polkit-1/actions/io.github.nfuaos.install.policy": "1df9e514b873b705 644"
+   }
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "4fea18b04d2fc623 664"
+   },
+   "root": {}
+  }
+ ],
+ "trap_calls": "systemctl is-enabled nfua-update.timer\n"
+}

@@ -1,0 +1,115 @@
+{
+ "base": "9880226",
+ "files": [
+  {
+   "home": {}
+  },
+  {
+   "home": {
+    ".config/autostart/nfua-devices-watch.desktop": "644 f40b7ca3ff6c6954",
+    ".config/nfua-devices/install-state.json": "664 52316ddac6da4204",
+    ".local/bin/nfua-devices": "755 3a456ce4b4a0f8ab",
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/applications/nfua-devices.desktop": "644 59d1031be54c89c2",
+    ".local/share/icons/hicolor/128x128/apps/nfua-devices.png": "644 36483bfdaa234b75",
+    ".local/share/icons/hicolor/16x16/apps/nfua-devices.png": "644 58da595b695cca28",
+    ".local/share/icons/hicolor/22x22/apps/nfua-devices.png": "644 64dc3a2a66357ac7",
+    ".local/share/icons/hicolor/24x24/apps/nfua-devices.png": "644 9041d66bb83847e2",
+    ".local/share/icons/hicolor/256x256/apps/nfua-devices.png": "644 9e977919767b9791",
+    ".local/share/icons/hicolor/32x32/apps/nfua-devices.png": "644 c478a9e7df5b5a4a",
+    ".local/share/icons/hicolor/48x48/apps/nfua-devices.png": "644 07fca2ed1e70b925",
+    ".local/share/icons/hicolor/64x64/apps/nfua-devices.png": "644 ec024db03cf62882",
+    ".local/share/icons/hicolor/96x96/apps/nfua-devices.png": "644 d3ed15674d5a6241",
+    ".local/share/icons/hicolor/icon-theme.cache": "(cache)"
+   }
+  },
+  {
+   "home": {
+    ".config/autostart/nfua-devices-watch.desktop": "644 f40b7ca3ff6c6954",
+    ".config/nfua-devices/install-state.json": "664 52316ddac6da4204",
+    ".local/bin/nfua-devices": "755 3a456ce4b4a0f8ab",
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/applications/nfua-devices.desktop": "644 59d1031be54c89c2",
+    ".local/share/icons/hicolor/128x128/apps/nfua-devices.png": "644 36483bfdaa234b75",
+    ".local/share/icons/hicolor/16x16/apps/nfua-devices.png": "644 58da595b695cca28",
+    ".local/share/icons/hicolor/22x22/apps/nfua-devices.png": "644 64dc3a2a66357ac7",
+    ".local/share/icons/hicolor/24x24/apps/nfua-devices.png": "644 9041d66bb83847e2",
+    ".local/share/icons/hicolor/256x256/apps/nfua-devices.png": "644 9e977919767b9791",
+    ".local/share/icons/hicolor/32x32/apps/nfua-devices.png": "644 c478a9e7df5b5a4a",
+    ".local/share/icons/hicolor/48x48/apps/nfua-devices.png": "644 07fca2ed1e70b925",
+    ".local/share/icons/hicolor/64x64/apps/nfua-devices.png": "644 ec024db03cf62882",
+    ".local/share/icons/hicolor/96x96/apps/nfua-devices.png": "644 d3ed15674d5a6241",
+    ".local/share/icons/hicolor/icon-theme.cache": "(cache)"
+   }
+  },
+  {
+   "home": {
+    ".config/autostart/nfua-devices-watch.desktop": "644 f40b7ca3ff6c6954",
+    ".config/nfua-devices/install-state.json": "664 52316ddac6da4204",
+    ".local/bin/nfua-devices": "755 3a456ce4b4a0f8ab",
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/applications/nfua-devices.desktop": "644 59d1031be54c89c2",
+    ".local/share/icons/hicolor/128x128/apps/nfua-devices.png": "644 36483bfdaa234b75",
+    ".local/share/icons/hicolor/16x16/apps/nfua-devices.png": "644 58da595b695cca28",
+    ".local/share/icons/hicolor/22x22/apps/nfua-devices.png": "644 64dc3a2a66357ac7",
+    ".local/share/icons/hicolor/24x24/apps/nfua-devices.png": "644 9041d66bb83847e2",
+    ".local/share/icons/hicolor/256x256/apps/nfua-devices.png": "644 9e977919767b9791",
+    ".local/share/icons/hicolor/32x32/apps/nfua-devices.png": "644 c478a9e7df5b5a4a",
+    ".local/share/icons/hicolor/48x48/apps/nfua-devices.png": "644 07fca2ed1e70b925",
+    ".local/share/icons/hicolor/64x64/apps/nfua-devices.png": "644 ec024db03cf62882",
+    ".local/share/icons/hicolor/96x96/apps/nfua-devices.png": "644 d3ed15674d5a6241",
+    ".local/share/icons/hicolor/icon-theme.cache": "(cache)"
+   }
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)"
+   }
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)"
+   }
+  }
+ ],
+ "rows": [
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {}\n}\n"
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-devices\ninstalled <home>/.local/share/applications/nfua-devices.desktop\ninstalled <home>/.config/autostart/nfua-devices-watch.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/22x22/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-devices.png\n"
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {\n  \"<home>/.local/bin/nfua-devices\": \"installed\",\n  \"<home>/.local/share/applications/nfua-devices.desktop\": \"installed\",\n  \"<home>/.config/autostart/nfua-devices-watch.desktop\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-devices.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/22x22/apps/nfua-devices.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-devices.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-devices.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-devices.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-devices.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/96x96/apps/nfua-devices.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-devices.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-devices.png\": \"installed\"\n }\n}\n"
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-devices\ninstalled <home>/.local/share/applications/nfua-devices.desktop\ninstalled <home>/.config/autostart/nfua-devices-watch.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/22x22/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-devices.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-devices.png\n"
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-devices\nremoved <home>/.local/share/applications/nfua-devices.desktop\nremoved <home>/.config/autostart/nfua-devices-watch.desktop\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-devices.png\nremoved <home>/.local/share/icons/hicolor/22x22/apps/nfua-devices.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-devices.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-devices.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-devices.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-devices.png\nremoved <home>/.local/share/icons/hicolor/96x96/apps/nfua-devices.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-devices.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-devices.png\n"
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {}\n}\n"
+  ]
+ ]
+}

@@ -1,0 +1,23 @@
+# NFUA OS restore points: a restore the user scheduled runs here, early at the start, before the desktop and
+# most services. Runs only when a restore is pending (or was interrupted); then the computer restarts once
+# more. Kernel parameter nfua-restore.skip leaves it pending. Installed by nfua-restore's install.py --helper.
+[Unit]
+Description=Restore the system to a restore point (NFUA OS)
+DefaultDependencies=no
+Requires=local-fs.target
+After=local-fs.target systemd-remount-fs.service plymouth-start.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=|/var/lib/nfua-restore/pending.json
+ConditionPathExists=|/var/lib/nfua-restore/running.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/nfua-restore/nfua-restore-helper --boot
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=infinity
+RemainAfterExit=no
+
+[Install]
+WantedBy=sysinit.target

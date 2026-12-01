@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="topA" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#f8fafc"/><stop offset="100%" stop-color="#cbd5e1"/></linearGradient>
+    <linearGradient id="frontRimA" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#cbd5e1"/><stop offset="100%" stop-color="#64748b"/></linearGradient>
+    <linearGradient id="bayA" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#283548"/><stop offset="100%" stop-color="#0b1220"/></linearGradient>
+    <linearGradient id="sideA" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#94a3b8"/><stop offset="100%" stop-color="#64748b"/></linearGradient>
+    <linearGradient id="ledG" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#4ade80"/><stop offset="100%" stop-color="#16a34a"/></linearGradient>
+    <linearGradient id="netG" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#4ade80"/><stop offset="100%" stop-color="#16a34a"/></linearGradient>
+    <linearGradient id="discBody" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#f8fafc"/><stop offset="45%" stop-color="#cbd5e1"/><stop offset="100%" stop-color="#94a3b8"/></linearGradient>
+    <linearGradient id="usbShell" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#f8fafc"/><stop offset="55%" stop-color="#cbd5e1"/><stop offset="100%" stop-color="#94a3b8"/></linearGradient>
+    <linearGradient id="usbPlug" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#e2e8f0"/><stop offset="100%" stop-color="#94a3b8"/></linearGradient>
+  </defs>
+  <!-- Realistic Classic Titanium silver CD/DVD Optical Disc -->
+  <circle cx="16.0" cy="16.0" r="13.2" fill="url(#discBody)" stroke="#64748b" stroke-width="0.7"/>
+  <!-- Iridescent rainbow reflection wedges -->
+  <polygon points="16.0,16.0 6.8,6.8 11.4,4.0" fill="#ffffff" fill-opacity="0.65"/>
+  <polygon points="16.0,16.0 11.4,4.0 15.2,3.1" fill="#67e8f9" fill-opacity="0.55"/>
+  <polygon points="16.0,16.0 25.2,25.2 20.6,28.0" fill="#ffffff" fill-opacity="0.60"/>
+  <polygon points="16.0,16.0 20.6,28.0 16.8,28.9" fill="#a78bfa" fill-opacity="0.45"/>
+  <polygon points="16.0,16.0 4.2,21.2 7.2,25.0" fill="#38bdf8" fill-opacity="0.35"/>
+  <polygon points="16.0,16.0 27.8,10.8 24.8,7.0" fill="#fde047" fill-opacity="0.30"/>
+  <!-- Inner translucent polycarbonate hub rings -->
+  <circle cx="16.0" cy="16.0" r="12.9" fill="none" stroke="#ffffff" stroke-opacity="0.55" stroke-width="0.6"/>
+  <circle cx="16.0" cy="16.0" r="4.6" fill="#cbd5e1" fill-opacity="0.78" stroke="#64748b" stroke-width="0.5"/>
+  <circle cx="16.0" cy="16.0" r="3.4" fill="#94a3b8" fill-opacity="0.55"/>
+  <circle cx="16.0" cy="16.0" r="2.1" fill="#1e293b"/>
+</svg>

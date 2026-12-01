@@ -1,0 +1,13 @@
+# packaging/package.toml of the Sound dialog (contract K2). Staged by `install.py --system --destdir DIR`.
+[package]
+name = "nfua-sound"
+summary = "Classic Sound dialog: playback and recording devices, profiles, connectors"
+description = """The classic Sound control panel of the NFUA desktop: the playback and recording
+devices of the sound server with their levels, balance, connectors (ports) and card profiles,
+the default device, Listen to this device, and the sound scheme. Every change goes through
+pactl on the user's click. Run it as nfua-sound or mmsys.cpl from the Run box."""
+section = "sound"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "pulseaudio-utils"]
+recommends = ["pipewire-pulse | pulseaudio"]
+version = "auto"

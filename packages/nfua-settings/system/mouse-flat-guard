@@ -1,0 +1,109 @@
+#!/bin/bash
+# Keeps every pointer on the wanted libinput profile and speed (default: perfectly flat, no
+# acceleration, speed 0). Event-driven, zero polling: blocks on `xinput watch-props` + udev
+# input hotplug events.
+# Wanted values: ~/.config/mouse-flat-guard.conf (written by Mouse Properties):
+#     profile=0 1 0        flat ("1 0 0" = adaptive, pointer precision)
+#     speed=0.000000       libinput Accel Speed, -1.000000 .. 1.000000
+# No file or a bad line = flat, speed 0. `kill -USR1 <pid>` makes it read the file again
+# (pid in $XDG_RUNTIME_DIR/mouse-flat-guard.pid).
+# It lives and dies with ITS session: it leaves when its X server goes away (a lifeline client,
+# `xev -root -event randr`, ends with the connection), when another server holds its display
+# number (the socket's inode differs), or when its login session ($XDG_SESSION_ID) is no longer
+# active / online. It never reconnects: after a log-off the new session starts its own guard.
+export DISPLAY=${DISPLAY:-:0}
+conf="${XDG_CONFIG_HOME:-$HOME/.config}/mouse-flat-guard.conf"
+pidfile="${XDG_RUNTIME_DIR:-/tmp}/mouse-flat-guard.pid"
+
+load() {
+  want_profile="0, 1, 0"; want_speed="0.000000"
+  [ -r "$conf" ] || return 0
+  local p s
+  p=$(sed -n 's/^profile=//p' "$conf" | head -n 1)
+  s=$(sed -n 's/^speed=//p' "$conf" | head -n 1)
+  case "$p" in "1 0 0"|"0 1 0") want_profile="${p// /, }" ;; esac
+  if [[ "$s" =~ ^-?0\.[0-9]{6}$ || "$s" =~ ^-?1\.000000$ ]]; then want_speed="$s"; fi
+  [ "$want_speed" = "-0.000000" ] && want_speed="0.000000"
+  return 0
+}
+
+ids() { for id in $(xinput list --id-only 2>/dev/null); do     # mice only: a touchpad keeps its own feel
+          props=$(xinput list-props "$id" 2>/dev/null)
+          grep -q "libinput Accel Speed (" <<<"$props" && ! grep -q "libinput Tapping Enabled (" <<<"$props" && echo "$id"
+        done; }
+
+apply() {
+  load
+  [ "$want_profile" = "0, 1, 0" ] && xset m 1 0 2>/dev/null
+  for id in $(ids); do
+    p=$(xinput list-props "$id" | grep "libinput Accel Profile Enabled (" | cut -d: -f2 | xargs)
+    s=$(xinput list-props "$id" | grep "libinput Accel Speed (" | cut -d: -f2 | xargs)
+    [ "$p" = "$want_profile" ] || xinput set-prop "$id" "libinput Accel Profile Enabled" ${want_profile//,/}
+    [ "$s" = "$want_speed" ]   || xinput set-prop "$id" "libinput Accel Speed" "$want_speed"
+  done
+}
+
+dnum=${DISPLAY#*:}; dnum=${dnum%%.*}
+xsock="/tmp/.X11-unix/X$dnum"
+xid() { stat -Lc %i "$xsock" 2>/dev/null; }
+my_x=$(xid)                             # the server this guard belongs to
+my_session=${XDG_SESSION_ID:-}
+alive() {                               # still our X server and our session?
+  [ "$(xid)" = "$my_x" ] || { why="another X server (or none) on $DISPLAY"; return 1; }
+  if [ -n "$my_session" ]; then
+    case "$(loginctl show-session "$my_session" -p State --value 2>/dev/null)" in
+      active|online) ;;
+      *) why="login session $my_session is no longer active"; return 1 ;;
+    esac
+  fi
+  xset q >/dev/null 2>&1 || { why="no X connection on $DISPLAY"; return 1; }
+}
+leave() { echo "mouse-flat-guard: $why: leaving" >&2; exit 0; }
+alive || leave
+
+fifo=$(mktemp -u); mkfifo "$fifo"; exec 3<>"$fifo"; rm -f "$fifo"
+echo $$ > "$pidfile"
+trap 'echo reload >&3' USR1
+# Every helper below lives as long as it is needed and is ended by its own pid, never by name:
+#   the prop watchers (one `xinput watch-props` per pointer) until the device set changes,
+#   one `udevadm monitor` and the X lifeline for the guard's whole life.
+# A watcher prints the whole property list when it starts: that first burst wakes the guard once,
+# it checks, nothing differs, it sleeps again. Watchers are NOT restarted after a wake-up (that
+# restart printed the list again: a loop about once a second, fixed 2026-11-16), only after hotplug.
+ppids=()
+start_props() { for id in $(ids); do stdbuf -oL xinput watch-props "$id" >&3 2>/dev/null & ppids+=($!); done; }
+stop_props() {
+  [ ${#ppids[@]} -gt 0 ] || return 0
+  kill "${ppids[@]}" 2>/dev/null; wait "${ppids[@]}" 2>/dev/null; ppids=()
+}
+stdbuf -oL udevadm monitor --udev -s input >&3 2>/dev/null & upid=$!
+# the lifeline: one X client for the guard's whole life; it ends when the connection is lost
+lifeline=
+if command -v xev >/dev/null; then      # without xev the checks at every wake-up still hold
+  # its own `bash -c` (not a fork of this script): Mouse Properties counts guards by their command line
+  bash -c 'trap "kill \$xp 2>/dev/null; exit" TERM; xev -root -event randr >/dev/null 2>&1 & xp=$!; wait $xp; echo xgone' \
+    mouse-flat-guard-lifeline >&3 &
+  lifeline=$!
+fi
+trap 'stop_props; kill $upid $lifeline 2>/dev/null; [ "$(cat "$pidfile" 2>/dev/null)" = "$$" ] && rm -f "$pidfile"; exit' TERM INT EXIT
+
+seen() {                                # one line from the pipe: what kind of news it is
+  case "$1" in
+    xgone) why="the X server of $DISPLAY went away"; leave ;;
+    "UDEV "*\[*) hot=1 ;;               # a pointer came or went (not udevadm's own header lines)
+  esac
+}
+apply
+start_props
+while true; do
+  read -r -u 3 line                     # sleeps here until something happens
+  hot=0; seen "$line"
+  while read -r -t 0.3 -u 3 line; do seen "$line"; done      # the rest of the burst
+  alive || leave
+  if [ $hot = 1 ]; then                 # hotplug: let it settle, then watch the new set of pointers
+    while read -r -t 0.5 -u 3 line; do seen "$line"; done
+    stop_props; apply; start_props
+  else
+    apply                               # a property changed (or the file was re-read): put it back
+  fi
+done

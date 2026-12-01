@@ -1,0 +1,118 @@
+{
+ "base": "ba1ea44",
+ "files": [
+  {
+   "home": {}
+  },
+  {
+   "home": {
+    ".config/nfua/msinfo/install-state.json": "664 9ef0e6886df37ade",
+    ".local/bin/nfua-msinfo": "755 3a456ce4b4a0f8ab",
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/applications/nfua-msinfo.desktop": "644 af5fde704c993521",
+    ".local/share/icons/hicolor/128x128/apps/nfua-msinfo.png": "644 6b875e85bc1b9460",
+    ".local/share/icons/hicolor/16x16/apps/nfua-msinfo.png": "644 1d0d2bdc6aa051f2",
+    ".local/share/icons/hicolor/192x192/apps/nfua-msinfo.png": "644 73bafe06cd83ca45",
+    ".local/share/icons/hicolor/20x20/apps/nfua-msinfo.png": "644 206107b47f53079c",
+    ".local/share/icons/hicolor/24x24/apps/nfua-msinfo.png": "644 b8896e7aa1f2509b",
+    ".local/share/icons/hicolor/256x256/apps/nfua-msinfo.png": "644 60169450d46e312f",
+    ".local/share/icons/hicolor/32x32/apps/nfua-msinfo.png": "644 a86dab1938cbc4f3",
+    ".local/share/icons/hicolor/40x40/apps/nfua-msinfo.png": "644 15d06f499b80117a",
+    ".local/share/icons/hicolor/48x48/apps/nfua-msinfo.png": "644 fc4cb92cb4315711",
+    ".local/share/icons/hicolor/64x64/apps/nfua-msinfo.png": "644 0917e659d05dab06",
+    ".local/share/icons/hicolor/96x96/apps/nfua-msinfo.png": "644 3af96bea1a620438",
+    ".local/share/icons/hicolor/icon-theme.cache": "(cache)"
+   }
+  },
+  {
+   "home": {
+    ".config/nfua/msinfo/install-state.json": "664 9ef0e6886df37ade",
+    ".local/bin/nfua-msinfo": "755 3a456ce4b4a0f8ab",
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/applications/nfua-msinfo.desktop": "644 af5fde704c993521",
+    ".local/share/icons/hicolor/128x128/apps/nfua-msinfo.png": "644 6b875e85bc1b9460",
+    ".local/share/icons/hicolor/16x16/apps/nfua-msinfo.png": "644 1d0d2bdc6aa051f2",
+    ".local/share/icons/hicolor/192x192/apps/nfua-msinfo.png": "644 73bafe06cd83ca45",
+    ".local/share/icons/hicolor/20x20/apps/nfua-msinfo.png": "644 206107b47f53079c",
+    ".local/share/icons/hicolor/24x24/apps/nfua-msinfo.png": "644 b8896e7aa1f2509b",
+    ".local/share/icons/hicolor/256x256/apps/nfua-msinfo.png": "644 60169450d46e312f",
+    ".local/share/icons/hicolor/32x32/apps/nfua-msinfo.png": "644 a86dab1938cbc4f3",
+    ".local/share/icons/hicolor/40x40/apps/nfua-msinfo.png": "644 15d06f499b80117a",
+    ".local/share/icons/hicolor/48x48/apps/nfua-msinfo.png": "644 fc4cb92cb4315711",
+    ".local/share/icons/hicolor/64x64/apps/nfua-msinfo.png": "644 0917e659d05dab06",
+    ".local/share/icons/hicolor/96x96/apps/nfua-msinfo.png": "644 3af96bea1a620438",
+    ".local/share/icons/hicolor/icon-theme.cache": "(cache)"
+   }
+  },
+  {
+   "home": {
+    ".config/nfua/msinfo/install-state.json": "664 9ef0e6886df37ade",
+    ".local/bin/nfua-msinfo": "755 3a456ce4b4a0f8ab",
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/applications/nfua-msinfo.desktop": "644 af5fde704c993521",
+    ".local/share/icons/hicolor/128x128/apps/nfua-msinfo.png": "644 6b875e85bc1b9460",
+    ".local/share/icons/hicolor/16x16/apps/nfua-msinfo.png": "644 1d0d2bdc6aa051f2",
+    ".local/share/icons/hicolor/192x192/apps/nfua-msinfo.png": "644 73bafe06cd83ca45",
+    ".local/share/icons/hicolor/20x20/apps/nfua-msinfo.png": "644 206107b47f53079c",
+    ".local/share/icons/hicolor/24x24/apps/nfua-msinfo.png": "644 b8896e7aa1f2509b",
+    ".local/share/icons/hicolor/256x256/apps/nfua-msinfo.png": "644 60169450d46e312f",
+    ".local/share/icons/hicolor/32x32/apps/nfua-msinfo.png": "644 a86dab1938cbc4f3",
+    ".local/share/icons/hicolor/40x40/apps/nfua-msinfo.png": "644 15d06f499b80117a",
+    ".local/share/icons/hicolor/48x48/apps/nfua-msinfo.png": "644 fc4cb92cb4315711",
+    ".local/share/icons/hicolor/64x64/apps/nfua-msinfo.png": "644 0917e659d05dab06",
+    ".local/share/icons/hicolor/96x96/apps/nfua-msinfo.png": "644 3af96bea1a620438",
+    ".local/share/icons/hicolor/icon-theme.cache": "(cache)"
+   }
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)"
+   }
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)"
+   }
+  }
+ ],
+ "rows": [
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {}\n}\n"
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-msinfo\ninstalled <home>/.local/share/applications/nfua-msinfo.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/20x20/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/40x40/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/192x192/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-msinfo.png\n"
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {\n  \"<home>/.local/bin/nfua-msinfo\": \"installed\",\n  \"<home>/.local/share/applications/nfua-msinfo.desktop\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-msinfo.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/20x20/apps/nfua-msinfo.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-msinfo.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-msinfo.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/40x40/apps/nfua-msinfo.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-msinfo.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-msinfo.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/96x96/apps/nfua-msinfo.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-msinfo.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/192x192/apps/nfua-msinfo.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-msinfo.png\": \"installed\"\n }\n}\n"
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-msinfo\ninstalled <home>/.local/share/applications/nfua-msinfo.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/20x20/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/40x40/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/192x192/apps/nfua-msinfo.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-msinfo.png\n"
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-msinfo\nremoved <home>/.local/share/applications/nfua-msinfo.desktop\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-msinfo.png\nremoved <home>/.local/share/icons/hicolor/20x20/apps/nfua-msinfo.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-msinfo.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-msinfo.png\nremoved <home>/.local/share/icons/hicolor/40x40/apps/nfua-msinfo.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-msinfo.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-msinfo.png\nremoved <home>/.local/share/icons/hicolor/96x96/apps/nfua-msinfo.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-msinfo.png\nremoved <home>/.local/share/icons/hicolor/192x192/apps/nfua-msinfo.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-msinfo.png\n"
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {}\n}\n"
+  ]
+ ]
+}

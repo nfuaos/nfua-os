@@ -1,0 +1,257 @@
+{
+ "format": 1,
+ "app": "security",
+ "root": "..",
+ "slots": [
+  {
+   "id": "security.app",
+   "where": "window icon and taskbar button of NFUA Security; Start menu / Control Panel icon; the shield left of the home page headline while checking",
+   "sizes": [
+    16,
+    20,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/nfua-sec-c03-gold-bezel-azure-lime",
+   "origin": "ours",
+   "source": "NFUA Security Shield/Carbon Neon Variants/nfua-sec-c03-gold-bezel-azure-lime",
+   "fallback": "fluent:shield_checkmark",
+   "tint": false
+  },
+  {
+   "id": "security.area.home",
+   "where": "Home entry of the left pane",
+   "sizes": [
+    16,
+    20
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:home",
+   "tint": true
+  },
+  {
+   "id": "security.area.firewall",
+   "where": "Firewall tile (home page), its page header and left pane entry",
+   "sizes": [
+    16,
+    20,
+    40,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:shield_globe",
+   "tint": true
+  },
+  {
+   "id": "security.area.updates",
+   "where": "Updates tile, page header, left pane entry",
+   "sizes": [
+    16,
+    20,
+    40,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:arrow_sync",
+   "tint": true
+  },
+  {
+   "id": "security.area.restore",
+   "where": "Restore points tile, page header, left pane entry",
+   "sizes": [
+    16,
+    20,
+    40,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:history",
+   "tint": true
+  },
+  {
+   "id": "security.area.backup",
+   "where": "Backup tile, page header, left pane entry",
+   "sizes": [
+    16,
+    20,
+    40,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:database_arrow_up",
+   "tint": true
+  },
+  {
+   "id": "security.area.encryption",
+   "where": "Disk encryption tile, page header, left pane entry",
+   "sizes": [
+    16,
+    20,
+    40,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:lock_closed",
+   "tint": true
+  },
+  {
+   "id": "security.area.secureboot",
+   "where": "Secure Boot tile, page header, left pane entry",
+   "sizes": [
+    16,
+    20,
+    40,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:shield_lock",
+   "tint": true
+  },
+  {
+   "id": "security.area.account",
+   "where": "Account tile, page header, left pane entry",
+   "sizes": [
+    16,
+    20,
+    40,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:person",
+   "tint": true
+  },
+  {
+   "id": "security.area.firmware",
+   "where": "Firmware tile, page header, left pane entry",
+   "sizes": [
+    16,
+    20,
+    40,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:developer_board",
+   "tint": true
+  },
+  {
+   "id": "security.area.antivirus",
+   "where": "Virus scanner tile, page header, left pane entry",
+   "sizes": [
+    16,
+    20,
+    40,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:bug",
+   "tint": true
+  },
+  {
+   "id": "security.state.good",
+   "where": "status badge, green check: protected: bottom-right of each tile icon, next to the page header, in the left pane, and big beside the home page headline",
+   "sizes": [
+    12,
+    16,
+    20,
+    24,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:checkmark_circle",
+   "tint": true
+  },
+  {
+   "id": "security.state.warn",
+   "where": "status badge, yellow mark: worth a look: bottom-right of each tile icon, next to the page header, in the left pane, and big beside the home page headline",
+   "sizes": [
+    12,
+    16,
+    20,
+    24,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:warning",
+   "tint": true
+  },
+  {
+   "id": "security.state.bad",
+   "where": "status badge, red cross: action needed: bottom-right of each tile icon, next to the page header, in the left pane, and big beside the home page headline",
+   "sizes": [
+    12,
+    16,
+    20,
+    24,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:dismiss_circle",
+   "tint": true
+  },
+  {
+   "id": "security.state.off",
+   "where": "status badge, grey mark: optional, not set up: bottom-right of each tile icon, next to the page header, in the left pane, and big beside the home page headline",
+   "sizes": [
+    12,
+    16,
+    20,
+    24,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:info",
+   "tint": true
+  },
+  {
+   "id": "security.state.unknown",
+   "where": "status badge, grey question mark: could not check: bottom-right of each tile icon, next to the page header, in the left pane, and big beside the home page headline",
+   "sizes": [
+    12,
+    16,
+    20,
+    24,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:question_circle",
+   "tint": true
+  }
+ ]
+}

@@ -1,0 +1,112 @@
+{
+ "base": "ce495f8",
+ "files": [
+  {
+   "home": {}
+  },
+  {
+   "home": {
+    ".config/nfua/compmgmt/install.json": "664 31813245d14e5b5f",
+    ".local/bin/nfua-compmgmt": "755 3a456ce4b4a0f8ab",
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/applications/nfua-compmgmt.desktop": "644 414b87f8e617a427",
+    ".local/share/icons/hicolor/128x128/apps/nfua-compmgmt.png": "644 194678f271dbf80c",
+    ".local/share/icons/hicolor/16x16/apps/nfua-compmgmt.png": "644 e07174a1e90a668e",
+    ".local/share/icons/hicolor/22x22/apps/nfua-compmgmt.png": "644 2fe56fe18713c023",
+    ".local/share/icons/hicolor/24x24/apps/nfua-compmgmt.png": "644 9c8e5b93ff16c7a1",
+    ".local/share/icons/hicolor/256x256/apps/nfua-compmgmt.png": "644 d74411f68f26f687",
+    ".local/share/icons/hicolor/32x32/apps/nfua-compmgmt.png": "644 7ffb29819f0f6667",
+    ".local/share/icons/hicolor/48x48/apps/nfua-compmgmt.png": "644 11d970c8c6d9f4f9",
+    ".local/share/icons/hicolor/64x64/apps/nfua-compmgmt.png": "644 e9fd997d2a858d70",
+    ".local/share/icons/hicolor/96x96/apps/nfua-compmgmt.png": "644 4b2fc1fbbc7b5f85",
+    ".local/share/icons/hicolor/icon-theme.cache": "(cache)"
+   }
+  },
+  {
+   "home": {
+    ".config/nfua/compmgmt/install.json": "664 31813245d14e5b5f",
+    ".local/bin/nfua-compmgmt": "755 3a456ce4b4a0f8ab",
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/applications/nfua-compmgmt.desktop": "644 414b87f8e617a427",
+    ".local/share/icons/hicolor/128x128/apps/nfua-compmgmt.png": "644 194678f271dbf80c",
+    ".local/share/icons/hicolor/16x16/apps/nfua-compmgmt.png": "644 e07174a1e90a668e",
+    ".local/share/icons/hicolor/22x22/apps/nfua-compmgmt.png": "644 2fe56fe18713c023",
+    ".local/share/icons/hicolor/24x24/apps/nfua-compmgmt.png": "644 9c8e5b93ff16c7a1",
+    ".local/share/icons/hicolor/256x256/apps/nfua-compmgmt.png": "644 d74411f68f26f687",
+    ".local/share/icons/hicolor/32x32/apps/nfua-compmgmt.png": "644 7ffb29819f0f6667",
+    ".local/share/icons/hicolor/48x48/apps/nfua-compmgmt.png": "644 11d970c8c6d9f4f9",
+    ".local/share/icons/hicolor/64x64/apps/nfua-compmgmt.png": "644 e9fd997d2a858d70",
+    ".local/share/icons/hicolor/96x96/apps/nfua-compmgmt.png": "644 4b2fc1fbbc7b5f85",
+    ".local/share/icons/hicolor/icon-theme.cache": "(cache)"
+   }
+  },
+  {
+   "home": {
+    ".config/nfua/compmgmt/install.json": "664 31813245d14e5b5f",
+    ".local/bin/nfua-compmgmt": "755 3a456ce4b4a0f8ab",
+    ".local/share/applications/mimeinfo.cache": "(cache)",
+    ".local/share/applications/nfua-compmgmt.desktop": "644 414b87f8e617a427",
+    ".local/share/icons/hicolor/128x128/apps/nfua-compmgmt.png": "644 194678f271dbf80c",
+    ".local/share/icons/hicolor/16x16/apps/nfua-compmgmt.png": "644 e07174a1e90a668e",
+    ".local/share/icons/hicolor/22x22/apps/nfua-compmgmt.png": "644 2fe56fe18713c023",
+    ".local/share/icons/hicolor/24x24/apps/nfua-compmgmt.png": "644 9c8e5b93ff16c7a1",
+    ".local/share/icons/hicolor/256x256/apps/nfua-compmgmt.png": "644 d74411f68f26f687",
+    ".local/share/icons/hicolor/32x32/apps/nfua-compmgmt.png": "644 7ffb29819f0f6667",
+    ".local/share/icons/hicolor/48x48/apps/nfua-compmgmt.png": "644 11d970c8c6d9f4f9",
+    ".local/share/icons/hicolor/64x64/apps/nfua-compmgmt.png": "644 e9fd997d2a858d70",
+    ".local/share/icons/hicolor/96x96/apps/nfua-compmgmt.png": "644 4b2fc1fbbc7b5f85",
+    ".local/share/icons/hicolor/icon-theme.cache": "(cache)"
+   }
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)"
+   }
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "(cache)"
+   }
+  }
+ ],
+ "rows": [
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {},\n \"old_names_earlier_install\": {},\n \"renamed\": [],\n \"kept_old\": {}\n}\n"
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-compmgmt\ninstalled <home>/.local/share/applications/nfua-compmgmt.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/22x22/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-compmgmt.png\n"
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {\n  \"<home>/.local/bin/nfua-compmgmt\": \"installed\",\n  \"<home>/.local/share/applications/nfua-compmgmt.desktop\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-compmgmt.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/22x22/apps/nfua-compmgmt.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-compmgmt.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-compmgmt.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-compmgmt.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-compmgmt.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/96x96/apps/nfua-compmgmt.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-compmgmt.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-compmgmt.png\": \"installed\"\n },\n \"old_names_earlier_install\": {},\n \"renamed\": [],\n \"kept_old\": {}\n}\n"
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-compmgmt\ninstalled <home>/.local/share/applications/nfua-compmgmt.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/22x22/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-compmgmt.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-compmgmt.png\n"
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-compmgmt\nremoved <home>/.local/share/applications/nfua-compmgmt.desktop\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-compmgmt.png\nremoved <home>/.local/share/icons/hicolor/22x22/apps/nfua-compmgmt.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-compmgmt.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-compmgmt.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-compmgmt.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-compmgmt.png\nremoved <home>/.local/share/icons/hicolor/96x96/apps/nfua-compmgmt.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-compmgmt.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-compmgmt.png\n"
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {},\n \"old_names_earlier_install\": {},\n \"renamed\": [],\n \"kept_old\": {}\n}\n"
+  ]
+ ]
+}

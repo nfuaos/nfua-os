@@ -1,0 +1,15 @@
+# The user's icon set "Apps & Admin Tools Carbon Unified", icon admin-fontviewer (NFUA art, CC0 1.0).
+# sha256  file  made from (relative to the set folder; no file here is resampled from another PNG)
+801ccd53a75bfb307bec1ac32531e7e356fd206971af386d096e78f1e09de1bb  admin-fontviewer_16.png  png-full/admin-fontviewer_16.png
+8b570ad3a226917d4e3706cb4172722d4f474f160b1d9a9b0d0ed2a4de92e691  admin-fontviewer_20.png  png-full/admin-fontviewer_20.png
+5e488f9829891c293997a1588f7c0acebea095d51cf6da5f3acfaaed06f73423  admin-fontviewer_22.png  rendered from svg/admin-fontviewer.svg at 22 px (GdkPixbuf)
+cecb10e2741dfad6cc30de3b78627198eb5b0a4009aa357f7a8d338470b07c41  admin-fontviewer_24.png  png-full/admin-fontviewer_24.png
+c5d9349612e1715122492fedaa64f0a6d94e8e1dd21ca0376cfeeb0edfb2360d  admin-fontviewer_32.png  png-full/admin-fontviewer_32.png
+fd539bc4d5ae419a5b07eed3b01ec49326531d604ef51f2e09eb77174e0a9741  admin-fontviewer_40.png  png-full/admin-fontviewer_40.png
+ba5a5b9970fa41087909140205ae239568407f7ef10ac9d2caa023cdd1a391fa  admin-fontviewer_48.png  png-full/admin-fontviewer_48.png
+0f02052314fbdfdf9eb23424244c50a1cb21fbdffaf340808dd9e2451328a77b  admin-fontviewer_64.png  png-full/admin-fontviewer_64.png
+5d31cd6470e0676a65ebad5865d13b40c725bef00718e1b0de795930fdd0c052  admin-fontviewer_96.png  png-full/admin-fontviewer_96.png
+e1783fd4a5d5db308f34f248a0797f0680878c06a9a3cdb18d1bfec4f48e454b  admin-fontviewer_128.png  png-full/admin-fontviewer_128.png
+f26b9a668ea94ba01e125a3497ded0367a46d9b53e1ff5ac9bbac432df4e642b  admin-fontviewer_192.png  png-full/admin-fontviewer_192.png
+31249e7905dca2537f4cc003cecf1dfdf1d73ea5d760b78edb3a169c0c2437be  admin-fontviewer_256.png  png-full/admin-fontviewer_256.png
+0eac4b14563bde4ea0fcbd07ddfdc305a267ad73d5145631de47f1d15127a7b1  admin-fontviewer.svg  svg/admin-fontviewer.svg

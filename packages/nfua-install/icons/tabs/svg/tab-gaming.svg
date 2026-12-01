@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <clipPath id="tileClip"><rect x="2.0" y="2.0" width="28.0" height="28.0" rx="6.0"/></clipPath>
+    <linearGradient id="glossDome" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.54"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.05"/>
+    </linearGradient>
+    <linearGradient id="bevelEdge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.72"/>
+      <stop offset="22%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="85%" stop-color="#000000" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="chrome" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="48%" stop-color="#e2e8f0"/>
+      <stop offset="52%" stop-color="#94a3b8"/>
+      <stop offset="100%" stop-color="#e2e8f0"/>
+    </linearGradient>
+    <linearGradient id="ivory" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="68%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <radialGradient id="bgGame" cx="50%" cy="30%" r="76%">
+      <stop offset="0%" stop-color="#1e293b"/><stop offset="52%" stop-color="#0f172a"/><stop offset="100%" stop-color="#020617"/>
+    </radialGradient>
+    <radialGradient id="esAura" cx="50%" cy="54%" r="52%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.55"/><stop offset="60%" stop-color="#7c3aed" stop-opacity="0.28"/><stop offset="100%" stop-color="#020617" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="padShell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#334155"/><stop offset="48%" stop-color="#1e293b"/><stop offset="100%" stop-color="#090d16"/>
+    </linearGradient>
+  </defs>
+  <rect x="2.0" y="2.65" width="28.0" height="28.0" rx="6.0" fill="#000000" fill-opacity="0.34"/>
+  <g clip-path="url(#tileClip)">
+    <rect x="2" y="2" width="28" height="28" fill="url(#bgGame)"/>
+    <circle cx="16" cy="16.5" r="13.0" fill="url(#esAura)"/>
+    <path d="M 3.0,9.5 L 8.5,12.0 M 29.0,9.5 L 23.5,12.0" stroke="#22d3ee" stroke-opacity="0.35" stroke-width="1.1" stroke-linecap="round"/>
+    <path d="M 3.0,23.5 L 7.5,20.5 M 29.0,23.5 L 24.5,20.5" stroke="#a855f7" stroke-opacity="0.35" stroke-width="1.1" stroke-linecap="round"/>
+  </g>
+  <!-- Esports Controller Shadow -->
+  <path d="M 9.6,10.2 L 13.0,10.2 L 14.2,11.4 H 17.8 L 19.0,10.2 L 22.4,10.2 C 25.2,10.2 27.2,13.4 27.6,19.4 C 27.8,22.2 26.0,24.2 23.8,24.2 C 22.0,24.2 20.6,21.2 19.0,20.0 H 13.0 C 11.4,21.2 10.0,24.2 8.2,24.2 C 6.0,24.2 4.2,22.2 4.4,19.4 C 4.8,13.4 6.8,10.2 9.6,10.2 Z" fill="#000000" fill-opacity="0.65" transform="translate(0,0.8)"/>
+  <!-- Angular Pro Esports Controller Body with Neon Cyan Rim -->
+  <path d="M 9.6,9.6 L 13.0,9.6 L 14.2,10.8 H 17.8 L 19.0,9.6 L 22.4,9.6 C 25.2,9.6 27.2,12.8 27.6,18.8 C 27.8,21.6 26.0,23.6 23.8,23.6 C 22.0,23.6 20.6,20.6 19.0,19.4 H 13.0 C 11.4,20.6 10.0,23.6 8.2,23.6 C 6.0,23.6 4.2,21.6 4.4,18.8 C 4.8,12.8 6.8,9.6 9.6,9.6 Z" fill="url(#padShell)" stroke="#22d3ee" stroke-width="0.95" stroke-linejoin="round"/>
+  <!-- Glowing Center Esports V-Visor -->
+  <polygon points="14.2,12.4 16.0,14.8 17.8,12.4 16.0,13.2" fill="#22d3ee"/>
+  <rect x="14.6" y="16.4" width="2.8" height="1.1" rx="0.55" fill="#a855f7"/>
+  <!-- Brushed Chrome Pro D-Pad -->
+  <rect x="8.8" y="12.6" width="1.7" height="4.8" rx="0.4" fill="url(#ivory)"/>
+  <rect x="7.25" y="14.15" width="4.8" height="1.7" rx="0.4" fill="url(#ivory)"/>
+  <!-- Esports Thumbstick Rings -->
+  <circle cx="12.6" cy="18.0" r="1.5" fill="#090d16" stroke="#22d3ee" stroke-width="0.65"/>
+  <circle cx="19.4" cy="18.0" r="1.5" fill="#090d16" stroke="#a855f7" stroke-width="0.65"/>
+  <!-- Neon ABXY Buttons -->
+  <circle cx="22.0" cy="12.6" r="1.0" fill="#facc15"/>
+  <circle cx="23.8" cy="14.4" r="1.0" fill="#fb7185"/>
+  <circle cx="20.2" cy="14.4" r="1.0" fill="#38bdf8"/>
+  <circle cx="22.0" cy="16.2" r="1.0" fill="#4ade80"/>
+  <path d="M 2.0,8.0 C 2.0,4.2 4.2,2.0 8.0,2.0 L 24.0,2.0 C 27.8,2.0 30.0,4.2 30.0,8.0 L 30.0,13.6 Q 16.0,17.2 2.0,13.6 Z" fill="url(#glossDome)" fill-opacity="0.88" clip-path="url(#tileClip)"/>
+  <rect x="2.35" y="2.35" width="27.3" height="27.3" rx="5.65" fill="none" stroke="url(#bevelEdge)" stroke-width="0.7"/>
+  <rect x="2.0" y="2.0" width="28.0" height="28.0" rx="6.0" fill="none" stroke="#000000" stroke-opacity="0.48" stroke-width="0.65"/>
+</svg>

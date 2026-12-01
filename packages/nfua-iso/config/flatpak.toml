@@ -1,0 +1,12 @@
+# The Flatpak remote the image pre-enables system-wide (M-26, README 4.1). Hook 25-flatpak.sh
+# downloads `from` at build time (https only), nfua_iso/flatpakrepo.py checks it (only the known
+# keys, Url = `url`, the signing key's fingerprint = `fingerprint`) and it goes to
+# /etc/flatpak/remotes.d/<name>.flatpakrepo, where flatpak reads static system remotes; gate B
+# checks it again. An empty or different fingerprint stops the build: pin the 40 hex digits only
+# after comparing them with the fingerprint the repository publishes (the stop message prints the
+# downloaded key's own).
+[remote]
+name = "flathub"
+from = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+url = "https://dl.flathub.org/repo/"
+fingerprint = "6E5C05D979C76DAF93C081354184DD4D907A7CAE"

@@ -1,0 +1,45 @@
+#!/bin/sh
+# nfua-release postinst: the NFUA OS copies of the base-files conffiles and apt channel source
+# go in place (a copy changed by hand since is left alone), root directory ownership/mode are
+# repaired (G-01), and the daily motd news timer is masked.
+set -e
+SHARE=/usr/share/nfua-release
+STATE=/var/lib/nfua-release
+COPIED="/etc/lsb-release /etc/issue /etc/issue.net /etc/legal"
+SOURCES=/etc/apt/sources.list.d/nfuaos.sources
+TIMER=/etc/systemd/system/motd-news.timer
+sum() { sha256sum < "$1" | cut -d' ' -f1; }
+case "$1" in
+configure)
+    root_dir="${DPKG_ROOT:-/}"
+    if [ "$(id -u)" -eq 0 ]; then
+        chown 0:0 "$root_dir"
+    fi
+    chmod 0755 "$root_dir"
+    mkdir -p "$DPKG_ROOT$STATE"
+    for f in $COPIED $SOURCES; do
+        dst="$DPKG_ROOT$f"
+        rec="$DPKG_ROOT$STATE/$(echo "${f#/}" | tr / _).sha256"
+        mkdir -p "${dst%/*}"
+        if [ -e "$dst" ] || [ -L "$dst" ]; then
+            if [ ! -L "$dst" ] && [ -f "$dst" ] && [ -f "$rec" ] && [ "$(sum "$dst")" = "$(cat "$rec")" ]; then
+                :                              # our own earlier copy: refreshed below
+            else
+                echo "nfua-release: $f was changed by hand: left as it is" >&2
+                continue
+            fi
+        fi
+        cp "$DPKG_ROOT$SHARE$f" "$dst.nfua-new"
+        chmod 0644 "$dst.nfua-new"
+        mv -f "$dst.nfua-new" "$dst"
+        sum "$dst" > "$rec"
+    done
+    t="$DPKG_ROOT$TIMER"
+    if [ ! -e "$t" ] && [ ! -L "$t" ]; then
+        mkdir -p "${t%/*}"
+        ln -s /dev/null "$t"
+        : > "$DPKG_ROOT$STATE/motd-news.timer.masked"
+    fi
+    ;;
+esac
+exit 0

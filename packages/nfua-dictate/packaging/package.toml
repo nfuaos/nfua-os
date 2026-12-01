@@ -1,0 +1,32 @@
+# packaging/package.toml of Dictation (contract K2, nfua_common 0.2.47). Staged by
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-dictate"
+summary = "Local Whisper voice dictation for X11"
+description = """System-wide local Whisper voice typing for the NFUA desktop: press Super+H or
+Scroll Lock to record into the active window, flush chunks seamlessly while speaking with
+Numpad 0, Numpad Del or Super+Enter, and press again to finish.
+
+Starts on demand and unloads automatically after idle time. The speech engine virtual
+environment and Whisper models are downloaded strictly on demand in user space when the user runs
+nfua-dictate --speech-engine (nothing is bundled in the package)."""
+section = "utils"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-venv", "pulseaudio-utils",
+           "libglib2.0-bin", "libx11-6", "x11-xkb-utils", "xfconf", "xdotool"]
+recommends = ["nfua-clipboard"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+
+[[hotkey]]
+key = "<Super>h"
+command = "nfua-dictate"
+startup_notify = false
+
+[[hotkey]]
+key = "Scroll_Lock"
+command = "nfua-dictate"
+startup_notify = false

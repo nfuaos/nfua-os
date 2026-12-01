@@ -1,0 +1,44 @@
+{
+ "format": 1,
+ "app": "run",
+ "root": "..",
+ "slots": [
+  {
+   "id": "run.app",
+   "where": "the Run box: window icon, the 32 px picture left of its text, menu entry (installed hicolor PNGs 16-256)",
+   "sizes": [
+    16,
+    20,
+    22,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/app-run_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools/png-full/app-run",
+   "fallback": null,
+   "tint": false
+  },
+  {
+   "id": "run.error",
+   "where": "the 'was not found' box: window icon and the 32 px picture left of its message",
+   "sizes": [
+    32,
+    48,
+    64
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": false
+  }
+ ]
+}

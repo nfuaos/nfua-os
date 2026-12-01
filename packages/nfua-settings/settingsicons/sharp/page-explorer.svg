@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+<g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="butt" stroke-linejoin="miter">
+    <polygon points="3.4,7.8 12.2,7.8 14.8,10.6 28.6,10.6 28.6,26.0 3.4,26.0"/>
+    <line x1="3.4" y1="13.6" x2="28.6" y2="13.6" stroke-width="1.25"/>
+  </g>
+</svg>

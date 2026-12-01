@@ -1,0 +1,390 @@
+#!/usr/bin/python3
+"""nfua-scroll: mouse wheel "lines per notch" for the whole desktop (own code, replaces imwheel).
+
+  nfua-scroll                   start the resident helper (nfua-scroll-watch) if it is not running
+  nfua-scroll --status          JSON: running, pid, driver, factor in force, active rule, counters, last error
+  nfua-scroll --get KEY         enabled | lines | modifier_once | rules
+  nfua-scroll --set KEY=VALUE [KEY=VALUE ...]      taken over at once by the running helper
+  nfua-scroll --rules           the per-application rules as JSON
+  nfua-scroll --rules add EXPRESSION LINES|leave   (put first; an existing rule for it is replaced)
+  nfua-scroll --rules remove EXPRESSION
+  nfua-scroll --rules reset     back to the defaults
+  nfua-scroll --disable         plain wheel (1 step per notch) at once;   --enable  back on
+  nfua-scroll --restart         stop (by pid) and start again as the user unit nfua-scroll
+  nfua-scroll --quit            stop (by pid); the plain wheel stays
+  nfua-scroll --confirm         after the switch: "keyboard and mouse work with the patched driver"
+  nfua-scroll --selftest        opens a test window: roll the wheel, it counts notches and steps
+  nfua-scroll --keys            the table of settings
+
+The scaling happens in the patched X input driver (property "libinput Scroll Wheel Factor");
+the helper only sets that property. Switch-over and undo: install.py (README.md).
+"""
+import json, os, signal, subprocess, sys, time
+_LIB = os.environ.get('NFUA_COMMON') or os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'nfua-common')
+if os.path.isdir(os.path.join(_LIB, 'nfua_common')) and _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+from nfua_common import cli, config, instance, paths
+
+APP = 'nfua-scroll'
+HERE = os.path.dirname(os.path.realpath(__file__))
+WATCH = os.environ.get('NFUA_SCROLL_WATCH') or os.path.join(HERE, 'nfua-scroll-watch')
+DRIVER_TOOL = os.path.join(HERE, 'system', 'nfua-scroll-driver')     # the root part (its status: any user)
+CFG = os.environ.get('NFUA_SCROLL_CONFIG') or paths.config_dir('scroll', 'config.json')   # ~/.config/nfua/scroll
+RUN_OVERRIDE = os.environ.get('NFUA_SCROLL_RUN') or ''
+RUN_DIR = '/run/nfua-scroll'
+
+
+def run_dir():
+    return RUN_OVERRIDE or RUN_DIR
+
+
+_BASE = os.path.join(instance.runtime_dir(), 'nfua-scroll_%s' % instance.display_id())
+LOCK, STATUS = _BASE + '.lock', _BASE + '.status.json'
+DEFAULT_RULES = ['^nfua-explorer$=2', 'cs2|steam_app=leave', 'mpv=leave']
+
+
+def split_rule(text):
+    """'EXPRESSION=3' -> (expression, 3); 'x=leave' -> (x, 'leave'). Raises cli.Bad."""
+    import re
+    if not isinstance(text, str) or '=' not in text:
+        raise cli.Bad('a rule is EXPRESSION=LINES or EXPRESSION=leave: %r' % (text,))
+    expr, _, lines = text.rpartition('=')
+    if not expr:
+        raise cli.Bad('empty expression in %r' % text)
+    try:
+        re.compile(expr)
+    except re.error as e:
+        raise cli.Bad('%r is not a valid expression: %s' % (expr, e))
+    if lines != 'leave':
+        if not lines.isdigit() or not 1 <= int(lines) <= 10:
+            raise cli.Bad('lines must be 1 to 10 or "leave": %r' % text)
+        lines = int(lines)
+    return expr, lines
+
+
+def _rules(value):
+    """rules: a list of 'EXPRESSION=LINES|leave' (first match wins); text from --set: comma separated."""
+    items = value if isinstance(value, list) else cli.Names([]).parse(value)
+    if len(items) > 32:
+        raise cli.Bad('at most 32 rules')
+    for it in items:
+        split_rule(it)
+    return items
+
+
+KEYS = {
+    'enabled': cli.Bool(True, 'Scale the wheel (off: plain wheel, 1 step per notch)'),
+    'lines': cli.Int(3, 1, 10, 'Steps per wheel notch ("lines at a time")'),
+    'modifier_once': cli.Bool(True, 'Once per notch while Ctrl, Shift, Alt or Win is held (zoom, sideways scroll)'),
+    'rules': cli.Custom(DEFAULT_RULES, _rules,
+                        'Per-application rules EXPRESSION=LINES|leave on the ACTIVE window\'s class, first match wins'),
+}
+
+
+def pid_running():
+    import fcntl
+    try:
+        fd = os.open(LOCK, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                return int(os.pread(fd, 32, 0).split()[0])
+            except (ValueError, IndexError):
+                return 0
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return None
+    finally:
+        os.close(fd)
+
+
+def _is_helper(pid):
+    try:
+        exe = os.path.basename(os.readlink('/proc/%d/exe' % pid)).replace(' (deleted)', '')
+        env = open('/proc/%d/environ' % pid, 'rb').read().split(b'\0')
+    except OSError:
+        return False
+    disp = next((e[8:].decode() for e in env if e.startswith(b'DISPLAY=')), '')
+    return exe == 'nfua-scroll-watch' and instance.display_id(disp) == instance.display_id()
+
+
+def helper_status(fresh=True):
+    """What the helper reports ({} when it is not running). fresh: ask it to rewrite the file first."""
+    pid = pid_running()
+    if not pid:
+        return {}
+    if fresh and _is_helper(pid):
+        try:
+            before = os.stat(STATUS).st_mtime_ns
+        except OSError:
+            before = 0
+        os.kill(pid, signal.SIGUSR1)
+        end = time.monotonic() + 0.4
+        while time.monotonic() < end:
+            try:
+                if os.stat(STATUS).st_mtime_ns != before:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.005)
+    try:
+        with open(STATUS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def system_state():
+    try:
+        r = subprocess.run([sys.executable, '-I', DRIVER_TOOL, 'status'], capture_output=True, text=True, timeout=10)
+        d = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {'driver_file': 'unknown'}
+    st = d.get('state') or {}
+    return {'driver_file': d.get('driver_file'), 'switched': bool(d.get('installed')), 'guard_armed': bool(st.get('armed')),
+            'confirmed': st.get('confirmed', ''), 'fell_back': st.get('fell_back', ''), 'guard_pending': d.get('guard_pending')}
+
+
+def status_fields():
+    d = helper_status()
+    for k in ('pid', 'enabled', 'lines', 'modifier_once', 'rules'):
+        d.pop(k, None)
+    if not d:
+        d = {'driver': 'unknown (helper not running)', 'factor': None, 'wheel': 'as the driver was left: plain after a clean stop',
+             'last_error': ''}
+    d['system'] = system_state()
+    return d
+
+
+def stop(wait=3.0):
+    pid = pid_running()
+    if not pid:
+        return True
+    if not _is_helper(pid):
+        print('%s: pid %s holds the lock but is not nfua-scroll-watch on this display: left alone' % (APP, pid), file=sys.stderr)
+        return False
+    os.kill(pid, signal.SIGTERM)
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        if pid_running() is None:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def rules_now():
+    return cli.effective(KEYS, config.read(CFG)).get('rules', DEFAULT_RULES) if os.path.exists(CFG) else list(DEFAULT_RULES)
+
+
+def rules_cmd(rest):
+    cur = list(rules_now())
+    if not rest:
+        out = []
+        for r in cur:
+            e, l = split_rule(r)
+            out.append({'match': e, 'lines': l})
+        print(json.dumps(out, indent=1, ensure_ascii=False))
+        return 0
+    try:
+        if rest[0] == 'add' and len(rest) == 3:
+            e, l = split_rule('%s=%s' % (rest[1], rest[2]))
+            cur = ['%s=%s' % (e, l)] + [r for r in cur if split_rule(r)[0] != e]
+        elif rest[0] == 'remove' and len(rest) == 2:
+            new = [r for r in cur if split_rule(r)[0] != rest[1]]
+            if len(new) == len(cur):
+                print('%s: no rule for %r' % (APP, rest[1]), file=sys.stderr)
+                return 1
+            cur = new
+        elif rest[0] == 'reset' and len(rest) == 1:
+            cur = list(DEFAULT_RULES)
+        else:
+            print('usage: %s --rules [add EXPRESSION LINES|leave | remove EXPRESSION | reset]' % APP, file=sys.stderr)
+            return 2
+        _rules(cur)
+    except cli.Bad as e:
+        print('%s: %s' % (APP, e), file=sys.stderr)
+        return 1
+    config.merge_write(CFG, {'rules': cur})
+    return rules_cmd([])
+
+
+def set_enabled(on):
+    config.merge_write(CFG, {'enabled': on})
+    if not on and pid_running() is None:
+        subprocess.run([WATCH, '--reset'])              # no helper: put the plain wheel in place ourselves
+    print('%s: %s' % (APP, 'on' if on else 'off: plain wheel'))
+    return 0
+
+
+PROMPT = _BASE + '.prompt.json'          # the open "Keep it?" notification: {"pid", "id"}
+PROMPT_LOCK = _BASE + '.prompt.lock'     # held by the one --offer-confirm process while its prompt is open
+NOTIFY = ('org.freedesktop.Notifications', '/org/freedesktop/Notifications', 'org.freedesktop.Notifications')
+
+
+def _bus():
+    from gi.repository import Gio
+    return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def close_prompt():
+    """Close the open "Keep it?" notification (any route of confirming calls this). True = one was closed."""
+    try:
+        with open(PROMPT) as f:
+            d = json.load(f)
+        nid, owner = int(d['id']), d.get('pid')
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    try:
+        from gi.repository import GLib
+        _bus().call_sync(NOTIFY[0], NOTIFY[1], NOTIFY[2], 'CloseNotification', GLib.Variant('(u)', (nid,)),
+                         None, 0, 2000, None)
+    except Exception as e:                       # no server, or it is gone: the prompt is gone with it
+        print('%s: could not close the prompt %d: %s' % (APP, nid, e), file=sys.stderr)
+    if owner == os.getpid():
+        return True                              # called from the prompt's own process: it cleans up itself
+    end = time.monotonic() + 3                   # its --offer-confirm process leaves when the server says "closed"
+    while time.monotonic() < end and os.path.exists(PROMPT):
+        time.sleep(0.05)
+    return True
+
+
+def confirm():
+    RUN = run_dir()
+    pending = os.path.join(RUN, 'pending')
+    if not os.path.exists(pending):
+        close_prompt()                           # confirmed already (by another route): no prompt may stay open
+        print('%s: nothing to confirm (no switch is waiting)' % APP)
+        return 1
+    st = helper_status()
+    if st.get('driver') != 'patched':
+        print('%s: NOT confirmed: the patched driver is not active in this session (helper says: %s). '
+              'Start the helper (nfua-scroll) or log off and on first.' % (APP, st.get('driver', 'helper not running')), file=sys.stderr)
+        return 1
+    try:
+        with open(os.path.join(RUN, 'drop', 'confirm'), 'w') as f:
+            f.write(time.strftime('%Y-%m-%d %H:%M:%S\n'))
+    except OSError as e:
+        print('%s: cannot write the confirmation: %s' % (APP, e), file=sys.stderr)
+        return 1
+    end = time.monotonic() + 15
+    done = False
+    while time.monotonic() < end:
+        if not os.path.exists(pending):
+            done = True
+            break
+        time.sleep(0.1)
+    close_prompt()
+    if done:
+        print('%s: confirmed. The patched driver stays; the fall-back guard is disarmed.' % APP)
+    else:
+        print('%s: confirmation written, but the guard has not answered yet (nfua-scroll --status shows it)' % APP)
+    return 0
+
+
+def offer_confirm(timeout=3600):
+    """Run by the helper once real keyboard AND mouse events arrived (once per countdown): a
+    notification with a button. Only one may be open: a second call while one is open does nothing."""
+    import fcntl
+    RUN = run_dir()
+    if not os.path.exists(os.path.join(RUN, 'pending')):
+        return 0                                 # confirmed or fallen back meanwhile
+    fd = os.open(PROMPT_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0                                 # a prompt is open already
+    from gi.repository import GLib
+    try:
+        bus = _bus()
+        hints = {'urgency': GLib.Variant('y', 2)}
+        r = bus.call_sync(NOTIFY[0], NOTIFY[1], NOTIFY[2], 'Notify', GLib.Variant('(susssasa{sv}i)', (
+            'Wheel scroll speed', 0, 'input-mouse', 'New mouse driver: does everything work?',
+            'Keyboard and mouse input arrived through the patched driver. "Keep it" confirms it; '
+            'until you confirm, this question comes back at each log-on.',
+            ['confirm', 'Keep it', 'later', 'Not now'], hints, 0)), GLib.VariantType('(u)'), 0, 5000, None)
+        nid = r.unpack()[0]
+    except Exception as e:
+        print('%s: no notification could be shown (%s): confirm with  nfua-scroll --confirm' % (APP, e), file=sys.stderr)
+        return 1
+    tmp = PROMPT + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump({'pid': os.getpid(), 'id': nid}, f)
+    os.replace(tmp, PROMPT)
+    loop = GLib.MainLoop()
+    chosen = []
+
+    def on_signal(_conn, _sender, _path, _iface, name, params):
+        args = params.unpack()
+        if args[0] != nid:
+            return
+        if name == 'ActionInvoked':
+            chosen.append(args[1])
+        loop.quit()
+
+    subs = [bus.signal_subscribe(NOTIFY[0], NOTIFY[2], n, NOTIFY[1], None, 0, on_signal) for n in ('ActionInvoked', 'NotificationClosed')]
+    GLib.timeout_add_seconds(timeout, loop.quit)
+    GLib.timeout_add_seconds(5, lambda: (os.path.exists(os.path.join(RUN, 'pending')) or loop.quit()) and True)
+    loop.run()
+    for sub in subs:
+        bus.signal_unsubscribe(sub)
+    rc = 0
+    try:
+        if chosen and chosen[0] == 'confirm':
+            rc = confirm()                        # also closes this notification
+        else:
+            try:
+                bus.call_sync(NOTIFY[0], NOTIFY[1], NOTIFY[2], 'CloseNotification', GLib.Variant('(u)', (nid,)), None, 0, 2000, None)
+            except Exception:
+                pass
+    finally:
+        try:
+            with open(PROMPT) as f:
+                if json.load(f).get('pid') == os.getpid():
+                    os.unlink(PROMPT)
+        except (OSError, ValueError):
+            pass
+    return rc
+
+
+def main(argv):
+    if '--help' in argv or '-h' in argv:
+        print(__doc__.strip())
+        return 0
+    if '--keys' in argv:
+        print(cli.markdown_table(KEYS))
+        return 0
+    if argv[:1] == ['--rules']:
+        return rules_cmd(argv[1:])
+    rc = cli.run_hooks(argv, APP, KEYS, None, CFG, running=pid_running, stopped=status_fields)
+    if rc is not None:
+        return rc
+    if argv == ['--disable'] or argv == ['--enable']:
+        return set_enabled(argv[0] == '--enable')
+    if argv == ['--quit']:
+        return 0 if stop() else 1
+    if argv == ['--confirm']:
+        return confirm()
+    if argv == ['--offer-confirm']:
+        return offer_confirm()
+    if argv == ['--selftest']:
+        os.execv(sys.executable, [sys.executable, os.path.join(HERE, 'selftest.py')])
+    if argv == ['--restart']:
+        from nfua_common import restart
+        ok, detail = restart.restart([WATCH], APP, quit=stop, alive=lambda: pid_running() is not None,
+                                     ready=lambda: pid_running() is not None,
+                                     restart_on_failure=False, description='Mouse wheel scroll speed')
+        print(('%s restarted (%s)' if ok else '%s: restart failed: %s') % (APP, detail), file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+    if argv:
+        print('%s: unknown argument %s (see --help)' % (APP, argv[0]), file=sys.stderr)
+        return 2
+    if pid_running() is not None:
+        return 0
+    os.execv(WATCH, [WATCH])
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

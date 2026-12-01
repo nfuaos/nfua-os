@@ -1,0 +1,29 @@
+{
+ "format": 1,
+ "app": "notepad",
+ "root": "..",
+ "slots": [
+  {
+   "id": "notepad.app",
+   "where": "window icon, taskbar button and About box of Notepad; menu / launcher icon",
+   "sizes": [
+    16,
+    20,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/app-notepad_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools/png-full/app-notepad",
+   "fallback": null,
+   "tint": false
+  }
+ ]
+}

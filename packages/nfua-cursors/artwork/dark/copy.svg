@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <title>Arrow with a plus box</title>
+  <desc>NFUA Cursors, drawn for NFUA OS. CC0 1.0: no rights reserved.</desc>
+  <path class="sil" fill="#ffffff" stroke="#ffffff" stroke-width="2" stroke-linejoin="miter" data-meet="5" data-keep="3" d="M 2 3 L 12 13 L 7.5 13 L 10.5 19 L 8.5 20 L 5.667 14.333 L 2 18 Z"/>
+  <path class="body" fill="#000000" data-meet="5" data-keep="3" d="M 2 3 L 12 13 L 7.5 13 L 10.5 19 L 8.5 20 L 5.667 14.333 L 2 18 Z"/>
+  <path class="sil" fill="#ffffff" stroke="#ffffff" stroke-width="2" stroke-linejoin="miter" d="M 13 14 H 21 V 22 H 13 Z"/>
+  <path class="body" fill="#000000" d="M 13 14 H 21 V 22 H 13 Z"/>
+  <path class="mark" fill="#ffffff" d="M 16 15 H 18 V 21 H 16 Z"/>
+  <path class="mark" fill="#ffffff" d="M 14 17 H 20 V 19 H 14 Z"/>
+</svg>

@@ -1,0 +1,14 @@
+# The user's icon set "Apps & Admin Tools", icon app-photoviewer (NFUA art, CC0 1.0).
+# sha256  file  made from (relative to the set folder; no file here is resampled from another PNG)
+26655ad4f83341b1f35f01a8656df5d45f931feac030bc33b96c622c3af3cde9  app-photoviewer_16.png  png-full/app-photoviewer_16.png
+1b4bd07568932e7b6fc692a7d38432fe1694f3c05e380e23bd6a286314b6cf71  app-photoviewer_20.png  png-full/app-photoviewer_20.png
+6a45b61e7ac919a65243c959a8a96f641e2a4477590aab5172eefc878da7e786  app-photoviewer_24.png  png-full/app-photoviewer_24.png
+08cd7fc086cabe6c8bda33b64143321ab6b1977c2a9e0892dc7c5c2066fee91b  app-photoviewer_32.png  png-full/app-photoviewer_32.png
+e3a0f9afe37d91ffd36be8190ef516642165b787ceaffae8d040b615f3268b2c  app-photoviewer_40.png  png-full/app-photoviewer_40.png
+c09132cc577c26b5b10a920acbe8ecdf9cd1719260bea254dcf97485eca08e1f  app-photoviewer_48.png  png-full/app-photoviewer_48.png
+afaa8b023fa99120fbc4a480cb43801fac2885293d6dbfdee62a14b329d10939  app-photoviewer_64.png  png-full/app-photoviewer_64.png
+22ec564627da4a9a2fd51703485f5a78914ae4c34b6b2b29dd83f454ac09bc91  app-photoviewer_96.png  png-full/app-photoviewer_96.png
+af0e3a730ecdf50596fc99b1cc23c071819224e890df0d2061bb602f8f4d5aa9  app-photoviewer_128.png  png-full/app-photoviewer_128.png
+eda8ce1e625c8de1a02230ba8fb27702cdd0a969b1982e41485e10908f3bf9d8  app-photoviewer_192.png  png-full/app-photoviewer_192.png
+d7cb5f6c720e00bc0cf8880c70a631245cdeee28e0c819f7df4986ec3fb6947b  app-photoviewer_256.png  png-full/app-photoviewer_256.png
+e0f4997e4ed2cdcfe6a573021244acc59449561bd5bbfd0ac6987065887c2488  app-photoviewer.svg  svg/app-photoviewer.svg

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="goldBack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#c27803"/>
+    </linearGradient>
+    <linearGradient id="cbFront" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2c3649"/>
+      <stop offset="55%" stop-color="#171d29"/>
+      <stop offset="100%" stop-color="#090c12"/>
+    </linearGradient>
+    <linearGradient id="barG" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#c4b5fd"/>
+      <stop offset="100%" stop-color="#7c3aed"/>
+    </linearGradient>
+  </defs>
+  <!-- Crisp Integer Back Folder Outline + Gold Fill -->
+  <polygon points="3,3 12,3 15,6 32,6 32,26 29,29 0,29 0,6" fill="#78350f"/>
+  <polygon points="4,4 11,4 14,7 31,7 31,26 29,28 1,28 1,6" fill="url(#goldBack)"/>
+  <!-- Metallic Bezel Body -->
+  <polygon points="0,9 32,9 32,26 29,29 0,29" fill="#94a3b8"/>
+  <!-- Gold Accent Line -->
+  <rect x="1" y="10" width="30" height="1" fill="#fbbf24"/>
+  <!-- Carbon Front Face -->
+  <polygon points="1,11 31,11 31,26 28,28 1,28" fill="url(#cbFront)"/>
+  <!-- 3x3 NFUA Grid Clasp -->
+  <g><rect x="12" y="14" width="2" height="2" fill="#38bdf8"/><rect x="15" y="14" width="2" height="2" fill="#38bdf8"/><rect x="18" y="14" width="2" height="2" fill="#38bdf8"/><rect x="12" y="17" width="2" height="2" fill="#38bdf8"/><rect x="15" y="17" width="2" height="2" fill="#fbbf24"/><rect x="18" y="17" width="2" height="2" fill="#38bdf8"/><rect x="12" y="20" width="2" height="2" fill="#38bdf8"/><rect x="15" y="20" width="2" height="2" fill="#38bdf8"/><rect x="18" y="20" width="2" height="2" fill="#38bdf8"/></g>
+  <!-- Violet Stand / Bottom Bar (integer-snapped) -->
+  <polygon points="8,29 9,27 23,27 24,29" fill="#0f172a"/>
+  <polygon points="9,29 10,28 22,28 23,29" fill="url(#barG)"/>
+</svg>

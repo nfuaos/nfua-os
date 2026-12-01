@@ -1,0 +1,30 @@
+{
+ "format": 1,
+ "app": "sysprop",
+ "root": "..",
+ "slots": [
+  {
+   "id": "sysprop.app",
+   "where": "window icon, taskbar button, menu entries of System Properties",
+   "sizes": [
+    16,
+    20,
+    22,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/admin-sysprop_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools/png-full/admin-sysprop",
+   "fallback": null,
+   "tint": false
+  }
+ ]
+}

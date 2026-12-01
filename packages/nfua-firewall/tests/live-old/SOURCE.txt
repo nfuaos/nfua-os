@@ -1,0 +1,5 @@
+Read-only copies (2026-11-25) of this PC's Firewall root install under the old names, as the real
+`install.py --root-rename` backed them up on 2026-11-25 20:38 (/var/backups/nfua-firewall-root-rename/files;
+the service = revision 822f072's service/fwservice.py). The file name is the path with '/' written as '%'.
+tests/rootrename_test.sh plants the rename's backup copies while its record is in effect (the old bus
+.service name stays live as a compat file), else the live old files, else these; when a live or backed-up copy is readable it checks the four system files equal these.

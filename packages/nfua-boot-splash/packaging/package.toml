@@ -1,0 +1,21 @@
+# nfua-boot-splash: K2 package description (nfua-iso's reader; plan 2.3 step 5). The staged files come from
+# `install.py --system --destdir DIR` (the theme put together from theme/nfua, artwork/ and theme/spinner);
+# postinst offers it as a default.plymouth choice (priority 120), prerm takes it back. Until this file the
+# image carried the same metadata in nfua-iso's config/packaging/nfua-boot-splash/.
+[package]
+name = "nfua-boot-splash"
+summary = "NFUA OS boot screen"
+description = """The boot screen theme of NFUA OS: the logo sized to the screen, a spinner and the
+password prompts on black, as a script theme for the boot splash.
+
+Installing it offers the theme as the default boot screen (priority 120). All theme scripts and
+artwork are NFUA OS works (Unlicense / CC0 1.0)."""
+section = "misc"
+architecture = "all"
+depends = ["plymouth", "plymouth-label"]
+recommends = []
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

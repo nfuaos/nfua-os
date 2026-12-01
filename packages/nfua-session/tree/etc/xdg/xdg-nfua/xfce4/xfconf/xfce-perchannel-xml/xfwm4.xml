@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  NFUA window manager defaults (nfua-session; merged over xfwm4's own defaults per property).
+  theme: NFUA-100 = the NFUA frames drawn for 100 % (the scale of a fresh account on an ordinary
+  screen); NFUA is the 200 % drawing and NFUA-<percent> the others (nfua-theme). The sign-in scale
+  step switches between them when the screen scale changes.
+  title_font: the UI font role's free face (Liberation Sans).
+  wrap_windows off: a window dragged to the screen edge snaps (tile_on_move) instead of moving to
+  the next workspace. use_compositing false: the window manager compositor starts off.
+  placement_mode center with placement_ratio 100: open new windows centered by default. Window
+  cycling (Alt+Tab, Alt+Shift+Tab, Super+Tab) belongs to the NFUA task switcher: its xfwm4 keys
+  are cleared in xfce4-keyboard-shortcuts.xml.
+-->
+<channel name="xfwm4" version="1.0">
+  <property name="general" type="empty">
+    <property name="theme" type="string" value="NFUA-100"/>
+    <property name="title_font" type="string" value="Liberation Sans Bold 9"/>
+    <property name="wrap_windows" type="bool" value="false"/>
+    <property name="tile_on_move" type="bool" value="true"/>
+    <property name="use_compositing" type="bool" value="false"/>
+    <property name="placement_mode" type="string" value="center"/>
+    <property name="placement_ratio" type="int" value="100"/>
+  </property>
+</channel>

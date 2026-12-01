@@ -1,0 +1,355 @@
+{
+ "base": "4840b6a",
+ "rows": [
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-photoviewer\ninstalled <home>/.local/share/applications/nfua-photoviewer.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/192x192/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/scalable/apps/nfua-photoviewer.svg\ninstalled <home>/.config/autostart/nfua-photoviewer-background.desktop\ninstalled <home>/.config/mimeapps.list\ninstalled: <home>/.local/share/applications/nfua-photoviewer.desktop\n  default viewer for 67 picture types; backup <home>/.local/state/nfua/photoviewer/mimeapps.list.before-photoviewer\n",
+   {
+    ".config/autostart/nfua-photoviewer-background.desktop": [
+     "file",
+     "644",
+     "b52c53b788d364bcf64863dd9f444e85a4f83f2dd41dcf988f50d0e37ef4cbd1"
+    ],
+    ".config/mimeapps.list": [
+     "file",
+     "644",
+     "2d431579cffa8967ffb520116cefb11aead4b0b5c037fe7307e3c8d44e6286b2"
+    ],
+    ".config/nfua/photoviewer/install-state.json": [
+     "file",
+     "664",
+     "b1a553984eabba9e13118a772a0b5cd76db0cdd7312f21abea4b8a1801f5402a"
+    ],
+    ".local/bin/nfua-photoviewer": [
+     "file",
+     "755",
+     "b393379e8c0bc49cf0ff5af3d62a3e230345a850376e3b94f9572814dd42dd4b"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ],
+    ".local/share/applications/nfua-photoviewer.desktop": [
+     "file",
+     "644",
+     "bede68e185a3d42d58882a739ff31e119d2ce755e2219e0fe09621fcef51b092"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "af0e3a730ecdf50596fc99b1cc23c071819224e890df0d2061bb602f8f4d5aa9"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "26655ad4f83341b1f35f01a8656df5d45f931feac030bc33b96c622c3af3cde9"
+    ],
+    ".local/share/icons/hicolor/192x192/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "eda8ce1e625c8de1a02230ba8fb27702cdd0a969b1982e41485e10908f3bf9d8"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "6a45b61e7ac919a65243c959a8a96f641e2a4477590aab5172eefc878da7e786"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "d7cb5f6c720e00bc0cf8880c70a631245cdeee28e0c819f7df4986ec3fb6947b"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "08cd7fc086cabe6c8bda33b64143321ab6b1977c2a9e0892dc7c5c2066fee91b"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "c09132cc577c26b5b10a920acbe8ecdf9cd1719260bea254dcf97485eca08e1f"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "afaa8b023fa99120fbc4a480cb43801fac2885293d6dbfdee62a14b329d10939"
+    ],
+    ".local/share/icons/hicolor/96x96/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "22ec564627da4a9a2fd51703485f5a78914ae4c34b6b2b29dd83f454ac09bc91"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "cache"
+    ],
+    ".local/share/icons/hicolor/scalable/apps/nfua-photoviewer.svg": [
+     "file",
+     "644",
+     "e0f4997e4ed2cdcfe6a573021244acc59449561bd5bbfd0ac6987065887c2488"
+    ],
+    ".local/state/nfua/photoviewer/mimeapps.list.before-photoviewer": [
+     "file",
+     "664",
+     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ],
+    ".local/state/nfua/photoviewer/taken-types.txt": [
+     "file",
+     "664",
+     "28fc7457fe18d101d85b9f74130f516ee78a112564354c82095896cc789606a7"
+    ]
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "installed <home>/.local/bin/nfua-photoviewer\ninstalled <home>/.local/share/applications/nfua-photoviewer.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/192x192/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/scalable/apps/nfua-photoviewer.svg\ninstalled <home>/.config/autostart/nfua-photoviewer-background.desktop\ninstalled <home>/.config/mimeapps.list\n",
+   {
+    ".config/autostart/nfua-photoviewer-background.desktop": [
+     "file",
+     "644",
+     "b52c53b788d364bcf64863dd9f444e85a4f83f2dd41dcf988f50d0e37ef4cbd1"
+    ],
+    ".config/mimeapps.list": [
+     "file",
+     "644",
+     "2d431579cffa8967ffb520116cefb11aead4b0b5c037fe7307e3c8d44e6286b2"
+    ],
+    ".config/nfua/photoviewer/install-state.json": [
+     "file",
+     "664",
+     "b1a553984eabba9e13118a772a0b5cd76db0cdd7312f21abea4b8a1801f5402a"
+    ],
+    ".local/bin/nfua-photoviewer": [
+     "file",
+     "755",
+     "b393379e8c0bc49cf0ff5af3d62a3e230345a850376e3b94f9572814dd42dd4b"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ],
+    ".local/share/applications/nfua-photoviewer.desktop": [
+     "file",
+     "644",
+     "bede68e185a3d42d58882a739ff31e119d2ce755e2219e0fe09621fcef51b092"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "af0e3a730ecdf50596fc99b1cc23c071819224e890df0d2061bb602f8f4d5aa9"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "26655ad4f83341b1f35f01a8656df5d45f931feac030bc33b96c622c3af3cde9"
+    ],
+    ".local/share/icons/hicolor/192x192/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "eda8ce1e625c8de1a02230ba8fb27702cdd0a969b1982e41485e10908f3bf9d8"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "6a45b61e7ac919a65243c959a8a96f641e2a4477590aab5172eefc878da7e786"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "d7cb5f6c720e00bc0cf8880c70a631245cdeee28e0c819f7df4986ec3fb6947b"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "08cd7fc086cabe6c8bda33b64143321ab6b1977c2a9e0892dc7c5c2066fee91b"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "c09132cc577c26b5b10a920acbe8ecdf9cd1719260bea254dcf97485eca08e1f"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "afaa8b023fa99120fbc4a480cb43801fac2885293d6dbfdee62a14b329d10939"
+    ],
+    ".local/share/icons/hicolor/96x96/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "22ec564627da4a9a2fd51703485f5a78914ae4c34b6b2b29dd83f454ac09bc91"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "cache"
+    ],
+    ".local/share/icons/hicolor/scalable/apps/nfua-photoviewer.svg": [
+     "file",
+     "644",
+     "e0f4997e4ed2cdcfe6a573021244acc59449561bd5bbfd0ac6987065887c2488"
+    ],
+    ".local/state/nfua/photoviewer/mimeapps.list.before-photoviewer": [
+     "file",
+     "664",
+     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ],
+    ".local/state/nfua/photoviewer/taken-types.txt": [
+     "file",
+     "664",
+     "28fc7457fe18d101d85b9f74130f516ee78a112564354c82095896cc789606a7"
+    ]
+   }
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-photoviewer\ninstalled <home>/.local/share/applications/nfua-photoviewer.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/192x192/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-photoviewer.png\ninstalled <home>/.local/share/icons/hicolor/scalable/apps/nfua-photoviewer.svg\ninstalled <home>/.config/autostart/nfua-photoviewer-background.desktop\ninstalled <home>/.config/mimeapps.list\ninstalled: <home>/.local/share/applications/nfua-photoviewer.desktop\n  default viewer for 67 picture types; backup <home>/.local/state/nfua/photoviewer/mimeapps.list.before-photoviewer\n",
+   {
+    ".config/autostart/nfua-photoviewer-background.desktop": [
+     "file",
+     "644",
+     "b52c53b788d364bcf64863dd9f444e85a4f83f2dd41dcf988f50d0e37ef4cbd1"
+    ],
+    ".config/mimeapps.list": [
+     "file",
+     "644",
+     "2d431579cffa8967ffb520116cefb11aead4b0b5c037fe7307e3c8d44e6286b2"
+    ],
+    ".config/nfua/photoviewer/install-state.json": [
+     "file",
+     "664",
+     "b1a553984eabba9e13118a772a0b5cd76db0cdd7312f21abea4b8a1801f5402a"
+    ],
+    ".local/bin/nfua-photoviewer": [
+     "file",
+     "755",
+     "b393379e8c0bc49cf0ff5af3d62a3e230345a850376e3b94f9572814dd42dd4b"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ],
+    ".local/share/applications/nfua-photoviewer.desktop": [
+     "file",
+     "644",
+     "bede68e185a3d42d58882a739ff31e119d2ce755e2219e0fe09621fcef51b092"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "af0e3a730ecdf50596fc99b1cc23c071819224e890df0d2061bb602f8f4d5aa9"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "26655ad4f83341b1f35f01a8656df5d45f931feac030bc33b96c622c3af3cde9"
+    ],
+    ".local/share/icons/hicolor/192x192/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "eda8ce1e625c8de1a02230ba8fb27702cdd0a969b1982e41485e10908f3bf9d8"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "6a45b61e7ac919a65243c959a8a96f641e2a4477590aab5172eefc878da7e786"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "d7cb5f6c720e00bc0cf8880c70a631245cdeee28e0c819f7df4986ec3fb6947b"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "08cd7fc086cabe6c8bda33b64143321ab6b1977c2a9e0892dc7c5c2066fee91b"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "c09132cc577c26b5b10a920acbe8ecdf9cd1719260bea254dcf97485eca08e1f"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "afaa8b023fa99120fbc4a480cb43801fac2885293d6dbfdee62a14b329d10939"
+    ],
+    ".local/share/icons/hicolor/96x96/apps/nfua-photoviewer.png": [
+     "file",
+     "644",
+     "22ec564627da4a9a2fd51703485f5a78914ae4c34b6b2b29dd83f454ac09bc91"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "cache"
+    ],
+    ".local/share/icons/hicolor/scalable/apps/nfua-photoviewer.svg": [
+     "file",
+     "644",
+     "e0f4997e4ed2cdcfe6a573021244acc59449561bd5bbfd0ac6987065887c2488"
+    ],
+    ".local/state/nfua/photoviewer/mimeapps.list.before-photoviewer": [
+     "file",
+     "664",
+     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ],
+    ".local/state/nfua/photoviewer/taken-types.txt": [
+     "file",
+     "664",
+     "28fc7457fe18d101d85b9f74130f516ee78a112564354c82095896cc789606a7"
+    ]
+   }
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-photoviewer\nremoved <home>/.local/share/applications/nfua-photoviewer.desktop\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-photoviewer.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-photoviewer.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-photoviewer.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-photoviewer.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-photoviewer.png\nremoved <home>/.local/share/icons/hicolor/96x96/apps/nfua-photoviewer.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-photoviewer.png\nremoved <home>/.local/share/icons/hicolor/192x192/apps/nfua-photoviewer.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-photoviewer.png\nremoved <home>/.local/share/icons/hicolor/scalable/apps/nfua-photoviewer.svg\nremoved <home>/.config/autostart/nfua-photoviewer-background.desktop\nremoved; picture types go back to their previous defaults\n",
+   {
+    ".config/mimeapps.list": [
+     "file",
+     "664",
+     "f865c3182e85434aedf22ec60f7ee319eaba52d7af3c30a892092dc97c7dd341"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ],
+    ".local/state/nfua/photoviewer/mimeapps.list.before-photoviewer": [
+     "file",
+     "664",
+     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ],
+    ".local/state/nfua/photoviewer/taken-types.txt": [
+     "file",
+     "664",
+     "28fc7457fe18d101d85b9f74130f516ee78a112564354c82095896cc789606a7"
+    ]
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "",
+   {
+    ".config/mimeapps.list": [
+     "file",
+     "664",
+     "f865c3182e85434aedf22ec60f7ee319eaba52d7af3c30a892092dc97c7dd341"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ],
+    ".local/state/nfua/photoviewer/mimeapps.list.before-photoviewer": [
+     "file",
+     "664",
+     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ],
+    ".local/state/nfua/photoviewer/taken-types.txt": [
+     "file",
+     "664",
+     "28fc7457fe18d101d85b9f74130f516ee78a112564354c82095896cc789606a7"
+    ]
+   }
+  ]
+ ]
+}

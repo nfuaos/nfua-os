@@ -1,0 +1,92 @@
+#!/bin/sh
+# The taskbar's launcher (~/.local/bin/nfua-taskbar points here).
+#   nfua-taskbar            start the taskbar and keep it running
+#   nfua-taskbar --quit | --reload | --restart | --status | --keys | --get KEY | --set KEY VALUE | --refresh NAME | --winx | --shutdown-dialog | --mixer     talk to the running one
+#   (every argument goes straight to taskbar.py: a new option needs no change here)
+# If the taskbar crashes it is started again. After 3 crashes in a row (each within 30 s of its
+# start) the fallback NFUA_TASKBAR_FALLBACK takes over:
+#   panel    the old Xfce panel is started instead, so there is always a bar to click (a checkout on a
+#            PC that has xfce4-panel: the rule since 2026-11-13);
+#   restart  no panel: a notification once, then the taskbar is started again after a growing pause
+#            (NFUA_TASKBAR_BACKOFF seconds, 5, doubled after each further quick crash up to
+#            NFUA_TASKBAR_BACKOFF_MAX, 60); a run of 30 s or more starts the count afresh;
+#   auto     (the default of a checkout) panel when xfce4-panel is installed, else restart.
+# The packaged copy (install.py --system) is staged with FALLBACK_DEFAULT=restart: the NFUA desktop
+# ships no Xfce panel. Crashes are noted in ~/.cache/nfua/taskbar/taskbar.log.
+# Exit 75 (EX_TEMPFAIL, nfua_common.x11.require_display: the X display did not answer within its wait)
+# means "the display is not there yet", not a crash: wait NFUA_TASKBAR_DISPLAY_PAUSE seconds (default 2)
+# and start it again, at most NFUA_TASKBAR_DISPLAY_TRIES times in a row (default 5; with the program's
+# own 8 s wait about 50 s in all), then give up with exit 0 and a log line (no fallback panel: it
+# would find no display either). Any other code keeps the old rule: display gone = the session ended.
+DIR=$(dirname "$(readlink -f "$0")")
+PY=${NFUA_TASKBAR_PYTHON:-/usr/bin/python3}
+case "${1:-}" in
+    ?*) exec "$PY" "$DIR/taskbar.py" "$@" ;;
+esac
+LOG=${NFUA_TASKBAR_LOG:-${XDG_CACHE_HOME:-$HOME/.cache}/nfua/taskbar/taskbar.log}
+mkdir -p "$(dirname "$LOG")" 2>/dev/null
+TRIES=${NFUA_TASKBAR_DISPLAY_TRIES:-5}
+case "$TRIES" in ''|*[!0-9]*) TRIES=5 ;; esac
+PAUSE=${NFUA_TASKBAR_DISPLAY_PAUSE:-2}
+case "$PAUSE" in ''|*[!0-9.]*) PAUSE=2 ;; esac
+FALLBACK_DEFAULT=auto                               # install.py --system stages "restart" here
+BACKOFF=${NFUA_TASKBAR_BACKOFF:-5}
+case "$BACKOFF" in ''|*[!0-9]*) BACKOFF=5 ;; esac
+[ "$BACKOFF" -ge 1 ] || BACKOFF=1
+BACKOFF_MAX=${NFUA_TASKBAR_BACKOFF_MAX:-60}
+case "$BACKOFF_MAX" in ''|*[!0-9]*) BACKOFF_MAX=60 ;; esac
+[ "$BACKOFF_MAX" -ge "$BACKOFF" ] || BACKOFF_MAX=$BACKOFF
+fails=0
+waits=0
+delay=0                                             # the current back-off pause (0 = none yet)
+while :; do
+    t0=$(date +%s)
+    "$PY" "$DIR/taskbar.py"
+    rc=$?
+    [ "$rc" -eq 0 ] && exit 0                       # asked to quit, or one is already running
+    if [ "$rc" -eq 75 ]; then                       # no X display yet (see above): not a crash
+        if [ "$waits" -ge "$TRIES" ]; then
+            echo "$(date '+%F %T') no X display ${DISPLAY:-(DISPLAY not set)} after $((waits + 1)) starts, giving up" >> "$LOG"
+            exit 0
+        fi
+        waits=$((waits + 1))
+        echo "$(date '+%F %T') display not there yet (exit 75), start $((waits + 1)) of $((TRIES + 1)) in $PAUSE s" >> "$LOG"
+        sleep "$PAUSE"
+        continue
+    fi
+    waits=0
+    xset q >/dev/null 2>&1 || exit 0                # the X session is gone (logout)
+    if [ $(( $(date +%s) - t0 )) -lt 30 ]; then fails=$((fails + 1)); else fails=1; delay=0; fi
+    echo "$(date '+%F %T') taskbar ended with code $rc (crash $fails in a row)" >> "$LOG"
+    if [ "$fails" -ge 3 ]; then
+        fallback=${NFUA_TASKBAR_FALLBACK:-$FALLBACK_DEFAULT}
+        case "$fallback" in
+            panel|restart) ;;
+            *) if command -v xfce4-panel >/dev/null 2>&1; then fallback=panel; else fallback=restart; fi ;;
+        esac
+    fi
+    if [ "$fails" -ge 3 ] && [ "$fallback" = restart ]; then
+        if [ "$delay" -eq 0 ]; then
+            delay=$BACKOFF
+            [ -z "${NFUA_TASKBAR_PYTHON:-}" ] && logger -p user.err -t nfua-taskbar \
+                "taskbar crashed 3 times in a row, starting it again with a growing pause (see $LOG)"
+            command -v notify-send >/dev/null && notify-send -u critical "Taskbar" \
+                "The taskbar stopped 3 times in a row. It is started again in $delay s, with a longer pause after each further stop. Log: $LOG"
+        else
+            delay=$((delay * 2))
+            [ "$delay" -le "$BACKOFF_MAX" ] || delay=$BACKOFF_MAX
+        fi
+        echo "$(date '+%F %T') crashed $fails times in a row, starting it again in $delay s" >> "$LOG"
+        sleep "$delay"
+        continue
+    fi
+    if [ "$fails" -ge 3 ]; then
+        echo "$(date '+%F %T') giving up, starting xfce4-panel instead" >> "$LOG"
+        [ -z "${NFUA_TASKBAR_PYTHON:-}" ] && logger -p user.err -t nfua-taskbar \
+            "taskbar crashed 3 times in a row, started xfce4-panel instead (see $LOG)"
+        command -v notify-send >/dev/null && notify-send -u critical "Taskbar" \
+            "The taskbar crashed 3 times; the Xfce panel was started instead. Log: $LOG"
+        exec xfce4-panel
+    fi
+    sleep 1
+done

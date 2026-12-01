@@ -1,0 +1,23 @@
+The user's Tray-Net set, No Margins (one-colour, tintable SVGs that fill their square edge to edge),
+copied 2026-11-20 from
+  ~/Desktop/NFUA concepts/Taskbar & Tray/Tray-Net/No Margins/svg-tintable/  (the user's own pictures; origin ours)
+Slots: assets/slots.json taskbar.net.<name>.  sha256:
+2573adaa3ae3fe5281b1344f8b7e8da6d80a10d07bf2d544daea3ebcf43ef4e1  airplane.svg
+f8d4d16ac3cb51ee029d2dc61a8b6588b5bc0dd2bbfc6141c4ad993f8e4d076e  disconnected.svg
+b7dd2e3340339b0f0cf3ebdb5e02c5fe2cda1cbec1354fea6030bbd140344a1e  wifi-0-lock.svg
+d2e162d3c77c0571baac0032b9d7ca52a96b028884a349750b4453dee5786eda  wifi-0-warn.svg
+390f8e028b2a439a70285b710165a7088a1fdd491837fc65dec6bee243f37555  wifi-0.svg
+68a96cd97a540f228ff887d7e3e84afe48290436946fc1c1f122d956d1e4712a  wifi-1-lock.svg
+8873fb884b2fa1107d4347a5886e6fea878d7cda902f1ef91fa143b009a20f69  wifi-1-warn.svg
+acc7e30da73b4a591f5434b5299c55f702a3854ebb001e13c7d44f8e82b7d16f  wifi-1.svg
+733995b5847b5580c304b7bdd6b45bc2894a93b694c403cf3045c0c1b9d8e37d  wifi-2-lock.svg
+e58ab1cb4ebf9a4b17ead8224122c9ad19a821c5ef41ce1b0fed4165397c4603  wifi-2-warn.svg
+5e1ae2b52b2027e5eb29ff43b13820b5ace266d2c50c6d51fefc4037efb5ae7f  wifi-2.svg
+b7e9907a7027f14d327ae46179abcd8431f6ca4f8130167a3b268021a0b92f19  wifi-3-lock.svg
+55f327c72c74fcf9878110a8de45d94a2fb10dc8da650968fc92c5e55b118f78  wifi-3-warn.svg
+f57221a29d38097b5065d5b5af586bad0cfe842dd4aa6f416981b5b277429135  wifi-3.svg
+4622aaf496abd7b70083dd11bbb4aaed1690f1f181f91032381c135bf87294e2  wifi-4-lock.svg
+56197d28badb6f0fd635e9867e3dfb9acc33d191263a1cfae4a34fe7ed9d20b3  wifi-4-warn.svg
+b513e8f9a227dd5d6727097479f0854d1514f3de5e83597b084c8c313e1ad537  wifi-4.svg
+0a534616d7dbe56011f2bf4e9d30bedd1f7673ad2e3e8ef951a3c2c867d55784  wired-warn.svg
+244e6519e9a500894e402afea4145b458c70dcae71b52aaa240e7d00455a9683  wired.svg

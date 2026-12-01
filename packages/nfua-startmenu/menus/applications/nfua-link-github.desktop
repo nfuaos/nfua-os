@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GitHub
+Comment=NFUA OS source code on GitHub
+Exec=xdg-open https://github.com/nfuaos
+Icon=applications-development
+Terminal=false
+Categories=X-NFUA-Links;
+NoDisplay=false

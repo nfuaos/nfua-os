@@ -1,0 +1,46 @@
+#!/bin/sh
+# nfua-release postrm: remove our copies (a copy changed by hand is kept in /var/backups/nfua-release),
+# put every base-files file back where it was (dpkg-divert --remove --rename) and unmask the timer.
+set -e
+BASE=/usr/lib/nfua-release/base-files
+STATE=/var/lib/nfua-release
+COPIED="/etc/lsb-release /etc/issue /etc/issue.net /etc/legal"
+SOURCES=/etc/apt/sources.list.d/nfuaos.sources
+DIVERTED="/usr/lib/os-release /etc/lsb-release /etc/issue /etc/issue.net /etc/legal /etc/update-motd.d/10-help-text"
+TIMER=/etc/systemd/system/motd-news.timer
+sum() { sha256sum < "$1" | cut -d' ' -f1; }
+case "$1" in
+remove|abort-install|disappear)
+    for f in $COPIED $SOURCES; do
+        dst="$DPKG_ROOT$f"
+        rec="$DPKG_ROOT$STATE/$(echo "${f#/}" | tr / _).sha256"
+        if [ -e "$dst" ] || [ -L "$dst" ]; then
+            if [ ! -L "$dst" ] && [ -f "$dst" ] && [ -f "$rec" ] && [ "$(sum "$dst")" = "$(cat "$rec")" ]; then
+                rm -f "$dst"
+            else
+                bak="$DPKG_ROOT/var/backups/nfua-release$f"
+                mkdir -p "${bak%/*}"
+                mv -f "$dst" "$bak"
+                echo "nfua-release: $f was changed by hand: kept as /var/backups/nfua-release$f" >&2
+            fi
+        fi
+        rm -f "$rec"
+    done
+    for f in $DIVERTED; do
+        dpkg-divert --package nfua-release --remove --rename --divert "$BASE$f" "$f"
+    done
+    t="$DPKG_ROOT$TIMER"
+    if [ -f "$DPKG_ROOT$STATE/motd-news.timer.masked" ] && [ -L "$t" ] && [ "$(readlink "$t")" = /dev/null ]; then
+        rm -f "$t"
+    fi
+    rm -f "$DPKG_ROOT$STATE/motd-news.timer.masked"
+    if [ -d "$DPKG_ROOT$BASE" ]; then
+        find "$DPKG_ROOT$BASE" -depth -type d -empty -delete
+    fi
+    rmdir "$DPKG_ROOT/usr/lib/nfua-release" "$DPKG_ROOT$STATE" 2>/dev/null || true
+    ;;
+purge)
+    rm -rf "$DPKG_ROOT$STATE"
+    ;;
+esac
+exit 0

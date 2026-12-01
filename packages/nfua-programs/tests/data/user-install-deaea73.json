@@ -1,0 +1,69 @@
+{
+ "base": "deaea73",
+ "rows": [
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-programs\ninstalled <home>/.local/share/applications/nfua-programs.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-programs.png\ninstalled <home>/.local/share/icons/hicolor/22x22/apps/nfua-programs.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-programs.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-programs.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-programs.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-programs.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-programs.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-programs.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-programs.png\n",
+   {
+    ".config/nfua/programs/install-state.json": "present",
+    ".local/bin/nfua-programs": "x 0fccfc3bce4fdca68a4e1540cbb592bbedfd2798decc343d849d8fa507e4df52",
+    ".local/share/applications/mimeinfo.cache": "present",
+    ".local/share/applications/nfua-programs.desktop": "- f3d55a01fd16ebf60776972737e3bf214695557d2ff2dbc980968e762759518a",
+    ".local/share/icons/hicolor/128x128/apps/nfua-programs.png": "- de3da9fa49786855b90c388af9bf4c530aa09041404dc9ed2aaeda510a2ad7d3",
+    ".local/share/icons/hicolor/16x16/apps/nfua-programs.png": "- 7996e536e312e8dc5fa04ebec33a07d3aaa3edb1f291f5bb29683210b9c1deef",
+    ".local/share/icons/hicolor/22x22/apps/nfua-programs.png": "- 51eec630e305aefa5a10b354755fe66139da899d8f4f5e51f2638baae4221dc1",
+    ".local/share/icons/hicolor/24x24/apps/nfua-programs.png": "- 598c6ae23917759c9346c572b50ad64f5c0f3ddd80611c1042602aac7d4d797e",
+    ".local/share/icons/hicolor/256x256/apps/nfua-programs.png": "- 29b03788a6976fb3c497160d06de7d7ffb81816a4116d5580d04738cea39e9f0",
+    ".local/share/icons/hicolor/32x32/apps/nfua-programs.png": "- 296a414e344b6eb0e76aaa2348e43f84447789658cd33bc69a1147fbd13204ff",
+    ".local/share/icons/hicolor/48x48/apps/nfua-programs.png": "- fda1d85094cf7980616d6153fe794c907ff6dff053efe91254ecda803ad501a1",
+    ".local/share/icons/hicolor/64x64/apps/nfua-programs.png": "- d9c74b2862f41a2c742ae5f9a8bf3ef31d81a9a476b24b4916890fde27abb30c",
+    ".local/share/icons/hicolor/96x96/apps/nfua-programs.png": "- 18d9be78e3472111f203368a7e38ad6631ac35e16c905dbdd2a95b8f06dc00da",
+    ".local/share/icons/hicolor/icon-theme.cache": "present"
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {\n  \"<home>/.local/bin/nfua-programs\": \"installed\",\n  \"<home>/.local/share/applications/nfua-programs.desktop\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-programs.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/22x22/apps/nfua-programs.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-programs.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-programs.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-programs.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-programs.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/96x96/apps/nfua-programs.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-programs.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-programs.png\": \"installed\"\n }\n}\n",
+   {
+    ".config/nfua/programs/install-state.json": "present",
+    ".local/bin/nfua-programs": "x 0fccfc3bce4fdca68a4e1540cbb592bbedfd2798decc343d849d8fa507e4df52",
+    ".local/share/applications/mimeinfo.cache": "present",
+    ".local/share/applications/nfua-programs.desktop": "- f3d55a01fd16ebf60776972737e3bf214695557d2ff2dbc980968e762759518a",
+    ".local/share/icons/hicolor/128x128/apps/nfua-programs.png": "- de3da9fa49786855b90c388af9bf4c530aa09041404dc9ed2aaeda510a2ad7d3",
+    ".local/share/icons/hicolor/16x16/apps/nfua-programs.png": "- 7996e536e312e8dc5fa04ebec33a07d3aaa3edb1f291f5bb29683210b9c1deef",
+    ".local/share/icons/hicolor/22x22/apps/nfua-programs.png": "- 51eec630e305aefa5a10b354755fe66139da899d8f4f5e51f2638baae4221dc1",
+    ".local/share/icons/hicolor/24x24/apps/nfua-programs.png": "- 598c6ae23917759c9346c572b50ad64f5c0f3ddd80611c1042602aac7d4d797e",
+    ".local/share/icons/hicolor/256x256/apps/nfua-programs.png": "- 29b03788a6976fb3c497160d06de7d7ffb81816a4116d5580d04738cea39e9f0",
+    ".local/share/icons/hicolor/32x32/apps/nfua-programs.png": "- 296a414e344b6eb0e76aaa2348e43f84447789658cd33bc69a1147fbd13204ff",
+    ".local/share/icons/hicolor/48x48/apps/nfua-programs.png": "- fda1d85094cf7980616d6153fe794c907ff6dff053efe91254ecda803ad501a1",
+    ".local/share/icons/hicolor/64x64/apps/nfua-programs.png": "- d9c74b2862f41a2c742ae5f9a8bf3ef31d81a9a476b24b4916890fde27abb30c",
+    ".local/share/icons/hicolor/96x96/apps/nfua-programs.png": "- 18d9be78e3472111f203368a7e38ad6631ac35e16c905dbdd2a95b8f06dc00da",
+    ".local/share/icons/hicolor/icon-theme.cache": "present"
+   }
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-programs\nremoved <home>/.local/share/applications/nfua-programs.desktop\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-programs.png\nremoved <home>/.local/share/icons/hicolor/22x22/apps/nfua-programs.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-programs.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-programs.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-programs.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-programs.png\nremoved <home>/.local/share/icons/hicolor/96x96/apps/nfua-programs.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-programs.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-programs.png\n",
+   {
+    ".local/share/applications/mimeinfo.cache": "present"
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {}\n}\n",
+   {
+    ".local/share/applications/mimeinfo.cache": "present"
+   }
+  ]
+ ]
+}

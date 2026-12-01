@@ -1,0 +1,61 @@
+#!/bin/bash
+# xfwm4 wrapper for NFUA OS rounded bottom corners (nfua-frames/xfwm4-patch, 2026-11-20).
+# Installed as ~/.local/bin/xfwm4 (first on the session PATH; xfce4-session starts "xfwm4" by name and
+# xfwm4 registers its restart command the same way). Runs the patched xfwm4 from
+# ~/.local/lib/nfua-xfwm4/xfwm4 and falls back to the stock /usr/bin/xfwm4 when
+#   - the patched binary is missing, or ~/.config/nfua/xfwm4/use-stock exists (manual switch), or
+#   - the installed xfwm4 package version is not the one the patched binary was built for
+#     (~/.local/lib/nfua-xfwm4/BUILT_FOR): after a package update the binary must be rebuilt, or
+#   - the patched xfwm4 crashed twice within 30 s in this login (marker in $XDG_RUNTIME_DIR).
+# Every fallback writes one line to the journal (tag nfua-xfwm4, Event Viewer) and to the state folder.
+# The patched xfwm4 runs as a child so a crash can be recorded; the wrapper then exits with the same
+# status and xfce4-session restarts "xfwm4" (xfwm4 asks for RESTART_IMMEDIATELY): that restart runs
+# this wrapper again. Never restarts the WM itself (that would race the session manager).
+# The theme stays valid for both binaries (the stock xfwm4 ignores bottom_corner_radius and the
+# *-round-* pieces), so a fallback only makes the bottom corners square again.
+STOCK=${NFUA_XFWM4_STOCK:-/usr/bin/xfwm4}
+LIB=${NFUA_XFWM4_DIR:-$HOME/.local/lib/nfua-xfwm4}
+PATCHED=$LIB/xfwm4
+CFG=${XDG_CONFIG_HOME:-$HOME/.config}/nfua/xfwm4
+STATE=${XDG_RUNTIME_DIR:-/tmp/nfua-xfwm4-$(id -u)}/nfua-xfwm4
+mkdir -p "$STATE" 2>/dev/null
+
+note() {
+    printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$STATE/log" 2>/dev/null
+    [ -n "$NFUA_XFWM4_NO_JOURNAL" ] || logger -t nfua-xfwm4 -p user.warning -- "$*" 2>/dev/null
+}
+stock() { exec -a xfwm4 "$STOCK" "$@"; }
+
+[ -x "$PATCHED" ] || stock "$@"
+[ -e "$CFG/use-stock" ] && stock "$@"
+[ -e "$STATE/fallback" ] && stock "$@"
+built=$(cat "$LIB/BUILT_FOR" 2>/dev/null)
+installed=$(dpkg-query -W -f='${Version}' xfwm4 2>/dev/null)
+if [ -z "$built" ] || [ "$built" != "$installed" ]; then
+    [ -e "$STATE/version-noted" ] || { note "patched xfwm4 built for '$built', installed package is '$installed': using the stock xfwm4 (rebuild: nfua-frames/xfwm4-patch/build.sh)"; : > "$STATE/version-noted"; }
+    stock "$@"
+fi
+case " $* " in
+    *" -V "*|*" --version "*|*" -h "*|*" --help "*) exec -a xfwm4 "$PATCHED" "$@";;
+esac
+
+( exec -a xfwm4 "$PATCHED" "$@" ) &
+child=$!
+for s in TERM INT HUP QUIT USR1 USR2; do trap "kill -$s $child 2>/dev/null" $s; done
+while :; do
+    wait $child; rc=$?
+    kill -0 $child 2>/dev/null || break          # a trapped signal ended the wait, not the child
+done
+case $rc in
+    132|133|134|135|136|139)                     # SIGILL TRAP ABRT BUS FPE SEGV
+        now=$(date +%s)
+        echo "$now" >> "$STATE/crashes"
+        recent=$(awk -v n="$now" '$1 >= n - 30' "$STATE/crashes" | wc -l)
+        if [ "$recent" -ge 2 ]; then
+            : > "$STATE/fallback"
+            note "patched xfwm4 crashed $recent times within 30 s (exit $rc): stock xfwm4 for the rest of this login"
+        else
+            note "patched xfwm4 crashed (exit $rc); the session restarts it"
+        fi;;
+esac
+exit $rc

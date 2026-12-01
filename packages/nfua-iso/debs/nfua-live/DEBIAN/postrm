@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+WANTS=/etc/systemd/system/multi-user.target.wants/nfua-live-rtc.service
+case "$1" in
+remove|purge|abort-install|disappear)
+    rm -f "$DPKG_ROOT$WANTS"
+    rmdir "$DPKG_ROOT${WANTS%/*}" 2>/dev/null || true
+    ;;
+esac
+exit 0

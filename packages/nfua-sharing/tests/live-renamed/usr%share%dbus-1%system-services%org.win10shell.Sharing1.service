@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.win10shell.Sharing1
+Exec=/usr/bin/python3 -I /usr/local/libexec/nfua-sharing/nfua-sharing-service
+User=root

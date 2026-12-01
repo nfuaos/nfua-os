@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <title>Up-down arrow</title>
+  <desc>NFUA Cursors, drawn for NFUA OS. CC0 1.0: no rights reserved.</desc>
+  <g class="sym" data-cx="12" data-cy="12" data-stem="1">
+  <path class="sil" fill="#ffffff" stroke="#ffffff" stroke-width="2" stroke-linejoin="miter" data-meet="0 5" d="M 12 3 L 9.5 5.5 L 11.5 5.5 L 11.5 18.5 L 9.5 18.5 L 12 21 L 14.5 18.5 L 12.5 18.5 L 12.5 5.5 L 14.5 5.5 Z"/>
+  <path class="body" fill="#000000" data-meet="0 5" d="M 12 3 L 9.5 5.5 L 11.5 5.5 L 11.5 18.5 L 9.5 18.5 L 12 21 L 14.5 18.5 L 12.5 18.5 L 12.5 5.5 L 14.5 5.5 Z"/>
+  </g>
+</svg>

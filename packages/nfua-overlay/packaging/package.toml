@@ -1,0 +1,25 @@
+# packaging/package.toml of nfua-overlay (contract K2, nfua_common 0.2.47). The files come from
+# `install.py --system --destdir DIR` (the resident X helper nfua-overlay-x is built there: architecture amd64).
+# Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-overlay"
+summary = "In-game overlay: instant replay, recording, screenshots, FPS HUD, benchmarks"
+description = """In-game overlay for the NFUA desktop: instant replay kept in memory, screen
+recording with mixed or separate desktop and microphone tracks, whole-screen screenshots through
+NFUA Snip, customizable in-game Performance HUD over MangoHud, live GPU stats, and benchmark runs
+with frame-time charts.
+
+Started at sign-in of the NFUA session as the resident XInput 2.2 hotkey watcher, status pill, and
+toast helper; hotkeys are caught directly as raw key events without adding desktop shortcuts."""
+section = "video"
+architecture = "amd64"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "ffmpeg", "x11-utils", "x11-xserver-utils",
+           "pulseaudio-utils", "libx11-6", "libxi6", "libxext6", "libxrandr2", "libxft2", "libfontconfig1",
+           "libc6"]
+recommends = ["mangohud", "nfua-snip", "nfua-gamemode", "xdg-utils", "xdg-user-dirs"]
+suggests = ["nfua-games", "nfua-keybinder"]
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+main = "nfua_overlay/__init__.py"

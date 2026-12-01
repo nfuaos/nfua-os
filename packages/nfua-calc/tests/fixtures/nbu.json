@@ -1,0 +1,106 @@
+[
+ {
+  "r030": 840,
+  "txt": "Долар США",
+  "rate": 41.5325,
+  "cc": "USD",
+  "exchangedate": "16.11.2026",
+  "special": null
+ },
+ {
+  "r030": 978,
+  "txt": "Євро",
+  "rate": 48.1203,
+  "cc": "EUR",
+  "exchangedate": "16.11.2026",
+  "special": null
+ },
+ {
+  "r030": 826,
+  "txt": "Фунт стерлінгів",
+  "rate": 54.7811,
+  "cc": "GBP",
+  "exchangedate": "16.11.2026",
+  "special": null
+ },
+ {
+  "r030": 985,
+  "txt": "Злотий",
+  "rate": 11.302,
+  "cc": "PLN",
+  "exchangedate": "16.11.2026",
+  "special": null
+ },
+ {
+  "r030": 392,
+  "txt": "Єна",
+  "rate": 0.26914,
+  "cc": "JPY",
+  "exchangedate": "16.11.2026",
+  "special": null
+ },
+ {
+  "r030": 756,
+  "txt": "Швейцарський франк",
+  "rate": 51.441,
+  "cc": "CHF",
+  "exchangedate": "16.11.2026",
+  "special": null
+ },
+ {
+  "r030": 203,
+  "txt": "Чеська крона",
+  "rate": 1.9203,
+  "cc": "CZK",
+  "exchangedate": "16.11.2026",
+  "special": null
+ },
+ {
+  "r030": 124,
+  "txt": "Канадський долар",
+  "rate": 29.6512,
+  "cc": "CAD",
+  "exchangedate": "16.11.2026",
+  "special": null
+ },
+ {
+  "r030": 156,
+  "txt": "Юань Женьміньбі",
+  "rate": 5.832,
+  "cc": "CNY",
+  "exchangedate": "16.11.2026",
+  "special": null
+ },
+ {
+  "r030": 959,
+  "txt": "Золото",
+  "rate": 110000.5,
+  "cc": "XAU",
+  "exchangedate": "16.11.2026",
+  "special": "N"
+ },
+ {
+  "r030": 398,
+  "txt": "Теньге",
+  "rate": 0.08012,
+  "cc": "KZT",
+  "exchangedate": "16.11.2026",
+  "special": "N"
+ },
+ {
+  "r030": 949,
+  "txt": "Турецька ліра",
+  "rate": 1.0105,
+  "cc": "TRY",
+  "exchangedate": "16.11.2026",
+  "special": null
+ },
+ {
+  "r030": 348,
+  "txt": "Форинт",
+  "rate": 0.12502,
+  "cc": "HUF",
+  "exchangedate": "16.11.2026",
+  "special": null
+ }
+]

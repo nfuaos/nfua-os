@@ -1,0 +1,9 @@
+[Steam Remote Play]
+title=Steam Remote Play
+description=Steam Remote Play and In-Home Streaming from this PC to another device on the network
+ports=27031:27036/udp|27036,27037/tcp
+
+[Steam LAN Transfers]
+title=Steam Local Network Game Transfers
+description=Copying installed games between computers on the same network, and finding them
+ports=27040/tcp|27036/udp

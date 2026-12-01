@@ -1,0 +1,17 @@
+{
+ "format": 1,
+ "app": "backup",
+ "root": "..",
+ "slots": [
+  {
+   "id": "backup.app",
+   "where": "window icon and taskbar button of Backup and Restore; Start menu / launcher icon; notifications",
+   "sizes": [16, 24, 32, 48],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:archive_clock",
+   "tint": false
+  }
+ ]
+}

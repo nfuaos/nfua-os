@@ -1,0 +1,23 @@
+# packaging/package.toml of nfua-scroll (contract K2). Staged by `install.py --system --destdir DIR`,
+# which compiles nfua-scroll-watch and builds the patched libinput_drv.so offline from driver/dl/.
+# Check: python3 -m nfua_common.packaging check <repo>
+
+[package]
+name = "nfua-scroll"
+summary = "Three-line mouse wheel speed without imwheel, with per-window rules"
+description = """Mouse wheel speed control for X11 in the NFUA desktop: sets wheel scroll distance \
+in the patched libinput Xorg input driver (3 lines per notch by default) without synthetic button \
+events, keeping modifier keys and per-application rules exact.
+
+Includes the resident nfua-scroll-watch helper, the nfua-scroll command-line tool, the autostart \
+entry for the NFUA session, and the offline-built libinput_drv.so driver staged via dpkg-divert \
+with clean restoration of the distribution driver on removal."""
+section = "x11"
+architecture = "amd64"
+depends = ["python3", "python3-nfua-common", "xserver-xorg-input-libinput", "xorg-input-abi-24", "libinput10", "libx11-6", "libxi6", "libc6"]
+recommends = ["python3-pyqt6", "python3-gi", "gir1.2-glib-2.0"]
+suggests = ["nfua-settings"]
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

@@ -1,0 +1,12 @@
+Package: nfua-os-nvidia
+Version: 1.0
+Architecture: all
+Maintainer: NFUA OS <hinoobfromua@gmail.com>
+Depends: @DEPENDS@
+Section: metapackages
+Priority: optional
+Multi-Arch: foreign
+Description: NFUA OS NVIDIA graphics support (metapackage)
+ Depends on the NVIDIA graphics driver, settings, PRIME profile switcher,
+ and VA-API driver shipped on the NFUA OS NVIDIA ISO. Removing it removes
+ none of them.

@@ -1,0 +1,15 @@
+# The user's administrator shield p0, look E: solid cyan rim #38bdf8 + soft glow (nfua-art/shield e17e774; NFUA art, CC0 1.0, origin ours). Sizes up to 48 px are pixel-snapped.
+# Switch to the library's shared slot symbol.admin-shield once it is live.
+# sha256  file  made from (relative to the set folder; copied as is)
+438b128b8d33bac5cd5e51efd4ef432d0ffa34584f917ff5d27e9dfd3301145d  nfua-shield_16.png  shield/png-full/nfua-shield_16.png
+2768c67774a66538b3ee2e041bd69a46008db230f57bbf79dc3e793353f378e1  nfua-shield_20.png  shield/png-full/nfua-shield_20.png
+d2641dbb0f68fa4e635263910e1b3c9f501cb28f9bf42524dfe085902be6900b  nfua-shield_24.png  shield/png-full/nfua-shield_24.png
+93b45a7efea3463818b75c3775b27f9c1a94812a71da4e5f673fe102239f3b4a  nfua-shield_32.png  shield/png-full/nfua-shield_32.png
+1151d8d87dc455ee15bdef91e5cd713daaae4e6ac4a752004bd7b2026452a0ba  nfua-shield_40.png  shield/png-full/nfua-shield_40.png
+0e4564a7c7bc67200f5da1415581c71158ec56848eb95b72935ecfff66c7e863  nfua-shield_48.png  shield/png-full/nfua-shield_48.png
+66907d4cea782a10a5bf0ed250416c9ca8b954c7648fe4162a86f8c6d56199d4  nfua-shield_64.png  shield/png-full/nfua-shield_64.png
+6d826d4b56df97b273c291ab9b14d185bd1d96dbc8ddbb82404d0a1bc1f6140d  nfua-shield_96.png  shield/png-full/nfua-shield_96.png
+8a13ecc28ac953e9eabe7b22cbec0e96e4789b1a0c2cd0e8b8d485a71f2e9aee  nfua-shield_128.png  shield/png-full/nfua-shield_128.png
+7a40aef173471952978a868270aae5841493ea1a09e612a09a3dbc1b3849f81d  nfua-shield_192.png  shield/png-full/nfua-shield_192.png
+faed4e36c5c89fdb1bf0f12d036b92575ff569e4f275720a5e1ae6a8f8c3cc35  nfua-shield_256.png  shield/png-full/nfua-shield_256.png
+f27bf9889d65ae13d9a9cf1b771479c092740ed4b754a469a84c405d3671fa2a  nfua-shield.svg  shield/svg/nfua-shield.svg

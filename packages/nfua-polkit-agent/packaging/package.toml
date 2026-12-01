@@ -1,0 +1,20 @@
+# packaging/package.toml of NFUA Authentication Agent (contract K2). Staged by `install.py --system --destdir DIR`.
+# Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-polkit-agent"
+summary = "Native NFUA OS authentication agent for administrative actions"
+description = """User-space PolicyKit authentication agent for NFUA OS. Registers on the system
+D-Bus and delegates credential verification to the standard polkit-agent-helper-1 service with
+zero custom setuid code, zero idle CPU usage, and no ghost tray icon.
+
+Displays a native dark/light adaptive dialog with an accent banner for standard prompts and an
+amber warning banner for destructive or disk-modifying actions, an original vector shield,
+expandable action details, password visibility toggle, live Caps Lock warning, and live keyboard
+layout indicator."""
+section = "x11"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0", "polkitd", "libx11-6"]
+recommends = ["x11-xkb-utils"]
+suggests = []
+version = "auto"
+main = "nfua_polkit_agent/__init__.py"

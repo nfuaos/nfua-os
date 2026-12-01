@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=io.github.nfuaos.Restore1
+Exec=/usr/bin/python3 -I -B /usr/local/libexec/nfua-restore/nfua-restore-helper
+User=root

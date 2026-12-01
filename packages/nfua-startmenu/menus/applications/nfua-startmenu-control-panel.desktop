@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Control Panel
+Comment=The classic Control Panel window
+Exec=nfua-settings --control
+Icon=preferences-system
+X-NFUA-StartMenu-Icon=../../../nfua-settings/assets/cpicons/control-48.png
+X-NFUA-StartMenu-Command=nfua-settings
+Categories=X-NFUA-System;
+NoDisplay=false

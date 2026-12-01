@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- nfua-diskmgmt (Disk Management). Installed by install_helper.py, removed by its undo. -->
+<policyconfig>
+  <vendor>NFUA OS</vendor>
+  <icon_name>drive-harddisk</icon_name>
+
+  <action id="io.github.nfuaos.diskmgmt.read">
+    <description>Read the state of an NTFS volume (hibernated, journal, needs a check)</description>
+    <message>Authentication is required to read the state of a disk volume</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.nfuaos.diskmgmt.ntfs-driver">
+    <description>Change the driver that mounts NTFS volumes</description>
+    <message>Disk Management: authentication is required to change the NTFS driver (/etc/udisks2/mount_options.conf)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.nfuaos.diskmgmt.fstab">
+    <description>Manage automatic startup mounts in /etc/fstab</description>
+    <message>Disk Management: authentication is required to configure automatic startup mounting (/etc/fstab)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

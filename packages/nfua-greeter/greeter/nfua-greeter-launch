@@ -1,0 +1,103 @@
+#!/bin/sh
+# nfua-greeter launcher: what LightDM runs (Exec of nfua-greeter.desktop). POSIX sh only, so it
+# works even when Python or Qt is broken.
+#
+# Runs the greeter (greeter.py). A login screen must ALWAYS appear, so it runs
+# lightdm-gtk-greeter instead (at the greeter's scale: the settings file's `scale`, for "auto" the
+# one greeter.py measured on the primary screen, else 1), on the same LightDM connection (LightDM accepts a second
+# greeter connecting on the same pipes; tested), when the greeter
+#   - cannot be started (no python3 / greeter.py, no temporary file),
+#   - exits with any code but 0 (0 = LightDM started a session),
+#   - is ended by a signal that did not come through this launcher,
+#   - shows no picture within 30 s (it is then killed by its pid).
+# When LightDM ends the greeter (SIGTERM / SIGHUP / SIGINT to this launcher, sent by
+# lightdm-greeter-session), the launcher passes the signal to the greeter and exits 0: no fallback.
+#
+# Messages go to stderr = LightDM's greeter log (/var/log/lightdm/seat0-greeter.log).
+
+DIR=/usr/local/share/nfua-greeter
+FALLBACK=/usr/sbin/lightdm-gtk-greeter
+WAIT=150                                     # 150 x 0.2 s = 30 s until the first picture
+CONF=
+if [ "$NFUA_GREETER_TEST" = 1 ]; then        # set only by the tests' greeter entry
+    DIR=${NFUA_GREETER_DIR:-$DIR}
+    CONF=$NFUA_GREETER_CONF
+    FALLBACK=${NFUA_GREETER_FALLBACK:-$FALLBACK}
+    WAIT=${NFUA_GREETER_WAIT:-$WAIT}
+fi
+
+say() { echo "nfua-greeter-launch: $*" >&2; }
+child=
+ready=
+
+# GTK takes whole numbers only: 1.75 and up -> 2, 2.75 and up -> 3 ...; anything odd -> 1.
+gdk_scale() {
+    v=$1; i=${v%%.*}; f=${v#"$i"}; f=${f#.}; f=${f%"${f#?}"}
+    case $i in ''|*[!0-9]*) echo 1; return ;; esac
+    case $f in [7-9]) i=$((i + 1)) ;; esac
+    [ "$i" -lt 1 ] && i=1
+    [ "$i" -gt 4 ] && i=4
+    echo "$i"
+}
+
+fallback_scale() {
+    s=$(sed -n 's/^[[:space:]]*scale[[:space:]]*=[[:space:]]*//p' "${CONF:-$DIR/nfua-greeter.conf}" 2>/dev/null | tail -n 1)
+    case $s in
+        ''|auto|*[!0-9.]*) s=
+            [ -n "$ready" ] && s=$(head -n 1 "$ready.scale" 2>/dev/null) ;;
+    esac
+    gdk_scale "${s:-1}"
+}
+
+fallback() {
+    gs=$(fallback_scale)
+    say "$1: starting lightdm-gtk-greeter instead (GDK_SCALE=$gs)"
+    trap - TERM INT HUP
+    [ -n "$ready" ] && rm -f "$ready" "$ready.scale"
+    exec env GDK_SCALE="$gs" "$FALLBACK"
+}
+
+leave() {                                    # LightDM ends the greeter
+    trap - TERM INT HUP
+    if [ -n "$child" ]; then
+        kill -TERM "$child" 2>/dev/null
+        wait "$child" 2>/dev/null
+    fi
+    [ -n "$ready" ] && rm -f "$ready" "$ready.scale"
+    exit 0
+}
+trap leave TERM INT HUP
+
+[ -x /usr/bin/python3 ] || fallback "no /usr/bin/python3"
+[ -r "$DIR/greeter.py" ] || fallback "no $DIR/greeter.py"
+ready=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/nfua-greeter-ready.XXXXXX" 2>/dev/null) || \
+    ready=$(mktemp /tmp/nfua-greeter-ready.XXXXXX 2>/dev/null) || fallback "no temporary file"
+
+NFUA_GREETER_READY="$ready" /usr/bin/python3 -I "$DIR/greeter.py" &
+child=$!
+
+n=0
+while :; do
+    if ! kill -0 "$child" 2>/dev/null; then
+        break                                # ended before its first picture: handled below
+    fi
+    [ -s "$ready" ] && break
+    n=$((n + 1))
+    if [ "$n" -ge "$WAIT" ]; then
+        kill -KILL "$child" 2>/dev/null
+        wait "$child" 2>/dev/null
+        child=
+        fallback "no picture within $((WAIT / 5)) s"
+    fi
+    sleep 0.2
+done
+
+wait "$child"
+rc=$?
+child=
+case $rc in 0) rm -f "$ready" "$ready.scale"; ready= ;; esac
+case $rc in
+    0) exit 0 ;;
+    *) if [ "$rc" -gt 128 ]; then fallback "greeter killed by signal $((rc - 128))"; fi
+       fallback "greeter exited with $rc" ;;
+esac

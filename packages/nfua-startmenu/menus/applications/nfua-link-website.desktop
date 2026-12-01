@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NFUA OS Website
+Comment=Official NFUA OS website
+Exec=xdg-open https://nfuaos.org
+Icon=web-browser
+Terminal=false
+Categories=X-NFUA-Links;
+NoDisplay=false

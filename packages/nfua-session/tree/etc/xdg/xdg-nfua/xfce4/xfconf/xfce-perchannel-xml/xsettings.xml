@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  NFUA look defaults for GTK and X programs (nfua-session; merged over the base xsettings file per
+  property). Theme: Arc-Dark (matching gtk-3.0/settings.ini). Cursor: NFUA-Cursors at 32 px (32 x
+  the scale; the sign-in scale step sets the size for other scales). Icons: the system icon theme
+  of the image. Fonts by role: UI = Liberation Sans, monospace = Cascadia Mono (the library's free
+  defaults). Smoothing on with slight hinting (the library's default for a fresh account; Settings
+  > Fonts switches it).
+-->
+<channel name="xsettings" version="1.0">
+  <property name="Net" type="empty">
+    <property name="ThemeName" type="string" value="Arc-Dark"/>
+    <property name="IconThemeName" type="string" value="Adwaita"/>
+  </property>
+  <property name="Xft" type="empty">
+    <property name="Antialias" type="int" value="1"/>
+    <property name="Hinting" type="int" value="1"/>
+    <property name="HintStyle" type="string" value="hintslight"/>
+  </property>
+  <property name="Gtk" type="empty">
+    <property name="FontName" type="string" value="Liberation Sans 10"/>
+    <property name="MonospaceFontName" type="string" value="Cascadia Mono 10"/>
+    <property name="CursorThemeName" type="string" value="NFUA-Cursors"/>
+    <property name="CursorThemeSize" type="int" value="32"/>
+  </property>
+</channel>

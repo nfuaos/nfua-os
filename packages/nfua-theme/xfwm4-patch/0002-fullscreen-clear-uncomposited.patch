@@ -1,0 +1,378 @@
+From: NFUA OS (nfua-frames)
+Subject: [PATCH] Clear uncomposited fullscreen and borderless transitions to prevent frame-shift ghosts
+
+When the compositor is inactive (!compositorIsActive), transitioning a decorated window to
+fullscreen (or stripping decorations for a full-monitor borderless window, or mapping a new
+unpainted fullscreen window) can leave shifted desktop/taskbar pixels visible ("double taskbar /
+frame shift" glitch):
+- Stock xfwm4 creates c->frame with bit_gravity = StaticGravity and no background_pixel
+  (background_pixmap = None) on default-visual clients, so an unpainted fullscreen window on
+  initial map inherits existing screen pixels instead of black.
+- On runtime decorated -> fullscreen (clientUpdateFullscreenState) and decorated -> undecorated
+  full-monitor borderless (_MOTIF_WM_HINTS / ConfigureRequest resize to full monitor), c->window's
+  client bit_gravity causes X11 ConfigureWindow to bit-blit old (+left, +title_h) pixels to (0, 0),
+  while unpainted regions retain underlying screen/panel pixels.
+
+With this patch (strictly gated on !compositorIsActive (c->screen_info)):
+- clientFrame() creates c->frame cleanly at (frameX, frameY) with bit_gravity = ForgetGravity
+  and background_pixel = BlackPixel (when c->depth != 32) for initial fullscreen/full-monitor
+  borderless clients.
+- clientPrepareUncompositedUnframe() / clientFinishUncompositedUnframe() grab the server briefly,
+  save c->window's bit_gravity, temporarily set ForgetGravity on c->window (without altering
+  c->window's background_pixel or background_pixmap) and ForgetGravity (+ BlackPixel for
+  non-32-bit frames) on c->frame during reconfiguration, paint c->window black once via a
+  transient GC, flush, and immediately restore c->window's saved bit_gravity and c->frame's
+  StaticGravity.
+- `xfwm4 --version` keeps "NFUA bottom corner radius: Yes" and appends
+  "NFUA uncomposited fullscreen clear: Yes".
+
+diff --git a/src/client.c b/src/client.c
+index 029f850..5829120 100644
+--- a/src/client.c
++++ b/src/client.c
+@@ -893,12 +893,107 @@ clientReconfigure (Client *c, unsigned short flags)
+     clientConfigure (c, &wc, CWX | CWY | CWWidth | CWHeight, flags);
+ }
+ 
++gboolean
++clientPrepareUncompositedUnframe (Client *c, int *saved_bit_gravity)
++{
++    ScreenInfo *screen_info;
++    DisplayInfo *display_info;
++    XWindowAttributes attr;
++    XSetWindowAttributes swa;
++    unsigned long frame_mask;
++
++    g_return_val_if_fail (c != NULL, FALSE);
++    g_return_val_if_fail (saved_bit_gravity != NULL, FALSE);
++
++    screen_info = c->screen_info;
++    display_info = screen_info->display_info;
++
++    if (compositorIsActive (screen_info) ||
++        !FLAG_TEST (c->xfwm_flags, XFWM_FLAG_MANAGED) ||
++        c->frame == None || c->window == None)
++    {
++        return FALSE;
++    }
++
++    myDisplayGrabServer (display_info);
++    myDisplayErrorTrapPush (display_info);
++
++    if (!XGetWindowAttributes (display_info->dpy, c->window, &attr))
++    {
++        myDisplayErrorTrapPopIgnored (display_info);
++        myDisplayUngrabServer (display_info);
++        return FALSE;
++    }
++
++    *saved_bit_gravity = attr.bit_gravity;
++
++    /* NFUA: skip MoveResize copying old (+left, +title_h) pixels to (0, 0) */
++    swa.bit_gravity = ForgetGravity;
++    XChangeWindowAttributes (display_info->dpy, c->window, CWBitGravity, &swa);
++
++    frame_mask = CWBitGravity;
++    if (c->depth != 32)
++    {
++        swa.background_pixel = BlackPixel (display_info->dpy, screen_info->screen);
++        frame_mask |= CWBackPixel;
++    }
++    XChangeWindowAttributes (display_info->dpy, c->frame, frame_mask, &swa);
++
++    myDisplayErrorTrapPopIgnored (display_info);
++    return TRUE;
++}
++
++void
++clientFinishUncompositedUnframe (Client *c, int saved_bit_gravity)
++{
++    ScreenInfo *screen_info;
++    DisplayInfo *display_info;
++    XSetWindowAttributes swa;
++    XGCValues gcv;
++    GC gc;
++
++    g_return_if_fail (c != NULL);
++
++    screen_info = c->screen_info;
++    display_info = screen_info->display_info;
++
++    if (c->frame == None || c->window == None)
++    {
++        myDisplayUngrabServer (display_info);
++        return;
++    }
++
++    myDisplayErrorTrapPush (display_info);
++    if (c->width > 0 && c->height > 0)
++    {
++        gcv.foreground = (c->depth == 32) ? 0 : BlackPixel (display_info->dpy, screen_info->screen);
++        gc = XCreateGC (display_info->dpy, c->window, GCForeground, &gcv);
++        if (gc != None)
++        {
++            XFillRectangle (display_info->dpy, c->window, gc, 0, 0,
++                            (unsigned int) c->width, (unsigned int) c->height);
++            XFreeGC (display_info->dpy, gc);
++        }
++    }
++
++    swa.bit_gravity = saved_bit_gravity;
++    XChangeWindowAttributes (display_info->dpy, c->window, CWBitGravity, &swa);
++    swa.bit_gravity = StaticGravity;
++    XChangeWindowAttributes (display_info->dpy, c->frame, CWBitGravity, &swa);
++
++    XFlush (display_info->dpy);
++    myDisplayErrorTrapPopIgnored (display_info);
++    myDisplayUngrabServer (display_info);
++}
++
+ void
+ clientMoveResizeWindow (Client *c, XWindowChanges * wc, unsigned long mask)
+ {
+     ScreenInfo *screen_info;
+     DisplayInfo *display_info;
+     unsigned short flags;
++    gboolean uncomposited_unframe = FALSE;
++    int saved_bit_gravity = ForgetGravity;
+ 
+     g_return_if_fail (c != NULL);
+     TRACE ("client \"%s\" (0x%lx)", c->name, c->window);
+@@ -985,7 +1080,39 @@ clientMoveResizeWindow (Client *c, XWindowChanges * wc, unsigned long mask)
+         }
+     }
+     /* And finally, configure the window */
++    if (!compositorIsActive (screen_info) &&
++        FLAG_TEST (c->xfwm_flags, XFWM_FLAG_MANAGED) &&
++        !FLAG_TEST (c->xfwm_flags, XFWM_FLAG_HAS_BORDER) &&
++        !FLAG_TEST (c->flags, CLIENT_FLAG_FULLSCREEN) &&
++        (c->type == WINDOW_NORMAL) &&
++        (mask & (CWX | CWY | CWWidth | CWHeight)))
++    {
++        GdkRectangle rect;
++        int new_x = (mask & CWX) ? wc->x : c->x;
++        int new_y = (mask & CWY) ? wc->y : c->y;
++        int new_w = (mask & CWWidth) ? wc->width : c->width;
++        int new_h = (mask & CWHeight) ? wc->height : c->height;
++        gboolean was_covering, now_covering;
++
++        myScreenFindMonitorAtPoint (screen_info,
++                                    new_x + (new_w / 2),
++                                    new_y + (new_h / 2), &rect);
++        was_covering = (c->x <= rect.x && c->y <= rect.y &&
++                        c->x + c->width >= rect.x + rect.width &&
++                        c->y + c->height >= rect.y + rect.height);
++        now_covering = (new_x <= rect.x && new_y <= rect.y &&
++                        new_x + new_w >= rect.x + rect.width &&
++                        new_y + new_h >= rect.y + rect.height);
++        if (!was_covering && now_covering)
++        {
++            uncomposited_unframe = clientPrepareUncompositedUnframe (c, &saved_bit_gravity);
++        }
++    }
+     clientConfigure (c, wc, mask, flags);
++    if (uncomposited_unframe)
++    {
++        clientFinishUncompositedUnframe (c, saved_bit_gravity);
++    }
+ }
+ 
+ void
+@@ -1014,6 +1141,7 @@ clientApplyMWMHints (Client *c, gboolean update)
+     ScreenInfo *screen_info;
+     DisplayInfo *display_info;
+     XWindowChanges wc;
++    gboolean had_border;
+ 
+     g_return_if_fail (c != NULL);
+     g_return_if_fail (c->window != None);
+@@ -1021,6 +1149,7 @@ clientApplyMWMHints (Client *c, gboolean update)
+ 
+     screen_info = c->screen_info;
+     display_info = screen_info->display_info;
++    had_border = FLAG_TEST (c->xfwm_flags, XFWM_FLAG_HAS_BORDER);
+ 
+     if (c->mwm_hints)
+     {
+@@ -1098,6 +1227,9 @@ clientApplyMWMHints (Client *c, gboolean update)
+ 
+     if (update)
+     {
++        gboolean uncomposited_unframe = FALSE;
++        int saved_bit_gravity = ForgetGravity;
++
+         wc.x = c->x;
+         wc.y = c->y;
+         wc.width = c->width;
+@@ -1117,7 +1249,25 @@ clientApplyMWMHints (Client *c, gboolean update)
+             clientNewMaxSize (c, &wc, rect);
+         }
+ 
++        if (!compositorIsActive (screen_info) &&
++            had_border && !FLAG_TEST (c->xfwm_flags, XFWM_FLAG_HAS_BORDER) &&
++            !FLAG_TEST (c->flags, CLIENT_FLAG_FULLSCREEN))
++        {
++            GdkRectangle rect;
++            myScreenFindMonitorAtPoint (screen_info,
++                                        wc.x + (wc.width / 2),
++                                        wc.y + (wc.height / 2), &rect);
++            if (wc.width >= rect.width && wc.height >= rect.height)
++            {
++                uncomposited_unframe = clientPrepareUncompositedUnframe (c, &saved_bit_gravity);
++            }
++        }
++
+         clientConfigure (c, &wc, CWX | CWY | CWWidth | CWHeight, CFG_FORCE_REDRAW);
++        if (uncomposited_unframe)
++        {
++            clientFinishUncompositedUnframe (c, saved_bit_gravity);
++        }
+ 
+         /* MWM hints can add or remove decorations, update NET_FRAME_EXTENTS accordingly */
+         setNetFrameExtents (display_info,
+@@ -1634,6 +1784,7 @@ clientFrame (DisplayInfo *display_info, Window w, gboolean recapture)
+     XSetWindowAttributes attributes;
+     Client *c = NULL;
+     gboolean shaped;
++    gboolean uncomposited_fullscreen_init = FALSE;
+     gchar *wm_name;
+     unsigned long valuemask;
+     int i;
+@@ -1911,8 +2062,40 @@ clientFrame (DisplayInfo *display_info, Window w, gboolean recapture)
+     c->depth  = screen_info->depth;
+ #endif /* HAVE_RENDER */
+ 
++    if (!compositorIsActive (screen_info))
++    {
++        if (FLAG_TEST (c->flags, CLIENT_FLAG_FULLSCREEN))
++        {
++            uncomposited_fullscreen_init = TRUE;
++        }
++        else if (!FLAG_TEST (c->xfwm_flags, XFWM_FLAG_HAS_BORDER) && (c->type == WINDOW_NORMAL))
++        {
++            GdkRectangle rect;
++            myScreenFindMonitorAtPoint (screen_info,
++                                        c->x + (c->width / 2),
++                                        c->y + (c->height / 2), &rect);
++            if (c->width >= rect.width && c->height >= rect.height)
++            {
++                uncomposited_fullscreen_init = TRUE;
++            }
++        }
++    }
++
++    if (uncomposited_fullscreen_init)
++    {
++        attributes.bit_gravity = ForgetGravity;
++        if (c->depth != 32)
++        {
++            attributes.background_pixel = BlackPixel (display_info->dpy, screen_info->screen);
++            valuemask |= CWBackPixel;
++        }
++    }
++
+     c->frame =
+-        XCreateWindow (display_info->dpy, screen_info->xroot, 0, 0, 1, 1, 0,
++        XCreateWindow (display_info->dpy, screen_info->xroot,
++        uncomposited_fullscreen_init ? frameX (c) : 0,
++        uncomposited_fullscreen_init ? frameY (c) : 0,
++        1, 1, 0,
+         c->depth, InputOutput, c->visual, valuemask, &attributes);
+ #ifdef HAVE_XI2
+     xfwm_device_configure_xi2_event_mask (display_info->devices, display_info->dpy,
+@@ -2030,6 +2213,24 @@ clientFrame (DisplayInfo *display_info, Window w, gboolean recapture)
+         setWMState (display_info, c->window, IconicState);
+         clientSetNetActions (c);
+     }
++    if (!recapture && uncomposited_fullscreen_init &&
++        attr.map_state != IsUnmapped &&
++        FLAG_TEST (c->xfwm_flags, XFWM_FLAG_VISIBLE) &&
++        !FLAG_TEST (c->flags, CLIENT_FLAG_SHADED) &&
++        c->width > 0 && c->height > 0)
++    {
++        XGCValues gcv;
++        GC gc;
++
++        gcv.foreground = (c->depth == 32) ? 0 : BlackPixel (display_info->dpy, screen_info->screen);
++        gc = XCreateGC (display_info->dpy, c->window, GCForeground, &gcv);
++        if (gc != None)
++        {
++            XFillRectangle (display_info->dpy, c->window, gc, 0, 0,
++                            (unsigned int) c->width, (unsigned int) c->height);
++            XFreeGC (display_info->dpy, gc);
++        }
++    }
+     clientUpdateOpacity (c);
+     clientGrabMouseButton (c);
+     setNetFrameExtents (display_info, c->window, frameTop (c), frameLeft (c),
+diff --git a/src/client.h b/src/client.h
+index 26da3dd..537a97f 100644
+--- a/src/client.h
++++ b/src/client.h
+@@ -447,6 +447,10 @@ void                     clientUnstick                          (Client *,
+ void                     clientToggleSticky                     (Client *,
+                                                                  gboolean);
+ void                     clientUpdateFullscreenSize             (Client *);
++gboolean                 clientPrepareUncompositedUnframe       (Client *,
++                                                                 int *);
++void                     clientFinishUncompositedUnframe        (Client *,
++                                                                 int);
+ void                     clientToggleFullscreen                 (Client *);
+ void                     clientSetFullscreenMonitor             (Client *,
+                                                                  gint,
+diff --git a/src/main.c b/src/main.c
+index 3c266d9..43ad30e 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -368,6 +368,7 @@ print_version (void)
+ #endif /* HAVE_EPOXY */
+ #endif /* HAVE_COMPOSITOR */
+     g_print ("\t- NFUA bottom corner radius:                    Yes\n");
++    g_print ("\t- NFUA uncomposited fullscreen clear:           Yes\n");
+ }
+ 
+ #ifdef HAVE_COMPOSITOR
+diff --git a/src/netwm.c b/src/netwm.c
+index e00eb2f..775393f 100644
+--- a/src/netwm.c
++++ b/src/netwm.c
+@@ -777,6 +777,8 @@ clientUpdateFullscreenState (Client * c)
+ {
+     ScreenInfo *screen_info;
+     DisplayInfo *display_info;
++    gboolean uncomposited_unframe = FALSE;
++    int saved_bit_gravity = ForgetGravity;
+     int layer;
+ 
+     g_return_if_fail (c != NULL);
+@@ -800,7 +802,30 @@ clientUpdateFullscreenState (Client * c)
+         layer = c->pre_fullscreen_layer;
+     }
+     clientSetLayer (c, layer);
++
++    if (!compositorIsActive (screen_info) &&
++        FLAG_TEST (c->xfwm_flags, XFWM_FLAG_MANAGED) &&
++        FLAG_TEST (c->flags, CLIENT_FLAG_FULLSCREEN))
++    {
++        uncomposited_unframe = clientPrepareUncompositedUnframe (c, &saved_bit_gravity);
++    }
+     clientUpdateFullscreenSize (c);
++    if (uncomposited_unframe)
++    {
++        clientFinishUncompositedUnframe (c, saved_bit_gravity);
++    }
++    else if (!compositorIsActive (screen_info) &&
++             FLAG_TEST (c->xfwm_flags, XFWM_FLAG_MANAGED) &&
++             !FLAG_TEST (c->flags, CLIENT_FLAG_FULLSCREEN) &&
++             c->frame != None)
++    {
++        XSetWindowAttributes swa;
++
++        swa.bit_gravity = StaticGravity;
++        myDisplayErrorTrapPush (display_info);
++        XChangeWindowAttributes (display_info->dpy, c->frame, CWBitGravity, &swa);
++        myDisplayErrorTrapPopIgnored (display_info);
++    }
+ 
+     /* Fullscreen has no decoration at all, update NET_FRAME_EXTENTS accordingly */
+     setNetFrameExtents (display_info,

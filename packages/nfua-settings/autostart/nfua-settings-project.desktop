@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Display switcher (Win+P)
+Comment=Keeps the Project flyout ready and shows it when a display is connected (never changes anything by itself)
+Exec=nfua-settings --project --resident
+OnlyShowIn=XFCE;
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

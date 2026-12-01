@@ -1,0 +1,14 @@
+# The user's icon set "Apps & Admin Tools Carbon Unified", icon app-gamemode (NFUA art, CC0 1.0).
+# sha256  file  made from (relative to the set folder; no file here is resampled from another PNG)
+09592a14ff3923bfe697af01af71cf3ae220587dea41940db41fd588647b942b  app-gamemode_16.png  png-full/app-gamemode_16.png
+0c5003c0867b12c1ac3d01391755699402c0d8fe005dde0339247fbf65aa63c9  app-gamemode_20.png  png-full/app-gamemode_20.png
+f107d69b73285c633dcbd26a197d14130b23d20b001ce86cf1ee25c88d7aa1a4  app-gamemode_24.png  png-full/app-gamemode_24.png
+aee17f1fe7a8abfb91513217b6bdb0f9a572f3be546febb4a3e7a9c20c8ef618  app-gamemode_32.png  png-full/app-gamemode_32.png
+e1240d37c94c4e0d7c96ad3bfc00b309fc2346b83a6fa438621d298233085623  app-gamemode_40.png  png-full/app-gamemode_40.png
+bcc4e2cc2d34b907a68a6c43232bab1903aeb88e0f4acb6ac4edf1176061443d  app-gamemode_48.png  png-full/app-gamemode_48.png
+e0cdfbd8abd0cd28e7352bd2e01fda8ac338a17395d09b669d442e0b16e2c2e5  app-gamemode_64.png  png-full/app-gamemode_64.png
+b241984afb9214a53103db184e8fb34c1a47bf48b7a482f5f8dfd9adf1457801  app-gamemode_96.png  png-full/app-gamemode_96.png
+2304aeaaf3f5d04155e680879bb279d133bedd7627db3221c7f073cfc8de4d9e  app-gamemode_128.png  png-full/app-gamemode_128.png
+bc88e35aa913ba9f6ef5db46020b93f005bdb7b49d169429599c62ddbf3ac434  app-gamemode_192.png  png-full/app-gamemode_192.png
+12099d5976c1fd8eda884f21aa2ccc1c57f93a03dce1e51d8365a6fc96b24b09  app-gamemode_256.png  png-full/app-gamemode_256.png
+42166c32ca0b16a9615dbc6cd2386940d82c308febf8a603d5b062899587a768  app-gamemode.svg  svg/app-gamemode.svg

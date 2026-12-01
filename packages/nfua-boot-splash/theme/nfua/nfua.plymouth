@@ -1,0 +1,9 @@
+[Plymouth Theme]
+Name=NFUA OS
+Description=NFUA OS boot screen: the NFUA logo on black, sized to the screen, with a spinner
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/nfua
+ScriptFile=/usr/share/plymouth/themes/nfua/nfua.script
+ConsoleLogBackgroundColor=0x000000

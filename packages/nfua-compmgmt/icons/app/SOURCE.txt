@@ -1,0 +1,15 @@
+# The user's icon set "Apps & Admin Tools", icon admin-compmgmt (NFUA art, CC0 1.0).
+# sha256  file  made from (relative to the set folder; no file here is resampled from another PNG)
+e07174a1e90a668e03983a7d0635ba2edb2c9c2a459dd9ca4a541f28a959c883  admin-compmgmt_16.png  png-full/admin-compmgmt_16.png
+4329f26abb29592af92ff4e7b8c5285a889bd4a2c8c813d6a1f7be3ed9af9352  admin-compmgmt_20.png  png-full/admin-compmgmt_20.png
+2fe56fe18713c0233d1340d82d8893965e0f0efaa2baae0ac088350a123f9a07  admin-compmgmt_22.png  rendered from svg/admin-compmgmt.svg at 22 px (GdkPixbuf)
+9c8e5b93ff16c7a1aef157110347283bbca0d945559020b9055edada37f3a18e  admin-compmgmt_24.png  png-full/admin-compmgmt_24.png
+7ffb29819f0f666782c4660bb0723ef739df58351fb950c7d437488fd717db31  admin-compmgmt_32.png  png-full/admin-compmgmt_32.png
+30aaa26900bbc86f4a3f3bcc2068d95f1be61a501b37228e533f2edc27dabc09  admin-compmgmt_40.png  png-full/admin-compmgmt_40.png
+11d970c8c6d9f4f9a1462f77430ed116fdbe93fe2b524e129a42980a5dc59cc7  admin-compmgmt_48.png  png-full/admin-compmgmt_48.png
+e9fd997d2a858d7097573c614c23aa0b953c2f274e5abecf9771af5db300c0d0  admin-compmgmt_64.png  png-full/admin-compmgmt_64.png
+4b2fc1fbbc7b5f8526d0777dd0cda52db1fcf0507a65521c48aa4318f5ef6f72  admin-compmgmt_96.png  png-full/admin-compmgmt_96.png
+194678f271dbf80c0ac04c49b9b74fadee8e55e5cd4ff323325e927b487fe2d9  admin-compmgmt_128.png  png-full/admin-compmgmt_128.png
+00ada44da3b8bc7fd6d2c8e02f54bbfc2dd5cd661dee205b6351c1da1c8be1f9  admin-compmgmt_192.png  png-full/admin-compmgmt_192.png
+d74411f68f26f68724b5b220054d8d887d7b0b745c97fbf478088abe067a8177  admin-compmgmt_256.png  png-full/admin-compmgmt_256.png
+e8393bb7874256207d7334d0b5374f928a9f5e468abd897a8e122f23243622a9  admin-compmgmt.svg  svg/admin-compmgmt.svg

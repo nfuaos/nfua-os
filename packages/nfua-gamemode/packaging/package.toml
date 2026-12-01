@@ -1,0 +1,31 @@
+# packaging/package.toml of nfua-gamemode (contract K2, nfua_common 0.2.42). The files come from
+# `install.py --system --destdir DIR` (pure Python: architecture all). Game Mode is OFF after the
+# install: no sign-in entry and no unit; Win+G (below) is the user's own switch.
+# Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-gamemode"
+summary = "Game Mode: pause or lower background apps while a game runs"
+description = """While a game runs, Game Mode freezes the apps the user chose, lowers the others to
+a few processor cores and gives the game its own cores (performance cores, the cache die or the
+first cache group, read from the processor's layout). Apps that play sound, record, hold the
+clipboard or belong to the desktop are never frozen. It turns itself off when the game quits,
+the screen locks, the session ends or the computer sleeps, and everything is put back exactly.
+
+It is off until the user turns it on: Win+G, the switch in the window, the launch option for a
+game, or the automatic mode the user can tick. The window also compares frame-time recordings
+with and without Game Mode."""
+section = "misc"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0", "x11-utils",
+           "libx11-6", "libxres1"]
+recommends = ["systemd", "pulseaudio-utils", "libnotify-bin", "xdg-utils", "nfua-osd", "nfua-actioncenter"]
+suggests = ["mangohud"]
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+
+[[hotkey]]
+key = "<Super>g"
+command = "nfua-gamemode --toggle"
+startup_notify = false

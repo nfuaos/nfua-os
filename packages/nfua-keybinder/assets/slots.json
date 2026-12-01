@@ -1,0 +1,17 @@
+{
+ "format": 1,
+ "app": "nfua-keybinder",
+ "root": "..",
+ "slots": [
+  {
+   "id": "keybinder.app",
+   "where": "window icon, launcher and menu entry of Key Binder",
+   "sizes": [16, 20, 24, 32, 40, 48, 64, 96, 128, 192, 256],
+   "current": "icons/app/cp-keyboard",
+   "origin": "ours",
+   "source": "Control Panel/cp-keyboard",
+   "fallback": "fluent:keyboard",
+   "tint": false
+  }
+ ]
+}

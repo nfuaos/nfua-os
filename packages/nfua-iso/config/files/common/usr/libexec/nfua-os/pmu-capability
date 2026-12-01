@@ -1,0 +1,18 @@
+#!/bin/sh
+# Boot step of nfua-pmu-capability.service: give Task Manager's GPU counter helper cap_perfmon=ep as real
+# root when its security.capability is missing or not a v2 one (20 bytes; the image build leaves a 24-byte
+# namespaced v3 one). Changes nothing else; never fails the boot.
+f="${NFUA_PMU_HELPER:-/usr/libexec/nfua/nfua-taskmgr-gpu-pmu}"      # (tests: a stand-in file)
+[ -f "$f" ] || exit 0
+n="$(python3 -I -c 'import os, sys
+try:
+    print(len(os.getxattr(sys.argv[1], "security.capability")))
+except OSError:
+    print(0)' "$f" 2>/dev/null)"
+[ "$n" = 20 ] && exit 0
+if command -v setcap >/dev/null 2>&1 && setcap cap_perfmon=ep "$f"; then
+    echo "nfua-pmu-capability: cap_perfmon=ep set on $f (was ${n:-?} bytes)"
+else
+    echo "nfua-pmu-capability: could not set cap_perfmon on $f (GPU busy time stays a dash)" >&2
+fi
+exit 0

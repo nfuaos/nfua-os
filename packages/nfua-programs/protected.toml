@@ -1,0 +1,87 @@
+# The explicit part of the protected set of Uninstall a program.
+#
+# A program is refused when the SIMULATION of its removal lists any package matched here
+# (so naming the top of a stack is enough: removing a library that the desktop needs makes
+# apt list the desktop packages too, and those are matched). `names` are shell-style
+# patterns over INSTALLED package names; they are only ever compared, never passed to a
+# package tool. `paths` protect hand-installed folders ("~" is the home folder).
+#
+# The other parts of the set are built from this machine when the window opens (protect.py):
+# Essential / required / important packages, what the running desktop session's processes
+# belong to, what the running shell apps have loaded, and every project in the shell folder (the
+# folder this app sits in).
+#
+# This PC's own programs and folders go in the user's untracked
+# ~/.config/nfua/programs/protected.toml (same format), merged in with this list.
+
+[[packages]]
+why = "the kernel and its modules"
+names = ["linux-image-*", "linux-modules-*", "linux-generic*", "linux-headers-*", "linux-firmware",
+         "linux-base", "initramfs-tools*", "kmod", "dracut*", "amd64-microcode", "intel-microcode"]
+
+[[packages]]
+why = "systemd, the device manager and the system bus"
+names = ["systemd", "systemd-*", "libsystemd*", "udev", "libudev1", "dbus", "dbus-*", "polkitd", "libpam-systemd",
+         "init", "util-linux", "login", "passwd", "libc6", "libc-bin", "bash", "coreutils*"]
+
+[[packages]]
+why = "the X server (this desktop stays on X11)"
+names = ["xserver-xorg*", "xorg", "xinit", "x11-xserver-utils", "x11-xkb-utils", "xkb-data", "xauth", "libx11-6",
+         "libxcb1", "xserver-common"]
+
+[[packages]]
+why = "the login screen (LightDM and its greeter)"
+names = ["lightdm", "lightdm-gtk-greeter", "liblightdm-gobject-1-0"]
+
+[[packages]]
+why = "the Xfce core of this desktop"
+# xfce4 (the metapackage only) left this list on 2026-11-16: the core packages it pulled in are marked manual (notes/apt-mark-manual-2026-11-16.txt) and stay protected by name.
+names = ["xfwm4", "xfce4-session", "xfconf", "libxfconf-0-*", "xfce4-settings", "libxfce4util*", "libxfce4ui*",
+         "xfdesktop4", "xfdesktop4-data", "xfce4-panel", "libxfce4panel*", "xfce4-docklike-plugin",
+         "libgarcon-*", "exo-utils", "libexo-*", "xfce4-helpers", "xfce4-power-manager*", "libwnck-3-*"]
+
+[[packages]]
+why = "the NVIDIA driver"
+names = ["nvidia-*", "libnvidia-*", "xserver-xorg-video-nvidia-*", "linux-modules-nvidia-*",
+         "linux-objects-nvidia-*", "linux-signatures-nvidia-*"]
+
+[[packages]]
+why = "the network (NetworkManager)"
+names = ["network-manager", "network-manager-*", "libnm0", "wpasupplicant", "netplan.io", "ifupdown", "isc-dhcp-client",
+         "ca-certificates", "openssh-client", "openssh-server"]
+
+[[packages]]
+why = "sound (PipeWire and WirePlumber)"
+names = ["pipewire", "pipewire-*", "libpipewire-0.3-*", "wireplumber", "libwireplumber-*", "libspa-0.2-*"]
+
+[[packages]]
+why = "the boot loader (GRUB and shim)"
+names = ["grub-*", "grub2-*", "shim-signed", "shim", "efibootmgr", "mokutil", "os-prober"]
+
+[[packages]]
+why = "Python 3 and the PyQt6 / GTK bindings the shell apps run on"
+names = ["python3", "python3-minimal", "python3.*", "libpython3*", "python3-pyqt6", "python3-pyqt6.*", "python3-gi",
+         "python3-gi-cairo", "python3-cairo", "python3-xlib", "python3-dbus", "python3-psutil", "gir1.2-gtk-3.0",
+         "gir1.2-glib-2.0", "gir1.2-wnck-3.0", "libgtk-3-0*", "libqt6core6*", "libqt6gui6*", "libqt6widgets6*",
+         "qt6-qpa-plugins", "libglib2.0-0*"]
+
+[[packages]]
+why = "sudo and the package tools themselves"
+names = ["sudo", "apt", "apt-utils", "libapt-pkg*", "dpkg", "libdpkg-perl", "debconf", "gpgv", "ubuntu-keyring"]
+
+[[packages]]
+why = "the keyring that holds the saved passwords and app secrets"
+names = ["gnome-keyring", "gnome-keyring-pkcs11", "libpam-gnome-keyring", "libsecret-1-0", "libsecret-tools", "gcr", "gcr4"]
+
+[[packages]]
+why = "core desktop shell components of this OS"
+names = ["nfua-actioncenter", "nfua-alttab", "nfua-backgrounds", "nfua-boot-splash",
+         "nfua-cad", "nfua-clipboard", "nfua-cursors", "nfua-desktop",
+         "nfua-edge-grab", "nfua-explorer", "nfua-filedialog", "nfua-frames",
+         "nfua-greeter", "nfua-hwsetup", "nfua-install", "nfua-keys",
+         "nfua-lockscreen", "nfua-network", "nfua-os-desktop", "nfua-osd",
+         "nfua-power", "nfua-programs", "nfua-release", "nfua-run",
+         "nfua-scroll", "nfua-search", "nfua-security", "nfua-session",
+         "nfua-settings", "nfua-shell", "nfua-startmenu", "nfua-taskbar",
+         "nfua-taskmgr", "nfua-theme", "nfua-tray", "nfua-window-memory",
+         "python3-nfua-common"]

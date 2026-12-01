@@ -1,0 +1,17 @@
+#!/bin/sh
+# nfua-release preinst: move the base-files copies aside (dpkg-divert --rename) before this
+# package's own files arrive. A later base-files update writes them to the diverted place.
+set -e
+BASE=/usr/lib/nfua-release/base-files
+# shipped here: /usr/lib/os-release; copied by postinst: lsb-release, issue, issue.net, legal (base-files
+# conffiles); moved away only: the login message's help links
+DIVERTED="/usr/lib/os-release /etc/lsb-release /etc/issue /etc/issue.net /etc/legal /etc/update-motd.d/10-help-text"
+case "$1" in
+install|upgrade)
+    for f in $DIVERTED; do
+        mkdir -p "$DPKG_ROOT$BASE${f%/*}"
+        dpkg-divert --package nfua-release --add --rename --divert "$BASE$f" "$f"
+    done
+    ;;
+esac
+exit 0

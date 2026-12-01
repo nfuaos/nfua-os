@@ -1,0 +1,52 @@
+--- a/check-patches.py	2026-11-20 11:52:00.963817466 +0200
++++ b/check-patches.py	2026-11-20 11:52:00.964502224 +0200
+@@ -671,6 +671,34 @@
+             raise CannotFix(f'no Prompt= line in {self.F}')
+ 
+ 
++class NfuaXfwm4(Patch):
++    """The patched xfwm4 of nfua-frames/xfwm4-patch (rounded corners, option C), run by the wrapper
++    ~/.local/bin/xfwm4 from ~/.local/lib/nfua-xfwm4/. Read-only: a new xfwm4 package needs a rebuild
++    (the wrapper already runs the stock /usr/bin/xfwm4 meanwhile); --fix never rebuilds."""
++    name, desc, restart = 'nfua-xfwm4', 'Patched xfwm4 built for the installed xfwm4 package', 'xfwm4'
++    LIB = '.local/lib/nfua-xfwm4'
++
++    def check(self):
++        lib = P(os.path.join(OWNER_HOME, self.LIB))
++        if not os.path.exists(os.path.join(lib, 'xfwm4')):
++            return 'NOT NEEDED', 'the patched xfwm4 is not installed (stock xfwm4 in use)', []
++        try:
++            built = read(os.path.join(lib, 'BUILT_FOR'), 'r').strip()
++        except OSError:
++            return 'MISSING', f'~/{self.LIB}/BUILT_FOR not found', []
++        r = subprocess.run(['dpkg-query', '-W', '-f=${Version}', 'xfwm4'], capture_output=True, text=True)
++        inst = r.stdout.strip() if r.returncode == 0 else '(not installed)'
++        lines = [f'~/{self.LIB}/xfwm4: built for xfwm4 {built}; installed package: {inst}']
++        if inst == built:
++            return 'OK', '', lines
++        return 'OVERWRITTEN', (f'xfwm4 {inst} installed, the patched build is for {built}: the wrapper runs '
++                               'the stock xfwm4 (square bottom corners, inset buttons) until it is rebuilt'), lines
++
++    def fix(self, opts):
++        raise CannotFix('rebuild by hand: <apps>/nfua-frames/xfwm4-patch/build.sh, then install.sh '
++                        '(check the patch still applies to the new source)')
++
++
+ def win10scroll_standby():
+     """win10scroll (<apps>/win10scroll) is not switched on, was undone, or its patched driver was
+     not confirmed (the guard put the stock file back): the stock driver is meant to be there."""
+@@ -715,12 +743,14 @@
+     Claude24h(),
+     ClaudeTray(),
+     ReleaseUpgrades(),
++    NfuaXfwm4(),
+ ]
+ 
+ RESTART_HINTS = {
+     'claude': 'Claude Desktop: `~/.local/bin/claude-restart` (closes all Claude windows)',
+     'chrome': 'Chrome: takes effect the next time Chrome starts',
+     'xfce-panel': 'Xfce panel: `xfce4-panel -r` (reloads the taskbar, ~1 s)',
++    'xfwm4': 'Window manager: after the rebuild `<apps>/nfua-frames/xfwm4-patch/install.sh`, then `xfwm4 --replace` from the session (the user\'s OK)',
+     'xorg-input': 'X input driver: active at the next log-on (log off and on); win10scroll --status shows it',
+     'xfdesktop': 'Xfce desktop: `xfdesktop --quit` then start `xfdesktop` (redraws the desktop icons)',
+ }

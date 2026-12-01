@@ -1,0 +1,622 @@
+{
+ "1": {
+  "page": {
+   "captions": [
+    "3D",
+    "Copy",
+    "Video Encode",
+    "Video Decode",
+    "Dedicated GPU memory usage",
+    "Power draw"
+   ],
+   "footers": [
+    false,
+    false,
+    false,
+    false,
+    false,
+    true
+   ],
+   "geom": {
+    "graphs": [
+     [
+      14,
+      41,
+      386,
+      98
+     ],
+     [
+      408,
+      41,
+      387,
+      98
+     ],
+     [
+      14,
+      147,
+      386,
+      99
+     ],
+     [
+      408,
+      147,
+      387,
+      99
+     ],
+     [
+      14,
+      252,
+      781,
+      103
+     ],
+     [
+      14,
+      361,
+      781,
+      102
+     ]
+    ],
+    "model": [
+     92,
+     8,
+     703,
+     27
+    ],
+    "page": [
+     0,
+     0,
+     809,
+     609
+    ],
+    "stats": {
+     "Clock speeds": [
+      135,
+      577,
+      162,
+      22
+     ],
+     "Dedicated GPU memory": [
+      135,
+      489,
+      133,
+      22
+     ],
+     "Driver version:": [
+      449,
+      477,
+      38,
+      14
+     ],
+     "Fan speed": [
+      14,
+      577,
+      59,
+      22
+     ],
+     "GPU Temperature": [
+      14,
+      533,
+      99,
+      22
+     ],
+     "PCIe link:": [
+      449,
+      511,
+      55,
+      14
+     ],
+     "PCIe traffic:": [
+      449,
+      528,
+      133,
+      14
+     ],
+     "Power draw": [
+      135,
+      533,
+      66,
+      22
+     ],
+     "Power limit:": [
+      449,
+      545,
+      35,
+      14
+     ],
+     "Shared GPU memory:": [
+      449,
+      494,
+      150,
+      14
+     ],
+     "Utilization": [
+      14,
+      489,
+      53,
+      22
+     ]
+    },
+    "title": [
+     14,
+     8,
+     72,
+     27
+    ]
+   },
+   "graphTops": [
+    "37%",
+    "12%",
+    "3%",
+    "5%",
+    "12.0 GB",
+    "240 W"
+   ],
+   "model": "NVIDIA GeForce RTX 4070 Ti",
+   "overflow": 0,
+   "overlays": [
+    "",
+    "",
+    "",
+    "",
+    "",
+    ""
+   ],
+   "shown": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "slots": [
+    "3d",
+    "copy",
+    "enc",
+    "dec",
+    "vram",
+    "power"
+   ],
+   "stats": {
+    "Clock speeds": "2610 / 10501 MHz",
+    "Dedicated GPU memory": "2.0/12.0 GB",
+    "Driver version:": "595.10",
+    "Fan speed": "30%",
+    "GPU Temperature": "55 °C",
+    "PCIe link:": "Gen 4 x16",
+    "PCIe traffic:": "2.0 MB/s in, 1.0 MB/s out",
+    "Power draw": "30 W",
+    "Power limit:": "240 W",
+    "Shared GPU memory:": "Not used by the Linux driver",
+    "Utilization": "37%"
+   },
+   "statsWidth": 781,
+   "title": "GPU 0",
+   "vscroll": false
+  },
+  "side": {
+   "fits1": false,
+   "fits2": true,
+   "graphs": true,
+   "line1": "NVIDIA GeForce RTX 4070 Ti",
+   "line2": "37% (55 °C)  30 W",
+   "shown1": "NVIDIA GeForce RTX 4070 Ti",
+   "title": "GPU 0"
+  }
+ },
+ "1.75": {
+  "page": {
+   "captions": [
+    "3D",
+    "Copy",
+    "Video Encode",
+    "Video Decode",
+    "Dedicated GPU memory usage",
+    "Power draw"
+   ],
+   "footers": [
+    false,
+    false,
+    false,
+    false,
+    false,
+    true
+   ],
+   "geom": {
+    "graphs": [
+     [
+      25,
+      72,
+      676,
+      173
+     ],
+     [
+      715,
+      72,
+      676,
+      173
+     ],
+     [
+      25,
+      259,
+      676,
+      173
+     ],
+     [
+      715,
+      259,
+      676,
+      173
+     ],
+     [
+      25,
+      443,
+      1366,
+      180
+     ],
+     [
+      25,
+      634,
+      1366,
+      180
+     ]
+    ],
+    "model": [
+     161,
+     14,
+     1230,
+     47
+    ],
+    "page": [
+     0,
+     0,
+     1416,
+     1068
+    ],
+    "stats": {
+     "Clock speeds": [
+      230,
+      1011,
+      282,
+      39
+     ],
+     "Dedicated GPU memory": [
+      230,
+      859,
+      225,
+      39
+     ],
+     "Driver version:": [
+      772,
+      840,
+      66,
+      23
+     ],
+     "Fan speed": [
+      25,
+      1011,
+      99,
+      39
+     ],
+     "GPU Temperature": [
+      25,
+      935,
+      166,
+      39
+     ],
+     "PCIe link:": [
+      772,
+      896,
+      97,
+      23
+     ],
+     "PCIe traffic:": [
+      772,
+      924,
+      237,
+      23
+     ],
+     "Power draw": [
+      230,
+      935,
+      112,
+      39
+     ],
+     "Power limit:": [
+      772,
+      952,
+      63,
+      23
+     ],
+     "Shared GPU memory:": [
+      772,
+      868,
+      260,
+      23
+     ],
+     "Utilization": [
+      25,
+      859,
+      89,
+      39
+     ]
+    },
+    "title": [
+     25,
+     14,
+     126,
+     47
+    ]
+   },
+   "graphTops": [
+    "37%",
+    "12%",
+    "3%",
+    "5%",
+    "12.0 GB",
+    "240 W"
+   ],
+   "model": "NVIDIA GeForce RTX 4070 Ti",
+   "overflow": 0,
+   "overlays": [
+    "",
+    "",
+    "",
+    "",
+    "",
+    ""
+   ],
+   "shown": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "slots": [
+    "3d",
+    "copy",
+    "enc",
+    "dec",
+    "vram",
+    "power"
+   ],
+   "stats": {
+    "Clock speeds": "2610 / 10501 MHz",
+    "Dedicated GPU memory": "2.0/12.0 GB",
+    "Driver version:": "595.10",
+    "Fan speed": "30%",
+    "GPU Temperature": "55 °C",
+    "PCIe link:": "Gen 4 x16",
+    "PCIe traffic:": "2.0 MB/s in, 1.0 MB/s out",
+    "Power draw": "30 W",
+    "Power limit:": "240 W",
+    "Shared GPU memory:": "Not used by the Linux driver",
+    "Utilization": "37%"
+   },
+   "statsWidth": 1366,
+   "title": "GPU 0",
+   "vscroll": false
+  },
+  "side": {
+   "fits1": false,
+   "fits2": true,
+   "graphs": true,
+   "line1": "NVIDIA GeForce RTX 4070 Ti",
+   "line2": "37% (55 °C)  30 W",
+   "shown1": "NVIDIA GeForce RTX 4070 Ti",
+   "title": "GPU 0"
+  }
+ },
+ "2": {
+  "page": {
+   "captions": [
+    "3D",
+    "Copy",
+    "Video Encode",
+    "Video Decode",
+    "Dedicated GPU memory usage",
+    "Power draw"
+   ],
+   "footers": [
+    false,
+    false,
+    false,
+    false,
+    false,
+    true
+   ],
+   "geom": {
+    "graphs": [
+     [
+      28,
+      81,
+      773,
+      199
+     ],
+     [
+      817,
+      81,
+      774,
+      199
+     ],
+     [
+      28,
+      296,
+      773,
+      199
+     ],
+     [
+      817,
+      296,
+      774,
+      199
+     ],
+     [
+      28,
+      507,
+      1563,
+      207
+     ],
+     [
+      28,
+      726,
+      1563,
+      207
+     ]
+    ],
+    "model": [
+     184,
+     16,
+     1407,
+     53
+    ],
+    "page": [
+     0,
+     0,
+     1619,
+     1222
+    ],
+    "stats": {
+     "Clock speeds": [
+      265,
+      1158,
+      324,
+      44
+     ],
+     "Dedicated GPU memory": [
+      265,
+      984,
+      260,
+      44
+     ],
+     "Driver version:": [
+      890,
+      961,
+      72,
+      27
+     ],
+     "Fan speed": [
+      28,
+      1158,
+      115,
+      44
+     ],
+     "GPU Temperature": [
+      28,
+      1071,
+      193,
+      44
+     ],
+     "PCIe link:": [
+      890,
+      1027,
+      110,
+      27
+     ],
+     "PCIe traffic:": [
+      890,
+      1060,
+      269,
+      27
+     ],
+     "Power draw": [
+      265,
+      1071,
+      127,
+      44
+     ],
+     "Power limit:": [
+      890,
+      1093,
+      69,
+      27
+     ],
+     "Shared GPU memory:": [
+      890,
+      994,
+      301,
+      27
+     ],
+     "Utilization": [
+      28,
+      984,
+      104,
+      44
+     ]
+    },
+    "title": [
+     28,
+     16,
+     144,
+     53
+    ]
+   },
+   "graphTops": [
+    "37%",
+    "12%",
+    "3%",
+    "5%",
+    "12.0 GB",
+    "240 W"
+   ],
+   "model": "NVIDIA GeForce RTX 4070 Ti",
+   "overflow": 0,
+   "overlays": [
+    "",
+    "",
+    "",
+    "",
+    "",
+    ""
+   ],
+   "shown": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "slots": [
+    "3d",
+    "copy",
+    "enc",
+    "dec",
+    "vram",
+    "power"
+   ],
+   "stats": {
+    "Clock speeds": "2610 / 10501 MHz",
+    "Dedicated GPU memory": "2.0/12.0 GB",
+    "Driver version:": "595.10",
+    "Fan speed": "30%",
+    "GPU Temperature": "55 °C",
+    "PCIe link:": "Gen 4 x16",
+    "PCIe traffic:": "2.0 MB/s in, 1.0 MB/s out",
+    "Power draw": "30 W",
+    "Power limit:": "240 W",
+    "Shared GPU memory:": "Not used by the Linux driver",
+    "Utilization": "37%"
+   },
+   "statsWidth": 1563,
+   "title": "GPU 0",
+   "vscroll": false
+  },
+  "side": {
+   "fits1": false,
+   "fits2": true,
+   "graphs": true,
+   "line1": "NVIDIA GeForce RTX 4070 Ti",
+   "line2": "37% (55 °C)  30 W",
+   "shown1": "NVIDIA GeForce RTX 4070 Ti",
+   "title": "GPU 0"
+  }
+ },
+ "render": {
+  "antialias": false,
+  "hinting": true,
+  "hintstyle": "hintfull"
+ }
+}

@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=io.github.nfuaos.DiskMgmt1
+Exec=/usr/bin/python3 -I -B /usr/local/libexec/nfua-diskmgmt/nfua-diskmgmt-service
+User=root

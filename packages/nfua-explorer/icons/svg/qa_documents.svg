@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="docPage" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="72%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <linearGradient id="docPic" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+  </defs>
+  <!-- Drop shadow -->
+  <polygon points="5.6,3.2 20.4,3.2 26.4,9.2 26.4,28.8 5.6,28.8" fill="#000000" fill-opacity="0.28" transform="translate(0,0.8)"/>
+  <!-- Ivory paper sheet with folded dog-ear -->
+  <polygon points="5.6,3.0 20.4,3.0 26.4,9.0 26.4,28.6 5.6,28.6" fill="url(#docPage)" stroke="#475569" stroke-width="0.65" stroke-linejoin="round"/>
+  <polygon points="20.4,3.0 20.4,9.0 26.4,9.0" fill="#cbd5e1" stroke="#64748b" stroke-width="0.55" stroke-linejoin="round"/>
+  <!-- Bold indigo 'A' typographic header -->
+  <path d="M 8.2,14.2 L 10.8,6.8 L 12.6,6.8 L 15.2,14.2 L 13.5,14.2 L 12.9,12.2 L 10.5,12.2 L 9.9,14.2 Z M 10.9,10.8 L 12.5,10.8 L 11.7,8.4 Z" fill="#4338ca"/>
+  <!-- Top right text rules -->
+  <rect x="16.4" y="10.2" width="7.4" height="1.5" rx="0.5" fill="#64748b"/>
+  <rect x="16.4" y="13.0" width="7.4" height="1.5" rx="0.5" fill="#64748b"/>
+  <!-- Mini warm sunset picture & text lines -->
+  <rect x="8.2" y="16.2" width="5.8" height="1.5" rx="0.5" fill="#64748b"/>
+  <rect x="8.2" y="19.0" width="5.8" height="1.5" rx="0.5" fill="#64748b"/>
+  <rect x="15.4" y="16.0" width="8.4" height="6.2" rx="0.6" fill="url(#docPic)" stroke="#9a3412" stroke-width="0.4"/>
+  <polygon points="15.6,22.0 18.4,18.6 20.4,20.8 21.8,19.4 23.6,22.0" fill="#15803d"/>
+  <rect x="8.2" y="23.8" width="15.6" height="1.5" rx="0.5" fill="#64748b"/>
+</svg>

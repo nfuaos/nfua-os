@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "smbcontrol $*" >> "$(dirname "$(realpath "$0")")/calls.log"
+exit 0

@@ -1,0 +1,16 @@
+#!/bin/sh
+# install-warning TITLE TEXT: a warning the installer shows during its install steps (README 6).
+# Exit 0 = continue (also when the window is closed or nothing could be shown), 3 = stop.
+# The window is the live system's GTK one; xmessage (always on the image) when that fails.
+rc=0
+NO_AT_BRIDGE=1 python3 -I /usr/share/nfua-live/install-warning.py "$1" "$2" || rc=$?
+case "$rc" in
+0|3) exit "$rc" ;;
+esac
+rc=0
+xmessage -center -title "$1" -buttons "Continue installing:0,Stop installing:3" \
+    -default "Continue installing" "$1
+
+$2" || rc=$?
+[ "$rc" -eq 3 ] && exit 3
+exit 0

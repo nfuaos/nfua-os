@@ -1,0 +1,4 @@
+# Remove nfua-terminal from x-terminal-emulator alternatives when removed or deconfigured.
+if [ "$1" = remove ] || [ "$1" = deconfigure ]; then
+    update-alternatives --remove x-terminal-emulator /usr/bin/nfua-terminal
+fi

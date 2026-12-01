@@ -1,0 +1,128 @@
+--- a/src/xf86libinput.c	2024-10-15 07:08:03.000000000 +0300
++++ b/src/xf86libinput.c	2026-11-16 00:42:25.008165296 +0200
+@@ -192,6 +192,7 @@
+ 
+ 		BOOL horiz_scrolling_enabled;
+ 		BOOL hires_scrolling_enabled;
++		float wheel_factor;	/* local patch (nfua-scroll): vertical wheel steps per notch */
+ 
+ 		float rotation_angle;
+ 		struct bezier_control_point pressurecurve[4];
+@@ -1845,6 +1846,17 @@
+ }
+ #endif
+ 
++/* Local patch (nfua-scroll): the "libinput Scroll Wheel Factor" property.
++ * One wheel notch counts as `factor` notches. Anything that is not a sane
++ * factor (0, negative, NaN, out of range) leaves the value alone. */
++static inline double
++scale_wheel_value(double value, float factor)
++{
++	if (!(factor >= 0.1f && factor <= 100.0f))
++		return value;
++	return value * (double)factor;
++}
++
+ static inline double
+ get_wheel_scroll_value(struct xf86libinput *driver_data,
+ 		       struct libinput_event_pointer *event,
+@@ -1891,6 +1903,9 @@
+ 	 */
+ 	if (source == LIBINPUT_POINTER_AXIS_SOURCE_WHEEL) {
+ 		value = get_wheel_scroll_value(driver_data, event, axis);
++		if (axis == LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL)
++			value = scale_wheel_value(value,
++						  driver_data->options.wheel_factor);
+ 	} else {
+ 		double dist = driver_data->options.scroll_pixel_distance;
+ 		assert(dist != 0.0);
+@@ -3779,6 +3794,7 @@
+ 	options->middle_emulation = xf86libinput_parse_middleemulation_option(pInfo, device);
+ 	options->disable_while_typing = xf86libinput_parse_disablewhiletyping_option(pInfo, device);
+ 	options->rotation_angle = xf86libinput_parse_rotation_angle_option(pInfo, device);
++	options->wheel_factor = 1.0;
+ 	xf86libinput_parse_calibration_option(pInfo, device, driver_data->options.matrix);
+ 
+ 	/* non-libinput options */
+@@ -4282,6 +4298,8 @@
+ static Atom prop_serial;
+ static Atom prop_tool_id;
+ static Atom prop_hires_scroll;
++static Atom prop_wheel_factor;
++#define LIBINPUT_PROP_SCROLL_WHEEL_FACTOR "libinput Scroll Wheel Factor"
+ 
+ /* general properties */
+ static Atom prop_float;
+@@ -5416,6 +5434,34 @@
+ }
+ 
+ static inline int
++LibinputSetPropertyWheelFactor(DeviceIntPtr dev,
++			       Atom atom,
++			       XIPropertyValuePtr val,
++			       BOOL checkonly)
++{
++	InputInfoPtr pInfo = dev->public.devicePrivate;
++	struct xf86libinput *driver_data = pInfo->private;
++	float *factor;
++
++	if (val->format != 32 || val->size != 1 || val->type != prop_float)
++		return BadMatch;
++
++	factor = (float*)val->data;
++	if (checkonly) {
++		/* written so that NaN is refused too */
++		if (!(*factor >= 0.1f && *factor <= 100.0f))
++			return BadValue;
++
++		if (!xf86libinput_check_device(dev, atom))
++			return BadMatch;
++	} else {
++		driver_data->options.wheel_factor = *factor;
++	}
++
++	return Success;
++}
++
++static inline int
+ LibinputSetPropertyHighResolutionScroll(DeviceIntPtr dev,
+ 					Atom atom,
+ 					XIPropertyValuePtr val,
+@@ -5519,6 +5565,8 @@
+ 		rc = LibinputSetPropertyAreaRatio(dev, atom, val, checkonly);
+ 	else if (atom == prop_hires_scroll)
+ 		rc = LibinputSetPropertyHighResolutionScroll(dev, atom, val, checkonly);
++	else if (atom == prop_wheel_factor)
++		rc = LibinputSetPropertyWheelFactor(dev, atom, val, checkonly);
+ 	else if (atom == prop_accel_default ||
+ 		 atom == prop_accel_profile_default ||
+ 		 atom == prop_calibration_default ||
+@@ -6680,6 +6728,22 @@
+ }
+ 
+ static void
++LibinputInitWheelFactorProperty(DeviceIntPtr dev,
++				struct xf86libinput *driver_data,
++				struct libinput_device *device)
++{
++	float factor = driver_data->options.wheel_factor;
++
++	if ((driver_data->capabilities & CAP_POINTER) == 0)
++		return;
++
++	prop_wheel_factor = LibinputMakeProperty(dev,
++						 LIBINPUT_PROP_SCROLL_WHEEL_FACTOR,
++						 prop_float, 32,
++						 1, &factor);
++}
++
++static void
+ LibinputInitProperty(DeviceIntPtr dev)
+ {
+ 	InputInfoPtr pInfo  = dev->public.devicePrivate;
+@@ -6742,4 +6806,5 @@
+ 	LibinputInitTabletAreaRatioProperty(dev, driver_data);
+ 	LibinputInitTabletSerialProperty(dev, driver_data);
+ 	LibinputInitHighResolutionScrollProperty(dev, driver_data, device);
++	LibinputInitWheelFactorProperty(dev, driver_data, device);
+ }

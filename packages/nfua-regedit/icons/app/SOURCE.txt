@@ -1,0 +1,15 @@
+# The user's icon set "Apps & Admin Tools", icon admin-regedit (NFUA art, CC0 1.0).
+# sha256  file  made from (relative to the set folder; no file here is resampled from another PNG)
+cb521fe90ddd7dbda868b07b9481374ec36e44ccba94da512411d3636153ed9b  admin-regedit_16.png  png-full/admin-regedit_16.png
+a7fd5cf70ff847e855b80266dc81b99e4192d7077f23d914715c8be5c1e7d021  admin-regedit_20.png  png-full/admin-regedit_20.png
+af56fb47df17c8f52e904bbd287f04ce779134862bb9cf576f6ef360286ba6dc  admin-regedit_22.png  rendered from svg/admin-regedit.svg at 22 px (GdkPixbuf)
+5aa934ed366acb024f23ea37b14b2c86e70da15f2d5c0cd7e95033e29751bfae  admin-regedit_24.png  png-full/admin-regedit_24.png
+992b61aaef4333029ea012797c730ab6bf79d800892a5d87dae518cf70670e8a  admin-regedit_32.png  png-full/admin-regedit_32.png
+f1bf7362392be406035c9a8e5fe1d405cd613824805926c8c848ed5813a828b1  admin-regedit_40.png  png-full/admin-regedit_40.png
+200f324b39492fa321f4ed306d670c569ed9058cefbd869ca28ab87bc10f9137  admin-regedit_48.png  png-full/admin-regedit_48.png
+4eeb0dbfd627db0490cdcb88d0777550a5141770bab3313389f436f2c4e1a1cd  admin-regedit_64.png  png-full/admin-regedit_64.png
+d6e4aafc4f2fed62acfc1c60a74bdc91be7999706c059879d4ebd039a69b6214  admin-regedit_96.png  png-full/admin-regedit_96.png
+f69c6824cbd37399ea663508cc67bbf3f4a0da43638b156d30e19db99510ee94  admin-regedit_128.png  png-full/admin-regedit_128.png
+3475fa055757aae78a5f5565804222bec2e7b3dce0597b09369458ef81748475  admin-regedit_192.png  png-full/admin-regedit_192.png
+a2e98f416dfbd459d1cbaddc4e8c7b1b9de25b6ec95af71beb8e5257a20a9b8d  admin-regedit_256.png  png-full/admin-regedit_256.png
+5782a7b5e5621b4ce15dde3fa95979101c288ed24cb8cc8bc4a83d1c95a9ab02  admin-regedit.svg  svg/admin-regedit.svg

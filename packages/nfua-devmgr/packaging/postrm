@@ -1,0 +1,5 @@
+# purge: the helper's state folder and its udev rules file (made at run time, not files of the package)
+if [ "$1" = purge ]; then
+    rm -f -- /etc/udev/rules.d/61-nfua-devmgr-disabled.rules
+    rm -rf -- /var/lib/nfua-devmgr
+fi

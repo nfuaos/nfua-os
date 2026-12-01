@@ -1,0 +1,30 @@
+# packaging/package.toml of nfua-cad (contract K2, nfua_common 0.2.42). The files come from
+# `install.py --system --destdir DIR` (the X helper library is built there: architecture amd64).
+# Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-cad"
+summary = "Ctrl+Alt+Del screen: lock, sign out, switch user, end a hung program"
+description = """The NFUA desktop's Ctrl+Alt+Del screen: a full-screen page over everything with
+Lock, Switch user, Sign out, Change a password and Task Manager, the power menu and a
+Troubleshoot menu that restarts the taskbar, the desktop, the file manager or the window
+manager. It lists the open programs, marks the ones that stopped answering and ends one
+(End task, then Force kill) with protected system programs left alone. When a full-screen
+program holds the keyboard and mouse, the page works on raw input events and offers to end it.
+
+It is resident (started at sign-in of the NFUA session) so the page shows at once; the key is
+listed below for the session's shortcut table."""
+section = "x11"
+architecture = "amd64"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "libx11-6", "libxi6", "libxres1", "libc6",
+           "xfce4-session"]
+recommends = ["nfua-taskmgr", "nfua-shell", "nfua-taskbar", "nfua-accounts", "lightdm"]
+suggests = ["nfua-keys"]
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+
+[[hotkey]]
+key = "<Primary><Alt>Delete"
+command = "nfua-cad --show"
+startup_notify = false

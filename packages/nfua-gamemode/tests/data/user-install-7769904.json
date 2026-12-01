@@ -1,0 +1,111 @@
+{
+ "base": "7769904",
+ "rows": [
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-gamemode\ninstalled <home>/.local/share/applications/nfua-gamemode.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-gamemode.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-gamemode.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-gamemode.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-gamemode.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-gamemode.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-gamemode.png\nhotkey <Super>g -> <home>/.local/bin/nfua-gamemode --toggle   (was: None)\n",
+   [],
+   {
+    ".config/nfua-gamemode/install-state.json": "mode 664\n{\n \"files\": {\n  \"<home>/.local/bin/nfua-gamemode\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/applications/nfua-gamemode.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  }\n },\n \"hotkeys\": {\n  \"/commands/custom/<Super>g\": {\n   \"before\": {\n    \"command\": null,\n    \"startup_notify\": null\n   },\n   \"ours\": \"<home>/.local/bin/nfua-gamemode --toggle\"\n  }\n }\n}",
+    ".local/bin/nfua-gamemode": "mode 755\n#!/bin/sh\nexec /usr/bin/python3 <tree>/run.py \"$@\"\n",
+    ".local/share/applications/nfua-gamemode.desktop": "mode 644\n[Desktop Entry]\nType=Application\nName=Game Mode\nGenericName=Game Mode\nComment=Freeze background apps and split the CPU halves while a game runs; compare frame times\nExec=<home>/.local/bin/nfua-gamemode\nIcon=nfua-gamemode\nTerminal=false\nStartupNotify=false\nCategories=Game;System;\nKeywords=game;mode;gaming;benchmark;fps;mangohud;\nStartupWMClass=nfua-gamemode\n",
+    ".local/share/icons/hicolor/128x128/apps/nfua-gamemode.png": "png 128x128 mode 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-gamemode.png": "png 16x16 mode 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-gamemode.png": "png 24x24 mode 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-gamemode.png": "png 32x32 mode 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-gamemode.png": "png 48x48 mode 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-gamemode.png": "png 64x64 mode 644"
+   }
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-gamemode\ninstalled <home>/.local/share/applications/nfua-gamemode.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-gamemode.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-gamemode.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-gamemode.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-gamemode.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-gamemode.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-gamemode.png\nhotkey <Super>g -> <home>/.local/bin/nfua-gamemode --toggle   (was: None)\n",
+   [],
+   {
+    ".config/nfua-gamemode/install-state.json": "mode 664\n{\n \"files\": {\n  \"<home>/.local/bin/nfua-gamemode\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/applications/nfua-gamemode.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  }\n },\n \"hotkeys\": {\n  \"/commands/custom/<Super>g\": {\n   \"before\": {\n    \"command\": null,\n    \"startup_notify\": null\n   },\n   \"ours\": \"<home>/.local/bin/nfua-gamemode --toggle\"\n  }\n }\n}",
+    ".local/bin/nfua-gamemode": "mode 755\n#!/bin/sh\nexec /usr/bin/python3 <tree>/run.py \"$@\"\n",
+    ".local/share/applications/nfua-gamemode.desktop": "mode 644\n[Desktop Entry]\nType=Application\nName=Game Mode\nGenericName=Game Mode\nComment=Freeze background apps and split the CPU halves while a game runs; compare frame times\nExec=<home>/.local/bin/nfua-gamemode\nIcon=nfua-gamemode\nTerminal=false\nStartupNotify=false\nCategories=Game;System;\nKeywords=game;mode;gaming;benchmark;fps;mangohud;\nStartupWMClass=nfua-gamemode\n",
+    ".local/share/icons/hicolor/128x128/apps/nfua-gamemode.png": "png 128x128 mode 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-gamemode.png": "png 16x16 mode 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-gamemode.png": "png 24x24 mode 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-gamemode.png": "png 32x32 mode 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-gamemode.png": "png 48x48 mode 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-gamemode.png": "png 64x64 mode 644"
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {\n  \"<home>/.local/bin/nfua-gamemode\": \"installed\",\n  \"<home>/.local/share/applications/nfua-gamemode.desktop\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-gamemode.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-gamemode.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-gamemode.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-gamemode.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-gamemode.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-gamemode.png\": \"installed\"\n },\n \"hotkey\": [\n  [\n   \"/commands/custom/<Super>g\",\n   \"installed\",\n   \"<home>/.local/bin/nfua-gamemode --toggle\"\n  ]\n ]\n}\n",
+   [],
+   {
+    ".config/nfua-gamemode/install-state.json": "mode 664\n{\n \"files\": {\n  \"<home>/.local/bin/nfua-gamemode\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/applications/nfua-gamemode.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-gamemode.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  }\n },\n \"hotkeys\": {\n  \"/commands/custom/<Super>g\": {\n   \"before\": {\n    \"command\": null,\n    \"startup_notify\": null\n   },\n   \"ours\": \"<home>/.local/bin/nfua-gamemode --toggle\"\n  }\n }\n}",
+    ".local/bin/nfua-gamemode": "mode 755\n#!/bin/sh\nexec /usr/bin/python3 <tree>/run.py \"$@\"\n",
+    ".local/share/applications/nfua-gamemode.desktop": "mode 644\n[Desktop Entry]\nType=Application\nName=Game Mode\nGenericName=Game Mode\nComment=Freeze background apps and split the CPU halves while a game runs; compare frame times\nExec=<home>/.local/bin/nfua-gamemode\nIcon=nfua-gamemode\nTerminal=false\nStartupNotify=false\nCategories=Game;System;\nKeywords=game;mode;gaming;benchmark;fps;mangohud;\nStartupWMClass=nfua-gamemode\n",
+    ".local/share/icons/hicolor/128x128/apps/nfua-gamemode.png": "png 128x128 mode 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-gamemode.png": "png 16x16 mode 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-gamemode.png": "png 24x24 mode 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-gamemode.png": "png 32x32 mode 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-gamemode.png": "png 48x48 mode 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-gamemode.png": "png 64x64 mode 644"
+   }
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "hotkey /commands/custom/<Super>g -> None (put back)\nremoved <home>/.local/bin/nfua-gamemode\nremoved <home>/.local/share/applications/nfua-gamemode.desktop\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-gamemode.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-gamemode.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-gamemode.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-gamemode.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-gamemode.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-gamemode.png\n",
+   [],
+   {}
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {},\n \"hotkey\": []\n}\n",
+   [],
+   {}
+  ],
+  [
+   [
+    "--bogus"
+   ],
+   2,
+   "",
+   [
+    "usage: install.py [--undo | --status]"
+   ],
+   {}
+  ]
+ ],
+ "standin_calls": [
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g/startup-notify",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g -n -t string -s <home>/.local/bin/nfua-gamemode --toggle",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g/startup-notify",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g/startup-notify -n -t bool -s false",
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g -s <home>/.local/bin/nfua-gamemode --toggle",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g/startup-notify",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g/startup-notify -s false",
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g -r",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g/startup-notify",
+  "xfconf-query -c xfce4-keyboard-shortcuts -p /commands/custom/<Super>g/startup-notify -r",
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications"
+ ]
+}

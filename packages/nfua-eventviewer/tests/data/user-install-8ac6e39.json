@@ -1,0 +1,67 @@
+{
+ "base": "8ac6e39",
+ "rows": [
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-eventviewer\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-eventviewer.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-eventviewer.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-eventviewer.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-eventviewer.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-eventviewer.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-eventviewer.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-eventviewer.png\ninstalled <home>/.local/share/applications/nfua-eventviewer.desktop\ninstalled <home>/.config/autostart/nfua-eventviewer-watcher.desktop\n",
+   {
+    ".config/autostart/nfua-eventviewer-watcher.desktop": "- a2e907a6e27b72474854e6f2c6c165f71243e395860d3f3f295207d1d718be73",
+    ".config/nfua/eventviewer/install-state.json": "present",
+    ".local/bin/nfua-eventviewer": "x 2013a063e4e6025ce924f4142a98bcfd04b71e06eef58ab3ff685dd996d3bfc6",
+    ".local/share/applications/mimeinfo.cache": "present",
+    ".local/share/applications/nfua-eventviewer.desktop": "- 5a7c950201863ccd961d0bb47a65e5c03510d86c24d17b028e60757c5340f5a5",
+    ".local/share/icons/hicolor/128x128/apps/nfua-eventviewer.png": "- 1ef7208f1ee9aa2a1bdddc87e66d2ec39a6b4afce6595421244fde7268fe5dd3",
+    ".local/share/icons/hicolor/16x16/apps/nfua-eventviewer.png": "- f855bf0a5823af19622dcf3c6f5f2ced13244bb88b874331e3c895efc4b91714",
+    ".local/share/icons/hicolor/24x24/apps/nfua-eventviewer.png": "- 2a6e7850f26ac13e63072291e920e74b92986e773998faf770f359db8bdb7f3e",
+    ".local/share/icons/hicolor/256x256/apps/nfua-eventviewer.png": "- da972c241495efe263567b6368752c014b444daf0c669f57a1ecbdabd09fde9a",
+    ".local/share/icons/hicolor/32x32/apps/nfua-eventviewer.png": "- 3902428d4ed2ce56b593a08094aa9fd1a790fc133ca34cec619cfdf93468f63f",
+    ".local/share/icons/hicolor/48x48/apps/nfua-eventviewer.png": "- 86c10075a62648d4215685c67aa23cbb68a28df56101bc3e25e4227d6aad6324",
+    ".local/share/icons/hicolor/64x64/apps/nfua-eventviewer.png": "- ac9b9380b6a9420cdeef0eab872ec8176544260a8fec08b3ef9687a014e734ce",
+    ".local/share/icons/hicolor/icon-theme.cache": "present"
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "installed  <home>/.local/bin/nfua-eventviewer\ninstalled  <home>/.local/share/icons/hicolor/16x16/apps/nfua-eventviewer.png\ninstalled  <home>/.local/share/icons/hicolor/24x24/apps/nfua-eventviewer.png\ninstalled  <home>/.local/share/icons/hicolor/32x32/apps/nfua-eventviewer.png\ninstalled  <home>/.local/share/icons/hicolor/48x48/apps/nfua-eventviewer.png\ninstalled  <home>/.local/share/icons/hicolor/64x64/apps/nfua-eventviewer.png\ninstalled  <home>/.local/share/icons/hicolor/128x128/apps/nfua-eventviewer.png\ninstalled  <home>/.local/share/icons/hicolor/256x256/apps/nfua-eventviewer.png\ninstalled  <home>/.local/share/applications/nfua-eventviewer.desktop\ninstalled  <home>/.config/autostart/nfua-eventviewer-watcher.desktop\n",
+   {
+    ".config/autostart/nfua-eventviewer-watcher.desktop": "- a2e907a6e27b72474854e6f2c6c165f71243e395860d3f3f295207d1d718be73",
+    ".config/nfua/eventviewer/install-state.json": "present",
+    ".local/bin/nfua-eventviewer": "x 2013a063e4e6025ce924f4142a98bcfd04b71e06eef58ab3ff685dd996d3bfc6",
+    ".local/share/applications/mimeinfo.cache": "present",
+    ".local/share/applications/nfua-eventviewer.desktop": "- 5a7c950201863ccd961d0bb47a65e5c03510d86c24d17b028e60757c5340f5a5",
+    ".local/share/icons/hicolor/128x128/apps/nfua-eventviewer.png": "- 1ef7208f1ee9aa2a1bdddc87e66d2ec39a6b4afce6595421244fde7268fe5dd3",
+    ".local/share/icons/hicolor/16x16/apps/nfua-eventviewer.png": "- f855bf0a5823af19622dcf3c6f5f2ced13244bb88b874331e3c895efc4b91714",
+    ".local/share/icons/hicolor/24x24/apps/nfua-eventviewer.png": "- 2a6e7850f26ac13e63072291e920e74b92986e773998faf770f359db8bdb7f3e",
+    ".local/share/icons/hicolor/256x256/apps/nfua-eventviewer.png": "- da972c241495efe263567b6368752c014b444daf0c669f57a1ecbdabd09fde9a",
+    ".local/share/icons/hicolor/32x32/apps/nfua-eventviewer.png": "- 3902428d4ed2ce56b593a08094aa9fd1a790fc133ca34cec619cfdf93468f63f",
+    ".local/share/icons/hicolor/48x48/apps/nfua-eventviewer.png": "- 86c10075a62648d4215685c67aa23cbb68a28df56101bc3e25e4227d6aad6324",
+    ".local/share/icons/hicolor/64x64/apps/nfua-eventviewer.png": "- ac9b9380b6a9420cdeef0eab872ec8176544260a8fec08b3ef9687a014e734ce",
+    ".local/share/icons/hicolor/icon-theme.cache": "present"
+   }
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-eventviewer\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-eventviewer.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-eventviewer.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-eventviewer.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-eventviewer.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-eventviewer.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-eventviewer.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-eventviewer.png\nremoved <home>/.local/share/applications/nfua-eventviewer.desktop\nremoved <home>/.config/autostart/nfua-eventviewer-watcher.desktop\n",
+   {
+    ".local/share/applications/mimeinfo.cache": "present"
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   1,
+   "not installed\n",
+   {
+    ".local/share/applications/mimeinfo.cache": "present"
+   }
+  ]
+ ]
+}

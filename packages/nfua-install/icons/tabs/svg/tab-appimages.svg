@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <clipPath id="tileClip"><rect x="2.0" y="2.0" width="28.0" height="28.0" rx="6.0"/></clipPath>
+    <linearGradient id="glossDome" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.54"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.05"/>
+    </linearGradient>
+    <linearGradient id="bevelEdge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.72"/>
+      <stop offset="22%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="85%" stop-color="#000000" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="chrome" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="48%" stop-color="#e2e8f0"/>
+      <stop offset="52%" stop-color="#94a3b8"/>
+      <stop offset="100%" stop-color="#e2e8f0"/>
+    </linearGradient>
+    <linearGradient id="ivory" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="68%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <radialGradient id="bgAppIm" cx="50%" cy="28%" r="76%">
+      <stop offset="0%" stop-color="#fde047"/><stop offset="52%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#78350f"/>
+    </radialGradient>
+    <linearGradient id="aiHex" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#0369a1"/>
+    </linearGradient>
+  </defs>
+  <rect x="2.0" y="2.65" width="28.0" height="28.0" rx="6.0" fill="#000000" fill-opacity="0.34"/>
+  <g clip-path="url(#tileClip)">
+    <rect x="2" y="2" width="28" height="28" fill="url(#bgAppIm)"/>
+  </g>
+  <!-- Portable App Window Capsule -->
+  <rect x="6.4" y="7.4" width="19.2" height="17.8" rx="3.0" fill="#78350f" fill-opacity="0.48" transform="translate(0,0.7)"/>
+  <rect x="6.4" y="6.8" width="19.2" height="17.8" rx="3.0" fill="url(#ivory)" stroke="#92400e" stroke-opacity="0.55" stroke-width="0.55"/>
+  <path d="M 6.4,9.8 C 6.4,8.1 7.7,6.8 9.4,6.8 H 22.6 C 24.3,6.8 25.6,8.1 25.6,9.8 V 11.4 H 6.4 Z" fill="#0f172a"/>
+  <circle cx="9.2" cy="9.1" r="0.85" fill="#ef4444"/>
+  <circle cx="11.6" cy="9.1" r="0.85" fill="#fbbf24"/>
+  <circle cx="14.0" cy="9.1" r="0.85" fill="#22c55e"/>
+  <!-- Portable Executable Hexagon + Arrow inside Window -->
+  <polygon points="16.0,12.8 20.6,15.3 20.6,20.3 16.0,22.8 11.4,20.3 11.4,15.3" fill="url(#aiHex)" stroke="#0c4a6e" stroke-width="0.5"/>
+  <polygon points="14.8,14.8 17.2,14.8 17.2,17.8 18.8,17.8 16.0,20.8 13.2,17.8 14.8,17.8" fill="#ffffff"/>
+  <path d="M 2.0,8.0 C 2.0,4.2 4.2,2.0 8.0,2.0 L 24.0,2.0 C 27.8,2.0 30.0,4.2 30.0,8.0 L 30.0,13.6 Q 16.0,17.2 2.0,13.6 Z" fill="url(#glossDome)" fill-opacity="0.88" clip-path="url(#tileClip)"/>
+  <rect x="2.35" y="2.35" width="27.3" height="27.3" rx="5.65" fill="none" stroke="url(#bevelEdge)" stroke-width="0.7"/>
+  <rect x="2.0" y="2.0" width="28.0" height="28.0" rx="6.0" fill="none" stroke="#000000" stroke-opacity="0.48" stroke-width="0.65"/>
+</svg>

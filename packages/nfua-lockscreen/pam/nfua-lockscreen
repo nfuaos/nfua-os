@@ -1,0 +1,5 @@
+#%PAM-1.0
+# nfua-lockscreen: the password check of the lock screen (xsecurelock's authproto_pam).
+# The same rules as a sign-in: the system's common auth and account stacks.
+auth     include  common-auth
+account  include  common-account

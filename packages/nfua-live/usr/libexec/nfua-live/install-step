@@ -1,0 +1,565 @@
+#!/bin/sh
+# Installer steps run by Calamares (shellprocess, live system side) with the target at $2.
+#   espcheck    right after mount (nothing copied yet): when the target EFI partition holds the
+#               boot folder EFI/ubuntu of another installed system, warn (that system then boots
+#               through our GRUB menu and takes the folder back at its next GRUB update) and let the
+#               user continue (default) or stop; a copy of the folder goes to the target first
+#   clock       after Calamares' hwclock step: when this computer has another system that keeps the
+#               hardware clock in local time (an os-prober entry of type chain / efi: a system that
+#               starts through its own boot manager, or that boot manager's file on the target EFI
+#               partition; other Linux systems and macOS keep it in UTC), the installed system reads
+#               it as local time too (/etc/adjtime LOCAL, what `timedatectl set-local-rtc 1` writes),
+#               and the clock is rewritten in local time when this live session's time is network
+#               synchronized; otherwise nothing changes (UTC). Record /var/lib/nfua-install/clock.record
+#   bootpkg     BIOS machines: the BIOS GRUB package from the ISO's pool replaces the EFI one
+#   removelive  remove exactly the live-only packages and files (lists made at build time)
+#   gpudriver   NVIDIA ISO only (it carries remove-nvidia.list, made at build time by hook 77):
+#               keep the NVIDIA driver when this computer has an NVIDIA graphics device (PCI class
+#               0300 / 0302, vendor 10de) driven by the live session's nvidia driver, or when the
+#               live session was started with Safe Graphics (nomodeset on the kernel line: no
+#               graphics driver binds) and an NVIDIA graphics device with no driver is one the
+#               image's driver supports (its package's Modaliases); otherwise purge exactly that
+#               list, move unowned NVIDIA leftovers (modprobe / X / unit / prime files) to
+#               /var/backups/nfua-install/nvidia-leftovers (not when the purge failed: the files
+#               stay with the packages still installed) and record it all in
+#               /var/lib/nfua-install/gpu-driver.record + /var/log/nfua-install.log. Before
+#               defaults, so nfua-hwsetup writes NVIDIA unit conditions only where the units stay.
+#               gpudriver-plan: the same decision, printed only (nothing written)
+#   defaults    after the target's packages are in place, before the initramfs and GRUB steps:
+#               nfua-hwsetup's distro mode writes the RAM-scaled defaults into the target; the
+#               installed initramfs gets MODULES=dep; the kernel line keeps the mitigations on
+#               (any mitigations=off on GRUB_CMDLINE_LINUX(_DEFAULT) of the target is removed);
+#               all of it is logged to the target's /var/log/nfua-install.log
+#   finish     fstab mounts subvolumes by name as subvol=@... (README 8); on EFI: the shim
+#               fallback path EFI/BOOT (only when free or ours) and the firmware entry named
+#               "NFUA OS" (only entries on the target EFI partition are replaced)
+set -eu
+step="${1:-}"
+root="${2:-}"
+# the sysfs root; the fast suite points it at a fake tree (README 6, installer tests)
+sys="${NFUA_INSTALL_SYS:-/sys}"
+case "$root" in
+    /tmp/calamares-root-*) ;;
+    *) echo "install-step: refusing target '$root'" >&2; exit 1 ;;
+esac
+# espcheck runs before the system is copied: the target is only mounted
+[ "$step" = espcheck ] || [ -d "$root/etc" ] || { echo "install-step: no system at '$root'" >&2; exit 1; }
+# the live session's build-time lists; the fast suite points it at a stand-in folder
+live="${NFUA_INSTALL_LIVE:-/usr/share/nfua-live}"
+# the warning dialog (README 6); the fast suite points it at a stand-in
+dialog="${NFUA_INSTALL_DIALOG:-/usr/libexec/nfua-live/install-warning}"
+# nfua-hwsetup (shipped in the image, README 4.3) and /proc; the fast suite points them at stand-ins
+hwsetup="${NFUA_INSTALL_HWSETUP:-/usr/lib/nfua/nfua-hwsetup}"
+proc="${NFUA_INSTALL_PROC:-/proc}"
+# the initramfs drop-in of the installed system (README 6, "Installed initramfs")
+modconf=etc/initramfs-tools/conf.d/nfua-modules.conf
+in_target() { chroot "$root" env DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 "$@"; }
+# packages dpkg lists as installed in the target (read from its status file, no chroot)
+installed() {
+    awk 'BEGIN { RS = ""; FS = "\n" }
+        { p = ""; s = ""
+          for (i = 1; i <= NF; i++) {
+              if ($i ~ /^Package: /) p = substr($i, 10)
+              else if ($i ~ /^Status: /) s = $i
+          }
+          if (p != "" && s ~ / installed$/) print p }' "$root/var/lib/dpkg/status" 2>/dev/null | sort -u
+}
+# NVIDIA driver package names (the gate's rule, nfua_iso/gate.py NVIDIA_PACKAGE)
+nvidia_rx='^(nvidia-|libnvidia-|linux-modules-nvidia-|linux-objects-nvidia-|linux-signatures-nvidia-|xserver-xorg-video-nvidia|nfua-os-nvidia$)'
+# the PCI ids the image's NVIDIA driver supports, one modalias pattern a line: the Modaliases field
+# of the installed NVIDIA driver package in the target's dpkg status, nvidia(pci:v000010DEd....sv*sd*
+# bc03sc*i*, ...); only letters, digits, ':' and '*' pass (the patterns go to `case`)
+nvidia_modaliases() {
+    awk -v rx="$nvidia_rx" 'BEGIN { RS = ""; FS = "\n" }
+        { p = ""; s = ""; m = ""
+          for (i = 1; i <= NF; i++) {
+              if ($i ~ /^Package: /) p = substr($i, 10)
+              else if ($i ~ /^Status: /) s = $i
+              else if ($i ~ /^Modaliases: /) m = substr($i, 13)
+          }
+          if (p ~ rx && s ~ / installed$/ && m != "") print m }' "$root/var/lib/dpkg/status" 2>/dev/null |
+        tr ',' '\n' | sed -nE 's/^[[:space:]]*(nvidia\()?(pci:[A-Za-z0-9*:]+)\)?[[:space:]]*$/\2/p'
+}
+# whether modalias $1 is one of the patterns in $2 (one a line)
+alias_in() {
+    printf '%s\n' "$2" | { while IFS= read -r pat; do
+        [ -n "$pat" ] || continue
+        # shellcheck disable=SC2254
+        case "$1" in $pat) exit 0 ;; esac
+    done; exit 1; }
+}
+# the live session was started with Safe Graphics: nomodeset on its kernel line
+safe_graphics() {
+    [ -r "$proc/cmdline" ] && tr ' \t' '\n\n' < "$proc/cmdline" | grep -qx nomodeset
+}
+# the live session was started with the open-source graphics entry: nfua.freegpu on its kernel line
+freegpu() {
+    [ -r "$proc/cmdline" ] && tr ' \t' '\n\n' < "$proc/cmdline" | grep -qx 'nfua\.freegpu'
+}
+# NVIDIA driver files that a purge can leave behind (made by maintainer scripts or by hand),
+# relative to the target; a file a still installed package owns is never touched
+nvidia_leftovers() {
+    for f in "$root"/etc/modprobe.d/*nvidia* "$root"/usr/lib/modprobe.d/*nvidia* \
+             "$root"/etc/X11/xorg.conf.d/*nvidia* "$root"/usr/share/X11/xorg.conf.d/*nvidia* \
+             "$root"/etc/systemd/system/nvidia* "$root"/etc/systemd/system/*/nvidia* \
+             "$root"/usr/lib/systemd/system/nvidia* "$root"/usr/lib/systemd/system-sleep/nvidia* \
+             "$root"/etc/udev/rules.d/*nvidia* "$root"/usr/lib/udev/rules.d/*nvidia* \
+             "$root"/etc/lightdm/lightdm.conf.d/*nvidia* "$root"/usr/share/lightdm/lightdm.conf.d/*nvidia* \
+             "$root"/etc/initramfs-tools/hooks/*nvidia* "$root"/etc/initramfs-tools/conf.d/*nvidia* \
+             "$root"/usr/share/initramfs-tools/hooks/*nvidia* "$root"/etc/prime-discrete \
+             "$root"/usr/bin/nvidia-* "$root"/usr/bin/prime-select; do
+        [ -e "$f" ] || [ -L "$f" ] || continue
+        rel="${f#"$root"}"
+        owned=""
+        for alt in "$rel" "$(echo "$rel" | sed -E 's#^/usr/(lib|bin|sbin)/#/\1/#')"; do
+            if grep -qxF -- "$alt" "$root"/var/lib/dpkg/info/*.list 2>/dev/null; then owned=1; fi
+        done
+        [ -n "$owned" ] || echo "$rel"
+    done
+}
+# entry NAME of folder DIR, matched without case (FAT keeps the case it was given: EFI/Boot)
+ci() { [ -n "$1" ] && [ -d "$1" ] || return 0; find "$1" -mindepth 1 -maxdepth 1 -iname "$2" -print | head -n 1; }
+sum() { sha256sum < "$1" | cut -d' ' -f1; }
+# the partition number of the device PART from sysfs (nothing when it has none): its own
+# `partition` file, else (a device-mapper partition made by kpartx / multipath: /dev/mapper/NAME is
+# dm-N, which has no `partition` file) the "partN-" prefix of its dm/uuid. A whole device (an EFI
+# file system on a loop device or a dm disk without a partition table) has no number
+part_number() {
+    for pn_name in "$(basename -- "$1")" "$(basename -- "$(readlink -f -- "$1" 2>/dev/null || true)")"; do
+        pn_dir="$sys/class/block/$pn_name"
+        [ -n "$pn_name" ] && [ -d "$pn_dir" ] || continue
+        pn_v="$(cat "$pn_dir/partition" 2>/dev/null || true)"
+        case "$pn_v" in ""|*[!0-9]*) ;; *) echo "$pn_v"; return 0 ;; esac
+        pn_v="$(cat "$pn_dir/dm/uuid" 2>/dev/null || true)"
+        case "$pn_v" in
+        part[0-9]*-*)
+            pn_v="${pn_v%%-*}"; pn_v="${pn_v#part}"
+            case "$pn_v" in ""|*[!0-9]*) ;; *) echo "$pn_v"; return 0 ;; esac ;;
+        esac
+    done
+    return 0
+}
+# firmware entries to replace: device path on the target EFI partition (PARTUUID; MBR disks:
+# signature + partition number) AND (starting our shim OR labelled "NFUA OS"); entries on any
+# other partition or disk belong to other systems and are never touched
+our_entries() {
+    efibootmgr -v | awk -v uuid="$1" -v num="$2" '
+        function hex(x) { sub(/^0x/, "", x); sub(/^0+/, "", x); return x }
+        /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/ {
+            id = substr($0, 5, 4); rest = substr($0, 11); t = index(rest, "\t")
+            label = t ? substr(rest, 1, t - 1) : rest; path = t ? tolower(substr(rest, t + 1)) : ""
+            if (length(uuid) == 11 && substr(uuid, 9, 1) == "-") {
+                if (!match(path, /hd\([0-9]+,mbr,0x[0-9a-f]+,/)) next
+                split(substr(path, RSTART + 3, RLENGTH - 4), f, ",")
+                mine = (f[1] == num && hex(f[3]) == hex(substr(uuid, 1, 8)))
+            } else mine = index(path, ",gpt," uuid ",") > 0
+            if (mine && (index(path, "\\efi\\ubuntu\\shimx64.efi") || label == "NFUA OS")) print id
+        }'
+}
+
+# the other system whose boot folder DIR (EFI/ubuntu on the target EFI partition) is: its
+# partition and label, "unknown" when the folder boots something we cannot place, nothing when
+# the folder is empty or left over from a system that is no longer on this machine (its GRUB
+# stub points at a file system no disk has any more) or is the target itself
+folder_owner() {
+    cfg="$(ci "$1" grub.cfg)"
+    [ -n "$cfg$(ci "$1" shimx64.efi)$(ci "$1" grubx64.efi)" ] || return 0
+    if [ -z "$cfg" ] || grep -qi cryptomount "$cfg"; then
+        echo unknown; return 0           # no stub, or an encrypted system (its file system is hidden)
+    fi
+    ids="$(grep -i search "$cfg" | grep -oiE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\b[0-9a-f]{4}-[0-9a-f]{4}\b|\b[0-9a-f]{16}\b' | tr 'A-F' 'a-f' || true)"
+    [ -n "$ids" ] || { echo unknown; return 0; }
+    mine="$(findmnt -no UUID "$root" 2>/dev/null | tr 'A-F' 'a-f' || true)"
+    for u in $ids; do
+        [ "$u" = "$mine" ] && return 0
+        dev="$(blkid -U "$u" 2>/dev/null || true)"
+        if [ -n "$dev" ]; then
+            label="$(lsblk -dno LABEL "$dev" 2>/dev/null || true)"
+            echo "$dev${label:+, label \"$label\"}"; return 0
+        fi
+    done
+    return 0
+}
+
+case "$step" in
+clock)
+    log="$root/var/log/nfua-install.log"
+    rec="$root/var/lib/nfua-install/clock.record"
+    mkdir -p "$root/var/log" "${rec%/*}"
+    note() { echo "install-step: $*"; echo "$*" >> "$log"; }
+    warn() { echo "install-step: $*" >&2; echo "WARNING: $*" >> "$log"; }
+    # 1 os-prober (the archive's detector; the GRUB config step runs it again): lines
+    #   DEVICE[@LOADER]:LONG NAME:SHORT NAME:TYPE. Type chain (BIOS) or efi (UEFI) is a system that
+    #   starts through its own boot manager, and those keep the hardware clock in local time;
+    #   linux, macosx and hurd entries keep it in UTC
+    found=""
+    if command -v os-prober >/dev/null 2>&1; then
+        probed="$(os-prober 2>/dev/null || true)"
+        found="$(printf '%s\n' "$probed" | awk -F: 'NF >= 4 && ($NF == "chain" || $NF == "efi") {
+            d = $1; sub(/@.*/, "", d); printf "%s%s (%s)", (n++ ? ", " : ""), d, $2 }')"
+    else
+        warn "clock: os-prober is missing: other systems were not looked for"
+    fi
+    # 2 that boot manager's file on the target EFI partition (shared with that system; os-prober
+    #   can miss the system itself, e.g. when its own partition is encrypted)
+    if [ -z "$found" ] && [ -d "$root/boot/efi" ]; then
+        bm="$(find "$root/boot/efi" -maxdepth 4 -ipath "$root/boot/efi/efi/*/boot/bootmgfw.efi" -print 2>/dev/null | head -n 1 || true)"
+        [ -z "$bm" ] || found="its boot manager on this EFI partition (${bm#"$root/boot/efi"})"
+    fi
+    if [ -z "$found" ]; then
+        note "clock: no other system that keeps the hardware clock in local time: the clock stays in UTC"
+        printf 'rtc utc\n' > "$rec"
+        exit 0
+    fi
+    # the installed system reads the hardware clock as local time (/etc/adjtime line 3; the
+    # drift lines of an existing file are kept)
+    adj="$root/etc/adjtime"
+    l1="0.0 0 0.0"; l2="0"
+    if [ -f "$adj" ]; then
+        l1="$(sed -n 1p "$adj")"; l2="$(sed -n 2p "$adj")"
+        case "$l1" in ""|*[!0-9.\ -]*) l1="0.0 0 0.0" ;; esac
+        case "$l2" in ""|*[!0-9]*) l2="0" ;; esac
+    fi
+    printf '%s\n%s\nLOCAL\n' "$l1" "$l2" > "$adj.nfua-new"
+    mv -f "$adj.nfua-new" "$adj"
+    note "clock: another system keeps the hardware clock in local time ($found): NFUA OS reads it as local time too (/etc/adjtime LOCAL; 'timedatectl set-local-rtc 0' switches it back to UTC)"
+    { echo "rtc local"; echo "found $found"; } > "$rec"
+    # the clock itself: Calamares' hwclock step wrote this session's time in UTC. A network
+    # synchronized time is written again in local time; an unsynchronized one came from the
+    # clock as the other system left it (local time), which the UTC write did not change
+    synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)"
+    if [ "$synced" = yes ]; then
+        if hwclock --systohc --localtime --noadjfile >> "$log" 2>&1; then
+            note "clock: hardware clock set to local time"
+            echo "hwclock local" >> "$rec"
+        else
+            warn "clock: the hardware clock could not be written (it keeps its time; the first network time sync corrects the system time)"
+        fi
+    else
+        note "clock: time not network synchronized: the hardware clock keeps the other system's local time"
+        echo "hwclock kept" >> "$rec"
+    fi
+    ;;
+espcheck)
+    [ -d "$sys/firmware/efi" ] || exit 0
+    esp="$root/boot/efi"
+    ub="$(ci "$(ci "$esp" EFI)" ubuntu)"
+    [ -n "$ub" ] || exit 0
+    other="$(folder_owner "$ub")"
+    if [ -z "$other" ]; then
+        echo "install-step: $ub holds no other system's boot files: NFUA OS uses it"; exit 0
+    fi
+    part="$(findmnt -no SOURCE "$esp" 2>/dev/null || true)"
+    [ "$other" = unknown ] && where="its partition could not be found out" || where="on $other"
+    echo "install-step: the EFI partition ${part:-$esp} holds another system's EFI/ubuntu ($where): warning shown"
+    title="This EFI partition is shared with another system"
+    text="NFUA OS is about to use the EFI partition ${part:-mounted at /boot/efi}. It already holds the boot folder EFI/ubuntu of another system on this computer ($where).
+
+Several systems use this same folder name, so NFUA OS's boot files will replace that system's:
+- That system will then start through NFUA OS's boot menu (it is listed there).
+- When that system next updates its boot loader (GRUB), it takes the folder back, and NFUA OS then starts through that system's boot menu.
+Nothing on that system's own partition is changed. A copy of its boot folder is kept in /var/backups/nfua-install on NFUA OS.
+
+To keep the two systems apart, stop here and install again with \"Manual partitioning\", giving NFUA OS an EFI partition of its own (or a disk of its own with \"Erase disk\"). The partitions made so far stay; Manual partitioning can remove them."
+    rc=0
+    "$dialog" "$title" "$text" || rc=$?
+    if [ "$rc" -eq 3 ]; then
+        echo "install-step: installation stopped at the user's choice: the EFI partition ${part:-$esp} is shared with another system ($where). Nothing was written to it. Install again with Manual partitioning and an EFI partition of its own." >&2
+        exit 1
+    fi
+    [ "$rc" -eq 0 ] || echo "install-step: the warning could not be shown (exit $rc): continuing" >&2
+    # keep that system's boot folder as it was (grub-install replaces it in the bootloader step)
+    bak="$root/var/backups/nfua-install/EFI-ubuntu-before-install"
+    if mkdir -p "$bak" && cp -r "$ub/." "$bak/"; then
+        echo "install-step: the other system's EFI/ubuntu copied to /var/backups/nfua-install"
+    else
+        echo "install-step: could not copy the other system's EFI/ubuntu: continuing" >&2
+    fi
+    ;;
+bootpkg)
+    [ -d "$sys/firmware/efi" ] && exit 0
+    mkdir -p "$root/var/cache/nfua-pool"
+    cp /cdrom/pool/*.deb "$root/var/cache/nfua-pool/"
+    # local .deb files: apt 3 refuses them with --no-download; their dependencies are installed
+    in_target sh -c 'apt-get install -y /var/cache/nfua-pool/*.deb'
+    rm -rf -- "$root/var/cache/nfua-pool"
+    ;;
+removelive)
+    pkgs="$(cat "$live/remove-packages.list")"
+    # shellcheck disable=SC2086
+    in_target apt-get purge -y --no-download $pkgs
+    while IFS= read -r f; do
+        case "$f" in /*) rm -rf -- "${root:?}$f" ;; esac
+    done < "$live/remove-files.list"
+    ;;
+gpudriver|gpudriver-plan)
+    log="$root/var/log/nfua-install.log"
+    rec="$root/var/lib/nfua-install/gpu-driver.record"
+    if [ "$step" = gpudriver ]; then
+        mkdir -p "$root/var/log"
+        note() { echo "install-step: $*"; echo "$*" >> "$log"; }
+        warn() { echo "install-step: $*" >&2; echo "WARNING: $*" >> "$log"; }
+    else
+        note() { echo "install-step (plan): $*"; }
+        warn() { echo "install-step (plan): $*" >&2; }
+    fi
+    list="$live/remove-nvidia.list"
+    if [ ! -s "$list" ]; then
+        note "graphics driver: this image carries no NVIDIA driver: nothing to remove"
+        exit 0
+    fi
+    # this computer's NVIDIA graphics devices (VGA 0300 / 3D 0302, vendor 10de) and their drivers
+    if [ ! -d "$sys/bus/pci/devices" ]; then
+        warn "graphics driver: the PCI devices could not be read ($sys/bus/pci/devices): NVIDIA driver kept"
+        exit 0
+    fi
+    found=""; inuse=""; unbound=""
+    for d in "$sys"/bus/pci/devices/*; do
+        [ -r "$d/vendor" ] && [ -r "$d/class" ] || continue
+        [ "$(cat "$d/vendor")" = 0x10de ] || continue
+        case "$(cat "$d/class")" in 0x0300*|0x0302*) ;; *) continue ;; esac
+        drv="$(readlink "$d/driver" 2>/dev/null || true)"
+        drv="${drv##*/}"
+        found="$found ${d##*/}:${drv:-no driver}"
+        [ "$drv" = nvidia ] && inuse=1
+        [ -n "$drv" ] || unbound="$unbound $d"
+    done
+    if [ -z "$inuse" ] && [ -d "$proc/driver/nvidia/gpus" ] && [ -n "$(ls -A "$proc/driver/nvidia/gpus" 2>/dev/null)" ]; then
+        inuse=1; found="$found (driver: $proc/driver/nvidia/gpus)"
+    fi
+    # Safe Graphics (nomodeset): no graphics driver binds in this live session, so a card with no
+    # driver says nothing about the NVIDIA driver; keep it when the card is one the image's driver
+    # supports (the installed system starts without nomodeset). Not when nfua.freegpu was chosen:
+    # that entry explicitly selects the open-source driver and purges the NVIDIA driver. A card on
+    # another driver, an unsupported card, or no Modaliases list: the rules above and below decide
+    safe=""
+    free=""
+    if freegpu; then
+        free="open-source graphics driver (nfua.freegpu)"
+        note "graphics driver: $free"
+    fi
+    if [ -z "$inuse" ] && [ -n "$unbound" ] && [ -z "$free" ] && safe_graphics; then
+        safe="Safe Graphics (nomodeset)"
+        pats="$(nvidia_modaliases)"
+        if [ -z "$pats" ]; then
+            warn "graphics driver: started with nomodeset, but the image's NVIDIA driver lists no supported PCI ids: the card could not be checked"
+        fi
+        for d in $unbound; do
+            ma="$(cat "$d/modalias" 2>/dev/null || true)"
+            if [ -n "$pats" ] && [ -n "$ma" ] && alias_in "$ma" "$pats"; then
+                inuse=1; found="$found (supported by the driver, the live session started with nomodeset: ${d##*/})"
+            fi
+        done
+    fi
+    if [ -n "$inuse" ]; then
+        note "graphics driver: NVIDIA driver kept (NVIDIA device driven by it:$found)"
+        if [ "$step" = gpudriver ]; then
+            mkdir -p "${rec%/*}"
+            printf 'decision keep\ndevices%s\n' "$found" > "$rec"
+            [ -z "$safe" ] || echo "reason safe-graphics nomodeset, a supported NVIDIA card" >> "$rec"
+        fi
+        exit 0
+    fi
+    if [ -n "$found" ]; then
+        why="NVIDIA device not on the NVIDIA driver in the live session:$found${free:+ ($free)}${safe:+ ($safe: not a card the image's NVIDIA driver supports)} (an older card or the open-source driver entry: the free driver stays; the NVIDIA driver can be added later from Device Manager)"
+    else
+        why="no NVIDIA graphics device on this computer${free:+ ($free)}"
+    fi
+    have="$(installed)"
+    pkgs=""
+    while IFS= read -r p; do
+        case "$p" in ""|\#*) continue ;; esac
+        printf '%s\n' "$have" | grep -qxF -- "$p" && pkgs="$pkgs $p"
+    done < "$list"
+    pkgs="${pkgs# }"
+    if [ "$step" = gpudriver-plan ]; then
+        note "graphics driver: would remove the NVIDIA driver ($why): ${pkgs:-none installed}"
+        exit 0
+    fi
+    note "graphics driver: removing the NVIDIA driver ($why)"
+    mkdir -p "${rec%/*}"
+    { echo "decision remove"; echo "reason $why"; } > "$rec"
+    failed=""
+    if [ -n "$pkgs" ]; then
+        rc=0
+        echo "apt-get purge -y --no-download $pkgs" >> "$log"
+        # shellcheck disable=SC2086
+        in_target apt-get purge -y --no-download $pkgs >> "$log" 2>&1 || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            # the packages stay inert: nfua-hwsetup (defaults step) gives their units the GPU condition
+            failed=1
+            warn "graphics driver: the purge failed (apt exit $rc): NVIDIA packages left in place, their units wait for the driver"
+        fi
+        left="$(installed)"
+        for p in $pkgs; do
+            if printf '%s\n' "$left" | grep -qxF -- "$p"; then echo "left $p" >> "$rec"; else echo "purged $p" >> "$rec"; fi
+        done
+        note "graphics driver: purged $(grep -c '^purged ' "$rec" || true) NVIDIA package(s)"
+    fi
+    # anything still installed under an NVIDIA driver name (not on the build-time list)
+    rest="$(installed | grep -E "$nvidia_rx" || true)"
+    [ -z "$rest" ] || warn "graphics driver: NVIDIA packages still installed: $(echo $rest)"
+    # a failed purge leaves the packages (maybe half removed): their maintainer-script files (the
+    # PRIME choice, modprobe files) stay with them, nothing is moved
+    if [ -n "$failed" ]; then
+        echo "leftovers kept: the purge failed" >> "$rec"
+        warn "graphics driver: NVIDIA leftovers not moved (the purge failed: they stay with the packages)"
+        exit 0
+    fi
+    # unowned leftovers (maintainer-script files, the PRIME choice) move to a backup folder
+    bak="$root/var/backups/nfua-install/nvidia-leftovers"
+    for rel in $(nvidia_leftovers); do
+        mkdir -p "$bak${rel%/*}"
+        if mv -f -- "$root$rel" "$bak$rel"; then
+            echo "moved $rel" >> "$rec"
+            note "graphics driver: leftover $rel moved to /var/backups/nfua-install/nvidia-leftovers"
+        else
+            warn "graphics driver: could not move the leftover $rel"
+        fi
+    done
+    ;;
+defaults)
+    log="$root/var/log/nfua-install.log"
+    mkdir -p "$root/var/log"
+    note() { echo "install-step: $*"; echo "$*" >> "$log"; }
+    warn() { echo "install-step: $*" >&2; echo "WARNING: $*" >> "$log"; }
+    # 1 hardware-scaled defaults (nfua-hwsetup --distro): the RAM of this computer (the one being
+    #   installed to), the language and time zone Calamares wrote into the target
+    ram="$(awk '$1 == "MemTotal:" && $3 == "kB" { printf "%.0f", $2 * 1024 }' "$proc/meminfo" 2>/dev/null || true)"
+    case "$ram" in ""|*[!0-9]*) ram="" ;; esac
+    loc="$(sed -nE 's/^LANG="?([^"]*)"?[[:space:]]*$/\1/p' "$root/etc/default/locale" 2>/dev/null | tail -n 1 || true)"
+    case "$loc" in ""|*[!A-Za-z0-9_.@-]*) loc="" ;; esac
+    tz="$(readlink "$root/etc/localtime" 2>/dev/null | sed -nE 's#^.*/zoneinfo/##p' || true)"
+    [ -n "$tz" ] || tz="$(head -n 1 "$root/etc/timezone" 2>/dev/null || true)"
+    case "$tz" in ""|/*|*..*|*[!A-Za-z0-9_+/-]*) tz="" ;; esac
+    set -- --distro --target "$root"
+    [ -z "$ram" ] || set -- "$@" --ram-bytes "$ram"
+    [ -z "$loc" ] || set -- "$@" --locale "$loc"
+    [ -z "$tz" ] || set -- "$@" --timezone "$tz"
+    # a failure leaves the archive's base defaults (a working system): warned, never fatal
+    if [ -f "$hwsetup/install.py" ]; then
+        rc=0
+        echo "nfua-hwsetup $*" >> "$log"
+        python3 -I -B "$hwsetup/install.py" "$@" >> "$log" 2>&1 || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            note "hardware defaults written (nfua-hwsetup $*)"
+        else
+            warn "hardware defaults NOT written: nfua-hwsetup exit $rc (the base defaults stay; see /var/log/nfua-install.log)"
+        fi
+    else
+        warn "hardware defaults NOT written: $hwsetup/install.py is missing (the base defaults stay)"
+    fi
+    # 2 Keep MODULES=most on installed systems (broad AHCI/NVMe/VMD/USB controller coverage).
+    rm -f "$root/$modconf"
+    note "initramfs: MODULES=most kept (broad storage/USB controller coverage)"
+    # 3 the kernel line keeps the CPU mitigations on (README 5.6): a mitigations=off on the
+    #   target's GRUB_CMDLINE_LINUX / GRUB_CMDLINE_LINUX_DEFAULT is removed (Calamares' grubcfg
+    #   step after this one keeps what it finds; the user can set it later, README 6)
+    sq="'"
+    for g in "$root/etc/default/grub" "$root"/etc/default/grub.d/*.cfg; do
+        [ -f "$g" ] || continue
+        cmd='^[[:space:]]*(export[[:space:]]+)?GRUB_CMDLINE_LINUX(_DEFAULT)?='
+        has="$cmd(.*[\"$sq ])?mitigations=off([ \"$sq]|\$)"
+        grep -qE "$has" "$g" || continue
+        sed -i -E "/$cmd/ {
+:a
+s/([\"$sq =])mitigations=off([ \"$sq]|\$)/\\1\\2/
+ta
+s/=([\"$sq]) +/=\\1/
+s/ +([\"$sq])\$/\\1/
+s/([^ ])  +/\\1 /g
+}" "$g"
+        if grep -qE "$has" "$g"; then
+            warn "kernel line: could not remove mitigations=off from ${g#"$root"}"
+        else
+            note "kernel line: mitigations=off removed from ${g#"$root"} (mitigations stay on)"
+        fi
+    done
+    # 4 G-11: Calamares writes Option "XkbVariant" "" when no variant is chosen, which makes Xorg
+    #   log warnings; omit empty XkbVariant lines.
+    kbd="$root/etc/X11/xorg.conf.d/00-keyboard.conf"
+    if [ -f "$kbd" ] && grep -qE '^[[:space:]]*Option[[:space:]]+"XkbVariant"[[:space:]]+""[[:space:]]*$' "$kbd"; then
+        sed -i -E '/^[[:space:]]*Option[[:space:]]+"XkbVariant"[[:space:]]+""[[:space:]]*$/d' "$kbd"
+        note "keyboard: removed empty XkbVariant from /etc/X11/xorg.conf.d/00-keyboard.conf"
+    fi
+    ;;
+finish)
+    sed -i -E 's/subvol=\/(@[A-Za-z0-9_-]*)/subvol=\1/g' "$root/etc/fstab"
+    if [ -f "$root/etc/fstab" ]; then
+        awk 'BEGIN { OFS="\t" }
+             !/^[[:space:]]*#/ && NF >= 4 && $2 == "/var/lib/nfua-restore/snapshots" {
+                 opts = $4
+                 if (("," opts ",") !~ /,nosuid,/) opts = opts ",nosuid"
+                 if (("," opts ",") !~ /,nodev,/) opts = opts ",nodev"
+                 $4 = opts
+             }
+             { print }' "$root/etc/fstab" > "$root/etc/fstab.nfua-new" \
+            && mv -f "$root/etc/fstab.nfua-new" "$root/etc/fstab"
+    fi
+    if [ -d "$root/var/lib/nfua-restore/snapshots" ]; then
+        [ "$(id -u)" -eq 0 ] && chown 0:0 "$root/var/lib/nfua-restore/snapshots"
+        chmod 0700 "$root/var/lib/nfua-restore/snapshots"
+    fi
+    chmod 0600 "$root"/boot/initrd.img-* 2>/dev/null || true
+    if [ -d "$sys/firmware/efi" ]; then
+        esp="$root/boot/efi"
+        if [ -f "$esp/EFI/ubuntu/shimx64.efi" ]; then
+            # fallback path EFI/BOOT/BOOTX64.EFI: written only when the partition has none or
+            # the one there is ours (checksum in nfua-os-fallback.sha256 matches); another
+            # system's fallback loader (shared EFI partition) is left as it is
+            boot="$(ci "$(ci "$esp" EFI)" BOOT)"
+            loader="$(ci "$boot" BOOTX64.EFI)"
+            mark="$(ci "$boot" nfua-os-fallback.sha256)"
+            if [ -z "$loader" ] || { [ -n "$mark" ] && [ "$(sum "$loader")" = "$(cut -d' ' -f1 < "$mark")" ]; }; then
+                [ -n "$boot" ] || { boot="$esp/EFI/BOOT"; mkdir -p "$boot"; }
+                loader="${loader:-$boot/BOOTX64.EFI}"
+                cp "$esp/EFI/ubuntu/shimx64.efi" "$loader"
+                cp "$esp/EFI/ubuntu/grubx64.efi" "$boot/grubx64.efi"
+                [ -f "$esp/EFI/ubuntu/mmx64.efi" ] && cp "$esp/EFI/ubuntu/mmx64.efi" "$boot/mmx64.efi"
+                echo "$(sum "$loader")  BOOTX64.EFI" > "${mark:-$boot/nfua-os-fallback.sha256}"
+            else
+                echo "install-step: $loader belongs to another system: left as it is" >&2
+            fi
+            # shim's fallback rebuilds lost entries from this file (UCS-2): give it our name.
+            # It describes the binaries in EFI/ubuntu, which grub-install has just made ours.
+            if [ -f "$esp/EFI/ubuntu/BOOTX64.CSV" ]; then
+                { printf '\377\376'; printf 'shimx64.efi,NFUA OS,,This is the boot entry for NFUA OS\n' | iconv -t UCS-2LE; } > "$esp/EFI/ubuntu/BOOTX64.CSV"
+            fi
+            # nothing below stops the install: the system is copied, grub-install has made its
+            # entry, the fallback path above is written where it may be
+            part="$(findmnt -no SOURCE "$esp" 2>/dev/null | head -n 1 || true)"
+            disk="$(lsblk -no PKNAME "$part" 2>/dev/null | head -n 1 || true)"
+            num="$(part_number "$part")"
+            uuid="$(blkid -s PARTUUID -o value "$part" 2>/dev/null | tr 'A-F' 'a-f' || true)"
+            if [ -z "$part" ] || [ -z "$disk" ] || [ -z "$num" ]; then
+                # no partition of a disk the firmware entry could name (a loop device, a dm
+                # device without partitions): change nothing (grub-install's own entry stays)
+                echo "install-step: no disk and partition number for ${part:-the EFI partition}: firmware entries left as they are" >&2
+            else
+                case "$uuid" in
+                ""|*[!0-9a-f-]*)
+                    # without the partition's id no entry can be told apart: change nothing
+                    # (grub-install's own entry stays and boots this system)
+                    echo "install-step: no PARTUUID for $part: firmware entries left as they are" >&2 ;;
+                *)
+                    # exactly one firmware entry for this system: ours is added first, then the
+                    # entries on this EFI partition that start our shim or carry our name
+                    # (grub-install made one, named after GRUB_DISTRIBUTOR) are dropped. Firmware
+                    # that refuses the new entry (locked or full NVRAM) keeps the old ones
+                    replace_ids="$(our_entries "$uuid" "$num")"
+                    if efibootmgr -q -c -d "/dev/$disk" -p "$num" -L "NFUA OS" -l '\EFI\ubuntu\shimx64.efi'; then
+                        for n in $replace_ids; do
+                            [ -n "$n" ] || continue
+                            efibootmgr -q -b "$n" -B || true
+                        done
+                    else
+                        echo "install-step: the firmware did not take the \"NFUA OS\" entry (locked or full NVRAM?): its entries are left as they are (grub-install's own entry stays)" >&2
+                    fi ;;
+                esac
+            fi
+        fi
+    fi
+    ;;
+*)
+    echo "install-step: unknown step '$step'" >&2; exit 1 ;;
+esac

@@ -1,0 +1,9 @@
+#pragma once
+#include <QtCore>
+#include <QtGui>
+#include <QtWidgets>
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <vector>
+#include <unordered_map>

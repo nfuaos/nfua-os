@@ -1,0 +1,23 @@
+# nfua-backgrounds: K2 package description (nfua-iso's reader; plan 2.3 step 5). The staged files come from
+# `install.py --system --destdir DIR`: artwork/*.png encoded as JPEG and avatars/*/*.png staged at package build time.
+[package]
+name = "nfua-backgrounds"
+summary = "NFUA OS desktop wallpapers and user avatars"
+description = """The wallpapers and user avatars of NFUA OS: five original dark abstract pictures at \
+3840x2160 (4K), each stored as a high quality JPEG with full colour resolution (no chroma \
+subsampling), together with the default user avatar and selectable gallery portraits as PNGs.
+
+The wallpapers are installed in /usr/share/backgrounds/nfua, where the desktop settings and the \
+picture choosers find them. The default user avatar (in multiple sizes) and gallery portraits are \
+installed in /usr/share/nfua/avatars and /usr/share/pixmaps/nfua-default-avatar.png. Installing \
+the package does not change the wallpaper or avatar in use; the NFUA OS desktop, sign-in screen, \
+lock screen and account settings pick their defaults from these folders."""
+section = "x11"
+architecture = "all"
+depends = []
+recommends = []
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

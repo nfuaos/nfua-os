@@ -1,0 +1,13 @@
+# nfua-session preinst (a fragment: the image pipeline wraps it into the package's script and runs
+# it with dpkg's arguments, "$1" = the action). The media player package (mpv) ships its own
+# /etc/mpv/mpv.conf as a conffile, which no second package may ship: move it aside
+# (dpkg-divert --rename) before this package's files arrive; postinst then puts the NFUA copy in
+# its place. While the diversion stays, an update of that package writes its copy to the diverted
+# place; postrm takes the diversion back.
+case "$1" in
+install|upgrade)
+    mkdir -p "$DPKG_ROOT/usr/lib/nfua-session/diverted/etc/mpv"
+    dpkg-divert --package nfua-session --add --rename \
+        --divert /usr/lib/nfua-session/diverted/etc/mpv/mpv.conf /etc/mpv/mpv.conf
+    ;;
+esac

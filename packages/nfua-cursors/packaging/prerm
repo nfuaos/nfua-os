@@ -1,0 +1,5 @@
+# unregister NFUA-Cursors x-cursor-theme alternatives
+if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ] || [ "$1" = "failed-upgrade" ]; then
+    update-alternatives --remove x-cursor-theme /usr/share/icons/NFUA-Cursors/cursor.theme
+    update-alternatives --remove x-cursor-theme /usr/share/icons/NFUA-Cursors-Dark/cursor.theme
+fi

@@ -1,0 +1,220 @@
+{
+ "base": "a5343c1",
+ "rows": [
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-paint\ninstalled <home>/.local/share/applications/nfua-paint.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-paint.png\ninstalled: nfua-paint command, icon, start menu (Graphics), Open with for pictures\nWARNING: default apps changed: {'image/png': ('', 'nfua-paint.desktop'), 'image/jpeg': ('', 'nfua-paint.desktop'), 'image/webp': ('', 'nfua-paint.desktop'), 'image/bmp': ('', 'nfua-paint.desktop'), 'image/gif': ('', 'nfua-paint.desktop'), 'image/tiff': ('', 'nfua-paint.desktop'), 'image/avif': ('', 'nfua-paint.desktop'), 'image/heif': ('', 'nfua-paint.desktop'), 'image/heic': ('', 'nfua-paint.desktop'), 'image/jxl': ('', 'nfua-paint.desktop'), 'image/vnd.microsoft.icon': ('', 'nfua-paint.desktop'), 'image/x-tga': ('', 'nfua-paint.desktop'), 'image/x-portable-pixmap': ('', 'nfua-paint.desktop'), 'image/x-portable-graymap': ('', 'nfua-paint.desktop'), 'image/x-portable-bitmap': ('', 'nfua-paint.desktop'), 'image/x-xpixmap': ('', 'nfua-paint.desktop'), 'image/jp2': ('', 'nfua-paint.desktop'), 'image/qoi': ('', 'nfua-paint.desktop')}\n",
+   {
+    ".config/nfua-paint/install-state.json": [
+     "file",
+     "664",
+     "305ddbeab4cfd41c8be484465ced65524d9a7bf6c7013311abce3ebdd622377f"
+    ],
+    ".local/bin/nfua-paint": [
+     "file",
+     "755",
+     "0e04cf30797f4300b248c144751252d4db7057c67175838f084926be08e1e611"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ],
+    ".local/share/applications/nfua-paint.desktop": [
+     "file",
+     "644",
+     "11aec774a7cb2f422497f970a369c60a35d9bc825b22f29910e4cdcfcfa0714f"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "4de346c16cff5ca1fde372c3ecff648d35ad0ca65d701ea84a33c4498ef98c65"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "c8d8b6643be3da6f55b9bfb14a15ce36e63724aceb491be714fc9316917d993b"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "600868b6f443f5c0d041b6a83394b1bd9b22c7ab7f894c6756d65f15fecf50b9"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "5c4df577afbf88351d1527083010157029c38d5363b7f83340198f220d347152"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "774ffd439e4aa5a7196d9f3988157425108ae491365e81d2ba27a9cddf7cf83f"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "b64eb4d5af9c5644f81bc55a8a05ba416d9a223401bd98122582f52b5db2c678"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "11f63090325ad71178674b89f2f81e03da59bc14e3095469e67e88ec013d042c"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "cache"
+    ]
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "installed <home>/.local/bin/nfua-paint\ninstalled <home>/.local/share/applications/nfua-paint.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-paint.png\n",
+   {
+    ".config/nfua-paint/install-state.json": [
+     "file",
+     "664",
+     "305ddbeab4cfd41c8be484465ced65524d9a7bf6c7013311abce3ebdd622377f"
+    ],
+    ".local/bin/nfua-paint": [
+     "file",
+     "755",
+     "0e04cf30797f4300b248c144751252d4db7057c67175838f084926be08e1e611"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ],
+    ".local/share/applications/nfua-paint.desktop": [
+     "file",
+     "644",
+     "11aec774a7cb2f422497f970a369c60a35d9bc825b22f29910e4cdcfcfa0714f"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "4de346c16cff5ca1fde372c3ecff648d35ad0ca65d701ea84a33c4498ef98c65"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "c8d8b6643be3da6f55b9bfb14a15ce36e63724aceb491be714fc9316917d993b"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "600868b6f443f5c0d041b6a83394b1bd9b22c7ab7f894c6756d65f15fecf50b9"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "5c4df577afbf88351d1527083010157029c38d5363b7f83340198f220d347152"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "774ffd439e4aa5a7196d9f3988157425108ae491365e81d2ba27a9cddf7cf83f"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "b64eb4d5af9c5644f81bc55a8a05ba416d9a223401bd98122582f52b5db2c678"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "11f63090325ad71178674b89f2f81e03da59bc14e3095469e67e88ec013d042c"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "cache"
+    ]
+   }
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-paint\ninstalled <home>/.local/share/applications/nfua-paint.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-paint.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-paint.png\ninstalled: nfua-paint command, icon, start menu (Graphics), Open with for pictures\ndefault apps unchanged for all 18 picture types\n",
+   {
+    ".config/nfua-paint/install-state.json": [
+     "file",
+     "664",
+     "305ddbeab4cfd41c8be484465ced65524d9a7bf6c7013311abce3ebdd622377f"
+    ],
+    ".local/bin/nfua-paint": [
+     "file",
+     "755",
+     "0e04cf30797f4300b248c144751252d4db7057c67175838f084926be08e1e611"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ],
+    ".local/share/applications/nfua-paint.desktop": [
+     "file",
+     "644",
+     "11aec774a7cb2f422497f970a369c60a35d9bc825b22f29910e4cdcfcfa0714f"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "4de346c16cff5ca1fde372c3ecff648d35ad0ca65d701ea84a33c4498ef98c65"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "c8d8b6643be3da6f55b9bfb14a15ce36e63724aceb491be714fc9316917d993b"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "600868b6f443f5c0d041b6a83394b1bd9b22c7ab7f894c6756d65f15fecf50b9"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "5c4df577afbf88351d1527083010157029c38d5363b7f83340198f220d347152"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "774ffd439e4aa5a7196d9f3988157425108ae491365e81d2ba27a9cddf7cf83f"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "b64eb4d5af9c5644f81bc55a8a05ba416d9a223401bd98122582f52b5db2c678"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-paint.png": [
+     "file",
+     "644",
+     "11f63090325ad71178674b89f2f81e03da59bc14e3095469e67e88ec013d042c"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "cache"
+    ]
+   }
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-paint\nremoved <home>/.local/share/applications/nfua-paint.desktop\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-paint.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-paint.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-paint.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-paint.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-paint.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-paint.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-paint.png\n",
+   {
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ]
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "",
+   {
+    ".local/share/applications/mimeinfo.cache": [
+     "cache"
+    ]
+   }
+  ]
+ ]
+}

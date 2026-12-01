@@ -1,0 +1,15 @@
+# Settings > System > Battery: puts the kept battery charge limit back at every start (the kernel forgets it).
+# Installed and enabled by the Settings install.py helper step only on a computer with a charge limit file;
+# removed by its undo. Nothing kept (no change made in Settings yet) = nothing done.
+[Unit]
+Description=Battery charge limit (Settings > System > Battery)
+ConditionPathExists=/var/lib/nfua-settings/charge-limit.json
+After=systemd-modules-load.service systemd-udev-trigger.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/nfua-settings/nfua-settings-chargelimit-helper --boot
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

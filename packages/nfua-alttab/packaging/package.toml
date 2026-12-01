@@ -1,0 +1,43 @@
+# packaging/package.toml of nfua-alttab (contract K2, nfua_common 0.2.42). The files come from
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-alttab"
+summary = "Alt+Tab task switcher, Task View and virtual desktops"
+description = """The NFUA desktop's task switcher: Alt+Tab and Alt+Shift+Tab show one tile per
+window (icon, title and a picture of the window), most recently used first; a quick tap switches
+without showing the panel. Win+Tab opens Task View with the windows of the current desktop and
+the strip of virtual desktops (new, switch, rename, close, move windows between them).
+Snap Assist offers the other windows after a window is snapped to one half of the screen.
+
+It runs as a resident user service started at sign-in of the NFUA session. The session's
+shortcut table leaves Alt+Tab and Win+Tab to it; the Win+Ctrl desktop keys are listed below."""
+section = "x11"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0",
+           "libx11-6", "libxcomposite1", "libxdamage1", "libxrandr2", "libxrender1", "xfconf"]
+recommends = ["xfwm4", "libnotify-bin"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+
+[[hotkey]]
+key = "<Primary><Super>d"
+command = "nfua-alttab --desktop new"
+startup_notify = false
+
+[[hotkey]]
+key = "<Primary><Super>Left"
+command = "nfua-alttab --desktop left"
+startup_notify = false
+
+[[hotkey]]
+key = "<Primary><Super>Right"
+command = "nfua-alttab --desktop right"
+startup_notify = false
+
+[[hotkey]]
+key = "<Primary><Super>F4"
+command = "nfua-alttab --desktop close"
+startup_notify = false

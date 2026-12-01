@@ -1,0 +1,10 @@
+# Gate exceptions: LABEL PATH-GLOB  # reason. Each one is archive content that only looks like a hit.
+lan          var/lib/dpkg/info/*.templates          # debconf templates from archive packages (example addresses in translations)
+lan          var/cache/debconf/templates.dat         # debconf's compiled copy of the same templates
+lan          var/cache/debconf/templates.dat-old     # its previous copy
+private-key  usr/share/mime/magic                    # shared-mime-info detection rules (the PEM header as a pattern)
+private-key  usr/share/mime/mime.cache               # the same rules, compiled
+private-key  usr/lib/python3/dist-packages/*/__pycache__/*.pyc   # bytecode of verified archive .py files (PEM header constants)
+brand        casper/filesystem.manifest              # archive package names (a KDE Frameworks library Calamares needs has the banned word inside its name); our own packages pass gate A
+pc-tuning    usr/libexec/nfua-live/install-step      # the installer step that removes mitigations=off from the target (live only)
+brand        NVIDIA-LICENSE.txt                                              # verbatim NVIDIA-graphics-drivers license agreement required by Clause 1.1(d)

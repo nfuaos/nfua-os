@@ -1,0 +1,198 @@
+{
+ "base": "612c356",
+ "rows": [
+  [
+   [
+    "install.py",
+    "--dry-run"
+   ],
+   0,
+   "Your part:\n  would write <home>/.local/bin/nfua-accounts (runs <src>/run.py)\n  would write <home>/.local/share/applications/nfua-accounts.desktop (User Accounts, runs <home>/.local/bin/nfua-accounts)\n  would write <home>/.local/share/applications/nfua-accounts-netplwiz.desktop (User Accounts (netplwiz), runs <home>/.local/bin/nfua-accounts --netplwiz)\n  would write <home>/.local/share/applications/nfua-accounts-lusrmgr.desktop (Local Users and Groups, runs <home>/.local/bin/nfua-accounts --lusrmgr)\n  would write the icon nfua-accounts in sizes 16, 22, 24, 32, 48, 64, 96, 128, 256\n  would copy the old settings folder to <home>/.config/nfua/accounts once, then rename the old one\nNothing of the system is changed. Done (dry run: nothing changed).\n",
+   ""
+  ],
+  [
+   [
+    "install.py"
+   ],
+   0,
+   "installed <home>/.local/bin/nfua-accounts\ninstalled <home>/.local/share/applications/nfua-accounts.desktop\ninstalled <home>/.local/share/applications/nfua-accounts-netplwiz.desktop\ninstalled <home>/.local/share/applications/nfua-accounts-lusrmgr.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-accounts.png\ninstalled <home>/.local/share/icons/hicolor/22x22/apps/nfua-accounts.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-accounts.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-accounts.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-accounts.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-accounts.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-accounts.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-accounts.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-accounts.png\nDone. Open it: nfua-accounts (User Accounts), nfua-accounts --netplwiz, nfua-accounts --lusrmgr.\n",
+   ""
+  ],
+  [
+   [
+    "install.py",
+    "--status"
+   ],
+   0,
+   "{\n \"user\": {\n  \"<home>/.local/bin/nfua-accounts\": \"installed\",\n  \"<home>/.local/share/applications/nfua-accounts.desktop\": \"installed\",\n  \"<home>/.local/share/applications/nfua-accounts-netplwiz.desktop\": \"installed\",\n  \"<home>/.local/share/applications/nfua-accounts-lusrmgr.desktop\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/22x22/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/96x96/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-accounts.png\": \"installed\"\n },\n \"helper\": false,\n \"helper_files\": {\n  \"/usr/local/libexec/nfua-accounts/nfua-accounts-helper\": {\n   \"present\": false,\n   \"ours\": false\n  },\n  \"/usr/share/dbus-1/system-services/io.github.nfuaos.Accounts1.service\": {\n   \"present\": false,\n   \"ours\": false\n  },\n  \"/etc/dbus-1/system.d/io.github.nfuaos.Accounts1.conf\": {\n   \"present\": false,\n   \"ours\": false\n  },\n  \"/usr/share/polkit-1/actions/io.github.nfuaos.accounts.policy\": {\n   \"present\": false,\n   \"ours\": false\n  }\n },\n \"helper_current\": null,\n \"state_dir\": false,\n \"old_root_names\": [],\n \"old_names_left\": [],\n \"old_names_retired\": false\n}\n",
+   ""
+  ],
+  [
+   [
+    "install.py",
+    "--helper",
+    "--dry-run"
+   ],
+   0,
+   "Accounts helper (sudo) in <root>:\n  would write /usr/local/libexec/nfua-accounts/nfua-accounts-helper (<n> bytes, mode 755, root)\n  would write /usr/share/dbus-1/system-services/io.github.nfuaos.Accounts1.service (<n> bytes, mode 644, root)\n  would write /etc/dbus-1/system.d/io.github.nfuaos.Accounts1.conf (<n> bytes, mode 644, root)\n  would write /usr/share/polkit-1/actions/io.github.nfuaos.accounts.policy (<n> bytes, mode 644, root)\n  would run: install -d -m 0755 <root>/var/lib/nfua-accounts\nDone (dry run: nothing changed).\n",
+   ""
+  ],
+  [
+   [
+    "install.py",
+    "--helper"
+   ],
+   0,
+   "Accounts helper (sudo) in <root>:\nDone. Groups, Keep Files, \"must change password\" and descriptions now work in User Accounts and Local Users and Groups (each change asks for your password).\n",
+   ""
+  ],
+  [
+   [
+    "install.py",
+    "--status"
+   ],
+   0,
+   "{\n \"user\": {\n  \"<home>/.local/bin/nfua-accounts\": \"installed\",\n  \"<home>/.local/share/applications/nfua-accounts.desktop\": \"installed\",\n  \"<home>/.local/share/applications/nfua-accounts-netplwiz.desktop\": \"installed\",\n  \"<home>/.local/share/applications/nfua-accounts-lusrmgr.desktop\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/22x22/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/96x96/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-accounts.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-accounts.png\": \"installed\"\n },\n \"helper\": true,\n \"helper_files\": {\n  \"/usr/local/libexec/nfua-accounts/nfua-accounts-helper\": {\n   \"present\": true,\n   \"ours\": true,\n   \"current\": true\n  },\n  \"/usr/share/dbus-1/system-services/io.github.nfuaos.Accounts1.service\": {\n   \"present\": true,\n   \"ours\": true,\n   \"current\": true\n  },\n  \"/etc/dbus-1/system.d/io.github.nfuaos.Accounts1.conf\": {\n   \"present\": true,\n   \"ours\": true,\n   \"current\": true\n  },\n  \"/usr/share/polkit-1/actions/io.github.nfuaos.accounts.policy\": {\n   \"present\": true,\n   \"ours\": true,\n   \"current\": true\n  }\n },\n \"helper_current\": true,\n \"state_dir\": true,\n \"old_root_names\": [],\n \"old_names_left\": [],\n \"old_names_retired\": true\n}\n",
+   ""
+  ],
+  [
+   [
+    "install.py",
+    "--undo-helper",
+    "--dry-run"
+   ],
+   0,
+   "  would run: rm -f <root>/usr/local/libexec/nfua-accounts/nfua-accounts-helper\n  would run: rm -f <root>/usr/share/dbus-1/system-services/io.github.nfuaos.Accounts1.service\n  would run: rm -f <root>/etc/dbus-1/system.d/io.github.nfuaos.Accounts1.conf\n  would run: rm -f <root>/usr/share/polkit-1/actions/io.github.nfuaos.accounts.policy\n  would copy /var/lib/nfua-accounts to <home>/.local/share/nfua/accounts/removed-state-<time>, then remove it\nAccounts helper removed (dry run: nothing changed).\n",
+   ""
+  ],
+  [
+   [
+    "install.py",
+    "--undo-helper"
+   ],
+   0,
+   "Accounts helper removed.\n",
+   ""
+  ],
+  [
+   [
+    "install.py",
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-accounts\nremoved <home>/.local/share/applications/nfua-accounts.desktop\nremoved <home>/.local/share/applications/nfua-accounts-netplwiz.desktop\nremoved <home>/.local/share/applications/nfua-accounts-lusrmgr.desktop\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-accounts.png\nremoved <home>/.local/share/icons/hicolor/22x22/apps/nfua-accounts.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-accounts.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-accounts.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-accounts.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-accounts.png\nremoved <home>/.local/share/icons/hicolor/96x96/apps/nfua-accounts.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-accounts.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-accounts.png\n",
+   ""
+  ],
+  [
+   [
+    "install.py",
+    "--status"
+   ],
+   0,
+   "{\n \"user\": {},\n \"helper\": false,\n \"helper_files\": {\n  \"/usr/local/libexec/nfua-accounts/nfua-accounts-helper\": {\n   \"present\": false,\n   \"ours\": false\n  },\n  \"/usr/share/dbus-1/system-services/io.github.nfuaos.Accounts1.service\": {\n   \"present\": false,\n   \"ours\": false\n  },\n  \"/etc/dbus-1/system.d/io.github.nfuaos.Accounts1.conf\": {\n   \"present\": false,\n   \"ours\": false\n  },\n  \"/usr/share/polkit-1/actions/io.github.nfuaos.accounts.policy\": {\n   \"present\": false,\n   \"ours\": false\n  }\n },\n \"helper_current\": null,\n \"state_dir\": false,\n \"old_root_names\": [],\n \"old_names_left\": [],\n \"old_names_retired\": false\n}\n",
+   ""
+  ]
+ ],
+ "trap_calls": "",
+ "trees": {
+  "after_undo": {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "<cache>"
+   },
+   "root": {
+    "dbus-reload.log": [
+     436,
+     "b9301a8034c68308bc323e6d5e4609a4054a7922fb7cef4c8ca11741717ddb3f"
+    ]
+   }
+  },
+  "installed": {
+   "home": {
+    ".config/nfua/accounts/install-state.json": [
+     436,
+     "85d912050edf70d709fa9664e6272e2f0fca29a84caf3dc94e0bb7645f6f51fe"
+    ],
+    ".local/bin/nfua-accounts": [
+     493,
+     "d89de25ca1c2cb6e1185d1257c3608b3c4895cbb4253d3c97f59f51334647057"
+    ],
+    ".local/share/applications/mimeinfo.cache": "<cache>",
+    ".local/share/applications/nfua-accounts-lusrmgr.desktop": [
+     420,
+     "d5f75b56e103e6e5e066e5a3f99e61b46c1da6ee307bb1849100f9aa1e213ad1"
+    ],
+    ".local/share/applications/nfua-accounts-netplwiz.desktop": [
+     420,
+     "6d9dc039d53dea4d5d3fd25f466b23947c24dec586949a74ceca200022b3359a"
+    ],
+    ".local/share/applications/nfua-accounts.desktop": [
+     420,
+     "ece90b72ad590f56f09315120480c599f924f46baec91a2f49faa7bf3e6f276b"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-accounts.png": [
+     420,
+     "src:icons/app/admin-accounts_128.png"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-accounts.png": [
+     420,
+     "src:icons/app/admin-accounts_16.png"
+    ],
+    ".local/share/icons/hicolor/22x22/apps/nfua-accounts.png": [
+     420,
+     "src:icons/app/admin-accounts_22.png"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-accounts.png": [
+     420,
+     "src:icons/app/admin-accounts_24.png"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-accounts.png": [
+     420,
+     "src:icons/app/admin-accounts_256.png"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-accounts.png": [
+     420,
+     "src:icons/app/admin-accounts_32.png"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-accounts.png": [
+     420,
+     "src:icons/app/admin-accounts_48.png"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-accounts.png": [
+     420,
+     "src:icons/app/admin-accounts_64.png"
+    ],
+    ".local/share/icons/hicolor/96x96/apps/nfua-accounts.png": [
+     420,
+     "src:icons/app/admin-accounts_96.png"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": "<cache>",
+    ".local/share/nfua/accounts/install-root.json": [
+     436,
+     "0579725a7a4a5bc352c3a62814afd8ba4597bc7da714c4da998bf5b9ffc89a51"
+    ]
+   },
+   "root": {
+    "dbus-reload.log": [
+     436,
+     "a577113a7dbc40e8fbe565e7eaca554ebb098a022f3e440b6b93cfab7440c885"
+    ],
+    "etc/dbus-1/system.d/io.github.nfuaos.Accounts1.conf": [
+     420,
+     "src:system/io.github.nfuaos.Accounts1.conf"
+    ],
+    "usr/local/libexec/nfua-accounts/nfua-accounts-helper": [
+     493,
+     "src:helper/accounts_helper.py"
+    ],
+    "usr/share/dbus-1/system-services/io.github.nfuaos.Accounts1.service": [
+     420,
+     "src:system/io.github.nfuaos.Accounts1.service"
+    ],
+    "usr/share/polkit-1/actions/io.github.nfuaos.accounts.policy": [
+     420,
+     "src:system/io.github.nfuaos.accounts.policy"
+    ]
+   }
+  }
+ }
+}

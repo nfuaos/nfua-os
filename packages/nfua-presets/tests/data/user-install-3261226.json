@@ -1,0 +1,135 @@
+{
+ "base": "3261226",
+ "rows": [
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-presets\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-presets.png\ninstalled <home>/.local/share/applications/nfua-presets.desktop\ninstalled <home>/.config/autostart/nfua-presets.desktop\ninstalled: launcher, menu entry, icon, the wheel at sign-in\nNOTE: the Desktop is not installed: middle click not hooked\n",
+   [],
+   {
+    ".config/autostart/nfua-presets.desktop": "mode 644\n[Desktop Entry]\nType=Application\nNoDisplay=true\nStartupNotify=false\nOnlyShowIn=XFCE;\nName=Performance Presets wheel\nExec=<home>/.local/bin/nfua-presets --daemon\nIcon=nfua-presets\n",
+    ".config/nfua/presets/install-state.json": "mode 664\n{\n \"files\": {\n  \"<home>/.local/bin/nfua-presets\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/applications/nfua-presets.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.config/autostart/nfua-presets.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  }\n }\n}",
+    ".local/bin/nfua-presets": "mode 755\n#!/bin/sh\nexec env NFUA_COMMON=<lib> /usr/bin/python3 <tree>/run.py \"$@\"\n",
+    ".local/share/applications/nfua-presets.desktop": "mode 644\n[Desktop Entry]\nType=Application\nName=Performance Presets\nGenericName=Start button & wheel\nComment=Customise the presets wheel and the Start button's patterns\nExec=<home>/.local/bin/nfua-presets\nIcon=nfua-presets\nTerminal=false\nStartupWMClass=nfua-presets\nCategories=Settings;Game;Qt;\nKeywords=fps;frame;cap;vsync;game;preset;smooth;performance;wheel;start;button;logo;pattern;glow;\nActions=wheel;start;\n\n[Desktop Action wheel]\nName=Show the wheel\nExec=<home>/.local/bin/nfua-presets --wheel\n\n[Desktop Action start]\nName=Start button & wheel\nExec=<home>/.local/bin/nfua-presets --configure start\n",
+    ".local/share/icons/hicolor/128x128/apps/nfua-presets.png": "png 128x128 mode 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-presets.png": "png 16x16 mode 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-presets.png": "png 24x24 mode 644",
+    ".local/share/icons/hicolor/256x256/apps/nfua-presets.png": "png 256x256 mode 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-presets.png": "png 32x32 mode 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-presets.png": "png 48x48 mode 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-presets.png": "png 64x64 mode 644"
+   }
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-presets\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-presets.png\ninstalled <home>/.local/share/applications/nfua-presets.desktop\ninstalled <home>/.config/autostart/nfua-presets.desktop\ninstalled: launcher, menu entry, icon, the wheel at sign-in\nNOTE: the Desktop is not installed: middle click not hooked\n",
+   [],
+   {
+    ".config/autostart/nfua-presets.desktop": "mode 644\n[Desktop Entry]\nType=Application\nNoDisplay=true\nStartupNotify=false\nOnlyShowIn=XFCE;\nName=Performance Presets wheel\nExec=<home>/.local/bin/nfua-presets --daemon\nIcon=nfua-presets\n",
+    ".config/nfua/presets/install-state.json": "mode 664\n{\n \"files\": {\n  \"<home>/.local/bin/nfua-presets\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/applications/nfua-presets.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.config/autostart/nfua-presets.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  }\n }\n}",
+    ".local/bin/nfua-presets": "mode 755\n#!/bin/sh\nexec env NFUA_COMMON=<lib> /usr/bin/python3 <tree>/run.py \"$@\"\n",
+    ".local/share/applications/nfua-presets.desktop": "mode 644\n[Desktop Entry]\nType=Application\nName=Performance Presets\nGenericName=Start button & wheel\nComment=Customise the presets wheel and the Start button's patterns\nExec=<home>/.local/bin/nfua-presets\nIcon=nfua-presets\nTerminal=false\nStartupWMClass=nfua-presets\nCategories=Settings;Game;Qt;\nKeywords=fps;frame;cap;vsync;game;preset;smooth;performance;wheel;start;button;logo;pattern;glow;\nActions=wheel;start;\n\n[Desktop Action wheel]\nName=Show the wheel\nExec=<home>/.local/bin/nfua-presets --wheel\n\n[Desktop Action start]\nName=Start button & wheel\nExec=<home>/.local/bin/nfua-presets --configure start\n",
+    ".local/share/icons/hicolor/128x128/apps/nfua-presets.png": "png 128x128 mode 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-presets.png": "png 16x16 mode 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-presets.png": "png 24x24 mode 644",
+    ".local/share/icons/hicolor/256x256/apps/nfua-presets.png": "png 256x256 mode 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-presets.png": "png 32x32 mode 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-presets.png": "png 48x48 mode 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-presets.png": "png 64x64 mode 644"
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "installed  <home>/.local/bin/nfua-presets\ninstalled  <home>/.local/share/icons/hicolor/16x16/apps/nfua-presets.png\ninstalled  <home>/.local/share/icons/hicolor/24x24/apps/nfua-presets.png\ninstalled  <home>/.local/share/icons/hicolor/32x32/apps/nfua-presets.png\ninstalled  <home>/.local/share/icons/hicolor/48x48/apps/nfua-presets.png\ninstalled  <home>/.local/share/icons/hicolor/64x64/apps/nfua-presets.png\ninstalled  <home>/.local/share/icons/hicolor/128x128/apps/nfua-presets.png\ninstalled  <home>/.local/share/icons/hicolor/256x256/apps/nfua-presets.png\ninstalled  <home>/.local/share/applications/nfua-presets.desktop\ninstalled  <home>/.config/autostart/nfua-presets.desktop\ndesktop middle click: not hooked\n",
+   [],
+   {
+    ".config/autostart/nfua-presets.desktop": "mode 644\n[Desktop Entry]\nType=Application\nNoDisplay=true\nStartupNotify=false\nOnlyShowIn=XFCE;\nName=Performance Presets wheel\nExec=<home>/.local/bin/nfua-presets --daemon\nIcon=nfua-presets\n",
+    ".config/nfua/presets/install-state.json": "mode 664\n{\n \"files\": {\n  \"<home>/.local/bin/nfua-presets\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/applications/nfua-presets.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.config/autostart/nfua-presets.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  }\n }\n}",
+    ".local/bin/nfua-presets": "mode 755\n#!/bin/sh\nexec env NFUA_COMMON=<lib> /usr/bin/python3 <tree>/run.py \"$@\"\n",
+    ".local/share/applications/nfua-presets.desktop": "mode 644\n[Desktop Entry]\nType=Application\nName=Performance Presets\nGenericName=Start button & wheel\nComment=Customise the presets wheel and the Start button's patterns\nExec=<home>/.local/bin/nfua-presets\nIcon=nfua-presets\nTerminal=false\nStartupWMClass=nfua-presets\nCategories=Settings;Game;Qt;\nKeywords=fps;frame;cap;vsync;game;preset;smooth;performance;wheel;start;button;logo;pattern;glow;\nActions=wheel;start;\n\n[Desktop Action wheel]\nName=Show the wheel\nExec=<home>/.local/bin/nfua-presets --wheel\n\n[Desktop Action start]\nName=Start button & wheel\nExec=<home>/.local/bin/nfua-presets --configure start\n",
+    ".local/share/icons/hicolor/128x128/apps/nfua-presets.png": "png 128x128 mode 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-presets.png": "png 16x16 mode 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-presets.png": "png 24x24 mode 644",
+    ".local/share/icons/hicolor/256x256/apps/nfua-presets.png": "png 256x256 mode 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-presets.png": "png 32x32 mode 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-presets.png": "png 48x48 mode 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-presets.png": "png 64x64 mode 644"
+   }
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-presets\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-presets.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-presets.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-presets.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-presets.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-presets.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-presets.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-presets.png\nremoved <home>/.local/share/applications/nfua-presets.desktop\nremoved <home>/.config/autostart/nfua-presets.desktop\n",
+   [],
+   {}
+  ],
+  [
+   [
+    "--status"
+   ],
+   1,
+   "desktop middle click: not hooked\nnot installed\n",
+   [],
+   {}
+  ],
+  [
+   [
+    "--no-desktop-hook"
+   ],
+   0,
+   "installed <home>/.local/bin/nfua-presets\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-presets.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-presets.png\ninstalled <home>/.local/share/applications/nfua-presets.desktop\ninstalled <home>/.config/autostart/nfua-presets.desktop\ninstalled: launcher, menu entry, icon, the wheel at sign-in\n",
+   [],
+   {
+    ".config/autostart/nfua-presets.desktop": "mode 644\n[Desktop Entry]\nType=Application\nNoDisplay=true\nStartupNotify=false\nOnlyShowIn=XFCE;\nName=Performance Presets wheel\nExec=<home>/.local/bin/nfua-presets --daemon\nIcon=nfua-presets\n",
+    ".config/nfua/presets/install-state.json": "mode 664\n{\n \"files\": {\n  \"<home>/.local/bin/nfua-presets\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-presets.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/applications/nfua-presets.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.config/autostart/nfua-presets.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  }\n }\n}",
+    ".local/bin/nfua-presets": "mode 755\n#!/bin/sh\nexec env NFUA_COMMON=<lib> /usr/bin/python3 <tree>/run.py \"$@\"\n",
+    ".local/share/applications/nfua-presets.desktop": "mode 644\n[Desktop Entry]\nType=Application\nName=Performance Presets\nGenericName=Start button & wheel\nComment=Customise the presets wheel and the Start button's patterns\nExec=<home>/.local/bin/nfua-presets\nIcon=nfua-presets\nTerminal=false\nStartupWMClass=nfua-presets\nCategories=Settings;Game;Qt;\nKeywords=fps;frame;cap;vsync;game;preset;smooth;performance;wheel;start;button;logo;pattern;glow;\nActions=wheel;start;\n\n[Desktop Action wheel]\nName=Show the wheel\nExec=<home>/.local/bin/nfua-presets --wheel\n\n[Desktop Action start]\nName=Start button & wheel\nExec=<home>/.local/bin/nfua-presets --configure start\n",
+    ".local/share/icons/hicolor/128x128/apps/nfua-presets.png": "png 128x128 mode 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-presets.png": "png 16x16 mode 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-presets.png": "png 24x24 mode 644",
+    ".local/share/icons/hicolor/256x256/apps/nfua-presets.png": "png 256x256 mode 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-presets.png": "png 32x32 mode 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-presets.png": "png 48x48 mode 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-presets.png": "png 64x64 mode 644"
+   }
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-presets\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-presets.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-presets.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-presets.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-presets.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-presets.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-presets.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-presets.png\nremoved <home>/.local/share/applications/nfua-presets.desktop\nremoved <home>/.config/autostart/nfua-presets.desktop\n",
+   [],
+   {}
+  ],
+  [
+   [
+    "--bogus"
+   ],
+   2,
+   "",
+   [
+    "usage: install.py [--undo | --status] [--no-desktop-hook]"
+   ],
+   {}
+  ]
+ ],
+ "standin_calls": [
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications",
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications",
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications",
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications",
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications"
+ ]
+}

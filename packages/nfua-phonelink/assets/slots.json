@@ -1,0 +1,126 @@
+{
+ "format": 1,
+ "app": "phonelink",
+ "root": "..",
+ "slots": [
+  {
+   "id": "phonelink.app",
+   "where": "window icon and taskbar button of Phone Link; menu / launcher icon",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:phone_laptop",
+   "tint": false
+  },
+  {
+   "id": "phonelink.phone",
+   "where": "device list and device page: a phone",
+   "sizes": [
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:phone",
+   "tint": true
+  },
+  {
+   "id": "phonelink.tablet",
+   "where": "device list and device page: a tablet",
+   "sizes": [
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:tablet",
+   "tint": true
+  },
+  {
+   "id": "phonelink.send",
+   "where": "device page: the Send files button",
+   "sizes": [
+    16,
+    24
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:send",
+   "tint": true
+  },
+  {
+   "id": "phonelink.clipboard",
+   "where": "device page: the Send clipboard button",
+   "sizes": [
+    16,
+    24
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:clipboard",
+   "tint": true
+  },
+  {
+   "id": "phonelink.ring",
+   "where": "device page: the Ring phone button",
+   "sizes": [
+    16,
+    24
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:alert",
+   "tint": true
+  },
+  {
+   "id": "phonelink.refresh",
+   "where": "device list: Look for phones",
+   "sizes": [
+    16,
+    24
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:arrow_sync",
+   "tint": true
+  },
+  {
+   "id": "phonelink.firewall",
+   "where": "Settings and help: Allow through the firewall",
+   "sizes": [
+    16,
+    24
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:shield",
+   "tint": true
+  },
+  {
+   "id": "phonelink.settings",
+   "where": "device list: the Settings link",
+   "sizes": [
+    16,
+    24
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:settings",
+   "tint": true
+  }
+ ]
+}

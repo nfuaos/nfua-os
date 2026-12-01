@@ -1,0 +1,46 @@
+# The user's icon set "Apps & Admin Tools", icon app-settings (NFUA art, CC0 1.0).
+# sha256  file  made from (relative to the set folder; no file here is resampled from another PNG)
+da3872a6c9a347e9f4b6e4b566dd0d6e09d3a48286df04396e2bbf7f9854dfda  app-settings_16.png  png-full/app-settings_16.png
+00e3291c72100cd3beb913da84eb547a6bfed95a6f69c1b985180b7a7d19542b  app-settings_20.png  png-full/app-settings_20.png
+71ff8eb0423c1e6566dfa0f20e95025e41aef44b5ab0580887de9d4c0ce92e69  app-settings_22.png  rendered from svg/app-settings.svg at 22 px (GdkPixbuf)
+eba54a25eb42d1948e90a72e1290937da88bb5c72947ea59bf42fc803e274728  app-settings_24.png  png-full/app-settings_24.png
+f9b036df46f46a485789b11e5400861ced24f1fd817e7206f7e7676b8d45fb83  app-settings_32.png  png-full/app-settings_32.png
+3123ffe82f60a9d04ba672853280d6dea46f8896e2149e20162cebbee904420a  app-settings_40.png  png-full/app-settings_40.png
+9b102933801f78a7fda67e33b1cd609e8a458c48c08ddeb9d9328bb6406e0e6a  app-settings_44.png  rendered from svg/app-settings.svg at 44 px (GdkPixbuf)
+9da633c67fd62245e365d8629b74ffc5956db1c25e4830d6e7317f1882033299  app-settings_48.png  png-full/app-settings_48.png
+dd674f297a191882d4adec8fbd35329f80353718d221a971e81bc62a2264101c  app-settings_64.png  png-full/app-settings_64.png
+f872b2fe84bcb98668b91911917adaa99e12e6a61ce98dc9fc4955c84f79d302  app-settings_96.png  png-full/app-settings_96.png
+496010d41cb01044922c23623805a37e33d6600ca4b552205d78c99b93efece6  app-settings_128.png  png-full/app-settings_128.png
+566b881a0152517245ebbc5eff01c0fed71e4a30c2f1ab6d5af229d99adac420  app-settings_192.png  png-full/app-settings_192.png
+e6db462750cf8db4762e468b2adb8ff62d38a21966500c47c747a896057402f5  app-settings_256.png  png-full/app-settings_256.png
+cd0a33b8b0174ee1228530994602f813f3a50c91b2abb0a3b36c57b4015342c7  app-settings_512.png  rendered from svg/app-settings.svg at 512 px (GdkPixbuf)
+62027537dfcf351d8a44124ecb355d30c2fcd80bbe6cad6e0a346aed3597b958  app-settings.svg  svg/app-settings.svg
+# The user's "Control Panel" set, icons cp-system (System launcher + window) and cp-mouse (Mouse launcher +
+# Mouse Properties) (NFUA art, CC0 1.0); paths relative to the source roots.
+fdadb17accf06ff96538ed54a1685d8f60a826231d4ebbfb3a8b062be7a20d55  cp-mouse_16.png  Control Panel/png-full/cp-mouse_16.png
+9155433bfa85ad5b1db2b91b85b303d1e6a5424fcf494027b4f1c59fe9c1835f  cp-mouse_20.png  Control Panel/png-full/cp-mouse_20.png
+b4e4e4bdcf15e814dc263b4235e356a379cf84b4ecae2d03251d3b3dbff588b0  cp-mouse_24.png  Control Panel/png-full/cp-mouse_24.png
+0fbee390e1ad738868f2fb4fe231efddf61778710b7fd7bee4f734bed05287a9  cp-mouse_32.png  Control Panel/png-full/cp-mouse_32.png
+26d1e2ab573ecf33d53d4186a7dd2ebd2c33a6335faf776821cfd1bf53bcacf0  cp-mouse_40.png  Control Panel/png-full/cp-mouse_40.png
+db4826bbc116df29605b2c978ed16a0c9273525948f26fdac2466534f8a10710  cp-mouse_48.png  Control Panel/png-full/cp-mouse_48.png
+83d5122fbda7e21889831d850fe7f3378e2d2801f92e2d87c6e5db9b29158f31  cp-mouse_64.png  Control Panel/png-full/cp-mouse_64.png
+7a579ce1148ff5a0d171a44d4761299166db0de039514f7f66eb5a45b989a64b  cp-mouse_96.png  Control Panel/png-full/cp-mouse_96.png
+a81b6069613c4309eb6fb5ea91e08d50260fa6ffa4acfe34340959b4fb61a1d7  cp-mouse_128.png  Control Panel/png-full/cp-mouse_128.png
+42371820370fdaad9dba68f64683876a000539fc74f941674c26e6317c58f25e  cp-mouse_192.png  Control Panel/png-full/cp-mouse_192.png
+6e84dba382982b89ce93b588bae7937af54cd370e37623b1cc15413f2ac7c841  cp-mouse_256.png  Control Panel/png-full/cp-mouse_256.png
+1c3076e7372f5c47ac771acaabc9778589d175d9c772ab561e3d28d46e1760f0  cp-mouse_22.png  rendered from Control Panel/svg/cp-mouse.svg at 22 px (GdkPixbuf)
+b4d61261ccfc9af2db5418871edca771be3887dca85aae47094cf0b3638c71a0  cp-mouse.svg  Control Panel/svg/cp-mouse.svg
+
+# The user's pick 2026-11-20 for the System launcher + window: "Control Panel/System Pill Variants", icon cp-system-03-carbon (NFUA art, CC0 1.0), as is (the set has no 22 px file; none is rendered).
+4efa5014913af32b982035e526f842b914b37f84f252977666cbc6033d93e213  cp-system-03-carbon_16.png  Control Panel/System Pill Variants/png-full/cp-system-03-carbon_16.png
+ebb6fba01cee66a1c2990bcf1d4a84469c5b0382376e579526020750db35411e  cp-system-03-carbon_20.png  Control Panel/System Pill Variants/png-full/cp-system-03-carbon_20.png
+f4cd1601460f8eb358894ee83424ab332147d3e4dac8e65a4b551988d882a1c4  cp-system-03-carbon_24.png  Control Panel/System Pill Variants/png-full/cp-system-03-carbon_24.png
+eb008fc40d10822388f6c6b002919bb35c6c8d0e6a5eba8e434430c3aa78cc6f  cp-system-03-carbon_32.png  Control Panel/System Pill Variants/png-full/cp-system-03-carbon_32.png
+7b487c20e260c63d06d7d44d6e91e4a164d400b355cbbc474d2067d2a77e5f0e  cp-system-03-carbon_40.png  Control Panel/System Pill Variants/png-full/cp-system-03-carbon_40.png
+0c5e9530bd74cb8ee70cc3794847f5b4cd0679ac61ceff81b0951228c5e4f5a1  cp-system-03-carbon_48.png  Control Panel/System Pill Variants/png-full/cp-system-03-carbon_48.png
+ba0b5409c68764ed953ca0f2d14b233b2a8ef3f2ea63b4245c7af7422f5faf5f  cp-system-03-carbon_64.png  Control Panel/System Pill Variants/png-full/cp-system-03-carbon_64.png
+65b9c78b1f2f85b4505505a5e4061f352a65d582e4c25206b91e0e90dd1da2db  cp-system-03-carbon_96.png  Control Panel/System Pill Variants/png-full/cp-system-03-carbon_96.png
+5ea3605fff1f78b982e242efacfb025ad535d8739cb72e569de13b1df4c77964  cp-system-03-carbon_128.png  Control Panel/System Pill Variants/png-full/cp-system-03-carbon_128.png
+8cfa4c004682fa678af708238c53a386e5496b4a5f6422c4bcec381328dc1fd7  cp-system-03-carbon_192.png  Control Panel/System Pill Variants/png-full/cp-system-03-carbon_192.png
+835a9fb027acd24a845e904f84d936e82ecdc217fbcd3b95446dac1f4f4edb40  cp-system-03-carbon_256.png  Control Panel/System Pill Variants/png-full/cp-system-03-carbon_256.png
+1f87b013602d80a26e88cadf873ab6226c6e8c1a5958eedbe1bb76214c117cae  cp-system-03-carbon.svg  Control Panel/System Pill Variants/svg/cp-system-03-carbon.svg

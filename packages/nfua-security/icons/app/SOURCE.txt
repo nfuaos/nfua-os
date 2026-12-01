@@ -1,0 +1,16 @@
+# The user's icon set "NFUA Security Shield", style "Carbon Neon Variants", icon nfua-sec-c03-gold-bezel-azure-lime (NFUA art, CC0 1.0).
+# Picked by the user on 2026-11-20 (the 3rd Carbon Neon variant: gold bezel, carbon bay, azure trace, emerald check).
+# Copied as they are (no file here is resampled); paths relative to the set folder.
+# sha256  file  copied from
+fb9cc050dd37f9ca76eeb4131971511b1f41f62d9f9efaaffc14f3199d1b6187  png-full/nfua-sec-c03-gold-bezel-azure-lime_16.png  png-full/nfua-sec-c03-gold-bezel-azure-lime_16.png
+6c54c62700bcc0e556bb4b66047399be57a1d6f5b50cd922a135ab235ea347b9  png-full/nfua-sec-c03-gold-bezel-azure-lime_20.png  png-full/nfua-sec-c03-gold-bezel-azure-lime_20.png
+5b5683411b43edd279b50763d5878c526471f367fb1d8fd5a5628ad61b4f202e  png-full/nfua-sec-c03-gold-bezel-azure-lime_24.png  png-full/nfua-sec-c03-gold-bezel-azure-lime_24.png
+adc06e6bdfc1138b6644e4ebd58bb48f7f3dc55da225df1b1c72058c8f494cd1  png-full/nfua-sec-c03-gold-bezel-azure-lime_32.png  png-full/nfua-sec-c03-gold-bezel-azure-lime_32.png
+fbc3eae77785e4776402e396d081aa5293920abe6ff31878373e9aa8d2734d4d  png-full/nfua-sec-c03-gold-bezel-azure-lime_40.png  png-full/nfua-sec-c03-gold-bezel-azure-lime_40.png
+dac16fde50a2153f5b72df24b21250443ee585355a3d68f250abf2e76b226ac5  png-full/nfua-sec-c03-gold-bezel-azure-lime_48.png  png-full/nfua-sec-c03-gold-bezel-azure-lime_48.png
+1cfc316f2383616149b44d897974f0ee96b85ad65e099c91ab9a9bb1be9d0763  png-full/nfua-sec-c03-gold-bezel-azure-lime_64.png  png-full/nfua-sec-c03-gold-bezel-azure-lime_64.png
+9aafa0a51b03e7b0b957042808c798c5568fe7d27635b760a7103e2bacb85f8a  png-full/nfua-sec-c03-gold-bezel-azure-lime_96.png  png-full/nfua-sec-c03-gold-bezel-azure-lime_96.png
+8343aef01b1780e557413bf3599ec98ef8077a26cf824be538b98aac159037f4  png-full/nfua-sec-c03-gold-bezel-azure-lime_128.png  png-full/nfua-sec-c03-gold-bezel-azure-lime_128.png
+9690c0b12d7d3955f5d2e1d130678884f3267bb65ba417140a08246a3f444f74  png-full/nfua-sec-c03-gold-bezel-azure-lime_192.png  png-full/nfua-sec-c03-gold-bezel-azure-lime_192.png
+4f78e2d5b1ae6230f31b210b476d21cff3147ebd48bd863844b67ab4af5d4bb0  png-full/nfua-sec-c03-gold-bezel-azure-lime_256.png  png-full/nfua-sec-c03-gold-bezel-azure-lime_256.png
+41eff2002ad2514a035250584556c2891fece81871b473bd5d86d16b04e8b83f  svg/nfua-sec-c03-gold-bezel-azure-lime.svg  svg/nfua-sec-c03-gold-bezel-azure-lime.svg

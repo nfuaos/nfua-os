@@ -1,0 +1,8 @@
+# NFUA OS package repository
+Enabled: yes
+Types: deb
+URIs: https://dl.nfuaos.org/apt
+Suites: resolute
+Components: main
+Architectures: amd64
+Signed-By: /usr/share/keyrings/nfuaos-archive-keyring.gpg

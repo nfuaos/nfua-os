@@ -1,0 +1,14 @@
+# NFUA OS standard ISO (free drivers). README sections 1, 3, 7.
+name = "nfua-os"
+title = "NFUA OS"
+version = "beta1"
+suite = "resolute"
+snapshot = "20261120T000000Z"
+mirror = "https://snapshot.ubuntu.com/ubuntu/{snapshot}"
+# multiverse: intel-media-va-driver-non-free (Intel VA-API, M-16); the installed system's sources
+# (hook 80) list the same four components
+components = ["main", "restricted", "universe", "multiverse"]
+pockets = ["", "-updates", "-security"]
+lists = ["base", "desktop", "fonts", "apps", "firmware", "live-only", "nfua"]
+compression = "xz"
+quick_compression = "zstd"

@@ -1,0 +1,24 @@
+# packaging/package.toml of Sticky Notes (contract K2, nfua_common 0.2.42). Staged by
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+# Depends from the code: PyQt6 (QtCore / QtGui / QtWidgets) and the library (theme, instance socket,
+# the restart helper that starts the fixed user unit through systemd-run, with its own fallback). The sign-in step
+# (`nfua-sticky --restore`) is in the NFUA session's autostart folder. No hotkey.
+[package]
+name = "nfua-sticky"
+summary = "Sticky Notes: small quick notes on the desktop"
+description = """Small quick notes on the desktop: colours, bold / italic / underline / strike-through, \
+bullets, a notes list with search and Recently deleted, and an optional tray entry. Every note is \
+saved as it is typed (one file per note, written atomically).
+
+At sign-in the notes that were open come back; nothing starts when none was open and the tray \
+entry is off."""
+section = "utils"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6"]
+recommends = []
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+main = "nfua_sticky/__init__.py"

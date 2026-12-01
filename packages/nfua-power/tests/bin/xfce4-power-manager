@@ -1,0 +1,21 @@
+#!/usr/bin/python3
+# Stand-in xfce4-power-manager: holds the same block inhibitor as the real one on the private
+# bus (DBUS_SYSTEM_BUS_ADDRESS of the test) and waits for SIGTERM. Its comm is "xfce4-power-man".
+import os, signal, sys
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+if os.environ.get("NFUA_COMMON_HIDDEN") != "1" or not os.environ.get("DBUS_SYSTEM_BUS_ADDRESS"):
+    sys.exit("stand-in xfpm: only in a hidden test session")
+bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+r, fds = bus.call_with_unix_fd_list_sync("org.freedesktop.login1", "/org/freedesktop/login1",
+    "org.freedesktop.login1.Manager", "Inhibit",
+    GLib.Variant("(ssss)", ("handle-power-key:handle-suspend-key:handle-hibernate-key:handle-lid-switch",
+                            "xfce4-power-manager", "xfce4-power-manager handles these events", "block")),
+    GLib.VariantType("(h)"), Gio.DBusCallFlags.NONE, 5000, None, None)
+fd = fds.get(0)
+with open(os.path.join(os.environ["W"], "calls.log"), "a") as f:
+    f.write("xfce4-power-manager started %d\n" % os.getpid())
+loop = GLib.MainLoop()
+GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, lambda *a: (loop.quit(), False)[1])
+loop.run()

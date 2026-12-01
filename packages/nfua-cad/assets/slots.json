@@ -1,0 +1,30 @@
+{
+ "format": 1,
+ "app": "cad",
+ "root": "..",
+ "slots": [
+  {
+   "id": "cad.app",
+   "where": "the Ctrl+Alt+Del window's icon (_NET_WM_ICON of its page and dialogs), its autostart entry, icon theme entry",
+   "sizes": [
+    16,
+    20,
+    22,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/app-cad_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools/png-full/app-cad",
+   "fallback": null,
+   "tint": false
+  }
+ ]
+}

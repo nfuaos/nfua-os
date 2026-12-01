@@ -1,0 +1,29 @@
+{
+ "format": 1,
+ "app": "eventviewer",
+ "root": "..",
+ "slots": [
+  {
+   "id": "eventviewer.app",
+   "where": "window icon, taskbar button, menu / launcher icon of Event Viewer; base of the tray watcher's badge icon and of its notifications",
+   "sizes": [
+    16,
+    20,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/admin-eventviewer_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools/png-full/admin-eventviewer",
+   "fallback": null,
+   "tint": false
+  }
+ ]
+}

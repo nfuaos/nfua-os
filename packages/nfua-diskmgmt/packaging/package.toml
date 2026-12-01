@@ -1,0 +1,25 @@
+# packaging/package.toml of Disk Management (contract K2). Staged by `install.py --system --destdir DIR`: the
+# app, the USB Image Writer command and entry, the icon and the NTFS root helper (bus-activated, polkit).
+[package]
+name = "nfua-diskmgmt"
+summary = "Disk Management: disks, volumes and a USB image writer"
+description = """View disks and volumes in a classic two-pane window (volume list and graphical map),
+their properties and drive health, and change them through udisks: mount, unmount, format,
+delete, extend, shrink, new volumes, drive letters and mount folders. The volumes of the
+running system are refused, other bootable systems need a typed confirmation, every change
+asks for an administrator password.
+
+Also the USB Image Writer (write and check a hybrid ISO or disk image on a USB drive) and a
+small root helper on the system bus that reads whether another operating system left an NTFS
+volume hibernated (it then opens read-only) and keeps the NTFS driver choice; each call is
+asked through polkit."""
+section = "admin"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0", "udisks2", "udev",
+           "polkitd"]
+recommends = ["ntfs-3g", "e2fsprogs", "dosfstools", "exfatprogs", "xdg-utils"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

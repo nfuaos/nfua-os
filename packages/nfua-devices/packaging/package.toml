@@ -1,0 +1,33 @@
+# packaging/package.toml of Devices and Printers (contract K2, nfua_common 0.2.42). Staged by
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+# Depends from the code: PyQt6 (QtCore / QtGui / QtWidgets), GObject Gio (the system bus: BlueZ,
+# udisks2, Avahi, systemd's printing units) and Device Manager's read-only model (hw.py, imported
+# from the nfua-devmgr package's folder; its Properties > Hardware tab starts nfua-devmgr).
+# Recommends: what it talks to or starts when present: the print commands (lpstat, lpoptions,
+# lpadmin, lp, cancel, cupsenable / cupsdisable, lpinfo), the print service, BlueZ, udisks2,
+# Avahi, `gio` and the phone / camera back ends, the Explorer (Open). Suggests: the photo import
+# program and ipp-usb (USB printers that share themselves). No hotkey.
+
+[package]
+name = "nfua-devices"
+summary = "Devices and Printers: one picture per device, printers and their queues"
+description = """Devices and Printers of the NFUA desktop: this computer, its monitors and every USB \
+or Bluetooth device as one picture each, grouped into Devices, Printers and Unspecified, with \
+Properties and a read-only Troubleshoot.
+
+Add a Bluetooth device, add a printer (driverless, also one found on the network), see what is \
+printing, set the default printer and its preferences, eject USB storage, remove a device, turn \
+printing on or off. Each change goes through its owner (BlueZ, udisks2, the print service, \
+systemd) on the user's click, with the password asked where the system needs it.
+
+A small watcher in the NFUA session says "Printer ready" the first time a printer is announced."""
+section = "x11"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0", "nfua-devmgr"]
+recommends = ["cups-client", "cups", "bluez", "udisks2", "avahi-daemon", "libglib2.0-bin", "gvfs-backends",
+              "nfua-explorer"]
+suggests = ["nfua-import", "ipp-usb"]
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

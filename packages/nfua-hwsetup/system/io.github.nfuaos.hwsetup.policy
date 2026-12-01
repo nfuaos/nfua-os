@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Network Settings > Wi-Fi > Country or region: the Wi-Fi country (regulatory domain). The password
+     every time (auth_admin, nothing kept). Installed by the hardware setup's install.py in its system mode (only on
+     a computer with a Wi-Fi adapter), removed by its undo. -->
+<policyconfig>
+  <vendor>NFUA OS</vendor>
+  <action id="io.github.nfuaos.hwsetup.regdomain">
+    <description>Change the Wi-Fi country</description>
+    <message>Network Settings: authentication is required to change the Wi-Fi country</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

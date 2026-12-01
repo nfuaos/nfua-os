@@ -1,0 +1,22 @@
+# packaging/package.toml of nfua-eventviewer (contract K2, nfua_common 0.2.42). The files come from
+# `install.py --system --destdir DIR` (the journal reader evtread is compiled there: architecture amd64).
+# Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-eventviewer"
+summary = "Event Viewer for the system journal, with a tray watcher for new errors"
+description = """The classic Event Viewer of the NFUA desktop for the systemd journal: the System,
+Application, Security, Setup and Kernel logs with their levels, sources and event IDs, filters,
+Find, custom views, saved logs and export. A small C reader streams the journal; the Python
+journal bindings are the fallback.
+
+A tray watcher, started at sign-in of the NFUA session, shows a badge and a notification for new
+Critical and Error events (rate limited, with an ignore list) and opens the viewer on them."""
+section = "admin"
+architecture = "amd64"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "libsystemd0", "libc6"]
+recommends = ["python3-systemd"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

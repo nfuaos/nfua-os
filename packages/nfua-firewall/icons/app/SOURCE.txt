@@ -1,0 +1,15 @@
+# The user's icon set "Apps & Admin Tools", icon admin-firewall (NFUA art, CC0 1.0).
+# sha256  file  made from (relative to the set folder; no file here is resampled from another PNG)
+e87f6da463da378273d2446cb05fa1986646383772d73494332b7e59d2066942  admin-firewall_16.png  png-full/admin-firewall_16.png
+e438703bdf5f86b1823f8512f635df325af2a399f28737cba33209ee117d165f  admin-firewall_20.png  png-full/admin-firewall_20.png
+abdc954654e36f39019acc929c32242e50068413cf07d84c8a6b25ed4495f7ee  admin-firewall_22.png  rendered from svg/admin-firewall.svg at 22 px (GdkPixbuf)
+575be70fd58a1e6a200c908022e9999f0b6110d3b3463ad5e379bd490286d4bd  admin-firewall_24.png  png-full/admin-firewall_24.png
+2e31f5714b321ee390ff20194bee4e30ab30c062a8029d27b74a5475c2082aec  admin-firewall_32.png  png-full/admin-firewall_32.png
+90ad89d3631284a0fd99c2ff726009e947ffa03b7da722bc285b67f55cc9abee  admin-firewall_40.png  png-full/admin-firewall_40.png
+5b2444b02c9126c71f2f7c2feaf111887a1b5d9ceebac0304b49b3a8b48e456c  admin-firewall_48.png  png-full/admin-firewall_48.png
+60aaf45a87a89e61858c0954014a76350933226ebd934fd503dac432d4adcc1f  admin-firewall_64.png  png-full/admin-firewall_64.png
+d8dbf54283ade0e6a6e8db86630a00e4b8f40f066a026fc31b45effae6de8b4c  admin-firewall_96.png  png-full/admin-firewall_96.png
+3cce5bc15786810ba055edebd763711c162c8c7ed78014c1a6e17e21c1a14bcf  admin-firewall_128.png  png-full/admin-firewall_128.png
+118cc2908f5da059d4c3b89518a0524eca4f7ef86d51aaad9e9e9660dd5797d9  admin-firewall_192.png  png-full/admin-firewall_192.png
+e53206bb52411a6da0749c787690ffd0892baff103c48cdd3bc6832d0ec24dbc  admin-firewall_256.png  png-full/admin-firewall_256.png
+025a7731f15691dd7076fe1cdd2a01b378405321369f558050c24ac2e92056d0  admin-firewall.svg  svg/admin-firewall.svg

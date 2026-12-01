@@ -1,0 +1,22 @@
+#!/usr/bin/python3 -I
+"""Stand-in smbpasswd: records the argv, and of stdin only its length and whether both lines match
+(never the text). `-s -a USER`: makes USER have a password (users.json next to this file)."""
+import json, os, sys
+HERE = os.path.dirname(os.path.realpath(__file__))
+data = sys.stdin.read()
+lines = data.split("\n")
+rec = {"argv": sys.argv[1:], "stdin_len": len(data), "two_equal_lines": len(lines) >= 2 and lines[0] == lines[1],
+       "uid": os.getuid()}
+with open(os.path.join(HERE, "smbpasswd.log"), "a") as f:
+    f.write(json.dumps(rec) + "\n")
+if os.path.exists(os.path.join(HERE, "smbpasswd.fail")):
+    print("Failed to add entry for user.", file=sys.stderr)
+    sys.exit(1)
+try:
+    users = json.load(open(os.path.join(HERE, "users.json")))
+except (OSError, ValueError):
+    users = []
+if "-a" in sys.argv:
+    users.append(sys.argv[-1])
+    json.dump(sorted(set(users)), open(os.path.join(HERE, "users.json"), "w"))
+sys.exit(0)

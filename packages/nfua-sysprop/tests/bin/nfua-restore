@@ -1,0 +1,26 @@
+#!/usr/bin/python3
+# stand-in nfua-restore (tests): records the call; --status --json answers from restore-status.json in
+# $NFUA_SP_TOOLS_STATE (a default when missing); --create-dialog adds a point there, as the real dialog would.
+import json, os, sys, time
+st_dir = os.environ["NFUA_SP_TOOLS_STATE"]
+open(os.path.join(st_dir, "calls.jsonl"), "a").write(json.dumps({"tool": "nfua-restore", "argv": sys.argv[1:],
+                                                                  "claude": any(k.startswith(("CLAUDE", "ANTIGRAVITY_", "AGY_")) for k in os.environ)}) + "\n")
+path = os.path.join(st_dir, "restore-status.json")
+try:
+    with open(path) as f:
+        st = json.load(f)
+except (OSError, ValueError):
+    st = {"app": "nfua-restore", "protection": False, "points": 0, "newest": None, "used_bytes": None,
+          "pending": None, "running": None, "helper": {"installed": False}}
+if sys.argv[1:] == ["--status", "--json"]:
+    if st.get("fail"):
+        sys.exit("stand-in: %s" % st["fail"])
+    print(json.dumps(st))
+    sys.exit(0)
+time.sleep(float(os.environ.get("NFUA_SP_RESTORE_WINDOW_SECONDS", "0.4")))       # the window is open
+if sys.argv[1:] == ["--create-dialog"]:
+    st["points"] = (st.get("points") or 0) + 1
+    st["newest"] = {"id": "p%d" % st["points"], "time": 1763600000, "description": "Made in the test", "type": "Manual"}
+    st["used_bytes"] = 5 * 1024 ** 3
+    with open(path, "w") as f:
+        json.dump(st, f)

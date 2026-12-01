@@ -1,0 +1,14 @@
+# The user's icon set "Apps & Admin Tools", icon app-notepad (NFUA art, CC0 1.0).
+# sha256  file  made from (relative to the set folder; no file here is resampled from another PNG)
+46ace661cebb410051ddd264c31227cf6ed7ead74d2591817c898e3fdfc95416  app-notepad_16.png  png-full/app-notepad_16.png
+3cc480ad25a2b7a9efc7bc9f68f40db8793e427c62c895a1a5478aee3f150638  app-notepad_20.png  png-full/app-notepad_20.png
+6bb7abfcabd3bbe5a63340e1c464769cc56f6ec4e4b11168afa66e49b8bbf1ac  app-notepad_24.png  png-full/app-notepad_24.png
+a60fc052471632eebc020d9cfd953c996e683bc286b1e16f9fb219ac02f2c8fe  app-notepad_32.png  png-full/app-notepad_32.png
+9a778751d33052d689b0674d78df2e21b3dcbd8959e5f3cd44ed54ef0087a948  app-notepad_40.png  png-full/app-notepad_40.png
+2883902c8afa12d0b7a389e9ada583ae00a2d311536fd43f69445fe8d22fe74a  app-notepad_48.png  png-full/app-notepad_48.png
+4a44b480d72378301aad9601ca15694a8ea9ea6074ec1c50d86c4bc1a5a354f7  app-notepad_64.png  png-full/app-notepad_64.png
+1af50098fffbc8c44bbdacf1815ab76a292f07aa0158876fb960723f7e2ac121  app-notepad_96.png  png-full/app-notepad_96.png
+54ebbe221c528b3b987b28c79e83efc2d3fb6324fdd28fac5134455d245839c3  app-notepad_128.png  png-full/app-notepad_128.png
+6270c9c933934d5e38db112d4f5b26b38256c9e45b073e1243cdc66287a66a28  app-notepad_192.png  png-full/app-notepad_192.png
+775c2f58bc2de8a7127b234f3261fd59e38eab136242d36ed4125da38ac8d227  app-notepad_256.png  png-full/app-notepad_256.png
+7cfc3925831534127e8160e7e3548f458b48b700339e0e253da66025fbc1e48c  app-notepad.svg  svg/app-notepad.svg

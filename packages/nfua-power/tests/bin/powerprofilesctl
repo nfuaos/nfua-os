@@ -1,0 +1,19 @@
+#!/bin/sh
+# Stand-in powerprofilesctl: profiles balanced + power-saver, "placeholder" driver (as on this PC);
+# the active one in $W/ppd-active. FAKE_PPD_PERF=1 also offers performance.
+f="${W:?}/ppd-active"
+[ -f "$f" ] || echo balanced > "$f"
+a=$(cat "$f")
+echo "powerprofilesctl $*" >> "$W/calls.log"
+case "$1" in
+  get) echo "$a";;
+  list)
+    for p in $( [ "${FAKE_PPD_PERF:-0}" = 1 ] && echo performance ) balanced power-saver; do
+      [ "$p" = "$a" ] && m="*" || m=" "
+      printf '%s %s:\n    PlatformDriver:\tplaceholder\n\n' "$m" "$p"
+    done;;
+  set)
+    case "$2" in balanced|power-saver) ;; performance) [ "${FAKE_PPD_PERF:-0}" = 1 ] || { echo "no such profile" >&2; exit 1; };; *) exit 1;; esac
+    echo "$2" > "$f";;
+  *) exit 2;;
+esac

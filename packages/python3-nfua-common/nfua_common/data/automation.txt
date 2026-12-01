@@ -1,0 +1,12 @@
+# Agent-session guard data (nfua_common.automation, 0.2.42). The ONE place that names the variables
+# an AI coding-agent session puts into the environment of everything it starts. Code never spells
+# them: it asks nfua_common.automation (in_environ / keys / in_tree / session_problem / refuse).
+# Change it only through the library chat.
+#
+#   prefix PREFIX   environment variables whose name starts with PREFIX mark an agent session
+#                   (several lines = several prefixes; matched case-sensitively, as before)
+#   label TEXT      how the refusal messages name such a session ("... from a TEXT ...")
+prefix CLAUDE
+prefix ANTIGRAVITY_
+prefix AGY_
+label automation session

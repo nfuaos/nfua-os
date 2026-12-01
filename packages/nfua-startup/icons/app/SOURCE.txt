@@ -1,0 +1,15 @@
+# The user's icon set "Apps & Admin Tools", icon app-startup (NFUA art, CC0 1.0), drawn 2026-11-20 17:24;
+# assigned by the user 2026-11-20 20:4x ("use NFUA Startup Icon to NFUA Startup"). Everywhere except the taskbar button.
+# sha256  file  made from (relative to the set folder; every file copied byte for byte, nothing resampled)
+2df1f56228c2938b4be53caf2b0d049718426b35f21cd6bdbed6021a2e730b85  app-startup_16.png  png-full/app-startup_16.png
+2db8938a9cbfb03e863aff86c0d0d858e8a7c7c2ee7da5cb9d6195470700cfa1  app-startup_20.png  png-full/app-startup_20.png
+adca05e25436b3eed5049f2c80dee85bc338c31d464d67fb559e9d0bcb2991fe  app-startup_24.png  png-full/app-startup_24.png
+60d623c83409b675e107a34828ee4ea26849b9b8368f35045974b68092f7a040  app-startup_32.png  png-full/app-startup_32.png
+94579e83f8c319fa4b6b0bbc74122ad415399c4856f718805bd709aa1675419f  app-startup_40.png  png-full/app-startup_40.png
+ba2836f067121c322848146a81a2f4cef1f090bcf02bba6c487c149c82768f27  app-startup_48.png  png-full/app-startup_48.png
+994ddf54e7a35da2d69ee8fd0a7267600133c6d7ba8b65bd1799b57c5f837a29  app-startup_64.png  png-full/app-startup_64.png
+f26710fea994bc693580514ca7108d8368ec8a814a1598906d0ca4212426f313  app-startup_96.png  png-full/app-startup_96.png
+197f3c2ca3c99457aa0af991f2d23e5e507ce17e95d9f90cfd446f4098262997  app-startup_128.png  png-full/app-startup_128.png
+e5a8eeb193cb3a2b621e72eef3ba81675fcdc0312c7658e1dbdeb552974d426c  app-startup_192.png  png-full/app-startup_192.png
+63f80ab1328394244b13c91e43b419155c04f3cddbfa160a8b174568d7917908  app-startup_256.png  png-full/app-startup_256.png
+33163f187864f2703902430196f1b17127ff0cfd17c921064a8f38ba6cff974e  app-startup.svg  svg/app-startup.svg

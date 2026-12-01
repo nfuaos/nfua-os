@@ -1,0 +1,122 @@
+#!/usr/bin/python3 -I
+"""Stand-in for `explorer --letters --json | --set-letter TARGET LETTER` (the agreed
+interface). Reads / writes only $NFUA_DISKMGMT_FAKE/explorer.json (letters keyed "/" | label |
+UUID) and reads the stand-in lsblk JSON. $NFUA_DISKMGMT_FAKE/explorer-mode: "fail" (exit 1),
+"old" (JSON without the agreed keys), "restart" (set-letter refused: restart it)."""
+import json, os, sys
+F = os.environ.get("NFUA_DISKMGMT_FAKE")
+if not F or not os.path.isdir(F):
+    sys.exit("stand-in explorer: NFUA_DISKMGMT_FAKE is not set")
+a = sys.argv[1:]
+with open(os.path.join(F, "explorer.log"), "a") as f:
+    f.write(" ".join(a) + "\n")
+try:
+    mode = open(os.path.join(F, "explorer-mode")).read().strip()
+except OSError:
+    mode = ""
+cfg_p = os.path.join(F, "explorer.json")
+cfg = json.load(open(cfg_p))
+letters = cfg.setdefault("letters", {})
+vols = []
+def walk(ns, disk=None):
+    for n in ns:
+        if n.get("type") == "part" or (n.get("type") == "disk" and n.get("fstype")):
+            vols.append((n, disk))
+        walk(n.get("children") or [], n if n.get("type") == "disk" else disk)
+walk(json.load(open(os.path.join(F, "lsblk.json")))["blockdevices"])
+def _mounts(n):
+    raw = n.get("mountpoints")
+    if raw is None:
+        mp = n.get("mountpoint")
+        raw = [mp] if mp else []
+    return [m for m in raw if isinstance(m, str) and m]
+def _mount_rank(m):
+    if m == "/":
+        return (0, 0, 0, 1, m)
+    parts = [p for p in m.lower().split("/") if p]
+    snap = 1 if any(p in (".snapshots", "snapshots", "snapshot") or p.startswith("@snapshot") for p in parts) else 0
+    if m == "/boot/efi" or m.startswith("/boot/efi/"):
+        cat = 1
+    elif m == "/boot" or m.startswith("/boot/"):
+        cat = 2
+    elif m == "/efi" or m.startswith("/efi/"):
+        cat = 3
+    elif m == "/home" or m.startswith("/home/"):
+        cat = 4
+    elif m == "/run/media" or m.startswith("/run/media/"):
+        cat = 5
+    elif m == "/mnt" or m.startswith("/mnt/"):
+        cat = 6
+    else:
+        cat = 7
+    return (1, snap, cat, len(m), m)
+def primary_mount(mps):
+    return min(mps, key=_mount_rank) if mps else ""
+def key(n):
+    mps = _mounts(n)
+    return "/" if "/" in mps else (n.get("uuid") or n.get("label") or n.get("path"))
+def legacy_key(n):
+    mps = _mounts(n)
+    return "/" if "/" in mps else (n.get("label") or n.get("uuid") or n.get("path"))
+def _migrate():
+    changed = False
+    for n, _d in vols:
+        if n.get("parttype") in ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b",) or not n.get("fstype") or n.get("fstype") == "swap":
+            continue
+        k = key(n)
+        lk = legacy_key(n)
+        if lk and lk != k and k not in letters and lk in letters:
+            letters[k] = letters.pop(lk)
+            changed = True
+    return changed
+def drives():
+    _migrate()
+    out = []
+    for n, d in vols:
+        if n.get("parttype") in ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b",) or not n.get("fstype") or n.get("fstype") == "swap":
+            continue
+        k = key(n)
+        mps = _mounts(n)
+        raw = letters.get(k, "")
+        let = "" if raw in ("", "-") else raw
+        out.append({"letter": let, "key": k, "label": n.get("label") or "", "mount": primary_mount(mps),
+                    "dev": n.get("path"), "network": False, "mounted": bool(mps),
+                    "kind": "os" if k == "/" else ("usb" if (d or {}).get("tran") == "usb" else "fixed"),
+                    "configured": k in letters})
+    return out
+if a == ["--letters", "--json"]:
+    if mode == "fail":
+        sys.exit(1)
+    if mode == "old":
+        print(json.dumps({"letters": letters}))
+        sys.exit(0)
+    used = {v for v in letters.values() if v and v != "-"}
+    print(json.dumps({"drives": drives(), "free": [c for c in "DEFGHIJKLMNOPQRSTUVWXYZ" if c not in used]}))
+    sys.exit(0)
+if len(a) == 3 and a[0] == "--set-letter":
+    target, want = a[1], a[2]
+    want = want.rstrip(":").upper() if want.lower() != "none" else "none"
+    if want != "none" and (len(want) != 1 or not "A" <= want <= "Z"):
+        print("bad letter %r" % a[2], file=sys.stderr); sys.exit(2)
+    ds = [d for d in drives() if target in (d["dev"], d["mount"], d["key"], d["label"]) or (d["letter"] and target.rstrip(":").upper() == d["letter"])]
+    if not ds:
+        print("no drive matches %s" % target, file=sys.stderr); sys.exit(1)
+    if len(ds) > 1:
+        print("ambiguous: %d drives match %s" % (len(ds), target), file=sys.stderr); sys.exit(1)
+    d = ds[0]
+    if mode == "restart":
+        print("the running Explorer is older than --set-letter: restart it", file=sys.stderr); sys.exit(1)
+    if d["key"] == "/":
+        print("C: is the system drive", file=sys.stderr); sys.exit(1)
+    if want != "none" and want in {v for v in letters.values() if v and v != "-"}:
+        print("letter %s: in use" % want, file=sys.stderr); sys.exit(1)
+    if want == "none":
+        letters[d["key"]] = "-"
+    else:
+        letters[d["key"]] = want
+    json.dump(cfg, open(cfg_p + ".tmp", "w"), indent=1)
+    os.replace(cfg_p + ".tmp", cfg_p)
+    print(json.dumps(dict(d, letter="" if want == "none" else want, configured=True)))
+    sys.exit(0)
+print("stand-in explorer: unexpected arguments %r" % a, file=sys.stderr)
+sys.exit(2)

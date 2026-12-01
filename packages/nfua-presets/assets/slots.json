@@ -1,0 +1,13 @@
+{
+ "format": 1,
+ "app": "presets",
+ "root": "..",
+ "slots": [
+  {"id": "presets.app", "where": "window icon of the preset editor, menu entry / launcher icon", "sizes": [16, 24, 32, 48], "current": null, "origin": "free", "source": null, "fallback": "fluent:top_speed", "tint": true},
+  {"id": "presets.maxfps", "where": "wheel slice and editor icon choice 'Speed' (default of Max FPS)", "sizes": [24], "current": null, "origin": "free", "source": null, "fallback": "fluent:top_speed", "tint": true},
+  {"id": "presets.smooth", "where": "wheel slice and editor icon choice 'Gauge' (default of Max smoothness)", "sizes": [24], "current": null, "origin": "free", "source": null, "fallback": "fluent:gauge", "tint": true},
+  {"id": "presets.normal", "where": "wheel slice and editor icon choice 'Back' (default of Normal)", "sizes": [24], "current": null, "origin": "free", "source": null, "fallback": "fluent:arrow_undo", "tint": true},
+  {"id": "presets.custom", "where": "wheel slice and editor icon choice 'Flash' (new presets)", "sizes": [24], "current": null, "origin": "free", "source": null, "fallback": "fluent:flash", "tint": true},
+  {"id": "presets.beauty", "where": "wheel slice and editor icon choice 'Sparkle' (default of Max beauty, a prototype)", "sizes": [24], "current": null, "origin": "free", "source": null, "fallback": "fluent:sparkle", "tint": true}
+ ]
+}

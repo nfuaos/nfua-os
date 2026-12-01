@@ -1,0 +1,4 @@
+# The user's Settings Sharp icons (svg-tintable) for the desktop menu (2026-11-20, "Yes, add them"),
+# copied from ~/Desktop/NFUA concepts/Settings Sharp/svg-tintable.  sha256  file
+9b4510146c7ca2b4f82897e72da076b68b73bf00eda2c7bb250a66b09341f2d2  page-display.svg
+01d29385816f6dc9c79a5e16ea42be0046a1a5d1053669bbeb1e0023664afcd9  settings-personalisation.svg

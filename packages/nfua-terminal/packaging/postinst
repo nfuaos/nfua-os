@@ -1,0 +1,4 @@
+# Register nfua-terminal as the primary x-terminal-emulator alternative (higher than xfce4-terminal.wrapper at 40).
+if [ "$1" = configure ]; then
+    update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator /usr/bin/nfua-terminal 60
+fi

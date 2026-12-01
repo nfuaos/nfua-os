@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <clipPath id="tileClip"><rect x="2.0" y="2.0" width="28.0" height="28.0" rx="6.0"/></clipPath>
+    <linearGradient id="glossDome" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.54"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.05"/>
+    </linearGradient>
+    <linearGradient id="bevelEdge" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.72"/>
+      <stop offset="22%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="85%" stop-color="#000000" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="chrome" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="48%" stop-color="#e2e8f0"/>
+      <stop offset="52%" stop-color="#94a3b8"/>
+      <stop offset="100%" stop-color="#e2e8f0"/>
+    </linearGradient>
+    <linearGradient id="ivory" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="68%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <radialGradient id="bgAz" cx="50%" cy="28%" r="76%">
+      <stop offset="0%" stop-color="#c084fc"/><stop offset="50%" stop-color="#7e22ce"/><stop offset="100%" stop-color="#2e1065"/>
+    </radialGradient>
+    <linearGradient id="purpArr" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#a5f3fc"/><stop offset="50%" stop-color="#22d3ee"/><stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+  </defs>
+  <rect x="2.0" y="2.65" width="28.0" height="28.0" rx="6.0" fill="#000000" fill-opacity="0.34"/>
+  <g clip-path="url(#tileClip)">
+    <rect x="2" y="2" width="28" height="28" fill="url(#bgAz)"/>
+  </g>
+  <!-- 3D Open App Crate / Base Shadow -->
+  <polygon points="16.0,11.8 25.0,16.0 25.0,22.2 16.0,26.4 7.0,22.2 7.0,16.0" fill="#1e0542" fill-opacity="0.52" transform="translate(0,0.75)"/>
+  <!-- Open 3D Package Base -->
+  <polygon points="16.0,11.2 25.0,15.4 16.0,19.6 7.0,15.4" fill="#d8b4fe" stroke="#ffffff" stroke-width="0.45"/>
+  <polygon points="16.0,12.4 22.8,15.6 16.0,18.8 9.2,15.6" fill="#3b0764" fill-opacity="0.78"/>
+  <polygon points="7.0,15.4 16.0,19.6 16.0,25.8 7.0,21.6" fill="url(#ivory)"/>
+  <polygon points="25.0,15.4 16.0,19.6 16.0,25.8 25.0,21.6" fill="#cbd5e1"/>
+  <!-- Glowing Cyan Install Arrow descending into Crate -->
+  <polygon points="13.5,6.0 18.5,6.0 18.5,11.4 21.6,11.4 16.0,17.2 10.4,11.4 13.5,11.4" fill="#1e0542" fill-opacity="0.45" transform="translate(0,0.65)"/>
+  <polygon points="13.5,5.4 18.5,5.4 18.5,10.8 21.6,10.8 16.0,16.6 10.4,10.8 13.5,10.8" fill="url(#purpArr)" stroke="#ffffff" stroke-width="0.7" stroke-linejoin="round"/>
+  <path d="M 2.0,8.0 C 2.0,4.2 4.2,2.0 8.0,2.0 L 24.0,2.0 C 27.8,2.0 30.0,4.2 30.0,8.0 L 30.0,13.6 Q 16.0,17.2 2.0,13.6 Z" fill="url(#glossDome)" fill-opacity="0.88" clip-path="url(#tileClip)"/>
+  <rect x="2.35" y="2.35" width="27.3" height="27.3" rx="5.65" fill="none" stroke="url(#bevelEdge)" stroke-width="0.7"/>
+  <rect x="2.0" y="2.0" width="28.0" height="28.0" rx="6.0" fill="none" stroke="#000000" stroke-opacity="0.48" stroke-width="0.65"/>
+</svg>

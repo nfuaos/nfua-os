@@ -1,0 +1,21 @@
+# packaging/package.toml of linux-gamecapture (contract K2, nfua_common 0.2.47).
+# Files staged by `install.py --system --destdir DIR`.
+# License: GPL-2.0-or-later; installer: install.py.
+# Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "linux-gamecapture"
+summary = "Always-on Vulkan game capture layer and OBS Studio plugin"
+description = """Native Linux game capture OBS Studio source and always-on Khronos implicit
+Vulkan layer. Captures Vulkan, Proton, DXVK, and VKD3D games at zero GPU cost
+when idle, and falls back to XComposite for OpenGL and legacy X11 windows
+without process injection or LD_PRELOAD."""
+section = "video"
+architecture = "amd64"
+depends = ["libc6", "libegl1", "libx11-6", "libxcb1", "libxcb-xfixes0", "libxrandr2"]
+recommends = []
+suggests = ["obs-studio"]
+enhances = ["obs-studio"]
+conflicts = []
+replaces = []
+provides = []
+version = "1.0.0"

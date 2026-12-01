@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <title>Crosshair</title>
+  <desc>NFUA Cursors, drawn for NFUA OS. CC0 1.0: no rights reserved.</desc>
+  <path class="sil" fill="#ffffff" stroke="#ffffff" stroke-width="2" stroke-linejoin="miter" d="M 11 2 H 12 V 11 H 21 V 12 H 12 V 21 H 11 V 12 H 2 V 11 H 11 Z"/>
+  <path class="body" fill="#000000" d="M 11 2 H 12 V 11 H 21 V 12 H 12 V 21 H 11 V 12 H 2 V 11 H 11 Z"/>
+</svg>

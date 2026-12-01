@@ -1,0 +1,126 @@
+{
+ "format": 1,
+ "app": "clock",
+ "root": "..",
+ "slots": [
+  {
+   "id": "clock.app",
+   "where": "window icon and taskbar button of Clock; Start menu / launcher icon; notifications",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:clock",
+   "tint": false
+  },
+  {
+   "id": "clock.voice",
+   "where": "microphone button at the right of the tab bar (one voice command)",
+   "sizes": [
+    16,
+    20,
+    24
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:mic",
+   "tint": true
+  },
+  {
+   "id": "clock.copy",
+   "where": "Copy laps button of the Stopwatch tab",
+   "sizes": [
+    16,
+    20
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:copy",
+   "tint": true
+  },
+  {
+   "id": "clock.remove",
+   "where": "remove (x) button on a timer card and an alarm row",
+   "sizes": [
+    12,
+    16
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:dismiss",
+   "tint": true
+  },
+  {
+   "id": "clock.tab.timer",
+   "where": "Timer tab icon in the Clock tab bar",
+   "sizes": [
+    16,
+    20,
+    24,
+    32,
+    64
+   ],
+   "current": "assets/tabs/tab-timer.png",
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:hourglass",
+   "tint": false
+  },
+  {
+   "id": "clock.tab.stopwatch",
+   "where": "Stopwatch tab icon in the Clock tab bar",
+   "sizes": [
+    16,
+    20,
+    24,
+    32,
+    64
+   ],
+   "current": "assets/tabs/tab-stopwatch.png",
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:timer",
+   "tint": false
+  },
+  {
+   "id": "clock.tab.focus",
+   "where": "Focus tab icon in the Clock tab bar",
+   "sizes": [
+    16,
+    20,
+    24,
+    32,
+    64
+   ],
+   "current": "assets/tabs/tab-focus.png",
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:target",
+   "tint": false
+  },
+  {
+   "id": "clock.tab.alarm",
+   "where": "Alarm tab icon in the Clock tab bar",
+   "sizes": [
+    16,
+    20,
+    24,
+    32,
+    64
+   ],
+   "current": "assets/tabs/tab-alarm.png",
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:clock_alarm",
+   "tint": false
+  }
+ ]
+}

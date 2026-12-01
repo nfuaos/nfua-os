@@ -1,0 +1,12 @@
+# Original NFUA OS artwork for Notification Area Icons (CC0 1.0).
+# sha256  file  origin
+681110cc4511bd7d84db8ff4ce0251dbeb5106fc518710e1b39f21f9fa87a7f3  nfua-tray.svg  self-drawn original NFUA OS vector geometry
+28dd05079763c77546997a56caf329f7dcd6b0cab309b66b3d0bae44a6b474bc  nfua-tray-16.png  approved M-167 T1 raster icon (16x16 RGBA PNG)
+46583f953be31dd46f610ffb752d565a73c89fde4686cf19a4c41df7d1b2a496  nfua-tray-22.png  approved M-167 T1 raster icon (22x22 RGBA PNG)
+c53d2b9f4a7340dd1292bc73dd394da3bf9c922f8f83d6fdea6deb7675c6c6f6  nfua-tray-24.png  approved M-167 T1 raster icon (24x24 RGBA PNG)
+2b0795246d97c776116111534c25076b2fce6140efbcc626231ec331712730a2  nfua-tray-32.png  approved M-167 T1 raster icon (32x32 RGBA PNG)
+5f8e0fc8d5b51129f1daf57d0636de77f190d63bc536e52abbe39eed0a4bf9c7  nfua-tray-48.png  approved M-167 T1 raster icon (48x48 RGBA PNG)
+3b062759bb1ecb0c3e322291d045e416c7f83b343840c7b17ecf6cd458e0b478  nfua-tray-64.png  approved M-167 T1 raster icon (64x64 RGBA PNG)
+f30c7dd7a40de329d6348e3c725ad94b9ea9355214fe557d3267e8bdfacbece3  nfua-tray-128.png  approved M-167 T1 raster icon (128x128 RGBA PNG)
+834fe94cda0536bf78786e732be813218e91a24876ada41131a7d4ded2fc4fef  nfua-tray-256.png  approved M-167 T1 raster icon (256x256 RGBA PNG)
+75bf58a04319f5601e30fbdf2f3e14241dc708720eba1c2f833df145df5f411d  nfua-tray-512.png  approved M-167 T1 raster icon (512x512 RGBA PNG)

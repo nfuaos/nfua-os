@@ -1,0 +1,30 @@
+{
+ "format": 1,
+ "app": "regedit",
+ "root": "..",
+ "slots": [
+  {
+   "id": "regedit.app",
+   "where": "window icon, taskbar button and menu entry of Registry Editor",
+   "sizes": [
+    16,
+    20,
+    22,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/admin-regedit_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools/png-full/admin-regedit",
+   "fallback": null,
+   "tint": false
+  }
+ ]
+}

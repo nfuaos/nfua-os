@@ -1,0 +1,4 @@
+[NFUA Phone Link]
+title=NFUA Phone Link
+description=Your phone's notifications, files and clipboard (KDE Connect protocol): local network only
+ports=1714:1764/tcp|1714:1764/udp

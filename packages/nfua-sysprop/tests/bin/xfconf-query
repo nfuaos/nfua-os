@@ -1,0 +1,18 @@
+#!/usr/bin/python3
+# stand-in xfconf-query (tests): values in $NFUA_SP_TOOLS_STATE/xfconf.json, every call in calls.jsonl
+import json, os, sys
+st = os.environ["NFUA_SP_TOOLS_STATE"]
+p = os.path.join(st, "xfconf.json")
+d = json.load(open(p)) if os.path.exists(p) else {"xfwm4:/general/box_move": "false", "xfwm4:/general/box_resize": "false"}
+a = sys.argv[1:]
+open(os.path.join(st, "calls.jsonl"), "a").write(json.dumps({"tool": "xfconf-query", "argv": a}) + "\n")
+ch, prop = a[a.index("-c") + 1], a[a.index("-p") + 1]
+if "-s" in a:
+    d["%s:%s" % (ch, prop)] = a[a.index("-s") + 1]
+    json.dump(d, open(p, "w"))
+    sys.exit(0)
+k = "%s:%s" % (ch, prop)
+if k not in d:
+    print('Property "%s" does not exist on channel "%s".' % (prop, ch), file=sys.stderr)
+    sys.exit(1)
+print(d[k])

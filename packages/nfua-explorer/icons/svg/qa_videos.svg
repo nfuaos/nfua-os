@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="filmShell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="50%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#090d16"/>
+    </linearGradient>
+    <linearGradient id="sceneWarm" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f43f5e"/>
+      <stop offset="55%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#fde047"/>
+    </linearGradient>
+    <linearGradient id="sceneDay" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="55%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#a7f3d0"/>
+    </linearGradient>
+  </defs>
+  <!-- Drop shadow -->
+  <rect x="4.6" y="3.2" width="22.8" height="26.0" rx="1.4" fill="#000000" fill-opacity="0.32" transform="translate(0,0.8)"/>
+  <!-- Brushed obsidian filmstrip body -->
+  <rect x="4.6" y="3.0" width="22.8" height="26.0" rx="1.4" fill="url(#filmShell)" stroke="#0f172a" stroke-width="0.6"/>
+  <!-- Sprocket perforations left & right -->
+  <g fill="#e2e8f0">
+    <rect x="5.9" y="4.6" width="2.0" height="2.4" rx="0.4"/><rect x="24.1" y="4.6" width="2.0" height="2.4" rx="0.4"/>
+    <rect x="5.9" y="9.4" width="2.0" height="2.4" rx="0.4"/><rect x="24.1" y="9.4" width="2.0" height="2.4" rx="0.4"/>
+    <rect x="5.9" y="14.2" width="2.0" height="2.4" rx="0.4"/><rect x="24.1" y="14.2" width="2.0" height="2.4" rx="0.4"/>
+    <rect x="5.9" y="19.0" width="2.0" height="2.4" rx="0.4"/><rect x="24.1" y="19.0" width="2.0" height="2.4" rx="0.4"/>
+    <rect x="5.9" y="23.8" width="2.0" height="2.4" rx="0.4"/><rect x="24.1" y="23.8" width="2.0" height="2.4" rx="0.4"/>
+  </g>
+  <!-- Top film frame: crimson-amber sunset hills -->
+  <rect x="9.4" y="4.6" width="13.2" height="9.8" rx="0.6" fill="url(#sceneWarm)"/>
+  <circle cx="19.2" cy="7.6" r="1.5" fill="#ffffff" fill-opacity="0.9"/>
+  <polygon points="9.4,14.4 13.8,9.4 17.6,12.8 19.8,10.6 22.6,14.4" fill="#1e293b"/>
+  <!-- Bottom film frame: bright cyan-mint alpine daylight hills -->
+  <rect x="9.4" y="17.2" width="13.2" height="9.8" rx="0.6" fill="url(#sceneDay)"/>
+  <circle cx="13.6" cy="20.2" r="1.6" fill="#fde047"/>
+  <polygon points="9.4,27.0 13.4,23.2 17.4,25.4 20.6,21.8 22.6,27.0" fill="#15803d"/>
+  <!-- Subtle glass sheen over strip -->
+  <polygon points="4.8,3.2 27.2,3.2 27.2,11.6 4.8,15.8" fill="#ffffff" fill-opacity="0.14"/>
+</svg>

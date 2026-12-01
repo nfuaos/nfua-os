@@ -1,0 +1,23 @@
+# nfua-hwsetup: K2 package description (nfua-iso's reader; plan 2.3 step 5, 3.3). The staged files come from
+# `install.py --system --destdir DIR` (contract K1); until this file the image carried the metadata in
+# nfua-iso's config/packaging/nfua-hwsetup/ and staged the repo by a copy.
+[package]
+name = "nfua-hwsetup"
+summary = "Hardware-scaled system defaults for NFUA OS"
+description = """Writes the system defaults that depend on the computer: memory-scaled kernel and
+compressed swap settings, the graphics driver conditions and first-boot check, the boot menu name
+and the wireless country.
+
+The installer runs it against the new system; it changes nothing by itself. The package also
+carries the root helper that lets Network Settings change the wireless country (bus-activated on
+request, an administrator password every time), the first-boot graphics check script, and prime-run."""
+section = "admin"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-gi", "gir1.2-glib-2.0"]
+recommends = ["polkitd", "iw"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+main = "nfua_hwsetup/__init__.py"

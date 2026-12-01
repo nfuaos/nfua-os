@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- nfua-install (App Installer). Installed by nfua-install's install.py helper step, removed by its undo. -->
+<policyconfig>
+  <vendor>NFUA OS</vendor>
+  <icon_name>nfua-install</icon_name>
+  <action id="io.github.nfuaos.install.refresh">
+    <description>Check for updates</description>
+    <message>App Installer: authentication is required to download the lists of available updates</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+  <action id="io.github.nfuaos.install.change">
+    <description>Install, remove or update software</description>
+    <message>App Installer: authentication is required to install, remove or update software</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+  <action id="io.github.nfuaos.install.auto">
+    <description>Change automatic updates</description>
+    <message>App Installer: authentication is required to change automatic updates</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=io.github.nfuaos.ChargeLimit1
+Exec=/usr/bin/python3 -I -B /usr/local/libexec/nfua-settings/nfua-settings-chargelimit-helper
+User=root

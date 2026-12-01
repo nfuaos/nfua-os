@@ -1,0 +1,21 @@
+# packaging/package.toml of NFUA Startup (contract K2). The files come from `install.py --system --destdir DIR`.
+# Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-startup"
+summary = "Switch the desktop's own sign-in items on and off"
+description = """NFUA Startup lists the things the NFUA desktop starts at sign-in (its residents,
+helpers and tray programs, the packaged entries of the NFUA session included) with a check box
+each, what each one costs and what turning it off means. Off is reversible: a packaged entry gets
+a Hidden=true copy in the user's own autostart folder, a user unit is disabled, every changed file
+is backed up first. Session profiles (Full, Low-RAM, Headless server) switch a whole set at once;
+the NFUA session applies Low-RAM by itself once on computers with 4.5 GB of memory or less
+(nfua-startup --profile apply low-ram --yes). A login check re-applies saved choices."""
+section = "utils"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0", "systemd"]
+recommends = []
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

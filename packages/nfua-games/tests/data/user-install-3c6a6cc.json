@@ -1,0 +1,138 @@
+{
+ "base": "3c6a6cc",
+ "rows": [
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-games\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-games.png\ninstalled <home>/.local/share/applications/nfua-games.desktop\ninstalled <home>/.local/share/kio/servicemenus/nfua-games-install.desktop\ninstalled <home>/.config/autostart/nfua-games.desktop\n",
+   [],
+   {
+    ".config/autostart/nfua-games.desktop": "mode 644\n[Desktop Entry]\nType=Application\nNoDisplay=true\nStartupNotify=false\nOnlyShowIn=XFCE;\nName=Game Library: Steam setup\nExec=<home>/.local/bin/nfua-games --steam-watch --start\nComment=Sets up newly installed Steam games when Steam is closed (only when switched on; ends at once otherwise)\n",
+    ".config/nfua/games/install-state.json": "mode 664\n{\n \"files\": {\n  \"<home>/.local/bin/nfua-games\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/applications/nfua-games.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/kio/servicemenus/nfua-games-install.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.config/autostart/nfua-games.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  }\n }\n}",
+    ".local/bin/nfua-games": "mode 755\n#!/bin/sh\nexec env NFUA_COMMON=<lib> /usr/bin/python3 <tree>/run.py \"$@\"\n",
+    ".local/share/applications/nfua-games.desktop": "mode 644\n[Desktop Entry]\nType=Application\nName=Game Library\nGenericName=Game launcher\nComment=All your games in one place: Steam and the games folder, with Game Mode, presets and the performance overlay per game\nExec=<home>/.local/bin/nfua-games %f\nIcon=nfua-games\nTerminal=false\nStartupWMClass=nfua-games\nCategories=Game;Qt;\nKeywords=games;library;steam;proton;launcher;play;prefix;wine;setup;install;\nMimeType=application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-ms-ne-executable;application/x-msi;\n",
+    ".local/share/icons/hicolor/128x128/apps/nfua-games.png": "png 128x128 mode 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-games.png": "png 16x16 mode 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-games.png": "png 24x24 mode 644",
+    ".local/share/icons/hicolor/256x256/apps/nfua-games.png": "png 256x256 mode 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-games.png": "png 32x32 mode 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-games.png": "png 48x48 mode 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-games.png": "png 64x64 mode 644",
+    ".local/share/kio/servicemenus/nfua-games-install.desktop": "mode 644\n[Desktop Entry]\nType=Service\nMimeType=application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-ms-ne-executable;application/x-msi;\nTryExec=<home>/.local/bin/nfua-games\nIcon=nfua-games\nX-KDE-MaxNumberOfUrls=1\nActions=installGame;runOnce;\n\n[Desktop Action installGame]\nName=Install with Game Library\nIcon=nfua-games\nExec=<home>/.local/bin/nfua-games --open --mode install %f\n\n[Desktop Action runOnce]\nName=Run once with Game Library\nIcon=nfua-games\nExec=<home>/.local/bin/nfua-games --open --mode run-once %f\n"
+   }
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-games\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-games.png\ninstalled <home>/.local/share/applications/nfua-games.desktop\ninstalled <home>/.local/share/kio/servicemenus/nfua-games-install.desktop\ninstalled <home>/.config/autostart/nfua-games.desktop\n",
+   [],
+   {
+    ".config/autostart/nfua-games.desktop": "mode 644\n[Desktop Entry]\nType=Application\nNoDisplay=true\nStartupNotify=false\nOnlyShowIn=XFCE;\nName=Game Library: Steam setup\nExec=<home>/.local/bin/nfua-games --steam-watch --start\nComment=Sets up newly installed Steam games when Steam is closed (only when switched on; ends at once otherwise)\n",
+    ".config/nfua/games/install-state.json": "mode 664\n{\n \"files\": {\n  \"<home>/.local/bin/nfua-games\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/applications/nfua-games.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/kio/servicemenus/nfua-games-install.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.config/autostart/nfua-games.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  }\n }\n}",
+    ".local/bin/nfua-games": "mode 755\n#!/bin/sh\nexec env NFUA_COMMON=<lib> /usr/bin/python3 <tree>/run.py \"$@\"\n",
+    ".local/share/applications/nfua-games.desktop": "mode 644\n[Desktop Entry]\nType=Application\nName=Game Library\nGenericName=Game launcher\nComment=All your games in one place: Steam and the games folder, with Game Mode, presets and the performance overlay per game\nExec=<home>/.local/bin/nfua-games %f\nIcon=nfua-games\nTerminal=false\nStartupWMClass=nfua-games\nCategories=Game;Qt;\nKeywords=games;library;steam;proton;launcher;play;prefix;wine;setup;install;\nMimeType=application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-ms-ne-executable;application/x-msi;\n",
+    ".local/share/icons/hicolor/128x128/apps/nfua-games.png": "png 128x128 mode 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-games.png": "png 16x16 mode 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-games.png": "png 24x24 mode 644",
+    ".local/share/icons/hicolor/256x256/apps/nfua-games.png": "png 256x256 mode 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-games.png": "png 32x32 mode 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-games.png": "png 48x48 mode 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-games.png": "png 64x64 mode 644",
+    ".local/share/kio/servicemenus/nfua-games-install.desktop": "mode 644\n[Desktop Entry]\nType=Service\nMimeType=application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-ms-ne-executable;application/x-msi;\nTryExec=<home>/.local/bin/nfua-games\nIcon=nfua-games\nX-KDE-MaxNumberOfUrls=1\nActions=installGame;runOnce;\n\n[Desktop Action installGame]\nName=Install with Game Library\nIcon=nfua-games\nExec=<home>/.local/bin/nfua-games --open --mode install %f\n\n[Desktop Action runOnce]\nName=Run once with Game Library\nIcon=nfua-games\nExec=<home>/.local/bin/nfua-games --open --mode run-once %f\n"
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "installed  <home>/.local/bin/nfua-games\ninstalled  <home>/.local/share/icons/hicolor/16x16/apps/nfua-games.png\ninstalled  <home>/.local/share/icons/hicolor/24x24/apps/nfua-games.png\ninstalled  <home>/.local/share/icons/hicolor/32x32/apps/nfua-games.png\ninstalled  <home>/.local/share/icons/hicolor/48x48/apps/nfua-games.png\ninstalled  <home>/.local/share/icons/hicolor/64x64/apps/nfua-games.png\ninstalled  <home>/.local/share/icons/hicolor/128x128/apps/nfua-games.png\ninstalled  <home>/.local/share/icons/hicolor/256x256/apps/nfua-games.png\ninstalled  <home>/.local/share/applications/nfua-games.desktop\ninstalled  <home>/.local/share/kio/servicemenus/nfua-games-install.desktop\ninstalled  <home>/.config/autostart/nfua-games.desktop\n",
+   [],
+   {
+    ".config/autostart/nfua-games.desktop": "mode 644\n[Desktop Entry]\nType=Application\nNoDisplay=true\nStartupNotify=false\nOnlyShowIn=XFCE;\nName=Game Library: Steam setup\nExec=<home>/.local/bin/nfua-games --steam-watch --start\nComment=Sets up newly installed Steam games when Steam is closed (only when switched on; ends at once otherwise)\n",
+    ".config/nfua/games/install-state.json": "mode 664\n{\n \"files\": {\n  \"<home>/.local/bin/nfua-games\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/applications/nfua-games.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/kio/servicemenus/nfua-games-install.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.config/autostart/nfua-games.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  }\n }\n}",
+    ".local/bin/nfua-games": "mode 755\n#!/bin/sh\nexec env NFUA_COMMON=<lib> /usr/bin/python3 <tree>/run.py \"$@\"\n",
+    ".local/share/applications/nfua-games.desktop": "mode 644\n[Desktop Entry]\nType=Application\nName=Game Library\nGenericName=Game launcher\nComment=All your games in one place: Steam and the games folder, with Game Mode, presets and the performance overlay per game\nExec=<home>/.local/bin/nfua-games %f\nIcon=nfua-games\nTerminal=false\nStartupWMClass=nfua-games\nCategories=Game;Qt;\nKeywords=games;library;steam;proton;launcher;play;prefix;wine;setup;install;\nMimeType=application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-ms-ne-executable;application/x-msi;\n",
+    ".local/share/icons/hicolor/128x128/apps/nfua-games.png": "png 128x128 mode 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-games.png": "png 16x16 mode 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-games.png": "png 24x24 mode 644",
+    ".local/share/icons/hicolor/256x256/apps/nfua-games.png": "png 256x256 mode 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-games.png": "png 32x32 mode 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-games.png": "png 48x48 mode 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-games.png": "png 64x64 mode 644",
+    ".local/share/kio/servicemenus/nfua-games-install.desktop": "mode 644\n[Desktop Entry]\nType=Service\nMimeType=application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-ms-ne-executable;application/x-msi;\nTryExec=<home>/.local/bin/nfua-games\nIcon=nfua-games\nX-KDE-MaxNumberOfUrls=1\nActions=installGame;runOnce;\n\n[Desktop Action installGame]\nName=Install with Game Library\nIcon=nfua-games\nExec=<home>/.local/bin/nfua-games --open --mode install %f\n\n[Desktop Action runOnce]\nName=Run once with Game Library\nIcon=nfua-games\nExec=<home>/.local/bin/nfua-games --open --mode run-once %f\n"
+   }
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-games\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-games.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-games.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-games.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-games.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-games.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-games.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-games.png\nremoved <home>/.local/share/applications/nfua-games.desktop\nremoved <home>/.local/share/kio/servicemenus/nfua-games-install.desktop\nremoved <home>/.config/autostart/nfua-games.desktop\n",
+   [],
+   {}
+  ],
+  [
+   [
+    "--status"
+   ],
+   1,
+   "not installed\n",
+   [],
+   {}
+  ],
+  [
+   [
+    "--no-file-types"
+   ],
+   0,
+   "installed <home>/.local/bin/nfua-games\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-games.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-games.png\ninstalled <home>/.local/share/applications/nfua-games.desktop\ninstalled <home>/.config/autostart/nfua-games.desktop\n",
+   [],
+   {
+    ".config/autostart/nfua-games.desktop": "mode 644\n[Desktop Entry]\nType=Application\nNoDisplay=true\nStartupNotify=false\nOnlyShowIn=XFCE;\nName=Game Library: Steam setup\nExec=<home>/.local/bin/nfua-games --steam-watch --start\nComment=Sets up newly installed Steam games when Steam is closed (only when switched on; ends at once otherwise)\n",
+    ".config/nfua/games/install-state.json": "mode 664\n{\n \"files\": {\n  \"<home>/.local/bin/nfua-games\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-games.png\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.local/share/applications/nfua-games.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  },\n  \"<home>/.config/autostart/nfua-games.desktop\": {\n   \"before\": {\n    \"kind\": \"absent\"\n   },\n   \"ours\": \"<sha256>\"\n  }\n }\n}",
+    ".local/bin/nfua-games": "mode 755\n#!/bin/sh\nexec env NFUA_COMMON=<lib> /usr/bin/python3 <tree>/run.py \"$@\"\n",
+    ".local/share/applications/nfua-games.desktop": "mode 644\n[Desktop Entry]\nType=Application\nName=Game Library\nGenericName=Game launcher\nComment=All your games in one place: Steam and the games folder, with Game Mode, presets and the performance overlay per game\nExec=<home>/.local/bin/nfua-games\nIcon=nfua-games\nTerminal=false\nStartupWMClass=nfua-games\nCategories=Game;Qt;\nKeywords=games;library;steam;proton;launcher;play;prefix;wine;setup;install;\n",
+    ".local/share/icons/hicolor/128x128/apps/nfua-games.png": "png 128x128 mode 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-games.png": "png 16x16 mode 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-games.png": "png 24x24 mode 644",
+    ".local/share/icons/hicolor/256x256/apps/nfua-games.png": "png 256x256 mode 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-games.png": "png 32x32 mode 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-games.png": "png 48x48 mode 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-games.png": "png 64x64 mode 644"
+   }
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-games\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-games.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-games.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-games.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-games.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-games.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-games.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-games.png\nremoved <home>/.local/share/applications/nfua-games.desktop\nremoved <home>/.config/autostart/nfua-games.desktop\n",
+   [],
+   {}
+  ],
+  [
+   [
+    "--bogus"
+   ],
+   2,
+   "",
+   [
+    "usage: install.py [--undo | --status] [--no-file-types]"
+   ],
+   {}
+  ]
+ ],
+ "standin_calls": [
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications",
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications",
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications",
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications",
+  "gtk-update-icon-cache -f -t -q <home>/.local/share/icons/hicolor",
+  "update-desktop-database -q <home>/.local/share/applications"
+ ]
+}

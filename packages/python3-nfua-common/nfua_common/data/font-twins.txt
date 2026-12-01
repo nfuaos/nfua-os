@@ -1,0 +1,16 @@
+# Free metric-compatible stand-ins (nfua_common.fonts, 0.2.0): when the family a user chose for a
+# role is not installed, the first INSTALLED family of its row is used (same advance widths, so
+# texts keep their length). Then the role's free default, then fontconfig's generic name.
+# Change it only through the library chat.
+#
+# chosen family      | stand-ins, best first                | metric match / licence / Ubuntu package
+Arial                | Liberation Sans, Arimo               # exact metrics; OFL; fonts-liberation2 (Arimo: fonts-croscore)
+Helvetica            | Liberation Sans, Arimo               # exact metrics (Arial's); OFL
+Segoe UI             | Selawik                              # metric-compatible by design; OFL; not in the archive: our nfua-fonts package
+Times New Roman      | Liberation Serif, Tinos              # exact metrics; OFL; fonts-liberation2
+Courier New          | Liberation Mono, Cousine             # exact metrics; OFL; fonts-liberation2
+Consolas             | Cascadia Mono                        # same 0.55 em advance, not identical glyph boxes; OFL; fonts-cascadia-code
+Tahoma               | Wine Tahoma, DejaVu Sans             # Wine Tahoma: metric clone, LGPL 2.1+, fonts-wine; DejaVu Sans: close, not exact
+Verdana              | DejaVu Sans                          # close (Vera design), not metric-exact; no free exact clone known; fonts-dejavu-core
+Calibri              | Carlito                              # exact metrics; OFL; fonts-crosextra-carlito (0.2.11)
+Cambria              | Caladea                              # exact metrics; Apache 2.0; fonts-crosextra-caladea (0.2.11)

@@ -1,0 +1,23 @@
+# packaging/package.toml of Search (contract K2). Staged by `install.py --system --destdir DIR`.
+[package]
+name = "nfua-search"
+summary = "Desktop search: file index service, search flyout and indexing settings"
+description = """Search finds apps, settings pages, files and text inside documents as you type.
+
+The index service (searchd, a user unit) keeps an index of file names and contents up to date
+with live file events and answers the search flyout (Super+S), the start menu and the file
+manager. The NFUA session starts it at sign-in from its own autostart entry; it is never
+enabled for every sign-in. Search settings chooses what is indexed."""
+section = "utils"
+architecture = "amd64"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "qt6-svg-plugins", "libc6", "systemd"]
+# util-linux (ionice for the indexer) is Essential: always installed, never listed (lintian)
+recommends = ["poppler-utils", "catdoc", "libglib2.0-bin", "xdg-utils", "nfua-explorer",
+              "nfua-startmenu"]
+suggests = ["7zip"]
+version = "auto"
+
+[[hotkey]]
+key = "<Super>s"
+command = "nfua-search"
+startup_notify = false

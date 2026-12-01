@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- win10sysprop (System Properties, sysdm.cpl). Installed by win10sysprop's install.py,
+     removed by install.py undo. -->
+<policyconfig>
+  <vendor>win10sysprop</vendor>
+  <icon_name>computer</icon_name>
+
+  <action id="org.win10shell.sysprop.read">
+    <description>Read the boot menu and the backups of System Properties</description>
+    <message>Authentication is required to read the boot menu</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.win10shell.sysprop.system-env">
+    <description>Change the system environment variables</description>
+    <message>System Properties: authentication is required to change the system environment variables (/etc/environment)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.win10shell.sysprop.system-env-risky">
+    <description>Change a protected system environment variable</description>
+    <message>System Properties: authentication is required to change a protected system environment variable (/etc/environment)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.win10shell.sysprop.boot">
+    <description>Change the default operating system and the boot menu time</description>
+    <message>System Properties: authentication is required to change the boot menu (/etc/default/grub, update-grub)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.win10shell.sysprop.hostname">
+    <description>Rename this computer</description>
+    <message>System Properties: authentication is required to rename this computer (/etc/hostname, /etc/hosts)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.win10shell.sysprop.hostname-tidy">
+    <description>Remove the old computer name from /etc/hosts</description>
+    <message>System Properties: authentication is required to remove the old computer name from /etc/hosts</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="org.win10shell.sysprop.restore">
+    <description>Put back a backup made by System Properties</description>
+    <message>System Properties: authentication is required to put a backup of a system file back</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+  <action id="org.win10shell.sysprop.probe">
+    <description>Look for other operating systems (os-prober)</description>
+    <message>System Properties: authentication is required to look for other operating systems (os-prober mounts the other partitions read-only)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

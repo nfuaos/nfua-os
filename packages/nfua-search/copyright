@@ -1,0 +1,136 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: nfua-search
+
+Files: *
+Copyright: 2026 NoobFromUA
+License: Unlicense
+Comment: NFUA code (all of it is released under the Unlicense).
+
+Files: icons/app/app-search.svg
+       icons/app/app-search_128.png
+       icons/app/app-search_16.png
+       icons/app/app-search_192.png
+       icons/app/app-search_20.png
+       icons/app/app-search_24.png
+       icons/app/app-search_256.png
+       icons/app/app-search_32.png
+       icons/app/app-search_40.png
+       icons/app/app-search_48.png
+       icons/app/app-search_64.png
+       icons/app/app-search_96.png
+       icons/search-taskbar-light_12.png
+       icons/search-taskbar-light_13.png
+       icons/search-taskbar-light_14.png
+       icons/search-taskbar-light_15.png
+       icons/search-taskbar-light_16.png
+       icons/search-taskbar-light_17.png
+       icons/search-taskbar-light_18.png
+       icons/search-taskbar-light_19.png
+       icons/search-taskbar-light_20.png
+       icons/search-taskbar-light_21.png
+       icons/search-taskbar-light_22.png
+       icons/search-taskbar-light_23.png
+       icons/search-taskbar-light_24.png
+       icons/search-taskbar-light_25.png
+       icons/search-taskbar-light_26.png
+       icons/search-taskbar-light_27.png
+       icons/search-taskbar-light_28.png
+       icons/search-taskbar-light_29.png
+       icons/search-taskbar-light_30.png
+       icons/search-taskbar-light_31.png
+       icons/search-taskbar-light_32.png
+       icons/search-taskbar-light_33.png
+       icons/search-taskbar-light_34.png
+       icons/search-taskbar-light_35.png
+       icons/search-taskbar-light_36.png
+       icons/search-taskbar-light_37.png
+       icons/search-taskbar-light_38.png
+       icons/search-taskbar-light_39.png
+       icons/search-taskbar-light_40.png
+       icons/search-taskbar-light_41.png
+       icons/search-taskbar-light_42.png
+       icons/search-taskbar-light_43.png
+       icons/search-taskbar-light_44.png
+       icons/search-taskbar-light_45.png
+       icons/search-taskbar-light_46.png
+       icons/search-taskbar-light_47.png
+       icons/search-taskbar-light_48.png
+       icons/search-taskbar-light_56.png
+       icons/search-taskbar-light_64.png
+       icons/search-taskbar-light_72.png
+       icons/search-taskbar-light_80.png
+       icons/search-taskbar-light_96.png
+       icons/search-taskbar_12.png
+       icons/search-taskbar_13.png
+       icons/search-taskbar_14.png
+       icons/search-taskbar_15.png
+       icons/search-taskbar_16.png
+       icons/search-taskbar_17.png
+       icons/search-taskbar_18.png
+       icons/search-taskbar_19.png
+       icons/search-taskbar_20.png
+       icons/search-taskbar_21.png
+       icons/search-taskbar_22.png
+       icons/search-taskbar_23.png
+       icons/search-taskbar_24.png
+       icons/search-taskbar_25.png
+       icons/search-taskbar_26.png
+       icons/search-taskbar_27.png
+       icons/search-taskbar_28.png
+       icons/search-taskbar_29.png
+       icons/search-taskbar_30.png
+       icons/search-taskbar_31.png
+       icons/search-taskbar_32.png
+       icons/search-taskbar_33.png
+       icons/search-taskbar_34.png
+       icons/search-taskbar_35.png
+       icons/search-taskbar_36.png
+       icons/search-taskbar_37.png
+       icons/search-taskbar_38.png
+       icons/search-taskbar_39.png
+       icons/search-taskbar_40.png
+       icons/search-taskbar_41.png
+       icons/search-taskbar_42.png
+       icons/search-taskbar_43.png
+       icons/search-taskbar_44.png
+       icons/search-taskbar_45.png
+       icons/search-taskbar_46.png
+       icons/search-taskbar_47.png
+       icons/search-taskbar_48.png
+       icons/search-taskbar_56.png
+       icons/search-taskbar_64.png
+       icons/search-taskbar_72.png
+       icons/search-taskbar_80.png
+       icons/search-taskbar_96.png
+Copyright: 2026 NoobFromUA
+License: CC0-1.0
+Comment: NFUA art: icons from the user's own sets, the NFUA logo and artwork.
+ Provenance: Apps & Admin Tools: PROVENANCE.md not found
+
+License: CC0-1.0
+ To the extent possible under law, the person who associated CC0 with this work has waived all
+ copyright and related or neighboring rights to this work, worldwide.
+ .
+ On Debian systems, the complete text of the CC0 1.0 Universal license can be found in
+ `/usr/share/common-licenses/CC0-1.0'. Online: <https://creativecommons.org/publicdomain/zero/1.0/legalcode>
+
+License: Unlicense
+ This is free and unencumbered software released into the public domain.
+ .
+ Anyone is free to copy, modify, publish, use, compile, sell, or distribute this software, either in
+ source code form or as a compiled binary, for any purpose, commercial or non-commercial, and by any
+ means.
+ .
+ In jurisdictions that recognize copyright laws, the author or authors of this software dedicate any
+ and all copyright interest in the software to the public domain. We make this dedication for the
+ benefit of the public at large and to the detriment of our heirs and successors. We intend this
+ dedication to be an overt act of relinquishment in perpetuity of all present and future rights to
+ this software under copyright law.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+ NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ .
+ For more information, please refer to <https://unlicense.org/>

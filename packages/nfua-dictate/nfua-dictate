@@ -1,0 +1,329 @@
+#!/usr/bin/python3
+"""nfua-dictate: fast client of Dictation (Super+H or Scroll Lock runs it: the `keys` setting).
+
+    nfua-dictate [--toggle]    start recording into the active window; again = stop and paste
+    nfua-dictate --flush       paste what was said so far, keep recording
+    nfua-dictate --status      settings + the daemon's state (JSON; "daemon": its own answer)
+    nfua-dictate --get KEY / --set KEY VALUE / --set K1=V1 K2=V2   the settings (settings.py: model,
+                               language, idle_s, beam_size, best_of, clip_restore_ms, log_text, flush_keys)
+    nfua-dictate --keys [--json]  the settings table (key, values, default, meaning; --json: for editors);
+                               no display, no daemon
+    nfua-dictate --stop        stop recording and paste the rest
+    nfua-dictate --quit        end the daemon (frees the GPU memory at once)
+    nfua-dictate --restart     end it and start a fresh one
+    nfua-dictate --again       transcribe the last recording once more (louder, no speech filter) and paste it
+                               into the active window; the audio is kept in memory only, until the daemon
+                               unloads (10 min after a recording that gave nothing)
+    nfua-dictate --paste-last  paste the last recording's text again into the active window
+    nfua-dictate --type TEXT   put TEXT into the active window the way dictation does (Voice Commands'
+                               "type ..."); no daemon, no model. Never from an agent session on the real display
+    nfua-dictate --logs        the log files, their size and how many lines hold dictated text (JSON)
+    nfua-dictate --forget-log  delete the log files (also the old-named one); the log keeps no dictated
+                               text since 2026-11-19, older lines may. Never from an agent session in
+                               the real home.
+    nfua-dictate --speech-engine [--cpu] [--plan]
+                               install the shared speech engine (~/.local/share/nfua/speech/venv) and
+                               models in user space on demand; refused from an agent session (--plan shows
+                               the steps).
+"""
+
+import fcntl
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+
+BASE_DIR = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BASE_DIR)
+import wire  # noqa: E402  (first: finds the library)
+
+DAEMON_PY = os.path.join(BASE_DIR, "dictated.py")
+VENV_PY = wire.venv_python()
+
+
+def _runtime_dir() -> str:
+    return wire.runtime_dir()
+
+
+def _sock_path() -> str:
+    return wire.sock_path()
+
+
+def _send(cmd: str, timeout: float = 30.0) -> dict:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    sock.connect(_sock_path())
+    try:
+        sock.sendall((cmd + "\n").encode("utf-8"))
+        chunks = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+            if b"\n" in data:
+                break
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        return json.loads(raw) if raw else {"ok": False, "error": "empty reply"}
+    finally:
+        sock.close()
+
+
+def _start_daemon() -> None:
+    systemd_sock = os.path.join(_runtime_dir(), "systemd", "private")
+    if os.path.exists(systemd_sock):
+        subprocess.run(
+            ["systemctl", "--user", "reset-failed", wire.APP + ".service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        res = subprocess.run(
+            ["systemd-run", "--user", "--collect", "--unit=" + wire.APP, VENV_PY, DAEMON_PY],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode == 0:
+            return
+    subprocess.Popen(
+        [VENV_PY, DAEMON_PY],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _show_osd_error(msg: str) -> None:
+    if wire.env("NO_OSD") == "1" or not os.environ.get("DISPLAY"):
+        return
+    try:
+        p = subprocess.Popen(
+            ["/usr/bin/python3", os.path.join(BASE_DIR, "osd.py")],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            text=True, start_new_session=True,
+        )
+        if p.stdin:
+            p.stdin.write("error " + msg.replace("\n", " ") + "\n")
+            p.stdin.close()
+    except OSError:
+        pass
+
+
+def _ensure_daemon() -> None:
+    if os.path.exists(_sock_path()):
+        try:
+            _send("status", timeout=1.0)
+            return
+        except OSError:
+            pass
+
+    if not os.path.exists(VENV_PY):
+        msg = "Speech engine not installed yet. Run: nfua-dictate --speech-engine"
+        _show_osd_error(msg)
+        raise RuntimeError(msg)
+
+    _start_daemon()
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if os.path.exists(_sock_path()):
+            try:
+                _send("status", timeout=1.0)
+                return
+            except OSError:
+                pass
+        time.sleep(0.05)
+    raise RuntimeError("the dictation daemon did not start in time")
+
+
+def _debounce_ok() -> bool:
+    lock_path = f"/dev/shm/{wire.APP}_{os.getuid()}.lock"
+    stamp_path = f"/dev/shm/{wire.APP}_{os.getuid()}.stamp"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return False
+
+    now = time.monotonic()
+    try:
+        with open(stamp_path, "r", encoding="utf-8") as f:
+            last = float(f.read().strip() or "0")
+    except (OSError, ValueError):
+        last = 0.0
+
+    if now - last < 0.35:
+        os.close(fd)
+        return False
+
+    try:
+        with open(stamp_path, "w", encoding="utf-8") as f:
+            f.write(f"{now:.6f}")
+    except OSError:
+        pass
+    os.close(fd)
+    return True
+
+
+def _log_files() -> list:
+    base = wire.log_path()
+    return [p for p in [base, base + ".1"] + wire.old_log_paths() if os.path.exists(p)]
+
+
+def _text_lines(path: str) -> int:
+    """Lines that quote dictated text or a window title (the old log format)."""
+    import re
+    pat = re.compile(r"(Transcribed \([^)]*\): ['\"])|(title=['\"])")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return sum(1 for line in f if pat.search(line))
+    except OSError:
+        return 0
+
+
+def _logs() -> int:
+    print(json.dumps({p: {"bytes": os.path.getsize(p), "text_lines": _text_lines(p)} for p in _log_files()}, indent=1))
+    return 0
+
+
+def _forget_log() -> int:
+    from nfua_common import automation, restart
+    real_home = restart.real_home()
+    agent = automation.in_environ() or os.environ.get("NFUA_HARNESS")
+    if agent and os.path.realpath(os.path.expanduser("~")) == os.path.realpath(real_home):
+        print(f"nfua-dictate: --forget-log is the user's own action; not from an {automation.label()} in the real home",
+              file=sys.stderr)
+        return 1
+    gone = []
+    for p in _log_files():
+        try:
+            os.unlink(p)
+            gone.append(p)
+        except OSError as exc:
+            print(f"nfua-dictate: {p}: {exc}", file=sys.stderr)
+    print(json.dumps({"removed": gone}))
+    return 0
+
+
+def main() -> int:
+    arg = sys.argv[1] if len(sys.argv) > 1 else "toggle"
+
+    if arg == "--type":
+        from nfua_common import automation
+        text = " ".join(sys.argv[2:])
+        if not text:
+            print("nfua-dictate: --type needs the text", file=sys.stderr)
+            return 2
+        agent = automation.in_environ()
+        if agent and os.environ.get("DISPLAY", "") in (":0", ":0.0"):
+            print(f"nfua-dictate: --type writes into the real desktop; not from an {automation.label()}", file=sys.stderr)
+            return 1
+        import paste
+        paste.Paster().paste(text, None)
+        print(json.dumps({"ok": True, "chars": len(text)}))
+        return 0
+
+    if arg == "--speech-engine":
+        import speech_engine
+        return speech_engine.run(sys.argv[2:], prog="nfua-dictate --speech-engine")
+
+    if arg == "--logs":
+        return _logs()
+    if arg == "--forget-log":
+        return _forget_log()
+
+    if arg in ("--status", "--get", "--set", "--keys"):
+        import settings
+        from nfua_common import automation, cli
+        agent = automation.in_environ() or os.environ.get("NFUA_HARNESS")
+        if arg == "--set" and agent and not wire.env("CONFIG_TEST"):
+            print(f"nfua-dictate: an {automation.label()} or a test harness never changes your settings", file=sys.stderr)
+            return 1
+
+        def daemon():
+            try:
+                st = _send("status", timeout=2.0)
+            except OSError:
+                st = {"ok": False, "running": False}
+            return {"daemon": st}
+        return cli.run_hooks(sys.argv[1:], wire.APP, settings.KEYS, None, settings.settings_file(), stopped=daemon,
+                             strict=True, write=settings.write, write_many=settings.write_many)
+    if arg == "status":
+        try:
+            print(json.dumps(_send("status", timeout=2.0)))
+            return 0
+        except OSError:
+            print(json.dumps({"ok": False, "running": False}))
+            return 1
+
+    if arg in ("--quit", "quit"):
+        try:
+            print(json.dumps(_send("quit", timeout=2.0)))
+        except OSError:
+            pass
+        return 0
+
+    if arg in ("--stop", "stop"):
+        print(json.dumps(_send("stop", timeout=600.0)))
+        return 0
+
+    if arg in ("--again", "again", "--paste-last", "paste-last"):
+        try:
+            resp = _send(arg.lstrip("-"), timeout=600.0)
+        except OSError:
+            print(json.dumps({"ok": False, "error": "no recording kept (the daemon is not running)"}))
+            return 1
+        print(json.dumps(resp))
+        return 0 if resp.get("ok") else 1
+
+    if arg in ("--flush", "flush"):
+        print(json.dumps(_send("flush", timeout=10.0)))
+        return 0
+
+    if arg in ("--restart", "restart"):
+        from nfua_common import automation
+        if automation.in_environ(os.environ) and not wire.env("SOCK"):
+            print("nfua-dictate: --restart starts the real dictation daemon; use a test socket ($NFUA_DICTATE_SOCK)",
+                  file=sys.stderr)
+            return 2
+        try:
+            _send("quit", timeout=2.0)
+            time.sleep(0.3)
+        except OSError:
+            pass
+        try:
+            _ensure_daemon()
+            print(json.dumps(_send("status", timeout=2.0)))
+            return 0
+        except RuntimeError as exc:
+            print(f"nfua-dictate: {exc}", file=sys.stderr)
+            return 1
+
+    if arg in ("--toggle", "toggle"):
+        from nfua_common import automation
+        if automation.in_environ(os.environ) and not wire.env("SOCK"):
+            print("nfua-dictate: --toggle listens on the real microphone; use a test socket ($NFUA_DICTATE_SOCK)",
+                  file=sys.stderr)
+            return 2
+        if not _debounce_ok():
+            return 0
+        try:
+            _ensure_daemon()
+            resp = _send("toggle", timeout=600.0)
+        except RuntimeError as exc:
+            print(f"nfua-dictate: {exc}", file=sys.stderr)
+            return 1
+        if not resp.get("ok"):
+            print(json.dumps(resp), file=sys.stderr)
+            return 1
+        return 0
+
+    print(f"Usage: {sys.argv[0]} [--toggle|--flush|--status|--get KEY|--set KEY VALUE|--keys|--stop|--quit|--restart|--again|--paste-last|--type TEXT|--logs|--forget-log|--speech-engine]",
+          file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

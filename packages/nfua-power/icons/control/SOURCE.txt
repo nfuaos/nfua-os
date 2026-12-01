@@ -1,0 +1,14 @@
+# The user's icon set "Control Panel", icon cp-control-panel (NFUA art, CC0 1.0).
+# sha256  file  made from (relative to the set folder; no file here is resampled from another PNG)
+a4e10c4e9e22d9aeb33b37743fc2c5c3bc29abebbc08d956a3cd8eddecbd39a7  cp-control-panel_16.png  png-full/cp-control-panel_16.png
+9f712bf34aa90225ca8cdd868bd505a1bd28d95e1a066cb8653e54ca369a3d27  cp-control-panel_20.png  png-full/cp-control-panel_20.png
+ff5760b567d08db1ead7481f50d6275db91718c5dc3df6c7d2cf700c6e41ad72  cp-control-panel_24.png  png-full/cp-control-panel_24.png
+5cb57414a20f1f2948afef623ce2bd0f0030cc3e1e3475a5814d3ec1bb26d96c  cp-control-panel_32.png  png-full/cp-control-panel_32.png
+9c02fec6bf77a225e6a6c32d47bf031907df4dc250aec83a6d72f4b5a0677557  cp-control-panel_40.png  png-full/cp-control-panel_40.png
+25bbee27132794abb3e7f08cb9eb76e9dea124c0c1470411a6340916362a2226  cp-control-panel_48.png  png-full/cp-control-panel_48.png
+5cfa6e145af9810e4c6aced406273c85c6b3c3ac267092bf622e722114fed10d  cp-control-panel_64.png  png-full/cp-control-panel_64.png
+e8c4043374d9613ba8df5a997bf7529143f9d44117c4864e23a11f7a9e862597  cp-control-panel_96.png  png-full/cp-control-panel_96.png
+e35151d19044b906a8c25825669aa96aa22de81cad7eab4ac2ebabdb1f427f3b  cp-control-panel_128.png  png-full/cp-control-panel_128.png
+a50b01760c0099533114f2272d25ede3e4d2149e5936108b431d564588f931f0  cp-control-panel_192.png  png-full/cp-control-panel_192.png
+3cc44b11129af92d8daef3543832114fd3c5df97d1f444f7c53596049535be24  cp-control-panel_256.png  png-full/cp-control-panel_256.png
+ea32b132bbaa3f4a9bf17df4ca9bfcca823fce70e7738c05840762f90a1b078f  cp-control-panel.svg  svg/cp-control-panel.svg

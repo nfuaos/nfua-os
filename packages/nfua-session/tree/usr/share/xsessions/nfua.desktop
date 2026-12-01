@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=NFUA OS
+Comment=The NFUA OS desktop
+Exec=startxfce4
+TryExec=startxfce4
+DesktopNames=NFUA;XFCE
+Keywords=nfua;session;desktop;

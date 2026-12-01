@@ -1,0 +1,4 @@
+[qBittorrent]
+title=qBittorrent
+description=BitTorrent client: incoming peer connections, DHT and uTP (TCP and UDP on the listening port set in qBittorrent)
+ports=52145/tcp|52145/udp

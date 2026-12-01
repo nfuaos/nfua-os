@@ -1,0 +1,22 @@
+# packaging/package.toml of System Check (`nfua-syscheck`, contract K2). Staged by `install.py --system --destdir DIR`.
+# Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-syscheck"
+summary = "System Check: on-demand OS health diagnostics and hardware latency audit"
+description = """On-demand system health utility and optional disabled-by-default background watchdog
+for NFUA OS. Provides five manual read-only diagnostic tabs with user-confirmed 1-click fixes:
+Processes, GPU and Gaming (stuck hidden GPU processes, orphaned Wine/Proton leftovers, laptop
+wakeup drain, and read-only USB/PCIe gaming hardware path and latency audit); Graphics, Display
+and Video (driver/Vulkan/VA-API/AV1 checks, 2-tier GPU VRAM health and pattern test, and live
+HDMI/DP display link, DSC, and cable error telemetry); Audio and Network (PipeWire/Dummy Output/BT
+HFP checks, Link-Router-DNS-Internet troubleshooter, and stuck VPN DNS check); Storage, Memory
+and Packages (SMART/NVMe wear, EFI space, TRIM, read-only NTFS notice, dpkg/apt audit, and 3-tier
+RAM diagnostics with live pattern test and boot memtest86+ option); Shell Integrity and Support
+Export (nfua-shell --doctor, failed units, crash logs, and privacy-scrubbed support report)."""
+section = "utils"
+architecture = "amd64"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6"]
+recommends = ["nfua-shell", "memtest86+", "libdrm-common"]
+suggests = ["smartmontools", "ddcutil", "vainfo", "pulseaudio-utils", "wireplumber"]
+version = "auto"
+main = "nfua_syscheck/__init__.py"

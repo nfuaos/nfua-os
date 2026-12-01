@@ -1,0 +1,196 @@
+{
+ "format": 1,
+ "app": "diskmgmt",
+ "root": "..",
+ "slots": [
+  {
+   "id": "diskmgmt.app",
+   "where": "window icon, taskbar button, menu / launcher icon and the About box of Disk Management",
+   "sizes": [
+    16,
+    20,
+    22,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/admin-diskmgmt_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools Carbon Unified/png-full/admin-diskmgmt",
+   "fallback": null,
+   "tint": false
+  },
+  {
+   "id": "diskmgmt.disk",
+   "where": "disk rows of the disk list and the disk map heads (drawn in code: icons.draw disk)",
+   "sizes": [
+    16,
+    24,
+    32
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": false
+  },
+  {
+   "id": "diskmgmt.volume",
+   "where": "volume rows of the volume list and Properties (drawn in code: icons.draw volume)",
+   "sizes": [
+    16,
+    24,
+    32
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": false
+  },
+  {
+   "id": "diskmgmt.cdrom",
+   "where": "CD / DVD drive rows (drawn in code: icons.draw cdrom)",
+   "sizes": [
+    16,
+    24,
+    32
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": false
+  },
+  {
+   "id": "diskmgmt.removable",
+   "where": "removable disk rows, e.g. USB sticks (drawn in code: icons.draw removable)",
+   "sizes": [
+    16,
+    24,
+    32
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": false
+  },
+  {
+   "id": "diskmgmt.lock",
+   "where": "padlock badge of a protected disk or volume (drawn in code: icons._lock)",
+   "sizes": [
+    8,
+    16,
+    32
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": false
+  },
+  {
+   "id": "diskmgmt.drop-down",
+   "where": "arrow of the drop-down lists in the dialogs (drawn in code: icons.down_arrow_png)",
+   "sizes": [
+    16
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "diskmgmt.tool-back",
+   "where": "toolbar button Back (drawn in code: icons.glyph back)",
+   "sizes": [
+    16,
+    24,
+    32
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "diskmgmt.tool-forward",
+   "where": "toolbar button Forward (drawn in code: icons.glyph forward)",
+   "sizes": [
+    16,
+    24,
+    32
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "diskmgmt.tool-properties",
+   "where": "toolbar button Properties (drawn in code: icons.glyph properties)",
+   "sizes": [
+    16,
+    24,
+    32
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "diskmgmt.tool-help",
+   "where": "toolbar button Help (drawn in code: icons.glyph help)",
+   "sizes": [
+    16,
+    24,
+    32
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "diskmgmt.tool-console",
+   "where": "toolbar button Show / Hide Console Tree (drawn in code: icons.glyph console)",
+   "sizes": [
+    16,
+    24,
+    32
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "diskmgmt.tool-refresh",
+   "where": "toolbar button Refresh (drawn in code: icons.glyph refresh)",
+   "sizes": [
+    16,
+    24,
+    32
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": null,
+   "tint": true
+  }
+ ]
+}

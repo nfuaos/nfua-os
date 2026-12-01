@@ -1,0 +1,16 @@
+#!/bin/sh
+# Xfce panel Action Center button: the genmon plugin runs this and shows its output.
+# Icon = unread count (D-Bus property Unseen of net.local.ActionCenter); click toggles the
+# panel. The daemon asks the panel to re-run this when the count changes
+# (xfce4-panel --plugin-event=genmon-N:refresh:bool:true), so genmon's own period can be long.
+n=$(gdbus call --session --dest net.local.ActionCenter --object-path /ActionCenter \
+      --method org.freedesktop.DBus.Properties.Get net.local.ActionCenter Unseen 2>/dev/null \
+    | sed -n 's/^(<\(uint32 \|\)\([0-9]*\)>,)$/\2/p')
+case "$n" in
+  ''|0) icon=nfua-ac-bubble; tip="No new notifications" ;;
+  [1-9]) icon=nfua-ac-bubble-$n; tip="$n new notifications" ;;
+  *) icon=nfua-ac-bubble-9plus; tip="$n new notifications" ;;
+esac
+[ "$n" = 1 ] && tip="1 new notification"
+echo "<icon>$icon</icon><iconclick>$HOME/.local/bin/nfua-actioncenter</iconclick>"
+echo "<tool>Action Center ($tip)</tool>"

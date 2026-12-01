@@ -1,0 +1,34 @@
+# packaging/package.toml of nfua-startmenu (contract K2, nfua_common 0.2.42). The staged files come from
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+
+[package]
+name = "nfua-startmenu"
+summary = "Start menu of the NFUA desktop"
+description = """A resident classic start menu that opens in a few milliseconds: pinned and most used
+programs, All Programs as category folders with hover flyouts, jump lists, a search box that
+asks the NFUA search service for programs, settings and files, the right column with the user's
+folders, Control Panel and Settings, and the power button. Programs, files and folders dropped
+on it are pinned.
+
+At sign-in it starts hidden as its own user unit; the taskbar's Start button and the Win key
+open it."""
+section = "x11"
+architecture = "all"
+version = "auto"
+depends = [
+    "python3",
+    "python3-nfua-common",
+    "python3-pyqt6",
+    "python3-xdg",
+    "systemd",
+]
+recommends = [
+    "nfua-taskbar",
+    "nfua-search",
+    "nfua-explorer",
+    "nfua-settings",
+    "nfua-run",
+    "nfua-programs",
+    "xdg-utils",
+    "xfce4-session",
+]

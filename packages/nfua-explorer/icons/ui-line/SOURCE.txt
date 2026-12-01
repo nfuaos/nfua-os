@@ -1,0 +1,8 @@
+# The user's System UI Line set (svg-tintable; their art and their choice for glyphs), copied from
+# ~/Desktop/NFUA concepts/System UI Line/svg-tintable on 2026-11-20; draw_icons.py colours and snaps them.
+# sha256  file
+486fb2149573d52975466257cb9781b3ef262fc91c231288030f00efd57e936a  act-history.svg
+63bc53bb8563a99cf2d5a297bd9ce9640213b13c3663ba6753e6073a0b4ededc  act-pin.svg
+52ead488ad70af77da6473a6bf6d9c2d2aa1abed1f9f57bd64cd755e14d37896  stat-error-disc.svg
+d0059ed4649c8be156b63218db1fb22036a5970ffc4c10e57ce5b8161dbec03a  stat-info-disc.svg
+aaefbf2aa57be25d568b3b76a831332d36cb2670d646823164158f9b3688b336  stat-warn.svg

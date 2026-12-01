@@ -1,0 +1,21 @@
+# nfua-theme: K2 package description (nfua-iso's reader; plan 2.1 / 2.3 step 5). Built from the repo
+# nfua-frames: `install.py --system --destdir DIR` draws every display scale's theme into
+# /usr/share/themes and stages the frames tool (/usr/lib/nfua/nfua-frames, /usr/bin/nfua-frames).
+[package]
+name = "nfua-theme"
+summary = "NFUA window frames for the Xfce window manager"
+description = """The window frames of NFUA OS: a dark title bar with flat minimise, maximise and close \
+buttons and a thin grey border, drawn pixel for pixel for every display scale from 100 to 300 percent \
+(themes NFUA for 200 percent and NFUA-<percent> for the others), so each scale gets crisp frames.
+
+The nfua-frames command changes the look for one user (colours, title height, border, button style, \
+rounded top corners, title font) and rebuilds that user's own copy of the theme."""
+section = "x11"
+architecture = "all"
+depends = ["python3", "python3-pil", "xfconf", "procps"]
+recommends = ["xfwm4", "python3-nfua-common", "fontconfig"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

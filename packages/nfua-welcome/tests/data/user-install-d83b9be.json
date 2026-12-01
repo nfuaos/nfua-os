@@ -1,0 +1,653 @@
+{
+ "base": "d83b9be",
+ "rows": [
+  [
+   "fresh",
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-welcome\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-welcome.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-welcome.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-welcome.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-welcome.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-welcome.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-welcome.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-welcome.png\ninstalled <home>/.local/share/applications/nfua-welcome.desktop\ninstalled <home>/.config/autostart/nfua-welcome.desktop\n",
+   {
+    ".config/autostart/nfua-welcome.desktop": [
+     "file",
+     420,
+     "817ba5f96bd5b42cb13d377b700f49e6c38b24c48a238d8cb87b803243aaf61c"
+    ],
+    ".config/nfua/welcome/install-state.json": [
+     "json",
+     {
+      "files": {
+       "<home>/.config/autostart/nfua-welcome.desktop": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/bin/nfua-welcome": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/applications/nfua-welcome.desktop": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/128x128/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/16x16/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/24x24/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/256x256/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/32x32/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/48x48/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/64x64/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       }
+      }
+     }
+    ],
+    ".local/bin/nfua-welcome": [
+     "file",
+     493,
+     "9d45c7699eaf4bfe5bf439a0129240425bd7b69e42a067ca0133202e23b5d53e"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "file",
+     436,
+     "4fea18b04d2fc6237fa76558b7e0e93345c4db47946d58b6be9b4b61cb5e505f"
+    ],
+    ".local/share/applications/nfua-welcome.desktop": [
+     "file",
+     420,
+     "62f4b2dadd961101c96a8685dc470446aedbfaa349fa04cc11b350df96b1813a"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "dc26f2da2b9bfc199b6d16c8dc904269639d8b744657de4dd2a2f860c1f2c063"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "1ce4921acb26a3c8b063621fee50bdf38efe9083717eb9477ee4e53e351f7d7b"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "88964f8aac24c54512e35abaf8444a57f45500e053300e79bba7d62e74f04697"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "dcbfdc0e9a6c31942b8011f3b03f56d3aeea6d14fd955241aea524b93fa32107"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "6667f1fc6fdc75f0b0418f90339a52c744a8ed77bee92d1f274ccfb702200ab6"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "5158225c2657dae1283fe87b4dd09552af7d53bbe107bfcebf530e6759fa21e4"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "54a246002d8a79ae2bf86bc93048dfda0a39eceb1a308430598e820c51a91f54"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "file",
+     420,
+     "810bee52ec5c0850c23ac97a6d2d2255693f2895dadc30f21057bd81dd85d2b8"
+    ]
+   }
+  ],
+  [
+   "fresh",
+   [
+    "--status"
+   ],
+   0,
+   "installed  <home>/.local/bin/nfua-welcome\ninstalled  <home>/.local/share/icons/hicolor/16x16/apps/nfua-welcome.png\ninstalled  <home>/.local/share/icons/hicolor/24x24/apps/nfua-welcome.png\ninstalled  <home>/.local/share/icons/hicolor/32x32/apps/nfua-welcome.png\ninstalled  <home>/.local/share/icons/hicolor/48x48/apps/nfua-welcome.png\ninstalled  <home>/.local/share/icons/hicolor/64x64/apps/nfua-welcome.png\ninstalled  <home>/.local/share/icons/hicolor/128x128/apps/nfua-welcome.png\ninstalled  <home>/.local/share/icons/hicolor/256x256/apps/nfua-welcome.png\ninstalled  <home>/.local/share/applications/nfua-welcome.desktop\ninstalled  <home>/.config/autostart/nfua-welcome.desktop\nmarker     none (Welcome shows at the next sign-in)\n",
+   {
+    ".config/autostart/nfua-welcome.desktop": [
+     "file",
+     420,
+     "817ba5f96bd5b42cb13d377b700f49e6c38b24c48a238d8cb87b803243aaf61c"
+    ],
+    ".config/nfua/welcome/install-state.json": [
+     "json",
+     {
+      "files": {
+       "<home>/.config/autostart/nfua-welcome.desktop": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/bin/nfua-welcome": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/applications/nfua-welcome.desktop": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/128x128/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/16x16/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/24x24/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/256x256/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/32x32/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/48x48/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/64x64/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       }
+      }
+     }
+    ],
+    ".local/bin/nfua-welcome": [
+     "file",
+     493,
+     "9d45c7699eaf4bfe5bf439a0129240425bd7b69e42a067ca0133202e23b5d53e"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "file",
+     436,
+     "4fea18b04d2fc6237fa76558b7e0e93345c4db47946d58b6be9b4b61cb5e505f"
+    ],
+    ".local/share/applications/nfua-welcome.desktop": [
+     "file",
+     420,
+     "62f4b2dadd961101c96a8685dc470446aedbfaa349fa04cc11b350df96b1813a"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "dc26f2da2b9bfc199b6d16c8dc904269639d8b744657de4dd2a2f860c1f2c063"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "1ce4921acb26a3c8b063621fee50bdf38efe9083717eb9477ee4e53e351f7d7b"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "88964f8aac24c54512e35abaf8444a57f45500e053300e79bba7d62e74f04697"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "dcbfdc0e9a6c31942b8011f3b03f56d3aeea6d14fd955241aea524b93fa32107"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "6667f1fc6fdc75f0b0418f90339a52c744a8ed77bee92d1f274ccfb702200ab6"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "5158225c2657dae1283fe87b4dd09552af7d53bbe107bfcebf530e6759fa21e4"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "54a246002d8a79ae2bf86bc93048dfda0a39eceb1a308430598e820c51a91f54"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "file",
+     420,
+     "810bee52ec5c0850c23ac97a6d2d2255693f2895dadc30f21057bd81dd85d2b8"
+    ]
+   }
+  ],
+  [
+   "fresh",
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-welcome\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-welcome.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-welcome.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-welcome.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-welcome.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-welcome.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-welcome.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-welcome.png\nremoved <home>/.local/share/applications/nfua-welcome.desktop\nremoved <home>/.config/autostart/nfua-welcome.desktop\n",
+   {
+    ".local/share/applications/mimeinfo.cache": [
+     "file",
+     436,
+     "4fea18b04d2fc6237fa76558b7e0e93345c4db47946d58b6be9b4b61cb5e505f"
+    ]
+   }
+  ],
+  [
+   "fresh",
+   [
+    "--status"
+   ],
+   1,
+   "not installed\nmarker     none (Welcome shows at the next sign-in)\n",
+   {
+    ".local/share/applications/mimeinfo.cache": [
+     "file",
+     436,
+     "4fea18b04d2fc6237fa76558b7e0e93345c4db47946d58b6be9b4b61cb5e505f"
+    ]
+   }
+  ],
+  [
+   "set-up",
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-welcome\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-welcome.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-welcome.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-welcome.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-welcome.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-welcome.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-welcome.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-welcome.png\ninstalled <home>/.local/share/applications/nfua-welcome.desktop\ninstalled <home>/.config/autostart/nfua-welcome.desktop\nthis desktop is already set up (2 NFUA settings folders): Welcome will not pop up; `nfua-welcome --reset` shows it at the next sign-in\n",
+   {
+    ".config/autostart/nfua-welcome.desktop": [
+     "file",
+     420,
+     "817ba5f96bd5b42cb13d377b700f49e6c38b24c48a238d8cb87b803243aaf61c"
+    ],
+    ".config/nfua/welcome/done": [
+     "json",
+     {
+      "existing": [
+       "backup",
+       "studio"
+      ],
+      "how": "installed",
+      "version": "0.1.0"
+     }
+    ],
+    ".config/nfua/welcome/install-state.json": [
+     "json",
+     {
+      "files": {
+       "<home>/.config/autostart/nfua-welcome.desktop": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/bin/nfua-welcome": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/applications/nfua-welcome.desktop": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/128x128/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/16x16/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/24x24/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/256x256/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/32x32/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/48x48/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/64x64/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       }
+      }
+     }
+    ],
+    ".local/bin/nfua-welcome": [
+     "file",
+     493,
+     "9d45c7699eaf4bfe5bf439a0129240425bd7b69e42a067ca0133202e23b5d53e"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "file",
+     436,
+     "4fea18b04d2fc6237fa76558b7e0e93345c4db47946d58b6be9b4b61cb5e505f"
+    ],
+    ".local/share/applications/nfua-welcome.desktop": [
+     "file",
+     420,
+     "62f4b2dadd961101c96a8685dc470446aedbfaa349fa04cc11b350df96b1813a"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "dc26f2da2b9bfc199b6d16c8dc904269639d8b744657de4dd2a2f860c1f2c063"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "1ce4921acb26a3c8b063621fee50bdf38efe9083717eb9477ee4e53e351f7d7b"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "88964f8aac24c54512e35abaf8444a57f45500e053300e79bba7d62e74f04697"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "dcbfdc0e9a6c31942b8011f3b03f56d3aeea6d14fd955241aea524b93fa32107"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "6667f1fc6fdc75f0b0418f90339a52c744a8ed77bee92d1f274ccfb702200ab6"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "5158225c2657dae1283fe87b4dd09552af7d53bbe107bfcebf530e6759fa21e4"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "54a246002d8a79ae2bf86bc93048dfda0a39eceb1a308430598e820c51a91f54"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "file",
+     420,
+     "810bee52ec5c0850c23ac97a6d2d2255693f2895dadc30f21057bd81dd85d2b8"
+    ]
+   }
+  ],
+  [
+   "set-up",
+   [
+    "--status"
+   ],
+   0,
+   "installed  <home>/.local/bin/nfua-welcome\ninstalled  <home>/.local/share/icons/hicolor/16x16/apps/nfua-welcome.png\ninstalled  <home>/.local/share/icons/hicolor/24x24/apps/nfua-welcome.png\ninstalled  <home>/.local/share/icons/hicolor/32x32/apps/nfua-welcome.png\ninstalled  <home>/.local/share/icons/hicolor/48x48/apps/nfua-welcome.png\ninstalled  <home>/.local/share/icons/hicolor/64x64/apps/nfua-welcome.png\ninstalled  <home>/.local/share/icons/hicolor/128x128/apps/nfua-welcome.png\ninstalled  <home>/.local/share/icons/hicolor/256x256/apps/nfua-welcome.png\ninstalled  <home>/.local/share/applications/nfua-welcome.desktop\ninstalled  <home>/.config/autostart/nfua-welcome.desktop\nmarker     installed\n",
+   {
+    ".config/autostart/nfua-welcome.desktop": [
+     "file",
+     420,
+     "817ba5f96bd5b42cb13d377b700f49e6c38b24c48a238d8cb87b803243aaf61c"
+    ],
+    ".config/nfua/welcome/done": [
+     "json",
+     {
+      "existing": [
+       "backup",
+       "studio"
+      ],
+      "how": "installed",
+      "version": "0.1.0"
+     }
+    ],
+    ".config/nfua/welcome/install-state.json": [
+     "json",
+     {
+      "files": {
+       "<home>/.config/autostart/nfua-welcome.desktop": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/bin/nfua-welcome": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/applications/nfua-welcome.desktop": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/128x128/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/16x16/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/24x24/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/256x256/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/32x32/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/48x48/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       },
+       "<home>/.local/share/icons/hicolor/64x64/apps/nfua-welcome.png": {
+        "before": {
+         "kind": "absent"
+        },
+        "ours": "<sha>"
+       }
+      }
+     }
+    ],
+    ".local/bin/nfua-welcome": [
+     "file",
+     493,
+     "9d45c7699eaf4bfe5bf439a0129240425bd7b69e42a067ca0133202e23b5d53e"
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "file",
+     436,
+     "4fea18b04d2fc6237fa76558b7e0e93345c4db47946d58b6be9b4b61cb5e505f"
+    ],
+    ".local/share/applications/nfua-welcome.desktop": [
+     "file",
+     420,
+     "62f4b2dadd961101c96a8685dc470446aedbfaa349fa04cc11b350df96b1813a"
+    ],
+    ".local/share/icons/hicolor/128x128/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "dc26f2da2b9bfc199b6d16c8dc904269639d8b744657de4dd2a2f860c1f2c063"
+    ],
+    ".local/share/icons/hicolor/16x16/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "1ce4921acb26a3c8b063621fee50bdf38efe9083717eb9477ee4e53e351f7d7b"
+    ],
+    ".local/share/icons/hicolor/24x24/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "88964f8aac24c54512e35abaf8444a57f45500e053300e79bba7d62e74f04697"
+    ],
+    ".local/share/icons/hicolor/256x256/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "dcbfdc0e9a6c31942b8011f3b03f56d3aeea6d14fd955241aea524b93fa32107"
+    ],
+    ".local/share/icons/hicolor/32x32/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "6667f1fc6fdc75f0b0418f90339a52c744a8ed77bee92d1f274ccfb702200ab6"
+    ],
+    ".local/share/icons/hicolor/48x48/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "5158225c2657dae1283fe87b4dd09552af7d53bbe107bfcebf530e6759fa21e4"
+    ],
+    ".local/share/icons/hicolor/64x64/apps/nfua-welcome.png": [
+     "file",
+     420,
+     "54a246002d8a79ae2bf86bc93048dfda0a39eceb1a308430598e820c51a91f54"
+    ],
+    ".local/share/icons/hicolor/icon-theme.cache": [
+     "file",
+     420,
+     "810bee52ec5c0850c23ac97a6d2d2255693f2895dadc30f21057bd81dd85d2b8"
+    ]
+   }
+  ],
+  [
+   "set-up",
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-welcome\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-welcome.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-welcome.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-welcome.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-welcome.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-welcome.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-welcome.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-welcome.png\nremoved <home>/.local/share/applications/nfua-welcome.desktop\nremoved <home>/.config/autostart/nfua-welcome.desktop\n",
+   {
+    ".config/nfua/welcome/done": [
+     "json",
+     {
+      "existing": [
+       "backup",
+       "studio"
+      ],
+      "how": "installed",
+      "version": "0.1.0"
+     }
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "file",
+     436,
+     "4fea18b04d2fc6237fa76558b7e0e93345c4db47946d58b6be9b4b61cb5e505f"
+    ]
+   }
+  ],
+  [
+   "set-up",
+   [
+    "--status"
+   ],
+   1,
+   "not installed\nmarker     installed\n",
+   {
+    ".config/nfua/welcome/done": [
+     "json",
+     {
+      "existing": [
+       "backup",
+       "studio"
+      ],
+      "how": "installed",
+      "version": "0.1.0"
+     }
+    ],
+    ".local/share/applications/mimeinfo.cache": [
+     "file",
+     436,
+     "4fea18b04d2fc6237fa76558b7e0e93345c4db47946d58b6be9b4b61cb5e505f"
+    ]
+   }
+  ]
+ ]
+}

@@ -1,0 +1,62 @@
+#!/usr/bin/python3 -I
+"""Stand-in udisksctl for the tests: `dump` prints the copied dump, `mount` / `unmount` change
+the stand-in lsblk JSON in $NFUA_DISKMGMT_FAKE and log the call. Never reaches udisks."""
+import json, os, pwd, sys, time
+F = os.environ.get("NFUA_DISKMGMT_FAKE")
+if not F or not os.path.isdir(F):
+    sys.exit("stand-in udisksctl: NFUA_DISKMGMT_FAKE is not set")
+a = sys.argv[1:]
+with open(os.path.join(F, "udisks.log"), "a") as f:
+    f.write(" ".join(a) + "\n")
+if a[:1] == ["dump"]:
+    p = os.path.join(F, "udisks-dump.txt")
+    if os.path.exists(p):
+        sys.stdout.write(open(p).read())
+        sys.exit(0)
+    sys.exit(1)
+if a[:1] in (["mount"], ["unmount"]) and len(a) == 3 and a[1] == "--block-device":
+    if os.path.exists(os.path.join(F, "delay")):
+        time.sleep(float(open(os.path.join(F, "delay")).read() or 0.5))
+    dev = a[2]
+    path = os.path.join(F, "lsblk.json")
+    data = json.load(open(path))
+    hit = None
+    def walk(ns):
+        global hit
+        for n in ns:
+            if n.get("path") == dev:
+                hit = n
+            walk(n.get("children") or [])
+    walk(data["blockdevices"])
+    if hit is None:
+        sys.exit("Error looking up object for device %s" % dev)
+    user = os.environ.get("NFUA_DISKMGMT_USER") or pwd.getpwuid(os.getuid()).pw_name
+    if a[0] == "mount":
+        if os.path.exists(os.path.join(F, "fail-mount")):
+            print("Error mounting %s: GDBus.Error:org.freedesktop.UDisks2.Error.Failed: Error mounting system-managed device %s: wrong fs type" % (dev, dev), file=sys.stderr)
+            sys.exit(1)
+        mps = hit.get("mountpoints")
+        if mps is None and hit.get("mountpoint"):
+            mps = [hit["mountpoint"]]
+        if mps and mps != [None]:
+            print("Error mounting %s: GDBus.Error:org.freedesktop.UDisks2.Error.AlreadyMounted: Device %s is already mounted" % (dev, dev), file=sys.stderr)
+            sys.exit(1)
+        mp = "/run/media/%s/%s" % (user, hit.get("label") or hit.get("uuid"))
+        hit["mountpoints"] = [mp]
+        hit.pop("mountpoint", None)
+        hit["fssize"] = hit["size"] - 4096
+        hit["fsavail"] = hit["size"] // 3
+        hit["fsused"] = hit["fssize"] - hit["fsavail"]
+        print("Mounted %s at %s" % (dev, mp))
+    else:
+        if os.path.exists(os.path.join(F, "busy")):
+            print("Error unmounting %s: GDBus.Error:org.freedesktop.UDisks2.Error.DeviceBusy: Error unmounting %s: target is busy" % (dev, dev), file=sys.stderr)
+            sys.exit(1)
+        hit["mountpoints"] = []
+        hit.pop("mountpoint", None)
+        hit["fsavail"] = hit["fssize"] = hit["fsused"] = None
+    tmp = path + ".tmp"
+    json.dump(data, open(tmp, "w"), indent=1)
+    os.replace(tmp, path)
+    sys.exit(0)
+sys.exit("stand-in udisksctl: unexpected arguments %r" % a)

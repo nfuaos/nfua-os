@@ -1,0 +1,19 @@
+# Programs that need a newer processor than their files show (read by cpucheck.py).
+#
+# The marker in a program's own files (ELF "x86 ISA needed") is read without this list. List
+# here only what the files cannot show (an AppImage, a Steam game, a snap, a flatpak, a program
+# that checks the processor itself), and only what the program's makers SAY: every entry needs
+# a `source` (where they say it). An entry without a source, or with an unknown `needs`, is
+# ignored. Your own entries go in ~/.config/nfua/programs/cpu-needs.toml (same form).
+#
+#   match   deb:<package>  appimage:<file name>  folder:<folder name>  steam:<app id>
+#           snap:<name>  flatpak:<app id>        (* and ? as in file names; case does not matter)
+#   needs   avx  avx2  fma  avx512  sse4.2  x86-64-v2  x86-64-v3  x86-64-v4
+#   source  where the makers say so (a web page, the release notes, the store page)
+#
+# [[program]]
+# match = "appimage:example-*.AppImage"
+# needs = "avx2"
+# source = "https://example.org/requirements"
+#
+# No entries yet: none has been checked against its makers' own words.

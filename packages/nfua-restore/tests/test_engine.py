@@ -1,0 +1,969 @@
+"""The engine on a fake root tree in the test's own folder, with the REAL rsync (through a logging wrapper that
+refuses any path outside the folder): points, hard links, excludes, restore at the boot step, undo, a failed
+restore put back, an interrupted restore, the space floor and its watchdog, pruning, delete, the guards,
+and the btrfs engine with stand-in btrfs / mount.     python3 tests/test_engine.py"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(1, REPO)
+import libpath                                        # noqa: E402,F401
+from nfua_common.testing import require_harness     # noqa: E402
+require_harness()
+from nfua_common.testing.check import Checks          # noqa: E402
+
+import fixture                                        # noqa: E402
+from fixture import GB, put, read                     # noqa: E402
+from nfua_restore import auto, boot, config, engine, excludes, names, packages   # noqa: E402
+
+t = Checks("engine")
+BASE = tempfile.mkdtemp(prefix="nfua-restore-engine-")
+quiet = lambda *a: None                               # noqa: E731
+
+
+def world(name):
+    return fixture.build(os.path.join(BASE, name))
+
+
+def snap(fx, pid, rel):
+    return os.path.join(fx.root, "var/lib/nfua-restore/snapshots", pid, "root", rel.lstrip("/"))
+
+
+def test_detect():
+    fx = world("detect")
+    cls, why = engine.detect(fx.ctx())
+    t.eq(cls.kind, "rsync", "ext4 root: the rsync engine", why)
+    bw = fixture.btrfs_world(os.path.join(BASE, "detect-btrfs"))
+    t.eq(engine.detect(bw.ctx())[0].kind, "btrfs", "btrfs root on @: the btrfs engine")
+    put(os.path.join(bw.proc, "self/mountinfo"), "26 1 0:30 / / rw - btrfs /dev/vda2 rw\n")
+    t.eq(engine.detect(bw.ctx())[0].kind, "rsync", "btrfs root without @: rsync")
+
+
+def test_guards():
+    fx = world("guards")
+    c = fx.ctx()
+    os.rmdir(fx.r("/standin"))
+    t.raises(engine.Failure, c.guard, "a root without standin/ is refused")
+    t.raises(engine.Failure, engine.Ctx(root="/", env={}).guard, "the real / as a fake root is refused")
+    if os.geteuid() != 0:
+        t.raises(engine.Failure, engine.Ctx(root="", env={}).guard, "the real system as a normal user is refused")
+    t.raises(engine.Failure, lambda: engine.safe_rmtree("/etc", fx.r("/var/lib/nfua-restore/snapshots")),
+             "safe_rmtree refuses a path outside its folder")
+    t.raises(engine.Failure, lambda: engine.safe_rmtree(fx.r("/var/lib/nfua-restore/snapshots"),
+                                                         fx.r("/var/lib/nfua-restore/snapshots")),
+             "safe_rmtree refuses the folder itself")
+    os.makedirs(fx.r("/standin"))
+    put(fx.r("/var/lib/nfua-restore/snapshots/x/link-target/keep.txt"), "keep")
+    os.symlink(fx.r("/etc"), fx.r("/var/lib/nfua-restore/snapshots/x/etc-link"))
+    engine.safe_rmtree(fx.r("/var/lib/nfua-restore/snapshots/x"), fx.r("/var/lib/nfua-restore/snapshots"))
+    t.ok(os.path.isfile(fx.r("/etc/fstab")) and not os.path.exists(fx.r("/var/lib/nfua-restore/snapshots/x")),
+         "safe_rmtree removes a link, never what it points to")
+
+
+def test_first_and_second_point():
+    fx = world("points")
+    c = fx.ctx()
+    e = engine.engine_for(c)
+    m1 = e.create("First point", "Manual", log=quiet)
+    s = lambda rel: snap(fx, m1["id"], rel)          # noqa: E731
+    t.ok(m1["complete"] and m1["type"] == "Manual" and m1["description"] == "First point", "point 1 made", m1)
+    t.ok(read(s("/etc/app.conf")) == "setting=original\n" and read(s("/usr/bin/tool-a")) == "binary tool-a 1.0",
+         "system files are in the point")
+    t.ok(os.path.islink(s("/usr/bin/tool-link")), "links stay links")
+    t.eq(oct(os.stat(s("/etc/shadow")).st_mode & 0o777), "0o600", "modes are kept")
+    t.ok(os.path.isdir(s("/home")) and os.listdir(s("/home")) == [], "/home is an empty folder in the point")
+    for rel in ("/var/log/syslog", "/boot/efi/EFI/ubuntu/grubx64.efi", "/tmp/session.tmp", "/swapfile",
+                "/var/swap/extra.swap", "/var/lib/docker/overlay2/layer.tar", "/root/.cache/junk.bin",
+                "/var/cache/apt/archives/tool-a_1.0_amd64.deb", "/var/lib/apt/lists/archive_Packages",
+                "/proc/1/status", "/mnt/share/movie.mkv", "/var/lib/nfua-install/rollback/1/a.deb"):
+        t.ok(not os.path.exists(s(rel)), "left out of the point: %s" % rel)
+    t.ok(not os.path.exists(s("/var/lib/nfua-restore/snapshots")), "the points are not inside a point")
+    t.ok(os.path.isfile(s("/boot/grub/grubenv")), "grubenv is in the point (only a restore keeps the current one)")
+    snaps = fx.r("/var/lib/nfua-restore/snapshots")
+    t.eq(oct(os.stat(snaps).st_mode & 0o777), "0o700", "the copies are root-only (0700)")
+    pj = fx.r("/var/lib/nfua-restore/points/%s/point.json" % m1["id"])
+    t.eq(oct(os.stat(pj).st_mode & 0o777), "0o644", "the index entry is readable by everyone")
+    pk = e.index.packages(m1["id"])
+    t.eq(sorted(pk), ["linux-image-6.8.0-50-generic:amd64", "tool-a:amd64", "tool-b:amd64"], "packages.tsv")
+    t.eq(m1["kernels"], ["6.8.0-50-generic"], "kernels of the point")
+    t.ok(m1.get("files", 0) > 10 and m1.get("new_bytes", 0) >= 200000, "rsync stats recorded", m1)
+    t.ok(not [n for n in os.listdir(snaps) if n.startswith(".")], "no half-made folder left")
+    u = engine.read_json(fx.r("/var/lib/nfua-restore/usage.json"))
+    t.ok(u and u["bytes"] and u["bytes"] > 200000, "space used measured (du)", u)
+    # second point: unchanged files are hard links of the first
+    fx.tick()
+    put(fx.r("/etc/app.conf"), "setting=changed\n")
+    m2 = e.create("Second point", "Install", log=quiet)
+    a, b = os.stat(s("/usr/lib/libbig.so")), os.stat(snap(fx, m2["id"], "/usr/lib/libbig.so"))
+    t.ok(a.st_ino == b.st_ino and b.st_nlink == 2, "an unchanged file is a hard link to the newer point")
+    t.ok(os.stat(s("/etc/app.conf")).st_ino != os.stat(snap(fx, m2["id"], "/etc/app.conf")).st_ino,
+         "a changed file is a new copy")
+    t.ok(m2["new_bytes"] < 1000 and m2["linked_to"] == m1["id"], "point 2 only stores changed files", m2)
+    t.ok(m2["id"] != m1["id"] and [m["id"] for m in e.points()] == [m1["id"], m2["id"]], "two points, oldest first")
+    t.eq(e.exclusive_bytes(m1["id"]) > 0 and e.exclusive_bytes(m1["id"]) < 100000, True,
+         "deleting point 1 would only free its own changed files")
+    t.eq(fx.decoys_changed(), [], "no decoy changed by making points")
+    rs = [x for x in fx.calls() if x["cmd"] == "rsync"]
+    t.ok(rs and all("-aHAXx" in x["args"] and "--numeric-ids" in x["args"] for x in rs),
+         "rsync runs with -aHAXx --numeric-ids (one file system)")
+    t.ok(any(a.startswith("--link-dest=") for a in rs[-1]["args"]), "the second run links to the first")
+    # extra excludes
+    fx.set_config(extra_excludes=["/opt/big"])
+    put(fx.r("/opt/big/data.bin"), "big")
+    put(fx.r("/opt/small/x"), "small")
+    fx.tick()
+    m3 = engine.engine_for(fx.ctx()).create("Third", "Manual", log=quiet)
+    t.ok(not os.path.exists(snap(fx, m3["id"], "/opt/big/data.bin")) and
+         os.path.isfile(snap(fx, m3["id"], "/opt/small/x")), "extra excludes are left out")
+
+
+def test_restore_and_undo():
+    fx = world("restore")
+    c = fx.ctx()
+    e = engine.engine_for(c)
+    m1 = e.create("Before the changes", "Manual", log=quiet)
+    fx.tick()
+    # the system changes after the point
+    fx.install("tool-c", "3.0")
+    fx.remove("tool-b")
+    put(fx.r("/etc/app.conf"), "setting=broken\n")
+    put(fx.r("/etc/new.conf"), "new\n")
+    put(fx.r("/boot/vmlinuz-6.8.0-60-generic"), "kernel 60")
+    put(fx.r("/boot/grub/grubenv"), "next_entry=other\n")
+    put(fx.r("/boot/grub/x86_64-efi/normal.mod"), "module v2")
+    put(fx.r("/usr/local/libexec/nfua-restore/nfua-restore-helper"), "helper version NEWER")
+    put(fx.r("/home/jdoe/Documents/new-letter.odt"), "letter")
+    put(fx.r("/var/log/syslog"), "log line 1\nlog line 2\n")
+    fx.decoys["/var/log/syslog"] = "log line 1\nlog line 2\n"
+    put(fx.r("/boot/efi/EFI/ubuntu/grubx64.efi"), "efi v2")
+    fx.decoys["/boot/efi/EFI/ubuntu/grubx64.efi"] = "efi v2"
+    before_now = fx.packages()
+    # the affected programs (what --scan shows)
+    d = packages.diff(before_now, e.index.packages(m1["id"]))
+    t.eq([x["name"] for x in d["removed"]], ["tool-c"], "scan: tool-c would be removed")
+    t.eq([x["name"] for x in d["added"]], ["tool-b"], "scan: tool-b would come back")
+    # schedule + boot step
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    t.ok(boot.pending(c)["id"] == m1["id"], "pending.json written")
+    fx.tick()
+    res = boot.run(c, e, log=quiet)
+    t.ok(res["ok"] and res["changed"] and res["reboot"], "the boot step restored and wants a restart", res)
+    t.ok(read(fx.r("/etc/app.conf")) == "setting=original\n", "a changed setting is back")
+    t.ok(not os.path.exists(fx.r("/usr/bin/tool-c")) and not os.path.exists(fx.r("/etc/new.conf")),
+         "files added after the point are gone")
+    t.eq(read(fx.r("/usr/bin/tool-b")), "binary tool-b 2.0", "a removed program is back")
+    t.eq(sorted(k.split(":")[0] for k in fx.packages()), ["linux-image-6.8.0-50-generic", "tool-a", "tool-b"],
+         "the package database is the point's")
+    t.ok(not os.path.exists(fx.r("/boot/vmlinuz-6.8.0-60-generic")), "kernels match the point")
+    t.eq(read(fx.r("/boot/grub/grubenv")), "next_entry=other\n", "kept on restore: grubenv")
+    t.eq(read(fx.r("/boot/grub/x86_64-efi/normal.mod")), "module v2", "kept on restore: boot loader modules")
+    t.eq(read(fx.r("/usr/local/libexec/nfua-restore/nfua-restore-helper")), "helper version NEWER",
+         "kept on restore: the restore helper itself")
+    t.eq(read(fx.r("/home/jdoe/Documents/new-letter.odt")), "letter", "personal files made later stay")
+    t.eq(fx.decoys_changed(), [], "no decoy changed by the restore (home, logs, EFI, swap, ...)")
+    t.ok(boot.pending(c) is None and boot.running(c) is None, "nothing left pending")
+    r = boot.last_result(c)
+    t.ok(r and r["ok"] and r["undo_id"] and r["id"] == m1["id"] and r["result_id"], "last-result.json", r)
+    undo = e.index.get(r["undo_id"])
+    t.ok(undo and undo["type"] == "Undo" and "Before restoring" in undo["description"], "the undo point is listed")
+    t.ok(read(snap(fx, r["undo_id"], "/usr/bin/tool-c")) == "binary tool-c 3.0", "the undo point holds the changes")
+    # undo the restore
+    fx.tick()
+    with engine.Lock(c):
+        boot.schedule(c, e, r["undo_id"], 1000)
+    res2 = boot.run(c, e, log=quiet)
+    t.ok(res2["ok"], "undo restore ran", res2)
+    t.ok(read(fx.r("/usr/bin/tool-c")) == "binary tool-c 3.0" and read(fx.r("/etc/app.conf")) == "setting=broken\n"
+         and not os.path.exists(fx.r("/usr/bin/tool-b")), "undo: the system is as before the restore")
+    t.eq(fx.decoys_changed(), [], "no decoy changed by the undo")
+    t.eq(boot.run(c, e, log=quiet), None, "nothing pending: the boot step does nothing")
+
+
+def test_failed_restore_put_back():
+    fx = world("fail")
+    c = fx.ctx()
+    e = engine.engine_for(c)
+    m1 = e.create("Good state", "Manual", log=quiet)
+    fx.tick()
+    fx.install("tool-x", "9")
+    put(fx.r("/etc/app.conf"), "setting=current\n")
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    fx.tick()
+    c2 = fx.ctx(env=fx.env(STANDIN_RSYNC_FAIL="snapshots/%s/root" % m1["id"]))
+    res = boot.run(c2, engine.engine_for(c2), log=quiet)
+    t.ok(not res["ok"] and not res["changed"] and "nothing was changed" in res["message"],
+         "a failed restore says nothing was changed", res)
+    t.eq(read(fx.r("/etc/app.conf")), "setting=current\n", "the system is as it was")
+    t.ok(os.path.isfile(fx.r("/usr/bin/tool-x")), "programs installed later are still there")
+    t.ok(not res["reboot"], "no extra restart when nothing changed")
+    # undo point missing too: the message says how to recover from a console
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    fx.tick()
+    c3 = fx.ctx(env=fx.env(STANDIN_RSYNC_FAIL="snapshots/"))
+    res = boot.run(c3, engine.engine_for(c3), log=quiet)
+    t.ok(not res["ok"] and res["changed"] and "--restore" in res["message"], "double failure names the console fix",
+         res)
+    # a damaged point is never applied
+    os.unlink(snap(fx, m1["id"], "/var/lib/dpkg/status"))
+    t.raises(engine.Failure, lambda: e.check_point(m1["id"]), "a damaged point is refused")
+
+
+def test_interrupted():
+    fx = world("interrupted")
+    c = fx.ctx()
+    e = engine.engine_for(c)
+    m1 = e.create("Base", "Manual", log=quiet)
+    fx.tick()
+    u = e.create("Undo made at the first attempt", "Undo", log=quiet, prune=False)
+    put(fx.r("/etc/app.conf"), "setting=x\n")
+    engine.write_json(fx.r("/var/lib/nfua-restore/running.json"),
+                      {"id": m1["id"], "attempt": 1, "undo_id": u["id"], "by_uid": 1000})
+    n_before = len(e.points())
+    fx.tick()
+    res = boot.run(c, e, log=quiet)
+    t.ok(res["ok"] and res["undo_id"] == u["id"] and res["interrupted_before"], "an interrupted restore runs again",
+         res)
+    t.eq(len(e.points()), n_before, "the undo point of the first attempt is reused")
+    t.eq(read(fx.r("/etc/app.conf")), "setting=original\n", "and finishes the restore")
+    engine.write_json(fx.r("/var/lib/nfua-restore/running.json"), {"id": m1["id"], "attempt": 2, "undo_id": u["id"]})
+    res = boot.run(c, e, log=quiet)
+    t.ok(not res["ok"] and "given up" in res["message"] and u["id"] in res["message"], "after two attempts: given up",
+         res)
+    t.ok(boot.running(c) is None, "running.json removed after giving up")
+    # the boot option leaves a pending restore alone
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    put(os.path.join(fx.proc, "cmdline"), "quiet %s\n" % names.SKIP_PARAM)
+    res = boot.run(c, e, log=quiet)
+    t.ok(res["skipped"] and boot.pending(c), "nfua-restore.skip leaves the restore pending")
+    with engine.Lock(c):
+        t.ok(boot.cancel(c, e) and boot.pending(c) is None, "a pending restore can be cancelled")
+
+
+def test_space():
+    fx = world("space")
+    c = fx.ctx()
+    e = engine.engine_for(c)
+    t.eq(e.floor(), 20 * GB, "floor = max(15 GB, 2 % of a 1 TB disk)")
+    fx.disk.free = 10 * GB
+    t.raises(engine.Failure, lambda: e.create("x", "Manual", log=quiet), "no point when free space is under the floor")
+    t.ok(not os.listdir(fx.r("/var/lib/nfua-restore/snapshots")), "nothing half-made after the refusal")
+    fx.disk.free = 600 * GB
+    a1 = e.create("auto 1", "Install", log=quiet)
+    fx.tick()
+    man = e.create("manual", "Manual", log=quiet)
+    fx.tick()
+    a2 = e.create("auto 2", "Update", log=quiet)
+    fx.tick()
+    # under the floor + 1 GB: the oldest automatic point goes, then the space is enough
+    calls = [0]
+
+    def shrinking(path, real=fx.disk):
+        calls[0] += 1
+        s = real(path)
+        if not os.path.isdir(snap(fx, a1["id"], "/")):
+            return s
+        s.f_bavail = (20 * GB) // 4096
+        return s
+    c2 = fx.ctx(statvfs=shrinking)
+    gone = engine.engine_for(c2).make_room(log=quiet)
+    t.eq(gone, [a1["id"]], "make_room prunes the oldest automatic point first")
+    ids = [m["id"] for m in e.points()]
+    t.ok(man["id"] in ids and a2["id"] in ids, "manual and newer points stay")
+    # the watchdog: free space drops under the floor while copying
+    fx.disk.low_while_copying = 5 * GB
+    c3 = fx.ctx(env=fx.env(STANDIN_RSYNC_SLOW="0.6"))
+    e3 = engine.engine_for(c3)
+    try:
+        e3.create("too big", "Manual", log=quiet, prune=False)
+        t.ok(False, "the watchdog stops a point that would fill the disk")
+    except engine.Failure as x:
+        t.eq(x.kind, "NoSpace", "the watchdog stops a point that would fill the disk", x.message)
+    t.ok(not [n for n in os.listdir(fx.r("/var/lib/nfua-restore/snapshots")) if n.startswith(".partial")],
+         "the half-made point was removed")
+    fx.disk.low_while_copying = None
+    # cancel
+    stop = {"now": False}
+    c4 = fx.ctx(env=fx.env(STANDIN_RSYNC_SLOW="0.6"))
+    import threading
+    threading.Timer(0.15, lambda: stop.update(now=True)).start()
+    try:
+        engine.engine_for(c4).create("cancelled", "Manual", log=quiet, should_stop=lambda: stop["now"])
+        t.ok(False, "Cancel stops a point")
+    except engine.Failure as x:
+        t.eq(x.kind, "Cancelled", "Cancel stops a point")
+    t.ok(len(e.points()) == 2, "nothing kept after Cancel")
+    # a leftover of a crash is removed at the next start
+    os.makedirs(fx.r("/var/lib/nfua-restore/snapshots/.partial-20260101-000000/root/etc"))
+    os.makedirs(fx.r("/var/lib/nfua-restore/snapshots/.deleting-20250101-000000/root"))
+    e.leftovers(log=quiet)
+    t.eq([n for n in os.listdir(fx.r("/var/lib/nfua-restore/snapshots")) if n.startswith(".")], [],
+         "leftovers of an interrupted job are removed")
+    # an index entry lost after a crash comes back from the copy
+    e.index.drop(man["id"])
+    e.leftovers(log=quiet)
+    t.ok(e.index.get(man["id"]) is not None, "a lost index entry is rebuilt from the copy")
+
+
+def test_prune_and_delete():
+    fx = world("prune")
+    fx.set_config(keep_count=3)
+    e = engine.engine_for(fx.ctx())
+    made = []
+    for i, ty in enumerate(("Manual", "Install", "Install", "Manual", "Update")):
+        fx.tick()
+        made.append(e.create("p%d" % i, ty, log=quiet))
+        e.cfg = config.load(fx.root)
+        if i == 1:
+            e.set_pinned(made[1]["id"], True)
+    ids = [m["id"] for m in e.points()]
+    t.eq(len(ids), 3, "keep_count 3: three points left")
+    t.ok(made[1]["id"] in ids, "a pinned point is never pruned")
+    t.ok(made[0]["id"] in ids or made[3]["id"] in ids, "manual points go after automatic ones")
+    t.ok(made[2]["id"] not in ids, "the oldest unpinned automatic point went first")
+    t.ok(made[4]["id"] in ids, "the newest point stays")
+    # delete any point, also a pinned one (full control)
+    e.delete(made[1]["id"])
+    t.ok(e.index.get(made[1]["id"]) is None and not os.path.exists(snap(fx, made[1]["id"], "/")),
+         "delete removes the copy and the index entry")
+    left = [m["id"] for m in e.points()]
+    for pid in left:
+        t.ok(os.path.isfile(snap(fx, pid, "/usr/lib/libbig.so")), "the other points keep their files (%s)" % pid)
+    # max_percent: the fake disk is 1 TB, usage counted by du is tiny -> nothing pruned
+    fx.set_config(keep_count=10, max_percent=1)
+    e.cfg = config.load(fx.root)
+    t.eq(e.prune(log=quiet), [], "under max_percent nothing is pruned")
+    fx.disk.total = 100000                       # a tiny disk: 1 % is far under the usage
+    t.ok(len(e.prune(keep=(left[-1],), log=quiet)) >= 1 and [m["id"] for m in e.points()][-1] == left[-1],
+         "over max_percent the oldest go, the newest stays")
+
+
+def test_btrfs():
+    bw = fixture.btrfs_world(os.path.join(BASE, "btrfs"))
+    c = bw.ctx(env=bw.env(**bw.env_extra))
+    e = engine.engine_for(c)
+    t.eq(e.kind, "btrfs", "btrfs engine chosen")
+    m1 = e.create("btrfs point", "Manual", log=quiet)
+    sp = os.path.join(bw.top, "@nfua-restore", m1["id"])
+    t.ok(os.path.isfile(os.path.join(sp, ".standin-readonly")) and os.path.isfile(os.path.join(sp, "etc/app.conf")),
+         "a read-only snapshot of @ in the top-level volume")
+    t.ok(any(x["cmd"] == "mount" and "subvolid=5" in x["args"] for x in bw.calls()), "the top-level volume mounted")
+    t.eq(sorted(e.index.packages(m1["id"])), ["linux-image-6.8.0-50-generic:amd64", "tool-a:amd64", "tool-b:amd64"],
+         "btrfs: packages.tsv")
+    bw.tick()
+    bw.install("tool-z", "1")
+    put(bw.r("/etc/app.conf"), "setting=btrfs-changed\n")
+    put(bw.r("/var/log/syslog"), "btrfs log 2\n")
+    put(bw.r("/usr/local/libexec/nfua-restore/nfua-restore-helper"), "helper NEWER")
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    bw.tick()
+    res = boot.run(c, e, log=quiet)
+    t.ok(res["ok"] and res["undo_id"], "btrfs restore swapped @", res)
+    new_root = os.path.join(bw.top, "@")
+    t.eq(read(os.path.join(new_root, "etc/app.conf")), "setting=original\n", "btrfs: the new @ is the point")
+    t.ok(not os.path.exists(os.path.join(new_root, "usr/bin/tool-z")), "btrfs: later programs gone")
+    t.eq(read(os.path.join(new_root, "var/log/syslog")), "btrfs log 2\n", "btrfs: logs carried over")
+    t.eq(read(os.path.join(new_root, "usr/local/libexec/nfua-restore/nfua-restore-helper")), "helper NEWER",
+         "btrfs: the restore helper carried over")
+    undo = os.path.join(bw.top, "@nfua-restore", res["undo_id"])
+    t.ok(os.path.isfile(os.path.join(undo, "usr/bin/tool-z")) and os.path.isfile(os.path.join(undo, ".standin-readonly")),
+         "btrfs: the old @ is the read-only undo point")
+    nxt = os.path.join(new_root, "var/lib/nfua-restore")
+    t.ok(engine.read_json(os.path.join(nxt, "last-result.json"))["ok"], "btrfs: the result is in the new system")
+    t.ok(engine.read_json(os.path.join(nxt, "points", res["undo_id"], "point.json"))["type"] == "Undo",
+         "btrfs: the undo point is listed in the new system")
+    t.ok(not os.path.exists(os.path.join(nxt, "running.json")), "btrfs: nothing pending in the new system")
+    t.ok(os.path.isdir(os.path.join(bw.top, "@home")), "btrfs: @home untouched")
+    e2 = engine.engine_for(bw.ctx(env=bw.env(**bw.env_extra)))
+    e2.delete(m1["id"])
+    t.ok(not os.path.exists(sp), "btrfs: delete removes the snapshot")
+    put(bw.r("/etc/fstab"), "UUID=1 / btrfs subvolid=256 0 1\n")
+    m = e2.create("x", "Manual", log=quiet)
+    t.raises(engine.Failure, lambda: e2.check_point(m["id"]), "btrfs: fstab with subvolid= is refused")
+
+
+def test_btrfs_nfua_layout():
+    """The distro's layout: @restore at /var/lib/nfua-restore/snapshots, @log, a nested subvolume (docker)."""
+    bw = fixture.btrfs_world(os.path.join(BASE, "btrfs-nfua"), layout="nfua")
+    c = bw.ctx(env=bw.env(**bw.env_extra))
+    e = engine.engine_for(c)
+    t.eq(e.restore_subvol(), "/@restore", "layout: @restore is mounted at the snapshots folder")
+    m1 = e.create("nfua layout point", "Manual", log=quiet)
+    sp = os.path.join(bw.top, "@restore", m1["id"])
+    t.ok(os.path.isfile(os.path.join(sp, "etc/app.conf")) and os.path.isfile(os.path.join(sp, ".standin-readonly")),
+         "the point is a read-only snapshot inside @restore")
+    t.ok(not any(x["cmd"] == "mount" for x in bw.calls()), "making a point needs no top-level mount")
+    t.eq(m1.get("nested_subvolumes"), ["var/lib/docker"], "nested subvolumes are recorded with the point")
+    t.ok(os.path.isdir(os.path.join(sp, "var/lib/docker")) and
+         not os.path.exists(os.path.join(sp, "var/lib/docker/volumes")), "container data is not in the point")
+    s = __import__("nfua_restore.info", fromlist=["info"]).scan(c, m1["id"])
+    t.ok(any("var/lib/docker" in n for n in s["notes"]), "--scan names the nested subvolumes", s["notes"])
+    bw.tick()
+    bw.install("tool-z", "1")
+    put(bw.r("/var/lib/docker/volumes/db/data.bin"), "container data v2")
+    put(bw.r("/etc/app.conf"), "setting=nfua-changed\n")
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    bw.tick()
+    res = boot.run(c, engine.engine_for(c), log=quiet)
+    t.ok(res["ok"] and res["undo_id"], "restore swapped @", res)
+    new_root = os.path.join(bw.top, "@")
+    undo = os.path.join(bw.top, "@restore", res["undo_id"])
+    t.eq(read(os.path.join(new_root, "etc/app.conf")), "setting=original\n", "the new @ is the point")
+    t.ok(not os.path.exists(os.path.join(new_root, "usr/bin/tool-z")), "later programs are gone")
+    t.eq(read(os.path.join(new_root, "var/lib/docker/volumes/db/data.bin")), "container data v2",
+         "container data (nested subvolume) moved into the new @, unchanged")
+    t.ok(os.path.isfile(os.path.join(undo, "usr/bin/tool-z")) and os.path.isfile(os.path.join(undo, ".standin-readonly")),
+         "the old @ is the read-only Undo point inside @restore")
+    t.ok(not os.path.exists(os.path.join(undo, "var/lib/docker/volumes")), "the undo point no longer holds the container data")
+    t.ok(os.path.isdir(sp), "the restored point itself is still there")
+    nxt = os.path.join(new_root, "var/lib/nfua-restore")
+    ids = sorted(os.listdir(os.path.join(nxt, "points")))
+    t.ok(m1["id"] in ids and res["undo_id"] in ids, "the new system lists the point and the undo point", ids)
+    t.ok(engine.read_json(os.path.join(nxt, "last-result.json"))["nested_moved"] == ["var/lib/docker"],
+         "the result says which nested subvolumes were moved")
+    t.ok(not os.path.exists(os.path.join(nxt, "running.json")), "nothing pending in the new system")
+    t.ok(any(x["cmd"] == "mount" and "subvolid=5" in x["args"] for x in bw.calls()), "a restore mounts the top level")
+    t.ok(not [d for d in os.listdir(bw.top) if d.startswith("@old")], "nothing left at the top level")
+
+
+def _btrfs_scheduled(name):
+    """The distro layout with a point, then later changes (a program, container data v2), restore scheduled."""
+    bw = fixture.btrfs_world(os.path.join(BASE, name), layout="nfua")
+    c = bw.ctx(env=bw.env(**bw.env_extra))
+    e = engine.engine_for(c)
+    m1 = e.create("good state", "Manual", log=quiet)
+    bw.tick()
+    bw.install("tool-z", "1")
+    put(bw.r("/var/lib/docker/volumes/db/data.bin"), "container data v2")
+    put(bw.r("/etc/app.conf"), "setting=current\n")
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    bw.tick()
+    return bw, m1
+
+
+def _btrfs_as_before(bw, label):
+    root = os.path.join(bw.top, "@")
+    t.eq(read(os.path.join(root, "etc/app.conf")), "setting=current\n", label + ": @ is the system as it was")
+    t.ok(os.path.isfile(os.path.join(root, "usr/bin/tool-z")), label + ": later programs still there")
+    t.eq(read(os.path.join(root, "var/lib/docker/volumes/db/data.bin")), "container data v2",
+         label + ": container data (nested subvolume) is in @")
+    store = os.path.join(bw.top, "@restore")
+    left = sorted(n for n in os.listdir(store) if n.startswith(".failed-"))
+    t.eq(left, [], label + ": the half-built @ was removed")
+
+
+def test_btrfs_carry_over_fails():
+    """H-07: a failure after @ was swapped (cp failing in the middle of carry_over, or later after the nested
+    subvolumes moved) puts the old @ back; "nothing was changed" only when that is true."""
+    bw, m1 = _btrfs_scheduled("btrfs-cpfail")
+    before = sorted(os.listdir(os.path.join(bw.top, "@restore")))
+    c = bw.ctx(env=bw.env(STANDIN_CP_FAIL="boot/grub/grubenv", **bw.env_extra))
+    res = boot.run(c, engine.engine_for(c), log=quiet)
+    t.ok(any(x["cmd"] == "cp" and "var/log" in " ".join(x["args"]) for x in bw.calls()),
+         "cp stand-in: copies before the failing one ran (a failure in the middle)")
+    t.ok(not res["ok"] and not res["changed"] and "nothing was changed" in res["message"]
+         and "grubenv" in res["message"], "cp failing in carry_over: put back, nothing was changed", res)
+    t.ok(not res["reboot"], "cp failing: no restart")
+    _btrfs_as_before(bw, "cp failing")
+    t.eq(sorted(os.listdir(os.path.join(bw.top, "@restore"))), before, "cp failing: no undo subvolume left over")
+    st = os.path.join(bw.top, "@", "var/lib/nfua-restore")
+    t.ok(not engine.read_json(os.path.join(st, "last-result.json"))["changed"], "cp failing: the result file agrees")
+    t.ok(not os.path.exists(os.path.join(st, "running.json")) and not os.path.exists(os.path.join(st, "pending.json")),
+         "cp failing: nothing pending")
+    t.ok(not os.path.exists(os.path.join(bw.top, "@", ".standin-readonly")), "cp failing: @ is writable")
+
+    # a failure after the nested subvolumes were moved: they go back too
+    bw, m1 = _btrfs_scheduled("btrfs-latefail")
+    c = bw.ctx(env=bw.env(**bw.env_extra))
+    real = engine.packages.read_status
+    engine.packages.read_status = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("stand-in failure"))
+    try:
+        res = boot.run(c, engine.engine_for(c), log=quiet)
+    finally:
+        engine.packages.read_status = real
+    t.ok(not res["ok"] and not res["changed"] and "nothing was changed" in res["message"],
+         "late failure: put back, nothing was changed", res)
+    _btrfs_as_before(bw, "late failure")
+
+    # putting back fails too: the result says the system WAS changed, names the way back, and the undo
+    # point is listed in the system that starts next
+    bw, m1 = _btrfs_scheduled("btrfs-nofix")
+    c = bw.ctx(env=bw.env(STANDIN_CP_FAIL="boot/grub/grubenv", **bw.env_extra))
+    store = os.path.join(bw.top, "@restore")
+    real_rename = os.rename
+
+    def rename(a, b, *r, **k):
+        if os.path.dirname(str(a)) == store and not os.path.basename(str(a)).startswith(".") \
+                and str(b) == os.path.join(bw.top, "@"):
+            raise OSError(30, "stand-in: read-only file system")
+        return real_rename(a, b, *r, **k)
+    os.rename = rename
+    try:
+        res = boot.run(c, engine.engine_for(c), log=quiet)
+    finally:
+        os.rename = real_rename
+    uid = res.get("undo_id")
+    t.ok(not res["ok"] and res["changed"] and "nothing was changed" not in res["message"].lower()
+         and uid and ("--restore %s" % uid) in res["message"], "put back failing: changed, the fix is named", res)
+    t.ok(res["reboot"], "put back failing: the boot step says so (changed => restart into the system that starts)")
+    t.ok(os.path.isfile(os.path.join(store, uid, "usr/bin/tool-z")), "put back failing: the old system is kept as %s" % uid)
+    nxt = os.path.join(bw.top, "@", "var/lib/nfua-restore")
+    t.ok(engine.read_json(os.path.join(nxt, "last-result.json"))["changed"], "put back failing: the result is in the "
+         "system that starts next and says changed")
+    pm = engine.read_json(os.path.join(nxt, "points", uid, "point.json")) or {}
+    t.ok(pm.get("type") == "Undo" and pm.get("pinned"), "put back failing: the undo point is listed (pinned) there", pm)
+    t.ok(os.path.isdir(os.path.join(bw.top, "@")), "put back failing: a system is still set to start")
+
+
+def test_btrfs_home_inside():
+    """H-07: /home inside @ (no own mount, no own subvolume): btrfs points and restores are refused."""
+    bw = fixture.btrfs_world(os.path.join(BASE, "btrfs-home"))
+    c = bw.ctx(env=bw.env(**bw.env_extra))
+    e = engine.engine_for(c)
+    t.ok(engine.home_apart(c)[0], "home: @home mounted at /home is apart")
+    m1 = e.create("with @home", "Manual", log=quiet)
+    bw.tick()
+    put(bw.r("/etc/app.conf"), "setting=current\n")
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    bw.tick()
+    mi = os.path.join(bw.proc, "self/mountinfo")
+    put(mi, "26 1 0:30 /@ / rw,relatime shared:1 - btrfs /dev/vda2 rw,subvol=/@\n")       # no /home mount
+    c2 = bw.ctx(env=bw.env(**bw.env_extra))
+    cls, why = engine.detect(c2)
+    t.ok(cls.kind == "btrfs" and "/home" in why and "refused" in why, "home inside @: detect says why", why)
+    e2 = engine.engine_for(c2)
+    t.raises(engine.Failure, lambda: e2.create("no", "Manual", log=quiet), "home inside @: no new point")
+    t.raises(engine.Failure, lambda: e2.check_point(m1["id"]), "home inside @: an older point is not restored")
+    t.raises(engine.Failure, lambda: boot.schedule(c2, e2, m1["id"], 1000), "home inside @: no restore scheduled")
+    try:
+        e2.check_point(m1["id"])
+    except engine.Failure as x:
+        t.ok(x.kind == "Refused" and "@home" in x.message and "personal files" in x.message,
+             "home inside @: a clear reason", x.message)
+    res = boot.run(c2, engine.engine_for(c2), log=quiet)
+    t.ok(not res["ok"] and not res["changed"] and "/home" in res["message"], "home inside @: the boot step refuses",
+         res)
+    t.eq(read(os.path.join(bw.top, "@", "etc/app.conf")), "setting=current\n", "home inside @: @ untouched")
+    # /home as a nested subvolume (not mounted) is apart: snapshots leave it out, a restore moves it over
+    c3 = bw.ctx(env=bw.env(**bw.env_extra), subvolume=lambda p: p == bw.r("/home"))
+    t.ok(engine.home_apart(c3)[0], "home: a nested subvolume at /home is apart")
+    t.ok(engine.engine_for(c3).create("nested home", "Manual", log=quiet)["id"], "home: a nested subvolume allows points")
+    # /home a link to a folder on its own mount
+    os.rename(bw.r("/home"), bw.r("/var/home"))
+    os.symlink("var/home", bw.r("/home"))
+    put(mi, "26 1 0:30 /@ / rw - btrfs /dev/vda2 rw,subvol=/@\n27 26 0:31 / /var/home rw - ext4 /dev/vdb1 rw\n")
+    t.ok(engine.home_apart(bw.ctx())[0], "home: a link to a folder on its own mount is apart")
+    put(mi, "26 1 0:30 /@ / rw - btrfs /dev/vda2 rw,subvol=/@\n")
+    t.ok(not engine.home_apart(bw.ctx())[0], "home: a link to a plain folder inside @ is not")
+    t.eq(bw.ctx().is_subvolume(bw.r("/etc")), False, "is_subvolume: a plain folder is not a subvolume")
+
+
+def test_failure_after_change():
+    """A Failure that says the system was changed is never reported as "nothing was changed"; the rsync
+    engine's undo apply failing with a Failure is a changed system too."""
+    fx = world("changed-failure")
+    c = fx.ctx()
+    e = engine.engine_for(c)
+    m1 = e.create("Good state", "Manual", log=quiet)
+    fx.tick()
+
+    class Broken:
+        kind = "rsync"
+        index = e.index
+
+        def restore(self, *a, **k):
+            raise engine.Failure("Failed", "stand-in failure after a change", changed=True)
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    res = boot.run(c, Broken(), log=quiet)
+    t.ok(res["changed"] and res["reboot"] and "nothing was changed" not in res["message"].lower(),
+         "boot step: a Failure with changed=True is reported as changed", res)
+    with engine.Lock(c):
+        boot.schedule(c, e, m1["id"], 1000)
+    fx.tick()
+    c2 = fx.ctx(env=fx.env(STANDIN_RSYNC_FAIL="snapshots/%s/root" % m1["id"]))
+    e2 = engine.engine_for(c2)
+    real_apply, calls = e2.apply, []
+
+    def apply(pid, progress=None):
+        calls.append(pid)
+        if len(calls) > 1:
+            raise engine.Failure("Damaged", "stand-in: undo point damaged")
+        return real_apply(pid, progress)
+    e2.apply = apply
+    res = boot.run(c2, e2, log=quiet)
+    t.ok(not res["ok"] and res["changed"] and "--restore" in res["message"],
+         "rsync: the undo point failing with a Failure is reported as changed", res)
+
+
+def test_auto():
+    v3 = ("VERSION 3\nAPT::Architecture=amd64\nDPkg::Tools::Options::x::Version=3\n\n"
+          "tool-c - - none < 3.0 amd64 same /var/cache/apt/archives/tool-c_3.0_amd64.deb\n"
+          "tool-a 1.0 amd64 same < 1.1 amd64 same /var/cache/apt/archives/tool-a_1.1_amd64.deb\n"
+          "tool-b 2.0 amd64 same < - - none **REMOVE**\n"
+          "tool-c - - none < 3.0 amd64 same **CONFIGURE**\n")
+    acts = auto.parse_hook_input(v3)
+    t.eq([(a[0], a[3]) for a in acts], [("tool-c", "install"), ("tool-a", "upgrade"), ("tool-b", "remove"),
+                                        ("tool-c", "configure")], "apt hook input (protocol 3) parsed")
+    v2 = "VERSION 2\nX=1\n\nnvidia-driver-595 595.1 < 595.2 /x.deb\n"
+    acts2 = auto.parse_hook_input(v2)
+    t.eq(auto.label(acts2, {}), ("Driver", "Before updating nvidia-driver-595"), "NVIDIA change = Driver point")
+    t.eq(auto.label(acts, {})[0], "Install", "mixed changes = Install point")
+    t.ok(auto.label(acts, {})[1].startswith("Before installing tool-c; updating tool-a; removing tool-b"),
+         "description names the packages", auto.label(acts, {}))
+    t.eq(auto.label(acts, {"NFUA_RESTORE_TYPE": "Update", "NFUA_RESTORE_DESCRIPTION": "App Installer: updates"}),
+         ("Update", "App Installer: updates"), "the caller's labels win")
+    fx = world("auto")
+    c = fx.ctx()
+    fx.set_config(enabled=False)
+    said = []
+    meta, why = auto.apt_hook(c, v3, log=said.append)
+    t.ok(meta is None and "off" in why, "protection off: no automatic point")
+    t.eq(said, [], "protection off: the apt hook prints nothing")
+    fx.set_config(enabled=True)
+    meta, why = auto.apt_hook(c, v3, log=quiet)
+    t.ok(meta and meta["type"] == "Install", "apt hook made a point", why)
+    fx.tick(600)
+    meta2, why2 = auto.apt_hook(c, v3, log=quiet)
+    t.ok(meta2 is None and "minutes ago" in why2, "rate limit: no second point within 30 minutes", why2)
+    fx.tick(1900)
+    meta3, _ = auto.apt_hook(c, v3, log=quiet)
+    t.ok(meta3 is not None, "after the rate limit a new point is made")
+    fx.tick(4000)
+    t.ok(auto.apt_hook(fx.ctx(env=fx.env(NFUA_RESTORE_SKIP="1")), v3, log=quiet)[0] is None,
+         "NFUA_RESTORE_SKIP=1: the caller made its own point")
+    t.ok(auto.apt_hook(c, "VERSION 3\nX=1\n\ntool-c - - none < 3.0 amd64 same **CONFIGURE**\n", log=quiet)[0] is None,
+         "configure-only runs make no point")
+    with engine.Lock(c):
+        meta4, why4 = auto.make(c, "Driver", "Before a driver change", log=quiet)
+    t.ok(meta4 is None and "Busy" in why4, "a running job: the automatic point is skipped, not waited for", why4)
+    # scheduled
+    fx.set_config(schedule="weekly")
+    fx.tick(3600)
+    t.ok(auto.scheduled(c, log=quiet)[0] is None, "scheduled: newest point is recent enough")
+    fx.tick(8 * 86400)
+    t.ok(auto.scheduled(c, log=quiet)[0]["type"] == "Scheduled", "scheduled: a week later a point is made")
+    me = os.getuid()
+    put(fx.r("/run/user/%d/nfua/gamemode/state.json" % me), json.dumps({"on": True}))
+    seat = fx.ctx(env=fx.env(STANDIN_SEAT_UID=str(me)))
+    fx.tick(8 * 86400)
+    t.ok("Game Mode" in (auto.scheduled(seat, log=quiet)[1] or ""), "scheduled: skipped while Game Mode is on")
+    t.ok(["show-seat", "seat0", "--property=ActiveSession", "--value"] in
+         [x["args"] for x in fx.calls() if x["cmd"] == "loginctl"], "the active seat's user is asked through loginctl")
+
+
+def test_gamemode_reads():
+    """H-13: the root timer reads /run/user/<uid>/nfua/gamemode/state.json of the active seat's user only,
+    never through a symlink, never blocking on a FIFO, never more than 4096 bytes."""
+    import threading
+    fx = world("gamemode")
+    me = os.getuid()
+    seat = fx.ctx(env=fx.env(STANDIN_SEAT_UID=str(me)))
+    nobody = fx.ctx(env=fx.env(STANDIN_SEAT_UID=""))
+    run = fx.r("/run/user/%d" % me)
+    state = os.path.join(run, "nfua/gamemode/state.json")
+
+    def again(on=True, extra=""):
+        if os.path.lexists(state) and not os.path.isdir(state):
+            os.unlink(state)
+        put(state, json.dumps({"on": on}) + extra)
+
+    def within(ctx, seconds=5):
+        box = {}
+        th = threading.Thread(target=lambda: box.setdefault("r", auto.gamemode_on(ctx)), daemon=True)
+        th.start()
+        th.join(seconds)
+        return box.get("r", "hung")
+
+    again()
+    t.eq(within(seat), True, "Game Mode on for the active seat's user")
+    t.eq(within(nobody), False, "no active seat: nothing is held back")
+    again(on=False)
+    t.eq(within(seat), False, "Game Mode off")
+    other = fx.r("/run/user/%d/nfua/gamemode/state.json" % (me + 1))
+    put(other, json.dumps({"on": True}))
+    t.eq(within(seat), False, "another user's Game Mode does not hold back the scheduled point")
+    t.eq(within(fx.ctx(env=fx.env(STANDIN_SEAT_UID=str(me + 1)))), False,
+         "a folder not owned by the uid it is named after is not trusted")
+    os.unlink(other)                                  # the checks below each stand on their own
+    again(extra=" " * 5000)
+    t.eq(within(seat), False, "a state over 4096 bytes is not read")
+    os.unlink(state)
+    os.mkfifo(state)
+    t.eq(within(seat), False, "a FIFO does not hang the root timer")
+    os.unlink(state)
+    big = put(os.path.join(fx.folder, "elsewhere/big.json"), json.dumps({"on": True}) + " " * (1 << 20))
+    os.symlink(big, state)                            # (a stand-in for /dev/zero: bounded even if followed)
+    t.eq(within(seat), False, "a symlink to a 1 MB file is not followed")
+    os.unlink(state)
+    real = put(os.path.join(fx.folder, "elsewhere/state.json"), json.dumps({"on": True}))
+    os.symlink(real, state)
+    t.eq(within(seat), False, "a symlinked state file is not followed")
+    os.unlink(state)
+    gm = os.path.dirname(state)
+    os.rmdir(gm)
+    os.symlink(os.path.dirname(real), gm)
+    t.eq(within(seat), False, "a symlinked folder on the way is not followed")
+    os.unlink(gm)
+    os.makedirs(gm)
+    os.mkdir(state)
+    t.eq(within(seat), False, "a folder named state.json is not read")
+    os.rmdir(state)
+    put(state, "[1, 2]")
+    t.eq(within(seat), False, "JSON that is not an object: off")
+    again()
+    t.eq(within(seat), True, "a plain state file again: on")
+
+
+def test_console():
+    from nfua_restore import console
+    fx = world("console")
+    c = fx.ctx()
+    e = engine.engine_for(c)
+    a = e.create("Console point A", "Manual", log=quiet)
+    fx.tick()
+    b = e.create("Console point B", "Driver", log=quiet)
+    out = []
+    feed = iter(["9", "x", "2", "no", "2", "yes"])
+    r = console.run(c, inp=lambda prompt="": next(feed), out=out.append)
+    text = "\n".join(out)
+    t.eq(r, "scheduled", "console: a typed yes schedules the restore")
+    t.ok("Console point B" in text and "Console point A" in text and "Not a choice: 9" in text,
+         "console lists the points newest first and refuses other input")
+    t.eq((boot.pending(c) or {}).get("id"), a["id"], "console: number 2 = the older point (newest first)")
+    t.ok(["reboot"] in [x["args"] for x in fx.calls() if x["cmd"] == "systemctl"], "console restarts to restore")
+    t.ok("personal files are not changed" in text, "console says personal files stay")
+    out[:] = []
+    feed = iter(["c", "d"])
+    r = console.run(c, inp=lambda prompt="": next(feed), out=out.append)
+    t.ok(r == "desktop" and boot.pending(c) is None, "console: c cancels the scheduled restore, d starts the desktop")
+    t.ok(["--no-block", "isolate", "graphical.target"] in [x["args"] for x in fx.calls() if x["cmd"] == "systemctl"],
+         "the desktop is started with isolate graphical.target")
+
+    def eof(prompt=""):
+        raise EOFError
+    t.eq(console.run(c, inp=eof, out=quiet), "eof", "console without a keyboard: starts the desktop")
+    t.eq(fx.decoys_changed(), [], "the console changed nothing else")
+
+
+def test_btrfs_store_permissions():
+    """W2D: BtrfsEngine.create() forces 0700 on snapshots/ even when it pre-existed with 0755."""
+    bw = fixture.btrfs_world(os.path.join(BASE, "btrfs-perms"), layout="nfua")
+    snap_sub = os.path.join(bw.top, "@restore")
+    os.chmod(snap_sub, 0o755)
+    t.eq(os.stat(snap_sub).st_mode & 0o777, 0o755, "btrfs perms setup: @restore starts 0755")
+    c = bw.ctx(env=bw.env(**bw.env_extra))
+    e = engine.engine_for(c)
+    e.create("perms check", "Manual", log=quiet)
+    t.eq(os.stat(snap_sub).st_mode & 0o777, 0o700, "btrfs create forces 0700 on pre-existing @restore")
+
+    bw2 = fixture.btrfs_world(os.path.join(BASE, "btrfs-perms-legacy"), layout="legacy")
+    leg_store = os.path.join(bw2.top, "@nfua-restore")
+    os.makedirs(leg_store, mode=0o755, exist_ok=True)
+    os.chmod(leg_store, 0o755)
+    c2 = bw2.ctx(env=bw2.env(**bw2.env_extra))
+    engine.engine_for(c2).create("legacy perms", "Manual", log=quiet)
+    t.eq(os.stat(leg_store).st_mode & 0o777, 0o700, "btrfs create forces 0700 on pre-existing @nfua-restore")
+
+
+def test_apt_hook_guard():
+    """W2D: 80nfua-restore exits 0 when the hook executable is missing; packaged_text rewrites both paths."""
+    import install as inst
+    import re as _re
+    import subprocess
+    raw = open(os.path.join(fixture.REPO, "system", "80nfua-restore"), encoding="utf-8").read()
+    pkg = inst.packaged_text("system/80nfua-restore")
+    t.ok(inst.LIBEXEC not in pkg and pkg.count(inst.PKG_LIBEXEC + "/nfua-restore-apt-hook") == 3,
+         "packaged_text rewrites all 3 occurrences of LIBEXEC in 80nfua-restore", pkg)
+    for label, text in (("local", raw), ("packaged", pkg)):
+        m = _re.search(r'DPkg::Pre-Install-Pkgs\s*\{\s*"([^"]+)"', text)
+        t.ok(m is not None, "80nfua-restore (%s) has Pre-Install-Pkgs command" % label)
+        first_tok = m.group(1).split()[0]
+        t.ok(("DPkg::Tools::Options::%s::Version" % first_tok) in text,
+             "80nfua-restore (%s) first token matches DPkg::Tools::Options key for Version 3" % label,
+             (first_tok, text))
+        cmd = m.group(1).replace("/usr/local/libexec/nfua-restore", os.path.join(BASE, "missing-libexec"))
+        cmd = cmd.replace("/usr/libexec/nfua/nfua-restore", os.path.join(BASE, "missing-libexec"))
+        r = subprocess.run(["sh", "-c", cmd], input="VERSION 3\n", text=True, capture_output=True)
+        t.eq(r.returncode, 0, "80nfua-restore (%s) exits 0 when hook is absent (never bricks apt with 127)" % label,
+             r.stderr)
+        cmd_fail = m.group(1).replace("/usr/local/libexec/nfua-restore/nfua-restore-apt-hook", "/bin/false")
+        cmd_fail = cmd_fail.replace("/usr/libexec/nfua/nfua-restore/nfua-restore-apt-hook", "/bin/false")
+        r_fail = subprocess.run(["sh", "-c", cmd_fail], input="VERSION 3\n", text=True, capture_output=True)
+        t.eq(r_fail.returncode, 1, "80nfua-restore (%s) preserves non-zero failure when executable exists" % label)
+
+
+def test_console_auth():
+    """W2D: GRUB restore console PAM authentication and unlocked-admin detection."""
+    from nfua_restore import console
+    fx = world("console-auth")
+    c = fx.ctx()
+    e = engine.engine_for(c)
+    a = e.create("Auth point A", "Manual", log=quiet)
+
+    # 1. unlocked_admins parsing & filtering
+    put(fx.r("/etc/group"), "root:x:0:\nsudo:x:27:alice,svc,locked,nologin_u\nwheel:x:10:dave\n")
+    put(fx.r("/etc/passwd"),
+        "root:x:0:0:root:/root:/bin/bash\n"
+        "alice:x:1000:1000::/home/alice:/bin/bash\n"
+        "bob:x:1001:1001::/home/bob:/bin/bash\n"
+        "svc:x:150:150::/var/lib/svc:/bin/bash\n"
+        "nologin_u:x:1002:1002::/home/nl:/usr/sbin/nologin\n"
+        "false_u:x:1003:1003::/home/fl:/bin/false\n"
+        "locked:x:1004:1004::/home/lk:/bin/bash\n"
+        "dave:x:1005:1005::/home/dave:/bin/sh\n")
+    put(fx.r("/etc/shadow"),
+        "root:!:19000:0:99999:7:::\n"
+        "alice:$y$hash_a:19000:0:99999:7:::\n"
+        "bob:$y$hash_b:19000:0:99999:7:::\n"
+        "svc:$y$hash_s:19000:0:99999:7:::\n"
+        "nologin_u:$y$hash_n:19000:0:99999:7:::\n"
+        "false_u:$y$hash_f:19000:0:99999:7:::\n"
+        "locked:!!:19000:0:99999:7:::\n"
+        "dave:*LK*:19000:0:99999:7:::\n")
+    t.eq(console.unlocked_admins(c), ["alice"], "only active unlocked sudo/wheel/root accounts require auth")
+
+    # 2. Failed auth (wrong password / empty password / non-admin) blocks rollback and cancel
+    out = []
+    inp_feed = iter(["", "alice", "bob", "1", "c", "d"])
+    pw_feed = iter(["wrong", "", "secret"])
+    calls = []
+    r = console.run(c, inp=lambda p="": next(inp_feed), pw_inp=lambda p="": next(pw_feed),
+                    auth_fn=lambda u, pw: (calls.append((u, pw)), u == "alice" and pw == "right")[1],
+                    out=out.append)
+    t.eq(r, "desktop", "after 3 failed auth attempts only safe exit actions work")
+    t.ok(boot.pending(c) is None, "failed auth never schedules a restore")
+    t.ok("Too many failed attempts" in "\n".join(out) and "Not a choice: 1" in "\n".join(out)
+         and "Not a choice: c" in "\n".join(out), "failed auth blocks point selection and cancel", "\n".join(out))
+    t.eq(calls, [("alice", "wrong")], "empty password and non-admin user never pass auth")
+
+    # 3. Valid auth on attempt 2 (Enter picks single default admin) allows rollback
+    out[:] = []
+    inp_feed = iter(["", "", "1", "yes"])
+    pw_feed = iter(["wrong", "right"])
+    r = console.run(c, inp=lambda p="": next(inp_feed), pw_inp=lambda p="": next(pw_feed),
+                    auth_fn=lambda u, pw: u == "alice" and pw == "right", out=out.append)
+    t.eq(r, "scheduled", "valid auth after 1 wrong attempt allows scheduling restore")
+    t.eq((boot.pending(c) or {}).get("id"), a["id"], "scheduled point matches selection")
+    with engine.Lock(c):
+        boot.cancel(c, e)
+
+    # 4. Multiple unlocked admins: no default username, must specify valid admin
+    put(fx.r("/etc/shadow"),
+        "root:$6$hash_r:19000:0:99999:7:::\n"
+        "alice:$y$hash_a:19000:0:99999:7:::\n")
+    t.eq(console.unlocked_admins(c), ["alice", "root"], "unlocked root + sudo user both listed")
+    prompts = []
+    inp_feed = iter(["root", "1", "yes"])
+    pw_feed = iter(["rootpw"])
+    r = console.run(c, inp=lambda p="": (prompts.append(p), next(inp_feed))[1],
+                    pw_inp=lambda p="": next(pw_feed),
+                    auth_fn=lambda u, pw: u == "root" and pw == "rootpw", out=quiet)
+    t.eq(r, "scheduled", "root auth works with multiple unlocked admins")
+    t.ok(prompts[0] == "Username: ", "multiple admins prompt without a default", prompts[0])
+    with engine.Lock(c):
+        boot.cancel(c, e)
+
+    # 5. Unreadable /etc/shadow fails closed (does not bypass auth)
+    if os.geteuid() != 0:
+        os.chmod(fx.r("/etc/shadow"), 0o000)
+        try:
+            t.ok(len(console.unlocked_admins(c)) >= 1, "unreadable /etc/shadow fails closed with candidates")
+        finally:
+            os.chmod(fx.r("/etc/shadow"), 0o600)
+
+    # 6. Zero unlocked admins allows unauthenticated console rollback
+    put(fx.r("/etc/shadow"), "root:*:19000::::::\nalice:!:19000::::::\n")
+    t.eq(console.unlocked_admins(c), [], "all admins locked -> 0 unlocked admins")
+    inp_feed = iter(["1", "yes"])
+    r = console.run(c, inp=lambda p="": next(inp_feed), out=quiet)
+    t.eq(r, "scheduled", "0 unlocked admins allows unauthenticated console rollback")
+
+    # 7. pam_authenticate fails closed on missing PAM library, empty pw, unknown user
+    t.eq(console.pam_authenticate("alice", "pw", pam_lib="/nonexistent/libpam.so.0"), False,
+         "pam_authenticate fails closed when libpam fails to load")
+    t.eq(console.pam_authenticate("alice", ""), False, "pam_authenticate rejects empty password")
+    t.eq(console.pam_authenticate("", "pw"), False, "pam_authenticate rejects empty username")
+    t.eq(console.pam_authenticate("nonexistent_nfua_test_user", "wrong"), False,
+         "pam_authenticate returns False cleanly for nonexistent user via libpam.so.0")
+
+
+def test_grub_entry():
+    import subprocess
+    fx = world("grub")
+    lib = os.path.join(BASE, "grub-lib")
+    put(os.path.join(lib, "grub-mkconfig_lib"),
+        'make_system_path_relative_to_its_root() { echo "/@$1" | sed "s#//#/#; s#/@/\\$#/@#"; }\n'
+        'prepare_grub_to_access_device() { echo "insmod btrfs"; echo "search --no-floppy --fs-uuid --set=root 1111"; }\n')
+    stub = os.path.join(BASE, "grub-probe-stub")
+    put(stub, "#!/bin/sh\necho /dev/vda2\n")
+    os.chmod(stub, 0o755)
+    put(fx.r("/boot/vmlinuz"), "k")
+    put(fx.r("/boot/initrd.img"), "i")
+    script = os.path.join(fixture.REPO, "system", "45_nfua-restore")
+    env = {"PATH": "/usr/bin:/bin", "pkgdatadir": lib, "grub_probe": stub, "GRUB_DEVICE_UUID": "1111",
+           "GRUB_FS": "btrfs", "NFUA_RESTORE_GRUB_ROOT": fx.root}
+    r = subprocess.run(["sh", script], env=env, capture_output=True, text=True, timeout=30)
+    t.ok(r.returncode == 0 and r.stdout == "", "GRUB entry: nothing while the helper is not installed", r.stdout)
+    helper = fx.r("/usr/local/libexec/nfua-restore/nfua-restore-helper")
+    os.chmod(helper, 0o755)
+    r = subprocess.run(["sh", script], env=env, capture_output=True, text=True, timeout=30)
+    t.ok(r.returncode == 0 and "menuentry 'NFUA OS: restore points'" in r.stdout, "GRUB entry written", r.stdout + r.stderr)
+    t.ok("linux\t/@/boot/vmlinuz root=UUID=1111 ro rootflags=subvol=@ systemd.unit=nfua-restore-console.target"
+         in r.stdout, "GRUB entry: kernel, root, btrfs subvolume, console target", r.stdout)
+    t.ok("initrd\t/@/boot/initrd.img" in r.stdout and "search --no-floppy" in r.stdout, "GRUB entry: initrd + device")
+    env4 = dict(env, GRUB_CMDLINE_LINUX="cryptdevice=x resume=y", GRUB_CMDLINE_LINUX_DEFAULT="quiet splash")
+    r = subprocess.run(["sh", script], env=env4, capture_output=True, text=True, timeout=30)
+    t.ok("rootflags=subvol=@ cryptdevice=x resume=y systemd.unit=" in r.stdout and "quiet" not in r.stdout,
+         "GRUB entry: GRUB_CMDLINE_LINUX carried, not quiet splash", r.stdout)
+    env2 = dict(env, GRUB_FS="ext4")
+    r = subprocess.run(["sh", script], env=env2, capture_output=True, text=True, timeout=30)
+    t.ok("rootflags" not in r.stdout and "root=UUID=1111 ro systemd.unit" in r.stdout, "ext4: no rootflags", r.stdout)
+    env3 = dict(env, pkgdatadir=os.path.join(BASE, "no-such-lib"))
+    r = subprocess.run(["sh", script], env=env3, capture_output=True, text=True, timeout=30)
+    t.ok(r.returncode == 0 and r.stdout == "", "a missing GRUB library: no entry, update-grub never fails")
+    os.unlink(fx.r("/boot/initrd.img"))
+    r = subprocess.run(["sh", script], env=env, capture_output=True, text=True, timeout=30)
+    t.ok(r.returncode == 0 and r.stdout == "", "no initrd: no entry")
+
+
+def test_config():
+    t.raises(names.Invalid, lambda: config.check({"keep_count": 0}), "keep_count 0 refused")
+    t.raises(names.Invalid, lambda: config.check({"schedule": "hourly"}), "unknown schedule refused")
+    t.raises(names.Invalid, lambda: config.check({"extra_excludes": ["/usr"]}), "/usr cannot be left out")
+    t.raises(names.Invalid, lambda: config.check({"extra_excludes": ["/opt/*"]}), "patterns refused")
+    t.raises(names.Invalid, lambda: config.check({"nope": 1}), "unknown key refused")
+    t.eq(config.check({"extra_excludes": ["/opt/games/"]}), {"extra_excludes": ["/opt/games"]}, "folder cleaned")
+    t.eq(config.load("/nonexistent-root")["enabled"], False, "protection is off by default")
+    t.raises(names.Invalid, lambda: names.check_create({"token": "a", "description": "  ", "type": "Manual"}),
+             "an empty description is refused")
+    t.raises(names.Invalid, lambda: names.check_create({"token": "a", "description": "x", "type": "Undo"}),
+             "Undo points are never made on request")
+    t.eq(names.check_create({"token": "a", "description": "a\nb\tc" + "x" * 300})["description"][:5], "a b c",
+         "descriptions become one clean line")
+    t.raises(names.Invalid, lambda: names.check_restore({"token": "a", "id": "../../etc"}), "ids are checked")
+    t.eq(excludes.swap_files("Filename Type\n/swap\\040file file 1 0 -1\n/dev/zram0 partition 1 0 1\n"),
+         ["/swap file"], "swap files from /proc/swaps")
+    t.ok("--exclude=/var/lib/nfua-restore/*" in excludes.args(excludes.create_rules()), "the store is left out")
+
+
+for fn in (test_config, test_detect, test_guards, test_first_and_second_point, test_restore_and_undo,
+           test_failed_restore_put_back, test_interrupted, test_space, test_prune_and_delete, test_btrfs,
+           test_btrfs_nfua_layout, test_btrfs_store_permissions, test_btrfs_carry_over_fails, test_btrfs_home_inside,
+           test_failure_after_change, test_auto, test_gamemode_reads, test_apt_hook_guard, test_console,
+           test_console_auth, test_grub_entry):
+    t.section(fn)
+shutil.rmtree(BASE, ignore_errors=True)
+sys.exit(t.finish())

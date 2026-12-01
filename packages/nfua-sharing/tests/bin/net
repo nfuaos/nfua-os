@@ -1,0 +1,11 @@
+#!/bin/sh
+# The real net, but only with a private smb.conf (-s FILE under this test's work folder).
+W=$(dirname "$(dirname "$(realpath "$0")")")
+if [ "$1" != "-s" ]; then
+    echo "net $*" >> "$W/trap.log"; echo "test net: refused without -s" >&2; exit 97
+fi
+case "$2" in "$W"/*) ;; *)
+    echo "net $*" >> "$W/trap.log"; echo "test net: refused, not a test smb.conf" >&2; exit 97;;
+esac
+echo "net $*" >> "$W/net.log"
+exec /usr/bin/net "$@"

@@ -1,0 +1,15 @@
+Package: nfua-release
+Version: 1.4
+Architecture: all
+Maintainer: NFUA OS <hinoobfromua@gmail.com>
+Depends: base-files (>= 14), nfua-keyring
+Section: admin
+Priority: optional
+Multi-Arch: foreign
+Description: NFUA OS release identity and repository configuration
+ Names the system NFUA OS: the os-release and lsb-release files, the console
+ login line (issue, issue.net), the legal note of the login message, and the
+ NFUA OS APT repository source configuration. The base-files copies are
+ diverted (dpkg-divert) into /usr/lib/nfua-release and come back when this
+ package is removed. The login message loses the base distribution's help
+ links and its daily news timer is masked.

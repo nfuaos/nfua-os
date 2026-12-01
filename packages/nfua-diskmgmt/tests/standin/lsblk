@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stand-in lsblk: the copied JSON of the stand-in disks.
+exec cat "$NFUA_DISKMGMT_FAKE/lsblk.json"

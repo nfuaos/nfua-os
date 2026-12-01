@@ -1,0 +1,128 @@
+{
+ "base": "cd6ef18",
+ "rows": [
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {},\n \"helper\": {\n  \"/usr/local/libexec/nfua-cleanup/nfua-cleanup-helper\": \"missing\",\n  \"/usr/local/libexec/nfua-cleanup/nfua_cleanup/__init__.py\": \"missing\",\n  \"/usr/local/libexec/nfua-cleanup/nfua_cleanup/guard.py\": \"missing\",\n  \"/usr/local/libexec/nfua-cleanup/nfua_cleanup/base.py\": \"missing\",\n  \"/usr/local/libexec/nfua-cleanup/nfua_cleanup/system.py\": \"missing\",\n  \"/usr/share/dbus-1/system-services/io.github.nfuaos.Cleanup1.service\": \"missing\",\n  \"/etc/dbus-1/system.d/io.github.nfuaos.Cleanup1.conf\": \"missing\",\n  \"/usr/share/polkit-1/actions/io.github.nfuaos.cleanup.policy\": \"missing\"\n },\n \"helper_installed_by\": false\n}\n"
+  ],
+  [
+   [
+    "--dry-run"
+   ],
+   0,
+   "install.py: the user part would be installed (launcher, menu entry, icons)\n"
+  ],
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-cleanup\ninstalled <home>/.local/share/applications/nfua-cleanup.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-cleanup.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-cleanup.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-cleanup.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-cleanup.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-cleanup.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-cleanup.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-cleanup.png\n"
+  ],
+  [
+   [
+    "--helper",
+    "--dry-run"
+   ],
+   0,
+   "System part for Clean up system files (sudo) in <root>:\n  would write /usr/local/libexec/nfua-cleanup/nfua-cleanup-helper (755)\n  would write /usr/local/libexec/nfua-cleanup/nfua_cleanup/__init__.py (644)\n  would write /usr/local/libexec/nfua-cleanup/nfua_cleanup/guard.py (644)\n  would write /usr/local/libexec/nfua-cleanup/nfua_cleanup/base.py (644)\n  would write /usr/local/libexec/nfua-cleanup/nfua_cleanup/system.py (644)\n  would write /usr/share/dbus-1/system-services/io.github.nfuaos.Cleanup1.service (644)\n  would write /etc/dbus-1/system.d/io.github.nfuaos.Cleanup1.conf (644)\n  would write /usr/share/polkit-1/actions/io.github.nfuaos.cleanup.policy (644)\n  would run: install -d -o root -g root -m 755 <root>/var/lib/nfua-cleanup\nDone (dry run: nothing changed). Disk Cleanup can now clean up system files (your password is asked first).\n"
+  ],
+  [
+   [
+    "--helper"
+   ],
+   0,
+   "System part for Clean up system files (sudo) in <root>:\n  /usr/local/libexec/nfua-cleanup/nfua-cleanup-helper (755)\n  /usr/local/libexec/nfua-cleanup/nfua_cleanup/__init__.py (644)\n  /usr/local/libexec/nfua-cleanup/nfua_cleanup/guard.py (644)\n  /usr/local/libexec/nfua-cleanup/nfua_cleanup/base.py (644)\n  /usr/local/libexec/nfua-cleanup/nfua_cleanup/system.py (644)\n  /usr/share/dbus-1/system-services/io.github.nfuaos.Cleanup1.service (644)\n  /etc/dbus-1/system.d/io.github.nfuaos.Cleanup1.conf (644)\n  /usr/share/polkit-1/actions/io.github.nfuaos.cleanup.policy (644)\nDone. Disk Cleanup can now clean up system files (your password is asked first).\n"
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {\n  \"<home>/.local/bin/nfua-cleanup\": \"installed\",\n  \"<home>/.local/share/applications/nfua-cleanup.desktop\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-cleanup.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-cleanup.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-cleanup.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-cleanup.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-cleanup.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-cleanup.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-cleanup.png\": \"installed\"\n },\n \"helper\": {\n  \"/usr/local/libexec/nfua-cleanup/nfua-cleanup-helper\": \"current\",\n  \"/usr/local/libexec/nfua-cleanup/nfua_cleanup/__init__.py\": \"current\",\n  \"/usr/local/libexec/nfua-cleanup/nfua_cleanup/guard.py\": \"current\",\n  \"/usr/local/libexec/nfua-cleanup/nfua_cleanup/base.py\": \"current\",\n  \"/usr/local/libexec/nfua-cleanup/nfua_cleanup/system.py\": \"current\",\n  \"/usr/share/dbus-1/system-services/io.github.nfuaos.Cleanup1.service\": \"current\",\n  \"/etc/dbus-1/system.d/io.github.nfuaos.Cleanup1.conf\": \"current\",\n  \"/usr/share/polkit-1/actions/io.github.nfuaos.cleanup.policy\": \"current\"\n },\n \"helper_installed_by\": true\n}\n"
+  ],
+  [
+   [
+    "--helper"
+   ],
+   0,
+   "System part for Clean up system files (sudo) in <root>:\n  /usr/local/libexec/nfua-cleanup/nfua-cleanup-helper (755)\n  /usr/local/libexec/nfua-cleanup/nfua_cleanup/__init__.py (644)\n  /usr/local/libexec/nfua-cleanup/nfua_cleanup/guard.py (644)\n  /usr/local/libexec/nfua-cleanup/nfua_cleanup/base.py (644)\n  /usr/local/libexec/nfua-cleanup/nfua_cleanup/system.py (644)\n  /usr/share/dbus-1/system-services/io.github.nfuaos.Cleanup1.service (644)\n  /etc/dbus-1/system.d/io.github.nfuaos.Cleanup1.conf (644)\n  /usr/share/polkit-1/actions/io.github.nfuaos.cleanup.policy (644)\nDone. Disk Cleanup can now clean up system files (your password is asked first).\n"
+  ],
+  [
+   [
+    "--undo",
+    "--dry-run"
+   ],
+   0,
+   "System part (sudo) in <root>:\n  would run: rm -f <root>/usr/local/libexec/nfua-cleanup/nfua-cleanup-helper\n  would run: rm -f <root>/usr/local/libexec/nfua-cleanup/nfua_cleanup/__init__.py\n  would run: rm -f <root>/usr/local/libexec/nfua-cleanup/nfua_cleanup/guard.py\n  would run: rm -f <root>/usr/local/libexec/nfua-cleanup/nfua_cleanup/base.py\n  would run: rm -f <root>/usr/local/libexec/nfua-cleanup/nfua_cleanup/system.py\n  would run: rm -f <root>/usr/share/dbus-1/system-services/io.github.nfuaos.Cleanup1.service\n  would run: rm -f <root>/etc/dbus-1/system.d/io.github.nfuaos.Cleanup1.conf\n  would run: rm -f <root>/usr/share/polkit-1/actions/io.github.nfuaos.cleanup.policy\n  would run: rm -rf <root>/usr/local/libexec/nfua-cleanup\n  would run: rm -rf <root>/var/lib/nfua-cleanup\ninstall.py --undo: the user part would be removed\n"
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "System part (sudo) in <root>:\n  a copy of /var/lib/nfua-cleanup is in <home>/.local/share/nfua-cleanup/removed-state-<time>\n  rm -f <root>/usr/local/libexec/nfua-cleanup/nfua-cleanup-helper\n  rm -f <root>/usr/local/libexec/nfua-cleanup/nfua_cleanup/__init__.py\n  rm -f <root>/usr/local/libexec/nfua-cleanup/nfua_cleanup/guard.py\n  rm -f <root>/usr/local/libexec/nfua-cleanup/nfua_cleanup/base.py\n  rm -f <root>/usr/local/libexec/nfua-cleanup/nfua_cleanup/system.py\n  rm -f <root>/usr/share/dbus-1/system-services/io.github.nfuaos.Cleanup1.service\n  rm -f <root>/etc/dbus-1/system.d/io.github.nfuaos.Cleanup1.conf\n  rm -f <root>/usr/share/polkit-1/actions/io.github.nfuaos.cleanup.policy\n  rm -rf <root>/usr/local/libexec/nfua-cleanup\n  rm -rf <root>/var/lib/nfua-cleanup\nremoved <home>/.local/bin/nfua-cleanup\nremoved <home>/.local/share/applications/nfua-cleanup.desktop\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-cleanup.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-cleanup.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-cleanup.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-cleanup.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-cleanup.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-cleanup.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-cleanup.png\n"
+  ],
+  [
+   [
+    "--bogus"
+   ],
+   2,
+   "usage: install.py [--undo | --status | --helper] [--dry-run]\n"
+  ]
+ ],
+ "snapshots": [
+  {
+   "home": {
+    ".config/nfua-cleanup/install-state.json": "a63c0ee8dc79bf4b 664",
+    ".local/bin/nfua-cleanup": "e035d86081e49bc4 755",
+    ".local/share/applications/mimeinfo.cache": "4fea18b04d2fc623 664",
+    ".local/share/applications/nfua-cleanup.desktop": "8c87ac8484a5db63 644",
+    ".local/share/icons/hicolor/128x128/apps/nfua-cleanup.png": "e09938df5e2e6c53 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-cleanup.png": "02844af19e9b49bd 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-cleanup.png": "35481dd36792ec90 644",
+    ".local/share/icons/hicolor/256x256/apps/nfua-cleanup.png": "a353aa19871f8790 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-cleanup.png": "d13a2bde84962e09 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-cleanup.png": "6eba4c196eeecf4a 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-cleanup.png": "5390dbac93dc24cc 644",
+    ".local/share/icons/hicolor/icon-theme.cache": "bafe02ba64716ef3 644"
+   },
+   "root": {}
+  },
+  {
+   "home": {
+    ".config/nfua-cleanup/install-state.json": "a63c0ee8dc79bf4b 664",
+    ".local/bin/nfua-cleanup": "e035d86081e49bc4 755",
+    ".local/share/applications/mimeinfo.cache": "4fea18b04d2fc623 664",
+    ".local/share/applications/nfua-cleanup.desktop": "8c87ac8484a5db63 644",
+    ".local/share/icons/hicolor/128x128/apps/nfua-cleanup.png": "e09938df5e2e6c53 644",
+    ".local/share/icons/hicolor/16x16/apps/nfua-cleanup.png": "02844af19e9b49bd 644",
+    ".local/share/icons/hicolor/24x24/apps/nfua-cleanup.png": "35481dd36792ec90 644",
+    ".local/share/icons/hicolor/256x256/apps/nfua-cleanup.png": "a353aa19871f8790 644",
+    ".local/share/icons/hicolor/32x32/apps/nfua-cleanup.png": "d13a2bde84962e09 644",
+    ".local/share/icons/hicolor/48x48/apps/nfua-cleanup.png": "6eba4c196eeecf4a 644",
+    ".local/share/icons/hicolor/64x64/apps/nfua-cleanup.png": "5390dbac93dc24cc 644",
+    ".local/share/icons/hicolor/icon-theme.cache": "bafe02ba64716ef3 644",
+    ".local/share/nfua-cleanup/install-root.json": "27b79160c4e3d3c1 664"
+   },
+   "root": {
+    "etc/dbus-1/system.d/io.github.nfuaos.Cleanup1.conf": "e9ad5cbc7dc30ed9 644",
+    "usr/local/libexec/nfua-cleanup/nfua-cleanup-helper": "55aa5d54fbe49a05 755",
+    "usr/local/libexec/nfua-cleanup/nfua_cleanup/__init__.py": "e3b0c44298fc1c14 644",
+    "usr/local/libexec/nfua-cleanup/nfua_cleanup/base.py": "6e2e7990462b1903 644",
+    "usr/local/libexec/nfua-cleanup/nfua_cleanup/guard.py": "f8762719b7a53db5 644",
+    "usr/local/libexec/nfua-cleanup/nfua_cleanup/system.py": "7976014aec5f6ead 644",
+    "usr/share/dbus-1/system-services/io.github.nfuaos.Cleanup1.service": "e5a7e4b27c5d719f 644",
+    "usr/share/polkit-1/actions/io.github.nfuaos.cleanup.policy": "bff8b14d4746a6ae 644"
+   }
+  },
+  {
+   "home": {
+    ".local/share/applications/mimeinfo.cache": "4fea18b04d2fc623 664"
+   },
+   "root": {}
+  }
+ ],
+ "trap_calls": ""
+}

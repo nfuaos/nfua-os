@@ -1,0 +1,48 @@
+#!/bin/bash
+# install.py in the throwaway home of nfua_hidden only (fenced): install, status, run the launcher, undo.
+[ -n "$W" ] && case "$HOME" in "$W"/*) ;; *) echo "FAIL not in a sandbox home"; exit 1;; esac || { echo "FAIL no harness"; exit 1; }
+export NFUA_COMMON_INSTALL_FENCE="$HOME"
+pass=0; fail=0
+ok() { if [ "$1" = 0 ]; then echo "PASS $2"; pass=$((pass+1)); else echo "FAIL $2"; fail=$((fail+1)); fi; }
+! grep -n '"Claude"' install.py; ok $? "install.py names no folder layout (the library is found through nfua_games.wire)"
+python3 install.py > "$W/inst.txt" 2>&1; ok $? "install.py installs ($(tail -1 "$W/inst.txt"))"
+grep -q "NFUA_COMMON=$NFUA_COMMON" "$HOME/.local/bin/nfua-games"; ok $? "a library given by \$NFUA_COMMON is written into the launcher"
+[ -x "$HOME/.local/bin/nfua-games" ]; ok $? "the launcher is in ~/.local/bin"
+D="$HOME/.local/share/applications/nfua-games.desktop"
+grep -q '^Name=Game Library$' "$D"; ok $? "the menu entry"
+grep -q '^Categories=Game;Qt;$' "$D"; ok $? "in the Games category"
+[ -s "$HOME/.local/share/icons/hicolor/48x48/apps/nfua-games.png" ]; ok $? "the icon is drawn from its slot"
+A="$HOME/.config/autostart/nfua-games.desktop"
+grep -q 'nfua-games --steam-watch --start$' "$A"; ok $? "the sign-in step starts the Steam watcher unit"
+NFUA_GAMES_STEAM_ROOT="$W/none" timeout 20 "$HOME/.local/bin/nfua-games" --steam-watch --start; ok $? "... which does nothing when the setup is off"
+grep -q '^Exec=.*/nfua-games %f$' "$D"; ok $? "the menu entry passes a file (a double-click on a setup file)"
+grep -q '^MimeType=application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-ms-dos-executable;application/x-ms-ne-executable;application/x-msi;$' "$D"; ok $? "it lists the .exe / .msi types (exact database names)"
+S="$HOME/.local/share/kio/servicemenus/nfua-games-install.desktop"
+grep -q '^Type=Service$' "$S" && grep -q '^MimeType=application/x-msdownload;' "$S"; ok $? "the right-click menu file, by the exact type names"
+grep -q '^Exec=.*/nfua-games --open --mode install %f$' "$S" && grep -q '^Name=Install with Game Library$' "$S"; ok $? "... Install with Game Library"
+grep -q '^Exec=.*/nfua-games --open --mode run-once %f$' "$S" && grep -q '^Name=Run once with Game Library$' "$S"; ok $? "... Run once with Game Library"
+grep -q '^X-KDE-MaxNumberOfUrls=1$' "$S"; ok $? "... for one file at a time"
+gio mime application/x-msdownload 2>/dev/null | grep -q 'nfua-games.desktop'; ok $? "gio lists the Game Library for .exe files"
+gio mime application/x-msi 2>/dev/null | grep -q 'nfua-games.desktop'; ok $? "... and for .msi files"
+printf 'MZ' > "$W/fake.exe"
+out=$("$HOME/.local/bin/nfua-games" "$W/fake.exe" 2>&1); rc=$?
+[ "$rc" = 1 ] && echo "$out" | grep -q -- "--setup FILE --dry-run"; ok $? "a bare FILE goes to the install window (refused here without the test fence, with the plan hint)"
+"$HOME/.local/bin/nfua-games" --open "$W/fake.exe" --mode bogus > /dev/null 2>&1; [ $? = 2 ]; ok $? "--open with a bad --mode: 2"
+"$HOME/.local/bin/nfua-games" --open "$W/none.exe" > /dev/null 2>&1; [ $? = 1 ]; ok $? "--open of a missing file: 1"
+python3 install.py --status > /dev/null; ok $? "--status says installed"
+out=$("$HOME/.local/bin/nfua-games" --version); ok $? "the launcher runs the program"
+[ "${out%% *}" = "nfua-games" ]; ok $? "it is the Game Library ($out)"
+NFUA_GAMES_DESKTOP_DIRS="$HOME/.local/share/applications" NFUA_GAMES_STEAM_ROOT="$W/none" NFUA_GAMES_DIR="$W/none" \
+  "$HOME/.local/bin/nfua-games" --list --json > "$W/list.json"; ok $? "--list through the launcher"
+! grep -q '"Game Library"' "$W/list.json"; ok $? "its own menu entry is not listed as a game"
+python3 install.py --undo > /dev/null 2>&1; ok $? "--undo"
+[ ! -e "$HOME/.local/bin/nfua-games" ] && [ ! -e "$D" ] && [ ! -e "$A" ]; ok $? "--undo removed launcher, menu entry and sign-in step"
+[ ! -e "$S" ]; ok $? "--undo removed the right-click menu file"
+[ ! -e "$HOME/.config/nfua/games/install-state.json" ]; ok $? "--undo left no state file"
+python3 install.py --no-file-types > /dev/null 2>&1; ok $? "install.py --no-file-types"
+! grep -q '^MimeType=' "$D" && grep -q '^Exec=[^%]*/nfua-games$' "$D" && [ ! -e "$S" ]; ok $? "... no file types, no %f, no right-click menu"
+! gio mime application/x-msdownload 2>/dev/null | grep -q 'nfua-games.desktop'; ok $? "... gio does not list it for .exe"
+python3 install.py --undo > /dev/null 2>&1; ok $? "--undo again"
+python3 install.py --status > /dev/null; [ $? = 1 ]; ok $? "--status says not installed"
+echo "install: $pass passed, $fail failed"
+[ "$fail" = 0 ]

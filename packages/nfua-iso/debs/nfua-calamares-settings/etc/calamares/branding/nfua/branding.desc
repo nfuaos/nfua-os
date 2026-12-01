@@ -1,0 +1,42 @@
+# NFUA OS installer branding. Pictures are placeholders (the archive's Adwaita disk icon) until
+# the user assigns the slots installer.logo, installer.icon and installer.welcome (README 6).
+---
+componentName: nfua
+welcomeStyleCalamares: false
+welcomeExpandingLogo: true
+windowExpanding: normal
+windowSize: 900px,620px
+windowPlacement: center
+sidebar: widget
+navigation: widget
+
+strings:
+    productName:         "NFUA OS"
+    shortProductName:    "NFUA OS"
+    version:             "26.04 Beta"
+    shortVersion:        "26.04 Beta"
+    versionedName:       "NFUA OS 26.04 Beta"
+    shortVersionedName:  "NFUA OS 26.04 Beta"
+    bootloaderEntryName: "NFUA OS"
+    productUrl:          ""
+    supportUrl:          ""
+    knownIssuesUrl:      ""
+    releaseNotesUrl:     ""
+    donateUrl:           ""
+
+images:
+    productLogo:    "/usr/share/icons/Adwaita/scalable/devices/drive-harddisk.svg"
+    productIcon:    "/usr/share/icons/Adwaita/scalable/devices/drive-harddisk.svg"
+    productWelcome: "/usr/share/icons/Adwaita/scalable/devices/drive-harddisk.svg"
+
+slideshow: "show.qml"
+slideshowAPI: 2
+
+style:
+    SidebarBackground:        "#0078D7"
+    SidebarText:              "#FFFFFF"
+    SidebarTextCurrent:       "#FFFFFF"
+    SidebarBackgroundCurrent: "#005A9E"
+
+uploadServer:
+    type: "none"

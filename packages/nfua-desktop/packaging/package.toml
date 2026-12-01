@@ -1,0 +1,33 @@
+# packaging/package.toml of nfua-desktop (contract K2, nfua_common 0.2.42). Staged by
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+# Depends from the code: the File Explorer's modules (bridge.py imports them: file jobs, menus,
+# Properties, thumbnails), PyQt6, `xset` (the launcher tells a crash from the end of the X session),
+# `pgrep` (only one desktop per display), `xfconf-query` (the first start takes over the stock desktop's
+# background). Recommends: programs it starts from menus or on a crash (Settings' Display and
+# Personalisation pages, the taskbar's Shut Down box, the window theme tool, notifications) and what a
+# fresh account's defaults use: the default picture (nfua-backgrounds), the App Installer shortcut of
+# the first start (nfua-install), the middle click's Presets wheel (nfua-presets); each one missing
+# = today's look (black background, no shortcut, the middle click does nothing).
+# No hotkey: the user installer writes none into xfconf.
+
+[package]
+name = "nfua-desktop"
+summary = "Desktop with wallpaper, icons and the file manager's menus"
+description = """The desktop of the NFUA session: the wallpaper (picture, slideshow or colour) and \
+the icons of the Desktop folder with This PC, the home folder and the Recycle Bin, on a grid that \
+follows the taskbar. Icons can be moved, arranged, renamed, opened, dragged in and out and \
+saved as layouts.
+
+File operations, right-click menus, Properties and the copy queue are the File Explorer's own, so \
+the desktop behaves like an Explorer window. A launcher restarts it after a crash."""
+section = "x11"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "nfua-explorer", "python3-pyqt6", "x11-xserver-utils",
+           "procps", "xfconf"]
+recommends = ["nfua-settings", "nfua-taskbar", "nfua-theme", "libnotify-bin", "nfua-backgrounds",
+              "nfua-install", "nfua-presets"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="dlL" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#86efac"/>
+      <stop offset="55%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#16a34a"/>
+    </linearGradient>
+    <linearGradient id="dlR" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="55%" stop-color="#16a34a"/>
+      <stop offset="100%" stop-color="#14532d"/>
+    </linearGradient>
+  </defs>
+  <!-- Crisp drop shadow -->
+  <polygon points="11.2,4.4 20.8,4.4 20.8,15.6 27.2,15.6 16.0,27.8 4.8,15.6 11.2,15.6" fill="#052e16" fill-opacity="0.34" transform="translate(0,0.9)"/>
+  <!-- Faceted 3D emerald download arrow -->
+  <polygon points="11.2,4.4 16.0,4.4 16.0,27.8 4.8,15.6 11.2,15.6" fill="url(#dlL)"/>
+  <polygon points="16.0,4.4 20.8,4.4 20.8,15.6 27.2,15.6 16.0,27.8" fill="url(#dlR)"/>
+  <polygon points="11.2,4.4 20.8,4.4 20.8,15.6 27.2,15.6 16.0,27.8 4.8,15.6 11.2,15.6" fill="none" stroke="#14532d" stroke-width="0.65" stroke-linejoin="round"/>
+  <line x1="11.8" y1="5.1" x2="20.2" y2="5.1" stroke="#dcfce7" stroke-width="0.85" stroke-linecap="round"/>
+</svg>

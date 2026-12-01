@@ -1,0 +1,139 @@
+{
+ "format": 1,
+ "app": "sticky",
+ "root": "..",
+ "slots": [
+  {
+   "id": "sticky.app",
+   "where": "window icon of the notes and the notes list; tray entry; Start menu / launcher icon",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:note",
+   "tint": false
+  },
+  {
+   "id": "sticky.add",
+   "where": "+ (new note) in a note's strip and the New note button of the notes list",
+   "sizes": [
+    16,
+    20
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:add",
+   "tint": true
+  },
+  {
+   "id": "sticky.more",
+   "where": "... (menu) in a note's strip",
+   "sizes": [
+    16,
+    20
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:more_horizontal",
+   "tint": true
+  },
+  {
+   "id": "sticky.close",
+   "where": "x (close the note, it stays in the list) in a note's strip",
+   "sizes": [
+    16,
+    20
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:dismiss",
+   "tint": true
+  },
+  {
+   "id": "sticky.bold",
+   "where": "bold button in a note's format bar",
+   "sizes": [
+    16,
+    20
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:text_bold",
+   "tint": true
+  },
+  {
+   "id": "sticky.italic",
+   "where": "italic button in a note's format bar",
+   "sizes": [
+    16,
+    20
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:text_italic",
+   "tint": true
+  },
+  {
+   "id": "sticky.underline",
+   "where": "underline button in a note's format bar",
+   "sizes": [
+    16,
+    20
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:text_underline",
+   "tint": true
+  },
+  {
+   "id": "sticky.strike",
+   "where": "strikethrough button in a note's format bar",
+   "sizes": [
+    16,
+    20
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:text_strikethrough",
+   "tint": true
+  },
+  {
+   "id": "sticky.bullets",
+   "where": "bullet list button in a note's format bar",
+   "sizes": [
+    16,
+    20
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:text_bullet_list",
+   "tint": true
+  },
+  {
+   "id": "sticky.search",
+   "where": "search field of the notes list",
+   "sizes": [
+    16,
+    20
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:search",
+   "tint": true
+  }
+ ]
+}

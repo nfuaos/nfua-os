@@ -1,0 +1,1720 @@
+{
+ "format": 1,
+ "app": "shared",
+ "slots": [
+  {
+   "id": "symbol.back",
+   "where": "back arrow; used by eventviewer, explorer, power, settings (2026-11-18 scan) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:arrow_left",
+   "tint": true
+  },
+  {
+   "id": "symbol.brightness",
+   "where": "brightness (sun); used by power, settings (2026-11-18 scan) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:brightness_high",
+   "tint": true
+  },
+  {
+   "id": "symbol.cancel",
+   "where": "cancel / clear cross; used by eventviewer, explorer, paint, photoviewer, search (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-close.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-close",
+   "fallback": "fluent:dismiss",
+   "tint": true
+  },
+  {
+   "id": "symbol.check",
+   "where": "check mark; used by autorunstuner, explorer, paint (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-check.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-check",
+   "fallback": "fluent:checkmark",
+   "tint": true
+  },
+  {
+   "id": "symbol.chevron-down",
+   "where": "chevron pointing down (open a list); used by eventviewer, explorer, paint, photoviewer, power, settings (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/nav-chevron-down.svg",
+   "origin": "ours",
+   "source": "System UI Line/nav-chevron-down",
+   "fallback": "fluent:chevron_down",
+   "tint": true
+  },
+  {
+   "id": "symbol.chevron-right",
+   "where": "chevron pointing right (expand, submenu, next); used by eventviewer, explorer, photoviewer, power, search, settings (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/nav-chevron-right.svg",
+   "origin": "ours",
+   "source": "System UI Line/nav-chevron-right",
+   "fallback": "fluent:chevron_right",
+   "tint": true
+  },
+  {
+   "id": "symbol.chevron-up",
+   "where": "chevron pointing up (collapse); used by eventviewer, explorer, power (2026-11-18 scan) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:chevron_up",
+   "tint": true
+  },
+  {
+   "id": "symbol.copy",
+   "where": "copy; used by eventviewer, explorer, search (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-copy.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-copy",
+   "fallback": "fluent:copy",
+   "tint": true
+  },
+  {
+   "id": "symbol.diagnostic",
+   "where": "diagnostic (pulse line); used by eventviewer, settings (2026-11-18 scan) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:pulse",
+   "tint": true
+  },
+  {
+   "id": "symbol.document",
+   "where": "document outline; used by clipboard, search, settings (2026-11-18 scan) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:document",
+   "tint": true
+  },
+  {
+   "id": "symbol.folder",
+   "where": "folder outline; used by clipboard, search, settings (2026-11-18 scan) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:folder",
+   "tint": true
+  },
+  {
+   "id": "symbol.forward",
+   "where": "forward arrow; used by eventviewer, explorer, power, settings (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/nav-forward.svg",
+   "origin": "ours",
+   "source": "System UI Line/nav-forward",
+   "fallback": "fluent:arrow_right",
+   "tint": true
+  },
+  {
+   "id": "symbol.globe",
+   "where": "globe (network, language); used by search, settings (2026-11-18 scan) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:globe",
+   "tint": true
+  },
+  {
+   "id": "symbol.info",
+   "where": "information; used by autorunstuner, power, settings (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/stat-info-disc.svg",
+   "origin": "ours",
+   "source": "System UI Line/stat-info-disc",
+   "fallback": "fluent:info",
+   "tint": true
+  },
+  {
+   "id": "symbol.monitor",
+   "where": "monitor / display; used by power, settings (2026-11-18 scan) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:desktop",
+   "tint": true
+  },
+  {
+   "id": "symbol.moon",
+   "where": "moon (quiet hours, night); used by power, settings (2026-11-18 scan) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:weather_moon",
+   "tint": true
+  },
+  {
+   "id": "symbol.more",
+   "where": "more (three dots); used by clipboard, search (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/nav-more.svg",
+   "origin": "ours",
+   "source": "System UI Line/nav-more",
+   "fallback": "fluent:more_horizontal",
+   "tint": true
+  },
+  {
+   "id": "symbol.pause",
+   "where": "pause; used by explorer, photoviewer (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/media-pause.svg",
+   "origin": "ours",
+   "source": "System UI Line/media-pause",
+   "fallback": "fluent:pause",
+   "tint": true
+  },
+  {
+   "id": "symbol.pin",
+   "where": "pin; used by clipboard, search (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-pin.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-pin",
+   "fallback": "fluent:pin",
+   "tint": true
+  },
+  {
+   "id": "symbol.play",
+   "where": "play; used by autorunstuner, explorer, photoviewer, search (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/media-play.svg",
+   "origin": "ours",
+   "source": "System UI Line/media-play",
+   "fallback": "fluent:play",
+   "tint": true
+  },
+  {
+   "id": "symbol.power",
+   "where": "power button; used by eventviewer, power, settings (2026-11-18 scan) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:power",
+   "tint": true
+  },
+  {
+   "id": "symbol.redo",
+   "where": "redo; used by paint, photoviewer (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-redo.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-redo",
+   "fallback": "fluent:arrow_redo",
+   "tint": true
+  },
+  {
+   "id": "symbol.refresh",
+   "where": "refresh; used by eventviewer, explorer, power, settings (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/nav-refresh.svg",
+   "origin": "ours",
+   "source": "System UI Line/nav-refresh",
+   "fallback": "fluent:arrow_clockwise",
+   "tint": true
+  },
+  {
+   "id": "symbol.save",
+   "where": "save (disk); used by eventviewer, paint (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-save.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-save",
+   "fallback": "fluent:save",
+   "tint": true
+  },
+  {
+   "id": "symbol.search",
+   "where": "search (magnifier); used by clipboard, eventviewer, explorer, power, search, settings (2026-11-18 scan) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:search",
+   "tint": true
+  },
+  {
+   "id": "symbol.settings",
+   "where": "settings gear; used by eventviewer, search, settings (2026-11-18 scan) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:settings",
+   "tint": true
+  },
+  {
+   "id": "symbol.shield",
+   "where": "shield (security in general); used by autorunstuner, settings (2026-11-18 scan). Admin-rights markers use symbol.admin-shield",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/stat-shield.svg",
+   "origin": "ours",
+   "source": "System UI Line/stat-shield",
+   "fallback": "fluent:shield",
+   "tint": true
+  },
+  {
+   "id": "symbol.admin-shield",
+   "where": "the 'needs admin rights' marker on buttons such as Change settings (the user's final NFUA shield, 2026-11-19); qt.assets.admin_shield_icon()",
+   "sizes": [
+    16,
+    20,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "shield/nfua-shield",
+   "origin": "ours",
+   "source": "shield/nfua-shield",
+   "fallback": null,
+   "tint": false
+  },
+  {
+   "id": "symbol.switch",
+   "where": "switch (two arrows); used by paint, settings (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-swap.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-swap",
+   "fallback": "fluent:arrow_swap",
+   "tint": true
+  },
+  {
+   "id": "symbol.undo",
+   "where": "undo; used by autorunstuner, paint, photoviewer (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-undo.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-undo",
+   "fallback": "fluent:arrow_undo",
+   "tint": true
+  },
+  {
+   "id": "symbol.up",
+   "where": "up arrow (parent folder, move up); used by explorer, power, settings (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/nav-up.svg",
+   "origin": "ours",
+   "source": "System UI Line/nav-up",
+   "fallback": "fluent:arrow_up",
+   "tint": true
+  },
+  {
+   "id": "symbol.warning",
+   "where": "warning triangle; used by autorunstuner, photoviewer, power, settings (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/stat-warn.svg",
+   "origin": "ours",
+   "source": "System UI Line/stat-warn",
+   "fallback": "fluent:warning",
+   "tint": true
+  },
+  {
+   "id": "symbol.zoom-in",
+   "where": "zoom in; used by paint, photoviewer (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/img-zoom-in.svg",
+   "origin": "ours",
+   "source": "System UI Line/img-zoom-in",
+   "fallback": "fluent:zoom_in",
+   "tint": true
+  },
+  {
+   "id": "symbol.zoom-out",
+   "where": "zoom out; used by paint, photoviewer (2026-11-18 scan)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/img-zoom-out.svg",
+   "origin": "ours",
+   "source": "System UI Line/img-zoom-out",
+   "fallback": "fluent:zoom_out",
+   "tint": true
+  },
+  {
+   "id": "symbol.unpin",
+   "where": "unpin (pinned lists) (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-unpin.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-unpin",
+   "fallback": "fluent:pin_off",
+   "tint": true
+  },
+  {
+   "id": "symbol.open-external",
+   "where": "open in a new window / open externally (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-open-external.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-open-external",
+   "fallback": "fluent:window_new",
+   "tint": true
+  },
+  {
+   "id": "symbol.folder-open",
+   "where": "open file location (open folder) (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-folder-open.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-folder-open",
+   "fallback": "fluent:folder_open",
+   "tint": true
+  },
+  {
+   "id": "symbol.run-admin",
+   "where": "run as administrator (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-run-admin.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-run-admin",
+   "fallback": "fluent:shield_person",
+   "tint": true
+  },
+  {
+   "id": "symbol.history",
+   "where": "history (recent searches) (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-history.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-history",
+   "fallback": "fluent:history",
+   "tint": true
+  },
+  {
+   "id": "symbol.filter",
+   "where": "filter (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-filter.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-filter",
+   "fallback": "fluent:filter",
+   "tint": true
+  },
+  {
+   "id": "symbol.help",
+   "where": "help (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-help.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-help",
+   "fallback": "fluent:question_circle",
+   "tint": true
+  },
+  {
+   "id": "symbol.view",
+   "where": "view / visual effects (eye) (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/stat-eye.svg",
+   "origin": "ours",
+   "source": "System UI Line/stat-eye",
+   "fallback": "fluent:eye",
+   "tint": true
+  },
+  {
+   "id": "symbol.pane-open",
+   "where": "show / expand a side pane (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/nav-pane-open.svg",
+   "origin": "ours",
+   "source": "System UI Line/nav-pane-open",
+   "fallback": "fluent:panel_left_expand",
+   "tint": true
+  },
+  {
+   "id": "symbol.pane-close",
+   "where": "hide / collapse a side pane (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/nav-pane-close.svg",
+   "origin": "ours",
+   "source": "System UI Line/nav-pane-close",
+   "fallback": "fluent:panel_left_contract",
+   "tint": true
+  },
+  {
+   "id": "symbol.grip",
+   "where": "grip / reorder lines (list rows, menu) (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/nav-grip.svg",
+   "origin": "ours",
+   "source": "System UI Line/nav-grip",
+   "fallback": "fluent:re_order_dots_vertical",
+   "tint": true
+  },
+  {
+   "id": "symbol.stop",
+   "where": "stop (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/media-stop.svg",
+   "origin": "ours",
+   "source": "System UI Line/media-stop",
+   "fallback": "fluent:stop",
+   "tint": true
+  },
+  {
+   "id": "symbol.calculator",
+   "where": "calculator (quick tool) (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/app-calc.svg",
+   "origin": "ours",
+   "source": "System UI Line/app-calc",
+   "fallback": "fluent:calculator",
+   "tint": true
+  },
+  {
+   "id": "symbol.app",
+   "where": "an app (default app picture) (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/app-generic.svg",
+   "origin": "ours",
+   "source": "System UI Line/app-generic",
+   "fallback": "fluent:app_generic",
+   "tint": true
+  },
+  {
+   "id": "symbol.pc",
+   "where": "this PC (network diagram) (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/diag-pc.svg",
+   "origin": "ours",
+   "source": "System UI Line/diag-pc",
+   "fallback": "fluent:desktop",
+   "tint": true
+  },
+  {
+   "id": "symbol.volume-mute",
+   "where": "speaker muted (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/vol-mute.svg",
+   "origin": "ours",
+   "source": "System UI Line/vol-mute",
+   "fallback": "fluent:speaker_mute",
+   "tint": true
+  },
+  {
+   "id": "symbol.volume-0",
+   "where": "speaker level 0 (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/vol-0.svg",
+   "origin": "ours",
+   "source": "System UI Line/vol-0",
+   "fallback": "fluent:speaker_0",
+   "tint": true
+  },
+  {
+   "id": "symbol.volume-1",
+   "where": "speaker level 1 (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/vol-1.svg",
+   "origin": "ours",
+   "source": "System UI Line/vol-1",
+   "fallback": "fluent:speaker_1",
+   "tint": true
+  },
+  {
+   "id": "symbol.volume-2",
+   "where": "speaker level 2 (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/vol-2.svg",
+   "origin": "ours",
+   "source": "System UI Line/vol-2",
+   "fallback": "fluent:speaker_2",
+   "tint": true
+  },
+  {
+   "id": "symbol.volume-3",
+   "where": "speaker level 3 (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/vol-3.svg",
+   "origin": "ours",
+   "source": "System UI Line/vol-3",
+   "fallback": "fluent:speaker_2",
+   "tint": true
+  },
+  {
+   "id": "symbol.tile-compositor",
+   "where": "compositor quick tile (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/tile-compositor.svg",
+   "origin": "ours",
+   "source": "System UI Line/tile-compositor",
+   "fallback": "fluent:layer",
+   "tint": true
+  },
+  {
+   "id": "symbol.tile-ventilation",
+   "where": "ventilation quick tile (System UI Line, tinted with the look colour)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/tile-ventilation.svg",
+   "origin": "ours",
+   "source": "System UI Line/tile-ventilation",
+   "fallback": "fluent:weather_squalls",
+   "tint": true
+  },
+  {
+   "id": "symbol.chevron-left",
+   "where": "chevron left (previous breadcrumb) (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/nav-chevron-left.svg",
+   "origin": "ours",
+   "source": "System UI Line/nav-chevron-left",
+   "fallback": "fluent:chevron_left",
+   "tint": true
+  },
+  {
+   "id": "symbol.down",
+   "where": "down arrow (sort descending) (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/nav-down.svg",
+   "origin": "ours",
+   "source": "System UI Line/nav-down",
+   "fallback": "fluent:arrow_down",
+   "tint": true
+  },
+  {
+   "id": "symbol.delete",
+   "where": "delete / remove item (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-delete.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-delete",
+   "fallback": "fluent:delete",
+   "tint": true
+  },
+  {
+   "id": "symbol.edit",
+   "where": "edit (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-edit.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-edit",
+   "fallback": "fluent:edit",
+   "tint": true
+  },
+  {
+   "id": "symbol.open",
+   "where": "open (file dialog) (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/act-open.svg",
+   "origin": "ours",
+   "source": "System UI Line/act-open",
+   "fallback": "fluent:open",
+   "tint": true
+  },
+  {
+   "id": "symbol.rotate",
+   "where": "rotate picture (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/img-rotate.svg",
+   "origin": "ours",
+   "source": "System UI Line/img-rotate",
+   "fallback": "fluent:arrow_rotate_clockwise",
+   "tint": true
+  },
+  {
+   "id": "symbol.prev",
+   "where": "previous (picture, track) (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/media-prev.svg",
+   "origin": "ours",
+   "source": "System UI Line/media-prev",
+   "fallback": "fluent:previous",
+   "tint": true
+  },
+  {
+   "id": "symbol.next",
+   "where": "next (picture, track) (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/media-next.svg",
+   "origin": "ours",
+   "source": "System UI Line/media-next",
+   "fallback": "fluent:next",
+   "tint": true
+  },
+  {
+   "id": "symbol.fit",
+   "where": "fit picture to window (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/img-fit.svg",
+   "origin": "ours",
+   "source": "System UI Line/img-fit",
+   "fallback": "fluent:zoom_fit",
+   "tint": true
+  },
+  {
+   "id": "symbol.actual-size",
+   "where": "picture at actual size (1:1) (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/img-actual.svg",
+   "origin": "ours",
+   "source": "System UI Line/img-actual",
+   "fallback": "fluent:ratio_one_to_one",
+   "tint": true
+  },
+  {
+   "id": "symbol.picture",
+   "where": "a picture (fallback thumbnail) (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/img-picture.svg",
+   "origin": "ours",
+   "source": "System UI Line/img-picture",
+   "fallback": "fluent:image",
+   "tint": true
+  },
+  {
+   "id": "symbol.error",
+   "where": "error (cross in a circle) (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/stat-error-disc.svg",
+   "origin": "ours",
+   "source": "System UI Line/stat-error-disc",
+   "fallback": "fluent:error_circle",
+   "tint": true
+  },
+  {
+   "id": "symbol.alert",
+   "where": "critical alert (mark in a circle) (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/stat-alert-disc.svg",
+   "origin": "ours",
+   "source": "System UI Line/stat-alert-disc",
+   "fallback": "fluent:alert",
+   "tint": true
+  },
+  {
+   "id": "symbol.event-log",
+   "where": "event log (System UI Line, tinted with the look colour); no app draws it yet",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "ui-line/diag-log.svg",
+   "origin": "ours",
+   "source": "System UI Line/diag-log",
+   "fallback": "fluent:document_bullet_list",
+   "tint": true
+  },
+  {
+   "id": "symbol.event-properties",
+   "where": "event properties (preview link) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:document_text",
+   "tint": true
+  },
+  {
+   "id": "symbol.laptop",
+   "where": "laptop (lid) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:laptop",
+   "tint": true
+  },
+  {
+   "id": "symbol.battery",
+   "where": "battery (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:battery_10",
+   "tint": true
+  },
+  {
+   "id": "symbol.plugged-in",
+   "where": "plugged in (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:plug_connected",
+   "tint": true
+  },
+  {
+   "id": "symbol.mic",
+   "where": "microphone (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:mic",
+   "tint": true
+  },
+  {
+   "id": "symbol.clipboard",
+   "where": "clipboard (paste) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:clipboard_paste",
+   "tint": true
+  },
+  {
+   "id": "symbol.snip",
+   "where": "screen snip (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:cut",
+   "tint": true
+  },
+  {
+   "id": "symbol.network",
+   "where": "network (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:network_check",
+   "tint": true
+  },
+  {
+   "id": "symbol.wifi",
+   "where": "Wi-Fi: the user's Tray-Net 'wifi-4' picture (2026-11-20), tinted; the taskbar tray draws the same",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "tray-net/wifi-4.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-4",
+   "fallback": "fluent:wifi_1",
+   "tint": true
+  },
+  {
+   "id": "symbol.ethernet-warn",
+   "where": "Ethernet connected without Internet / limited: the user's Tray-Net 'wired-warn' picture (2026-11-20), line art tinted, the warning badge in its own colours",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "tray-net/wired-warn.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wired-warn",
+   "fallback": "fluent:plug_disconnected",
+   "tint": true
+  },
+  {
+   "id": "symbol.network-disconnected",
+   "where": "No network connection: the user's Tray-Net 'disconnected' picture (2026-11-20), line art tinted, the red badge in its own colours",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "tray-net/disconnected.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/disconnected",
+   "fallback": "fluent:plug_disconnected",
+   "tint": true
+  },
+  {
+   "id": "symbol.ethernet",
+   "where": "Ethernet (wired connection): the user's Tray-Net 'wired' picture (2026-11-20), tinted; the taskbar tray draws the same",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": "tray-net/wired.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wired",
+   "fallback": "fluent:plug_connected",
+   "tint": true
+  },
+  {
+   "id": "symbol.airplane",
+   "where": "airplane mode (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:airplane",
+   "tint": true
+  },
+  {
+   "id": "symbol.hotspot",
+   "where": "mobile hotspot (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:router",
+   "tint": true
+  },
+  {
+   "id": "symbol.vpn",
+   "where": "VPN (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:shield_lock",
+   "tint": true
+  },
+  {
+   "id": "symbol.person",
+   "where": "person (your info, account picture) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:person",
+   "tint": true
+  },
+  {
+   "id": "symbol.all-apps",
+   "where": "all apps (apps & features) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:apps",
+   "tint": true
+  },
+  {
+   "id": "symbol.touchpad",
+   "where": "touchpad (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:tablet",
+   "tint": true
+  },
+  {
+   "id": "symbol.autoplay",
+   "where": "AutoPlay (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:play_circle",
+   "tint": true
+  },
+  {
+   "id": "symbol.sync",
+   "where": "sync / update (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:arrow_sync",
+   "tint": true
+  },
+  {
+   "id": "symbol.ok",
+   "where": "completed (check in a circle) (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:checkmark_circle",
+   "tint": true
+  },
+  {
+   "id": "symbol.backup",
+   "where": "backup (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:archive",
+   "tint": true
+  },
+  {
+   "id": "symbol.personalise",
+   "where": "personalisation (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:paint_brush",
+   "tint": true
+  },
+  {
+   "id": "symbol.date-time",
+   "where": "date and time (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:calendar_clock",
+   "tint": true
+  },
+  {
+   "id": "symbol.keyboard",
+   "where": "keyboard (gap: no System UI Line picture yet; the free Fluent stand-in until the user assigns one)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "free",
+   "source": null,
+   "fallback": "fluent:keyboard",
+   "tint": true
+  }
+ ]
+}

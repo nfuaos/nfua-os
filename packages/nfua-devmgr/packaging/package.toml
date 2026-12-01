@@ -1,0 +1,40 @@
+# packaging/package.toml of Device Manager (contract K2, nfua_common 0.2.42). Staged by
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+# Depends from the code: PyQt6 (QtCore / QtGui / QtWidgets); GObject Gio + the GLib typelib (the
+# client and the root helper on the system bus); polkit (the helper asks it for every change);
+# udev (udevadm: the device database and the hot-plug monitor; the helper's rules); kmod (modinfo:
+# the Driver tab). Recommends: what it reads or starts when present: the PCI / USB / monitor name
+# lists (hwdata), journalctl (Events tab), lpstat (Print queues), udisks2 (the helper unmounts data
+# disks before their controller is disabled), the driver lists (ubuntu-drivers), firmware updates
+# (fwupd), App Installer and restore points (driver changes go through them). dpkg-query (dpkg) and
+# sync (coreutils) are essential: never listed. No hotkey.
+# Maintainer parts (packaging/postinst, prerm, postrm): the system bus reads the helper's policy;
+# removing the package first enables every device it disabled (as the user install's --undo);
+# purge removes the helper's state and rules file.
+
+[package]
+name = "nfua-devmgr"
+summary = "Device Manager: the hardware of this computer, enable or disable a device"
+description = """Device Manager of the NFUA desktop: every device of this computer by type, by \
+connection or by resource, with Properties (General, Driver, Details, Events, Resources), hidden \
+and not-present devices and live hot-plug updates. The hardware is read without root from the \
+device database, sysfs and the firmware table.
+
+Enable or disable a device through a small root helper on the system bus: the password is asked \
+every time, red warnings name what stops working, keyboards and mice get a keep-or-revert \
+countdown, and the device that shows the screen or holds the system disk can never be disabled. \
+A disabled device stays disabled after a restart; the boot word nfua_devmgr.safe skips that once.
+
+The Drivers view shows the display driver and the drivers and firmware updates the distribution \
+offers; a change goes through App Installer with a restore point and a recovery note."""
+section = "admin"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0", "polkitd", "udev",
+           "kmod"]
+recommends = ["hwdata", "systemd", "cups-client", "udisks2", "ubuntu-drivers-common", "fwupd", "nfua-install",
+              "nfua-restore"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

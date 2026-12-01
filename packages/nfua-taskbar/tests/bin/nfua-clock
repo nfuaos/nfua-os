@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stand-in for the Clock app (nfua-clock): notes its words in $W/nfua-clock.log, opens nothing.
+echo "$*" >> "${W:?}/nfua-clock.log"

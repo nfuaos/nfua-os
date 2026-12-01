@@ -1,0 +1,473 @@
+From: NFUA OS (win10frames)
+Subject: [PATCH] Rounded window corners: bottom arcs, and top corners with the buttons at the border
+
+Stock xfwm4 4.20 always adds the whole client rectangle to the frame's bounding shape (frame.c
+frameSetShape), so a theme can round only the top corners. With this patch a theme that sets
+`bottom_corner_radius=R` (device px, 1..64) and ships `bottom-{left,right}-round-{active,inactive}`
+pieces gets rounded bottom corners too:
+- frameSetShape subtracts the quarter-circle outside pixels of radius R from both bottom corners of
+  the frame shape (same hard-pixel rule as the theme's top corners); the client is a child of the
+  frame, so its corner pixels are clipped as well;
+- the bottom corner windows use the round pieces (an R x R border ring) and are raised above the
+  client once, so the border runs along the arc; their shape is the ring only;
+- only for decorated, rectangular windows that are not shaded, maximized either way, tiled or
+  fullscreen (those keep the plain pieces and the full shape: frameRoundBottomWanted);
+- the choice can change at any redraw (maximize, tile, shade, ...): the corner backgrounds are reset.
+Top corners (`top_corner_radius=R`, `rounded_button_offset=N`, `<button>-round-<state>`,
+`top-{left,right}-square-<state>`; the theme's plain top corner pieces already carry the arc):
+- windows with rounded corners (frameRoundTopWanted: the same windows as above) put their buttons at
+  rounded_button_offset (the theme: 0 = at the border) instead of button_offset, and the button at the
+  corner uses its "-round-" variant (the arc cut into it, the border ring drawn), so a hover / pressed
+  close button follows the arc; the frame shape follows from the pieces' masks as before;
+- windows that stay square (tiled, vertically maximized, shaded, ...) use the square top corner pieces,
+  also with the buttons at rounded_button_offset; maximized windows keep maximized_offset and the plain
+  buttons (the close button flush in the screen corner).
+A theme without the keys, or the stock xfwm4 with this theme, behaves exactly as before: the stock WM
+does not know the keys and never loads the *-round-* / *-square-* files. `xfwm4 --version` lists
+"NFUA bottom corner radius: Yes".
+Base: xfwm4 4.20.0 (Ubuntu 26.04 package 4.20.0-1build1, which carries no Debian patches).
+
+Index: src/client.c
+--- a/src/client.c
++++ b/src/client.c
+@@ -4351,6 +4351,12 @@
+         default:
+             break;
+     }
++    /* NFUA: the button at a rounded top corner carries the arc (only when the theme has the variant) */
++    if (state < STATE_TOGGLED && !xfwmPixmapNone (&screen_info->buttons_round[button][state]) &&
++        frameRoundTopWanted (c))
++    {
++        return &screen_info->buttons_round[button][state];
++    }
+     return &screen_info->buttons[button][state];
+ }
+ 
+Index: src/client.h
+--- a/src/client.h
++++ b/src/client.h
+@@ -332,6 +332,8 @@
+     gint fullscreen_monitors[4];
+     gint frame_extents[SIDE_COUNT];
+     tilePositionType tile_mode;
++    gboolean round_corners_raised;  /* NFUA: bottom corner windows stacked above the client */
++    gint round_bottom_drawn;        /* NFUA: round pieces last drawn: 1 = bottom, 2 = top */
+ 
+     /* Termination dialog */
+     gint dialog_pid;
+Index: src/frame.c
+--- a/src/frame.c
++++ b/src/frame.c
+@@ -70,6 +70,72 @@
+     return 0;
+ }
+ 
++/* NFUA: does this window get rounded bottom corners? A decorated, rectangular window with the round
++ * pieces loaded that is not shaded, maximized (either way), tiled or fullscreen and is larger than the arc.
++ * Independent of the frame layout, so the pieces' size can depend on it. */
++static gboolean
++frameRoundBottomWanted (Client * c)
++{
++    ScreenInfo *screen_info = c->screen_info;
++    int r = screen_info->params->bottom_corner_radius;
++
++    return r > 0 &&
++           !xfwmPixmapNone (&screen_info->corners_round[CORNER_BOTTOM_LEFT][ACTIVE]) &&
++           !xfwmPixmapNone (&screen_info->corners_round[CORNER_BOTTOM_RIGHT][ACTIVE]) &&
++           !xfwmPixmapNone (&screen_info->corners_round[CORNER_BOTTOM_LEFT][INACTIVE]) &&
++           !xfwmPixmapNone (&screen_info->corners_round[CORNER_BOTTOM_RIGHT][INACTIVE]) &&
++           FLAG_TEST (c->xfwm_flags, XFWM_FLAG_HAS_BORDER) &&
++           !FLAG_TEST (c->flags, CLIENT_FLAG_SHADED | CLIENT_FLAG_HAS_SHAPE |
++                                 CLIENT_FLAG_MAXIMIZED | CLIENT_FLAG_FULLSCREEN) &&
++           c->tile_mode == TILE_NONE &&
++           c->width > 2 * r && c->height > r;
++}
++
++/* NFUA: does this window get rounded TOP corners with the buttons at the border? The same windows as
++ * for the bottom (theme top_corner_radius > 0 with the square pieces loaded). Used by client.c for the
++ * edge button's round variant too. */
++gboolean
++frameRoundTopWanted (Client * c)
++{
++    ScreenInfo *screen_info = c->screen_info;
++    int r = screen_info->params->top_corner_radius;
++
++    return r > 0 &&
++           !xfwmPixmapNone (&screen_info->corners_square[CORNER_TOP_LEFT][ACTIVE]) &&
++           !xfwmPixmapNone (&screen_info->corners_square[CORNER_TOP_RIGHT][ACTIVE]) &&
++           !xfwmPixmapNone (&screen_info->corners_square[CORNER_TOP_LEFT][INACTIVE]) &&
++           !xfwmPixmapNone (&screen_info->corners_square[CORNER_TOP_RIGHT][INACTIVE]) &&
++           FLAG_TEST (c->xfwm_flags, XFWM_FLAG_HAS_BORDER) &&
++           !FLAG_TEST (c->flags, CLIENT_FLAG_SHADED | CLIENT_FLAG_HAS_SHAPE |
++                                 CLIENT_FLAG_MAXIMIZED | CLIENT_FLAG_FULLSCREEN) &&
++           c->tile_mode == TILE_NONE &&
++           c->width > 2 * r;
++}
++
++/* NFUA: the pixmap of a frame corner: the stretch alternative, else for the bottom corners of a window
++ * with rounded bottom corners the round piece, for the top corners of a window that stays square (while
++ * the theme rounds them) the square piece, else the plain one. */
++static xfwmPixmap *
++frameCornerPixmap (Client * c, int corner, int state)
++{
++    ScreenInfo *screen_info = c->screen_info;
++
++    if (!xfwmPixmapNone (&screen_info->corners_stretch[corner][state]))
++    {
++        return &screen_info->corners_stretch[corner][state];
++    }
++    if ((corner == CORNER_BOTTOM_LEFT || corner == CORNER_BOTTOM_RIGHT) && frameRoundBottomWanted (c))
++    {
++        return &screen_info->corners_round[corner][state];
++    }
++    if ((corner == CORNER_TOP_LEFT || corner == CORNER_TOP_RIGHT) && screen_info->params->top_corner_radius > 0 &&
++        !xfwmPixmapNone (&screen_info->corners_square[corner][state]) && !frameRoundTopWanted (c))
++    {
++        return &screen_info->corners_square[corner][state];
++    }
++    return &screen_info->corners[corner][state];
++}
++
+ static int
+ frameCornerWidth (Client * c, int corner, int state)
+ {
+@@ -81,14 +147,7 @@
+     {
+         return 0;
+     }
+-    if (!xfwmPixmapNone (&c->screen_info->corners_stretch[corner][state]))
+-    {
+-        return c->screen_info->corners_stretch[corner][state].width;
+-    }
+-    else
+-    {
+-        return c->screen_info->corners[corner][state].width;
+-    }
++    return frameCornerPixmap (c, corner, state)->width;
+ }
+ 
+ static int
+@@ -102,14 +161,7 @@
+     {
+         return 0;
+     }
+-    if (!xfwmPixmapNone (&c->screen_info->corners_stretch[corner][state]))
+-    {
+-        return c->screen_info->corners_stretch[corner][state].height;
+-    }
+-    else
+-    {
+-        return c->screen_info->corners[corner][state].height;
+-    }
++    return frameCornerPixmap (c, corner, state)->height;
+ }
+ 
+ static int
+@@ -123,6 +175,10 @@
+     {
+         return MAX (0, c->screen_info->params->maximized_offset);
+     }
++    if (c->screen_info->params->top_corner_radius > 0)
++    {
++        return c->screen_info->params->rounded_button_offset;     /* NFUA: buttons at the border */
++    }
+     return c->screen_info->params->button_offset;
+ }
+ 
+@@ -493,6 +549,70 @@
+     return chr;
+ }
+ 
++/* NFUA: cut the two bottom corners of the frame shape (screen_info->shape_win) to a quarter circle of
++ * radius R device px, the same hard-pixel rule as the theme's top corners: a pixel whose centre lies
++ * farther than R from the arc centre is cut. The client is a child of the frame, so it is clipped too. */
++static void
++frameCutBottomCorners (Client * c)
++{
++    ScreenInfo *screen_info = c->screen_info;
++    DisplayInfo *display_info = screen_info->display_info;
++    XRectangle rects[2 * 64];
++    int r, w, h, y, x, n;
++
++    if (!frameRoundBottomWanted (c) ||
++        !xfwmWindowVisible (&c->corners[CORNER_BOTTOM_LEFT]) ||
++        !xfwmWindowVisible (&c->corners[CORNER_BOTTOM_RIGHT]))
++    {
++        return;
++    }
++    if (!c->round_corners_raised)
++    {
++        /* the client is raised over every frame piece (client.c clientFrame); the bottom corner
++         * pieces draw the border along the arc, over the client's corner, so they go above it
++         * (their shape is the ring only: the rest of the client stays visible and clickable) */
++        XRaiseWindow (display_info->dpy, MYWINDOW_XWINDOW (c->corners[CORNER_BOTTOM_LEFT]));
++        XRaiseWindow (display_info->dpy, MYWINDOW_XWINDOW (c->corners[CORNER_BOTTOM_RIGHT]));
++        c->round_corners_raised = TRUE;
++    }
++    r = screen_info->params->bottom_corner_radius;
++    w = frameWidth (c);
++    h = frameHeight (c);
++    n = 0;
++    for (y = 0; y < r; y++)          /* y = rows up from the bottom edge */
++    {
++        double dy = r - (y + 0.5);
++        int cut = 0;
++
++        for (x = 0; x < r; x++)
++        {
++            double dx = r - (x + 0.5);
++            if (dx * dx + dy * dy > (double) r * r)
++            {
++                cut = x + 1;
++            }
++        }
++        if (cut > 0)
++        {
++            rects[n].x = 0;
++            rects[n].y = h - 1 - y;
++            rects[n].width = cut;
++            rects[n].height = 1;
++            n++;
++            rects[n].x = w - cut;
++            rects[n].y = h - 1 - y;
++            rects[n].width = cut;
++            rects[n].height = 1;
++            n++;
++        }
++    }
++    if (n)
++    {
++        XShapeCombineRectangles (display_info->dpy, screen_info->shape_win, ShapeBounding, 0, 0,
++                                 rects, n, ShapeSubtract, Unsorted);
++    }
++}
++
+ static void
+ frameSetShape (Client * c, int state, FramePixmap * frame_pix, int button_x[BUTTON_COUNT])
+ {
+@@ -580,16 +700,8 @@
+         {
+             if (xfwmWindowVisible (&c->corners[i]))
+             {
+-                if (!xfwmPixmapNone (&screen_info->corners_stretch[i][state]))
+-                {
+-                    XShapeCombineMask (display_info->dpy, MYWINDOW_XWINDOW (c->corners[i]),
+-                                       ShapeBounding, 0, 0, screen_info->corners_stretch[i][state].mask, ShapeSet);
+-                }
+-                else
+-                {
+-                    XShapeCombineMask (display_info->dpy, MYWINDOW_XWINDOW (c->corners[i]),
+-                                       ShapeBounding, 0, 0, screen_info->corners[i][state].mask, ShapeSet);
+-                }
++                XShapeCombineMask (display_info->dpy, MYWINDOW_XWINDOW (c->corners[i]),
++                                   ShapeBounding, 0, 0, frameCornerPixmap (c, i, state)->mask, ShapeSet);
+             }
+         }
+ 
+@@ -728,6 +840,7 @@
+             }
+         }
+     }
++    frameCutBottomCorners (c);
+     rect.x = 0;
+     rect.y = 0;
+     rect.width  = frameWidth (c);
+@@ -826,6 +939,15 @@
+         }
+     }
+ 
++    /* NFUA: the corner pieces and the edge button change between round and plain (maximize, tile, ...) */
++    if ((frameRoundBottomWanted (c) | (frameRoundTopWanted (c) << 1)) != c->round_bottom_drawn)
++    {
++        c->round_bottom_drawn = frameRoundBottomWanted (c) | (frameRoundTopWanted (c) << 1);
++        requires_clearing = TRUE;
++        width_changed = TRUE;
++        height_changed = TRUE;
++    }
++
+     if (CLIENT_HAS_FRAME (c))
+     {
+         /* First, hide the buttons that we don't have... */
+@@ -947,14 +1069,7 @@
+         {
+             for (i = 0; i < CORNER_COUNT; i++)
+             {
+-                if (!xfwmPixmapNone (&screen_info->corners_stretch[i][state]))
+-                {
+-                    xfwmWindowSetBG (&c->corners[i], &screen_info->corners_stretch[i][state]);
+-                }
+-                else
+-                {
+-                    xfwmWindowSetBG (&c->corners[i], &screen_info->corners[i][state]);
+-                }
++                xfwmWindowSetBG (&c->corners[i], frameCornerPixmap (c, i, state));
+             }
+         }
+ 
+Index: src/frame.h
+--- a/src/frame.h
++++ b/src/frame.h
+@@ -58,6 +58,7 @@
+                                                                  int,
+                                                                  int);
+ void                     frameSetShapeInput                     (Client *);
++gboolean                 frameRoundTopWanted                    (Client *);
+ void                     frameClearQueueDraw                    (Client *);
+ void                     frameQueueDraw                         (Client *,
+                                                                  gboolean);
+Index: src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -367,6 +367,7 @@
+     g_print ("No\n");
+ #endif /* HAVE_EPOXY */
+ #endif /* HAVE_COMPOSITOR */
++    g_print ("\t- NFUA bottom corner radius:                    Yes\n");
+ }
+ 
+ #ifdef HAVE_COMPOSITOR
+Index: src/screen.c
+--- a/src/screen.c
++++ b/src/screen.c
+@@ -314,12 +314,19 @@
+ 
+         xfwmPixmapInit (screen_info, &screen_info->corners_stretch[i][ACTIVE]);
+         xfwmPixmapInit (screen_info, &screen_info->corners_stretch[i][INACTIVE]);
++
++        xfwmPixmapInit (screen_info, &screen_info->corners_round[i][ACTIVE]);
++        xfwmPixmapInit (screen_info, &screen_info->corners_round[i][INACTIVE]);
++
++        xfwmPixmapInit (screen_info, &screen_info->corners_square[i][ACTIVE]);
++        xfwmPixmapInit (screen_info, &screen_info->corners_square[i][INACTIVE]);
+     }
+     for (i = 0; i < BUTTON_COUNT; i++)
+     {
+         for (j = 0; j < STATE_COUNT; j++)
+         {
+             xfwmPixmapInit (screen_info, &screen_info->buttons[i][j]);
++            xfwmPixmapInit (screen_info, &screen_info->buttons_round[i][j]);
+         }
+     }
+     for (i = 0; i < TITLE_COUNT; i++)
+Index: src/screen.h
+--- a/src/screen.h
++++ b/src/screen.h
+@@ -106,11 +106,14 @@
+     GdkRGBA title_colors[2];
+     GdkRGBA title_shadow_colors[2];
+     xfwmPixmap buttons[BUTTON_COUNT][STATE_COUNT];
++    xfwmPixmap buttons_round[BUTTON_COUNT][STATE_COUNT];   /* NFUA: <button>-round-<state> (edge button with the top arc) */
+     xfwmPixmap corners[CORNER_COUNT][2];
+     xfwmPixmap sides[SIDE_COUNT][2];
+     xfwmPixmap title[TITLE_COUNT][2];
+     xfwmPixmap top[TITLE_COUNT][2];
+     xfwmPixmap corners_stretch[CORNER_COUNT][2];
++    xfwmPixmap corners_round[CORNER_COUNT][2];   /* NFUA: bottom-*-round-* (rounded bottom corners) */
++    xfwmPixmap corners_square[CORNER_COUNT][2];  /* NFUA: top-*-square-* (top corners of windows that stay square) */
+     xfwmPixmap sides_stretch[SIDE_COUNT][2];
+ 
+     /* Per screen graphic contexts */
+Index: src/settings.c
+--- a/src/settings.c
++++ b/src/settings.c
+@@ -486,6 +486,18 @@
+         g_snprintf(imagename, sizeof (imagename), "%s-inactive-stretch", side_names[i]);
+         xfwmPixmapLoad (screen_info, &screen_info->sides_stretch[i][INACTIVE], theme, imagename, colsym);
+     }
++    /* NFUA: rounded bottom corners. With bottom_corner_radius > 0 the theme also has
++     * "bottom-{left,right}-round-{active,inactive}" (an R x R border ring); a frame whose bottom corners
++     * are rounded uses those instead of the plain bottom corner pieces (frame.c frameCornerPixmap). The
++     * stock xfwm4 ignores the key and the files, so the theme is valid for both. */
++    screen_info->params->bottom_corner_radius = CLAMP (getIntValue ("bottom_corner_radius", rc), 0, 64);
++    /* NFUA: rounded top corners with the buttons at the border. With top_corner_radius > 0 the theme's
++     * top corner pieces (already cut to the arc) serve windows with rounded corners, the buttons sit at
++     * rounded_button_offset, and the button at the corner uses "<button>-round-<state>" (the arc cut into
++     * it, the border ring drawn); windows that stay square (tiled, ...) use "top-{left,right}-square-<state>".
++     * The stock xfwm4 reads none of this and keeps button_offset and the plain pieces. */
++    screen_info->params->top_corner_radius = CLAMP (getIntValue ("top_corner_radius", rc), 0, 64);
++    screen_info->params->rounded_button_offset = getIntValue ("rounded_button_offset", rc);
+     for (i = 0; i < CORNER_COUNT; i++)
+     {
+         g_snprintf(imagename, sizeof (imagename), "%s-active", corner_names[i]);
+@@ -494,6 +506,26 @@
+         g_snprintf(imagename, sizeof (imagename), "%s-inactive", corner_names[i]);
+         xfwmPixmapLoad (screen_info, &screen_info->corners[i][INACTIVE], theme, imagename, colsym);
+ 
++        if (screen_info->params->top_corner_radius > 0 &&
++            (i == CORNER_TOP_LEFT || i == CORNER_TOP_RIGHT))
++        {
++            g_snprintf(imagename, sizeof (imagename), "%s-square-active", corner_names[i]);
++            xfwmPixmapLoad (screen_info, &screen_info->corners_square[i][ACTIVE], theme, imagename, colsym);
++
++            g_snprintf(imagename, sizeof (imagename), "%s-square-inactive", corner_names[i]);
++            xfwmPixmapLoad (screen_info, &screen_info->corners_square[i][INACTIVE], theme, imagename, colsym);
++        }
++
++        if (screen_info->params->bottom_corner_radius > 0 &&
++            (i == CORNER_BOTTOM_LEFT || i == CORNER_BOTTOM_RIGHT))
++        {
++            g_snprintf(imagename, sizeof (imagename), "%s-round-active", corner_names[i]);
++            xfwmPixmapLoad (screen_info, &screen_info->corners_round[i][ACTIVE], theme, imagename, colsym);
++
++            g_snprintf(imagename, sizeof (imagename), "%s-round-inactive", corner_names[i]);
++            xfwmPixmapLoad (screen_info, &screen_info->corners_round[i][INACTIVE], theme, imagename, colsym);
++        }
++
+         /* stretch bitmap alternatives */
+         g_snprintf(imagename, sizeof (imagename), "%s-active-stretch", corner_names[i]);
+         xfwmPixmapLoad (screen_info, &screen_info->corners_stretch[i][ACTIVE], theme, imagename, colsym);
+@@ -507,6 +539,11 @@
+         {
+             g_snprintf(imagename, sizeof (imagename), "%s-%s", button_names[i], button_state_names[j]);
+             xfwmPixmapLoad (screen_info, &screen_info->buttons[i][j], theme, imagename, colsym);
++            if (screen_info->params->top_corner_radius > 0)
++            {
++                g_snprintf(imagename, sizeof (imagename), "%s-round-%s", button_names[i], button_state_names[j]);
++                xfwmPixmapLoad (screen_info, &screen_info->buttons_round[i][j], theme, imagename, colsym);
++            }
+         }
+     }
+     for (i = 0; i < TITLE_COUNT; i++)
+@@ -687,6 +724,9 @@
+         {"button_layout", NULL, G_TYPE_STRING, TRUE},
+         {"button_offset", NULL, G_TYPE_INT, TRUE},
+         {"button_spacing", NULL, G_TYPE_INT, TRUE},
++        {"bottom_corner_radius", NULL, G_TYPE_INT, FALSE},
++        {"rounded_button_offset", NULL, G_TYPE_INT, FALSE},
++        {"top_corner_radius", NULL, G_TYPE_INT, FALSE},
+         {"click_to_focus", NULL, G_TYPE_BOOLEAN, TRUE},
+         {"cycle_apps_only", NULL, G_TYPE_BOOLEAN, TRUE},
+         {"cycle_draw_frame", NULL, G_TYPE_BOOLEAN, TRUE},
+@@ -965,12 +1005,19 @@
+ 
+         xfwmPixmapFree (&screen_info->corners_stretch[i][ACTIVE]);
+         xfwmPixmapFree (&screen_info->corners_stretch[i][INACTIVE]);
++
++        xfwmPixmapFree (&screen_info->corners_round[i][ACTIVE]);
++        xfwmPixmapFree (&screen_info->corners_round[i][INACTIVE]);
++
++        xfwmPixmapFree (&screen_info->corners_square[i][ACTIVE]);
++        xfwmPixmapFree (&screen_info->corners_square[i][INACTIVE]);
+     }
+     for (i = 0; i < BUTTON_COUNT; i++)
+     {
+         for (j = 0; j < STATE_COUNT; j++)
+         {
+             xfwmPixmapFree (&screen_info->buttons[i][j]);
++            xfwmPixmapFree (&screen_info->buttons_round[i][j]);
+         }
+     }
+     for (i = 0; i < TITLE_COUNT; i++)
+Index: src/settings.h
+--- a/src/settings.h
++++ b/src/settings.h
+@@ -192,6 +192,9 @@
+     int frame_border_top;
+     int inactive_opacity;
+     int maximized_offset;
++    int bottom_corner_radius;   /* NFUA: themerc bottom_corner_radius, device px; 0 = square */
++    int top_corner_radius;      /* NFUA: themerc top_corner_radius, device px; 0 = the stock behaviour */
++    int rounded_button_offset;  /* NFUA: themerc rounded_button_offset, used instead of button_offset */
+     int move_opacity;
+     int placement_mode;
+     int placement_ratio;

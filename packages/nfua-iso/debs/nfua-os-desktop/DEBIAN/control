@@ -1,0 +1,14 @@
+Package: nfua-os-desktop
+Version: 1.1
+Architecture: all
+Maintainer: NFUA OS <hinoobfromua@gmail.com>
+Depends: @DEPENDS@
+Recommends: @RECOMMENDS@
+Section: metapackages
+Priority: optional
+Multi-Arch: foreign
+Description: NFUA OS desktop (metapackage)
+ Depends on every part of the NFUA desktop that ships on each NFUA OS ISO:
+ the release identity, the shared library, the hardware defaults and the boot
+ screen, and the NFUA apps as they become packages. Removing it removes none
+ of them.

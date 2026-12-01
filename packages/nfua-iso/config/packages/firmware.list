@@ -1,0 +1,5 @@
+# Firmware and microcode (linux-generic depends on them too; listed so the image says so).
+linux-firmware
+firmware-sof-signed
+intel-microcode
+amd64-microcode

@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- nfua-sharing (network folder sharing on Samba). Installed by nfua-sharing's install.py,
+     removed by install.py undo. -->
+<policyconfig>
+  <vendor>nfua-sharing</vendor>
+  <icon_name>folder-remote</icon_name>
+
+  <action id="io.github.nfuaos.sharing.read">
+    <description>Read the network sharing settings</description>
+    <message>Authentication is required to read the network sharing settings</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.nfuaos.sharing.sessions">
+    <description>Read active network sharing sessions</description>
+    <message>Authentication is required to view who is connected to your shared folders</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.nfuaos.sharing.change">
+    <description>Change the network sharing settings</description>
+    <message>Advanced sharing settings: authentication is required to turn file sharing, network discovery or password protected sharing on or off</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="io.github.nfuaos.sharing.password">
+    <description>Set your network (Samba) password</description>
+    <message>Authentication is required to set the password other PCs use to open your shared folders</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

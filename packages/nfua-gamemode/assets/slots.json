@@ -1,0 +1,29 @@
+{
+ "format": 1,
+ "app": "gamemode",
+ "root": "..",
+ "slots": [
+  {
+   "id": "gamemode.app",
+   "where": "window icon, task bar button, menu entry (installed hicolor PNGs 16-128)",
+   "sizes": [
+    16,
+    20,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/app-gamemode_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools Carbon Unified/png-full/app-gamemode",
+   "fallback": null,
+   "tint": false
+  }
+ ]
+}

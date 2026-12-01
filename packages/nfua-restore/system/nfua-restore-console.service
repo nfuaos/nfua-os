@@ -1,0 +1,23 @@
+# NFUA OS restore points: the text screen of the boot entry "NFUA OS: restore points" (lists the points,
+# schedules one with a typed "yes", starts the desktop, restarts or powers off; never a shell).
+# Installed by nfua-restore's install.py --helper.
+[Unit]
+Description=Restore point console (NFUA OS)
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=sysinit.target plymouth-start.service
+Before=shutdown.target
+
+[Service]
+Type=idle
+ExecStartPre=-/usr/bin/plymouth --wait quit
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/nfua-restore/nfua-restore-helper --console
+StandardInput=tty-force
+StandardOutput=inherit
+StandardError=inherit
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+KillMode=process
+IgnoreSIGPIPE=no
+SendSIGHUP=yes

@@ -1,0 +1,17 @@
+{
+    "file_format_version": "1.1.2",
+    "layer": {
+        "name": "VK_LAYER_GAMECAPTURE@LAYER_SUFFIX@",
+        "type": "GLOBAL",
+        "library_path": "@LAYER_LIBRARY_PATH@",
+        "api_version": "@LAYER_API_VERSION@",
+        "implementation_version": "1",
+        "description": "Linux native game capture implicit Vulkan layer",
+        "functions": {
+            "vkNegotiateLoaderLayerInterfaceVersion": "GameCapture_Negotiate"
+        },
+        "disable_environment": {
+            "DISABLE_GAME_CAPTURE": "1"
+        }
+    }
+}

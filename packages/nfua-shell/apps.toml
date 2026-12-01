@@ -1,0 +1,2132 @@
+# The NFUA shell apps, one [[app]] entry each. `nfua-shell` reads only this file:
+# a new app is one entry here.
+#
+# Paths: "~" is the home folder; a relative path is relative to <apps>.
+#
+#   id        short name used on the command line
+#   name      what the user calls it
+#   dir       project folder under <apps> (its git repo)
+#   kind      "resident" (stays loaded), "ondemand" (starts when used), "theme" (an xfwm4
+#             theme, `theme` = its name, `theme_scaled` = its per-scale names, also "selected"), "library" (code the apps import; no process),
+#             "data" (data files only, e.g. an Xcursor theme: installed / missing = its folder;
+#             no process, no import, no launcher)
+#   launcher  file in ~/.local/bin that must exist (doctor)
+#   hotkeys   Xfce keys that must start its launcher, as written in the keyboard settings
+#             ("<Super>r"); doctor checks the replay script and the live settings
+#   autostart file names in ~/.config/autostart that start it at login
+#   unit      systemd user unit that runs it (instead of / next to autostart)
+#   startup_items  the nfua-startup items (its catalog ids) that start this app at login: item, the
+#             autostart file it switches, the process role it starts ("main" = the app). When the
+#             session profile (`nfua-startup --profile status`: Low-RAM, Headless) turns an item off,
+#             the doctor shows that file / role as "off by profile <name>", not as a problem
+#   procs     how to recognise its processes: script = the program file (after resolving
+#             links; argv[0], or argv[1] of an interpreter), args = words that must be on
+#             the command line, role = shown in the table ("main" decides running or not),
+#             optional = true: a helper that is not always there
+#   status    its OWN status command; status_kind says how to read the answer:
+#             "json"  JSON on stdout; "running": false (or exit 1 / "not running" without
+#                     JSON) = down; the pid is "pid", "daemon.pid" or the first of "pids"
+#             "info"  JSON that does not say whether a process runs (a list, a theme):
+#                     only checked for being valid and quick (doctor)
+#             "exit"  no JSON: exit code 0 = up
+#   status_limit  optional float (seconds) overriding the default 1.0 s doctor status timeout
+#   restart   its OWN documented restart path:
+#             how = "own"         run cmd as it is (the app restarts itself)
+#             how = "systemd-run" quit (cmd `quit`), then start `exec` as a
+#                                 `systemd-run --user --collect` unit with the session
+#                                 environment; unit = fixed unit name
+#             doc    where the path is written down ("" = not documented: the session-environment rule
+#                    is used and --dry-run says so)
+#             default = false     not part of a bare `--restart` (must be named), with `why`
+#             also   ids restarted right after this one
+#   order     restart order (low first)
+#   switched_on_when  a file (e.g. its autostart entry) that exists only once the app is switched on;
+#             until then it is shown as "not switched on" and left out of resident checks and restarts
+#   nfua_native  true = a program born under its NFUA name (no old name, no legacy-names row)
+#   not_shipped  repo paths its package leaves out besides the common rules (tests/, docs, *.md,
+#             packaging/: licences.shipped): globs, names, or folders ending in "/"; `--brand-check
+#             --shipped` counts brand hits without them (gate A's budget, M3 decision Q2)
+#   distro    false = a personal tool of this PC, never in the distro: the doctor's LICENSE check
+#             leaves it out
+#   packaged  where the app's PACKAGE puts what this PC has under another name (read only where the
+#             checkout / ~/.local/bin / ~/.config/autostart one is not there, so this PC is unchanged):
+#             dir = its folder under /usr/lib/nfua; launcher = its /usr/bin command for the doctor's
+#             launcher check; commands = {"<~/.local/bin name>" = "<a /usr/bin name>" or "<folder>/<file>"
+#             (a file of the packaged app folder)} for status / restart / unit commands; autostart =
+#             {"<file name here>" = "<the package's start file name>"} in the system autostart folders;
+#             status = status argv to use when installed as a package (e.g. greeter.py instead of install.py)
+#   licence   derived = {"<shipped path glob>" = "<repo source glob>"}: files the package MAKES at stage
+#             time from tracked sources (artwork/*.png -> usr/share/.../*.jpg); `--copyright` puts each
+#             in the stanza of its sources' licence (a glob that matches no tracked file = unknown)
+#   root_licence  expected root licence SPDX id when not Unlicense (e.g. "GPL-2.0-or-later" for COPYING)
+#   copyright     ";"- or newline-separated copyright holders for `Files: *` in `--copyright` (default: licences.COPYRIGHT)
+#   [[app.test]] a suite the project's README names as safe (hidden screen / sandbox):
+#             cmd (run by bash in the project folder), timeout in seconds,
+#             slow = true  only with `--test --slow`, note = shown next to the result
+#             root = "read"  what its READ-ONLY sudo calls may do (tools/test-sudo/allow.py); default nothing
+#             root_refused_ok = ["regex", …]  refused sudo calls the suite handles by skipping (recorded, not a failure)
+#             summary = "pass-lines"  the suite prints no summary line; its PASS / FAIL lines count (else: not ok)
+#             reads = ["app", …]  apps whose code the suite imports (information; no conflict key)
+#             expected_crashes = ["regex"]  command lines of processes the suite crashes on purpose
+#             exclusive = true  timing / wake-up / memory measurements: waits until no other
+#                         --test runs and blocks new ones while it goes (parallel runs: nfua_shell.py claim_slot)
+#             light = true  no X server, no Qt / GTK, no build: may take the slots above test_slots
+#                         (up to test_slots_light); every other suite counts as heavy
+#             locks = ["name", …]  extra conflict keys: suites of DIFFERENT apps that share one never
+#                         run at once (in any run); the app's own key always applies
+
+# ------------------------------------------------------------------ test slots (every concurrent run)
+# Suites of ALL `nfua-shell --test` runs at once (each run takes a slot per suite; `--jobs N` lets
+# one run fan out over several).  $NFUA_SHELL_TEST_SLOTS overrides test_slots (and then light =
+# the same number).  Hard caps in nfua_shell.py: heavy 6, light 8.  Old value: 3 (until 2026-11-18).
+test_slots = 6
+test_slots_light = 8
+
+# ------------------------------------------------------------------ resident apps
+[[app]]
+id = "search"
+name = "Search"
+dir = "nfua-search"
+kind = "resident"
+launcher = "nfua-search"
+autostart = ["nfua-search-flyout.desktop"]
+startup_items = [{ item = "searchd", role = "main" },
+                 { item = "searchflyout", autostart = "nfua-search-flyout.desktop", role = "flyout" }]
+unit = "nfua-search.service"
+order = 10
+procs = [
+  { script = "nfua-search/searchd.py", role = "main" },
+  { script = "nfua-search/indexer.py", role = "indexer" },
+  { script = "nfua-search/run.py", args = ["--daemon"], role = "flyout" },     # unit nfua-search-flyout
+]
+status = ["/usr/bin/python3", "nfua-search/searchd.py", "ping"]
+status_kind = "json"
+restart = { how = "own", cmd = ["/usr/bin/python3", "nfua-search/install.py", "--restart"], doc = "nfua-search/README.md (install.py --restart)" }
+# one runner, split by part (tests/all.sh with no name runs them all: 479 checks on 2026-11-15)
+[[app.test]]
+name = "daemon"
+cmd = "tests/all.sh daemon"
+timeout = 900
+[[app.test]]
+name = "explorer-hook"
+cmd = "tests/all.sh explorer-hook"
+timeout = 300
+[[app.test]]
+name = "explorer-ui"
+cmd = "tests/all.sh explorer-ui"
+timeout = 300
+shares = "explorer"
+[[app.test]]
+name = "flyout"
+cmd = "tests/all.sh flyout"
+timeout = 600
+[[app.test]]
+name = "pin"
+cmd = "tests/all.sh pin"
+timeout = 600
+[[app.test]]
+name = "pause"
+cmd = "tests/all.sh pause"
+timeout = 600
+[[app.test]]
+name = "startmenu"
+cmd = "tests/all.sh startmenu"
+timeout = 600
+[[app.test]]
+name = "install"
+cmd = "tests/all.sh install"
+timeout = 600
+[[app.test]]
+name = "reach"
+cmd = "tests/all.sh reach"
+timeout = 120
+note = "Settings pages, Control Panel and calculator results"
+[[app.test]]
+name = "place"
+cmd = "tests/all.sh place"
+timeout = 300
+note = "flyout placement at the taskbar edge"
+[[app.test]]
+name = "memory"
+exclusive = true
+cmd = "tests/all.sh memory"
+timeout = 300
+[[app.test]]
+name = "stress"
+exclusive = true
+cmd = "tests/all.sh stress"
+timeout = 1800
+slow = true
+note = "120 000 files"
+[[app.test]]
+name = "glyph"
+cmd = "tests/all.sh glyph"
+timeout = 300
+note = "the taskbar button's hand-built magnifier set: every size, both inks"
+
+[[app]]
+id = "actioncenter"
+name = "Action Center"
+dir = "nfua-actioncenter"
+kind = "resident"
+launcher = "nfua-actioncenter"
+autostart = ["nfua-actioncenter.desktop"]
+order = 20
+procs = [{ script = "nfua-actioncenter/run.py", args = ["--daemon"], role = "main" }]
+status = ["/usr/bin/python3", "nfua-actioncenter/run.py", "--status"]
+status_kind = "json"
+# own restart since move 11 (unit nfua-actioncenter, Restart=on-failure)
+restart = { how = "own", cmd = ["/usr/bin/python3", "nfua-actioncenter/run.py", "--restart"], doc = "nfua-actioncenter/README.md (Install / undo)", busy_keys = ["visible"], why = "the Action Center panel is open" }
+[[app.test]]
+name = "all"
+cmd = "tests/all.sh"
+timeout = 900
+
+[[app]]
+id = "taskbar"
+name = "Taskbar"
+x_events = "windows"    # GTK + libwnck: woken by property changes of any window (about 5 wake-ups per title change); the doctor judges it only in windows without such a change
+dir = "nfua-taskbar"
+kind = "resident"
+launcher = "nfua-taskbar"
+autostart = ["nfua-taskbar.desktop"]
+order = 30
+procs = [
+  { script = "nfua-taskbar/taskbar.py", role = "main" },
+  { script = "nfua-taskbar/launch", role = "keeper" },
+]
+status = ["~/.local/bin/nfua-taskbar", "--status"]
+status_kind = "json"
+restart = { how = "own", cmd = ["~/.local/bin/nfua-taskbar", "--restart"], doc = "nfua-taskbar/README.md (--restart: afresh in place)" }
+# install.py STAGE_SKIP (besides the common rules): the old backups, the icon-making tools, the user installer
+not_shipped = ["backup/", "tools_make_*.py", "install.py"]
+[[app.test]]
+name = "all"
+cmd = "tests/all.sh"
+timeout = 900
+[[app.test]]
+name = "looks"
+cmd = "tests/all.sh \"\" looks"
+timeout = 600
+note = "edge line, Task View glyph, window / No Margins icons, ^ and Show desktop states, preset glow (~2.5 min)"
+[[app.test]]
+name = "golden"
+cmd = "tests/all.sh \"\" golden peek"
+timeout = 600
+note = "the default bars pixel for pixel (40) + Show desktop under stress (~3.5 min)"
+[[app.test]]
+name = "ics"
+cmd = "python3 tests/test_ics.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+[[app.test]]
+name = "xfce-session"
+cmd = "bash tests/xfce_session.sh"
+timeout = 300
+locks = ["xfce-session-agents"]   # kills every ssh / gpg agent new since its start: never beside desktop:all's rehearsal
+note = "rehearses the switch in a throwaway Xfce session on a hidden screen"
+[[app.test]]
+name = "idle"
+exclusive = true
+cmd = "tests/idle.sh"
+timeout = 180
+note = "about 30 s"
+[[app.test]]
+name = "stress"
+exclusive = true
+cmd = "tests/stress.sh"
+timeout = 900
+note = "about 7.5 min, up to ~12 min while image loaders settle"
+
+[[app]]
+id = "explorer"
+name = "Explorer"
+dir = "nfua-explorer"
+kind = "resident"
+autostart = ["nfua-explorer-background.desktop", "nfua-explorer-fmproxy.desktop"]
+startup_items = [{ item = "explorer", autostart = "nfua-explorer-background.desktop", role = "main" }]
+order = 40
+procs = [
+  { script = "nfua-explorer/run.py", role = "main" },
+  { script = "nfua-explorer/fmproxy.py", role = "fmproxy" },
+]
+status = ["/usr/bin/python3", "nfua-explorer/run.py", "--status"]
+status_kind = "json"
+restart = { how = "systemd-run", quit = ["/usr/bin/python3", "nfua-explorer/run.py", "--quit"], exec = ["/usr/bin/python3", "nfua-explorer/run.py", "--background"], doc = "nfua-explorer/README.md (Restart after code edits)", also = ["desktop"], default = false, why = "closes every open folder window and any running copy; name it to restart it" }
+[[app.test]]
+name = "regress"
+cmd = "python3 tests/regress.py"
+timeout = 900
+[[app.test]]
+name = "copy-engine"
+cmd = "python3 tests/copy_engine_test.py"
+timeout = 600
+[[app.test]]
+name = "copydialog"
+summary = "pass-lines"   # prints PASS / FAIL lines only, no summary line (Explorer chat: add one)
+cmd = "python3 tests/copydialog_test.py"
+timeout = 600
+[[app.test]]
+name = "explorer-copy"
+cmd = "python3 tests/explorer_copy_test.py"
+timeout = 600
+[[app.test]]
+name = "fmproxy"
+cmd = "bash tests/fmproxy_test.sh"
+timeout = 300
+[[app.test]]
+name = "hooks"
+cmd = "python3 tests/hooks_test.py"
+timeout = 300
+[[app.test]]
+name = "autoscroll"
+cmd = "python3 tests/autoscroll_test.py"
+timeout = 300
+[[app.test]]
+name = "region"
+cmd = "python3 tests/region_test.py"
+timeout = 300
+[[app.test]]
+name = "icongrid"
+cmd = "bash tests/icongrid_test.sh"
+timeout = 600
+[[app.test]]
+name = "instance"
+cmd = "python3 tests/instance_test.py"
+timeout = 300
+[[app.test]]
+name = "config"
+cmd = "python3 tests/config_test.py"
+timeout = 200
+[[app.test]]
+name = "wm"
+cmd = "bash tests/wm_test.sh"
+timeout = 300
+[[app.test]]
+name = "archive-quick"
+cmd = "SKIP_BIG=1 python3 tests/archive_test.py"
+timeout = 900
+note = "SKIP_BIG=1: without its file over 4 GB"
+[[app.test]]
+name = "archive"
+cmd = "python3 tests/archive_test.py"
+timeout = 3600
+slow = true
+note = "writes a file over 4 GB in its temp folder"
+[[app.not_run]]
+file = "idle_measure.sh"
+why = "a measurement of idle cost, not a test"
+[[app.not_run]]
+file = "xfdesktop_test.sh"
+why = "old xfdesktop interplay; only of interest if xfdesktop comes back"
+[[app.not_run]]
+file = "ntfs_readonly_test.py"
+why = "loop-mounts an image with sudo"
+[[app.test]]
+name = "theme"
+cmd = "python3 tests/theme_test.py"
+timeout = 300
+[[app.test]]
+name = "openwith"
+cmd = "python3 tests/openwith_test.py"
+timeout = 300
+note = "sandbox HOME, stand-in sudo / sshfs, hash check of the real mimeapps.list"
+[[app.test]]
+name = "neturl"
+cmd = "python3 tests/neturl_test.py"
+timeout = 300
+note = "sandbox HOME, stand-in sudo / sshfs, hash check of the real mimeapps.list"
+[[app.test]]
+name = "sharing"
+cmd = "python3 tests/sharing_test.py"
+timeout = 300
+note = "sharing-hook stand-ins; clicks nothing"
+[[app.test]]
+name = "letters"
+cmd = "python3 tests/letters_test.py"
+timeout = 300
+note = "fake drives through test hook; no lsblk / mount / share read"
+[[app.test]]
+name = "menupos"
+cmd = "bash tests/menupos_test.sh"
+timeout = 300
+note = "own hidden 4K session with xfwm4, real XTest pointer moves"
+[[app.test]]
+name = "startpin"
+cmd = "python3 tests/startpin_test.py"
+timeout = 300
+note = "offscreen, stand-in pin script; the real Start menu is never called"
+[[app.test]]
+name = "options"
+cmd = "python3 tests/options_test.py"
+timeout = 300
+note = "offscreen, throwaway HOME and socket; real run.py --options processes"
+[[app.test]]
+name = "menuedit"
+cmd = "python3 tests/menuedit_test.py"
+timeout = 300
+[[app.test]]
+name = "diskcleanup"
+cmd = "python3 tests/diskcleanup_test.py"
+timeout = 300
+[[app.test]]
+name = "devices"
+cmd = "python3 tests/devices_test.py"
+timeout = 300
+[[app.test]]
+name = "ntfsnote"
+cmd = "python3 tests/ntfsnote_test.py"
+timeout = 300
+[[app.test]]
+name = "mapdrive"
+cmd = "python3 tests/mapdrive_test.py"
+timeout = 300
+[[app.test]]
+name = "phonesend"
+cmd = "python3 tests/phonesend_test.py"
+timeout = 300
+[[app.test]]
+name = "filedialog"
+cmd = "python3 tests/filedialog_test.py"
+timeout = 300
+[[app.test]]
+name = "unit"
+cmd = "python3 tests/unit_test.py"
+timeout = 300
+[[app.test]]
+name = "iconpix"
+cmd = "bash tests/iconpix_test.sh"
+timeout = 300
+note = "hidden screen"
+[[app.test]]
+name = "rename"
+cmd = "bash tests/rename_test.sh"
+timeout = 300
+note = "hidden screen"
+[[app.test]]
+name = "formatusb"
+cmd = "python3 tests/formatusb_test.py"
+timeout = 300
+[[app.test]]
+name = "restartkeep"
+cmd = "python3 tests/restartkeep_test.py"
+timeout = 300
+[[app.test]]
+name = "symbols"
+cmd = "python3 tests/symbols_test.py"
+timeout = 300
+[[app.test]]
+name = "stage7a"
+cmd = "python3 tests/stage7a_test.py"
+timeout = 300
+
+[[app]]
+id = "alttab"
+name = "Alt+Tab switcher"
+dir = "nfua-alttab"
+kind = "resident"
+launcher = "nfua-alttab"
+autostart = ["nfua-alttab.desktop"]     # the file starts the unit nfua-alttab.service
+order = 45
+procs = [{ script = "nfua-alttab/nfua_alttab.py", args = ["--daemon"], role = "main" }]
+status = ["/usr/bin/python3", "nfua-alttab/nfua_alttab.py", "--status"]
+status_kind = "json"
+restart = { how = "own", cmd = ["/usr/bin/python3", "nfua-alttab/nfua_alttab.py", "--restart"], doc = "nfua-alttab/README.md (Commands)" }
+[[app.test]]
+name = "all"
+exclusive = true
+cmd = "tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "desktop"
+name = "Desktop"
+dir = "nfua-desktop"
+kind = "resident"
+launcher = "nfua-desktop"
+autostart = ["nfua-desktop.desktop"]
+startup_items = [{ item = "nfua-desktop", autostart = "nfua-desktop.desktop", role = "main" }]
+order = 50
+shares = "explorer"          # imports the Explorer's code: their suites never overlap
+procs = [
+  { script = "nfua-desktop/desktop.py", role = "main" },
+  { script = "nfua-desktop/launch", role = "keeper" },
+]
+status = ["~/.local/bin/nfua-desktop", "--status"]
+status_kind = "json"
+restart = { how = "own", cmd = ["~/.local/bin/nfua-desktop", "--restart"], doc = "nfua-desktop/README.md (--restart; refused while file jobs run)" }
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+locks = ["xfce-session-agents"]   # its xfce_session.sh part kills every new ssh / gpg agent: never beside taskbar:xfce-session
+timeout = 1200
+
+[[app]]
+id = "startmenu"
+name = "Start menu"
+dir = "nfua-startmenu"
+kind = "resident"
+autostart = ["nfua-startmenu.desktop"]
+startup_items = [{ item = "startmenu", autostart = "nfua-startmenu.desktop", role = "main" }]
+order = 60
+procs = [{ script = "nfua-startmenu/nfua-startmenu.py", role = "main" }]
+status = ["/usr/bin/python3", "nfua-startmenu/nfua-startmenu.py", "--status"]
+status_kind = "json"
+# own restart since move 14 (unit nfua-startmenu); ~/.local/bin/nfua-startmenu-reload only wraps it
+restart = { how = "own", cmd = ["/usr/bin/python3", "nfua-startmenu/nfua-startmenu.py", "--restart"], doc = "nfua-startmenu/README.md (--restart)" }
+# install.py STAGE_SKIP (besides the common rules): tools/, bin/, the stage / audit tools, the credits sheet and
+# the old-name stub
+not_shipped = ["tools/", "bin/", "install.py", "audit.py", "CREDITS.txt", "????startmenu.py"]
+[[app.test]]
+name = "sandbox"
+cmd = "bash tests/sandbox.sh"
+timeout = 600
+
+[[app]]
+id = "clipboard"
+name = "Clipboard history"
+dir = "nfua-clipboard"
+kind = "resident"
+launcher = "nfua-clipboard"
+autostart = ["nfua-clipboard.desktop"]
+order = 70
+procs = [{ script = "nfua-clipboard/run.py", args = ["--daemon"], role = "main" }]
+status = ["/usr/bin/python3", "nfua-clipboard/run.py", "--status"]
+status_kind = "json"
+# own restart since move 10 (unit nfua-clipboard; exit 1 = refused while the flyout is open, or failed)
+restart = { how = "own", cmd = ["/usr/bin/python3", "nfua-clipboard/run.py", "--restart"], doc = "nfua-clipboard/README.md (After code changes)", busy_keys = ["visible"], why = "the clipboard flyout is open" }
+[[app.test]]
+name = "all"
+cmd = "tests/all.sh"
+timeout = 900
+[[app.test]]
+name = "crash"
+exclusive = true
+cmd = "tests/crash.sh"
+timeout = 600
+slow = true
+note = "full-disk case in an unprivileged user + mount namespace (unshare -rm); no root"
+[[app.test]]
+name = "stress"
+exclusive = true
+cmd = "tests/stress.sh"         # runs tests/stress_test.py on its own Xvfb and bus
+timeout = 600
+slow = true
+[[app.test]]
+name = "memory"
+exclusive = true
+cmd = "tests/memory.sh"         # runs tests/memory_test.py (real 4K-size pictures)
+timeout = 900
+slow = true
+[[app.test]]
+name = "debounce"
+cmd = "tests/debounce.sh"       # runs tests/debounce_test.py (hidden screen and bus, about 9 min)
+timeout = 1200
+slow = true
+
+[[app]]
+id = "eventviewer"
+name = "Event Viewer watcher"
+dir = "nfua-eventviewer"
+kind = "resident"
+autostart = ["nfua-eventviewer-watcher.desktop"]
+startup_items = [{ item = "eventwatcher", autostart = "nfua-eventviewer-watcher.desktop", role = "main" }]
+order = 80
+procs = [
+  { script = "nfua-eventviewer/watcher.py", role = "main" },
+  { script = "nfua-eventviewer/evtread", role = "reader" },
+]
+status = ["/usr/bin/python3", "nfua-eventviewer/watcher.py", "--status"]
+status_kind = "json"
+# own restart since c2701da: user unit nfua-eventviewer-watcher, exit 0 = running again; `--quit` only stops
+restart = { how = "own", cmd = ["/usr/bin/python3", "nfua-eventviewer/watcher.py", "--restart"], doc = "nfua-eventviewer/README.md (Tray watcher: status, settings, restart)" }
+[[app.test]]
+name = "all"
+root = "read"             # smartctl / dmidecode / lightdm logs / journalctl reads
+cmd = "tests/all.sh --quick"
+timeout = 900
+note = "writes a few eventviewer-selftest lines to the real journal (the real watcher ignores them)"
+[[app.test]]
+name = "xfce-hidden"
+cmd = "tests/xfce_hidden.sh"
+timeout = 300
+note = "writes one eventviewer-selftest line to the real journal"
+[[app.test]]
+name = "stress"
+exclusive = true
+cmd = "tests/stress.sh --quick"     # runs tests/stress.py inside the shared hidden harness
+timeout = 1800
+slow = true
+
+[[app]]
+id = "photoviewer"
+name = "Photo Viewer"
+dir = "nfua-photoviewer"
+kind = "resident"
+autostart = ["nfua-photoviewer-background.desktop"]
+startup_items = [{ item = "photoviewer", autostart = "nfua-photoviewer-background.desktop", role = "main" }]
+order = 90
+procs = [{ script = "nfua-photoviewer/run.py", role = "main" }]
+status = ["/usr/bin/python3", "nfua-photoviewer/run.py", "--status"]
+status_kind = "json"
+# busy_key: a bare `--restart` leaves it out while its status says windows > 0
+restart = { how = "own", cmd = ["/usr/bin/python3", "nfua-photoviewer/run.py", "--restart"], doc = "nfua-photoviewer/README.md (run.py --restart)", busy_key = "windows", why = "a restart closes the open viewer windows" }
+[[app.test]]
+name = "decode"
+cmd = "python3 tests/gen_corpus.py >/dev/null && python3 tests/test_decode.py"
+timeout = 900
+[[app.test]]
+name = "viewer"
+cmd = "python3 tests/test_viewer.py --quick"
+timeout = 900
+[[app.test]]
+name = "hooks"
+cmd = "python3 tests/test_hooks.py"
+timeout = 300
+[[app.test]]
+name = "filedialog"
+cmd = "tests/gui.sh filedialog_test"    # Open / Make a copy / Copy to / Move to use the shell's file dialog
+timeout = 300
+[[app.test]]
+name = "restart"
+cmd = "tests/gui.sh test_restart"       # runs tests/test_restart.py on the library's hidden harness
+timeout = 300
+note = "harness has no user manager: the real unit nfua-photoviewer-bg is never touched"
+[[app.test]]
+name = "fuzz"
+cmd = "python3 tests/gen_corpus.py >/dev/null && python3 tests/fuzz.py"
+timeout = 300
+note = "after decode; makes its corpus itself too, so it also runs alone"
+[[app.test]]
+name = "inproc-stress"
+cmd = "python3 tests/gen_corpus.py >/dev/null && python3 tests/stress_inprocess.py"
+timeout = 300
+[[app.test]]
+name = "process-stress"
+exclusive = true
+cmd = "tests/gui.sh stress_process"
+timeout = 600
+[[app.test]]
+name = "xfce-check"
+cmd = "tests/gui.sh xfce_check"
+timeout = 300
+[[app.test]]
+name = "wm-place"
+cmd = "tests/gui.sh wm_place"
+timeout = 300
+[[app.test]]
+name = "bench-smoke"
+exclusive = true
+cmd = "tests/gui.sh hidden_bench"
+timeout = 300
+note = "passes when the benchmark run finishes and quits cleanly"
+[[app.not_run]]
+file = "stress_gate.py"
+why = "lock-order stress gate for the 2026-11-20 freeze: minutes of full load, run by hand from the README"
+
+[[app]]
+id = "snip"
+name = "Snip"
+dir = "snip"
+kind = "resident"
+launcher = "snip"
+autostart = ["snip-daemon.desktop", "snip-print-watch.desktop"]
+startup_items = [{ item = "snipdaemon", autostart = "snip-daemon.desktop", role = "main" },
+                 { item = "snipwatch", autostart = "snip-print-watch.desktop", role = "print watcher" }]
+order = 100
+procs = [
+  { script = "snip/snip.py", args = ["--daemon"], role = "main" },
+  { script = "snip/snip-print-watch", role = "print watcher" },
+]
+status = ["~/.local/bin/snip", "--status"]
+status_kind = "json"
+# the package nfua-snip: code in /usr/lib/nfua/nfua-snip, command /usr/bin/nfua-snip (the same snip.py: --status,
+# --restart); used only where this PC's ~/.local/bin/snip and <apps>/snip are not there
+packaged = { dir = "nfua-snip", commands = { "snip" = "nfua-snip" } }
+# own restart since fc41327 (unit snip-daemon; exit 1 = refused while snipping, or failed)
+# busy_keys: a bare `--restart` leaves it out while one of them is true in its status
+restart = { how = "own", cmd = ["~/.local/bin/snip", "--restart"], doc = "snip/README.md (Restart after editing snip.py)", busy_keys = ["overlay_open", "editor_open", "countdown"], why = "the user is snipping" }
+[[app.test]]
+name = "standalone"
+cmd = "python3 tests/stress.py --standalone"   # one-shot snips (~88 checks)
+timeout = 1200
+slow = true
+[[app.test]]
+name = "desktop-apps"
+cmd = "tests/desktop_apps.sh"
+timeout = 600
+shares = "explorer"
+[[app.test]]
+name = "stress"
+exclusive = true
+cmd = "python3 tests/stress.py"
+timeout = 1200
+note = "daemon scenarios, about 5–10 minutes; full-disk case in an unprivileged user + mount namespace (unshare -rm), no root; --standalone is the slow suite"
+
+[[app]]
+id = "taskmgr"
+name = "Task Manager"
+dir = "nfua-taskmgr"
+kind = "resident"
+launcher = "nfua-taskmgr"
+autostart = ["nfua-taskmgr.desktop"]
+startup_items = [{ item = "taskmgr", autostart = "nfua-taskmgr.desktop", role = "main" }]
+order = 110
+procs = [
+  { script = "~/.local/bin/nfua-taskmgr", packaged_script = "nfua-taskmgr/nfua-taskmgr", role = "main" },
+  { script = "~/.local/bin/nfua-taskmgr-gpu", packaged_script = "nfua-taskmgr/nfua-taskmgr-gpu", role = "gpu helper", optional = true },
+]
+status = ["~/.local/bin/nfua-taskmgr", "--status"]
+status_kind = "json"
+# its own --restart starts the new copy as a clean systemd-run unit (session environment,
+# no agent-session vars) since 288a5df
+restart = { how = "own", cmd = ["~/.local/bin/nfua-taskmgr", "--restart", "--hidden"], doc = "nfua-taskmgr/README.md (Restart)" }
+[[app.test]]
+name = "all"
+cmd = "tests/all.sh --quick"
+timeout = 900
+[[app.test]]
+name = "full"
+exclusive = true
+cmd = "tests/all.sh"
+timeout = 1500
+slow = true
+note = "about 12 minutes"
+
+# ------------------------------------------------------------------ start when used
+[[app]]
+id = "keys"
+name = "Start key tap (opens the Start menu)"
+dir = "nfua-keys"
+kind = "resident"
+# switched on 2026-11-16 08:14 (install.py); off again after `install.py --undo` (xcape comes back)
+switched_on_when = "~/.config/autostart/nfua-keys.desktop"
+launcher = "nfua-keys"
+autostart = ["nfua-keys.desktop"]
+order = 110
+procs = [{ script = "nfua-keys/nfua-keys-watch", role = "main" }]
+status = ["/usr/bin/python3", "nfua-keys/nfua-keys", "--status"]   # the ~/.local/bin link exists only once switched on
+status_kind = "json"
+restart = { how = "own", cmd = ["~/.local/bin/nfua-keys", "--restart"], doc = "nfua-keys/README.md (user unit nfua-keys)" }
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "scroll"
+name = "Wheel scroll speed"
+dir = "nfua-scroll"
+kind = "resident"
+# switched on 2026-11-16 (install.py, confirmed 08:12; replaces imwheel); off again after `install.py --undo`
+switched_on_when = "~/.config/autostart/nfua-scroll.desktop"
+launcher = "nfua-scroll"
+autostart = ["nfua-scroll.desktop"]
+order = 111
+procs = [{ script = "nfua-scroll/nfua-scroll-watch", role = "main" }]   # a supervisor and its worker, both this file
+status = ["/usr/bin/python3", "nfua-scroll/nfua-scroll", "--status"]
+status_kind = "json"
+restart = { how = "own", cmd = ["~/.local/bin/nfua-scroll", "--restart"], doc = "nfua-scroll/README.md (user unit nfua-scroll)" }
+not_shipped = ["driver/dl/", "driver/SOURCES.sha256", "driver/build.sh", "driver/fetch.py", "driver/scroll-wheel-factor.patch", "driver/test-wheel.c", "build.sh", "nfua-scroll.c", "xwait.h", "install.py"]
+licence = { derived = { "usr/lib/nfua/nfua-scroll/libinput_drv.so" = "driver/dl/*" } }
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 900
+note = "the hidden session's own private D-Bus (stand-in notification server)"
+
+[[app]]
+id = "sound"
+name = "Sound dialog"
+dir = "nfua-sound"
+kind = "ondemand"
+launcher = "nfua-sound"
+procs = [{ script = "nfua-sound/run.py", role = "main" }]
+status = ["~/.local/bin/nfua-sound", "--status"]
+status_kind = "json"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+note = "about 3 min"
+
+[[app]]
+id = "osd"
+name = "Volume / brightness indicator"
+dir = "nfua-osd"
+kind = "resident"
+launcher = "nfua-osd"
+autostart = ["nfua-osd.desktop"]   # installed with install.py --autostart (2026-11-16)
+startup_items = [{ item = "nfua-osd", autostart = "nfua-osd.desktop", role = "main" }]
+order = 75
+hotkeys = ["XF86AudioRaiseVolume", "XF86AudioLowerVolume", "XF86AudioMute"]
+procs = [{ script = "nfua-osd/run.py", args = ["--daemon"], role = "main" }]
+status = ["/usr/bin/python3", "nfua-osd/run.py", "--status"]
+status_kind = "json"
+restart = { how = "own", cmd = ["/usr/bin/python3", "nfua-osd/run.py", "--restart"], doc = "nfua-osd/README.md", busy_keys = ["dragging"], why = "the slider is being dragged" }
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 300
+
+[[app]]
+id = "lockscreen"
+name = "Lock screen"
+dir = "nfua-lockscreen"
+kind = "resident"
+# switched on by the user's install.py (after install.py --trial); off again after install.py --undo
+switched_on_when = "~/.config/autostart/nfua-lockscreen.desktop"
+launcher = "nfua-lockscreen"
+autostart = ["nfua-lockscreen.desktop"]
+order = 112
+procs = [{ script = "nfua-lockscreen/nfua-lockscreen", role = "main" }]
+status = ["/usr/bin/python3", "nfua-lockscreen/nfua-lockscreen", "--status"]
+status_kind = "json"
+restart = { how = "own", cmd = ["~/.local/bin/nfua-lockscreen", "--restart"], doc = "nfua-lockscreen/README.md" }
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 900
+note = "about 2 min; real xsecurelock + authproto_pam against a stand-in PAM (pam_wrapper); 5 hidden sessions incl. compositor on"
+[[app.not_run]]
+file = "mockups.sh"
+why = "picture tool: every lock-screen state as a PNG, no pass / fail"
+
+[[app]]
+id = "msinfo"
+name = "System Information"
+dir = "nfua-msinfo"
+kind = "ondemand"
+launcher = "nfua-msinfo"
+procs = [{ script = "nfua-msinfo/run.py", role = "main" }]
+status = ["~/.local/bin/nfua-msinfo", "--status"]
+status_kind = "json"
+# not resident: nothing to restart (`nfua-msinfo --quit` closes the window)
+[[app.test]]
+name = "all"
+root = "read"             # smartctl / dmidecode / lightdm logs / journalctl reads
+cmd = "bash tests/all.sh"
+timeout = 300
+
+[[app]]
+id = "fontmgr"
+name = "Fonts"
+dir = "nfua-fontmgr"
+kind = "ondemand"
+launcher = "nfua-fontmgr"
+procs = [{ script = "nfua-fontmgr/run.py", role = "main" }]
+status = ["~/.local/bin/nfua-fontmgr", "--status"]
+status_kind = "json"
+# not resident: nothing to restart (`nfua-fontmgr --quit` closes its windows)
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 300
+
+[[app]]
+id = "power"
+name = "Power Options"
+dir = "nfua-power"
+kind = "resident"
+# switched on by the user with install.py; off again after `install.py --undo`
+switched_on_when = "~/.config/autostart/nfua-power.desktop"
+launcher = "nfua-power"
+autostart = ["nfua-power.desktop"]
+order = 112
+# the handler is "run.py --daemon" (unit nfua-power); the Power Options window is run.py without it
+procs = [{ script = "nfua-power/run.py", args = ["--daemon"], role = "main" }]
+status = ["/usr/bin/python3", "nfua-power/run.py", "--status"]
+status_kind = "json"
+# its own --restart re-takes logind's power-key inhibitor: never a plain stop / start (the power
+# button would power off at once while nothing holds the key)
+restart = { how = "own", cmd = ["~/.local/bin/nfua-power", "--restart"], doc = "nfua-power/README.md" }
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 300
+note = "about 40 s"
+[[app.not_run]]
+file = "bin/record"
+why = "stand-in helper: the tests reach it through links named after the programs it replaces (one line in $W/calls.log)"
+
+[[app]]
+id = "services"
+name = "Services"
+dir = "nfua-services"
+kind = "ondemand"
+launcher = "nfua-services"
+procs = [{ script = "nfua-services/run.py", role = "main" }]
+status = ["~/.local/bin/nfua-services", "--status"]
+status_kind = "json"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 400
+
+[[app]]
+id = "diskmgmt"
+name = "Disk Management"
+dir = "nfua-diskmgmt"
+kind = "ondemand"
+launcher = "nfua-diskmgmt"
+procs = [{ script = "nfua-diskmgmt/run.py", role = "main" }]
+status = ["~/.local/bin/nfua-diskmgmt", "--status"]
+status_kind = "json"
+[[app.test]]
+name = "all"
+root = "read"             # smartctl / dmidecode / lightdm logs / journalctl reads
+cmd = "bash tests/all.sh"
+timeout = 300
+[[app.not_run]]
+file = "traps/ntfs-3g.probe"
+why = "trap stand-in on the suites' PATH (fails loudly when called), not a test"
+[[app.not_run]]
+file = "traps/ntfscat"
+why = "trap stand-in on the suites' PATH (fails loudly when called), not a test"
+[[app.not_run]]
+file = "traps/ntfsinfo"
+why = "trap stand-in on the suites' PATH (fails loudly when called), not a test"
+[[app.not_run]]
+file = "traps/ntfslabel"
+why = "trap stand-in on the suites' PATH (fails loudly when called), not a test"
+
+[[app]]
+id = "regedit"
+name = "Registry Editor"
+dir = "nfua-regedit"
+kind = "ondemand"
+launcher = "nfua-regedit"
+procs = [{ script = "nfua-regedit/run.py", role = "main" }]
+status = ["~/.local/bin/nfua-regedit", "--status"]
+status_kind = "json"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 900
+
+[[app]]
+id = "firewall"
+name = "Firewall"
+dir = "nfua-firewall"
+kind = "ondemand"
+launcher = "nfua-firewall"
+procs = [{ script = "nfua-firewall/run.py", role = "main" }]
+status = ["/usr/bin/python3", "nfua-firewall/run.py", "--status"]   # the launcher link comes with the user's install.py
+status_kind = "json"
+# no restart (on demand); the root D-Bus service is a copy the user's install.py installs
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 300
+note = "about 457 checks; real ufw only inside unshare -rnm; host ufw files, sysctls and netns checked unchanged"
+
+[[app]]
+id = "greeter"
+name = "Login screen"
+dir = "nfua-greeter"
+# "ondemand" here: nothing runs in the user session (LightDM starts the greeter from a root-owned copy the
+# user's install.py writes); "theme" in this file means an xfwm4 theme. No launcher, no restart.
+kind = "ondemand"
+order = 113
+status = ["/usr/bin/python3", "nfua-greeter/install.py", "--status"]
+status_kind = "info"
+packaged = { status = ["/usr/bin/python3", "nfua-greeter/greeter.py", "--status"] }
+[[app.test]]
+name = "all"
+root = "read"             # smartctl / dmidecode / lightdm logs / journalctl reads
+cmd = "bash tests/all.sh"
+timeout = 600
+note = "about 1 min; real lightdm 1.32 --test-mode (sandbox config), stand-in AccountsService + logind, pam_wrapper, fake test user"
+
+[[app]]
+id = "sharing"
+name = "Network sharing"
+dir = "nfua-sharing"
+kind = "ondemand"
+launcher = "nfua-sharing"
+procs = [{ script = "nfua-sharing/run.py", role = "main" }]
+status = ["/usr/bin/python3", "nfua-sharing/run.py", "--status"]   # the launcher link comes with the user's install.py
+status_kind = "json"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+note = "about 2 min; one suite runs a real private smbd in a user + net namespace (unshare --map-auto)"
+
+[[app]]
+id = "accounts"
+name = "User Accounts"
+dir = "nfua-accounts"
+kind = "ondemand"
+launcher = "nfua-accounts"
+procs = [{ script = "nfua-accounts/run.py", role = "main" }]
+status = ["/usr/bin/python3", "nfua-accounts/run.py", "--status"]   # the launcher link comes with the user's install.py
+status_kind = "json"
+# no restart; system files only through the user's install.py --helper (root-owned helper copy)
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+note = "about 375 checks, ~1 min; stand-in AccountsService + logind + polkit on a private bus, the real helper code as the test user; hidden screens :100+; real passwd/group/lightdm/~/.face checked unchanged"
+[[app.not_run]]
+file = "live-renamed/usr%local%libexec%nfua-accounts%nfua-accounts-helper"
+why = "fixture: copy of the installed helper from the one-release rename state, read by the H-02 install tests"
+
+[[app]]
+id = "sysprop"
+name = "System Properties"
+dir = "nfua-sysprop"
+kind = "ondemand"
+launcher = "nfua-sysprop"
+procs = [{ script = "nfua-sysprop/run.py", role = "main" }]
+status = ["/usr/bin/python3", "nfua-sysprop/run.py", "--status"]   # the launcher comes with the user's install.py
+status_kind = "json"
+# no restart (on demand); the root D-Bus helper is a copy the user's install.py installs;
+# ~/.local/bin/nfua-sysprop-signin runs at sign-in from ~/.xsessionrc (doctor: nfua-sysprop-signin --check)
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 300
+note = "about 430 checks, ~40 s; stand-in helper / polkit / hostnamed / systemd on private buses, throwaway root, systemd's real environment.d generator read-only; real /etc, /boot, environment.d checked unchanged"
+[[app.not_run]]
+file = "live-renamed/usr%local%libexec%nfua-sysprop%nfua-sysprop-service"
+why = "fixture: copy of the installed helper from the one-release rename state, read by the H-02 install tests"
+
+[[app]]
+id = "compmgmt"
+name = "Computer Management"
+dir = "nfua-compmgmt"
+kind = "ondemand"
+launcher = "nfua-compmgmt"
+procs = [{ script = "nfua-compmgmt/run.py", role = "main" }]
+status = ["~/.local/bin/nfua-compmgmt", "--status"]
+status_kind = "json"
+[[app.test]]
+name = "all"
+root = "read"             # smartctl / dmidecode / lightdm logs / journalctl reads
+cmd = "bash tests/all.sh"
+timeout = 300
+# its real-apps pass imports these apps' code (read only): with --committed / --tree they come
+# from their exports like every project; reading does not conflict with their tests (no slot key)
+reads = ["devmgr", "diskmgmt", "services", "tasksched", "eventviewer", "sharing"]
+
+[[app]]
+id = "cad"
+name = "Ctrl+Alt+Del window"
+dir = "nfua-cad"
+kind = "resident"
+launcher = "nfua-cad"
+autostart = ["nfua-cad.desktop"]
+startup_items = [{ item = "nfua-cad", autostart = "nfua-cad.desktop", role = "main" }]
+order = 76
+hotkeys = ["<Primary><Alt>Delete"]
+procs = [{ script = "nfua-cad/run.py", args = ["--daemon"], role = "main" }]
+status = ["/usr/bin/python3", "nfua-cad/run.py", "--status"]
+status_kind = "json"
+restart = { how = "own", cmd = ["/usr/bin/python3", "nfua-cad/run.py", "--restart"], doc = "nfua-cad/README.md", busy_keys = ["visible"], why = "the Ctrl+Alt+Del page is open" }
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 900
+note = "two hidden sessions (dark, light), about 2 min each; no root"
+
+[[app]]
+id = "filedialog"
+name = "File dialog (Open / Save As)"
+dir = "nfua-filedialog"
+# a D-Bus activated backend (user unit nfua-filedialog.service) that quits after 30 idle minutes:
+# "ondemand" here, so "not running" while idle is fine; its own --quit = the next request starts the new code
+kind = "ondemand"
+launcher = "nfua-filedialog"
+unit = "nfua-filedialog.service"
+procs = [{ script = "nfua-filedialog/run.py", args = ["--serve"], role = "main" }]
+status = ["~/.local/bin/nfua-filedialog", "--status"]
+status_kind = "json"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+reads = ["explorer"]         # imports the Explorer's code (read only)
+note = "its e2e step has a 150 ms timing bound: exclusive = true if it flakes in the queue"
+
+[[app]]
+id = "tray"
+name = "Notification Area Icons"
+dir = "nfua-tray"
+kind = "ondemand"
+launcher = "nfua-tray"
+procs = [{ script = "nfua-tray/run.py", role = "main" }]
+[[app.test]]
+name = "look"
+cmd = "python3 tests/test_look.py"
+timeout = 120
+note = "offscreen, stand-in data, its own theme file (11 checks; the taskbar suite's `settings` section covers the rest)"
+[[app.test]]
+name = "start"
+cmd = "python3 tests/test_start.py"
+timeout = 120
+note = "offscreen, private session bus with stand-in tray items (9 checks)"
+[[app.test]]
+name = "install"
+cmd = "python3 tests/test_install.py"
+light = true
+timeout = 60
+
+[[app]]
+id = "notepad"
+name = "Notepad"
+dir = "nfua-notepad"
+kind = "ondemand"
+launcher = "nfua-notepad"
+procs = [{ script = "nfua-notepad/notepad.py", role = "main" }]
+status = ["~/.local/bin/nfua-notepad", "--status"]
+status_kind = "json"
+[[app.test]]
+name = "all"
+cmd = "tests/run_all.sh --no-ntfs"
+timeout = 600
+note = "--no-ntfs: the NTFS part writes a temporary folder on a real drive"
+
+[[app]]
+id = "tasksched"
+name = "Task Scheduler"
+dir = "nfua-tasksched"
+kind = "ondemand"
+launcher = "nfua-tasksched"
+procs = [{ script = "nfua-tasksched/run.py", role = "main" }]
+status = ["~/.local/bin/nfua-tasksched", "--status"]
+status_kind = "json"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 300
+note = "about 75 s"
+
+[[app]]
+id = "paint"
+name = "Paint"
+dir = "nfua-paint"
+kind = "ondemand"
+launcher = "nfua-paint"
+procs = [{ script = "nfua-paint/paint.py", role = "main" }]
+status = ["/usr/bin/python3", "nfua-paint/paint.py", "--status"]
+status_kind = "json"
+[[app.test]]
+name = "all"
+cmd = "tests/all.sh"
+timeout = 1200
+
+[[app]]
+id = "eventviewer-window"
+name = "Event Viewer"
+dir = "nfua-eventviewer"
+kind = "ondemand"
+procs = [{ script = "nfua-eventviewer/eventviewer.py", role = "main" }]
+no_test = "tested with the watcher (eventviewer)"
+
+[[app]]
+id = "autoruns"
+name = "NFUA Startup"
+dir = "nfua-startup"
+kind = "ondemand"
+launcher = "nfua-startup"
+procs = [{ script = "nfua-startup/run.py", role = "main" }]
+status = ["/usr/bin/python3", "nfua-startup/run.py", "--status", "--json"]
+status_kind = "info"         # the list of autostart items, not the state of its window
+[[app.test]]
+name = "all"
+cmd = "tests/all.sh"
+timeout = 900
+
+[[app]]
+id = "twincmd"                 # the id stays (chats call --test twincmd); folder / command names work too
+name = "NFUA Commander"
+dir = "nfua-commander"
+kind = "ondemand"
+launcher = "nfua-commander"
+procs = [{ script = "nfua-commander/twincmd.py", role = "main" }]
+status = ["~/.local/bin/nfua-commander", "--status"]
+status_kind = "json"
+status_needs = "single-window mode"   # answers only for a window in that mode
+[[app.test]]
+name = "all"
+cmd = "tests/all.sh"
+timeout = 1500
+[[app.test]]
+name = "real-look"
+cmd = "tests/run_real.sh"       # read-only smoke test of the real look, on the shared hidden harness since move 13
+timeout = 300
+
+[[app]]
+id = "calc"
+name = "Calculator"
+dir = "nfua-calc"
+kind = "ondemand"
+launcher = "nfua-calc"
+procs = [{ script = "nfua-calc/run.py", role = "main" }]
+# not resident: nothing to restart (`nfua-calc --quit` closes it; it starts again when opened)
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "settings"
+name = "Settings"
+dir = "nfua-settings"
+kind = "ondemand"
+launcher = "nfua-settings"
+procs = [{ script = "nfua-settings/run.py", role = "main" }]
+# not resident: nothing to restart (`nfua-settings --quit` closes the window)
+[[app.test]]
+name = "all"
+root = "read"             # smartctl / dmidecode for its hardware pages
+cmd = "bash tests/all.sh"
+timeout = 900
+
+[[app]]
+id = "run"
+name = "Run"
+dir = "nfua-run"
+kind = "ondemand"
+launcher = "nfua-run"
+hotkeys = ["<Super>r"]
+procs = [{ script = "nfua-run/run.py", role = "main" }]
+status = ["~/.local/bin/nfua-run", "--status"]
+status_kind = "json"
+# not resident: nothing to restart (`nfua-run --quit` closes the box; Win+R opens it again)
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 300
+
+[[app]]
+id = "devmgr"
+name = "Device Manager"
+dir = "nfua-devmgr"
+kind = "ondemand"
+launcher = "nfua-devmgr"
+procs = [{ script = "nfua-devmgr/run.py", role = "main" }]
+status = ["~/.local/bin/nfua-devmgr", "--status"]
+status_kind = "json"
+status_limit = 3.0
+# not resident: nothing to restart (`nfua-devmgr --quit` closes the window)
+[[app.test]]
+name = "all"
+root = "read"             # smartctl / dmidecode / lightdm logs / journalctl reads
+cmd = "bash tests/all.sh"
+timeout = 300
+
+[[app]]
+id = "programs"
+name = "Programs and Features"
+dir = "nfua-programs"
+kind = "ondemand"
+launcher = "nfua-programs"
+procs = [{ script = "nfua-programs/run.py", role = "main" }]
+status = ["~/.local/bin/nfua-programs", "--status"]
+status_kind = "json"
+# not resident: nothing to restart (`nfua-programs --quit` closes it, refused while an uninstall runs;
+# the next start is new code).  Its suite uses stand-in package tools only.
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 400
+
+[[app]]
+id = "restore"
+name = "Restore points"
+dir = "nfua-restore"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-restore"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "security"
+name = "Security"
+dir = "nfua-security"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-security"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 900
+
+[[app]]
+id = "phonelink"
+name = "Phone Link"
+dir = "nfua-phonelink"
+kind = "resident"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-phonelink"
+autostart = ["nfua-phonelink-daemon.desktop"]
+startup_items = [{ item = "nfua-phonelink", autostart = "nfua-phonelink-daemon.desktop", role = "main" }]
+unit = "nfua-phonelink"
+order = 90
+switched_on_when = "~/.config/autostart/nfua-phonelink-daemon.desktop"
+procs = [{ script = "nfua-phonelink/run.py", args = ["--daemon"], role = "main" }]
+status = ["/usr/bin/python3", "nfua-phonelink/run.py", "--status", "--json"]
+status_kind = "json"
+# own restart: stops the bus-name owner (checked by cmdline), starts unit nfua-phonelink with the session env
+restart = { how = "own", cmd = ["/usr/bin/python3", "nfua-phonelink/run.py", "--restart"], doc = "nfua-phonelink/README.md" }
+not_shipped = ["shots/", "build/", "install.py"]
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "games"
+name = "Game Library"
+dir = "nfua-games"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-games"
+autostart = ["nfua-games.desktop"]
+startup_items = [{ item = "nfua-games-steam-watch", autostart = "nfua-games.desktop", role = "steam watcher" }]
+procs = [
+  { script = "nfua-games/run.py", args = ["--steam-watch"], role = "steam watcher", optional = true },
+  { script = "nfua-games/run.py", role = "main" },
+]
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+# ------------------------------------------------------------------ no process
+[[app]]
+id = "session"
+name = "NFUA session (distro package)"
+dir = "nfua-session"
+kind = "data"                    # a package of session defaults: no process, no launcher; "installed" = its folder exists
+nfua_native = true
+[[app.test]]
+name = "all"
+cmd = "tests/all.sh"
+timeout = 300
+light = true                     # no X server, no Qt / GTK, no build (a private bus + xfconfd only)
+note = "stages the package into a temp folder (fake HOME), hotkey generator, sign-in step, maintainer scripts in a fake dpkg root, xfconf merge on a private bus"
+[[app.test]]
+name = "with-x"
+cmd = "tests/all.sh --with-x"
+timeout = 300
+note = "the same suite plus the end-to-end helpers.rc launch on its own hidden Xvfb (:100 and up); not light (an X server)"
+
+[[app]]
+id = "iso"
+name = "NFUA OS installer + live USB"
+dir = "nfua-iso"
+kind = "data"              # build tool: no process, no launcher; "installed" = its folder exists
+nfua_native = true
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 900
+note = "fast suite: pipeline and gate unit tests; builds and VMs only under its own build/ (rootless, no host mounts, no devices)"
+[[app.test]]
+name = "slow"
+cmd = "bash tests/slow.sh"
+timeout = 2400
+slow = true
+note = "ISO build + QEMU boots (KVM, -display none, user-mode network, disk images only under build/)"
+[[app.not_run]]
+file = "installs.sh"
+why = "QEMU install suite (UEFI, Secure Boot, BIOS; ~40 min, needs a built ISO): run by hand before a release, README"
+[[app.not_run]]
+file = "install.sh"
+why = "one QEMU install run, used by installs.sh"
+[[app.not_run]]
+file = "session-checks.py"
+why = "scripted session checks of an installed QEMU disk (sign-ins, scale 1.5, polkit dialog, Start menu, lock screen): run by hand after installs.sh, README"
+
+[[app]]
+id = "cursors"
+name = "NFUA Cursors"
+dir = "nfua-cursors"
+kind = "data"              # data only: an Xcursor theme (no process, no import, no launcher); "installed" = its folder exists
+nfua_native = true
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+note = "builds both themes into the test's own folder; reads the real ~/.icons and xsettings only to fingerprint them (names / sizes / mtimes, no file contents of the personal themes)"
+
+[[app]]
+id = "backgrounds"
+name = "NFUA Backgrounds"
+dir = "nfua-backgrounds"
+kind = "data"              # data only: the wallpapers (artwork/*.png encoded as JPEG at stage time); "installed" = its folder exists
+nfua_native = true
+not_shipped = ["install.py"]          # the stage tool; the package carries only /usr/share/backgrounds/nfua/*.jpg
+# the staged JPEGs and avatar PNGs are made from the CC0 artwork / avatars at package build time
+licence = { derived = { "usr/share/backgrounds/nfua/*.jpg" = "artwork/*.png", "usr/share/nfua/avatars/*.png" = "avatars/default/*.png", "usr/share/nfua/avatars/gallery/*.png" = "avatars/gallery/*.png", "usr/share/pixmaps/nfua-default-avatar.png" = "avatars/default/nfua-default-avatar.png" } }
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+light = true               # no X server, no Qt / GTK, no build (PIL encodes into the test's own folder)
+note = "the package stage: five 3840x2160 JPEGs, q96 4:4:4, deterministic, nothing outside DESTDIR"
+
+[[app]]
+id = "frames"
+name = "Window frames"
+dir = "nfua-frames"
+kind = "theme"
+theme = "NFUA"                  # renamed 2026-11-20
+# the per-scale themes nfua-frames installs (make_theme.py theme_name(): NFUA-<percent>, 100..300 in steps of 25;
+# `scales` picks which are built, default 200,175,150,125,100): the sign-in step selects one on a scaled screen
+theme_scaled = ["NFUA-100", "NFUA-125", "NFUA-150", "NFUA-175", "NFUA-225", "NFUA-250", "NFUA-275", "NFUA-300"]
+status = ["~/.local/bin/nfua-frames", "--status"]
+status_kind = "info"
+# package nfua-theme ships make_theme.py + install.sh (install.py TOOL) and the built themes: not the
+# patched-xfwm4 build kit, not the stage tool itself
+not_shipped = ["xfwm4-patch/", "install.py"]
+[[app.test]]
+name = "run"
+cmd = "tests/run.sh"
+timeout = 300
+note = "reads the real screen's X resources and settings (read only), draws nothing there"
+[[app.test]]
+name = "bottomcorners"
+# the script itself FAILS without the built binary; the guard here makes that a SKIP line
+cmd = "b=${XFWM4_PATCHED:-$HOME/.cache/nfua-xfwm4-build/out/xfwm4-nfua}; if [ -x \"$b\" ]; then bash tests/bottomcorners.sh; else echo \"SKIP patched xfwm4 not built ($b; xfwm4-patch/build.sh)\"; echo '0 passed, 0 failed'; fi"
+slow = true
+timeout = 1200
+note = "patched xfwm4 from ~/.cache/nfua-xfwm4-build/out (xfwm4-patch/build.sh), stock /usr/bin/xfwm4 and the patched one take turns with --replace on a private 4K Xvfb only; SKIP when not built"
+[[app.test]]
+name = "xfwm4wrapper"
+cmd = "bash tests/xfwm4wrapper.sh"
+timeout = 120
+note = "stand-in binaries, install.sh into a throwaway HOME"
+[[app.test]]
+name = "resize"
+cmd = "tests/resize.sh"
+timeout = 120
+[[app.test]]
+name = "edgegrab"
+cmd = "tests/edgegrab.sh"
+timeout = 180
+note = "uses <apps>/edge-grab (tests/snaptest.sh and its binary)"
+[[app.test]]
+name = "cli"
+cmd = "tests/cli.sh"
+timeout = 180
+note = "about 100-120 s alone, more under load (180 s since 2026-11-25: 120 s timed out with other suites running)"
+[[app.test]]
+name = "scale"
+cmd = "tests/scale.sh"
+timeout = 120
+note = "per-scale themes; the 200 % one byte-identical to the installed theme"
+[[app.test]]
+name = "stage"
+cmd = "python3 tests/system_stage.py"
+timeout = 120
+light = true               # no X server, no bus (an xfconf-query stand-in), no build
+note = "package nfua-theme: install.py --system --destdir in a fresh folder (every scale, the tool), the user install unchanged"
+
+# --- in the distro, registered 2026-11-19 by the coordinator (2b refines status / restart) ---
+[[app]]
+id = "gamemode"
+name = "Game Mode"
+dir = "nfua-gamemode"
+kind = "ondemand"
+launcher = "nfua-gamemode"
+# Win+G; `nfua-gamemode --off` always ends it; agent sessions only plan
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "voice"
+name = "Voice Commands"
+dir = "nfua-voice"
+kind = "ondemand"
+launcher = "nfua-voice"
+not_shipped = [".venv/", "venv/", "models/", "shots/", "build/", "install.py", "*.pt", "*.pth", "*.bin", "*.gguf", "*.onnx", "*.safetensors"]
+# Menu key daemon; tests never use the real microphone
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "dictate"
+name = "Dictation"
+dir = "nfua-dictate"
+kind = "ondemand"
+launcher = "nfua-dictate"
+not_shipped = [".venv/", "venv/", "models/", "shots/", "build/", "install.py", "*.pt", "*.pth", "*.bin", "*.gguf", "*.onnx", "*.safetensors"]
+# Scroll Lock daemon; tests never use the real microphone or :0
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+# --- new NFUA-native programs (2026-11-19): built in <dir>-dev, launcher added once installed ---
+[[app]]
+id = "network"
+name = "Network Settings"
+dir = "nfua-network"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-network"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "keybinder"
+name = "Key Binder"
+dir = "nfua-keybinder"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-keybinder"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "cleanup"
+name = "Disk Cleanup"
+dir = "nfua-cleanup"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-cleanup"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "devices"
+name = "Devices and Printers"
+dir = "nfua-devices"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-devices"
+not_shipped = ["shots/", "install.py", "assets/app-icon-licence/"]
+licence = { derived = { "usr/share/icons/hicolor/*/apps/nfua-devices.png" = "assets/app-icon-licence/*" } }
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "hwsetup"
+name = "Hardware setup"
+dir = "nfua-hwsetup"
+kind = "data"              # installer of hardware-conditional system defaults: no process, no launcher
+nfua_native = true
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 300
+
+[[app]]
+id = "bootsplash"
+name = "Boot screen"
+dir = "nfua-boot-splash"
+kind = "data"              # Plymouth theme + its root installer: no process, no launcher
+nfua_native = true
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 120
+
+[[app]]
+id = "resmon"
+name = "Resource Monitor"
+dir = "nfua-resmon"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-resmon"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "clock"
+name = "Clock"
+dir = "nfua-clock"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-clock"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "studio"
+name = "NFUA Studio"
+dir = "nfua-studio"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-studio"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 900
+
+[[app]]
+id = "presets"
+name = "Performance Presets"
+dir = "nfua-presets"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-presets"
+autostart = ["nfua-presets.desktop"]
+startup_items = [{ item = "nfua-presets", autostart = "nfua-presets.desktop", role = "wheel" }]
+procs = [
+  { script = "nfua-presets/run.py", args = ["--daemon"], role = "wheel", optional = true },
+  { script = "nfua-presets/run.py", role = "main" },
+]
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "overlay"
+name = "NFUA Overlay"
+dir = "nfua-overlay"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-overlay"
+autostart = ["nfua-overlay.desktop"]
+startup_items = [{ item = "nfua-overlay", autostart = "nfua-overlay.desktop", role = "key helper" }]
+procs = [
+  { script = "nfua-overlay/run.py", args = ["--key-helper"], role = "key helper", optional = true },
+  { script = "nfua-overlay/run.py", role = "main" },
+]
+not_shipped = ["build/", "src/", "probes/", "shots/", "install.py"]
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 900
+
+[[app]]
+id = "install"
+name = "NFUA App Installer"
+dir = "nfua-install"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-install"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 900
+
+[[app]]
+id = "backup"
+name = "Backup and Restore"
+dir = "nfua-backup"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-backup"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 900
+
+[[app]]
+id = "sticky"
+name = "Sticky Notes"
+dir = "nfua-sticky"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-sticky"
+startup_items = [{ item = "nfua-sticky", role = "restore" }]
+procs = [
+  { script = "nfua-sticky/run.py", args = ["--restore"], role = "restore", optional = true },
+  { script = "nfua-sticky/run.py", role = "main" },
+]
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "welcome"
+name = "Welcome"
+dir = "nfua-welcome"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-welcome"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "import"
+name = "Import photos and videos"
+dir = "nfua-import"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-import"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "bench"
+name = "NFUA Performance Index"
+dir = "nfua-bench"
+kind = "ondemand"
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+launcher = "nfua-bench"
+not_shipped = ["native/", "build/", "install.py"]
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "gamecapture"
+name = "Game Capture"
+dir = "linux-gamecapture"
+kind = "data"              # Khronos implicit Vulkan layer + OBS Studio plugin: no standalone process or launcher
+nfua_native = true        # born NFUA: no old name, no row in legacy-names.txt
+root_licence = "GPL-2.0-or-later"
+copyright = """2021 David Rosca;
+2026 NoobFromUA"""
+not_shipped = ["CMakeLists.txt", "src/", "build/", "build32/", "install.py"]
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+note = "CMake build, C unit / OBS plugin / Vulkan layer tests on :100+, installer fake-root tests, and K1/K2 system stage"
+
+[[app]]
+id = "networkagent"
+name = "Network password agent"
+dir = "nfua-network"
+kind = "resident"
+nfua_native = true
+launcher = "nfua-network"
+# Network Settings' NetworkManager secret agent (2026-11-19); started at sign-in by its autostart entry.
+# It refuses to start from an agent session (it handles passwords): restart only from the user's own session.
+switched_on_when = "~/.config/autostart/nfua-network-agent.desktop"
+autostart = ["nfua-network-agent.desktop"]
+order = 75
+procs = [{ script = "nfua-network/run.py", args = ["--agent"], role = "main" }]
+status = ["~/.local/bin/nfua-network", "--agent-status"]
+status_kind = "json"
+restart = { how = "own", cmd = ["~/.local/bin/nfua-network", "--agent-restart"], doc = "nfua-network/README.md (Password agent)", default = false, why = "handles passwords: refuses a restart from an agent session; the user restarts it (or it starts at sign-in)" }
+# its suite `agent` runs inside network:all
+
+[[app]]
+id = "polkit-agent"
+name = "NFUA Authentication Agent"
+dir = "nfua-polkit-agent"
+kind = "resident"
+nfua_native = true
+switched_on_when = "~/.config/autostart/nfua-polkit-agent.desktop"
+launcher = "nfua-polkit-agent"
+autostart = ["nfua-polkit-agent.desktop"]
+order = 113
+procs = [{ script = "nfua-polkit-agent/run.py", args = ["--daemon"], role = "main" }]
+status = ["/usr/bin/python3", "nfua-polkit-agent/run.py", "--status"]
+status_kind = "json"
+restart = { how = "systemd-run", quit = ["/usr/bin/python3", "nfua-polkit-agent/run.py", "--quit"], exec = ["/usr/bin/python3", "nfua-polkit-agent/run.py", "--daemon"], doc = "nfua-polkit-agent/README.md" }
+not_shipped = ["install.py"]
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600
+
+[[app]]
+id = "terminal"
+name = "NFUA Terminal"
+dir = "nfua-terminal"
+kind = "ondemand"
+nfua_native = true
+launcher = "nfua-terminal"
+not_shipped = ["install.py"]
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 300
+
+[[app]]
+id = "syscheck"
+name = "System Check"
+dir = "nfua-syscheck"
+kind = "ondemand"
+nfua_native = true
+launcher = "nfua-syscheck"
+not_shipped = ["install.py"]
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 300
+
+[[app]]
+id = "common"
+name = "Common library"
+dir = "nfua-common"
+kind = "library"
+launcher = "nfua-common"
+[[app.test]]
+name = "all"
+cmd = "bash tests/all.sh"
+timeout = 600             # ~250 s quietly; 302 s under a full machine (2026-11-21)
+
+# ------------------------------------------------------------------ this project
+[[app]]
+id = "shell"
+name = "Shell tools"
+dir = "nfua-shell"
+kind = "ondemand"
+launcher = "nfua-shell"
+procs = []
+# the package split (M3 wave 0b): package nfua-shell ships the command only (status / restart / doctor /
+# copyright / brand check: nfua_shell.py + its modules + apps.toml / units.toml); the test harness (tools/,
+# profiles.py, tests/) is nfua-shell-dev, never on the ISO; the old-name table and the old-name link stay
+# in the repo (install.py SHELL_FILES is the same list; the folder's two links are never packaged)
+not_shipped = ["tools/", "profiles.py", "legacy-names.txt", "install.py"]
+[[app.test]]
+name = "restart-env"
+cmd = "python3 tests/test_env.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+note = "starts one transient user unit that only runs /usr/bin/env"
+[[app.test]]
+name = "scan"
+cmd = "python3 tests/test_scan.py"
+timeout = 60
+[[app.test]]
+name = "idlewake"
+cmd = "python3 tests/test_idlewake.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+note = "the doctor's idle-cost check on stand-in readings (wake-ups, X idle time, clock)"
+[[app.test]]
+name = "theme"
+cmd = "python3 tests/test_theme.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+note = "theme_of(): the DARK/LIGHT column and doctor line"
+[[app.test]]
+name = "notrun"
+cmd = "python3 tests/test_notrun.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+note = "not_run_header(): doctor check 11 reads a script's own \"not a test\" header"
+[[app.test]]
+name = "switch"
+cmd = "python3 tests/test_switch.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+note = "switched_on_when (nfua-keys before and after its install step)"
+[[app.test]]
+name = "doctorexec"
+cmd = "python3 tests/test_doctor_exec.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+note = "doctor: start files' Exec lines (sh -c, exec, env, $HOME / ~) and the catalog's old / new file names (stand-ins)"
+[[app.test]]
+name = "doctorprofile"
+cmd = "python3 tests/test_doctor_profile.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+note = "doctor: scaled frame theme names, nfua-startup's session profile (off by profile), an own status with no running field (stand-ins)"
+[[app.test]]
+name = "nfua"
+cmd = "python3 tests/test_nfua.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+note = "the move to NFUA OS: new folder names with the old ones accepted, the nfua-shell name, --brand-check"
+[[app.test]]
+name = "slots"
+cmd = "python3 tests/test_slots.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+note = "parallel --test runs: slots, conflict keys, exclusive, the refusal text"
+[[app.test]]
+name = "tree"
+cmd = "python3 tests/test_tree.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+note = "--tree PATH: a worktree's HEAD is what runs (throwaway repos)"
+[[app.test]]
+name = "crashes"
+cmd = "python3 tests/test_crashes.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 120
+note = "a suite whose process died by a signal is not ok (core dumps); one deliberate stand-in crash"
+[[app.test]]
+name = "hotkeys"
+cmd = "python3 tests/test_hotkeys.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+note = "doctor checks: Settings' keyboard-shortcut overlay, root-owned helper copies (stand-in outputs)"
+[[app.test]]
+name = "root"
+cmd = "python3 tests/test_root.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 120
+note = "no root for tests: sudo shim allow-list, refusal report, the doctor's sudo-journal scan (stand-ins)"
+[[app.test]]
+name = "verdict"
+cmd = "python3 tests/test_verdict.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 60
+note = "not ok on a failed command, crash text or no summary line (stand-in suites)"
+
+[[app.test]]
+name = "profiles"
+cmd = "python3 tests/test_profiles.py"
+light = true
+timeout = 60
+note = "--profile: variants, fake sysroots, tool folder, Xvfb wrapper, traceback / window checks"
+
+[[app.test]]
+name = "licences"
+cmd = "python3 tests/test_licences.py"
+light = true
+timeout = 60
+note = "--copyright DEP-5 + --brand-check --release licence part, on a throwaway repo in a temp folder"
+
+[[app.test]]
+name = "releasetree"
+cmd = "python3 tests/test_release_tree.py"
+light = true
+timeout = 120
+note = "M3 0b: --copyright / --brand-check (--shipped, --release, --json) on git archive exports with no .git (also one inside another repo), the shipped-file rule, the root LICENSE field; throwaway repos"
+
+[[app.test]]
+name = "package"
+cmd = "python3 tests/test_package.py"
+light = true
+timeout = 300
+note = "M3 0b: install.py --system --destdir (K1) for nfua-shell and nfua-shell-dev in fresh folders (real /usr, /etc, HOME unchanged), the staged command runs, K2 package.toml files"
+
+[[app.test]]
+name = "doctorlayout"
+cmd = "python3 tests/test_doctor_layout.py"
+light = true
+timeout = 60
+note = "M3 0b: the doctor's library layout check (report only: checkout / dist-packages / both), helper copies on the distro layout, LICENSE per repo, no test harness"
+
+[[app.test]]
+name = "units"
+cmd = "python3 tests/test_units.py"
+light = true
+timeout = 60
+note = "fixed unit names + the one restart helper, against a stand-in systemctl / systemd-run (never the real units)"
+
+[[app.test]]
+name = "cleantext"
+cmd = "python3 tests/test_cleantext.py"
+light = true
+timeout = 60
+note = "X2: no proprietary font family / personal path / host name in this repo's code; the scale-audit sheet's font by role"
+
+[[app.test]]
+name = "m3batch"
+cmd = "python3 tests/test_m3batch.py"
+light = true
+timeout = 300
+reads = ["startmenu", "taskbar", "frames", "backgrounds", "explorer"]
+note = "M3 shell batch: new rows, not_shipped against real stages (testing.stage, fresh folders), packaged names of desktop / snip / edge-grab (stand-ins; this PC resolves as before), SOURCE.txt holders, derived art in DEP-5, the doctor's Qt exit check (throwaway repos)"
+
+[[app.test]]
+name = "sudoscan"
+cmd = "python3 tests/test_sudo_scan.py"
+light = true
+timeout = 60
+note = "M-49 doctor check: sudo -n for a change in app code (Python / shell / C++), read-only probes, tests / installers / helpers left out; stand-in repo"
+
+[[app.test]]
+name = "restartleftovers"
+cmd = "python3 tests/test_restart_leftovers.py"
+light = true
+timeout = 90
+note = "--restart of a KillMode=process unit whose old group still holds programs: moved to a leftovers scope, against a stand-in user manager on a private bus"
+
+[[app.test]]
+name = "qfiledialog"
+cmd = "python3 tests/test_qfiledialog.py"
+light = true
+timeout = 60
+note = "doctor rule qfiledialog-direct: what counts as a direct QFileDialog call"
+
+[[app.test]]
+name = "distro"
+cmd = "python3 tests/test_distro_static.py"
+light = true
+timeout = 60
+note = "M-77 packaged-distro --doctor / --status (xdg-nfua autostart, optional apps, taskmgr binary, DISPLAY fallback) + M-67/M-68 pre-test static gate"
+
+[[app.test]]
+name = "m5"
+cmd = "python3 tests/test_m5.py"
+light = true
+timeout = 60
+note = "M5 Wave 2 Finale: N-03 packaged hotkeys, N-09 polkit agents, N-10 applied+outdated profile, N-11 ELF age, N-15 packaged status/dpkg/autostart/edge-grab, N-25 parallel status, empty-legacy guards"
+[[app.test]]
+name = "leftovers"
+cmd = "python3 tests/test_leftovers.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 120
+note = "left-behind listing and the doctor's leftovers check, on stand-in processes"
+
+[[app.test]]
+name = "snapshots"
+cmd = "python3 tests/test_snapshot.py"
+light = true             # no X server, no Qt / GTK, no build: may use the light slots
+timeout = 120
+note = "throwaway git repos in a temp folder only"
+[[app.test]]
+name = "shell"
+exclusive = true
+cmd = "tests/shell.sh"
+timeout = 600
+shares = "explorer"
+snapshots = true            # runs dirty projects from commit snapshots (snapshot.py); --live-tree = old way
+
+[[app]]
+id = "window-memory"
+name = "Window spots (remembered window places)"
+distro = false                   # a personal tool of this PC, not in the distro (M3 plan 1.3): no LICENSE needed
+dir = "nfua-window-memory"       # renamed live 2026-11-27 (Wave B2 G8)
+launcher = "nfua-window-memory"
+kind = "ondemand"
+procs = []
+not_shipped = ["examples/", "install.py", "window-memory"]
+[[app.not_run]]
+file = "all.sh"
+why = "runs the split suites (edges, names, stage, track, app) one after another"
+[[app.test]]
+name = "edges"
+cmd = "NFUA_WM_SPLIT=1 python3 tests/edges_test.py"
+timeout = 120
+note = "stand-in files + a bare private Xvfb (:100+) for the WM_CLASS lookups: not light (it starts an X server)"
+[[app.test]]
+name = "names"
+cmd = "NFUA_WM_SPLIT=1 python3 tests/names_test.py"
+light = true
+timeout = 120
+note = "screenless: clean names, config migration, installer dry run / status in a throwaway home"
+[[app.test]]
+name = "track"
+cmd = "python3 tests/track_test.py"
+timeout = 180
+note = "nfua-window-memory track on a private Xvfb + throwaway xfwm4 with stand-in X clients"
+[[app.test]]
+name = "app"
+cmd = "NFUA_WM_SPLIT=1 bash tests/app-test.sh"
+timeout = 300
+note = "examples/app-window with window-memory on a private 4K Xvfb + throwaway xfwm4 (tests/app-env.sh)"
+
+[[app]]
+id = "edge-grab"
+name = "Window edge resize and snapping"
+dir = "nfua-edge-grab"
+kind = "resident"
+launcher = "edge-grab"
+autostart = ["edge-grab.desktop"]
+order = 115
+procs = [{ script = "nfua-edge-grab/edge-grab", role = "main" }]
+# restart: through its fixed unit nfua-edge-grab (units.toml), no own restart entry
+# the package (install.py --system): command /usr/bin/nfua-edge-grab (--start|--restart|--stop|--status), the
+# binary in /usr/lib/nfua/nfua-edge-grab, the start file nfua-edge-grab.desktop; used only where this PC's
+# ~/.local/bin/edge-grab and ~/.config/autostart/edge-grab.desktop are not there
+packaged = { launcher = "nfua-edge-grab", commands = { "edge-grab" = "nfua-edge-grab/edge-grab" }, autostart = { "edge-grab.desktop" = "nfua-edge-grab.desktop" } }
+[[app.not_run]]
+file = "borders.sh"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "chrome-vmax.sh"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "chromelib.py"
+why = "helper of the chrome tests"
+[[app.not_run]]
+file = "chromematrix.py"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "compswitch.sh"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "edgedock.py"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "edges.sh"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "edgetest.sh"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "edgetest2.sh"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "hidden-env.sh"
+why = "helper sourced by edge-grab's own manual tests"
+[[app.not_run]]
+file = "multimon.sh"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "netsupported.py"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "pixelmatrix.py"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "pixels.sh"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "raisetest.sh"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "shot.py"
+why = "helper (screenshots of the private screen)"
+[[app.not_run]]
+file = "snaptest.sh"
+why = "runs inside frames:edgegrab (the Explorer-free snap test)"
+[[app.not_run]]
+file = "unmax.py"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.not_run]]
+file = "wmstate.py"
+why = "edge-grab's own look / pixel / Chrome test, run by hand from its README (private Xvfb)"
+[[app.test]]
+name = "startunit"
+cmd = "bash tests/startunit.sh"
+timeout = 180
+note = "library restart test mode ($NFUA_COMMON_RESTART_TEST), private Xvfb + xfwm4; real units and the live edge-grab untouched"
+[[app.test]]
+name = "scalefile"
+cmd = "bash tests/scalefile.sh"
+timeout = 120
+[[app.test]]
+name = "snapsock"
+cmd = "bash tests/snapsock.sh"
+timeout = 600
+[[app.test]]
+name = "idlewake"
+cmd = "bash tests/idlewake.sh"
+timeout = 180
+note = "idle wake-ups of the dev binary on a private Xvfb: four 10 s phases, limit 5 each"
+[[app.test]]
+name = "pressgrab"
+cmd = "bash tests/pressgrab.sh"
+timeout = 150
+note = "a zone press whose release is lost, the wake-up cost of an edge drag, vertical maximize; private 4K Xvfb + xfwm4"
+[[app.test]]
+name = "stage"
+cmd = "python3 tests/system_stage.py"
+timeout = 180
+note = "package nfua-edge-grab: install.py --system --destdir (builds the binary with cc), fresh HOME, nothing outside DIR"

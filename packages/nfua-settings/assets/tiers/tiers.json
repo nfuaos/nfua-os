@@ -1,0 +1,105 @@
+{
+  "version": "NFUA-IDX v3.0",
+  "k_factor": 400,
+  "flagship_elo": 3000,
+  "tiers": [
+    {
+      "tier": 1,
+      "id": "potato-pc",
+      "name": "Potato PC",
+      "elo_min": 0,
+      "color": "#8B8163",
+      "highlight": "#B5AA88",
+      "icons": {
+        "png256": "png256/potato-pc.png",
+        "png64": "png64/potato-pc.png",
+        "png36": "png36/potato-pc.png",
+        "webp128": "webp128/potato-pc.webp"
+      }
+    },
+    {
+      "tier": 2,
+      "id": "wooden-pc",
+      "name": "Wooden PC",
+      "elo_min": 1000,
+      "color": "#A45A2A",
+      "highlight": "#D98A4E",
+      "icons": {
+        "png256": "png256/wooden-pc.png",
+        "png64": "png64/wooden-pc.png",
+        "png36": "png36/wooden-pc.png",
+        "webp128": "webp128/wooden-pc.webp"
+      }
+    },
+    {
+      "tier": 3,
+      "id": "toaster",
+      "name": "Toaster",
+      "elo_min": 1500,
+      "color": "#F97316",
+      "highlight": "#FDBA74",
+      "icons": {
+        "png256": "png256/toaster.png",
+        "png64": "png64/toaster.png",
+        "png36": "png36/toaster.png",
+        "webp128": "webp128/toaster.webp"
+      }
+    },
+    {
+      "tier": 4,
+      "id": "office-pc",
+      "name": "Office PC",
+      "elo_min": 1900,
+      "color": "#38BDF8",
+      "highlight": "#BAE6FD",
+      "icons": {
+        "png256": "png256/office-pc.png",
+        "png64": "png64/office-pc.png",
+        "png36": "png36/office-pc.png",
+        "webp128": "webp128/office-pc.webp"
+      }
+    },
+    {
+      "tier": 5,
+      "id": "gaming-pc",
+      "name": "Gaming PC",
+      "elo_min": 2300,
+      "color": "#E879F9",
+      "highlight": "#F5D0FE",
+      "icons": {
+        "png256": "png256/gaming-pc.png",
+        "png64": "png64/gaming-pc.png",
+        "png36": "png36/gaming-pc.png",
+        "webp128": "webp128/gaming-pc.webp"
+      }
+    },
+    {
+      "tier": 6,
+      "id": "esports-pc",
+      "name": "Esports PC",
+      "elo_min": 2650,
+      "color": "#FF4D6D",
+      "highlight": "#FF94A8",
+      "icons": {
+        "png256": "png256/esports-pc.png",
+        "png64": "png64/esports-pc.png",
+        "png36": "png36/esports-pc.png",
+        "webp128": "webp128/esports-pc.webp"
+      }
+    },
+    {
+      "tier": 7,
+      "id": "supercomputer",
+      "name": "Supercomputer",
+      "elo_min": 3000,
+      "color": "#F5B700",
+      "highlight": "#FFE066",
+      "icons": {
+        "png256": "png256/supercomputer.png",
+        "png64": "png64/supercomputer.png",
+        "png36": "png36/supercomputer.png",
+        "webp128": "webp128/supercomputer.webp"
+      }
+    }
+  ]
+}

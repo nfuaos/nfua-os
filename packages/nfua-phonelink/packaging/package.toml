@@ -1,0 +1,24 @@
+# packaging/package.toml of Phone Link (contract K2, nfua_common 0.2.47). Staged by
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-phonelink"
+summary = "Phone Link: phone notifications, files, links and clipboard on this PC"
+description = """Connects a phone on the local network to the NFUA desktop: shows the phone's
+notifications in the Notification Center with inline reply and actions, receives and sends files,
+opens links, syncs clipboard text (skipping password-manager secrets), rings the PC or phone, and
+shows the phone's battery level.
+
+Started at sign-in in the NFUA session only when at least one phone is paired; opening the
+window starts the resident daemon on demand for the first pairing."""
+section = "net"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0",
+           "gir1.2-gtk-3.0", "python3-cryptography", "glib-networking"]
+recommends = ["avahi-daemon", "pipewire-bin | pulseaudio-utils", "sound-theme-freedesktop",
+              "xdg-utils", "nfua-actioncenter"]
+suggests = ["nfua-firewall"]
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+main = "nfua_phonelink/__init__.py"

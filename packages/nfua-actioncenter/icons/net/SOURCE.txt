@@ -1,0 +1,22 @@
+The user's Tray-Net set (one-colour, tintable SVGs), copied 2026-11-20 from
+  ~/Desktop/NFUA concepts/Taskbar & Tray/Tray-Net/svg-tintable/  (the user's own pictures; origin ours)
+Slots: assets/slots.json actioncenter.net.<name>.  sha256:
+bd289ee0eeeb85770a5df81c3bf7d41c1dd50419822b9647d47c9f421225fbac  airplane.svg
+ad8551bd6c2678ae3cc3f99a384d8a430808233ae555a67aa0ed3ab04da2430c  disconnected.svg
+d69bc580f2946a025b8a029568ab004606ac480c6073ac20c8b25c819b149b55  wifi-0-lock.svg
+da1409dbc8617953cbad3c571c3db8ee398071a628b59eca37504eba2719905b  wifi-0.svg
+883f0080c8cdf546d3413033d03415169f4b41c2833461036b94202ca85db94e  wifi-0-warn.svg
+a1c9cd4a17bb33859de9707e05b9c679d24c1e505eb38f3578ec36350ef53c18  wifi-1-lock.svg
+6673d82f5a11746150415f895d61b4db3427a3a5033ea705443a8bd662314996  wifi-1.svg
+9463c19a274b70c769328139853eeb3945b90ba098219758816cbaf05f703527  wifi-1-warn.svg
+524afd6759642a12b3c29fe85b2aa38a96abff123a8196727b42d6177fd1e286  wifi-2-lock.svg
+019adc035509825449f06ab908384f61cd6f946e2ffbc59c39c6fb3104bdd6d5  wifi-2.svg
+14c705b6ba7a37bfe3792940c50deb601cdfe0b4df8f86ff85f207210ad7bad9  wifi-2-warn.svg
+d1c3c8552a273e6d1bc48a62ea33687cb2463644f35b9a4e52478f6f13065852  wifi-3-lock.svg
+57749462667ff46070f44781bdc790192d1a63e316da9db8b7de878c4eda5581  wifi-3.svg
+edad21850066ec7021c615608199a0dc9cdebb298029771389f161e49153d6ca  wifi-3-warn.svg
+135cb26eb1d63545a3bb7303fab688afe077d355d93fe9e9a5df35b7af4468b2  wifi-4-lock.svg
+dc3e75513efe8cef327734deca6bbe0ddbaa0eb042164e3fc1d3be7f8f2c8d29  wifi-4.svg
+8490f55852edfa1be7df6b50e5ccd5799a94dfba14e08066bdf3ac002dcd6597  wifi-4-warn.svg
+9c78d32e5b5f712e58fc792eef0179b0e92a3a8f394dd2bbf1e575eb7b791bb9  wired.svg
+eac21f1e26fbcecc3231beea016106a36e9d7ee97dec32399210e354f45bf289  wired-warn.svg

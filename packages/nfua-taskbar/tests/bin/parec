@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+# Fake parec for the tests' level meters: writes unsigned 8-bit "sound" whose peak is the number
+# (0-100) in $FAKE_PACTL_DIR/pa-peak-<stream index or sink name>; silence if that file is missing.
+# Each start is noted in pa-meters. Nothing is recorded from the real sound system.
+import os, sys, time
+d = os.environ["FAKE_PACTL_DIR"]
+target = ""
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a.startswith("--monitor-stream="):
+        target = a.split("=", 1)[1]
+    elif a == "-d" and i + 1 < len(args):
+        target = args[i + 1].removesuffix(".monitor")
+with open(os.path.join(d, "pa-meters"), "a") as f:
+    f.write(target + "\n")
+out = sys.stdout.buffer
+try:
+    while True:
+        try:
+            with open(os.path.join(d, "pa-peak-" + target)) as f:
+                peak = max(0, min(100, int(f.read().strip() or 0)))
+        except (OSError, ValueError):
+            peak = 0
+        out.write(bytes([128] * 159 + [128 + peak * 127 // 100]))
+        out.flush()
+        time.sleep(0.04)
+except (BrokenPipeError, KeyboardInterrupt):
+    pass

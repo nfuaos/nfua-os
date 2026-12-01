@@ -1,0 +1,24 @@
+NFUA OS beta1 Written Source Code Offer
+=======================================
+
+Offeror: NoobFromUA / NFUA OS Project (hinoobfromua@gmail.com)
+
+NFUA OS includes free and open-source software components licensed under the
+GNU General Public License (GPL), GNU Lesser General Public License (LGPL),
+and other open-source licences. First-party NFUA OS code is dedicated to the
+public domain under The Unlicense and NFUA OS artwork under CC0 1.0, unless
+a package's /usr/share/doc/<package>/copyright says otherwise (including
+`linux-gamecapture` under GPL-2.0-or-later and MIT-licensed icon assets).
+
+Complete Corresponding Source code for all GPL/LGPL binaries shipped in this
+release (matching the exact package versions in `sources/gpl-sources-manifest.txt`)
+is published free of charge alongside the release images (GPLv3 Section 6(d)):
+  - Source bundle: https://pub-ea976d6a36654a42802198bcc9d3f1ef.r2.dev/beta1/sources/
+  - Project git repositories: https://github.com/nfuaos
+
+In addition, in accordance with GPLv2 Section 3(b) and GPLv3 Section 6(b), for
+a period of three (3) years from the date of distribution of NFUA OS beta1,
+NoobFromUA / NFUA OS Project offers to provide any third party, upon written
+request to hinoobfromua@gmail.com, a complete machine-readable copy of the corresponding source
+code for a charge no more than our cost of physically performing source
+distribution.

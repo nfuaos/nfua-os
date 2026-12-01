@@ -1,0 +1,13 @@
+Package: nfua-calamares-settings
+Version: 1.1
+Architecture: all
+Maintainer: NFUA OS <hinoobfromua@gmail.com>
+Depends: calamares
+Section: admin
+Priority: optional
+Multi-Arch: foreign
+Description: NFUA OS installer settings and branding
+ The installer's settings for NFUA OS: the page and job order, the disk layout
+ (btrfs subvolumes, optional encryption), the users, keyboard and location
+ defaults, the NFUA steps run through shell processes, and the NFUA branding
+ with its slideshow. Live session only: the installer removes this package.

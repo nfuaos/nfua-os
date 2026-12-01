@@ -1,0 +1,7 @@
+{
+    global:
+        GameCapture_Negotiate;
+        vkNegotiateLoaderLayerInterfaceVersion;
+    local:
+        *;
+};

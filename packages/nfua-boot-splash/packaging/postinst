@@ -1,0 +1,5 @@
+# the theme as a choice of the default boot screen (the image's hook 35 also makes it the set choice)
+if [ "$1" = configure ]; then
+    update-alternatives --install /usr/share/plymouth/themes/default.plymouth default.plymouth \
+        /usr/share/plymouth/themes/nfua/nfua.plymouth 120
+fi

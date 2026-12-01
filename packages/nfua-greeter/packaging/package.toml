@@ -1,0 +1,24 @@
+# nfua-greeter: K2 package description (nfua-iso's reader; plan 2.3 step 5, 3.2 greeter).
+# The staged files come from `install.py --system --destdir DIR`.
+[package]
+name = "nfua-greeter"
+summary = "LightDM login screen with the lock screen's look"
+description = """The NFUA OS login screen for LightDM: the lock picture with a big clock and the date,
+then the sign-in view with the user picture, the password box, PAM's messages, the keyboard
+layout and power buttons, the user list and Other user.
+
+It is LightDM's default greeter through /usr/share/lightdm/lightdm.conf.d (a greeter-session line
+under /etc/lightdm wins). When it cannot start, exits with an error or shows nothing within 30
+seconds, its launcher starts lightdm-gtk-greeter on the same connection, so a login screen always
+appears. Settings: /etc/xdg/nfua/greeter/nfua-greeter.conf."""
+section = "x11"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0",
+           "lightdm", "liblightdm-gobject-1-0", "lightdm-gtk-greeter", "libx11-6", "libxrandr2",
+           "x11-xkb-utils", "fontconfig", "libglib2.0-bin"]
+recommends = ["nfua-cursors", "fonts-liberation", "accountsservice", "nfua-backgrounds"]
+suggests = []
+conflicts = []
+replaces = []
+provides = ["lightdm-greeter"]
+version = "auto"

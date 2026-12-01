@@ -1,0 +1,351 @@
+{
+ "format": 1,
+ "app": "actioncenter",
+ "root": "..",
+ "slots": [
+  {
+   "id": "actioncenter.app",
+   "where": "Notification Center's own icon: autostart entry, its own toasts (Focus assist), icon theme entry",
+   "sizes": [
+    16,
+    20,
+    22,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/app-actioncenter_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools/png-full/app-actioncenter",
+   "fallback": null,
+   "tint": false
+  },
+  {
+   "id": "symbol.tile-compositor",
+   "where": "used by: the Compositor quick action tile (the library's shared slot, drawn through nfua_common.qt.assets.draw_slot in the tile's text colour; the drawn icon when it does not resolve)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": "System UI Line/tile-compositor",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "symbol.tile-ventilation",
+   "where": "used by: the Ventilation quick action tile (the library's shared slot, drawn through nfua_common.qt.assets.draw_slot in the tile's text colour; the drawn icon when it does not resolve)",
+   "sizes": [
+    8,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": "System UI Line/tile-ventilation",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wired",
+   "where": "the Network quick action tile: wired, internet access (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wired.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wired",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wired-warn",
+   "where": "the Network quick action tile: wired, no internet (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wired-warn.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wired-warn",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.disconnected",
+   "where": "the Network quick action tile: no connection (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/disconnected.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/disconnected",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.airplane",
+   "where": "the Network quick action tile: airplane mode on (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/airplane.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/airplane",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-0",
+   "where": "the Network quick action tile: Wi-Fi, strength 0 of 4 (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-0.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-0",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-0-warn",
+   "where": "the Network quick action tile: Wi-Fi, strength 0 of 4, no internet (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-0-warn.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-0-warn",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-0-lock",
+   "where": "the Network quick action tile: Wi-Fi, strength 0 of 4, secured (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-0-lock.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-0-lock",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-1",
+   "where": "the Network quick action tile: Wi-Fi, strength 1 of 4 (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-1.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-1",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-1-warn",
+   "where": "the Network quick action tile: Wi-Fi, strength 1 of 4, no internet (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-1-warn.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-1-warn",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-1-lock",
+   "where": "the Network quick action tile: Wi-Fi, strength 1 of 4, secured (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-1-lock.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-1-lock",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-2",
+   "where": "the Network quick action tile: Wi-Fi, strength 2 of 4 (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-2.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-2",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-2-warn",
+   "where": "the Network quick action tile: Wi-Fi, strength 2 of 4, no internet (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-2-warn.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-2-warn",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-2-lock",
+   "where": "the Network quick action tile: Wi-Fi, strength 2 of 4, secured (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-2-lock.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-2-lock",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-3",
+   "where": "the Network quick action tile: Wi-Fi, strength 3 of 4 (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-3.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-3",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-3-warn",
+   "where": "the Network quick action tile: Wi-Fi, strength 3 of 4, no internet (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-3-warn.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-3-warn",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-3-lock",
+   "where": "the Network quick action tile: Wi-Fi, strength 3 of 4, secured (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-3-lock.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-3-lock",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-4",
+   "where": "the Network quick action tile: Wi-Fi, strength 4 of 4 (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-4.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-4",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-4-warn",
+   "where": "the Network quick action tile: Wi-Fi, strength 4 of 4, no internet (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-4-warn.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-4-warn",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "actioncenter.net.wifi-4-lock",
+   "where": "the Network quick action tile: Wi-Fi, strength 4 of 4, secured (tinted with the tile's text colour; the badge colours as drawn)",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": "icons/net/wifi-4-lock.svg",
+   "origin": "ours",
+   "source": "Taskbar & Tray/Tray-Net/wifi-4-lock",
+   "fallback": null,
+   "tint": true
+  }
+ ]
+}

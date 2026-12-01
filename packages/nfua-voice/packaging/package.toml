@@ -1,0 +1,32 @@
+# packaging/package.toml of Voice Commands (contract K2, nfua_common 0.2.47). Staged by
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-voice"
+summary = "Local Whisper voice commands for the NFUA desktop"
+description = """Press Super+C or Menu and speak a command in English or Ukrainian: open, switch to,
+or close apps, adjust volume or brightness, manage virtual desktops, set timers, search the
+desktop or web, and type text into the active window.
+
+Starts on demand and shares the speech engine virtual environment created by nfua-dictate
+(--speech-engine) without bundling any AI models or virtual environments in the package."""
+section = "utils"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-venv", "pulseaudio-utils",
+           "libglib2.0-bin", "libx11-6", "x11-xkb-utils", "xfconf"]
+recommends = ["nfua-dictate", "libnotify-bin", "xdg-utils"]
+suggests = ["nfua-clock", "nfua-osd", "nfua-alttab", "nfua-gamemode",
+            "nfua-search", "nfua-settings", "nfua-actioncenter"]
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+
+[[hotkey]]
+key = "<Super>c"
+command = "nfua-voice"
+startup_notify = false
+
+[[hotkey]]
+key = "Menu"
+command = "nfua-voice"
+startup_notify = false

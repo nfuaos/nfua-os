@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stand-in for xdg-open: "open LOGFILE PATH" logs PATH (the app passes no test variables on).
+log=$1; shift
+echo "$*" >> "$log"

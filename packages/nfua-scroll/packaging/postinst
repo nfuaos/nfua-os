@@ -1,0 +1,14 @@
+# nfua-scroll postinst (K2 sh fragment): divert the distribution Xorg libinput driver and point
+# /usr/lib/xorg/modules/input/libinput_drv.so to our patched build under /usr/lib/nfua/nfua-scroll/.
+case "$1" in
+configure)
+    mkdir -p "$DPKG_ROOT/usr/lib/xorg/modules/input"
+    if [ "$(dpkg-divert --listpackage /usr/lib/xorg/modules/input/libinput_drv.so)" != "nfua-scroll" ]; then
+        dpkg-divert --package nfua-scroll --add --rename \
+            --divert /usr/lib/xorg/modules/input/libinput_drv.so.nfua-orig \
+            /usr/lib/xorg/modules/input/libinput_drv.so
+    fi
+    ln -sf /usr/lib/nfua/nfua-scroll/libinput_drv.so \
+        "$DPKG_ROOT/usr/lib/xorg/modules/input/libinput_drv.so"
+    ;;
+esac

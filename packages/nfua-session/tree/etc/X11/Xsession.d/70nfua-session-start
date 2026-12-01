@@ -1,0 +1,56 @@
+# This file is sourced by Xsession(5), not executed.
+# nfua-session: the NFUA session's early sign-in steps. They run after 60x11-common_xdg_path
+# (XDG_CONFIG_DIRS already names /etc/xdg/xdg-nfua) and before the session manager starts any
+# client. Other sessions (plain Xfce) are not touched. No step can stop the sign-in: a missing
+# program is skipped, a failure or a hang (time limit) only means that step did nothing.
+#  1. Look and scale: the NFUA cursor theme, Qt platform theme (`qt6ct`), and default text editor
+#     (`EDITOR`/`VISUAL` = `micro` unless already set); `_DT_SAVE_MODE = "xfce4"` on the root
+#     window so xdg-open / xdg-mime detect `xfce` even when XDG_CURRENT_DESKTOP is `NFUA:XFCE`;
+#     the settings daemon's activation environment gets the session's folders and look variables now
+#     (the generic step 95dbus_update-activation-env comes later, and an xfconfd started by step 2
+#     without /etc/xdg/xdg-nfua would serve the plain Xfce defaults for the whole session); then
+#     the scale step (nfua-scale-signin, python3-nfua-common: Qt factor, cursor size, DPI, the frame
+#     theme for the scale). Its --sh output is `export` lines for this shell: used only when the
+#     program succeeded and the text parses. (The account's environment variables come from
+#     nfua-sysprop's own 45nfua-sysprop-signin.)
+#  2. nfua-filedialog-signin (nfua-filedialog): stops the desktop portal units an earlier sign-in
+#     left running with its dead display, so D-Bus activation starts them fresh for this one.
+#  3. nfua-session-start: the Low-RAM start set on small computers; it must run before
+#     xfce4-session reads the autostart folders (xfce4-session cannot order its autostart entries).
+if [ "${DESKTOP_SESSION:-}" = nfua ]; then
+    XCURSOR_THEME=NFUA-Cursors
+    : "${QT_QPA_PLATFORMTHEME:=qt6ct}"
+    EDITOR="${EDITOR:-micro}"
+    VISUAL="${VISUAL:-micro}"
+    export XCURSOR_THEME QT_QPA_PLATFORMTHEME EDITOR VISUAL
+    if [ -n "${DISPLAY:-}" ] && command -v xprop >/dev/null 2>&1; then
+        timeout 5 xprop -root -f _DT_SAVE_MODE 8s -set _DT_SAVE_MODE xfce4 >/dev/null 2>&1 || true
+    fi
+    if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+        timeout 10 dbus-update-activation-environment --systemd XDG_CONFIG_DIRS XDG_DATA_DIRS \
+            XDG_CURRENT_DESKTOP DESKTOP_SESSION XCURSOR_THEME QT_QPA_PLATFORMTHEME EDITOR VISUAL >/dev/null 2>&1 || true
+    fi
+    if [ -n "${DISPLAY:-}" ] && command -v xkbset >/dev/null 2>&1; then
+        nfua_ax=
+        if command -v xfconf-query >/dev/null 2>&1; then
+            nfua_ax=$(timeout 5 xfconf-query -c accessibility -p /AccessXKeys 2>/dev/null || true)
+        fi
+        if [ "$nfua_ax" != true ]; then
+            timeout 5 xkbset -a >/dev/null 2>&1 || true
+        fi
+        unset nfua_ax
+    fi
+    if [ -x /usr/bin/nfua-scale-signin ]; then
+        if nfua_session_sh=$(timeout 10 /usr/bin/nfua-scale-signin --sh 2>/dev/null) &&
+                sh -n -c "$nfua_session_sh" 2>/dev/null; then
+            eval "$nfua_session_sh" || true
+        fi
+    fi
+    unset nfua_session_sh
+    if [ -x /usr/bin/nfua-filedialog-signin ]; then
+        timeout 60 /usr/bin/nfua-filedialog-signin >/dev/null 2>&1 || true
+    fi
+    if [ -x /usr/libexec/nfua/nfua-session-start ]; then
+        timeout 30 /usr/libexec/nfua/nfua-session-start || true
+    fi
+fi

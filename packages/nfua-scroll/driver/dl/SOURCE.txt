@@ -1,0 +1,5 @@
+Upstream X.Org libinput input driver source (xserver-xorg-input-libinput 1.5.0-1build1, Ubuntu 26.04 / xf86-input-libinput 1.5.0), built offline with driver/scroll-wheel-factor.patch into /usr/lib/nfua/nfua-scroll/libinput_drv.so.
+
+Copyright 2013-2014 Red Hat, Inc.; 2005 Adam Jackson; 2014 Timo Aaltonen
+Licence: MIT (LICENSE in this folder)
+Origin:  https://xorg.freedesktop.org/releases/individual/driver/

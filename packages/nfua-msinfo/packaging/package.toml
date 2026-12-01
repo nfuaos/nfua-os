@@ -1,0 +1,27 @@
+# packaging/package.toml of System Information (contract K2, nfua_common 0.2.42). Staged by
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+# Depends from the code: PyQt6 (QtCore / QtGui / QtWidgets) and Device Manager's read-only model
+# (hw.py, imported from the nfua-devmgr package's folder). Recommends: the commands it reads when
+# they are there (xrandr: displays, iproute2: network adapters, pactl: sound devices, systemctl:
+# services and drivers, lpstat: printers); a missing one leaves its rows empty. lsblk comes with
+# util-linux (essential: never listed). No hotkey: the user installer writes none.
+
+[package]
+name = "nfua-msinfo"
+summary = "System Information: hardware, components and software of this computer"
+description = """System Information of the NFUA desktop: a read-only report of this computer in the \
+familiar tree of System Summary, Hardware Resources, Components and Software Environment, with \
+Find and Export to a text file.
+
+Everything is read without root and without network access from sysfs, /proc, the firmware table \
+and the device database that Device Manager also uses. Secret-looking values in the environment \
+are never shown."""
+section = "admin"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "nfua-devmgr"]
+recommends = ["x11-xserver-utils", "iproute2", "pulseaudio-utils", "systemd", "cups-client"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

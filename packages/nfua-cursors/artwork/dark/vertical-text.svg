@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <title>Vertical text beam</title>
+  <desc>NFUA Cursors, drawn for NFUA OS. CC0 1.0: no rights reserved.</desc>
+  <g class="sym" data-cx="12" data-cy="11.5" data-stem="0.75">
+  <path class="halo" data-rim="0.375" data-thick="0.75" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="round" d="M 5 9.625 L 5 13.375 M 5 11.5 L 19 11.5 M 19 9.625 L 19 13.375"/>
+  <path class="mark" data-thick="0.75" fill="none" stroke="#ffffff" stroke-width="0.75" stroke-linecap="square" stroke-linejoin="round" d="M 5 9.625 L 5 13.375 M 5 11.5 L 19 11.5 M 19 9.625 L 19 13.375"/>
+  </g>
+</svg>

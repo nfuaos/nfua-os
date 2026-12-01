@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <radialGradient id="rs-shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="65%" stop-color="#000000" stop-opacity="0.34"/>
+      <stop offset="88%" stop-color="#000000" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rs-ring" x1="0.15" y1="0.05" x2="0.85" y2="0.95">
+      <stop offset="0%" stop-color="#8ae5ff"/>
+      <stop offset="45%" stop-color="#0095f0"/>
+      <stop offset="100%" stop-color="#004d99"/>
+    </linearGradient>
+    <linearGradient id="rs-body" x1="0.2" y1="0.06" x2="0.82" y2="0.96">
+      <stop offset="0%" stop-color="#48caff"/>
+      <stop offset="50%" stop-color="#0082df"/>
+      <stop offset="100%" stop-color="#004e9e"/>
+    </linearGradient>
+    <linearGradient id="rs-inner" x1="0.25" y1="0.08" x2="0.75" y2="0.92">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.42"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.24"/>
+    </linearGradient>
+    <linearGradient id="rs-sym" gradientUnits="userSpaceOnUse" x1="128" y1="66" x2="128" y2="184">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e2f3ff"/>
+    </linearGradient>
+  </defs>
+
+  <circle cx="128" cy="134" r="112" fill="url(#rs-shadow)"/>
+  <circle cx="128" cy="126" r="96" fill="url(#rs-ring)"/>
+  <circle cx="128" cy="126" r="88" fill="url(#rs-body)"/>
+  <circle cx="128" cy="126" r="84" fill="none" stroke="url(#rs-inner)" stroke-width="3"/>
+  <path d="M58 94 A78 78 0 0 1 198 94 A92 58 0 0 0 58 94 Z" fill="#ffffff" opacity="0.18"/>
+
+  <!-- shadow under circular restart arrow -->
+  <g transform="translate(0, 4)" opacity="0.28">
+    <path d="M164 90 A50 50 0 1 0 178 128" fill="none" stroke="#00234d" stroke-width="19" stroke-linecap="round"/>
+    <polygon points="184,64 185,113 137,104" fill="#00234d"/>
+  </g>
+
+  <!-- crisp white circular restart arrow -->
+  <path d="M164 90 A50 50 0 1 0 178 128" fill="none" stroke="url(#rs-sym)" stroke-width="19" stroke-linecap="round"/>
+  <polygon points="184,64 185,113 137,104" fill="url(#rs-sym)"/>
+</svg>

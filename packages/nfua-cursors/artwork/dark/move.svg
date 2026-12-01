@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <title>Four-way arrow</title>
+  <desc>NFUA Cursors, drawn for NFUA OS. CC0 1.0: no rights reserved.</desc>
+  <path class="sil" fill="#ffffff" stroke="#ffffff" stroke-width="2" stroke-linejoin="miter" d="M 12 2 L 15 5 L 13 5 L 13 11 L 19 11 L 19 9 L 22 12 L 19 15 L 19 13 L 13 13 L 13 19 L 15 19 L 12 22 L 9 19 L 11 19 L 11 13 L 5 13 L 5 15 L 2 12 L 5 9 L 5 11 L 11 11 L 11 5 L 9 5 Z"/>
+  <path class="body" fill="#000000" d="M 12 2 L 15 5 L 13 5 L 13 11 L 19 11 L 19 9 L 22 12 L 19 15 L 19 13 L 13 13 L 13 19 L 15 19 L 12 22 L 9 19 L 11 19 L 11 13 L 5 13 L 5 15 L 2 12 L 5 9 L 5 11 L 11 11 L 11 5 L 9 5 Z"/>
+</svg>

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="picFrame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <linearGradient id="picSky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="55%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#fde047"/>
+    </linearGradient>
+  </defs>
+  <rect x="2.6" y="5.6" width="26.8" height="21.4" rx="1.6" fill="#000000" fill-opacity="0.28" transform="translate(0,0.8)"/>
+  <rect x="2.6" y="5.2" width="26.8" height="21.4" rx="1.6" fill="url(#picFrame)" stroke="#475569" stroke-width="0.6"/>
+  <rect x="4.6" y="7.2" width="22.8" height="17.4" rx="0.6" fill="url(#picSky)"/>
+  <circle cx="10.4" cy="11.4" r="2.2" fill="#ffffff" fill-opacity="0.92"/>
+  <polygon points="4.6,24.6 12.2,14.8 18.2,21.2 21.8,16.4 27.4,24.6" fill="#0d9488"/>
+  <polygon points="15.0,24.6 21.8,16.4 27.4,24.6" fill="#134e4a"/>
+  <polygon points="4.6,7.2 24.0,7.2 12.0,24.6 4.6,24.6" fill="#ffffff" fill-opacity="0.14"/>
+</svg>

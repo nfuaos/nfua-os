@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+UNIT=/usr/lib/systemd/system/nfua-live-rtc.service
+WANTS=/etc/systemd/system/multi-user.target.wants/nfua-live-rtc.service
+case "$1" in
+configure)
+    mkdir -p "$DPKG_ROOT${WANTS%/*}"
+    ln -sf "$UNIT" "$DPKG_ROOT$WANTS"
+    ;;
+esac
+exit 0

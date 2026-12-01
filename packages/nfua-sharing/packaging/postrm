@@ -1,0 +1,20 @@
+# nfua-sharing: what the packaged sharing service added at its first change (sharingservice.packaged_setup);
+# these are not files of the package, so dpkg does not remove them by itself. DPKG_ROOT: dpkg's own root prefix.
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+    conf="${DPKG_ROOT:-}/etc/samba/smb.conf"
+    mark='# nfua-sharing: Advanced sharing settings (added by the sharing service of its package; removing the package removes these two lines)'
+    line='   include = /etc/samba/nfua-sharing.conf'
+    if [ -f "$conf" ] && grep -qxF -e "$mark" "$conf"; then
+        tmp="$conf.nfua-sharing-postrm"
+        grep -vxF -e "$mark" -e "$line" "$conf" > "$tmp" || true
+        cat "$tmp" > "$conf"
+        rm -f "$tmp"
+    fi
+    rm -f "${DPKG_ROOT:-}/etc/samba/nfua-sharing.conf"
+    if [ -z "${DPKG_ROOT:-}" ] && command -v smbcontrol >/dev/null 2>&1; then
+        smbcontrol smbd reload-config >/dev/null 2>&1 || true
+    fi
+fi
+if [ "$1" = purge ]; then
+    rm -rf "${DPKG_ROOT:-}/var/lib/nfua-sharing"
+fi

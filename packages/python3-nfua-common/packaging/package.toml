@@ -1,0 +1,21 @@
+# K2 metadata of python3-nfua-common (0.2.43): the shared library and its three commands. Staged by
+# `install-library.py --system --destdir DIR` (K1): nfua_common in /usr/lib/python3/dist-packages,
+# nfua-common, nfua-fonts and nfua-scale-signin in /usr/bin.
+[package]
+name = "python3-nfua-common"
+summary = "Shared library of the NFUA desktop apps"
+description = """The common Python library every NFUA app uses: paths and settings folders, the
+installed layout lookup, scale and font roles, icon slots, the installer helpers and the release
+checks.
+
+It also ships the commands nfua-scale-signin (the sign-in step that applies the display scale:
+Qt and cursor sizes, xsettings DPI, the window frame theme), nfua-fonts (font smoothing) and
+nfua-common (version and folder).
+
+On an installed system the apps find their own folders under /usr/lib/nfua through it."""
+section = "python"
+architecture = "all"
+depends = ["python3"]
+recommends = ["python3-gi", "python3-pyqt6"]
+version = "auto"
+main = "nfua_common/__init__.py"

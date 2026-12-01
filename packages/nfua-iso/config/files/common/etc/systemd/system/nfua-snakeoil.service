@@ -1,0 +1,12 @@
+# NFUA OS: a machine's own self-signed TLS key pair, made at first boot (the image ships none).
+[Unit]
+Description=Make this machine's self-signed TLS key pair
+ConditionPathExists=!/etc/ssl/private/ssl-cert-snakeoil.key
+Before=cups.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/make-ssl-cert generate-default-snakeoil
+
+[Install]
+WantedBy=multi-user.target

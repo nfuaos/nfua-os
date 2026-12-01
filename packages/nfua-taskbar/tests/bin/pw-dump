@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Stand-in for `pw-dump --monitor` in the tests (never the real PipeWire): prints the JSON array
+in $W/pw-dump.json (or [] when there is none) at start and again on every SIGUSR1, then waits."""
+import os
+import signal
+import sys
+import time
+
+path = os.path.join(os.environ.get("W", ""), "pw-dump.json") if os.environ.get("W") else ""
+
+
+def show(*_a):
+    try:
+        with open(path) as f:
+            text = f.read().strip() or "[]"
+    except OSError:
+        text = "[]"
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+
+
+signal.signal(signal.SIGUSR1, show)
+show()
+if "--monitor" not in sys.argv:
+    sys.exit(0)
+while True:
+    time.sleep(3600)

@@ -1,0 +1,15 @@
+# The user's icon set "Apps & Admin Tools", icon app-run (NFUA art, CC0 1.0).
+# sha256  file  made from (relative to the set folder; no file here is resampled from another PNG)
+b8e22ea08e4765028d1bbe9bf217a899b440b3828fa4a54818afc845c4d7f640  app-run_16.png  png-full/app-run_16.png
+2c2c6cc106afd5764bcb927649f74f1334f696b7d70f719aea1a646a9ee2ba06  app-run_20.png  png-full/app-run_20.png
+38edb62f57edc57362049d8f465eeb37e97cee855ac993fb0b7d72b36da5987f  app-run_22.png  rendered from svg/app-run.svg at 22 px (GdkPixbuf)
+759d5ce1b0c13eede67167298eec9ac0f02996063b9fcd49a31cfe6de400aa38  app-run_24.png  png-full/app-run_24.png
+fc759d2b4067bc1a75a3410263f897782529d99a15cdeccbc59c34fcb121a026  app-run_32.png  png-full/app-run_32.png
+a68fa943a8d17b9a86f72830f51bc09a5c1b0dc387bcae3fef640baa8d9ca576  app-run_40.png  png-full/app-run_40.png
+881614e4771a54887586c897c3c3c2efaeb2aa83a0112f67b5a978182f7beb18  app-run_48.png  png-full/app-run_48.png
+63a9cca4b0c85d50e743d0d7ae7ee365deda89feb96c43a3c600b4f6d5583a79  app-run_64.png  png-full/app-run_64.png
+8a75c6fa4def8bd04e84f813f30565dbac323e5969d2ed5533e1f90f53b0d8e1  app-run_96.png  png-full/app-run_96.png
+0f107bc8c4d3c8e5eaf46caed820b67e3b1dc3c9bd51432d5c9289aa8e1f6f0e  app-run_128.png  png-full/app-run_128.png
+6afdfd8a39077a79629c4653281808e8509302a51c59f5030c40686b3d2a88e9  app-run_192.png  png-full/app-run_192.png
+7aaf666effbbd94e1cdb539d5d9c6cb25ef8656ed496ba8de3313757403f99a6  app-run_256.png  png-full/app-run_256.png
+dcd18e0dc6b6943ea9999c9a67c33c9824436df74dfbd45a2fe93561a763642b  app-run.svg  svg/app-run.svg

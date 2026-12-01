@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""edge-grab-start [--start | --restart | --stop | --status]: run edge-grab as the fixed user unit
+nfua-edge-grab, "Window edge resize and snapping" (2026-11-20, notes/briefs/fixed-unit-names.md).
+
+  --start    (autostart, default) start it unless an edge-grab already runs on the session's display
+  --restart  end the running copy (by pid, on the session's display only), then start a clean one
+  --stop     end it (by pid) and stop the unit
+  --status   one JSON line: pids on the session display, unit, description
+
+Through nfua_common.restart: the desktop session's environment (never an automation session's), the fixed
+unit name, the plain description, `systemd-run --user --collect` (fallback: a detached start when there
+is no user manager). Old copies of any name (edge-grab-<n> from earlier restarts, the autostart's
+unit-less process) are ended by pid first, so two never run. Restart=on-failure.
+Tests: $NFUA_COMMON_RESTART_TEST (the library then records the unit calls and starts detached, and
+the session environment is the test's own; systemd is never touched): tests/startunit.sh.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+UNIT = "nfua-edge-grab"
+DESCRIPTION = "Window edge resize and snapping"
+BINARY = os.environ.get("EDGE_GRAB_BINARY") or os.path.join(HERE, "edge-grab")
+
+
+def _library():
+    """nfua_common: importable as is (installed), else $NFUA_COMMON or the library repo next to this one
+    (nfua-common)."""
+    try:
+        from nfua_common import restart
+        return restart
+    except ImportError:
+        pass
+    for d in (os.environ.get("NFUA_COMMON"), os.path.join(os.path.dirname(HERE), "nfua-common")):
+        if d and os.path.isdir(os.path.join(d, "nfua_common")):
+            sys.path.insert(0, d)
+            from nfua_common import restart
+            return restart
+    sys.exit("edge-grab-start: nfua_common not found (set NFUA_COMMON)")
+
+
+restart = _library()
+
+
+def _display(env):
+    d = (env or {}).get("DISPLAY", "")
+    return d.split(".")[0] if d else ""
+
+
+def pids(display):
+    """edge-grab processes of this user on DISPLAY (by name, then the DISPLAY in their environment)."""
+    out = subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "edge-grab"], capture_output=True, text=True).stdout
+    found = []
+    for p in out.split():
+        env = restart.proc_env(int(p)) or {}
+        if _display(env) == display:
+            found.append(int(p))
+    return found
+
+
+def end(display, wait=3.0):
+    for p in pids(display):
+        try:
+            os.kill(p, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    t = time.time() + wait
+    while pids(display) and time.time() < t:
+        time.sleep(0.05)
+    for p in pids(display):          # did not quit on TERM
+        try:
+            os.kill(p, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return not pids(display)
+
+
+def main(argv):
+    mode = argv[0] if argv else "--start"
+    if mode not in ("--start", "--restart", "--stop", "--status"):
+        print(__doc__)
+        return 2
+    env, donor = restart.session_env()
+    if env is None:
+        print("edge-grab-start: no desktop session found to take the environment from", file=sys.stderr)
+        return 1
+    display = _display(env)
+    if mode == "--status":
+        print(json.dumps({"unit": UNIT, "description": DESCRIPTION, "display": display, "pids": pids(display),
+                          "binary": BINARY}))
+        return 0
+    if mode == "--stop":
+        ok = end(display)
+        restart.stop_unit(UNIT)
+        return 0 if ok else 1
+    if mode == "--start" and pids(display):
+        return 0                     # already running (autostart after a crash-free login, a second call)
+    ok, detail = restart.restart([BINARY], UNIT, quit=lambda: end(display), alive=lambda: bool(pids(display)),
+                                 env=env, restart_on_failure=True, description=DESCRIPTION)
+    if not ok:
+        print("edge-grab-start: %s" % detail, file=sys.stderr)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

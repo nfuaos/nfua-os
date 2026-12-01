@@ -1,0 +1,161 @@
+#!/usr/bin/python3 -I
+"""nfua-session-start: the NFUA session's early start step (Low-RAM start set, decision Q3).
+
+Run once per sign-in by /etc/X11/Xsession.d/70nfua-session-start, before xfce4-session reads the
+autostart folders. On a computer with 4.5 GiB of memory or less (MemTotal <= 4718592 kB, the same
+limit as NFUA Startup's own recommendation) and an account that never chose a start profile, it
+applies NFUA Startup's Low-RAM start set:
+
+    nfua-startup --profile apply low-ram --yes
+
+so the warm-standby helpers are not loaded (each still starts when it is first used). NFUA Startup
+switches back (Change profile... or `nfua-startup --profile undo`); that choice is kept.
+
+"Never chose" = NFUA Startup reports no applied profile, no profile backups and the first-run state
+(`nfua-startup --profile status --json`: applied null, backups 0, current "full"). The decision is
+written to $XDG_STATE_HOME/nfua/session/low-ram.json and the step does nothing once that file says
+"applied" or "user-choice". An apply that NFUA Startup does not record as applied (nothing to switch
+yet, an error) writes nothing, so the next sign-in tries again.
+
+    nfua-session-start            the sign-in step (quiet unless something happens)
+    nfua-session-start --dry-run  print the decision, change nothing
+
+Tests: $NFUA_SYSROOT (a folder) is put in front of /proc/meminfo; NFUA Startup is found on PATH.
+Exit 0 always for the sign-in step (it must never stop a sign-in), 2 for a usage error.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+LOW_RAM_KB = int(4.5 * 1024 * 1024)
+PROFILE = "low-ram"
+STARTUP = "nfua-startup"
+TIMEOUT = 20
+
+
+def say(msg):
+    print("nfua-session-start: " + msg, file=sys.stderr, flush=True)
+
+
+def mem_total_kb():
+    path = os.path.join(os.environ.get("NFUA_SYSROOT") or "/", "proc/meminfo")
+    try:
+        with open(path) as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def state_file():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "nfua", "session", "low-ram.json")
+
+
+def read_state():
+    try:
+        with open(state_file()) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_state(decided, **extra):
+    p = state_file()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    d = {"decided": decided, "time": time.strftime("%Y-%m-%d %H:%M:%S"), **extra}
+    tmp = p + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=1)
+        f.write("\n")
+    os.replace(tmp, p)
+
+
+def find_startup():
+    for d in (os.environ.get("PATH") or "/usr/bin:/bin").split(os.pathsep):
+        p = os.path.join(d or ".", STARTUP)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def startup(exe, *args):
+    try:
+        r = subprocess.run([exe] + list(args), capture_output=True, text=True, timeout=TIMEOUT,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)
+    return r, None
+
+
+def status(exe):
+    r, err = startup(exe, "--profile", "status", "--json")
+    if r is None or r.returncode != 0:
+        return None, err or (r.stderr.strip() or "exit %d" % r.returncode)
+    try:
+        d = json.loads(r.stdout)
+    except ValueError:
+        return None, "status is not JSON"
+    return (d, None) if isinstance(d, dict) else (None, "status is not an object")
+
+
+def never_chose(st):
+    return st.get("applied") is None and not st.get("backups") and st.get("current") == "full"
+
+
+def decide(dry):
+    """(what, message): what = "skip" (nothing to do), "chosen", "apply", "error"."""
+    kb = mem_total_kb()
+    if kb is None:
+        return "skip", "MemTotal not readable: full start set"
+    if kb > LOW_RAM_KB:
+        return "skip", "%.1f GiB of memory: full start set" % (kb / 1048576)
+    old = read_state()
+    if old and old.get("decided") in ("applied", "user-choice"):
+        return "skip", "decided before (%s, %s)" % (old.get("decided"), old.get("time"))
+    exe = find_startup()
+    if not exe:
+        return "skip", "%s is not installed: full start set" % STARTUP
+    st, err = status(exe)
+    if st is None:
+        return "error", "%s --profile status failed: %s" % (STARTUP, err)
+    if not never_chose(st):
+        if not dry:
+            write_state("user-choice", applied=st.get("applied"), current=st.get("current"), memtotal_kb=kb)
+        return "chosen", "the account chose its start set before (applied %s, current %s): left as it is" % (
+            st.get("applied"), st.get("current"))
+    if dry:
+        return "apply", "%.1f GiB of memory: would run %s --profile apply %s --yes" % (kb / 1048576, STARTUP, PROFILE)
+    r, err = startup(exe, "--profile", "apply", PROFILE, "--yes")
+    if r is None or r.returncode != 0:
+        return "error", "%s --profile apply %s failed: %s" % (
+            STARTUP, PROFILE, err or (r.stderr.strip() or r.stdout.strip() or "exit %d" % r.returncode))
+    after, err = status(exe)
+    if after is None or after.get("applied") != PROFILE:
+        return "error", "%s did not record the %s start set (%s): trying again at the next sign-in" % (
+            STARTUP, PROFILE, err or "applied %s" % (after or {}).get("applied"))
+    write_state("applied", profile=PROFILE, memtotal_kb=kb)
+    return "apply", "%.1f GiB of memory: %s start set applied (%s)" % (kb / 1048576, PROFILE, r.stdout.strip())
+
+
+def main(argv):
+    if argv not in ([], ["--dry-run"]):
+        print("usage: nfua-session-start [--dry-run]", file=sys.stderr)
+        return 2
+    dry = argv == ["--dry-run"]
+    try:
+        what, msg = decide(dry)
+    except Exception as e:        # noqa: BLE001  (a sign-in step never fails the sign-in)
+        what, msg = "error", "%s: %s" % (type(e).__name__, e)
+    if dry or what != "skip":
+        say(("dry run: " if dry else "") + msg)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

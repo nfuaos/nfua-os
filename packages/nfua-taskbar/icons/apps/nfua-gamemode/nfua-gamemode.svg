@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.5000 2.8906 27.0000 27.0000" width="32" height="32">
+  <defs>
+    <linearGradient id="cb" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2c3649"/>
+      <stop offset="52%" stop-color="#171d29"/>
+      <stop offset="100%" stop-color="#090c12"/>
+    </linearGradient>
+    <linearGradient id="ti" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#e2e8f0"/>
+      <stop offset="55%" stop-color="#94a3b8"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+  </defs>
+  <path d="M 8.6,8.4 H 23.4 C 26.6,8.4 29.0,11.8 29.0,18.0 C 29.0,22.0 27.0,24.4 24.4,24.4 C 22.0,24.4 20.4,20.8 18.4,20.0 H 13.6 C 11.6,20.8 10.0,24.4 7.6,24.4 C 5.0,24.4 3.0,22.0 3.0,18.0 C 3.0,11.8 5.4,8.4 8.6,8.4 Z" fill="#000000" fill-opacity="0.34" transform="translate(0,0.8)"/>
+  <path d="M 8.6,8.4 H 23.4 C 26.6,8.4 29.0,11.8 29.0,18.0 C 29.0,22.0 27.0,24.4 24.4,24.4 C 22.0,24.4 20.4,20.8 18.4,20.0 H 13.6 C 11.6,20.8 10.0,24.4 7.6,24.4 C 5.0,24.4 3.0,22.0 3.0,18.0 C 3.0,11.8 5.4,8.4 8.6,8.4 Z" fill="url(#cb)" stroke="#94a3b8" stroke-width="1.05"/>
+  <polygon points="16.8,10.6 13.6,15.6 16.2,15.6 14.8,20.0 18.8,14.6 16.2,14.6" fill="#f59e0b"/>
+  <line x1="7.4" y1="15.0" x2="10.6" y2="15.0" stroke="#e2e8f0" stroke-width="1.35"/><line x1="9.0" y1="13.4" x2="9.0" y2="16.6" stroke="#e2e8f0" stroke-width="1.35"/>
+  <circle cx="22.8" cy="14.0" r="1.15" fill="#ef4444"/><circle cx="24.6" cy="16.2" r="1.15" fill="#10b981"/>
+</svg>

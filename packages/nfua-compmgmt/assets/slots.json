@@ -1,0 +1,30 @@
+{
+ "format": 1,
+ "app": "compmgmt",
+ "root": "..",
+ "slots": [
+  {
+   "id": "compmgmt.app",
+   "where": "window icon, taskbar button, menu entry and the About box of Computer Management",
+   "sizes": [
+    16,
+    20,
+    22,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/admin-compmgmt_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools/png-full/admin-compmgmt",
+   "fallback": null,
+   "tint": false
+  }
+ ]
+}

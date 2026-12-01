@@ -1,0 +1,6 @@
+Copies (read-only, 2026-11-26) of this PC's live sharing service files after the root rename of
+2026-11-25 and before the old names were retired (= revision 7070242's files: the service and bus
+policy own the new and the old name, the polkit file defines the old action ids too, the old bus name's
+activation file starts the new service). The file name is the path with '/' written as '%'.
+tests/rootrename_test.sh plants them in a fake root (the live files themselves while the live system
+is still in that state) for the --retire-old-names tests.

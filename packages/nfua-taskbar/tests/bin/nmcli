@@ -1,0 +1,18 @@
+#!/bin/bash
+# Fake nmcli for the tests: the network "state" is four text files in $FAKE_PACTL_DIR (nm-general,
+# nm-devices, nm-wifi, nm-connections; lines as `nmcli -t` prints them). Nothing touches the real
+# network. Anything that would change something is only written to nm-calls.
+D=${FAKE_PACTL_DIR:?}
+[ -f "$D/nm-general" ] || echo "connected:full:missing:enabled" > "$D/nm-general"
+[ -f "$D/nm-devices" ] || printf '%s\n' "eth0:ethernet:connected:Wired connection 1:/org/freedesktop/NetworkManager/Devices/2" \
+  "lo:loopback:connected (externally):lo:/org/freedesktop/NetworkManager/Devices/1" \
+  "enp5s0:ethernet:unavailable::/org/freedesktop/NetworkManager/Devices/3" > "$D/nm-devices"
+touch "$D/nm-wifi" "$D/nm-connections" "$D/nm-events"
+case "$*" in
+  monitor) exec tail -n0 -F "$D/nm-events" 2>/dev/null ;;
+  *"general status") cat "$D/nm-general" ;;
+  *"device status") cat "$D/nm-devices" ;;
+  *"device wifi list --rescan no") cat "$D/nm-wifi" ;;
+  *"connection show") cat "$D/nm-connections" ;;
+  *) echo "$*" >> "$D/nm-calls" ;;
+esac

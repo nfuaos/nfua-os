@@ -1,0 +1,27 @@
+# packaging/package.toml of nfua-run (contract K2, nfua_common 0.2.42). The files come from
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-run"
+summary = "Run box: open a program, folder, document or website by name"
+description = """The NFUA desktop's Run box (Win+R): type the name of a program, a folder, a document
+or a web address and press Enter. It completes names while typing (history, the familiar short
+names of the desktop's own tools, menu entries, commands, paths), keeps a history of what was run
+and has a Browse button that opens the desktop's file dialog. Names it cannot find get the
+classic "was not found" box. Command line words resolve or run a text without the box.
+
+It starts on demand (nothing resident); the key is listed below for the NFUA session's shortcut
+table."""
+section = "x11"
+architecture = "all"
+depends = ["python3 (>= 3.11)", "python3-nfua-common", "python3-pyqt6"]
+recommends = ["xdg-utils"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+
+[[hotkey]]
+key = "<Super>r"
+command = "nfua-run"
+startup_notify = false

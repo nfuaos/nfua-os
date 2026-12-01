@@ -1,0 +1,4 @@
+#!/bin/sh
+# the real testparm, logged
+echo "testparm $*" >> "$(dirname "$(realpath "$0")")/calls.log"
+exec /usr/bin/testparm "$@"

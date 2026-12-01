@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Discord
+Comment=NFUA OS Discord community
+Exec=xdg-open https://nfuaos.org/discord
+Icon=internet-chat
+Terminal=false
+Categories=X-NFUA-Links;
+NoDisplay=false

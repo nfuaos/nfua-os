@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=io.github.nfuaos.Locale1
+Exec=/usr/bin/python3 -I -B /usr/local/libexec/nfua-settings/nfua-settings-locale-helper
+User=root

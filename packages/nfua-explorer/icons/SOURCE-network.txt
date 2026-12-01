@@ -1,0 +1,15 @@
+# The Network place (title bar, address bar, navigation pane, Network views): the user's pick
+# (2026-11-20 13:2x) "Control Panel > Network Pill Variants > net-pill-01-carbon-globe-cables", as is.  origin: user.
+# sha256  file  made from
+23b3d6f70d10bb7408c59910bf6e93adea436d602e2e8fc9e7cb513fb94e5fab  network_16.png  png-full/net-pill-01-carbon-globe-cables_16.png
+1344629b912d15b18e3e8f480783db1ef82e56c07f90ce166aa5d173fa8e4303  network_20.png  png-full/net-pill-01-carbon-globe-cables_20.png
+270c413a37610959e5e2032b2021c134b01a1678614927e405c39308741f9310  network_24.png  png-full/net-pill-01-carbon-globe-cables_24.png
+3fd7a9e5818c52cb3266378111409d4c12f0d0f32c6a02a3eaa2a11ab01348ae  network_32.png  png-full/net-pill-01-carbon-globe-cables_32.png
+8494fa1c1f21b59cd862adb77edda7d3936dab66a219dbca0fbca7d5ef0c89e0  network_40.png  png-full/net-pill-01-carbon-globe-cables_40.png
+2158bc192fb333f6eed3a40ce1245ae7ae6af67b2d03551644711db94f859832  network_48.png  png-full/net-pill-01-carbon-globe-cables_48.png
+e74592a7324ef7ed497b9d0f0c020c8a9f75ce1d53b5df9f6d9ec9667aa674b6  network_64.png  png-full/net-pill-01-carbon-globe-cables_64.png
+e301925d9611e96a8c1cdabf1a8df6a8f6db550da3588288a1749ee4288b3da8  network_96.png  png-full/net-pill-01-carbon-globe-cables_96.png
+5a730e492090c7f7e4b9d707519d75d5dbb5bb1fece528973f5c37fef65cfc21  network_128.png  png-full/net-pill-01-carbon-globe-cables_128.png
+e088632048fbec59d98efec9c952e3c76adbeac977a9ca064daddeecbf39aa61  network_192.png  png-full/net-pill-01-carbon-globe-cables_192.png
+1c87d41e22590be48eab14017e7601a9ecd5528c370a068ba2b2f99d94c102cb  network_256.png  png-full/net-pill-01-carbon-globe-cables_256.png
+be6d6665a36641459271cc2f510fa084a7606f7fe4e74a6203e359ee800aa0ad  svg/network.svg  svg/net-pill-01-carbon-globe-cables.svg

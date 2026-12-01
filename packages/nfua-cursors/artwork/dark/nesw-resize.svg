@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <title>Diagonal arrow, top-right to bottom-left</title>
+  <desc>NFUA Cursors, drawn for NFUA OS. CC0 1.0: no rights reserved.</desc>
+  <g class="sym" data-cx="12" data-cy="12" data-stem="1">
+  <path class="sil" fill="#ffffff" stroke="#ffffff" stroke-width="2" stroke-linejoin="miter" data-meet="2 5 9 12" d="M 20 4 L 16 4 L 17.5 5.5 L 15 8 L 8 15 L 5.5 17.5 L 4 16 L 4 20 L 8 20 L 6.5 18.5 L 9 16 L 16 9 L 18.5 6.5 L 20 8 Z"/>
+  <path class="body" fill="#000000" data-meet="2 5 9 12" d="M 20 4 L 16 4 L 17.5 5.5 L 15 8 L 8 15 L 5.5 17.5 L 4 16 L 4 20 L 8 20 L 6.5 18.5 L 9 16 L 16 9 L 18.5 6.5 L 20 8 Z"/>
+  </g>
+</svg>

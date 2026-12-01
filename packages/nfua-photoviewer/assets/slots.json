@@ -1,0 +1,162 @@
+{
+ "format": 1,
+ "app": "nfua-photoviewer",
+ "root": "..",
+ "slots": [
+  {
+   "id": "photoviewer.app",
+   "where": "window icon, launcher and menu entry of Photo Viewer",
+   "sizes": [
+    16,
+    20,
+    24,
+    32,
+    40,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256
+   ],
+   "current": "icons/app/app-photoviewer_256.png",
+   "origin": "ours",
+   "source": "Apps & Admin Tools/png-full/app-photoviewer",
+   "fallback": null,
+   "tint": false
+  },
+  {
+   "id": "photoviewer.zoom",
+   "where": "bottom bar: change the display size",
+   "sizes": [
+    16
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:search",
+   "tint": true
+  },
+  {
+   "id": "photoviewer.actual-size",
+   "where": "bottom bar: show at actual size (1 picture pixel = 1 screen pixel)",
+   "sizes": [
+    16
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:full_screen_maximize",
+   "tint": true
+  },
+  {
+   "id": "photoviewer.fit",
+   "where": "bottom bar and full-screen overlay: fit the picture to the window",
+   "sizes": [
+    16
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:full_screen_minimize",
+   "tint": true
+  },
+  {
+   "id": "photoviewer.previous",
+   "where": "bottom bar and full-screen overlay: previous picture",
+   "sizes": [
+    16
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:previous",
+   "tint": true
+  },
+  {
+   "id": "photoviewer.next",
+   "where": "bottom bar and full-screen overlay: next picture",
+   "sizes": [
+    16
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:next",
+   "tint": true
+  },
+  {
+   "id": "photoviewer.rotate-left",
+   "where": "bottom bar: rotate counterclockwise",
+   "sizes": [
+    16
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:arrow_rotate_counterclockwise",
+   "tint": true
+  },
+  {
+   "id": "photoviewer.rotate-right",
+   "where": "bottom bar: rotate clockwise",
+   "sizes": [
+    16
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:arrow_rotate_clockwise",
+   "tint": true
+  },
+  {
+   "id": "photoviewer.edit",
+   "where": "bottom bar: edit in Paint",
+   "sizes": [
+    16
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:edit",
+   "tint": true
+  },
+  {
+   "id": "photoviewer.delete",
+   "where": "bottom bar: delete (drawn red)",
+   "sizes": [
+    16
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:dismiss",
+   "tint": true
+  },
+  {
+   "id": "photoviewer.left",
+   "where": "filmstrip: scroll left",
+   "sizes": [
+    10
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:chevron_left",
+   "tint": true
+  },
+  {
+   "id": "photoviewer.picture",
+   "where": "empty window and filmstrip placeholder",
+   "sizes": [
+    22,
+    56
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:image",
+   "tint": true
+  }
+ ]
+}

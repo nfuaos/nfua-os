@@ -1,0 +1,6 @@
+#!/bin/sh
+# A trap on PATH: a disk tool the tests must never reach. Logs and fails.
+name=$(basename "$0")
+echo "TRAP $name $*" >> "${NFUA_DISKMGMT_TRAPLOG:-/dev/stderr}"
+echo "TRAP: $name must never run in the tests" >&2
+exit 99

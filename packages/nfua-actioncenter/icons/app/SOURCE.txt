@@ -1,0 +1,15 @@
+# The user's icon set "Apps & Admin Tools", icon app-actioncenter (NFUA art, CC0 1.0).
+# sha256  file  made from (relative to the set folder; no file here is resampled from another PNG)
+47924d05a1624bdb37fb3e1bb7af8c05d22b89431234e659bf39d495278884ae  app-actioncenter_16.png  png-full/app-actioncenter_16.png
+020207af61afbd711e80b554a62ea66b1ba427b35c4fa110adf4e6d20696c6ca  app-actioncenter_20.png  png-full/app-actioncenter_20.png
+f144007c92195e06e4f964212f95754d4b51c191417b733f76dad4e86d7a277b  app-actioncenter_22.png  rendered from svg/app-actioncenter.svg at 22 px (GdkPixbuf)
+62b285010a4f5aaadeb963951c054b15a3278be903f7cf463b5200fd85af6dd9  app-actioncenter_24.png  png-full/app-actioncenter_24.png
+4fd1706f149bfea8efa432911823ac6c6249417a312a6cd622ec4714ad217964  app-actioncenter_32.png  png-full/app-actioncenter_32.png
+d1ea4fea47288b72e9603315dc91c397b39b840400582f15138f1f677ed0f476  app-actioncenter_40.png  png-full/app-actioncenter_40.png
+0f7417b45894b3cfc249a1a6f72fdeb7550fe9df40999334d5162e84f16bdcc5  app-actioncenter_48.png  png-full/app-actioncenter_48.png
+57491b92e7d4e29463eb9c561b4eacbe390195def5395ec36da0315c7b19f991  app-actioncenter_64.png  png-full/app-actioncenter_64.png
+1bc2d718c1131107e958d926d06735f0081c0e56492777d5b24daa47e74c9839  app-actioncenter_96.png  png-full/app-actioncenter_96.png
+176fdeeb54b5e2eb4302e98ae37c88b0165901b3c08d20aa10294d700b39fb8e  app-actioncenter_128.png  png-full/app-actioncenter_128.png
+177c8be91d09946eef8430ba8db02010315103c949e7fd5253d115a783c157ab  app-actioncenter_192.png  png-full/app-actioncenter_192.png
+1422d25a7bac71ba7ecc3096933d90dc76e52149b010dec79dece7a5877cc7d8  app-actioncenter_256.png  png-full/app-actioncenter_256.png
+bc013d874ed5467cd6ed1162f49ee7fb47ed78203ca1d172df9815b3fbfb3f31  app-actioncenter.svg  svg/app-actioncenter.svg

@@ -1,0 +1,4 @@
+Copies (read-only, 2026-11-25) of this PC's live System Properties root install under the old names,
+as the user installed it on 2026-11-19 (= revision e978726's files). The file name is the path with
+'/' written as '%'. tests/rootrename_test.sh plants them in a fake root; while the live install still
+has its old names, it checks that these copies are equal to the live files.

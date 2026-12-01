@@ -1,0 +1,315 @@
+{
+ "format": 1,
+ "about": "The shell's resident user units (0.2.16): ONE fixed name each (never a number), a plain description, the command, and the old names (globs; '<name>-*' = '<name>-<digits>') that every start / stop clears. The same rows as nfua-shell's units.toml (notes/briefs/fixed-unit-names.md).",
+ "units": [
+  {
+   "name": "nfua-explorer",
+   "app": "explorer",
+   "description": "File Explorer (background)",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-explorer/run.py",
+    "--background"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-startmenu",
+   "app": "startmenu",
+   "description": "Start menu",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-startmenu/nfua-startmenu.py",
+    "--daemon"
+   ],
+   "old": [
+    "nfua-startmenu-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-taskmgr",
+   "app": "taskmgr",
+   "description": "Task Manager (kept ready)",
+   "exec": [
+    "~/.local/bin/nfua-taskmgr",
+    "--hidden"
+   ],
+   "old": [
+    "nfua-taskmgr-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-actioncenter",
+   "app": "actioncenter",
+   "description": "Notification center",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-actioncenter/run.py",
+    "--daemon"
+   ],
+   "old": [
+    "nfua-actioncenter-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-alttab",
+   "app": "alttab",
+   "description": "Task switcher (Alt+Tab)",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-alttab/nfua_alttab.py",
+    "--daemon"
+   ],
+   "old": [
+    "nfua-alttab-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-cad",
+   "app": "cad",
+   "description": "Ctrl+Alt+Del screen",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-cad/run.py",
+    "--daemon"
+   ],
+   "old": [
+    "nfua-cad-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-clipboard",
+   "app": "clipboard",
+   "description": "Clipboard history",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-clipboard/run.py",
+    "--daemon"
+   ],
+   "old": [
+    "nfua-clipboard-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-lockscreen",
+   "app": "lockscreen",
+   "description": "Lock screen",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-lockscreen/nfua-lockscreen",
+    "--daemon"
+   ],
+   "old": [
+    "nfua-lockscreen-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-osd",
+   "app": "osd",
+   "description": "Volume and brightness indicator",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-osd/run.py",
+    "--daemon"
+   ],
+   "old": [
+    "nfua-osd-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-power",
+   "app": "power",
+   "description": "Power button handler",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-power/run.py",
+    "--daemon"
+   ],
+   "old": [
+    "nfua-power-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-search-flyout",
+   "app": "search",
+   "description": "Search box (Win+S)",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-search/run.py",
+    "--daemon"
+   ],
+   "old": [
+    "nfua-search-flyout-*"
+   ],
+   "restart": "own"
+  },
+  {
+   "name": "nfua-eventviewer-watcher",
+   "app": "eventviewer",
+   "description": "Event Viewer tray watcher",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-eventviewer/watcher.py"
+   ],
+   "old": [
+    "nfua-eventviewer-watcher-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-photoviewer-bg",
+   "app": "photoviewer",
+   "description": "Photo Viewer (kept ready)",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-photoviewer/run.py",
+    "--background"
+   ],
+   "old": [
+    "nfua-photoviewer-bg-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-snip",
+   "app": "snip",
+   "description": "Screenshot tool (Print, Win+Shift+S)",
+   "exec": [
+    "/usr/bin/python3",
+    "~/.local/bin/snip",
+    "--daemon"
+   ],
+   "old": [
+    "snip-daemon",
+    "snip-daemon-*",
+    "snip",
+    "snip-*",
+    "nfua-snip-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-phonelink",
+   "app": "phonelink",
+   "description": "Phone Link",
+   "exec": [
+    "/usr/bin/python3",
+    "nfua-phonelink/run.py",
+    "--daemon"
+   ],
+   "old": [
+    "nfua-phonelink-*"
+   ],
+   "main": true
+  },
+  {
+   "name": "nfua-settings-display-switcher",
+   "app": "settings",
+   "description": "Display switcher (Win+P)",
+   "exec": [
+    "~/.local/bin/nfua-settings",
+    "--project",
+    "--resident"
+   ],
+   "old": [
+    "nfua-settings-display-switcher-*"
+   ]
+  },
+  {
+   "name": "nfua-edge-grab",
+   "app": "edge-grab",
+   "description": "Window edge resize and snapping",
+   "exec": [
+    "~/.local/bin/edge-grab"
+   ],
+   "old": [
+    "edge-grab",
+    "edge-grab-*",
+    "nfua-edge-grab-*"
+   ]
+  },
+  {
+   "name": "nfua-games-watch",
+   "app": "games",
+   "description": "Game Library (Steam watcher)",
+   "exec": [
+    "~/.local/bin/nfua-games",
+    "--steam-watch"
+   ],
+   "old": [
+    "nfua-games-watch-*"
+   ]
+  },
+  {
+   "name": "nfua-overlay-keys",
+   "app": "overlay",
+   "description": "Overlay hotkeys",
+   "exec": [
+    "~/.local/bin/nfua-overlay",
+    "--key-helper"
+   ],
+   "old": [
+    "nfua-overlay-keys-*"
+   ]
+  },
+  {
+   "name": "nfua-presets-wheel",
+   "app": "presets",
+   "description": "Performance presets (wheel)",
+   "exec": [
+    "~/.local/bin/nfua-presets",
+    "--daemon"
+   ],
+   "old": [
+    "nfua-presets-wheel-*"
+   ]
+  },
+  {
+   "name": "nfua-sticky-tray",
+   "app": "sticky",
+   "description": "Sticky Notes (tray)",
+   "exec": [
+    "~/.local/bin/nfua-sticky",
+    "--restore"
+   ],
+   "old": [
+    "nfua-sticky-tray-*"
+   ]
+  },
+  {
+   "name": "nfua-keys",
+   "app": "keys",
+   "description": "Win key tap opens the Start menu",
+   "exec": [
+    "nfua-keys/nfua-keys-watch"
+   ],
+   "old": [
+    "nfua-keys-*"
+   ],
+   "main": true,
+   "restart": "own"
+  },
+  {
+   "name": "nfua-scroll",
+   "app": "scroll",
+   "description": "Mouse wheel scroll speed",
+   "exec": [
+    "nfua-scroll/nfua-scroll-watch"
+   ],
+   "old": [
+    "nfua-scroll-*"
+   ],
+   "main": true,
+   "restart": "own"
+  }
+ ]
+}

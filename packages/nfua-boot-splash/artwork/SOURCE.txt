@@ -1,0 +1,6 @@
+Source: ~/Desktop/NFUA concepts/Boot Logo/boot-logo_{400,270,200}.png (user art, 2026-11-20; default blue + yellow centre).
+NFUA art (the owner's own logo): CC0 1.0, like all NFUA art (README "Licences"). This folder was source/ until
+2026-11-27 (the release licence check classes pictures under artwork/ as NFUA art).
+The theme's logo-200.png and logo-270.png are byte copies of boot-logo_200.png and boot-logo_270.png: install.py
+copies them in when it puts the theme together (tests/test_theme.py checks them against SOURCE.sha256).
+boot-logo_400.png is kept here only (the size rule never needs more than 260 px).

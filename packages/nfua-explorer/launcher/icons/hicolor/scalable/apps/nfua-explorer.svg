@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="goldBack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#c27803"/>
+    </linearGradient>
+    <linearGradient id="cbFront" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2c3649"/>
+      <stop offset="55%" stop-color="#171d29"/>
+      <stop offset="100%" stop-color="#090c12"/>
+    </linearGradient>
+    <linearGradient id="barG" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#c4b5fd"/>
+      <stop offset="100%" stop-color="#7c3aed"/>
+    </linearGradient>
+  </defs>
+  <polygon points="4.5,5 12.2,5 15.2,8 30,8 30,25.5 27.5,28 2,28 2,7.5" fill="url(#goldBack)" stroke="#78350f" stroke-width="0.5" stroke-linejoin="miter"/>
+  <polygon points="2,10 30,10 30,25.5 27.5,28 2,28" fill="#94a3b8"/>
+  <rect x="3" y="11" width="26" height="1" fill="#fbbf24"/>
+  <polygon points="3,12 29,12 29,25.1 27.1,27 3,27" fill="url(#cbFront)"/>
+  <g><rect x="12.75" y="16.35" width="1.70" height="1.70" fill="#38bdf8"/><rect x="15.15" y="16.35" width="1.70" height="1.70" fill="#38bdf8"/><rect x="17.55" y="16.35" width="1.70" height="1.70" fill="#38bdf8"/><rect x="12.75" y="18.75" width="1.70" height="1.70" fill="#38bdf8"/><rect x="15.15" y="18.75" width="1.70" height="1.70" fill="#fbbf24"/><rect x="17.55" y="18.75" width="1.70" height="1.70" fill="#38bdf8"/><rect x="12.75" y="21.15" width="1.70" height="1.70" fill="#38bdf8"/><rect x="15.15" y="21.15" width="1.70" height="1.70" fill="#38bdf8"/><rect x="17.55" y="21.15" width="1.70" height="1.70" fill="#38bdf8"/></g>
+  <polygon points="9.2,28.0 10.4,26.2 21.6,26.2 22.8,28.0" fill="url(#barG)" stroke="#0f172a" stroke-width="0.5"/>
+</svg>

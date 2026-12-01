@@ -1,0 +1,13 @@
+# nfua-install (App Installer): automatic updates. Shipped DISABLED by install.py --helper; only App Installer's
+# helper (SetAuto, after the user's password) enables or disables it and writes its schedule in
+# nfua-update.timer.d/10-schedule.conf. Off by default.
+[Unit]
+Description=NFUA OS automatic updates (Settings > Update)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

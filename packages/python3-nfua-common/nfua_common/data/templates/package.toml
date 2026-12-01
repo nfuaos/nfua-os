@@ -1,0 +1,28 @@
+# packaging/package.toml: how the ISO pipeline builds this repo's .deb (contract K2, nfua_common 0.2.42).
+# Copy this file to <repo>/packaging/package.toml and fill it in. Check it with
+#     python3 -m nfua_common.packaging check <repo>
+# Unknown keys are a build error. The staged files come from `install.py --system --destdir DIR`.
+# Optional maintainer script parts next to it: packaging/preinst, postinst, prerm, postrm (POSIX sh
+# fragments; the pipeline wraps them and adds the byte-code steps itself).
+
+[package]
+name = "nfua-example"            # required; Debian name rules (lower case, digits, + - .)
+summary = "One line that says what it is"   # required, one line (at most 80 characters), no brand names
+description = """Longer text (paragraphs; the reader folds it into control format)."""   # required
+section = "misc"                 # default "misc"; a Debian section (x11, utils, admin, python, ...)
+architecture = "all"             # "all" or "amd64" (amd64 required when ELF files are staged; lint checks)
+depends = ["python3"]            # one relation per item: name [:any] [(op version)]; "a | b" only in
+                                 # depends / recommends / suggests; provides: name [(= version)]
+recommends = []
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"                 # "auto" = the repo's VERSION file, else __version__ (or VERSION) in `main`,
+                                 # else "0"; or a version: digit first, then letters, digits, . + ~
+# main = "run.py"                # optional: the repo-relative file whose module-level __version__ "auto" reads
+
+# [[hotkey]]                     # optional, 0..n
+# key = "<Super>r"               # xfconf accelerator syntax: <Primary|Control|Shift|Alt|Super|Mod1-5|Hyper|Meta>...key
+# command = "nfua-example"      # one line, starts with a letter, digit or /
+# startup_notify = false

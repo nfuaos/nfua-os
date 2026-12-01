@@ -1,0 +1,17 @@
+# packaging/package.toml of NFUA Performance Index (contract K2). Staged by `install.py --system --destdir DIR`.
+# Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-bench"
+summary = "NFUA Performance Index: fast offline hardware benchmark and flex card"
+description = """Measures CPU single-core, CPU multi-core, memory bandwidth and latency, offscreen
+3D OpenGL graphics, storage QD8 sequential and QD1/QD32 4K random IOPS, and desktop/media
+pacing under NFUA-IDX v3.0 (Season 2026). Shows Log-Bell Elo scores, 7 hardware tiers,
+global percentile, auto Flex Card badges, limiting-factor advice, before/after Elo comparison,
+privacy-safe 1200x675 PNG Flex Card export, and optional 1-click opt-in leaderboard upload."""
+section = "utils"
+architecture = "amd64"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "libc6"]
+recommends = ["nfua-msinfo", "nfua-gamemode", "nfua-cleanup", "nfua-taskmgr", "nfua-settings", "nfua-security"]
+suggests = ["vainfo", "nfua-resmon"]
+version = "auto"
+main = "nfua_bench/__init__.py"

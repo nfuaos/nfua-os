@@ -1,0 +1,8 @@
+#!/bin/bash
+# examples/mpv-window NAME [mpv arguments…]: play in mpv, in the window spot NAME was last left.
+# A neutral example of an nfua-window-memory launcher for mpv. Once a spot is saved the window keeps
+# its size between files (--auto-window-resize=no, video letterboxed).
+name=${1:?usage: mpv-window NAME [mpv arguments...]}; shift
+geo=$(nfua-window-memory mpv-geometry "$name")
+nfua-window-memory track "$name" --pid $$ &
+exec mpv --force-window=yes ${geo:+--auto-window-resize=no --geometry=$geo} "$@"

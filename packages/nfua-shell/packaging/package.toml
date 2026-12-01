@@ -1,0 +1,20 @@
+# packaging/package.toml of nfua-shell (contract K2): the command only. The test harness is the
+# separate package nfua-shell-dev (packaging-dev/package.toml, `install.py --system --destdir DIR
+# --package nfua-shell-dev`), never on the ISO. Staged by `install.py --system --destdir DIR`.
+
+[package]
+name = "nfua-shell"
+summary = "One command over the NFUA desktop programs: status, restart, doctor"
+description = """nfua-shell lists the state of every NFUA desktop program (running, how it is started,
+what its own status command says), restarts the resident ones each by its own documented
+path, and runs the consistency checks of the doctor (launchers, login start files, default
+programs, hotkeys, failed user units, the shared library). It also writes the DEP-5 copyright
+file of a source tree and runs the release checks on it.
+
+The test harness lives in the separate package nfua-shell-dev."""
+section = "admin"
+architecture = "all"
+depends = ["python3 (>= 3.11)", "python3-psutil", "python3-nfua-common"]
+recommends = ["systemd"]
+suggests = ["nfua-shell-dev"]
+version = "auto"

@@ -1,0 +1,5 @@
+// NFUA OS restore points: a restore point before dpkg changes packages (only while system protection and
+// "before installs and updates" are on; at most one per rate_minutes). It never stops apt: on any problem it
+// says why and apt goes on. Installed by nfua-restore's install.py --helper, removed by its undo.
+DPkg::Pre-Install-Pkgs { "/usr/local/libexec/nfua-restore/nfua-restore-apt-hook || [ ! -x /usr/local/libexec/nfua-restore/nfua-restore-apt-hook ]"; };
+DPkg::Tools::Options::/usr/local/libexec/nfua-restore/nfua-restore-apt-hook::Version "3";

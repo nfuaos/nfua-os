@@ -1,0 +1,5 @@
+A stand-in /sys/class/power_supply of a laptop whose embedded controller makes its battery numbers up
+(modelled on a test laptop's readings, 2026-11): cycle_count 0, charge_full == charge_full_design (100 % of
+design), an empty serial number and a small, jumping charging current. Read by tests/test_battery.py
+(through NFUA_TASKBAR_POWER_SUPPLY): the taskbar shows the percentage but no time until full, and the
+health is unknown. Never written by a test (a test that needs a variant copies the folder first).

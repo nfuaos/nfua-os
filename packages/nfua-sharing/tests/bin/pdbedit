@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -I
+"""Stand-in pdbedit: `-L -u USER` exits 0 when USER has a password (users.json next to this file)."""
+import json, os, sys
+HERE = os.path.dirname(os.path.realpath(__file__))
+try:
+    users = json.load(open(os.path.join(HERE, "users.json")))
+except (OSError, ValueError):
+    users = []
+u = sys.argv[sys.argv.index("-u") + 1] if "-u" in sys.argv else None
+sys.exit(0 if u in users else 255)

@@ -1,0 +1,4 @@
+# the theme leaves the default boot screen's choices (the boot splash then picks the next one)
+if [ "$1" = remove ] || [ "$1" = deconfigure ]; then
+    update-alternatives --remove default.plymouth /usr/share/plymouth/themes/nfua/nfua.plymouth
+fi

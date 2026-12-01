@@ -1,0 +1,288 @@
+{
+ "format": 1,
+ "app": "devices",
+ "root": "..",
+ "slots": [
+  {
+   "id": "devices.app",
+   "where": "window icon and taskbar button of Devices and Printers",
+   "sizes": [
+    16,
+    24,
+    32,
+    48
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:print",
+   "tint": false
+  },
+  {
+   "id": "devices.computer",
+   "where": "tile of this computer (Devices group), details pane",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:desktop_tower",
+   "tint": false
+  },
+  {
+   "id": "devices.monitor",
+   "where": "tile of a monitor",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:desktop",
+   "tint": false
+  },
+  {
+   "id": "devices.keyboard",
+   "where": "tile of a keyboard (USB or Bluetooth)",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:keyboard",
+   "tint": false
+  },
+  {
+   "id": "devices.mouse",
+   "where": "tile of a mouse, touchpad or pen tablet",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:cursor_click",
+   "tint": false
+  },
+  {
+   "id": "devices.gamepad",
+   "where": "tile of a game controller",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:games",
+   "tint": false
+  },
+  {
+   "id": "devices.webcam",
+   "where": "tile of a camera / webcam",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:video",
+   "tint": false
+  },
+  {
+   "id": "devices.headset",
+   "where": "tile of a headset or headphones",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:headphones",
+   "tint": false
+  },
+  {
+   "id": "devices.speakers",
+   "where": "tile of speakers / a USB sound device that only plays",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:speaker_2",
+   "tint": false
+  },
+  {
+   "id": "devices.microphone",
+   "where": "tile of a microphone",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:mic",
+   "tint": false
+  },
+  {
+   "id": "devices.storage",
+   "where": "tile of a USB stick or USB disk",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:usb_stick",
+   "tint": false
+  },
+  {
+   "id": "devices.phone",
+   "where": "tile of a phone or media player (MTP)",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:phone",
+   "tint": false
+  },
+  {
+   "id": "devices.camera",
+   "where": "tile of a digital camera (picture transfer, PTP), details pane",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:camera",
+   "tint": false
+  },
+  {
+   "id": "devices.network",
+   "where": "tile of a USB network adapter (Unspecified group)",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:network_adapter",
+   "tint": false
+  },
+  {
+   "id": "devices.bluetooth",
+   "where": "tile of a Bluetooth adapter or a Bluetooth device of no known kind",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:bluetooth",
+   "tint": false
+  },
+  {
+   "id": "devices.printer",
+   "where": "tile of a printer (Printers group), print queue window icon",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:print",
+   "tint": false
+  },
+  {
+   "id": "devices.printer_pdf",
+   "where": "tile of a print-to-PDF queue",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:document_pdf",
+   "tint": false
+  },
+  {
+   "id": "devices.unknown",
+   "where": "tile of a device of no known kind (Unspecified group)",
+   "sizes": [
+    16,
+    48,
+    96
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:question_circle",
+   "tint": false
+  },
+  {
+   "id": "devices.overlay.default",
+   "where": "small mark on the default printer's tile (lower left)",
+   "sizes": [
+    12,
+    16,
+    24
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:checkmark_circle",
+   "tint": false
+  },
+  {
+   "id": "devices.overlay.problem",
+   "where": "small mark on a tile whose device needs attention (lower left)",
+   "sizes": [
+    12,
+    16,
+    24
+   ],
+   "current": null,
+   "origin": "ours",
+   "source": null,
+   "fallback": "fluent:warning",
+   "tint": false
+  }
+ ]
+}

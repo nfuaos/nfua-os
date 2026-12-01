@@ -1,0 +1,40 @@
+#!/bin/sh
+# Live boot with the open-source graphics entry (nfua.freegpu): unblock nouveau/nova in the
+# live root's modprobe configuration and keep the NVIDIA modules blacklisted for this live boot.
+set -e
+
+PREREQ=""
+prereqs()
+{
+    echo "$PREREQ"
+}
+case "${1:-}" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+proc="${NFUA_FREEGPU_PROC:-/proc}"
+root="${NFUA_FREEGPU_ROOT:-/root}"
+
+[ -r "$proc/cmdline" ] && tr ' \t' '\n\n' < "$proc/cmdline" | grep -qx 'nfua\.freegpu' || exit 0
+[ -d "$root" ] || exit 0
+
+for d in "$root/lib/modprobe.d" "$root/usr/lib/modprobe.d" "$root/etc/modprobe.d"; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*nvidia*.conf; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        tmp="${f}.nfua-tmp"
+        sed -E 's/^([[:space:]]*(blacklist|alias)[[:space:]]+(lbm-)?(nouveau|nova_core|nova)([[:space:]]|$))/# nfua.freegpu: \1/' "$f" > "$tmp" \
+            && mv -f "$tmp" "$f"
+    done
+done
+
+mkdir -p "$root/etc/modprobe.d"
+cat > "$root/etc/modprobe.d/99-nfua-freegpu.conf" <<'EOF'
+blacklist nvidia
+blacklist nvidia_drm
+blacklist nvidia_modeset
+blacklist nvidia_uvm
+EOF

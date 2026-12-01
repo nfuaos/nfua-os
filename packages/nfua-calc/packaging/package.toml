@@ -1,0 +1,23 @@
+# packaging/package.toml of the Calculator (contract K2, nfua_common 0.2.42). Staged by
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+# Depends from the code: PyQt6 (QtCore / QtGui / QtWidgets) and the library; the rates of the
+# Currency mode come over HTTPS with the standard library. No hotkey, no autostart.
+[package]
+name = "nfua-calc"
+summary = "Calculator: standard, scientific, programmer, currency and unit converter"
+description = """The Calculator of the NFUA desktop: Standard with history and memory, Scientific \
+(60-digit functions, degrees / radians / grads), Programmer (hex, octal, binary, word sizes, bit \
+keypad), a Currency mode with the national bank's daily rates (kept for offline use) and a unit \
+Converter.
+
+Numbers follow the desktop's Region format; one window at a time, a second start raises it. Other \
+programs (the Search flyout) evaluate an expression with nfua-calc --eval."""
+section = "utils"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6"]
+recommends = []
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

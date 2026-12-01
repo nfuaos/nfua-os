@@ -1,0 +1,15 @@
+#!/bin/bash
+# examples/app-window NAME URL: open URL as a Chrome app window where it was last left.
+# A neutral example of an nfua-window-memory launcher (copy it to ~/.local/bin, give it a hotkey).
+#
+# xfwm4 has no window rules and Chrome's own saved spot is wrong there, so nfua-window-memory records
+# the window's spot each time it is moved or resized and puts it back: Chrome not running -> --window-position /
+# --window-size, Chrome already running -> the new window is moved there before it is shown.
+# Chrome names an --app window's WM_CLASS instance after the URL's host (port dropped).
+# APP_WINDOW_CHROME / APP_WINDOW_CHROME_ARGS: browser binary and extra arguments (tests use them).
+name=${1:?usage: app-window NAME URL}; url=${2:?usage: app-window NAME URL}
+host=${url#*://}; host=${host%%/*}; host=${host%%:*}
+mapfile -t place < <(nfua-window-memory browser-args "$name")
+# --fork returns once it listens for the new window, so it can move it before it is shown
+nfua-window-memory track "$name" --class "^${host//./\\.}\$" --restore --fork
+exec ${APP_WINDOW_CHROME:-google-chrome} ${APP_WINDOW_CHROME_ARGS:-} "${place[@]}" --app="$url" >/dev/null 2>&1

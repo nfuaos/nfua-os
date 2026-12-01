@@ -1,0 +1,29 @@
+# This file is sourced by Xsession(5) / lightdm-session, not executed.
+# nfua-session (G-16): lightdm-session sets OPTIONFILE=/etc/X11/Xsession.options and sources
+# /etc/X11/Xsession.d/* without defining has_option(), so scripts such as 30x11-common_xresources,
+# 75dbus_dbus-launch, and 90x11-common_ssh-agent log "has_option: command not found" on login.
+# Define OPTIONS and has_option() here only when missing (never overriding /etc/X11/Xsession).
+if ! command -v has_option >/dev/null 2>&1; then
+    if [ -z "${OPTIONS+set}" ]; then
+        OPTIONS="$(
+            nfua_optfile="${OPTIONFILE:-/etc/X11/Xsession.options}"
+            if [ -r "$nfua_optfile" ]; then
+                cat "$nfua_optfile" || true
+            fi
+            if [ -d "${nfua_optfile}.d" ]; then
+                for nfua_opt in "${nfua_optfile}.d"/*.conf; do
+                    [ -r "$nfua_opt" ] && cat "$nfua_opt" || true
+                done
+            fi
+            true
+        )"
+    fi
+    has_option() {
+        # Ensure that a later no-foo overrides an earlier foo
+        if [ "$(printf '%s\n' "$OPTIONS" | grep -Eo "^(no-)?$1\>" | tail -n 1)" = "$1" ]; then
+            return 0
+        else
+            return 1
+        fi
+    }
+fi

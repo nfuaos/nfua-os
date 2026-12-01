@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <title>Pencil</title>
+  <desc>NFUA Cursors, drawn for NFUA OS. CC0 1.0: no rights reserved.</desc>
+  <path class="sil free" fill="#000000" stroke="#000000" stroke-width="2" stroke-linejoin="miter" d="M 3 21 L 5.121 16.05 L 17.142 4.029 L 19.971 6.858 L 7.95 18.879 Z"/>
+  <path class="body free" fill="#ffffff" d="M 3 21 L 5.121 16.05 L 17.142 4.029 L 19.971 6.858 L 7.95 18.879 Z"/>
+  <path class="ink free" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="butt" d="M 5.121 16.05 L 7.95 18.879"/>
+  <path class="ink free" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="butt" d="M 14.667 6.504 L 17.496 9.333"/>
+  <path class="mark free" fill="#000000" d="M 3 21 L 3.764 19.218 L 4.782 20.236 Z"/>
+</svg>

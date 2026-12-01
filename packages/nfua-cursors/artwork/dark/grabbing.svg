@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <title>Closed hand</title>
+  <desc>NFUA Cursors, drawn for NFUA OS. CC0 1.0: no rights reserved.</desc>
+  <path class="sil" data-thick="2" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" data-row="7 0 1 2 4" data-row-i="0" d="M 8 11 V 9.5"/>
+  <path class="sil" data-thick="2" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" data-row="7 0 1 2 4" data-row-i="1" d="M 11 11 V 9"/>
+  <path class="sil" data-thick="2" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" data-row="7 0 1 2 4" data-row-i="2" d="M 14 11 V 9"/>
+  <path class="sil" data-thick="2" fill="none" stroke="#ffffff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" data-row="7 0 1 2 4" data-row-i="3" d="M 17 11 V 10"/>
+  <path class="sil" fill="#ffffff" stroke="#ffffff" stroke-width="2" stroke-linejoin="round" data-row="7 0 1 2 4" data-row-right="18" d="M 6 10 H 18 V 17 Q 18 20 15 20 H 10 Q 7 20 6 17 Z"/>
+  <path class="sil free" data-thick="2.5" fill="none" stroke="#ffffff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" d="M 7 15.5 L 4.5 12.5"/>
+  <path class="body" data-thick="2" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-row="7 0 1 2 4" data-row-i="0" d="M 8 11 V 9.5"/>
+  <path class="body" data-thick="2" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-row="7 0 1 2 4" data-row-i="1" d="M 11 11 V 9"/>
+  <path class="body" data-thick="2" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-row="7 0 1 2 4" data-row-i="2" d="M 14 11 V 9"/>
+  <path class="body" data-thick="2" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-row="7 0 1 2 4" data-row-i="3" d="M 17 11 V 10"/>
+  <path class="body" fill="#000000" data-row="7 0 1 2 4" data-row-right="18" d="M 6 10 H 18 V 17 Q 18 20 15 20 H 10 Q 7 20 6 17 Z"/>
+  <path class="body free" data-thick="2.5" fill="none" stroke="#000000" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M 7 15.5 L 4.5 12.5"/>
+</svg>

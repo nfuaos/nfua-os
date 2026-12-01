@@ -1,0 +1,21 @@
+# packaging/package.toml of nfua-tasksched (contract K2, nfua_common 0.2.42). The files come from
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+[package]
+name = "nfua-tasksched"
+summary = "Task Scheduler: timers, cron jobs and log-on programs in one window"
+description = """The classic Task Scheduler of the NFUA desktop: the user's own systemd timers, the
+system's timers, cron jobs and the programs started at log-on, with their triggers, actions,
+history (from the journal), last run result and next run time. Tasks created here are the user's
+own timers; system timers and the system's cron files change only after a warning and polkit's
+password prompt.
+
+Run it as nfua-tasksched or taskschd.msc from the Run box."""
+section = "admin"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "systemd"]
+recommends = ["cron | cron-daemon"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

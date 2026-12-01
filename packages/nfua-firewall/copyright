@@ -1,0 +1,53 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: nfua-firewall
+
+Files: *
+Copyright: 2026 NoobFromUA
+License: Unlicense
+Comment: NFUA code (all of it is released under the Unlicense).
+
+Files: icons/app/admin-firewall.svg
+       icons/app/admin-firewall_128.png
+       icons/app/admin-firewall_16.png
+       icons/app/admin-firewall_192.png
+       icons/app/admin-firewall_20.png
+       icons/app/admin-firewall_22.png
+       icons/app/admin-firewall_24.png
+       icons/app/admin-firewall_256.png
+       icons/app/admin-firewall_32.png
+       icons/app/admin-firewall_40.png
+       icons/app/admin-firewall_48.png
+       icons/app/admin-firewall_64.png
+       icons/app/admin-firewall_96.png
+Copyright: 2026 NoobFromUA
+License: CC0-1.0
+Comment: NFUA art: icons from the user's own sets, the NFUA logo and artwork.
+ Provenance: Apps & Admin Tools: PROVENANCE.md not found
+
+License: CC0-1.0
+ To the extent possible under law, the person who associated CC0 with this work has waived all
+ copyright and related or neighboring rights to this work, worldwide.
+ .
+ On Debian systems, the complete text of the CC0 1.0 Universal license can be found in
+ `/usr/share/common-licenses/CC0-1.0'. Online: <https://creativecommons.org/publicdomain/zero/1.0/legalcode>
+
+License: Unlicense
+ This is free and unencumbered software released into the public domain.
+ .
+ Anyone is free to copy, modify, publish, use, compile, sell, or distribute this software, either in
+ source code form or as a compiled binary, for any purpose, commercial or non-commercial, and by any
+ means.
+ .
+ In jurisdictions that recognize copyright laws, the author or authors of this software dedicate any
+ and all copyright interest in the software to the public domain. We make this dedication for the
+ benefit of the public at large and to the detriment of our heirs and successors. We intend this
+ dedication to be an overt act of relinquishment in perpetuity of all present and future rights to
+ this software under copyright law.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+ NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ .
+ For more information, please refer to <https://unlicense.org/>

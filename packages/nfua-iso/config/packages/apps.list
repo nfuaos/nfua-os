@@ -1,0 +1,16 @@
+# Archive apps and media/document CLI helpers (browser comes from upstream repository in hook 20).
+mpv
+ffmpeg
+poppler-utils
+7zip
+unzip
+# RAR archives (M-18): the RAR codec of 7zip and the unrar tool (both multiverse: redistributable,
+# not free software; README 9)
+7zip-rar
+unrar
+# Flatpak with the Flathub system remote pre-enabled (M-26; hook 25-flatpak.sh, gate B "flatpak-remote")
+flatpak
+# Encrypted deduplicating backup tool for nfua-backup (AUD-34)
+restic
+# In-game performance HUD and frame-time logger for nfua-overlay / nfua-games (M-203, MIT)
+mangohud

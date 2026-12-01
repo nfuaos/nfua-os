@@ -1,0 +1,21 @@
+Copyright 2026 NFUA OS: the default user avatar and gallery portrait avatars of NFUA OS.
+Licence: CC0-1.0
+
+Original NFUA OS artwork (CC0 1.0 Universal; see ../LICENSE for the full CC0 legal text).
+- default/: default user silhouette avatar at 48, 64, 96, 128, 256, and 512 px (nfua-default-avatar.png = 512 px)
+- gallery/: 7 selectable 256x256 portrait avatars (dragon, fox, hooded, phantom, pilot, ronin, wolf)
+
+258c39ca004314352656631f159f43f0b356dcc8245761cdcfd4b7daee0b4646  default/nfua-default-avatar-128.png
+ef9705b864b90d756490e4cc76e354b53821a48f2b67c00ae298a8985ff5d655  default/nfua-default-avatar-256.png
+1255b8b57c745d7dc554c73f3663c9c3e0aa34c4db0b4f79c2fb08cbedd27699  default/nfua-default-avatar-48.png
+4829c7949480fa836eb1c529f5daa45b62bd44ff551bde719f345397b21f3b60  default/nfua-default-avatar-512.png
+1ce2fbd598747074ceaec8d309aa733987633dec05608d194de463799692308d  default/nfua-default-avatar-64.png
+6914904e1e7f68b26f320572075d68be95831710106a5ee06449ae3bface1db6  default/nfua-default-avatar-96.png
+4829c7949480fa836eb1c529f5daa45b62bd44ff551bde719f345397b21f3b60  default/nfua-default-avatar.png
+433a1012b0c40df659aeeca146dd1a3fd552ea91139703bb43958203a47b0a51  gallery/nfua-avatar-dragon.png
+fe6298077c9a88f5cf6f0ce8c5b6d97fac7173465ab1eba46e15fc509a8ff877  gallery/nfua-avatar-fox.png
+a7611f50dfbca459553e606a9bf3b1838cda5d57e74c8c27eb927d64f6c07cf4  gallery/nfua-avatar-hooded.png
+f46052a8f44dda7a0a7d926503bbacb27a90b88e0f2949719d926565d840884e  gallery/nfua-avatar-phantom.png
+9e5738e7d75781a413605dbb7be6614584c4c3382562b5afa9fc6de6153dbe86  gallery/nfua-avatar-pilot.png
+5f3bd9218c3e2fff96b14adeb92b57680051359f5e53dfe5c0165b7e75899619  gallery/nfua-avatar-ronin.png
+3ddc5908c837a054875e00f2f6f74bd24bd3833680ca0146375db68148aa9799  gallery/nfua-avatar-wolf.png

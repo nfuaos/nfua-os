@@ -1,0 +1,51 @@
+{
+ "format": 1,
+ "app": "desktop",
+ "root": "..",
+ "slots": [
+  {
+   "id": "desktop.gpu_settings",
+   "where": "desktop right-click menu: NVIDIA Graphics Settings",
+   "sizes": [
+    16,
+    24,
+    32
+   ],
+   "current": "theme:nvidia-settings",
+   "origin": "unknown",
+   "source": null,
+   "fallback": null,
+   "tint": false
+  },
+  {
+   "id": "desktop.menu.display",
+   "where": "desktop right-click menu: Display settings (tinted with the accent, drawn at the device size)",
+   "sizes": [
+    16,
+    20,
+    24,
+    32
+   ],
+   "current": "assets/menu/page-display.svg",
+   "origin": "ours",
+   "source": "Settings Sharp/svg-tintable/page-display.svg",
+   "fallback": null,
+   "tint": true
+  },
+  {
+   "id": "desktop.menu.personalize",
+   "where": "desktop right-click menu: Personalize (tinted with the accent, drawn at the device size)",
+   "sizes": [
+    16,
+    20,
+    24,
+    32
+   ],
+   "current": "assets/menu/settings-personalisation.svg",
+   "origin": "ours",
+   "source": "Settings Sharp/svg-tintable/settings-personalisation.svg",
+   "fallback": null,
+   "tint": true
+  }
+ ]
+}

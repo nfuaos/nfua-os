@@ -1,0 +1,26 @@
+# packaging/package.toml of App Installer (contract K2). Staged by `install.py --system --destdir DIR`: the window,
+# the root helper (bus-activated, polkit; plan 3.3) and the automatic-updates timer, shipped DISABLED (updates are
+# manual until the user turns them on in Settings > Update).
+[package]
+name = "nfua-install"
+summary = "App Installer: find, install, update and remove programs"
+description = """App Installer of the NFUA desktop: Updates (check, update selected or all, automatic
+updates when the user turns them on, undo an update, remove old files), Browse apps from the
+distribution's archive with search, package files (.deb) and AppImages, Flatpak on request,
+Components & Extras, and the history of every job.
+
+Nothing is checked, downloaded or installed until the user clicks. Every change is simulated first,
+removals and downgrades are shown in red, and the change itself goes through a root helper on the
+system bus that asks polkit with the password. The automatic-updates timer ships disabled."""
+section = "admin"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0", "polkitd", "systemd",
+           "apt", "nfua-hwsetup"]
+recommends = ["squashfs-tools", "zsync", "xdg-utils", "gnupg", "locales", "language-selector-common", "libglib2.0-bin",
+              "libnotify-bin", "nfua-restore"]
+suggests = ["flatpak"]
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+main = "nfua_install/names.py"

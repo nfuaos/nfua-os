@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Leaderboard
+Comment=NFUA OS community leaderboard
+Exec=xdg-open https://nfuaos.org/leaderboard
+Icon=applications-games
+Terminal=false
+Categories=X-NFUA-Links;
+NoDisplay=false

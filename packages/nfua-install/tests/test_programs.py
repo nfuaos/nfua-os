@@ -1,0 +1,506 @@
+"""Well-known programs (catalog/programs.json) and app-first search (the archive's AppStream data).
+
+The real table is well-formed (routes, https on the makers' own hosts, update-source lines) and finds the names
+a normal user types (Discord on top for "discord", typos, partial names); the DEP-11 reader on a stand-in file
+(apps, add-ons, quoting, cached icons, the cache rebuilt when a list changes); grouping (apps first, libraries /
+-dev / -doc / plugins / bindings under developer packages); entry states (archive, Flathub off / on, the maker's
+.deb, the maker's update source already set up); the download from a stand-in HTTPS server on localhost only:
+redirects kept to the entry's hosts, the maker's checksum checked, a wrong package refused, a half file removed,
+the Claude gate; the command line. No real network, nothing installed.
+"""
+import gzip
+import hashlib
+import http.server
+import json
+import os
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, REPO)
+from nfua_common.testing import require_harness   # noqa: E402
+require_harness()
+from nfua_common.testing.check import Checks       # noqa: E402
+
+import fixture                                     # noqa: E402
+
+t = Checks("programs")
+W = tempfile.mkdtemp(prefix="nfua-install-programs-")
+fx = fixture.build(W)
+fx.apply_env()
+for k in [k for k in os.environ if k.startswith("CLAUDE")]:
+    del os.environ[k]
+
+from nfua_install import appstream, aptread, programs as P   # noqa: E402
+
+
+# --------------------------------------------------------------------------- a stand-in HTTPS server (localhost)
+CERT = os.path.join(W, "cert.pem")
+KEY = os.path.join(W, "key.pem")
+subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", KEY, "-out", CERT, "-days",
+                "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"],
+               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+os.environ["SSL_CERT_FILE"] = CERT                 # only this process trusts it; nothing else is touched
+GOOD = fx.deb("chatter", "2.0-1", arch="all")
+WRONG = fx.deb("notchatter", "1.0-1", arch="all")
+with open(GOOD, "rb") as f:
+    GOOD_BYTES = f.read()
+with open(WRONG, "rb") as f:
+    WRONG_BYTES = f.read()
+hits = []
+
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body=b"", headers=()):
+        self.send_response(code)
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        hits.append((self.command, self.path))
+        port = self.server.server_address[1]
+        p = self.path
+        if p == "/dl/chatter":
+            return self._send(302, headers=[("Location", "https://localhost:%d/files/chatter.deb" % port)])
+        if p == "/files/chatter.deb":
+            return self._send(200, GOOD_BYTES)
+        if p == "/files/wrong.deb":
+            return self._send(200, WRONG_BYTES)
+        if p == "/files/notadeb":
+            return self._send(200, b"<html>hello</html>")
+        if p == "/away":
+            return self._send(302, headers=[("Location", "https://elsewhere.example.invalid/chatter.deb")])
+        if p == "/plain":
+            return self._send(302, headers=[("Location", "http://localhost:%d/files/chatter.deb" % port)])
+        if p.startswith("/sig/"):
+            name = os.path.basename(p)
+            f_ = os.path.join(HERE, "samples", "sig", name)
+            if name in os.listdir(os.path.join(HERE, "samples", "sig")):
+                return self._send(200, open(f_, "rb").read())
+            return self._send(404)
+        if p == "/ver/chatter":
+            return self._send(302, headers=[("Location", "/ver/step2")])
+        if p == "/ver/step2":
+            return self._send(302, headers=[("Location", "https://localhost:%d/distro/x64/2.1.0/Chatter.deb" % port)])
+        if p == "/ver/away":
+            return self._send(302, headers=[("Location", "https://elsewhere.example.invalid/x64/9.9/Chatter.deb")])
+        if p == "/api/ver":
+            return self._send(200, json.dumps({"url": "https://localhost:%d/files/chatter.deb" % port,
+                                               "sha256hash": "0" * 64, "productVersion": "3.0.1"}).encode())
+        if p == "/api/good":
+            return self._send(200, json.dumps({"url": "https://localhost:%d/files/chatter.deb" % port,
+                                               "sha256hash": hashlib.sha256(GOOD_BYTES).hexdigest()}).encode())
+        if p == "/api/bad":
+            return self._send(200, json.dumps({"url": "https://localhost:%d/files/chatter.deb" % port,
+                                               "sha256hash": "0" * 64}).encode())
+        if p == "/api/away":
+            return self._send(200, json.dumps({"url": "https://elsewhere.example.invalid/x.deb",
+                                               "sha256hash": "0" * 64}).encode())
+        return self._send(404)
+
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(CERT, KEY)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+PORT = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+
+def deb_entry(pid, path, digest=None, package="chatter"):
+    r = {"via": "deb", "url": "https://localhost:%d%s" % (PORT, path), "hosts": ["localhost"], "package": package,
+         "digest": None, "source": "It does not add an update source."}
+    if digest:
+        r["digest"] = {"kind": "json-sha256", "api": "https://localhost:%d%s" % (PORT, digest), "url_key": "url",
+                       "sha_key": "sha256hash"}
+    return {"id": pid, "title": pid.title(), "names": [pid], "publisher": "Chatter Inc.", "about": "chat",
+            "route": r}
+
+
+try:
+    # ---------------------------------------------------------------- the real table
+    real = P.load(P.FILE)
+    t.eq(P.problems(real), [], "the real table is well-formed")
+    ids = {p["id"]: p for p in real["programs"]}
+    t.ok({"discord", "spotify", "chrome", "telegram", "zoom", "vscode", "steam", "obs"} <= set(ids),
+         "the programs asked for are there", sorted(ids))
+    for q, want in (("discord", "discord"), ("Discord", "discord"), ("discrod", "discord"), ("disc", "discord"),
+                    ("spotify", "spotify"), ("spotfy", "spotify"), ("google chrome", "chrome"), ("chrome", "chrome"),
+                    ("telegram", "telegram"), ("zoom", "zoom"), ("vs code", "vscode"), ("visual studio code", "vscode"),
+                    ("steam", "steam"), ("obs", "obs"), ("epic games", "heroic"), ("minecraft", "prism")):
+        m = P.match(q, real)
+        t.eq(m and m[0]["id"], want, "%r -> %s first" % (q, want))
+    for q in ("photo", "ab", "library", "gimp"):
+        t.eq(P.match(q, real), [], "%r: no program" % q)
+    routes = {p["id"]: p["route"]["via"] for p in real["programs"]}
+    t.eq({k: routes[k] for k in ("discord", "chrome", "vscode", "zoom", "spotify", "telegram", "steam", "obs",
+                                 "firefox")},
+         {"discord": "deb", "chrome": "deb", "vscode": "deb", "zoom": "deb", "spotify": "flathub",
+          "telegram": "flathub", "steam": "archive", "obs": "archive", "firefox": "flathub"}, "one route each")
+    hosts = {p["id"]: p["route"]["url"].split("/")[2] for p in real["programs"] if p["route"]["via"] == "deb"}
+    t.eq(hosts, {"discord": "discord.com", "chrome": "dl.google.com", "vscode": "update.code.visualstudio.com",
+                 "zoom": "zoom.us", "parsec": "builds.parsec.app"}, "the makers' own download addresses")
+    t.ok(ids["vscode"]["route"]["digest"]["api"].startswith("https://update.code.visualstudio.com/api/"),
+         "VS Code: the checksum from the maker's own update service")
+    bad = P.problems({"programs": [
+        {"id": "x", "title": "X", "names": ["x"], "publisher": "p", "about": "a",
+         "route": {"via": "deb", "url": "http://a.example/x.deb", "hosts": ["a.example"], "package": "x", "source": "s"}},
+        {"id": "y", "title": "Y", "names": ["y"], "publisher": "p", "about": "a",
+         "route": {"via": "deb", "url": "https://b.example/x.deb", "hosts": ["a.example"], "package": "y", "source": "s"}},
+        {"id": "z", "title": "Z", "names": ["z"], "publisher": "p", "about": "a", "route": {"via": "snap"}},
+        {"id": "z", "title": "Z", "names": ["z"], "publisher": "", "about": "a",
+         "route": {"via": "deb", "url": "https://a.example/", "hosts": ["a.example"], "package": "z"}}]})
+    t.eq(len(bad), 6, "http, a foreign host, an unknown route, a repeated id, no publisher, no update-source line",
+         bad)
+
+    # ---------------------------------------------------------------- AppStream reader on the stand-in file
+    ix = appstream.index()
+    t.eq(sorted(ix), ["editor-new", "libbar-extra", "mediaplayer", "streamstudio"], "every component's package")
+    s = ix["streamstudio"]
+    t.eq((s["title"], s["summary"], s["type"]), ("Stream Studio", "Record and stream: scenes, sources and filters",
+                                                  "desktop-application"), "name, quoted summary, type")
+    t.ok(s["icon"] and s["icon"].endswith("64x64/streamstudio_org.example.streamstudio.png") and
+         os.path.isfile(s["icon"]), "the cached icon in the fake root", s["icon"])
+    t.eq(ix["mediaplayer"]["title"], "Media Player", "double-quoted name")
+    t.eq(ix["mediaplayer"]["icon"], None, "no icon: none")
+    cache = os.path.join(fx.home, ".cache", "nfua", "install", "appstream.json")
+    t.ok(os.path.isfile(cache), "kept in the cache folder of the test HOME")
+    with open(cache) as f:
+        t.eq(json.load(f)["index"], ix, "the cache holds the index")
+    dep = appstream.files()[0]
+    st = os.stat(dep)
+    with gzip.open(dep, "wt", encoding="utf-8") as f:
+        f.write(fixture.DEP11.replace("Media Player", "Media Player Two"))
+    os.utime(dep, (st.st_mtime + 5, st.st_mtime + 5))
+    t.eq(appstream.index()["mediaplayer"]["title"], "Media Player Two", "a changed list: read again")
+    for name, kind in (("streamstudio", "app"), ("editor-new", "app"), ("libbar-extra", "developer"),
+                       ("libfoo1", "developer"), ("foo-tools", "other"), ("python3-discord", "developer"),
+                       ("purple-discord", "developer"), ("libdiscord-rpc-dev", "developer"),
+                       ("python-discord-doc", "developer"), ("gstreamer1.0-plugins-good", "developer"),
+                       ("obs-plugin-thing", "developer"), ("ddate", "other"), ("ruby-discordrb", "developer"),
+                       ("libdatetime-calendar-discordian-perl", "developer")):
+        t.eq(appstream.classify(name, ix), kind, "%s: %s" % (name, kind))
+    rows = [{"name": n, "summary": "s", "installed": None} for n in
+            ("libfoo1", "mediaplayer", "foo-tools", "streamstudio", "python3-stream", "editor-new")]
+    g = appstream.group(rows, "stream")
+    t.eq([r["name"] for r in g["apps"]], ["streamstudio", "mediaplayer", "editor-new"],
+         "apps: a name with the text first, then in search order")
+    t.eq([r["name"] for r in g["other"]], ["foo-tools"], "other packages")
+    t.eq([r["name"] for r in g["developer"]], ["libfoo1", "python3-stream"], "developer packages")
+    t.ok(all(r["kind"] == "app" and r["title"] for r in g["apps"]), "apps carry kind and display name")
+    t.eq(appstream.group(rows, "x", ix={})["apps"], [], "no AppStream data: no apps group, nothing lost")
+
+    # ---------------------------------------------------------------- entry states
+    fp_off = lambda: (False, False, set())                       # noqa: E731
+    fp_on = lambda: (True, True, set())                          # noqa: E731
+    fp_have = lambda: (True, True, {"org.example.Painter"})       # noqa: E731
+    c = P.card("stream studio", flatpak_state_=fp_off)
+    t.ok(len(c) == 1 and c[0]["via"] == "archive" and c[0]["available"] and not c[0]["installed"] and
+         c[0]["package"] == "streamstudio", "archive route: the package", c)
+    c = P.card("painter", flatpak_state_=fp_off)[0]
+    t.ok(c["via"] == "flathub" and not c["available"] and "Turn on Flatpak" in c["how"], "Flathub, Flatpak off", c)
+    c = P.card("painter", flatpak_state_=lambda: (True, False, set()))[0]
+    t.ok(not c["available"] and "Add Flathub" in c["how"], "Flatpak on, no Flathub")
+    t.ok(P.card("painter", flatpak_state_=fp_on)[0]["available"], "Flathub there: available")
+    t.eq(P.card("painter", flatpak_state_=fp_have)[0]["installed"], "Flathub", "installed for the user")
+    c = P.card("chatter", flatpak_state_=fp_off)[0]
+    t.ok(c["via"] == "deb" and c["available"] and not c.get("via_apt") and "no checksum" in c["how"] and
+         "localhost" in c["where"], "the maker's .deb, no checksum published: said", c)
+    fx.set(packages=dict(fx.pkgs(), chatter=fixture.pkg(None, "2.0-1", "voice and text chat")))
+    c = P.card("chatter", flatpak_state_=fp_off)[0]
+    t.ok(c.get("via_apt") and "update source already set up" in c["where"], "the maker's repo is set up: apt", c)
+    fx.reset()
+    hits.clear()
+    P.card("chatter", flatpak_state_=fp_off)
+    t.eq(hits, [], "a search never reaches the network")
+
+    # ---------------------------------------------------------------- download (stand-in server)
+    def table(*entries):
+        return {"format": 1, "programs": list(entries)}
+    data = table(deb_entry("chatter", "/dl/chatter"))
+    t.eq(P.problems(data), [], "the test table is valid")
+    pr = P.probe("chatter", data)
+    t.eq((pr["size"], pr["host"], pr["digest"]), (len(GOOD_BYTES), "localhost", False), "probe: size and host")
+    t.ok(("HEAD", "/files/chatter.deb") in hits and not any(m == "GET" for m, _ in hits),
+         "probe asks HEAD only, nothing downloaded", hits)
+    folder = os.path.join(W, "dl")
+    seen = []
+    d = P.download("chatter", data, on_progress=lambda n, tot: seen.append((n, tot)), folder=folder)
+    t.eq((d["checked"], d["sha256"], d["fields"]["Package"], d["version"]),
+         ("none", hashlib.sha256(GOOD_BYTES).hexdigest(), "chatter", "2.0-1"), "downloaded and checked")
+    t.ok(os.path.isfile(d["path"]) and d["path"].startswith(folder) and seen and seen[-1][0] == len(GOOD_BYTES),
+         "the file and progress")
+    t.eq(oct(os.stat(folder).st_mode & 0o777), "0o700", "the download folder is private")
+
+    def refused(entry, words, ok_files=()):
+        try:
+            P.download(entry["id"], table(entry), folder=folder)
+            return t.ok(False, "refused: %s" % words)
+        except P.Problem as e:
+            t.ok(words in str(e), "refused: %s" % words, str(e))
+        left = sorted(os.listdir(folder))
+        t.ok(not any(n.endswith(".part") for n in left) and not os.path.exists(os.path.join(folder, entry["id"] +
+                                                                                            ".deb")),
+             "nothing half or refused is kept", left)
+    refused(deb_entry("away", "/away"), "not one of the maker's own addresses")
+    refused(deb_entry("plain", "/plain"), "not one of the maker's own addresses")
+    refused(deb_entry("wrong", "/files/wrong.deb"), "'notchatter', not 'chatter'")
+    refused(deb_entry("notdeb", "/files/notadeb"), "not a package")
+    refused(deb_entry("gone", "/files/missing"), "answered 404")
+    refused(deb_entry("badsum", "/files/chatter.deb", digest="/api/bad"), "checksum does not match")
+    refused(deb_entry("apiaway", "/files/chatter.deb", digest="/api/away"), "not one of the maker's own")
+    d = P.download("sum", table(deb_entry("sum", "/files/chatter.deb", digest="/api/good")), folder=folder)
+    t.eq(d["checked"], "digest", "the maker's checksum matches: checked")
+    t.ok(P.probe("sum", table(deb_entry("sum", "/files/chatter.deb", digest="/api/good")))["digest"],
+         "probe says a checksum is published")
+    try:
+        P.download("x", table(dict(deb_entry("x", "/files/chatter.deb"),
+                                   route=dict(deb_entry("x", "/x")["route"], url="https://localhost.example.invalid/x"))),
+                   folder=folder)
+        t.ok(False, "a host not in the list")
+    except P.Problem as e:
+        t.ok("not one of the maker's own https addresses" in str(e), "an address off its hosts: never asked", str(e))
+    n = len(hits)
+    os.environ["CLAUDECODE"] = "1"
+    for fn in (P.probe, P.download):
+        try:
+            fn("chatter", data)
+            t.ok(False, "Claude gate")
+        except P.Problem as e:
+            t.ok("automation session" in str(e), "%s refused from an automation session" % fn.__name__)
+    del os.environ["CLAUDECODE"]
+    t.eq(len(hits), n, "... before anything reached the network")
+
+    # ---------------------------------------------------------------- the makers' versions (Check for updates)
+    VER = {"from": "redirect", "pattern": r"/x64/([0-9][0-9.]*)/Chatter\.deb$"}
+    e = deb_entry("chatter", "/ver/chatter")
+    e["route"]["version"] = VER
+    t.eq(P.problems(table(e)), [], "a version rule is valid")
+    hits.clear()
+    t.eq(P.latest_version("chatter", table(e)), "2.1.0", "the version from the redirect path")
+    t.ok(all(m == "HEAD" for m, _ in hits) and ("HEAD", "/ver/step2") in hits and
+         not any(x[1].endswith(".deb") for x in hits), "HEAD only, the file itself never asked for", hits)
+    e2 = deb_entry("chatter", "/ver/away")
+    e2["route"]["version"] = VER
+    try:
+        P.latest_version("chatter", table(e2))
+        t.ok(False, "a redirect off the hosts")
+    except P.Problem as ex:
+        t.ok("not one of the maker's own" in str(ex), "a redirect off the hosts is refused", str(ex))
+    e3 = deb_entry("chatter", "/files/chatter.deb", digest="/api/ver")
+    e3["route"]["version"] = {"from": "json", "key": "productVersion"}
+    t.eq(P.latest_version("chatter", table(e3)), "3.0.1", "the version from the maker's update service")
+    t.ok(P.problems(table(dict(e, route=dict(e["route"], version={"from": "redirect", "pattern": "x"})))),
+         "a pattern without a group is refused")
+    fx.set(packages=dict(fx.pkgs(), chatter=fixture.pkg("2.0-1", "2.0-1", "voice and text chat")))
+    t.eq(P.saved_updates()["checked"], None, "nothing checked yet")
+    d = P.check_updates(table(e))
+    t.eq([(r["id"], r["installed"], r["new"]) for r in d["rows"]], [("chatter", "2.0-1", "2.1.0")],
+         "installed 2.0-1, the maker has 2.1.0: an update")
+    t.eq(P.saved_updates()["rows"], d["rows"], "kept for the Updates page (no network to show it again)")
+    fx.set(packages=dict(fx.pkgs(), chatter=fixture.pkg("2.1.0", "2.1.0", "voice and text chat")))
+    t.eq(P.saved_updates()["rows"], [], "installed meanwhile: gone from the list")
+    fx.set(packages=dict(fx.pkgs(), chatter=fixture.pkg("2.0-1", "2.2-1", "voice and text chat")))
+    t.eq(P.check_updates(table(e))["rows"], [], "apt knows a newer one (the maker's source is set up): left to apt")
+    fx.reset()
+    t.eq(P.check_updates(table(e))["rows"], [], "not installed: not asked")
+    t.eq(P.check_updates(table(e), latest=lambda pid: (_ for _ in ()).throw(P.Problem("offline")))["rows"], [],
+         "not installed: the maker is not even asked")
+    fx.set(packages=dict(fx.pkgs(), chatter=fixture.pkg("2.0-1", "2.0-1", "voice and text chat")))
+    d = P.check_updates(table(e), latest=lambda pid: (_ for _ in ()).throw(P.Problem("offline")))
+    t.ok([(r["new"], r["why"]) for r in d["rows"]] == [(None, "offline")] and d["problems"] == ["Chatter: offline"],
+         "a maker that cannot be asked: a can't-check row, never an update", d)
+    d = P.check_updates(table(e), latest=lambda pid: None)
+    t.ok([r["new"] for r in d["rows"]] == [None] and "did not show a version" in d["rows"][0]["why"],
+         "an answer without a version (parse failure): can't check", d)
+    t.eq([r["new"] for r in P.saved_updates()["rows"]], [None], "kept as can't check")
+    e4 = deb_entry("chatter", "/files/chatter.deb")
+    e4["route"]["version"] = VER
+    t.eq(P.latest_version("chatter", table(e4)), None, "no version in the address: None (never a guess)")
+    fx.reset()
+
+    # ---------------------------------------------------------------- the maker's signature (dpkg-sig, Zoom)
+    from nfua_install import sigcheck as SC
+    SIG = os.path.join(HERE, "samples", "sig")
+    KEY = open(os.path.join(SIG, "maker-key.asc"), "rb").read()
+    FPR = open(os.path.join(SIG, "maker-key.fpr")).read().strip()
+    t.ok(SC.verify(os.path.join(SIG, "signed-good.deb"), KEY, FPR), "signed by the pinned key: good")
+    for name, key, words in (("signed-wrongkey.deb", KEY, "not signed by the maker's key"),
+                             ("signed-tampered.deb", KEY, "was changed after it was signed"),
+                             ("signed-partial.deb", KEY, "does not cover exactly"),
+                             ("unsigned.deb", KEY, "carries no maker's signature"),
+                             ("signed-good.deb", open(os.path.join(SIG, "other-key.asc"), "rb").read(),
+                              "does not hold the maker's key")):
+        try:
+            SC.verify(os.path.join(SIG, name), key, FPR)
+            t.ok(False, "refused: %s" % name)
+        except SC.Bad as ex:
+            t.ok(words in str(ex), "%s: refused (%s)" % (name, words), str(ex))
+    t.ok(not [n for n in os.listdir(tempfile.gettempdir()) if n.startswith("nfua-install-gpg-")],
+         "the throwaway GnuPG homes are removed")
+
+    def sig_entry(pid, deb):
+        e_ = deb_entry(pid, "/sig/" + deb, package="zoomish")
+        e_["route"]["signature"] = {"kind": "dpkg-sig", "key_url": "https://localhost:%d/sig/maker-key.asc" % PORT,
+                                    "fingerprint": FPR}
+        return e_
+    t.eq(P.problems(table(sig_entry("z", "signed-good.deb"))), [], "a signature rule is valid")
+    t.ok(P.problems(table(dict(sig_entry("z", "x"), route=dict(sig_entry("z", "x")["route"], signature={
+        "kind": "dpkg-sig", "key_url": "https://elsewhere.example.invalid/k", "fingerprint": FPR})))),
+        "a key off the entry's hosts is refused")
+    d = P.download("z", table(sig_entry("z", "signed-good.deb")), folder=folder)
+    t.eq((d["checked"], d["fields"]["Package"]), ("signature", "zoomish"), "download: the signature is checked")
+    refused(sig_entry("zt", "signed-tampered.deb"), "changed after it was signed")
+    refused(sig_entry("zw", "signed-wrongkey.deb"), "not signed by the maker's key")
+    refused(sig_entry("zu", "unsigned.deb"), "carries no maker's signature")
+    t.ok(P.probe("z", table(sig_entry("z", "signed-good.deb")))["signature"], "probe says the package is signed")
+    zr = ids["zoom"]["route"]["signature"]
+    t.eq((zr["key_url"], zr["fingerprint"]), ("https://zoom.us/linux/download/pubkey",
+                                              "84C365D6CC9A4886CA926BCC4F2197399706AC24"),
+         "Zoom: its key address and the fingerprint from its support page")
+    t.ok("starter" in ids["discord"]["note"] and "94 MB" in ids["discord"]["note"],
+         "Discord's card says its package is a starter that downloads the app")
+
+    # ---------------------------------------------------------------- the user-side timer (automatic updates on)
+    from nfua_install import makerauto as MA
+    AUTO = {"enabled": True, "timer": {"enabled": True}, "schedule": "weekly", "day": 6, "time": "03:30"}
+    ud = os.path.join(fx.home, ".config", "systemd", "user")
+    sdj = os.path.join(fx.root, "standin", "systemd.json")
+
+    def user_sd():
+        try:
+            return json.load(open(sdj)).get("user", {})
+        except OSError:
+            return {}
+    t.eq(MA.sync({"enabled": False, "timer": {"enabled": False}}), {"on": False, "changed": False},
+         "automatic updates off: no timer, nothing written")
+    t.ok(not os.path.exists(ud), "... no unit folder")
+    r = MA.sync(AUTO)
+    t.eq(r, {"on": True, "changed": True}, "automatic updates on: the user timer is made")
+    tim = open(os.path.join(ud, MA.TIMER)).read()
+    svc = open(os.path.join(ud, MA.SERVICE)).read()
+    t.ok("OnCalendar=Sun *-*-* 03:30:00" in tim or ("OnCalendar=" in tim and "03:30" in tim), "the same schedule", tim)
+    t.ok("--maker-updates --check --notify" in svc and "download" not in svc.split("ExecStart")[1].split("\n")[0],
+         "it only checks and notifies", svc)
+    t.ok(MA.TIMER in user_sd().get("enabled", []) and MA.TIMER in user_sd().get("active", []),
+         "enabled and started in the user's systemd (stand-in)", user_sd())
+    t.eq(MA.sync(AUTO)["changed"], False, "the same settings: nothing rewritten")
+    t.ok(MA.sync(dict(AUTO, time="05:00"))["changed"] and "05:00" in open(os.path.join(ud, MA.TIMER)).read(),
+         "a new time: the timer follows")
+    calls_before = len(fx.calls("notify-send"))
+    t.ok(MA.notify([{"title": "Chatter", "installed": "2.0-1", "new": "2.1-1"}, {"title": "X", "installed": "1",
+                                                                                  "new": None}]),
+         "a newer version: one notification")
+    nc = fx.calls("notify-send")
+    t.ok(len(nc) == calls_before + 1 and "Chatter 2.1-1 is out (you have 2.0-1)" in " ".join(nc[-1]["args"]),
+         "its text (stand-in notify-send)", nc[-1:])
+    t.ok(not MA.notify([{"title": "X", "installed": "1", "new": None}]) and
+         len(fx.calls("notify-send")) == calls_before + 1, "only can't-check rows: no notification")
+    os.environ["CLAUDECODE"] = "1"
+    t.ok(MA.sync({"enabled": False})["refused"] and os.path.exists(os.path.join(ud, MA.TIMER)),
+         "from a Claude session: refused, nothing touched")
+    del os.environ["CLAUDECODE"]
+    r = subprocess.run([sys.executable, os.path.join(REPO, "run.py"), "--maker-updates", "--check", "--notify"],
+                       capture_output=True, text=True, env=fx.env(), timeout=60)
+    t.ok(r.returncode == 0 and "Automatic updates are off" in r.stdout and
+         not os.path.exists(os.path.join(ud, MA.TIMER)) and MA.TIMER not in user_sd().get("enabled", []),
+         "the timer's run with automatic updates off: removes itself, asks nobody", r.stdout + r.stderr)
+
+    # ---------------------------------------------------------------- the Gaming tab's real list
+    secs = P.gaming(P.GAMING)
+    t.eq(P.gaming_problems(secs, real), [], "every Gaming entry exists and has its checked date")
+    t.eq([s_["name"] for s_ in secs], ["Launchers & stores", "Recording & streaming", "Performance & monitoring",
+                                       "Mice, keyboards & RGB", "Mods & tools", "Voice & remote play"], "sections")
+    allg = {i for s_ in secs for i in s_["programs"]}
+    t.ok({"steam", "heroic", "lutris", "obs", "gpu-screen-recorder", "discord", "teamspeak", "mumble", "parsec",
+          "moonlight", "sunshine", "protonup-qt", "bottles", "protontricks", "mangohud", "openrgb", "curseforge",
+          "prism", "lact", "piper", "goverlay", "gamescope"} <= allg, "the user's native list")
+    t.ok(not allg & {"nexus-mods", "battlenet", "riot", "epic"}, "nothing that is not made for this system")
+    t.eq(ids["teamspeak"]["route"].get("verified"), False, "TeamSpeak's Flathub build is said to be a community one")
+    t.eq(ids["discord"]["route"]["version"]["from"], "redirect", "Discord: its version from the official address")
+
+    # ---------------------------------------------------------------- M-150: curated program:<id> in featured.json
+    from nfua_install import catalog
+    old_prog_env = os.environ.get("NFUA_INSTALL_PROGRAMS")
+    os.environ["NFUA_INSTALL_PROGRAMS"] = P.FILE
+    try:
+        real_cats = {c["id"]: c for c in catalog.load(with_details=False, path=catalog.FILE)}
+    finally:
+        if old_prog_env is None:
+            os.environ.pop("NFUA_INSTALL_PROGRAMS", None)
+        else:
+            os.environ["NFUA_INSTALL_PROGRAMS"] = old_prog_env
+    inet_ids = [a.get("program_id") for a in real_cats["internet"]["apps"][:6]]
+    t.eq(inet_ids, ["chrome", "firefox", "brave", "chromium", "discord", "telegram"],
+         "M-150: Internet category starts with Chrome, Firefox, Brave, Chromium, Discord, Telegram", inet_ids)
+    t.ok("vscode" in [a.get("program_id") for a in real_cats["system"]["apps"]],
+         "M-150: VS Code is in System tools (Tools pill)")
+    t.ok("spotify" in [a.get("program_id") for a in real_cats["video"]["apps"]],
+         "M-150: Spotify is in Video, audio and streaming")
+    feat_mix = os.path.join(W, "featured-prog.json")
+    with open(feat_mix, "w") as f:
+        json.dump({
+            "format": 1,
+            "curated": [],
+            "categories": [
+                {"id": "internet", "name": "Internet", "packages": [
+                    "program:chatter", "program:painter", "program:streampro", "streamstudio", "program:missingprog"]},
+            ],
+        }, f)
+    mix_cats = catalog.load(with_details=True, path=feat_mix)
+    mix_apps = mix_cats[0]["apps"]
+    t.eq([a.get("program_id") or a["name"] for a in mix_apps], ["chatter", "painter", "streampro", "streamstudio"],
+         "M-150: catalog.load resolves program:<id> entries alongside archive packages")
+    t.eq([a["source"] for a in mix_apps], ["Official", "Flathub", "Archive", "Archive"],
+         "M-150: program:<id> entries carry Official/Flathub/Archive badges")
+    t.eq([x["name"] for x in mix_cats[0]["left_out"]], ["program:missingprog"],
+         "M-150: unknown program:<id> reported in left_out")
+
+    # ---------------------------------------------------------------- the command line
+    def cli(*args):
+        return subprocess.run([sys.executable, os.path.join(REPO, "run.py")] + list(args), capture_output=True,
+                              text=True, env=fx.env(), timeout=60)
+    r = cli("--search", "stream")
+    lines = r.stdout.splitlines()
+    t.ok(r.returncode == 0 and lines[0] == "Programs:" and "Stream Studio" in lines[1], "--search: programs on top",
+         r.stdout)
+    t.ok("Apps:" in lines and "Stream Studio (streamstudio)" in r.stdout and
+         r.stdout.index("Apps:") < r.stdout.index("Developer packages (1):"), "then apps, developer packages last",
+         r.stdout)
+    r = cli("--search", "stream", "--json")
+    rows = json.loads(r.stdout)
+    t.eq([(x["name"], x["kind"]) for x in rows], [("streamstudio", "app"), ("libstream0", "developer")],
+         "--search --json: apps first, each row's kind")
+    r = cli("--programs", "chatter", "--json")
+    d = json.loads(r.stdout)
+    t.ok(r.returncode == 0 and d[0]["id"] == "chatter" and d[0]["via"] == "deb", "--programs --json", d)
+    t.eq(cli("--programs", "nothing-here").returncode, 1, "--programs with no match: exit 1")
+    r = cli("--gaming", "--json")
+    d = json.loads(r.stdout)
+    t.ok(r.returncode == 0 and [s_["id"] for s_ in d] == ["launchers", "voice"] and
+         d[1]["programs"][0]["id"] == "chatter", "--gaming --json (stand-in list)", d)
+    r = cli("--maker-updates")
+    t.ok(r.returncode == 0 and "No newer version found" in r.stdout and "not checked yet" not in r.stdout,
+         "--maker-updates: the saved result of the last check (no network)", r.stdout)
+    r = subprocess.run([sys.executable, os.path.join(REPO, "run.py"), "--maker-updates", "--check"],
+                       capture_output=True, text=True, env=fx.env(CLAUDECODE="1"), timeout=60)
+    t.ok(r.returncode == 4 and "automation session" in r.stderr, "--maker-updates --check: refused from automation", r.stderr)
+finally:
+    srv.shutdown()
+    fixture.remove(W)
+sys.exit(t.finish())

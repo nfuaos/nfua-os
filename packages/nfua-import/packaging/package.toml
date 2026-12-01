@@ -1,0 +1,25 @@
+# packaging/package.toml of Import photos and videos (contract K2, nfua_common 0.2.42). Staged by
+# `install.py --system --destdir DIR`. Check: python3 -m nfua_common.packaging check <repo>
+# Depends from the code: PyQt6 (QtCore / QtGui / QtWidgets) and the library; phones, cameras and
+# cards are read with the `gio` command (libglib2.0-bin) through GVfs. Recommends: the GVfs back ends
+# (MTP, AFC, gphoto2), notify-send for the end-of-import notification. ionice (util-linux, essential)
+# is not listed. No hotkey, no autostart.
+[package]
+name = "nfua-import"
+summary = "Import photos and videos from a phone, camera or memory card"
+description = """Copies new photos and videos from a phone, a camera or a memory card into Pictures \
+and Videos, grouped by date, without duplicates: it remembers what was imported from each device, \
+checks every copy and only then deletes from the device when asked to.
+
+Devices come through GVfs (MTP phones, AFC, gphoto2 cameras) or as a mounted card; the menu entry \
+is offered for camera folders. A dry run (--plan) shows what an import would do."""
+section = "graphics"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-pyqt6", "libglib2.0-bin"]
+recommends = ["gvfs-backends", "libnotify-bin"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"
+main = "nfua_import/__init__.py"

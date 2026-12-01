@@ -1,0 +1,21 @@
+# nfua-cursors: K2 package description (nfua-iso's reader; plan 2.3 step 5). The staged files come from
+# `install.py --system --destdir DIR`: both themes built from artwork/ at package build time.
+[package]
+name = "nfua-cursors"
+summary = "NFUA Cursors mouse pointer themes"
+description = """The default mouse pointer themes of NFUA OS: NFUA Cursors (a white arrow with a crisp \
+black outline) and NFUA Cursors Dark (a black arrow with a white outline), each with 23 shapes drawn \
+at 11 sizes from 24 to 96 pixels, animated busy pointers and the alias names the toolkits and older \
+programs ask for.
+
+The themes are installed in /usr/share/icons, where every program finds them. Installing the package \
+does not change the pointer theme in use; the NFUA OS session picks NFUA Cursors by default."""
+section = "x11"
+architecture = "all"
+depends = []
+recommends = []
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

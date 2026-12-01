@@ -1,0 +1,11 @@
+# NVIDIA variant (README 7; M4): nfua-os-nvidia depends on all driver packages below so removing
+# the metapackage leaves none behind, while hook 77 and install-step purge all of them together on
+# computers without an active NVIDIA driver.
+nfua-os-nvidia
+nvidia-driver-595-open
+linux-modules-nvidia-595-open-generic
+nvidia-settings
+nvidia-prime
+# VA-API on the NVIDIA driver (M-16): only with the driver; the installer's gpudriver step
+# removes it with the driver (its name matches the NVIDIA rule of hook 77 and gate B)
+nvidia-vaapi-driver

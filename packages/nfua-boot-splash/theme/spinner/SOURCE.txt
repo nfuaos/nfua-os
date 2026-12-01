@@ -1,0 +1,12 @@
+Copyright 2026 NoobFromUA OS: NFUA OS spinner and password-prompt artwork (B2).
+Licence: CC0-1.0
+
+What: throbber-0001.png .. throbber-0060.png (the spinner), bullet.png, entry.png and lock.png
+(the password prompt) — original NFUA OS artwork (approved B2 set). SOURCE.sha256 lists their
+checksums; tests/test_theme.py checks them.
+
+The full licence text: /usr/share/common-licenses/CC0-1.0 on Debian-based systems, or
+https://creativecommons.org/publicdomain/zero/1.0/legalcode. A PNG picture is its own source form.
+
+All three parts of the theme (theme/nfua/ code under The Unlicense; artwork/ and theme/spinner/
+under CC0 1.0) are NFUA OS works; install.py assembles the theme from these three folders.

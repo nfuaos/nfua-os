@@ -1,0 +1,4 @@
+#!/bin/sh
+W=$(dirname "$(dirname "$(realpath "$0")")")
+printf '%s\n' "xdg-email $*" >> "$W/xdg-email.log"
+exit 0

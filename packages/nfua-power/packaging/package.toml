@@ -1,0 +1,23 @@
+# nfua-power: K2 package description (nfua-iso's reader; plan 2.3 step 5, 3.2 power, decision Q6).
+# The staged files come from `install.py --system --destdir DIR`.
+[package]
+name = "nfua-power"
+summary = "Power Options and the power button handler"
+description = """Power Options: power plans, what the power and sleep buttons and the lid do, when
+the display turns off and the computer sleeps, battery saver, and the password on wakeup.
+
+The power button handler is the user unit nfua-power.service, started at sign-in in the NFUA
+session before the other programs and restarted within a second whenever it stops (Restart=always).
+It holds logind's block inhibitor for the power, suspend and hibernate keys and the lid and does
+what Power Options says. While it is not running, logind's own setting for the power key applies.
+The live USB session never sleeps by itself."""
+section = "x11"
+architecture = "all"
+depends = ["python3", "python3-nfua-common", "python3-gi", "gir1.2-glib-2.0", "python3-pyqt6",
+           "libx11-6", "libxi6", "libxext6", "x11-xserver-utils", "systemd", "power-profiles-daemon"]
+recommends = ["upower", "libnotify-bin", "nfua-taskbar", "nfua-osd", "nfua-lockscreen"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

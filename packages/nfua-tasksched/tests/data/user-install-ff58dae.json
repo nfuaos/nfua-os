@@ -1,0 +1,69 @@
+{
+ "base": "ff58dae",
+ "rows": [
+  [
+   [],
+   0,
+   "installed <home>/.local/bin/nfua-tasksched\ninstalled <home>/.local/share/applications/nfua-tasksched.desktop\ninstalled <home>/.local/share/icons/hicolor/16x16/apps/nfua-tasksched.png\ninstalled <home>/.local/share/icons/hicolor/22x22/apps/nfua-tasksched.png\ninstalled <home>/.local/share/icons/hicolor/24x24/apps/nfua-tasksched.png\ninstalled <home>/.local/share/icons/hicolor/32x32/apps/nfua-tasksched.png\ninstalled <home>/.local/share/icons/hicolor/48x48/apps/nfua-tasksched.png\ninstalled <home>/.local/share/icons/hicolor/64x64/apps/nfua-tasksched.png\ninstalled <home>/.local/share/icons/hicolor/96x96/apps/nfua-tasksched.png\ninstalled <home>/.local/share/icons/hicolor/128x128/apps/nfua-tasksched.png\ninstalled <home>/.local/share/icons/hicolor/256x256/apps/nfua-tasksched.png\n",
+   {
+    ".config/nfua/tasksched/install-state.json": "present",
+    ".local/bin/nfua-tasksched": "x 0fccfc3bce4fdca68a4e1540cbb592bbedfd2798decc343d849d8fa507e4df52",
+    ".local/share/applications/mimeinfo.cache": "present",
+    ".local/share/applications/nfua-tasksched.desktop": "- c481a37d3adea391a2e6eb19a5edbb7a3bedfc5b04dfa3e73bb775f7a8281f98",
+    ".local/share/icons/hicolor/128x128/apps/nfua-tasksched.png": "- 36d9b28a6e5842b0757ec2986135063c0546d0ea7d4975b5bee19a862901fff9",
+    ".local/share/icons/hicolor/16x16/apps/nfua-tasksched.png": "- 8e27632bbd7c9665aa956836aab31f497b87dda5cef5738617ebbed8163c10ec",
+    ".local/share/icons/hicolor/22x22/apps/nfua-tasksched.png": "- 42b92b858db945216cfa9b6c4f92ca947a1e14ea8b26bd9ed4bb488f00b3ff40",
+    ".local/share/icons/hicolor/24x24/apps/nfua-tasksched.png": "- 46b1872f0aa7449be411b43a807a19bb7a2c6c9f463c0fbeee3b1d84691a2dc4",
+    ".local/share/icons/hicolor/256x256/apps/nfua-tasksched.png": "- 32dfb6ad2edf477882c72f124047de1020861a8e9a4eb4231d1984c2e9db7de6",
+    ".local/share/icons/hicolor/32x32/apps/nfua-tasksched.png": "- 51edd6fb8c254bd75c2781eba769a78b086eec2de6831ec4e911806379bae520",
+    ".local/share/icons/hicolor/48x48/apps/nfua-tasksched.png": "- 31958caaed881471f9b5af29fc839da32dc54a52e89d4592953ffc5f1976f561",
+    ".local/share/icons/hicolor/64x64/apps/nfua-tasksched.png": "- 8a9cc8bab9a2c0108298ba2134db474a8e384612422b31d0ed4242d8f9a3f19e",
+    ".local/share/icons/hicolor/96x96/apps/nfua-tasksched.png": "- 8b4d4f8cae88828719eeca9d876e98845d21447a08a31ba155983f8f96439249",
+    ".local/share/icons/hicolor/icon-theme.cache": "present"
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {\n  \"<home>/.local/bin/nfua-tasksched\": \"installed\",\n  \"<home>/.local/share/applications/nfua-tasksched.desktop\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/16x16/apps/nfua-tasksched.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/22x22/apps/nfua-tasksched.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/24x24/apps/nfua-tasksched.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/32x32/apps/nfua-tasksched.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/48x48/apps/nfua-tasksched.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/64x64/apps/nfua-tasksched.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/96x96/apps/nfua-tasksched.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/128x128/apps/nfua-tasksched.png\": \"installed\",\n  \"<home>/.local/share/icons/hicolor/256x256/apps/nfua-tasksched.png\": \"installed\"\n }\n}\n",
+   {
+    ".config/nfua/tasksched/install-state.json": "present",
+    ".local/bin/nfua-tasksched": "x 0fccfc3bce4fdca68a4e1540cbb592bbedfd2798decc343d849d8fa507e4df52",
+    ".local/share/applications/mimeinfo.cache": "present",
+    ".local/share/applications/nfua-tasksched.desktop": "- c481a37d3adea391a2e6eb19a5edbb7a3bedfc5b04dfa3e73bb775f7a8281f98",
+    ".local/share/icons/hicolor/128x128/apps/nfua-tasksched.png": "- 36d9b28a6e5842b0757ec2986135063c0546d0ea7d4975b5bee19a862901fff9",
+    ".local/share/icons/hicolor/16x16/apps/nfua-tasksched.png": "- 8e27632bbd7c9665aa956836aab31f497b87dda5cef5738617ebbed8163c10ec",
+    ".local/share/icons/hicolor/22x22/apps/nfua-tasksched.png": "- 42b92b858db945216cfa9b6c4f92ca947a1e14ea8b26bd9ed4bb488f00b3ff40",
+    ".local/share/icons/hicolor/24x24/apps/nfua-tasksched.png": "- 46b1872f0aa7449be411b43a807a19bb7a2c6c9f463c0fbeee3b1d84691a2dc4",
+    ".local/share/icons/hicolor/256x256/apps/nfua-tasksched.png": "- 32dfb6ad2edf477882c72f124047de1020861a8e9a4eb4231d1984c2e9db7de6",
+    ".local/share/icons/hicolor/32x32/apps/nfua-tasksched.png": "- 51edd6fb8c254bd75c2781eba769a78b086eec2de6831ec4e911806379bae520",
+    ".local/share/icons/hicolor/48x48/apps/nfua-tasksched.png": "- 31958caaed881471f9b5af29fc839da32dc54a52e89d4592953ffc5f1976f561",
+    ".local/share/icons/hicolor/64x64/apps/nfua-tasksched.png": "- 8a9cc8bab9a2c0108298ba2134db474a8e384612422b31d0ed4242d8f9a3f19e",
+    ".local/share/icons/hicolor/96x96/apps/nfua-tasksched.png": "- 8b4d4f8cae88828719eeca9d876e98845d21447a08a31ba155983f8f96439249",
+    ".local/share/icons/hicolor/icon-theme.cache": "present"
+   }
+  ],
+  [
+   [
+    "--undo"
+   ],
+   0,
+   "removed <home>/.local/bin/nfua-tasksched\nremoved <home>/.local/share/applications/nfua-tasksched.desktop\nremoved <home>/.local/share/icons/hicolor/16x16/apps/nfua-tasksched.png\nremoved <home>/.local/share/icons/hicolor/22x22/apps/nfua-tasksched.png\nremoved <home>/.local/share/icons/hicolor/24x24/apps/nfua-tasksched.png\nremoved <home>/.local/share/icons/hicolor/32x32/apps/nfua-tasksched.png\nremoved <home>/.local/share/icons/hicolor/48x48/apps/nfua-tasksched.png\nremoved <home>/.local/share/icons/hicolor/64x64/apps/nfua-tasksched.png\nremoved <home>/.local/share/icons/hicolor/96x96/apps/nfua-tasksched.png\nremoved <home>/.local/share/icons/hicolor/128x128/apps/nfua-tasksched.png\nremoved <home>/.local/share/icons/hicolor/256x256/apps/nfua-tasksched.png\n",
+   {
+    ".local/share/applications/mimeinfo.cache": "present"
+   }
+  ],
+  [
+   [
+    "--status"
+   ],
+   0,
+   "{\n \"files\": {}\n}\n",
+   {
+    ".local/share/applications/mimeinfo.cache": "present"
+   }
+  ]
+ ]
+}

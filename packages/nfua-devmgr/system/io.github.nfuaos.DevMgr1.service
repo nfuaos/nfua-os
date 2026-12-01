@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=io.github.nfuaos.DevMgr1
+Exec=/usr/bin/python3 -I -B /usr/local/libexec/nfua-devmgr/nfua-devmgr-helper
+User=root

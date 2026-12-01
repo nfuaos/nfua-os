@@ -1,0 +1,23 @@
+# nfua-session: K2 package description (nfua-iso's reader; plan 2.3 step 5).
+[package]
+name = "nfua-session"
+summary = "NFUA OS desktop session and system defaults"
+description = """The NFUA OS desktop session: the session entry of the login screen (NFUA OS, \
+desktop name NFUA), the session's own settings folder /etc/xdg/xdg-nfua with the window \
+manager, look, session and keyboard shortcut defaults, the desktop's default programs, the \
+Open / Save dialog choice of the desktop portal, the media player's system defaults and the \
+early sign-in step that picks the Low-RAM start set on computers with 4.5 GiB of memory or less.
+
+The plain Xfce session stays available and keeps its own defaults."""
+section = "x11"
+architecture = "all"
+depends = ["xfce4-session", "xfwm4", "xfconf", "xfce4-settings", "python3",
+           "x11-utils", "xdg-utils", "libglib2.0-bin"]
+recommends = ["nfua-lockscreen", "nfua-startup", "nfua-theme", "nfua-cursors", "nfua-filedialog",
+              "mpv", "xdg-desktop-portal-gtk", "fonts-liberation", "fonts-cascadia-code",
+              "adwaita-icon-theme", "arc-theme"]
+suggests = []
+conflicts = []
+replaces = []
+provides = []
+version = "auto"

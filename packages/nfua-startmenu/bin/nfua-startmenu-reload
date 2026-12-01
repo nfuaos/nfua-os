@@ -1,0 +1,6 @@
+#!/bin/bash
+# Reload the resident Start menu: its own --restart (nfua_common restart: quit, wait, start the fixed
+# user unit nfua-startmenu with the session's environment, wait until it answers). Installed by
+# install.py as ~/.local/bin/nfua-startmenu-reload (a link to this file; the old name a link to that).
+here=$(dirname "$(realpath "$0")")
+exec /usr/bin/python3 "$here/../nfua-startmenu.py" --restart "$@"

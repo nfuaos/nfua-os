@@ -1,0 +1,40 @@
+{
+ "_about": "NFUA Cursors: one entry per shape (its source is artwork/<variant>/<shape>.svg). hotspot: 'tip' = the top row's leftmost solid pixel, 'top' = the middle of the top row, 'bottom-left' = the bottom row's leftmost solid pixel, [x, y] = a point on the 24-unit grid (scaled, rounded down). hotspot_clear: the hot spot may sit on a see-through pixel (the middle of the busy ring). frames: an animation (count pictures, delay ms each; the 'spin' group turns a full circle). aliases: further names that link to the shape. styles: shapes drawn in more than one way (the busy cursors); each style names its source and may change hotspot / hotspot_clear; busy_style picks the default (build.py --busy-style).",
+ "themes": {
+  "light": {"dir": "NFUA-Cursors", "name": "NFUA Cursors", "comment": "White arrow with a black outline (free, CC0 1.0)"},
+  "dark": {"dir": "NFUA-Cursors-Dark", "name": "NFUA Cursors Dark", "comment": "Black arrow with a white outline (free, CC0 1.0)"}
+ },
+ "accent": "#0078d7",
+ "busy_style": "grid",
+ "grid": 24,
+ "sizes": [24, 30, 32, 36, 40, 42, 48, 56, 64, 72, 96],
+ "outline": {"24": 1, "30": 1, "32": 1, "36": 1, "40": 1, "42": 1, "48": 2, "56": 2, "64": 2, "72": 2, "96": 3},
+ "cursors": {
+  "default": {"hotspot": "tip", "aliases": ["left_ptr", "arrow", "top_left_arrow", "left_arrow", "X_cursor", "dnd-move"]},
+  "pointer": {"hotspot": "top", "aliases": ["hand", "hand1", "hand2", "pointing_hand", "e29285e634086352946a0e7090d73106", "9d800788f1b08800ae810202380a0822"]},
+  "text": {"hotspot": [11.5, 12], "aliases": ["xterm", "ibeam"]},
+  "vertical-text": {"hotspot": [12, 11.5], "aliases": []},
+  "wait": {"frames": {"count": 24, "delay": 40}, "aliases": ["watch", "0426c94ea35c87780ff01dc239897213"],
+           "styles": {"grid": {"source": "wait-grid", "hotspot": [12, 12]},
+                      "ring": {"source": "wait-ring", "hotspot": [12, 12], "hotspot_clear": true}}},
+  "progress": {"hotspot": "tip", "frames": {"count": 24, "delay": 40}, "aliases": ["left_ptr_watch", "half-busy", "00000000000000020006000e7e9ffc3f", "08e8e1c95fe2fc01f976f1e063a24ccd", "3ecb610c1bf2410f44200f48c40d3599"],
+               "styles": {"grid": {"source": "progress-grid"}, "ring": {"source": "progress-ring"}}},
+  "help": {"hotspot": "tip", "aliases": ["question_arrow", "whats_this", "left_ptr_help", "5c6cd98b3f3ebcb1f9c7f1c204630408", "d9ce0ab605698f320427677b6044e0fb"]},
+  "crosshair": {"hotspot": [11.5, 11.5], "aliases": ["cross", "tcross", "cross_reverse", "diamond_cross"]},
+  "move": {"hotspot": [12, 12], "aliases": ["fleur", "all-scroll", "size_all", "all-resize", "4498f0e0c1937ffe01fd06f973665830", "9081237383d90e509aa00f00170e968f"]},
+  "not-allowed": {"hotspot": [12, 12], "aliases": ["crossed_circle", "no-drop", "forbidden", "circle", "dnd-none", "dnd-no-drop", "03b6e0fcb3499374a867c041f52298f0"]},
+  "grab": {"hotspot": [12, 13], "aliases": ["openhand", "5aca4d189052212118709018842178c0", "9141b49c8149039304290b508d208c40"]},
+  "grabbing": {"hotspot": [12, 14], "aliases": ["closedhand", "208530c400c041818281048008011002"]},
+  "copy": {"hotspot": "tip", "aliases": ["dnd-copy", "1081e37283d90000800003c07f3ef6bf", "6407b0e94181790501fd1e167b474872", "b66166c04f8c3109214a4fbd64a50fc8"]},
+  "alias": {"hotspot": "tip", "aliases": ["link", "dnd-link", "3085a0e285430894940527032f8b26df", "640fb0e74195791501fd1ed57b41487f", "a2a266d0498c3104214a47bd64ab0fc8"]},
+  "context-menu": {"hotspot": "tip", "aliases": ["dnd-ask"]},
+  "cell": {"hotspot": [12, 12], "aliases": ["plus"]},
+  "zoom-in": {"hotspot": [10, 10], "aliases": ["zoom_in"]},
+  "zoom-out": {"hotspot": [10, 10], "aliases": ["zoom_out"]},
+  "ew-resize": {"hotspot": [12, 12], "aliases": ["col-resize", "sb_h_double_arrow", "h_double_arrow", "size_hor", "split_h", "e-resize", "w-resize", "left_side", "right_side", "028006030e0e7ebffc7f7070c0600140", "14fef782d02440884392942c11205230", "043a9f68147c53184671403ffa811cc5"]},
+  "ns-resize": {"hotspot": [12, 12], "aliases": ["row-resize", "sb_v_double_arrow", "v_double_arrow", "size_ver", "split_v", "n-resize", "s-resize", "top_side", "bottom_side", "00008160000006810000408080010102", "2870a09082c103050810ffdffffe0204", "c07385c7190e701020ff7ffffd08103c"]},
+  "nwse-resize": {"hotspot": [12, 12], "aliases": ["bd_double_arrow", "size_fdiag", "nw-resize", "se-resize", "top_left_corner", "bottom_right_corner", "c7088f0f3e6c8088236ef8e1e3e70000", "38c5dff7c7b8962045400281044508d2"]},
+  "nesw-resize": {"hotspot": [12, 12], "aliases": ["fd_double_arrow", "size_bdiag", "ne-resize", "sw-resize", "top_right_corner", "bottom_left_corner", "fcf1c3c7cd4491d801f1e1c78f100000", "50585d75b494802d0151028115016902"]},
+  "pencil": {"hotspot": "bottom-left", "aliases": []}
+ }
+}

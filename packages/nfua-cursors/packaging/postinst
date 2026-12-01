@@ -1,0 +1,8 @@
+# register NFUA-Cursors and NFUA-Cursors-Dark as x-cursor-theme alternatives (above Adwaita's 90)
+if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-deconfigure" ] || [ "$1" = "abort-remove" ]; then
+    mkdir -p /usr/share/icons/default
+    update-alternatives --install /usr/share/icons/default/index.theme \
+        x-cursor-theme /usr/share/icons/NFUA-Cursors/cursor.theme 120
+    update-alternatives --install /usr/share/icons/default/index.theme \
+        x-cursor-theme /usr/share/icons/NFUA-Cursors-Dark/cursor.theme 110
+fi

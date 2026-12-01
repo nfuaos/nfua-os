@@ -1,0 +1,6 @@
+# nfua-restore postinst (K2 sh fragment): ensure /var/lib/nfua-restore/snapshots (e.g. @restore)
+# stays root-only (0700) so snapshot trees holding /etc/shadow and setuid binaries cannot be traversed.
+if [ "$1" = configure ] && [ -d "${DPKG_ROOT:-}/var/lib/nfua-restore/snapshots" ]; then
+    chown 0:0 "${DPKG_ROOT:-}/var/lib/nfua-restore/snapshots" || true
+    chmod 0700 "${DPKG_ROOT:-}/var/lib/nfua-restore/snapshots" || true
+fi
