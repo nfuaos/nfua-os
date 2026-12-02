@@ -1286,8 +1286,12 @@ def main():
         pump.start(20)
         log("event dispatcher %s: pumping GLib" % disp)
     if c["numlock"]:
-        import xkb
-        xkb.set_numlock(x, True)
+        try:
+            import xkb
+            ok, how = xkb.enable_numlock(x)
+            log("numlock: %s (%s)" % ("on" if ok else "not set", how))
+        except Exception as e:  # noqa: BLE001
+            log("numlock: skipped (%s)" % e)
     g = ldm.Greeter()
     ctl = Controller(app, c, scale, x, g, ldm)
     ctl.connect()

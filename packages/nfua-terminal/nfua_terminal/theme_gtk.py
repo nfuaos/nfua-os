@@ -76,6 +76,9 @@ def resolve_mono_font(setting_family="default", setting_size=11):
 def build_css(colors, ui_font_family="sans-serif", smooth=True):
     """Build GTK 3 CSS string matching NFUA Dark/Light palette + accent colour."""
     fam = (ui_font_family or "sans-serif").replace("\\", "").replace('"', "")
+    is_light = colors.get("mode") == "light"
+    valid_fg = "#107c10" if is_light else "#3fb950"
+    typo_fg = "#9a6700" if is_light else "#e5a93c"
     return f"""
     window.nfua-terminal-window,
     dialog.nfua-dialog {{
@@ -245,6 +248,70 @@ def build_css(colors, ui_font_family="sans-serif", smooth=True):
     .nfua-about-divider {{
         background-color: {colors["line"]};
         min-height: 1px;
+    }}
+    .nfua-ghost-text {{
+        color: {colors["text_dim"]};
+        opacity: 0.58;
+        background-color: transparent;
+    }}
+    .nfua-suggest-popup {{
+        background-color: {colors["pane"]};
+        color: {colors["text"]};
+        border: 1px solid {colors["border"]};
+        border-radius: 4px;
+        padding: 4px;
+    }}
+    .nfua-suggest-header {{
+        padding: 2px 6px 4px 6px;
+        border-bottom: 1px solid {colors["line"]};
+        font-size: 8.5pt;
+    }}
+    .nfua-suggest-status-valid {{
+        color: {valid_fg};
+    }}
+    .nfua-suggest-status-typo {{
+        color: {typo_fg};
+    }}
+    .nfua-suggest-status-unknown {{
+        color: {colors["critical"]};
+    }}
+    .nfua-suggest-row {{
+        padding: 3px 6px;
+        border-radius: 3px;
+        background-color: transparent;
+    }}
+    .nfua-suggest-row:hover {{
+        background-color: {colors["hover"]};
+    }}
+    .nfua-suggest-row-selected {{
+        background-color: {colors["accent_text_bg"]};
+        color: {colors["accent_text"]};
+    }}
+    .nfua-suggest-row-selected .nfua-suggest-cmd,
+    .nfua-suggest-row-selected .nfua-suggest-desc {{
+        color: {colors["accent_text"]};
+    }}
+    .nfua-suggest-cmd {{
+        font-weight: 600;
+        color: {colors["text"]};
+    }}
+    .nfua-suggest-desc {{
+        color: {colors["text_dim"]};
+        font-size: 8.5pt;
+    }}
+    .nfua-suggest-badge {{
+        background-color: {colors["bar"]};
+        color: {colors["text_dim"]};
+        border: 1px solid {colors["border"]};
+        border-radius: 3px;
+        padding: 0px 4px;
+        font-size: 7.5pt;
+    }}
+    .nfua-suggest-footer {{
+        color: {colors["text_dim"]};
+        font-size: 7.5pt;
+        padding: 3px 6px 1px 6px;
+        border-top: 1px solid {colors["line"]};
     }}
     """
 

@@ -160,8 +160,32 @@ t.eq(win.status()["step"], "look", "Next goes to Look")
 t.ok(win.tiles[PASS].isChecked() and not win.tiles[OTHER].isChecked(), "the current mode's tile is ticked")
 t.ok(any(sw.isChecked() and sw.colour == "#0078d7" for sw in win.swatches), "the current accent is ticked")
 t.eq(sorted(win.style_cards), ["classic", "modern"], "only Classic Desktop and Modern Centered cards exist (no dock)")
+t.ok("Classic 2-column Start menu" in win.style_cards["classic"].sub_
+     and "Modern Grid Start menu" in win.style_cards["modern"].sub_,
+     "R36: style card subtitles clearly reflect paired Start menu layouts",
+     (win.style_cards["classic"].sub_, win.style_cards["modern"].sub_))
+t.ok("Personalisation" in win.style_cards["classic"].toolTip()
+     and "Personalisation" in win.style_cards["modern"].toolTip()
+     and "Personalisation" in win.desktop_style_hint.text(),
+     "R36: tooltips and hint explain mix & match in Settings -> Personalisation -> Start")
+t.ok(win.style_cards["classic"].grab().toImage() != win.style_cards["modern"].grab().toImage(),
+     "R36: Classic Desktop and Modern Centered cards render distinct desktop + Start menu previews")
 t.ok(not hasattr(win, "preset") and not win.look_note.isVisible(), "Studio preset dropdown and helper text removed")
 t.ok(win.folder_tiles["classic"].isChecked() and not win.folder_tiles["esports"].isChecked(), "Classic folder style ticked")
+t.eq(win.folder_style_label.text(), "Icon & folder style", "R15: heading clarifies Icon & folder style")
+t.ok("Settings icons" in win.folder_tiles["classic"].toolTip() and "Settings icons" in win.folder_tiles["esports"].toolTip(),
+     "R15: folder style tiles explain both folder and Settings icons in tooltip")
+t.ok(6 <= win.folder_tiles["classic"].border_radius <= 8 and win.folder_tiles["esports"].border_radius == 0,
+     "R15: Classic/Rounded button is rounded (6-8 px) while Esports button is sharp square (0 px)")
+classic_img = win.folder_tiles["classic"].grab().toImage()
+esports_img = win.folder_tiles["esports"].grab().toImage()
+t.ok(esports_img.pixelColor(0, 0).name() == look.C["tile_line"]
+     and classic_img.pixelColor(0, 0).name() != look.C["accent"],
+     "R15: rendered corner pixels confirm sharp 90-deg Esports corner vs rounded Classic/Rounded corner",
+     (esports_img.pixelColor(0, 0).name(), classic_img.pixelColor(0, 0).name(), look.C["tile_line"], look.C["accent"]))
+if win.wp_cards:
+    t.eq(list(win.wp_cards)[0], "nfua-crimson-chevron-4k", "R16: Crimson Chevron is first wallpaper card")
+    t.ok(win.wp_cards["nfua-crimson-chevron-4k"].isChecked(), "R16: Crimson Chevron is checked by default")
 t.ok(win.corner_btns[0].isChecked() and sorted(win.corner_btns) == [0, 4, 8, 12], "Square (0 px) corners ticked")
 shot("2-look")
 win.pick_mode(OTHER)
@@ -194,7 +218,9 @@ lc = win.look_choice()
 t.eq((lc["mode"], lc["accent"], lc["style"], lc["folder_icons"], lc["corner_radius"]),
      (OTHER, "#e81123", "modern", "esports", 8), "the look choice")
 t.eq(W1.read("studio.json")["applied"], [], "nothing is applied before Finish")
-t.ok(W1.read("explorer.json") is None and W1.read("frames.json") is None, "folder_icons/corner_radius untouched before Finish")
+t.ok(W1.read("startmenu.json") is None and W1.read("explorer.json") is None
+     and W1.read("settings.json") is None and W1.read("frames.json") is None,
+     "startmenu/folder_icons/icon_style/corner_radius untouched before Finish")
 win.next()
 
 # ---------------------------------------------------------------- step 3
@@ -217,7 +243,9 @@ until(lambda: "Layouts for every sign-in" in dlg.findChild(appmod.QTextEdit).toP
 txt = dlg.findChild(appmod.QTextEdit).toPlainText()
 t.ok("Layouts for every sign-in: us,ua" in txt and "Switch key: Alt+Shift" in txt, "the plan names the keyboard")
 t.ok("mode" in txt and "frames" in txt, "the plan names the look's parts (Studio's dry run)")
-t.ok("folder_icons=esports" in txt and "corner_radius=8" in txt, "the plan names folder_icons and corner_radius")
+t.ok("layout=modern" in txt and "Modern Grid" in txt
+     and "folder_icons=esports" in txt and "icon_style=sharp" in txt and "corner_radius=8" in txt,
+     "the plan names startmenu layout, folder_icons, icon_style, and corner_radius")
 t.ok("mangohud" in txt, "the plan names App Installer's packages")
 spin(200)
 hidden.shot(os.path.join(SHOTS, "3-plan-%s.png" % PASS), int(dlg.winId()))
@@ -238,7 +266,10 @@ t.eq(W1.read("xkb.json")["layout"], "us,ua", "and used in the session")
 st = W1.read("studio.json")
 t.eq((st["parts"]["mode"]["apps"], st["parts"]["frames"]["accent_color"], len(st["applied"])),
      (OTHER, "#e81123", 1), "look applied through Studio in one go")
+t.eq((W1.read("startmenu.json") or {}).get("layout"), "modern",
+     "R36: Finish applied Modern Grid Start menu (layout=modern)")
 t.eq((W1.read("explorer.json") or {}).get("folder_icons"), "esports", "Finish applied Esports folder style")
+t.eq((W1.read("settings.json") or {}).get("icon_style"), "sharp", "R15: Finish applied Settings icon_style=sharp")
 t.eq((W1.read("frames.json") or {}).get("corner_radius"), 8, "Finish applied Medium (8 px) window corners")
 t.eq((W1.read("install-opened.json") or {}).get("args"), ["--page", "extras"], "App Installer opened on its page")
 texts = " ".join(lb.text() for i in range(win.done_box.count())
@@ -260,6 +291,35 @@ t.ok(win.status()["restore"]["created"] == "20261129-000001" and not win.restore
 win.next()
 spin(200)
 t.ok(not win.isVisible(), "Get started closes the window")
+
+# ---------------------------------------------------------------- R36: Modern -> Classic switch in UI
+W_MOD = world.World(
+    xkb={"model": "pc105", "layout": "us", "variant": "", "options": ""},
+    studio={"presets": ["NFUA default"],
+            "parts": {"mode": {"apps": PASS, "shell": PASS},
+                      "frames": {"accent_color": "#0078d7", "accent_border": False,
+                                 "button_layout": "O|HMC", "title_alignment": "left"},
+                      "taskbar": {"style": "modern", "alignment": "center", "accent": False}},
+            "applied": []},
+    startmenu={"layout": "modern"},
+).apply()
+world.clear_home_state()
+app, win = new_window()
+win.next()
+t.ok(win.style_cards["modern"].isChecked() and not win.style_cards["classic"].isChecked(),
+     "R36: when system is Modern Centered, Modern Centered card starts checked")
+win.style_cards["classic"].click()
+t.eq(win.look_choice(), {"style": "classic"},
+     "R36: clicking Classic Desktop from Modern produces look_choice style=classic")
+win.next()
+win.next()
+until(lambda: win.status()["step"] == "done", 30)
+t.ok(win.result and win.result["ok"], "R36: Modern -> Classic Finish succeeded")
+t.eq((W_MOD.read("studio.json")["parts"].get("taskbar") or {}).get("alignment"), "left",
+     "R36: Modern -> Classic applied classic left taskbar via Studio")
+t.eq((W_MOD.read("startmenu.json") or {}).get("layout"), "classic",
+     "R36: Modern -> Classic applied nfua-startmenu --set layout=classic")
+win.close()
 
 # ---------------------------------------------------------------- skipping
 W2 = world.World().apply()

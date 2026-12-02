@@ -39,6 +39,14 @@ _SWCATALOG_ROOTS = ("/var/cache/swcatalog/icons", "/var/lib/swcatalog/icons", "/
 _MEM_FALLBACK = {}
 _NEG_LOCK = threading.Lock()
 _NEG_CACHE = set()
+_IDX_LOCK = threading.Lock()
+_CAT_MAP_CACHE = {}
+_DESK_DIR_CACHE = {}
+_DESK_ICON_CACHE = {}
+_SW_DIR_CACHE = {}
+_SW_BASE_CACHE = {}
+_FP_ICON_DIRS_CACHE = {}
+_THEME_DIR_CACHE = {}
 
 _ARCHIVE_TO_FLATHUB = {
     "steam-installer": "com.valvesoftware.Steam",
@@ -100,16 +108,28 @@ def _is_valid_flathub_id(appid):
 
 
 def _catalog_flathub_map():
-    merged = dict(_ARCHIVE_TO_FLATHUB)
     try:
+        from nfua_common import paths as _paths
         from nfua_install import catalog
-        meta = (catalog.raw() or {}).get("meta") or {}
+        fpath = _paths.test_env("NFUA_INSTALL_FEATURED") or catalog.FILE
+        st = os.stat(fpath)
+        key = (fpath, st.st_mtime_ns, st.st_size)
+        with _IDX_LOCK:
+            cached = _CAT_MAP_CACHE.get(key)
+        if cached is not None:
+            return cached
+        merged = dict(_ARCHIVE_TO_FLATHUB)
+        meta = (catalog.raw(fpath) or {}).get("meta") or {}
         for pkg, info in meta.items():
             if isinstance(info, dict) and _is_valid_flathub_id(info.get("flathub")):
                 merged[pkg] = info["flathub"]
+        with _IDX_LOCK:
+            if len(_CAT_MAP_CACHE) > 8:
+                _CAT_MAP_CACHE.clear()
+            _CAT_MAP_CACHE[key] = merged
+        return merged
     except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return merged
+        return dict(_ARCHIVE_TO_FLATHUB)
 
 
 def flathub_id_for(pkg_name=None, app_id=None, icon_hint=None, flathub_id=None):
@@ -157,6 +177,18 @@ def clear_negative_cache():
         _NEG_CACHE.clear()
 
 
+def clear_index_cache():
+    """Drop in-memory directory/catalog icon lookup caches (called after installs/updates)."""
+    with _IDX_LOCK:
+        _CAT_MAP_CACHE.clear()
+        _DESK_DIR_CACHE.clear()
+        _DESK_ICON_CACHE.clear()
+        _SW_DIR_CACHE.clear()
+        _SW_BASE_CACHE.clear()
+        _FP_ICON_DIRS_CACHE.clear()
+        _THEME_DIR_CACHE.clear()
+
+
 def cache_dir():
     """Return ~/.cache/nfua/install/icons (respecting XDG_CACHE_HOME / HOME)."""
     try:
@@ -202,36 +234,77 @@ def _theme_dirs(root_prefix=None, home=None):
     return [d for d in dirs if d and os.path.isdir(d)]
 
 
+def _desktop_dir_index(d):
+    """Return mtime-cached (exact_by_low, suffix_dot_by_low) maps of .desktop files in d."""
+    try:
+        mtime = os.stat(d).st_mtime_ns
+    except OSError:
+        return None
+    with _IDX_LOCK:
+        hit = _DESK_DIR_CACHE.get(d)
+        if hit is not None and hit[0] == mtime:
+            return hit[1]
+    exact, dot_suffix = {}, {}
+    try:
+        entries = sorted(os.listdir(d))
+    except OSError:
+        return None
+    for fname in entries:
+        if not fname.endswith(".desktop"):
+            continue
+        full = os.path.join(d, fname)
+        low = fname[:-8].lower()
+        exact.setdefault(low, full)
+        pos = low.find(".")
+        while pos != -1:
+            if pos + 1 < len(low):
+                dot_suffix.setdefault(low[pos + 1:], full)
+            pos = low.find(".", pos + 1)
+    idx = (exact, dot_suffix)
+    with _IDX_LOCK:
+        if len(_DESK_DIR_CACHE) > 64:
+            _DESK_DIR_CACHE.clear()
+        _DESK_DIR_CACHE[d] = (mtime, idx)
+    return idx
+
+
 def _desktop_icon_name(candidates, desktop_dirs):
     """Inspect local .desktop files matching any candidate name/id and return its Icon= value."""
     wanted = [c.lower() for c in candidates if c]
     if not wanted:
         return None
     for d in desktop_dirs:
+        idx = _desktop_dir_index(d)
+        if idx is None:
+            continue
+        exact, dot_suffix = idx
         for cand in wanted:
             for stem in (cand, cand.replace("-", "_")):
-                p = os.path.join(d, stem + ".desktop")
-                if os.path.isfile(p):
+                p = exact.get(stem)
+                if p:
                     ic = _parse_desktop_icon(p)
                     if ic:
                         return ic
-        try:
-            entries = sorted(os.listdir(d))
-        except OSError:
-            continue
-        for fname in entries:
-            if not fname.endswith(".desktop"):
-                continue
-            low = fname[:-8].lower()
-            if any(low == w or low.endswith("." + w) for w in wanted):
-                ic = _parse_desktop_icon(os.path.join(d, fname))
+        for w in wanted:
+            p = exact.get(w) or dot_suffix.get(w)
+            if p:
+                ic = _parse_desktop_icon(p)
                 if ic:
                     return ic
     return None
 
 
 def _parse_desktop_icon(path):
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    with _IDX_LOCK:
+        if key in _DESK_ICON_CACHE:
+            return _DESK_ICON_CACHE[key]
     in_entry = False
+    found = None
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             for raw in f:
@@ -244,10 +317,36 @@ def _parse_desktop_icon(path):
                 if in_entry and line.startswith("Icon="):
                     val = line[5:].strip()
                     if val:
-                        return val
+                        found = val
+                        break
     except OSError:
         return None
-    return None
+    with _IDX_LOCK:
+        if len(_DESK_ICON_CACHE) > 512:
+            _DESK_ICON_CACHE.clear()
+        _DESK_ICON_CACHE[key] = found
+    return found
+
+
+def _theme_dir_files(d):
+    """Return mtime-cached set of file names in a theme icon directory, or None if missing."""
+    try:
+        mtime = os.stat(d).st_mtime_ns
+    except OSError:
+        return None
+    with _IDX_LOCK:
+        hit = _THEME_DIR_CACHE.get(d)
+        if hit is not None and hit[0] == mtime:
+            return hit[1]
+    try:
+        names = set(os.listdir(d))
+    except OSError:
+        return None
+    with _IDX_LOCK:
+        if len(_THEME_DIR_CACHE) > 256:
+            _THEME_DIR_CACHE.clear()
+        _THEME_DIR_CACHE[d] = (mtime, names)
+    return names
 
 
 def _find_in_themes(icon_names, theme_dirs):
@@ -257,22 +356,158 @@ def _find_in_themes(icon_names, theme_dirs):
             continue
         if os.path.isabs(name) and os.path.isfile(name):
             return name
+        has_ext = name.endswith(_THEME_EXTS)
         for base in theme_dirs:
             if os.path.basename(base) == "pixmaps":
+                files = _theme_dir_files(base)
+                if not files:
+                    continue
                 for ext in _THEME_EXTS:
-                    p = os.path.join(base, name + ext if not name.endswith(_THEME_EXTS) else name)
-                    if os.path.isfile(p):
-                        return p
+                    fn = name if has_ext else name + ext
+                    if fn in files:
+                        p = os.path.join(base, fn)
+                        if os.path.isfile(p):
+                            return p
                 continue
             for sz in _THEME_SIZES:
                 sub = os.path.join(base, sz, "apps")
-                if not os.path.isdir(sub):
+                files = _theme_dir_files(sub)
+                if not files:
                     continue
                 for ext in _THEME_EXTS:
-                    p = os.path.join(sub, name + ext if not name.endswith(_THEME_EXTS) else name)
-                    if os.path.isfile(p):
-                        return p
+                    fn = name if has_ext else name + ext
+                    if fn in files:
+                        p = os.path.join(sub, fn)
+                        if os.path.isfile(p):
+                            return p
     return None
+
+
+def _sw_dir_index(sdir):
+    """Return mtime-cached (exact, prefix_us, suffix_us, suffix_dot) lookup maps for *.png in sdir."""
+    try:
+        mtime = os.stat(sdir).st_mtime_ns
+    except OSError:
+        return None
+    with _IDX_LOCK:
+        hit = _SW_DIR_CACHE.get(sdir)
+        if hit is not None and hit[0] == mtime:
+            return hit[1]
+    exact, prefix_us, suffix_us, suffix_dot = {}, {}, {}, {}
+    try:
+        entries = sorted(os.listdir(sdir))
+    except OSError:
+        return None
+    for fname in entries:
+        if not fname.endswith(".png"):
+            continue
+        full = os.path.join(sdir, fname)
+        exact.setdefault(fname, full)
+        stem = fname[:-4]
+        pos = stem.find("_")
+        while pos != -1:
+            if pos > 0:
+                prefix_us.setdefault(stem[:pos], full)
+            if pos + 1 < len(stem):
+                suffix_us.setdefault(stem[pos + 1:], full)
+            pos = stem.find("_", pos + 1)
+        pos = stem.find(".")
+        while pos != -1:
+            if pos + 1 < len(stem):
+                suffix_dot.setdefault(stem[pos + 1:], full)
+            pos = stem.find(".", pos + 1)
+    idx = (exact, prefix_us, suffix_us, suffix_dot)
+    with _IDX_LOCK:
+        if len(_SW_DIR_CACHE) > 2048:
+            _SW_DIR_CACHE.clear()
+        _SW_DIR_CACHE[sdir] = (mtime, idx)
+    return idx
+
+
+def _fp_stamp(fb):
+    """Stamp fb, its <remote>/<arch> children, and <arch>/active symlink (via lstat) + icons dir."""
+    st = []
+    try:
+        st.append((fb, os.lstat(fb).st_mtime_ns))
+        remotes = sorted(os.listdir(fb))
+    except OSError:
+        return None
+    for rem in remotes:
+        rdir = os.path.join(fb, rem)
+        try:
+            st.append((rdir, os.lstat(rdir).st_mtime_ns))
+            arches = sorted(os.listdir(rdir))
+        except OSError:
+            continue
+        for arch in arches:
+            adir = os.path.join(rdir, arch)
+            try:
+                st.append((adir, os.lstat(adir).st_mtime_ns))
+            except OSError:
+                continue
+            act = os.path.join(adir, "active")
+            try:
+                st.append((act, os.lstat(act).st_mtime_ns))
+                icons_dir = os.path.join(act, "icons")
+                if os.path.isdir(icons_dir):
+                    st.append((icons_dir, os.stat(icons_dir).st_mtime_ns))
+            except OSError:
+                pass
+    return tuple(st)
+
+
+def _fp_icon_dirs(fb):
+    """Return stamp-cached list of active Flatpak AppStream icon size dirs under fb."""
+    stamp = _fp_stamp(fb)
+    if stamp is None:
+        return []
+    with _IDX_LOCK:
+        hit = _FP_ICON_DIRS_CACHE.get(fb)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+    dirs = []
+    for sz in ("128x128", "64x64", "48x48"):
+        dirs.extend(sorted(glob.glob(os.path.join(fb, "*", "*", "active", "icons", sz))))
+    with _IDX_LOCK:
+        if len(_FP_ICON_DIRS_CACHE) > 32:
+            _FP_ICON_DIRS_CACHE.clear()
+        _FP_ICON_DIRS_CACHE[fb] = (stamp, dirs)
+    return dirs
+
+
+def _sw_size_dirs(base):
+    """Return stamp-cached list of existing <origin>/<size> dirs under a swcatalog icons root."""
+    try:
+        st = [(base, os.stat(base).st_mtime_ns)]
+        origins = sorted(os.listdir(base))
+    except OSError:
+        return []
+    odirs = []
+    for origin in origins:
+        odir = os.path.join(base, origin)
+        try:
+            mst = os.stat(odir)
+        except OSError:
+            continue
+        if os.path.isdir(odir):
+            st.append((odir, mst.st_mtime_ns))
+            odirs.append(odir)
+    stamp = tuple(st)
+    with _IDX_LOCK:
+        hit = _SW_BASE_CACHE.get(base)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+    out = []
+    for odir in odirs:
+        for sz in ("48x48", "64x64", "128x128", "64x64@2"):
+            sdir = os.path.join(odir, sz)
+            if os.path.isdir(sdir):
+                out.append(sdir)
+    with _IDX_LOCK:
+        if len(_SW_BASE_CACHE) > 32:
+            _SW_BASE_CACHE.clear()
+        _SW_BASE_CACHE[base] = (stamp, out)
+    return out
 
 
 def _find_in_swcatalog(candidates, sw_dirs=None, flatpak_dirs=None, root_prefix=None, home=None):
@@ -288,23 +523,15 @@ def _find_in_swcatalog(candidates, sw_dirs=None, flatpak_dirs=None, root_prefix=
 
     # Ubuntu /var/cache/swcatalog/icons/<origin>/<size>/<pkg>_<desktop>.png
     for base in roots:
-        try:
-            origins = sorted(os.listdir(base))
-        except OSError:
-            continue
-        for origin in origins:
-            odir = os.path.join(base, origin)
-            if not os.path.isdir(odir):
+        for sdir in _sw_size_dirs(base):
+            idx = _sw_dir_index(sdir)
+            if idx is None:
                 continue
-            for sz in ("48x48", "64x64", "128x128", "64x64@2"):
-                sdir = os.path.join(odir, sz)
-                if not os.path.isdir(sdir):
-                    continue
-                for c in cand_low:
-                    for pat in (c + ".png", c + "_*.png", "*_" + c + ".png", "*." + c + ".png"):
-                        hits = sorted(glob.glob(os.path.join(sdir, pat)))
-                        if hits and os.path.isfile(hits[0]):
-                            return hits[0]
+            exact, prefix_us, suffix_us, suffix_dot = idx
+            for c in cand_low:
+                for hit in (exact.get(c + ".png"), prefix_us.get(c), suffix_us.get(c), suffix_dot.get(c)):
+                    if hit and os.path.isfile(hit):
+                        return hit
 
     # Flatpak AppStream icon caches (~/.local/share/flatpak/appstream/*/x86_64/active/icons/<size>/<appid>.png)
     fp_bases = list(flatpak_dirs) if flatpak_dirs is not None else [
@@ -314,13 +541,13 @@ def _find_in_swcatalog(candidates, sw_dirs=None, flatpak_dirs=None, root_prefix=
     for fb in fp_bases:
         if not fb or not os.path.isdir(fb):
             continue
-        for sz in ("128x128", "64x64", "48x48"):
+        for idir in _fp_icon_dirs(fb):
             for c in candidates:
                 if not c:
                     continue
-                hits = sorted(glob.glob(os.path.join(fb, "*", "*", "active", "icons", sz, c + ".png")))
-                if hits and os.path.isfile(hits[0]):
-                    return hits[0]
+                p = os.path.join(idir, c + ".png")
+                if os.path.isfile(p):
+                    return p
     return None
 
 

@@ -7,8 +7,9 @@
 From S = scale.shell_scale() (~/.config/nfua/shell/scale.json; missing or broken = the screen's
 default, scale.default_shell_scale()) it makes:
   env      QT_SCREEN_SCALE_FACTORS='S;S;S;S;S;S;S;S' (once per screen slot, 0.2.37: Qt reads one factor
-           per screen, a lone S scaled only the first monitor), XCURSOR_SIZE = the cursor size (+
-           QT_FONT_DPI=96 for a fractional S) (printed as `export` lines for eval)
+           per screen, a lone S scaled only the first monitor), XCURSOR_SIZE = the cursor size,
+           WINIT_X11_SCALE_FACTOR = S (0.2.54: Rust/winit/egui apps on HiDPI X11) (+ QT_FONT_DPI=96
+           for a fractional S) (printed as `export` lines for eval)
   cursor   32*S snapped to the nearest size the active cursor theme ships (0.2.40; its Xcursor
            files' table of contents; 64 at 2 with NFUA Cursors), the exact 32*S when it cannot be
            read (until 0.2.39: 30*S, sizes no theme of ours had: 38 / 45 / 52 at 125 / 150 / 175 %)
@@ -262,9 +263,15 @@ def cursor_size(s):
 
 
 def env_values(s):
-    """{"QT_SCREEN_SCALE_FACTORS": "2;2;2;2;2;2;2;2", "XCURSOR_SIZE": "64"} for S = 2 (0.2.40: the
-    cursor size is `cursor_size(s)`, 64 with NFUA Cursors and without a readable theme)."""
-    out = {"QT_SCREEN_SCALE_FACTORS": qt_screen_factors(s), "XCURSOR_SIZE": str(cursor_size(s))}
+    """{"QT_SCREEN_SCALE_FACTORS": "2;2;2;2;2;2;2;2", "XCURSOR_SIZE": "64",
+    "WINIT_X11_SCALE_FACTOR": "2"} for S = 2 (0.2.40: the cursor size is `cursor_size(s)`, 64
+    with NFUA Cursors and without a readable theme; 0.2.54: WINIT_X11_SCALE_FACTOR for
+    Rust/winit/egui apps on HiDPI X11)."""
+    out = {
+        "QT_SCREEN_SCALE_FACTORS": qt_screen_factors(s),
+        "XCURSOR_SIZE": str(cursor_size(s)),
+        "WINIT_X11_SCALE_FACTOR": _num(s),
+    }
     if s != math.floor(s):
         out["QT_FONT_DPI"] = "96"
     return out

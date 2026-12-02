@@ -16,9 +16,10 @@ from pages.common import Hook, JsonApp, app_launcher, app_link, as_text, desktop
 # wallpaper.mode and wallpaper.slideshow: keys Settings defined for the Desktop's slideshow (2026-11-19); until the
 # Desktop's DEFAULTS name them, these are the values in force (the Desktop keeps keys it does not know)
 SLIDESHOW_DEFAULTS = {"wallpaper.slideshow.folder": "", "wallpaper.slideshow.interval_min": 30,
-                      "wallpaper.slideshow.shuffle": False}
+                      "wallpaper.slideshow.shuffle": False, "wallpaper_hue_shift": "off"}
 DESKTOP = JsonApp(lambda: store.app_config("nfua-desktop", "config.json"),
                   lambda: store.project("nfua-desktop", "config.py"), fallbacks=dict(SLIDESHOW_DEFAULTS))
+DESKTOP_CLI = Hook(app_cmd("nfua-desktop", "desktop.py"), eq=True, live="the desktop applies it at once")
 TASKBAR = Hook(on_path("nfua-taskbar"), live="applied by the taskbar at once")
 STARTMENU = Hook(app_cmd("nfua-startmenu", "nfua-startmenu.py"), prefix="start.")   # its command, else its script
 TASKMGR = Hook(on_path("nfua-taskmgr"), where=None, prefix="tm.", live="applied by Task Manager at once")
@@ -50,8 +51,48 @@ def _tn(label, minmax, *keys, **kw):
 # ------------------------------------------------------------------ Background
 
 BG_MODES = [("picture", "Picture"), ("color", "Solid colour"), ("slideshow", "Slideshow")]
+HUE_SHIFT_CHOICES = [("off", "Off"), ("slow", "Slow"), ("medium", "Medium"), ("fast", "Fast")]
 INTERVALS = [(1, "1 minute"), (10, "10 minutes"), (30, "30 minutes"), (60, "1 hour"), (360, "6 hours"),
              (1440, "1 day")]                      # "Change picture every"
+
+
+def _hue_shift_get():
+    """Current nfua-desktop wallpaper_hue_shift ('off'|'slow'|'medium'|'fast')."""
+    valid = dict(HUE_SHIFT_CHOICES)
+    argv = DESKTOP_CLI.cmd()
+    rc, out, _err = store.run_split(argv + ["--get", "wallpaper_hue_shift"], timeout=5)
+    if rc == 0:
+        val = out.strip().strip('"').strip("'").lower()
+        if val in valid:
+            return val
+    try:
+        v = DESKTOP.get("wallpaper_hue_shift")
+        if isinstance(v, str) and v.lower() in valid:
+            return v.lower()
+    except store.Missing:
+        pass
+    return "off"
+
+
+def _hue_shift_set(v):
+    """Apply ambient wallpaper hue shift via `nfua-desktop --set wallpaper_hue_shift=<val>`."""
+    valid = dict(HUE_SHIFT_CHOICES)
+    if v not in valid:
+        raise SetError("hue shift must be one of %s" % ", ".join(valid))
+    try:
+        argv = DESKTOP_CLI.cmd()
+    except store.Missing as e:
+        raise SetError(str(e))
+    try:
+        old = _hue_shift_get()
+    except store.Missing:
+        old = "?"
+    rc, out, err = store.run_split(argv + ["--set", "wallpaper_hue_shift=%s" % v], timeout=60)
+    DESKTOP_CLI._at = 0.0
+    if rc != 0:
+        line = (err or out).strip().splitlines()
+        raise SetError(line[-1] if line else "%s refused the change (exit code %s)" % (DESKTOP_CLI.shown, rc))
+    store.log_change("%s wallpaper_hue_shift" % DESKTOP_CLI.shown, old, v, "--set")
 
 
 def _bg_mode():
@@ -149,6 +190,10 @@ def background():
                                    keywords="slideshow shuffle random order")),
         when(pic, value("Recent pictures", lambda: [store.tilde(p) for p in DESKTOP.get("wallpaper_history")] or ["(none)"],
                         stored=DESKTOP.shown + " → wallpaper_history")),
+        choice("Ambient wallpaper hue shift", HUE_SHIFT_CHOICES, _hue_shift_get, _hue_shift_set,
+               key="wallpaper_hue_shift", stored=DESKTOP_CLI.stored("wallpaper_hue_shift"), reload=DESKTOP_CLI.live,
+               desc="Subtle zero-compositor colour cycle; auto-pauses in games & fullscreen",
+               keywords="ambient wallpaper hue shift colour color cycle off slow medium fast"),
         header("Related settings"),
         link("Colours: Light or Dark mode", lambda: ("page", "colours"), key="background.colours",
              keywords="light dark mode theme colours colors"),
@@ -512,7 +557,329 @@ THEMES = [("follow", "Follow the shell"), ("light", "Light"), ("dark", "Dark"), 
 # the Start menu's power_button key (its own words for the actions; the arrow next to the button lists the other four)
 POWER_BUTTON = [("shutdown", "Shut down"), ("restart", "Restart"), ("sleep", "Sleep"), ("lock", "Lock"),
                 ("logoff", "Log off")]
+START_SIZE_PRESETS = (
+    ("compact", "Compact"),
+    ("normal", "Normal"),
+    ("large", "Large"),
+)
+START_LAYOUTS = (
+    ("classic", "Classic 2-column"),
+    ("modern", "Modern grid"),
+)
+START_LAYOUT_SUMMARY = {
+    "classic": "Classic two-column layout: pinned & most-used programs on the left, folders & power on the right.",
+    "modern": "Modern pinned app grid with folders and an optional Recent row.",
+}
+START_PRESET_DIMS = {
+    "compact": (407, 443, 28, 22, 12),
+    "normal": (407, 490, 32, 24, 13),
+    "large": (470, 560, 38, 30, 15),
+}
+START_SIZE_KEYS = ("start.width", "start.right_width", "start.height", "start.row_height",
+                   "start.icon_size", "start.font_px", "start.home_max")
 FOLLOW = "Follow the shell"
+
+
+def _start_size_preset_get():
+    """Current nfua-startmenu size_preset ('compact'|'normal'|'large'), defaulting to 'normal'."""
+    valid = {k for k, _ in START_SIZE_PRESETS}
+    try:
+        v = STARTMENU.get("size_preset")
+        if v in valid:
+            return v
+    except store.Missing:
+        pass
+    try:
+        argv = STARTMENU.cmd()
+        rc, out, _err = store.run_split(argv + ["--get", "size_preset"], timeout=5)
+        if rc == 0:
+            val = out.strip().strip('"').strip("'").lower()
+            if val in valid:
+                return val
+    except store.Missing:
+        pass
+    return "normal"
+
+
+def _start_size_preset_set(val):
+    """Apply a Start menu size preset via `nfua-startmenu --set size_preset=<val>`."""
+    valid = {k for k, _ in START_SIZE_PRESETS}
+    if val not in valid:
+        raise SetError("size preset must be one of %s" % ", ".join(k for k, _ in START_SIZE_PRESETS))
+    try:
+        argv = STARTMENU.cmd()
+    except store.Missing as e:
+        raise SetError(str(e))
+    old = _start_size_preset_get()
+    rc, out, err = store.run_split(argv + ["--set", "size_preset=%s" % val], timeout=60)
+    STARTMENU._at = 0.0
+    if rc != 0:
+        line = (err or out).strip().splitlines()
+        raise SetError(line[-1] if line else "%s refused the change (exit code %s)" % (STARTMENU.shown, rc))
+    store.log_change("%s size_preset" % STARTMENU.shown, old, val, "--set")
+
+
+def _start_size_summary(preset):
+    """Human-readable readout of current Start menu dimensions."""
+    try:
+        st = STARTMENU.settings()
+    except store.Missing:
+        st = {}
+    fallback = START_PRESET_DIMS.get(preset, START_PRESET_DIMS["normal"])
+    w = st.get("width", fallback[0])
+    h = st.get("height", fallback[1])
+    rh = st.get("row_height", fallback[2])
+    ic = st.get("icon_size", fallback[3])
+    fp = st.get("font_px", fallback[4])
+    return "%s × %s px  ·  rows %s px  ·  icons %s px  ·  text %s px" % (w, h, rh, ic, fp)
+
+
+def _start_size_preset_widget(win):
+    """3 1-click Start menu size preset buttons (Compact / Normal / Large) bound to size_preset."""
+    import contextlib
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+    import controls
+    import look
+
+    box = QWidget()
+    lay = QVBoxLayout(box)
+    lay.setContentsMargins(0, 8, 0, 10)
+    lay.setSpacing(6)
+
+    title = QLabel("Start menu size")
+    title.setWordWrap(True)
+    lay.addWidget(title)
+
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(6)
+    btn_style = (
+        "QPushButton#startSizePreset { background:%(s_control)s; border:2px solid %(s_control)s; "
+        "color:%(s_text)s; padding:4px 16px; min-height:22px; }"
+        "QPushButton#startSizePreset:hover { border-color:%(s_button_hover)s; }"
+        "QPushButton#startSizePreset:checked { background:%(s_sel)s; border-color:%(s_sel)s; "
+        "color:%(s_sel_text)s; }"
+        "QPushButton#startSizePreset:disabled { color:%(s_disabled)s; }"
+    )
+    box.buttons = {}
+    box.current = "normal"
+
+    summary = QLabel("")
+    summary.setObjectName("dim")
+    summary.setWordWrap(True)
+    box.summary = summary
+
+    msg = QLabel("")
+    msg.setObjectName("err")
+    msg.setWordWrap(True)
+    msg.hide()
+    box.msg = msg
+
+    def _refresh():
+        cur = _start_size_preset_get()
+        box.current = cur
+        for key, b in box.buttons.items():
+            b.blockSignals(True)
+            b.setChecked(key == cur)
+            b.blockSignals(False)
+        summary.setText(_start_size_summary(cur))
+
+    def _sync_page_controls():
+        if win is None or not controls.alive(win):
+            return
+        for k in START_SIZE_KEYS:
+            iw = win.widget_for(k)
+            if iw is not None and controls.alive(iw):
+                iw.reshow()
+
+    def _pick(val):
+        ctx = win.writing() if (win is not None and hasattr(win, "writing")) else contextlib.nullcontext()
+        with ctx:
+            try:
+                _start_size_preset_set(val)
+                msg.hide()
+            except SetError as e:
+                msg.setText(str(e))
+                msg.show()
+            _refresh()
+            _sync_page_controls()
+
+    for key, label in START_SIZE_PRESETS:
+        b = QPushButton(label)
+        b.setObjectName("startSizePreset")
+        b.setCheckable(True)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        look.styled(b, btn_style)
+        b.clicked.connect(lambda _checked=False, k=key: _pick(k))
+        row.addWidget(b)
+        box.buttons[key] = b
+    row.addStretch(1)
+    lay.addLayout(row)
+    lay.addWidget(summary)
+    lay.addWidget(msg)
+    box.refresh = _refresh
+    _refresh()
+    return box
+
+
+def _start_layout_get():
+    """Current nfua-startmenu layout ('classic'|'modern'), defaulting to 'classic'."""
+    valid = {k for k, _ in START_LAYOUTS}
+    try:
+        argv = STARTMENU.cmd()
+        rc, out, _err = store.run_split(argv + ["--get", "layout"], timeout=5)
+        if rc == 0:
+            val = out.strip().strip('"').strip("'").lower()
+            if val in valid:
+                return val
+    except store.Missing:
+        pass
+    try:
+        v = STARTMENU.get("layout")
+        if v in valid:
+            return v
+    except store.Missing:
+        pass
+    return "classic"
+
+
+def _start_layout_set(val):
+    """Apply a Start menu layout via `nfua-startmenu --set layout=<classic|modern>`."""
+    valid = {k for k, _ in START_LAYOUTS}
+    if val not in valid:
+        raise SetError("layout must be one of %s" % ", ".join(k for k, _ in START_LAYOUTS))
+    try:
+        argv = STARTMENU.cmd()
+    except store.Missing as e:
+        raise SetError(str(e))
+    old = _start_layout_get()
+    rc, out, err = store.run_split(argv + ["--set", "layout=%s" % val], timeout=60)
+    STARTMENU._at = 0.0
+    if rc != 0:
+        line = (err or out).strip().splitlines()
+        raise SetError(line[-1] if line else "%s refused the change (exit code %s)" % (STARTMENU.shown, rc))
+    store.log_change("%s layout" % STARTMENU.shown, old, val, "--set")
+
+
+def _modern_show_recent_get():
+    """Current nfua-startmenu modern_show_recent (bool), defaulting to True."""
+    argv = STARTMENU.cmd()
+    rc, out, _err = store.run_split(argv + ["--get", "modern_show_recent"], timeout=5)
+    if rc == 0:
+        t = out.strip().strip('"').strip("'").lower()
+        if t in ("true", "1", "on", "yes"):
+            return True
+        if t in ("false", "0", "off", "no"):
+            return False
+    try:
+        return bool(STARTMENU.get("modern_show_recent"))
+    except store.Missing:
+        return True
+
+
+def _modern_show_recent_set(val):
+    """Apply nfua-startmenu modern_show_recent via `nfua-startmenu --set modern_show_recent=<true|false>`."""
+    want = bool(val)
+    try:
+        argv = STARTMENU.cmd()
+    except store.Missing as e:
+        raise SetError(str(e))
+    try:
+        old = "true" if _modern_show_recent_get() else "false"
+    except store.Missing:
+        old = "?"
+    text_val = "true" if want else "false"
+    rc, out, err = store.run_split(argv + ["--set", "modern_show_recent=%s" % text_val], timeout=60)
+    STARTMENU._at = 0.0
+    if rc != 0:
+        line = (err or out).strip().splitlines()
+        raise SetError(line[-1] if line else "%s refused the change (exit code %s)" % (STARTMENU.shown, rc))
+    store.log_change("%s modern_show_recent" % STARTMENU.shown, old, text_val, "--set")
+
+
+def _start_layout_widget(win):
+    """1-click Start menu layout selector (Classic 2-column / Modern grid) bound to layout."""
+    import contextlib
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+    import controls
+    import look
+
+    box = QWidget()
+    lay = QVBoxLayout(box)
+    lay.setContentsMargins(0, 8, 0, 10)
+    lay.setSpacing(6)
+
+    title = QLabel("Start menu layout")
+    title.setWordWrap(True)
+    lay.addWidget(title)
+
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(6)
+    btn_style = (
+        "QPushButton#startLayoutPreset { background:%(s_control)s; border:2px solid %(s_control)s; "
+        "color:%(s_text)s; padding:4px 16px; min-height:22px; }"
+        "QPushButton#startLayoutPreset:hover { border-color:%(s_button_hover)s; }"
+        "QPushButton#startLayoutPreset:checked { background:%(s_sel)s; border-color:%(s_sel)s; "
+        "color:%(s_sel_text)s; }"
+        "QPushButton#startLayoutPreset:disabled { color:%(s_disabled)s; }"
+    )
+    box.buttons = {}
+    box.current = "classic"
+
+    summary = QLabel("")
+    summary.setObjectName("dim")
+    summary.setWordWrap(True)
+    box.summary = summary
+
+    msg = QLabel("")
+    msg.setObjectName("err")
+    msg.setWordWrap(True)
+    msg.hide()
+    box.msg = msg
+
+    def _refresh():
+        cur = _start_layout_get()
+        box.current = cur
+        for key, b in box.buttons.items():
+            b.blockSignals(True)
+            b.setChecked(key == cur)
+            b.blockSignals(False)
+        summary.setText(START_LAYOUT_SUMMARY.get(cur, ""))
+
+    def _pick(val):
+        ctx = win.writing() if (win is not None and hasattr(win, "writing")) else contextlib.nullcontext()
+        with ctx:
+            try:
+                _start_layout_set(val)
+                msg.hide()
+            except SetError as e:
+                msg.setText(str(e))
+                msg.show()
+            _refresh()
+            if win is not None and controls.alive(win):
+                iw = win.widget_for("start.modern_show_recent")
+                if iw is not None and controls.alive(iw):
+                    iw.reshow()
+
+    for key, label in START_LAYOUTS:
+        b = QPushButton(label)
+        b.setObjectName("startLayoutPreset")
+        b.setCheckable(True)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        look.styled(b, btn_style)
+        b.clicked.connect(lambda _checked=False, k=key: _pick(k))
+        row.addWidget(b)
+        box.buttons[key] = b
+    row.addStretch(1)
+    lay.addLayout(row)
+    lay.addWidget(summary)
+    lay.addWidget(msg)
+    box.refresh = _refresh
+    _refresh()
+    return box
 
 
 def start():
@@ -524,6 +891,14 @@ def start():
 
     return [
         header("Look", "The menu blinks once to show a change here."),
+        custom("Start menu layout", _start_layout_widget, key="start.layout",
+               keywords="start menu layout classic 2-column modern grid full-grid"),
+        toggle("Show Recent row in Modern grid", _modern_show_recent_get, _modern_show_recent_set,
+               key="start.modern_show_recent", stored=S.stored("modern_show_recent"), reload=S.live,
+               desc="Applies in Modern grid layout. Turn off for full-grid mode (Pinned apps fill 100% of the card).",
+               keywords="start menu layout modern grid recent row full-grid full grid pinned"),
+        custom("Start menu size", _start_size_preset_widget, key="start.size_preset",
+               keywords="start menu size preset compact normal large width height icon row font"),
         S.choice("Left pane colour", THEMES, "left_theme", keywords="theme dark light black follow"),
         S.choice("All Programs category icons", [("multi", "Multi-colour"), ("nfua", "One-colour NFUA set")],
                  "category_icons", keywords="all programs category icons multi nfua colour"),
@@ -550,6 +925,12 @@ def start():
             desc="Your own order of the folders and programs of All Programs (made by dragging in the menu). "
                  "Restore defaults goes back to the order by name."),
         expander("Advanced", "start.advanced"),
+        _padv("start.advanced", S.number("Menu width", (360, 1000, 1), "width", suffix="px")),
+        _padv("start.advanced", S.number("Right column width", (120, 320, 1), "right_width", suffix="px")),
+        _padv("start.advanced", S.number("Menu height", (380, 1400, 1), "height", suffix="px")),
+        _padv("start.advanced", S.number("Program row height", (20, 64, 1), "row_height", suffix="px")),
+        _padv("start.advanced", S.number("Program icon size", (16, 48, 1), "icon_size", suffix="px")),
+        _padv("start.advanced", S.number("Text size", (9, 24, 1), "font_px", suffix="px")),
         _padv("start.advanced", S.number("Hover delay for All Programs, Back and submenus", (0, 1000, 10), "hover_ms",
                                          suffix="ms")),
         _padv("start.advanced", value("Start menu", S.state(), key="start.status")),
@@ -1032,14 +1413,15 @@ def themes_icons():
 
 
 PAGES = [
-    Page("background", "Background", 0xE91B, background, "wallpaper desktop picture colour",
+    Page("background", "Background", 0xE91B, background, "wallpaper desktop picture colour ambient wallpaper hue shift",
          aliases=("personalization-background", "wallpaper")),
     Page("desktop-icons", "Desktop icons", 0xE8FC, desktop_icons, "desktop icons this pc recycle bin",
          aliases=("desktopicons", "desktop")),
     Page("colours", "Colours", 0xE790, colours, "dark light white mode theme color colour choose your color custom default windows mode app mode",
          aliases=("colors", "personalization-colors")),
     Page("taskbar", "Taskbar", 0xE90E, taskbar, "taskbar tray pinned buttons"),
-    Page("start", "Start menu", 0xECA5, start, "start menu pinned programs",
+    Page("start", "Start menu", 0xECA5, start,
+         "start menu pinned programs start menu size compact normal large preset start menu layout classic modern grid full-grid recent",
          aliases=("personalization-start",)),
     Page("themes-icons", "Themes & icons (NFUA Studio)", 0xE771, themes_icons,
          "themes icons icon pack nfua studio change icons personalise", aliases=("nfua-studio", "icons")),

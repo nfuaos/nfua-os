@@ -105,6 +105,7 @@ def s_browse_card_clipcheck_m128():
         "format": 1,
         "programs": [
             {"id": "chatter", "title": "Very Long Browser Name For Scale Stress", "names": ["chatter"],
+             "badge": "Early Alpha",
              "publisher": "Maker", "about": "A full description that should wrap cleanly without pushing buttons.",
              "route": {"via": "deb", "url": "https://localhost:1/x.deb", "hosts": ["localhost"],
                        "package": "google-chrome-stable", "digest": None, "source": "Adds source."}},

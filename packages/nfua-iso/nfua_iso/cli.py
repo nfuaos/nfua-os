@@ -45,7 +45,7 @@ def _finalize_release(out_dir, fallback=None, collect_sources=True, sign=True, g
     release.prune_stale_isos(out_dir)
     present = release.variants_present(out_dir, fallback=fallback)
     iso_names = [config.iso_name(var) for var in present]
-    ver = present[0]["version"] if present else "beta1.2"
+    ver = present[0]["version"] if present else "beta1.3"
     for var in present:
         if gate.nvidia_variant(var) and os.path.isfile(image.tar_path(var)):
             release.write_nvidia_license(image.tar_path(var), out_dir)

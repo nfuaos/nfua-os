@@ -48,19 +48,26 @@ class Worker(QObject):
         self._scan_busy = False
         self._scan_again = False
 
-    def steam_apply(self, close=False):
+    def steam_apply(self, close=False, allow_running=False, play_gid=None, auto_sync=False, token=None):
         """Steam launch options: apply in the background (close=True: Steam is closed for a moment
-        with its own -shutdown and started again quietly); steam_done(result)."""
+        with its own -shutdown and started again quietly unless play_gid will start it);
+        emits steam_done(result)."""
         def job():
             from .. import steamopts
             try:
-                res = steamopts.apply(close=close, reopen=close)
+                res = steamopts.apply(close=close, reopen=(close and not play_gid), allow_running=allow_running)
             except steamopts.GameRunning as e:
                 res = {"game_running": str(e)}
             except launch.Refused as e:
                 res = {"refused": str(e)}
             except Exception as e:
                 res = {"error": "%s: %s" % (type(e).__name__, e)}
+            if play_gid:
+                res["play_gid"] = play_gid
+            if auto_sync:
+                res["auto_sync"] = True
+            if token is not None:
+                res["token"] = token
             self.steam_done.emit(res)
         self._go(job)
 
@@ -452,6 +459,11 @@ class LibraryWindow(QMainWindow):
         self.pending_steam = set()
         self._pending_told = set()
         self._installed_before = None
+        self._steam_was_running = None
+        self._steam_applying = False
+        self._steam_apply_token = 0
+        self._apply_play_gid = None
+        self._pending_play_opts = None
         self.worker = Worker(self)
         self.worker.library.connect(self._library)
         self.worker.links.connect(self._links)
@@ -467,6 +479,9 @@ class LibraryWindow(QMainWindow):
         self.poll = QTimer(self)
         self.poll.setInterval(4000)
         self.poll.timeout.connect(self._poll)
+        self.steam_poll = QTimer(self)
+        self.steam_poll.setInterval(4000)
+        self.steam_poll.timeout.connect(self._check_steam_exit)
         self.restyle_icons()
 
     # --- data
@@ -515,8 +530,14 @@ class LibraryWindow(QMainWindow):
                 self.gv.select(g["id"])
         if getattr(self, "pending_play", None):
             gid, self.pending_play = self.pending_play, None
+            opts = getattr(self, "_pending_play_opts", None) or {}
+            self._pending_play_opts = None
             if library.find(self.lib, gid):
-                self.play(gid)
+                self.play(gid, asked=bool(opts.get("asked")), skip_pending=bool(opts.get("skip_pending")),
+                          applied=bool(opts.get("applied")))
+            elif opts.get("reopen_on_fail"):
+                from .. import steamopts
+                steamopts.reopen_steam()
         self._update_poll()
 
     def _counts(self):
@@ -650,9 +671,12 @@ class LibraryWindow(QMainWindow):
         if g is None:
             self.pending_select = gid
             return False
-        if not library.matches(g, self.view, self.search_text):
-            self.search.clear()
-            self.set_view("all" if not g["hidden"] else "hidden")
+        if not library.matches(g, self.view, self.search_text, self.show_value):
+            if not library.matches(g, "all" if not g["hidden"] else "hidden", "", self.show_value):
+                self.set_show("all")
+            if not library.matches(g, self.view, self.search_text, self.show_value):
+                self.search.clear()
+                self.set_view("all" if not g["hidden"] else "hidden")
         self.gv.select(g["id"])
         return True
 
@@ -696,22 +720,33 @@ class LibraryWindow(QMainWindow):
         self.gv.setFocus()
 
     # --- What to play?
+    def _pick_pool(self):
+        """Candidate pool for 'What to play?': honors current sidebar/search filters; when
+        'Also games that are not installed' is checked on the Installed tab, do not restrict
+        candidates to installed games."""
+        show = "all" if (self.pick_all and self.show_value == "installed") else self.show_value
+        if show == self.show_value:
+            return self.visible_games()
+        return [g for g in self.lib.get("games", []) if library.matches(g, self.view, self.search_text, show)]
+
     def what_to_play(self, again=False, keep=()):
-        """Draw up to four games from the ones shown now (installed only unless the box is ticked)."""
+        """Draw up to five games from the current view/search (installed only unless the box is ticked)."""
         from .. import picks
-        shown = self.visible_games()
+        pool = self._pick_pool()
         exclude = [p["id"] for p in self.picks_card.picks] if again else []
         n_fit = self.picks_card.capacity()
-        got = picks.pick(shown, n=n_fit, include_not_installed=self.pick_all, exclude=exclude)
+        got = picks.pick(pool, n=n_fit, include_not_installed=self.pick_all, exclude=exclude)
         if keep:
             kept = [p for p in self.picks_card.picks if p["id"] in keep]
-            fresh = [p for p in picks.pick(shown, n=n_fit, include_not_installed=self.pick_all,
+            fresh = [p for p in picks.pick(pool, n=n_fit, include_not_installed=self.pick_all,
                                            exclude=[p["id"] for p in self.picks_card.picks])
                      if p["id"] not in keep]
             got = kept + fresh[:n_fit - len(kept)]
         by_id = {g["id"]: g for g in self.lib.get("games", [])}
-        n = sum(1 for g in shown if self.pick_all or g.get("installed", True) is not False)
-        self.picks_card.show_picks(got, by_id, "from %d game%s shown" % (n, "" if n == 1 else "s"))
+        n = sum(1 for g in pool if self.pick_all or g.get("installed", True) is not False)
+        expanded = self.pick_all and self.show_value == "installed" and n > len(self.visible_games())
+        sub = ("from %d game%s" if expanded else "from %d game%s shown") % (n, "" if n == 1 else "s")
+        self.picks_card.show_picks(got, by_id, sub)
         return got
 
     def not_this_one(self, gid):
@@ -805,70 +840,111 @@ class LibraryWindow(QMainWindow):
         else:
             self.show_game(gid)
 
-    def play(self, gid, asked=False):
-        """Play: checks, then (Settings: Ask before starting a game) "Start <game>?" first; returns
-        that dialog while it is open (None otherwise)."""
+    def _steam_busy(self, exclude_appid=None):
+        from .. import steamopts
+        return steamopts.steam_busy(self.lib, exclude_appid=exclude_appid)
+
+    def _apply_and_play(self, gid, allow_running=False):
+        from .. import steam
+        g = self.game(gid)
+        if g is None:
+            return None
+        if self._steam_applying or self._apply_play_gid:
+            self.toast.say("Steam settings are already being applied ...", ms=9000)
+            return None
+        self._steam_applying = True
+        self._steam_apply_token += 1
+        tok = self._steam_apply_token
+        self._apply_play_gid = gid
+        self.steam_poll.stop()
+        if steam.steam_running():
+            self.toast.say("Applying Steam settings for %s (restarting Steam for a few seconds) ..." % g["name"],
+                           ms=90000)
+        else:
+            self.toast.say("Applying Steam settings for %s ..." % g["name"], ms=90000)
+        self.worker.steam_apply(close=True, allow_running=allow_running, play_gid=gid, token=tok)
+        return None
+
+    def play(self, gid, asked=False, skip_pending=False, applied=False):
+        """Play: checks, then (Settings: Ask before starting a game) "Start <game>?" first; if the
+        game has pending Steam settings, applies them cleanly before launching (or asks when Steam
+        is running and another Steam game or download is active). Returns an open confirmation
+        dialog or None."""
         g = self.game(gid)
         if g is None:
             return None
         if g.get("running"):
             self.toast.say("%s is running." % g["name"])
-            return
+            return None
         if g.get("installing"):
             self.toast.say("%s is being installed by Steam." % g["name"])
-            return
+            return None
         if g.get("installed") is False and g.get("source") == "steam":
             self.steam_action(gid, "install")
-            return
+            return None
         why = launch.gate()
         if why:
             self.toast.say(why, warn=True)
-            return
+            return None
         pl = launch.plan(g, None, self.snap or None, lookup=False)
         if pl.get("refused"):
             self.toast.say(pl["refused"], warn=True)
-            return
+            return None
         argv = [sys.executable, os.path.join(HERE, "run.py"), "--play-wait", g["id"]]
         why = launch.fenced(argv)
         if why:
             self.toast.say(why, warn=True)
-            return
+            return None
         if not asked and store.settings()["confirm_play"]:
             from .installer import PlayDialog
             dlg = PlayDialog(self.lk, g, self)
-            dlg.accepted.connect(lambda: self.play(gid, asked=True))
+            dlg.accepted.connect(lambda: self.play(gid, asked=True, skip_pending=skip_pending))
             dlg.rejected.connect(lambda: self.toast.say("%s was not started." % g["name"]))
             self._play_dlg = dlg
             dlg.show()
             return dlg
+        if not skip_pending and g.get("source") == "steam" and g.get("appid") and g.get("appid") in self.pending_steam:
+            if self._steam_applying or self._apply_play_gid:
+                self.toast.say("Steam settings are already being applied ...", ms=9000)
+                return None
+            from .. import steam
+            busy = self._steam_busy(exclude_appid=g.get("appid")) if steam.steam_running() else {"running": [], "downloads": []}
+            if busy["running"] or busy["downloads"]:
+                from .installer import PendingSteamPlayDialog
+                dlg = PendingSteamPlayDialog(self.lk, g, busy, self)
+
+                def _on_choice(act):
+                    if act == "apply":
+                        self._apply_and_play(gid, allow_running=True)
+                    elif act == "raw":
+                        self.play(gid, asked=True, skip_pending=True)
+                    else:
+                        self.toast.say("%s was not started." % g["name"])
+
+                dlg.choice.connect(_on_choice)
+                self._pending_play_dlg = dlg
+                dlg.show()
+                return dlg
+            return self._apply_and_play(gid, allow_running=False)
         try:
             from nfua_common import paths, scale
             env = dict(os.environ) if paths.in_test() else scale.child_env()
             restart.start_detached(argv, env)
         except OSError as e:
             self.toast.say("Could not start: %s" % e, warn=True)
-            return
+            return None
         self.started[g["id"]] = time.monotonic()
-        if g.get("source") == "steam" and g.get("appid") in self.pending_steam:
+        if applied:
+            self.toast.say("Steam settings applied. Starting %s ..." % g["name"])
+        elif g.get("source") == "steam" and g.get("appid") in self.pending_steam:
             self.toast.say("Starting %s ... The performance overlay and per-game settings apply after Steam is "
                            "closed once." % g["name"], ms=9000)
         else:
             self.toast.say("Starting %s ..." % g["name"])
         self._update_poll()
+        return None
 
     # --- Steam launch options (opt-in: the per-game box, the all-games box)
-    def _steam_option_toggled(self, gid, on):
-        g = self.game(gid)
-        if g is None:
-            return
-        try:
-            launch.set_choice(g, {"steam_option": "on" if on else "off"})
-        except (launch.Refused, ValueError) as e:
-            self.toast.say(str(e), warn=True)
-            self.show_game(gid)
-            return
-        self.apply_steam_options()
-
     def _make_setup_card(self):
         """The first-start card: one click sets every Steam game up (no code shown)."""
         from PyQt6.QtWidgets import QPushButton
@@ -942,7 +1018,8 @@ class LibraryWindow(QMainWindow):
     def _steam_pending_check(self):
         """After every read of the libraries: games waiting for their Steam setup arm the watcher (it
         writes right after Steam has closed; one watcher at a time); a game Steam has just installed
-        while it runs gets one note. Nothing is written while Steam runs."""
+        while it runs gets one note. When Steam transitions from running -> stopped while pending_steam
+        is non-empty, triggers an automatic VDF sync immediately. Nothing is written while Steam runs."""
         from .. import steamopts
         try:
             self.pending_steam = self.steam_pending()
@@ -952,12 +1029,20 @@ class LibraryWindow(QMainWindow):
         installed_now = {g["id"] for g in self.lib.get("games", []) if g["source"] == "steam"
                          and g.get("installed", True) and not g.get("installing")}
         before, self._installed_before = self._installed_before, installed_now
+        running = bool((self.lib.get("steam") or {}).get("running"))
+        was_running, self._steam_was_running = self._steam_was_running, running
         if not self.pending_steam or launch.gate():
+            self._update_steam_poll()
+            return
+        if not running:
+            self._update_steam_poll()
+            if was_running is True and not self._steam_applying:
+                QTimer.singleShot(0, self._sync_pending_steam)
             return
         self._ensure_watcher()
         steamopts.wake_watcher()
-        running = bool((self.lib.get("steam") or {}).get("running"))
-        if before is None or not running:
+        self._update_steam_poll()
+        if before is None:
             return
         fresh = [g for g in self.lib["games"] if g["id"] in installed_now - before
                  and g.get("appid") in self.pending_steam and g["id"] not in self._pending_told]
@@ -965,6 +1050,62 @@ class LibraryWindow(QMainWindow):
             self._pending_told.update(g["id"] for g in fresh)
             self.pending_toast = ("%s is installed. The performance overlay and its settings apply after Steam is "
                                   "closed once." % ", ".join(g["name"] for g in fresh[:3]))
+
+    def _refresh_pending_ui(self, steam_running=None):
+        """Recompute pending_steam from current settings/profiles, sync panel button/notice,
+        and arm/disarm steam_poll accordingly."""
+        from .. import steam
+        self.settings = store.settings()
+        try:
+            self.pending_steam = self.steam_pending()
+        except Exception:
+            self.pending_steam = set()
+        if steam_running is None:
+            steam_running = steam.steam_running() if (self.lib.get("steam") or {}).get("root") else False
+        self._steam_was_running = bool(steam_running)
+        self.panel.pending_steam = self.pending_steam
+        self.panel.steam_running = bool(steam_running)
+        if self.gv.current:
+            self.show_game(self.gv.current)
+        self._update_steam_poll()
+
+    def _sync_pending_steam(self):
+        """Automatically write pending Steam VDF settings once Steam has exited in the background."""
+        from .. import steamopts
+        if self._steam_applying or launch.gate() or not self.pending_steam:
+            return None
+        try:
+            pl = steamopts.plan(self.lib if self.lib.get("games") else None)
+        except Exception:
+            return None
+        if pl["steam_running"]:
+            return "later"
+        if not pl["changes"]:
+            self.reload()
+            return "none"
+        self._steam_applying = True
+        self._steam_apply_token += 1
+        tok = self._steam_apply_token
+        self.steam_poll.stop()
+        self.worker.steam_apply(close=False, auto_sync=True, token=tok)
+        return "now"
+
+    def _check_steam_exit(self):
+        """Periodic/background check while pending_steam is non-empty and Steam was running:
+        triggers automatic VDF sync the moment Steam transitions from running -> stopped."""
+        from .. import steam
+        if self._steam_applying or not self.pending_steam or launch.gate():
+            self.steam_poll.stop()
+            return False
+        if gameactive.is_game_in_front(exclude_classes=("nfua-games",)):
+            self.steam_poll.stop()
+            return False
+        if steam.steam_running():
+            return False
+        self._steam_was_running = False
+        self.steam_poll.stop()
+        self._sync_pending_steam()
+        return True
 
     def connect_steam(self):
         from .connect import ConnectDialog
@@ -1102,13 +1243,17 @@ class LibraryWindow(QMainWindow):
     def apply_steam_options(self, close=False, quiet=False):
         """Write (or undo) what the switches ask for. Steam closed: now. Steam running: close=True
         closes it for a moment (Steam's own -shutdown, opened again after); else the watcher writes
-        it right after Steam closes. Returns "none" / "now" / "close" / "later" / None (refused)."""
+        it right after Steam closes. Returns "none" / "now" / "close" / "later" / "busy" / None (refused)."""
         from .. import steamopts
         why = launch.gate()
         if why:
             if not quiet:
                 self.toast.say(why, warn=True)
             return None
+        if self._steam_applying:
+            if not quiet:
+                self.toast.say("Steam settings are already being applied ...", ms=4000)
+            return "busy"
         try:
             pl = steamopts.plan(self.lib if self.lib.get("games") else None)
         except Exception as e:
@@ -1116,18 +1261,24 @@ class LibraryWindow(QMainWindow):
             return None
         self._ensure_watcher()
         if not pl["changes"]:
+            self._refresh_pending_ui(steam_running=pl["steam_running"])
             if not quiet:
                 self.toast.say("Your Steam games are already set up as chosen.", ms=3000)
             return "none"
         if pl["steam_running"] and not close:
+            self._refresh_pending_ui(steam_running=True)
             if not quiet:
                 self.toast.say("Done as soon as Steam closes.")
             return "later"
+        self._steam_applying = True
+        self._steam_apply_token += 1
+        tok = self._steam_apply_token
+        self.steam_poll.stop()
         if pl["steam_running"]:
             self.toast.say("Closing Steam for a moment ...", ms=90000)
-            self.worker.steam_apply(close=True)
+            self.worker.steam_apply(close=True, token=tok)
             return "close"
-        self.worker.steam_apply()
+        self.worker.steam_apply(token=tok)
         return "now"
 
     def _ensure_watcher(self):
@@ -1139,16 +1290,31 @@ class LibraryWindow(QMainWindow):
             pass
 
     def _steam_done(self, res):
+        tok = res.get("token")
+        if tok is None or tok == self._steam_apply_token:
+            self._steam_applying = False
+        play_gid = res.get("play_gid")
+        if play_gid and self._apply_play_gid == play_gid:
+            self._apply_play_gid = None
         if res.get("game_running"):
             self._ensure_watcher()
             self.toast.say(res["game_running"])
         elif res.get("refused") or res.get("error"):
             self.toast.say(res.get("refused") or res.get("error"), warn=True)
         elif "written" in res:
-            n = len({w["appid"] for w in res["written"]})
-            extra = " Steam is open again." if res.get("steam_reopened") else ""
-            self.toast.say(("%d Steam game%s set up." % (n, "" if n == 1 else "s") if n else
-                            "Your Steam games are set up.") + extra)
+            if play_gid:
+                self.pending_play = play_gid
+                self._pending_play_opts = {"asked": True, "skip_pending": True, "applied": True,
+                                           "reopen_on_fail": bool(res.get("steam_closed"))}
+            elif res.get("auto_sync"):
+                n = len({w["appid"] for w in res["written"]})
+                if n:
+                    self.pending_toast = "Steam closed: applied pending settings for %d game%s." % (n, "" if n == 1 else "s")
+            else:
+                n = len({w["appid"] for w in res["written"]})
+                extra = " Steam is open again." if res.get("steam_reopened") else ""
+                self.toast.say(("%d Steam game%s set up." % (n, "" if n == 1 else "s") if n else
+                                "Your Steam games are set up.") + extra)
         self.last_steam = res
         self.reload()
 
@@ -1325,7 +1491,8 @@ class LibraryWindow(QMainWindow):
             a.triggered.connect(lambda: self.steam_action(gid, "install"))
             a.setEnabled(not g.get("installing"))
         else:
-            a = m.addAction("&Play")
+            pending = g.get("source") == "steam" and bool(g.get("appid")) and g.get("appid") in self.pending_steam
+            a = m.addAction("Apply && &Play" if pending else "&Play")
             a.triggered.connect(lambda: self.play(gid))
             a.setEnabled(not g.get("running"))
         m.addSeparator()
@@ -1375,6 +1542,16 @@ class LibraryWindow(QMainWindow):
         self._fsw_dirty = False
         self.worker.scan()
 
+    def _update_steam_poll(self):
+        want = (self.isVisible() and not self.isMinimized()
+                and bool(self.pending_steam) and bool(self._steam_was_running)
+                and not self._steam_applying and not launch.gate()
+                and not gameactive.is_game_in_front(exclude_classes=("nfua-games",)))
+        if want and not self.steam_poll.isActive():
+            self.steam_poll.start()
+        elif not want and self.steam_poll.isActive():
+            self.steam_poll.stop()
+
     def _update_poll(self):
         now = time.monotonic()
         self.started = {k: t for k, t in self.started.items() if now - t < 240}
@@ -1383,6 +1560,7 @@ class LibraryWindow(QMainWindow):
             self.poll.start()
         elif not want and self.poll.isActive():
             self.poll.stop()
+        self._update_steam_poll()
 
     def _poll(self):
         if not self._window_in_front():
@@ -1394,6 +1572,8 @@ class LibraryWindow(QMainWindow):
     def changeEvent(self, e):
         if e.type() in (QEvent.Type.ActivationChange, QEvent.Type.WindowStateChange):
             if self._window_in_front():
+                if self.pending_steam and self._steam_was_running:
+                    self._check_steam_exit()
                 running = bool((self.lib.get("counts") or {}).get("running")) or bool(self.started)
                 if self._fsw_dirty:
                     self._fsw_dirty = False
@@ -1419,6 +1599,7 @@ class LibraryWindow(QMainWindow):
 
     def hideEvent(self, e):
         self.poll.stop()
+        self.steam_poll.stop()
         if getattr(self, "fsw_timer", None) is not None and self.fsw_timer.isActive():
             self.fsw_timer.stop()
             self._fsw_dirty = True

@@ -31,9 +31,13 @@ must = [
     LIB + "/nfua_terminal/settings.py",
     LIB + "/nfua_terminal/paste_guard.py",
     LIB + "/nfua_terminal/cheatsheet.py",
+    LIB + "/nfua_terminal/prompt_state.py",
+    LIB + "/nfua_terminal/shell_init.py",
+    LIB + "/nfua_terminal/suggestions.py",
     LIB + "/nfua_terminal/split_model.py",
     LIB + "/nfua_terminal/theme_gtk.py",
     LIB + "/nfua_terminal/helpers/edit",
+    LIB + "/nfua_terminal/ui/suggest_overlay.py",
     LIB + "/nfua_terminal/ui/window.py",
     LIB + "/assets/nfua-terminal.svg",
 ]

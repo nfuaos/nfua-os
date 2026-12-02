@@ -112,6 +112,7 @@ _sig(_x, "XGrabKey", c_int, D, c_int, c_uint, W, c_int, c_int, c_int)
 _sig(_x, "XUngrabKey", c_int, D, c_int, c_uint, W)
 _sig(_x, "XGrabKeyboard", c_int, D, W, c_int, c_int, c_int, c_ulong)
 _sig(_x, "XUngrabKeyboard", c_int, D, c_ulong)
+_sig(_x, "XAllowEvents", c_int, D, c_int, c_ulong)
 _sig(_x, "XQueryKeymap", c_int, D, c_char * 32)
 _sig(_x, "XGetModifierMapping", POINTER(XModifierKeymap), D)
 _sig(_x, "XFreeModifiermap", c_int, POINTER(XModifierKeymap))
@@ -169,6 +170,9 @@ KEY_PRESS, KEY_RELEASE, PROPERTY_NOTIFY, MAPPING_NOTIFY = 2, 3, 28, 34
 DESTROY_NOTIFY, UNMAP_NOTIFY, CONFIGURE_NOTIFY = 17, 18, 22
 STRUCTURE_NOTIFY_MASK = 1 << 17
 SHIFT, LOCK, CONTROL, MOD1 = 1, 2, 4, 8
+GRAB_MODE_SYNC, GRAB_MODE_ASYNC = 0, 1
+ASYNC_KEYBOARD = 3
+CURRENT_TIME = 0
 PROPERTY_CHANGE_MASK = 1 << 22
 SUBSTRUCTURE = (1 << 19) | (1 << 20)          # SubstructureNotify | SubstructureRedirect
 XK = {"Tab": 0xff09, "ISO_Left_Tab": 0xfe20, "Escape": 0xff1b, "Return": 0xff0d, "KP_Enter": 0xff8d,
@@ -214,6 +218,8 @@ class X:
         self.root = _x.XDefaultRootWindow(self.d)
         self.fd = _x.XConnectionNumber(self.d)
         self._atoms = {}
+        self.keyboard_grabbed = False
+        self.grab_window = 0
         ev, er = c_int(), c_int()
         self.composite = bool(_xc and _xr and _xc.XCompositeQueryExtension(self.d, byref(ev), byref(er)))
         self.render = bool(_xr)
@@ -382,20 +388,68 @@ class X:
         return {i * 8 + b for i in range(32) if raw[i] for b in range(8) if raw[i] & (1 << b)}
 
     def grab_key(self, keycode, mods):
-        _x.XGrabKey(self.d, keycode, mods, self.root, 0, 1, 1)
+        _x.XGrabKey(self.d, keycode, mods, self.root, 0, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC)
 
     def ungrab_key(self, keycode, mods):
         _x.XUngrabKey(self.d, keycode, mods, self.root)
 
-    def grab_keyboard(self, time=0, win=None):
-        """True when the whole keyboard is ours until ungrab_keyboard()."""
-        if win and _x.XGrabKeyboard(self.d, win, 0, 1, 1, time) == 0:
+    def grab_keyboard(self, time=CURRENT_TIME, win=None):
+        """True when the whole keyboard is ours until ungrab_keyboard().
+        Checks X.errors around XGrabKeyboard because libX11 returns GrabSuccess (0) when _XReply
+        fails due to a protocol error such as BadWindow."""
+        if win:
+            before = X.errors
+            rc = _x.XGrabKeyboard(self.d, win, 0, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC, time)
+            if rc == 0 and X.errors == before:
+                self.keyboard_grabbed = True
+                self.grab_window = int(win)
+                return True
+        before = X.errors
+        rc = _x.XGrabKeyboard(self.d, self.root, 0, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC, time)
+        if rc == 0 and X.errors == before:
+            self.keyboard_grabbed = True
+            self.grab_window = int(self.root)
             return True
-        return _x.XGrabKeyboard(self.d, self.root, 0, 1, 1, time) == 0
+        return False
 
-    def ungrab_keyboard(self, time=0):
-        _x.XUngrabKeyboard(self.d, time)
-        _x.XFlush(self.d)
+    def allow_keyboard(self, time=CURRENT_TIME):
+        """Thaw any frozen keyboard queue on this connection."""
+        if not self.d:
+            return
+        _x.XAllowEvents(self.d, ASYNC_KEYBOARD, time)
+
+    def ungrab_keyboard(self, time=CURRENT_TIME):
+        """Unconditionally thaw queued keyboard events, release any active/passive keyboard grab,
+        and sync so the X server has applied the ungrab before returning."""
+        if not self.d:
+            self.keyboard_grabbed = False
+            self.grab_window = 0
+            return
+        try:
+            _x.XAllowEvents(self.d, ASYNC_KEYBOARD, CURRENT_TIME)
+            _x.XUngrabKeyboard(self.d, time)
+            if time != CURRENT_TIME:
+                _x.XUngrabKeyboard(self.d, CURRENT_TIME)
+            _x.XSync(self.d, 0)
+            _x.XFlush(self.d)
+        finally:
+            self.keyboard_grabbed = False
+            self.grab_window = 0
+
+    def close(self):
+        """Release any keyboard grab and close this X connection."""
+        d, self.d = self.d, None
+        if not d:
+            return
+        try:
+            _x.XAllowEvents(d, ASYNC_KEYBOARD, CURRENT_TIME)
+            _x.XUngrabKeyboard(d, CURRENT_TIME)
+            _x.XSync(d, 0)
+        finally:
+            self.keyboard_grabbed = False
+            self.grab_window = 0
+            _own_displays.discard(d)
+            _x.XCloseDisplay(d)
 
     # ---- pictures of windows
     def redirect(self, frame):

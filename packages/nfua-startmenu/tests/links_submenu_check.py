@@ -30,10 +30,17 @@ old_env = dict(os.environ)
 
 WANT_LINKS = {
     "nfua-link-website.desktop": ("NFUA OS Website", "https://nfuaos.org"),
+    "nfua-link-patches.desktop": ("Patch Notes", "https://nfuaos.org/patches"),
     "nfua-link-leaderboard.desktop": ("Leaderboard", "https://nfuaos.org/leaderboard"),
     "nfua-link-github.desktop": ("GitHub", "https://github.com/nfuaos"),
     "nfua-link-discord.desktop": ("Discord", "https://nfuaos.org/discord"),
+    "nfua-link-bug.desktop": ("Report a Bug", "https://github.com/nfuaos/nfua-os/issues"),
 }
+BUNDLED_LINK_ICONS = (
+    "nfua-link-discord.svg",
+    "nfua-link-patches.svg",
+    "nfua-link-bug.svg",
+)
 
 try:
     fake_home = os.path.join(work, "home")
@@ -98,8 +105,11 @@ try:
         t.eq(info_hits, [], f"{lang}: info.desktop excluded from all folders and root")
         t.ok(expected_folder in folder_members,
              f"{lang}: {expected_folder!r} folder present in parsed menu tree", sorted(folder_members))
+        top_folder_order = [e.getName() for e in root.getEntries() if isinstance(e, xdg.Menu.Menu)]
+        t.eq(top_folder_order[-1] if top_folder_order else None, expected_folder,
+             f"{lang}: {expected_folder!r} is the very last top-level folder in startmenu.menu")
         t.eq(set(folder_members.get(expected_folder, ())), set(WANT_LINKS),
-             f"{lang}: {expected_folder!r} contains exactly the 4 link launchers")
+             f"{lang}: {expected_folder!r} contains exactly the 6 link launchers")
         for fid in WANT_LINKS:
             other = [k for k, v in folder_members.items() if k != expected_folder and fid in v]
             t.eq(other, [], f"{lang}: {fid} appears only inside {expected_folder!r}")
@@ -152,16 +162,33 @@ try:
     t.ok("info.desktop" not in all_cat_ids, "info.desktop absent from all menu_categories() entries")
 
     links_apps = {a["id"]: a for a in cat_map.get("NFUA OS Links", ())}
-    t.eq(set(links_apps), set(WANT_LINKS), "menu_categories() NFUA OS Links contains all 4 launchers")
+    t.eq(set(links_apps), set(WANT_LINKS), "menu_categories() NFUA OS Links contains all 6 launchers")
+
+    discord_raw = open(os.path.join(HERE, "menus", "applications", "nfua-link-discord.desktop"), encoding="utf-8").read()
+    t.ok("Icon=internet-chat" not in discord_raw and "nfua-link-discord.svg" in discord_raw,
+         "nfua-link-discord.desktop uses bundled crisp chat-bubble icon (not internet-chat)")
 
     themes_to_check = ["testbreeze"]
     if os.path.isdir("/usr/share/icons/elementary-xfce"):
         themes_to_check.append("elementary-xfce")
 
+    def _srgb_lum(r, g, b):
+        def ch(v):
+            v /= 255.0
+            return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+        return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+
+    def _contrast(l1, l2):
+        hi, lo = max(l1, l2), min(l1, l2)
+        return (hi + 0.05) / (lo + 0.05)
+
+    dark_lum = _srgb_lum(0x2b, 0x2b, 0x2b)
+    light_lum = _srgb_lum(0xff, 0xff, 0xff)
+
     for theme_name in themes_to_check:
         QIcon.setThemeName(theme_name)
         w7._ICONS.clear()
-        generic_img = QIcon.fromTheme("application-x-executable").pixmap(QSize(18, 18)).toImage().convertToFormat(
+        generic_img = QIcon.fromTheme("application-x-executable").pixmap(QSize(w7.ICON_LIST, w7.ICON_LIST)).toImage().convertToFormat(
             QImage.Format.Format_ARGB32_Premultiplied
         )
         for fid, (want_name, want_url) in WANT_LINKS.items():
@@ -178,13 +205,58 @@ try:
             t.ok(img != generic_img,
                  f"{theme_name} {fid}: icon {a['icon']!r} does not fall back to generic executable gear")
 
+    # Pixel luminance / contrast verification for bundled Discord, Patch Notes, and Report a Bug icons
+    for fid in ("nfua-link-discord.desktop", "nfua-link-patches.desktop", "nfua-link-bug.desktop"):
+        ic = w7.fast_icon(links_apps[fid]["icon"], w7.ICON_LIST)
+        im = ic.pixmap(QSize(w7.ICON_LIST, w7.ICON_LIST), 1.0).toImage().convertToFormat(QImage.Format.Format_ARGB32)
+        lums = []
+        sats = []
+        for y in range(im.height()):
+            for x in range(im.width()):
+                c = im.pixelColor(x, y)
+                if c.alpha() >= 128:
+                    lums.append(_srgb_lum(c.red(), c.green(), c.blue()))
+                    sats.append(c.hslSaturationF())
+        avg_l = sum(lums) / max(1, len(lums))
+        max_l = max(lums) if lums else 0.0
+        min_l = min(lums) if lums else 1.0
+        avg_s = sum(sats) / max(1, len(sats))
+        t.ok(len(lums) >= 40 and avg_s >= 0.40 and _contrast(avg_l, dark_lum) >= 3.0
+             and _contrast(max_l, dark_lum) >= 7.0 and _contrast(min_l, light_lum) >= 4.5,
+             f"{fid}: bundled icon is colourful and high-contrast on both dark and light panes",
+             {"opaque": len(lums), "avg_s": round(avg_s, 3), "vs_dark": round(_contrast(avg_l, dark_lum), 2),
+              "max_vs_dark": round(_contrast(max_l, dark_lum), 2), "min_vs_light": round(_contrast(min_l, light_lum), 2)})
+
     QIcon.setThemeName("testbreeze")
     w7._ICONS.clear()
     menu.build_all()
     tree = menu.trees["all"]
+    top_names = [tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())]
     top_items = {tree.topLevelItem(i).text(0): tree.topLevelItem(i) for i in range(tree.topLevelItemCount())}
     t.ok("Help" not in top_items, "All Programs tree does not contain Help")
     t.ok("NFUA OS Links" in top_items, "All Programs tree contains NFUA OS Links")
+    t.eq(top_names[-1] if top_names else None, "NFUA OS Links",
+         "NFUA OS Links is pinned at the very bottom of All Programs")
+
+    # Even with a custom saved all_order putting NFUA OS Links first, it stays pinned at the bottom
+    menu.conf["all_order"] = ["folder:/NFUA OS Links", "folder:/Utilities"]
+    menu.build_all()
+    top_names_ordered = [tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())]
+    t.eq(top_names_ordered[-1] if top_names_ordered else None, "NFUA OS Links",
+         "NFUA OS Links remains pinned at the very bottom even with custom all_order")
+    # AllDrag: NFUA OS Links is not draggable, and dropping another item at max index clamps above it
+    links_it = tree.topLevelItem(tree.topLevelItemCount() - 1)
+    t.ok(not menu.all_drag.draggable(links_it, links_it.data(0, Qt.ItemDataRole.UserRole)),
+         "AllDrag refuses to drag pinned-bottom NFUA OS Links")
+    if tree.topLevelItemCount() >= 2:
+        first_it = tree.topLevelItem(0)
+        menu.all_drag.drop(first_it, 999)
+        after_drop = [tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())]
+        t.eq(after_drop[-1], "NFUA OS Links",
+             "AllDrag clamps drops above NFUA OS Links so it stays last")
+    menu.conf.pop("all_order", None)
+    menu.build_all()
+    top_items = {tree.topLevelItem(i).text(0): tree.topLevelItem(i) for i in range(tree.topLevelItemCount())}
 
     links_item = top_items["NFUA OS Links"]
     t.eq(links_item.data(0, w7.ICON_KEY), "catslot:internet",
@@ -192,7 +264,7 @@ try:
     t.ok(not links_item.icon(0).isNull(), "NFUA OS Links folder has a non-null icon")
     child_names = {links_item.child(i).text(0): links_item.child(i) for i in range(links_item.childCount())}
     t.eq(set(child_names), {nm for nm, _url in WANT_LINKS.values()},
-         "NFUA OS Links tree item contains all 4 link items")
+         "NFUA OS Links tree item contains all 6 link items")
     for nm, child in child_names.items():
         t.ok(not child.icon(0).isNull(), f"All Programs child {nm!r} has a non-null icon")
 
@@ -225,6 +297,9 @@ try:
         for fid in WANT_LINKS:
             t.ok(f"{app_root}/menus/applications/{fid}" in staged,
                  f"install.py --system stages menus/applications/{fid}")
+        for icon_fn in BUNDLED_LINK_ICONS:
+            t.ok(f"{app_root}/icons/links/{icon_fn}" in staged,
+                 f"install.py --system stages icons/links/{icon_fn}")
     finally:
         run.cleanup()
 finally:

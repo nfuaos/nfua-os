@@ -423,6 +423,37 @@ def ini_remove(path, section, key):
     return True
 
 
+def _ast_partial(node):
+    """Like ast.literal_eval, but on a dict or list keeps literal entries and drops dynamic items (e.g. *fn())."""
+    import ast
+    try:
+        return ast.literal_eval(node)
+    except ValueError:
+        if isinstance(node, ast.Dict):
+            out = {}
+            for k, v in zip(node.keys, node.values):
+                if k is None:
+                    continue
+                try:
+                    kv = ast.literal_eval(k)
+                    out[kv] = _ast_partial(v)
+                except ValueError:
+                    continue
+            if out:
+                return out
+        elif isinstance(node, ast.List):
+            out = []
+            for elt in node.elts:
+                if isinstance(elt, ast.Starred):
+                    continue
+                try:
+                    out.append(_ast_partial(elt))
+                except ValueError:
+                    continue
+            return out
+        raise
+
+
 def py_defaults(pyfile, name="DEFAULTS"):
     """A literal table (`DEFAULTS = {...}`) out of another project's source, WITHOUT running it."""
     import ast
@@ -434,7 +465,7 @@ def py_defaults(pyfile, name="DEFAULTS"):
     for node in tree.body:
         if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == name:
             try:
-                return ast.literal_eval(node.value)
+                return _ast_partial(node.value)
             except ValueError as e:
                 raise Missing("%s in %s is not a plain table (%s)" % (name, tilde(pyfile), e))
     raise Missing("no %s in %s" % (name, tilde(pyfile)))

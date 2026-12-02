@@ -408,6 +408,148 @@ def automatic():
     cli("--steam-options", "--undo", "all")
 
 
+def steam_busy_and_downloads():
+    """R23: active Steam download detection (StateUpdateRunning=256, excludes paused=512 /
+    uninstalling=2048 / queued=4|2), steam_busy() with lib= and Steam-not-running guard."""
+    t.eq(steam.active_downloads(), [], "no active downloads in clean stand-in Steam")
+    acf_dl = os.path.join(P["steam"], "steamapps", "appmanifest_620.acf")
+    acf_run = os.path.join(P["steam"], "steamapps", "appmanifest_623.acf")
+    acf_paused = os.path.join(P["steam"], "steamapps", "appmanifest_621.acf")
+    acf_uninst = os.path.join(P["steam"], "steamapps", "appmanifest_624.acf")
+    acf_queued = os.path.join(P["steam"], "steamapps", "appmanifest_622.acf")
+    try:
+        fixtures.write(acf_dl, fixtures.kv({"AppState": {
+            "appid": "620", "name": "Active Download Game", "StateFlags": "1026",
+            "BytesToDownload": "1000000", "BytesDownloaded": "250000", "installdir": "ActiveDl",
+        }}))
+        fixtures.write(acf_run, fixtures.kv({"AppState": {
+            "appid": "623", "name": "Update Running Game", "StateFlags": "256",
+            "installdir": "UpRun",
+        }}))
+        fixtures.write(acf_paused, fixtures.kv({"AppState": {
+            "appid": "621", "name": "Paused Download Game", "StateFlags": str(1024 | 512),
+            "BytesToDownload": "1000000", "BytesDownloaded": "100000", "installdir": "PausedDl",
+        }}))
+        fixtures.write(acf_uninst, fixtures.kv({"AppState": {
+            "appid": "624", "name": "Uninstalling Game", "StateFlags": str(1024 | 2048),
+            "BytesToDownload": "1000000", "BytesDownloaded": "0", "installdir": "Uninst",
+        }}))
+        fixtures.write(acf_queued, fixtures.kv({"AppState": {
+            "appid": "622", "name": "Queued Update Game", "StateFlags": str(4 | 2),
+            "installdir": "QueuedUp",
+        }}))
+        dls = steam.active_downloads()
+        t.eq(dls, [("620", "Active Download Game"), ("623", "Update Running Game")],
+             "active_downloads detects 1026 + StateUpdateRunning(256) and ignores paused(512)/uninstalling(2048)/queued")
+        lib_now = library.scan()
+        # Bug 2: when Steam is NOT running, steam_busy() returns empty even with manifests on disk
+        busy_stopped = steamopts.steam_busy(lib=lib_now, exclude_appid="200")
+        t.eq(busy_stopped, {"running": [], "downloads": []},
+             "steam_busy returns empty when Steam is not running")
+        # Now with Steam running: paused(512) must NOT be re-added from lib['games'] installing flag
+        profiles.set_fields("steam:200", {"steam_option": "on"})
+        fake = fixtures.fake_steam(P)
+        game = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "AppId=100",
+                                 os.environ["NFUA_GAMES_APPID_MARKER"]], start_new_session=True)
+        try:
+            time.sleep(0.3)
+            busy = steamopts.steam_busy(lib=lib_now, exclude_appid="200")
+            t.eq(busy["downloads"], [("620", "Active Download Game"), ("623", "Update Running Game")],
+                 "steam_busy(lib=...) reports active downloads and still excludes paused(1024|512) and uninstalling(2048)")
+            t.eq([a for a, _n in busy["running"]], ["100"], "steam_busy detects running game 100 while Steam runs")
+            busy_ex = steamopts.steam_busy(lib=lib_now, exclude_appid="620")
+            t.eq(busy_ex["downloads"], [("623", "Update Running Game")], "exclude_appid skips the target app itself")
+            t.raises(steamopts.GameRunning, lambda: steamopts.apply(close=True),
+                     "default apply(close=True) still refuses while a Steam game runs")
+            fixtures.clear_calls(P)
+            res = steamopts.apply(close=True, allow_running=True)
+            fake.wait(timeout=5)
+            t.ok(res["steam_closed"] and "steam -shutdown" in fixtures.calls(P),
+                 "apply(close=True, allow_running=True) shuts down Steam cleanly after explicit confirmation")
+            t.eq(lo(U2, "200"), "nfua-games --run %command%", "... and writes pending VDF")
+        finally:
+            if fake.poll() is None:
+                fake.terminate()
+                fake.wait(timeout=5)
+            game.terminate()
+            game.wait(timeout=5)
+            profiles.set_fields("steam:200", {"steam_option": "default"})
+            steamopts.apply()
+    finally:
+        for p in (acf_dl, acf_run, acf_paused, acf_uninst, acf_queued):
+            if os.path.exists(p):
+                os.remove(p)
+
+
+def watch_lock_and_toctou():
+    """Bug 4a: _ApplyLock serializes concurrent VDF passes and _watch_apply_locked() re-checks
+    steam.steam_running() inside the lock to prevent TOCTOU writes after Steam restarts."""
+    import threading
+    # 1. _ApplyLock serializes two threads
+    events = []
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def holder():
+        with steamopts._ApplyLock():
+            events.append("t1-enter")
+            acquired.set()
+            release.wait(timeout=5)
+            events.append("t1-exit")
+
+    def waiter():
+        acquired.wait(timeout=5)
+        with steamopts._ApplyLock():
+            events.append("t2-enter")
+
+    th1 = threading.Thread(target=holder)
+    th2 = threading.Thread(target=waiter)
+    th1.start()
+    th2.start()
+    acquired.wait(timeout=5)
+    time.sleep(0.15)
+    t.eq(events, ["t1-enter"], "_ApplyLock blocks second waiter while held")
+    release.set()
+    th1.join(timeout=5)
+    th2.join(timeout=5)
+    t.eq(events, ["t1-enter", "t1-exit", "t2-enter"], "_ApplyLock serializes access strictly")
+
+    # 2. TOCTOU: Steam starts while _watch_apply_locked() is waiting on _ApplyLock -> writes nothing
+    profiles.set_fields("steam:200", {"steam_option": "on"})
+    t.eq(lo(U2, "200"), None, "precondition: game 200 has no LaunchOptions yet")
+    lock_ready = threading.Event()
+    lock_drop = threading.Event()
+    out = []
+
+    def hold_then_release():
+        with steamopts._ApplyLock():
+            lock_ready.set()
+            lock_drop.wait(timeout=5)
+
+    def run_watch_pass():
+        out.append(steamopts._watch_apply_locked())
+
+    h = threading.Thread(target=hold_then_release)
+    h.start()
+    lock_ready.wait(timeout=5)
+    w_th = threading.Thread(target=run_watch_pass)
+    w_th.start()
+    time.sleep(0.1)
+    fake = fixtures.fake_steam(P)
+    try:
+        t.ok(steam.steam_running(), "fake Steam started while _watch_apply_locked waits on _ApplyLock")
+        lock_drop.set()
+        h.join(timeout=5)
+        w_th.join(timeout=5)
+        t.eq(out, [None], "_watch_apply_locked returns None when Steam started before lock was acquired")
+        t.eq(lo(U2, "200"), None, "... and writes nothing while Steam runs (no TOCTOU race)")
+    finally:
+        fake.terminate()
+        fake.wait(timeout=5)
+        profiles.set_fields("steam:200", {"steam_option": "default"})
+        steamopts.apply()
+
+
 def fence():
     real = REAL_BEFORE[0][0] if REAL_BEFORE else "/nonexistent/userdata/1/config/localconfig.vdf"
     t.raises(launch.Refused, lambda: steamopts._gate_write(real), "in a test, a real Steam file is never written")
@@ -438,7 +580,7 @@ def real_untouched():
         t.ok(True, "the real localconfig.vdf files are unchanged (%d)" % len(after))
 
 
-for fn in (exact_edits, compose, plan_and_apply, per_game_and_hand_edit, steam_running, automatic, hand_made, fence,
-           real_untouched):
+for fn in (exact_edits, compose, plan_and_apply, per_game_and_hand_edit, steam_running, automatic, hand_made,
+           steam_busy_and_downloads, watch_lock_and_toctou, fence, real_untouched):
     t.section(fn)
 sys.exit(t.finish())

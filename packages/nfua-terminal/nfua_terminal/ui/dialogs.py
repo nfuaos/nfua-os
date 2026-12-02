@@ -14,6 +14,7 @@ TERMINAL_SUMMARY = (
 TERMINAL_FEATURES = (
     "Split panes Left / Right and Top / Bottom, plus reorderable tabs",
     "Scrollback search (Find), clickable URLs and paths, and quoted drag-and-drop",
+    "Local command suggestions, inline ghost-text completion, and typo hints",
     "Easy Mode smart Ctrl+C/V with safe-paste guard, optional Beginner Helper Bar, and Cheat Sheet",
     "Preferences, font customization, and live NFUA Dark / Light theme & 16-colour palette",
 )
@@ -32,6 +33,7 @@ TERMINAL_SHORTCUTS = (
     ("Ctrl+Shift+C / Ctrl+Shift+V", "Copy selection / paste clipboard"),
     ("Ctrl+C / Ctrl+V", "Smart copy or interrupt / safe paste (Easy Mode)"),
     ("Shift+Insert", "Safe paste primary selection (Easy Mode)"),
+    ("Right (→) / Tab / Esc", "Accept ghost text, pick suggestion, or hide popup"),
     ("Ctrl++ / Ctrl+- / Ctrl+0", "Zoom font in, zoom out, or reset zoom"),
     ("Ctrl+Click", "Open URL or local file path under pointer"),
 )
@@ -249,6 +251,10 @@ class PreferencesDialog(Gtk.Dialog):
         self.helper_chk.set_active(bool(self._cfg.get("helper_bar", False)))
         box.pack_start(self.helper_chk, False, False, 0)
 
+        self.suggestions_chk = Gtk.CheckButton(label="Show local command suggestions & inline ghost text")
+        self.suggestions_chk.set_active(bool(self._cfg.get("suggestions", True)))
+        box.pack_start(self.suggestions_chk, False, False, 0)
+
         self.rclick_chk = Gtk.CheckButton(label="In Easy Mode, right-click pastes when nothing is selected")
         self.rclick_chk.set_active(bool(self._cfg.get("easy_right_click_paste", True)))
         box.pack_start(self.rclick_chk, False, False, 0)
@@ -279,6 +285,7 @@ class PreferencesDialog(Gtk.Dialog):
             "cursor_blink": bool(self.blink_chk.get_active()),
             "audible_bell": bool(self.bell_chk.get_active()),
             "helper_bar": bool(self.helper_chk.get_active()),
+            "suggestions": bool(self.suggestions_chk.get_active()),
             "easy_right_click_paste": bool(self.rclick_chk.get_active()),
             "safe_paste_warn": bool(self.safe_paste_chk.get_active()),
             "confirm_close_running": bool(self.confirm_close_chk.get_active()),

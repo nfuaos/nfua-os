@@ -525,7 +525,7 @@ def keep_tests():
         conf = os.path.join(d, "nfua-greeter.conf")
     t.eq(I.kept_values(P), {}, "first install (no settings file): nothing kept, numlock = default")
     import conf as C
-    t.eq(C.KEYS["numlock"][0], False, "numlock default off (laptop keypads)")
+    t.eq(C.KEYS["numlock"][0], True, "R32: numlock default on at login screen")
     with open(P.conf, "w") as f:
         f.write("[greeter]\nnumlock=true\nscale=2\nclock-24h=false\n")
     t.eq(I.kept_values(P), {"numlock": True}, "re-install keeps the installed numlock=true (this PC), nothing else")
@@ -1178,8 +1178,82 @@ def xkb_and_x4_tests():
          "X-4: launcher ignores test switches without harness marker", r.stderr)
 
 
+def numlock_tests():
+    """R32: enable_numlock prefers `numlockx on`, falls back to XKB XkbLockModifiers, honours
+    NFUA_GREETER_NO_NUMLOCK=1, bounds timeouts, and fails open without raising."""
+    import xkb
+
+    d = tempfile.mkdtemp(dir=TMP)
+    log_ok = os.path.join(d, "numlockx.log")
+    ok_bin = os.path.join(d, "numlockx")
+    with open(ok_bin, "w") as f:
+        f.write("#!/bin/sh\necho \"$*\" >> %s\nexit 0\n" % log_ok)
+    os.chmod(ok_bin, 0o755)
+
+    # 1. Opt-out via NFUA_GREETER_NO_NUMLOCK=1 skips both numlockx and XKB
+    called_xkb = []
+    orig_set = xkb.set_numlock
+    class FakeX:
+        d = 1
+
+    try:
+        xkb.set_numlock = lambda x, on=True: (called_xkb.append(on), True)[1]
+        t.eq(xkb.enable_numlock(FakeX(), env={"PATH": d, "NFUA_GREETER_NO_NUMLOCK": "1"}),
+             (False, "disabled"), "R32: NFUA_GREETER_NO_NUMLOCK=1 skips numlock")
+        t.ok(not os.path.exists(log_ok) and not called_xkb, "R32: disabled invokes neither numlockx nor XKB")
+
+        # 2. Stand-in numlockx on PATH is preferred and called with 'on'
+        t.eq(xkb.enable_numlock(FakeX(), env={"PATH": d}), (True, "numlockx"),
+             "R32: available numlockx on PATH turns NumLock on")
+        t.eq(open(log_ok).read().strip(), "on", "R32: numlockx called with 'on'")
+        t.eq(called_xkb, [], "R32: XKB fallback skipped when numlockx succeeded")
+
+        # 3. Failing numlockx (exit 1) falls back cleanly to XKB, and fails open with x=None
+        fail_dir = os.path.join(d, "fail")
+        os.makedirs(fail_dir)
+        fail_bin = os.path.join(fail_dir, "numlockx")
+        with open(fail_bin, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(fail_bin, 0o755)
+        t.eq(xkb.enable_numlock(None, env={"PATH": fail_dir}), (False, "unavailable"),
+             "R32: failing numlockx with no X fails open cleanly")
+        t.eq(xkb.enable_numlock(FakeX(), env={"PATH": fail_dir}), (True, "xkb"),
+             "R32: failing numlockx falls back to XKB XkbLockModifiers")
+        t.eq(called_xkb, [True], "R32: XKB fallback called set_numlock(x, True)")
+
+        # 4. Hanging numlockx times out cleanly without blocking and falls back
+        hang_dir = os.path.join(d, "hang")
+        os.makedirs(hang_dir)
+        hang_bin = os.path.join(hang_dir, "numlockx")
+        with open(hang_bin, "w") as f:
+            f.write("#!/bin/sh\nexec /bin/sleep 5\n")
+        os.chmod(hang_bin, 0o755)
+        called_xkb.clear()
+        t0 = time.monotonic()
+        res = xkb.enable_numlock(FakeX(), timeout=0.2, env={"PATH": hang_dir})
+        dt = time.monotonic() - t0
+        t.eq(res, (True, "xkb"), "R32: timed-out numlockx falls back to XKB")
+        t.ok(0.15 <= dt < 2.0, "R32: timed-out numlockx bounded by timeout (%.2fs)" % dt, dt)
+
+        # 5. Missing numlockx with no X or failing XKB fails open cleanly
+        empty_dir = os.path.join(d, "empty")
+        os.makedirs(empty_dir)
+        t.eq(xkb.enable_numlock(None, env={"PATH": empty_dir}), (False, "unavailable"),
+             "R32: absent numlockx and no X fails open cleanly")
+        t.eq(xkb.enable_numlock(None, numlockx_bin=""), (False, "unavailable"),
+             "R32: forced-absent numlockx_bin='' and no X fails open cleanly")
+
+        def boom(_x, _on=True):
+            raise RuntimeError("simulated XKB failure")
+        xkb.set_numlock = boom
+        t.eq(xkb.enable_numlock(FakeX(), env={"PATH": empty_dir}), (False, "unavailable"),
+             "R32: XKB exception fails open cleanly")
+    finally:
+        xkb.set_numlock = orig_set
+
+
 for fn in (conf_tests, prompt_tests, preselect_tests, launcher_tests, guard_tests, status_cli_tests, binding_tests, vendor_tests, vendor_licence_tests, vendor_snapshot_tests,
            cursor_tests, scale_tests, keep_tests,
-           agent_gate_tests, install_guard_tests, other_config_tests, font_tests, root_step_tests, reset_tests, avatar_tests, xkb_and_x4_tests):
+           agent_gate_tests, install_guard_tests, other_config_tests, font_tests, root_step_tests, reset_tests, avatar_tests, xkb_and_x4_tests, numlock_tests):
     t.section(fn, fn.__name__)
 sys.exit(t.finish())

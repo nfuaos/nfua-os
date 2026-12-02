@@ -580,11 +580,15 @@ check("M-152: desktop.py --keys --json and no-DISPLAY offscreen exit cleanly",
       r_keys.returncode == 0 and "wallpaper.image" in r_keys.stdout and r_nodisp.returncode == 0,
       (r_keys.returncode, r_nodisp.returncode, r_nodisp.stderr))
 
-# ---- M-187: Direct 1-click Folder style toggle (Classic / Rounded <-> Esports) in Personalize
+# ---- M-187 / R15: Direct 1-click Icon & folder style toggle (Classic / Rounded <-> Esports) in Personalize
 d_fs = P.show(view)
 pump(0.3)
 check("M-187: Folder style buttons exist with Classic / Rounded active initially",
       set(d_fs.folder_style_btns) == {"classic", "esports"}
+      and d_fs.folder_style_label.text() == "Icon & folder style"
+      and d_fs.folder_style_label.toolTip() == P.FOLDER_STYLE_TIP
+      and d_fs.folder_style_btns["classic"].toolTip() == P.FOLDER_STYLE_TIP
+      and d_fs.folder_style_btns["esports"].toolTip() == P.FOLDER_STYLE_TIP
       and d_fs.folder_style_btns["classic"].text() == "Classic / Rounded"
       and d_fs.folder_style_btns["esports"].text() == "Esports"
       and d_fs.folder_style_btns["classic"].isChecked()
@@ -592,17 +596,26 @@ check("M-187: Folder style buttons exist with Classic / Rounded active initially
       and d_fs.folder_style_btns["classic"].isEnabled()
       and d_fs.folder_style_btns["esports"].isEnabled()
       and not d_fs.folder_style_msg.isVisible(),
-      {k: (b.text(), b.isChecked(), b.isEnabled()) for k, b in d_fs.folder_style_btns.items()})
+      {k: (b.text(), b.isChecked(), b.isEnabled(), b.toolTip()) for k, b in d_fs.folder_style_btns.items()})
 
-# 1-click toggle to Esports writes Explorer config & updates Desktop core.folder_icons()
+check("R15: Classic / Rounded button has rounded border-radius while Esports has 0px sharp corners",
+      "border-radius: 7px" in d_fs.folder_style_btns["classic"].styleSheet()
+      and "border-radius: 0px" in d_fs.folder_style_btns["esports"].styleSheet(),
+      {k: b.styleSheet() for k, b in d_fs.folder_style_btns.items()})
+
+# 1-click toggle to Esports writes Explorer config & updates Desktop core.folder_icons() (safe with nfua-settings absent)
 d_fs.folder_style_btns["esports"].click()
 pump(0.2)
 check("M-187: clicking Esports sets folder_icons=esports in Explorer config & updates live state",
       json.load(open(CFG)).get("folder_icons") == "esports"
       and bridge.core.folder_icons() == "esports"
       and d_fs.folder_style_btns["esports"].isChecked()
-      and not d_fs.folder_style_btns["classic"].isChecked(),
-      (json.load(open(CFG)).get("folder_icons"), bridge.core.folder_icons()))
+      and not d_fs.folder_style_btns["classic"].isChecked()
+      and not d_fs.folder_style_msg.isVisible()
+      and "border-radius: 7px" in d_fs.folder_style_btns["classic"].styleSheet()
+      and "border-radius: 0px" in d_fs.folder_style_btns["esports"].styleSheet(),
+      (json.load(open(CFG)).get("folder_icons"), bridge.core.folder_icons(),
+       d_fs.folder_style_msg.text(), {k: b.styleSheet() for k, b in d_fs.folder_style_btns.items()}))
 
 # 1-click toggle back to Classic / Rounded
 d_fs.folder_style_btns["classic"].click()
@@ -627,10 +640,13 @@ check("M-187: external Explorer folder_icons change refreshes Personalize toggle
       and not d_fs.folder_style_btns["classic"].isChecked(),
       (bridge.core.folder_icons(), d_fs.folder_style_btns["esports"].isChecked()))
 
-# Stand-in nfua-explorer CLI on PATH verifies exact --get / --set CLI wiring
+# Stand-in nfua-explorer + nfua-settings CLIs on PATH verify exact --get / --set wiring for both apps (R15)
 EX_STATE = os.path.join(SB, "ex_cli_state.json")
 EX_LOG = os.path.join(SB, "ex_cli.log")
+SET_STATE = os.path.join(SB, "set_cli_state.json")
+SET_LOG = os.path.join(SB, "set_cli.log")
 json.dump({"folder_icons": "classic"}, open(EX_STATE, "w"))
+json.dump({"icon_style": "line"}, open(SET_STATE, "w"))
 ex_bin = os.path.join(SB, "bin", "nfua-explorer")
 open(ex_bin, "w").write("""#!/usr/bin/env python3
 import json, sys
@@ -651,21 +667,48 @@ if a[:1] == ["--set"] and len(a) == 2 and a[1].startswith("folder_icons="):
 sys.exit(2)
 """ % (EX_STATE, EX_LOG))
 os.chmod(ex_bin, 0o755)
+set_bin = os.path.join(SB, "bin", "nfua-settings")
+open(set_bin, "w").write("""#!/usr/bin/env python3
+import json, sys
+st_path = %r
+log_path = %r
+a = sys.argv[1:]
+open(log_path, "a").write(json.dumps(a) + "\\n")
+st = json.load(open(st_path))
+if a[:1] == ["--set"] and len(a) == 2 and a[1].startswith("icon_style="):
+    val = a[1].split("=", 1)[1]
+    if val not in ("line", "sharp"):
+        sys.exit(1)
+    st["icon_style"] = val
+    json.dump(st, open(st_path, "w"))
+    print(json.dumps(val)); sys.exit(0)
+sys.exit(2)
+""" % (SET_STATE, SET_LOG))
+os.chmod(set_bin, 0o755)
 d_fs._refresh_folder_style()
 d_fs.folder_style_btns["esports"].click()
 pump(0.1)
+ex_after_esports = json.load(open(EX_STATE))["folder_icons"]
+set_after_esports = json.load(open(SET_STATE))["icon_style"]
+check("R15: clicking Esports sets folder_icons=esports AND icon_style=sharp",
+      ex_after_esports == "esports" and set_after_esports == "sharp"
+      and not d_fs.folder_style_msg.isVisible(),
+      (ex_after_esports, set_after_esports, d_fs.folder_style_msg.text()))
 d_fs.folder_style_btns["classic"].click()
 pump(0.1)
 ex_calls = [json.loads(ln) for ln in open(EX_LOG).read().splitlines() if ln.strip()]
-check("M-187: nfua-explorer CLI receives exact --get / --set folder_icons=esports|classic args",
+set_calls = [json.loads(ln) for ln in open(SET_LOG).read().splitlines() if ln.strip()]
+check("M-187 / R15: clicking Classic / Rounded sets folder_icons=classic AND icon_style=line with exact CLI args",
       ["--get", "folder_icons"] in ex_calls
       and ["--set", "folder_icons=esports"] in ex_calls
       and ["--set", "folder_icons=classic"] in ex_calls
-      and json.load(open(EX_STATE))["folder_icons"] == "classic",
-      ex_calls)
-os.remove(ex_bin)
+      and set_calls == [["--set", "icon_style=sharp"], ["--set", "icon_style=line"]]
+      and json.load(open(EX_STATE))["folder_icons"] == "classic"
+      and json.load(open(SET_STATE))["icon_style"] == "line"
+      and not d_fs.folder_style_msg.isVisible(),
+      (ex_calls, set_calls))
 
-# Automation / agent session gate locks Folder style when targeting real home
+# Automation / agent session gate locks Folder style when targeting real home (blocks both Explorer & Settings)
 import pwd as _pwd
 from nfua_common import automation as _auto
 _orig_getpwuid = _pwd.getpwuid
@@ -681,21 +724,27 @@ try:
         os.environ[_marker] = "1"
         d_fs._refresh_folder_style()
         open(EX_LOG, "w").close()
+        open(SET_LOG, "w").close()
         d_fs._set_folder_style("esports")
         pump(0.1)
-        check("M-187: %s gate disables Folder style buttons, shows reason, and writes nothing" % _marker,
+        _set_blocked = [json.loads(ln) for ln in open(SET_LOG).read().splitlines() if ln.strip()]
+        check("M-187 / R15: %s gate disables style buttons, shows reason, and writes nothing to Explorer or Settings" % _marker,
               P._folder_style_gate() == P.FOLDER_STYLE_LOCKED
               and not d_fs.folder_style_btns["classic"].isEnabled()
               and not d_fs.folder_style_btns["esports"].isEnabled()
               and d_fs.folder_style_msg.isVisible()
               and d_fs.folder_style_msg.text() == P.FOLDER_STYLE_LOCKED
-              and json.load(open(_real_like_cfg))["folder_icons"] == "classic",
-              (P._folder_style_gate(), d_fs.folder_style_msg.text()))
+              and json.load(open(_real_like_cfg))["folder_icons"] == "classic"
+              and _set_blocked == [],
+              (P._folder_style_gate(), d_fs.folder_style_msg.text(), _set_blocked))
         os.environ.pop(_marker, None)
 finally:
     os.environ.update(_saved_auto)
     CO.pwd.getpwuid = _orig_getpwuid
     bridge.core.CFG_PATH = _orig_cfg_path
+    for _p in (ex_bin, set_bin):
+        if os.path.exists(_p):
+            os.remove(_p)
 d_fs.close()
 pump(0.2)
 

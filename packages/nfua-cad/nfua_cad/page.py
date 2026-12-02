@@ -43,6 +43,7 @@ def look(mode, accent="#0078d7"):
 
 KIND_TEXT = {"hung": "Not responding",       # + " for N s" (row_detail)
              "slow": "Not answering yet",      # + " (N s)"
+             "hidden_game": "Window hidden",
              "focused": "Last active window", "fullscreen": "Full screen", "popup": "Popup window",
              "window": "Running"}
 FOOTER = "Screen frozen? Ctrl+Alt+F3 opens a text console, or use SSH from the other PC."
@@ -50,8 +51,10 @@ FOOTER = "Screen frozen? Ctrl+Alt+F3 opens a text console, or use SSH from the o
 
 def row_detail(r):
     bits = []
-    if r.get("app") and r.get("app") != r.get("title"):
-        bits.append(r["app"])
+    app = r.get("app") or ""
+    title = r.get("title") or ""
+    if app and app != title and not title.startswith(app + " ("):
+        bits.append(app)
     if r.get("pid"):
         bits.append("pid %d%s" % (r["pid"], "" if r.get("sure") else " (claimed)"))
     else:
@@ -69,7 +72,8 @@ def row_detail(r):
     elif r.get("protection") == "session":
         bits.append("part of the session")
     if r.get("group"):
-        bits.append("game: %d processes" % len(r["group"]))
+        n = len(r["group"])
+        bits.append("game: %d %s" % (n, "process" if n == 1 else "processes"))
     if r.get("state"):
         bits.append(r["state"])
     return " · ".join(b for b in bits if b)

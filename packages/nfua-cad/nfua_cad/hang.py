@@ -81,11 +81,14 @@ class Monitor:
     that it is "checking" (offered as a row, never preselected). Every round re-pings every
     considered window."""
 
-    def __init__(self, x, pongs, mon, own_windows=(), ping_ms=400, hung_after=5.0, protect=None):
+    def __init__(self, x, pongs, mon, own_windows=(), ping_ms=400, hung_after=5.0, protect=None,
+                 scan_games=None, display=None):
         self.x, self.pongs, self.mon = x, pongs, mon
         self.own = set(own_windows)
         self.ping_ms, self.hung_after = ping_ms, hung_after
         self.protect = protect or procs.protection
+        self.scan_games = procs.hidden_games if scan_games is None else scan_games
+        self.display = os.environ.get("DISPLAY", "") if display is None else display
         self.first_miss = {}                 # window -> monotonic time of the first unanswered ping
         self.hist = {}                       # window -> [(round start, answered)], last 2 x hung_after s
         self.rounds = 0
@@ -171,6 +174,22 @@ class Monitor:
                                                (len(misses) >= 3 and len(misses) >= MOSTLY_MISSED * len(h)))
             c["hint"] = procs.hint(c["pid"], cpu.get(c["pid"]), secs) if c["pid"] else ""
             c["covers"] = covers(c["geo"], self.mon)
+        if self.scan_games:
+            mapped_pids = set()
+            for c in cands:
+                if c.get("pid"):
+                    mapped_pids.add(c["pid"])
+                if c.get("owner"):
+                    mapped_pids.add(c["owner"])
+            for g in self.scan_games(mapped_pids=mapped_pids, display=self.display, protect=self.protect):
+                cands.append({
+                    "win": 0, "title": g["title"], "name": g["comm"], "class": g["app"], "app": g["app"],
+                    "appid": g["appid"], "pid": g["pid"], "pid_start": g["pid_start"], "sure": True,
+                    "owner": g["pid"], "geo": None, "override": False, "pinged": False, "answered": False,
+                    "hung": False, "checking": False, "miss_age": 0.0, "type": "hidden_game",
+                    "active": False, "covers": False, "hint": g.get("hint", ""), "window_hidden": True,
+                    "group": list(g["members"]), "group_root": g["root"], "group_starts": dict(g["starts"]),
+                })
         self.rounds += 1
         return cands
 
@@ -180,9 +199,19 @@ def probe(x, pongs, mon, own_windows=(), ping_ms=400, raw=False, hung_after=0.0)
     return Monitor(x, pongs, mon, own_windows, ping_ms, hung_after).round(raw)
 
 
+def row_key(r):
+    """Stable identity key for a row or candidate (distinguishes multiple windowless games)."""
+    w = r.get("win") or 0
+    if w:
+        return ("w", w)
+    return ("p", r.get("group_root") or r.get("pid") or 0)
+
+
 def app_name(c):
     """What the row calls the program: a Wine program's .exe name ("GTAIV.exe"), else the
     class, else the process name."""
+    if c.get("app"):
+        return c["app"]
     exe = procs.exe_name(c["pid"]) if c.get("pid") else ""
     if exe:
         return exe
@@ -211,20 +240,31 @@ def build_rows(cands, active_history, raw, own_pid=None, protect=None, group=Non
     own_pid = own_pid if own_pid is not None else os.getpid()
     protect = protect or procs.protection
     group = group or procs.game_group
-    by_win = {c["win"]: c for c in cands}
-    stack = [c for c in reversed(cands) if not c.get("override")]       # top first
+    by_win = {c["win"]: c for c in cands if c.get("win")}
+    stack = [c for c in reversed(cands) if not c.get("override") and not c.get("window_hidden")]  # top first
+    hidden = [c for c in cands if c.get("window_hidden")]
     hung = [c for c in stack if c.get("hung")]
     last = next((by_win[w] for w in active_history if w in by_win and not by_win[w].get("override")), None)
     order = []
+    seen_wins = set()
+    seen_pids = set()
 
     def add(c, kind):
-        if c is None or any(o[0]["win"] == c["win"] for o in order):
+        if c is None:
             return
-        if kind != "hung" and c.get("pid") and protect(c["pid"]) == "critical":
+        w = c.get("win") or 0
+        if w and w in seen_wins:
+            return
+        pid = c.get("pid") or 0
+        if kind != "hung" and pid and protect(pid) == "critical":
             return                       # a guess about a protected process is only noise
-        if c.get("pid") and (c["pid"] == own_pid or any(o[0].get("pid") == c["pid"] for o in order)):
+        if pid and (pid == own_pid or pid in seen_pids):
             return
         order.append((c, kind))
+        if w:
+            seen_wins.add(w)
+        if pid:
+            seen_pids.add(pid)
 
     # (a) hung and last focused, (b) hung and full screen, (c) other hung, top first
     if last is not None and last.get("hung"):
@@ -252,6 +292,14 @@ def build_rows(cands, active_history, raw, own_pid=None, protect=None, group=Non
         for c in reversed(cands):
             if c.get("override") and c.get("geo", {}) and c["geo"].get("viewable"):
                 add(c, "popup")
+    # (d2) withdrawn / unmapped games from /proc: shown before ordinary answering windows so a
+    # stuck headless game is immediately visible (never preselected as culprit)
+    mapped_pids = {c.get("pid") for c in stack if c.get("pid")} | {c.get("owner") for c in stack if c.get("owner")}
+    for c in hidden:
+        grp = set(c.get("group") or ())
+        if grp and (grp & (seen_pids | mapped_pids)):
+            continue
+        add(c, "hidden_game")
     # (e) every other program with a window, top first: the user can end any of them from here
     # (2026-11-20: "ctrl alt del must catch those windows"). Big override-redirect windows
     # (games drawing full screen without the window manager) count as programs too.
@@ -263,18 +311,31 @@ def build_rows(cands, active_history, raw, own_pid=None, protect=None, group=Non
     rows = []
     # the culprit (preselected in raw mode): only a CONFIRMED hung window that is the last active
     # one or covers the screen (the likely holder of the grab)
-    culprit_win = None
+    culprit_c = None
     if order:
         c0, k0 = order[0]
         if k0 == "hung" and c0.get("hung") and (c0 is last or c0.get("covers")):
-            culprit_win = c0["win"]
+            culprit_c = c0
     for i, (c, kind) in enumerate(order[:limit]):
         pid = c.get("pid") or 0
-        root, members = group(pid) if pid else (None, [])
-        rows.append({"win": c["win"], "title": c.get("title") or app_name(c), "app": app_name(c), "pid": pid,
-                     "owner": c.get("owner") or pid,
+        owner = c.get("owner") or pid
+        if c.get("window_hidden"):
+            root = c.get("group_root")
+            members = list(c.get("group") or ([pid] if pid else []))
+            starts = dict(c.get("group_starts") or procs.snapshot_identities(members))
+            row_group = members
+        else:
+            root, members = group(pid) if pid else (None, [])
+            starts = procs.snapshot_identities(members) if members else {}
+            row_group = members if (len(members) > 1 or root is not None) else []
+        pid_start = c.get("pid_start") if c.get("pid_start") is not None else (procs.pid_start(pid) if pid else None)
+        owner_start = procs.pid_start(owner) if owner else None
+        appid = c.get("appid") or (procs.appid_of(pid) if pid else "")
+        rows.append({"win": c["win"], "title": c.get("title") or app_name(c), "app": app_name(c), "appid": appid,
+                     "pid": pid, "pid_start": pid_start, "owner": owner, "owner_start": owner_start,
                      "sure": c.get("sure", False), "hint": c.get("hint", ""), "kind": kind,
+                     "window_hidden": bool(c.get("window_hidden")),
                      "protection": protect(pid) if pid else None,
-                     "group": members if len(members) > 1 else [], "group_root": root,
-                     "culprit": c["win"] == culprit_win, "state": "", "age": c.get("miss_age", 0.0)})
+                     "group": row_group, "group_root": root, "group_starts": starts,
+                     "culprit": c is culprit_c, "state": "", "age": c.get("miss_age", 0.0)})
     return rows

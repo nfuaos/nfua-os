@@ -251,6 +251,14 @@ def migrate_launcher_ids(conf, usage):
                 if n != lst:
                     fo[key] = n
                     cchg = True
+    pf = conf.get('pinned_folders')
+    if isinstance(pf, list):
+        for f in pf:
+            if isinstance(f, dict) and isinstance(f.get('apps'), list):
+                n = ids(f['apps'])
+                if n != f['apps']:
+                    f['apps'] = n
+                    cchg = True
     uchg = False
     if isinstance(usage, dict):
         for k in list(usage):
@@ -350,7 +358,20 @@ def pin_change(target, on, index=None):
         if pid not in pins:
             return 0, 'not pinned: %s' % pid
         pins.remove(pid)
-    config.Config(CONFIG, {}).change({'pinned': pins})
+    updates = {'pinned': pins}
+    if not on and isinstance(cur.get('pinned_folders'), list):
+        new_flds = []
+        changed_f = False
+        for f in cur['pinned_folders']:
+            if isinstance(f, dict) and isinstance(f.get('apps'), list):
+                kept = [a for a in f['apps'] if a != pid]
+                if kept != f['apps']:
+                    changed_f = True
+                if kept:
+                    new_flds.append(dict(f, apps=kept))
+        if changed_f:
+            updates['pinned_folders'] = new_flds
+    config.Config(CONFIG, {}).change(updates)
     return 0, ('pinned: %s' if on else 'unpinned: %s') % pid
 
 
@@ -398,10 +419,58 @@ def _folder_order(v):
     return v
 
 
-SIZE_KEYS = ('width', 'right_width', 'height', 'row_height', 'icon_size', 'font_px', 'font_role')   # 2026-11-19 (NFUA Studio)
-LOOK_KEYS = ('hover_ms', 'home_max') + SIZE_KEYS   # applied by starting again in place; left_theme is applied live
-LIST_KEYS = ('pinned', 'hidden', 'all_order', 'folder_order')
+def _pinned_folders(v):
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except ValueError:
+            raise ValueError('takes JSON list, e.g. \'[{"id":"folder-1","name":"Games","apps":["a.desktop"]}]\'')
+    if not isinstance(v, list):
+        raise ValueError('must be a JSON list of folder objects')
+    out, used = [], set()
+    for idx, entry in enumerate(v):
+        if not isinstance(entry, dict):
+            raise ValueError('each folder entry must be a JSON object')
+        name = entry.get('name')
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError('each folder must have a non-empty string "name"')
+        apps_l = entry.get('apps')
+        if not (isinstance(apps_l, list) and all(isinstance(a, str) and a.endswith('.desktop') and '/' not in a
+                                                 for a in apps_l)):
+            raise ValueError('folder "apps" must be a list of launcher ids like "name.desktop"')
+        fid = entry.get('id')
+        if fid is not None and (not isinstance(fid, str) or not fid.strip()):
+            raise ValueError('folder "id" must be a non-empty string')
+        if not fid:
+            n = idx + 1
+            while f'folder-{n}' in used:
+                n += 1
+            fid = f'folder-{n}'
+        fid = fid.strip()
+        if fid in used:
+            raise ValueError(f'duplicate folder id: {fid!r}')
+        used.add(fid)
+        out.append({'id': fid, 'name': name.strip()[:48], 'apps': list(dict.fromkeys(apps_l))})
+    return out
+
+
+SIZE_PRESETS = {
+    'compact': dict(width=407, right_width=151, height=443, row_height=28, icon_size=22, font_px=12,
+                    row_list=24, icon_list=18),
+    'normal':  dict(width=407, right_width=151, height=490, row_height=32, icon_size=24, font_px=13,
+                    row_list=28, icon_list=22),
+    'large':   dict(width=470, right_width=170, height=560, row_height=38, icon_size=30, font_px=15,
+                    row_list=34, icon_list=26),
+}
+PRESET_DIM_KEYS = ('width', 'right_width', 'height', 'row_height', 'icon_size', 'font_px')
+SIZE_KEYS = ('size_preset', 'width', 'right_width', 'height', 'row_height', 'icon_size', 'font_px', 'font_role')   # 2026-11-19 + R35 presets
+LOOK_KEYS = ('layout', 'hover_ms', 'home_max') + SIZE_KEYS   # applied by starting again in place; left_theme and modern_show_recent apply live
+LIST_KEYS = ('pinned', 'pinned_folders', 'hidden', 'all_order', 'folder_order')
 KEYS = {
+    'layout': cli.Word('classic', ('classic', 'modern'),
+                       'start menu layout: classic (two-column) or modern (pinned grid with folders)'),
+    'modern_show_recent': cli.Bool(True,
+                                   'modern layout: show local Recent row (off = full-grid mode, Pinned fills 100% of card)'),
     'left_theme': cli.Word('follow', ('follow', 'light', 'dark', 'black'),
                            'left pane look: follow (the shell\'s dark / light mode), '
                            'or pinned: light (white), dark (classic gray) or black'),
@@ -409,11 +478,13 @@ KEYS = {
                                'All Programs category icons: multi (multi-colour) or nfua (one-colour NFUA set); applied live'),
     'hover_ms': cli.Int(50, 0, 1000, 'hover delay in ms for All Programs / Back, flyouts and submenus'),
     'home_max': cli.Int(11, 1, 11, 'programs on the first page, pinned + most used'),
-    # sizes in logical px (x2 on a 200 % screen); the defaults are the pixel-exact classic layout (design/reference/concept-*)
+    'size_preset': cli.Word('normal', ('compact', 'normal', 'large'),
+                            'overall menu size preset: compact (443 px), normal (490 px, default) or large (470x560 px)'),
+    # sizes in logical px (x2 on a 200 % screen); defaults match the normal preset
     'width': cli.Int(407, 360, 1000, 'menu width; the left pane takes what the right column leaves'),
     'right_width': cli.Int(151, 120, 320, 'right column width (folders, Control Panel, the power button)'),
-    'height': cli.Int(443, 380, 1400, 'menu height; the program list takes the difference'),
-    'row_height': cli.Int(30, 20, 64, 'first-page program rows and the All Programs row'),
+    'height': cli.Int(490, 380, 1400, 'menu height; the program list takes the difference'),
+    'row_height': cli.Int(32, 20, 64, 'first-page program rows and the All Programs row'),
     'icon_size': cli.Int(24, 16, 48, 'first-page and program-flyout icons (at most row_height - 2)'),
     'font_px': cli.Int(13, 9, 24, 'text size'),
     'font_role': cli.Word('ui', fonts.ROLES, 'font role of the shell (font-roles.json): ui, mono, serif or symbol'),
@@ -421,23 +492,55 @@ KEYS = {
     'power_button': cli.Word('shutdown', ('shutdown', 'restart', 'sleep', 'lock', 'logoff'),
                              'main power button: shutdown, restart, sleep, lock or logoff (the arrow lists the others)'),
     'pinned': cli.Custom([], _launcher_ids('pinned'), 'pinned programs, in order', 'JSON list of "name.desktop"'),
+    'pinned_folders': cli.Custom([], _pinned_folders, 'modern layout: named folders of pinned apps',
+                                 'JSON [{"id":"folder-1","name":"Games","apps":["a.desktop",...]}]'),
     'hidden': cli.Custom([], _launcher_ids('hidden'), 'programs removed from the most-used list', 'JSON list of "name.desktop"'),
     'all_order': cli.Custom([], _launcher_ids('all_order', ''), 'own order of All Programs', 'JSON list of "folder:/X" / "app:id"'),
     'folder_order': cli.Custom({}, _folder_order, 'own order inside folders', 'JSON {"/Folder": ["id.desktop", ...]}'),
 }
 
 
+def _expand_preset_write(values):
+    """When setting size_preset, write its preset dimensions too unless explicitly overridden in
+    the same --set call, so switching presets updates the menu cleanly while per-key overrides stay possible."""
+    out = dict(values)
+    preset_name = out.get('size_preset')
+    if preset_name in SIZE_PRESETS:
+        preset = SIZE_PRESETS[preset_name]
+        for k in PRESET_DIM_KEYS:
+            if k not in out:
+                out[k] = preset[k]
+    return out
+
+
 def current_settings(data=None):
-    """Values in force for what the file holds (a bad hand edit counts as the default)."""
-    return cli.effective(KEYS, config.read(CONFIG) if data is None else data)
+    """Values in force for what the file holds (a bad hand edit counts as the default).
+    Missing or invalid dimension keys inherit from the active size_preset."""
+    raw = config.read(CONFIG) if data is None else data
+    eff = cli.effective(KEYS, raw)
+    preset = SIZE_PRESETS.get(eff['size_preset'], SIZE_PRESETS['normal'])
+    for k in PRESET_DIM_KEYS:
+        if k not in raw:
+            eff[k] = preset[k]
+        else:
+            try:
+                eff[k] = KEYS[k].parse(raw[k])
+            except (cli.Bad, ValueError, TypeError):
+                eff[k] = preset[k]
+    return eff
 
 
 def _front_end():
     """Everything a second start does, before Qt is loaded: hooks, --pin/--unpin/--is-pinned/--quit,
     and handing a Start press to the resident menu. Returns an exit code, or None = become the menu."""
     argv = sys.argv[1:]
-    rc = cli.run_hooks(argv, APP, KEYS, _sock(), CONFIG,
-                       stopped=lambda: {**theme.status_fields('shell', has_light=True), 'open': False, 'config': CONFIG})
+    rc = cli.run_hooks(argv, APP, KEYS, _sock(), current_settings,
+                       write=lambda k, v: config.merge_write(CONFIG, _expand_preset_write({k: v})),
+                       write_many=lambda vs: config.merge_write(CONFIG, _expand_preset_write(vs)),
+                       stopped=lambda: {**theme.status_fields('shell', has_light=True), 'open': False,
+                                        'layout': current_settings()['layout'],
+                                        'modern_show_recent': current_settings()['modern_show_recent'],
+                                        'config': CONFIG})
     if rc is not None:
         return rc
     if '--restart' in argv:
@@ -666,20 +769,23 @@ def S(n):
     return int(round(n * SCALE))
 
 
-_SIZES = current_settings()       # size keys (2026-11-19); every default gives the old fixed layout
+_SIZES = current_settings()       # size keys + size_preset (R35) + layout (R36)
+LAYOUT = _SIZES['layout']         # 'classic' | 'modern'
+_PRESET = SIZE_PRESETS.get(_SIZES['size_preset'], SIZE_PRESETS['normal'])
 BIG, SMALL = S(30), S(20)       # row heights (BIG = layout grid unit; list height and All Programs rows use it)
-ROW_HOME = _SIZES['row_height']  # first-page program row (default 30; concept: 60 device px pitch)
-RIGHT_W = _SIZES['right_width']                     # default 151
-LEFT_W = max(200, _SIZES['width'] - RIGHT_W - 6)    # default 250 (concept had 282; user 2026-11-13: narrower, no empty middle)
+ROW_HOME = _SIZES['row_height']  # first-page program row (default 32 in normal preset)
+RIGHT_W = _SIZES['right_width']                     # default 151 (170 in large)
+LEFT_W = max(200, _SIZES['width'] - RIGHT_W - 6)    # default 250 (294 in large)
 H = DH = LP = LIST = BOTTOM_Y = BOTTOM_H = ALLP_Y = BAND_Y = SEARCH_BOX = SEARCH_IN = None   # set by _layout(height)
 RX = 4 + LEFT_W + 1             # right pane column (the left pane starts at x 4)
 RW = RIGHT_W
-W = RX + RW + 1                 # default 407 (concept 878 device px)
+W = RX + RW + 1                 # default 407 (470 in large)
 HOVER_MS = current_settings()['hover_ms']   # default 50; hover delay for All Programs/Back, flyouts and submenus (was 320-380 ms)
 PANE_PAD = 0                    # extra inner padding of the left pane (px)
 ALLP_H = ROW_HOME                               # as tall as a program row (user 2026-11-13; concept had 21.5)
-ICON_BIG, ICON_SMALL = min(_SIZES['icon_size'], ROW_HOME - 2), S(14)                 # ICON_BIG: first page + program flyouts, 24 = 48 device px at 2x (concept; a size icon themes ship); ICON_SMALL: submenus
-ROW_LIST, ICON_LIST = S(24), S(18)              # All Programs / search results rows
+ICON_BIG, ICON_SMALL = min(_SIZES['icon_size'], ROW_HOME - 2), S(14)                 # ICON_BIG: first page + program flyouts; ICON_SMALL: submenus
+ROW_LIST = S(_PRESET['row_list'])               # All Programs / search results rows (scales with size_preset: 24 / 28 / 34)
+ICON_LIST = min(S(_PRESET['icon_list']), ROW_LIST - 2)   # All Programs / search icons (scales with size_preset: 18 / 22 / 26)
 HEIGHT_MIN = KEYS['height'].lo                  # 380: the right column and the bottom line still fit
 
 
@@ -1196,20 +1302,104 @@ def recent_files(limit=15):
 
 
 _LOCAL_ICONS = {}
+_SYS_HICOLOR_ICONS = {}
+HICOLOR_SYS_DIRS = (
+    '/usr/local/share/icons/hicolor',
+    '/usr/share/icons/hicolor',
+)
+_BAD_ICON_CHARS = frozenset('/\\\0*?[]')
+
+
+def _safe_icon_name(name):
+    """True when NAME is a plain icon basename with no path separators, traversal, or glob wildcards."""
+    return (isinstance(name, str) and bool(name) and name not in ('.', '..')
+            and not any(c in _BAD_ICON_CHARS for c in name))
+
+
+def _within_dir(path, root):
+    """True when resolved PATH stays strictly inside resolved ROOT."""
+    try:
+        rroot = os.path.realpath(root)
+        rpath = os.path.realpath(path)
+        return os.path.commonpath([rroot, rpath]) == rroot and rpath != rroot
+    except (OSError, ValueError):
+        return False
+
+
+def _hicolor_sort_key(path):
+    """Order hicolor files by numeric size ascending (PNG before SVG), then scalable SVG last."""
+    size_dir = os.path.basename(os.path.dirname(os.path.dirname(path)))
+    m = re.match(r'^(\d+)x\d+(?:@\d+)?$', size_dir)
+    if m:
+        return (0, int(m.group(1)), 0 if path.endswith('.png') else 1, path)
+    if size_dir == 'scalable':
+        return (1, 0, 0 if path.endswith('.svg') else 1, path)
+    return (2, 0, 0, path)
+
+
+def _hicolor_files(roots, name):
+    """Exact disk lookup of <root>/<size_dir>/apps/<name>.{png,svg} without unescaped globbing."""
+    if not _safe_icon_name(name):
+        return []
+    files = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        try:
+            subdirs = os.listdir(root)
+        except OSError:
+            continue
+        for size_dir in subdirs:
+            apps_dir = os.path.join(root, size_dir, 'apps')
+            if not os.path.isdir(apps_dir):
+                continue
+            for ext in ('.png', '.svg'):
+                cand = os.path.join(apps_dir, name + ext)
+                if os.path.isfile(cand) and _within_dir(cand, root):
+                    files.append(cand)
+    files.sort(key=_hicolor_sort_key)
+    return files
+
+
+def _local_hicolor_roots():
+    roots = []
+    xdg_data = os.environ.get('XDG_DATA_HOME')
+    if xdg_data:
+        roots.append(os.path.join(xdg_data, 'icons', 'hicolor'))
+    home_hc = os.path.join(HOME, '.local/share/icons/hicolor')
+    if home_hc not in roots:
+        roots.append(home_hc)
+    return roots
 
 
 def local_icon(name):
     """The user's own hicolor icon (~/.local/share/icons/hicolor/*/apps/<name>.*), all sizes.
     Apps like Steam install their real logo there, while /usr/share can hold an unrelated icon
     with the same name (a 'steam' cardboard-box icon) that Qt would otherwise pick at some sizes."""
+    if not _safe_icon_name(name):
+        return None
     if name not in _LOCAL_ICONS:
-        files = sorted(glob.glob(os.path.join(HOME, '.local/share/icons/hicolor/*/apps', name + '.png'))
-                       + glob.glob(os.path.join(HOME, '.local/share/icons/hicolor/*/apps', name + '.svg')))
+        files = _hicolor_files(_local_hicolor_roots(), name)
         ic = QIcon()
         for f in files:
             ic.addFile(f)
         _LOCAL_ICONS[name] = ic if files else None
     return _LOCAL_ICONS[name]
+
+
+def hicolor_icon(name):
+    """Direct disk fallback in system hicolor dirs (/usr/local/share/icons/hicolor,
+    /usr/share/icons/hicolor) when QIcon.fromTheme(name) returns null (R17: handles newly installed
+    apps whose icon is on disk before icon-theme.cache or Qt's theme index catches up)."""
+    if not _safe_icon_name(name):
+        return None
+    if name not in _SYS_HICOLOR_ICONS:
+        files = _hicolor_files(HICOLOR_SYS_DIRS, name)
+        ic = QIcon()
+        for f in files:
+            ic.addFile(f)
+        _SYS_HICOLOR_ICONS[name] = ic if files else None
+    return _SYS_HICOLOR_ICONS[name]
 
 
 _ICON_FALLBACKS = {
@@ -1222,20 +1412,29 @@ def themed_icon(name, fallback='application-x-executable'):
     if name:
         if os.path.isabs(name) and os.path.exists(name):
             return QIcon(name)
-        local = local_icon(name) if '/' not in name else None
-        if local is not None:
-            return local
-        ic = QIcon.fromTheme(name)
-        if not ic.isNull():
-            return ic
-        for ext in ('png', 'svg', 'xpm'):
-            p = f'/usr/share/pixmaps/{name}.{ext}'
-            if os.path.exists(p):
-                return QIcon(p)
-        for alt in _ICON_FALLBACKS.get(name, ()):
-            ic = QIcon.fromTheme(alt)
+        if _safe_icon_name(name):
+            links_dir = os.path.join(HERE, 'icons', 'links')
+            bundled = os.path.join(links_dir, name + '.svg')
+            if os.path.isfile(bundled) and _within_dir(bundled, links_dir):
+                return QIcon(bundled)
+            local = local_icon(name)
+            if local is not None:
+                return local
+            ic = QIcon.fromTheme(name)
             if not ic.isNull():
                 return ic
+            hc = hicolor_icon(name)
+            if hc is not None:
+                return hc
+            pix_dir = '/usr/share/pixmaps'
+            for ext in ('png', 'svg', 'xpm'):
+                p = os.path.join(pix_dir, f'{name}.{ext}')
+                if os.path.isfile(p) and _within_dir(p, pix_dir):
+                    return QIcon(p)
+            for alt in _ICON_FALLBACKS.get(name, ()):
+                ic = QIcon.fromTheme(alt)
+                if not ic.isNull():
+                    return ic
     return QIcon.fromTheme(fallback)
 
 
@@ -1243,6 +1442,8 @@ _ICONS = {}
 
 
 HERE = os.path.dirname(os.path.realpath(__file__))   # also when started through ~/.local/bin/nfua-startmenu (a link)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
 
 CATEGORY_ICONS = {     # All Programs folder -> category icon name (assets/slots.json: startmenu.cat.<name>.<colourway>)
@@ -1390,6 +1591,22 @@ def forget_icons():
     _ICONS.clear()
     _HOME_ICONS.clear()
     _CP_ICONS.clear()
+
+
+def flush_icon_caches():
+    """Clear all in-process icon caches and invalidate Qt6's QIconLoader cache so icons installed
+    after daemon startup resolve cleanly instead of staying cached as null / fallback (R17)."""
+    forget_icons()
+    _LOCAL_ICONS.clear()
+    _SYS_HICOLOR_ICONS.clear()
+    cur = QIcon.themeName()
+    sp = list(QIcon.themeSearchPaths())
+    QIcon.setThemeName('__nfua_flush__')
+    if sp:
+        QIcon.setThemeSearchPaths([])
+        QIcon.setThemeSearchPaths(sp)
+    QIcon.setThemeName(cur)
+    set_icon_theme()
 
 
 def _exact_pixmap(icon, want, dpr):
@@ -1594,7 +1811,11 @@ CFG = config.Config(CONFIG, {'pinned': list(PINNED), 'hidden': []})
 def load_conf():
     """The lists this menu edits itself (pins, hidden, orders); look keys are read at start."""
     import copy
-    return {k: copy.deepcopy(CFG.data[k]) for k in LIST_KEYS if k in CFG.data}
+    out = {k: copy.deepcopy(CFG.data[k]) for k in LIST_KEYS if k in CFG.data}
+    if 'pinned_folders' in out:
+        import modern_view
+        out['pinned_folders'] = modern_view.sanitize_pinned_folders(out['pinned_folders'])
+    return out
 
 
 def save_conf(conf):
@@ -2003,10 +2224,11 @@ def taskbar_pinned(app):
     """Is this launcher among the taskbar's pins (its config.json, tasks.pinned)?"""
     try:
         with open(other_config('taskbar'), encoding='utf-8') as f:
-            pins = json.load(f).get('tasks', {}).get('pinned')
-    except (OSError, ValueError):
+            data = json.load(f)
+        pins = data.get('tasks', {}).get('pinned') if isinstance(data, dict) else None
+    except (OSError, ValueError, AttributeError, TypeError):
         pins = None
-    if pins is None:                                     # never changed: the taskbar's built-in pins
+    if not isinstance(pins, list):                       # never changed or malformed: the taskbar's built-in pins
         pins = ['nfua-explorer', 'firefox', 'nfua-install', 'nfua-settings']
     if app['file'] in pins:
         return True
@@ -2926,28 +3148,44 @@ def row_key(item):
 
 class AllDrag(PinDrag):
     """Drag-to-reorder for the All Programs list (category folders and loose programs). The order is
-    saved in config.json 'all_order'; a plain click still opens the folder / launches."""
+    saved in config.json 'all_order'; a plain click still opens the folder / launches.
+    Pinned-bottom folders (NFUA OS Links) stay locked at the bottom."""
+
+    @staticmethod
+    def _is_pinned_bottom(item):
+        data = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        return bool(data) and data[0] == 'folder' and _is_pinned_bottom_folder(item.text(0))
 
     def draggable(self, item, data):
-        return bool(data) and data[0] in ('folder', 'app') and item.parent() is None
+        return (bool(data) and data[0] in ('folder', 'app') and item.parent() is None
+                and not self._is_pinned_bottom(item))
 
     def rows(self):
-        return [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        return [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())
+                if not self._is_pinned_bottom(self.tree.topLevelItem(i))]
 
     def drop_index(self, pos):
         vp = self.tree.viewport()
         if pos.x() < -S(30) or pos.x() > vp.width() + S(30):    # dragged out sideways -> cancel
             return None
+        movable = self.rows()
         n = 0
-        for it in self.rows():
+        for it in movable:
             if pos.y() > self.tree.visualItemRect(it).center().y():
                 n += 1
-        return n
+        return min(n, len(movable))
 
     def drop(self, item, idx):
+        if self._is_pinned_bottom(item):
+            return
+        movable_count = len(self.rows())
+        if movable_count <= 0:
+            return
         old = self.tree.indexOfTopLevelItem(item)
+        idx = max(0, min(idx, movable_count))
         if idx > old:
             idx -= 1
+        idx = max(0, min(idx, movable_count - 1))
         if idx == old:
             return
         self.tree.takeTopLevelItem(old)
@@ -2955,6 +3193,56 @@ class AllDrag(PinDrag):
         self.tree.setCurrentItem(item)
         self.menu.conf['all_order'] = [row_key(it) for it in self.rows()]
         save_conf(self.menu.conf)
+
+
+PINNED_BOTTOM_FOLDERS = frozenset({'nfua os links', 'посилання nfua os'})
+
+
+def _is_pinned_bottom_folder(name):
+    return isinstance(name, str) and name.strip().lower() in PINNED_BOTTOM_FOLDERS
+
+
+def _is_duplicate_desktop_file(path, progs):
+    """True when a Files search hit is a .desktop launcher duplicating an app already shown in
+    Programs (R17: hides duplicate .desktop noise from standard app dirs, Desktop, or matching entries)."""
+    if not path or not path.lower().endswith('.desktop'):
+        return False
+    if not progs:
+        return False
+    prog_files = {os.path.realpath(a['file']) for a, _ in progs if a.get('file')}
+    prog_ids = set()
+    prog_names = set()
+    prog_execs = set()
+    for a, _ in progs:
+        aid = a.get('id') or ''
+        if aid:
+            for v in launcher_variants(aid):
+                prog_ids.add(v.lower())
+        if a.get('name'):
+            prog_names.add(a['name'].strip().lower())
+        if a.get('exec'):
+            prog_execs.add(tuple(build_argv(a['exec'], a.get('terminal', False))))
+    rp = os.path.realpath(path)
+    if rp in prog_files:
+        return True
+    base = os.path.basename(path).lower()
+    if base in prog_ids:
+        return True
+    # Check parsed Desktop Entry fields (Name / Exec) so Desktop shortcuts or differently-named copies match too
+    de = (read_groups(path) or {}).get('Desktop Entry') or {}
+    if de:
+        nm = (de.get('Name') or '').strip().lower()
+        if nm and nm in prog_names:
+            return True
+        ex = de.get('Exec') or ''
+        if ex and tuple(build_argv(ex, de.get('Terminal', '').lower() == 'true')) in prog_execs:
+            return True
+    # Also check stem match for .desktop files in standard app dirs or Desktop
+    parent = os.path.realpath(os.path.dirname(path))
+    std_dirs = {os.path.realpath(d) for d in APP_DIRS + [OWN_LAUNCHERS, desktop_dir()] if d and os.path.isdir(d)}
+    if parent in std_dirs and base[:-8] in prog_names:
+        return True
+    return False
 
 
 class _LockBridge(QObject):
@@ -2966,15 +3254,24 @@ class StartMenu(QWidget):
     def __init__(self):
         super().__init__(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.NoDropShadowWindowHint)
-        self.setFixedSize(W, H)
+        self.layout_mode = LAYOUT
+        self.modern = None
+        self.modern_show_recent = bool(current_settings()['modern_show_recent'])
+        if self.layout_mode == 'modern':
+            import modern_view
+            mw, mh, mspec = modern_view.modern_size(_SIZES['size_preset'], work_width(), work_height(), HEIGHT_MIN)
+            self.setFixedSize(mw, mh)
+        else:
+            self.setFixedSize(W, H)
         self.apps = load_apps()
         self.mode = 'home'
         self.expanded = set()
-        font = QFont(fonts.family(FONT_ROLE)); font.setPixelSize(FONT_PX)   # the shell's font for the role (2026-11-19)
+        font = QFont(fonts.family(FONT_ROLE))
+        font.setPixelSize(mspec['font_px'] if self.layout_mode == 'modern' else FONT_PX)   # the shell's font for the role (2026-11-19)
         self.setFont(font)
         italic = QFont(font); italic.setItalic(True)
 
-        # ---- left pane
+        # ---- left pane (classic) / trees (shared)
         lx, ly, lw, lh = LP
         qss = tree_qss()
         self.trees = {}
@@ -3003,8 +3300,9 @@ class StartMenu(QWidget):
             t.hide()
             self.trees[name] = t
         self.tree = self.trees['home']
-        for k in ('home', 'all'):
-            self.trees[k].setItemDelegate(ArrowDelegate(self.trees[k]))
+        if self.layout_mode != 'modern':
+            for k in ('home', 'all'):
+                self.trees[k].setItemDelegate(ArrowDelegate(self.trees[k]))
         self.conf = load_conf()
         self.pin_drag = PinDrag(self, self.trees['home'])
         self.all_drag = AllDrag(self, self.trees['all'])
@@ -3014,6 +3312,11 @@ class StartMenu(QWidget):
         self.all_built = False
         self.cp_menu = None
         self.dirty = False
+        self._search_desktop_misses = set()
+        self.reload_timer = QTimer(self)
+        self.reload_timer.setSingleShot(True)
+        self.reload_timer.setInterval(500)
+        self.reload_timer.timeout.connect(self._on_reload_timer)
         self.hidden_at = 0.0
         self.drag_mode = self.drag_over = False
         self.drag_t0 = 0.0
@@ -3026,18 +3329,8 @@ class StartMenu(QWidget):
         self._lock_bridge.locked.connect(self.on_session_lock, Qt.ConnectionType.QueuedConnection)
         self.setAcceptDrops(True)
 
-        self.all_btn = Row('All Programs', self, pane='left', lead='right', pad=S(31), hover=self.hover_all)
-        self.all_btn.setGeometry(LIST[0], ALLP_Y, LIST[2], ALLP_H)
-        self.all_btn.clicked.connect(self.toggle_all)
-
         self.search = QLineEdit(self)
-        self.search.setStyleSheet(SEARCH_QSS)
-        self.search.setFont(italic)
-        self.search.setPlaceholderText('Search programs and files')
-        self.search_glyph = self.search.addAction(search_icon(), QLineEdit.ActionPosition.TrailingPosition)
-        self.style_search()
-        # concept: border at device x 21/560, y 811/866 (drawn in paintEvent), field inside it
-        self.search.setGeometry(*SEARCH_IN)
+        self.search.setFont(font if self.layout_mode == 'modern' else italic)
         self.search.textChanged.connect(self.on_search)
         self.search.installEventFilter(self)
         self.italic, self.plain = italic, font
@@ -3045,10 +3338,41 @@ class StartMenu(QWidget):
         self.search_wait = QTimer(self); self.search_wait.setSingleShot(True); self.search_wait.setInterval(SEARCH_WAIT_MS)
         self.search_wait.timeout.connect(lambda: self.fill_local_search(self.search.text().strip().lower()))
 
-        # ---- right pane
         user = os.environ.get('USER', 'User')
-        loc = QStandardPaths.StandardLocation
+        self.user = user
+        self.power_key = current_settings()['power_button']     # Wave A: Shut down by default (was Restart)
+        self.confirm = None             # the power confirmation while it is open (confirm_box)
         self.cp_items = None
+        self.sep_ys = []
+
+        if self.layout_mode == 'modern':
+            import modern_view
+            self.all_btn = None
+            self.search_glyph = None
+            self.shut = None
+            self.shut_more = None
+            cur_mode = LOOK['mode'] if LOOK else theme.mode('shell')
+            self.modern = modern_view.ModernStartBody(
+                self, _SIZES['size_preset'], cur_mode, accent_colour(), show_recent=self.modern_show_recent)
+            self.modern.setGeometry(0, 0, self.width(), self.height())
+            self.modern.show()
+            self.build_home()
+            self.use('home')
+            return
+
+        self.all_btn = Row('All Programs', self, pane='left', lead='right', pad=S(31), hover=self.hover_all)
+        self.all_btn.setGeometry(LIST[0], ALLP_Y, LIST[2], ALLP_H)
+        self.all_btn.clicked.connect(self.toggle_all)
+
+        self.search.setStyleSheet(SEARCH_QSS)
+        self.search.setPlaceholderText('Search programs and files')
+        self.search_glyph = self.search.addAction(search_icon(), QLineEdit.ActionPosition.TrailingPosition)
+        self.style_search()
+        # concept: border at device x 21/560, y 811/866 (drawn in paintEvent), field inside it
+        self.search.setGeometry(*SEARCH_IN)
+
+        # ---- right pane
+        loc = QStandardPaths.StandardLocation
         entries = [
             (user, lambda: self.open_dir(HOME), None),
             ('Documents', lambda: self.open_std(loc.DocumentsLocation), None),
@@ -3064,6 +3388,10 @@ class StartMenu(QWidget):
             ('Run...', lambda: self.go(CMD_RUN), None),
         ]
         self.sep_ys, y = [], S(6)
+        n_rows = sum(1 for e in entries if e is not None)
+        n_seps = sum(1 for e in entries if e is None)
+        avail_right = max(n_rows * 20, BOTTOM_Y - S(6) - n_seps * 4 - 2)
+        r_row = max(20, min(max(S(32), min(ROW_HOME, S(36))), avail_right // n_rows))
         for e in entries:
             if e is None:
                 self.sep_ys.append(y + 1)
@@ -3071,22 +3399,20 @@ class StartMenu(QWidget):
                 continue
             label, fn, sub = e
             b = Row(label, self, sub=sub, pad=S(8) + 1)   # concept: text at device x 594
-            b.setGeometry(RX, y, RW, S(32))
+            b.setGeometry(RX, y, RW, r_row)
             b.clicked.connect(fn if fn else b.open_sub)
             if label == 'This PC':      # right-click -> Properties = Control Panel System page
                 b.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
                 b.customContextMenuRequested.connect(lambda pos, b=b: self.computer_menu(b, pos))
-            y += S(32)
+            y += r_row
 
-        self.power_key = current_settings()['power_button']     # Wave A: Shut down by default (was Restart)
-        self.confirm = None             # the power confirmation while it is open (confirm_box)
+        shut_w = max(85, RW - 66)
         self.shut = Row(POWER[self.power_key][0], self, framed=True, pad=11)
-        self.shut.setGeometry(RX + 1, BOTTOM_Y + 1, 85, 29)    # concept: Shut Down button 2 device px into the right column, y 813-868
+        self.shut.setGeometry(RX + 1, BOTTOM_Y + 1, shut_w, 29)    # concept: Shut Down button 2 device px into the right column, y 813-868
         self.shut.clicked.connect(lambda: self.power_do(self.power_key))
         self.shut_more = Row('', self, framed=True, sub=self.power_menu, arrow_only=True)
-        self.shut_more.setGeometry(RX + 85, BOTTOM_Y + 1, 21, 29)  # arrow part
+        self.shut_more.setGeometry(RX + shut_w, BOTTOM_Y + 1, 21, 29)  # arrow part
         self.shut_more.clicked.connect(self.shut_more.open_sub)
-        self.user = user
         self.build_home()
         self.use('home')
 
@@ -3107,8 +3433,12 @@ class StartMenu(QWidget):
         tree.setItemWidget(it, 0, Separator())
 
     def use(self, name):
-        """Switch the left pane to one of the prebuilt lists (instant)."""
+        """Switch the left pane (or Modern Grid stack) to one of the prebuilt views (instant)."""
         self.mode = name
+        if self.modern is not None:
+            self.tree = self.trees.get(name, self.trees['search'])
+            self.modern.set_page(name)
+            return
         for k, t in self.trees.items():
             t.setVisible(k == name)
         self.tree = self.trees[name]
@@ -3251,6 +3581,11 @@ class StartMenu(QWidget):
         if data[0] != 'app':
             return
         a = data[1]
+        if self.modern is not None:
+            m = self.build_modern_app_menu(a, folder_id=None)
+            m.aboutToHide.connect(m.deleteLater)
+            m.popup(tree.viewport().mapToGlobal(pos))
+            return
         pinned = a['id'] in self.conf['pinned']
         m = SubMenu(self, sticky=True, left=True)
         m.add('Open', lambda: self.start_app(a))
@@ -3304,6 +3639,14 @@ class StartMenu(QWidget):
         pb = current_settings()['power_button']
         if pb != self.power_key:            # the main power button: apply live
             self.set_power_button(pb)
+        msr = current_settings()['modern_show_recent']
+        if msr != self.modern_show_recent:  # modern Full-grid toggle: apply live
+            self.set_modern_show_recent(msr, save=False)
+        if self.modern is not None:
+            import modern_view
+            cr = modern_view.read_corner_radius()
+            if cr != self.modern.corner_radius:
+                self.modern.apply_theme(LOOK['mode'] if LOOK else theme.mode('shell'), accent_colour(), cr)
         fs = explorer_folder_set()
         if fs != FOLDER_SET:                # the Explorer's folder_icons (classic | esports): follow live
             set_folder_set(fs)
@@ -3335,6 +3678,9 @@ class StartMenu(QWidget):
 
     # ---- colours: restyle() is the one place that applies the table in force (qmode.follow)
     def style_search(self):
+        if self.modern is not None:
+            self.modern.update_search_border()
+            return
         self.search.setStyleSheet(SEARCH_QSS)
         pal = self.search.palette(); pal.setColor(pal.ColorRole.PlaceholderText, QColor(L['placeholder']))
         self.search.setPalette(pal)
@@ -3354,11 +3700,22 @@ class StartMenu(QWidget):
         self.restyle(None, LOOK['mode'])
 
     def restyle(self, _c, mode):
+        old_mode = LOOK['mode'] if LOOK else None
         old_left, old_icons = LEFT_THEME, QIcon.themeName()
         set_look(mode)
         set_icon_theme()
-        if LEFT_THEME != old_left or QIcon.themeName() != old_icons:
+        if LEFT_THEME != old_left or QIcon.themeName() != old_icons or (self.modern is not None and old_mode != mode):
             forget_icons()
+        if self.modern is not None:
+            import modern_view
+            self.modern.apply_theme(mode, accent_colour(), modern_view.read_corner_radius())
+            if LEFT_THEME != old_left or QIcon.themeName() != old_icons or old_mode != mode:
+                self.all_built = False
+            if self.search.text():
+                self.on_search(self.search.text())
+            for w in [self] + self.findChildren(QWidget):
+                w.update()
+            return
         qss = tree_qss()
         for t in self.trees.values():
             t.setStyleSheet(qss)
@@ -3387,6 +3744,16 @@ class StartMenu(QWidget):
         pins = [i for i in self.conf['pinned'] if i != a['id']]
         if on:
             pins.insert(len(pins) if index is None else max(0, min(index, len(pins))), a['id'])
+        else:
+            flds = self.conf.get('pinned_folders')
+            if isinstance(flds, list) and flds:
+                new_flds = []
+                for f in flds:
+                    if isinstance(f, dict) and isinstance(f.get('apps'), list):
+                        kept = [aid for aid in f['apps'] if aid != a['id']]
+                        if kept:
+                            new_flds.append(dict(f, apps=kept))
+                self.conf['pinned_folders'] = new_flds
         self.conf['pinned'] = pins
         self.save()
         QTimer.singleShot(0, self.build_home)
@@ -3399,6 +3766,9 @@ class StartMenu(QWidget):
         QTimer.singleShot(0, self.build_home)
 
     def build_home(self):
+        if self.modern is not None:
+            self.modern.rebuild_home()
+            return
         tree = self.trees['home']
         self.pin_drag.cancel()
         tree.clear()
@@ -3473,8 +3843,9 @@ class StartMenu(QWidget):
         """Stretch the top-level rows so a short list (e.g. 10 category folders) fills the whole
         pane; long lists keep the normal row height. Icons grow with the rows."""
         n = tree.topLevelItemCount()
-        row = max(ROW_LIST, min(BIG + S(6), LIST[3] // n)) if n else ROW_LIST
-        icon = max(ICON_LIST, min(32, row - 3)) if row >= BIG else ICON_LIST     # big topic icons in tall rows, at most 32 = 64 device px (an exact file)
+        max_row = max(BIG + S(6), ROW_LIST + S(6))
+        row = max(ROW_LIST, min(max_row, LIST[3] // n)) if n else ROW_LIST
+        icon = max(ICON_LIST, min(36, row - 3)) if row >= BIG else ICON_LIST     # big topic icons in tall rows (category icons ship exact PNGs for 16..48)
         tree.setIconSize(QSize(icon, icon))
         for i in range(n):
             it = tree.topLevelItem(i)
@@ -3490,14 +3861,21 @@ class StartMenu(QWidget):
         tree.clear()
         cats = self.menu_categories()
         if cats is not None:
-            # category folders only (Lost & Found stays last)
+            # category folders (Lost & Found after alphabetical categories, NFUA OS Links always pinned at the very bottom)
             folders, loose = cats
-            for name, _icon, sub_f, sub_l in folders:
+            regular = [f for f in folders if not _is_pinned_bottom_folder(f[0])]
+            bottom = [f for f in folders if _is_pinned_bottom_folder(f[0])]
+            for name, _icon, sub_f, sub_l in regular:
                 self.add_folder(tree, name, sub_f, sub_l)
             for a in sorted(loose, key=lambda a: a['name'].lower()):
                 self.add_app(tree, a, False)
+            for name, _icon, sub_f, sub_l in bottom:
+                self.add_folder(tree, name, sub_f, sub_l)
             self.order_rows(tree)
-            self.fill_rows(tree)
+            if self.modern is None:
+                self.fill_rows(tree)
+            else:
+                self._style_modern_all_tree(tree)
             tree.setUpdatesEnabled(True)
             self.all_built = True
             return
@@ -3519,16 +3897,43 @@ class StartMenu(QWidget):
                 self.add_app(f, a, False)
             self.order_children(f)
         self.order_rows(tree)
+        if self.modern is not None:
+            self._style_modern_all_tree(tree)
         tree.setUpdatesEnabled(True)
         self.all_built = True
 
+    def _style_modern_all_tree(self, tree):
+        """Give the Modern All apps tree crisp uniform category/app sizing with in-place expansion."""
+        ic = max(20, min(28, self.modern.spec['icon_px'] - 16))
+        row_h = max(32, ic + 10)
+        tree.setIconSize(QSize(ic, ic))
+        for i in range(tree.topLevelItemCount()):
+            it = tree.topLevelItem(i)
+            it.setData(0, HAS_SUB, False)
+            it.setSizeHint(0, QSize(10, row_h))
+            kind, val = it.data(0, Qt.ItemDataRole.UserRole)
+            it.setIcon(0, fast_icon(it.data(0, ICON_KEY) or 'folder' if kind == 'folder' else val['icon'], ic))
+            for j in range(it.childCount()):
+                ch = it.child(j)
+                ch.setData(0, HAS_SUB, False)
+                ch.setSizeHint(0, QSize(10, max(28, row_h - 4)))
+                ck, cv = ch.data(0, Qt.ItemDataRole.UserRole)
+                if ck == 'app':
+                    ch.setIcon(0, fast_icon(cv['icon'], max(18, ic - 2)))
+
     def order_rows(self, tree):
-        """Put the All Programs rows in the order the user dragged them to (config 'all_order')."""
+        """Put the All Programs rows in the order the user dragged them to (config 'all_order'),
+        always keeping NFUA OS Links pinned at the very bottom above Back."""
         saved = self.conf.get('all_order')
+        items = tree.invisibleRootItem().takeChildren()
         if saved:
-            items = tree.invisibleRootItem().takeChildren()
             order = merge_order([row_key(it) for it in items], renamed_order(saved))
-            tree.addTopLevelItems([items[i] for i in order])
+            items = [items[i] for i in order]
+        rest = [it for it in items if not (it.data(0, Qt.ItemDataRole.UserRole)[0] == 'folder'
+                                           and _is_pinned_bottom_folder(it.text(0)))]
+        pinned_bottom = [it for it in items if it.data(0, Qt.ItemDataRole.UserRole)[0] == 'folder'
+                         and _is_pinned_bottom_folder(it.text(0))]
+        tree.addTopLevelItems(rest + pinned_bottom)
 
     def order_children(self, folder):
         """Put a folder's programs in the order the user dragged them to in its flyout
@@ -3572,17 +3977,35 @@ class StartMenu(QWidget):
             self.build_all()
         self.use('all')
 
+    def mark_dirty(self, _path=None):
+        """Called on QFileSystemWatcher.directoryChanged: schedule a 500 ms debounced background
+        reload so newly installed apps & icons are picked up immediately while hidden (R17)."""
+        self.dirty = True
+        self._search_desktop_misses.clear()
+        self.reload_timer.start()
+
+    def _on_reload_timer(self):
+        if self.dirty and not self.isVisible():
+            self.prewarm()
+
+    def refresh_apps(self, rebuild_home=False):
+        """Flush stale icon caches (including Qt6's theme lookup cache) and reload installed apps."""
+        self.dirty = False
+        self._search_desktop_misses.clear()
+        self.reload_timer.stop()
+        flush_icon_caches()
+        self.apps = load_apps()
+        self.all_built = False
+        if rebuild_home:
+            self.build_home()
+
     def prewarm(self):
         """Idle work after start / after apps changed, so every later click is instant."""
         if self.dirty:
-            self.dirty = False
-            self.apps = load_apps()
-            self.all_built = False
-            if not self.isVisible():
-                self.build_home()
+            self.refresh_apps(rebuild_home=not self.isVisible())
         if not self.all_built:
             self.build_all()
-        if self.cp_menu is None:
+        if self.modern is None and self.cp_menu is None:
             self.control_menu()
 
     def hover_all(self):
@@ -3604,9 +4027,12 @@ class StartMenu(QWidget):
         self.search.setFocus()
 
     def on_search(self, text):
-        if 'focus' in L:
-            self.update()                   # the search box border (accent while searching)
-        self.search.setFont(self.plain if text else self.italic)
+        if self.modern is not None:
+            self.modern.update_search_border()
+        else:
+            if 'focus' in L:
+                self.update()                   # the search box border (accent while searching)
+            self.search.setFont(self.plain if text else self.italic)
         q = text.strip().lower()
         if not q:
             self.search_wait.stop()
@@ -3624,6 +4050,8 @@ class StartMenu(QWidget):
         """The menu's own search: programs whose name, keywords or command contain the text."""
         if not q:
             return
+        if self.dirty:
+            self.refresh_apps(rebuild_home=not self.isVisible())
         hits = []
         for a in self.apps.values():
             name = a['name'].lower()
@@ -3646,17 +4074,41 @@ class StartMenu(QWidget):
         if q != self.search.text().strip():
             return                                   # an answer to letters typed earlier
         self.search_wait.stop()
-        progs, ctl, files = [], [], []
+        refreshed = False
+        if self.dirty:
+            refreshed = True
+            self.refresh_apps(rebuild_home=not self.isVisible())
+        progs, ctl, raw_files = [], [], []
         for it in items:
             t = it.get('type')
             if t == 'app':
-                a = self.apps.get(os.path.basename(it.get('desktop') or ''))
+                desk = it.get('desktop') or ''
+                a = self.apps.get(os.path.basename(desk))
+                if a is None and desk:
+                    try:
+                        miss_key = (desk, os.stat(desk).st_mtime_ns) if os.path.isfile(desk) else None
+                    except OSError:
+                        miss_key = None
+                    if miss_key is not None and miss_key not in self._search_desktop_misses:
+                        if not refreshed:
+                            refreshed = True
+                            self.refresh_apps(rebuild_home=not self.isVisible())
+                            a = self.apps.get(os.path.basename(desk))
+                        if a is None:
+                            self._search_desktop_misses.add(miss_key)
                 if a is not None and len(progs) < 7:
                     progs.append((a, it))
             elif t == 'setting' and len(ctl) < 4 and it.get('argv'):
                 ctl.append(it)
-            elif t in ('file', 'folder') and len(files) < 10 and it.get('path'):
-                files.append(it)
+            elif t in ('file', 'folder') and it.get('path'):
+                raw_files.append(it)
+        files = []
+        for it in raw_files:
+            if it.get('type') == 'file' and _is_duplicate_desktop_file(it['path'], progs):
+                continue
+            files.append(it)
+            if len(files) >= 10:
+                break
         tree = self.trees['search']
         tree.setUpdatesEnabled(False)
         tree.clear()
@@ -3665,7 +4117,8 @@ class StartMenu(QWidget):
         def header(text, n):
             h = QTreeWidgetItem(tree, ['%s (%d)' % (text, n)])
             h.setFlags(Qt.ItemFlag.NoItemFlags)
-            h.setForeground(0, QColor(L['header']))
+            hdr_col = self.modern.pal['dim'] if self.modern is not None else L['header']
+            h.setForeground(0, QColor(hdr_col))
             h.setSizeHint(0, QSize(10, ROW_LIST))
 
         if progs:
@@ -3693,7 +4146,11 @@ class StartMenu(QWidget):
                 first = first or row
         if os.path.exists(SEARCH_BIN) and (progs or ctl or files):
             row = QTreeWidgetItem(tree, ['See more results'])
-            row.setIcon(0, search_icon())
+            if self.modern is not None:
+                import modern_view
+                row.setIcon(0, modern_view._draw_glyph_icon('search', ICON_LIST, self.modern._dpr(), self.modern.pal['dim']))
+            else:
+                row.setIcon(0, search_icon())
             row.setData(0, Qt.ItemDataRole.UserRole, ('more', q))
             row.setSizeHint(0, QSize(10, ROW_LIST))
         tree.setUpdatesEnabled(True)
@@ -3726,6 +4183,8 @@ class StartMenu(QWidget):
     def hover_item(self, item, _col=0):
         if item.flags() & Qt.ItemFlag.ItemIsSelectable:
             self.tree.setCurrentItem(item)
+        if self.modern is not None:
+            return
         if item.data(0, HAS_SUB):
             self.sub_item = item
             self.sub_timer.start()
@@ -3806,8 +4265,137 @@ class StartMenu(QWidget):
     def set_power_button(self, key):
         """power_button changed (--set, the Settings app, a hand edit): the main button follows, live."""
         self.power_key = key
-        self.shut.setText(POWER[key][0])
-        self.shut.update()
+        if getattr(self, 'shut', None) is not None:
+            self.shut.setText(POWER[key][0])
+            self.shut.update()
+
+    # ------------------------------------------------------------ Modern Grid helpers (R36)
+    def home_dir(self):
+        return HOME
+
+    def open_settings(self):
+        self.go(CMD_SETTINGS)
+
+    def refresh_pins_cache(self):
+        self.migrate_ids()
+        self.pins = load_pins()
+
+    def set_modern_show_recent(self, show, save=False):
+        self.modern_show_recent = bool(show)
+        if self.modern is not None:
+            self.modern.set_show_recent(self.modern_show_recent)
+        if save:
+            if DRYRUN and os.environ.get('NFUA_STARTMENU_SAVE') != '1':
+                print('SAVE-RECENT', json.dumps({'modern_show_recent': self.modern_show_recent}), flush=True)
+            else:
+                try:
+                    CFG.change({'modern_show_recent': self.modern_show_recent})
+                except (OSError, ValueError):
+                    pass
+
+    def modern_icon_pixmap(self, name, px):
+        scr = self.screen() or QGuiApplication.primaryScreen()
+        dpr = (scr.devicePixelRatio() if scr else 1.0) or 1.0
+        want = max(1, qround(px * dpr))
+        return _exact_pixmap(fast_icon(name, px), want, dpr)
+
+    def modern_file_pixmap(self, path, px):
+        from PyQt6.QtCore import QMimeDatabase
+        mt = QMimeDatabase().mimeTypeForFile(path, QMimeDatabase.MatchMode.MatchExtension)
+        scr = self.screen() or QGuiApplication.primaryScreen()
+        dpr = (scr.devicePixelRatio() if scr else 1.0) or 1.0
+        want = max(1, qround(px * dpr))
+        ic = fast_icon(mt.iconName(), px, mt.genericIconName() or 'text-x-generic')
+        return _exact_pixmap(ic, want, dpr)
+
+    def local_recent_files(self, limit=6):
+        return recent_files(limit=limit)
+
+    def local_recent_apps(self, limit=6):
+        use = load_usage()
+        hidden = set(self.conf.get('hidden') or [])
+        rest = [a for a in self.apps.values() if a['id'] not in hidden]
+        recent_l = sorted((a for a in rest if use.get(a['id'])), key=lambda a: -use[a['id']])[:limit]
+        for i in MORE:
+            a = self.apps.get(i)
+            if a and a in rest and a not in recent_l and len(recent_l) < limit:
+                recent_l.append(a)
+        return recent_l[:limit]
+
+    def build_modern_app_menu(self, a, folder_id=None):
+        """Full right-click context menu for every Modern Grid app tile."""
+        import modern_view
+        m = SubMenu(self, sticky=True)
+        m.add('Open', lambda: self.start_app(a))
+        m.addSeparator()
+        pinned = a['id'] in (self.conf.get('pinned') or [])
+        if pinned:
+            if folder_id is None and self.modern is not None:
+                m.add('Move to front', lambda: self.modern._move_to_front('app', a['id']))
+            m.add('Unpin from Start', lambda: self.set_pinned(a, False))
+            if folder_id is not None and self.modern is not None:
+                m.add('Remove from folder', lambda: self.modern._remove_app_from_folder(a['id'], folder_id))
+            elif self.modern is not None:
+                m.add('Group into folder', lambda: self.modern._group_single_app(a))
+                folders = modern_view.sanitize_pinned_folders(self.conf.get('pinned_folders'))
+                if folders:
+                    sub = m.addMenu('Add to folder')
+                    sub.setStyleSheet(m.qss())
+                    for f in folders:
+                        fid = f['id']
+                        sub.addAction(f['name'].replace('&', '&&'),
+                                      lambda fid=fid: self.modern._add_app_to_folder(a['id'], fid))
+        else:
+            m.add('Pin to Start', lambda: self.set_pinned(a, True))
+        if a.get('file'):
+            tb_cmd = TASKBAR_BIN or user_cmd('nfua-taskbar')
+            if taskbar_pinned(a):
+                m.add('Unpin from taskbar', lambda: self.go([tb_cmd, '--unpin', a['file']]))
+            else:
+                m.add('Pin to taskbar', lambda: self.go([tb_cmd, '--pin', a['file']]))
+        m.addSeparator()
+        loc_target = a.get('pin_path') or a.get('file')
+        if loc_target:
+            m.add('Open file location', lambda: self.go(SHOW_ITEM(loc_target)))
+        m.add('Uninstall', lambda: self.go(CMD_PROGRAMS))
+        app_opts = (CMD_SETTINGS + ['--page', 'appsfeatures']) if _SETTINGS else CMD_SETTINGS
+        m.add('App options', lambda: self.go(app_opts))
+        return m
+
+    def build_modern_folder_menu(self, folder_data):
+        """Right-click context menu for a Modern Grid pinned folder tile."""
+        m = SubMenu(self, sticky=True)
+        m.add('Open folder', lambda: self.modern.folder_overlay.open_folder(folder_data, focus_rename=False))
+        m.add('Rename folder', lambda: self.modern.folder_overlay.open_folder(folder_data, focus_rename=True))
+        m.add('Move to front', lambda: self.modern._move_to_front('folder', folder_data['id']))
+        m.addSeparator()
+        m.add('Ungroup folder', lambda: self.modern._on_folder_ungrouped(folder_data['id']))
+        return m
+
+    def build_modern_file_menu(self, path):
+        m = SubMenu(self, sticky=True)
+        m.add('Open', lambda: self.open_file(path))
+        m.add('Open file location', lambda: self.go(SHOW_ITEM(path)))
+        return m
+
+    def build_modern_account_menu(self):
+        m = SubMenu(self, sticky=True)
+        m.add('Open user folder', lambda: self.open_dir(HOME))
+        acct_cmd = (CMD_SETTINGS + ['--page', 'accounts']) if _SETTINGS else CMD_SETTINGS
+        m.add('Account settings', lambda: self.go(acct_cmd))
+        return m
+
+    def build_modern_power_menu(self):
+        """Power button menu for the Modern footer (all classic power actions, same safety gate)."""
+        m = SubMenu(self, sticky=True)
+        m.add('Switch user', lambda: self.power_do('switch'))
+        m.add('Lock', lambda: self.power_do('lock'))
+        m.add('Sign out', lambda: self.power_do('logoff'))
+        m.addSeparator()
+        m.add('Sleep', lambda: self.power_do('sleep'))
+        m.add('Restart', lambda: self.power_do('restart'))
+        m.add('Shut down', lambda: self.power_do('shutdown'))
+        return m
 
     # ------------------------------------------------------------ actions
     def start_app(self, app, count=True):
@@ -3834,6 +4422,9 @@ class StartMenu(QWidget):
         if kind == 'app' and self.mode == 'search' and item.data(0, RESULT_KEY):
             self.slink.opened(item.data(0, RESULT_KEY), val.get('name', ''), self.search.text().strip())
         if kind == 'folder':
+            if self.modern is not None:
+                item.setExpanded(not item.isExpanded())
+                return
             self.sub_timer.stop()
             self.sub_item = item
             self.tree.setCurrentItem(item)
@@ -3868,6 +4459,10 @@ class StartMenu(QWidget):
     # ------------------------------------------------------------ events
     def eventFilter(self, obj, ev):
         if obj is self.search and ev.type() == QEvent.Type.KeyPress:
+            if self.modern is not None:
+                if self.modern.handle_key(ev):
+                    return True
+                return super().eventFilter(obj, ev)
             k = ev.key()
             if k in (Qt.Key.Key_Down, Qt.Key.Key_Up):
                 self.step(k == Qt.Key.Key_Down)
@@ -3950,11 +4545,15 @@ class StartMenu(QWidget):
         """Back to the first page while hidden, so the next open is instant and clean."""
         if self.isVisible():
             return
+        if self.modern is not None:
+            self.modern.close_folder()
+            self.modern.pinned_grid.set_selected(-1)
         if self.search.text():
             self.search.clear()
         self.build_home()                 # picks up new most-used programs
         self.use('home')
-        self.all_btn.armed = True
+        if self.all_btn is not None:
+            self.all_btn.armed = True
         self.unhover_rows()
         self.trees['all'].scrollToTop()
         for t in self.trees.values():
@@ -3973,6 +4572,8 @@ class StartMenu(QWidget):
 
     def drop_index_at(self, pos):
         """Insertion index among the pins for a point of the menu, None = not over the pinned area."""
+        if self.modern is not None:
+            return None
         tree = self.trees['home']
         if self.mode != 'home' or not tree.geometry().contains(pos):
             return None
@@ -4021,6 +4622,16 @@ class StartMenu(QWidget):
 
     def flash_pin(self, pid):
         """A pin that is already there blinks twice instead of being added again."""
+        if self.modern is not None:
+            grid = self.modern.pinned_grid
+            idx = next((i for i, t in enumerate(grid.tiles)
+                        if (t.kind == 'app' and t.data.get('id') == pid)
+                        or (t.kind == 'folder' and pid in (t.data.get('app_ids') or ()))), -1)
+            if idx >= 0:
+                print('FLASH %s' % pid, file=sys.stderr)
+                for i, on in enumerate((True, False, True, False)):
+                    QTimer.singleShot(120 * i, lambda on=on, idx=idx, g=grid: (not sip.isdeleted(g)) and g.set_selected(idx if on else -1))
+            return
         tree = self.trees['home']
         row = next((it for it in self.pin_drag.rows() if it.data(0, Qt.ItemDataRole.UserRole)[1]['id'] == pid), None)
         if row is None:
@@ -4080,6 +4691,8 @@ class StartMenu(QWidget):
             m.close()
         if self.cp_menu is not None:
             self.cp_menu.close()
+        if self.modern is not None:
+            self.modern.close_folder()
         if self.confirm is not None:
             self.confirm.reject()
         if getattr(self, 'printkey', None) is not None:
@@ -4137,10 +4750,19 @@ class StartMenu(QWidget):
         if self.drag_mode:
             self.close()
             self.end_drag_mode()
+        if self.dirty:
+            self.refresh_apps(rebuild_home=True)
         hold, self.refit_hold = self.refit_hold, False
-        if self.refit and not hold and fit_height(_SIZES['height'], work_height()) != H:
+        if self.modern is not None:
+            import modern_view
+            want_w, want_h, _ = modern_view.modern_size(_SIZES['size_preset'], work_width(), work_height(), HEIGHT_MIN)
+            need_refit = (want_w != W or want_h != H)
+        else:
+            want_h = fit_height(_SIZES['height'], work_height())
+            need_refit = (want_h != H)
+        if self.refit and not hold and need_refit:
             # the work area changed since the start (a lower / higher screen, the taskbar moved or came
-            # later): the layout is built for one height, so start again in place, opening (once)
+            # later): the layout is built for one size, so start again in place, opening (once)
             self.refit()
             return True
         self.place()
@@ -4149,9 +4771,31 @@ class StartMenu(QWidget):
 
     def place(self):
         """Next to the taskbar wherever it is (its geometry file, read once per open); no file = the
-        bottom-left corner of the free screen area, as before 2026-11-16."""
+        bottom-left corner of the free screen area (or centered for Modern Grid when taskbar is centered)."""
         geo = taskbar_geometry()
         scr = _taskbar_screen(geo)
+        if self.modern is not None:
+            import modern_view
+            mw, mh = self.width(), self.height()
+            if geo is not None:
+                dpr = scr.devicePixelRatio() or 1.0
+                mon = geo.get('monitor') or [0, 0, 0, 0]
+                gap_px = qround(modern_view.MODERN_GAP_LOGICAL * dpr)
+                align = modern_view.taskbar_alignment(geo, config_path=other_config('taskbar'))
+                at = modern_view.modern_menu_origin(geo, qround(mw * dpr), qround(mh * dpr),
+                                                    alignment=align, gap_px=gap_px)
+                if at is not None:
+                    sg = scr.geometry()
+                    lx, ly = logical_origin(geo, at, mon, dpr)
+                    self.move(sg.left() + lx, sg.top() + ly)
+                    return
+            ag = scr.availableGeometry()
+            align = modern_view.taskbar_alignment(None, config_path=other_config('taskbar'))
+            gap = modern_view.MODERN_GAP_LOGICAL
+            lx = ag.left() + max(0, (ag.width() - mw) // 2) if align == 'center' else ag.left()
+            ly = max(ag.top(), ag.bottom() - mh + 1 - gap)
+            self.move(lx, ly)
+            return
         if geo is not None:
             dpr = scr.devicePixelRatio() or 1.0
             mon = geo.get('monitor') or [0, 0, 0, 0]
@@ -4176,6 +4820,10 @@ class StartMenu(QWidget):
 
     def paintEvent(self, _ev):
         p = QPainter(self)
+        if self.modern is not None:
+            self.modern.paint_window(self, p)
+            p.end()
+            return
         l, r = L, R
         p.fillRect(self.rect(), QColor(r['bg']))
         lx, ly, lw, lh = LP
@@ -4257,6 +4905,12 @@ def work_area_rect(scr=None):
     except (KeyError, TypeError, ValueError, IndexError):
         pass
     return avail
+
+
+def work_width(scr=None):
+    """Usable logical width on the screen the menu opens on, or None."""
+    r = work_area_rect(scr)
+    return r.width() if r and r.width() > 0 else None
 
 
 def work_height(scr=None):
@@ -4360,7 +5014,8 @@ def set_icon_theme():
     """The program lists are on a white pane: use the light variant of the icon theme, otherwise
     one-colour (symbolic) icons from breeze-dark are drawn white and vanish."""
     if BASE_ICON_THEME:
-        name = BASE_ICON_THEME[:-5] if LIGHT and BASE_ICON_THEME.endswith('-dark') else BASE_ICON_THEME
+        use_light = (LOOK['mode'] == 'light') if (LAYOUT == 'modern' and LOOK) else LIGHT
+        name = BASE_ICON_THEME[:-5] if use_light and BASE_ICON_THEME.endswith('-dark') else BASE_ICON_THEME
         if QIcon.themeName() != name:
             QIcon.setThemeName(name)
 
@@ -4387,12 +5042,17 @@ def main():
     # make theme icons resolve even without a platform theme
     if QIcon.themeName() in ('', 'hicolor'):
         QIcon.setThemeName('breeze')
-    global BASE_ICON_THEME
+    global BASE_ICON_THEME, W, H
     BASE_ICON_THEME = QIcon.themeName()
-    # the height in force: the saved one, at most the work area (566 px on a 1366 x 768 screen at 125 %)
-    fit = fit_height(_SIZES['height'], work_height())
-    if fit != H:
-        _layout(fit)
+    if LAYOUT == 'modern':
+        import modern_view
+        mw, mh, _ = modern_view.modern_size(_SIZES['size_preset'], work_width(), work_height(), HEIGHT_MIN)
+        W, H = mw, mh
+    else:
+        # the height in force: the saved one, at most the work area (566 px on a 1366 x 768 screen at 125 %)
+        fit = fit_height(_SIZES['height'], work_height())
+        if fit != H:
+            _layout(fit)
     set_look(theme.mode('shell'))
     set_icon_theme()
     menu = StartMenu()
@@ -4411,7 +5071,8 @@ def main():
 
     def settings():
         """What is in force: the look this process was started with, the lists as the menu has them."""
-        d = dict(left_theme=LEFT_SETTING, category_icons=CAT_SET, power_button=menu.power_key, hover_ms=HOVER_MS,
+        d = dict(layout=LAYOUT, modern_show_recent=menu.modern_show_recent,
+                 left_theme=LEFT_SETTING, category_icons=CAT_SET, power_button=menu.power_key, hover_ms=HOVER_MS,
                  home_max=HOME_MAX, **{k: _SIZES[k] for k in SIZE_KEYS})
         if answering_set:                   # the reply to SET names the new value; the restart follows it
             d.update(look_pending)
@@ -4420,15 +5081,18 @@ def main():
 
     def apply(key, value):
         # the same path as an outside change of the file (Settings app, hand edit): write, then follow it
-        CFG.change({key: value})
-        if key in LOOK_KEYS:
-            look_pending[key] = value       # the layout is built from it: start again after the reply
-        else:
-            menu.sync_conf()                # lists, left_theme, category_icons and power_button: applied live
+        updates = _expand_preset_write({key: value})
+        CFG.change(updates)
+        for k, v in updates.items():
+            if k in LOOK_KEYS:
+                look_pending[k] = v       # the layout is built from it: start again after the reply
+        if not any(k in LOOK_KEYS for k in updates):
+            menu.sync_conf()              # lists, left_theme, category_icons, power_button, modern_show_recent: applied live
 
     def apply_many(values):
-        CFG.change(values)
-        look_pending.update({k: v for k, v in values.items() if k in LOOK_KEYS})
+        updates = _expand_preset_write(values)
+        CFG.change(updates)
+        look_pending.update({k: v for k, v in updates.items() if k in LOOK_KEYS})
         menu.sync_conf()
 
     def menu_rect():
@@ -4440,11 +5104,15 @@ def main():
                 qround(g.width() * d), qround(g.height() * d)]
 
     def state():
-        return {**theme.status_fields('shell', has_light=True), 'left_look': LEFT_THEME,
+        return {**theme.status_fields('shell', has_light=True), 'layout': LAYOUT,
+                'modern_show_recent': menu.modern_show_recent,
+                'corner_radius': menu.modern.corner_radius if menu.modern is not None else 0,
+                'left_look': LEFT_THEME,
                 'category_icons': CAT_SET, 'category_files': dict(_CAT_USED), 'folder_icons': FOLDER_SET,
                 'open': menu.isVisible(), 'rect': menu_rect(), 'display': os.environ.get('DISPLAY', ''), 'socket': SOCK,
                 'saved_look': {k: v for k, v in current_settings().items() if k in LOOK_KEYS},
-                'height_in_force': H, 'work_height': work_height(), 'config': CONFIG}
+                'height_in_force': H, 'work_height': work_height(), 'row_list': ROW_LIST, 'icon_list': ICON_LIST,
+                'config': CONFIG}
 
     def relook(opening=False):
         """A look key changed: start again in place with the new layout (same pid, same socket).
@@ -4496,7 +5164,7 @@ def main():
     else:
         unlink_old_socket()            # a link left by an earlier version (wave 1): not made any more
     watcher = QFileSystemWatcher([d for d in APP_DIRS if os.path.isdir(d)])
-    watcher.directoryChanged.connect(lambda _p: setattr(menu, 'dirty', True))
+    watcher.directoryChanged.connect(menu.mark_dirty)
     menu.watcher = watcher
     # config.json changed by another program (--set while stopped, the Settings app, a hand edit)
     from nfua_common.qt.config import ConfigWatcher

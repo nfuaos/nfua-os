@@ -44,14 +44,17 @@ NFUA_KEYRINGS = (NFUA_KEYRING, "/usr/share/keyrings/nfuaos.gpg")
 NFUA_RELEASE_PACKAGE = "nfua-release"       # the package whose version is "the NFUA OS version"
 
 # the helper version each update feature needs (older helpers answer UnknownMethod: "install its update")
-HELPER_FOR = {"auto": "1.1", "undo": "1.1", "clean": "1.1", "language": "1.1", "debconf": "1.2", "packages": "1.2"}
+HELPER_FOR = {"auto": "1.1", "undo": "1.1", "clean": "1.1", "language": "1.1", "debconf": "1.2", "packages": "1.2",
+              "resolve": "1.3"}
 
 MAX_PACKAGES = 500
 MAX_DEB_BYTES = 4 * 1024 ** 3               # 4 GiB: larger is not a package anybody installs by hand
+MAX_RESOLVE_RUN_BYTES = 8 * 1024 ** 3       # 8 GiB: upper bound for an official DaVinci Resolve .run installer
 _PKG = re.compile(r"^[a-z0-9][a-z0-9+.\-]{0,127}(:[a-z0-9][a-z0-9\-]{0,31})?$")
 _VER = re.compile(r"^[A-Za-z0-9.+~:\-]{1,128}$")
 _TOKEN = re.compile(r"^[0-9a-f]{16,64}$")
 _SHA = re.compile(r"^[0-9a-f]{64}$")
+_RESOLVE_RUN = re.compile(r"^DaVinci_Resolve(?:_Studio)?_[0-9][A-Za-z0-9._+-]{0,80}_Linux\.run$")
 
 
 def agent_env_prefixes():
@@ -307,6 +310,28 @@ def check_language(req):
         if hit:
             raise Invalid("removing %s would end the running session at once" % ", ".join(hit))
     return {"token": _token(req), "op": req["op"], "locale": loc, "packages": list(pk), "accept": acc}
+
+
+def check_resolve_path(path):
+    """An absolute plain path to an extracted DaVinci_Resolve_*_Linux.run installer."""
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path or "\n" in path:
+        raise Invalid("the Resolve installer must be given as an absolute path")
+    if len(path) > 4096 or os.path.normpath(path) != path:
+        raise Invalid("the installer path is not in its plain form")
+    if not _RESOLVE_RUN.match(os.path.basename(path)):
+        raise Invalid("not an official DaVinci_Resolve_*_Linux.run installer file name")
+    return path
+
+
+def check_resolve(req):
+    """InstallResolve (helper 1.3): {"token", "installer": PATH, "sha256": HEX}."""
+    if not isinstance(req, dict) or set(req) - {"token", "installer", "sha256"}:
+        raise Invalid("a Resolve install request holds token, installer and sha256 only")
+    path = check_resolve_path(req.get("installer"))
+    sha = req.get("sha256")
+    if not isinstance(sha, str) or not _SHA.match(sha):
+        raise Invalid("a Resolve installer needs the sha256 the user saw")
+    return {"token": _token(req), "installer": path, "sha256": sha}
 
 
 def restore_label(op, plan=None, packages=(), note="", extra=""):

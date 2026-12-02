@@ -4,10 +4,11 @@
 [package]
 name = "nfua-startmenu"
 summary = "Start menu of the NFUA desktop"
-description = """A resident classic start menu that opens in a few milliseconds: pinned and most used
-programs, All Programs as category folders with hover flyouts, jump lists, a search box that
-asks the NFUA search service for programs, settings and files, the right column with the user's
-folders, Control Panel and Settings, and the power button. Programs, files and folders dropped
+description = """A resident start menu that opens in a few milliseconds, supporting both Classic two-column
+and Modern Grid layouts: pinned apps and named 2x2 app folders, optional local Recent row
+(Full-grid mode hides Recent), All Programs / All apps with category folders and bottom-pinned
+NFUA OS Links, an instant search box powered by the NFUA search service for apps, settings and
+files, quick folder/Settings shortcuts, and the power menu. Programs, files and folders dropped
 on it are pinned.
 
 At sign-in it starts hidden as its own user unit; the taskbar's Start button and the Win key

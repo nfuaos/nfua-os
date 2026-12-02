@@ -425,19 +425,30 @@ class GamePanel(QWidget):
             self.setEnabled(False)
             return
         self.setEnabled(True)
+        pending_apply = g.get("source") == "steam" and bool(g.get("appid")) and g.get("appid") in self.pending_steam
         if g.get("running"):
             self.play_btn.set_mode("running", "RUNNING")
+            self.play_btn.setToolTip("")
         elif g.get("installing"):
             pr = g.get("progress")
             self.play_btn.set_mode("off", "INSTALLING" + (" %d %%" % int(pr * 100) if pr is not None else ""))
+            self.play_btn.setToolTip("")
         elif g.get("installed") is False and g.get("source") == "steam":
             self.play_btn.set_mode("install", "INSTALL")
+            self.play_btn.setToolTip("")
         elif g.get("needs_setup"):
             self.play_btn.set_mode("setup", "SET UP")
+            self.play_btn.setToolTip("")
         elif not g.get("available", True):
             self.play_btn.set_mode("off", "NOT AVAILABLE")
+            self.play_btn.setToolTip("")
+        elif pending_apply:
+            self.play_btn.set_mode("play", "APPLY & PLAY")
+            self.play_btn.setToolTip("Cleanly applies pending Steam settings (overlay, Game Mode, launch options) "
+                                     "before launching the game.")
         else:
             self.play_btn.set_mode("play", "PLAY")
+            self.play_btn.setToolTip("")
         local_removable = g.get("source") == "local" and _in_games_folder(g)
         self.uninstall_btn.setVisible((g.get("source") == "steam" and bool(g.get("installed")) and
                                        g.get("available", True)) or local_removable)

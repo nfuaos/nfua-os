@@ -35,19 +35,23 @@ The `:0` / `:0.0` spellings of the display both reach the resident menu.
 ## Settings keys
 | Key | Values | Default | What it does | Applied |
 |---|---|---|---|---|
+| `layout` | `classic`, `modern` | `classic` | menu layout: `classic` (two-column list) or `modern` (Modern Grid with rounded search bar, pinned app grid, 2x2 pinned folders, optional local Recent row, expandable All apps view, and footer shortcuts + power menu; anchors centered above a centered taskbar or above Start when left-aligned) | restarts itself |
+| `modern_show_recent` | `true`, `false` (`on`/`off`) | `true` | Modern Grid: show the local Recent row below Pinned (`false` = Full-grid mode, hiding Recent so Pinned fills 100% of the card) | live (same pid) |
 | `left_theme` | `follow`, `light`, `dark`, `black` | `follow` | left pane look: `follow` = the shell's dark / light mode (dark shell → the dark pane, light → the white pane; since 2026-11-19); pinned `light`, `dark` (#2b2b2b, accent hover), `black` | live (same pid; also when the shell mode changes) |
 | `category_icons` | `nfua`, `multi` | `multi` | All Programs category icons: the NFUA set's multi-colour or one-colour colourway (Office: our own drawing in both) | live (lists rebuilt, same pid) |
 | `hover_ms` | 0–1000 | 50 | hover delay for All Programs / Back, flyouts, submenus | restarts itself |
 | `home_max` | 1–11 | 11 | programs on the first page (pinned + most used) | restarts itself |
+| `size_preset` | `compact`, `normal`, `large` | `normal` | overall size preset: `compact` (407x443, row 28, icon 22, font 12, list 24/18), `normal` (407x490, row 32, icon 24, font 13, list 28/22 — fits all All Programs folders without scrolling), `large` (470x560, row 38, icon 30, font 15, list 34/26) | restarts itself |
 | `width` | 360–1000 | 407 | menu width in logical px (x2 on a 200 % screen); the left pane takes what the right column leaves (at least 200) | restarts itself |
 | `right_width` | 120–320 | 151 | right column width | restarts itself |
-| `height` | 380–1400 | 443 | menu height; the program list grows or shrinks, the search box and the power button stay at the bottom. At most the work area's height: a lower work area (566 logical px on 1366 x 768 at 125 %) gives a menu exactly that tall (`--status` `height_in_force`, `work_height`; `--get height` keeps the saved value), the resident menu fits itself again on the next open when the work area changes (Wave A 2026-11-27) | restarts itself |
-| `row_height` | 20–64 | 30 | first-page program rows and the All Programs row | restarts itself |
+| `height` | 380–1400 | 490 | menu height; the program list grows or shrinks, the search box and the power button stay at the bottom. At most the work area's height: a lower work area (566 logical px on 1366 x 768 at 125 %) gives a menu exactly that tall (`--status` `height_in_force`, `work_height`; `--get height` keeps the saved value), the resident menu fits itself again on the next open when the work area changes (Wave A 2026-11-27) | restarts itself |
+| `row_height` | 20–64 | 32 | first-page program rows and the All Programs row | restarts itself |
 | `icon_size` | 16–48 | 24 | first-page and program-flyout icons (at most `row_height` − 2) | restarts itself |
 | `font_px` | 9–24 | 13 | text size | restarts itself |
 | `power_button` | `shutdown`, `restart`, `sleep`, `lock`, `logoff` | `shutdown` | the main power button (bottom right); the arrow next to it lists Switch user and the other four (Switch user, Lock, Log off, a line, then Restart / Shut down / Sleep without the main one). Until 2026-11-27 the main button was a fixed Restart; a saved value wins. Shut down, Restart, Log off and Switch user (the display manager's switch, `dm-tool switch-to-greeter`) ask first in a box of the shell's dark / light look. Started from an agent session (`CLAUDE*`, `ANTIGRAVITY_*`, or `AGY_*` in its own environment) the menu never runs a power action, Lock and Sleep included (Wave B1 2026-11-27, M-110) | live (same pid) |
 | `font_role` | `ui`, `mono`, `serif`, `symbol` | `ui` | the shell's font for that role (library `fonts.family`, `font-roles.json`) | restarts itself |
 | `pinned` | JSON list of `name.desktop` | Explorer, Settings, Game Library (`nfua-games.desktop`), Calculator, Notepad | pinned programs, in order | live |
+| `pinned_folders` | JSON list of `{"id", "name", "apps"}` | `[]` | Modern Grid: named pinned app folders (2x2 preview tiles; flat `pinned` list remains backward compatible) | live |
 | `hidden` | JSON list of `name.desktop` | `[]` | removed from the most-used list (`[]` un-hides all) | live |
 | `all_order` | JSON list of `folder:/Name` / `app:id` | `[]` | All Programs order (`[]` = default order) | live |
 | `folder_order` | JSON `{"/Folder": [ids]}` | `{}` | program order inside folders (`{}` = by name) | live |

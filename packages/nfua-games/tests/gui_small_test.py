@@ -68,7 +68,7 @@ dlg.close()
 win.connect_steam()
 fits("Connect your library", win.connect_dlg)
 win.connect_dlg.close()
-from nfua_games.ui.installer import InstallWindow, PlayDialog, UninstallDialog  # noqa: E402
+from nfua_games.ui.installer import InstallWindow, PendingSteamPlayDialog, PlayDialog, UninstallDialog  # noqa: E402
 iw = InstallWindow(win.lk, parent=win, choose=True)
 from nfua_games.ui import places  # noqa: E402
 places.remember(iw, "installer", (win.lk.px(680), win.lk.px(520)))
@@ -89,6 +89,11 @@ labs = [inst._dim("<b>Bold</b> & Brave.exe"), inst._heading(win.lk, "<b>Bold</b>
 t.ok(all(x.textFormat() == Qt.TextFormat.PlainText for x in labs), "dialog labels: game and file names as plain text",
      [x.textFormat() for x in labs])
 pd.close()
+ppd = PendingSteamPlayDialog(win.lk, long_game,
+                             {"running": [("100", "Alpha Strike")], "downloads": [("620", "Big Download")]}, win)
+ppd.show()
+fits("Pending Steam play dialog", ppd)
+ppd.close()
 try:
     from nfua_games.setup import uninstall
     games = [g for g in win.lib["games"] if g.get("source") == "local"]

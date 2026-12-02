@@ -838,6 +838,7 @@ _MENU_CONTEXT_BADGE = {
     "Open with...": "Files",
     "Set as desktop background": "Images",
     "Convert / Resize image...": "Images",
+    "Convert for DaVinci Resolve...": "Videos",
     "Play with mpv": "Media",
     "Actions": "Submenu",
     "Send to": "Submenu",

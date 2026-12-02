@@ -9,6 +9,8 @@
     nfua-import    import-opened.json: the arguments it was started with (the photo import)
     nfua-restore   restore.json: --status --json, --configure enabled=true, --create ... --json
     nfua-explorer  explorer.json: --get folder_icons, --set folder_icons=...
+    nfua-settings  settings.json: --get icon_style, --set icon_style=...
+    nfua-startmenu startmenu.json: --get layout, --set layout=...
     nfua-frames    frames.json: --get corner_radius, --set corner_radius=...
     nmcli          network.json: state, connectivity, Wi-Fi radio / devices / networks, connect
     nfua-network   network-opened.json: the arguments it was started with (Network Settings)
@@ -264,6 +266,45 @@ if NAME == "nfua-restore":
         sys.exit(0)
     sys.exit(2)
 
+if NAME == "nfua-startmenu":
+    sm = load("startmenu.json", {"layout": "classic"})
+    if "--get" in ARGS:
+        key = opt("--get")
+        if key == "layout":
+            print(json.dumps(sm.get("layout", "classic")))
+            sys.exit(0)
+        print("unknown key %r" % key, file=sys.stderr)
+        sys.exit(2)
+    if "--set" in ARGS:
+        if any(k.startswith(("CLAUDE", "ANTIGRAVITY_", "AGY_")) for k in os.environ):
+            print("refused: Claude session", file=sys.stderr)
+            sys.exit(1)
+        if os.environ.get("NFUA_WELCOME_STANDIN_FAIL") == "startmenu":
+            print("startmenu: could not write settings", file=sys.stderr)
+            sys.exit(1)
+        pairs = []
+        i = ARGS.index("--set") + 1
+        while i < len(ARGS):
+            a = ARGS[i]
+            if "=" in a:
+                k, v = a.split("=", 1)
+                pairs.append((k, v))
+                i += 1
+            elif i + 1 < len(ARGS):
+                pairs.append((a, ARGS[i + 1]))
+                i += 2
+            else:
+                sys.exit(2)
+        for k, v in pairs:
+            if k != "layout" or v not in ("classic", "modern"):
+                print("invalid %s=%r" % (k, v), file=sys.stderr)
+                sys.exit(2)
+            sm["layout"] = v
+        save("startmenu.json", sm)
+        print(json.dumps(sm["layout"]))
+        sys.exit(0)
+    sys.exit(2)
+
 if NAME == "nfua-explorer":
     ex = load("explorer.json", {"folder_icons": "classic"})
     if "--get" in ARGS:
@@ -300,6 +341,45 @@ if NAME == "nfua-explorer":
             ex["folder_icons"] = v
         save("explorer.json", ex)
         print(json.dumps(ex["folder_icons"]))
+        sys.exit(0)
+    sys.exit(2)
+
+if NAME == "nfua-settings":
+    st = load("settings.json", {"icon_style": "line"})
+    if "--get" in ARGS:
+        key = opt("--get")
+        if key == "icon_style":
+            print(json.dumps(st.get("icon_style", "line")))
+            sys.exit(0)
+        print("unknown key %r" % key, file=sys.stderr)
+        sys.exit(2)
+    if "--set" in ARGS:
+        if any(k.startswith(("CLAUDE", "ANTIGRAVITY_", "AGY_")) for k in os.environ):
+            print("refused: Claude session", file=sys.stderr)
+            sys.exit(1)
+        if os.environ.get("NFUA_WELCOME_STANDIN_FAIL") == "settings":
+            print("settings: could not write config", file=sys.stderr)
+            sys.exit(1)
+        pairs = []
+        i = ARGS.index("--set") + 1
+        while i < len(ARGS):
+            a = ARGS[i]
+            if "=" in a:
+                k, v = a.split("=", 1)
+                pairs.append((k, v))
+                i += 1
+            elif i + 1 < len(ARGS):
+                pairs.append((a, ARGS[i + 1]))
+                i += 2
+            else:
+                sys.exit(2)
+        for k, v in pairs:
+            if k != "icon_style" or v not in ("line", "sharp"):
+                print("invalid %s=%r" % (k, v), file=sys.stderr)
+                sys.exit(2)
+            st["icon_style"] = v
+        save("settings.json", st)
+        print(json.dumps(st["icon_style"]))
         sys.exit(0)
     sys.exit(2)
 

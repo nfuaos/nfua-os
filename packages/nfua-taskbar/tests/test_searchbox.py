@@ -128,6 +128,26 @@ try:
         r = b.get("rect")
         if not check("%s: the box is on the bar" % style, bool(r), b):
             continue
+        st_geo = state()
+        parts_geo = st_geo.get("parts") or {}
+        sr_start = parts_geo.get("start")
+        sr_search = parts_geo.get("search")
+        sr_tv = parts_geo.get("taskview")
+        sr_tasks = parts_geo.get("tasks")
+        sr_next = sr_tv or sr_tasks
+        sr_entry = b.get("entry_rect")
+        check("%s: R13 search box flush with Start and next part (no empty hexpand gap)" % style,
+              bool(sr_start and sr_search and sr_next)
+              and sr_search[0] == sr_start[0] + sr_start[2]
+              and sr_next[0] == sr_search[0] + sr_search[2]
+              and sr_search[2] == 600,
+              (sr_start, sr_search, sr_next))
+        check("%s: R13 search entry fills box_width cleanly" % style,
+              bool(r and sr_entry)
+              and sr_entry[0] > r[0]
+              and 0 < (r[0] + r[2]) - (sr_entry[0] + sr_entry[2]) <= 30
+              and sr_entry[2] >= r[2] * 0.75,
+              (r, sr_entry))
         n0 = len(got())
         mouse.click(*centre(r))
         b = wait(lambda: box().get("typing") and box(), 4) or {}

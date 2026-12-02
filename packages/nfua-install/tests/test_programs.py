@@ -111,6 +111,110 @@ class H(http.server.BaseHTTPRequestHandler):
         if p == "/api/away":
             return self._send(200, json.dumps({"url": "https://elsewhere.example.invalid/x.deb",
                                                "sha256hash": "0" * 64}).encode())
+        if p == "/gh/releases-digest":
+            return self._send(200, json.dumps([
+                {"tag_name": "v0.3.0-alpha.1", "draft": False, "prerelease": True, "assets": [
+                    {"name": "chatter_0.3.0_arm64.deb", "size": 100,
+                     "browser_download_url": "https://localhost:%d/files/wrong.deb" % port},
+                    {"name": "chatter_0.3.0_amd64.deb", "size": len(GOOD_BYTES),
+                     "digest": "sha256:" + hashlib.sha256(GOOD_BYTES).hexdigest(),
+                     "browser_download_url": "https://localhost:%d/files/chatter.deb" % port},
+                ]}
+            ]).encode())
+        if p == "/gh/releases-sums":
+            return self._send(200, json.dumps([
+                {"tag_name": "v0.4.2", "draft": False, "prerelease": False, "assets": [
+                    {"name": "chatter_0.4.2_amd64.deb", "size": len(GOOD_BYTES),
+                     "browser_download_url": "https://localhost:%d/files/chatter.deb" % port},
+                    {"name": "SHA256SUMS", "size": 120,
+                     "browser_download_url": "https://localhost:%d/gh/sha256sums-good" % port},
+                ]}
+            ]).encode())
+        if p == "/gh/releases-badsum":
+            return self._send(200, json.dumps([
+                {"tag_name": "v0.4.2", "draft": False, "prerelease": False, "assets": [
+                    {"name": "chatter_0.4.2_amd64.deb", "size": len(GOOD_BYTES),
+                     "digest": "sha256:" + ("0" * 64),
+                     "browser_download_url": "https://localhost:%d/files/chatter.deb" % port},
+                ]}
+            ]).encode())
+        if p == "/gh/releases-conflict":
+            return self._send(200, json.dumps([
+                {"tag_name": "v0.4.2", "draft": False, "prerelease": False, "assets": [
+                    {"name": "chatter_0.4.2_amd64.deb", "size": len(GOOD_BYTES),
+                     "digest": "sha256:" + ("a" * 64),
+                     "browser_download_url": "https://localhost:%d/files/chatter.deb" % port},
+                    {"name": "SHA256SUMS", "size": 120,
+                     "browser_download_url": "https://localhost:%d/gh/sha256sums-good" % port},
+                ]}
+            ]).encode())
+        if p == "/gh/sha256sums-good":
+            body = ("%s  chatter_0.4.2_amd64.deb\n" % hashlib.sha256(GOOD_BYTES).hexdigest()).encode()
+            return self._send(200, body)
+        if p == "/gh/sha256sums-unmatched":
+            body = ("%s  other_0.4.2_amd64.deb\n" % hashlib.sha256(GOOD_BYTES).hexdigest()).encode()
+            return self._send(200, body)
+        if p == "/gh/sha256-bare":
+            body = (hashlib.sha256(GOOD_BYTES).hexdigest() + "\n").encode()
+            return self._send(200, body)
+        if p == "/gh/releases-nochecksum":
+            return self._send(200, json.dumps([
+                {"tag_name": "v0.4.2", "draft": False, "prerelease": False, "assets": [
+                    {"name": "chatter_0.4.2_amd64.deb", "size": len(GOOD_BYTES),
+                     "browser_download_url": "https://localhost:%d/files/chatter.deb" % port},
+                ]}
+            ]).encode())
+        if p == "/gh/releases-unmatched-sums":
+            return self._send(200, json.dumps([
+                {"tag_name": "v0.4.2", "draft": False, "prerelease": False, "assets": [
+                    {"name": "chatter_0.4.2_amd64.deb", "size": len(GOOD_BYTES),
+                     "browser_download_url": "https://localhost:%d/files/chatter.deb" % port},
+                    {"name": "SHA256SUMS", "size": 120,
+                     "browser_download_url": "https://localhost:%d/gh/sha256sums-unmatched" % port},
+                ]}
+            ]).encode())
+        if p == "/gh/releases-bare-in-sums":
+            return self._send(200, json.dumps([
+                {"tag_name": "v0.4.2", "draft": False, "prerelease": False, "assets": [
+                    {"name": "chatter_0.4.2_amd64.deb", "size": len(GOOD_BYTES),
+                     "browser_download_url": "https://localhost:%d/files/chatter.deb" % port},
+                    {"name": "SHA256SUMS", "size": 65,
+                     "browser_download_url": "https://localhost:%d/gh/sha256-bare" % port},
+                ]}
+            ]).encode())
+        if p == "/gh/releases-per-asset-bare":
+            return self._send(200, json.dumps([
+                {"tag_name": "v0.4.2", "draft": False, "prerelease": False, "assets": [
+                    {"name": "chatter_0.4.2_amd64.deb", "size": len(GOOD_BYTES),
+                     "browser_download_url": "https://localhost:%d/files/chatter.deb" % port},
+                    {"name": "chatter_0.4.2_amd64.deb.sha256", "size": 65,
+                     "browser_download_url": "https://localhost:%d/gh/sha256-bare" % port},
+                ]}
+            ]).encode())
+        if p == "/gh/releases-nonsha256":
+            return self._send(200, json.dumps([
+                {"tag_name": "v0.4.2", "draft": False, "prerelease": False, "assets": [
+                    {"name": "chatter_0.4.2_amd64.deb", "size": len(GOOD_BYTES),
+                     "digest": "md5:d41d8cd98f00b204e9800998ecf8427e",
+                     "browser_download_url": "https://localhost:%d/files/chatter.deb" % port},
+                ]}
+            ]).encode())
+        if p == "/gh/releases-away":
+            return self._send(200, json.dumps([
+                {"tag_name": "v0.4.2", "draft": False, "prerelease": False, "assets": [
+                    {"name": "chatter_0.4.2_amd64.deb", "size": len(GOOD_BYTES),
+                     "digest": "sha256:" + hashlib.sha256(GOOD_BYTES).hexdigest(),
+                     "browser_download_url": "https://elsewhere.example.invalid/chatter.deb"},
+                ]}
+            ]).encode())
+        if p == "/gh/releases-redir-away":
+            return self._send(200, json.dumps([
+                {"tag_name": "v0.4.2", "draft": False, "prerelease": False, "assets": [
+                    {"name": "chatter_0.4.2_amd64.deb", "size": len(GOOD_BYTES),
+                     "digest": "sha256:" + hashlib.sha256(GOOD_BYTES).hexdigest(),
+                     "browser_download_url": "https://localhost:%d/away" % port},
+                ]}
+            ]).encode())
         return self._send(404)
 
 
@@ -142,10 +246,12 @@ try:
     for q, want in (("discord", "discord"), ("Discord", "discord"), ("discrod", "discord"), ("disc", "discord"),
                     ("spotify", "spotify"), ("spotfy", "spotify"), ("google chrome", "chrome"), ("chrome", "chrome"),
                     ("telegram", "telegram"), ("zoom", "zoom"), ("vs code", "vscode"), ("visual studio code", "vscode"),
-                    ("steam", "steam"), ("obs", "obs"), ("epic games", "heroic"), ("minecraft", "prism")):
+                    ("steam", "steam"), ("obs", "obs"), ("epic games", "heroic"), ("minecraft", "prism"),
+                    ("photocraft", "photocraft"), ("vectorcraft", "vectorcraft"), ("wordcraft", "wordcraft"),
+                    ("gridcraft", "gridcraft"), ("artcraft", "artcraft-launcher"), ("winboat", "winboat")):
         m = P.match(q, real)
         t.eq(m and m[0]["id"], want, "%r -> %s first" % (q, want))
-    for q in ("photo", "ab", "library", "gimp"):
+    for q in ("ab", "library", "gimp"):
         t.eq(P.match(q, real), [], "%r: no program" % q)
     routes = {p["id"]: p["route"]["via"] for p in real["programs"]}
     t.eq({k: routes[k] for k in ("discord", "chrome", "vscode", "zoom", "spotify", "telegram", "steam", "obs",
@@ -154,7 +260,20 @@ try:
           "telegram": "flathub", "steam": "archive", "obs": "archive", "firefox": "flathub"}, "one route each")
     hosts = {p["id"]: p["route"]["url"].split("/")[2] for p in real["programs"] if p["route"]["via"] == "deb"}
     t.eq(hosts, {"discord": "discord.com", "chrome": "dl.google.com", "vscode": "update.code.visualstudio.com",
-                 "zoom": "zoom.us", "parsec": "builds.parsec.app"}, "the makers' own download addresses")
+                 "zoom": "zoom.us", "parsec": "builds.parsec.app",
+                 "photocraft": "github.com", "vectorcraft": "github.com", "wordcraft": "github.com",
+                 "gridcraft": "github.com", "artcraft-launcher": "github.com", "winboat": "github.com"},
+         "the makers' own download addresses")
+    # R21: 5 curated Craft Early Alpha cards (skipping FilmCraft & PdfCraft explicitly)
+    craft_ids = ("photocraft", "vectorcraft", "wordcraft", "gridcraft", "artcraft-launcher")
+    for cid in craft_ids:
+        t.ok(cid in ids, "R21: %s present in programs.json" % cid)
+        t.eq(ids[cid].get("badge"), "Early Alpha", "R21: %s badged Early Alpha" % cid)
+        t.eq(ids[cid]["route"]["digest"]["kind"], "github-release", "R21: %s uses github-release" % cid)
+    for skip_id in ("filmcraft", "pdfcraft"):
+        t.ok(skip_id not in ids, "R21: %s explicitly skipped" % skip_id)
+    t.ok("winboat" in ids and ids["winboat"]["route"]["digest"]["kind"] == "github-release",
+         "R7: WinBoat present in programs.json via GitHub Releases")
     t.ok(ids["vscode"]["route"]["digest"]["api"].startswith("https://update.code.visualstudio.com/api/"),
          "VS Code: the checksum from the maker's own update service")
     bad = P.problems({"programs": [
@@ -624,6 +743,181 @@ try:
     r = subprocess.run([sys.executable, os.path.join(REPO, "run.py"), "--maker-updates", "--check"],
                        capture_output=True, text=True, env=fx.env(CLAUDECODE="1"), timeout=60)
     t.ok(r.returncode == 4 and "automation session" in r.stderr, "--maker-updates --check: refused from automation", r.stderr)
+
+    # ---------------------------------------------------------------- R37: batched aptread.show / installed (<= 1 call)
+    show_hits, inst_hits = [], []
+    orig_show, orig_inst = aptread.show, aptread.installed
+    try:
+        def _count_show(names_, *a, **kw):
+            show_hits.append(list(names_))
+            return orig_show(names_, *a, **kw)
+
+        def _count_inst(*a, **kw):
+            inst_hits.append(True)
+            return orig_inst(*a, **kw)
+
+        aptread.show = _count_show
+        aptread.installed = _count_inst
+
+        inst_map = aptread.installed()
+        feat_raw = catalog.raw()
+        cur_raw = list(feat_raw.get("curated", []))
+        pdata = P.load()
+        all_pkgs = {e["package"] for e in cur_raw if e.get("package")}
+        for c_ in feat_raw.get("categories", ()):
+            for pk in c_.get("packages", ()):
+                if not pk.startswith(catalog.PROG_PREFIX):
+                    all_pkgs.add(pk)
+        for pr in pdata.get("programs", ()):
+            r_ = pr.get("route") or {}
+            if r_.get("package"):
+                all_pkgs.add(r_["package"])
+        batch = aptread.show(sorted(all_pkgs), inst=inst_map)
+        show_fn = lambda ps, _b=batch: {k: _b[k] for k in ps if k in _b}
+        comps = aptread.components()
+        cur_st = [catalog.entry_state(e, show=show_fn, installed=inst_map, components=comps) for e in cur_raw]
+        cats_st = catalog.load(with_details=True, show=show_fn, installed=inst_map,
+                               flatpak_state=lambda: (False, False, set()), programs_data=pdata)
+        prog_sts = [P.state(pr, show=show_fn, installed=inst_map, flatpak_state=lambda: (False, False, set()))
+                    for pr in pdata.get("programs", ())]
+        t.ok(len(show_hits) <= 1, "R37: batched catalog/curated/programs invokes aptread.show at most once", len(show_hits))
+        t.ok(len(inst_hits) <= 1, "R37: batched catalog/curated/programs invokes aptread.installed at most once", len(inst_hits))
+        t.ok(cur_st and cats_st and prog_sts, "R37: batched load returns curated, categories, and programs")
+
+        # P1 #1: catalog.load(with_details=False) still honors flatpak_state when APT lists are empty
+        empty_cats_avail = catalog.load(
+            with_details=False, path=feat_mix, installed={},
+            flatpak_state=lambda: (True, True, set()), programs_data=pdata,
+        )
+        painter_avail = next(a for a in empty_cats_avail[0]["apps"] if a.get("program_id") == "painter")
+        t.eq((painter_avail["program"]["flatpak_on"], painter_avail["program"]["flathub"],
+              painter_avail["program"]["available"], painter_avail["installed"]),
+             (True, True, True, None),
+             "R37 P1-1: empty APT lists (with_details=False) still honors Flathub available state")
+        empty_cats_inst = catalog.load(
+            with_details=False, path=feat_mix, installed={},
+            flatpak_state=lambda: (True, True, {"org.example.Painter"}), programs_data=pdata,
+        )
+        painter_inst = next(a for a in empty_cats_inst[0]["apps"] if a.get("program_id") == "painter")
+        t.eq((painter_inst["installed"], painter_inst["program"]["available"]), ("Flathub", True),
+             "R37 P1-1: empty APT lists (with_details=False) still detects Flathub installed state")
+
+        # R37 + R21 + R7: verify single-batch invariant on REAL featured.json + programs.json with Craft & WinBoat
+        show_hits.clear()
+        inst_hits.clear()
+        real_inst = aptread.installed()
+        real_feat = catalog.raw(catalog.FILE)
+        real_pkgs = {e["package"] for e in real_feat.get("curated", []) if e.get("package")}
+        for c_ in real_feat.get("categories", ()):
+            for pk in c_.get("packages", ()):
+                if not pk.startswith(catalog.PROG_PREFIX):
+                    real_pkgs.add(pk)
+        for pr in real.get("programs", ()):
+            r_ = pr.get("route") or {}
+            if r_.get("package"):
+                real_pkgs.add(r_["package"])
+        real_batch = aptread.show(sorted(real_pkgs), inst=real_inst)
+        real_show_fn = lambda ps, _b=real_batch: {k: _b[k] for k in ps if k in _b}
+        real_cats_st = catalog.load(with_details=True, path=catalog.FILE, show=real_show_fn,
+                                    installed=real_inst, flatpak_state=lambda: (False, False, set()),
+                                    programs_data=real)
+        real_prog_sts = [P.state(pr, show=real_show_fn, installed=real_inst,
+                                 flatpak_state=lambda: (False, False, set()))
+                         for pr in real.get("programs", ())]
+        t.ok(len(show_hits) <= 1, "R37+R21+R7: real catalog invokes aptread.show at most once", len(show_hits))
+        t.ok(len(inst_hits) <= 1, "R37+R21+R7: real catalog invokes aptread.installed at most once", len(inst_hits))
+        cat_by_id = {c_["id"]: c_ for c_ in real_cats_st}
+        t.ok({"photocraft", "vectorcraft", "artcraft-launcher"} <=
+             {a.get("program_id") for a in cat_by_id["graphics"]["apps"]},
+             "R21: PhotoCraft, VectorCraft, ArtCraft Launcher in Graphics")
+        t.ok({"wordcraft", "gridcraft"} <= {a.get("program_id") for a in cat_by_id["office"]["apps"]},
+             "R21: WordCraft and GridCraft in Office")
+        t.ok("winboat" in {a.get("program_id") for a in cat_by_id["system"]["apps"]},
+             "R7: WinBoat in System tools")
+        t.ok(all(st["status_badge"] == "Early Alpha" for st in real_prog_sts if st["id"] in craft_ids),
+             "R21: all 5 Craft states carry status_badge='Early Alpha'")
+    finally:
+        aptread.show, aptread.installed = orig_show, orig_inst
+
+    # ---------------------------------------------------------------- R21 / R7: GitHub Releases .deb + SHA-256 checks
+    def gh_entry(pid, api_path, allow_pre=True, aliases=None):
+        r = {
+            "via": "deb",
+            "url": "https://localhost:%d%s" % (PORT, api_path),
+            "hosts": ["localhost"],
+            "package": "chatter",
+            "digest": {"kind": "github-release", "api": "https://localhost:%d%s" % (PORT, api_path),
+                       "asset_pattern": r"\.deb$", "allow_prerelease": allow_pre},
+            "source": "Downloaded from GitHub Releases.",
+            "version": {"from": "github-release"},
+        }
+        if aliases:
+            r["package_aliases"] = list(aliases)
+        return {"id": pid, "title": pid.title(), "badge": "Early Alpha", "names": [pid],
+                "publisher": "Storytold", "about": "craft", "route": r}
+
+    gh_dig = gh_entry("ghdig", "/gh/releases-digest", allow_pre=True)
+    t.eq(P.problems(table(gh_dig)), [], "R21: github-release entry validates cleanly")
+    pr_gh = P.probe("ghdig", table(gh_dig))
+    t.eq((pr_gh["digest"], pr_gh["version"], pr_gh["size"]), (True, "0.3.0-alpha.1", len(GOOD_BYTES)),
+         "R21: probe resolves prerelease amd64 .deb, version, size and asset digest", pr_gh)
+    t.eq(P.latest_version("ghdig", table(gh_dig)), "0.3.0-alpha.1", "R21: latest_version reads GitHub tag")
+    dl_gh = P.download("ghdig", table(gh_dig), folder=folder)
+    t.eq((dl_gh["checked"], dl_gh["fields"]["Package"]), ("digest", "chatter"),
+         "R21: download verifies GitHub asset sha256 digest and accepts valid .deb")
+
+    gh_sums = gh_entry("ghsums", "/gh/releases-sums", allow_pre=False)
+    dl_sums = P.download("ghsums", table(gh_sums), folder=folder)
+    t.eq((dl_sums["checked"], dl_sums["fields"]["Package"]), ("digest", "chatter"),
+         "R21: download verifies SHA256SUMS asset and accepts valid .deb")
+    t.eq(P.latest_version("ghsums", table(gh_sums)), "0.4.2", "R21: latest_version strips v prefix")
+
+    # Package alias accepted
+    gh_alias = gh_entry("ghalias", "/gh/releases-sums", aliases=["chatter"])
+    gh_alias["route"]["package"] = "craft-launcher"
+    dl_alias = P.download("ghalias", table(gh_alias), folder=folder)
+    t.eq(dl_alias["fields"]["Package"], "chatter", "R21: package_aliases accepts alternate dpkg package name")
+
+    # Fail closed on checksum mismatch, disagreement, missing checksum, unmatched SHA256SUMS, non-sha256, foreign host
+    refused(gh_entry("ghbad", "/gh/releases-badsum"), "checksum does not match")
+    refused(gh_entry("ghconf", "/gh/releases-conflict"), "disagrees with the GitHub asset digest")
+    refused(gh_entry("ghnosum", "/gh/releases-nochecksum"), "did not publish a SHA-256 checksum")
+    refused(gh_entry("ghunmatch", "/gh/releases-unmatched-sums"), "did not contain a valid SHA-256")
+    refused(gh_entry("ghbaresums", "/gh/releases-bare-in-sums"), "did not contain a valid SHA-256")
+    refused(gh_entry("ghnonsha", "/gh/releases-nonsha256"), "unsupported asset digest format")
+    refused(gh_entry("ghaway", "/gh/releases-away"), "not one of the maker's own https addresses")
+    refused(gh_entry("ghredir", "/gh/releases-redir-away"), "not one of the maker's own addresses")
+
+    # Per-asset <asset>.sha256 bare single-line hash IS accepted
+    dl_per = P.download("ghper", table(gh_entry("ghper", "/gh/releases-per-asset-bare")), folder=folder)
+    t.eq((dl_per["checked"], dl_per["fields"]["Package"]), ("digest", "chatter"),
+         "P0-2: per-asset <asset>.sha256 bare 64-hex hash is verified and accepted")
+
+    # P1 #5: package_aliases honored in state(), check_updates(), saved_updates(), and batched show
+    fx.set(packages=dict(fx.pkgs(), **{"artcraft-launcher": fixture.pkg("0.2.0-1", "0.2.0-1", "Craft launcher")}))
+    try:
+        ac_entry = dict(ids["artcraft-launcher"],
+                        route=dict(ids["artcraft-launcher"]["route"],
+                                   url="https://localhost:%d/gh/releases-sums" % PORT,
+                                   hosts=["localhost"],
+                                   digest={"kind": "github-release",
+                                           "api": "https://localhost:%d/gh/releases-sums" % PORT,
+                                           "asset_pattern": r"\.deb$"}))
+        ac_inst = aptread.installed()
+        ac_st = P.state(ac_entry, show=aptread.show(P.route_packages(ac_entry["route"]), inst=ac_inst),
+                        installed=ac_inst, flatpak_state=fp_off)
+        t.eq((ac_st["installed"], ac_st["package"]), ("0.2.0-1", "artcraft-launcher"),
+             "P1-5: state() detects installed state and dpkg package name via package_aliases", ac_st)
+        upd_al = P.check_updates(table(ac_entry))
+        t.eq([(r["id"], r["package"], r["installed"], r["new"]) for r in upd_al["rows"]],
+             [("artcraft-launcher", "artcraft-launcher", "0.2.0-1", "0.4.2")],
+             "P1-5: check_updates() finds updates when an alias package is installed", upd_al)
+        saved_al = P.saved_updates(table(ac_entry))
+        t.eq([(r["id"], r["package"], r["new"]) for r in saved_al["rows"]],
+             [("artcraft-launcher", "artcraft-launcher", "0.4.2")],
+             "P1-5: saved_updates() retains update row for installed alias package", saved_al)
+    finally:
+        fx.reset()
 finally:
     srv.shutdown()
     fixture.remove(W)

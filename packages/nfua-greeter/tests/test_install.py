@@ -157,7 +157,7 @@ def flow():
         t.ok(len(fam) == 1 and fam[0], "font-family written (the shell's ui font role)", fam)
         t.ok(not os.path.exists(os.path.join(root, "usr/local/share/nfua-greeter/fonts")) and "\nfont-dir=\n" in conf,
              "no font files copied; font-dir empty (system fonts only)", conf[-400:])
-        t.ok("\nnumlock=false\n" in conf, "first install: numlock=false (the default)", conf[-400:])
+        t.ok("\nnumlock=true\n" in conf, "first install: numlock=true (the default)", conf[-400:])
         cur = os.path.join(root, "usr/local/share/nfua-greeter/cursors", CURSORS)
         t.ok("\ncursor-theme=%s\n" % CURSORS in conf, "cursor-theme = the desktop's theme", conf[-400:])
         t.ok(os.path.isfile(os.path.join(cur, "cursors/default")) and
@@ -166,8 +166,8 @@ def flow():
              "the user's cursor theme copied into the greeter folder (files + alias links)",
              sorted(os.listdir(os.path.join(cur, "cursors"))) if os.path.isdir(cur) else "missing")
         cpath = os.path.join(root, "usr/local/share/nfua-greeter/nfua-greeter.conf")
-        with open(cpath, "w") as f:                  # the PC's owner turned NumLock on in the installed file
-            f.write(conf.replace("\nnumlock=false\n", "\nnumlock=true\n"))
+        with open(cpath, "w") as f:                  # the PC's owner turned NumLock off in the installed file
+            f.write(conf.replace("\nnumlock=true\n", "\nnumlock=false\n"))
         t.eq(sha(old), old_sha, "today's greeter file untouched")
         # the running LightDM picks the bridge up at the next greeter start
         r = L.dm_tool("switch-to-greeter")
@@ -192,7 +192,7 @@ def flow():
         r = install(root, env=ienv)
         t.eq(r.returncode, 0, "install.py (switch) after the trial", (r.stdout + r.stderr)[-600:])
         seat = os.path.join(root, "etc/lightdm/lightdm.conf.d/60-nfua-greeter.conf")
-        t.ok("\nnumlock=true\n" in T.txt(cpath), "the switch re-install keeps the installed numlock=true",
+        t.ok("\nnumlock=false\n" in T.txt(cpath), "the switch re-install keeps the installed numlock=false",
              T.txt(cpath)[-400:])
         t.ok("greeter-session=nfua-greeter" in T.txt(seat), "60-nfua-greeter.conf written")
         t.ok("X-NfuaGreeter=greeter" in T.txt(os.path.join(share, "xgreeters/nfua-greeter.desktop")),

@@ -12,6 +12,7 @@ nfua_noscreen python3 "$HERE/test_layout.py" | tail -1; [ "${PIPESTATUS[0]}" -eq
 nfua_noscreen python3 "$HERE/test_labels.py" | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1
 nfua_offscreen python3 "$HERE/test_savelayout.py" 2>/dev/null | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1
 nfua_offscreen python3 "$HERE/test_slideshow.py" 2>/dev/null | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1
+nfua_offscreen python3 "$HERE/test_hueshift.py" 2>/dev/null | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1
 nfua_offscreen python3 "$HERE/test_colours.py" 2>/dev/null | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1
 nfua_offscreen python3 "$HERE/test_qtwarn.py" 2>/dev/null | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1
 nfua_noscreen python3 "$HERE/test_layouts.py" | tail -1; [ "${PIPESTATUS[0]}" -eq 0 ] || URC=1

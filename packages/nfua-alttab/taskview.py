@@ -424,10 +424,14 @@ class TaskView:
             return {"open": True}
         if hasattr(self.sw, "is_locked"):
             if self.sw.is_locked():
+                if getattr(self.sw, "session", None) is None:
+                    self.x.ungrab_keyboard()
                 return {"open": False, "why": "locked"}
         else:
             from nfua_common import lockwatch
             if lockwatch.is_session_locked():
+                if getattr(self.sw, "session", None) is None:
+                    self.x.ungrab_keyboard()
                 return {"open": False, "why": "locked"}
         if self.sw.session is not None:
             return {"open": False, "why": "busy"}
@@ -436,28 +440,37 @@ class TaskView:
         self._font()
         self.set_look()
         self.is_open = True
-        self.preview, self.focus, self.sel = None, "grid", 0
-        self.thumbs.spent, self.thumbs.captures = 0.0, 0
-        self.refresh()
-        self.known = {w.xid for w in self.all} - {self.windows.active}
-        self.dsel = self.cur
-        self._t = (t0, time.perf_counter())
-        self.view.on_first_paint = self._first_paint
-        ax, ay, aw, ah = self.area
-        self.view.setGeometry(ax, ay, aw, ah)
-        self.view.hover, self.view.press, self.view.drag = None, None, None
-        self.view.show()
-        self.view.raise_()
-        QApplication.sync()
-        self.grabbed = self.x.grab_keyboard(when, int(self.view.winId()))
-        self.stats["opens"] += 1
-        self.note_state("open")
-        from nfua_common import theme
-        self._theme_stop = theme.on_change(self.set_look)
-        if self.sw.cfg["live"] and self.thumbs.live:
-            self.timers.append(self.every(16, self._live))
-        self.log("task view: open (%s), %d windows, %d desktops" % (why, len(self.all), self.count))
-        return {"open": True}
+        try:
+            self.preview, self.focus, self.sel = None, "grid", 0
+            self.thumbs.spent, self.thumbs.captures = 0.0, 0
+            self.refresh()
+            self.known = {w.xid for w in self.all} - {self.windows.active}
+            self.dsel = self.cur
+            self._t = (t0, time.perf_counter())
+            self.view.on_first_paint = self._first_paint
+            ax, ay, aw, ah = self.area
+            self.view.setGeometry(ax, ay, aw, ah)
+            self.view.hover, self.view.press, self.view.drag = None, None, None
+            self.view.show()
+            self.view.raise_()
+            QApplication.sync()
+            if not self.is_open:
+                self.close()
+                return {"open": False, "why": "cancelled"}
+            self.grabbed = self.x.grab_keyboard(when, int(self.view.winId()))
+            self.stats["opens"] += 1
+            self.note_state("open")
+            from nfua_common import theme
+            self._theme_stop = theme.on_change(self.set_look)
+            if self.sw.cfg["live"] and self.thumbs.live:
+                self.timers.append(self.every(16, self._live))
+            self.log("task view: open (%s), %d windows, %d desktops" % (why, len(self.all), self.count))
+            return {"open": True}
+        except Exception:                          # noqa: BLE001
+            import traceback
+            self.log("task view: open error:", traceback.format_exc())
+            self.close()
+            return {"open": False, "why": "error"}
 
     def _first_paint(self):
         QTimer.singleShot(0, self._on_screen)
@@ -474,41 +487,75 @@ class TaskView:
             QTimer.singleShot(0, self.redraw_strip)
 
     def close(self):
-        if not self.is_open:
-            return
+        was_open = self.is_open
         self.is_open = False
-        if self.menu is not None:
-            m, self.menu = self.menu, None
-            m.hide()
-            m.deleteLater()
-        self.end_rename(None)
-        for t in self.timers:
-            t.stop()
-            t.deleteLater()
-        self.timers = []
-        if self._refresh_timer is not None:
-            self._refresh_timer.stop()
-            self._refresh_timer = None
-        if self._theme_stop is not None:
-            stop, self._theme_stop = self._theme_stop, None
-            stop()
-        self.x.ungrab_keyboard()
-        self.grabbed = False
-        ax, ay, aw, ah = self.area
-        self.view.hide()
-        QApplication.sync()
-        self.note_state("closed")
-        self.view.drag = self.view.press = self.view.hover = None
-        self.last["captures"] = self.thumbs.captures
-        self.last["capture_ms_total"] = round(self.thumbs.spent * 1000, 2)
-        self.thumbs.release()
-        self.queue = []
-        self._images.clear()
-        if aw > 0 and ah > 0:
-            self.x.clear_root_area(ax, ay, aw, ah)
-            self.x.sync()
-        self.x.flush()
-        self.sw.drain_soon()
+        ungrabbed = False
+        try:
+            if self.menu is not None:
+                m, self.menu = self.menu, None
+                try:
+                    m.hide()
+                    m.deleteLater()
+                except RuntimeError:
+                    pass
+            try:
+                self.end_rename(None)
+            except Exception:                      # noqa: BLE001
+                pass
+            if not was_open:
+                return
+            for t in list(self.timers):
+                try:
+                    t.stop()
+                    t.deleteLater()
+                except RuntimeError:
+                    pass
+            self.timers = []
+            if self._refresh_timer is not None:
+                try:
+                    self._refresh_timer.stop()
+                except RuntimeError:
+                    pass
+                self._refresh_timer = None
+            if self._theme_stop is not None:
+                stop, self._theme_stop = self._theme_stop, None
+                try:
+                    stop()
+                except Exception:                  # noqa: BLE001
+                    pass
+            self.x.ungrab_keyboard()
+            ungrabbed = True
+            self.grabbed = False
+            ax, ay, aw, ah = self.area
+            try:
+                if self.view is not None:
+                    self.view.hide()
+                    QApplication.sync()
+            finally:
+                self.note_state("closed")
+                if self.view is not None:
+                    self.view.drag = self.view.press = self.view.hover = None
+                self.last["captures"] = self.thumbs.captures
+                self.last["capture_ms_total"] = round(self.thumbs.spent * 1000, 2)
+                self.thumbs.release()
+                self.queue = []
+                self._images.clear()
+            if aw > 0 and ah > 0:
+                self.x.clear_root_area(ax, ay, aw, ah)
+                self.x.sync()
+            self.x.flush()
+            self.sw.drain_soon()
+        finally:
+            sw_open = getattr(self.sw, "session", None) is not None
+            if not ungrabbed and not sw_open and (was_open or self.grabbed
+                                                  or getattr(self.x, "keyboard_grabbed", False)):
+                try:
+                    self.x.ungrab_keyboard()
+                except Exception:                  # noqa: BLE001
+                    pass
+            self.grabbed = False
+            if was_open and hasattr(self.sw, "_schedule_grab_watchdog"):
+                self.sw._schedule_grab_watchdog()
 
     # ---- open / closed for the taskbar's button (written only on a change, never polled)
     def note_state(self, word):
@@ -864,10 +911,9 @@ class TaskView:
         m.addSeparator()
         m.addAction("Close", lambda: self.close_window(self.grid.index(win)) if win in self.grid else None)
         self.menu = m
-        if self.grabbed:                           # the menu takes the keyboard on Qt's own connection
-            self.x.ungrab_keyboard()
-            self.x.flush()
-            self.grabbed = False
+        self.x.ungrab_keyboard()                   # the menu takes the keyboard on Qt's own connection
+        self.x.flush()
+        self.grabbed = False
         m.aboutToHide.connect(self._menu_gone)
         if at is None:
             t, s = self.tiles[i], self.s
@@ -884,10 +930,18 @@ class TaskView:
     def _regrab(self, tries=10):
         """Take the keyboard back after the menu / rename. Qt's own grab is released on its own
         connection, which may reach the X server after this one asks: try a few times."""
-        if self.is_open and not self.grabbed and self.edit is None and self.menu is None:
+        if not self.is_open or self.edit is not None or self.menu is not None:
+            if not self.is_open and getattr(self.sw, "session", None) is None \
+                    and (self.grabbed or getattr(self.x, "keyboard_grabbed", False)):
+                self.x.ungrab_keyboard()
+                self.grabbed = False
+            return
+        if not self.grabbed:
             self.view.show()
             self.view.raise_()
             QApplication.sync()
+            if not self.is_open or self.edit is not None or self.menu is not None:
+                return
             self.grabbed = self.x.grab_keyboard(0, int(self.view.winId()))
             if not self.grabbed and tries > 1:
                 QTimer.singleShot(20, lambda: self._regrab(tries - 1))
@@ -906,14 +960,17 @@ class TaskView:
         e.setGeometry(nx * s, ny * s, nw * s, nh * s)
         self.edit, self.edit_desk, self.edit_count = e, d, self.count
         self.style_edit()
-        if self.grabbed:
-            self.x.ungrab_keyboard()
-            self.x.flush()
-            self.grabbed = False
-        e.show()
-        e.setFocus()
-        e.grabKeyboard()                           # Qt's own keyboard grab: the typed text goes here
-        self.redraw_strip()
+        self.x.ungrab_keyboard()
+        self.x.flush()
+        self.grabbed = False
+        try:
+            e.show()
+            e.setFocus()
+            e.grabKeyboard()                       # Qt's own keyboard grab: the typed text goes here
+            self.redraw_strip()
+        except Exception:                          # noqa: BLE001
+            self.end_rename(None)
+            raise
 
     def style_edit(self):
         c = LOOKS[self.mode]
@@ -926,9 +983,14 @@ class TaskView:
         if e is None:
             return
         self.edit, self.edit_desk = None, -1
-        e.releaseKeyboard()
-        e.hide()
-        e.deleteLater()
+        try:
+            e.releaseKeyboard()
+        finally:
+            try:
+                e.hide()
+                e.deleteLater()
+            except RuntimeError:
+                pass
         if text is not None and self.is_open and 0 <= d < len(self.labels) and text.strip() != self.labels[d]:
             if self.D.rename(d, text):
                 self.stats["renamed"] += 1

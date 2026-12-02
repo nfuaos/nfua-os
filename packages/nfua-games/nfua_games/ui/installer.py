@@ -1197,6 +1197,91 @@ class PlayDialog(QDialog):
         self.yes_btn.setFocus()
 
 
+class PendingSteamPlayDialog(QDialog):
+    """When clicking APPLY & PLAY while another Steam game or active Steam download is running:
+    asks before cleanly shutting down Steam to apply pending settings, with Cancel and a small
+    secondary 'Launch without fixes' escape hatch (never default)."""
+    choice = pyqtSignal(str)    # "apply" | "raw" | "cancel"
+
+    def __init__(self, lk, game, busy, parent=None):
+        super().__init__(parent)
+        self.lk = lk
+        self.result_action = "cancel"
+        self._emitted = False
+        px = lk.px
+        name = game.get("name") or game.get("id") or ""
+        self.setWindowTitle("Apply Steam settings for %s" % name)
+        self.setMinimumWidth(px(520))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.band = WarnBand(lk, "STEAM IS BUSY: APPLY SETTINGS FOR %s?" % name.upper(), "gold")
+        lay.addWidget(self.band)
+        inner = QVBoxLayout()
+        inner.setContentsMargins(px(22), px(16), px(22), px(18))
+        inner.setSpacing(px(10))
+        lay.addLayout(inner)
+        parts = []
+        running = (busy or {}).get("running") or []
+        downloads = (busy or {}).get("downloads") or []
+        if running:
+            parts.append("Running Steam game%s: %s." % (
+                "" if len(running) == 1 else "s",
+                ", ".join(n for _a, n in running[:3]) + (" ..." if len(running) > 3 else ""),
+            ))
+        if downloads:
+            parts.append("Active Steam download%s: %s." % (
+                "" if len(downloads) == 1 else "s",
+                ", ".join(n for _a, n in downloads[:3]) + (" ..." if len(downloads) > 3 else ""),
+            ))
+        self.busy_lbl = QLabel(" ".join(parts) if parts else "Steam is currently busy.")
+        self.busy_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.busy_lbl.setWordWrap(True)
+        inner.addWidget(self.busy_lbl)
+        inner.addWidget(_dim(
+            "%s has pending Steam settings (overlay, Game Mode, launch options). "
+            "Applying them cleanly restarts Steam for a few seconds, which will close any running "
+            "Steam game or pause active downloads." % name
+        ))
+        self.apply_btn = QPushButton("&Close Steam, apply fixes && play")
+        self.apply_btn.setObjectName("primary")
+        self.apply_btn.setDefault(True)
+        self.cancel_btn = QPushButton("&Cancel")
+        self.cancel_btn.setAutoDefault(False)
+        self.raw_btn = QPushButton("Launch without fixes")
+        self.raw_btn.setAutoDefault(False)
+        self.raw_btn.setToolTip("Starts the game now on raw Steam defaults (pending settings will apply after Steam closes)")
+        self.apply_btn.clicked.connect(self._choose_apply)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.raw_btn.clicked.connect(self._choose_raw)
+        row = QHBoxLayout()
+        row.setSpacing(px(8))
+        row.addWidget(self.raw_btn)
+        row.addStretch(1)
+        row.addWidget(self.apply_btn)
+        row.addWidget(self.cancel_btn)
+        inner.addLayout(row)
+        self.apply_btn.setFocus()
+
+    def _finish(self, action):
+        self.result_action = action
+        if not self._emitted:
+            self._emitted = True
+            self.choice.emit(action)
+
+    def _choose_apply(self):
+        self._finish("apply")
+        self.accept()
+
+    def _choose_raw(self):
+        self._finish("raw")
+        self.accept()
+
+    def reject(self):
+        self._finish("cancel")
+        super().reject()
+
+
 class UninstallDialog(QDialog):
     """"Remove <game>?": what goes to the trash (and what stays), No is the default."""
 

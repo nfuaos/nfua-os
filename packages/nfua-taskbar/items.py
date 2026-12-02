@@ -551,6 +551,7 @@ class Search(Cell):
 
     def __init__(self, bar, name, cfg):
         super().__init__("item", "search")
+        self.set_hexpand(False)
         self.bar, self.cfg = bar, cfg
         from widgets import vertical
         self.mode = cfg.get("mode", "icon")
@@ -571,6 +572,7 @@ class Search(Cell):
             bar_cfg = getattr(bar, "cfg", None)
             modern = hasattr(bar_cfg, "get") and bar_cfg.get("style") == "modern"
             box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            box.set_hexpand(False)
             box.get_style_context().add_class("searchbox")
             if modern:
                 # M-189: float the Modern search pill centered inside the bar (~7 px inset at 48 px)
@@ -604,7 +606,6 @@ class Search(Cell):
             self.entry.set_has_frame(False)
             self.entry.set_placeholder_text(cfg.get("box_text") or "")
             self.entry.set_can_focus(True)
-            self.entry.set_hexpand(True)
             self.entry.set_valign(Gtk.Align.CENTER)
             self.entry.set_margin_end(12 if modern else 6)
             self.entry.connect("changed", self._changed)
@@ -643,7 +644,8 @@ class Search(Cell):
               "tiled": child is not None and child.get_style_context().has_class("tile")}
         if self.entry is not None:
             st["box"] = {"typing": self.typing, "text": self.entry.get_text(), "focus": self.entry.has_focus(),
-                         "rect": screen_rect(self.searchbox), "link": self.link.open_, "sent": self.link.sent[-12:],
+                         "rect": screen_rect(self.searchbox), "entry_rect": screen_rect(self.entry),
+                         "link": self.link.open_, "sent": self.link.sent[-12:],
                          "error": self.link.error, "ended": self.ended[-5:]}
         return st
 

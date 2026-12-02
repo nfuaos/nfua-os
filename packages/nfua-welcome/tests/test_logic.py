@@ -271,38 +271,135 @@ def t_look():
         t.raises(ValueError, lambda v=bad_cr: studio.normal({"corner_radius": v}),
                  "invalid corner_radius %r refused" % (bad_cr,))
     w = world.World().apply()
+    # R16: Crimson Chevron is index 0 and DEFAULT_WALLPAPER_ID
+    t.eq(studio.DEFAULT_WALLPAPER_ID, "nfua-crimson-chevron-4k", "R16: DEFAULT_WALLPAPER_ID is nfua-crimson-chevron-4k")
+    t.eq(studio.BUNDLED_WALLPAPERS[0][0], "nfua-crimson-chevron-4k", "R16: Crimson Chevron is index 0 of BUNDLED_WALLPAPERS")
+    wp_dir = os.path.join(w.root, "bgs")
+    os.makedirs(wp_dir, exist_ok=True)
+    for wid, _title, _sub in studio.BUNDLED_WALLPAPERS:
+        with open(os.path.join(wp_dir, wid + ".jpg"), "wb") as f:
+            f.write(b"\xff\xd8\xff\xd9")
+    os.environ["NFUA_WELCOME_BACKGROUNDS"] = wp_dir
+    try:
+        ws = studio.wallpapers()
+        t.eq(ws[0]["id"], "nfua-crimson-chevron-4k", "R16: wallpapers()[0] is nfua-crimson-chevron-4k")
+        t.ok((studio.default_wallpaper_path() or "").endswith("nfua-crimson-chevron-4k.jpg"),
+             "R16: default_wallpaper_path() resolves to nfua-crimson-chevron-4k.jpg")
+    finally:
+        os.environ.pop("NFUA_WELCOME_BACKGROUNDS", None)
+
     t.eq([s["id"] for s in studio.STYLES], ["classic", "modern"], "only classic and modern styles remain")
+    t.eq(studio.startmenu_layout_for_style("classic"), "classic", "R36: classic style pairs with layout=classic")
+    t.eq(studio.startmenu_layout_for_style("modern"), "modern", "R36: modern style pairs with layout=modern")
+    t.eq(studio.icon_style_for_folder_style("classic"), "line", "R15: classic maps to icon_style=line")
+    t.eq(studio.icon_style_for_folder_style("esports"), "sharp", "R15: esports maps to icon_style=sharp")
     now = studio.now()
+    t.ok(now["style"] == "classic" and now["startmenu_layout_available"] and now["startmenu_layout"] == "classic",
+         "R36: current style and startmenu_layout read")
     t.ok(now["folder_icons_available"] and now["folder_icons"] == "classic", "folder_icons read")
+    t.ok(now["icon_style_available"] and now["icon_style"] == "line", "R15: icon_style read")
     t.ok(now["corner_radius_available"] and now["corner_radius"] == 0, "corner_radius read")
+    p_mod = studio.plan({"style": "modern"})
+    t.ok(not p_mod["nothing"] and p_mod["startmenu_layout"]["value"] == "modern"
+         and p_mod["startmenu_layout"]["command"] == ["nfua-startmenu", "--set", "layout=modern"]
+         and p_mod["changes"].get("taskbar", {}).get("alignment") == "center",
+         "R36: plan(style=modern) pairs Studio modern taskbar with nfua-startmenu --set layout=modern")
+    p_cls = studio.plan({"style": "classic"})
+    t.ok(not p_cls["nothing"] and p_cls["startmenu_layout"]["value"] == "classic"
+         and p_cls["startmenu_layout"]["command"] == ["nfua-startmenu", "--set", "layout=classic"],
+         "R36: plan(style=classic) pairs Studio classic taskbar with nfua-startmenu --set layout=classic")
+    t.eq([c for c in w.calls() if "--set" in c["args"]], [], "R36: plan(style) runs no mutating --set commands")
+    t.ok(w.read("startmenu.json") is None, "R36: plan(style) leaves startmenu.json untouched")
     r = studio.apply({"style": "modern"})
     st = w.read("studio.json")
-    t.ok(r["ok"] and st["parts"]["frames"]["button_layout"] == "O|HMC" and st["parts"]["taskbar"]["alignment"] == "center",
+    t.ok(r["ok"] and st["parts"]["frames"]["button_layout"] == "O|HMC"
+         and st["parts"]["taskbar"]["style"] == "modern" and st["parts"]["taskbar"]["alignment"] == "center",
          "style modern applies Modern Centered layout to frames & taskbar")
+    t.eq((w.read("startmenu.json") or {}).get("layout"), "modern",
+         "R36: style modern applies nfua-startmenu --set layout=modern")
+    t.ok(r["startmenu_layout"]["ok"] and r["startmenu_layout"]["done"] and r["startmenu_layout"]["value"] == "modern",
+         "R36: apply(style=modern) reports startmenu_layout result")
+    now_mod = studio.now()
+    t.eq((now_mod["style"], now_mod["startmenu_layout"]), ("modern", "modern"),
+         "R36: snapshot reflects modern style and startmenu_layout after apply")
+    r_cls = studio.apply({"style": "classic"})
+    st_cls = w.read("studio.json")
+    t.ok(r_cls["ok"] and st_cls["parts"]["taskbar"]["style"] == "classic"
+         and st_cls["parts"]["taskbar"]["alignment"] == "left"
+         and st_cls["parts"]["frames"]["button_layout"] == "O|HMC",
+         "R36: style classic applies Classic Desktop layout to frames & taskbar")
+    t.eq((w.read("startmenu.json") or {}).get("layout"), "classic",
+         "R36: style classic applies nfua-startmenu --set layout=classic")
+    t.ok(r_cls["startmenu_layout"]["ok"] and r_cls["startmenu_layout"]["done"]
+         and r_cls["startmenu_layout"]["value"] == "classic",
+         "R36: apply(style=classic) reports startmenu_layout result")
+    w_no_sm = world.World(programs=["xfconf-query", "setxkbmap", "nfua-studio", "nfua-explorer",
+                                    "nfua-settings", "nfua-frames", "nfua-install"]).apply()
+    n_no_sm = studio.now()
+    t.ok(n_no_sm["available"] and not n_no_sm["startmenu_layout_available"],
+         "R36: missing nfua-startmenu reported gracefully without breaking Studio")
+    p_no_sm = studio.plan({"style": "modern"})
+    t.ok(not p_no_sm["startmenu_layout"]["available"]
+         and any("NFUA Start menu" in x for x in p_no_sm["notes"]),
+         "R36: plan notes missing nfua-startmenu while still planning Studio style")
+    r_no_sm = studio.apply({"style": "modern"})
+    t.ok(r_no_sm["ok"] and r_no_sm["startmenu_layout"].get("skipped")
+         and (w_no_sm.read("studio.json") or {})["parts"]["taskbar"]["alignment"] == "center",
+         "R36: apply degrades gracefully when nfua-startmenu is missing and still applies Studio style")
+    w_no_sm.clean()
+    w = world.World().apply(NFUA_WELCOME_STANDIN_FAIL="startmenu")
+    r_sm_fail = studio.apply({"style": "modern"})
+    t.ok(not r_sm_fail["ok"] and "Start menu layout" in r_sm_fail.get("error", ""),
+         "R36: nfua-startmenu failure reported")
+    os.environ.pop("NFUA_WELCOME_STANDIN_FAIL", None)
+    w = world.World().apply()
     p_fc = studio.plan({"folder_icons": "esports", "corner_radius": 8})
     t.ok(not p_fc["nothing"] and p_fc["folder_icons"]["value"] == "esports"
-         and p_fc["corner_radius"]["value"] == 8, "plan reports folder_icons and corner_radius")
+         and p_fc["icon_style"]["value"] == "sharp"
+         and p_fc["icon_style"]["command"] == ["nfua-settings", "--set", "icon_style=sharp"]
+         and p_fc["corner_radius"]["value"] == 8, "plan reports folder_icons, icon_style, and corner_radius")
     t.eq([c for c in w.calls() if "--set" in c["args"]], [], "plan runs no mutating --set commands")
     r_fc = studio.apply({"folder_icons": "esports", "corner_radius": 8})
-    t.ok(r_fc["ok"] and r_fc["done"], "folder_icons and corner_radius applied")
+    t.ok(r_fc["ok"] and r_fc["done"], "folder_icons, icon_style, and corner_radius applied")
     t.eq((w.read("explorer.json") or {}).get("folder_icons"), "esports", "nfua-explorer --set folder_icons=esports ran")
+    t.eq((w.read("settings.json") or {}).get("icon_style"), "sharp", "R15: nfua-settings --set icon_style=sharp ran")
     t.eq((w.read("frames.json") or {}).get("corner_radius"), 8, "nfua-frames --set corner_radius=8 ran")
+    r_cl = studio.apply({"folder_icons": "classic"})
+    t.ok(r_cl["ok"] and r_cl["done"], "R15: classic/rounded applied")
+    t.eq((w.read("explorer.json") or {}).get("folder_icons"), "classic", "R15: nfua-explorer --set folder_icons=classic ran")
+    t.eq((w.read("settings.json") or {}).get("icon_style"), "line", "R15: nfua-settings --set icon_style=line ran")
     for cr in (0, 4, 8, 12):
         rc_cr = studio.apply({"corner_radius": cr})
         t.ok(rc_cr["ok"] and (w.read("frames.json") or {}).get("corner_radius") == cr,
              "corner_radius=%d applied" % cr)
-    w = world.World(programs=["xfconf-query", "setxkbmap", "nfua-studio", "nfua-frames", "nfua-install"]).apply()
+    w = world.World(programs=["xfconf-query", "setxkbmap", "nfua-studio", "nfua-settings", "nfua-frames", "nfua-install"]).apply()
     n_no_exp = studio.now()
-    t.ok(n_no_exp["available"] and not n_no_exp["folder_icons_available"] and n_no_exp["corner_radius_available"],
-         "missing nfua-explorer reported gracefully without breaking Studio/Frames")
+    t.ok(n_no_exp["available"] and not n_no_exp["folder_icons_available"]
+         and n_no_exp["icon_style_available"] and n_no_exp["corner_radius_available"],
+         "missing nfua-explorer reported gracefully without breaking Studio/Settings/Frames")
     p_no_exp = studio.plan({"folder_icons": "esports", "corner_radius": 4})
-    t.ok(not p_no_exp["folder_icons"]["available"] and any("NFUA Explorer" in x for x in p_no_exp["notes"]),
-         "plan notes missing nfua-explorer")
+    t.ok(not p_no_exp["folder_icons"]["available"] and p_no_exp["icon_style"]["available"]
+         and any("NFUA Explorer" in x for x in p_no_exp["notes"]),
+         "plan notes missing nfua-explorer while still planning Settings icon_style")
     r_no_exp = studio.apply({"folder_icons": "esports", "corner_radius": 4})
-    t.ok(r_no_exp["ok"] and r_no_exp["folder_icons"].get("skipped") and (w.read("frames.json") or {}).get("corner_radius") == 4,
-         "apply degrades gracefully when nfua-explorer is missing and still applies corner_radius")
+    t.ok(r_no_exp["ok"] and r_no_exp["folder_icons"].get("skipped")
+         and (w.read("settings.json") or {}).get("icon_style") == "sharp"
+         and (w.read("frames.json") or {}).get("corner_radius") == 4,
+         "apply degrades gracefully when nfua-explorer is missing and still applies icon_style and corner_radius")
+    w = world.World(programs=["xfconf-query", "setxkbmap", "nfua-studio", "nfua-explorer", "nfua-frames", "nfua-install"]).apply()
+    n_no_set = studio.now()
+    t.ok(n_no_set["folder_icons_available"] and not n_no_set["icon_style_available"],
+         "R15: missing nfua-settings reported gracefully without breaking Explorer")
+    r_no_set = studio.apply({"folder_icons": "esports"})
+    t.ok(r_no_set["ok"] and r_no_set["icon_style"].get("skipped")
+         and (w.read("explorer.json") or {}).get("folder_icons") == "esports",
+         "R15: apply degrades gracefully when nfua-settings is missing and still applies folder_icons")
     w = world.World().apply(NFUA_WELCOME_STANDIN_FAIL="explorer")
     t.ok(not studio.apply({"folder_icons": "esports"})["ok"], "explorer failure reported")
+    os.environ["NFUA_WELCOME_STANDIN_FAIL"] = "settings"
+    r_set_fail = studio.apply({"folder_icons": "esports"})
+    t.ok(not r_set_fail["ok"] and "Settings icon style" in r_set_fail.get("error", ""),
+         "R15: settings icon_style failure reported")
     os.environ["NFUA_WELCOME_STANDIN_FAIL"] = "frames"
     t.ok(not studio.apply({"corner_radius": 8})["ok"], "frames failure reported")
     os.environ.pop("NFUA_WELCOME_STANDIN_FAIL", None)
@@ -470,19 +567,22 @@ def t_finish():
     w = world.World(select=True).apply()
     world.clear_home_state()
     c = {"keyboard": {"layouts": ["us", "ua"], "switch": "grp:alt_shift_toggle"},
-         "look": {"mode": "light", "folder_icons": "esports", "corner_radius": 12}, "extras": ["gamer"]}
+         "look": {"mode": "light", "style": "modern", "folder_icons": "esports", "corner_radius": 12}, "extras": ["gamer"]}
     p = finish.plan(c)
     txt = "\n".join(finish.text(p))
     t.ok("Layouts for every sign-in: us,ua" in txt and "mode" in txt and "mangohud" in txt
-         and "folder_icons=esports" in txt and "corner_radius=12" in txt,
-         "the plan text names all three steps including folder_icons and corner_radius")
+         and "layout=modern" in txt and "Modern Grid" in txt
+         and "folder_icons=esports" in txt and "icon_style=sharp" in txt and "corner_radius=12" in txt,
+         "the plan text names all three steps including startmenu layout, folder_icons, icon_style, and corner_radius")
     t.ok(not w.calls("nfua-install") or all("--page" not in c_["args"] for c_ in w.calls("nfua-install")),
          "planning opens nothing")
     seen = []
     r = finish.run(c, on_step=lambda part, text: seen.append(part))
     time.sleep(1.0)
     t.ok(r["ok"], "Finish did all three (%s)" % json.dumps(r)[:300])
+    t.eq((w.read("startmenu.json") or {}).get("layout"), "modern", "R36: Finish applied Start menu layout=modern")
     t.eq((w.read("explorer.json") or {}).get("folder_icons"), "esports", "Finish applied folder_icons")
+    t.eq((w.read("settings.json") or {}).get("icon_style"), "sharp", "R15: Finish applied Settings icon_style=sharp")
     t.eq((w.read("frames.json") or {}).get("corner_radius"), 12, "Finish applied corner_radius")
     t.eq(sorted(set(seen)), ["extras", "keyboard", "look"], "progress was reported for each step")
     m = marker.read()
@@ -510,13 +610,16 @@ def t_gate():
             t.raises(safety.Refused, lambda: finish.run({"look": {"mode": "light"}}), "Finish is refused (%s)" % var)
             t.raises(safety.Refused, lambda: keyboard.apply({"layouts": ["de"]}), "keyboard changes are refused (%s)" % var)
             t.raises(safety.Refused, lambda: studio.apply({"mode": "light"}), "look changes are refused (%s)" % var)
+            t.raises(safety.Refused, lambda: studio.apply({"style": "modern"}),
+                     "R36: style/startmenu changes are refused (%s)" % var)
             t.raises(safety.Refused, lambda: studio.apply({"folder_icons": "esports", "corner_radius": 8}),
                      "folder_icons/corner_radius changes are refused (%s)" % var)
             t.raises(safety.Refused, lambda: extras.launch(["gamer"]), "starting App Installer is refused (%s)" % var)
             t.raises(safety.Refused, finish.skip_all, "even Skip setup writes no marker (%s)" % var)
             p = finish.plan({"keyboard": {"layouts": ["us", "ua"]},
-                             "look": {"mode": "light", "folder_icons": "esports", "corner_radius": 8}})
+                             "look": {"mode": "light", "style": "modern", "folder_icons": "esports", "corner_radius": 8}})
             t.ok(p["gate"] and p["parts"]["look"]["changes"]
+                 and p["parts"]["look"]["startmenu_layout"]["value"] == "modern"
                  and p["parts"]["look"]["folder_icons"]["value"] == "esports"
                  and p["parts"]["look"]["corner_radius"]["value"] == 8, "but --plan still works (%s)" % var)
         finally:
@@ -552,17 +655,28 @@ def t_cli():
     rc, out, err = cli(w, "--version")
     t.ok(rc == 0 and out.startswith("nfua-welcome "), "--version")
     rc, out, err = cli(w, "--plan", "--layouts", "us,ua", "--switch", "grp:alt_shift_toggle", "--mode", "light",
-                       "--accent", "#10893e", "--folder-icons", "esports", "--corner-radius", "8",
+                       "--accent", "#10893e", "--style", "modern", "--folder-icons", "esports", "--corner-radius", "8",
                        "--extras", "gamer,overlay")
     p = json.loads(out) if rc == 0 else {}
     t.ok(rc == 0 and p["parts"]["extras"]["opens"][-3:] == ["--select", "gamer", "overlay"], "--plan as JSON (%s)" % err)
     t.ok(any("Look (through NFUA Studio" in x for x in p.get("text", [])), "--plan carries the plain text too")
-    t.ok(p["parts"]["look"].get("folder_icons", {}).get("value") == "esports"
+    t.ok(p["parts"]["look"].get("startmenu_layout", {}).get("value") == "modern"
+         and p["parts"]["look"].get("folder_icons", {}).get("value") == "esports"
+         and p["parts"]["look"].get("icon_style", {}).get("value") == "sharp"
          and p["parts"]["look"].get("corner_radius", {}).get("value") == 8
+         and any("layout=modern" in x for x in p.get("text", []))
          and any("folder_icons=esports" in x for x in p.get("text", []))
+         and any("icon_style=sharp" in x for x in p.get("text", []))
          and any("corner_radius=8" in x for x in p.get("text", [])),
-         "--plan reports exact folder_icons and corner_radius actions")
-    t.ok(not w.read("explorer.json") and not w.read("frames.json"), "--plan writes nothing to explorer or frames")
+         "--plan reports exact startmenu_layout, folder_icons, icon_style, and corner_radius actions")
+    t.ok(not w.read("startmenu.json") and not w.read("explorer.json")
+         and not w.read("settings.json") and not w.read("frames.json"),
+         "--plan writes nothing to startmenu, explorer, settings, or frames")
+    rc_cls_p, out_cls_p, _err_cls_p = cli(w, "--plan", "--style", "classic")
+    p_cls_cli = json.loads(out_cls_p) if rc_cls_p == 0 else {}
+    t.ok(rc_cls_p == 0 and p_cls_cli["parts"]["look"].get("startmenu_layout", {}).get("value") == "classic"
+         and any("layout=classic" in x and "Classic 2-column" in x for x in p_cls_cli.get("text", [])),
+         "R36: --plan --style classic reports nfua-startmenu --set layout=classic")
     rc, out, err = cli(w, "--plan", "--corner-radius", "5")
     t.eq(rc, 2, "--plan with invalid corner_radius: usage error")
     rc, out, err = cli(w, "--plan", "--layouts", "us;x")
@@ -573,10 +687,21 @@ def t_cli():
         rc, out, err = cli(w, "--finish", "--mode", "light", "--yes", extra={var: "x"})
         t.ok(rc == 1 and "automation session" in out, "--finish from %s: refused" % var, out)
         t.ok(not w.read("studio.json"), "and nothing changed (%s)" % var)
-    rc, out, err = cli(w, "--finish", "--mode", "light", "--folder-icons", "esports", "--corner-radius", "8", "--yes")
+    rc, out, err = cli(w, "--finish", "--mode", "light", "--style", "modern", "--folder-icons", "esports",
+                       "--corner-radius", "8", "--yes")
     t.ok(rc == 0 and w.read("studio.json")["parts"]["mode"]["apps"] == "light"
+         and (w.read("studio.json")["parts"].get("taskbar") or {}).get("alignment") == "center"
+         and (w.read("startmenu.json") or {}).get("layout") == "modern"
          and (w.read("explorer.json") or {}).get("folder_icons") == "esports"
-         and (w.read("frames.json") or {}).get("corner_radius") == 8, "--finish --yes applies look, folder_icons, corner_radius")
+         and (w.read("settings.json") or {}).get("icon_style") == "sharp"
+         and (w.read("frames.json") or {}).get("corner_radius") == 8,
+         "--finish --yes applies look, style+startmenu layout=modern, folder_icons, icon_style, corner_radius")
+    rc2, _out2, _err2 = cli(w, "--finish", "--style", "classic", "--folder-icons", "classic", "--yes")
+    t.ok(rc2 == 0 and (w.read("studio.json")["parts"].get("taskbar") or {}).get("alignment") == "left"
+         and (w.read("startmenu.json") or {}).get("layout") == "classic"
+         and (w.read("explorer.json") or {}).get("folder_icons") == "classic"
+         and (w.read("settings.json") or {}).get("icon_style") == "line",
+         "R15+R36: --finish --style classic --folder-icons classic --yes applies classic + layout=classic + icon_style=line")
     t.eq(marker.read()["how"], "finished", "--finish writes the marker")
     for var in ("CLAUDE_CODE_ENTRYPOINT", "ANTIGRAVITY_AGENT", "AGY_SESSION"):
         rc, out, err = cli(w, "--reset", extra={var: "x"})

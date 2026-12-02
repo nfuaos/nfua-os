@@ -207,9 +207,9 @@ check('--set power_button hibernate: refused (exit 1), nothing saved', r.returnc
 work = SH - T                                           # 708 screen px = 566.4 logical
 check('stand-in work area: 566 logical px at 125 %', int(work / S) == 566, work / S)
 opened, st, r = open_and_measure()
-check('height 443 (default) on a 566 px work area: in force 443, opens above the bar, inside the work area',
-      opened and r is not None and st.get('height_in_force') == 443 and st.get('work_height') == 566
-      and r[3] == qround(443 * S) and r[1] + r[3] == work and r[1] >= 0, (st.get('height_in_force'), st.get('work_height'), r))
+check('height 490 (default normal preset) on a 566 px work area: in force 490, opens above the bar, inside the work area',
+      opened and r is not None and st.get('height_in_force') == 490 and st.get('work_height') == 566
+      and r[3] == qround(490 * S) and r[1] + r[3] == work and r[1] >= 0, (st.get('height_in_force'), st.get('work_height'), r))
 r_ = run('--set', 'height', '1400')
 check('menu back after --set height 1400 (restarts in place)', r_.returncode == 0 and wait_for(lambda: status()['running'], 15)
       and wait_for(lambda: status().get('height_in_force') == 566, 10), (r_.returncode, r_.stderr[-300:]))

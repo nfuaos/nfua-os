@@ -199,9 +199,10 @@ os.remove(H + "/.local/share/applications/nfua-install.desktop")
 with open(os.path.join(HERE, "data", "defaults-629fe68.json")) as f:
     BASE = json.load(f)
 now = json.loads(json.dumps(C.DEFAULTS))
-check("DEFAULTS differ from 629fe68's only in middle_click",
-      [k for k in set(BASE) | set(now) if BASE.get(k) != now.get(k)] == ["middle_click"]
-      and BASE["middle_click"] == "", [k for k in set(BASE) | set(now) if BASE.get(k) != now.get(k)])
+check("DEFAULTS differ from 629fe68's only in middle_click and wallpaper_hue_shift (default off)",
+      sorted(k for k in set(BASE) | set(now) if BASE.get(k) != now.get(k)) == ["middle_click", "wallpaper_hue_shift"]
+      and BASE["middle_click"] == "" and now["wallpaper_hue_shift"] == "off",
+      sorted(k for k in set(BASE) | set(now) if BASE.get(k) != now.get(k)))
 
 real = None
 for name in (["nfua/desktop"] + ([wire.OLD_APP] if wire.OLD_APP else [])):
@@ -217,14 +218,15 @@ if real:
     def settings(defaults):
         return C._valid(C.merged(defaults, user))
 
-    old = settings(copy.deepcopy(BASE))
+    old = C.merged(copy.deepcopy(BASE), user)
     os.environ["NFUA_DESKTOP_DEFAULT_PICTURE"] = SB + "/absent.jpg"
     new_absent = settings(C.defaults())
     os.environ["NFUA_DESKTOP_DEFAULT_PICTURE"] = PIC
     new_there = settings(C.defaults())
     diff = sorted({k for k in old if old[k] != new_absent.get(k)} | {k for k in old if old[k] != new_there.get(k)})
     check("this PC: its config.json gives the same settings under the old and the new defaults "
-          "(picture installed or not)", diff == [], diff)
+          "(picture installed or not)", diff == [] and new_absent["wallpaper_hue_shift"] == "off"
+          and new_there["wallpaper_hue_shift"] == "off", (diff, new_absent.get("wallpaper_hue_shift")))
     check("this PC has its config.json, so the first-start steps (no config.json, no positions.json) never run here",
           os.path.isfile(real))
     with open(real, "rb") as f:

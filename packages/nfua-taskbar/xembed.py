@@ -119,8 +119,10 @@ def log(text):
 
 class Docked:
     """One docked icon window and its off-screen holder."""
-    def __init__(self, win, holder, ident, title):
+    def __init__(self, win, holder, ident, title, pid=None, wm_class=()):
         self.win, self.holder, self.id, self.title = win, holder, ident, title
+        self.pid = pid
+        self.wm_class = tuple(wm_class or ())
         self.pixbuf = None
         self.sum = None
         self.tries = 0
@@ -421,7 +423,10 @@ class Host:
             _x.XDestroyWindow(self.d, holder)
             _x.XSync(self.d, 0)
             return
-        dock = self.docks[win] = Docked(win, holder, ident, title)
+        pids = self.x.get_cardinals(win, "_NET_WM_PID") or []
+        pid = int(pids[0]) if pids and int(pids[0]) > 1 else None
+        wm_cls = tuple(p for p in self.x.get_text(win, "WM_CLASS").split("\n") if p)
+        dock = self.docks[win] = Docked(win, holder, ident, title, pid=pid, wm_class=wm_cls)
         if self._damage_event():
             dock.damage = _xdamage.XDamageCreate(self.d, win, 3)          # XDamageReportNonEmpty
         self._poll_start()

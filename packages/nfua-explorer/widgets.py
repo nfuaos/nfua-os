@@ -939,7 +939,7 @@ class NavPane(QTreeWidget):
             if d.get("key") in hidden:
                 continue
             self._item(pc, {"kind": "drive", "path": d["mount"], "label": d["name"],
-                            "icon": "drive_" + d["kind"] if d["kind"] != "fixed" else "drive",
+                            "icon": core.drive_icon_name(d),
                             "drive": d}, expandable=bool(d["mount"]))
         net = trash = None
         if ex.get("network"):
@@ -1457,7 +1457,7 @@ class PCCanvas(QWidget):
                     p.fillRect(rc, K.selfocus)
             elif self.hover == ("tile", key):
                 p.fillRect(rc, K.hover)
-            name = "drive_" + d["kind"] if d["kind"] != "fixed" else "drive"
+            name = core.drive_icon_name(d)
             icon(name).paint(p, QRect(rc.x() + 3, rc.y() + 3, 48, 48))
             p.setPen(K.text)
             tx = rc.x() + 56
@@ -1483,13 +1483,25 @@ class PCCanvas(QWidget):
                 p.drawText(QRect(tx, rc.y() + 1, 190, 18),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                            elided(fm, d["name"], 190))
-                sub = ("Disconnected" if d["kind"] == "disconnected" else
-                       "Empty optical drive" if d.get("optical_empty") else
-                       DEVICE_KINDS.get(d["kind"]) if d.get("device") else None)
-                if sub:
+                if d.get("locked"):
+                    import encrypted_drives as _ed
+                    sub1, sub2 = _ed.subtitle_lines(d, core.fmt_size)
                     p.setPen(K.dim)
                     p.drawText(QRect(tx, rc.y() + 18, 190, 17),
-                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, sub)
+                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                               elided(fm, sub1, 190))
+                    p.setPen(K.note)
+                    p.drawText(QRect(tx, rc.y() + 35, 190, 17),
+                               Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                               elided(fm, sub2, 190))
+                else:
+                    sub = ("Disconnected" if d["kind"] == "disconnected" else
+                           "Empty optical drive" if d.get("optical_empty") else
+                           DEVICE_KINDS.get(d["kind"]) if d.get("device") else None)
+                    if sub:
+                        p.setPen(K.dim)
+                        p.drawText(QRect(tx, rc.y() + 18, 190, 17),
+                                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, sub)
 
     def _hit(self, pos):
         for kind, key, rc, data in self.items:
@@ -4078,10 +4090,12 @@ class PropertiesDialog(QDialog):
 
     def _drive(self, d):
         self.setWindowTitle(f"{d['name']} Properties")
-        self._head("drive_" + d["kind"] if d["kind"] != "fixed" else "drive", d["label"])
+        self._head(core.drive_icon_name(d), d["label"])
         self._add("Type:", "Network Drive" if d["network"] else ("USB Drive" if d["kind"] == "usb" else
                                                                 "CD / DVD Drive" if d["kind"] == "optical" else "Local Disk"))
         self._add("File system:", d["fstype"])
+        if d.get("locked"):
+            self._add("Status:", "Locked (Clear key detected)" if d.get("clear_key") else "Locked")
         self._add("Location:", d["mount"] or "(not mounted)")
         self._add("Device:", d["dev"] or "")
         self._sep()
@@ -4117,15 +4131,21 @@ class PropertiesDialog(QDialog):
             self._add("Capacity:", core.fmt_size(d["total"]) if d.get("total") else "Unknown")
         acts = QHBoxLayout()
         acts.setSpacing(8)
-        if not d.get("network") and d.get("kind") != "os" and d.get("dev") and d.get("kind") in ("fixed", "usb"):
-            mb = QPushButton("Mount at startup...")
-            mb.clicked.connect(lambda _=False, dev=d["dev"]: core.open_diskmgmt_properties(dev))
-            acts.addWidget(mb)
         win = self.parentWidget()
-        if d.get("key") != "/" and d.get("kind") != "os" and hasattr(win, "change_drive_letter"):
-            lb = QPushButton("Change letter...")
-            lb.clicked.connect(lambda _=False, dr=d, w=win: (w.change_drive_letter(dr), self.reject()))
-            acts.addWidget(lb)
+        if d.get("locked"):
+            if hasattr(win, "unlock_encrypted_drive"):
+                ub = QPushButton("Unlock Drive...")
+                ub.clicked.connect(lambda _=False, dr=d, w=win: (self.reject(), w.unlock_encrypted_drive(dr)))
+                acts.addWidget(ub)
+        else:
+            if not d.get("network") and d.get("kind") != "os" and d.get("dev") and d.get("kind") in ("fixed", "usb"):
+                mb = QPushButton("Mount at startup...")
+                mb.clicked.connect(lambda _=False, dev=d["dev"]: core.open_diskmgmt_properties(dev))
+                acts.addWidget(mb)
+            if d.get("key") != "/" and d.get("kind") != "os" and hasattr(win, "change_drive_letter"):
+                lb = QPushButton("Change letter...")
+                lb.clicked.connect(lambda _=False, dr=d, w=win: (w.change_drive_letter(dr), self.reject()))
+                acts.addWidget(lb)
         if acts.count():
             acts.addStretch(1)
             self.grid.addLayout(acts, self.row, 0, 1, 2)

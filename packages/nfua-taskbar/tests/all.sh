@@ -46,6 +46,7 @@ if [ $# -eq 0 ]; then
     env -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$W/logo-home" XDG_RUNTIME_DIR="$W/logo-run" python3 "$HERE/test_accent.py" || RC=1   # the accent bar's colours: WCAG contrast over very dark .. very light accents, bar-only names
     env -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$W/logo-home" XDG_RUNTIME_DIR="$W/logo-run" python3 "$HERE/test_config_guards.py" || RC=1   # Start runs on the bar's own display, "battery" part (this PC's real power_supply, read only), move / resize Esc, 0 monitors
     env -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$W/logo-home" XDG_RUNTIME_DIR="$W/logo-run" python3 "$HERE/test_group3_guards.py" || RC=1   # AUD-13 broken config/calendars guards, M-79 new_icons default, M-86 hover-intent, M-87 xembed repark_all
+    env -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS HOME="$W/logo-home" XDG_RUNTIME_DIR="$W/logo-run" python3 "$HERE/test_wall_unit.py" || RC=1   # R25 Taskbar Wall: game/resident/tray classification, PID starttime & protection guards
     env -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS python3 "$HERE/test_default_clock.py" || RC=1   # a fresh user's bar shows the system clock; an own "items" list (this PC's config.json, read only) keeps what it has
     env -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS python3 "$HERE/test_default_pins.py" || RC=1    # a fresh user's pins: Explorer, App Installer, Settings (no browser); this PC's own list (read only) keeps what it has
     # NFUA OS M3: the package's staged install (install.py --system --destdir; nfua_common.testing.stage), the K2
@@ -81,6 +82,9 @@ if [ $# -eq 0 ]; then       # the battery part as a widget (private screen, stan
     # Beta 1: M-189 Modern search pill vertical inset, M-197 Start 9-cube 0-px shift on timer start
     mkdir -p "$W/beta1"
     HIDDEN_TIMEOUT=200 "$HERE/hidden.sh" "$W/beta1" python3 "$HERE/test_beta1_fixes.py" || RC=1
+    # R25: Taskbar Wall live tests (vanished games & non-tray GUI apps, tray/resident skip, Bring to front & Force close)
+    mkdir -p "$W/wall"
+    HIDDEN_TIMEOUT=200 "$HERE/hidden.sh" "$W/wall" python3 "$HERE/test_wall_live.py" || RC=1
 fi
 if [ $# -eq 0 ] || [ ${#SECTIONS[@]} -gt 0 ]; then
     # (|| RC=1: a failure of the file checks above must not be overwritten by a passing drive.py)

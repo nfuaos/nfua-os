@@ -75,7 +75,7 @@ def _release_version(variants=None, version=None):
     if version:
         return version
     if variants:
-        return variants[0].get("version", "beta1.2")
+        return variants[0].get("version", "beta1.3")
     return config.variant("standard")["version"]
 
 
@@ -480,10 +480,10 @@ def _collect_pool_debs(root_dir):
 
 def build_apt_repo(debs_dir, out_apt_dir, suite="resolute", component="main", arch="amd64",
                    gnupg_home=None, sign=True, valid_days=90, exclude=None,
-                   retain_from=None, retain_versions=2):
+                   retain_from=None, retain_versions=3):
     """Build a complete structured & signed APT repository (pool/ + dists/<suite>/...), retaining
-    at least 1 prior version per (package, arch) from RETAIN_FROM (defaults to OUT_APT_DIR) and
-    refusing to reuse an identical (package, version) with a different SHA-256."""
+    up to RETAIN_VERSIONS versions (default 3) per (package, arch) from RETAIN_FROM (defaults to
+    OUT_APT_DIR) and refusing to reuse an identical (package, version) with a different SHA-256."""
     deb_paths = sorted(
         os.path.join(debs_dir, n) for n in os.listdir(debs_dir) if n.endswith(".deb")
     )

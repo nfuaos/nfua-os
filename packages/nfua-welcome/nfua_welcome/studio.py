@@ -1,11 +1,16 @@
-"""Step 2: the look (NFUA Studio presets, NFUA Explorer folder style, NFUA Frames window corners).
+"""Step 2: the look (NFUA Studio presets, NFUA Start menu layout, NFUA Explorer folder style,
+NFUA Settings icon style, NFUA Frames window corners).
 
 Welcome builds one preset file for Studio parts from the choice (`mode`, `accent`,
 `accent_surfaces`, `style`, `wallpaper`, or an optional CLI `preset`) and applies it with
 `nfua-studio --apply-preset FILE`, so one Roll back in Studio takes those changes back.
-Folder style (`folder_icons`: classic | esports) is applied through `nfua-explorer --set
-folder_icons=<val>`, and window corners (`corner_radius`: 0 | 4 | 8 | 12) through
-`nfua-frames --set corner_radius=<val>`.
+Desktop style (`style`: classic | modern) also pairs with `nfua-startmenu --set layout=<classic|modern>`
+(Classic 2-column Start menu vs Modern Grid Start menu; users can still mix & match freely in
+Settings -> Personalisation -> Start).
+Icon & folder style (`folder_icons`: classic | esports) is applied through BOTH
+`nfua-explorer --set folder_icons=<val>` AND `nfua-settings --set icon_style=<line|sharp>`
+(`classic` -> `line`, `esports` -> `sharp`), and window corners (`corner_radius`: 0 | 4 | 8 | 12)
+through `nfua-frames --set corner_radius=<val>`.
 """
 import json
 import os
@@ -25,14 +30,20 @@ ACCENTS = ("#0078d7", "#0063b1", "#8764b8", "#b146c2", "#e3008c", "#c30052", "#e
            "#ff8c00", "#986f0b", "#10893e", "#00b294", "#038387", "#2d7d9a", "#515c6b", "#69797e")
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 
-# M-11: switchable desktop look presets (trademark-free names).
+# M-11 / R36: switchable desktop look presets paired with Start menu layout (trademark-free names).
 STYLES = (
-    {"id": "classic", "title": "Classic Desktop", "subtitle": "Right buttons · Classic bar",
-     "desc": "Familiar Alt+Tab, Super+E / R / S shortcuts"},
-    {"id": "modern", "title": "Modern Centered", "subtitle": "Centered bar · Clean spacing",
-     "desc": "Centered taskbar with familiar desktop shortcuts"},
+    {"id": "classic", "title": "Classic Desktop", "subtitle": "Classic bar · Classic 2-column Start menu",
+     "desc": "Classic left taskbar and Classic 2-column Start menu with familiar desktop shortcuts "
+             "(mix & match anytime in Settings → Personalisation → Start)",
+     "startmenu_layout": "classic"},
+    {"id": "modern", "title": "Modern Centered", "subtitle": "Centered bar · Modern Grid Start menu",
+     "desc": "Centered taskbar and Modern Grid Start menu with familiar desktop shortcuts "
+             "(mix & match anytime in Settings → Personalisation → Start)",
+     "startmenu_layout": "modern"},
 )
 STYLE_IDS = tuple(s["id"] for s in STYLES)
+STYLE_TO_STARTMENU_LAYOUT = {s["id"]: s["startmenu_layout"] for s in STYLES}
+STARTMENU_LAYOUT_VALUES = ("classic", "modern")
 STYLE_OVERRIDES = {
     "classic": {"taskbar": {"style": "classic", "alignment": "left"},
                 "frames": {"button_layout": "O|HMC", "title_alignment": "left"}},
@@ -41,10 +52,12 @@ STYLE_OVERRIDES = {
 }
 
 FOLDER_STYLES = (
-    {"id": "classic", "title": "Classic"},
-    {"id": "esports", "title": "Esports"},
+    {"id": "classic", "title": "Classic / Rounded", "icon_style": "line"},
+    {"id": "esports", "title": "Esports", "icon_style": "sharp"},
 )
 FOLDER_STYLE_IDS = tuple(f["id"] for f in FOLDER_STYLES)
+FOLDER_TO_ICON_STYLE = {f["id"]: f["icon_style"] for f in FOLDER_STYLES}
+ICON_STYLE_VALUES = ("line", "sharp")
 CORNER_RADII = (
     {"value": 0, "title": "Square (Off)"},
     {"value": 4, "title": "Small"},
@@ -55,13 +68,23 @@ CORNER_RADIUS_VALUES = tuple(c["value"] for c in CORNER_RADII)
 
 # M-28: 5 bundled 4K dark wallpapers from nfua-backgrounds.
 BUNDLED_WALLPAPERS = (
+    ("nfua-crimson-chevron-4k", "Crimson Chevron", "Ruby geometric"),
     ("nfua-midnight-silk-4k", "Midnight Silk", "Deep indigo waves"),
     ("nfua-ember-ridge-4k", "Ember Ridge", "Warm obsidian glow"),
     ("nfua-emerald-blade-4k", "Emerald Blade", "Crisp dark teal"),
     ("nfua-amethyst-eclipse-4k", "Amethyst Eclipse", "Violet horizon"),
-    ("nfua-crimson-chevron-4k", "Crimson Chevron", "Ruby geometric"),
 )
-DEFAULT_WALLPAPER_ID = "nfua-midnight-silk-4k"
+DEFAULT_WALLPAPER_ID = "nfua-crimson-chevron-4k"
+
+
+def startmenu_layout_for_style(style_id):
+    """Return Start menu `layout` ('classic' | 'modern') paired with a desktop style."""
+    return STYLE_TO_STARTMENU_LAYOUT.get(style_id)
+
+
+def icon_style_for_folder_style(folder_style):
+    """Return Settings `icon_style` ('line' | 'sharp') paired with a folder style."""
+    return FOLDER_TO_ICON_STYLE.get(folder_style)
 
 
 def wallpaper_dirs():
@@ -125,9 +148,19 @@ def command():
     return apps.command("nfua-studio")
 
 
+def startmenu_command():
+    from nfua_common import apps
+    return apps.command("nfua-startmenu")
+
+
 def explorer_command():
     from nfua_common import apps
     return apps.command("nfua-explorer")
+
+
+def settings_command():
+    from nfua_common import apps
+    return apps.command("nfua-settings")
 
 
 def frames_command():
@@ -145,6 +178,22 @@ def _json(argv):
         raise RuntimeError("NFUA Studio gave no readable answer")
 
 
+def current_startmenu_layout():
+    """Return (available: bool, value: 'classic'|'modern'). Read-only."""
+    cmd = startmenu_command()
+    if not cmd:
+        return False, "classic"
+    rc, out, _err = safety.run([cmd, "--get", "layout"], read_only=True, timeout=20)
+    if rc == 0:
+        try:
+            val = json.loads(out)
+        except ValueError:
+            val = out.strip().strip('"').strip("'")
+        if isinstance(val, str) and val.strip().lower() in STARTMENU_LAYOUT_VALUES:
+            return True, val.strip().lower()
+    return True, "classic"
+
+
 def current_folder_icons():
     """Return (available: bool, value: 'classic'|'esports'). Read-only."""
     cmd = explorer_command()
@@ -159,6 +208,22 @@ def current_folder_icons():
         if isinstance(val, str) and val.strip().lower() in FOLDER_STYLE_IDS:
             return True, val.strip().lower()
     return True, "classic"
+
+
+def current_icon_style():
+    """Return (available: bool, value: 'line'|'sharp'). Read-only."""
+    cmd = settings_command()
+    if not cmd:
+        return False, "line"
+    rc, out, _err = safety.run([cmd, "--get", "icon_style"], read_only=True, timeout=20)
+    if rc == 0:
+        try:
+            val = json.loads(out)
+        except ValueError:
+            val = out.strip().strip('"').strip("'")
+        if isinstance(val, str) and val.strip().lower() in ICON_STYLE_VALUES:
+            return True, val.strip().lower()
+    return True, "line"
 
 
 def current_corner_radius():
@@ -178,13 +243,20 @@ def current_corner_radius():
 
 
 def now():
-    """{"available", "presets": [names], "mode", "accent", "accent_surfaces",
-    "folder_icons_available", "folder_icons", "corner_radius_available", "corner_radius", "error"?}."""
+    """{"available", "presets": [names], "mode", "accent", "accent_surfaces", "style",
+    "startmenu_layout_available", "startmenu_layout",
+    "folder_icons_available", "folder_icons", "icon_style_available", "icon_style",
+    "corner_radius_available", "corner_radius", "error"?}."""
     cmd = command()
+    sm_avail, sm_val = current_startmenu_layout()
     fi_avail, fi_val = current_folder_icons()
+    is_avail, is_val = current_icon_style()
     cr_avail, cr_val = current_corner_radius()
     d = {"available": bool(cmd), "presets": [], "mode": "", "accent": "", "accent_surfaces": False,
+         "style": sm_val if sm_avail else "classic",
+         "startmenu_layout_available": sm_avail, "startmenu_layout": sm_val,
          "folder_icons_available": fi_avail, "folder_icons": fi_val,
+         "icon_style_available": is_avail, "icon_style": is_val,
          "corner_radius_available": cr_avail, "corner_radius": cr_val}
     if not cmd:
         d["error"] = "NFUA Studio is not installed."
@@ -195,8 +267,17 @@ def now():
         parts = snap.get("parts", snap)
         d["mode"] = (parts.get("mode") or {}).get("apps", "")
         fr = parts.get("frames") or {}
+        tb = parts.get("taskbar") or {}
         d["accent"] = fr.get("accent_color", "")
-        d["accent_surfaces"] = bool(fr.get("accent_border")) or bool((parts.get("taskbar") or {}).get("accent"))
+        d["accent_surfaces"] = bool(fr.get("accent_border")) or bool(tb.get("accent"))
+        tb_style = str(tb.get("style") or "").strip().lower()
+        tb_align = str(tb.get("alignment") or "").strip().lower()
+        if tb_style in STYLE_IDS:
+            d["style"] = tb_style
+        elif tb_align == "center":
+            d["style"] = "modern"
+        else:
+            d["style"] = "classic"
     except (RuntimeError, AttributeError, TypeError) as e:
         d["error"] = str(e)
     return d
@@ -327,7 +408,8 @@ def _tempdir():
 
 
 def plan(choice):
-    """Dry run of Look & Style: Studio parts (`--apply-preset --plan`), folder_icons, corner_radius."""
+    """Dry run of Look & Style: Studio parts (`--apply-preset --plan`), startmenu_layout,
+    folder_icons, icon_style, corner_radius."""
     c = normal(choice)
     if empty(c):
         return {"nothing": True, "changes": {}, "notes": [], "choice": c}
@@ -346,7 +428,20 @@ def plan(choice):
             err = str(e)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+    sm_plan = None
+    if c["style"] is not None:
+        want_sm = startmenu_layout_for_style(c["style"])
+        if want_sm is not None:
+            sm_avail, sm_cur = current_startmenu_layout()
+            if sm_avail:
+                sm_plan = {"value": want_sm, "current": sm_cur, "available": True,
+                           "command": ["nfua-startmenu", "--set", "layout=%s" % want_sm]}
+            else:
+                sm_plan = {"value": want_sm, "available": False,
+                           "skipped": "NFUA Start menu is not installed"}
+                notes.append("NFUA Start menu is not installed; Start menu layout (%s) will be skipped." % want_sm)
     fi_plan = None
+    is_plan = None
     if c["folder_icons"] is not None:
         avail, cur = current_folder_icons()
         if avail:
@@ -356,6 +451,16 @@ def plan(choice):
             fi_plan = {"value": c["folder_icons"], "available": False,
                        "skipped": "NFUA Explorer is not installed"}
             notes.append("NFUA Explorer is not installed; folder style (%s) will be skipped." % c["folder_icons"])
+        want_is = icon_style_for_folder_style(c["folder_icons"])
+        if want_is is not None:
+            is_avail, is_cur = current_icon_style()
+            if is_avail:
+                is_plan = {"value": want_is, "current": is_cur, "available": True,
+                           "command": ["nfua-settings", "--set", "icon_style=%s" % want_is]}
+            else:
+                is_plan = {"value": want_is, "available": False,
+                           "skipped": "NFUA Settings is not installed"}
+                notes.append("NFUA Settings is not installed; Settings icon style (%s) will be skipped." % want_is)
     cr_plan = None
     if c["corner_radius"] is not None:
         avail, cur = current_corner_radius()
@@ -366,10 +471,15 @@ def plan(choice):
             cr_plan = {"value": c["corner_radius"], "available": False,
                        "skipped": "NFUA Frames is not installed"}
             notes.append("NFUA Frames is not installed; window corners (%d px) will be skipped." % c["corner_radius"])
-    nothing = (not err) and (not changes) and (fi_plan is None) and (cr_plan is None)
+    nothing = ((not err) and (not changes) and (sm_plan is None)
+               and (fi_plan is None) and (is_plan is None) and (cr_plan is None))
     out = {"nothing": nothing, "changes": changes, "skipped": skipped, "notes": notes, "choice": c}
+    if sm_plan is not None:
+        out["startmenu_layout"] = sm_plan
     if fi_plan is not None:
         out["folder_icons"] = fi_plan
+    if is_plan is not None:
+        out["icon_style"] = is_plan
     if cr_plan is not None:
         out["corner_radius"] = cr_plan
     if err:
@@ -384,7 +494,7 @@ def state_folder():
 
 
 def apply(choice):
-    """Apply through Studio, Explorer, and Frames (gated)."""
+    """Apply through Studio, Start menu, Explorer, Settings, and Frames (gated)."""
     safety.require()
     c = normal(choice)
     if empty(c):
@@ -408,6 +518,25 @@ def apply(choice):
                 errors.append((err.strip() or stdout.strip() or "exit %d" % rc)[:300])
             else:
                 done = True
+    if c["style"] is not None:
+        want_sm = startmenu_layout_for_style(c["style"])
+        if want_sm is not None:
+            sm_cmd = startmenu_command()
+            if not sm_cmd:
+                msg = "NFUA Start menu is not installed; Start menu layout skipped."
+                notes.append(msg)
+                out["startmenu_layout"] = {"ok": True, "done": False, "skipped": True, "note": msg,
+                                           "value": want_sm}
+            else:
+                rc, stdout, err = safety.run([sm_cmd, "--set", "layout=%s" % want_sm], timeout=60)
+                if rc != 0:
+                    ok = False
+                    msg = (err.strip() or stdout.strip() or "exit %d" % rc)[:300]
+                    errors.append("Start menu layout: %s" % msg)
+                    out["startmenu_layout"] = {"ok": False, "done": False, "error": msg, "value": want_sm}
+                else:
+                    done = True
+                    out["startmenu_layout"] = {"ok": True, "done": True, "value": want_sm}
     if c["folder_icons"] is not None:
         exp_cmd = explorer_command()
         if not exp_cmd:
@@ -425,6 +554,24 @@ def apply(choice):
             else:
                 done = True
                 out["folder_icons"] = {"ok": True, "done": True, "value": c["folder_icons"]}
+        want_is = icon_style_for_folder_style(c["folder_icons"])
+        if want_is is not None:
+            set_cmd = settings_command()
+            if not set_cmd:
+                msg = "NFUA Settings is not installed; Settings icon style skipped."
+                notes.append(msg)
+                out["icon_style"] = {"ok": True, "done": False, "skipped": True, "note": msg,
+                                     "value": want_is}
+            else:
+                rc, stdout, err = safety.run([set_cmd, "--set", "icon_style=%s" % want_is], timeout=60)
+                if rc != 0:
+                    ok = False
+                    msg = (err.strip() or stdout.strip() or "exit %d" % rc)[:300]
+                    errors.append("Settings icon style: %s" % msg)
+                    out["icon_style"] = {"ok": False, "done": False, "error": msg, "value": want_is}
+                else:
+                    done = True
+                    out["icon_style"] = {"ok": True, "done": True, "value": want_is}
     if c["corner_radius"] is not None:
         frm_cmd = frames_command()
         if not frm_cmd:

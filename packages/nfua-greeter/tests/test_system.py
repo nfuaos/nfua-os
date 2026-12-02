@@ -91,6 +91,7 @@ def staged_run():
     want["picture"] = "/usr/share/backgrounds/nfua/nfua-crimson-chevron-4k.jpg"
     t.eq(got, want, "default settings: every key at its default, the distro's ui font, the distro picture "
                     "nfua-crimson-chevron-4k (scale auto)")
+    t.eq(got.get("numlock"), True, "R32: packaged default settings enable NumLock at login screen")
     t.eq(C.KEYS["picture"][0], "", "the code's own default picture stays \"\" (the built-in blue): only the "
                                   "package's settings name the distro picture")
     return run
@@ -278,13 +279,15 @@ def user_install_unchanged():
     old, new = ref["files"], now["files"]
     t.eq(sorted(new), sorted(old), "user --trial: the same files below the test root as %s" % BASE)
     differ = sorted(k for k in old if k in new and old[k] != new[k])
-    # conf.py: the packaging paths (+ DISTRO_PICTURE) & X-4 gate; greeter.py: --check names a missing DISTRO_PICTURE as a
-    # note (M3 W-DEFAULTS) & X-4/P2-5; nfua-greeter-launch: X-4 gate; xkb.py: evdev.xml P2-5; screens.py: AUD-37 shared scaling with nfua_common.scale;
+    # conf.py: the packaging paths (+ DISTRO_PICTURE), X-4 gate, R32 numlock=true default; nfua-greeter.conf: R32 numlock=true default;
+    # greeter.py: --check names a missing DISTRO_PICTURE as a note (M3 W-DEFAULTS), X-4/P2-5, R32 enable_numlock;
+    # nfua-greeter-launch: X-4 gate; xkb.py: evdev.xml P2-5 + R32 enable_numlock; screens.py: AUD-37 shared scaling with nfua_common.scale;
     # vendor/lockui.py + vendor/x11.py + vendor/VENDOR.json: synced from nfua-lockscreen (M-144 avatar + MinuteClock/x11)
-    t.eq(differ, [PROG + "conf.py", PROG + "greeter.py", PROG + "nfua-greeter-launch", PROG + "screens.py",
-                  PROG + "vendor/VENDOR.json", PROG + "vendor/lockui.py", PROG + "vendor/x11.py", PROG + "xkb.py"],
+    t.eq(differ, [PROG + "conf.py", PROG + "greeter.py", PROG + "nfua-greeter-launch", PROG + "nfua-greeter.conf",
+                  PROG + "screens.py", PROG + "vendor/VENDOR.json", PROG + "vendor/lockui.py", PROG + "vendor/x11.py",
+                  PROG + "xkb.py"],
          "user --trial: every file the same as %s (the manifest apart from time / commit) except conf.py, "
-         "greeter.py, nfua-greeter-launch, screens.py, xkb.py and synced vendor files" % BASE, differ)
+         "greeter.py, nfua-greeter-launch, nfua-greeter.conf, screens.py, xkb.py and synced vendor files" % BASE, differ)
     t.ok(not os.path.exists(os.path.join(SCRATCH, "sudo-calls")), "no sudo call in any of these runs")
 
 

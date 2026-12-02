@@ -679,6 +679,7 @@ store.spawn = real_spawn
 
 # ---------------------------------------------------------------- undo: everything back
 guard_now = mouse.guard_state()["pids"]
+n_restore = len(calls())
 lines = mouse.restore()
 check("restore: every file is byte for byte as before", {p: text(p) for p in TRACKED} == BEFORE,
       str([p for p in TRACKED if text(p) != BEFORE[p]]))
@@ -694,8 +695,8 @@ check("restore: nfua-scroll's settings put back through its setter", mouse.read(
       mouse.read()["wheel_on"] is True and mouse.read()["wheel_once"] is True and
       mouse.read()["wheel_rules"] == HELPER_RULES and any(l.startswith("wheel     nfua-scroll: 3 lines") for l in lines),
       str(lines))
-check("restore: root cursor set back", 
-      "xsetroot -cursor_name left_ptr [XCURSOR_THEME=TestOne XCURSOR_SIZE=32]" in calls()[-40:])
+check("restore: root cursor set back",
+      "xsetroot -cursor_name left_ptr [XCURSOR_THEME=TestOne XCURSOR_SIZE=32]" in calls()[n_restore:])
 check("restore: the backup is retired, the next change starts a new one", mouse.backup_dir() is None and
       any(".restored-" in x for x in os.listdir(os.path.dirname(bdir))) and "Done." in lines[-1])
 check("restore twice: nothing to do, said so", "no mouse backup" in mouse.restore()[0])

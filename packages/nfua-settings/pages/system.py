@@ -17,7 +17,7 @@ import store
 import wire  # noqa: F401  (finds nfua-common)
 from nfua_common import automation, fmt
 from model import Job, Page, SetError, button, choice, custom, expander, header, link, list_item, note, number, text, toggle, value
-from pages.common import Hook, JsonApp, app_link, desktop_names, hook_installed, launcher, not_installed_card, on_path, py_script, read_text, root
+from pages.common import Hook, JsonApp, app_link, desktop_names, hook_installed, launcher, not_installed_card, on_path, open_url, py_script, read_text, root
 
 # ------------------------------------------------------------------ Display
 
@@ -66,8 +66,36 @@ def _change_gate(what):
     return None
 
 
+def _propagate_scale_env(v):
+    """Push the new scale's environment variables (from nfua_common.signin.env_values, including
+    WINIT_X11_SCALE_FACTOR for Rust/winit/egui apps) to the D-Bus / systemd activation environment
+    so newly launched apps inherit them immediately. Best-effort; guarded in tests and automation."""
+    import netedit
+    from nfua_common import signin
+    exe = store.which("dbus-update-activation-environment")
+    if not exe:
+        return False
+    if os.environ.get("NFUA_SETTINGS_CALLS") or store.harness():
+        if not netedit.sandboxed(exe):
+            return False
+    elif automation.in_environ() or netedit._ancestors_env_automation():
+        return False
+    try:
+        vals = dict(signin.env_values(v))
+    except Exception:
+        return False
+    if "WINIT_X11_SCALE_FACTOR" not in vals:
+        vals["WINIT_X11_SCALE_FACTOR"] = "%g" % float(v)
+    pairs = ["%s=%s" % (k, val) for k, val in vals.items() if val]
+    if not pairs:
+        return False
+    rc, _out = store.run([exe, "--systemd"] + pairs, timeout=6)
+    return rc == 0
+
+
 def _scale_set(v):
-    """Only from the user's choice: through the library (scale.json), never xsettings or ~/.xsessionrc."""
+    """Only from the user's choice: through the library (scale.json), never xsettings or ~/.xsessionrc;
+    also propagates the scale env (including WINIT_X11_SCALE_FACTOR) to the activation environment."""
     from nfua_common import scale
     why = _change_gate("the scale is changed")
     if why:
@@ -76,6 +104,7 @@ def _scale_set(v):
     if v not in SCALE_STEPS:
         raise SetError("the scale is one of %s" % ", ".join("%d%%" % round(x * 100) for x in SCALE_STEPS))
     scale.set_shell_scale(v)
+    _propagate_scale_env(v)
     store.log_change("display scale", None, v, "~/.config/nfua/shell/scale.json")
     return "Saved: %d%% from the next sign-in." % round(v * 100)     # the sign-out line stays once, under it
 
@@ -800,6 +829,71 @@ def alttab():
 
 # ------------------------------------------------------------------ About
 
+COMMUNITY_LINKS = (
+    ("website", "Website", "https://nfuaos.org", "NFUA OS home page and documentation"),
+    ("patches", "Patch Notes", "https://nfuaos.org/patches", "Release notes and recent updates"),
+    ("github", "GitHub", "https://github.com/nfuaos", "Source repositories and development"),
+    ("issues", "Report a Bug", "https://github.com/nfuaos/nfua-os/issues", "File an issue or track bug reports"),
+    ("discord", "Discord", "https://nfuaos.org/discord", "Join the community chat and support"),
+)
+
+
+def _community_card(_win):
+    """Community & Support card on System > About (lazy Qt import so --list-pages stays Qt-free)."""
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout
+    import look
+
+    card = QFrame()
+    card.setObjectName("communityCard")
+    look.styled(card, "QFrame#communityCard { background:%(s_card)s; border:1px solid %(s_popup_border)s; "
+                      "border-radius:4px; }")
+    lay = QVBoxLayout(card)
+    lay.setContentsMargins(16, 12, 16, 12)
+    lay.setSpacing(6)
+    card.links = {}
+    card.urls = {}
+    msg = QLabel("")
+    msg.setObjectName("err")
+    msg.setWordWrap(True)
+    msg.setStyleSheet("background:transparent;")
+    msg.hide()
+    card.msg = msg
+
+    def _go(url):
+        try:
+            open_url(url)
+            msg.hide()
+        except SetError as e:
+            msg.setText(str(e))
+            msg.show()
+
+    for slug, title, url, desc in COMMUNITY_LINKS:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 2, 0, 2)
+        row.setSpacing(12)
+        btn = QPushButton(title)
+        btn.setObjectName("link")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(url)
+        btn.setProperty("url", url)
+        btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        btn.clicked.connect(lambda _checked=False, u=url: _go(u))
+        row.addWidget(btn, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        info = QLabel(desc)
+        info.setObjectName("dim")
+        info.setWordWrap(True)
+        info.setStyleSheet("background:transparent;")
+        info.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        row.addWidget(info, 1)
+        lay.addLayout(row)
+        card.links[slug] = btn
+        card.urls[slug] = url
+
+    lay.addWidget(msg)
+    return card
+
+
 def about():
     def os_name():
         m = re.search(r'^PRETTY_NAME="?([^"\n]+)', read_text(root("/etc/os-release")), re.M)
@@ -841,7 +935,11 @@ def about():
         app_link("NFUA Performance Index", "nfua-bench", title="NFUA Performance Index", key="about.bench",
                  desc="Measure CPU, memory, disk, and GPU scores.", keywords="performance index benchmark score"),
     ] + ([link("Device Manager", launcher("nfua-devmgr"), key="device-manager", keywords="devices hardware drivers")]
-         if store.tool("nfua-devmgr") else [])        # only when it is installed
+         if store.tool("nfua-devmgr") else []) + [        # only when it is installed
+        header("Community & Support", "Project website, release notes, source code, issue tracker, and community chat."),
+        custom("Community & Support", _community_card, key="about.community",
+               keywords="community support website patch notes github report a bug issues discord help feedback"),
+    ]
 
 
 def performance_page():
@@ -1056,7 +1154,8 @@ PAGES = [
     Page("multitasking", "Multitasking", 0xE7C4, multitasking, "snap windows edge resize"),
     Page("alttab", "Alt+Tab switcher", 0xE8AB, alttab, "alt tab task switcher window pictures thumbnails",
          aliases=("alt-tab", "taskswitcher", "multitasking-alttab")),
-    Page("about", "About", 0xE946, about, "about pc version device name"),
+    Page("about", "About", 0xE946, about,
+         "about pc version device name community support website patch notes github report a bug discord"),
     Page("performance", "Performance", 0xE9D9, performance_page,
          "performance cpu mitigations zram memory swap index benchmark boot restore",
          aliases=("system-performance", "perf", "window-memory")),

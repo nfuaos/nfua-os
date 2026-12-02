@@ -276,6 +276,47 @@ def what_to_play():
     spin(60)
     t.ok(not card.isVisible(), "Close hides the card")
     win.search.clear()
+    # R22: ticking 'Also games that are not installed' while on the Installed tab includes not-installed games
+    n_inst = sum(1 for g in BIG["games"] if g.get("installed") is not False)
+    win.set_show("installed")
+    spin(80)
+    t.eq(len(win.visible_games()), n_inst, "R22: Installed tab shows installed games only")
+    card.all_box.setChecked(False)
+    spin(60)
+    win.pick_btn.click()
+    spin(80)
+    t.eq(card.sub.text(), "from %d games shown" % n_inst,
+         "R22: Installed tab + unchecked -> counts installed shown games only", card.sub.text())
+    t.ok(all(p["installed"] for p in card.picks), "R22: unchecked picks installed only")
+    card.all_box.setChecked(True)
+    spin(80)
+    t.eq(win.show_value, "installed", "R22: still on Installed tab")
+    t.eq(card.sub.text(), "from %d games" % N,
+         "R22: Installed tab + checked -> subtitle updates to full pool count (%d)" % N, card.sub.text())
+    seen_ni_inst = any(not p["installed"] for p in card.picks)
+    for k in range(30):
+        if seen_ni_inst:
+            break
+        os.environ["NFUA_GAMES_PICK_SEED"] = str(200 + k)
+        card.again.click()
+        spin(30)
+        if any(not p["installed"] for p in card.picks):
+            seen_ni_inst = True
+            break
+    t.ok(seen_ni_inst, "R22: ticking all_box on Installed tab draws not-installed games too")
+    win.search.setText("Golden")
+    spin(60)
+    n_golden_all = sum(1 for g in BIG["games"] if "golden" in g["name"].lower())
+    win.pick_btn.click()
+    spin(80)
+    t.eq(card.sub.text(), "from %d games" % n_golden_all,
+         "R22: search filter still respected while including not-installed games on Installed tab", card.sub.text())
+    t.ok(all("Golden" in win.game(p["id"])["name"] for p in card.picks), "R22: all picks match search")
+    os.environ["NFUA_GAMES_PICK_SEED"] = "42"
+    win.search.clear()
+    win.set_show("all")
+    card.close_btn.click()
+    spin(60)
     picks.forget_snoozed()
 
 

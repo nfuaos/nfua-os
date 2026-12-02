@@ -65,7 +65,8 @@ def text(p):
     lk = p["parts"]["look"]
     if lk.get("skipped") or lk.get("nothing"):
         lines.append("Look: left as it is.")
-    elif lk.get("error") and not lk.get("folder_icons") and not lk.get("corner_radius"):
+    elif (lk.get("error") and not lk.get("startmenu_layout") and not lk.get("folder_icons")
+          and not lk.get("icon_style") and not lk.get("corner_radius")):
         lines.append("Look: %s" % lk["error"])
     else:
         if lk.get("changes"):
@@ -79,6 +80,13 @@ def text(p):
             lines.append("Look:")
         if lk.get("error"):
             lines.append("  ! %s" % lk["error"])
+        sm = lk.get("startmenu_layout")
+        if sm:
+            label_sm = "Classic 2-column" if sm["value"] == "classic" else "Modern Grid"
+            if sm.get("available"):
+                lines.append("  - Start menu layout: %s (nfua-startmenu --set layout=%s)" % (label_sm, sm["value"]))
+            else:
+                lines.append("  - Start menu layout: %s (skipped: NFUA Start menu is not installed)" % label_sm)
         fi = lk.get("folder_icons")
         if fi:
             label_fi = next((f["title"] for f in studio.FOLDER_STYLES if f["id"] == fi["value"]), fi["value"])
@@ -86,6 +94,13 @@ def text(p):
                 lines.append("  - folder style: %s (nfua-explorer --set folder_icons=%s)" % (label_fi, fi["value"]))
             else:
                 lines.append("  - folder style: %s (skipped: NFUA Explorer is not installed)" % label_fi)
+        ic = lk.get("icon_style")
+        if ic:
+            label_ic = "Rounded (line)" if ic["value"] == "line" else "Sharp"
+            if ic.get("available"):
+                lines.append("  - Settings icons: %s (nfua-settings --set icon_style=%s)" % (label_ic, ic["value"]))
+            else:
+                lines.append("  - Settings icons: %s (skipped: NFUA Settings is not installed)" % label_ic)
         cr = lk.get("corner_radius")
         if cr:
             label_cr = next((c["title"] for c in studio.CORNER_RADII if c["value"] == cr["value"]),

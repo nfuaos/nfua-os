@@ -26,7 +26,8 @@ nfua_mouse move 300 1620; sleep 0.1; nfua_mouse move 302 1622; sleep 0.8; shot 2
 nfua_mouse click --button 3; sleep 0.8; shot 3-rightclick
 nfua_key press Escape; sleep 0.5
 nfua_mouse move 200 1950; sleep 0.3; nfua_mouse move 200 2042; sleep 0.3; nfua_mouse move 205 2044; sleep 1.2
-r=$((1192 + 20 + 2*(39*1 + 19))); nfua_mouse move 200 $r; sleep 0.1; nfua_mouse move 205 $r; sleep 1.2; shot 4-allprograms-hover
+YTOP=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['rect'][1])" "$OUT/$N-status.json")
+r=$((YTOP + 34)); nfua_mouse move 200 $r; sleep 0.1; nfua_mouse move 205 $r; sleep 1.2; shot 4-allprograms-hover
 nfua_key press Escape; sleep 0.4; nfua_key press Escape; sleep 0.4
 timeout 10 python3 "$F"; sleep 1; nfua_key type cal; sleep 1.5; shot 5-search
 nfua_key press Escape; sleep 0.3; nfua_key press Escape; sleep 0.3

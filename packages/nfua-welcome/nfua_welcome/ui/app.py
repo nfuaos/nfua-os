@@ -1,7 +1,7 @@
 """The Welcome window (PyQt6, model B: Qt's own scaling off, sizes x the session scale).
 
 Centered elevated rounded card (~860x600 logical px, responsive down to 1366x768) over a dimmed
-`nfua-midnight-silk-4k` wallpaper backdrop. Steps: optional Internet (auto-skipped when online),
+`nfua-crimson-chevron-4k` wallpaper backdrop. Steps: optional Internet (auto-skipped when online),
 1 Keyboard, 2 Look & Style, 3 Apps & Extras, plus a "You're all set!" summary card. Nothing
 outside the window changes before Finish.
 """
@@ -187,6 +187,9 @@ class ModeTile(QAbstractButton):
         p.end()
 
 
+DESKTOP_STYLE_TOOLTIP = "Pairs taskbar layout and Start menu layout — mix & match anytime in Settings → Personalisation → Start"
+
+
 class StyleCard(QAbstractButton):
     """Visual Desktop Look card (Classic Desktop / Modern Centered)."""
 
@@ -195,6 +198,7 @@ class StyleCard(QAbstractButton):
         self.style_id = info["id"]
         self.title_ = info["title"]
         self.sub_ = info["subtitle"]
+        self.startmenu_layout = info.get("startmenu_layout", info["id"])
         self.lk = lk
         self.corner_radius = 0
         self.setCheckable(True)
@@ -230,7 +234,10 @@ class StyleCard(QAbstractButton):
         p.drawRoundedRect(scr, px(5), px(5))
 
         # Window frame inside preview, reflecting live corner_radius (0 / 4 / 8 / 12 px)
-        win = QRectF(scr.left() + px(24), scr.top() + px(6), scr.width() - px(48), px(31))
+        if self.style_id == "classic":
+            win = QRectF(scr.left() + px(56), scr.top() + px(5), scr.width() - px(74), px(31))
+        else:
+            win = QRectF(scr.left() + px(24), scr.top() + px(5), scr.width() - px(48), px(31))
         win_r = {0: 0, 4: px(3), 8: px(6), 12: px(9)}.get(
             self.corner_radius, px(max(0, round(self.corner_radius * 0.75))) if self.corner_radius else 0)
         clip = QPainterPath()
@@ -278,7 +285,66 @@ class StyleCard(QAbstractButton):
             bx = bar.center().x() - total / 2
         for k in range(count):
             p.setBrush(acc if k == 0 else QColor(look.C["text_dim"]))
-            p.drawRoundedRect(QRectF(bx + k * (ic_sz + ic_gap), bar.top() + px(2), ic_sz, ic_sz), px(1), px(1))
+            ir = QRectF(bx + k * (ic_sz + ic_gap), bar.top() + px(2), ic_sz, ic_sz)
+            if k == 0:
+                p.drawRect(ir)
+            else:
+                p.drawRoundedRect(ir, px(1), px(1))
+
+        # Mini Start menu preview above Start button (Classic 2-column vs Modern Grid)
+        sm_border = acc if self.isChecked() else QColor(look.C["panel_line"])
+        if self.startmenu_layout == "classic":
+            sm = QRectF(scr.left() + px(5), bar.top() - px(30), px(42), px(29))
+            lw = px(25)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(look.C["card"]))
+            p.drawRect(QRectF(sm.left(), sm.top(), lw, sm.height()))
+            p.setBrush(QColor(look.C["panel"]))
+            p.drawRect(QRectF(sm.left() + lw, sm.top(), sm.width() - lw, sm.height()))
+            # Left column: app list rows
+            for row_i in range(4):
+                ry = sm.top() + px(4) + row_i * px(6)
+                p.setBrush(acc if row_i == 0 else QColor(look.C["text_dim"]))
+                p.drawRect(QRectF(sm.left() + px(3), ry, px(3), px(3)))
+                p.setBrush(QColor(look.C["pill_border"]))
+                p.drawRect(QRectF(sm.left() + px(8), ry + px(0.5), px(13), px(2)))
+            # Right column: places + bottom power stub
+            for row_i in range(3):
+                ry = sm.top() + px(4) + row_i * px(5.5)
+                p.setBrush(QColor(look.C["text_dim"]))
+                p.drawRect(QRectF(sm.left() + lw + px(3), ry, px(10), px(2)))
+            p.setBrush(acc if self.isChecked() else QColor(look.C["pill_border"]))
+            p.drawRect(QRectF(sm.left() + lw + px(4), sm.bottom() - px(6), px(9), px(3)))
+            # Column divider + crisp frame
+            p.setPen(QPen(QColor(look.C["panel_line"]), max(1, px(1))))
+            p.drawLine(QRectF(sm.left() + lw, sm.top(), 0, sm.height()).topLeft(),
+                       QRectF(sm.left() + lw, sm.bottom(), 0, 0).topLeft())
+            p.setPen(QPen(sm_border, max(1, px(1))))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(sm)
+        else:
+            sm_w, sm_h = px(58), px(27)
+            sm = QRectF(scr.center().x() - sm_w / 2.0, bar.top() - sm_h - px(1), sm_w, sm_h)
+            p.setPen(QPen(sm_border, max(1, px(1))))
+            p.setBrush(QColor(look.C["card"]))
+            p.drawRoundedRect(sm, px(4), px(4))
+            # Top search pill
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(look.C["pill_bg"]))
+            p.drawRoundedRect(QRectF(sm.left() + px(6), sm.top() + px(3.5), sm.width() - px(12), px(3.5)),
+                              px(1.5), px(1.5))
+            # 4x2 grid of pinned app tiles
+            tile_sz = px(6)
+            gx_gap, gy_gap = px(4), px(3)
+            cols, rows = 4, 2
+            grid_w = cols * tile_sz + (cols - 1) * gx_gap
+            gx0 = sm.center().x() - grid_w / 2.0
+            gy0 = sm.top() + px(9.5)
+            for rr in range(rows):
+                for cc in range(cols):
+                    p.setBrush(acc if (rr == 0 and cc == 0) else QColor(look.C["text_dim"] if rr == 0 else look.C["pill_border"]))
+                    p.drawRoundedRect(QRectF(gx0 + cc * (tile_sz + gx_gap), gy0 + rr * (tile_sz + gy_gap),
+                                             tile_sz, tile_sz), px(1.5), px(1.5))
 
         # Title + subtitle
         p.setPen(QColor(look.C["heading"] if self.isChecked() else look.C["text"]))
@@ -292,33 +358,57 @@ class StyleCard(QAbstractButton):
         p.end()
 
 
+FOLDER_STYLE_TOOLTIP = "Sets both folder icons and Settings icons — customize separately in Settings"
+
+
 class FolderStyleTile(QAbstractButton):
-    """Compact tile with a crisp mini folder icon preview (Classic vs Esports)."""
+    """Compact tile with a crisp mini folder icon preview (Classic / Rounded vs Esports).
+
+    The tile's own corner radius reflects the style: rounded (7 px) for Classic / Rounded,
+    strictly sharp square (0 px) for Esports.
+    """
 
     def __init__(self, folder_id, title, lk):
+        from PyQt6.QtGui import QFontMetrics
         super().__init__()
         self.folder_id = folder_id
         self.title_ = title
         self.lk = lk
+        self.border_radius = 0 if folder_id == "esports" else 7
         self.setCheckable(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setFixedSize(lk.px(116), lk.px(44))
+        text_w = QFontMetrics(lk.font(11, bold=True)).horizontalAdvance(title)
+        w = max(lk.px(116), lk.px(42) + text_w + lk.px(14))
+        self.setFixedSize(w, lk.px(44))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAccessibleName("Folder style " + title)
+        self.setAccessibleName("Icon and folder style " + title)
+        self.setToolTip(FOLDER_STYLE_TOOLTIP)
 
     def paintEvent(self, _e):
         from PyQt6.QtCore import QPointF
         from PyQt6.QtGui import QPolygonF
         px = self.lk.px
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         acc = QColor(look.C["accent"])
-        r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        bw = px(2) if self.isChecked() else max(1, px(1))
         p.setBrush(QColor(look.C["tile"]))
         pen = QPen(acc if self.isChecked() else QColor(look.C["tile_line"]))
-        pen.setWidth(px(2) if self.isChecked() else max(1, px(1)))
+        pen.setWidth(bw)
         p.setPen(pen)
-        p.drawRoundedRect(r, px(8), px(8))
+        if self.border_radius > 0:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            half = max(1.0, bw / 2.0)
+            r = QRectF(half, half, self.width() - 2.0 * half, self.height() - 2.0 * half)
+            rad = px(self.border_radius)
+            p.drawRoundedRect(r, rad, rad)
+        else:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+            p.setPen(pen)
+            half = bw / 2.0
+            r = QRectF(half, half, self.width() - bw, self.height() - bw)
+            p.drawRect(r)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         # Mini folder icon on the left
         fx, fy = px(10), (self.height() - px(22)) / 2.0
@@ -532,7 +622,7 @@ class Wizard(QWidget):
         self.busy = False
         self.chosen_mode = None
         self.chosen_accent = None
-        self.chosen_style = "classic"
+        self.chosen_style = None
         self.chosen_wallpaper = None
         self.chosen_folder_icons = None
         self.chosen_corner_radius = None
@@ -1280,7 +1370,16 @@ class Wizard(QWidget):
         v.setContentsMargins(0, 0, px(6), 0)
         v.setSpacing(px(7))
 
-        v.addWidget(label("Desktop style", "h2"))
+        shead = QHBoxLayout()
+        shead.setSpacing(px(8))
+        self.desktop_style_label = label("Desktop style", "h2")
+        self.desktop_style_label.setToolTip(DESKTOP_STYLE_TOOLTIP)
+        shead.addWidget(self.desktop_style_label)
+        self.desktop_style_hint = label("(mix & match anytime in Settings → Personalisation → Start)", "small")
+        self.desktop_style_hint.setToolTip(DESKTOP_STYLE_TOOLTIP)
+        shead.addWidget(self.desktop_style_hint)
+        shead.addStretch(1)
+        v.addLayout(shead)
         srow = QHBoxLayout()
         srow.setSpacing(px(10))
         self.style_cards = {}
@@ -1327,12 +1426,14 @@ class Wizard(QWidget):
         mid.addLayout(acol, 1)
         v.addLayout(mid)
 
-        # Folder style + Window corners side by side cleanly
+        # Icon & folder style + Window corners side by side cleanly
         bot = QHBoxLayout()
         bot.setSpacing(px(16))
         fcol = QVBoxLayout()
         fcol.setSpacing(px(6))
-        fcol.addWidget(label("Folder style", "h2"))
+        self.folder_style_label = label("Icon & folder style", "h2")
+        self.folder_style_label.setToolTip(FOLDER_STYLE_TOOLTIP)
+        fcol.addWidget(self.folder_style_label)
         frow = QHBoxLayout()
         frow.setSpacing(px(8))
         self.folder_tiles = {}
@@ -1392,10 +1493,13 @@ class Wizard(QWidget):
     def look_loaded(self, res):
         self.look_state = res
         ok = res.get("available") and not res.get("error")
-        for wdg in (list(self.tiles.values()) + list(self.style_cards.values()) + list(self.wp_cards.values())
+        for wdg in (list(self.tiles.values()) + list(self.wp_cards.values())
                     + self.swatches + [self.accent_surfaces]):
             wdg.setEnabled(bool(ok))
-        fi_ok = bool(res.get("folder_icons_available"))
+        style_ok = bool(ok) or bool(res.get("startmenu_layout_available"))
+        for sc in self.style_cards.values():
+            sc.setEnabled(style_ok)
+        fi_ok = bool(res.get("folder_icons_available")) or bool(res.get("icon_style_available"))
         for ft in self.folder_tiles.values():
             ft.setEnabled(fi_ok)
         cr_ok = bool(res.get("corner_radius_available"))
@@ -1414,7 +1518,20 @@ class Wizard(QWidget):
         acc = (res.get("accent") or "").lower()
         for sw in self.swatches:
             sw.setChecked(sw.colour == acc)
-        cur_fi = res.get("folder_icons") or "classic"
+        if ok:
+            cur_style = res.get("style") or "classic"
+        elif res.get("startmenu_layout_available"):
+            cur_style = res.get("startmenu_layout") or "classic"
+        else:
+            cur_style = "classic"
+        for sid, sc in self.style_cards.items():
+            sc.setChecked(sid == cur_style)
+        if res.get("folder_icons_available"):
+            cur_fi = res.get("folder_icons") or "classic"
+        elif res.get("icon_style_available"):
+            cur_fi = "esports" if res.get("icon_style") == "sharp" else "classic"
+        else:
+            cur_fi = "classic"
         for fid, ft in self.folder_tiles.items():
             ft.setChecked(fid == cur_fi)
         cur_cr = res.get("corner_radius", 0)
@@ -1477,19 +1594,27 @@ class Wizard(QWidget):
         if "look" in self.skipped:
             return None
         c = {}
-        if st.get("available") and not st.get("error"):
+        studio_ok = bool(st.get("available") and not st.get("error"))
+        if studio_ok:
             if self.chosen_mode and self.chosen_mode != st.get("mode"):
                 c["mode"] = self.chosen_mode
             if self.chosen_accent and self.chosen_accent != (st.get("accent") or "").lower():
                 c["accent"] = self.chosen_accent
             if self.accent_surfaces.isChecked() != bool(st.get("accent_surfaces")):
                 c["accent_surfaces"] = self.accent_surfaces.isChecked()
-            if self.chosen_style and self.chosen_style != "classic":
-                c["style"] = self.chosen_style
             if self.chosen_wallpaper:
                 c["wallpaper"] = self.chosen_wallpaper
-        if st.get("folder_icons_available") and self.chosen_folder_icons is not None:
-            if self.chosen_folder_icons != st.get("folder_icons"):
+        if self.chosen_style is not None:
+            want_sm = studio.startmenu_layout_for_style(self.chosen_style)
+            style_diff = studio_ok and self.chosen_style != st.get("style", "classic")
+            sm_diff = bool(st.get("startmenu_layout_available")) and want_sm != st.get("startmenu_layout")
+            if style_diff or sm_diff:
+                c["style"] = self.chosen_style
+        if (st.get("folder_icons_available") or st.get("icon_style_available")) and self.chosen_folder_icons is not None:
+            want_is = studio.icon_style_for_folder_style(self.chosen_folder_icons)
+            fi_diff = st.get("folder_icons_available") and self.chosen_folder_icons != st.get("folder_icons")
+            is_diff = st.get("icon_style_available") and want_is != st.get("icon_style")
+            if fi_diff or is_diff:
                 c["folder_icons"] = self.chosen_folder_icons
         if st.get("corner_radius_available") and self.chosen_corner_radius is not None:
             if self.chosen_corner_radius != st.get("corner_radius"):

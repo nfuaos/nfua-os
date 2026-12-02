@@ -52,9 +52,9 @@
   {"id": "fonts", "name": "Fonts", "packages": ["ttf-mscorefonts-installer", "fonts-liberation", "fonts-crosextra-carlito", "fonts-crosextra-caladea", "fonts-noto-cjk", "fonts-noto-color-emoji"]},
   {"id": "games", "name": "Games", "packages": ["steam-installer", "lutris", "mangohud", "gamemode", "gamescope", "goverlay", "vkbasalt", "wine", "winetricks"]},
   {"id": "video", "name": "Video, audio and streaming", "packages": ["program:spotify", "obs-studio", "kdenlive", "shotcut", "handbrake", "vlc", "mpv", "audacity"]},
-  {"id": "graphics", "name": "Graphics and photos", "packages": ["gimp", "inkscape", "krita", "blender", "darktable", "rawtherapee", "flameshot"]},
-  {"id": "office", "name": "Office", "packages": ["libreoffice", "keepassxc"]},
+  {"id": "graphics", "name": "Graphics and photos", "packages": ["gimp", "inkscape", "krita", "blender", "darktable", "rawtherapee", "flameshot", "program:photocraft", "program:vectorcraft", "program:artcraft-launcher"]},
+  {"id": "office", "name": "Office", "packages": ["libreoffice", "keepassxc", "program:wordcraft", "program:gridcraft"]},
   {"id": "internet", "name": "Internet", "packages": ["program:chrome", "program:firefox", "program:brave", "program:chromium", "program:ungoogled-chromium", "program:discord", "program:telegram", "qbittorrent", "transmission-gtk", "filezilla", "remmina"]},
-  {"id": "system", "name": "System tools", "packages": ["program:vscode", "gparted", "gnome-disk-utility", "htop", "virt-manager", "gnome-boxes", "git", "vim"]}
+  {"id": "system", "name": "System tools", "packages": ["program:vscode", "program:winboat", "gparted", "gnome-disk-utility", "htop", "virt-manager", "gnome-boxes", "git", "vim"]}
  ]
 }

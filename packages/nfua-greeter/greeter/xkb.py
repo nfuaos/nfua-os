@@ -1,11 +1,16 @@
-"""Keyboard bits on the greeter's own X server (ctypes, no tools): NumLock and layout names.
+"""Keyboard bits on the greeter's own X server: NumLock and layout names.
 
 The greeter's X server starts with the system keyboard (/etc/X11/xorg.conf.d/00-keyboard.conf:
 us,ua + caps:menu on this PC). The layout list is read from the server's _XKB_RULES_NAMES; the
 group is switched with XkbLockGroup (vendor/x11.py), never with setxkbmap.
+NumLock prefers `numlockx on` when available (timeout-bounded, fail-open) and falls back to
+libX11/XKB `XkbLockModifiers` directly on the greeter's X connection.
 """
 import ctypes
 import ctypes.util
+import os
+import shutil
+import subprocess
 import xml.etree.ElementTree as ET
 
 _x = ctypes.cdll.LoadLibrary(ctypes.util.find_library("X11") or "libX11.so.6")
@@ -82,6 +87,8 @@ NAMES = layout_names()
 
 
 def numlock_mask(x):
+    if x is None or not getattr(x, "d", None):
+        return 0
     return _x.XkbKeysymToModifiers(x.d, XK_NUM_LOCK)
 
 
@@ -92,6 +99,59 @@ def set_numlock(x, on=True):
     _x.XkbLockModifiers(x.d, XKB_USE_CORE_KBD, m, m if on else 0)
     _x.XFlush(x.d)
     return True
+
+
+def _numlock_disabled(env=None):
+    src = os.environ if env is None else env
+    return str(src.get("NFUA_GREETER_NO_NUMLOCK", "")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _find_numlockx(numlockx_bin=None, env=None):
+    if numlockx_bin is not None:
+        return numlockx_bin if numlockx_bin else None
+    if env is not None and "PATH" in env:
+        return shutil.which("numlockx", path=env["PATH"])
+    exe = shutil.which("numlockx")
+    if exe:
+        return exe
+    if os.path.isfile("/usr/bin/numlockx") and os.access("/usr/bin/numlockx", os.X_OK):
+        return "/usr/bin/numlockx"
+    return None
+
+
+def enable_numlock(x=None, *, numlockx_bin=None, timeout=2.0, env=None):
+    """Best-effort NumLock ON for the login screen (fail-open, timeout-bounded, never raises).
+
+    1. Skip cleanly if NFUA_GREETER_NO_NUMLOCK is truthy (1/true/yes/on).
+    2. Prefer `numlockx on` when available.
+    3. Fall back to direct libX11/XKB `XkbLockModifiers` on X handle `x`.
+    Returns (ok, method) with method in {"disabled", "numlockx", "xkb", "unavailable"}.
+    """
+    if _numlock_disabled(env):
+        return False, "disabled"
+    exe = _find_numlockx(numlockx_bin=numlockx_bin, env=env)
+    if exe:
+        try:
+            r = subprocess.run(
+                [exe, "on"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+            if r.returncode == 0:
+                return True, "numlockx"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if x is not None and getattr(x, "d", None):
+        try:
+            if set_numlock(x, True):
+                return True, "xkb"
+        except Exception:  # noqa: BLE001
+            pass
+    return False, "unavailable"
 
 
 def rules_names(x):

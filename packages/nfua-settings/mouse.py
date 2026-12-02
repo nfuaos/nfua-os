@@ -46,7 +46,8 @@ WHEEL_DEFAULT_RULES = ["^(%s)$=2" % "|".join(reversed(store.names("nfua-explorer
 SIZE_MIN, SIZE_MAX = 8, 256
 
 XSESSIONRC = lambda: store.home(".xsessionrc")                                  # noqa: E731
-GTK_FILES = lambda: [store.config_home("gtk-3.0", "settings.ini"),              # noqa: E731
+GTK3_SETTINGS = lambda: store.config_home("gtk-3.0", "settings.ini")            # noqa: E731
+GTK_FILES = lambda: [GTK3_SETTINGS(),                                           # noqa: E731
                      store.config_home("gtk-4.0", "settings.ini"), store.home(".gtkrc-2.0")]
 DEFAULT_THEME = lambda: store.home(".icons", "default", "index.theme")          # noqa: E731
 QT6CT = lambda: store.config_home("qt6ct", "qt6ct.conf")                        # noqa: E731
@@ -74,6 +75,15 @@ def _tool(name):
 def _writable():
     if os.environ.get("NFUA_SETTINGS_MOUSE_READONLY"):
         raise MouseError("read-only run: nothing is changed")
+
+
+def primary_paste_gate():
+    """None, or why middle-click paste may not be changed (full-control rule: an automation session only reads;
+    a sandboxed test with stand-in xfconf-query and sandbox settings.ini may write when its own env is clean)."""
+    import netedit
+    xf = store.which("xfconf-query")
+    sb = netedit.sandboxed(xf, GTK3_SETTINGS()) if xf else False
+    return netedit.session_gate("middle-click paste is changed", sandbox=sb)
 
 
 def _run(cmd, env=None, timeout=8):
@@ -495,7 +505,8 @@ def read():
     st = {"errors": [], "devices": [], "left_handed": False, "speed": 0.0, "precision": False, "notch": 6,
           "pointer_ok": "", "double_click_ms": 400, "double_click_ok": "", "wheel_lines": 1, "wheel_ok": "",
           "wheel_on": False, "wheel_once": False, "wheel_rules": [], "wheel_state": "",
-          "find_cursor": False, "find_cursor_ok": "", "cursor_theme": "", "cursor_size": 24, "cursor_ok": "",
+          "find_cursor": False, "find_cursor_ok": "", "primary_paste": False, "primary_paste_ok": "",
+          "cursor_theme": "", "cursor_size": 24, "cursor_ok": "",
           "themes": [], "sizes": [], "guard": {"installed": False, "config": False, "pids": []}}
     devs = []
     try:
@@ -525,13 +536,18 @@ def read():
         v = xf_get("xsettings", "/Net/DoubleClickTime")
         st["double_click_ms"] = int(_num(v, 400)) if v is not None else 400
         st["find_cursor"] = xf_get("accessibility", "/FindCursor") == "true"
+        st["primary_paste"] = xf_get("xsettings", "/Gtk/EnablePrimaryPaste") == "true"
         theme = xf_get("xsettings", "/Gtk/CursorThemeName")
         size = xf_get("xsettings", "/Gtk/CursorThemeSize")
         st["cursor_theme"] = theme if isinstance(theme, str) and theme else os.environ.get("XCURSOR_THEME", "")
         st["cursor_size"] = int(_num(size, 0)) or int(_num(os.environ.get("XCURSOR_SIZE"), 24))
     except MouseError as e:
         st["errors"].append(str(e))
-        st["double_click_ok"] = st["find_cursor_ok"] = st["cursor_ok"] = str(e)
+        st["double_click_ok"] = st["find_cursor_ok"] = st["primary_paste_ok"] = st["cursor_ok"] = str(e)
+    if not st["primary_paste_ok"]:
+        why = primary_paste_gate()
+        if why:
+            st["primary_paste_ok"] = why
     if not st["find_cursor_ok"] and not store.which("xfce4-find-cursor"):
         st["find_cursor_ok"] = "xfce4-find-cursor is not installed"
     w = wheel_read()
@@ -599,6 +615,20 @@ def _apply_find(bk, on):
     if on and not store.which("xfce4-find-cursor"):
         raise MouseError("xfce4-find-cursor is not installed")
     _xf_change(bk, "accessibility", "/FindCursor", "bool", bool(on))
+    return ""
+
+
+def _apply_primary_paste(bk, on):
+    """Toggle middle-click primary-selection paste across xfconf xsettings and gtk-3.0/settings.ini."""
+    why = primary_paste_gate()
+    if why:
+        raise MouseError(why)
+    _writable()
+    on = bool(on)
+    _xf_change(bk, "xsettings", "/Gtk/EnablePrimaryPaste", "bool", on)
+    gtk3 = GTK3_SETTINGS()
+    bk.keep_file(gtk3)
+    store.ini_set(gtk3, "Settings", "gtk-enable-primary-paste", "1" if on else "0", create=True)
     return ""
 
 
@@ -671,7 +701,7 @@ def _cursor_live(theme, size):
 
 
 GROUPS = (("left_handed",), ("speed", "precision"), ("double_click_ms",), ("wheel_lines",), ("wheel_on",),
-          ("wheel_once",), ("wheel_rules",), ("find_cursor",), ("cursor_theme", "cursor_size"))
+          ("wheel_once",), ("wheel_rules",), ("find_cursor",), ("primary_paste",), ("cursor_theme", "cursor_size"))
 
 
 def apply(changes):
@@ -700,6 +730,8 @@ def apply(changes):
             theme, size = xf_get("xsettings", "/Gtk/CursorThemeName"), xf_get("xsettings", "/Gtk/CursorThemeSize")
             return {"cursor_theme": theme if isinstance(theme, str) and theme else os.environ.get("XCURSOR_THEME", ""),
                     "cursor_size": int(_num(size, 0)) or int(_num(os.environ.get("XCURSOR_SIZE"), 24))}
+        if group == ("primary_paste",):
+            return {"primary_paste": xf_get("xsettings", "/Gtk/EnablePrimaryPaste") == "true"}
         return {k: cur.get(k) for k in group} if cur is not None else None
 
     for group in GROUPS:
@@ -723,6 +755,8 @@ def apply(changes):
                 note = _wheel_rules(bk, val("wheel_rules"))
             elif group[0] == "find_cursor":
                 note = _apply_find(bk, bool(val("find_cursor")))
+            elif group[0] == "primary_paste":
+                note = _apply_primary_paste(bk, bool(val("primary_paste")))
             else:
                 note = _apply_cursor(bk, val("cursor_theme"), val("cursor_size"))
                 note = " ".join(x for x in (note, restart_pointer_apps()) if x)

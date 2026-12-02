@@ -1864,6 +1864,9 @@ Files: icons/app/nfua-startmenu.svg
        icons/folder/folder-esports_96.png
        icons/folder/svg/folder-classic.svg
        icons/folder/svg/folder-esports.svg
+       icons/links/nfua-link-bug.svg
+       icons/links/nfua-link-discord.svg
+       icons/links/nfua-link-patches.svg
 Copyright: 2026 NoobFromUA
 License: CC0-1.0
 Comment: NFUA art: icons from the user's own sets, the NFUA logo and artwork.

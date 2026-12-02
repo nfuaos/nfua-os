@@ -9,13 +9,14 @@ font by role."""
 from collections import deque
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 
-from PyQt6.QtCore import QEvent, QSize, QThread, QTime, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QFontMetrics, QIcon, QIconEngine, QPainter, QPixmap
+from PyQt6.QtCore import QEvent, QSize, QThread, QTime, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices, QFontMetrics, QIcon, QIconEngine, QPainter, QPixmap
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
                              QHeaderView, QLabel, QTimeEdit,
                              QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QProgressBar, QPushButton,
@@ -28,10 +29,11 @@ from nfua_common.qt import assets as qassets
 from nfua_common.qt import mode as qmode
 
 from nfua_install import (applaunch, aptplan, aptread, appicons, appimage, client, debfile, flatpak, gate,
-                          geproton, history, hooks, names)
+                          geproton, history, hooks, names, resolve_setup, winboat)
 
 APP = names.APP
 NAME = names.NAME
+PATCH_NOTES_URL = "https://nfuaos.org/patches"
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 SLOTS = os.path.join(REPO, "assets", "slots.json")
 PAGES = (
@@ -92,6 +94,11 @@ QLabel#cardPkg { font-size:8.5pt; color:%(text_dim)s; }
 QLabel#cardNote { font-size:8.5pt; color:%(accent)s; }
 QLabel#badgePill { background:%(box_bg)s; border:1px solid %(box_border)s; border-radius:4px;
     padding:1px 6px; font-size:8.5pt; color:%(text_dim)s; }
+QLabel#alphaPill { background:%(alpha_bg)s; border:1px solid %(alpha_border)s; border-radius:4px;
+    padding:1px 6px; font-size:8pt; font-weight:bold; color:%(alpha_fg)s; }
+QPushButton#patchNotesLink { border:none; background:transparent; color:%(accent)s;
+    text-decoration:underline; padding:1px 0; text-align:left; }
+QPushButton#patchNotesLink:hover { color:%(text)s; }
 QLabel#catSection { font-size:10.5pt; font-weight:bold; padding-top:4px; }
 QFrame#postBanner, QFrame#postActionBar { background:%(box_bg)s; border:1px solid %(box_border)s; border-radius:4px; }
 """
@@ -255,10 +262,11 @@ class JobThread(QThread):
     failed = pyqtSignal(object)
     question = pyqtSignal(object)
 
-    def __init__(self, request):
+    def __init__(self, request, method="Run"):
         super().__init__()
         self.request = dict(request)
         self.request.setdefault("token", client.new_token())
+        self.method = method
         self.cli = None
         import threading
         self.answered = threading.Event()
@@ -279,10 +287,15 @@ class JobThread(QThread):
     def run(self):
         try:
             self.cli = client.Client()
-            asks = client.at_least(client.helper_version(), names.HELPER_FOR["debconf"]) and \
-                self.request["op"] != "refresh"
-            r = self.cli.run(self.request, on_progress=lambda ph, pc, tx: self.progress.emit(ph, pc, tx),
-                             on_output=self.output.emit, on_question=self.ask if asks else None)
+            if self.method == "Run":
+                asks = client.at_least(client.helper_version(), names.HELPER_FOR["debconf"]) and \
+                    self.request.get("op") != "refresh"
+                r = self.cli.run(self.request, on_progress=lambda ph, pc, tx: self.progress.emit(ph, pc, tx),
+                                 on_output=self.output.emit, on_question=self.ask if asks else None)
+            else:
+                r = self.cli.job(self.method, self.request,
+                                 on_progress=lambda ph, pc, tx: self.progress.emit(ph, pc, tx),
+                                 on_output=self.output.emit)
         except client.ServiceError as e:
             self.failed.emit(e)
             return
@@ -836,6 +849,18 @@ class UpdatesPage(Page):
         super().__init__(app, "Updates", "Updates are only looked for and installed when you click, unless you "
                                          "turn on automatic updates below.")
         ic = app.icons
+        notes_row = QHBoxLayout()
+        notes_row.setContentsMargins(0, 0, 0, 2)
+        self.patch_notes_link = QPushButton("Read NFUA OS Patch Notes")
+        self.patch_notes_link.setObjectName("patchNotesLink")
+        self.patch_notes_link.setFlat(True)
+        self.patch_notes_link.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.patch_notes_link.setToolTip(PATCH_NOTES_URL)
+        self.patch_notes_link.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.patch_notes_link.clicked.connect(lambda: app.open_external_url(PATCH_NOTES_URL))
+        notes_row.addWidget(self.patch_notes_link)
+        notes_row.addStretch(1)
+        self.v.addLayout(notes_row)
         row = QHBoxLayout()
         self.check = button("&Check for updates", default=True)
         self.check.setIcon(ic.icon("install.shield"))
@@ -1208,6 +1233,13 @@ TILE_PRIORITY = {
     "mpv": 35,
     "kdenlive": 36,
     "libreoffice": 37,
+    "pro:davinci-resolve": 38,
+    "prog:winboat": 39,
+    "prog:photocraft": 42,
+    "prog:vectorcraft": 43,
+    "prog:wordcraft": 44,
+    "prog:gridcraft": 45,
+    "prog:artcraft-launcher": 46,
     "prog:protonup-qt": 70,
     "prog:protontricks": 71,
     "prog:openrgb": 72,
@@ -1242,6 +1274,12 @@ _PROG_CATS = {
     "vlc": "video",
     "libreoffice": "office",
     "vscode": "system",
+    "winboat": "system",
+    "photocraft": "graphics",
+    "vectorcraft": "graphics",
+    "artcraft-launcher": "graphics",
+    "wordcraft": "office",
+    "gridcraft": "office",
 }
 
 _ENTRY_ALIASES = {
@@ -1249,6 +1287,8 @@ _ENTRY_ALIASES = {
     "obs": "obs-studio",
     "heroics": "heroic",
     "geproton": "ge-proton",
+    "davinci": "pro:davinci-resolve",
+    "resolve": "pro:davinci-resolve",
 }
 
 
@@ -1362,7 +1402,7 @@ class AppCard(QFrame):
     action_key = pyqtSignal(str)
 
     def __init__(self, key, title, pkg_id, summary, source, icon_spec, installed=False,
-                 action_text=None, note=None, meta=None, parent=None):
+                 action_text=None, note=None, meta=None, tag_badge=None, parent=None):
         super().__init__(parent)
         self.setObjectName("appCard")
         self.setProperty("selected", False)
@@ -1370,6 +1410,7 @@ class AppCard(QFrame):
         self.icon_spec = dict(icon_spec or {})
         self.meta = dict(meta or {})
         self.installed = bool(installed)
+        self.tag_badge = tag_badge or ""
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumWidth(0)
         self.setMinimumHeight(max(188, self.fontMetrics().height() * 10))
@@ -1382,6 +1423,8 @@ class AppCard(QFrame):
         self.icon_lbl = QLabel()
         self.icon_lbl.setFixedSize(48, 48)
         self.icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._icon_dark = None
+        self._icon_ratio = None
         self.refresh_icon()
         col.addWidget(self.icon_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
 
@@ -1397,6 +1440,12 @@ class AppCard(QFrame):
         self.badge_lbl = QLabel(source or "Archive")
         self.badge_lbl.setObjectName("badgePill")
         meta_row.addWidget(self.badge_lbl)
+        if self.tag_badge:
+            self.alpha_lbl = QLabel(self.tag_badge)
+            self.alpha_lbl.setObjectName("alphaPill")
+            meta_row.addWidget(self.alpha_lbl)
+        else:
+            self.alpha_lbl = None
         if pkg_id and pkg_id.lower() != (title or "").lower():
             self.pkg_lbl = _ElidedLabel(pkg_id)
             self.pkg_lbl.setObjectName("cardPkg")
@@ -1433,6 +1482,8 @@ class AppCard(QFrame):
     def refresh_icon(self):
         dark = theme.mode("apps") != "light"
         ratio = QApplication.instance().devicePixelRatio() if QApplication.instance() else 1.0
+        self._icon_dark = dark
+        self._icon_ratio = ratio
         pm = appicons.pixmap(
             pkg_name=self.icon_spec.get("pkg"),
             app_id=self.icon_spec.get("app_id"),
@@ -1446,6 +1497,35 @@ class AppCard(QFrame):
         )
         if pm is not None and not pm.isNull():
             self.icon_lbl.setPixmap(pm)
+
+    def update_content(self, title, pkg_id, summary, source, icon_spec, installed=False,
+                       action_text=None, note=None, meta=None, tag_badge=None):
+        """Update card labels, badge, action button, and icon in place without rebuilding widgets."""
+        self.installed = bool(installed)
+        self.meta = dict(meta or {})
+        self.tag_badge = tag_badge or ""
+        new_title = title or pkg_id or ""
+        if self.title_lbl.text() != new_title:
+            self.title_lbl.setText(new_title)
+        new_src = source or "Archive"
+        if self.badge_lbl.text() != new_src:
+            self.badge_lbl.setText(new_src)
+        if self.alpha_lbl is not None and self.alpha_lbl.text() != self.tag_badge:
+            self.alpha_lbl.setText(self.tag_badge)
+        if self.pkg_lbl is not None and pkg_id and self.pkg_lbl.text() != pkg_id:
+            self.pkg_lbl.setText(pkg_id)
+        new_sum = summary or ""
+        if self.desc_lbl.text() != new_sum:
+            self.desc_lbl.setText(new_sum)
+        if self.note_lbl is not None and note is not None and self.note_lbl.text() != note:
+            self.note_lbl.setText(note)
+        btn_label = action_text or ("Installed \u2713" if self.installed else "Install")
+        if self.action_btn.text() != btn_label:
+            self.action_btn.setText(btn_label)
+        new_spec = dict(icon_spec or {})
+        if new_spec != self.icon_spec:
+            self.icon_spec = new_spec
+            self.refresh_icon()
 
     def set_selected(self, on):
         if bool(self.property("selected")) != bool(on):
@@ -1466,7 +1546,10 @@ class AppCard(QFrame):
     def changeEvent(self, e):
         from PyQt6.QtCore import QEvent as _QEvent
         if e.type() in (_QEvent.Type.PaletteChange, _QEvent.Type.ApplicationPaletteChange, _QEvent.Type.StyleChange):
-            self.refresh_icon()
+            dark = theme.mode("apps") != "light"
+            ratio = QApplication.instance().devicePixelRatio() if QApplication.instance() else 1.0
+            if dark != self._icon_dark or ratio != self._icon_ratio:
+                self.refresh_icon()
         super().changeEvent(e)
 
 
@@ -1541,9 +1624,13 @@ class BrowsePage(Page):
         self.view_mode = "cards"
         self.cards = {}
         self._tile_sections = []
+        self._tile_headers = []
         self._grid_cols = None
         self._featured_cache = None
+        self._apt_ready = False
         self.ge_state = None
+        self.resolve_state = None
+        self._inst_map = None
         split.addWidget(self.list_stack)
 
         right = QFrame()
@@ -1559,8 +1646,13 @@ class BrowsePage(Page):
         d_titles = QVBoxLayout()
         d_titles.setSpacing(2)
         self.d_name = label("", "name", wrap=True)
+        self.d_badge = QLabel("")
+        self.d_badge.setObjectName("alphaPill")
+        self.d_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.d_badge.setVisible(False)
         self.d_sum = label("")
         d_titles.addWidget(self.d_name)
+        d_titles.addWidget(self.d_badge)
         d_titles.addWidget(self.d_sum)
         d_head.addLayout(d_titles, 1)
         self.b_close_details = QPushButton("\u00d7")
@@ -1597,6 +1689,11 @@ class BrowsePage(Page):
         self.b_setup.clicked.connect(lambda: app.win.show_page("flatpak"))
         self.b_geproton = button("Install / &Update GE-Proton...", default=True)
         self.b_geproton.clicked.connect(lambda: app.install_geproton())
+        self.b_resolve_dl = button("Open Blackmagic &Download Page")
+        self.b_resolve_dl.clicked.connect(lambda: app.open_external_url(resolve_setup.DOWNLOAD_URL))
+        self.b_resolve_pick = button("Pick &DaVinci_Resolve_*_Linux.zip...", default=True)
+        self.b_resolve_pick.setIcon(app.icons.icon("install.shield"))
+        self.b_resolve_pick.clicked.connect(lambda: app.pick_resolve_zip())
         self.b_launch = button("&Open")
         self.b_launch.clicked.connect(lambda: app.launch_app_info(self._launch_info))
         self._launch_info = None
@@ -1605,7 +1702,7 @@ class BrowsePage(Page):
                                        app.install_entry(self.entry_id) if self.entry_id else
                                        app.change("install", [self.current]))
         for b in (self.b_install, self.b_update, self.b_remove, self.b_retry, self.b_open, self.b_pin, self.b_flathub,
-                  self.b_setup, self.b_geproton, self.b_launch):
+                  self.b_setup, self.b_geproton, self.b_resolve_dl, self.b_resolve_pick, self.b_launch):
             brow.addWidget(b)
             b.setVisible(False)
         brow.addStretch(1)
@@ -1673,6 +1770,10 @@ class BrowsePage(Page):
         self.view_mode = mode
         self.view_cards_b.setChecked(mode == "cards")
         self.view_table_b.setChecked(mode == "table")
+        if mode == "table" and self.tree.topLevelItemCount() == 0 and self._featured_cache is not None:
+            cats, curated, gaming_items, ge_state, resolve_state = self._featured_cache
+            items = self._build_unified_items(cats, gaming_items, ge_state, resolve_state)
+            self._populate_tree(items, curated)
         self.list_stack.setCurrentWidget(self.tree if mode == "table" else self.cards_scroll)
 
     def set_category(self, cat_id, clear_search=False, reload=True):
@@ -1711,6 +1812,7 @@ class BrowsePage(Page):
     def _clear_cards(self):
         self.cards = {}
         self._tile_sections = []
+        self._tile_headers = []
         self._grid_cols = None
         while self.cards_layout.count():
             item = self.cards_layout.takeAt(0)
@@ -1734,6 +1836,8 @@ class BrowsePage(Page):
         self._select_key(key)
         if key == "ge-proton":
             self.app.install_geproton()
+        elif key == "pro:davinci-resolve":
+            self.app.pick_resolve_zip()
         elif key.startswith("prog:"):
             p = self.programs.get(key[5:])
             if not p or p.get("installed"):
@@ -1776,9 +1880,9 @@ class BrowsePage(Page):
         return grid, cards
 
     def _add_card(self, key, title, pkg_id, summary, source, icon_spec, installed=False, action_text=None,
-                  note=None, meta=None, grid_bucket=None):
+                  note=None, meta=None, tag_badge=None, grid_bucket=None):
         card = AppCard(key, title, pkg_id, summary, source, icon_spec, installed=installed,
-                       action_text=action_text, note=note, meta=meta)
+                       action_text=action_text, note=note, meta=meta, tag_badge=tag_badge)
         card.selected_key.connect(self._select_key)
         card.action_key.connect(self._activate_key)
         self.cards[key] = card
@@ -1796,8 +1900,8 @@ class BrowsePage(Page):
         return row
 
     @staticmethod
-    def _build_unified_items(cats, gaming_items=(), ge_state=None):
-        """Merge catalog categories, gaming.json programs, and GE-Proton into a de-duplicated,
+    def _build_unified_items(cats, gaming_items=(), ge_state=None, resolve_state=None):
+        """Merge catalog categories, gaming.json programs, GE-Proton, and Pro Tools into a de-duplicated,
         priority-ordered list of tile dicts."""
         src_map = {"archive": "Archive", "flathub": "Flathub", "deb": "Official"}
         by_key = {}
@@ -1806,7 +1910,8 @@ class BrowsePage(Page):
         order = []
 
         def ensure_item(key, title, pkg_id, summary, source, icon_spec, installed=False,
-                        action_text=None, note=None, program=None, cat=None, prog_id=None, aliases=()):
+                        action_text=None, note=None, program=None, cat=None, prog_id=None, aliases=(),
+                        tag_badge="", pro_tool=False):
             if key in by_key:
                 it = by_key[key]
                 if cat:
@@ -1814,6 +1919,10 @@ class BrowsePage(Page):
                 if prog_id:
                     it.setdefault("prog_id", prog_id)
                     it["aliases"].add(prog_id)
+                if tag_badge and not it.get("tag_badge"):
+                    it["tag_badge"] = tag_badge
+                if pro_tool:
+                    it["pro_tool"] = True
                 for al in aliases:
                     it["aliases"].add(al)
                 return it
@@ -1827,6 +1936,8 @@ class BrowsePage(Page):
                 "installed": installed,
                 "action_text": action_text,
                 "note": note,
+                "tag_badge": tag_badge or "",
+                "pro_tool": bool(pro_tool),
                 "program": program,
                 "prog_id": prog_id,
                 "aliases": set(aliases),
@@ -1855,6 +1966,7 @@ class BrowsePage(Page):
                         {"pkg": p.get("package"), "app_id": p.get("flatpak"), "hint": p["id"], "category": nc},
                         installed=bool(p.get("installed")), action_text=action, note=note, program=p, cat=nc,
                         prog_id=p["id"], aliases=([p.get("package")] if p.get("package") else ()),
+                        tag_badge=p.get("status_badge") or "",
                     )
                     if p["id"] == "obs":
                         it["cats"].add("gaming")
@@ -1881,6 +1993,27 @@ class BrowsePage(Page):
                     pkg_to_key[key] = key
                     if alias_pid:
                         prog_to_key[alias_pid] = key
+
+        if resolve_state is not None:
+            r_inst = bool(resolve_state.get("installed"))
+            r_ed = resolve_state.get("edition")
+            r_act = ("Installed (%s) \u2713" % r_ed if (r_inst and r_ed) else
+                     ("Installed \u2713" if r_inst else "Pick Zip..."))
+            ensure_item(
+                "pro:davinci-resolve",
+                resolve_setup.CARD_TITLE,
+                "Blackmagic Design",
+                resolve_setup.CARD_SUMMARY,
+                "Pro Tools",
+                {"hint": "davinci-resolve", "category": "video"},
+                installed=r_inst,
+                action_text=r_act,
+                note=resolve_setup.CARD_NOTE,
+                cat="video",
+                prog_id="davinci-resolve",
+                aliases=("davinci", "resolve", "davinci-resolve"),
+                pro_tool=True,
+            )
 
         if ge_state is not None:
             inst = ge_state.get("installed") or []
@@ -1923,6 +2056,8 @@ class BrowsePage(Page):
                     ex["cats"].add(_norm_cat(mc))
                 ex["aliases"].add(pid)
                 ex.setdefault("prog_id", pid)
+                if p.get("status_badge") and not ex.get("tag_badge"):
+                    ex["tag_badge"] = p["status_badge"]
                 continue
             key = "prog:" + pid
             primary_cat = _norm_cat(item_cats[0])
@@ -1937,6 +2072,7 @@ class BrowsePage(Page):
                 {"pkg": pkg, "app_id": p.get("flatpak"), "hint": pid, "category": primary_cat},
                 installed=bool(p.get("installed")), action_text=action, note=note, program=p_copy,
                 cat=primary_cat, prog_id=pid, aliases=([pkg] if pkg else ()),
+                tag_badge=p.get("status_badge") or "",
             )
             for mc in item_cats:
                 it["cats"].add(_norm_cat(mc))
@@ -1947,23 +2083,39 @@ class BrowsePage(Page):
         order.sort(key=lambda it: (TILE_PRIORITY.get(it["key"], 50), it["orig_idx"]))
         return order
 
-    def _render_featured_cards(self, cats, curated=(), gaming_items=(), ge_state=None):
-        self._clear_cards()
-        items = self._build_unified_items(cats, gaming_items, ge_state)
-        self.programs = {it["program"]["id"]: it["program"] for it in items if it.get("program")}
+    def _featured_card_sections(self, items, curated=()):
+        """Build [(header_or_None, [card_spec_dict, ...]), ...] for the active category."""
+        sections = []
         shown = 0
         essential_keys = set()
         curated_pkgs = {e["package"] for e in curated if e.get("package")}
+
+        def _spec_of(it):
+            meta = {
+                "key": it["key"],
+                "pkg": it["pkg_id"],
+                "prog_id": it.get("prog_id"),
+                "hint": it["icon_spec"].get("hint"),
+                "aliases": tuple(sorted(it.get("aliases") or ())),
+            }
+            return {
+                "key": it["key"], "title": it["title"], "pkg_id": it["pkg_id"], "summary": it["summary"],
+                "source": it["source"], "icon_spec": it["icon_spec"], "installed": it["installed"],
+                "action_text": it["action_text"], "note": it["note"], "tag_badge": it.get("tag_badge") or "",
+                "meta": meta,
+            }
+
         if curated and self.active_category == "all":
-            self._add_section_header("Essentials")
-            _rgrid, rbucket = self._begin_tile_grid()
+            specs = []
             for e in curated:
                 meta = {"key": "entry:" + e["id"], "pkg": e["package"], "hint": e["id"], "aliases": (e["id"],)}
-                self._add_card(
-                    "entry:" + e["id"], e["title"], e["package"], e.get("subtitle", ""),
-                    "Recommended", {"pkg": e["package"], "hint": e["id"], "category": "office"},
-                    installed=bool(e.get("installed")), meta=meta, grid_bucket=rbucket,
-                )
+                specs.append({
+                    "key": "entry:" + e["id"], "title": e["title"], "pkg_id": e["package"],
+                    "summary": e.get("subtitle", ""), "source": "Recommended",
+                    "icon_spec": {"pkg": e["package"], "hint": e["id"], "category": "office"},
+                    "installed": bool(e.get("installed")), "action_text": None, "note": None, "tag_badge": "",
+                    "meta": meta,
+                })
                 shown += 1
             by_k = {it["key"]: it for it in items}
             for ek in ("steam-installer", "prog:discord", "prog:chrome", "obs-studio"):
@@ -1971,42 +2123,77 @@ class BrowsePage(Page):
                 if it is None:
                     continue
                 essential_keys.add(ek)
-                meta = {
-                    "key": it["key"],
-                    "pkg": it["pkg_id"],
-                    "prog_id": it.get("prog_id"),
-                    "hint": it["icon_spec"].get("hint"),
-                    "aliases": tuple(sorted(it.get("aliases") or ())),
-                }
-                self._add_card(
-                    it["key"], it["title"], it["pkg_id"], it["summary"], it["source"], it["icon_spec"],
-                    installed=it["installed"], action_text=it["action_text"], note=it["note"],
-                    meta=meta, grid_bucket=rbucket,
-                )
+                specs.append(_spec_of(it))
                 shown += 1
             essential_keys |= curated_pkgs
+            sections.append(("Essentials", specs))
+
+        pro_items = [it for it in items if it.get("pro_tool") and _category_matches(it["cats"], self.active_category)
+                     and it["key"] not in essential_keys]
+        pro_keys = {it["key"] for it in pro_items}
+        if pro_items:
+            sections.append(("Pro Tools", [_spec_of(it) for it in pro_items]))
+            shown += len(pro_items)
+
         filtered = [it for it in items if _category_matches(it["cats"], self.active_category) and
-                    it["key"] not in essential_keys]
+                    it["key"] not in essential_keys and it["key"] not in pro_keys]
         if filtered:
-            if essential_keys and self.active_category == "all":
-                self._add_section_header("All apps")
-            _grid, bucket = self._begin_tile_grid()
-            for it in filtered:
-                meta = {
-                    "key": it["key"],
-                    "pkg": it["pkg_id"],
-                    "prog_id": it.get("prog_id"),
-                    "hint": it["icon_spec"].get("hint"),
-                    "aliases": tuple(sorted(it.get("aliases") or ())),
-                }
-                self._add_card(
-                    it["key"], it["title"], it["pkg_id"], it["summary"], it["source"], it["icon_spec"],
-                    installed=it["installed"], action_text=it["action_text"], note=it["note"],
-                    meta=meta, grid_bucket=bucket,
-                )
-                shown += 1
-        self.cards_layout.addStretch(1)
-        self._relayout_grids(force=True)
+            hdr = "All apps" if ((essential_keys or pro_keys) and self.active_category == "all") else (
+                "Video & audio" if (pro_keys and self.active_category == "video") else None)
+            specs = [_spec_of(it) for it in filtered]
+            shown += len(specs)
+            sections.append((hdr, specs))
+        return sections, shown
+
+    def _can_update_cards_in_place(self, sections):
+        if len(sections) != len(self._tile_sections) or len(sections) != len(self._tile_headers):
+            return False
+        for (hdr, specs), (_grid, cards), cur_hdr in zip(sections, self._tile_sections, self._tile_headers):
+            if hdr != cur_hdr or len(specs) != len(cards):
+                return False
+            for sp, card in zip(specs, cards):
+                if card.item_key != sp["key"]:
+                    return False
+                if (card.note_lbl is not None) != bool(sp["note"]):
+                    return False
+                if (card.alpha_lbl is not None) != bool(sp.get("tag_badge")):
+                    return False
+                want_pkg = bool(sp["pkg_id"] and sp["pkg_id"].lower() != (sp["title"] or "").lower())
+                if (card.pkg_lbl is not None) != want_pkg:
+                    return False
+        return True
+
+    def _render_featured_cards(self, cats, curated=(), gaming_items=(), ge_state=None, resolve_state=None,
+                               in_place=False):
+        items = self._build_unified_items(cats, gaming_items, ge_state, resolve_state)
+        self.programs = {it["program"]["id"]: it["program"] for it in items if it.get("program")}
+        sections, shown = self._featured_card_sections(items, curated)
+        if in_place and self._can_update_cards_in_place(sections):
+            for _hdr, specs in sections:
+                for sp in specs:
+                    self.cards[sp["key"]].update_content(
+                        sp["title"], sp["pkg_id"], sp["summary"], sp["source"], sp["icon_spec"],
+                        installed=sp["installed"], action_text=sp["action_text"], note=sp["note"],
+                        meta=sp["meta"], tag_badge=sp.get("tag_badge") or "",
+                    )
+        else:
+            scroll_y = self.cards_scroll.verticalScrollBar().value() if in_place else 0
+            self._clear_cards()
+            for hdr, specs in sections:
+                if hdr:
+                    self._add_section_header(hdr)
+                self._tile_headers.append(hdr)
+                _grid, bucket = self._begin_tile_grid()
+                for sp in specs:
+                    self._add_card(
+                        sp["key"], sp["title"], sp["pkg_id"], sp["summary"], sp["source"], sp["icon_spec"],
+                        installed=sp["installed"], action_text=sp["action_text"], note=sp["note"],
+                        meta=sp["meta"], tag_badge=sp.get("tag_badge") or "", grid_bucket=bucket,
+                    )
+            self.cards_layout.addStretch(1)
+            self._relayout_grids(force=True)
+            if in_place and scroll_y:
+                self.cards_scroll.verticalScrollBar().setValue(scroll_y)
         self._enqueue_icon_fetch([c.icon_spec for c in self.cards.values()])
         if self.active_category == "all":
             self.status.setText("%s apps. Search to find any other package." % fmt.num(len(items)))
@@ -2015,6 +2202,46 @@ class BrowsePage(Page):
             self.status.setText("%s apps in %s." % (fmt.num(shown), label_cat))
         if self.current and self.current in self.cards:
             self.cards[self.current].set_selected(True)
+
+    def _populate_tree(self, items, curated=()):
+        self.tree.blockSignals(True)
+        try:
+            self.tree.clear()
+            if items:
+                g_apps = QTreeWidgetItem(["Apps", "", ""])
+                g_apps.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.tree.addTopLevelItem(g_apps)
+                for it in items:
+                    if it.get("program"):
+                        p = it["program"]
+                        self.programs[p["id"]] = p
+                        g_apps.addChild(self._program_row(p))
+                    elif it["key"] in ("ge-proton", "pro:davinci-resolve"):
+                        row = QTreeWidgetItem([it["title"], it["summary"],
+                                               "installed" if it["installed"] else it["source"]])
+                        row.setData(0, Qt.ItemDataRole.UserRole, it["key"])
+                        row.setIcon(0, self.app.icons.icon("install.package"))
+                        g_apps.addChild(row)
+                    else:
+                        g_apps.addChild(self.row({
+                            "name": it["key"],
+                            "summary": it["summary"],
+                            "installed": "installed" if it["installed"] else "",
+                        }))
+                g_apps.setExpanded(True)
+            if curated:
+                g = QTreeWidgetItem(["Recommended", "", ""])
+                g.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                self.tree.addTopLevelItem(g)
+                for e in curated:
+                    it = QTreeWidgetItem([e["title"], e["subtitle"], e["installed"] or ""])
+                    it.setData(0, Qt.ItemDataRole.UserRole, "entry:" + e["id"])
+                    it.setIcon(0, self.app.icons.icon("install.package"))
+                    g.addChild(it)
+                g.setExpanded(True)
+            self.tree.resizeColumnToContents(0)
+        finally:
+            self.tree.blockSignals(False)
 
     def show_package(self, name):
         """--package NAME / a second start's PACKAGE line: its details when a package has exactly that name, else
@@ -2095,103 +2322,189 @@ class BrowsePage(Page):
         else:
             self.featured()
 
+    @staticmethod
+    def _build_program_states(pdata, show_fn, inst_map, fp_fn, optimistic_archive=False):
+        from nfua_install import programs
+        all_progs = []
+        try:
+            gaming_sec_of = {}
+            seen_pids = set()
+            for sec in programs.gaming():
+                for pid in sec["programs"]:
+                    gaming_sec_of.setdefault(pid, sec["id"])
+                    if pid in seen_pids:
+                        continue
+                    pr = programs.entry(pid, pdata)
+                    if pr:
+                        seen_pids.add(pid)
+                        st = programs.state(pr, show=show_fn, installed=inst_map, flatpak_state=fp_fn)
+                        if optimistic_archive and (pr.get("route") or {}).get("via") == "archive":
+                            st["available"] = True
+                            st["how"] = ""
+                        st["gaming_section"] = sec["id"]
+                        all_progs.append(st)
+            for pr in pdata.get("programs", ()):
+                pid = pr["id"]
+                if pid in seen_pids:
+                    continue
+                seen_pids.add(pid)
+                st = programs.state(pr, show=show_fn, installed=inst_map, flatpak_state=fp_fn)
+                if optimistic_archive and (pr.get("route") or {}).get("via") == "archive":
+                    st["available"] = True
+                    st["how"] = ""
+                st["gaming_section"] = gaming_sec_of.get(pid)
+                all_progs.append(st)
+        except Exception:
+            return []
+        return all_progs
+
     def featured(self):
         self._featured_cache = None
-        self.status.setText("Reading the apps catalog...")
-        from nfua_install import catalog, programs
+        self._apt_ready = False
+        from nfua_install import appstream, catalog, programs
         self.load_no = getattr(self, "load_no", 0) + 1
         n = self.load_no                                  # only the newest load draws (a deep link reloads)
 
-        def load_all():
-            cur = [catalog.entry_state(e) for e in catalog.curated()]
-            cats = catalog.load(with_details=not aptread.lists_empty())
-            all_progs = []
-            try:
-                pdata = programs.load()
-                fp = programs.flatpak_state()
-                gaming_sec_of = {}
-                seen_pids = set()
-                for sec in programs.gaming():
-                    for pid in sec["programs"]:
-                        gaming_sec_of.setdefault(pid, sec["id"])
-                        if pid in seen_pids:
-                            continue
-                        pr = programs.entry(pid, pdata)
-                        if pr:
-                            seen_pids.add(pid)
-                            st = programs.state(pr, flatpak_state=lambda fp=fp: fp)
-                            st["gaming_section"] = sec["id"]
-                            all_progs.append(st)
-                for pr in pdata.get("programs", ()):
-                    pid = pr["id"]
-                    if pid in seen_pids:
-                        continue
-                    seen_pids.add(pid)
-                    st = programs.state(pr, flatpak_state=lambda fp=fp: fp)
-                    st["gaming_section"] = gaming_sec_of.get(pid)
-                    all_progs.append(st)
-            except Exception:
-                all_progs = []
-            try:
-                ge_st = geproton.status()
-            except Exception:
-                ge_st = None
-            return cur, cats, all_progs, ge_st
-        self.app.task(load_all, lambda r: self.fill_featured(r[1], r[0], r[2], r[3]) if n == self.load_no else None)
+        # Phase 1: Instant first paint using local JSON + one fast dpkg-query (zero apt-cache show calls).
+        inst_map = aptread.installed()
+        self._inst_map = inst_map
+        comps = aptread.components()
+        try:
+            curated_raw = catalog.curated()
+        except Exception:
+            curated_raw = []
+        try:
+            pdata = programs.load()
+        except Exception:
+            pdata = {"programs": []}
+        try:
+            as_cached = appstream.cached_index()
+        except Exception:
+            as_cached = {}
+        empty_show = lambda _ps: {}
+        no_fp = lambda: (False, False, set())
+        cur_fast = [catalog.entry_state(e, show=empty_show, installed=inst_map, components=comps)
+                    for e in curated_raw]
+        try:
+            cats_fast = catalog.load(
+                with_details=False, installed=inst_map, programs_data=pdata, appstream_index=as_cached,
+            )
+        except Exception:
+            cats_fast = []
+        progs_fast = self._build_program_states(pdata, empty_show, inst_map, no_fp, optimistic_archive=True)
+        try:
+            ge_st = geproton.status()
+        except Exception:
+            ge_st = None
+        try:
+            resolve_st = resolve_setup.status(installed=inst_map)
+        except Exception:
+            resolve_st = None
+        self._apply_featured(cats_fast, cur_fast, progs_fast, ge_st, resolve_state=resolve_st,
+                             preliminary=True, in_place=False)
 
-    def fill_featured(self, cats, curated=(), gaming_items=(), ge_state=None):
-        self._featured_cache = (cats, curated, gaming_items, ge_state)
+        # Phase 2: Single batched aptread.show() + Flatpak + AppStream enrichment on worker thread.
+        def load_apt():
+            try:
+                feat_raw = catalog.raw()
+            except Exception:
+                feat_raw = {"categories": []}
+            all_pkgs = set()
+            for e in curated_raw:
+                if e.get("package"):
+                    all_pkgs.add(e["package"])
+            for c in feat_raw.get("categories", ()):
+                for p in c.get("packages", ()):
+                    if not p.startswith(catalog.PROG_PREFIX):
+                        all_pkgs.add(p)
+            for pr in pdata.get("programs", ()):
+                all_pkgs.update(programs.route_packages(pr.get("route")))
+            with_details = not aptread.lists_empty()
+            batch = programs._call_show(sorted(all_pkgs), inst=inst_map) if (with_details and all_pkgs) else {}
+            show_fn = lambda ps, _b=batch: {p: _b[p] for p in ps if p in _b}
+            cur = [catalog.entry_state(e, show=show_fn, installed=inst_map, components=comps)
+                   for e in curated_raw]
+            fp = programs.flatpak_state()
+            fp_fn = lambda fp=fp: fp
+            cats = catalog.load(
+                with_details=with_details,
+                show=show_fn,
+                installed=inst_map,
+                flatpak_state=fp_fn,
+                programs_data=pdata,
+            )
+            all_progs = self._build_program_states(pdata, show_fn, inst_map, fp_fn, optimistic_archive=False)
+            return cur, cats, all_progs, ge_st, resolve_st
+
+        def on_fail(text):
+            if n != self.load_no or getattr(self.app.win, "_closed", False):
+                return
+            self.app.say("Something went wrong: %s" % text)
+
+        self.app.task(
+            load_apt,
+            lambda r: self._apply_featured(r[1], r[0], r[2], r[3], resolve_state=r[4],
+                                           preliminary=False, in_place=True)
+            if n == self.load_no and not getattr(self.app.win, "_closed", False) else None,
+            on_fail,
+        )
+
+    def fill_featured(self, cats, curated=(), gaming_items=(), ge_state=None, resolve_state=None):
+        self.load_no = getattr(self, "load_no", 0) + 1
+        self._apply_featured(cats, curated, gaming_items, ge_state, resolve_state=resolve_state,
+                             preliminary=False, in_place=False)
+
+    def _apply_featured(self, cats, curated=(), gaming_items=(), ge_state=None, resolve_state=None,
+                        preliminary=False, in_place=False):
+        self._featured_cache = (cats, curated, gaming_items, ge_state, resolve_state)
         self.ge_state = ge_state
-        self.tree.clear()
+        self.resolve_state = resolve_state
         self.programs = {}
         self.curated = {e["id"]: e for e in curated}
-        items = self._build_unified_items(cats, gaming_items, ge_state)
-        if items:
-            g_apps = QTreeWidgetItem(["Apps", "", ""])
-            g_apps.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.tree.addTopLevelItem(g_apps)
-            for it in items:
-                if it.get("program"):
-                    p = it["program"]
-                    self.programs[p["id"]] = p
-                    g_apps.addChild(self._program_row(p))
-                elif it["key"] == "ge-proton":
-                    row = QTreeWidgetItem([it["title"], it["summary"],
-                                           "installed" if it["installed"] else it["source"]])
-                    row.setData(0, Qt.ItemDataRole.UserRole, "ge-proton")
-                    row.setIcon(0, self.app.icons.icon("install.package"))
-                    g_apps.addChild(row)
-                else:
-                    g_apps.addChild(self.row({
-                        "name": it["key"],
-                        "summary": it["summary"],
-                        "installed": "installed" if it["installed"] else "",
-                    }))
-            g_apps.setExpanded(True)
-        if curated:
-            g = QTreeWidgetItem(["Recommended", "", ""])
-            g.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.tree.addTopLevelItem(g)
-            for e in curated:
-                it = QTreeWidgetItem([e["title"], e["subtitle"], e["installed"] or ""])
-                it.setData(0, Qt.ItemDataRole.UserRole, "entry:" + e["id"])
-                it.setIcon(0, self.app.icons.icon("install.package"))
-                g.addChild(it)
-            g.setExpanded(True)
-        self.tree.resizeColumnToContents(0)
-        self._render_featured_cards(cats, curated, gaming_items, ge_state)
-        want, self.want_package = getattr(self, "want_package", None), None
+        self._apt_ready = not preliminary
+        items = self._build_unified_items(cats, gaming_items, ge_state, resolve_state)
+        if not preliminary or self.view_mode == "table":
+            self._populate_tree(items, curated)
+        self._render_featured_cards(cats, curated, gaming_items, ge_state, resolve_state, in_place=in_place)
+        want = getattr(self, "want_package", None)
         picked = False
         if want:                                          # refresh(): the row that was picked
             hit = self.find_row(want)
-            if hit is not None:
-                self.tree.setCurrentItem(hit)
+            if hit is not None or want in self.cards:
+                self.want_package = None
+                if hit is not None:
+                    self.tree.setCurrentItem(hit)
                 self._select_key(want)
                 picked = True
+            elif not preliminary:
+                self.want_package = None
         if self.want_entry:
-            picked = self._pick_wanted() or picked
-        if not picked:
-            self.close_details()
+            if preliminary:
+                if self._resolve_entry_card(self.want_entry) is not None:
+                    picked = self._pick_wanted() or picked
+            else:
+                picked = self._pick_wanted() or picked
+        if preliminary:
+            if not picked:
+                self.close_details()
+        elif not picked:
+            if self.current:
+                if self.current in self.cards or self.find_row(self.current) is not None:
+                    hit = self.find_row(self.current)
+                    if hit is not None:
+                        self.tree.blockSignals(True)
+                        if hit.parent() is not None:
+                            hit.parent().setExpanded(True)
+                        self.tree.setCurrentItem(hit)
+                        self.tree.blockSignals(False)
+                    if self.current in self.cards:
+                        self.cards[self.current].set_selected(True)
+                    if self.current.startswith("prog:") and not self.rscroll.isHidden():
+                        self.pick_key(self.current)
+                else:
+                    self.close_details()
+            elif not in_place:
+                self.close_details()
 
     def row(self, e):
         it = QTreeWidgetItem([e["name"], e.get("summary", ""), e.get("installed") or ""])
@@ -2317,6 +2630,21 @@ class BrowsePage(Page):
     def _render_search_cards(self, text, rows, card=None, progs=(), groups=None):
         self._clear_cards()
         src_map = {"archive": "Archive", "flathub": "Flathub", "deb": "Official"}
+        qlow = (text or "").strip().lower()
+        if any(tok in qlow for tok in ("davinci", "resolve", "pro tools")):
+            st = self.resolve_state or resolve_setup.status(installed=self._inst_map)
+            self.resolve_state = st
+            r_inst = bool(st.get("installed"))
+            r_ed = st.get("edition")
+            r_act = ("Installed (%s) \u2713" % r_ed if (r_inst and r_ed) else
+                     ("Installed \u2713" if r_inst else "Pick Zip..."))
+            self._add_section_header("Pro Tools")
+            _g, bucket = self._begin_tile_grid()
+            self._add_card(
+                "pro:davinci-resolve", resolve_setup.CARD_TITLE, "Blackmagic Design",
+                resolve_setup.CARD_SUMMARY, "Pro Tools", {"hint": "davinci-resolve", "category": "video"},
+                installed=r_inst, action_text=r_act, note=resolve_setup.CARD_NOTE, grid_bucket=bucket,
+            )
         if progs:
             self._add_section_header("Programs")
             _g, bucket = self._begin_tile_grid()
@@ -2328,7 +2656,8 @@ class BrowsePage(Page):
                     "prog:" + p["id"], p["title"], p.get("package") or p.get("flatpak") or "",
                     p["about"], src_map.get(p["via"], "Official"),
                     {"pkg": p.get("package"), "app_id": p.get("flatpak"), "hint": p["id"], "category": "tools"},
-                    installed=bool(p.get("installed")), action_text=action, note=note, grid_bucket=bucket,
+                    installed=bool(p.get("installed")), action_text=action, note=note,
+                    tag_badge=p.get("status_badge") or "", grid_bucket=bucket,
                 )
         if card:
             self._add_section_header(card["text"])
@@ -2498,9 +2827,54 @@ class BrowsePage(Page):
         self.prog_id = None
         self.package = name
         self._launch_info = None
+        self.d_badge.setVisible(False)
+        self.d_badge.setText("")
         for b in (self.b_install, self.b_update, self.b_remove, self.b_retry, self.b_open, self.b_pin, self.b_flathub,
-                  self.b_setup, self.b_geproton, self.b_launch):
+                  self.b_setup, self.b_geproton, self.b_resolve_dl, self.b_resolve_pick, self.b_launch):
             b.setVisible(False)
+        if name == "pro:davinci-resolve":
+            self.rscroll.setVisible(True)
+            self._set_detail_icon({"hint": "davinci-resolve", "category": "video"})
+            st = resolve_setup.status(installed=self._inst_map)
+            self.resolve_state = st
+            self.d_name.setText(resolve_setup.CARD_TITLE)
+            self.d_sum.setText(resolve_setup.CARD_SUMMARY)
+            deps = st.get("packages") or {}
+            missing_pkgs = deps.get("missing") or []
+            desk = st.get("desktop") or {}
+            facts = [
+                "Publisher: Blackmagic Design (Pro Tools)",
+                "Install status: %s" % (
+                    "Installed (%s Edition)" % (st["edition"] or "Free") if st["installed"] else "Not installed"),
+                "GPU OpenCL ICD: %s (detected GPU: %s)" % (
+                    deps.get("opencl_icd") or "mesa-opencl-icd", deps.get("gpu_vendor") or "generic"),
+                "Runtime & OpenCL packages: %s" % (
+                    "all installed" if not missing_pkgs else "will install " + ", ".join(missing_pkgs)),
+            ]
+            if st["installed"]:
+                if st["conflicting_libs"]:
+                    facts.append("Ubuntu 26.04 library fix: %d conflicting bundled GLib/GIO libs need moving to _disabled/"
+                                 % len(st["conflicting_libs"]))
+                else:
+                    facts.append("Ubuntu 26.04 library fix: clean (/opt/resolve/libs/_disabled/)")
+                facts.append("Desktop entry: StartupWMClass=%s, HiDPI=%s" % (
+                    desk.get("startup_wm_class") or "missing", "enabled" if desk.get("has_hidpi") else "default"))
+            self.d_facts.setText("\n".join(facts))
+            self.d_desc.setText(
+                resolve_setup.CARD_NOTE + "\n\n"
+                "App Installer never redistributes Blackmagic Design binaries:\n"
+                "1. Click Open Blackmagic Download Page to download DaVinci_Resolve_*_Linux.zip (Free or Studio).\n"
+                "2. Click Pick DaVinci_Resolve_*_Linux.zip... to auto-detect Free vs Studio, install the required "
+                "Ubuntu 26.04 runtime & GPU OpenCL packages, run Blackmagic's official installer, move conflicting "
+                "bundled GLib/GIO libraries to /opt/resolve/libs/_disabled/, and verify StartupWMClass=resolve & HiDPI."
+            )
+            self.b_resolve_dl.setVisible(True)
+            self.b_resolve_pick.setVisible(True)
+            if st["installed"]:
+                self._launch_info = {"title": "DaVinci Resolve", "exec": [st["binary"]],
+                                     "desktop": desk.get("path")}
+                self.b_launch.setVisible(True)
+            return
         if name == "ge-proton":
             self.rscroll.setVisible(True)
             self._set_detail_icon({"hint": "ge-proton", "category": "gaming"})
@@ -2535,6 +2909,9 @@ class BrowsePage(Page):
             self._set_detail_icon({"pkg": p.get("package"), "app_id": p.get("flatpak"), "hint": p["id"],
                                    "category": p.get("category_id") or "tools"})
             self.d_name.setText(p["title"])
+            if p.get("status_badge"):
+                self.d_badge.setText(p["status_badge"])
+                self.d_badge.setVisible(True)
             self.d_sum.setText(p["about"])
             facts = ["Publisher: %s" % p["publisher"], p["where"]]
             if p["installed"]:
@@ -2543,6 +2920,10 @@ class BrowsePage(Page):
                 facts.append(p["source"])
             if p.get("checked"):
                 facts.append("Route checked on %s" % p["checked"])
+            wb_prereqs = None
+            if p["id"] == "winboat":
+                wb_prereqs = winboat.check_prereqs(installed=self._inst_map)
+                facts.extend(wb_prereqs["summary_lines"])
             self.d_facts.setText("\n".join(facts))
             desc = p["how"]
             if p["via"] == "deb" and not p.get("via_apt"):
@@ -2550,6 +2931,8 @@ class BrowsePage(Page):
                          "Then the usual plan and your password.")
             if p["via"] == "flathub" and p["available"]:
                 desc = "Installed for you only; its sandbox permissions are shown first."
+            if wb_prereqs and wb_prereqs.get("guidance"):
+                desc = wb_prereqs["guidance"] + "\n\n" + desc
             if p.get("note"):
                 desc = p["note"] + "\n\n" + desc
             self.d_desc.setText(desc.strip())
@@ -3481,6 +3864,14 @@ class MainWindow(QWidget):
                 w = min(w, avail.width())
                 h_ = min(h_, avail.height())
         self.resize(w, h_)
+        self._closed = False
+
+    def closeEvent(self, ev):
+        self._closed = True
+        br = self.pages.get("browse")
+        if br is not None:
+            br.load_no = getattr(br, "load_no", 0) + 1
+        super().closeEvent(ev)
 
     def show_page(self, key):
         sub_source = key if key in ("flatpak", "appimages", "history") else None
@@ -3566,6 +3957,8 @@ class App:
                     raise
         def fail(text):
             try:
+                if failed is None and getattr(self.win, "_closed", False):
+                    return
                 (failed or (lambda t: self.say("Something went wrong: %s" % t)))(text)
             except RuntimeError as e:                     # the window went away meanwhile: nobody to tell
                 if "has been deleted" not in str(e):
@@ -3995,6 +4388,18 @@ class App:
             self.task(lambda: aptplan.simulate(req), planned)
         self.task(state, go)
 
+    # ---------------------------------------------------------------- external links (R11 / R8)
+    def open_external_url(self, url):
+        """Open a trusted https:// URL in the user's browser (xdg-open matching alternatives.py, else Qt)."""
+        if not isinstance(url, str) or not url.startswith("https://"):
+            return None
+        env = applaunch._child_env()
+        xdg_open = shutil.which("xdg-open", path=env.get("PATH"))
+        if xdg_open and applaunch.spawn_detached([xdg_open, url], env=env):
+            return url
+        QDesktopServices.openUrl(QUrl(url))
+        return url
+
     # ---------------------------------------------------------------- well-known programs (catalog/programs.json)
     def program_page(self, pid):
         return self.win.pages["browse"]
@@ -4018,6 +4423,51 @@ class App:
             return self.change("install", [r["package"]])
         if not self.may_change():
             return
+        if pid == "winboat" and not update:
+            prereqs = winboat.check_prereqs(installed=page._inst_map)
+            if not prereqs["kvm_ready"]:
+                warn_lines = [
+                    "Hardware virtualization (KVM / /dev/kvm) is not currently active on this PC.",
+                    prereqs.get("guidance") or (
+                        "Enable Intel VT-x or AMD SVM in your BIOS/UEFI settings so WinBoat can run its local VM."
+                    ),
+                    "",
+                    "Continue installing WinBoat anyway?",
+                ]
+                if not self.ask_yes("WinBoat: KVM Virtualization Check", "\n".join(warn_lines),
+                                    warn="WinBoat cannot boot a local VM until KVM is enabled in BIOS/UEFI."):
+                    return
+            if prereqs["docker_desktop_detected"] and not prereqs["container_ok"]:
+                if not self.ask_yes(
+                    "WinBoat: Native Container Engine Required",
+                    "Docker Desktop was detected, which WinBoat does not support.\n\n"
+                    "WinBoat needs native docker.io + docker-compose-v2 or podman. Continue?",
+                    warn="Docker Desktop is not supported by WinBoat.",
+                ):
+                    return
+            if prereqs["missing_apt"]:
+                missing = list(prereqs["missing_apt"])
+                lines = [
+                    "WinBoat needs these system packages first:",
+                    "  " + ", ".join(missing),
+                    "",
+                ]
+                if prereqs.get("needs_relogin"):
+                    lines.append("After installation, sign out and back in for container group permissions.")
+                lines.append("Install these prerequisites now, then download and install WinBoat?")
+                if not self.ask_yes("Install WinBoat Prerequisites", "\n".join(lines)):
+                    return
+                return self.change("install", missing,
+                                   then=lambda: self._install_deb_program(pid, update=update))
+        return self._install_deb_program(pid, update=update)
+
+    def _install_deb_program(self, pid, update=False):
+        from nfua_install import programs
+        p = programs.entry(pid)
+        if not p:
+            return
+        r = p["route"]
+        page = self.program_page(pid)
         page.status.setText("Asking %s for the file's size..." % p["title"])
 
         def asked(info):
@@ -4065,6 +4515,91 @@ class App:
             self.run_local("Downloading %s" % p["title"], "program-download", [p["title"]], work, then)
         self.task(lambda: programs.probe(pid), asked,
                   lambda text: (page.status.setText(""), self.say("%s could not be prepared: %s" % (p["title"], text))))
+
+    # ---------------------------------------------------------------- DaVinci Resolve Pro Tools (R8)
+    def pick_resolve_zip(self, zip_path=None):
+        """Pick a local DaVinci_Resolve_*_Linux.zip (Free or Studio) and run the Ubuntu 26.04 setup flow."""
+        if zip_path is None:
+            zip_path = filedialog.open(
+                self.win,
+                "Pick DaVinci Resolve Linux archive",
+                folder=os.path.expanduser("~/Downloads"),
+                filters="DaVinci Resolve archive (*.zip);;All files (*)",
+            )
+            if not zip_path:
+                return
+        self.install_resolve_zip(zip_path)
+
+    def install_resolve_zip(self, zip_path):
+        try:
+            meta = resolve_setup.inspect_zip(zip_path)
+        except resolve_setup.Problem as e:
+            return self.say("DaVinci Resolve archive could not be used: %s" % e)
+        if not self.may_change():
+            return
+        if not client.at_least(client.helper_version(), names.HELPER_FOR["resolve"]):
+            return self.say(client.WORDS["Outdated"])
+        page = self.win.pages["browse"]
+        deps = resolve_setup.required_packages(installed=page._inst_map)
+        missing = list(deps["missing"])
+        lines = [
+            "Detected: DaVinci Resolve %s %s" % (meta["edition"], meta["version"]),
+            "Archive: %s" % os.path.basename(meta["zip_path"]),
+            "Installer inside zip: %s (%s)" % (meta["run_name"], fmt.size(meta["run_size"])),
+            "GPU OpenCL ICD: %s (detected GPU: %s)" % (deps["opencl_icd"], deps["gpu_vendor"] or "generic"),
+            "Runtime & OpenCL packages: %s" % (
+                "all already installed" if not missing else "will install " + ", ".join(missing)),
+            "Post-install fixes: moves conflicting Ubuntu 26.04 GLib/GIO libs into /opt/resolve/libs/_disabled/ "
+            "and checks StartupWMClass=resolve & HiDPI scaling.",
+            "",
+            resolve_setup.CARD_NOTE,
+            "",
+            "Continue installing DaVinci Resolve %s?" % meta["edition"],
+        ]
+        if not self.ask_yes("Install DaVinci Resolve %s" % meta["edition"], "\n".join(lines),
+                            warn="Blackmagic's official installer runs with full system rights to install into /opt/resolve."):
+            return
+
+        def run_extract_and_install():
+            got = {}
+
+            def work(on_line):
+                try:
+                    on_line("Inspecting and safely extracting %s..." % meta["run_name"])
+                    got.update(resolve_setup.extract_installer(zip_path, on_progress=on_line))
+                except resolve_setup.Problem as e:
+                    return {"ok": False, "rc": None, "error": str(e)}
+                on_line("Extracted %s (SHA-256: %s...)" % (got["name"], got["sha256"][:16]))
+                return {"ok": True, "rc": 0}
+
+            def then_run_helper():
+                if not got:
+                    return
+                for j in getattr(self, "local_jobs", [])[-1:]:
+                    j["dialog"].accept()
+                stage_dir = got.get("staging_dir")
+
+                def cleanup_stage():
+                    if stage_dir and os.path.isdir(stage_dir):
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+
+                req = {"installer": got["path"], "sha256": got["sha256"]}
+                self.run_job(
+                    req,
+                    "Installing DaVinci Resolve %s %s" % (got["edition"], got["version"]),
+                    after=self.after_change,
+                    on_finish=cleanup_stage,
+                    hooks_after=False,
+                    method="InstallResolve",
+                )
+
+            self.run_local("Extracting DaVinci Resolve %s" % meta["edition"], "resolve-extract",
+                           [meta["run_name"]], work, then_run_helper)
+
+        if missing:
+            self.change("install", missing, then=run_extract_and_install)
+        else:
+            run_extract_and_install()
 
     # ---------------------------------------------------------------- smart search: web apps and makers' pages
     def open_alt(self, iid):
@@ -4174,23 +4709,27 @@ class App:
             dlg.show_post_actions(app_info, on_open, on_shortcut)
         self.win.show_post_banner(app_info, on_open, on_shortcut)
 
-    def run_job(self, req, title, after=None, hooks_after=True, then=None, entry=None, auto_close=False):
+    def run_job(self, req, title, after=None, hooks_after=True, then=None, entry=None, auto_close=False,
+                method="Run", on_finish=None):
         dlg = JobDialog(self.win, title)
-        th = JobThread(req)
+        th = JobThread(req, method=method)
         th.progress.connect(dlg.set_phase)
         th.output.connect(dlg.add_line)
         th.question.connect(lambda qs: self.ask_package(th, qs))
         dlg.stop.clicked.connect(lambda: dlg.step.setText("Stopping..." if th.cancel() else
                                                           "It is too late to stop safely: packages are being "
                                                           "installed."))
-        job = {"req": req, "dialog": dlg, "thread": th, "result": None, "hooks": None}
+        job = {"req": req, "dialog": dlg, "thread": th, "result": None, "hooks": None, "method": method}
         self.jobs.append(job)
         self.last_job = job
 
         def done(res):
             job["result"] = res
-            history.add(req["op"], req.get("packages") or [os.path.basename(req.get("deb", ""))] * bool(req.get("deb")),
-                        res, {"entry": entry["id"]} if entry else None)
+            op_name = req.get("op") or ("install-resolve" if method == "InstallResolve" else method.lower())
+            hist_items = (req.get("packages")
+                          or ([os.path.basename(req.get("deb", ""))] if req.get("deb") else [])
+                          or ([os.path.basename(req.get("installer", ""))] if req.get("installer") else []))
+            history.add(op_name, hist_items, res, {"entry": entry["id"]} if entry else None)
             if res.get("cancelled"):
                 dlg.end(False, "Stopped. Nothing was installed.")
             elif res.get("expect_failed"):
@@ -4204,7 +4743,7 @@ class App:
                 dlg.end(False, res.get("note") or "The licence was not accepted; the package was not installed.")
             elif res.get("ok"):
                 dlg.end(True, "Done.")
-                if req["op"] in ("install", "deb"):
+                if op_name in ("install", "deb"):
                     info = applaunch.resolve_app(
                         packages=req.get("packages"),
                         deb_path=req.get("deb"),
@@ -4212,12 +4751,23 @@ class App:
                     )
                     if info:
                         self.show_post_install(info, dlg=dlg)
+                elif op_name == "install-resolve":
+                    st = resolve_setup.status()
+                    if st.get("installed"):
+                        self.show_post_install(
+                            {"title": "DaVinci Resolve", "exec": [st["binary"]],
+                             "desktop": (st.get("desktop") or {}).get("path")},
+                            dlg=dlg,
+                        )
             else:
-                dlg.end(False, "apt-get ended with an error (code %s). The details are below." % res.get("rc"))
+                dlg.end(False, "%s ended with an error (code %s). The details are below." % (
+                    "Installer" if method == "InstallResolve" else "apt-get", res.get("rc")))
             if hooks_after and not res.get("cancelled") and res.get("phase") == "done":
                 self.run_hooks(job)
             if after:
                 after()
+            if on_finish:
+                on_finish()
             if auto_close and res.get("ok"):
                 try:
                     dlg.accept()
@@ -4235,6 +4785,8 @@ class App:
                     QTimer.singleShot(0, lambda: self.planned(dict(req, token=client.new_token()), plan, None,
                                                               then=then, entry=entry))
                 return
+            if on_finish:
+                on_finish()
             dlg.end(False, err.words())
         th.done.connect(done)
         th.failed.connect(failed)
@@ -4304,6 +4856,7 @@ class App:
     def after_change(self):
         """After a package job: the Updates list is read again, and Apps redraws its list
         (Installed status, program tiles) with the same item picked, so details and buttons are current."""
+        appicons.clear_index_cache()
         self.win.pages["updates"].data = None
         if self.win.page() == "updates":
             self.load_updates()
@@ -4657,8 +5210,17 @@ def restyle_for(qapp):
         from nfua_common.qt import marks
         fam = fonts.family("ui")
         size = theme.METRICS["indicator"] * max(1, int(round(qapp.devicePixelRatio())))
+        pal = dict(c)
+        if m == "light":
+            pal.setdefault("alpha_bg", "#fef3c7")
+            pal.setdefault("alpha_border", "#d97706")
+            pal.setdefault("alpha_fg", "#92400e")
+        else:
+            pal.setdefault("alpha_bg", "#422006")
+            pal.setdefault("alpha_border", "#d97706")
+            pal.setdefault("alpha_fg", "#fbbf24")
         qapp.setStyleSheet(theme.style_sheet(font=fam or None, light=(m == "light"), indicators=True,
-                                             **marks.for_sheet(c, size)) + QSS % c)
+                                             **marks.for_sheet(c, size)) + QSS % pal)
     return restyle
 
 

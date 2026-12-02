@@ -264,6 +264,8 @@ DEFAULTS = {
         "progress_look": "plain",
         "badges": True,                # Show badges on taskbar buttons (counts apps publish:
                                        # com.canonical.Unity.LauncherEntry)
+        "wall": True,                  # Taskbar Wall: keep vanished windows whose process is still alive reachable
+        "wall_grace_ms": 2500,         # wait before pinning a vanished window's still-running process (ms)
         "jump_pinned": {},
         "launch_feedback_ms": 3000,
     },

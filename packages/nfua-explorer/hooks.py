@@ -136,6 +136,9 @@ KEYS = {
                                                                  "(sharp chamfered corners)"),
     "menu_tools": cli.Bool(True, "Right-click menus show \"Edit this menu\" and \"Arrange this menu...\" "
                                  "(Shift+right-click always shows them)"),
+    "resolve_convert_menu": cli.Word("auto", ("auto", "always", "off"),
+                                     "Show 'Convert for DaVinci Resolve...' on video files: auto (when Resolve "
+                                     "is installed), always, or off"),
 }
 
 # the copy window's own file (copydialog.py set KEY VALUE)

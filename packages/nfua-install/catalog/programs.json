@@ -732,6 +732,225 @@
     "verified": true
    },
    "checked": "2026-12-01"
+  },
+  {
+   "id": "photocraft",
+   "title": "PhotoCraft",
+   "badge": "Early Alpha",
+   "names": [
+    "photocraft",
+    "photo craft",
+    "psd editor",
+    "craft photo"
+   ],
+   "publisher": "storytold (MIT / Apache-2.0)",
+   "about": "Native Rust open-source layered raster and PSD image editor",
+   "note": "Early Alpha open-source Rust creative app (MIT/Apache-2.0). Features are evolving rapidly.",
+   "route": {
+    "via": "deb",
+    "url": "https://github.com/storytold/photocraft/releases",
+    "hosts": [
+     "api.github.com",
+     "github.com",
+     "objects.githubusercontent.com",
+     "release-assets.githubusercontent.com"
+    ],
+    "package": "photocraft",
+    "digest": {
+     "kind": "github-release",
+     "api": "https://api.github.com/repos/storytold/photocraft/releases?per_page=10",
+     "asset_pattern": "\\.deb$",
+     "allow_prerelease": true
+    },
+    "source": "Downloaded from official GitHub Releases (SHA-256 verified when exposed by the release). Check for updates queries GitHub.",
+    "version": {
+     "from": "github-release"
+    }
+   },
+   "checked": "2026-12-02"
+  },
+  {
+   "id": "vectorcraft",
+   "title": "VectorCraft",
+   "badge": "Early Alpha",
+   "names": [
+    "vectorcraft",
+    "vector craft",
+    "svg editor",
+    "craft vector"
+   ],
+   "publisher": "storytold (MIT / Apache-2.0)",
+   "about": "Native Rust open-source vector illustration and SVG editor",
+   "note": "Early Alpha open-source Rust creative app (MIT/Apache-2.0). Features are evolving rapidly.",
+   "route": {
+    "via": "deb",
+    "url": "https://github.com/storytold/vectorcraft/releases",
+    "hosts": [
+     "api.github.com",
+     "github.com",
+     "objects.githubusercontent.com",
+     "release-assets.githubusercontent.com"
+    ],
+    "package": "vectorcraft",
+    "digest": {
+     "kind": "github-release",
+     "api": "https://api.github.com/repos/storytold/vectorcraft/releases?per_page=10",
+     "asset_pattern": "\\.deb$",
+     "allow_prerelease": true
+    },
+    "source": "Downloaded from official GitHub Releases (SHA-256 verified when exposed by the release). Check for updates queries GitHub.",
+    "version": {
+     "from": "github-release"
+    }
+   },
+   "checked": "2026-12-02"
+  },
+  {
+   "id": "wordcraft",
+   "title": "WordCraft",
+   "badge": "Early Alpha",
+   "names": [
+    "wordcraft",
+    "word craft",
+    "craft word",
+    "document editor"
+   ],
+   "publisher": "storytold (MIT / Apache-2.0)",
+   "about": "Native Rust open-source word processor and document editor",
+   "note": "Early Alpha open-source Rust office app (MIT/Apache-2.0). Features are evolving rapidly.",
+   "route": {
+    "via": "deb",
+    "url": "https://github.com/storytold/wordcraft/releases",
+    "hosts": [
+     "api.github.com",
+     "github.com",
+     "objects.githubusercontent.com",
+     "release-assets.githubusercontent.com"
+    ],
+    "package": "wordcraft",
+    "digest": {
+     "kind": "github-release",
+     "api": "https://api.github.com/repos/storytold/wordcraft/releases?per_page=10",
+     "asset_pattern": "\\.deb$",
+     "allow_prerelease": true
+    },
+    "source": "Downloaded from official GitHub Releases (SHA-256 verified when exposed by the release). Check for updates queries GitHub.",
+    "version": {
+     "from": "github-release"
+    }
+   },
+   "checked": "2026-12-02"
+  },
+  {
+   "id": "gridcraft",
+   "title": "GridCraft",
+   "badge": "Early Alpha",
+   "names": [
+    "gridcraft",
+    "grid craft",
+    "craft grid",
+    "spreadsheet"
+   ],
+   "publisher": "storytold (MIT / Apache-2.0)",
+   "about": "Native Rust open-source spreadsheet and data grid editor",
+   "note": "Early Alpha open-source Rust office app (MIT/Apache-2.0). Features are evolving rapidly.",
+   "route": {
+    "via": "deb",
+    "url": "https://github.com/storytold/gridcraft/releases",
+    "hosts": [
+     "api.github.com",
+     "github.com",
+     "objects.githubusercontent.com",
+     "release-assets.githubusercontent.com"
+    ],
+    "package": "gridcraft",
+    "digest": {
+     "kind": "github-release",
+     "api": "https://api.github.com/repos/storytold/gridcraft/releases?per_page=10",
+     "asset_pattern": "\\.deb$",
+     "allow_prerelease": true
+    },
+    "source": "Downloaded from official GitHub Releases (SHA-256 verified when exposed by the release). Check for updates queries GitHub.",
+    "version": {
+     "from": "github-release"
+    }
+   },
+   "checked": "2026-12-02"
+  },
+  {
+   "id": "artcraft-launcher",
+   "title": "ArtCraft Launcher",
+   "badge": "Early Alpha",
+   "names": [
+    "artcraft",
+    "artcraft suite",
+    "artcraft launcher",
+    "craft launcher",
+    "craft suite"
+   ],
+   "publisher": "storytold (MIT / Apache-2.0)",
+   "about": "Optional 1-click launcher to install and update the rest of the open-source Craft suite",
+   "note": "Early Alpha suite launcher (MIT/Apache-2.0) for users who want the wider Craft ecosystem without cluttering App Installer.",
+   "route": {
+    "via": "deb",
+    "url": "https://github.com/storytold/craft-launcher/releases",
+    "hosts": [
+     "api.github.com",
+     "github.com",
+     "objects.githubusercontent.com",
+     "release-assets.githubusercontent.com"
+    ],
+    "package": "craft-launcher",
+    "package_aliases": [
+     "artcraft-launcher",
+     "artcraft"
+    ],
+    "digest": {
+     "kind": "github-release",
+     "api": "https://api.github.com/repos/storytold/craft-launcher/releases?per_page=10",
+     "asset_pattern": "\\.deb$",
+     "allow_prerelease": true
+    },
+    "source": "Downloaded from official GitHub Releases (SHA-256 verified when exposed by the release). Check for updates queries GitHub.",
+    "version": {
+     "from": "github-release"
+    }
+   },
+   "checked": "2026-12-02"
+  },
+  {
+   "id": "winboat",
+   "title": "WinBoat",
+   "names": [
+    "winboat",
+    "win boat",
+    "vm apps",
+    "seamless vm"
+   ],
+   "publisher": "WinBoat",
+   "about": "Run desktop PC apps in seamless OS-level windows via a local VM",
+   "note": "Run desktop PC apps in seamless OS-level windows via a local VM. Requires BIOS virtualization (KVM), 32+ GB free disk, and a quick sign-out/in for container group permissions.",
+   "route": {
+    "via": "deb",
+    "url": "https://github.com/winboat-org/winboat/releases",
+    "hosts": [
+     "api.github.com",
+     "github.com",
+     "objects.githubusercontent.com",
+     "release-assets.githubusercontent.com"
+    ],
+    "package": "winboat",
+    "digest": {
+     "kind": "github-release",
+     "api": "https://api.github.com/repos/winboat-org/winboat/releases?per_page=10",
+     "asset_pattern": "\\.deb$"
+    },
+    "source": "Downloaded from WinBoat's official GitHub Releases (no OS image is bundled or redistributed). Check for updates queries GitHub.",
+    "version": {
+     "from": "github-release"
+    }
+   },
+   "checked": "2026-12-02"
   }
  ]
 }

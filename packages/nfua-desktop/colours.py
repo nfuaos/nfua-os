@@ -213,14 +213,16 @@ def make_button_group(parent, layout, items, obj_prefix, on_pick):
     return grp, btns
 
 
-def sync_button_group(group, btns, active_key, enabled, accent_hex):
+def sync_button_group(group, btns, active_key, enabled, accent_hex, extra_styles=None):
     """Update checked/enabled state and active accent border for a checkable button group."""
     group.setExclusive(False)
-    style = "QPushButton:checked { border: 2px solid %s; padding: 3px 9px; }" % accent_hex
+    base = "QPushButton:checked { border: 2px solid %s; padding: 3px 9px; }" % accent_hex
+    extras = extra_styles or {}
     for k, b in btns.items():
         b.setChecked(k == active_key)
         b.setEnabled(enabled)
-        b.setStyleSheet(style)
+        extra = extras.get(k, "")
+        b.setStyleSheet((extra + " " + base).strip() if extra else base)
     group.setExclusive(True)
 
 

@@ -81,13 +81,14 @@ for args, why in ((('left_theme', 'purple'), 'theme word'), (('hover_ms', '5000'
                   (('home_max', '0'), 'range'), (('pinned', 'notjson'), 'json'), (('pinned', '["/bin/sh"]'), 'path'),
                   (('all_order', '["x"]'), 'prefix'), (('folder_order', '[]'), 'dict'), (('nokey', '1'), 'unknown key'),
                   (('width', '100'), 'width range'), (('height', '5000'), 'height range'), (('row_height', 'x'), 'row number'),
-                  (('icon_size', '99'), 'icon range'), (('font_px', '3'), 'font range'), (('font_role', 'comic'), 'font role word')):
+                  (('icon_size', '99'), 'icon range'), (('font_px', '3'), 'font range'), (('font_role', 'comic'), 'font role word'),
+                  (('size_preset', 'giant'), 'size_preset word')):
     rc, out, err, _ = cli('--set', *args)
     check('bad --set refused (%s)' % why, rc == 1 and err.strip() and not os.path.exists(CONF), (rc, err))
 check('get unknown key exits non-zero', cli('--get', 'nokey')[0] != 0)
-SIZE_DEFAULTS = {'width': 407, 'right_width': 151, 'height': 443, 'row_height': 30, 'icon_size': 24, 'font_px': 13, 'font_role': 'ui'}
+SIZE_DEFAULTS = {'size_preset': 'normal', 'width': 407, 'right_width': 151, 'height': 490, 'row_height': 32, 'icon_size': 24, 'font_px': 13, 'font_role': 'ui'}
 got = {k: json.loads(cli('--get', k)[1]) for k in SIZE_DEFAULTS}
-check('size keys: defaults = the old fixed layout', got == SIZE_DEFAULTS, got)
+check('size keys: defaults = the normal size preset', got == SIZE_DEFAULTS, got)
 check('set hover_ms while stopped', cli('--set', 'hover_ms', '120')[0] == 0 and cli('--get', 'hover_ms')[1].strip() == '120')
 check('KEY=VALUE form', cli('--set', 'home_max=9')[0] == 0 and cli('--get', 'home_max')[1].strip() == '9')
 check('empty pin list accepted', cli('--set', 'pinned', '[]')[0] == 0)

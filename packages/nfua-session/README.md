@@ -23,11 +23,13 @@ install: any call without `--system` is a usage error, and `--destdir /` is refu
 | `usr/share/xsessions/nfua.desktop` | "NFUA OS", `Exec=startxfce4`, `DesktopNames=NFUA;XFCE` (LightDM: `XDG_CURRENT_DESKTOP=NFUA:XFCE`, `DESKTOP_SESSION=nfua`). The plain `xfce.desktop` stays as the second session. |
 | `etc/xdg/xdg-nfua/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml` | Failsafe session = `xfwm4` + `xfsettingsd` only (`Count=2`, the base file's clients 2-4 hidden); `LockCommand=nfua-lockscreen --lock`; `SaveOnExit` / `AutoSave` off (the residents start from autostart, a saved session would start them twice) |
 | `.../xfwm4.xml` | theme `NFUA-100` (the 100 % drawing; `NFUA` = 200 %, `NFUA-<percent>` the others, nfua-theme), title font `Liberation Sans Bold 9`, `wrap_windows` off + `tile_on_move` on (edge snapping), `use_compositing` off, `placement_mode` = `"center"` + `placement_ratio` = `100` (centered new windows) |
-| `.../xsettings.xml` | GTK theme `Arc-Dark`, cursor `NFUA-Cursors` 32 px, icon theme `Adwaita` (the image's), fonts by role: UI `Liberation Sans 10` (Q5), monospace `Cascadia Mono 10`; smoothing on, `hintslight` (the library's fresh-account default) |
+| `.../xsettings.xml` | GTK theme `Arc-Dark`, cursor `NFUA-Cursors` 32 px, icon theme `Adwaita` (the image's), fonts by role: UI `Liberation Sans 10` (Q5), monospace `Noto Mono 10`; smoothing on, `hintslight` (the library's fresh-account default); `/Gtk/EnablePrimaryPaste = false` (middle-click primary paste off by default) |
 | `.../accessibility.xml` | `/AccessXKeys`, `/StickyKeys`, `/SlowKeys`, `/BounceKeys`, `/MouseEmulation`, `/MouseKeys` all `false` by default (users can opt in via Settings → Accessibility) |
+| `.../keyboards.xml` | `/Default/Numlock = true` and `/Default/RestoreNumlock = true` so NumLock stays on across `xfsettingsd` startup (users can opt out via `~/.config/.../keyboards.xml`) |
 | `.../xfce4-keyboard-shortcuts.xml` | generated (K3, below) |
-| `etc/xdg/xdg-nfua/gtk-3.0/settings.ini` | `gtk-theme-name=Arc-Dark`, `gtk-icon-theme-name=Adwaita`, `gtk-font-name=Liberation Sans 10`, `gtk-cursor-theme-name=NFUA-Cursors`, `gtk-cursor-theme-size=32` |
-| `etc/xdg/xdg-nfua/qt6ct/qt6ct.conf` | `style=Fusion`, `icon_theme=Adwaita`, `standard_dialogs=xdgdesktopportal`, `Liberation Sans 10` / `Cascadia Mono 10`, `dialog_buttons_have_icons=false` |
+| `etc/fonts/conf.d/55-nfua-monospace.conf` | prefers `Noto Mono` (fallback `Liberation Mono`) for generic `monospace`, after `50-user.conf` / `51-local.conf` and before `60-latin.conf` so explicit user/app choices still win |
+| `etc/xdg/xdg-nfua/gtk-3.0/settings.ini` | `gtk-theme-name=Arc-Dark`, `gtk-icon-theme-name=Adwaita`, `gtk-font-name=Liberation Sans 10`, `gtk-cursor-theme-name=NFUA-Cursors`, `gtk-cursor-theme-size=32`, `gtk-enable-primary-paste=0` |
+| `etc/xdg/xdg-nfua/qt6ct/qt6ct.conf` | `style=Fusion`, `icon_theme=Adwaita`, `standard_dialogs=xdgdesktopportal`, `Liberation Sans 10` / `Noto Mono 10`, `dialog_buttons_have_icons=false` |
 | `etc/environment.d/50-nfua-editor.conf` | sets `EDITOR=${EDITOR:-micro}` and `VISUAL=${VISUAL:-micro}` for systemd user environments without overriding an existing value |
 | `etc/X11/Xsession.d/10nfua-xsession-helpers` | defines `OPTIONS` / `has_option()` from `OPTIONFILE` (`${OPTIONFILE}.d/*.conf`) when missing under `lightdm-session` (stops `has_option: command not found` in `30x11-common_xresources`, `75dbus_dbus-launch`, `90x11-common_ssh-agent`) |
 | `etc/xdg/xdg-nfua/xfce4/helpers.rc` | `FileManager=nfua-explorer` and `TerminalEmulator=nfua-terminal`: the helper ids of File Explorer and NFUA Terminal (nfua-explorer stages `/usr/share/xfce4/helpers/nfua-explorer.desktop`, nfua-terminal stages `/usr/share/xfce4/helpers/nfua-terminal.desktop`), so `exo-open --launch FileManager` / `TerminalEmulator` and `xfce4-mime-helper` open them instead of the base file's `thunar` / default terminal. Only these keys: the base `/etc/xdg/xfce4/helpers.rc` is read after it for the other choices; the account's own `~/.config/xfce4/helpers.rc` wins |
@@ -66,16 +68,23 @@ runs under a time limit and cannot stop the sign-in:
      theme as ours and leave the stock one). Proven by the suite: without the line the frame theme
      and the xfconfd folder checks fail;
    - `/usr/bin/nfua-scale-signin --sh` (python3-nfua-common: Qt factor per screen, cursor size,
-     `QT_FONT_DPI`, xsettings scaling factor / DPI / cursor size, the `NFUA-<percent>` frame theme).
-     Its output is `eval`ed only when the program exits 0 within 10 s and the text passes `sh -n`
-     (a syntax error inside `eval` would end the session wrapper). The account's environment
-     variables are not this hook's: nfua-sysprop ships its own `45nfua-sysprop-signin`.
+     `WINIT_X11_SCALE_FACTOR`, `QT_FONT_DPI`, xsettings scaling factor / DPI / cursor size, the
+     `NFUA-<percent>` frame theme). Its output is `eval`ed only when the program exits 0 within
+     10 s and the text passes `sh -n` (a syntax error inside `eval` would end the session wrapper),
+     and the non-empty scale variables (`QT_SCREEN_SCALE_FACTORS`, `XCURSOR_SIZE`,
+     `WINIT_X11_SCALE_FACTOR`, `QT_FONT_DPI`) are pushed to `dbus-update-activation-environment
+     --systemd` so D-Bus/systemd-activated apps (including Rust/`winit` apps) inherit them too. The
+     account's environment variables are not this hook's: nfua-sysprop ships its own
+     `45nfua-sysprop-signin`.
 2. `/usr/bin/nfua-filedialog-signin` (nfua-filedialog, `timeout 60`, output discarded): stops the
    portal units an earlier sign-in left running with its dead display, so D-Bus activation starts
    them fresh. It replaces the per-account `~/.xsessionrc` block of the development install.
-3. `/usr/libexec/nfua/nfua-session-start` (`timeout 30`): autologin keyring initialization (when
-   LightDM automatic sign-in is active and no default keyring exists yet) and the Low-RAM start set
-   (next section).
+3. `/usr/libexec/nfua/nfua-session-start` (`timeout 30`): disables XKB AccessX / Sticky / Slow /
+   Bounce keys directly via `libX11` `XkbChangeEnabledControls` (zero `xkbset` dependency,
+   respecting `/AccessXKeys = true`), turns NumLock on (`numlockx on` with direct `libX11`
+   `XkbLockModifiers` fallback, respecting `NFUA_NO_NUMLOCK=1` and `/Default/Numlock = false`),
+   autologin keyring initialization (when LightDM automatic sign-in is active and no default
+   keyring exists yet), and the Low-RAM start set (next section).
 
 Known limit: an xfconfd still running from an earlier plain Xfce sign-in of the same account (the
 user's systemd manager outlives a sign-out) keeps that session's folders; the scale step's writes

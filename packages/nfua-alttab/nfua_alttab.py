@@ -264,7 +264,7 @@ def icon_theme():
 
 def _daemon_types():
     from PyQt6.QtCore import QObject, QSocketNotifier, Qt, QTimer, pyqtSignal
-    from PyQt6.QtWidgets import QApplication
+    from PyQt6.QtWidgets import QApplication, QWidget
 
     import apps
     import panel as panelmod
@@ -317,6 +317,7 @@ def _daemon_types():
             self._retry_ms = 0             # the pending try's wait (0 = none pending)
             self._snap = None
             self._drain = False
+            self._grab_watchdog = None
             self.stats = {"opens": 0, "quick_taps": 0, "shown": 0, "cancelled": 0, "snapshots": 0,
                           "snap_assist": 0, "snap_assist_placed": 0, "started": time.time()}
             self.placed = (0, 0.0)         # (window we snapped ourselves, when): its own snap report is ours
@@ -345,11 +346,67 @@ def _daemon_types():
                 return self.lockwatch.is_locked() or lockwatch._lockscreen_marker_up(os.environ)
             return lockwatch.is_session_locked()
 
+        def _grab_active_desired(self):
+            """True only when Switcher or Task View is open and legitimately owns keyboard input."""
+            return self.session is not None or bool(getattr(getattr(self, "tv", None), "is_open", False))
+
+        def ensure_ungrabbed(self, force=False, why=""):
+            """Invariant check: whenever Switcher and Task View are both closed, ensure neither our
+            Xlib connection nor Qt holds an active or frozen keyboard grab."""
+            if self._grab_active_desired():
+                return False
+            released = False
+            try:
+                grabber = QWidget.keyboardGrabber()
+                if grabber is not None:
+                    grabber.releaseKeyboard()
+                    released = True
+            except Exception:                      # noqa: BLE001
+                pass
+            x_grabbed = bool(getattr(self.x, "keyboard_grabbed", False))
+            if force or x_grabbed or released:
+                if x_grabbed and why:
+                    log("grab watchdog (%s): releasing leaked keyboard grab" % why)
+                try:
+                    self.x.ungrab_keyboard()
+                except Exception:                  # noqa: BLE001
+                    pass
+                released = True
+            return released
+
+        def _schedule_grab_watchdog(self):
+            """One-shot post-close safety check (50 ms): confirms no keyboard grab survived
+            dismissal without creating any periodic wake-ups while idle."""
+            if getattr(self, "_grab_watchdog", None) is not None:
+                try:
+                    self._grab_watchdog.stop()
+                    self._grab_watchdog.deleteLater()
+                except RuntimeError:
+                    pass
+                self._grab_watchdog = None
+            if hasattr(self, "_once") and callable(self._once):
+                self._grab_watchdog = self._once(50, self._on_grab_watchdog)
+
+        def _on_grab_watchdog(self):
+            w = getattr(self, "_grab_watchdog", None)
+            self._grab_watchdog = None
+            if w is not None:
+                try:
+                    w.deleteLater()
+                except RuntimeError:
+                    pass
+            if not self._grab_active_desired():
+                self.ensure_ungrabbed(force=True, why="post-close")
+
         def _on_lock(self, _reason=""):
-            self.tv.close()
-            self.cancel()
-            self.x.ungrab_keyboard()
-            self.x.flush()
+            try:
+                self.tv.close()
+            finally:
+                try:
+                    self.cancel()
+                finally:
+                    self.x.ungrab_keyboard()
+                    self.x.flush()
 
         # ---- keys ------------------------------------------------------------------------
         def grab_keys(self):
@@ -470,39 +527,45 @@ def _daemon_types():
 
         def pump(self):
             x = self.x
-            for ev in x.events():
-                try:
-                    t = ev.type
-                    if t == KEY_PRESS or t == KEY_RELEASE:
-                        self.key(ev.xkey.keycode, ev.xkey.state, ev.xkey.time, t == KEY_PRESS)
-                    elif t == PROPERTY_NOTIFY:
-                        if ev.xproperty.window != x.root:
-                            continue
-                        if ev.xproperty.atom == self.windows.a_active:
-                            self.active_changed()
-                            self.snap_active_changed()
-                            self.tv.active_changed()
-                        elif ev.xproperty.atom == self.windows.a_clients:
-                            alive = self.windows.prune()        # ids of closed windows get reused
-                            self.thumbs.prune(alive)
-                            self.icons.prune(alive)
-                            if self.session and self.session.shown:
-                                self.reflow()
-                            self.tv.windows_changed()
-                        elif ev.xproperty.atom in self.desk_atoms:
-                            self.tv.desktops_changed()
-                        elif ev.xproperty.atom == self.a_wm_check and not self.grab_ok:
-                            self.regrab()                       # a new window manager may have let go
-                    elif t in (CONFIGURE_NOTIFY, UNMAP_NOTIFY, DESTROY_NOTIFY):
-                        self.snap_frame_event(ev.xany.window, t)
-                    elif t == MAPPING_NOTIFY:
-                        x.refresh_mapping(ev)
-                        self.regrab()
-                    elif x.damage_event is not None and t == x.damage_event:
-                        self.thumbs.damaged(ev.xdamage.drawable)
-                except Exception:                  # noqa: BLE001
-                    import traceback
-                    log("event error:", traceback.format_exc())
+            had_error = False
+            try:
+                for ev in x.events():
+                    try:
+                        t = ev.type
+                        if t == KEY_PRESS or t == KEY_RELEASE:
+                            self.key(ev.xkey.keycode, ev.xkey.state, ev.xkey.time, t == KEY_PRESS)
+                        elif t == PROPERTY_NOTIFY:
+                            if ev.xproperty.window != x.root:
+                                continue
+                            if ev.xproperty.atom == self.windows.a_active:
+                                self.active_changed()
+                                self.snap_active_changed()
+                                self.tv.active_changed()
+                            elif ev.xproperty.atom == self.windows.a_clients:
+                                alive = self.windows.prune()        # ids of closed windows get reused
+                                self.thumbs.prune(alive)
+                                self.icons.prune(alive)
+                                if self.session and self.session.shown:
+                                    self.reflow()
+                                self.tv.windows_changed()
+                            elif ev.xproperty.atom in self.desk_atoms:
+                                self.tv.desktops_changed()
+                            elif ev.xproperty.atom == self.a_wm_check and not self.grab_ok:
+                                self.regrab()                       # a new window manager may have let go
+                        elif t in (CONFIGURE_NOTIFY, UNMAP_NOTIFY, DESTROY_NOTIFY):
+                            self.snap_frame_event(ev.xany.window, t)
+                        elif t == MAPPING_NOTIFY:
+                            x.refresh_mapping(ev)
+                            self.regrab()
+                        elif x.damage_event is not None and t == x.damage_event:
+                            self.thumbs.damaged(ev.xdamage.drawable)
+                    except Exception:                  # noqa: BLE001
+                        had_error = True
+                        import traceback
+                        log("event error:", traceback.format_exc())
+            finally:
+                if not self._grab_active_desired():
+                    self.ensure_ungrabbed(force=had_error, why="pump-finally")
 
         def key(self, code, state, when, press):
             if self.tv.is_open:
@@ -511,11 +574,17 @@ def _daemon_types():
                 return
             s = self.session
             if s is None:
-                if press and code == self.tab and self.super_mask and state & self.super_mask \
-                        and not state & MOD1:
-                    self.tv.open(when, "Win+Tab")
-                elif press and code == self.tab and state & MOD1:
-                    self.begin(bool(state & SHIFT), bool(state & CONTROL), when)
+                try:
+                    if press and code == self.tab and self.super_mask and state & self.super_mask \
+                            and not state & MOD1:
+                        self.tv.open(when, "Win+Tab")
+                    elif press and code == self.tab and state & MOD1:
+                        self.begin(bool(state & SHIFT), bool(state & CONTROL), when)
+                finally:
+                    # A KeyPress arriving while idle came from a passive XGrabKey activation;
+                    # if neither Switcher nor Task View opened, release the grab at once.
+                    if not self._grab_active_desired():
+                        self.ensure_ungrabbed(force=press, why="idle-key")
                 return
             s.time = when
             if not press:
@@ -546,43 +615,66 @@ def _daemon_types():
         def begin(self, back, sticky, when):
             t0 = time.perf_counter()
             if self.tv.is_open or self.is_locked():
+                if not self.tv.is_open:
+                    self.ensure_ungrabbed(force=True, why="begin-locked")
                 return
             wins = self.windows.list(self.cfg["this_workspace_only"])
             if not wins:
+                self.ensure_ungrabbed(force=True, why="begin-empty")
                 return
             s = self.session = Session()
-            s.t_press, s.time, s.wins = t0, when, wins
-            n = len(wins)
-            front = wins[0].xid == self.windows.active
-            s.sel = (n - 1) if back else (1 if front and n > 1 else 0)
-            s.grabbed = self.x.grab_keyboard(when, int(self.panel.winId()))
-            s.sticky = sticky and self.cfg["sticky"] and s.grabbed
-            self.stats["opens"] += 1
-            s.timers.append(self._every(25, self._poll))
-            s.t_ready = time.perf_counter()
-            if s.sticky or self.cfg["show_delay_ms"] <= 0:
-                self.show()
-            else:
-                s.timers.append(self._once(self.cfg["show_delay_ms"], self._show_timer))
+            try:
+                s.t_press, s.time, s.wins = t0, when, wins
+                n = len(wins)
+                front = wins[0].xid == self.windows.active
+                s.sel = (n - 1) if back else (1 if front and n > 1 else 0)
+                s.grabbed = self.x.grab_keyboard(when, int(self.panel.winId()))
+                s.sticky = sticky and self.cfg["sticky"] and s.grabbed
+                self.stats["opens"] += 1
+                s.timers.append(self._every(25, self._poll))
+                s.t_ready = time.perf_counter()
+                if s.sticky or self.cfg["show_delay_ms"] <= 0:
+                    self.show()
+                else:
+                    s.timers.append(self._once(self.cfg["show_delay_ms"], self._show_timer))
+            except Exception:                      # noqa: BLE001
+                import traceback
+                log("begin error:", traceback.format_exc())
+                self.cancel()
 
         def _poll(self):
             """Safety net while a switch is on: Alt is up but we saw no release (the keyboard grab
             was refused or lost) -> switch now."""
-            s = self.session
-            if s is None:
+            try:
+                s = self.session
+                if s is None:
+                    self.ensure_ungrabbed(why="poll-idle")
+                    return False
+                self.pump()
+                s = self.session
+                if s is None:
+                    self.ensure_ungrabbed(why="poll-after-pump")
+                    return False
+                if not s.sticky and not (self.x.keys_down() & self.alt_codes):
+                    self.commit()
+                    return False
+                return True
+            except Exception:                      # noqa: BLE001
+                import traceback
+                log("poll error:", traceback.format_exc())
+                self.cancel()
                 return False
-            self.pump()
-            s = self.session
-            if s is None:
-                return False
-            if not s.sticky and not (self.x.keys_down() & self.alt_codes):
-                self.commit()
-                return False
-            return True
 
         def _show_timer(self):
-            if self.session is not None and not self.session.shown:
-                self.show()
+            try:
+                if self.session is not None and not self.session.shown:
+                    self.show()
+                elif self.session is None:
+                    self.ensure_ungrabbed(why="show-timer-idle")
+            except Exception:                      # noqa: BLE001
+                import traceback
+                log("show timer error:", traceback.format_exc())
+                self.cancel()
 
         def _watch_candidates(self, wins, tiles=None):
             """Shown window tiles that need live Composite redirect (skipping fullscreen/bypass/minimized,
@@ -602,33 +694,49 @@ def _daemon_types():
 
         def show(self):
             s = self.session
+            if s is None:
+                self.ensure_ungrabbed(why="show-no-session")
+                return
             if self.is_locked():
                 self.cancel()
                 return
-            s.shown = True
-            s.t_show = time.perf_counter()
-            self.stats["shown"] += 1
-            self.thumbs.spent, self.thumbs.captures = 0.0, 0
-            alive = {w.xid for w in s.wins}
-            self.thumbs.prune(alive)
-            self.icons.prune(alive)
-            self.panel.set_tiles(s.wins, s.sel, s.snap["free"] if s.snap else None)
-            if not s.snap and s.wins[0].xid == self.windows.active and s.wins[0].mapped:
-                w0 = s.wins[0]
-                need_snap = w0.xid not in self.thumbs.cache or (
-                    not w0.fullscreen and not w0.bypass and not (self.cfg["live"] and self.thumbs.live)
-                )
-                if need_snap:
-                    self.thumbs.snapshot(w0, *self.panel.thumb_box(0))      # it is in front: read it as shown
-            self.panel.on_first_paint = self._first_paint
-            self.panel.show()
-            if s.grabbed:
-                QApplication.sync()
-                s.grabbed = self.x.grab_keyboard(0, int(self.panel.winId()))
-            if self.cfg["live"] and self.thumbs.live:
-                s.queue = self._watch_candidates(s.wins, self.panel.tiles)
-                s.timers.append(self._every(16, self._live))
-            self.drain_soon()
+            try:
+                s.shown = True
+                s.t_show = time.perf_counter()
+                self.stats["shown"] += 1
+                self.thumbs.spent, self.thumbs.captures = 0.0, 0
+                alive = {w.xid for w in s.wins}
+                self.thumbs.prune(alive)
+                self.icons.prune(alive)
+                self.panel.set_tiles(s.wins, s.sel, s.snap["free"] if s.snap else None)
+                if not s.snap and s.wins and s.wins[0].xid == self.windows.active and s.wins[0].mapped:
+                    w0 = s.wins[0]
+                    need_snap = w0.xid not in self.thumbs.cache or (
+                        not w0.fullscreen and not w0.bypass and not (self.cfg["live"] and self.thumbs.live)
+                    )
+                    if need_snap:
+                        self.thumbs.snapshot(w0, *self.panel.thumb_box(0))      # it is in front: read it as shown
+                self.panel.on_first_paint = self._first_paint
+                self.panel.show()
+                if self.session is not s:
+                    self.panel.hide()
+                    self.ensure_ungrabbed(force=True, why="show-raced")
+                    return
+                if s.grabbed:
+                    QApplication.sync()
+                    if self.session is not s or self.is_locked():
+                        self.cancel()
+                        return
+                    regrab_ok = self.x.grab_keyboard(0, int(self.panel.winId()))
+                    s.grabbed = regrab_ok or bool(getattr(self.x, "keyboard_grabbed", False))
+                if self.cfg["live"] and self.thumbs.live:
+                    s.queue = self._watch_candidates(s.wins, self.panel.tiles)
+                    s.timers.append(self._every(16, self._live))
+                self.drain_soon()
+            except Exception:                      # noqa: BLE001
+                import traceback
+                log("show error:", traceback.format_exc())
+                self.cancel()
 
         def _first_paint(self):
             QTimer.singleShot(0, self._on_screen)
@@ -647,26 +755,38 @@ def _daemon_types():
         def _live(self):
             """While the panel shows: start watching windows (a few per tick), refresh the pictures
             of the ones that drew something."""
-            s = self.session
-            if s is None or not s.shown:
-                return False
-            t0 = time.perf_counter()
-            while s.queue and time.perf_counter() - t0 < 0.004:
-                self.thumbs.watch(s.queue.pop(0))
-            self.pump()
-            s = self.session
-            if s is None or not s.shown:
-                return False
-            due = set(self.thumbs.due(time.monotonic()))
-            if due:
-                interval = 1.0 / self.cfg["live_fps"]
-                for i, w in enumerate(s.wins):
-                    if w.xid in due:
-                        if self.thumbs.capture(w, *self.panel.thumb_box(i), interval):
-                            self.panel.redraw_tile(i)
-                        if time.perf_counter() - t0 > 0.006:
-                            break
-            return True
+            try:
+                s = self.session
+                if s is None or not s.shown:
+                    if s is None:
+                        self.ensure_ungrabbed(why="live-idle")
+                    return False
+                t0 = time.perf_counter()
+                while s.queue and time.perf_counter() - t0 < 0.004:
+                    self.thumbs.watch(s.queue.pop(0))
+                self.pump()
+                s = self.session
+                if s is None or not s.shown:
+                    if s is None:
+                        self.ensure_ungrabbed(why="live-after-pump")
+                    return False
+                due = set(self.thumbs.due(time.monotonic()))
+                if due:
+                    interval = 1.0 / self.cfg["live_fps"]
+                    for i, w in enumerate(s.wins):
+                        if w.xid in due:
+                            if self.thumbs.capture(w, *self.panel.thumb_box(i), interval):
+                                self.panel.redraw_tile(i)
+                            if time.perf_counter() - t0 > 0.006:
+                                break
+                return True
+            except Exception:                      # noqa: BLE001
+                import traceback
+                log("live error:", traceback.format_exc())
+                if self.session is None:
+                    self.ensure_ungrabbed(why="live-error")
+                    return False
+                return True
 
         def select(self, i):
             s = self.session
@@ -675,10 +795,14 @@ def _daemon_types():
                 self.panel.select(s.sel)
 
         def step(self, d):
-            self.select(self.session.sel + d)
+            s = self.session
+            if s and s.wins:
+                self.select(s.sel + d)
 
         def step_row(self, d):
             s = self.session
+            if s is None or not s.wins:
+                return
             tiles = self.panel.tiles if s.shown else None
             if not tiles or len(tiles) != len(s.wins):
                 return self.step(d)
@@ -694,34 +818,59 @@ def _daemon_types():
 
         def end(self):
             s, self.session = self.session, None
-            for t in s.timers:
-                t.stop()
-                t.deleteLater()
-            self.x.ungrab_keyboard()
-            if s.snap:
-                self.x.select_input(s.snap["frame"], 0)
-            if s.shown:
-                ox, oy = self.panel.origin
-                pw, ph = self.panel.size_l[0] * self.panel.s, self.panel.size_l[1] * self.panel.s
-                self.panel.hide()
-                QApplication.sync()
-                self.panel.hover, self.panel.hover_close = -1, False
-                self.last["captures"] = self.thumbs.captures
-                self.last["capture_ms_total"] = round(self.thumbs.spent * 1000, 2)
-                self.last["open_ms"] = round((time.perf_counter() - s.t_show) * 1000)
-                self.thumbs.release()
-                if pw > 0 and ph > 0:
-                    self.x.clear_root_area(ox, oy, pw, ph)
-                    self.x.sync()
-            self.x.flush()
-            return s
+            ungrabbed = False
+            try:
+                if s is None:
+                    return None
+                for t in list(s.timers):
+                    try:
+                        t.stop()
+                        t.deleteLater()
+                    except RuntimeError:
+                        pass
+                s.timers.clear()
+                self.x.ungrab_keyboard()
+                ungrabbed = True
+                s.grabbed = False
+                if s.snap:
+                    self.x.select_input(s.snap["frame"], 0)
+                if s.shown:
+                    ox, oy = self.panel.origin
+                    pw, ph = self.panel.size_l[0] * self.panel.s, self.panel.size_l[1] * self.panel.s
+                    try:
+                        self.panel.hide()
+                        QApplication.sync()
+                    finally:
+                        self.panel.hover, self.panel.hover_close = -1, False
+                        self.last["captures"] = self.thumbs.captures
+                        self.last["capture_ms_total"] = round(self.thumbs.spent * 1000, 2)
+                        self.last["open_ms"] = round((time.perf_counter() - s.t_show) * 1000)
+                        self.thumbs.release()
+                    if pw > 0 and ph > 0:
+                        self.x.clear_root_area(ox, oy, pw, ph)
+                        self.x.sync()
+                self.x.flush()
+                return s
+            finally:
+                tv_open = bool(getattr(getattr(self, "tv", None), "is_open", False))
+                if not ungrabbed and not tv_open:
+                    try:
+                        self.x.ungrab_keyboard()
+                    except Exception:              # noqa: BLE001
+                        pass
+                if hasattr(self, "_schedule_grab_watchdog"):
+                    self._schedule_grab_watchdog()
 
         def commit(self, index=None):
             s = self.session
             if s is None:
+                self.ensure_ungrabbed(why="commit-no-session")
                 return
-            target = s.wins[s.sel if index is None else index] if s.wins else None
-            self.end()
+            try:
+                idx = s.sel if index is None else index
+                target = s.wins[idx] if (s.wins and 0 <= idx < len(s.wins)) else None
+            finally:
+                self.end()
             if s.snap:
                 if target is not None:
                     self.snap_place(target, s.snap, s.time)
@@ -738,6 +887,8 @@ def _daemon_types():
                 self.end()
                 self.stats["cancelled"] += 1
                 self.drain_soon()
+            else:
+                self.ensure_ungrabbed(force=True, why="cancel-idle")
 
         def close_tile(self, i):
             s = self.session
@@ -754,7 +905,9 @@ def _daemon_types():
         def reflow(self):
             """The window list changed while the panel shows: drop closed windows, add new ones."""
             s = self.session
-            sel_xid = s.wins[s.sel].xid if s.wins else 0
+            if s is None:
+                return
+            sel_xid = s.wins[s.sel].xid if (s.wins and 0 <= s.sel < len(s.wins)) else 0
             old = [w.xid for w in s.wins]
             now = {w.xid: w for w in (self.snap_candidates(s.snap["xid"]) if s.snap
                                       else self.windows.list(self.cfg["this_workspace_only"]))}
@@ -860,16 +1013,24 @@ def _daemon_types():
             if not wins:
                 return {"shown": False, "why": "alone"}
             s = self.session = Session()
-            s.t_press = time.perf_counter()
-            s.wins, s.sel, s.sticky = wins, 0, True
-            s.snap = {"xid": xid, "frame": frame, "area": area, "free": free, "wa": wa}
-            s.grabbed = self.x.grab_keyboard(0, int(self.panel.winId()))
-            self.x.select_input(frame, STRUCTURE_NOTIFY_MASK)
-            s.t_ready = time.perf_counter()
-            self.stats["snap_assist"] += 1
-            log("snap assist: %#x %s -> picker at %s, %d windows" % (xid, area, free, len(wins)))
-            self.show()
-            return {"shown": True, "free": free, "windows": len(wins)}
+            try:
+                s.t_press = time.perf_counter()
+                s.wins, s.sel, s.sticky = wins, 0, True
+                s.snap = {"xid": xid, "frame": frame, "area": area, "free": free, "wa": wa}
+                s.grabbed = self.x.grab_keyboard(0, int(self.panel.winId()))
+                self.x.select_input(frame, STRUCTURE_NOTIFY_MASK)
+                s.t_ready = time.perf_counter()
+                self.stats["snap_assist"] += 1
+                log("snap assist: %#x %s -> picker at %s, %d windows" % (xid, area, free, len(wins)))
+                self.show()
+                if self.session is None:
+                    return {"shown": False, "why": "cancelled"}
+                return {"shown": True, "free": free, "windows": len(wins)}
+            except Exception:                      # noqa: BLE001
+                import traceback
+                log("snap assist error:", traceback.format_exc())
+                self.cancel()
+                return {"shown": False, "why": "error"}
 
         def snap_active_changed(self):
             s = self.session
@@ -952,9 +1113,12 @@ def _daemon_types():
         # ---- control socket --------------------------------------------------------------------
         def status(self):
             s = self.session
+            if s is None and not self.tv.is_open and getattr(self.x, "keyboard_grabbed", False):
+                self.ensure_ungrabbed(force=True, why="status-invariant")
             return {"pid": os.getpid(), "display": display_name(), "grab": self.grab_ok,
                     "grab_retry": {"tries": self._retry_n, "next_ms": self._retry_ms if self._retry is not None else 0},
                     "sticky_grab": self.sticky_ok, "open": s is not None, "shown": bool(s and s.shown),
+                    "keyboard_grabbed": bool(getattr(self.x, "keyboard_grabbed", False)),
                     "live_thumbnails": bool(self.cfg["live"] and self.thumbs.live), "scale": self.scale,
                     "redirected_now": len(self.thumbs.watched), "cached_pictures": len(self.thumbs.cache),
                     "last": self.last, "stats": self.stats, "x_errors": xmod.X.errors,
@@ -1025,9 +1189,14 @@ def _daemon_types():
             return {"error": "unknown command"}
 
         def reload(self):
-            self.tv.close()
-            if self.session is not None:
-                self.end()
+            try:
+                self.tv.close()
+            finally:
+                try:
+                    if self.session is not None:
+                        self.end()
+                finally:
+                    self.ensure_ungrabbed(force=True, why="reload")
             self.cfg.clear()
             self.cfg.update(load_config())
             self.scale = self.panel.s = desktop_scale(self.cfg)
@@ -1040,16 +1209,21 @@ def _daemon_types():
             self.reload()
 
         def quit(self):
-            self.tv.close()
-            self.tv.forget_state()
-            if self.session is not None:
-                self.end()
-            if getattr(self, "lockwatch", None) is not None:
-                self.lockwatch.close()
-            for code, mods in self.grabs + self.tv_grabs:
-                self.x.ungrab_key(code, mods)
-            self.x.sync()
-            self._app.quit()
+            try:
+                self.tv.close()
+                self.tv.forget_state()
+            finally:
+                try:
+                    if self.session is not None:
+                        self.end()
+                finally:
+                    self.x.ungrab_keyboard()
+                    if getattr(self, "lockwatch", None) is not None:
+                        self.lockwatch.close()
+                    for code, mods in self.grabs + self.tv_grabs:
+                        self.x.ungrab_key(code, mods)
+                    self.x.sync()
+                    self._app.quit()
 
     return Session, Switcher
 
@@ -1094,7 +1268,12 @@ def daemon():
         t.setInterval(ms)
 
         def tick():
-            if fn() is False:
+            try:
+                if fn() is False:
+                    t.stop()
+            except Exception:                      # noqa: BLE001
+                import traceback
+                log("timer error:", traceback.format_exc())
                 t.stop()
         t.timeout.connect(tick)
         t.start()

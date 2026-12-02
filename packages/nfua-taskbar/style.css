@@ -108,6 +108,7 @@
 @define-color search_text    #d0d0d0;
 @define-color badge_bg       #0078d4;
 @define-color badge_text     #ffffff;
+@define-color wall_amber     #f59e0b;
 @define-color w11_bg         #1c1c1c;
 @define-color w11_edge       #2e2e2e;
 @define-color w11_hover      #2d2d2d;
@@ -230,6 +231,19 @@
 .bar .task.launching { background-color: @hover_bg; }
 .bar .task.drop { background-color: @run_hover; }
 .bar .task.dragging { background-color: @run_hover; }
+/* Taskbar Wall (R25): vanished window whose process is still alive (dimmed icon + amber dot) */
+.bar .task.withdrawn { background-color: transparent; }
+.bar .task.withdrawn:hover { background-color: @hover_bg; }
+.bar .task.withdrawn:active { background-color: @press_bg; }
+.bar .task.withdrawn image { opacity: 0.55; }
+.bar .task.withdrawn .tasklabel { opacity: 0.65; }
+.bar .task .wall-dot {
+    background-color: @wall_amber;
+    border: 1px solid @bar_bg;
+    border-radius: 999px;
+    min-width: 6px;
+    min-height: 6px;
+}
 /* Classic "several windows" mark (M-90 / M-140): two stacked window cards (subtle front card
    tint + 2 px @bar_bg gap + 3 px shaded right edge + notched indicator bar) across all 4 edges,
    Dark/Light and Accent bars (GTK3 paints box-shadow layers bottom-to-top) */
@@ -379,7 +393,9 @@
 .bar.w11 .task, .bar.w11 .task:hover, .bar.w11 .task:active, .bar.w11 .task.running, .bar.w11 .task.running:hover,
 .bar.w11 .task.running:active, .bar.w11 .task.active, .bar.w11 .task.active:hover, .bar.w11 .task.active:active,
 .bar.w11 .task.attention, .bar.w11 .task.attention.flash-off, .bar.w11 .task.launching, .bar.w11 .task.drop,
-.bar.w11 .task.dragging { background-color: transparent; background-image: none; }
+.bar.w11 .task.dragging, .bar.w11 .task.withdrawn, .bar.w11 .task.withdrawn:hover,
+.bar.w11 .task.withdrawn:active { background-color: transparent; background-image: none; }
+.bar.w11 .task .wall-dot { border-color: @w11_bg; }
 /* the ^ arrow IS the part's background picture: it stays in every state (the reset above takes
    hover / press pictures away from the other parts; 2026-11-20: the arrow vanished on hover) */
 .bar.w11 .chevron, .bar.w11 .chevron:hover, .bar.w11 .chevron:active, .bar.w11 .chevron.attention {

@@ -19,6 +19,7 @@ import config as C  # noqa: E402
 
 MODES = ("", "picture", "color", "slideshow")
 STYLES = ("fill", "fit", "stretch", "center", "tile", "span")
+HUE_SHIFT_MODES = ("off", "slow", "medium", "fast")
 
 
 def _folder(v):
@@ -85,6 +86,8 @@ KEYS = {
                                               "Background = Picture", takes="picture file path or \"\""),
     "wallpaper.color": cli.Custom("#000000", _color, "Background colour (around / behind the picture)",
                                   takes="#rrggbb"),
+    "wallpaper_hue_shift": cli.Word("off", HUE_SHIFT_MODES,
+                                    "Ambient wallpaper hue shift (off, slow ~5 min, medium ~2 min, fast ~1 min)"),
     "icon_size": cli.Num(48, 8, 512, "Desktop icon size in logical px (32 small, 48 medium, 96 large)"),
     "label.font": cli.Text("", "Font of the icon names (\"\" = the shell's interface font)", max=100),
     "label.size_pt": cli.Num(9.375, 4, 40, "Size of the icon names in points"),

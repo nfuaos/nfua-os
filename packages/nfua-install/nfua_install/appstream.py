@@ -149,6 +149,21 @@ def build(paths=None):
     return ix
 
 
+def cached_index():
+    """Return the cached AppStream index if already built and current, else {} (never parses DEP-11 files)."""
+    paths = files()
+    stamp = _stamp(paths)
+    cf = _cache_file()
+    try:
+        with open(cf, encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("format") == FORMAT and d.get("stamp") == stamp and d.get("root") == aptread.root():
+            return d["index"]
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
 def index(use_cache=True):
     """{package: component} for the current package lists (cached; rebuilt after a list changed)."""
     paths = files()

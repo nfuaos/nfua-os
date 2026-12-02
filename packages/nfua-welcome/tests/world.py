@@ -34,7 +34,8 @@ def check_harness():
 
 
 REAL_FILES = (".config/xfce4/xfconf/xfce-perchannel-xml/keyboard-layout.xml",
-              ".config/nfua/shell/theme.json", ".config/nfua/shell/icons.json")
+              ".config/nfua/shell/theme.json", ".config/nfua/shell/icons.json",
+              ".config/nfua/settings/config.json", ".config/nfua/startmenu/config.json")
 REAL_DIRS = (".config/nfua/studio", ".local/share/nfua/studio", ".local/state/nfua/studio",
              ".config/nfua/welcome", ".local/state/nfua/welcome")
 SYSTEM_FILES = ("/etc/default/keyboard", "/etc/X11/xorg.conf.d/00-keyboard.conf")
@@ -75,8 +76,8 @@ def fingerprint():
 
 
 class World:
-    def __init__(self, xkb=None, xfconf=None, shortcuts=None, studio=None, explorer=None, frames=None,
-                 install=None, select=False, catalog=None, gaming=None, ge_proton=None, desktops=None,
+    def __init__(self, xkb=None, xfconf=None, shortcuts=None, studio=None, startmenu=None, explorer=None, settings=None,
+                 frames=None, install=None, select=False, catalog=None, gaming=None, ge_proton=None, desktops=None,
                  autostart=None, procs=None, programs=None, system_keyboard=None,
                  locale1=None, network=None, restore=None, gpus=None, secure_boot=None):
         check_harness()
@@ -107,8 +108,12 @@ class World:
             self.write("xfconf-xfce4-keyboard-shortcuts.json", shortcuts)
         if studio is not None:
             self.write("studio.json", studio)
+        if startmenu is not None:
+            self.write("startmenu.json", startmenu)
         if explorer is not None:
             self.write("explorer.json", explorer)
+        if settings is not None:
+            self.write("settings.json", settings)
         if frames is not None:
             self.write("frames.json", frames)
         if install is not None:

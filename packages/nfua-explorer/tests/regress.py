@@ -293,7 +293,7 @@ check('previews in memory: bounded per view, least recently shown dropped first 
 for _t in ('cleannames_test.py', 'keys_test.py', 'displaywait_test.py', 'injection_test.py',
            'menulook_test.py', 'b2fixes_test.py', 'fit1366_test.py', 'system_stage_test.py',
            'mount_fence_test.py', 'wave_c2_test.py', 'beta1_test.py', 'folder_media_test.py',
-           'wave_a4_test.py'):
+           'wave_a4_test.py', 'appimage_test.py', 'resolve_convert_test.py', 'encrypted_drives_test.py'):
     _r = _sp.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), _t)],
                  capture_output=True, text=True, timeout=600)
     check('%s (%s)' % (_t, (_r.stdout.strip().splitlines() or ['no output'])[-1]), _r.returncode == 0,

@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (QAbstractItemDelegate, QAbstractItemView, QApplicat
 
 import bridge
 import config as C
+import hueshift as HS
 import labels
 import launchers
 import layout as L
@@ -254,11 +255,15 @@ class DesktopView(QAbstractItemView):
         self._pix = {}                         # (id, icon key, size) -> QPixmap
         self._icons = {}                       # launcher Icon= value -> QIcon
         self._wall = None                      # QPixmap of the wallpaper (None = plain colour)
+        self._wall_orig = None                 # unmodified QPixmap (restored when hue shift turns off)
         self._wall_key = None
         self._wall_gen = 0
         self._slide_image = ""                 # the slideshow's picture now ("" = none yet)
         self.slides = SS.Slideshow(self)
         self.slides.changed.connect(self._slide_changed)
+        self.hue_shift = HS.HueShiftController(self)
+        self.hue_shift.frameReady.connect(self._hue_frame_ready)
+        self.hue_shift.restoreOriginal.connect(self._restore_original_wallpaper)
         self._hover = None
         self._kbd_focus = False
         self._anchor = None
@@ -388,6 +393,7 @@ class DesktopView(QAbstractItemView):
         for it in self.items.values():
             it.lines = it.lines_sel = None
         self.slides.apply(self.cfg["wallpaper"])
+        self.hue_shift.set_mode(self.cfg.get("wallpaper_hue_shift", "off"))
         if not first:
             self.apply_geometry()
             self.host.reload_timer.start(0)
@@ -804,19 +810,37 @@ class DesktopView(QAbstractItemView):
             return self._slide_image
         return (wp.get("image") or "") if mode == "picture" else ""
 
+    def _hue_frame_ready(self, img, dpr, _angle):
+        if img is None or img.isNull() or self._wall_orig is None:
+            return
+        pm = QPixmap.fromImage(img)
+        pm.setDevicePixelRatio(dpr)
+        self._wall = pm
+        self.viewport().update()
+
+    def _restore_original_wallpaper(self):
+        if self._wall is not self._wall_orig:
+            self._wall = self._wall_orig
+            self.viewport().update()
+
     def load_wallpaper(self):
         wp = self.cfg["wallpaper"]
         dpr = self.devicePixelRatioF()
         size = QSize(int(round(self.width() * dpr)), int(round(self.height() * dpr)))
         key = (self.wallpaper_image(), wp.get("style"), wp.get("color"), size.width(), size.height())
         if key == self._wall_key:
+            if self.hue_shift.needs_source() and self._wall_orig is not None:
+                self.hue_shift.set_source(self._wall_orig.toImage(), dpr=dpr)
             return
         self._wall_key = key
         self._wall_gen += 1
         gen = self._wall_gen
+        self.hue_shift.invalidate_base()
         image, style, color = key[0], key[1], key[2] or "#000000"
         if not image:
             self._wall = None
+            self._wall_orig = None
+            self.hue_shift.set_source(None)
             self.viewport().update()
             return
         origin = self.geometry().topLeft()
@@ -832,10 +856,14 @@ class DesktopView(QAbstractItemView):
                 if isinstance(img, Exception):
                     bridge.log("wallpaper: %r" % (img,))
                 self._wall = None
+                self._wall_orig = None
+                self.hue_shift.set_source(None)
             else:
                 pm = QPixmap.fromImage(img)
                 pm.setDevicePixelRatio(dpr)
+                self._wall_orig = pm
                 self._wall = pm
+                self.hue_shift.set_source(img, dpr=dpr)
             self.viewport().update()
         core.run_async(lambda: WP.compose(image, style, color, size, screens), ready, thumbs=True)
 
@@ -2117,6 +2145,8 @@ class DesktopView(QAbstractItemView):
                 "scale": dpr, "editing": self.state() == QAbstractItemView.State.EditingState,
                 "wallpaper": dict(self.cfg["wallpaper"], loaded=self._wall is not None,
                                   shown=self.wallpaper_image(), mode_in_force=SS.mode_of(self.cfg["wallpaper"]),
-                                  slideshow_now=self.slides.status()),
+                                  slideshow_now=self.slides.status(),
+                                  hue_shift=self.hue_shift.status()),
+                "hue_shift": self.hue_shift.status(),
                 "auto_arrange": bool(self.cfg.get("auto_arrange")), "align_to_grid": bool(self.cfg.get("align_to_grid")),
                 "sort": list(self.cfg["sort"]), "twins": dict(self.twins), "active": self.isActiveWindow()}

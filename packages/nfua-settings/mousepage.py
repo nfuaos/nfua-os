@@ -106,6 +106,20 @@ class MouseWidget(QWidget):
         lay.addWidget(self._label("Always on here: the X server sends the wheel to the window under the pointer; "
                                   "there is no switch for it.", "lock"))
 
+        lay.addSpacing(18)
+        lay.addWidget(self._label("Middle-click paste"))
+        row = QHBoxLayout()
+        self.primary_paste = appmod.Toggle()
+        self.primary_paste.setAccessibleName("Middle-click paste")
+        self.primary_paste.toggled.connect(lambda on: self._set({"primary_paste": bool(on)}))
+        self.primary_paste_text = QLabel("")
+        row.addWidget(self.primary_paste)
+        row.addSpacing(12)
+        row.addWidget(self.primary_paste_text)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addWidget(self._label("Paste highlighted text when clicking the middle mouse button", "dim"))
+
         lay.addSpacing(10)
         self.message = self._label("", "ok")
         lay.addWidget(self.message)
@@ -118,8 +132,9 @@ class MouseWidget(QWidget):
         lay.addWidget(self.more_link, 0, Qt.AlignmentFlag.AlignLeft)
         lay.addWidget(self._label(
             "Stored: libinput properties of the mouse + xfconf channel pointers + ~/.config/mouse-flat-guard.conf "
-            "(speed, buttons); the wheel helper (nfua-scroll), ~/.config/nfua/scroll/config.json (wheel). Applied at once and kept at "
-            "the next sign-in. Undo everything: nfua-settings --mouse-restore", "stored"))
+            "(speed, buttons); the wheel helper (nfua-scroll), ~/.config/nfua/scroll/config.json (wheel); "
+            "xfconf xsettings /Gtk/EnablePrimaryPaste + ~/.config/gtk-3.0/settings.ini (middle-click paste). "
+            "Applied at once and kept at the next sign-in. Undo everything: nfua-settings --mouse-restore", "stored"))
         self.fill()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
@@ -180,6 +195,10 @@ class MouseWidget(QWidget):
                 w.setEnabled(not st["wheel_ok"])
                 w.setToolTip(st["wheel_ok"] or (ONCE_TIP if w is self.once else ""))
             self.wheel_text.setText(st["wheel_state"])
+            self.primary_paste.setChecked(bool(st["primary_paste"]))
+            self.primary_paste_text.setText("On" if st["primary_paste"] else "Off")
+            self.primary_paste.setEnabled(not st["primary_paste_ok"])
+            self.primary_paste.setToolTip(st["primary_paste_ok"])
         finally:
             self._filling = False
         self.updated.emit()
@@ -190,7 +209,7 @@ class MouseWidget(QWidget):
             return
         new = mouse.read()
         keys = ("left_handed", "speed", "precision", "wheel_lines", "pointer_ok", "wheel_ok", "wheel_on", "wheel_once",
-                "wheel_rules", "wheel_state", "errors")
+                "wheel_rules", "wheel_state", "primary_paste", "primary_paste_ok", "errors")
         if any(new[k] != self.state[k] for k in keys):
             self.state = new
             self.fill()

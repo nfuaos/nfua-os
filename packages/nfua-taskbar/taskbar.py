@@ -784,6 +784,7 @@ class Bar(Gtk.Window):
             st["parts"][name] = screen_rect(part)
             if hasattr(part, "state"):
                 st[name] = part.state()
+        st["wall"] = self.strip.wall.state() if self.strip is not None else None
         st["health"] = health()
         st["lock_watch"] = self.lockwatch.state()
         import look

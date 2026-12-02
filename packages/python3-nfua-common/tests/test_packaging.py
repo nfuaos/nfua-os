@@ -590,6 +590,8 @@ def _real_choice(role):
 
 def test_fonts_q5():
     t.eq(fonts.FREE["ui"][0], "Liberation Sans", "Q5: Liberation Sans is the ui role's first free default")
+    t.eq(fonts.FREE["mono"][0], "Noto Mono", "R19: Noto Mono is the mono role's first free default")
+    t.eq(fonts.FREE["mono"], ("Noto Mono", "Liberation Mono"), "R19: mono free fallback order is Noto Mono then Liberation Mono")
     old_free = dict(fonts.FREE, ui=("Selawik", "Liberation Sans"))
     new_free = dict(fonts.FREE)
     real = {}
@@ -608,15 +610,22 @@ def test_fonts_q5():
     # a distro stand-in: nothing chosen, both free faces "installed" (fontconfig answers stood in)
     try:
         fonts.refresh()
-        for fam, have in (("liberation sans", True), ("selawik", True)):
+        for fam, have in (("liberation sans", True), ("selawik", True), ("noto mono", True), ("liberation mono", True)):
             fonts._fc_cache[("have", fam)] = have
         new = fonts.resolve("ui", chosen="")
+        mono_noto = fonts.resolve("mono", chosen="")
+        fonts._fc_cache[("have", "noto mono")] = False
+        mono_fallback = fonts.resolve("mono", chosen="")
         fonts.FREE.clear(); fonts.FREE.update(old_free)
         old = fonts.resolve("ui", chosen="")
     finally:
         fonts.FREE.clear(); fonts.FREE.update(new_free); fonts.refresh()
     t.eq((new["family"], new["how"], old["family"]), ("Liberation Sans", "free", "Selawik"),
          "a fresh distro user with both faces present: Liberation Sans now (0.2.41 took Selawik)")
+    t.eq((mono_noto["family"], mono_noto["how"]), ("Noto Mono", "free"),
+         "R19: fresh distro user with Noto Mono installed resolves mono to Noto Mono")
+    t.eq((mono_fallback["family"], mono_fallback["how"]), ("Liberation Mono", "free"),
+         "R19: without Noto Mono, mono falls back to Liberation Mono")
 
 
 def test_resolve_version():
@@ -988,10 +997,10 @@ def test_library_stage():
          "nfua-scale-signin --dry-run: the plan for 1.5 (NFUA-150), nothing written", r.stdout[-400:] + r.stderr[-300:])
     t.eq(json.load(open(store)), {"xfwm4:/general/theme": "NFUA"}, "--dry-run wrote nothing through xfconf")
     for sc, exports, values in (
-            (1.5, "export QT_SCREEN_SCALE_FACTORS='1.5;1.5;1.5;1.5;1.5;1.5;1.5;1.5'\nexport XCURSOR_SIZE=48\nexport QT_FONT_DPI=96\n",
+            (1.5, "export QT_SCREEN_SCALE_FACTORS='1.5;1.5;1.5;1.5;1.5;1.5;1.5;1.5'\nexport XCURSOR_SIZE=48\nexport WINIT_X11_SCALE_FACTOR=1.5\nexport QT_FONT_DPI=96\n",
              {"xfwm4:/general/theme": "NFUA-150", "xsettings:/Xft/DPI": "144", "xsettings:/Gdk/WindowScalingFactor": "1",
               "xsettings:/Gtk/CursorThemeSize": "48"}),
-            (2.0, "export QT_SCREEN_SCALE_FACTORS='2;2;2;2;2;2;2;2'\nexport XCURSOR_SIZE=64\n",
+            (2.0, "export QT_SCREEN_SCALE_FACTORS='2;2;2;2;2;2;2;2'\nexport XCURSOR_SIZE=64\nexport WINIT_X11_SCALE_FACTOR=2\n",
              {"xfwm4:/general/theme": "NFUA", "xsettings:/Gdk/WindowScalingFactor": "2", "xsettings:/Gtk/CursorThemeSize": "64"})):
         w(scale_json, '{"scale": %s}\n' % sc)
         r = cmd("nfua-scale-signin", "--sh")

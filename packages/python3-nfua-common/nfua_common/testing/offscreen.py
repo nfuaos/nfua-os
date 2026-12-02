@@ -25,6 +25,7 @@ from nfua_common.instance import env_name
 from nfua_common import automation, legacy
 
 DROP = ("DISPLAY", "WAYLAND_DISPLAY", "QT_SCREEN_SCALE_FACTORS", "QT_AUTO_SCREEN_SCALE_FACTOR",
+        "WINIT_X11_SCALE_FACTOR",
         "SESSION_MANAGER", "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN",
         "DBUS_SESSION_BUS_ADDRESS", "DBUS_SESSION_BUS_PID", "QT_QPA_PLATFORMTHEME")
 

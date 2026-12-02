@@ -3,7 +3,7 @@
 The user's own snipping tool (PyQt6, X11, Xfce) and the only screenshot tool on this system.
 Left-drag = region, middle-click = full screen, right-drag = marker editor (right-click alone does nothing).
 Saves `~/Desktop/Screenshots/Snip_YYYYMMDD_HHMMSS_N.png` and puts the image on the clipboard.
-Overlay keys: W window mode, T text (OCR, eng+ukr), 3 / 5 / 0 delay, Esc cancel.
+Overlay keys: W window mode, T text (OCR, eng+ukr), 3 / 5 / 9 delay, Esc cancel.
 Editor: 6 colours (1–6), Ctrl+Z, Ctrl+S / Enter save, Ctrl+T text, Ctrl+E open in Paint; the clipboard follows the drawing.
 Full details and history: the shell notes `notes/hotkeys.md` (Print entry). Log: `~/.cache/snip.log`.
 
@@ -88,7 +88,7 @@ exit 1 + reason on stderr, 2 usage).
 | `save_dir` | path under ~ or a mounted drive | `~/Desktop/Screenshots` | folder for saved PNGs |
 | `file_prefix` | 1–32 of `A-Za-z0-9_-` | `Snip` | file name `<prefix>_YYYYMMDD_HHMMSS_N.png` |
 | `default_delay` | 0–30 s | `0` | wait before every Print snip |
-| `long_delay` | 1–60 s | `10` | delay of overlay key 0 (3 and 5 fixed) |
+| `long_delay` | 1–60 s | `9` | delay of overlay key 9 (3 and 5 fixed) |
 | `ocr_langs` | `auto` or e.g. `eng+ukr` | `auto` | tesseract languages for T / Ctrl+T |
 | `marker_width` | 1–20 | `4` | editor marker width (logical px) |
 | `marker_color` | red yellow green blue black white | `red` | colour the editor starts with |

@@ -21,22 +21,26 @@ def raw(path=None):
         return json.load(f)
 
 
-def _program_entry_dict(pr, cat_id, with_details, info, fp_state):
+def _program_entry_dict(pr, cat_id, with_details, info, fp_state, installed=None):
+    from nfua_install import programs
     r = pr.get("route") or {}
     if with_details:
-        from nfua_install import programs
-        pst = programs.state(pr, show=lambda _names: info, flatpak_state=lambda: fp_state)
+        pst = programs.state(
+            pr,
+            show=lambda ps, _b=info: {k: _b[k] for k in ps if k in _b},
+            installed=installed,
+            flatpak_state=lambda: fp_state,
+        )
     else:
-        pst = {
-            "id": pr["id"], "title": pr["title"], "about": pr["about"], "publisher": pr["publisher"],
-            "via": r.get("via", ""), "badge": "", "where": "", "available": True, "installed": None,
-            "how": "", "note": pr.get("note", ""), "checked": pr.get("checked"),
-            "source": r.get("source", ""),
-        }
-        if r.get("package"):
-            pst["package"] = r["package"]
-        if r.get("via") == "flathub" and r.get("id"):
-            pst["flatpak"] = r["id"]
+        pst = programs.state(
+            pr,
+            show=lambda _ps: {},
+            installed=installed if installed is not None else {},
+            flatpak_state=lambda: fp_state,
+        )
+        if r.get("via") == "archive":
+            pst["available"] = True
+            pst["how"] = ""
     pkg_or_id = pst.get("package") or pst.get("flatpak") or pr["id"]
     return {
         "name": pkg_or_id,
@@ -46,12 +50,14 @@ def _program_entry_dict(pr, cat_id, with_details, info, fp_state):
         "display_summary": pr["about"],
         "installed": pst.get("installed"),
         "source": _SRC_BADGE.get(pst.get("via"), "Official"),
+        "status_badge": pst.get("status_badge") or "",
         "category_id": cat_id,
         "program": pst,
     }
 
 
-def load(with_details=True, path=None):
+def load(with_details=True, path=None, show=None, installed=None, flatpak_state=None,
+         programs_data=None, appstream_index=None):
     """[{"id", "name", "apps": [details...], "left_out": [{"name", "why"}]}]"""
     data = raw(path)
     from nfua_install import aptread
@@ -62,34 +68,50 @@ def load(with_details=True, path=None):
     prog_by_id, prog_by_pkg, prog_pkgs, need_fp = {}, {}, set(), False
     try:
         from nfua_install import programs
-        for pr in programs.load().get("programs", []):
+        pdata = programs_data if programs_data is not None else programs.load()
+        for pr in pdata.get("programs", []):
             prog_by_id[pr["id"]] = pr
             r = pr.get("route") or {}
             if r.get("via") in ("archive", "deb") and r.get("package"):
-                prog_by_pkg.setdefault(r["package"], pr)
-                if pr["id"] in prog_ids:
-                    prog_pkgs.add(r["package"])
+                for pk in programs.route_packages(r):
+                    prog_by_pkg.setdefault(pk, pr)
+                    if pr["id"] in prog_ids:
+                        prog_pkgs.add(pk)
             elif pr["id"] in prog_ids and r.get("via") == "flathub":
                 need_fp = True
-                if r.get("package"):
-                    prog_pkgs.add(r["package"])
+                for pk in programs.route_packages(r):
+                    prog_pkgs.add(pk)
     except Exception:
         pass
-    info = aptread.show(sorted(set(pkg_names) | prog_pkgs)) if with_details else {}
-    fp_state = (False, False, set())
-    if with_details and need_fp:
-        try:
-            from nfua_install import programs
-            fp_state = programs.flatpak_state()
-        except Exception:
-            fp_state = (False, False, set())
-    as_ix = {}
     if with_details:
+        want_pkgs = sorted(set(pkg_names) | prog_pkgs)
+        if show is not None:
+            info = show(want_pkgs) if callable(show) else show
+        else:
+            from nfua_install import programs as _prog
+            info = _prog._call_show(want_pkgs, inst=installed)
+    else:
+        info = {}
+    fp_state = (False, False, set())
+    if (with_details or flatpak_state is not None) and need_fp:
+        if flatpak_state is not None:
+            fp_state = flatpak_state() if callable(flatpak_state) else flatpak_state
+        else:
+            try:
+                from nfua_install import programs
+                fp_state = programs.flatpak_state()
+            except Exception:
+                fp_state = (False, False, set())
+    if appstream_index is not None:
+        as_ix = appstream_index
+    elif with_details:
         try:
             from nfua_install import appstream
             as_ix = appstream.index()
         except Exception:
             as_ix = {}
+    else:
+        as_ix = {}
     out = []
     for c in data["categories"]:
         apps, left = [], []
@@ -101,7 +123,7 @@ def load(with_details=True, path=None):
                     if with_details:
                         left.append({"name": p, "why": "unknown program %s" % pid})
                     continue
-                apps.append(_program_entry_dict(pr, c["id"], with_details, info, fp_state))
+                apps.append(_program_entry_dict(pr, c["id"], with_details, info, fp_state, installed=installed))
                 continue
             d = info.get(p)
             if with_details and d is None:
@@ -109,7 +131,11 @@ def load(with_details=True, path=None):
             elif with_details and d["snap_wrapper"]:
                 left.append({"name": p, "why": "only a wrapper for a snap"})
             else:
-                entry_d = dict(d) if d else {"name": p, "summary": "", "installed": None}
+                if d:
+                    entry_d = dict(d)
+                else:
+                    inst_ver = (installed.get(p) or {}).get("version") if installed is not None else None
+                    entry_d = {"name": p, "summary": "", "installed": inst_ver}
                 m = meta.get(p) or {}
                 pr = prog_by_pkg.get(p) or {}
                 ax = as_ix.get(p) or {}
@@ -150,16 +176,25 @@ def expect_ok(e, root_=None):
     return len(found) >= ex.get("min", 1), len(found)
 
 
-def entry_state(e):
+def entry_state(e, show=None, installed=None, components=None):
     """What a curated entry's page shows: installed version, available or not, component on or not, files there."""
     from nfua_install import aptread
-    d = aptread.show([e["package"]]).get(e["package"])
-    inst = aptread.installed().get(e["package"])
+    pkg = e["package"]
+    inst_map = aptread.installed() if installed is None else installed
+    if show is None:
+        from nfua_install import programs as _prog
+        d = _prog._call_show([pkg], inst=inst_map).get(pkg)
+    elif callable(show):
+        d = show([pkg]).get(pkg)
+    else:
+        d = show.get(pkg)
+    inst = inst_map.get(pkg)
     comp = e.get("component")
-    on = comp is None or comp in aptread.components()
+    comps = aptread.components() if components is None else components
+    on = comp is None or comp in comps
     ok, found = expect_ok(e) if inst else (None, None)
     return {"id": e["id"], "title": e["title"], "subtitle": e.get("subtitle", ""), "note": e.get("note", ""),
-            "package": e["package"], "available": d is not None, "candidate": d["version"] if d else None,
+            "package": pkg, "available": d is not None, "candidate": d["version"] if d else None,
             "summary": d["summary"] if d else "", "installed": (inst or {}).get("version"),
             "status": (inst or {}).get("status"), "component": comp, "component_on": on,
             "files_ok": ok, "files_found": found, "failed_words": e.get("failed", "")}

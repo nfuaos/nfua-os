@@ -164,13 +164,20 @@ def seed_hooks(W):
                  "drives.autoplay": ["ask", "open", "nothing"], "style": ["classic", "modern"],
                  "alignment": ["center", "left"], "size": ["small", "normal", "large"],
                  "start.hover_effect": ["none", "glow"]})
+    hook(W, "nfua-desktop", {"wallpaper_hue_shift": "off"}, command="nfua-desktop",
+         extra={"config_error": None}, allowed={"wallpaper_hue_shift": ["off", "slow", "medium", "fast"]})
     hook(W, "search", {"memory_cap": "auto", "flyout.layout": "auto"}, script="nfua-search/run.py",
          allowed={"memory_cap": ["auto", "on", "off"], "flyout.layout": ["auto", "full", "compact"]})
-    hook(W, "startmenu", {"left_theme": "light", "category_icons": "multi", "hover_ms": 50, "home_max": 11,
-                          "power_button": "restart", "pinned": ["a.desktop"], "hidden": ["h.desktop"],
-                          "all_order": [], "folder_order": {}},
-         script="nfua-startmenu/nfua-startmenu.py", allowed={"left_theme": ["follow", "light", "dark", "black"],
+    hook(W, "startmenu", {"layout": "classic", "modern_show_recent": True,
+                          "left_theme": "light", "category_icons": "multi", "hover_ms": 50, "home_max": 11,
+                          "size_preset": "normal", "width": 407, "right_width": 151, "height": 490,
+                          "row_height": 32, "icon_size": 24, "font_px": 13, "font_role": "ui",
+                          "power_button": "restart", "pinned": ["a.desktop"], "pinned_folders": [],
+                          "hidden": ["h.desktop"], "all_order": [], "folder_order": {}},
+         script="nfua-startmenu/nfua-startmenu.py", allowed={"layout": ["classic", "modern"],
+                                                              "left_theme": ["follow", "light", "dark", "black"],
                                                               "category_icons": ["multi", "nfua"],
+                                                              "size_preset": ["compact", "normal", "large"],
                                                               "power_button": ["shutdown", "restart", "sleep", "lock",
                                                                                "logoff"]})
     hook(W, "nfua-taskmgr", {"whiteMode": True, "themeMode": "white", "alwaysOnTop": False, "minimizeOnUse": False,
@@ -233,7 +240,7 @@ def seed_hooks(W):
                             "targets": ["/pics/sorted", "/pics/best"]},
          script="nfua-photoviewer/run.py")
     hook(W, "snip", {"save_dir": "~/Desktop/Screenshots", "file_prefix": "Snip", "default_delay": 0,
-                     "long_delay": 10, "ocr_langs": "auto", "marker_width": 4, "marker_color": "red",
+                     "long_delay": 9, "ocr_langs": "auto", "marker_width": 4, "marker_color": "red",
                      "png_quality": 80}, command="snip")
     if not os.path.exists(W + "/bin/nfua-snip"):
         os.symlink("snip", W + "/bin/nfua-snip")
@@ -279,6 +286,7 @@ def seed(W):
         "show_icons": True, "icon_size": 48, "auto_arrange": False, "align_to_grid": True, "sort": ["name", False],
         "special": {"pc": True, "home": True, "trash": True, "network": False}, "hide_duplicates": True,
         "wallpaper": {"image": "", "style": "fill", "color": "#000000"}, "wallpaper_history": [],
+        "wallpaper_hue_shift": "off",
         "label": {"font": "Arial", "size_pt": 9.375, "smooth": True, "lines": 2},
         "single_click": False, "thumbnails": True, "shortcut_arrow": True, "drop_text": True}) + "\n")
     w(cfg + "/nfua/desktop/config.json", json.dumps(
@@ -328,7 +336,6 @@ def seed(W):
     b = W + "/bin"
     tool(b, "gsync", 'S="$HOME/gsync.state"; case "$1" in on) echo on > "$S";; off) echo off > "$S";; esac\n'
                      'echo "G-SYNC: $(cat "$S" 2>/dev/null || echo off)   indicator: off   permission: no"')
-    tool(b, "nfua-desktop", out='{"pid": 1, "config_error": null}')
     tool(b, "check-patches", out="OK       fake-patch\nOK       other-patch")
     for n in ("brightness-toggle", "nfua-tray", "nfua-actioncenter", "nfua-clipboard",
               "xfce4-display-settings", "xfce4-keyboard-settings", "nfua-bench", "nfua-games",

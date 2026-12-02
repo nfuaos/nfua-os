@@ -23,13 +23,17 @@ skipped, and "Skip setup" at the top leaves at once. Nothing changes before Fini
    with no dialog.) **Another layout switcher**
    (an autostart entry or a running program) is shown, and Welcome then never adds a switch-key
    option; other keyboard programs started at sign-in are named.
-2. **Look & Style**: Classic Desktop / Modern Centered cards, Light / Dark tiles, 16 accent colours,
-   "accent colour on taskbar and title bars", Folder style (Classic / Esports), Window corners
-   (Square (Off) / Small / Medium / Large: 0 / 4 / 8 / 12 px, previewed live on the Desktop
-   style cards), and 5 bundled 4K wallpapers. On Finish, Welcome builds one Studio preset file for
-   mode / accent / desktop style / wallpaper and applies it with `nfua-studio --apply-preset FILE`
-   (so Studio's backup and Roll back cover them), sets folder style with
-   `nfua-explorer --set folder_icons=<classic|esports>`, and sets window corners with
+2. **Look & Style**: Classic Desktop / Modern Centered cards (pairing the left taskbar with the
+   Classic 2-column Start menu and the centered taskbar with the Modern Grid Start menu; users can
+   still mix & match freely in Settings → Personalisation → Start), Light / Dark tiles, 16 accent
+   colours, "accent colour on taskbar and title bars", Icon & folder style (Classic / Rounded |
+   Esports), Window corners (Square (Off) / Small / Medium / Large: 0 / 4 / 8 / 12 px, previewed
+   live on the Desktop style cards), and 5 bundled 4K wallpapers (Crimson Chevron first / default).
+   On Finish, Welcome builds one Studio preset file for mode / accent / desktop style / wallpaper
+   and applies it with `nfua-studio --apply-preset FILE` (so Studio's backup and Roll back cover
+   them), sets Start menu layout with `nfua-startmenu --set layout=<classic|modern>`, sets Icon &
+   folder style with both `nfua-explorer --set folder_icons=<classic|esports>` and
+   `nfua-settings --set icon_style=<line|sharp>`, and sets window corners with
    `nfua-frames --set corner_radius=<0|4|8|12>`.
 3. **Components**: App Installer's bundles and components (`nfua-install --extras --json`);
    installed and not-available ones are shown but cannot be ticked. On Finish App Installer opens

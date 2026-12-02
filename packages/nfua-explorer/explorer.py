@@ -1611,9 +1611,11 @@ class ExplorerWindow(FeatureMixin, QWidget):
         menu.addAction(a)
         return a
 
-    def message(self, title, text, kind="warning", buttons=None):
+    def message(self, title, text, kind="warning", buttons=None, plain=False):
         box = QMessageBox(self)
         box.setWindowTitle(title)
+        if plain:
+            box.setTextFormat(Qt.TextFormat.PlainText)
         box.setText(text)
         box.setIconPixmap(icon({"warning": "warning", "error": "error", "info": "info",
                                 "question": "warning"}[kind]).pixmap(32, 32))
@@ -1643,7 +1645,7 @@ class ExplorerWindow(FeatureMixin, QWidget):
 
     @staticmethod
     def drive_icon(d):
-        return "drive_" + d["kind"] if d["kind"] != "fixed" else "drive"
+        return core.drive_icon_name(d)
 
     def current_dir(self):
         return self.loc[1] if self.loc and self.loc[0] == "dir" else None
@@ -1945,7 +1947,10 @@ class ExplorerWindow(FeatureMixin, QWidget):
             self.message("File Explorer", f"Can't find '{text}'. Check the spelling and try again.", "error")
             return
         if loc[0] == "dir" and not os.path.isdir(loc[1]):
-            core.open_file(loc[1])
+            if core.is_appimage_name(loc[1]):
+                self._open_appimage(loc[1])
+            else:
+                core.open_file(loc[1])
             return
         if loc[0] == "dir":
             h = [p for p in self.cfg["address_history"] if p != loc[1]]
@@ -2070,7 +2075,8 @@ class ExplorerWindow(FeatureMixin, QWidget):
         if self.active is None:
             return
         self.pane = self.active
-        sig = [(d["name"], d["mount"], d["kind"]) for d in self.all_drives()]
+        sig = [(d["name"], d["mount"], d["kind"], bool(d.get("locked")), bool(d.get("clear_key")))
+               for d in self.all_drives()]
         if sig != self._drive_sig:
             self._drive_sig = sig
             self.nav_rebuild()
@@ -2080,6 +2086,9 @@ class ExplorerWindow(FeatureMixin, QWidget):
 
     def open_drive(self, d, new_window=False):
         if d is None:
+            return
+        if d.get("locked"):                     # locked BitLocker / LUKS partition (R10)
+            self.unlock_encrypted_drive(d, new_window=new_window)
             return
         if d.get("optical_empty"):              # M-04: empty physical optical drive -> pop tray + prompt
             def ejected(err):
@@ -2118,6 +2127,24 @@ class ExplorerWindow(FeatureMixin, QWidget):
             core.run_async(lambda: core.mount_ntfs(d), mounted)
         else:
             core.run_async(lambda: core.mount_drive(d["dev"]) + (None,), mounted)
+
+    def unlock_encrypted_drive(self, d, new_window=False, backend=None):
+        """Show the Unlock Encrypted Drive dialog (BitLocker / LUKS) and navigate on success."""
+        import encrypted_drives as ED
+        dlg = ED.UnlockDriveDialog(
+            d, parent=self, backend=backend,
+            fmt_size_fn=core.fmt_size, icon_fn=core.icon,
+        )
+        if dlg.exec() and dlg.mount_path:
+            mp = dlg.mount_path
+            self._refreshing = False
+            self.refresh_drives(force=True)
+            if new_window:
+                open_window(self.cfg, ("dir", mp))
+            else:
+                self.navigate(("dir", mp))
+            if dlg.notice:
+                self.message("Encrypted Drive", dlg.notice, "info")
 
     # ------------------------------------------- unclean / hibernated NTFS drives
     def _note_ntfs(self, d, info):
@@ -2529,6 +2556,8 @@ class ExplorerWindow(FeatureMixin, QWidget):
                         core.record_recent_file(e.path)
                 elif choice == "notepad":
                     self._open_with_notepad(e.path)
+        elif core.is_appimage_name(e.name):
+            self._open_appimage(e.path)
         elif e.name.lower().endswith(".ovpn") and os.path.isfile(e.path):
             if not self._open_ovpn(e.path):
                 self.message("File Explorer", f"Could not open {e.name}.", "error")
@@ -2612,6 +2641,78 @@ class ExplorerWindow(FeatureMixin, QWidget):
         if clicked is edit_btn:
             return "notepad"
         return "cancel"
+
+    def build_appimage_prompt(self, path, info):
+        """Build the native trust prompt dialog for a non-executable .AppImage file."""
+        parent = self.desk.window() if getattr(self, "desk", None) is not None else (
+            self if isinstance(self, QWidget) else None)
+        box = QMessageBox(parent)
+        box.setWindowTitle("Allow & Run AppImage")
+        box.setIconPixmap(icon("warning").pixmap(32, 32))
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        name = info.get("name") or os.path.basename(path)
+        size = info.get("size")
+        size_str = core.fmt_size(size) if isinstance(size, int) and size >= 0 else "Unknown"
+        lines = [
+            f"Run {name}?",
+            "",
+            "This AppImage isn't marked as executable yet. Only run AppImages from sources you trust.",
+            "",
+            f"Location: {path}",
+        ]
+        real = info.get("real") or ""
+        if real and os.path.abspath(path) != real:
+            lines.append(f"Target: {real}")
+        lines.append(f"Size: {size_str}")
+        box.setText("\n".join(lines))
+        allow_btn = box.addButton("Allow && Run", QMessageBox.ButtonRole.AcceptRole)
+        allow_btn.setAccessibleName("Allow & Run")
+        cancel_btn = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        for b in box.buttons():
+            b.setIcon(QIcon())
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        return box, allow_btn, cancel_btn
+
+    def confirm_appimage_run(self, path, info):
+        """Ask before marking a non-executable .AppImage executable and running it.
+        Returns 'run' when Allow & Run is chosen, else 'cancel'."""
+        box, allow_btn, _cancel_btn = self.build_appimage_prompt(path, info)
+        box.exec()
+        return "run" if box.clickedButton() is allow_btn else "cancel"
+
+    def _appimage_error(self, text):
+        """Show an AppImage error dialog using PlainText (safe for HTML-like filenames and Desktop Host)."""
+        try:
+            return self.message("AppImage", text, "error", plain=True)
+        except TypeError:
+            parent = self.desk.window() if getattr(self, "desk", None) is not None else (
+                self if isinstance(self, QWidget) else None)
+            return ExplorerWindow.message(parent, "AppImage", text, "error", plain=True)
+
+    def _open_appimage(self, path):
+        """Handle activating / double-clicking a .AppImage file."""
+        info = core.appimage_info(path)
+        if info["error"]:
+            self._appimage_error(info["error"])
+            return False
+        if info["noexec"]:
+            self._appimage_error(core._appimage_noexec_error(info["name"]))
+            return False
+        expected = (info["real"], info["st_dev"], info["st_ino"])
+        if not info["executable"]:
+            choice = self.confirm_appimage_run(path, info)
+            if choice != "run":
+                return False
+            ok, err = core.make_appimage_executable(path, expected=expected)
+            if not ok:
+                self._appimage_error(err)
+                return False
+        ok, err = core.launch_appimage(path, expected=expected)
+        if not ok:
+            self._appimage_error(err)
+            return False
+        return True
 
     def _nav_clicked(self, node):
         if node["kind"] == "saved":
@@ -3351,6 +3452,10 @@ class ExplorerWindow(FeatureMixin, QWidget):
                 if single and not e.is_dir and core.ext_of(e.name) in core.IMAGE_EXT and os.path.isfile(e.path):
                     self.act(m, "Set as desktop background", lambda p=e.path: self.set_desktop_wallpaper(p))
                     self.act(m, "Convert / Resize image...", lambda p=e.path: self.convert_resize_image(p))
+                import resolve_convert as _rc
+                if _rc.menu_enabled(self.cfg) and all(not x.is_dir and _rc.is_video_file(x.path) for x in entries):
+                    self.act(m, "Convert for DaVinci Resolve...",
+                             lambda ps=[x.path for x in entries]: self.convert_for_resolve(ps))
                 has_media = (all(not x.is_dir and XT.is_media_file(x.path) for x in entries)
                              or (single and e.is_dir and XT.folder_has_media(e.path)))
                 if has_media:
@@ -3574,6 +3679,15 @@ class ExplorerWindow(FeatureMixin, QWidget):
     def _drive_actions(self, m, d):
         if d.get("device"):
             return self.device_actions(m, d)
+        if d.get("locked"):
+            a = self.act(m, "Unlock Drive...", lambda: self.unlock_encrypted_drive(d))
+            f = a.font()
+            f.setBold(True)
+            a.setFont(f)
+            self.act(m, "Unlock Drive in new window...", lambda: self.unlock_encrypted_drive(d, new_window=True))
+            m.addSeparator()
+            self.act(m, "Properties", lambda: self.show_properties(drive=d))
+            return
         a = self.act(m, "Open", lambda: self.open_drive(d))
         f = a.font()
         f.setBold(True)
@@ -3984,6 +4098,10 @@ class ExplorerWindow(FeatureMixin, QWidget):
             self.act(m, "Open", lambda: self.open_drive(drive), enabled=loc[0] == "pc")
             if DV.import_args(drive["device"]):
                 self.act(m, "Import pictures and videos", lambda: self.device_import(drive["device"]))
+            m.addSeparator()
+            self.act(m, "Properties", lambda: self.show_properties(drive=drive))
+        elif tab == "Drive Tools" and drive and drive.get("locked"):
+            self.act(m, "Unlock Drive...", lambda: self.unlock_encrypted_drive(drive))
             m.addSeparator()
             self.act(m, "Properties", lambda: self.show_properties(drive=drive))
         elif tab == "Drive Tools" and drive:

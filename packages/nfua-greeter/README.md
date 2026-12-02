@@ -49,7 +49,7 @@ Brief: `briefs/nfua-greeter.md` in the shell's notes. Design and the measured Li
 
 **Keyboard:**
 - The greeter's X server already has us,ua + caps:menu from `/etc/X11/xorg.conf.d/00-keyboard.conf`.
-- NumLock is switched on when `numlock=true` (default off: a laptop's built-in keypad would type digits into the password). A re-install keeps the value the installed file has.
+- NumLock is switched on at start when `numlock=true` (default on; prefers `numlockx on` when available, with a libX11/XKB `XkbLockModifiers` fallback, fail-open and timeout-bounded; set `numlock=false` or `NFUA_GREETER_NO_NUMLOCK=1` to leave NumLock unchanged). A re-install keeps the value the installed file has.
 - Ctrl+Shift switches the layout on release, as in the session.
 - A click on ENG / УКР opens the layout menu.
 
@@ -78,7 +78,7 @@ What `resettable=true` does (Wave B1, 2026-11-27): the greeter calls `lightdm_gr
 | `scale` | auto | auto or 1 .. 4 (install.py copies `~/.config/win10shell/scale.json` when it exists) |
 | `show-power` / `show-network` | true / false | power button / network icon |
 | `show-users` | auto | user list: auto (more than one user), true, false |
-| `numlock` | false | NumLock on at start (install.py keeps the installed value) |
+| `numlock` | true | NumLock on at start via `numlockx on` / XKB fallback (install.py keeps the installed value) |
 | `font-family` | sans-serif | interface font; install.py writes the shell's "ui" font role (the lock screen's font; Arial on this PC), found in the system fonts |
 | `font-dir` | "" | an extra font folder only the greeter sees; empty = the system fonts only (install.py writes it empty; no font files are installed) |
 | `cursor-theme` / `cursor-size` | NFUA-Cursors / auto | X cursor (see Scale above for where the theme comes from) |

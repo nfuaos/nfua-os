@@ -16,7 +16,7 @@ architecture = "all"
 depends = ["python3", "python3-nfua-common", "python3-pyqt6", "python3-gi", "gir1.2-glib-2.0",
            "lightdm", "liblightdm-gobject-1-0", "lightdm-gtk-greeter", "libx11-6", "libxrandr2",
            "x11-xkb-utils", "fontconfig", "libglib2.0-bin"]
-recommends = ["nfua-cursors", "fonts-liberation", "accountsservice", "nfua-backgrounds"]
+recommends = ["nfua-cursors", "fonts-liberation", "accountsservice", "nfua-backgrounds", "numlockx"]
 suggests = []
 conflicts = []
 replaces = []

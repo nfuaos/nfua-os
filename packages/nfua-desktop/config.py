@@ -101,6 +101,8 @@ DEFAULTS = {
                   "slideshow": {"folder": "", "interval_min": 30, "shuffle": False}},
     # The last pictures used (Personalize shows them under "Choose your picture").
     "wallpaper_history": [],
+    # Slow ambient wallpaper hue shift: off | slow (~5 min) | medium (~2 min) | fast (~1 min).
+    "wallpaper_hue_shift": "off",
     # Icon names: font ("" = the shell's interface font role, nfua_common.fonts "ui"; a family
     # name picks that family), size in points (9.375 pt = 25 screen px at 200 %), smooth = antialiased
     # like patched xfdesktop labels, shadow = soft drop shadow, lines = most lines
@@ -195,6 +197,8 @@ def _valid(cfg):
         raise ValueError("wallpaper.style: fill, fit, stretch, center, tile or span")
     if cfg["wallpaper"].get("mode") not in ("", "picture", "color", "slideshow"):
         raise ValueError("wallpaper.mode: \"\", picture, color or slideshow")
+    if cfg.get("wallpaper_hue_shift") not in ("off", "slow", "medium", "fast"):
+        raise ValueError("wallpaper_hue_shift: off, slow, medium or fast")
     ss = cfg["wallpaper"].get("slideshow")
     if not (isinstance(ss, dict) and isinstance(ss.get("folder"), str) and isinstance(ss.get("shuffle"), bool)
             and isinstance(ss.get("interval_min"), int) and not isinstance(ss.get("interval_min"), bool)

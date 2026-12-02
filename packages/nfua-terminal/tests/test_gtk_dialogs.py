@@ -14,8 +14,8 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 from nfua_common.testing.check import Checks  # noqa: E402
-from nfua_terminal import paste_guard, settings, theme_gtk  # noqa: E402
-from nfua_terminal.ui import dialogs  # noqa: E402
+from nfua_terminal import paste_guard, settings, suggestions, theme_gtk  # noqa: E402
+from nfua_terminal.ui import dialogs, suggest_overlay  # noqa: E402
 
 t = Checks("gtk3 dialogs & theme")
 
@@ -46,7 +46,46 @@ pref = dialogs.PreferencesDialog(win, settings.DEFAULTS)
 vals = pref.values()
 t.eq(vals["mode"], "easy", "PreferencesDialog defaults to easy mode")
 t.eq(vals["helper_bar"], False, "PreferencesDialog defaults helper_bar to False")
+t.eq(vals["suggestions"], True, "PreferencesDialog defaults suggestions to True")
 pref.destroy()
+
+# 2b. GhostTextLabel & SuggestionPopup construct cleanly without stealing focus
+ghost = suggest_overlay.GhostTextLabel()
+t.eq(ghost.get_can_focus(), False, "R26: GhostTextLabel cannot steal focus")
+ghost.show_ghost("atus --short", max_chars=20)
+t.eq(ghost.get_visible(), True, "R26: GhostTextLabel becomes visible with suffix")
+t.eq(ghost.suffix, "atus --short", "R26: GhostTextLabel stores full suffix")
+ghost.clear_and_hide()
+t.eq(ghost.get_visible(), False, "R26: GhostTextLabel hides on clear")
+ghost.destroy()
+
+picked = []
+spop = suggest_overlay.SuggestionPopup(on_pick=lambda s: picked.append(s.text))
+t.eq(spop.get_can_focus(), False, "R26: SuggestionPopup cannot steal focus")
+sample_an = suggestions.CommandAnalysis(
+    input_text="git st",
+    first_token="git",
+    command_status="valid",
+    status_hint="Version control",
+    did_you_mean=(),
+    ghost_suffix="atus",
+    suggestions=(
+        suggestions.Suggestion("git status", "git status", "Show tree status", "subcommand", 860),
+        suggestions.Suggestion("git stash", "git stash", "Shelve changes", "subcommand", 850),
+    ),
+)
+spop.update(sample_an)
+t.eq(spop.get_visible(), True, "R26: SuggestionPopup shows for valid analysis")
+t.eq(spop.selected_index, -1, "R26: initial selection is -1 so Enter executes normally")
+t.eq(spop.default_pick_suggestion().text, "git status", "R26: Tab default picks top suggestion")
+t.eq(spop.move_selection(1), 0, "R26: Down selects index 0")
+t.eq(spop.move_selection(1), 1, "R26: second Down selects index 1")
+t.eq(spop.selected_suggestion().text, "git stash", "R26: selected_suggestion returns index 1")
+t.eq(spop.move_selection(-1), 0, "R26: Up moves back to index 0")
+t.eq(spop.move_selection(-1), -1, "R26: Up from index 0 returns to -1")
+spop.clear_and_hide()
+t.eq(spop.get_visible(), False, "R26: SuggestionPopup hides on clear")
+spop.destroy()
 
 # 3. Safe paste dialog builds & cancels cleanly via main loop idle response
 chk = paste_guard.inspect_paste("sudo rm -rf /tmp/test\necho second")

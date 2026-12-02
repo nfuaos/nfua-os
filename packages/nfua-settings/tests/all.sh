@@ -90,6 +90,10 @@ nfua_offscreen python3 tests/wavec2_test.py || { RC=1; echo "FAIL wavec2_test: e
 nfua_offscreen python3 tests/wave_m132_test.py || { RC=1; echo "FAIL wave_m132_test: exited non-zero"; }               # M-149, M-129 (150% DPI), M-132..M-136, M-126, M-152 smoke
 nfua_offscreen python3 tests/beta1_gaming_test.py || { RC=1; echo "FAIL beta1_gaming_test: exited non-zero"; }           # Beta 1: M-196/M-176 compositor/F12 cleanup, M-199 Steam Shader Pre-Caching, M-177 opt-in overlay hotkeys
 hidden wavec6a python3 tests/wavec6a_test.py || RC=1       # Wave C6a: VRR toggle/Xorg block/portrait rotation, HDMI 2.1 SCDC/EDID/FRL math, laptop power/lid, GeoClue2 availability
+hidden beta13w1 python3 tests/beta13_wave1_test.py || RC=1 # Beta 1.3 Wave 1: R12 Snip key 9, R20 WINIT_X11_SCALE_FACTOR, R28 Middle-click paste, R35 Start presets & About Community card
+hidden beta13w1_1x env QT_SCREEN_SCALE_FACTORS=1 GDK_SCALE=1 python3 tests/beta13_wave1_test.py || RC=1 # same at 100% DPI
+hidden beta13w2 python3 tests/beta13_wave2_test.py || RC=1 # Beta 1.3 Wave 2: R11 Update Patch Notes link, R18 Background wallpaper_hue_shift, R36 Start layout & Full-grid toggle
+hidden beta13w2_1x env QT_SCREEN_SCALE_FACTORS=1 GDK_SCALE=1 python3 tests/beta13_wave2_test.py || RC=1 # same at 100% DPI
 hidden sound python3 tests/sound_test.py || RC=1      # Sound page against a stand-in pactl / parec: never the real sound server
 hidden theme python3 tests/theme_test.py || RC=1      # light pass (contrast), live change of a sandbox theme file
 HIDDEN_EXTRA="--screen 1366x768 --scale 1" hidden smallscreen python3 tests/smallscreen_test.py || RC=1   # Wave B2 X5: every window and dialog fits 1366 x 768 at 100 % (each in its own process)

@@ -287,6 +287,57 @@ try:
     t.eq(appicons.fetch_flathub_icon("org.blender.Blender", opener_factory=fail_if_called, check_gate=False),
          None, "negative cache skips subsequent fetch attempts")
     appicons.clear_negative_cache()
+
+    # 8. R37 P1-2: Flatpak active symlink creation/retargeting invalidates cache after initial miss
+    fp_dyn = os.path.join(W, "flatpak-dyn")
+    arch_dir = os.path.join(fp_dyn, "flathub", "x86_64")
+    os.makedirs(arch_dir, exist_ok=True)
+    t.eq(appicons.resolve_path(app_id="org.example.LateApp", desktop_dirs=[], theme_dirs=[],
+                               sw_dirs=[], flatpak_dirs=[fp_dyn], use_cache=False),
+         None, "R37 P1-2: initial miss before Flatpak active symlink exists")
+    rev1_icons = os.path.join(arch_dir, "rev1", "icons", "64x64")
+    os.makedirs(rev1_icons, exist_ok=True)
+    late_png = os.path.join(rev1_icons, "org.example.LateApp.png")
+    with open(late_png, "wb") as f:
+        f.write(fixture.make_png(64, (0x12, 0x34, 0x56)))
+    os.symlink(os.path.join(arch_dir, "rev1"), os.path.join(arch_dir, "active"))
+    got_late = appicons.resolve_path(app_id="org.example.LateApp", desktop_dirs=[], theme_dirs=[],
+                                     sw_dirs=[], flatpak_dirs=[fp_dyn], use_cache=False)
+    t.ok(got_late and os.path.realpath(got_late) == os.path.realpath(late_png),
+         "R37 P1-2: newly created Flatpak active symlink immediately resolves icon", got_late)
+
+    # 8b. R37 P1-2: Source mtime update and explicit appstream_icon refresh disk cache (never stale)
+    import time as _time
+    from PyQt6.QtGui import QImage as _QImage
+    fresh_dir = os.path.join(W, "fresh-hicolor")
+    fresh_apps = os.path.join(fresh_dir, "48x48", "apps")
+    os.makedirs(fresh_apps, exist_ok=True)
+    fresh_src = os.path.join(fresh_apps, "freshpkg.png")
+    with open(fresh_src, "wb") as f:
+        f.write(fixture.make_png(48, (0xee, 0x10, 0x10)))
+    c1 = appicons.resolve_path(pkg_name="freshpkg", desktop_dirs=[], theme_dirs=[fresh_dir],
+                               sw_dirs=[], flatpak_dirs=[], use_cache=True)
+    img1 = _QImage(c1)
+    t.ok(c1 and img1.pixelColor(24, 24).red() > 200 and img1.pixelColor(24, 24).green() < 40,
+         "R37 P1-2: initial cached icon reflects red source")
+    with open(fresh_src, "wb") as f:
+        f.write(fixture.make_png(48, (0x10, 0xee, 0x10)))
+    future_t = _time.time() + 10
+    os.utime(fresh_src, (future_t, future_t))
+    c2 = appicons.resolve_path(pkg_name="freshpkg", desktop_dirs=[], theme_dirs=[fresh_dir],
+                               sw_dirs=[], flatpak_dirs=[], use_cache=True)
+    img2 = _QImage(c2)
+    t.ok(c2 and img2.pixelColor(24, 24).green() > 200 and img2.pixelColor(24, 24).red() < 40,
+         "R37 P1-2: newer source mtime refreshes cached icon to green")
+    as_png = os.path.join(W, "freshpkg_as.png")
+    with open(as_png, "wb") as f:
+        f.write(fixture.make_png(48, (0x10, 0x10, 0xee)))
+    future_t2 = future_t + 10
+    os.utime(as_png, (future_t2, future_t2))
+    c3 = appicons.resolve_path(pkg_name="freshpkg", appstream_icon=as_png, use_cache=True)
+    img3 = _QImage(c3)
+    t.ok(c3 and img3.pixelColor(24, 24).blue() > 200 and img3.pixelColor(24, 24).green() < 40,
+         "R37 P1-2: explicit newer appstream_icon refreshes cached icon to blue (not short-circuited)")
 finally:
     fixture.remove(W)
 

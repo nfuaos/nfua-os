@@ -104,8 +104,22 @@ nfua_count "$out" "$rc"
 out=$(nfua_noscreen python3 tests/system_settings_icon_check.py "$PWD/nfua-startmenu.py" 2>&1); rc=$?
 printf '%s\n' "$out" | grep -vE '^[0-9]+ passed, [0-9]+ failed$'
 nfua_count "$out" "$rc"
-# Item 10: Help / info.desktop (TeXInfo) removed; NFUA OS Links submenu has all 4 URL launchers
+# Item 10 + R35: Help / info.desktop (TeXInfo) removed; NFUA OS Links pinned at bottom with all 6 URL launchers & crisp icons
 out=$(nfua_noscreen python3 tests/links_submenu_check.py "$PWD/nfua-startmenu.py" 2>&1); rc=$?
+printf '%s\n' "$out" | grep -vE '^[0-9]+ passed, [0-9]+ failed$'
+nfua_count "$out" "$rc"
+# R17: immediate debounced reload, stale Qt6 QIcon theme cache flush, hicolor disk fallback, .desktop dedup in Files
+out=$(nfua_noscreen python3 tests/r17_reload_search_check.py "$PWD/nfua-startmenu.py" 2>&1); rc=$?
+printf '%s\n' "$out" | grep -vE '^[0-9]+ passed, [0-9]+ failed$'
+nfua_count "$out" "$rc"
+# R35: size_preset (compact | normal | large), dynamic ROW_LIST / ICON_LIST, live --set reload, explicit key interop
+out=$(nfua_hidden --app nfua-startmenu --no-wm --look fonts --real-bin --timeout 180 \
+    -- python3 tests/r35_presets_inner.py "$PWD/nfua-startmenu.py" 2>&1); rc=$?
+printf '%s\n' "$out" | grep -vE '^[0-9]+ passed, [0-9]+ failed$'
+nfua_count "$out" "$rc"
+# R36: Modern Grid Start Menu layout (classic | modern), Full-grid mode, 2x2 pinned folders, All apps, instant search, right-click menus, footer, smart positioning
+out=$(nfua_hidden --app nfua-startmenu --no-wm --look fonts --real-bin --timeout 200 \
+    -- python3 tests/r36_modern_inner.py "$PWD/nfua-startmenu.py" 2>&1); rc=$?
 printf '%s\n' "$out" | grep -vE '^[0-9]+ passed, [0-9]+ failed$'
 nfua_count "$out" "$rc"
 nfua_summary

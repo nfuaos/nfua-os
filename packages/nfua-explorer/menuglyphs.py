@@ -35,6 +35,7 @@ FOR_TEXT = {
     "Refresh": "refresh",
     "Set as desktop background": "wallpaper",
     "Convert / Resize image...": "convert",
+    "Convert for DaVinci Resolve...": "convert",
 }
 
 # menu entry text -> the desktop entries of the program it starts: the entry shows that

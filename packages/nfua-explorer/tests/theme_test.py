@@ -47,7 +47,8 @@ def shot(widget, name):
 # ---- the table
 check('the table has only valid colour pairs', look.pairs_check() == [], look.pairs_check())
 src = {f: open(os.path.join(ROOT, f)).read() for f in ('widgets.py', 'explorer.py', 'look.py', 'panels.py', 'copydialog.py',
-                                                      'explorer_features.py', 'features.py', 'menuglyphs.py')}
+                                                      'explorer_features.py', 'features.py', 'menuglyphs.py',
+                                                      'resolve_convert.py', 'encrypted_drives.py')}
 used = set()
 for f, t in src.items():
     used |= set(m[1] or m[2] or m[3] for m in re.finditer(r'\bK\.([a-z_]+)\b(?!\()|%\(([a-z_]+)\)s|K\.hex\("([a-z_]+)"\)', t))

@@ -28,7 +28,8 @@ DESK = os.path.join(HOME, "Desktop")
 XDO = "/usr/bin/xdotool"
 # the keys of `--get / --set` (deskhooks.KEYS); --status lists them under "settings"
 LOOK_KEYS = ("wallpaper.mode", "wallpaper.style", "wallpaper.slideshow.folder", "wallpaper.slideshow.interval_min",
-             "wallpaper.slideshow.shuffle", "wallpaper.image", "wallpaper.color", "icon_size", "label.font",
+             "wallpaper.slideshow.shuffle", "wallpaper.image", "wallpaper.color", "wallpaper_hue_shift",
+             "icon_size", "label.font",
              "label.size_pt", "label.smooth", "label.shadow", "label.lines", "label.line_height",
              "label.letter_spacing", "margin", "middle_click")            # mouse only; keys go through nfua_common.testing.keys
 # The shell's one key sender (XTest; `xdotool key` is forbidden and presses Alt with every

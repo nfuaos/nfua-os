@@ -1993,12 +1993,309 @@ def s_wave_b1_ui_fixes():
     fx.reset()
 
 
+def s_r37_batched_featured_perf():
+    """R37 (P0 PERF): featured() renders cards immediately via programs.load() + single dpkg-query before
+    the async APT worker completes, and invokes aptread.show() <= 1 and aptread.installed() <= 1."""
+    import threading
+    from nfua_install import aptread
+    fx.reset()
+    lists_p = os.path.join(fx.root, "var", "lib", "apt", "lists", "standin_Packages")
+    os.makedirs(os.path.dirname(lists_p), exist_ok=True)
+    open(lists_p, "w").write("standin\n")
+    win.show_page("browse")
+    b = win.pages["browse"]
+    t.ok(spin(20, lambda: b._apt_ready), "R37: baseline browse settled")
+
+    show_calls = []
+    inst_calls = []
+    gate_ev = threading.Event()
+    orig_show, orig_inst = aptread.show, aptread.installed
+
+    def gated_show(names_, *a, **kw):
+        show_calls.append(list(names_))
+        gate_ev.wait(timeout=10)
+        return orig_show(names_, *a, **kw)
+
+    def counted_inst(*a, **kw):
+        inst_calls.append(True)
+        return orig_inst(*a, **kw)
+
+    aptread.show = gated_show
+    aptread.installed = counted_inst
+    try:
+        b.set_category("all", clear_search=True, reload=False)
+        b._clear_cards()
+        b._featured_cache = None
+        b.featured()
+        # Before async aptread.show() completes: cards are ALREADY painted from local JSON + dpkg-query!
+        t.ok(len(b.cards) > 0 and b.find_card("streamstudio") is not None and
+             b.find_card("mediaplayer") is not None and b.find_card("prog:chatter") is not None,
+             "R37: instant first paint populates cards before async APT worker finishes", list(b.cards))
+        t.eq(b.find_card("mediaplayer").action_btn.text(), "Installed \u2713",
+             "R37: instant first paint marks installed packages from dpkg-query")
+        t.ok(not b._apt_ready, "R37: async APT fill still pending while aptread.show is gated")
+        t.ok("Reading the apps catalog" not in b.status.text(),
+             "R37: status does not show blank loading screen during first paint", b.status.text())
+
+        # Release async APT worker and wait for batched fill
+        gate_ev.set()
+        t.ok(spin(20, lambda: b._apt_ready), "R37: async batched APT fill completes")
+        t.ok(len(show_calls) <= 1, "R37: featured() invokes aptread.show at most once", len(show_calls))
+        t.ok(len(inst_calls) <= 1, "R37: featured() invokes aptread.installed at most once", len(inst_calls))
+        t.ok(b.find_card("streamstudio") is not None and b.find_card("snapbrowser") is None and
+             b.find_card("no-such-app") is None,
+             "R37: async APT fill filters out snap wrappers and missing packages cleanly", list(b.cards))
+
+        # Tab switch while worker is in flight finishes safely AND refreshes open prog: details while hidden (P2-1)
+        fp_path = os.path.join(fx.root, "standin", "flatpak.json")
+        fp_bak = open(fp_path).read()
+        w_fp = fx.world()
+        orig_fp_pkg = dict(w_fp["packages"]["flatpak"])
+        try:
+            w_fp["packages"]["flatpak"]["installed"] = "1.16.6-1"
+            fx._write(w_fp)
+            fp_d = json.loads(fp_bak)
+            fp_d["system_remotes"] = {"flathub": "https://flathub.org/repo/flathub.flatpakrepo"}
+            with open(fp_path, "w") as f:
+                json.dump(fp_d, f)
+            gate_ev.clear()
+            b.featured()
+            # During Phase 1 (before flatpak_state runs), select prog:painter -> opens details with b_setup
+            b._select_key("prog:painter")
+            t.ok(b.current == "prog:painter" and not b.rscroll.isHidden() and b.b_setup.isVisibleTo(b),
+                 "R37 P2-1: Phase 1 prog:painter details opened before tab switch")
+            win.show_page("updates")
+            gate_ev.set()
+            t.ok(spin(20, lambda: b._apt_ready), "R37: late worker finishes safely after switching tabs")
+            win.show_page("browse")
+            t.ok(b.current == "prog:painter" and b.b_flathub.isVisibleTo(win) and not b.b_setup.isVisibleTo(win),
+                 "R37 P2-1: switching back to Apps shows refreshed Flathub details (not stale Phase 1)")
+            b.close_details()
+        finally:
+            w_fp = fx.world()
+            w_fp["packages"]["flatpak"] = orig_fp_pkg
+            fx._write(w_fp)
+            with open(fp_path, "w") as f:
+                f.write(fp_bak)
+
+        # P1-3: Cold appstream.json where Phase 1 has title == pkg_id (pkg_lbl None) -> Phase 2 updates title + pkg_lbl
+        from nfua_install import appstream
+        cold_feat = os.path.join(W, "r37-cold-feat.json")
+        with open(cold_feat, "w") as f:
+            json.dump({
+                "format": 1, "curated": [],
+                "categories": [{"id": "office", "name": "Office", "packages": ["editor-classic"]}],
+            }, f)
+        dep11_extra = os.path.join(fx.root, "var", "lib", "apt", "lists", "z_dep11_Components-amd64.yml")
+        with open(dep11_extra, "w") as f:
+            f.write("---\nFile: DEP-11\nOrigin: standin\n---\nType: desktop-application\nID: org.example.Editor\n"
+                    "Package: editor-classic\nName:\n  C: Classic Editor\nSummary:\n  C: Clean plain text editor\n")
+        as_cache = appstream._cache_file()
+        if os.path.exists(as_cache):
+            os.unlink(as_cache)
+        old_feat_env = os.environ.get("NFUA_INSTALL_FEATURED")
+        os.environ["NFUA_INSTALL_FEATURED"] = cold_feat
+        try:
+            gate_ev.clear()
+            b._clear_cards()
+            b._featured_cache = None
+            b.featured()
+            c_p1 = b.find_card("editor-classic")
+            t.ok(c_p1 is not None and c_p1.title_lbl.text() == "editor-classic" and c_p1.pkg_lbl is None,
+                 "R37 P1-3: cold appstream Phase 1 renders title == pkg_id with pkg_lbl=None",
+                 (c_p1 and c_p1.title_lbl.text(), c_p1 and c_p1.pkg_lbl))
+            gate_ev.set()
+            t.ok(spin(20, lambda: b._apt_ready), "R37 P1-3: Phase 2 completes with cold appstream build")
+            c_p2 = b.find_card("editor-classic")
+            t.ok(c_p2 is not None and c_p2.title_lbl.text() == "Classic Editor" and
+                 c_p2.pkg_lbl is not None and c_p2.pkg_lbl.text() == "editor-classic",
+                 "R37 P1-3: Phase 2 updates title and creates secondary pkg_lbl cleanly",
+                 (c_p2 and c_p2.title_lbl.text(), c_p2 and c_p2.pkg_lbl and c_p2.pkg_lbl.text()))
+        finally:
+            if old_feat_env is None:
+                os.environ.pop("NFUA_INSTALL_FEATURED", None)
+            else:
+                os.environ["NFUA_INSTALL_FEATURED"] = old_feat_env
+            if os.path.exists(dep11_extra):
+                os.unlink(dep11_extra)
+            if os.path.exists(as_cache):
+                os.unlink(as_cache)
+
+        # P2-2: Late load_apt error after window close never opens a modal dialog
+        err_ev = threading.Event()
+        def failing_show(names_, *a, **kw):
+            err_ev.wait(timeout=10)
+            raise RuntimeError("simulated late apt failure")
+        aptread.show = failing_show
+        tmp_app = ui.App(qapp, confirm=lambda _d: False)
+        tmp_app.win.show_page("browse")
+        tmp_app.win.close()
+        err_ev.set()
+        t.ok(spin(10, lambda: not tmp_app.threads), "R37 P2-2: failing worker after close finishes")
+        t.eq((tmp_app.messages, tmp_app.last_box), ([], None),
+             "R37 P2-2: late load_apt error after window close does not open modal dialog")
+        tmp_app.win.deleteLater()
+        qapp.processEvents()
+    finally:
+        gate_ev.set()
+        aptread.show, aptread.installed = orig_show, orig_inst
+    fx.reset()
+
+
+def s_r11_r21_r7_r8_ui():
+    """R11 (Updates Patch Notes link), R21 (5 Craft Early Alpha cards), R7 (WinBoat card + prereqs),
+    and R8 (Pro Tools DaVinci Resolve Free & Studio card + download link)."""
+    fx.reset()
+    # R11: Patch Notes link on UpdatesPage
+    win.show_page("updates")
+    up = win.pages["updates"]
+    qapp.processEvents()
+    t.ok(up.patch_notes_link.isVisibleTo(win), "R11: Patch Notes link visible on Updates tab")
+    t.eq(up.patch_notes_link.text(), "Read NFUA OS Patch Notes", "R11: Patch Notes link text")
+    t.eq(up.patch_notes_link.toolTip(), "https://nfuaos.org/patches", "R11: Patch Notes URL tooltip")
+    before_xdg = len(fx.calls("xdg-open"))
+    up.patch_notes_link.click()
+    t.ok(spin(10, lambda: len(fx.calls("xdg-open")) > before_xdg), "R11: clicking Patch Notes opens xdg-open")
+    t.eq(fx.calls("xdg-open")[-1]["args"], ["https://nfuaos.org/patches"],
+         "R11: Patch Notes link opens https://nfuaos.org/patches")
+
+    # R21 + R7 + R8: Load real programs.json & featured.json into BrowsePage
+    from nfua_install import catalog, programs as P, resolve_setup
+    old_feat = os.environ.get("NFUA_INSTALL_FEATURED")
+    old_prog = os.environ.get("NFUA_INSTALL_PROGRAMS")
+    os.environ["NFUA_INSTALL_FEATURED"] = catalog.FILE
+    os.environ["NFUA_INSTALL_PROGRAMS"] = P.FILE
+    try:
+        win.show_page("browse")
+        b = win.pages["browse"]
+        b.set_category("all", clear_search=True, reload=False)
+        b.featured()
+        t.ok(spin(20, lambda: b._apt_ready), "R21/R7/R8: BrowsePage loaded real catalog cleanly")
+
+        # R21: 5 Craft Early Alpha cards + detail badge, FilmCraft & PdfCraft absent
+        craft_ids = ("photocraft", "vectorcraft", "wordcraft", "gridcraft", "artcraft-launcher")
+        for cid in craft_ids:
+            card = b.find_card("prog:" + cid)
+            t.ok(card is not None, "R21: card %s rendered on BrowsePage" % cid)
+            t.ok(card is not None and card.alpha_lbl is not None and card.alpha_lbl.text() == "Early Alpha",
+                 "R21: card %s renders Early Alpha badge pill" % cid,
+                 card and card.alpha_lbl and card.alpha_lbl.text())
+        t.ok(b.find_card("prog:filmcraft") is None and b.find_card("prog:pdfcraft") is None,
+             "R21: FilmCraft and PdfCraft are not in App Installer")
+        b._select_key("prog:photocraft")
+        qapp.processEvents()
+        t.ok(b.d_badge.isVisibleTo(win) and b.d_badge.text() == "Early Alpha",
+             "R21: selecting PhotoCraft shows Early Alpha badge in detail panel")
+
+        # R7: WinBoat card under System + prerequisite status in detail panel
+        b.cat_buttons["system"].click()
+        qapp.processEvents()
+        wb_card = b.find_card("prog:winboat")
+        t.ok(wb_card is not None, "R7: WinBoat card rendered under System category")
+        b._select_key("prog:winboat")
+        qapp.processEvents()
+        facts_txt = b.d_facts.text()
+        t.ok("KVM virtualization:" in facts_txt and "FreeRDP 3:" in facts_txt and "Container engine:" in facts_txt,
+             "R7: WinBoat detail panel surfaces KVM, FreeRDP 3, and container prerequisite status", facts_txt)
+        t.ok("Windows" not in (facts_txt + b.d_desc.text()), "R7: WinBoat UI text is brand-check clean")
+
+        # R8: Pro Tools section + DaVinci Resolve (Free & Studio) card + official Blackmagic download link
+        b.cat_buttons["all"].click()
+        qapp.processEvents()
+        t.ok("Pro Tools" in b._tile_headers, "R8: Pro Tools section header rendered on All view", b._tile_headers)
+        r_card = b.find_card("pro:davinci-resolve")
+        t.ok(r_card is not None and r_card.title_lbl.text() == "DaVinci Resolve (Free & Studio)",
+             "R8: DaVinci Resolve (Free & Studio) card rendered in Pro Tools")
+        t.ok(r_card is not None and r_card.note_lbl is not None and "DNxHR/ProRes/AV1" in r_card.note_lbl.text(),
+             "R8: DaVinci Resolve card displays honest Free vs Studio codec note")
+        b._select_key("pro:davinci-resolve")
+        qapp.processEvents()
+        t.ok(b.b_resolve_dl.isVisibleTo(win) and b.b_resolve_pick.isVisibleTo(win),
+             "R8: selecting DaVinci Resolve shows Download Page and Pick Zip buttons")
+        before_dl = len(fx.calls("xdg-open"))
+        b.b_resolve_dl.click()
+        t.ok(spin(10, lambda: len(fx.calls("xdg-open")) > before_dl),
+             "R8: Open Blackmagic Download Page invokes xdg-open")
+        t.eq(fx.calls("xdg-open")[-1]["args"], [resolve_setup.DOWNLOAD_URL],
+             "R8: opens official Blackmagic DaVinci Resolve download URL")
+        shot(win, "pro-tools-resolve")
+
+        # P0 #1: pick_resolve_zip() with no zip_path calls filedialog.open(...) cleanly
+        import zipfile as _zf
+        fake_zip = os.path.join(W, "DaVinci_Resolve_19.1.4_Linux.zip")
+        with _zf.ZipFile(fake_zip, "w") as zf:
+            zf.writestr("DaVinci_Resolve_19.1.4_Linux.run", b"#!/bin/sh\necho ok\n")
+        fd_calls = []
+        orig_fd_open = ui.filedialog.open
+        orig_confirm = app.confirm
+        try:
+            ui.filedialog.open = lambda *a, **kw: (fd_calls.append((a, kw)), None)[1]
+            app.pick_resolve_zip()
+            t.eq(len(fd_calls), 1, "P0-1: pick_resolve_zip() invokes filedialog.open (cancel returns cleanly)")
+            t.ok("filters" in fd_calls[0][1] and "*.zip" in fd_calls[0][1]["filters"],
+                 "P0-1: filedialog.open receives zip filter", fd_calls[0][1])
+
+            # P0 #1 + P1 #4: pick_resolve_zip() with selected zip checks outdated helper BEFORE APT prereqs
+            ui.filedialog.open = lambda *a, **kw: fake_zip
+            app.confirm = lambda _dlg: False
+            orig_hv = ui.client.helper_version
+            orig_change = app.change
+            change_hits = []
+            try:
+                ui.client.helper_version = lambda *a, **kw: "1.2"
+                app.change = lambda *a, **kw: change_hits.append((a, kw))
+                app.messages.clear()
+                app.pick_resolve_zip()
+                t.eq(change_hits, [], "P1-4: outdated helper refuses BEFORE running APT prereqs")
+                t.ok(app.messages and ui.client.WORDS["Outdated"] in app.messages[-1],
+                     "P1-4: outdated helper reports client.WORDS['Outdated']", app.messages)
+            finally:
+                ui.client.helper_version = orig_hv
+                app.change = orig_change
+
+            # P1 #4: failed InstallResolve (e.g. polkit Dismissed) still cleans up staging dir
+            stage_base = resolve_setup._staging_base()
+            if os.path.isdir(stage_base):
+                import shutil as _sh
+                _sh.rmtree(stage_base, ignore_errors=True)
+            app.confirm = lambda _dlg: True
+            orig_req_pkgs = resolve_setup.required_packages
+            bus.polkit(change="dismissed")
+            try:
+                resolve_setup.required_packages = lambda **kw: {
+                    "gpu_vendor": "nvidia", "opencl_icd": "nvidia-opencl-icd", "all": [], "missing": []}
+                prev_jobs = len(app.jobs)
+                app.install_resolve_zip(fake_zip)
+                t.ok(spin(20, lambda: len(app.jobs) > prev_jobs and app.jobs[-1]["result"] is not None),
+                     "P1-4: InstallResolve failed job completed under dismissed polkit")
+                t.eq(app.jobs[-1]["result"]["error"], "Dismissed", "P1-4: job failed with Dismissed")
+                left_stages = os.listdir(stage_base) if os.path.isdir(stage_base) else []
+                t.eq(left_stages, [], "P1-4: failed InstallResolve cleaned up staging dir (no multi-GB leak)",
+                     left_stages)
+            finally:
+                bus.polkit()
+                resolve_setup.required_packages = orig_req_pkgs
+        finally:
+            ui.filedialog.open = orig_fd_open
+            app.confirm = orig_confirm
+    finally:
+        if old_feat is None:
+            os.environ.pop("NFUA_INSTALL_FEATURED", None)
+        else:
+            os.environ["NFUA_INSTALL_FEATURED"] = old_feat
+        if old_prog is None:
+            os.environ.pop("NFUA_INSTALL_PROGRAMS", None)
+        else:
+            os.environ["NFUA_INSTALL_PROGRAMS"] = old_prog
+    fx.reset()
+
+
 for fn in (s_updates, s_check, s_update_selected, s_update_all_and_fix, s_browse_install,
            s_red_removal, s_autoremove, s_deb, s_appimage, s_cancel, s_extras, s_select, s_flatpak, s_history,
            s_gate, s_no_helper, s_second_start, s_engine, s_licence, s_curated, s_smart_search, s_programs,
            s_gaming, s_geproton_m03, s_maker_updates, s_package_link, s_wave_b1, s_browse_store_m91,
            s_m91_addendum, s_wave_b2, s_m188_four_tabs_and_tiles, s_m186_auto_refresh, s_m195_entry_deep_link,
-           s_wave_b1_ui_fixes):
+           s_wave_b1_ui_fixes, s_r37_batched_featured_perf, s_r11_r21_r7_r8_ui):
     t.section(fn, fn.__name__ + " ran to the end")
 t.eq([a for r in real_runs() for a in r if a in ("dist-upgrade", "--allow-change-held-packages")], [],
      "no forbidden apt word in any real run")

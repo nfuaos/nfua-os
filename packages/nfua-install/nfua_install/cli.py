@@ -135,8 +135,9 @@ def parse(argv):
                 raise SystemExit(2)
             a["install_ge_proton"] = True
             a["page"] = a["page"] or "gaming"
-        elif x in ("--list", "--search", "--programs", "--maker-updates", "--gaming", "--ge-proton", "--alternatives", "--show", "--plan", "--status", "--version", "--catalog", "--history",
-                 "--help", "--inspect", "--appimages", "--extras", "--flatpak"):
+        elif x in ("--list", "--search", "--programs", "--maker-updates", "--gaming", "--ge-proton", "--resolve",
+                   "--winboat", "--alternatives", "--show", "--plan", "--status", "--version", "--catalog", "--history",
+                   "--help", "--inspect", "--appimages", "--extras", "--flatpak"):
             if a["mode"] or a["install_ge_proton"]:
                 raise SystemExit(2)
             a["mode"] = x[2:]
@@ -157,7 +158,7 @@ def parse(argv):
             a["page"] = x[7:]
         elif x.startswith("-") and x != "-":
             raise SystemExit(2)
-        elif a["mode"] in ("search", "programs", "alternatives", "show", "plan", "inspect", "extras"):
+        elif a["mode"] in ("search", "programs", "alternatives", "show", "plan", "inspect", "extras", "resolve"):
             a["args"].append(x)
         elif a["mode"] is None and a["file"] is None and not a["install_ge_proton"]:
             a["file"] = x
@@ -336,10 +337,19 @@ def main(argv):
         if a["mode"] == "gaming":
             from nfua_install import programs
             data = programs.load()
+            secs = programs.gaming()
+            entries = [programs.entry(i, data) for sec in secs for i in sec["programs"]]
+            pkgs = sorted({pk for p in entries if p for pk in programs.route_packages(p.get("route"))})
+            inst_map = aptread.installed()
+            batch = programs._call_show(pkgs, inst=inst_map) if pkgs else {}
+            show_fn = lambda ps, _b=batch: {k: _b[k] for k in ps if k in _b}
+            fp = programs.flatpak_state()
+            fp_fn = lambda fp=fp: fp
             out = []
-            for sec in programs.gaming():
+            for sec in secs:
                 out.append({"id": sec["id"], "name": sec["name"],
-                            "programs": [programs.state(programs.entry(i, data), flatpak_state=programs.flatpak_state)
+                            "programs": [programs.state(programs.entry(i, data), show=show_fn,
+                                                        installed=inst_map, flatpak_state=fp_fn)
                                          for i in sec["programs"]]})
             if a["json"]:
                 print(json.dumps(out, indent=1))
@@ -376,6 +386,37 @@ def main(argv):
                         avail["tag"], " (update available)" if st["update_available"] else " (up to date)"))
                 else:
                     print("Latest release: not checked yet (run with --check)")
+            return 0
+        if a["mode"] == "resolve":
+            from nfua_install import resolve_setup
+            if len(a["args"]) > 1:
+                print("nfua-install --resolve: pass at most one local .zip path", file=sys.stderr)
+                return 2
+            try:
+                plan = resolve_setup.plan_install(zip_path=a["args"][0] if a["args"] else None)
+            except resolve_setup.Problem as e:
+                print("nfua-install: %s" % e, file=sys.stderr)
+                return 1
+            if a["json"]:
+                print(json.dumps(plan, indent=1))
+            else:
+                st = plan["status"]
+                print("DaVinci Resolve: %s" % ("installed (%s)" % st["edition"] if st["installed"] else "not installed"))
+                print("GPU OpenCL ICD: %s" % plan["packages"]["opencl_icd"])
+                if plan["archive"]:
+                    print("Archive: %s %s (%s)" % (plan["archive"]["edition"], plan["archive"]["version"],
+                                                   plan["archive"]["run_name"]))
+            return 0
+        if a["mode"] == "winboat":
+            from nfua_install import winboat
+            st = winboat.check_prereqs()
+            if a["json"]:
+                print(json.dumps(st, indent=1))
+            else:
+                for line in st["summary_lines"]:
+                    print(line)
+                if st["guidance"]:
+                    print(st["guidance"])
             return 0
         if a["mode"] == "programs":
             from nfua_install import programs
@@ -445,9 +486,23 @@ def main(argv):
             print(json.dumps(plan, indent=1))
             return 0 if plan["ok"] else 1
         if a["mode"] == "catalog":
-            from nfua_install import catalog
-            cats = catalog.load(with_details=True)
-            cur = [catalog.entry_state(e) for e in catalog.curated()]
+            from nfua_install import catalog, programs
+            feat_raw = catalog.raw()
+            cur_raw = list(feat_raw.get("curated", []))
+            pdata = programs.load()
+            all_pkgs = {e["package"] for e in cur_raw if e.get("package")}
+            for c in feat_raw.get("categories", ()):
+                for p in c.get("packages", ()):
+                    if not p.startswith(catalog.PROG_PREFIX):
+                        all_pkgs.add(p)
+            for pr in pdata.get("programs", ()):
+                all_pkgs.update(programs.route_packages(pr.get("route")))
+            inst_map = aptread.installed()
+            batch = programs._call_show(sorted(all_pkgs), inst=inst_map) if all_pkgs else {}
+            show_fn = lambda ps, _b=batch: {k: _b[k] for k in ps if k in _b}
+            comps = aptread.components()
+            cats = catalog.load(with_details=True, show=show_fn, installed=inst_map, programs_data=pdata)
+            cur = [catalog.entry_state(e, show=show_fn, installed=inst_map, components=comps) for e in cur_raw]
             if a["json"]:
                 print(json.dumps({"curated": cur, "categories": cats}, indent=1))
             else:

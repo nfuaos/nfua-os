@@ -40,7 +40,8 @@ def keys(path, group="Desktop Entry"):
 env = {"NFUA_COMMON": LIB}
 run = stage.run(os.path.join(ROOT, "install.py"), env=env)
 MUST = ["/usr/bin/nfua-explorer", APP_DIR + "/run.py", APP_DIR + "/explorer.py", APP_DIR + "/fmproxy.py",
-        APP_DIR + "/exwire.py", APP_DIR + "/assets/slots.json", APP_DIR + "/icons/app/nfua-explorer_256.png",
+        APP_DIR + "/exwire.py", APP_DIR + "/resolve_convert.py", APP_DIR + "/encrypted_drives.py",
+        APP_DIR + "/assets/slots.json", APP_DIR + "/icons/app/nfua-explorer_256.png",
         "/usr/share/applications/nfua-explorer.desktop", "/usr/share/applications/nfua-explorer-this-pc.desktop",
         "/usr/share/dbus-1/services/org.freedesktop.FileManager1.service",
         "/usr/share/icons/hicolor/256x256/apps/nfua-explorer.png",

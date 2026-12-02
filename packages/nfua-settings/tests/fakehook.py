@@ -143,6 +143,16 @@ def main(name, args):
                 print(str(e), file=sys.stderr)
                 return 2
         st["settings"] = new
+        if name == "startmenu" and any(k == "size_preset" for k, _ in pairs):
+            _presets = {
+                "compact": {"width": 407, "right_width": 151, "height": 443, "row_height": 28, "icon_size": 22, "font_px": 12},
+                "normal": {"width": 407, "right_width": 151, "height": 490, "row_height": 32, "icon_size": 24, "font_px": 13},
+                "large": {"width": 470, "right_width": 170, "height": 560, "row_height": 38, "icon_size": 30, "font_px": 15},
+            }
+            explicit = {k for k, _ in pairs}
+            for dk, dv in _presets.get(new.get("size_preset"), {}).items():
+                if dk not in explicit and dk in new:
+                    new[dk] = dv
         if name == "nfua-frames" and "effective_title_active" in new:
             new["effective_title_active"] = "#0078d7" if new.get("title_follow_accent") else new.get("title_active", "#000000")
         tmp = _path(name) + ".tmp"

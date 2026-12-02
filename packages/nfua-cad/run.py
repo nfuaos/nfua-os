@@ -102,6 +102,9 @@ def list_windows(as_json):
         state = "not responding" if w["hung"] else "ok" if w["answered"] else "no ping support"
         print("0x%08x  %-7s %-16s %-26s %s%s" % (w["window"], w["pid"] or "?", (w["comm"] or "")[:16], state,
                                                  w["title"][:60], "  [protected]" if w["protection"] == "critical" else ""))
+    for g in data.get("hidden_games") or []:
+        print("%-10s  %-7s %-16s %-26s %s" % ("(hidden)", g["pid"] or "?", (g["comm"] or "")[:16],
+                                              "window hidden", g["title"][:60]))
     return 0
 
 

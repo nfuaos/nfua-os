@@ -307,6 +307,137 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         os.chmod(bad_dir, 0o700)
 
+    # 12. R26: Live OSC 133 prompt detection, inline ghost text, popup, safety gates & menu toggle
+    sug_tab = win.new_tab(cwd=td)
+    pump(450)
+    sp = sug_tab.active_pane()
+    sp._has_focus = True
+    t.eq(sp.prompt_state.in_prompt, True, "R26: live bash shell emits OSC 133;A/B -> in_prompt=True")
+    t.ok(sp.prompt_state.prompt_end_pos is not None, "R26: prompt_end_pos tracked via OSC 133;B")
+
+    # Seed isolated history on the pane's engine so ghost-text & popup tests are deterministic
+    sug_hist = os.path.join(td, "r26_history")
+    with open(sug_hist, "w") as hf:
+        hf.write("git status --short\n")
+    sp.suggest_engine = type(sp.suggest_engine)(history_path=sug_hist)
+
+    # Type 'git st' into live bash and verify ghost text + popup appear
+    sp.vte.feed_child(b"git st")
+    pump(220)
+    t.eq(sp.ghost_label.get_visible(), True, "R26: inline ghost text appears while typing 'git st'")
+    t.eq(sp.ghost_label.suffix, "atus --short", "R26: ghost text offers history suffix 'atus --short'")
+    t.eq(sp.suggest_popup.get_visible(), True, "R26: floating suggestion popup appears for 'git st'")
+    t.ok(any("git status" in s.text for s in sp.suggest_popup.suggestions),
+         "R26: popup lists git status suggestion")
+
+    # Right arrow at EOL accepts ghost text cleanly
+    ev_right = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+    ev_right.keyval = Gdk.KEY_Right
+    ev_right.state = 0
+    t.eq(sp._on_key_press(sp.vte, ev_right), True, "R26: Right arrow at EOL accepts inline ghost text")
+    pump(180)
+    cur_in, _ln, _eol, _c, _r = sp._read_current_input()
+    t.eq(cur_in, "git status --short", "R26: accepted ghost text completed live bash command line")
+
+    # Clear line with Ctrl+U, type 'git st', then Esc dismisses popup/ghost cleanly
+    sp.vte.feed_child(b"\x15")
+    pump(150)
+    sp.vte.feed_child(b"git st")
+    pump(220)
+    t.eq(sp.suggest_popup.get_visible(), True, "R26: popup visible before Esc")
+    ev_esc = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+    ev_esc.keyval = Gdk.KEY_Escape
+    ev_esc.state = 0
+    t.eq(sp._on_key_press(sp.vte, ev_esc), True, "R26: Esc dismisses suggestion popup")
+    t.eq(sp.suggest_popup.get_visible(), False, "R26: popup hidden after Esc")
+    t.eq(sp.ghost_label.get_visible(), False, "R26: ghost text hidden after Esc")
+
+    # Typing continues smoothly and Down+Enter picks a suggestion
+    sp.vte.feed_child(b"a")
+    pump(220)
+    t.eq(sp.suggest_popup.get_visible(), True, "R26: popup reappears on next keystroke after Esc")
+    ev_down = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+    ev_down.keyval = Gdk.KEY_Down
+    ev_down.state = 0
+    t.eq(sp._on_key_press(sp.vte, ev_down), True, "R26: Down selects suggestion row")
+    t.eq(sp.suggest_popup.selected_index, 0, "R26: selected_index is 0 after Down")
+    ev_ret = Gdk.Event.new(Gdk.EventType.KEY_PRESS)
+    ev_ret.keyval = Gdk.KEY_Return
+    ev_ret.state = 0
+    t.eq(sp._on_key_press(sp.vte, ev_ret), True, "R26: Enter picks highlighted suggestion")
+    pump(180)
+    cur_in2, _ln2, _eol2, _c2, _r2 = sp._read_current_input()
+    t.ok(cur_in2.startswith("git sta"), "R26: Down+Enter completed line cleanly", cur_in2)
+
+    # Familiar alias / typo hint ('cls' -> 'clear')
+    sp.vte.feed_child(b"\x15cls")
+    pump(220)
+    t.eq(sp.suggest_popup.get_visible(), True, "R26: popup visible for familiar alias 'cls'")
+    t.ok("clear" in sp.suggest_popup.status_label.get_text(),
+         "R26: status header shows Did you mean 'clear'", sp.suggest_popup.status_label.get_text())
+
+    # Safety gate: password prompt (`read -s -p "Password: "`) suppresses suggestions via OSC 133;C + ~ECHO
+    sp.vte.feed_child(b"\x15read -s -p 'Password: ' _r26pw\n")
+    pump(260)
+    t.eq(sp.prompt_state.in_prompt, False, "R26: OSC 133;C sets in_prompt=False during read -s")
+    t.eq(sp.suggest_popup.get_visible(), False, "R26: popup suppressed during password read -s")
+    t.eq(sp.ghost_label.get_visible(), False, "R26: ghost text suppressed during password read -s")
+    sp.vte.feed_child(b"\x03")
+    pump(260)
+    t.eq(sp.prompt_state.in_prompt, True, "R26: in_prompt restored after Ctrl+C returns to prompt")
+
+    # P1-3 Safety gate: REAL alt-screen escape (\x1b[?1049h / \x1b[?1049l) suppresses suggestions
+    # even while in_prompt stays True (e.g. readline bind -x tools like fzf), without manual set_alt_screen()
+    sp.vte.feed_child(b"git st")
+    pump(220)
+    t.eq(sp.suggest_popup.get_visible(), True, "R26: popup visible before real alt-screen (fresh screen)")
+    sp.vte.feed(b"\x1b[?1049h\x1b[2J\x1b[HFZF_TUI_OVERLAY")
+    pump(120)
+    t.eq(sp.prompt_state.in_prompt, True, "P1-3: in_prompt stayed True (simulating readline bind -x TUI)")
+    t.eq(sp.suggest_popup.get_visible(), False, "P1-3: real CSI ?1049h suppresses popup on fresh screen")
+    t.eq(sp.ghost_label.get_visible(), False, "P1-3: real CSI ?1049h suppresses ghost text on fresh screen")
+    sp.vte.feed(b"\x1b[?1049l")
+    pump(120)
+    t.eq(sp.suggest_popup.get_visible(), True, "P1-3: real CSI ?1049l automatically restores popup")
+
+    # Also test real alt-screen after generating >30 lines of scrollback (vadj collapse path)
+    sp.vte.feed_child(b"\x15seq 1 35\n")
+    pump(350)
+    t.eq(sp.prompt_state.in_prompt, True, "P1-3: back at prompt after scrollback generation")
+    sp.vte.feed_child(b"git st")
+    pump(220)
+    t.eq(sp.suggest_popup.get_visible(), True, "P1-3: popup visible on scrolled screen before alt-screen")
+    sp.vte.feed(b"\x1b[?1049hALT_SCROLLED")
+    pump(120)
+    t.eq(sp.suggest_popup.get_visible(), False, "P1-3: real CSI ?1049h suppresses popup on scrolled screen")
+    t.eq(sp.ghost_label.get_visible(), False, "P1-3: real CSI ?1049h suppresses ghost text on scrolled screen")
+    sp.vte.feed(b"\x1b[?1049l")
+    pump(120)
+    t.eq(sp.suggest_popup.get_visible(), True, "P1-3: real CSI ?1049l restores popup on scrolled screen")
+
+    # P2: Narrow split pane popup width strictly clamps to ov_w - 8
+    narrow_alloc = Gdk.Rectangle()
+    with mock.patch.object(sp.overlay, "get_allocation", return_value=mock.Mock(width=160, height=300)):
+        t.eq(sp._on_overlay_child_position(sp.overlay, sp.suggest_popup, narrow_alloc), True,
+             "P2: overlay positions popup on narrow split pane")
+        t.ok(narrow_alloc.width <= 152, "P2: popup width clamped to <= ov_w - 8 (%d <= 152)" % narrow_alloc.width)
+
+    # 1-click menu toggle (`Suggestions: On` / `Suggestions: Off`) persists to settings.json
+    t.eq(win.suggestions_menu_item.get_label(), "Suggestions: On", "R26: menu shows Suggestions: On by default")
+    win.toggle_suggestions()
+    pump(80)
+    t.eq(win.cfg["suggestions"], False, "R26: toggle_suggestions turns suggestions off")
+    t.eq(win.suggestions_menu_item.get_label(), "Suggestions: Off", "R26: menu label updates to Suggestions: Off")
+    t.eq(sp.suggest_popup.get_visible(), False, "R26: turning suggestions off immediately hides popup")
+    t.eq(_json.load(open(os.environ["NFUA_TERMINAL_CONFIG"])).get("suggestions"), False,
+         "R26: suggestions=False persisted in settings.json")
+    win.toggle_suggestions()
+    pump(80)
+    t.eq(win.cfg["suggestions"], True, "R26: toggle_suggestions turns suggestions back on")
+    t.eq(win.suggestions_menu_item.get_label(), "Suggestions: On", "R26: menu label updates back to Suggestions: On")
+    win.close_tab(sug_tab, confirm=False)
+    pump(50)
+
     win.destroy()
     pump(50)
 

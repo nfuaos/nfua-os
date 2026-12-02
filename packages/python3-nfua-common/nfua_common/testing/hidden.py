@@ -732,7 +732,8 @@ def shot(path, window=0, display=None):
     if not display.startswith(":") or display.split(".")[0] in (":0", ":"):
         raise RuntimeError("shot: refusing display %r (only a private hidden screen)" % display)
     env = {k: v for k, v in os.environ.items()
-           if k not in ("QT_SCREEN_SCALE_FACTORS", "QT_SCALE_FACTOR", "QT_AUTO_SCREEN_SCALE_FACTOR", "WAYLAND_DISPLAY")}
+           if k not in ("QT_SCREEN_SCALE_FACTORS", "QT_SCALE_FACTOR", "QT_AUTO_SCREEN_SCALE_FACTOR",
+                        "WINIT_X11_SCALE_FACTOR", "WAYLAND_DISPLAY")}
     env.update(DISPLAY=display, QT_QPA_PLATFORM="xcb", QT_ENABLE_HIGHDPI_SCALING="0", QT_QPA_PLATFORMTHEME="generic",
                QT_NO_XDG_DESKTOP_PORTAL="1")
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -771,7 +772,8 @@ def wait_painted(window, timeout=5.0, display=None):
     if not display.startswith(":") or display.split(".")[0] in (":0", ":"):
         raise RuntimeError("wait_painted: refusing display %r (only a private hidden screen)" % display)
     env = {k: v for k, v in os.environ.items()
-           if k not in ("QT_SCREEN_SCALE_FACTORS", "QT_SCALE_FACTOR", "QT_AUTO_SCREEN_SCALE_FACTOR", "WAYLAND_DISPLAY")}
+           if k not in ("QT_SCREEN_SCALE_FACTORS", "QT_SCALE_FACTOR", "QT_AUTO_SCREEN_SCALE_FACTOR",
+                        "WINIT_X11_SCALE_FACTOR", "WAYLAND_DISPLAY")}
     env.update(DISPLAY=display, QT_QPA_PLATFORM="xcb", QT_ENABLE_HIGHDPI_SCALING="0", QT_QPA_PLATFORMTHEME="generic",
                QT_NO_XDG_DESKTOP_PORTAL="1")
     try:

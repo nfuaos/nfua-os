@@ -430,6 +430,59 @@ try:
     check("Hardware P1-6: multi-monitor strut sets _NET_WM_STRUT_PARTIAL and deletes _NET_WM_STRUT",
           ("_NET_WM_STRUT_PARTIAL", [0, 0, 0, 960, 0, 0, 0, 0, 0, 0, 0, 3839]) in strut_calls
           and ("DEL", "_NET_WM_STRUT") in strut_calls, strut_calls)
+
+    # ================================================================ R13: Search box geometry (no hexpand gap)
+    r13_cases = [
+        ("classic", "left", "normal", 2.0, 2, 300, False),
+        ("classic", "center", "normal", 2.0, 2, 300, False),
+        ("modern", "center", "normal", 2.0, 2, 300, False),
+        ("modern", "left", "normal", 2.0, 2, 300, False),
+        ("classic", "left", "normal", 2.0, 2, 300, True),
+        ("modern", "center", "normal", 2.0, 2, 300, True),
+        ("classic", "left", "small", 1.0, 1, 240, False),
+        ("modern", "center", "large", 1.5, 1, 420, False),
+    ]
+    for style, align, sz, sc, gtk, bw, tv_shown in r13_cases:
+        env = dict(os.environ, NFUA_SHELL_SCALE=str(sc), GDK_SCALE=str(gtk), NFUA_SHELL_THEME="dark")
+        p, st = start_bar({"style": style, "alignment": align, "size": sz,
+                           "items": ["start", "tasks", "clock"],
+                           "start": {"command": "true"},
+                           "search": {"mode": "box", "box_width": bw},
+                           "taskview": {"shown": tv_shown}}, env)
+        time.sleep(0.25)
+        st = state(env)
+        parts = (st or {}).get("parts") or {}
+        sr_start = parts.get("start")
+        sr_search = parts.get("search")
+        sr_tv = parts.get("taskview")
+        sr_tasks = parts.get("tasks")
+        sbox = ((st or {}).get("search") or {}).get("box") or {}
+        box_r = sbox.get("rect")
+        entry_r = sbox.get("entry_rect")
+        want_w = round(bw * sc)
+        if tv_shown:
+            flush_right = bool(sr_tv and sr_tasks) and sr_tv[0] == sr_search[0] + sr_search[2] \
+                and sr_tasks[0] == sr_tv[0] + sr_tv[2]
+        else:
+            flush_right = bool(sr_tasks) and sr_tasks[0] == sr_search[0] + sr_search[2]
+        check("R13 %s/%s/%s/%d%% bw=%d tv=%s: search flush with start & tasks (0 px gap, w=%d)"
+              % (style, align, sz, round(sc * 100), bw, tv_shown, want_w),
+              bool(sr_start and sr_search and box_r)
+              and sr_search[0] == sr_start[0] + sr_start[2]
+              and flush_right
+              and abs(sr_search[2] - want_w) <= 1
+              and box_r[2] == sr_search[2],
+              (sr_start, sr_search, sr_tv, sr_tasks, box_r))
+        # Entry fills searchbox right up to margin_end (12 modern / 6 classic) + 1 px border
+        max_end_pad = round(((12 if style == "modern" else 6) + 2) * sc) + 2
+        check("R13 %s/%s/%s/%d%% bw=%d: entry stretches to fill searchbox width"
+              % (style, align, sz, round(sc * 100), bw),
+              bool(box_r and entry_r)
+              and entry_r[0] > box_r[0]
+              and 0 < (box_r[0] + box_r[2]) - (entry_r[0] + entry_r[2]) <= max_end_pad
+              and entry_r[2] >= box_r[2] * 0.70,
+              (box_r, entry_r, max_end_pad))
+        stop_bar(p, env)
 finally:
     for p in list(procs):
         p.terminate()

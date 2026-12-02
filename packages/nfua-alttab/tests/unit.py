@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Offscreen unit tests for capture hardening and uncomposited root repaint."""
+"""Offscreen unit tests for capture hardening, uncomposited root repaint, and grab safety."""
 import os
 import sys
 import types
 from unittest.mock import MagicMock, patch
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(HERE)
 LIB = os.environ.get("NFUA_COMMON") or os.path.join(os.path.dirname(ROOT), "nfua-common")
 sys.path.insert(0, LIB)
 sys.path.insert(1, ROOT)
+
+from nfua_common.testing import offscreen  # noqa: E402
+offscreen.setup(app="nfua-alttab")
 
 from nfua_common.testing.check import Checks  # noqa: E402
 
@@ -383,6 +384,211 @@ def test_lockwatch_and_watch_candidates(t):
          "uncomposited without active fullscreen watches shown normal tiles", got_norm)
 
 
+def test_grab_safety_and_invariants(t):
+    import nfua_alttab
+    import taskview
+    import x as xmod
+
+    Session, Switcher = nfua_alttab._daemon_types()
+
+    # 1. X.grab_keyboard rejects BadWindow (rc==0 with X.errors bump) and falls back to root
+    fake_x = object.__new__(xmod.X)
+    fake_x.d = 0x1111
+    fake_x.root = 0x2222
+    fake_x.keyboard_grabbed = False
+    fake_x.grab_window = 0
+
+    calls = []
+
+    def fake_grab(d, w, owner, pm, km, tm):
+        calls.append(("grab", w, pm, km, tm))
+        if w == 0x9999:
+            xmod.X.errors += 1
+            return 0  # libX11 returns GrabSuccess (0) when _XReply fails on BadWindow
+        return 0
+
+    fake_lib = MagicMock()
+    fake_lib.XGrabKeyboard.side_effect = fake_grab
+    fake_lib.XAllowEvents.side_effect = lambda d, mode, tm: calls.append(("allow", mode, tm)) or 1
+    fake_lib.XUngrabKeyboard.side_effect = lambda d, tm: calls.append(("ungrab", tm)) or 1
+    fake_lib.XSync.side_effect = lambda d, disc: calls.append(("sync", disc)) or 1
+    fake_lib.XFlush.side_effect = lambda d: calls.append(("flush",)) or 1
+
+    with patch.object(xmod, "_x", fake_lib):
+        ok = fake_x.grab_keyboard(0, 0x9999)
+        t.ok(ok is True and fake_x.keyboard_grabbed is True and fake_x.grab_window == 0x2222,
+             "grab_keyboard falls back to root when win triggers BadWindow (X.errors bump)",
+             (ok, fake_x.keyboard_grabbed, fake_x.grab_window))
+        t.eq(calls, [("grab", 0x9999, 1, 1, 0), ("grab", 0x2222, 1, 1, 0)],
+             "grab_keyboard uses GrabModeAsync and tries root after win X error")
+
+        calls.clear()
+        fake_x.ungrab_keyboard(12345)
+        t.eq(calls, [("allow", xmod.ASYNC_KEYBOARD, 0), ("ungrab", 12345), ("ungrab", 0), ("sync", 0), ("flush",)],
+             "ungrab_keyboard thaws AsyncKeyboard, ungrabs requested+CurrentTime, syncs and flushes")
+        t.ok(fake_x.keyboard_grabbed is False and fake_x.grab_window == 0,
+             "ungrab_keyboard clears keyboard_grabbed and grab_window")
+
+        calls.clear()
+        fake_x.d = None
+        fake_x.keyboard_grabbed = True
+        fake_x.grab_window = 0x2222
+        fake_x.ungrab_keyboard()
+        t.ok(calls == [] and fake_x.keyboard_grabbed is False and fake_x.grab_window == 0,
+             "ungrab_keyboard safely no-ops when display is already closed (d is None)", calls)
+
+    # 2. Switcher.end() ALWAYS calls ungrab_keyboard even when a timer raises or session is None
+    ungrabs = []
+
+    class BrokenTimer:
+        def stop(self):
+            raise ValueError("simulated unexpected timer error")
+
+        def deleteLater(self):
+            pass
+
+    s = Session()
+    s.timers.append(BrokenTimer())
+    s.grabbed = True
+    sw_broken = types.SimpleNamespace(
+        session=s,
+        tv=types.SimpleNamespace(is_open=False),
+        x=types.SimpleNamespace(ungrab_keyboard=lambda: ungrabs.append("end_err"), flush=lambda: None),
+    )
+    raised = False
+    try:
+        Switcher.end(sw_broken)
+    except ValueError:
+        raised = True
+    t.ok(raised and sw_broken.session is None and ungrabs == ["end_err"],
+         "Switcher.end finally ungrabs even when cleanup raises before ungrab_keyboard", (raised, ungrabs))
+
+    sw_none = types.SimpleNamespace(
+        session=None,
+        tv=types.SimpleNamespace(is_open=False),
+        x=types.SimpleNamespace(ungrab_keyboard=lambda: ungrabs.append("end_none")),
+    )
+    Switcher.end(sw_none)
+    t.eq(ungrabs[-1], "end_none", "Switcher.end ungrabs defensively even when session is already None")
+
+    # 3. Switcher.begin() ungrabs cleanly when show() raises after grab_keyboard succeeded
+    beg_ungrabs = []
+    show_called = []
+
+    def boom_show():
+        show_called.append(True)
+        raise RuntimeError("boom in show")
+
+    sw_beg = types.SimpleNamespace(
+        session=None,
+        tv=types.SimpleNamespace(is_open=False),
+        cfg=dict(nfua_alttab.DEFAULTS, show_delay_ms=0),
+        stats={"opens": 0, "cancelled": 0},
+        windows=types.SimpleNamespace(
+            active=1,
+            list=lambda _w: [types.SimpleNamespace(xid=1, mapped=True, minimized=False)],
+        ),
+        panel=types.SimpleNamespace(winId=lambda: 42),
+        x=types.SimpleNamespace(
+            keyboard_grabbed=False,
+            grab_keyboard=lambda _t, _w=None: setattr(sw_beg.x, "keyboard_grabbed", True) or True,
+            ungrab_keyboard=lambda: (setattr(sw_beg.x, "keyboard_grabbed", False), beg_ungrabs.append("ungrab")),
+            flush=lambda: None,
+        ),
+        _every=lambda _ms, _fn: types.SimpleNamespace(stop=lambda: None, deleteLater=lambda: None),
+        _once=lambda _ms, _fn: types.SimpleNamespace(stop=lambda: None, deleteLater=lambda: None),
+        _poll=lambda: False,
+        is_locked=lambda: False,
+        drain_soon=lambda: None,
+        show=boom_show,
+    )
+    sw_beg._grab_active_desired = lambda: Switcher._grab_active_desired(sw_beg)
+    sw_beg.ensure_ungrabbed = lambda force=False, why="": Switcher.ensure_ungrabbed(sw_beg, force, why)
+    sw_beg.end = lambda: Switcher.end(sw_beg)
+    sw_beg.cancel = lambda: Switcher.cancel(sw_beg)
+    Switcher.begin(sw_beg, False, True, 100)
+    t.ok(show_called == [True] and sw_beg.session is None and not sw_beg.x.keyboard_grabbed and len(beg_ungrabs) >= 1,
+         "Switcher.begin exception in show() cancels sticky session and ungrabs keyboard",
+         (show_called, sw_beg.session, sw_beg.x.keyboard_grabbed, beg_ungrabs))
+
+    # 4. TaskView.close() ALWAYS ungrabs even if _theme_stop raises or is_open was already False
+    tv_ungrabs = []
+    tv_broken = types.SimpleNamespace(
+        is_open=True,
+        menu=None,
+        timers=[],
+        _refresh_timer=None,
+        _theme_stop=lambda: (_ for _ in ()).throw(RuntimeError("theme stop failed")),
+        grabbed=True,
+        area=(0, 0, 100, 100),
+        last={},
+        queue=[],
+        _images={},
+        end_rename=lambda _v: None,
+        note_state=lambda _w: None,
+        view=types.SimpleNamespace(hide=lambda: None, drag=None, press=None, hover=None),
+        thumbs=types.SimpleNamespace(captures=0, spent=0.0, release=lambda: None),
+        x=types.SimpleNamespace(
+            keyboard_grabbed=True,
+            ungrab_keyboard=lambda: (setattr(tv_broken.x, "keyboard_grabbed", False), tv_ungrabs.append("tv_ungrab")),
+            clear_root_area=lambda *_a: None,
+            sync=lambda: None,
+            flush=lambda: None,
+        ),
+        sw=types.SimpleNamespace(session=None, drain_soon=lambda: None),
+    )
+    taskview.TaskView.close(tv_broken)
+    t.ok(tv_broken.is_open is False and tv_broken.grabbed is False and tv_ungrabs == ["tv_ungrab"],
+         "TaskView.close survives _theme_stop failure and still ungrabs keyboard", tv_ungrabs)
+
+    tv_stale = types.SimpleNamespace(
+        is_open=False,
+        menu=None,
+        timers=[],
+        _refresh_timer=None,
+        _theme_stop=None,
+        grabbed=False,
+        end_rename=lambda _v: None,
+        x=types.SimpleNamespace(
+            keyboard_grabbed=True,
+            ungrab_keyboard=lambda: (setattr(tv_stale.x, "keyboard_grabbed", False), tv_ungrabs.append("stale_ungrab")),
+        ),
+        sw=types.SimpleNamespace(session=None),
+    )
+    taskview.TaskView.close(tv_stale)
+    t.eq(tv_ungrabs[-1], "stale_ungrab",
+         "TaskView.close releases stale leaked grab even when is_open is already False")
+
+    # 5. status() invariant self-heals a leaked grab when both Switcher and Task View are closed
+    heal_calls = []
+    sw_stat = types.SimpleNamespace(
+        session=None,
+        tv=types.SimpleNamespace(is_open=False),
+        grab_ok=True,
+        _retry_n=0,
+        _retry_ms=0,
+        _retry=None,
+        sticky_ok=True,
+        cfg=dict(nfua_alttab.DEFAULTS),
+        thumbs=types.SimpleNamespace(live=True, watched={}, cache={}),
+        scale=1,
+        last={},
+        stats={},
+        lockwatch=types.SimpleNamespace(state=lambda: {}),
+        tv_status=lambda: {"open": False},
+        x=types.SimpleNamespace(
+            keyboard_grabbed=True,
+            ungrab_keyboard=lambda: (setattr(sw_stat.x, "keyboard_grabbed", False), heal_calls.append("healed")),
+        ),
+    )
+    sw_stat._grab_active_desired = lambda: Switcher._grab_active_desired(sw_stat)
+    sw_stat.ensure_ungrabbed = lambda force=False, why="": Switcher.ensure_ungrabbed(sw_stat, force, why)
+    st = Switcher.status(sw_stat)
+    t.ok(heal_calls == ["healed"] and st["keyboard_grabbed"] is False and st["open"] is False,
+         "status() self-heals leaked keyboard grab when open=False and reports keyboard_grabbed=False",
+         (heal_calls, st.get("keyboard_grabbed"), st.get("open")))
+
+
 def main():
     t = Checks("nfua-alttab unit")
     test_is_valid_capture(t)
@@ -390,6 +596,7 @@ def main():
     test_x_clear_and_shrink_guards(t)
     test_end_and_taskview_repaint(t)
     test_lockwatch_and_watch_candidates(t)
+    test_grab_safety_and_invariants(t)
     return t.finish()
 
 

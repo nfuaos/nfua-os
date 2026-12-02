@@ -93,3 +93,6 @@ mesa-utils
 vulkan-tools
 vainfo
 fonts-noto-cjk
+fonts-noto-mono
+libfuse2t64
+numlockx

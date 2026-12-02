@@ -31,7 +31,15 @@ FOOTER_LINKS = (
     ("lockscreen", "Lock screen background", ("nfua-settings", "--page", "lockscreen")),
 )
 FOLDER_STYLES = (("classic", "Classic / Rounded"), ("esports", "Esports"))
+FOLDER_STYLE_SETTINGS_ICON = {"classic": "line", "esports": "sharp"}
+FOLDER_STYLE_BUTTON_STYLES = {
+    "classic": "QPushButton { border-radius: 7px; }",
+    "esports": "QPushButton { border-radius: 0px; }",
+}
+FOLDER_STYLE_TIP = "Sets both folder icons and Settings icons — customize separately in Settings"
 FOLDER_STYLE_LOCKED = "started from an %s: folder style is changed only from the desktop" % automation.label()
+HUE_SHIFT_MODES = (("off", "Off"), ("slow", "Slow"), ("medium", "Medium"), ("fast", "Fast"))
+HUE_SHIFT_HINT = "Subtle zero-compositor colour cycle; auto-pauses in games & fullscreen"
 
 
 def _explorer_args(*args):
@@ -43,6 +51,17 @@ def _explorer_args(*args):
     if os.path.isfile(run_py):
         return [sys.executable, run_py, *map(str, args)]
     return None
+
+
+def _settings_args(*args):
+    """CLI argv for nfua-settings (installed command on PATH / ~/.local/bin, or None)."""
+    return colours._app_args("nfua-settings", *args)
+
+
+def _settings_cfg_path():
+    """Settings' own config file path, for the automation safety gate."""
+    cfg_home = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(cfg_home, "nfua", "settings", "config.json")
 
 
 def _folder_style_gate():
@@ -322,6 +341,25 @@ class Personalize(QDialog):
         fl.addWidget(self.fit)
         lay.addWidget(self.fit_part)
 
+        # ---- Ambient hue shift (shown for Picture and Slideshow)
+        self.hue_shift_part = QWidget()
+        hl = QVBoxLayout(self.hue_shift_part)
+        hl.setContentsMargins(0, 4, 0, 0)
+        hl.setSpacing(3)
+        hrow = QHBoxLayout()
+        hrow.setSpacing(6)
+        self.hue_shift_label = QLabel("Ambient hue shift")
+        hrow.addWidget(self.hue_shift_label)
+        self._hue_shift_group, self.hue_shift_btns = colours.make_button_group(
+            self, hrow, HUE_SHIFT_MODES, "hueShift_", self._set_hue_shift,
+        )
+        hrow.addStretch(1)
+        hl.addLayout(hrow)
+        self.hue_shift_hint = QLabel(HUE_SHIFT_HINT)
+        self.hue_shift_hint.setWordWrap(True)
+        hl.addWidget(self.hue_shift_hint)
+        lay.addWidget(self.hue_shift_part)
+
         # ---- Solid background color (ONLY shown when Background == Solid color, M-08)
         self.color_part = QWidget()
         col_l = QVBoxLayout(self.color_part)
@@ -373,10 +411,14 @@ class Personalize(QDialog):
         lay.addLayout(row)
         fs_row = QHBoxLayout()
         fs_row.setSpacing(6)
-        fs_row.addWidget(QLabel("Folder style"))
+        self.folder_style_label = QLabel("Icon & folder style")
+        self.folder_style_label.setToolTip(FOLDER_STYLE_TIP)
+        fs_row.addWidget(self.folder_style_label)
         self._folder_style_group, self.folder_style_btns = colours.make_button_group(
             self, fs_row, FOLDER_STYLES, "folderStyle_", self._set_folder_style,
         )
+        for _b in self.folder_style_btns.values():
+            _b.setToolTip(FOLDER_STYLE_TIP)
         fs_row.addStretch(1)
         lay.addLayout(fs_row)
         self.folder_style_msg = QLabel("")
@@ -438,6 +480,7 @@ class Personalize(QDialog):
         self.auto.toggled.connect(lambda on: self.view.set_auto_arrange(on))
         self.align.toggled.connect(lambda on: self.view.set_align(on))
         self.colours.changed.connect(self._refresh_folder_style)
+        self.colours.changed.connect(self._refresh_hue_shift)
         view.statusChanged.connect(self.load)
 
     # ---- state
@@ -517,6 +560,7 @@ class Personalize(QDialog):
         self.thumbs_part.setVisible(is_pic or is_sel_pics)
         self.all_builtin_btn.setVisible(is_sel_pics)
         self.fit_part.setVisible(is_pic or is_ss)
+        self.hue_shift_part.setVisible(is_pic or is_ss)
         self.color_part.setVisible(is_col)
         self.pic_label.setText("Choose pictures to rotate" if is_sel_pics else "Choose your picture")
         self.ss_folder_lbl.setText(ss["folder"] or "No folder selected")
@@ -531,14 +575,29 @@ class Personalize(QDialog):
         if key != getattr(self, "_shown", None):
             self._shown = key
             self.fill_thumbs(avail, mode, wp.get("image"), sel_pics)
+        self._refresh_hue_shift()
         self._refresh_folder_style()
+
+    def _refresh_hue_shift(self):
+        cur = self.view.cfg.get("wallpaper_hue_shift", "off")
+        if cur not in dict(HUE_SHIFT_MODES):
+            cur = "off"
+        acc = self.colours.accent() if hasattr(self, "colours") else colours.DEFAULT_ACCENT
+        colours.sync_button_group(self._hue_shift_group, self.hue_shift_btns, cur, True, acc)
+
+    def _set_hue_shift(self, mode):
+        if mode not in dict(HUE_SHIFT_MODES):
+            return
+        self.change({"wallpaper_hue_shift": mode})
+        self._refresh_hue_shift()
 
     def _refresh_folder_style(self):
         cur, avail = _read_folder_style()
         why = _folder_style_gate()
         acc = self.colours.accent() if hasattr(self, "colours") else colours.DEFAULT_ACCENT
         colours.sync_button_group(self._folder_style_group, self.folder_style_btns,
-                                  cur, why is None and avail, acc)
+                                  cur, why is None and avail, acc,
+                                  extra_styles=FOLDER_STYLE_BUTTON_STYLES)
         if why:
             self.folder_style_msg.setText(why)
             self.folder_style_msg.show()
@@ -570,11 +629,22 @@ class Personalize(QDialog):
             self.folder_style_msg.setText((err or out).strip() or "File Explorer refused the change")
             self.folder_style_msg.show()
             return
+        settings_err = ""
+        icon_style = FOLDER_STYLE_SETTINGS_ICON.get(style)
+        if icon_style and not colours.automation_locked(_settings_cfg_path(), FOLDER_STYLE_LOCKED):
+            s_argv = _settings_args("--set", "icon_style=" + icon_style)
+            if s_argv:
+                s_rc, s_out, s_err = colours._run_tool(s_argv, timeout=10)
+                if s_rc != 0:
+                    settings_err = (s_err or s_out).strip() or "Settings refused the icon style change"
         if hasattr(self.view, "host") and hasattr(self.view.host, "follow_explorer_cfg"):
             self.view.host.follow_explorer_cfg()
         if hasattr(self.view, "apply_settings"):
             self.view.apply_settings()
         self._refresh_folder_style()
+        if settings_err and not self.folder_style_msg.isVisible():
+            self.folder_style_msg.setText(settings_err)
+            self.folder_style_msg.show()
 
     def fill_thumbs(self, avail, mode, current_img, sel_pics):
         while self.thumb_grid.count():

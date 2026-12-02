@@ -985,4 +985,243 @@ t.ok(_r2.returncode == 2 and _r2.stdout == "" and len(_r2.stderr.strip().splitli
      "G-13: --list --json with unreachable DISPLAY exits 2 with a one-line message on stderr",
      (_r2.returncode, _r2.stdout, _r2.stderr))
 
+# ---------------------------------------------------------------- R25: withdrawn / unmapped games via /proc
+from nfua_cad import listing as _listing  # noqa: E402
+from nfua_common import automation as _auto  # noqa: E402
+
+with tempfile.TemporaryDirectory() as r25_root:
+    def mk25(pid, comm, ppid, argv, env=None, state="S", start=1000):
+        d = os.path.join(r25_root, str(pid))
+        os.makedirs(os.path.join(d, "task", str(pid)), exist_ok=True)
+        st_line = "%d (%s) %s %d 0 0 0 0 0 0 0 0 0 100 50 0 0 20 0 1 0 %d 0 0" % (pid, comm, state, ppid, start)
+        open(os.path.join(d, "stat"), "w").write(st_line)
+        open(os.path.join(d, "task", str(pid), "stat"), "w").write(st_line)
+        open(os.path.join(d, "cmdline"), "wb").write(b"\0".join(a.encode() for a in argv) + b"\0")
+        open(os.path.join(d, "environ"), "wb").write(b"\0".join(("%s=%s" % kv).encode() for kv in (env or {}).items()))
+
+    mk25(1, "systemd", 0, ["/sbin/init"], start=1)
+    # Protected / session / NFUA / Steam client processes (MUST NEVER be misclassified as killable games)
+    mk25(100, "Xorg", 1, ["/usr/lib/xorg/Xorg"], start=10)
+    mk25(101, "xfce4-session", 1, ["xfce4-session"], start=11)
+    mk25(102, "xfwm4", 101, ["xfwm4"], start=12)
+    mk25(103, "lightdm", 1, ["/usr/sbin/lightdm"], start=13)
+    mk25(104, "python3", 101, ["python3", "/opt/apps/nfua-taskbar/run.py", "--daemon"], {"STEAM_GAME": "4850"}, start=14)
+    mk25(105, "python3", 101, ["python3", "/opt/apps/nfua-power/run.py", "--daemon"], start=15)
+    mk25(106, "xfsettingsd", 101, ["xfsettingsd"], {"STEAM_GAME": "4850"}, start=16)
+    mk25(107, "xsecurelock", 1, ["xsecurelock"], {"WINEPREFIX": "/games/4850/pfx"}, start=17)
+    mk25(110, "steam", 101, ["/usr/lib/steam/steam"], {"STEAM_GAME": "0", "SteamAppId": "0"}, start=20)
+    mk25(111, "steamwebhelper", 110, ["/usr/lib/steam/steamwebhelper"], {"STEAM_GAME": "4850"}, start=21)
+    mk25(112, "srt-logger", 110, ["srt-logger"], {"SteamAppId": "4850"}, start=22)
+    mk25(113, "bash", 101, ["/bin/bash", "/usr/bin/steam.sh"], start=23)
+    mk25(120, "firefox", 101, ["firefox"], {"STEAM_GAME": "0", "SteamAppId": "0"}, start=30)
+    mk25(121, "reaper", 101, ["/usr/bin/reaper", "/tmp/song.rpp"], start=31)       # DAW, not Steam reaper
+    mk25(122, "wineserver", 1, ["wineserver"], {"WINEPREFIX": "/idle/pfx"}, start=32)  # bare idle wineserver
+
+    # Case 1: Withdrawn Steam reaper AppId=4850 (without SteamLaunch) + child .exe + wineserver + helper
+    mk25(200, "reaper", 110, ["reaper", "AppId=4850", "--", "pv-adverb"], {"DISPLAY": ":0"}, start=2000)
+    mk25(201, "pv-adverb", 200, ["pv-adverb", "--", "proton"], {"DISPLAY": ":0"}, start=2001)
+    mk25(202, "Game4850.exe", 201, ["Z:\\games\\Game4850.exe"],
+         {"WINEPREFIX": "/games/4850/pfx", "STEAM_GAME": "4850", "DISPLAY": ":0"}, start=2002)
+    mk25(203, "wineserver", 1, ["wineserver"], {"WINEPREFIX": "/games/4850/pfx"}, start=2003)
+    mk25(204, "services.exe", 1, ["C:\\windows\\system32\\services.exe"], {"WINEPREFIX": "/games/4850/pfx"}, start=2004)
+
+    # Case 2: Standalone process with STEAM_GAME / SteamAppId env (no reaper parent)
+    mk25(300, "space_sim", 1, ["/games/space_sim"], {"STEAM_GAME": "9999", "DISPLAY": ":0"}, start=3000)
+    mk25(301, "space_worker", 300, ["/games/space_worker"], {"SteamAppId": "9999", "DISPLAY": ":0"}, start=3001)
+
+    # Case 3: Withdrawn gamescope session (root on :0, child on nested :1)
+    mk25(400, "gamescope", 101, ["gamescope", "-f", "--", "Hollow.exe"], {"DISPLAY": ":0"}, start=4000)
+    mk25(401, "Hollow.exe", 400, ["Z:\\games\\Hollow.exe"], {"WINEPREFIX": "/games/hollow/pfx", "DISPLAY": ":1"}, start=4001)
+
+    # Case 4: Reaper left stuck after game .exe exited (only reaper + wineserver remain)
+    mk25(500, "reaper", 110, ["reaper", "SteamLaunch", "AppId=7777", "--", "x"],
+         {"STEAM_COMPAT_DATA_PATH": "/compat/7777", "DISPLAY": ":0"}, start=5000)
+    mk25(501, "wineserver", 1, ["wineserver"], {"WINEPREFIX": "/compat/7777/pfx"}, start=5001)
+
+    # Case 5: Zombie reaper (already exited, must NOT be detected)
+    mk25(550, "reaper", 110, ["reaper", "AppId=8888"], state="Z", start=5500)
+
+    os.environ["NFUA_CAD_PROC"] = r25_root
+    try:
+        hg = procs.hidden_games(display=":0")
+        by_pid = {g["pid"]: g for g in hg}
+        t.eq(set(by_pid), {202, 300, 401, 500},
+             "R25 hidden_games: finds reaper AppId=4850, STEAM_GAME=9999, gamescope, and stuck reaper 7777; ignores Steam/protected/session/nfua/DAW/idle/zombie",
+             by_pid)
+        t.eq((by_pid[202]["title"], by_pid[202]["appid"], by_pid[202]["root"], by_pid[202]["members"]),
+             ("Game4850.exe (AppId 4850)", "4850", 200, [200, 201, 202, 203, 204]),
+             "R25 reaper AppId=4850: title, appid, root, and full killable tree (excluding xsecurelock/steam/nfua/session)")
+        t.eq((by_pid[300]["title"], by_pid[300]["appid"], by_pid[300]["members"]),
+             ("space_sim (AppId 9999)", "9999", [300, 301]),
+             "R25 STEAM_GAME/SteamAppId env: native game without reaper detected and grouped")
+        t.eq((by_pid[401]["title"], by_pid[401]["root"], by_pid[401]["members"]),
+             ("Hollow.exe", 400, [400, 401]),
+             "R25 gamescope: root + nested DISPLAY=:1 child merged into one group")
+        t.eq((by_pid[500]["title"], by_pid[500]["appid"], by_pid[500]["members"]),
+             ("Game (AppId 7777)", "7777", [500, 501]),
+             "R25 stuck reaper without .exe: labeled Game (AppId 7777) with wineserver included")
+
+        # Never misclassify Steam client, protected, session, or nfua-* processes
+        all_members = {p for g in hg for p in g["members"]}
+        for bad_pid in (100, 101, 102, 103, 104, 105, 106, 107, 110, 111, 112, 113, 120, 121, 122, 550):
+            t.ok(bad_pid not in all_members, "R25: pid %d never included in hidden_games targets" % bad_pid)
+
+        # Display isolation: hidden test display :100 skips :0 games
+        t.eq(procs.hidden_games(display=":100"), [], "R25: display :100 ignores host :0 games")
+
+        # Mapped window suppresses duplicate hidden_game entry; a critical process (107) in the
+        # prefix is excluded from members and must NOT suppress the hidden game
+        hg_mapped = procs.hidden_games(mapped_pids={202}, display=":0")
+        t.eq({g["pid"] for g in hg_mapped}, {300, 401, 500},
+             "R25: game with mapped window (pid 202) is not duplicated as hidden")
+        hg_crit_mapped = procs.hidden_games(mapped_pids={107}, display=":0")
+        t.ok(202 in {g["pid"] for g in hg_crit_mapped},
+             "R25: mapped critical process (107) excluded from members does not hide game 202")
+
+        # Session parts (106 xfsettingsd) must NEVER be classified as a game or included in game_group
+        t.eq(procs.game_group(106), (None, []), "R25 game_group: session part (106) returns (None, [])")
+        t.ok(106 not in procs.game_group(202)[1], "R25 game_group: session part (106) excluded from game 202's group")
+        t.eq(procs.game_group(107), (None, []), "R25 game_group: critical process (107) returns (None, [])")
+
+        # Cad.kill_hard with mismatched pid_start on a Wine PID must collect 0 helpers and send 0 signals
+        kh_cad = cadapp.Cad.__new__(cadapp.Cad)
+        kh_cad.act_lock = threading.Lock()
+        kh_cad.act_x = type("_AX", (), {"kill_client": lambda self, w: None})()
+        kh_cad.stats = {}
+        kh_sent = []
+        orig_send = procs.send
+
+        def spy_send(p, sig, expected_start=None):
+            res = orig_send(p, sig, expected_start=expected_start)
+            if res:
+                kh_sent.append((p, sig, expected_start))
+            return res
+
+        procs.send = spy_send
+        try:
+            kh_gone = kh_cad.kill_hard(0, 202, 0, pid_start=99999)
+            t.eq((kh_gone, kh_cad.stats.get("last_kill", {}).get("helpers"), kh_sent),
+                 (True, [], []),
+                 "R25 kill_hard: mismatched pid_start on Wine pid collects 0 helpers and sends 0 signals")
+        finally:
+            procs.send = orig_send
+
+        # terminate_group enforces root_start even when root is absent from starts dict
+        rs_calls = []
+        res_rs = procs.terminate_group(
+            [200], starts={}, root=200, root_start=99999, grace=0.0, wait=0.0,
+            signal_fn=lambda p, s, st: (rs_calls.append((p, s, st)), True)[1],
+        )
+        t.eq((res_rs["signaled"], res_rs["killed"], rs_calls), ([], [], []),
+             "R25 terminate_group: enforces root_start when root not in starts dict")
+
+        # listing.snapshot (--list --json) with a FakeX where pid 202 has a WITHDRAWN window and pid 120 (firefox) is normal
+        class R25FakeX:
+            xres = True
+            xi2 = True
+            def select(self, on): pass
+            def clients(self): return [0x10, 0x20]
+            def ping(self, w, tok): return False
+            def sync(self): pass
+            def next(self, ms): return _cadx.EV_NONE, []
+            def active(self): return 0x10
+            def pid(self, w): return (120, True) if w == 0x10 else (202, True)
+            def claimed_pid(self, w): return 120 if w == 0x10 else 202
+            def text(self, w): return ("Firefox", "firefox", "Firefox") if w == 0x10 else ("Game4850", "game4850", "steam_app_4850")
+            def info(self, w):
+                if w == 0x10:
+                    return {"viewable": True, "state": "normal", "type": "normal"}
+                return {"viewable": False, "state": "withdrawn", "type": "normal"}
+            def geometry(self, w): return small
+            def overrides(self, skip=0): return []
+
+        snap = _listing.snapshot(ping_ms=10, x=R25FakeX(), display=":0")
+        h_pids = {g["pid"]: g for g in snap["hidden_games"]}
+        t.eq(set(h_pids), {202, 300, 401, 500},
+             "R25 --list --json: withdrawn X11 game (202) + windowless games appear in hidden_games")
+        t.eq((h_pids[202]["window"], h_pids[202]["window_hidden"], h_pids[202]["label"], h_pids[202]["appid"]),
+             (0, True, "Window hidden", "4850"),
+             "R25 --list --json: hidden_games entry carries Window hidden label and AppId")
+        t.eq(h_pids[202]["game_group"], [200, 201, 202, 203, 204],
+             "R25 --list --json: hidden_games entry carries full Kill game group")
+
+        # Monitor.round() + build_rows() + row_detail() + Model.set_rows() with multiple win=0 games
+        pg_r25 = hang.Pongs()
+        mo_r25 = hang.Monitor(R25FakeX(), pg_r25, mon, ping_ms=10, hung_after=5.0, display=":0")
+        cands_r25 = mo_r25.round(raw=False)
+        rows_r25 = hang.build_rows(cands_r25, [0x10], raw=False, own_pid=1)
+        hidden_rows = [r for r in rows_r25 if r["kind"] == "hidden_game"]
+        t.eq(len(hidden_rows), 4, "R25 build_rows: all 4 withdrawn/windowless games get distinct rows (no win=0 collision)")
+        t.ok(all(r["window_hidden"] and r["group"] and not r["culprit"] for r in hidden_rows),
+             "R25 build_rows: every hidden_game has Kill game group and is never preselected as culprit")
+        t.eq(rows_r25[-1]["pid"], 120, "R25 build_rows: hidden games appear before ordinary answering windows (firefox last)")
+        r202 = next(r for r in hidden_rows if r["pid"] == 202)
+        det202 = row_detail(r202)
+        t.ok("Window hidden" in det202 and "game: 5 processes" in det202 and "Game4850.exe (AppId 4850)" == r202["title"],
+             "R25 row_detail: labels withdrawn game with AppId, Window hidden, and process count", (r202["title"], det202))
+        m25 = Model(3840, 2160, 2.0)
+        m25.set_rows(rows_r25)
+        t.ok(any(it.id == "game:0" and it.enabled for it in m25.layout()),
+             "R25 Model: Kill game button enabled for withdrawn game row")
+        m25.focus_to("game:2")
+        # Re-order hidden rows: focus must follow the exact win=0 row by its pid/root key!
+        pid_focused = rows_r25[2]["pid"]
+        reordered = [rows_r25[2], rows_r25[0], rows_r25[1], rows_r25[3], rows_r25[4]]
+        m25.set_rows(reordered)
+        t.eq((m25.focus, reordered[0]["pid"]), ("game:0", pid_focused),
+             "R25 Model.set_rows: focus follows a windowless game across ping rounds without win=0 collision")
+
+        # PID identity (start time) verification + nfua_common.automation gate + terminate_group()
+        t.eq(procs.same_process(202, 2002), True, "R25 same_process: matching starttime -> True")
+        t.eq(procs.same_process(202, 9999), False, "R25 same_process: mismatched starttime (recycled PID) -> False")
+        t.eq(procs.send(202, 0, expected_start=9999), False, "R25 send: refuses signaling when starttime changed")
+
+        # Automation gate: marker variable in os.environ blocks send() and terminate_group()
+        mark_key = _auto.prefixes()[0] + "TEST_GUARD"
+        os.environ[mark_key] = "1"
+        try:
+            t.eq(procs.automation_blocked(), True, "R25 automation_blocked: True when automation marker is set")
+            t.eq(procs.send(202, 0, expected_start=2002), False, "R25 send: refused in automation session")
+            sig_calls = []
+            res_auto = procs.terminate_group([200, 201, 202, 203], starts={200: 2000, 201: 2001, 202: 2002, 203: 2003},
+                                             root=200, root_start=2000, grace=0.0, wait=0.0,
+                                             signal_fn=lambda p, s, st: (sig_calls.append((p, s, st)), True)[1])
+            t.ok(res_auto["refused"] and not sig_calls, "R25 terminate_group: refused with 0 signals in automation session", res_auto)
+        finally:
+            os.environ.pop(mark_key, None)
+
+        # terminate_group() cleanly sends SIGTERM then SIGKILL to survivors, skips protected/Steam/nfua/recycled PIDs
+        calls_tg = []
+
+        def fake_signal(p, sig, st_val):
+            calls_tg.append((p, sig, st_val))
+            # 201 exits cleanly on SIGTERM; 200/202/203/204 ignore SIGTERM and die on SIGKILL
+            if sig == procs.SIGTERM and p == 201:
+                mk25(201, "pv-adverb", 200, ["pv-adverb"], state="Z", start=2001)
+            elif sig == procs.SIGKILL:
+                mk25(p, "gone", 1, ["gone"], state="Z", start=st_val)
+            return True
+
+        # Include protected (107), session part (106), Steam client (110), nfua-taskbar (104), and a recycled PID (204 with wrong expected start)
+        res_tg = procs.terminate_group(
+            [107, 106, 110, 104, 200, 201, 202, 203, 204],
+            starts={200: 2000, 201: 2001, 202: 2002, 203: 2003, 204: 99999},
+            root=200, root_start=2000, grace=0.0, wait=0.0, signal_fn=fake_signal,
+        )
+        t.eq(res_tg["refused"], False, "R25 terminate_group: runs outside automation session")
+        t.eq(res_tg["signaled"], [200, 201, 202, 203],
+             "R25 terminate_group: SIGTERM sent to verified game tree only (wineserver last; protected/session/Steam/nfua/recycled skipped)",
+             res_tg)
+        t.eq(res_tg["killed"], [200, 202, 203],
+             "R25 terminate_group: SIGKILL sent only to surviving verified targets (201 already exited on SIGTERM)",
+             res_tg)
+        t.ok(res_tg["gone"], "R25 terminate_group: reports gone=True after all verified targets end")
+        signaled_pids = {p for p, _s, _st in calls_tg}
+        t.ok(not (signaled_pids & {107, 106, 110, 104, 204}),
+             "R25 terminate_group: never signaled protected (107), session (106), steam (110), nfua-taskbar (104), or recycled pid (204)",
+             calls_tg)
+        t.ok(106 in res_tg["skipped"], "R25 terminate_group: session part (106) recorded in skipped", res_tg)
+    finally:
+        del os.environ["NFUA_CAD_PROC"]
+
 testing.qt_exit(t) if hasattr(testing, "qt_exit") else sys.exit(t.finish())

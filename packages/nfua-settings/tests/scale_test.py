@@ -24,6 +24,7 @@ os.environ.update(fixtures.seed_storage(W))
 os.environ["PATH"] = W + "/bin:" + os.environ["PATH"]
 fixtures.seed_display(W)                 # the stand-in monitor (3840 px on 700 mm) the Recommended mark comes from
 fixtures.tool(W + "/bin", "xfce4-session-logout")
+fixtures.tool(W + "/bin", "dbus-update-activation-environment")
 REALS = [os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".config", *d, "scale.json") for d in (("nfua", "shell"), ("win10shell",))]
 REAL = REALS[0]
 REAL_BEFORE = [os.stat(p).st_mtime_ns if os.path.exists(p) else None for p in REALS]
@@ -109,6 +110,11 @@ pump(150)
 with open(W + "/scale.json") as f:
     check("150%: a fractional step is written as 1.5", json.load(f) == {"scale": 1.5} and scale.shell_scale() == 1.5
           and "150%" in sc.msg.text(), sc.msg.text())
+calls_log = open(os.environ["NFUA_SETTINGS_CALLS"]).read().splitlines() if os.path.exists(os.environ["NFUA_SETTINGS_CALLS"]) else []
+dbus_lines = [c for c in calls_log if c.startswith("dbus-update-activation-environment --systemd ")]
+check("R20: scale apply propagates WINIT_X11_SCALE_FACTOR via dbus-update-activation-environment",
+      any("WINIT_X11_SCALE_FACTOR=1.5" in c and "QT_SCREEN_SCALE_FACTORS=" in c and "XCURSOR_SIZE=" in c
+          and "QT_FONT_DPI=96" in c for c in dbus_lines), str(dbus_lines))
 try:
     pages.system._scale_set(3.5)
     off = ""

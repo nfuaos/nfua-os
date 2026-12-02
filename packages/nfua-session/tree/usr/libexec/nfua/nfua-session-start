@@ -1,15 +1,21 @@
 #!/usr/bin/python3 -I
-"""nfua-session-start: the NFUA session's early start steps (autologin keyring + Low-RAM start set).
+"""nfua-session-start: the NFUA session's early start steps (XKB AccessX + NumLock + autologin keyring + Low-RAM).
 
 Run once per sign-in by /etc/X11/Xsession.d/70nfua-session-start, before xfce4-session reads the
 autostart folders or starts any client:
 
-1. Autologin keyring: when LightDM automatic sign-in is active for this user and no login.keyring
+1. XKB AccessX (R14): clears XkbAccessXKeysMask | XkbStickyKeysMask | XkbSlowKeysMask |
+   XkbBounceKeysMask directly via libX11 XkbChangeEnabledControls (zero external xkbset
+   dependency), unless the user explicitly opted in (/AccessXKeys = true in accessibility).
+2. NumLock (R32): turns NumLock on at desktop sign-in via numlockx if present, falling back
+   directly to libX11 XkbLockModifiers when numlockx is absent or fails. Respects opt-out via
+   NFUA_NO_NUMLOCK=1 or keyboards /Default/Numlock = false. Completely fail-open.
+3. Autologin keyring: when LightDM automatic sign-in is active for this user and no login.keyring
    (or default keyring) exists yet under $XDG_DATA_HOME/keyrings, pre-initialize an unlocked
    passwordless login.keyring and default="login" so browsers/apps never trigger the raw keyring
    creation prompt on first launch. Existing keyrings are never modified, and automation / test
    harnesses without an isolated NFUA_SYSROOT + non-real-home target are skipped.
-2. Low-RAM start set (decision Q3): on a computer with 4.5 GiB of memory or less
+4. Low-RAM start set (decision Q3): on a computer with 4.5 GiB of memory or less
    (MemTotal <= 4718592 kB, the same limit as NFUA Startup's own recommendation) and an account
    that never chose a start profile, it applies NFUA Startup's Low-RAM start set:
 
@@ -24,13 +30,15 @@ written to $XDG_STATE_HOME/nfua/session/low-ram.json and the step does nothing o
 "applied" or "user-choice". An apply that NFUA Startup does not record as applied (nothing to switch
 yet, an error) writes nothing, so the next sign-in tries again.
 
-    nfua-session-start            the sign-in step (quiet unless something happens)
-    nfua-session-start --dry-run  print the decision, change nothing
+    nfua-session-start              the sign-in step (quiet unless something happens)
+    nfua-session-start --dry-run    print the decision, change nothing
+    nfua-session-start --xkb-only   apply only the XKB AccessX + NumLock steps
 
 Tests: $NFUA_SYSROOT (a folder) is put in front of /proc/meminfo and /etc/lightdm; NFUA Startup is
 found on PATH. Exit 0 always for the sign-in step (it must never stop a sign-in), 2 for a usage error.
 """
 import configparser
+import ctypes
 import glob
 import json
 import os
@@ -38,6 +46,7 @@ import pwd
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 try:
     from nfua_common import automation as _automation
@@ -48,8 +57,20 @@ LOW_RAM_KB = int(4.5 * 1024 * 1024)
 PROFILE = "low-ram"
 STARTUP = "nfua-startup"
 TIMEOUT = 20
+XKB_TIMEOUT = 5
 LIGHTDM_SEATS = ("Seat:*", "SeatDefaults")
 HARNESS_VARS = ("NFUA_HARNESS", "NFUA_HIDDEN_DISPLAY", "NFUA_COMMON_RESTART_TEST", "NFUA_COMMON_HIDDEN")
+
+# X11 / XKB constants (from X11/extensions/XKB.h and X11/keysymdef.h)
+XKB_USE_CORE_KBD = 0x0100
+XKB_SLOW_KEYS_MASK = 1 << 1
+XKB_BOUNCE_KEYS_MASK = 1 << 2
+XKB_STICKY_KEYS_MASK = 1 << 3
+XKB_ACCESSX_KEYS_MASK = 1 << 6
+XKB_ACCESSX_CLEAR_MASK = (
+    XKB_ACCESSX_KEYS_MASK | XKB_STICKY_KEYS_MASK | XKB_SLOW_KEYS_MASK | XKB_BOUNCE_KEYS_MASK
+)
+XK_NUM_LOCK = 0xFF7F
 
 
 def say(msg):
@@ -269,12 +290,170 @@ def write_state(decided, **extra):
     os.replace(tmp, p)
 
 
-def find_startup():
+def find_tool(name):
     for d in (os.environ.get("PATH") or "/usr/bin:/bin").split(os.pathsep):
-        p = os.path.join(d or ".", STARTUP)
+        p = os.path.join(d or ".", name)
         if os.path.isfile(p) and os.access(p, os.X_OK):
             return p
     return None
+
+
+def find_startup():
+    return find_tool(STARTUP)
+
+
+def _display_number(disp):
+    if not disp or ":" not in disp:
+        return None
+    tail = disp.rpartition(":")[2].split(".", 1)[0]
+    return int(tail) if tail.isdigit() else None
+
+
+def _xkb_display_gate(disp):
+    if not disp:
+        return "no DISPLAY"
+    if _in_automation() or _in_harness():
+        num = _display_number(disp)
+        if num is None or num < 100:
+            return "XKB skipped in test/automation session (non-hidden display %s)" % disp
+    return None
+
+
+def _xfconf_xml_value(channel, prop):
+    """Fallback lookup of an xfconf property from XDG_CONFIG_HOME / XDG_CONFIG_DIRS XML files."""
+    cfg_home = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    cfg_dirs = [d for d in (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg/xdg-nfua:/etc/xdg").split(":") if d]
+    parts = [p for p in prop.strip("/").split("/") if p]
+    if not parts:
+        return None
+    for base in [cfg_home] + cfg_dirs:
+        path = os.path.join(base, "xfce4", "xfconf", "xfce-perchannel-xml", channel + ".xml")
+        try:
+            node = ET.parse(path).getroot()
+        except (OSError, ET.ParseError):
+            continue
+        for part in parts:
+            node = next((c for c in node.findall("property") if c.get("name") == part), None)
+            if node is None:
+                break
+        if node is not None:
+            if node.get("type") == "empty":
+                return None
+            val = node.get("value")
+            if val is not None:
+                return val.strip()
+    return None
+
+
+def _xfconf_prop(channel, prop):
+    """Read an xfconf property via xfconf-query, falling back to XML files if unavailable."""
+    exe = find_tool("xfconf-query")
+    if exe:
+        try:
+            r = subprocess.run(
+                [exe, "-c", channel, "-p", prop],
+                capture_output=True, text=True, timeout=XKB_TIMEOUT, stdin=subprocess.DEVNULL,
+            )
+            if r.returncode == 0:
+                return r.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return _xfconf_xml_value(channel, prop)
+
+
+def _load_x11():
+    lib = ctypes.CDLL("libX11.so.6")
+    lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    lib.XOpenDisplay.restype = ctypes.c_void_p
+    lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    lib.XCloseDisplay.restype = ctypes.c_int
+    lib.XFlush.argtypes = [ctypes.c_void_p]
+    lib.XFlush.restype = ctypes.c_int
+    lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.XSync.restype = ctypes.c_int
+    lib.XkbChangeEnabledControls.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+    lib.XkbChangeEnabledControls.restype = ctypes.c_int
+    lib.XkbKeysymToModifiers.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    lib.XkbKeysymToModifiers.restype = ctypes.c_uint
+    lib.XkbLockModifiers.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+    lib.XkbLockModifiers.restype = ctypes.c_int
+    return lib
+
+
+def disable_accessx_x11(disp):
+    """Clear XkbAccessXKeysMask | XkbStickyKeysMask | XkbSlowKeysMask | XkbBounceKeysMask via libX11."""
+    x11 = _load_x11()
+    dpy = x11.XOpenDisplay(disp.encode("utf-8"))
+    if not dpy:
+        return False, "cannot open X display %s" % disp
+    try:
+        ok = bool(x11.XkbChangeEnabledControls(dpy, XKB_USE_CORE_KBD, XKB_ACCESSX_CLEAR_MASK, 0))
+        x11.XFlush(dpy)
+        x11.XSync(dpy, 0)
+        return (True, "disabled XKB AccessX controls (libX11)") if ok else (False, "XkbChangeEnabledControls failed")
+    finally:
+        x11.XCloseDisplay(dpy)
+
+
+def enable_numlock_x11(disp):
+    """Lock the NumLock modifier directly via libX11 XkbLockModifiers."""
+    x11 = _load_x11()
+    dpy = x11.XOpenDisplay(disp.encode("utf-8"))
+    if not dpy:
+        return False, "cannot open X display %s" % disp
+    try:
+        mask = x11.XkbKeysymToModifiers(dpy, XK_NUM_LOCK)
+        if not mask:
+            return None, "NumLock modifier not mapped on display %s" % disp
+        ok = bool(x11.XkbLockModifiers(dpy, XKB_USE_CORE_KBD, mask, mask))
+        x11.XFlush(dpy)
+        x11.XSync(dpy, 0)
+        return (True, "enabled NumLock (libX11)") if ok else (False, "XkbLockModifiers failed")
+    finally:
+        x11.XCloseDisplay(dpy)
+
+
+def apply_xkb_accessx(dry):
+    """R14: disable XKB AccessX / Sticky / Slow / Bounce keys via libX11 unless /AccessXKeys is true."""
+    disp = os.environ.get("DISPLAY") or ""
+    gated = _xkb_display_gate(disp)
+    if gated:
+        return "skip", gated
+    ax = _xfconf_prop("accessibility", "/AccessXKeys")
+    if ax is not None and ax.strip().lower() == "true":
+        return "skip", "AccessX opted in (/AccessXKeys=true)"
+    if dry:
+        return "apply", "would disable XKB AccessX controls via libX11"
+    ok, msg = disable_accessx_x11(disp)
+    return ("apply" if ok else "error"), msg
+
+
+def apply_numlock(dry):
+    """R32: enable NumLock at desktop sign-in (numlockx with direct libX11 fallback, fail-open)."""
+    disp = os.environ.get("DISPLAY") or ""
+    gated = _xkb_display_gate(disp)
+    if gated:
+        return "skip", gated
+    if os.environ.get("NFUA_NO_NUMLOCK") == "1":
+        return "skip", "NumLock opted out (NFUA_NO_NUMLOCK=1)"
+    nl_cfg = _xfconf_prop("keyboards", "/Default/Numlock")
+    if nl_cfg is not None and nl_cfg.strip().lower() == "false":
+        return "skip", "NumLock opted out (/Default/Numlock=false)"
+    nlx = find_tool("numlockx")
+    if dry:
+        return "apply", "would enable NumLock (%s)" % ("numlockx" if nlx else "libX11")
+    if nlx:
+        try:
+            r = subprocess.run([nlx, "on"], capture_output=True, text=True, timeout=XKB_TIMEOUT,
+                               stdin=subprocess.DEVNULL)
+            if r.returncode == 0:
+                return "apply", "enabled NumLock (numlockx)"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    ok, msg = enable_numlock_x11(disp)
+    if ok is None:
+        return "skip", msg
+    return ("apply" if ok else "error"), msg
 
 
 def startup(exe, *args):
@@ -337,11 +516,16 @@ def decide(dry):
 
 
 def main(argv):
-    if argv not in ([], ["--dry-run"]):
-        print("usage: nfua-session-start [--dry-run]", file=sys.stderr)
+    allowed = {"--dry-run", "--xkb-only"}
+    if not set(argv) <= allowed or len(argv) != len(set(argv)):
+        print("usage: nfua-session-start [--dry-run] [--xkb-only]", file=sys.stderr)
         return 2
-    dry = argv == ["--dry-run"]
-    for step in (ensure_autologin_keyring, decide):
+    dry = "--dry-run" in argv
+    xkb_only = "--xkb-only" in argv
+    steps = (apply_xkb_accessx, apply_numlock) if xkb_only else (
+        apply_xkb_accessx, apply_numlock, ensure_autologin_keyring, decide,
+    )
+    for step in steps:
         try:
             what, msg = step(dry)
         except Exception as e:        # noqa: BLE001  (a sign-in step never fails the sign-in)

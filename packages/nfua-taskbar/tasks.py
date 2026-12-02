@@ -24,6 +24,7 @@ from nfua_common import gameactive
 import apps
 import xutil
 import jump
+import wall
 from thumbs import Thumbs
 from widgets import Cell, Flyout, Picture, beside_bar, collect_soon, fill_ratio, filled_pixbuf, menu_item, monitor_rect, native_size, popup_menu, root_rect, set_icon
 import iconsnap
@@ -163,6 +164,7 @@ class Group:
         self.app = app
         self.windows = []          # in the order they opened
         self.pinned = False
+        self.wall = None           # WallEntry while a vanished window's process is still alive (R25)
         self.button = None
         self.last_active = None    # most recently focused window of this group
         self.launching = 0         # timer id while a launch is shown
@@ -173,6 +175,8 @@ class Group:
             return self.app.get_display_name() or self.app.get_name()
         if self.windows:
             return self.windows[0].get_class_group_name() or self.windows[0].get_name()
+        if self.wall is not None and self.wall.name:
+            return self.wall.name
         return self.key
 
     def pin_id(self):
@@ -272,6 +276,7 @@ class TaskButton(Cell):
             self.box = None
             self.add(self.image)
         self.badge = None                  # a count an app publishes (Show badges on taskbar buttons)
+        self.wall_dot = None               # amber dot indicator while a vanished window's process stays alive (R25)
         self._prog = None                  # (track, fill) once an app has shown progress on this button
         self._prog_geom = (0, 0, 1, 1, 1)
         self._prog_cross = None
@@ -295,9 +300,11 @@ class TaskButton(Cell):
     def refresh(self):
         g, cfg = self.group, self.strip.cfg
         n = len(g.windows)
+        withdrawn = n == 0 and g.wall is not None
         self.set_class("running", n > 0)
         self.set_class("multi", n > 1)
         self.set_class("pinned", g.pinned)
+        self.set_class("withdrawn", withdrawn)
         active = self.strip.active_window
         self.set_class("active", active is not None and active in g.windows)
         self.set_class("launching", bool(g.launching) and n == 0)
@@ -310,7 +317,10 @@ class TaskButton(Cell):
         elif not needs and self.has_class("attention"):
             self.set_class("attention", False)
             self._stop_flash()
-        self.set_tooltip_text(g.name if n == 0 else None)
+        if withdrawn:
+            self.set_tooltip_text(g.wall.tooltip)
+        else:
+            self.set_tooltip_text(g.name if n == 0 else None)
         if self.pill is not None:          # modern: grey for running, longer and accent for the active app
             tile = int(__import__("widgets").BAR.get("tile") or 40)
             k = tile / 40.0                                                   # 16 / 6 at the 40 px tile
@@ -321,8 +331,39 @@ class TaskButton(Cell):
             self.pill.set_visible(n > 0 and getattr(self, "progress", None) is None)   # (progress takes its place)
         if self.multi_stack is not None:
             self.multi_stack.set_visible(n > 1)
+        self.refresh_wall_dot()
         self.refresh_label()
         self.strip.update_pager()
+
+    def refresh_wall_dot(self):
+        """Subtle amber dot indicator while a vanished window's process stays alive (Taskbar Wall)."""
+        g = self.group
+        show = not g.windows and g.wall is not None
+        if not show:
+            if self.wall_dot is not None:
+                self.wall_dot.hide()
+            return
+        if self.wall_dot is None:                  # lazy overlay: normal buttons keep their exact widget tree
+            child = self.get_child()
+            if isinstance(child, Gtk.Overlay):
+                ov = child
+            else:
+                self.remove(child)
+                ov = Gtk.Overlay()
+                ov.add(child)
+                ov.show_all()
+                self.add(ov)
+            self.wall_dot = Gtk.Box()
+            self.wall_dot.get_style_context().add_class("wall-dot")
+            self.wall_dot.set_size_request(7, 7)
+            self.wall_dot.set_halign(Gtk.Align.END)
+            self.wall_dot.set_valign(Gtk.Align.START)
+            self.wall_dot.set_margin_top(4)
+            self.wall_dot.set_margin_end(5)
+            self.wall_dot.set_no_show_all(True)
+            ov.add_overlay(self.wall_dot)
+            ov.set_overlay_pass_through(self.wall_dot, True)
+        self.wall_dot.show()
 
     def refresh_progress(self):
         """Progress on the button: the button fills along the bar in green behind the
@@ -515,7 +556,7 @@ class TaskButton(Cell):
             room = self.get_size_request()[0]
             room = room if room > 0 else self.strip.cfg["label_width"]
         if not g.windows:
-            text = ""
+            text = g.name if g.wall is not None else ""
         elif len(g.windows) == 1:
             text = g.windows[0].get_name() or g.name
         else:
@@ -570,7 +611,10 @@ class TaskButton(Cell):
         mult = self.strip.scale_mult()                  # 1.0 at 100 / 200 %: no size moves there
         limit = self.strip.icon_limit()
         px = size * scale
-        hit = no_margins(icon_names(g.app, g.windows[0] if g.windows else None), px, mult)
+        inames = icon_names(g.app, g.windows[0] if g.windows else None)
+        if not g.windows and g.wall is not None:
+            inames += [n.lower() for n in g.wall.wm_class if n]
+        hit = no_margins(inames, px, mult)
         if hit is not None and set_icon(self.image, hit[0], max(hit[0].get_width(), hit[0].get_height()) // scale):
             self.icon_from = ["nomargins", hit[1], max(hit[0].get_width(), hit[0].get_height()), hit[2]]
             return
@@ -603,6 +647,18 @@ class TaskButton(Cell):
             if pb is not None and set_icon(self.image, pb, max(pb.get_width(), pb.get_height()) // scale):
                 self.icon_from = ["window", have, max(pb.get_width(), pb.get_height())]
                 return
+        elif g.wall is not None:
+            theme = Gtk.IconTheme.get_default()
+            for name in g.wall.wm_class:
+                if name and theme.has_icon(name.lower()) and \
+                        set_icon(self.image, name.lower(), native_size(name.lower(), size, scale, mult, limit)):
+                    self.icon_from = ["theme", name.lower()]
+                    return
+            if g.wall.icon_pixbuf is not None:
+                pb = unscaled(g.wall.icon_pixbuf, size * scale)
+                if set_icon(self.image, pb, max(pb.get_width(), pb.get_height()) // scale):
+                    self.icon_from = ["wall", max(pb.get_width(), pb.get_height())]
+                    return
         pb = w.get_icon() if w is not None and not w.get_icon_is_fallback() else None
         if pb is not None:
             pb = unscaled(pb, size * self.get_scale_factor())
@@ -669,7 +725,9 @@ class TaskButton(Cell):
         shift = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
         ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
         if event.button == 1:
-            if shift or not g.windows:
+            if not g.windows and g.wall is not None and not shift:
+                s.wall_bring_to_front(g, event.time)
+            elif shift or not g.windows:
                 s.launch(g, event.time)
             elif ctrl and len(g.windows) > 1:
                 s.cycle(g, event.time)
@@ -855,6 +913,7 @@ class TaskStrip(Gtk.Fixed):
         self.connect("drag-data-received", self._strip_drag_data)
 
         self.jump, self.jump_rows = None, []      # the open jump list and its file rows
+        self.wall = wall.TaskbarWall(self)        # R25 Taskbar Wall: vanished windows with live processes
         self.missing_pins = []     # pinned names whose launcher is not installed right now: kept in the config
         self.migrated = self._migrate_ids()
         for name in self.cfg["pinned"] or []:
@@ -878,6 +937,10 @@ class TaskStrip(Gtk.Fixed):
         self.screen.force_update()
         for w in self.screen.get_windows():
             self._track(w)
+        # Restore any active Taskbar Wall entries that survived a taskbar reload
+        saved_wall = bar.__dict__.pop("_wall_entries", None)
+        if saved_wall:
+            self.wall.adopt(saved_wall)
         self._active_changed()
         self.index.on_changed = self._apps_changed
         if self.cfg.get("badges", True) or self.cfg.get("progress", True):
@@ -1076,6 +1139,7 @@ class TaskStrip(Gtk.Fixed):
             if g.launching:
                 GLib.source_remove(g.launching)
                 g.launching = 0
+        self.bar._wall_entries = self.wall.shutdown()
         self.thumbs.release()
         self.list.destroy()
 
@@ -1104,8 +1168,13 @@ class TaskStrip(Gtk.Fixed):
                          "pill_rect": screen_rect(g.button.pill) if g.button.pill is not None and g.button.pill.get_visible() else None,
                          "tile_rect": screen_rect(g.button.box) if g.button.pill is not None else None,
                          "multi_stack": screen_rect(g.button.multi_stack) if getattr(g.button, "multi_stack", None) is not None and g.button.multi_stack.get_visible() else None,
+                         "withdrawn": g.wall is not None and not g.windows,
+                         "tooltip": g.button.get_tooltip_text(),
+                         "wall_dot": screen_rect(g.button.wall_dot) if getattr(g.button, "wall_dot", None) is not None and g.button.wall_dot.get_visible() else None,
+                         "wall": g.wall.to_dict() if g.wall is not None else None,
                          "windows": [{"xid": w.get_xid(), "title": w.get_name()} for w in g.windows]}
                         for i, g in enumerate(self.order)],
+            "wall": self.wall.state(),
             "active": self.active_window.get_xid() if self.active_window else None,
             # the open jump list: every row's text ("-" = a line), then its file rows
             "jump_menu": [("-" if isinstance(it, Gtk.SeparatorMenuItem) else self._item_text(it))
@@ -1188,7 +1257,7 @@ class TaskStrip(Gtk.Fixed):
         if self.vertical:
             return [self.bar.cfg["height"]] * len(self.order)
         bw, lw = self.cfg["button_width"], self.cfg.get("label_width", 168)
-        return [lw if self.labels and g.windows else bw for g in self.order]
+        return [lw if self.labels and (g.windows or g.wall is not None) else bw for g in self.order]
 
     def _room(self):
         """The length the strip may use along the bar. The classic look: its own allocation (it
@@ -1418,7 +1487,7 @@ class TaskStrip(Gtk.Fixed):
         return g
 
     def _drop_group(self, g):
-        if g.windows or g.pinned:
+        if g.windows or g.pinned or g.wall is not None:
             return
         if self.list.group is g:
             self.list.hide_now()
@@ -1465,12 +1534,19 @@ class TaskStrip(Gtk.Fixed):
 
     def _untrack(self, w):
         xid = w.get_xid()
+        grp = self.by_xid.get(xid)
+        was_tracked = grp is not None
+        order_hint = self.order.index(grp) if grp in self.order else None
         self.xapp.pop(xid, None)
         ent = self.handlers.pop(xid, None)
         if ent:
             for sid in ent[1]:
                 ent[0].disconnect(sid)
         self._remove(w)
+        if was_tracked:
+            self.wall.on_window_closed(w, grp, order_hint=order_hint)
+        else:
+            self.wall.snapshots.pop(xid, None)
 
     def _snapshot_active(self):
         """Keep a picture of the window in front, for its preview once it is minimized."""
@@ -1529,6 +1605,26 @@ class TaskStrip(Gtk.Fixed):
             if old in self.order and not old.pinned and len(old.windows) == 1:
                 at = self.order.index(old)             # the new button takes the old one's place
             self._remove(w)
+        # Taskbar Wall (R25): if this newly mapped window matches an active wall placeholder,
+        # promote it seamlessly back to the live button with zero duplicates.
+        wall_entry = self.wall.match_active_for_window(key, w)
+        if wall_entry is not None:
+            self.wall.clear_active(wall_entry)
+            wg = self.groups.get(wall_entry.group_key)
+            if wg is None:
+                wg = next((x for x in self.order if x.wall is wall_entry), None)
+            if wg is not None and wg.wall is wall_entry:
+                wg.wall = None
+                if wg.key != key and not wg.windows:
+                    if not wg.pinned and wg in self.order:
+                        if at is None:
+                            at = self.order.index(wg)
+                        self._drop_group(wg)
+                    else:
+                        wg.button.refresh_icon()
+                        wg.button.refresh()
+                elif wg.key == key:
+                    wg.button.refresh()
         base = self.groups.get(key)
         if self.separate and base is not None and base.windows:
             # a button of its own ("never combine"), right after the app's other buttons
@@ -1538,6 +1634,7 @@ class TaskStrip(Gtk.Fixed):
             g = self._group(key, app, at)
         g.windows.append(w)
         self.by_xid[xid] = g
+        self.wall.note_window(w, g)
         if self.labels and len(g.windows) == 1:
             self.relayout()                            # a labelled button now: wider
         if g.launching:
@@ -1573,6 +1670,7 @@ class TaskStrip(Gtk.Fixed):
     def _icon_changed(self, w):
         g = self.by_xid.get(w.get_xid())
         if g is not None:
+            self.wall.note_window(w, g, capture_icon=True)
             if not g.app and g.windows and g.windows[0] is w:
                 g.button.refresh_icon()
             if self.list.group is g:
@@ -1580,6 +1678,8 @@ class TaskStrip(Gtk.Fixed):
 
     def _name_changed(self, w):
         g = self.by_xid.get(w.get_xid())
+        if g is not None:
+            self.wall.update_title(w, g)
         if g is not None and self.list.group is g:
             self.list.rename(w)
         if g is not None and self.labels and g.windows and g.windows[0] is w:
@@ -1678,11 +1778,72 @@ class TaskStrip(Gtk.Fixed):
             g = self.order[i]
             self.show_group(g)
             if not g.windows:
-                self.launch(g, time)
+                if g.wall is not None:
+                    self.wall_bring_to_front(g, time)
+                else:
+                    self.launch(g, time)
             elif len(g.windows) == 1:
                 self.activate_window(g.windows[0], time)
             else:
                 self.cycle(g, time)
+
+    # ---- Taskbar Wall (R25): vanished windows whose process is still alive
+    def tray_owners(self):
+        tray = self.bar.parts.get("tray")
+        if tray is not None and hasattr(tray, "live_owners"):
+            return tray.live_owners()
+        return []
+
+    def wall_pin(self, entry):
+        """Pin a Taskbar Wall entry onto the strip (reusing its pinned group if one exists)."""
+        g = self.groups.get(entry.group_key)
+        if g is None and entry.group_base != entry.group_key:
+            base = self.groups.get(entry.group_base)
+            if base is not None and not base.windows and base.wall is None:
+                old_key = entry.group_key
+                g = base
+                entry.group_key = base.key
+                if old_key in self.wall.active:
+                    self.wall.active.pop(old_key, None)
+                    self.wall.active[entry.group_key] = entry
+        if g is not None:
+            if g.windows:
+                self.wall.clear_active(entry)
+                return
+            g.wall = entry
+            if g.app is None and entry.app is not None:
+                g.app = entry.app
+        else:
+            g = self._group(entry.group_key, entry.app, at=entry.order_hint, base=entry.group_base)
+            g.wall = entry
+        g.button.refresh_icon()
+        g.button.refresh()
+        self.relayout()
+
+    def wall_unpin(self, entry):
+        """Remove a Taskbar Wall entry once its process exits or owns a live tray icon."""
+        g = self.groups.get(entry.group_key)
+        if g is None:
+            g = next((x for x in self.order if x.wall is entry), None)
+        if g is None:
+            return
+        g.wall = None
+        if g.windows or g.pinned:
+            g.button.refresh_icon()
+            g.button.refresh()
+            self.relayout()
+        else:
+            self._drop_group(g)
+
+    def wall_bring_to_front(self, g, timestamp=0):
+        if g.wall is None:
+            return False
+        return self.wall.bring_to_front(g.wall, timestamp)
+
+    def wall_force_close(self, g):
+        if g.wall is None:
+            return False
+        return self.wall.force_close(g.wall)
 
     def _make_launcher(self, g):
         """Pin a program that has no launcher: write one from the running program."""
@@ -1961,6 +2122,15 @@ class TaskStrip(Gtk.Fixed):
             menu.append(Gtk.SeparatorMenuItem())
         elif pinned or recent:
             menu.append(Gtk.SeparatorMenuItem())
+        if not g.windows and g.wall is not None:
+            menu.append(menu_item("Bring to front",
+                                  lambda: self.wall_bring_to_front(g, Gtk.get_current_event_time()),
+                                  indent=True))
+            menu.append(menu_item("Force close",
+                                  lambda: self.wall_force_close(g),
+                                  look.icon(ICONS + "/close.png")))
+            if g.pinned or g.app:
+                menu.append(Gtk.SeparatorMenuItem())
         if g.app or g.windows:
             icon = g.app.get_icon() if g.app and g.app.get_icon() else \
                 g.windows[0].get_mini_icon() if g.windows else None

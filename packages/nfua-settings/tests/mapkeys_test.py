@@ -143,6 +143,29 @@ try:
           and "| Main power button | `power_button` | shutdown / restart / sleep / lock / logoff; default shutdown" in text
           and [v for v, _t in settings_power_button()] == pb.get("choices"),
           str(pb))
+    lay_k = (got or {}).get("layout") or {}
+    rec_k = (got or {}).get("modern_show_recent") or {}
+    check("Start menu: layout & modern_show_recent match SETTINGS-MAP and Settings' START_LAYOUTS",
+          lay_k.get("choices") == ["classic", "modern"] and lay_k.get("default") == "classic"
+          and rec_k.get("kind") == "bool" and rec_k.get("default") is True
+          and "| Start menu layout | `layout` | classic / modern; default classic" in text
+          and "| Show Recent row in Modern grid | `modern_show_recent` |" in text
+          and [v for v, _t in source_list("personalisation.py", "START_LAYOUTS")] == lay_k.get("choices"),
+          str((lay_k, rec_k)))
+
+    # ---------------------------------------------------------------- the Desktop (desktop.py --keys --json)
+    row = map_row("nfua-desktop")
+    check("Desktop: a row, --keys marked yes", row is not None and row[2].startswith("yes"), str(row))
+    got, why = keys_of(py("nfua-desktop", "desktop.py") + ["--keys", "--json"])
+    check("Desktop: desktop.py --keys --json answers with a key table", got is not None, why)
+    (n, names), = key_groups(row[3] if row else "") or [(0, [])]
+    same_names("Desktop", names, n, got)
+    hs_k = (got or {}).get("wallpaper_hue_shift") or {}
+    check("Desktop: wallpaper_hue_shift choices & default match SETTINGS-MAP and Settings' HUE_SHIFT_CHOICES",
+          hs_k.get("choices") == ["off", "slow", "medium", "fast"] and hs_k.get("default") == "off"
+          and "| Ambient wallpaper hue shift | `wallpaper_hue_shift` | off / slow / medium / fast; default off" in text
+          and [v for v, _t in source_list("personalisation.py", "HUE_SHIFT_CHOICES")] == hs_k.get("choices"),
+          str(hs_k))
 
     # ---------------------------------------------------------------- the Explorer + its copy window
     row = map_row("nfua-explorer")
@@ -214,7 +237,7 @@ try:
     check("Startup: --profile list --json lists the profiles", bool(ids), why)
     prow = next((ln for ln in sec.splitlines() if ln.startswith("| Session profile (last applied) |")), "")
     named = re.findall(r"`([a-z][a-z-]*)`", prow.split("|")[4] if prow.count("|") > 5 else "")
-    check("Startup: the map's profile values = the app's profile ids, in its order", named == ids and len(ids) == 3,
+    check("Startup: the map's profile values = the app's profile ids, in its order", named == ids and len(ids) == 4,
           "map %s, app %s" % (named, ids))
     st, why = keys_of(py("nfua-startup", "run.py") + ["--profile", "status", "--json"])
     check("Startup: --profile status --json answers", st is not None, why)

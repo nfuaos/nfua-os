@@ -1038,8 +1038,8 @@ gpu.driver_family(cs)                             # 0.2.36: "nvidia" | "mesa" | 
   `fonts.setting()["from"]`: file / fontconfig / default / pin. The live switch's folder
   migration (`paths.migrate("shell", old)`) carries `fonts.json`. The harnesses still pin
   `NFUA_SHELL_FONT_SMOOTHING=off`.
-- Role defaults with free fonts (`fonts.FREE`): ui Liberation Sans, else Selawik (0.2.42, Q5; Selawik first until 0.2.41); mono Cascadia
-  Mono, else Liberation Mono; serif Liberation Serif; symbol = the Fluent icon font per slot.
+- Role defaults with free fonts (`fonts.FREE`): ui Liberation Sans, else Selawik (0.2.42, Q5; Selawik first until 0.2.41); mono Noto
+  Mono, else Liberation Mono (0.2.54, R19; Cascadia Mono first until 0.2.53); serif Liberation Serif; symbol = the Fluent icon font per slot.
 - Look-alikes (`data/font-twins.txt`): Arial / Times New Roman / Courier New -> Liberation
   (exact metrics); the classic UI face -> Selawik (metric-compatible); Consolas -> Cascadia Mono; Calibri -> Carlito, Cambria
   -> Caladea (exact metrics); Tahoma -> Wine Tahoma (metric clone, LGPL 2.1+), else DejaVu

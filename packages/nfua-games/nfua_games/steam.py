@@ -500,6 +500,40 @@ def running_appid_pids(appid=None, proc="/proc"):
     return out.get(want, []) if want is not None else out
 
 
+ACTIVE_DOWNLOAD_FLAGS = 256 | 1024 | 262144 | 524288 | 1048576 | 2097152 | 4194304
+UPDATE_PAUSED_FLAG = 512
+UNINSTALLING_FLAG = 2048
+
+
+def active_downloads(sroot=None, environ=None):
+    """[(appid, name), ...] for Steam apps currently downloading, installing, or updating."""
+    sroot = sroot if sroot is not None else root(environ)
+    if not sroot:
+        return []
+    out = []
+    seen = set()
+    for lib in libraries(sroot):
+        if not lib["available"]:
+            continue
+        for st in manifests(lib["path"]):
+            aid = str(st.get("appid") or "")
+            if not aid or aid in seen:
+                continue
+            flags = _int(st.get("StateFlags"))
+            if flags & (UPDATE_PAUSED_FLAG | UNINSTALLING_FLAG):
+                continue
+            downloading = bool(flags & ACTIVE_DOWNLOAD_FLAGS)
+            if not downloading and (flags & 4) != 4:
+                b_tot = _int(st.get("BytesToDownload"))
+                b_done = _int(st.get("BytesDownloaded"))
+                if b_tot > 0 and b_done < b_tot:
+                    downloading = True
+            if downloading:
+                seen.add(aid)
+                out.append((aid, st.get("name") or ("Steam app %s" % aid)))
+    return out
+
+
 def running_appids(proc="/proc"):
     """App ids of Steam games running now (Steam's reaper carries `AppId=<id>` on its command line)."""
     return set(running_appid_pids(proc=proc))

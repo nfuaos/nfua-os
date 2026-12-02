@@ -29,7 +29,7 @@ count() {
 
 count bar_and_color_test.py "$(nfua_offscreen python3 tests/bar_and_color_test.py 2>&1)"
 count desktop_apps.sh "$(tests/desktop_apps.sh 2>&1)"
-SCENARIOS=${*:-lifecycle,color,bar,ocrfail,escgrab,full,lock}
+SCENARIOS=${*:-lifecycle,color,bar,ocrfail,escgrab,full,lock,delaygrab}
 for sc in $(printf '%s' "$SCENARIOS" | tr ',' ' '); do
     count "stress($sc)" "$(python3 tests/stress.py --only "$sc" 2>&1)"
 done

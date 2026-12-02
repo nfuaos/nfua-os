@@ -54,12 +54,14 @@ At most MAX_REQUESTS requests are worked at once; one more is answered Busy at o
 active seat's user (autocfg.active_seat_uid / read_user_state: no link, FIFO, device or other owner is read).
 """
 
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -71,7 +73,7 @@ sys.path.insert(1, os.path.dirname(HERE))                 # the repo (tests)
 
 from nfua_install import aptplan, aptread, autocfg, debfile, locales, names, rollback   # noqa: E402
 
-VERSION = "1.2"
+VERSION = "1.3"
 NAME = "Install"
 BUS_NAME = "io.github.nfuaos.Install1"
 OBJ = "/io/github/nfuaos/Install1"
@@ -81,7 +83,7 @@ ACTION_REFRESH = "io.github.nfuaos.install.refresh"
 ACTION_CHANGE = "io.github.nfuaos.install.change"
 ACTION_AUTO = "io.github.nfuaos.install.auto"
 SET_OPS = ("install", "remove", "purge", "update", "update-all", "full-upgrade", "deb", "change")      # autoremove frees space: no set
-JOB_METHODS = ("Run", "Undo", "Clean", "SetAuto", "Language")
+JOB_METHODS = ("Run", "Undo", "Clean", "SetAuto", "Language", "InstallResolve")
 ASK_SECONDS = 1800                                    # an unanswered package question: its default after 30 min
 LICENCE = re.compile(r"eula|licen[cs]e|accept", re.I)
 STATE_DIR = "/var/lib/nfua-install"
@@ -102,6 +104,7 @@ XML = """
   <method name="Clean"><arg type="s" name="request" direction="in"/><arg type="s" name="result" direction="out"/></method>
   <method name="SetAuto"><arg type="s" name="request" direction="in"/><arg type="s" name="result" direction="out"/></method>
   <method name="Language"><arg type="s" name="request" direction="in"/><arg type="s" name="result" direction="out"/></method>
+  <method name="InstallResolve"><arg type="s" name="request" direction="in"/><arg type="s" name="result" direction="out"/></method>
   <method name="Answer"><arg type="s" name="token" direction="in"/><arg type="s" name="qid" direction="in"/>
    <arg type="s" name="answers" direction="in"/><arg type="b" name="taken" direction="out"/></method>
   <signal name="Question"><arg type="s" name="token"/><arg type="s" name="qid"/><arg type="s" name="questions"/></signal>
@@ -154,9 +157,26 @@ def agent_in_tree(pid, stop_pid=1, proc="/proc"):
     return None
 
 
-def write_file(full, text, mode=0o644):
+def write_file(full, text, mode=0o644, dir_fd=None):
     """Replace `full` atomically through a temporary file of its own (unique name, created O_EXCL in the same
     folder): two writers never share one .tmp, a failed write leaves the old file and no temporary behind."""
+    if dir_fd is not None:
+        base = os.path.basename(full)
+        tmp = ".%s.%s.tmp" % (base, os.urandom(8).hex())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.flush()
+                os.fchmod(f.fileno(), mode)
+            os.replace(tmp, base, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        return
     folder = os.path.dirname(full)
     os.makedirs(folder, mode=0o755, exist_ok=True)
     tmp = os.path.join(folder, ".%s.%s.tmp" % (os.path.basename(full), os.urandom(8).hex()))
@@ -563,7 +583,8 @@ class Service:
                 return self._finish(invocation, GLib.Variant("(b)", (self.answer(args, uid, pid),)))
             check, do = {"Run": (names.check_request, self.run), "Undo": (names.check_undo, self.undo),
                          "Clean": (names.check_clean, self.clean), "SetAuto": (names.check_auto, self.set_auto),
-                         "Language": (names.check_language, self.language)}[method]
+                         "Language": (names.check_language, self.language),
+                         "InstallResolve": (names.check_resolve, self.install_resolve)}[method]
             try:
                 req = check(json.loads(args[0]))
             except ValueError as e:                       # json errors and names.Invalid alike
@@ -1031,6 +1052,308 @@ class Service:
             shutil.rmtree(folder)                         # a --no-archive system: one folder per locale
             return 0, ["removed %s" % folder]
         return self._tool(job, ["localedef", "--delete-from-archive", arch])
+
+    # ---------------------------------------------------------------- InstallResolve (helper 1.3)
+    def _stage_resolve_run(self, path, sha, caller_uid):
+        path = names.check_resolve_path(path)
+        fd = debfile.open_as_caller(path, caller_uid)
+        dest_dir = os.path.join(self.state_dir, "staging")
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise debfile.Refused("not a regular file")
+            if st.st_size > names.MAX_RESOLVE_RUN_BYTES:
+                raise debfile.Refused("the installer file is too large")
+            os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+            os.chmod(dest_dir, 0o700)
+            dest = os.path.join(dest_dir, "%s.run" % sha)
+            tmp = dest + ".part"
+            h = hashlib.sha256()
+            n = 0
+            out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o700)
+            try:
+                try:
+                    while True:
+                        b = os.read(fd, 1 << 20)
+                        if not b:
+                            break
+                        n += len(b)
+                        if n > names.MAX_RESOLVE_RUN_BYTES:
+                            raise debfile.Refused("the installer file is too large")
+                        h.update(b)
+                        debfile.write_all(out, b)
+                finally:
+                    os.close(out)
+                if h.hexdigest() != sha:
+                    raise debfile.Refused("the installer changed after it was extracted (its checksum differs)")
+                os.chmod(tmp, 0o700)
+                os.replace(tmp, dest)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            return dest
+        finally:
+            os.close(fd)
+
+    def _open_dir_nofollow(self, parts):
+        """Walk directory components from self.root (or '/') with O_DIRECTORY|O_NOFOLLOW.
+        Returns open dir_fd, None if missing, or raises Failure('Invalid', ...) if any component is a symlink."""
+        base = self.root if self.root else "/"
+        dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            cur = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        try:
+            for part in parts:
+                try:
+                    nxt = os.open(part, dflags, dir_fd=cur)
+                except FileNotFoundError:
+                    os.close(cur)
+                    return None
+                except OSError as e:
+                    os.close(cur)
+                    if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise Failure("Invalid", "refusing to traverse symlink at /%s" % "/".join(parts))
+                    raise
+                os.close(cur)
+                cur = nxt
+            return cur
+        except BaseException:
+            try:
+                os.close(cur)
+            except OSError:
+                pass
+            raise
+
+    def _disable_resolve_libs(self):
+        prefixes = ("libglib-2.0.so", "libgio-2.0.so", "libgmodule-2.0.so", "libgobject-2.0.so")
+        moved = []
+        libs_fd = self._open_dir_nofollow(("opt", "resolve", "libs"))
+        if libs_fd is None:
+            return moved
+        dis_fd = None
+        try:
+            entries = sorted(os.listdir(libs_fd))
+            hits = []
+            for name in entries:
+                if not any(name.startswith(p) for p in prefixes):
+                    continue
+                try:
+                    st = os.lstat(name, dir_fd=libs_fd)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                    hits.append(name)
+            if hits:
+                try:
+                    os.mkdir("_disabled", 0o755, dir_fd=libs_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    dis_fd = os.open("_disabled", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                     dir_fd=libs_fd)
+                except OSError as e:
+                    if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise Failure("Invalid", "refusing to use symlink at /opt/resolve/libs/_disabled")
+                    raise
+                for name in hits:
+                    os.rename(name, name, src_dir_fd=libs_fd, dst_dir_fd=dis_fd)
+                    moved.append(name)
+            return moved
+        finally:
+            if dis_fd is not None:
+                os.close(dis_fd)
+            os.close(libs_fd)
+
+    def _fix_resolve_desktop(self):
+        apps_fd = self._open_dir_nofollow(("usr", "share", "applications"))
+        if apps_fd is None:
+            return False, None
+        apps_dir = self.root + "/usr/share/applications"
+        hidpi_vars = ("QT_AUTO_SCREEN_SCALE_FACTOR", "QT_DEVICE_PIXEL_RATIO", "QT_SCALE_FACTOR",
+                      "QT_ENABLE_HIGHDPI_SCALING")
+
+        def read_desktop_nofollow(fname, strict_symlink):
+            try:
+                fd = os.open(fname, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=apps_fd)
+            except FileNotFoundError:
+                return None
+            except OSError as e:
+                if e.errno == errno.ELOOP:
+                    if strict_symlink:
+                        raise Failure("Invalid", "refusing to modify symlink desktop entry %s" % fname)
+                    return None
+                return None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
+                    return None
+                with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+                    fd = None
+                    return f.read()
+            finally:
+                if fd is not None:
+                    os.close(fd)
+
+        def exec_refs_resolve(text):
+            in_entry = False
+            for raw in text.splitlines():
+                s = raw.strip()
+                if s.startswith("[") and s.endswith("]"):
+                    in_entry = (s == "[Desktop Entry]")
+                elif in_entry and "=" in raw and not s.startswith("#"):
+                    k, v = raw.split("=", 1)
+                    if k.strip() == "Exec" and "/opt/resolve/bin/resolve" in v:
+                        return True
+            return False
+
+        try:
+            fname = "com.blackmagicdesign.resolve.desktop"
+            content = read_desktop_nofollow(fname, strict_symlink=True)
+            if content is None:
+                fname = None
+                for cand in sorted(os.listdir(apps_fd)):
+                    low = cand.lower()
+                    if low.endswith(".desktop") and "resolve" in low:
+                        txt = read_desktop_nofollow(cand, strict_symlink=False)
+                        if txt is not None and exec_refs_resolve(txt):
+                            fname, content = cand, txt
+                            break
+            if fname is None or content is None:
+                return False, None
+            out = []
+            in_entry = False
+            seen_entry = False
+            has_wm = False
+            changed = False
+            for line in content.splitlines():
+                s = line.strip()
+                if s.startswith("[") and s.endswith("]"):
+                    if in_entry and not has_wm:
+                        out.append("StartupWMClass=resolve")
+                        has_wm = True
+                        changed = True
+                    in_entry = (s == "[Desktop Entry]")
+                    if in_entry:
+                        seen_entry = True
+                    out.append(line)
+                    continue
+                if in_entry and "=" in line and not s.startswith("#"):
+                    k, v = line.split("=", 1)
+                    ks, vs = k.strip(), v.strip()
+                    if ks == "StartupWMClass":
+                        has_wm = True
+                        if vs != "resolve":
+                            out.append("StartupWMClass=resolve")
+                            changed = True
+                        else:
+                            out.append(line)
+                        continue
+                    if ks == "Exec" and not any(hv in vs for hv in hidpi_vars) and vs.startswith("/opt/resolve/bin/resolve"):
+                        out.append("Exec=env QT_AUTO_SCREEN_SCALE_FACTOR=1 " + vs)
+                        changed = True
+                        continue
+                out.append(line)
+            if in_entry and not has_wm:
+                out.append("StartupWMClass=resolve")
+                changed = True
+            full_path = os.path.join(apps_dir, fname)
+            if seen_entry and changed:
+                write_file(fname, "\n".join(out) + "\n", mode=0o644, dir_fd=apps_fd)
+            return changed, full_path
+        finally:
+            os.close(apps_fd)
+
+    def install_resolve(self, sender, req, uid, pid):
+        job = Job(req["token"], sender, "install-resolve", uid)
+        self._claim(job, sender, ACTION_CHANGE, uid, pid, req)
+        staged = None
+        try:
+            if job.cancelled:
+                return self._result(job, None, [], "cancelled before anything ran")
+            self.progress(job, "check", 5, "Verifying DaVinci Resolve installer...")
+            try:
+                staged = self._stage_resolve_run(req["installer"], req["sha256"], uid)
+            except (names.Invalid, debfile.Refused) as e:
+                raise Failure("Invalid", str(e))
+            env = dict(self.env)
+            env["SKIP_PACKAGE_CHECK"] = "1"
+            if self.root:
+                env["NFUA_INSTALL_ROOT"] = self.root
+            tail = []
+            with job.lock:
+                if job.cancelled:
+                    return self._result(job, None, [], "cancelled before anything ran")
+                job.phase = "install"
+                job.touched = True
+                try:
+                    proc = subprocess.Popen(
+                        [staged, "-i", "-y"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        errors="replace",
+                        env=env,
+                        cwd="/",
+                        start_new_session=True,
+                    )
+                except OSError as e:
+                    raise Failure("Failed", "DaVinci Resolve installer could not be started: %s" % e)
+                job.proc = proc
+            self.progress(job, "install", 20, "Running Blackmagic Design installer...")
+            self.emit("Output", (job.token, "Running %s (SKIP_PACKAGE_CHECK=1 -i -y)..." %
+                                 os.path.basename(req["installer"])), "(ss)")
+            try:
+                for raw in proc.stdout:
+                    line = raw.rstrip("\r\n")
+                    if line:
+                        tail = (tail + [line])[-TAIL:]
+                        self.emit("Output", (job.token, line[:2000]), "(ss)")
+                rc = proc.wait()
+            finally:
+                try:
+                    if proc.stdout:
+                        proc.stdout.close()
+                except OSError:
+                    pass
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        proc.wait(timeout=10)
+                    except Exception:
+                        pass
+            if rc != 0:
+                self.progress(job, "done", 100, "Installer ended with code %d" % rc)
+                self.log(uid, pid, "InstallResolve", {"installer": os.path.basename(req["installer"])}, "rc=%d" % rc)
+                return self._result(job, rc, tail)
+            self.progress(job, "install", 85, "Applying Ubuntu 26.04 library compatibility fix...")
+            moved = self._disable_resolve_libs()
+            if moved:
+                self.emit("Output", (job.token, "Moved conflicting libraries to /opt/resolve/libs/_disabled/: %s" %
+                                     ", ".join(moved)), "(ss)")
+            else:
+                self.emit("Output", (job.token, "No conflicting bundled GLib/GIO libraries needed disabling."), "(ss)")
+            self.progress(job, "install", 95, "Checking DaVinci Resolve desktop entry...")
+            desk_changed, desk_path = self._fix_resolve_desktop()
+            if desk_changed:
+                self.emit("Output", (job.token, "Updated desktop entry (StartupWMClass=resolve & HiDPI check): %s" %
+                                     desk_path), "(ss)")
+            self.progress(job, "done", 100, "DaVinci Resolve installed")
+            self.log(uid, pid, "InstallResolve", {"installer": os.path.basename(req["installer"]),
+                                                  "disabled_libs": len(moved)}, "rc=0")
+            res = self._result(job, 0, tail)
+            res["disabled_libs"] = moved
+            res["desktop_updated"] = desk_changed
+            res["desktop_path"] = desk_path
+            return res
+        finally:
+            debfile.unstage(os.path.join(self.state_dir, "staging"), staged)
+            self._end()
 
     # ---------------------------------------------------------------- SetAuto
     def set_auto(self, sender, req, uid, pid):

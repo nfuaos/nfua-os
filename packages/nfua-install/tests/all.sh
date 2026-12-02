@@ -49,6 +49,7 @@ step curated   nfua_noscreen python3 tests/test_curated.py
 step alternatives nfua_noscreen python3 tests/test_alternatives.py
 step applaunch nfua_noscreen python3 tests/test_applaunch.py
 step programs  nfua_noscreen python3 tests/test_programs.py
+step r7-r8-pro nfua_noscreen python3 tests/test_r7_r8_pro.py
 step geproton  nfua_noscreen python3 tests/test_geproton.py
 step appicons  nfua_offscreen python3 tests/test_appicons.py
 step packages  nfua_noscreen python3 tests/test_packages.py

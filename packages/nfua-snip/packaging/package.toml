@@ -7,7 +7,7 @@ summary = "Screenshot tool: region, window or full screen to a file and the clip
 description = """The NFUA desktop's screenshot tool. Print (or Win+Shift+S) shows the overlay: drag a
 region, press W for a window, middle-click for the full screen, right-drag for the marker editor.
 Each snip is saved as a PNG in the Screenshots folder and put on the clipboard. The overlay also
-offers a delayed snip (3, 5 or 10 seconds) and a text mode that copies the text of a region
+offers a delayed snip (3, 5 or 9 seconds) and a text mode that copies the text of a region
 (through the tesseract OCR program, when installed). The editor draws with six marker colours,
 saves, copies the text of the picture or opens it in Paint.
 

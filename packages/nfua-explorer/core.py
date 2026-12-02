@@ -63,6 +63,7 @@ DEFAULTS = {
     "address_history": [],
     "hide_empty_drives": False,
     "double_click_up": True,
+    "resolve_convert_menu": "auto",
     "trash_limits": {},
     # Send to > Start menu (pin): this command is run once per item with the item's path as the
     # last word.  It belongs to the Start menu (the nfua-startmenu app, its command through
@@ -579,6 +580,13 @@ def notepad_dir():
     return d if d.is_dir() else None
 
 
+def drive_icon_name(d):
+    """Icon name for a drive dict (shows padlock variant for locked encrypted drives)."""
+    if d.get("locked"):
+        return "drive_usb_locked" if d.get("kind") == "usb" else "drive_locked"
+    return "drive_" + d["kind"] if d["kind"] != "fixed" else "drive"
+
+
 def icon(name):
     if name == "notepad_app" and notepad_dir() is None:
         return icon("file_txt")           # Notepad missing: the text file icon
@@ -586,6 +594,14 @@ def icon(name):
         ic = _ICONS.get(name)
         if ic is None:
             ic = _ICONS[name] = admin_shield()
+        return ic
+    if name in ("drive_locked", "drive_usb_locked"):
+        ic = _ICONS.get(name)
+        if ic is None:
+            import encrypted_drives as _ed
+            base = "drive_usb" if name == "drive_usb_locked" else "drive"
+            ic = QIcon(_ed.LockedDriveEngine(icon, base))
+            _ICONS[name] = ic
         return ic
     ic = _ICONS.get(name)
     if ic is None and name in DEVICE_SLOTS:          # phones and cameras: by slot, else a USB drive
@@ -749,6 +765,7 @@ def run_async(fn, cb, thumbs=False, size=False):
 
 LOCAL_FS = {"ntfs", "ntfs3", "ext2", "ext3", "ext4", "exfat", "vfat", "btrfs", "xfs", "f2fs",
             "udf", "iso9660", "hfsplus", "apfs", "fuseblk"}
+ENCRYPTED_FS = {"bitlocker", "crypto_luks"}
 NET_FS = {"cifs", "smb3", "nfs", "nfs4", "fuse.sshfs"}
 SKIP_PARTTYPES = {
     "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",  # EFI system
@@ -910,6 +927,46 @@ def _probe_drives(cfg):
         is_rom = n.get("type") == "rom"
         has_disc = is_rom and fs in ("iso9660", "udf")
         optical = is_rom
+        is_enc = fs in ENCRYPTED_FS
+        if is_enc:
+            if n.get("type") in ("loop",):
+                continue
+            if (n.get("parttype") or "").lower() in SKIP_PARTTYPES:
+                continue
+            size = int(n.get("size") or 0)
+            if size < 64 * 1024 * 1024:
+                continue
+            children = n.get("children") or []
+            # Skip locked container once unlocked (cleartext child shows normally; zero duplicates)
+            if any(c.get("type") == "crypt"
+                   or (c.get("fstype") or "").lower() in LOCAL_FS
+                   or _normalize_mountpoints(c)
+                   for c in children):
+                continue
+            usb = n["_tran"] == "usb" or n["_rm"]
+            kind = "usb" if usb else "fixed"
+            enc_type = "bitlocker" if fs == "bitlocker" else "luks"
+            label = n.get("label") or ("USB Drive" if usb else "Local Disk")
+            uuid = n.get("uuid") or ""
+            dev_path = n.get("path")
+            legacy_key = n.get("label") or uuid or dev_path
+            key = uuid or dev_path or label
+            clear_key = False
+            if enc_type == "bitlocker" and dev_path:
+                try:
+                    import encrypted_drives as _ed
+                    clear_key = _ed.probe_bitlocker_clear_key(dev_path, uuid=uuid)
+                except Exception:
+                    clear_key = False
+            local.append({
+                "key": key, "legacy_key": legacy_key, "uuid": uuid, "label": label, "mount": None,
+                "dev": dev_path, "parent": n["_parent"],
+                "fstype": "BitLocker" if enc_type == "bitlocker" else "LUKS",
+                "kind": kind, "total": size, "free": None,
+                "mounted": False, "network": False, "optical_empty": False,
+                "encrypted": True, "locked": True, "enc_type": enc_type, "clear_key": clear_key,
+            })
+            continue
         if (fs not in LOCAL_FS and not optical) or n.get("type") in ("loop",):
             continue
         if is_rom and not has_disc and not mp and cfg.get("hide_empty_drives"):
@@ -996,6 +1053,8 @@ def list_drives(cfg, unlettered=False):
     local, network = local + ml, network + mn
     if cfg.get("hide_empty_drives"):
         local = [d for d in local if not (d.get("kind") == "optical" and not d.get("mounted") and not d.get("total"))]
+    locked_local = [d for d in local if d.get("locked")]
+    local = [d for d in local if not d.get("locked")]
     letters = cfg.setdefault("letters", {"/": "C"})
     names = cfg.get("drive_names")
     for d in local:
@@ -1020,17 +1079,20 @@ def list_drives(cfg, unlettered=False):
 
     import features
     names = cfg.get("drive_names", {}) if features.on(cfg, "sidebar_edit") else {}
-    for d in local + network:
+    for d in local + locked_local + network:
         if names.get(d["key"]):
             d["fs_label"], d["label"] = d["label"], names[d["key"]]   # the user's own name
     for d in local:
         d["name"] = f"{d['label']} ({d['letter']}:)" if d["letter"] else d["label"]
+    for d in locked_local:
+        d["letter"] = None
+        d["name"] = d["label"]
     for d in network:
         d["name"] = f"{d['label']} (\\\\{d['host']}) ({d['letter']}:)" if d["letter"] else f"{d['label']} (\\\\{d['host']})"
     if not unlettered:
         local = [d for d in local if d["letter"]]
         network = [d for d in network if d["letter"]]
-        local += phones            # phones and cameras: no letter, after the drives (devices.py)
+        local += locked_local + phones     # locked encrypted drives, then phones and cameras (no letter)
     return local, network
 
 
@@ -3311,3 +3373,326 @@ def parse_desktop_entry(path):
             if not out[key]:
                 out[key] = v.strip()
     return out
+
+
+# --------------------------------------------------------------------------
+# .AppImage support (R29)
+# --------------------------------------------------------------------------
+
+_APPIMAGE_SPAWN = None
+
+
+def is_appimage_name(name):
+    """True when `name` (filename or path) ends with .appimage (case-insensitive)."""
+    if not name or not isinstance(name, str):
+        return False
+    base = os.path.basename(name.rstrip("/"))
+    return len(base) > len(".appimage") and base.lower().endswith(".appimage")
+
+
+def resolve_appimage(path):
+    """Verify `path` is a regular .AppImage file (or safe symlink to one) and return
+    (real_path, error_message). On failure returns (None, friendly_error)."""
+    if not path or not isinstance(path, str) or not is_appimage_name(path):
+        return None, "Not an AppImage file."
+    name = os.path.basename(path.rstrip("/"))
+    try:
+        lst = os.lstat(path)
+    except OSError as ex:
+        return None, f"Cannot access {name}: {ex.strerror or ex}."
+    if stat.S_ISDIR(lst.st_mode):
+        return None, "Not an AppImage file."
+    is_link = stat.S_ISLNK(lst.st_mode)
+    if not is_link and not stat.S_ISREG(lst.st_mode):
+        return None, f"Cannot run {name}: not a regular file."
+    try:
+        real = os.path.realpath(path)
+        st = os.lstat(real)
+    except OSError:
+        if is_link:
+            return None, f"Cannot run {name}: symbolic link target is missing or inaccessible."
+        return None, f"Cannot access {name}: target is missing or inaccessible."
+    if not stat.S_ISREG(st.st_mode):
+        if is_link:
+            return None, f"Cannot run {name}: symbolic link target is not a regular file."
+        return None, f"Cannot run {name}: not a regular file."
+    if not is_appimage_name(real):
+        return None, (
+            f"Refusing to run {name}: target is a non-AppImage file "
+            f"({os.path.basename(real)})."
+        )
+    if st.st_uid not in (os.geteuid(), 0):
+        return None, f"Refusing to run {name}: target is owned by another user."
+    fence = exwire.env("FENCE")
+    if fence:
+        rf = os.path.realpath(fence)
+        try:
+            if os.path.commonpath([rf, real]) != rf:
+                return None, f"Refusing to run {name}: target is outside the allowed folder."
+        except ValueError:
+            return None, f"Refusing to run {name}: target is outside the allowed folder."
+    return real, ""
+
+
+def is_appimage(path):
+    """True when `path` is a regular .AppImage file (case-insensitive, non-dir, safe target)."""
+    real, err = resolve_appimage(path)
+    return bool(real) and not err
+
+
+def is_noexec_mount(path):
+    """True when `path` resides on a filesystem mounted with the noexec flag."""
+    flag = getattr(os, "ST_NOEXEC", 0)
+    if not flag:
+        return False
+    try:
+        return bool(os.statvfs(path).f_flag & flag)
+    except OSError:
+        return False
+
+
+def _fd_is_noexec(fd, path=None):
+    """True when open file descriptor `fd` (or `path`) sits on a noexec mount."""
+    flag = getattr(os, "ST_NOEXEC", 0)
+    if not flag:
+        return False
+    try:
+        if bool(os.fstatvfs(fd).f_flag & flag):
+            return True
+    except OSError:
+        pass
+    if path:
+        return is_noexec_mount(path)
+    return False
+
+
+def _open_pinned_appimage(path, expected=None, check_noexec=True):
+    """Resolve `path` and open the canonical target with O_NOFOLLOW|O_NONBLOCK, validating
+    regular file, ownership, optional expected=(real, st_dev, st_ino), and noexec on the fd.
+    Returns (fd, real, st, error_message)."""
+    real, err = resolve_appimage(path)
+    if err or not real:
+        return None, None, None, err or "Not an AppImage file."
+    name = os.path.basename(path.rstrip("/"))
+    if expected is not None:
+        exp_real, _exp_dev, _exp_ino = expected
+        if real != exp_real:
+            return None, None, None, (
+                f"Refusing to run {name}: the file changed while waiting for confirmation."
+            )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(real, flags)
+    except OSError as ex:
+        if ex.errno == errno.ELOOP:
+            return None, None, None, f"Refusing to access {name}: target became a symbolic link."
+        return None, None, None, f"Cannot access {name}: {ex.strerror or ex}."
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None, None, None, f"Cannot run {name}: target is not a regular file."
+        if st.st_uid not in (os.geteuid(), 0):
+            os.close(fd)
+            return None, None, None, f"Refusing to run {name}: target is owned by another user."
+        if expected is not None:
+            _exp_real, exp_dev, exp_ino = expected
+            if (st.st_dev, st.st_ino) != (exp_dev, exp_ino):
+                os.close(fd)
+                return None, None, None, (
+                    f"Refusing to run {name}: the file was replaced while waiting for confirmation."
+                )
+        if check_noexec and _fd_is_noexec(fd, real):
+            os.close(fd)
+            return None, None, None, _appimage_noexec_error(name)
+    except OSError as ex:
+        os.close(fd)
+        return None, None, None, f"Cannot access {name}: {ex.strerror or ex}."
+    return fd, real, st, ""
+
+
+def is_appimage_executable(path):
+    """True when `path` is a valid .AppImage file that can currently be executed."""
+    fd, real, st, err = _open_pinned_appimage(path, check_noexec=True)
+    if err or fd is None:
+        return False
+    try:
+        if st.st_uid == os.geteuid() and not (st.st_mode & stat.S_IXUSR):
+            return False
+        return bool(st.st_mode & 0o111) and os.access(real, os.X_OK)
+    finally:
+        os.close(fd)
+
+
+def appimage_info(path):
+    """Return metadata dict for a .AppImage file: name, path, real, st_dev, st_ino,
+    size, mode, executable, noexec, error."""
+    name = os.path.basename(path.rstrip("/")) if isinstance(path, str) else ""
+    info = {
+        "name": name,
+        "path": path or "",
+        "real": "",
+        "st_dev": None,
+        "st_ino": None,
+        "size": None,
+        "mode": 0,
+        "executable": False,
+        "noexec": False,
+        "error": "",
+    }
+    fd, real, st, err = _open_pinned_appimage(path, check_noexec=False)
+    if err or fd is None:
+        info["error"] = err or "Not an AppImage file."
+        return info
+    try:
+        info["real"] = real
+        info["st_dev"] = st.st_dev
+        info["st_ino"] = st.st_ino
+        info["size"] = st.st_size
+        info["mode"] = stat.S_IMODE(st.st_mode)
+        info["noexec"] = _fd_is_noexec(fd, real)
+        if not info["noexec"]:
+            uid_ok = (st.st_uid != os.geteuid()) or bool(st.st_mode & stat.S_IXUSR)
+            info["executable"] = uid_ok and bool(st.st_mode & 0o111) and os.access(real, os.X_OK)
+    finally:
+        os.close(fd)
+    return info
+
+
+def _appimage_noexec_error(name):
+    return (
+        f"Cannot run {name} because it is on a drive mounted without execute permission (noexec).\n\n"
+        "Move the AppImage to your home folder or another executable drive and try again."
+    )
+
+
+def _appimage_chmod_error(name, ex):
+    err_no = getattr(ex, "errno", None)
+    if err_no == errno.EROFS:
+        return (
+            f"Cannot mark {name} as executable because it is on a read-only drive or folder.\n\n"
+            "Copy the AppImage to a writable folder (such as your home folder) and try again."
+        )
+    if isinstance(ex, PermissionError) or err_no in (errno.EACCES, errno.EPERM):
+        return (
+            f"Permission denied while marking {name} as executable.\n\n"
+            "Check that you own this file and that its drive allows changing permissions."
+        )
+    return f"Could not mark {name} as executable: {getattr(ex, 'strerror', None) or ex}."
+
+
+def _appimage_launch_error(name, ex):
+    err_no = getattr(ex, "errno", None)
+    if isinstance(ex, PermissionError) or err_no == errno.EACCES:
+        return (
+            f"Could not run {name}: permission denied.\n\n"
+            "The file may be on a drive mounted with noexec, or lack execute permission. "
+            "Move it to your home folder and try again."
+        )
+    if err_no == errno.ENOEXEC:
+        return (
+            f"Could not run {name}: the file is not a valid executable for this system "
+            "(unsupported architecture or corrupted AppImage)."
+        )
+    if err_no == errno.ENOENT:
+        return (
+            f"Could not run {name}: the file or a required runtime loader was not found "
+            "(older AppImages may require libfuse2)."
+        )
+    return f"Could not run {name}: {getattr(ex, 'strerror', None) or ex}."
+
+
+def _path_within(root, target):
+    """True when canonical `target` is strictly inside canonical `root`."""
+    try:
+        r = os.path.realpath(root)
+        t = os.path.realpath(target)
+        return os.path.commonpath([r, t]) == r and t != r
+    except (OSError, ValueError):
+        return False
+
+
+def _automation_blocks_chmod(real):
+    """True when running inside an automation session and `real` is not strictly inside
+    FENCE or a throwaway sandbox HOME distinct from the real user HOME."""
+    from nfua_common import automation
+    if not automation.in_environ():
+        return False
+    fence = exwire.env("FENCE")
+    if fence and _path_within(fence, real):
+        return False
+    import pwd
+    try:
+        real_home = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return True
+    cur_home = os.path.realpath(os.path.expanduser("~"))
+    if cur_home != real_home and _path_within(cur_home, real):
+        return False
+    return True
+
+
+def make_appimage_executable(path, expected=None):
+    """Set the owner execute bit (0o100) on a pinned regular .AppImage via fchmod without
+    altering group/other bits. Optional `expected=(real, st_dev, st_ino)` refuses target swaps.
+    Returns (True, "") on success or (False, friendly_error) on failure."""
+    fd, real, st, err = _open_pinned_appimage(path, expected=expected, check_noexec=True)
+    if err or fd is None:
+        return False, err or "Not an AppImage file."
+    name = os.path.basename(path.rstrip("/"))
+    try:
+        if _automation_blocks_chmod(real):
+            from nfua_common import automation
+            return False, f"Changing file permissions is disabled in an {automation.label()}."
+        mode = stat.S_IMODE(st.st_mode)
+        new_mode = mode | stat.S_IXUSR
+        if new_mode != mode:
+            os.fchmod(fd, new_mode)
+    except OSError as ex:
+        return False, _appimage_chmod_error(name, ex)
+    finally:
+        os.close(fd)
+    return True, ""
+
+
+def launch_appimage(path, record=True, spawn=None, expected=None):
+    """Launch an already-executable .AppImage file cleanly detached (never via gio open).
+    Optional `expected=(real, st_dev, st_ino)` refuses target swaps before execution.
+    Returns (True, "") on success or (False, friendly_error) on failure."""
+    fd, real, st, err = _open_pinned_appimage(path, expected=expected, check_noexec=True)
+    if err or fd is None:
+        return False, err or "Not an AppImage file."
+    name = os.path.basename(path.rstrip("/"))
+    try:
+        uid_ok = (st.st_uid != os.geteuid()) or bool(st.st_mode & stat.S_IXUSR)
+        if not (uid_ok and bool(st.st_mode & 0o111) and os.access(real, os.X_OK)):
+            return False, _appimage_launch_error(name, PermissionError(errno.EACCES, "Permission denied"))
+        cwd = os.path.dirname(real) or HOME
+        if not os.path.isdir(cwd):
+            cwd = HOME if os.path.isdir(HOME) else None
+        launcher = spawn if spawn is not None else _APPIMAGE_SPAWN
+        try:
+            if launcher is not None:
+                launcher([real], cwd=cwd)
+            else:
+                from nfua_common import automation
+                if automation.in_environ():
+                    return False, f"Launching AppImages is disabled in an {automation.label()}."
+                subprocess.Popen(
+                    [real],
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+        except OSError as ex:
+            return False, _appimage_launch_error(name, ex)
+        except Exception as ex:
+            return False, f"Could not run {name}: {ex}."
+    finally:
+        os.close(fd)
+    if record and path not in _SKIP_RECENT:
+        record_recent_file(path)
+    return True, ""

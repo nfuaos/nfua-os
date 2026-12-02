@@ -46,6 +46,7 @@ os.makedirs(FAKE, exist_ok=True)
 for link, target in (("reaper", "/bin/bash"), ("wineserver", os.path.realpath(sys.executable)), ("xfsettingsd", GAME),
                      ("xsecurelock", GAME), ("game.exe", GAME), ("standinguard", os.path.realpath(sys.executable)),
                      ("standinwin", GAME), ("GTAIV.exe", os.path.realpath(sys.executable)),
+                     ("headless.exe", os.path.realpath(sys.executable)),
                      ("services.exe", os.path.realpath(sys.executable))):
     p = os.path.join(FAKE, link)
     if not os.path.lexists(p):
@@ -457,6 +458,53 @@ try:
         if guard:
             os.kill(guard[0], signal.SIGKILL)
         t.ok(wait(st_is(mode="grab"), 2), "grab is ours again")
+        hide()
+
+        # R25: withdrawn / windowless Steam reaper AppId=4850 + child .exe + wineserver (NO X11 window)
+        hpfx = os.path.join(W, "hidden-pfx")
+        hscript = (
+            'WINEPREFIX=%s STEAM_GAME=4850 %s/headless.exe -c '
+            '"import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+            'print(\'READY\', flush=True); time.sleep(300)" & '
+            'WINEPREFIX=%s %s/wineserver -c "import time; time.sleep(300)" & wait'
+            % (hpfx, FAKE, hpfx, FAKE)
+        )
+        hreaper = subprocess.Popen([os.path.join(FAKE, "reaper"), "-c", hscript, "AppId=4850"],
+                                   stdout=subprocess.PIPE, text=True, start_new_session=True)
+        procs_.append(hreaper)
+        t.eq(hreaper.stdout.readline().strip(), "READY", "R25: headless game child started")
+        def has_hpfx(p):
+            try:
+                return ("WINEPREFIX=%s" % hpfx).encode() in open("/proc/%s/environ" % p, "rb").read()
+            except OSError:
+                return False
+        t.ok(wait(lambda: len([int(p) for p in os.listdir("/proc") if p.isdigit() and has_hpfx(p)]) >= 2, 3),
+             "R25: headless game + wineserver running in prefix")
+        hgroup = [int(p) for p in os.listdir("/proc") if p.isdigit() and has_hpfx(p)]
+        # Verify --list --json catches the windowless game in hidden_games
+        hout = subprocess.run([sys.executable, os.path.join(HERE, "run.py"), "--list", "--json"], env=ENV,
+                              capture_output=True, text=True, timeout=20).stdout
+        hdata = json.loads(hout)
+        hfound = [g for g in hdata.get("hidden_games", []) if g.get("appid") == "4850"]
+        t.ok(hfound and hfound[0].get("window_hidden") and hfound[0].get("label") == "Window hidden"
+             and hreaper.pid in hfound[0].get("game_group", []),
+             "R25 --list --json: catches withdrawn/windowless reaper AppId=4850 in hidden_games", hfound)
+        show()
+        t.ok(wait(lambda: any(r.get("kind") == "hidden_game" and r.get("appid") == "4850"
+                              for r in status().get("rows", [])), 3),
+             "R25 page: lists withdrawn game (kind=hidden_game, AppId=4850)", status().get("rows"))
+        hrow = next(r for r in status().get("rows", []) if r.get("appid") == "4850")
+        t.ok(hrow.get("window_hidden") and "4850" in hrow.get("title", "") and hreaper.pid in hrow.get("group", []),
+             "R25 row: carries title with AppId, window_hidden=True, and full reaper group", hrow)
+        tap("g")
+        t.ok(wait(st_is(page="confirm"), 2), "R25: G opens Kill game confirmation for withdrawn game")
+        t.ok(any("Window hidden" in l for l in status().get("confirm_lines", [])),
+             "R25 confirm: explains game window is hidden", status().get("confirm_lines"))
+        tap("Return")
+        t.ok(wait(lambda: not any(alive(p) for p in hgroup + [hreaper.pid]), 4),
+             "R25 Kill game: terminates reaper + SIGTERM-ignoring headless.exe + wineserver cleanly")
+        t.ok(wait(lambda: not any(r.get("appid") == "4850" for r in status().get("rows", [])), 3),
+             "R25: withdrawn game row disappears after Kill game")
         hide()
 
     # ---- a hung Wine game started from a script (GTA IV under Proton, 2026-11-20): the window's

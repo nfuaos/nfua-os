@@ -870,7 +870,7 @@ def window(e):
 
 @scenario("delay")
 def delay(e):
-    print("delay (3 / 5 / 0): countdown, fresh grab, countdown not in the shot, Print = now:")
+    print("delay (3 / 5 / 9): countdown, fresh grab, countdown not in the shot, Print = now:")
     e.x("key", "Print"); e.wait_overlay(); e.x("key", "3")
     t0 = time.time()                                       # the countdown starts at the key press
     time.sleep(0.4)
@@ -902,7 +902,7 @@ def delay(e):
         check("delayed full-screen snip saved", False)
     e.wait_gone()
     app.kill()
-    e.x("key", "Print"); e.wait_overlay(); e.x("key", "0")    # 10 s ...
+    e.x("key", "Print"); e.wait_overlay(); e.x("key", "9")    # 9 s ...
     time.sleep(0.5)
     t0 = time.time()
     e.x("key", "Print")                                        # ... Print = shoot now
@@ -1487,7 +1487,8 @@ def settings(e):
     check("--status is JSON and fast", r.returncode == 0 and bool(st) and dt < 1, f"{dt:.2f} s")
     check("  says whether the daemon runs", st.get("running") == running, f"{st.get('running')}")
     check("  shows today's defaults", st.get("settings", {}).get("file_prefix") == "Snip"
-          and st.get("settings", {}).get("marker_width") == 4 and st.get("settings", {}).get("default_delay") == 0)
+          and st.get("settings", {}).get("marker_width") == 4 and st.get("settings", {}).get("default_delay") == 0
+          and st.get("settings", {}).get("long_delay") == 9)
     check("  writes nothing", not os.path.exists(e.env["SNIP_CONFIG"]))
     for args, label in ((("--set", "marker_width", "99"), "out of range"), (("--set", "nope", "1"), "unknown key"),
                         (("--set", "save_dir", "/etc"), "save_dir outside home"),
@@ -1522,14 +1523,14 @@ def settings(e):
     cli("--set", "default_delay", "0"); cli("--set", "long_delay", "1")
     time.sleep(0.2)
     e.x("key", "Print"); e.wait_overlay(); time.sleep(0.2)
-    tap(e, "0"); t0 = time.time(); time.sleep(0.3)
+    tap(e, "9"); t0 = time.time(); time.sleep(0.3)
     while time.time() - t0 < 6 and big_overlays(e) == 0:
         time.sleep(0.05)
     dt = time.time() - t0
-    check("long_delay 1: key 0 waits ~1 s", 0.8 < dt < 2.5, f"{dt:.1f} s")
+    check("long_delay 1: key 9 waits ~1 s", 0.8 < dt < 2.5, f"{dt:.1f} s")
     tap(e, "Escape"); e.wait_gone()
     for k in ("file_prefix", "long_delay"):
-        cli("--set", k, {"file_prefix": "Snip", "long_delay": "10"}[k])
+        cli("--set", k, {"file_prefix": "Snip", "long_delay": "9"}[k])
     data = json.load(open(e.env["SNIP_CONFIG"]))
     check("back to defaults: the file holds nothing", data == {}, f"{data}")
     if running:            # snip --restart (nfua_common.restart, the harness's test mode: no systemd)
@@ -2039,6 +2040,112 @@ def lock_guard(e):
     restart_daemon(e)
 
 
+KBHOLD = r"""
+import ctypes, ctypes.util, sys
+x = ctypes.CDLL(ctypes.util.find_library("X11"))
+x.XOpenDisplay.restype = ctypes.c_void_p; x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x.XDefaultRootWindow.restype = ctypes.c_ulong; x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+x.XGrabKeyboard.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+x.XUngrabKeyboard.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+d = x.XOpenDisplay(None)
+rc = x.XGrabKeyboard(d, x.XDefaultRootWindow(d), 0, 1, 1, 0)
+x.XSync(d, 0)
+print(rc, flush=True)
+sys.stdin.read()
+x.XUngrabKeyboard(d, 0); x.XSync(d, 0)
+"""
+
+
+@scenario("delaygrab")
+def delay_grab(e):
+    print("delayed snip while another client holds XGrabKeyboard (no auto-cancel after 1 s) + 9 delay key:")
+
+    def log_tail(mark):
+        return open(e.log).read()[mark:] if os.path.exists(e.log) else ""
+
+    mark = len(open(e.log).read()) if os.path.exists(e.log) else 0
+    e.x("key", "Print")
+    check("overlay opens before delay", e.wait_overlay(3) is not None)
+    tap(e, "3")
+    time.sleep(0.4)
+    check("3 starts countdown", big_overlays(e) == 0 and e.overlays() == 1)
+
+    kb = e.spawn([PY, "-c", KBHOLD], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        rc = kb.stdout.readline().strip()
+        check("other client acquired active XGrabKeyboard during countdown", rc == "0", repr(rc))
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 6 and big_overlays(e) == 0:
+            time.sleep(0.05)
+        check("delayed overlay opens while keyboard is grabbed", big_overlays(e) == 1)
+        # Wait for the 20 * 50 ms retry cap to complete, then 0.5 s more: must NOT auto-cancel
+        t_cap = time.monotonic()
+        while time.monotonic() - t_cap < 3.0:
+            if "keyboard still held after 20 retries; continuing via XQueryKeymap" in log_tail(mark):
+                break
+            time.sleep(0.05)
+        time.sleep(0.5)
+        tail = log_tail(mark)
+        check("log records 20-retry cap continuing via XQueryKeymap",
+              "keyboard still held after 20 retries; continuing via XQueryKeymap" in tail, tail[-200:])
+        check("overlay stays open past 1 s when keyboard is held", big_overlays(e) == 1, big_overlays(e))
+
+        before = e.files()
+        e.x("mousemove", 700, 600, "mousedown", 1)
+        time.sleep(0.04)
+        e.x("mousemove", 950, 750)
+        time.sleep(0.04)
+        e.x("mousemove", 1200, 900)
+        time.sleep(0.04)
+        e.x("mouseup", 1)
+        expect_snip(e, before, (700, 600, 1200, 900), "drag + save completes via XQueryPointer after 20 retries")
+        check("overlay closes after save", e.wait_gone(2))
+        e.take_clipboard()
+
+        # Key 9 (default long_delay = 9 s) via XQueryKeymap while XGrabKeyboard is still held past 20 retries
+        mark2 = len(open(e.log).read()) if os.path.exists(e.log) else 0
+        e.x("key", "Print")
+        check("second overlay opens while keyboard still grabbed", e.wait_overlay(3) is not None)
+        t_cap2 = time.monotonic()
+        while time.monotonic() - t_cap2 < 3.0:
+            if "keyboard still held after 20 retries; continuing via XQueryKeymap" in log_tail(mark2):
+                break
+            time.sleep(0.05)
+        time.sleep(0.3)
+        check("second overlay stays open past 1 s", big_overlays(e) == 1, big_overlays(e))
+        tap(e, "9")
+        time.sleep(0.4)
+        tail2 = log_tail(mark2)
+        check("key 9 starts 9 s delay via XQueryKeymap",
+              big_overlays(e) == 0 and e.overlays() == 1 and "delay 9 s" in tail2, tail2[-200:])
+        if STANDALONE:
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 12 and big_overlays(e) == 0:
+                time.sleep(0.1)
+            dt = time.monotonic() - t0
+            check("9 s delayed overlay reopens", big_overlays(e) == 1 and dt > 7.5, f"{dt:.1f} s")
+        else:
+            t0 = time.monotonic()
+            e.x("key", "Print")
+            while time.monotonic() - t0 < 3 and big_overlays(e) == 0:
+                time.sleep(0.05)
+            check("Print during 9 s countdown shoots at once while keyboard grabbed",
+                  big_overlays(e) == 1, f"{time.monotonic() - t0:.1f} s")
+        time.sleep(1.3)
+        check("9-delayed overlay stays open past 1 s while keyboard held", big_overlays(e) == 1, big_overlays(e))
+        tap(e, "Escape")
+        check("Esc via XQueryKeymap cancels cleanly", e.wait_gone(2))
+    finally:
+        try:
+            kb.stdin.close()
+        except Exception:
+            pass
+        if kb.poll() is None:
+            kb.kill()
+        kb.wait()
+
+
 def main():
     harness()
     global keys
@@ -2048,7 +2155,7 @@ def main():
     try:
         for fn in (rapid, early, during, grab, stale, ready, paint, editclip, window, popupkeys, delay, settings, full,
                    theme_mode, ocr, dispname, escgrab, ocrfail, mixed, lifecycle, color_picker, post_bar, lock_guard,
-                   hammer, soak):
+                   delay_grab, hammer, soak):
             if ONLY and fn.scenario != ONLY or (fn.scenario == "soak" and ONLY != "soak"):
                 continue
             fn(e)

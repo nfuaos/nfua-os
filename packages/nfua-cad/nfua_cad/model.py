@@ -342,6 +342,11 @@ class Model:
                 return i
         return None
 
+    @staticmethod
+    def _row_key(r):
+        w = r.get("win") or 0
+        return ("w", w) if w else ("p", r.get("group_root") or r.get("pid") or 0)
+
     def set_rows(self, rows):
         """New rows (every ping round). The focus stays where the user put it; a row button that
         has the focus follows its window; untouched focus goes to the default."""
@@ -349,15 +354,15 @@ class Model:
         if self.focus.startswith(("end:", "force:", "game:")):
             verb, _, i = self.focus.partition(":")
             if int(i) < len(self.rows):
-                old = (verb, self.rows[int(i)]["win"])
-        top_win = self.rows[self.top]["win"] if self.top < len(self.rows) else None
+                old = (verb, self._row_key(self.rows[int(i)]))
+        top_key = self._row_key(self.rows[self.top]) if self.top < len(self.rows) else None
         self.rows = list(rows)
         self.checking = False
-        self.top = next((i for i, r in enumerate(self.rows) if r["win"] == top_win), self.top)
+        self.top = next((i for i, r in enumerate(self.rows) if self._row_key(r) == top_key), self.top)
         self.show_row(min(self.top, max(0, len(self.rows) - 1)))
         if old is not None:
             for i, r in enumerate(self.rows):
-                if r["win"] == old[1]:
+                if self._row_key(r) == old[1]:
                     self.show_row(i)
                     if self._find("%s:%d" % (old[0], i)):
                         self.focus = "%s:%d" % (old[0], i)

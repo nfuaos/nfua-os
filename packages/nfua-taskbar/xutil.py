@@ -103,6 +103,8 @@ class XEvent(ctypes.Union):
 
 _x.XSelectInput.argtypes = [c_void_p, c_ulong, c_long]
 _x.XSetInputFocus.argtypes = [c_void_p, c_ulong, c_int, c_ulong]
+_x.XMapWindow.argtypes = [c_void_p, c_ulong]
+_x.XMapRaised.argtypes = [c_void_p, c_ulong]
 PROPERTY_NOTIFY = 28
 PROPERTY_CHANGE_MASK = 1 << 22
 
@@ -392,6 +394,28 @@ class X:
     def close_window(self, xid, time_=0):
         """Ask the window manager to close a window via _NET_CLOSE_WINDOW (pager source 2)."""
         self._root_message("_NET_CLOSE_WINDOW", xid, [int(time_ or 0), 2, 0])
+
+    def window_exists(self, xid):
+        """True when XID still exists as an X11 window (mapped or unmapped/withdrawn)."""
+        if not xid:
+            return False
+        before = X.errors
+        root, x, y, w, h, b, d = c_ulong(), c_int(), c_int(), c_uint(), c_uint(), c_uint(), c_uint()
+        ok = bool(_x.XGetGeometry(self.d, int(xid), byref(root), byref(x), byref(y), byref(w), byref(h), byref(b), byref(d)))
+        _x.XSync(self.d, 0)
+        return ok and X.errors == before
+
+    def map_and_activate(self, xid, time_=0):
+        """Map and raise an unmapped/withdrawn X11 window and ask the WM to activate it."""
+        if not self.window_exists(xid):
+            return False
+        before = X.errors
+        _x.XMapWindow(self.d, int(xid))
+        _x.XMapRaised(self.d, int(xid))
+        _x.XFlush(self.d)
+        self._root_message("_NET_ACTIVE_WINDOW", int(xid), [2, int(time_ or 0), 0])
+        _x.XSync(self.d, 0)
+        return X.errors == before
 
     # ---- keyboard layout -------------------------------------------------------------------
     def layouts(self):

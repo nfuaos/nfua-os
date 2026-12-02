@@ -223,10 +223,73 @@ class GameRunning(launch.Refused):
     """Steam cannot be closed now: a Steam game runs (closing Steam would end it)."""
 
 
-def apply(close=False, lib=None, settings=None, reopen=False):
+def steam_busy(lib=None, exclude_appid=None, environ=None):
+    """Check if Steam is running and busy with another Steam game or an active Steam download.
+    Returns {"running": [(appid, name), ...], "downloads": [(appid, name), ...]}.
+    When Steam is not running, returns empty lists (no Steam shutdown is needed)."""
+    if not steam.steam_running():
+        return {"running": [], "downloads": []}
+    names = {}
+    if lib:
+        for g in lib.get("games", []):
+            if g.get("appid"):
+                names[str(g["appid"])] = g.get("name") or ("Steam app %s" % g["appid"])
+    ex = str(exclude_appid) if exclude_appid else None
+    run_ids = sorted(a for a in steam.running_appids() if a != ex)
+    running = [(a, names.get(a, "Steam app %s" % a)) for a in run_ids]
+    dl_map = {a: n for a, n in steam.active_downloads(environ=environ) if a != ex}
+    downloads = [(a, dl_map[a]) for a in sorted(dl_map)]
+    return {"running": running, "downloads": downloads}
+
+
+class _ApplyLock:
+    """Short file lock serializing localconfig/config VDF writes between the window and watcher."""
+
+    def __init__(self):
+        self.fd = None
+
+    def __enter__(self):
+        import fcntl
+        try:
+            lf = os.path.join(paths.runtime_dir(SHORT, create=True), "steam-apply.lock")
+            self.fd = os.open(lf, os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except OSError:
+            if self.fd is not None:
+                try:
+                    os.close(self.fd)
+                except OSError:
+                    pass
+                self.fd = None
+        return self
+
+    def __exit__(self, *_):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+
+def reopen_steam():
+    """Start Steam again quietly (`steam -silent`), gated and fenced. Returns True if started."""
+    if launch.gate():
+        return False
+    argv = [launch.steam_cmd(), "-silent"]
+    if launch.fenced(argv):
+        return False
+    from nfua_common import restart, scale
+    env = dict(os.environ) if paths.in_test() else scale.child_env()
+    restart.start_detached(argv, env)
+    return True
+
+
+def apply(close=False, lib=None, settings=None, reopen=False, allow_running=False):
     """Write what `plan` says (gated). Steam running: refused, or closed first with close=True
-    (never while a Steam game runs: GameRunning) and, with reopen=True, started again quietly
-    afterwards (`steam -silent`). Returns {"written", "accounts", "steam_closed", "steam_reopened"}."""
+    (never while a Steam game runs unless allow_running=True: GameRunning) and, with reopen=True,
+    started again quietly afterwards (`steam -silent`). Returns {"written", "accounts",
+    "steam_closed", "steam_reopened"}."""
     g = launch.gate()
     if g:
         raise launch.Refused(g)
@@ -235,22 +298,25 @@ def apply(close=False, lib=None, settings=None, reopen=False):
         if not close:
             raise launch.Refused("Steam is running: it saves its settings when it closes and would drop the change. "
                                  "Close Steam first (or let the Game Library close it).")
-        if steam.running_appids():
+        if not allow_running and steam.running_appids():
             raise GameRunning("A Steam game is running, so Steam is not closed now: the games are set up as soon "
                               "as Steam has closed.")
         if not close_steam():
             raise launch.Refused("Steam did not close in time: nothing written.")
         closed = True
-    res = _apply(lib, settings)
+    with _ApplyLock():
+        if steam.steam_running():
+            raise launch.Refused("Steam started while settings were being applied: nothing written.")
+        try:
+            from . import shaders
+            shaders.apply_default_once()
+        except Exception:
+            pass
+        res = _apply(lib, settings)
     res["steam_closed"] = closed
     res["steam_reopened"] = False
     if closed and reopen:
-        argv = [launch.steam_cmd(), "-silent"]
-        if not launch.fenced(argv):
-            from nfua_common import restart, scale
-            env = dict(os.environ) if paths.in_test() else scale.child_env()
-            restart.start_detached(argv, env)
-            res["steam_reopened"] = True
+        res["steam_reopened"] = reopen_steam()
     return res
 
 
@@ -419,13 +485,39 @@ def log(text):
         pass
 
 
+def _watch_apply_locked():
+    """Run one guarded watcher VDF pass under _ApplyLock; re-checks Steam running inside the lock
+    so a Steam launch racing with lock acquisition never causes writes while Steam is running."""
+    from . import shaders
+    with _ApplyLock():
+        if steam.steam_running():
+            return None
+        try:
+            shaders.apply_default_once()
+        except Exception as e:
+            log("shader-default error: %s: %s" % (type(e).__name__, e))
+        try:
+            pl = plan()
+            if pl["steam_running"]:
+                return None
+            if pl["changes"]:
+                last = _apply()
+                log("written: %s" % ", ".join("%s:%s %s" % (w["account"], w["appid"], w["action"])
+                                              for w in last["written"]) or "nothing")
+                return last
+        except launch.Refused as e:
+            log("refused: %s" % e)
+        except Exception as e:                # a broken file must not end the watcher in a loop
+            log("error: %s: %s" % (type(e).__name__, e))
+    return None
+
+
 def watch(once=False, lock_name="steam-watch"):
     """The automatic setup: whenever Steam is not running, write what is missing (new games too);
     while Steam runs, wait for it to exit (pidfd); while it is closed, wait for it to start
     (inotify on steam.pid's folder). No polling. Ends when nothing is enabled any more, and at once
     when another watcher runs. once=True: one pass (wait for Steam to close, write, return)."""
     import fcntl
-    from . import shaders
     g = launch.gate()
     if g:
         raise launch.Refused(g)
@@ -451,19 +543,11 @@ def watch(once=False, lock_name="steam-watch"):
                 _wait_exit(pids)
                 time.sleep(1.0)                  # Steam writes its files on the way out
                 continue
-            try:
-                shaders.apply_default_once()
-            except Exception as e:
-                log("shader-default error: %s: %s" % (type(e).__name__, e))
-            try:
-                if plan()["changes"]:
-                    last = _apply()
-                    log("written: %s" % ", ".join("%s:%s %s" % (w["account"], w["appid"], w["action"])
-                                                  for w in last["written"]) or "nothing")
-            except launch.Refused as e:
-                log("refused: %s" % e)
-            except Exception as e:                # a broken file must not end the watcher in a loop
-                log("error: %s: %s" % (type(e).__name__, e))
+            res = _watch_apply_locked()
+            if res is not None:
+                last = res
+            elif steam.steam_running():
+                continue
             if once:
                 return last or {"written": [], "accounts": []}
             if not enabled():

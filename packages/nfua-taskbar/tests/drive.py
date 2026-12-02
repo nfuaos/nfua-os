@@ -5480,7 +5480,9 @@ def options_section():
           st and st["items"])
     if st:
         se = st["parts"]["search"]
-        check("the box is 300 px wide (600 at 200 %%) and full height", se[2] >= 600 and se[3] == 92, se)
+        s0 = st["parts"]["start"]
+        check("the box is 300 px wide (600 at 200 %%), flush with Start, and full height",
+              se[0] == s0[0] + s0[2] and se[2] == 600 and se[3] == 92, (s0, se))
         shot("options-searchbox.png", (0, se[1], 1400, se[3]))
         click(se)
         check("a click on the box opens Search (stand-in)", wait(lambda: os.path.exists(W + "/search-clicked"), 4))

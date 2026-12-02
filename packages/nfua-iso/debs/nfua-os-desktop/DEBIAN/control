@@ -1,5 +1,5 @@
 Package: nfua-os-desktop
-Version: 26.04~beta1.2
+Version: 26.04~beta1.3
 Architecture: all
 Maintainer: NFUA OS <hinoobfromua@gmail.com>
 Depends: @DEPENDS@

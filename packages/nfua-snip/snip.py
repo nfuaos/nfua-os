@@ -23,7 +23,7 @@ open menu), still counts on the first try.
 Overlay keys: W window mode (hover highlights a window, click captures it with
 its title bar; right-click opens it in the editor), T text mode (the next drag
 copies the recognised text, English + Ukrainian when installed, instead of the
-picture), 3 / 5 / 0 snip again after 3 / 5 / 10 s (a small countdown in the
+picture), 3 / 5 / 9 snip again after 3 / 5 / 9 s (a small countdown in the
 corner, not in the shot; click it or press Print to shoot at once).
 
 Editor: click a colour or press 1-6, drag to draw, Ctrl+Z undo, Ctrl+T copy text,
@@ -107,7 +107,7 @@ KEYS = {
                              takes="path under ~ or a mounted drive"),
     "file_prefix": hooks.Custom("Snip", _prefix_value, "<prefix>_YYYYMMDD_HHMMSS_N.png", takes="1-32 of A-Za-z0-9_-"),
     "default_delay": hooks.Int(0, 0, 30, "seconds before every Print snip (0 = none)"),
-    "long_delay": hooks.Int(10, 1, 60, "seconds for the overlay key 0 (3 and 5 are fixed)"),
+    "long_delay": hooks.Int(9, 1, 60, "seconds for the overlay key 9 (3 and 5 are fixed)"),
     "ocr_langs": hooks.Custom("auto", _ocr_value, '"auto" = eng+ukr as installed, or e.g. eng, eng+ukr',
                               takes="auto or e.g. eng+ukr"),
     "marker_width": hooks.Int(4, 1, 20, "editor marker, logical px"),
@@ -702,7 +702,7 @@ class XPointer:
         self.d = x.XOpenDisplay(None)
         self.root = x.XDefaultRootWindow(self.d) if self.d else 0
 
-    KEYSYMS = {"esc": 0xff1b, "w": 0x77, "t": 0x74, "c": 0x63, "b": 0x62, "3": 0x33, "5": 0x35, "0": 0x30}
+    KEYSYMS = {"esc": 0xff1b, "w": 0x77, "t": 0x74, "c": 0x63, "b": 0x62, "3": 0x33, "5": 0x35, "9": 0x39}
 
     def keys_down(self):
         """Names of the overlay's keys that are physically down right now
@@ -717,7 +717,7 @@ class XPointer:
             self.x.XQueryKeymap.argtypes = [c.c_void_p, c.c_char * 32]
             # a layout without Latin letters (Ukrainian only) has no "w" keysym:
             # fall back to the standard PC (evdev) key positions
-            std = {"esc": 9, "w": 25, "t": 28, "c": 54, "b": 56, "3": 12, "5": 14, "0": 19}
+            std = {"esc": 9, "w": 25, "t": 28, "c": 54, "b": 56, "3": 12, "5": 14, "9": 18}
             self.keycodes = {n: self.x.XKeysymToKeycode(self.d, ks) or std[n] for n, ks in self.KEYSYMS.items()}
         buf = (c.c_char * 32)()
         self.x.XQueryKeymap(self.d, buf)
@@ -1981,7 +1981,9 @@ class Overlay(QWidget):
 
     def _grab_keys(self):
         # fails while another app holds the keyboard (the hotkey still held, an
-        # open menu, a game): retry up to 20 times (~1.0 s), then cancel cleanly
+        # open menu, a game): retry up to 20 times (~1.0 s), then stop polling
+        # and continue via _follow()'s XQueryPointer + XQueryKeymap. Lock-screen
+        # cancellation is handled separately by LockWatch + _session_locked().
         h = self.windowHandle()
         if self.finished or h is None:
             return
@@ -1991,14 +1993,13 @@ class Overlay(QWidget):
             return
         self.grab_tries += 1
         if self.grab_tries >= 20:
-            log(f"keyboard still held after {self.grab_tries} retries; cancelling overlay")
-            self.cancel("keyboard grab failed after 20 retries")
+            log(f"keyboard still held after {self.grab_tries} retries; continuing via XQueryKeymap")
             return
         QTimer.singleShot(50, self._grab_keys)
 
     QT_KEYS = {Qt.Key.Key_Escape: "esc", Qt.Key.Key_W: "w", Qt.Key.Key_T: "t",
                Qt.Key.Key_C: "c", Qt.Key.Key_B: "b",
-               Qt.Key.Key_3: "3", Qt.Key.Key_5: "5", Qt.Key.Key_0: "0"}
+               Qt.Key.Key_3: "3", Qt.Key.Key_5: "5", Qt.Key.Key_9: "9"}
 
     def keyPressEvent(self, e):
         # Keys come from two sources feeding _key(): Qt's events (exact, but only
@@ -2048,9 +2049,9 @@ class Overlay(QWidget):
             cur = setting("post_capture_bar") if self.bar_after is None else self.bar_after
             self.bar_after = not cur
             self.update()
-        elif k in ("3", "5", "0"):
+        elif k in ("3", "5", "9"):
             self.finished = True
-            secs = {"3": 3, "5": 5, "0": setting("long_delay")}[k]
+            secs = {"3": 3, "5": 5, "9": setting("long_delay")}[k]
             snipper = self.snipper
             self.releaseKeyboard()
             self.hide()
@@ -2243,7 +2244,7 @@ class Overlay(QWidget):
             bar_on = setting("post_capture_bar") if self.bar_after is None else self.bar_after
             bar_tag = " [Bar: ON]" if bar_on else ""
             txt = ("Drag: snip     Middle-click: full screen     Right-drag: draw on it     "
-                   f"W: window     T: text     B: bar{bar_tag}     3 / 5 / 0: delay     Esc: cancel")
+                   f"W: window     T: text     B: bar{bar_tag}     3 / 5 / 9: delay     Esc: cancel")
             btn_txt = "Pick color (C)"
             fm = self.fontMetrics()
             pad = fm.height() // 2

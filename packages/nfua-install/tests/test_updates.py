@@ -102,7 +102,7 @@ def s_list():
     d_off = json.loads(run("list", "--json", NFUA_INSTALL_BUS_ADDRESS=no_bus)[1])
     t.eq(d_off["helper"]["installed"], False, "no helper in the fake root (offline): said so")
     d_live = json.loads(run("list", "--json")[1])
-    t.eq((d_live["helper"]["installed"], d_live["helper"]["version"]), (True, "1.2"),
+    t.eq((d_live["helper"]["installed"], d_live["helper"]["version"]), (True, "1.3"),
          "P1-4: live GetInfo() reports active helper even before disk copy")
     t.ok(d_live["last_checked"] > 0 and d_live["read_only"] is False, "last checked; not read-only")
     os.makedirs(os.path.join(fx.root, "usr/local/libexec/nfua-install"), exist_ok=True)
@@ -112,7 +112,7 @@ def s_list():
     t.eq((d["helper"]["version"], d["helper"]["can"]["install"], d["helper"]["can"]["undo"]), ("1.0", True, False),
          "helper 1.0 read from its file when offline: can install, cannot undo yet")
     d_live2 = json.loads(run("list", "--json")[1])
-    t.eq(d_live2["helper"]["version"], "1.2",
+    t.eq(d_live2["helper"]["version"], "1.3",
          "P1-4: live GetInfo() still takes precedence over stale disk file")
     rc, out, err = run("list")
     t.ok(rc == 0 and "NFUA OS:" in out and "Ubuntu:" in out and "5 update(s) waiting, 1 security" in out,

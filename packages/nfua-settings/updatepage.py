@@ -24,6 +24,7 @@ from displaypage import Job, _threads
 
 G_SYNC, G_OK, G_WARN = 0xE895, 0xE930, 0xE7BA
 SHOW_ROWS = 8
+PATCH_NOTES_URL = "https://nfuaos.org/patches"
 
 
 def _label(text="", name=None, wrap=True):
@@ -115,7 +116,10 @@ class UpdateCard(QWidget):
         self.history_link = _link("View update history", "update.history-view")
         self.clean_link = _link("Remove old updates", "update.clean")
         self.app_link = _link("Open App Installer", "update.app")
-        for b in (self.history_link, self.clean_link, self.app_link):
+        self.patch_notes_link = _link("Read NFUA OS Patch Notes", "update.patch-notes")
+        self.patch_notes_link.setToolTip(PATCH_NOTES_URL)
+        self.patch_notes_link.setProperty("url", PATCH_NOTES_URL)
+        for b in (self.history_link, self.clean_link, self.app_link, self.patch_notes_link):
             links.addWidget(b, 0, Qt.AlignmentFlag.AlignLeft)
         lay.addSpacing(8)
         lay.addLayout(links)
@@ -126,6 +130,7 @@ class UpdateCard(QWidget):
         self.history_link.clicked.connect(self.toggle_history)
         self.clean_link.clicked.connect(self.show_clean)
         self.app_link.clicked.connect(self.open_app)
+        self.patch_notes_link.clicked.connect(self.open_patch_notes)
         self.reread()
 
     # ------------------------------------------------------------------ reading
@@ -434,6 +439,15 @@ class UpdateCard(QWidget):
         argv = apps.run_args(updates.APP, "--page", "updates")
         if not argv or not store.spawn(argv):
             self.say("App Installer (nfua-install) is not installed.", err=True)
+
+    def open_patch_notes(self):
+        from model import SetError
+        from pages.common import open_url
+        try:
+            open_url(PATCH_NOTES_URL)
+            self.say("")
+        except SetError as e:
+            self.say(str(e), err=True)
 
 
 class Expander(QWidget):

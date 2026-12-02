@@ -15,13 +15,15 @@ sys.path.insert(0, ROOT)
 os.environ["DISPLAY"] = ":0"                      # what a Claude shell exports: setup() must undo it
 os.environ["QT_QPA_PLATFORM"] = "xcb"
 os.environ["QT_SCREEN_SCALE_FACTORS"] = "2"
+os.environ["WINIT_X11_SCALE_FACTOR"] = "2"
 from nfua_common.testing import offscreen
 from nfua_common.testing.check import Checks
 
 TMP = offscreen.setup(app="nfua-common")
 t = Checks("qt offscreen")
 t.ok(os.environ["QT_QPA_PLATFORM"] == "offscreen" and "DISPLAY" not in os.environ
-     and "QT_SCREEN_SCALE_FACTORS" not in os.environ and os.environ["QT_SCALE_FACTOR"] == "2"
+     and "QT_SCREEN_SCALE_FACTORS" not in os.environ and "WINIT_X11_SCALE_FACTOR" not in os.environ
+     and os.environ["QT_SCALE_FACTOR"] == "2"
      and not any(k.startswith("CLAUDE") for k in os.environ), "offscreen.setup() forces the platform and drops the session")
 t.ok(os.environ["HOME"].startswith(TMP) and os.environ["XDG_RUNTIME_DIR"].startswith(TMP) and offscreen.is_offscreen(),
      "offscreen.setup() gives a throwaway HOME and runtime folder")

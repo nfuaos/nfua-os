@@ -349,7 +349,7 @@ def app_options():
                                                               ("red", "yellow", "green", "blue", "black", "white")],
                      "marker_color"),
         ] + _adv("snip.advanced", [
-            S.number("Long delay (key 0 in the overlay)", (1, 60, 1), "long_delay", suffix="s"),
+            S.number("Long delay (key 9 in the overlay)", (1, 60, 1), "long_delay", suffix="s"),
             S.number("Marker width in the editor", (1, 20, 1), "marker_width", suffix="px"),
             S.text("Text recognition languages", "ocr_langs", desc="auto, or tesseract names such as eng+ukr."),
             S.number("PNG quality", (0, 100, 5), "png_quality", desc="80 = fast, 100 = smallest file."),

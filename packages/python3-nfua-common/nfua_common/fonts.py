@@ -235,13 +235,14 @@ ROLES = ("ui", "mono", "serif", "symbol")
 ROLES_FILE = "font-roles.json"
 ENV_ROLES_FILE = "NFUA_SHELL_FONT_ROLES_FILE"
 TWINS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "font-twins.txt")
-FREE = {"ui": ("Liberation Sans", "Selawik"), "mono": ("Cascadia Mono", "Liberation Mono"),
+FREE = {"ui": ("Liberation Sans", "Selawik"), "mono": ("Noto Mono", "Liberation Mono"),
         "serif": ("Liberation Serif",), "symbol": ()}   # symbol: the Fluent fallback is per slot (assets)
 # The distro's look with free fonts only: ui Liberation Sans (fonts-liberation2; 0.2.42, plan Q5:
 # the first choice for M3, no nfua-fonts package; 0.2.11 to 0.2.41 had Selawik first), mono
-# Cascadia Mono (fonts-cascadia-code) else Liberation Mono, serif Liberation Serif. Only a role
-# whose chosen family (roles file / desktop font) and its twins are all missing reaches this list,
-# so a PC whose desktop font is installed (this development PC: Arial) is unchanged.
+# Noto Mono (fonts-noto-mono; 0.2.54, R19; 0.2.11 to 0.2.53 had Cascadia Mono first) else
+# Liberation Mono, serif Liberation Serif. Only a role whose chosen family (roles file / desktop
+# font) and its twins are all missing reaches this list, so a PC whose desktop font is installed
+# (this development PC: Arial) is unchanged.
 GENERIC = {"ui": "sans-serif", "mono": "monospace", "serif": "serif", "symbol": None}
 GENERIC_NAMES = {"sans": "sans-serif", "sans-serif": "sans-serif", "serif": "serif",
                  "monospace": "monospace", "mono": "monospace", "system-ui": "sans-serif"}

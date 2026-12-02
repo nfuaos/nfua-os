@@ -428,11 +428,61 @@ def steam_options():
         del os.environ["CLAUDE_GUI_GATE_TEST"]
 
 
+def what_to_play_installed():
+    """R22: 'Also games that are not installed' in What to play? works while on the Installed tab
+    (expands candidate pool with current sidebar/search filters and updates the subtitle count)."""
+    from nfua_games import picks
+    win.set_show("installed")
+    win.set_view("all")
+    win.search.clear()
+    spin(100)
+    card = win.picks_card
+    card.all_box.setChecked(False)
+    spin(80)
+    win.pick_btn.click()
+    spin(100)
+    t.eq(card.sub.text(), "from 9 games shown", "R22: Installed tab + unchecked -> 9 installed games shown",
+         card.sub.text())
+    t.ok(all(p["installed"] for p in card.picks), "... only installed games picked")
+    card.all_box.setChecked(True)
+    spin(100)
+    t.eq(win.show_value, "installed", "R22: still on Installed tab after ticking all_box")
+    t.eq(card.sub.text(), "from 11 games", "R22: subtitle updates to include not-installed games (9 + 2 = 11)",
+         card.sub.text())
+    # Search for a not-installed game while on the Installed tab
+    win.search.setText("Old Classic")
+    spin(80)
+    t.eq(grid.games, [], "R22: Old Classic is hidden on the Installed tab")
+    got = win.what_to_play()
+    spin(80)
+    t.eq([p["id"] for p in got], ["steam:730"], "R22: What to play? finds not-installed game matching search")
+    t.eq(card.sub.text(), "from 1 game", "R22: subtitle counts 1 matching game", card.sub.text())
+    # Clicking its cover selects it cleanly even from the Installed tab
+    card.tiles[0].cover.clicked.emit()
+    spin(100)
+    t.eq(grid.current, "steam:730", "R22: clicking cover of not-installed pick selects it")
+    # Sidebar filter respected on Installed tab with all_box checked
+    win.search.clear()
+    win.set_show("installed")
+    win.set_view("local")
+    spin(80)
+    win.what_to_play()
+    spin(80)
+    t.eq(card.sub.text(), "from 4 games shown", "R22: Other games sidebar excludes Steam not-installed games",
+         card.sub.text())
+    t.ok(all(win.game(p["id"])["source"] == "local" for p in card.picks), "... only local games picked")
+    win.set_view("all")
+    card.close_btn.click()
+    picks.forget_snoozed()
+    spin(80)
+
+
 def steam_pending():
-    """User report 2026-11-20: a game installed while Steam ran started without the Game Library's line
-    (no overlay). Now: the watcher is armed, the page says so with 'Close Steam and apply', Play says so,
-    nothing is written while Steam runs, and a game installed meanwhile is written right after Steam exits."""
-    from nfua_games import steamopts, vdf
+    """R23 + pending Steam setup: APPLY & PLAY button label/tooltip, one-click auto apply & play
+    when Steam is idle, confirmation dialog when another Steam game or active download is running,
+    Close Steam and apply button, and automatic background VDF sync when Steam exits on its own."""
+    import subprocess
+    from nfua_games import steam as _steam, steamopts, vdf
     u2 = os.path.join(P["steam"], "userdata", "2", "config", "localconfig.vdf")
 
     def lo(aid):
@@ -471,49 +521,264 @@ def steam_pending():
     t.ok(panel.pending_box.isVisible(), "the page says it applies after Steam is closed once")
     t.ok("closed once" in panel.pending_lbl.text() and panel.pending_btn.text() == "Close Steam and &apply",
          "... with Close Steam and apply")
+    t.eq(panel.play_btn.text(), "APPLY & PLAY", "R23: Play button switches to APPLY & PLAY when game is pending")
+    t.ok("pending Steam settings" in panel.play_btn.toolTip(), "R23: APPLY & PLAY has explanatory tooltip",
+         panel.play_btn.toolTip())
     t.ok("switch on" not in panel.play_note.text(), "... and no note asking to switch on what is on already",
          panel.play_note.text())
     shot("panel-steam-pending")
-    win.play("steam:200")
+
+    # R23: Claude gate blocks APPLY & PLAY (never touches Steam or VDF)
+    os.environ["CLAUDE_GUI_GATE_TEST"] = "1"
+    try:
+        fixtures.clear_calls(P)
+        t.eq(win.play("steam:200"), None, "R23: Claude gate blocks APPLY & PLAY")
+        spin(100)
+        t.ok("automation session" in win.toast.text(), "... gate reason shown", win.toast.text())
+        t.eq(fixtures.calls(P), [], "... nothing launched or shut down")
+        t.eq(open(u2, "rb").read(), before, "... VDF untouched")
+    finally:
+        del os.environ["CLAUDE_GUI_GATE_TEST"]
+
+    # R23: another Steam game running -> confirmation dialog (Cancel, Launch without fixes, Close & apply & play)
+    other_game = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "AppId=100",
+                                   os.environ["NFUA_GAMES_APPID_MARKER"]], start_new_session=True)
+    try:
+        t.ok(wait_for(lambda: "100" in _steam.running_appids(), 5), "stand-in Steam game 100 running")
+        fixtures.clear_calls(P)
+        dlg = win.play("steam:200")
+        spin(150)
+        t.ok(dlg is not None and dlg.isVisible(), "R23: another game running opens confirmation dialog")
+        t.ok(dlg.apply_btn.isDefault() and not dlg.raw_btn.isDefault(),
+             "R23: 'Close Steam, apply fixes & play' is default; 'Launch without fixes' is secondary")
+        t.ok("Alpha Strike" in dlg.busy_lbl.text(), "R23: dialog names the running Steam game", dlg.busy_lbl.text())
+        shot("pending-steam-busy-dialog", dlg)
+        dlg.cancel_btn.click()
+        spin(150)
+        t.eq(fixtures.calls(P), [], "R23: Cancel -> Steam not shut down, game not started")
+        t.eq(open(u2, "rb").read(), before, "... VDF still untouched")
+        t.ok("not started" in win.toast.text(), "... toast says not started", win.toast.text())
+
+        # Secondary escape hatch: 'Launch without fixes'
+        dlg2 = win.play("steam:200")
+        spin(100)
+        dlg2.raw_btn.click()
+        spin(150)
+        t.ok("closed once" in win.toast.text(), "R23: Launch without fixes starts game and shows pending note",
+             win.toast.text())
+        t.ok(wait_for(lambda: any("rungameid/200" in c for c in fixtures.calls(P))),
+             "R23: Launch without fixes launches steam:200", fixtures.calls(P)[-3:])
+        t.ok("steam -shutdown" not in fixtures.calls(P), "... without closing Steam")
+        t.eq(open(u2, "rb").read(), before, "... without writing VDF")
+        t.ok(wait_for(lambda: "200" not in _steam.running_appids(), 15), "(stand-in game 200 exits)")
+
+        # Active Steam download detection also triggers confirmation dialog
+        other_game.terminate()
+        other_game.wait(timeout=5)
+        other_game = None
+        t.ok(wait_for(lambda: not _steam.running_appids(), 5), "stand-in game 100 stopped")
+        acf_dl = os.path.join(P["steam"], "steamapps", "appmanifest_620.acf")
+        try:
+            fixtures.write(acf_dl, fixtures.kv({"AppState": {
+                "appid": "620", "name": "Active Download Game", "StateFlags": "1026",
+                "BytesToDownload": "1000000", "BytesDownloaded": "250000", "installdir": "ActiveDl",
+            }}))
+            fixtures.clear_calls(P)
+            dlg_dl = win.play("steam:200")
+            spin(100)
+            t.ok(dlg_dl is not None and dlg_dl.isVisible() and "Active Download Game" in dlg_dl.busy_lbl.text(),
+                 "R23: active Steam download opens confirmation dialog naming the download",
+                 dlg_dl and dlg_dl.busy_lbl.text())
+            dlg_dl.cancel_btn.click()
+            spin(100)
+            t.eq(fixtures.calls(P), [], "R23: Cancel on download dialog does nothing")
+        finally:
+            if os.path.exists(acf_dl):
+                os.remove(acf_dl)
+
+        # Primary button on confirmation dialog: 'Close Steam, apply fixes & play' while another game runs
+        other_game = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "AppId=100",
+                                       os.environ["NFUA_GAMES_APPID_MARKER"]], start_new_session=True)
+        t.ok(wait_for(lambda: "100" in _steam.running_appids(), 5), "stand-in game 100 running again")
+        fixtures.clear_calls(P)
+        dlg3 = win.play("steam:200")
+        spin(100)
+        dlg3.apply_btn.click()
+        t.ok(wait_for(lambda: lo("200") == "nfua-games --run %command%"),
+             "R23: 'Close Steam, apply fixes & play' writes VDF")
+        t.ok("steam -shutdown" in fixtures.calls(P), "... cleanly shuts down Steam via -shutdown")
+        t.ok(wait_for(lambda: any("rungameid/200" in c for c in fixtures.calls(P))),
+             "... and launches steam:200 automatically after apply", fixtures.calls(P))
+        fake.wait(timeout=10)
+        spin(200)
+        win.select_game("steam:200")
+        spin(100)
+        t.eq(panel.play_btn.text(), "PLAY", "R23: Play button reverts to PLAY once applied")
+        t.eq(panel.play_btn.toolTip(), "", "... tooltip cleared")
+        t.ok(not panel.pending_box.isVisible(), "... pending notice gone")
+    finally:
+        if other_game is not None and other_game.poll() is None:
+            other_game.terminate()
+            other_game.wait(timeout=5)
+        t.ok(wait_for(lambda: not _steam.running_appids(), 15), "(stand-in games exited)")
+
+    # Undo so we can test one-click automatic APPLY & PLAY with NO other game/download running
+    win.undo_steam_options()
+    spin(300)
+    t.ok(wait_for(lambda: lo("200") is None), "reset to clean VDF for one-click APPLY & PLAY test")
+    fake = fixtures.fake_steam(P)
+    with open(os.path.join(os.environ["NFUA_GAMES_STEAM_PIDDIR"], "steam.pid"), "w") as f:
+        f.write(str(fake.pid))
+    config.merge_write(store.settings_path(), {"steam_options_all": True, "steam_setup_asked": True})
+    win.reload()
+    spin(250)
+    win.select_game("steam:200")
     spin(150)
-    t.ok("closed once" in win.toast.text(), "Play starts it and says the same once", win.toast.text())
-    t.ok(wait_for(lambda: any("200" in c for c in fixtures.calls(P))), "... and the game is started (not blocked)",
-         fixtures.calls(P)[-3:])
-    t.eq(open(u2, "rb").read(), before, "... still nothing written while Steam runs")
-    # a game Steam installs meanwhile: one note, written right after Steam exits
+    t.eq(panel.play_btn.text(), "APPLY & PLAY", "R23: button is APPLY & PLAY while pending")
+    fixtures.clear_calls(P)
+    panel.play_btn.click()
+    t.ok(wait_for(lambda: lo("200") == "nfua-games --run %command%"),
+         "R23: clicking APPLY & PLAY with no other game auto-applies VDF without dialog")
+    t.ok("steam -shutdown" in fixtures.calls(P), "... ran clean steam -shutdown")
+    t.ok(wait_for(lambda: any("rungameid/200" in c for c in fixtures.calls(P))),
+         "... and automatically launched steam:200 in one click", fixtures.calls(P))
+    fake.wait(timeout=10)
+    spin(200)
+    t.eq(panel.play_btn.text(), "PLAY", "R23: Play button reverted to PLAY after one-click apply")
+    t.ok(wait_for(lambda: not _steam.running_appids(), 15), "(stand-in game 200 exited)")
+
+    # R23: newly installed game while Steam runs + Close Steam and apply + background Steam exit auto-sync
+    win.undo_steam_options()
+    spin(300)
+    t.ok(wait_for(lambda: lo("200") is None), "reset for background watcher auto-sync test")
+    fake = fixtures.fake_steam(P)
+    with open(os.path.join(os.environ["NFUA_GAMES_STEAM_PIDDIR"], "steam.pid"), "w") as f:
+        f.write(str(fake.pid))
+    config.merge_write(store.settings_path(), {"steam_options_all": True, "steam_setup_asked": True})
+    win.reload()
+    spin(250)
+    # a game Steam installs meanwhile: one note
     fixtures.manifest(P["steam"], "610", "Doom Two Like", "Doom2", last=0)
     win.reload()
     spin(300)
     t.ok("610" in win.pending_steam, "a game Steam has just installed waits too")
     t.ok("Doom Two Like is installed" in win.toast.text() and "closed once" in win.toast.text(),
          "... with one note", win.toast.text())
-    # Close Steam and apply: Steam's own -shutdown (never killed), written, Steam open again
-    from nfua_games import steam as _steam
-    if _steam.running_appids():
-        panel.pending_btn.click()
-        spin(300)
-        t.ok("Steam game is running" in win.toast.text() and lo("200") is None,
-             "Close Steam and apply while a Steam game runs: Steam is not closed, nothing written", win.toast.text())
-        t.ok(wait_for(lambda: not _steam.running_appids(), 30), "(the stand-in game ends)")
-    fixtures.clear_calls(P)
-    panel.pending_btn.click()
-    t.ok(wait_for(lambda: lo("200") == "nfua-games --run %command%" and lo("610") == "nfua-games --run %command%"),
-         "Close Steam and apply: written for every waiting game", win.toast.text())
-    t.ok("steam -shutdown" in fixtures.calls(P), "... Steam closed with its own -shutdown")
-    try:
-        fake.wait(timeout=10)
-    except Exception:
-        fake.kill()
-    t.ok(wait_for(lambda: not win.pending_steam or (win.reload() or spin(200)) and not win.pending_steam),
-         "... nothing waits any more")
+    # Stop external daemon watcher to prove the in-window background watcher syncs automatically on Steam exit
+    steamopts.stop_watcher()
     win.select_game("steam:200")
     spin(150)
-    t.ok(not panel.pending_box.isVisible(), "... the notice is gone")
-    # clean up: everything undone, the extra game removed
+    t.eq(panel.play_btn.text(), "APPLY & PLAY", "R23: pending before Steam exits")
+    t.ok(win.steam_poll.isActive(), "R23: background Steam-exit watcher timer active while pending & Steam running")
+    t.eq(lo("200"), None, "... nothing written while Steam runs")
+    fake.terminate()
+    fake.wait(timeout=5)
+    t.ok(win._check_steam_exit(), "R23: background watcher detects Steam running -> stopped transition")
+    spin(200)
+    t.ok(wait_for(lambda: lo("200") == "nfua-games --run %command%" and lo("610") == "nfua-games --run %command%"),
+         "R23: background watcher automatically syncs pending VDF when Steam exits")
+    t.ok(not win.pending_steam, "... pending_steam cleared automatically")
+    t.ok(not win.steam_poll.isActive(), "... steam_poll stopped once synced")
+    win.select_game("steam:200")
+    spin(100)
+    t.eq(panel.play_btn.text(), "PLAY", "R23: future launches become instant PLAY with zero restart needed")
+    t.ok(not panel.pending_box.isVisible(), "... pending notice gone")
+
+    # clean up 610 and undo before testing P1 fixes (toggling while Steam runs, busy guard, Steam-stopped apply)
     os.remove(os.path.join(P["steam"], "steamapps", "appmanifest_610.acf"))
     win.undo_steam_options()
     spin(400)
     t.ok(wait_for(lambda: lo("200") is None), "undo afterwards")
+    config.merge_write(store.settings_path(), {"steam_options_all": False})
+    win.reload()
+    spin(200)
+
+    # Bug 3: toggling per-game Steam option ON/OFF and Undo while Steam runs refreshes pending_steam, APPLY & PLAY, and steam_poll
+    fake = fixtures.fake_steam(P)
+    try:
+        win.reload()
+        spin(200)
+        win.select_game("steam:200")
+        spin(100)
+        t.eq(panel.play_btn.text(), "PLAY", "Bug 3: starts as PLAY when option is off")
+        t.ok("200" not in win.pending_steam and not win.steam_poll.isActive(), "... not pending, steam_poll inactive")
+        panel.auto_lo.setChecked(True)
+        spin(150)
+        t.ok("200" in win.pending_steam, "Bug 3: toggling per-game option ON while Steam runs adds to pending_steam")
+        t.eq(panel.play_btn.text(), "APPLY & PLAY", "... immediately updates button to APPLY & PLAY")
+        t.ok(panel.pending_box.isVisible(), "... shows pending notice")
+        t.ok(win.steam_poll.isActive(), "... arms steam_poll")
+        panel.auto_lo.setChecked(False)
+        spin(150)
+        t.ok("200" not in win.pending_steam, "Bug 3: toggling per-game option OFF while Steam runs clears pending_steam")
+        t.eq(panel.play_btn.text(), "PLAY", "... immediately reverts button to PLAY")
+        t.ok(not panel.pending_box.isVisible(), "... hides pending notice")
+        t.ok(not win.steam_poll.isActive(), "... disarms steam_poll")
+        # Undo while Steam runs also clears pending_steam & reverts button
+        panel.auto_lo.setChecked(True)
+        spin(150)
+        t.eq(panel.play_btn.text(), "APPLY & PLAY", "Bug 3: pending again before Undo")
+        win.undo_steam_options()
+        spin(150)
+        t.ok("200" not in win.pending_steam, "Bug 3: Undo while Steam runs clears pending_steam")
+        t.eq(panel.play_btn.text(), "PLAY", "... and reverts button to PLAY")
+        t.ok(not win.steam_poll.isActive(), "... and stops steam_poll")
+
+        # Bug 4b: concurrent steam_apply guard in both play() and apply_steam_options()
+        panel.auto_lo.setChecked(True)
+        spin(150)
+        t.ok("200" in win.pending_steam, "Bug 4b: precondition game 200 pending")
+        spawn_calls = []
+        orig_sa = win.worker.steam_apply
+        win.worker.steam_apply = lambda *a, **kw: spawn_calls.append((a, kw))
+        try:
+            win._steam_applying = True
+            win._steam_apply_token = 99
+            t.eq(win.play("steam:200"), None, "Bug 4b: play() blocked while another steam_apply is in flight")
+            t.eq(win.apply_steam_options(close=True), "busy",
+                 "Bug 4b: apply_steam_options() returns 'busy' while another steam_apply is in flight")
+            t.eq(spawn_calls, [], "Bug 4b: zero overlapping worker.steam_apply calls spawned")
+            win._steam_done({"token": 98, "written": []})
+            t.ok(win._steam_applying, "Bug 4b: stale token completion does not prematurely clear _steam_applying")
+        finally:
+            win.worker.steam_apply = orig_sa
+            win._steam_applying = False
+    finally:
+        if fake.poll() is None:
+            fake.terminate()
+            fake.wait(timeout=5)
+        steamopts.stop_watcher()
+
+    # Bug 2: when Steam is NOT running, stale download manifest does NOT pop busy dialog; applies directly & plays
+    profiles.set_fields("steam:200", {"steam_option": "on"})
+    win.undo_steam_options()
+    spin(250)
+    profiles.set_fields("steam:200", {"steam_option": "on"})
+    win.pending_steam = {"200"}
+    panel.pending_steam = {"200"}
+    win.select_game("steam:200")
+    spin(100)
+    acf_stale = os.path.join(P["steam"], "steamapps", "appmanifest_620.acf")
+    try:
+        fixtures.write(acf_stale, fixtures.kv({"AppState": {
+            "appid": "620", "name": "Stale Download Game", "StateFlags": "1026",
+            "BytesToDownload": "1000000", "BytesDownloaded": "250000", "installdir": "StaleDl",
+        }}))
+        fixtures.clear_calls(P)
+        t.ok(not _steam.steam_running(), "Bug 2: Steam is not running")
+        dlg_none = win.play("steam:200")
+        t.eq(dlg_none, None, "Bug 2: Steam stopped -> no PendingSteamPlayDialog even with stale download manifest")
+        t.ok(wait_for(lambda: lo("200") == "nfua-games --run %command%"), "Bug 2: pending VDF applied directly")
+        t.ok("steam -shutdown" not in fixtures.calls(P), "... without calling steam -shutdown")
+        t.ok(wait_for(lambda: any("rungameid/200" in c for c in fixtures.calls(P))), "... and game launched immediately")
+        t.ok(wait_for(lambda: not _steam.running_appids(), 15), "(stand-in game 200 exited)")
+    finally:
+        if os.path.exists(acf_stale):
+            os.remove(acf_stale)
+
+    win.undo_steam_options()
+    spin(400)
+    t.ok(wait_for(lambda: lo("200") is None), "final undo clean")
     config.merge_write(store.settings_path(), {"steam_options_all": False})
     try:
         os.remove(os.path.join(os.environ["NFUA_GAMES_STEAM_PIDDIR"], "steam.pid"))
@@ -736,7 +1001,7 @@ def mode_switch():
 
 
 for fn in (basics, colours, filter_labels, mouse_and_keys, search_and_views, panel_controls, favourite_hide, play, sizes_and_socket,
-           steam_options, steam_pending, wow64, owned, connect, kept_state, mode_switch):
+           what_to_play_installed, steam_options, steam_pending, wow64, owned, connect, kept_state, mode_switch):
     t.section(fn)
 sh.quit()
 testing.qt_exit(t)

@@ -37,6 +37,7 @@ def stopped_state():
         "visible": False,
         "mode": cfg.get("mode", "easy"),
         "helper_bar": bool(cfg.get("helper_bar", False)),
+        "suggestions": bool(cfg.get("suggestions", True)),
         "font_family": cfg.get("font_family", "default"),
         "font_size": cfg.get("font_size", 11),
         "font_smoothing": fonts.smoothing(),

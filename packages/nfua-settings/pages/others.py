@@ -167,6 +167,7 @@ def mouse_page():
         return mousepage.MouseWidget(win)
     return [custom("Mouse", widget, key="mouse",
                    keywords="mouse primary button left right handed cursor speed pointer wheel scroll lines "
+                            "middle-click paste primary paste middle click "
                             "additional mouse options cursor size pointers scheme double-click")]
 
 
@@ -262,7 +263,7 @@ def update():
     return [
         custom("Update status", card, key="update.card",
                keywords="update updates check for updates install now progress history undo revert remove old clean "
-                        "nfua os ubuntu app installer"),
+                        "nfua os ubuntu app installer patch notes release notes changelog"),
         header("Automatic updates", "Off on this PC until you turn it on. A run waits while Game Mode or a game runs, "
                                     "on battery and on a metered connection; every run can be undone like your own."),
         toggle("Automatic updates", auto("enabled"), updates.auto_set, key="update.auto", readonly=why,
@@ -392,7 +393,8 @@ PAGES_DEVICES = [
          aliases=("printers-scanners", "devices-printers")),
     Page("camera", "Camera", 0xEB9F, camera_page, "camera webcam video preview test v4l2 privacy",
          aliases=("devices-camera", "webcam", "privacy-camera")),
-    Page("mouse", "Mouse", 0xE962, mouse_page, "mouse primary button cursor speed wheel scroll pointer pointers",
+    Page("mouse", "Mouse", 0xE962, mouse_page,
+         "mouse primary button cursor speed wheel scroll pointer pointers middle-click paste primary paste middle click",
          aliases=("mousetouchpad", "mouse-settings", "easeofaccess-mouse")),
     Page("autoplay", "AutoPlay", 0xEC57, autoplay_page, "autoplay auto play usb removable drive media devices safely remove eject "
                                                      "import photos videos camera phone",
@@ -530,7 +532,7 @@ def backup_page():
 
 
 PAGES_UPDATE = [
-    Page("update", "Update", 0xE895, update, "updates patches check for updates app installer"),
+    Page("update", "Update", 0xE895, update, "updates patches check for updates app installer patch notes release notes"),
     Page("backup", "Backup", 0xE8F1, backup_page, "backup back up restore files versions file history",
          aliases=("backup-restore", "filehistory")),
     Page("security", "Security", 0xE83D, windows_security, "security firewall network protection"),

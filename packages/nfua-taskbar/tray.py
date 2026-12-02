@@ -371,6 +371,7 @@ class Item:
         self.path = "/" + path
         self.conn = tray.watcher.conn
         self.props = {}            # name -> GLib.Variant
+        self.pid = None            # owning PID on the session bus (cached asynchronously)
         self.ready = False
         self.dead = False
         self.icon = TrayIcon(tray, self)
@@ -381,7 +382,22 @@ class Item:
         self._deferred_all = False
         self._sub = self.conn.signal_subscribe(self.bus, SNI, None, self.path, None,
                                                Gio.DBusSignalFlags.NONE, self._signal)
+        self._fetch_pid()
         self.fetch()
+
+    def _fetch_pid(self):
+        if not self.bus:
+            return
+        def got(conn, res):
+            if self.dead:
+                return
+            try:
+                self.pid = int(conn.call_finish(res).unpack()[0])
+            except Exception:
+                self.pid = None
+        self.conn.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                       "GetConnectionUnixProcessID", GLib.Variant("(s)", (self.bus,)),
+                       GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 2000, None, got)
 
     def destroy(self):
         self.dead = True
@@ -946,6 +962,44 @@ class Tray(Gtk.Box):
                 "new_icons": self.cfg["new_icons"],
                 "xembed": self.xembed.state() if self.xembed is not None else {"host": False, "why": "off"},
                 "drives": self.drives.state() if self.drives is not None else None}
+
+    def live_owners(self):
+        """Metadata of currently live SNI and XEmbed tray icons (used by Taskbar Wall)."""
+        owners = []
+        for it in list(self.items.values()):
+            if getattr(it, "dead", False):
+                continue
+            if hasattr(it, "dock"):
+                d = it.dock
+                owners.append({
+                    "kind": "xembed",
+                    "id": d.id,
+                    "title": d.title,
+                    "pid": getattr(d, "pid", None),
+                    "wm_class": getattr(d, "wm_class", ()),
+                    "icon_name": "",
+                })
+            else:
+                pid = getattr(it, "pid", None)
+                if pid is None and getattr(it, "bus", None) and getattr(it, "conn", None) is not None:
+                    try:
+                        res = it.conn.call_sync(
+                            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                            "GetConnectionUnixProcessID", GLib.Variant("(s)", (it.bus,)),
+                            GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, 150, None,
+                        )
+                        pid = it.pid = int(res.unpack()[0])
+                    except Exception:
+                        pid = None
+                owners.append({
+                    "kind": "sni",
+                    "id": it.id,
+                    "title": it.text("Title") if hasattr(it, "text") else "",
+                    "pid": pid,
+                    "wm_class": (),
+                    "icon_name": it.text("IconName") if hasattr(it, "text") else "",
+                })
+        return owners
 
     def apply(self, data):
         """Set the tray layout from outside (the "Notification Area Icons" window does this):

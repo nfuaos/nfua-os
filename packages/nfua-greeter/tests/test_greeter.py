@@ -257,8 +257,10 @@ def broken_dir():
 
 def distro_defaults():
     """No scale / numlock in the settings file (a fresh distro install): the scale is measured on
-    the PRIMARY output (RandR size + DPI), NumLock stays as it is (off), and a crash after the
-    measurement starts the fallback at that same scale (whole number for GTK)."""
+    the PRIMARY output (RandR size + DPI), NumLock is switched ON by default (R32: numlockx on or
+    XKB fallback; opt-out via numlock=false or NFUA_GREETER_NO_NUMLOCK=1; failing numlockx falls
+    back cleanly to XKB), and a crash after the measurement starts the fallback at that same scale
+    (whole number for GTK)."""
     sys.path.insert(0, os.path.join(ROOT, "greeter"))
     sys.path.insert(0, os.path.join(ROOT, "greeter/vendor"))
     import screens
@@ -267,6 +269,10 @@ def distro_defaults():
     x = X()
     want, how = screens.primary_scale(x)
     xkb.set_numlock(x, False)                  # basic() left it on in this shared hidden X server
+    # Direct hidden-Xvfb check: XKB fallback flips NumLock from OFF -> ON when numlockx is absent
+    t.eq(xkb.enable_numlock(x, numlockx_bin=""), (True, "xkb"),
+         "R32 hidden-Xvfb: enable_numlock falls back to XKB when numlockx is absent")
+    xkb.set_numlock(x, False)
     x.close()
     with run() as L:
         u = wait_ui(L, 20, state="lock")
@@ -276,7 +282,57 @@ def distro_defaults():
         t.eq(u.get("scale"), want, "auto scale = the primary output's (%s)" % how)
         t.ok("scale %g (" % want in L.greeter_log() and "root" not in L.greeter_log().split("scale %g (" % want, 1)[1][:30],
              "the greeter measured the primary output, not the whole root", L.greeter_log()[-600:])
-        t.eq(u.get("numlock"), False, "NumLock left off by default (laptop keypads): the greeter does not switch it on")
+        t.eq(u.get("numlock"), True, "R32: NumLock switched on by default at login screen")
+        t.ok("numlock: on (" in L.greeter_log(), "R32: greeter logged NumLock activation", L.greeter_log()[-400:])
+    # Opt-out via NFUA_GREETER_NO_NUMLOCK=1 leaves NumLock off
+    x = X()
+    xkb.set_numlock(x, False)
+    x.close()
+    with run(env={"NFUA_GREETER_NO_NUMLOCK": "1"}) as L:
+        u = wait_ui(L, 20, state="lock")
+        t.ok(u, "R32 opt-out env: greeter up", L.greeter_log()[-1000:])
+        if u:
+            t.eq(u.get("numlock"), False, "R32: NFUA_GREETER_NO_NUMLOCK=1 leaves NumLock off")
+            t.ok("numlock: not set (disabled)" in L.greeter_log(), "R32: logged disabled", L.greeter_log()[-400:])
+    # Explicit numlock=false in settings leaves NumLock off
+    x = X()
+    xkb.set_numlock(x, False)
+    x.close()
+    with run(conf="numlock=false\n") as L:
+        u = wait_ui(L, 20, state="lock")
+        t.ok(u, "R32 numlock=false: greeter up", L.greeter_log()[-1000:])
+        if u:
+            t.eq(u.get("numlock"), False, "R32: explicit numlock=false leaves NumLock off")
+    # Failing stand-in numlockx on PATH: greeter fails open to XKB and still turns NumLock on
+    bad_bin = os.path.join(W, "bad-numlockx-bin")
+    os.makedirs(bad_bin, exist_ok=True)
+    bad_nx = os.path.join(bad_bin, "numlockx")
+    with open(bad_nx, "w") as f:
+        f.write("#!/bin/sh\nexit 1\n")
+    os.chmod(bad_nx, 0o755)
+    x = X()
+    xkb.set_numlock(x, False)
+    x.close()
+    with run(env={"PATH": bad_bin + ":" + os.environ.get("PATH", "/usr/bin:/bin")}) as L:
+        u = wait_ui(L, 20, state="lock")
+        t.ok(u, "R32 failing numlockx: greeter starts cleanly", L.greeter_log()[-1000:])
+        if u:
+            t.eq(u.get("numlock"), True, "R32: failing numlockx falls back to XKB and turns NumLock on")
+            t.ok("numlock: on (xkb)" in L.greeter_log(), "R32: logged XKB fallback", L.greeter_log()[-400:])
+    # Working stand-in numlockx on PATH: greeter invokes `numlockx on`
+    good_bin = os.path.join(W, "good-numlockx-bin")
+    os.makedirs(good_bin, exist_ok=True)
+    good_log = os.path.join(W, "good-numlockx.log")
+    good_nx = os.path.join(good_bin, "numlockx")
+    with open(good_nx, "w") as f:
+        f.write("#!/bin/sh\necho \"$*\" >> %s\nexit 0\n" % good_log)
+    os.chmod(good_nx, 0o755)
+    with run(env={"PATH": good_bin + ":" + os.environ.get("PATH", "/usr/bin:/bin")}) as L:
+        u = wait_ui(L, 20, state="lock")
+        t.ok(u, "R32 stand-in numlockx: greeter starts cleanly", L.greeter_log()[-1000:])
+        if u:
+            t.ok("numlock: on (numlockx)" in L.greeter_log(), "R32: logged numlockx method", L.greeter_log()[-400:])
+            t.eq(T.txt(good_log).strip(), "on", "R32: stand-in numlockx called with 'on'")
     gdk = str(max(1, min(4, int(want + 0.25))))
     fallback_case("crash after connecting, auto scale", {"NFUA_GREETER_CRASH": "after-connect"},
                   "greeter killed by signal 9", conf="", gdk=gdk)
@@ -307,6 +363,7 @@ def package():
             t.ok("ready in" in L.greeter_log(), "package: greeter reported ready")
             t.ok(isinstance(u.get("scale"), (int, float)) and u["scale"] >= 1,
                  "package: scale auto measured from the screen", u.get("scale"))
+            t.eq(u.get("numlock"), True, "package: NumLock switched on by default (R32)")
             shot("package-clock")
             keys.press("space")
             t.ok(wait_ui(L, 5, state="signin", slide=1.0), "package: Space lifts the clock")

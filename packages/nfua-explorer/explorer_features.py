@@ -1450,6 +1450,14 @@ class FeatureMixin:
             if self.loc and self.loc[0] == "dir":
                 self.reload(select=[dlg.output_path])
 
+    def convert_for_resolve(self, paths):
+        import resolve_convert as RC
+        parent = self.desk.window() if getattr(self, "desk", None) is not None else self
+        dlg = RC.ResolveConvertDialog(paths, parent=parent)
+        if dlg.exec() and dlg.outputs:
+            if self.loc and self.loc[0] == "dir":
+                self.reload(select=dlg.outputs)
+
     def disconnect_network_drive(self):
         import netmap as NM
         letters = self.cfg.get("letters", {})

@@ -616,6 +616,8 @@ def test_signin_recursion_and_fallback_0246():
          "nfua-scale-signin --sh without scale.json completes in <0.5s (%.3fs)" % dt, (r.returncode, dt, r.stderr))
     t.ok("export QT_SCREEN_SCALE_FACTORS='1.5;1.5;1.5;1.5;1.5;1.5;1.5;1.5'" in r.stdout,
          "nfua-scale-signin --sh emits exact 1.5x QT_SCREEN_SCALE_FACTORS", r.stdout)
+    t.ok("export WINIT_X11_SCALE_FACTOR=1.5\n" in r.stdout,
+         "nfua-scale-signin --sh emits exact 1.5x WINIT_X11_SCALE_FACTOR", r.stdout)
 
     # Also verify NFUA-100 -> NFUA-150 upgrade detection from system xdg fallback when user xfwm4.xml is absent
     rd = subprocess.run([sys.executable, "-m", "nfua_common.signin", "--dry-run"],

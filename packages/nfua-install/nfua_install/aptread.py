@@ -166,13 +166,13 @@ def _deps(text):
     return [d.strip() for d in (text or "").split(",") if d.strip()]
 
 
-def show(names):
+def show(names, inst=None):
     """{name: details} for the candidate version of each package (apt-cache show --no-all-versions)."""
     names = [n for n in names if n]
     if not names:
         return {}
     rc, out, _err = _run(["apt-cache", "show", "--no-all-versions", "--"] + list(names))
-    inst = installed()
+    inst = installed() if inst is None else inst
     res = {}
     for st in _stanzas(out):
         n = st.get("Package")

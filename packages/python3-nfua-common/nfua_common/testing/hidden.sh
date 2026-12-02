@@ -173,6 +173,7 @@ _nfua_screenless() {           # _nfua_screenless ENV-ARGS... -- COMMAND...
 nfua_offscreen() {
     eval "$(_nfua_adopt_old)"
     _nfua_screenless -u DISPLAY -u WAYLAND_DISPLAY -u QT_SCREEN_SCALE_FACTORS -u QT_AUTO_SCREEN_SCALE_FACTOR \
+        -u WINIT_X11_SCALE_FACTOR \
         -u SESSION_MANAGER -u DESKTOP_STARTUP_ID -u XDG_ACTIVATION_TOKEN \
         -u QT_QPA_PLATFORMTHEME \
         QT_QPA_PLATFORM=offscreen QT_NO_XDG_DESKTOP_PORTAL=1 XDG_CURRENT_DESKTOP=XFCE NFUA_HARNESS=offscreen \
@@ -189,7 +190,7 @@ nfua_offscreen() {
 # No GUI at all: for engine / logic tests that must not even find a display.
 nfua_noscreen() {
     eval "$(_nfua_adopt_old)"
-    _nfua_screenless -u DISPLAY -u WAYLAND_DISPLAY -u SESSION_MANAGER NFUA_HARNESS=noscreen \
+    _nfua_screenless -u DISPLAY -u WAYLAND_DISPLAY -u WINIT_X11_SCALE_FACTOR -u SESSION_MANAGER NFUA_HARNESS=noscreen \
         NFUA_SHELL_REGION="${NFUA_SHELL_REGION-en_US:en_US}" \
         NFUA_LANGUAGE="${NFUA_LANGUAGE-en}" \
         NFUA_SHELL_THEME="${NFUA_SHELL_THEME-dark}" \

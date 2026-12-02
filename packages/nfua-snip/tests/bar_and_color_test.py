@@ -306,7 +306,7 @@ try:
 finally:
     os.unlink(dead_marker)
 
-# 8. Overlay._grab_keys() 20-retry cap cancels cleanly instead of retrying forever
+# 8. Overlay._grab_keys() 20-retry cap stops polling cleanly without cancelling overlay
 sn2 = snip.Snipper(host)
 ov2 = snip.Overlay(sn2, pm, QRect(0, 0, 160, 100))
 sn2.overlay = ov2
@@ -318,16 +318,25 @@ ov2.hide = lambda: ov2_hid.append(True)
 host.ended_calls = 0
 orig_single_shot = snip.QTimer.singleShot
 retry_delays = []
+log_mark = len(open(snip.LOG).read()) if os.path.exists(snip.LOG) else 0
 try:
     snip.QTimer.singleShot = staticmethod(lambda ms, fn: (retry_delays.append(ms), fn()))
     ov2._grab_keys()
 finally:
     snip.QTimer.singleShot = orig_single_shot
-check(ov2.grab_tries == 20 and ov2.finished and len(ov2_rel) == 1 and len(ov2_hid) == 1
-      and host.ended_calls == 1 and sn2.overlay is None and len(retry_delays) == 19
-      and all(ms == 50 for ms in retry_delays),
-      "Overlay._grab_keys() cancels cleanly after 20 retries",
-      (ov2.grab_tries, ov2.finished, ov2_rel, ov2_hid, host.ended_calls, len(retry_delays)))
+log_after = open(snip.LOG).read()[log_mark:] if os.path.exists(snip.LOG) else ""
+check(ov2.grab_tries == 20 and not ov2.finished and len(ov2_rel) == 0 and len(ov2_hid) == 0
+      and host.ended_calls == 0 and sn2.overlay is ov2 and len(retry_delays) == 19
+      and all(ms == 50 for ms in retry_delays)
+      and "keyboard still held after 20 retries; continuing via XQueryKeymap" in log_after,
+      "Overlay._grab_keys() stops retrying after 20 retries without cancelling overlay",
+      (ov2.grab_tries, ov2.finished, ov2_rel, ov2_hid, host.ended_calls, len(retry_delays), log_after[-120:]))
+check(snip.DEFAULTS["long_delay"] == 9
+      and snip.Overlay.QT_KEYS.get(snip.Qt.Key.Key_9) == "9" and snip.Qt.Key.Key_0 not in snip.Overlay.QT_KEYS
+      and snip.XPointer.KEYSYMS.get("9") == 0x39 and "0" not in snip.XPointer.KEYSYMS,
+      "long_delay defaults to 9 and overlay delay key is 9 (not 0)",
+      (snip.DEFAULTS["long_delay"], snip.Overlay.QT_KEYS, snip.XPointer.KEYSYMS))
+ov2.deleteLater()
 
 # 9. Daemon + LockWatch: cancels active overlay and gates _command / _press when locked
 old_sock = snip.SOCK

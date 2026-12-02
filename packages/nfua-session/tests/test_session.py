@@ -25,9 +25,11 @@ MPV_SHARE = "usr/share/nfua-session/etc/mpv/mpv.conf"
 DIVERTED = "/usr/lib/nfua-session/diverted/etc/mpv/mpv.conf"
 EXPECTED = sorted([
     "etc/environment.d/50-nfua-editor.conf",
+    "etc/fonts/conf.d/55-nfua-monospace.conf",
     HELPERS_FRAGMENT,
     FRAGMENT,
     XFCONF_DIR + "/accessibility.xml",
+    XFCONF_DIR + "/keyboards.xml",
     XFCONF_DIR + "/xfce4-keyboard-shortcuts.xml",
     XFCONF_DIR + "/xfce4-session.xml",
     XFCONF_DIR + "/xfwm4.xml",
@@ -114,12 +116,13 @@ REAL_WATCH = [
     "/usr/share/applications/nfua-mimeapps.list", "/usr/share/xdg-desktop-portal/nfua-portals.conf",
     "/usr/share/nfua-session", "/usr/lib/nfua-session", "/etc/X11/Xsession.d/70nfua-session-start",
     "/var/lib/nfua-session", "/var/backups/nfua-session", "/etc/mpv/mpv.conf", "/var/lib/dpkg/diversions",
+    "/etc/fonts/conf.d/55-nfua-monospace.conf",
     os.path.join(REAL_HOME, ".config/qt6ct/qt6ct.conf"),
     os.path.join(REAL_HOME, ".config/xfce4/helpers.rc"),
     os.path.join(REAL_HOME, ".local/state/nfua/session"),
     os.path.join(REAL_HOME, ".local/share/keyrings"),
 ] + [os.path.join(REAL_HOME, ".config/xfce4/xfconf/xfce-perchannel-xml", c + ".xml")
-     for c in ("accessibility", "xfce4-session", "xfwm4", "xsettings", "xfce4-keyboard-shortcuts")]
+     for c in ("accessibility", "keyboards", "xfce4-session", "xfwm4", "xsettings", "xfce4-keyboard-shortcuts")]
 
 
 def fingerprint():
@@ -266,21 +269,28 @@ def t_session_keys(d):
     a11y_keys = ("/AccessXKeys", "/StickyKeys", "/SlowKeys", "/BounceKeys", "/MouseEmulation", "/MouseKeys")
     check("accessibility: AccessX / Sticky / Slow / Bounce / Mouse keys all bool false by default",
           all(a.get(k) == ("bool", "false") for k in a11y_keys), str(a))
+    _n, kb = xfconf_props(os.path.join(d, XFCONF_DIR, "keyboards.xml"))
+    check("keyboards (R32): /Default/Numlock and /Default/RestoreNumlock both bool true by default",
+          kb.get("/Default/Numlock") == ("bool", "true")
+          and kb.get("/Default/RestoreNumlock") == ("bool", "true"), str(kb))
     _n, x = xfconf_props(os.path.join(d, XFCONF_DIR, "xsettings.xml"))
     check("xsettings: GTK theme Arc-Dark (N-08)", value(x, "/Net/ThemeName") == "Arc-Dark")
     check("xsettings: cursor NFUA-Cursors, 32 px", value(x, "/Gtk/CursorThemeName") == "NFUA-Cursors"
           and value(x, "/Gtk/CursorThemeSize") == "32")
     check("xsettings: icon theme Adwaita (the image's icon theme)", value(x, "/Net/IconThemeName") == "Adwaita")
-    check("xsettings: UI font Liberation Sans 10, monospace Cascadia Mono 10",
-          value(x, "/Gtk/FontName") == "Liberation Sans 10" and value(x, "/Gtk/MonospaceFontName") == "Cascadia Mono 10")
+    check("xsettings (R19): UI font Liberation Sans 10, monospace Noto Mono 10",
+          value(x, "/Gtk/FontName") == "Liberation Sans 10" and value(x, "/Gtk/MonospaceFontName") == "Noto Mono 10")
+    check("xsettings (R28): /Gtk/EnablePrimaryPaste is bool false by default",
+          x.get("/Gtk/EnablePrimaryPaste") == ("bool", "false"), str(x))
     check("xsettings: smoothing on, hintslight", value(x, "/Xft/Antialias") == "1" and value(x, "/Xft/Hinting") == "1"
           and value(x, "/Xft/HintStyle") == "hintslight")
     gtk3 = ini(os.path.join(d, "etc/xdg/xdg-nfua/gtk-3.0/settings.ini"))
     gs = gtk3["Settings"] if gtk3.has_section("Settings") else {}
-    check("gtk-3.0/settings.ini: matches Arc-Dark / Adwaita / Liberation Sans 10 / NFUA-Cursors 32",
+    check("gtk-3.0/settings.ini: matches Arc-Dark / Adwaita / Liberation Sans 10 / NFUA-Cursors 32 / primary-paste 0",
           gs.get("gtk-theme-name") == "Arc-Dark" and gs.get("gtk-icon-theme-name") == "Adwaita"
           and gs.get("gtk-font-name") == "Liberation Sans 10"
-          and gs.get("gtk-cursor-theme-name") == "NFUA-Cursors" and gs.get("gtk-cursor-theme-size") == "32",
+          and gs.get("gtk-cursor-theme-name") == "NFUA-Cursors" and gs.get("gtk-cursor-theme-size") == "32"
+          and gs.get("gtk-enable-primary-paste") == "0",
           str(dict(gs)))
 
 
@@ -733,8 +743,9 @@ def frag_env(case, **extra):
 SIGNIN_LOOK_CASES = (
     # (name, stand-in body for the scale step, a sysprop stand-in that must NOT run, want exported / absent)
     ("a missing scale step", None, None, {}),
-    ("a working scale step", 'echo "export QT_SCREEN_SCALE_FACTORS=\'2;2\' XCURSOR_SIZE=64"',
-     'echo "export SYS=1"', {"QT_SCREEN_SCALE_FACTORS": "2;2", "XCURSOR_SIZE": "64", "SYS": None}),
+    ("a working scale step", 'echo "export QT_SCREEN_SCALE_FACTORS=\'2;2\' XCURSOR_SIZE=64 WINIT_X11_SCALE_FACTOR=2"',
+     'echo "export SYS=1"', {"QT_SCREEN_SCALE_FACTORS": "2;2", "XCURSOR_SIZE": "64",
+                             "WINIT_X11_SCALE_FACTOR": "2", "SYS": None}),
     ("a failing scale step", 'echo "export BROKEN=1"; exit 1', None, {"BROKEN": None}),
     ("a scale step printing text that does not parse", 'echo "export ("; echo "export HALF=1"', None,
      {"HALF": None}),
@@ -826,37 +837,23 @@ def t_signin_look(d):
         check("Xsession.d _DT_SAVE_MODE (%s)" % why,
               r.returncode == 0 and r.stdout.strip() == "after" and got_xp == want_xp,
               "%d %r %r" % (r.returncode, r.stdout, got_xp))
-    for sess, disp, ax_val, fail_xkb, want_xkb, why in (
-            ("nfua", ":100", "false", False, ["-a"], "NFUA default disables AccessX via xkbset -a"),
-            ("nfua", ":100", "", False, ["-a"], "unset /AccessXKeys disables AccessX via xkbset -a"),
-            ("nfua", ":100", "true", False, None, "user opt-in (/AccessXKeys=true) preserves AccessX"),
-            ("nfua", ":100", "false", True, ["-a"], "failing xkbset does not stop sign-in"),
-            ("nfua", "", "false", False, None, "no DISPLAY skips xkbset"),
-            ("xfce", ":100", "false", False, None, "plain Xfce session skips xkbset")):
-        xc = os.path.join(TMP, "look-xkbset-%s-%s-%s-%s" % (sess, "d" if disp else "n", ax_val or "u", int(fail_xkb)))
-        os.makedirs(os.path.join(xc, "bin"))
-        xkb_log = os.path.join(xc, "xkbset.log")
-        xkb_bin = os.path.join(xc, "bin/xkbset")
-        with open(xkb_bin, "w") as f:
-            f.write('#!/bin/sh\necho "$*" >> "%s"\nexit %d\n' % (xkb_log, 1 if fail_xkb else 0))
-        os.chmod(xkb_bin, 0o755)
-        xfq_bin = os.path.join(xc, "bin/xfconf-query")
-        with open(xfq_bin, "w") as f:
-            if ax_val:
-                f.write('#!/bin/sh\nprintf "%%s\\n" "%s"\n' % ax_val)
-            else:
-                f.write('#!/bin/sh\nexit 1\n')
-        os.chmod(xfq_bin, 0o755)
-        xf = frag_copy(src, xc, {})
-        xe = frag_env(xc)
-        xe["PATH"] = os.path.join(xc, "bin") + ":" + xe["PATH"]
-        if disp:
-            xe["DISPLAY"] = disp
-        r = run(["sh", "-c", 'set -e; DESKTOP_SESSION="$1"; . "$2"; echo after', "sh", sess, xf], env=xe, timeout=30)
-        got_xkb = read(xkb_log).strip().split() if os.path.exists(xkb_log) else None
-        check("Xsession.d AccessX (%s)" % why,
-              r.returncode == 0 and r.stdout.strip() == "after" and got_xkb == want_xkb,
-              "%d %r %r" % (r.returncode, r.stdout, got_xkb))
+    check("Xsession.d (R14): no xkbset dependency (AccessX handled directly via libX11 in nfua-session-start)",
+          "xkbset" not in src)
+    case_sc = os.path.join(TMP, "look-activation-scale")
+    os.makedirs(case_sc)
+    sc_bin = os.path.join(case_sc, "nfua-scale-signin")
+    with open(sc_bin, "w") as f:
+        f.write('#!/bin/sh\necho "export QT_SCREEN_SCALE_FACTORS=\'1.5;1.5\' XCURSOR_SIZE=48 WINIT_X11_SCALE_FACTOR=1.5 QT_FONT_DPI=96"\n')
+    os.chmod(sc_bin, 0o755)
+    frag_sc = frag_copy(src, case_sc, {SCALE_STEP: sc_bin})
+    run(["sh", "-c", 'DESKTOP_SESSION=nfua; . "$1"', "sh", frag_sc], env=frag_env(case_sc))
+    act_lines = read(os.path.join(case_sc, "activation")).splitlines() if os.path.exists(os.path.join(case_sc, "activation")) else []
+    act_tokens = set(" ".join(act_lines).split())
+    check("Xsession.d (R20): dbus-update-activation-environment receives WINIT_X11_SCALE_FACTOR + scale vars (--systemd)",
+          len(act_lines) >= 2
+          and {"--systemd", "QT_SCREEN_SCALE_FACTORS", "XCURSOR_SIZE",
+               "WINIT_X11_SCALE_FACTOR", "QT_FONT_DPI"} <= set(act_lines[-1].split())
+          and "WINIT_X11_SCALE_FACTOR" in act_tokens, str(act_lines))
 
 
 def signin_library():
@@ -874,9 +871,10 @@ export XDG_CONFIG_DIRS="$NFUA_T_STAGE/etc/xdg/xdg-nfua:/etc/xdg"   # what 60x11-
 export XDG_DATA_DIRS="$NFUA_T_DATA:/usr/share" DESKTOP_SESSION=nfua XDG_CURRENT_DESKTOP=NFUA:XFCE
 . "$NFUA_T_FRAG"
 echo "after"
-for v in XCURSOR_THEME XCURSOR_SIZE QT_SCREEN_SCALE_FACTORS QT_FONT_DPI; do
+for v in XCURSOR_THEME XCURSOR_SIZE QT_SCREEN_SCALE_FACTORS WINIT_X11_SCALE_FACTOR QT_FONT_DPI; do
     eval "echo ENV $v=\${$v-<unset>}"
 done
+dbus-send --session --dest=org.nfua.TestEnvProbe --print-reply / org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 || true
 for q in "xsettings /Xft/DPI" "xsettings /Gdk/WindowScalingFactor" "xsettings /Gtk/CursorThemeSize" \
          "xsettings /Gtk/CursorThemeName" "xfwm4 /general/theme"; do
     set -- $q
@@ -901,9 +899,9 @@ def t_signin_scale(d):
         return
     src = read(os.path.join(d, FRAGMENT))
     for scale_v, shell, want in (
-            (1.5, "sh", {"factors": ";".join(["1.5"] * 8), "cursor": "48", "fontdpi": "96", "dpi": "144",
+            (1.5, "sh", {"factors": ";".join(["1.5"] * 8), "cursor": "48", "winit": "1.5", "fontdpi": "96", "dpi": "144",
                          "wsf": "1", "theme": "NFUA-150"}),
-            (2.0, "bash", {"factors": ";".join(["2"] * 8), "cursor": "64", "fontdpi": "<unset>", "dpi": "96",
+            (2.0, "bash", {"factors": ";".join(["2"] * 8), "cursor": "64", "winit": "2", "fontdpi": "<unset>", "dpi": "96",
                            "wsf": "2", "theme": "NFUA"})):
         case = tempfile.mkdtemp(prefix="scale-", dir=TMP)
         home = os.path.join(case, "home")
@@ -929,6 +927,12 @@ def t_signin_scale(d):
         os.chmod(wrap, 0o755)
         with open(os.path.join(svc, "org.xfce.Xfconf.service"), "w") as f:
             f.write("[D-BUS Service]\nName=org.xfce.Xfconf\nExec=%s\n" % wrap)
+        probe_wrap = os.path.join(case, "probe-wrap")
+        with open(probe_wrap, "w") as f:
+            f.write('#!/bin/sh\nenv > "%s/probe.env"\nexit 0\n' % case)
+        os.chmod(probe_wrap, 0o755)
+        with open(os.path.join(svc, "org.nfua.TestEnvProbe.service"), "w") as f:
+            f.write("[D-BUS Service]\nName=org.nfua.TestEnvProbe\nExec=%s\n" % probe_wrap)
         run_dir = tempfile.mkdtemp(prefix="nfs-", dir="/tmp")
         os.chmod(run_dir, 0o700)
         conf = os.path.join(case, "bus.conf")
@@ -964,10 +968,21 @@ def t_signin_scale(d):
         detail = "%r %r" % (got, err[-300:])
         check("scale step (%s): the hook sources the library's real step, the sign-in goes on" % tag,
               out.splitlines()[:1] == ["after"], (out + err)[-400:])
-        check("scale step (%s): exports QT_SCREEN_SCALE_FACTORS=%s, XCURSOR_SIZE=%s, QT_FONT_DPI %s" % (
-            tag, want["factors"], want["cursor"], want["fontdpi"]),
+        check("scale step (%s): exports QT_SCREEN_SCALE_FACTORS=%s, XCURSOR_SIZE=%s, WINIT_X11_SCALE_FACTOR=%s, QT_FONT_DPI %s" % (
+            tag, want["factors"], want["cursor"], want["winit"], want["fontdpi"]),
               got.get("QT_SCREEN_SCALE_FACTORS") == want["factors"] and got.get("XCURSOR_SIZE") == want["cursor"]
+              and got.get("WINIT_X11_SCALE_FACTOR") == want["winit"]
               and got.get("QT_FONT_DPI") == want["fontdpi"], detail)
+        penv = {}
+        if os.path.exists(os.path.join(case, "probe.env")):
+            penv = dict(l.split("=", 1) for l in read(os.path.join(case, "probe.env")).splitlines() if "=" in l)
+        check("scale step (%s, R20): D-Bus activated service receives WINIT_X11_SCALE_FACTOR=%s + QT_SCREEN_SCALE_FACTORS + XCURSOR_SIZE" % (
+            tag, want["winit"]),
+              penv.get("WINIT_X11_SCALE_FACTOR") == want["winit"]
+              and penv.get("QT_SCREEN_SCALE_FACTORS") == want["factors"]
+              and penv.get("XCURSOR_SIZE") == want["cursor"]
+              and (want["fontdpi"] == "<unset>" or penv.get("QT_FONT_DPI") == want["fontdpi"]),
+              str({k: penv.get(k) for k in ("WINIT_X11_SCALE_FACTOR", "QT_SCREEN_SCALE_FACTORS", "XCURSOR_SIZE", "QT_FONT_DPI")}))
         check("scale step (%s): XCURSOR_THEME=NFUA-Cursors exported" % tag, got.get("XCURSOR_THEME") == "NFUA-Cursors", detail)
         check("scale step (%s): xsettings /Xft/DPI %s, WindowScalingFactor %s, CursorThemeSize %s" % (
             tag, want["dpi"], want["wsf"], want["cursor"]),
@@ -1222,8 +1237,8 @@ def t_xdg_dispatch(d, with_x):
 
 
 def hidden_x(noreset=False):
-    """A private Xvfb on the first free display from :100 up (never :0-:99). (Popen, ":N") or (None, why)."""
-    for n in range(100, 160):
+    """A private Xvfb on the first free display from :100 to :119 (never :0-:99 or :120+). (Popen, ":N") or (None, why)."""
+    for n in range(100, 120):
         if os.path.exists("/tmp/.X11-unix/X%d" % n) or os.path.exists("/tmp/.X%d-lock" % n):
             continue
         rfd, wfd = os.pipe()
@@ -1239,7 +1254,7 @@ def hidden_x(noreset=False):
             return xv, ":%d" % n
         xv.kill()
         xv.wait()
-    return None, "no free display from :100 to :159"
+    return None, "no free display from :100 to :119"
 
 
 # ================================================================== 4. maintainer scripts (fake dpkg root)
@@ -1404,6 +1419,11 @@ def t_package_toml():
            "x11-utils", "xdg-utils", "libglib2.0-bin"} <= set(pkg.get("depends", [])))
     check("package.toml: recommends arc-theme alongside adwaita-icon-theme",
           {"arc-theme", "adwaita-icon-theme"} <= set(pkg.get("recommends", [])))
+    check("package.toml (R19): recommends fonts-noto-mono (not fonts-cascadia-code)",
+          "fonts-noto-mono" in pkg.get("recommends", [])
+          and "fonts-cascadia-code" not in pkg.get("recommends", []), str(pkg.get("recommends", [])))
+    check("package.toml (R32): recommends numlockx",
+          "numlockx" in pkg.get("recommends", []), str(pkg.get("recommends", [])))
 
 
 # ================================================================== 6. xfconf merge on a private bus
@@ -1475,12 +1495,14 @@ def t_xfconf_merge(d):
     if not os.path.isdir(BASE_XFCONF):
         print("SKIP no base xfconf files in /etc/xdg")
         return
-    chans = ["accessibility", "xfce4-session", "xfwm4", "xsettings", "xfce4-keyboard-shortcuts"]
+    chans = ["accessibility", "keyboards", "xfce4-session", "xfwm4", "xsettings", "xfce4-keyboard-shortcuts"]
     res, written = private_xfconf(os.path.join(d, "etc/xdg/xdg-nfua") + ":/etc/xdg", chans)
-    a, s, w, x, k = (res.get(c, {}) for c in chans)
+    a, kb, s, w, x, k = (res.get(c, {}) for c in chans)
     check("NFUA session view: accessibility defaults false (AccessX, Sticky, Slow, Bounce, Mouse)",
           all(a.get(p) == "false" for p in ("/AccessXKeys", "/StickyKeys", "/SlowKeys",
                                             "/BounceKeys", "/MouseEmulation", "/MouseKeys")), str(a))
+    check("NFUA session view (R32): keyboards /Default/Numlock and /Default/RestoreNumlock default true",
+          kb.get("/Default/Numlock") == "true" and kb.get("/Default/RestoreNumlock") == "true", str(kb))
     check("NFUA session view: Failsafe = xfwm4 + xfsettingsd only, Count 2",
           s.get("/sessions/Failsafe/Count") == "2" and s.get("/sessions/Failsafe/Client0_Command") == "[xfwm4]"
           and s.get("/sessions/Failsafe/Client1_Command") == "[xfsettingsd]"
@@ -1492,10 +1514,12 @@ def t_xfconf_merge(d):
           w.get("/general/use_compositing") == "false", str(w))
     check("NFUA session view: xfwm4 centered new windows (placement_mode center, placement_ratio 100)",
           w.get("/general/placement_mode") == "center" and w.get("/general/placement_ratio") == "100", str(w))
-    check("NFUA session view: theme Arc-Dark, cursor NFUA-Cursors 32, icons Adwaita, font Liberation Sans 10, smoothing on",
+    check("NFUA session view: theme Arc-Dark, cursor NFUA-Cursors 32, icons Adwaita, fonts Liberation Sans / Noto Mono, primary paste off, smoothing on",
           x.get("/Net/ThemeName") == "Arc-Dark"
           and x.get("/Gtk/CursorThemeName") == "NFUA-Cursors" and x.get("/Gtk/CursorThemeSize") == "32"
           and x.get("/Net/IconThemeName") == "Adwaita" and x.get("/Gtk/FontName") == "Liberation Sans 10"
+          and x.get("/Gtk/MonospaceFontName") == "Noto Mono 10"
+          and x.get("/Gtk/EnablePrimaryPaste") == "false"
           and x.get("/Xft/Antialias") == "1" and x.get("/Xft/HintStyle") == "hintslight", str(x))
     leaked = [q for q in k if q.startswith("/commands/") and q != "/commands/custom/override"]
     check("NFUA session view: no base program key left (panel menu, app finder, file manager ...)", not leaked, str(leaked))
@@ -1570,7 +1594,8 @@ def t_library():
         check("library: read its defaults", False, r.stderr[-400:])
         return
     check("library: Liberation Sans is the UI role's free face (Q5: no Selawik package in M3)", "Liberation Sans" in v["ui"])
-    check("library: Cascadia Mono is the monospace role's first free face", v["mono"][0] == "Cascadia Mono")
+    check("library (R19): Noto Mono is the monospace role's first free face",
+          v["mono"][0] == "Noto Mono" and "Liberation Mono" in v["mono"], str(v["mono"]))
     check("library: smoothing default on = Antialias 1 / hintslight", v["default"] == "on"
           and v["on"] == {"Antialias": "1", "HintStyle": "hintslight"})
     check("library: the 100 % theme is NFUA-100, cursor 32 x scale", v["theme1"] == "NFUA-100" and v["cursor"] == 32
@@ -1590,9 +1615,10 @@ def t_qt6ct(d):
           and c.get("Appearance", "style", fallback=None) == "Fusion"
           and c.get("Appearance", "icon_theme", fallback=None) == "Adwaita"
           and c.get("Appearance", "standard_dialogs", fallback=None) == "xdgdesktopportal")
-    check("qt6ct.conf: Fonts use Liberation Sans and Cascadia Mono",
+    check("qt6ct.conf (R19): Fonts use Liberation Sans and Noto Mono",
           "Liberation Sans" in c.get("Fonts", "general", fallback="")
-          and "Cascadia Mono" in c.get("Fonts", "fixed", fallback=""))
+          and c.get("Fonts", "fixed", fallback="") == '"Noto Mono,10,-1,5,400,0,0,0,0,0,0,0,0,0,0,1"',
+          str(dict(c["Fonts"]) if c.has_section("Fonts") else {}))
     has_qt6ct = os.path.exists("/usr/lib/x86_64-linux-gnu/qt6/plugins/platformthemes/libqt6ct.so")
     if has_qt6ct:
         case = tempfile.mkdtemp(prefix="qt6ct-", dir=TMP)
@@ -1958,6 +1984,382 @@ def t_autologin_keyring(d):
         print("SKIP /etc/pam.d/lightdm not present")
 
 
+def t_fontconfig(d):
+    """R19: 55-nfua-monospace.conf prefers Noto Mono (fallback Liberation Mono) for monospace without
+    overriding explicit app font picks or user fontconfig overrides."""
+    p = os.path.join(d, "etc/fonts/conf.d/55-nfua-monospace.conf")
+    try:
+        root = ET.parse(p).getroot()
+        ok_xml, why_xml = root.tag == "fontconfig", root.tag
+    except ET.ParseError as e:
+        root, ok_xml, why_xml = None, False, str(e)
+    check("fontconfig (R19): 55-nfua-monospace.conf parses cleanly (ElementTree)", ok_xml, why_xml)
+    if shutil.which("xmllint"):
+        r = run(["xmllint", "--noout", p])
+        check("fontconfig (R19): 55-nfua-monospace.conf xmllint clean", r.returncode == 0 and not r.stderr.strip(), r.stderr)
+    prefers = []
+    if root is not None:
+        for alias in root.findall("alias"):
+            fam = alias.find("family")
+            pref = alias.find("prefer")
+            if fam is not None and (fam.text or "").strip() == "monospace" and pref is not None:
+                prefers = [(c.text or "").strip() for c in pref.findall("family")]
+    check("fontconfig (R19): prefers Noto Mono then Liberation Mono for monospace",
+          prefers == ["Noto Mono", "Liberation Mono"], str(prefers))
+    if not (shutil.which("fc-match") and shutil.which("fc-list") and os.path.isdir("/etc/fonts/conf.d")):
+        print("SKIP fc-match / fc-list / /etc/fonts/conf.d not available")
+        return
+    r_have = run(["fc-list", ":family=Noto Mono", "family"])
+    if "Noto Mono" not in r_have.stdout:
+        print("SKIP Noto Mono font not installed on this machine")
+        return
+    case = tempfile.mkdtemp(prefix="fc-mono-", dir=TMP)
+    conf_d = os.path.join(case, "conf.d")
+    os.makedirs(conf_d)
+    for fname in os.listdir("/etc/fonts/conf.d"):
+        if fname.endswith(".conf") and fname != "50-user.conf":
+            os.symlink(os.path.join("/etc/fonts/conf.d", fname), os.path.join(conf_d, fname))
+    shutil.copy2(p, os.path.join(conf_d, "55-nfua-monospace.conf"))
+    fc_file = os.path.join(case, "fonts.conf")
+    with open(fc_file, "w") as f:
+        f.write('<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n'
+                '<fontconfig><dir>/usr/share/fonts</dir><include ignore_missing="yes">%s</include></fontconfig>\n'
+                % conf_d)
+    e_fc = env(FONTCONFIG_FILE=fc_file)
+    r_mono = run(["fc-match", "-f", "%{family[0]}", "monospace"], env=e_fc)
+    r_djv = run(["fc-match", "-f", "%{family[0]}", "DejaVu Sans Mono"], env=e_fc)
+    r_lib = run(["fc-match", "-f", "%{family[0]}", "Liberation Mono"], env=e_fc)
+    check("fontconfig (R19): live fc-match resolves generic monospace -> Noto Mono",
+          r_mono.returncode == 0 and r_mono.stdout.strip() == "Noto Mono",
+          "%d %r %r" % (r_mono.returncode, r_mono.stdout, r_mono.stderr))
+    check("fontconfig (R19): explicit font picks (DejaVu Sans Mono, Liberation Mono) still win",
+          r_djv.stdout.strip() == "DejaVu Sans Mono" and r_lib.stdout.strip() == "Liberation Mono",
+          "%r %r" % (r_djv.stdout, r_lib.stdout))
+    # User preference in 50-user.conf still beats 55-nfua-monospace.conf
+    with open(os.path.join(conf_d, "50-user.conf"), "w") as f:
+        f.write('<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n'
+                '<fontconfig><alias><family>monospace</family><prefer><family>Liberation Mono</family></prefer></alias></fontconfig>\n')
+    r_user = run(["fc-match", "-f", "%{family[0]}", "monospace"], env=e_fc)
+    check("fontconfig (R19): user 50-user.conf override beats 55-nfua-monospace.conf",
+          r_user.returncode == 0 and r_user.stdout.strip() == "Liberation Mono", r_user.stdout)
+
+
+def _xkb_probe_lib():
+    import ctypes
+
+    class XkbModsRec(ctypes.Structure):
+        _fields_ = [("mask", ctypes.c_ubyte), ("real_mods", ctypes.c_ubyte), ("vmods", ctypes.c_ushort)]
+
+    class XkbControlsRec(ctypes.Structure):
+        _fields_ = [
+            ("mk_dflt_btn", ctypes.c_ubyte), ("num_groups", ctypes.c_ubyte), ("groups_wrap", ctypes.c_ubyte),
+            ("internal", XkbModsRec), ("ignore_lock", XkbModsRec), ("enabled_ctrls", ctypes.c_uint),
+        ]
+
+    class XkbDescRec(ctypes.Structure):
+        _fields_ = [
+            ("dpy", ctypes.c_void_p), ("flags", ctypes.c_ushort), ("device_spec", ctypes.c_ushort),
+            ("min_key_code", ctypes.c_ubyte), ("max_key_code", ctypes.c_ubyte),
+            ("ctrls", ctypes.POINTER(XkbControlsRec)),
+        ]
+
+    class XkbStateRec(ctypes.Structure):
+        _fields_ = [
+            ("group", ctypes.c_ubyte), ("locked_group", ctypes.c_ubyte),
+            ("base_group", ctypes.c_ushort), ("latched_group", ctypes.c_ushort),
+            ("mods", ctypes.c_ubyte), ("base_mods", ctypes.c_ubyte),
+            ("latched_mods", ctypes.c_ubyte), ("locked_mods", ctypes.c_ubyte),
+            ("compat_state", ctypes.c_ubyte), ("grab_mods", ctypes.c_ubyte),
+            ("compat_grab_mods", ctypes.c_ubyte), ("lookup_mods", ctypes.c_ubyte),
+            ("compat_lookup_mods", ctypes.c_ubyte), ("ptr_buttons", ctypes.c_ushort),
+        ]
+
+    x11 = ctypes.CDLL("libX11.so.6")
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XkbAllocKeyboard.argtypes = []
+    x11.XkbAllocKeyboard.restype = ctypes.POINTER(XkbDescRec)
+    x11.XkbFreeKeyboard.argtypes = [ctypes.POINTER(XkbDescRec), ctypes.c_uint, ctypes.c_int]
+    x11.XkbGetControls.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XkbDescRec)]
+    x11.XkbGetControls.restype = ctypes.c_int
+    x11.XkbChangeEnabledControls.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+    x11.XkbChangeEnabledControls.restype = ctypes.c_int
+    x11.XkbKeysymToModifiers.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XkbKeysymToModifiers.restype = ctypes.c_uint
+    x11.XkbLockModifiers.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+    x11.XkbLockModifiers.restype = ctypes.c_int
+    x11.XkbGetState.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(XkbStateRec)]
+    x11.XkbGetState.restype = ctypes.c_int
+    return ctypes, x11, XkbStateRec
+
+
+def t_xkb_live(d):
+    """R14 (direct libX11 AccessX disable), R28 (live GTK primary-paste via xfsettingsd), and
+    R32 (NumLock ON) verified on a private hidden Xvfb (:100..:119) + private dbus-run-session."""
+    starter = os.path.join(d, STARTER)
+    # 1. Safety gate & fail-open unit checks (no X server needed)
+    case_u = tempfile.mkdtemp(prefix="xkb-unit-", dir=TMP)
+    home_u = os.path.join(case_u, "home")
+    os.makedirs(home_u)
+    r_gate = subprocess.run([starter, "--xkb-only", "--dry-run"], capture_output=True, text=True,
+                            env={"PATH": "/usr/bin:/bin", "HOME": home_u, "DISPLAY": ":0",
+                                 "NFUA_HARNESS": "1", "LANG": "C.UTF-8"}, timeout=20)
+    check("XKB gate: refuses non-hidden display :0 inside test harness",
+          r_gate.returncode == 0 and "non-hidden display :0" in r_gate.stderr, r_gate.stderr)
+    r_bad = subprocess.run([starter, "--xkb-only"], capture_output=True, text=True,
+                           env={"PATH": "/usr/bin:/bin", "HOME": home_u, "DISPLAY": ":999",
+                                "LANG": "C.UTF-8"}, timeout=20)
+    check("XKB fail-open: unreachable display exits 0 (never stops sign-in)",
+          r_bad.returncode == 0, "rc=%d err=%r" % (r_bad.returncode, r_bad.stderr))
+
+    if not shutil.which("Xvfb"):
+        print("SKIP Xvfb not installed (live XKB / xfsettingsd checks skipped)")
+        return
+    ctypes, x11, XkbStateRec = _xkb_probe_lib()
+    ax_mask = (1 << 6) | (1 << 3) | (1 << 1) | (1 << 2)   # AccessX | Sticky | Slow | Bounce = 0x4E
+    ax_key_mask = 1 << 6
+
+    def xkb_read(disp):
+        dpy = x11.XOpenDisplay(disp.encode("utf-8"))
+        if not dpy:
+            return None, 0, 0
+        try:
+            xkb = x11.XkbAllocKeyboard()
+            x11.XkbGetControls(dpy, 0xF8001FFF, xkb)
+            ctrls = xkb.contents.ctrls.contents.enabled_ctrls
+            x11.XkbFreeKeyboard(xkb, 0x7F, 1)
+            nl_mask = x11.XkbKeysymToModifiers(dpy, 0xFF7F)
+            st = XkbStateRec()
+            x11.XkbGetState(dpy, 0x0100, ctypes.byref(st))
+            return ctrls, nl_mask, st.locked_mods
+        finally:
+            x11.XCloseDisplay(dpy)
+
+    def xkb_seed(disp, ax_bits, numlock_on):
+        dpy = x11.XOpenDisplay(disp.encode("utf-8"))
+        assert dpy
+        try:
+            x11.XkbChangeEnabledControls(dpy, 0x0100, ax_mask, ax_bits)
+            nl_mask = x11.XkbKeysymToModifiers(dpy, 0xFF7F)
+            if nl_mask:
+                x11.XkbLockModifiers(dpy, 0x0100, nl_mask, nl_mask if numlock_on else 0)
+            x11.XSync(dpy, 0)
+        finally:
+            x11.XCloseDisplay(dpy)
+
+    xv, disp = hidden_x(noreset=True)
+    if xv is None:
+        check("XKB live: hidden Xvfb (:100..:119) started", False, disp)
+        return
+    try:
+        # 2. Pure libX11 path (NO xkbset, NO numlockx, NO xfconf-query on PATH)
+        case_lib = tempfile.mkdtemp(prefix="xkb-lib-", dir=TMP)
+        home_l = os.path.join(case_lib, "home")
+        empty_bin = os.path.join(case_lib, "emptybin")
+        os.makedirs(home_l)
+        os.makedirs(empty_bin)
+        xkb_seed(disp, ax_mask, False)
+        c0, nl_mask, l0 = xkb_read(disp)
+        check("XKB live precondition: AccessX bits (0x4E) set ON and NumLock OFF on %s" % disp,
+              c0 is not None and (c0 & ax_mask) == ax_mask and nl_mask != 0 and (l0 & nl_mask) == 0,
+              "c0=%s nl=0x%x l0=0x%x" % (hex(c0 or 0), nl_mask, l0))
+        r1 = subprocess.run([starter, "--xkb-only"], capture_output=True, text=True,
+                            env={"PATH": empty_bin, "HOME": home_l, "DISPLAY": disp,
+                                 "XDG_CONFIG_HOME": os.path.join(home_l, ".config"),
+                                 "XDG_CONFIG_DIRS": os.path.join(d, "etc/xdg/xdg-nfua") + ":/etc/xdg",
+                                 "LANG": "C.UTF-8"}, timeout=20)
+        c1, _, l1 = xkb_read(disp)
+        check("R14 live (pure libX11, zero xkbset): clears AccessX|Sticky|Slow|Bounce (enabled_ctrls & 0x4E == 0)",
+              r1.returncode == 0 and c1 is not None and (c1 & ax_mask) == 0,
+              "rc=%d ctrls=0x%x err=%r" % (r1.returncode, c1 or 0, r1.stderr))
+        check("R32 live (libX11 fallback, no numlockx): enables NumLock on hidden Xvfb",
+              r1.returncode == 0 and (l1 & nl_mask) == nl_mask,
+              "rc=%d locked=0x%x mask=0x%x err=%r" % (r1.returncode, l1, nl_mask, r1.stderr))
+
+        # 3. NFUA_NO_NUMLOCK=1 opt-out keeps NumLock OFF
+        xkb_seed(disp, 0, False)
+        r_no = subprocess.run([starter, "--xkb-only"], capture_output=True, text=True,
+                              env={"PATH": empty_bin, "HOME": home_l, "DISPLAY": disp,
+                                   "NFUA_NO_NUMLOCK": "1",
+                                   "XDG_CONFIG_HOME": os.path.join(home_l, ".config"),
+                                   "XDG_CONFIG_DIRS": os.path.join(d, "etc/xdg/xdg-nfua") + ":/etc/xdg",
+                                   "LANG": "C.UTF-8"}, timeout=20)
+        _, _, l_no = xkb_read(disp)
+        check("R32 live: NFUA_NO_NUMLOCK=1 leaves NumLock OFF",
+              r_no.returncode == 0 and (l_no & nl_mask) == 0, "locked=0x%x err=%r" % (l_no, r_no.stderr))
+
+        # 4. numlockx preferred when present, and libX11 fallback when numlockx fails
+        nlx_bin = os.path.join(case_lib, "nlxbin")
+        os.makedirs(nlx_bin)
+        nlx_log = os.path.join(case_lib, "nlx.log")
+        nlx_exe = os.path.join(nlx_bin, "numlockx")
+        with open(nlx_exe, "w") as f:
+            f.write('#!/bin/sh\necho "$*" >> "%s"\nexit 0\n' % nlx_log)
+        os.chmod(nlx_exe, 0o755)
+        xkb_seed(disp, 0, False)
+        r_nlx = subprocess.run([starter, "--xkb-only"], capture_output=True, text=True,
+                               env={"PATH": nlx_bin, "HOME": home_l, "DISPLAY": disp,
+                                    "XDG_CONFIG_HOME": os.path.join(home_l, ".config"),
+                                    "XDG_CONFIG_DIRS": os.path.join(d, "etc/xdg/xdg-nfua") + ":/etc/xdg",
+                                    "LANG": "C.UTF-8"}, timeout=20)
+        check("R32 live: prefers numlockx on when numlockx is on PATH",
+              r_nlx.returncode == 0 and os.path.exists(nlx_log) and read(nlx_log).strip() == "on",
+              "%d %r %r" % (r_nlx.returncode, read(nlx_log) if os.path.exists(nlx_log) else None, r_nlx.stderr))
+        with open(nlx_exe, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(nlx_exe, 0o755)
+        xkb_seed(disp, 0, False)
+        r_fb = subprocess.run([starter, "--xkb-only"], capture_output=True, text=True,
+                              env={"PATH": nlx_bin, "HOME": home_l, "DISPLAY": disp,
+                                   "XDG_CONFIG_HOME": os.path.join(home_l, ".config"),
+                                   "XDG_CONFIG_DIRS": os.path.join(d, "etc/xdg/xdg-nfua") + ":/etc/xdg",
+                                   "LANG": "C.UTF-8"}, timeout=20)
+        _, _, l_fb = xkb_read(disp)
+        check("R32 live: failing numlockx falls back to libX11 and enables NumLock",
+              r_fb.returncode == 0 and (l_fb & nl_mask) == nl_mask,
+              "rc=%d locked=0x%x err=%r" % (r_fb.returncode, l_fb, r_fb.stderr))
+
+        # 5. Live xfconfd + xfsettingsd on private dbus-run-session (default NFUA config AND user opt-in/opt-out)
+        if not (os.access(XFCONFD, os.X_OK) and shutil.which("xfsettingsd")
+                and shutil.which("xfconf-query") and shutil.which("dbus-run-session")):
+            print("SKIP xfconfd / xfsettingsd / xfconf-query / dbus-run-session not installed")
+            return
+
+        def run_with_xfsettingsd(tag, user_xmls, use_fragment):
+            case = tempfile.mkdtemp(prefix="xkb-xfs-%s-" % tag, dir=TMP)
+            home = os.path.join(case, "home")
+            xml_dir = os.path.join(home, ".config/xfce4/xfconf/xfce-perchannel-xml")
+            os.makedirs(xml_dir)
+            for fname, body in (user_xmls or {}).items():
+                with open(os.path.join(xml_dir, fname), "w") as f:
+                    f.write(body)
+            run_dir = tempfile.mkdtemp(prefix="nfxfs-", dir="/tmp")
+            os.chmod(run_dir, 0o700)
+            conf = os.path.join(case, "bus.conf")
+            with open(conf, "w") as f:
+                f.write('<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" '
+                        '"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">\n<busconfig><type>session</type>'
+                        '<listen>unix:dir=%s</listen><policy context="default"><allow send_destination="*"/>'
+                        '<allow receive_sender="*"/><allow own="*"/></policy></busconfig>\n' % run_dir)
+            probe_py = os.path.join(case, "probe.py")
+            with open(probe_py, "w") as f:
+                f.write(
+                    "import ctypes, json, os\n"
+                    "class M(ctypes.Structure): _fields_=[('a',ctypes.c_ubyte),('b',ctypes.c_ubyte),('c',ctypes.c_ushort)]\n"
+                    "class C(ctypes.Structure): _fields_=[('a',ctypes.c_ubyte),('b',ctypes.c_ubyte),('c',ctypes.c_ubyte),"
+                    "('i',M),('l',M),('enabled_ctrls',ctypes.c_uint)]\n"
+                    "class D(ctypes.Structure): _fields_=[('d',ctypes.c_void_p),('f',ctypes.c_ushort),('s',ctypes.c_ushort),"
+                    "('n',ctypes.c_ubyte),('x',ctypes.c_ubyte),('ctrls',ctypes.POINTER(C))]\n"
+                    "class S(ctypes.Structure): _fields_=[('g',ctypes.c_ubyte),('lg',ctypes.c_ubyte),('bg',ctypes.c_ushort),"
+                    "('ag',ctypes.c_ushort),('m',ctypes.c_ubyte),('bm',ctypes.c_ubyte),('lm',ctypes.c_ubyte),"
+                    "('locked_mods',ctypes.c_ubyte),('c1',ctypes.c_ubyte),('c2',ctypes.c_ubyte),('c3',ctypes.c_ubyte),"
+                    "('c4',ctypes.c_ubyte),('c5',ctypes.c_ubyte),('pb',ctypes.c_ushort)]\n"
+                    "x11=ctypes.CDLL('libX11.so.6')\n"
+                    "x11.XOpenDisplay.argtypes=[ctypes.c_char_p]; x11.XOpenDisplay.restype=ctypes.c_void_p\n"
+                    "x11.XCloseDisplay.argtypes=[ctypes.c_void_p]\n"
+                    "x11.XkbAllocKeyboard.argtypes=[]; x11.XkbAllocKeyboard.restype=ctypes.POINTER(D)\n"
+                    "x11.XkbFreeKeyboard.argtypes=[ctypes.POINTER(D),ctypes.c_uint,ctypes.c_int]\n"
+                    "x11.XkbGetControls.argtypes=[ctypes.c_void_p,ctypes.c_ulong,ctypes.POINTER(D)]\n"
+                    "x11.XkbKeysymToModifiers.argtypes=[ctypes.c_void_p,ctypes.c_ulong]; x11.XkbKeysymToModifiers.restype=ctypes.c_uint\n"
+                    "x11.XkbGetState.argtypes=[ctypes.c_void_p,ctypes.c_uint,ctypes.POINTER(S)]\n"
+                    "dpy=x11.XOpenDisplay(os.environ['DISPLAY'].encode())\n"
+                    "xkb=x11.XkbAllocKeyboard(); x11.XkbGetControls(dpy,0xF8001FFF,xkb)\n"
+                    "ctrls=xkb.contents.ctrls.contents.enabled_ctrls; x11.XkbFreeKeyboard(xkb,0x7F,1)\n"
+                    "nlm=x11.XkbKeysymToModifiers(dpy,0xFF7F); st=S(); x11.XkbGetState(dpy,0x0100,ctypes.byref(st))\n"
+                    "x11.XCloseDisplay(dpy)\n"
+                    "pp=None\n"
+                    "try:\n"
+                    "    import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk\n"
+                    "    Gtk.init([]); pp=bool(Gtk.Settings.get_default().get_property('gtk-enable-primary-paste'))\n"
+                    "except Exception:\n"
+                    "    pass\n"
+                    "print(json.dumps({'ctrls':ctrls,'nl_mask':nlm,'locked':st.locked_mods,'primary_paste':pp}))\n"
+                )
+            if use_fragment:
+                frag = frag_copy(read(os.path.join(d, FRAGMENT)), case,
+                                 {"/usr/libexec/nfua/nfua-session-start": starter})
+                step_cmd = 'DESKTOP_SESSION=nfua . "%s"\n' % frag
+            else:
+                step_cmd = '"%s" --xkb-only\n' % starter
+            script = os.path.join(case, "run.sh")
+            with open(script, "w") as f:
+                f.write(
+                    '%s & XP=$!\n'
+                    'for i in $(seq 50); do xfconf-query -c xsettings -l >/dev/null 2>&1 && break; sleep 0.1; done\n'
+                    '%s'
+                    'xfsettingsd --no-daemon --disable-wm-check >/dev/null 2>&1 & XS=$!\n'
+                    'sleep 0.8\n'
+                    'python3 "%s"\n'
+                    'kill $XS $XP 2>/dev/null; wait $XS $XP 2>/dev/null || true\n'
+                    % (XFCONFD, step_cmd, probe_py)
+                )
+            e_run = {
+                "PATH": "/usr/bin:/bin", "DISPLAY": disp, "LANG": "C.UTF-8",
+                "HOME": home, "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+                "XDG_STATE_HOME": os.path.join(home, ".local/state"),
+                "XDG_DATA_HOME": os.path.join(home, ".local/share"),
+                "XDG_CONFIG_DIRS": os.path.join(d, "etc/xdg/xdg-nfua") + ":/etc/xdg",
+                "XDG_RUNTIME_DIR": run_dir, "QT_NO_XDG_DESKTOP_PORTAL": "1",
+                "NO_AT_BRIDGE": "1", "GTK_A11Y": "none",
+            }
+            proc = subprocess.Popen(["dbus-run-session", "--config-file=" + conf, "--", "bash", script],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    env=e_run, start_new_session=True)
+            try:
+                out, err = proc.communicate(timeout=45)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                out, err = proc.communicate()
+            finally:
+                shutil.rmtree(run_dir, ignore_errors=True)
+            for line in reversed(out.splitlines()):
+                if line.startswith("{"):
+                    return json.loads(line), err
+            return None, out + err
+
+        # 5a. Default NFUA session through 70nfua-session-start + xfsettingsd
+        xkb_seed(disp, ax_mask, False)
+        res_def, err_def = run_with_xfsettingsd("default", None, use_fragment=True)
+        check("R14 live (with xfsettingsd running): XkbGetControls enabled_ctrls & XkbAccessXKeysMask == 0",
+              res_def is not None and (res_def["ctrls"] & ax_mask) == 0, "%r %r" % (res_def, err_def[-300:]))
+        check("R32 live (with xfsettingsd running): NumLock stays ON via keyboards.xml + nfua-session-start",
+              res_def is not None and res_def["nl_mask"] != 0
+              and (res_def["locked"] & res_def["nl_mask"]) == res_def["nl_mask"], "%r" % (res_def,))
+        if res_def is not None and res_def["primary_paste"] is not None:
+            check("R28 live (with xfsettingsd running): GTK3 gtk-enable-primary-paste is False",
+                  res_def["primary_paste"] is False, str(res_def))
+
+        # 5b. User opt-in (/AccessXKeys=true) & opt-out (/Default/Numlock=false) with xfsettingsd running
+        xkb_seed(disp, ax_mask, False)
+        user_overrides = {
+            "accessibility.xml": (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<channel name="accessibility" version="1.0">\n'
+                '  <property name="AccessXKeys" type="bool" value="true"/>\n'
+                '</channel>\n'
+            ),
+            "keyboards.xml": (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<channel name="keyboards" version="1.0">\n'
+                '  <property name="Default" type="empty">\n'
+                '    <property name="Numlock" type="bool" value="false"/>\n'
+                '  </property>\n'
+                '</channel>\n'
+            ),
+        }
+        res_opt, err_opt = run_with_xfsettingsd("optin", user_overrides, use_fragment=False)
+        check("R14 live (with xfsettingsd running): /AccessXKeys=true leaves XkbAccessXKeysMask enabled",
+              res_opt is not None and (res_opt["ctrls"] & ax_key_mask) == ax_key_mask,
+              "%r %r" % (res_opt, err_opt[-300:]))
+        check("R32 live (with xfsettingsd running): /Default/Numlock=false leaves NumLock OFF",
+              res_opt is not None and (res_opt["locked"] & res_opt["nl_mask"]) == 0, "%r" % (res_opt,))
+    finally:
+        xv.kill()
+        xv.wait()
+
+
 def t_real_untouched():
     after = fingerprint()
     diff = [p for p in REAL_WATCH if BEFORE[p] != after[p]]
@@ -1997,6 +2399,8 @@ def main():
         t_xsession_helpers(d)
         t_environment_d(d)
         t_autologin_keyring(d)
+        t_fontconfig(d)
+        t_xkb_live(d)
     except Exception as e:      # noqa: BLE001  (one line, no traceback: the harness counts it)
         import traceback
         tb = traceback.extract_tb(e.__traceback__)[-1]

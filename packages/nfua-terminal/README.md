@@ -9,6 +9,7 @@ Native GTK3 + `libvte` (`Vte.Terminal`) terminal emulator for NFUA OS.
   - **Right-click paste** option when no text is selected.
   - **Slim Unified Tab Strip:** Single compact row combining tab switching, `+` new tab, split controls, search, mode toggle, cheat sheet (`?`), and menu (`☰`) without wasting vertical space.
   - **File editing (`edit <file>`):** Opens `micro` if installed, else `nfua-notepad` / `$EDITOR` / `nano`, plus menu actions for **Edit File...**, **Open Current Folder in Explorer**, and **Open in Notepad**.
+  - **Local Command Suggestions & Inline Ghost-Text Completion:** 100% local suggestions from `~/.bash_history`, `$PATH` executables, shell built-ins, filesystem paths, curated plain-English descriptions, and live typo / alias hints (`Right`/`→` accepts ghost text, `Tab`/click/`Down`+`Enter` picks, `Esc` hides). Active only at interactive prompts via OSC 133 and automatically suppressed in alternate-screen TUI apps, password prompts (`~ECHO`), or while a foreground command is running. Includes a 1-click **Suggestions: On / Off** menu toggle and smart Bash readline defaults (case-insensitive completion and Up/Down prefix history search).
   - **Optional Beginner Helper Bar & Cheat Sheet:** Off by default (toggleable from the menu); quick actions plus a classic-to-Linux command mapping popover (`cls` → `clear`, `dir` → `ls -la`, `ipconfig` → `ip a`, `copy` → `cp`, `move` → `mv`, `del` → `rm`, `findstr` → `grep -rn`).
 
 - **Standard Linux Mode (1-Click Toggle):**

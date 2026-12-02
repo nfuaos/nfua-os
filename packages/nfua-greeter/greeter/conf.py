@@ -77,7 +77,7 @@ KEYS = {
     "show-power":     (True, "bool", "power button (Sleep only when the PC can suspend)"),
     "show-network":   (False, "bool", "network icon"),
     "show-users":     ("auto", "tristate", "user list bottom left: auto (when more than one), true, false"),
-    "numlock":        (False, "bool", "NumLock on at start (off by default: laptop keypads would type digits)"),
+    "numlock":        (True, "bool", "NumLock on at start (set false to leave NumLock unchanged)"),
     "cursor-theme":   ("NFUA-Cursors", "word", "X cursor theme (the desktop's; install.py ships a copy when only the user has it)"),
     "cursor-size":    ("auto", "size", "cursor size in px; auto = 30 x scale"),
     "idle-seconds":   (60, "int", "back to the clock after this long without a key (10 .. 600)"),

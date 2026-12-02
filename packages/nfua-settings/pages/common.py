@@ -335,6 +335,27 @@ def launcher_id(text, suffix=True):
     raise SetError("No launcher named %s.desktop is installed." % name)
 
 
+_ORIG_SPAWN = store.spawn
+
+
+def open_url(url):
+    """Open an external https:// URL safely via xdg-open. Refuses non-https URLs and never starts
+    the real system xdg-open inside a test run (only a sandbox stand-in or a test-patched store.spawn)."""
+    import os
+    import netedit
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise SetError("only https:// links can be opened")
+    exe = store.which("xdg-open")
+    if not exe:
+        raise SetError("xdg-open is not installed")
+    if (os.environ.get("NFUA_SETTINGS_CALLS") or store.harness()) and not netedit.sandboxed(exe):
+        if store.spawn is _ORIG_SPAWN:
+            raise SetError("test run: the real xdg-open is never started")
+    if not store.spawn([exe, url]):
+        raise SetError("could not open %s" % url)
+    return "Opened."
+
+
 def launcher(*cmd, missing="is not installed", older=()):
     """Action that starts a program (first word looked up on PATH / ~/.local/bin; `older`: its old names)."""
     def go():

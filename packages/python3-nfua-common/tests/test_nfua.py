@@ -213,6 +213,8 @@ def test_shell_folder_rule():
 # ---------------------------------------------------------------------------- font roles
 def test_font_roles():
     t.eq(fonts.ROLES, ("ui", "mono", "serif", "symbol"), "the four roles")
+    t.eq(fonts.FREE["mono"][0], "Noto Mono", "R19: Noto Mono is the default free monospace font")
+    t.eq(fonts.FREE["mono"], ("Noto Mono", "Liberation Mono"), "R19: mono free defaults are Noto Mono then Liberation Mono")
     t.raises(ValueError, lambda: fonts.resolve("bold"), "an unknown role is refused")
     rows = [l.split("#")[0] for l in open(fonts.TWINS_FILE, encoding="utf-8") if "|" in l.split("#")[0]]
     t.ok(len(rows) >= 8 and all(fonts.twins(r.split("|")[0].strip()) for r in rows), "every row of font-twins.txt parses", len(rows))

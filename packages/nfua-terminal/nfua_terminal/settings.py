@@ -13,6 +13,7 @@ KEYS = {
     "font_size": cli.Int(11, 6, 48, "terminal font size in points"),
     "scrollback_lines": cli.Int(10000, 100, 200000, "scrollback history lines"),
     "helper_bar": cli.Bool(False, "show the optional beginner helper toolbar when in Easy mode"),
+    "suggestions": cli.Bool(True, "show local IDE-style command suggestions and inline ghost-text completion"),
     "easy_right_click_paste": cli.Bool(True, "in Easy mode, right-click pastes when nothing is selected"),
     "safe_paste_warn": cli.Bool(True, "in Easy mode, confirm multi-line or risky commands before pasting"),
     "cursor_shape": cli.Word("block", ("block", "ibeam", "underline"), "terminal cursor shape"),

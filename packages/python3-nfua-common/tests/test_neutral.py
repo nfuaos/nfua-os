@@ -2069,13 +2069,15 @@ def test_offscreen_never_opens_display():
             else:
                 os.environ[k] = v
     from nfua_common.testing import offscreen
-    e = {"DISPLAY": ":0", "SESSION_MANAGER": "x", "QT_SCREEN_SCALE_FACTORS": "2", "CLAUDECODE": "1", "PATH": "/usr/bin"}
+    e = {"DISPLAY": ":0", "SESSION_MANAGER": "x", "QT_SCREEN_SCALE_FACTORS": "2",
+         "WINIT_X11_SCALE_FACTOR": "2", "CLAUDECODE": "1", "PATH": "/usr/bin"}
     offscreen.setup(sandbox=False, env=e)
-    t.ok(not any(k in e for k in ("DISPLAY", "SESSION_MANAGER", "QT_SCREEN_SCALE_FACTORS", "CLAUDECODE")) and e["QT_QPA_PLATFORM"] == "offscreen",
-         "offscreen.setup() drops DISPLAY, SESSION_MANAGER and QT_SCREEN_SCALE_FACTORS", e)
-    r = subprocess.run(["bash", "-c", '. nfua_common/testing/hidden.sh; DISPLAY=:0 SESSION_MANAGER=x QT_SCREEN_SCALE_FACTORS=2 nfua_offscreen sh -c \'echo "${DISPLAY-none} ${SESSION_MANAGER-none} ${QT_SCREEN_SCALE_FACTORS-none} $QT_QPA_PLATFORM"\''],
+    t.ok(not any(k in e for k in ("DISPLAY", "SESSION_MANAGER", "QT_SCREEN_SCALE_FACTORS", "WINIT_X11_SCALE_FACTOR", "CLAUDECODE"))
+         and e["QT_QPA_PLATFORM"] == "offscreen",
+         "offscreen.setup() drops DISPLAY, SESSION_MANAGER, QT_SCREEN_SCALE_FACTORS and WINIT_X11_SCALE_FACTOR", e)
+    r = subprocess.run(["bash", "-c", '. nfua_common/testing/hidden.sh; DISPLAY=:0 SESSION_MANAGER=x QT_SCREEN_SCALE_FACTORS=2 WINIT_X11_SCALE_FACTOR=2 nfua_offscreen sh -c \'echo "${DISPLAY-none} ${SESSION_MANAGER-none} ${QT_SCREEN_SCALE_FACTORS-none} ${WINIT_X11_SCALE_FACTOR-none} $QT_QPA_PLATFORM"\''],
                        capture_output=True, text=True, cwd=ROOT)
-    t.eq(r.stdout.strip(), "none none none offscreen", "nfua_offscreen drops them too")
+    t.eq(r.stdout.strip(), "none none none none offscreen", "nfua_offscreen drops them too")
 
 
 def test_0113():
@@ -3010,12 +3012,12 @@ def test_0123():
         t.eq(scale.STEPS, (1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0),
              "0.2.33: the scales Settings offers, 100 % to 300 % in 25 % steps")
         t.eq(scale.STAGE1, scale.STEPS, "the old name STAGE1 is the same list (was (1, 2) until 0.2.32)")
-        # the sign-in step's text (0.2.40: no cursor theme readable here = the exact 32 x S)
+        # the sign-in step's text (0.2.40: no cursor theme readable here = the exact 32 x S; 0.2.54: WINIT_X11_SCALE_FACTOR)
         os.environ["XCURSOR_PATH"] = os.path.join(TMP, "no-cursor-themes")
-        t.eq(signin.sh_lines(2.0), "export QT_SCREEN_SCALE_FACTORS='2;2;2;2;2;2;2;2'\nexport XCURSOR_SIZE=64\n",
-             "S=2: the two exports of today's ~/.xsessionrc line, the factor once per screen slot (0.2.37), cursor 64 (0.2.40)")
-        t.eq(signin.sh_lines(1.0), "export QT_SCREEN_SCALE_FACTORS='1;1;1;1;1;1;1;1'\nexport XCURSOR_SIZE=32\n", "S=1")
-        t.eq(signin.sh_lines(2.5), "export QT_SCREEN_SCALE_FACTORS='2.5;2.5;2.5;2.5;2.5;2.5;2.5;2.5'\nexport XCURSOR_SIZE=80\nexport QT_FONT_DPI=96\n", "S=2.5")
+        t.eq(signin.sh_lines(2.0), "export QT_SCREEN_SCALE_FACTORS='2;2;2;2;2;2;2;2'\nexport XCURSOR_SIZE=64\nexport WINIT_X11_SCALE_FACTOR=2\n",
+             "S=2: the exports of today's ~/.xsessionrc line, the factor once per screen slot (0.2.37), cursor 64 (0.2.40), winit 2 (0.2.54)")
+        t.eq(signin.sh_lines(1.0), "export QT_SCREEN_SCALE_FACTORS='1;1;1;1;1;1;1;1'\nexport XCURSOR_SIZE=32\nexport WINIT_X11_SCALE_FACTOR=1\n", "S=1")
+        t.eq(signin.sh_lines(2.5), "export QT_SCREEN_SCALE_FACTORS='2.5;2.5;2.5;2.5;2.5;2.5;2.5;2.5'\nexport XCURSOR_SIZE=80\nexport WINIT_X11_SCALE_FACTOR=2.5\nexport QT_FONT_DPI=96\n", "S=2.5")
         t.eq((signin.theme_for(2.0), signin.theme_for(1.0), signin.theme_for(1.5)),
              ("NFUA", "NFUA-100", "NFUA-150"), "theme names per scale")
         t.eq(signin.our_bases()[0], "NFUA", "our theme is NFUA; its old names come from the legacy table")
@@ -3810,14 +3812,14 @@ def test_signin_screens_0237():
     t.ok(signin.SCREEN_SLOTS >= 4, "at least 4 slots (a laptop and three monitors)", signin.SCREEN_SLOTS)
     t.eq(scale.from_qt_env({"QT_SCREEN_SCALE_FACTORS": v}), 1.5, "the library still reads it as 1.5")
     os.environ["XCURSOR_PATH"] = os.path.join(TMP, "no-cursor-themes")
-    t.eq(signin.env_values(2.0), {"QT_SCREEN_SCALE_FACTORS": "2;2;2;2;2;2;2;2", "XCURSOR_SIZE": "64"},
-         "this PC (one 4K screen, 2.0): the same factor 2 for its screen, cursor 64 (0.2.40; was 60), no QT_FONT_DPI")
+    t.eq(signin.env_values(2.0), {"QT_SCREEN_SCALE_FACTORS": "2;2;2;2;2;2;2;2", "XCURSOR_SIZE": "64", "WINIT_X11_SCALE_FACTOR": "2"},
+         "this PC (one 4K screen, 2.0): the same factor 2 for its screen, cursor 64 (0.2.40; was 60), winit 2 (0.2.54), no QT_FONT_DPI")
     t.eq(signin.qt_screen_factors(1.75, slots=1), "1.75", "one slot: the old single value")
     for s_ in (1.0, 1.25, 1.5, 1.75, 2.0, 2.5):
         text = signin.sh_lines(s_)
-        r = subprocess.run(["sh", "-c", text + 'printf "%s|%s|%s" "$QT_SCREEN_SCALE_FACTORS" "$XCURSOR_SIZE" "${QT_FONT_DPI:-none}"'],
+        r = subprocess.run(["sh", "-c", text + 'printf "%s|%s|%s|%s" "$QT_SCREEN_SCALE_FACTORS" "$XCURSOR_SIZE" "$WINIT_X11_SCALE_FACTOR" "${QT_FONT_DPI:-none}"'],
                            capture_output=True, text=True, timeout=10, env={"PATH": "/usr/bin:/bin"})
-        want = "%s|%d|%s" % (";".join(["%g" % s_] * signin.SCREEN_SLOTS), int(32 * s_ + 0.5), "96" if s_ != int(s_) else "none")
+        want = "%s|%d|%g|%s" % (";".join(["%g" % s_] * signin.SCREEN_SLOTS), int(32 * s_ + 0.5), s_, "96" if s_ != int(s_) else "none")
         t.eq((r.returncode, r.stdout, r.stderr), (0, want, ""), "S=%g: eval in sh sets exactly the values, runs nothing else" % s_)
     t.ok("export QT_SCREEN_SCALE_FACTORS='" in signin.sh_lines(1.5), "the list is quoted (a bare ; would end the export)")
     for bad in ("1;rm", "1.5;", "2;;2", "$(x)"):
@@ -4625,10 +4627,28 @@ def test_signin_alt_theme_0250():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
 
+def test_r20_winit_scale_0254():
+    """0.2.54 (R20): signin exports WINIT_X11_SCALE_FACTOR cleanly across scales; offscreen/noscreen drop it."""
+    from nfua_common import signin
+    from nfua_common.testing import offscreen
+    for s_, want in ((1.0, "1"), (1.25, "1.25"), (1.5, "1.5"), (1.75, "1.75"), (2.0, "2"), (2.5, "2.5"), (3.0, "3")):
+        ev = signin.env_values(s_)
+        t.eq(ev.get("WINIT_X11_SCALE_FACTOR"), want, "env_values(%g) sets WINIT_X11_SCALE_FACTOR=%s (no trailing .0)" % (s_, want))
+        t.ok(("export WINIT_X11_SCALE_FACTOR=%s\n" % want) in signin.sh_lines(s_),
+             "sh_lines(%g) exports WINIT_X11_SCALE_FACTOR=%s" % (s_, want))
+    t.ok("WINIT_X11_SCALE_FACTOR" in offscreen.DROP, "offscreen.DROP includes WINIT_X11_SCALE_FACTOR")
+    e = {"WINIT_X11_SCALE_FACTOR": "1.5", "DISPLAY": ":0", "PATH": "/usr/bin"}
+    offscreen.setup(sandbox=False, env=e)
+    t.ok("WINIT_X11_SCALE_FACTOR" not in e, "offscreen.setup() drops WINIT_X11_SCALE_FACTOR", e)
+    r = subprocess.run(["bash", "-c", '. nfua_common/testing/hidden.sh; WINIT_X11_SCALE_FACTOR=1.5 nfua_noscreen sh -c \'echo "${WINIT_X11_SCALE_FACTOR-none}"\''],
+                       capture_output=True, text=True, cwd=ROOT)
+    t.eq(r.stdout.strip(), "none", "nfua_noscreen drops WINIT_X11_SCALE_FACTOR")
+
+
 for fn in (test_package, test_instance, test_glib_server, test_config, test_cli, test_restart, test_restart_display_0232, test_fixed_units_0216, test_adopt_0221, test_scale, test_theme,
            test_winstate, test_installer, test_instance_016, test_cli_setmany, test_shot_refuses_real_screen, test_keys_refuse, test_cli_017, test_restart_test_mode, test_later_and_ping, test_detached_no_warning, test_idle_servers_do_not_wake,
            test_long_socket_path, test_clamp_and_mouse_guard, test_no_unclosed_sockets, test_fmt, test_fmt_region, test_clock_week_027, test_region_keys_0223, test_signin_theme_029, test_signin_alt_theme_0250, test_hidden_screen_0210, test_fonts_default_0211, test_theme_metrics, test_offscreen_models, test_0111, test_every_module_imports, test_offscreen_never_opens_display, test_0113, test_0114, test_0116, test_0118, test_0119, test_0120, test_0121, test_0122, test_0123, test_0124, test_0125, test_0126, test_0127, test_0128, test_0128_vfs, test_0130, test_scale_xfconf_0237, test_signin_screens_0237, test_hidden_gdk_dpi_0237, test_signin_cursor_0240,
-           test_autostart_keeps_off_0240, test_fmt_watch_0241, test_fonts_hintfull_0241, test_config_windows_0241, test_atomic_write_dir_fsync_0244, test_atomic_write_0245, test_recent_0247):
+           test_autostart_keeps_off_0240, test_fmt_watch_0241, test_fonts_hintfull_0241, test_config_windows_0241, test_atomic_write_dir_fsync_0244, test_atomic_write_0245, test_recent_0247, test_r20_winit_scale_0254):
     t.section(fn)
 
 import shutil

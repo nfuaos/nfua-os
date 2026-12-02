@@ -679,10 +679,11 @@ class Cad(QObject):
         rows = hang.build_rows(self.cands, hist, self.model.raw, mon=self.model.mon)
         self.model.checking_n = sum(1 for c in self.cands if c.get("checking"))
         # keep states of rows already shown (Closing…)
-        old = {r["win"]: r for r in self.model.rows}
+        old = {hang.row_key(r): r for r in self.model.rows}
         for r in rows:
-            if r["win"] in old:
-                r["state"] = old[r["win"]].get("state", "")
+            rk = hang.row_key(r)
+            if rk in old:
+                r["state"] = old[rk].get("state", "")
         self.model.set_rows(rows)
         self.page.update()
 
@@ -850,6 +851,9 @@ class Cad(QObject):
         if row.get("protection") == "session" and not confirmed:
             self.ask_confirm(row, "session")
             return
+        if procs.automation_blocked():
+            self.say("Refused in %s: no process was signalled." % procs.automation.label())
+            return
         if verb == "end":
             self.end_task(row)
         elif verb == "force":
@@ -865,10 +869,12 @@ class Cad(QObject):
             for p in row.get("group", []):
                 d = procs.describe(p)
                 (kept if procs.protection(p) == "critical" else names).append(d["comm"] or str(p))
-            lines.append("Kill game ends %d processes: %s" % (len(names), ", ".join(names[:8]) +
-                                                               (", …" if len(names) > 8 else "")))
+            lines.append("Kill game ends %d %s: %s" % (len(names), "process" if len(names) == 1 else "processes",
+                                                       ", ".join(names[:8]) + (", …" if len(names) > 8 else "")))
             if kept:
                 lines.append("Not ended (protected): %s" % ", ".join(kept[:6]))
+            if row.get("window_hidden"):
+                lines.append("Window hidden: the game is still running in the background.")
             lines.append("The game launcher itself keeps running.")
             primary = "confirm:game"
         elif why == "session":
@@ -896,6 +902,9 @@ class Cad(QObject):
         if row.get("protection") == "critical":
             self.say("That window belongs to a part of the system and can't be ended here.")
             return
+        if procs.automation_blocked():
+            self.say("Refused in %s: no process was signalled." % procs.automation.label())
+            return
         if row not in self.model.rows:
             row["culprit"] = True
             self.model.rows.insert(0, row)
@@ -909,7 +918,8 @@ class Cad(QObject):
         self.page.update()
 
     def _row_gone(self, row):
-        self.cands = [c for c in self.cands if c["win"] != row["win"]]
+        rk = hang.row_key(row)
+        self.cands = [c for c in self.cands if hang.row_key(c) != rk]
         if row in self.model.rows:
             self.model.rows.remove(row)
             for i, r in enumerate(self.model.rows):
@@ -919,43 +929,66 @@ class Cad(QObject):
         self.page.update()
 
     def window_alive(self, win):
+        if not win:
+            return False
         with self.act_lock:
             g = self.act_x.geometry(win)
         return bool(g)
 
-    def kill_hard(self, win, pid, owner=0):
+    def kill_hard(self, win, pid, owner=0, pid_start=None, owner_start=None):
         """SIGKILL the program and the window's X owner (when it is another, endable process),
-        drop the X client, then end the Wine helpers of its prefix that nothing else uses.
-        Runs in a worker. True when the program is gone."""
+        drop the X client (when `win` > 0), then end the Wine helpers of its prefix that nothing
+        else uses. Verifies PID start times and respects nfua_common.automation. Runs in a worker.
+        True when the program is gone."""
+        if procs.automation_blocked():
+            return False
         targets = [p for p in dict.fromkeys((pid, owner)) if p and procs.protection(p) is None]
         targets = targets or ([pid] if pid else [])
-        helpers = procs.wine_helpers(pid, targets) if pid else []
+        starts = {}
+        if pid and pid_start is not None:
+            starts[pid] = pid_start
+        if owner and owner_start is not None:
+            starts[owner] = owner_start
         for p in targets:
-            procs.send(p, procs.SIGKILL)
-        with self.act_lock:
-            self.act_x.kill_client(win)
-        gone = procs.wait_gone(targets, 2.0) if targets else True
-        if gone and pid:
-            helpers = [p for p in helpers if p in procs.wine_helpers(pid, targets) or not procs.alive(pid)]
+            if p not in starts:
+                starts[p] = procs.pid_start(p)
+        helpers = procs.wine_helpers(pid, targets) if (pid and procs.same_process(pid, starts.get(pid))) else []
+        helper_starts = procs.snapshot_identities(helpers) if helpers else {}
+        for p in targets:
+            procs.send(p, procs.SIGKILL, expected_start=starts.get(p))
+        if win:
+            with self.act_lock:
+                self.act_x.kill_client(win)
+        gone = procs.wait_gone(targets, 2.0, starts=starts) if targets else True
+        if gone and pid and helpers:
+            helpers = [p for p in helpers if p in procs.wine_helpers(pid, targets)
+                       or not procs.same_process(pid, starts.get(pid))]
             for p in helpers:
-                procs.send(p, procs.SIGKILL)
-            procs.wait_gone(helpers, 1.0)
+                procs.send(p, procs.SIGKILL, expected_start=helper_starts.get(p))
+            procs.wait_gone(helpers, 1.0, starts=helper_starts)
         self.stats["last_kill"] = {"pid": pid, "owner": owner, "helpers": helpers, "gone": gone}
         return gone
 
     def end_task(self, row):
+        if procs.automation_blocked():
+            self.say("Refused in %s: no process was signalled." % procs.automation.label())
+            return
         self._set_state(row, "Closing…")
         wait = self.s["end_wait_ms"] / 1000.0
         win, pid, owner = row["win"], row.get("pid") or 0, row.get("owner") or 0
+        pid_start = row.get("pid_start")
+        owner_start = row.get("owner_start")
         hung = row.get("kind") in ("hung", "slow")
 
         def job():
+            if procs.automation_blocked():
+                return "refused"
             if hung and pid:
                 # a program that doesn't answer gets a short grace, then it is ended for sure
-                procs.send(pid, procs.SIGTERM)
-                procs.wait_gone([pid], min(wait, 1.5))
-                return "ended" if self.kill_hard(win, pid, owner) else "still running"
-            if not hung:
+                procs.send(pid, procs.SIGTERM, expected_start=pid_start)
+                procs.wait_gone([pid], min(wait, 1.5), starts={pid: pid_start} if pid_start is not None else None)
+                return "ended" if self.kill_hard(win, pid, owner, pid_start, owner_start) else "still running"
+            if not hung and win:
                 with self.act_lock:
                     sent = self.act_x.close_window(win)
                 if sent:
@@ -964,12 +997,16 @@ class Cad(QObject):
                         time.sleep(0.05)
                     if not self.window_alive(win):
                         return "closed"
-            if pid and procs.send(pid, procs.SIGTERM):
-                if procs.wait_gone([pid], wait):
+            if pid and procs.send(pid, procs.SIGTERM, expected_start=pid_start):
+                if procs.wait_gone([pid], wait, starts={pid: pid_start} if pid_start is not None else None):
                     return "ended"
             return "still running"
 
         def after(result):
+            if result == "refused":
+                self._set_state(row, "")
+                self.say("Refused in %s: no process was signalled." % procs.automation.label())
+                return
             self.stats["kills"] += result in ("closed", "ended")
             if result in ("closed", "ended"):
                 self._row_gone(row)
@@ -980,35 +1017,61 @@ class Cad(QObject):
         threading.Thread(target=lambda: self.later(after)(job()), daemon=True).start()
 
     def force_kill(self, row):
+        if procs.automation_blocked():
+            self.say("Refused in %s: no process was signalled." % procs.automation.label())
+            return
         self._set_state(row, "Ending…")
         win, pid, owner = row["win"], row.get("pid") or 0, row.get("owner") or 0
+        pid_start = row.get("pid_start")
+        owner_start = row.get("owner_start")
 
         def job():
+            if procs.automation_blocked():
+                return False
             if pid:
-                return self.kill_hard(win, pid, owner)
-            with self.act_lock:
-                self.act_x.kill_client(win)
+                return self.kill_hard(win, pid, owner, pid_start, owner_start)
+            if win:
+                with self.act_lock:
+                    self.act_x.kill_client(win)
             return True
 
-        def after(_r):
+        def after(ok):
+            if not ok and procs.automation_blocked():
+                self._set_state(row, "")
+                self.say("Refused in %s: no process was signalled." % procs.automation.label())
+                return
             self.stats["kills"] += 1
             self._row_gone(row)
         threading.Thread(target=lambda: self.later(after)(job()), daemon=True).start()
 
     def kill_game(self, row):
+        if procs.automation_blocked():
+            self.say("Refused in %s: no process was signalled." % procs.automation.label())
+            return
         self._set_state(row, "Ending the game…")
         win = row["win"]
         members = [p for p in row.get("group") or [] if procs.protection(p) != "critical"]
+        starts = dict(row.get("group_starts") or {})
+        root = row.get("group_root")
+        root_start = starts.get(root) if root else None
 
         def job():
-            for p in members:                  # protected members were listed, never ended
-                procs.send(p, procs.SIGKILL)
-            with self.act_lock:
-                self.act_x.kill_client(win)
-            procs.wait_gone(members, 3.0)
-            return True
+            res = procs.terminate_group(members, starts=starts, root=root, root_start=root_start,
+                                        grace=0.5, wait=2.5)
+            if res["refused"]:
+                return res
+            if win:
+                with self.act_lock:
+                    self.act_x.kill_client(win)
+            self.stats["last_kill"] = {"group": res["signaled"] or res["killed"], "killed": res["killed"],
+                                       "skipped": res["skipped"], "gone": res["gone"]}
+            return res
 
-        def after(_r):
+        def after(res):
+            if isinstance(res, dict) and res.get("refused"):
+                self._set_state(row, "")
+                self.say("Refused in %s: no process was signalled." % procs.automation.label())
+                return
             self.stats["kills"] += 1
             self._row_gone(row)
         threading.Thread(target=lambda: self.later(after)(job()), daemon=True).start()
@@ -1047,10 +1110,15 @@ class Cad(QObject):
         title, name, klass = self.ui_x.text(win)
         klass = procs.exe_name(pid) if pid and procs.exe_name(pid) else klass
         root, members = procs.game_group(pid) if pid else (None, [])
-        row = {"win": win, "title": title or klass or "window 0x%x" % win, "app": klass or name, "pid": pid,
-               "owner": owner,
-               "sure": sure, "hint": "", "kind": "picked", "protection": procs.protection(pid) if pid else None,
-               "group": members if len(members) > 1 else [], "group_root": root, "culprit": True, "state": ""}
+        row = {"win": win, "title": title or klass or "window 0x%x" % win, "app": klass or name,
+               "appid": procs.appid_of(pid) if pid else "",
+               "pid": pid, "pid_start": procs.pid_start(pid) if pid else None,
+               "owner": owner, "owner_start": procs.pid_start(owner) if owner else None,
+               "sure": sure, "hint": "", "kind": "picked", "window_hidden": False,
+               "protection": procs.protection(pid) if pid else None,
+               "group": members if (len(members) > 1 or root is not None) else [],
+               "group_root": root, "group_starts": procs.snapshot_identities(members) if members else {},
+               "culprit": True, "state": ""}
         if row["protection"] == "critical":
             comm = procs.describe(pid)["comm"] if pid else ""
             self.say("%s is part of the system and can't be ended here." % (comm or row["app"] or "That window"))
@@ -1061,10 +1129,12 @@ class Cad(QObject):
     def state(self):
         st = {"visible": self.shown, "picking": self.picking, "page": self.model.page, "mode": self.mode_word()
               if self.shown else "", "raw_keyboard": self.model.raw_kbd, "raw_mouse": self.model.raw_ptr,
-              "rows": [{k: r.get(k) for k in ("win", "title", "app", "pid", "owner", "kind", "protection", "state", "culprit", "age")}
+              "rows": [{k: r.get(k) for k in ("win", "title", "app", "appid", "pid", "owner", "kind", "window_hidden",
+                                              "protection", "state", "culprit", "age", "group")}
                        for r in self.model.rows],
               "checking": self.model.checking, "checking_windows": self.model.checking_n,
-              "cands": [{k: c.get(k) for k in ("win", "title", "pid", "type", "answered", "checking", "hung", "miss_age")}
+              "cands": [{k: c.get(k) for k in ("win", "title", "pid", "type", "answered", "checking", "hung", "miss_age",
+                                               "window_hidden")}
                         for c in self.cands],
               "focus": self.model.focus, "focus_visible": self.model.focus_visible, "keylog": self.keylog,
               "top": self.model.top,

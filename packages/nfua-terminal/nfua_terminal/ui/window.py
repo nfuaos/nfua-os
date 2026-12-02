@@ -227,6 +227,7 @@ class TerminalWindow(Gtk.Window):
         menu.append(Gtk.SeparatorMenuItem())
         item("Toggle Easy / Standard Mode", self.toggle_mode)
         item("Toggle Beginner Helper Bar", self.toggle_helper_bar)
+        self.suggestions_menu_item = item("Suggestions: On", self.toggle_suggestions)
         menu.append(Gtk.SeparatorMenuItem())
         item("Edit File...", self.prompt_edit_file)
         item("Open Current Folder in Explorer", self.open_current_folder)
@@ -280,6 +281,9 @@ class TerminalWindow(Gtk.Window):
         ctx.add_class("nfua-tabbar-btn")
         show_helper = is_easy and bool(self.cfg.get("helper_bar", False))
         self.helper_bar.set_visible(show_helper)
+        if hasattr(self, "suggestions_menu_item"):
+            sug_on = bool(self.cfg.get("suggestions", True))
+            self.suggestions_menu_item.set_label("Suggestions: On" if sug_on else "Suggestions: Off")
         for pane in self.all_panes():
             pane.apply_settings(self.cfg)
 
@@ -306,6 +310,10 @@ class TerminalWindow(Gtk.Window):
             self._persist_settings({"mode": "easy", "helper_bar": True})
         else:
             self._persist_settings({"helper_bar": not cur})
+
+    def toggle_suggestions(self):
+        cur = bool(self.cfg.get("suggestions", True))
+        self._persist_settings({"suggestions": not cur})
 
     def _make_pane(self, cwd=None, argv=None):
         pid = next(self._pane_seq)
@@ -642,6 +650,7 @@ class TerminalWindow(Gtk.Window):
             "tabs": self.notebook.get_n_pages(),
             "panes": len(self.all_panes()),
             "helper_bar": self.helper_bar.get_visible(),
+            "suggestions": bool(self.cfg.get("suggestions", True)),
             "font_family": self.cfg.get("font_family", "default"),
             "font_size": self.cfg.get("font_size", 11),
             "font_smoothing": fonts.smoothing(),

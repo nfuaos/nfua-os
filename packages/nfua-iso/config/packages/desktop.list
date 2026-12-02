@@ -86,3 +86,6 @@ arc-theme
 mesa-utils
 vulkan-tools
 vainfo
+# FUSE 2 runtime for AppImage executables (R29) and NumLock startup helper (R32)
+libfuse2t64
+numlockx

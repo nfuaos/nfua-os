@@ -14,8 +14,8 @@ architecture = "all"
 depends = ["xfce4-session", "xfwm4", "xfconf", "xfce4-settings", "python3",
            "x11-utils", "xdg-utils", "libglib2.0-bin"]
 recommends = ["nfua-lockscreen", "nfua-startup", "nfua-theme", "nfua-cursors", "nfua-filedialog",
-              "mpv", "xdg-desktop-portal-gtk", "fonts-liberation", "fonts-cascadia-code",
-              "adwaita-icon-theme", "arc-theme"]
+              "mpv", "xdg-desktop-portal-gtk", "fonts-liberation", "fonts-noto-mono",
+              "adwaita-icon-theme", "arc-theme", "numlockx"]
 suggests = []
 conflicts = []
 replaces = []

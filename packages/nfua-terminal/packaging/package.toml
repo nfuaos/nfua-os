@@ -8,9 +8,10 @@ live NFUA Dark and Light theming, accent colour support, hard-pixel or smooth mo
 geometry memory.
 
 Runs in Easy / Notepad Mode by default (smart Ctrl+C/V copy/interrupt and safe paste, mouse selection,
-dangerous multi-line paste confirmation, tabs, split panes, scrollback search, quoted drag-and-drop,
-clickable URLs and paths, `edit <file>` integration, and an optional helper bar with a classic-to-Linux
-cheat sheet). Includes a 1-click Standard Linux toggle (Ctrl+C sends SIGINT, Ctrl+Shift+C/V copies and pastes)."""
+dangerous multi-line paste confirmation, 100% local command suggestions with inline ghost-text completion
+and typo hints, tabs, split panes, scrollback search, quoted drag-and-drop, clickable URLs and paths,
+`edit <file>` integration, and an optional helper bar with a classic-to-Linux cheat sheet). Includes a
+1-click Standard Linux toggle (Ctrl+C sends SIGINT, Ctrl+Shift+C/V copies and pastes)."""
 section = "utils"
 architecture = "all"
 depends = ["python3", "python3-nfua-common", "python3-gi", "gir1.2-gtk-3.0", "gir1.2-vte-2.91"]

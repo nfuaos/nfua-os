@@ -126,6 +126,7 @@ win10desktop --get KEY | --set KEY VALUE | --set KEY=VALUE ...   background keys
     wallpaper.slideshow.shuffle  on / off
     wallpaper.image              picture file or "" (= Background Picture / Solid colour; recent list updated)
     wallpaper.color              #rrggbb
+    wallpaper_hue_shift          off | slow (~5 min) | medium (~2 min) | fast (~1 min) ambient hue shift
     icon_size                    8 … 512 (32 small, 48 medium, 96 large)
     label.font / .size_pt / .smooth / .shadow / .lines / .line_height / .letter_spacing   icon names
     margin                       LEFT,TOP free space at the screen edge, logical px

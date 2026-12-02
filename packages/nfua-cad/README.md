@@ -59,8 +59,11 @@ Design and spike: `DESIGN.md`. Brief: `briefs/nfua-cad.md` in the shell's notes.
   of the program (+ its window's X owner when that is another endable process) + `XKillClient`,
   then the Wine helpers of its prefix (wineserver, services.exe, winedevice.exe, explorer.exe,
   Proton's steam.exe stub…) only when no other Wine program still uses that prefix.
-  **Kill game** (Proton / Wine) lists, then ends, the Steam launch's processes and every process
-  of the same Wine prefix; the game launcher itself keeps running.
+  **Kill game** (Proton / Wine / gamescope) lists, then ends (SIGTERM grace then SIGKILL,
+  verifying PID start times and respecting `nfua_common.automation`), the game launch's processes
+  (`reaper AppId=...`, `STEAM_GAME` / `SteamAppId`, `gamescope`, Wine prefix trees) — including
+  withdrawn / unmapped games with no X11 window (labeled **Window hidden**); the game launcher
+  itself keeps running.
 - **Never offered:** what the shell-wide list says (`nfua_common.protected.is_protected(pid)`,
   file `nfua_common/data/protected.txt` (library 0.1.28): Xorg, the greeters, xfce4-session,
   xfwm4, dbus, systemd / logind, the lock screen, nfua-power, nfua-keys, nfua-cad), pid 1 and
@@ -103,7 +106,7 @@ Design and spike: `DESIGN.md`. Brief: `briefs/nfua-cad.md` in the shell's notes.
 | `nfua-cad --show` | show the page (starts the resident when it is not running) |
 | `nfua-cad --hide` | hide it |
 | `nfua-cad --status` | JSON: running, visible, mode (grab / settling / raw), rows, focus, timings (`show_ms`, `end_to_end_ms`), counts, settings, look |
-| `nfua-cad --list [--json]` | client windows now: pid (from XRes), answering pings or not, protected or not, Proton group (read-only, ~0.4 s) |
+| `nfua-cad --list [--json]` | client windows now (pid from XRes, ping state, protection, game group) plus withdrawn / unmapped games found in `/proc` (`hidden_games`, read-only, ~0.4 s) |
 | `nfua-cad --get KEY` / `--set KEY=VALUE` / `--keys` | settings (`~/.config/nfua/cad/config.json`): `theme` follow / dark / light, `ping_ms`, `grab_settle_ms`, `show_footer_limits`, `end_wait_ms` |
 | `nfua-cad --daemon` / `--quit` / `--restart` | resident (user unit `nfua-cad` after `--restart`) |
 

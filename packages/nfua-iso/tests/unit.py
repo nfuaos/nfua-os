@@ -14,9 +14,9 @@ class Config(unittest.TestCase):
     def test_variants_load(self):
         for name in ("standard", "nvidia"):
             v = config.variant(name)
-            self.assertEqual(v["version"], "beta1.2")
+            self.assertEqual(v["version"], "beta1.3")
             self.assertTrue(config.packages(v))
-            self.assertTrue(config.iso_name(v).endswith("-beta1.2-amd64.iso"))
+            self.assertTrue(config.iso_name(v).endswith("-beta1.3-amd64.iso"))
 
     def test_m200_thermald_included_for_intel(self):
         self.assertNotIn("thermald", config.package_list("never"))
@@ -3192,7 +3192,7 @@ class NfuaRelease(unittest.TestCase):
 
     def test_built_and_lint_clean(self):
         self.assertEqual(debs.lint(self.deb), [])
-        self.assertEqual(os.path.basename(self.deb), "nfua-release_26.04~beta1.2_all.deb")
+        self.assertEqual(os.path.basename(self.deb), "nfua-release_26.04~beta1.3_all.deb")
         self.assertEqual(debs.names(), ["nfua-calamares-settings", "nfua-keyring", "nfua-live",
                                         "nfua-os-desktop", "nfua-os-nvidia", "nfua-release"])
 
@@ -3491,22 +3491,22 @@ class NfuaRelease(unittest.TestCase):
             with open(os.path.join(tools, "bin", "chroot"), "w") as f:
                 f.write("#!/bin/sh\nshift\n[ \"$1\" = dpkg-query ] || exit 9\n"
                         "v=\"$NFUA_FAKE_VERSION\"\n"
-                        "if [ \"$v\" = by-pkg ]; then case \" $* \" in *\" nfua-os-nvidia \"*) v=26.04~beta1.2 ;; *) v=26.04~beta1.2 ;; esac; fi\n"
+                        "if [ \"$v\" = by-pkg ]; then case \" $* \" in *\" nfua-os-nvidia \"*) v=26.04~beta1.3 ;; *) v=26.04~beta1.3 ;; esac; fi\n"
                         "printf 'install ok installed %s' \"$v\"\n")
             os.chmod(os.path.join(tools, "bin", "chroot"), 0o755)
             env = {"PATH": os.path.join(tools, "bin") + ":/usr/bin:/bin", "LANG": "C", "NFUA_ISO_CONFIG": paths.CONFIG,
-                   "NFUA_ISO_BUILD": paths.build_dir(), "NFUA_FAKE_VERSION": "26.04~beta1.2"}
+                   "NFUA_ISO_BUILD": paths.build_dir(), "NFUA_FAKE_VERSION": "26.04~beta1.3"}
             r = subprocess.run(["sh", hook, root], env=env, capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("the packages step did not run", r.stderr)
             have = localrepo.write([self.deb])
-            self.assertEqual(have, {"nfua-release": "26.04~beta1.2"})
+            self.assertEqual(have, {"nfua-release": "26.04~beta1.3"})
             r = subprocess.run(["sh", hook, root], env=env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("1 NFUA package(s) installed at the built versions", r.stdout)
             r = subprocess.run(["sh", hook, root], env=dict(env, NFUA_FAKE_VERSION="0.9"), capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("nfua-release 26.04~beta1.2 is not installed", r.stderr)
+            self.assertIn("nfua-release 26.04~beta1.3 is not installed", r.stderr)
             os.makedirs(os.path.join(tools, "debs"))
             nv_meta = debs.build("nfua-os-nvidia", os.path.join(tools, "debs"))
             self.assertEqual(debs.lint(nv_meta), [])
@@ -4229,7 +4229,7 @@ open(out, "w").write(str(len(cached)))
             "seahorse", "libmtp-runtime", "usbmuxd",
             "apparmor", "acl", "systemd-coredump",
             "rtkit", "at-spi2-core", "arc-theme", "mesa-utils", "vulkan-tools", "vainfo",
-            "fonts-noto-cjk",
+            "fonts-noto-cjk", "fonts-noto-mono", "libfuse2t64", "numlockx",
         }
         meta = config.package_list("nfua-os-desktop", folder="meta")
         rec = config.package_list("nfua-os-desktop-recommends", folder="meta")
@@ -5725,7 +5725,7 @@ class Beta1FinalHardeningTests(unittest.TestCase):
 class WaveB3Tests(unittest.TestCase):
     """Wave B3 hardening checks: Calamares thresholds/emblem/QMP, live zram, guest agents/amdgpu,
     breaks/triggers/systemd daemon-reload/overlap gate, multi-version apt retention & SHA check,
-    ~beta1.2 ordering, PAM keyring gate, and preserved nfuaos.sources Enabled: yes."""
+    ~beta1.3 ordering, PAM keyring gate, and preserved nfuaos.sources Enabled: yes."""
 
     def setUp(self):
         import tempfile
@@ -5786,16 +5786,16 @@ class WaveB3Tests(unittest.TestCase):
         self.assertIn("compression-algorithm = zstd", ztxt)
         import tempfile
         with tempfile.TemporaryDirectory(dir=paths.build_dir()) as out:
-            for dname in ("nfua-calamares-settings", "nfua-live", "nfua-os-desktop", "nfua-os-nvidia", "nfua-release"):
+            for dname in ("nfua-calamares-settings", "nfua-keyring", "nfua-live",
+                          "nfua-os-desktop", "nfua-os-nvidia", "nfua-release"):
                 deb = debs.build(dname, out)
                 self.assertEqual(debs.lint(deb), [], dname)
-                self.assertIn("_26.04~beta1.2_", os.path.basename(deb))
-        # Verify dpkg --compare-versions handles upgrade/downgrade vs older 1.x versions cleanly
+                self.assertIn("_26.04~beta1.3_", os.path.basename(deb))
+        # Verify dpkg --compare-versions handles upgrade/downgrade vs older 1.x and prior beta versions cleanly
         import subprocess
-        for older in ("1.0", "1.1", "1.5"):
-            self.assertEqual(subprocess.call(["dpkg", "--compare-versions", "26.04~beta1.2", "gt", older]), 0)
-        self.assertEqual(subprocess.call(["dpkg", "--compare-versions", "26.04~beta1.2", "lt", "26.04"]), 0)
-        self.assertEqual(subprocess.call(["dpkg", "--compare-versions", "26.04~beta1.2", "gt", "26.04~beta1.1"]), 0)
+        for older in ("1.0", "1.1", "1.5", "26.04~beta1.1", "26.04~beta1.2"):
+            self.assertEqual(subprocess.call(["dpkg", "--compare-versions", "26.04~beta1.3", "gt", older]), 0)
+        self.assertEqual(subprocess.call(["dpkg", "--compare-versions", "26.04~beta1.3", "lt", "26.04"]), 0)
         # Preserve HQ override on nfuaos.sources
         with open(os.path.join(RELEASE, "usr/share/nfua-release/etc/apt/sources.list.d/nfuaos.sources")) as f:
             self.assertIn("Enabled: yes", f.read())
@@ -6060,6 +6060,329 @@ class WaveB3Tests(unittest.TestCase):
             self.assertEqual(chk.returncode, 0, f"{r['name']}: missing pinned commit {r['commit']}")
             self.assertEqual(chk.stdout.strip(), "commit")
 
+
+
+class Beta13Wave1(unittest.TestCase):
+    """Beta 1.3 Wave 1 (R38, R19, R27, R29, R30, R31, R32, R33, R34)."""
+
+    def test_r38_nfua_emblem_svg_brand_rule_1(self):
+        import xml.etree.ElementTree as ET
+        emblem = os.path.join(CAL, "branding", "nfua", "nfua-emblem.svg")
+        svgs = []
+        for root_dir in (os.path.join(REPO, "debs"), paths.CONFIG):
+            for dirpath, _dirs, files in os.walk(root_dir):
+                for fn in sorted(files):
+                    if fn.endswith(".svg"):
+                        svgs.append(os.path.join(dirpath, fn))
+        self.assertIn(emblem, svgs)
+        for svg_path in svgs:
+            with open(svg_path, encoding="utf-8") as f:
+                raw = f.read()
+            self.assertNotIn("rx=", raw.lower(), svg_path)
+            self.assertNotIn("ry=", raw.lower(), svg_path)
+            root = ET.fromstring(raw)
+            self.assertEqual(root.tag.split("}")[-1], "svg", svg_path)
+            for elem in root.iter():
+                self.assertNotIn("rx", elem.attrib, svg_path)
+                self.assertNotIn("ry", elem.attrib, svg_path)
+            if os.path.basename(svg_path) == "nfua-emblem.svg":
+                self.assertEqual(root.attrib.get("viewBox"), "0 0 540 540")
+                rects = [e for e in root.iter() if e.tag.split("}")[-1] == "rect"]
+                self.assertEqual(len(rects), 9, "must be exact 3x3 grid with no outer background wrapper")
+                fills = [e.attrib.get("fill", "").lower() for e in rects]
+                self.assertEqual(fills.count("#38bdf8"), 8)
+                self.assertEqual(fills.count("#ffd700"), 1)
+                coords = set()
+                for e in rects:
+                    self.assertEqual(e.attrib.get("width"), "160")
+                    self.assertEqual(e.attrib.get("height"), "160")
+                    xy = (e.attrib.get("x"), e.attrib.get("y"))
+                    coords.add(xy)
+                    if e.attrib.get("fill", "").lower() == "#ffd700":
+                        self.assertEqual(xy, ("190", "190"))
+                self.assertEqual(coords, {(x, y) for x in ("0", "190", "380") for y in ("0", "190", "380")})
+
+    def test_r19_r29_r32_wave1_packages(self):
+        fonts = config.package_list("fonts")
+        desk = config.package_list("desktop")
+        meta = config.package_list("nfua-os-desktop", folder="meta")
+        live = set(config.package_list("live-only"))
+        never = set(config.package_list("never"))
+        self.assertIn("fonts-noto-mono", fonts)
+        self.assertIn("libfuse2t64", desk)
+        self.assertIn("numlockx", desk)
+        want = {"fonts-noto-mono", "libfuse2t64", "numlockx"}
+        self.assertTrue(want <= set(meta), sorted(want - set(meta)))
+        for name in ("standard", "nvidia"):
+            pk = set(config.packages(config.variant(name)))
+            self.assertTrue(want <= pk, (name, sorted(want - pk)))
+        self.assertEqual(want & live, set())
+        self.assertEqual(want & never, set())
+
+    def test_r27_sudoers_pwfeedback_and_hook10_permissions(self):
+        import shutil
+        import stat
+        import subprocess
+        import tempfile
+
+        src = os.path.join(paths.CONFIG, "files", "common", "etc", "sudoers.d", "90-nfua-pwfeedback")
+        self.assertTrue(os.path.isfile(src))
+        with open(src, encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+        self.assertEqual(lines, ["Defaults pwfeedback"])
+
+        visudo = shutil.which("visudo") or ("/usr/sbin/visudo" if os.path.isfile("/usr/sbin/visudo") else None)
+        if visudo:
+            chk = subprocess.run([visudo, "-cf", src], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
+        hook10_path = os.path.join(paths.CONFIG, "hooks", "10-files.sh")
+        with open(hook10_path, encoding="utf-8") as f:
+            hook10 = f.read()
+        self.assertIn("chmod 0440", hook10)
+        self.assertIn("90-nfua-pwfeedback", hook10)
+        self.assertIn("chown 0:0", hook10)
+
+        os.makedirs(paths.sub("tmp"), exist_ok=True)
+        root = tempfile.mkdtemp(prefix="mmdebstrap.nfuatest-", dir=paths.sub("tmp"))
+        try:
+            os.makedirs(os.path.join(root, "etc"), exist_ok=True)
+            env = {"PATH": "/usr/bin:/bin", "LANG": "C",
+                   "NFUA_ISO_CONFIG": paths.CONFIG, "NFUA_ISO_BUILD": paths.build_dir()}
+            r = subprocess.run(["sh", hook10_path, root], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            sudoers_dir = os.path.join(root, "etc", "sudoers.d")
+            sudoers_file = os.path.join(sudoers_dir, "90-nfua-pwfeedback")
+            self.assertEqual(stat.S_IMODE(os.stat(sudoers_dir).st_mode), 0o750)
+            self.assertEqual(stat.S_IMODE(os.stat(sudoers_file).st_mode), 0o440)
+            expected_0644 = [
+                "etc/systemd/system.conf.d/90-nfua-fast-shutdown.conf",
+                "etc/systemd/user.conf.d/90-nfua-fast-shutdown.conf",
+                "etc/sysctl.d/90-nfua-usb-writeback.conf",
+                "etc/NetworkManager/conf.d/90-nfua-wifi-powersave.conf",
+                "etc/udev/rules.d/90-nfua-hid-no-autosuspend.rules",
+                "etc/sysctl.d/90-nfua-gaming.conf",
+                "etc/security/limits.d/90-nfua-nofile.conf",
+                "etc/systemd/system.conf.d/90-nfua-nofile.conf",
+                "etc/systemd/user.conf.d/90-nfua-nofile.conf",
+            ]
+            for rel in expected_0644:
+                p = os.path.join(root, rel)
+                self.assertTrue(os.path.isfile(p), rel)
+                mode = stat.S_IMODE(os.stat(p).st_mode)
+                self.assertEqual(mode & 0o002, 0, (rel, oct(mode)))
+                self.assertEqual(mode, 0o644, (rel, oct(mode)))
+        finally:
+            if os.path.realpath(root).startswith(paths.build_dir() + os.sep):
+                shutil.rmtree(root, ignore_errors=True)
+
+    def test_r30_r31_r33_r34_system_defaults_parse_cleanly(self):
+        import configparser
+        import fnmatch
+        import shutil
+        import subprocess
+
+        common = os.path.join(paths.CONFIG, "files", "common")
+
+        def read_ini(rel):
+            cp = configparser.ConfigParser(interpolation=None)
+            cp.optionxform = str
+            p = os.path.join(common, rel)
+            self.assertTrue(os.path.isfile(p), rel)
+            with open(p, encoding="utf-8") as f:
+                cp.read_file(f)
+            return cp
+
+        def read_sysctl(rel):
+            p = os.path.join(common, rel)
+            self.assertTrue(os.path.isfile(p), rel)
+            for pat in gate.PC_TUNING_PATHS:
+                self.assertFalse(fnmatch.fnmatch(rel, pat), (rel, pat))
+            out = {}
+            with open(p, encoding="utf-8") as f:
+                for raw in f:
+                    ln = raw.strip()
+                    if not ln or ln.startswith("#"):
+                        continue
+                    self.assertIn("=", ln, (rel, ln))
+                    k, v = ln.split("=", 1)
+                    out[k.strip()] = v.strip()
+            return out
+
+        # R30: systemd fast shutdown drop-ins
+        sys_shut = read_ini("etc/systemd/system.conf.d/90-nfua-fast-shutdown.conf")
+        self.assertEqual(sys_shut.get("Manager", "DefaultTimeoutStopSec"), "15s")
+        usr_shut = read_ini("etc/systemd/user.conf.d/90-nfua-fast-shutdown.conf")
+        self.assertEqual(usr_shut.get("Manager", "DefaultTimeoutStopSec"), "10s")
+
+        # R31: USB dirty writeback sysctl
+        usb_wb = read_sysctl("etc/sysctl.d/90-nfua-usb-writeback.conf")
+        self.assertEqual(usb_wb, {
+            "vm.dirty_background_bytes": "16777216",
+            "vm.dirty_bytes": "67108864",
+        })
+
+        # R33: Wi-Fi powersave off + USB HID no-autosuspend udev rule
+        wifi = read_ini("etc/NetworkManager/conf.d/90-nfua-wifi-powersave.conf")
+        self.assertEqual(wifi.get("connection", "wifi.powersave"), "2")
+        udev_rel = "etc/udev/rules.d/90-nfua-hid-no-autosuspend.rules"
+        udev_path = os.path.join(common, udev_rel)
+        self.assertTrue(os.path.isfile(udev_path))
+        with open(udev_path, encoding="utf-8") as f:
+            rules = [ln.strip() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]
+        for tok in ('SUBSYSTEM=="usb"', 'ENV{DEVTYPE}=="usb_interface"', 'ATTR{bInterfaceClass}=="03"',
+                    'TEST=="../power/control"', 'ATTR{../power/control}="on"'):
+            self.assertIn(tok, rule)
+        self.assertNotIn('ATTR{power/control}="on"', rule)
+        udevadm = shutil.which("udevadm")
+        if udevadm:
+            vr = subprocess.run([udevadm, "verify", udev_path], capture_output=True, text=True)
+            self.assertEqual(vr.returncode, 0, vr.stdout + vr.stderr)
+
+        # R34: Gaming vm.max_map_count + open-file limits
+        gaming = read_sysctl("etc/sysctl.d/90-nfua-gaming.conf")
+        self.assertEqual(gaming, {"vm.max_map_count": "2147483642"})
+
+        lim_path = os.path.join(common, "etc/security/limits.d/90-nfua-nofile.conf")
+        self.assertTrue(os.path.isfile(lim_path))
+        with open(lim_path, encoding="utf-8") as f:
+            lim_lines = [ln.split() for ln in f if ln.strip() and not ln.lstrip().startswith("#")]
+        self.assertEqual(lim_lines, [
+            ["*", "soft", "nofile", "524288"],
+            ["*", "hard", "nofile", "524288"],
+        ])
+
+        sys_nf = read_ini("etc/systemd/system.conf.d/90-nfua-nofile.conf")
+        self.assertEqual(sys_nf.get("Manager", "DefaultLimitNOFILE"), "524288")
+        usr_nf = read_ini("etc/systemd/user.conf.d/90-nfua-nofile.conf")
+        self.assertEqual(usr_nf.get("Manager", "DefaultLimitNOFILE"), "524288")
+
+
+class Beta13Release(unittest.TestCase):
+    """Beta 1.3 release metadata, retain_versions=3 APT retention, and Beta 1.2 -> 1.3 upgrade script."""
+
+    def test_release_version_fallback_and_title(self):
+        import inspect
+        import subprocess
+        from nfua_iso import release
+        self.assertEqual(release._release_version([{}]), "beta1.3")
+        self.assertEqual(release._release_title("beta1.3"), "NFUA OS 26.04 Beta 1.3 (beta1.3, amd64)")
+        sig = inspect.signature(release.build_apt_repo)
+        self.assertEqual(sig.parameters["retain_versions"].default, 3)
+        self.assertEqual(subprocess.call(["dpkg", "--compare-versions", "26.04~beta1.3", "gt", "26.04~beta1.2"]), 0)
+        self.assertEqual(subprocess.call(["dpkg", "--compare-versions", "26.04~beta1.3", "lt", "26.04"]), 0)
+
+    def test_apt_repo_retains_three_versions_and_evicts_fourth(self):
+        import subprocess
+        import tempfile
+        from nfua_iso import release
+        with tempfile.TemporaryDirectory(dir=paths.build_dir()) as d:
+            apt_dir = os.path.join(d, "apt")
+
+            def make_deb(dest, pkg, ver, payload):
+                os.makedirs(dest, exist_ok=True)
+                st = os.path.join(d, f"stage-{pkg}-{ver}-{payload}")
+                os.makedirs(os.path.join(st, "DEBIAN"), exist_ok=True)
+                os.makedirs(os.path.join(st, "usr/share/doc", pkg), exist_ok=True)
+                _write(os.path.join(st, "usr/share/doc", pkg, "note.txt"), payload + "\n")
+                _write(
+                    os.path.join(st, "DEBIAN/control"),
+                    f"Package: {pkg}\nVersion: {ver}\nArchitecture: all\n"
+                    "Maintainer: NFUA OS <hinoobfromua@gmail.com>\nDescription: test pkg\n",
+                )
+                out_deb = os.path.join(dest, f"{pkg}_{ver}_all.deb")
+                subprocess.run(["dpkg-deb", "--root-owner-group", "-b", st, out_deb], check=True, capture_output=True)
+                return out_deb
+
+            def indexed_versions():
+                idx_p = os.path.join(apt_dir, "dists/resolute/main/binary-amd64/Packages")
+                with open(idx_p, encoding="utf-8") as f:
+                    stanzas = [debs.control(b) for b in f.read().split("\n\n") if b.strip()]
+                return {s["Version"] for s in stanzas if s["Package"] == "nfua-ret3"}
+
+            def pool_files():
+                pdir = os.path.join(apt_dir, "pool/main/n/nfua-ret3")
+                return set(os.listdir(pdir)) if os.path.isdir(pdir) else set()
+
+            for ver, payload in (
+                ("26.04~beta1.1", "v11"),
+                ("26.04~beta1.2", "v12"),
+                ("26.04~beta1.3", "v13"),
+            ):
+                src_dir = os.path.join(d, f"debs-{payload}")
+                make_deb(src_dir, "nfua-ret3", ver, payload)
+                release.build_apt_repo(src_dir, apt_dir, sign=False)
+
+            self.assertEqual(indexed_versions(), {"26.04~beta1.1", "26.04~beta1.2", "26.04~beta1.3"})
+            self.assertEqual(
+                pool_files(),
+                {
+                    "nfua-ret3_26.04~beta1.1_all.deb",
+                    "nfua-ret3_26.04~beta1.2_all.deb",
+                    "nfua-ret3_26.04~beta1.3_all.deb",
+                },
+            )
+
+            # Publishing a 4th version retains the 3 newest and evicts the oldest (beta1.1)
+            src_v14 = os.path.join(d, "debs-v14")
+            make_deb(src_v14, "nfua-ret3", "26.04~beta1.4", "v14")
+            release.build_apt_repo(src_v14, apt_dir, sign=False)
+            self.assertEqual(indexed_versions(), {"26.04~beta1.2", "26.04~beta1.3", "26.04~beta1.4"})
+            self.assertEqual(
+                pool_files(),
+                {
+                    "nfua-ret3_26.04~beta1.2_all.deb",
+                    "nfua-ret3_26.04~beta1.3_all.deb",
+                    "nfua-ret3_26.04~beta1.4_all.deb",
+                },
+            )
+
+    def test_upgrade_beta12_to_13_script_and_cli_validation(self):
+        import stat
+        import subprocess
+        import tempfile
+        up_sh = os.path.join(REPO, "tests", "upgrade-beta1.2-to-1.3.sh")
+        self.assertTrue(os.path.isfile(up_sh), "tests/upgrade-beta1.2-to-1.3.sh must exist")
+        self.assertTrue(os.access(up_sh, os.X_OK), "tests/upgrade-beta1.2-to-1.3.sh must be executable")
+        self.assertEqual(stat.S_IMODE(os.stat(up_sh).st_mode) & 0o111, 0o111)
+        subprocess.run(["bash", "-n", up_sh], check=True)
+        subprocess.run(["sh", "-n", up_sh], check=True)
+        with open(up_sh, encoding="utf-8") as f:
+            txt = f.read()
+        for tok in (
+            "beta1.2-baseline/nfua-os-beta1.2-amd64.iso",
+            "$B/out/apt",
+            "--click 120:655,331",
+            "10.0.2.2:",
+            "Pin-Priority: 50",
+            "UPGRADE_RC=0:0",
+            r"nfua-os-desktop 26\.04~beta1\.3",
+            r"nfua-release 26\.04~beta1\.3",
+            r"nfua-keyring 26\.04~beta1\.3",
+            r"python3-nfua-common 0\.2\.54",
+            r"nfua-session 0\.1\.4",
+            "AUDIT=0 HOLD=0 BADPKG=0",
+            "FAILED_UNITS=0",
+            "LIGHTDM=active",
+            "ROOT=0:0:755",
+            "Enabled: yes",
+        ):
+            self.assertIn(tok, txt, tok)
+        r_help = subprocess.run([up_sh, "--help"], capture_output=True, text=True)
+        self.assertEqual(r_help.returncode, 0)
+        self.assertIn("--disk-gb", r_help.stdout)
+        r_small = subprocess.run([up_sh, "--disk-gb", "19"], capture_output=True, text=True)
+        self.assertEqual(r_small.returncode, 2)
+        self.assertIn(">= 20 GB", r_small.stderr)
+        with tempfile.TemporaryDirectory(dir=paths.build_dir()) as d:
+            r_20 = subprocess.run(
+                [up_sh, "--disk-gb", "20", "--iso", os.path.join(d, "nope.iso")],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_20.returncode, 2)
+            self.assertIn("missing Beta 1.2 ISO", r_20.stderr)
 
 
 if __name__ == "__main__":

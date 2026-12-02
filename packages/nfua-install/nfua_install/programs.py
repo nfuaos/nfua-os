@@ -81,20 +81,42 @@ def problems(data):
                     out.append("%s: %s is not https on its own hosts" % (i, u))
             if not names.valid_package(r.get("package", "")):
                 out.append("%s: deb route needs the package name inside the file" % i)
+            aliases = r.get("package_aliases")
+            if aliases is not None and (not isinstance(aliases, list) or
+                                        not all(names.valid_package(a or "") for a in aliases)):
+                out.append("%s: package_aliases must be valid package names" % i)
             if not r.get("source"):
                 out.append("%s: say whether it adds an update source" % i)
-            v = r.get("version")
-            if v is not None and not (v.get("from") == "json" and v.get("key") and r.get("digest") or
-                                      v.get("from") == "redirect" and "(" in v.get("pattern", "")):
-                out.append("%s: version is json (with a digest api) or redirect with a pattern" % i)
             d = r.get("digest")
+            v = r.get("version")
+            if v is not None and not (v.get("from") == "json" and v.get("key") and d or
+                                      v.get("from") == "redirect" and "(" in v.get("pattern", "") or
+                                      v.get("from") == "github-release" and d and d.get("kind") == "github-release"):
+                out.append("%s: version is json (with a digest api), github-release or redirect with a pattern" % i)
             sg = r.get("signature")
             if sg is not None and (sg.get("kind") != "dpkg-sig" or urlparse(sg.get("key_url", "")).scheme != "https"
                                    or urlparse(sg.get("key_url", "")).hostname not in hosts or
                                    not re.match(r"^[0-9A-F]{40}$", re.sub(r"\s+", "", sg.get("fingerprint", "")))):
                 out.append("%s: signature is dpkg-sig with an https key_url on its hosts and a 40-hex fingerprint" % i)
-            if d is not None and (d.get("kind") != "json-sha256" or not d.get("url_key") or not d.get("sha_key")):
-                out.append("%s: digest is null or json-sha256 with url_key and sha_key" % i)
+            if d is not None:
+                dk = d.get("kind")
+                if dk == "json-sha256":
+                    if not d.get("url_key") or not d.get("sha_key"):
+                        out.append("%s: digest json-sha256 needs url_key and sha_key" % i)
+                elif dk == "github-release":
+                    if not d.get("api"):
+                        out.append("%s: digest github-release needs api" % i)
+                    pat = d.get("asset_pattern")
+                    if pat is not None:
+                        try:
+                            re.compile(pat)
+                        except re.error:
+                            out.append("%s: invalid asset_pattern regex" % i)
+                else:
+                    out.append("%s: digest is null, json-sha256 or github-release" % i)
+        if p.get("badge") is not None and (not isinstance(p["badge"], str) or not p["badge"].strip() or
+                                           len(p["badge"]) > 32):
+            out.append("%s: badge must be a short string" % i)
         if p.get("checked") is not None and not re.match(r"^20[0-9]{2}-[01][0-9]-[0-3][0-9]$", p["checked"]):
             out.append("%s: checked is a date YYYY-MM-DD" % i)
     return out
@@ -169,21 +191,66 @@ def match(text, data=None):
     return [f[2] for f in found]
 
 
+def _call_show(names_, inst=None):
+    from nfua_install import aptread
+    if inst is not None:
+        try:
+            return aptread.show(names_, inst=inst)
+        except TypeError:
+            pass
+    return aptread.show(names_)
+
+
+def route_packages(route):
+    """All package names associated with a route: primary package plus any package_aliases."""
+    r = route or {}
+    out = []
+    if r.get("package"):
+        out.append(r["package"])
+    for a in r.get("package_aliases") or ():
+        if a and a not in out:
+            out.append(a)
+    return out
+
+
 def state(p, show=None, installed=None, flatpak_state=None):
     """What the card and the details show for one entry: {"id", "title", "about", "publisher", "via",
     "badge", "where", "available", "installed", "how", ...}. flatpak_state() -> (on, flathub, installed ids)."""
     from nfua_install import aptread
-    show = show or aptread.show
+    if isinstance(show, dict):
+        _batch = show
+        show_fn = lambda ps, _b=_batch: {k: _b[k] for k in ps if k in _b}
+    elif show is not None:
+        show_fn = show
+    else:
+        show_fn = lambda ps, _i=installed: _call_show(ps, inst=_i)
     r = p["route"]
     st = {"id": p["id"], "title": p["title"], "about": p["about"], "publisher": p["publisher"], "via": r["via"],
-          "badge": BADGE[r["via"]], "available": False, "installed": None, "how": "", "note": p.get("note", ""),
-          "checked": p.get("checked")}
+          "badge": BADGE[r["via"]], "status_badge": p.get("badge") or "", "available": False, "installed": None,
+          "how": "", "note": p.get("note", ""), "checked": p.get("checked")}
+    matched_pkg = r.get("package")
+    d = None
     if r["via"] in ("archive", "deb"):
-        d = show([r["package"]]).get(r["package"])
-        if d is not None and d.get("installed"):
-            st["installed"] = d["installed"]
-        elif installed is not None and r["package"] in installed:
-            st["installed"] = installed[r["package"]].get("version")
+        rpkgs = route_packages(r)
+        shown = show_fn(rpkgs)
+        for pk in rpkgs:
+            cand = shown.get(pk)
+            if cand is not None and cand.get("installed"):
+                st["installed"] = cand["installed"]
+                matched_pkg = pk
+                d = cand
+                break
+            if installed is not None and pk in installed:
+                st["installed"] = installed[pk].get("version")
+                matched_pkg = pk
+                d = cand
+                break
+        if d is None:
+            for pk in rpkgs:
+                if pk in shown:
+                    d = shown[pk]
+                    matched_pkg = pk
+                    break
     if r["via"] == "archive":
         st["package"] = r["package"]
         st["where"] = "From the distribution's archive (package %s)" % r["package"]
@@ -198,7 +265,7 @@ def state(p, show=None, installed=None, flatpak_state=None):
         if r["id"] in have:
             st["installed"] = "Flathub"
         elif r.get("package"):
-            d = show([r["package"]]).get(r["package"])
+            d = show_fn([r["package"]]).get(r["package"])
             if d is not None:
                 if d.get("installed") and not d.get("snap_wrapper"):
                     st["installed"] = d["installed"]
@@ -218,7 +285,7 @@ def state(p, show=None, installed=None, flatpak_state=None):
                          "Turn on Flatpak first (Set up Flatpak... -> Sources & History: the flatpak package, then Add Flathub)."
                          if not on else "Add Flathub first (Set up Flatpak... -> Sources & History).")
     else:
-        st["package"] = r["package"]
+        st["package"] = matched_pkg or r["package"]
         host = urlparse(r["url"]).hostname
         st["where"] = "The maker's own package from %s" % host
         st["url"] = r["url"]
@@ -226,11 +293,16 @@ def state(p, show=None, installed=None, flatpak_state=None):
         st["signature"] = bool(r.get("signature"))
         st["source"] = r["source"]
         if d is not None and not st["installed"]:
-            st["where"] = "From the maker's update source already set up here (package %s)" % r["package"]
+            st["where"] = "From the maker's update source already set up here (package %s)" % st["package"]
             st["via_apt"] = True                          # the maker's own repository is there: plain apt install
         st["available"] = True
+        is_gh = isinstance(r.get("digest"), dict) and r["digest"].get("kind") == "github-release"
         st["how"] = ("The maker signs its package; after the download the signature is checked against the key "
                      "fingerprint the maker publishes." if st["signature"] else
+                     "Downloaded from the maker's official GitHub Releases; its SHA-256 checksum (release digest "
+                     "or SHA256SUMS) is verified before install (refused if missing or mismatched), and the file's "
+                     "package name is checked."
+                     if is_gh else
                      "The maker publishes a checksum; it is checked after the download." if st["digest"] else
                      "The maker publishes no checksum for this file: the download comes only over https from "
                      "the maker's own address, and the file's package name is checked.")
@@ -252,12 +324,33 @@ def flatpak_state():
         return False, False, set()
 
 
-def card(text, data=None, show=None, flatpak_state_=None):
+def card(text, data=None, show=None, installed=None, flatpak_state_=None):
     """[state, ...] for the programs a search means (best first); [] when none."""
     ms = match(text, data)
     if not ms:
         return []
-    return [state(p, show=show, flatpak_state=flatpak_state_ or flatpak_state) for p in ms]
+    from nfua_install import aptread
+    inst_map = installed
+    if show is None:
+        pkgs = sorted({pk for p in ms for pk in route_packages(p.get("route"))})
+        if pkgs:
+            if inst_map is None:
+                inst_map = aptread.installed()
+            batch = _call_show(pkgs, inst=inst_map)
+        else:
+            batch = {}
+        show_fn = lambda ps, _b=batch: {k: _b[k] for k in ps if k in _b}
+    else:
+        show_fn = show
+    fp_cache = []
+    fp_src = flatpak_state_ or flatpak_state
+
+    def fp_once():
+        if not fp_cache:
+            fp_cache.append(fp_src())
+        return fp_cache[0]
+
+    return [state(p, show=show_fn, installed=inst_map, flatpak_state=fp_once) for p in ms]
 
 
 # --------------------------------------------------------------------------- network, only on the user's click
@@ -294,9 +387,12 @@ def _refuse_here():
         raise Problem(why)
 
 
-def _get(url, hosts, method="GET"):
+def _get(url, hosts, method="GET", headers=None):
     _check_url(url, hosts)
-    req = urllib.request.Request(url, method=method, headers={"User-Agent": UA})
+    hdrs = {"User-Agent": UA}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, method=method, headers=hdrs)
     try:
         return _opener(hosts).open(req, timeout=TIMEOUT)
     except Problem:
@@ -307,11 +403,133 @@ def _get(url, hosts, method="GET"):
         raise Problem("the maker's server could not be reached (%s)" % getattr(e, "reason", e))
 
 
+_BAD_ARCH_TOKENS = {
+    "amd64": ("arm64", "aarch64", "armhf", "armel", "riscv64", "ppc64el", "s390x", "i386"),
+    "arm64": ("amd64", "x86_64", "x64", "armhf", "i386"),
+}
+_GOOD_ARCH_TOKENS = {
+    "amd64": ("amd64", "x86_64", "x64", "all"),
+    "arm64": ("arm64", "aarch64", "all"),
+}
+_CHECKSUM_NAMES = frozenset({"sha256sums", "sha256sums.txt", "checksums.txt", "sha256.txt"})
+
+
+def _parse_sha256sums(text, asset_name, allow_bare=False):
+    """Parse a SHA256SUMS or <asset>.sha256 file and return the matching 64-hex digest, or None.
+
+    A bare single-line 64-hex hash is accepted ONLY for per-asset checksum files (allow_bare=True).
+    """
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if allow_bare and len(lines) == 1 and _SHA.match(lines[0].lower()):
+        return lines[0].lower()
+    want_base = os.path.basename(asset_name or "")
+    for line in lines:
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        digest = parts[0].lower()
+        fname = parts[1].lstrip("* ").strip()
+        if _SHA.match(digest) and os.path.basename(fname) == want_base:
+            return digest
+    return None
+
+
+def _pick_github_deb(assets, asset_pattern, arch):
+    pat = re.compile(asset_pattern, re.I) if asset_pattern else re.compile(r"\.deb$", re.I)
+    bad_toks = _BAD_ARCH_TOKENS.get(arch, ())
+    good_toks = _GOOD_ARCH_TOKENS.get(arch, ())
+    candidates = []
+    for a in assets or ():
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get("name") or "")
+        low = name.lower()
+        if not low.endswith(".deb") or not pat.search(name):
+            continue
+        if any(tok in low for tok in bad_toks):
+            continue
+        pref = 2 if any(tok in low for tok in good_toks) else 1
+        candidates.append((pref, name, a))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (-x[0], x[1]))
+    return candidates[0][2]
+
+
+def _github_release(r):
+    """Resolve the newest matching GitHub Releases .deb asset, optional SHA-256 digest, and version."""
+    d = r["digest"]
+    with _get(d["api"], r["hosts"], headers={"Accept": "application/vnd.github+json"}) as resp:
+        try:
+            payload = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+        except ValueError:
+            raise Problem("GitHub release metadata could not be read")
+    items = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
+    arch = _arch()
+    allow_pre = bool(d.get("allow_prerelease", False))
+    non_draft = [rel for rel in items if isinstance(rel, dict) and not rel.get("draft")]
+    ordered = non_draft if allow_pre else (
+        [rel for rel in non_draft if not rel.get("prerelease")] +
+        [rel for rel in non_draft if rel.get("prerelease")]
+    )
+    picked_rel, asset = None, None
+    for rel in ordered:
+        cand = _pick_github_deb(rel.get("assets"), d.get("asset_pattern"), arch)
+        if cand is not None:
+            picked_rel, asset = rel, cand
+            break
+    if not picked_rel or not asset:
+        raise Problem("no compatible .deb package was found in the GitHub releases")
+
+    dl_url = _check_url(asset.get("browser_download_url"), r["hosts"])
+    asset_name = str(asset.get("name") or "")
+    size = int(asset["size"]) if isinstance(asset.get("size"), int) and asset["size"] > 0 else None
+
+    api_sha = None
+    raw_dig = str(asset.get("digest") or "").strip().lower()
+    if raw_dig:
+        if not raw_dig.startswith("sha256:"):
+            raise Problem("the release exposed an unsupported asset digest format")
+        cand_sha = raw_dig[7:]
+        if not _SHA.match(cand_sha):
+            raise Problem("the release exposed an invalid SHA-256 asset digest")
+        api_sha = cand_sha
+
+    file_sha = None
+    assets = picked_rel.get("assets") or []
+    per_asset = next((a for a in assets if str(a.get("name") or "").lower() in (
+        asset_name.lower() + ".sha256", asset_name.lower() + ".sha256sum")), None)
+    sum_asset = per_asset or next((a for a in assets if str(a.get("name") or "").lower() in _CHECKSUM_NAMES), None)
+    if sum_asset is not None:
+        sum_url = _check_url(sum_asset.get("browser_download_url"), r["hosts"])
+        with _get(sum_url, r["hosts"]) as sresp:
+            sum_text = sresp.read(128 * 1024).decode("utf-8", errors="replace")
+        file_sha = _parse_sha256sums(sum_text, asset_name, allow_bare=(per_asset is not None))
+        if not file_sha:
+            raise Problem("the release checksum file %s did not contain a valid SHA-256 for %s" %
+                          (sum_asset.get("name"), asset_name))
+
+    if api_sha and file_sha and api_sha != file_sha:
+        raise Problem("the release checksum file disagrees with the GitHub asset digest")
+    sha = file_sha or api_sha
+    if not sha:
+        raise Problem("the GitHub release did not publish a SHA-256 checksum for %s" % asset_name)
+
+    tag = str(picked_rel.get("tag_name") or "").strip()
+    ver = tag.lstrip("vV")
+    if not re.match(r"^[0-9][0-9A-Za-z.+~-]{0,40}$", ver):
+        ver = None
+    return {"url": dl_url, "sha256": sha, "version": ver, "size": size, "tag": tag, "asset_name": asset_name}
+
+
 def _digest(r):
-    """(download url, sha256 or None): the maker's JSON names both when the entry has a digest."""
+    """(download url, sha256 or None): the maker's JSON or GitHub release names both when the entry has a digest."""
     d = r.get("digest")
     if not d:
         return r["url"], None
+    if d.get("kind") == "github-release":
+        rel = _github_release(r)
+        return rel["url"], rel["sha256"]
     with _get(d["api"], r["hosts"]) as resp:
         try:
             info = json.loads(resp.read(1 << 20).decode("utf-8"))
@@ -331,19 +549,38 @@ def probe(pid, data=None):
     if not p or p["route"]["via"] != "deb":
         raise Problem("not a program with a package file")
     r = p["route"]
-    url, sha = _digest(r)
     size = None
-    try:
-        with _get(url, r["hosts"], method="HEAD") as resp:
-            final = resp.geturl()
-            n = resp.headers.get("Content-Length")
-            size = int(n) if n and n.isdigit() else None
-    except Problem as e:
-        if "not one of the maker's" in str(e):
-            raise
-        final = url                                       # some servers do not answer HEAD: size unknown
-    return {"size": size, "host": urlparse(final).hostname, "digest": sha is not None, "url": url, "sha256": sha,
-            "signature": bool(r.get("signature"))}
+    version = None
+    if isinstance(r.get("digest"), dict) and r["digest"].get("kind") == "github-release":
+        rel = _github_release(r)
+        url, sha, size, version = rel["url"], rel["sha256"], rel["size"], rel["version"]
+        final = url
+        if size is None:
+            try:
+                with _get(url, r["hosts"], method="HEAD") as resp:
+                    final = resp.geturl()
+                    n = resp.headers.get("Content-Length")
+                    size = int(n) if n and n.isdigit() else None
+            except Problem as e:
+                if "not one of the maker's" in str(e):
+                    raise
+                final = url
+    else:
+        url, sha = _digest(r)
+        try:
+            with _get(url, r["hosts"], method="HEAD") as resp:
+                final = resp.geturl()
+                n = resp.headers.get("Content-Length")
+                size = int(n) if n and n.isdigit() else None
+        except Problem as e:
+            if "not one of the maker's" in str(e):
+                raise
+            final = url                                   # some servers do not answer HEAD: size unknown
+    out = {"size": size, "host": urlparse(final).hostname, "digest": sha is not None, "url": url, "sha256": sha,
+           "signature": bool(r.get("signature"))}
+    if version:
+        out["version"] = version
+    return out
 
 
 def downloads_dir():
@@ -405,7 +642,8 @@ def download(pid, data=None, on_progress=None, cancelled=None, folder=None):
         f = debfile.fields(part)
         if not f:
             raise Problem("the downloaded file is not a package")
-        if f.get("Package") != r["package"]:
+        allowed_pkgs = [r["package"]] + list(r.get("package_aliases") or [])
+        if f.get("Package") not in allowed_pkgs:
             raise Problem("the file is the package %r, not %r: it was not kept" % (f.get("Package"), r["package"]))
         if f.get("Architecture") not in ("all", _arch()):
             raise Problem("the package is for %s computers, not this one" % f.get("Architecture"))
@@ -448,6 +686,8 @@ def latest_version(pid, data=None):
     spec = r.get("version")
     if r.get("via") != "deb" or not spec:
         return None
+    if spec["from"] == "github-release":
+        return _github_release(r)["version"]
     if spec["from"] == "json":
         with _get(r["digest"]["api"], r["hosts"]) as resp:
             try:
@@ -500,7 +740,7 @@ def _state_file():
     return os.path.join(d, "maker-updates.json")
 
 
-def saved_updates():
+def saved_updates(data=None):
     """What the last check found: {"checked": time or None, "rows": [...]} (no network)."""
     try:
         with open(_state_file(), encoding="utf-8") as f:
@@ -509,15 +749,28 @@ def saved_updates():
         return {"checked": None, "rows": []}
     from nfua_install import aptread
     inst = aptread.installed()
+    try:
+        pdata = data or load()
+    except (OSError, ValueError):
+        pdata = {"programs": []}
+    by_id = {p["id"]: p for p in pdata.get("programs", [])}
     rows = []
     for r in d.get("rows", []):
         have = (inst.get(r["package"]) or {}).get("version")
+        matched_pkg = r["package"]
+        if not have and r.get("id") in by_id:
+            for pk in route_packages(by_id[r["id"]].get("route")):
+                if pk in inst:
+                    have = inst[pk].get("version")
+                    matched_pkg = pk
+                    break
         if not have:
             continue                                      # removed meanwhile
+        row_out = dict(r, package=matched_pkg)
         if r.get("new") is None:
-            rows.append(dict(r, installed=have))          # can't check: shown as such
+            rows.append(dict(row_out, installed=have))    # can't check: shown as such
         elif newer(have, r["new"]):
-            rows.append(r)                                # an update installed meanwhile drops out
+            rows.append(row_out)                          # an update installed meanwhile drops out
     return {"checked": d.get("checked"), "rows": rows, "problems": d.get("problems", [])}
 
 
@@ -536,13 +789,18 @@ def check_updates(data=None, latest=None):
         r = p["route"]
         if r.get("via") != "deb" or not r.get("version"):
             continue
-        have = (inst.get(r["package"]) or {}).get("version")
+        have, have_pkg = None, None
+        for pk in route_packages(r):
+            v_inst = (inst.get(pk) or {}).get("version")
+            if v_inst:
+                have, have_pkg = v_inst, pk
+                break
         if not have:
             continue
-        d = aptread.show([r["package"]]).get(r["package"])
+        d = aptread.show([have_pkg]).get(have_pkg)
         if d and d.get("version") and d["version"] != have:
             continue                                      # apt knows a newer one: the normal updates list has it
-        base = {"id": p["id"], "title": p["title"], "package": r["package"], "installed": have}
+        base = {"id": p["id"], "title": p["title"], "package": have_pkg, "installed": have}
         try:
             v = latest(p["id"])
         except Problem as e:

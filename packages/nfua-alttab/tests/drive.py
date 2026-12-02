@@ -2241,11 +2241,159 @@ def sec_lock():
     wait(lambda: status().get("grab") and (status().get("lockwatch") or {}).get("lock_screen_signal"), 5)
 
 
+def sec_grableak():
+    """R24 regression: X errors, vanished target windows, sticky cancel, empty workspace, and Task View
+    close must never leave an active XGrabKeyboard held while open=false, shown=false."""
+    print("grab leak regression (R24)")
+
+    def raw_grab_rc(conn):
+        rc = xmod._x.XGrabKeyboard(conn.d, conn.root, 0, 1, 1, 0)
+        if rc == 0:
+            xmod._x.XUngrabKeyboard(conn.d, 0)
+            conn.sync()
+        return rc
+
+    x2 = xmod.X()
+    try:
+        # 1. BadWindow X error on grab_keyboard(win) falls back cleanly to root and ungrab frees immediately
+        libx = ctypes.CDLL(ctypes.util.find_library("X11"))
+        libx.XCreateSimpleWindow.restype = ctypes.c_ulong
+        libx.XCreateSimpleWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                                             ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong]
+        libx.XDestroyWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        dead = libx.XCreateSimpleWindow(X.d, X.root, 0, 0, 50, 50, 0, 0, 0)
+        libx.XDestroyWindow(X.d, dead)
+        X.sync()
+        err0 = xmod.X.errors
+        ok_bad = X.grab_keyboard(0, dead)
+        err_bumped = xmod.X.errors > err0
+        busy_rc = raw_grab_rc(x2)
+        X.ungrab_keyboard()
+        free_rc = raw_grab_rc(x2)
+        check("R24 BadWindow grab_keyboard falls back to root and ungrab releases (rc==0)",
+              ok_bad and err_bumped and X.grab_window == 0 and busy_rc == 1 and free_rc == 0,
+              str((ok_bad, err_bumped, busy_rc, free_rc)))
+
+        # 2. Target window vanishes mid-Alt+Tab grab -> commit/close immediately frees keyboard
+        wins = base_windows()
+        p_van, [w_van] = fakewin(1, "--size", "800x600")
+        activate(w_van)
+        activate(wins[0])
+        check("R24 vanish mid-Alt+Tab: panel opens", open_panel())
+        check("R24 vanish mid-Alt+Tab: daemon holds grab while open", raw_grab_rc(x2) == 1)
+        p_van.kill()
+        p_van.wait(5)
+        if p_van in procs:
+            procs.remove(p_van)
+        wait(lambda: w_van not in clients(), 3)
+        key("Alt_L", False)
+        check("R24 vanish mid-Alt+Tab: switcher closes",
+              bool(wait(lambda: not status().get("open") and not status().get("shown"), 2)),
+              str(status()))
+        st = status()
+        rc = raw_grab_rc(x2)
+        check("R24 vanish mid-Alt+Tab: another X11 client XGrabKeyboard rc==0 (not AlreadyGrabbed)",
+              rc == 0 and st.get("keyboard_grabbed") is False, str((rc, st.get("keyboard_grabbed"))))
+
+        # 3. Quick tap with target window vanishing before release -> grab released immediately
+        p_qt, [w_qt] = fakewin(1, "--size", "800x600")
+        activate(w_qt)
+        activate(wins[0])
+        key("Alt_L", True)
+        tap("Tab", 0.01)
+        p_qt.kill()
+        p_qt.wait(5)
+        if p_qt in procs:
+            procs.remove(p_qt)
+        key("Alt_L", False)
+        check("R24 quick-tap vanish: switcher closes",
+              bool(wait(lambda: not status().get("open") and not status().get("shown"), 2)),
+              str(status()))
+        st = status()
+        rc = raw_grab_rc(x2)
+        check("R24 quick-tap vanish: another X11 client XGrabKeyboard rc==0",
+              rc == 0 and st.get("keyboard_grabbed") is False, str((rc, st.get("keyboard_grabbed"))))
+
+        # 4. Sticky Ctrl+Alt+Tab + window vanishes + Esc cancel -> grab released immediately
+        p_st, [w_st] = fakewin(1, "--size", "800x600")
+        activate(w_st)
+        check("R24 sticky cancel: sticky switcher opens", open_panel(ctrl=True))
+        key("Alt_L", False)
+        key("Control_L", False)
+        time.sleep(0.08)
+        check("R24 sticky cancel: daemon holds grab while open", raw_grab_rc(x2) == 1)
+        p_st.kill()
+        p_st.wait(5)
+        if p_st in procs:
+            procs.remove(p_st)
+        wait(lambda: w_st not in clients(), 3)
+        tap("Escape")
+        check("R24 sticky cancel: switcher closes on Esc",
+              bool(wait(lambda: not status().get("open") and not status().get("shown"), 2)),
+              str(status()))
+        st = status()
+        rc = raw_grab_rc(x2)
+        check("R24 sticky cancel: another X11 client XGrabKeyboard rc==0",
+              rc == 0 and st.get("keyboard_grabbed") is False, str((rc, st.get("keyboard_grabbed"))))
+
+        # 5. All windows vanish mid-sticky -> auto-cancel + 0-window Alt+Tab passive grab release
+        if "proc" in BASE:
+            stop(BASE.pop("proc"))
+            BASE.pop("xids", None)
+        wait(lambda: len(clients()) == 0, 5)
+        p_last, [w_last] = fakewin(1, "--size", "800x600")
+        activate(w_last)
+        check("R24 all-vanish sticky: opens with 1 window", open_panel(ctrl=True))
+        key("Alt_L", False)
+        key("Control_L", False)
+        time.sleep(0.08)
+        check("R24 all-vanish sticky: daemon holds grab while open", raw_grab_rc(x2) == 1)
+        p_last.kill()
+        p_last.wait(5)
+        if p_last in procs:
+            procs.remove(p_last)
+        check("R24 all-vanish sticky: switcher auto-cancels when last window dies",
+              bool(wait(lambda: not status().get("open") and not status().get("shown"), 3)),
+              str(status()))
+        st = status()
+        rc = raw_grab_rc(x2)
+        check("R24 all-vanish sticky: another X11 client XGrabKeyboard rc==0",
+              rc == 0 and st.get("keyboard_grabbed") is False, str((rc, st.get("keyboard_grabbed"))))
+
+        # With 0 windows, passive Alt+Tab fires and begin() returns early -> must explicitly
+        # release the passive grab even while Alt_L + Tab are still held down
+        key("Alt_L", True)
+        key("Tab", True)
+        try:
+            rc_held = wait(lambda: raw_grab_rc(x2) == 0, 2)
+            st = status()
+            check("R24 0-window Alt+Tab (while Alt+Tab held): open=False and XGrabKeyboard rc==0",
+                  bool(rc_held) and not st.get("open") and st.get("keyboard_grabbed") is False,
+                  str((rc_held, st.get("open"), st.get("keyboard_grabbed"))))
+        finally:
+            key("Tab", False)
+            key("Alt_L", False)
+
+        # 6. Task View open + Esc close -> grab released immediately
+        base_windows()
+        check("R24 Task View: opens", bool(tv_open_cmd()) and tv().get("grabbed") is True, str(tv()))
+        check("R24 Task View: daemon holds grab while open", raw_grab_rc(x2) == 1)
+        tap("Escape")
+        check("R24 Task View: closes on Esc", bool(wait(lambda: not tv().get("open"), 2)), str(tv()))
+        st = status()
+        rc = raw_grab_rc(x2)
+        check("R24 Task View: another X11 client XGrabKeyboard rc==0",
+              rc == 0 and st.get("keyboard_grabbed") is False, str((rc, st.get("keyboard_grabbed"))))
+    finally:
+        release_all()
+        x2.close()
+
+
 SECTIONS = [("install", sec_install), ("rename", sec_rename), ("quicktap", sec_quicktap), ("stepping", sec_stepping),
             ("mouse", sec_mouse), ("minimized", sec_minimized), ("live", sec_live), ("many", sec_many),
             ("filter", sec_filter), ("fullscreen", sec_fullscreen), ("thumberr", sec_thumberr),
             ("layouts", sec_layouts), ("sticky", sec_sticky), ("snap", sec_snap), ("taskview", sec_taskview), ("scales", sec_scales), ("edges", sec_edges),
-            ("idle", sec_idle), ("grabheld", sec_grabheld), ("lock", sec_lock),
+            ("idle", sec_idle), ("grabheld", sec_grabheld), ("lock", sec_lock), ("grableak", sec_grableak),
             ("restart", sec_restart), ("wmrestart", sec_wmrestart), ("undo", sec_undo)]
 
 

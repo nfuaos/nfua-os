@@ -165,7 +165,7 @@ def write_setting(text):
         f.write(text)
 
 
-TODAY_SH = "export QT_SCREEN_SCALE_FACTORS='2;2;2;2;2;2;2;2'\nexport XCURSOR_SIZE=64\n"    # 0.2.37: once per screen slot (was =2); 0.2.40: 64 (was 60)
+TODAY_SH = "export QT_SCREEN_SCALE_FACTORS='2;2;2;2;2;2;2;2'\nexport XCURSOR_SIZE=64\nexport WINIT_X11_SCALE_FACTOR=2\n"    # 0.2.37: once per screen slot (was =2); 0.2.40: 64 (was 60); 0.2.54: WINIT_X11_SCALE_FACTOR
 
 # ---- 0. (0.2.40) the files of 2026-11-16 (cursor 60) at S = 2: the one change of the first sign-in
 t.eq(FIRST_PLAN["differs_in_files"], {"xsettings:/Gtk/CursorThemeSize": ("int", "64")},
@@ -197,7 +197,7 @@ t.ok(not os.path.exists(st), "S=2: no state file written")
 shutil.copytree("/usr/share/themes/Default/xfwm4", os.path.join(STANDIN, "xfwm4"))
 write_setting('{"scale": 1}')
 rc, out = sh()
-t.eq((rc, out), (0, "export QT_SCREEN_SCALE_FACTORS='1;1;1;1;1;1;1;1'\nexport XCURSOR_SIZE=32\n"), "S=1: the exports")
+t.eq((rc, out), (0, "export QT_SCREEN_SCALE_FACTORS='1;1;1;1;1;1;1;1'\nexport XCURSOR_SIZE=32\nexport WINIT_X11_SCALE_FACTOR=1\n"), "S=1: the exports")
 t.ok(len(calls()) > 0, "S=1: xfconf contacted (a change is due)", len(calls()))
 DPI0 = q("xsettings", "/Xft/DPI")       # today: an empty property in the file = the system default through xfconf
 t.eq((q("xsettings", "/Gdk/WindowScalingFactor"), q("xsettings", "/Gtk/CursorThemeSize"), q("xfwm4", "/general/theme"),
@@ -308,7 +308,7 @@ t.ok(SEED in signin.our_bases() and signin.is_our_theme(SEED + "-150") and signi
 # ---- 5. 1.5 (stage 2, library only): DPI written, then put back
 write_setting('{"scale": 1.5}')
 rc, out = sh()
-t.eq((rc, out), (0, "export QT_SCREEN_SCALE_FACTORS='1.5;1.5;1.5;1.5;1.5;1.5;1.5;1.5'\nexport XCURSOR_SIZE=48\nexport QT_FONT_DPI=96\n"), "S=1.5: the exports")
+t.eq((rc, out), (0, "export QT_SCREEN_SCALE_FACTORS='1.5;1.5;1.5;1.5;1.5;1.5;1.5;1.5'\nexport XCURSOR_SIZE=48\nexport WINIT_X11_SCALE_FACTOR=1.5\nexport QT_FONT_DPI=96\n"), "S=1.5: the exports")
 t.eq((q("xsettings", "/Gdk/WindowScalingFactor"), q("xsettings", "/Xft/DPI")), ("1", "144"),
      "S=1.5: factor 1, /Xft/DPI 144 dpi")
 t.eq(json.load(open(st)).get("dpi_before"), ["empty", None], "the DPI before the first write is saved (an empty property)")
@@ -337,7 +337,7 @@ sh()
 write_setting('{"scale": 1}')
 t0 = time.time()
 rc, out = sh({"XFCONF_HANG": "1"})
-t.eq((rc, out), (0, "export QT_SCREEN_SCALE_FACTORS='1;1;1;1;1;1;1;1'\nexport XCURSOR_SIZE=32\n"),
+t.eq((rc, out), (0, "export QT_SCREEN_SCALE_FACTORS='1;1;1;1;1;1;1;1'\nexport XCURSOR_SIZE=32\nexport WINIT_X11_SCALE_FACTOR=1\n"),
      "a hanging xfconf: --sh still emits scale exports (M-112)", rc)
 t.ok(time.time() - t0 < 12, "and gives up in about 8 s", round(time.time() - t0, 1))
 write_setting('{"scale": 2}')

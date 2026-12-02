@@ -62,7 +62,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 st = json.load(open(os.path.join(D, 'dark-status.json')))
 x, y, w, h = st['rect']
 s = w / 407.0                                   # device px per logical px
-pane = (round(x + 4 * s) + 2, round(y + 4 * s) + 2, round(x + (4 + 250) * s) - 2, round(y + (4 + 436) * s) - 2)
+pane = (round(x + 4 * s) + 2, round(y + 4 * s) + 2, round(x + (4 + 250) * s) - 2, round(y + h - 3 * s) - 2)
 text_col = (pane[0] + round(34 * s), pane[1], pane[2] - round(20 * s), pane[3] - round(40 * s))   # right of the icons, above the search line
 search = (pane[0], pane[3] - round(36 * s), pane[2], pane[3])
 say(st.get('left_look') == 'dark' and st.get('theme') == 'dark', 'dark shell + follow: left_look dark', (st.get('left_look'), st.get('theme')))
