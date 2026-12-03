@@ -4,13 +4,13 @@
   <img src="docs/assets/hero-banner.png" alt="NFUA OS — Pure-Rust Gaming Linux Desktop" width="100%">
 </a>
 
-### Pure-Rust desktop shell &amp; 86 built-in apps on uncomposited X11 — up to **10× faster** launches, **0.69 GB idle RAM** (**0.8 GB** with 16 apps open), built-in live wallpapers, and **Day 1 Fortnite Linux Beta** (1-click Epic Games Store).
+### 100% Xfce-free Pure-Rust desktop OS (`nfua-wm` + `nfua-sessiond` + `nfua-helperd` + 86 built-in apps) on uncomposited X11 — up to **10× faster** launches, **0.69 GB idle RAM**, built-in live wallpapers, and **Day 1 Fortnite Linux Beta** (1-click Epic Games Store + 4 EAC v2 kernel flags).
 
-**[Website &amp; Downloads](https://nfuaos.org)** · **[Pure-Rust Shell Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Patch Notes](https://nfuaos.org/patches#beta-2.0)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
+**[Website &amp; Downloads](https://nfuaos.org)** · **[Pure-Rust Shell Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Patch Notes](https://nfuaos.org/patches#beta-3.0)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
 [![Release](https://img.shields.io/github/v/release/nfuaos/nfua-os?label=release&style=flat-square&color=1f6feb)](https://github.com/nfuaos/nfua-os/releases/latest)
-[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%202.0-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-2.0)
-[![Rust Shell](https://img.shields.io/badge/shell-Pure%20Rust%20(nfua--shell--rs)-f97316?style=flat-square)](https://github.com/nfuaos/nfua-shell-rs)
+[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%203.0-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-3.0)
+[![Rust Shell](https://img.shields.io/badge/stack-100%25%20Pure%20Rust%20%28Zero%20Xfce%29-f97316?style=flat-square)](https://github.com/nfuaos/nfua-shell-rs)
 [![License](https://img.shields.io/badge/license-Unlicense%20%2F%20GPL--2.0-2ea043?style=flat-square)](LICENSE)
 [![Base](https://img.shields.io/badge/base-Ubuntu%2026.04%20LTS-e95420?style=flat-square)](https://ubuntu.com)
 [![Desktop](https://img.shields.io/badge/desktop-Pure--Rust%20%2F%20X11-00a8e8?style=flat-square)](https://nfuaos.org/inside)
@@ -25,7 +25,7 @@
 </div>
 
 > [!IMPORTANT]
-> **NFUA OS 26.04 Beta 2.0 (Pure-Rust Desktop Rewrite)** is now live ([read the visual Patch Notes](https://nfuaos.org/patches#beta-2.0)). The entire desktop shell &amp; 85 applets have been rewritten in Pure Rust ([`nfuaos/nfua-shell-rs`](https://github.com/nfuaos/nfua-shell-rs)). A clean install is recommended; **Beta 1.3** (the final Pure-Python baseline) stays permanently archived. Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or drop by [Discord](https://nfuaos.org/discord).
+> **NFUA OS 26.04 Beta 3.0 (100% Xfce-Free Pure-Rust Desktop)** is now live ([read the visual Patch Notes](https://nfuaos.org/patches#beta-3.0)). Every piece of the desktop — window manager (`nfua-wm`), session supervisor (`nfua-sessiond`), 11/11 root Polkit helpers (`nfua-helperd`), and the entire shell (`nfua-shell-rs`) — is now 100% Pure Rust with zero Xfce packages shipped. **Beta 2.0** and **Beta 1.3** stay permanently archived. Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or drop by [Discord](https://nfuaos.org/discord).
 
 ---
 
@@ -50,7 +50,7 @@ In **Beta 2.0**, the entire desktop shell and everyday apps were rewritten from 
 | **16 GB Desktop Box (1080p)** | NFUA Shell Only True PSS | `661.3 MB` | **`114.3 MB`** (`0` NFUA Python) | **`5.8×` less True PSS** |
 | **App Startup Latency** | Cold-open shell applets &amp; tools | ~250–600 ms (Python/Qt import) | **~25–60 ms (native ELF)** | **Up to `10×` faster** |
 
-> **Transparency note:** "Pure-Rust" covers the desktop shell, session daemons, and 85 user-facing applets (`nfua-shell-rs`). Python remains installed for the 13 privileged D-Bus polkit system helpers under `io.github.nfuaos.*` — do not remove Python.
+> **Beta 3.0 architecture note:** Beta 3.0 completes the Pure-Rust transition by replacing all remaining Xfce components (`xfwm4`, `xfce4-session`, `xfce4-settings`, `xfconf`, `xfce4-terminal`) and all 11+ privileged root D-Bus Polkit helpers with native Rust binaries (`nfua-wm`, `nfua-sessiond`, `nfua-helperd`, and `nfua-shell-bin`). Zero Xfce packages and zero NFUA Python daemons run at boot.
 
 ---
 
@@ -107,14 +107,14 @@ In **Beta 2.0**, the entire desktop shell and everyday apps were rewritten from 
 
 ---
 
-## Two Signed ISO Editions (Beta 2.0)
+## Two Signed ISO Editions (Beta 3.0)
 
 Download official, GPG-signed ISOs from **[nfuaos.org](https://nfuaos.org/#download)** or the **[GitHub Latest Release](https://github.com/nfuaos/nfua-os/releases/latest)**:
 
 | Edition | Filename | Size | SHA-256 | Best For |
 | :--- | :--- | :---: | :--- | :--- |
-| **NVIDIA Edition** | [`nfua-os-nvidia-26.04-beta2.0-amd64.iso`](https://dl.nfuaos.org/beta2.0/nfua-os-nvidia-26.04-beta2.0-amd64.iso) | `2.20 GB` | `d30eff6d6b7845bb77932be9b6d13c181fd007e625fb798eb50a4011fc378499` | NVIDIA GTX 16 / RTX 20–50 — ships with Canonical-signed `nvidia-driver-595-open` (Secure Boot ready), 32-bit Vulkan/Steam libs, and GPU power-cap support |
-| **Standard Edition** | [`nfua-os-26.04-beta2.0-amd64.iso`](https://dl.nfuaos.org/beta2.0/nfua-os-26.04-beta2.0-amd64.iso) | `1.87 GB` | `83c029e46a1935b997861aca30659929677061f5d422507ce02ddb324e9fc06b` | AMD Radeon, Intel Iris Xe / Arc, GTX 10 &amp; older GPUs, laptops, and VMs — open-source Mesa / Vulkan drivers |
+| **NVIDIA Edition** | [`nfua-os-nvidia-26.04-beta3.0-amd64.iso`](https://dl.nfuaos.org/beta3.0/nfua-os-nvidia-26.04-beta3.0-amd64.iso) | `2.20 GB` | `b2dbe4e343e987e22849f443a0eaf8fb59e2331751ddbfa97bbf197d3e162b1a` | NVIDIA GTX 16 / RTX 20–50 — ships with Canonical-signed `nvidia-driver-595-open` (Secure Boot ready), 32-bit Vulkan/Steam libs, 4 EAC v2 GRUB flags, and GPU power-cap support |
+| **Standard Edition** | [`nfua-os-26.04-beta3.0-amd64.iso`](https://dl.nfuaos.org/beta3.0/nfua-os-26.04-beta3.0-amd64.iso) | `1.87 GB` | `b943b7be2ae5e97cec11110cda45d7db8f424ca8845276674235279704c4d06a` | AMD Radeon, Intel Iris Xe / Arc, GTX 10 &amp; older GPUs, laptops, and VMs — open-source Mesa / Vulkan drivers |
 
 ---
 
@@ -137,13 +137,13 @@ Tested a game, anti-cheat title, or GPU configuration? Share it in [Issues](http
 
 Checked December 2026. If any detail below becomes outdated, [open an issue](https://github.com/nfuaos/nfua-os/issues) and we'll update it.
 
-| | **NFUA OS (Beta 2.0)** | **CachyOS** | **Bazzite** | **Linux Mint** |
+| | **NFUA OS (Beta 3.0)** | **CachyOS** | **Bazzite** | **Linux Mint** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Base** | Ubuntu 26.04 LTS | Arch (rolling) | Fedora Atomic (immutable) | Ubuntu LTS |
-| **Display Stack** | **Pure-Rust Shell** + Xfce WM + **X11** (compositor off by default) | KDE / GNOME / Wayland | KDE / GNOME / Wayland | Cinnamon / Xfce / MATE |
+| **Display Stack** | **100% Xfce-Free Pure-Rust** (`nfua-wm` + `nfua-sessiond` + `nfua-shell-rs`) on uncomposited **X11** | KDE / GNOME / Wayland | KDE / GNOME / Wayland | Cinnamon / Xfce / MATE |
 | **Idle RAM (4 GB Laptop)** | **`0.69 GB`** (`0.8 GB` w/ 16 apps open) | ~1.2–1.6 GB | ~1.5–2.0 GB | ~0.9–1.2 GB |
-| **Desktop Experience** | 86 built-in apps (85 Pure-Rust applets in one ~43 MB binary), Classic &amp; Modern UI, live wallpapers | Upstream DE + gaming tweaks | Steam Deck / console-first | Classic Linux desktop |
-| **Gaming &amp; Anti-Cheat** | 1-click Steam &amp; **Epic Games / Fortnite Beta** (Secure Boot EAC v2 ready), Game Mode (`Win+G`), `Alt+Z` HUD, `linux-gamecapture` | Custom kernels, schedulers, gaming meta-package | Gamescope session, pre-tuned Steam/Proton | General purpose (manual gaming setup) |
+| **Desktop Experience** | 86 built-in Pure-Rust apps + native WM (`nfua-wm`) + OS-wide `AppStarting` cursor + Classic &amp; Modern UI + live wallpapers | Upstream DE + gaming tweaks | Steam Deck / console-first | Classic Linux desktop |
+| **Gaming &amp; Anti-Cheat** | 1-click seamless Steam (`GE-Proton10-34`) &amp; **Epic Games / Fortnite Beta** (Secure Boot + 4 EAC v2 flags + GPU auto-fix), Game Mode (`Win+G`), `Alt+Z` HUD, `linux-gamecapture` | Custom kernels, schedulers, gaming meta-package | Gamescope session, pre-tuned Steam/Proton | General purpose (manual gaming setup) |
 | **Built-in Benchmark** | **NFUA-IDX v3.0** (6-channel ELO + web leaderboard) | None built-in | None built-in | None built-in |
 | **Target User** | Competitive PC gamers &amp; speed-obsessed power users | Arch tinkerers chasing rolling updates | Handhelds, HTPCs, immutable Fedora users | General desktop beginners |
 
@@ -151,8 +151,8 @@ Checked December 2026. If any detail below becomes outdated, [open an issue](htt
 
 ## What's Inside (86 Built-In Apps &amp; Services)
 
-- **Pure-Rust Shell &amp; 85 Applets ([`nfuaos/nfua-shell-rs`](https://github.com/nfuaos/nfua-shell-rs)):** Single stripped ~43 MB multi-call binary (`/usr/lib/nfua-os/nfua-shell-bin`) powering the entire desktop — Taskbar, Start Menu, Desktop + Live Wallpapers, File Explorer, Copy Progress, File Dialog, Alt+Tab, Action Center, Instant Search, Run Box, Clipboard, OSD, Fullscreen `Ctrl+Alt+Del`, Lockscreen, Login Greeter, Task Manager, Settings, App Installer, Welcome, PDF Viewer, Voice Recorder, Paint, Photo Viewer, Notepad, Calculator, Clock, Sticky Notes, Terminal, Studio, Game Mode, Game Library, Presets Wheel, `Alt+Z` Overlay, NFUA-IDX Benchmark, Keybinder, Device Manager, Disk Management, Services, Event Viewer, Task Scheduler, Registry Editor, Computer Management, System Info, Resource Monitor, Firewall, Folder Sharing, User Accounts, System Properties, Power, Sound, Network, Startup, Security, System Restore, Backup, Cleanup, Health Check, Polkit Agent &amp; more.
-- **Privileged Helpers &amp; Distro Packages (`packages/`):** 13 audited D-Bus polkit system services (`io.github.nfuaos.*`), `linux-gamecapture`, `nfua-iso` builder, `nfua-live`, `nfua-calamares-settings`, `nfua-release`, `nfua-keyring`, `nfua-os-desktop`, and `nfua-os-nvidia`.
+- **Pure-Rust Stack (`nfua-wm`, `nfua-sessiond`, `nfua-helperd`, [`nfuaos/nfua-shell-rs`](https://github.com/nfuaos/nfua-shell-rs)):** 100% Xfce-free native X11 window manager (`nfua-wm`, `1.9 MB`), session supervisor (`nfua-sessiond`, `1.0 MB`), 11/11 root Polkit D-Bus daemon (`nfua-helperd`, `2.6 MB`), and single stripped ~44 MB multi-call desktop binary (`/usr/lib/nfua-os/nfua-shell-bin`) powering the entire desktop — Taskbar, Start Menu, Desktop + Live Wallpapers, File Explorer (with inline archive browsing &amp; smart extract), Copy Progress, File Dialog, Alt+Tab, Action Center, Instant Search, Run Box, Clipboard, OSD, Fullscreen `Ctrl+Alt+Del`, Lockscreen, Login Greeter, Task Manager, Settings, App Installer, Welcome, PDF Viewer, Voice Recorder, Paint, Photo Viewer, Notepad, Calculator, Clock, Sticky Notes, Terminal, Studio, Game Mode, Game Library, Presets Wheel, `Alt+Z` Overlay, NFUA-IDX Benchmark, Keybinder, Device Manager, Disk Management, Services, Event Viewer, Task Scheduler, Registry Editor, Computer Management, System Info, Resource Monitor, Firewall, Folder Sharing, User Accounts, System Properties, Power, Sound, Network, Startup, Security, System Restore, Backup, Cleanup, Health Check, Polkit Agent &amp; more.
+- **Distro Packages &amp; Builder (`packages/`):** `linux-gamecapture`, `nfua-scroll` (with default game exclusions), `nfua-iso` reproducible dual-ISO builder, `nfua-live`, `nfua-calamares-settings`, `nfua-release`, `nfua-keyring`, `nfua-os-desktop`, and `nfua-os-nvidia`.
 
 ---
 
@@ -172,12 +172,12 @@ Checked December 2026. If any detail below becomes outdated, [open an issue](htt
 
 ### 1. Download &amp; Verify GPG + SHA-256
 
-Download `SHA256SUMS`, `SHA256SUMS.asc`, and `NFUA-RELEASE-KEY.asc` from [`release/`](release/), the [GitHub Release](https://github.com/nfuaos/nfua-os/releases/latest), or `https://dl.nfuaos.org/beta2.0/`:
+Download `SHA256SUMS`, `SHA256SUMS.asc`, and `NFUA-RELEASE-KEY.asc` from [`release/`](release/), the [GitHub Release](https://github.com/nfuaos/nfua-os/releases/latest), or `https://dl.nfuaos.org/beta3.0/`:
 
 ```bash
-curl -LO https://dl.nfuaos.org/beta2.0/NFUA-RELEASE-KEY.asc
-curl -LO https://dl.nfuaos.org/beta2.0/SHA256SUMS
-curl -LO https://dl.nfuaos.org/beta2.0/SHA256SUMS.asc
+curl -LO https://dl.nfuaos.org/beta3.0/NFUA-RELEASE-KEY.asc
+curl -LO https://dl.nfuaos.org/beta3.0/SHA256SUMS
+curl -LO https://dl.nfuaos.org/beta3.0/SHA256SUMS.asc
 gpg --import NFUA-RELEASE-KEY.asc
 # Expected offline primary key fingerprint:
 # DEF0 17D6 768B 0C7F 5D27 7037 815B 6BD8 8CD3 15D2
@@ -191,7 +191,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 - **Rufus** or **balenaEtcher** on Windows / macOS
 - **Linux CLI** (replace `/dev/sdX` with your USB device):
   ```bash
-  sudo dd if=nfua-os-nvidia-26.04-beta2.0-amd64.iso of=/dev/sdX bs=4M status=progress oflag=sync
+  sudo dd if=nfua-os-nvidia-26.04-beta3.0-amd64.iso of=/dev/sdX bs=4M status=progress oflag=sync
   ```
 
 Updates are always **manual** — NFUA OS never silently reboots or forces background upgrades while you play.
