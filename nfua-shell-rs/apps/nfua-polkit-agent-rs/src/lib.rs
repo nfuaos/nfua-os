@@ -1,0 +1,1792 @@
+//! `nfua-polkit-agent-rs`: Native drop-in Rust `org.freedesktop.PolicyKit1.AuthenticationAgent`.
+//!
+//! 1:1 visual and behavioral parity with `nfua-polkit-agent`:
+//! - Native `zbus` `org.freedesktop.PolicyKit1.AuthenticationAgent` exported at
+//!   `/org/nfua/PolicyKit1/AuthenticationAgent` with Authority registration and sender validation.
+//! - Standard Polkit helper backend (`/run/polkit/agent-helper.socket` +
+//!   `/usr/lib/polkit-1/polkit-agent-helper-1`) with volatile secret zeroization.
+//! - Zero-flicker X11 MIT-SHM dialog at 100%–200% HiDPI with `window_geom` always-on-top,
+//!   HiDPI themed `xcursor`, live XKB layout pill & Caps Lock warning, and `< 4 MB` idle RSS.
+
+mod agent;
+mod classify;
+mod helper;
+mod icons;
+mod kbd;
+mod secret;
+mod ui;
+
+use std::collections::HashMap;
+use std::env;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nfua_common_rs::cli::{self, KeySpec, KeyTable};
+use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::config;
+use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::lockwatch;
+use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::shm_surface::{self, detect_scale_strict, ShmSurface};
+use nfua_common_rs::text::{TextEngine, TextMode};
+use nfua_common_rs::theme::{self, FontSmoothing, ThemeCache, ThemeMode, ThemeTarget};
+use nfua_common_rs::window_geom::{self, ZeroFlickerWindow};
+use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use nfua_common_rs::xkb;
+use serde_json::{json, Map, Value};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask, PropMode,
+};
+use x11rb::protocol::Event;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
+
+use crate::agent::{AgentQueue, AuthRequest, OBJECT_PATH};
+use crate::classify::RawIdentity;
+use crate::helper::{HelperEvent, HelperSession};
+use crate::kbd::KbdWatcher;
+use crate::secret::{harden_memory, is_test_mode};
+use crate::ui::{compute_layout, render_dialog, DialogState, HitTarget, Palette, DIALOG_LOGICAL_W};
+
+const APP: &str = "nfua-polkit-agent";
+const VERSION: &str = "0.1.0";
+
+const XK_BACKSPACE: u32 = 0xff08;
+const XK_TAB: u32 = 0xff09;
+const XK_RETURN: u32 = 0xff0d;
+const XK_ESCAPE: u32 = 0xff1b;
+const XK_HOME: u32 = 0xff50;
+const XK_LEFT: u32 = 0xff51;
+const XK_RIGHT: u32 = 0xff53;
+const XK_UP: u32 = 0xff52;
+const XK_DOWN: u32 = 0xff54;
+const XK_END: u32 = 0xff57;
+const XK_KP_UP: u32 = 0xff97;
+const XK_KP_DOWN: u32 = 0xff99;
+const XK_F4: u32 = 0xffc1;
+const XK_KP_ENTER: u32 = 0xff8d;
+const XK_CAPS_LOCK: u32 = 0xffe5;
+const XK_DELETE: u32 = 0xffff;
+
+/// Caret blink half-period (must match `DialogState::tick_caret_blink`).
+const CARET_BLINK: Duration = ui::CARET_BLINK;
+/// How often an open dialog re-checks the theme snapshot.
+const THEME_CHECK: Duration = Duration::from_millis(500);
+
+/// Poll timeout for the earliest of `deadlines` (`None` = not armed), rounded up to whole
+/// milliseconds and kept within 1..=1000 so a stale clock can never spin or sleep forever.
+fn next_wake_ms(deadlines: &[Option<Duration>]) -> i32 {
+    let next = deadlines
+        .iter()
+        .flatten()
+        .min()
+        .copied()
+        .unwrap_or(Duration::from_secs(1));
+    let ms = next.as_micros().div_ceil(1000);
+    i32::try_from(ms).unwrap_or(1000).clamp(1, 1000)
+}
+
+/// Block in `poll(2)` until one of `fds` (negative entries are ignored) is readable, a signal
+/// arrives, or `timeout_ms` passes (`-1` = no timeout).
+fn poll_readable(fds: &[i32], timeout_ms: i32) {
+    let mut pfds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    // SAFETY: `pfds` is a valid, exclusively borrowed array of `pfds.len()` `pollfd` structs.
+    unsafe {
+        libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+    }
+}
+
+static SIG_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sig(_: libc::c_int) {
+    SIG_STOP.store(true, Ordering::SeqCst);
+}
+
+fn install_signals() {
+    // SAFETY: Standard async-signal-safe handler writing an AtomicBool.
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            on_sig as *const () as usize as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            on_sig as *const () as usize as libc::sighandler_t,
+        );
+    }
+}
+
+fn socket_path() -> PathBuf {
+    if let Ok(s) = env::var("NFUA_POLKIT_AGENT_SERVER") {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return if trimmed.starts_with('/') {
+                PathBuf::from(trimmed)
+            } else {
+                paths::runtime_dir().join(format!("{trimmed}.sock"))
+            };
+        }
+    }
+    ipc::socket_path(APP, false)
+}
+
+fn config_path() -> PathBuf {
+    paths::xdg_base(XdgKind::Config)
+        .join("nfua")
+        .join("polkit-agent")
+        .join("config.json")
+}
+
+fn key_table() -> KeyTable {
+    let mut t = KeyTable::new();
+    t.insert(
+        "show_details",
+        KeySpec::bool(false, "Expand Action ID & details inside auth prompt by default"),
+    );
+    t.insert(
+        "timeout_sec",
+        KeySpec::int(120, 15, 600, "Maximum prompt wait before auto-cancel"),
+    );
+    t
+}
+
+fn stopped_status_json() -> Map<String, Value> {
+    let mut st = Map::new();
+    st.insert("running".into(), json!(false));
+    st.insert("registered".into(), json!(false));
+    st.insert("visible".into(), json!(false));
+    st.insert("pending_count".into(), json!(0));
+    st.insert("active_action".into(), Value::Null);
+    st.insert("object_path".into(), json!(OBJECT_PATH));
+    st.insert("tray_icon".into(), json!(false));
+    for (k, v) in theme::status_fields(ThemeTarget::Apps) {
+        st.insert(k, v);
+    }
+    st
+}
+
+fn cmd_status() -> i32 {
+    let sock = socket_path();
+    match ipc::ask(&sock, "STATUS", Duration::from_secs(2)) {
+        AskResult::Reply(r) => {
+            if let Ok(val) = serde_json::from_str::<Value>(&r) {
+                if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                    println!("{pretty}");
+                    return 0;
+                }
+            }
+            println!("{r}");
+            0
+        }
+        AskResult::NoServer => {
+            let st = stopped_status_json();
+            if let Ok(pretty) = serde_json::to_string_pretty(&Value::Object(st)) {
+                println!("{pretty}");
+            }
+            0
+        }
+        AskResult::NoReply => {
+            let mut st = stopped_status_json();
+            st.insert(
+                "note".into(),
+                json!("agent socket present but did not answer"),
+            );
+            if let Ok(pretty) = serde_json::to_string_pretty(&Value::Object(st)) {
+                println!("{pretty}");
+            }
+            0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// X11 Keymap Decoder (shared `nfua_common_rs::xkb` rules + keypad / NumLock levels)
+// ---------------------------------------------------------------------------
+
+/// Core keymap of the dialog's X connection. Text decoding goes through the shared
+/// [`xkb::CoreKeymap`] (US + Ukrainian groups, AltGr levels, Caps Lock on letters only); the raw
+/// columns are kept only for the keypad, whose digits live on level 2 behind NumLock.
+struct KeymapTable {
+    min_kc: u8,
+    per: usize,
+    syms: Vec<u32>,
+    core: xkb::CoreKeymap,
+    level3_mask: u16,
+}
+
+impl KeymapTable {
+    fn from_connection(conn: &RustConnection) -> Self {
+        let min_kc = conn.setup().min_keycode;
+        let max_kc = conn.setup().max_keycode;
+        let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+        let (per, syms) = match conn.get_keyboard_mapping(min_kc, count).map(|c| c.reply()) {
+            Ok(Ok(rep)) => (rep.keysyms_per_keycode as usize, rep.keysyms),
+            _ => (0, Vec::new()),
+        };
+        let mut table = Self::from_parts(min_kc, per, syms, xkb::DEFAULT_LEVEL3_MASK);
+        if !table.core.is_empty() {
+            table.level3_mask = xkb::level3_mask(conn, &table.core);
+        }
+        table
+    }
+
+    fn from_parts(min_kc: u8, per: usize, syms: Vec<u32>, level3_mask: u16) -> Self {
+        let core = xkb::CoreKeymap::from_parts(min_kc, per, syms.clone());
+        Self {
+            min_kc,
+            per,
+            syms,
+            core,
+            level3_mask,
+        }
+    }
+
+    /// Raw keysym of column `col` (0 when out of range).
+    fn column(&self, keycode: u8, col: usize) -> u32 {
+        if self.per == 0 || keycode < self.min_kc || col >= self.per {
+            return 0;
+        }
+        let base = (keycode - self.min_kc) as usize * self.per;
+        self.syms.get(base + col).copied().unwrap_or(0)
+    }
+
+    /// Unshifted keysym of the first group (control keys and Ctrl shortcuts).
+    fn group0_keysym(&self, keycode: u8) -> u32 {
+        self.column(keycode, 0)
+    }
+
+    /// True when Alt (Mod1) is held and Mod1 is not also the AltGr modifier: Alt+key combos
+    /// must never type characters into the password field.
+    fn is_alt_combo(&self, state: u16) -> bool {
+        state & xkb::STATE_MOD1 != 0 && self.level3_mask & xkb::STATE_MOD1 == 0
+    }
+
+    fn decode_char(&self, keycode: u8, state: u16, group: usize) -> Option<char> {
+        // X11 keypad keys put navigation keysyms (KP_Insert/KP_End/...) at level 1 and the
+        // digits / decimal (KP_0..KP_9, KP_Decimal, KP_Separator) at level 2, selected by
+        // NumLock (Mod2) XOR Shift.
+        let kp_level2 = self.column(keycode, 1);
+        if matches!(kp_level2, 0xffb0..=0xffb9 | 0xffae | 0xffac) {
+            let numlock = state & STATE_MOD2 != 0;
+            let shift = state & xkb::STATE_SHIFT != 0;
+            let sym = if numlock ^ shift {
+                kp_level2
+            } else {
+                self.column(keycode, 0)
+            };
+            return keysym_to_char(sym);
+        }
+        let group_bits = ((group.min(3) as u16) & 0x3) << 13;
+        let st = (state & !(0x3 << 13)) | group_bits;
+        keysym_to_char(self.core.lookup_with_level3(keycode, st, self.level3_mask))
+    }
+}
+
+const STATE_MOD2: u16 = 1 << 4;
+
+/// Printable character of a keysym: keypad operators/digits here, everything else (Latin-1,
+/// Unicode, the Ukrainian Cyrillic keysyms) through the shared [`xkb::keysym_to_char`].
+fn keysym_to_char(ks: u32) -> Option<char> {
+    match ks {
+        0xffb0..=0xffb9 => char::from_u32(('0' as u32) + (ks - 0xffb0)),
+        0xffae => Some('.'),
+        0xffac => Some(','),
+        0xffaa => Some('*'),
+        0xffab => Some('+'),
+        0xffad => Some('-'),
+        0xffaf => Some('/'),
+        0xffbd => Some('='),
+        0xff80 => Some(' '),
+        _ => xkb::keysym_to_char(ks),
+    }
+}
+
+/// Identity drop-down key handling: `Toggle` for Alt+Down / F4, `Prev` / `Next` for Up / Down
+/// while the list is open. `None` leaves the key to the password field.
+fn dropdown_key_step(ks: u32, state: u16, dropdown_open: bool) -> Option<ui::IdentityKey> {
+    let down = ks == XK_DOWN || ks == XK_KP_DOWN;
+    let up = ks == XK_UP || ks == XK_KP_UP;
+    if ks == XK_F4 || (down && state & xkb::STATE_MOD1 != 0) {
+        return Some(ui::IdentityKey::Toggle);
+    }
+    if !dropdown_open {
+        return None;
+    }
+    if up {
+        Some(ui::IdentityKey::Prev)
+    } else if down {
+        Some(ui::IdentityKey::Next)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active X11 Dialog Session (created on demand, destroyed on hide for < 4 MB idle)
+// ---------------------------------------------------------------------------
+
+enum DialogAction {
+    Continue,
+    FinishedOk,
+    FinishedCancel(String),
+}
+
+struct ActiveDialog {
+    conn: RustConnection,
+    screen_num: usize,
+    scale: f32,
+    zf: ZeroFlickerWindow,
+    surface: ShmSurface,
+    text: TextEngine,
+    cursors: CursorManager,
+    clipboard: Option<ClipboardManager>,
+    keymap: KeymapTable,
+    kbd: KbdWatcher,
+    theme_cache: ThemeCache,
+    mode_pin: Option<ThemeMode>,
+    state: DialogState,
+    request: AuthRequest,
+    helper: HelperSession,
+    mapped: bool,
+    cur_w: u32,
+    cur_h: u32,
+    last_theme_check: Instant,
+    opened_at: Instant,
+    timeout_sec: u64,
+}
+
+impl ActiveDialog {
+    fn open(
+        req: AuthRequest,
+        demo: bool,
+        mode_pin: Option<ThemeMode>,
+        default_details_open: bool,
+        timeout_sec: u64,
+        wake_pipe_w: i32,
+        cached_text: Option<TextEngine>,
+    ) -> Result<Self, String> {
+        let (conn, screen_num) =
+            RustConnection::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
+        let scale = detect_scale_strict(Some(&conn), screen_num);
+        let mut theme_cache = ThemeCache::new();
+        let _ = theme_cache.refresh();
+        let snap = theme_cache.snapshot().clone();
+
+        let mut text = match cached_text {
+            Some(eng) => eng,
+            None => {
+                let font_fam = theme::ui_font_family();
+                TextEngine::new(font_fam.as_deref())
+                    .ok_or_else(|| "Failed to initialize FreeType TextEngine".to_string())?
+            }
+        };
+        text.set_mode(match snap.font_smoothing {
+            FontSmoothing::Off => TextMode::HardPixel,
+            FontSmoothing::On => TextMode::Smooth,
+        });
+
+        let mut state = DialogState::new(
+            req.action_id.clone(),
+            req.message.clone(),
+            req.details.clone(),
+            &req.identities,
+            demo,
+        );
+        state.details_open = default_details_open;
+
+        let root_win = conn.setup().roots[screen_num].root;
+        let mut kbd = KbdWatcher::open(&conn, root_win);
+        let _ = kbd.refresh();
+        state.kbd_label = kbd.layout_label();
+        state.caps_on = kbd.caps_on();
+
+        compute_layout(&mut state, &mut text, scale);
+        let w = state.layout.width_px.max(((DIALOG_LOGICAL_W as f32) * scale).round() as u32);
+        let h = state.layout.height_px.max(1);
+
+        let screen = &conn.setup().roots[screen_num];
+        let scr_w = i32::from(screen.width_in_pixels);
+        let scr_h = i32::from(screen.height_in_pixels);
+        let init_x = (scr_w - w as i32) / 2;
+        let init_y = (scr_h - h as i32) / 2;
+        let (cx, cy, cw, ch) =
+            window_geom::clamp_to_workarea(&conn, screen_num, init_x, init_y, w, h, w, h);
+
+        let ev_mask = EventMask::EXPOSURE
+            | EventMask::STRUCTURE_NOTIFY
+            | EventMask::KEY_PRESS
+            | EventMask::KEY_RELEASE
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION
+            | EventMask::LEAVE_WINDOW
+            | EventMask::FOCUS_CHANGE;
+
+        let zf = window_geom::create_zero_flicker_window(
+            &conn,
+            screen_num,
+            cx,
+            cy,
+            cw,
+            ch,
+            cw,
+            ch,
+            Some((cw, ch)),
+            ev_mask,
+        )?;
+
+        window_geom::set_window_title(&conn, zf.window, "Authentication Required");
+        window_geom::set_wm_class(&conn, zf.window, APP, APP);
+        set_dialog_window_type(&conn, zf.window);
+        window_geom::set_always_on_top(&conn, zf.root, zf.window, true);
+
+        let mut surface = ShmSurface::new(&conn);
+        surface.ensure_size(&conn, cw, ch);
+
+        let eff_mode = mode_pin.unwrap_or(snap.apps_mode);
+        let pal = Palette::resolve(eff_mode, &snap.accent).match_frame(eff_mode);
+        render_dialog(&mut surface, &mut text, &state, &pal, scale);
+
+        // Zero-flicker presentation: paint backbuffer BEFORE map_window, then map + present + raise!
+        let _ = conn.map_window(zf.window);
+        let _ = surface.present(&conn, zf.window, zf.gc, zf.depth);
+        window_geom::raise_and_activate(&conn, zf.root, zf.window);
+        let _ = conn.flush();
+
+        let cursors = CursorManager::new(&conn, screen_num, scale);
+        let clipboard = ClipboardManager::new(&conn).ok();
+        let keymap = KeymapTable::from_connection(&conn);
+        let helper = HelperSession::new(wake_pipe_w);
+
+        Ok(Self {
+            conn,
+            screen_num,
+            scale,
+            zf,
+            surface,
+            text,
+            cursors,
+            clipboard,
+            keymap,
+            kbd,
+            theme_cache,
+            mode_pin,
+            state,
+            request: req,
+            helper,
+            mapped: true,
+            cur_w: cw,
+            cur_h: ch,
+            last_theme_check: Instant::now(),
+            opened_at: Instant::now(),
+            timeout_sec,
+        })
+    }
+
+    fn x_fd(&self) -> i32 {
+        self.conn.stream().as_raw_fd()
+    }
+
+    fn kbd_fd(&self) -> i32 {
+        self.kbd.fd()
+    }
+
+    fn shm_bytes(&self) -> u64 {
+        u64::from(self.surface.width()) * u64::from(self.surface.height()) * 4
+    }
+
+    fn palette(&self) -> Palette {
+        let snap = self.theme_cache.snapshot();
+        let mode = self.mode_pin.unwrap_or(snap.apps_mode);
+        Palette::resolve(mode, &snap.accent).match_frame(mode)
+    }
+
+    fn relayout_and_paint(&mut self) {
+        compute_layout(&mut self.state, &mut self.text, self.scale);
+        let target_w = self.state.layout.width_px.max(1);
+        let target_h = self.state.layout.height_px.max(1);
+
+        if target_w != self.cur_w || target_h != self.cur_h {
+            let (cur_x, cur_y) = window_geom::query_outer_geometry(
+                &self.conn,
+                self.zf.root,
+                self.zf.window,
+            )
+            .map(|(x, y, _, _)| (x, y))
+            .unwrap_or_else(|| {
+                let scr = &self.conn.setup().roots[self.screen_num];
+                (
+                    (i32::from(scr.width_in_pixels) - target_w as i32) / 2,
+                    (i32::from(scr.height_in_pixels) - target_h as i32) / 2,
+                )
+            });
+
+            let (cx, cy, cw, ch) = window_geom::clamp_to_workarea(
+                &self.conn,
+                self.screen_num,
+                cur_x,
+                cur_y,
+                target_w,
+                target_h,
+                target_w,
+                target_h,
+            );
+            window_geom::apply_normal_hints(
+                &self.conn,
+                self.zf.window,
+                cx,
+                cy,
+                cw,
+                ch,
+                cw,
+                ch,
+                Some((cw, ch)),
+            );
+            let _ = self.conn.configure_window(
+                self.zf.window,
+                &ConfigureWindowAux::new()
+                    .x(cx)
+                    .y(cy)
+                    .width(cw)
+                    .height(ch),
+            );
+            self.cur_w = cw;
+            self.cur_h = ch;
+            self.surface.ensure_size(&self.conn, cw, ch);
+        }
+
+        let pal = self.palette();
+        render_dialog(&mut self.surface, &mut self.text, &self.state, &pal, self.scale);
+        let _ = self
+            .surface
+            .present(&self.conn, self.zf.window, self.zf.gc, self.zf.depth);
+        let _ = self.conn.flush();
+    }
+
+    fn save_png(&self, path: &Path) -> Result<(), String> {
+        self.surface.save_png(path)
+    }
+
+    fn check_theme_and_kbd(&mut self) -> bool {
+        let mut dirty = false;
+        if self.last_theme_check.elapsed() >= THEME_CHECK {
+            self.last_theme_check = Instant::now();
+            if self.theme_cache.refresh() {
+                let sm = self.theme_cache.snapshot().font_smoothing;
+                self.text.set_mode(match sm {
+                    FontSmoothing::Off => TextMode::HardPixel,
+                    FontSmoothing::On => TextMode::Smooth,
+                });
+                dirty = true;
+            }
+        }
+        if self.kbd.drain_and_refresh() {
+            let lbl = self.kbd.layout_label();
+            let caps = self.kbd.caps_on();
+            if lbl != self.state.kbd_label || caps != self.state.caps_on {
+                self.state.kbd_label = lbl;
+                self.state.caps_on = caps;
+                dirty = true;
+            }
+        }
+        if self.state.tick_caret_blink() {
+            dirty = true;
+        }
+        dirty
+    }
+
+    /// Milliseconds until the next timed event of the open dialog (caret blink, theme check,
+    /// prompt timeout) so the event loop sleeps exactly that long instead of polling at 10 Hz.
+    fn poll_timeout_ms(&self) -> i32 {
+        let blink = if self.state.input_focused && !self.state.busy {
+            Some(CARET_BLINK.saturating_sub(self.state.caret_blink_at.elapsed()))
+        } else {
+            None
+        };
+        let theme = THEME_CHECK.saturating_sub(self.last_theme_check.elapsed());
+        let prompt = if !self.state.demo && self.timeout_sec > 0 {
+            Some(Duration::from_secs(self.timeout_sec).saturating_sub(self.opened_at.elapsed()))
+        } else {
+            None
+        };
+        next_wake_ms(&[blink, Some(theme), prompt])
+    }
+
+    fn submit_approve(&mut self) -> bool {
+        if self.state.demo {
+            self.state.error_text.clear();
+            self.state.info_text =
+                "Preview mode: authorization dialog is ready (no system change).".into();
+            self.state.clear_secret();
+            return true;
+        }
+        let secret_buf = self.state.secret.take_secret();
+        self.state.cursor_pos = 0;
+        self.state.select_all = false;
+
+        if self.state.awaiting_pam_prompt {
+            self.state.awaiting_pam_prompt = false;
+            self.state.set_busy(true, "Verifying response...");
+            self.helper.submit_response(secret_buf);
+            return true;
+        }
+        if self.state.busy {
+            // Drop zeroizes `secret_buf` immediately.
+            return false;
+        }
+        self.state.error_text.clear();
+        let username = self
+            .state
+            .active_identity()
+            .map(|i| i.username.clone())
+            .unwrap_or_default();
+        let cookie = self.request.cookie.clone();
+        self.state.set_busy(true, "Verifying credentials...");
+        self.helper.start(&username, &cookie, Some(secret_buf));
+        true
+    }
+
+    fn poll_helper_events(&mut self) -> (DialogAction, bool) {
+        let events = self.helper.poll_events();
+        if events.is_empty() {
+            return (DialogAction::Continue, false);
+        }
+        let mut dirty = false;
+        for ev in events {
+            match ev {
+                HelperEvent::PromptRequested { echo_on, prompt } => {
+                    self.state.awaiting_pam_prompt = true;
+                    self.state.prompt_label = prompt;
+                    self.state.echo_on = echo_on;
+                    self.state.revealed = false;
+                    self.state.set_busy(false, "");
+                    self.state.input_focused = true;
+                    dirty = true;
+                }
+                HelperEvent::InfoMessage(msg) => {
+                    self.state.info_text = msg;
+                    dirty = true;
+                }
+                HelperEvent::ErrorMessage(msg) => {
+                    self.state.error_text = msg;
+                    dirty = true;
+                }
+                HelperEvent::Completed { ok, error } => {
+                    self.state.awaiting_pam_prompt = false;
+                    if ok {
+                        self.state.clear_secret();
+                        return (DialogAction::FinishedOk, false);
+                    }
+                    self.state.set_busy(false, "");
+                    self.state.prompt_label = "Password:".into();
+                    self.state.echo_on = false;
+                    self.state.revealed = false;
+                    self.state.input_focused = true;
+                    self.state.error_text = if error.is_empty() {
+                        "Incorrect password. Please try again.".into()
+                    } else {
+                        error
+                    };
+                    dirty = true;
+                }
+            }
+        }
+        (DialogAction::Continue, dirty)
+    }
+
+    fn poll_x11_events(&mut self) -> (DialogAction, bool) {
+        let mut dirty = false;
+        let mut latest_motion: Option<(i32, i32)> = None;
+
+        while let Ok(Some(ev)) = self.conn.poll_for_event() {
+            match ev {
+                Event::Expose(e) => {
+                    if e.count == 0 {
+                        dirty = true;
+                    }
+                }
+                Event::MappingNotify(_) => {
+                    self.keymap = KeymapTable::from_connection(&self.conn);
+                    // A new keymap may also bring a new layout list (e.g. `us` -> `us,ua`):
+                    // without this the layout pill stays stale and cannot switch.
+                    let root = self.zf.root;
+                    if self.kbd.reload_layouts(&self.conn, root) {
+                        self.state.kbd_label = self.kbd.layout_label();
+                        self.state.caps_on = self.kbd.caps_on();
+                        dirty = true;
+                    }
+                }
+                Event::FocusIn(_) => {
+                    if self.kbd.refresh() {
+                        self.state.kbd_label = self.kbd.layout_label();
+                        self.state.caps_on = self.kbd.caps_on();
+                        dirty = true;
+                    }
+                }
+                Event::ClientMessage(cm) => {
+                    if cm.type_ == self.zf.wm_protocols
+                        && cm.data.as_data32().first().copied() == Some(self.zf.wm_delete_window)
+                    {
+                        self.state.clear_secret();
+                        return (
+                            DialogAction::FinishedCancel(
+                                "Authentication dialog closed by user".into(),
+                            ),
+                            false,
+                        );
+                    }
+                }
+                Event::SelectionRequest(req) => {
+                    if let Some(ref mut cb) = self.clipboard {
+                        cb.handle_selection_request(&self.conn, &req);
+                    }
+                }
+                Event::SelectionClear(ev) => {
+                    if let Some(ref mut cb) = self.clipboard {
+                        cb.handle_selection_clear(&ev);
+                    }
+                }
+                Event::MotionNotify(m) => {
+                    latest_motion = Some((i32::from(m.event_x), i32::from(m.event_y)));
+                }
+                Event::LeaveNotify(_) => {
+                    if self.state.hover != HitTarget::None {
+                        self.state.hover = HitTarget::None;
+                        self.cursors
+                            .set(&self.conn, self.zf.window, CursorKind::Arrow);
+                        dirty = true;
+                    }
+                }
+                Event::ButtonPress(bp) => {
+                    if bp.detail == 1 {
+                        let px = i32::from(bp.event_x);
+                        let py = i32::from(bp.event_y);
+                        let hit = self.state.layout.hit_test(px, py, self.state.dropdown_open);
+                        if self.state.dropdown_open
+                            && !matches!(hit, HitTarget::IdentityCombo | HitTarget::IdentityOption(_))
+                        {
+                            self.state.dropdown_open = false;
+                            dirty = true;
+                        }
+                        self.state.pressed = hit;
+                        if hit == HitTarget::PasswordField && !self.state.busy {
+                            self.state.input_focused = true;
+                        self.state.reset_caret_blink();
+                            dirty = true;
+                        } else if matches!(hit, HitTarget::CancelBtn | HitTarget::ApproveBtn) {
+                            dirty = true;
+                        }
+                    }
+                }
+                Event::ButtonRelease(br) => {
+                    if br.detail == 1 {
+                        let px = i32::from(br.event_x);
+                        let py = i32::from(br.event_y);
+                        let hit = self.state.layout.hit_test(px, py, self.state.dropdown_open);
+                        let was_pressed = self.state.pressed;
+                        self.state.pressed = HitTarget::None;
+                        if hit == was_pressed {
+                            match hit {
+                                HitTarget::DetailsToggle => {
+                                    self.state.toggle_details();
+                                    dirty = true;
+                                }
+                                HitTarget::IdentityCombo if !self.state.busy => {
+                                    self.state.dropdown_open = !self.state.dropdown_open;
+                                    dirty = true;
+                                }
+                                HitTarget::IdentityOption(idx) if !self.state.busy => {
+                                    if self.state.select_identity(idx) {
+                                        self.state.reset_caret_blink();
+                                    }
+                                    self.state.dropdown_open = false;
+                                    dirty = true;
+                                }
+                                HitTarget::EyeToggle if !self.state.busy && !self.state.echo_on => {
+                                    self.state.toggle_reveal();
+                                    dirty = true;
+                                }
+                                HitTarget::KbdPill => {
+                                    if self.kbd.cycle_layout() {
+                                        self.state.kbd_label = self.kbd.layout_label();
+                                        self.state.caps_on = self.kbd.caps_on();
+                                        dirty = true;
+                                    }
+                                }
+                                HitTarget::CancelBtn => {
+                                    self.state.clear_secret();
+                                    return (
+                                        DialogAction::FinishedCancel(
+                                            "Authentication dialog was dismissed by the user"
+                                                .into(),
+                                        ),
+                                        false,
+                                    );
+                                }
+                                HitTarget::ApproveBtn if !self.state.busy => {
+                                    if self.submit_approve() {
+                                        dirty = true;
+                                    }
+                                }
+                                _ => {
+                                    dirty = true;
+                                }
+                            }
+                        } else if was_pressed != HitTarget::None {
+                            dirty = true;
+                        }
+                    }
+                }
+                Event::KeyPress(kp) => {
+                    let ks = self.keymap.group0_keysym(kp.detail);
+                    let ctrl = kp.state.contains(KeyButMask::CONTROL);
+
+                    // Keep Caps Lock status synced live from X11 modifier state too
+                    if ks == XK_CAPS_LOCK {
+                        let _ = self.kbd.refresh();
+                        self.state.caps_on = self.kbd.caps_on();
+                        dirty = true;
+                        continue;
+                    }
+                    let lock_bit = kp.state.contains(KeyButMask::LOCK);
+                    if lock_bit != self.state.caps_on && self.kbd.fd() < 0 {
+                        self.state.caps_on = lock_bit;
+                        dirty = true;
+                    }
+
+                    if ks == XK_ESCAPE {
+                        if self.state.dropdown_open {
+                            self.state.dropdown_open = false;
+                            dirty = true;
+                        } else {
+                            self.state.clear_secret();
+                            return (
+                                DialogAction::FinishedCancel(
+                                    "Authentication dialog was dismissed by the user".into(),
+                                ),
+                                false,
+                            );
+                        }
+                    } else if ks == XK_RETURN || ks == XK_KP_ENTER {
+                        if self.state.dropdown_open {
+                            self.state.dropdown_open = false;
+                            dirty = true;
+                        } else if !self.state.busy && self.submit_approve() {
+                            dirty = true;
+                        }
+                    } else if let Some(step) = dropdown_key_step(
+                        ks,
+                        u16::from(kp.state),
+                        self.state.dropdown_open,
+                    ) {
+                        // Keyboard path into the identity drop-down: Alt+Down / F4 opens or
+                        // closes it, Up / Down pick the previous / next account while it is open.
+                        if self.state.handle_identity_key(step) {
+                            self.state.reset_caret_blink();
+                            dirty = true;
+                        }
+                    } else if ks == XK_TAB {
+                        self.state.input_focused = true;
+                        self.state.reset_caret_blink();
+                        dirty = true;
+                    } else if ctrl && (ks == b'a' as u32 || ks == b'A' as u32) {
+                        self.state.select_all_input();
+                        self.state.reset_caret_blink();
+                        dirty = true;
+                    } else if ctrl && (ks == b'u' as u32 || ks == b'U' as u32) {
+                        self.state.clear_secret();
+                        self.state.reset_caret_blink();
+                        dirty = true;
+                    } else if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
+                        if let Some(ref mut cb) = self.clipboard {
+                            if let Some(mut pasted) =
+                                cb.read_text(&self.conn, self.zf.window, false, Duration::from_millis(120))
+                            {
+                                self.state.insert_text(&pasted);
+                                self.state.reset_caret_blink();
+                                // SAFETY: Best-effort wipe of temporary paste buffer.
+                                unsafe {
+                                    crate::secret::wipe_slice(pasted.as_bytes_mut());
+                                }
+                                dirty = true;
+                            }
+                        }
+                    } else if ks == XK_BACKSPACE {
+                        self.state.backspace();
+                        self.state.reset_caret_blink();
+                        dirty = true;
+                    } else if ks == XK_DELETE {
+                        self.state.delete_forward();
+                        self.state.reset_caret_blink();
+                        dirty = true;
+                    } else if ks == XK_LEFT {
+                        self.state.move_left();
+                        self.state.reset_caret_blink();
+                        dirty = true;
+                    } else if ks == XK_RIGHT {
+                        self.state.move_right();
+                        self.state.reset_caret_blink();
+                        dirty = true;
+                    } else if ks == XK_HOME {
+                        self.state.move_home();
+                        self.state.reset_caret_blink();
+                        dirty = true;
+                    } else if ks == XK_END {
+                        self.state.move_end();
+                        self.state.reset_caret_blink();
+                        dirty = true;
+                    } else if !ctrl && !self.keymap.is_alt_combo(u16::from(kp.state)) {
+                        if let Some(ch) = self.keymap.decode_char(
+                            kp.detail,
+                            u16::from(kp.state),
+                            self.kbd.active_group(),
+                        ) {
+                            let mut buf = [0u8; 4];
+                            self.state.insert_text(ch.encode_utf8(&mut buf));
+                            self.state.reset_caret_blink();
+                            dirty = true;
+                        }
+                    }
+                }
+                Event::KeyRelease(kr) => {
+                    let ks = self.keymap.group0_keysym(kr.detail);
+                    if ks == XK_CAPS_LOCK {
+                        let _ = self.kbd.refresh();
+                        if self.kbd.caps_on() != self.state.caps_on {
+                            self.state.caps_on = self.kbd.caps_on();
+                            dirty = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Coalesced pointer hover update (zero flicker on rapid motion!)
+        if let Some((mx, my)) = latest_motion {
+            let hit = self.state.layout.hit_test(mx, my, self.state.dropdown_open);
+            if hit != self.state.hover {
+                self.state.hover = hit;
+                let cur = self.state.layout.cursor_for(hit, self.state.busy);
+                self.cursors.set(&self.conn, self.zf.window, cur);
+                dirty = true;
+            }
+        }
+
+        if !self.state.demo
+            && self.timeout_sec > 0
+            && self.opened_at.elapsed() >= Duration::from_secs(self.timeout_sec)
+        {
+            self.state.clear_secret();
+            return (
+                DialogAction::FinishedCancel("Authentication prompt timed out".into()),
+                false,
+            );
+        }
+
+        (DialogAction::Continue, dirty)
+    }
+
+    fn close(mut self) -> TextEngine {
+        self.helper.cancel();
+        self.state.clear_secret();
+        if self.mapped {
+            let _ = self.conn.unmap_window(self.zf.window);
+            self.mapped = false;
+        }
+        self.surface.release(&self.conn);
+        self.cursors.release(&self.conn);
+        let _ = self.conn.destroy_window(self.zf.window);
+        let _ = self.conn.free_gc(self.zf.gc);
+        let _ = self.conn.flush();
+        self.text
+    }
+}
+
+fn set_dialog_window_type(conn: &RustConnection, win: u32) {
+    let Ok(Ok(wt)) = conn
+        .intern_atom(false, b"_NET_WM_WINDOW_TYPE")
+        .map(|c| c.reply())
+    else {
+        return;
+    };
+    let Ok(Ok(dlg)) = conn
+        .intern_atom(false, b"_NET_WM_WINDOW_TYPE_DIALOG")
+        .map(|c| c.reply())
+    else {
+        return;
+    };
+    let _ = conn.change_property32(PropMode::REPLACE, win, wt.atom, AtomEnum::ATOM, &[dlg.atom]);
+}
+
+// ---------------------------------------------------------------------------
+// Daemon Mode (Zero Idle SHM, < 4 MB RSS, Native zbus Agent)
+// ---------------------------------------------------------------------------
+
+fn run_daemon(standalone: bool) -> i32 {
+    shm_surface::configure_glibc_allocator();
+    let _ = harden_memory(false);
+    install_signals();
+
+    let sock = socket_path();
+    let _lock = if standalone {
+        None
+    } else {
+        match InstanceLock::acquire_at(&sock.with_extension("lock"), Duration::ZERO) {
+            Ok(Some(l)) => Some(l),
+            Ok(None) => return 0,
+            Err(e) => {
+                eprintln!("{APP}: lock failed: {e}");
+                return 1;
+            }
+        }
+    };
+
+    let mut server = match LineServer::bind(&sock) {
+        Ok(Some(s)) => s,
+        Ok(None) => return 0,
+        Err(e) => {
+            eprintln!("{APP}: socket bind failed: {e}");
+            return 1;
+        }
+    };
+
+    let mut pipe_fds = [-1i32; 2];
+    // SAFETY: Creating a standard non-blocking CLOEXEC wakeup pipe.
+    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        eprintln!("{APP}: pipe2 failed");
+        return 1;
+    }
+    let wake_r = pipe_fds[0];
+    let wake_w = pipe_fds[1];
+
+    let test_mode = is_test_mode();
+    let queue = Arc::new(Mutex::new(AgentQueue::new(wake_w, test_mode)));
+    let dbus_ready = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let dbus_thread = agent::spawn_dbus_thread(
+        Arc::clone(&queue),
+        Arc::clone(&dbus_ready),
+        Arc::clone(&stop_flag),
+    );
+
+    let keys = key_table();
+    let mut active: Option<ActiveDialog> = None;
+    let mut cached_text: Option<TextEngine> = None;
+    let mut trimmed_after_dbus = false;
+    let mut prompts_handled: u64 = 0;
+
+    // Trim allocator before entering idle poll loop so idle RSS stays minimal.
+    shm_surface::trim_heap();
+
+    let sfd = server.listener_fd();
+
+    while !SIG_STOP.load(Ordering::SeqCst) {
+        // 1. Drain wake pipe
+        let mut drain = [0u8; 64];
+        // SAFETY: Reading from our non-blocking pipe fd.
+        unsafe {
+            while libc::read(wake_r, drain.as_mut_ptr().cast::<libc::c_void>(), drain.len()) > 0 {}
+        }
+        if !trimmed_after_dbus && dbus_ready.load(Ordering::Relaxed) {
+            trimmed_after_dbus = true;
+            shm_surface::trim_heap();
+        }
+
+        // 2. Process D-Bus cancellations & pending queue
+        let mut next_req: Option<AuthRequest> = None;
+        let mut cancel_active = false;
+        if let Ok(mut g) = queue.lock() {
+            let cancelled: Vec<String> = g.cancelled.drain(..).collect();
+            for c in cancelled {
+                if active.as_ref().is_some_and(|d| d.request.cookie == c) {
+                    cancel_active = true;
+                }
+            }
+            if cancel_active {
+                if let Some(dlg) = active.take() {
+                    dlg.request.cancel("Authentication canceled by PolicyKit daemon");
+                    cached_text = Some(dlg.close());
+                    shm_surface::trim_heap();
+                }
+            }
+            if active.is_none() {
+                next_req = g.pending.pop_front();
+            }
+        }
+
+        if let Some(req) = next_req {
+            if !test_mode && lockwatch::is_session_locked() {
+                req.cancel("Session is locked");
+            } else {
+                let eff = keys.effective(&config::read(&config_path()));
+                let def_det = eff
+                    .get("show_details")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let timeout_sec = eff
+                    .get("timeout_sec")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(120);
+                prompts_handled += 1;
+                match ActiveDialog::open(
+                    req.clone(),
+                    false,
+                    None,
+                    def_det,
+                    timeout_sec,
+                    wake_w,
+                    cached_text.take(),
+                ) {
+                    Ok(dlg) => {
+                        active = Some(dlg);
+                    }
+                    Err(e) => {
+                        eprintln!("{APP}: dialog open failed: {e}");
+                        req.cancel("Failed to display authentication dialog");
+                    }
+                }
+            }
+        }
+
+        // 3. Process active dialog X11 + helper + theme/kbd events
+        if let Some(ref mut dlg) = active {
+            let mut dirty = dlg.check_theme_and_kbd();
+            let (h_act, h_dirty) = dlg.poll_helper_events();
+            dirty |= h_dirty;
+            let act = match h_act {
+                DialogAction::Continue => {
+                    let (x_act, x_dirty) = dlg.poll_x11_events();
+                    dirty |= x_dirty;
+                    x_act
+                }
+                other => other,
+            };
+
+            match act {
+                DialogAction::Continue => {
+                    if dirty {
+                        dlg.relayout_and_paint();
+                    }
+                }
+                DialogAction::FinishedOk => {
+                    if let Some(d) = active.take() {
+                        d.request.complete_ok();
+                        cached_text = Some(d.close());
+                        shm_surface::trim_heap();
+                    }
+                    // Immediately wake next queued request if any
+                    if let Ok(g) = queue.lock() {
+                        if !g.pending.is_empty() {
+                            g.wake();
+                        }
+                    }
+                }
+                DialogAction::FinishedCancel(reason) => {
+                    if let Some(d) = active.take() {
+                        d.request.cancel(&reason);
+                        cached_text = Some(d.close());
+                        shm_surface::trim_heap();
+                    }
+                    if let Ok(g) = queue.lock() {
+                        if !g.pending.is_empty() {
+                            g.wake();
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Process Unix socket IPC commands
+        let mut quit_now = false;
+        let _ = server.poll_once(|line, _peer| {
+            let trimmed = line.trim();
+            if let Some(r) = cli::serve_hook(
+                trimmed,
+                &keys,
+                || keys.effective(&config::read(&config_path())),
+                |k, v| {
+                    let mut obj = Map::new();
+                    obj.insert(k.to_string(), v);
+                    config::merge_write(&config_path(), &obj, &[], true)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                },
+                || {
+                    let (registered, pending_count, last_err) = queue
+                        .lock()
+                        .map(|g| (g.registered, g.pending.len(), g.last_error.clone()))
+                        .unwrap_or((false, 0, String::new()));
+                    let mut st = Map::new();
+                    st.insert("running".into(), json!(true));
+                    st.insert("pid".into(), json!(std::process::id()));
+                    st.insert("registered".into(), json!(registered));
+                    st.insert("dbus_ready".into(), json!(dbus_ready.load(Ordering::Relaxed)));
+                    st.insert("visible".into(), json!(active.is_some()));
+                    st.insert("pending_count".into(), json!(pending_count));
+                    st.insert(
+                        "active_action".into(),
+                        active
+                            .as_ref()
+                            .map(|d| json!(d.request.action_id))
+                            .unwrap_or(Value::Null),
+                    );
+                    st.insert("object_path".into(), json!(OBJECT_PATH));
+                    st.insert("tray_icon".into(), json!(false));
+                    st.insert("prompts_handled".into(), json!(prompts_handled));
+                    st.insert(
+                        "shm_bytes".into(),
+                        json!(active.as_ref().map(|d| d.shm_bytes()).unwrap_or(0)),
+                    );
+                    if !last_err.is_empty() {
+                        st.insert("registration_error".into(), json!(last_err));
+                    }
+                    for (k, v) in theme::status_fields(ThemeTarget::Apps) {
+                        st.insert(k, v);
+                    }
+                    st
+                },
+            ) {
+                return Some(r);
+            }
+
+            let mut parts = trimmed.splitn(2, ' ');
+            let verb = parts.next().unwrap_or("").to_uppercase();
+            let rest = parts.next().unwrap_or("").trim();
+            match verb.as_str() {
+                "PING" => Some("PONG".into()),
+                "MOCK_PROMPT" if test_mode => {
+                    if let Some(old) = active.take() {
+                        old.request.cancel("Replaced by mock prompt");
+                        cached_text = Some(old.close());
+                    }
+                    let mut details = HashMap::new();
+                    details.insert("program".into(), "/usr/bin/nfua-settings".into());
+                    details.insert("unit".into(), "system-tuning".into());
+                    let req = AuthRequest {
+                        action_id: "io.github.nfuaos.settings.apply".into(),
+                        message: if rest.is_empty() {
+                            "Authentication is required to apply system configuration changes"
+                                .into()
+                        } else {
+                            rest.to_string()
+                        },
+                        details,
+                        cookie: "mock-cookie-1".into(),
+                        identities: vec![RawIdentity::UnixUser(classify::current_uid())],
+                        reply: None,
+                    };
+                    prompts_handled += 1;
+                    match ActiveDialog::open(req, true, None, false, 0, wake_w, cached_text.take())
+                    {
+                        Ok(dlg) => {
+                            active = Some(dlg);
+                            Some("OK".into())
+                        }
+                        Err(e) => Some(format!("ERR {e}")),
+                    }
+                }
+                "HIDE" => {
+                    if let Some(d) = active.take() {
+                        d.request.cancel("Hidden via IPC");
+                        cached_text = Some(d.close());
+                        shm_surface::trim_heap();
+                    }
+                    Some("OK".into())
+                }
+                "SHOT" if test_mode && !rest.is_empty() => {
+                    if let Some(ref d) = active {
+                        match d.save_png(Path::new(rest)) {
+                            Ok(()) => Some("OK".into()),
+                            Err(e) => Some(format!("ERR {e}")),
+                        }
+                    } else {
+                        Some("ERR not visible".into())
+                    }
+                }
+                "STATE" if test_mode => {
+                    if let Some(ref d) = active {
+                        Some(d.state.test_state_json().to_string())
+                    } else {
+                        Some(json!({"visible": false}).to_string())
+                    }
+                }
+                "QUIT" => {
+                    quit_now = true;
+                    Some("OK".into())
+                }
+                _ => Some("ERR unknown command".into()),
+            }
+        });
+
+        if quit_now {
+            break;
+        }
+
+        // 5. Block cleanly in `poll()` until an X11, IPC (listener AND accepted clients: a
+        //    request split over several reads must wake us too), KBD, or D-Bus/helper wakeup.
+        let mut fds = vec![
+            sfd,
+            wake_r,
+            active.as_ref().map_or(-1, ActiveDialog::x_fd),
+            active.as_ref().map_or(-1, ActiveDialog::kbd_fd),
+        ];
+        fds.extend(server.client_fds());
+        let timeout_ms = active.as_ref().map_or(-1, ActiveDialog::poll_timeout_ms);
+        poll_readable(&fds, timeout_ms);
+    }
+
+    stop_flag.store(true, Ordering::SeqCst);
+    dbus_thread.thread().unpark();
+    if let Some(d) = active.take() {
+        d.request.cancel("Authentication agent shutting down");
+        d.close();
+    }
+    if let Ok(mut g) = queue.lock() {
+        g.cancel_all("Authentication agent shutting down");
+    }
+    let _ = dbus_thread.join();
+    // SAFETY: Closing our owned wake pipe fds.
+    unsafe {
+        libc::close(wake_r);
+        libc::close(wake_w);
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Preview / Demo / Standalone Mode (Never Registers on Polkit, Never Runs Helper)
+// ---------------------------------------------------------------------------
+
+struct PreviewOpts {
+    destructive: bool,
+    mode_pin: Option<ThemeMode>,
+    multi_user: bool,
+    expanded: bool,
+    caps: bool,
+    error_msg: Option<String>,
+    shot_path: Option<PathBuf>,
+    test_sock: Option<PathBuf>,
+}
+
+fn build_demo_request(destructive: bool, multi_user: bool) -> AuthRequest {
+    let cur_uid = classify::current_uid();
+    let mut idents = vec![RawIdentity::UnixUser(cur_uid)];
+    if multi_user && cur_uid != 0 {
+        idents.push(RawIdentity::UnixUser(0));
+    }
+    if destructive {
+        let mut details = HashMap::new();
+        details.insert("program".into(), "/usr/bin/nfua-diskmgmt".into());
+        details.insert("device".into(), "/dev/nvme0n1p3".into());
+        details.insert("filesystem".into(), "ext4".into());
+        AuthRequest {
+            action_id: "io.github.nfuaos.diskmgmt.format".into(),
+            message:
+                "Format partition /dev/nvme0n1p3 as ext4 (all existing data on this volume will be erased)"
+                    .into(),
+            details,
+            cookie: "demo-destructive-cookie".into(),
+            identities: idents,
+            reply: None,
+        }
+    } else {
+        let mut details = HashMap::new();
+        details.insert("program".into(), "/usr/bin/nfua-settings".into());
+        details.insert("unit".into(), "system-tuning".into());
+        AuthRequest {
+            action_id: "io.github.nfuaos.settings.apply".into(),
+            message: "Authentication is required to apply system configuration changes".into(),
+            details,
+            cookie: "demo-standard-cookie".into(),
+            identities: idents,
+            reply: None,
+        }
+    }
+}
+
+fn run_preview(opts: PreviewOpts) -> i32 {
+    shm_surface::configure_glibc_allocator();
+    install_signals();
+
+    let req = build_demo_request(opts.destructive, opts.multi_user);
+    let mut dlg = match ActiveDialog::open(req, true, opts.mode_pin, opts.expanded, 0, -1, None) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{APP}: failed to open preview dialog: {e}");
+            return 1;
+        }
+    };
+
+    let mut need_repaint = false;
+    if opts.caps {
+        dlg.kbd.set_caps_override(true);
+        dlg.state.caps_on = true;
+        need_repaint = true;
+    }
+    if let Some(ref err) = opts.error_msg {
+        dlg.state.error_text = err.clone();
+        need_repaint = true;
+    }
+    if need_repaint {
+        dlg.relayout_and_paint();
+    }
+
+    if let Some(ref sp) = opts.shot_path {
+        if let Err(e) = dlg.save_png(sp) {
+            eprintln!("{APP}: shot failed: {e}");
+            dlg.close();
+            return 1;
+        }
+        dlg.close();
+        return 0;
+    }
+
+    let mut test_srv = opts
+        .test_sock
+        .as_ref()
+        .and_then(|p| LineServer::bind(p).ok().flatten());
+
+    while !SIG_STOP.load(Ordering::SeqCst) {
+        let mut dirty = dlg.check_theme_and_kbd();
+        let (act, x_dirty) = dlg.poll_x11_events();
+        dirty |= x_dirty;
+
+        match act {
+            DialogAction::Continue => {
+                if dirty {
+                    dlg.relayout_and_paint();
+                }
+            }
+            DialogAction::FinishedOk | DialogAction::FinishedCancel(_) => break,
+        }
+
+        let mut quit_now = false;
+        if let Some(ref mut srv) = test_srv {
+            let _ = srv.poll_once(|line, _peer| {
+                let trimmed = line.trim();
+                let mut parts = trimmed.splitn(2, ' ');
+                let verb = parts.next().unwrap_or("").to_uppercase();
+                let rest = parts.next().unwrap_or("").trim();
+                match verb.as_str() {
+                    "PING" => Some("PONG".into()),
+                    "STATE" => Some(dlg.state.test_state_json().to_string()),
+                    "SET_CAPS" => {
+                        let on = rest == "1" || rest.eq_ignore_ascii_case("true");
+                        dlg.kbd.set_caps_override(on);
+                        dlg.state.caps_on = on;
+                        dlg.relayout_and_paint();
+                        Some("OK".into())
+                    }
+                    "SHOT" if !rest.is_empty() => match dlg.save_png(Path::new(rest)) {
+                        Ok(()) => Some("OK".into()),
+                        Err(e) => Some(format!("ERR {e}")),
+                    },
+                    "QUIT" => {
+                        quit_now = true;
+                        Some("OK".into())
+                    }
+                    _ => Some("ERR unknown".into()),
+                }
+            });
+        }
+        if quit_now {
+            break;
+        }
+
+        let mut fds = vec![dlg.x_fd(), dlg.kbd_fd()];
+        if let Some(ref srv) = test_srv {
+            fds.push(srv.listener_fd());
+            fds.extend(srv.client_fds());
+        }
+        poll_readable(&fds, dlg.poll_timeout_ms());
+    }
+
+    dlg.close();
+    0
+}
+
+fn print_help() {
+    println!(
+        "NFUA OS Polkit Authentication Agent ({APP}).\n\n\
+         Usage:\n  \
+           {APP} --daemon [--standalone]                 run resident user-space authentication agent\n  \
+           {APP} --preview [--destructive] [--light|--dark] [--multi-user] [--expanded]\n                                                show read-only UI preview dialog\n  \
+           {APP} --demo [--destructive] [--light|--dark] alias for --preview\n  \
+           {APP} --standalone                            open standalone read-only preview dialog\n  \
+           {APP} --status [--json]                       print daemon status JSON\n  \
+           {APP} --get KEY | --set KEY=VAL | --keys      inspect or update agent config\n  \
+           {APP} --quit                                  stop the running agent daemon\n  \
+           {APP} --version | --help"
+    );
+}
+
+pub fn __nfua_applet_main() -> std::process::ExitCode {
+    std::process::Termination::report(__nfua_orig_main())
+}
+
+fn __nfua_orig_main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        print_help();
+        std::process::exit(0);
+    }
+    if matches!(args.first().map(String::as_str), Some("--version")) {
+        println!("{APP} {VERSION}");
+        std::process::exit(0);
+    }
+
+    if args.iter().any(|a| a == "--status") {
+        for a in &args {
+            if a != "--status" && a != "--json" {
+                eprintln!("{APP}: unknown argument {a}");
+                std::process::exit(2);
+            }
+        }
+        std::process::exit(cmd_status());
+    }
+
+    if args.iter().any(|a| a == "--quit") {
+        for a in &args {
+            if a != "--quit" {
+                eprintln!("{APP}: unknown argument {a}");
+                std::process::exit(2);
+            }
+        }
+        let _ = ipc::ask(&socket_path(), "QUIT", Duration::from_secs(3));
+        std::process::exit(0);
+    }
+
+    let keys = key_table();
+    if args
+        .iter()
+        .any(|a| a == "--get" || a == "--set" || a == "--keys")
+    {
+        if let Some(rc) = cli::try_offline_hooks(&args, &socket_path(), &config_path(), &keys) {
+            std::process::exit(rc);
+        }
+    }
+
+    let has_daemon = args.iter().any(|a| a == "--daemon" || a == "--resident");
+    let has_preview = args.iter().any(|a| a == "--preview" || a == "--demo");
+    let has_standalone = args.iter().any(|a| a == "--standalone");
+
+    if has_preview || (has_standalone && !has_daemon) {
+        let mut opts = PreviewOpts {
+            destructive: false,
+            mode_pin: None,
+            multi_user: false,
+            expanded: false,
+            caps: false,
+            error_msg: None,
+            shot_path: None,
+            test_sock: None,
+        };
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--preview" | "--demo" | "--standalone" => {}
+                "--destructive" | "--amber" => opts.destructive = true,
+                "--light" => opts.mode_pin = Some(ThemeMode::Light),
+                "--dark" => opts.mode_pin = Some(ThemeMode::Dark),
+                "--multi-user" => opts.multi_user = true,
+                "--expanded" => opts.expanded = true,
+                "--caps" => opts.caps = true,
+                "--error" => {
+                    i += 1;
+                    if let Some(val) = args.get(i) {
+                        opts.error_msg = Some(val.clone());
+                    } else {
+                        eprintln!("{APP}: --error requires a message");
+                        std::process::exit(2);
+                    }
+                }
+                "--shot" => {
+                    i += 1;
+                    if let Some(val) = args.get(i) {
+                        opts.shot_path = Some(PathBuf::from(val));
+                    } else {
+                        eprintln!("{APP}: --shot requires a file path");
+                        std::process::exit(2);
+                    }
+                }
+                "--test-sock" => {
+                    i += 1;
+                    if let Some(val) = args.get(i) {
+                        opts.test_sock = Some(PathBuf::from(val));
+                    } else {
+                        eprintln!("{APP}: --test-sock requires a socket path");
+                        std::process::exit(2);
+                    }
+                }
+                other => {
+                    eprintln!("{APP}: unknown argument {other}");
+                    std::process::exit(2);
+                }
+            }
+            i += 1;
+        }
+        std::process::exit(run_preview(opts));
+    }
+
+    // Daemon mode (default when no args or `--daemon` / `--resident`)
+    for a in &args {
+        if a != "--daemon" && a != "--resident" && a != "--standalone" {
+            eprintln!("{APP}: unknown argument {a} (see --help)");
+            std::process::exit(2);
+        }
+    }
+    std::process::exit(run_daemon(has_standalone));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_polkit_key_table() {
+        let kt = key_table();
+        let eff = kt.effective(&Map::new());
+        assert_eq!(eff.get("timeout_sec").and_then(|v| v.as_i64()), Some(120));
+        assert_eq!(eff.get("show_details").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn test_keysym_to_char_ascii_and_ukrainian() {
+        assert_eq!(keysym_to_char(b'A' as u32), Some('A'));
+        assert_eq!(keysym_to_char(b'!' as u32), Some('!'));
+        assert_eq!(keysym_to_char(0x06a6), Some('і'));
+        assert_eq!(keysym_to_char(0x06b7), Some('Ї'));
+        assert_eq!(keysym_to_char(0x0100_20ac), Some('€'));
+        assert_eq!(keysym_to_char(0xffb0), Some('0'));
+        assert_eq!(keysym_to_char(0xffb5), Some('5'));
+        assert_eq!(keysym_to_char(0xffb9), Some('9'));
+        assert_eq!(keysym_to_char(0xffae), Some('.'));
+        assert_eq!(keysym_to_char(0xffab), Some('+'));
+        assert_eq!(keysym_to_char(0xffad), Some('-'));
+        assert_eq!(keysym_to_char(0xffaa), Some('*'));
+        assert_eq!(keysym_to_char(0xffaf), Some('/'));
+        assert_eq!(keysym_to_char(XK_ESCAPE), None);
+    }
+
+    #[test]
+    fn test_stopped_status_contract() {
+        let st = stopped_status_json();
+        assert_eq!(st.get("running").and_then(Value::as_bool), Some(false));
+        assert_eq!(st.get("registered").and_then(Value::as_bool), Some(false));
+        assert_eq!(st.get("visible").and_then(Value::as_bool), Some(false));
+        assert_eq!(st.get("pending_count").and_then(Value::as_u64), Some(0));
+        assert_eq!(st.get("tray_icon").and_then(Value::as_bool), Some(false));
+        assert_eq!(
+            st.get("object_path").and_then(Value::as_str),
+            Some(OBJECT_PATH)
+        );
+    }
+
+    const G2: u16 = 1 << 13;
+
+    /// Keycodes 10.. with 6 columns (G1L1 G1L2 G2L1 G2L2 G2L3 G2L4, like `us,ua`):
+    /// 10 = a/A/ф/Ф, 11 = u/U/г/Г + AltGr ґ/Ґ, 12 = keypad End/1, 13 = 1/!.
+    fn us_ua_table() -> KeymapTable {
+        KeymapTable::from_parts(
+            10,
+            6,
+            vec![
+                0x61, 0x41, 0x06c6, 0x06e6, 0, 0, //
+                0x75, 0x55, 0x06c7, 0x06e7, 0x06ad, 0x06bd, //
+                0xff9c, 0xffb1, 0, 0, 0, 0, //
+                0x31, 0x21, 0, 0, 0, 0,
+            ],
+            xkb::STATE_MOD5,
+        )
+    }
+
+    #[test]
+    fn test_decode_us_ua_caps_altgr_and_keypad() {
+        let t = us_ua_table();
+        let shift = xkb::STATE_SHIFT;
+        let caps = xkb::STATE_LOCK;
+        assert_eq!(t.decode_char(10, 0, 0), Some('a'));
+        assert_eq!(t.decode_char(10, shift, 0), Some('A'));
+        assert_eq!(t.decode_char(10, caps, 0), Some('A'));
+        assert_eq!(t.decode_char(10, caps | shift, 0), Some('a'));
+        assert_eq!(t.decode_char(10, 0, 1), Some('ф'));
+        assert_eq!(t.decode_char(10, caps, 1), Some('Ф'));
+        // Stale group bits in the core state are replaced by the live XKB group.
+        assert_eq!(t.decode_char(10, G2, 0), Some('a'));
+        // AltGr on the Ukrainian group: г → ґ, Shift+AltGr → Ґ.
+        assert_eq!(t.decode_char(11, 0, 1), Some('г'));
+        assert_eq!(t.decode_char(11, xkb::STATE_MOD5, 1), Some('ґ'));
+        assert_eq!(t.decode_char(11, xkb::STATE_MOD5 | shift, 1), Some('Ґ'));
+        // Caps Lock never touches digits / punctuation.
+        assert_eq!(t.decode_char(13, caps, 0), Some('1'));
+        assert_eq!(t.decode_char(13, shift, 0), Some('!'));
+        // Keypad: NumLock (Mod2) XOR Shift picks the digit; End is not text.
+        assert_eq!(t.decode_char(12, STATE_MOD2, 0), Some('1'));
+        assert_eq!(t.decode_char(12, STATE_MOD2, 1), Some('1'));
+        assert_eq!(t.decode_char(12, 0, 0), None);
+        assert_eq!(t.decode_char(12, STATE_MOD2 | shift, 0), None);
+        // Unknown keycodes / empty keymaps / absurd groups never panic.
+        assert_eq!(t.decode_char(9, 0, 0), None);
+        assert_eq!(t.decode_char(255, 0, 7), None);
+        let empty = KeymapTable::from_parts(8, 0, Vec::new(), 0);
+        assert_eq!(empty.decode_char(10, shift, 0), None);
+        assert_eq!(empty.group0_keysym(10), 0);
+        assert_eq!(t.group0_keysym(11), 0x75);
+    }
+
+    #[test]
+    fn test_alt_combo_is_not_text_unless_alt_is_altgr() {
+        let t = us_ua_table();
+        assert!(t.is_alt_combo(xkb::STATE_MOD1));
+        assert!(!t.is_alt_combo(xkb::STATE_MOD5));
+        assert!(!t.is_alt_combo(0));
+        let alt_is_altgr = KeymapTable::from_parts(10, 2, vec![0x61, 0x41], xkb::STATE_MOD1);
+        assert!(!alt_is_altgr.is_alt_combo(xkb::STATE_MOD1));
+    }
+
+    #[test]
+    fn test_no_russian_only_letters_are_decoded() {
+        // Legacy Cyrillic keysyms of letters outside the Ukrainian alphabet decode to nothing.
+        for ks in [0x06a3, 0x06b3, 0x06d9, 0x06f9, 0x06dc, 0x06fc, 0x06df, 0x06ff] {
+            assert_eq!(keysym_to_char(ks), None, "keysym {ks:#x}");
+        }
+    }
+
+    #[test]
+    fn test_dropdown_key_step() {
+        use crate::ui::IdentityKey;
+        assert_eq!(dropdown_key_step(XK_F4, 0, false), Some(IdentityKey::Toggle));
+        assert_eq!(dropdown_key_step(XK_DOWN, xkb::STATE_MOD1, false), Some(IdentityKey::Toggle));
+        assert_eq!(dropdown_key_step(XK_DOWN, 0, false), None);
+        assert_eq!(dropdown_key_step(XK_DOWN, 0, true), Some(IdentityKey::Next));
+        assert_eq!(dropdown_key_step(XK_KP_UP, 0, true), Some(IdentityKey::Prev));
+        assert_eq!(dropdown_key_step(XK_LEFT, 0, true), None);
+    }
+
+    #[test]
+    fn test_next_wake_ms_bounds() {
+        let ms = Duration::from_millis;
+        assert_eq!(next_wake_ms(&[]), 1000);
+        assert_eq!(next_wake_ms(&[None, None]), 1000);
+        assert_eq!(next_wake_ms(&[Some(ms(530)), Some(ms(500)), None]), 500);
+        // Already due → 1 ms (never 0 = busy spin, never negative = sleep forever).
+        assert_eq!(next_wake_ms(&[Some(Duration::ZERO)]), 1);
+        assert_eq!(next_wake_ms(&[Some(Duration::from_micros(1500))]), 2);
+        assert_eq!(next_wake_ms(&[Some(Duration::from_secs(3600))]), 1000);
+        assert_eq!(next_wake_ms(&[Some(Duration::MAX)]), 1000);
+    }
+}
