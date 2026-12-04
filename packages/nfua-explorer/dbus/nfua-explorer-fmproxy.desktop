@@ -1,7 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Explorer as system file manager
-Comment=Folder, show-in-folder and Recycle Bin requests from apps and the desktop go to File Explorer
-Exec=/usr/bin/python3 @APP_DIR@/fmproxy.py
-NoDisplay=true
-X-GNOME-Autostart-Phase=Initialization

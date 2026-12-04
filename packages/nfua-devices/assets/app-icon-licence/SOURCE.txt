@@ -1,4 +1,0 @@
-Fluent UI System Icons (Regular style) glyph origin in nfua_common/data/fluent/ (slot devices.app -> fluent:print), rendered into the nfua-devices hicolor PNG app icons at install / stage time.
-
-Licence: MIT (LICENSE in this folder)
-Origin:  nfua_common/data/fluent/ (FluentSystemIcons-Regular.ttf, FluentSystemIcons-Regular.json, LICENSE, SOURCE.txt)

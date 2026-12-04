@@ -1,5 +1,0 @@
-# Neutral public NTP pool for NFUA OS (G-12).
-pool 0.pool.ntp.org iburst
-pool 1.pool.ntp.org iburst
-pool 2.pool.ntp.org iburst
-pool 3.pool.ntp.org iburst

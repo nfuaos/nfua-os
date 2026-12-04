@@ -1,8 +1,0 @@
-# NFUA OS restore points: what the boot menu entry "NFUA OS: restore points" starts instead of the desktop.
-# Installed by nfua-restore's install.py --helper.
-[Unit]
-Description=Restore point console (NFUA OS)
-Documentation=man:systemd.special(7)
-Requires=sysinit.target nfua-restore-console.service
-After=sysinit.target nfua-restore-console.service
-AllowIsolate=yes

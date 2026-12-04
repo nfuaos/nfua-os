@@ -1,8 +1,0 @@
-PRETTY_NAME="NFUA OS 26.04 Beta"
-NAME="NFUA OS"
-VERSION_ID="26.04"
-VERSION="26.04 Beta (resolute)"
-VERSION_CODENAME=resolute
-ID=nfuaos
-ID_LIKE="ubuntu debian"
-UBUNTU_CODENAME=resolute

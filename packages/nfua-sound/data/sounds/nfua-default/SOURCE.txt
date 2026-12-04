@@ -1,3 +1,0 @@
-Source: synth.py (pure-Python mathematical waveform synthesis; zero third-party samples)
-Copyright 2026 NFUA OS
-Licence: CC0-1.0

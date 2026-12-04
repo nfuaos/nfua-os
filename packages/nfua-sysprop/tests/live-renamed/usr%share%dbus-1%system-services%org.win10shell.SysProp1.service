@@ -1,5 +1,0 @@
-[D-BUS Service]
-# The old bus name, for ONE release after the rename: it starts the renamed helper, which owns both names.
-Name=org.win10shell.SysProp1
-Exec=/usr/bin/python3 -I /usr/local/libexec/nfua-sysprop/nfua-sysprop-service
-User=root

@@ -1,7 +1,0 @@
-#!/bin/sh
-# D-Bus activation of org.freedesktop.Notifications (user file
-# ~/.local/share/dbus-1/services/org.freedesktop.Notifications.service, which wins over the
-# system's xfce4-notifyd file): the Action Center daemon, which then owns the name
-# (notifserver.py).  run.py refuses a start on any other bus (a private test bus) unless
-# NFUA_AC_DATA and NFUA_AC_CONFIG are private: see README "D-Bus activation".
-exec /usr/bin/python3 "$(dirname "$(realpath "$0")")/run.py" --daemon

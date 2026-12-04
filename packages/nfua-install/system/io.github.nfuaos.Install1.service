@@ -1,4 +1,0 @@
-[D-BUS Service]
-Name=io.github.nfuaos.Install1
-Exec=/usr/bin/python3 -I -B /usr/local/libexec/nfua-install/nfua-install-helper
-User=root

@@ -1,4 +1,0 @@
-Test packages for sigcheck.py (dpkg-sig style _gpgbuilder member), made once on 2026-11-20 with two throwaway
-test keys (secret keys not kept): maker-key.asc (fingerprint in maker-key.fpr) signed signed-good.deb,
-signed-tampered.deb (data part changed after signing) and signed-partial.deb (signature lists 2 of 3 parts);
-other-key.asc signed signed-wrongkey.deb; unsigned.deb has no signature. Package zoomish 6.7.5-1, Architecture all.

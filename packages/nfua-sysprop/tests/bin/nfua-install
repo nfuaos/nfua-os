@@ -1,9 +1,0 @@
-#!/usr/bin/python3
-# stand-in nfua-install (tests): records the call and env sanitization checks
-import json, os, sys
-open(os.path.join(os.environ["NFUA_SP_TOOLS_STATE"], "calls.jsonl"), "a").write(json.dumps({
-    "tool": "nfua-install",
-    "argv": sys.argv[1:],
-    "env_has_agent": any(k.startswith(("CLAUDE", "ANTIGRAVITY_", "AGY_")) for k in os.environ),
-    "env_has_sysprop": any(k.startswith("NFUA_SYSPROP_") for k in os.environ),
-}) + "\n")

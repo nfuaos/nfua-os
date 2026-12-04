@@ -1,9 +1,0 @@
-Taskbar & Tray / Tray-Net, one-colour line art (svg-tintable; currentColor, plus the fixed-colour warning / disconnected badges as drawn): the user's set, copied unchanged
-origin: ours (NFUA art); source folder: <concepts>/Taskbar & Tray/Tray-Net/svg-tintable/
-the user's picks 2026-11-20: symbol.ethernet = wired, symbol.wifi = wifi-4 (10:33 copy), symbol.ethernet-warn = wired-warn,
-symbol.network-disconnected = disconnected; wired / wired-warn / disconnected as redrawn by the user at 11:00
-sha256 of every file:
-ad8551bd6c2678ae3cc3f99a384d8a430808233ae555a67aa0ed3ab04da2430c  disconnected.svg
-dc3e75513efe8cef327734deca6bbe0ddbaa0eb042164e3fc1d3be7f8f2c8d29  wifi-4.svg
-9c78d32e5b5f712e58fc792eef0179b0e92a3a8f394dd2bbf1e575eb7b791bb9  wired.svg
-eac21f1e26fbcecc3231beea016106a36e9d7ee97dec32399210e354f45bf289  wired-warn.svg

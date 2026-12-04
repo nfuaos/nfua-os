@@ -1,2 +1,0 @@
-#!/bin/sh
-exec python3 "$(dirname "$(realpath "$0")")/standin.py" nfua-frames "$@"

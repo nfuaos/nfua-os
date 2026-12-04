@@ -1,9 +1,0 @@
-#!/bin/sh
-# nfua_common test harness (0.1.27): the fallback "no root for tests" sudo. Used when the shell
-# tools' allow-list shim (<apps>/nfua-shell/tools/test-sudo/sudo) is not there: every sudo
-# call inside a test is refused. Exit 1, one line on stderr, a line in $NFUA_TEST_ROOT_LOG if set.
-echo "sudo refused in a test (nfua_common no-root fallback; no allow-list shim found): sudo $*" >&2
-if [ -n "${NFUA_TEST_ROOT_LOG:-}" ]; then
-    printf '%s refused (library fallback) pid=%s: sudo %s\n' "$(date '+%F %T')" "$$" "$*" >> "$NFUA_TEST_ROOT_LOG" 2>/dev/null
-fi
-exit 1

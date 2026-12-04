@@ -1,4 +1,4 @@
-NFUA OS 26.04-beta3.0 Written Source Code Offer
+NFUA OS 26.04-beta3.1 Written Source Code Offer
 ===============================================
 
 Offeror: NoobFromUA / NFUA OS Project (hinoobfromua@gmail.com)
@@ -13,11 +13,11 @@ a package's /usr/share/doc/<package>/copyright says otherwise (including
 Complete Corresponding Source code for all GPL/LGPL binaries shipped in this
 release (matching the exact package versions in `sources/gpl-sources-manifest.txt`)
 is published free of charge alongside the release images (GPLv3 Section 6(d)):
-  - Source bundle: https://pub-ea976d6a36654a42802198bcc9d3f1ef.r2.dev/26.04-beta3.0/sources/
+  - Source bundle: https://pub-ea976d6a36654a42802198bcc9d3f1ef.r2.dev/26.04-beta3.1/sources/
   - Project git repositories: https://github.com/nfuaos
 
 In addition, in accordance with GPLv2 Section 3(b) and GPLv3 Section 6(b), for
-a period of three (3) years from the date of distribution of NFUA OS 26.04-beta3.0,
+a period of three (3) years from the date of distribution of NFUA OS 26.04-beta3.1,
 NoobFromUA / NFUA OS Project offers to provide any third party, upon written
 request to hinoobfromua@gmail.com, a complete machine-readable copy of the corresponding source
 code for a charge no more than our cost of physically performing source

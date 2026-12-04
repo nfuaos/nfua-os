@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
-<g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="butt" stroke-linejoin="miter">
-    <polygon points="2.8,6.4 29.2,6.4 29.2,22.4 12.2,22.4 7.2,27.0 7.2,22.4 2.8,22.4"/>
-    <line x1="7.2" y1="11.8" x2="24.8" y2="11.8" stroke-width="1.35"/>
-    <line x1="7.2" y1="16.4" x2="19.8" y2="16.4" stroke-width="1.35"/>
-  </g>
-</svg>

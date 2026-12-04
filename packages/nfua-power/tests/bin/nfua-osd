@@ -1,4 +1,0 @@
-#!/bin/sh
-# Stand-in for a program the handler or the window starts: one line in $W/calls.log, nothing else.
-echo "$(basename "$0") $*" >> "${W:?}/calls.log"
-exit 0

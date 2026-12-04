@@ -1,4 +1,0 @@
-# The app icon nfua-startmenu: the picture the user chose (2026-11-20, via the coordinator), used as given.
-# Rebuild: NFUA_ASSETS_DIR=<folder that holds the icon sets> python3 tools/make_app_icon.py
-source: nfua-discord/icons-flat/nfua-cyan.png
-sha256: 025f8965a0dd864e402e0a812a7163093aa1c4b9708a263a1e60201d5990dad0

@@ -1,3 +1,0 @@
-#!/bin/sh
-# Stand-in for the Network Settings app (nfua-network): notes its words in $W/nfua-network.log, opens nothing.
-echo "$*" >> "${W:?}/nfua-network.log"

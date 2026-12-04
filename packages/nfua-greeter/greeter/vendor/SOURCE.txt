@@ -1,5 +1,0 @@
-NFUA's own code: a pinned copy of the NFUA lock screen's drawing code (not third-party).
-Source: the nfua-lockscreen repo (ui/lockui.py, ui/x11.py), copied by tools/sync-lockui.py; the commit and the
-  sha256 of each copied file are in VENDOR.json. lockscreen/ is the greeter's own stand-in package (not a copy).
-Copyright: the NFUA OS project (the same holder and licence as this repo's root LICENSE)
-Licence: Unlicense

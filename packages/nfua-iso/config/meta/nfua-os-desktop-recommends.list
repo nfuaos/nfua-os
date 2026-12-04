@@ -1,7 +1,0 @@
-# Optional desktop accessories (Recommends of nfua-os-desktop so users can uninstall them
-# cleanly without removing nfua-os-desktop; listed in config/packages/nfua.list for the ISO).
-nfua-calc
-nfua-paint
-nfua-sticky
-nfua-voice
-nfua-dictate

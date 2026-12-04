@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
-<g fill="none" stroke="currentColor" stroke-linecap="butt" stroke-linejoin="miter">
-    <circle cx="16.0" cy="16.0" r="10.8" stroke-width="1.65"/>
-    <ellipse cx="16.0" cy="16.0" rx="5.2" ry="10.8" stroke-width="1.35"/>
-    <line x1="5.2" y1="16.0" x2="26.8" y2="16.0" stroke-width="1.35"/>
-    <line x1="6.8" y1="10.8" x2="25.2" y2="10.8" stroke-width="1.2"/>
-    <line x1="6.8" y1="21.2" x2="25.2" y2="21.2" stroke-width="1.2"/>
-  </g>
-</svg>

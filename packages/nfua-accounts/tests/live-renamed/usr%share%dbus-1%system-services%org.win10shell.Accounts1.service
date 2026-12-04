@@ -1,4 +1,0 @@
-[D-BUS Service]
-Name=org.win10shell.Accounts1
-Exec=/usr/bin/python3 -I /usr/local/libexec/nfua-accounts/nfua-accounts-helper
-User=root

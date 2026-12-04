@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
-  <polygon points="15,3.8 25.2,9 15,14.2 4.8,9" fill="#ffd500"/>
-  <polygon points="4.8,9 15,14.2 15,25.2 4.8,20" fill="#f59e0b"/>
-  <polygon points="25.2,9 15,14.2 15,25.2 25.2,20" fill="#d97706"/>
-  <circle cx="21.5" cy="20.5" r="5.5" fill="#1b2838" stroke="#38bdf8" stroke-width="2.2"/>
-  <line x1="25.2" y1="24.2" x2="29" y2="28" stroke="#2563eb" stroke-width="2.8" stroke-linecap="round"/>
-</svg>

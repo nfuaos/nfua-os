@@ -1,7 +1,0 @@
-{
-  "_comment": "Neutral role names shown for each physical drive on System > Storage. The drive holding / is always the system drive. Your own roles (matched by serial number or by a volume's file-system label, never by sdX) go into ~/.config/nfua/settings/storage.json under \"roles\": {\"by_serial\": {...}, \"by_label\": {...}}.",
-  "system": "Active system",
-  "other": "Data drive",
-  "by_serial": {},
-  "by_label": {}
-}

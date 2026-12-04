@@ -1,5 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="40" height="40">
-  <defs><mask id="front"><rect width="40" height="40" fill="white"/><rect x="6" y="14" width="22" height="18" fill="black"/></mask></defs>
-  <g fill="currentColor" mask="url(#front)"><rect x="13" y="8" width="22" height="2"/><rect x="13" y="24" width="22" height="2"/><rect x="13" y="8" width="2" height="18"/><rect x="33" y="8" width="2" height="18"/></g>
-  <g fill="currentColor"><rect x="6" y="14" width="22" height="2"/><rect x="6" y="30" width="22" height="2"/><rect x="6" y="14" width="2" height="18"/><rect x="26" y="14" width="2" height="18"/></g>
-</svg>

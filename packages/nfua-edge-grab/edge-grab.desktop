@@ -1,7 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Window edge resize and snapping
-Comment=Resize zone outside window borders, vertical maximize and Snap Assist reports (edge-grab)
-Exec=sh -c 'exec "$HOME/.local/bin/edge-grab-start" --start'
-OnlyShowIn=XFCE;
-X-GNOME-Autostart-enabled=true

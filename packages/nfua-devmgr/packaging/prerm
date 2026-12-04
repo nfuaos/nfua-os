@@ -1,6 +1,0 @@
-# like the user install's --undo: before the helper goes, every device Device Manager disabled is enabled
-# again and its udev rules file removed (a USB rule would keep a device off with no program left to undo it);
-# an upgrade keeps them (the new helper reads the same state)
-if [ "$1" = remove ] && [ -s /var/lib/nfua-devmgr/disabled.json ] && [ -f /usr/libexec/nfua/nfua-devmgr-helper ]; then
-    python3 -I /usr/libexec/nfua/nfua-devmgr-helper --enable-all || true
-fi

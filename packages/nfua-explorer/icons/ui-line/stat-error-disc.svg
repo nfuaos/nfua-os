@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
-<g fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="butt" stroke-linejoin="miter">
-    <circle cx="16.0" cy="16.0" r="10.8"/>
-    <line x1="11.6" y1="11.6" x2="20.4" y2="20.4"/>
-    <line x1="20.4" y1="11.6" x2="11.6" y2="20.4"/>
-  </g>
-</svg>

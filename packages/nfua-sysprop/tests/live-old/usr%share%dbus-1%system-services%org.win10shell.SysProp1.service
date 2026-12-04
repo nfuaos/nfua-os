@@ -1,4 +1,0 @@
-[D-BUS Service]
-Name=org.win10shell.SysProp1
-Exec=/usr/bin/python3 -I /usr/local/libexec/win10sysprop/win10sysprop-service
-User=root

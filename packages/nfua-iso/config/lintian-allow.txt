@@ -1,7 +1,0 @@
-# lintian error tags allowed on the build's own packages (nfua_iso/lintian.py): `TAG [PACKAGE-GLOB]  # reason`.
-# Every line is reviewed; warnings never fail the build (they go to build/logs/lintian.log).
-diversion-for-unknown-file nfua-session  # its preinst diverts the archive mpv package's own conffile /etc/mpv/mpv.conf (dpkg-divert --rename) so the session's system defaults can take its place; postrm takes it back (nfua-session README)
-diversion-for-unknown-file nfua-scroll  # its postinst diverts xserver-xorg-input-libinput's /usr/lib/xorg/modules/input/libinput_drv.so (dpkg-divert --rename) to libinput_drv.so.nfua-orig so the patched driver takes its place; prerm takes it back
-sharedobject-in-library-directory-missing-soname linux-gamecapture  # libVkLayer_gamecapture.so is a Khronos implicit Vulkan layer plugin dlopen()ed via /usr/share/vulkan/implicit_layer.d/gamecapture_64.json, never linked by SONAME
-package-section-games-but-contains-no-game nfua-games  # APP SIDE, reported 2026-11-28: its package.toml says section "games" but it ships no program in /usr/games (a game launcher, not a game): section "misc" fixes it
-package-section-games-but-contains-no-game nfua-gamemode  # APP SIDE, reported 2026-11-28: as nfua-games (a performance mode, not a game)

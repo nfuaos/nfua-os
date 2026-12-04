@@ -1,9 +1,0 @@
-[Game Store Streaming]
-title=Game Store Streaming
-description=A game store client streaming games from this PC to another device on the local network
-ports=27031:27036/udp|27036,27037/tcp
-
-[Game Store LAN Transfers]
-title=Game Store Local Network Transfers
-description=A game store client copying installed games between computers on the same network, and finding them
-ports=27040/tcp|27036/udp

@@ -1,9 +1,0 @@
-#!/usr/bin/python3 -I
-"""Stand-in smbstatus: `--json` prints smbstatus.json next to this file (or an empty status)."""
-import os, sys
-HERE = os.path.dirname(os.path.realpath(__file__))
-if "--json" not in sys.argv:
-    print("stand-in smbstatus: only --json", file=sys.stderr)
-    sys.exit(2)
-p = os.path.join(HERE, "smbstatus.json")
-print(open(p).read() if os.path.exists(p) else '{"timestamp": "now", "version": "4.23.6", "smb_conf": "x"}')

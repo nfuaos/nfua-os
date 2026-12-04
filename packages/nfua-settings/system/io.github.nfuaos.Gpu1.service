@@ -1,4 +1,0 @@
-[D-BUS Service]
-Name=io.github.nfuaos.Gpu1
-Exec=/usr/bin/python3 -I -B /usr/local/libexec/nfua-settings/nfua-settings-gpu-helper
-User=root

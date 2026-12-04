@@ -1,4 +1,0 @@
-# Disable USB autosuspend on parent USB devices that expose a HID interface
-# (mice, keyboards, wireless gaming dongles). bInterfaceClass lives on the
-# usb_interface child, while power/control lives on the parent usb_device (R33).
-ACTION=="add|bind", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTR{bInterfaceClass}=="03", TEST=="../power/control", ATTR{../power/control}="on"

@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.5625 3.9844 26.8750 26.8750" width="32" height="32">
-  <circle cx="16.0" cy="26.0" r="1.9" fill="currentColor" fill-opacity="1.0"/>
-  <path d="M 12.61,22.61 A 4.8,4.8 0 0 1 19.39,22.61" fill="none" stroke="currentColor" stroke-opacity="1.0" stroke-width="2.1" stroke-linecap="butt"/>
-  <path d="M 9.49,19.49 A 9.2,9.2 0 0 1 22.51,19.49" fill="none" stroke="currentColor" stroke-opacity="1.0" stroke-width="2.1" stroke-linecap="butt"/>
-  <path d="M 6.38,16.38 A 13.6,13.6 0 0 1 25.62,16.38" fill="none" stroke="currentColor" stroke-opacity="0.28" stroke-width="2.1" stroke-linecap="butt"/>
-  <path d="M 3.27,13.27 A 18.0,18.0 0 0 1 28.73,13.27" fill="none" stroke="currentColor" stroke-opacity="0.28" stroke-width="2.1" stroke-linecap="butt"/>
-</svg>

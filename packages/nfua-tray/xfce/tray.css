@@ -1,3 +1,0 @@
-/* nfua-tray: space between XFCE Status Tray icons. Used with square-icons=false,
-   single-row=true, icon-size=24. More/less space: change the padding, then `xfce4-panel -r`. */
-#sn-button { padding-left: 4px; padding-right: 4px; }

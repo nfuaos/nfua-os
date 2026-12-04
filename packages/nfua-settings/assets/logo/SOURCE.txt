@@ -1,8 +1,0 @@
-# The user's NFUA logo, variant "cyan-yellow-gold" (cyan #38bdf8 squares, centre #ffd700; transparent, the grid
-# fills the canvas; NFUA art, CC0 1.0, origin ours). From the user's folder nfua-discord/icons-transparent/blue-yellow/
-# (2026-11-19). The warmer sibling nfua-cyan-yellow-old-* (#facc15) is a one-name swap (brandart.LOGO).
-# sha256  file  made from (relative to the set folder; copied as is)
-329f5ae3bd64fed23bf84d44ebde4c8716bf5dfac1914beab52201abacc0a52e  nfua-cyan-yellow-gold-54.png  icons-transparent/blue-yellow/nfua-cyan-yellow-gold-54.png
-97553ca9b774f5e58ef24f8e3f6103b8c67a2a92ca545cd3805cebc85601f239  nfua-cyan-yellow-gold-108.png  icons-transparent/blue-yellow/nfua-cyan-yellow-gold-108.png
-b076a9e28cb807b0fd88ccf3150061ce8b7d207ce1bc6671d68a9f1ad3c71101  nfua-cyan-yellow-gold-162.png  icons-transparent/blue-yellow/nfua-cyan-yellow-gold-162.png
-f9b54283008eb4db3d343dbb7622b58740468d4cda9142270182df2ef745c772  nfua-cyan-yellow-gold-540.png  icons-transparent/blue-yellow/nfua-cyan-yellow-gold-540.png

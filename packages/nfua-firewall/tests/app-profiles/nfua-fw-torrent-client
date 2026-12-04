@@ -1,4 +1,0 @@
-[Torrent Client]
-title=Torrent Client
-description=Torrent client: incoming peer connections, DHT and uTP (TCP and UDP on the listening port set in the client)
-ports=51413/tcp|51413/udp

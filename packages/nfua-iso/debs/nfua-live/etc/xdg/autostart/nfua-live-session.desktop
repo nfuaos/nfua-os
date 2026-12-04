@@ -1,6 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=NFUA OS live session
-Exec=/usr/libexec/nfua-live/session-start
-NoDisplay=true
-X-GNOME-Autostart-enabled=true

@@ -1,4 +1,0 @@
-#!/bin/bash
-# Stand-in ddcutil: the OSD must never call it; a call is logged (and the test fails on it).
-echo "ddcutil $*" >> "${NFUA_OSD_STUB:-/dev/null}/calls.log"
-exit 1

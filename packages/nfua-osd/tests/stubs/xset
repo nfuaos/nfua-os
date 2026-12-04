@@ -1,3 +1,0 @@
-#!/bin/bash
-# Stand-in xset: logged only (the real screen is never blanked).
-echo "xset $*" >> "${NFUA_OSD_STUB:?}/calls.log"

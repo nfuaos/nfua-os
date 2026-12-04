@@ -1,5 +1,0 @@
-#!/bin/sh
-# apt's DPkg::Pre-Install-Pkgs hook (protocol version 3 on stdin): a restore point before package changes.
-# Never fails apt.
-/usr/bin/python3 -I -B /usr/local/libexec/nfua-restore/nfua-restore-helper --apt-hook || true
-exit 0

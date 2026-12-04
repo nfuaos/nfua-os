@@ -1,4 +1,0 @@
-[D-BUS Service]
-Name=io.github.nfuaos.Accounts1
-Exec=/usr/bin/python3 -I -B /usr/local/libexec/nfua-accounts/nfua-accounts-helper
-User=root

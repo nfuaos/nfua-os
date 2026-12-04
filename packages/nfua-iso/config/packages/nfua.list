@@ -1,8 +1,0 @@
-# The NFUA packages of the image (plan 2.3 step 8): the metapackage nfua-os-desktop pulls the rest from the build's
-# local repository (build/repo, copy:// [trusted=yes], never in the image's own sources).
-nfua-os-desktop
-nfua-calc
-nfua-paint
-nfua-sticky
-nfua-voice
-nfua-dictate

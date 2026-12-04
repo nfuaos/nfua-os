@@ -1,5 +1,0 @@
-#!/bin/sh
-# Trap: a program a test must never run for real. Logged next to the work folder, then fails.
-W=$(dirname "$(dirname "$(realpath "$0")")")
-echo "$(basename "$0") $*" >> "$W/trap.log"
-exit 97

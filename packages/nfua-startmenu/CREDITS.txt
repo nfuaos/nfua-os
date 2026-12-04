@@ -1,9 +1,0 @@
-Category icons in All Programs (icons/category/): the NFUA "Start Menu" set, drawn for NFUA OS (ours),
-two colourways (nfua, multi); slots in assets/slots.json. Sizes the set does not ship are rendered from its SVG
-by tools/make_category_icons.py.
-Office (icons/category/office-<colourway>_*.png): drawn for NFUA OS in the set's style by tools/make_category_icons.py
-(ours, 2026-11-20); the earlier blue stacked-sheets picture (origin unknown) left the repo.
-Earlier sets (Flaticon 3D Color with its attribution, round 3D, macOS style, ...) left the repo on 2026-11-19; see git history.
-
-Folder icons (icons/folder/): the NFUA "Folder" set (Classic, Esports), drawn for NFUA OS (ours).
-App icon nfua-startmenu (icons/app/): the user's own picture nfua-cyan.png (chosen 2026-11-20; icons/app/SOURCE), built by tools/make_app_icon.py.

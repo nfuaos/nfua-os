@@ -1,8 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Install NFUA OS
-Comment=Install NFUA OS on this computer
-Exec=/usr/libexec/nfua-live/install-os
-Icon=drive-harddisk
-Terminal=false
-Categories=System;

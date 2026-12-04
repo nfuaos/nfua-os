@@ -1,8 +1,0 @@
-{
- "source": "nfua-lockscreen",
- "commit": "960fd4c",
- "files": {
-  "lockui.py": "930ed490ac6bff6a2b8e20dee964f3d768feed92ef8ea34a47a6e617bf790221",
-  "x11.py": "ab878a71ed61cdaa828788ac151176127d7f537034d5cfc9df23cdfc4ab33f03"
- }
-}

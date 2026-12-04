@@ -1,5 +1,0 @@
-# Depends of the nfua-os-nvidia metapackage (debs/nfua-os-nvidia; AUD-54, AUD-92, Upgrade P1-7):
-# driver branch packages live in nfua-os-nvidia-recommends.list so switching branches does not remove this metapackage.
-nvidia-settings
-nvidia-prime
-nvidia-vaapi-driver

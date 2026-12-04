@@ -1,4 +1,0 @@
-# Recommends of the nfua-os-nvidia metapackage (debs/nfua-os-nvidia; Upgrade P1-7):
-# default open-kernel NVIDIA driver branch (also listed in config/packages/nvidia.list for ISO builds).
-nvidia-driver-595-open
-linux-modules-nvidia-595-open-generic

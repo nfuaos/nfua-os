@@ -1,6 +1,0 @@
-# Only in the live session; the installer removes exactly these and what only they needed.
-casper
-calamares
-# the live session's own packages (debs/): the installer's steps, the launcher, the installer settings
-nfua-live
-nfua-calamares-settings
