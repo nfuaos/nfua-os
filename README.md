@@ -4,12 +4,12 @@
   <img src="docs/assets/hero-banner.png" alt="NFUA OS — Pure-Rust Gaming Linux Desktop" width="100%">
 </a>
 
-### 100% Xfce-free Pure-Rust desktop OS (`nfua-wm` + `nfua-sessiond` + `nfua-helperd` + 86 built-in apps) on uncomposited X11 — up to **10× faster** launches, **0.69 GB idle RAM**, built-in live wallpapers, and **Day 1 Fortnite Linux Beta** (1-click Epic Games Store + 4 EAC v2 kernel flags).
+### 100% Xfce-free Pure-Rust gaming Linux OS (`nfua-wm` + `nfua-sessiond` + `nfua-helperd` + 86 built-in apps) — **0.69 GB idle RAM**, **real uncomposited hardware fullscreen**, **Day 1 Fortnite Linux Beta**, **Laptop Command Center**, **Pressure Vessel zero-copy OBS capture**, and **1-click live OTA updates**.
 
-**[Website &amp; Downloads](https://nfuaos.org)** · **[Pure-Rust Shell Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Patch Notes](https://nfuaos.org/patches#beta-3.1)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
+**[Website &amp; Downloads](https://nfuaos.org)** · **[Pure-Rust Shell Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Beta 3.3 Patch Notes](https://nfuaos.org/patches#beta-3.3)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
 [![Release](https://img.shields.io/github/v/release/nfuaos/nfua-os?label=release&style=flat-square&color=1f6feb)](https://github.com/nfuaos/nfua-os/releases/latest)
-[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%203.0-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-3.1)
+[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%203.3-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-3.3)
 [![Rust Shell](https://img.shields.io/badge/stack-100%25%20Pure%20Rust%20%28Zero%20Xfce%29-f97316?style=flat-square)](https://github.com/nfuaos/nfua-shell-rs)
 [![License](https://img.shields.io/badge/license-Unlicense%20%2F%20GPL--2.0-2ea043?style=flat-square)](LICENSE)
 [![Base](https://img.shields.io/badge/base-Ubuntu%2026.04%20LTS-e95420?style=flat-square)](https://ubuntu.com)
@@ -25,7 +25,7 @@
 </div>
 
 > [!IMPORTANT]
-> **NFUA OS 26.04 Beta 3.2 (100% Xfce-Free Pure-Rust Desktop)** is now live ([read the visual Patch Notes](https://nfuaos.org/patches#beta-3.1)). Every piece of the desktop — window manager (`nfua-wm`), session supervisor (`nfua-sessiond`), 11/11 root Polkit helpers (`nfua-helperd`), and the entire shell (`nfua-shell-rs`) — is now 100% Pure Rust with zero Xfce packages shipped. **Beta 2.0** and **Beta 1.3** stay permanently archived. Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or drop by [Discord](https://nfuaos.org/discord).
+> **NFUA OS 26.04 Beta 3.3** is live via 1-click GPG-signed APT OTA ([read the visual Patch Notes](https://nfuaos.org/patches#beta-3.3))! Install either verified Beta 3.2 ISO below and click **Updates** to jump straight to **Beta 3.3** — adding the **Laptop Command Center** (fan profiles, RAPL CPU power-limit unlock, battery charge caps, Intel `i915` PSR2 freeze fix), **Steam Pressure Vessel zero-copy Vulkan OBS capture**, **144 Hz 4K live wallpapers**, **native-first Steam defaults** (Shader Pre-Caching off), **borderless fullscreen stacking**, and **international comma-decimal HiDPI scaling**. Zero Xfce, zero PyQt6, zero Electron. Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or drop by [Discord](https://nfuaos.org/discord).
 
 > [!NOTE]
 > The full Pure-Rust desktop workspace (`Cargo.toml`, `crates/nfua-common-rs`, `apps/nfua-*-rs` — 80 crates, 2,754+ unit tests, 0 warnings) now lives directly at the root of this repository (mirrored in [`nfuaos/nfua-shell-rs`](https://github.com/nfuaos/nfua-shell-rs)). The legacy Beta 1.3 Python/PyQt6 implementation remains permanently preserved on tag [`v26.04-beta1.3`](https://github.com/nfuaos/nfua-os/tree/v26.04-beta1.3).
@@ -34,7 +34,7 @@
 
 ## Pure-Rust Optimization — Real-Hardware Benchmarks (Up to 10× Faster, 2.5×–44× Less RAM)
 
-In **Beta 2.0**, the entire desktop shell and everyday apps were rewritten from Python/Qt into **Pure Rust** — zero GUI toolkits, CPU-rendered via `tiny-skia` into MIT-SHM buffers over `x11rb`, compiled with LTO into a single stripped **~43 MB** multi-call binary answering to **85 applet names**.
+The entire desktop shell, window manager, and 86 everyday apps are written from scratch in **Pure Rust** — zero GNOME, KDE, Xfce, Qt, GTK, or Electron. Rendered with `tiny-skia` + AVX2 SIMD into MIT-SHM buffers over `x11rb` (`0.00` idle wakeups/s), compiled with LTO into a single stripped **~45 MB** multi-call binary.
 
 <p align="center">
   <img src="docs/assets/beta20-ram-before-after.webp" alt="Real 4 GB laptop running 16 apps open simultaneously: Beta 1.3 Python 1.6 GB (44%) vs Beta 2.0 Pure Rust 0.8 GB (22%)" width="100%">
@@ -102,22 +102,24 @@ In **Beta 2.0**, the entire desktop shell and everyday apps were rewritten from 
 
 ## Why X11 + Pure Rust?
 
-- **Lowest possible input latency:** X11 with the window compositor **OFF by default** (`F12` toggles anytime) eliminates forced compositor buffering and frame-pacing overhead in competitive shooters and MOBAs.
-- **Built-in Live Wallpapers (zero compositor needed):** `.mp4` video loops plus procedural scenes (*Aurora Silk*, *Starfield*, *Ambient Hue-Shift*) with adjustable FPS cap and automatic pause in fullscreen games and on battery.
+- **Real Uncomposited Hardware Fullscreen:** X11 with the compositor **OFF by default** (`F12` toggles anytime) lets games scan out directly to the GPU (true page-flipping) rather than forcing Wayland-style composited borderless buffering — plus automatic borderless fullscreen stacking above the taskbar.
+- **Pipelined 144 Hz 4K Live Wallpapers (zero compositor needed):** `.mp4` video loops plus procedural scenes (*Aurora Silk*, *Starfield*, *Ambient Hue-Shift*) running smoothly at 144 Hz in 4K with automatic pause in fullscreen games and on battery.
+- **Dedicated Laptop Command Center (`System → Laptop`):** Auto-detected vendor fan/cooling profiles, Intel/AMD RAPL PL1 CPU power-limit unlock, multi-vendor battery charge limits, 1-click Intel `i915` PSR2 display-freeze fix, and out-of-the-box Fn media/brightness hotkeys.
+- **Zero-Copy OBS Vulkan Capture Inside Steam Pressure Vessel:** Pre-installed `linux-gamecapture` bridges Steam Linux Runtime / Proton containers directly to host OBS via a peer-UID-verified abstract Unix socket (`@linux-gamecapture-<uid>`) with zero extra frame copies.
 - **Game Mode (`Win+G`) &amp; Fullscreen-Proof `Ctrl+Alt+Del`:** Freezes selected background apps (`SIGSTOP`), pins game CPU cores cleanly, and gives you a raw XInput2 `Ctrl+Alt+Del` rescue overlay that pops over frozen fullscreen games with 1-click *Kill game*.
 - **Familiar Classic &amp; Modern Workflow, 86 Built-In Apps:** Classic or Modern Taskbar, inline taskbar search pill, tabbed File Explorer with non-blocking copies &amp; dual pane (`F3`), brand-new Pure-Rust **PDF Viewer** (`nfua-pdf`) and **1-Button Voice Recorder** (`nfua-recorder`), Instant Search (`Win+S`), Clipboard History (`Win+V`), Snip (`Print`), Task Manager, Device Manager, Disk Management, Services, Event Viewer, Task Scheduler, Firewall, and Registry Editor with full undo history.
 - **Full control with guardrails:** Zero telemetry, zero forced updates, zero forced accounts. System-changing tools use explicit confirmations, Polkit privilege elevation, and automatic restore points.
 
 ---
 
-## Two Signed ISO Editions (Beta 3.2)
+## Two Signed ISO Editions (Beta 3.2 ISO → 1-Click Beta 3.3 OTA)
 
 Download official, GPG-signed ISOs from **[nfuaos.org](https://nfuaos.org/#download)** or the **[GitHub Latest Release](https://github.com/nfuaos/nfua-os/releases/latest)**:
 
 | Edition | Filename | Size | SHA-256 | Best For |
 | :--- | :--- | :---: | :--- | :--- |
-| **NVIDIA Edition** | [`nfua-os-nvidia-26.04-beta3.2-amd64.iso`](https://dl.nfuaos.org/beta3.2/nfua-os-nvidia-26.04-beta3.2-amd64.iso) | `2.20 GB` | `b2dbe4e343e987e22849f443a0eaf8fb59e2331751ddbfa97bbf197d3e162b1a` | NVIDIA GTX 16 / RTX 20–50 — ships with Canonical-signed `nvidia-driver-595-open` (Secure Boot ready), 32-bit Vulkan/Steam libs, 4 EAC v2 GRUB flags, and GPU power-cap support |
-| **Standard Edition** | [`nfua-os-26.04-beta3.2-amd64.iso`](https://dl.nfuaos.org/beta3.2/nfua-os-26.04-beta3.2-amd64.iso) | `1.87 GB` | `b943b7be2ae5e97cec11110cda45d7db8f424ca8845276674235279704c4d06a` | AMD Radeon, Intel Iris Xe / Arc, GTX 10 &amp; older GPUs, laptops, and VMs — open-source Mesa / Vulkan drivers |
+| **NVIDIA Edition** | [`nfua-os-nvidia-26.04-beta3.2-amd64.iso`](https://dl.nfuaos.org/beta3.2/nfua-os-nvidia-26.04-beta3.2-amd64.iso) | `2.18 GB` | `f2a3c4e25c59aa8ce873936ca9c56429c259a3f9da0e3c8287dc75067eb51b72` | NVIDIA GTX 16 / RTX 20–50 — ships with Canonical-signed `nvidia-driver-595-open` (Secure Boot ready), 32-bit Vulkan/Steam libs, 4 EAC v2 GRUB flags, and GPU power-cap support |
+| **Standard Edition** | [`nfua-os-26.04-beta3.2-amd64.iso`](https://dl.nfuaos.org/beta3.2/nfua-os-26.04-beta3.2-amd64.iso) | `1.85 GB` | `1ad01ae1d2b080c0b67c3043ed4957a333b143bff8ab86797e6389f5f27b5aa8` | AMD Radeon, Intel Iris Xe / Arc, GTX 10 &amp; older GPUs, laptops, and VMs — open-source Mesa / Vulkan drivers |
 
 ---
 
@@ -129,7 +131,7 @@ Download official, GPG-signed ISOs from **[nfuaos.org](https://nfuaos.org/#downl
 | **EAC &amp; BattlEye Proton Titles** | ✅ | Games with Linux/Proton anti-cheat runtime enabled (e.g., Elden Ring, DayZ, Arma, Halo MCC, etc.) run cleanly via Steam + Proton / GE-Proton |
 | **Native Linux &amp; Valve Games** | ✅ | Dota 2, Counter-Strike 2, Team Fortress 2, and native Vulkan titles run out of the box |
 | **Steam + Proton / GE-Proton &amp; Non-Steam Launchers** | ✅ | Overwatch, Cyberpunk 2077, Baldur's Gate 3, Lutris, Heroic, Prism Launcher &amp; thousands of PC games |
-| **Streaming &amp; Capture** | ✅ | OBS Studio + pre-installed `linux-gamecapture` for direct zero-copy Vulkan/OpenGL game capture |
+| **Streaming &amp; Capture** | ✅ | OBS Studio + pre-installed `linux-gamecapture` for direct zero-copy Vulkan/OpenGL capture (works across Steam Pressure Vessel / Proton containers via peer-UID-verified abstract Unix socket) |
 | **Windows-Only Kernel Anti-Cheat Games** | ❌ | Valorant, League of Legends (Riot Vanguard), FACEIT, Call of Duty (Ricochet), and other titles whose publishers explicitly block Linux |
 
 Tested a game, anti-cheat title, or GPU configuration? Share it in [Issues](https://github.com/nfuaos/nfua-os/issues/new/choose) or [Discord](https://nfuaos.org/discord).
@@ -140,7 +142,7 @@ Tested a game, anti-cheat title, or GPU configuration? Share it in [Issues](http
 
 Checked December 2026. If any detail below becomes outdated, [open an issue](https://github.com/nfuaos/nfua-os/issues) and we'll update it.
 
-| | **NFUA OS (Beta 3.2)** | **CachyOS** | **Bazzite** | **Linux Mint** |
+| | **NFUA OS (Beta 3.3)** | **CachyOS** | **Bazzite** | **Linux Mint** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Base** | Ubuntu 26.04 LTS | Arch (rolling) | Fedora Atomic (immutable) | Ubuntu LTS |
 | **Display Stack** | **100% Xfce-Free Pure-Rust** (`nfua-wm` + `nfua-sessiond` + `nfua-shell-rs`) on uncomposited **X11** | KDE / GNOME / Wayland | KDE / GNOME / Wayland | Cinnamon / Xfce / MATE |
@@ -154,7 +156,7 @@ Checked December 2026. If any detail below becomes outdated, [open an issue](htt
 
 ## What's Inside (86 Built-In Apps &amp; Services)
 
-- **Pure-Rust Stack (`nfua-wm`, `nfua-sessiond`, `nfua-helperd`, [`nfuaos/nfua-shell-rs`](https://github.com/nfuaos/nfua-shell-rs)):** 100% Xfce-free native X11 window manager (`nfua-wm`, `1.9 MB`), session supervisor (`nfua-sessiond`, `1.0 MB`), 11/11 root Polkit D-Bus daemon (`nfua-helperd`, `2.6 MB`), and single stripped ~44 MB multi-call desktop binary (`/usr/lib/nfua-os/nfua-shell-bin`) powering the entire desktop — Taskbar, Start Menu, Desktop + Live Wallpapers, File Explorer (with inline archive browsing &amp; smart extract), Copy Progress, File Dialog, Alt+Tab, Action Center, Instant Search, Run Box, Clipboard, OSD, Fullscreen `Ctrl+Alt+Del`, Lockscreen, Login Greeter, Task Manager, Settings, App Installer, Welcome, PDF Viewer, Voice Recorder, Paint, Photo Viewer, Notepad, Calculator, Clock, Sticky Notes, Terminal, Studio, Game Mode, Game Library, Presets Wheel, `Alt+Z` Overlay, NFUA-IDX Benchmark, Keybinder, Device Manager, Disk Management, Services, Event Viewer, Task Scheduler, Registry Editor, Computer Management, System Info, Resource Monitor, Firewall, Folder Sharing, User Accounts, System Properties, Power, Sound, Network, Startup, Security, System Restore, Backup, Cleanup, Health Check, Polkit Agent &amp; more.
+- **Pure-Rust Stack (`nfua-wm`, `nfua-sessiond`, `nfua-helperd`, [`nfuaos/nfua-shell-rs`](https://github.com/nfuaos/nfua-shell-rs)):** 100% Xfce-free native X11 window manager (`nfua-wm`, `1.9 MB`), session supervisor (`nfua-sessiond`, `1.0 MB`), 11/11 root Polkit D-Bus daemon (`nfua-helperd`, `2.6 MB`), and single stripped ~45 MB multi-call desktop binary (`/usr/lib/nfua-os/nfua-shell-bin`) powering the entire desktop — Taskbar, Start Menu, Desktop + Live Wallpapers, File Explorer (with inline archive browsing &amp; smart extract), Copy Progress, File Dialog, Alt+Tab, Action Center, Instant Search, Run Box, Clipboard, OSD, Fullscreen `Ctrl+Alt+Del`, Lockscreen, Login Greeter, Task Manager, Settings, App Installer, Welcome, PDF Viewer, Voice Recorder, Paint, Photo Viewer, Notepad, Calculator, Clock, Sticky Notes, Terminal, Studio, Game Mode, Game Library, Presets Wheel, `Alt+Z` Overlay, NFUA-IDX Benchmark, Keybinder, Device Manager, Disk Management, Services, Event Viewer, Task Scheduler, Registry Editor, Computer Management, System Info, Resource Monitor, Firewall, Folder Sharing, User Accounts, System Properties, Power, Sound, Network, Startup, Security, System Restore, Backup, Cleanup, Health Check, Polkit Agent &amp; more.
 - **Distro Packages &amp; Builder (`packages/`):** `linux-gamecapture`, `nfua-scroll` (with default game exclusions), `nfua-iso` reproducible dual-ISO builder, `nfua-live`, `nfua-calamares-settings`, `nfua-release`, `nfua-keyring`, `nfua-os-desktop`, and `nfua-os-nvidia`.
 
 ---
