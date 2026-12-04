@@ -4,7 +4,7 @@
   <img src="docs/assets/hero-banner.png" alt="NFUA OS — Pure-Rust Gaming Linux Desktop" width="100%">
 </a>
 
-### 100% Xfce-free Pure-Rust gaming Linux OS (`nfua-wm` + `nfua-sessiond` + `nfua-helperd` + 86 built-in apps) — **0.69 GB idle RAM**, **real uncomposited hardware fullscreen**, **Day 1 Fortnite Linux Beta**, **Laptop Command Center**, **Pressure Vessel zero-copy OBS capture**, and **1-click live OTA updates**.
+### 100% Pure-Rust gaming Linux OS (`nfua-wm` + `nfua-sessiond` + `nfua-helperd` + 86 built-in apps) — **0.69 GB idle RAM**, **real uncomposited hardware fullscreen**, **Day 1 Fortnite Linux Beta**, **Laptop Command Center**, **Pressure Vessel zero-copy OBS capture**, and **1-click live OTA updates**.
 
 **[Website &amp; Downloads](https://nfuaos.org)** · **[Pure-Rust Shell Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Beta 3.3 Patch Notes](https://nfuaos.org/patches#beta-3.3)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
