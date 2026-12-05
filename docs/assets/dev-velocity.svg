@@ -125,15 +125,15 @@
 
   <!-- Header -->
   <g>
-    <rect x="36" y="28" width="9" height="9" fill="#00f5d4"/>
+    <rect x="36" y="28" width="9" height="9" fill="#38bdf8"/>
     <rect x="48" y="28" width="9" height="9" fill="#38bdf8"/>
-    <rect x="60" y="28" width="9" height="9" fill="#818cf8"/>
+    <rect x="60" y="28" width="9" height="9" fill="#38bdf8"/>
     <rect x="36" y="40" width="9" height="9" fill="#38bdf8"/>
-    <rect x="48" y="40" width="9" height="9" fill="#ffffff"/>
-    <rect x="60" y="40" width="9" height="9" fill="#c084fc"/>
-    <rect x="36" y="52" width="9" height="9" fill="#22d3ee"/>
-    <rect x="48" y="52" width="9" height="9" fill="#a855f7"/>
-    <rect x="60" y="52" width="9" height="9" fill="#f43f5e"/>
+    <rect x="48" y="40" width="9" height="9" fill="#ffd700"/>
+    <rect x="60" y="40" width="9" height="9" fill="#38bdf8"/>
+    <rect x="36" y="52" width="9" height="9" fill="#38bdf8"/>
+    <rect x="48" y="52" width="9" height="9" fill="#38bdf8"/>
+    <rect x="60" y="52" width="9" height="9" fill="#38bdf8"/>
     <text x="84" y="45" fill="url(#titleGrad)" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="21" font-weight="900" letter-spacing="0.5">NFUA OS — ENGINEERING VELOCITY</text>
     <text x="84" y="66" fill="#94a3b8" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="12.5">Real git commit telemetry from the Pure-Rust OS workspace · Dec 1–5, 2026</text>
     <rect x="962" y="30" width="202" height="32" rx="16" fill="#101c2e" stroke="url(#topEdge)" stroke-width="1.3"/>
