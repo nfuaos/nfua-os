@@ -8,7 +8,7 @@ NFUA OS is an independent open-source distribution built on top of decades of fr
 
 | Component | Author | License | Notes |
 | :--- | :--- | :--- | :--- |
-| Original NFUA OS shell apps, libraries, benchmark, and ISO builder (`packages/nfua-*`, `packages/python3-nfua-common`) | NFUA OS / NoobFromUA | [The Unlicense](LICENSE) | Public domain dedication unless a package's own `copyright` file specifies otherwise |
+| Original NFUA OS Pure-Rust desktop shell (`nfua-shell-rs`), window manager (`nfua-wm`), graphical OS installer (`nfua-setup`), session supervisor (`nfua-sessiond`), Polkit helpers (`nfua-helperd`), benchmark, and ISO builder | NFUA OS / NoobFromUA | [The Unlicense](LICENSE) | Public domain dedication unless a package's own `copyright` file specifies otherwise |
 | NFUA OS logo, wallpapers (`packages/nfua-backgrounds/artwork/*`), default avatars, admin shield (`nfua_common/data/shield/*`), and Tray-Net icons (`nfua_common/data/tray-net/*`) | NFUA OS / NoobFromUA | [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/) | Original NFUA OS artwork |
 | NFUA-IDX v3.0 tier badges &amp; hardware channel illustrations (`packages/nfua-bench`) | NFUA OS / NoobFromUA | [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/) | Original NFUA OS artwork |
 
@@ -31,9 +31,8 @@ The official NFUA OS ISOs assemble unmodified upstream packages from their respe
 | Project | Role in NFUA OS | License |
 | :--- | :--- | :--- |
 | **[Ubuntu 26.04 LTS](https://ubuntu.com)** &amp; **[Debian](https://www.debian.org)** | Base Linux kernel, system libraries, APT package management | Mixed open-source (GPL, LGPL, MIT, BSD, etc.) + Ubuntu `restricted` / `multiverse` firmware (`linux-firmware`, `intel-microcode`, `amd64-microcode`) |
-| **[Xfce 4.20](https://xfce.org)** &amp; **[X.Org](https://www.x.org)** | Window manager (`xfwm4`), session management, low-latency X11 display server | GPL-2.0 / LGPL-2.0 / MIT |
-| **[Qt 6](https://www.qt.io)** &amp; **PyQt6** | Native desktop application UI framework (including C++/Qt6 Task Manager) | LGPL-3.0 / GPL-3.0 |
-| **[Calamares](https://calamares.io)** | Graphical OS installer | GPL-3.0-or-later |
+| **[X.Org](https://www.x.org)** | Low-latency X11 display server powering native Pure-Rust `nfua-wm` & `nfua-shell-bin` | MIT |
+| **[Rust](https://www.rust-lang.org)** (`x11rb`, `tiny-skia`, `resvg`, `zbus`, `freetype`) | Pure-Rust desktop environment, window manager, session supervisor, and graphical OS installer (`nfua-setup`) — zero Xfce, zero Qt/KF6, zero Calamares, zero Python runtime | MIT / Apache-2.0 |
 | **[MangoHud](https://github.com/flightlessmango/MangoHud)** | Vulkan / OpenGL performance HUD and frame-time logging | MIT |
 | **[Btrfs (`btrfs-progs`)](https://btrfs.readthedocs.io)** | Filesystem snapshots and restore points | GPL-2.0 |
 | **[PipeWire](https://pipewire.org)** | Low-latency audio routing | MIT |

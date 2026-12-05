@@ -25,12 +25,12 @@ We will acknowledge reports promptly, keep you updated while a fix is prepared, 
 ### In scope (NFUA OS maintained)
 - All first-party NFUA OS packages under [`packages/`](packages/)
 - Privileged D-Bus / Polkit helpers (`io.github.nfuaos.*`) and their PolicyKit policy files
-- ISO build pipeline (`packages/nfua-iso`), live environment, and Calamares installer integration
-- Official APT repository signing and distribution (`https://dl.nfuaos.org/apt`)
+- ISO build pipeline (`packages/nfua-iso`), live environment, and native Pure-Rust OS installer (`nfua-setup`)
+- Official APT repository signing and distribution (`https://dl.nfuaos.org/apt-rust`)
 - `nfuaos.org` website and NFUA-IDX leaderboard backend
 
 ### Out of scope (upstream components)
-- Unmodified upstream packages from **Ubuntu 26.04 LTS**, **Debian**, **Xfce**, **Mozilla Firefox**, **Flathub**, **Steam/Proton**, or **NVIDIA** proprietary driver components. Please report vulnerabilities in unmodified upstream software directly to the respective upstream security teams (you are still welcome to notify us if NFUA OS's default configuration exposes or amplifies an upstream issue).
+- Unmodified upstream packages from **Ubuntu 26.04 LTS**, **Debian**, **X.Org**, **Mozilla Firefox**, **Flathub**, **Steam/Proton**, or **NVIDIA** proprietary driver components. Please report vulnerabilities in unmodified upstream software directly to the respective upstream security teams (you are still welcome to notify us if NFUA OS's default configuration exposes or amplifies an upstream issue).
 
 ---
 
