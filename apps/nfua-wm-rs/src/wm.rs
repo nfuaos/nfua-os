@@ -1893,7 +1893,13 @@ impl Wm {
         }
         let threshold = (4.0 * self.renderer.metrics.scale) as i32;
         if !d.began {
-            if (x - d.start.0).abs() < threshold && (y - d.start.1).abs() < threshold {
+            let hit_stretch_edge = match d.op {
+                DragOp::Resize(e) if (y - d.start.1).abs() >= 1 => {
+                    self.resize_stretch_target(c, e, y).is_some()
+                }
+                _ => false,
+            };
+            if !hit_stretch_edge && (x - d.start.0).abs() < threshold && (y - d.start.1).abs() < threshold {
                 return;
             }
             d.began = true;
@@ -1947,7 +1953,10 @@ impl Wm {
             }
             DragOp::Resize(e) => e.apply(d.origin, dx, dy, &c.hints, m.min_client(c.decorated())),
         };
-        let target = if d.op == DragOp::Move { self.snap_target(c, x, y) } else { None };
+        let target = match d.op {
+            DragOp::Move => self.snap_target(c, x, y),
+            DragOp::Resize(e) => self.resize_stretch_target(c, e, y),
+        };
         // The same geometry again (pointer jitter inside a clamp or the magnet): nothing to send, and
         // the pace is left for the next real change.
         if next != c.float || d.pending {
@@ -1980,6 +1989,15 @@ impl Wm {
             .filter(|t| *t != Target::Maximize || c.can_maximize())
     }
 
+    /// Top-edge or bottom-edge resize pushed all the way to the top or bottom of the workarea
+    /// triggers vertical full-height stretch (keeping the window's horizontal position and width).
+    fn resize_stretch_target(&self, c: &Client, e: ResizeEdges, y: i32) -> Option<Target> {
+        if !self.conf.edge_snap || !c.can_maximize() || !c.is_normal() {
+            return None;
+        }
+        snap::stretch_at(e, y, self.workarea_of(c.outer), self.renderer.metrics.scale)
+    }
+
     fn show_preview(&mut self, win: Window, target: Option<Target>, x: i32, y: i32) {
         let (Some(target), Some(c)) = (target, self.clients.get(&win)) else {
             return self.preview.hide(&self.x.conn);
@@ -1988,6 +2006,10 @@ impl Wm {
         let r = match target {
             Target::Maximize => wa,
             Target::Zone(z) => z.fit(wa, &c.hints, c.extents),
+            Target::VerticalStretch => {
+                let wa = self.workarea_of(c.outer);
+                Rect::new(c.outer.x, wa.y, c.outer.w, wa.h)
+            }
         };
         // The theme file is read once per drag, not on every zone the pointer crosses.
         let cached = self.drag.and_then(|d| d.accent);
@@ -2086,25 +2108,26 @@ impl Wm {
                 wm.move_float(d.win, monitor);
                 wm.set_state(d.win, |s| (s.max_h, s.max_v) = (true, true));
             }
+            Target::VerticalStretch => {
+                wm.set_state(d.win, |s| s.max_v = true);
+            }
         });
     }
 
-    /// `elastic`: a window flicked free carries on a little with friction and bounces softly off the
-    /// workarea edges; it always comes to rest fully inside the workarea (when it fits).
+    /// A window flicked free carries on with momentum ([`physics::flick`]): `elastic` a little way
+    /// with friction and a soft bounce off the workarea edges, `springs` half as far, eased in with no
+    /// bounce. It always comes to rest fully inside the workarea (when it fits); `off` stays put.
     fn glide(&mut self, win: Window, velocity: (f64, f64)) {
-        if self.physics.mode() != PhysicsMode::Elastic || !physics::is_throw(velocity) {
-            return;
-        }
         let Some(c) = self.clients.get(&win).filter(|c| self.may_glide(c)) else { return };
         if c.snap.is_some() || c.state.maximized() {
             return;
         }
         let area = self.workarea_of(c.outer);
-        let to = physics::glide_target(c.outer, velocity, area);
+        let Some((to, start)) = physics::flick(self.physics.mode(), c.outer, velocity, area) else { return };
         if let Some(c) = self.clients.get_mut(&win) {
             (c.float.x, c.float.y) = (to.x, to.y);
         }
-        self.with_motion(Some(velocity), |wm| wm.apply_geometry(win, false));
+        self.with_motion(Some(start), |wm| wm.apply_geometry(win, false));
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2292,8 +2315,7 @@ impl Wm {
     pub fn update_grip(&mut self, win: Window) {
         let ring = |c: &Client| self.renderer.metrics.ring_rect(c.outer);
         let Some(c) = self.clients.get(&win) else { return };
-        // Maximized frames have no side borders.
-        let want = (c.shown && c.extents.left > 0 && c.can_resize() && !c.shaped).then(|| ring(c));
+        let want = wants_grip(c).then(|| ring(c));
         if want == c.grip_at {
             return;
         }
@@ -2533,7 +2555,7 @@ impl Wm {
 
     /// Run `f` with geometry changes gliding (when `window_physics` is on). `throw` is the release
     /// speed of a drag for the spring that starts.
-    fn with_motion<R>(&mut self, throw: Option<(f64, f64)>, f: impl FnOnce(&mut Self) -> R) -> R {
+    pub(crate) fn with_motion<R>(&mut self, throw: Option<(f64, f64)>, f: impl FnOnce(&mut Self) -> R) -> R {
         let was = std::mem::replace(&mut self.motion, self.physics.enabled());
         self.throw = throw;
         let r = f(self);
@@ -2916,6 +2938,22 @@ pub fn launch_shutdown_dialog() -> Option<u32> {
     }
 }
 
+/// Whether a client gets the invisible resize ring around its frame.
+///
+/// Frameless (client-side decorated, `_MOTIF_WM_HINTS` decorations = 0) windows get it too: they
+/// draw no border of their own the WM could grab. Snapped windows stay resizable; only full
+/// maximize, fullscreen, shell windows, popups / splash / notifications (types that never get a
+/// frame) and shaped windows go without.
+pub fn wants_grip(c: &Client) -> bool {
+    c.shown
+        && c.kind.framed()
+        && !c.kind.is_shell()
+        && !c.state.maximized()
+        && !c.state.fullscreen
+        && c.can_resize()
+        && !c.shaped
+}
+
 /// Diagnostics on stderr when `NFUA_WM_DEBUG` is set.
 pub fn debug(msg: &str) {
     if std::env::var_os("NFUA_WM_DEBUG").is_some() {
@@ -2967,6 +3005,35 @@ mod tests {
             painted: None,
             rounding: Rounding::default(),
         }
+    }
+
+    #[test]
+    fn frameless_resizable_windows_get_the_resize_ring() {
+        // A client-side decorated window: no WM borders at all.
+        let mut c = mock_client(1, WinType::Normal, Some(0), State::default());
+        assert_eq!(c.extents, Extents::NONE);
+        assert!(wants_grip(&c), "floating frameless window");
+        c.snap = Some(crate::snap::Zone::Left);
+        assert!(wants_grip(&c), "snapped windows stay resizable");
+        c.snap = None;
+        c.state.max_h = true;
+        assert!(wants_grip(&c), "half maximized still has free edges");
+        c.state.max_v = true;
+        assert!(!wants_grip(&c), "maximized");
+        c.state = State { fullscreen: true, ..State::default() };
+        assert!(!wants_grip(&c), "fullscreen");
+        c.state = State::default();
+        c.shaped = true;
+        assert!(!wants_grip(&c), "shaped");
+        c.shaped = false;
+        c.shown = false;
+        assert!(!wants_grip(&c), "hidden");
+        for kind in [WinType::Desktop, WinType::Dock, WinType::Splash, WinType::Popup] {
+            assert!(!wants_grip(&mock_client(2, kind, None, State::default())), "{kind:?}");
+        }
+        let mut fixed = mock_client(3, WinType::Normal, Some(0), State::default());
+        fixed.motif.resize = false;
+        assert!(!wants_grip(&fixed), "not resizable");
     }
 
     #[test]

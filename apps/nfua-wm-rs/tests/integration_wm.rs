@@ -1442,6 +1442,85 @@ fn dragging_moves_and_resizes() {
 }
 
 #[test]
+fn frameless_windows_resize_from_the_outer_ring() {
+    let lab = Lab::new("csdring");
+    let a = &lab.a;
+    // A client-side decorated window: `_MOTIF_WM_HINTS` decorations = 0, no WM border at all.
+    let csd = lab.raw_window(500, 400, 640, 480);
+    lab.user_position(csd, 500, 400);
+    lab.conn.change_property32(PropMode::REPLACE, csd, a._MOTIF_WM_HINTS, a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0]).unwrap();
+    lab.map_managed(csd);
+    assert_eq!(lab.extents(csd), [0, 0, 0, 0]);
+    assert_eq!(lab.outer(csd), (500, 400, 640, 480));
+    // The ring is 12 px wide outside the window at 200 %: grab its right edge, then the bottom-right
+    // corner, then the left edge.
+    lab.drag((1146, 640), (1246, 640));
+    assert_eq!(lab.outer(csd), (500, 400, 740, 480));
+    lab.drag((1246, 886), (1306, 926));
+    assert_eq!(lab.outer(csd), (500, 400, 800, 520));
+    lab.drag((494, 600), (444, 600));
+    assert_eq!(lab.outer(csd), (450, 400, 850, 520));
+    assert_eq!(lab.inner(csd), (450, 400, 850, 520), "the client fills its frame");
+
+    // Maximized: no ring, so a press just outside the old edge does nothing to the window.
+    lab.change_state(csd, 1, a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_MAXIMIZED_VERT);
+    assert_eq!(lab.outer(csd), (0, 0, 3840, 2160));
+    lab.change_state(csd, 0, a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_MAXIMIZED_VERT);
+    assert_eq!(lab.outer(csd), (450, 400, 850, 520), "restored");
+    lab.drag((1306, 600), (1406, 600));
+    assert_eq!(lab.outer(csd), (450, 400, 950, 520), "the ring is back after the restore");
+}
+
+#[test]
+fn client_side_maximize_glides_with_window_physics() {
+    let lab = Lab::with("csdglide", serde_json::json!({"window_physics": "springs"}));
+    let a = &lab.a;
+    // A taskbar: maximized stays short of the monitor, so it is no borderless-fullscreen game
+    // (those are always placed at once and drawn directly).
+    lab.dock();
+    let w = lab.workarea();
+    let full = (w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32);
+    assert_ne!(full, (0, 0, 3840, 2160));
+    let csd = lab.raw_window(500, 400, 640, 480);
+    lab.user_position(csd, 500, 400);
+    lab.conn.change_property32(PropMode::REPLACE, csd, a._MOTIF_WM_HINTS, a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0]).unwrap();
+    lab.map_managed(csd);
+    until("the open pop-in to finish", || lab.outer(csd) == (500, 400, 640, 480));
+    sleep(Duration::from_millis(300));
+    // The client's own Maximize button sends `_NET_WM_STATE`: the frame must pass through
+    // in-between rectangles on its way, not jump.
+    let seen = |lab: &Lab, to: (i32, i32, i32, i32)| {
+        let mut seen = Vec::new();
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            let o = lab.outer(csd);
+            if seen.last() != Some(&o) {
+                seen.push(o);
+            }
+            if o == to {
+                break;
+            }
+            sleep(Duration::from_millis(4));
+        }
+        seen
+    };
+    lab.change_state(csd, 1, a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_MAXIMIZED_VERT);
+    let path = seen(&lab, full);
+    assert_eq!(path.last(), Some(&full), "maximized: {path:?}");
+    assert!(path.iter().any(|&o| o != full && o != (500, 400, 640, 480)), "glided: {path:?}");
+    assert!(lab.states(csd).contains(&a._NET_WM_STATE_MAXIMIZED_VERT));
+    lab.change_state(csd, 0, a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_MAXIMIZED_VERT);
+    let back = (500, 400, 640, 480);
+    let path = seen(&lab, back);
+    assert_eq!(path.last(), Some(&back), "restored: {path:?}");
+    assert!(path.iter().any(|&o| o != full && o != back), "glided back: {path:?}");
+
+    // Fullscreen stays instant.
+    lab.change_state(csd, 1, a._NET_WM_STATE_FULLSCREEN, 0);
+    assert_eq!(lab.outer(csd), (0, 0, 3840, 2160));
+}
+
+#[test]
 fn moved_windows_stick_gently_to_the_left_and_right_screen_edge() {
     let lab = Lab::new("magnet");
     lab.dock();
@@ -1725,4 +1804,77 @@ fn frames_config_rounds_corners_moves_buttons_left_and_reloads_live() {
     lab.settle();
     assert_eq!(lab.rounded(win), Some(24));
     assert!(!lab.cli(&["--reload", "x"]).status.success());
+}
+
+#[test]
+fn vertical_stretch_on_top_and_bottom_edge_resize() {
+    let lab = Lab::new("vstretch");
+    let a = &lab.a;
+    lab.dock();
+    let wa = lab.workarea();
+    let (wy, wh) = (wa[1] as i32, wa[3] as i32);
+    assert!(wh < 2160, "dock reserves bottom strut: {wa:?}");
+
+    // 1. Frameless CSD window (e.g., web browser): drag top outer grip ring to the top screen border.
+    let csd = lab.raw_window(500, 400, 1000, 600);
+    lab.user_position(csd, 500, 400);
+    lab.conn.change_property32(PropMode::REPLACE, csd, a._MOTIF_WM_HINTS, a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0]).unwrap();
+    lab.map_managed(csd);
+    assert_eq!(lab.outer(csd), (500, 400, 1000, 600));
+
+    // Top outer ring sits at y = 394 (6 px above the window), x = 1000 (center of top edge).
+    lab.drag((1000, 394), (1000, 0));
+    assert_eq!(lab.outer(csd), (500, wy, 1000, wh), "top edge resize to top border stretches full vertical workarea");
+    let st = lab.states(csd);
+    assert!(st.contains(&a._NET_WM_STATE_MAXIMIZED_VERT), "MAXIMIZED_VERT set");
+    assert!(!st.contains(&a._NET_WM_STATE_MAXIMIZED_HORZ), "MAXIMIZED_HORZ not set");
+
+    // Moving the stretched window away restores its original pre-stretch height.
+    lab.pointer(1000, 30);
+    lab.button(1, true);
+    lab.conn.ungrab_pointer(CURRENT_TIME).unwrap();
+    lab.message(csd, a._NET_WM_MOVERESIZE, [1000, 30, 8, 1, 1]);
+    lab.pointer(1100, 300);
+    lab.settle();
+    lab.button(1, false);
+    lab.settle();
+    assert_eq!(lab.outer(csd).2, 1000, "width preserved on move restore");
+    assert_eq!(lab.outer(csd).3, 600, "original height restored when dragged away");
+    assert!(!lab.states(csd).contains(&a._NET_WM_STATE_MAXIMIZED_VERT));
+
+    // 2. Client-initiated `_NET_WM_MOVERESIZE` SIZE_TOP (dir = 1, how CSD apps resize).
+    let (cx, cy, cw, ch) = lab.outer(csd);
+    lab.pointer(cx + cw / 2, cy);
+    lab.button(1, true);
+    lab.conn.ungrab_pointer(CURRENT_TIME).unwrap();
+    lab.message(csd, a._NET_WM_MOVERESIZE, [(cx + cw / 2) as u32, cy as u32, 1, 1, 1]);
+    for i in 1..=6 {
+        lab.pointer(cx + cw / 2, cy - cy * i / 6);
+    }
+    lab.settle();
+    lab.button(1, false);
+    lab.settle();
+    assert_eq!(lab.outer(csd), (cx, wy, cw, wh), "CSD _NET_WM_MOVERESIZE top edge stretches vertically");
+
+    // Clear max_v back to floating before testing bottom stretch & corner rejection.
+    lab.change_state(csd, 0, a._NET_WM_STATE_MAXIMIZED_VERT, 0);
+    assert_eq!(lab.outer(csd), (cx, cy, cw, ch));
+
+    // 3. Bottom edge resize down to the taskbar stretches full vertical workarea too.
+    lab.drag((cx + cw / 2, cy + ch + 6), (cx + cw / 2, wy + wh));
+    assert_eq!(lab.outer(csd), (cx, wy, cw, wh), "bottom edge resize to workarea bottom stretches vertically");
+
+    // 4. Corner resize (top-left) to top border must NOT trigger vertical stretch.
+    lab.change_state(csd, 0, a._NET_WM_STATE_MAXIMIZED_VERT, 0);
+    let (cx, cy, _cw, _ch) = lab.outer(csd);
+    lab.drag((cx - 4, cy - 4), (cx - 100, 0));
+    let after = lab.outer(csd);
+    assert_ne!(after.3, wh, "corner resize must not auto-stretch to full height: {after:?}");
+    assert!(!lab.states(csd).contains(&a._NET_WM_STATE_MAXIMIZED_VERT));
+
+    // 5. Decorated window dragged from top border to top screen edge also stretches vertically.
+    let dec = lab.normal(1800, 400, 800, 500);
+    let (dx, dy, dw, _dh) = lab.outer(dec);
+    lab.drag((dx + dw / 2, dy), (dx + dw / 2, 0));
+    assert_eq!(lab.outer(dec), (dx, wy, dw, wh), "decorated top-edge resize stretches vertically");
 }

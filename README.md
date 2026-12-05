@@ -9,11 +9,12 @@
 **[Website &amp; Downloads](https://nfuaos.org)** · **[Pure-Rust Shell Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Beta 3.7 Patch Notes](https://nfuaos.org/patches#beta-3.7)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
 [![Release](https://img.shields.io/github/v/release/nfuaos/nfua-os?label=release&style=flat-square&color=1f6feb)](https://github.com/nfuaos/nfua-os/releases/latest)
-[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%203.7-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-3.7)
-[![Rust Shell](https://img.shields.io/badge/stack-100%25%20Pure%20Rust%20%28Zero%20Xfce%29-f97316?style=flat-square)](https://github.com/nfuaos/nfua-shell-rs)
+[![Downloads](https://img.shields.io/github/downloads/nfuaos/nfua-os/total?label=downloads&style=flat-square&color=2ea043)](https://github.com/nfuaos/nfua-os/releases)
+[![Last Commit](https://img.shields.io/github/last-commit/nfuaos/nfua-os?style=flat-square&color=0ea5e9)](https://github.com/nfuaos/nfua-os/commits/main)
+[![Velocity](https://img.shields.io/badge/velocity-881%20commits%20%2F%205%20days-38bdf8?style=flat-square)](#engineering-velocity)
+[![Pure Rust](https://img.shields.io/badge/pure%20rust-1.19M%20LOC%20%C2%B7%2082%20crates-f97316?style=flat-square)](#engineering-velocity)
+[![Tests](https://img.shields.io/badge/tests-3%2C843%20automated-10b981?style=flat-square)](#engineering-velocity)
 [![License](https://img.shields.io/badge/license-Unlicense%20%2F%20GPL--2.0-2ea043?style=flat-square)](LICENSE)
-[![Base](https://img.shields.io/badge/base-Ubuntu%2026.04%20LTS-e95420?style=flat-square)](https://ubuntu.com)
-[![Desktop](https://img.shields.io/badge/desktop-Pure--Rust%20%2F%20X11-00a8e8?style=flat-square)](https://nfuaos.org/inside)
 [![Discord](https://img.shields.io/badge/community-Discord-5865F2?style=flat-square)](https://nfuaos.org/discord)
 
 <br>
@@ -25,10 +26,20 @@
 </div>
 
 > [!IMPORTANT]
-> **NFUA OS 26.04 Beta 3.7 (Polyhedra 3D & Window Physics)** is live with **fresh AMD & Intel + NVIDIA ISOs** and 1-click GPG-signed APT OTA ([read the visual Patch Notes](https://nfuaos.org/patches#beta-3.7))! Includes a **Pure-Rust 3D Z-buffered Morphing Polyhedra Live Wallpaper** (`1.4–1.8 ms/frame` at native 4K, 0.00% CPU in games), **Analytical Spring-Mass Window Physics** (`Instant` / `Crisp Springs` / `Elastic`, 0.00% idle CPU, 0.0 ms fullscreen game bypass), **SDF Squircle Corners ($n=4$)** & **3-Way Window Buttons** (`Classic` / `Modern Pills` / `Color Dots`, Left & Right), **OKLCH Perceptual Color Engine**, **2D Safe-Triangle Submenus**, **Full Modern (Titanium Neon) Consistency Sweep**, **Dedicated GPU Tuning & CPU Downclock Control (True Power Engine)**, **Raw Xorg Display Initializer**, **Scrollable Fonts EULA Reader**, and **Welcome JPEG Wallpaper Previews**. Zero Xfce, zero PyQt6, zero Electron. Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or drop by [Discord](https://nfuaos.org/discord).
+> **NFUA OS 26.04 Beta 3.7 (Polyhedra 3D & Window Physics)** is live with **fresh AMD & Intel + NVIDIA ISOs** and 1-click GPG-signed APT OTA ([read the visual Patch Notes](https://nfuaos.org/patches#beta-3.7))! Includes a **Pure-Rust 3D Z-buffered Morphing Polyhedra Live Wallpaper** (`0.84 ms/frame` at native 4K with 32×32 tile culling, 0.00% CPU in games), **Analytical Spring-Mass Window Physics** (`Instant` / `Crisp Springs` / `Elastic`, 0.00% idle CPU, 0.0 ms fullscreen game bypass), **SDF Squircle Corners ($n=4$)** & **3-Way Window Buttons** (`Classic` / `Modern Pills` / `Color Dots`, Left & Right), **OKLCH Perceptual Color Engine**, **2D Safe-Triangle Submenus**, **Full Modern (Titanium Neon) Consistency Sweep**, **Dedicated GPU Tuning & CPU Downclock Control (True Power Engine)**, **Raw Xorg Display Initializer**, **Scrollable Fonts EULA Reader**, and **Welcome JPEG Wallpaper Previews**. Zero Xfce, zero PyQt6, zero Electron. Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or drop by [Discord](https://nfuaos.org/discord).
 
 > [!NOTE]
-> The full Pure-Rust desktop workspace (`Cargo.toml`, `crates/nfua-common-rs`, `apps/nfua-*-rs` — 80 crates, 2,754+ unit tests, 0 warnings) now lives directly at the root of this repository (mirrored in [`nfuaos/nfua-shell-rs`](https://github.com/nfuaos/nfua-shell-rs)). The legacy Beta 1.3 Python/PyQt6 implementation remains permanently preserved on tag [`v26.04-beta1.3`](https://github.com/nfuaos/nfua-os/tree/v26.04-beta1.3).
+> The full Pure-Rust desktop workspace (`Cargo.toml`, `crates/nfua-common-rs`, `apps/nfua-*-rs` — **82 crates, 1.19M lines of Pure Rust, 3,843 automated tests, 0 warnings**) now lives directly at the root of this repository (mirrored in [`nfuaos/nfua-shell-rs`](https://github.com/nfuaos/nfua-shell-rs)). The legacy Beta 1.3 Python/PyQt6 implementation remains permanently preserved on tag [`v26.04-beta1.3`](https://github.com/nfuaos/nfua-os/tree/v26.04-beta1.3).
+
+<a id="engineering-velocity"></a>
+
+## Engineering Velocity — 881 Commits & 1.19M Lines of Pure Rust in 5 Days
+
+Because public releases are mirrored cleanly as squashed snapshots, GitHub's Pulse widget only sees 1 commit per Beta. Here is the real daily telemetry straight from the Pure-Rust workspace git history:
+
+<p align="center">
+  <img src="docs/assets/dev-velocity.svg" alt="NFUA OS Engineering Velocity: 881 commits in 5 days, 1.19M lines of Pure Rust, 3,843 automated tests, 12 public releases" width="100%">
+</p>
 
 ---
 
