@@ -600,6 +600,8 @@ pub struct TextEngine {
     fallback_indices: Vec<usize>,
     /// Lazy CJK face: `None` = not tried yet, `Some(None)` = none installed.
     cjk_face: Option<Option<usize>>,
+    override_ui_family: Option<String>,
+    roles_sig: Option<crate::config::FileSig>,
     mode: TextMode,
     cache: HashMap<CacheKey, RasterGlyph>,
     lru: VecDeque<CacheKey>,
@@ -646,6 +648,7 @@ impl TextEngine {
         }
 
         let mode = TextMode::from(theme::font_smoothing());
+        let roles_sig = crate::config::signature(&paths::shell_file("font-roles.json"));
         Some(Self {
             ft,
             faces,
@@ -654,6 +657,8 @@ impl TextEngine {
             mono_idx,
             fallback_indices,
             cjk_face: None,
+            override_ui_family: override_ui_family.map(str::to_string),
+            roles_sig,
             mode,
             cache: HashMap::with_capacity(GLYPH_CACHE_CAP),
             lru: VecDeque::with_capacity(GLYPH_CACHE_CAP),
@@ -672,8 +677,17 @@ impl TextEngine {
         }
     }
 
-    /// Re-read `~/.config/nfua/shell/fonts.json` and flush cache on mode change.
+    /// Re-read `~/.config/nfua/shell/fonts.json` and `font-roles.json`, reloading faces or
+    /// flushing the glyph cache if smoothing or configured system font families changed.
     pub fn reload_smoothing(&mut self) {
+        let cur_roles = crate::config::signature(&paths::shell_file("font-roles.json"));
+        if cur_roles != self.roles_sig {
+            if let Some(fresh) = Self::new(self.override_ui_family.as_deref()) {
+                *self = fresh;
+                return;
+            }
+            self.roles_sig = cur_roles;
+        }
         self.set_mode(TextMode::from(theme::font_smoothing()));
     }
 

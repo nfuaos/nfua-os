@@ -37,6 +37,8 @@ x11rb::atom_manager! {
         _NFUA_APP_STARTING,
         // Root CARDINAL (1/0): whether a non-shell, non-hidden fullscreen client is on the current desktop.
         _NFUA_FULLSCREEN_ACTIVE,
+        // Root ClientMessage from `nfua-wm --reload`: read the frame look and the theme again.
+        _NFUA_WM_RELOAD,
         _NET_SUPPORTED, _NET_SUPPORTING_WM_CHECK,
         _NET_CLIENT_LIST, _NET_CLIENT_LIST_STACKING, _NET_ACTIVE_WINDOW,
         _NET_NUMBER_OF_DESKTOPS, _NET_CURRENT_DESKTOP, _NET_DESKTOP_NAMES,

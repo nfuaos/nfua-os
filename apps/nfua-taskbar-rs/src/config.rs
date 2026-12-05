@@ -199,7 +199,7 @@ pub fn key_table() -> KeyTable {
     );
     t.insert(
         "search.box_width",
-        KeySpec::int(300, 120, 600, "Search box width in logical px"),
+        KeySpec::int(220, 120, 600, "Search box width in logical px"),
     );
     t.insert(
         "search.box_text",
@@ -882,7 +882,7 @@ impl TaskbarConfig {
             start_logo_px,
             start_tooltip,
             search_mode,
-            search_box_width: get_i32("search.box_width", 300).clamp(120, 600),
+            search_box_width: get_i32("search.box_width", 220).clamp(120, 600),
             search_box_text: get_str("search.box_text", "Type here to search"),
             search_icon_w: default_search_w,
             taskview_shown: get_bool("taskview.shown", true),

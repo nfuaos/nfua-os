@@ -6,6 +6,7 @@ mod keymap;
 mod palette;
 mod rules;
 mod sysbus;
+mod remote_ssh;
 mod sysinfo;
 mod ui_dialogs;
 mod ui_main;

@@ -9,6 +9,8 @@ use std::collections::HashSet;
 
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::shm_surface::ShmSurface;
+use nfua_common_rs::modern_ui::mix_rgb;
+use nfua_ui::widgets::{self, ButtonKind, WidgetState};
 use nfua_common_rs::text::{FontRole, TextEngine};
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -646,13 +648,19 @@ fn draw_hscrollbar(
             total_w as f64,
         );
         let hov = pt_in(hover_xy.0, hover_xy.1, thumb_x, y, thumb_w, h);
-        surf.fill_rect(
-            thumb_x,
-            y + 1,
-            thumb_w,
-            (h - 2).max(2),
-            if hov { pal.scroll_hover } else { pal.scroll_handle },
-        );
+        if pal.modern {
+            let th = (h - h / 3).max(2);
+            let col = if hov { pal.tok.muted } else { pal.tok.border_strong };
+            widgets::draw_hover_pill(surf, thumb_x + 2, y + (h - th) / 2, (thumb_w - 4).max(4), th, col, 999, 1.0);
+        } else {
+            surf.fill_rect(
+                thumb_x,
+                y + 1,
+                thumb_w,
+                (h - 2).max(2),
+                if hov { pal.scroll_hover } else { pal.scroll_handle },
+            );
+        }
         hits.push(HitRect {
             x,
             y,
@@ -689,6 +697,7 @@ fn draw_chevron(surf: &mut ShmSurface, cx: i32, cy: i32, sz: i32, dir: u8, col: 
 #[allow(clippy::too_many_arguments)]
 fn draw_perf_graph(
     surf: &mut ShmSurface,
+    pal: &TmPalette,
     x: i32,
     y: i32,
     w: i32,
@@ -707,6 +716,8 @@ fn draw_perf_graph(
     if w < 8 || h < 8 {
         return;
     }
+    // Modern: remember what the rounded graph card sits on before painting over it.
+    let outer = if pal.modern { widgets::outer_color(surf, x, y, w, h) } else { None };
     surf.fill_rect(x, y, w, h, bg);
     // Exact C++ perfwidgets.cpp 1 physical-pixel grid (`alpha = 46/255`)
     for r in 1..grid_rows {
@@ -724,6 +735,16 @@ fn draw_perf_graph(
     }
 
     draw_perf_series(surf, x, y, w, h, samples, span, max_val, col, scale, dashed);
+    if pal.modern {
+        // Titanium Neon: rounded graph card with a series-tinted hairline.
+        let r = pal.box_radius(w, h, scale);
+        if let Some(o) = outer {
+            widgets::cut_corners(surf, x, y, w, h, r, o);
+        }
+        let t = widgets::hairline(scale);
+        nfua_common_rs::modern_ui::stroke_rounded_rect(surf, x, y, w, h, r, t, mix_rgb(pal.border, col, 0.55));
+        return;
+    }
     // Crisp 1 physical-pixel cosmetic border matching C++ `QPen(color, 0)`!
     surf.stroke_rect(x, y, w, h, 1, col);
 }
@@ -877,6 +898,7 @@ fn draw_scrollbar(
 ) {
     surf.fill_rect(x, y, w, h, pal.scroll_bg);
     if total_rows > vis_rows && h > 16 {
+        let scale = (w as f32 / 17.0).max(1.0);
         let (thumb_y, thumb_h) = scrollbar_thumb(
             y,
             h,
@@ -886,7 +908,11 @@ fn draw_scrollbar(
             total_rows as f64,
         );
         let hov = pt_in(hover_xy.0, hover_xy.1, x, thumb_y, w, thumb_h);
-        surf.fill_rect(x + 1, thumb_y, (w - 2).max(2), thumb_h, if hov { pal.scroll_hover } else { pal.scroll_handle });
+        if pal.modern {
+            widgets::draw_scroll_thumb(surf, x + w / 6, thumb_y + 2, w - w / 3, (thumb_h - 4).max(4), &pal.tok, hov, scale);
+        } else {
+            surf.fill_rect(x + 1, thumb_y, (w - 2).max(2), thumb_h, if hov { pal.scroll_hover } else { pal.scroll_handle });
+        }
         hits.push(HitRect {
             x,
             y,
@@ -906,10 +932,26 @@ pub fn render_frame(
     ui: &mut UiState,
     scale: f32,
 ) -> Vec<HitRect> {
+    let pal = TmPalette::current(cfg.effective_light());
+    render_frame_with(surf, text, icons, tel, cfg, ui, &pal, scale)
+}
+
+/// [`render_frame`] with an explicit palette (Classic or Modern).
+#[allow(clippy::too_many_arguments)]
+pub fn render_frame_with(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    tel: &Telemetry,
+    cfg: &TaskMgrConfig,
+    ui: &mut UiState,
+    pal: &TmPalette,
+    scale: f32,
+) -> Vec<HitRect> {
+    let pal = *pal;
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let pw = surf.width() as i32;
     let ph = surf.height() as i32;
-    let pal = TmPalette::for_mode(cfg.effective_light());
     let mut hits: Vec<HitRect> = Vec::with_capacity(128);
 
     surf.fill_rect(0, 0, pw, ph, pal.bg);
@@ -926,8 +968,13 @@ pub fn render_frame(
     // -----------------------------------------------------------------
     let b1 = (scale.round() as i32).max(1);
     let menu_h = s(24);
-    surf.fill_rect(0, 0, pw, menu_h, pal.bg);
-    surf.fill_rect(0, menu_h - b1, pw, b1, pal.line);
+    if pal.modern {
+        // One Titanium Neon header block (menu bar + tab strip), no divider between them.
+        surf.fill_rect(0, 0, pw, menu_h, pal.nav);
+    } else {
+        surf.fill_rect(0, 0, pw, menu_h, pal.bg);
+        surf.fill_rect(0, menu_h - b1, pw, b1, pal.line);
+    }
     let (ma, _, mlh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
     let mut mx = s(4);
     for (idx, lbl) in ["File", "Options", "View"].iter().enumerate() {
@@ -935,7 +982,9 @@ pub fn render_frame(
         let mw = tw + s(16);
         let hov = ui.active_top_menu == Some(idx)
             || pt_in(ui.hover_xy.0, ui.hover_xy.1, mx, 0, mw, menu_h - b1);
-        if hov {
+        if hov && pal.modern {
+            widgets::draw_hover_pill(surf, mx + s(1), s(2), mw - s(2), menu_h - s(4), pal.hover_soft, 6, scale);
+        } else if hov {
             surf.fill_rect(mx, 0, mw, menu_h - b1, if pal.light { (0xcc, 0xe8, 0xff) } else { (0x41, 0x41, 0x41) });
         }
         surf.draw_text(text, mx + s(8), (menu_h - b1 - mlh) / 2 + ma, mx + mw, lbl, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
@@ -988,7 +1037,7 @@ pub fn render_frame(
     // -----------------------------------------------------------------
     let tab_y = menu_h;
     let tab_h = s(28);
-    surf.fill_rect(0, tab_y, pw, tab_h, pal.bg);
+    surf.fill_rect(0, tab_y, pw, tab_h, if pal.modern { pal.nav } else { pal.bg });
     surf.fill_rect(0, tab_y + tab_h - b1, pw, b1, pal.border);
 
     let (ta, _, tlh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
@@ -1035,7 +1084,10 @@ pub fn render_frame(
         let draw_w = tw.min(tabs_clip_right - tx);
         let act = ui.tab == t;
         let hov = !act && pt_in(ui.hover_xy.0, ui.hover_xy.1, tx, tab_y + s(2), draw_w, tab_h - s(2));
-        if act {
+        let mut tab_ink = pal.text;
+        if pal.modern {
+            tab_ink = widgets::draw_tab_pill(surf, tx + s(1), tab_y + s(2), draw_w - s(2), tab_h - s(5), &pal.tok, act, hov, scale);
+        } else if act {
             surf.fill_rect(tx, tab_y + s(2), draw_w, tab_h - s(2), pal.tab_sel);
             surf.fill_rect(tx, tab_y + s(2), draw_w, b1, pal.border);
             surf.fill_rect(tx, tab_y + s(2), b1, tab_h - s(2), pal.border);
@@ -1055,7 +1107,7 @@ pub fn render_frame(
             9.0,
             scale * PT_TO_PX,
             FontRole::UiRegular,
-            pal.text,
+            tab_ink,
         );
         hits.push(HitRect { x: tx, y: tab_y + s(2), w: draw_w, h: tab_h - s(2), target: HitTarget::Tab(t) });
         tx += tw;
@@ -1069,8 +1121,12 @@ pub fn render_frame(
         let can_right = tx > tabs_clip_right || ui.tab_scroll + 1 < all_tabs.len();
         // Left `<` button
         let lhov = can_left && pt_in(ui.hover_xy.0, ui.hover_xy.1, ax, ay, arrow_btn_w, ah);
-        surf.fill_rect(ax, ay, arrow_btn_w, ah, if lhov { pal.btn_hover } else { pal.btn_bg });
-        surf.stroke_rect(ax, ay, arrow_btn_w, ah, 1, pal.border);
+        if pal.modern {
+            widgets::draw_button(surf, ax, ay, arrow_btn_w, ah, &pal.tok, ButtonKind::Subtle, WidgetState::hovered(lhov), scale);
+        } else {
+            surf.fill_rect(ax, ay, arrow_btn_w, ah, if lhov { pal.btn_hover } else { pal.btn_bg });
+            surf.stroke_rect(ax, ay, arrow_btn_w, ah, 1, pal.border);
+        }
         let lcol = if can_left { pal.text } else { pal.disabled };
         let lcx = ax + arrow_btn_w / 2;
         let lcy = ay + ah / 2;
@@ -1083,8 +1139,12 @@ pub fn render_frame(
         // Right `>` button
         let rx_btn = ax + arrow_btn_w;
         let rhov = can_right && pt_in(ui.hover_xy.0, ui.hover_xy.1, rx_btn, ay, arrow_btn_w, ah);
-        surf.fill_rect(rx_btn, ay, arrow_btn_w, ah, if rhov { pal.btn_hover } else { pal.btn_bg });
-        surf.stroke_rect(rx_btn, ay, arrow_btn_w, ah, 1, pal.border);
+        if pal.modern {
+            widgets::draw_button(surf, rx_btn, ay, arrow_btn_w, ah, &pal.tok, ButtonKind::Subtle, WidgetState::hovered(rhov), scale);
+        } else {
+            surf.fill_rect(rx_btn, ay, arrow_btn_w, ah, if rhov { pal.btn_hover } else { pal.btn_bg });
+            surf.stroke_rect(rx_btn, ay, arrow_btn_w, ah, 1, pal.border);
+        }
         let rcol = if can_right { pal.text } else { pal.disabled };
         let rcx = rx_btn + arrow_btn_w / 2;
         for d in 0..=tri {
@@ -1098,11 +1158,24 @@ pub fn render_frame(
         let sx = pw - search_w - s(6);
         let sy = tab_y + s(2);
         let sh = tab_h - s(4);
-        surf.fill_rect(sx, sy, search_w, sh, pal.field_bg);
-        surf.stroke_rect(sx, sy, search_w, sh, 1, if ui.search_focused { pal.link } else { pal.btn_border });
         let txt = if ui.search_text.is_empty() { "Search name or PID" } else { ui.search_text.as_str() };
-        let col = if ui.search_text.is_empty() { pal.grey } else { pal.text };
-        surf.draw_text(text, sx + s(6), sy + (sh - tlh) / 2 + ta, sx + search_w - s(6), txt, 9.0, scale * PT_TO_PX, FontRole::UiRegular, col);
+        if pal.modern {
+            // Rounded Titanium Neon pill input.
+            let st = WidgetState {
+                focused: ui.search_focused,
+                hovered: pt_in(ui.hover_xy.0, ui.hover_xy.1, sx, sy, search_w, sh),
+                ..Default::default()
+            };
+            let (ink, hint) = widgets::draw_pill_input(surf, sx, sy, search_w, sh, &pal.tok, st, scale);
+            let col = if ui.search_text.is_empty() { hint } else { ink };
+            let pad = (sh / 2).max(s(8));
+            surf.draw_text(text, sx + pad, sy + (sh - tlh) / 2 + ta, sx + search_w - pad, txt, 9.0, scale * PT_TO_PX, FontRole::UiRegular, col);
+        } else {
+            surf.fill_rect(sx, sy, search_w, sh, pal.field_bg);
+            surf.stroke_rect(sx, sy, search_w, sh, 1, if ui.search_focused { pal.link } else { pal.btn_border });
+            let col = if ui.search_text.is_empty() { pal.grey } else { pal.text };
+            surf.draw_text(text, sx + s(6), sy + (sh - tlh) / 2 + ta, sx + search_w - s(6), txt, 9.0, scale * PT_TO_PX, FontRole::UiRegular, col);
+        }
         hits.push(HitRect { x: sx, y: sy, w: search_w, h: sh, target: HitTarget::SearchBox });
     }
 
@@ -1796,11 +1869,11 @@ fn draw_cpu_graph_area(
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     if !cfg.cpu_per_core {
         let data = tel.cpu_hist.slice_last(span);
-        draw_perf_graph(surf, rx, ry, rw, rh, &data, span, 100.0, pal.cpu, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
+        draw_perf_graph(surf, pal, rx, ry, rw, rh, &data, span, 100.0, pal.cpu, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
         if cfg.show_kernel_times {
             let kdata = tel.cpu_kernel_hist.slice_last(span);
             draw_perf_series_alpha(surf, rx, ry, rw, rh, &kdata, span, 100.0, pal.cpu_kernel, scale, false, 76);
-            surf.stroke_rect(rx, ry, rw, rh, 1, pal.cpu);
+            pal.frame_box(surf, rx, ry, rw, rh, 1, pal.cpu, scale);
         }
         hits.push(HitRect { x: rx, y: ry, w: rw, h: rh, target: HitTarget::PerfGraphArea });
         return;
@@ -1843,12 +1916,12 @@ fn draw_cpu_graph_area(
             .get(i)
             .map(|r| r.slice_last(span))
             .unwrap_or_default();
-        draw_perf_graph(surf, gx, gy, w, h, &cdata, span, 100.0, pal.cpu, pal.graph_bg, 2, 4, tel.tick_phase, scale, false);
+        draw_perf_graph(surf, pal, gx, gy, w, h, &cdata, span, 100.0, pal.cpu, pal.graph_bg, 2, 4, tel.tick_phase, scale, false);
         if cfg.show_kernel_times {
             if let Some(kr) = tel.core_kernel_hists.get(i) {
                 let kdata = kr.slice_last(span);
                 draw_perf_series_alpha(surf, gx, gy, w, h, &kdata, span, 100.0, pal.cpu_kernel, scale, false, 80);
-                surf.stroke_rect(gx, gy, w, h, 1, pal.cpu);
+                pal.frame_box(surf, gx, gy, w, h, 1, pal.cpu, scale);
             }
         }
 
@@ -1963,9 +2036,9 @@ fn draw_gpu_graphs_area(
         });
 
         let box_y = gy + cap_h;
-        draw_perf_graph(surf, gx, box_y, w, gh, &data, span, max_v, pal.gpu, pal.graph_bg, 4, 4, tel.tick_phase, scale, false);
+        draw_perf_graph(surf, pal, gx, box_y, w, gh, &data, span, max_v, pal.gpu, pal.graph_bg, 4, 4, tel.tick_phase, scale, false);
         if ui.drag_gpu_target == Some(slot_idx) && ui.drag_gpu_slot != Some(slot_idx) {
-            surf.stroke_rect(gx, box_y, w, gh, 2, pal.link);
+            pal.frame_box(surf, gx, box_y, w, gh, 2, pal.link, scale);
         }
         hits.push(HitRect {
             x: gx,
@@ -2034,7 +2107,7 @@ fn render_performance(
             }
             PerfItem::Memory => {
                 let data = tel.mem_hist.slice_last(span);
-                draw_perf_graph(surf, gx, gy, gw, gh, &data, span, 100.0, pal.mem, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
+                draw_perf_graph(surf, pal, gx, gy, gw, gh, &data, span, 100.0, pal.mem, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
                 hits.push(HitRect { x: gx, y: gy, w: gw, h: gh, target: HitTarget::PerfGraphArea });
             }
             PerfItem::Disk(di) => {
@@ -2042,15 +2115,15 @@ fn render_performance(
                     let ah = ((gh * 3) / 5).max(s(30));
                     let rh = (gh - ah - s(6)).max(s(24));
                     let adata = d.history.slice_last(span);
-                    draw_perf_graph(surf, gx, gy, gw, ah, &adata, span, 100.0, pal.disk, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
+                    draw_perf_graph(surf, pal, gx, gy, gw, ah, &adata, span, 100.0, pal.disk, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
                     let peak_bps = d.read_hist.max_last(span).max(d.write_hist.max_last(span));
                     let rate_max = if peak_bps < 1.0 { 100.0 * 1024.0 } else { nice_max(peak_bps * 1.05) };
                     let rd = d.read_hist.slice_last(span);
                     let wr = d.write_hist.slice_last(span);
                     let ry2 = gy + ah + s(6);
-                    draw_perf_graph(surf, gx, ry2, gw, rh, &rd, span, rate_max, pal.disk, pal.graph_bg, 4, 6, tel.tick_phase, scale, false);
+                    draw_perf_graph(surf, pal, gx, ry2, gw, rh, &rd, span, rate_max, pal.disk, pal.graph_bg, 4, 6, tel.tick_phase, scale, false);
                     draw_perf_series(surf, gx, ry2, gw, rh, &wr, span, rate_max, pal.disk, scale, true);
-                    surf.stroke_rect(gx, ry2, gw, rh, 1, pal.disk);
+                    pal.frame_box(surf, gx, ry2, gw, rh, 1, pal.disk, scale);
                     hits.push(HitRect { x: gx, y: gy, w: gw, h: gh, target: HitTarget::PerfGraphArea });
                 }
             }
@@ -2059,9 +2132,9 @@ fn render_performance(
                     let peak = n.rx_hist.max_last(span).max(n.tx_hist.max_last(span)).max(100.0);
                     let rx_d = n.rx_hist.slice_last(span);
                     let tx_d = n.tx_hist.slice_last(span);
-                    draw_perf_graph(surf, gx, gy, gw, gh, &rx_d, span, peak, pal.net, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
+                    draw_perf_graph(surf, pal, gx, gy, gw, gh, &rx_d, span, peak, pal.net, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
                     draw_perf_series(surf, gx, gy, gw, gh, &tx_d, span, peak, pal.net, scale, true);
-                    surf.stroke_rect(gx, gy, gw, gh, 1, pal.net);
+                    pal.frame_box(surf, gx, gy, gw, gh, 1, pal.net, scale);
                     hits.push(HitRect { x: gx, y: gy, w: gw, h: gh, target: HitTarget::PerfGraphArea });
                 }
             }
@@ -2245,7 +2318,15 @@ fn render_performance(
         let ch = card_h.min(body_y + body_h - cy);
         let selected = ui.perf_sel == c.item;
         let hovered = !selected && pt_in(ui.hover_xy.0, ui.hover_xy.1, 0, cy, card_w, ch);
-        if selected {
+        if pal.modern && (selected || hovered) {
+            let col = if selected { pal.side_sel } else { pal.side_hover };
+            widgets::draw_hover_pill(surf, s(4), cy + s(2), card_w - s(6), ch - s(4), col, 10, scale);
+            if selected {
+                // Accent bar on the selected Performance card.
+                let bw = s(3).max(2);
+                widgets::draw_hover_pill(surf, s(4), cy + s(12), bw, (ch - s(24)).max(s(8)), pal.link, 999, scale);
+            }
+        } else if selected {
             surf.fill_rect(0, cy, card_w, ch, pal.side_sel);
         } else if hovered {
             surf.fill_rect(0, cy, card_w, ch, pal.side_hover);
@@ -2256,10 +2337,10 @@ fn render_performance(
             let gw = s(70);
             let gh = (card_h - s(17)).max(s(24));
             if gy + gh <= body_y + body_h {
-                draw_perf_graph(surf, gx, gy, gw, gh, &c.data, span, c.max_v, c.col, pal.graph_bg, 0, 0, tel.tick_phase, scale, false);
+                draw_perf_graph(surf, pal, gx, gy, gw, gh, &c.data, span, c.max_v, c.col, pal.graph_bg, 0, 0, tel.tick_phase, scale, false);
                 if let Some(ref d2) = c.data2 {
                     draw_perf_series(surf, gx, gy, gw, gh, d2, span, c.max_v, c.col, scale, true);
-                    surf.stroke_rect(gx, gy, gw, gh, 1, c.col);
+                    pal.frame_box(surf, gx, gy, gw, gh, 1, c.col, scale);
                 }
             }
             s(98)
@@ -2470,7 +2551,7 @@ fn render_performance(
             let m_ch = (body_h - overhead - s(12)).max(s(96));
 
             let data = tel.mem_hist.slice_last(span);
-            draw_perf_graph(surf, rx, y, rw, m_ch, &data, span, 100.0, pal.mem, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
+            draw_perf_graph(surf, pal, rx, y, rw, m_ch, &data, span, 100.0, pal.mem, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
             hits.push(HitRect { x: rx, y, w: rw, h: m_ch, target: HitTarget::PerfGraphArea });
             y += m_ch + s(4);
             surf.draw_text(text, rx, y + cap_a, rx + s(180), &span_label, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
@@ -2506,7 +2587,7 @@ fn render_performance(
                     }
                 }
             }
-            surf.stroke_rect(rx, y, rw, bar_h, 1, pal.mem);
+            pal.frame_box(surf, rx, y, rw, bar_h, 1, pal.mem, scale);
             y += bar_h + s(14);
 
             let in_use_gb = in_use_kb as f64 / (1024.0 * 1024.0);
@@ -2579,7 +2660,7 @@ fn render_performance(
                 draw_text_right(surf, text, rx + rw, y + cap_a, rx + s(200), "100%", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 y += s(16);
                 let active_data = d.history.slice_last(span);
-                draw_perf_graph(surf, rx, y, rw, active_h, &active_data, span, 100.0, pal.disk, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
+                draw_perf_graph(surf, pal, rx, y, rw, active_h, &active_data, span, 100.0, pal.disk, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
                 hits.push(HitRect { x: rx, y, w: rw, h: active_h, target: HitTarget::PerfGraphArea });
                 y += active_h + s(4);
                 surf.draw_text(text, rx, y + cap_a, rx + s(180), &span_label, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
@@ -2598,9 +2679,9 @@ fn render_performance(
                 y += s(16);
                 let rd_data = d.read_hist.slice_last(span);
                 let wr_data = d.write_hist.slice_last(span);
-                draw_perf_graph(surf, rx, y, rw, rate_h, &rd_data, span, rate_max, pal.disk, pal.graph_bg, 4, 6, tel.tick_phase, scale, false);
+                draw_perf_graph(surf, pal, rx, y, rw, rate_h, &rd_data, span, rate_max, pal.disk, pal.graph_bg, 4, 6, tel.tick_phase, scale, false);
                 draw_perf_series(surf, rx, y, rw, rate_h, &wr_data, span, rate_max, pal.disk, scale, true);
-                surf.stroke_rect(rx, y, rw, rate_h, 1, pal.disk);
+                pal.frame_box(surf, rx, y, rw, rate_h, 1, pal.disk, scale);
                 hits.push(HitRect { x: rx, y, w: rw, h: rate_h, target: HitTarget::PerfGraphArea });
                 y += rate_h + s(4);
                 surf.draw_text(text, rx, y + cap_a, rx + s(180), &span_label, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
@@ -2646,25 +2727,34 @@ fn render_performance(
                 surf.draw_text(text, rx, y + h_a, rx + s(240), &n.label, 18.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 draw_text_right(surf, text, rx + rw, y + s(7) + m_a, rx + s(160), &n.iface, 10.5, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 y += s(34);
+                let net_stacked = rw < s(480);
+                let net_chart_h = if net_stacked {
+                    (chart_h - s(52)).max(s(100))
+                } else {
+                    chart_h
+                };
                 let peak = n.rx_hist.max_last(span).max(n.tx_hist.max_last(span)).max(100.0);
                 surf.draw_text(text, rx, y + cap_a, rx + s(200), "Throughput", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 draw_text_right(surf, text, rx + rw, y + cap_a, rx + s(200), &format!("{:.0} Kbps", peak), 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 y += s(16);
                 let rx_d = n.rx_hist.slice_last(span);
                 let tx_d = n.tx_hist.slice_last(span);
-                draw_perf_graph(surf, rx, y, rw, chart_h, &rx_d, span, peak, pal.net, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
-                draw_perf_series(surf, rx, y, rw, chart_h, &tx_d, span, peak, pal.net, scale, true);
-                surf.stroke_rect(rx, y, rw, chart_h, 1, pal.net);
-                hits.push(HitRect { x: rx, y, w: rw, h: chart_h, target: HitTarget::PerfGraphArea });
-                y += chart_h + s(4);
+                draw_perf_graph(surf, pal, rx, y, rw, net_chart_h, &rx_d, span, peak, pal.net, pal.graph_bg, 4, 10, tel.tick_phase, scale, false);
+                draw_perf_series(surf, rx, y, rw, net_chart_h, &tx_d, span, peak, pal.net, scale, true);
+                pal.frame_box(surf, rx, y, rw, net_chart_h, 1, pal.net, scale);
+                hits.push(HitRect { x: rx, y, w: rw, h: net_chart_h, target: HitTarget::PerfGraphArea });
+                y += net_chart_h + s(4);
                 surf.draw_text(text, rx, y + cap_a, rx + s(180), &span_label, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 draw_text_right(surf, text, rx + rw, y + cap_a, rx + rw - s(40), "0", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 y += s(20);
-                let col2 = rx + s(238);
-                surf.draw_text(text, rx, y + lbl_a, col2, "Send", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                surf.draw_text(text, rx, y + s(16) + big_a, col2, &fmt_net_rate(n.tx_bps, cfg.net_unit), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-                surf.draw_text(text, rx + s(118), y + lbl_a, col2, "Receive", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                surf.draw_text(text, rx + s(118), y + s(16) + big_a, col2, &fmt_net_rate(n.rx_bps, cfg.net_unit), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                let recv_x = rx + s(118);
+                let pairs_x = if net_stacked { rx } else { rx + s(238) };
+                let pairs_y0 = if net_stacked { y + s(48) } else { y };
+                let recv_max_x = if net_stacked { rx + rw } else { pairs_x - s(6) };
+                surf.draw_text(text, rx, y + lbl_a, recv_x - s(4), "Send", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, rx, y + s(16) + big_a, recv_x - s(4), &fmt_net_rate(n.tx_bps, cfg.net_unit), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, recv_x, y + lbl_a, recv_max_x, "Receive", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, recv_x, y + s(16) + big_a, recv_max_x, &fmt_net_rate(n.rx_bps, cfg.net_unit), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
 
                 let link_str = if n.link_mbps >= 1000 && n.link_mbps % 1000 == 0 {
                     format!("{} Gbps", n.link_mbps / 1000)
@@ -2682,11 +2772,14 @@ fn render_performance(
                 if let Some(dbm) = n.signal_dbm {
                     pairs.push(("Signal strength:", format!("{dbm} dBm")));
                 }
+                let val_x = pairs_x + s(108);
+                let val_max_w = (rx + rw - val_x).max(s(60));
                 for (i, (k, v)) in pairs.iter().enumerate() {
-                    let sy = y + (i as i32) * s(19);
+                    let sy = pairs_y0 + (i as i32) * s(19);
                     if sy + s(14) > body_y + body_h { break; }
-                    surf.draw_text(text, col2, sy + lbl_a, col2 + s(106), k, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                    surf.draw_text(text, col2 + s(108), sy + lbl_a, rx + rw, v, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                    surf.draw_text(text, pairs_x, sy + lbl_a, val_x - s(4), k, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                    let v_ell = ellipsize(text, v, val_max_w, 9.0, scale * PT_TO_PX, FontRole::UiRegular);
+                    surf.draw_text(text, val_x, sy + lbl_a, rx + rw, &v_ell, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 }
             }
         }
@@ -4011,8 +4104,8 @@ fn render_footer(
 ) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let fy = ph - foot_h;
-    surf.fill_rect(0, fy, pw, foot_h, pal.bg);
-    surf.fill_rect(0, fy, pw, 1, pal.line);
+    surf.fill_rect(0, fy, pw, foot_h, if pal.modern { pal.canvas } else { pal.bg });
+    surf.fill_rect(0, fy, pw, if pal.modern { widgets::hairline(scale) } else { 1 }, pal.line);
 
     let (fa, _, flh) = text.line_metrics(9.5, scale * PT_TO_PX, FontRole::UiRegular);
     let mid_y = fy + (foot_h - flh) / 2 + fa;
@@ -4039,13 +4132,21 @@ fn render_footer(
         let x2 = pw - w2 - s(10);
         let x1 = x2 - w1 - s(8);
         if pt_in(ui.hover_xy.0, ui.hover_xy.1, x1, fy + s(6), w1, foot_h - s(12)) {
-            surf.fill_rect(x1, fy + s(6), w1, foot_h - s(12), pal.hover_soft);
+            if pal.modern {
+                widgets::draw_hover_pill(surf, x1, fy + s(6), w1, foot_h - s(12), pal.hover_soft, 999, scale);
+            } else {
+                surf.fill_rect(x1, fy + s(6), w1, foot_h - s(12), pal.hover_soft);
+            }
         }
         surf.draw_text(text, x1 + s(6), mid_y, x1 + w1, &sp_lbl, 9.2, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
         hits.push(HitRect { x: x1, y: fy + s(6), w: w1, h: foot_h - s(12), target: HitTarget::FooterSpanPill });
 
         if pt_in(ui.hover_xy.0, ui.hover_xy.1, x2, fy + s(6), w2, foot_h - s(12)) {
-            surf.fill_rect(x2, fy + s(6), w2, foot_h - s(12), pal.hover_soft);
+            if pal.modern {
+                widgets::draw_hover_pill(surf, x2, fy + s(6), w2, foot_h - s(12), pal.hover_soft, 999, scale);
+            } else {
+                surf.fill_rect(x2, fy + s(6), w2, foot_h - s(12), pal.hover_soft);
+            }
         }
         surf.draw_text(text, x2 + s(6), mid_y, x2 + w2, &spd_lbl, 9.2, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
         hits.push(HitRect { x: x2, y: fy + s(6), w: w2, h: foot_h - s(12), target: HitTarget::FooterSpeedPill });
@@ -4065,8 +4166,15 @@ fn render_footer(
         let bx = pw - bw - s(10);
         let by = fy + (foot_h - bh) / 2;
         let bhov = enabled && pt_in(ui.hover_xy.0, ui.hover_xy.1, bx, by, bw, bh);
-        surf.fill_rect(bx, by, bw, bh, if bhov { pal.btn_hover } else { pal.btn_bg });
-        surf.stroke_rect(bx, by, bw, bh, 1, if enabled { pal.btn_border } else { pal.line });
+        let mut btn_ink = if enabled { pal.text } else { pal.disabled };
+        if pal.modern {
+            // Rounded accent pill "End task" (disabled = muted pill).
+            let st = WidgetState { hovered: bhov, disabled: !enabled, ..Default::default() };
+            btn_ink = widgets::draw_button(surf, bx, by, bw, bh, &pal.tok, ButtonKind::Primary, st, scale);
+        } else {
+            surf.fill_rect(bx, by, bw, bh, if bhov { pal.btn_hover } else { pal.btn_bg });
+            surf.stroke_rect(bx, by, bw, bh, 1, if enabled { pal.btn_border } else { pal.line });
+        }
         let tw = text.measure_width(btn_lbl, 9.0, scale * PT_TO_PX, FontRole::UiRegular);
         surf.draw_text(
             text,
@@ -4077,7 +4185,7 @@ fn render_footer(
             9.0,
             scale * PT_TO_PX,
             FontRole::UiRegular,
-            if enabled { pal.text } else { pal.disabled },
+            btn_ink,
         );
         if enabled {
             hits.push(HitRect { x: bx, y: by, w: bw, h: bh, target: HitTarget::FooterAction });

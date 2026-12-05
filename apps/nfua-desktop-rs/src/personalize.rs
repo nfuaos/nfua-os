@@ -6,7 +6,7 @@
 //!   - 24-swatch 8x3 rounded solid color grid + `Custom color...` hex picker
 //!   - Picture thumbnail grid (bundled 4K + recent history) + `Browse...` + `Choose a fit` + `Ambient hue shift`
 //!   - Slideshow folder picker + interval + `Shuffle` pill switch + `Next picture`
-//!   - Live wallpaper pill selector (`Off` | `Aurora Silk` | `Starfield` | `Ambient Hue-Shift`) + pill auto-pause toggles
+//!   - Live wallpaper pill selector (`Off` | `Aurora Silk` | `Starfield` | `Polyhedra` | `Ambient Hue-Shift`) + pill auto-pause toggles
 //! - Card 2: `Colors & Theme`
 //!   - `Light` | `Dark` | `Custom` pill selector (with shell/app split)
 //!   - Unified 3-way pill target switcher (`Accent colour` | `Window frames` | `Taskbar`) with colored swatch dots
@@ -32,7 +32,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use nfua_common_rs::config;
-use nfua_common_rs::icon_loader::{decode_png_bytes, IconPixmap};
+use nfua_common_rs::icon_loader::{decode_png_bytes, IconLoader, IconPixmap};
 use nfua_common_rs::ipc;
 use nfua_common_rs::modern_ui::{
     draw_card, draw_toggle_switch, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -106,10 +106,11 @@ pub const HUE_SHIFT_MODES: [(&str, &str); 4] = [
     ("fast", "Fast"),
 ];
 
-pub const LIVE_PRESETS: [(&str, &str); 4] = [
+pub const LIVE_PRESETS: [(&str, &str); 5] = [
     ("off", "Off"),
     ("aurora-silk", "Aurora Silk"),
     ("starfield", "Starfield"),
+    ("polyhedra", "Polyhedra"),
     ("hue-shift", "Ambient Hue-Shift"),
 ];
 
@@ -151,7 +152,7 @@ impl PaletteTarget {
     }
 }
 
-/// Returns `true` when external helper commands (`nfua-theme`, `nfua-taskbar`, `nfua-frames`, etc.)
+/// Returns `true` when external helper commands (`nfua-theme`, `nfua-taskbar`, `nfua-wm`, etc.)
 /// must NOT be spawned (unit tests, `NFUA_DESKTOP_TEST=1`, or automated agent session).
 pub fn is_external_spawn_blocked() -> bool {
     cfg!(test)
@@ -170,6 +171,39 @@ fn app_cfg_path(app_id: &str) -> PathBuf {
     paths::app_dir(XdgKind::Config, app_id)
         .unwrap_or_else(|_| paths::xdg_base(XdgKind::Config).join("nfua").join(app_id))
         .join("config.json")
+}
+
+/// Window button styles: stored word and label.
+pub const BUTTON_STYLES: [(&str, &str); 3] = [("classic", "Classic"), ("modern", "Modern Pills"), ("dots", "Color Dots")];
+
+/// A known button style word, else `classic`.
+pub fn normalize_button_style(s: &str) -> &'static str {
+    let s = s.trim().to_ascii_lowercase();
+    BUTTON_STYLES.iter().map(|(id, _)| *id).find(|id| *id == s).unwrap_or("classic")
+}
+
+/// Window physics modes: stored word and label.
+pub const WINDOW_PHYSICS_MODES: [(&str, &str); 3] = [
+    ("off", "Instant (Off)"),
+    ("springs", "Crisp Springs"),
+    ("elastic", "Elastic"),
+];
+
+/// A known window physics mode, else `off`.
+pub fn normalize_window_physics(s: &str) -> &'static str {
+    let s = s.trim().to_ascii_lowercase();
+    WINDOW_PHYSICS_MODES.iter().map(|(id, _)| *id).find(|id| *id == s).unwrap_or("off")
+}
+
+/// What a look preset sets: taskbar style, taskbar alignment, button side, corner radius (logical
+/// px) and button style.
+pub fn look_preset(id: &str) -> Option<(&'static str, &'static str, &'static str, i32, &'static str)> {
+    match id {
+        "classic" => Some(("classic", "left", "right", 0, "classic")),
+        "modern" => Some(("modern", "center", "right", 8, "modern")),
+        "left_dock" => Some(("modern", "center", "left", 10, "dots")),
+        _ => None,
+    }
 }
 
 fn corners_path() -> PathBuf {
@@ -222,6 +256,83 @@ fn spawn_detached_safe(prog: &str, args: &[&str]) {
             .stdout(Stdio::null())
             .stderr(Stdio::null()),
     );
+}
+
+/// `prog` is an executable file in one of the `$PATH` folders.
+fn on_path(prog: &str) -> bool {
+    env::var_os("PATH").is_some_and(|dirs| {
+        env::split_paths(&dirs).any(|d| {
+            let f = d.join(prog);
+            fs::metadata(&f).is_ok_and(|m| {
+                use std::os::unix::fs::PermissionsExt;
+                m.is_file() && m.permissions().mode() & 0o111 != 0
+            })
+        })
+    })
+}
+
+/// The commands that make window frames show a frames-settings change: `nfua-wm --reload` (the window
+/// manager reads `frames/config.json` itself), plus the older frames tool with its own arguments only
+/// where it is still installed.
+pub fn frames_reload_commands(legacy_args: &[&str], legacy_installed: bool) -> Vec<(String, Vec<String>)> {
+    let mut out = vec![("nfua-wm".to_string(), vec!["--reload".to_string()])];
+    if legacy_installed && !legacy_args.is_empty() {
+        out.push(("nfua-frames".to_string(), legacy_args.iter().map(|a| (*a).to_string()).collect()));
+    }
+    out
+}
+
+/// Ask the window manager to show the frames settings that were just written.
+fn notify_frames(legacy_args: &[&str]) {
+    if is_external_spawn_blocked() {
+        return;
+    }
+    for (prog, args) in frames_reload_commands(legacy_args, on_path("nfua-frames")) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        spawn_detached_safe(&prog, &args);
+    }
+}
+
+/// Icon names for the Personalization window, best first: the shell's own personalization icon, the
+/// standard theme / wallpaper settings icons of the icon theme, the shell's settings icon; the desktop
+/// icon (a folder in many themes) only when nothing else exists.
+pub const PERSONALIZE_ICON_KEYS: &[&str] = &[
+    "nfua-personalize",
+    "nfua-settings-cp-personalization",
+    "preferences-desktop-theme",
+    "preferences-desktop-wallpaper",
+    "preferences-desktop-color",
+    "nfua-settings",
+    "nfua-desktop",
+];
+
+/// `_NET_WM_ICON` sizes: up to 128 px so the title bar and the task switcher stay sharp at 200 %+.
+pub const PERSONALIZE_ICON_SIZES: &[u32] = &[16, 24, 32, 48, 64, 96, 128];
+
+/// The first of `keys` that `has(key)` finds; one name for every size, so all sizes show the same icon.
+pub fn pick_icon_key<'a>(keys: &[&'a str], mut has: impl FnMut(&str) -> bool) -> Option<&'a str> {
+    keys.iter().copied().find(|k| has(k))
+}
+
+/// `_NET_WM_PID` and a crisp multi-size `_NET_WM_ICON` for the Personalization window.
+fn set_personalize_icon(conn: &RustConnection, win: Window) {
+    let mut loader = IconLoader::new();
+    let Some(key) = pick_icon_key(PERSONALIZE_ICON_KEYS, |k| loader.load(k, 64).is_some()) else {
+        window_geom::set_wm_pid(conn, win);
+        return;
+    };
+    let icons: Vec<IconPixmap> =
+        PERSONALIZE_ICON_SIZES.iter().filter_map(|&sz| loader.load(key, sz).cloned()).collect();
+    let refs: Vec<&IconPixmap> = icons.iter().collect();
+    let payload = window_icon::encode_net_wm_icon(&refs);
+    window_geom::set_wm_pid(conn, win);
+    if payload.is_empty() {
+        return;
+    }
+    let atom = conn.intern_atom(false, b"_NET_WM_ICON").ok().and_then(|c| c.reply().ok());
+    if let Some(a) = atom {
+        let _ = conn.change_property32(PropMode::REPLACE, win, a.atom, AtomEnum::CARDINAL, &payload);
+    }
 }
 
 fn notify_desktop_daemon_reload() {
@@ -323,6 +434,10 @@ pub struct PersonalizeState {
     pub frames_follow_accent: bool,
     pub frames_corner_radius: i32,
     pub frames_button_side: String,
+    /// `classic`, `modern` or `dots` (frames `button_style`).
+    pub frames_button_style: String,
+    /// `off`, `springs` or `elastic` (frames `window_physics`).
+    pub frames_window_physics: String,
     pub taskbar_accent_on: bool,
     pub taskbar_accent_color: Option<String>,
     pub taskbar_style: String,
@@ -437,6 +552,8 @@ impl PersonalizeState {
                 "right".to_string()
             }
         };
+        let frames_button_style = normalize_button_style(&get_s(&fmap, "button_style", "classic")).to_string();
+        let frames_window_physics = normalize_window_physics(&get_s(&fmap, "window_physics", "off")).to_string();
 
         // Taskbar config
         let tmap = config::read(&app_cfg_path("taskbar"));
@@ -497,6 +614,8 @@ impl PersonalizeState {
             frames_follow_accent,
             frames_corner_radius,
             frames_button_side,
+            frames_button_style,
+            frames_window_physics,
             taskbar_accent_on,
             taskbar_accent_color,
             taskbar_style,
@@ -763,7 +882,7 @@ impl PersonalizeState {
 
     pub fn set_live_mode(&mut self, preset: &str) {
         self.live_mode = preset.to_string();
-        if preset == "aurora-silk" || preset == "starfield" {
+        if matches!(preset, "aurora-silk" | "starfield" | "polyhedra") {
             self.wp_mode = "live".into();
         }
         let mut pairs = vec![("wallpaper.live", json!(preset))];
@@ -853,7 +972,7 @@ impl PersonalizeState {
         obj.insert("ui_style".into(), json!(style.as_str()));
         let _ = config::merge_write(&theme::theme_file(), &obj, &[], true);
         spawn_detached_safe("nfua-theme", &["--apply"]);
-        spawn_detached_safe("nfua-frames", &["--sync-accent"]);
+        notify_frames(&["--sync-accent"]);
         notify_desktop_daemon_reload();
     }
 
@@ -906,7 +1025,7 @@ impl PersonalizeState {
                     .unwrap_or_else(|| DEFAULT_ACCENT.to_string());
                 self.accent = next;
                 self.write_theme_file();
-                spawn_detached_safe("nfua-frames", &["--sync-accent"]);
+                notify_frames(&["--sync-accent"]);
             }
             PaletteTarget::Frames => {
                 let fpath = app_cfg_path("frames");
@@ -914,7 +1033,7 @@ impl PersonalizeState {
                     Some("follow") => {
                         self.frames_follow_accent = true;
                         let _ = write_dotted(&fpath, "title_follow_accent", json!(true));
-                        spawn_detached_safe("nfua-frames", &["--set", "title_follow_accent", "true"]);
+                        notify_frames(&["--set", "title_follow_accent", "true"]);
                     }
                     None => {
                         self.frames_follow_accent = false;
@@ -926,10 +1045,7 @@ impl PersonalizeState {
                                 ("title_active", json!("#000000")),
                             ],
                         );
-                        spawn_detached_safe(
-                            "nfua-frames",
-                            &["--set", "title_follow_accent", "false", "title_active", "default"],
-                        );
+                        notify_frames(&["--set", "title_follow_accent", "false", "title_active", "default"]);
                     }
                     Some(hex) => {
                         if let Some(norm) = theme::parse_hex(hex) {
@@ -942,16 +1058,13 @@ impl PersonalizeState {
                                     ("title_active", json!(norm)),
                                 ],
                             );
-                            spawn_detached_safe(
-                                "nfua-frames",
-                                &[
-                                    "--set",
-                                    "title_follow_accent",
-                                    "false",
-                                    "title_active",
-                                    &self.frames_title_active,
-                                ],
-                            );
+                            notify_frames(&[
+                                "--set",
+                                "title_follow_accent",
+                                "false",
+                                "title_active",
+                                &self.frames_title_active,
+                            ]);
                         }
                     }
                 }
@@ -1012,14 +1125,29 @@ impl PersonalizeState {
         self.frames_corner_radius = val;
         let _ = write_dotted(&app_cfg_path("frames"), "corner_radius", json!(val));
         let s = val.to_string();
-        spawn_detached_safe("nfua-frames", &["--set", "corner_radius", &s]);
+        notify_frames(&["--set", "corner_radius", &s]);
     }
 
     pub fn set_buttons_left(&mut self, on: bool) {
         let side = if on { "left" } else { "right" };
         self.frames_button_side = side.into();
         let _ = write_dotted(&app_cfg_path("frames"), "button_side", json!(side));
-        spawn_detached_safe("nfua-frames", &["--set", "button_side", side]);
+        notify_frames(&["--set", "button_side", side]);
+    }
+
+    pub fn set_button_style(&mut self, style: &str) {
+        let style = normalize_button_style(style);
+        self.frames_button_style = style.into();
+        let _ = write_dotted(&app_cfg_path("frames"), "button_style", json!(style));
+        // Only the window manager knows the button styles: no arguments for the older frames tool.
+        notify_frames(&[]);
+    }
+
+    pub fn set_window_physics(&mut self, mode: &str) {
+        let mode = normalize_window_physics(mode);
+        self.frames_window_physics = mode.into();
+        let _ = write_dotted(&app_cfg_path("frames"), "window_physics", json!(mode));
+        notify_frames(&[]);
     }
 
     pub fn set_taskbar_style(&mut self, style: &str) {
@@ -1043,26 +1171,15 @@ impl PersonalizeState {
     }
 
     pub fn apply_look_preset(&mut self, preset_id: &str) {
-        let (tb_style, tb_align, btn_side, want_round) = match preset_id {
-            "classic" => ("classic", "left", "right", false),
-            "modern" => ("modern", "center", "right", true),
-            "left_dock" => ("modern", "center", "left", true),
-            _ => return,
-        };
+        let Some((tb_style, tb_align, btn_side, rad, btn_style)) = look_preset(preset_id) else { return };
         self.taskbar_style = tb_style.into();
         self.taskbar_alignment = tb_align.into();
         self.frames_button_side = btn_side.into();
-        let rad = if !want_round {
-            if self.frames_corner_radius > 0 {
-                write_remembered_radius(self.frames_corner_radius);
-            }
-            0
-        } else if self.frames_corner_radius > 0 && self.frames_corner_radius <= 12 {
-            self.frames_corner_radius
-        } else {
-            read_remembered_radius().unwrap_or(DEFAULT_RADIUS)
-        };
+        if rad == 0 && self.frames_corner_radius > 0 {
+            write_remembered_radius(self.frames_corner_radius);
+        }
         self.frames_corner_radius = rad;
+        self.frames_button_style = btn_style.into();
 
         let _ = write_dotted_batch(
             &app_cfg_path("taskbar"),
@@ -1073,16 +1190,14 @@ impl PersonalizeState {
             &[
                 ("button_side", json!(btn_side)),
                 ("corner_radius", json!(rad)),
+                ("button_style", json!(btn_style)),
             ],
         );
         let s1 = format!("style={tb_style}");
         let s2 = format!("alignment={tb_align}");
         spawn_detached_safe("nfua-taskbar", &["--set", &s1, &s2]);
         let rstr = rad.to_string();
-        spawn_detached_safe(
-            "nfua-frames",
-            &["--set", "button_side", btn_side, "corner_radius", &rstr],
-        );
+        notify_frames(&["--set", "button_side", btn_side, "corner_radius", &rstr]);
     }
 
     // ---- Section 3 mutations ----
@@ -1205,7 +1320,6 @@ fn push_hit(hits: &mut Vec<(HitId, Rect)>, id: HitId, r: Rect, view_h: i32, dry_
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropdownKind {
-    BgMode,
     WpStyle,
     SlideInterval,
     IconSize,
@@ -1215,6 +1329,7 @@ enum DropdownKind {
 enum HitId {
     Dropdown(DropdownKind),
     PopupOption(DropdownKind, usize),
+    BgMode(usize),
     BgSwatch(usize),
     BgCustomColor,
     PictureThumb(usize),
@@ -1237,6 +1352,8 @@ enum HitId {
     UiStyle(usize),
     RoundedCorners,
     ButtonsLeft,
+    ButtonStyle(usize),
+    WindowPhysics(usize),
     TaskbarStyle(usize),
     TaskbarAlign(usize),
     LookPreset(usize),
@@ -1299,15 +1416,10 @@ fn draw_swatch_dot(
     let dy = cy - r;
     fill_rounded_rect(surf, dx, dy, diam, diam, r, dot);
     let t1 = sp(1, scale).max(1);
-    let luma = 0.2126 * (dot.0 as f32) + 0.7152 * (dot.1 as f32) + 0.0722 * (dot.2 as f32);
     let ring = if bg_is_accent {
         Some(tok.accent_ink)
-    } else if !tok.is_light && luma < 36.0 {
-        Some(tok.border_strong)
-    } else if tok.is_light && luma > 224.0 {
-        Some(tok.border_strong)
     } else {
-        None
+        swatch_outline(dot, tok.is_light, false, scale).map(|(c, _)| c)
     };
     if let Some(rc) = ring {
         stroke_rounded_rect(surf, dx, dy, diam, diam, r, t1, rc);
@@ -1726,6 +1838,21 @@ fn draw_toggle_row(
     row_h
 }
 
+/// Outline of a swatch that would melt into the page: near-black ones (`R+G+B < 75`, Pure Black
+/// included) on a dark page get a light slate ring, near-white ones on a light page a dark slate
+/// ring, a bit stronger under the pointer. `(colour, width in px)`, at least 2 px (3 px at 200 %).
+pub fn swatch_outline(rgb: (u8, u8, u8), page_is_light: bool, hovered: bool, scale: f32) -> Option<((u8, u8, u8), i32)> {
+    let sum = u32::from(rgb.0) + u32::from(rgb.1) + u32::from(rgb.2);
+    let width = ((1.5 * scale).round() as i32).max(2);
+    if !page_is_light && sum < 75 {
+        Some((if hovered { (0xc4, 0xce, 0xdc) } else { (0x9a, 0xa6, 0xb8) }, width))
+    } else if page_is_light && sum > 3 * 230 {
+        Some((if hovered { (0x2d, 0x37, 0x48) } else { (0x5a, 0x67, 0x7a) }, width))
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_color_swatch(
     surf: &mut ShmSurface,
@@ -1744,8 +1871,7 @@ fn draw_color_swatch(
     let t1 = sp(1, scale).max(1);
     let t2 = sp(2, scale).max(2);
     let rad = ModernTokens::radius_px(6, r.w, r.h, scale);
-    let dark_on_dark = !tok.is_light && rgb.0 < 24 && rgb.1 < 24 && rgb.2 < 24;
-    let light_on_light = tok.is_light && rgb.0 > 236 && rgb.1 > 236 && rgb.2 > 236;
+    let outline = swatch_outline(rgb, tok.is_light, is_hov, scale);
 
     if is_cur {
         // Outer accent ring + crisp bright white inner halo + rounded swatch fill
@@ -1775,11 +1901,11 @@ fn draw_color_swatch(
         );
     } else {
         fill_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, rgb);
-        if is_hov {
+        if let Some((ring, w)) = outline {
+            stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, w, ring);
+        } else if is_hov {
             let hov_ring = if tok.is_light { tok.text } else { (255, 255, 255) };
             stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, t2, hov_ring);
-        } else if dark_on_dark || light_on_light {
-            stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, rad, t1, tok.border_strong);
         }
     }
 }
@@ -1926,7 +2052,7 @@ fn draw_card_background(
     let combo_h = sp(30, scale);
     let btn_h = sp(28, scale);
 
-    // Background mode dropdown
+    // Background mode 1-click segmented pills
     y += draw_label_line(
         surf,
         text,
@@ -1939,26 +2065,20 @@ fn draw_card_background(
         tok.muted,
         fs,
         dry_run,
-    ) + sp(5, scale);
+    ) + sp(6, scale);
 
-    let bg_mode_r = Rect::new(x, y, combo_w, combo_h);
-    let bg_mode_label = WP_MODES
+    let bg_mode_items: Vec<SegItem<'_>> = WP_MODES
         .iter()
-        .find(|(k, _)| *k == st.wp_mode.as_str())
-        .map(|(_, l)| *l)
-        .unwrap_or("Solid color");
-    draw_modern_combo(
-        surf,
-        text,
-        bg_mode_r,
-        bg_mode_label,
-        fs,
-        fs.hover == Some(HitId::Dropdown(DropdownKind::BgMode)),
-        fs.open_dd.is_some_and(|d| d.kind == DropdownKind::BgMode),
-        dry_run,
-    );
-    push_hit(hits, HitId::Dropdown(DropdownKind::BgMode), bg_mode_r, fs.view_h, dry_run);
-    y += combo_h + sp(12, scale);
+        .enumerate()
+        .map(|(idx, (k, lbl))| SegItem {
+            label: lbl,
+            hit: HitId::BgMode(idx),
+            active: st.wp_mode == *k,
+            dot: None,
+        })
+        .collect();
+    let (_, bg_seg_h) = draw_segmented_pills(surf, text, hits, x, y, inner_w, &bg_mode_items, fs, dry_run);
+    y += bg_seg_h + sp(12, scale);
 
     match st.wp_mode.as_str() {
         "color" => {
@@ -2907,7 +3027,93 @@ fn draw_card_shell_style(
         HitId::ButtonsLeft,
         fs,
         dry_run,
-    ) + sp(10, scale);
+    ) + sp(6, scale);
+
+    // Window button style: Classic | Modern Pills | Color Dots
+    y += draw_label_line(
+        surf,
+        text,
+        x,
+        y,
+        inner_w,
+        11.5,
+        FontRole::UiRegular,
+        "Window button style",
+        tok.muted,
+        fs,
+        dry_run,
+    ) + sp(6, scale);
+    let mut px = x;
+    let mut py = y;
+    for (idx, (sid, lbl)) in BUTTON_STYLES.iter().enumerate() {
+        let bw = (text.measure_width(lbl, 11.5, scale, FontRole::UiBold) + sp(26, scale)).min(inner_w);
+        if px > x && px + bw > x + inner_w {
+            px = x;
+            py += btn_h + bgap;
+        }
+        let r = Rect::new(px, py, bw, btn_h);
+        draw_pill_button(
+            surf,
+            text,
+            r,
+            lbl,
+            tok,
+            scale,
+            fs.hover == Some(HitId::ButtonStyle(idx)),
+            st.frames_button_style == *sid,
+            true,
+            None,
+            0,
+            fs.view_h,
+            dry_run,
+        );
+        push_hit(hits, HitId::ButtonStyle(idx), r, fs.view_h, dry_run);
+        px += bw + bgap;
+    }
+    y = py + btn_h + sp(10, scale);
+
+    // Window physics: Instant (Off) | Crisp Springs | Elastic
+    y += draw_label_line(
+        surf,
+        text,
+        x,
+        y,
+        inner_w,
+        11.5,
+        FontRole::UiRegular,
+        "Window physics",
+        tok.muted,
+        fs,
+        dry_run,
+    ) + sp(6, scale);
+    let mut px = x;
+    let mut py = y;
+    for (idx, (pid, lbl)) in WINDOW_PHYSICS_MODES.iter().enumerate() {
+        let bw = (text.measure_width(lbl, 11.5, scale, FontRole::UiBold) + sp(26, scale)).min(inner_w);
+        if px > x && px + bw > x + inner_w {
+            px = x;
+            py += btn_h + bgap;
+        }
+        let r = Rect::new(px, py, bw, btn_h);
+        draw_pill_button(
+            surf,
+            text,
+            r,
+            lbl,
+            tok,
+            scale,
+            fs.hover == Some(HitId::WindowPhysics(idx)),
+            st.frames_window_physics == *pid,
+            true,
+            None,
+            0,
+            fs.view_h,
+            dry_run,
+        );
+        push_hit(hits, HitId::WindowPhysics(idx), r, fs.view_h, dry_run);
+        px += bw + bgap;
+    }
+    y = py + btn_h + sp(10, scale);
 
     // Pill button: More color settings
     let mcs_lbl = "More color settings";
@@ -4134,7 +4340,7 @@ pub fn show_personalize_dialog(
     let wm_delete = zfw.wm_delete_window;
     window_geom::set_window_title(conn, win, "Personalization");
     window_geom::set_wm_class(conn, win, "nfua-desktop", "NfuaDesktopPersonalize");
-    window_icon::set_window_icon(conn, win, "nfua-desktop");
+    set_personalize_icon(conn, win);
     if let Some(p) = parent {
         let _ = conn.change_property32(
             PropMode::REPLACE,
@@ -4268,12 +4474,6 @@ pub fn show_personalize_dialog(
                             Some((HitId::PopupOption(kind, idx), _)) => {
                                 open_dd = None;
                                 match kind {
-                                    DropdownKind::BgMode => {
-                                        if let Some((k, _)) = WP_MODES.get(idx) {
-                                            st.set_wp_mode(k);
-                                            on_event(PersonalizeEvent::DesktopChanged, text);
-                                        }
-                                    }
                                     DropdownKind::WpStyle => {
                                         if let Some((k, _)) = WP_STYLES.get(idx) {
                                             st.set_wp_style(k);
@@ -4311,13 +4511,6 @@ pub fn show_personalize_dialog(
                         HitId::CloseBtn => break 'dlg,
                         HitId::Dropdown(kind) => {
                             let (opts, sel) = match kind {
-                                DropdownKind::BgMode => (
-                                    WP_MODES.iter().map(|(_, l)| (*l).to_string()).collect(),
-                                    WP_MODES
-                                        .iter()
-                                        .position(|(k, _)| *k == st.wp_mode.as_str())
-                                        .unwrap_or(1),
-                                ),
                                 DropdownKind::WpStyle => (
                                     WP_STYLES.iter().map(|(_, l)| (*l).to_string()).collect(),
                                     WP_STYLES
@@ -4426,6 +4619,13 @@ pub fn show_personalize_dialog(
                             on_event(PersonalizeEvent::DesktopChanged, text);
                             need_draw = true;
                         }
+                        HitId::BgMode(idx) => {
+                            if let Some((k, _)) = WP_MODES.get(idx) {
+                                st.set_wp_mode(k);
+                                on_event(PersonalizeEvent::DesktopChanged, text);
+                                need_draw = true;
+                            }
+                        }
                         HitId::LivePreset(idx) => {
                             if let Some((k, _)) = LIVE_PRESETS.get(idx) {
                                 st.set_live_mode(k);
@@ -4528,6 +4728,18 @@ pub fn show_personalize_dialog(
                             st.set_buttons_left(st.frames_button_side != "left");
                             need_draw = true;
                         }
+                        HitId::ButtonStyle(idx) => {
+                            if let Some((id, _)) = BUTTON_STYLES.get(idx) {
+                                st.set_button_style(id);
+                                need_draw = true;
+                            }
+                        }
+                        HitId::WindowPhysics(idx) => {
+                            if let Some((id, _)) = WINDOW_PHYSICS_MODES.get(idx) {
+                                st.set_window_physics(id);
+                                need_draw = true;
+                            }
+                        }
                         HitId::TaskbarStyle(idx) => {
                             let s = if idx == 0 { "classic" } else { "modern" };
                             st.set_taskbar_style(s);
@@ -4613,12 +4825,6 @@ pub fn show_personalize_dialog(
                             let idx = dd.selected;
                             open_dd = None;
                             match kind {
-                                DropdownKind::BgMode => {
-                                    if let Some((k, _)) = WP_MODES.get(idx) {
-                                        st.set_wp_mode(k);
-                                        on_event(PersonalizeEvent::DesktopChanged, text);
-                                    }
-                                }
                                 DropdownKind::WpStyle => {
                                     if let Some((k, _)) = WP_STYLES.get(idx) {
                                         st.set_wp_style(k);
@@ -4841,6 +5047,26 @@ mod tests {
     }
 
     #[test]
+    fn test_polyhedra_live_pill_persists_and_reloads() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sb = SandboxEnv::new("polyhedra");
+        let idx = LIVE_PRESETS.iter().position(|(k, _)| *k == "polyhedra").expect("Polyhedra pill");
+        assert_eq!(LIVE_PRESETS[idx].1, "Polyhedra");
+        assert_eq!(LIVE_PRESETS[idx - 1].0, "starfield", "sits right after Starfield");
+        let mut st = PersonalizeState::load();
+        st.set_live_mode(LIVE_PRESETS[idx].0);
+        assert_eq!(st.wp_mode, "live");
+        let raw = fs::read_to_string(app_cfg_path("desktop")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["wallpaper"]["live"], json!("polyhedra"));
+        assert_eq!(PersonalizeState::load().live_mode, "polyhedra");
+        assert_eq!(
+            crate::live_engine::LiveScene::parse("polyhedra", "off"),
+            crate::live_engine::LiveScene::Polyhedra
+        );
+    }
+
+    #[test]
     fn test_personalize_swatch_counts_and_exact_colors() {
         assert_eq!(BG_COLORS.len(), 24);
         assert_eq!(BG_COLORS[0], "#ff8c00");
@@ -4848,6 +5074,50 @@ mod tests {
         assert_eq!(PALETTE_SWATCHES.len(), 37);
         assert_eq!(PALETTE_SWATCHES[0], "#0078d7");
         assert_eq!(PALETTE_SWATCHES[36], "#000000");
+    }
+
+    #[test]
+    fn test_frames_changes_reload_the_window_manager_not_the_old_tool() {
+        let cmds = frames_reload_commands(&["--set", "corner_radius", "8"], false);
+        assert_eq!(cmds, vec![("nfua-wm".to_string(), vec!["--reload".to_string()])]);
+        let both = frames_reload_commands(&["--set", "button_side", "left"], true);
+        assert_eq!(both[0], ("nfua-wm".to_string(), vec!["--reload".to_string()]));
+        assert_eq!(both[1].0, "nfua-frames", "the old tool only where it is still installed");
+        assert_eq!(both[1].1, ["--set", "button_side", "left"]);
+        assert_eq!(frames_reload_commands(&[], true).len(), 1);
+        assert!(!on_path("nfua-surely-not-installed-anywhere"));
+    }
+
+    #[test]
+    fn test_personalize_icon_prefers_personalization_icons_over_the_desktop_folder() {
+        assert_eq!(PERSONALIZE_ICON_KEYS.last(), Some(&"nfua-desktop"), "the folder only as the last resort");
+        assert_eq!(
+            pick_icon_key(PERSONALIZE_ICON_KEYS, |k| k == "preferences-desktop-theme" || k == "nfua-desktop"),
+            Some("preferences-desktop-theme")
+        );
+        assert_eq!(pick_icon_key(PERSONALIZE_ICON_KEYS, |k| k == "nfua-desktop"), Some("nfua-desktop"));
+        assert_eq!(pick_icon_key(PERSONALIZE_ICON_KEYS, |_| false), None);
+        assert!(PERSONALIZE_ICON_SIZES.contains(&32) && PERSONALIZE_ICON_SIZES.contains(&64));
+        assert!(*PERSONALIZE_ICON_SIZES.iter().max().unwrap() >= 96, "sharp at 200 % and above");
+    }
+
+    #[test]
+    fn test_personalize_frames_corners_and_buttons_land_in_frames_config() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = SandboxEnv::new("frames-wm");
+        let mut st = PersonalizeState::load();
+        st.set_rounded_corners(true);
+        st.set_buttons_left(true);
+        let path = env.root.join("nfua/frames/config.json");
+        let m = config::read(&path);
+        assert_eq!(m.get("button_side").and_then(Value::as_str), Some("left"));
+        assert!(m.get("corner_radius").and_then(Value::as_i64).is_some_and(|r| r > 0 && r <= 24));
+        assert!(!env.root.join("nfua/frames/settings.json").exists(), "one file for Welcome, Personalization, Settings");
+        st.set_rounded_corners(false);
+        st.set_buttons_left(false);
+        let m = config::read(&path);
+        assert_eq!(m.get("corner_radius").and_then(Value::as_i64), Some(0));
+        assert_eq!(m.get("button_side").and_then(Value::as_str), Some("right"));
     }
 
     #[test]
@@ -4970,5 +5240,74 @@ mod tests {
         assert_eq!(tcfg2.get("apps"), Some(&json!("light")));
         assert_eq!(tcfg2.get("shell"), Some(&json!("light")));
         assert_eq!(tcfg2.get("accent"), Some(&json!("#3898ff")));
+    }
+
+    #[test]
+    fn test_personalize_button_style_and_look_presets_land_in_frames_config() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let env = SandboxEnv::new("button-style");
+        let path = env.root.join("nfua/frames/config.json");
+        let mut st = PersonalizeState::load();
+        assert_eq!(st.frames_button_style, "classic", "unset reads as classic");
+        st.set_button_style("dots");
+        assert_eq!(config::read(&path).get("button_style"), Some(&json!("dots")));
+        st.set_button_style("bubbles");
+        assert_eq!(config::read(&path).get("button_style"), Some(&json!("classic")), "unknown words fall back");
+        st.set_button_style("modern");
+        assert_eq!(PersonalizeState::load().frames_button_style, "modern", "read back from frames/config.json");
+        assert_eq!(BUTTON_STYLES.map(|(_, l)| l), ["Classic", "Modern Pills", "Color Dots"]);
+        // Each preset writes side, radius and style explicitly.
+        for (id, side, rad, style) in
+            [("classic", "right", 0, "classic"), ("modern", "right", 8, "modern"), ("left_dock", "left", 10, "dots")]
+        {
+            st.apply_look_preset(id);
+            let m = config::read(&path);
+            assert_eq!(m.get("button_side"), Some(&json!(side)), "{id}");
+            assert_eq!(m.get("corner_radius"), Some(&json!(rad)), "{id}");
+            assert_eq!(m.get("button_style"), Some(&json!(style)), "{id}");
+            assert_eq!((st.frames_button_side.as_str(), st.frames_corner_radius, st.frames_button_style.as_str()), (side, rad, style));
+            assert_eq!(st.active_preset(), Some(id));
+            let back = PersonalizeState::load();
+            assert_eq!((back.frames_button_side, back.frames_corner_radius, back.frames_button_style), (side.to_string(), rad, style.to_string()));
+        }
+        assert!(look_preset("other").is_none());
+    }
+
+    #[test]
+    fn test_personalize_pure_black_swatch_gets_a_visible_outline_on_dark_pages() {
+        // Pure Black and other near-black swatches on a dark page: light slate, at least 2 px.
+        for rgb in [(0, 0, 0), (0x10, 0x10, 0x10), (24, 24, 26)] {
+            let (c, w) = swatch_outline(rgb, false, false, 2.0).expect("outlined");
+            assert_eq!(c, (0x9a, 0xa6, 0xb8));
+            assert_eq!(w, 3, "1.5 logical px at 200 %");
+            let (hc, _) = swatch_outline(rgb, false, true, 2.0).unwrap();
+            assert!(u32::from(hc.0) + u32::from(hc.1) + u32::from(hc.2) > u32::from(c.0) + u32::from(c.1) + u32::from(c.2), "brighter on hover");
+        }
+        assert_eq!(swatch_outline((0, 0, 0), false, false, 1.0).unwrap().1, 2, "never thinner than 2 px");
+        assert!(swatch_outline((0x00, 0x63, 0xb1), false, false, 2.0).is_none(), "coloured swatches stand out alone");
+        assert!(swatch_outline((0, 0, 0), true, false, 2.0).is_none(), "black on a light page is plain to see");
+        // Near-white on a light page: dark slate.
+        let (c, _) = swatch_outline((0xff, 0xff, 0xff), true, false, 2.0).unwrap();
+        assert!(u32::from(c.0) + u32::from(c.1) + u32::from(c.2) < 3 * 0x80);
+        assert!(swatch_outline((0xff, 0xff, 0xff), false, false, 2.0).is_none());
+
+        // Rendered: the ring of a Pure Black swatch on the dark Titanium Neon page is light and clearly
+        // apart from both the page and the swatch.
+        use nfua_common_rs::modern_ui::ModernPaletteId;
+        let tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#38bdf8");
+        let fs = FrameStyle { tok: &tok, scale: 2.0, view_h: 200, hover: None, open_dd: None };
+        let mut surf = ShmSurface::new_offscreen(100, 100);
+        surf.clear(tok.canvas);
+        draw_color_swatch(&mut surf, Rect::new(20, 20, 68, 68), (0, 0, 0), false, false, &fs, false);
+        let px = |x: u32, y: u32| {
+            let o = ((y * surf.width() + x) * 4) as usize;
+            let p = surf.pixels();
+            (p[o + 2], p[o + 1], p[o])
+        };
+        // Middle of the left edge, 1 px in from the outside: ring colour; deep inside: black.
+        assert_eq!(px(21, 54), (0x9a, 0xa6, 0xb8));
+        assert_eq!(px(54, 54), (0, 0, 0));
+        assert!(theme::contrast_ratio_rgb(px(21, 54), tok.canvas) >= 3.0, "ring stands out from the page");
+        assert!(theme::contrast_ratio_rgb(px(21, 54), (0, 0, 0)) >= 3.0, "ring stands out from the swatch");
     }
 }

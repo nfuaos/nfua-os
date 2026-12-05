@@ -1,4 +1,5 @@
-//! Classic 5-tab **Mouse Properties** dialog (`nfua-settings --mouse [--tab NAME]`).
+//! Classic **Mouse Properties** dialog (`nfua-settings --mouse [--tab NAME]`, also
+//! `--mouse-properties`).
 //!
 //! Pure-Rust X11 (`ShmSurface` + `TextEngine` + `tiny-skia`) standalone window with its own
 //! single-instance lock & IPC socket (`nfua-mouseprops`) so it opens cleanly alongside the
@@ -18,6 +19,8 @@
 //!    modifier one-step-per-notch toggle, and horizontal scroll note.
 //! 5. **Hardware** — live table of detected pointer devices (`xinput list` with `/sys/class/input`
 //!    fallback) + Device Properties summary box and Device Manager shortcut.
+//! 6. **Esports Pro** — live polling-rate / jitter tester, raw-vs-screen flatness verifier with a
+//!    flick pad, and a hardware & kernel checklist (see `mouse_esports.rs`).
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -100,6 +103,9 @@ pub const CURSOR_ROLES: &[(&str, &[&str])] = &[
     ("Link Select", &["pointer", "hand2", "hand1", "pointing_hand"]),
 ];
 
+#[path = "mouse_esports.rs"]
+pub mod mouse_esports;
+
 static MP_STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_mp_sig(_: libc::c_int) {
@@ -130,15 +136,17 @@ pub enum MouseTab {
     Options,
     Wheel,
     Hardware,
+    Esports,
 }
 
 impl MouseTab {
-    pub const ALL: [MouseTab; 5] = [
+    pub const ALL: [MouseTab; 6] = [
         MouseTab::Buttons,
         MouseTab::Pointers,
         MouseTab::Options,
         MouseTab::Wheel,
         MouseTab::Hardware,
+        MouseTab::Esports,
     ];
 
     pub fn id(self) -> &'static str {
@@ -148,6 +156,7 @@ impl MouseTab {
             MouseTab::Options => "options",
             MouseTab::Wheel => "wheel",
             MouseTab::Hardware => "hardware",
+            MouseTab::Esports => "esports",
         }
     }
 
@@ -158,6 +167,7 @@ impl MouseTab {
             MouseTab::Options => "Pointer Options",
             MouseTab::Wheel => "Wheel",
             MouseTab::Hardware => "Hardware",
+            MouseTab::Esports => "Esports Pro",
         }
     }
 
@@ -168,6 +178,7 @@ impl MouseTab {
             MouseTab::Options => 2,
             MouseTab::Wheel => 3,
             MouseTab::Hardware => 4,
+            MouseTab::Esports => 5,
         }
     }
 
@@ -180,6 +191,9 @@ impl MouseTab {
             }
             "wheel" | "scroll" => Some(MouseTab::Wheel),
             "hardware" | "devices" => Some(MouseTab::Hardware),
+            "esports" | "esports-pro" | "esports-mouse" | "polling" | "flatness" => {
+                Some(MouseTab::Esports)
+            }
             _ => None,
         }
     }
@@ -1135,53 +1149,7 @@ impl MousePropsModel {
             "xfce4-find-cursor is not installed.".into()
         };
 
-        // Cursor theme & size discovery chain
-        let (gtk_theme, gtk_size) = read_gtk_ini_cursor(&cp.gtk3_settings);
-        let (xr_theme, xr_size) = read_xresources_cursor(&cp.xresources);
-        let sess_theme = session_map
-            .get("cursor_theme")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let sess_size = session_map
-            .get("cursor_size")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&s| s > 0);
-        let xf_theme = if xf_active {
-            sys_backends::xfconf_get("xsettings", "/Gtk/CursorThemeName")
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
-        let xf_size = if xf_active {
-            sys_backends::xfconf_get("xsettings", "/Gtk/CursorThemeSize")
-                .and_then(|s| s.parse::<u32>().ok())
-                .filter(|&s| s > 0)
-        } else {
-            None
-        };
-
-        let cursor_theme = xf_theme
-            .or(sess_theme)
-            .or_else(|| read_default_index_theme(&cp.default_index_theme))
-            .or(gtk_theme)
-            .or(xr_theme)
-            .or_else(|| env::var("XCURSOR_THEME").ok().filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| pick_default_theme(&themes));
-
-        let cursor_size = xf_size
-            .or(sess_size)
-            .or(gtk_size)
-            .or(xr_size)
-            .or_else(|| {
-                env::var("XCURSOR_SIZE")
-                    .ok()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .filter(|&n| n > 0)
-            })
-            .unwrap_or(24)
-            .clamp(CURSOR_SIZE_MIN, CURSOR_SIZE_MAX);
+        let (cursor_theme, cursor_size) = current_cursor(&cp, &session_map, &themes, xf_active);
 
         let applied = MousePropsValues {
             left_handed: ms.left_handed,
@@ -1487,6 +1455,155 @@ impl MousePropsModel {
     }
 }
 
+/// The pointer theme and size in use, in the order the desktop reads them: xfconf (old desktop),
+/// the session settings, `~/.icons/default`, GTK, Xresources, the environment, then the best theme.
+fn current_cursor(
+    cp: &CursorPaths,
+    session_map: &Map<String, Value>,
+    themes: &[CursorThemeInfo],
+    xf_active: bool,
+) -> (String, u32) {
+    let (gtk_theme, gtk_size) = read_gtk_ini_cursor(&cp.gtk3_settings);
+    let (xr_theme, xr_size) = read_xresources_cursor(&cp.xresources);
+    let sess_theme = session_map
+        .get("cursor_theme")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sess_size = session_map
+        .get("cursor_size")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&s| s > 0);
+    let xf_theme = if xf_active {
+        sys_backends::xfconf_get("xsettings", "/Gtk/CursorThemeName")
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let xf_size = if xf_active {
+        sys_backends::xfconf_get("xsettings", "/Gtk/CursorThemeSize")
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&s| s > 0)
+    } else {
+        None
+    };
+
+    let cursor_theme = xf_theme
+        .or(sess_theme)
+        .or_else(|| read_default_index_theme(&cp.default_index_theme))
+        .or(gtk_theme)
+        .or(xr_theme)
+        .or_else(|| env::var("XCURSOR_THEME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| pick_default_theme(themes));
+
+    let cursor_size = xf_size
+        .or(sess_size)
+        .or(gtk_size)
+        .or(xr_size)
+        .or_else(|| {
+            env::var("XCURSOR_SIZE")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&n| n > 0)
+        })
+        .unwrap_or(24)
+        .clamp(CURSOR_SIZE_MIN, CURSOR_SIZE_MAX);
+    (cursor_theme, cursor_size)
+}
+
+/// Pointer theme and size for the Settings > Mouse pickers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorPick {
+    pub theme: String,
+    pub size: u32,
+    /// `(theme name, shown name)` of every installed pointer theme.
+    pub themes: Vec<(String, String)>,
+    /// Sizes the current theme ships (plus the current one).
+    pub sizes: Vec<u32>,
+}
+
+impl CursorPick {
+    /// Read the current pointer theme and size and every choice, from `dirs` (tests pass their own).
+    pub fn load_in(dirs: &[PathBuf], xf_active: bool) -> Self {
+        let themes = discover_themes_in(dirs);
+        let cp = CursorPaths::for_user();
+        let session_map = config::read(&cp.session_config);
+        let (theme, size) = current_cursor(&cp, &session_map, &themes, xf_active);
+        Self::from_parts(dirs, &themes, theme, size)
+    }
+
+    pub fn load() -> Self {
+        Self::load_in(&icon_search_dirs(), sys_backends::xfconf_in_use())
+    }
+
+    fn from_parts(dirs: &[PathBuf], themes: &[CursorThemeInfo], theme: String, size: u32) -> Self {
+        let mut list: Vec<(String, String)> =
+            themes.iter().map(|t| (t.name.clone(), t.display_name.clone())).collect();
+        if !list.iter().any(|(n, _)| *n == theme) {
+            list.insert(0, (theme.clone(), theme.clone()));
+        }
+        let sizes = available_sizes_for(dirs, &theme, size);
+        Self { theme, size, themes: list, sizes }
+    }
+
+    /// Shown name of the current theme.
+    pub fn theme_label(&self) -> String {
+        self.themes
+            .iter()
+            .find(|(n, _)| *n == self.theme)
+            .map(|(_, l)| l.clone())
+            .unwrap_or_else(|| self.theme.clone())
+    }
+
+    /// Choose another theme: keeps the size when the new theme has it, else the closest one it has.
+    pub fn with_theme_in(&self, dirs: &[PathBuf], theme: &str) -> Self {
+        let sizes = available_sizes_for(dirs, theme, self.size);
+        let size = closest_size(&sizes, self.size);
+        Self { theme: theme.to_string(), size, themes: self.themes.clone(), sizes }
+    }
+
+    pub fn size_options(&self) -> Vec<(String, String)> {
+        self.sizes.iter().map(|s| (s.to_string(), cursor_size_label(*s))).collect()
+    }
+}
+
+/// "32 px (standard)" style label of a pointer size.
+pub fn cursor_size_label(size: u32) -> String {
+    match size {
+        24 => "24 px (small)".into(),
+        32 => "32 px (standard)".into(),
+        48 => "48 px (large)".into(),
+        64 => "64 px (extra large)".into(),
+        96 => "96 px (huge)".into(),
+        n => format!("{n} px"),
+    }
+}
+
+fn closest_size(sizes: &[u32], want: u32) -> u32 {
+    sizes
+        .iter()
+        .copied()
+        .min_by_key(|s| s.abs_diff(want))
+        .unwrap_or(want)
+        .clamp(CURSOR_SIZE_MIN, CURSOR_SIZE_MAX)
+}
+
+/// Apply a pointer theme and size the way the Mouse Properties dialog does (dry-run in tests and
+/// automation: nothing outside the sandbox changes).
+pub fn apply_cursor_choice(theme: &str, size: u32) -> Result<String, String> {
+    if theme.trim().is_empty() || theme.contains(['/', '\n']) {
+        return Err("Not a pointer theme name.".into());
+    }
+    if !(CURSOR_SIZE_MIN..=CURSOR_SIZE_MAX).contains(&size) {
+        return Err(format!("Pointer size must be {CURSOR_SIZE_MIN} to {CURSOR_SIZE_MAX} px."));
+    }
+    if is_apply_blocked() {
+        return Ok(format!("Dry-run: would set the pointer scheme to {theme} ({size} px)."));
+    }
+    apply_cursor_live(theme, size)
+}
+
 fn pick_default_theme(themes: &[CursorThemeInfo]) -> String {
     const PREFERRED: &[&str] = &[
         "NFUA",
@@ -1755,6 +1872,11 @@ struct MpUiState {
     dragging_sb: Option<(&'static str, i32)>,
     message: String,
     message_err: bool,
+    /// Button armed by a left press; it runs on release over the same button.
+    pressed_btn: Option<String>,
+    /// `--theme dark|light` for screenshots (otherwise the shell theme).
+    theme_override: Option<bool>,
+    esp: mouse_esports::EsportsUi,
 }
 
 impl MpUiState {
@@ -1781,20 +1903,30 @@ impl MpUiState {
             dragging_sb: None,
             message: String::new(),
             message_err: false,
+            pressed_btn: None,
+            theme_override: None,
+            esp: mouse_esports::EsportsUi::default(),
         }
     }
 
     fn refresh_theme(&mut self) {
         let th = theme::current_theme();
-        self.light = th.apps_mode == ThemeMode::Light;
+        self.light = self
+            .theme_override
+            .unwrap_or(th.apps_mode == ThemeMode::Light);
         self.accent_hex = th.accent;
     }
 
     fn set_tab(&mut self, tab: MouseTab) {
+        let entering_esports = tab == MouseTab::Esports && self.tab != MouseTab::Esports;
         self.tab = tab;
         self.open_dd = None;
         self.dragging_slider = None;
         self.dragging_sb = None;
+        self.pressed_btn = None;
+        if entering_esports {
+            self.esp.refresh_hw(&self.model);
+        }
     }
 
     fn reload_live(&mut self) {
@@ -1809,6 +1941,9 @@ impl MpUiState {
             .selected_device
             .min(self.model.devices.len().saturating_sub(1));
         self.refresh_theme();
+        if self.tab == MouseTab::Esports {
+            self.esp.refresh_hw(&self.model);
+        }
     }
 
     fn do_apply(&mut self) -> bool {
@@ -2604,9 +2739,17 @@ fn render_mouseprops(
     // 2. Classic 5-tab strip along top
     let mut tx = pane_x;
     let (t_asc, _, t_lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
+    // Six tabs must fit the pane: shrink the side padding when the strip would overflow.
+    let titles_w: i32 = MouseTab::ALL
+        .iter()
+        .map(|t| text.measure_width(t.title(), 12.0, scale, FontRole::UiRegular))
+        .sum();
+    let n_tabs = MouseTab::ALL.len() as i32;
+    let tab_pad = ((pane_w - titles_w + b * (n_tabs - 1)) / n_tabs)
+        .clamp(sc(6, scale), sc(16, scale));
     for tab in MouseTab::ALL {
         let title = tab.title();
-        let tw = text.measure_width(title, 12.0, scale, FontRole::UiRegular) + sc(16, scale);
+        let tw = text.measure_width(title, 12.0, scale, FontRole::UiRegular) + tab_pad;
         let active = st.tab == tab;
         let id = format!("tab:{}", tab.id());
         let hov = st.hover_id.as_deref() == Some(id.as_str());
@@ -2632,7 +2775,7 @@ fn render_mouseprops(
             // Erase bottom border seam into pane
             surf.fill_rect(tx + b, pane_y, tw - b * 2, b * 2, pal.pane_bg);
         }
-        let text_x = tx + sc(8, scale);
+        let text_x = tx + tab_pad / 2;
         let text_y = ty + (th - t_lh) / 2 + t_asc;
         surf.draw_text(
             text,
@@ -2673,6 +2816,9 @@ fn render_mouseprops(
         MouseTab::Hardware => {
             render_tab_hardware(surf, text, &pal, st, &mut lay, cx, cy, cw, ch, scale)
         }
+        MouseTab::Esports => mouse_esports::render_tab_esports(
+            surf, text, &pal, st, &mut lay, cx, cy, cw, ch, scale,
+        ),
     }
 
     // 4. Status message strip
@@ -4156,6 +4302,11 @@ fn handle_click(
         st.set_tab(t);
         return (true, false);
     }
+    // Buttons only arm on press; they run on release over the same button.
+    if id.starts_with("btn:") {
+        st.pressed_btn = Some(id.to_string());
+        return (true, false);
+    }
     match id {
         "chk:left_handed" => {
             st.model.draft.left_handed = !st.model.draft.left_handed;
@@ -4183,16 +4334,6 @@ fn handle_click(
         }
         "chk:scroll_mod_once" => {
             st.model.draft.scroll_modifier_once = !st.model.draft.scroll_modifier_once;
-            (true, false)
-        }
-        "btn:wheel_dec" => {
-            st.model.draft.scroll_lines =
-                (st.model.draft.scroll_lines - 1).clamp(WHEEL_MIN, WHEEL_MAX);
-            (true, false)
-        }
-        "btn:wheel_inc" => {
-            st.model.draft.scroll_lines =
-                (st.model.draft.scroll_lines + 1).clamp(WHEEL_MIN, WHEEL_MAX);
             (true, false)
         }
         "dd:scheme" => {
@@ -4246,6 +4387,63 @@ fn handle_click(
             });
             (true, false)
         }
+        _ => {
+            if let Some(idx) = id
+                .strip_prefix("role:")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                if idx < st.model.roles.len() {
+                    st.selected_role = idx;
+                    return (true, false);
+                }
+            }
+            if let Some(idx) = id
+                .strip_prefix("dev:")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                if idx < st.model.devices.len() {
+                    st.selected_device = idx;
+                    return (true, false);
+                }
+            }
+            (false, false)
+        }
+    }
+}
+
+/// Left release: run the armed button when the pointer is still over it (drag-off cancels).
+fn handle_release(st: &mut MpUiState, lay: &MpLayout, mx: i32, my: i32) -> (bool, bool) {
+    let Some(armed) = st.pressed_btn.take() else {
+        return (false, false);
+    };
+    let still_over = lay
+        .hits
+        .iter()
+        .rev()
+        .find(|h| h.contains(mx, my))
+        .is_some_and(|h| h.id == armed);
+    if !still_over {
+        return (true, false);
+    }
+    activate_button(st, &armed)
+}
+
+/// Run a `btn:` action. Returns `(need_repaint, should_close)`.
+fn activate_button(st: &mut MpUiState, id: &str) -> (bool, bool) {
+    if let Some(r) = mouse_esports::activate(st, id) {
+        return r;
+    }
+    match id {
+        "btn:wheel_dec" => {
+            st.model.draft.scroll_lines =
+                (st.model.draft.scroll_lines - 1).clamp(WHEEL_MIN, WHEEL_MAX);
+            (true, false)
+        }
+        "btn:wheel_inc" => {
+            st.model.draft.scroll_lines =
+                (st.model.draft.scroll_lines + 1).clamp(WHEEL_MIN, WHEEL_MAX);
+            (true, false)
+        }
         "btn:use_default" => {
             st.model.use_default_pointers();
             st.message = "Reset pointer scheme to default (click Apply or OK to save).".into();
@@ -4274,27 +4472,7 @@ fn handle_click(
             st.model.discard();
             (false, true)
         }
-        _ => {
-            if let Some(idx) = id
-                .strip_prefix("role:")
-                .and_then(|s| s.parse::<usize>().ok())
-            {
-                if idx < st.model.roles.len() {
-                    st.selected_role = idx;
-                    return (true, false);
-                }
-            }
-            if let Some(idx) = id
-                .strip_prefix("dev:")
-                .and_then(|s| s.parse::<usize>().ok())
-            {
-                if idx < st.model.devices.len() {
-                    st.selected_device = idx;
-                    return (true, false);
-                }
-            }
-            (false, false)
-        }
+        _ => (false, false),
     }
 }
 
@@ -4387,6 +4565,7 @@ pub fn run_mouseprops_gui(
     initial_tab: MouseTab,
     standalone: bool,
     shot_path: Option<PathBuf>,
+    theme_override: Option<bool>,
 ) -> i32 {
     shm_surface::configure_glibc_allocator();
     install_mp_signals();
@@ -4492,6 +4671,12 @@ pub fn run_mouseprops_gui(
 
     let model = MousePropsModel::load_live();
     let mut state = MpUiState::new(initial_tab, model);
+    state.theme_override = theme_override;
+    state.refresh_theme();
+    state.esp.autoload = true;
+    if state.tab == MouseTab::Esports {
+        state.esp.refresh_hw(&state.model);
+    }
     let mut layout = render_mouseprops(&mut surface, &mut text, &mut state, scale);
 
     let _ = conn.map_window(win);
@@ -4536,6 +4721,8 @@ pub fn run_mouseprops_gui(
                 }
                 let cur_tab = state.tab.id().to_string();
                 let is_light = state.light;
+                let esports = (state.tab == MouseTab::Esports)
+                    .then(|| mouse_esports::status_json(&state.esp));
                 let hook_reply = cli::serve_hook(
                     line,
                     &empty_keys,
@@ -4547,6 +4734,9 @@ pub fn run_mouseprops_gui(
                         m.insert("visible".into(), json!(true));
                         m.insert("page".into(), json!("mouse-properties"));
                         m.insert("tab".into(), json!(cur_tab));
+                        if let Some(ref e) = esports {
+                            m.insert("esports".into(), e.clone());
+                        }
                         m.insert(
                             "theme".into(),
                             json!(if is_light { "light" } else { "dark" }),
@@ -4621,6 +4811,18 @@ pub fn run_mouseprops_gui(
                 Event::ButtonRelease(br) if br.detail == 1 => {
                     state.dragging_slider = None;
                     state.dragging_sb = None;
+                    let (rep, close) = handle_release(
+                        &mut state,
+                        &layout,
+                        br.event_x as i32,
+                        br.event_y as i32,
+                    );
+                    if rep {
+                        need_repaint = true;
+                    }
+                    if close {
+                        MP_STOP.store(true, Ordering::SeqCst);
+                    }
                 }
                 Event::ButtonPress(bp) => {
                     let mx = bp.event_x as i32;
@@ -4795,17 +4997,27 @@ pub fn run_mouseprops_gui(
             need_repaint = true;
         }
 
+        // 5. Esports Pro: the raw-input probe runs only while its tab is shown; live frames are
+        //    paced to about 60 fps.
+        state.esp.sync_probe(state.tab == MouseTab::Esports, win);
+        if state.esp.frame_due() {
+            need_repaint = true;
+        }
+
         if need_repaint {
             layout = render_mouseprops(&mut surface, &mut text, &mut state, scale);
             let _ = surface.present(&conn, win, gc, depth);
             let _ = conn.flush();
+            if state.tab == MouseTab::Esports {
+                state.esp.mark_painted();
+            }
         }
 
         if MP_STOP.load(Ordering::SeqCst) {
             break;
         }
 
-        // 5. Block cleanly on X11 + IPC + inotify fds
+        // 6. Block cleanly on X11 + IPC + inotify fds
         let mut pfds = Vec::with_capacity(4);
         pfds.push(libc::pollfd {
             fd: xfd,
@@ -4837,11 +5049,18 @@ pub fn run_mouseprops_gui(
         }
         unsafe {
             // Nothing here is timed: X11 / IPC / inotify fds wake the loop and SIGTERM interrupts
-            // the poll, so only the rare heartbeat remains (0 % CPU while idle).
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, crate::IDLE_HEARTBEAT_MS);
+            // the poll, so only the rare heartbeat remains (0 % CPU while idle). Only the Esports
+            // Pro tab ticks faster, and only while its live tests are moving.
+            let timeout = if state.tab == MouseTab::Esports {
+                state.esp.poll_timeout_ms()
+            } else {
+                crate::IDLE_HEARTBEAT_MS
+            };
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
         }
     }
 
+    state.esp.sync_probe(false, win);
     if let Some(ref gs) = geom_store {
         if let Some((gx, gy, _, _)) = window_geom::query_outer_geometry(&conn, root, win) {
             let _ = gs.save(
@@ -5002,6 +5221,47 @@ mod tests {
         let busy = roles.iter().find(|r| r.role == "Busy").unwrap();
         assert!(busy.image.is_none());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_settings_cursor_pick_lists_themes_sizes_and_keeps_size_on_theme_change() {
+        let root = temp_dir("pick");
+        let icons = root.join("icons");
+        let arrow = |size: u32| build_synthetic_xcur(&[(size, 2, 2, 0, 0, make_solid_bgra(2, 2, [0xff, 0xff, 0xff, 0xff]))]);
+        for (name, shown, size) in [("PlainLight", "Plain Light", 24u32), ("BigDark", "Big Dark", 96)] {
+            fs::create_dir_all(icons.join(name).join("cursors")).unwrap();
+            fs::write(icons.join(name).join("index.theme"), format!("[Icon Theme]\nName={shown}\n")).unwrap();
+            fs::write(icons.join(name).join("cursors/left_ptr"), arrow(size)).unwrap();
+        }
+        let dirs = vec![icons.clone()];
+        let themes = discover_themes_in(&dirs);
+        let pick = CursorPick::from_parts(&dirs, &themes, "PlainLight".into(), 32);
+        assert_eq!(pick.themes, [("BigDark".to_string(), "Big Dark".to_string()), ("PlainLight".into(), "Plain Light".into())]);
+        assert_eq!(pick.theme_label(), "Plain Light");
+        assert!(pick.sizes.contains(&32) && pick.sizes.contains(&24));
+        assert!(pick.size_options().contains(&("32".to_string(), "32 px (standard)".to_string())));
+
+        // A theme that is not installed any more is still shown, so the row never goes blank.
+        let gone = CursorPick::from_parts(&dirs, &themes, "Removed".into(), 24);
+        assert_eq!(gone.themes[0], ("Removed".to_string(), "Removed".to_string()));
+        assert_eq!(gone.theme_label(), "Removed");
+
+        let big = pick.with_theme_in(&dirs, "BigDark");
+        assert_eq!(big.theme, "BigDark");
+        assert!(big.sizes.contains(&96));
+        assert!(big.sizes.contains(&big.size), "the size is one the theme offers");
+        assert_eq!(big.size, closest_size(&big.sizes, 32));
+        assert_eq!(big.themes, pick.themes);
+
+        assert_eq!(closest_size(&[24, 48], 40), 48);
+        assert_eq!(closest_size(&[], 4), CURSOR_SIZE_MIN);
+        assert_eq!(cursor_size_label(64), "64 px (extra large)");
+        assert_eq!(cursor_size_label(40), "40 px");
+        assert!(apply_cursor_choice("", 32).is_err());
+        assert!(apply_cursor_choice("../evil", 32).is_err());
+        assert!(apply_cursor_choice("BigDark", 4).is_err());
+        assert!(apply_cursor_choice("BigDark", 512).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -5230,6 +5490,176 @@ mod tests {
         assert_eq!(st.roles_scroll, 0, "wheel up must scroll back to the top");
         assert!(!handle_wheel(&mut st, &lay, mx, my, up, scale), "already at the top");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_esports_tab_parsing_and_order() {
+        for alias in ["esports", "Esports", "esports-pro", "esports-mouse", "polling", "flatness"] {
+            assert_eq!(MouseTab::parse(alias), Some(MouseTab::Esports), "{alias}");
+        }
+        assert_eq!(MouseTab::ALL.len(), 6);
+        assert_eq!(MouseTab::Esports.index(), 5);
+        assert_eq!(MouseTab::Esports.id(), "esports");
+        assert_eq!(MouseTab::Esports.title(), "Esports Pro");
+        assert_eq!(MouseTab::Hardware.next(), MouseTab::Esports);
+        assert_eq!(MouseTab::Esports.next(), MouseTab::Buttons);
+        assert_eq!(MouseTab::Buttons.prev(), MouseTab::Esports);
+    }
+
+    fn esports_state(light: bool) -> MpUiState {
+        use mouse_esports::{AccelStatus, EsportsHw, HidrawAccess, UsbMouse};
+        let model = MousePropsModel::from_parts(MousePropsValues::default(), Vec::new(), Vec::new());
+        let mut st = MpUiState::new(MouseTab::Esports, model);
+        st.light = light;
+        let mouse = UsbMouse {
+            sysname: "3-1".into(),
+            manufacturer: "Example".into(),
+            product: "Wireless Receiver".into(),
+            vid: "abcd".into(),
+            pid: "8000".into(),
+            speed: "480".into(),
+            power_control: Some("on".into()),
+            hidraw: vec!["hidraw5".into()],
+        };
+        let accel = AccelStatus { devices: 1, flat: 1, max_abs_speed: 0.0 };
+        st.esp.hw = Some(EsportsHw::from_parts(vec![mouse], accel, HidrawAccess::Ready, &st.model));
+        st
+    }
+
+    /// Fill the live trackers: 1000 Hz with a few drops, a flat slow sweep and fast flick.
+    fn feed_live(st: &MpUiState) {
+        let mut g = st.esp.live.lock().unwrap();
+        g.pad = Some((0, 0, 100_000, 100_000));
+        g.epoch = Instant::now() - Duration::from_secs(2);
+        let now = g.now_ns();
+        let ms = 1_000_000u64;
+        let start = now.saturating_sub(600 * ms);
+        let mut t = start;
+        for i in 0..560u64 {
+            t += if i % 97 == 96 { 3 * ms } else if i % 13 == 12 { 2 * ms } else { ms };
+            g.poll.on_packet(t);
+        }
+        let (mut x, mut y) = (200.0, 200.0);
+        let mut tt = start;
+        for (speed, n) in [(1.0, 120u64), (20.0, 120u64)] {
+            g.flat.break_segment();
+            g.flat.on_pointer(tt, x, y);
+            for _ in 0..n {
+                tt += ms;
+                g.flat.on_raw(speed * 0.6, speed * 0.8);
+                x += speed * 0.6;
+                y += speed * 0.8;
+                g.flat.on_pointer(tt, x, y);
+            }
+        }
+        for i in 0..120u64 {
+            let a = i as f32 * 0.08;
+            g.trail.push_back((260.0 + a.cos() * 150.0, 445.0 + a.sin() * 60.0, now - (120 - i) * 4 * ms));
+        }
+    }
+
+    #[test]
+    fn test_esports_tab_renders_live_data_dark_and_light() {
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let scale = 2.0f32;
+        for light in [false, true] {
+            let mut st = esports_state(light);
+            let mut surf = ShmSurface::new_offscreen(
+                (MP_WIN_W as f32 * scale) as u32,
+                (MP_WIN_H as f32 * scale) as u32,
+            );
+            // Empty state first (collecting), then with live data.
+            let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+            assert!(lay.hits.iter().any(|h| h.id == "btn:esp_reset"));
+            assert!(lay.hits.iter().any(|h| h.id == "btn:esp_flat"));
+            // All six tabs fit inside the window.
+            let last_tab = lay.hits.iter().find(|h| h.id == "tab:esports").expect("esports tab");
+            assert!(last_tab.x + last_tab.w <= surf.width() as i32, "tab strip overflows");
+            let pad = st.esp.live.lock().unwrap().pad.expect("flick pad rect");
+            assert!(pad.2 > 100 && pad.3 > 100);
+
+            feed_live(&st);
+            {
+                let g = st.esp.live.lock().unwrap();
+                assert_eq!(g.poll.tier(), Some(1000));
+                assert!(g.flat.ready());
+                assert!(matches!(
+                    g.flat.verdict(true, 0.0),
+                    mouse_esports::FlatVerdict::Verified { .. }
+                ));
+            }
+            let _ = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+            // The green "verified" badge and green sparkline bars are on screen.
+            let good = if light { (0x10, 0x7c, 0x10) } else { (0x4c, 0xd9, 0x64) };
+            let px = surf.pixels();
+            let greens = px
+                .chunks_exact(4)
+                .filter(|p| (p[2], p[1], p[0]) == good)
+                .count();
+            assert!(greens > 500, "green pixels: {greens}");
+            if let Ok(dir) = env::var("NFUA_ESPORTS_TEST_SHOT_DIR") {
+                let name = if light { "light" } else { "dark" };
+                let _ = surf.save_png(&PathBuf::from(dir).join(format!("mouse-esports-live-{name}.png")));
+            }
+        }
+    }
+
+    #[test]
+    fn test_buttons_fire_on_mouse_up_with_drag_off_cancel() {
+        env::set_var("NFUA_SETTINGS_DRY_RUN", "1");
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let scale = 1.0f32;
+        let mut surf = ShmSurface::new_offscreen(MP_WIN_W as u32, MP_WIN_H as u32);
+        let mut st = esports_state(false);
+        let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+        let center = |id: &str| {
+            let h = lay.hits.iter().find(|h| h.id == id).unwrap_or_else(|| panic!("{id}"));
+            (h.x + h.w / 2, h.y + h.h / 2)
+        };
+
+        // Press on OK does nothing yet; releasing elsewhere cancels.
+        let (ox, oy) = center("btn:ok");
+        assert_eq!(handle_click(&mut st, &lay, ox, oy, 0, scale), (true, false));
+        assert_eq!(st.pressed_btn.as_deref(), Some("btn:ok"));
+        assert_eq!(handle_release(&mut st, &lay, 1, 1), (true, false));
+        assert!(st.pressed_btn.is_none());
+        // Press + release on OK closes.
+        handle_click(&mut st, &lay, ox, oy, 0, scale);
+        assert_eq!(handle_release(&mut st, &lay, ox, oy), (true, true));
+        // Release without a press is ignored.
+        assert_eq!(handle_release(&mut st, &lay, ox, oy), (false, false));
+
+        // Cancel closes on release only.
+        let (cx, cy) = center("btn:cancel");
+        assert_eq!(handle_click(&mut st, &lay, cx, cy, 0, scale), (true, false));
+        assert_eq!(handle_release(&mut st, &lay, cx, cy), (false, true));
+
+        // Reset Test clears the live trackers on release.
+        feed_live(&st);
+        let (rx, ry) = center("btn:esp_reset");
+        handle_click(&mut st, &lay, rx, ry, 0, scale);
+        assert!(st.esp.live.lock().unwrap().poll.packets() > 0, "not on press");
+        handle_release(&mut st, &lay, rx, ry);
+        assert_eq!(st.esp.live.lock().unwrap().poll.packets(), 0);
+
+        // Force Pure Flat is a dry-run in tests and leaves the model alone.
+        st.model.applied.adaptive_profile = true;
+        st.model.draft.adaptive_profile = true;
+        let (fx, fy) = center("btn:esp_flat");
+        handle_click(&mut st, &lay, fx, fy, 0, scale);
+        assert_eq!(handle_release(&mut st, &lay, fx, fy), (true, false));
+        assert!(st.message.starts_with("Dry-run"), "{}", st.message);
+        assert!(st.model.applied.adaptive_profile);
+
+        // Drag-off from Apply to OK runs neither.
+        st.model.draft.left_handed = true;
+        let lay = render_mouseprops(&mut surf, &mut text, &mut st, scale);
+        let h = lay.hits.iter().find(|h| h.id == "btn:apply").unwrap();
+        let (ax, ay) = (h.x + 2, h.y + 2);
+        let h = lay.hits.iter().find(|h| h.id == "btn:ok").unwrap();
+        handle_click(&mut st, &lay, ax, ay, 0, scale);
+        assert_eq!(handle_release(&mut st, &lay, h.x + 2, h.y + 2), (true, false));
+        assert!(st.model.is_dirty());
     }
 
     #[test]

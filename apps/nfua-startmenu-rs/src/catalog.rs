@@ -285,6 +285,7 @@ const NFUA_SYSTEM_IDS: &[&str] = &[
     "nfua-startmenu-control-panel.desktop",
     "nfua-explorer-this-pc.desktop",
     "nfua-explorer.desktop",
+    "nfua-terminal.desktop",
     "xfce4-terminal.desktop",
     "nfua-devices.desktop",
 ];
@@ -869,22 +870,24 @@ pub fn ordered_home_apps_from(
     });
     recent.truncate(room);
 
-    // 2. Python MORE backfill (xfce4-terminal, calc, notepad, settings, paint, photoviewer)
-    let more_ids = [
-        "xfce4-terminal.desktop",
-        "nfua-calc.desktop",
-        "nfua-notepad.desktop",
-        "xfce-settings-manager.desktop",
-        "nfua-paint.desktop",
-        "nfua-photoviewer.desktop",
+    // 2. MORE backfill (terminal, calc, notepad, settings, paint, photoviewer). Each slot lists
+    //    alternatives in preference order; the first installed one wins, so a system with both
+    //    the NFUA and the legacy desktop's tool never gets two terminals / two settings apps.
+    let more_ids: [&[&str]; 6] = [
+        &["nfua-terminal.desktop", "xfce4-terminal.desktop"],
+        &["nfua-calc.desktop"],
+        &["nfua-notepad.desktop"],
+        &["nfua-settings.desktop", "xfce-settings-manager.desktop"],
+        &["nfua-paint.desktop"],
+        &["nfua-photoviewer.desktop"],
     ];
     let mut recent_ids: HashSet<&str> = recent.iter().map(|a| a.id.as_str()).collect();
     let target_backfill = room.min(4);
-    for mid in more_ids {
+    for alts in more_ids {
         if recent.len() >= target_backfill {
             break;
         }
-        if let Some(&app) = by_id.get(mid) {
+        if let Some(&app) = alts.iter().find_map(|mid| by_id.get(mid)) {
             if !used_ids.contains(&app.id)
                 && !hidden_ids.contains(&app.id)
                 && recent_ids.insert(app.id.as_str())
@@ -1228,7 +1231,7 @@ const EMBEDDED_CPANEL_JSON: &str = r#"{
     {"id": "tray", "title": "Notification Area Icons", "category": "appearance", "target": {"app": "nfua-tray"}, "aliases": []},
     {"id": "datetime", "title": "Date and Time", "category": "clock", "target": {"settings": "dateandtime"}, "aliases": ["clock", "time zone"]},
     {"id": "region", "title": "Region", "category": "clock", "target": {"settings": "region"}, "aliases": []},
-    {"id": "ease", "title": "Ease of Access Center", "category": "ease", "target": {"app": "xfce4-accessibility-settings"}, "aliases": ["accessibility"]}
+    {"id": "ease", "title": "Ease of Access Center", "category": "ease", "target": {"settings": "a11y-vision"}, "aliases": ["accessibility"]}
   ]
 }"#;
 
@@ -2600,15 +2603,30 @@ pub fn merge_searchd_and_local(
     organize_grouped_hits(combined, limit)
 }
 
+/// Terminal used to run `Terminal=true` entries: the NFUA terminal on a fresh install, the
+/// legacy desktop's terminal only when the NFUA one is missing from `PATH`.
+pub fn terminal_program() -> (String, &'static str) {
+    if let Some(p) = find_command("nfua-terminal") {
+        return (p.to_string_lossy().to_string(), "--");
+    }
+    ("xfce4-terminal".to_string(), "-x")
+}
+
+/// Build a command that runs `cmd args…` inside [`terminal_program`].
+pub fn terminal_command(cmd: &str, args: &[String]) -> Command {
+    let (term, flag) = terminal_program();
+    let mut c = Command::new(term);
+    c.arg(flag).arg(cmd).args(args);
+    c
+}
+
 /// Launch a `.desktop` `Exec=` line without a shell. Quoted arguments (`"a b"`, `'a b'` as
 /// written by [`make_pin`]) stay one argv entry; field codes (`%f`, `%U` …) are dropped.
 pub fn spawn_desktop_exec(exec: &str, workdir: &str, terminal: bool) {
     let parts = split_exec_tokens(exec);
     if let Some((cmd, args)) = parts.split_first() {
         let mut c = if terminal {
-            let mut tc = Command::new("xfce4-terminal");
-            tc.arg("-x").arg(cmd).args(args);
-            tc
+            terminal_command(cmd, args)
         } else {
             let mut nc = Command::new(cmd);
             nc.args(args);
@@ -2641,7 +2659,8 @@ pub fn spawn_desktop_exec_as_admin(exec: &str, workdir: &str, terminal: bool) {
         }
     }
     if terminal {
-        c.arg("xfce4-terminal").arg("-x").arg(cmd).args(args);
+        let (term, flag) = terminal_program();
+        c.arg(term).arg(flag).arg(cmd).args(args);
     } else {
         c.arg(cmd).args(args);
     }

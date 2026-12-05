@@ -11,6 +11,7 @@
 //!   control socket, and D-Bus signal wakeup pipe (UPower & PowerProfiles) -> zero idle wakeups!
 
 use crate::cooling;
+use crate::gpu_tune;
 use crate::idle_inhibit::{self, FullscreenAtoms, GamepadTracker};
 use crate::power::{self, UpowerState, APP, IDLE_WHY, KEYS_WHAT, TIMEOUT_KEYS, WHO, WHY};
 use crate::xinput::{PowerX11, PowerXEvent};
@@ -300,6 +301,8 @@ struct Handler {
     bright_grab: HashMap<String, String>,
     bright_presses: u64,
     last_cooling_key: Option<(String, String, String)>,
+    /// (plan, on battery) the GPU was last tuned for: re-tuned on a plan or AC <-> battery change.
+    last_gpu_key: Option<(String, bool)>,
     fs_atoms: Option<FullscreenAtoms>,
     gamepad: GamepadTracker,
     idle_inhibited: bool,
@@ -342,6 +345,7 @@ impl Handler {
             bright_grab: HashMap::new(),
             bright_presses: 0,
             last_cooling_key: None,
+            last_gpu_key: None,
             fs_atoms: None,
             gamepad: GamepadTracker::new(),
             idle_inhibited: false,
@@ -897,6 +901,24 @@ impl Handler {
                 cooling::sync_for_plan(cooling_plan, None, true, fb_eff, &vf);
             }
         }
+        self.sync_gpu();
+    }
+
+    /// GPU + CPU side of the plan (PowerMizer + helper `ApplyPowerPlan` + `ApplyCpuPowerPlan`), in
+    /// the background so the main loop never waits. Runs at start, on every plan change and on
+    /// every AC ↔ battery change; a laptop on battery gets the eco PowerMizer mapping and the
+    /// helper itself drops the VRAM / CPU floors to stock.
+    fn sync_gpu(&mut self) {
+        let gkey = (self.active_plan.clone(), self.on_battery());
+        if self.last_gpu_key.as_ref() == Some(&gkey) {
+            return;
+        }
+        self.last_gpu_key = Some(gkey);
+        let src = gpu_tune::PowerSource {
+            is_laptop: self.up.is_laptop(),
+            on_battery: self.on_battery(),
+        };
+        let _ = gpu_tune::dispatch_for(&self.active_plan, src, None);
     }
 
     fn pressed(&mut self, key: &str, device: &str) {
@@ -1288,6 +1310,7 @@ pub fn run_daemon() -> i32 {
         }
     };
 
+    power::GPU_TUNED_BY_DAEMON.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut handler = Handler::new(bus);
     // FIRST: take logind block inhibitor for power/sleep/hibernate/lid keys
     handler.take_keys();

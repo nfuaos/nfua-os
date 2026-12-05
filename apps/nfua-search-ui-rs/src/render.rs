@@ -405,7 +405,7 @@ pub fn render_flyout(
         .light_override
         .unwrap_or(ctx.theme.shell_mode == ThemeMode::Light);
     let pal = Palette::from_snapshot(ctx.theme, ctx.light_override);
-    let tok = ModernTokens::from_mode_accent(light, &ctx.theme.accent);
+    let tok = nfua_ui::palette::tokens(light, &ctx.theme.accent);
     let regions = ctx.regions();
     let sc = ctx.scale;
     let pw = surf.width() as i32;
@@ -2677,6 +2677,98 @@ mod tests {
         assert_eq!(pal_light.box_bg, (0xff, 0xff, 0xff));
         assert_eq!(pal_light.box_text, (0x00, 0x00, 0x00));
         assert!(theme::contrast_ratio_rgb(pal_light.box_text, pal_light.box_bg) >= 15.0);
+    }
+
+    fn flyout_pixels(style: UiStyle, light: bool) -> Option<(ShmSurface, Palette, ModernTokens)> {
+        let mut text = TextEngine::new(None)?;
+        let mut icons = IconLoader::new();
+        let mut thumbs = crate::glyphs::ThumbCache::new(4);
+        let th = ThemeSnapshot {
+            apps_mode: if light { ThemeMode::Light } else { ThemeMode::Dark },
+            shell_mode: if light { ThemeMode::Light } else { ThemeMode::Dark },
+            accent: "#0078d7".into(),
+            font_smoothing: theme::FontSmoothing::Off,
+        };
+        let status = crate::model::DaemonStatus::default();
+        let snippets = HashMap::new();
+        let (w, h, lw) = (760, 560, 380);
+        let ctx = RenderCtx {
+            w,
+            h,
+            lw,
+            scale: 1.0,
+            mode: LayoutMode::Full,
+            expanded: true,
+            box_top: true,
+            has_box: true,
+            metrics: FULL_METRICS,
+            query: "",
+            cur: 0,
+            anchor: None,
+            blink: false,
+            cat: 0,
+            rows: &[],
+            sel: -1,
+            tile: 0,
+            scroll: 0,
+            content_h: 0,
+            dragging_scrollbar: false,
+            selected_item: None,
+            actions: &[],
+            pane_focus: false,
+            act_sel: 0,
+            hover: None,
+            home: None,
+            status: &status,
+            cfg_cap_on: false,
+            snippets: &snippets,
+            light_override: Some(light),
+            ui_style: style,
+            theme: &th,
+        };
+        let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+        render_flyout(&mut surf, &mut text, &mut icons, &mut thumbs, &ctx);
+        let pal = Palette::from_snapshot(&th, Some(light));
+        let tok = nfua_ui::palette::tokens(light, "#0078d7");
+        Some((surf, pal, tok))
+    }
+
+    fn count_px(surf: &ShmSurface, col: (u8, u8, u8)) -> usize {
+        surf.pixels().chunks_exact(4).filter(|p| (p[2], p[1], p[0]) == col).count()
+    }
+
+    #[test]
+    fn test_modern_flyout_has_no_classic_grey_and_titanium_neon_surfaces() {
+        for light in [false, true] {
+            let Some((surf, pal, tok)) = flyout_pixels(UiStyle::Modern, light) else {
+                return;
+            };
+            // Classic flat surfaces never leak into Modern.
+            for c in [pal.bg, pal.pane, pal.hover, pal.sel, pal.tile, pal.edge, pal.line] {
+                if c == tok.card || c == tok.canvas {
+                    continue; // Light white card can coincide with a Classic white.
+                }
+                assert!(count_px(&surf, c) < 40, "Classic grey {c:?} in Modern flyout (light={light})");
+            }
+            // Titanium Neon canvas fills the body; rounded corner is not the canvas.
+            assert!(count_px(&surf, tok.canvas) > 10_000, "canvas missing (light={light})");
+            let p = surf.pixels();
+            assert_ne!((p[2], p[1], p[0]), tok.canvas, "flyout corner must be rounded off");
+        }
+    }
+
+    #[test]
+    fn test_classic_flyout_unchanged_surfaces() {
+        let Some((surf, pal, tok)) = flyout_pixels(UiStyle::Classic, false) else {
+            return;
+        };
+        assert!(count_px(&surf, pal.bg) > 1_000, "Classic background must stay flat {:?}", pal.bg);
+        assert_eq!(count_px(&surf, tok.canvas), 0, "no Titanium Neon in Classic");
+        // Square bottom-right corner carries the 1 px Classic edge (no rounding, no mask).
+        let (w, h) = (surf.width() as usize, surf.height() as usize);
+        let i = ((h - 1) * w + (w - 1)) * 4;
+        let p = surf.pixels();
+        assert_eq!((p[i + 2], p[i + 1], p[i]), pal.edge, "Classic corner stays square");
     }
 
     #[test]

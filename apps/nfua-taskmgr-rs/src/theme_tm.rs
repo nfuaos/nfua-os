@@ -4,8 +4,14 @@
 use std::fs;
 use std::path::PathBuf;
 
+use std::sync::Mutex;
+
+use nfua_common_rs::modern_ui::{mix_rgb, ModernPaletteId, ModernTokens};
 use nfua_common_rs::paths::{self, XdgKind};
-use nfua_common_rs::theme::{self, ThemeMode};
+use nfua_common_rs::shm_surface::ShmSurface;
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
+use nfua_ui::palette as neon;
+use nfua_ui::widgets;
 use serde_json::{json, Map, Value};
 
 pub type Rgb = (u8, u8, u8);
@@ -45,6 +51,50 @@ pub struct TmPalette {
     pub disk: Rgb,
     pub net: Rgb,
     pub gpu: Rgb,
+    /// Outermost window canvas (Modern: deep navy base; Classic: same as `bg`).
+    pub canvas: Rgb,
+    /// `true` = Modern (Titanium Neon) look; `false` = Classic (untouched).
+    pub modern: bool,
+    /// Modern design tokens (only read when `modern`).
+    pub tok: ModernTokens,
+}
+
+/// `app_ui_styles` key for Task Manager in `theme.json`.
+pub const APP_STYLE_KEY: &str = "taskmgr";
+
+/// Effective style + pre-built Modern tokens `(dark, light)`; `None` = Classic.
+static STYLE_STATE: Mutex<Option<(ModernTokens, ModernTokens)>> = Mutex::new(None);
+
+fn classic_tokens(light: bool) -> ModernTokens {
+    // Never painted in Classic; a fixed value keeps Classic free of theme.json reads.
+    neon::tokens_for(ModernPaletteId::TitaniumNeon, light, "#0078d7")
+}
+
+/// Set the UI style used by [`TmPalette::current`] (re-reads accent / palette for Modern).
+pub fn set_ui_style(style: UiStyle) {
+    let state = if style.is_modern() {
+        let accent = theme::current_theme().accent;
+        Some((neon::tokens(false, &accent), neon::tokens(true, &accent)))
+    } else {
+        None
+    };
+    *STYLE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = state;
+}
+
+/// Re-read `theme::effective_ui_style("taskmgr")` (startup and live theme reload).
+pub fn refresh_ui_style() -> UiStyle {
+    let style = theme::effective_ui_style(APP_STYLE_KEY);
+    set_ui_style(style);
+    style
+}
+
+/// Style currently in effect for Task Manager windows.
+pub fn ui_style() -> UiStyle {
+    if STYLE_STATE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        UiStyle::Modern
+    } else {
+        UiStyle::Classic
+    }
 }
 
 impl TmPalette {
@@ -83,6 +133,9 @@ impl TmPalette {
                 disk: (0x4d, 0xa6, 0x0c),
                 net: (0xa7, 0x4f, 0x01),
                 gpu: (0x5b, 0x8f, 0x00),
+                canvas: (0xff, 0xff, 0xff),
+                modern: false,
+                tok: classic_tokens(true),
             }
         } else {
             Self {
@@ -118,8 +171,98 @@ impl TmPalette {
                 disk: (0x6c, 0xc2, 0x2e),
                 net: (0xe0, 0x8a, 0x3c),
                 gpu: (0x76, 0xb9, 0x00),
+                canvas: (0x20, 0x20, 0x20),
+                modern: false,
+                tok: classic_tokens(false),
             }
         }
+    }
+
+    /// Palette for the style currently in effect (see [`set_ui_style`]).
+    pub fn current(light: bool) -> Self {
+        let state = *STYLE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        match state {
+            Some((dark, white)) => Self::modern(if light { white } else { dark }),
+            None => Self::for_mode(light),
+        }
+    }
+
+    /// Palette for an explicit style (tests, previews).
+    #[cfg(test)]
+    pub fn for_style(light: bool, style: UiStyle, accent_hex: &str) -> Self {
+        if style.is_modern() {
+            Self::modern(neon::tokens_for(ModernPaletteId::TitaniumNeon, light, accent_hex))
+        } else {
+            Self::for_mode(light)
+        }
+    }
+
+    /// Modern (Titanium Neon) palette built from design tokens.
+    pub fn modern(tok: ModernTokens) -> Self {
+        let light = tok.is_light;
+        let n = neon::surfaces_for_tokens(&tok);
+        let classic = Self::for_mode(light);
+        Self {
+            light,
+            // Pages (tables, Performance) sit on the elevated surface; the header strip
+            // (menu + tabs) uses `nav`, the footer and graph wells the deeper `canvas`.
+            bg: n.surface,
+            canvas: n.base,
+            nav: n.header,
+            panel: n.surface,
+            tab_sel: tok.accent_soft,
+            sel_active: mix_rgb(n.surface, tok.accent, if light { 0.20 } else { 0.30 }),
+            hover: n.row_hover,
+            hover_soft: n.hover,
+            border: n.border,
+            line: n.border,
+            text: n.text,
+            dim: mix_rgb(n.text, n.muted, 0.35),
+            grey: n.muted,
+            blue: tok.accent,
+            link: tok.accent,
+            disabled: mix_rgb(n.muted, n.surface, 0.45),
+            btn_bg: n.header,
+            btn_border: n.border,
+            btn_hover: n.hover,
+            field_bg: if light { n.surface } else { n.sidebar },
+            scroll_bg: n.surface,
+            scroll_handle: n.border_strong,
+            scroll_hover: n.muted,
+            graph_bg: n.base,
+            side_sel: tok.accent_soft,
+            side_hover: n.hover,
+            modern: true,
+            tok,
+            ..classic
+        }
+    }
+
+    /// Rounded-corner radius (physical px) for boxes in Modern; 0 in Classic.
+    pub fn box_radius(&self, w: i32, h: i32, scale: f32) -> i32 {
+        if self.modern {
+            ModernTokens::radius_px(8, w, h, scale)
+        } else {
+            0
+        }
+    }
+
+    /// Outline a box. Classic: the exact 1:1 sharp `stroke_rect`. Modern: rounds the
+    /// already painted box off against its background and strokes a rounded hairline
+    /// tinted with `col`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_box(&self, surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, thick: i32, col: Rgb, scale: f32) {
+        if !self.modern {
+            surf.stroke_rect(x, y, w, h, thick, col);
+            return;
+        }
+        let r = self.box_radius(w, h, scale);
+        if let Some(outer) = widgets::outer_color(surf, x, y, w, h) {
+            widgets::cut_corners(surf, x, y, w, h, r, outer);
+        }
+        let stroke = if thick > 1 { col } else { mix_rgb(self.border, col, 0.55) };
+        let t = if thick > 1 { thick } else { widgets::hairline(scale) };
+        nfua_common_rs::modern_ui::stroke_rounded_rect(surf, x, y, w, h, r, t, stroke);
     }
 
     /// Exact 7-step yellow->orange heat-map from `nfua-taskmgr/src/theme.cpp` lines 802–818!
@@ -142,24 +285,17 @@ impl TmPalette {
             (0xff, 0xa0, 0x23),
             (0xfc, 0x6b, 0x21),
         ];
-        let steps = if self.light { &WHITE_STEPS } else { &DARK_STEPS };
         let t = f.clamp(0.0, 1.0);
-        let idx = if t <= 0.005 {
-            0
-        } else if t < 0.05 {
-            1
-        } else if t < 0.15 {
-            2
-        } else if t < 0.30 {
-            3
-        } else if t < 0.50 {
-            4
-        } else if t < 0.75 {
-            5
-        } else {
-            6
-        };
-        steps[idx]
+        if self.modern && !self.light {
+            // Titanium Neon: the cool panel surface warming through amber to orange-red,
+            // instead of the Classic brown-grey ladder.
+            const MIX: [f32; 7] = [0.0, 0.10, 0.18, 0.28, 0.40, 0.54, 0.68];
+            let idx = heat_index(t);
+            let hot = mix_rgb((0xf5, 0x9e, 0x0b), (0xef, 0x44, 0x44), idx as f32 / 6.0 * 0.7);
+            return mix_rgb(self.panel, hot, MIX[idx]);
+        }
+        let steps = if self.light { &WHITE_STEPS } else { &DARK_STEPS };
+        steps[heat_index(t)]
     }
 
     pub fn heat_mod(&self, base: Rgb, selected: bool, hovered: bool) -> Rgb {
@@ -178,6 +314,25 @@ impl TmPalette {
         } else {
             base
         }
+    }
+}
+
+/// Heat-map step (0..=6) for a clamped utilisation fraction.
+fn heat_index(t: f64) -> usize {
+    if t <= 0.005 {
+        0
+    } else if t < 0.05 {
+        1
+    } else if t < 0.15 {
+        2
+    } else if t < 0.30 {
+        3
+    } else if t < 0.50 {
+        4
+    } else if t < 0.75 {
+        5
+    } else {
+        6
     }
 }
 
@@ -242,7 +397,7 @@ impl Default for TaskMgrConfig {
     fn default() -> Self {
         Self {
             theme_mode: "follow".into(),
-            always_on_top: true,
+            always_on_top: false,
             minimize_on_use: false,
             hide_when_minimized: false,
             tray_icon: true,

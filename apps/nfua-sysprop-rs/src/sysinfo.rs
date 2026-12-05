@@ -802,6 +802,9 @@ pub struct ClassicRemoteState {
     pub installed: bool,
     pub state: String,
     pub unit: String,
+    /// Socket-activation unit when loaded (SSH only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -818,6 +821,8 @@ pub struct RemoteState {
     pub moonlight: MoonlightState,
     pub ssh: ClassicRemoteState,
     pub xrdp: ClassicRemoteState,
+    #[serde(default)]
+    pub ssh_port: crate::remote_ssh::SshPortState,
     pub tools: RemoteTools,
 }
 
@@ -959,6 +964,24 @@ fn sys_bin_exists(path: &str) -> bool {
     sysbus::real_path(path).exists()
 }
 
+/// SSH port 22/tcp as the firewall sees it, from its read-only `--list --json` listing.
+/// Never runs inside a test harness (reports "unknown" there).
+fn ssh_port_state() -> crate::remote_ssh::SshPortState {
+    if sysbus::in_harness() {
+        return Default::default();
+    }
+    let Some(fw) = tool("nfua-firewall") else {
+        return Default::default();
+    };
+    let (rc, out, _) = run_cmd(&fw, &["--list", "--json"]);
+    if rc != 0 {
+        return Default::default();
+    }
+    serde_json::from_str::<Value>(&out)
+        .map(|v| crate::remote_ssh::ssh_port_from_listing(&v))
+        .unwrap_or_default()
+}
+
 pub fn remote() -> RemoteState {
     let (fp_cmd, fp_apps) = flatpak_apps();
     let sun_bin = tool("sunshine");
@@ -1081,12 +1104,15 @@ pub fn remote() -> RemoteState {
             installed: ssh_installed,
             state: ssh_state.into(),
             unit: ssh_unit,
+            socket: ssh_s_loaded.then(|| crate::remote_ssh::SSH_SOCKET.to_string()),
         },
         xrdp: ClassicRemoteState {
             installed: xrdp_installed,
             state: xrdp_state.into(),
             unit: "xrdp.service".into(),
+            socket: None,
         },
+        ssh_port: ssh_port_state(),
         tools: RemoteTools {
             installer: tool("nfua-install").is_some(),
             firewall: tool("nfua-firewall").is_some(),
@@ -1437,11 +1463,13 @@ pub fn print_listing(d: &Value) {
         "not installed"
     };
     println!(
-        "Remote: Sunshine={}  Moonlight={}  SSH={}  xrdp={}",
+        "Remote: Sunshine={}  Moonlight={}  SSH={}  xrdp={}  SSH port 22/tcp: firewall={} allowed={}",
         sun_s,
         moon_s,
         rem["ssh"]["state"].as_str().unwrap_or("not_installed"),
-        rem["xrdp"]["state"].as_str().unwrap_or("not_installed")
+        rem["xrdp"]["state"].as_str().unwrap_or("not_installed"),
+        rem["ssh_port"]["firewall"].as_str().unwrap_or("unknown"),
+        rem["ssh_port"]["allowed"].as_bool().unwrap_or(false)
     );
     println!("Helper: {}", d["helper"]);
 }

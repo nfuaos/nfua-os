@@ -29,9 +29,11 @@ pub enum Action {
     /// Desktop `n` places further.
     Desktop(i32),
     ShowDesktop,
+    /// Carry the window to the monitor `n` places further (left to right, wrapping).
+    MoveMonitor(i32),
 }
 
-const TABLE: [(u32, u16, &str, Action); 9] = [
+const TABLE: [(u32, u16, &str, Action); 11] = [
     (XK_F4, ALT, "Alt+F4", Action::Close),
     (XK_SPACE, ALT, "Alt+Space", Action::Menu),
     (XK_LEFT, SUPER, "Super+Left", Action::Snap(Dir::Left)),
@@ -41,6 +43,8 @@ const TABLE: [(u32, u16, &str, Action); 9] = [
     (XK_LEFT, SUPER | CTRL, "Super+Ctrl+Left", Action::Desktop(-1)),
     (XK_RIGHT, SUPER | CTRL, "Super+Ctrl+Right", Action::Desktop(1)),
     (XK_D, SUPER, "Super+D", Action::ShowDesktop),
+    (XK_LEFT, SUPER | SHIFT, "Super+Shift+Left", Action::MoveMonitor(-1)),
+    (XK_RIGHT, SUPER | SHIFT, "Super+Shift+Right", Action::MoveMonitor(1)),
 ];
 
 /// Every combination of the modifiers that must not matter.
@@ -135,6 +139,26 @@ mod tests {
         assert_eq!(keys.find(113, SUPER | NUM), Some(Action::Snap(Dir::Left)));
         assert_eq!(keys.find(113, SUPER | CTRL), Some(Action::Desktop(-1)));
         assert_eq!(keys.find(71, ALT), None);
+    }
+
+    #[test]
+    fn super_shift_arrows_move_to_the_neighbour_monitor() {
+        let row = |name: &str| TABLE.iter().find(|t| t.2 == name).copied().unwrap();
+        assert_eq!(row("Super+Shift+Left"), (XK_LEFT, SUPER | SHIFT, "Super+Shift+Left", Action::MoveMonitor(-1)));
+        assert_eq!(row("Super+Shift+Right"), (XK_RIGHT, SUPER | SHIFT, "Super+Shift+Right", Action::MoveMonitor(1)));
+        // Every key + modifier pair is bound once, so Super+Shift+arrows never shadow Super+arrows.
+        for (i, a) in TABLE.iter().enumerate() {
+            assert!(TABLE[i + 1..].iter().all(|b| (a.0, a.1) != (b.0, b.1)), "{} bound twice", a.2);
+        }
+        let keys = Keys {
+            bound: vec![(113, SUPER, Action::Snap(Dir::Left)), (113, SUPER | SHIFT, Action::MoveMonitor(-1)),
+                (114, SUPER | SHIFT, Action::MoveMonitor(1))],
+            ..Keys::default()
+        };
+        assert_eq!(keys.find(113, SUPER | SHIFT | NUM), Some(Action::MoveMonitor(-1)));
+        assert_eq!(keys.find(114, SUPER | SHIFT | LOCK), Some(Action::MoveMonitor(1)));
+        assert_eq!(keys.find(113, SUPER), Some(Action::Snap(Dir::Left)));
+        assert_eq!(keys.find(114, SUPER | SHIFT | CTRL), None);
     }
 
     #[test]

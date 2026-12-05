@@ -578,6 +578,9 @@ pub struct Telemetry {
     pub users: Vec<UserRow>,
 
     pub tick_phase: usize,
+    /// Set when a tray-only tick skipped the disk / network hot-plug rescan; the next full
+    /// sample (window shown) rescans at once instead of waiting for its 3-tick phase.
+    hotplug_rescan_owed: bool,
     nvml: Option<NvmlReader>,
     drm: DrmScanner,
     uid_map: HashMap<u32, String>,
@@ -1533,6 +1536,7 @@ impl Telemetry {
             record_app_history: true,
             users: Vec::new(),
             tick_phase: 0,
+            hotplug_rescan_owed: false,
             nvml: None,
             drm,
             uid_map,
@@ -1827,6 +1831,19 @@ impl Telemetry {
     }
 
     pub fn sample_sys(&mut self, include_procs: bool, app_pids: Option<&HashSet<u32>>) {
+        self.sample_inner(include_procs, app_pids, false);
+    }
+
+    /// Tray-only tick while the window is hidden or minimized: feeds the CPU / memory / disk /
+    /// network / GPU history rings and the tray meter, but skips the per-process `/proc/<pid>`
+    /// scan, the per-core `cpufreq` reads, the temperature and Wi-Fi signal reads and the
+    /// hot-plug rescan (owed to the next full [`Self::sample_sys`], which runs as soon as the
+    /// window is shown again).
+    pub fn sample_tray(&mut self) {
+        self.sample_inner(false, None, true);
+    }
+
+    fn sample_inner(&mut self, include_procs: bool, app_pids: Option<&HashSet<u32>>, light: bool) {
         self.poll_async_results();
         let now = Instant::now();
         let dt = now.duration_since(self.last_sample).as_secs_f64().clamp(0.1, 10.0);
@@ -1834,7 +1851,10 @@ impl Telemetry {
         self.tick_phase = self.tick_phase.wrapping_add(1);
 
         // Periodic live hot-plug / hot-unplug check for USB flash drives & network adapters (pure sysfs, zero statvfs!)
-        if self.tick_phase > 1 && self.tick_phase % 3 == 0 {
+        let rescan_phase = self.tick_phase > 1 && self.tick_phase % 3 == 0;
+        if light {
+            self.hotplug_rescan_owed |= rescan_phase;
+        } else if std::mem::take(&mut self.hotplug_rescan_owed) | rescan_phase {
             let fresh_disks = discover_disks();
             self.reconcile_disks(fresh_disks);
             let fresh_nets = discover_nets();
@@ -1871,58 +1891,61 @@ impl Telemetry {
         self.prev_core_cpu = cores;
 
         // Per-core clock GHz (utilization-weighted headline + P/E averages on hybrid CPUs!)
-        let mut khz_sum = 0.0f64;
-        let mut khz_cnt = 0u32;
-        let mut w_sum = 0.0f64;
-        let mut wf_sum = 0.0f64;
-        let mut p_sum = 0.0f64;
-        let mut p_cnt = 0u32;
-        let mut p_max = 0.0f64;
-        let mut e_sum = 0.0f64;
-        let mut e_cnt = 0u32;
-        let mut e_max = 0.0f64;
-        let n_cpu_scan = (self.cpu_meta.logical as usize).min(128);
-        for c in 0..n_cpu_scan {
-            if let Ok(s) = fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/scaling_cur_freq")) {
-                if let Ok(khz) = s.trim().parse::<u64>() {
-                    if khz > 0 {
-                        let ghz = khz as f64 / 1_000_000.0;
-                        khz_sum += ghz;
-                        khz_cnt += 1;
-                        let w = core_busy_vec.get(c).copied().unwrap_or(0.0) as f64;
-                        if w > 0.0 {
-                            w_sum += w;
-                            wf_sum += w * ghz;
-                        }
-                        match self.cpu_meta.core_kinds.get(c).copied().unwrap_or(CpuKind::Standard) {
-                            CpuKind::Performance => {
-                                p_sum += ghz;
-                                p_cnt += 1;
-                                p_max = p_max.max(ghz);
+        // Only shown in the window: a tray-only tick keeps the last values.
+        if !light {
+            let mut khz_sum = 0.0f64;
+            let mut khz_cnt = 0u32;
+            let mut w_sum = 0.0f64;
+            let mut wf_sum = 0.0f64;
+            let mut p_sum = 0.0f64;
+            let mut p_cnt = 0u32;
+            let mut p_max = 0.0f64;
+            let mut e_sum = 0.0f64;
+            let mut e_cnt = 0u32;
+            let mut e_max = 0.0f64;
+            let n_cpu_scan = (self.cpu_meta.logical as usize).min(128);
+            for c in 0..n_cpu_scan {
+                if let Ok(s) = fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/scaling_cur_freq")) {
+                    if let Ok(khz) = s.trim().parse::<u64>() {
+                        if khz > 0 {
+                            let ghz = khz as f64 / 1_000_000.0;
+                            khz_sum += ghz;
+                            khz_cnt += 1;
+                            let w = core_busy_vec.get(c).copied().unwrap_or(0.0) as f64;
+                            if w > 0.0 {
+                                w_sum += w;
+                                wf_sum += w * ghz;
                             }
-                            CpuKind::Efficiency => {
-                                e_sum += ghz;
-                                e_cnt += 1;
-                                e_max = e_max.max(ghz);
+                            match self.cpu_meta.core_kinds.get(c).copied().unwrap_or(CpuKind::Standard) {
+                                CpuKind::Performance => {
+                                    p_sum += ghz;
+                                    p_cnt += 1;
+                                    p_max = p_max.max(ghz);
+                                }
+                                CpuKind::Efficiency => {
+                                    e_sum += ghz;
+                                    e_cnt += 1;
+                                    e_max = e_max.max(ghz);
+                                }
+                                CpuKind::Standard => {}
                             }
-                            CpuKind::Standard => {}
                         }
                     }
                 }
             }
+            self.cpu_p_ghz = if p_cnt > 0 { (p_sum / p_cnt as f64) as f32 } else { 0.0 };
+            self.cpu_e_ghz = if e_cnt > 0 { (e_sum / e_cnt as f64) as f32 } else { 0.0 };
+            self.cpu_ghz = if w_sum > 0.0 {
+                (wf_sum / w_sum) as f32
+            } else if self.cpu_meta.is_hybrid && (p_max > 0.0 || e_max > 0.0) {
+                p_max.max(e_max) as f32
+            } else if khz_cnt > 0 {
+                (khz_sum / khz_cnt as f64) as f32
+            } else {
+                self.cpu_meta.base_ghz
+            };
         }
-        self.cpu_p_ghz = if p_cnt > 0 { (p_sum / p_cnt as f64) as f32 } else { 0.0 };
-        self.cpu_e_ghz = if e_cnt > 0 { (e_sum / e_cnt as f64) as f32 } else { 0.0 };
-        self.cpu_ghz = if w_sum > 0.0 {
-            (wf_sum / w_sum) as f32
-        } else if self.cpu_meta.is_hybrid && (p_max > 0.0 || e_max > 0.0) {
-            p_max.max(e_max) as f32
-        } else if khz_cnt > 0 {
-            (khz_sum / khz_cnt as f64) as f32
-        } else {
-            self.cpu_meta.base_ghz
-        };
-        if self.tick_phase % 2 == 0 {
+        if !light && self.tick_phase % 2 == 0 {
             self.cpu_temp_c = read_cpu_temp();
         }
 
@@ -2069,7 +2092,7 @@ impl Telemetry {
                 n.tx_hist.push((n.tx_bps * 8.0 / 1000.0) as f32); // Kbps
             }
         }
-        if self.nets.iter().any(|n| n.is_wifi) {
+        if !light && self.nets.iter().any(|n| n.is_wifi) {
             let wifi_sigs = read_wifi_signals_at(Path::new("/"));
             for n in &mut self.nets {
                 if n.is_wifi {
@@ -4258,5 +4281,42 @@ mod app_history_tests {
         assert_eq!(e.last_seen, 300);
         assert_eq!(e.icon, "game");
         assert_eq!(e.name, "SampleGame.exe");
+    }
+}
+
+#[cfg(test)]
+mod tray_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn test_tray_tick_skips_process_scan_and_resumes_on_show() {
+        let mut tel = Telemetry::new();
+        let ghz_before = tel.cpu_ghz;
+        for _ in 0..4 {
+            tel.sample_tray();
+        }
+        // Rings keep moving while hidden (tray meter + history graphs)...
+        assert!(tel.cpu_hist.slice_last(8).len() >= 4, "CPU ring must advance");
+        assert!(tel.mem_total_kb > 0, "meminfo is still sampled");
+        // ...but no /proc/<pid> enumeration, no cpufreq scan, and the hot-plug rescan is owed.
+        assert!(tel.procs.is_empty(), "hidden tick enumerated processes");
+        assert_eq!(tel.cpu_ghz, ghz_before, "hidden tick read per-core cpufreq");
+        assert!(tel.hotplug_rescan_owed, "tick 3 rescan must be deferred, not lost");
+        // Shown again: the very next full sample scans processes and pays the owed rescan.
+        tel.sample_sys(true, None);
+        assert!(!tel.procs.is_empty(), "full sample must resume the process scan");
+        assert!(!tel.hotplug_rescan_owed);
+    }
+
+    #[test]
+    fn test_cli_light_sample_still_full_global() {
+        // `sample_sys(false, ..)` (CLI probes / initial hidden sample) keeps every global
+        // reading; only the tray tick is trimmed.
+        let mut tel = Telemetry::new();
+        tel.sample_sys(false, None);
+        tel.sample_sys(false, None);
+        tel.sample_sys(false, None);
+        assert!(tel.procs.is_empty());
+        assert!(!tel.hotplug_rescan_owed);
     }
 }

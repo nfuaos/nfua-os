@@ -4,6 +4,7 @@
 mod cooling;
 mod countdown;
 mod daemon;
+mod gpu_tune;
 mod guard;
 mod icons;
 mod idle_inhibit;
@@ -94,7 +95,7 @@ fn cmd_plan(rest: &[String]) -> i32 {
         eprintln!("nfua-power --plan: refused from an automation session");
         return 3;
     }
-    let (ok, text) = power::set_plan(&rest[0]);
+    let (ok, text) = power::set_plan_ex(&rest[0], Some(gpu_tune::TIMEOUT));
     if ok {
         println!("nfua-power: plan {text}");
         0
@@ -165,7 +166,7 @@ fn cmd_set(rest: &[String]) -> i32 {
     let mut results = Map::new();
     for (k, v) in pairs {
         if k == "plan" {
-            let (ok, text) = power::set_plan(&v);
+            let (ok, text) = power::set_plan_ex(&v, Some(gpu_tune::TIMEOUT));
             if !ok {
                 eprintln!("nfua-power: {text}");
                 return 1;

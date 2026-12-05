@@ -179,6 +179,11 @@ fn __nfua_orig_main() {
     }
 
     if args.iter().any(|a| a == "--daemon" || a == "--resident") {
+        if args.iter().any(|a| a == "--if-paired")
+            && model::paired_count_on_disk(&model::config_dir()) == Some(0)
+        {
+            std::process::exit(0);
+        }
         std::process::exit(daemon::run_daemon());
     }
 

@@ -5,6 +5,7 @@
 //!   `CursorManager`, `WheelCoalescer`, F1 `dialogs::show_about_dialog` with strict 90° logo).
 //! - `--demo <STATE>`: 19 reproducible demo states + lossless PNG `--shot` (refuses `:0`).
 
+use crate::layout_switch::{self, KeyKind, PendingSwitch, ReleaseSwitch};
 use crate::settings::{self, LockConfig};
 use crate::view::{FixedClock, LockState, LockView, UiStateJson, WRONG_TEXT};
 use crate::x11_util::{self, MinuteTimerFd, SignalPipe, XkbMonitor};
@@ -548,8 +549,22 @@ pub fn run_saver() -> i32 {
     let mut cfg_sig = settings::file_signature(&cfg_path);
     let mut view = LockView::new(settings::load_config_from(&cfg_path), true);
     let xkb = XkbMonitor::open(None);
-    let layout_codes = settings::query_xkb_layouts(None);
+    let (layout_codes, xkb_options) = settings::query_xkb_names(None);
     let evdev_map = settings::load_evdev_short_map(Path::new(settings::EVDEV_XML));
+    // Ctrl+Shift / Alt+Shift on release, as in the session (`~/.config/nfua/session/keyboard.json`).
+    let mut layout_sw = xkb
+        .as_ref()
+        .and_then(|_| {
+            let file = layout_switch::load(&layout_switch::keyboard_file());
+            layout_switch::switch_pair(file.as_ref(), layout_codes.len(), &xkb_options)
+        })
+        .map(ReleaseSwitch::new);
+    let mut mod_codes: HashMap<u32, KeyKind> = if layout_sw.is_some() {
+        layout_switch::read_modifier_codes(&conn)
+    } else {
+        HashMap::new()
+    };
+    let mut pending_switch: Option<PendingSwitch> = None;
     if let Some(ref xm) = xkb {
         let (g, caps) = xm.state();
         let code = layout_codes
@@ -586,7 +601,7 @@ pub fn run_saver() -> i32 {
     let _ = surf.present(&conn, child_win, gc, depth);
     let _ = conn.flush();
 
-    let xi2_ok = x11_util::enable_xi2_raw_pointer(&conn, root);
+    let xi2_ok = x11_util::enable_xi2_raw(&conn, root, layout_sw.is_some());
     let minute_fd = MinuteTimerFd::new();
     let pidfd = xsl_pid.and_then(pidfd_open_raw);
     let mut cfg_watcher = FileWatcher::new(&[cfg_path.clone(), settings::ui_state_path()]).ok();
@@ -691,6 +706,9 @@ pub fn run_saver() -> i32 {
             clamp_to(&mut timeout_ms, if busy { 100 } else { 1000 });
         }
         let now = Instant::now();
+        if let Some(p) = pending_switch {
+            clamp_to(&mut timeout_ms, p.due.saturating_duration_since(now).as_millis() as i32 + 1);
+        }
         if !view.info.is_empty() {
             if let Some(u) = view.info_until {
                 clamp_to(
@@ -1023,12 +1041,63 @@ pub fn run_saver() -> i32 {
                         }
                     }
                 }
-                Event::XinputRawMotion(_)
-                | Event::XinputRawButtonPress(_)
-                | Event::XinputRawButtonRelease(_) => {
+                Event::XinputRawMotion(_) | Event::XinputRawButtonRelease(_) => {
                     ptr_event = true;
                 }
+                Event::XinputRawButtonPress(_) => {
+                    ptr_event = true;
+                    if let Some(ref mut m) = layout_sw {
+                        m.button();
+                    }
+                }
+                // Only the primary saver switches; modifier keys type nothing into the password box.
+                Event::XinputRawKeyPress(e) if !view.secondary => {
+                    if let Some(ref mut m) = layout_sw {
+                        let kind = mod_codes.get(&e.detail).copied().unwrap_or(KeyKind::Other);
+                        m.press(e.detail, kind);
+                    }
+                }
+                Event::XinputRawKeyRelease(e) if !view.secondary => {
+                    let fired = layout_sw.as_mut().is_some_and(|m| m.release(e.detail));
+                    if let (true, Some(xm)) = (fired, xkb.as_ref()) {
+                        // A quick second tap: settle the first one now.
+                        if let Some(p) = pending_switch.take() {
+                            if let Some(g) = p.decide(xm.state().0, layout_codes.len()) {
+                                xm.lock_group(g);
+                            }
+                        }
+                        pending_switch = Some(PendingSwitch::new(xm.state().0, Instant::now()));
+                    }
+                }
+                Event::MappingNotify(_) => {
+                    if let Some(ref mut m) = layout_sw {
+                        m.reset();
+                        mod_codes = layout_switch::read_modifier_codes(&conn);
+                    }
+                }
                 _ => {}
+            }
+        }
+        if view.secondary {
+            if let Some(ref mut m) = layout_sw {
+                m.reset();
+            }
+            pending_switch = None;
+        }
+        if let Some(p) = pending_switch.filter(|p| p.is_due(Instant::now())) {
+            pending_switch = None;
+            if let Some(ref xm) = xkb {
+                // Left alone when the session daemon switched already (the group moved meanwhile).
+                if let Some(g) = p.decide(xm.state().0, layout_codes.len()) {
+                    xm.lock_group(g);
+                    let code = layout_codes
+                        .get(g)
+                        .or_else(|| layout_codes.first())
+                        .map(String::as_str)
+                        .unwrap_or("us");
+                    view.layout = settings::layout_label(code, Some(&evdev_map));
+                    dirty = true;
+                }
             }
         }
 

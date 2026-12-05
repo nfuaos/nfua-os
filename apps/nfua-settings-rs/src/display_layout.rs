@@ -25,6 +25,12 @@ pub const REVERT_AFTER: Duration = Duration::from_secs(15);
 const MAX_SIDE: i64 = 32767;
 /// Two rates this close are the same mode.
 const RATE_SLACK: f64 = 0.5;
+/// A live rate this close to the saved one needs no mode switch at sign-in (59.94 vs 60.00 and the
+/// like: switching would only re-sync the monitor for a rounding difference).
+const SIGN_IN_RATE_SLACK: f64 = 0.6;
+/// The Xorg snippet the helper keeps (`io.github.nfuaos.Gpu1.ApplyDisplayXorg`).
+pub const XORG_FILE: &str = "/etc/X11/xorg.conf.d/25-nfua-display.conf";
+const XORG_HEADER: &str = "# Managed by NFUA OS Display Initializer";
 
 pub type CmdResult = Option<(i32, String, String)>;
 /// Starts a program with arguments; `None` when it is not installed.
@@ -460,6 +466,8 @@ pub struct Saved {
     pub rate: f64,
     /// Missing in files from before per-monitor scales.
     pub layout: Option<(f64, String, i32, i32)>,
+    /// Missing in older files.
+    pub primary: Option<bool>,
 }
 
 fn parse_saved(v: &Value) -> Option<Saved> {
@@ -477,6 +485,7 @@ fn parse_saved(v: &Value) -> Option<Saved> {
         h: side("h")?,
         rate: v.get("rate")?.as_f64().filter(|r| r.is_finite() && *r > 0.0)?,
         layout: layout(),
+        primary: v.get("primary").and_then(Value::as_bool),
     })
 }
 
@@ -655,8 +664,83 @@ pub fn apply_saved(plan_only: bool) -> String {
     if saved.is_empty() {
         return "Saved display mode is incomplete or invalid; nothing changed.".into();
     }
+    let global = session_scale();
+    // Zero-handshake fast path: one cheap read-only `xrandr --current` (no output probe, no driver
+    // queries). When Xorg already started in the saved mode, nothing else runs.
+    if let Some(msg) = fast_path(&saved, &probe_current(), global, plan_only, &mut set_session_scale) {
+        return msg;
+    }
     let info = AdvancedDisplayInfo::collect();
-    restore(&info, &saved, session_scale(), plan_only, &mut live_run, &mut set_session_scale)
+    restore(&info, &saved, global, plan_only, &mut live_run, &mut set_session_scale)
+}
+
+/// What is on the screen now, read from the server's current state only. Empty when unknown.
+fn probe_current() -> Vec<DisplayOutput> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    match adv_display::run_cmd_c("xrandr", &["--verbose", "--current"]) {
+        Some((0, out, _)) => adv_display::parse_xrandr(&out),
+        _ => Vec::new(),
+    }
+}
+
+/// The live monitors when they show exactly the saved arrangement, and the session scale that goes
+/// with it (`Some` only when the file sets one: several monitors with their places). Every saved monitor
+/// is connected and on, at its exact size, within [`SIGN_IN_RATE_SLACK`] of its rate, at its place and
+/// rotation, with its primary flag and scale, and no other monitor is on.
+pub fn already_saved(saved: &[Saved], outputs: &[DisplayOutput], global: f64) -> Option<(Vec<Monitor>, Option<f64>)> {
+    let several = saved.len() > 1 && saved.iter().all(|s| s.layout.is_some());
+    let expect = if several {
+        saved.iter().filter_map(|s| s.layout.as_ref().map(|l| l.0)).fold(1.0, f64::max)
+    } else {
+        global
+    };
+    let now = active_monitors(outputs, expect);
+    if now.is_empty() || now.len() != saved.len() || now.iter().any(|m| saved.iter().all(|s| s.output != m.output)) {
+        return None;
+    }
+    let same = |s: &Saved| {
+        let Some(m) = now.iter().find(|m| m.output == s.output) else { return false };
+        if (m.w, m.h) != (s.w, s.h) || (m.rate - s.rate).abs() > SIGN_IN_RATE_SLACK {
+            return false;
+        }
+        if let Some((scale, rotation, x, y)) = &s.layout {
+            if (m.rect.x, m.rect.y) != (*x, *y) || m.rotation != *rotation {
+                return false;
+            }
+            if several && (m.scale - scale).abs() > 0.001 {
+                return false;
+            }
+        }
+        // One monitor alone is always drawn 1:1; the primary flag only matters among several.
+        (several || !m.scaled()) && (now.len() == 1 || s.primary.is_none_or(|p| p == m.primary))
+    };
+    if !saved.iter().all(same) || (now.len() > 1 && duplicated(&now)) {
+        return None;
+    }
+    Some((now, several.then_some(expect)))
+}
+
+/// `Some(message)` when the saved mode is on the screen already: no `xrandr` / `nvidia-settings` call at
+/// all, only the session scale is kept in step (that never switches a mode).
+fn fast_path(
+    saved: &[Saved],
+    outputs: &[DisplayOutput],
+    global: f64,
+    plan_only: bool,
+    set_scale: &mut dyn FnMut(f64) -> Result<(), String>,
+) -> Option<String> {
+    let (now, scale) = already_saved(saved, outputs, global)?;
+    let what = describe(&now);
+    if plan_only {
+        return Some(format!("Dry run: already at saved display mode ({what}) — zero HDMI re-sync; no mode switch."));
+    }
+    let done = format!("Already at saved display mode ({what}) — zero HDMI re-sync; nothing changed.");
+    Some(match scale.map(set_scale) {
+        Some(Err(e)) => format!("{done} Scale not saved: {e}"),
+        _ => done,
+    })
 }
 
 fn restore(
@@ -667,6 +751,9 @@ fn restore(
     run: &mut Run<'_>,
     set_scale: &mut dyn FnMut(f64) -> Result<(), String>,
 ) -> String {
+    if let Some(msg) = fast_path(saved, &info.outputs, global, plan_only, set_scale) {
+        return msg;
+    }
     let Restore { want, now, scale } = match plan_restore(saved, &info.outputs, global) {
         Ok(r) => r,
         Err(why) => return why,
@@ -688,6 +775,221 @@ fn restore(
         Some(Err(e)) => format!("{done} Scale not saved: {e}"),
         _ => done,
     }
+}
+
+// ------------------------------------------------------------------------------ Xorg initializer
+
+/// Output names only the proprietary NVIDIA X driver uses: numbered from 0 with these prefixes
+/// (`HDMI-0`, `DP-0`, `DVI-D-0`). Modesetting and Intel count from 1 (`HDMI-1`, `HDMI-A-1`), the AMD X
+/// driver says `HDMI-A-0` / `DisplayPort-0`.
+fn nvidia_style_name(output: &str) -> bool {
+    ["HDMI-", "DP-", "DVI-D-", "DVI-I-", "USB-C-"].iter().any(|p| output.strip_prefix(p) == Some("0"))
+}
+
+/// The kernel driver of the screen, as `ApplyDisplayXorg` names it, for `outputs` under `root` (`/` live, a temp dir in tests). The NVIDIA X driver names its
+/// outputs `HDMI-0` / `DP-0` / `DP-2`, which match no `/sys/class/drm/card*-HDMI-A-1` connector, and
+/// `nvidia_drm` may not be loaded at all without kernel modesetting. So the loaded `nvidia` module, its
+/// `/proc/driver/nvidia` entry, or the X driver's naming are what count; before this fix only
+/// `/sys/module/nvidia_drm` did, and a fresh install without it got a `modesetting` snippet whose
+/// `Monitor` sections the NVIDIA driver never reads.
+pub fn driver_for_output(backend: &str, outputs: &[&str], root: &Path) -> &'static str {
+    let module = |m: &str| root.join("sys/module").join(m).exists();
+    let nvidia = backend == "nvidia"
+        || module("nvidia_drm")
+        || module("nvidia")
+        || root.join("proc/driver/nvidia/version").exists()
+        || outputs.iter().any(|o| nvidia_style_name(o));
+    if nvidia {
+        "nvidia"
+    } else if module("amdgpu") || module("radeon") {
+        "amd"
+    } else if module("i915") || module("xe") {
+        "intel"
+    } else {
+        "modesetting"
+    }
+}
+
+/// The `ApplyDisplayXorg` list for an arrangement. `Err` when Xorg cannot start in it by itself: a
+/// monitor shown scaled (the GPU scaler is set by the session) or duplicated pictures.
+pub fn xorg_spec(monitors: &[Monitor], driver: &str, gsync_off: bool) -> Result<Value, String> {
+    if monitors.is_empty() {
+        return Err("no active display".into());
+    }
+    if monitors.iter().any(Monitor::scaled) {
+        return Err("a monitor is shown scaled; the session sets that up at sign-in".into());
+    }
+    if monitors.len() > 1 && duplicated(monitors) {
+        return Err("the displays are duplicated".into());
+    }
+    let primary = monitors.iter().position(|m| m.primary).unwrap_or(0);
+    let list: Vec<Value> = monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            json!({
+                "output": m.output, "width": m.w, "height": m.h, "rate": (m.rate * 100.0).round() / 100.0,
+                "x": m.rect.x, "y": m.rect.y, "primary": i == primary, "rotation": m.rotation,
+            })
+        })
+        .collect();
+    let mut spec = json!({"driver": driver, "monitors": list});
+    if driver == "nvidia" && gsync_off {
+        spec["allow_gsync_compatible"] = json!(false);
+    }
+    Ok(spec)
+}
+
+/// The saved arrangement as monitors (old files without places: one monitor at 0,0). Several monitors
+/// with different scales come out scaled, the way the session shows them.
+pub fn monitors_of_saved(saved: &[Saved]) -> Vec<Monitor> {
+    let first_primary = !saved.iter().any(|s| s.primary == Some(true));
+    let several = saved.len() > 1;
+    let global = saved.iter().filter_map(|s| s.layout.as_ref().map(|l| l.0)).fold(1.0, f64::max);
+    saved
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let (scale, rotation, x, y) = s.layout.clone().unwrap_or((1.0, "normal".into(), 0, 0));
+            let mut m = Monitor {
+                output: s.output.clone(),
+                w: s.w,
+                h: s.h,
+                rate: s.rate,
+                rotation,
+                primary: s.primary.unwrap_or(first_primary && i == 0),
+                scale,
+                rect: Rect { x, y, w: 0, h: 0 },
+            };
+            if several { m.fit(global) } else { m.fit_native() }
+            m
+        })
+        .collect()
+}
+
+/// Where the last synced list is remembered, so an unchanged mode never asks for a password again.
+fn xorg_synced_file() -> PathBuf {
+    mode_file().with_file_name("display-xorg-synced.json")
+}
+
+/// The snippet is there, written by the helper, and was written from `spec`.
+fn xorg_in_step(spec: &Value) -> bool {
+    let ours = std::fs::read_to_string(XORG_FILE).is_ok_and(|t| t.starts_with(XORG_HEADER));
+    ours && std::fs::read_to_string(xorg_synced_file())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| v == *spec)
+}
+
+/// `'…'` for `gdbus call`: a GVariant string.
+fn gvariant_text(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// Write the snippet through `io.github.nfuaos.Gpu1.ApplyDisplayXorg` (polkit may ask: blocks, run it
+/// in a thread). Refused in tests and automation sessions: there only the request is described.
+pub fn sync_xorg(spec: &Value, dry_run: bool) -> Result<String, String> {
+    let text = spec.to_string();
+    if dry_run || refusal().is_some() {
+        return Ok(format!("Dry-run: would call io.github.nfuaos.Gpu1.ApplyDisplayXorg('{text}')"));
+    }
+    if xorg_in_step(spec) {
+        return Ok(format!("{XORG_FILE} already starts Xorg in this mode."));
+    }
+    let arg = gvariant_text(&text);
+    let call = [
+        "call", "--system", "--timeout", "180", "--dest", "io.github.nfuaos.Gpu1", "--object-path",
+        "/io/github/nfuaos/Gpu1", "--method", "io.github.nfuaos.Gpu1.ApplyDisplayXorg", arg.as_str(),
+    ];
+    let Some((rc, out, err)) = sys_backends::run_capture("gdbus", &call) else {
+        return Err("gdbus is not installed".into());
+    };
+    if rc != 0 {
+        let src = if err.trim().is_empty() { &out } else { &err };
+        let line = src.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("failed").trim();
+        let line = line.rsplit("GDBus.Error:").next().unwrap_or(line).trim();
+        let hint = if line.contains("UnknownMethod") || line.contains("No such method") {
+            " (the installed helper is older: update it)"
+        } else if line.contains("ServiceUnknown") || line.contains("not provided by any .service") {
+            " (the helper is not installed)"
+        } else if line.contains("NotAuthorized") || line.contains("Dismissed") || line.contains("dismissed") {
+            " (authentication was cancelled)"
+        } else {
+            ""
+        };
+        return Err(format!("Display initializer: {line}{hint}"));
+    }
+    if let Some(dir) = xorg_synced_file().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(xorg_synced_file(), &text);
+    Ok(format!("{XORG_FILE} updated: Xorg starts in this mode from the next start."))
+}
+
+/// What [`sync_xorg_in_background`] asks the helper for: `Ok(Some(spec))` when the snippet has to be
+/// written, `Ok(None)` when it already starts Xorg this way, `Err` when Xorg cannot start in this
+/// arrangement by itself (scaled or duplicated pictures: the session sets those up).
+pub fn plan_xorg_sync(monitors: &[Monitor], info: &AdvancedDisplayInfo, root: &Path) -> Result<Option<Value>, String> {
+    let gsync_off = info.backend == "nvidia" && keeps_vrr_off(info);
+    let names: Vec<&str> = monitors.iter().map(|m| m.output.as_str()).collect();
+    let spec = xorg_spec(monitors, driver_for_output(&info.backend, &names, root), gsync_off)?;
+    Ok((!xorg_in_step(&spec)).then_some(spec))
+}
+
+/// The last result of a background sync for the window to show (the thread has no window of its own).
+static XORG_NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The result of the last background sync, once.
+pub fn take_xorg_note() -> Option<String> {
+    XORG_NOTE.lock().ok()?.take()
+}
+
+/// Keep the snippet in step with a kept arrangement, in the background and best-effort: the display
+/// mode is saved whatever happens here (no helper, password cancelled, automation session). Called for
+/// every kept mode: a single monitor's plain mode change and "Keep changes" of an arrangement. The
+/// outcome (written, or why not: no helper, an older helper, cancelled password) is left for
+/// [`take_xorg_note`] and `woke` runs once it is there; before, a failure only went to stderr and the
+/// file silently stayed missing.
+pub fn sync_xorg_in_background(monitors: &[Monitor], info: &AdvancedDisplayInfo, woke: impl FnOnce() + Send + 'static) {
+    if refusal().is_some() {
+        return;
+    }
+    let spec = match plan_xorg_sync(monitors, info, Path::new("/")) {
+        Ok(Some(spec)) => spec,
+        Ok(None) | Err(_) => return,
+    };
+    let _ = std::thread::Builder::new().name("xorg-sync".into()).spawn(move || {
+        let note = match sync_xorg(&spec, false) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("nfua-settings: {e}");
+                format!("Xorg start mode not saved: {e}")
+            }
+        };
+        if let Ok(mut g) = XORG_NOTE.lock() {
+            *g = Some(note);
+        }
+        woke();
+    });
+}
+
+/// `--sync-display-xorg [--dry-run]`: the saved arrangement (else what is shown now) to the snippet.
+/// Saved monitors that are not connected now (a docked laptop's other desk) are left out.
+pub fn sync_xorg_cli(dry_run: bool) -> Result<String, String> {
+    let file = mode_file();
+    let mut saved = config::read_checked(&file).map(|d| parse_file(&d)).unwrap_or_default();
+    let backend = config::read(&file).get("backend").and_then(Value::as_str).unwrap_or("").to_string();
+    let outputs = probe_current();
+    // `xrandr` lists connected outputs only.
+    let connected = |name: &str| outputs.iter().any(|o| o.output == name);
+    if !outputs.is_empty() && saved.iter().any(|s| connected(&s.output)) {
+        saved.retain(|s| connected(&s.output));
+    }
+    let monitors =
+        if saved.is_empty() { active_monitors(&outputs, session_scale()) } else { monitors_of_saved(&saved) };
+    let names: Vec<&str> = monitors.iter().map(|m| m.output.as_str()).collect();
+    let spec = xorg_spec(&monitors, driver_for_output(&backend, &names, Path::new("/")), false)?;
+    sync_xorg(&spec, dry_run)
 }
 
 #[cfg(test)]
@@ -775,6 +1077,105 @@ mod tests {
 
     const UHD: (u32, u32) = (3840, 2160);
     const FHD: (u32, u32) = (1920, 1080);
+
+    fn fake_root(tag: &str, entries: &[&str]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("nfua-settings-drv-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for e in entries {
+            let p = root.join(e);
+            if e.ends_with("version") {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, "driver version: test\n").unwrap();
+            } else {
+                std::fs::create_dir_all(&p).unwrap();
+            }
+        }
+        root
+    }
+
+    #[test]
+    fn nvidia_output_names_mean_the_nvidia_driver_without_nvidia_drm() {
+        // A fresh install: no nvidia-settings (backend "xrandr"), no nvidia_drm module.
+        let bare = fake_root("bare", &[]);
+        assert_eq!(driver_for_output("xrandr", &["HDMI-0"], &bare), "nvidia");
+        assert_eq!(driver_for_output("xrandr", &["DP-0"], &bare), "nvidia");
+        assert_eq!(driver_for_output("xrandr", &["DP-2", "DP-0"], &bare), "nvidia");
+        assert_eq!(driver_for_output("xrandr", &["DVI-D-0"], &bare), "nvidia");
+        // Other drivers' names alone say nothing about the vendor.
+        assert_eq!(driver_for_output("xrandr", &["HDMI-1"], &bare), "modesetting");
+        assert_eq!(driver_for_output("xrandr", &["HDMI-A-0", "DisplayPort-0"], &bare), "modesetting");
+        assert_eq!(driver_for_output("xrandr", &["HDMI-10"], &bare), "modesetting");
+        assert_eq!(driver_for_output("nvidia", &[], &bare), "nvidia", "the metamode backend");
+        // DP-2 alone is ambiguous: the loaded module or the proc entry decides.
+        assert_eq!(driver_for_output("xrandr", &["DP-2"], &bare), "modesetting");
+        for (tag, entry) in [
+            ("mod", "sys/module/nvidia"),
+            ("drm", "sys/module/nvidia_drm"),
+            ("proc", "proc/driver/nvidia/version"),
+        ] {
+            let root = fake_root(tag, &[entry]);
+            assert_eq!(driver_for_output("xrandr", &["DP-2"], &root), "nvidia", "{entry}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        let amd = fake_root("amd", &["sys/module/amdgpu"]);
+        assert_eq!(driver_for_output("xrandr", &["HDMI-A-0"], &amd), "amd");
+        let intel = fake_root("intel", &["sys/module/i915"]);
+        assert_eq!(driver_for_output("xrandr", &["HDMI-1"], &intel), "intel");
+        for r in [bare, amd, intel] {
+            let _ = std::fs::remove_dir_all(r);
+        }
+    }
+
+    #[test]
+    fn a_single_monitor_mode_change_asks_for_the_nvidia_xorg_snippet() {
+        let bare = fake_root("single", &[]);
+        let mut m = mon("HDMI-0", UHD, 2.0, (0, 0));
+        m.rate = 144.0;
+        m.primary = true;
+        m.fit_native();
+        let i = info("xrandr", "", vec![output(&m, &[(3840, 2160, 144.0)])]);
+        let spec = plan_xorg_sync(std::slice::from_ref(&m), &i, &bare).unwrap().expect("a snippet to write");
+        assert_eq!(spec["driver"], "nvidia", "HDMI-0 is the NVIDIA X driver's name");
+        let list = spec["monitors"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            (&list[0]["output"], &list[0]["width"], &list[0]["height"], &list[0]["rate"], &list[0]["primary"]),
+            (&json!("HDMI-0"), &json!(3840), &json!(2160), &json!(144.0), &json!(true))
+        );
+        // A scaled picture is set up by the session, Xorg cannot start in it.
+        let mut scaled = m.clone();
+        scaled.rect.w = 1920;
+        assert!(plan_xorg_sync(&[scaled], &i, &bare).is_err());
+        let _ = std::fs::remove_dir_all(bare);
+    }
+
+    #[test]
+    fn every_kept_mode_keeps_the_xorg_snippet_in_step() {
+        let src = include_str!("lib.rs");
+        // Single monitor: the plain mode change.
+        let single = src.split("adv_display::apply_display_mode(&info, &o.output, w, h, rate)").nth(1).unwrap();
+        let single = &single[..single.find("match result").unwrap()];
+        assert!(single.contains("display_layout::sync_xorg_in_background("), "single-monitor apply syncs Xorg");
+        // Several monitors or scaled: "Keep changes".
+        let keep = src.split("fn finish_display(&mut self, keep: bool)").nth(1).unwrap();
+        let keep = &keep[..keep.find("    fn ").unwrap()];
+        assert!(keep.contains("display_layout::sync_xorg_in_background("), "Keep changes syncs Xorg");
+        // And what the helper said reaches the window.
+        let tick = src.split("fn tick_display(&mut self, now: Instant) -> bool {").nth(1).unwrap();
+        assert!(tick[..tick.find("    fn ").unwrap()].contains("display_layout::take_xorg_note()"));
+    }
+
+    #[test]
+    fn the_background_sync_never_runs_in_tests_and_leaves_no_note() {
+        let m = mon("HDMI-0", UHD, 1.0, (0, 0));
+        let i = info("xrandr", "", vec![output(&m, &[(3840, 2160, 60.0)])]);
+        let woke = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w2 = std::sync::Arc::clone(&woke);
+        sync_xorg_in_background(&[m], &i, move || w2.store(true, std::sync::atomic::Ordering::SeqCst));
+        assert!(!woke.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(refusal().is_some());
+    }
 
     #[test]
     fn uhd_at_200_beside_full_hd_at_100() {
@@ -1027,6 +1428,7 @@ mod tests {
             h: m.h,
             rate: m.rate,
             layout: Some((m.scale, m.rotation.clone(), m.rect.x, m.rect.y)),
+            primary: Some(m.primary),
         }
     }
 
@@ -1055,7 +1457,7 @@ mod tests {
         assert!(restore(&i, &file, 2.0, false, &mut run, &mut set).starts_with("Applied 3840x2160"));
         // Now everything matches: not one more call.
         let i = info("xrandr", "", kept.iter().map(|m| output(m, &[(m.w, m.h, 60.0)])).collect());
-        assert!(restore(&i, &file, 2.0, false, &mut run, &mut set).starts_with("Already shown"));
+        assert!(restore(&i, &file, 2.0, false, &mut run, &mut set).starts_with("Already at saved display mode"));
         assert_eq!((calls.len(), scales), (1, vec![2.0, 2.0]));
     }
 
@@ -1100,5 +1502,134 @@ mod tests {
         let r = plan_restore(&[s], &[output(&mon("A", UHD, 2.0, (0, 0)), &[(3840, 2160, 60.0)])], 2.0).unwrap();
         assert_eq!((r.want[0].scale, r.scale), (2.0, None));
         assert!(matches(&r.want, &r.now), "no call at all");
+    }
+
+    #[test]
+    fn xorg_already_at_144_means_no_xrandr_call_at_all() {
+        // Xorg started at 143.99 Hz from 25-nfua-display.conf; the file says 144.
+        let mut a = mon("HDMI-0", UHD, 2.0, (0, 0));
+        a.rate = 143.99;
+        let mut s = saved(&a);
+        s.rate = 144.0;
+        let outs = vec![output(&a, &[(3840, 2160, 60.0), (3840, 2160, 143.99)])];
+        let mut calls = 0;
+        let mut run = |_: &str, _: &[String]| {
+            calls += 1;
+            Some((0, String::new(), String::new()))
+        };
+        let mut scales = Vec::new();
+        let mut set = |v: f64| {
+            scales.push(v);
+            Ok(())
+        };
+        for nv in ["nvidia", "xrandr"] {
+            let i = info(nv, "HDMI-0: 3840x2160_144 +0+0", outs.clone());
+            let msg = restore(&i, std::slice::from_ref(&s), 2.0, false, &mut run, &mut set);
+            assert!(msg.starts_with("Already at saved display mode (3840x2160 at") && msg.contains("zero HDMI re-sync"), "{msg}");
+            let dry = restore(&i, std::slice::from_ref(&s), 2.0, true, &mut run, &mut set);
+            assert!(dry.starts_with("Dry run: already at saved display mode"), "{dry}");
+        }
+        assert_eq!((calls, scales.len()), (0, 0), "one monitor alone never touches scale.json either");
+        // Within 0.6 Hz only: Xorg at 60 Hz still gets the switch.
+        a.rate = 60.0;
+        assert!(already_saved(std::slice::from_ref(&s), &[output(&a, &[(3840, 2160, 60.0)])], 2.0).is_none());
+        a.rate = 144.55;
+        assert!(already_saved(std::slice::from_ref(&s), &[output(&a, &[(3840, 2160, 144.55)])], 2.0).is_some());
+    }
+
+    #[test]
+    fn the_fast_path_needs_every_detail_to_match() {
+        let (a, b) = (mon("A", UHD, 2.0, (0, 0)), mon("B", FHD, 1.0, (3840, 0)));
+        let kept = plan(&[a.clone(), b.clone()]).unwrap();
+        let file: Vec<Saved> = kept.iter().map(saved).collect();
+        let live = |l: &[Monitor]| -> Vec<DisplayOutput> { l.iter().map(|m| output(m, &[(m.w, m.h, m.rate)])).collect() };
+        // All as kept: the scale of the file is set (no mode switch), even from another session scale.
+        let (now, scale) = already_saved(&file, &live(&kept), 1.0).unwrap();
+        assert_eq!((now.len(), scale), (2, Some(2.0)));
+        let mut set_to = Vec::new();
+        let mut set = |v: f64| {
+            set_to.push(v);
+            Ok(())
+        };
+        assert!(fast_path(&file, &live(&kept), 1.0, false, &mut set).is_some());
+        assert_eq!(set_to, vec![2.0]);
+        // Each difference sends it down the normal path.
+        let differ = |f: &dyn Fn(&mut Vec<Monitor>)| {
+            let mut l = kept.clone();
+            f(&mut l);
+            already_saved(&file, &live(&l), 2.0).is_none()
+        };
+        assert!(differ(&|l| l[1].rect.x += 1));
+        assert!(differ(&|l| l[0].rect.y = 10));
+        assert!(differ(&|l| l[1].rate = 144.0));
+        assert!(differ(&|l| (l[0].w, l[0].h) = (2560, 1440)));
+        assert!(differ(&|l| (l[0].primary, l[1].primary) = (false, true)));
+        assert!(differ(&|l| l[1].rotation = "left".into()));
+        assert!(differ(&|l| l[1].fit_native())); // B no longer scaled
+        assert!(differ(&|l| {
+            l.pop();
+        }));
+        assert!(differ(&|l| l.push(mon("C", FHD, 1.0, (0, 2160)))));
+        // A saved monitor that is connected but off.
+        let mut outs = live(&kept);
+        outs[1] = off(outs[1].clone());
+        assert!(already_saved(&file, &outs, 2.0).is_none());
+        // A single monitor shown scaled is not "as saved".
+        let mut one = mon("A", UHD, 2.0, (0, 0));
+        let s = saved(&one);
+        one.rect.w = 1920;
+        one.rect.h = 1080;
+        assert!(already_saved(&[s], &live(&[one]), 2.0).is_none());
+        // Old files without primary flags or places still match.
+        let mut old = saved(&a);
+        (old.layout, old.primary) = (None, None);
+        assert!(already_saved(&[old], &live(&[a]), 2.0).is_some());
+    }
+
+    #[test]
+    fn xorg_spec_lists_native_monitors_only() {
+        let (a, mut b) = (mon("HDMI-0", UHD, 2.0, (0, 0)), mon("DP-2", FHD, 2.0, (3840, 0)));
+        b.rate = 143.996;
+        b.rotation = "left".into();
+        b.fit_native();
+        let v = xorg_spec(&[a.clone(), b.clone()], "nvidia", true).unwrap();
+        assert_eq!(v, json!({
+            "driver": "nvidia", "allow_gsync_compatible": false,
+            "monitors": [
+                {"output": "HDMI-0", "width": 3840, "height": 2160, "rate": 60.0, "x": 0, "y": 0, "primary": true, "rotation": "normal"},
+                {"output": "DP-2", "width": 1920, "height": 1080, "rate": 144.0, "x": 3840, "y": 0, "primary": false, "rotation": "left"},
+            ],
+        }));
+        // G-SYNC is never forced on, and only NVIDIA hears about it.
+        assert!(xorg_spec(&[a.clone()], "amd", true).unwrap().get("allow_gsync_compatible").is_none());
+        assert!(xorg_spec(&[a.clone()], "nvidia", false).unwrap().get("allow_gsync_compatible").is_none());
+        // Without a primary the first one is.
+        let mut c = b.clone();
+        c.primary = false;
+        let mut d = a.clone();
+        d.primary = false;
+        assert_eq!(xorg_spec(&[d, c], "intel", false).unwrap()["monitors"][0]["primary"], json!(true));
+        // Scaled or duplicated arrangements stay with the session.
+        let kept = plan(&[mon("A", UHD, 2.0, (0, 0)), mon("B", FHD, 1.0, (3840, 0))]).unwrap();
+        assert!(xorg_spec(&kept, "nvidia", false).unwrap_err().contains("scaled"));
+        assert!(xorg_spec(&[mon("A", FHD, 1.0, (0, 0)), mon("B", FHD, 1.0, (0, 0))], "amd", false).is_err());
+        assert!(xorg_spec(&[], "amd", false).is_err());
+        // The saved file gives the same list.
+        let file: Vec<Saved> = [a.clone(), b.clone()].iter().map(saved).collect();
+        assert_eq!(monitors_of_saved(&file), vec![a.clone(), b.clone()]);
+        let mixed: Vec<Saved> = kept.iter().map(saved).collect();
+        assert!(xorg_spec(&monitors_of_saved(&mixed), "nvidia", false).unwrap_err().contains("scaled"));
+        let mut old = saved(&a);
+        (old.layout, old.primary) = (None, None);
+        assert_eq!(monitors_of_saved(&[old])[0].primary, true);
+    }
+
+    #[test]
+    fn xorg_sync_never_calls_the_helper_in_tests() {
+        let v = xorg_spec(&[mon("HDMI-0", UHD, 2.0, (0, 0))], "nvidia", true).unwrap();
+        let msg = sync_xorg(&v, false).unwrap();
+        assert!(msg.starts_with("Dry-run: would call io.github.nfuaos.Gpu1.ApplyDisplayXorg("), "{msg}");
+        assert!(msg.contains(r#""output":"HDMI-0""#));
+        assert_eq!(gvariant_text(r#"{"a":"it's \ ok"}"#), r#"'{"a":"it\'s \\ ok"}'"#);
     }
 }

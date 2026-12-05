@@ -38,7 +38,6 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use zbus::blocking::connection::Builder as BusBuilder;
 use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
@@ -985,10 +984,106 @@ fn current_hostname() -> String {
 // Native libsystemd.so.0 (`dlopen`) journal follower — ZERO evtread subprocess!
 // ---------------------------------------------------------------------------
 
+/// True if `name` is an active live systemd journal file (e.g. `system.journal`,
+/// `user-1000.journal`) rather than a rotated archive (`*@*.journal`, `*.journal~`).
+fn is_active_journal_filename(name: &str) -> bool {
+    name.ends_with(".journal") && !name.contains('@')
+}
+
+/// Discover active (non-archived) readable journal files under `/run/log/journal` and
+/// `/var/log/journal`, along with their unique parent machine-id directories.
+/// Opening only active files via `sd_journal_open_files` avoids mmap'ing dozens of historical
+/// rotated `@*.journal` archives (~20 MB PSS saved per desktop session).
+fn discover_active_journal_files() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    use std::os::unix::ffi::OsStrExt;
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for base in ["/run/log/journal", "/var/log/journal"] {
+        let Ok(rd) = fs::read_dir(base) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let sub = entry.path();
+            if !sub.is_dir() {
+                continue;
+            }
+            let Ok(sub_rd) = fs::read_dir(&sub) else {
+                continue;
+            };
+            let mut found_here = false;
+            for f in sub_rd.flatten() {
+                let p = f.path();
+                let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !is_active_journal_filename(name) {
+                    continue;
+                }
+                let Ok(cpath) = CString::new(p.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                // SAFETY: Valid NUL-terminated path passed to `access(R_OK)`.
+                if unsafe { libc::access(cpath.as_ptr(), libc::R_OK) } == 0 {
+                    files.push(p);
+                    found_here = true;
+                }
+            }
+            if found_here {
+                dirs.push(sub);
+            }
+        }
+    }
+    files.sort();
+    dirs.sort();
+    dirs.dedup();
+    (files, dirs)
+}
+
+fn snapshot_journal_inodes(files: &[PathBuf]) -> Vec<(PathBuf, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    files
+        .iter()
+        .filter_map(|p| {
+            let m = fs::metadata(p).ok()?;
+            Some((p.clone(), m.dev(), m.ino()))
+        })
+        .collect()
+}
+
+fn open_rotation_inotify(dirs: &[PathBuf]) -> RawFd {
+    use std::os::unix::ffi::OsStrExt;
+    if dirs.is_empty() {
+        return -1;
+    }
+    // SAFETY: Standard Linux inotify initialization.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return -1;
+    }
+    let mask = libc::IN_CREATE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
+    let mut watched = 0usize;
+    for d in dirs {
+        if let Ok(cp) = CString::new(d.as_os_str().as_bytes()) {
+            // SAFETY: Valid inotify fd and NUL-terminated directory path.
+            if unsafe { libc::inotify_add_watch(fd, cp.as_ptr(), mask) } >= 0 {
+                watched += 1;
+            }
+        }
+    }
+    if watched == 0 {
+        // SAFETY: Valid fd created above.
+        unsafe { libc::close(fd) };
+        return -1;
+    }
+    fd
+}
+
 struct SdJournal {
     handle: *mut libc::c_void,
     j: *mut libc::c_void,
     fd: RawFd,
+    rot_fd: RawFd,
+    opened_inodes: Vec<(PathBuf, u64, u64)>,
     process_fn: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
     next_fn: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
     get_data_fn: unsafe extern "C" fn(
@@ -1003,6 +1098,7 @@ struct SdJournal {
 
 impl SdJournal {
     fn open_tail() -> Option<Self> {
+        use std::os::unix::ffi::OsStrExt;
         unsafe {
             let lib = CString::new("libsystemd.so.0").ok()?;
             let h = libc::dlopen(lib.as_ptr(), libc::RTLD_LAZY);
@@ -1010,6 +1106,7 @@ impl SdJournal {
                 return None;
             }
             let open_sym = libc::dlsym(h, c"sd_journal_open".as_ptr());
+            let open_files_sym = libc::dlsym(h, c"sd_journal_open_files".as_ptr());
             let close_sym = libc::dlsym(h, c"sd_journal_close".as_ptr());
             let add_match_sym = libc::dlsym(h, c"sd_journal_add_match".as_ptr());
             let seek_tail_sym = libc::dlsym(h, c"sd_journal_seek_tail".as_ptr());
@@ -1063,8 +1160,40 @@ impl SdJournal {
                 std::mem::transmute(get_rt_sym);
 
             let mut j: *mut libc::c_void = std::ptr::null_mut();
-            // SD_JOURNAL_LOCAL_ONLY = 1
-            if open_fn(&mut j, 1) < 0 || j.is_null() {
+            let mut rot_fd: RawFd = -1;
+            let mut opened_inodes = Vec::new();
+
+            // Prefer opening ONLY active live journal files (`system.journal`, `user-*.journal`)
+            // so libsystemd does not mmap dozens of rotated `@*.journal` archives into PSS.
+            let (active_files, active_dirs) = discover_active_journal_files();
+            if !active_files.is_empty() && !open_files_sym.is_null() {
+                let open_files_fn: unsafe extern "C" fn(
+                    *mut *mut libc::c_void,
+                    *const *const libc::c_char,
+                    libc::c_int,
+                ) -> libc::c_int = std::mem::transmute(open_files_sym);
+                let cpaths: Vec<CString> = active_files
+                    .iter()
+                    .filter_map(|p| CString::new(p.as_os_str().as_bytes()).ok())
+                    .collect();
+                if !cpaths.is_empty() {
+                    let mut ptrs: Vec<*const libc::c_char> =
+                        cpaths.iter().map(|c| c.as_ptr()).collect();
+                    ptrs.push(std::ptr::null());
+                    if open_files_fn(&mut j, ptrs.as_ptr(), 0) >= 0 && !j.is_null() {
+                        opened_inodes = snapshot_journal_inodes(&active_files);
+                        rot_fd = open_rotation_inotify(&active_dirs);
+                    } else {
+                        j = std::ptr::null_mut();
+                    }
+                }
+            }
+
+            // Fallback: standard SD_JOURNAL_LOCAL_ONLY = 1 when no active files were found.
+            if j.is_null() && (open_fn(&mut j, 1) < 0 || j.is_null()) {
+                if rot_fd >= 0 {
+                    libc::close(rot_fd);
+                }
                 libc::dlclose(h);
                 return None;
             }
@@ -1077,6 +1206,9 @@ impl SdJournal {
             let fd = get_fd_fn(j);
             if fd < 0 {
                 close_fn(j);
+                if rot_fd >= 0 {
+                    libc::close(rot_fd);
+                }
                 libc::dlclose(h);
                 return None;
             }
@@ -1084,6 +1216,8 @@ impl SdJournal {
                 handle: h,
                 j,
                 fd,
+                rot_fd,
+                opened_inodes,
                 process_fn,
                 next_fn,
                 get_data_fn,
@@ -1091,6 +1225,29 @@ impl SdJournal {
                 close_fn,
             })
         }
+    }
+
+    fn rot_fd(&self) -> Option<RawFd> {
+        (self.rot_fd >= 0).then_some(self.rot_fd)
+    }
+
+    /// Drain the journal-dir rotation inotify fd and return true if the set of active journal
+    /// files or their `(dev, ino)` changed (i.e. systemd rotated `system.journal`/`user-*.journal`).
+    fn check_rotation(&self) -> bool {
+        if self.rot_fd < 0 {
+            return false;
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            // SAFETY: Non-blocking read from our owned inotify fd.
+            let n = unsafe { libc::read(self.rot_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+        let (now_files, _) = discover_active_journal_files();
+        let now_inodes = snapshot_journal_inodes(&now_files);
+        !now_inodes.is_empty() && now_inodes != self.opened_inodes
     }
 
     fn field(&self, name: &std::ffi::CStr) -> Option<String> {
@@ -1179,6 +1336,9 @@ impl Drop for SdJournal {
     fn drop(&mut self) {
         unsafe {
             (self.close_fn)(self.j);
+            if self.rot_fd >= 0 {
+                libc::close(self.rot_fd);
+            }
             libc::dlclose(self.handle);
         }
     }
@@ -2392,7 +2552,7 @@ impl EventTray {
                     tx,
                     wake_tx,
                 };
-                let Ok(builder) = BusBuilder::session() else {
+                let Ok(builder) = crate::session_bus_builder() else {
                     return;
                 };
                 let Ok(builder) = builder.name(service_name.as_str()) else {
@@ -2741,7 +2901,7 @@ fn run_daemon(opts: DaemonOpts) -> i32 {
     let mut test_offset = 0u64;
 
     // Only open real libsystemd journal when NOT in injectable test-events mode
-    let journal = if test_events_path.is_none() && !in_hidden_test() {
+    let mut journal = if test_events_path.is_none() && !in_hidden_test() {
         SdJournal::open_tail()
     } else {
         None
@@ -2773,6 +2933,16 @@ fn run_daemon(opts: DaemonOpts) -> i32 {
         let j_idx = if let Some(ref j) = journal {
             pfds.push(libc::pollfd {
                 fd: j.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            Some(pfds.len() - 1)
+        } else {
+            None
+        };
+        let jrot_idx = if let Some(rfd) = journal.as_ref().and_then(SdJournal::rot_fd) {
+            pfds.push(libc::pollfd {
+                fd: rfd,
                 events: libc::POLLIN,
                 revents: 0,
             });
@@ -2824,6 +2994,15 @@ fn run_daemon(opts: DaemonOpts) -> i32 {
                     for ev in j.drain_new(&auto_filter) {
                         engine.handle(&ev, sess.as_ref());
                         tray_dirty = true;
+                    }
+                }
+            }
+        }
+        if let Some(ri) = jrot_idx {
+            if pfds[ri].revents & libc::POLLIN != 0 {
+                if journal.as_ref().is_some_and(SdJournal::check_rotation) {
+                    if let Some(reopened) = SdJournal::open_tail() {
+                        journal = Some(reopened);
                     }
                 }
             }
@@ -3214,5 +3393,15 @@ mod tests {
         assert!(!d.is_dup("src", 2, 5));
         assert_eq!(d.take_suppressed("src", 1), 1);
         assert_eq!(d.take_suppressed("src", 1), 0);
+    }
+
+    #[test]
+    fn test_active_journal_filename_filter() {
+        assert!(is_active_journal_filename("system.journal"));
+        assert!(is_active_journal_filename("user-1000.journal"));
+        assert!(!is_active_journal_filename("system@abc123-0001.journal"));
+        assert!(!is_active_journal_filename("user-1000@def456.journal~"));
+        assert!(!is_active_journal_filename("system.journal~"));
+        assert!(!is_active_journal_filename("notes.txt"));
     }
 }

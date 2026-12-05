@@ -6,6 +6,7 @@
 use crate::palette::{self, Palette};
 use crate::sysbus::{self, HelperClient, HostnamedClient, SystemdClient};
 use crate::sysinfo::{self, BackupRow, ComputerInfo, RemoteState};
+use crate::remote_ssh;
 use crate::ui_dialogs::{
     log_change, show_env_vars_dialog, show_message_dialog, show_name_changes_dialog,
     show_performance_dialog, show_profiles_dialog, show_red_warning_dialog, show_startup_dialog,
@@ -128,6 +129,8 @@ struct MainHits {
     btn_sun_fw: Rect,
     btn_moonlight: Rect,
     btn_rem_services: Rect,
+    btn_ssh: Rect,
+    btn_ssh_port: Rect,
     // Strip
     btn_ok: Rect,
     btn_cancel: Rect,
@@ -289,6 +292,24 @@ impl AppState {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// systemd on the system bus; every call may ask polkit for the password.
+struct SystemSshOps;
+
+impl remote_ssh::SshOps for SystemSshOps {
+    fn enable(&self, unit: &str) -> Result<(), String> {
+        SystemdClient::new(false).enable(unit).map_err(|e| e.message)
+    }
+    fn disable(&self, unit: &str) -> Result<(), String> {
+        SystemdClient::new(false).disable(unit).map_err(|e| e.message)
+    }
+    fn start(&self, unit: &str) -> Result<(), String> {
+        SystemdClient::new(false).start(unit).map_err(|e| e.message)
+    }
+    fn stop(&self, unit: &str) -> Result<(), String> {
+        SystemdClient::new(false).stop(unit).map_err(|e| e.message)
+    }
+}
+
 fn paint_main(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -869,8 +890,8 @@ fn paint_main(
             draw_button(surf, text, icons, hits.btn_moonlight, m_btn_lbl, scale, pal, m_en, false, state.hovered_id == Some("moon"), false, false);
 
             cy += g2_h + spx(8, scale);
-            let g3_h = spx(78, scale);
-            draw_group_box(surf, text, Rect::new(x, cy, pw, g3_h), "Remote Desktop & SSH", pal.page, scale, pal, true);
+            let lay = remote_ssh::ssh_box_layout(x, cy, pw, bh, scale);
+            draw_group_box(surf, text, lay.group, "Remote Desktop & SSH", pal.page, scale, pal, true);
             let ssh_w = match state.remote_st.ssh.state.as_str() {
                 "running" => "Running",
                 "listening" => "Listening (socket)",
@@ -882,21 +903,27 @@ fn paint_main(
                 "stopped" => "Stopped",
                 _ => "Not installed",
             };
-            let sbw = spx(95, scale);
+            let port_w = remote_ssh::port_status_text(&state.remote_st.ssh_port);
             draw_wrapped_text(
                 surf,
                 text,
-                gx,
-                cy + spx(22, scale),
-                giw - sbw - spx(8, scale),
-                &format!("OpenSSH server: {ssh_w}\nxrdp: {xrdp_w}"),
+                lay.text_x,
+                lay.text_y,
+                lay.text_w,
+                &format!("OpenSSH server: {ssh_w}\nxrdp: {xrdp_w}\n{port_w}"),
                 UI_FONT_LPX,
                 scale,
                 FontRole::UiRegular,
                 pal.text,
             );
+            let sb = remote_ssh::ssh_button(&state.remote_st.ssh, tools.installer, state.gate.as_deref());
+            hits.btn_ssh = lay.btn_ssh;
+            draw_button(surf, text, icons, hits.btn_ssh, sb.label, scale, pal, sb.enabled, false, state.hovered_id == Some("ssh_btn"), false, false);
+            let pb = remote_ssh::port_button(&state.remote_st.ssh_port, tools.firewall);
+            hits.btn_ssh_port = lay.btn_port;
+            draw_button(surf, text, icons, hits.btn_ssh_port, pb.label, scale, pal, pb.enabled, false, state.hovered_id == Some("ssh_port"), false, false);
             let svc_en = (state.remote_st.ssh.installed || state.remote_st.xrdp.installed) && tools.services;
-            hits.btn_rem_services = Rect::new(gx + giw - sbw, cy + g3_h - spx(12, scale) - bh, sbw, bh);
+            hits.btn_rem_services = lay.btn_services;
             draw_button(surf, text, icons, hits.btn_rem_services, "Services...", scale, pal, svc_en, false, state.hovered_id == Some("rem_svc"), false, false);
         }
     }
@@ -1673,6 +1700,30 @@ pub fn run_gui(
                                         let _ = sysinfo::launch_detached(&p, &["--page".into(), "browse".into(), "--entry".into(), "moonlight".into()]);
                                     }
                                 }
+                            } else if hits.btn_ssh.contains(mx, my) {
+                                let ssh = state.remote_st.ssh.clone();
+                                let sb = remote_ssh::ssh_button(&ssh, tools.installer, state.gate.as_deref());
+                                if sb.enabled {
+                                    match sb.action {
+                                        remote_ssh::SshAction::Install => {
+                                            if let Some(p) = sysinfo::tool("nfua-install") {
+                                                let _ = sysinfo::launch_detached(&p, &remote_ssh::install_argv());
+                                            }
+                                        }
+                                        _ => {
+                                            if let Err(msg) = remote_ssh::toggle_ssh(&ssh, state.gate.as_deref(), &SystemSshOps) {
+                                                show_message_dialog(&mut ctx, Some(created.window), "System Properties", &format!("Could not change the SSH server.\n\n{msg}"), None, MsgIcon::Error, &[("ok", "OK")], "ok", &mut repaint_host);
+                                            }
+                                            state.refresh_remote();
+                                            dirty = true;
+                                        }
+                                    }
+                                }
+                            } else if hits.btn_ssh_port.contains(mx, my) && tools.firewall {
+                                let pb = remote_ssh::port_button(&state.remote_st.ssh_port, tools.firewall);
+                                if let Some(p) = sysinfo::tool("nfua-firewall") {
+                                    let _ = sysinfo::launch_detached(&p, &remote_ssh::firewall_argv(pb.action));
+                                }
                             } else if hits.btn_rem_services.contains(mx, my) && tools.services {
                                 if let Some(p) = sysinfo::tool("nfua-services") {
                                     let args = if state.remote_st.ssh.installed {
@@ -1742,6 +1793,10 @@ pub fn run_gui(
                 Some("moon")
             } else if hits.btn_rem_services.contains(mx, my) {
                 Some("rem_svc")
+            } else if hits.btn_ssh.contains(mx, my) {
+                Some("ssh_btn")
+            } else if hits.btn_ssh_port.contains(mx, my) {
+                Some("ssh_port")
             } else {
                 None
             };

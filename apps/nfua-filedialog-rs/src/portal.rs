@@ -33,15 +33,27 @@ use crate::wake::{self, Wake};
 
 struct OneshotState<T> {
     value: Option<T>,
+    /// The sender is gone (sent or dropped): a pending receiver must resolve, never hang.
+    closed: bool,
     waker: Option<Waker>,
 }
 
+/// Sending half. Dropping it without [`OneshotSender::send`] (a panicking or vanished UI
+/// thread) still wakes the receiver with `None`, so a portal call can never wait forever.
 struct OneshotSender<T>(Arc<Mutex<OneshotState<T>>>);
 
 impl<T> OneshotSender<T> {
     fn send(self, val: T) {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.value = Some(val);
+        // `Drop` marks the channel closed and wakes the receiver.
+    }
+}
+
+impl<T> Drop for OneshotSender<T> {
+    fn drop(&mut self) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
         if let Some(w) = guard.waker.take() {
             w.wake();
         }
@@ -51,12 +63,15 @@ impl<T> OneshotSender<T> {
 struct OneshotReceiver<T>(Arc<Mutex<OneshotState<T>>>);
 
 impl<T> Future for OneshotReceiver<T> {
-    type Output = T;
+    /// `None` when the sender was dropped without sending.
+    type Output = Option<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = guard.value.take() {
-            Poll::Ready(v)
+            Poll::Ready(Some(v))
+        } else if guard.closed {
+            Poll::Ready(None)
         } else {
             guard.waker = Some(cx.waker().clone());
             Poll::Pending
@@ -67,9 +82,40 @@ impl<T> Future for OneshotReceiver<T> {
 fn oneshot<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
     let st = Arc::new(Mutex::new(OneshotState {
         value: None,
+        closed: false,
         waker: None,
     }));
     (OneshotSender(st.clone()), OneshotReceiver(st))
+}
+
+/// Answer used when the UI could not run or died: "other error" (the caller app un-blocks).
+fn failed_result() -> DialogResult {
+    DialogResult {
+        code: 2,
+        paths: Vec::new(),
+        filter_index: None,
+        choices: Vec::new(),
+    }
+}
+
+/// Run one dialog UI, turning a panic into a failed (code 2) answer instead of a lost reply.
+fn run_ui_catching(f: impl FnOnce() -> DialogResult) -> (DialogResult, bool) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => (r, false),
+        Err(_) => {
+            eprintln!("{APP_NAME}: dialog UI panicked; answering the portal call as failed");
+            (failed_result(), true)
+        }
+    }
+}
+
+/// Clears `worker_busy` when the warm worker finishes a job, however the job ends.
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -152,6 +198,90 @@ impl DaemonShared {
     }
 }
 
+/// Registers one running portal request for `--status` / idle-exit and unregisters it on drop
+/// (also when the request future is dropped or the UI fails), so the daemon never believes a
+/// dialog is still open.
+struct ActiveDialogGuard<'a> {
+    shared: &'a DaemonShared,
+    handle: String,
+}
+
+impl<'a> ActiveDialogGuard<'a> {
+    fn new(shared: &'a DaemonShared, handle: String, info: ActiveDialogInfo) -> Self {
+        shared.active_count.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = shared.active_dialogs.lock() {
+            g.insert(handle.clone(), info);
+        }
+        Self { shared, handle }
+    }
+}
+
+impl Drop for ActiveDialogGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.shared.active_dialogs.lock() {
+            g.remove(&self.handle);
+        }
+        self.shared.active_count.fetch_sub(1, Ordering::SeqCst);
+        self.shared.touch();
+    }
+}
+
+impl DaemonShared {
+    /// Hand a dialog to the warm worker when it is idle, else to a fresh thread. Never fails
+    /// silently: a dead warm worker falls back to a thread instead of cancelling the call.
+    fn dispatch_ui(&self, req: DialogRequest, opts: RunOptions, t0: Instant) -> OneshotReceiver<DialogResult> {
+        self.dispatch_ui_with(req, opts, t0, run_chooser_ui)
+    }
+
+    /// [`Self::dispatch_ui`] with the thread-fallback UI runner injectable (tests use a stub).
+    fn dispatch_ui_with(
+        &self,
+        req: DialogRequest,
+        opts: RunOptions,
+        t0: Instant,
+        fallback: fn(DialogRequest, RunOptions) -> DialogResult,
+    ) -> OneshotReceiver<DialogResult> {
+        let (tx, rx) = oneshot();
+        let mut job = Some(UiJob {
+            req,
+            opts,
+            t0,
+            reply: tx,
+        });
+        if self
+            .worker_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let ch = self.worker_tx.lock().ok().and_then(|g| g.as_ref().cloned());
+            if let Some(ch) = ch {
+                match ch.send(job.take().expect("job present")) {
+                    Ok(()) => return rx,
+                    Err(std::sync::mpsc::SendError(back)) => job = Some(back),
+                }
+            }
+            // Warm worker gone: forget it and run this dialog on its own thread.
+            if let Ok(mut g) = self.worker_tx.lock() {
+                *g = None;
+            }
+            self.worker_busy.store(false, Ordering::SeqCst);
+        }
+        let job = job.expect("job present");
+        let spawned = std::thread::Builder::new()
+            .name("fd-dialog".into())
+            .spawn(move || {
+                let UiJob { req, opts, reply, .. } = job;
+                let (r, _) = run_ui_catching(|| fallback(req, opts));
+                reply.send(r);
+            });
+        if spawned.is_err() {
+            eprintln!("{APP_NAME}: cannot start a dialog thread");
+        }
+        // A failed spawn dropped the job (and its sender): the receiver resolves to `None`.
+        rx
+    }
+}
+
 // ---------------------------------------------------------------------------
 // D-Bus Interfaces: Request & FileChooser
 // ---------------------------------------------------------------------------
@@ -189,19 +319,17 @@ impl PortalFileChooser {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_wake = Wake::new();
 
-        self.shared.active_count.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut g) = self.shared.active_dialogs.lock() {
-            g.insert(
-                handle_str.clone(),
-                ActiveDialogInfo {
-                    mode: req.mode.as_str().to_string(),
-                    title: req.title.clone(),
-                    app_id: req.app_id.clone(),
-                    cancel: cancel_flag.clone(),
-                    wake: cancel_wake.clone(),
-                },
-            );
-        }
+        let active = ActiveDialogGuard::new(
+            &self.shared,
+            handle_str,
+            ActiveDialogInfo {
+                mode: req.mode.as_str().to_string(),
+                title: req.title.clone(),
+                app_id: req.app_id.clone(),
+                cancel: cancel_flag.clone(),
+                wake: cancel_wake.clone(),
+            },
+        );
 
         let _ = server
             .at(
@@ -229,8 +357,6 @@ impl PortalFileChooser {
                     .collect(),
             }
         } else {
-            let t_req = Instant::now();
-            let (tx, rx) = oneshot();
             let run_opts = RunOptions {
                 theme_override: None,
                 shot: None,
@@ -239,59 +365,14 @@ impl PortalFileChooser {
                 stop_flag: Some(self.shared.stop.clone()),
                 cancel_wake: Some(cancel_wake.clone()),
             };
-            let dispatched_to_warm = if self
-                .shared
-                .worker_busy
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                let sent = self
-                    .shared
-                    .worker_tx
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().cloned())
-                    .map(|ch| {
-                        ch.send(UiJob {
-                            req: req.clone(),
-                            opts: run_opts,
-                            t0: t_req,
-                            reply: tx,
-                        })
-                        .is_ok()
-                    })
-                    .unwrap_or(false);
-                if !sent {
-                    self.shared.worker_busy.store(false, Ordering::SeqCst);
-                }
-                sent
-            } else {
-                // Concurrent second dialog: run on its own thread
-                let req_for_thread = req.clone();
-                std::thread::spawn(move || {
-                    let r = run_chooser_ui(req_for_thread, run_opts);
-                    tx.send(r);
-                });
-                true
-            };
-            if !dispatched_to_warm {
-                DialogResult {
-                    code: 2,
-                    paths: Vec::new(),
-                    filter_index: None,
-                    choices: Vec::new(),
-                }
-            } else {
-                rx.await
-            }
+            self.shared
+                .dispatch_ui(req.clone(), run_opts, Instant::now())
+                .await
+                .unwrap_or_else(failed_result)
         };
 
         let _ = server.remove::<PortalRequest, _>(handle).await;
-        if let Ok(mut g) = self.shared.active_dialogs.lock() {
-            g.remove(&handle_str);
-        }
-        self.shared.active_count.fetch_sub(1, Ordering::SeqCst);
-        self.shared.touch();
+        drop(active);
 
         if res.code == 0 {
             (0u32, encode_portal_results(&req, &res))
@@ -718,27 +799,37 @@ pub fn run_portal_daemon(stop: Arc<AtomicBool>) -> i32 {
     // Dedicated warm UI worker thread: caches FreeType TextEngine + AssetIcons across portal calls
     // so wake-to-paint latency drops to < 10 ms while staying 0 MB X11/SHM while idle!
     let shared_worker = shared.clone();
-    std::thread::spawn(move || {
-        let mut cached_text: Option<TextEngine> = None;
-        let mut cached_icons: Option<AssetIcons> = None;
-        while let Ok(job) = job_rx.recv() {
-            if cached_text.is_none() {
-                cached_text = TextEngine::new(None);
+    let _ = std::thread::Builder::new()
+        .name("fd-warm-ui".into())
+        .spawn(move || {
+            let mut cached_text: Option<TextEngine> = None;
+            let mut cached_icons: Option<AssetIcons> = None;
+            while let Ok(job) = job_rx.recv() {
+                // Cleared on every exit path, including a panicking UI.
+                let busy = BusyGuard(&shared_worker.worker_busy);
+                let UiJob { req, opts, t0, reply } = job;
+                let (res, panicked) = run_ui_catching(|| {
+                    if cached_text.is_none() {
+                        cached_text = TextEngine::new(None);
+                    }
+                    if cached_icons.is_none() {
+                        cached_icons = Some(AssetIcons::new());
+                    }
+                    if let (Some(te), Some(ic)) = (cached_text.as_mut(), cached_icons.as_mut()) {
+                        run_chooser_ui_with_cache(req, opts, te, ic, t0)
+                    } else {
+                        run_chooser_ui(req, opts)
+                    }
+                });
+                if panicked {
+                    // Caches may be half-updated: rebuild them for the next dialog.
+                    cached_text = None;
+                    cached_icons = None;
+                }
+                drop(busy);
+                reply.send(res);
             }
-            if cached_icons.is_none() {
-                cached_icons = Some(AssetIcons::new());
-            }
-            let res = if let (Some(ref mut te), Some(ref mut ic)) =
-                (cached_text.as_mut(), cached_icons.as_mut())
-            {
-                run_chooser_ui_with_cache(job.req, job.opts, te, ic, job.t0)
-            } else {
-                run_chooser_ui(job.req, job.opts)
-            };
-            shared_worker.worker_busy.store(false, Ordering::SeqCst);
-            job.reply.send(res);
-        }
-    });
+        });
 
     let iface = PortalFileChooser {
         shared: shared.clone(),
@@ -1146,6 +1237,143 @@ mod tests {
         assert_eq!(rec[0].name, "needle_report.txt");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn poll_once<F: Future + Unpin>(f: &mut F) -> Poll<F::Output> {
+        let mut cx = Context::from_waker(Waker::noop());
+        Pin::new(f).poll(&mut cx)
+    }
+
+    fn test_shared() -> DaemonShared {
+        DaemonShared {
+            active_count: AtomicUsize::new(0),
+            active_dialogs: Mutex::new(HashMap::new()),
+            last_activity: Mutex::new(Instant::now()),
+            stop: Arc::new(AtomicBool::new(false)),
+            settings: DialogSettings::open(),
+            mock_uri: None,
+            bus: "test".into(),
+            worker_busy: AtomicBool::new(false),
+            worker_tx: Mutex::new(None),
+        }
+    }
+
+    fn info() -> ActiveDialogInfo {
+        ActiveDialogInfo {
+            mode: "open".into(),
+            title: "Open Files".into(),
+            app_id: "org.test.App".into(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            wake: Wake::new(),
+        }
+    }
+
+    #[test]
+    fn reply_resolves_when_the_ui_thread_dies_without_answering() {
+        // A UI thread that vanished (panic, failed spawn) used to leave the portal call -- and
+        // the calling browser -- waiting forever.
+        let (tx, mut rx) = oneshot::<DialogResult>();
+        assert!(poll_once(&mut rx).is_pending());
+        drop(tx);
+        match poll_once(&mut rx) {
+            Poll::Ready(None) => {}
+            other => panic!("expected Ready(None), got pending={}", other.is_pending()),
+        }
+
+        let (tx, mut rx) = oneshot::<u32>();
+        assert!(poll_once(&mut rx).is_pending());
+        tx.send(7);
+        assert!(matches!(poll_once(&mut rx), Poll::Ready(Some(7))));
+
+        // Sender dropped on another thread wakes a receiver blocked on it
+        let (tx, rx) = oneshot::<u32>();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(tx);
+        });
+        let got = zbus::block_on(rx);
+        t.join().unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn active_dialog_bookkeeping_is_undone_on_every_exit_path() {
+        let shared = test_shared();
+        {
+            let _g = ActiveDialogGuard::new(&shared, "/req/1".into(), info());
+            assert_eq!(shared.active_count.load(Ordering::SeqCst), 1);
+            assert!(shared.idle_remaining_secs().is_none());
+        }
+        assert_eq!(shared.active_count.load(Ordering::SeqCst), 0);
+        assert!(shared.active_dialogs.lock().unwrap().is_empty());
+
+        // Unwinding through the guard also unregisters the dialog
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = ActiveDialogGuard::new(&shared, "/req/2".into(), info());
+            panic!("ui blew up");
+        }));
+        assert!(r.is_err());
+        assert_eq!(shared.active_count.load(Ordering::SeqCst), 0);
+        assert!(shared.active_dialogs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn warm_worker_is_freed_even_when_the_dialog_ui_panics() {
+        let busy = AtomicBool::new(true);
+        let (res, panicked) = {
+            let _g = BusyGuard(&busy);
+            run_ui_catching(|| panic!("render bug"))
+        };
+        assert!(panicked);
+        assert_eq!(res.code, 2, "a dead UI must answer 'failed', not hang");
+        assert!(!busy.load(Ordering::SeqCst));
+
+        let (res, panicked) = run_ui_catching(|| DialogResult {
+            code: 1,
+            paths: Vec::new(),
+            filter_index: None,
+            choices: Vec::new(),
+        });
+        assert!(!panicked);
+        assert_eq!(res.code, 1);
+    }
+
+    #[test]
+    fn dead_warm_worker_falls_back_instead_of_cancelling_the_call() {
+        // The warm worker's channel is gone: dispatch must not leave worker_busy stuck, and
+        // must forget the dead channel so the next call does not try it again.
+        let shared = test_shared();
+        let (tx, rx) = std::sync::mpsc::channel::<UiJob>();
+        drop(rx);
+        *shared.worker_tx.lock().unwrap() = Some(tx);
+        let req = DialogRequest::new(DialogMode::Open);
+        let opts = RunOptions::default();
+        // Stub UI (never touches X): proves the job really ran on the fallback thread.
+        fn stub(_: DialogRequest, _: RunOptions) -> DialogResult {
+            DialogResult {
+                code: 1,
+                paths: Vec::new(),
+                filter_index: None,
+                choices: Vec::new(),
+            }
+        }
+        let rx = shared.dispatch_ui_with(req, opts, Instant::now(), stub);
+        assert!(!shared.worker_busy.load(Ordering::SeqCst));
+        assert!(shared.worker_tx.lock().unwrap().is_none());
+        let res = zbus::block_on(rx).expect("fallback thread answered");
+        assert_eq!(res.code, 1);
+
+        // A panicking fallback UI still answers (as failed)
+        fn boom(_: DialogRequest, _: RunOptions) -> DialogResult {
+            panic!("ui bug")
+        }
+        let rx = shared.dispatch_ui_with(
+            DialogRequest::new(DialogMode::Open),
+            RunOptions::default(),
+            Instant::now(),
+            boom,
+        );
+        assert_eq!(zbus::block_on(rx).map(|r| r.code), Some(2));
     }
 
     #[test]

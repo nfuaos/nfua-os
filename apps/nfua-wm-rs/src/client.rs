@@ -252,6 +252,18 @@ pub struct Client {
     pub life: Life,
     /// What the title pixmap currently shows; `None` forces a repaint.
     pub painted: Option<crate::frame::TitleLook>,
+    /// Rounded corners of the frame.
+    pub rounding: Rounding,
+}
+
+/// Rounded-corner state of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Rounding {
+    /// Border-coloured corner pieces (children of the frame, above the title bar and the client),
+    /// in [`crate::frame::Corner::ALL`] order; `NONE` until first needed.
+    pub pieces: [Window; 4],
+    /// Frame size and radius the bounding shape was last set for; `None` = the plain rectangle.
+    pub applied: Option<(i32, i32, i32)>,
 }
 
 impl Client {
@@ -320,15 +332,18 @@ impl Client {
         Rect::new(self.outer.x + self.extents.left, self.outer.y + self.extents.top, w, h)
     }
 
-    /// Stacking layer. `fullscreen_on_top` says whether a fullscreen window currently covers docks.
-    pub fn layer(&self, fullscreen_on_top: bool) -> Layer {
+    /// Stacking layer. `borderless_fullscreen` covers undecorated normal windows sized to a whole
+    /// monitor without `_NET_WM_STATE_FULLSCREEN`; `fullscreen_on_top` says whether a fullscreen
+    /// window currently covers docks.
+    pub fn layer(&self, borderless_fullscreen: bool, fullscreen_on_top: bool) -> Layer {
+        let fs = self.state.fullscreen || borderless_fullscreen;
         match self.kind {
             WinType::Desktop => Layer::Desktop,
             WinType::Popup => Layer::Popup,
-            _ if self.state.fullscreen && fullscreen_on_top => Layer::Fullscreen,
+            _ if fs && fullscreen_on_top => Layer::Fullscreen,
             _ if self.state.below => Layer::Below,
             // Games like to ask for "above" as well; out of use they give way all the same.
-            _ if self.state.fullscreen => Layer::Normal,
+            _ if fs => Layer::Normal,
             WinType::Dock => Layer::Dock,
             _ if self.state.above => Layer::Above,
             _ => Layer::Normal,

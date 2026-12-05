@@ -277,6 +277,45 @@ fn test_presets_wheel_xshape_raii_ungrab_and_xtest_keys() {
     assert_eq!(g.status, GrabStatus::SUCCESS, "RAII WheelGrabGuard must release grab");
     let _ = c2.ungrab_keyboard(x11rb::CURRENT_TIME);
 
+    // 2b. MouseUp: a press on one blade released on another drops the click
+    //     (wheel stays open); press + release on the same blade chooses it.
+    //     The wheel opens centred on the pointer (screen centre here).
+    let (c3, s3) = RustConnection::connect(Some(&env.display)).unwrap();
+    let root3 = c3.setup().roots[s3].root;
+    c3.xtest_fake_input(6, 0, 0, root3, 1920, 1080, 0).unwrap();
+    c3.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        ipc::ask(&env.sock(), "WHEEL", Duration::from_secs(2)),
+        AskResult::Reply("OK".into())
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    // Press on the bottom blade (Normal), drag to the top-left blade, release there.
+    c3.xtest_fake_input(6, 0, 0, root3, 1920, 1280, 0).unwrap();
+    c3.xtest_fake_input(4, 1, 0, root3, 1920, 1280, 0).unwrap();
+    c3.xtest_fake_input(6, 0, 0, root3, 1760, 980, 0).unwrap();
+    c3.xtest_fake_input(5, 1, 0, root3, 1760, 980, 0).unwrap();
+    c3.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    let st_drag = env.status();
+    assert_eq!(st_drag["wheel"]["visible"], Value::Bool(true), "drag-off keeps the wheel open");
+    assert_eq!(st_drag["wheel"]["last"], json!(["drag-off", ""]));
+    // A clean click on the bottom blade chooses Normal on the release.
+    c3.xtest_fake_input(6, 0, 0, root3, 1920, 1280, 0).unwrap();
+    c3.xtest_fake_input(4, 1, 0, root3, 1920, 1280, 0).unwrap();
+    c3.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(env.status()["wheel"]["visible"], Value::Bool(true), "nothing happens on the press");
+    c3.xtest_fake_input(5, 1, 0, root3, 1920, 1280, 0).unwrap();
+    c3.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+    let st_click = env.status();
+    assert_eq!(st_click["wheel"]["visible"], Value::Bool(false));
+    assert_eq!(st_click["wheel"]["last"], json!(["chosen", "normal"]));
+    // --status reports state.json (nothing applied in test mode), not the daemon's guess.
+    assert_eq!(st_click["active"], Value::Null);
+    assert_eq!(st_click["wheel_active"], json!("normal"));
+
     // 3. Re-open wheel & CANCEL
     assert_eq!(
         ipc::ask(&env.sock(), "WHEEL", Duration::from_secs(2)),
@@ -330,10 +369,11 @@ fn test_configurator_live_xtest_interactions_and_geom_save() {
     }
     let (_ed_win, gx, gy, gw, gh) = ed_geom.expect("Configurator window must be mapped");
     assert_eq!(gw, 2280, "Default 200% HiDPI width = 1140 * 2");
-    assert_eq!(gh, 1480, "Default 200% HiDPI height = 740 * 2");
+    assert_eq!(gh, 1780, "Default 200% HiDPI height = 890 * 2");
 
-    // Click "Add" button in Wheel presets card (logical x ~ 64, y ~ 628 -> physical * 2)
-    xtest_click(&conn, root, gx + 128, gy + 1256);
+    // Click "Add" button in Wheel presets card: it sits at the card's bottom, so it
+    // moves with the 890 logical px window height (logical x ~ 64, y ~ 778 -> physical * 2)
+    xtest_click(&conn, root, gx + 128, gy + 1556);
     std::thread::sleep(Duration::from_millis(150));
     let st_add = env.status();
     assert_eq!(
@@ -445,6 +485,33 @@ fn test_cli_contract_safety_gate_and_apply_restore() {
     let rest = env.cmd().args(["--restore", "--quiet"]).output().unwrap();
     assert!(rest.status.success());
     assert!(!mh.exists(), "created MangoHud.conf removed on restore");
+
+    // 3b. Max smoothness on a fixed 160 Hz screen (VRR off) caps at Hz - 3 = 157
+    //     in MangoHud and in Proton's user_settings.py (never "no cap").
+    let proton_dir = env.home.join(".local/share/Steam/compatibilitytools.d/test-proton");
+    fs::create_dir_all(&proton_dir).unwrap();
+    let py = proton_dir.join("user_settings.py");
+    fs::write(&py, "user_settings = {\n    \"DXVK_FRAME_RATE\": \"60\",\n}\n").unwrap();
+    let smooth = env.cmd().args(["--apply", "smooth", "--quiet"]).output().unwrap();
+    assert!(
+        smooth.status.success(),
+        "fenced --apply smooth failed: {}",
+        String::from_utf8_lossy(&smooth.stderr)
+    );
+    let mh_txt = fs::read_to_string(&mh).unwrap();
+    assert!(mh_txt.contains("fps_limit=157"), "{mh_txt}");
+    assert!(mh_txt.contains("vsync=3"), "{mh_txt}");
+    assert!(mh_txt.contains("gl_vsync=1"), "{mh_txt}");
+    let py_txt = fs::read_to_string(&py).unwrap();
+    assert!(py_txt.contains("\"DXVK_FRAME_RATE\": \"157\""), "{py_txt}");
+    assert!(py_txt.contains("\"VKD3D_FRAME_RATE\": \"157\""), "{py_txt}");
+    let st_out = env.cmd().args(["--status"]).output().unwrap();
+    let st_json: Value = serde_json::from_slice(&st_out.stdout).unwrap_or(Value::Null);
+    assert_eq!(st_json["active"], json!("smooth"), "{st_json}");
+    let rest = env.cmd().args(["--restore", "--quiet"]).output().unwrap();
+    assert!(rest.status.success());
+    let py_txt = fs::read_to_string(&py).unwrap();
+    assert!(py_txt.contains("\"DXVK_FRAME_RATE\": \"60\""), "{py_txt}");
 
     // 4. --keys / --status / --get / --set
     let keys_out = env.cmd().args(["--keys", "--json"]).output().unwrap();

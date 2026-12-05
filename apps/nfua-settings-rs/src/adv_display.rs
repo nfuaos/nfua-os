@@ -854,7 +854,8 @@ fn query_nv_settings_batch(primary_output: Option<&str>) -> HashMap<String, Stri
 }
 
 fn query_nvidia_smi() -> Vec<NvSmiGpu> {
-    if !nvidia_driver_present() {
+    // A sleeping (RTD3) hybrid-laptop card is never woken up just to be shown.
+    if !nvidia_driver_present() || crate::gpu_tuning::all_nvidia_suspended() {
         return Vec::new();
     }
     let Some((0, stdout, _)) = run_cmd_c(

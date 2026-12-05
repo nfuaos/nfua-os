@@ -371,16 +371,54 @@ pub fn read_device_batteries() -> Vec<DeviceBattery> {
     read_device_batteries_in(&power_supply_root())
 }
 
+/// Fast sysfs check: true only when at least one Bluetooth HCI controller exists under `dir`
+/// (e.g. `/sys/class/bluetooth/hci0`). Avoids spawning D-Bus threads or triggering systemd
+/// auto-activation of `bluetooth.service` on machines with no Bluetooth hardware.
+pub fn has_bluetooth_adapter_in(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().next().is_some()
+}
+
+pub fn has_bluetooth_adapter() -> bool {
+    has_bluetooth_adapter_in(Path::new("/sys/class/bluetooth"))
+}
+
+fn shared_system_bus() -> Option<&'static zbus::blocking::Connection> {
+    static BUS: std::sync::OnceLock<Option<zbus::blocking::Connection>> =
+        std::sync::OnceLock::new();
+    BUS.get_or_init(|| zbus::blocking::Connection::system().ok())
+        .as_ref()
+}
+
 /// Optional BlueZ `org.bluez.Battery1` fallback reader (for BT headsets that report battery
 /// over HFP/GATT to BlueZ without exposing a kernel `power_supply` node). Intended to be
-/// called off the UI thread; strictly returns empty in tests/automation.
+/// called off the UI thread; strictly returns empty in tests/automation or when no BT
+/// adapter / running `org.bluez` daemon exists (never triggers D-Bus auto-activation).
 pub fn read_bluez_device_batteries() -> Vec<DeviceBattery> {
-    if cfg!(test) || paths::in_test() || paths::in_automation() {
+    if cfg!(test) || paths::in_test() || paths::in_automation() || !has_bluetooth_adapter() {
         return Vec::new();
     }
-    let Ok(conn) = zbus::blocking::Connection::system() else {
+    let Some(conn) = shared_system_bus() else {
         return Vec::new();
     };
+    // Guard against D-Bus auto-activation of `bluetooth.service`: only query BlueZ when
+    // `org.bluez` is already owned on the system bus.
+    let owned = conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "NameHasOwner",
+            &("org.bluez",),
+        )
+        .ok()
+        .and_then(|r| r.body().deserialize::<bool>().ok())
+        .unwrap_or(false);
+    if !owned {
+        return Vec::new();
+    }
     let Ok(rep) = conn.call_method(
         Some("org.bluez"),
         "/",
@@ -515,11 +553,109 @@ fn draw_halod_rects(
     }
 }
 
+/// Logical outline of the charging bolt in the 18 x 10 battery shell space: a single
+/// connected classic Z-bolt (flat top, mid crossbar, sharp bottom tip).
+pub(crate) const BOLT_OUTLINE: [(f32, f32); 7] = [
+    (9.7, 1.7),  // top-left
+    (12.2, 1.7), // top-right
+    (10.3, 4.4), // inner right notch
+    (12.1, 4.4), // right point of the crossbar
+    (7.0, 8.3),  // bottom tip
+    (8.4, 5.5),  // inner left notch
+    (6.3, 5.5),  // left point of the crossbar
+];
+
+/// Blend `col` over the BGRA pixel at `(x, y)` with coverage `a` in `0.0..=1.0`.
+fn blend_px(buf: &mut [u8], bw: i32, x: i32, y: i32, col: Rgb, a: f32) {
+    let a = a.min(1.0);
+    let off = ((y as usize) * (bw as usize) + x as usize) * 4;
+    let mix = |dst: u8, src: u8| (src as f32 * a + dst as f32 * (1.0 - a)).round() as u8;
+    buf[off] = mix(buf[off], col.2);
+    buf[off + 1] = mix(buf[off + 1], col.1);
+    buf[off + 2] = mix(buf[off + 2], col.0);
+    buf[off + 3] = 255;
+}
+
+/// Distance from `p` to the segment `a`-`b`.
+fn seg_dist(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = vx * vx + vy * vy;
+    let t = if len2 > 0.0 {
+        (((px - a.0) * vx + (py - a.1) * vy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (dx, dy) = (px - a.0 - vx * t, py - a.1 - vy * t);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Signed distance to a simple polygon (negative inside).
+fn polygon_sdf(px: f32, py: f32, pts: &[(f32, f32)]) -> f32 {
+    let mut d = f32::MAX;
+    let mut inside = false;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        d = d.min(seg_dist(px, py, a, b));
+        if (a.1 > py) != (b.1 > py) && px < a.0 + (b.0 - a.0) * (py - a.1) / (b.1 - a.1) {
+            inside = !inside;
+        }
+    }
+    if inside {
+        -d
+    } else {
+        d
+    }
+}
+
+/// Paint the charging bolt (analytic 1 px anti-aliasing) plus its halo ring, clipped to
+/// `clip = (x0, y0, x1, y1)` (exclusive right / bottom).
+#[allow(clippy::too_many_arguments)]
+fn draw_charging_bolt(
+    surf: &mut ShmSurface,
+    x0: i32,
+    y0: i32,
+    bw: i32,
+    bh: i32,
+    scale: f32,
+    clip: (i32, i32, i32, i32),
+    col: Rgb,
+    halo: Rgb,
+) {
+    let sx = bw as f32 / 18.0;
+    let sy = bh as f32 / 10.0;
+    let pts: Vec<(f32, f32)> = BOLT_OUTLINE
+        .iter()
+        .map(|&(lx, ly)| (x0 as f32 + lx * sx, y0 as f32 + ly * sy))
+        .collect();
+    let halo_w = (0.9 * scale).max(1.0);
+    let sw = surf.width() as i32;
+    let sh = surf.height() as i32;
+    let (cx0, cy0) = (clip.0.max(0), clip.1.max(0));
+    let (cx1, cy1) = (clip.2.min(sw), clip.3.min(sh));
+    let buf = surf.pixels_mut();
+    for y in cy0..cy1 {
+        for x in cx0..cx1 {
+            let d = polygon_sdf(x as f32 + 0.5, y as f32 + 0.5, &pts);
+            let ha = (halo_w + 0.5 - d).clamp(0.0, 1.0);
+            if ha <= 0.0 {
+                continue;
+            }
+            blend_px(buf, sw, x, y, halo, ha);
+            let fa = (0.5 - d).clamp(0.0, 1.0);
+            if fa > 0.0 {
+                blend_px(buf, sw, x, y, col, fa);
+            }
+        }
+    }
+}
+
 /// Draw crisp pixel-aligned vector battery glyph with 6 unmistakable visual states:
 /// - **Discharging (normal >20%)**: clean `ink` shell + `ink` fill.
 /// - **Discharging (low 11–20%)**: amber shell & fill.
 /// - **Discharging (critical ≤10%)**: red shell & fill + bold `!` warning mark.
-/// - **Charging**: emerald-green fill + crisp diagonal lightning bolt with contrast halo.
+/// - **Charging**: emerald-green fill + smooth anti-aliased Z-bolt with a dark halo, kept
+///   inside the shell so the frame stays unbroken.
 /// - **Plugged in, not charging (`Idle` + `plugged`, e.g. charge limit)**: sky-blue fill + crisp
 ///   two-prong AC plug icon on the left with contrast halo (NO lightning bolt!).
 /// - **Full (`Full` + `plugged`)**: 100% emerald-green fill + crisp AC plug icon (distinct from
@@ -589,17 +725,12 @@ pub fn draw_battery_glyph(
     }
 
     if is_charging {
-        // Crisp slanted lightning bolt centered on the battery, with contrast halo cutout
-        let bolt_col: Rgb = if dark { (0xff, 0xe1, 0x4d) } else { (0xd9, 0x77, 0x06) };
-        let bolt: &[(f32, f32, f32, f32)] = &[
-            (9.0, -1.0, 2.0, 2.0),  // top-right entry
-            (8.0, 1.0, 2.0, 2.0),   // upper diagonal
-            (7.0, 3.0, 5.0, 2.0),   // bold center crossbar
-            (9.0, 5.0, 2.0, 2.0),   // lower diagonal
-            (8.0, 7.0, 2.0, 2.0),   // bottom-left tip
-            (7.0, 9.0, 2.0, 2.0),   // lower point
-        ];
-        draw_halod_rects(surf, x0, y0, scale, bolt, bolt_col, halo);
+        // Smooth anti-aliased Z-bolt inside the shell, with a subtle dark halo. Both are
+        // clipped to the shell interior so the frame stays unbroken at every scale.
+        let bolt_col: Rgb = if dark { (0xff, 0xe1, 0x4d) } else { (0xf5, 0x9e, 0x0b) };
+        let bolt_halo: Rgb = if dark { (0x14, 0x14, 0x14) } else { (0x3d, 0x26, 0x00) };
+        let interior = (x0 + stroke, y0 + stroke, x0 + bw - stroke, y0 + bh - stroke);
+        draw_charging_bolt(surf, x0, y0, bw, bh, scale, interior, bolt_col, bolt_halo);
     } else if is_plugged_idle || (is_full && info.plugged) {
         // Crisp classic two-prong AC power plug on the left edge (NO lightning bolt!):
         // unmistakably distinguishes "plugged in / holding (not charging)" and "full on AC"
@@ -695,6 +826,97 @@ mod tests {
         }
     }
 
+    /// The charging bolt is one connected, anti-aliased shape kept inside an unbroken frame
+    /// at 100%, 125%, 150% and 200% (no detached dots, no frame cut-outs).
+    #[test]
+    fn charging_bolt_is_connected_smooth_and_keeps_frame_intact() {
+        for dark in [true, false] {
+            let ink: Rgb = if dark { (0xff, 0xff, 0xff) } else { (0x1a, 0x1a, 0x1a) };
+            let bg: Rgb = if dark { (0x14, 0x14, 0x14) } else { (0xf3, 0xf3, 0xf3) };
+            let bolt: Rgb = if dark { (0xff, 0xe1, 0x4d) } else { (0xf5, 0x9e, 0x0b) };
+            for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                let (w, h) = (96i32, 64i32);
+                let mut s = ShmSurface::new_offscreen(w as u32, h as u32);
+                s.clear(bg);
+                let info = BatteryInfo { percent: 80, state: ChargeState::Charging, minutes: None, plugged: true, reliable: true };
+                draw_battery_glyph(&mut s, w / 2, h / 2, scale, &info, ink, dark);
+
+                let p = |l: f32| (l * scale).round().max(1.0) as i32;
+                let (bw, bh, stroke) = (p(18.0), p(10.0), p(1.0));
+                let x0 = w / 2 - (bw + p(2.0)) / 2;
+                let y0 = h / 2 - bh / 2;
+                let px = s.pixels();
+                let rgb = |x: i32, y: i32| {
+                    let o = ((y * w + x) * 4) as usize;
+                    (px[o + 2], px[o + 1], px[o])
+                };
+                // Frame stays a solid, unbroken ink outline.
+                for x in x0..x0 + bw {
+                    for t in 0..stroke {
+                        assert_eq!(rgb(x, y0 + t), ink, "dark={dark} scale {scale}: top frame broken at x={x}");
+                        assert_eq!(rgb(x, y0 + bh - 1 - t), ink, "dark={dark} scale {scale}: bottom frame broken at x={x}");
+                    }
+                }
+                for y in y0..y0 + bh {
+                    assert_eq!(rgb(x0, y), ink, "dark={dark} scale {scale}: left frame broken");
+                    assert_eq!(rgb(x0 + bw - 1, y), ink, "dark={dark} scale {scale}: right frame broken");
+                }
+                // Bolt pixels: (near-)solid bolt colour.
+                let near = |c: (u8, u8, u8)| {
+                    let d = |a: u8, b: u8| (a as i32 - b as i32).pow(2);
+                    d(c.0, bolt.0) + d(c.1, bolt.1) + d(c.2, bolt.2) < 48 * 48
+                };
+                let mut mask = vec![false; (w * h) as usize];
+                let (mut count, mut partial) = (0, 0);
+                for y in 0..h {
+                    for x in 0..w {
+                        let c = rgb(x, y);
+                        if near(c) {
+                            assert!(
+                                x > x0 && x < x0 + bw - 1 && y > y0 && y < y0 + bh - 1,
+                                "dark={dark} scale {scale}: bolt pixel outside the shell at ({x},{y})"
+                            );
+                            mask[(y * w + x) as usize] = true;
+                            count += 1;
+                        } else if c != bg && c != ink && x > x0 + stroke && x < x0 + bw - stroke {
+                            partial += 1;
+                        }
+                    }
+                }
+                assert!(count as f32 >= 8.0 * scale * scale, "dark={dark} scale {scale}: bolt too small ({count})");
+                assert!(partial > 0, "dark={dark} scale {scale}: anti-aliased edge pixels expected");
+                // Exactly one 8-connected component: no detached dots.
+                let mut seen = vec![false; mask.len()];
+                let mut comps = 0;
+                for i in 0..mask.len() {
+                    if !mask[i] || seen[i] {
+                        continue;
+                    }
+                    comps += 1;
+                    let mut stack = vec![i];
+                    seen[i] = true;
+                    while let Some(j) = stack.pop() {
+                        let (jx, jy) = ((j as i32) % w, (j as i32) / w);
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                let (nx, ny) = (jx + dx, jy + dy);
+                                if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                                    continue;
+                                }
+                                let k = (ny * w + nx) as usize;
+                                if mask[k] && !seen[k] {
+                                    seen[k] = true;
+                                    stack.push(k);
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(comps, 1, "dark={dark} scale {scale}: bolt must be one connected shape");
+            }
+        }
+    }
+
     #[test]
     fn device_battery_parser_reads_peripherals_and_ignores_system_supplies() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -781,6 +1003,28 @@ mod tests {
         assert!(tip.contains("DualSense Wireless Controller: 85%"));
         assert!(tip.contains("WH-1000XM5: 90%"));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn has_bluetooth_adapter_checks_sysfs_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "nfua-tb-bt-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        // Missing dir -> false
+        assert!(!has_bluetooth_adapter_in(&root));
+        // Empty dir -> false
+        fs::create_dir_all(&root).unwrap();
+        assert!(!has_bluetooth_adapter_in(&root));
+        // Present adapter (e.g. hci0) -> true
+        fs::create_dir_all(root.join("hci0")).unwrap();
+        assert!(has_bluetooth_adapter_in(&root));
         let _ = fs::remove_dir_all(&root);
     }
 }

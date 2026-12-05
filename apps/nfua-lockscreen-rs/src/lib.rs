@@ -13,6 +13,7 @@ mod auth;
 mod daemon;
 mod graphics;
 mod idle_inhibit;
+mod layout_switch;
 mod locker;
 mod settings;
 mod ui_app;

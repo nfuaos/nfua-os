@@ -1004,6 +1004,11 @@ pub fn layout_label(code: &str, evdev_short: Option<&HashMap<String, String>>) -
 
 /// Query active XKB layouts via `setxkbmap -query`, defaulting to `["us"]`.
 pub fn query_xkb_layouts(display: Option<&str>) -> Vec<String> {
+    query_xkb_names(display).0
+}
+
+/// Active XKB layouts (default `["us"]`) and options via one `setxkbmap -query`.
+pub fn query_xkb_names(display: Option<&str>) -> (Vec<String>, Vec<String>) {
     let mut cmd = Command::new("setxkbmap");
     cmd.arg("-query")
         .stdin(Stdio::null())
@@ -1011,22 +1016,36 @@ pub fn query_xkb_layouts(display: Option<&str>) -> Vec<String> {
     if let Some(d) = display {
         cmd.env("DISPLAY", d);
     }
-    if let Ok(out) = cmd.output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("layout:") {
-                let list: Vec<String> = rest
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !list.is_empty() {
-                    return list;
-                }
+    let text = cmd
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    parse_xkb_query(&text)
+}
+
+/// Parse `setxkbmap -query` output into `(layouts, options)`; no layouts gives `["us"]`.
+pub fn parse_xkb_query(text: &str) -> (Vec<String>, Vec<String>) {
+    let list = |rest: &str| -> Vec<String> {
+        rest.split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let mut layouts = Vec::new();
+    let mut options = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("layout:") {
+            if layouts.is_empty() {
+                layouts = list(rest);
             }
+        } else if let Some(rest) = line.strip_prefix("options:") {
+            options = list(rest);
         }
     }
-    vec!["us".to_string()]
+    if layouts.is_empty() {
+        layouts.push("us".to_string());
+    }
+    (layouts, options)
 }
 
 /// File signature `(mtime_ns, size)` for quick config reload checks.

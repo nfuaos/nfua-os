@@ -721,13 +721,13 @@ fn test_hw_polish_kernel_graph_summary_menubar_flyover_and_tray_sni() {
     let (conn, screen_num) = RustConnection::connect(Some(&env.display)).unwrap();
     let root = conn.setup().roots[screen_num].root;
 
-    // 1. Default always_on_top == true + PERCORE 1 + KERNEL_TIMES 1
+    // 1. Default always_on_top == false (on-top is opt-in since beta 3.2) + PERCORE 1 + KERNEL_TIMES 1
     assert_eq!(ask(&sock, "PERF cpu"), "OK");
     assert_eq!(ask(&sock, "PERCORE 1"), "OK");
     assert_eq!(ask(&sock, "KERNEL_TIMES 1"), "OK");
     std::thread::sleep(Duration::from_millis(120));
     let st = status_json(&sock);
-    assert_eq!(st["always_on_top"], true, "default always_on_top must be true");
+    assert_eq!(st["always_on_top"], false, "default always_on_top must be off (opt-in)");
     assert_eq!(st["cpu_per_core"], true);
     assert_eq!(st["show_kernel_times"], true);
     assert!(st["rects"]["perf_graph"].is_array(), "missing perf_graph hit rect");

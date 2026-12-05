@@ -18,6 +18,8 @@ pub const SHORT: &str = "games";
 pub const DISPLAY_NAME: &str = "Game Library";
 pub const VERSION: &str = "0.1.0";
 pub const FPS_MAX: i32 = 1000;
+/// `fps_cap` value meaning "the screen's refresh rate minus 3" (stored as `"auto"`).
+pub const FPS_AUTO: i32 = -1;
 pub const RECENT_DAYS: f64 = 3.0;
 pub const SNOOZE_DAYS: f64 = 30.0;
 pub const DAY_SECS: f64 = 86400.0;
@@ -180,6 +182,10 @@ pub fn key_table() -> KeyTable {
         KeySpec::bool(false, "download covers of games that are not installed from Steam's picture server"),
     );
     keys.insert(
+        "ui_mode",
+        KeySpec::word("easy", &["easy", "advanced"], "the game panel: easy (three one-click profiles) or advanced (every setting)"),
+    );
+    keys.insert(
         "steam_shader_precaching",
         KeySpec::bool(false, "Steam shader pre-caching in config.vdf (off by default once applied; requires Steam closed)"),
     );
@@ -204,6 +210,7 @@ pub struct Settings {
     pub steam_online: bool,
     pub online_covers: bool,
     pub steam_shader_precaching: bool,
+    pub ui_mode: String,
 }
 
 impl Default for Settings {
@@ -225,6 +232,7 @@ impl Default for Settings {
             steam_online: false,
             online_covers: false,
             steam_shader_precaching: false,
+            ui_mode: "easy".into(),
         }
     }
 }
@@ -259,6 +267,7 @@ impl Settings {
             steam_online: b("steam_online", false),
             online_covers: b("online_covers", false),
             steam_shader_precaching: b("steam_shader_precaching", false),
+            ui_mode: s("ui_mode", "easy"),
         }
     }
 
@@ -280,6 +289,7 @@ pub struct GameProfile {
     pub cpu_mode: String,
     pub hud: String,
     pub fps_cap: i32,
+    pub vsync: String,
     pub preset: String,
     pub restore_after: bool,
     pub cover: String,
@@ -297,6 +307,7 @@ impl Default for GameProfile {
             cpu_mode: "default".into(),
             hud: "default".into(),
             fps_cap: 0,
+            vsync: "default".into(),
             preset: String::new(),
             restore_after: true,
             cover: String::new(),
@@ -316,7 +327,8 @@ impl GameProfile {
             "game_mode": self.game_mode,
             "cpu_mode": self.cpu_mode,
             "hud": self.hud,
-            "fps_cap": self.fps_cap,
+            "fps_cap": fps_cap_json(self.fps_cap),
+            "vsync": self.vsync,
             "preset": self.preset,
             "restore_after": self.restore_after,
             "cover": self.cover,
@@ -341,7 +353,10 @@ impl GameProfile {
             m.insert("hud".into(), json!(self.hud));
         }
         if self.fps_cap != def.fps_cap {
-            m.insert("fps_cap".into(), json!(self.fps_cap));
+            m.insert("fps_cap".into(), fps_cap_json(self.fps_cap));
+        }
+        if self.vsync != def.vsync {
+            m.insert("vsync".into(), json!(self.vsync));
         }
         if self.preset != def.preset {
             m.insert("preset".into(), json!(self.preset));
@@ -368,6 +383,15 @@ impl GameProfile {
             m.insert("wow64".into(), json!(self.wow64));
         }
         m
+    }
+}
+
+/// `fps_cap` as stored in `profiles.json`: a number, or `"auto"` for the refresh-rate cap.
+pub fn fps_cap_json(cap: i32) -> Value {
+    if cap == FPS_AUTO {
+        json!("auto")
+    } else {
+        json!(cap)
     }
 }
 
@@ -522,6 +546,15 @@ pub fn apply_profile_field(p: &mut GameProfile, key: &str, val: &Value) -> Resul
                 Err("hud: one of default, off, minimal, pro, detailed, custom".into())
             }
         }
+        "vsync" => {
+            let s = as_str(val).trim().to_ascii_lowercase();
+            if matches!(s.as_str(), "default" | "on" | "off") {
+                p.vsync = s;
+                Ok(())
+            } else {
+                Err("vsync: one of default, on, off".into())
+            }
+        }
         "steam_option" => {
             let s = as_str(val).trim().to_ascii_lowercase();
             if matches!(s.as_str(), "default" | "on" | "off") {
@@ -549,9 +582,13 @@ pub fn apply_profile_field(p: &mut GameProfile, key: &str, val: &Value) -> Resul
                 p.fps_cap = 0;
                 return Ok(());
             }
+            if s == "auto" || s == "-1" {
+                p.fps_cap = FPS_AUTO;
+                return Ok(());
+            }
             let n = s
                 .parse::<i32>()
-                .map_err(|_| format!("fps_cap: a number 0..{FPS_MAX} (0 = none)"))?;
+                .map_err(|_| format!("fps_cap: a number 0..{FPS_MAX} (0 = none), or auto (refresh rate - 3)"))?;
             if !(0..=FPS_MAX).contains(&n) || (n > 0 && n < 10) {
                 return Err(format!("fps_cap: 10..{FPS_MAX}, or 0 for none"));
             }

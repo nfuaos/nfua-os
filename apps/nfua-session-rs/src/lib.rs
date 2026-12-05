@@ -3,9 +3,11 @@
 //! One thread, one `poll(2)` loop over the X11 connection, the IPC socket, `inotify` and a
 //! signal pipe. It sleeps until something happens.
 
+pub mod accessx;
 pub mod config;
 pub mod hotkeys;
 pub mod inputprefs;
+pub mod keyboard;
 pub mod keyrepeat;
 pub mod keysyms;
 pub mod mimelock;
@@ -18,7 +20,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,13 +29,14 @@ use nfua_common_rs::ipc::{self, AskResult, LineServer};
 use nfua_common_rs::{cli, config as store, lockwatch, paths};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, Mapping};
+use x11rb::protocol::xproto::{AtomEnum, ChangeWindowAttributesAux, ConnectionExt, EventMask, Mapping};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use config::{SessionConfig, APP};
 use hotkeys::{Binding, HotkeyEngine};
 use inputprefs::InputPrefs;
+use keyboard::{KeyboardConfig, LayoutSwitcher, LiveNames};
 use mimelock::MimeLock;
 use supervisor::Supervisor;
 use xsettings::{Sources, XSettingsServer};
@@ -54,6 +57,7 @@ nfua-sessiond: session supervisor, XSETTINGS server and global hotkeys
   --reboot | --poweroff        end the session, then restart or turn off the PC
   --reload                     read settings and hotkeys again
   --reload-xsettings | --reload-hotkeys
+  --reload-keyboard            set the keyboard layouts of keyboard.json again
   --import-shortcuts FILE      add the hotkeys of an old shortcut file (XML)
   --get KEY | --set KEY VALUE | --keys [--json]
   --version | --help";
@@ -176,9 +180,24 @@ struct Daemon {
     watching_devices: bool,
     mime_lock: MimeLock,
     wm_check: u32,
+    /// Root PropertyNotify is selected so `_NET_SUPPORTING_WM_CHECK` wakes the loop at once.
+    watching_root: bool,
+    /// `dbus-update-activation-environment`, running beside the window manager's start.
+    activation: ActivationSync,
     ending: Option<Ending>,
     x_gone: bool,
+    /// `keyboard.json` (defaults when missing).
+    keyboard: KeyboardConfig,
+    /// What `setxkbmap` was last run with successfully.
+    keyboard_applied: Option<KeyboardConfig>,
+    keyboard_error: Option<String>,
+    switcher: LayoutSwitcher,
+    /// When a freshly plugged keyboard gets the layouts (a short pause lets it settle).
+    keyboard_due: Option<Instant>,
 }
+
+/// Pause between a plugged keyboard and setting its layouts.
+const PLUG_SETTLE: Duration = Duration::from_millis(300);
 
 impl Daemon {
     fn load_config(&mut self) {
@@ -215,17 +234,97 @@ impl Daemon {
         }
         self.input = want;
         self.apply_pointers();
-        if want.has_pointer() && !self.watching_devices {
-            match inputprefs::watch_devices(&self.conn, self.root) {
-                Ok(()) => self.watching_devices = true,
-                Err(e) => log(&format!("watching for new devices: {e}")),
-            }
+        if want.has_pointer() {
+            self.watch_devices();
         }
     }
 
     fn apply_pointers(&self) {
         if let Err(e) = self.input.apply_pointers() {
             log(&format!("mouse settings: {e}"));
+        }
+    }
+
+    /// Read `keyboard.json` again. A broken file keeps the layouts in force.
+    fn load_keyboard(&mut self) {
+        match keyboard::load(&config::keyboard_file()) {
+            Ok(c) => {
+                self.keyboard = c.unwrap_or_default();
+                self.keyboard_error = None;
+            }
+            Err(why) => {
+                log(&format!("keyboard: kept the old layouts: {why}"));
+                self.keyboard_error = Some(why);
+            }
+        }
+    }
+
+    /// Set the layouts of `keyboard.json` with `setxkbmap` (`force`: even when they were set already),
+    /// then bring the key repeat and the layout switcher in line.
+    fn apply_keyboard(&mut self, force: bool) -> Result<bool, String> {
+        if self.mode != Mode::Session || self.x_gone {
+            return Ok(false);
+        }
+        self.keyboard_due = None;
+        let mut result = Ok(false);
+        if force || self.keyboard_applied.as_ref() != Some(&self.keyboard) {
+            let live = LiveNames::read(&self.conn, self.root);
+            result = keyboard::apply(&self.keyboard, &live);
+            match &result {
+                Ok(true) => {
+                    self.keyboard_applied = Some(self.keyboard.clone());
+                    // setxkbmap may reset the repeat of the core keyboard.
+                    self.apply_key_repeat();
+                }
+                Ok(false) => self.keyboard_applied = Some(self.keyboard.clone()),
+                Err(e) => log(&format!("keyboard: {e}")),
+            }
+            if !self.keyboard.layouts.is_empty() {
+                self.watch_devices();
+            }
+        }
+        self.update_switcher();
+        result
+    }
+
+    /// Turn the release switcher on or off for what the file and the X server say now.
+    fn update_switcher(&mut self) {
+        if self.mode != Mode::Session || self.x_gone {
+            return;
+        }
+        let live = LiveNames::read(&self.conn, self.root);
+        let pair = keyboard::switcher_pair(&self.keyboard, &live);
+        let was = self.switcher.active();
+        self.switcher.set_mode(pair);
+        if pair.is_some() && !was {
+            if let Err(e) = self.switcher.refresh_codes(&self.conn) {
+                log(&format!("layout switch: reading the modifier keys: {e}"));
+            }
+        }
+        let on = pair.is_some();
+        if let Some(e) = &mut self.keys {
+            if !e.watch_layout_switch(&self.conn, on) && on {
+                log("layout switch: the X server sends no raw key events (XInput 2.1 needed)");
+                self.switcher.set_mode(None);
+            }
+        }
+    }
+
+    fn reload_keyboard(&mut self) -> Result<String, String> {
+        self.load_keyboard();
+        let applied = self.apply_keyboard(true)?;
+        let what = if applied { "layouts set" } else { "layouts left as they are" };
+        let sw = if self.switcher.active() { self.keyboard.switch.as_str() } else { "off" };
+        Ok(format!("{what}; release switch: {sw}"))
+    }
+
+    fn watch_devices(&mut self) {
+        if self.watching_devices || self.x_gone {
+            return;
+        }
+        match inputprefs::watch_devices(&self.conn, self.root) {
+            Ok(()) => self.watching_devices = true,
+            Err(e) => log(&format!("watching for new devices: {e}")),
         }
     }
 
@@ -269,7 +368,7 @@ impl Daemon {
         let Some(engine) = &mut self.keys else { return Ok(0) };
         let list = if self.cfg.flag("hotkeys") {
             match hotkeys::load_hotkeys(&config::hotkeys_file()) {
-                Ok(list) => list.unwrap_or_else(hotkeys::default_hotkeys),
+                Ok(list) => hotkeys::effective_hotkeys(list),
                 Err(why) => {
                     // The working hotkeys stay while the file is broken.
                     self.hotkey_error = Some(why.clone());
@@ -292,8 +391,10 @@ impl Daemon {
         self.apply_input();
         let a = self.reload_xsettings();
         let b = self.reload_hotkeys();
+        let c = if self.mode == Mode::Session { self.reload_keyboard().map(|_| ()) } else { Ok(()) };
         a.map(|_| ())?;
-        b.map(|_| ())
+        b.map(|_| ())?;
+        c
     }
 
     fn end(&mut self, how: Ending) -> &'static str {
@@ -339,15 +440,28 @@ impl Daemon {
                 }
                 match ev {
                     Event::KeyPress(k) => {
+                        // While one of our own grabs is active the server sends core events instead of raw
+                        // ones; the switcher ignores a key it has seen already.
+                        self.switcher.on_press(&self.conn, u32::from(k.detail), k.time);
                         let job = self.keys.as_mut().and_then(|e| e.on_press(&k)).map(Binding::job);
                         self.run_hotkey(job);
                     }
                     Event::XinputRawKeyPress(k) => {
+                        self.switcher.on_press(&self.conn, k.detail, k.time);
                         if let Some(e) = &mut self.keys {
                             e.on_raw(&self.conn, k.detail, k.time);
                         }
                     }
+                    Event::XinputRawKeyRelease(k) => {
+                        if let Err(e) = self.switcher.on_release(k.detail) {
+                            log(&format!("layout switch: {e}"));
+                        }
+                    }
+                    Event::XinputRawButtonPress(_) => self.switcher.on_button(),
                     Event::KeyRelease(k) => {
+                        if let Err(e) = self.switcher.on_release(u32::from(k.detail)) {
+                            log(&format!("layout switch: {e}"));
+                        }
                         if let Some(e) = &mut self.keys {
                             e.on_release(&k);
                         }
@@ -362,6 +476,18 @@ impl Daemon {
             }
             if plugged {
                 self.apply_pointers();
+                if !self.keyboard.layouts.is_empty() {
+                    self.keyboard_due = Some(Instant::now() + PLUG_SETTLE);
+                }
+            }
+            if remap && self.switcher.active() {
+                if let Err(e) = self.switcher.refresh_codes(&self.conn) {
+                    log(&format!("layout switch: reading the modifier keys: {e}"));
+                }
+            }
+            if remap && self.mode == Mode::Session {
+                // Another program may have set layouts or a grp: option.
+                self.update_switcher();
             }
             if let (true, Some(e)) = (remap, &mut self.keys) {
                 if let Err(err) = e.regrab(&self.conn) {
@@ -398,6 +524,17 @@ impl Daemon {
         if changed.is_empty() {
             return;
         }
+        let kbd = config::keyboard_file();
+        let (kbd_changed, changed): (Vec<_>, Vec<_>) = changed.into_iter().partition(|p| *p == kbd);
+        if !kbd_changed.is_empty() && self.mode == Mode::Session {
+            self.load_keyboard();
+            if let Err(e) = self.apply_keyboard(false) {
+                log(&e);
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
         let cfg = changed.contains(&config::config_file());
         let keys = changed.contains(&config::hotkeys_file());
         let was = self.cfg.flag("hotkeys");
@@ -415,6 +552,18 @@ impl Daemon {
             if let Err(e) = self.reload_hotkeys() {
                 log(&e);
             }
+        }
+    }
+
+    /// Wake on root property changes while the window manager is awaited, and stop afterwards.
+    fn watch_root(&mut self, on: bool) {
+        if self.x_gone || self.watching_root == on {
+            return;
+        }
+        let mask = if on { EventMask::PROPERTY_CHANGE } else { EventMask::NO_EVENT };
+        let aux = ChangeWindowAttributesAux::new().event_mask(mask);
+        if self.conn.change_window_attributes(self.root, &aux).is_ok() {
+            self.watching_root = on;
         }
     }
 
@@ -454,6 +603,22 @@ impl Daemon {
             self.keys.as_ref().map_or(Value::Null, HotkeyEngine::status),
         );
         m.insert("hotkeys_error".into(), json!(self.hotkey_error));
+        if self.mode == Mode::Session {
+            m.insert(
+                "keyboard".into(),
+                json!({
+                    "file": config::keyboard_file().to_string_lossy(),
+                    "layouts": self.keyboard.layouts,
+                    "variants": self.keyboard.variants,
+                    "switch": self.keyboard.switch,
+                    "options": self.keyboard.options,
+                    "applied": self.keyboard_applied.is_some(),
+                    "release_switch": self.switcher.active(),
+                    "switches": self.switcher.switches,
+                    "error": self.keyboard_error,
+                }),
+            );
+        }
         m.insert("session".into(), self.sup.status());
         m
     }
@@ -486,6 +651,8 @@ impl Daemon {
                 done(self.reload_xsettings().map(|c| if c { "changed" } else { "unchanged" }.into()))
             }
             "RELOAD-HOTKEYS" => done(self.reload_hotkeys().map(|n| format!("{n} hotkeys"))),
+            "RELOAD-KEYBOARD" if session => done(self.reload_keyboard()),
+            "RELOAD-KEYBOARD" => "ERR this instance does not run the session".into(),
             "IMPORT-SHORTCUTS" => {
                 let r = hotkeys::import_into(Path::new(rest.trim()), &config::hotkeys_file());
                 if r.is_ok() {
@@ -529,6 +696,9 @@ impl Daemon {
             files.push(config::hotkeys_file());
         }
         if self.mode == Mode::Session {
+            files.push(config::keyboard_file());
+        }
+        if self.mode == Mode::Session {
             files.extend([mimelock::lock_file(), mimelock::mimeapps_file()]);
             self.mime_lock.start(Instant::now());
         }
@@ -549,9 +719,21 @@ impl Daemon {
             let changed = watch.changes();
             self.files_changed(&changed);
             self.tick_mime_lock(now);
+            if self.keyboard_due.is_some_and(|at| now >= at) {
+                // A keyboard was plugged in: it starts with the server's default layout.
+                if let Err(e) = self.apply_keyboard(true) {
+                    log(&e);
+                }
+            }
 
-            let wm_ready = self.sup.waiting_for_wm() && !self.x_gone && self.wm_ready();
+            self.sup.set_env_pending(self.activation.pending(now));
+            let waiting = self.sup.waiting_for_wm();
+            self.watch_root(waiting);
+            let wm_ready = waiting && !self.x_gone && self.wm_ready();
             self.sup.tick(now, wm_ready);
+            if waiting && !self.sup.waiting_for_wm() {
+                self.watch_root(false);
+            }
 
             // Last, because everything above may have queued events.
             if !self.x_gone && !self.drain_x() {
@@ -590,7 +772,10 @@ impl Daemon {
             .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
             .collect();
         let now = Instant::now();
-        let due = [self.sup.next_deadline(now), self.mime_lock.deadline()].into_iter().flatten().min();
+        let due = [self.sup.next_deadline(now), self.mime_lock.deadline(), self.activation.deadline(), self.keyboard_due]
+            .into_iter()
+            .flatten()
+            .min();
         let timeout = due.map_or(-1, |at| {
             let left = at.saturating_duration_since(now);
             // Rounded up, or the last millisecond would be spent spinning.
@@ -675,31 +860,138 @@ fn apply_environment(cfg: &SessionConfig) -> Vec<String> {
         .collect()
 }
 
-/// Tell D-Bus and the user's service manager about this display, so services they start on
-/// demand find it. Never done by tests or automation: the bus could be the real one.
-fn sync_activation_environment() {
-    if paths::in_test() || paths::in_automation() || env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
-        return;
-    }
-    let names = ["DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "XDG_SESSION_ID", "PATH"]
-        .into_iter()
-        .filter(|n| env::var_os(n).is_some());
-    let child = Command::new("dbus-update-activation-environment")
-        .arg("--systemd")
-        .args(names)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else { return };
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
+/// Longest wait for `dbus-update-activation-environment` before the shell goes on without it.
+const ACTIVATION_WAIT: Duration = Duration::from_secs(3);
+
+/// `dbus-update-activation-environment`, run beside the window manager instead of before it.
+///
+/// It used to block the start of the session for up to three seconds before the window manager
+/// was even spawned; now only the shell services (which may start D-Bus services on demand and
+/// need the display in that environment) wait for it.
+#[derive(Default)]
+struct ActivationSync {
+    child: Option<Child>,
+    deadline: Option<Instant>,
+}
+
+impl ActivationSync {
+    /// Tell D-Bus and the user's service manager about this display, so services they start on
+    /// demand find it. Never done by tests or automation: the bus could be the real one.
+    fn start() -> Self {
+        if paths::in_test() || paths::in_automation() || env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            return Self::default();
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let names = ["DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "XDG_SESSION_ID", "PATH"]
+            .into_iter()
+            .filter(|n| env::var_os(n).is_some());
+        let mut cmd = Command::new("dbus-update-activation-environment");
+        cmd.arg("--systemd").args(names);
+        Self::spawn(cmd, Instant::now() + ACTIVATION_WAIT)
     }
-    let _ = child.kill();
-    let _ = child.wait();
+
+    fn spawn(mut cmd: Command, deadline: Instant) -> Self {
+        let child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).spawn().ok();
+        Self { deadline: child.as_ref().map(|_| deadline), child }
+    }
+
+    /// Still running (never blocks). Past the deadline the helper is killed.
+    ///
+    /// The main loop's `waitpid(-1)` may reap it first; `try_wait` then fails with ECHILD,
+    /// which also means it is over.
+    fn pending(&mut self, now: Instant) -> bool {
+        let Some(child) = &mut self.child else { return false };
+        let running = matches!(child.try_wait(), Ok(None));
+        if running && self.deadline.is_some_and(|d| now < d) {
+            return true;
+        }
+        if running {
+            log("dbus-update-activation-environment took too long; going on without it");
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.child = None;
+        self.deadline = None;
+        false
+    }
+
+    /// When the loop must look again at the latest.
+    fn deadline(&self) -> Option<Instant> {
+        self.child.as_ref().and(self.deadline)
+    }
+}
+
+/// Wait for a short sign-in helper command up to `limit`, killing it if it hangs.
+fn run_with_timeout(mut cmd: Command, limit: Duration) -> Option<String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = io::Read::read_to_string(&mut stdout, &mut out);
+                }
+                return Some(out.trim().to_string());
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn saved_display_mode_file() -> Option<PathBuf> {
+    if let Some(p) = env::var_os("NFUA_SETTINGS_DISPLAY_MODE").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    Some(paths::config_dir("settings").ok()?.join("display-mode.json"))
+}
+
+fn settings_binary() -> PathBuf {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("nfua-settings");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("nfua-settings")
+}
+
+/// Restore the user's kept display resolution, refresh rate and multi-monitor layout at sign-in
+/// (`~/.config/nfua/settings/display-mode.json`) before starting the WM and desktop shell.
+///
+/// When Xorg already started in the saved mode (`/etc/X11/xorg.conf.d/25-nfua-display.conf`, kept by
+/// `io.github.nfuaos.Gpu1.ApplyDisplayXorg`), `nfua-settings` only reads `xrandr --current` and exits:
+/// no mode switch, so no HDMI re-sync at sign-in, and the call costs a few milliseconds.
+fn apply_saved_display_mode() -> String {
+    if paths::in_test() || paths::in_automation() {
+        return "display mode: skipped in test/automation".into();
+    }
+    let Some(file) = saved_display_mode_file() else {
+        return "display mode: config path unavailable".into();
+    };
+    if !file.is_file() {
+        return "display mode: none saved".into();
+    }
+    let mut cmd = Command::new(settings_binary());
+    cmd.arg("--apply-display-mode");
+    match run_with_timeout(cmd, Duration::from_secs(3)) {
+        Some(out) if !out.is_empty() => format!("display mode: {out}"),
+        Some(_) => "display mode: applied".into(),
+        None => "display mode: nfua-settings timed out or missing".into(),
+    }
 }
 
 /// Restart or turn off the PC. A test or automation session only leaves a note.
@@ -751,12 +1043,11 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
         }
     }
     let signals = install_signals()?;
-    let desktops = if mode == Mode::Session {
+    let (desktops, activation) = if mode == Mode::Session {
         let list = apply_environment(&cfg);
-        sync_activation_environment();
-        list
+        (list, ActivationSync::start())
     } else {
-        Vec::new()
+        (Vec::new(), ActivationSync::default())
     };
 
     let (conn, screen) = x11rb::connect(None)?;
@@ -799,8 +1090,15 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
         watching_devices: false,
         mime_lock: MimeLock::default(),
         wm_check,
+        watching_root: false,
+        activation,
         ending: None,
         x_gone: false,
+        keyboard: KeyboardConfig::default(),
+        keyboard_applied: None,
+        keyboard_error: None,
+        switcher: LayoutSwitcher::default(),
+        keyboard_due: None,
     };
     if mode == Mode::Session {
         let (xml, target) = (config::legacy_shortcuts_xml(), config::hotkeys_file());
@@ -813,8 +1111,24 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
         if let Err(e) = daemon.reload_hotkeys() {
             log(&e);
         }
+        let (xml, target) = (config::legacy_keyboard_xml(), config::keyboard_file());
+        if daemon.cfg.flag("import_legacy_keyboard") {
+            match keyboard::migrate(&xml, &target) {
+                Ok(Some(c)) => log(&format!("old keyboard layouts imported: {}", c.layouts.join(","))),
+                Ok(None) => {}
+                Err(e) => log(&format!("old keyboard layouts not imported: {e}")),
+            }
+        }
+        daemon.load_keyboard();
+        if let Err(e) = daemon.apply_keyboard(true) {
+            log(&e);
+        }
+        // Before the explicit switches of apply_input, which may turn some of these on again.
+        log(&accessx::sign_in(&daemon.cfg));
         daemon.apply_key_repeat();
         daemon.apply_input();
+        // Restore saved display resolution / refresh rate / layout before starting WM & desktop.
+        log(&apply_saved_display_mode());
         daemon.sup.start(&daemon.cfg, &desktops, Instant::now());
     }
     daemon.run(server, signals)?;
@@ -904,7 +1218,7 @@ fn real_main(args: &[String]) -> i32 {
             }
             tell(&verb[2..].to_ascii_uppercase())
         }
-        [verb @ ("--reload" | "--reload-xsettings" | "--reload-hotkeys")] => {
+        [verb @ ("--reload" | "--reload-xsettings" | "--reload-hotkeys" | "--reload-keyboard")] => {
             tell(&verb[2..].to_ascii_uppercase())
         }
         ["--import-shortcuts", file] => import_shortcuts(file),
@@ -924,6 +1238,38 @@ pub fn __nfua_applet_main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_sync_never_blocks_and_ends_by_itself_or_at_its_deadline() {
+        let now = Instant::now();
+        assert!(!ActivationSync::default().pending(now), "nothing started: nothing to wait for");
+        assert_eq!(ActivationSync::default().deadline(), None);
+
+        // A quick helper: pending only until it has finished.
+        let mut quick = ActivationSync::spawn(Command::new("true"), now + Duration::from_secs(30));
+        let end = Instant::now() + Duration::from_secs(10);
+        while quick.pending(Instant::now()) {
+            assert!(Instant::now() < end, "`true` never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(quick.deadline(), None);
+
+        // A hung helper: polling returns at once, and the deadline ends the wait.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let at = Instant::now() + Duration::from_millis(200);
+        let mut hung = ActivationSync::spawn(cmd, at);
+        let t = Instant::now();
+        assert!(hung.pending(Instant::now()));
+        assert!(t.elapsed() < Duration::from_millis(100), "pending() blocked");
+        assert_eq!(hung.deadline(), Some(at));
+        assert!(!hung.pending(at), "killed at the deadline");
+        assert!(!hung.pending(at));
+
+        // A missing helper never holds the session.
+        let mut gone = ActivationSync::spawn(Command::new("/nonexistent/nfua-helper"), at);
+        assert!(!gone.pending(now));
+    }
 
     #[test]
     fn watch_survives_replaced_folders_without_spinning() {
@@ -980,5 +1326,26 @@ mod tests {
         assert!(!peer_in_automation_in(&base, 50, 20), "a vanished parent ends the walk");
         assert!(!peer_in_automation_in(&base, 0, 20), "unknown peer");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn display_mode_restore_skips_in_tests_and_timeout_bounds_hung_cmd() {
+        // Under cargo test (paths::in_test() == true), sign-in display restore never touches :0.
+        assert_eq!(apply_saved_display_mode(), "display mode: skipped in test/automation");
+
+        // Fast helper returns stdout cleanly.
+        let mut echo = Command::new("sh");
+        echo.args(["-c", "printf 'Applied 3840x2160 at 144 Hz.\\n'"]);
+        assert_eq!(
+            run_with_timeout(echo, Duration::from_secs(1)).as_deref(),
+            Some("Applied 3840x2160 at 144 Hz.")
+        );
+
+        // Hung helper is killed cleanly at deadline without stalling sign-in.
+        let mut hung = Command::new("sleep");
+        hung.arg("30");
+        let t = Instant::now();
+        assert_eq!(run_with_timeout(hung, Duration::from_millis(120)), None);
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 }

@@ -1,11 +1,11 @@
 //! Window manager state: adopting, framing, placing, stacking, focusing and releasing clients.
 
-use crate::client::{Client, Life, State, WinType};
+use crate::client::{Client, Life, Rounding, State, WinType};
 use crate::composite::{self, Engine, Facts, Mode};
 use crate::framesync::{self, FrameSync};
-use crate::config::{FocusMode, WmConfig};
+use crate::config::{FocusMode, FrameLook, WmConfig};
 use crate::ewmh::{Ewmh, ALL_DESKTOPS};
-use crate::frame::{self, Button, Buttons, Metrics, Renderer, TitleLook};
+use crate::frame::{self, Button, Buttons, Corner, Metrics, Renderer, TitleLook};
 use crate::geom::{
     self, centred, clamp_into, client_origin_without_frame, frame_origin, Extents, Rect, ResizeEdges, Strut,
 };
@@ -13,6 +13,7 @@ use crate::hung::HungDialogs;
 use crate::keys::{Action, Keys};
 use crate::memory::{self, Memory};
 use crate::menu::{self, Choice};
+use crate::physics::{self, Appearance, DragVelocity, PhysicsMode, PhysicsWorld};
 use crate::snap::{self, Dir, Magnet, Preview, Step, Target, Zone};
 use crate::stack;
 use crate::xi2::{self, Watcher};
@@ -50,6 +51,20 @@ pub enum DragOp {
     Resize(ResizeEdges),
 }
 
+/// Least time between two resizes sent to the client during an interactive resize (~83 Hz). A
+/// 1000 Hz mouse would otherwise queue up to 1000 `ConfigureWindow` a second, which big toolkits
+/// fall behind on.
+pub const RESIZE_PACE_MS: u64 = 12;
+const RESIZE_PACE: Duration = Duration::from_millis(RESIZE_PACE_MS);
+
+/// Least time between two moves sent to the server during an interactive move (~250 Hz, above the
+/// refresh rate of any monitor in use). A 4000 / 8000 Hz mouse otherwise sends a `ConfigureWindow`,
+/// a synthetic `ConfigureNotify` and a flush every 0.25 / 0.125 ms; the server's copy queue falls
+/// behind and the window trails the pointer like jelly for the first second of the drag. The first
+/// move goes out at once, a held-back one at the latest when the pace is over (and on release).
+pub const MOVE_PACE_MS: u64 = 4;
+const MOVE_PACE: Duration = Duration::from_millis(MOVE_PACE_MS);
+
 /// Interactive move or resize in progress (pointer actively grabbed).
 #[derive(Debug, Clone, Copy)]
 pub struct Drag {
@@ -63,6 +78,54 @@ pub struct Drag {
     target: Option<Target>,
     /// Glue at the left and right screen edge (moves only).
     magnet: Magnet,
+    /// When the last geometry went to the server.
+    last_apply_at: Option<Instant>,
+    /// `float` holds a geometry the server has not got yet.
+    pending: bool,
+    /// Snap preview colour, read from the theme once per drag (not on every zone change).
+    accent: Option<u32>,
+    /// The window was gliding when it was grabbed: its floating geometry before it was stopped, given
+    /// back (and the glide resumed) when the press turns out to be a plain click.
+    resume: Option<Rect>,
+}
+
+impl Drag {
+    fn new(win: Window, op: DragOp, start: (i32, i32), origin: Rect) -> Self {
+        Self {
+            win, op, start, origin, began: false, target: None, magnet: Magnet::default(),
+            last_apply_at: None, pending: false, accent: None, resume: None,
+        }
+    }
+
+    /// Least time between two geometries of this drag.
+    fn pace(&self) -> Duration {
+        match self.op {
+            DragOp::Move => MOVE_PACE,
+            DragOp::Resize(_) => RESIZE_PACE,
+        }
+    }
+
+    /// Whether a new geometry may go to the server at `now`: the first at once, then once per pace.
+    fn may_apply(&self, now: Instant) -> bool {
+        self.last_apply_at.is_none_or(|t| now.saturating_duration_since(t) >= self.pace())
+    }
+
+    /// Note a new geometry in `float` at `now`; `applied` = it went to the server.
+    fn note_geometry(&mut self, now: Instant, applied: bool) {
+        if applied {
+            self.last_apply_at = Some(now);
+        }
+        self.pending = !applied;
+    }
+
+    /// Milliseconds (rounded up) until the held-back geometry is due, if one is held back.
+    fn wait_ms(&self, now: Instant) -> Option<i32> {
+        if !self.pending {
+            return None;
+        }
+        let due = self.last_apply_at.map_or(now, |t| t + self.pace());
+        Some(due.saturating_duration_since(now).as_micros().div_ceil(1000) as i32)
+    }
 }
 
 /// Why a client leaves our management.
@@ -116,8 +179,8 @@ pub struct Wm {
     pub queue: VecDeque<Event>,
     struts: Vec<Strut>,
     engine: Engine,
-    /// The NVIDIA kernel driver is loaded (probed once at start).
-    nvidia: bool,
+    /// The proprietary discrete GPU kernel driver is loaded (probed once at start).
+    vendor_gpu: bool,
     /// Frame counters of all windows that have one.
     pub sync: FrameSync,
     /// Clients whose need for off-screen drawing has to be looked at again.
@@ -129,6 +192,8 @@ pub struct Wm {
     pub raw: Option<Watcher>,
     pub menu: Option<menu::Open>,
     preview: Preview,
+    /// Workareas of the monitors for the edge magnet, reused on every motion of a move.
+    drag_areas: Vec<Rect>,
     /// Open menus and switchers of the shell that manage themselves, and where they opened.
     shell_popups: HashMap<Window, Rect>,
     /// Dock that holds the keyboard right now.
@@ -139,13 +204,38 @@ pub struct Wm {
     hung_dialogs: HungDialogs,
     /// Last published value of root `_NFUA_FULLSCREEN_ACTIVE`.
     fullscreen_active: Option<bool>,
+    /// When Alt+F4 on the desktop last started the Shut Down box (key repeat starts it once).
+    shutdown_dialog_at: Option<Instant>,
+    /// Frame look from the frames settings (corners, button side, title, accent).
+    pub look: FrameLook,
+    /// `_NFUA_WM_RELOAD` arrived: the main loop reads the settings again.
+    pub reload_requested: bool,
+    /// Windows gliding to their geometry (`window_physics`); empty = no frame timer at all.
+    pub physics: PhysicsWorld,
+    /// Geometry changes made now glide (set only around user transitions: snap, maximize, restore,
+    /// window keys, release of a drag).
+    motion: bool,
+    /// Release speed of the drag that is being finished, handed to the spring it starts.
+    throw: Option<(f64, f64)>,
+    /// Pointer samples of the current move, for the release speed.
+    pointer_track: DragVelocity,
+    /// Reused buffers of the frame tick (no allocation per frame).
+    motion_ids: Vec<Window>,
+    settled_ids: Vec<Window>,
+    /// Windows that just opened and may get the pop-in once they turn out to be shown through OpenGL.
+    opening: HashMap<Window, Instant>,
 }
 
 impl Wm {
     pub fn new(x: Ewmh, conf: WmConfig) -> Self {
         let scale = detect_scale_strict(Some(&x.conn), x.screen).max(1.0);
         let depth = x.conn.setup().roots[x.screen].root_depth;
-        let renderer = Renderer::new(&x.conn, depth, Metrics::new(scale, conf.titlebar_height));
+        let look = FrameLook::current();
+        let metrics = Metrics::new(scale, conf.titlebar_height)
+            .with_look(look.button_side, look.corner_radius)
+            .with_style(look.button_style);
+        let mut renderer = Renderer::new(&x.conn, depth, metrics);
+        renderer.reload_theme(look.accent_surfaces);
         let cursors = CursorManager::new(&x.conn, x.screen, scale);
         let screen = x.screen_rect();
         let monitors = x.monitors(screen);
@@ -162,14 +252,24 @@ impl Wm {
             list: Vec::new(), raised: Vec::new(), stacked: Vec::new(), mru: Vec::new(),
             focus: None, showing_desktop: false, hover: None, pressed: None, drag: None,
             queue: VecDeque::new(), struts: Vec::new(),
-            engine, nvidia: crate::config::nvidia_driver_loaded(std::path::Path::new("/")),
+            engine, vendor_gpu: crate::config::vendor_gpu_driver_loaded(std::path::Path::new("/")),
             sync, recheck: HashSet::new(), grips: HashMap::new(),
             memory: Memory::load(memory::path()),
-            keys: Keys::default(), raw: None, menu: None, preview: Preview::default(),
+            keys: Keys::default(), raw: None, menu: None, preview: Preview::default(), drag_areas: Vec::new(),
             shell_popups: HashMap::new(), focused_dock: None,
             app_starting_until: None,
             hung_dialogs: HungDialogs::default(),
             fullscreen_active: None,
+            shutdown_dialog_at: None,
+            physics: PhysicsWorld::new(look.window_physics),
+            look,
+            reload_requested: false,
+            motion: false,
+            throw: None,
+            pointer_track: DragVelocity::default(),
+            motion_ids: Vec::new(),
+            settled_ids: Vec::new(),
+            opening: HashMap::new(),
         }
     }
 
@@ -359,7 +459,7 @@ impl Wm {
             shown: false,
             client_mapped: attrs.map_state != MapState::UNMAPPED,
             ignore_unmaps: 0,
-            grabbed: false, shaped: false, painted: None,
+            grabbed: false, shaped: false, painted: None, rounding: Rounding::default(),
         };
         if !client.can_maximize() {
             client.state.max_h = false;
@@ -402,15 +502,29 @@ impl Wm {
             self.clear_app_starting();
         }
 
+        // A dialog must never map invisibly: bring back the minimized window(s) it belongs to, so
+        // it shows directly above its parent. Unknown / unmanaged parents need nothing: the dialog
+        // stacks as a top-level window on the current desktop.
+        if !self.clients[&win].state.hidden {
+            for p in hidden_ancestors(&self.clients, win) {
+                self.set_state(p, |s| s.hidden = false);
+            }
+        }
         let c = &self.clients[&win];
+        let ancestors = self.ancestors(win);
+        // The dialog of the window in use takes the focus even without a user time (file choosers).
+        let parent_active = self.focus.is_some_and(|f| ancestors.contains(&f));
         let wants_focus = c.kind.takes_focus_on_map()
             && c.focusable()
             && !c.state.hidden
             && c.on_desktop(self.desktop)
-            && self.x.read_user_time(win) != Some(0);
+            && (parent_active || self.x.read_user_time(win) != Some(0));
+        // A dialog whose parent the WM does not know (gone, never mapped) has nothing to ride on:
+        // it stays on top of the stack even without the focus, never hidden behind the active window.
+        let orphan_dialog = c.transient_for.is_some() && ancestors.is_empty();
         if wants_focus {
             self.showing_desktop(false);
-        } else if c.kind.takes_focus_on_map() {
+        } else if c.kind.takes_focus_on_map() && !orphan_dialog {
             self.lower_below_focus(win);
         }
         self.restack();
@@ -418,6 +532,11 @@ impl Wm {
         self.update_fullscreen_active();
         if wants_focus {
             self.set_focus(Some(win));
+        }
+        // Only candidates for redirection can get the pop-in; everybody else simply appears.
+        let c = &self.clients[&win];
+        if self.physics.enabled() && self.may_glide(c) && (c.listed || !c.counters.is_empty()) {
+            self.opening.insert(win, Instant::now());
         }
     }
 
@@ -455,6 +574,17 @@ impl Wm {
             WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT,
             &CreateWindowAux::new(),
         )?;
+        if self.conf.alt_drag && !c.kind.is_shell() {
+            // On the frame, an ancestor of the client: wins over the client's own click grabs.
+            // Synchronous, so a press the WM does not want goes back to the client untouched.
+            let mask = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
+            for m in alt_drag_modifiers() {
+                let _ = conn.grab_button(
+                    false, c.frame, mask, GrabMode::SYNC, GrabMode::ASYNC, x11rb::NONE, x11rb::NONE,
+                    ButtonIndex::M1, m,
+                );
+            }
+        }
         // If the WM ever dies, the server itself hands every client in the save-set back to the root.
         conn.change_save_set(SetMode::INSERT, c.win)?;
         conn.configure_window(c.win, &ConfigureWindowAux::new().border_width(0))?;
@@ -463,6 +593,8 @@ impl Wm {
     }
 
     pub fn unmanage(&mut self, win: Window, how: Leave) {
+        self.physics.cancel(win);
+        self.opening.remove(&win);
         self.remember(win);
         self.drop_redirect(win);
         self.hung_dialogs.dismiss(win);
@@ -771,9 +903,11 @@ impl Wm {
     /// Bring the server in line with [`Self::target`]. `force` also re-sends unchanged values.
     pub fn apply_geometry(&mut self, win: Window, force: bool) {
         let Some(c) = self.clients.get(&win) else { return };
-        let (outer, e) = self.target(c);
+        let (goal, e) = self.target(c);
         let (old, old_e) = (c.outer, c.extents);
         let (frame, title) = (c.frame, c.title);
+        let outer = self.motion_frame(win, goal).unwrap_or(goal);
+        let gliding = self.physics.contains(win);
         let moved = force || (outer.x, outer.y) != (old.x, old.y);
         let resized = force || (outer.w, outer.h) != (old.w, old.h) || e != old_e;
         let redecorated = force || (e == Extents::NONE) != (old_e == Extents::NONE);
@@ -817,25 +951,37 @@ impl Wm {
             let v = [e.left as u32, e.right as u32, e.top as u32, e.bottom as u32];
             self.x.set_cardinals(win, self.x.atoms._NET_FRAME_EXTENTS, &v);
         }
+        let was_borderless_fs = self.clients.get(&win).is_some_and(|c| self.is_borderless_fullscreen(c));
         if let Some(c) = self.clients.get_mut(&win) {
             c.outer = outer;
             c.extents = e;
             let inner = c.inner_in_frame();
-            if let Some(r) = c.redirect.as_mut() {
+            // A pure move keeps the client's place inside the frame: the back window stays as it is.
+            if let Some(r) = c.redirect.as_mut().filter(|_| resized) {
                 r.placed(&self.x.conn, inner, Instant::now());
             }
-            if c.listed || !c.counters.is_empty() {
+            // Looking again asks the server about every child (round trips): never on each tick of a
+            // move the user drags, end_drag does it once.
+            // A glide asks once, when it comes to rest (see `motion_done`).
+            let candidate = (c.listed || !c.counters.is_empty()) && !gliding;
+            if candidate && (resized || !user_moving(self.drag.as_ref(), win)) {
                 self.recheck.insert(win);
             }
-            if c.snap.is_some() {
+            if c.snap.is_some() && !gliding {
                 self.write_restore(win);
             }
+        }
+        let now_borderless_fs = self.clients.get(&win).is_some_and(|c| self.is_borderless_fullscreen(c));
+        if was_borderless_fs != now_borderless_fs {
+            self.update_fullscreen_active();
+            self.restack();
         }
         self.update_grip(win);
         if resized {
             self.update_title(win);
-            self.update_shape(win);
         }
+        // Also without a size change: snapping or maximizing may keep the size and still square it.
+        self.update_shape(win);
         if redecorated {
             self.update_border(win);
         }
@@ -873,12 +1019,15 @@ impl Wm {
         let mut f = if unsnap { Rect { x: c.outer.x, y: c.outer.y, ..c.inner() } } else { c.float };
         let held = s.fullscreen || (c.snap.is_some() && !unsnap);
         let (free_x, free_y) = (!held && !s.max_h, !held && !s.max_v);
+        // While the user drags the window, its own position requests (games that keep re-asserting
+        // where they think they are) must not yank it back: the pointer wins.
+        let placed = !user_moving(self.drag.as_ref(), win);
         let pos = |v: Option<i32>| v.unwrap_or(0).clamp(-geom::MAX_DIM, geom::MAX_DIM);
         let (fx, fy) = frame_origin(pos(req.x), pos(req.y), gravity, e);
-        if let (Some(_), true) = (req.x, free_x) {
+        if let (Some(_), true) = (req.x, free_x && placed) {
             f.x = fx;
         }
-        if let (Some(_), true) = (req.y, free_y) {
+        if let (Some(_), true) = (req.y, free_y && placed) {
             f.y = fy;
         }
         if let (Some(w), true) = (req.w, free_x) {
@@ -940,8 +1089,16 @@ impl Wm {
         self.update_shape(win);
     }
 
-    fn update_shape(&self, win: Window) {
-        let Some(c) = self.clients.get(&win).filter(|c| c.shaped) else { return };
+    fn update_shape(&mut self, win: Window) {
+        let Some(c) = self.clients.get(&win) else { return };
+        if !c.shaped {
+            return self.update_rounding(win);
+        }
+        if c.rounding.applied.is_some() {
+            // The client's own shape replaces the rounded one below.
+            self.hide_corner_pieces(win);
+        }
+        let Some(c) = self.clients.get(&win) else { return };
         let (conn, e, o) = (&self.x.conn, c.extents, c.outer);
         for kind in [SK::BOUNDING, SK::INPUT] {
             let _ = shape::combine(conn, SO::SET, kind, kind, c.frame, e.left as i16, e.top as i16, win);
@@ -961,6 +1118,67 @@ impl Wm {
         }
     }
 
+    /// Size and radius the frame of `c` should be rounded with, `None` for the plain rectangle:
+    /// no radius set, a client with its own shape, maximized, fullscreen or snapped / tiled.
+    pub fn rounding_for(&self, c: &Client) -> Option<(i32, i32, i32)> {
+        let floating = c.snap.is_none() && !c.state.max_h && !c.state.max_v && !c.state.fullscreen && !c.shaped;
+        let r = self.renderer.metrics.corner_radius_for((c.outer.w, c.outer.h), c.extents, floating);
+        (r > 0).then_some((c.outer.w, c.outer.h, r))
+    }
+
+    /// Bring the frame's bounding shape and corner pieces in line with [`Self::rounding_for`].
+    /// Nothing is sent while it is already right (every move of a drag comes through here).
+    fn update_rounding(&mut self, win: Window) {
+        let Some(c) = self.clients.get(&win) else { return };
+        let want = self.rounding_for(c);
+        if c.rounding.applied == want {
+            return;
+        }
+        let Some((w, h, r)) = want else {
+            let _ = shape::mask(&self.x.conn, SO::SET, SK::BOUNDING, c.frame, 0, 0, x11rb::NONE);
+            return self.hide_corner_pieces(win);
+        };
+        let rects: Vec<Rectangle> = frame::squircle_shape(w, h, r).into_iter().map(x_rect).collect();
+        let (frame_win, border) = (c.frame, self.renderer.metrics.border.min(c.extents.left).max(1));
+        let colour = frame::pixel(self.renderer.palette.border(c.state.focused));
+        let mut pieces = c.rounding.pieces;
+        let conn = &self.x.conn;
+        let _ = shape::rectangles(conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, frame_win, 0, 0, &rects);
+        for (i, corner) in Corner::ALL.into_iter().enumerate() {
+            if pieces[i] == x11rb::NONE {
+                let Ok(id) = conn.generate_id() else { continue };
+                let made = conn.create_window(
+                    x11rb::COPY_DEPTH_FROM_PARENT, id, frame_win, 0, 0, 1, 1, 0,
+                    WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT,
+                    &CreateWindowAux::new().background_pixel(colour),
+                );
+                if made.is_err() {
+                    continue;
+                }
+                pieces[i] = id;
+            }
+            let (x, y) = corner.origin(w, h, r);
+            let aux = ConfigureWindowAux::new().x(x).y(y).width(r as u32).height(r as u32).stack_mode(StackMode::ABOVE);
+            let _ = conn.configure_window(pieces[i], &aux);
+            let band: Vec<Rectangle> = frame::squircle_corner_band(corner, r, border).into_iter().map(x_rect).collect();
+            let _ = shape::rectangles(conn, SO::SET, SK::BOUNDING, ClipOrdering::UNSORTED, pieces[i], 0, 0, &band);
+            let _ = conn.change_window_attributes(pieces[i], &ChangeWindowAttributesAux::new().background_pixel(colour));
+            let _ = conn.map_window(pieces[i]);
+            let _ = conn.clear_area(false, pieces[i], 0, 0, 0, 0);
+        }
+        if let Some(c) = self.clients.get_mut(&win) {
+            c.rounding = Rounding { pieces, applied: want };
+        }
+    }
+
+    fn hide_corner_pieces(&mut self, win: Window) {
+        let Some(c) = self.clients.get_mut(&win) else { return };
+        for p in c.rounding.pieces.into_iter().filter(|&p| p != x11rb::NONE) {
+            let _ = self.x.conn.unmap_window(p);
+        }
+        c.rounding.applied = None;
+    }
+
     // -----------------------------------------------------------------------------------------
     // Painting
     // -----------------------------------------------------------------------------------------
@@ -974,7 +1192,10 @@ impl Wm {
             w,
             h,
             text: frame::format_title(&c.name, hung),
-            icon: c.icon.clone(),
+            icon: c.icon.clone().filter(|_| self.look.show_icon),
+            side: self.renderer.metrics.side,
+            style: self.renderer.metrics.style,
+            align: self.look.title_align,
             active: c.state.focused,
             hung,
             maximized: c.state.maximized(),
@@ -1004,6 +1225,14 @@ impl Wm {
         if c.extents != Extents::NONE {
             let _ = self.x.conn.clear_area(false, c.frame, 0, 0, 0, 0);
         }
+        if c.rounding.applied.is_some() {
+            let colour = frame::pixel(self.renderer.palette.border(c.state.focused));
+            let aux = ChangeWindowAttributesAux::new().background_pixel(colour);
+            for p in c.rounding.pieces.into_iter().filter(|&p| p != x11rb::NONE) {
+                let _ = self.x.conn.change_window_attributes(p, &aux);
+                let _ = self.x.conn.clear_area(false, p, 0, 0, 0, 0);
+            }
+        }
     }
 
     /// Theme, font or title height changed.
@@ -1032,16 +1261,7 @@ impl Wm {
     // -----------------------------------------------------------------------------------------
 
     fn ancestors(&self, win: Window) -> Vec<Window> {
-        let mut out = Vec::new();
-        let mut cur = win;
-        while let Some(p) = self.clients.get(&cur).and_then(|c| c.transient_for) {
-            if p == win || out.contains(&p) || !self.clients.contains_key(&p) {
-                break;
-            }
-            out.push(p);
-            cur = p;
-        }
-        out
+        transient_ancestors(&self.clients, win)
     }
 
     /// A fullscreen window covers docks unless another window or the shell is being used on the same
@@ -1133,7 +1353,11 @@ impl Wm {
             .raised
             .iter()
             .filter_map(|w| self.clients.get(w))
-            .map(|c| stack::Item { win: c.win, layer: c.layer(self.fullscreen_on_top(c)), parent: c.transient_for })
+            .map(|c| stack::Item {
+                win: c.win,
+                layer: c.layer(self.is_borderless_fullscreen(c), self.fullscreen_on_top(c)),
+                parent: c.transient_for,
+            })
             .collect();
         let new = stack::order(&items);
         if new == self.stacked {
@@ -1336,9 +1560,11 @@ impl Wm {
     }
 
     pub fn toggle_maximize(&mut self, win: Window) {
-        self.set_state(win, |s| {
-            let on = !s.maximized();
-            (s.max_h, s.max_v) = (on, on);
+        self.with_motion(None, |wm| {
+            wm.set_state(win, |s| {
+                let on = !s.maximized();
+                (s.max_h, s.max_v) = (on, on);
+            });
         });
     }
 
@@ -1560,7 +1786,10 @@ impl Wm {
                 .rev()
                 .filter_map(|w| self.clients.get(w))
                 .filter(|o| o.shown && o.kind.framed() && !self.ancestors(o.win).contains(&win))
-                .find(|o| o.layer(true) <= c.layer(true))
+                .find(|o| {
+                    o.layer(self.is_borderless_fullscreen(o), true)
+                        <= c.layer(self.is_borderless_fullscreen(c), true)
+                })
                 .is_none_or(|o| o.win == win)
         };
         let want = c.kind.takes_focus_on_click() && !(self.focus == Some(win) && on_top());
@@ -1613,47 +1842,55 @@ impl Wm {
     pub fn begin_drag(&mut self, win: Window, op: DragOp, at: (i32, i32), button: Option<u8>) {
         let Some(c) = self.clients.get(&win) else { return };
         let allowed = match op {
-            DragOp::Move => !c.state.fullscreen && !c.kind.is_shell(),
+            DragOp::Move => may_move(c),
             DragOp::Resize(_) => !c.state.fullscreen && !c.state.maximized() && c.can_resize(),
         };
         if !allowed || self.drag.is_some() {
             return;
         }
-        let origin = c.float;
         let cursor = match op {
             DragOp::Move => x11rb::NONE,
             DragOp::Resize(e) => self.cursors.cursor_id(&self.x.conn, frame::edge_cursor(e)),
         };
         let conn = &self.x.conn;
         let mask = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
-        let status = conn
+        let grab = conn
             .grab_pointer(
                 false, self.x.root, mask, GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, cursor, CURRENT_TIME,
             )
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .map(|r| r.status);
+            .ok();
+        // Asked together with the grab: one round trip before the drag starts, not two.
+        let button = button.filter(|b| (1..=5).contains(b));
+        let pointer = button.and_then(|_| conn.query_pointer(self.x.root).ok());
+        let status = grab.and_then(|c| c.reply().ok()).map(|r| r.status);
         if status != Some(GrabStatus::SUCCESS) {
             return;
         }
         // The button can be up again by the time a client's request arrives: never stick to the pointer.
-        if let Some(b) = button.filter(|b| (1..=5).contains(b)) {
-            let held = conn
-                .query_pointer(self.x.root)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some_and(|p| u16::from(p.mask) & (0x80 << b) != 0);
+        let reply = pointer.and_then(|c| c.reply().ok());
+        if let Some(b) = button {
+            let held = reply.is_some_and(|p| u16::from(p.mask) & (0x80 << b) != 0);
             if !held {
                 let _ = conn.ungrab_pointer(CURRENT_TIME);
                 return;
             }
         }
-        self.drag = Some(Drag { win, op, start: at, origin, began: false, target: None, magnet: Magnet::default() });
+        // Grabbed mid-flight: it stops right where it is, so the pointer takes it from there.
+        let resume = self.stop_motion_for_drag(win);
+        let Some(origin) = self.clients.get(&win).map(|c| c.float) else {
+            let _ = self.x.conn.ungrab_pointer(CURRENT_TIME);
+            return;
+        };
+        self.pointer_track.clear();
+        self.drag = Some(Drag { resume, ..Drag::new(win, op, at, origin) });
     }
 
     pub fn drag_motion(&mut self, x: i32, y: i32) {
         let Some(mut d) = self.drag else { return };
         let Some(c) = self.clients.get(&d.win) else { return };
+        if d.op == DragOp::Move && self.physics.enabled() {
+            self.pointer_track.push(x, y, Instant::now());
+        }
         let threshold = (4.0 * self.renderer.metrics.scale) as i32;
         if !d.began {
             if (x - d.start.0).abs() < threshold && (y - d.start.1).abs() < threshold {
@@ -1699,20 +1936,37 @@ impl Wm {
                 }
                 if c.is_normal() {
                     let (w, h) = m.extents(c.decorated(), false).outer_size(r.w, r.h);
-                    let areas: Vec<Rect> = self.monitors.iter().map(|&a| self.workarea_in(a)).collect();
+                    // A reused buffer: nothing is allocated per motion.
+                    let mut areas = std::mem::take(&mut self.drag_areas);
+                    areas.clear();
+                    areas.extend(self.monitors.iter().map(|&a| self.workarea_in(a)));
                     r.x = d.magnet.pull(Rect { w, h, ..r }, &areas, m.px(self.conf.edge_magnet_px));
+                    self.drag_areas = areas;
                 }
                 r
             }
             DragOp::Resize(e) => e.apply(d.origin, dx, dy, &c.hints, m.min_client(c.decorated())),
         };
         let target = if d.op == DragOp::Move { self.snap_target(c, x, y) } else { None };
-        if let Some(c) = self.clients.get_mut(&d.win) {
-            c.float = next;
+        // The same geometry again (pointer jitter inside a clamp or the magnet): nothing to send, and
+        // the pace is left for the next real change.
+        if next != c.float || d.pending {
+            if let Some(c) = self.clients.get_mut(&d.win) {
+                c.float = next;
+            }
+            // The first geometry goes out at once, then one per pace; a held-back one goes out from the
+            // main loop when its pace is over, or on release.
+            let now = Instant::now();
+            let apply = d.may_apply(now);
+            if apply {
+                self.apply_geometry(d.win, false);
+            }
+            d.note_geometry(now, apply);
         }
-        self.apply_geometry(d.win, false);
-        self.drag = Some(Drag { target, ..d });
-        if target != d.target {
+        let old_target = d.target;
+        d.target = target;
+        self.drag = Some(d);
+        if target != old_target {
             self.show_preview(d.win, target, x, y);
         }
     }
@@ -1735,36 +1989,122 @@ impl Wm {
             Target::Maximize => wa,
             Target::Zone(z) => z.fit(wa, &c.hints, c.extents),
         };
-        let accent = theme::hex_to_rgb(&theme::current_theme().accent).unwrap_or(self.renderer.palette.border_active);
-        self.preview.show(&self.x.conn, self.x.root, r, self.renderer.metrics.scale, frame::pixel(accent));
+        // The theme file is read once per drag, not on every zone the pointer crosses.
+        let cached = self.drag.and_then(|d| d.accent);
+        let accent = cached.unwrap_or_else(|| {
+            let rgb = theme::hex_to_rgb(&theme::current_theme().accent);
+            frame::pixel(rgb.unwrap_or(self.renderer.palette.border_active))
+        });
+        if let Some(d) = self.drag.as_mut() {
+            d.accent = Some(accent);
+        }
+        self.preview.show(&self.x.conn, self.x.root, r, self.renderer.metrics.scale, accent);
     }
 
-    /// Stop dragging; the window stays where it is.
+    /// How long the main loop may sleep before a held-back move or resize is due.
+    pub fn next_drag_wait_ms(&self) -> Option<i32> {
+        self.drag.and_then(|d| d.wait_ms(Instant::now()))
+    }
+
+    /// Send the held-back move or resize once its pace is over, so the window lands exactly under
+    /// the pointer the moment the mouse stops.
+    pub fn flush_pending_drag(&mut self) {
+        let Some(mut d) = self.drag else { return };
+        let now = Instant::now();
+        if d.pending && d.may_apply(now) {
+            self.apply_geometry(d.win, false);
+            // The poll timeout fired with no event behind it: nothing else flushes this request.
+            let _ = self.x.conn.flush();
+            d.note_geometry(now, true);
+            self.drag = Some(d);
+        }
+    }
+
+    /// Send a held-back move or resize now, whatever the pace says, and flush: what the control
+    /// socket reports (`--status`) is then what the server shows.
+    pub fn commit_pending_drag(&mut self) {
+        let Some(mut d) = self.drag.filter(|d| d.pending) else { return };
+        let now = Instant::now();
+        self.apply_geometry(d.win, false);
+        d.note_geometry(now, true);
+        self.drag = Some(d);
+        let _ = self.x.conn.flush();
+    }
+
+    /// Stop dragging; the window stays where it is (with the held-back move or resize sent first,
+    /// whatever the pace says, so the window lands exactly at the pointer).
     pub fn end_drag(&mut self) {
-        if self.drag.take().is_some() {
+        if let Some(d) = self.drag.filter(|d| d.pending) {
+            self.apply_geometry(d.win, false);
+        }
+        if let Some(d) = self.drag.take() {
             self.preview.hide(&self.x.conn);
             let _ = self.x.conn.ungrab_pointer(CURRENT_TIME);
+            // Skipped on every move tick: whether the window now covers a monitor, once.
+            if self.clients.get(&d.win).is_some_and(|c| c.listed || !c.counters.is_empty()) {
+                self.recheck.insert(d.win);
+            }
         }
     }
 
     /// The button was released: stop dragging and fill the snap zone under the pointer, if any.
     pub fn finish_drag(&mut self, x: i32, y: i32) {
         let drag = self.drag;
+        // Measured before anything else moves: how fast the pointer went as the button came up.
+        let velocity = drag
+            .filter(|d| d.op == DragOp::Move && self.physics.enabled())
+            .map_or((0.0, 0.0), |_| self.pointer_track.velocity(Instant::now()));
+        self.pointer_track.clear();
         self.end_drag();
-        let Some(d) = drag.filter(|d| d.began) else { return };
-        let Some(target) = d.target else { return self.remember(d.win) };
+        let Some(d) = drag else { return };
+        if !d.began {
+            // A plain click on a window that was gliding: it glides on.
+            if let Some(float) = d.resume {
+                if let Some(c) = self.clients.get_mut(&d.win) {
+                    c.float = float;
+                }
+                self.with_motion(None, |wm| wm.apply_geometry(d.win, false));
+            }
+            return;
+        }
+        let Some(target) = d.target else {
+            if d.op == DragOp::Move {
+                self.glide(d.win, velocity);
+            }
+            return self.remember(d.win);
+        };
         let monitor = self.monitor_of(Rect::new(x, y, 1, 1));
         // Un-snapping later gives back the geometry from before this drag.
         if let Some(c) = self.clients.get_mut(&d.win) {
             c.float = d.origin;
         }
-        match target {
-            Target::Zone(z) => self.snap_to(d.win, z, monitor),
+        // The zone fills with the speed of the throw that brought the window there.
+        let throw = physics::is_throw(velocity).then_some(velocity);
+        self.with_motion(throw, |wm| match target {
+            Target::Zone(z) => wm.snap_to(d.win, z, monitor),
             Target::Maximize => {
-                self.move_float(d.win, monitor);
-                self.set_state(d.win, |s| (s.max_h, s.max_v) = (true, true));
+                wm.move_float(d.win, monitor);
+                wm.set_state(d.win, |s| (s.max_h, s.max_v) = (true, true));
             }
+        });
+    }
+
+    /// `elastic`: a window flicked free carries on a little with friction and bounces softly off the
+    /// workarea edges; it always comes to rest fully inside the workarea (when it fits).
+    fn glide(&mut self, win: Window, velocity: (f64, f64)) {
+        if self.physics.mode() != PhysicsMode::Elastic || !physics::is_throw(velocity) {
+            return;
         }
+        let Some(c) = self.clients.get(&win).filter(|c| self.may_glide(c)) else { return };
+        if c.snap.is_some() || c.state.maximized() {
+            return;
+        }
+        let area = self.workarea_of(c.outer);
+        let to = physics::glide_target(c.outer, velocity, area);
+        if let Some(c) = self.clients.get_mut(&win) {
+            (c.float.x, c.float.y) = (to.x, to.y);
+        }
+        self.with_motion(Some(velocity), |wm| wm.apply_geometry(win, false));
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1791,6 +2131,10 @@ impl Wm {
 
     /// Fill `zone` of `monitor`, remembering the floating geometry.
     pub fn snap_to(&mut self, win: Window, zone: Zone, monitor: usize) {
+        self.with_motion(None, |wm| wm.snap_to_now(win, zone, monitor));
+    }
+
+    fn snap_to_now(&mut self, win: Window, zone: Zone, monitor: usize) {
         if !self.clients.get(&win).is_some_and(Client::can_snap) {
             return;
         }
@@ -1806,6 +2150,10 @@ impl Wm {
 
     /// Back to the floating geometry from maximized or snapped.
     pub fn restore(&mut self, win: Window) {
+        self.with_motion(None, |wm| wm.restore_now(win));
+    }
+
+    fn restore_now(&mut self, win: Window) {
         if let Some(c) = self.clients.get_mut(&win).filter(|c| !c.state.fullscreen) {
             c.snap = None;
             self.set_state(win, |s| (s.max_h, s.max_v) = (false, false));
@@ -1815,6 +2163,10 @@ impl Wm {
     }
 
     fn snap_key(&mut self, win: Window, dir: Dir) {
+        self.with_motion(None, |wm| wm.snap_key_now(win, dir));
+    }
+
+    fn snap_key_now(&mut self, win: Window, dir: Dir) {
         let Some(c) = self.clients.get(&win).filter(|c| c.kind.framed() && !c.state.fullscreen) else { return };
         match snap::step(c.place(), dir) {
             Step::Nothing => {}
@@ -1836,8 +2188,40 @@ impl Wm {
         }
     }
 
+    /// Super+Shift+Left/Right: carry `win` to the monitor `delta` places away (left to right,
+    /// wrapping). The floating geometry keeps its place and size relative to the workarea, clamped
+    /// into the new one; a maximized, snapped or fullscreen window takes that state along, since its
+    /// frame follows the monitor of the floating geometry.
+    pub fn move_to_monitor(&mut self, win: Window, delta: i32) {
+        self.with_motion(None, |wm| wm.move_to_monitor_now(win, delta));
+    }
+
+    fn move_to_monitor_now(&mut self, win: Window, delta: i32) {
+        let Some(c) = self.clients.get(&win).filter(|c| c.kind.framed()) else { return };
+        let Some((_, to)) = geom::monitor_step(&self.monitors, c.outer, delta) else { return };
+        let e = self.renderer.metrics.extents(c.decorated(), false);
+        let (w, h) = e.outer_size(c.float.w, c.float.h);
+        let outer = Rect::new(c.float.x, c.float.y, w, h);
+        let from_area = self.workarea_of(outer);
+        let to_area = self.workarea_in(self.monitors[to]);
+        if self.monitor_of(outer) == to && self.monitor_of(c.outer) == to {
+            return;
+        }
+        let normal = c.is_normal();
+        let o = geom::transfer_rect(outer, from_area, to_area);
+        let (iw, ih) = if (o.w, o.h) == (w, h) { (c.float.w, c.float.h) } else { e.inner_size(o.w, o.h) };
+        if let Some(c) = self.clients.get_mut(&win) {
+            c.float = Rect::new(o.x, o.y, iw, ih);
+        }
+        self.apply_geometry(win, false);
+        self.write_restore(win);
+        if normal {
+            self.remember(win);
+        }
+    }
+
     pub fn run_key(&mut self, action: Action) {
-        let win = self.focus.filter(|w| self.clients.get(w).is_some_and(|c| !c.kind.is_shell()));
+        let win = key_target(self.focus, &self.clients);
         match (action, win) {
             (Action::ShowDesktop, _) => self.showing_desktop(!self.showing_desktop),
             (Action::Desktop(n), _) => {
@@ -1846,13 +2230,29 @@ impl Wm {
                 }
             }
             (Action::Close, Some(w)) => self.close(w),
+            // The desktop, the taskbar or nothing has the keyboard: ask how to leave instead.
+            (Action::Close, None) => self.open_shutdown_dialog(),
             (Action::Snap(dir), Some(w)) => self.snap_key(w, dir),
+            (Action::MoveMonitor(delta), Some(w)) => self.move_to_monitor(w, delta),
             (Action::Menu, Some(w)) => {
                 let r = self.clients[&w].inner();
                 self.open_menu(w, (r.x, r.y));
             }
             _ => {}
         }
+    }
+
+    /// Alt+F4 with no window of its own focused: start the Shut Down box, detached and reaped.
+    pub fn open_shutdown_dialog(&mut self) {
+        let now = Instant::now();
+        if self.shutdown_dialog_at.is_some_and(|t| now.duration_since(t) < SHUTDOWN_DIALOG_DEBOUNCE) {
+            return;
+        }
+        self.shutdown_dialog_at = Some(now);
+        // The key that got us here may still hold the keyboard the new window needs.
+        let _ = self.x.conn.ungrab_keyboard(CURRENT_TIME);
+        let _ = self.x.conn.flush();
+        launch_shutdown_dialog();
     }
 
     pub fn open_menu(&mut self, win: Window, at: (i32, i32)) {
@@ -1956,7 +2356,13 @@ impl Wm {
 
     /// An undecorated window exactly as large as its monitor: a game in borderless mode.
     fn covers_monitor(&self, c: &Client) -> bool {
-        !c.decorated() && self.monitors.contains(&c.outer)
+        covers_monitor_on(c, &self.monitors)
+    }
+
+    /// Undecorated normal window sized to fill a whole monitor (borderless fullscreen games that
+    /// omit `_NET_WM_STATE_FULLSCREEN`, e.g. SDL2 borderless windowed mode).
+    fn is_borderless_fullscreen(&self, c: &Client) -> bool {
+        is_borderless_fullscreen_on(c, &self.monitors)
     }
 
     /// `None` = direct drawing. Otherwise the embedded children that fill the client.
@@ -1990,13 +2396,14 @@ impl Wm {
                 continue;
             };
             let new = if c.redirect.is_none() {
-                let copy_first = self.conf.prefers_copy(&c.instance, &c.class, self.nvidia);
+                let copy_first = self.conf.prefers_copy(&c.instance, &c.class, self.vendor_gpu);
                 self.engine.engage(
                     &self.x, win, c.frame, c.inner_in_frame(), self.sync.state(win), Instant::now(), copy_first,
                 )
             } else {
                 None
             };
+            let engaged = new.is_some();
             if let Some(c) = self.clients.get_mut(&win) {
                 c.redirect = new.or(c.redirect.take());
                 if let Some(r) = c.redirect.as_mut() {
@@ -2006,6 +2413,34 @@ impl Wm {
                     }
                 }
             }
+            if engaged {
+                self.pop_in(win);
+            }
+        }
+    }
+
+    /// The open pop-in (scale 0.94 to 1 and a fade) of a window that just opened and is now shown
+    /// through OpenGL. Every other window, and every window once it has been open for a moment, simply
+    /// shows: nothing here ever holds back a frame or starts a timer for them.
+    fn pop_in(&mut self, win: Window) {
+        let now = Instant::now();
+        self.opening.retain(|_, at| now.saturating_duration_since(*at) < Duration::from_secs(1));
+        if self.opening.remove(&win).is_none() {
+            return;
+        }
+        let Some(c) = self.clients.get(&win).filter(|c| self.may_glide(c)) else { return };
+        if c.redirect.as_ref().and_then(|r| r.backend()) != Some(composite::Backend::Glx) {
+            return;
+        }
+        if self.physics.appear(win, c.outer, now) {
+            self.show_appearance(win, Appearance::at(0.0));
+        }
+    }
+
+    /// Draw a window shown through OpenGL at `a` (a no-op for every other window).
+    fn show_appearance(&mut self, win: Window, a: Appearance) {
+        if let Some(r) = self.clients.get_mut(&win).and_then(|c| c.redirect.as_mut()) {
+            r.set_appearance(&self.x.conn, a.scale, a.alpha);
         }
     }
 
@@ -2057,6 +2492,7 @@ impl Wm {
             .chain(self.memory.due())
             .chain(self.sync.due())
             .chain(self.app_starting_until)
+            .chain(self.physics.next_frame())
             .min()
     }
 
@@ -2068,6 +2504,9 @@ impl Wm {
     pub fn tick(&mut self, now: Instant) {
         if self.app_starting_until.is_some_and(|u| u <= now) {
             self.clear_app_starting();
+        }
+        if self.physics.next_frame().is_some_and(|t| t <= now) {
+            self.motion_tick(now);
         }
         let mut hung = Vec::new();
         for c in self.clients.values_mut() {
@@ -2089,6 +2528,131 @@ impl Wm {
     }
 
     // -----------------------------------------------------------------------------------------
+    // Window physics
+    // -----------------------------------------------------------------------------------------
+
+    /// Run `f` with geometry changes gliding (when `window_physics` is on). `throw` is the release
+    /// speed of a drag for the spring that starts.
+    fn with_motion<R>(&mut self, throw: Option<(f64, f64)>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let was = std::mem::replace(&mut self.motion, self.physics.enabled());
+        self.throw = throw;
+        let r = f(self);
+        self.motion = was;
+        self.throw = None;
+        r
+    }
+
+    /// Whether a window may glide at all: a framed, shown, non-fullscreen client that the user does not
+    /// hold. Fullscreen windows, the desktop, docks and anything unmanaged (menus, tooltips, the start
+    /// menu) are always placed at once.
+    fn may_glide(&self, c: &Client) -> bool {
+        c.kind.framed()
+            && !c.kind.is_shell()
+            && !c.state.fullscreen
+            && !c.state.hidden
+            && c.shown
+            && !self.is_borderless_fullscreen(c)
+            && self.drag.is_none_or(|d| d.win != c.win)
+    }
+
+    /// The frame to show now on the way to `goal`, or `None` = straight to `goal`. Starts a glide for a
+    /// user transition ([`Self::with_motion`]), moves the target of one in flight, or stops it for
+    /// good when the window may no longer glide (fullscreen, minimized, grabbed).
+    fn motion_frame(&mut self, win: Window, goal: Rect) -> Option<Rect> {
+        let c = self.clients.get(&win)?;
+        let may = self.may_glide(c);
+        if self.physics.contains(win) {
+            if !may {
+                self.physics.cancel(win);
+                self.show_appearance(win, Appearance::SHOWN);
+                return None;
+            }
+            if !self.motion && self.physics.only_appearing(win) {
+                self.physics.place(win, goal);
+                return None;
+            }
+            self.physics.retarget(win, goal);
+            return self.physics.current(win);
+        }
+        let from = c.outer;
+        if !self.motion || !may || from.w <= 0 || from.h <= 0 || from == goal {
+            return None;
+        }
+        if !self.physics.animate(win, from, goal, self.throw.take(), Instant::now()) {
+            return None;
+        }
+        // Soft bounce instead of a frame that swings past the screen edge.
+        let area = self.workarea_of(goal);
+        self.physics.set_bounds(win, Some(area));
+        self.physics.current(win)
+    }
+
+    /// One frame of every glide: move the frames, and finish the ones that came to rest exactly on
+    /// their geometry (with the work a glide skips on every frame: restore rect, redirect check).
+    pub fn motion_tick(&mut self, now: Instant) {
+        let mut settled = std::mem::take(&mut self.settled_ids);
+        let mut moving = std::mem::take(&mut self.motion_ids);
+        settled.clear();
+        moving.clear();
+        self.physics.step(now, &mut settled);
+        moving.extend(self.clients.keys().copied().filter(|w| self.physics.contains(*w)));
+        for &w in &moving {
+            self.apply_geometry(w, false);
+            if let Some(a) = self.physics.body(w).filter(|b| b.appear.is_some()).map(physics::Body::appearance) {
+                self.show_appearance(w, a);
+            }
+        }
+        for &w in &settled {
+            self.motion_done(w);
+        }
+        self.settled_ids = settled;
+        self.motion_ids = moving;
+    }
+
+    /// A glide ended (came to rest or was cut short): exact geometry and the deferred work.
+    fn motion_done(&mut self, win: Window) {
+        self.physics.cancel(win);
+        self.show_appearance(win, Appearance::SHOWN);
+        self.apply_geometry(win, false);
+        let Some(c) = self.clients.get(&win) else { return };
+        if c.listed || !c.counters.is_empty() {
+            self.recheck.insert(win);
+        }
+        if c.snap.is_some() {
+            self.write_restore(win);
+        }
+    }
+
+    /// Stop a glide because the user grabbed the window: a floating window stays exactly where it is
+    /// shown (its floating geometry becomes that frame). Returns the floating geometry from before.
+    fn stop_motion_for_drag(&mut self, win: Window) -> Option<Rect> {
+        let at = self.physics.cancel(win)?;
+        self.show_appearance(win, Appearance::SHOWN);
+        let c = self.clients.get_mut(&win)?;
+        let before = c.float;
+        if c.snap.is_none() && !c.state.maximized() {
+            let (w, h) = c.extents.inner_size(at.w, at.h);
+            c.float = Rect::new(at.x, at.y, w.max(1), h.max(1));
+        }
+        self.apply_geometry(win, false);
+        Some(before)
+    }
+
+    /// The `window_physics` setting changed; switching off puts every gliding window in place now.
+    pub fn set_physics(&mut self, mode: PhysicsMode) {
+        if mode == self.physics.mode() {
+            return;
+        }
+        let mut ended = std::mem::take(&mut self.settled_ids);
+        ended.clear();
+        self.physics.set_mode(mode, &mut ended);
+        for &w in &ended {
+            self.motion_done(w);
+        }
+        self.settled_ids = ended;
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Configuration
     // -----------------------------------------------------------------------------------------
 
@@ -2099,7 +2663,7 @@ impl Wm {
         let old = std::mem::replace(&mut self.conf, conf);
         if old.titlebar_height != self.conf.titlebar_height {
             let scale = self.renderer.metrics.scale;
-            self.renderer.set_metrics(Metrics::new(scale, self.conf.titlebar_height));
+            self.renderer.set_metrics(self.metrics_at(scale));
             self.refit_all();
         }
         self.apply_inputs(
@@ -2122,13 +2686,47 @@ impl Wm {
         self.recheck.extend(&self.list);
     }
 
+    /// Decoration sizes at `scale` with the title height and the frame look of the settings.
+    fn metrics_at(&self, scale: f32) -> Metrics {
+        Metrics::new(scale, self.conf.titlebar_height)
+            .with_look(self.look.button_side, self.look.corner_radius)
+            .with_style(self.look.button_style)
+    }
+
+    /// Read the frame look and the theme again and show them on every frame at once: corner shapes,
+    /// button side, title placement, colours. Returns whether the frame look changed.
+    pub fn reload_look(&mut self) -> bool {
+        self.reload_requested = false;
+        self.apply_look(FrameLook::current())
+    }
+
+    /// Show `look` on every frame (theme colours are read again in any case).
+    pub fn apply_look(&mut self, look: FrameLook) -> bool {
+        let changed = look != self.look;
+        self.look = look;
+        self.set_physics(look.window_physics);
+        let metrics = self.metrics_at(self.renderer.metrics.scale);
+        if metrics != self.renderer.metrics {
+            self.renderer.set_metrics(metrics);
+            // Hover and press point at buttons that may sit elsewhere now.
+            self.hover = None;
+            self.pressed = None;
+        }
+        self.renderer.reload_theme(look.accent_surfaces);
+        self.repaint_all();
+        for w in self.list.clone() {
+            self.update_shape(w);
+        }
+        changed
+    }
+
     /// The display scale changed: new decoration sizes, icons and cursors.
     pub fn set_scale(&mut self, scale: f32) {
         let scale = scale.max(1.0);
         if scale == self.renderer.metrics.scale {
             return;
         }
-        self.renderer.set_metrics(Metrics::new(scale, self.conf.titlebar_height));
+        self.renderer.set_metrics(self.metrics_at(scale));
         self.cursors.release(&self.x.conn);
         self.cursors = CursorManager::new(&self.x.conn, self.x.screen, scale);
         self.cursors.set_root_arrow(&self.x.conn);
@@ -2148,12 +2746,12 @@ impl Wm {
     /// Whether a non-shell, non-hidden fullscreen client is currently on the active desktop.
     pub fn fullscreen_active(&self) -> bool {
         self.fullscreen_active
-            .unwrap_or_else(|| has_active_fullscreen(&self.clients, self.desktop))
+            .unwrap_or_else(|| has_active_fullscreen(&self.clients, self.desktop, &self.monitors))
     }
 
     /// Publish root `_NFUA_FULLSCREEN_ACTIVE` (`1` or `0`) whenever the fullscreen state changes.
     pub fn update_fullscreen_active(&mut self) {
-        let active = has_active_fullscreen(&self.clients, self.desktop);
+        let active = has_active_fullscreen(&self.clients, self.desktop, &self.monitors);
         if self.fullscreen_active != Some(active) {
             self.fullscreen_active = Some(active);
             self.x
@@ -2163,15 +2761,159 @@ impl Wm {
 }
 
 /// Pure predicate backing root `_NFUA_FULLSCREEN_ACTIVE`: true when any non-shell, non-hidden
-/// client on `desktop` has `state.fullscreen == true`.
-pub fn has_active_fullscreen(clients: &HashMap<Window, Client>, desktop: u32) -> bool {
+/// client on `desktop` has `state.fullscreen == true` or is a borderless normal window covering a
+/// whole monitor.
+pub fn has_active_fullscreen(clients: &HashMap<Window, Client>, desktop: u32, monitors: &[Rect]) -> bool {
     clients.values().any(|c| {
-        !c.kind.is_shell() && !c.state.hidden && c.state.fullscreen && c.on_desktop(desktop)
+        !c.kind.is_shell()
+            && !c.state.hidden
+            && c.on_desktop(desktop)
+            && (c.state.fullscreen || is_borderless_fullscreen_on(c, monitors))
     })
+}
+
+/// An X rectangle from ours.
+fn x_rect(r: Rect) -> Rectangle {
+    Rectangle { x: r.x as i16, y: r.y as i16, width: r.w.max(0) as u16, height: r.h.max(0) as u16 }
 }
 
 pub fn buttons_of(c: &Client) -> Buttons {
     Buttons { minimize: c.can_minimize(), maximize: c.can_maximize() }
+}
+
+/// Managed transient parents of `win`, nearest first. Stops at unknown parents and cycles.
+pub fn transient_ancestors(clients: &HashMap<Window, Client>, win: Window) -> Vec<Window> {
+    let mut out = Vec::new();
+    let mut cur = win;
+    while let Some(p) = clients.get(&cur).and_then(|c| c.transient_for) {
+        if p == win || out.contains(&p) || !clients.contains_key(&p) {
+            break;
+        }
+        out.push(p);
+        cur = p;
+    }
+    out
+}
+
+/// Minimized managed ancestors that would keep the transient `win` from showing.
+pub fn hidden_ancestors(clients: &HashMap<Window, Client>, win: Window) -> Vec<Window> {
+    transient_ancestors(clients, win).into_iter().filter(|p| clients[p].state.hidden).collect()
+}
+
+/// An undecorated window exactly as large as one of `monitors`.
+pub fn covers_monitor_on(c: &Client, monitors: &[Rect]) -> bool {
+    !c.decorated() && monitors.contains(&c.outer)
+}
+
+/// Undecorated normal window that fills a whole monitor: a borderless fullscreen game without
+/// `_NET_WM_STATE_FULLSCREEN`. A smaller undecorated window (windowed borderless) is never one.
+pub fn is_borderless_fullscreen_on(c: &Client, monitors: &[Rect]) -> bool {
+    !c.kind.is_shell() && c.kind == WinType::Normal && !c.state.hidden && covers_monitor_on(c, monitors)
+}
+
+/// Whether the user may drag `c` around: anything but real fullscreen and shell windows. Title-less
+/// and borderless windows included.
+pub fn may_move(c: &Client) -> bool {
+    !c.state.fullscreen && !c.kind.is_shell()
+}
+
+/// The user is moving `win` right now (past the click threshold).
+pub fn user_moving(drag: Option<&Drag>, win: Window) -> bool {
+    drag.is_some_and(|d| d.win == win && d.began && d.op == DragOp::Move)
+}
+
+/// Modifier combinations of the Alt + left drag grab: Alt alone, with Caps Lock and / or Num Lock.
+pub fn alt_drag_modifiers() -> [ModMask; 4] {
+    let (alt, lock, num) = (ModMask::M1, ModMask::LOCK, ModMask::M2);
+    [alt, alt | lock, alt | num, alt | lock | num]
+}
+
+/// A press that starts an Alt + left drag move: button 1 with Alt and no Shift / Ctrl / Super.
+pub fn is_alt_drag_press(state: u16, button: u8) -> bool {
+    let (shift, ctrl, alt, sup) = (
+        u16::from(ModMask::SHIFT),
+        u16::from(ModMask::CONTROL),
+        u16::from(ModMask::M1),
+        u16::from(ModMask::M4),
+    );
+    button == 1 && state & alt != 0 && state & (shift | ctrl | sup) == 0
+}
+
+/// The window keyboard actions work on: the focused client unless it belongs to the shell
+/// (desktop, docks). `None` makes Alt+F4 open the Shut Down box.
+pub fn key_target(focus: Option<Window>, clients: &HashMap<Window, Client>) -> Option<Window> {
+    focus.filter(|w| clients.get(w).is_some_and(|c| !c.kind.is_shell()))
+}
+
+/// Key repeat of a held Alt+F4 starts the box only once.
+const SHUTDOWN_DIALOG_DEBOUNCE: Duration = Duration::from_millis(700);
+
+/// Program that shows the Shut Down box.
+const SHUTDOWN_DIALOG_APP: &str = "nfua-taskbar";
+
+/// Command line of the Shut Down box: `NFUA_WM_SHUTDOWN_CMD` (words split on blanks, for tests),
+/// else `nfua-taskbar` next to this program (also its development name `nfua-taskbar-rs`), else the
+/// first `nfua-taskbar` on `PATH`. `None` when there is none: this program is never started in its place.
+pub fn shutdown_dialog_argv(
+    override_cmd: Option<&str>,
+    exe: Option<&std::path::Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<Vec<std::ffi::OsString>> {
+    use std::ffi::OsString;
+    if let Some(words) = override_cmd.map(str::split_whitespace) {
+        let argv: Vec<OsString> = words.map(OsString::from).collect();
+        return (!argv.is_empty()).then_some(argv);
+    }
+    let runnable = |p: &std::path::Path| {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let sibling = exe.and_then(std::path::Path::parent).and_then(|dir| {
+        [SHUTDOWN_DIALOG_APP, "nfua-taskbar-rs"].iter().map(|n| dir.join(n)).find(|p| runnable(p))
+    });
+    let found = sibling.or_else(|| {
+        std::env::split_paths(path_var?).map(|d| d.join(SHUTDOWN_DIALOG_APP)).find(|p| runnable(p))
+    })?;
+    Some(vec![found.into_os_string(), OsString::from("--shutdown-dialog")])
+}
+
+/// Start the Shut Down box in its own session. `NFUA_WM_NO_SPAWN=1` only reports what would run.
+pub fn launch_shutdown_dialog() -> Option<u32> {
+    use std::os::unix::process::CommandExt as _;
+    let over = std::env::var("NFUA_WM_SHUTDOWN_CMD").ok().filter(|v| !v.trim().is_empty());
+    let exe = std::env::current_exe().ok();
+    let path = std::env::var_os("PATH");
+    let Some(argv) = shutdown_dialog_argv(over.as_deref(), exe.as_deref(), path.as_deref()) else {
+        debug("shutdown dialog: no nfua-taskbar found");
+        return None;
+    };
+    if std::env::var("NFUA_WM_NO_SPAWN").is_ok_and(|v| v == "1") {
+        debug(&format!("shutdown dialog (not started): {argv:?}"));
+        return None;
+    }
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: setsid, sigemptyset and sigprocmask are async-signal-safe and only touch the child.
+    unsafe {
+        cmd.pre_exec(|| {
+            // The WM blocks its signals for signalfd; the child must not inherit that.
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            libc::setsid();
+            Ok(())
+        });
+    }
+    match nfua_common_rs::paths::spawn_reaped(&mut cmd) {
+        Ok(pid) => Some(pid),
+        Err(e) => {
+            debug(&format!("shutdown dialog: {e}"));
+            None
+        }
+    }
 }
 
 /// Diagnostics on stderr when `NFUA_WM_DEBUG` is set.
@@ -2223,13 +2965,70 @@ mod tests {
             icon: None,
             life: Life::Fine,
             painted: None,
+            rounding: Rounding::default(),
         }
     }
 
     #[test]
-    fn fullscreen_active_tracks_non_shell_visible_clients_on_current_desktop() {
+    fn alt_f4_closes_a_window_but_asks_how_to_leave_on_the_desktop() {
         let mut clients = HashMap::new();
-        assert!(!has_active_fullscreen(&clients, 0));
+        clients.insert(1, mock_client(1, WinType::Desktop, None, State::default()));
+        clients.insert(2, mock_client(2, WinType::Dock, None, State::default()));
+        clients.insert(3, mock_client(3, WinType::Normal, Some(0), State::default()));
+        clients.insert(4, mock_client(4, WinType::Dialog, Some(0), State::default()));
+        // A normal window or a dialog (the Shut Down box itself too) is closed.
+        assert_eq!(key_target(Some(3), &clients), Some(3));
+        assert_eq!(key_target(Some(4), &clients), Some(4));
+        // Desktop, taskbar, nothing or a window that is gone: the Shut Down box opens.
+        for focus in [Some(1), Some(2), None, Some(99)] {
+            assert_eq!(key_target(focus, &clients), None, "{focus:?}");
+        }
+    }
+
+    #[test]
+    fn shutdown_dialog_command_is_found_and_never_this_program() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::fs::PermissionsExt as _;
+        let words = |v: Option<Vec<OsString>>| v.map(|a| a.iter().map(|w| w.to_string_lossy().into_owned()).collect::<Vec<_>>());
+        // Test override, split on blanks.
+        assert_eq!(
+            words(shutdown_dialog_argv(Some("/bin/echo  --shutdown-dialog"), None, None)),
+            Some(vec!["/bin/echo".to_string(), "--shutdown-dialog".to_string()])
+        );
+        assert_eq!(shutdown_dialog_argv(Some("   "), None, None), None);
+
+        let dir = std::env::temp_dir().join(format!("nfua-wm-sdlg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (bin, other) = (dir.join("bin"), dir.join("path"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let exe = bin.join("nfua-wm");
+        let put = |p: &std::path::Path| {
+            std::fs::write(p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        put(&exe);
+        // Nothing installed: no command at all, never the window manager itself.
+        assert_eq!(shutdown_dialog_argv(None, Some(&exe), Some(OsStr::new(""))), None);
+        // On PATH.
+        put(&other.join("nfua-taskbar"));
+        let got = words(shutdown_dialog_argv(None, Some(&exe), Some(other.as_os_str()))).unwrap();
+        assert_eq!(got, [other.join("nfua-taskbar").to_string_lossy().into_owned(), "--shutdown-dialog".into()]);
+        // A file that cannot run does not count; the one next to this program wins over PATH.
+        std::fs::write(bin.join("nfua-taskbar"), "").unwrap();
+        let got = words(shutdown_dialog_argv(None, Some(&exe), Some(other.as_os_str()))).unwrap();
+        assert_eq!(got[0], other.join("nfua-taskbar").to_string_lossy());
+        put(&bin.join("nfua-taskbar"));
+        let got = words(shutdown_dialog_argv(None, Some(&exe), Some(other.as_os_str()))).unwrap();
+        assert_eq!(got[0], bin.join("nfua-taskbar").to_string_lossy());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fullscreen_active_tracks_non_shell_visible_clients_on_current_desktop() {
+        let monitors = [Rect::new(0, 0, 1920, 1200)];
+        let mut clients = HashMap::new();
+        assert!(!has_active_fullscreen(&clients, 0, &monitors));
 
         // Shell windows (desktop / dock) never set fullscreen active.
         clients.insert(
@@ -2240,7 +3039,7 @@ mod tests {
             2,
             mock_client(2, WinType::Dock, None, State { fullscreen: true, ..State::default() }),
         );
-        assert!(!has_active_fullscreen(&clients, 0));
+        assert!(!has_active_fullscreen(&clients, 0, &monitors));
 
         // Hidden (minimized) fullscreen client does not count.
         clients.insert(
@@ -2252,15 +3051,15 @@ mod tests {
                 State { fullscreen: true, hidden: true, ..State::default() },
             ),
         );
-        assert!(!has_active_fullscreen(&clients, 0));
+        assert!(!has_active_fullscreen(&clients, 0, &monitors));
 
         // Fullscreen client on another desktop does not count on desktop 0, but counts on desktop 1.
         clients.insert(
             4,
             mock_client(4, WinType::Normal, Some(1), State { fullscreen: true, ..State::default() }),
         );
-        assert!(!has_active_fullscreen(&clients, 0));
-        assert!(has_active_fullscreen(&clients, 1));
+        assert!(!has_active_fullscreen(&clients, 0, &monitors));
+        assert!(has_active_fullscreen(&clients, 1, &monitors));
 
         // Sticky fullscreen client counts on every desktop.
         clients.insert(
@@ -2272,7 +3071,344 @@ mod tests {
                 State { fullscreen: true, sticky: true, ..State::default() },
             ),
         );
-        assert!(has_active_fullscreen(&clients, 0));
-        assert!(has_active_fullscreen(&clients, 3));
+        assert!(has_active_fullscreen(&clients, 0, &monitors));
+        assert!(has_active_fullscreen(&clients, 3, &monitors));
+    }
+
+    #[test]
+    fn borderless_monitor_sized_game_layers_above_dock_and_sets_fullscreen_active() {
+        let monitors = [Rect::new(0, 0, 1920, 1200)];
+        let mut game = mock_client(10, WinType::Normal, Some(0), State::default());
+        game.motif.decorated = false;
+        game.outer = monitors[0];
+
+        assert!(!game.decorated());
+        assert_eq!(game.layer(true, true), crate::stack::Layer::Fullscreen);
+        assert_eq!(game.layer(true, false), crate::stack::Layer::Normal);
+
+        let mut clients = HashMap::new();
+        clients.insert(10, game);
+        assert!(has_active_fullscreen(&clients, 0, &monitors));
+        // Decorated window of same outer size is NOT treated as borderless fullscreen.
+        clients.get_mut(&10).unwrap().motif.decorated = true;
+        assert!(!has_active_fullscreen(&clients, 0, &monitors));
+    }
+
+    /// Windowed borderless game: no title bar (motif decorations = 0), placed by
+    /// itself (PPosition / USPosition), smaller than the monitor.
+    fn windowed_borderless_game(win: Window, outer: Rect) -> Client {
+        let mut game = mock_client(win, WinType::Normal, Some(0), State::default());
+        game.motif.decorated = false;
+        game.hints.positioned = true;
+        game.hints.user_position = true;
+        game.outer = outer;
+        game.float = outer;
+        game
+    }
+
+    #[test]
+    fn windowed_borderless_game_is_never_locked_in_the_fullscreen_layer() {
+        let monitors = [Rect::new(0, 0, 3840, 2160), Rect::new(3840, 0, 1920, 1080)];
+        for outer in [
+            Rect::new(200, 150, 1920, 1080),
+            Rect::new(0, 0, 3840, 2100), // one dimension short of the monitor
+            Rect::new(10, 0, 3840, 2160), // monitor-sized but shifted
+            Rect::new(3840, 0, 1600, 900),
+        ] {
+            let game = windowed_borderless_game(10, outer);
+            assert!(!game.decorated());
+            assert!(!covers_monitor_on(&game, &monitors), "{outer:?}");
+            assert!(!is_borderless_fullscreen_on(&game, &monitors), "{outer:?}");
+            for on_top in [true, false] {
+                assert_eq!(
+                    game.layer(is_borderless_fullscreen_on(&game, &monitors), on_top),
+                    crate::stack::Layer::Normal,
+                    "{outer:?}"
+                );
+            }
+            assert!(may_move(&game), "{outer:?} must stay draggable");
+            let clients = HashMap::from([(10, game)]);
+            assert!(!has_active_fullscreen(&clients, 0, &monitors), "{outer:?}");
+        }
+        // Exactly as large as the second monitor: borderless fullscreen there.
+        let full = windowed_borderless_game(11, monitors[1]);
+        assert!(is_borderless_fullscreen_on(&full, &monitors));
+        // A minimized borderless-fullscreen game is no longer one.
+        let mut hidden = windowed_borderless_game(11, monitors[1]);
+        hidden.state.hidden = true;
+        assert!(!is_borderless_fullscreen_on(&hidden, &monitors));
+        // Real fullscreen windows and shell windows are not dragged; everything else is.
+        let mut fs = windowed_borderless_game(12, monitors[0]);
+        fs.state.fullscreen = true;
+        assert!(!may_move(&fs));
+        assert!(!may_move(&mock_client(13, WinType::Dock, None, State::default())));
+        assert!(!may_move(&mock_client(14, WinType::Desktop, None, State::default())));
+        assert!(may_move(&mock_client(15, WinType::Dialog, Some(0), State::default())));
+        assert!(may_move(&mock_client(16, WinType::Utility, Some(0), State::default())));
+        let mut maxed = mock_client(17, WinType::Normal, Some(0), State::default());
+        (maxed.state.max_h, maxed.state.max_v) = (true, true);
+        assert!(may_move(&maxed), "a maximized window is dragged out of maximize");
+    }
+
+    #[test]
+    fn alt_left_drag_press_is_recognised_with_lock_keys_only() {
+        let m = |mm: ModMask| u16::from(mm);
+        let (alt, lock, num) = (m(ModMask::M1), m(ModMask::LOCK), m(ModMask::M2));
+        assert!(is_alt_drag_press(alt, 1));
+        assert!(is_alt_drag_press(alt | lock, 1));
+        assert!(is_alt_drag_press(alt | num | lock, 1));
+        // Button 1 already down in the state mask does not matter.
+        assert!(is_alt_drag_press(alt | 0x100, 1));
+        assert!(!is_alt_drag_press(0, 1));
+        assert!(!is_alt_drag_press(alt, 3));
+        assert!(!is_alt_drag_press(alt | m(ModMask::CONTROL), 1), "Ctrl+Alt is left to others");
+        assert!(!is_alt_drag_press(alt | m(ModMask::SHIFT), 1));
+        assert!(!is_alt_drag_press(alt | m(ModMask::M4), 1));
+        // Every passively grabbed combination is accepted by the press filter.
+        for mm in alt_drag_modifiers() {
+            assert!(is_alt_drag_press(m(mm), 1), "{mm:?}");
+        }
+        assert!(crate::config::WmConfig::default().alt_drag, "on by default");
+    }
+
+    #[test]
+    fn client_position_requests_do_not_fight_the_users_drag() {
+        let drag = |win, op, began| Drag { began, ..Drag::new(win, op, (0, 0), Rect::default()) };
+        assert!(user_moving(Some(&drag(7, DragOp::Move, true)), 7));
+        assert!(!user_moving(Some(&drag(7, DragOp::Move, false)), 7), "not yet past the threshold");
+        assert!(!user_moving(Some(&drag(7, DragOp::Move, true)), 8));
+        assert!(!user_moving(Some(&drag(7, DragOp::Resize(ResizeEdges::new(false, true, false, true)), true)), 7));
+        assert!(!user_moving(None, 7));
+    }
+
+    #[test]
+    fn resize_pacing_coalesces_bursts() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let edges = ResizeEdges::new(false, true, false, true);
+        let mut d = Drag::new(1, DragOp::Resize(edges), (0, 0), Rect::default());
+        // The first resize goes out at once.
+        assert!(d.may_apply(t0));
+        d.note_geometry(t0, true);
+        assert_eq!(d.wait_ms(t0), None);
+        // A burst within 12 ms is held back as one pending resize.
+        for step in [1, 4, 8, 11] {
+            let now = t0 + ms(step);
+            assert!(!d.may_apply(now), "{step} ms");
+            d.note_geometry(now, false);
+            assert!(d.pending);
+        }
+        assert_eq!(d.last_apply_at, Some(t0), "nothing sent during the burst");
+        assert_eq!(d.wait_ms(t0 + ms(11)), Some(1));
+        assert_eq!(d.wait_ms(t0 + ms(4)), Some(8));
+        // After 12 ms the held-back size is due (what flush_pending_drag sends).
+        let t12 = t0 + ms(RESIZE_PACE_MS);
+        assert_eq!(d.wait_ms(t12), Some(0));
+        assert!(d.pending && d.may_apply(t12));
+        d.note_geometry(t12, true);
+        assert!(!d.pending);
+        assert_eq!((d.last_apply_at, d.wait_ms(t12)), (Some(t12), None));
+    }
+
+    #[test]
+    fn move_pace_is_4_ms_and_resize_pace_stays_12_ms() {
+        assert_eq!(MOVE_PACE, Duration::from_millis(4));
+        assert_eq!(RESIZE_PACE, Duration::from_millis(12));
+        let edges = ResizeEdges::new(false, true, false, true);
+        assert_eq!(Drag::new(1, DragOp::Move, (0, 0), Rect::default()).pace(), MOVE_PACE);
+        assert_eq!(Drag::new(1, DragOp::Resize(edges), (0, 0), Rect::default()).pace(), RESIZE_PACE);
+    }
+
+    #[test]
+    fn first_move_past_the_threshold_goes_out_at_once() {
+        let t0 = Instant::now();
+        let m = Drag::new(1, DragOp::Move, (0, 0), Rect::default());
+        assert_eq!(m.last_apply_at, None);
+        assert!(m.may_apply(t0), "0 ms: no wait on the first pixel");
+        assert_eq!(m.wait_ms(t0), None, "nothing held back, the loop does not wake early");
+    }
+
+    #[test]
+    fn an_8000_hz_burst_of_moves_is_paced_at_4_ms() {
+        let t0 = Instant::now();
+        let mut m = Drag::new(1, DragOp::Move, (0, 0), Rect::default());
+        // One second of an 8000 Hz mouse: a motion every 125 µs.
+        let mut sent = 0;
+        for i in 0..8000u64 {
+            let now = t0 + Duration::from_micros(i * 125);
+            let apply = m.may_apply(now);
+            sent += usize::from(apply);
+            m.note_geometry(now, apply);
+        }
+        // 250 Hz instead of 8000: 32x fewer configures (4000 Hz: 16x).
+        assert_eq!(sent, 250);
+        // The last motion (at 999.875 ms) is held back and wakes the loop within the pace.
+        assert!(m.pending);
+        let last = t0 + Duration::from_micros(7999 * 125);
+        let wait = m.wait_ms(last).expect("held back");
+        assert!((0..=MOVE_PACE_MS as i32).contains(&wait), "{wait}");
+        // At the due time the held-back position goes out (flush_pending_drag).
+        let due = m.last_apply_at.unwrap() + MOVE_PACE;
+        assert_eq!(m.wait_ms(due), Some(0));
+        assert!(m.may_apply(due));
+        m.note_geometry(due, true);
+        assert_eq!((m.pending, m.wait_ms(due)), (false, None));
+    }
+
+    #[test]
+    fn a_4000_hz_burst_inside_the_pace_holds_back_only_the_newest_move() {
+        let t0 = Instant::now();
+        let mut m = Drag::new(1, DragOp::Move, (0, 0), Rect::default());
+        m.note_geometry(t0, true);
+        for us in [250, 500, 750, 1000, 2000, 3750] {
+            let now = t0 + Duration::from_micros(us);
+            assert!(!m.may_apply(now), "{us} µs");
+            m.note_geometry(now, false);
+        }
+        assert_eq!(m.last_apply_at, Some(t0));
+        assert_eq!(m.wait_ms(t0 + Duration::from_micros(250)), Some(4));
+        assert_eq!(m.wait_ms(t0 + Duration::from_micros(3750)), Some(1), "rounded up, never early");
+        assert!(m.may_apply(t0 + MOVE_PACE));
+    }
+
+    #[test]
+    fn main_loop_sleeps_no_longer_than_the_held_back_drag() {
+        let src = include_str!("lib.rs");
+        assert!(src.contains("wm.next_drag_wait_ms()"), "poll timeout follows the drag pace");
+        assert!(src.contains("wm.flush_pending_drag()"), "held-back geometry goes out after the events");
+        let body = include_str!("wm.rs");
+        let body = body.split("pub fn flush_pending_drag(&mut self) {").nth(1).unwrap();
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.contains("d.pending && d.may_apply(now)") && body.contains("self.apply_geometry(d.win, false)"));
+    }
+
+    #[test]
+    fn flush_pending_drag_flushes_the_held_back_geometry_at_once() {
+        // The paced move fires from the poll timeout after drain_events has already flushed, so
+        // without its own flush the ConfigureWindow waits in the write buffer for the next event.
+        let src = include_str!("wm.rs");
+        for f in ["pub fn flush_pending_drag(&mut self) {", "pub fn commit_pending_drag(&mut self) {"] {
+            let body = src.split(f).nth(1).unwrap();
+            let body = &body[..body.find("\n    }\n").unwrap()];
+            let apply = body.find("self.apply_geometry(d.win, false)").expect(f);
+            let flush = body.find("self.x.conn.flush()").unwrap_or_else(|| panic!("{f} never flushes"));
+            assert!(apply < flush, "{f} flushes after applying the geometry");
+        }
+    }
+
+    #[test]
+    fn end_drag_always_commits_a_held_back_move_or_resize() {
+        // end_drag sends `float` whenever a geometry is pending, whatever the pace says.
+        let src = include_str!("wm.rs");
+        let body = src.split("pub fn end_drag(&mut self) {").nth(1).unwrap();
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let flush = body.find("d.pending").expect("end_drag checks the pending geometry");
+        let apply = body.find("self.apply_geometry(d.win, false)").expect("end_drag applies it");
+        let take = body.find("self.drag.take()").unwrap();
+        assert!(flush < apply && apply < take, "the geometry goes out before the drag ends");
+        // The release itself goes through drag_motion (paced) and then end_drag (unpaced).
+        let events = include_str!("events.rs");
+        let release = events.split("fn on_release(").nth(1).unwrap();
+        let release = &release[..release.find("return;").unwrap()];
+        assert!(release.find("self.drag_motion(").unwrap() < release.find("self.finish_drag(").unwrap());
+        let t0 = Instant::now();
+        for op in [DragOp::Move, DragOp::Resize(ResizeEdges::new(true, false, true, false))] {
+            let mut d = Drag::new(1, op, (0, 0), Rect::default());
+            d.note_geometry(t0, true);
+            d.note_geometry(t0 + Duration::from_millis(2), false);
+            assert!(d.pending && !d.may_apply(t0 + Duration::from_millis(2)), "{op:?} held back by the pace");
+        }
+    }
+
+    #[test]
+    fn a_dragged_move_skips_the_per_tick_round_trips() {
+        let src = include_str!("wm.rs");
+        let body = src.split("pub fn apply_geometry(&mut self, win: Window, force: bool) {").nth(1).unwrap();
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        // No redirect re-check (query_tree + 2 replies per child) on each move tick.
+        assert!(body.contains("(resized || !user_moving(self.drag.as_ref(), win))"));
+        assert!(body.contains("c.redirect.as_mut().filter(|_| resized)"));
+        for sync in [".reply()", "query_pointer", "get_geometry", "get_property", "current_theme"] {
+            assert!(!body.contains(sync), "{sync} in apply_geometry");
+        }
+        let motion = src.split("pub fn drag_motion(&mut self, x: i32, y: i32) {").nth(1).unwrap();
+        let motion = &motion[..motion.find("\n    }\n").unwrap()];
+        for slow in ["collect()", ".reply()", "current_theme", "Vec::new"] {
+            assert!(!motion.contains(slow), "{slow} in drag_motion");
+        }
+    }
+
+    fn dialog_for(win: Window, parent: Window) -> Client {
+        let mut d = mock_client(win, WinType::Dialog, Some(0), State::default());
+        d.transient_for = Some(parent);
+        d
+    }
+
+    fn stack_of(clients: &HashMap<Window, Client>, raised: &[Window], monitors: &[Rect]) -> Vec<Window> {
+        let items: Vec<crate::stack::Item> = raised
+            .iter()
+            .map(|w| &clients[w])
+            .map(|c| crate::stack::Item {
+                win: c.win,
+                layer: c.layer(is_borderless_fullscreen_on(c, monitors), true),
+                parent: c.transient_for,
+            })
+            .collect();
+        crate::stack::order(&items)
+    }
+
+    #[test]
+    fn file_dialog_stacks_directly_above_its_maximized_active_browser() {
+        let monitors = [Rect::new(0, 0, 3840, 2160)];
+        let mut browser = mock_client(1, WinType::Normal, Some(0), State::default());
+        (browser.state.max_h, browser.state.max_v) = (true, true);
+        let other = mock_client(2, WinType::Normal, Some(0), State::default());
+        let clients = HashMap::from([(1, browser), (2, other), (3, dialog_for(3, 1))]);
+        // Dialog mapped first, then the browser raised by a click: the dialog still rides on top.
+        assert_eq!(stack_of(&clients, &[3, 2, 1], &monitors), [2, 1, 3]);
+        assert_eq!(stack_of(&clients, &[1, 3, 2], &monitors), [1, 3, 2]);
+        assert_eq!(transient_ancestors(&clients, 3), [1]);
+        assert!(hidden_ancestors(&clients, 3).is_empty());
+    }
+
+    #[test]
+    fn dialog_over_fullscreen_parent_is_lifted_with_it() {
+        let monitors = [Rect::new(0, 0, 3840, 2160)];
+        let mut game = mock_client(1, WinType::Normal, Some(0), State::default());
+        game.state.fullscreen = true;
+        let dock = mock_client(2, WinType::Dock, None, State::default());
+        let clients = HashMap::from([(1, game), (2, dock), (3, dialog_for(3, 1))]);
+        assert_eq!(stack_of(&clients, &[3, 1, 2], &monitors), [2, 1, 3]);
+    }
+
+    #[test]
+    fn dialog_with_missing_or_unmanaged_parent_maps_on_top_of_the_current_desktop() {
+        let monitors = [Rect::new(0, 0, 3840, 2160)];
+        let browser = mock_client(1, WinType::Normal, Some(0), State::default());
+        // WM_TRANSIENT_FOR names a window the WM does not know (gone, unmapped leader, other screen).
+        let orphan = dialog_for(9, 0x0bad_f00d);
+        let clients = HashMap::from([(1, browser), (9, orphan)]);
+        assert!(transient_ancestors(&clients, 9).is_empty());
+        assert!(hidden_ancestors(&clients, 9).is_empty());
+        // Raised last by manage(): top of the normal layer, not lost below the browser.
+        assert_eq!(stack_of(&clients, &[1, 9], &monitors), [1, 9]);
+        assert!(clients[&9].on_desktop(0));
+        // Cycles are cut, never followed forever.
+        let mut a = dialog_for(20, 21);
+        a.state.hidden = true;
+        let cyc = HashMap::from([(20, a), (21, dialog_for(21, 20))]);
+        assert_eq!(transient_ancestors(&cyc, 21), [20]);
+        assert_eq!(hidden_ancestors(&cyc, 21), [20]);
+    }
+
+    #[test]
+    fn dialog_of_a_minimized_window_brings_its_parent_chain_back() {
+        let mut browser = mock_client(1, WinType::Normal, Some(0), State::default());
+        browser.state.hidden = true;
+        let mut settings = dialog_for(2, 1);
+        settings.state.hidden = true;
+        let clients = HashMap::from([(1, browser), (2, settings), (3, dialog_for(3, 2))]);
+        assert_eq!(transient_ancestors(&clients, 3), [2, 1]);
+        assert_eq!(hidden_ancestors(&clients, 3), [2, 1]);
     }
 }

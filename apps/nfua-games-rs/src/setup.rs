@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 
 use crate::library::{self, Game};
 use crate::pe;
+use crate::recipes;
 use crate::store::{self, APP};
 
 pub const INSTALL_RECORD: &str = ".nfua-install.json";
@@ -551,6 +552,8 @@ pub struct SetupPlan {
     pub menu: bool,
     pub quiet_args: Vec<String>,
     pub problems: Vec<String>,
+    /// Overwatch: the prebake steps run right after the prefix is made (GE-Proton + DirectX 12).
+    pub prebake: Vec<String>,
 }
 
 impl SetupPlan {
@@ -570,6 +573,7 @@ impl SetupPlan {
             "menu": self.menu,
             "quiet_args": self.quiet_args,
             "problems": self.problems,
+            "prebake": self.prebake,
         })
     }
 }
@@ -632,9 +636,12 @@ pub fn make_plan(req: &SetupRequest) -> SetupPlan {
         problems.push("the sandbox needs bwrap, which is not installed".into());
     }
 
+    let overwatch = !is_linux_native && recipes::is_overwatch(None, &[name.as_str(), &facts.path, &facts.file]);
     let tool = if is_linux_native {
         None
     } else {
+        // Overwatch runs on GE-Proton: the newest one is picked unless a tool was asked for
+        // (discover_tools already ranks GE-Proton first, newest first).
         let t = pick_tool(req.tool.as_deref());
         if t.is_none() {
             if let Some(ref w) = req.tool {
@@ -693,6 +700,22 @@ pub fn make_plan(req: &SetupRequest) -> SetupPlan {
         Vec::new()
     };
 
+    let mut prebake = Vec::new();
+    if overwatch {
+        match tool.as_ref() {
+            Some(t) if recipes::is_ge_name(&t.name) => prebake.push(format!("Compatibility tool: {} (GE-Proton)", t.name)),
+            Some(t) if discover_tools().iter().any(|g| recipes::is_ge_name(&g.name)) => prebake.push(format!(
+                "{} was chosen: Overwatch is most stable on GE-Proton (leave the tool empty to pick it)",
+                t.name
+            )),
+            _ => prebake.push(recipes::GE_MISSING.to_string()),
+        }
+        prebake.push(format!(
+            "Create {} with [Render.13] GraphicsAPI = \"Dx12\"",
+            recipes::settings_ini_path(&prefix, None).display()
+        ));
+    }
+
     SetupPlan {
         facts,
         mode,
@@ -708,7 +731,25 @@ pub fn make_plan(req: &SetupRequest) -> SetupPlan {
         menu: req.menu,
         quiet_args,
         problems,
+        prebake,
     }
+}
+
+/// True when a setup plan is for Overwatch (it has prebake steps).
+fn plan_is_overwatch(plan: &SetupPlan) -> bool {
+    !plan.prebake.is_empty()
+}
+
+/// Writes `[Render.13] GraphicsAPI = "Dx12"` into a freshly made prefix. Never fatal.
+fn prebake_prefix_ini(prefix: &Path) -> Result<String, String> {
+    let ini = recipes::settings_ini_path(prefix, env::var("USER").ok().as_deref());
+    recipes::ensure_dx12_settings_ini(&ini).map(|changed| {
+        format!(
+            "DirectX 12 {} in {}",
+            if changed { "set" } else { "already set" },
+            ini.display()
+        )
+    })
 }
 
 pub fn launcher_text(
@@ -955,6 +996,16 @@ pub fn run_setup(req: &SetupRequest) -> Result<Value, String> {
     fs::create_dir_all(&plan.folder).map_err(|e| format!("mkdir {}: {e}", plan.folder.display()))?;
     if !plan.is_linux_native {
         fs::create_dir_all(&plan.prefix).map_err(|e| e.to_string())?;
+        // Overwatch: DirectX 12 is baked into the new prefix before anything runs in it.
+        if plan_is_overwatch(&plan) && plan.mode != "run-once" {
+            match prebake_prefix_ini(&plan.prefix) {
+                Ok(msg) => emit("step", &msg),
+                Err(e) => emit("warning", &format!("DirectX 12 could not be set: {e}")),
+            }
+            if let Some(note) = plan.prebake.first().filter(|_| plan.tool.as_ref().is_none_or(|t| !recipes::is_ge_name(&t.name))) {
+                emit("warning", note);
+            }
+        }
     }
     if plan.mode == "install" {
         fs::create_dir_all(&plan.game_dir).map_err(|e| e.to_string())?;
@@ -1129,6 +1180,22 @@ pub fn finish_setup(
         .unwrap_or_else(|| vec![folder.join("prefix"), game_dir.clone()]);
     let dlls = fix_dlls(&rec);
 
+    // Overwatch (named so, or its program chosen here after a launcher's setup): DirectX 12 is
+    // baked into the prefix before the first start.
+    let mut prebake: Vec<String> = Vec::new();
+    if !is_linux && recipes::is_overwatch(None, &[name.as_str(), &exe.to_string_lossy()]) {
+        match prebake_prefix_ini(&folder.join("prefix")) {
+            Ok(msg) => prebake.push(msg),
+            Err(e) => prebake.push(format!("DirectX 12 could not be set: {e}")),
+        }
+        let tool_name = rec.get("tool").and_then(|t| t.get("name")).and_then(Value::as_str).unwrap_or("");
+        if tool_name.is_empty() {
+            prebake.push(recipes::GE_MISSING.to_string());
+        } else if !recipes::is_ge_name(tool_name) {
+            prebake.push(format!("{tool_name} is used: Overwatch is most stable on GE-Proton"));
+        }
+    }
+
     let script = launcher_text(
         &name,
         &exe,
@@ -1164,6 +1231,7 @@ pub fn finish_setup(
         "exe": exe.to_string_lossy(),
         "launch_sh": launch_sh.to_string_lossy(),
         "shortcuts": shortcuts,
+        "prebake": prebake,
     }))
 }
 
@@ -1672,6 +1740,20 @@ pub fn run_tool(game: &Game, tool_kind: &str, dry_run: bool) -> Result<Value, St
     Ok(json!({"ok": true, "game": game.id, "tool": tool_kind}))
 }
 
+/// The command PLAY runs. Steam's own games get their settings from Steam's launch option
+/// (`nfua-games --run %command%`); every other game (other launchers, local, compatibility
+/// layer, custom) is started through `nfua-games --run --game <id> -- ...` so its profile is applied
+/// strictly before it starts and put back when it quits.
+pub fn play_argv(game: &Game, self_argv: &[String]) -> Vec<String> {
+    if game.source == "steam" || game.launch.is_empty() {
+        return game.launch.clone();
+    }
+    let mut wrapped = self_argv.to_vec();
+    wrapped.extend(["--run".into(), "--game".into(), game.id.clone(), "--".into()]);
+    wrapped.extend(game.launch.iter().cloned());
+    wrapped
+}
+
 pub fn play_game(game: &Game, wait: bool) -> Result<i32, String> {
     if let Some(why) = library::automation_gate() {
         return Err(why);
@@ -1679,20 +1761,7 @@ pub fn play_game(game: &Game, wait: bool) -> Result<i32, String> {
     if game.launch.is_empty() {
         return Err(format!("{} has no launch command", game.name));
     }
-    let mut argv = game.launch.clone();
-    if game.source != "steam" {
-        // Wrap local game through `nfua-games --run --game <id> -- ...` so per-game profiles apply!
-        let mut wrapped = paths::self_exec_argv(APP);
-        wrapped.extend([
-            "--run".into(),
-            "--game".into(),
-            game.id.clone(),
-            "--".into(),
-        ]);
-        wrapped.extend(argv);
-        argv = wrapped;
-    }
-
+    let argv = play_argv(game, &paths::self_exec_argv(APP));
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
     if wait {
@@ -1710,6 +1779,28 @@ pub fn play_game(game: &Game, wait: bool) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_play_argv_wraps_every_non_steam_source() {
+        let me = vec!["/opt/nfua/nfua-shell".to_string(), "nfua-games".to_string()];
+        for (source, launch) in [
+            ("local", vec!["/games/x/start.sh".to_string()]),
+            ("epic", vec!["epic-launcher".to_string(), "com.epicgames.launcher://apps/x?action=launch".to_string()]),
+            ("heroic", vec!["heroic".to_string(), "heroic://launch/legendary/x".to_string()]),
+            ("lutris", vec!["lutris".to_string(), "lutris:rungame/x".to_string()]),
+            ("shortcut", vec!["steam".to_string(), "steam://rungameid/1".to_string()]),
+        ] {
+            let mut g = crate::library::Game::for_tests(source, launch.clone());
+            g.id = format!("{source}:x");
+            let argv = play_argv(&g, &me);
+            assert_eq!(&argv[..2], &me[..], "{source}");
+            assert_eq!(argv[2..6], ["--run", "--game", &g.id, "--"], "{source}");
+            assert_eq!(&argv[6..], &launch[..], "{source}");
+        }
+        let steam = crate::library::Game::for_tests("steam", vec!["steam".into(), "steam://rungameid/10".into()]);
+        assert_eq!(play_argv(&steam, &me), steam.launch);
+        assert!(play_argv(&crate::library::Game::for_tests("local", vec![]), &me).is_empty());
+    }
 
     #[test]
     fn test_sandbox_argv_and_installer_binds_isolation() {
@@ -1753,6 +1844,50 @@ mod tests {
             assert!(!with_net.iter().any(|w| w == "--unshare-net"));
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_overwatch_setup_plan_prebakes_dx12_into_the_new_prefix() {
+        let dir = std::env::temp_dir().join(format!("nfua-games-setup-ow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Overwatch.exe");
+        fs::write(&exe, b"MZ\0\0").unwrap();
+        let req = SetupRequest {
+            path: exe.clone(),
+            mode: Some("add".into()),
+            name: Some("Overwatch 2".into()),
+            folder: Some(dir.join("lib/Overwatch 2")),
+            sandbox: Some(false),
+            ..Default::default()
+        };
+        let plan = make_plan(&req);
+        assert!(plan_is_overwatch(&plan));
+        assert_eq!(plan.prebake.len(), 2, "{:?}", plan.prebake);
+        let want = dir.join("lib/Overwatch 2/prefix/pfx/drive_c/users/steamuser/Documents/Overwatch/Settings/Settings_v0.ini");
+        assert!(plan.prebake[1].contains(&want.to_string_lossy().into_owned()), "{}", plan.prebake[1]);
+        assert!(plan.to_json()["prebake"].is_array());
+        // Planning writes nothing.
+        assert!(!dir.join("lib").exists());
+        // The prefix step itself (what run_setup does right after making the prefix).
+        let msg = prebake_prefix_ini(&plan.prefix).unwrap();
+        assert!(msg.starts_with("DirectX 12 set"), "{msg}");
+        assert_eq!(fs::read_to_string(&want).unwrap(), "[Render.13]\nGraphicsAPI = \"Dx12\"\n");
+        assert!(prebake_prefix_ini(&plan.prefix).unwrap().starts_with("DirectX 12 already set"));
+
+        // Another game gets no prebake.
+        let other = dir.join("Other.exe");
+        fs::write(&other, b"MZ\0\0").unwrap();
+        let plan = make_plan(&SetupRequest {
+            path: other,
+            mode: Some("add".into()),
+            name: Some("Other Game".into()),
+            folder: Some(dir.join("lib/Other")),
+            sandbox: Some(false),
+            ..Default::default()
+        });
+        assert!(plan.prebake.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -45,8 +45,10 @@ mod popup;
 // One set of app keys and one file format for the flyout and the Sound app.
 #[path = "../../nfua-sound-rs/src/routing.rs"]
 mod routing;
+mod shutdown_dialog;
 mod sni;
 mod solar;
+mod super_keys;
 mod sysinfo;
 mod task_drag;
 mod wall;
@@ -96,7 +98,8 @@ use crate::arrange::{compute_arrange_rects, ArrangeKind, ArrangeSnapshot, SavedW
 use crate::autohide::AutoHideState;
 use crate::battery::{
     draw_battery_glyph, format_tooltip_with_devices, merge_device_batteries,
-    read_backlight_percent, read_battery, read_bluez_device_batteries, read_device_batteries,
+    has_bluetooth_adapter, read_backlight_percent, read_battery, read_bluez_device_batteries,
+    read_device_batteries,
     BatteryInfo, ChargeState, DeviceBattery,
 };
 use crate::calendar::{show_calendars_dialog, CalendarStore};
@@ -128,6 +131,7 @@ use crate::logo_patterns::{
     cli_logo_render, listing_json, logo_patterns_path, program_of, read_patterns_file,
     resolve_pattern, winning_rule, GlowColor, LogoPatternsFile,
 };
+use nfua_common_rs::modern_ui::ModernTokens;
 use crate::palette::{
     blend_over, parse_hex_color, rgb_to_hex, ResolvedPalette, DEFAULT_ACCENT,
 };
@@ -392,6 +396,13 @@ fn stream_icon_names(binary: &str, name: &str, icon_name: &str) -> Vec<String> {
     out
 }
 
+/// Shell Modern design tokens (`theme.json` palette + overrides) when `UiStyle::Modern` is on.
+fn shell_modern_tokens(ui_style: UiStyle) -> Option<ModernTokens> {
+    ui_style
+        .is_modern()
+        .then(|| ModernTokens::current(theme::ThemeTarget::Shell))
+}
+
 fn read_theme_custom_bg() -> Option<Rgb> {
     let map = common_cfg::read(&theme::theme_file());
     for key in ["taskbar_color", "taskbar_bg"] {
@@ -602,6 +613,7 @@ fn build_winx_menu() -> Vec<MenuItem> {
     ]
 }
 
+#[cfg(test)]
 fn build_taskbar_empty_menu(
     cfg: &TaskbarConfig,
     showing_desktop: bool,
@@ -735,14 +747,10 @@ fn dbus_menu_to_items(items: &[DbusMenuItem]) -> Vec<MenuItem> {
         .collect()
 }
 
-fn build_clock_menu(
-    cfg: &TaskbarConfig,
-    showing_desktop: bool,
-    has_battery: bool,
-) -> Vec<MenuItem> {
+fn build_clock_menu(cfg: &TaskbarConfig) -> Vec<MenuItem> {
     let radio = |on: bool| if on { MenuMark::Radio } else { MenuMark::None };
     let check = |on: bool| if on { MenuMark::Check } else { MenuMark::None };
-    let mut items = vec![
+    vec![
         MenuItem::action("clock_adjust_datetime", "Adjust date/time")
             .with_icon("nfua-settings-control"),
         MenuItem::action("clock_open_app", "Open Clock").with_icon("nfua-clock"),
@@ -755,10 +763,29 @@ fn build_clock_menu(
         MenuItem::Separator,
         MenuItem::action("clock_calendars", "Calendars..."),
         MenuItem::action("clock_refresh_calendars", "Refresh calendar events"),
+    ]
+}
+
+fn build_actioncenter_menu(dnd_on: bool) -> Vec<MenuItem> {
+    let check = |on: bool| if on { MenuMark::Check } else { MenuMark::None };
+    vec![
+        MenuItem::action("ac_open", "Open Action Center"),
         MenuItem::Separator,
-    ];
-    items.extend(build_taskbar_empty_menu(cfg, showing_desktop, has_battery));
-    items
+        MenuItem::action("ac_toggle_dnd", "Focus Assist (Do Not Disturb)").with_mark(check(dnd_on)),
+        MenuItem::Separator,
+        MenuItem::action("ac_settings", "Notification & Action Center settings")
+            .with_icon("nfua-settings-control"),
+    ]
+}
+
+fn read_actioncenter_dnd() -> bool {
+    let Ok(dir) = paths::config_dir("actioncenter") else {
+        return false;
+    };
+    nfua_common_rs::config::read(&dir.join("settings.json"))
+        .get("dnd")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn build_battery_menu(cfg: &TaskbarConfig) -> Vec<MenuItem> {
@@ -973,6 +1000,7 @@ struct TaskbarDaemon {
     scale: f32,
     atoms: Atoms,
     pkeys: PhysicalKeys,
+    super_digits: super_keys::SuperDigitKeys,
     win: Window,
     gc: u32,
     surface: ShmSurface,
@@ -984,6 +1012,10 @@ struct TaskbarDaemon {
     theme_cache: ThemeCache,
     theme_mode: ThemeMode,
     ui_style: UiStyle,
+    /// Shell Modern design tokens while `UiStyle::Modern` is active (Titanium Neon bar look).
+    modern_tokens: Option<ModernTokens>,
+    /// Set when a popup-side `current_ui_style()` consumed a theme change the bar hasn't seen yet.
+    theme_dirty: bool,
     accent_rgb: Rgb,
     theme_custom_bg: Option<Rgb>,
     smoothing: FontSmoothing,
@@ -1191,7 +1223,7 @@ impl TaskbarDaemon {
         let battery = read_battery();
         let device_batteries = read_device_batteries();
         let bluez_batteries: Arc<Mutex<Vec<DeviceBattery>>> = Arc::new(Mutex::new(Vec::new()));
-        if !is_dryrun() && !paths::in_test() && !paths::in_automation() {
+        if !is_dryrun() && !paths::in_test() && !paths::in_automation() && has_bluetooth_adapter() {
             let slot = Arc::clone(&bluez_batteries);
             let _ = std::thread::Builder::new()
                 .name("nfua-bt-bat".into())
@@ -1222,6 +1254,7 @@ impl TaskbarDaemon {
             scale,
             atoms,
             pkeys,
+            super_digits: super_keys::SuperDigitKeys::default(),
             win,
             gc,
             surface,
@@ -1233,6 +1266,8 @@ impl TaskbarDaemon {
             theme_cache,
             theme_mode,
             ui_style,
+            modern_tokens: shell_modern_tokens(ui_style),
+            theme_dirty: false,
             accent_rgb,
             theme_custom_bg,
             smoothing,
@@ -1334,14 +1369,26 @@ impl TaskbarDaemon {
     }
 
     fn current_palette(&self) -> ResolvedPalette {
-        ResolvedPalette::resolve(
+        let titanium = self.modern_tokens.as_ref().filter(|_| self.titanium());
+        ResolvedPalette::resolve_styled(
             self.theme_mode,
             self.cfg.style,
             self.cfg.accent,
             self.accent_rgb,
             self.theme_custom_bg,
             &self.cfg.colors,
+            titanium,
         )
+    }
+
+    /// Modern bar style under the shell-wide Modern (Titanium Neon) UI style.
+    fn titanium(&self) -> bool {
+        palette::uses_titanium(self.cfg.style, self.ui_style)
+    }
+
+    /// Rounded hover / active tile radius in physical px for the Modern bar style.
+    fn tile_radius_px(&self) -> f32 {
+        (palette::tile_radius_lpx(self.titanium()) as f32 * self.scale).round()
     }
 
     fn apply_dock_properties(&self, update_struts: bool) {
@@ -2932,6 +2979,8 @@ impl TaskbarDaemon {
     fn current_ui_style(&mut self) -> UiStyle {
         if self.theme_cache.refresh() {
             self.ui_style = self.theme_cache.ui_style();
+            // The bar repaints on the next poll even though this call consumed the change.
+            self.theme_dirty = true;
         }
         self.ui_style
     }
@@ -3025,6 +3074,8 @@ impl TaskbarDaemon {
         let snap = theme::current_theme();
         self.theme_mode = snap.shell_mode;
         self.ui_style = theme::ui_style();
+        self.modern_tokens = shell_modern_tokens(self.ui_style);
+        self.theme_dirty = false;
         self.accent_rgb = theme::hex_to_rgb(&snap.accent).unwrap_or((0x00, 0x78, 0xd7));
         self.theme_custom_bg = read_theme_custom_bg();
         let sm = theme::font_smoothing();
@@ -3039,6 +3090,7 @@ impl TaskbarDaemon {
         }
         self.solar_loc = resolve_location(self.cfg.solar_lat, self.cfg.solar_lon);
         self.solar_state = Some(SolarState::now(self.solar_loc.0, self.solar_loc.1));
+        self.sync_super_digit_keys();
         self.relocate_bar_window(true);
         self.sync_sni();
         self.refresh_windows(false);
@@ -3106,13 +3158,14 @@ impl TaskbarDaemon {
             let ins = (4.0 * self.scale).round() as i32;
             let tw = (w - (2.0 * self.scale).round() as i32 * 2).max(4);
             let th = (h - ins * 2).max(4);
+            let r = if self.titanium() { self.tile_radius_px() } else { 4.0 * self.scale };
             draw_rounded_tile(
                 &mut self.surface,
                 x + (w - tw) / 2,
                 y + (h - th) / 2,
                 tw,
                 th,
-                4.0 * self.scale,
+                r,
                 bg,
                 None,
             );
@@ -3158,6 +3211,9 @@ impl TaskbarDaemon {
         let lay = self.layout.clone();
         let gh = glyph_height(scale);
         let tile_px = p(self.cfg.modern_tile_logical());
+        // Rounded pill radius of the Modern hover / active tiles (Titanium Neon: 7 lpx).
+        let tile_r = self.tile_radius_px();
+        let titanium = self.titanium();
 
         // Unlocked grips (before tasks & before tray)
         if let Some(gr) = lay.grip_tasks {
@@ -3293,7 +3349,7 @@ impl TaskbarDaemon {
                                 by + (bh - tsz) / 2,
                                 tsz,
                                 tsz,
-                                p(4) as f32,
+                                tile_r,
                                 pal.hover_bg,
                                 None,
                             );
@@ -3379,7 +3435,7 @@ impl TaskbarDaemon {
                         vy + (vh - tsz) / 2,
                         tsz,
                         tsz,
-                        p(4) as f32,
+                        tile_r,
                         pal.hover_bg,
                         None,
                     );
@@ -3473,7 +3529,7 @@ impl TaskbarDaemon {
                         tile_y,
                         tsz,
                         tsz,
-                        p(4) as f32,
+                        tile_r,
                         bg,
                         drag_bdr,
                     );
@@ -3620,7 +3676,9 @@ impl TaskbarDaemon {
                             pill_len,
                         ),
                     };
-                    if self.cfg.indicator_modern {
+                    // Titanium Neon: always a crisp rounded pill (length still follows the
+                    // Classic / Modern indicator choice).
+                    if self.cfg.indicator_modern || titanium {
                         draw_rounded_tile(
                             &mut self.surface,
                             px0,
@@ -4513,6 +4571,12 @@ impl TaskbarDaemon {
     fn refresh_device_batteries(&mut self, spawn_bluez: bool) {
         self.device_batteries = read_device_batteries();
         if spawn_bluez && !is_dryrun() && !paths::in_test() && !paths::in_automation() {
+            if !has_bluetooth_adapter() {
+                if let Ok(mut g) = self.bluez_batteries.lock() {
+                    g.clear();
+                }
+                return;
+            }
             let slot = Arc::clone(&self.bluez_batteries);
             let _ = std::thread::Builder::new()
                 .name("nfua-bt-bat".into())
@@ -4772,6 +4836,65 @@ impl TaskbarDaemon {
         self.app_icon_cache.get(&key).cloned().flatten()
     }
 
+    fn repaint_volume_flyout(&mut self) {
+        let pal = self.current_palette();
+        self.volume_popup.paint(
+            &self.conn,
+            self.depth,
+            &mut self.text_engine,
+            self.audio.level,
+            self.audio.muted,
+            self.scale,
+            self.theme_mode,
+            pal.flyout_bg,
+            pal.effective_accent,
+            self.ui_style,
+        );
+    }
+
+    /// Carries out what a press or release in the volume flyout asked for; `true` when the
+    /// taskbar itself (its volume icon) needs a repaint.
+    fn on_volume_hit(&mut self, hit: VolumeFlyoutHit) -> bool {
+        match hit {
+            VolumeFlyoutHit::ToggleMute => {
+                self.audio.toggle_mute();
+                self.repaint_volume_flyout();
+                true
+            }
+            VolumeFlyoutHit::SetLevel(lvl) => {
+                self.audio.set_level(lvl);
+                self.repaint_volume_flyout();
+                true
+            }
+            VolumeFlyoutHit::SwitchSink => {
+                self.audio.refresh();
+                self.repaint_volume_flyout();
+                true
+            }
+            VolumeFlyoutHit::ToggleBtStereoLock => {
+                let enabled = self.volume_popup.bt_stereo_lock;
+                if !is_dryrun() && !paths::in_automation() && !paths::in_test() {
+                    let cfg_dir = bt_stereo::default_config_dir();
+                    if let Err(e) = bt_stereo::set_bt_stereo_lock_and_reload(&cfg_dir, enabled) {
+                        eprintln!("nfua-taskbar: BT stereo lock: {e}");
+                    }
+                }
+                self.repaint_volume_flyout();
+                false
+            }
+            VolumeFlyoutHit::StreamChanged => {
+                self.repaint_volume_flyout();
+                false
+            }
+            VolumeFlyoutHit::OpenMixer => {
+                self.volume_popup.hide(&self.conn);
+                self.spawn_cmd("nfua-sound", &["--tab", "playback"]);
+                false
+            }
+            VolumeFlyoutHit::None => false,
+        }
+    }
+
     fn open_volume_flyout(&mut self) {
         if self.cfg.autohide {
             self.autohide.reveal("flyout", true, Instant::now());
@@ -4996,6 +5119,10 @@ impl TaskbarDaemon {
             "clock_open_app" => self.spawn_cmd("nfua-clock", &[]),
             "clock_calendars" => self.open_calendars_dialog(),
             "clock_refresh_calendars" => self.calendar.maybe_refresh(true),
+            // Action Center context menu actions
+            "ac_open" => self.spawn_cmd("nfua-actioncenter", &["--show"]),
+            "ac_toggle_dnd" => self.spawn_cmd("nfua-actioncenter", &["--toggle-dnd"]),
+            "ac_settings" => self.spawn_cmd("nfua-settings", &["--page", "notifications"]),
             "arrange_cascade" => self.arrange_windows(ArrangeKind::Cascade),
             "arrange_stacked" => self.arrange_windows(ArrangeKind::Stacked),
             "arrange_side" => self.arrange_windows(ArrangeKind::SideBySide),
@@ -5336,6 +5463,14 @@ impl TaskbarDaemon {
             }
         }
 
+        if let Some(lr) = self.layout.layout_ind {
+            if hit(lr) {
+                self.dismiss_popups();
+                self.spawn_cmd("nfua-settings", &["--page", "keyboard-layouts"]);
+                return;
+            }
+        }
+
         let undo_lbl = self.last_arrange.as_ref().map(|a| a.kind.undo_label());
         let (items, task_idx) = if let Some(idx) =
             self.layout.task_rects.iter().position(|r| hit(*r))
@@ -5352,10 +5487,9 @@ impl TaskbarDaemon {
                 return;
             }
         } else if self.layout.clock.map(hit).unwrap_or(false) {
-            (
-                build_clock_menu(&self.cfg, self.is_showing_desktop(), self.battery.is_some()),
-                None,
-            )
+            (build_clock_menu(&self.cfg), None)
+        } else if self.layout.actioncenter.map(hit).unwrap_or(false) {
+            (build_actioncenter_menu(read_actioncenter_dnd()), None)
         } else if self.layout.battery.map(hit).unwrap_or(false) {
             (build_battery_menu(&self.cfg), None)
         } else if self.layout.volume.map(hit).unwrap_or(false) {
@@ -5950,6 +6084,28 @@ impl TaskbarDaemon {
         self.write_geometry_atomic();
     }
 
+    /// Grab or release `Super+1..9` to match `tasks.super_number_keys`.
+    fn sync_super_digit_keys(&mut self) {
+        let enabled = self.cfg.super_number_keys;
+        self.super_digits.sync(&self.conn, self.root, &self.pkeys, enabled);
+    }
+
+    /// `Super+N`: like a click on the Nth button, except that a group of several windows cycles
+    /// through them instead of opening the thumbnails.
+    fn activate_task_slot(&mut self, idx: usize) {
+        let Some(btn) = self.buttons.get(idx) else {
+            return;
+        };
+        if btn.windows.len() > 1 {
+            let wins: Vec<Window> = btn.windows.iter().map(|w| w.win).collect();
+            let next = super_keys::next_in_group(&wins, self.query_active_window());
+            self.dismiss_popups();
+            self.activate_window(wins[next]);
+        } else {
+            self.activate_task_button(idx);
+        }
+    }
+
     fn activate_task_button(&mut self, idx: usize) {
         let Some(btn) = self.buttons.get(idx).cloned() else {
             return;
@@ -6450,7 +6606,10 @@ impl TaskbarDaemon {
                     )
                 }
                 "network" => (self.network.label.clone(), self.layout.network),
-                "layout" => ("Keyboard layout (Ctrl+Shift)".into(), self.layout.layout_ind),
+                "layout" => (
+                    "Keyboard layout (click to switch · right-click for settings)".into(),
+                    self.layout.layout_ind,
+                ),
                 "chevron" => ("Show hidden icons".into(), self.layout.chevron),
                 "drives" => (
                     "Safely Remove Hardware and Eject Media".into(),
@@ -6858,10 +7017,13 @@ impl TaskbarDaemon {
                 "count": self.preview_popup.cards.len(),
             }),
         );
+        let (sni_probes, sni_retry_pending) = self.sni.probe_stats();
         m.insert(
             "tray".into(),
             json!({
                 "own_watcher": self.sni_own_watcher,
+                "sni_probes": sni_probes,
+                "sni_retry_pending": sni_retry_pending,
                 "cfg_order": self.cfg.tray_order,
                 "cfg_shown": self.cfg.tray_shown.clone().unwrap_or_else(|| {
                     self.bar_tray_items.iter().map(|i| i.id.clone()).collect()
@@ -6944,6 +7106,7 @@ impl TaskbarDaemon {
         // Compile-time leak-proof RAII grab guard held ONLY during active unlocked bar drag or tray drag!
         let mut active_drag_grab: Option<DragGrabGuard> = None;
         let mut flyout_saw_release = false;
+        self.sync_super_digit_keys();
 
         while !STOP_REQUESTED.load(Ordering::SeqCst) {
             // Sync RAII grabs with active drag state (bar move/resize, tray drag, or task drag)
@@ -7002,6 +7165,7 @@ impl TaskbarDaemon {
                 timeout_ms = timeout_ms.min(2000);
             }
 
+            let xkbfd = self.xkb.as_ref().and_then(XkbHandle::fd).unwrap_or(-1);
             let mut fds = [
                 libc::pollfd {
                     fd: xfd,
@@ -7028,10 +7192,27 @@ impl TaskbarDaemon {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                libc::pollfd {
+                    fd: xkbfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 5, timeout_ms) };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 6, timeout_ms) };
             if rc < 0 {
                 continue;
+            }
+
+            // Instant (<1 ms) XKB keyboard layout indicator update on Ctrl+Shift / group change.
+            if xkbfd >= 0 && (fds[5].revents & libc::POLLIN) != 0 {
+                if let Some(ref xkb) = self.xkb {
+                    let _ = xkb.drain_events();
+                    let g = xkb.active_group();
+                    if g != self.xkb_group {
+                        self.xkb_group = g;
+                        self.paint();
+                    }
+                }
             }
 
             let mut quit_now = false;
@@ -7319,6 +7500,12 @@ impl TaskbarDaemon {
                             }
                         }
                     }
+                    Event::KeyPress(kp) if self.super_digits.slot(u16::from(kp.state), kp.detail).is_some() => {
+                        if let Some(idx) = self.super_digits.slot(u16::from(kp.state), kp.detail) {
+                            self.activate_task_slot(idx);
+                            need_paint = true;
+                        }
+                    }
                     Event::KeyPress(kp) => {
                         if let Some((dx, dy)) = latest_task_drag_motion.take() {
                             self.handle_task_drag_motion(dx, dy);
@@ -7340,7 +7527,11 @@ impl TaskbarDaemon {
                             }
                         } else {
                             let sym = keysym_for_keycode(&self.conn, kp.detail);
-                            if let Some(hw_act) = classify_hardware_keysym(sym) {
+                            if self.volume_popup.visible() && is_mic_mute_key(sym, u16::from(kp.state)) {
+                                if self.volume_popup.toggle_mic() {
+                                    self.repaint_volume_flyout();
+                                }
+                            } else if let Some(hw_act) = classify_hardware_keysym(sym) {
                                 match hw_act {
                                     HardwareKeyAction::VolumeUp => {
                                         self.audio.step(self.cfg.volume_step);
@@ -7619,109 +7810,10 @@ impl TaskbarDaemon {
                                     need_paint = true;
                                 }
                             } else if bp.detail == 1 {
-                                match self
+                                let hit = self
                                     .volume_popup
-                                    .handle_click(bp.event_x as i32, bp.event_y as i32)
-                                {
-                                    VolumeFlyoutHit::ToggleMute => {
-                                        self.audio.toggle_mute();
-                                        let pal = self.current_palette();
-                                        self.volume_popup.paint(
-                                            &self.conn,
-                                            self.depth,
-                                            &mut self.text_engine,
-                                            self.audio.level,
-                                            self.audio.muted,
-                                            self.scale,
-                                            self.theme_mode,
-                                            pal.flyout_bg,
-                                            pal.effective_accent,
-                                            self.ui_style,
-                                        );
-                                        need_paint = true;
-                                    }
-                                    VolumeFlyoutHit::SetLevel(lvl) => {
-                                        self.audio.set_level(lvl);
-                                        let pal = self.current_palette();
-                                        self.volume_popup.paint(
-                                            &self.conn,
-                                            self.depth,
-                                            &mut self.text_engine,
-                                            self.audio.level,
-                                            self.audio.muted,
-                                            self.scale,
-                                            self.theme_mode,
-                                            pal.flyout_bg,
-                                            pal.effective_accent,
-                                            self.ui_style,
-                                        );
-                                        need_paint = true;
-                                    }
-                                    VolumeFlyoutHit::SwitchSink => {
-                                        self.audio.refresh();
-                                        let pal = self.current_palette();
-                                        self.volume_popup.paint(
-                                            &self.conn,
-                                            self.depth,
-                                            &mut self.text_engine,
-                                            self.audio.level,
-                                            self.audio.muted,
-                                            self.scale,
-                                            self.theme_mode,
-                                            pal.flyout_bg,
-                                            pal.effective_accent,
-                                            self.ui_style,
-                                        );
-                                        need_paint = true;
-                                    }
-                                    VolumeFlyoutHit::ToggleBtStereoLock => {
-                                        let enabled = self.volume_popup.bt_stereo_lock;
-                                        if !is_dryrun()
-                                            && !paths::in_automation()
-                                            && !paths::in_test()
-                                        {
-                                            let cfg_dir = bt_stereo::default_config_dir();
-                                            if let Err(e) = bt_stereo::set_bt_stereo_lock_and_reload(
-                                                &cfg_dir, enabled,
-                                            ) {
-                                                eprintln!("nfua-taskbar: BT stereo lock: {e}");
-                                            }
-                                        }
-                                        let pal = self.current_palette();
-                                        self.volume_popup.paint(
-                                            &self.conn,
-                                            self.depth,
-                                            &mut self.text_engine,
-                                            self.audio.level,
-                                            self.audio.muted,
-                                            self.scale,
-                                            self.theme_mode,
-                                            pal.flyout_bg,
-                                            pal.effective_accent,
-                                            self.ui_style,
-                                        );
-                                    }
-                                    VolumeFlyoutHit::StreamChanged => {
-                                        let pal = self.current_palette();
-                                        self.volume_popup.paint(
-                                            &self.conn,
-                                            self.depth,
-                                            &mut self.text_engine,
-                                            self.audio.level,
-                                            self.audio.muted,
-                                            self.scale,
-                                            self.theme_mode,
-                                            pal.flyout_bg,
-                                            pal.effective_accent,
-                                            self.ui_style,
-                                        );
-                                    }
-                                    VolumeFlyoutHit::OpenMixer => {
-                                        self.volume_popup.hide(&self.conn);
-                                        self.spawn_cmd("nfua-sound", &["--tab", "playback"]);
-                                    }
-                                    VolumeFlyoutHit::None => {}
-                                }
+                                    .handle_press(bp.event_x as i32, bp.event_y as i32);
+                                need_paint |= self.on_volume_hit(hit);
                             }
                         } else if Some(bp.event) == self.battery_popup.window() {
                             if bp.detail == 1 {
@@ -7829,11 +7921,20 @@ impl TaskbarDaemon {
                             } else if self.task_drag.is_some() {
                                 active_drag_grab = None;
                                 self.finish_task_drag(true, br.root_x as i32, br.root_y as i32);
-                            } else if self.volume_popup.dragging_slider
-                                || self.volume_popup.dragging_stream.is_some()
+                            } else if self.volume_popup.visible()
+                                && (Some(br.event) == self.volume_popup.window()
+                                    || self.volume_popup.dragging_slider
+                                    || self.volume_popup.dragging_stream.is_some())
                             {
-                                self.volume_popup.dragging_slider = false;
-                                self.volume_popup.dragging_stream = None;
+                                // Buttons act on release over the pressed target; released
+                                // anywhere else, the press is cancelled.
+                                let (x, y) = if Some(br.event) == self.volume_popup.window() {
+                                    (br.event_x as i32, br.event_y as i32)
+                                } else {
+                                    (-1, -1)
+                                };
+                                let hit = self.volume_popup.handle_release(x, y);
+                                need_paint |= self.on_volume_hit(hit);
                             } else if self.battery_popup.dragging_bright {
                                 self.battery_popup.dragging_bright = false;
                             }
@@ -8250,7 +8351,7 @@ impl TaskbarDaemon {
             if self.last_sys_poll.elapsed() >= Duration::from_secs(2) {
                 self.last_sys_poll = Instant::now();
                 self.audio_routes.sync();
-                if self.theme_cache.refresh() {
+                if self.theme_cache.refresh() || std::mem::take(&mut self.theme_dirty) {
                     self.reload_config_and_theme();
                 }
                 let mut sys_changed = false;
@@ -8690,7 +8791,7 @@ pub(crate) enum TaskbarCli {
     Refresh(String),
     WinX,
     Mixer,
-    ShutdownDialog(Option<String>),
+    ShutdownDialog(shutdown_dialog::DialogArgs),
     LogoState {
         name: String,
         on: bool,
@@ -8757,12 +8858,9 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<TaskbarCli, (i32, String
             }
             Ok(TaskbarCli::Mixer)
         }
-        "--shutdown-dialog" => {
-            if args.len() > 2 {
-                return Err((2, format!("usage: {APP} --shutdown-dialog [ACTION]")));
-            }
-            Ok(TaskbarCli::ShutdownDialog(args.get(1).cloned()))
-        }
+        "--shutdown-dialog" => shutdown_dialog::parse_args(&args[1..])
+            .map(TaskbarCli::ShutdownDialog)
+            .map_err(|e| (2, e)),
         "--logo-state" => {
             let name = args.get(1).map(String::as_str).unwrap_or("");
             let word = args.get(2).map(String::as_str).unwrap_or("");
@@ -8910,65 +9008,6 @@ fn list_open_windows_json() -> Result<Value, String> {
 // Entrypoint & Front-End CLI Hooks
 // ---------------------------------------------------------------------------
 
-/// Ways to leave offered by the Shut Down box: menu id, label, what it does, question before an
-/// action named on the command line.
-const LEAVE_CHOICES: [(&str, &str, Leave, &str); 3] = [
-    ("sign_out", "Sign out", Leave::Logout, "Sign out of this session?"),
-    ("restart", "Restart", Leave::Reboot, "Restart this PC?"),
-    ("shutdown", "Shut down", Leave::Poweroff, "Shut down this PC?"),
-];
-
-fn leave_choice(word: &str) -> Option<&'static (&'static str, &'static str, Leave, &'static str)> {
-    let id = match word {
-        "logoff" | "logout" | "signout" | "sign-out" => "sign_out",
-        "reboot" => "restart",
-        "poweroff" | "halt" | "power-off" => "shutdown",
-        other => other,
-    };
-    LEAVE_CHOICES.iter().find(|c| c.0 == id)
-}
-
-/// `--shutdown-dialog [ACTION]`: a box in the middle of the screen. Nothing happens without a click.
-fn shutdown_dialog(action: Option<&str>) {
-    // SAFETY: back to the default action; the bar's own handler only sets a flag nobody reads here.
-    unsafe {
-        libc::signal(libc::SIGTERM, libc::SIG_DFL);
-        libc::signal(libc::SIGINT, libc::SIG_DFL);
-    }
-    let Ok((conn, screen)) = x11rb::connect(None) else { return };
-    let Some(mut text) = TextEngine::new(None) else { return };
-    let scale = shm_surface::detect_scale_strict(Some(&conn), screen);
-    let root = &conn.setup().roots[screen];
-    let chosen = if let Some(&(_, label, how, question)) = action.and_then(leave_choice) {
-        let opts = nfua_common_rs::dialogs::ConfirmOpts {
-            title: label,
-            heading: question,
-            body: "This closes all open programs. Save your work first.",
-            confirm_label: label,
-            cancel_label: "Cancel",
-            danger: false,
-        };
-        let light = theme::current_theme().shell_mode == ThemeMode::Light;
-        nfua_common_rs::dialogs::show_confirm_dialog(
-            &conn, screen, root.root, &mut text, scale, light, &opts, &mut || {},
-        )
-        .then_some(how)
-    } else {
-        let mut icons = IconLoader::new();
-        let mut items: Vec<MenuItem> = LEAVE_CHOICES.iter().map(|c| MenuItem::action(c.0, c.1)).collect();
-        items.push(MenuItem::Separator);
-        items.push(MenuItem::action("cancel", "Cancel"));
-        let at = |len: u16, menu: f32| ((f32::from(len) - menu * scale) / 2.0) as i32;
-        let (x, y) = (at(root.width_in_pixels, 160.0), at(root.height_in_pixels, 130.0));
-        context_menu::show_context_menu(&conn, screen, &mut text, &mut icons, &items, x, y, scale, None)
-            .and_then(|id| leave_choice(&id))
-            .map(|c| c.2)
-    };
-    if let Some(how) = chosen {
-        let _ = session::leave_session(how);
-    }
-}
-
 pub fn __nfua_applet_main() -> std::process::ExitCode {
     std::process::Termination::report(__nfua_orig_main())
 }
@@ -8992,7 +9031,7 @@ fn __nfua_orig_main() {
         TaskbarCli::Help => {
             println!(
                 "Usage: nfua-taskbar-rs [--daemon | --standalone | --restart | --reload | \
-                 --refresh [WHAT] | --winx | --mixer | --shutdown-dialog [ACTION] | \
+                 --refresh [WHAT] | --winx | --mixer | --shutdown-dialog [ACTION] [--shot FILE] [--theme dark|light] [--dry-run] | \
                  --logo-state NAME on|off [SECONDS] | --logo-patterns [--json] | \
                  --logo-check FILE | --logo-render ... | --windows | --pin ID | --unpin ID | \
                  --status | --get KEY | --set KEY VAL | --keys [--json] | --quit | --version]"
@@ -9063,11 +9102,8 @@ fn __nfua_orig_main() {
             }
             return;
         }
-        TaskbarCli::ShutdownDialog(choice) => {
-            if !is_dryrun() && !lockwatch::is_session_locked() {
-                shutdown_dialog(choice.as_deref());
-            }
-            return;
+        TaskbarCli::ShutdownDialog(opts) => {
+            std::process::exit(shutdown_dialog::run(&opts));
         }
         TaskbarCli::LogoState { name, on, seconds } => {
             let word = if on { "on" } else { "off" };
@@ -9247,8 +9283,28 @@ fn compute_search_pill_root_rect(
     ]
 }
 
+/// `M` (any layout: the key's first keysym) without Ctrl, Alt or Super: mutes the microphone
+/// while the volume flyout is open.
+fn is_mic_mute_key(sym: u32, state: u16) -> bool {
+    const SHIFT_LOCK_NUM: u16 = 0x0001 | 0x0002 | 0x0010;
+    matches!(sym, 0x6d | 0x4d) && state & !SHIFT_LOCK_NUM & 0x00ff == 0
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn mic_mute_key_is_plain_m_in_any_lock_state() {
+        use super::is_mic_mute_key;
+        for state in [0u16, 0x0001, 0x0002, 0x0010, 0x0013, 0x0100] {
+            assert!(is_mic_mute_key(0x6d, state), "{state:#x}");
+            assert!(is_mic_mute_key(0x4d, state), "{state:#x}");
+        }
+        for state in [0x0004u16, 0x0008, 0x0040, 0x0080] {
+            assert!(!is_mic_mute_key(0x6d, state), "{state:#x}: a shortcut, not the mic");
+        }
+        assert!(!is_mic_mute_key(0x6e, 0));
+    }
 
     #[test]
     fn quick_second_click_minimizes_with_live_active_state() {
@@ -9296,6 +9352,19 @@ mod tests {
     use crate::palette::{compute_accent_palette, TaskbarColors};
     use crate::solar::{zone_coords, ZONE_TAB};
     use crate::sysinfo::format_clock_tm;
+
+    #[test]
+    fn test_search_box_default_width_is_laptop_friendly_and_user_value_kept() {
+        let mut raw = Map::new();
+        raw.insert("search".into(), json!({"mode": "box"}));
+        assert_eq!(TaskbarConfig::from_raw(&raw).search_box_width, 220);
+        assert_eq!(TaskbarConfig::from_raw(&Map::new()).search_box_width, 220);
+        // An explicit user width in config.json wins over the default.
+        raw.insert("search".into(), json!({"mode": "box", "box_width": 300}));
+        assert_eq!(TaskbarConfig::from_raw(&raw).search_box_width, 300);
+        raw.insert("search".into(), json!({"mode": "box", "box_width": 180}));
+        assert_eq!(TaskbarConfig::from_raw(&raw).search_box_width, 180);
+    }
 
     #[test]
     fn test_r13_zero_gap_search_box_and_modern_center_layout() {
@@ -9892,7 +9961,7 @@ mod tests {
             MenuItem::Action { id, label, .. } if id == "taskbar_settings" && label == "Taskbar settings"
         ));
 
-        let clk = build_clock_menu(&cfg, false, false);
+        let clk = build_clock_menu(&cfg);
         let clk_labels: Vec<&str> = clk
             .iter()
             .filter_map(|it| match it {
@@ -9905,6 +9974,26 @@ mod tests {
         assert!(clk_labels.contains(&"Show seconds"));
         assert!(clk_labels.contains(&"Adjust date/time"));
         assert!(clk_labels.contains(&"Open Clock"));
+        assert!(
+            !clk_labels.contains(&"Taskbar settings") && !clk_labels.contains(&"Cascade windows"),
+            "clock right-click menu must stay focused on clock/calendar settings"
+        );
+
+        let ac = build_actioncenter_menu(true);
+        let ac_labels: Vec<&str> = ac
+            .iter()
+            .filter_map(|it| match it {
+                MenuItem::Action { label, .. } | MenuItem::Submenu { label, .. } => Some(label.as_str()),
+                MenuItem::Separator => None,
+            })
+            .collect();
+        assert!(ac_labels.contains(&"Open Action Center"));
+        assert!(ac_labels.contains(&"Focus Assist (Do Not Disturb)"));
+        assert!(ac_labels.contains(&"Notification & Action Center settings"));
+        assert!(
+            !ac_labels.contains(&"Taskbar settings") && !ac_labels.contains(&"Lock the taskbar"),
+            "Action Center right-click menu must stay focused on notifications/Focus Assist"
+        );
     }
 
     #[test]

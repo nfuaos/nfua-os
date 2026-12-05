@@ -27,6 +27,11 @@ pub fn hotkeys_file() -> PathBuf {
     session_dir().join("hotkeys.json")
 }
 
+/// Keyboard layouts and the switch key, set again at every sign-in.
+pub fn keyboard_file() -> PathBuf {
+    session_dir().join("keyboard.json")
+}
+
 /// `$XDG_RUNTIME_DIR/nfua-sessiond.sock`.
 pub fn socket_path() -> PathBuf {
     paths::runtime_dir().join("nfua-sessiond.sock")
@@ -36,6 +41,12 @@ pub fn socket_path() -> PathBuf {
 pub fn legacy_shortcuts_xml() -> PathBuf {
     paths::xdg_base(XdgKind::Config)
         .join("xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml")
+}
+
+/// Keyboard layout file of the previous desktop, read once when `keyboard.json` is missing.
+pub fn legacy_keyboard_xml() -> PathBuf {
+    paths::xdg_base(XdgKind::Config)
+        .join("xfce4/xfconf/xfce-perchannel-xml/keyboard-layout.xml")
 }
 
 /// Every setting `--get` / `--set` / `--keys` knows.
@@ -70,7 +81,9 @@ pub fn key_table() -> KeyTable {
     t.insert("key_repeat_delay", KeySpec::int(0, 0, 5000, "ms before a held key repeats, e.g. 250; 0 = leave as it is"));
     t.insert("key_repeat_rate", KeySpec::int(0, 0, 250, "repeats per second of a held key, e.g. 40; 0 = leave as it is"));
     inputprefs::add_keys(&mut t);
+    crate::accessx::add_keys(&mut t);
     t.insert("import_legacy_hotkeys", KeySpec::bool(true, "import old shortcuts once when hotkeys.json is missing"));
+    t.insert("import_legacy_keyboard", KeySpec::bool(true, "import old keyboard layouts once when keyboard.json is missing"));
     t.insert("window_manager", KeySpec::text("", 400, true, "window manager command; empty = automatic (next sign-in)"));
     t.insert("desktop_name", KeySpec::text("NFUA", 60, false, "XDG_CURRENT_DESKTOP when the login did not set it"));
     t.insert("autostart", KeySpec::bool(true, "run XDG autostart entries (next sign-in)"));

@@ -5,9 +5,11 @@
 use crate::extras;
 use crate::keyboard::{self, KeyboardChoice, KeyboardState};
 use crate::marker;
+use crate::os_update::{self, OsUpdateChoice};
 use crate::safety::{self, Refused};
 use crate::starter::{self, BrowserChoice};
 use crate::studio::{self, LookChoice};
+use crate::system_setup::{self, SystemChoice};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -18,6 +20,12 @@ pub struct Choice {
     pub extras: Option<Vec<String>>,
     pub apps: Option<Vec<String>>,
     pub browser: Option<BrowserChoice>,
+    /// Step 3 "Display & Power".
+    #[serde(default)]
+    pub system: Option<SystemChoice>,
+    /// Step 5 "Apps & Update": upgrade the NFUA OS packages on Finish.
+    #[serde(default)]
+    pub os_update: Option<OsUpdateChoice>,
 }
 
 pub fn normal(choice: &Choice) -> Result<Choice, String> {
@@ -44,12 +52,22 @@ pub fn normal(choice: &Choice) -> Result<Choice, String> {
         None => None,
     };
     let browser = starter::normal_browser(choice.browser.as_ref())?;
+    let system = match &choice.system {
+        Some(sc) => Some(system_setup::normal(sc)?).filter(|n| !n.is_empty()),
+        None => None,
+    };
+    let os_update = match &choice.os_update {
+        Some(u) => Some(os_update::normal(u)?),
+        None => None,
+    };
     Ok(Choice {
         keyboard: kb,
         look: lk,
         extras: ex,
         apps,
         browser,
+        system,
+        os_update,
     })
 }
 
@@ -115,13 +133,24 @@ pub fn plan(choice: &Choice, kb_state: Option<&KeyboardState>) -> Result<Value, 
         json!({ "skipped": true })
     };
 
+    let system_part = match &c.system {
+        Some(sc) => system_setup::plan(sc),
+        None => json!({ "skipped": true }),
+    };
+    let update_part = match &c.os_update {
+        Some(u) => os_update::plan(u),
+        None => json!({ "skipped": true }),
+    };
+
     Ok(json!({
         "gate": safety::gate(),
         "marker": marker::path().to_string_lossy(),
         "parts": {
             "keyboard": kb_part,
+            "system": system_part,
             "look": look_part,
             "extras": extras_part,
+            "os_update": update_part,
         }
     }))
 }
@@ -160,6 +189,22 @@ pub fn text(p: &Value) -> Vec<String> {
         }
     }
 
+    // Display & Power (absent in plans from before this step existed: nothing printed)
+    if let Some(sys) = parts.get("system") {
+        let steps = sys.get("steps").and_then(|v| v.as_array()).filter(|a| !a.is_empty());
+        match steps {
+            None => lines.push("Display & Power: left as it is.".to_string()),
+            Some(steps) => {
+                lines.push("Display & Power:".to_string());
+                for s in steps {
+                    if let Some(w) = s.get("what").and_then(|v| v.as_str()) {
+                        lines.push(format!("  - {w}"));
+                    }
+                }
+            }
+        }
+    }
+
     // Look
     let lk = parts.get("look").unwrap_or(&empty);
     let lk_skipped = lk.get("skipped").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -169,6 +214,7 @@ pub fn text(p: &Value) -> Vec<String> {
     } else if lk.get("error").is_some()
         && lk.get("ui_style").is_none()
         && lk.get("live_wallpaper").is_none()
+        && lk.get("wallpaper").is_none()
         && lk.get("startmenu_layout").is_none()
         && lk.get("folder_icons").is_none()
         && lk.get("icon_style").is_none()
@@ -228,6 +274,16 @@ pub fn text(p: &Value) -> Vec<String> {
                 .unwrap_or(val);
             lines.push(format!(
                 "  - live wallpaper: {label} (desktop/config.json -> wallpaper.live={val})"
+            ));
+        }
+        if let Some(wp) = lk.get("wallpaper") {
+            let val = wp.get("value").and_then(|v| v.as_str()).unwrap_or("");
+            let name = std::path::Path::new(val)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| val.to_string());
+            lines.push(format!(
+                "  - desktop picture: {name} (desktop/config.json -> wallpaper.mode=picture)"
             ));
         }
         if let Some(sm) = lk.get("startmenu_layout") {
@@ -290,7 +346,7 @@ pub fn text(p: &Value) -> Vec<String> {
                 .unwrap_or_else(|| format!("{val} px"));
             if cr.get("available").and_then(|v| v.as_bool()).unwrap_or(false) {
                 lines.push(format!(
-                    "  - window corners: {label} ({val} px; nfua-frames --set corner_radius={val})"
+                    "  - window corners: {label} (frames/config.json -> corner_radius={val}; nfua-wm --reload)"
                 ));
             } else {
                 lines.push(format!(
@@ -417,6 +473,28 @@ pub fn text(p: &Value) -> Vec<String> {
             }
         }
     }
+
+    // NFUA OS update
+    if let Some(up) = parts.get("os_update") {
+        if up.get("skipped").and_then(|v| v.as_bool()).unwrap_or(false) {
+            lines.push("NFUA OS update: not now.".to_string());
+        } else {
+            lines.push("NFUA OS update (last, through App Installer's signed package helper):".to_string());
+            if let Some(steps) = up.get("steps").and_then(|v| v.as_array()) {
+                for s in steps.iter().filter_map(|v| v.as_str()) {
+                    lines.push(format!("  - {s}"));
+                }
+            }
+            if let Some(reds) = up.get("red").and_then(|v| v.as_array()) {
+                for r in reds.iter().filter_map(|v| v.as_str()) {
+                    lines.push(format!("  ! {r}"));
+                }
+            }
+            if up.get("helper").and_then(|v| v.as_bool()) == Some(false) {
+                lines.push("  ! App Installer's system helper is not installed: the update will be skipped.".to_string());
+            }
+        }
+    }
     lines
 }
 
@@ -438,6 +516,14 @@ where
         let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         all_ok &= ok;
         parts.insert("keyboard".into(), r);
+    }
+
+    if let Some(ref sc) = c.system {
+        on_step("system", "Applying display, power, mouse & sound settings...");
+        let r = system_setup::apply(sc, |w| on_step("system", w))?;
+        let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        all_ok &= ok;
+        parts.insert("system".into(), r);
     }
 
     if let Some(ref lk) = c.look {
@@ -568,8 +654,17 @@ where
         parts.insert("extras".into(), r);
     }
 
+    // Last: the longest part, and the one that asks for a password.
+    if let Some(ref up) = c.os_update {
+        on_step("os_update", "Updating NFUA OS...");
+        let r = os_update::apply(up, |w| on_step("os_update", w))?;
+        let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        all_ok &= ok;
+        parts.insert("os_update".into(), r);
+    }
+
     let mut summary = Map::new();
-    for p in ["keyboard", "look", "extras"] {
+    for p in ["keyboard", "system", "look", "extras", "os_update"] {
         let status = match parts.get(p) {
             None => "skipped",
             Some(v) => {

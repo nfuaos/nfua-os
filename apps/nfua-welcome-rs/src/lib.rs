@@ -7,10 +7,12 @@ mod gpu;
 mod keyboard;
 mod marker;
 mod network;
+mod os_update;
 mod restore;
 mod safety;
 mod starter;
 mod studio;
+mod system_setup;
 mod ui;
 
 use finish::Choice;
@@ -27,10 +29,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 use studio::LookChoice;
+use system_setup::{DisplayChoice, PowerChoice, SystemChoice};
 use ui::UiOptions;
 
 const HELP_TEXT: &str = "\
-Welcome (NFUA OS): the first sign-in setup (keyboard, look, optional components).
+Welcome (NFUA OS): the first sign-in setup (keyboard, display & power, look, apps, OS update).
 
     nfua-welcome                       open Welcome (also when it was done before)
     nfua-welcome --standalone          open Welcome in a standalone resizable window
@@ -40,11 +43,16 @@ Welcome (NFUA OS): the first sign-in setup (keyboard, look, optional components)
     nfua-welcome --reset               forget that this user was welcomed (shows at the next sign-in)
     nfua-welcome --plan [CHOICE]       what Finish would do (JSON, nothing changed); CHOICE:
         --layouts us,ua [--variants ,] [--switch keep|none|grp:...] [--system-keyboard]
+        --refresh-rate HZ  --display-scale 100|125|150|175|200
+        --power always-on|balanced|custom [--screen-off 0|5|10|15|30|60]
+                [--sleep 0|15|30|60|120] [--lock never|sleep|screen-off]
+        --scroll-lines 3|5|8  --cursor-size 24|32|48  --numlock on|off  --audio-sink NAME
         --mode light|dark  --accent '#rrggbb'  --accent-surfaces yes|no
         --ui-style classic|modern  --style classic|modern
         --folder-icons classic|esports  --corner-radius 0|4|8|12
-        --live-wallpaper off|aurora-silk|starfield
+        --live-wallpaper off|aurora-silk|starfield|polyhedra
         --extras ID[,ID...]  --apps ID[,ID...]  --browser ID [--default-browser] [--pin-browser]
+        --os-update [PKG,...]   upgrade the NFUA OS packages (administrator password)
     nfua-welcome --finish [CHOICE] --yes   do it without the window (refused from an automation session)
     nfua-welcome --list --json         what the steps would show now
     nfua-welcome --status | --quit | --version
@@ -173,7 +181,75 @@ fn choice_from(args: &[String]) -> Result<Choice, String> {
             pin: has_flag(args, "--pin-browser"),
         });
     }
+    c.system = system_choice_from(args)?;
+    if has_flag(args, "--os-update") {
+        let pkgs = match args.iter().position(|a| a == "--os-update").and_then(|i| args.get(i + 1)) {
+            Some(v) if !v.starts_with("--") => vec![v.clone()],
+            _ => Vec::new(),
+        };
+        c.os_update = Some(os_update::OsUpdateChoice { packages: pkgs });
+    }
     Ok(c)
+}
+
+fn num_opt(args: &[String], name: &str) -> Result<Option<u32>, String> {
+    match opt(args, name)? {
+        None => Ok(None),
+        Some(v) => v
+            .trim()
+            .trim_end_matches('%')
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| format!("{name} needs a whole number")),
+    }
+}
+
+/// `--refresh-rate`, `--display-scale`, `--power ...`, `--scroll-lines`, `--cursor-size`,
+/// `--numlock`, `--audio-sink` (step 3, Display & Power).
+fn system_choice_from(args: &[String]) -> Result<Option<SystemChoice>, String> {
+    let mut sc = SystemChoice::default();
+    if let Some(r) = opt(args, "--refresh-rate")? {
+        let rate: f64 = r
+            .trim()
+            .trim_end_matches("Hz")
+            .trim()
+            .parse()
+            .map_err(|_| "--refresh-rate needs a number of Hz".to_string())?;
+        // The monitor is filled in from `xrandr --query` by `system_setup::normal`.
+        sc.display = Some(DisplayChoice { output: String::new(), width: 0, height: 0, rate });
+    }
+    sc.scale = num_opt(args, "--display-scale")?;
+    let custom_given = ["--screen-off", "--sleep", "--lock"].iter().any(|f| has_flag(args, f));
+    match opt(args, "--power")? {
+        Some(p) => {
+            let mut pc = PowerChoice::preset(p);
+            if p == "custom" {
+                pc.screen_off = num_opt(args, "--screen-off")?.unwrap_or(10);
+                pc.sleep = num_opt(args, "--sleep")?.unwrap_or(30);
+                pc.lock = opt(args, "--lock")?.unwrap_or("sleep").to_string();
+            } else if custom_given {
+                return Err("--screen-off / --sleep / --lock go with --power custom".to_string());
+            }
+            sc.power = Some(pc);
+        }
+        None if custom_given => {
+            return Err("--screen-off / --sleep / --lock go with --power custom".to_string());
+        }
+        None => {}
+    }
+    sc.scroll_lines = num_opt(args, "--scroll-lines")?;
+    sc.cursor_size = num_opt(args, "--cursor-size")?;
+    if let Some(v) = opt(args, "--numlock")? {
+        sc.numlock = Some(match v {
+            "on" | "yes" | "true" => true,
+            "off" | "no" | "false" => false,
+            _ => return Err("--numlock on|off".to_string()),
+        });
+    }
+    if let Some(v) = opt(args, "--audio-sink")? {
+        sc.audio_sink = Some(v.to_string());
+    }
+    Ok((!sc.is_empty()).then_some(sc))
 }
 
 fn stopped_state() -> serde_json::Map<String, Value> {
@@ -310,6 +386,7 @@ fn run_cli(args: Vec<String>) -> i32 {
             "network": network::now(false),
             "keyboard": keyboard::now(),
             "switch_keys": switch_keys,
+            "system": system_setup::now(),
             "look": studio::now(),
             "ui_styles": ui_styles,
             "styles": styles,
@@ -378,8 +455,8 @@ fn run_cli(args: Vec<String>) -> i32 {
                     return fail("--step needs a value", 2);
                 };
                 match v.parse::<usize>() {
-                    Ok(n) if n <= 5 => initial_step = Some(n),
-                    _ => return fail("--step must be 0..5", 2),
+                    Ok(n) if n <= 6 => initial_step = Some(n),
+                    _ => return fail("--step must be 0..6", 2),
                 }
             }
             "--theme" => {
@@ -564,30 +641,53 @@ mod tests {
         let sysd = keyboard::system_default(Some(&sys_kb));
         assert_eq!(sysd.layouts, vec!["us", "ua"]);
         let st = KeyboardState {
-            xfce_manages: false,
             system: sysd,
             session: keyboard::SessionXkb {
                 model: "pc105".into(),
                 layouts: vec!["us".into()],
                 variants: vec!["".into()],
-                options: vec!["compose:menu".into(), "caps:swapescape".into()],
+                options: vec!["compose:menu".into(), "caps:swapescape".into(), "grp:alt_shift_toggle".into()],
                 ok: true,
             },
+            switch: "grp:alt_shift_toggle".into(),
             ..Default::default()
         };
         let (sl, _sv) = keyboard::start_layouts(&st);
-        assert_eq!(sl, vec!["us", "ua"]);
+        assert_eq!(sl, vec!["us"], "the layouts in use come before the system default");
+        let (sl, _sv) = keyboard::start_layouts(&KeyboardState { session: Default::default(), ..st.clone() });
+        assert_eq!(sl, vec!["us", "ua"], "then the system default");
 
+        // The recommended switch key comes first.
+        assert_eq!(keyboard::SWITCH_KEYS[0], ("ctrl_shift_release", "Ctrl+Shift (on release)"));
+        assert!(keyboard::SWITCH_KEYS.iter().any(|(k, _)| *k == "alt_shift_release"));
+
+        // Ctrl+Shift on release: saved for every sign-in, no grp: option live, the session is told.
         let ch = KeyboardChoice {
             layouts: vec!["us".into(), "ua".into()],
             variants: vec!["".into(), "".into()],
-            switch: "grp:alt_shift_toggle".into(),
+            switch: "ctrl_shift_release".into(),
             system: true,
         };
         let p = keyboard::plan(&ch, Some(&st)).unwrap();
-        assert!(p.steps.iter().any(|s| s.dbus.as_deref() == Some("locale1.SetX11Keyboard")));
-        // No bare "Layout variants" line in "What Finish will do"
-        assert!(p.steps.iter().any(|s| s.what == "Layout variants: the standard ones"));
+        assert_eq!(p.switch, "ctrl_shift_release");
+        let save = p.steps[0].save.as_ref().expect("keyboard.json is written first");
+        assert_eq!(save["layouts"], serde_json::json!(["us", "ua"]));
+        assert_eq!(save["switch"], serde_json::json!("ctrl_shift_release"));
+        assert!(save.get("options").is_none(), "no saved options: the session keeps the server's");
+        assert!(p.steps[0].what.contains("variants: the standard ones"), "{}", p.steps[0].what);
+        let live = &p.steps.iter().find(|s| s.argv.first().map(String::as_str) == Some("setxkbmap")).unwrap().argv;
+        assert_eq!(
+            live,
+            &["setxkbmap", "-model", "pc105", "-layout", "us,ua", "-variant", ",", "-option", "", "-option", "compose:menu,caps:swapescape"]
+        );
+        let tell = p.steps.iter().find(|s| s.argv == ["nfua-sessiond", "--reload-keyboard"]).unwrap();
+        assert!(tell.best_effort);
+        assert!(p.steps.iter().all(|s| s.argv.first().map(String::as_str) != Some("xfconf-query")));
+        let sys = p.steps.iter().find(|s| s.dbus.as_deref() == Some("locale1.SetX11Keyboard")).unwrap();
+        assert_eq!(sys.args.as_ref().unwrap()[3], "grp:ctrl_shift_toggle", "the sign-in screen has no release switch");
+        assert!(p.red.iter().any(|r| r.contains("administrator password")));
+
+        // An XKB switch key goes into the live options; "keep" keeps the current one.
         let ch_var = KeyboardChoice {
             layouts: vec!["us".into(), "ua".into()],
             variants: vec!["".into(), "phonetic".into()],
@@ -595,9 +695,43 @@ mod tests {
             system: false,
         };
         let pv = keyboard::plan(&ch_var, Some(&st)).unwrap();
-        assert!(pv.steps.iter().any(|s| s.what == "Layout variants: standard, phonetic"));
-        assert!(p.red.iter().any(|r| r.contains("caps:swapescape")));
-        assert!(p.red.iter().any(|r| r.contains("administrator password")));
+        assert!(pv.steps[0].what.contains("variants: standard, phonetic"), "{}", pv.steps[0].what);
+        assert_eq!(pv.switch, "grp:alt_shift_toggle");
+        let live = &pv.steps[1].argv;
+        assert_eq!(live.last().unwrap(), "compose:menu,caps:swapescape,grp:alt_shift_toggle");
+        assert!(!pv.steps.iter().any(|s| s.dbus.is_some()));
+
+        // Saved options and model stay; "none" leaves no switch key.
+        let saved = keyboard::SavedKeyboard {
+            layouts: vec!["us".into(), "de".into()],
+            variants: vec!["".into(), "".into()],
+            switch: "alt_shift_release".into(),
+            options: Some(vec!["compose:menu".into()]),
+            model: "pc104".into(),
+        };
+        let with_file = KeyboardState { saved: Some(saved.clone()), switch: "alt_shift_release".into(), ..st.clone() };
+        assert_eq!(keyboard::start_layouts(&with_file).0, vec!["us", "de"], "the saved layouts come first");
+        let none = KeyboardChoice { layouts: vec!["us".into(), "de".into()], variants: vec![], switch: "none".into(), system: false };
+        let pn = keyboard::plan(&none, Some(&with_file)).unwrap();
+        let save = pn.steps[0].save.as_ref().unwrap();
+        assert_eq!((save["switch"].as_str(), save["model"].as_str()), (Some(""), Some("pc104")));
+        assert_eq!(save["options"], serde_json::json!(["compose:menu"]));
+        assert_eq!(
+            pn.steps[1].argv,
+            ["setxkbmap", "-model", "pc104", "-layout", "us,de", "-variant", ",", "-option", "", "-option", "compose:menu"]
+        );
+        assert!(pn.notes.iter().any(|n| n.contains("taskbar")));
+
+        // keyboard.json is read back as written.
+        let kb_file = dir.join("keyboard.json");
+        fs::write(&kb_file, serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(keyboard::saved_now(Some(&kb_file)), Some(saved));
+        fs::write(&kb_file, r#"{"layouts": ["us", "ua"]}"#).unwrap();
+        let k = keyboard::saved_now(Some(&kb_file)).unwrap();
+        assert_eq!((k.switch.as_str(), k.variants.len()), ("ctrl_shift_release", 2), "the session's default switch");
+        assert_eq!(keyboard::current_switch(Some(&k), &st.session), "ctrl_shift_release");
+        assert_eq!(keyboard::current_switch(None, &st.session), "grp:alt_shift_toggle");
+        assert_eq!(keyboard::current_switch(None, &Default::default()), "ctrl_shift_release");
 
         // Invalid layout rejected
         let bad = KeyboardChoice {
@@ -877,6 +1011,12 @@ mod tests {
         assert_eq!(draw_cfg["wallpaper"]["mode"], json!("picture"));
         assert_eq!(draw_cfg["wallpaper"]["image"], json!("/tmp/a.png"));
         assert_eq!(draw_cfg["show_icons"], json!(true));
+        studio::merge_live_wallpaper_file(&desk_path, "Polyhedra").unwrap();
+        assert_eq!(studio::read_live_wallpaper_from(&desk_path), "polyhedra");
+        let draw_cfg: Value = serde_json::from_str(&fs::read_to_string(&desk_path).unwrap()).unwrap();
+        assert_eq!(draw_cfg["wallpaper"]["live"], json!("polyhedra"));
+        assert_eq!(draw_cfg["wallpaper"]["mode"], json!("picture"));
+        assert!(studio::merge_live_wallpaper_file(&desk_path, "kepler-ish").is_err());
 
         // CLI parser & validation for --ui-style and --live-wallpaper
         let cli_args: Vec<String> = [
@@ -904,6 +1044,77 @@ mod tests {
         restore("NFUA_WELCOME_READONLY", prev_ro);
         restore("NFUA_SHELL_THEME_FILE", prev_th);
         restore("NFUA_SHELL_UI_STYLE", prev_us);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_corner_radius_and_wallpaper_written_directly_to_config() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = env::temp_dir().join(format!("nfua-welcome-corners-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let prev_cfg = env::var_os("XDG_CONFIG_HOME");
+        let prev_h = env::var_os("NFUA_HARNESS");
+        let prev_f = env::var_os("NFUA_WELCOME_FENCE");
+        let cfg_home = tmp.join(".config");
+        env::set_var("XDG_CONFIG_HOME", &cfg_home);
+        env::set_var("NFUA_HARNESS", "1");
+        env::set_var("NFUA_WELCOME_FENCE", &tmp);
+
+        // Window corners: frames/config.json -> corner_radius, siblings kept.
+        let frames = studio::frames_config_path();
+        assert!(frames.ends_with("nfua/frames/config.json"), "{}", frames.display());
+        assert!(frames.starts_with(&cfg_home));
+        assert_eq!(studio::read_corner_radius_from(&frames), 0, "missing file = square");
+        fs::create_dir_all(frames.parent().unwrap()).unwrap();
+        fs::write(&frames, r##"{"button_side":"right","corner_radius":0,"title_active":"#000000"}"##).unwrap();
+        studio::merge_corner_radius_file(&frames, 8).unwrap();
+        assert_eq!(studio::read_corner_radius_from(&frames), 8);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&frames).unwrap()).unwrap();
+        assert_eq!(v["corner_radius"], json!(8));
+        assert_eq!(v["button_side"], json!("right"));
+        assert_eq!(v["title_active"], json!("#000000"));
+        assert_eq!(studio::current_corner_radius(), (true, 8), "read back without the old frames tool");
+        assert!(studio::merge_corner_radius_file(&frames, 5).is_err(), "only 0 / 4 / 8 / 12");
+        assert_eq!(studio::read_corner_radius_from(&frames), 8);
+        // Fenced: nothing outside the test folder is written.
+        let outside = env::temp_dir().join("nfua-welcome-outside-fence.json");
+        assert!(studio::merge_corner_radius_file(&outside, 4).is_err());
+        assert!(!outside.exists());
+
+        // Desktop picture: desktop/config.json -> wallpaper.mode=picture + wallpaper.image.
+        let desk = studio::desktop_config_path();
+        fs::create_dir_all(desk.parent().unwrap()).unwrap();
+        fs::write(&desk, r##"{"wallpaper":{"mode":"color","color":"#102030","live":"starfield"},"show_icons":true}"##).unwrap();
+        studio::merge_wallpaper_file(&desk, "/usr/share/backgrounds/nfua/nfua-ember-ridge-4k.jpg").unwrap();
+        let d: Value = serde_json::from_str(&fs::read_to_string(&desk).unwrap()).unwrap();
+        assert_eq!(d["wallpaper"]["mode"], json!("picture"));
+        assert_eq!(d["wallpaper"]["image"], json!("/usr/share/backgrounds/nfua/nfua-ember-ridge-4k.jpg"));
+        assert_eq!(d["wallpaper"]["color"], json!("#102030"));
+        assert_eq!(d["wallpaper"]["live"], json!("starfield"));
+        assert_eq!(d["show_icons"], json!(true));
+        assert!(studio::merge_wallpaper_file(&desk, "  ").is_err());
+
+        // A picture alone is not a Studio preset (applies without NFUA Studio installed).
+        let only_wp = studio::LookChoice { wallpaper: Some("x".into()), ..Default::default() };
+        assert!(!studio::has_studio_parts(&only_wp));
+        assert!(!studio::is_empty(&only_wp));
+        let only_cr = studio::LookChoice { corner_radius: Some(4), ..Default::default() };
+        assert!(!studio::is_empty(&only_cr));
+
+        // The plan names the frames file and the window-manager reload, not the old tool.
+        let plan = studio::plan(&only_cr).unwrap();
+        assert_eq!(plan["corner_radius"]["available"], json!(true));
+        assert_eq!(plan["corner_radius"]["reload"], json!(["nfua-wm", "--reload"]));
+        assert!(plan["corner_radius"]["file"].as_str().unwrap().ends_with("frames/config.json"));
+
+        let restore = |k: &str, v: Option<std::ffi::OsString>| match v {
+            Some(val) => env::set_var(k, val),
+            None => env::remove_var(k),
+        };
+        restore("XDG_CONFIG_HOME", prev_cfg);
+        restore("NFUA_HARNESS", prev_h);
+        restore("NFUA_WELCOME_FENCE", prev_f);
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1008,6 +1219,158 @@ mod tests {
         match prev {
             Some(v) => env::set_var("XDG_CONFIG_HOME", v),
             None => env::remove_var("XDG_CONFIG_HOME"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_display_power_and_update_cli_plan_text() {
+        let args: Vec<String> = [
+            "--display-scale", "150%", "--power", "custom", "--screen-off", "15", "--sleep", "60",
+            "--lock", "screen-off", "--scroll-lines", "5", "--cursor-size", "48", "--numlock", "off",
+            "--audio-sink", "alsa_output.analog-stereo", "--os-update",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let ch = finish::normal(&choice_from(&args).unwrap()).unwrap();
+        let sys = ch.system.as_ref().unwrap();
+        assert_eq!(sys.scale, Some(150));
+        let pw = sys.power.as_ref().unwrap();
+        assert_eq!((pw.preset.as_str(), pw.screen_off, pw.sleep, pw.lock.as_str()), ("custom", 15, 60, "screen-off"));
+        assert_eq!((sys.scroll_lines, sys.cursor_size, sys.numlock), (Some(5), Some(48), Some(false)));
+        assert_eq!(ch.os_update.as_ref().unwrap().packages, os_update::OS_PACKAGES);
+
+        // Explicit packages after --os-update; bad values are usage errors
+        let a2: Vec<String> = ["--os-update", "nfua-release", "--power", "always-on"].iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(finish::normal(&choice_from(&a2).unwrap()).unwrap().os_update.unwrap().packages, vec!["nfua-release"]);
+        for bad in [
+            &["--screen-off", "5"][..],
+            &["--power", "always-on", "--sleep", "15"],
+            &["--display-scale", "110"],
+            &["--numlock", "maybe"],
+            &["--os-update", "bash"],
+        ] {
+            let a: Vec<String> = bad.iter().map(|s| (*s).to_string()).collect();
+            assert!(choice_from(&a).and_then(|c| finish::normal(&c)).is_err(), "{bad:?}");
+        }
+        // No step-3 flags -> step 3 is left alone
+        assert!(choice_from(&["--mode".to_string(), "dark".to_string()]).unwrap().system.is_none());
+
+        // Finish plan text: new parts sit in wizard order
+        let p = json!({
+            "parts": {
+                "keyboard": { "skipped": true },
+                "system": { "steps": [
+                    { "what": "refresh rate: HDMI-1 at 2560\u{d7}1440 -> 144 Hz", "argv": ["xrandr"] },
+                    { "what": "display scale: 150% (new apps and the next sign-in)", "file": "/x", "set": {} }
+                ] },
+                "look": { "skipped": true },
+                "extras": { "skipped": true },
+                "os_update": os_update::plan(&os_update::OsUpdateChoice { packages: vec!["nfua-shell-rs".into()] }),
+            }
+        });
+        let lines = finish::text(&p);
+        assert_eq!(lines[0], "Keyboard: left as it is.");
+        assert_eq!(lines[1], "Display & Power:");
+        assert!(lines[2].contains("144 Hz") && lines[3].contains("150%"));
+        assert_eq!(lines[4], "Look: left as it is.");
+        let upd = lines.iter().position(|l| l.starts_with("NFUA OS update (last")).unwrap();
+        assert!(lines[upd + 2].contains("upgrade nfua-shell-rs (apt-get install --only-upgrade)"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("  ! NFUA OS update: asks for the administrator password")));
+
+        let skipped = json!({ "parts": { "system": { "steps": [] }, "os_update": { "skipped": true } } });
+        let l2 = finish::text(&skipped);
+        assert!(l2.contains(&"Display & Power: left as it is.".to_string()));
+        assert!(l2.contains(&"NFUA OS update: not now.".to_string()));
+    }
+
+    #[test]
+    fn test_new_steps_never_change_the_machine_from_an_automation_session() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = env::var_os("NFUA_AUTOMATION");
+        env::set_var("NFUA_AUTOMATION", "1");
+        assert!(safety::gate().is_some());
+        let sc = system_setup::SystemChoice {
+            power: Some(PowerChoice::preset("always-on")),
+            audio_sink: Some("alsa_output.analog-stereo".into()),
+            ..Default::default()
+        };
+        assert!(system_setup::apply(&sc, |_| {}).is_err(), "Display & Power refused");
+        assert!(os_update::apply(&os_update::OsUpdateChoice::default(), |_| {}).is_err(), "OS update refused");
+        let c = Choice { system: Some(sc), os_update: Some(Default::default()), ..Default::default() };
+        assert!(finish::run(&c, |_, _| {}).is_err(), "Finish refused");
+        assert!(system_setup::play_test("alsa_output.analog-stereo").is_err(), "no test sound either");
+        // Program steps are refused even when called one by one
+        let step = system_setup::Step { what: "x".into(), argv: vec!["xset".into(), "-dpms".into()], ..Default::default() };
+        assert!(system_setup::run_step(&step).is_err());
+        match prev {
+            Some(v) => env::set_var("NFUA_AUTOMATION", v),
+            None => env::remove_var("NFUA_AUTOMATION"),
+        }
+    }
+
+    #[test]
+    fn test_display_power_files_persist_inside_the_test_fence_only() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = env::temp_dir().join(format!("nfua-welcome-sys-persist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("power")).unwrap();
+        let prev_h = env::var_os("NFUA_HARNESS");
+        let prev_f = env::var_os("NFUA_WELCOME_FENCE");
+        env::set_var("NFUA_HARNESS", "1");
+        env::set_var("NFUA_WELCOME_FENCE", &tmp);
+
+        let power = tmp.join("power/config.json");
+        fs::write(&power, r#"{"plan":"balanced","button":"ask","plan_timeouts":{"balanced":{"display_off":3}}}"#).unwrap();
+        let files = system_setup::Files {
+            scale: tmp.join("shell/scale.json"),
+            power: power.clone(),
+            lockscreen: tmp.join("lockscreen/config.json"),
+            session: tmp.join("session/config.json"),
+            scroll: tmp.join("scroll/config.json"),
+            display_mode: tmp.join("settings/display-mode.json"),
+        };
+        let c = system_setup::SystemChoice {
+            scale: Some(125),
+            power: Some(PowerChoice { preset: "custom".into(), screen_off: 30, sleep: 120, lock: "screen-off".into() }),
+            scroll_lines: Some(8),
+            cursor_size: Some(48),
+            numlock: Some(true),
+            ..Default::default()
+        };
+        for st in system_setup::plan_with(&c, &files, false).iter().filter(|s| s.file.is_some()) {
+            system_setup::run_step(st).unwrap();
+        }
+        let read = |p: &std::path::Path| -> Value { serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap() };
+        let pw = read(&power);
+        assert_eq!((pw["display_off"].as_u64(), pw["sleep_after_battery"].as_u64()), (Some(30), Some(120)));
+        assert_eq!((pw["lock_on_idle"].as_bool(), pw["wakeup_password"].as_bool()), (Some(true), Some(true)));
+        assert_eq!(pw["button"], json!("ask"), "other power keys are kept");
+        assert!(pw["plan_timeouts"]["balanced"].get("display_off").is_none(), "per-plan override cleared");
+        assert_eq!(read(&files.lockscreen)["idle_minutes"], json!(30));
+        assert_eq!(read(&files.scale)["scale"], json!(1.25));
+        assert_eq!(read(&files.scroll)["lines"], json!(8));
+        let sess = read(&files.session);
+        assert_eq!((sess["cursor_size"].as_u64(), sess["numlock"].as_bool()), (Some(60), Some(true)), "48 at 125 %");
+
+        // A file step aimed outside the fence is refused
+        let out = system_setup::Step {
+            what: "x".into(),
+            file: Some("/tmp/nfua-welcome-outside-fence.json".into()),
+            set: Some(serde_json::Map::new()),
+            ..Default::default()
+        };
+        assert!(system_setup::run_step(&out).is_err());
+        assert!(!std::path::Path::new("/tmp/nfua-welcome-outside-fence.json").exists());
+
+        match prev_h {
+            Some(v) => env::set_var("NFUA_HARNESS", v),
+            None => env::remove_var("NFUA_HARNESS"),
+        }
+        match prev_f {
+            Some(v) => env::set_var("NFUA_WELCOME_FENCE", v),
+            None => env::remove_var("NFUA_WELCOME_FENCE"),
         }
         let _ = fs::remove_dir_all(&tmp);
     }

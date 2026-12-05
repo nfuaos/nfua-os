@@ -334,6 +334,45 @@ fn blit_icon_onto_pixmap(pm: &mut Pixmap, rgba: &[u8], iw: u32, ih: u32, dx: i32
     }
 }
 
+/// Colour the idle (not active, not hovered) blades are pulled towards, so the
+/// active blade stands out at full brightness.
+pub const DIM_TO: (u8, u8, u8) = (18, 22, 28);
+pub const DIM_AMOUNT: f32 = 0.32;
+/// Green-cyan "live" dot of the `ACTIVE` badge and the hub status line.
+pub const ACTIVE_DOT: (u8, u8, u8) = (46, 230, 160);
+/// Logical height of the `ACTIVE` badge row inside the active blade.
+pub const PILL_H: f32 = 13.0;
+const PILL_GAP: f32 = 3.0;
+
+/// Fill of one blade: hovered pops brighter, the active one keeps its full colour,
+/// every other blade is dimmed while some preset is active.
+pub fn blade_fill(base: (u8, u8, u8), hot: bool, active: bool, any_active: bool) -> (u8, u8, u8) {
+    if hot {
+        mix_rgb(base, (255, 255, 255), 0.14)
+    } else if active || !any_active {
+        base
+    } else {
+        mix_rgb(base, DIM_TO, DIM_AMOUNT)
+    }
+}
+
+/// Colour that marks the active blade in the hub and on the pointer glow:
+/// the preset colour, or a warm gold for white / very light presets.
+pub fn active_tint(colour: &str) -> (u8, u8, u8) {
+    let col = parse_rgb(colour);
+    if luma(col) > 0.85 {
+        (255, 204, 77)
+    } else {
+        mix_rgb(col, (255, 255, 255), 0.25)
+    }
+}
+
+/// Active pointer arrow (logical units, relative to the hub centre along the
+/// blade's middle direction): tip radius, base radius, half width of the base.
+pub const ARROW_TIP: f32 = R_IN + 14.0;
+pub const ARROW_BASE: f32 = R_IN - 8.0;
+pub const ARROW_HALF: f32 = 11.0;
+
 pub struct WheelRenderOpts<'a> {
     pub presets: &'a [Preset],
     pub active: Option<&'a str>,
@@ -385,6 +424,11 @@ pub fn render_wheel_into_surface(
         ));
     }
 
+    let active_idx = opts
+        .active
+        .and_then(|aid| opts.presets.iter().position(|p| p.id == aid));
+    let any_active = active_idx.is_some();
+
     // 2. Draw blades + detached outer accent rims + icons
     for (i, pr) in opts.presets.iter().enumerate() {
         let (start, span) = slice_angles(n, i);
@@ -397,16 +441,18 @@ pub fn render_wheel_into_surface(
         let col = parse_rgb(&pr.colour);
         let is_light = luma(col) > 0.85;
         let base_fill = if is_light { (72, 81, 93) } else { col };
-        let rim_col = if is_light {
+        let rim_full = if is_light {
             (255, 255, 255)
         } else {
             mix_rgb(col, (255, 255, 255), 0.35)
         };
-        let fill = if hot {
-            mix_rgb(base_fill, (255, 255, 255), 0.14)
+        let idle = !hot && !is_active && any_active;
+        let rim_col = if idle {
+            mix_rgb(rim_full, DIM_TO, DIM_AMOUNT)
         } else {
-            base_fill
+            rim_full
         };
+        let fill = blade_fill(base_fill, hot, is_active, any_active);
 
         let ox = if hot { s(POP_OUT) * mid_rad.cos() } else { 0.0 };
         let oy = if hot { -s(POP_OUT) * mid_rad.sin() } else { 0.0 };
@@ -432,14 +478,23 @@ pub fn render_wheel_into_surface(
             paint.anti_alias = true;
             pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
 
+            // Hovered: bright highlight border; active: crisp white edge; idle: faint.
+            let (b_alpha, b_w) = if hot {
+                (215, 1.8)
+            } else if is_active {
+                (120, 1.3)
+            } else {
+                (26, 1.0)
+            };
             let mut border = Paint::default();
-            border.set_color_rgba8(255, 255, 255, if hot { 68 } else { 30 });
+            border.set_color_rgba8(255, 255, 255, b_alpha);
             border.anti_alias = true;
             pm.stroke_path(
                 &path,
                 &border,
                 &Stroke {
-                    width: s(1.0).max(1.0),
+                    width: s(b_w).max(1.0),
+                    line_join: LineJoin::Round,
                     ..Stroke::default()
                 },
                 Transform::identity(),
@@ -456,10 +511,10 @@ pub fn render_wheel_into_surface(
         push_arc(&mut rpb, b_cx, b_cy, s(R_RIM), r_start, r_span, true);
         if let Some(rpath) = rpb.finish() {
             if hot || is_active {
-                let glows: &[(f32, u8)] = if hot {
-                    &[(14.0, 28), (10.5, 52), (7.5, 92)]
+                let glows: &[(f32, u8)] = if is_active {
+                    &[(16.0, 30), (12.0, 58), (8.5, 105)]
                 } else {
-                    &[(11.0, 22), (8.0, 48)]
+                    &[(14.0, 28), (10.5, 52), (7.5, 92)]
                 };
                 for &(gw, ga) in glows {
                     let mut gp = Paint::default();
@@ -492,6 +547,43 @@ pub fn render_wheel_into_surface(
                 Transform::identity(),
                 None,
             );
+        }
+
+        // Active: a second, thin bright rim just outside the accent rim (double rim glow).
+        if is_active {
+            let r2 = R_RIM + 5.0;
+            let pad2 = ((1.0 / r2).to_degrees()) + 0.5;
+            let mut apb = PathBuilder::new();
+            push_arc(
+                &mut apb,
+                b_cx,
+                b_cy,
+                s(r2),
+                b_start + pad2,
+                (b_span - 2.0 * pad2).max(2.0),
+                true,
+            );
+            if let Some(apath) = apb.finish() {
+                for &(gw, ga, c) in &[
+                    (6.0f32, 70u8, rim_full),
+                    (2.0, 255, mix_rgb(rim_full, (255, 255, 255), 0.6)),
+                ] {
+                    let mut gp = Paint::default();
+                    gp.set_color_rgba8(c.0, c.1, c.2, ga);
+                    gp.anti_alias = true;
+                    pm.stroke_path(
+                        &apath,
+                        &gp,
+                        &Stroke {
+                            width: s(gw),
+                            line_cap: LineCap::Round,
+                            ..Stroke::default()
+                        },
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
         }
 
         // Dashed outer selection indicator (Configurator WheelPreview only)
@@ -575,14 +667,10 @@ pub fn render_wheel_into_surface(
         );
     }
 
-    // Directional white pointer wedge
-    let ptr_idx = match opts.hover {
-        HoverTarget::Slice(idx) => Some(idx),
-        _ => opts
-            .active
-            .and_then(|aid| opts.presets.iter().position(|p| p.id == aid)),
-    };
-    if let Some(idx) = ptr_idx {
+    // Active pointer arrow: always points at the ACTIVE blade (hover never moves it),
+    // bright white with a glow halo in the active colour and a dark keyline.
+    if let Some(idx) = active_idx {
+        let tint = active_tint(&opts.presets[idx].colour);
         let (p_start, p_span) = slice_angles(n, idx);
         let p_mid = (p_start + p_span * 0.5) * PI / 180.0;
         let ux = p_mid.cos();
@@ -590,17 +678,49 @@ pub fn render_wheel_into_surface(
         let px = -uy;
         let py = ux;
         let mut pb = PathBuilder::new();
-        pb.move_to(ctr + s(R_IN + 6.5) * ux, ctr + s(R_IN + 6.5) * uy);
+        pb.move_to(ctr + s(ARROW_TIP) * ux, ctr + s(ARROW_TIP) * uy);
         pb.line_to(
-            ctr + s(R_IN - 5.0) * ux + s(5.5) * px,
-            ctr + s(R_IN - 5.0) * uy + s(5.5) * py,
+            ctr + s(ARROW_BASE) * ux + s(ARROW_HALF) * px,
+            ctr + s(ARROW_BASE) * uy + s(ARROW_HALF) * py,
         );
+        // Notched back (arrowhead), so the shape reads as a pointer, not a blob.
+        pb.line_to(ctr + s(ARROW_BASE + 5.0) * ux, ctr + s(ARROW_BASE + 5.0) * uy);
         pb.line_to(
-            ctr + s(R_IN - 5.0) * ux - s(5.5) * px,
-            ctr + s(R_IN - 5.0) * uy - s(5.5) * py,
+            ctr + s(ARROW_BASE) * ux - s(ARROW_HALF) * px,
+            ctr + s(ARROW_BASE) * uy - s(ARROW_HALF) * py,
         );
         pb.close();
         if let Some(tri) = pb.finish() {
+            for &(gw, ga) in &[(9.0f32, 40u8), (6.0, 80), (3.5, 150)] {
+                let mut gp = Paint::default();
+                gp.set_color_rgba8(tint.0, tint.1, tint.2, ga);
+                gp.anti_alias = true;
+                pm.stroke_path(
+                    &tri,
+                    &gp,
+                    &Stroke {
+                        width: s(gw),
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+            let mut kp = Paint::default();
+            kp.set_color_rgba8(10, 12, 16, 230);
+            kp.anti_alias = true;
+            pm.stroke_path(
+                &tri,
+                &kp,
+                &Stroke {
+                    width: s(1.4),
+                    line_join: LineJoin::Miter,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
             let mut wp = Paint::default();
             wp.set_color_rgba8(255, 255, 255, 255);
             wp.anti_alias = true;
@@ -626,6 +746,8 @@ pub fn render_wheel_into_surface(
         r: f32,
     }
     struct BladeLayout {
+        /// `ACTIVE` badge: top y and centre x (logical, hub-relative).
+        pill: Option<(f32, f32)>,
         ox: f32,
         oy: f32,
         icon_cx: f32,
@@ -642,13 +764,11 @@ pub fn render_wheel_into_surface(
         let (start, span) = slice_angles(n, i);
         let mid_rad = (start + span * 0.5) * PI / 180.0;
         let hot = opts.hover == HoverTarget::Slice(i);
+        let is_active = active_idx == Some(i);
         let col = parse_rgb(&pr.colour);
         let base_fill = if luma(col) > 0.85 { (72, 81, 93) } else { col };
-        let fill = if hot {
-            mix_rgb(base_fill, (255, 255, 255), 0.14)
-        } else {
-            base_fill
-        };
+        let fill = blade_fill(base_fill, hot, is_active, any_active);
+
         let fg = if luma(fill) < 0.55 {
             (255, 255, 255)
         } else {
@@ -693,6 +813,8 @@ pub fn render_wheel_into_surface(
                     }
                 })
                 .collect();
+            // The badge sits above the icon without moving the blade's own content,
+            // so labels never slide into the narrow end of a blade.
             let block = isz + if hs.is_empty() { 0.0 } else { 4.0 } + hs.iter().sum::<f32>();
             let mut y = ay - block * 0.5;
             let mut rows = vec![(y, y + isz)];
@@ -759,6 +881,14 @@ pub fn render_wheel_into_surface(
         let (l0, r0) = rooms[0];
         let icon_cx = (l0 + r0) * 0.5;
         let icon_y0 = rows_y[0].0;
+        let pill = if is_active {
+            let y1 = icon_y0 - PILL_GAP;
+            let y0 = y1 - PILL_H;
+            let (pl, pr_) = room_in_blade(n, i, ax, y0, y1).unwrap_or((l0, r0));
+            Some((y0, (pl + pr_) * 0.5))
+        } else {
+            None
+        };
 
         // Draw icon into pixmap
         let isz_px = s(isz).round() as u32;
@@ -815,6 +945,7 @@ pub fn render_wheel_into_surface(
         }
 
         layouts.push(BladeLayout {
+            pill,
             ox,
             oy,
             icon_cx,
@@ -951,7 +1082,48 @@ pub fn render_wheel_into_surface(
             }
         }
 
-        // Center hub "× ESC"
+        // ACTIVE badge: dark pill, glowing live dot, bold label.
+        for lay in &layouts {
+            let Some((py0, pcx)) = lay.pill else { continue };
+            let label = "ACTIVE";
+            let plpx = 7.0 * PT_TO_PX;
+            let lw = eng.measure_width(label, plpx, eff_scale, FontRole::UiBold);
+            let dot_r = s(3.0);
+            let pad = s(5.0);
+            let gap = s(4.0);
+            let pw = (pad + dot_r * 2.0 + gap + lw as f32 + pad).round() as i32;
+            let ph = s(PILL_H).round() as i32;
+            let px0 = dst_x + (ctr + s(lay.ox + pcx)).round() as i32 - pw / 2;
+            let py0 = dst_y + (ctr + s(lay.oy + py0)).round() as i32;
+            draw_rounded_box(
+                surface,
+                px0,
+                py0,
+                pw,
+                ph,
+                s(3.0),
+                (12, 14, 19),
+                Some(mix_rgb(ACTIVE_DOT, (12, 14, 19), 0.35)),
+                s(1.0).max(1.0),
+            );
+            let dcx = px0 as f32 + pad + dot_r;
+            let dcy = py0 as f32 + ph as f32 * 0.5;
+            draw_glow_dot(surface, dcx, dcy, dot_r, ACTIVE_DOT);
+            let (asc, _desc, lh) = eng.line_metrics(plpx, eff_scale, FontRole::UiBold);
+            surface.draw_text(
+                eng,
+                (dcx + dot_r + gap).round() as i32,
+                py0 + (ph - lh) / 2 + asc,
+                px0 + pw + 4,
+                label,
+                plpx,
+                eff_scale,
+                FontRole::UiBold,
+                (255, 255, 255),
+            );
+        }
+
+        // Center hub: active preset status line above "× ESC"
         let hub_fg = if hot_centre {
             (255, 255, 255)
         } else {
@@ -960,10 +1132,46 @@ pub fn render_wheel_into_surface(
         let hub_txt = "× ESC";
         let tw = eng.measure_width(hub_txt, hub_lpx, eff_scale, FontRole::UiBold);
         let (asc, _desc, lh) = eng.line_metrics(hub_lpx, eff_scale, FontRole::UiBold);
+        let status = active_idx.map(|i| &opts.presets[i]);
+        let esc_top = if status.is_some() {
+            dst_y + ctr as i32 + s(1.0) as i32
+        } else {
+            dst_y + ctr as i32 - lh / 2
+        };
+        if let Some(pr) = status {
+            let tint = active_tint(&pr.colour);
+            let st_lpx = 7.0 * PT_TO_PX;
+            let (sasc, _sd, slh) = eng.line_metrics(st_lpx, eff_scale, FontRole::UiBold);
+            let max_w = s(2.0 * (R_IN - 7.0)).round() as i32;
+            let dot_r = s(2.2);
+            let dw = (dot_r * 2.0 + s(3.0)).round() as i32;
+            let nm = eng.elide_right(&pr.name, (max_w - dw).max(8), st_lpx, eff_scale, FontRole::UiBold);
+            let nw = eng.measure_width(&nm, st_lpx, eff_scale, FontRole::UiBold);
+            let x0 = dst_x + ctr as i32 - (dw + nw) / 2;
+            let top = dst_y + ctr as i32 - s(1.0) as i32 - slh;
+            draw_glow_dot(
+                surface,
+                x0 as f32 + dot_r,
+                top as f32 + slh as f32 * 0.5,
+                dot_r,
+                ACTIVE_DOT,
+            );
+            surface.draw_text(
+                eng,
+                x0 + dw,
+                top + sasc,
+                dst_x + side as i32,
+                &nm,
+                st_lpx,
+                eff_scale,
+                FontRole::UiBold,
+                tint,
+            );
+        }
         surface.draw_text(
             eng,
             dst_x + ctr as i32 - tw / 2,
-            dst_y + ctr as i32 - lh / 2 + asc,
+            esc_top + asc,
             dst_x + side as i32,
             hub_txt,
             hub_lpx,
@@ -1547,6 +1755,24 @@ pub fn draw_circle(
     );
 }
 
+/// A small dot with a soft halo (the `ACTIVE` badge's live light).
+fn draw_glow_dot(surface: &mut ShmSurface, cx: f32, cy: f32, r: f32, col: (u8, u8, u8)) {
+    let sz = (r * 6.0 + 4.0).ceil() as u32;
+    let Some(mut pm) = Pixmap::new(sz, sz) else {
+        return;
+    };
+    let c = sz as f32 * 0.5;
+    for &(rr, a) in &[(r * 2.6, 40u8), (r * 1.8, 90), (r, 255)] {
+        if let Some(path) = PathBuilder::from_circle(c, c, rr) {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(col.0, col.1, col.2, a);
+            paint.anti_alias = true;
+            pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+    blit_pixmap_to_surface(surface, &pm, (cx - c).round() as i32, (cy - c).round() as i32);
+}
+
 #[cfg(test)]
 mod chaos_tests {
     use super::*;
@@ -1562,5 +1788,23 @@ mod chaos_tests {
         assert!(pm.data().iter().all(|&b| b == 0), "fully off-pixmap blit is a no-op");
         blit_icon_onto_pixmap(&mut pm, &red, 4, 4, 6, 6);
         assert_eq!(&pm.data()[(7 * 8 + 7) * 4..(7 * 8 + 7) * 4 + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn test_blade_fill_dims_only_idle_blades() {
+        let base = (255, 55, 75);
+        assert_eq!(blade_fill(base, false, true, true), base, "active keeps full colour");
+        assert_eq!(blade_fill(base, false, false, false), base, "nothing active: no dimming");
+        assert_eq!(blade_fill(base, false, false, true), mix_rgb(base, DIM_TO, DIM_AMOUNT));
+        assert_eq!(blade_fill(base, true, false, true), mix_rgb(base, (255, 255, 255), 0.14));
+        assert!(luma(blade_fill(base, false, false, true)) < luma(base));
+    }
+
+    #[test]
+    fn test_active_arrow_is_at_least_twice_the_old_wedge() {
+        // Old wedge: tip R_IN + 6.5, base R_IN - 5, half width 5.5.
+        assert!(ARROW_TIP - ARROW_BASE >= 2.0 * 11.5 - 1.0);
+        assert!(ARROW_HALF >= 2.0 * 5.5);
+        assert_eq!(active_tint("#ffffff"), (255, 204, 77));
     }
 }

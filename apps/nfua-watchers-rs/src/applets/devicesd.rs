@@ -436,7 +436,7 @@ fn acquire_watch_lock() -> Option<fs::File> {
     Some(f)
 }
 
-fn spawn_action_click_listener(state: Arc<WatcherState>) {
+fn spawn_action_click_listener(state: Arc<WatcherState>, sess: Option<Connection>) {
     if env::var("NFUA_DEVICES_NOTIFY_LOG")
         .ok()
         .filter(|s| !s.is_empty())
@@ -445,7 +445,7 @@ fn spawn_action_click_listener(state: Arc<WatcherState>) {
     {
         return;
     }
-    let Ok(sess) = connect_session() else { return };
+    let Some(sess) = sess else { return };
     thread::spawn(move || {
         let Ok(rule) = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
@@ -512,7 +512,8 @@ fn run_watch() -> i32 {
         sent_ids: Mutex::new(HashSet::new()),
     });
 
-    spawn_action_click_listener(Arc::clone(&state));
+    let shared_sess = connect_session().ok();
+    spawn_action_click_listener(Arc::clone(&state), shared_sess.clone());
 
     // Background Avahi signal + NameOwnerChanged listener thread (zero polling!)
     let st_avahi = Arc::clone(&state);
@@ -533,7 +534,7 @@ fn run_watch() -> i32 {
         .browsers_active
         .store(initial_bpaths.len(), Ordering::Relaxed);
     thread::spawn(move || {
-        let sess = connect_session().ok();
+        let sess = shared_sess;
         let mut bpaths = initial_bpaths;
         let mut known_in_proc: HashSet<(String, String)> = HashSet::new();
         for msg in signals {

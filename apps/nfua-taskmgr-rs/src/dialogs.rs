@@ -9,6 +9,7 @@ use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
+use nfua_ui::widgets::{self, ButtonKind, WidgetState};
 use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -130,8 +131,14 @@ fn draw_checkbox(
         pal.field_bg
     };
     let border = if checked || hovered { pal.link } else { pal.btn_border };
-    surf.fill_rect(x, y, sz, sz, fill);
-    surf.stroke_rect(x, y, sz, sz, 1, border);
+    if pal.modern {
+        let r = (sz / 4).max(2);
+        nfua_common_rs::modern_ui::fill_rounded_rect(surf, x, y, sz, sz, r, fill);
+        nfua_common_rs::modern_ui::stroke_rounded_rect(surf, x, y, sz, sz, r, 1, border);
+    } else {
+        surf.fill_rect(x, y, sz, sz, fill);
+        surf.stroke_rect(x, y, sz, sz, 1, border);
+    }
     if checked {
         let s = sz as f32;
         if let Some(mut pm) = Pixmap::new(sz as u32, sz as u32) {
@@ -198,10 +205,16 @@ fn draw_button(
     scale: f32,
     pal: &TmPalette,
 ) {
-    let bg = if hovered { pal.btn_hover } else { pal.btn_bg };
-    let bdr = if primary || hovered { pal.link } else { pal.btn_border };
-    surf.fill_rect(x, y, w, h, bg);
-    surf.stroke_rect(x, y, w, h, if primary { 2 } else { 1 }, bdr);
+    let mut ink = pal.text;
+    if pal.modern {
+        let kind = if primary { ButtonKind::Primary } else { ButtonKind::Secondary };
+        ink = widgets::draw_button(surf, x, y, w, h, &pal.tok, kind, WidgetState::hovered(hovered), scale);
+    } else {
+        let bg = if hovered { pal.btn_hover } else { pal.btn_bg };
+        let bdr = if primary || hovered { pal.link } else { pal.btn_border };
+        surf.fill_rect(x, y, w, h, bg);
+        surf.stroke_rect(x, y, w, h, if primary { 2 } else { 1 }, bdr);
+    }
     let (a, _, lh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
     let tw = text.measure_width(label, 9.0, scale * PT_TO_PX, FontRole::UiRegular);
     surf.draw_text(
@@ -213,7 +226,7 @@ fn draw_button(
         9.0,
         scale * PT_TO_PX,
         FontRole::UiRegular,
-        pal.text,
+        ink,
     );
 }
 
@@ -596,7 +609,7 @@ pub fn show_affinity_dialog(
         return;
     };
 
-    let pal = TmPalette::for_mode(light);
+    let pal = TmPalette::current(light);
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
     let mut hover_xy = (-1, -1);
@@ -755,7 +768,7 @@ pub fn save_affinity_dialog_png(
     let (lw, lh) = affinity_dialog_logical_size(ncpus);
     let w = ((lw as f32) * scale).round() as u32;
     let h = ((lh as f32) * scale).round() as u32;
-    let pal = TmPalette::for_mode(light);
+    let pal = TmPalette::current(light);
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
     let _ = render_affinity_frame(&mut surf, text, proc_name, &checked, 0, None, (-1, -1), scale, &pal);
@@ -838,7 +851,7 @@ fn render_properties_frame(
     let body_y = tab_y + tab_h;
     let body_h = (ph - body_y - foot_h - s(10)).max(s(80));
     surf.fill_rect(pad, body_y, pw - pad * 2, body_h, pal.tab_sel);
-    surf.stroke_rect(pad, body_y, pw - pad * 2, body_h, 1, pal.border);
+    pal.frame_box(surf, pad, body_y, pw - pad * 2, body_h, 1, pal.border, scale);
 
     let inner_x = pad + s(14);
     let inner_w = (pw - pad * 2 - s(28)).max(s(120));
@@ -1016,7 +1029,7 @@ pub fn show_properties_dialog(
         return;
     };
 
-    let pal = TmPalette::for_mode(light);
+    let pal = TmPalette::current(light);
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
     let mut active_tab = 0usize;
@@ -1133,7 +1146,7 @@ pub fn save_properties_dialog_png(
 ) -> bool {
     let w = (540.0 * scale).round() as u32;
     let h = (610.0 * scale).round() as u32;
-    let pal = TmPalette::for_mode(light);
+    let pal = TmPalette::current(light);
     let mut surf = ShmSurface::new(conn);
     surf.ensure_size(conn, w, h);
     let _ = render_properties_frame(&mut surf, text, info, 0, &mut 0, false, (-1, -1), scale, &pal);
@@ -1165,7 +1178,7 @@ pub fn show_confirm_dialog(
     let Some(atoms) = DialogAtoms::intern(conn) else {
         return false;
     };
-    let pal = TmPalette::for_mode(light);
+    let pal = TmPalette::current(light);
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let w = s(440) as u32;
     let pad = s(16);
@@ -1301,7 +1314,7 @@ pub fn show_notice_dialog(
     let Some(atoms) = DialogAtoms::intern(conn) else {
         return;
     };
-    let pal = TmPalette::for_mode(light);
+    let pal = TmPalette::current(light);
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let w = s(440) as u32;
     let pad = s(16);
@@ -1421,7 +1434,7 @@ pub fn show_wait_chain_dialog(
     let Some(atoms) = DialogAtoms::intern(conn) else {
         return None;
     };
-    let pal = TmPalette::for_mode(light);
+    let pal = TmPalette::current(light);
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let w = s(760) as u32;
     let h = s(430) as u32;
@@ -1472,7 +1485,7 @@ pub fn show_wait_chain_dialog(
         }
 
         surf.fill_rect(table_x, table_y, table_w, table_h, pal.field_bg);
-        surf.stroke_rect(table_x, table_y, table_w, table_h, 1, pal.border);
+        pal.frame_box(surf, table_x, table_y, table_w, table_h, 1, pal.border, scale);
         surf.fill_rect(table_x + 1, table_y + 1, table_w - 2, hdr_h - 1, pal.panel);
         surf.fill_rect(table_x + 1, table_y + hdr_h, table_w - 2, 1, pal.line);
         surf.fill_rect(table_x + col0_w, table_y + 1, 1, table_h - 2, pal.line);
@@ -1603,7 +1616,7 @@ pub fn show_run_task_dialog(
     let Some(atoms) = DialogAtoms::intern(conn) else {
         return None;
     };
-    let pal = TmPalette::for_mode(light);
+    let pal = TmPalette::current(light);
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let w = s(460) as u32;
     let h = s(205) as u32;
@@ -1652,7 +1665,7 @@ pub fn show_run_task_dialog(
 
         surf.draw_text(text, pad, input_y + (input_h - llh) / 2 + la, input_x - s(4), "Open:", 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
         surf.fill_rect(input_x, input_y, input_w, input_h, pal.field_bg);
-        surf.stroke_rect(input_x, input_y, input_w, input_h, 1, pal.link);
+        pal.frame_box(surf, input_x, input_y, input_w, input_h, 1, pal.link, scale);
         let disp = format!("{cmd}|");
         surf.draw_text(text, input_x + s(6), input_y + (input_h - llh) / 2 + la, input_x + input_w - s(6), &disp, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
 
@@ -1788,7 +1801,7 @@ pub fn show_startup_properties_dialog(
     let Some(atoms) = DialogAtoms::intern(conn) else {
         return;
     };
-    let pal = TmPalette::for_mode(light);
+    let pal = TmPalette::current(light);
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let w = s(520) as u32;
     let h = s(440) as u32;
@@ -1839,7 +1852,7 @@ pub fn show_startup_properties_dialog(
         cy += llh + s(4);
         let box_h = (btn_y - cy - s(10)).max(s(60));
         surf.fill_rect(pad, cy, w as i32 - pad * 2, box_h, pal.field_bg);
-        surf.stroke_rect(pad, cy, w as i32 - pad * 2, box_h, 1, pal.border);
+        pal.frame_box(surf, pad, cy, w as i32 - pad * 2, box_h, 1, pal.border, scale);
         let vis = ((box_h - s(8)) / (llh + s(2))).max(1) as usize;
         let mut py = cy + s(4);
         for ln in preview_lines.iter().skip(scroll).take(vis) {

@@ -1555,10 +1555,10 @@ impl Ctx {
     }
 }
 
-pub fn auto_cap_for_hz(hz: Option<u32>, vrr: bool) -> Option<u32> {
-    if !vrr {
-        return Some(0);
-    }
+/// `FpsCap::Auto` = the display refresh rate minus 3 (157 FPS on 160 Hz),
+/// with or without variable refresh: the cap keeps frame pacing even and
+/// V-Sync from queueing frames. `None` only while the refresh rate is unknown.
+pub fn auto_cap_for_hz(hz: Option<u32>, _vrr: bool) -> Option<u32> {
     let h = hz?;
     if h == 0 {
         return None;
@@ -1570,11 +1570,8 @@ pub fn cap_value(cap: &FpsCap, ctx: &mut Ctx) -> Option<u32> {
     match cap {
         FpsCap::Auto => {
             let vrr = ctx.vrr_active();
-            if !vrr {
-                return Some(0);
-            }
             let hz = ctx.refresh();
-            auto_cap_for_hz(hz, true)
+            auto_cap_for_hz(hz, vrr)
         }
         FpsCap::Fixed(n) => Some(*n),
     }
@@ -1605,18 +1602,10 @@ pub fn short_summary(preset: &Preset, hz: Option<u32>, vrr: bool) -> String {
     let mut bits: Vec<String> = Vec::new();
     if let Some(ref cap) = preset.settings.fps_cap {
         match cap {
-            FpsCap::Auto => {
-                let c = if vrr {
-                    hz.and_then(|h| auto_cap_for_hz(Some(h), true))
-                } else {
-                    Some(0)
-                };
-                match c {
-                    Some(0) => bits.push("No cap".into()),
-                    Some(n) => bits.push(format!("{n} FPS")),
-                    None => bits.push(if vrr { "cap: refresh - 3" } else { "No cap" }.into()),
-                }
-            }
+            FpsCap::Auto => match auto_cap_for_hz(hz, vrr) {
+                Some(n) => bits.push(format!("{n} FPS")),
+                None => bits.push("Hz - 3 cap".into()),
+            },
             FpsCap::Fixed(0) => bits.push("No cap".into()),
             FpsCap::Fixed(n) => bits.push(format!("{n} FPS")),
         }
@@ -1654,13 +1643,10 @@ pub fn describe_value(setting: &str, value: &Value, ctx: &mut Ctx) -> String {
         "gamemode_cpu" => cpu_title(value.as_str().unwrap_or("")).to_string(),
         "fps_cap" => {
             if value.as_str() == Some("auto") {
-                if !ctx.vrr_active() {
-                    return "no cap (VRR off)".into();
-                }
                 if let Some(n) = cap_value(&FpsCap::Auto, ctx) {
-                    format!("refresh rate - 3 ({n})")
+                    format!("{n} FPS (refresh rate - 3)")
                 } else {
-                    "refresh rate - 3".into()
+                    "Hz - 3 cap (refresh rate not known)".into()
                 }
             } else {
                 let n = value.as_i64().unwrap_or(0);
@@ -2002,12 +1988,6 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
             }
             if setting == "fps_cap" {
                 step.when.push(WHEN_LIVE_MH.into());
-                if value.as_str() == Some("auto") && !ctx.vrr_active() {
-                    step.notes.push(
-                        "refresh - 3 applies only when variable refresh rate (VRR) is active; left uncapped on fixed refresh"
-                            .into(),
-                    );
-                }
             } else {
                 step.when.push(format!("{WHEN_GAMES} (MangoHud)"));
                 step.when.push(format!("{WHEN_GAMES} (launch wrapper)"));
@@ -3501,6 +3481,44 @@ pub fn load_single_logo_pattern(spec: &str) -> Result<LogoPattern, String> {
     })
 }
 
+/// One OSD line saying what `apply_preset` really did, e.g.
+/// `Frame cap 157 FPS (refresh rate - 3) · V-Sync on · Compositor off`.
+/// Failed steps are named with a `failed:` mark, skipped ones with `skipped:`,
+/// so a click never looks like it worked when a lever did not move.
+pub fn apply_summary(res: &Value) -> String {
+    if let Some(why) = res.get("refused").and_then(Value::as_str) {
+        return format!("Not applied: {why}");
+    }
+    let mut done = Vec::new();
+    let mut failed = Vec::new();
+    let mut skipped = Vec::new();
+    for st in res.get("steps").and_then(Value::as_array).into_iter().flatten() {
+        let title = st.get("title").and_then(Value::as_str).unwrap_or("");
+        let text = st.get("text").and_then(Value::as_str).unwrap_or("");
+        let line = if text.is_empty() { title.to_string() } else { format!("{title} {text}") };
+        match st.get("ok").and_then(Value::as_bool) {
+            Some(true) => done.push(line),
+            Some(false) => failed.push(line),
+            None => skipped.push(line),
+        }
+    }
+    let mut parts = Vec::new();
+    if !done.is_empty() {
+        parts.push(done.join(" · "));
+    }
+    if !failed.is_empty() {
+        parts.push(format!("failed: {}", failed.join(", ")));
+    }
+    if !skipped.is_empty() {
+        parts.push(format!("skipped: {}", skipped.join(", ")));
+    }
+    if parts.is_empty() {
+        "Applied (no changes)".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
 /// Show short on-screen confirmation via `nfua-osd` or `notify-send` (best effort, never in harness).
 pub fn show_feedback(ctx: &Ctx, title: &str, line: &str) -> &'static str {
     if in_harness(Some(&ctx.env)) {
@@ -3668,9 +3686,70 @@ mod tests {
     fn test_short_summary_vrr_off_and_on() {
         let defs = default_presets();
         assert_eq!(short_summary(&defs[0], Some(160), false), "No cap · V-Sync off");
-        assert_eq!(short_summary(&defs[1], Some(160), false), "No cap · V-Sync on");
+        // Hz - 3 with or without VRR (the old build said "No cap" on fixed refresh).
+        assert_eq!(short_summary(&defs[1], Some(160), false), "157 FPS · V-Sync on");
         assert_eq!(short_summary(&defs[1], Some(160), true), "157 FPS · V-Sync on");
+        assert_eq!(short_summary(&defs[1], Some(144), false), "141 FPS · V-Sync on");
+        assert_eq!(short_summary(&defs[1], None, false), "Hz - 3 cap · V-Sync on");
         assert_eq!(short_summary(&defs[2], Some(160), false), "Restore Settings");
+    }
+
+    #[test]
+    fn test_auto_cap_is_hz_minus_3_with_and_without_vrr() {
+        assert_eq!(auto_cap_for_hz(Some(160), false), Some(157));
+        assert_eq!(auto_cap_for_hz(Some(160), true), Some(157));
+        assert_eq!(auto_cap_for_hz(Some(60), false), Some(57));
+        assert_eq!(auto_cap_for_hz(Some(2), false), Some(1));
+        assert_eq!(auto_cap_for_hz(Some(5000), false), Some(1000));
+        assert_eq!(auto_cap_for_hz(Some(0), false), None);
+        assert_eq!(auto_cap_for_hz(None, false), None);
+
+        let mut env_map = HashMap::new();
+        env_map.insert("NFUA_HARNESS".into(), "1".into());
+        env_map.insert("NFUA_PRESETS_REFRESH".into(), "160".into());
+        env_map.insert("NFUA_PRESETS_VRR".into(), "0".into());
+        let mut ctx = Ctx::from_env(env_map);
+        assert_eq!(cap_value(&FpsCap::Auto, &mut ctx), Some(157));
+        assert_eq!(
+            describe_value("fps_cap", &json!("auto"), &mut ctx),
+            "157 FPS (refresh rate - 3)"
+        );
+        let step = plan_setting("fps_cap", &json!("auto"), &mut ctx);
+        assert!(step.available);
+        assert!(!step.notes.iter().any(|n| n.contains("uncapped")), "{:?}", step.notes);
+
+        // The MangoHud / Proton keys get the number itself.
+        let keys = file_keys("fps_cap", &json!(157), "mangohud", &BTreeMap::new());
+        assert_eq!(keys.get("fps_limit"), Some(&Some("157".to_string())));
+        let keys = file_keys("fps_cap", &json!(157), "proton", &BTreeMap::new());
+        assert_eq!(keys.get("DXVK_FRAME_RATE"), Some(&Some("157".to_string())));
+        assert_eq!(keys.get("VKD3D_FRAME_RATE"), Some(&Some("157".to_string())));
+
+        let mut env_unknown = HashMap::new();
+        env_unknown.insert("NFUA_HARNESS".into(), "1".into());
+        env_unknown.insert("NFUA_PRESETS_REFRESH".into(), "0".into());
+        let mut ctx2 = Ctx::from_env(env_unknown);
+        assert_eq!(cap_value(&FpsCap::Auto, &mut ctx2), None);
+        assert_eq!(
+            describe_value("fps_cap", &json!("auto"), &mut ctx2),
+            "Hz - 3 cap (refresh rate not known)"
+        );
+    }
+
+    #[test]
+    fn test_apply_summary_names_every_step() {
+        let res = json!({"ok": false, "steps": [
+            {"title": "Frame cap", "text": "157 FPS (refresh rate - 3)", "ok": true},
+            {"title": "V-Sync", "text": "on", "ok": true},
+            {"title": "Power plan", "text": "High performance", "ok": false},
+            {"title": "Compositor", "text": "off", "ok": null},
+        ]});
+        assert_eq!(
+            apply_summary(&res),
+            "Frame cap 157 FPS (refresh rate - 3) · V-Sync on · failed: Power plan High performance · skipped: Compositor off"
+        );
+        assert_eq!(apply_summary(&json!({"refused": "a game is running"})), "Not applied: a game is running");
+        assert_eq!(apply_summary(&json!({"steps": []})), "Applied (no changes)");
     }
 
     #[test]

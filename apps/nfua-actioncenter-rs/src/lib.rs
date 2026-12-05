@@ -1115,7 +1115,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
         }
         let is_light = th.shell_mode == ThemeMode::Light;
         let tlook = toast_look(is_light, &th.accent);
-        let tok = ModernTokens::from_mode_accent(is_light, &th.accent);
+        let tok = nfua_ui::palette::tokens(is_light, &th.accent);
         let tw_phys = ((TOAST_WIDTH as f32) * scale).round() as i32;
 
         let active_idxs: Vec<usize> = toast_slots
@@ -1602,7 +1602,7 @@ fn run_daemon(show_immediately: bool) -> i32 {
             let state2 = PanelRenderState { scroll, ..state };
             let is_light = th.shell_mode == ThemeMode::Light;
             let plook = panel_look(is_light, &th.accent);
-            let tok = ModernTokens::from_mode_accent(is_light, &th.accent);
+            let tok = nfua_ui::palette::tokens(is_light, &th.accent);
             panel_surf.ensure_size(&conn, panel_w_phys, panel_h_phys);
             render_panel(
                 &mut panel_surf,
@@ -5163,6 +5163,104 @@ mod tests {
         assert!(lay.hits.iter().any(|(h, _)| h == &PanelHit::SubAllSettings));
         assert!(lay.hits.iter().any(|(h, _)| h == &PanelHit::SubPower));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn render_panel_px(style: nfua_common_rs::theme::UiStyle, light: bool) -> Option<(ShmSurface, look::PanelLook, ModernTokens)> {
+        let tmp = env::temp_dir().join(format!("nfua-ac-neon-ut-{}-{light}-{}", std::process::id(), style.as_str()));
+        let _ = fs::remove_dir_all(&tmp);
+        let st = Store::new(Some(tmp.clone()));
+        let load = SystemLoad::default();
+        let glance = RoomGlance::default();
+        let mixer = MixerSnapshot::default();
+        let wifi = WifiSnapshot::default();
+        let bt = BtSnapshot::default();
+        let tiles = vec![
+            make_initial_tile("wifi", false, None),
+            make_initial_tile("bluetooth", false, None),
+            make_initial_tile("night", false, None),
+        ];
+        let open_groups = HashSet::new();
+        let expanded = HashSet::new();
+        let mut eng = TextEngine::new(None);
+        eng.as_ref()?;
+        let state = PanelRenderState {
+            width: DEFAULT_PANEL_W,
+            height: 900,
+            ui_style: style,
+            tile_cols: 4,
+            tile_h: 58,
+            accent_tiles: true,
+            collapsed: false,
+            edit_tiles: false,
+            awake: false,
+            awake_until: 0.0,
+            load: &load,
+            glance: &glance,
+            volume: Some((0.5, false)),
+            brightness: Some(70),
+            mixer_open: false,
+            mixer: &mixer,
+            sub_panel: SubPanel::None,
+            wifi: &wifi,
+            bt: &bt,
+            media: None,
+            tiles: &tiles,
+            hidden_tile_count: 0,
+            filter: "",
+            undo_n: 0,
+            sel: None,
+            open_groups: &open_groups,
+            expanded: &expanded,
+            hover: &None,
+            pressed: &None,
+            drag: &None,
+            sb_drag: false,
+            swipe: None,
+            drag_tile_id: None,
+            scroll: 0,
+            now: 1200.0,
+        };
+        let lay = compute_panel_layout(&st, &state, &mut eng, 1.0);
+        let plook = look::panel_look(light, "#0078d7");
+        let tok = nfua_ui::palette::tokens_for(
+            nfua_common_rs::modern_ui::ModernPaletteId::TitaniumNeon,
+            light,
+            "#0078d7",
+        );
+        let mut surf = ShmSurface::new_offscreen(DEFAULT_PANEL_W as u32, 900);
+        let mut icons = IconLoader::new();
+        render_panel(&mut surf, &st, &state, &lay, &mut eng, &mut icons, &plook, &tok, 1.0);
+        let _ = fs::remove_dir_all(&tmp);
+        Some((surf, plook, tok))
+    }
+
+    fn count_rgb(surf: &ShmSurface, col: (u8, u8, u8)) -> usize {
+        surf.pixels().chunks_exact(4).filter(|p| (p[2], p[1], p[0]) == col).count()
+    }
+
+    #[test]
+    fn test_modern_panel_is_titanium_neon_without_classic_grey() {
+        for light in [false, true] {
+            let Some((surf, plook, tok)) = render_panel_px(nfua_common_rs::theme::UiStyle::Modern, light) else {
+                return;
+            };
+            assert!(count_rgb(&surf, tok.canvas) > 5_000, "Neon canvas missing (light={light})");
+            for c in [plook.bg, plook.card, plook.card_hover, plook.tile, plook.btn, plook.edge, plook.more] {
+                if c == tok.card || c == tok.canvas {
+                    continue;
+                }
+                assert!(count_rgb(&surf, c) < 40, "Classic grey {c:?} in Modern panel (light={light})");
+            }
+        }
+    }
+
+    #[test]
+    fn test_classic_panel_keeps_flat_grey() {
+        let Some((surf, plook, tok)) = render_panel_px(nfua_common_rs::theme::UiStyle::Classic, false) else {
+            return;
+        };
+        assert!(count_rgb(&surf, plook.bg) > 5_000, "Classic panel background must stay {:?}", plook.bg);
+        assert_eq!(count_rgb(&surf, tok.canvas), 0, "no Titanium Neon in Classic");
     }
 
     #[test]

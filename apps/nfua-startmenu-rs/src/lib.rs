@@ -66,14 +66,15 @@ use crate::catalog::{
 };
 use crate::flyout::{
     build_app_jump_list_flyout, build_control_panel_flyout, build_folder_flyout,
-    build_power_flyout, build_recent_items_flyout, layout_flyout, paint_flyout, FlyoutAction,
+    build_power_flyout, build_recent_items_flyout, flyout_shape_radius_px, flyout_uses_modern,
+    layout_flyout_styled, paint_flyout, FlyoutAction,
     FlyoutKind, HoverController, HoverTrigger, OpenFlyout, PendingHoverOp, PowerRun, POWER_DEFS,
 };
 use crate::gfx::{apply_rounded_shape_mask, search_char_index_at_x, SearchTextMetrics};
 use crate::render_classic::{
     paint_classic, ClassicDragVisual, HitAction, HitBox, HitCursor, ListRowKind, PageMode,
 };
-use crate::render_modern::{paint_modern, ModernDragVisual};
+use crate::render_modern::{modern_footer_top, paint_modern, ModernDragVisual};
 use crate::settings::{
     add_to_folder, classic_preset_spec, compute_window_rect, config_path, display_user_raw,
     group_into_folder, home_dir, is_dryrun, key_table, move_tile_to_front, pinned_folders_to_json,
@@ -2099,6 +2100,7 @@ impl StartMenuDaemon {
             &mut self.icons,
             &self.cfg,
             self.theme_mode,
+            self.ui_style,
             self.accent,
             self.scale,
         );
@@ -2106,7 +2108,13 @@ impl StartMenuDaemon {
         let _ = self.conn.flush();
     }
 
-    fn open_flyout_for(&mut self, kind: FlyoutKind, anchor_root: [i32; 4], select_first: bool) {
+    fn open_flyout_for(
+        &mut self,
+        kind: FlyoutKind,
+        anchor_root: [i32; 4],
+        select_first: bool,
+        pinned: bool,
+    ) {
         if !self.visible {
             return;
         }
@@ -2145,7 +2153,20 @@ impl StartMenuDaemon {
         let scr_w = screen.width_in_pixels as i32;
         let scr_h = screen.height_in_pixels as i32;
 
-        let mut fly = layout_flyout(
+        let modern = flyout_uses_modern(self.cfg.layout, self.ui_style);
+        // Modern footer Power popup: anchor on the footer cell (footer top .. button bottom)
+        // so the popup sits a clean gap ABOVE the footer bar, never over a footer button.
+        let anchor_root = if self.cfg.layout == MenuLayout::Modern
+            && matches!(kind, FlyoutKind::Power { exclude_main: false })
+        {
+            modern_power_anchor(anchor_root, self.win_rect, &self.cfg, self.scale)
+        } else {
+            anchor_root
+        };
+        // A hover tooltip must never sit under (and peek out of) an open popup.
+        self.hover.active_tooltip = None;
+        self.hover.tooltip_hover = None;
+        let mut fly = layout_flyout_styled(
             kind,
             items,
             anchor_root,
@@ -2156,7 +2177,9 @@ impl StartMenuDaemon {
             self.cfg.font_px,
             self.cfg.icon_size,
             &mut self.text_engine,
+            modern,
         );
+        fly.pinned = pinned;
         if select_first {
             fly.select_first();
         }
@@ -2200,6 +2223,11 @@ impl StartMenuDaemon {
             }
         };
 
+        // Crisp X11 SHAPE rounded corners in Modern (reset to a plain rectangle in Classic,
+        // so a live Classic <-> Modern switch never leaves a stale mask behind).
+        let shape_r = flyout_shape_radius_px(modern, rect[2], rect[3], self.scale);
+        apply_rounded_shape_mask(&self.conn, fw, rect[2], rect[3], shape_r);
+
         // Paint into MIT-SHM BEFORE mapping for zero uncomposited flash!
         self.flyout_surface
             .ensure_size(&self.conn, rect[2].max(1) as u32, rect[3].max(1) as u32);
@@ -2210,6 +2238,7 @@ impl StartMenuDaemon {
             &mut self.icons,
             &self.cfg,
             self.theme_mode,
+            self.ui_style,
             self.accent,
             self.scale,
         );
@@ -2338,7 +2367,7 @@ impl StartMenuDaemon {
                     }
                 }
                 PendingHoverOp::OpenFlyout { kind, anchor_root } => {
-                    self.open_flyout_for(kind, anchor_root, false);
+                    self.open_flyout_for(kind, anchor_root, false, false);
                 }
                 PendingHoverOp::CloseFlyout => {
                     self.close_flyout();
@@ -2347,6 +2376,7 @@ impl StartMenuDaemon {
             }
         }
         if self.cfg.layout == MenuLayout::Modern
+            && self.open_flyout.is_none()
             && self.hover.check_tooltip_due(now, &self.hit_boxes)
         {
             self.paint();
@@ -2390,7 +2420,7 @@ impl StartMenuDaemon {
             }
         };
         let anchor = self.anchor_for_action(|a| kind.matches_hit_action(a, self.page));
-        self.open_flyout_for(kind, anchor, false);
+        self.open_flyout_for(kind, anchor, false, true);
         self.open_flyout.is_some()
     }
 
@@ -3274,10 +3304,7 @@ impl StartMenuDaemon {
                                 if let Some((cmd, args)) = hit.argv.split_first() {
                                     if hit.terminal {
                                         let _ = paths::spawn_reaped(
-                                            Command::new("xfce4-terminal")
-                                                .arg("-x")
-                                                .arg(cmd)
-                                                .args(args),
+                                            &mut catalog::terminal_command(cmd, args),
                                         );
                                     } else {
                                         let _ = paths::spawn_reaped(Command::new(cmd).args(args));
@@ -3294,10 +3321,7 @@ impl StartMenuDaemon {
                             if let Some((cmd, args)) = hit.argv.split_first() {
                                 if hit.terminal {
                                     let _ = paths::spawn_reaped(
-                                        Command::new("xfce4-terminal")
-                                            .arg("-x")
-                                            .arg(cmd)
-                                            .args(args),
+                                        &mut catalog::terminal_command(cmd, args),
                                     );
                                 } else {
                                     let _ = paths::spawn_reaped(Command::new(cmd).args(args));
@@ -3410,7 +3434,7 @@ impl StartMenuDaemon {
             HitAction::RecentItemsMenu => {
                 self.hover.pending = None;
                 let anchor = self.anchor_for_action(|a| matches!(a, HitAction::RecentItemsMenu));
-                self.open_flyout_for(FlyoutKind::RecentItems, anchor, false);
+                self.open_flyout_for(FlyoutKind::RecentItems, anchor, false, true);
             }
             HitAction::ControlPanelMenu => {
                 // Clicking Control Panel itself launches Control Panel (matching Python 1:1);
@@ -3436,7 +3460,7 @@ impl StartMenuDaemon {
                     self.paint();
                 } else {
                     let anchor = self.anchor_for_action(|a| matches!(a, HitAction::PowerMenu));
-                    self.open_flyout_for(kind, anchor, false);
+                    self.open_flyout_for(kind, anchor, false, true);
                 }
             }
             HitAction::Scrollbar => {}
@@ -3678,7 +3702,7 @@ impl StartMenuDaemon {
                                 hb.h,
                             ];
                             self.hover.pending = None;
-                            self.open_flyout_for(kind, anchor, true);
+                            self.open_flyout_for(kind, anchor, true, true);
                             return false;
                         }
                     }
@@ -5047,6 +5071,21 @@ impl StartMenuDaemon {
 // Entrypoint & Front-End CLI Hooks
 // ---------------------------------------------------------------------------
 
+/// Root-space anchor for the Modern footer Power popup: the Power button's column, from the
+/// footer bar top down to the button's bottom edge (`layout_flyout_styled` places the popup
+/// `MODERN_POWER_GAP_LPX` above `anchor[1]`).
+pub(crate) fn modern_power_anchor(
+    btn_root: [i32; 4],
+    win_rect: [i32; 4],
+    cfg: &MenuSettings,
+    scale: f32,
+) -> [i32; 4] {
+    let footer_top = win_rect[1] + modern_footer_top(win_rect[3], cfg, scale);
+    let top = footer_top.min(btn_root[1]);
+    let bottom = btn_root[1] + btn_root[3];
+    [btn_root[0], top, btn_root[2], (bottom - top).max(1)]
+}
+
 fn build_app_context_menu_items(
     is_pinned: bool,
     is_modern: bool,
@@ -5894,6 +5933,201 @@ mod tests {
         assert_eq!(kb.decode_char(0, 0), None);
         let empty = KeyboardLayoutMap::from_parts(CoreKeymap::default(), 0);
         assert_eq!(empty.decode_char(10, g1), None);
+    }
+
+    /// Paint a real Modern Start Menu offscreen and return its hit boxes + settings.
+    fn modern_menu_hitboxes(scale: f32) -> (MenuSettings, i32, i32, Vec<HitBox>) {
+        let table = key_table();
+        let mut raw = Map::new();
+        raw.insert("layout".into(), json!("modern"));
+        let cfg = MenuSettings::from_raw(&raw, &table);
+        let w = (cfg.width as f32 * scale).round() as i32;
+        let h = (cfg.height as f32 * scale).round() as i32;
+        let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+        let mut icons = crate::catalog::IconCache::new();
+        let mut eng: Option<TextEngine> = None;
+        let mut hbs = Vec::new();
+        let mut metrics = SearchTextMetrics::default();
+        let mut sb = None;
+        crate::render_modern::paint_modern(
+            &mut surf, &mut eng, &mut icons, &cfg, ThemeMode::Dark, UiStyle::Modern,
+            (0x00, 0x78, 0xd7), scale, PageMode::Home, "", 0, None, &[], &[], &[], &[], &[],
+            None, None, false, "", 0, None, None, None, true, Some((0, "Power")),
+            &crate::render_modern::ModernDragVisual::default(), false, &mut hbs, &mut metrics,
+            &mut sb,
+        );
+        (cfg, w, h, hbs)
+    }
+
+    #[test]
+    fn test_modern_power_popup_sits_above_footer_with_zero_overlap() {
+        let scale = 2.0;
+        let (cfg, w, h, hbs) = modern_menu_hitboxes(scale);
+        let win_rect = [1500, 2160 - 96 - h, w, h];
+        let pwr = hbs
+            .iter()
+            .find(|b| matches!(b.action, HitAction::PowerMenu))
+            .expect("modern footer has a Power button");
+        let btn_root = [win_rect[0] + pwr.x, win_rect[1] + pwr.y, pwr.w, pwr.h];
+        let anchor = modern_power_anchor(btn_root, win_rect, &cfg, scale);
+        let footer_top = win_rect[1] + crate::render_modern::modern_footer_top(h, &cfg, scale);
+        assert_eq!(anchor[1], footer_top);
+        let mut no_eng = None;
+        let fly = crate::flyout::layout_flyout_styled(
+            FlyoutKind::Power { exclude_main: false },
+            build_power_flyout(None),
+            anchor,
+            win_rect,
+            3840,
+            2160,
+            scale,
+            cfg.font_px,
+            cfg.icon_size,
+            &mut no_eng,
+            true,
+        );
+        let [fx, fy, fw, fh] = fly.rect;
+        let gap = (crate::flyout::MODERN_POWER_GAP_LPX as f32 * scale).round() as i32;
+        // Clean gap above the footer bar, right-aligned with the Power button.
+        assert_eq!(fy + fh + gap, footer_top);
+        assert_eq!(fx + fw, btn_root[0] + btn_root[2]);
+        // Zero overlap with ANY footer element (Power + 4 shortcut buttons + account pill).
+        for b in hbs.iter().filter(|b| win_rect[1] + b.y >= footer_top) {
+            let (bx, by) = (win_rect[0] + b.x, win_rect[1] + b.y);
+            let overlap = fx < bx + b.w && bx < fx + fw && fy < by + b.h && by < fy + fh;
+            assert!(!overlap, "popup {:?} overlaps footer box {:?}", fly.rect, (bx, by, b.w, b.h));
+        }
+        // Popup stays inside the Start Menu's work area.
+        assert!(fy >= win_rect[1]);
+    }
+
+    #[test]
+    fn test_modern_tooltip_never_drawn_under_open_power_popup() {
+        // With the Power popup open, a pending "Power" tooltip must not be painted: compare
+        // against the same frame painted with no tooltip at all.
+        let scale = 2.0;
+        let table = key_table();
+        let mut raw = Map::new();
+        raw.insert("layout".into(), json!("modern"));
+        let cfg = MenuSettings::from_raw(&raw, &table);
+        let w = (cfg.width as f32 * scale).round() as i32;
+        let h = (cfg.height as f32 * scale).round() as i32;
+        let paint = |tip: Option<(usize, &str)>| {
+            let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+            let mut icons = crate::catalog::IconCache::new();
+            let mut eng: Option<TextEngine> = None;
+            let mut hbs = Vec::new();
+            let mut metrics = SearchTextMetrics::default();
+            let mut sb = None;
+            crate::render_modern::paint_modern(
+                &mut surf, &mut eng, &mut icons, &cfg, ThemeMode::Dark, UiStyle::Modern,
+                (0x00, 0x78, 0xd7), scale, PageMode::Home, "", 0, None, &[], &[], &[], &[], &[],
+                None, None, false, "", 0, None, None, None, true, tip,
+                &crate::render_modern::ModernDragVisual::default(), false, &mut hbs,
+                &mut metrics, &mut sb,
+            );
+            let idx = hbs.iter().position(|b| matches!(b.action, HitAction::PowerMenu));
+            (surf.pixels().to_vec(), idx)
+        };
+        let (_, pwr_idx) = paint(None);
+        let pwr_idx = pwr_idx.expect("power button");
+        let (with_tip, _) = paint(Some((pwr_idx, "Power")));
+        let (no_tip, _) = paint(None);
+        assert!(with_tip == no_tip, "tooltip pill leaked under the open Power popup");
+    }
+
+    #[test]
+    fn test_modern_flyout_style_gate_keeps_classic_untouched() {
+        use crate::flyout::{flyout_shape_radius_px, flyout_uses_modern};
+        assert!(flyout_uses_modern(MenuLayout::Modern, UiStyle::Modern));
+        assert!(!flyout_uses_modern(MenuLayout::Modern, UiStyle::Classic));
+        assert!(!flyout_uses_modern(MenuLayout::Classic, UiStyle::Modern));
+        assert!(!flyout_uses_modern(MenuLayout::Classic, UiStyle::Classic));
+        assert_eq!(flyout_shape_radius_px(false, 300, 200, 2.0), 0);
+        assert_eq!(flyout_shape_radius_px(true, 300, 200, 2.0), 20);
+        // Clamped to half the short side on tiny popups.
+        assert_eq!(flyout_shape_radius_px(true, 300, 16, 2.0), 8);
+        // Classic geometry is unchanged (4 px gap, 26 px rows).
+        let mut no_eng = None;
+        let classic = crate::flyout::layout_flyout(
+            FlyoutKind::Power { exclude_main: false },
+            build_power_flyout(None),
+            [1000, 1800, 72, 72],
+            [0, 1000, 1200, 976],
+            3840,
+            2160,
+            2.0,
+            12,
+            24,
+            &mut no_eng,
+        );
+        assert_eq!(classic.item_rects[0][3], 52);
+        assert_eq!(classic.rect[1] + classic.rect[3] + 8, 1800);
+    }
+
+    #[test]
+    fn test_modern_flyout_palette_and_rounded_corners_vs_classic() {
+        use crate::flyout::{modern_flyout_colors, paint_flyout, paint_flyout_modern};
+        use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
+        let scale = 2.0;
+        let tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#0078d7");
+        let c = modern_flyout_colors(&tok);
+        // Titanium Neon: deep slate surface, cooler hairline, bright ink — never Classic #232323.
+        assert_eq!(c.bg, tok.card);
+        assert_ne!(c.bg, (0x23, 0x23, 0x23));
+        assert!(c.bg.2 > c.bg.0, "surface is blue-tinted slate");
+        assert!(c.border.2 > c.border.0, "hairline is blue-tinted");
+        assert!(nfua_common_rs::theme::contrast_ratio_rgb(c.fg, c.bg) >= 7.0);
+        assert_ne!(c.sel_bg, c.bg);
+
+        let mut no_eng = None;
+        let fly = crate::flyout::layout_flyout_styled(
+            FlyoutKind::Power { exclude_main: false },
+            build_power_flyout(None),
+            [3000, 1800, 72, 72],
+            [2400, 1000, 900, 976],
+            3840,
+            2160,
+            scale,
+            12,
+            24,
+            &mut no_eng,
+            true,
+        );
+        let (fw, fh) = (fly.rect[2], fly.rect[3]);
+        let mut cfg = MenuSettings::from_raw(&Map::new(), &key_table());
+        cfg.layout = MenuLayout::Modern;
+        let mut icons = crate::catalog::IconCache::new();
+        let mut eng: Option<TextEngine> = None;
+        let mut surf = ShmSurface::new_offscreen(fw as u32, fh as u32);
+        paint_flyout_modern(&mut surf, &fly, &mut eng, &mut icons, &cfg, &tok, scale);
+        let px = |s: &ShmSurface, x: i32, y: i32| {
+            let o = ((y * fw + x) * 4) as usize;
+            let d = s.pixels();
+            (d[o + 2], d[o + 1], d[o])
+        };
+        // Rounded: the very corner pixel is outside the card (masked away by X11 SHAPE too).
+        assert_eq!(px(&surf, 0, 0), c.outside);
+        assert_eq!(px(&surf, fw - 1, fh - 1), c.outside);
+        // Inside the padding band: the slate card surface.
+        assert_eq!(px(&surf, fw / 2, 6), c.bg);
+        // Straight edge midpoint carries the hairline.
+        assert_eq!(px(&surf, fw / 2, 0), c.border);
+
+        // Classic style through the public entry point stays the sharp #232323 box.
+        cfg.layout = MenuLayout::Classic;
+        let mut classic = ShmSurface::new_offscreen(fw as u32, fh as u32);
+        paint_flyout(
+            &mut classic, &fly, &mut eng, &mut icons, &cfg, ThemeMode::Dark, UiStyle::Modern,
+            (0, 0x78, 0xd7), scale,
+        );
+        let cpx = |x: i32, y: i32| {
+            let o = ((y * fw + x) * 4) as usize;
+            let d = classic.pixels();
+            (d[o + 2], d[o + 1], d[o])
+        };
+        assert_eq!(cpx(0, 0), (0x5a, 0x5a, 0x5a));
+        assert_eq!(cpx(fw / 2, fh - 3), (0x23, 0x23, 0x23));
     }
 
     #[test]

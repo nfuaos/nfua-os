@@ -158,6 +158,10 @@ pub struct PlanRequest {
     pub deb: Option<String>,
     pub accept_remove: Vec<String>,
     pub accept_downgrade: Vec<String>,
+    /// The user ticked the publisher licence of a package that asks for one (see `licence`).
+    pub licence_accepted: bool,
+    /// The licence text could not be read before set-up: ask the user when the package shows it.
+    pub licence_ask_live: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -539,7 +543,10 @@ fn parse_inst_line(line: &str) -> Option<PlanEntry> {
     } else {
         (None, rest)
     };
-    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+    // `(new origin [arch])`, optionally followed by APT's ordering annotations
+    // (`[]`, `[dep:amd64 on pkg:amd64] [...]`). The version field never contains `)`.
+    let after_lpar = rest.strip_prefix('(')?;
+    let inner = &after_lpar[..after_lpar.find(')')?];
     let (ver, after_ver) = inner.split_once(' ').unwrap_or((inner, ""));
     let (origin, arch) = if let Some(idx) = after_ver.rfind('[') {
         let o = after_ver[..idx].trim();

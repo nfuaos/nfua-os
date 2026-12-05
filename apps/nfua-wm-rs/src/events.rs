@@ -4,7 +4,7 @@ use crate::client::WinType;
 use crate::ewmh::ALL_DESKTOPS;
 use crate::frame::{edge_cursor, Button, Hit};
 use crate::geom::{Extents, Rect, ResizeEdges, MAX_DIM};
-use crate::wm::{buttons_of, debug, DragOp, GeomRequest, Leave, Wm, WM_STATE_ICONIC};
+use crate::wm::{buttons_of, debug, is_alt_drag_press, may_move, DragOp, GeomRequest, Leave, Wm, WM_STATE_ICONIC};
 use crate::xi2;
 use nfua_common_rs::xcursor::CursorKind;
 use std::time::Instant;
@@ -46,6 +46,24 @@ pub struct Pointer {
     keymap_changed: bool,
 }
 
+/// Whether `ev` may be handled before a motion still waiting during a drag. Only what the moving
+/// window itself brings on qualifies; anything the user or a client does (buttons, keys, windows
+/// leaving, requests, screen changes) sees the pointer where it really is first.
+pub fn keeps_motion_burst(ev: &Event, root: Window) -> bool {
+    match ev {
+        Event::ConfigureNotify(e) => e.window != root,
+        Event::Expose(_)
+        | Event::EnterNotify(_)
+        | Event::LeaveNotify(_)
+        | Event::PropertyNotify(_)
+        | Event::DamageNotify(_)
+        | Event::SyncAlarmNotify(_)
+        | Event::PresentCompleteNotify(_)
+        | Event::PresentIdleNotify(_) => true,
+        _ => false,
+    }
+}
+
 impl Wm {
     fn next_event(&mut self) -> Result<Option<Event>, String> {
         if let Some(e) = self.queue.pop_front() {
@@ -60,7 +78,12 @@ impl Wm {
             match self.next_event()? {
                 Some(Event::MotionNotify(m)) => ptr.motion = Some(m),
                 Some(e) => {
-                    self.flush_motion(ptr);
+                    // While dragging, the window's own echoes (configure, expose, crossing, property,
+                    // damage, frame counters) do not break up a burst of a high-rate mouse: only the
+                    // newest motion of the whole burst is applied.
+                    if !(self.drag.is_some() && keeps_motion_burst(&e, self.x.root)) {
+                        self.flush_motion(ptr);
+                    }
                     if self.handle(e, ptr) == Flow::Replaced {
                         return Ok(Flow::Replaced);
                     }
@@ -392,6 +415,10 @@ impl Wm {
             t if t == a.WM_PROTOCOLS && d[0] == a._NET_WM_PING => return self.pong(d[2]),
             t if t == a._NET_REQUEST_FRAME_EXTENTS => return self.answer_frame_extents(win),
             t if t == a._NFUA_APP_STARTING => return self.on_app_starting(d[0]),
+            t if t == a._NFUA_WM_RELOAD => {
+                self.reload_requested = true;
+                return;
+            }
             _ => {}
         }
         if !self.clients.contains_key(&win) {
@@ -506,6 +533,20 @@ impl Wm {
                 self.begin_drag(win, DragOp::Resize(edges), (e.root_x.into(), e.root_y.into()), Some(1));
             }
             return;
+        }
+        if let Some(&win) = self.frames.get(&e.event) {
+            if self.drag.is_none() && is_alt_drag_press(u16::from(e.state), e.detail) {
+                // Alt + left drag: move from anywhere on the window, title bar or not.
+                let movable = self.conf.alt_drag && self.clients.get(&win).is_some_and(may_move);
+                if !movable {
+                    let _ = self.x.conn.allow_events(Allow::REPLAY_POINTER, e.time);
+                    return;
+                }
+                let _ = self.x.conn.allow_events(Allow::ASYNC_POINTER, e.time);
+                self.clicked(win);
+                self.begin_drag(win, DragOp::Move, (e.root_x.into(), e.root_y.into()), Some(1));
+                return;
+            }
         }
         if !self.frames.contains_key(&e.event) {
             if self.drag.is_none() {
@@ -673,5 +714,61 @@ mod tests {
                 assert!(x.abs() <= MAX_DIM + 100 && y.abs() <= MAX_DIM + 100);
             }
         }
+    }
+
+    fn configure(window: Window) -> Event {
+        Event::ConfigureNotify(x11rb::protocol::xproto::ConfigureNotifyEvent { window, ..Default::default() })
+    }
+
+    #[test]
+    fn a_dragged_windows_echoes_do_not_break_a_motion_burst() {
+        let root = 1;
+        assert!(keeps_motion_burst(&configure(42), root));
+        assert!(keeps_motion_burst(&Event::Expose(Default::default()), root));
+        assert!(keeps_motion_burst(&Event::EnterNotify(Default::default()), root));
+        assert!(keeps_motion_burst(&Event::LeaveNotify(Default::default()), root));
+        assert!(keeps_motion_burst(&Event::PropertyNotify(Default::default()), root));
+        // The user and the clients see the real pointer first.
+        assert!(!keeps_motion_burst(&configure(root), root), "a screen change");
+        assert!(!keeps_motion_burst(&Event::ButtonRelease(Default::default()), root));
+        assert!(!keeps_motion_burst(&Event::ButtonPress(Default::default()), root));
+        assert!(!keeps_motion_burst(&Event::KeyPress(Default::default()), root));
+        assert!(!keeps_motion_burst(&Event::UnmapNotify(Default::default()), root));
+        assert!(!keeps_motion_burst(&Event::DestroyNotify(Default::default()), root));
+        assert!(!keeps_motion_burst(&Event::ConfigureRequest(Default::default()), root));
+    }
+
+    /// The motion part of `drain_events`: how many motions are applied for `events`.
+    fn applied(events: &[Event], dragging: bool) -> Vec<i16> {
+        let (mut held, mut out) = (None, Vec::new());
+        for e in events {
+            match e {
+                Event::MotionNotify(m) => held = Some(m.root_x),
+                e if dragging && keeps_motion_burst(e, 1) => {}
+                _ => out.extend(held.take()),
+            }
+        }
+        out.extend(held.take()); // queue empty
+        out
+    }
+
+    #[test]
+    fn motion_is_coalesced_across_echoes_while_dragging() {
+        let motion = |x| Event::MotionNotify(MotionNotifyEvent { root_x: x, ..Default::default() });
+        let echo = [configure(42), Event::Expose(Default::default()), Event::EnterNotify(Default::default())];
+        let mut burst = Vec::new();
+        for x in 0..32 {
+            burst.push(motion(x));
+            burst.push(echo[x as usize % 3].clone());
+        }
+        assert_eq!(applied(&burst, true), [31], "one motion for the whole burst");
+        assert_eq!(applied(&burst, false).len(), 32, "outside a drag every event still sees the pointer first");
+        // The release lands on the newest pointer position: the motion before it is applied first.
+        burst.push(motion(99));
+        burst.push(Event::ButtonRelease(Default::default()));
+        assert_eq!(applied(&burst, true), [99]);
+        // Real drain_events uses exactly this filter.
+        let src = include_str!("events.rs");
+        assert!(src.contains("if !(self.drag.is_some() && keeps_motion_burst(&e, self.x.root)) {"));
     }
 }

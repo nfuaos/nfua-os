@@ -791,7 +791,7 @@ pub fn render_main(surf: &mut ShmSurface, engine: &mut TextEngine, st: &mut Main
         ok_is_default,
         st.focus == Focus::Ok,
         st.hover == Some(MainHit::Ok),
-        st.pressed == Some(MainHit::Ok),
+        st.pressed == Some(MainHit::Ok) && st.hover == Some(MainHit::Ok),
         pal,
         s,
     );
@@ -806,7 +806,7 @@ pub fn render_main(surf: &mut ShmSurface, engine: &mut TextEngine, st: &mut Main
         false,
         st.focus == Focus::Cancel,
         st.hover == Some(MainHit::Cancel),
-        st.pressed == Some(MainHit::Cancel),
+        st.pressed == Some(MainHit::Cancel) && st.hover == Some(MainHit::Cancel),
         pal,
         s,
     );
@@ -821,7 +821,7 @@ pub fn render_main(surf: &mut ShmSurface, engine: &mut TextEngine, st: &mut Main
         false,
         st.focus == Focus::Browse,
         st.hover == Some(MainHit::Browse),
-        st.pressed == Some(MainHit::Browse),
+        st.pressed == Some(MainHit::Browse) && st.hover == Some(MainHit::Browse),
         pal,
         s,
     );
@@ -1058,17 +1058,66 @@ pub fn dropdown_hit_row(
 
 pub const SUGGEST_MAX_VISIBLE: usize = 6;
 
+/// Key hint shown in the footer of the live suggestions dropdown.
+pub const SUGGEST_HINT: &str = "Enter: Run \u{00b7} Ctrl+Enter: Admin \u{00b7} Tab: Complete";
+const HINT_PX: f32 = 11.0;
+
+/// Footer height (logical px) that carries `SUGGEST_HINT` under the rows.
+fn suggest_footer_h(ui_style: UiStyle) -> i32 {
+    if ui_style.is_modern() {
+        22
+    } else {
+        18
+    }
+}
+
 pub fn suggest_size(count: usize, scale: f32, ui_style: UiStyle) -> (u32, u32) {
     let rows = count.clamp(1, SUGGEST_MAX_VISIBLE) as i32;
+    let foot = px(suggest_footer_h(ui_style), scale);
     if ui_style.is_modern() {
         let w = px(315, scale).max(1) as u32;
-        let h = (rows * px(26, scale) + 2 * px(4, scale)).max(1) as u32;
+        let h = (rows * px(26, scale) + 2 * px(4, scale) + foot).max(1) as u32;
         (w, h)
     } else {
         let w = px(332, scale).max(1) as u32;
-        let h = (rows * px(22, scale) + px(4, scale)).max(1) as u32;
+        let h = (rows * px(22, scale) + px(4, scale) + foot).max(1) as u32;
         (w, h)
     }
+}
+
+/// Subtle one-line key hint along the bottom of the suggestions dropdown.
+#[allow(clippy::too_many_arguments)]
+fn draw_suggest_hint(
+    surf: &mut ShmSurface,
+    engine: &mut TextEngine,
+    w: i32,
+    h: i32,
+    inset: i32,
+    line: Rgb,
+    ink: Rgb,
+    scale: f32,
+    ui_style: UiStyle,
+) {
+    let l = |v: i32| px(v, scale);
+    let foot_h = l(suggest_footer_h(ui_style));
+    let top = h - inset - foot_h;
+    if top <= 0 {
+        return;
+    }
+    surf.fill_rect(inset + l(6), top, (w - 2 * inset - l(12)).max(1), l(1).max(1), line);
+    let (asc, desc, _) = engine.line_metrics(HINT_PX, scale, FontRole::UiRegular);
+    let base_y = top + (foot_h + asc - desc) / 2;
+    surf.draw_text(
+        engine,
+        inset + l(10),
+        base_y,
+        w - inset - l(6),
+        SUGGEST_HINT,
+        HINT_PX,
+        scale,
+        FontRole::UiRegular,
+        ink,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1148,6 +1197,7 @@ pub fn render_suggest(
                 }
             }
         }
+        draw_suggest_hint(surf, engine, w, h, l(4), tok.border, tok.muted, scale, pal.ui_style);
         return;
     }
 
@@ -1189,6 +1239,7 @@ pub fn render_suggest(
             ink,
         );
     }
+    draw_suggest_hint(surf, engine, w, h, b1, pal.list_border, pal.text_disabled, scale, pal.ui_style);
 }
 
 pub fn suggest_hit_row(y: i32, count: usize, scale: f32, ui_style: UiStyle) -> Option<usize> {
@@ -1539,7 +1590,7 @@ mod tests {
         // Modern dropdown & suggest dimensions & hit-testing match combo width.
         assert_eq!(dropdown_size(4, 2.0, UiStyle::Modern), (630, 224));
         assert_eq!(dropdown_hit_row(8 + 2 * 52 + 10, 4, 0, 2.0, UiStyle::Modern), Some(2));
-        assert_eq!(suggest_size(3, 2.0, UiStyle::Modern), (630, 172));
+        assert_eq!(suggest_size(3, 2.0, UiStyle::Modern), (630, 172 + 44));
         assert_eq!(suggest_hit_row(8 + 52 + 10, 3, 2.0, UiStyle::Modern), Some(1));
     }
 }

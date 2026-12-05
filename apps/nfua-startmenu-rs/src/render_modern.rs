@@ -166,10 +166,17 @@ pub fn build_modern_palette(mode: ThemeMode, accent: Rgb) -> ModernPalette {
     }
 }
 
+#[derive(Default)]
 pub struct ModernDragVisual {
     pub dragging_tile: Option<usize>,
     pub group_target_tile: Option<usize>,
     pub insert_before_tile: Option<usize>,
+}
+
+/// Y of the footer separator line (top of the footer bar) inside a Modern menu of height `h`.
+pub fn modern_footer_top(h: i32, cfg: &MenuSettings, scale: f32) -> i32 {
+    let footer_h = (cfg.modern_spec().footer_h as f32 * scale).round() as i32;
+    h - footer_h - 1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -242,7 +249,7 @@ pub fn paint_modern(
 
     let pad = p(spec.pad);
     let footer_h = p(spec.footer_h);
-    let body_bottom = h - footer_h - 1;
+    let body_bottom = modern_footer_top(h, cfg, scale);
 
     // 2. Top Rounded Search Bar (`10 lpx` rounded card in C6 Modern; classic pill fallback otherwise)
     let sb_x = pad;
@@ -1715,6 +1722,8 @@ pub fn paint_modern(
     }
 
     // 6b. Crisp Hover Tooltip Pill for Modern tiles / footer buttons / recent items
+    // Never draw a tooltip pill under an open Power popup (it peeked out past the popup edge).
+    let active_tooltip = if power_flyout_open { None } else { active_tooltip };
     if let Some((tip_idx, tip_text)) = active_tooltip {
         if let Some(hb) = hit_boxes.get(tip_idx) {
             let tip_f = (spec.font_px as f32 - 1.0).max(10.0);

@@ -89,6 +89,30 @@ pub struct ElementSpec {
     pub props: Vec<PropSpec>,
 }
 
+/// Title bar button styles, the same values `nfua-wm`, Personalization and Settings use.
+pub const BUTTON_STYLES: &[&str] = &["classic", "modern", "dots"];
+
+/// Map any stored `button_style` (including the old Studio values) onto [`BUTTON_STYLES`]:
+/// `"current"` / `"flat"` / `"outline"` were glyph variants of the square Classic cells.
+/// Unknown values fall back to `"classic"`, exactly like `nfua-wm`.
+pub fn normalize_button_style(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "modern" | "pill" | "pills" => "modern",
+        "dots" | "dot" | "circles" => "dots",
+        _ => "classic",
+    }
+}
+
+/// Normalize `value` when it is the frames `button_style`; any other key passes through.
+fn normalize_prop(part: &str, key: &str, value: Value) -> Value {
+    if part == "frames" && key == "button_style" {
+        if let Some(v) = value.as_str() {
+            return Value::String(normalize_button_style(v).to_string());
+        }
+    }
+    value
+}
+
 pub fn element_spec(id: &str) -> ElementSpec {
     match id {
         "wallpaper" => ElementSpec {
@@ -302,7 +326,7 @@ pub fn element_spec(id: &str) -> ElementSpec {
                 PropSpec {
                     part: "frames",
                     key: "button_style",
-                    kind: PropKind::Choice(&["current", "flat", "outline"]),
+                    kind: PropKind::Choice(BUTTON_STYLES),
                     label: "Style",
                 },
                 PropSpec {
@@ -555,7 +579,7 @@ pub fn default_values() -> BTreeMap<String, Map<String, Value>> {
     fr.insert("title_alignment".into(), json!("left"));
     fr.insert("accent_border".into(), json!(false));
     fr.insert("accent_color".into(), json!("#0078d7"));
-    fr.insert("button_style".into(), json!("current"));
+    fr.insert("button_style".into(), json!("classic"));
     fr.insert("corner_radius".into(), json!(0));
     fr.insert("title_font".into(), json!("role:ui"));
     fr.insert("title_font_size".into(), json!(9));
@@ -697,7 +721,7 @@ impl Scene {
             {
                 for (k, v) in got {
                     if merged.contains_key(k) {
-                        merged.insert(k.clone(), v.clone());
+                        merged.insert(k.clone(), normalize_prop(&pid, k, v.clone()));
                     }
                 }
             }
@@ -763,6 +787,7 @@ impl Scene {
     }
 
     pub fn set(&mut self, part: &str, key: &str, value: Value, merge: bool) -> bool {
+        let value = normalize_prop(part, key, value);
         let old = self.get(part, key);
         if old == value {
             return false;
@@ -972,5 +997,53 @@ impl Scene {
         }
         let light = self.get_str("mode", "shell", "dark") == "light";
         bar_look_color(light, name).to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn button_style_round_trips_classic_modern_dots() {
+        for &v in BUTTON_STYLES {
+            assert_eq!(normalize_button_style(v), v);
+            let mut sc = Scene::blank();
+            sc.readable.insert("frames".into(), Ok(()));
+            sc.set("frames", "button_style", json!("classic"), false);
+            sc.set("frames", "button_style", json!(v), false);
+            assert_eq!(sc.get_str("frames", "button_style", "?"), v, "set -> get");
+            let preset = sc.to_preset("Round trip");
+            let saved = preset.pointer("/parts/frames/button_style").and_then(Value::as_str);
+            assert_eq!(saved, Some(v), "preset carries {v}");
+        }
+        assert_eq!(BUTTON_STYLES, &["classic", "modern", "dots"]);
+        // The picker offers exactly these values.
+        let spec = element_spec("close");
+        let prop = spec.props.iter().find(|p| p.key == "button_style").expect("button_style prop");
+        assert!(matches!(prop.kind, PropKind::Choice(c) if c == BUTTON_STYLES));
+    }
+
+    #[test]
+    fn button_style_defaults_to_classic_and_migrates_old_values() {
+        assert_eq!(Scene::blank().get_str("frames", "button_style", "?"), "classic");
+        for (old, new) in [("current", "classic"), ("flat", "classic"), ("outline", "classic"), (" MODERN ", "modern"), ("Dots", "dots"), ("bubbles", "classic")] {
+            assert_eq!(normalize_button_style(old), new, "{old}");
+            let mut sc = Scene::blank();
+            sc.set("frames", "button_style", json!(old), false);
+            assert_eq!(sc.get_str("frames", "button_style", "?"), new, "{old} stored as {new}");
+        }
+        // Presets written by older Studio builds are migrated before they are applied.
+        let legacy = json!({"parts": {"frames": {"button_style": "outline", "border": 2}, "taskbar": {"button_style": "flat"}}});
+        let fixed = presets::normalize_preset(&legacy);
+        assert_eq!(fixed.pointer("/parts/frames/button_style"), Some(&json!("classic")));
+        assert_eq!(fixed.pointer("/parts/frames/border"), Some(&json!(2)));
+        assert_eq!(fixed.pointer("/parts/taskbar/button_style"), Some(&json!("flat")), "other parts untouched");
+        let modern = json!({"parts": {"frames": {"button_style": "dots"}}});
+        assert_eq!(presets::normalize_preset(&modern), modern);
+        // Other keys are never touched.
+        let mut sc = Scene::blank();
+        sc.set("frames", "title_alignment", json!("Center"), false);
+        assert_eq!(sc.get_str("frames", "title_alignment", "?"), "Center");
     }
 }

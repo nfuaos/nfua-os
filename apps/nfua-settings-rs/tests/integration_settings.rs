@@ -253,7 +253,11 @@ fn test_cli_hooks_and_list_pages_contract() {
     let bu = run(&["--bench-update"]);
     assert!(bu.status.success());
     let bj: Value = serde_json::from_slice(&bu.stdout).unwrap();
-    assert!(bj["parse_ms"].as_f64().unwrap_or(9999.0) < 500.0);
+    // The dpkg/list scan stays fast; the count itself comes from APT's own simulation.
+    assert!(bj["scan_ms"].as_f64().unwrap_or(9999.0) < 500.0);
+    assert!(bj["pending_updates"].is_u64());
+    let src = bj["source"].as_str().unwrap_or("");
+    assert!(src.starts_with("apt-get -s") || src.starts_with("package lists"), "{src}");
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -482,8 +486,16 @@ fn saved_per_monitor_layout_is_planned_and_never_applied_in_a_harness() {
         "{plan}"
     );
     fake("3840x2160+3840+0");
-    assert!(run(&["--apply-display-mode", "--dry-run"]).starts_with("Already shown"));
+    let same = run(&["--apply-display-mode", "--dry-run"]);
+    assert!(same.starts_with("Dry run: already at saved display mode") && same.contains("zero HDMI re-sync"), "{same}");
+    // Mixed scales are set up by the session: the Xorg snippet is not offered for them.
+    assert!(run(&["--sync-display-xorg", "--dry-run"]).is_empty());
     assert!(run(&["--apply-display-mode"]).starts_with("Refused"));
+    // One native monitor: the request the helper would get, nothing sent.
+    fs::write(&saved, format!(r#"{{"backend":"nvidia","monitors":[{}]}}"#, entry("DP-1", 3840, 2160, 2.0, 0).replace("60.0", "143.99"))).unwrap();
+    let sync = run(&["--sync-display-xorg", "--dry-run"]);
+    assert!(sync.starts_with("Dry-run: would call io.github.nfuaos.Gpu1.ApplyDisplayXorg("), "{sync}");
+    assert!(sync.contains(r#""driver":"nvidia""#) && sync.contains(r#""output":"DP-1""#) && sync.contains(r#""rate":143.99"#), "{sync}");
     let calls = fs::read_to_string(&log).unwrap();
     assert!(calls.lines().all(|l| l.starts_with("--verbose")), "only reads: {calls}");
     fs::remove_dir_all(&root).unwrap();

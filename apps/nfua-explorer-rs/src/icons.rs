@@ -13,14 +13,16 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::io::Read;
+use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use nfua_common_rs::icon_loader::{self, IconLoader, IconPixmap};
 use nfua_common_rs::paths::{self, XdgKind};
 
 use crate::fs_ops;
+use crate::thumb_queue::ThumbQueue;
 use crate::status_info::StatusProbe;
 
 const PNG_SIZES: &[u32] = &[16, 20, 24, 32, 40, 48, 64, 96, 128, 192, 256];
@@ -49,10 +51,23 @@ const FOLDER_SUBDIRS: usize = 4;
 type FolderCacheKey = (PathBuf, i64, u32, String);
 type MediaThumbKey = (PathBuf, u32);
 
+/// Upper bound on queued (not yet decoding) media thumbnails; the oldest requests drop first.
+const THUMB_QUEUE_CAP: usize = 384;
+/// Upper bound on queued see-through folder previews.
+const FOLDER_QUEUE_CAP: usize = 96;
+/// Decoded media thumbnails kept in memory (entry count and pixel byte budget).
+const THUMB_MEM_MAX_ENTRIES: usize = 1024;
+const THUMB_MEM_MAX_BYTES: usize = 96 * 1024 * 1024;
+const FOLDER_MEM_MAX_ENTRIES: usize = 256;
+/// A queued request survives this many paint frames without being repainted before it is
+/// treated as scrolled away and dropped.
+const THUMB_FRAME_GRACE: u64 = 2;
+/// External decoders (ffmpeg / pdftoppm) are killed after this long so one bad file cannot
+/// stall a worker forever.
+const EXTERNAL_DECODER_TIMEOUT: Duration = Duration::from_secs(20);
+
 struct FolderThumbReq {
-    gen_id: u64,
     path: PathBuf,
-    mtime: i64,
     px: u32,
     folder_set: String,
     base: IconPixmap,
@@ -65,7 +80,6 @@ struct FolderThumbResp {
 }
 
 struct MediaThumbReq {
-    gen_id: u64,
     path: PathBuf,
     mtime: i64,
     size: u64,
@@ -78,6 +92,69 @@ struct MediaThumbResp {
     pix: Option<IconPixmap>,
 }
 
+/// Bounded in-memory pixmap cache that evicts the least recently painted entries instead of
+/// wiping everything (which made visible thumbnails flicker back to generic icons).
+struct PixCache<K> {
+    max_entries: usize,
+    max_bytes: usize,
+    bytes: usize,
+    map: HashMap<K, (Option<IconPixmap>, u64)>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> PixCache<K> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes,
+            bytes: 0,
+            map: HashMap::new(),
+        }
+    }
+
+    fn pix_bytes(p: &Option<IconPixmap>) -> usize {
+        p.as_ref().map_or(0, |p| p.rgba.len())
+    }
+
+    fn get(&mut self, key: &K, frame: u64) -> Option<Option<IconPixmap>> {
+        let (pix, last) = self.map.get_mut(key)?;
+        *last = frame;
+        Some(pix.clone())
+    }
+
+    fn insert(&mut self, key: K, pix: Option<IconPixmap>, frame: u64) {
+        self.bytes += Self::pix_bytes(&pix);
+        if let Some((old, _)) = self.map.insert(key, (pix, frame)) {
+            self.bytes -= Self::pix_bytes(&old);
+        }
+        if self.map.len() > self.max_entries || self.bytes > self.max_bytes {
+            self.evict_to(self.max_entries * 3 / 4, self.max_bytes / 4 * 3);
+        }
+    }
+
+    fn evict_to(&mut self, entries: usize, bytes: usize) {
+        let mut order: Vec<(u64, K)> = self.map.iter().map(|(k, (_, f))| (*f, k.clone())).collect();
+        order.sort_by_key(|(f, _)| *f);
+        for (_, k) in order {
+            if self.map.len() <= entries && self.bytes <= bytes {
+                break;
+            }
+            if let Some((old, _)) = self.map.remove(&k) {
+                self.bytes -= Self::pix_bytes(&old);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 pub struct ExplorerIcons {
     pub loader: IconLoader,
     /// Free space and picture sizes for the status bar; delivered with the thumbnails.
@@ -85,16 +162,29 @@ pub struct ExplorerIcons {
     icon_dir: Option<PathBuf>,
     folder_set: String,
     cache: HashMap<(String, u32), Option<IconPixmap>>,
-    thumb_cache: HashMap<MediaThumbKey, Option<IconPixmap>>,
+    /// Paint frame counter; bumped by [`ExplorerIcons::begin_thumb_frame`].
+    frame: u64,
+    thumb_cache: PixCache<MediaThumbKey>,
     thumb_pending: HashSet<MediaThumbKey>,
-    thumb_gen: Arc<AtomicU64>,
-    thumb_req_tx: mpsc::Sender<MediaThumbReq>,
+    thumb_queue: Arc<ThumbQueue<MediaThumbKey, MediaThumbReq>>,
     thumb_resp_rx: mpsc::Receiver<MediaThumbResp>,
-    folder_thumb_cache: HashMap<FolderCacheKey, Option<IconPixmap>>,
+    folder_thumb_cache: PixCache<FolderCacheKey>,
     folder_pending: HashSet<FolderCacheKey>,
-    folder_gen: Arc<AtomicU64>,
-    req_tx: mpsc::Sender<FolderThumbReq>,
+    folder_queue: Arc<ThumbQueue<FolderCacheKey, FolderThumbReq>>,
     resp_rx: mpsc::Receiver<FolderThumbResp>,
+}
+
+impl Drop for ExplorerIcons {
+    fn drop(&mut self) {
+        self.thumb_queue.close();
+        self.folder_queue.close();
+    }
+}
+
+/// Run one decode on a worker thread; a panic inside a decoder yields `None` instead of
+/// killing the worker (a corrupt file must never stop all later thumbnails).
+fn guarded_decode<F: FnOnce() -> Option<IconPixmap>>(f: F) -> Option<IconPixmap> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(None)
 }
 
 impl ExplorerIcons {
@@ -105,23 +195,20 @@ impl ExplorerIcons {
         } else {
             "classic".to_string()
         };
-        let folder_gen = Arc::new(AtomicU64::new(1));
-        let (req_tx, req_rx) = mpsc::channel::<FolderThumbReq>();
+        let folder_queue: Arc<ThumbQueue<FolderCacheKey, FolderThumbReq>> =
+            Arc::new(ThumbQueue::new(FOLDER_QUEUE_CAP));
         let (resp_tx, resp_rx) = mpsc::channel::<FolderThumbResp>();
-        let worker_gen = Arc::clone(&folder_gen);
+        let fq = Arc::clone(&folder_queue);
         thread::Builder::new()
             .name("nfua-folder-thumbs".into())
             .spawn(move || {
-                while let Ok(req) = req_rx.recv() {
-                    if worker_gen.load(Ordering::Relaxed) != req.gen_id {
-                        continue;
-                    }
-                    let pix = build_folder_preview(&req.path, req.px, &req.folder_set, &req.base);
-                    let key = (req.path, req.mtime, req.px, req.folder_set);
+                while let Some(job) = fq.pop_blocking() {
+                    let req = job.payload;
+                    let pix = guarded_decode(|| build_folder_preview(&req.path, req.px, &req.folder_set, &req.base));
                     if resp_tx
                         .send(FolderThumbResp {
-                            gen_id: req.gen_id,
-                            key,
+                            gen_id: job.gen_id,
+                            key: job.key,
                             pix,
                         })
                         .is_err()
@@ -132,45 +219,27 @@ impl ExplorerIcons {
             })
             .ok();
 
-        // 2-thread async media thumbnail pool (images, video with filmstrip edges, PDF) + disk LRU cache
-        let thumb_gen = Arc::new(AtomicU64::new(1));
-        let (thumb_req_tx, thumb_req_rx) = mpsc::channel::<MediaThumbReq>();
+        // 2-thread async media thumbnail pool (images, video with filmstrip edges, PDF) + disk LRU
+        // cache, fed newest-first so the cells on screen right now always decode first.
+        let thumb_queue: Arc<ThumbQueue<MediaThumbKey, MediaThumbReq>> = Arc::new(ThumbQueue::new(THUMB_QUEUE_CAP));
         let (thumb_resp_tx, thumb_resp_rx) = mpsc::channel::<MediaThumbResp>();
-        let shared_rx = Arc::new(Mutex::new(thumb_req_rx));
         let writes_counter = Arc::new(AtomicU64::new(0));
         for wi in 0..2 {
-            let rx = Arc::clone(&shared_rx);
+            let q = Arc::clone(&thumb_queue);
             let tx = thumb_resp_tx.clone();
-            let tgen = Arc::clone(&thumb_gen);
             let wc = Arc::clone(&writes_counter);
             thread::Builder::new()
                 .name(format!("nfua-media-thumb-{wi}"))
                 .spawn(move || {
-                    loop {
-                        let req = {
-                            let Ok(guard) = rx.lock() else {
-                                break;
-                            };
-                            match guard.recv() {
-                                Ok(r) => r,
-                                Err(_) => break,
-                            }
-                        };
-                        if tgen.load(Ordering::Relaxed) != req.gen_id {
-                            continue;
-                        }
-                        let pix = load_or_generate_cached_thumb(
-                            &req.path,
-                            req.mtime,
-                            req.size,
-                            req.px,
-                            &wc,
-                        );
-                        let key = (req.path, req.px);
+                    while let Some(job) = q.pop_blocking() {
+                        let req = job.payload;
+                        let pix = guarded_decode(|| {
+                            load_or_generate_cached_thumb(&req.path, req.mtime, req.size, req.px, &wc)
+                        });
                         if tx
                             .send(MediaThumbResp {
-                                gen_id: req.gen_id,
-                                key,
+                                gen_id: job.gen_id,
+                                key: job.key,
                                 pix,
                             })
                             .is_err()
@@ -188,16 +257,34 @@ impl ExplorerIcons {
             icon_dir,
             folder_set: set,
             cache: HashMap::new(),
-            thumb_cache: HashMap::new(),
+            frame: 1,
+            thumb_cache: PixCache::new(THUMB_MEM_MAX_ENTRIES, THUMB_MEM_MAX_BYTES),
             thumb_pending: HashSet::new(),
-            thumb_gen,
-            thumb_req_tx,
+            thumb_queue,
             thumb_resp_rx,
-            folder_thumb_cache: HashMap::new(),
+            folder_thumb_cache: PixCache::new(FOLDER_MEM_MAX_ENTRIES, THUMB_MEM_MAX_BYTES),
             folder_pending: HashSet::new(),
-            folder_gen,
-            req_tx,
+            folder_queue,
             resp_rx,
+        }
+    }
+
+    /// Mark the start of a paint pass. Every thumbnail requested (or still pending and repainted)
+    /// during this pass is stamped with the new frame number.
+    pub fn begin_thumb_frame(&mut self) {
+        self.frame += 1;
+    }
+
+    /// End of a paint pass: queued requests for cells that have not been painted for a couple
+    /// of frames (scrolled far away, view switched) are dropped so they never delay what is
+    /// visible now. They are re-requested automatically if they scroll back into view.
+    pub fn end_thumb_frame(&mut self) {
+        let min_frame = self.frame.saturating_sub(THUMB_FRAME_GRACE - 1);
+        for k in self.thumb_queue.prune_before(min_frame) {
+            self.thumb_pending.remove(&k);
+        }
+        for k in self.folder_queue.prune_before(min_frame) {
+            self.folder_pending.remove(&k);
         }
     }
 
@@ -208,15 +295,17 @@ impl ExplorerIcons {
             self.cache.clear();
             self.folder_thumb_cache.clear();
             self.folder_pending.clear();
-            self.folder_gen.fetch_add(1, Ordering::Relaxed);
+            self.folder_queue.cancel_all();
         }
     }
 
+    /// Drop every queued folder/media preview at once (folder change, sort, view switch,
+    /// refresh). Decodes already running finish but their results are discarded.
     pub fn cancel_pending_folder_thumbs(&mut self) {
-        self.folder_gen.fetch_add(1, Ordering::Relaxed);
+        self.folder_queue.cancel_all();
         self.folder_pending.clear();
         while self.resp_rx.try_recv().is_ok() {}
-        self.thumb_gen.fetch_add(1, Ordering::Relaxed);
+        self.thumb_queue.cancel_all();
         self.thumb_pending.clear();
         while self.thumb_resp_rx.try_recv().is_ok() {}
     }
@@ -225,43 +314,37 @@ impl ExplorerIcons {
         self.cache.clear();
         self.thumb_cache.clear();
         self.thumb_pending.clear();
-        self.thumb_gen.fetch_add(1, Ordering::Relaxed);
+        self.thumb_queue.cancel_all();
         self.folder_thumb_cache.clear();
         self.folder_pending.clear();
-        self.folder_gen.fetch_add(1, Ordering::Relaxed);
+        self.folder_queue.cancel_all();
         self.loader.clear();
     }
 
     /// Drain completed async folder and media previews into the bounded caches.
     /// Returns `true` if any visible thumbnail finished and requires a repaint.
     pub fn poll_folder_thumbs(&mut self) -> bool {
-        let cur_gen = self.folder_gen.load(Ordering::Relaxed);
+        let cur_gen = self.folder_queue.generation();
         let mut updated = self.status.poll();
         while let Ok(resp) = self.resp_rx.try_recv() {
-            self.folder_pending.remove(&resp.key);
             if resp.gen_id != cur_gen {
                 continue;
             }
-            if self.folder_thumb_cache.len() >= 256 {
-                self.folder_thumb_cache.clear();
-            }
+            self.folder_pending.remove(&resp.key);
             let has_pic = resp.pix.is_some();
-            self.folder_thumb_cache.insert(resp.key, resp.pix);
+            self.folder_thumb_cache.insert(resp.key, resp.pix, self.frame);
             if has_pic {
                 updated = true;
             }
         }
-        let cur_tgen = self.thumb_gen.load(Ordering::Relaxed);
+        let cur_tgen = self.thumb_queue.generation();
         while let Ok(resp) = self.thumb_resp_rx.try_recv() {
-            self.thumb_pending.remove(&resp.key);
             if resp.gen_id != cur_tgen {
                 continue;
             }
-            if self.thumb_cache.len() >= 256 {
-                self.thumb_cache.clear();
-            }
+            self.thumb_pending.remove(&resp.key);
             let has_pic = resp.pix.is_some();
-            self.thumb_cache.insert(resp.key, resp.pix);
+            self.thumb_cache.insert(resp.key, resp.pix, self.frame);
             if has_pic {
                 updated = true;
             }
@@ -278,23 +361,25 @@ impl ExplorerIcons {
     pub fn load_folder_preview(&mut self, path: &Path, mtime: i64, px: u32) -> Option<IconPixmap> {
         let sz = px.clamp(32, 512);
         let key: FolderCacheKey = (path.to_path_buf(), mtime, sz, self.folder_set.clone());
-        if let Some(hit) = self.folder_thumb_cache.get(&key) {
-            return hit.clone();
+        if let Some(hit) = self.folder_thumb_cache.get(&key, self.frame) {
+            return hit;
         }
-        if !self.folder_pending.contains(&key) {
+        if self.folder_pending.contains(&key) {
+            self.folder_queue.touch(&key, self.frame);
+        } else {
             let base = self
                 .load("folder", sz)
                 .unwrap_or_else(|| synthesize_folder_base(sz));
-            let gen_id = self.folder_gen.load(Ordering::Relaxed);
-            self.folder_pending.insert(key);
-            let _ = self.req_tx.send(FolderThumbReq {
-                gen_id,
+            self.folder_pending.insert(key.clone());
+            let req = FolderThumbReq {
                 path: path.to_path_buf(),
-                mtime,
                 px: sz,
                 folder_set: self.folder_set.clone(),
                 base,
-            });
+            };
+            for k in self.folder_queue.push(key, req, self.frame) {
+                self.folder_pending.remove(&k);
+            }
         }
         None
     }
@@ -303,17 +388,14 @@ impl ExplorerIcons {
     pub fn load_folder_preview_sync(&mut self, path: &Path, mtime: i64, px: u32) -> Option<IconPixmap> {
         let sz = px.clamp(32, 512);
         let key: FolderCacheKey = (path.to_path_buf(), mtime, sz, self.folder_set.clone());
-        if let Some(hit) = self.folder_thumb_cache.get(&key) {
-            return hit.clone();
+        if let Some(hit) = self.folder_thumb_cache.get(&key, self.frame) {
+            return hit;
         }
         let base = self
             .load("folder", sz)
             .unwrap_or_else(|| synthesize_folder_base(sz));
         let pix = build_folder_preview(path, sz, &self.folder_set, &base);
-        if self.folder_thumb_cache.len() >= 256 {
-            self.folder_thumb_cache.clear();
-        }
-        self.folder_thumb_cache.insert(key, pix.clone());
+        self.folder_thumb_cache.insert(key, pix.clone(), self.frame);
         pix
     }
 
@@ -405,32 +487,31 @@ impl ExplorerIcons {
         }
         let px = sz.clamp(32, 512);
         let key = (path.to_path_buf(), px);
-        if let Some(hit) = self.thumb_cache.get(&key) {
-            return hit.clone();
+        if let Some(hit) = self.thumb_cache.get(&key, self.frame) {
+            return hit;
         }
-        if !self.thumb_pending.contains(&key) {
-            let Ok(meta) = fs::metadata(path) else {
-                self.thumb_cache.insert(key, None);
-                return None;
-            };
-            let max_bytes = if fs_ops::is_image_ext(&ext) {
-                64 * 1024 * 1024
-            } else {
-                8 * 1024 * 1024 * 1024
-            };
-            if meta.len() == 0 || meta.len() > max_bytes {
-                self.thumb_cache.insert(key, None);
-                return None;
-            }
-            let gen_id = self.thumb_gen.load(Ordering::Relaxed);
-            self.thumb_pending.insert(key);
-            let _ = self.thumb_req_tx.send(MediaThumbReq {
-                gen_id,
-                path: path.to_path_buf(),
-                mtime: meta.mtime(),
-                size: meta.len(),
-                px,
-            });
+        if self.thumb_pending.contains(&key) {
+            // Still on screen: keep it at the front of the queue.
+            self.thumb_queue.touch(&key, self.frame);
+            return None;
+        }
+        let Ok(meta) = fs::metadata(path) else {
+            self.thumb_cache.insert(key, None, self.frame);
+            return None;
+        };
+        if !thumb_source_size_ok(&ext, meta.len()) {
+            self.thumb_cache.insert(key, None, self.frame);
+            return None;
+        }
+        self.thumb_pending.insert(key.clone());
+        let req = MediaThumbReq {
+            path: path.to_path_buf(),
+            mtime: meta.mtime(),
+            size: meta.len(),
+            px,
+        };
+        for k in self.thumb_queue.push(key, req, self.frame) {
+            self.thumb_pending.remove(&k);
         }
         None
     }
@@ -448,18 +529,28 @@ impl ExplorerIcons {
         }
         let px = sz.clamp(32, 512);
         let key = (path.to_path_buf(), px);
-        if let Some(hit) = self.thumb_cache.get(&key) {
-            return hit.clone();
+        if let Some(hit) = self.thumb_cache.get(&key, self.frame) {
+            return hit;
         }
         let meta = fs::metadata(path).ok()?;
-        let counter = AtomicU64::new(1);
-        let pix = load_or_generate_cached_thumb(path, meta.mtime(), meta.len(), px, &counter);
-        if self.thumb_cache.len() >= 256 {
-            self.thumb_cache.clear();
+        if !thumb_source_size_ok(&ext, meta.len()) {
+            return None;
         }
-        self.thumb_cache.insert(key, pix.clone());
+        let counter = AtomicU64::new(1);
+        let pix = guarded_decode(|| load_or_generate_cached_thumb(path, meta.mtime(), meta.len(), px, &counter));
+        self.thumb_cache.insert(key, pix.clone(), self.frame);
         pix
     }
+}
+
+/// Skip empty files and absurdly large sources (pictures over 64 MiB, videos/PDFs over 8 GiB).
+fn thumb_source_size_ok(ext: &str, len: u64) -> bool {
+    let max_bytes: u64 = if fs_ops::is_image_ext(ext) {
+        64 * 1024 * 1024
+    } else {
+        8 * 1024 * 1024 * 1024
+    };
+    len > 0 && len <= max_bytes
 }
 
 pub fn is_thumbable_ext(ext: &str) -> bool {
@@ -586,18 +677,14 @@ fn decode_pdf_thumb(path: &Path, sz: u32) -> Option<IconPixmap> {
     let pid = std::process::id();
     let seq = fnv1a64(path.to_string_lossy().as_bytes()) & 0xffff_ffff;
     let prefix = std::env::temp_dir().join(format!("nfua-pdf-thumb-{pid}-{seq}"));
-    let status = Command::new("pdftoppm")
-        .args(["-png", "-f", "1", "-l", "1", "-singlefile", "-scale-to"])
+    let mut cmd = Command::new("pdftoppm");
+    cmd.args(["-png", "-f", "1", "-l", "1", "-singlefile", "-scale-to"])
         .arg(sz.to_string())
         .arg(path)
-        .arg(&prefix)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
+        .arg(&prefix);
+    let ok = run_capture_with_timeout(cmd, EXTERNAL_DECODER_TIMEOUT).is_some();
     let png_path = PathBuf::from(format!("{}.png", prefix.display()));
-    let res = if status.success() && png_path.is_file() {
+    let res = if ok && png_path.is_file() {
         icon_loader::decode_icon_file(&png_path, sz)
     } else {
         None
@@ -759,17 +846,84 @@ pub(crate) fn ffmpeg_thumb_vf(ext: &str, sz: u32) -> String {
     }
 }
 
-/// Decode an image (PNG/SVG natively in Rust; JPG/WEBP/GIF/BMP/video via ffmpeg PNG pipe).
+/// Largest PNG edge decoded natively (matches the shared icon decoder's limit). Bigger
+/// pictures (5K / ultrawide screenshots, panoramas) are scaled by ffmpeg instead, so the
+/// worker never allocates a full-resolution buffer for them.
+const NATIVE_PNG_MAX_EDGE: u32 = 4096;
+
+/// Width, height and bit depth from a PNG's IHDR chunk, without decoding any pixels.
+/// `None` if the file is not a well-formed PNG header.
+pub(crate) fn png_header_info(head: &[u8]) -> Option<(u32, u32, u8)> {
+    if head.len() < 25 || !head.starts_with(b"\x89PNG\r\n\x1a\n") || &head[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
+    let h = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
+    let depth = head[24];
+    if w == 0 || h == 0 || !matches!(depth, 1 | 2 | 4 | 8 | 16) {
+        return None;
+    }
+    Some((w, h, depth))
+}
+
+fn read_png_header(path: &Path) -> Option<(u32, u32, u8)> {
+    let mut f = fs::File::open(path).ok()?;
+    let mut head = [0u8; 33];
+    f.read_exact(&mut head).ok()?;
+    png_header_info(&head)
+}
+
+/// Run an external decoder with stdout captured, killing it after `timeout`.
+/// Returns stdout only on a clean, successful exit.
+fn run_capture_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Vec<u8>> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let out = reader.join().ok()?;
+    match status {
+        Some(st) if st.success() && !out.is_empty() => Some(out),
+        _ => None,
+    }
+}
+
+/// Decode an image (PNG/SVG natively in Rust; JPG/WEBP/GIF/BMP/video and oversized PNGs via
+/// ffmpeg PNG pipe). Corrupt or truncated files return `None`; this never runs on the UI thread
+/// for folder browsing (worker pool) and external decoders are time-limited.
 pub fn decode_media_thumb(path: &Path, target_px: u32) -> Option<IconPixmap> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    if matches!(ext.as_str(), "png" | "svg") {
-        return icon_loader::decode_icon_file(path, target_px.clamp(32, 512));
-    }
     let sz = target_px.clamp(32, 512);
+    if ext == "svg" {
+        return icon_loader::decode_icon_file(path, sz);
+    }
+    if ext == "png" {
+        // Not a PNG at all (truncated / renamed / zero-filled): fail fast, no subprocess.
+        let (w, h, _depth) = read_png_header(path)?;
+        if w <= NATIVE_PNG_MAX_EDGE && h <= NATIVE_PNG_MAX_EDGE {
+            // 16-bit and palette PNGs are expanded/stripped to RGBA8 by the shared decoder.
+            return icon_loader::decode_icon_file(path, sz);
+        }
+    }
     let is_video = fs_ops::is_video_ext(&ext);
     let vf = ffmpeg_thumb_vf(&ext, sz);
     let run_ffmpeg = |seek_sec: Option<&str>| -> Option<Vec<u8>> {
@@ -780,16 +934,8 @@ pub fn decode_media_thumb(path: &Path, target_px: u32) -> Option<IconPixmap> {
         }
         cmd.arg("-i")
             .arg(path)
-            .args(["-frames:v", "1", "-vf", &vf, "-f", "image2pipe", "-vcodec", "png", "-"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let out = cmd.output().ok()?;
-        if out.status.success() && !out.stdout.is_empty() {
-            Some(out.stdout)
-        } else {
-            None
-        }
+            .args(["-frames:v", "1", "-vf", &vf, "-f", "image2pipe", "-vcodec", "png", "-"]);
+        run_capture_with_timeout(cmd, EXTERNAL_DECODER_TIMEOUT)
     };
     let png_bytes = if is_video {
         run_ffmpeg(Some("00:00:01")).or_else(|| run_ffmpeg(Some("00:00:00")))
@@ -1173,6 +1319,180 @@ mod tests {
             data.extend_from_slice(&[r, g, b, 255]);
         }
         writer.write_image_data(&data).unwrap();
+    }
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(format!("/tmp/nfua-explorer-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pix(w: u32) -> Option<IconPixmap> {
+        Some(IconPixmap {
+            w,
+            h: w,
+            rgba: vec![255; (w * w * 4) as usize],
+        })
+    }
+
+    #[test]
+    fn test_pix_cache_evicts_least_recently_painted_not_everything() {
+        let mut c: PixCache<u32> = PixCache::new(8, usize::MAX);
+        for k in 0..8u32 {
+            c.insert(k, pix(4), u64::from(k));
+        }
+        // Cell 0 is still on screen and repainted in frame 100.
+        assert!(c.get(&0, 100).is_some());
+        c.insert(8, pix(4), 101);
+        assert!(c.len() <= 6, "evicts down to 3/4 of the cap, got {}", c.len());
+        assert!(c.get(&0, 102).is_some(), "recently painted thumbnail survives");
+        assert!(c.get(&8, 102).is_some(), "newest thumbnail survives");
+        assert!(c.get(&1, 102).is_none(), "oldest offscreen thumbnail evicted");
+    }
+
+    #[test]
+    fn test_pix_cache_respects_byte_budget() {
+        let one = 64 * 64 * 4;
+        let mut c: PixCache<u32> = PixCache::new(1000, one * 4);
+        for k in 0..10u32 {
+            c.insert(k, pix(64), u64::from(k));
+            assert!(c.bytes <= one * 4);
+        }
+        c.insert(10, None, 11);
+        assert!(c.get(&10, 12).is_some());
+        c.clear();
+        assert_eq!(c.bytes, 0);
+    }
+
+    #[test]
+    fn test_png_header_info_and_oversized_routing() {
+        let dir = test_dir("pnghdr");
+        let p = dir.join("wide.png");
+        write_solid_png(&p, 5120, 2, 1, 2, 3);
+        assert_eq!(read_png_header(&p), Some((5120, 2, 8)));
+        assert!(png_header_info(b"not a png at all, just some text bytes").is_none());
+        let mut bad_depth = fs::read(&p).unwrap();
+        bad_depth[24] = 3;
+        assert!(png_header_info(&bad_depth[..33]).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_corrupt_and_truncated_pictures_fail_gracefully() {
+        let dir = test_dir("corrupt");
+        let garbage = dir.join("garbage.png");
+        fs::write(&garbage, b"\0\0\0 definitely not a picture").unwrap();
+        assert!(decode_media_thumb(&garbage, 96).is_none());
+
+        let good = dir.join("good.png");
+        write_solid_png(&good, 300, 200, 200, 30, 30);
+        let bytes = fs::read(&good).unwrap();
+        let truncated = dir.join("truncated.png");
+        fs::write(&truncated, &bytes[..bytes.len() / 3]).unwrap();
+        assert!(decode_media_thumb(&truncated, 96).is_none());
+        assert!(guarded_decode(|| panic!("decoder bug")).is_none());
+        assert!(decode_media_thumb(&good, 96).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sixteen_bit_png_decodes_to_rgba8() {
+        let dir = test_dir("png16");
+        let p = dir.join("deep.png");
+        let (w, h) = (320u32, 180u32);
+        let f = fs::File::create(&p).unwrap();
+        let mut enc = png::Encoder::new(f, w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Sixteen);
+        let mut wr = enc.write_header().unwrap();
+        let mut data = Vec::with_capacity((w * h * 6) as usize);
+        for _ in 0..(w * h) {
+            data.extend_from_slice(&[0xff, 0xff, 0x80, 0x00, 0x00, 0x00]);
+        }
+        wr.write_image_data(&data).unwrap();
+        drop(wr);
+        let thumb = decode_media_thumb(&p, 96).expect("16-bit PNG thumbnail");
+        assert!(thumb.w <= 96 && thumb.h <= 96);
+        let c = ((thumb.h / 2 * thumb.w + thumb.w / 2) * 4) as usize;
+        assert_eq!(&thumb.rgba[c..c + 4], &[255, 128, 0, 255]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_external_decoder_timeout_kills_hung_process() {
+        let mut slow = Command::new("sleep");
+        slow.arg("10");
+        let t0 = Instant::now();
+        assert!(run_capture_with_timeout(slow, Duration::from_millis(150)).is_none());
+        assert!(t0.elapsed() < Duration::from_secs(5));
+
+        let mut quick = Command::new("printf");
+        quick.arg("ok");
+        assert_eq!(run_capture_with_timeout(quick, Duration::from_secs(5)).as_deref(), Some(&b"ok"[..]));
+        let mut failing = Command::new("false");
+        failing.arg("x");
+        assert!(run_capture_with_timeout(failing, Duration::from_secs(5)).is_none());
+    }
+
+    #[test]
+    fn test_large_folder_scroll_prunes_offscreen_and_decodes_visible_first() {
+        let dir = test_dir("bigfolder");
+        let files: Vec<PathBuf> = (0..120)
+            .map(|i| {
+                let p = dir.join(format!("shot-{i:04}.png"));
+                write_solid_png(&p, 40, 30, (i % 250) as u8, 90, 160);
+                p
+            })
+            .collect();
+        let mut icons = ExplorerIcons::new("classic");
+
+        // Frame A: the top 100 cells are painted.
+        icons.begin_thumb_frame();
+        for p in &files[..100] {
+            assert!(icons.load_thumb(p, 96).is_none());
+        }
+        icons.end_thumb_frame();
+
+        // User drags the scrollbar to the bottom: only the last 20 cells are painted from now on.
+        let visible = &files[100..];
+        for _ in 0..3 {
+            icons.begin_thumb_frame();
+            for p in visible {
+                let _ = icons.load_thumb(p, 96);
+            }
+            icons.end_thumb_frame();
+        }
+        assert!(
+            icons.thumb_queue.len() <= visible.len(),
+            "offscreen requests must be pruned, {} still queued",
+            icons.thumb_queue.len()
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            icons.poll_folder_thumbs();
+            icons.begin_thumb_frame();
+            let ready = visible.iter().filter(|p| icons.load_thumb(p, 96).is_some()).count();
+            icons.end_thumb_frame();
+            if ready == visible.len() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "visible thumbnails never arrived ({ready}/{})", visible.len());
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Switching folders drops everything still queued from the old folder at once.
+        icons.begin_thumb_frame();
+        for p in &files[..60] {
+            let _ = icons.load_thumb(p, 128);
+        }
+        icons.end_thumb_frame();
+        icons.cancel_pending_folder_thumbs();
+        assert_eq!(icons.thumb_queue.len(), 0);
+        assert!(icons.thumb_pending.is_empty());
+        drop(icons);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

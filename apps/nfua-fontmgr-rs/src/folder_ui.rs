@@ -8,7 +8,7 @@ use crate::text_input::{keysym_ascii_lower, TextField, XK_BACKSPACE, XK_DELETE};
 use crate::theme_pal::{
     calc_scrollbar, draw_font_tile, draw_glyph_back, draw_glyph_details, draw_glyph_down,
     draw_glyph_forward, draw_glyph_icons, draw_glyph_refresh, draw_glyph_up, draw_scrollbar,
-    draw_sort_triangle, smooth_describe, Palette, Rect, ScrollbarGeom,
+    draw_sort_triangle, smooth_describe, Palette, Rect, RowClip, ScrollbarGeom,
 };
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
@@ -215,6 +215,8 @@ pub struct FontsFolderWin {
     pub sb_drag_offset: Option<i32>,
     pub last_sb: Option<ScrollbarGeom>,
     layout: FolderLayout,
+    /// Keeps grid / list drawing inside the scroll viewport (no bleed over the chrome).
+    grid_clip: RowClip,
     row_text_cache: HashMap<String, [String; 7]>,
 }
 
@@ -280,6 +282,7 @@ impl FontsFolderWin {
             sb_drag_offset: None,
             last_sb: None,
             layout: FolderLayout::default(),
+            grid_clip: RowClip::default(),
             row_text_cache: HashMap::new(),
         };
         folder.load(conn, None);
@@ -1276,6 +1279,10 @@ impl FontsFolderWin {
                 let origin_x = viewport_rect.x + px(6.0);
                 let origin_y = viewport_rect.y + px(6.0) - self.scroll_y;
 
+                // Clip every tile layer (shadows, sheets, sample text, selection, labels) to
+                // the viewport rows: partially scrolled rows never paint over the chrome.
+                self.grid_clip
+                    .save(&self.surf, viewport_rect.y, viewport_rect.y + viewport_rect.h);
                 for r in start_row..end_row {
                     for c in 0..grid_cols {
                         let idx = r * grid_cols + c;
@@ -1367,6 +1374,7 @@ impl FontsFolderWin {
                         }
                     }
                 }
+                self.grid_clip.restore(&mut self.surf);
             }
             ViewMode::Details => {
                 let hdr_h = px(24.0);
@@ -1400,6 +1408,8 @@ impl FontsFolderWin {
                 let last_row =
                     (((self.scroll_y + viewport_rect.h) / row_h) as usize + 1).min(self.entries.len());
 
+                self.grid_clip
+                    .save(&self.surf, viewport_rect.y, viewport_rect.y + viewport_rect.h);
                 for idx in first_row..last_row {
                     let ry = viewport_rect.y + idx as i32 * row_h - self.scroll_y;
                     if ry + row_h <= viewport_rect.y || ry >= viewport_rect.y + viewport_rect.h {
@@ -1484,6 +1494,8 @@ impl FontsFolderWin {
                         );
                     }
                 }
+
+                self.grid_clip.restore(&mut self.surf);
 
                 // Draw column header bar on top (clean clipping over scrolled rows)
                 self.surf.fill_rect(

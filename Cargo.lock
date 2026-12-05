@@ -628,6 +628,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nfua-common-rs",
+ "nfua-ui",
  "png 0.17.16",
  "serde_json",
  "tiny-skia",
@@ -720,6 +721,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nfua-common-rs",
+ "nfua-ui",
  "serde_json",
  "x11rb",
 ]
@@ -807,6 +809,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nfua-dispatcher-rs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nfua-common-rs",
+ "serde",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
 name = "nfua-edge-grab-rs"
 version = "0.1.0"
 dependencies = [
@@ -833,6 +846,7 @@ dependencies = [
  "image",
  "libc",
  "nfua-common-rs",
+ "nfua-ui",
  "png 0.17.16",
  "serde_json",
  "x11rb",
@@ -1222,6 +1236,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "nfua-common-rs",
+ "nfua-ui",
  "png 0.17.16",
  "serde_json",
  "tiny-skia",
@@ -1499,8 +1514,10 @@ dependencies = [
 name = "nfua-taskmgr-rs"
 version = "0.1.0"
 dependencies = [
+ "futures-lite",
  "libc",
  "nfua-common-rs",
+ "nfua-ui",
  "serde_json",
  "tiny-skia",
  "x11rb",
@@ -1543,6 +1560,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nfua-ui"
+version = "0.1.0"
+dependencies = [
+ "nfua-common-rs",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
 name = "nfua-voice-rs"
 version = "0.1.0"
 dependencies = [
@@ -1557,6 +1583,7 @@ dependencies = [
 name = "nfua-watchers-rs"
 version = "0.1.0"
 dependencies = [
+ "futures-lite",
  "libc",
  "nfua-common-rs",
  "serde",
@@ -1568,6 +1595,7 @@ dependencies = [
 name = "nfua-welcome-rs"
 version = "0.1.0"
 dependencies = [
+ "image",
  "libc",
  "nfua-common-rs",
  "serde",

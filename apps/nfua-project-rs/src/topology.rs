@@ -241,6 +241,52 @@ pub fn parse_xrandr_verbose(text: &str) -> Vec<OutputInfo> {
     outs
 }
 
+/// One connected display as shown in the flyout header: `HDMI-1: 3840×2160 @ 160 Hz`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorBadge {
+    pub output: String,
+    /// Active mode (`None` = connected but switched off).
+    pub mode: Option<(u32, u32)>,
+    pub hz: Option<i32>,
+    pub primary: bool,
+}
+
+impl MonitorBadge {
+    pub fn label(&self) -> String {
+        match (self.mode, self.hz) {
+            (Some((w, h)), Some(hz)) => format!("{}: {w}\u{d7}{h} @ {hz} Hz", self.output),
+            (Some((w, h)), None) => format!("{}: {w}\u{d7}{h}", self.output),
+            _ => format!("{}: off", self.output),
+        }
+    }
+}
+
+/// Badges for every connected output (active, primary first, as `parse_xrandr_verbose` sorts).
+/// A rate is rounded to whole Hz (`159.98` -> `160`).
+pub fn monitor_badges(outs: &[OutputInfo]) -> Vec<MonitorBadge> {
+    outs.iter()
+        .map(|o| MonitorBadge {
+            output: o.output.clone(),
+            mode: o.current.as_ref().map(|m| (m.w, m.h)),
+            hz: o
+                .current
+                .as_ref()
+                .filter(|m| m.rate.is_finite() && m.rate > 0.0)
+                .map(|m| m.rate.round() as i32),
+            primary: o.primary,
+        })
+        .collect()
+}
+
+/// `HDMI-1: 3840×2160 @ 160 Hz · DP-1: 2560×1440 @ 144 Hz` (empty when nothing is connected).
+pub fn badge_line(badges: &[MonitorBadge]) -> String {
+    badges
+        .iter()
+        .map(MonitorBadge::label)
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+
 fn parse_geom_pos(tok: &str) -> Option<(i32, i32)> {
     let (wh, rest) = tok.split_once('+')?;
     let (w, h) = wh.split_once('x')?;
@@ -1524,6 +1570,52 @@ DP-1 disconnected (normal left inverted right x axis y axis)
         let sec_args = xrandr_args_of(&sec, &outs, Some("HDMI-0"));
         assert!(sec_args.contains(&"--off".to_string()));
         assert!(sec_args.contains(&"--primary".to_string()));
+    }
+
+    const TWO_MON_QUERY: &str = "\
+Screen 0: minimum 8 x 8, current 6400 x 2160, maximum 32767 x 32767
+HDMI-1 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis) 698mm x 393mm
+   3840x2160     60.00 +  159.98*  120.00
+   2560x1440    144.00    59.95
+DP-1 connected 2560x1440+3840+0 (normal left inverted right x axis y axis) 597mm x 336mm
+   2560x1440     59.95 +  143.97*
+   1920x1080     60.00
+DP-2 disconnected (normal left inverted right x axis y axis)
+HDMI-2 connected (normal left inverted right x axis y axis)
+   1920x1080     60.00 +
+";
+
+    #[test]
+    fn badges_from_xrandr_query_round_rates_and_mark_off_outputs() {
+        let outs = parse_xrandr_verbose(TWO_MON_QUERY);
+        let b = monitor_badges(&outs);
+        assert_eq!(b.len(), 3, "{b:?}");
+        assert_eq!(b[0].output, "HDMI-1");
+        assert!(b[0].primary);
+        assert_eq!(b[0].mode, Some((3840, 2160)));
+        assert_eq!(b[0].hz, Some(160));
+        assert_eq!(b[1].label(), "DP-1: 2560\u{d7}1440 @ 144 Hz");
+        assert_eq!(b[2].label(), "HDMI-2: off");
+        assert_eq!(
+            badge_line(&b[..2]),
+            "HDMI-1: 3840\u{d7}2160 @ 160 Hz \u{b7} DP-1: 2560\u{d7}1440 @ 144 Hz"
+        );
+    }
+
+    #[test]
+    fn badges_from_verbose_and_empty_input() {
+        let b = monitor_badges(&parse_xrandr_verbose(TWO_MON_VERBOSE));
+        assert_eq!(b[0].label(), "HDMI-0: 3840\u{d7}2160 @ 160 Hz");
+        assert_eq!(b[1].label(), "DP-0: off");
+        assert!(monitor_badges(&parse_xrandr_verbose("")).is_empty());
+        assert_eq!(badge_line(&[]), "");
+        let odd = MonitorBadge {
+            output: "X".into(),
+            mode: Some((800, 600)),
+            hz: None,
+            primary: false,
+        };
+        assert_eq!(odd.label(), "X: 800\u{d7}600");
     }
 
     #[test]

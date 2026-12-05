@@ -63,6 +63,11 @@ pub const LIVE_WALLPAPERS: &[LiveWallpaperSpec] = &[
         title: "Starfield",
         subtitle: "Deep-space drifting stars",
     },
+    LiveWallpaperSpec {
+        id: "polyhedra",
+        title: "Polyhedra",
+        subtitle: "Morphing Kepler star solids",
+    },
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -232,7 +237,7 @@ pub fn merge_live_wallpaper_file(path: &Path, live_id: &str) -> Result<(), Refus
     let low = live_id.trim().to_ascii_lowercase();
     if !LIVE_WALLPAPERS.iter().any(|lw| lw.id == low) {
         return Err(Refused(
-            "live_wallpaper must be one of: off, aurora-silk, starfield".to_string(),
+            "live_wallpaper must be one of: off, aurora-silk, starfield, polyhedra".to_string(),
         ));
     }
     safety::check_write(path)?;
@@ -246,6 +251,71 @@ pub fn merge_live_wallpaper_file(path: &Path, live_id: &str) -> Result<(), Refus
 pub fn write_live_wallpaper(live_id: &str) -> Result<(), Refused> {
     safety::require()?;
     merge_live_wallpaper_file(&desktop_config_path(), live_id)
+}
+
+/// `~/.config/nfua/frames/config.json`: the window-frame look (`corner_radius`, ...).
+pub fn frames_config_path() -> PathBuf {
+    paths::config_dir("frames")
+        .unwrap_or_else(|_| paths::xdg_base(XdgKind::Config).join("nfua/frames"))
+        .join("config.json")
+}
+
+/// Allowed window-corner radii (logical px).
+pub const CORNER_VALUES: &[i32] = &[0, 4, 8, 12];
+
+/// Current `corner_radius` in a frames `config.json` (missing / out of range = square, 0).
+pub fn read_corner_radius_from(path: &Path) -> i32 {
+    let map = config::read(path);
+    config::get_in(&map, "corner_radius")
+        .and_then(Value::as_i64)
+        .filter(|v| (0..=12).contains(v))
+        .map(|v| v as i32)
+        .unwrap_or(0)
+}
+
+/// Atomically merge `"corner_radius"` into a frames `config.json` (fence-checked; keeps siblings).
+pub fn merge_corner_radius_file(path: &Path, radius: i32) -> Result<(), Refused> {
+    if !CORNER_VALUES.contains(&radius) {
+        return Err(Refused("corner_radius must be one of: 0, 4, 8, 12".to_string()));
+    }
+    safety::check_write(path)?;
+    let mut obj = Map::new();
+    obj.insert("corner_radius".into(), json!(radius));
+    config::merge_write(path, &obj, &[], true).map_err(Refused)?;
+    Ok(())
+}
+
+/// Gated writer for window corners: writes the frames config directly (the window manager
+/// watches it), then asks a running `nfua-wm` to reload. Best effort: no window manager or an
+/// older one that does not know `--reload` just picks the file up at its next start.
+pub fn write_corner_radius(radius: i32) -> Result<(), Refused> {
+    safety::require()?;
+    merge_corner_radius_file(&frames_config_path(), radius)?;
+    if let Some(cmd) = safety::app_command("nfua-wm") {
+        let _ = safety::spawn_detached(&[cmd.to_string_lossy().into_owned(), "--reload".to_string()]);
+    }
+    Ok(())
+}
+
+/// Atomically point a desktop `config.json` at a picture (`wallpaper.mode = "picture"`,
+/// `wallpaper.image = path`; fence-checked; keeps sibling keys such as `wallpaper.live`).
+pub fn merge_wallpaper_file(path: &Path, image: &str) -> Result<(), Refused> {
+    if image.trim().is_empty() {
+        return Err(Refused("wallpaper path is empty".to_string()));
+    }
+    safety::check_write(path)?;
+    let mut obj = Map::new();
+    obj.insert("wallpaper.mode".into(), json!("picture"));
+    obj.insert("wallpaper.image".into(), json!(image));
+    config::merge_write(path, &obj, &[], true).map_err(Refused)?;
+    Ok(())
+}
+
+/// Gated writer for the desktop picture (`~/.config/nfua/desktop/config.json`). A running
+/// `nfua-desktop` watches that file and repaints at once.
+pub fn write_wallpaper(image: &str) -> Result<(), Refused> {
+    safety::require()?;
+    merge_wallpaper_file(&desktop_config_path(), image)
 }
 
 pub fn startmenu_layout_for_style(style_id: &str) -> Option<&'static str> {
@@ -381,7 +451,7 @@ pub fn normal(choice: &LookChoice) -> Result<LookChoice, String> {
     if let Some(ref lw) = c.live_wallpaper {
         let low = lw.trim().to_ascii_lowercase();
         if !LIVE_WALLPAPERS.iter().any(|item| item.id == low) {
-            return Err("live_wallpaper must be one of: off, aurora-silk, starfield".to_string());
+            return Err("live_wallpaper must be one of: off, aurora-silk, starfield, polyhedra".to_string());
         }
         c.live_wallpaper = Some(low);
     }
@@ -406,11 +476,11 @@ pub fn has_studio_parts(c: &LookChoice) -> bool {
         || c.accent.is_some()
         || c.accent_surfaces.is_some()
         || c.style.is_some()
-        || c.wallpaper.is_some()
 }
 
 pub fn is_empty(c: &LookChoice) -> bool {
     !has_studio_parts(c)
+        && c.wallpaper.is_none()
         && c.ui_style.is_none()
         && c.live_wallpaper.is_none()
         && c.folder_icons.is_none()
@@ -470,21 +540,9 @@ pub fn current_icon_style() -> (bool, String) {
     query_string_key("nfua-settings", "icon_style", &["line", "sharp"], "line")
 }
 
+/// Window corners are always available: Welcome writes the frames config itself.
 pub fn current_corner_radius() -> (bool, i32) {
-    let Some(cmd) = safety::app_command("nfua-frames") else {
-        return (false, 0);
-    };
-    let cs = cmd.to_string_lossy().into_owned();
-    if let Ok(r) = safety::run(&[&cs, "--get", "corner_radius"], 20, true) {
-        if r.code == 0 {
-            if let Ok(v) = r.stdout.trim().parse::<i32>() {
-                if (0..=12).contains(&v) {
-                    return (true, v);
-                }
-            }
-        }
-    }
-    (true, 0)
+    (true, read_corner_radius_from(&frames_config_path()))
 }
 
 pub fn now() -> LookState {
@@ -803,24 +861,23 @@ pub fn plan(choice: &LookChoice) -> Result<Value, String> {
 
     let mut cr_plan = Value::Null;
     if let Some(cr) = c.corner_radius {
-        let (avail, cur) = current_corner_radius();
-        if avail {
-            cr_plan = json!({
-                "value": cr,
-                "current": cur,
-                "available": true,
-                "command": ["nfua-frames", "--set", format!("corner_radius={cr}")],
-            });
-        } else {
-            cr_plan = json!({
-                "value": cr,
-                "available": false,
-                "skipped": "NFUA Frames is not installed",
-            });
-            notes.push(format!(
-                "NFUA Frames is not installed; window corners ({cr} px) will be skipped."
-            ));
-        }
+        let (_, cur) = current_corner_radius();
+        cr_plan = json!({
+            "value": cr,
+            "current": cur,
+            "available": true,
+            "file": frames_config_path().to_string_lossy(),
+            "reload": ["nfua-wm", "--reload"],
+        });
+    }
+
+    let mut wp_plan = Value::Null;
+    if let Some(ref wp) = c.wallpaper {
+        wp_plan = json!({
+            "value": wp,
+            "available": true,
+            "file": desktop_config_path().to_string_lossy(),
+        });
     }
 
     let mut ui_style_plan = Value::Null;
@@ -849,6 +906,7 @@ pub fn plan(choice: &LookChoice) -> Result<Value, String> {
         && changes.is_empty()
         && ui_style_plan.is_null()
         && live_wp_plan.is_null()
+        && wp_plan.is_null()
         && sm_plan.is_null()
         && fi_plan.is_null()
         && is_plan.is_null()
@@ -866,6 +924,9 @@ pub fn plan(choice: &LookChoice) -> Result<Value, String> {
     }
     if !live_wp_plan.is_null() {
         out["live_wallpaper"] = live_wp_plan;
+    }
+    if !wp_plan.is_null() {
+        out["wallpaper"] = wp_plan;
     }
     if !sm_plan.is_null() {
         out["startmenu_layout"] = sm_plan;
@@ -1061,42 +1122,56 @@ pub fn apply(choice: &LookChoice) -> Result<Value, Refused> {
     }
 
     if let Some(cr) = c.corner_radius {
-        if let Some(frm_cmd) = safety::app_command("nfua-frames") {
-            let cs = frm_cmd.to_string_lossy().into_owned();
-            let arg = format!("corner_radius={cr}");
-            match safety::run(&[&cs, "--set", &arg], 120, false) {
-                Ok(r) if r.code == 0 => {
-                    done = true;
-                    out.insert(
-                        "corner_radius".into(),
-                        json!({ "ok": true, "done": true, "value": cr }),
-                    );
-                }
-                Ok(r) => {
-                    ok = false;
-                    let msg = if !r.stderr.trim().is_empty() {
-                        r.stderr.trim().to_string()
-                    } else {
-                        format!("exit {}", r.code)
-                    };
-                    errors.push(format!("Window corners: {msg}"));
-                    out.insert(
-                        "corner_radius".into(),
-                        json!({ "ok": false, "done": false, "error": msg, "value": cr }),
-                    );
-                }
-                Err(e) => {
-                    ok = false;
-                    errors.push(e.0);
+        match write_corner_radius(cr) {
+            Ok(()) => {
+                done = true;
+                out.insert(
+                    "corner_radius".into(),
+                    json!({ "ok": true, "done": true, "value": cr }),
+                );
+                // The older xfwm4 theme builder still renders its own frames from the same key:
+                // keep it in step when it is installed (best effort, never fails the step).
+                if let Some(frm_cmd) = safety::app_command("nfua-frames") {
+                    let cs = frm_cmd.to_string_lossy().into_owned();
+                    let arg = format!("corner_radius={cr}");
+                    match safety::run(&[&cs, "--set", &arg], 120, false) {
+                        Ok(r) if r.code == 0 => {}
+                        Ok(r) => notes.push(format!(
+                            "Window corners: the frame theme builder answered exit {}.",
+                            r.code
+                        )),
+                        Err(e) => notes.push(format!("Window corners: {}", e.0)),
+                    }
                 }
             }
-        } else {
-            let msg = "NFUA Frames is not installed; window corners skipped.";
-            notes.push(msg.to_string());
-            out.insert(
-                "corner_radius".into(),
-                json!({ "ok": true, "done": false, "skipped": true, "note": msg, "value": cr }),
-            );
+            Err(e) => {
+                ok = false;
+                errors.push(format!("Window corners: {}", e.0));
+                out.insert(
+                    "corner_radius".into(),
+                    json!({ "ok": false, "done": false, "error": e.0, "value": cr }),
+                );
+            }
+        }
+    }
+
+    if let Some(ref wp) = c.wallpaper {
+        match write_wallpaper(wp) {
+            Ok(()) => {
+                done = true;
+                out.insert(
+                    "wallpaper".into(),
+                    json!({ "ok": true, "done": true, "value": wp }),
+                );
+            }
+            Err(e) => {
+                ok = false;
+                errors.push(format!("Wallpaper: {}", e.0));
+                out.insert(
+                    "wallpaper".into(),
+                    json!({ "ok": false, "done": false, "error": e.0, "value": wp }),
+                );
+            }
         }
     }
 

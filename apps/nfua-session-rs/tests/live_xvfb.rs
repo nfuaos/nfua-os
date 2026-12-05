@@ -846,3 +846,167 @@ fn locked_default_apps_survive_an_installer() {
     b.ok(&["--logout"]);
     assert_eq!(d.exit_code(), 0);
 }
+
+#[test]
+fn accessx_is_switched_off_at_sign_in_except_what_the_user_wants() {
+    use x11rb::protocol::xkb::{self, AXOption, BoolCtrl, ConnectionExt as _, Control, VMod};
+    use x11rb::protocol::xproto::ModMask;
+    let b = Box_::new("accessx");
+    let core = 0x100;
+    assert!(b.conn.xkb_use_extension(1, 0).unwrap().reply().unwrap().supported);
+    let enabled = || b.conn.xkb_get_controls(core).unwrap().reply().unwrap().enabled_controls;
+    // Someone tapped Shift five times before the session started.
+    let five = BoolCtrl::ACCESS_X_KEYS
+        | BoolCtrl::STICKY_KEYS
+        | BoolCtrl::SLOW_KEYS
+        | BoolCtrl::BOUNCE_KEYS
+        | BoolCtrl::ACCESS_X_TIMEOUT_MASK;
+    let now = b.conn.xkb_get_controls(core).unwrap().reply().unwrap();
+    let (mods, vmods, ax, none) = (ModMask::default(), VMod::default(), AXOption::default(), BoolCtrl::default());
+    xkb::set_controls(
+        &b.conn, core, mods, mods, mods, mods, vmods, vmods, vmods, vmods, now.mouse_keys_dflt_btn,
+        now.groups_wrap, ax, five, five, Control::default(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, none, none, ax, ax,
+        &now.per_key_repeat,
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    assert!(enabled().contains(five));
+    // The user wants bounce keys.
+    b.config("nfua/session/config.json", &json!({"a11y_bounce_keys": "on", "wm_wait_ms": 0, "autostart": false}));
+    let _d = b.daemon(&["--start"]);
+    wait_for("AccessX off", || (!enabled().contains(BoolCtrl::STICKY_KEYS)).then_some(()));
+    let e = enabled();
+    for c in [BoolCtrl::ACCESS_X_KEYS, BoolCtrl::STICKY_KEYS, BoolCtrl::SLOW_KEYS, BoolCtrl::ACCESS_X_TIMEOUT_MASK] {
+        assert!(!e.contains(c), "{c:?} still on");
+    }
+    assert!(e.contains(BoolCtrl::BOUNCE_KEYS), "the user's own choice stays");
+}
+
+#[test]
+fn keyboard_layouts_are_migrated_set_and_switched_on_release() {
+    use x11rb::protocol::xkb;
+    const ESCAPE: u32 = 0xff1b;
+    const F9: u32 = 0xffc6;
+    let b = Box_::new("kbd");
+    b.script("setxkbmap", "echo setxkbmap \"$@\" >> \"$OUT\"; exec /usr/bin/setxkbmap \"$@\"");
+    b.script("app", "echo app $* >> \"$OUT\"");
+    // The previous desktop's file: imported once into keyboard.json.
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<channel name="keyboard-layout" version="1.0">
+  <property name="Default" type="empty">
+    <property name="XkbDisable" type="bool" value="false"/>
+    <property name="XkbLayout" type="string" value="us,ua"/>
+    <property name="XkbVariant" type="string" value=","/>
+    <property name="XkbOptions" type="empty">
+      <property name="Group" type="string" value="grp:ctrl_shift_toggle"/>
+      <property name="Compose" type="string" value="compose:menu"/>
+    </property>
+  </property>
+</channel>
+"#;
+    let xml_path = b.root.join("home/.config/xfce4/xfconf/xfce-perchannel-xml/keyboard-layout.xml");
+    fs::create_dir_all(xml_path.parent().unwrap()).unwrap();
+    fs::write(&xml_path, xml).unwrap();
+    b.config("nfua/session/config.json", &bare(&b, json!({"hotkeys": true})));
+    b.config(
+        "nfua/session/hotkeys.json",
+        &json!([{"accel": "F9", "command": "app raw", "raw": true}, {"accel": "<Primary><Shift>Escape", "command": "app tasks"}]),
+    );
+
+    let (probe, _) = x11rb::connect(Some(&b.display)).unwrap();
+    xkb::use_extension(&probe, 1, 0).unwrap().reply().unwrap();
+    let group = || u8::from(xkb::get_state(&probe, 0x100).unwrap().reply().unwrap().group);
+    let names = || {
+        let atom = b.atom("_XKB_RULES_NAMES");
+        let r = b.conn.get_property(false, b.xroot(), atom, AtomEnum::STRING, 0, 1024).unwrap().reply().unwrap();
+        String::from_utf8_lossy(&r.value).replace('\0', "|")
+    };
+
+    let mut d = b.daemon(&["--start"]);
+    let st = wait_for("the layouts", || {
+        let st = b.status();
+        (st["keyboard"]["release_switch"] == json!(true)).then_some(st)
+    });
+    assert_eq!(st["keyboard"]["layouts"], json!(["us", "ua"]));
+    assert_eq!(st["keyboard"]["switch"], json!("ctrl_shift_release"));
+    let saved: Value = serde_json::from_str(&fs::read_to_string(b.root.join("home/.config/nfua/session/keyboard.json")).unwrap()).unwrap();
+    assert_eq!(saved["layouts"], json!(["us", "ua"]));
+    assert_eq!(saved["options"], json!(["compose:menu"]));
+    let n = names();
+    assert!(n.contains("|us,ua|") && n.contains("compose:menu") && !n.contains("grp:"), "{n}");
+    assert_eq!(group(), 0);
+
+    let settle = || std::thread::sleep(Duration::from_millis(250));
+    // Ctrl+Shift let go: the next layout, and back.
+    b.press(&[CTRL, SHIFT]);
+    wait_for("the second layout", || (group() == 1).then_some(()));
+    b.press(&[SHIFT, CTRL]);
+    wait_for("the first layout", || (group() == 0).then_some(()));
+
+    // Shortcuts with Ctrl+Shift and a click never switch.
+    b.press(&[CTRL, SHIFT, ESCAPE]);
+    b.press(&[CTRL, SHIFT, 0x74]); // t
+    b.key(CTRL, true);
+    b.key(SHIFT, true);
+    b.conn.xtest_fake_input(4, 1, 0, b.xroot(), 0, 0, 0).unwrap().check().unwrap();
+    b.conn.xtest_fake_input(5, 1, 0, b.xroot(), 0, 0, 0).unwrap().check().unwrap();
+    b.key(SHIFT, false);
+    b.key(CTRL, false);
+    settle();
+    assert_eq!(group(), 0, "no switch for shortcuts or clicks");
+    assert_eq!(b.count("app tasks"), 1, "the daemon's own Ctrl+Shift+Esc hotkey still runs");
+    // Let go of Ctrl and Shift while the hotkey's grab is active: still no switch, and the next
+    // Ctrl+Shift works.
+    b.key(CTRL, true);
+    b.key(SHIFT, true);
+    b.key(ESCAPE, true);
+    wait_for("the hotkey", || (b.count("app tasks") == 2).then_some(()));
+    b.key(SHIFT, false);
+    b.key(CTRL, false);
+    b.key(ESCAPE, false);
+    settle();
+    assert_eq!(group(), 0);
+    b.press(&[CTRL, SHIFT]);
+    wait_for("switching after the hotkey", || (group() == 1).then_some(()));
+    b.press(&[CTRL, SHIFT]);
+    wait_for("back again", || (group() == 0).then_some(()));
+
+    // Raw hotkeys keep working beside the switcher.
+    b.press(&[F9]);
+    wait_for("the raw hotkey", || (b.count("app raw") == 1).then_some(()));
+    b.press(&[CTRL, SHIFT]);
+    wait_for("switching after all that", || (group() == 1).then_some(()));
+    b.press(&[CTRL, SHIFT]);
+    wait_for("back", || (group() == 0).then_some(()));
+
+    // An XKB switch key: set by setxkbmap, the release switch steps aside.
+    b.config(
+        "nfua/session/keyboard.json",
+        &json!({"layouts": ["us", "de"], "variants": ["", ""], "switch": "grp:win_space_toggle", "options": ["compose:menu"], "model": ""}),
+    );
+    wait_for("the XKB switch key", || (b.status()["keyboard"]["release_switch"] == json!(false)).then_some(()));
+    let n = names();
+    assert!(n.contains("|us,de|") && n.contains("compose:menu,grp:win_space_toggle"), "{n}");
+    b.press(&[CTRL, SHIFT]);
+    settle();
+    assert_eq!(group(), 0, "Ctrl+Shift does nothing now");
+
+    // Back to the release switch through the command line.
+    b.config("nfua/session/keyboard.json", &json!({"layouts": ["us", "ua"], "switch": "alt_shift_release"}));
+    let reply = b.ok(&["--reload-keyboard"]);
+    assert!(reply.contains("alt_shift_release"), "{reply}");
+    let n = names();
+    assert!(n.contains("|us,ua|") && !n.contains("grp:") && n.contains("compose:menu"), "options kept: {n}");
+    b.press(&[CTRL, SHIFT]);
+    settle();
+    assert_eq!(group(), 0);
+    b.press(&[ALT, SHIFT]);
+    wait_for("Alt+Shift", || (group() == 1).then_some(()));
+    assert!(b.count("setxkbmap -layout us,ua -variant , -option  -option compose:menu") >= 1, "{:?}", b.out());
+
+    // The old file is not read again.
+    fs::remove_file(b.root.join("home/.config/nfua/session/keyboard.json")).unwrap();
+    b.ok(&["--logout"]);
+    assert_eq!(d.exit_code(), 0);
+}

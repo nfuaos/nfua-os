@@ -733,6 +733,10 @@ where
             "5",
             "--connect-timeout",
             "20",
+            "--speed-limit",
+            deb::STALL_BYTES_PER_SEC,
+            "--speed-time",
+            deb::STALL_SECS,
             "--max-filesize",
             &MAX_TAR_BYTES.to_string(),
             "-A",
@@ -808,11 +812,7 @@ where
     };
     if !status.success() {
         let _ = fs::remove_file(&part);
-        return Err(if last_err.is_empty() {
-            format!("GE-Proton download failed (curl exited with {status}).")
-        } else {
-            last_err
-        });
+        return Err(deb::download_error_message(&rel.tag, status.code(), &last_err));
     }
 
     on_progress(None, "Verifying SHA-512 checksum...".to_string());

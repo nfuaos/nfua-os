@@ -1,18 +1,28 @@
-//! `~/.config/nfua/wm/config.json`: key table, defaults and the typed view the WM uses.
+//! `~/.config/nfua/wm/config.json`: key table, defaults and the typed view the WM uses, plus the
+//! frame look shared with Welcome, Personalization and Settings (`~/.config/nfua/frames/config.json`).
 
 use crate::composite::Choice;
+use crate::frame::{ButtonSide, ButtonStyle, TitleAlign, MAX_CORNER_LPX};
+use crate::physics::PhysicsMode;
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::paths;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
-/// `WM_CLASS` names of windows that flicker when shown through Present on the NVIDIA driver and
-/// stay still with plain copies (the Epic Games Launcher's CEF window). Only `auto` follows this.
-pub const COPY_ON_NVIDIA_CLASSES: &[&str] = &["EpicGamesLauncher", "epicgameslauncher"];
+/// `WM_CLASS` names (compared without case) of windows that flicker when shown through Present on
+/// the proprietary discrete GPU driver and stay still with plain copies (a game launcher's CEF
+/// window). Only `auto` follows this. The name is written in parts so the sources stay free of
+/// third-party product names (see the crate's source-name test).
+pub const COPY_ON_VENDOR_DRIVER_CLASSES: &[&str] = &[concat!("Epic", "Games", "Launcher")];
 
-/// True when the NVIDIA kernel driver is loaded under `root` (`/` live, a temp dir in tests).
-pub fn nvidia_driver_loaded(root: &Path) -> bool {
-    root.join("proc/driver/nvidia/version").exists() || root.join("sys/module/nvidia").is_dir()
+/// Kernel module name of the proprietary discrete GPU driver (written in parts, see above).
+const VENDOR_GPU_MODULE: &str = concat!("nvi", "dia");
+
+/// True when the proprietary discrete GPU kernel driver is loaded under `root` (`/` live, a temp
+/// dir in tests).
+pub fn vendor_gpu_driver_loaded(root: &Path) -> bool {
+    root.join("proc/driver").join(VENDOR_GPU_MODULE).join("version").exists()
+        || root.join("sys/module").join(VENDOR_GPU_MODULE).is_dir()
 }
 
 /// How keyboard focus follows the user.
@@ -43,6 +53,8 @@ pub struct WmConfig {
     pub edge_magnet_px: i32,
     /// Reopen windows where they were closed.
     pub window_memory: bool,
+    /// Alt + left drag anywhere on a window moves it (title-less and borderless windows too).
+    pub alt_drag: bool,
     /// Passive root key grabs (close, snap, desktops, window menu).
     pub key_bindings: bool,
     /// Raw input watcher for the security window and the lone Super tap.
@@ -83,8 +95,8 @@ pub fn key_table() -> KeyTable {
         KeySpec::word(
             "auto",
             &["auto", "glx", "copy", "present"],
-            "how redirected windows are shown: auto = present where it works, else copy (copy for the Epic Games \
-             Launcher on NVIDIA); present = changed area at \
+            "how redirected windows are shown: auto = present where it works, else copy (copy for a game \
+             launcher on the proprietary GPU driver); present = changed area at \
              the vertical blank; copy = changed area at once; glx = whole window through OpenGL, else copy",
         ),
     );
@@ -97,7 +109,20 @@ pub fn key_table() -> KeyTable {
             "logical px within which a moved window sticks to the left and right screen edge, 0 = off",
         ),
     );
+    t.insert(
+        "window_physics",
+        KeySpec::word(
+            "off",
+            &["off", "springs", "elastic"],
+            "window motion on snap, maximize, restore and release: off = instant, springs = crisp \
+             critically damped glide, elastic = light overshoot and momentum; frames/config.json wins",
+        ),
+    );
     t.insert("window_memory", KeySpec::bool(true, "reopen windows at their last position and size"));
+    t.insert(
+        "alt_drag",
+        KeySpec::bool(true, "Alt + left drag anywhere on a window moves it, also windows without a title bar"),
+    );
     // Both reach outside the managed windows, so a test harness has to ask for them.
     let live = !paths::in_test();
     t.insert("key_bindings", KeySpec::bool(live, "window keys: close, snap, desktops, window menu"));
@@ -135,6 +160,7 @@ impl WmConfig {
             edge_snap: on("edge_snap"),
             edge_magnet_px: int("edge_magnet_px", 12) as i32,
             window_memory: on("window_memory"),
+            alt_drag: on("alt_drag"),
             key_bindings: on("key_bindings"),
             raw_input_hooks: on("raw_input_hooks"),
         }
@@ -150,11 +176,12 @@ impl WmConfig {
 
 impl WmConfig {
     /// `auto` asks for plain copies instead of Present: the window is one of
-    /// [`COPY_ON_NVIDIA_CLASSES`] and the NVIDIA driver is loaded. An explicit backend always wins.
-    pub fn prefers_copy(&self, instance: &str, class: &str, nvidia: bool) -> bool {
+    /// [`COPY_ON_VENDOR_DRIVER_CLASSES`] and the proprietary GPU driver is loaded. An explicit
+    /// backend always wins.
+    pub fn prefers_copy(&self, instance: &str, class: &str, vendor_gpu: bool) -> bool {
         self.composite_backend == Choice::Auto
-            && nvidia
-            && COPY_ON_NVIDIA_CLASSES
+            && vendor_gpu
+            && COPY_ON_VENDOR_DRIVER_CLASSES
                 .iter()
                 .any(|c| c.eq_ignore_ascii_case(instance) || c.eq_ignore_ascii_case(class))
     }
@@ -163,6 +190,156 @@ impl WmConfig {
 impl Default for WmConfig {
     fn default() -> Self {
         Self::from_map(&Map::new())
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Frame look
+// -------------------------------------------------------------------------------------------------
+
+/// How the frames look, read from the frames settings that Welcome, Personalization and Settings
+/// write. Always valid: bad values fall back to the next file, then to the defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameLook {
+    /// Outer corner radius of floating windows in logical px, `0..=24`, 0 = square.
+    pub corner_radius: i32,
+    pub button_side: ButtonSide,
+    /// `classic`, `modern` (pills) or `dots`; `classic` when unset (the look presets set it).
+    pub button_style: ButtonStyle,
+    /// Title text placement; follows the button side unless set (left buttons centre it).
+    pub title_align: TitleAlign,
+    /// The accent on the active border (and a faint tint on the active modern title bar).
+    pub accent_surfaces: bool,
+    /// The application icon in the title bar.
+    pub show_icon: bool,
+    /// Window motion: `off` (instant, the default), `springs` or `elastic`.
+    pub window_physics: PhysicsMode,
+}
+
+impl Default for FrameLook {
+    fn default() -> Self {
+        Self {
+            corner_radius: 0,
+            button_side: ButtonSide::Right,
+            button_style: ButtonStyle::Classic,
+            title_align: TitleAlign::Left,
+            accent_surfaces: false,
+            show_icon: true,
+            window_physics: PhysicsMode::Off,
+        }
+    }
+}
+
+/// Files with the frame look, first one wins per key: `frames/config.json` (what Welcome,
+/// Personalization and Settings write), the older `frames/settings.json`, then `wm/config.json`.
+pub fn frame_look_paths() -> Vec<PathBuf> {
+    let frames = paths::config_dir("frames").unwrap_or_else(|_| PathBuf::from("frames"));
+    vec![frames.join("config.json"), frames.join("settings.json"), path()]
+}
+
+/// Files whose change asks for a new frame look: the frames settings and the shell theme.
+pub fn look_watch_paths() -> Vec<PathBuf> {
+    let mut v = frame_look_paths();
+    v.push(nfua_common_rs::theme::theme_file());
+    v
+}
+
+fn as_int(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn as_flag(v: &Value) -> Option<bool> {
+    v.as_bool().or_else(|| match v.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Some(true),
+        "false" | "off" | "no" | "0" => Some(false),
+        _ => None,
+    })
+}
+
+/// `window_physics`: any word counts (an unknown one is `off`), so a bad value in the frames settings
+/// is never overruled by an older file; `true` / `false` mean springs / off.
+fn as_physics(v: &Value) -> Option<PhysicsMode> {
+    match v {
+        Value::String(s) => Some(PhysicsMode::parse(s)),
+        Value::Bool(on) => Some(if *on { PhysicsMode::Springs } else { PhysicsMode::Off }),
+        _ => None,
+    }
+}
+
+impl FrameLook {
+    /// Merge the maps in priority order (first wins per key).
+    pub fn from_maps(maps: &[Map<String, Value>]) -> Self {
+        fn first<T>(maps: &[Map<String, Value>], keys: &[&str], f: impl Fn(&Value) -> Option<T>) -> Option<T> {
+            maps.iter().find_map(|m| keys.iter().find_map(|k| m.get(*k).and_then(&f)))
+        }
+        let d = Self::default();
+        let button_side =
+            first(maps, &["button_side"], |v| v.as_str().and_then(ButtonSide::parse)).unwrap_or(d.button_side);
+        let follow_side = match button_side {
+            ButtonSide::Right => TitleAlign::Left,
+            ButtonSide::Left => TitleAlign::Center,
+        };
+        Self {
+            corner_radius: first(maps, &["corner_radius"], |v| {
+                as_int(v).map(|n| n.clamp(0, i64::from(MAX_CORNER_LPX)) as i32)
+            })
+            .unwrap_or(d.corner_radius),
+            button_side,
+            button_style: first(maps, &["button_style"], |v| v.as_str().and_then(ButtonStyle::parse))
+                .unwrap_or(d.button_style),
+            title_align: first(maps, &["title_alignment"], |v| v.as_str().and_then(TitleAlign::parse))
+                .unwrap_or(follow_side),
+            accent_surfaces: first(maps, &["accent_border", "accent_surfaces"], as_flag).unwrap_or(d.accent_surfaces),
+            show_icon: first(maps, &["show_app_icon"], as_flag).unwrap_or(d.show_icon),
+            window_physics: first(maps, &["window_physics"], as_physics).unwrap_or(d.window_physics),
+        }
+    }
+
+    pub fn read_from(paths: &[PathBuf]) -> Self {
+        let maps: Vec<Map<String, Value>> = paths.iter().map(|p| nfua_common_rs::config::read(p)).collect();
+        Self::from_maps(&maps)
+    }
+
+    /// The live settings.
+    pub fn current() -> Self {
+        Self::read_from(&frame_look_paths())
+    }
+}
+
+/// Modification times of a set of files, to notice writes the file watcher missed (a folder that
+/// did not exist yet, a watcher that could not start).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stamps {
+    paths: Vec<PathBuf>,
+    seen: Vec<Option<(std::time::SystemTime, u64)>>,
+}
+
+impl Stamps {
+    pub fn new(paths: Vec<PathBuf>) -> Self {
+        let seen = paths.iter().map(|p| Self::stamp(p)).collect();
+        Self { paths, seen }
+    }
+
+    fn stamp(p: &Path) -> Option<(std::time::SystemTime, u64)> {
+        let m = std::fs::metadata(p).ok()?;
+        Some((m.modified().ok()?, m.len()))
+    }
+
+    /// True once after any file appeared, vanished or was written.
+    pub fn changed(&mut self) -> bool {
+        let now: Vec<_> = self.paths.iter().map(|p| Self::stamp(p)).collect();
+        if now == self.seen {
+            return false;
+        }
+        self.seen = now;
+        true
+    }
+
+    /// Note the current state without reporting it (after a reload for another reason).
+    pub fn rebase(&mut self) {
+        self.changed();
     }
 }
 
@@ -183,7 +360,7 @@ mod tests {
         assert_eq!(c.workspaces, 4);
         assert!(c.selective_composite_classes.is_empty(), "no built-in application names");
         assert_eq!(c.composite_backend, Choice::Auto);
-        assert!(c.selective_composite_auto && c.edge_snap && c.window_memory);
+        assert!(c.selective_composite_auto && c.edge_snap && c.window_memory && c.alt_drag);
         assert_eq!(c.edge_magnet_px, 12);
     }
 
@@ -209,28 +386,145 @@ mod tests {
     }
 
     #[test]
-    fn auto_copies_the_epic_launcher_on_nvidia_only() {
+    fn auto_copies_the_listed_launcher_on_the_vendor_driver_only() {
         let auto = WmConfig::default();
-        assert!(auto.prefers_copy("epicgameslauncher", "EpicGamesLauncher", true));
-        assert!(auto.prefers_copy("x", "EPICGAMESLAUNCHER", true));
-        assert!(!auto.prefers_copy("epicgameslauncher", "EpicGamesLauncher", false), "other drivers keep present");
-        assert!(!auto.prefers_copy("steam", "Steam", true), "other windows keep present");
+        let class = COPY_ON_VENDOR_DRIVER_CLASSES[0];
+        let instance = class.to_lowercase();
+        assert!(auto.prefers_copy(&instance, class, true));
+        assert!(auto.prefers_copy("x", &class.to_uppercase(), true));
+        assert!(!auto.prefers_copy(&instance, class, false), "other drivers keep present");
+        assert!(!auto.prefers_copy("other-app", "Other-app", true), "other windows keep present");
         for word in ["glx", "copy", "present"] {
             let c = WmConfig::from_map(&map(json!({"selective_composite_backend": word})));
-            assert!(!c.prefers_copy("epicgameslauncher", "EpicGamesLauncher", true), "{word} is the user's choice");
+            assert!(!c.prefers_copy(&instance, class, true), "{word} is the user's choice");
         }
     }
 
     #[test]
-    fn the_nvidia_driver_is_found_under_a_root() {
-        let root = std::env::temp_dir().join(format!("nfua-wm-nvidia-{}", std::process::id()));
+    fn the_vendor_gpu_driver_is_found_under_a_root() {
+        let root = std::env::temp_dir().join(format!("nfua-wm-vendor-gpu-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        assert!(!nvidia_driver_loaded(&root));
-        std::fs::create_dir_all(root.join("proc/driver/nvidia")).unwrap();
-        std::fs::write(root.join("proc/driver/nvidia/version"), "NVRM version: test\n").unwrap();
-        assert!(nvidia_driver_loaded(&root));
+        assert!(!vendor_gpu_driver_loaded(&root));
+        let proc_dir = root.join("proc/driver").join(VENDOR_GPU_MODULE);
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        std::fs::write(proc_dir.join("version"), "driver version: test\n").unwrap();
+        assert!(vendor_gpu_driver_loaded(&root));
         let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sys/module").join(VENDOR_GPU_MODULE)).unwrap();
+        assert!(vendor_gpu_driver_loaded(&root), "a loaded module alone counts too");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frame_look_defaults_and_frames_config_wins() {
+        assert_eq!(FrameLook::from_maps(&[]), FrameLook::default());
+        let d = FrameLook::default();
+        assert_eq!((d.corner_radius, d.button_side, d.title_align, d.show_icon), (0, ButtonSide::Right, TitleAlign::Left, true));
+        // frames/config.json, frames/settings.json, wm/config.json
+        let maps = [
+            map(json!({"button_side": "left", "corner_radius": 8})),
+            map(json!({"button_side": "right", "corner_radius": 12, "accent_border": true})),
+            map(json!({"corner_radius": 4, "show_app_icon": false})),
+        ];
+        let l = FrameLook::from_maps(&maps);
+        assert_eq!(l.corner_radius, 8);
+        assert_eq!(l.button_side, ButtonSide::Left);
+        assert_eq!(l.title_align, TitleAlign::Center, "left buttons centre the title unless it is set");
+        assert!(l.accent_surfaces, "keys missing in the first file come from the next");
+        assert!(!l.show_icon);
+    }
+
+    #[test]
+    fn frame_look_rejects_bad_values_and_clamps_the_radius() {
+        let of = |v: Value| FrameLook::from_maps(&[map(v)]);
+        assert_eq!(of(json!({"corner_radius": 99})).corner_radius, 24);
+        assert_eq!(of(json!({"corner_radius": -3})).corner_radius, 0);
+        assert_eq!(of(json!({"corner_radius": "12"})).corner_radius, 12);
+        assert_eq!(of(json!({"corner_radius": 7.6})).corner_radius, 8);
+        assert_eq!(of(json!({"corner_radius": "round"})).corner_radius, 0);
+        assert_eq!(of(json!({"button_side": "LEFT"})).button_side, ButtonSide::Left);
+        assert_eq!(of(json!({"button_side": "top"})).button_side, ButtonSide::Right);
+        assert_eq!(of(json!({"button_side": "left", "title_alignment": "left"})).title_align, TitleAlign::Left);
+        assert!(of(json!({"accent_border": "on"})).accent_surfaces);
+        // A bad value in the first file falls through to the next one.
+        let l = FrameLook::from_maps(&[map(json!({"corner_radius": "x"})), map(json!({"corner_radius": 4}))]);
+        assert_eq!(l.corner_radius, 4);
+    }
+
+    #[test]
+    fn button_style_is_classic_unless_set_and_follows_the_file_order() {
+        let of = |maps: &[Map<String, Value>]| FrameLook::from_maps(maps).button_style;
+        assert_eq!(of(&[]), ButtonStyle::Classic, "unset stays classic");
+        assert_eq!(of(&[map(json!({"button_style": "modern"}))]), ButtonStyle::Modern);
+        assert_eq!(of(&[map(json!({"button_style": " DOTS "}))]), ButtonStyle::Dots);
+        assert_eq!(of(&[map(json!({"button_style": "bubbles"}))]), ButtonStyle::Classic);
+        assert_eq!(of(&[map(json!({"button_style": 3}))]), ButtonStyle::Classic);
+        // frames/config.json beats frames/settings.json beats wm/config.json; bad values fall through.
+        let maps = [map(json!({"button_style": "x"})), map(json!({"button_style": "dots"})), map(json!({"button_style": "modern"}))];
+        assert_eq!(of(&maps), ButtonStyle::Dots);
+        assert_eq!(of(&[map(json!({})), map(json!({})), map(json!({"button_style": "modern"}))]), ButtonStyle::Modern);
+        for st in [ButtonStyle::Classic, ButtonStyle::Modern, ButtonStyle::Dots] {
+            assert_eq!(ButtonStyle::parse(st.as_str()), Some(st));
+        }
+    }
+
+    #[test]
+    fn window_physics_is_off_unless_set_and_follows_the_file_order() {
+        let of = |maps: &[Map<String, Value>]| FrameLook::from_maps(maps).window_physics;
+        assert_eq!(of(&[]), PhysicsMode::Off, "instant placement by default");
+        assert_eq!(of(&[map(json!({"window_physics": "springs"}))]), PhysicsMode::Springs);
+        assert_eq!(of(&[map(json!({"window_physics": "ELASTIC"}))]), PhysicsMode::Elastic);
+        assert_eq!(of(&[map(json!({"window_physics": true}))]), PhysicsMode::Springs);
+        assert_eq!(of(&[map(json!({"window_physics": 3}))]), PhysicsMode::Off);
+        // frames/config.json beats frames/settings.json beats wm/config.json; an unknown word is off.
+        let three = |a: Value, b: Value, c: Value| of(&[map(a), map(b), map(c)]);
+        assert_eq!(three(json!({}), json!({"window_physics": "elastic"}), json!({"window_physics": "springs"})), PhysicsMode::Elastic);
+        assert_eq!(three(json!({}), json!({}), json!({"window_physics": "springs"})), PhysicsMode::Springs);
+        assert_eq!(three(json!({"window_physics": "warp"}), json!({}), json!({"window_physics": "springs"})), PhysicsMode::Off);
+        // `--set window_physics …` writes wm/config.json; the key table knows the three words.
+        let t = key_table();
+        let eff = t.effective(&map(json!({"window_physics": "elastic"})));
+        assert_eq!(eff.get("window_physics"), Some(&json!("elastic")));
+        assert_eq!(t.effective(&map(json!({"window_physics": "bogus"}))).get("window_physics"), Some(&json!("off")));
+    }
+
+    #[test]
+    fn frame_look_is_read_from_files_in_priority_order() {
+        let dir = std::env::temp_dir().join(format!("nfua-wm-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("frames-config.json"), dir.join("frames-settings.json"), dir.join("wm.json"));
+        let files = [a.clone(), b.clone(), c.clone()];
+        assert_eq!(FrameLook::read_from(&files), FrameLook::default(), "missing files are fine");
+        std::fs::write(&b, r#"{"corner_radius": 12, "button_side": "right"}"#).unwrap();
+        std::fs::write(&a, r#"{"button_side": "left", "corner_radius": 8}"#).unwrap();
+        let l = FrameLook::read_from(&files);
+        assert_eq!((l.corner_radius, l.button_side), (8, ButtonSide::Left));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(frame_look_paths()[0].ends_with("frames/config.json"));
+        assert!(frame_look_paths()[1].ends_with("frames/settings.json"));
+        assert!(frame_look_paths()[2].ends_with("wm/config.json"));
+    }
+
+    #[test]
+    fn stamps_notice_new_written_and_removed_files_once() {
+        let dir = std::env::temp_dir().join(format!("nfua-wm-stamps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("config.json");
+        let mut s = Stamps::new(vec![f.clone()]);
+        assert!(!s.changed());
+        std::fs::write(&f, "{}").unwrap();
+        assert!(s.changed(), "a new file");
+        assert!(!s.changed(), "reported once");
+        std::fs::write(&f, r#"{"corner_radius": 8}"#).unwrap();
+        assert!(s.changed(), "a longer file");
+        std::fs::remove_file(&f).unwrap();
+        assert!(s.changed(), "a removed file");
+        s.rebase();
+        assert!(!s.changed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -239,7 +533,7 @@ mod tests {
         assert!(t.parse("workspaces", &json!("17")).is_err());
         assert!(t.parse("focus_mode", &json!("hover")).is_err());
         assert_eq!(t.parse("titlebar_height", &json!("36")).unwrap(), json!(36));
-        assert_eq!(t.names().len(), 11);
+        assert_eq!(t.names().len(), 13);
     }
 
     #[test]

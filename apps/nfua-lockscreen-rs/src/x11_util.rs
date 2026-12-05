@@ -425,7 +425,9 @@ impl Drop for XkbMonitor {
 // XInput2 raw pointer event selector on root window (works under xsecurelock grab!)
 // ---------------------------------------------------------------------------
 
-pub fn enable_xi2_raw_pointer(conn: &RustConnection, root: Window) -> bool {
+/// Raw pointer events, plus raw key presses / releases when `keys` is set (used only by the
+/// Ctrl+Shift layout switch; the keycodes are never stored or logged).
+pub fn enable_xi2_raw(conn: &RustConnection, root: Window, keys: bool) -> bool {
     if std::env::var("NFUA_LOCKSCREEN_TEST_NO_XI2")
         .ok()
         .filter(|v| !v.is_empty() && v != "0")
@@ -442,9 +444,12 @@ pub fn enable_xi2_raw_pointer(conn: &RustConnection, root: Window) -> bool {
     if (rep.major_version, rep.minor_version) < (2, 1) {
         return false;
     }
-    let mask = XIEventMask::RAW_MOTION
+    let mut mask = XIEventMask::RAW_MOTION
         | XIEventMask::RAW_BUTTON_PRESS
         | XIEventMask::RAW_BUTTON_RELEASE;
+    if keys {
+        mask = mask | XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE;
+    }
     let em = XiEventMask {
         deviceid: u16::from(xinput::Device::ALL_MASTER),
         mask: vec![mask],

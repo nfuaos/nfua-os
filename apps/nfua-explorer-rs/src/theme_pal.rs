@@ -4,8 +4,15 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+use nfua_common_rs::modern_ui::{mix_rgb, ModernPaletteId, ModernTokens};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::theme::{self, ThemeMode};
+#[cfg(test)]
+use nfua_common_rs::theme::UiStyle;
+use nfua_ui::palette as neon;
+
+/// `app_ui_styles` key for File Explorer in `theme.json`.
+pub const APP_STYLE_KEY: &str = "explorer";
 
 pub type Rgb = (u8, u8, u8);
 #[allow(dead_code)]
@@ -129,6 +136,10 @@ pub struct ExplorerPalette {
     pub warn: Rgb,
     pub pie_free: Rgb,
     pub pie_edge: Rgb,
+    /// `true` = Modern (Titanium Neon): rounded inputs, hover pills and rounded scroll thumbs.
+    pub modern: bool,
+    /// Modern design tokens (only read when `modern`).
+    pub tok: ModernTokens,
 }
 
 impl ExplorerPalette {
@@ -235,6 +246,8 @@ impl ExplorerPalette {
                 warn: (0xc4, 0x2b, 0x1c),
                 pie_free: (0xc8, 0xc8, 0xc8),
                 pie_edge: (0x80, 0x80, 0x80),
+                modern: false,
+                tok: neon::tokens_for(ModernPaletteId::TitaniumNeon, true, "#0078d7"),
             }
         } else {
             Self {
@@ -333,6 +346,8 @@ impl ExplorerPalette {
                 warn: (0xff, 0x9c, 0x9c),
                 pie_free: (0xc8, 0xc8, 0xc8),
                 pie_edge: (0x1a, 0x1a, 0x1a),
+                modern: false,
+                tok: neon::tokens_for(ModernPaletteId::TitaniumNeon, false, "#0078d7"),
             }
         }
     }
@@ -340,7 +355,143 @@ impl ExplorerPalette {
     pub fn live() -> Self {
         let state = theme::current_theme();
         let light = state.apps_mode == ThemeMode::Light;
-        Self::for_mode(light, &state.accent)
+        if theme::effective_ui_style(APP_STYLE_KEY).is_modern() {
+            Self::modern(neon::tokens(light, &state.accent))
+        } else {
+            Self::for_mode(light, &state.accent)
+        }
+    }
+
+    /// Palette for an explicit style (tests, previews).
+    #[cfg(test)]
+    pub fn for_style(light: bool, accent_hex: &str, style: UiStyle) -> Self {
+        if style.is_modern() {
+            Self::modern(neon::tokens_for(ModernPaletteId::TitaniumNeon, light, accent_hex))
+        } else {
+            Self::for_mode(light, accent_hex)
+        }
+    }
+
+    /// Modern (Titanium Neon) palette from design tokens. Window-caption colours
+    /// (close red, caption alpha overlays, QAT sheet) keep their Classic values.
+    pub fn modern(tok: ModernTokens) -> Self {
+        let light = tok.is_light;
+        let n = neon::surfaces_for_tokens(&tok);
+        let acc = tok.accent;
+        let soft = tok.accent_soft;
+        let lift = |c: Rgb, t: f32| if light { mix_rgb(c, (0, 0, 0), t) } else { mix_rgb(c, (255, 255, 255), t) };
+        Self {
+            light,
+            accent: acc,
+            title: n.header,
+            title_inactive: n.muted,
+            window_frame: n.border,
+            tabrow: n.header,
+            tabrow_line: n.border,
+            tab_hover: n.hover,
+            file: acc,
+            file_hover: lift(acc, 0.12),
+            qat_line: n.border,
+            help_hover: acc,
+            bg: n.surface,
+            pc_bg: n.surface,
+            nav: n.sidebar,
+            chrome: n.header,
+            chrome_line: n.border,
+            text: n.text,
+            dim: n.muted,
+            disabled: mix_rgb(n.muted, n.surface, 0.45),
+            border: n.border,
+            hover: n.row_hover,
+            selfocus: soft,
+            sel: mix_rgb(n.surface, acc, if light { 0.10 } else { 0.14 }),
+            on_accent: tok.accent_ink,
+            link: acc,
+            bar: acc,
+            bar_full: tok.danger,
+            splitter: n.border,
+            arrow_hover: acc,
+            crumb_hover: n.hover,
+            crumb_near: n.hover,
+            field: n.sidebar,
+            field_focus: acc,
+            search_glyph: n.muted,
+            nav_hover: n.hover,
+            nav_current: soft,
+            nav_current_hover: mix_rgb(soft, acc, 0.15),
+            nav_sep: n.border,
+            chevron_closed: n.muted,
+            head_text: n.muted,
+            head_line: n.border,
+            head_hover: n.hover,
+            head_pressed: mix_rgb(n.hover, acc, 0.20),
+            cell_sel_hover: mix_rgb(soft, acc, 0.15),
+            edit_bg: n.surface,
+            edit_text: n.text,
+            empty_text: n.muted,
+            group_chevron: n.muted,
+            group_hover: acc,
+            group_line: n.border,
+            ftab: n.header,
+            ftab_text: n.text,
+            ftab_hover: n.hover,
+            ftab_plus: n.muted,
+            ftab_close: n.muted,
+            status: n.base,
+            status_line: n.border,
+            toggle_on: soft,
+            toggle_on_edge: acc,
+            toggle_hover: n.hover,
+            slider_groove: n.border_strong,
+            slider_handle: n.muted,
+            slider_handle_hover: n.text,
+            scroll_track: n.surface,
+            scroll_handle: n.border_strong,
+            scroll_handle_hover: n.muted,
+            dialog: n.surface,
+            button: n.header,
+            button_hover: n.hover,
+            button_pressed: mix_rgb(n.hover, acc, 0.18),
+            button_border: n.border,
+            button_border_hover: acc,
+            progress_track: n.sidebar,
+            progress_border: n.border,
+            copy_track: n.sidebar,
+            copy_frame: n.border,
+            graph_bg: n.base,
+            graph_line: n.text,
+            rule: n.border,
+            sub_text: n.muted,
+            note: n.muted,
+            pie_free: n.border_strong,
+            pie_edge: n.border,
+            modern: true,
+            tok,
+            ..Self::for_mode(light, "#0078d7")
+        }
+    }
+
+    /// Fill a highlight rect: Classic = the exact flat `fill_rect`; Modern = a rounded
+    /// hover / selection pill of logical radius `r_lpx`, inset `inset` px horizontally.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_highlight(
+        &self,
+        surf: &mut nfua_common_rs::shm_surface::ShmSurface,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        col: Rgb,
+        r_lpx: i32,
+        inset: i32,
+        scale: f32,
+    ) {
+        if self.modern {
+            let iw = (w - inset * 2).max(1);
+            nfua_ui::widgets::draw_hover_pill(surf, x + inset, y, iw, h, col, r_lpx, scale);
+        } else {
+            surf.fill_rect(x, y, w, h, col);
+        }
     }
 }
 

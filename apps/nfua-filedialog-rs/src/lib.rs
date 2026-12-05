@@ -7,6 +7,7 @@
 mod fdcore;
 mod file_jobs;
 mod fs_data;
+mod placement;
 mod portal;
 mod ui;
 mod wake;

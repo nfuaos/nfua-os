@@ -1027,12 +1027,27 @@ impl ApplyResult {
     }
 }
 
+/// Copy of `preset` with values older Studio builds wrote mapped onto today's ones:
+/// `frames.button_style` becomes `"classic"` / `"modern"` / `"dots"` (the values `nfua-wm`,
+/// Personalization and Settings read). Everything else is untouched.
+pub fn normalize_preset(preset: &Value) -> Value {
+    let mut out = preset.clone();
+    if let Some(style) = out.pointer_mut("/parts/frames/button_style") {
+        if let Some(raw) = style.as_str() {
+            *style = Value::String(crate::scene::normalize_button_style(raw).to_string());
+        }
+    }
+    out
+}
+
 pub fn apply_preset(
     preset: &Value,
     backup: bool,
     extra_backup_ids: Option<&BTreeSet<String>>,
 ) -> Result<ApplyResult, store::StoreError> {
     gate::check().map_err(store::StoreError::Refused)?;
+    let normalized = normalize_preset(preset);
+    let preset = &normalized;
     let bad = check_preset(preset);
     if !bad.is_empty() {
         return Err(store::StoreError::Failed(bad.join("; ")));

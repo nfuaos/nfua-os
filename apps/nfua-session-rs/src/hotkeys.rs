@@ -37,6 +37,16 @@ const DEFAULT_RAW: &[&str] = &[
     "XF86AudioRaiseVolume",
     "XF86AudioLowerVolume",
     "XF86AudioMute",
+    "XF86MonBrightnessUp",
+    "XF86MonBrightnessDown",
+    "XF86AudioPlay",
+    "XF86AudioPause",
+    "XF86AudioStop",
+    "XF86AudioNext",
+    "XF86AudioPrev",
+    "XF86TouchpadToggle",
+    "XF86RFKill",
+    "XF86Display",
     "Menu",
     "<Alt>grave",
     "<Alt>comma",
@@ -190,21 +200,46 @@ pub fn default_hotkeys() -> Vec<Hotkey> {
         ("<Primary><Alt>Delete", "nfua-cad --show", "Security page"),
         ("<Super>l", "loginctl lock-session", "Lock"),
         ("<Primary>Escape", "nfua-startmenu", "Start menu"),
-        ("<Primary><Shift>Escape", "nfua-taskmgr", "Task manager"),
+        ("<Primary><Shift>Escape", "nfua-taskmgr --show", "Task manager"),
         ("<Super>e", "nfua-explorer", "Files"),
         ("<Super>r", "nfua-run", "Run"),
         ("<Super>s", "nfua-search", "Search"),
         ("<Super>v", "nfua-clipboard", "Clipboard history"),
         ("<Super>a", "nfua-actioncenter", "Action center"),
         ("<Super>x", "nfua-taskbar --winx", "Power menu"),
+        ("<Super>i", "nfua-settings", "Settings"),
+        ("<Alt>z", "nfua-overlay --toggle", "Overlay"),
+        ("<Super>g", "nfua-gamemode --toggle", "Game Mode"),
+        ("<Super>period", "nfua-clipboard --emoji", "Emoji picker"),
+        ("<Super>semicolon", "nfua-clipboard --emoji", "Emoji picker"),
+        ("<Primary><Alt>t", "nfua-terminal", "Terminal"),
         ("<Super>p", "nfua-settings --project", "Display switcher"),
         ("XF86AudioRaiseVolume", "nfua-osd volume up", "Volume up"),
         ("XF86AudioLowerVolume", "nfua-osd volume down", "Volume down"),
         ("XF86AudioMute", "nfua-osd volume mute", "Mute"),
+        ("XF86MonBrightnessUp", "nfua-osd brightness up", "Brightness up"),
+        ("XF86MonBrightnessDown", "nfua-osd brightness down", "Brightness down"),
+        ("XF86AudioPlay", "nfua-osd media play", "Play / pause"),
+        ("XF86AudioPause", "nfua-osd media pause", "Pause"),
+        ("XF86AudioStop", "nfua-osd media stop", "Stop"),
+        ("XF86AudioNext", "nfua-osd media next", "Next track"),
+        ("XF86AudioPrev", "nfua-osd media prev", "Previous track"),
+        ("XF86TouchpadToggle", "nfua-osd touchpad toggle", "Toggle touchpad"),
+        ("XF86TouchpadOn", "nfua-osd touchpad on", "Touchpad on"),
+        ("XF86TouchpadOff", "nfua-osd touchpad off", "Touchpad off"),
+        ("XF86RFKill", "nfua-osd airplane key", "Airplane mode"),
+        ("XF86Display", "nfua-settings --project", "Display switcher"),
+        ("<Super><Shift>s", "nfua-snip", "Screen snip"),
     ]
     .iter()
     .map(|(a, c, n)| Hotkey::new(a, c, n))
     .collect()
+}
+
+/// The list to grab for what [`load_hotkeys`] read: a missing or empty `hotkeys.json` means the
+/// built-in defaults (turning every hotkey off is the `"hotkeys": false` flag, never an empty file).
+pub fn effective_hotkeys(loaded: Option<Vec<Hotkey>>) -> Vec<Hotkey> {
+    loaded.filter(|v| !v.is_empty()).unwrap_or_else(default_hotkeys)
 }
 
 /// Read `hotkeys.json`. `Ok(None)` when the file does not exist.
@@ -351,14 +386,14 @@ fn xml_attr(tag: &str, wanted: &str) -> Option<String> {
     None
 }
 
-struct XmlProp {
-    path: Vec<String>,
-    kind: String,
-    value: String,
+pub(crate) struct XmlProp {
+    pub(crate) path: Vec<String>,
+    pub(crate) kind: String,
+    pub(crate) value: String,
 }
 
 /// Flatten the nested `<property>` elements of a settings channel file.
-fn xml_properties(text: &str) -> Result<Vec<XmlProp>, String> {
+pub(crate) fn xml_properties(text: &str) -> Result<Vec<XmlProp>, String> {
     let mut out = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     let mut rest = text;
@@ -474,7 +509,9 @@ pub fn parse_legacy_shortcuts(text: &str) -> Result<ImportReport, String> {
 /// Import `xml` into `target`. Combinations already in `target` keep their own command.
 pub fn import_into(xml: &Path, target: &Path) -> Result<Value, String> {
     let report = import_legacy_xfce_shortcuts(xml)?;
-    let mut list = load_hotkeys(target)?.unwrap_or_default();
+    let existing = load_hotkeys(target)?;
+    let existed = existing.is_some();
+    let mut list = existing.unwrap_or_default();
     let mut combos: Vec<Accel> = list.iter().filter_map(|h| Accel::parse(&h.accel).ok()).collect();
     let mut added = 0;
     for h in &report.hotkeys {
@@ -485,7 +522,10 @@ pub fn import_into(xml: &Path, target: &Path) -> Result<Value, String> {
             added += 1;
         }
     }
-    save_hotkeys(target, &list)?;
+    // An empty `[]` would replace the built-in defaults with nothing at all.
+    if existed || !list.is_empty() {
+        save_hotkeys(target, &list)?;
+    }
     Ok(json!({
         "imported": added,
         "already_present": report.hotkeys.len() - added,
@@ -812,6 +852,13 @@ impl HotkeyEngine {
         (!repeated || hit.parsed.as_ref().is_some_and(Accel::repeats)).then_some(hit)
     }
 
+    /// Select (or drop) the raw events of the layout switcher, next to the hotkeys' raw presses.
+    pub fn watch_layout_switch(&mut self, conn: &RustConnection, on: bool) -> bool {
+        self.raw.watch_switch(conn, self.root, on);
+        let _ = conn.flush();
+        self.raw.switching() == on
+    }
+
     /// `--status` section.
     pub fn status(&self) -> Value {
         let failed: Vec<Value> = self
@@ -982,6 +1029,56 @@ mod tests {
     }
 
     #[test]
+    fn empty_hotkeys_file_falls_back_to_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("nfua-session-empty-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("hotkeys.json");
+        fs::write(&target, "[]\n").unwrap();
+        let loaded = load_hotkeys(&target).unwrap();
+        assert_eq!(loaded, Some(vec![]));
+        assert_eq!(effective_hotkeys(loaded), default_hotkeys());
+        assert_eq!(effective_hotkeys(None), default_hotkeys());
+        let mine = vec![Hotkey::new("F1", "x", "")];
+        assert_eq!(effective_hotkeys(Some(mine.clone())), mine);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn importing_an_empty_shortcut_file_writes_no_empty_hotkeys_file() {
+        let dir = std::env::temp_dir().join(format!("nfua-session-import-empty-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (xml, target) = (dir.join("old.xml"), dir.join("hotkeys.json"));
+        fs::write(
+            &xml,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<channel name=\"xfce4-keyboard-shortcuts\" version=\"1.0\">\n</channel>\n",
+        )
+        .unwrap();
+        let report = import_into(&xml, &target).unwrap();
+        assert_eq!(report["imported"], json!(0));
+        assert!(!target.exists(), "no empty [] that would turn every hotkey off");
+        // An existing file stays a file, even when nothing new is added.
+        save_hotkeys(&target, &[Hotkey::new("F1", "x", "")]).unwrap();
+        import_into(&xml, &target).unwrap();
+        assert_eq!(load_hotkeys(&target).unwrap().unwrap().len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn default_hotkeys_include_overlay_game_mode_emoji_and_terminal() {
+        let list = default_hotkeys();
+        for (accel, command) in [
+            ("<Alt>z", "nfua-overlay --toggle"),
+            ("<Super>g", "nfua-gamemode --toggle"),
+            ("<Super>period", "nfua-clipboard --emoji"),
+            ("<Super>semicolon", "nfua-clipboard --emoji"),
+            ("<Primary><Alt>t", "nfua-terminal"),
+            ("<Super>i", "nfua-settings"),
+        ] {
+            assert!(list.iter().any(|h| h.accel == accel && h.command == command), "{accel} -> {command}");
+        }
+    }
+
+    #[test]
     fn lock_permutations_are_complete_and_unique() {
         assert_eq!(lock_permutations(&[2, 16, 32]).len(), 8);
         assert_eq!(lock_permutations(&[2, 16, 0]), [0, 2, 16, 18]);
@@ -993,6 +1090,20 @@ mod tests {
         for h in default_hotkeys() {
             assert!(Binding::new(&h, false).error.is_none(), "{}", h.accel);
         }
+    }
+
+    #[test]
+    fn default_hotkeys_cover_settings_and_task_manager() {
+        let defaults = default_hotkeys();
+        let command_of = |accel: &str| {
+            let want = Accel::parse(accel).unwrap();
+            defaults
+                .iter()
+                .find(|h| Accel::parse(&h.accel).is_ok_and(|a| a.same_combo(&want)))
+                .map(|h| h.command.clone())
+        };
+        assert_eq!(command_of("<Super>i").as_deref(), Some("nfua-settings"));
+        assert_eq!(command_of("<Primary><Shift>Escape").as_deref(), Some("nfua-taskmgr --show"));
     }
 
     #[test]

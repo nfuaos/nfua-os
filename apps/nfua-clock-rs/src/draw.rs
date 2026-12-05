@@ -72,7 +72,7 @@ pub struct Palette {
 
 impl Palette {
     pub fn for_mode(light: bool, accent_hex: &str) -> Self {
-        let tok = ModernTokens::from_mode_accent(light, accent_hex);
+        let tok = nfua_ui::palette::tokens(light, accent_hex);
         let accent = tok.accent;
         let accent_hover = if light {
             mix_rgb(accent, (0, 0, 0), 0.12)
@@ -701,25 +701,26 @@ mod tests {
 
     #[test]
     fn test_c6_titanium_neon_palette_tokens() {
+        // Canonical shared Titanium Neon ladder from `nfua-ui`.
         let dark = Palette::for_mode(false, "#3898ff");
-        assert_eq!(dark.window, (0x06, 0x07, 0x09));
-        assert_eq!(dark.header_bg, (0x0c, 0x0e, 0x13));
-        assert_eq!(dark.card, (0x12, 0x15, 0x1c));
-        assert_eq!(dark.card2, (0x1b, 0x20, 0x2b));
-        assert_eq!(dark.hover, (0x24, 0x2b, 0x3a));
-        assert_eq!(dark.border, (0x2c, 0x34, 0x45));
-        assert_eq!(dark.border_strong, (0x4a, 0x57, 0x72));
-        assert_eq!(dark.text, (0xff, 0xff, 0xff));
-        assert_eq!(dark.text_dim, (0x8f, 0x9b, 0xb0));
+        assert_eq!(dark.window, (0x0b, 0x10, 0x18));
+        assert_eq!(dark.header_bg, (0x0e, 0x14, 0x1f));
+        assert_eq!(dark.card, (0x10, 0x18, 0x26));
+        assert_eq!(dark.card2, (0x14, 0x1f, 0x30));
+        assert_eq!(dark.hover, (0x16, 0x22, 0x35));
+        assert_eq!(dark.border, (0x24, 0x35, 0x4d));
+        assert_eq!(dark.border_strong, (0x3a, 0x51, 0x70));
+        assert_eq!(dark.text, (0xee, 0xf4, 0xff));
+        assert_eq!(dark.text_dim, (0x8e, 0xa3, 0xc2));
         assert_eq!(dark.ring_track, dark.card2);
 
         let light = Palette::for_mode(true, "#0078d7");
-        assert_eq!(light.window, (0xf5, 0xf6, 0xf9));
-        assert_eq!(light.header_bg, (0xef, 0xf1, 0xf6));
+        assert_eq!(light.window, (0xf2, 0xf6, 0xfc));
+        assert_eq!(light.header_bg, (0xea, 0xf0, 0xf8));
         assert_eq!(light.card, (0xff, 0xff, 0xff));
-        assert_eq!(light.card2, (0xf4, 0xf6, 0xfa));
-        assert_eq!(light.border, (0xdf, 0xe3, 0xec));
-        assert_eq!(light.text, (0x17, 0x19, 0x23));
-        assert_eq!(light.text_dim, (0x60, 0x67, 0x7a));
+        assert_eq!(light.hover, (0xe5, 0xed, 0xf8));
+        assert_eq!(light.border, (0xc5, 0xd4, 0xe8));
+        assert_eq!(light.text, (0x10, 0x18, 0x28));
+        assert_eq!(light.text_dim, (0x4f, 0x60, 0x7a));
     }
 }

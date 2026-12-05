@@ -648,6 +648,17 @@ impl Redirect {
         if m.clock.settling() { Some(m.serial.wrapping_add(1)) } else { m.flight.map(|f| f.serial) }
     }
 
+    /// Show the finished frames at `scale` and `alpha` from now on (the open pop-in). Only frames shown
+    /// through OpenGL can; false = this window is not shown that way (it simply appears).
+    pub fn set_appearance(&mut self, c: &RustConnection, scale: f32, alpha: f32) -> bool {
+        let Some(s) = self.manual.as_mut().and_then(|m| m.surface.as_mut()) else { return false };
+        if s.set_look(scale, alpha) && !s.show() {
+            self.hand_over(c, None);
+            return false;
+        }
+        true
+    }
+
     /// Whether a child fills the client that paints independently of its counter.
     pub fn set_embedded(&mut self, embedded: bool) {
         if let Some(m) = self.manual.as_mut() {

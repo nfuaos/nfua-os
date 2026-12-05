@@ -24,7 +24,7 @@ impl Lab {
         self.conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom
     }
 
-    fn key(&self, sym: u32, down: bool) {
+    pub(crate) fn key(&self, sym: u32, down: bool) {
         let min = self.conn.setup().min_keycode;
         let n = self.conn.setup().max_keycode - min + 1;
         let map = self.conn.get_keyboard_mapping(min, n).unwrap().reply().unwrap();
@@ -1065,6 +1065,7 @@ fn alt_f4_sends_wm_delete_window() {
     lab.chord(&[ALT, F4]);
     assert_eq!(asked(win), 1);
     assert!(lab.viewable(win), "graceful: the client decides");
+    assert!(lab.shutdown_dialog_calls().is_empty(), "a window of its own: no Shut Down box");
     // Num Lock on.
     lab.chord(&[NUM_LOCK]);
     lab.chord(&[ALT, F4]);
@@ -1077,6 +1078,8 @@ fn alt_f4_sends_wm_delete_window() {
     lab.chord(&[ALT, F4]);
     assert_eq!(asked(desk), 0);
     assert!(lab.viewable(desk));
+    // Alt+F4 on the desktop opens the Shut Down box instead, once per press.
+    until("the Shut Down box", || lab.shutdown_dialog_calls() == ["--shutdown-dialog"]);
 }
 
 #[test]
@@ -1449,4 +1452,202 @@ fn sources_name_no_third_party_products_or_people() {
         }
     }
     assert!(seen > 15, "looked at {seen} files");
+}
+
+// -------------------------------------------------------------------------------------------------
+// Window physics
+// -------------------------------------------------------------------------------------------------
+
+/// Context switches of a process so far: every wake-up from `poll(2)` counts one.
+fn wakeups(pid: u32) -> u64 {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    status
+        .lines()
+        .filter(|l| l.starts_with("voluntary_ctxt_switches") || l.starts_with("nonvoluntary_ctxt_switches"))
+        .filter_map(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .sum()
+}
+
+impl Lab {
+    /// Frame geometry of a top-level frame in one request (position and size from the same moment,
+    /// also while the WM moves it every few milliseconds).
+    fn frame_now(&self, win: Window) -> (i32, i32, i32, i32) {
+        let g = self.conn.get_geometry(self.parent(win)).unwrap().reply().unwrap();
+        (g.x.into(), g.y.into(), g.width.into(), g.height.into())
+    }
+
+    /// Frames seen until `win` rests at `want` and the WM reports nothing gliding.
+    fn glide_until(&self, win: Window, want: (i32, i32, i32, i32)) -> Vec<(i32, i32, i32, i32)> {
+        let mut seen = Vec::new();
+        let end = Instant::now() + Duration::from_secs(8);
+        loop {
+            let now = self.frame_now(win);
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+            if now == want && self.status()["gliding_windows"] == 0 {
+                return seen;
+            }
+            assert!(Instant::now() < end, "never came to rest at {want:?}: {seen:?}");
+            sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn physics_setting(&self, mode: &str) {
+        self.frames_config(json!({ "window_physics": mode }));
+        until("the physics setting to reload live", || self.status()["window_physics"] == mode);
+    }
+}
+
+#[test]
+fn window_physics_glides_transitions_settles_exactly_and_then_sleeps() {
+    let mut lab = Lab::bare("physics");
+    lab.configure(json!({"key_bindings": true}));
+    lab.frames_config(json!({"window_physics": "springs"}));
+    let wm = lab.start_wm(&[]);
+    let st = lab.status();
+    assert_eq!((st["window_physics"].clone(), st["frame_look"]["window_physics"].clone()), (json!("springs"), json!("springs")));
+    assert_eq!(st["gliding_windows"], 0);
+    lab.dock();
+    let win = lab.normal(400, 300, 800, 600);
+    let floating = (400, 300, 804, 664);
+    assert_eq!(lab.outer(win), floating, "mapping places at once");
+
+    // Super+Left glides from the floating rect into the left half: frames in between, exact end.
+    lab.chord(&[SUPER, LEFT]);
+    let seen = lab.glide_until(win, (0, 0, 1920, 2080));
+    let between = seen.iter().filter(|r| **r != floating && **r != (0, 0, 1920, 2080)).count();
+    assert!(between >= 2, "a glide, not a jump: {seen:?}");
+    // Crisp springs never swing past the target.
+    assert!(seen.iter().all(|r| r.0 >= 0 && r.0 <= 400 && r.2 <= 1920 && r.3 <= 2080), "{seen:?}");
+    assert_eq!(lab.inner(win), (2, 62, 1916, 2016), "client in sync once still");
+
+    // Maximize and restore (title button double-click path is the same toggle) glide too.
+    lab.chord(&[SUPER, UP]);
+    lab.chord(&[SUPER, UP]);
+    lab.glide_until(win, (0, 0, 3840, 2080));
+    assert!(lab.states(win).contains(&lab.a._NET_WM_STATE_MAXIMIZED_VERT));
+    lab.chord(&[SUPER, DOWN]);
+    lab.glide_until(win, floating);
+
+    // At rest the WM sleeps: no frame timer, no wake-ups while nothing happens.
+    let pid = lab.wms[wm].id();
+    sleep(Duration::from_millis(100));
+    let before = wakeups(pid);
+    sleep(Duration::from_millis(700));
+    let woke = wakeups(pid) - before;
+    assert!(woke <= 2, "an idle WM woke {woke} times in 700 ms");
+
+    // Fullscreen is always instant, also in the middle of a glide.
+    lab.chord(&[SUPER, RIGHT]);
+    lab.change_state(win, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    assert_eq!(lab.outer(win), (0, 0, 3840, 2160), "fullscreen at once");
+    assert_eq!(lab.client_status(win)["gliding"], false);
+    assert_eq!(lab.status()["gliding_windows"], 0);
+    lab.change_state(win, 0, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    assert_eq!(lab.outer(win), (1920, 0, 1920, 2080), "back into its zone at once");
+
+    // Off again (live): instant like before.
+    lab.physics_setting("off");
+    lab.chord(&[SUPER, LEFT]);
+    assert_eq!(lab.outer(win), floating, "out of the right half at once");
+    lab.chord(&[SUPER, LEFT]);
+    assert_eq!(lab.outer(win), (0, 0, 1920, 2080));
+    assert_eq!(lab.status()["gliding_windows"], 0);
+    lab.chord(&[SUPER, LEFT]);
+    assert_eq!(lab.outer(win), (1920, 0, 1920, 2080), "around to the other side");
+    lab.chord(&[SUPER, LEFT]);
+    assert_eq!(lab.outer(win), floating);
+
+    // Elastic: snaps glide and settle exactly as well.
+    lab.physics_setting("elastic");
+    lab.chord(&[SUPER, RIGHT]);
+    let seen = lab.glide_until(win, (1920, 0, 1920, 2080));
+    assert!(seen.len() >= 3, "{seen:?}");
+    assert!(seen.iter().all(|r| r.0 + r.2 <= 3840 && r.1 >= 0), "never past the workarea: {seen:?}");
+    lab.chord(&[SUPER, LEFT]);
+    lab.glide_until(win, floating);
+}
+
+#[test]
+fn an_elastic_flick_glides_on_inside_the_workarea_and_a_held_drag_tracks_the_pointer() {
+    let mut lab = Lab::bare("flick");
+    lab.frames_config(json!({"window_physics": "elastic"}));
+    lab.start_wm(&[]);
+    lab.dock();
+    let win = lab.normal(400, 300, 800, 600);
+    let (ox, oy, w, h) = lab.outer(win);
+    let grab = (ox + 300, oy + 30);
+    lab.pointer(grab.0, grab.1);
+    lab.button(1, true);
+    lab.settle();
+    // While the button is held the frame follows the pointer 1:1, nothing glides.
+    for i in 1..=6 {
+        lab.pointer(grab.0 + 100 * i, grab.1);
+    }
+    lab.settle();
+    assert_eq!(lab.outer(win), (ox + 600, oy, w, h), "held: exactly under the pointer");
+    assert_eq!(lab.status()["gliding_windows"], 0);
+    // A fast flick to the right and let go at once: it carries on, then rests inside the workarea.
+    for i in 1..=6 {
+        lab.pointer(grab.0 + 600 + 50 * i, grab.1);
+    }
+    lab.button(1, false);
+    let released = ox + 900;
+    let end = Instant::now() + Duration::from_secs(8);
+    let mut last = lab.frame_now(win);
+    while lab.status()["gliding_windows"] != 0 {
+        last = lab.frame_now(win);
+        assert!(last.0 >= 0 && last.0 + last.2 <= 3840 && last.1 >= 0 && last.1 + last.3 <= 2080, "{last:?}");
+        assert!(Instant::now() < end, "never came to rest");
+        sleep(Duration::from_millis(2));
+    }
+    let rest = lab.outer(win);
+    assert!(rest.0 > released, "the throw carried it on: released at {released}, rests at {rest:?} (last {last:?})");
+    assert!(rest.0 + rest.2 <= 3840, "fully inside the workarea: {rest:?}");
+    assert_eq!((rest.1, rest.2, rest.3), (oy, w, h), "a sideways flick keeps height and size");
+}
+
+#[test]
+fn the_open_pop_in_runs_only_for_opengl_windows_and_leaves_no_trace() {
+    let mut lab = Lab::bare("popin");
+    lab.configure(json!({"selective_composite_backend": "glx"}));
+    lab.frames_config(json!({"window_physics": "springs"}));
+    lab.start_wm(&[]);
+    // A plain window just appears: no pop-in, no timer.
+    let plain = lab.normal(2400, 300, 600, 400);
+    assert_eq!(lab.client_status(plain)["gliding"], false);
+    assert_eq!(lab.status()["gliding_windows"], 0);
+    let (win, kid, counters) = lab.embedder(2);
+    until("the redirect", || lab.redirected(win));
+    if lab.client_status(win)["backend"] != "glx" {
+        eprintln!("NOT TESTED: no usable GLX on the private server");
+        return;
+    }
+    // Just opened and shown through OpenGL: it pops in (a spring of ~0.3 s, so it is still running).
+    assert_eq!(lab.client_status(win)["gliding"], true, "the pop-in started");
+    let mut frames = 0;
+    for v in [2u32, 4, 6, 8, 10, 12] {
+        lab.count(counters[1], v - 1);
+        lab.fill(kid, 0x102030 * (v / 2));
+        lab.count(counters[1], v);
+        frames += 1;
+        sleep(Duration::from_millis(20));
+    }
+    until("the pop-in to end", || lab.status()["gliding_windows"] == 0);
+    assert_eq!(frames, 6);
+    lab.fill(kid, 0x6699cc);
+    lab.count(counters[1], 13);
+    lab.count(counters[1], 14);
+    // Full size and fully opaque at the end: corners and centre show the client, the border is intact.
+    until("the last frame, full size and opaque", || {
+        lab.pixel(800, 700) == 0x6699cc && lab.pixel(403, 363) == 0x6699cc && lab.pixel(1199, 959) == 0x6699cc
+    });
+    assert_eq!(lab.pixel(400, 600), 0x4c4e51, "the border");
+    assert_eq!(lab.frame_now(win), (400, 300, 804, 664), "the pop-in never moves the frame");
+    // Fullscreen stays direct at once.
+    lab.change_state(win, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    assert!(!lab.redirected(win));
+    assert_eq!(lab.outer(win), (0, 0, 3840, 2160));
+    assert_eq!(lab.status()["gliding_windows"], 0);
 }

@@ -6,8 +6,9 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::ffi::{c_char, c_int, c_uint, c_void, CString};
+use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
 use std::fs;
+use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,6 +24,9 @@ use crate::glyphs::NetKind;
 // ---------------------------------------------------------------------------
 
 const XKB_USE_CORE_KBD: c_uint = 0x0100;
+const XKB_STATE_NOTIFY: c_uint = 2;
+const XKB_GROUP_STATE_MASK: c_ulong = 1 << 4;
+const XKB_GROUP_LOCK_MASK: c_ulong = 1 << 7;
 
 #[repr(C)]
 struct XkbStateRec {
@@ -45,14 +49,30 @@ struct XkbStateRec {
 type FnXOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type FnXCloseDisplay = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnXFlush = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnXConnectionNumber = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnXPending = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnXNextEvent = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+type FnXkbQueryExtension = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+) -> c_int;
+type FnXkbSelectEventDetails =
+    unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_ulong, c_ulong) -> c_int;
 type FnXkbGetState = unsafe extern "C" fn(*mut c_void, c_uint, *mut XkbStateRec) -> c_int;
 type FnXkbLockGroup = unsafe extern "C" fn(*mut c_void, c_uint, c_uint) -> c_int;
 
 pub struct XkbHandle {
     _lib: *mut c_void,
     dpy: *mut c_void,
+    fd: RawFd,
     fn_close: FnXCloseDisplay,
     fn_flush: FnXFlush,
+    fn_pending: Option<FnXPending>,
+    fn_next_event: Option<FnXNextEvent>,
     fn_get_state: FnXkbGetState,
     fn_lock_group: FnXkbLockGroup,
 }
@@ -80,15 +100,70 @@ impl XkbHandle {
                 libc::dlclose(lib);
                 return None;
             }
+
+            // Subscribe ONLY to XKB group state/lock transitions so the taskbar wakes
+            // instantaneously (<1 ms) when Ctrl+Shift or any layout switcher changes group,
+            // with ZERO wakeups during normal typing or modifier presses.
+            let mut fd: RawFd = -1;
+            let fn_pending: Option<FnXPending> = sym("XPending").map(|p| std::mem::transmute(p));
+            let fn_next_event: Option<FnXNextEvent> =
+                sym("XNextEvent").map(|p| std::mem::transmute(p));
+            if let (Some(cn_sym), Some(qe_sym), Some(sel_sym)) = (
+                sym("XConnectionNumber"),
+                sym("XkbQueryExtension"),
+                sym("XkbSelectEventDetails"),
+            ) {
+                let fn_conn_num: FnXConnectionNumber = std::mem::transmute(cn_sym);
+                let fn_query_ext: FnXkbQueryExtension = std::mem::transmute(qe_sym);
+                let fn_select_details: FnXkbSelectEventDetails = std::mem::transmute(sel_sym);
+                let (mut op, mut ev, mut err, mut maj, mut min) = (0, 0, 0, 1, 0);
+                if fn_query_ext(dpy, &mut op, &mut ev, &mut err, &mut maj, &mut min) != 0 {
+                    let mask = XKB_GROUP_STATE_MASK | XKB_GROUP_LOCK_MASK;
+                    if fn_select_details(dpy, XKB_USE_CORE_KBD, XKB_STATE_NOTIFY, mask, mask) != 0 {
+                        let _ = fn_flush(dpy);
+                        let raw_fd = fn_conn_num(dpy);
+                        if raw_fd >= 0 {
+                            fd = raw_fd;
+                        }
+                    }
+                }
+            }
+
             Some(Self {
                 _lib: lib,
                 dpy,
+                fd,
                 fn_close,
                 fn_flush,
+                fn_pending,
+                fn_next_event,
                 fn_get_state,
                 fn_lock_group,
             })
         }
+    }
+
+    /// X11 connection file descriptor subscribed to XKB group changes (for `poll(2)`).
+    pub fn fd(&self) -> Option<RawFd> {
+        (self.fd >= 0).then_some(self.fd)
+    }
+
+    /// Drain all queued XKB events from the Xlib display without blocking.
+    /// Returns `true` if at least one event was drained.
+    pub fn drain_events(&self) -> bool {
+        let (Some(pending), Some(next_ev)) = (self.fn_pending, self.fn_next_event) else {
+            return false;
+        };
+        let mut drained = false;
+        // `sizeof(XEvent)` is 192 bytes (`long pad[24]`) on LP64.
+        let mut ev_buf = [0u64; 24];
+        unsafe {
+            while pending(self.dpy) > 0 {
+                next_ev(self.dpy, ev_buf.as_mut_ptr().cast());
+                drained = true;
+            }
+        }
+        drained
     }
 
     pub fn active_group(&self) -> usize {

@@ -77,6 +77,11 @@ const AUTO_DROPIN: &str = "/etc/systemd/system/nfua-update.timer.d/10-schedule.c
 const AUTO_TIMER: &str = "nfua-update.timer";
 const DAYS: &[&str] = &["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
+/// Descriptors of data a package fetches after it is set up (one file per package, named after it).
+const DATA_HOOKS: &str = "/usr/share/package-data-downloads";
+/// Fonts land below this folder; a change here needs a font cache rebuild.
+const FONT_DIR: &str = "/usr/share/fonts";
+
 const LOCALE_GEN: &str = "/etc/locale.gen";
 const LOCALES: &str = "/usr/lib/locale";
 
@@ -105,6 +110,8 @@ pub struct Install {
     auto: Mutex<()>,
     bus: Mutex<Option<Arc<dyn Bus>>>,
     ask_wait: Duration,
+    /// Fetch package data after an install: only on the real system, never below a test root.
+    data_downloads: bool,
 }
 
 fn invalid<T>(m: impl Into<String>) -> Result<T> {
@@ -247,11 +254,12 @@ impl Install {
         let state = cfg.state_dir(INFO.state_dir);
         Self {
             apt: Apt { cfg: cfg.clone(), runner, state },
-            cfg,
             jobs: Mutex::default(),
             auto: Mutex::default(),
             bus: Mutex::default(),
             ask_wait: ASK_WAIT,
+            data_downloads: cfg_is_live(&cfg),
+            cfg,
         }
     }
 
@@ -575,6 +583,9 @@ impl Install {
         };
         self.finish_set(&s, set, &mut o)?;
         self.after_questions(&s, &plan, &mut o)?;
+        if o.ok && !o.cancelled {
+            self.fetch_package_data(&s, &plan, &mut o);
+        }
         if let Some(e) = r.expect.as_ref().filter(|_| o.ok) {
             self.expect(&mut o, e);
         }
@@ -651,6 +662,47 @@ impl Install {
         s.again();
         let o = self.execute(s, &c)?;
         Ok(if o.ok { new } else { vec![] })
+    }
+
+    /// Some packages (a font pack from its publisher) only leave a descriptor while they are set up; the
+    /// data itself comes from the system's package data downloader. Run it once the install finished,
+    /// and rebuild the font cache when fonts arrived. Offline is not an error: the downloader keeps the
+    /// request and tries again later.
+    fn fetch_package_data(&self, s: &Slot<'_>, plan: &Plan, o: &mut Outcome) {
+        if !self.data_downloads {
+            return;
+        }
+        let names = plan.install.iter().chain(&plan.upgrade).chain(&plan.reinstall).map(|i| i.name.as_str());
+        let hooks = data_hooks(&self.cfg, names);
+        if hooks.is_empty() || !self.cfg.path(Tool::PackageData.path()).is_file() {
+            return;
+        }
+        let before = font_files(&self.cfg.path(FONT_DIR));
+        s.again();
+        s.progress("install", 90.0, &format!("Downloading the data {} needs", hooks.join(", ")));
+        let ran = self.apt.runner.run(Tool::PackageData, &[]);
+        let ok = ran.as_ref().is_ok_and(|r| r.ok);
+        match &ran {
+            Ok(r) => {
+                let lines: Vec<&str> = r.stdout.lines().chain(r.stderr.lines()).collect();
+                lines.iter().rev().take(20).rev().for_each(|l| s.output(l));
+            }
+            Err(e) => s.output(e),
+        }
+        let fonts = font_files(&self.cfg.path(FONT_DIR)).saturating_sub(before);
+        let mut cache = None;
+        if fonts > 0 && self.cfg.path(Tool::FcCache.path()).is_file() {
+            s.progress("install", 95.0, "Updating the font cache");
+            cache = Some(self.apt.runner.run(Tool::FcCache, &["-f"]).is_ok_and(|r| r.ok));
+        }
+        o.more.insert("data_downloads".into(), json!({"packages": hooks, "ok": ok, "fonts": fonts, "font_cache": cache}));
+        if !ok {
+            let text = format!(
+                "The package was set up, but the data it downloads ({}) could not be fetched now; it is tried again later.",
+                hooks.join(", ")
+            );
+            o.note = if o.note.is_empty() { text } else { format!("{} {text}", o.note) };
+        }
     }
 
     /// Files the job had to leave behind (data a package downloads while it is set up).
@@ -954,6 +1006,43 @@ fn dropin_text(v: &Value) -> String {
     )
 }
 
+/// The real system, not a test root.
+fn cfg_is_live(cfg: &Config) -> bool {
+    cfg.root == Path::new("/")
+}
+
+/// The packages among `names` that left a data download descriptor.
+fn data_hooks<'a>(cfg: &Config, names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let dir = cfg.path(DATA_HOOKS);
+    let mut v: Vec<String> = names
+        .into_iter()
+        .map(pk::base)
+        .filter(|n| safety::check_package(n).is_ok() && dir.join(n).is_file())
+        .map(str::to_string)
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// How many font files lie below `dir` (a few levels deep, links not followed).
+fn font_files(dir: &Path) -> u64 {
+    fn walk(dir: &Path, depth: u32) -> u64 {
+        let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+        rd.flatten()
+            .map(|e| match e.file_type() {
+                Ok(t) if t.is_dir() && depth < 4 => walk(&e.path(), depth + 1),
+                Ok(t) if t.is_file() => {
+                    let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    u64::from([".ttf", ".otf", ".ttc"].iter().any(|x| n.ends_with(x)))
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+    walk(dir, 0)
+}
+
 fn check_answers(text: &str) -> Option<Answers> {
     if text.len() > 1 << 20 {
         return None;
@@ -1144,6 +1233,16 @@ mod tests {
 
     fn rig(r: &TempRoot, run: Arc<MockRunner>) -> Rig {
         let svc = Arc::new(Install::new(r.config(), run.clone()));
+        let bus = MockBus::new(true);
+        svc.connect(bus.clone());
+        Rig { b: Bench::new(&r.config(), svc.clone()), svc, bus, run }
+    }
+
+    /// A rig that fetches package data like on the real system (the runner is still the mock).
+    fn rig_live(r: &TempRoot, run: Arc<MockRunner>) -> Rig {
+        let mut svc = Install::new(r.config(), run.clone());
+        svc.data_downloads = true;
+        let svc = Arc::new(svc);
         let bus = MockBus::new(true);
         svc.connect(bus.clone());
         Rig { b: Bench::new(&r.config(), svc.clone()), svc, bus, run }
@@ -1386,6 +1485,151 @@ mod tests {
         let done = g.b.call_as(ME, "Answer", &(T, "1", "{}")).unwrap();
         assert_eq!(done.reply, Reply::Bool(false));
         assert!(check_answers(r#"{"a": "b"}"#).is_some() && check_answers(r#"{"a": "b\nc"}"#).is_none() && check_answers("[]").is_none());
+    }
+
+    /// What the font package's set-up says through the passthrough frontend: first its licence note
+    /// (the whole text), then the yes / no licence question; returns what it reads back.
+    fn talk_licence_note_then_question(path: &Path) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let s = std::os::unix::net::UnixStream::connect(path).unwrap();
+        let (mut out, mut from) = (s.try_clone().unwrap(), BufReader::new(s));
+        let note = "msttcorefonts/present-mscorefonts-eula";
+        let q = "msttcorefonts/accepted-mscorefonts-eula";
+        let long: String = (1..=60).map(|i| format!("{i}. Licence paragraph number {i}, read it.\\n\\n")).collect();
+        let lines = [
+            "CAPB backup".to_string(),
+            "TITLE Configuring fonts".to_string(),
+            format!("DATA {note} type note"),
+            format!("DATA {note} description EXAMPLE FONTS END-USER LICENSE AGREEMENT"),
+            format!("DATA {note} extended_description {long}The end."),
+            format!("INPUT critical {note}"),
+            "GO".to_string(),
+            format!("DATA {q} type boolean"),
+            format!("DATA {q} description Do you accept the EULA license terms?"),
+            format!("DATA {q} extended_description In order to install this package, you must accept."),
+            format!("SET {q} false"),
+            format!("INPUT critical {q}"),
+            "GO".to_string(),
+            format!("GET {q}"),
+            "STOP".to_string(),
+        ];
+        let mut got = String::new();
+        let mut last = String::new();
+        for l in lines {
+            out.write_all(format!("{l}\n").as_bytes()).unwrap();
+            last.clear();
+            from.read_line(&mut last).unwrap();
+            assert!(last.starts_with('0'), "{l}: {last}");
+            if l.starts_with("GET") {
+                got = last.trim().to_string();
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn the_font_licence_note_and_question_reach_the_user_and_an_accept_sets_it_up() {
+        let r = root("in-eula");
+        let path = r.path("/run/nfua-install/q-0123456789abcdef.sock");
+        let heard = Arc::new(Mutex::new(String::new()));
+        let h = heard.clone();
+        let run = MockRunner::new(move |t, a| match (t, a) {
+            (Tool::AptGet, ["-s", ..]) => ok("Inst ttf-mscorefonts-installer (3.8 x [all])\n"),
+            (Tool::AptGet, _) => {
+                *h.lock().unwrap() = talk_licence_note_then_question(&path);
+                ok("")
+            }
+            (Tool::DpkgQuery, _) => ok("ttf-mscorefonts-installer\tall\t3.8\tinstalled\t1\n"),
+            _ => fail("?"),
+        });
+        let g = rig(&r, run);
+        let wait_for = |what: &str| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !g.bus.seen.lock().unwrap().iter().any(|l| l.contains(what)) {
+                assert!(Instant::now() < end, "never saw {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            g.bus.seen.lock().unwrap().iter().find(|l| l.contains(what)).cloned().unwrap()
+        };
+        let v = std::thread::scope(|sc| {
+            let job = sc.spawn(|| {
+                g.go("Run", json!({"op": "install", "packages": ["ttf-mscorefonts-installer"], "debconf": true}))
+            });
+            // 1: the note carries the whole licence text; it is not a yes / no question.
+            let first = wait_for("question 1 [");
+            let list: Value = serde_json::from_str(&first[first.find('[').unwrap()..]).unwrap();
+            assert_eq!(list[0]["type"], json!("note"));
+            assert_eq!(list[0]["licence"], json!(false));
+            let ext = list[0]["extended"].as_str().unwrap();
+            assert!(ext.starts_with("1. Licence paragraph") && ext.ends_with("The end.") && ext.contains("\n\n60."), "{ext:.80}");
+            assert_eq!(g.b.call_as(ME, "Answer", &(T, "1", "{}")).unwrap().reply, Reply::Bool(true));
+            // 2: the licence question; the user accepted it.
+            let second = wait_for("question 2 [");
+            assert!(second.contains("\"licence\":true"), "{second}");
+            let yes = r#"{"msttcorefonts/accepted-mscorefonts-eula": "true"}"#;
+            assert_eq!(g.b.call_as(ME, "Answer", &(T, "2", yes)).unwrap().reply, Reply::Bool(true));
+            job.join().unwrap()
+        })
+        .unwrap();
+        assert_eq!(*heard.lock().unwrap(), "0 true", "the package reads the acceptance back");
+        assert_eq!(v["ok"], json!(true), "{v}");
+        assert!(v.get("declined").is_none(), "{v}");
+        let qs = v["questions"].as_array().unwrap();
+        assert_eq!(qs.len(), 2);
+        assert_eq!((&qs[1]["answer"], &qs[1]["answered"], &qs[1]["licence"]), (&json!("true"), &json!(true), &json!(true)));
+        assert_eq!(qs[0]["answered"], json!(false), "the note keeps its default");
+        assert!(!r.path("/run/nfua-install/q-0123456789abcdef.sock").exists());
+    }
+
+    #[test]
+    fn package_data_is_fetched_after_an_install_only_on_the_real_system() {
+        let r = root("in-data");
+        r.write("/usr/share/package-data-downloads/local1", "Url: data\n");
+        r.write("/usr/lib/update-notifier/package-data-downloader", "");
+        r.write("/usr/bin/fc-cache", "");
+        let font = r.path("/usr/share/fonts/truetype/pack/a.ttf");
+        let calls = Arc::new(AtomicU32::new(0));
+        let n = calls.clone();
+        let run = MockRunner::new(move |t, a| match (t, a) {
+            (Tool::AptGet, ["-s", "remove", ..]) => ok("Remv local1 [1.0]\n"),
+            (Tool::AptGet, ["-s", ..]) => ok("Inst local1 (1.0 x [amd64])\n"),
+            (Tool::AptGet, _) => ok(""),
+            (Tool::DpkgQuery, _) => ok("local1\tamd64\t1.0\tinstalled\t1\n"),
+            // The first fetch brings a font, the second finds no network.
+            (Tool::PackageData, []) if n.fetch_add(1, Ordering::Relaxed) == 0 => {
+                std::fs::create_dir_all(font.parent().unwrap()).unwrap();
+                std::fs::write(&font, "").unwrap();
+                ok("fetched\n")
+            }
+            (Tool::PackageData, []) => fail("no network"),
+            (Tool::FcCache, ["-f"]) => ok(""),
+            _ => fail("?"),
+        });
+        let install = json!({"op": "install", "packages": ["local1"]});
+        // Below a test root the downloader never runs.
+        let g = rig(&r, run.clone());
+        assert!(!g.svc.data_downloads && !cfg_is_live(&r.config()) && cfg_is_live(&Config::default()));
+        let v = g.go("Run", install.clone()).unwrap();
+        assert!(v["ok"] == true && v["data_downloads"].is_null());
+        assert!(!run.lines().iter().any(|l| l.starts_with("PackageData") || l.starts_with("FcCache")));
+        // As on the real system: the data comes, and the font cache is rebuilt.
+        let g = rig_live(&r, run.clone());
+        let v = g.go("Run", install.clone()).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["data_downloads"], json!({"packages": ["local1"], "ok": true, "fonts": 1, "font_cache": true}));
+        assert!(run.lines().iter().any(|l| l == "FcCache -f"));
+        // Offline: the install still counts, the note says what is missing, no cache rebuild.
+        let before = run.lines().iter().filter(|l| l.starts_with("FcCache")).count();
+        let v = g.go("Run", install).unwrap();
+        assert_eq!((&v["ok"], &v["data_downloads"]["ok"], &v["data_downloads"]["font_cache"]), (&json!(true), &json!(false), &Value::Null));
+        assert!(v["note"].as_str().unwrap().contains("tried again later"));
+        assert_eq!(run.lines().iter().filter(|l| l.starts_with("FcCache")).count(), before);
+        // Only packages that left a descriptor count; removals never fetch anything.
+        assert_eq!(data_hooks(&r.config(), ["local1:amd64", "other", "../local1", "local1"]), vec!["local1".to_string()]);
+        let runs = run.lines().iter().filter(|l| l.starts_with("PackageData")).count();
+        let v = g.go("Run", json!({"op": "remove", "packages": ["local1"], "accept": {"remove": ["local1"]}})).unwrap();
+        assert!(v["ok"] == true && v["data_downloads"].is_null());
+        assert_eq!(run.lines().iter().filter(|l| l.starts_with("PackageData")).count(), runs);
     }
 
     #[test]

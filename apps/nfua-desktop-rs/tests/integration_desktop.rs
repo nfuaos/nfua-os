@@ -155,8 +155,13 @@ impl HiddenXvfb {
     }
 
     fn spawn_daemon(&mut self) {
-        let child = self
-            .cmd()
+        self.spawn_daemon_env(&[]);
+    }
+
+    fn spawn_daemon_env(&mut self, vars: &[(&str, &str)]) {
+        let mut cmd = self.cmd();
+        cmd.envs(vars.iter().copied());
+        let child = cmd
             .arg("--daemon")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -290,7 +295,7 @@ fn test_desktop_4k_inotify_r18_hue_shift_live_scenes_and_autopause() {
         AskResult::Reply("shown".into())
     );
 
-    // 4. R18 4K hue-shift + Aurora Silk + Starfield benchmarks
+    // 4. R18 4K hue-shift + Aurora Silk + Starfield + Polyhedra benchmarks
     let AskResult::Reply(hb_s) = ipc::ask(&env.sock(), "hue-bench", Duration::from_secs(3)) else {
         panic!("hue-bench failed");
     };
@@ -311,6 +316,13 @@ fn test_desktop_4k_inotify_r18_hue_shift_live_scenes_and_autopause() {
         panic!("live-bench starfield failed");
     };
     assert_eq!(serde_json::from_str::<Value>(&sb_s).unwrap()["ok"], json!(true));
+
+    let AskResult::Reply(pb_s) =
+        ipc::ask(&env.sock(), "live-bench polyhedra", Duration::from_secs(3))
+    else {
+        panic!("live-bench polyhedra failed");
+    };
+    assert_eq!(serde_json::from_str::<Value>(&pb_s).unwrap()["ok"], json!(true));
 
     // 5. Auto-pause when Game Mode state file is active
     let gm_path = env.runtime.join("nfua-gamemode.json");
@@ -826,4 +838,266 @@ fn test_desktop_xdnd_external_drop_and_context_menu_png() {
         ipc::ask(&env.sock(), "quit", Duration::from_secs(2)),
         AskResult::Reply("ok".into())
     );
+}
+
+/// The window's pixels as the X server shows them (BGR, the pad byte dropped).
+fn grab_window(conn: &RustConnection, win: Window, w: u16, h: u16) -> Vec<u8> {
+    use x11rb::protocol::xproto::ImageFormat;
+    let mut out = Vec::with_capacity(w as usize * h as usize * 3);
+    let mut y = 0u16;
+    while y < h {
+        let rows = 128.min(h - y);
+        let img = conn
+            .get_image(ImageFormat::Z_PIXMAP, win, 0, y as i16, w, rows, !0)
+            .unwrap()
+            .reply()
+            .unwrap();
+        for p in img.data.chunks_exact(4) {
+            out.extend_from_slice(&p[..3]);
+        }
+        y += rows;
+    }
+    out
+}
+
+/// Whether the daemon `pid` has a SysV shared-memory segment (its MIT-SHM 4K surface) mapped.
+fn has_shm_surface(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default().contains("/SYSV")
+}
+
+fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+    let dl = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < dl {
+        if f() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn test_desktop_idle_park_releases_the_4k_surface_and_restores_it_pixel_exact() {
+    let mut env = HiddenXvfb::start("desktop-park");
+    // A picture wallpaper with real detail, scaled up to 4K ("fill").
+    let wp = env.root.join("wp.png");
+    {
+        let (w, h) = (480u32, 270u32);
+        let mut data = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                data.extend_from_slice(&[(x / 2) as u8, (y * 255 / h) as u8, ((x ^ y) & 0xff) as u8]);
+            }
+        }
+        let f = fs::File::create(&wp).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&data).unwrap();
+    }
+    let desk_cfg = env.cfg.join("nfua").join("desktop");
+    fs::create_dir_all(&desk_cfg).unwrap();
+    fs::write(
+        desk_cfg.join("config.json"),
+        json!({
+            "wallpaper": {"mode": "picture", "image": wp.to_string_lossy(), "style": "fill", "live": "off"},
+            "wallpaper_hue_shift": "off",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for i in 0..12 {
+        fs::write(env.home.join("Desktop").join(format!("Файл {i}.txt")), b"x").unwrap();
+    }
+    env.spawn_daemon_env(&[("NFUA_DESKTOP_PARK_MS", "600")]);
+    let pid = env.daemon.as_ref().unwrap().id();
+
+    let (conn, screen_num) = x11rb::connect(Some(&env.display)).unwrap();
+    let root = conn.setup().roots[screen_num].root;
+    let st = env.status();
+    let win = st["window"].as_u64().unwrap() as Window;
+    assert_eq!(st["memory"]["park_after_ms"], json!(600));
+    assert_eq!(st["memory"]["surface_bytes"], json!(3840 * 2160 * 4));
+    // Every tile under the icons is an opaque picture tile: three bytes per pixel, never four.
+    let tiles = st["memory"]["tile_cache_bytes"].as_u64().unwrap();
+    assert!(tiles > 0 && tiles % 3 == 0, "RGB24 tiles, got {tiles} bytes");
+    let awake = grab_window(&conn, win, 3840, 2160);
+
+    // 1. Quiet for longer than the park delay: the SHM surface is gone, the screen is unchanged.
+    wait_for("the desktop to park", 6, || !has_shm_surface(pid));
+    assert!(grab_window(&conn, win, 3840, 2160) == awake, "parking changed the picture");
+
+    // 2. A window opened over the desktop and closed again: the X server repaints the exposed
+    //    area from the parked pixmap and the daemon stays parked.
+    let cover = conn.generate_id().unwrap();
+    conn.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        cover,
+        root,
+        0,
+        0,
+        1600,
+        1200,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().background_pixel(0x00ff00).override_redirect(1),
+    )
+    .unwrap();
+    conn.map_window(cover).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    conn.destroy_window(cover).unwrap();
+    conn.sync().unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(!has_shm_surface(pid), "an Expose must not wake a parked desktop");
+    assert!(grab_window(&conn, win, 3840, 2160) == awake, "exposed area not repainted exactly");
+
+    // 3. Read-only IPC is answered from the parked state (no 4K read-back): it stays parked.
+    let st2 = env.status();
+    assert!(st2["memory"]["parks"].as_u64().unwrap() >= 1);
+    assert_eq!(st2["memory"]["parked"], json!(true));
+    assert_eq!(st2["memory"]["surface_bytes"], json!(0));
+    assert_eq!(ipc::ask(&env.sock(), "PING", Duration::from_secs(2)), AskResult::Reply("PONG".into()));
+    assert!(!has_shm_surface(pid), "STATUS / PING must not wake a parked desktop");
+
+    // 4. Real work wakes it: the frame comes back byte for byte and the desktop paints on it.
+    assert_eq!(
+        ipc::ask(&env.sock(), "icons off", Duration::from_secs(2)),
+        AskResult::Reply("hidden".into())
+    );
+    assert!(has_shm_surface(pid), "the surface is back after a wake");
+    assert_eq!(env.status()["memory"]["parked"], json!(false));
+    assert_eq!(
+        ipc::ask(&env.sock(), "icons on", Duration::from_secs(2)),
+        AskResult::Reply("shown".into())
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(grab_window(&conn, win, 3840, 2160) == awake, "redraw after unpark differs");
+
+    // 5. And it parks again once things are quiet.
+    wait_for("the desktop to park again", 6, || !has_shm_surface(pid));
+}
+
+/// Backbuffer snapshot (`shot`, RGBA PNG) as B, G, R triplets like `grab_window`.
+fn surface_shot_bgr(env: &HiddenXvfb, name: &str) -> Vec<u8> {
+    let path = env.root.join(name);
+    let cmd = format!("shot {}", path.display());
+    assert_eq!(ipc::ask(&env.sock(), &cmd, Duration::from_secs(5)), AskResult::Reply("ok".into()));
+    let dec = png::Decoder::new(std::io::BufReader::new(fs::File::open(&path).unwrap()));
+    let mut reader = dec.read_info().unwrap();
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    buf[..info.buffer_size()].chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect()
+}
+
+/// Pixels differing by more than `tol` in any channel.
+fn count_diff(a: &[u8], b: &[u8], tol: i32) -> usize {
+    assert_eq!(a.len(), b.len());
+    a.chunks_exact(3)
+        .zip(b.chunks_exact(3))
+        .filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| (*x as i32 - *y as i32).abs() > tol))
+        .count()
+}
+
+#[test]
+fn test_desktop_live_scenes_incremental_frames_reach_the_screen_exactly() {
+    let mut env = HiddenXvfb::start("desktop-live");
+    let desk_cfg = env.cfg.join("nfua").join("desktop");
+    fs::create_dir_all(&desk_cfg).unwrap();
+    let write_cfg = |scene: &str| {
+        fs::write(
+            desk_cfg.join("config.json"),
+            json!({
+                "wallpaper": {"color": "#10203a", "style": "fill", "live": scene, "live_fps": 30},
+                "wallpaper_hue_shift": "off",
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write_cfg("aurora-silk");
+    // Icons all over the left columns, so ribbons and stars pass under labels.
+    for i in 0..24 {
+        fs::write(env.home.join("Desktop").join(format!("Файл {i}.txt")), b"x").unwrap();
+    }
+    env.spawn_daemon();
+    let (conn, _) = x11rb::connect(Some(&env.display)).unwrap();
+    let st = env.status();
+    let win = st["window"].as_u64().unwrap() as Window;
+    let gm_path = env.runtime.join("nfua-gamemode.json");
+
+    for scene in ["aurora-silk", "starfield", "polyhedra"] {
+        write_cfg(scene);
+        wait_for("the scene switch", 5, || env.status()["live_mode"] == json!(scene));
+        // Let it animate untouched (sparse STATUS polls): after the first full frame every frame
+        // is incremental. Debug builds under parallel test load are slow and the adaptive FPS
+        // guard eases off (floor 10 FPS), so wait for frames instead of a fixed time.
+        let st0 = env.status();
+        let f0 = st0["live_frames"].as_u64().unwrap();
+        let mut st = st0.clone();
+        let dl = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(500));
+            st = env.status();
+            if st["live_frames"].as_u64().unwrap() >= f0 + 12 {
+                break;
+            }
+        }
+        let frames = st["live_frames"].as_u64().unwrap() - f0;
+        let partial = st["live_partial_frames"].as_u64().unwrap() - st0["live_partial_frames"].as_u64().unwrap();
+        eprintln!("{scene}: {frames} frames ({partial} incremental), effective {} FPS, last {} ms",
+            st["live_fps_effective"], st["last_live_ms"]);
+        assert!(frames >= 12, "{scene}: only {frames} frames in 10 s");
+        assert!(partial * 10 >= frames * 8, "{scene}: only {partial} of {frames} frames were incremental");
+        assert_eq!(st["live_paused"], json!(false));
+        let eff = st["live_fps_effective"].as_u64().unwrap();
+        assert!((10..=30).contains(&eff), "effective FPS {eff}");
+
+        // Freeze it (Game Mode auto-pause) and compare what X shows with the backbuffer.
+        fs::write(&gm_path, r#"{"active":true}"#).unwrap();
+        wait_for("the game mode pause", 5, || env.status()["pause_reason"] == json!("game_mode"));
+        let frozen = env.status()["live_frames"].as_u64().unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(env.status()["live_frames"].as_u64().unwrap(), frozen, "{scene}: paused wallpaper kept drawing");
+        let screen = grab_window(&conn, win, 3840, 2160);
+        let back = surface_shot_bgr(&env, &format!("{scene}-back.png"));
+        assert_eq!(count_diff(&screen, &back, 0), 0, "{scene}: a dirty region never reached the screen");
+
+        // A full repaint of the same frame (same phase, icons drawn from scratch) must look the
+        // same as the incremental result.
+        assert_eq!(ipc::ask(&env.sock(), "reload", Duration::from_secs(2)), AskResult::Reply("ok".into()));
+        std::thread::sleep(Duration::from_millis(400));
+        let full = grab_window(&conn, win, 3840, 2160);
+        let off = count_diff(&screen, &full, 2);
+        assert!(off == 0, "{scene}: {off} px differ by more than 2 levels from a full repaint");
+
+        let _ = fs::remove_file(&gm_path);
+        wait_for("the resume", 5, || env.status()["live_paused"] == json!(false));
+    }
+
+    // Hue shift reuses the cached icon overlay: a tick must look like a from-scratch repaint.
+    fs::write(
+        desk_cfg.join("config.json"),
+        json!({
+            "wallpaper": {"color": "#10203a", "style": "fill", "live": "off"},
+            "wallpaper_hue_shift": "fast",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    wait_for("hue shift", 5, || env.status()["live_mode"] == json!("hue-shift"));
+    let h0 = env.status()["hue_frames"].as_u64().unwrap();
+    wait_for("hue ticks", 5, || env.status()["hue_frames"].as_u64().unwrap() >= h0 + 3);
+    fs::write(&gm_path, r#"{"active":true}"#).unwrap();
+    wait_for("the game mode pause", 5, || env.status()["pause_reason"] == json!("game_mode"));
+    std::thread::sleep(Duration::from_millis(400));
+    let ticked = grab_window(&conn, win, 3840, 2160);
+    assert_eq!(ipc::ask(&env.sock(), "reload", Duration::from_secs(2)), AskResult::Reply("ok".into()));
+    std::thread::sleep(Duration::from_millis(400));
+    let full = grab_window(&conn, win, 3840, 2160);
+    let off = count_diff(&ticked, &full, 2);
+    assert!(off == 0, "hue-shift: {off} px differ by more than 2 levels from a full repaint");
+    let _ = fs::remove_file(&gm_path);
+    assert_eq!(ipc::ask(&env.sock(), "quit", Duration::from_secs(2)), AskResult::Reply("ok".into()));
 }

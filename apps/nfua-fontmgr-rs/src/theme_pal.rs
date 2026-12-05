@@ -283,27 +283,179 @@ pub fn draw_glyph_down(surf: &mut ShmSurface, r: Rect, col: Rgb) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Anti-aliased signed-distance shapes (smooth HiDPI vector glyphs)
+// ---------------------------------------------------------------------------
+
+/// Blend `col` over the BGRA pixel at `(x, y)` with coverage `a` in `0.0..=1.0`.
+fn blend_px(buf: &mut [u8], bw: i32, bh: i32, x: i32, y: i32, col: Rgb, a: f32) {
+    if x < 0 || y < 0 || x >= bw || y >= bh || a <= 0.0 {
+        return;
+    }
+    let a = a.min(1.0);
+    let off = ((y as usize) * (bw as usize) + x as usize) * 4;
+    let mix = |dst: u8, src: u8| (src as f32 * a + dst as f32 * (1.0 - a)).round() as u8;
+    buf[off] = mix(buf[off], col.2);
+    buf[off + 1] = mix(buf[off + 1], col.1);
+    buf[off + 2] = mix(buf[off + 2], col.0);
+    buf[off + 3] = 255;
+}
+
+/// Distance from `p` to the segment `a`-`b`.
+fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let (vx, vy) = (bx - ax, by - ay);
+    let len2 = vx * vx + vy * vy;
+    let t = if len2 > 0.0 {
+        (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (dx, dy) = (px - ax - vx * t, py - ay - vy * t);
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Signed distance to a simple polygon (negative inside).
+fn polygon_sdf(px: f32, py: f32, pts: &[(f32, f32)]) -> f32 {
+    let mut d = f32::MAX;
+    let mut inside = false;
+    let n = pts.len();
+    for i in 0..n {
+        let (ax, ay) = pts[i];
+        let (bx, by) = pts[(i + 1) % n];
+        d = d.min(seg_dist(px, py, ax, ay, bx, by));
+        if (ay > py) != (by > py) && px < ax + (bx - ax) * (py - ay) / (by - ay) {
+            inside = !inside;
+        }
+    }
+    if inside {
+        -d
+    } else {
+        d
+    }
+}
+
+/// Fill the zero-level set of `sdf` (pixel-centre sampled, 1 px analytic anti-aliasing)
+/// inside the pixel box `(x0, y0)..(x1, y1)`.
+fn fill_sdf(
+    surf: &mut ShmSurface,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    col: Rgb,
+    sdf: impl Fn(f32, f32) -> f32,
+) {
+    let bw = surf.width() as i32;
+    let bh = surf.height() as i32;
+    let buf = surf.pixels_mut();
+    for y in y0.max(0)..y1.min(bh) {
+        for x in x0.max(0)..x1.min(bw) {
+            let d = sdf(x as f32 + 0.5, y as f32 + 0.5);
+            let a = (0.5 - d).clamp(0.0, 1.0);
+            if a > 0.0 {
+                blend_px(buf, bw, bh, x, y, col, a);
+            }
+        }
+    }
+}
+
+/// Clockwise "refresh" glyph: a smooth anti-aliased ~295 degree circular arc with a uniform
+/// DPI-scaled stroke and a sharp triangular arrowhead pointing clockwise into the gap.
 pub fn draw_glyph_refresh(surf: &mut ShmSurface, r: Rect, col: Rgb) {
+    use std::f32::consts::TAU;
     let s = r.w.min(r.h) as f32;
     let cx = r.x as f32 + r.w as f32 / 2.0;
     let cy = r.y as f32 + r.h as f32 / 2.0;
     let rad = s * 0.30;
-    let t = (s / 16.0).max(1.0).round() as i32;
-    let half = t / 2;
-    // Draw ~300 degree open circle
-    let steps = 48;
-    for i in 0..=steps {
-        let deg = -80.0 + (300.0 * i as f32 / steps as f32);
-        let a = deg.to_radians();
-        let px = (cx + rad * a.cos()).round() as i32;
-        let py = (cy + rad * a.sin()).round() as i32;
-        surf.fill_rect(px - half, py - half, t, t, col);
+    let half_t = (s * 0.09).max(1.2) / 2.0;
+    // Screen coords (y down): increasing angle = clockwise. The arc ends at 12 o'clock and the
+    // ~65 degree gap opens towards the upper right, where the arrowhead points.
+    let sweep = 295.0f32.to_radians();
+    let a1 = (-90.0f32).to_radians();
+    let a0 = a1 - sweep;
+    let (sx, sy) = (cx + rad * a0.cos(), cy + rad * a0.sin());
+    // Arrowhead at the arc end, pointing along the clockwise tangent.
+    let (nx, ny) = (a1.cos(), a1.sin());
+    let (tx, ty) = (-ny, nx);
+    let (ex, ey) = (cx + rad * nx, cy + rad * ny);
+    let head_len = s * 0.25;
+    let head_half = s * 0.165;
+    let back = s * 0.03;
+    let tri = [
+        (ex + tx * head_len, ey + ty * head_len),
+        (ex - tx * back + nx * head_half, ey - ty * back + ny * head_half),
+        (ex - tx * back - nx * head_half, ey - ty * back - ny * head_half),
+    ];
+    let arc_sdf = |px: f32, py: f32| -> f32 {
+        let (dx, dy) = (px - cx, py - cy);
+        let theta = dy.atan2(dx);
+        let rel = (theta - a0).rem_euclid(TAU);
+        if rel <= sweep {
+            ((dx * dx + dy * dy).sqrt() - rad).abs() - half_t
+        } else {
+            // Round start cap (the end cap is hidden under the arrowhead).
+            let (qx, qy) = (px - sx, py - sy);
+            (qx * qx + qy * qy).sqrt() - half_t
+        }
+    };
+    let ext = (rad + head_half.max(head_len) + 2.0).ceil() as i32;
+    let (icx, icy) = (cx.floor() as i32, cy.floor() as i32);
+    fill_sdf(
+        surf,
+        icx - ext,
+        icy - ext,
+        icx + ext + 1,
+        icy + ext + 1,
+        col,
+        |px, py| arc_sdf(px, py).min(polygon_sdf(px, py, &tri)),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Row clip: keeps everything drawn between `save` and `restore` inside a band of rows
+// ---------------------------------------------------------------------------
+
+/// Snapshot of every pixel row outside `[top, bottom)`. Drawing done between [`RowClip::save`]
+/// and [`RowClip::restore`] is thereby clipped to the band, so partially scrolled grid rows can
+/// never bleed over the chrome above (address bar, header, command bar) or the pane below.
+/// The buffers are reused between frames.
+#[derive(Debug, Default)]
+pub struct RowClip {
+    top: usize,
+    bottom: usize,
+    width: u32,
+    height: u32,
+    above: Vec<u8>,
+    below: Vec<u8>,
+}
+
+impl RowClip {
+    pub fn save(&mut self, surf: &ShmSurface, top: i32, bottom: i32) {
+        let h = surf.height() as usize;
+        let stride = surf.width() as usize * 4;
+        let top = top.clamp(0, h as i32) as usize;
+        let bottom = bottom.clamp(top as i32, h as i32) as usize;
+        let px = surf.pixels();
+        self.top = top;
+        self.bottom = bottom;
+        self.width = surf.width();
+        self.height = surf.height();
+        self.above.clear();
+        self.above.extend_from_slice(&px[..top * stride]);
+        self.below.clear();
+        self.below.extend_from_slice(&px[bottom * stride..h * stride]);
     }
-    // Arrowhead at top of circle
-    let ax = cx + s * 0.05;
-    let ay = cy - rad;
-    draw_thick_line(surf, ax, ay, ax - s * 0.16, ay - s * 0.13, t as f32, col);
-    draw_thick_line(surf, ax, ay, ax - s * 0.16, ay + s * 0.13, t as f32, col);
+
+    pub fn restore(&self, surf: &mut ShmSurface) {
+        if surf.width() != self.width || surf.height() != self.height {
+            return;
+        }
+        let stride = self.width as usize * 4;
+        let h = self.height as usize;
+        let px = surf.pixels_mut();
+        px[..self.top * stride].copy_from_slice(&self.above);
+        px[self.bottom * stride..h * stride].copy_from_slice(&self.below);
+    }
 }
 
 pub fn draw_glyph_icons(surf: &mut ShmSurface, r: Rect, col: Rgb) {
@@ -560,5 +712,113 @@ mod contrast_tests {
         assert!(calc_scrollbar(Rect::new(0, 0, 40, 0), 100, 0, 2.0).is_none());
         assert!(calc_scrollbar(Rect::new(0, 0, 40, -5), 100, 0, 2.0).is_none());
         assert!(calc_scrollbar(Rect::new(0, 0, 40, 100), 50, 0, 2.0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod clip_and_glyph_tests {
+    use super::*;
+    use crate::fontdb;
+    use nfua_common_rs::text::TextMode;
+
+    fn px_at(s: &ShmSurface, x: i32, y: i32) -> [u8; 4] {
+        let o = ((y as usize) * s.width() as usize + x as usize) * 4;
+        let p = s.pixels();
+        [p[o], p[o + 1], p[o + 2], p[o + 3]]
+    }
+
+    /// A scrolled grid (rows straddling both edges, stacked shadows, selection highlight,
+    /// sample text) must leave 0 pixels modified above `grid_top` and below `grid_bottom`.
+    #[test]
+    fn scrolled_grid_never_paints_outside_viewport() {
+        let pal = Palette::from_mode(ThemeMode::Light, "#0078d7");
+        let mut faces = FaceRenderer::new(TextMode::HardPixel).expect("libfreetype available");
+        let installed = fontdb::installed_faces();
+        let face = installed.iter().find(|f| f.file.ends_with(".ttf"));
+        let (file, index) = face
+            .map(|f| (f.file.clone(), f.index))
+            .unwrap_or_else(|| ("/nonexistent.ttf".to_string(), 0));
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let (w, h) = (900, 700);
+            let mut s = ShmSurface::new_offscreen(w, h);
+            // Distinct chrome pattern everywhere so any stray write is detectable.
+            for y in 0..h as i32 {
+                s.fill_rect(0, y, w as i32, 1, ((y * 7 % 256) as u8, 0x40, (y % 256) as u8));
+            }
+            let before = s.pixels().to_vec();
+            let grid_top = (120.0 * scale) as i32;
+            let grid_bottom = (h as i32) - (90.0 * scale) as i32;
+            let cell_w = (100.0 * scale).round() as i32;
+            let cell_h = (117.0 * scale).round() as i32;
+            let stride_y = cell_h + (4.0 * scale).round() as i32;
+            let mut clip = RowClip::default();
+            for scroll in [17, 63, (cell_h / 2), cell_h - 3] {
+                s.pixels_mut().copy_from_slice(&before);
+                clip.save(&s, grid_top, grid_bottom);
+                let origin_y = grid_top + (6.0 * scale) as i32 - scroll;
+                for row in 0..6 {
+                    for col in 0..6 {
+                        let cell = Rect::new(8 + col * (cell_w + 4), origin_y + row * stride_y, cell_w, cell_h);
+                        s.fill_rect(cell.x, cell.y, cell.w, cell.h, pal.item_sel);
+                        s.stroke_rect(cell.x, cell.y, cell.w, cell.h, 1, pal.item_sel_border);
+                        let tile = Rect::new(cell.x, cell.y + (4.0 * scale) as i32, cell.w, (72.0 * scale) as i32);
+                        draw_font_tile(&mut s, &mut faces, &pal, tile, &file, index, col % 2 == 0, row == 1, scale, None);
+                    }
+                }
+                clip.restore(&mut s);
+                let stride = w as usize * 4;
+                let top = grid_top as usize * stride;
+                let bot = grid_bottom as usize * stride;
+                let after = s.pixels();
+                let above_changed = after[..top].iter().zip(&before[..top]).filter(|(a, b)| a != b).count();
+                let below_changed = after[bot..].iter().zip(&before[bot..]).filter(|(a, b)| a != b).count();
+                assert_eq!(above_changed, 0, "scale {scale} scroll {scroll}: bytes changed above grid_top");
+                assert_eq!(below_changed, 0, "scale {scale} scroll {scroll}: bytes changed below grid_bottom");
+                let inside_changed = after[top..bot].iter().zip(&before[top..bot]).any(|(a, b)| a != b);
+                assert!(inside_changed, "scale {scale}: the grid itself must still be drawn");
+            }
+        }
+    }
+
+    /// The refresh glyph is a smooth anti-aliased arc + arrowhead: partial-coverage edge
+    /// pixels exist, the stroke scales with DPI, and the gap at the top stays open.
+    #[test]
+    fn refresh_glyph_is_antialiased_and_scales() {
+        let mut inked = Vec::new();
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let sz = (16.0 * scale).round() as i32;
+            let mut s = ShmSurface::new_offscreen(sz as u32 + 20, sz as u32 + 20);
+            s.clear((255, 255, 255));
+            draw_glyph_refresh(&mut s, Rect::new(10, 10, sz, sz), (0, 0, 0));
+            let (mut full, mut partial, mut ink) = (0, 0, 0.0f32);
+            for y in 0..s.height() as i32 {
+                for x in 0..s.width() as i32 {
+                    let v = px_at(&s, x, y)[0];
+                    if v == 0 {
+                        full += 1;
+                    } else if v < 255 {
+                        partial += 1;
+                    }
+                    ink += (255 - v) as f32 / 255.0;
+                }
+            }
+            assert!(full > 0, "scale {scale}: solid stroke pixels");
+            assert!(partial > 0, "scale {scale}: anti-aliased edge pixels");
+            // The gap at about 1 o'clock (between the arrow tip and the arc start)
+            // must stay background.
+            let c = 10.0 + sz as f32 / 2.0;
+            let rad = sz as f32 * 0.30;
+            let a = (-55.0f32).to_radians();
+            let gx = (c + rad * a.cos()) as i32;
+            let gy = (c + rad * a.sin()) as i32;
+            assert!(px_at(&s, gx, gy)[0] > 200, "scale {scale}: gap must stay open");
+            // The opposite side of the ring is solidly inked.
+            let by = (c + rad) as i32;
+            assert!(px_at(&s, c as i32, by)[0] < 128, "scale {scale}: ring bottom inked");
+            inked.push(ink);
+        }
+        // Ink grows monotonically with DPI (uniform stroke scaled cleanly).
+        assert!(inked.windows(2).all(|w| w[1] > w[0]), "{inked:?}");
+        assert!(inked[3] > inked[0] * 3.0, "{inked:?}");
     }
 }

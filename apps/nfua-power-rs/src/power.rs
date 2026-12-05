@@ -2,6 +2,7 @@
 //! D-Bus helpers (`zbus`), `powerprofilesctl` plan management, local overrides, and IPC helpers.
 
 use crate::cooling;
+use crate::gpu_tune;
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
 use nfua_common_rs::ipc;
@@ -12,6 +13,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use zbus::blocking::Connection;
@@ -1101,7 +1103,17 @@ pub fn may_run_ppd_set(automation: bool, test: bool, stand_in: bool) -> bool {
     stand_in || !(automation || test)
 }
 
+/// Set by the daemon at start: it applies the GPU side of every plan itself (in `apply_all`,
+/// keyed on plan + power source), so `set_plan` calls made inside it do not dispatch again.
+pub static GPU_TUNED_BY_DAEMON: AtomicBool = AtomicBool::new(false);
+
 pub fn set_plan(name: &str) -> (bool, String) {
+    set_plan_ex(name, None)
+}
+
+/// [`set_plan`] for short-lived callers (CLI): when no daemon takes over the GPU tuning, wait up
+/// to `gpu_wait` (capped at [`gpu_tune::TIMEOUT`]) so the background step is not cut off by exit.
+pub fn set_plan_ex(name: &str, gpu_wait: Option<Duration>) -> (bool, String) {
     let norm = normalize_plan(name);
     if !PLANS.contains(&norm.as_str()) {
         return (
@@ -1171,8 +1183,13 @@ pub fn set_plan(name: &str) -> (bool, String) {
         }
     }
     let s = daemon_socket_path();
-    if s.exists() {
-        let _ = ipc::ask(&s, "PLAN_CHANGED", Duration::from_secs(1));
+    let daemon_took_it = s.exists()
+        && matches!(
+            ipc::ask(&s, "PLAN_CHANGED", Duration::from_secs(1)),
+            ipc::AskResult::Reply(ref r) if r.trim() == "OK"
+        );
+    if !daemon_took_it && !GPU_TUNED_BY_DAEMON.load(Ordering::Relaxed) {
+        let _ = gpu_tune::dispatch(&norm, gpu_wait);
     }
     (true, norm)
 }

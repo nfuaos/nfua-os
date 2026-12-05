@@ -10,6 +10,8 @@
 mod complete;
 mod config_store;
 mod edit;
+mod elevate;
+mod fuzzy;
 mod nav;
 mod resolver;
 mod theme_pal;
@@ -82,7 +84,10 @@ The Run box (Win+R).
                                autocomplete
     nfua-run --do clear_history   empty the history (also: nfua-run --clear-history)
     nfua-run --standalone      run without single-instance lock (for isolated testing)
-    nfua-run --dry-run         resolve and record history without spawning launched programs";
+    nfua-run --dry-run         resolve and record history without spawning launched programs
+
+In the box: typing shows a live fuzzy list (recent history first, then apps, commands);
+Up / Down pick a row, Tab completes, Enter runs, Ctrl+Enter runs as administrator (pkexec).";
 
 struct PopupWin {
     win: Window,
@@ -491,6 +496,8 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     let mut sug_selected: Option<usize> = None;
     let mut sug_hover: Option<usize> = None;
     let mut sug_navigated = false;
+    // Row under a held left button: it fires on release over the same row (drag-off cancels).
+    let mut sug_pressed: Option<usize> = None;
 
     let mut error_box: Option<ActiveErrorBox> = None;
 
@@ -615,7 +622,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
             hide_suggest_fn(sp, suggestions, sug_selected, sug_hover, sug_navigated);
             return;
         }
-        let sugs = completer.suggest(typed, ctx, ui::SUGGEST_MAX_VISIBLE, false);
+        let sugs = completer.live_suggest(typed, ctx, ui::SUGGEST_MAX_VISIBLE);
         if sugs.is_empty() {
             hide_suggest_fn(sp, suggestions, sug_selected, sug_hover, sug_navigated);
             return;
@@ -1095,6 +1102,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
 
         // Drain X11 events
         let mut pending_run = false;
+        let mut pending_admin = false;
         let mut pending_search_query: Option<String> = None;
 
         while let Ok(Some(ev)) = conn.poll_for_event() {
@@ -1257,7 +1265,14 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                         }
                     }
                     if suggest_pop.as_ref().is_some_and(|s| s.visible && s.win == mn.event) {
-                        let nh = ui::suggest_hit_row(my, suggestions.len(), scale, pal.ui_style);
+                        let in_x = suggest_pop
+                            .as_ref()
+                            .is_some_and(|s| mx >= 0 && mx < s.surf.width() as i32);
+                        let nh = if in_x {
+                            ui::suggest_hit_row(my, suggestions.len(), scale, pal.ui_style)
+                        } else {
+                            None
+                        };
                         if nh != sug_hover {
                             sug_hover = nh;
                             need_sug = true;
@@ -1352,26 +1367,16 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     // Suggest popup click
                     if suggest_pop.as_ref().is_some_and(|s| s.visible && s.win == bp.event) {
                         if bp.detail == 1 {
-                            if let Some(idx) = ui::suggest_hit_row(by, suggestions.len(), scale, pal.ui_style) {
-                                if let Some(sug) = suggestions.get(idx).cloned() {
-                                    edit.set_text_at_end(&sug.run_text);
-                                }
-                            }
-                            hide_suggest_fn(
-                                &mut suggest_pop,
-                                &mut suggestions,
-                                &mut sug_selected,
-                                &mut sug_hover,
-                                &mut sug_navigated,
-                            );
-                            focus = Focus::Combo;
-                            need_main = true;
+                            sug_pressed = ui::suggest_hit_row(by, suggestions.len(), scale, pal.ui_style);
+                            sug_hover = sug_pressed;
+                            need_sug = true;
                         }
                         continue;
                     }
 
                     if bp.event == win && bp.detail == 1 {
                         let hit = layout.hit_test(bx, by);
+                        hover = hit;
                         if hit != Some(MainHit::ComboArrow) && hide_dropdown_fn(&mut dropdown) {
                             need_main = true;
                         }
@@ -1487,6 +1492,35 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                                 }
                             } else {
                                 need_err = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if br.detail == 1 && suggest_pop.as_ref().is_some_and(|s| s.win == br.event) {
+                        if let Some(was) = sug_pressed.take() {
+                            let inside = suggest_pop
+                                .as_ref()
+                                .is_some_and(|s| s.visible && bx >= 0 && bx < s.surf.width() as i32);
+                            let now_row = if inside {
+                                ui::suggest_hit_row(by, suggestions.len(), scale, pal.ui_style)
+                            } else {
+                                None
+                            };
+                            if now_row == Some(was) {
+                                if let Some(sug) = suggestions.get(was).cloned() {
+                                    edit.set_text_at_end(&sug.run_text);
+                                }
+                                hide_suggest_fn(
+                                    &mut suggest_pop,
+                                    &mut suggestions,
+                                    &mut sug_selected,
+                                    &mut sug_hover,
+                                    &mut sug_navigated,
+                                );
+                                focus = Focus::Combo;
+                                need_main = true;
+                            } else {
+                                need_sug = true;
                             }
                         }
                         continue;
@@ -1714,6 +1748,8 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                                             &mut sug_hover,
                                             &mut sug_navigated,
                                         );
+                                        pending_run = true;
+                                        pending_admin = ctrl;
                                         need_main = true;
                                         continue;
                                     }
@@ -1765,6 +1801,8 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                                 Focus::Ok | Focus::Combo => {
                                     if !edit.text.trim().is_empty() {
                                         pending_run = true;
+                                        // Ctrl+Enter: run as administrator (pkexec).
+                                        pending_admin = ctrl;
                                     }
                                 }
                             }
@@ -2040,7 +2078,21 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                         frame_ext,
                     );
                 } else {
-                    match resolver::launch_result(&res, opts.dry_run) {
+                    let launch = if pending_admin {
+                        let dry = opts.dry_run
+                            || env::var("NFUA_RUN_DRYRUN").is_ok_and(|v| !v.is_empty());
+                        elevate::elevate(
+                            &res,
+                            env::var("DISPLAY").ok().as_deref(),
+                            env::var("XAUTHORITY").ok().as_deref(),
+                            nfua_common_rs::paths::in_automation(),
+                            dry,
+                        )
+                        .and_then(|r| resolver::launch_result(&r, opts.dry_run))
+                    } else {
+                        resolver::launch_result(&res, opts.dry_run)
+                    };
+                    match launch {
                         Ok(()) => {
                             config_store::add_history(&cmd_text);
                             running = false;
@@ -2111,11 +2163,16 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                 need_sug = false;
                 if let Some(ref mut s) = suggest_pop {
                     if s.visible {
+                        // Pressed feedback: the held row shows selected while the pointer stays on it.
+                        let shown_sel = match sug_pressed {
+                            Some(p) if sug_hover == Some(p) => Some(p),
+                            _ => sug_selected,
+                        };
                         ui::render_suggest(
                             &mut s.surf,
                             &mut text_engine,
                             &suggestions,
-                            sug_selected,
+                            shown_sel,
                             sug_hover,
                             &pal,
                             scale,

@@ -778,9 +778,45 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
+    /// Decode a wallpaper / preview image and shrink it to fit `max_side × max_side`.
+    ///
+    /// Raster formats (JPEG, PNG, WebP, BMP, GIF) go through the `image` crate, sniffing the
+    /// content first so a mislabelled extension still decodes; SVG goes through the shared icon
+    /// loader. Returns `None` for unreadable or fully transparent files.
     pub fn decode_file(path: &str, max_side: u32) -> Option<Self> {
-        let pm = icon_loader::decode_icon_file(Path::new(path), max_side)?;
-        Self::from_icon_pixmap(pm)
+        let p = Path::new(path);
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "svg" || ext == "svgz" {
+            let pm = icon_loader::decode_icon_file(p, max_side)?;
+            return Self::from_icon_pixmap(pm);
+        }
+        let bytes = std::fs::read(p).ok()?;
+        Self::decode_bytes(&bytes, max_side)
+    }
+
+    /// Decode raster image bytes (format sniffed from the content).
+    pub fn decode_bytes(bytes: &[u8], max_side: u32) -> Option<Self> {
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        let img = reader.decode().ok()?;
+        let side = max_side.max(1);
+        let img = if img.width() > side || img.height() > side {
+            img.thumbnail(side, side)
+        } else {
+            img
+        };
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        Self::from_icon_pixmap(IconPixmap {
+            w,
+            h,
+            rgba: rgba.into_raw(),
+        })
     }
 
     fn from_icon_pixmap(pm: IconPixmap) -> Option<Self> {
@@ -822,7 +858,10 @@ impl DecodedImage {
     }
 }
 
-/// Cache of decoded PNG wallpapers for backdrop and thumbnail previews.
+/// Longest side of a decoded wallpaper thumbnail.
+pub const THUMB_SIDE: u32 = 260;
+
+/// Cache of decoded wallpapers (JPEG / PNG / WebP / SVG) for backdrop and thumbnail previews.
 #[derive(Default)]
 pub struct WallpaperCache {
     decoded: HashMap<(String, u32), DecodedImage>,
@@ -990,6 +1029,23 @@ pub fn draw_step_hero_icon(surf: &mut ShmSurface, step_key: &str, r: Rect, color
             let sp_x = kr.x + (kr.w - sp_w) / 2;
             let sp_y = ky1 + kh + px(3.0).round() as i32;
             surf.fill_rect(sp_x, sp_y, sp_w, px(2.8).round() as i32, color);
+        }
+        "system" => {
+            // Monitor outline + stand, with a small power symbol on the screen
+            let x0 = r.x as f32 + px(4.0);
+            let y0 = r.y as f32 + px(6.0);
+            let x1 = r.x as f32 + px(36.0);
+            let y1 = r.y as f32 + px(28.0);
+            draw_line(surf, x0, y0, x1, y0, lw, color, None);
+            draw_line(surf, x0, y1, x1, y1, lw, color, None);
+            draw_line(surf, x0, y0, x0, y1, lw, color, None);
+            draw_line(surf, x1, y0, x1, y1, lw, color, None);
+            let cx = r.x as f32 + px(20.0);
+            draw_line(surf, cx, y1, cx, r.y as f32 + px(34.0), lw, color, None);
+            draw_line(surf, cx - px(7.0), r.y as f32 + px(34.0), cx + px(7.0), r.y as f32 + px(34.0), lw, color, None);
+            let pcy = (y0 + y1) * 0.5 + px(1.0);
+            stroke_circle(surf, cx, pcy, px(5.5), lw * 0.85, color, None);
+            draw_line(surf, cx, pcy - px(8.0), cx, pcy - px(1.5), lw * 0.85, color, None);
         }
         "look" => {
             // Paint brush silhouette (matching shot_py_look_dark.png)
@@ -1816,7 +1872,7 @@ pub fn draw_wallpaper_card(
     draw_modern_card(surf, r, Some(bg), Some((bcol, bw)), pal, s, clip);
 
     let tr = Rect::new(r.x + px(5.0), r.y + px(5.0), r.w - px(10.0), px(48.0));
-    if let Some(img) = wp_cache.get_cached(wp_path, 260) {
+    if let Some(img) = wp_cache.get_cached(wp_path, THUMB_SIDE) {
         blit_image_cover(surf, img, tr, pxf(5.0), None, clip);
     } else {
         fill_round_rect(surf, tr, pxf(5.0), pal.stage, None, clip);

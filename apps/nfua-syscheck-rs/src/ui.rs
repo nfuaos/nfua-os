@@ -46,29 +46,45 @@ use x11rb::protocol::xproto::{ConnectionExt, EventMask};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
-const TABS: [&str; 5] = [
+#[path = "stress_ui.rs"]
+mod stress_ui;
+#[path = "checkup_ui.rs"]
+mod checkup_ui;
+
+const TABS: [&str; 7] = [
     "Processes, GPU & Gaming",
     "Graphics, Display & Video",
     "Audio & Network",
     "Storage, Memory & Packages",
     "Shell Integrity & Export",
+    "Stress & Stability",
+    "Full PC Checkup",
 ];
 
-const TAB_HEADINGS: [&str; 5] = [
+const TAB_HEADINGS: [&str; 7] = [
     "Processes, GPU & Gaming",
     "Graphics, Display & Video",
     "Audio & Network",
     "Storage, Memory & Packages",
     "Shell Integrity & Support Export",
+    "Stress & Stability Lab",
+    "1-Click Full PC Checkup",
 ];
 
-const TAB_SLOTS: [&str; 5] = [
+const TAB_SLOTS: [&str; 7] = [
     "symbol.diagnostic",
     "symbol.monitor",
     "symbol.network",
     "symbol.backup",
     "symbol.shield",
+    "symbol.stress",
+    "symbol.checkup",
 ];
+
+/// Index of the Stress & Stability tab (same value as `crate::STRESS_TAB`).
+const STRESS_TAB: usize = crate::STRESS_TAB;
+/// Index of the Full PC Checkup tab (same value as `crate::CHECKUP_TAB`).
+const CHECKUP_TAB: usize = crate::CHECKUP_TAB;
 
 const WATCHDOG_MODES: [(&str, &str); 2] = [
     ("notify", "Notify in Action Center (default, safest)"),
@@ -306,6 +322,13 @@ enum HitId {
     CopyReport,
     SaveReport,
     PageScrollbar,
+    StressMode(usize),
+    StressDur(usize),
+    StressOpt(usize),
+    StressStartStop,
+    CheckupRun,
+    CheckupMode(bool),
+    CheckupOpen(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -339,6 +362,11 @@ enum WorkerMsg {
     RamProgress(usize, usize),
     RamDone(QuickRamTestResult),
     ActionDone(String, ActionResult),
+    /// The stress supervisor took a sample (or finished).
+    StressTick,
+    /// Full PC Checkup progress.
+    Checkup(crate::checkup::Event),
+    CheckupDone(Box<crate::checkup::Report>),
 }
 
 // ---------------------------------------------------------------------------
@@ -1290,6 +1318,8 @@ fn draw_nav_icon(
                 color,
             );
         }
+        STRESS_TAB => stress_ui::draw_mode_glyph(surf, 3, x, y, size, color),
+        CHECKUP_TAB => checkup_ui::draw_glyph(surf, x, y, size, color),
         _ => {
             let pts = [
                 (0.50, 0.10),
@@ -1460,7 +1490,7 @@ struct AppState {
     doctor_log: Vec<String>,
     history_text: String,
     watchdog_combo_open: bool,
-    scroll_y: [i32; 5],
+    scroll_y: [i32; TABS.len()],
     filtered_scroll_y: i32,
     content_h: i32,
     viewport_y0: i32,
@@ -1471,6 +1501,8 @@ struct AppState {
     hits: Vec<HitZone>,
     combo_rect: Rect,
     closing: bool,
+    stress: stress_ui::StressUi,
+    checkup: checkup_ui::CheckupUi,
 }
 
 impl AppState {
@@ -1510,7 +1542,7 @@ impl AppState {
             doctor_log: Vec::new(),
             history_text: "Recent watchdog/cleanup history: none yet.".into(),
             watchdog_combo_open: false,
-            scroll_y: [0; 5],
+            scroll_y: [0; TABS.len()],
             filtered_scroll_y: 0,
             content_h: 0,
             viewport_y0: 0,
@@ -1521,6 +1553,8 @@ impl AppState {
             hits: Vec::new(),
             combo_rect: Rect::default(),
             closing: false,
+            stress: stress_ui::StressUi::new(safety::gate(false).is_some()),
+            checkup: checkup_ui::CheckupUi::new(safety::gate(false).is_some()),
         };
         s.refresh_history_label();
         s
@@ -1541,6 +1575,20 @@ impl AppState {
         } else {
             self.filtered_scroll_y = clamped;
         }
+    }
+
+    /// Switch tabs; leaving the Stress tab stops a running test (its threads are joined on
+    /// the supervisor's final tick).
+    fn set_tab(&mut self, idx: usize) {
+        let idx = idx.min(TABS.len() - 1);
+        if idx != STRESS_TAB && self.stress.running() {
+            self.stress
+                .request_stop("Stopped: left the Stress & Stability tab");
+        }
+        if idx != CHECKUP_TAB && self.checkup.running() {
+            self.checkup.request_stop();
+        }
+        self.active_tab = idx;
     }
 
     fn watchdog_enabled(&self) -> bool {
@@ -4827,6 +4875,38 @@ fn render_frame(
                 );
                 y += c2_h + gap;
             }
+            CHECKUP_TAB => {
+                y += checkup_ui::draw_checkup_tab(
+                    surf,
+                    text,
+                    &pal,
+                    scale,
+                    &mut state.hits,
+                    state.hover_hit,
+                    &state.checkup,
+                    content_x,
+                    y,
+                    content_w,
+                    vp_y0,
+                    vp_y1,
+                ) + gap;
+            }
+            STRESS_TAB => {
+                y += stress_ui::draw_stress_tab(
+                    surf,
+                    text,
+                    &pal,
+                    scale,
+                    &mut state.hits,
+                    state.hover_hit,
+                    &state.stress,
+                    content_x,
+                    y,
+                    content_w,
+                    vp_y0,
+                    vp_y1,
+                ) + gap;
+            }
             _ => {
                 // Card 1: Shell Health (`nfua-shell --doctor`) & Failed Units
                 let sev10 = diag_items[10].severity;
@@ -5429,7 +5509,13 @@ fn render_frame(
             fg,
         );
         // Live per-tab status dot on right edge of sidebar item
-        let tsev = tab_severity(&diag_items, idx);
+        let tsev = if idx == STRESS_TAB {
+            state.stress.nav_severity()
+        } else if idx == CHECKUP_TAB {
+            state.checkup.nav_severity()
+        } else {
+            tab_severity(&diag_items, idx)
+        };
         let dcol = pal.severity_dot(tsev);
         fill_rounded_rect(
             surf,
@@ -5473,6 +5559,26 @@ fn render_frame(
         0,
         win_h,
     );
+}
+
+/// Screenshot mode: grow the surface to the whole page height, render, save, restore.
+fn shot_full_page(
+    conn: &RustConnection,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    state: &mut AppState,
+    scale: f32,
+    path: &Path,
+) {
+    let (w, h) = (surf.width(), surf.height());
+    state.set_current_scroll(0);
+    render_frame(surf, text, icons, state, scale);
+    let full_h = ((state.viewport_y0 + state.content_h) as u32).max(h);
+    surf.ensure_size(conn, w, full_h);
+    render_frame(surf, text, icons, state, scale);
+    let _ = surf.save_png(path);
+    surf.ensure_size(conn, w, h);
 }
 
 fn hit_test(hits: &[HitZone], x: i32, y: i32) -> Option<HitId> {
@@ -5680,6 +5786,9 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                     state.ram_prog_cur = cur;
                     state.ram_prog_max = tot.max(1);
                 }
+                WorkerMsg::StressTick => state.stress.tick(),
+                WorkerMsg::Checkup(ev) => state.checkup.on_event(ev),
+                WorkerMsg::CheckupDone(rep) => state.checkup.on_finished(*rep),
                 WorkerMsg::RamDone(res) => {
                     state.ram_running = false;
                     state.ram_test_text = res.message;
@@ -5734,6 +5843,28 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                     let out_png = dir.join(format!("rs_{mode_tag}_tab{tab}.png"));
                     let _ = surf.save_png(&out_png);
                 }
+                // Stress tab: full-page idle view, then a real (sandbox-capped when gated)
+                // CPU run captured mid-run, then its final result.
+                state.set_tab(STRESS_TAB);
+                let full = |surf: &mut ShmSurface, text: &mut TextEngine, icons: &mut IconLoader, state: &mut AppState, name: String| {
+                    shot_full_page(&conn, surf, text, icons, state, scale, &dir.join(name));
+                };
+                full(&mut surf, &mut text, &mut icons, &mut state, format!("rs_{mode_tag}_stress_idle.png"));
+                state.stress.start(None);
+                let t0 = Instant::now();
+                while state.stress.running() && t0.elapsed() < Duration::from_millis(2600) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    state.stress.tick();
+                }
+                full(&mut surf, &mut text, &mut icons, &mut state, format!("rs_{mode_tag}_stress_running.png"));
+                state.stress.shutdown("Stopped by user");
+                full(&mut surf, &mut text, &mut icons, &mut state, format!("rs_{mode_tag}_stress_done.png"));
+                // Full PC Checkup: idle view, then a real (sandbox-capped when gated) quick run.
+                state.set_tab(CHECKUP_TAB);
+                full(&mut surf, &mut text, &mut icons, &mut state, format!("rs_{mode_tag}_checkup_idle.png"));
+                state.checkup.quick = true;
+                state.checkup.run_blocking();
+                full(&mut surf, &mut text, &mut icons, &mut state, format!("rs_{mode_tag}_checkup_done.png"));
                 break;
             }
         }
@@ -5914,6 +6045,36 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                         state.hover_hit = hit_test(&state.hits, br.event_x as i32, br.event_y as i32);
                         dirty = true;
                     }
+                    // Stress controls fire on release over the control they were pressed
+                    // on; releasing anywhere else cancels (drag-off).
+                    if let Some(pressed) = state.stress.pressed.take() {
+                        let over = hit_test(&state.hits, br.event_x as i32, br.event_y as i32);
+                        if over == Some(pressed) && state.stress.click(pressed) {
+                            let tx2 = tx.clone();
+                            state.stress.start(Some(Box::new(move || {
+                                let _ = tx2.send(WorkerMsg::StressTick);
+                                wake_pipe(wake_wr);
+                            })));
+                        }
+                        dirty = true;
+                    }
+                    // Checkup controls: same press-and-release-on-the-same-control rule.
+                    if let Some(pressed) = state.checkup.pressed.take() {
+                        let over = hit_test(&state.hits, br.event_x as i32, br.event_y as i32);
+                        if over == Some(pressed) {
+                            match state.checkup.click(pressed) {
+                                checkup_ui::CheckupAction::Start => state.checkup.start(&tx, wake_wr),
+                                checkup_ui::CheckupAction::Open(crate::checkup::Jump::Tab(t)) => {
+                                    state.set_tab(t);
+                                }
+                                checkup_ui::CheckupAction::Open(crate::checkup::Jump::Settings(args)) => {
+                                    state.checkup.message = checkup_ui::open_settings(args).err();
+                                }
+                                checkup_ui::CheckupAction::None => {}
+                            }
+                        }
+                        dirty = true;
+                    }
                 }
                 Event::ButtonPress(bp) => {
                     if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
@@ -5946,7 +6107,13 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                             state.watchdog_combo_open = false;
                             dirty = true;
                         }
-                        if let Some(hid) = hit {
+                        if let Some(hid) = hit.filter(|h| stress_ui::is_mouseup_hit(*h)) {
+                            state.stress.pressed = Some(hid);
+                            dirty = true;
+                        } else if let Some(hid) = hit.filter(|h| checkup_ui::is_mouseup_hit(*h)) {
+                            state.checkup.pressed = Some(hid);
+                            dirty = true;
+                        } else if let Some(hid) = hit {
                             handle_click(
                                 hid,
                                 py,
@@ -5971,7 +6138,13 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                     let sym = pkeys.group0_keysym(kp.detail);
                     match sym {
                         XK_ESCAPE => {
-                            if state.watchdog_combo_open {
+                            if state.stress.running() {
+                                state.stress.request_stop("Stopped by user (Esc)");
+                                dirty = true;
+                            } else if state.checkup.running() {
+                                state.checkup.request_stop();
+                                dirty = true;
+                            } else if state.watchdog_combo_open {
                                 state.watchdog_combo_open = false;
                                 dirty = true;
                             } else if state.filter_mode != FilterMode::All {
@@ -6000,9 +6173,11 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                                         "2-tier GPU VRAM health & Live Display Link / DSC telemetry",
                                         "Audio, Bluetooth & 4-step Network troubleshooter",
                                         "3-tier RAM diagnostics, storage & privacy-scrubbed Support Export",
+                                        "Stress & Stability Lab: CPU, RAM, GPU and combined power burn with thermal cutoffs",
                                     ],
                                     shortcuts: &[
-                                        ("1 – 5", "Switch diagnostic tab"),
+                                        ("1 – 6", "Switch diagnostic tab"),
+                                        ("Esc", "Stop a running stress test"),
                                         ("F5", "Run All Checks"),
                                         ("PgUp / PgDn", "Scroll page"),
                                         ("Esc", "Clear filter / close menu"),
@@ -6022,7 +6197,7 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                         }
                         XK_UP => {
                             if state.active_tab > 0 {
-                                state.active_tab -= 1;
+                                state.set_tab(state.active_tab - 1);
                                 state.filter_mode = FilterMode::All;
                                 state.watchdog_combo_open = false;
                                 dirty = true;
@@ -6030,14 +6205,14 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                         }
                         XK_DOWN => {
                             if state.active_tab + 1 < TABS.len() {
-                                state.active_tab += 1;
+                                state.set_tab(state.active_tab + 1);
                                 state.filter_mode = FilterMode::All;
                                 state.watchdog_combo_open = false;
                                 dirty = true;
                             }
                         }
                         XK_TAB => {
-                            state.active_tab = (state.active_tab + 1) % TABS.len();
+                            state.set_tab((state.active_tab + 1) % TABS.len());
                             state.filter_mode = FilterMode::All;
                             state.watchdog_combo_open = false;
                             dirty = true;
@@ -6060,8 +6235,8 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                                 dirty = true;
                             }
                         }
-                        0x0031..=0x0035 => {
-                            state.active_tab = (sym - 0x0031) as usize;
+                        0x0031..=0x0036 => {
+                            state.set_tab((sym - 0x0031) as usize);
                             state.filter_mode = FilterMode::All;
                             state.watchdog_combo_open = false;
                             dirty = true;
@@ -6155,6 +6330,9 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
         }
     }
     SIG_PIPE_W.store(-1, Ordering::Relaxed);
+    // Never leave a burn thread behind: stop and join before the window goes away.
+    state.stress.shutdown("Stopped: window closed");
+    state.checkup.shutdown();
 
     // Persist outer window geometry cleanly on exit (zero drift at 200% HiDPI)
     if shot_dir.is_none() {
@@ -6199,7 +6377,7 @@ fn handle_click(
     };
     match hit {
         HitId::Tab(idx) => {
-            state.active_tab = idx.min(TABS.len() - 1);
+            state.set_tab(idx);
             state.filter_mode = FilterMode::All;
             state.watchdog_combo_open = false;
         }
@@ -6218,7 +6396,7 @@ fn handle_click(
             state.watchdog_combo_open = false;
         }
         HitId::OpenCheckTab(idx) => {
-            state.active_tab = idx.min(TABS.len() - 1);
+            state.set_tab(idx);
             state.filter_mode = FilterMode::All;
             state.scroll_y[state.active_tab] = 0;
             state.watchdog_combo_open = false;
@@ -6726,6 +6904,9 @@ fn handle_click(
                 ),
             }
         }
+        // Released-only controls (see the ButtonRelease handler).
+        HitId::StressMode(_) | HitId::StressDur(_) | HitId::StressOpt(_) | HitId::StressStartStop
+        | HitId::CheckupRun | HitId::CheckupMode(_) | HitId::CheckupOpen(_) => {}
         HitId::PageScrollbar => {
             let max_sc = (state.content_h - state.viewport_h).max(0);
             if max_sc > 0 && state.viewport_h > 0 {

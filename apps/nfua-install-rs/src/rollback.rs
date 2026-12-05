@@ -496,5 +496,7 @@ pub fn build_history_revert_request(entry: &AptHistoryEntry) -> Result<PlanReque
         deb: None,
         accept_remove: Vec::new(),
         accept_downgrade,
+        licence_accepted: false,
+        licence_ask_live: false,
     })
 }

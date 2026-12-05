@@ -117,6 +117,11 @@ impl Lab {
         fs::set_permissions(dir.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(dir.join("config/nfua/shell/theme.json"), r##"{"apps":"dark","shell":"dark"}"##).unwrap();
         fs::write(dir.join("config/nfua/shell/fonts.json"), r#"{"smoothing":"off"}"#).unwrap();
+        // Stand-in for the Shut Down box that Alt+F4 on the desktop starts: it only writes down its call.
+        let stand_in = dir.join("shutdown-dialog.sh");
+        let log = dir.join("shutdown-dialog.log");
+        fs::write(&stand_in, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display())).unwrap();
+        fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
         let n = DISPLAYS
             .into_iter()
             .find(|n| {
@@ -182,8 +187,16 @@ impl Lab {
             .env("XDG_RUNTIME_DIR", self.dir.join("run"))
             .env("NFUA_HARNESS", "1")
             .env("NFUA_SCALE_FACTOR", "2")
+            .env("NFUA_WM_SHUTDOWN_CMD", format!("{} --shutdown-dialog", self.dir.join("shutdown-dialog.sh").display()))
             .stdin(Stdio::null());
         c
+    }
+
+    /// Calls of the Shut Down box stand-in so far.
+    fn shutdown_dialog_calls(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.join("shutdown-dialog.log"))
+            .map(|t| t.lines().map(str::to_string).collect())
+            .unwrap_or_default()
     }
 
     fn cli(&self, args: &[&str]) -> Output {
@@ -1077,6 +1090,129 @@ fn dialogs_stay_above_their_parent() {
     until("focus on the parent", || lab.active() == parent);
 }
 
+/// Dialog transient for `parent` (`_NET_WM_WINDOW_TYPE_DIALOG`), mapped without a user time.
+fn file_dialog(lab: &Lab, parent: Window) -> Window {
+    let dialog = lab.typed(lab.a._NET_WM_WINDOW_TYPE_DIALOG, 0, 0, 600, 400);
+    lab.conn
+        .change_property32(PropMode::REPLACE, dialog, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[parent])
+        .unwrap();
+    lab.conn
+        .change_property32(PropMode::REPLACE, dialog, lab.a._NET_WM_USER_TIME, AtomEnum::CARDINAL, &[0])
+        .unwrap();
+    lab.title(dialog, "Open file");
+    lab.map_managed(dialog);
+    dialog
+}
+
+#[test]
+fn file_dialog_maps_above_its_maximized_parent_and_takes_the_focus() {
+    let lab = Lab::new("file-dialog");
+    let other = lab.normal(600, 400, 800, 600);
+    let browser = lab.normal(400, 300, 1200, 800);
+    lab.change_state(browser, 1, lab.a._NET_WM_STATE_MAXIMIZED_HORZ, lab.a._NET_WM_STATE_MAXIMIZED_VERT);
+    lab.message(browser, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    assert_eq!(lab.active(), browser);
+
+    // The active window's dialog takes the focus even with a zero user time.
+    let dialog = file_dialog(&lab, browser);
+    assert!(lab.viewable(dialog));
+    assert_eq!(lab.real_stack(&[other, browser, dialog]), [other, browser, dialog]);
+    until("focus on the dialog", || lab.active() == dialog);
+    // Clicking the browser keeps its dialog on top.
+    lab.click(200, 1000);
+    assert_eq!(lab.real_stack(&[other, browser, dialog]), [other, browser, dialog]);
+}
+
+#[test]
+fn dialog_with_a_gone_unmanaged_or_minimized_parent_still_shows() {
+    let lab = Lab::new("orphan-dialog");
+    let browser = lab.normal(400, 300, 1200, 800);
+    lab.message(browser, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+
+    // WM_TRANSIENT_FOR names a window that no longer exists.
+    let gone = lab.raw_window(0, 0, 10, 10);
+    lab.conn.destroy_window(gone).unwrap();
+    let orphan = file_dialog(&lab, gone);
+    assert!(lab.viewable(orphan));
+    assert_eq!(lab.prop32(orphan, lab.a._NET_WM_DESKTOP), [0], "on the current desktop");
+    assert_eq!(lab.real_stack(&[browser, orphan]), [browser, orphan]);
+    lab.conn.destroy_window(orphan).unwrap();
+    lab.settle();
+
+    // ... or one that was never mapped (an unmanaged group leader).
+    let leader = lab.raw_window(0, 0, 10, 10);
+    let led = file_dialog(&lab, leader);
+    assert!(lab.viewable(led));
+    assert_eq!(lab.real_stack(&[browser, led]), [browser, led]);
+    lab.conn.destroy_window(led).unwrap();
+    lab.settle();
+
+    // A minimized parent comes back with its new dialog right above it.
+    lab.message(browser, lab.a.WM_CHANGE_STATE, [3, 0, 0, 0, 0]);
+    assert!(!lab.viewable(browser));
+    let dialog = file_dialog(&lab, browser);
+    assert!(lab.viewable(dialog) && lab.viewable(browser));
+    assert!(!lab.states(browser).contains(&lab.a._NET_WM_STATE_HIDDEN));
+    assert_eq!(lab.real_stack(&[browser, dialog]), [browser, dialog]);
+}
+
+#[test]
+fn alt_drag_moves_a_windowed_borderless_game() {
+    const ALT_L: u32 = 0xffe9;
+    let lab = Lab::new("alt-drag");
+    let other = lab.normal(2600, 200, 800, 600);
+    // Windowed borderless game: motif decorations = 0, USPosition, smaller than the monitor.
+    let game = lab.raw_window(400, 300, 1600, 900);
+    lab.user_position(game, 400, 300);
+    let m = lab.a._MOTIF_WM_HINTS;
+    lab.conn.change_property32(PropMode::REPLACE, game, m, m, &[2, 0, 0, 0, 0]).unwrap();
+    lab.map_managed(game);
+    assert_eq!(lab.extents(game), [0, 0, 0, 0]);
+    assert_eq!(lab.outer(game), (400, 300, 1600, 900));
+    assert!(!lab.states(game).contains(&lab.a._NET_WM_STATE_FULLSCREEN));
+    lab.message(other, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+
+    // A plain drag inside the game is the game's own business.
+    lab.drag((1200, 700), (1300, 800));
+    assert_eq!(lab.outer(game), (400, 300, 1600, 900));
+
+    // Alt + left drag moves it, raises it and gives it the focus.
+    lab.key(ALT_L, true);
+    lab.drag((1200, 700), (1600, 900));
+    lab.key(ALT_L, false);
+    lab.settle();
+    assert_eq!(lab.outer(game), (800, 500, 1600, 900));
+    assert_eq!(lab.active(), game);
+    // Never locked into the fullscreen layer: a normal window activated later covers it.
+    lab.message(other, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    assert_eq!(lab.real_stack(&[game, other]), [game, other]);
+
+    // A fullscreen game keeps Alt + click for itself.
+    lab.change_state(game, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    assert_eq!(lab.outer(game), (0, 0, 3840, 2160));
+    lab.events();
+    lab.key(ALT_L, true);
+    lab.drag((1200, 700), (1600, 900));
+    lab.key(ALT_L, false);
+    lab.settle();
+    assert_eq!(lab.outer(game), (0, 0, 3840, 2160));
+    let got_press = lab.events().iter().any(|e| matches!(e, Event::ButtonPress(b) if b.event == game));
+    assert!(got_press, "the replayed Alt + click reaches the game");
+}
+
+#[test]
+fn alt_drag_can_be_switched_off() {
+    const ALT_L: u32 = 0xffe9;
+    let lab = Lab::with("alt-drag-off", serde_json::json!({"alt_drag": false}));
+    let win = lab.normal(400, 300, 800, 600);
+    let before = lab.outer(win);
+    lab.key(ALT_L, true);
+    lab.drag((800, 600), (1000, 700));
+    lab.key(ALT_L, false);
+    lab.settle();
+    assert_eq!(lab.outer(win), before);
+}
+
 // -------------------------------------------------------------------------------------------------
 // Minimize, desktops, focus models
 // -------------------------------------------------------------------------------------------------
@@ -1442,8 +1578,16 @@ fn settings_and_theme_apply_live() {
     fs::write(&theme, r#"{"apps":"light","shell":"dark"}"#).unwrap();
     until("the light title bar", || lab.pixel(900, 304) == 0xffffff);
     fs::write(&theme, r##"{"apps":"dark","ui_style":"modern","accent":"#38bdf8"}"##).unwrap();
+    // Modern: the deep title bar and a strong neutral border; the accent only with accent surfaces.
+    until("the deep modern title bar", || lab.pixel(900, 304) == 0x0d1420);
+    assert_eq!(lab.pixel(400, 300), 0x4a5772, "no accent on the border by default");
+    lab.frames_config(serde_json::json!({"accent_border": true}));
     until("the neon border", || lab.pixel(400, 300) == 0x38bdf8);
-    assert_eq!(lab.pixel(900, 304), 0x0c0e13);
+    assert_ne!(lab.pixel(900, 304), 0x0d1420, "a faint accent tint on the active title bar");
+    // Classic again: pixel for pixel what it always was.
+    fs::write(&theme, r#"{"apps":"dark","shell":"dark"}"#).unwrap();
+    until("the classic title bar", || lab.pixel(900, 304) == 0x000000);
+    assert_eq!(lab.pixel(400, 300), 0x4c4e51);
 }
 
 #[test]
@@ -1456,7 +1600,7 @@ fn command_line_contract() {
     assert_eq!(text(&["--version"]), (Some(0), "nfua-wm 0.1.0\n".to_string()));
     let keys = text(&["--keys"]).1;
     for k in ["focus_mode", "titlebar_height", "selective_composite_classes", "selective_composite_auto",
-        "selective_composite_backend", "workspaces", "edge_snap", "edge_magnet_px", "window_memory", "key_bindings", "raw_input_hooks"] {
+        "selective_composite_backend", "workspaces", "edge_snap", "edge_magnet_px", "window_memory", "alt_drag", "key_bindings", "raw_input_hooks"] {
         assert!(keys.contains(k));
     }
     assert_eq!(lab.status()["running"], false);
@@ -1468,4 +1612,117 @@ fn command_line_contract() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("private display"));
     let owner = lab.conn.get_selection_owner(lab.a.WM_S0).unwrap().reply().unwrap().owner;
     assert_eq!(owner, x11rb::NONE);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Frame look: rounded corners, buttons on the left, live reload
+// -------------------------------------------------------------------------------------------------
+
+impl Lab {
+    /// The frames settings Welcome, Personalization and Settings write.
+    fn frames_config(&self, v: Value) {
+        fs::create_dir_all(self.dir.join("config/nfua/frames")).unwrap();
+        let tmp = self.dir.join("config/nfua/frames/config.json.tmp");
+        fs::write(&tmp, v.to_string()).unwrap();
+        fs::rename(&tmp, self.dir.join("config/nfua/frames/config.json")).unwrap();
+    }
+
+    /// Bounding shape of a window as rectangles (one covering rectangle when it has none).
+    fn bounding(&self, win: Window) -> Vec<(i32, i32, i32, i32)> {
+        use x11rb::protocol::shape::{self, SK};
+        let r = shape::get_rectangles(&self.conn, win, SK::BOUNDING).unwrap().reply().unwrap();
+        r.rectangles.iter().map(|q| (q.x.into(), q.y.into(), q.width.into(), q.height.into())).collect()
+    }
+
+    fn rounded(&self, win: Window) -> Option<i64> {
+        let st = self.status();
+        let c = st["clients"].as_array().unwrap().iter().find(|c| c["window"] == win).cloned().unwrap();
+        c["rounded"].as_i64()
+    }
+}
+
+#[test]
+fn frames_config_rounds_corners_moves_buttons_left_and_reloads_live() {
+    let mut lab = Lab::bare("look");
+    lab.frames_config(serde_json::json!({"button_side": "left", "corner_radius": 8}));
+    lab.start_wm(&[]);
+    let st = lab.status();
+    assert_eq!(st["frame_look"]["corner_radius"], 8);
+    assert_eq!(st["frame_look"]["corner_radius_px"], 16, "8 logical px at 200 %");
+    assert_eq!(st["frame_look"]["button_side"], "left");
+
+    let win = lab.normal(400, 300, 800, 600);
+    lab.settle();
+    let frame = lab.parent(win);
+    let (_, _, fw, fh) = lab.outer(win);
+    assert_eq!(lab.rounded(win), Some(16));
+    let shape = lab.bounding(frame);
+    assert!(shape.len() > 3, "scanline strips, not one rectangle: {shape:?}");
+    let covers = |x: i32, y: i32| shape.iter().any(|&(sx, sy, sw, sh)| x >= sx && x < sx + sw && y >= sy && y < sy + sh);
+    for (x, y) in [(0, 0), (fw - 1, 0), (0, fh - 1), (fw - 1, fh - 1)] {
+        assert!(!covers(x, y), "corner {x},{y} is cut");
+    }
+    assert!(covers(fw / 2, 0) && covers(0, fh / 2) && covers(fw / 2, fh / 2));
+    // Four border-coloured corner pieces sit above the client.
+    let kids = lab.conn.query_tree(frame).unwrap().reply().unwrap().children;
+    assert!(kids.len() >= 6, "title, client and four corner pieces: {kids:?}");
+    assert_eq!(kids.iter().filter(|&&k| lab.viewable(k)).count(), kids.len());
+
+    // On screen: behind the cut corner the root shows, on the curve the border colour (dark theme,
+    // active), inside it the title bar.
+    let (ox, oy, _, _) = lab.outer(win);
+    let backdrop = lab.pixel(5, 5);
+    assert_eq!(lab.pixel(ox, oy), backdrop, "nothing of the frame in the cut corner");
+    assert_eq!(lab.pixel(ox + fw - 1, oy + fh - 1), backdrop);
+    // Squircle corners (n = 4, r = 16, border 2): along the diagonal the border band lies between
+    // ~2.6 and ~4.2 px in from the corner, so pixel 3 sits on it; pixel 6 is already the inside.
+    assert_eq!(lab.pixel(ox + 3, oy + 3), 0x4c4e51, "the border follows the top curve");
+    assert_eq!(lab.pixel(ox + 3, oy + fh - 4), 0x4c4e51, "and the bottom one");
+    assert_eq!(lab.pixel(ox + fw - 4, oy + fh - 4), 0x4c4e51);
+    assert_ne!(lab.pixel(ox + 6, oy + 6), 0x4c4e51, "the squircle keeps the inner corner for the title bar");
+    assert_eq!(lab.pixel(ox + 400, oy + 1), 0x4c4e51, "straight top border");
+
+    // Buttons on the left: a click on the second one minimizes.
+    lab.click(ox + 2 + 92 + 30, oy + 30);
+    until("minimize from the left buttons", || !lab.viewable(win));
+    lab.change_state(win, 0, lab.a._NET_WM_STATE_HIDDEN, 0);
+    lab.message(win, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    until("shown again", || lab.viewable(win));
+
+    // Maximized: square again, restored: round again.
+    let (h, v) = (lab.a._NET_WM_STATE_MAXIMIZED_HORZ, lab.a._NET_WM_STATE_MAXIMIZED_VERT);
+    lab.change_state(win, 1, h, v);
+    lab.settle();
+    assert_eq!(lab.rounded(win), None);
+    assert_eq!(lab.bounding(frame), [(0, 0, 3840, 2160)], "maximized frames are plain rectangles");
+    lab.change_state(win, 0, h, v);
+    lab.settle();
+    assert_eq!(lab.rounded(win), Some(16));
+    // Fullscreen: square.
+    lab.change_state(win, 1, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    lab.settle();
+    assert_eq!(lab.rounded(win), None);
+    lab.change_state(win, 0, lab.a._NET_WM_STATE_FULLSCREEN, 0);
+    lab.settle();
+    assert_eq!(lab.rounded(win), Some(16));
+
+    // Any write to frames/config.json shows at once, without --reload.
+    lab.frames_config(serde_json::json!({"button_side": "right", "corner_radius": 0}));
+    until("the square, right-button look", || {
+        let st = lab.status();
+        st["frame_look"]["corner_radius"] == 0 && st["frame_look"]["button_side"] == "right"
+    });
+    lab.settle();
+    assert_eq!(lab.rounded(win), None);
+    let (_, _, fw, fh) = lab.outer(win);
+    assert_eq!(lab.bounding(frame), [(0, 0, fw, fh)], "the shape is reset to the plain rectangle");
+
+    // `--reload` reaches the running WM through the root window.
+    lab.frames_config(serde_json::json!({"corner_radius": 12}));
+    let out = lab.cli(&["--reload"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    until("the reloaded radius", || lab.status()["frame_look"]["corner_radius"] == 12);
+    lab.settle();
+    assert_eq!(lab.rounded(win), Some(24));
+    assert!(!lab.cli(&["--reload", "x"]).status.success());
 }

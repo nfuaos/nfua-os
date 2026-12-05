@@ -613,6 +613,8 @@ impl AutoScan {
             .unwrap_or(0.0);
         let young = (up - core::YOUNG_S) * sys::clk_tck();
 
+        let (allowlist, blocklist) = core::settings_game_lists();
+        let baseline = core::own_env_baseline();
         let mut new_known = HashMap::new();
         if let Ok(rd) = fs::read_dir("/proc") {
             for entry in rd.flatten() {
@@ -647,8 +649,17 @@ impl AutoScan {
                     .map(|s| String::from_utf8_lossy(s).into_owned())
                     .collect();
                 let env_b = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-                let is_g =
-                    (comm == "cs2" || core::is_game_env(&env_b)) && !core::is_game_helper(&comm, &argv);
+                let exe = fs::read_link(format!("/proc/{pid}/exe"))
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let is_g = core::detect_game(
+                    &comm,
+                    &argv,
+                    &exe,
+                    &env_b,
+                    (&allowlist, &blocklist),
+                    &baseline,
+                ) && !core::is_game_helper(&comm, &argv);
                 if is_g {
                     self.game.insert(pid);
                 } else {

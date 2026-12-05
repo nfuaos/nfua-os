@@ -830,6 +830,56 @@ fn safe_deb_filename(raw: &str) -> String {
     }
 }
 
+/// Abort a download that has delivered less than this many bytes per second for
+/// [`STALL_SECS`] (network dropped mid-download, captive portal, dead mirror) instead of
+/// hanging until the user gives up.
+pub(crate) const STALL_BYTES_PER_SEC: &str = "512";
+pub(crate) const STALL_SECS: &str = "60";
+
+/// Turn a failed `curl` run into a sentence a person can act on.
+///
+/// `what` names the thing being downloaded ("Google Chrome", "the Steam client"); `code` is
+/// curl's exit code and `detail` its last `curl: (N) ...` stderr line, if any.
+pub fn download_error_message(what: &str, code: Option<i32>, detail: &str) -> String {
+    let detail = detail.trim();
+    let detail = detail
+        .strip_prefix("curl:")
+        .map(|d| d.trim_start())
+        .map(|d| d.strip_prefix('(').and_then(|r| r.split_once(')')).map_or(d, |(_, rest)| rest.trim()))
+        .unwrap_or(detail);
+    let reason = match code {
+        Some(5 | 6) => "the server's address could not be looked up, so this PC looks offline. \
+                        Check the network connection (Wi-Fi or cable) and try again."
+            .to_string(),
+        Some(7) => "the server could not be reached. Check the network connection and try again; \
+                    if it keeps failing, the maker's server may be down for a while."
+            .to_string(),
+        Some(28) => "the connection timed out or stalled. Check the network connection and try again.".to_string(),
+        Some(18 | 52 | 55 | 56) => "the connection dropped during the download. Try again.".to_string(),
+        Some(35 | 51 | 58 | 59 | 60 | 77 | 83 | 90 | 91) => {
+            "a secure connection to the server could not be made. Check that the date and time \
+             are correct, then try again."
+                .to_string()
+        }
+        Some(22) => {
+            let http = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
+            format!(
+                "the server refused the download{http}. The file may have moved; try again later \
+                 or check App Installer for updates."
+            )
+        }
+        Some(23) => "the file could not be saved. Free some disk space and try again.".to_string(),
+        Some(47) => "the server redirected too many times. Try again later.".to_string(),
+        Some(63) => "the file is larger than expected and was not downloaded.".to_string(),
+        Some(c) => {
+            let d = if detail.is_empty() { String::new() } else { format!(": {detail}") };
+            format!("the download stopped (error {c}{d}). Check the network connection and try again.")
+        }
+        None => "the download was interrupted. Try again.".to_string(),
+    };
+    format!("{what} could not be downloaded: {reason}")
+}
+
 pub(crate) fn curl_fetch_text(
     url: &str,
     allowed_hosts: &[String],
@@ -866,12 +916,10 @@ pub(crate) fn curl_fetch_text(
         .output()
         .map_err(|e| format!("Could not run curl: {e}"))?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("Could not fetch metadata from {url}.")
-        } else {
-            err
-        });
+        let err = String::from_utf8_lossy(&out.stderr);
+        let last = err.lines().rev().find(|l| l.trim().starts_with("curl:")).unwrap_or("");
+        let host = extract_https_host(url).unwrap_or_else(|_| "the server".to_string());
+        return Err(download_error_message(&format!("Release information from {host}"), out.status.code(), last));
     }
     if out.stdout.len() as u64 > max_bytes {
         return Err("Metadata response exceeded safety size limit.".to_string());
@@ -1027,6 +1075,10 @@ where
             "5",
             "--connect-timeout",
             "20",
+            "--speed-limit",
+            STALL_BYTES_PER_SEC,
+            "--speed-time",
+            STALL_SECS,
             "--max-filesize",
             &MAX_DEB_BYTES.to_string(),
             "-A",
@@ -1133,11 +1185,7 @@ where
 
     if !status.success() {
         let _ = fs::remove_dir_all(&temp_dir);
-        return Err(if last_err.is_empty() {
-            format!("Download of {app_title} failed (curl exited with {status}).")
-        } else {
-            last_err
-        });
+        return Err(download_error_message(app_title, status.code(), &last_err));
     }
 
     // Verify final effective redirect URL stayed strictly HTTPS on allowed hosts
@@ -1274,6 +1322,8 @@ pub enum HelperSignal {
         text: String,
     },
     Output(String),
+    /// A package asks something while it is set up (`questions` = the helper's JSON list).
+    Question { qid: String, questions: String },
 }
 
 /// Parse one GVariant tuple item list from `gdbus monitor` (single-quoted strings and numbers).
@@ -1299,6 +1349,15 @@ fn parse_gvariant_args(inner: &str) -> Vec<String> {
                         b'n' => s.push('\n'),
                         b't' => s.push('\t'),
                         b'r' => s.push('\r'),
+                        b'u' if i + 5 <= bytes.len() && inner.is_char_boundary(i + 5) => {
+                            match u32::from_str_radix(&inner[i + 1..i + 5], 16).ok().and_then(char::from_u32) {
+                                Some(c) => {
+                                    s.push(c);
+                                    i += 4;
+                                }
+                                None => s.push('u'),
+                            }
+                        }
                         other => s.push(other as char),
                     }
                     i += 1;
@@ -1358,6 +1417,10 @@ pub fn parse_gdbus_signal_line(line: &str, expected_token: &str) -> Option<Helpe
             })
         }
         "Output" if args.len() >= 2 => Some(HelperSignal::Output(args[1].clone())),
+        "Question" if args.len() >= 3 => Some(HelperSignal::Question {
+            qid: args[1].clone(),
+            questions: args[2].clone(),
+        }),
         _ => None,
     }
 }
@@ -1503,6 +1566,35 @@ where
     Ok(json!({"ok": true, "raw": stdout.trim()}))
 }
 
+/// Answer a `Question` of a running job (`answers` = JSON object of question name to value).
+pub fn answer_helper_question(token: &str, qid: &str, answers: &str) -> bool {
+    if token.is_empty() || aptplan::automation_refusal().is_some() || !helper_installed() {
+        return false;
+    }
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--system",
+            "--timeout",
+            "30",
+            "--dest",
+            BUS_NAME,
+            "--object-path",
+            OBJ_PATH,
+            "--method",
+            &format!("{IFACE}.Answer"),
+            token,
+            qid,
+            answers,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("true"))
+        .unwrap_or(false)
+}
+
 /// Request cancellation of an in-flight `io.github.nfuaos.Install1` job by token.
 pub fn cancel_helper_job(token: &str) -> bool {
     if token.is_empty() || aptplan::automation_refusal().is_some() || !helper_installed() {
@@ -1546,5 +1638,40 @@ pub fn translate_dbus_error(raw: &str) -> String {
         "The system helper reported an unexpected error.".to_string()
     } else {
         raw.to_string()
+    }
+}
+
+#[cfg(test)]
+mod download_error_tests {
+    use super::download_error_message;
+
+    #[test]
+    fn offline_and_network_failures_say_what_to_do() {
+        let m = download_error_message("Google Chrome", Some(6), "curl: (6) Could not resolve host: dl.google.com");
+        assert!(m.starts_with("Google Chrome could not be downloaded:"), "{m}");
+        assert!(m.contains("offline") && m.contains("network connection"), "{m}");
+        assert!(!m.contains("curl"), "no tool jargon: {m}");
+
+        let m = download_error_message("The Steam client", Some(7), "");
+        assert!(m.contains("could not be reached") && m.contains("try again"), "{m}");
+        assert!(download_error_message("Discord", Some(28), "").contains("timed out or stalled"));
+        assert!(download_error_message("Discord", Some(56), "").contains("dropped"));
+        assert!(download_error_message("Discord", Some(60), "").contains("date and time"));
+        assert!(download_error_message("Discord", Some(23), "").contains("disk space"));
+        assert!(download_error_message("Discord", None, "").contains("interrupted"));
+    }
+
+    #[test]
+    fn server_errors_keep_the_useful_part_of_the_detail() {
+        let m = download_error_message(
+            "Epic Games Store",
+            Some(22),
+            "curl: (22) The requested URL returned error: 404",
+        );
+        assert!(m.contains("(The requested URL returned error: 404)"), "{m}");
+        assert!(m.contains("try again later"), "{m}");
+        let m = download_error_message("OBS Studio", Some(92), "curl: (92) HTTP/2 stream 1 was not closed cleanly");
+        assert!(m.contains("error 92: HTTP/2 stream 1 was not closed cleanly"), "{m}");
+        assert!(!m.contains("curl:"), "{m}");
     }
 }

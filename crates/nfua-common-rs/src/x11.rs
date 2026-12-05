@@ -299,12 +299,19 @@ pub fn primary_monitor<C: Connection>(
 }
 
 fn parse_first_scale_number(text: &str) -> Option<f64> {
-    for token in text.split([';', ',', ' ', '\t']) {
+    // Split on `;` and whitespace only — never `,`, because non-English locales (e.g. uk_UA, de_DE)
+    // can produce comma decimal separators like `1,5;1,5`.
+    for token in text.split([';', ' ', '\t']) {
         if token.is_empty() {
             continue;
         }
         let val_str = token.rsplit_once('=').map(|(_, v)| v).unwrap_or(token);
-        if let Ok(v) = val_str.parse::<f64>() {
+        let normalized = if val_str.contains(',') && !val_str.contains('.') {
+            std::borrow::Cow::Owned(val_str.replace(',', "."))
+        } else {
+            std::borrow::Cow::Borrowed(val_str)
+        };
+        if let Ok(v) = normalized.parse::<f64>() {
             if v.is_finite() && v > 0.0 {
                 return Some(v);
             }

@@ -1,10 +1,13 @@
-//! `io.github.nfuaos.ChargeLimit1`: how far the battery is charged.
+//! `io.github.nfuaos.ChargeLimit1`: how far the battery is charged, and the other laptop controls of
+//! the Settings Laptop page (fan profile, CPU power limit, the Intel display self-refresh fix and the
+//! vendor driver switches).
 //!
-//! The value goes to the kernel's own files, is read back, and is kept for the boot unit that sets it
-//! again at every start (the kernel forgets it).
+//! The charge limit goes to the kernel's own files, is read back, and is kept for the boot unit that
+//! sets it again at every start (the kernel forgets it). Every laptop change reuses the same polkit
+//! action, so no new D-Bus or polkit file is needed.
 
-use super::{args, method, not_supported, Access, Info, Method, Prepared, Reply, Service};
-use crate::error::{HelperError, Result};
+use super::{args, method, Access, Info, Method, Prepared, Reply, Service};
+use crate::error::{HelperError, Kind as ErrorKind, Result};
 use crate::runner::{Runner, Tool};
 use crate::{safety, store, Config};
 use serde_json::{json, Value};
@@ -13,11 +16,16 @@ use std::sync::Arc;
 use zbus::message::Body;
 
 const ACTION: &str = "io.github.nfuaos.chargelimit.set-limit";
-const SERVICE_VERSION: &str = "1.2";
+const SERVICE_VERSION: &str = "1.3";
 
 const METHODS: &[Method] = &[
     method("GetInfo", &[], &[("info", "s")]),
     method("SetChargeLimit", &[("percent", "u")], &[("result", "s")]),
+    method("GetLaptopInfo", &[], &[("info", "s")]),
+    method("SetCpuPowerUnlock", &[("enabled", "b")], &[("result", "s")]),
+    method("SetFanProfile", &[("mode", "s")], &[("result", "s")]),
+    method("SetIntelPsrFix", &[("disabled", "b")], &[("result", "s")]),
+    method("SetLaptopExtra", &[("key", "s"), ("enabled", "b")], &[("result", "s")]),
 ];
 
 pub static INFO: Info = Info {
@@ -32,19 +40,61 @@ pub static INFO: Info = Info {
 
 const END: &str = "charge_control_end_threshold";
 const START: &str = "charge_control_start_threshold";
-/// The file of one laptop driver, used only without a standard one. It takes only two values.
+/// Vendor driver files, used only without a standard one.
+const LG_DIR: &str = "/sys/devices/platform/lg-laptop";
 const DRIVER_FILE: &str = "/sys/devices/platform/lg-laptop/battery_care_limit";
-const DRIVER_VALUES: &[u32] = &[80, 100];
+const IDEAPAD_DIR: &str = "/sys/bus/platform/drivers/ideapad_acpi";
+const ACER_DIR: &str = "/sys/bus/platform/drivers/acer-wmi";
+const HUAWEI_FILE: &str = "/sys/devices/platform/huawei-wmi/charge_control_thresholds";
+const NB_WMI_DIR: &str = "/sys/devices/platform/asus-nb-wmi";
 
 const UNIT_NAME: &str = "nfua-settings-charge-limit.service";
 const LOCAL_UNIT: &str = "/etc/systemd/system/nfua-settings-charge-limit.service";
 const PACKAGED_UNIT: &str = "/usr/lib/systemd/system/nfua-settings-charge-limit.service";
 const WANTS: &str = "/etc/systemd/system/multi-user.target.wants/nfua-settings-charge-limit.service";
 
+const RAPL_MMIO: &str = "/sys/class/powercap/intel-rapl-mmio:0";
+const RAPL_MSR: &str = "/sys/class/powercap/intel-rapl:0";
+const PL1: &str = "constraint_0_power_limit_uw";
+const PL1_MAX: &str = "constraint_0_max_power_uw";
+const CPU_STATE: &str = "/etc/nfua-settings/cpu-power-unlock";
+const CPU_UNIT_NAME: &str = "nfua-settings-cpu-power.service";
+const CPU_UNIT: &str = "/etc/systemd/system/nfua-settings-cpu-power.service";
+const THERMALD: &str = "thermald.service";
+const THERMALD_FILES: &[&str] = &[
+    "/usr/lib/systemd/system/thermald.service",
+    "/lib/systemd/system/thermald.service",
+    "/etc/systemd/system/thermald.service",
+    "/usr/sbin/thermald",
+];
+const WATTS_MIN: u32 = 15;
+const WATTS_MAX: u32 = 125;
+const WATTS_DEFAULT: u32 = 28;
+
+const FAN_STATE: &str = "/etc/nfua-settings/fan-profile";
+const PSR_CONF: &str = "/etc/modprobe.d/99-nfua-intel-no-psr.conf";
+const PSR_TEXT: &str = "# Managed by NFUA OS Settings: disable Intel Panel Self-Refresh to prevent display freezes.\noptions i915 enable_psr=0\n";
+const PSR_PARAM: &str = "/sys/module/i915/parameters/enable_psr";
+
+/// DMI chassis types of portable computers: portable, laptop, notebook, hand held, sub notebook,
+/// tablet, convertible, detachable.
+const PORTABLE_CHASSIS: &[u32] = &[8, 9, 10, 11, 14, 30, 31, 32];
+
+/// The vendor switches a caller may name.
+const EXTRA_KEYS: &[&str] = &["fn_lock", "usb_charge", "reader_mode"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
+    /// `charge_control_end_threshold` of the battery.
     Standard,
+    /// `lg-laptop/battery_care_limit`: 80 or 100.
     Driver,
+    /// `ideapad_acpi/*/conservation_mode`: 1 keeps the battery near 60 %.
+    Conservation,
+    /// `acer-wmi/*/health_mode`: 1 stops at 80 %.
+    Health,
+    /// `huawei-wmi/charge_control_thresholds`: `start end`.
+    Thresholds,
 }
 
 impl Kind {
@@ -52,10 +102,75 @@ impl Kind {
     fn name(self) -> &'static str {
         if self == Kind::Standard { "standard" } else { "vendor" }
     }
+
+    fn backend(self) -> &'static str {
+        match self {
+            Kind::Standard => "standard",
+            Kind::Driver => "lg-laptop",
+            Kind::Conservation => "ideapad-acpi",
+            Kind::Health => "acer-wmi",
+            Kind::Thresholds => "huawei-wmi",
+        }
+    }
+
+    /// The only values a switch-like driver takes; `None` = any value in 20 to 100.
+    fn values(self) -> Option<&'static [u32]> {
+        match self {
+            Kind::Standard | Kind::Thresholds => None,
+            Kind::Driver | Kind::Health => Some(&[80, 100]),
+            Kind::Conservation => Some(&[60, 100]),
+        }
+    }
+
+    fn choices(self) -> &'static [u32] {
+        match self {
+            Kind::Standard => &[100, 90, 80, 70, 60, 50],
+            Kind::Thresholds => &[100, 90, 80, 70, 60],
+            k => k.values().unwrap_or(&[]),
+        }
+    }
+
+    /// What goes into the file for `percent`.
+    fn encode(self, percent: u32) -> String {
+        match self {
+            Kind::Standard | Kind::Driver => format!("{percent}\n"),
+            Kind::Conservation => format!("{}\n", u8::from(percent < 100)),
+            Kind::Health => format!("{}\n", u8::from(percent < 100)),
+            Kind::Thresholds if percent >= 100 => "0 100\n".into(),
+            Kind::Thresholds => format!("{} {percent}\n", percent.saturating_sub(5)),
+        }
+    }
+
+    /// The limit a file's text stands for.
+    fn decode(self, text: &str) -> Option<u32> {
+        let t = text.trim();
+        match self {
+            Kind::Standard | Kind::Driver => t.parse().ok(),
+            Kind::Conservation => match t {
+                "1" => Some(60),
+                "0" => Some(100),
+                _ => None,
+            },
+            Kind::Health => match t {
+                "1" => Some(80),
+                "0" => Some(100),
+                _ => None,
+            },
+            Kind::Thresholds => t.split_whitespace().last()?.parse().ok().map(|n: u32| if n == 0 { 100 } else { n }),
+        }
+    }
+}
+
+fn text(p: &Path) -> Option<String> {
+    std::fs::read_to_string(p).ok().map(|t| t.trim().to_string())
 }
 
 fn number(p: &Path) -> Option<u32> {
-    std::fs::read_to_string(p).ok()?.trim().parse().ok()
+    text(p)?.parse().ok()
+}
+
+fn big(p: &Path) -> Option<u64> {
+    text(p)?.parse().ok()
 }
 
 fn put(p: &Path, n: u32) -> std::io::Result<()> {
@@ -64,6 +179,87 @@ fn put(p: &Path, n: u32) -> std::io::Result<()> {
 
 fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
+}
+
+/// The first entry of `dir` whose name starts with `prefix` and that has `file`.
+fn in_device(dir: &Path, prefix: &str, file: &str) -> Option<PathBuf> {
+    safety::list(dir)
+        .into_iter()
+        .filter(|d| d.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix)))
+        .map(|d| d.join(file))
+        .find(|f| f.is_file())
+}
+
+fn not_supported(what: &str) -> HelperError {
+    HelperError::new(ErrorKind::NotSupported, format!("{what}: nothing was changed"))
+}
+
+/// `low-power` -> `Low power`.
+fn nice(id: &str) -> String {
+    let t = id.replace(['-', '_'], " ");
+    let mut c = t.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FanKind {
+    VendorMode,
+    ThermalPolicy,
+    VpcMode,
+    Platform,
+    Pwm,
+}
+
+/// One detected fan backend.
+#[derive(Debug, Clone)]
+struct Fan {
+    kind: FanKind,
+    files: Vec<PathBuf>,
+    /// `(id, label, kernel value)`.
+    choices: Vec<(String, String, String)>,
+}
+
+impl Fan {
+    fn backend(&self) -> &'static str {
+        match self.kind {
+            FanKind::VendorMode => "lg-laptop",
+            FanKind::ThermalPolicy => "asus-wmi",
+            FanKind::VpcMode => "ideapad-acpi",
+            FanKind::Platform => "acpi-platform",
+            FanKind::Pwm => "hwmon-pwm",
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self.kind {
+            FanKind::VendorMode => "Vendor fan controller (lg-laptop)",
+            FanKind::ThermalPolicy => "Thermal policy (asus-nb-wmi)",
+            FanKind::VpcMode => "Fan mode (ideapad_acpi)",
+            FanKind::Platform => "ACPI platform profile",
+            FanKind::Pwm => "Fan boost (hwmon PWM)",
+        }
+    }
+
+    fn current(&self) -> String {
+        let raw = self.files.first().and_then(|f| text(f)).unwrap_or_default();
+        self.choices.iter().find(|c| c.2 == raw).map_or(raw, |c| c.0.clone())
+    }
+}
+
+fn table(t: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+    t.iter().map(|(i, l, v)| (i.to_string(), l.to_string(), v.to_string())).collect()
+}
+
+#[derive(Debug, Clone)]
+struct Cpu {
+    supported: bool,
+    mmio: Option<PathBuf>,
+    msr: Option<PathBuf>,
+    max_watts: u32,
+    pl1_uw: Option<u64>,
+    thermald_active: bool,
+    thermald_installed: bool,
+    unlocked: bool,
 }
 
 pub struct ChargeLimit {
@@ -76,21 +272,32 @@ impl ChargeLimit {
         Self { cfg, runner }
     }
 
-    fn find(&self) -> Option<(Kind, Vec<PathBuf>)> {
-        let is = |d: &Path, f: &str, v: &str| {
-            std::fs::read_to_string(d.join(f)).is_ok_and(|t| t.trim().eq_ignore_ascii_case(v))
-        };
-        let files: Vec<PathBuf> = safety::list(&self.cfg.path("/sys/class/power_supply"))
+    fn batteries(&self) -> Vec<PathBuf> {
+        let is = |d: &Path, f: &str, v: &str| text(&d.join(f)).is_some_and(|t| t.eq_ignore_ascii_case(v));
+        safety::list(&self.cfg.path("/sys/class/power_supply"))
             .into_iter()
             .filter(|d| is(d, "type", "Battery") && !is(d, "scope", "Device"))
-            .map(|d| d.join(END))
-            .filter(|f| f.is_file())
-            .collect();
+            .collect()
+    }
+
+    fn find(&self) -> Option<(Kind, Vec<PathBuf>)> {
+        let files: Vec<PathBuf> =
+            self.batteries().into_iter().map(|d| d.join(END)).filter(|f| f.is_file()).collect();
         if !files.is_empty() {
             return Some((Kind::Standard, files));
         }
         let f = self.cfg.path(DRIVER_FILE);
-        f.is_file().then(|| (Kind::Driver, vec![f]))
+        if f.is_file() {
+            return Some((Kind::Driver, vec![f]));
+        }
+        if let Some(f) = in_device(&self.cfg.path(IDEAPAD_DIR), "VPC", "conservation_mode") {
+            return Some((Kind::Conservation, vec![f]));
+        }
+        if let Some(f) = in_device(&self.cfg.path(ACER_DIR), "", "health_mode") {
+            return Some((Kind::Health, vec![f]));
+        }
+        let f = self.cfg.path(HUAWEI_FILE);
+        f.is_file().then(|| (Kind::Thresholds, vec![f]))
     }
 
     /// Full system paths, as the clients show them.
@@ -102,39 +309,39 @@ impl ChargeLimit {
         let Some((kind, files)) = self.find() else {
             return Err(HelperError::invalid("this computer has no battery charge limit"));
         };
-        let ok = match kind {
-            Kind::Standard => (20..=100).contains(&percent),
-            Kind::Driver => DRIVER_VALUES.contains(&percent),
-        };
-        match (ok, kind) {
-            (true, _) => Ok((kind, files)),
-            (_, Kind::Standard) => Err(HelperError::invalid(format!("{percent} % is outside 20 to 100 %"))),
-            _ => Err(HelperError::invalid(format!("this laptop's driver takes only 80 or 100, not {percent}"))),
+        match kind.values() {
+            None if (20..=100).contains(&percent) => Ok((kind, files)),
+            None => Err(HelperError::invalid(format!("{percent} % is outside 20 to 100 %"))),
+            Some(v) if v.contains(&percent) => Ok((kind, files)),
+            Some(v) => {
+                let list: Vec<String> = v.iter().map(u32::to_string).collect();
+                Err(HelperError::invalid(format!("this laptop's driver takes only {}, not {percent}", list.join(" or "))))
+            }
         }
     }
 
-    fn current(files: &[PathBuf]) -> Option<u32> {
-        let v: Vec<Option<u32>> = files.iter().map(|f| number(f)).collect();
+    fn current(kind: Kind, files: &[PathBuf]) -> Option<u32> {
+        let v: Vec<Option<u32>> = files.iter().map(|f| std::fs::read_to_string(f).ok().and_then(|t| kind.decode(&t))).collect();
         v.first().copied().flatten().filter(|n| v.iter().all(|x| *x == Some(*n)))
     }
 
     /// Every file, or none: what was written comes back when a later one fails.
     fn write_all(&self, kind: Kind, files: &[PathBuf], percent: u32) -> Result<Vec<String>> {
-        let (mut notes, mut done) = (Vec::new(), Vec::<(PathBuf, u32)>::new());
+        let (mut notes, mut done) = (Vec::new(), Vec::<(PathBuf, String)>::new());
         let result = files.iter().try_for_each(|f| -> std::result::Result<(), String> {
             let start = f.with_file_name(START);
             // Some drivers refuse an end below the start.
             if let Some(old) = number(&start).filter(|s| kind == Kind::Standard && *s >= percent) {
                 let low = percent.saturating_sub(5);
                 put(&start, low).map_err(|e| format!("the start of charging could not be lowered: {e}"))?;
-                done.push((start, old));
+                done.push((start, format!("{old}\n")));
                 notes.push(format!("start of charging lowered from {old} to {low} %"));
             }
-            let old = number(f);
-            let wrote = put(f, percent);
+            let old = std::fs::read_to_string(f).ok();
+            let wrote = store::write_attr(f, &kind.encode(percent));
             done.extend(old.map(|o| (f.clone(), o)));
             wrote.map_err(|e| format!("the driver refused {percent} %: {e}"))?;
-            match number(f) {
+            match std::fs::read_to_string(f).ok().and_then(|t| kind.decode(&t)) {
                 Some(n) if n == percent => Ok(()),
                 n => Err(format!("the driver reports {n:?} after {percent} was written")),
             }
@@ -143,7 +350,7 @@ impl ChargeLimit {
             Ok(()) => Ok(notes),
             Err(e) => {
                 for (f, old) in done.iter().rev() {
-                    let _ = put(f, *old);
+                    let _ = store::write_attr(f, old);
                 }
                 Err(HelperError::failed(e))
             }
@@ -178,26 +385,22 @@ impl ChargeLimit {
         Ok(Some(format!("boot unit {UNIT_NAME} enabled")))
     }
 
-    fn info_json(&self) -> Value {
+    fn charge_json(&self) -> Value {
         let found = self.find();
         let (kind, files) = found.map_or((None, vec![]), |(k, f)| (Some(k), f));
-        let choices: &[u32] = match kind {
-            None => &[],
-            Some(Kind::Standard) => &[100, 90, 80, 70, 60, 50],
-            Some(Kind::Driver) => DRIVER_VALUES,
-        };
         json!({
-            "version": SERVICE_VERSION, "kind": kind.map(Kind::name), "files": self.names(&files),
-            "current": Self::current(&files), "choices": choices, "stored": self.stored(), "unit": self.unit(),
+            "version": SERVICE_VERSION, "kind": kind.map(Kind::name), "backend": kind.map(Kind::backend),
+            "files": self.names(&files), "current": kind.and_then(|k| Self::current(k, &files)),
+            "choices": kind.map_or(&[][..], Kind::choices), "stored": self.stored(), "unit": self.unit(),
         })
     }
 
     fn set(&self, percent: u32) -> Result<Value> {
         let (kind, files) = self.check(percent)?;
-        let (first, previous) = (self.stored().is_none(), Self::current(&files));
+        let (first, previous) = (self.stored().is_none(), Self::current(kind, &files));
         let mut notes = self.write_all(kind, &files, percent)?;
         let (d, t) = store::local_time(store::unix_now());
-        let v = json!({"limit": percent, "kind": kind.name(), "time": format!("{d}T{t}")});
+        let v = json!({"limit": percent, "kind": kind.name(), "backend": kind.backend(), "time": format!("{d}T{t}")});
         let kept = store::ensure_dir(&self.cfg.state_dir(INFO.state_dir), 0o755)
             .and_then(|()| store::write_atomic(&self.record(), v.to_string().as_bytes(), 0o644));
         let (mut persisted, mut detail) = match kept {
@@ -214,9 +417,374 @@ impl ChargeLimit {
             detail = format!("{detail}; {n}");
         }
         Ok(json!({
-            "applied": percent, "previous": previous, "kind": kind.name(), "files": self.names(&files),
-            "persisted": persisted, "detail": detail,
+            "applied": percent, "previous": previous, "kind": kind.name(), "backend": kind.backend(),
+            "files": self.names(&files), "persisted": persisted, "detail": detail,
         }))
+    }
+
+    // ----- laptop detection -------------------------------------------------------------------
+
+    fn is_laptop(&self) -> bool {
+        !self.batteries().is_empty()
+            || number(&self.cfg.path("/sys/class/dmi/id/chassis_type")).is_some_and(|c| PORTABLE_CHASSIS.contains(&c))
+    }
+
+    fn dmi(&self, name: &str) -> String {
+        text(&self.cfg.path(&format!("/sys/class/dmi/id/{name}"))).unwrap_or_default()
+    }
+
+    fn thermald_active(&self) -> bool {
+        self.runner
+            .run(Tool::Systemctl, &["is-active", THERMALD])
+            .is_ok_and(|o| o.stdout.trim() == "active")
+    }
+
+    fn cpu(&self) -> Cpu {
+        let limit = |dir: &str| Some(self.cfg.path(dir).join(PL1)).filter(|f| f.is_file());
+        let (mmio, msr) = (limit(RAPL_MMIO), limit(RAPL_MSR));
+        let max_uw = [RAPL_MSR, RAPL_MMIO]
+            .iter()
+            .filter_map(|d| big(&self.cfg.path(d).join(PL1_MAX)))
+            .find(|n| *n > 0);
+        let max_watts = max_uw.map_or(WATTS_DEFAULT, |n| ((n + 500_000) / 1_000_000) as u32).clamp(WATTS_MIN, WATTS_MAX);
+        let pl1_uw = mmio.as_deref().or(msr.as_deref()).and_then(big);
+        let supported = self.is_laptop() && (mmio.is_some() || msr.is_some());
+        let thermald_installed = THERMALD_FILES.iter().any(|f| exists(&self.cfg.path(f)));
+        let thermald_active = supported && self.thermald_active();
+        let state = text(&self.cfg.path(CPU_STATE)).unwrap_or_default();
+        let saved = state.lines().any(|l| l.trim() == "enabled=1");
+        let at_max = mmio.as_deref().and_then(big).is_some_and(|n| n >= u64::from(max_watts) * 1_000_000);
+        let unlocked = supported && (saved || (!thermald_active && at_max));
+        Cpu { supported, mmio, msr, max_watts, pl1_uw, thermald_active, thermald_installed, unlocked }
+    }
+
+    fn fan(&self) -> Option<Fan> {
+        let lg = self.cfg.path(LG_DIR).join("fan_mode");
+        if lg.is_file() {
+            let choices = table(&[
+                ("normal", "Normal", "0"),
+                ("silent", "Silent", "1"),
+                ("performance", "Performance (High Fan)", "2"),
+                ("no-noise", "No-Noise", "3"),
+            ]);
+            return Some(Fan { kind: FanKind::VendorMode, files: vec![lg], choices });
+        }
+        let policy = self.cfg.path(NB_WMI_DIR).join("throttle_thermal_policy");
+        if policy.is_file() {
+            let choices =
+                table(&[("balanced", "Balanced", "0"), ("performance", "Performance / Overboost", "1"), ("silent", "Silent", "2")]);
+            return Some(Fan { kind: FanKind::ThermalPolicy, files: vec![policy], choices });
+        }
+        if let Some(f) = in_device(&self.cfg.path(IDEAPAD_DIR), "VPC", "fan_mode") {
+            let choices = table(&[("auto", "Auto", "0"), ("performance", "Performance", "1"), ("silent", "Silent", "2")]);
+            return Some(Fan { kind: FanKind::VpcMode, files: vec![f], choices });
+        }
+        let profile = self.cfg.path("/sys/firmware/acpi/platform_profile");
+        let listed = text(&self.cfg.path("/sys/firmware/acpi/platform_profile_choices")).unwrap_or_default();
+        if profile.is_file() && !listed.is_empty() {
+            let choices = listed.split_whitespace().map(|c| (c.to_string(), nice(c), c.to_string())).collect();
+            return Some(Fan { kind: FanKind::Platform, files: vec![profile], choices });
+        }
+        let pwm: Vec<PathBuf> = safety::list(&self.cfg.path("/sys/class/hwmon"))
+            .into_iter()
+            .flat_map(|d| safety::list(&d))
+            .filter(|f| {
+                f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("pwm") && n.ends_with("_enable"))
+                    && f.is_file()
+            })
+            .collect();
+        (!pwm.is_empty()).then(|| Fan {
+            kind: FanKind::Pwm,
+            files: pwm,
+            choices: table(&[("auto", "Auto", "2"), ("max", "Full Speed", "0")]),
+        })
+    }
+
+    fn psr_supported(&self) -> bool {
+        exists(&self.cfg.path("/sys/module/i915"))
+            || safety::list(&self.cfg.path("/sys/class/drm")).iter().any(|c| {
+                c.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("card"))
+                    && std::fs::read_link(c.join("device/driver"))
+                        .ok()
+                        .and_then(|t| t.file_name().map(|n| n == "i915"))
+                        .unwrap_or(false)
+            })
+    }
+
+    fn psr_json(&self) -> Value {
+        let disabled = text(&self.cfg.path(PSR_CONF)).is_some_and(|t| {
+            t.lines().any(|l| !l.trim_start().starts_with('#') && l.split_whitespace().any(|w| w == "enable_psr=0"))
+        });
+        let param = text(&self.cfg.path(PSR_PARAM));
+        let active_now = param.as_deref() == Some("0");
+        json!({
+            "supported": self.psr_supported(), "disabled": disabled, "active_now": active_now,
+            "needs_reboot": param.is_some() && disabled != active_now,
+        })
+    }
+
+    /// `(key, label, description, file)` for every vendor switch this laptop has.
+    fn extras(&self) -> Vec<(&'static str, &'static str, &'static str, PathBuf)> {
+        let about = |key: &str| -> (&'static str, &'static str) {
+            match key {
+                "fn_lock" => ("Fn Lock", "Use the top-row keys as F1-F12 without holding Fn."),
+                "usb_charge" => ("USB charging while off", "Keep powering the USB ports while the laptop is off or asleep."),
+                _ => ("Hardware reader mode", "Lower the screen's blue light in the display hardware."),
+            }
+        };
+        let vpc = self.cfg.path(IDEAPAD_DIR);
+        let wmi = self.cfg.path(NB_WMI_DIR);
+        let lg = self.cfg.path(LG_DIR);
+        EXTRA_KEYS
+            .iter()
+            .filter_map(|key| {
+                let mut candidates = vec![lg.join(key)];
+                match *key {
+                    "fn_lock" => {
+                        candidates.extend(in_device(&vpc, "VPC", "fn_lock"));
+                        candidates.push(wmi.join("fn_lock"));
+                    }
+                    "usb_charge" => {
+                        candidates.extend(in_device(&vpc, "VPC", "usb_charging"));
+                        candidates.push(wmi.join("usb_charging"));
+                    }
+                    _ => {}
+                }
+                let f = candidates.into_iter().find(|f| f.is_file())?;
+                let (label, description) = about(key);
+                Some((*key, label, description, f))
+            })
+            .collect()
+    }
+
+    fn laptop_json(&self) -> Value {
+        let cpu = self.cpu();
+        let fan = self.fan();
+        let charge = self.find();
+        let fan_json = match &fan {
+            Some(f) => json!({
+                "supported": true, "backend": f.backend(), "label": f.label(), "current": f.current(),
+                "choices": f.choices.iter().map(|c| json!({"id": c.0, "label": c.1})).collect::<Vec<_>>(),
+            }),
+            None => json!({"supported": false, "backend": "", "label": "", "current": "", "choices": []}),
+        };
+        let charge_json = match &charge {
+            Some((k, files)) => json!({
+                "supported": true, "kind": k.backend(), "percent": Self::current(*k, files),
+                "values": k.values(), "choices": k.choices(),
+                "min": k.values().and_then(|v| v.iter().min().copied()).unwrap_or(20),
+                "max": 100,
+            }),
+            None => json!({"supported": false, "kind": "", "percent": null, "values": null, "choices": [], "min": 0, "max": 0}),
+        };
+        let watts = |uw: Option<u64>| uw.map(|n| ((n + 500_000) / 1_000_000) as u32);
+        json!({
+            "version": SERVICE_VERSION,
+            "is_laptop": self.is_laptop(),
+            "vendor": self.dmi("sys_vendor"),
+            "product": self.dmi("product_name"),
+            "cpu_power": {
+                "supported": cpu.supported, "unlocked": cpu.unlocked,
+                "pl1_watts": if cpu.supported { watts(cpu.pl1_uw) } else { None },
+                "max_watts": cpu.supported.then_some(cpu.max_watts),
+                "mmio_present": cpu.mmio.is_some(), "thermald_active": cpu.thermald_active,
+                "thermald_installed": cpu.thermald_installed,
+            },
+            "fan": fan_json,
+            "charge_limit": charge_json,
+            "intel_psr": self.psr_json(),
+            "extras": self.extras().iter().map(|(k, l, d, f)| json!({
+                "key": k, "label": l, "description": d, "enabled": text(f).as_deref() == Some("1"),
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    // ----- laptop changes ---------------------------------------------------------------------
+
+    fn check_cpu(&self) -> Result<Cpu> {
+        let cpu = self.cpu();
+        if cpu.supported { Ok(cpu) } else { Err(not_supported("this computer has no laptop CPU power limit")) }
+    }
+
+    fn cpu_unit_text(watts: u32) -> String {
+        let uw = u64::from(watts) * 1_000_000;
+        // `$$` is a plain `$` once systemd has read the line.
+        format!(
+            "[Unit]\n\
+             Description=NFUA OS Settings: keep the laptop CPU power limit at its rated {watts} W\n\
+             After=thermald.service\n\
+             ConditionPathExists={CPU_STATE}\n\n\
+             [Service]\n\
+             Type=oneshot\n\
+             ExecStart=/bin/sh -c 'systemctl stop thermald 2>/dev/null || true; \
+             m={RAPL_MMIO}/{PL1}; [ -w \"$$m\" ] && echo {uw} > \"$$m\"; \
+             r={RAPL_MSR}/{PL1}; if [ -w \"$$r\" ] && [ \"$$(cat \"$$r\")\" -lt {uw} ]; then echo {uw} > \"$$r\"; fi; true'\n\n\
+             [Install]\n\
+             WantedBy=multi-user.target\n"
+        )
+    }
+
+    fn systemctl(&self, words: &[&str]) -> std::result::Result<(), String> {
+        let o = self.runner.run(Tool::Systemctl, words)?;
+        if o.ok { Ok(()) } else { Err(o.why()) }
+    }
+
+    fn set_cpu(&self, enabled: bool) -> Result<Value> {
+        let cpu = self.check_cpu()?;
+        let mut notes = Vec::new();
+        if enabled {
+            let target = (u64::from(cpu.max_watts) * 1_000_000).clamp(15_000_000, 125_000_000);
+            if let Err(e) = self.systemctl(&["stop", THERMALD]) {
+                notes.push(format!("thermald was not stopped ({e})"));
+            }
+            if let Some(f) = &cpu.mmio {
+                store::write_attr(f, &format!("{target}\n"))
+                    .map_err(|e| HelperError::failed(format!("the MMIO power limit refused {target} uW: {e}")))?;
+            }
+            if let Some(f) = &cpu.msr {
+                // Never lower a limit that is already higher.
+                if big(f).is_some_and(|n| n < target) {
+                    store::write_attr(f, &format!("{target}\n"))
+                        .map_err(|e| HelperError::failed(format!("the MSR power limit refused {target} uW: {e}")))?;
+                }
+            }
+            let watts = (target / 1_000_000) as u32;
+            let kept = store::ensure_dir(&self.cfg.path("/etc/nfua-settings"), 0o755)
+                .and_then(|()| store::write_atomic(&self.cfg.path(CPU_STATE), format!("enabled=1\nwatts={watts}\n").as_bytes(), 0o644))
+                .and_then(|()| store::ensure_dir(&self.cfg.path("/etc/systemd/system"), 0o755))
+                .and_then(|()| store::write_atomic(&self.cfg.path(CPU_UNIT), Self::cpu_unit_text(watts).as_bytes(), 0o644));
+            match kept {
+                Ok(()) => {
+                    if let Err(e) = self.systemctl(&["daemon-reload"]).and_then(|()| self.systemctl(&["enable", CPU_UNIT_NAME])) {
+                        notes.push(format!("the boot unit could not be enabled: {e}"));
+                    }
+                }
+                Err(e) => notes.push(format!("set now, but not kept for the next start: {e}")),
+            }
+        } else {
+            let unit = self.cfg.path(CPU_UNIT);
+            if exists(&unit) {
+                if let Err(e) = self.systemctl(&["disable", CPU_UNIT_NAME]) {
+                    notes.push(format!("the boot unit could not be disabled: {e}"));
+                }
+            }
+            for f in [self.cfg.path(CPU_STATE), unit] {
+                if exists(&f) {
+                    std::fs::remove_file(&f).map_err(|e| HelperError::failed(format!("{} could not be removed: {e}", f.display())))?;
+                }
+            }
+            if let Err(e) = self.systemctl(&["daemon-reload"]) {
+                notes.push(format!("systemd was not reloaded: {e}"));
+            }
+            if let Err(e) = self.systemctl(&["start", THERMALD]) {
+                notes.push(format!("thermald was not started ({e})"));
+            }
+        }
+        let now = self.cpu();
+        let mut message = if enabled {
+            format!("CPU power limit raised to the rated {} W; thermald paused.", now.max_watts)
+        } else {
+            "Manufacturer CPU power limit restored; thermald started again.".to_string()
+        };
+        for n in notes {
+            message = format!("{message} Note: {n}.");
+        }
+        Ok(json!({
+            "ok": true, "unlocked": now.unlocked, "pl1_watts": now.pl1_uw.map(|n| ((n + 500_000) / 1_000_000) as u32),
+            "max_watts": now.max_watts, "message": message,
+        }))
+    }
+
+    fn check_fan(&self, mode: &str) -> Result<(Fan, String)> {
+        let Some(fan) = self.fan() else {
+            return Err(not_supported("this computer has no fan profile control"));
+        };
+        let Some(value) = fan.choices.iter().find(|c| c.0 == mode).map(|c| c.2.clone()) else {
+            let ids: Vec<&str> = fan.choices.iter().map(|c| c.0.as_str()).collect();
+            return Err(HelperError::invalid(format!("unknown fan profile {mode:?} (this laptop takes {})", ids.join(", "))));
+        };
+        Ok((fan, value))
+    }
+
+    fn set_fan(&self, mode: &str) -> Result<Value> {
+        let (fan, value) = self.check_fan(mode)?;
+        let mut done = Vec::<(PathBuf, String)>::new();
+        for f in &fan.files {
+            let old = std::fs::read_to_string(f).ok();
+            if let Err(e) = store::write_attr(f, &format!("{value}\n")) {
+                for (g, o) in done.iter().rev() {
+                    let _ = store::write_attr(g, o);
+                }
+                return Err(HelperError::failed(format!("the fan driver refused {mode}: {e}")));
+            }
+            done.extend(old.map(|o| (f.clone(), o)));
+        }
+        let kept = store::ensure_dir(&self.cfg.path("/etc/nfua-settings"), 0o755).and_then(|()| {
+            store::write_atomic(&self.cfg.path(FAN_STATE), format!("backend={}\nmode={mode}\n", fan.backend()).as_bytes(), 0o644)
+        });
+        let mut message = format!("Fan profile set to {mode}.");
+        if let Err(e) = kept {
+            message = format!("{message} Note: not saved ({e}).");
+        }
+        Ok(json!({"ok": true, "backend": fan.backend(), "mode": mode, "message": message}))
+    }
+
+    fn check_psr(&self) -> Result<()> {
+        if self.psr_supported() { Ok(()) } else { Err(not_supported("this computer has no Intel i915 display")) }
+    }
+
+    fn set_psr(&self, disabled: bool) -> Result<Value> {
+        self.check_psr()?;
+        let conf = self.cfg.path(PSR_CONF);
+        if disabled {
+            store::ensure_dir(&self.cfg.path("/etc/modprobe.d"), 0o755)
+                .and_then(|()| store::write_atomic(&conf, PSR_TEXT.as_bytes(), 0o644))
+                .map_err(|e| HelperError::failed(format!("{PSR_CONF} could not be written: {e}")))?;
+        } else if exists(&conf) {
+            std::fs::remove_file(&conf).map_err(|e| HelperError::failed(format!("{PSR_CONF} could not be removed: {e}")))?;
+        }
+        let mut notes = Vec::new();
+        if self.cfg.path(Tool::UpdateInitramfs.path()).is_file() {
+            match self.runner.run(Tool::UpdateInitramfs, &["-u"]) {
+                Ok(o) if o.ok => {}
+                Ok(o) => notes.push(format!("update-initramfs failed: {}", o.why())),
+                Err(e) => notes.push(format!("update-initramfs could not run: {e}")),
+            }
+        } else {
+            notes.push("update-initramfs is not installed; the module option still applies at the next start".to_string());
+        }
+        let psr = self.psr_json();
+        let mut message = if disabled {
+            "Intel Panel Self-Refresh will be off.".to_string()
+        } else {
+            "Intel Panel Self-Refresh is back to the driver's default.".to_string()
+        };
+        if psr["needs_reboot"] == json!(true) {
+            message.push_str(" Restart required to apply.");
+        }
+        for n in notes {
+            message = format!("{message} Note: {n}.");
+        }
+        Ok(json!({"ok": true, "disabled": psr["disabled"], "needs_reboot": psr["needs_reboot"], "message": message}))
+    }
+
+    fn check_extra(&self, key: &str) -> Result<PathBuf> {
+        if !EXTRA_KEYS.contains(&key) {
+            return Err(HelperError::invalid(format!("unknown laptop switch {key:?}")));
+        }
+        self.extras()
+            .into_iter()
+            .find(|e| e.0 == key)
+            .map(|e| e.3)
+            .ok_or_else(|| not_supported(&format!("this laptop has no {key} switch")))
+    }
+
+    fn set_extra(&self, key: &str, enabled: bool) -> Result<Value> {
+        let f = self.check_extra(key)?;
+        store::write_attr(&f, if enabled { "1\n" } else { "0\n" })
+            .map_err(|e| HelperError::failed(format!("the driver refused {key}: {e}")))?;
+        let state = if enabled { "on" } else { "off" };
+        Ok(json!({"ok": true, "key": key, "enabled": enabled, "message": format!("{key} turned {state}.")}))
     }
 }
 
@@ -226,16 +794,38 @@ impl Service for ChargeLimit {
     }
 
     fn prepare(self: Arc<Self>, method: &str, body: &Body) -> Result<Prepared> {
+        let text = |v: Result<Value>| v.map(|v| Reply::Text(v.to_string()));
         Ok(match method {
-            "GetInfo" => Prepared::new(Access::Open, json!({}), move |_| Ok(Reply::Text(self.info_json().to_string()))),
+            "GetInfo" => Prepared::new(Access::Open, json!({}), move |_| Ok(Reply::Text(self.charge_json().to_string()))),
+            "GetLaptopInfo" => Prepared::new(Access::Open, json!({}), move |_| Ok(Reply::Text(self.laptop_json().to_string()))),
             "SetChargeLimit" => {
                 let (percent,): (u32,) = args(body)?;
                 self.check(percent)?;
-                Prepared::new(Access::Change(ACTION), json!({"percent": percent}), move |_| {
-                    self.set(percent).map(|v| Reply::Text(v.to_string()))
+                Prepared::new(Access::Change(ACTION), json!({"percent": percent}), move |_| text(self.set(percent)))
+            }
+            "SetCpuPowerUnlock" => {
+                let (enabled,): (bool,) = args(body)?;
+                self.check_cpu()?;
+                Prepared::new(Access::Change(ACTION), json!({"cpu_power_unlock": enabled}), move |_| text(self.set_cpu(enabled)))
+            }
+            "SetFanProfile" => {
+                let (mode,): (String,) = args(body)?;
+                self.check_fan(&mode)?;
+                Prepared::new(Access::Change(ACTION), json!({"fan_profile": mode}), move |_| text(self.set_fan(&mode)))
+            }
+            "SetIntelPsrFix" => {
+                let (disabled,): (bool,) = args(body)?;
+                self.check_psr()?;
+                Prepared::new(Access::Change(ACTION), json!({"intel_psr_disabled": disabled}), move |_| text(self.set_psr(disabled)))
+            }
+            "SetLaptopExtra" => {
+                let (key, enabled): (String, bool) = args(body)?;
+                self.check_extra(&key)?;
+                Prepared::new(Access::Change(ACTION), json!({"extra": key, "enabled": enabled}), move |_| {
+                    text(self.set_extra(&key, enabled))
                 })
             }
-            _ => return Err(not_supported(method)),
+            _ => return Err(super::not_supported(method)),
         })
     }
 }
@@ -326,6 +916,298 @@ mod tests {
             assert_eq!(b.error("SetChargeLimit", &(80u32,)), kind);
             assert_eq!(r.read(&format!("{BAT}/{END}")), "100\n");
             assert!(!r.path("/var/lib/nfua-settings/charge-limit.json").exists());
+        }
+    }
+
+    // ----- laptop page --------------------------------------------------------------------
+
+    const LG: &str = "/sys/devices/platform/lg-laptop";
+    const MMIO_PL1: &str = "/sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw";
+    const MSR_PL1: &str = "/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw";
+    const MSR_MAX: &str = "/sys/class/powercap/intel-rapl:0/constraint_0_max_power_uw";
+
+    fn thermald(active: bool) -> Arc<MockRunner> {
+        MockRunner::new(move |t, a| match (t, a) {
+            (Tool::Systemctl, ["is-active", _]) => ok(if active { "active\n" } else { "inactive\n" }),
+            _ => ok(""),
+        })
+    }
+
+    /// A laptop with the lg-laptop driver, Intel RAPL (MMIO clamped to 15 W) and an i915 display.
+    fn vendor_laptop(tag: &str) -> TempRoot {
+        let r = temp_root(tag);
+        r.write(&format!("{BAT}/type"), "Battery\n");
+        r.write("/sys/class/dmi/id/sys_vendor", "Vendor Inc.\n");
+        r.write("/sys/class/dmi/id/product_name", "Laptop 16\n");
+        r.write("/sys/class/dmi/id/chassis_type", "10\n");
+        r.write(&format!("{LG}/fan_mode"), "0\n");
+        r.write(DRIVER_FILE, "100\n");
+        for k in ["fn_lock", "usb_charge", "reader_mode"] {
+            r.write(&format!("{LG}/{k}"), "0\n");
+        }
+        r.write(MMIO_PL1, "15000000\n");
+        r.write("/sys/class/powercap/intel-rapl-mmio:0/constraint_0_max_power_uw", "0\n");
+        r.write(MSR_PL1, "64000000\n");
+        r.write(MSR_MAX, "28000000\n");
+        r.write("/usr/lib/systemd/system/thermald.service", "[Unit]\n");
+        r.write("/sys/module/i915/parameters/enable_psr", "1\n");
+        r
+    }
+
+    #[test]
+    fn a_vendor_laptop_reports_every_control() {
+        let r = vendor_laptop("lt-info");
+        let run = thermald(true);
+        let i = bench(&r, &run).json("GetLaptopInfo", &());
+        assert_eq!((&i["is_laptop"], &i["vendor"], &i["product"]), (&json!(true), &json!("Vendor Inc."), &json!("Laptop 16")));
+        let c = &i["cpu_power"];
+        assert_eq!(
+            (&c["supported"], &c["unlocked"], &c["pl1_watts"], &c["max_watts"], &c["mmio_present"]),
+            (&json!(true), &json!(false), &json!(15), &json!(28), &json!(true))
+        );
+        assert_eq!((&c["thermald_active"], &c["thermald_installed"]), (&json!(true), &json!(true)));
+        let f = &i["fan"];
+        assert_eq!((&f["backend"], &f["current"]), (&json!("lg-laptop"), &json!("normal")));
+        let ids: Vec<&str> = f["choices"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["normal", "silent", "performance", "no-noise"]);
+        let b = &i["charge_limit"];
+        assert_eq!((&b["kind"], &b["percent"], &b["values"]), (&json!("lg-laptop"), &json!(100), &json!([80, 100])));
+        let p = &i["intel_psr"];
+        assert_eq!((&p["supported"], &p["disabled"], &p["active_now"], &p["needs_reboot"]), (&json!(true), &json!(false), &json!(false), &json!(false)));
+        let keys: Vec<&str> = i["extras"].as_array().unwrap().iter().map(|e| e["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, ["fn_lock", "usb_charge", "reader_mode"]);
+        // The standard GetInfo keeps its old answer for this driver.
+        let g = bench(&r, &run).json("GetInfo", &());
+        assert_eq!((&g["kind"], &g["current"], &g["choices"]), (&json!("vendor"), &json!(100), &json!([80, 100])));
+    }
+
+    #[test]
+    fn the_cpu_unlock_raises_mmio_never_lowers_msr_and_comes_back() {
+        let r = vendor_laptop("lt-cpu");
+        let run = thermald(true);
+        let b = bench(&r, &run);
+        let v = b.json("SetCpuPowerUnlock", &(true,));
+        assert_eq!((&v["ok"], &v["unlocked"], &v["max_watts"], &v["pl1_watts"]), (&json!(true), &json!(true), &json!(28), &json!(28)));
+        assert_eq!(r.read(MMIO_PL1), "28000000\n");
+        assert_eq!(r.read(MSR_PL1), "64000000\n", "a higher MSR limit is never lowered");
+        assert_eq!(r.read(CPU_STATE), "enabled=1\nwatts=28\n");
+        let unit = r.read(CPU_UNIT);
+        assert!(unit.contains("echo 28000000") && unit.contains("systemctl stop thermald"), "{unit}");
+        assert!(unit.contains("$$(cat"), "systemd must not expand the shell's own variables");
+        let lines: Vec<String> = run.lines().into_iter().filter(|l| !l.contains("is-active")).collect();
+        assert!(lines.contains(&"Systemctl stop thermald.service".to_string()), "{lines:?}");
+        assert!(lines.ends_with(&["Systemctl daemon-reload".into(), format!("Systemctl enable {CPU_UNIT_NAME}")]), "{lines:?}");
+
+        run.calls.lock().unwrap().clear();
+        let v = b.json("SetCpuPowerUnlock", &(false,));
+        assert_eq!(v["ok"], json!(true));
+        assert!(!r.path(CPU_STATE).exists() && !r.path(CPU_UNIT).exists());
+        assert_eq!(
+            run.lines().into_iter().filter(|l| !l.contains("is-active")).collect::<Vec<_>>(),
+            [format!("Systemctl disable {CPU_UNIT_NAME}"), "Systemctl daemon-reload".into(), "Systemctl start thermald.service".into()]
+        );
+    }
+
+    #[test]
+    fn a_lower_msr_limit_is_raised_too() {
+        let r = vendor_laptop("lt-msr");
+        r.write(MSR_PL1, "12000000\n");
+        let run = thermald(false);
+        bench(&r, &run).json("SetCpuPowerUnlock", &(true,));
+        assert_eq!(r.read(MSR_PL1), "28000000\n");
+        // The rated power is kept inside 15 to 125 W.
+        r.write(MSR_MAX, "400000000\n");
+        assert_eq!(bench(&r, &run).json("GetLaptopInfo", &())["cpu_power"]["max_watts"], json!(125));
+        r.write(MSR_MAX, "5000000\n");
+        assert_eq!(bench(&r, &run).json("GetLaptopInfo", &())["cpu_power"]["max_watts"], json!(15));
+    }
+
+    #[test]
+    fn fan_profiles_follow_the_detected_driver() {
+        let r = vendor_laptop("lt-fan");
+        let run = thermald(false);
+        let b = bench(&r, &run);
+        let v = b.json("SetFanProfile", &("performance",));
+        assert_eq!((&v["backend"], &v["mode"]), (&json!("lg-laptop"), &json!("performance")));
+        assert_eq!(r.read(&format!("{LG}/fan_mode")), "2\n");
+        assert_eq!(r.read(FAN_STATE), "backend=lg-laptop\nmode=performance\n");
+        assert_eq!(b.json("GetLaptopInfo", &())["fan"]["current"], json!("performance"));
+        assert_eq!(b.error("SetFanProfile", &("turbo",)), "Invalid");
+        assert_eq!(b.error("SetFanProfile", &("../../etc",)), "Invalid");
+    }
+
+    #[test]
+    fn psr_fix_writes_and_removes_the_module_option() {
+        let r = vendor_laptop("lt-psr");
+        r.write("/usr/sbin/update-initramfs", "");
+        let run = thermald(false);
+        let b = bench(&r, &run);
+        let v = b.json("SetIntelPsrFix", &(true,));
+        assert_eq!((&v["disabled"], &v["needs_reboot"]), (&json!(true), &json!(true)));
+        assert!(v["message"].as_str().unwrap().contains("Restart required"));
+        assert_eq!(r.read(PSR_CONF), PSR_TEXT);
+        assert!(run.lines().contains(&"UpdateInitramfs -u".to_string()));
+        r.write(PSR_PARAM, "0\n");
+        let p = b.json("GetLaptopInfo", &())["intel_psr"].clone();
+        assert_eq!((&p["active_now"], &p["needs_reboot"]), (&json!(true), &json!(false)));
+        let v = b.json("SetIntelPsrFix", &(false,));
+        assert_eq!((&v["disabled"], &v["needs_reboot"]), (&json!(false), &json!(true)));
+        assert!(!r.path(PSR_CONF).exists());
+        // No update-initramfs: still done, with a note.
+        std::fs::remove_file(r.path("/usr/sbin/update-initramfs")).unwrap();
+        assert!(b.json("SetIntelPsrFix", &(true,))["message"].as_str().unwrap().contains("not installed"));
+        // An i915 card without the module folder counts too.
+        let r = temp_root("lt-psr-card");
+        r.link("/sys/class/drm/card1/device/driver", "../../../bus/pci/drivers/i915");
+        assert_eq!(bench(&r, &run).json("GetLaptopInfo", &())["intel_psr"]["supported"], json!(true));
+    }
+
+    #[test]
+    fn vendor_switches_are_a_closed_list() {
+        let r = vendor_laptop("lt-extra");
+        let run = thermald(false);
+        let b = bench(&r, &run);
+        let v = b.json("SetLaptopExtra", &("usb_charge", true));
+        assert_eq!((&v["key"], &v["enabled"]), (&json!("usb_charge"), &json!(true)));
+        assert_eq!(r.read(&format!("{LG}/usb_charge")), "1\n");
+        b.json("SetLaptopExtra", &("reader_mode", true));
+        b.json("SetLaptopExtra", &("fn_lock", false));
+        assert_eq!(r.read(&format!("{LG}/fn_lock")), "0\n");
+        assert_eq!(b.error("SetLaptopExtra", &("battery_care_limit", true)), "Invalid");
+        assert_eq!(b.error("SetLaptopExtra", &("../fan_mode", true)), "Invalid");
+        std::fs::remove_file(r.path(&format!("{LG}/reader_mode"))).unwrap();
+        assert_eq!(b.error("SetLaptopExtra", &("reader_mode", true)), "NotSupported");
+        let extras = b.json("GetLaptopInfo", &())["extras"].clone();
+        assert_eq!(extras.as_array().unwrap().len(), 2);
+        assert_eq!(extras[0]["enabled"], json!(false));
+        assert_eq!(extras[1]["enabled"], json!(true));
+    }
+
+    #[test]
+    fn a_platform_profile_laptop_with_standard_thresholds() {
+        let (r, run) = battery("lt-acpi");
+        r.write("/sys/firmware/acpi/platform_profile", "balanced\n");
+        r.write("/sys/firmware/acpi/platform_profile_choices", "low-power balanced performance\n");
+        let b = bench(&r, &run);
+        let i = b.json("GetLaptopInfo", &());
+        assert_eq!((&i["fan"]["backend"], &i["fan"]["current"]), (&json!("acpi-platform"), &json!("balanced")));
+        assert_eq!(i["fan"]["choices"][0], json!({"id": "low-power", "label": "Low power"}));
+        assert_eq!((&i["charge_limit"]["kind"], &i["charge_limit"]["percent"]), (&json!("standard"), &json!(100)));
+        assert_eq!(i["charge_limit"]["values"], Value::Null);
+        assert_eq!(i["cpu_power"]["supported"], json!(false), "no RAPL");
+        assert_eq!(i["intel_psr"]["supported"], json!(false));
+        assert_eq!(b.json("SetFanProfile", &("low-power",))["backend"], "acpi-platform");
+        assert_eq!(r.read("/sys/firmware/acpi/platform_profile"), "low-power\n");
+        assert_eq!(b.error("SetFanProfile", &("cool",)), "Invalid");
+        assert_eq!(b.error("SetCpuPowerUnlock", &(true,)), "NotSupported");
+        assert_eq!(b.error("SetIntelPsrFix", &(true,)), "NotSupported");
+    }
+
+    #[test]
+    fn other_fan_drivers_are_found_in_order() {
+        let run = thermald(false);
+        let r = temp_root("lt-policy");
+        r.write("/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy", "0\n");
+        r.write("/sys/firmware/acpi/platform_profile", "balanced\n");
+        r.write("/sys/firmware/acpi/platform_profile_choices", "balanced\n");
+        bench(&r, &run).json("SetFanProfile", &("silent",));
+        assert_eq!(r.read("/sys/devices/platform/asus-nb-wmi/throttle_thermal_policy"), "2\n");
+        let r = temp_root("lt-pwm");
+        r.write("/sys/class/hwmon/hwmon3/pwm1_enable", "2\n");
+        r.write("/sys/class/hwmon/hwmon3/pwm2_enable", "2\n");
+        r.write("/sys/class/hwmon/hwmon3/pwm1", "128\n");
+        let b = bench(&r, &run);
+        assert_eq!(b.json("GetLaptopInfo", &())["fan"]["current"], json!("auto"));
+        b.json("SetFanProfile", &("max",));
+        assert_eq!((r.read("/sys/class/hwmon/hwmon3/pwm1_enable"), r.read("/sys/class/hwmon/hwmon3/pwm2_enable")), ("0\n".into(), "0\n".into()));
+        assert_eq!(r.read("/sys/class/hwmon/hwmon3/pwm1"), "128\n");
+    }
+
+    #[test]
+    fn vpc_conservation_and_fan_mode() {
+        let r = temp_root("lt-vpc");
+        let vpc = "/sys/bus/platform/drivers/ideapad_acpi/VPC2004:00";
+        r.write(&format!("{vpc}/conservation_mode"), "0\n");
+        r.write(&format!("{vpc}/fan_mode"), "0\n");
+        r.write(&format!("{vpc}/fn_lock"), "1\n");
+        r.write(&format!("{vpc}/usb_charging"), "0\n");
+        r.write("/sys/class/dmi/id/chassis_type", "31\n");
+        let run = thermald(false);
+        let b = bench(&r, &run);
+        let i = b.json("GetLaptopInfo", &());
+        assert_eq!(i["is_laptop"], json!(true), "a convertible chassis");
+        assert_eq!((&i["charge_limit"]["kind"], &i["charge_limit"]["percent"]), (&json!("ideapad-acpi"), &json!(100)));
+        assert_eq!(i["charge_limit"]["values"], json!([60, 100]));
+        assert_eq!(i["fan"]["backend"], json!("ideapad-acpi"));
+        assert_eq!(i["extras"][0], json!({"key": "fn_lock", "label": "Fn Lock", "description": i["extras"][0]["description"], "enabled": true}));
+        assert_eq!(b.error("SetChargeLimit", &(80u32,)), "Invalid");
+        assert_eq!(b.json("SetChargeLimit", &(60u32,))["backend"], "ideapad-acpi");
+        assert_eq!(r.read(&format!("{vpc}/conservation_mode")), "1\n");
+        assert_eq!(b.json("GetInfo", &())["current"], json!(60));
+        b.json("SetChargeLimit", &(100u32,));
+        assert_eq!(r.read(&format!("{vpc}/conservation_mode")), "0\n");
+        b.json("SetLaptopExtra", &("usb_charge", true));
+        assert_eq!(r.read(&format!("{vpc}/usb_charging")), "1\n");
+        b.json("SetFanProfile", &("silent",));
+        assert_eq!(r.read(&format!("{vpc}/fan_mode")), "2\n");
+    }
+
+    #[test]
+    fn health_mode_and_threshold_pair_charge_files() {
+        let run = thermald(false);
+        let r = temp_root("lt-health");
+        r.write("/sys/bus/platform/drivers/acer-wmi/acer-wmi/health_mode", "0\n");
+        let b = bench(&r, &run);
+        assert_eq!(b.json("GetInfo", &())["choices"], json!([80, 100]));
+        b.json("SetChargeLimit", &(80u32,));
+        assert_eq!(r.read("/sys/bus/platform/drivers/acer-wmi/acer-wmi/health_mode"), "1\n");
+        let r = temp_root("lt-pair");
+        r.write(HUAWEI_FILE, "0 100\n");
+        let b = bench(&r, &run);
+        assert_eq!(b.json("GetInfo", &())["current"], json!(100));
+        b.json("SetChargeLimit", &(80u32,));
+        assert_eq!(r.read(HUAWEI_FILE), "75 80\n");
+        assert_eq!(b.json("GetLaptopInfo", &())["charge_limit"]["percent"], json!(80));
+        assert_eq!(b.error("SetChargeLimit", &(10u32,)), "Invalid");
+    }
+
+    #[test]
+    fn a_desktop_is_no_laptop_and_every_change_is_refused() {
+        let r = temp_root("lt-desktop");
+        r.write("/sys/class/dmi/id/chassis_type", "3\n");
+        // A desktop with RAPL and a mouse battery still has no laptop controls.
+        r.write(MSR_PL1, "125000000\n");
+        r.write("/sys/class/power_supply/hid/type", "Battery\n");
+        r.write("/sys/class/power_supply/hid/scope", "Device\n");
+        let run = thermald(true);
+        let b = bench(&r, &run);
+        let i = b.json("GetLaptopInfo", &());
+        assert_eq!((&i["is_laptop"], &i["cpu_power"]["supported"], &i["fan"]["supported"]), (&json!(false), &json!(false), &json!(false)));
+        assert_eq!((&i["charge_limit"]["supported"], &i["extras"]), (&json!(false), &json!([])));
+        assert_eq!(b.error("SetCpuPowerUnlock", &(true,)), "NotSupported");
+        assert_eq!(b.error("SetFanProfile", &("auto",)), "NotSupported");
+        assert_eq!(b.error("SetIntelPsrFix", &(true,)), "NotSupported");
+        assert_eq!(b.error("SetLaptopExtra", &("fn_lock", true)), "NotSupported");
+        assert_eq!(r.read(MSR_PL1), "125000000\n");
+        assert!(b.auth.asked.lock().unwrap().is_empty(), "nothing reached the prompt");
+        assert!(run.lines().iter().all(|l| !l.contains("stop")));
+    }
+
+    #[test]
+    fn refused_callers_change_no_laptop_setting() {
+        for (answer, gate, kind) in refusals() {
+            let r = vendor_laptop("lt-deny");
+            let run = thermald(true);
+            let b = Bench::with(&r.config(), Arc::new(ChargeLimit::new(r.config(), run.clone())), answer, gate);
+            assert_eq!(b.error("SetCpuPowerUnlock", &(true,)), kind);
+            assert_eq!(b.error("SetFanProfile", &("silent",)), kind);
+            assert_eq!(b.error("SetIntelPsrFix", &(true,)), kind);
+            assert_eq!(b.error("SetLaptopExtra", &("fn_lock", true)), kind);
+            assert_eq!(r.read(MMIO_PL1), "15000000\n");
+            assert_eq!(r.read(&format!("{LG}/fan_mode")), "0\n");
+            assert_eq!(r.read(&format!("{LG}/fn_lock")), "0\n");
+            assert!(!r.path(PSR_CONF).exists() && !r.path(CPU_STATE).exists());
+            assert!(run.lines().iter().all(|l| l.contains("is-active")), "{:?}", run.lines());
         }
     }
 }

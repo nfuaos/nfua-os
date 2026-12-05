@@ -47,6 +47,9 @@ pub enum Tool {
     LocaleDef,
     Findmnt,
     GpuSmi,
+    PackageData,
+    FcCache,
+    UpdateInitramfs,
 }
 
 impl Tool {
@@ -89,6 +92,9 @@ impl Tool {
             Tool::LocaleDef => "/usr/bin/localedef",
             Tool::Findmnt => "/usr/bin/findmnt",
             Tool::GpuSmi => "/usr/bin/nvidia-smi",
+            Tool::PackageData => "/usr/lib/update-notifier/package-data-downloader",
+            Tool::FcCache => "/usr/bin/fc-cache",
+            Tool::UpdateInitramfs => "/usr/sbin/update-initramfs",
         }
     }
 
@@ -98,9 +104,9 @@ impl Tool {
             Tool::Rsync => 24 * 3600,
             Tool::Du => 3600,
             Tool::AptGet | Tool::LocaleGen => 1800,
-            Tool::Flatpak => 900,
+            Tool::Flatpak | Tool::PackageData => 900,
             Tool::Cp => 3600,
-            Tool::UpdateGrub | Tool::OsProber => 300,
+            Tool::UpdateGrub | Tool::OsProber | Tool::FcCache | Tool::UpdateInitramfs => 300,
             Tool::Systemctl | Tool::Journalctl | Tool::Snap | Tool::Btrfs | Tool::DpkgQuery => 120,
             Tool::Ufw
             | Tool::GroupAdd

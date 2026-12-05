@@ -3304,6 +3304,8 @@ pub struct AudioAppStream {
     pub pid: u32,
     pub level: u8,
     pub muted: bool,
+    /// Paused by the app: shown only when fewer than `MAX_APP_ROWS` apps really play.
+    pub corked: bool,
     /// Index of the output it plays on now.
     pub sink: Option<i64>,
     /// Remembered output, also while that one is unplugged.
@@ -3317,7 +3319,72 @@ pub struct AudioAppStream {
 }
 
 /// App rows the flyout shows at most.
-const MAX_APP_ROWS: usize = 6;
+const MAX_APP_ROWS: usize = 5;
+
+/// The default capture source as the flyout's microphone row shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicState {
+    pub muted: bool,
+    /// Loudest channel in percent (may pass 100 when boosted).
+    pub level: u16,
+}
+
+/// `pactl get-source-mute` (C locale): `Mute: yes` / `Mute: no`.
+fn parse_source_mute(text: &str) -> Option<bool> {
+    text.lines().find_map(|l| match l.trim().strip_prefix("Mute:")?.trim() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    })
+}
+
+/// Loudest channel of a `pactl get-*-volume` line such as
+/// `Volume: front-left: 52428 /  80% / -5.81 dB,   front-right: 52428 /  80% / -5.81 dB`.
+fn parse_volume_percent(text: &str) -> Option<u16> {
+    text.lines()
+        .filter(|l| l.trim_start().starts_with("Volume:"))
+        .flat_map(|l| l.split(['/', ',']))
+        .filter_map(|part| part.trim().strip_suffix('%')?.trim().parse::<u16>().ok())
+        .max()
+}
+
+/// The microphone row, or `None` when there is no real capture source (none at all, or only the
+/// monitor of an output) or the sound server did not answer.
+fn parse_mic(default_source: &str, mute: &str, volume: &str) -> Option<MicState> {
+    let src = default_source.trim();
+    if src.is_empty() || src.ends_with(".monitor") {
+        return None;
+    }
+    Some(MicState {
+        muted: parse_source_mute(mute)?,
+        level: parse_volume_percent(volume).unwrap_or(100),
+    })
+}
+
+/// Rows the flyout shows (playing apps first, then paused ones, at most `MAX_APP_ROWS`, in the
+/// sound server's order) and every stream that follows the default output: the ones without a
+/// remembered output, or whose remembered output is unplugged.
+fn split_rows(
+    streams: Vec<AudioAppStream>,
+    sinks: &[AudioSinkEntry],
+) -> (Vec<AudioAppStream>, Vec<i64>) {
+    let follow = streams
+        .iter()
+        .filter(|st| {
+            st.route
+                .as_ref()
+                .is_none_or(|r| !sinks.iter().any(|s| &s.name == r))
+        })
+        .map(|st| st.index)
+        .collect();
+    let mut order: Vec<usize> = (0..streams.len()).collect();
+    order.sort_by_key(|&i| streams[i].corked);
+    order.truncate(MAX_APP_ROWS);
+    order.sort_unstable();
+    let mut slots: Vec<Option<AudioAppStream>> = streams.into_iter().map(Some).collect();
+    let shown = order.into_iter().filter_map(|i| slots[i].take()).collect();
+    (shown, follow)
+}
 
 fn parse_mixer(
     sinks: &serde_json::Value,
@@ -3349,7 +3416,6 @@ fn parse_mixer(
         .as_array()
         .into_iter()
         .flatten()
-        .take(MAX_APP_ROWS)
         .filter_map(|si| {
             let key = routing::stream_key(si);
             let level = si
@@ -3378,6 +3444,7 @@ fn parse_mixer(
                 pid: routing::prop(si, "application.process.id").parse().unwrap_or(0),
                 level,
                 muted: si.get("mute").and_then(|v| v.as_bool()).unwrap_or(false),
+                corked: si.get("corked").and_then(|v| v.as_bool()).unwrap_or(false),
                 sink: si.get("sink").and_then(|v| v.as_i64()),
                 route: routes.get(&key).cloned(),
                 key,
@@ -3392,20 +3459,59 @@ fn parse_mixer(
     (sinks, streams)
 }
 
-fn query_pactl_mixer() -> (Vec<AudioSinkEntry>, Vec<AudioAppStream>) {
+/// Runs every `pactl` query at once (C locale) and returns each one's output, `None` for a
+/// failed one: opening the flyout waits for the slowest query only, not for their sum.
+fn pactl_outputs(pactl: &std::path::Path, queries: &[&[&str]]) -> Vec<Option<String>> {
+    use std::process::{Command, Stdio};
+    let children: Vec<_> = queries
+        .iter()
+        .map(|args| {
+            Command::new(pactl)
+                .args(*args)
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        })
+        .collect();
+    children
+        .into_iter()
+        .map(|ch| {
+            let out = ch?.wait_with_output().ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        })
+        .collect()
+}
+
+/// One look at the sound server, only when the flyout opens: outputs, app streams, microphone.
+fn query_pactl_mixer() -> (Vec<AudioSinkEntry>, Vec<AudioAppStream>, Option<MicState>) {
     let Some(pactl) = mixer_pactl() else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), None);
     };
-    let def_sink = routing::run(&pactl, &["get-default-sink"])
-        .map(|o| String::from_utf8_lossy(&o).trim().to_string())
-        .unwrap_or_default();
-    let list = |what: &str| routing::list(&pactl, what).unwrap_or_default();
-    parse_mixer(
-        &list("sinks"),
-        &list("sink-inputs"),
-        &def_sink,
+    let out = pactl_outputs(
+        &pactl,
+        &[
+            &["get-default-sink"],
+            &["-f", "json", "list", "sinks"],
+            &["-f", "json", "list", "sink-inputs"],
+            &["get-default-source"],
+            &["get-source-mute", "@DEFAULT_SOURCE@"],
+            &["get-source-volume", "@DEFAULT_SOURCE@"],
+        ],
+    );
+    let text = |i: usize| out.get(i).cloned().flatten().unwrap_or_default();
+    let json = |i: usize| serde_json::from_str(&text(i)).unwrap_or(serde_json::Value::Null);
+    let (sinks, streams) = parse_mixer(
+        &json(1),
+        &json(2),
+        text(0).trim(),
         &routing::load(&routing::routes_path()),
-    )
+    );
+    (sinks, streams, parse_mic(&text(3), &text(4), &text(5)))
 }
 
 fn spawn_pactl(args: &[&str]) {
@@ -3439,6 +3545,9 @@ enum VolumeHover {
     Mute,
     Mixer,
     Header,
+    /// Row `n` of the open output list under the header (`sinks[n]`).
+    OutRow(usize),
+    Mic,
     BtStereoLock,
     StreamMute(usize),
     Output(usize),
@@ -3500,6 +3609,17 @@ fn draw_output_selector(
     );
 }
 
+/// Badge of the microphone row: crimson when muted, teal when live (deeper teal on light
+/// surfaces so white ink stays readable), and the ink with the most contrast on it.
+fn mic_badge_colors(muted: bool, light_surface: bool) -> (Rgb, Rgb) {
+    let bg = match (muted, light_surface) {
+        (true, _) => (0xdc, 0x14, 0x3c),
+        (false, true) => (0x00, 0x7a, 0x6c),
+        (false, false) => (0x2e, 0xd3, 0xb0),
+    };
+    (bg, theme::contrast_ink(bg))
+}
+
 pub enum VolumeFlyoutHit {
     ToggleMute,
     SetLevel(u8),
@@ -3520,8 +3640,19 @@ pub struct VolumeFlyoutPopup {
     dev_bat_rect: [i32; 4],
     bt_lock_rect: [i32; 4],
     mixer_rect: [i32; 4],
+    mic_rect: [i32; 4],
+    mic_badge_rect: [i32; 4],
+    /// Output list under the header: rectangle + index into `sinks`.
+    out_rows: Vec<([i32; 4], usize)>,
+    /// The output list under the header is open.
+    outputs_open: bool,
     pub sinks: Vec<AudioSinkEntry>,
     pub streams: Vec<AudioAppStream>,
+    /// Every stream (shown or not) that follows the default output when it changes.
+    follow_inputs: Vec<i64>,
+    pub mic: Option<MicState>,
+    /// Target of the left button while it is down: it acts on release over the same target.
+    pressed: Option<VolumeHover>,
     pub device_batteries: Vec<DeviceBattery>,
     pub bt_stereo_lock: bool,
     pub dragging_slider: bool,
@@ -3548,8 +3679,15 @@ impl VolumeFlyoutPopup {
             dev_bat_rect: [0; 4],
             bt_lock_rect: [0; 4],
             mixer_rect: [0; 4],
+            mic_rect: [0; 4],
+            mic_badge_rect: [0; 4],
+            out_rows: Vec::new(),
+            outputs_open: false,
             sinks: Vec::new(),
             streams: Vec::new(),
+            follow_inputs: Vec::new(),
+            mic: None,
+            pressed: None,
             device_batteries: Vec::new(),
             bt_stereo_lock: false,
             dragging_slider: false,
@@ -3583,25 +3721,48 @@ impl VolumeFlyoutPopup {
         self.device_batteries = devs;
     }
 
+    /// Reads the sound server once; called only when the flyout opens (no polling while closed).
     pub fn refresh_mixer(&mut self) {
-        let (sinks, streams) = query_pactl_mixer();
-        self.sinks = sinks;
-        self.streams = streams;
+        let (sinks, streams, mic) = query_pactl_mixer();
+        self.set_mixer(sinks, streams, mic);
         self.bt_stereo_lock = bt_stereo::bt_stereo_lock_enabled(&bt_stereo::default_config_dir());
+    }
+
+    fn set_mixer(&mut self, sinks: Vec<AudioSinkEntry>, streams: Vec<AudioAppStream>, mic: Option<MicState>) {
+        let (shown, follow) = split_rows(streams, &sinks);
+        self.sinks = sinks;
+        self.streams = shown;
+        self.follow_inputs = follow;
+        self.mic = mic;
         self.menu = None;
+        self.outputs_open = false;
+        self.pressed = None;
         self.dragging_stream = None;
     }
 
     pub fn active_sink_label(&self) -> String {
-        if let Some(s) = self.sinks.iter().find(|s| s.is_default).or_else(|| self.sinks.first()) {
-            if self.sinks.len() > 1 {
-                format!("{}  ▾", s.desc)
-            } else {
-                s.desc.clone()
-            }
+        self.sinks
+            .iter()
+            .find(|s| s.is_default)
+            .or_else(|| self.sinks.first())
+            .map_or_else(|| "Speakers (Default Output)".to_string(), |s| s.desc.clone())
+    }
+
+    /// Heights of the output list under the header (0 while closed) and of the microphone row.
+    fn middle_heights(&self, scale: f32, ui_style: UiStyle) -> (i32, i32) {
+        let p = |l: f32| (l * scale).round() as i32;
+        let modern = ui_style.is_modern();
+        let out_h = if self.outputs_open && self.sinks.len() > 1 {
+            p(8.0) + self.sinks.len() as i32 * p(if modern { 28.0 } else { 24.0 })
         } else {
-            "Speakers (Default Output)".to_string()
-        }
+            0
+        };
+        let mic_h = if self.mic.is_some() {
+            p(if modern { 40.0 } else { 32.0 })
+        } else {
+            0
+        };
+        (out_h, mic_h)
     }
 
     fn extra_bottom_heights(&self, scale: f32, ui_style: UiStyle) -> (i32, i32) {
@@ -3624,7 +3785,8 @@ impl VolumeFlyoutPopup {
     fn compute_size(&self, scale: f32, ui_style: UiStyle) -> (i32, i32) {
         let p = |l: f32| (l * scale).round() as i32;
         let (bat_h, bt_h) = self.extra_bottom_heights(scale, ui_style);
-        let extra_bottom = bat_h + bt_h;
+        let (out_h, mic_h) = self.middle_heights(scale, ui_style);
+        let extra_bottom = bat_h + bt_h + out_h + mic_h;
         if ui_style.is_modern() {
             let w = p(340.0);
             let h = if self.streams.is_empty() {
@@ -3737,8 +3899,11 @@ impl VolumeFlyoutPopup {
         }
     }
 
-    /// Every rectangle of the flyout, top to bottom: apps, separator, output device + master
-    /// slider, footer. Drawing and hit-testing both read these, so they cannot drift apart.
+    /// Every rectangle of the flyout, top to bottom (Fitts's law: the flyout opens right above the
+    /// taskbar speaker, so the pointer comes in from the bottom and the daily controls sit there):
+    /// apps, separator, output switcher (+ its list, BT device batteries, BT stereo lock), the
+    /// Audio Center pill, the microphone row and, at the very bottom, the master slider.
+    /// Drawing and hit-testing both read these, so they cannot drift apart.
     fn layout(&mut self, w: i32, h: i32, scale: f32, ui_style: UiStyle) {
         let p = |l: f32| (l * scale).round() as i32;
         let modern = ui_style.is_modern();
@@ -3746,36 +3911,65 @@ impl VolumeFlyoutPopup {
         let pct_w = p(38.0);
         let n = self.streams.len() as i32;
 
-        // The master block keeps its place above the optional BT/device rows + footer.
+        // Bottom-up: master section, mic row, footer pill, BT lock, device batteries; the
+        // output header sits on top of them and its open list grows the flyout upward.
         let (bat_h, bt_h) = self.extra_bottom_heights(scale, ui_style);
-        let extra_bottom = bat_h + bt_h;
-        let footer_h = p(if modern { 42.0 } else { 32.0 });
+        let (out_h, mic_h) = self.middle_heights(scale, ui_style);
+        let extra_bottom = bat_h + bt_h + out_h + mic_h;
+        let (master_h, footer_h) = if modern { (p(48.0), p(42.0)) } else { (p(46.0), p(32.0)) };
         let top = h - p(if modern { 130.0 } else { 108.0 }) - extra_bottom;
+        let master_y = h - master_h;
+        let mic_y = master_y - mic_h;
+        let footer_y = mic_y - footer_h;
+        let bt_y = footer_y - bt_h;
+        let bat_y = bt_y - bat_h;
         let (hdr, row_y, row_h, mute_w, gap) = if modern {
             let hdr = [pad, top + p(10.0), w - pad * 2, p(30.0)];
-            (hdr, top + p(48.0), p(32.0), p(32.0), (p(10.0), p(8.0)))
+            (hdr, master_y + p(8.0), p(32.0), p(32.0), (p(10.0), p(8.0)))
         } else {
             let hdr = [pad - p(4.0), top + p(6.0), w - (pad - p(4.0)) * 2, p(24.0)];
-            (hdr, top + p(36.0), p(28.0), p(30.0), (p(8.0), p(6.0)))
+            (hdr, master_y + p(9.0), p(28.0), p(30.0), (p(8.0), p(6.0)))
         };
         self.header_rect = hdr;
+        self.out_rows = if out_h > 0 {
+            let item_h = p(if modern { 28.0 } else { 24.0 });
+            let y0 = hdr[1] + hdr[3] + p(4.0);
+            (0..self.sinks.len())
+                .map(|i| ([hdr[0], y0 + i as i32 * item_h, hdr[2], item_h], i))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if mic_h > 0 {
+            let (mr, bh) = if modern {
+                ([pad, mic_y + p(3.0), w - pad * 2, p(34.0)], p(24.0))
+            } else {
+                ([pad - p(4.0), mic_y + p(2.0), w - (pad - p(4.0)) * 2, p(28.0)], p(20.0))
+            };
+            let bw = p(84.0);
+            self.mic_rect = mr;
+            self.mic_badge_rect = [mr[0] + mr[2] - p(5.0) - bw, mr[1] + (mr[3] - bh) / 2, bw, bh];
+        } else {
+            self.mic_rect = [0; 4];
+            self.mic_badge_rect = [0; 4];
+        }
         self.mute_rect = [pad, row_y, mute_w, row_h];
         let tr_x = pad + mute_w + gap.0;
         self.track_rect = [tr_x, row_y, (w - pad - pct_w - tr_x - gap.1).max(p(40.0)), row_h];
         self.dev_bat_rect = if bat_h > 0 {
-            [pad, h - footer_h - bt_h - bat_h + p(2.0), w - pad * 2, (bat_h - p(4.0)).max(p(16.0))]
+            [pad, bat_y + p(2.0), w - pad * 2, (bat_h - p(4.0)).max(p(16.0))]
         } else {
             [0; 4]
         };
         self.bt_lock_rect = if bt_h > 0 {
-            [pad, h - footer_h - bt_h + p(2.0), w - pad * 2, (bt_h - p(6.0)).max(p(20.0))]
+            [pad, bt_y + p(2.0), w - pad * 2, (bt_h - p(6.0)).max(p(20.0))]
         } else {
             [0; 4]
         };
         self.mixer_rect = if modern {
-            [pad, h - p(42.0) + p(6.0), w - pad * 2, p(28.0)]
+            [pad, footer_y + p(6.0), w - pad * 2, p(28.0)]
         } else {
-            [pad, h - p(32.0) + p(3.0), w - pad * 2, p(26.0)]
+            [pad, footer_y + p(3.0), w - pad * 2, p(26.0)]
         };
 
         // App rows
@@ -3898,6 +4092,138 @@ impl VolumeFlyoutPopup {
         }
     }
 
+    /// `v` / `^` at the right of the output header while there is more than one output.
+    fn draw_header_chevron(&self, surf: &mut ShmSurface, scale: f32, col: Rgb) {
+        if self.sinks.len() < 2 {
+            return;
+        }
+        let p = |l: f32| (l * scale).round() as i32;
+        let [x, y, w, h] = self.header_rect;
+        let edge = if self.outputs_open { BarEdge::Bottom } else { BarEdge::Top };
+        crate::glyphs::draw_chevron_glyph(surf, x + w - p(16.0), y + h / 2, scale * 0.8, edge, col);
+    }
+
+    /// Open output list under the header: one row per output, the default one marked.
+    fn draw_output_list(
+        &self,
+        surf: &mut ShmSurface,
+        engine: &mut Option<TextEngine>,
+        scale: f32,
+        ink: &MixerInk,
+    ) {
+        let (Some(&(first, _)), Some(&(last, _))) = (self.out_rows.first(), self.out_rows.last()) else {
+            return;
+        };
+        let p = |l: f32| (l * scale).round() as i32;
+        let bdr = p(1.0).max(1);
+        let (x, y, w) = (first[0], first[1], first[2]);
+        let h = last[1] + last[3] - y;
+        let rad = if ink.modern { p(8.0) } else { 0 };
+        fill_rounded_rect(surf, x, y, w, h, rad, ink.bg);
+        stroke_rounded_rect(surf, x, y, w, h, rad, bdr, ink.border);
+        for &(r, i) in &self.out_rows {
+            let Some(sink) = self.sinks.get(i) else { continue };
+            if self.hover == VolumeHover::OutRow(i) {
+                let (ix, iw) = (r[0] + p(3.0), r[2] - p(6.0));
+                let rr = if ink.modern { p(6.0) } else { 0 };
+                fill_rounded_rect(surf, ix, r[1] + p(2.0), iw, r[3] - p(4.0), rr, ink.hover);
+            }
+            if sink.is_default {
+                let bh = (r[3] - p(14.0)).max(p(8.0));
+                fill_rounded_rect(
+                    surf,
+                    r[0] + p(7.0),
+                    r[1] + (r[3] - bh) / 2,
+                    p(3.0).max(2),
+                    bh,
+                    if ink.modern { p(1.5) } else { 0 },
+                    ink.accent,
+                );
+            }
+            draw_text_centered_v(
+                surf,
+                engine,
+                r[0] + p(18.0),
+                r[1],
+                r[3],
+                r[0] + r[2] - p(10.0),
+                &sink.desc,
+                11.0,
+                scale,
+                if sink.is_default { FontRole::UiBold } else { FontRole::UiRegular },
+                ink.text,
+            );
+        }
+    }
+
+    /// Microphone row: glyph, name + level + `[M]` hint, and the one-click mute badge.
+    fn draw_mic_row(
+        &self,
+        surf: &mut ShmSurface,
+        engine: &mut Option<TextEngine>,
+        scale: f32,
+        ink: &MixerInk,
+    ) {
+        let Some(mic) = self.mic else { return };
+        let p = |l: f32| (l * scale).round() as i32;
+        let bdr = p(1.0).max(1);
+        let r = self.mic_rect;
+        let hot = self.hover == VolumeHover::Mic;
+        let down = hot && self.pressed == Some(VolumeHover::Mic);
+        let row_bg = if hot { ink.hover } else { ink.bg };
+        if ink.modern {
+            let rad = r[3] / 2;
+            fill_rounded_rect(surf, r[0], r[1], r[2], r[3], rad, row_bg);
+            let edge = if mic.muted { ink.danger } else { ink.border };
+            stroke_rounded_rect(surf, r[0], r[1], r[2], r[3], rad, bdr, edge);
+        } else if hot {
+            surf.fill_rect(r[0], r[1], r[2], r[3], row_bg);
+        }
+        let ic = if mic.muted { ink.danger } else { ink.text };
+        let gx = self.mute_rect[0] + self.mute_rect[2] / 2;
+        crate::glyphs::draw_mic_glyph(surf, gx, r[1] + r[3] / 2, p(18.0), ic, mic.muted, ink.danger, row_bg);
+
+        let badge = self.mic_badge_rect;
+        let tx = self.track_rect[0];
+        let right = badge[0] - p(6.0);
+        let label = "Microphone";
+        let lw = engine.as_mut().map_or(p(64.0), |e| e.measure_width(label, 11.0, scale, FontRole::UiBold));
+        draw_text_centered_v(surf, engine, tx, r[1], r[3], right, label, 11.0, scale, FontRole::UiBold, ink.text);
+        let info = format!("{}%  [M]", mic.level);
+        draw_text_centered_v(
+            surf,
+            engine,
+            tx + lw + p(8.0),
+            r[1],
+            r[3],
+            right,
+            &info,
+            10.0,
+            scale,
+            FontRole::UiRegular,
+            ink.dim,
+        );
+
+        let light = theme::contrast_ink(ink.bg) != (255, 255, 255);
+        let (bg, fg) = mic_badge_colors(mic.muted, light);
+        let bg = if down { mix_rgb(bg, (0, 0, 0), 0.2) } else { bg };
+        let brad = if ink.modern { badge[3] / 2 } else { 0 };
+        fill_rounded_rect(surf, badge[0], badge[1], badge[2], badge[3], brad, bg);
+        draw_text_centered_hv(
+            surf,
+            engine,
+            badge[0],
+            badge[1],
+            badge[2],
+            badge[3],
+            if mic.muted { "Mic Muted" } else { "Mic Live" },
+            10.0,
+            scale,
+            FontRole::UiBold,
+            fg,
+        );
+    }
+
     fn draw_output_menu(
         &self,
         surf: &mut ShmSurface,
@@ -3988,7 +4314,7 @@ impl VolumeFlyoutPopup {
             let tok = modern_tokens_for(mode, accent);
             let shape_r = draw_modern_flyout_frame(surf, w, h, scale, &tok, flyout_bg, None, bdr);
 
-            // 1. Pill device switcher header
+            // Output device switcher pill header (above the Audio Center pill)
             let hdr_r = self.header_rect;
             let hdr_rad = ModernTokens::radius_px(tok.r_pill, hdr_r[2], hdr_r[3], scale);
             let hdr_hot = self.hover == VolumeHover::Header;
@@ -4017,15 +4343,16 @@ impl VolumeFlyoutPopup {
                 hdr_r[0] + p(12.0),
                 hdr_r[1],
                 hdr_r[3],
-                hdr_r[0] + hdr_r[2] - p(12.0),
+                hdr_r[0] + hdr_r[2] - p(if multi_sink { 32.0 } else { 12.0 }),
                 &sink_lbl,
                 11.5,
                 scale,
                 FontRole::UiBold,
                 tok.text,
             );
+            self.draw_header_chevron(surf, scale, if hdr_hot { tok.text } else { tok.muted });
 
-            // 2. Master slider row: Circular mute pill + Full-pill slider + Percentage
+            // Master slider row at the very bottom: circular mute pill + full-pill slider + percentage
             let mute_r = self.mute_rect;
             let mute_rad = ModernTokens::radius_px(tok.r_pill, mute_r[2], mute_r[3], scale);
             let mute_hot = self.hover == VolumeHover::Mute;
@@ -4075,7 +4402,7 @@ impl VolumeFlyoutPopup {
                 tok.text,
             );
 
-            // 3. Per-app mixer section card at the top, separator under it
+            // Per-app mixer section card at the top, separator under it
             let ink = MixerInk {
                 modern: true,
                 bg: tok.card2,
@@ -4124,8 +4451,10 @@ impl VolumeFlyoutPopup {
                 }
                 surf.fill_rect(pad, self.sep_y, w - pad * 2, bdr, tok.border);
             }
+            self.draw_output_list(surf, engine, scale, &ink);
+            self.draw_mic_row(surf, engine, scale, &ink);
 
-            // 3b. Connected Bluetooth / controller peripheral batteries strip
+            // Connected Bluetooth / controller peripheral batteries strip (under the output switcher)
             if self.dev_bat_rect[3] > 0 && !self.device_batteries.is_empty() {
                 let br = self.dev_bat_rect;
                 let br_rad = ModernTokens::radius_px(tok.r_card, br[2], br[3], scale);
@@ -4152,7 +4481,7 @@ impl VolumeFlyoutPopup {
                 }
             }
 
-            // 3c. Compact Bluetooth A2DP Stereo Lock toggle row (when BT sink is present)
+            // Compact Bluetooth A2DP Stereo Lock toggle row (when BT sink is present)
             if self.bt_lock_rect[3] > 0 {
                 let tr = self.bt_lock_rect;
                 let tr_rad = ModernTokens::radius_px(tok.r_pill, tr[2], tr[3], scale);
@@ -4216,7 +4545,7 @@ impl VolumeFlyoutPopup {
                 );
             }
 
-            // 4. Pill "Audio Center / Open Sound settings" footer link
+            // Pill "Audio Center / Open Sound settings" link between the output block and mic + master
             let mix_r = self.mixer_rect;
             let mix_rad = ModernTokens::radius_px(tok.r_pill, mix_r[2], mix_r[3], scale);
             let mix_hot = self.hover == VolumeHover::Mixer;
@@ -4272,13 +4601,14 @@ impl VolumeFlyoutPopup {
             pad,
             hdr_r[1],
             hdr_r[3],
-            w - pad,
+            hdr_r[0] + hdr_r[2] - p(if multi_sink { 28.0 } else { 4.0 }),
             &sink_lbl,
             11.5,
             scale,
             FontRole::UiRegular,
             pal.text,
         );
+        self.draw_header_chevron(surf, scale, pal.text);
 
         // Master slider row: Mute button + Slider track + Percentage
         let mute_r = self.mute_rect;
@@ -4383,6 +4713,8 @@ impl VolumeFlyoutPopup {
             }
             surf.fill_rect(pad, self.sep_y, w - pad * 2, bdr, pal.border);
         }
+        self.draw_output_list(surf, engine, scale, &ink);
+        self.draw_mic_row(surf, engine, scale, &ink);
 
         // Connected peripheral batteries strip (Classic)
         if self.dev_bat_rect[3] > 0 && !self.device_batteries.is_empty() {
@@ -4446,10 +4778,12 @@ impl VolumeFlyoutPopup {
             );
         }
 
-        // Footer: Open Volume mixer / Sound settings link
-        let foot_y = h - p(32.0);
-        surf.fill_rect(bdr, foot_y, w - bdr * 2, bdr, pal.border);
+        // Sound settings band between the output block and the daily controls (mic + master):
+        // a hairline above and below it, edge to edge.
         let mix_r = self.mixer_rect;
+        let foot_y = mix_r[1] - p(3.0);
+        surf.fill_rect(bdr, foot_y, w - bdr * 2, bdr, pal.border);
+        surf.fill_rect(bdr, foot_y + p(32.0) - bdr, w - bdr * 2, bdr, pal.border);
         if self.hover == VolumeHover::Mixer {
             surf.fill_rect(mix_r[0], mix_r[1], mix_r[2], mix_r[3], pal.hover);
         }
@@ -4565,6 +4899,11 @@ impl VolumeFlyoutPopup {
         for st in self.streams.iter_mut().filter(|st| st.key == key) {
             st.route = name.clone();
             st.sink = on_sink;
+            // A pinned app keeps its output when the default one changes; "Default" follows it.
+            self.follow_inputs.retain(|&id| id != st.index);
+            if name.is_none() {
+                self.follow_inputs.push(st.index);
+            }
         }
         if let Some(pactl) = mixer_pactl() {
             if let Err(e) = routing::remember(&routing::routes_path(), &key, name.as_deref()) {
@@ -4585,6 +4924,9 @@ impl VolumeFlyoutPopup {
             }
             return VolumeHover::None;
         }
+        if let Some(&(_, i)) = self.out_rows.iter().find(|(r, _)| hit(*r)) {
+            return VolumeHover::OutRow(i);
+        }
         for (i, st) in self.streams.iter().enumerate() {
             if hit(st.output_rect) {
                 return VolumeHover::Output(i);
@@ -4595,6 +4937,8 @@ impl VolumeFlyoutPopup {
         }
         if hit(self.mute_rect) {
             VolumeHover::Mute
+        } else if self.mic.is_some() && hit(self.mic_rect) {
+            VolumeHover::Mic
         } else if self.has_bluetooth_sink() && hit(self.bt_lock_rect) {
             VolumeHover::BtStereoLock
         } else if hit(self.mixer_rect) {
@@ -4644,41 +4988,87 @@ impl VolumeFlyoutPopup {
         true
     }
 
-    pub fn handle_click(&mut self, mx: i32, my: i32) -> VolumeFlyoutHit {
+    /// Left button down. Sliders start dragging at once; every other target only remembers
+    /// itself and acts in `handle_release` if the button comes up over it again.
+    pub fn handle_press(&mut self, mx: i32, my: i32) -> VolumeFlyoutHit {
         let hit = |r: [i32; 4]| in_px_rect(r, mx, my);
-        // An open output list takes every click: a row picks it, anything else closes the list.
-        if let Some(menu) = self.menu.take() {
-            if let Some(&(_, opt)) = menu.rows.iter().find(|(r, _)| hit(*r)) {
-                self.choose_output(menu.stream, opt);
+        self.pressed = None;
+        if self.menu.is_none() {
+            if hit(self.track_rect) {
+                self.dragging_slider = true;
+                return VolumeFlyoutHit::SetLevel(self.level_for_x(mx));
+            }
+            if let Some(i) = self.streams.iter().position(|st| hit(st.track_rect)) {
+                let lvl = Self::level_in_rect(self.streams[i].track_rect, mx);
+                self.dragging_stream = Some(i);
+                self.set_stream_level(i, lvl);
+                return VolumeFlyoutHit::StreamChanged;
+            }
+        }
+        let target = self.hover_at(mx, my);
+        self.pressed = Some(target);
+        self.hover = target;
+        VolumeFlyoutHit::StreamChanged
+    }
+
+    /// Left button up: ends a slider drag, or acts on the pressed target when the pointer is
+    /// still over it (dragged off = cancelled).
+    pub fn handle_release(&mut self, mx: i32, my: i32) -> VolumeFlyoutHit {
+        if self.dragging_slider || self.dragging_stream.is_some() {
+            self.dragging_slider = false;
+            self.dragging_stream = None;
+            self.pressed = None;
+            return VolumeFlyoutHit::None;
+        }
+        let Some(pressed) = self.pressed.take() else {
+            return VolumeFlyoutHit::None;
+        };
+        let here = self.hover_at(mx, my);
+        self.hover = here;
+        // An open per-app output list takes every click: a row picks it, a click beside it
+        // closes it, a press dragged between the two does nothing.
+        if self.menu.is_some() {
+            match (pressed, here) {
+                (VolumeHover::Option(a), VolumeHover::Option(b)) if a == b => {
+                    if let Some(menu) = self.menu.take() {
+                        self.choose_output(menu.stream, a);
+                    }
+                }
+                (VolumeHover::Option(_), _) | (_, VolumeHover::Option(_)) => {}
+                _ => self.menu = None,
             }
             self.hover = self.hover_at(mx, my);
             return VolumeFlyoutHit::StreamChanged;
         }
-        if hit(self.header_rect) && self.sinks.len() > 1 {
-            let cur = self.sinks.iter().position(|s| s.is_default).unwrap_or(0);
-            let next = (cur + 1) % self.sinks.len();
-            for (i, s) in self.sinks.iter_mut().enumerate() {
-                s.is_default = i == next;
+        if pressed != here {
+            return VolumeFlyoutHit::StreamChanged;
+        }
+        match here {
+            VolumeHover::Header => {
+                self.outputs_open = !self.outputs_open;
+                VolumeFlyoutHit::StreamChanged
             }
-            // Streams on the default output follow it.
-            let (old_idx, new_idx) = (self.sinks[cur].index, self.sinks[next].index);
-            for st in self.streams.iter_mut().filter(|st| st.sink == Some(old_idx)) {
-                st.sink = Some(new_idx);
+            VolumeHover::OutRow(n) => {
+                if self.switch_output(n) {
+                    VolumeFlyoutHit::SwitchSink
+                } else {
+                    VolumeFlyoutHit::StreamChanged
+                }
             }
-            let sink_name = self.sinks[next].name.clone();
-            spawn_pactl(&["set-default-sink", &sink_name]);
-            return VolumeFlyoutHit::SwitchSink;
-        }
-        if hit(self.mute_rect) {
-            return VolumeFlyoutHit::ToggleMute;
-        }
-        if hit(self.track_rect) {
-            self.dragging_slider = true;
-            return VolumeFlyoutHit::SetLevel(self.level_for_x(mx));
-        }
-        for i in 0..self.streams.len() {
-            let st = &mut self.streams[i];
-            if hit(st.output_rect) {
+            VolumeHover::Mute => VolumeFlyoutHit::ToggleMute,
+            VolumeHover::Mic => {
+                self.toggle_mic();
+                VolumeFlyoutHit::StreamChanged
+            }
+            VolumeHover::StreamMute(i) => {
+                if let Some(st) = self.streams.get_mut(i) {
+                    st.muted = !st.muted;
+                    let m = if st.muted { "1" } else { "0" };
+                    spawn_pactl(&["set-sink-input-mute", &st.index.to_string(), m]);
+                }
+                VolumeFlyoutHit::StreamChanged
+            }
+            VolumeHover::Output(i) => {
                 self.menu = Some(OutputMenu {
                     stream: i,
                     scroll: 0,
@@ -4686,30 +5076,67 @@ impl VolumeFlyoutPopup {
                     rows: Vec::new(),
                 });
                 self.hover = VolumeHover::None;
-                return VolumeFlyoutHit::StreamChanged;
+                VolumeFlyoutHit::StreamChanged
             }
-            if hit(st.mute_rect) {
-                st.muted = !st.muted;
-                let m = if st.muted { "1" } else { "0" };
-                spawn_pactl(&["set-sink-input-mute", &st.index.to_string(), m]);
-                return VolumeFlyoutHit::StreamChanged;
+            VolumeHover::BtStereoLock => {
+                self.bt_stereo_lock = !self.bt_stereo_lock;
+                VolumeFlyoutHit::ToggleBtStereoLock
             }
-            if hit(st.track_rect) {
-                let lvl = Self::level_in_rect(st.track_rect, mx);
-                self.dragging_stream = Some(i);
-                self.set_stream_level(i, lvl);
-                return VolumeFlyoutHit::StreamChanged;
+            VolumeHover::Mixer => VolumeFlyoutHit::OpenMixer,
+            VolumeHover::None | VolumeHover::Option(_) => VolumeFlyoutHit::None,
+        }
+    }
+
+    /// Press and release at one spot, as a quick click does.
+    #[cfg(test)]
+    fn handle_click(&mut self, mx: i32, my: i32) -> VolumeFlyoutHit {
+        let down = self.handle_press(mx, my);
+        if self.dragging_slider || self.dragging_stream.is_some() {
+            return down;
+        }
+        self.handle_release(mx, my)
+    }
+
+    /// Makes `sinks[n]` the default output and moves every stream that follows the default
+    /// (all but the apps pinned to another output) there at once, so a running game or voice
+    /// chat switches instantly. `false` when it already was the default.
+    fn switch_output(&mut self, n: usize) -> bool {
+        self.outputs_open = false;
+        let Some(target) = self.sinks.get(n).cloned() else {
+            return false;
+        };
+        if target.is_default {
+            return false;
+        }
+        for (i, s) in self.sinks.iter_mut().enumerate() {
+            s.is_default = i == n;
+        }
+        for st in self.streams.iter_mut() {
+            if self.follow_inputs.contains(&st.index) {
+                st.sink = Some(target.index);
             }
         }
-        if self.has_bluetooth_sink() && hit(self.bt_lock_rect) {
-            self.bt_stereo_lock = !self.bt_stereo_lock;
-            return VolumeFlyoutHit::ToggleBtStereoLock;
+        if let Some(pactl) = mixer_pactl() {
+            // Waited for, so the taskbar's own volume reads the new output right after.
+            if let Err(e) = routing::run(&pactl, &["set-default-sink", &target.name]) {
+                eprintln!("nfua-taskbar: the default output stays: {e}");
+            }
+            for id in &self.follow_inputs {
+                spawn_pactl(&["move-sink-input", &id.to_string(), &target.name]);
+            }
         }
-        if hit(self.mixer_rect) {
-            VolumeFlyoutHit::OpenMixer
-        } else {
-            VolumeFlyoutHit::None
-        }
+        true
+    }
+
+    /// Mutes or unmutes the default microphone (`[M]` or a click); `false` without one.
+    pub fn toggle_mic(&mut self) -> bool {
+        let Some(mic) = self.mic.as_mut() else {
+            return false;
+        };
+        mic.muted = !mic.muted;
+        let m = if mic.muted { "1" } else { "0" };
+        spawn_pactl(&["set-source-mute", "@DEFAULT_SOURCE@", m]);
+        true
     }
 
     pub fn hide(&mut self, conn: &RustConnection) {
@@ -4726,6 +5153,8 @@ impl VolumeFlyoutPopup {
         self.dragging_slider = false;
         self.dragging_stream = None;
         self.hover = VolumeHover::None;
+        self.pressed = None;
+        self.outputs_open = false;
         self.menu = None;
         self.rect = [0; 4];
         self.shaped_radius = 0;
@@ -5878,8 +6307,7 @@ mod tests {
         let routes = Routes::from([("voice-app".to_string(), "out.headphones".to_string())]);
         let (sinks, streams) = parse_mixer(&sinks, &inputs.into(), "out.speakers", &routes);
         let mut vol = VolumeFlyoutPopup::new();
-        vol.sinks = sinks;
-        vol.streams = streams;
+        vol.set_mixer(sinks, streams, None);
         vol
     }
 
@@ -5914,35 +6342,164 @@ mod tests {
         assert!(s.is_empty() && i.is_empty());
     }
 
-    #[test]
-    fn test_volume_flyout_apps_on_top_master_above_footer() {
-        for style in [UiStyle::Classic, UiStyle::Modern] {
-            for scale in [1.0, 1.25, 1.5, 2.0] {
-                for apps in [0usize, 1, 3, 6] {
-                    let mut vol = sample_mixer(apps);
-                    let (w, h) = lay(&mut vol, scale, style);
-                    let ctx = format!("{style:?} {scale} {apps}");
-                    let mut y = 0;
-                    for st in &vol.streams {
-                        assert!(st.output_rect[1] >= y, "{ctx}");
-                        assert!(st.output_rect[1] + st.output_rect[3] <= st.mute_rect[1], "{ctx}");
-                        assert!(st.mute_rect[0] + st.mute_rect[2] < st.track_rect[0], "{ctx}");
-                        y = st.track_rect[1] + st.track_rect[3];
-                    }
-                    if apps > 0 {
-                        assert!(y < vol.sep_y && vol.sep_y < vol.header_rect[1], "{ctx}");
-                    }
-                    assert!(y < vol.header_rect[1], "{ctx}");
-                    assert!(vol.header_rect[1] + vol.header_rect[3] <= vol.track_rect[1], "{ctx}");
-                    assert!(vol.track_rect[1] + vol.track_rect[3] <= vol.mixer_rect[1], "{ctx}");
-                    assert!(vol.mixer_rect[1] + vol.mixer_rect[3] <= h, "{ctx}");
-                    assert!(vol.mixer_rect[0] + vol.mixer_rect[2] <= w, "{ctx}");
+    fn bottom(r: [i32; 4]) -> i32 {
+        r[1] + r[3]
+    }
 
-                    // The master block sits where it sits without apps, counted from the bottom.
-                    let mut bare = sample_mixer(0);
-                    let (_, bh) = lay(&mut bare, scale, style);
-                    assert_eq!(h - vol.track_rect[1], bh - bare.track_rect[1], "{ctx}");
-                    assert_eq!(h - vol.mixer_rect[1], bh - bare.mixer_rect[1], "{ctx}");
+    /// Fitts's law, bottom-up: Apps < Output switcher < Audio Center < Microphone < Master slider,
+    /// the master slider right above the taskbar speaker the pointer comes from.
+    #[test]
+    fn test_volume_flyout_bottom_up_order_apps_output_center_mic_master() {
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                for apps in [0usize, 1, 3, 6] {
+                    for (mic, bt, open) in [(false, false, false), (true, false, false), (true, true, false), (true, true, true)] {
+                        let mut vol = sample_mixer(apps);
+                        if mic {
+                            vol.mic = Some(MicState { muted: false, level: 72 });
+                        }
+                        if bt {
+                            vol.sinks.push(AudioSinkEntry {
+                                index: 9,
+                                name: "bluez_output.AA_BB.a2dp-sink".into(),
+                                desc: "Wireless Headphones".into(),
+                                is_default: false,
+                            });
+                            vol.set_device_batteries(vec![DeviceBattery {
+                                name: "Wireless Controller".into(),
+                                percent: 85,
+                                status: "Discharging".into(),
+                            }]);
+                        }
+                        vol.outputs_open = open;
+                        let (w, h) = lay(&mut vol, scale, style);
+                        let ctx = format!("{style:?} {scale} apps={apps} mic={mic} bt={bt} open={open}");
+
+                        // 1. Apps
+                        let mut y = 0;
+                        for st in &vol.streams {
+                            assert!(st.output_rect[1] >= y, "{ctx}");
+                            assert!(bottom(st.output_rect) <= st.mute_rect[1], "{ctx}");
+                            assert!(st.mute_rect[0] + st.mute_rect[2] < st.track_rect[0], "{ctx}");
+                            y = bottom(st.track_rect);
+                        }
+                        if apps > 0 {
+                            assert!(y < vol.sep_y && vol.sep_y < vol.header_rect[1], "{ctx}");
+                        }
+                        // 2. Output switcher (+ open list, BT batteries, BT stereo lock)
+                        assert!(y < vol.header_rect[1], "{ctx}");
+                        let mut y = bottom(vol.header_rect);
+                        assert_eq!(vol.out_rows.len(), if open { 4 } else { 0 }, "{ctx}");
+                        for &(r, _) in &vol.out_rows {
+                            assert!(r[1] >= y, "{ctx}");
+                            y = bottom(r);
+                        }
+                        for r in [vol.dev_bat_rect, vol.bt_lock_rect] {
+                            assert_eq!(r[3] > 0, bt, "{ctx}");
+                            if bt {
+                                assert!(r[1] >= y, "{ctx}");
+                                y = bottom(r);
+                            }
+                        }
+                        // 3. Audio Center pill
+                        assert!(y <= vol.mixer_rect[1], "{ctx}");
+                        let y = bottom(vol.mixer_rect);
+                        // 4. Microphone row
+                        let y = if mic {
+                            assert!(y <= vol.mic_rect[1], "{ctx}");
+                            bottom(vol.mic_rect)
+                        } else {
+                            assert_eq!(vol.mic_rect, [0; 4], "{ctx}");
+                            y
+                        };
+                        // 5. Master slider, at the very bottom
+                        assert!(y < vol.track_rect[1] && y < vol.mute_rect[1], "{ctx}");
+                        assert!(bottom(vol.track_rect) <= h && bottom(vol.mute_rect) <= h, "{ctx}");
+                        for r in [vol.header_rect, vol.mixer_rect, vol.track_rect, vol.mic_rect, vol.bt_lock_rect] {
+                            assert!(r[0] >= 0 && r[0] + r[2] <= w, "{ctx}");
+                        }
+
+                        // The master slider never moves: same distance from the bottom edge
+                        // whatever is shown above it.
+                        let mut bare = sample_mixer(0);
+                        let (_, bh) = lay(&mut bare, scale, style);
+                        assert_eq!(h - vol.track_rect[1], bh - bare.track_rect[1], "{ctx}");
+                        let mic_h = vol.middle_heights(scale, style).1;
+                        assert_eq!(h - vol.mixer_rect[1], bh - bare.mixer_rect[1] + mic_h, "{ctx}");
+                        assert!(h - bottom(vol.track_rect) <= p_of(scale, 10.0), "{ctx}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The whole esport strip (3 apps, BT output + stereo lock, controller battery, mic) in the
+    /// new bottom-up order renders in both themes and styles at 100-200 % with every section in
+    /// its own band. `NFUA_AUDIO_ORDER_SHOTS=<folder>` saves `audio-order-{dark,light}.png`
+    /// (Modern, 2x) plus every other combination for a look by eye.
+    #[test]
+    fn test_volume_flyout_bottom_up_order_renders_both_themes() {
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                    let mut vol = sample_mixer(3);
+                    vol.mic = Some(MicState { muted: false, level: 72 });
+                    vol.sinks.push(AudioSinkEntry {
+                        index: 9,
+                        name: "bluez_output.AA_BB.a2dp-sink".into(),
+                        desc: "Wireless Headphones".into(),
+                        is_default: false,
+                    });
+                    vol.set_device_batteries(vec![DeviceBattery {
+                        name: "Wireless Controller".into(),
+                        percent: 85,
+                        status: "Discharging".into(),
+                    }]);
+                    let (w, h) = vol.compute_size(scale, style);
+                    vol.rect = [0, 0, w, h];
+                    let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                    let mut eng = TextEngine::new(None);
+                    vol.draw(&mut surf, &mut eng, 65, false, scale, mode, None, (0x00, 0x78, 0xd7), style);
+                    let ctx = format!("{style:?} {mode:?} {scale}");
+                    if let Some(dir) = std::env::var_os("NFUA_AUDIO_ORDER_SHOTS") {
+                        let dir = std::path::Path::new(&dir);
+                        let name = if style.is_modern() && scale == 2.0 {
+                            format!("audio-order-{}.png", if mode == ThemeMode::Dark { "dark" } else { "light" })
+                        } else {
+                            format!("audio-order-{style:?}-{mode:?}-{scale}.png")
+                        };
+                        surf.save_png(&dir.join(name)).unwrap();
+                    }
+                    let px = |x: i32, y: i32| {
+                        let o = ((y * w + x) * 4) as usize;
+                        let b = &surf.pixels()[o..o + 3];
+                        (b[2], b[1], b[0])
+                    };
+                    // Bands, top to bottom, never touch each other.
+                    let bands = [
+                        vol.streams.last().unwrap().row_rect,
+                        vol.header_rect,
+                        vol.dev_bat_rect,
+                        vol.bt_lock_rect,
+                        vol.mixer_rect,
+                        vol.mic_rect,
+                        vol.track_rect,
+                    ];
+                    for pair in bands.windows(2) {
+                        assert!(bottom(pair[0]) <= pair[1][1], "{ctx}: {:?} overlaps {:?}", pair[0], pair[1]);
+                    }
+                    // The master slider's filled part shows the accent, right above the bottom edge.
+                    let t = vol.track_rect;
+                    let accent = if style.is_modern() {
+                        modern_tokens_for(mode, (0x00, 0x78, 0xd7)).accent
+                    } else {
+                        popup_colors(mode, None, (0x00, 0x78, 0xd7)).accent
+                    };
+                    assert_eq!(px(t[0] + t[2] / 4, t[1] + t[3] / 2), accent, "{ctx}");
+                    // The mic badge is drawn in the mic row, above the master slider.
+                    let b = vol.mic_badge_rect;
+                    let light = mode == ThemeMode::Light;
+                    assert_eq!(px(b[0] + p_of(scale, 5.0), b[1] + b[3] / 2), mic_badge_colors(false, light).0, "{ctx}");
                 }
             }
         }
@@ -5966,8 +6523,13 @@ mod tests {
             assert!(!vol.handle_wheel(x, y, 1, 5), "wheel on the master row means the master");
 
             let (x, y) = mid(vol.header_rect);
+            assert!(matches!(vol.handle_click(x, y), VolumeFlyoutHit::StreamChanged));
+            assert!(vol.outputs_open, "the header opens the output list");
+            lay(&mut vol, 2.0, style);
+            let (x, y) = mid(vol.out_rows[1].0);
             assert!(matches!(vol.handle_click(x, y), VolumeFlyoutHit::SwitchSink));
-            assert!(vol.sinks[1].is_default);
+            assert!(vol.sinks[1].is_default && !vol.outputs_open);
+            lay(&mut vol, 2.0, style);
 
             for i in 0..3 {
                 let (x, y) = mid(vol.streams[i].mute_rect);
@@ -6105,15 +6667,15 @@ mod tests {
             assert_eq!(vol.bt_lock_rect, [0; 4]);
             assert_eq!(vol.dev_bat_rect, [0; 4]);
 
-            // Add Bluetooth sink + DualSense controller battery.
+            // Add a Bluetooth sink + a game controller battery.
             vol.sinks.push(AudioSinkEntry {
                 index: 9,
                 name: "bluez_output.AA_BB_CC.a2dp-sink".into(),
-                desc: "WH-1000XM5".into(),
+                desc: "Wireless Headphones".into(),
                 is_default: false,
             });
             vol.set_device_batteries(vec![DeviceBattery {
-                name: "DualSense Wireless Controller".into(),
+                name: "Wireless Controller".into(),
                 percent: 85,
                 status: "Discharging".into(),
             }]);
@@ -6123,9 +6685,11 @@ mod tests {
             assert!(h > base_h, "flyout must expand cleanly for BT lock + peripheral battery");
             assert!(vol.dev_bat_rect[3] > 0);
             assert!(vol.bt_lock_rect[3] > 0);
-            assert!(vol.track_rect[1] + vol.track_rect[3] <= vol.dev_bat_rect[1]);
-            assert!(vol.dev_bat_rect[1] + vol.dev_bat_rect[3] <= vol.bt_lock_rect[1] + 4);
-            assert!(vol.bt_lock_rect[1] + vol.bt_lock_rect[3] <= vol.mixer_rect[1]);
+            // Under the output switcher, above the Audio Center pill and the master slider.
+            assert!(bottom(vol.header_rect) <= vol.dev_bat_rect[1]);
+            assert!(bottom(vol.dev_bat_rect) <= vol.bt_lock_rect[1]);
+            assert!(bottom(vol.bt_lock_rect) <= vol.mixer_rect[1]);
+            assert!(bottom(vol.mixer_rect) < vol.track_rect[1]);
 
             let (bx, by) = mid(vol.bt_lock_rect);
             assert_eq!(vol.hover_at(bx, by), VolumeHover::BtStereoLock);
@@ -6139,6 +6703,309 @@ mod tests {
                 let mut eng = TextEngine::new(None);
                 vol.draw(&mut surf, &mut eng, 70, false, 2.0, mode, None, (0x00, 0x78, 0xd7), style);
             }
+        }
+    }
+
+    // ---- esport audio strip: outputs, microphone, mouse-up ----
+
+    #[test]
+    fn test_parse_sinks_names_descriptions_and_default() {
+        let sinks = serde_json::json!([
+            {"index": 5, "name": "out.analog", "description": "Speakers"},
+            {"index": 6, "name": "out.usb", "description": ""},
+            {"index": 7, "description": "No name, skipped"},
+        ]);
+        let (s, _) = parse_mixer(&sinks, &serde_json::Value::Null, "out.usb", &Routes::new());
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].index, s[0].name.as_str(), s[0].desc.as_str(), s[0].is_default), (5, "out.analog", "Speakers", false));
+        assert_eq!((s[1].desc.as_str(), s[1].is_default), ("out.usb", true), "no description: the name");
+    }
+
+    #[test]
+    fn test_parse_mic_source_mute_and_volume() {
+        assert_eq!(parse_source_mute("Mute: yes\n"), Some(true));
+        assert_eq!(parse_source_mute("Mute: no"), Some(false));
+        assert_eq!(parse_source_mute("garbage"), None);
+        let stereo = "Volume: front-left: 52428 /  80% / -5.81 dB,   front-right: 45875 /  70% / -9.29 dB\n        balance -0.12\n";
+        assert_eq!(parse_volume_percent(stereo), Some(80));
+        assert_eq!(parse_volume_percent("Volume: mono: 98304 / 150% / 10.57 dB"), Some(150));
+        assert_eq!(parse_volume_percent("balance 0.00"), None);
+
+        let mic = parse_mic("in.headset-mic\n", "Mute: no", stereo);
+        assert_eq!(mic, Some(MicState { muted: false, level: 80 }));
+        assert_eq!(parse_mic("in.mic", "Mute: yes", ""), Some(MicState { muted: true, level: 100 }));
+        assert_eq!(parse_mic("", "Mute: no", stereo), None, "no capture source");
+        assert_eq!(parse_mic("out.speakers.monitor", "Mute: no", stereo), None, "a monitor is no mic");
+        assert_eq!(parse_mic("in.mic", "", stereo), None, "the server did not answer");
+    }
+
+    fn stream(index: i64, key: &str, corked: bool, route: Option<&str>) -> AudioAppStream {
+        AudioAppStream {
+            index,
+            key: key.into(),
+            name: key.into(),
+            binary: key.into(),
+            icon_name: String::new(),
+            pid: 0,
+            level: 50,
+            muted: false,
+            corked,
+            sink: Some(1),
+            route: route.map(Into::into),
+            icon: None,
+            row_rect: [0; 4],
+            mute_rect: [0; 4],
+            track_rect: [0; 4],
+            output_rect: [0; 4],
+        }
+    }
+
+    #[test]
+    fn test_split_rows_prefers_playing_apps_and_lists_followers() {
+        let sinks = vec![
+            AudioSinkEntry { index: 1, name: "out.speakers".into(), desc: "Speakers".into(), is_default: true },
+            AudioSinkEntry { index: 2, name: "out.headphones".into(), desc: "Headphones".into(), is_default: false },
+        ];
+        let all = vec![
+            stream(10, "paused-a", true, None),
+            stream(11, "game", false, None),
+            stream(12, "voice", false, Some("out.headphones")),
+            stream(13, "paused-b", true, None),
+            stream(14, "browser", false, Some("out.unplugged")),
+            stream(15, "player", false, None),
+            stream(16, "radio", false, None),
+        ];
+        let (shown, follow) = split_rows(all, &sinks);
+        let ids: Vec<i64> = shown.iter().map(|s| s.index).collect();
+        assert_eq!(ids, vec![11, 12, 14, 15, 16], "5 playing apps, paused ones dropped, order kept");
+        assert_eq!(follow, vec![10, 11, 13, 14, 15, 16], "pinned to a present output stays put");
+
+        let (shown, _) = split_rows(vec![stream(1, "a", true, None), stream(2, "b", false, None)], &sinks);
+        assert_eq!(shown.len(), 2, "with room, paused apps show too");
+    }
+
+    #[test]
+    fn test_output_switcher_moves_following_streams_and_keeps_pinned_ones() {
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let mut vol = sample_mixer(3);
+                let (_, closed_h) = lay(&mut vol, scale, style);
+                assert!(vol.out_rows.is_empty());
+                let (x, y) = mid(vol.header_rect);
+                assert_eq!(vol.hover_at(x, y), VolumeHover::Header);
+                vol.handle_click(x, y);
+                let (w, h) = lay(&mut vol, scale, style);
+                let ctx = format!("{style:?} {scale}");
+                assert_eq!(vol.out_rows.len(), 3, "{ctx}");
+                assert!(h > closed_h, "the open list grows the flyout ({ctx})");
+                let mut y_prev = vol.header_rect[1] + vol.header_rect[3];
+                for &(r, _) in &vol.out_rows {
+                    assert!(r[1] >= y_prev && r[0] + r[2] <= w, "{ctx}");
+                    y_prev = r[1] + r[3];
+                }
+                assert!(y_prev <= vol.mixer_rect[1], "the list sits above the Audio Center pill ({ctx})");
+                assert!(y_prev < vol.track_rect[1], "and above the master slider ({ctx})");
+
+                // The current output: nothing to switch, the list closes.
+                let (x, y) = mid(vol.out_rows[0].0);
+                assert_eq!(vol.hover_at(x, y), VolumeHover::OutRow(0));
+                assert!(matches!(vol.handle_click(x, y), VolumeFlyoutHit::StreamChanged));
+                assert!(!vol.outputs_open && vol.sinks[0].is_default);
+
+                // Headphones: default switches, following apps go along, the pinned one stays.
+                let (x, y) = mid(vol.header_rect);
+                vol.handle_click(x, y);
+                lay(&mut vol, scale, style);
+                let (x, y) = mid(vol.out_rows[1].0);
+                assert!(matches!(vol.handle_click(x, y), VolumeFlyoutHit::SwitchSink));
+                assert_eq!(vol.sinks.iter().filter(|s| s.is_default).count(), 1);
+                assert!(vol.sinks[1].is_default);
+                assert_eq!(vol.streams[0].sink, Some(2), "{ctx}");
+                assert_eq!(vol.streams[2].sink, Some(2), "{ctx}");
+                assert_eq!(vol.follow_inputs, vec![40, 42]);
+                assert_eq!(vol.active_sink_label(), "Headphones");
+                assert_eq!(lay(&mut vol, scale, style).1, closed_h, "closed again, compact again");
+            }
+        }
+    }
+
+    #[test]
+    fn test_single_output_header_is_not_an_expander() {
+        let mut vol = sample_mixer(0);
+        vol.sinks.truncate(1);
+        lay(&mut vol, 1.0, UiStyle::Modern);
+        let (x, y) = mid(vol.header_rect);
+        assert_eq!(vol.hover_at(x, y), VolumeHover::None);
+        assert!(matches!(vol.handle_click(x, y), VolumeFlyoutHit::None));
+        assert!(!vol.outputs_open);
+    }
+
+    #[test]
+    fn test_mic_row_layout_toggle_and_key() {
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                for apps in [0usize, 2, 5] {
+                    let mut vol = sample_mixer(apps);
+                    let (_, bare_h) = lay(&mut vol, scale, style);
+                    assert_eq!(vol.mic_rect, [0; 4], "no mic, no row");
+                    assert!(!vol.toggle_mic());
+                    vol.mic = Some(MicState { muted: false, level: 80 });
+                    vol.sinks.push(AudioSinkEntry {
+                        index: 9,
+                        name: "bluez_output.00_11.a2dp-sink".into(),
+                        desc: "Wireless Headphones".into(),
+                        is_default: false,
+                    });
+                    vol.set_device_batteries(vec![DeviceBattery {
+                        name: "Wireless Controller".into(),
+                        percent: 60,
+                        status: "Discharging".into(),
+                    }]);
+                    let (w, h) = lay(&mut vol, scale, style);
+                    let ctx = format!("{style:?} {scale} {apps}");
+                    assert!(h > bare_h, "{ctx}");
+                    let m = vol.mic_rect;
+                    let b = vol.mic_badge_rect;
+                    // BT rows < Audio Center < mic < master slider.
+                    assert!(bottom(vol.dev_bat_rect) <= vol.bt_lock_rect[1], "{ctx}");
+                    assert!(bottom(vol.bt_lock_rect) <= vol.mixer_rect[1], "{ctx}");
+                    assert!(bottom(vol.mixer_rect) <= m[1], "{ctx}");
+                    assert!(bottom(m) < vol.track_rect[1], "{ctx}");
+                    assert!(bottom(vol.track_rect) <= h && m[0] + m[2] <= w, "{ctx}");
+                    assert!(b[0] > vol.track_rect[0] && b[0] + b[2] <= m[0] + m[2], "{ctx}");
+                    assert!(b[1] >= m[1] && b[1] + b[3] <= m[1] + m[3], "{ctx}");
+
+                    let (x, y) = mid(b);
+                    assert_eq!(vol.hover_at(x, y), VolumeHover::Mic, "{ctx}");
+                    vol.handle_click(x, y);
+                    assert!(vol.mic.unwrap().muted, "{ctx}");
+                    let y = m[1] + m[3] / 2;
+                    vol.handle_click(m[0] + p_of(scale, 4.0), y);
+                    assert!(!vol.mic.unwrap().muted, "the whole row is the button ({ctx})");
+                    assert!(vol.toggle_mic(), "the [M] key");
+                    assert!(vol.mic.unwrap().muted);
+                }
+            }
+        }
+    }
+
+    fn p_of(scale: f32, l: f32) -> i32 {
+        (l * scale).round() as i32
+    }
+
+    #[test]
+    fn test_buttons_act_on_release_and_cancel_when_dragged_off() {
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            let mut vol = sample_mixer(2);
+            vol.mic = Some(MicState { muted: false, level: 100 });
+            lay(&mut vol, 1.5, style);
+            let (mx, my) = mid(vol.mic_rect);
+            let (ox, oy) = mid(vol.mixer_rect);
+
+            // Press does nothing yet; release over it acts.
+            assert!(matches!(vol.handle_press(mx, my), VolumeFlyoutHit::StreamChanged));
+            assert!(!vol.mic.unwrap().muted);
+            vol.handle_release(mx, my);
+            assert!(vol.mic.unwrap().muted);
+
+            // Dragged off: cancelled, both ways.
+            vol.handle_press(mx, my);
+            assert!(matches!(vol.handle_release(ox, oy), VolumeFlyoutHit::StreamChanged));
+            vol.handle_press(ox, oy);
+            assert!(matches!(vol.handle_release(mx, my), VolumeFlyoutHit::StreamChanged));
+            assert!(vol.mic.unwrap().muted);
+            // Released outside the window (another window got the release).
+            vol.handle_press(mx, my);
+            vol.handle_release(-1, -1);
+            assert!(vol.mic.unwrap().muted);
+
+            let (x, y) = mid(vol.mute_rect);
+            assert!(matches!(vol.handle_press(x, y), VolumeFlyoutHit::StreamChanged));
+            assert!(matches!(vol.handle_release(x, y), VolumeFlyoutHit::ToggleMute));
+            assert!(matches!(vol.handle_press(ox, oy), VolumeFlyoutHit::StreamChanged));
+            assert!(matches!(vol.handle_release(ox, oy), VolumeFlyoutHit::OpenMixer));
+
+            let (x, y) = mid(vol.streams[0].mute_rect);
+            vol.handle_press(x, y);
+            vol.handle_release(ox, oy);
+            assert!(!vol.streams[0].muted, "app mute dragged off: cancelled");
+            vol.handle_press(x, y);
+            vol.handle_release(x, y);
+            assert!(vol.streams[0].muted);
+
+            // Sliders follow the press at once and keep dragging until release.
+            let t = vol.streams[1].track_rect;
+            vol.handle_press(t[0], t[1] + t[3] / 2);
+            assert_eq!(vol.streams[1].level, 0);
+            vol.handle_motion(t[0] + t[2], 0);
+            assert_eq!(vol.streams[1].level, 100);
+            assert!(matches!(vol.handle_release(-1, -1), VolumeFlyoutHit::None));
+            assert_eq!(vol.dragging_stream, None);
+            let (x, y) = mid(vol.track_rect);
+            assert!(matches!(vol.handle_press(x, y), VolumeFlyoutHit::SetLevel(50)));
+            assert_eq!(vol.handle_motion(vol.track_rect[0], y).1, Some(0));
+            vol.handle_release(x, y);
+            assert!(!vol.dragging_slider);
+        }
+    }
+
+    #[test]
+    fn test_mic_badge_and_output_list_render_in_both_themes() {
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                for scale in [1.0, 1.5, 2.0] {
+                    for muted in [false, true] {
+                        let mut vol = sample_mixer(2);
+                        vol.mic = Some(MicState { muted, level: 72 });
+                        vol.outputs_open = true;
+                        let (w, h) = vol.compute_size(scale, style);
+                        vol.rect = [0, 0, w, h];
+                        let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                        let mut eng = TextEngine::new(None);
+                        vol.draw(&mut surf, &mut eng, 65, false, scale, mode, None, (0x00, 0x78, 0xd7), style);
+                        if let Some(dir) = std::env::var_os("NFUA_TEST_SHOTS") {
+                            let f = format!("audio-strip-{style:?}-{mode:?}-{scale}-mic{muted}.png");
+                            surf.save_png(&std::path::Path::new(&dir).join(f)).unwrap();
+                        }
+                        let px = |x: i32, y: i32| {
+                            let o = ((y * w + x) * 4) as usize;
+                            let b = &surf.pixels()[o..o + 3];
+                            (b[2], b[1], b[0])
+                        };
+                        let b = vol.mic_badge_rect;
+                        let got = px(b[0] + p_of(scale, 5.0), b[1] + b[3] / 2);
+                        let light = mode == ThemeMode::Light;
+                        let want = mic_badge_colors(muted, light).0;
+                        let ctx = format!("{style:?} {mode:?} {scale} muted={muted}");
+                        assert_eq!(got, want, "{ctx}");
+                        // Badge ink reads on the badge.
+                        let (bg, fg) = mic_badge_colors(muted, light);
+                        assert!(theme::contrast_ratio_rgb(bg, fg) >= 4.0, "{ctx}");
+                        // The current output is marked with the accent bar.
+                        let r0 = vol.out_rows[0].0;
+                        let accent = if style.is_modern() {
+                            modern_tokens_for(mode, (0x00, 0x78, 0xd7)).accent
+                        } else {
+                            popup_colors(mode, None, (0x00, 0x78, 0xd7)).accent
+                        };
+                        let bar = px(r0[0] + p_of(scale, 7.0) + 1, r0[1] + r0[3] / 2);
+                        assert_eq!(bar, accent, "{ctx}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_no_apps_no_mixer_box() {
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            let mut vol = sample_mixer(0);
+            vol.mic = Some(MicState { muted: false, level: 100 });
+            let (_, h) = lay(&mut vol, 1.0, style);
+            let base = VolumeFlyoutPopup::new().compute_size(1.0, style).1;
+            let mic_h = vol.middle_heights(1.0, style).1;
+            assert_eq!(h, base + mic_h, "{style:?}: only the mic row is added");
+            assert_eq!(vol.sep_y, 0);
         }
     }
 }

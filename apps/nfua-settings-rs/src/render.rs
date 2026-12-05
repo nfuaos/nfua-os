@@ -207,6 +207,12 @@ pub struct RenderView<'a> {
     pub show_font_details: bool,
     pub status_banner: &'a str,
     pub open_dropdown: Option<&'a OpenDropdown>,
+    /// First visible row of a long open dropdown (index into the filtered list).
+    pub dropdown_scroll: usize,
+    /// Inline search text of the open dropdown.
+    pub dropdown_query: &'a str,
+    /// Keyboard highlight of the open dropdown (index into the filtered list).
+    pub dropdown_sel: Option<usize>,
     pub focused_text_key: Option<&'a str>,
     pub focused_text_buf: &'a str,
     /// Ctrl+A selected the whole focused text field.
@@ -232,13 +238,28 @@ pub struct RenderView<'a> {
     pub update_auto: Option<&'a sys_backends::UpdateAutoState>,
     pub apps_cache: Option<&'a (usize, Vec<(String, String)>)>,
     pub mouse_state: Option<&'a sys_backends::MouseState>,
+    pub cursor_pick: Option<&'a crate::mouseprops::CursorPick>,
     pub brightness: Option<&'a sys_backends::BrightnessState>,
     pub gpu_power: Option<&'a sys_backends::GpuPowerLimitState>,
     pub gpu_pl_draft: Option<u32>,
+    pub gpu_clocks: Option<&'a crate::gpu_clocks::GpuClocksState>,
+    pub gpu_clk_draft: Option<crate::gpu_clocks::ClockDraft>,
+    pub gpu_clk_busy: bool,
+    pub gpu_clk_result: Option<&'a (bool, String)>,
+    /// GPU Tuning: the detected cards and the PC's form factor.
+    pub gpu_tuning: Option<&'a crate::gpu_tuning::GpuTuningState>,
+    /// The GPU picked in the switcher (None = the default card).
+    pub gpu_sel: Option<usize>,
+    pub cpu_clocks: Option<&'a crate::cpu_clocks::CpuClocksState>,
+    pub cpu_draft: Option<&'a crate::cpu_clocks::CpuDraft>,
+    /// A `SetCpuClockPolicy` call is running.
+    pub cpu_busy: bool,
+    pub cpu_result: Option<&'a (bool, String)>,
     pub sound_state: Option<&'a sys_backends::SoundState>,
     pub vfx_state: Option<&'a sys_backends::VisualEffectsState>,
     pub a11y_kb_state: Option<&'a sys_backends::A11yKeyboardState>,
     pub battery_state: Option<&'a sys_backends::BatteryState>,
+    pub laptop_state: Option<&'a sys_backends::LaptopState>,
     pub mitigations: Option<&'a sys_backends::MitigationsState>,
     pub mit_draft: Option<bool>,
     pub mem_zram: Option<&'a sys_backends::MemoryZramState>,
@@ -252,7 +273,40 @@ pub struct RenderView<'a> {
     pub touchpad_state: Option<&'a sys_backends::TouchpadState>,
     pub bluetooth_state: Option<&'a sys_backends::BluetoothState>,
     pub notif_senders: Option<&'a sys_backends::NotifSendersState>,
+    pub usb_topology: Option<&'a crate::usb_topology::UsbTopology>,
+    pub font_lists: Option<&'a crate::backends::FontLists>,
+    /// Engine drawing the Fonts page previews in the chosen families (`None` = main engine).
+    pub font_preview: Option<&'a FontPreviewCell>,
     pub page_items: &'a [PageItem],
+}
+
+/// Live wallpaper buttons of the Background page (`livewp:<id>` writes `wallpaper.live`).
+pub const LIVE_WALLPAPER_CHOICES: &[(&str, &str)] = &[
+    ("off", "Static"),
+    ("hue-shift", "Hue-Shift"),
+    ("aurora-silk", "Aurora Silk"),
+    ("starfield", "Starfield"),
+    ("polyhedra", "Polyhedra"),
+    ("video:loop.mp4", "Video Loop (mpv)"),
+];
+
+/// Preview text engine for the Fonts page, keyed by the font roles + text mode it was built for.
+pub type FontPreviewCell = std::cell::RefCell<Option<(String, TextEngine)>>;
+
+/// Rebuild the preview engine when `font-roles.json` or the smoothing mode changed.
+pub fn refresh_font_preview(cell: &FontPreviewCell, mode: nfua_common_rs::text::TextMode) {
+    use crate::backends::{read_font_role, FontRoleKey};
+    let ui = read_font_role(FontRoleKey::Ui);
+    let mono = read_font_role(FontRoleKey::Mono);
+    let key = format!("{ui:?}|{mono:?}|{mode:?}");
+    let mut slot = cell.borrow_mut();
+    if slot.as_ref().is_some_and(|(k, _)| *k == key) {
+        return;
+    }
+    *slot = TextEngine::new(ui.as_deref()).map(|mut eng| {
+        eng.set_mode(mode);
+        (key, eng)
+    });
 }
 
 pub struct FrameLayout {
@@ -264,6 +318,8 @@ pub struct FrameLayout {
     pub sidebar_scroll_applied: i32,
     pub sidebar_nav_w: i32,
     pub sidebar_scrollbar: Option<VScrollbar>,
+    /// Geometry of the open dropdown popup drawn this frame.
+    pub dropdown: Option<crate::dropdown::DropdownGeom>,
 }
 
 /// Compute the minimal clamped scroll offset that ensures row `row_idx` is fully visible
@@ -297,6 +353,21 @@ pub(crate) fn blend_rgb(fg: (u8, u8, u8), bg: (u8, u8, u8), alpha: f32) -> (u8, 
             .clamp(0.0, 255.0) as u8
     };
     (f(fg.0, bg.0), f(fg.1, bg.1), f(fg.2, bg.2))
+}
+
+/// Outline of a colour swatch that would melt into the page: near-black ones (`R+G+B < 75`, Pure
+/// Black included) on a dark page get a light slate ring, near-white ones on a light page a dark slate
+/// ring, a bit stronger under the pointer. `(colour, width in px)`, at least 2 px (3 px at 200 %).
+pub fn swatch_outline(rgb: (u8, u8, u8), page_is_light: bool, hovered: bool, scale: f32) -> Option<((u8, u8, u8), i32)> {
+    let sum = u32::from(rgb.0) + u32::from(rgb.1) + u32::from(rgb.2);
+    let width = ((1.5 * scale).round() as i32).max(2);
+    if !page_is_light && sum < 75 {
+        Some((if hovered { (0xc4, 0xce, 0xdc) } else { (0x9a, 0xa6, 0xb8) }, width))
+    } else if page_is_light && sum > 3 * 230 {
+        Some((if hovered { (0x2d, 0x37, 0x48) } else { (0x5a, 0x67, 0x7a) }, width))
+    } else {
+        None
+    }
 }
 
 fn darken_rgb(c: (u8, u8, u8), factor: f32) -> (u8, u8, u8) {
@@ -577,6 +648,7 @@ fn render_home(
         sidebar_scroll_applied: 0,
         sidebar_nav_w: 0,
         sidebar_scrollbar: None,
+        dropdown: None,
     }
 }
 
@@ -593,10 +665,93 @@ pub fn responsive_nav_w(pw: i32, scale: f32) -> i32 {
     }
 }
 
-/// Height of the pinned status toast at the bottom of the content pane.
-pub fn status_toast_height(text: &mut TextEngine, scale: f32) -> i32 {
-    let (_, _, lh) = text.line_metrics(13.0, scale, FontRole::UiRegular);
-    lh + sc(20, scale)
+/// Most lines a status toast shows before it ends with "…".
+pub const TOAST_MAX_LINES: usize = 3;
+
+/// Wrap a status message at word boundaries into at most `max_lines` lines of at most `max_w`.
+///
+/// Words never break in the middle unless one alone is wider than the line (a long path). Only a
+/// message that still does not fit gets "…", after the last whole word that fits.
+pub fn wrap_toast_text(
+    measure: &mut dyn FnMut(&str) -> i32,
+    msg: &str,
+    max_w: i32,
+    max_lines: usize,
+) -> Vec<String> {
+    let max_lines = max_lines.max(1);
+    let max_w = max_w.max(1);
+    // Words, with any single word wider than a line split into line-sized pieces.
+    let mut words: Vec<String> = Vec::new();
+    for word in msg.split_whitespace() {
+        if measure(word) <= max_w {
+            words.push(word.to_string());
+            continue;
+        }
+        let mut piece = String::new();
+        for ch in word.chars() {
+            piece.push(ch);
+            if measure(&piece) > max_w && piece.chars().count() > 1 {
+                piece.pop();
+                words.push(std::mem::take(&mut piece));
+                piece.push(ch);
+            }
+        }
+        if !piece.is_empty() {
+            words.push(piece);
+        }
+    }
+    let mut lines: Vec<Vec<String>> = Vec::new();
+    for word in words {
+        match lines.last_mut() {
+            Some(line) if measure(&format!("{} {word}", line.join(" "))) <= max_w => line.push(word),
+            _ => lines.push(vec![word]),
+        }
+    }
+    let overflow = lines.len() > max_lines;
+    lines.truncate(max_lines);
+    let mut out: Vec<String> = lines.iter().map(|l| l.join(" ")).collect();
+    if overflow {
+        if let Some(last) = lines.last_mut() {
+            let mut cut = loop {
+                let cand = format!("{}…", last.join(" "));
+                if measure(&cand) <= max_w || last.len() <= 1 {
+                    break cand;
+                }
+                last.pop();
+            };
+            // A single piece that cannot take the "…" too: drop characters instead.
+            while measure(&cut) > max_w && cut.chars().count() > 1 {
+                cut.pop();
+                cut.pop();
+                cut.push('…');
+            }
+            *out.last_mut().unwrap() = cut;
+        }
+    }
+    out
+}
+
+/// Lines and height of the pinned status toast at the bottom of the content pane.
+pub struct ToastLayout {
+    pub lines: Vec<String>,
+    pub h: i32,
+}
+
+const TOAST_PX: f32 = 13.0;
+const TOAST_CLOSE_W: i32 = 28;
+
+/// Lay out a status toast `toast_w` wide inside a pane `pane_h` high: up to
+/// [`TOAST_MAX_LINES`] lines, never taller than about 40 % of the pane.
+pub fn status_toast_layout(text: &mut TextEngine, msg: &str, toast_w: i32, pane_h: i32, scale: f32) -> ToastLayout {
+    let s = |v: i32| sc(v, scale);
+    let (_, _, lh) = text.line_metrics(TOAST_PX, scale, FontRole::UiRegular);
+    let (pad, gap) = (s(10), s(3));
+    let fit = ((pane_h * 2 / 5 - 2 * pad + gap) / (lh + gap).max(1)).max(1) as usize;
+    let text_w = toast_w - s(14) - s(TOAST_CLOSE_W) - s(10);
+    let mut measure = |t: &str| text.measure_width(t, TOAST_PX, scale, FontRole::UiRegular);
+    let lines = wrap_toast_text(&mut measure, msg, text_w, fit.min(TOAST_MAX_LINES));
+    let n = lines.len().max(1) as i32;
+    ToastLayout { lines, h: 2 * pad + n * lh + (n - 1) * gap }
 }
 
 /// Whether a status message reports a failure (drawn with the error stripe).
@@ -618,6 +773,7 @@ fn draw_status_toast(
     w: i32,
     h: i32,
     msg: &str,
+    lines: &[String],
     scale: f32,
 ) {
     let s = |v: i32| sc(v, scale);
@@ -625,12 +781,17 @@ fn draw_status_toast(
     surf.fill_rect(x, y, w, h, pal.popup);
     surf.stroke_rect(x, y, w, h, s(1).max(1), pal.popup_border);
     surf.fill_rect(x, y, s(4).max(3), h, stripe);
-    let (a, _, lh) = text.line_metrics(13.0, scale, FontRole::UiRegular);
-    let close_w = s(28);
-    surf.draw_text(text, x + s(14), y + (h - lh) / 2 + a, x + w - close_w - s(4), msg, 13.0, scale, FontRole::UiRegular, pal.text);
-    // Small "x" to dismiss.
+    let (a, _, lh) = text.line_metrics(TOAST_PX, scale, FontRole::UiRegular);
+    let close_w = s(TOAST_CLOSE_W);
+    let (pad, gap) = (s(10), s(3));
+    let right = x + w - close_w - s(4);
+    for (i, line) in lines.iter().enumerate() {
+        let ly = y + pad + i as i32 * (lh + gap);
+        surf.draw_text(text, x + s(14), ly + a, right, line, TOAST_PX, scale, FontRole::UiRegular, pal.text);
+    }
+    // Small "x" to dismiss, level with the first line (the middle of a one-line toast).
     let cx = x + w - close_w / 2 - s(4);
-    let cy = y + h / 2;
+    let cy = y + pad + lh / 2;
     let r = s(4);
     for i in -r..=r {
         surf.fill_rect(cx + i, cy + i, s(1).max(2), s(1).max(2), pal.dim);
@@ -812,7 +973,12 @@ fn render_category_page(
     // Status message: a toast pinned to the bottom of the visible pane (drawn after the
     // scrollbar below), so it is seen on long pages too. Reserve room so the last row can
     // still scroll clear of it.
-    let toast_h = if view.status_banner.is_empty() { 0 } else { status_toast_height(text, scale) };
+    // Lines are wrapped for the narrower width (with a scrollbar), so the reserved height holds.
+    let toast_x = nav_w + s(12);
+    let toast_w = |sb_w: i32| (content_w + s(24)).min(pw - toast_x - sb_w - s(12)).max(s(120));
+    let toast = (!view.status_banner.is_empty())
+        .then(|| status_toast_layout(text, view.status_banner, toast_w(s(12)), ph, scale));
+    let toast_h = toast.as_ref().map_or(0, |t| t.h);
     if toast_h > 0 {
         y += toast_h + s(12);
     }
@@ -855,12 +1021,10 @@ fn render_category_page(
         None
     };
 
-    if toast_h > 0 {
-        let sb_w = if scrollbar.is_some() { s(12) } else { 0 };
-        let tx = nav_w + s(12);
-        let tw = (content_w + s(24)).min(pw - tx - sb_w - s(12)).max(s(120));
-        let ty = ph - toast_h - s(12);
-        draw_status_toast(surf, text, &mut hits, &pal, tx, ty, tw, toast_h, view.status_banner, scale);
+    if let Some(t) = &toast {
+        let tw = toast_w(if scrollbar.is_some() { s(12) } else { 0 });
+        let ty = (ph - t.h - s(12)).max(0);
+        draw_status_toast(surf, text, &mut hits, &pal, toast_x, ty, tw, t.h, view.status_banner, &t.lines, scale);
     }
 
     // ---- Left Navigation Pane (320px logical, scrollable sub-page list) ----
@@ -1038,9 +1202,9 @@ fn render_category_page(
     surf.draw_text(text, s(16), ct_y + ca, nav_w - s(12), cat_def.title, 15.0, scale, FontRole::UiBold, pal.text);
 
     // Floating dropdown popup if open (rendered on top!)
-    if let Some(dd) = view.open_dropdown {
-        draw_dropdown_popup(surf, text, &mut hits, &pal, dd, view.hover_id, scale);
-    }
+    let dropdown = view
+        .open_dropdown
+        .map(|dd| draw_dropdown_popup(surf, text, &mut hits, &pal, dd, view, scale));
 
     // Floating search results overlay if search query active (rendered on top!)
     if !view.search_text.trim().is_empty() {
@@ -1056,53 +1220,95 @@ fn render_category_page(
         sidebar_scroll_applied: sb_scroll,
         sidebar_nav_w: nav_w,
         sidebar_scrollbar,
+        dropdown,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_dropdown_popup(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
     hits: &mut Vec<HitRect>,
     pal: &Palette,
     dd: &OpenDropdown,
-    hover_id: Option<&str>,
+    view: &RenderView<'_>,
     scale: f32,
-) {
+) -> crate::dropdown::DropdownGeom {
+    use crate::dropdown;
     let s = |v: i32| sc(v, scale);
-    let ph = surf.height() as i32;
-    let row_h = s(32);
-    let h = (dd.options.len() as i32) * row_h + s(4);
-    let y = if dd.y + h > ph - s(8) {
-        (dd.y - h - s(34)).max(s(8))
-    } else {
-        dd.y
-    };
-    surf.fill_rect(dd.x, y, dd.w, h, pal.popup);
-    surf.stroke_rect(dd.x, y, dd.w, h, s(1).max(1), pal.popup_border);
+    let filtered = dropdown::filter(&dd.options, view.dropdown_query);
+    let g = dropdown::geometry(
+        dd,
+        filtered.len(),
+        view.dropdown_scroll,
+        surf.width() as i32,
+        surf.height() as i32,
+        scale,
+    );
+    let bw = s(1).max(1);
+    surf.fill_rect(g.x, g.y, g.w, g.h, pal.popup);
+    surf.stroke_rect(g.x, g.y, g.w, g.h, bw, pal.popup_border);
+    // The whole popup swallows clicks so padding / gaps never reach the page behind it.
+    hits.push(HitRect { id: "dd_body".into(), x: g.x, y: g.y, w: g.w, h: g.h, cursor: CursorKind::Arrow });
     let (a, _, lh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
-    for (i, (val, lbl)) in dd.options.iter().enumerate() {
-        let ry = y + s(2) + (i as i32) * row_h;
+
+    if let Some((sx, sy, sw, sh)) = g.search {
+        surf.fill_rect(sx, sy, sw, sh, pal.field);
+        surf.stroke_rect(sx, sy, sw, sh, bw, pal.accent);
+        surf.fill_rect(sx, sy + sh - s(2), sw, s(2), pal.accent);
+        let tx = sx + s(8);
+        let ty = sy + (sh - lh) / 2;
+        let caret_x = if view.dropdown_query.is_empty() {
+            surf.draw_text(text, tx, ty + a, sx + sw - s(8), "Search...", 14.0, scale, FontRole::UiRegular, pal.dim);
+            tx
+        } else {
+            // Long queries keep their end (and the caret) in view.
+            let mut shown = view.dropdown_query;
+            while !shown.is_empty() && text.measure_width(shown, 14.0, scale, FontRole::UiRegular) > sw - s(20) {
+                let mut it = shown.chars();
+                it.next();
+                shown = it.as_str();
+            }
+            surf.draw_text(text, tx, ty + a, sx + sw - s(8), shown, 14.0, scale, FontRole::UiRegular, pal.text);
+            tx + text.measure_width(shown, 14.0, scale, FontRole::UiRegular) + s(1)
+        };
+        surf.fill_rect(caret_x, ty, bw, lh, pal.text);
+        hits.push(HitRect { id: "dd_search".into(), x: sx, y: sy, w: sw, h: sh, cursor: CursorKind::Text });
+    }
+
+    if filtered.is_empty() {
+        let ry = g.list_y;
+        surf.draw_text(text, g.x + s(10), ry + (g.row_h - lh) / 2 + a, g.x + g.w - s(8), "No matches", 14.0, scale, FontRole::UiRegular, pal.dim);
+        hits.push(HitRect { id: "dd_empty".into(), x: g.x, y: ry, w: g.w, h: g.row_h, cursor: CursorKind::Arrow });
+    }
+    for slot in 0..g.rows {
+        let fi = g.first + slot;
+        let (val, lbl) = &dd.options[filtered[fi]];
+        let ry = g.list_y + (slot as i32) * g.row_h;
         let hid = format!("dd_pick:{}:{val}", dd.key);
         let is_cur = *val == dd.current;
-        let is_hov = hover_id == Some(hid.as_str());
+        let is_hot = view.hover_id == Some(hid.as_str()) || view.dropdown_sel == Some(fi);
         if is_cur {
-            surf.fill_rect(dd.x + 1, ry, dd.w - 2, row_h, pal.accent);
-        } else if is_hov {
-            surf.fill_rect(dd.x + 1, ry, dd.w - 2, row_h, pal.popup_hover);
+            surf.fill_rect(g.x + bw, ry, g.row_w - 2 * bw, g.row_h, pal.accent);
+            if view.dropdown_sel == Some(fi) {
+                surf.stroke_rect(g.x + s(2), ry + s(1), g.row_w - s(4), g.row_h - s(2), bw, theme::contrast_ink(pal.accent));
+            }
+        } else if is_hot {
+            surf.fill_rect(g.x + bw, ry, g.row_w - 2 * bw, g.row_h, pal.popup_hover);
         }
         let ink = if is_cur { theme::contrast_ink(pal.accent) } else { pal.text };
-        let el = text.elide_right(lbl, dd.w - s(20), 14.0, scale, FontRole::UiRegular);
-        surf.draw_text(text, dd.x + s(10), ry + (row_h - lh) / 2 + a, dd.x + dd.w - s(8), &el, 14.0, scale, FontRole::UiRegular, ink);
-        hits.push(HitRect {
-            id: hid,
-            x: dd.x,
-            y: ry,
-            w: dd.w,
-            h: row_h,
-            cursor: CursorKind::Pointer,
-        });
+        let el = text.elide_right(lbl, g.row_w - s(20), 14.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, g.x + s(10), ry + (g.row_h - lh) / 2 + a, g.x + g.row_w - s(8), &el, 14.0, scale, FontRole::UiRegular, ink);
+        hits.push(HitRect { id: hid, x: g.x, y: ry, w: g.row_w, h: g.row_h, cursor: CursorKind::Pointer });
     }
+
+    if let Some(sb) = g.scrollbar {
+        let active = view.hover_id == Some("dd_sb");
+        surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll);
+        surf.fill_rect(sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h, if active { pal.dim } else { pal.scroll_handle });
+        // Clicking or dragging the scrollbar scrolls the list and keeps the popup open.
+        hits.push(HitRect { id: "dd_sb".into(), x: sb.hit_x, y: sb.track_y, w: sb.hit_w, h: sb.track_h, cursor: CursorKind::Arrow });
+    }
+    g
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2221,10 +2427,10 @@ fn render_custom_widget(
                         surf.fill_rect(sx + ins, sy + ins, sw - ins * 2, sw - ins * 2, rgb);
                     } else {
                         surf.fill_rect(sx, sy, sw, sw, rgb);
-                        if is_hov {
+                        if let Some((ring, rw)) = swatch_outline(rgb, pal.light, is_hov, scale) {
+                            surf.stroke_rect(sx, sy, sw, sw, rw, ring);
+                        } else if is_hov {
                             surf.stroke_rect(sx, sy, sw, sw, frame, pal.text);
-                        } else if *hex == "#000000" && !pal.light {
-                            surf.stroke_rect(sx, sy, sw, sw, 1, (0x44, 0x44, 0x44));
                         }
                     }
                     hits.push(HitRect { id: hid, x: sx, y: sy, w: sw, h: sw, cursor: CursorKind::Pointer });
@@ -2264,13 +2470,7 @@ fn render_custom_widget(
             let mut row1_btns: Vec<(String, &str, i32, i32, i32, bool)> = Vec::new();
             let mut wx = x + s(12);
             let mut wy = y + s(12);
-            for (id, lbl) in [
-                ("off", "Static"),
-                ("hue-shift", "Hue-Shift"),
-                ("aurora-silk", "Aurora Silk"),
-                ("starfield", "Starfield"),
-                ("video:loop.mp4", "Video Loop (mpv)"),
-            ] {
+            for &(id, lbl) in LIVE_WALLPAPER_CHOICES {
                 let bw = (text.measure_width(lbl, 13.5, scale, FontRole::UiRegular) + s(26)).min(max_btn_w);
                 if wx > x + s(12) && wx + bw > right_lim {
                     wx = x + s(12);
@@ -2721,6 +2921,86 @@ fn render_custom_widget(
             y + s(6)
         }
 
+        CustomKind::FontFamilies => {
+            use crate::backends::{self as be, FontRoleKey};
+            let empty = be::FontLists::default();
+            let lists = view.font_lists.unwrap_or(&empty);
+            let loading = view.font_lists.is_none();
+            let picker_w = s(340).min(w);
+            let preview_cell = view.font_preview;
+            let sections: [(FontRoleKey, &str, &str, &str, FontRole); 2] = [
+                (
+                    FontRoleKey::Ui,
+                    "font_ui",
+                    "System UI font",
+                    "The quick brown fox jumps over the lazy dog. Швидка бура лисиця. 0123456789",
+                    FontRole::UiRegular,
+                ),
+                (
+                    FontRoleKey::Mono,
+                    "font_mono",
+                    "Monospace font",
+                    "fn main() { let x = 0O1lI; } // Привіт, ґ є і ї {}[]()",
+                    FontRole::Mono,
+                ),
+            ];
+            for (role, key, title, sample, frole) in sections {
+                let cur = be::read_font_role(role);
+                let installed = lists.list(role);
+                let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
+                if vis(y, llh) {
+                    surf.draw_text(text, x, y + la, x + w, title, 15.0, scale, FontRole::UiRegular, pal.text);
+                }
+                y += llh + s(6);
+                let label = if loading && cur.is_none() {
+                    format!("{} — loading fonts…", be::FONT_AUTO_LABEL)
+                } else {
+                    be::font_picker_label(installed, role, cur.as_deref())
+                };
+                let ch = s(32);
+                let hid = format!("choice:{key}");
+                if vis(y, ch) {
+                    draw_combo_box(surf, text, pal, x, y, picker_w, ch, &label, view.hover_id == Some(hid.as_str()), scale);
+                    hits.push(HitRect { id: hid, x, y, w: picker_w, h: ch, cursor: CursorKind::Pointer });
+                }
+                y += ch + s(8);
+                if role == FontRoleKey::Mono && !loading && installed.is_empty() {
+                    y = draw_wrapped_dim(
+                        surf, text, x, y, w, ph,
+                        "No monospace fonts were found; Automatic uses the system's monospace alias.",
+                        12.5, pal.dim, scale,
+                    );
+                    y += s(4);
+                }
+                // Live preview, drawn by an engine built for the saved roles.
+                let card_h = s(48);
+                if vis(y, card_h) {
+                    surf.fill_rect(x, y, w, card_h, pal.card);
+                    let mut guard = preview_cell.map(|c| c.borrow_mut());
+                    let eng: &mut TextEngine = match guard.as_mut().and_then(|g| g.as_mut()) {
+                        Some((_, e)) => e,
+                        None => &mut *text,
+                    };
+                    let (pa, _, plh) = eng.line_metrics(16.0, scale, frole);
+                    let el = eng.elide_right(sample, w - s(28), 16.0, scale, frole);
+                    surf.draw_text(eng, x + s(14), y + (card_h - plh) / 2 + pa, x + w - s(14), &el, 16.0, scale, frole, pal.text);
+                }
+                y += card_h + s(14);
+            }
+            let bw = s(160);
+            let bh = s(32);
+            if vis(y, bh) {
+                draw_flat_btn(surf, text, hits, pal, "live:font_roles_reset", "Reset to default", x, y, bw, bh, false, view.hover_id, scale);
+            }
+            y += bh + s(8);
+            y = draw_wrapped_dim(
+                surf, text, x, y, w, ph,
+                "Saved shell-wide; the taskbar, menus, NFUA apps and GTK / Qt apps follow it. Some apps pick it up at their next start.",
+                13.0, pal.dim, scale,
+            );
+            y + s(14)
+        }
+
         CustomKind::FontSmoothing => {
             let on = backends::read_font_smoothing();
             let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
@@ -2754,6 +3034,7 @@ fn render_custom_widget(
                 for l in [
                     format!("Shell-wide setting (~/.config/nfua/shell/fonts.json): {state_s}"),
                     "fontconfig (~/.config/fontconfig/fonts.conf): synced via nfua-fonts".into(),
+                    "Font families (~/.config/nfua/shell/font-roles.json): \"ui\" and \"mono\"; empty = Automatic".into(),
                     "Xfce xsettings: GTK live · Xft X resources: Qt next start".into(),
                 ] {
                     y = draw_wrapped_dim(surf, text, x + s(18), y, w - s(18), ph, &l, 12.5, pal.dim, scale);
@@ -3153,6 +3434,7 @@ fn render_classic_system(
         sidebar_scroll_applied: 0,
         sidebar_nav_w: 0,
         sidebar_scrollbar: None,
+        dropdown: None,
     }
 }
 
@@ -4199,7 +4481,7 @@ fn render_adv_display_driver(
             "advdisp:toggle_vrr",
             "Variable refresh rate",
             info.vrr_on,
-            "The monitor's own variable-refresh switch (in its menu) must match. Changing that switch while the desktop runs can black out the screen.",
+            "Match your monitor's Adaptive-Sync / VRR menu switch. Tip: on uncomposited Linux with stable high FPS, keeping VRR Off usually gives smooth motion with the lowest possible input lag.",
             Some(vrr_det),
             view.show_details,
             scale,
@@ -4434,3 +4716,115 @@ fn render_proton_frame_cap(
     }
     y + s(8)
 }
+
+#[cfg(test)]
+pub(crate) mod toast_tests {
+    use super::*;
+
+    pub(crate) const PROBE: &str = "Link probe: EDID verified on /dev/i2c-5; live HDMI SCDC register probe unavailable on this GPU I2C bridge (using EDID-declared TMDS character rate and FRL capability only)";
+
+    /// Fixed 7 px per character: wrapping is checked without fonts.
+    fn mono(t: &str) -> i32 {
+        t.chars().count() as i32 * 7
+    }
+
+    fn words(lines: &[String]) -> Vec<String> {
+        lines.iter().flat_map(|l| l.split_whitespace().map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn long_diagnostic_wraps_on_word_boundaries_without_truncation() {
+        assert!(PROBE.chars().count() >= 160, "a 160+ character diagnostic");
+        let max_w = 70 * 7;
+        let lines = wrap_toast_text(&mut mono, PROBE, max_w, TOAST_MAX_LINES);
+        assert!((2..=3).contains(&lines.len()), "{lines:?}");
+        assert!(lines.iter().all(|l| mono(l) <= max_w), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('…')), "nothing cut: {lines:?}");
+        // Every word comes back whole and in order: no break in the middle of a word.
+        let orig: Vec<String> = PROBE.split_whitespace().map(str::to_string).collect();
+        assert_eq!(words(&lines), orig);
+        assert!(lines.concat().contains("(using"), "the tail the old one-line toast lost");
+    }
+
+    #[test]
+    fn short_message_stays_on_one_line() {
+        let lines = wrap_toast_text(&mut mono, "Display settings saved", 400, TOAST_MAX_LINES);
+        assert_eq!(lines, vec!["Display settings saved".to_string()]);
+    }
+
+    #[test]
+    fn overflow_ends_with_an_ellipsis_after_a_whole_word() {
+        let max_w = 30 * 7;
+        let lines = wrap_toast_text(&mut mono, PROBE, max_w, 2);
+        assert_eq!(lines.len(), 2);
+        let last = lines.last().unwrap();
+        assert!(last.ends_with('…') && mono(last) <= max_w, "{lines:?}");
+        let stem = last.trim_end_matches('…');
+        let orig: Vec<&str> = PROBE.split_whitespace().collect();
+        let got: Vec<&str> = lines[0].split_whitespace().chain(stem.split_whitespace()).collect();
+        assert_eq!(got, orig[..got.len()].to_vec(), "only whole words before the …");
+    }
+
+    #[test]
+    fn overlong_single_words_are_split_to_fit() {
+        let path = "/sys/devices/pci0000:00/0000:00:03.1/0000:0b:00.0/drm/card1/card1-HDMI-A-1/i2c-5";
+        let lines = wrap_toast_text(&mut mono, path, 20 * 7, TOAST_MAX_LINES);
+        assert!(lines.iter().all(|l| mono(l) <= 20 * 7), "{lines:?}");
+        assert_eq!(lines.len(), 3);
+        assert!(lines[2].ends_with('…'));
+        assert!(wrap_toast_text(&mut mono, "", 100, 3).is_empty());
+        assert_eq!(wrap_toast_text(&mut mono, "word", 0, 0).len(), 1, "never panics on zero sizes");
+    }
+
+    #[test]
+    fn toast_height_grows_with_lines_and_stays_in_the_pane() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        for scale in [1.0_f32, 2.0] {
+            let s = |v: i32| sc(v, scale);
+            let one = status_toast_layout(&mut text, "Saved", s(700), s(800), scale);
+            assert_eq!(one.lines.len(), 1);
+            let long = status_toast_layout(&mut text, PROBE, s(560), s(800), scale);
+            assert!((2..=3).contains(&long.lines.len()), "{:?}", long.lines);
+            assert!(long.h > one.h);
+            assert!(long.lines.iter().all(|l| !l.contains('…')), "{:?}", long.lines);
+            // A very short pane keeps the toast to a strip and ends it with "…".
+            let short = status_toast_layout(&mut text, PROBE, s(560), s(90), scale);
+            assert_eq!(short.lines.len(), 1);
+            assert!(short.h <= s(90));
+        }
+    }
+
+    #[test]
+    fn pure_black_accent_swatch_gets_a_clear_ring_on_dark_pages() {
+        let black = (0, 0, 0);
+        let (ring, w) = swatch_outline(black, false, false, 2.0).expect("ring on a dark page");
+        assert_eq!((ring, w), ((0x9a, 0xa6, 0xb8), 3));
+        assert_eq!(swatch_outline(black, false, false, 1.0).unwrap().1, 2, "at least 2 px");
+        let (hover, _) = swatch_outline(black, false, true, 2.0).unwrap();
+        assert!(hover.0 > ring.0 && hover.1 > ring.1 && hover.2 > ring.2, "brighter on hover");
+        // The ring stands out against every dark page colour and the black fill.
+        for page in [(0x0b, 0x10, 0x18), (0x1e, 0x1e, 0x1e), (0x20, 0x20, 0x20), (0, 0, 0)] {
+            assert!(theme::contrast_ratio_rgb(ring, page) >= 3.0, "{page:?}");
+        }
+        assert!(swatch_outline((0x10, 0x18, 0x20), false, false, 2.0).is_some(), "near-black too");
+        assert!(swatch_outline((0x00, 0x78, 0xd7), false, false, 2.0).is_none(), "coloured swatches stay plain");
+        assert!(swatch_outline(black, true, false, 2.0).is_none());
+        let (light_ring, _) = swatch_outline((0xff, 0xff, 0xff), true, false, 2.0).unwrap();
+        assert!(theme::contrast_ratio_rgb(light_ring, (0xff, 0xff, 0xff)) >= 3.0, "white on a light page");
+        // Every accent swatch the grid draws uses it (Pure Black is in the list).
+        assert!(ACCENT_SWATCHES.contains(&"#000000"));
+        let src = include_str!("render.rs");
+        assert!(src.contains("swatch_outline(rgb, pal.light, is_hov, scale)"));
+        // Rendered like the grid does: the ring pixel is light, the inside black.
+        let mut surf = ShmSurface::new_offscreen(100, 100);
+        surf.clear((0x1e, 0x1e, 0x1e));
+        surf.fill_rect(10, 10, 80, 80, black);
+        surf.stroke_rect(10, 10, 80, 80, w, ring);
+        let px = |x: u32, y: u32| {
+            let o = ((y * surf.width() + x) * 4) as usize;
+            (surf.pixels()[o + 2], surf.pixels()[o + 1], surf.pixels()[o])
+        };
+        assert_eq!((px(11, 50), px(50, 50)), (ring, black));
+    }
+}
+

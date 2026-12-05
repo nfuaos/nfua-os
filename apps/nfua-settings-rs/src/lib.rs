@@ -6,15 +6,21 @@ mod accessx;
 mod adv_display;
 mod assets;
 mod backends;
+mod cpu_clocks;
 mod catalog;
 mod default_lock;
 mod display_layout;
+mod dropdown;
 mod framepace;
+mod gpu_clocks;
+mod gpu_tuning;
 pub mod mouseprops;
 mod render;
 mod render_live;
+mod solar_presets;
 mod sys_backends;
 mod sysdata;
+mod usb_topology;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -63,6 +69,11 @@ const XK_KP_ENTER: u32 = 0xff8d;
 const XK_LEFT: u32 = 0xff51;
 const XK_UP: u32 = 0xff52;
 const XK_DOWN: u32 = 0xff54;
+const XK_HOME: u32 = 0xff50;
+const XK_PAGE_UP: u32 = 0xff55;
+const XK_PAGE_DOWN: u32 = 0xff56;
+const XK_END: u32 = 0xff57;
+const XK_DELETE: u32 = 0xffff;
 const XK_F1: u32 = 0xffbe;
 const XK_F5: u32 = 0xffc2;
 
@@ -167,8 +178,23 @@ struct AsyncData {
     brightness_started: bool,
     gpu_power: Option<sys_backends::GpuPowerLimitState>,
     gpu_power_started: bool,
+    gpu_clocks: Option<gpu_clocks::GpuClocksState>,
+    gpu_clocks_started: bool,
+    /// A `SetClockPolicy` call (maybe waiting on a polkit prompt) is running.
+    gpu_clk_busy: bool,
+    /// The last clock / PowerMizer change: (ok, message).
+    gpu_clk_result: Option<(bool, String)>,
+    /// System → GPU Tuning: detected cards and the form factor.
+    gpu_tuning: Option<gpu_tuning::GpuTuningState>,
+    gpu_tuning_started: bool,
+    cpu_clocks: Option<cpu_clocks::CpuClocksState>,
+    /// A `SetCpuClockPolicy` call (maybe waiting on a polkit prompt) is running.
+    cpu_busy: bool,
+    /// The last CPU clock change: (ok, message).
+    cpu_result: Option<(bool, String)>,
     mouse_state: Option<sys_backends::MouseState>,
     mouse_started: bool,
+    cursor_pick: Option<mouseprops::CursorPick>,
     sound_state: Option<sys_backends::SoundState>,
     sound_started: bool,
     vfx_state: Option<sys_backends::VisualEffectsState>,
@@ -177,6 +203,8 @@ struct AsyncData {
     a11y_kb_started: bool,
     battery_state: Option<sys_backends::BatteryState>,
     battery_started: bool,
+    laptop_state: Option<sys_backends::LaptopState>,
+    laptop_started: bool,
     mitigations: Option<sys_backends::MitigationsState>,
     mem_zram: Option<sys_backends::MemoryZramState>,
     perf_started: bool,
@@ -200,6 +228,10 @@ struct AsyncData {
     bluetooth_started: bool,
     notif_senders: Option<sys_backends::NotifSendersState>,
     notif_senders_started: bool,
+    usb_topology: Option<usb_topology::UsbTopology>,
+    usb_started: bool,
+    font_lists: Option<backends::FontLists>,
+    font_lists_started: bool,
 }
 
 struct AppState {
@@ -232,6 +264,8 @@ struct AppState {
     status_banner: String,
     open_dropdown: Option<OpenDropdown>,
     dragging_slider: Option<String>,
+    /// Button armed by a left press; it runs on release over the same hit (drag-off cancels).
+    armed_hit: Option<String>,
     dragging_scrollbar: Option<i32>,
     dragging_sidebar_scrollbar: Option<i32>,
     focused_text_key: Option<String>,
@@ -254,10 +288,20 @@ struct AppState {
     display_pending: Option<Pending>,
     display_secs: u64,
     gpu_pl_draft: Option<u32>,
+    /// Unsaved GPU clock controls (None = show what is applied).
+    gpu_clk_draft: Option<gpu_clocks::ClockDraft>,
+    /// The GPU picked in the GPU Tuning switcher (None = the default card).
+    gpu_sel: Option<usize>,
+    /// Unsaved CPU clock controls (None = show what is applied).
+    cpu_draft: Option<cpu_clocks::CpuDraft>,
     mit_draft: Option<bool>,
     page_items: Vec<PageItem>,
     async_data: Arc<Mutex<AsyncData>>,
     wake_w: i32,
+    /// Search text, scroll, keyboard highlight and scrollbar drag of the open dropdown.
+    dd_ui: dropdown::DropdownUi,
+    /// Text engine built for the current font roles, drawing the Fonts page previews.
+    font_preview: render::FontPreviewCell,
 }
 
 impl AppState {
@@ -338,6 +382,7 @@ impl AppState {
             status_banner: String::new(),
             open_dropdown: None,
             dragging_slider: None,
+            armed_hit: None,
             dragging_scrollbar: None,
             dragging_sidebar_scrollbar: None,
             focused_text_key: None,
@@ -356,10 +401,15 @@ impl AppState {
             display_pending: None,
             display_secs: 0,
             gpu_pl_draft: None,
+            gpu_clk_draft: None,
+            gpu_sel: None,
+            cpu_draft: None,
             mit_draft: None,
             page_items,
             async_data,
             wake_w,
+            dd_ui: dropdown::DropdownUi::default(),
+            font_preview: Default::default(),
         };
         st.ensure_async_for_mode(mode);
         st
@@ -409,10 +459,19 @@ impl AppState {
                     wake_fd(wake_w);
                 });
             }
+            ViewMode::Page("gpu-tuning") if !g.gpu_tuning_started => {
+                g.gpu_tuning_started = true;
+                g.gpu_clocks_started = true;
+                g.gpu_power_started = true;
+                drop(g);
+                std::thread::spawn(move || {
+                    load_gpu_tuning_into(&ad);
+                    wake_fd(wake_w);
+                });
+            }
             ViewMode::Page("advanced-display" | "display" | "gaming-compat") => {
                 let need_adv = !g.adv_display_started;
                 let need_br = mode == ViewMode::Page("display") && !g.brightness_started;
-                let need_gpu = mode == ViewMode::Page("display") && !g.gpu_power_started;
                 let need_steam = mode == ViewMode::Page("gaming-compat") && !g.steam_shader_started;
                 if need_adv {
                     g.adv_display_started = true;
@@ -420,9 +479,6 @@ impl AppState {
                 }
                 if need_br {
                     g.brightness_started = true;
-                }
-                if need_gpu {
-                    g.gpu_power_started = true;
                 }
                 if need_steam {
                     g.steam_shader_started = true;
@@ -439,18 +495,12 @@ impl AppState {
                         wake_fd(wake_w);
                     });
                 }
-                if need_br || need_gpu {
+                if need_br {
                     let ad2 = Arc::clone(&ad);
                     std::thread::spawn(move || {
-                        let br = if need_br { Some(sys_backends::load_brightness_state()) } else { None };
-                        let gpu = if need_gpu { sys_backends::load_gpu_power_limit() } else { None };
+                        let br = sys_backends::load_brightness_state();
                         if let Ok(mut guard) = ad2.lock() {
-                            if let Some(b) = br {
-                                guard.brightness = Some(b);
-                            }
-                            if need_gpu {
-                                guard.gpu_power = gpu;
-                            }
+                            guard.brightness = Some(br);
                         }
                         wake_fd(wake_w);
                     });
@@ -470,8 +520,10 @@ impl AppState {
                 drop(g);
                 std::thread::spawn(move || {
                     let ms = sys_backends::load_mouse_state();
+                    let cp = mouseprops::CursorPick::load();
                     if let Ok(mut guard) = ad.lock() {
                         guard.mouse_state = Some(ms);
+                        guard.cursor_pick = Some(cp);
                     }
                     wake_fd(wake_w);
                 });
@@ -509,6 +561,17 @@ impl AppState {
                     wake_fd(wake_w);
                 });
             }
+            ViewMode::Page("laptop") if !g.laptop_started => {
+                g.laptop_started = true;
+                drop(g);
+                std::thread::spawn(move || {
+                    let ls = sys_backends::load_laptop_state();
+                    if let Ok(mut guard) = ad.lock() {
+                        guard.laptop_state = Some(ls);
+                    }
+                    wake_fd(wake_w);
+                });
+            }
             ViewMode::Page("batterysaver") if !g.battery_started => {
                 g.battery_started = true;
                 drop(g);
@@ -523,6 +586,14 @@ impl AppState {
             ViewMode::Page("performance") if !g.perf_started => {
                 g.perf_started = true;
                 drop(g);
+                let ad2 = Arc::clone(&ad);
+                std::thread::spawn(move || {
+                    let cc = cpu_clocks::load();
+                    if let Ok(mut guard) = ad2.lock() {
+                        guard.cpu_clocks = Some(cc);
+                    }
+                    wake_fd(wake_w);
+                });
                 std::thread::spawn(move || {
                     let mit = sys_backends::load_mitigations_state();
                     let mz = sys_backends::load_memory_zram();
@@ -544,7 +615,7 @@ impl AppState {
                     wake_fd(wake_w);
                 });
             }
-            ViewMode::Page("dateandtime" | "region" | "region-formats" | "language" | "keyboard-layouts")
+            ViewMode::Page("dateandtime" | "region" | "region-formats" | "language" | "keyboard-layouts" | "typing")
                 if !g.timelang_started =>
             {
                 g.timelang_started = true;
@@ -566,6 +637,17 @@ impl AppState {
                     let da = sys_backends::load_default_apps();
                     if let Ok(mut guard) = ad.lock() {
                         guard.default_apps = Some(da);
+                    }
+                    wake_fd(wake_w);
+                });
+            }
+            ViewMode::Page("fonts") if !g.font_lists_started => {
+                g.font_lists_started = true;
+                drop(g);
+                std::thread::spawn(move || {
+                    let fl = backends::load_font_lists();
+                    if let Ok(mut guard) = ad.lock() {
+                        guard.font_lists = Some(fl);
                     }
                     wake_fd(wake_w);
                 });
@@ -621,6 +703,17 @@ impl AppState {
                     let bt = sys_backends::load_bluetooth_state();
                     if let Ok(mut guard) = ad.lock() {
                         guard.bluetooth_state = Some(bt);
+                    }
+                    wake_fd(wake_w);
+                });
+            }
+            ViewMode::Page("usb") if !g.usb_started => {
+                g.usb_started = true;
+                drop(g);
+                std::thread::spawn(move || {
+                    let ut = usb_topology::load();
+                    if let Ok(mut guard) = ad.lock() {
+                        guard.usb_topology = Some(ut);
                     }
                     wake_fd(wake_w);
                 });
@@ -750,6 +843,12 @@ impl AppState {
                         g.mouse_state = Some(ms);
                     }
                 }
+                "cursor" => {
+                    let cp = mouseprops::CursorPick::load();
+                    if let Ok(mut g) = ad.lock() {
+                        g.cursor_pick = Some(cp);
+                    }
+                }
                 "sound" => {
                     let ss = sys_backends::load_sound_state();
                     if let Ok(mut g) = ad.lock() {
@@ -760,6 +859,12 @@ impl AppState {
                     let ua = sys_backends::load_update_auto_state();
                     if let Ok(mut g) = ad.lock() {
                         g.update_auto = Some(ua);
+                    }
+                }
+                "usb" => {
+                    let ut = usb_topology::load();
+                    if let Ok(mut g) = ad.lock() {
+                        g.usb_topology = Some(ut);
                     }
                 }
                 "framepace" => {
@@ -786,10 +891,29 @@ impl AppState {
                         g.gpu_power = gp;
                     }
                 }
+                "gpu_clocks" => {
+                    let gc = gpu_clocks::load();
+                    if let Ok(mut g) = ad.lock() {
+                        g.gpu_clocks = gc;
+                    }
+                }
+                "gpu_tuning" => load_gpu_tuning_into(&ad),
+                "cpu_clocks" => {
+                    let cc = cpu_clocks::load();
+                    if let Ok(mut g) = ad.lock() {
+                        g.cpu_clocks = Some(cc);
+                    }
+                }
                 "battery" => {
                     let bs = sys_backends::load_battery_state();
                     if let Ok(mut g) = ad.lock() {
                         g.battery_state = Some(bs);
+                    }
+                }
+                "laptop" => {
+                    let ls = sys_backends::load_laptop_state();
+                    if let Ok(mut g) = ad.lock() {
+                        g.laptop_state = Some(ls);
                     }
                 }
                 "mitigations" => {
@@ -871,7 +995,12 @@ impl AppState {
                     m.fit_native();
                 }
                 self.adv_mode_msg = match display_layout::save(&display_layout::mode_file(), &info.backend, &want) {
-                    Ok(()) => msg,
+                    Ok(()) => {
+                        // Xorg starts in this mode from now on: no re-sync at the next sign-in.
+                        let w = self.wake_w;
+                        display_layout::sync_xorg_in_background(&want, &info, move || wake_fd(w));
+                        msg
+                    }
                     Err(e) => format!("{msg} Not saved for the next sign-in: {e}"),
                 };
                 None
@@ -911,7 +1040,15 @@ impl AppState {
         self.adv_mode_msg = if keep {
             let what = display_layout::describe(&p.monitors);
             match p.keep(&display_layout::mode_file()).and_then(display_layout::set_session_scale) {
-                Ok(()) => format!("Applied {what}. Sign out and back in to resize apps that are open."),
+                Ok(()) => {
+                    // Best-effort, in the background: the mode is kept whatever the helper says.
+                    let shown = self.async_data.lock().ok().and_then(|g| g.adv_display.clone());
+                    if let Some(info) = shown {
+                        let w = self.wake_w;
+                        display_layout::sync_xorg_in_background(&p.monitors, &info, move || wake_fd(w));
+                    }
+                    format!("Applied {what}. Sign out and back in to resize apps that are open.")
+                }
                 Err(e) => format!("Applied {what}, but not saved: {e}"),
             }
         } else {
@@ -925,6 +1062,13 @@ impl AppState {
 
     /// Count down. `true` when something has to be drawn.
     fn tick_display(&mut self, now: Instant) -> bool {
+        // What the background Xorg sync found out, shown under the mode it belongs to.
+        let noted = display_layout::take_xorg_note().map(|note| {
+            self.adv_mode_msg = if self.adv_mode_msg.is_empty() { note } else { format!("{} {note}", self.adv_mode_msg) };
+        });
+        if noted.is_some() && self.display_pending.is_none() {
+            return true;
+        }
         let Some(left) = self.display_pending.as_ref().map(|p| p.seconds_left(now)) else {
             return false;
         };
@@ -1050,6 +1194,7 @@ pub fn watched_paths_for_view(mode: ViewMode, page_items: &[PageItem]) -> Vec<Pa
     // Always watch shell-wide theme, font smoothing, and Settings' own config
     push(theme::theme_file());
     push(theme::fonts_file());
+    push(theme::font_roles_file());
     push(backends::own_cfg_path());
 
     // Every SettingBinding on the active page
@@ -1074,7 +1219,7 @@ pub fn watched_paths_for_view(mode: ViewMode, page_items: &[PageItem]) -> Vec<Pa
         }
         ViewMode::Page("colours") => {
             push(sysdata::taskbar_cfg_path());
-            push(backends::app_cfg_path("frames", "settings.json"));
+            push(backends::frames_cfg_path());
         }
         ViewMode::ClassicSystem => {
             push(
@@ -1287,6 +1432,9 @@ fn paint_state(
         }
         _ => Vec::new(),
     };
+    if matches!(st.mode, ViewMode::Page("fonts")) {
+        render::refresh_font_preview(&st.font_preview, text.mode());
+    }
     let per_monitor = monitors.len() > 1 && !display_layout::duplicated(&monitors);
     if per_monitor {
         // Every monitor has its own scale then.
@@ -1319,6 +1467,9 @@ fn paint_state(
         show_font_details: st.show_font_details,
         status_banner: &st.status_banner,
         open_dropdown: st.open_dropdown.as_ref(),
+        dropdown_scroll: st.dd_ui.scroll,
+        dropdown_query: &st.dd_ui.query,
+        dropdown_sel: st.dd_ui.sel,
         focused_text_key: st.focused_text_key.as_deref(),
         focused_text_buf: &st.focused_text_buf,
         focused_text_all: st.focused_text_all,
@@ -1340,13 +1491,25 @@ fn paint_state(
         update_auto: snap.update_auto.as_ref(),
         apps_cache: snap.apps_cache.as_ref(),
         mouse_state: snap.mouse_state.as_ref(),
+        cursor_pick: snap.cursor_pick.as_ref(),
         brightness: snap.brightness.as_ref(),
         gpu_power: snap.gpu_power.as_ref(),
         gpu_pl_draft: st.gpu_pl_draft,
+        gpu_clocks: snap.gpu_clocks.as_ref(),
+        gpu_clk_draft: st.gpu_clk_draft,
+        gpu_clk_busy: snap.gpu_clk_busy,
+        gpu_clk_result: snap.gpu_clk_result.as_ref(),
+        gpu_tuning: snap.gpu_tuning.as_ref(),
+        gpu_sel: st.gpu_sel,
+        cpu_clocks: snap.cpu_clocks.as_ref(),
+        cpu_draft: st.cpu_draft.as_ref(),
+        cpu_busy: snap.cpu_busy,
+        cpu_result: snap.cpu_result.as_ref(),
         sound_state: snap.sound_state.as_ref(),
         vfx_state: snap.vfx_state.as_ref(),
         a11y_kb_state: snap.a11y_kb_state.as_ref(),
         battery_state: snap.battery_state.as_ref(),
+        laptop_state: snap.laptop_state.as_ref(),
         mitigations: snap.mitigations.as_ref(),
         mit_draft: st.mit_draft,
         mem_zram: snap.mem_zram.as_ref(),
@@ -1360,6 +1523,9 @@ fn paint_state(
         touchpad_state: snap.touchpad_state.as_ref(),
         bluetooth_state: snap.bluetooth_state.as_ref(),
         notif_senders: snap.notif_senders.as_ref(),
+        usb_topology: snap.usb_topology.as_ref(),
+        font_lists: snap.font_lists.as_ref(),
+        font_preview: Some(&st.font_preview),
         page_items: &st.page_items,
     };
     let layout = render::render_frame(surf, text, assets, &view, scale);
@@ -1368,6 +1534,10 @@ fn paint_state(
     st.sidebar_max_scroll = layout.sidebar_max_scroll;
     st.sidebar_scroll_y = layout.sidebar_scroll_applied.clamp(0, st.sidebar_max_scroll);
     st.ensure_sidebar_active_visible = false;
+    if let Some(g) = layout.dropdown.as_ref() {
+        // Keep the stored offset equal to what is drawn so the next notch moves at once.
+        st.dd_ui.scroll = g.first;
+    }
     layout
 }
 
@@ -1421,16 +1591,29 @@ fn commit_focused_text(st: &mut AppState) {
     };
     st.focused_text_all = false;
     let mut banner = None;
+    let mut manual_coords = false;
     for item in &st.page_items {
         if item.key == key {
             if let ItemKind::Text { binding, placeholder } = &item.kind {
-                match validate_text_value(placeholder, &st.focused_text_buf) {
+                let coord = match key.as_str() {
+                    "nightlight.lat" => Some(true),
+                    "nightlight.lon" => Some(false),
+                    _ => None,
+                };
+                let checked = match coord {
+                    Some(is_lat) => solar_presets::normalize_coord(&st.focused_text_buf, is_lat),
+                    None => validate_text_value(placeholder, &st.focused_text_buf),
+                };
+                match checked {
                     Ok(val) => {
                         if val != binding.read_str() {
                             banner = Some(match binding.write(json!(val)) {
                                 Ok(()) => String::new(),
                                 Err(e) => format!("Could not save {}: {e}", item.label),
                             });
+                            if coord.is_some() {
+                                manual_coords = true;
+                            }
                         }
                     }
                     Err(msg) => banner = Some(msg),
@@ -1439,8 +1622,52 @@ fn commit_focused_text(st: &mut AppState) {
             break;
         }
     }
+    if manual_coords {
+        // Hand-typed coordinates win over the Location preset.
+        if let Some(loc) = page_binding(&st.page_items, "nightlight.location") {
+            if loc.read_str() != solar_presets::MANUAL {
+                let _ = loc.write(json!(solar_presets::MANUAL));
+            }
+        }
+    }
     if let Some(b) = banner {
         st.status_banner = b;
+    }
+}
+
+/// The storage binding of a page item (Toggle / Choice / Slider / Number / Text).
+fn page_binding<'a>(items: &'a [PageItem], key: &str) -> Option<&'a backends::SettingBinding> {
+    items.iter().find(|i| i.key == key).and_then(|i| match &i.kind {
+        ItemKind::Toggle { binding }
+        | ItemKind::Choice { binding, .. }
+        | ItemKind::Slider { binding, .. }
+        | ItemKind::Number { binding, .. }
+        | ItemKind::Text { binding, .. } => Some(binding),
+        _ => None,
+    })
+}
+
+/// Location preset picked on the Night light page: fill both coordinate fields.
+/// Returns the status banner text.
+fn apply_nightlight_location(items: &[PageItem], val: &str) -> String {
+    if val == solar_presets::MANUAL {
+        return String::new();
+    }
+    let Some((lat, lon)) = solar_presets::preset_coords(val) else {
+        return "Could not work out a location from the system timezone. Pick a city or enter latitude and longitude.".into();
+    };
+    let mut errs = Vec::new();
+    for (key, v) in [("nightlight.lat", lat), ("nightlight.lon", lon)] {
+        if let Some(b) = page_binding(items, key) {
+            if let Err(e) = b.write(json!(solar_presets::fmt_coord(v))) {
+                errs.push(e);
+            }
+        }
+    }
+    if errs.is_empty() {
+        String::new()
+    } else {
+        format!("Could not save the location: {}", errs.join("; "))
     }
 }
 
@@ -1486,6 +1713,32 @@ fn apply_slider_at(st: &mut AppState, layout: &FrameLayout, key: &str, px: i32) 
         }
         "live_gpu_pl" => {
             st.gpu_pl_draft = Some(stepped.max(0) as u32);
+            return;
+        }
+        "live_cpuclk_floor" | "live_cpuclk_cap" => {
+            if let Some((info, mut d)) = cpu_clk_current(st) {
+                let v = stepped.max(0) as u32;
+                if key == "live_cpuclk_floor" {
+                    d.set_floor(&info, v);
+                } else {
+                    d.set_cap(&info, v);
+                }
+                st.cpu_draft = Some(d);
+            }
+            return;
+        }
+        "live_gpuclk_floor" | "live_gpuclk_cap" => {
+            if let Some((_, mut d)) = gpu_clk_current(st) {
+                let v = stepped.max(0) as u32;
+                if key == "live_gpuclk_floor" {
+                    d.mode = gpu_clocks::ClockMode::Custom;
+                    d.vram_floor = v;
+                } else {
+                    d.cap_on = true;
+                    d.core_cap = v;
+                }
+                st.gpu_clk_draft = Some(d);
+            }
             return;
         }
         "live_disp_brightness" => {
@@ -1575,6 +1828,11 @@ fn handle_click(
     // Clicking outside an open dropdown closes it
     let had_dd = st.open_dropdown.is_some();
     if let Some(ref h) = hit {
+        if had_dd {
+            if let Some(repaint) = dropdown_click(&h.id, layout, &mut st.dd_ui, mx, my) {
+                return repaint;
+            }
+        }
         if !h.id.starts_with("dd_pick:") {
             st.open_dropdown = None;
         }
@@ -1587,6 +1845,11 @@ fn handle_click(
     let h = hit.unwrap();
     let id = h.id.as_str();
     st.search_focused = id == "search";
+    // MouseUp buttons: the press only arms them; `release_armed` runs them.
+    if arms_on_release(id) && st.armed_hit.as_deref() != Some(id) {
+        st.armed_hit = Some(id.to_string());
+        return true;
+    }
 
     if id == "search" {
         return true;
@@ -1669,96 +1932,8 @@ fn handle_click(
     }
     if let Some(rest) = id.strip_prefix("dd_pick:") {
         if let Some((key, val)) = rest.split_once(':') {
-            st.open_dropdown = None;
-            if key == "colour_mode" {
-                match val {
-                    "light" => {
-                        st.custom_colour_mode = false;
-                        st.shell_light = true;
-                        st.apps_light = true;
-                        st.apply_theme_write();
-                    }
-                    "dark" => {
-                        st.custom_colour_mode = false;
-                        st.shell_light = false;
-                        st.apps_light = false;
-                        st.apply_theme_write();
-                    }
-                    "custom" => {
-                        st.custom_colour_mode = true;
-                    }
-                    _ => {}
-                }
-                return true;
-            }
-            if key == "advdisp_output" {
-                st.adv_sel_output = Some(val.to_string());
-                st.adv_sel_res = None;
-                st.adv_sel_rate = None;
-                st.adv_mode_msg.clear();
-                return true;
-            }
-            if key == "advdisp_res" {
-                if let Some((ws, hs)) = val.split_once('x') {
-                    if let (Ok(rw), Ok(rh)) = (ws.parse::<u32>(), hs.parse::<u32>()) {
-                        st.adv_sel_res = Some((rw, rh));
-                        st.adv_mode_msg.clear();
-                        // Pick highest offered refresh rate for the newly selected resolution
-                        let top_rate = st.async_data.lock().ok().and_then(|g| {
-                            let info = g.adv_display.as_ref()?;
-                            let out = st
-                                .adv_sel_output
-                                .as_deref()
-                                .and_then(|n| info.outputs.iter().find(|o| o.output == n))
-                                .or_else(|| info.outputs.first())?;
-                            out.offered_rates(rw, rh, info.exact_xrandr_rates()).into_iter().next()
-                        });
-                        st.adv_sel_rate = top_rate;
-                    }
-                }
-                return true;
-            }
-            if key == "advdisp_scale" {
-                if let Some((out, v)) = val.rsplit_once('=') {
-                    if let Ok(v) = v.parse::<f64>() {
-                        st.adv_sel_scales.insert(out.to_string(), v);
-                        st.adv_mode_msg.clear();
-                    }
-                }
-                return true;
-            }
-            if key == "advdisp_rate" {
-                if let Ok(r) = val.parse::<f64>() {
-                    st.adv_sel_rate = Some(r);
-                    st.adv_mode_msg.clear();
-                }
-                return true;
-            }
-            if handle_live_dd_pick(st, key, val) {
-                return true;
-            }
-            for item in &st.page_items {
-                if item.key == key {
-                    if let ItemKind::Choice { binding, .. } = &item.kind {
-                        let typed_val = binding.parse_choice_value(val);
-                        let _ = binding.write(typed_val);
-                        if key == "settings.icon_style" {
-                            st.icon_style = val.to_string();
-                        } else if key == "settings.home_layout" {
-                            st.home_layout = val.to_string();
-                        } else if key == "display.scale" {
-                            if let Ok(sf) = val.parse::<f64>() {
-                                match sys_backends::propagate_scale_env(sf) {
-                                    Ok(msg) | Err(msg) => st.status_banner = msg,
-                                }
-                                st.save_scale_with_mode();
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-            return true;
+            let (key, val) = (key.to_string(), val.to_string());
+            return apply_dd_pick(st, &key, &val);
         }
     }
     if let Some(key) = id.strip_prefix("choice:") {
@@ -1970,15 +2145,8 @@ fn handle_click(
             st.accent_hex = hex.to_string();
             st.apply_theme_write();
         } else if st.palette_target == "frames" {
-            let _ = backends::write_dotted(
-                &backends::app_cfg_path("frames", "settings.json"),
-                "title_active",
-                json!(hex),
-            );
-            backends::run_detached_owned(
-                "nfua-frames".into(),
-                vec!["--set".into(), format!("title_active={hex}")],
-            );
+            let _ = backends::write_dotted(&backends::frames_cfg_path(), "title_active", json!(hex));
+            backends::notify_frames();
             st.status_banner = format!("Window frames colour set to {hex}");
         } else if st.palette_target == "taskbar" {
             let _ = backends::write_dotted(&sysdata::taskbar_cfg_path(), "accent", json!(true));
@@ -2310,8 +2478,230 @@ fn handle_click(
     false
 }
 
+/// Route one wheel notch (`dir > 0` = up).
+///
+/// While a dropdown is open it owns the wheel: the notch scrolls ONLY its list (3 rows,
+/// clamped to `0..=max`) and never the page or sidebar behind it, and the hover / highlight
+/// is re-pointed at the row now under the pointer (`scroll_top + row_idx`). Otherwise the
+/// notch scrolls the sidebar (`sidebar` = pointer over it) or the page by `step` pixels.
+/// Returns true when something must be redrawn.
+#[allow(clippy::too_many_arguments)]
+fn route_wheel(
+    open: Option<&OpenDropdown>,
+    layout: &FrameLayout,
+    ui: &mut dropdown::DropdownUi,
+    hover: &mut Option<String>,
+    page: (&mut i32, i32),
+    sidebar: Option<(&mut i32, i32)>,
+    step: i32,
+    dir: i32,
+    (mx, my): (i32, i32),
+) -> bool {
+    if let Some(dd) = open {
+        let Some(g) = layout.dropdown.as_ref() else {
+            return false;
+        };
+        if !ui.wheel(g.total, g.cap, dir) {
+            return false;
+        }
+        if let Some(row) = g.row_at(mx, my, ui.scroll) {
+            let filtered = dropdown::filter(&dd.options, &ui.query);
+            if let Some(&oi) = filtered.get(row) {
+                *hover = Some(format!("dd_pick:{}:{}", dd.key, dd.options[oi].0));
+                ui.sel = Some(row);
+            }
+        }
+        return true;
+    }
+    let (pos, max) = match sidebar {
+        Some(sb) => sb,
+        None => page,
+    };
+    let next = if dir > 0 { (*pos - step).max(0) } else if dir < 0 { (*pos + step).min(max) } else { *pos };
+    let moved = next != *pos;
+    *pos = next;
+    moved
+}
+
+/// Left press on the open dropdown's own parts. `Some(repaint)` = consumed and the popup
+/// stays open (scrollbar track / thumb, search box, padding, "No matches" hint); `None` =
+/// a row pick or a click elsewhere, handled by the caller.
+fn dropdown_click(id: &str, layout: &FrameLayout, ui: &mut dropdown::DropdownUi, mx: i32, my: i32) -> Option<bool> {
+    match id {
+        "dd_sb" => {
+            if let Some(sb) = layout.dropdown.as_ref().and_then(|g| g.scrollbar) {
+                if let Some((grab, jumped)) = sb.on_press(mx, my) {
+                    if let Some(ns) = jumped {
+                        ui.scroll = ns.clamp(0, sb.max_scroll) as usize;
+                    }
+                    ui.drag = Some(grab);
+                }
+            }
+            Some(true)
+        }
+        "dd_search" | "dd_body" | "dd_empty" => Some(false),
+        _ => None,
+    }
+}
+
+/// Pointer motion while the dropdown's scrollbar thumb is held; true if the list moved.
+fn dropdown_drag(layout: &FrameLayout, ui: &mut dropdown::DropdownUi, my: i32) -> bool {
+    let (Some(grab), Some(sb)) = (ui.drag, layout.dropdown.as_ref().and_then(|g| g.scrollbar)) else {
+        return false;
+    };
+    let ns = sb.drag_scroll(my, grab).clamp(0, sb.max_scroll) as usize;
+    let moved = ns != ui.scroll;
+    ui.scroll = ns;
+    moved
+}
+
+/// One key while a dropdown is open; returns true when something must be redrawn.
+fn dropdown_key(st: &mut AppState, layout: &FrameLayout, key: dropdown::DdKey) -> bool {
+    let Some(dd) = st.open_dropdown.as_ref() else {
+        return false;
+    };
+    let cap = layout.dropdown.as_ref().map_or(dropdown::MAX_ROWS, |g| g.cap);
+    let moves = matches!(
+        key,
+        dropdown::DdKey::Up | dropdown::DdKey::Down | dropdown::DdKey::PageUp | dropdown::DdKey::PageDown
+            | dropdown::DdKey::Home | dropdown::DdKey::End
+    );
+    match st.dd_ui.key(dd, cap, key) {
+        dropdown::DdAction::None => false,
+        dropdown::DdAction::Redraw => {
+            if moves && st.hover_id.as_deref().is_some_and(|h| h.starts_with("dd_pick:")) {
+                // The keyboard owns the highlight now; drop the stale pointer hover.
+                st.hover_id = None;
+            }
+            true
+        }
+        dropdown::DdAction::Close => {
+            st.open_dropdown = None;
+            st.dd_ui = dropdown::DropdownUi::default();
+            true
+        }
+        dropdown::DdAction::Pick(val) => {
+            let key = dd.key.clone();
+            apply_dd_pick(st, &key, &val)
+        }
+    }
+}
+
+/// Apply an option picked in an open dropdown (click or Enter); `val` is the ORIGINAL value.
+fn apply_dd_pick(st: &mut AppState, key: &str, val: &str) -> bool {
+    st.open_dropdown = None;
+    st.dd_ui = dropdown::DropdownUi::default();
+    if key == "colour_mode" {
+        match val {
+            "light" => {
+                st.custom_colour_mode = false;
+                st.shell_light = true;
+                st.apps_light = true;
+                st.apply_theme_write();
+            }
+            "dark" => {
+                st.custom_colour_mode = false;
+                st.shell_light = false;
+                st.apps_light = false;
+                st.apply_theme_write();
+            }
+            "custom" => {
+                st.custom_colour_mode = true;
+            }
+            _ => {}
+        }
+        return true;
+    }
+    if key == "advdisp_output" {
+        st.adv_sel_output = Some(val.to_string());
+        st.adv_sel_res = None;
+        st.adv_sel_rate = None;
+        st.adv_mode_msg.clear();
+        return true;
+    }
+    if key == "advdisp_res" {
+        if let Some((ws, hs)) = val.split_once('x') {
+            if let (Ok(rw), Ok(rh)) = (ws.parse::<u32>(), hs.parse::<u32>()) {
+                st.adv_sel_res = Some((rw, rh));
+                st.adv_mode_msg.clear();
+                // Pick highest offered refresh rate for the newly selected resolution
+                let top_rate = st.async_data.lock().ok().and_then(|g| {
+                    let info = g.adv_display.as_ref()?;
+                    let out = st
+                        .adv_sel_output
+                        .as_deref()
+                        .and_then(|n| info.outputs.iter().find(|o| o.output == n))
+                        .or_else(|| info.outputs.first())?;
+                    out.offered_rates(rw, rh, info.exact_xrandr_rates()).into_iter().next()
+                });
+                st.adv_sel_rate = top_rate;
+            }
+        }
+        return true;
+    }
+    if key == "advdisp_scale" {
+        if let Some((out, v)) = val.rsplit_once('=') {
+            if let Ok(v) = v.parse::<f64>() {
+                st.adv_sel_scales.insert(out.to_string(), v);
+                st.adv_mode_msg.clear();
+            }
+        }
+        return true;
+    }
+    if key == "advdisp_rate" {
+        if let Ok(r) = val.parse::<f64>() {
+            st.adv_sel_rate = Some(r);
+            st.adv_mode_msg.clear();
+        }
+        return true;
+    }
+    if handle_live_dd_pick(st, key, val) {
+        return true;
+    }
+    for item in &st.page_items {
+        if item.key == key {
+            if let ItemKind::Choice { binding, .. } = &item.kind {
+                let typed_val = binding.parse_choice_value(val);
+                let _ = binding.write(typed_val);
+                if key == "settings.icon_style" {
+                    st.icon_style = val.to_string();
+                } else if key == "settings.home_layout" {
+                    st.home_layout = val.to_string();
+                } else if key == "nightlight.location" {
+                    st.status_banner = apply_nightlight_location(&st.page_items, val);
+                } else if key == "display.scale" {
+                    if let Ok(sf) = val.parse::<f64>() {
+                        match sys_backends::propagate_scale_env(sf) {
+                            Ok(msg) | Err(msg) => st.status_banner = msg,
+                        }
+                        st.save_scale_with_mode();
+                    }
+                }
+            }
+            break;
+        }
+    }
+    true
+}
+
 fn handle_live_dd_pick(st: &mut AppState, key: &str, val: &str) -> bool {
     match key {
+        "font_ui" | "font_mono" => {
+            let (role, what) = if key == "font_ui" {
+                (backends::FontRoleKey::Ui, "System UI font")
+            } else {
+                (backends::FontRoleKey::Mono, "Monospace font")
+            };
+            let fam = Some(val).filter(|v| *v != backends::FONT_AUTO_VALUE);
+            st.status_banner = match backends::write_font_role(role, fam) {
+                Ok(()) => format!(
+                    "{what}: {}. Running apps switch live; some apps need a restart.",
+                    fam.unwrap_or(backends::FONT_AUTO_LABEL)
+                ),
+                Err(e) => format!("Could not save the {}: {e}", what.to_lowercase()),
+            };
+            true
+        }
         "advdisp_colorspace" => {
             let info_opt = st.async_data.lock().ok().and_then(|g| g.adv_display.clone());
             if let Some(info) = info_opt {
@@ -2415,6 +2805,45 @@ fn handle_live_dd_pick(st: &mut AppState, key: &str, val: &str) -> bool {
             }
             true
         }
+        "live_dt_tz" => {
+            match sys_backends::set_timezone(val) {
+                Ok(msg) => {
+                    if let Ok(mut g) = st.async_data.lock() {
+                        if let Some(t) = g.timelang_state.as_mut() {
+                            t.timezone = val.to_string();
+                        }
+                    }
+                    st.status_banner = msg;
+                    st.refresh_live_async("timelang");
+                }
+                Err(e) => st.status_banner = e,
+            }
+            true
+        }
+        "live_cursor_theme" | "live_cursor_size" => {
+            let cur = st.async_data.lock().ok().and_then(|g| g.cursor_pick.clone());
+            let Some(cur) = cur else {
+                return true;
+            };
+            let next = if key == "live_cursor_theme" {
+                cur.with_theme_in(&mouseprops::icon_search_dirs(), val)
+            } else {
+                match val.parse::<u32>() {
+                    Ok(size) => mouseprops::CursorPick { size, ..cur },
+                    Err(_) => return true,
+                }
+            };
+            match mouseprops::apply_cursor_choice(&next.theme, next.size) {
+                Ok(msg) => {
+                    if let Ok(mut g) = st.async_data.lock() {
+                        g.cursor_pick = Some(next);
+                    }
+                    st.status_banner = msg;
+                }
+                Err(e) => st.status_banner = e,
+            }
+            true
+        }
         "live_dt_clock" => {
             match sys_backends::set_region_format("clock", val) {
                 Ok(msg) => {
@@ -2495,6 +2924,10 @@ fn handle_live_dd_pick(st: &mut AppState, key: &str, val: &str) -> bool {
             }
             true
         }
+        "live_xkb_add" => {
+            apply_layout_edit(st, &sys_backends::LayoutEdit::Add(val.to_string()));
+            true
+        }
         "live_xkb_switch" => {
             match sys_backends::set_xkb_switch_option(val) {
                 Ok(msg) => {
@@ -2536,6 +2969,16 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
     };
     let snap = st.async_data.lock().map(|g| g.clone()).unwrap_or_default();
     match key {
+        "font_ui" | "font_mono" => {
+            let role = if key == "font_ui" { backends::FontRoleKey::Ui } else { backends::FontRoleKey::Mono };
+            let cur = backends::read_font_role(role);
+            let lists = snap.font_lists.unwrap_or_default();
+            st.open_dropdown = Some(mk_dd(
+                backends::font_dropdown_options(lists.list(role), cur.as_deref()),
+                cur.unwrap_or_default(),
+            ));
+            true
+        }
         "advdisp_colorspace" => {
             let cur = snap
                 .adv_display
@@ -2740,6 +3183,24 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
             }
             true
         }
+        "live_dt_tz" => {
+            let cur = snap.timelang_state.as_ref().map(|t| t.timezone.clone()).unwrap_or_default();
+            let opts = sys_backends::timezone_options(sys_backends::list_timezones(), &cur);
+            st.open_dropdown = Some(mk_dd(opts, cur));
+            true
+        }
+        "live_cursor_theme" => {
+            if let Some(cp) = snap.cursor_pick.as_ref() {
+                st.open_dropdown = Some(mk_dd(cp.themes.clone(), cp.theme.clone()));
+            }
+            true
+        }
+        "live_cursor_size" => {
+            if let Some(cp) = snap.cursor_pick.as_ref() {
+                st.open_dropdown = Some(mk_dd(cp.size_options(), cp.size.to_string()));
+            }
+            true
+        }
         "live_dt_clock" => {
             let cur = snap
                 .timelang_state
@@ -2869,44 +3330,41 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .as_ref()
                 .map(|t| t.xkb_layout.clone())
                 .unwrap_or_else(|| "us,ua".into());
-            let mut opts = vec![
-                ("us,ua".into(), "English (US) + Ukrainian (us,ua)".into()),
-                ("us".into(), "English (US) only (us)".into()),
-                ("us,de".into(), "English (US) + German (us,de)".into()),
-                ("us,pl".into(), "English (US) + Polish (us,pl)".into()),
-                ("us,fr".into(), "English (US) + French (us,fr)".into()),
-                ("gb,ua".into(), "English (UK) + Ukrainian (gb,ua)".into()),
-            ];
+            let mut opts: Vec<(String, String)> = sys_backends::KEYBOARD_LAYOUT_CHOICES
+                .iter()
+                .map(|(k, l)| ((*k).to_string(), format!("{l} ({k})")))
+                .collect();
             if !cur.is_empty() && !opts.iter().any(|(k, _)| k == &cur) {
-                opts.insert(0, (cur.clone(), cur.clone()));
+                opts.insert(0, (cur.clone(), sys_backends::layouts_label(&cur)));
             }
             st.open_dropdown = Some(mk_dd(opts, cur));
             true
         }
-        "live_xkb_switch" => {
-            let cur_opt = snap
+        "live_xkb_add" => {
+            let active = snap
                 .timelang_state
                 .as_ref()
-                .map(|t| t.xkb_options.as_str())
-                .unwrap_or("");
-            let cur = if cur_opt.contains("grp:alt_shift_toggle") {
-                "grp:alt_shift_toggle"
-            } else if cur_opt.contains("grp:win_space_toggle") {
-                "grp:win_space_toggle"
-            } else if cur_opt.contains("grp:caps_toggle") {
-                "grp:caps_toggle"
-            } else {
-                "ctrl_shift_release"
-            };
-            st.open_dropdown = Some(mk_dd(
-                vec![
-                    ("ctrl_shift_release".into(), "Ctrl + Shift on release (NFUA ctrl-shift-layout)".into()),
-                    ("grp:alt_shift_toggle".into(), "Alt + Shift".into()),
-                    ("grp:win_space_toggle".into(), "Win + Space".into()),
-                    ("grp:caps_toggle".into(), "Caps Lock".into()),
-                ],
-                cur.into(),
-            ));
+                .map(|t| sys_backends::active_layout_pairs(&t.xkb_layout, &t.xkb_variant))
+                .unwrap_or_default();
+            if active.len() < sys_backends::MAX_XKB_GROUPS {
+                st.open_dropdown = Some(mk_dd(sys_backends::add_layout_options(&active), String::new()));
+            }
+            true
+        }
+        "live_xkb_switch" => {
+            let cur_sw = snap
+                .timelang_state
+                .as_ref()
+                .map_or_else(|| sys_backends::DEFAULT_LAYOUT_SWITCH.to_string(), |t| t.xkb_switch.clone());
+            let cur = if cur_sw.is_empty() { "none".to_string() } else { cur_sw };
+            let mut opts: Vec<(String, String)> = sys_backends::KEYBOARD_SWITCH_CHOICES
+                .iter()
+                .map(|(k, l)| ((*k).to_string(), (*l).to_string()))
+                .collect();
+            if !opts.iter().any(|(k, _)| k == &cur) {
+                opts.insert(0, (cur.clone(), sys_backends::switch_label(&cur)));
+            }
+            st.open_dropdown = Some(mk_dd(opts, cur));
             true
         }
         other if other.starts_with("live_defapp:") => {
@@ -2924,8 +3382,396 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
     }
 }
 
-fn handle_live_action(st: &mut AppState, act: &str) -> bool {
+/// The Laptop page's buttons and switches (`live:laptop_*`).
+fn handle_laptop_action(st: &mut AppState, act: &str) -> bool {
+    let cur = st.async_data.lock().ok().and_then(|g| g.laptop_state.clone());
+    let Some(cur) = cur else {
+        return act.starts_with("laptop_");
+    };
+    let result = if act == "laptop_cpu" {
+        sys_backends::set_cpu_power_unlock(!cur.cpu_power.unlocked)
+    } else if act == "laptop_psr" {
+        sys_backends::set_intel_psr_fix(!cur.intel_psr.disabled)
+    } else if let Some(mode) = act.strip_prefix("laptop_fan:") {
+        if cur.fan.current == mode {
+            return true;
+        }
+        sys_backends::set_fan_profile(mode)
+    } else if let Some(pct) = act.strip_prefix("laptop_charge:") {
+        let Ok(pct) = pct.parse::<i64>() else {
+            return true;
+        };
+        if cur.charge_limit.percent.map(i64::from) == Some(pct) {
+            return true;
+        }
+        sys_backends::set_charge_limit(pct)
+    } else if let Some(key) = act.strip_prefix("laptop_extra:") {
+        let on = cur.extras.iter().find(|e| e.key == key).is_some_and(|e| e.enabled);
+        sys_backends::set_laptop_extra(key, !on)
+    } else {
+        return false;
+    };
+    match result {
+        Ok(msg) => {
+            st.status_banner = msg;
+            st.refresh_live_async("laptop");
+            st.refresh_live_async("battery");
+        }
+        Err(e) => st.status_banner = e,
+    }
+    true
+}
+
+/// Hits that run on ButtonRelease instead of ButtonPress: the USB page's buttons and the links to it,
+/// the Keyboard page's ↑ / ↓ / × layout buttons and its Add picker.
+fn arms_on_release(id: &str) -> bool {
+    id.starts_with("live:usb_")
+        || id.starts_with("live:kbl_")
+        || id.starts_with("live:gpuclk_")
+        || id.starts_with("live:pmz_")
+        || id.starts_with("live:gput_")
+        || id.starts_with("live:cpuclk_")
+        || matches!(id, "action:mouse.usb" | "action:lat.usb" | "choice:live_xkb_add")
+}
+
+/// The card's clock range and the controls' state (the draft, else what is applied).
+fn gpu_clk_current(st: &AppState) -> Option<(gpu_clocks::ClockInfo, gpu_clocks::ClockDraft)> {
+    let info = st.async_data.lock().ok()?.gpu_clocks.as_ref()?.clocks.clone()?;
+    let d = st.gpu_clk_draft.unwrap_or_else(|| gpu_clocks::ClockDraft::from_info(&info));
+    Some((info, d))
+}
+
+/// Run `SetClockPolicy` off the UI thread (a polkit prompt may wait for the user), then re-read.
+fn start_gpu_clock_apply(st: &mut AppState, req: gpu_clocks::ClockRequest) {
+    let Ok(mut g) = st.async_data.lock() else {
+        return;
+    };
+    if g.gpu_clk_busy {
+        return;
+    }
+    g.gpu_clk_busy = true;
+    g.gpu_clk_result = None;
+    drop(g);
+    let ad = Arc::clone(&st.async_data);
+    let wake_w = st.wake_w;
+    std::thread::spawn(move || {
+        let res = gpu_clocks::set_clock_policy(req);
+        let fresh = gpu_clocks::load();
+        if let Ok(mut g) = ad.lock() {
+            g.gpu_clk_busy = false;
+            g.gpu_clk_result = Some(match res {
+                Ok(m) => (true, m),
+                Err(e) => (false, e),
+            });
+            if fresh.is_some() {
+                g.gpu_clocks = fresh;
+            }
+        }
+        wake_fd(wake_w);
+    });
+}
+
+/// The GPU Performance section's buttons; false = not one of them.
+fn handle_gpu_clock_action(st: &mut AppState, act: &str) -> bool {
+    use gpu_clocks::ClockMode;
+    if let Some(n) = act.strip_prefix("pmz_mode:") {
+        let Ok(mode) = n.parse::<u8>() else {
+            return true;
+        };
+        let follow = st
+            .async_data
+            .lock()
+            .ok()
+            .and_then(|g| g.gpu_clocks.as_ref().map(|c| c.powermizer.follow_plan))
+            .unwrap_or(true);
+        let res = gpu_clocks::set_powermizer(mode, follow);
+        if let Ok(mut g) = st.async_data.lock() {
+            if let Some(c) = g.gpu_clocks.as_mut() {
+                if res.is_ok() {
+                    c.powermizer.mode = mode.min(2);
+                    c.powermizer_live = Some(mode.min(2));
+                }
+            }
+            g.gpu_clk_result = Some(match &res {
+                Ok(m) => (true, m.clone()),
+                Err(e) => (false, e.clone()),
+            });
+        }
+        return true;
+    }
+    if act == "pmz_follow" {
+        let cfg = st.async_data.lock().ok().and_then(|mut g| {
+            let c = g.gpu_clocks.as_mut()?;
+            c.powermizer.follow_plan = !c.powermizer.follow_plan;
+            Some(c.powermizer)
+        });
+        if let Some(cfg) = cfg {
+            let res = gpu_clocks::set_powermizer_follow(cfg);
+            if let Ok(mut g) = st.async_data.lock() {
+                g.gpu_clk_result = Some(match res {
+                    Ok(m) => (true, m),
+                    Err(e) => (false, e),
+                });
+            }
+        }
+        return true;
+    }
+    let Some(rest) = act.strip_prefix("gpuclk_") else {
+        return false;
+    };
+    if rest == "refresh" {
+        st.gpu_clk_draft = None;
+        if let Ok(mut g) = st.async_data.lock() {
+            g.gpu_clk_result = None;
+        }
+        st.refresh_live_async("gpu_clocks");
+        return true;
+    }
+    let Some((info, mut d)) = gpu_clk_current(st) else {
+        return true;
+    };
+    match rest {
+        "apply" => {
+            start_gpu_clock_apply(st, d.request(&info));
+            return true;
+        }
+        "reset" => {
+            let mut stock = d;
+            stock.mode = ClockMode::Stock;
+            stock.cap_on = false;
+            stock.persist = false;
+            st.gpu_clk_draft = None;
+            start_gpu_clock_apply(st, stock.request(&info));
+            return true;
+        }
+        "persist" => d.persist = !d.persist,
+        "floor_dec" | "floor_inc" => d.nudge_floor(&info, rest == "floor_inc"),
+        "cap_dec" | "cap_inc" => d.nudge_cap(&info, rest == "cap_inc"),
+        "cap:on" => d.cap_on = true,
+        "cap:off" => d.cap_on = false,
+        _ => match rest.strip_prefix("mode:").and_then(ClockMode::parse) {
+            Some(m) => d.mode = m,
+            None => return true,
+        },
+    }
+    st.gpu_clk_draft = Some(d);
+    true
+}
+
+/// GPU Tuning: discover the cards (sysfs only), then ask the NVIDIA driver only when a card is awake.
+fn load_gpu_tuning_into(ad: &Arc<Mutex<AsyncData>>) {
+    let gt = gpu_tuning::discover();
+    let nv = gpu_tuning::if_nvidia_awake(&gt, || (gpu_clocks::load(), sys_backends::load_gpu_power_limit()));
+    if let Ok(mut g) = ad.lock() {
+        let (gc, gp) = nv.unwrap_or((None, None));
+        g.gpu_clocks = gc;
+        g.gpu_power = gp;
+        g.gpu_tuning = Some(gt);
+    }
+}
+
+/// The GPU switcher, the AMD DPM presets and Refresh.
+fn handle_gpu_tuning_action(st: &mut AppState, act: &str) {
+    if let Some(i) = act.strip_prefix("sel:").and_then(|n| n.parse::<usize>().ok()) {
+        st.gpu_sel = Some(i);
+        return;
+    }
+    if act == "refresh" {
+        st.gpu_clk_draft = None;
+        st.gpu_pl_draft = None;
+        if let Ok(mut g) = st.async_data.lock() {
+            g.gpu_clk_result = None;
+        }
+        st.refresh_live_async("gpu_tuning");
+        return;
+    }
+    let Some(plan) = act.strip_prefix("amd:").map(str::to_string) else {
+        return;
+    };
+    let Ok(mut g) = st.async_data.lock() else {
+        return;
+    };
+    if g.gpu_clk_busy {
+        return;
+    }
+    g.gpu_clk_busy = true;
+    g.gpu_clk_result = None;
+    drop(g);
+    let ad = Arc::clone(&st.async_data);
+    let wake_w = st.wake_w;
+    std::thread::spawn(move || {
+        let res = gpu_tuning::apply_power_plan(&plan);
+        let fresh = gpu_tuning::discover();
+        if let Ok(mut g) = ad.lock() {
+            g.gpu_clk_busy = false;
+            g.gpu_clk_result = Some(match res {
+                Ok(m) => (true, m),
+                Err(e) => (false, e),
+            });
+            g.gpu_tuning = Some(fresh);
+        }
+        wake_fd(wake_w);
+    });
+}
+
+/// The CPU's range and the controls' state (the draft, else what is applied).
+fn cpu_clk_current(st: &AppState) -> Option<(cpu_clocks::CpuClockInfo, cpu_clocks::CpuDraft)> {
+    let info = st.async_data.lock().ok()?.cpu_clocks.as_ref()?.info.clone();
+    if !info.available {
+        return None;
+    }
+    let d = st.cpu_draft.clone().unwrap_or_else(|| cpu_clocks::CpuDraft::from_info(&info));
+    Some((info, d))
+}
+
+/// Run `SetCpuClockPolicy` off the UI thread (a polkit prompt may wait), then re-read.
+fn start_cpu_clock_apply(st: &mut AppState, req: cpu_clocks::CpuRequest) {
+    let Ok(mut g) = st.async_data.lock() else {
+        return;
+    };
+    if g.cpu_busy {
+        return;
+    }
+    g.cpu_busy = true;
+    g.cpu_result = None;
+    drop(g);
+    let ad = Arc::clone(&st.async_data);
+    let wake_w = st.wake_w;
+    std::thread::spawn(move || {
+        let res = cpu_clocks::set_cpu_clock_policy(&req);
+        let fresh = cpu_clocks::load();
+        if let Ok(mut g) = ad.lock() {
+            g.cpu_busy = false;
+            g.cpu_result = Some(match res {
+                Ok(m) => (true, m),
+                Err(e) => (false, e),
+            });
+            g.cpu_clocks = Some(fresh);
+        }
+        wake_fd(wake_w);
+    });
+}
+
+/// The CPU Clocks cockpit's buttons (`act` without the `cpuclk_` prefix).
+fn handle_cpu_clock_action(st: &mut AppState, act: &str) {
+    use cpu_clocks::{CpuDraft, CpuMode};
+    if act == "refresh" {
+        st.cpu_draft = None;
+        if let Ok(mut g) = st.async_data.lock() {
+            g.cpu_result = None;
+        }
+        st.refresh_live_async("cpu_clocks");
+        return;
+    }
+    let Some((info, mut d)) = cpu_clk_current(st) else {
+        return;
+    };
     match act {
+        "apply" => {
+            start_cpu_clock_apply(st, d.request(&info));
+            return;
+        }
+        "reset" => {
+            st.cpu_draft = None;
+            start_cpu_clock_apply(st, CpuDraft::stock(&info).request(&info));
+            return;
+        }
+        "persist" => d.persist = !d.persist,
+        "turbo" => d.toggle_turbo(&info),
+        "floor_dec" | "floor_inc" => d.nudge_floor(&info, act == "floor_inc"),
+        "cap_dec" | "cap_inc" => d.nudge_cap(&info, act == "cap_inc"),
+        _ => {
+            if let Some(m) = act.strip_prefix("mode:").and_then(CpuMode::parse) {
+                if m == CpuMode::Custom {
+                    d.set_floor(&info, d.resolve(&info).0);
+                } else {
+                    d.mode = m;
+                }
+            } else if let Some(g) = act.strip_prefix("gov:") {
+                d.set_governor(&info, g);
+            } else if let Some(e) = act.strip_prefix("epp:") {
+                d.set_epp(&info, e);
+            } else {
+                return;
+            }
+        }
+    }
+    st.cpu_draft = Some(d);
+}
+
+/// The active layouts as the Keyboard page shows them.
+fn shown_layout_pairs(st: &AppState) -> Vec<sys_backends::LayoutPair> {
+    st.async_data
+        .lock()
+        .ok()
+        .and_then(|g| g.timelang_state.as_ref().map(|t| sys_backends::active_layout_pairs(&t.xkb_layout, &t.xkb_variant)))
+        .unwrap_or_default()
+}
+
+/// Add / remove / reorder one layout of the shown list, save it and show the result at once.
+fn apply_layout_edit(st: &mut AppState, edit: &sys_backends::LayoutEdit) {
+    let next = match sys_backends::edit_layout_pairs(&shown_layout_pairs(st), edit) {
+        Ok(v) => v,
+        Err(e) => {
+            st.status_banner = e;
+            return;
+        }
+    };
+    match sys_backends::set_xkb_layout_pairs(&next) {
+        Ok(msg) => {
+            if let Ok(mut g) = st.async_data.lock() {
+                if let Some(t) = g.timelang_state.as_mut() {
+                    t.xkb_layout = next.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join(",");
+                    let vars: Vec<&str> = next.iter().map(|(_, v)| v.as_str()).collect();
+                    t.xkb_variant = if vars.iter().all(|v| v.is_empty()) { String::new() } else { vars.join(",") };
+                }
+            }
+            st.status_banner = msg;
+            if !backends::is_sandboxed() {
+                st.refresh_live_async("timelang");
+            }
+        }
+        Err(e) => st.status_banner = e,
+    }
+}
+
+/// Which armed hit a left release at `(mx, my)` should run: the same one still under the pointer.
+fn released_on_armed(armed: &str, hits: &[render::HitRect], mx: i32, my: i32) -> bool {
+    hits.iter().rev().find(|h| h.contains(mx, my)).is_some_and(|h| h.id == armed)
+}
+
+fn handle_live_action(st: &mut AppState, act: &str) -> bool {
+    if act.starts_with("laptop_") {
+        return handle_laptop_action(st, act);
+    }
+    if (act.starts_with("gpuclk_") || act.starts_with("pmz_")) && handle_gpu_clock_action(st, act) {
+        return true;
+    }
+    if let Some(rest) = act.strip_prefix("gput_") {
+        handle_gpu_tuning_action(st, rest);
+        return true;
+    }
+    if let Some(rest) = act.strip_prefix("cpuclk_") {
+        handle_cpu_clock_action(st, rest);
+        return true;
+    }
+    if let Some(edit) = act.strip_prefix("kbl_").and_then(sys_backends::parse_layout_edit) {
+        apply_layout_edit(st, &edit);
+        return true;
+    }
+    match act {
+        "usb_refresh" => {
+            st.refresh_live_async("usb");
+            st.status_banner = "Rescanned USB ports.".into();
+            true
+        }
+        "font_roles_reset" => {
+            st.status_banner = match backends::reset_font_roles() {
+                Ok(()) => "System UI font and monospace font reset to Automatic (default).".into(),
+                Err(e) => format!("Could not reset the fonts: {e}"),
+            };
+            true
+        }
         "defapps_lock" => {
             match default_lock::set_locked(!default_lock::is_locked()) {
                 Ok(msg) | Err(msg) => st.status_banner = msg,
@@ -3210,6 +4056,24 @@ fn handle_live_action(st: &mut AppState, act: &str) -> bool {
             }
             true
         }
+        "typ_numlock" => {
+            let next = st
+                .async_data
+                .lock()
+                .ok()
+                .and_then(|mut g| {
+                    let t = g.timelang_state.as_mut()?;
+                    t.numlock_login = !t.numlock_login;
+                    t.numlock_source = sys_backends::NumlockSource::Session;
+                    Some(t.numlock_login)
+                });
+            if let Some(on) = next {
+                match sys_backends::set_numlock_at_login(on) {
+                    Ok(msg) | Err(msg) => st.status_banner = msg,
+                }
+            }
+            true
+        }
         "dt_ntp" | "dt_local_rtc" => {
             let is_ntp = act == "dt_ntp";
             let next = st
@@ -3446,7 +4310,9 @@ fn run_gui(
                 ViewMode::Page("visual-effects") => g.vfx_state.is_some(),
                 ViewMode::Page("a11y-keyboard") => g.a11y_kb_state.is_some(),
                 ViewMode::Page("batterysaver") => g.battery_state.is_some(),
-                ViewMode::Page("performance") => g.mitigations.is_some() && g.mem_zram.is_some(),
+                ViewMode::Page("laptop") => g.laptop_state.is_some(),
+                ViewMode::Page("performance") => g.mitigations.is_some() && g.mem_zram.is_some() && g.cpu_clocks.is_some(),
+                ViewMode::Page("gpu-tuning") => g.gpu_tuning.is_some(),
                 ViewMode::Page("signin" | "yourinfo" | "otherusers") => g.accounts_state.is_some(),
                 ViewMode::Page("dateandtime" | "region" | "region-formats" | "language" | "keyboard-layouts") => {
                     g.timelang_state.is_some()
@@ -3461,6 +4327,7 @@ fn run_gui(
                 ViewMode::Page("touchpad") => g.touchpad_state.is_some(),
                 ViewMode::Page("bluetooth") => g.bluetooth_state.is_some(),
                 ViewMode::Page("notifications") => g.notif_senders.is_some(),
+                ViewMode::Page("usb") => g.usb_topology.is_some(),
                 _ => true,
             });
             if ready {
@@ -3679,8 +4546,22 @@ fn run_gui(
                     last_motion = Some((mn.event_x as i32, mn.event_y as i32));
                 }
                 Event::ButtonRelease(br) if br.detail == 1 => {
+                    if let Some(armed) = state.armed_hit.clone() {
+                        let (mx, my) = (br.event_x as i32, br.event_y as i32);
+                        if released_on_armed(&armed, &layout.hits, mx, my) {
+                            handle_click(&mut state, &layout, mx, my, &conn, win, &mut clip, &mut text);
+                            // A picker opened on release starts like one opened on press.
+                            if let Some(dd) = state.open_dropdown.as_ref() {
+                                state.dd_ui = dropdown::DropdownUi::open(dd);
+                            }
+                        }
+                        state.armed_hit = None;
+                        need_repaint = true;
+                    }
                     let was_sb = state.dragging_scrollbar.is_some()
-                        || state.dragging_sidebar_scrollbar.is_some();
+                        || state.dragging_sidebar_scrollbar.is_some()
+                        || state.dd_ui.drag.is_some();
+                    state.dd_ui.drag = None;
                     state.dragging_slider = None;
                     state.dragging_scrollbar = None;
                     state.dragging_sidebar_scrollbar = None;
@@ -3689,41 +4570,32 @@ fn run_gui(
                     }
                 }
                 Event::ButtonPress(bp) => {
-                    if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
+                    let wheel_dir = WheelCoalescer::dir_from_button(bp.detail);
+                    if let Some(dir) = wheel_dir {
                         // Inherit global nfua-scroll 3x bursts directly without coalescing
                         let step = ((48.0 * scale).round() as i32).max(24);
                         let over_sidebar = matches!(state.mode, ViewMode::Page(_))
                             && (bp.event_x as i32) < layout.sidebar_nav_w
                             && state.sidebar_max_scroll > 0;
-                        if over_sidebar {
+                        if over_sidebar && state.open_dropdown.is_none() {
                             state.ensure_sidebar_active_visible = false;
-                            if dir > 0 {
-                                let ns = (state.sidebar_scroll_y - step).max(0);
-                                if ns != state.sidebar_scroll_y {
-                                    state.sidebar_scroll_y = ns;
-                                    need_repaint = true;
-                                }
-                            } else if dir < 0 {
-                                let ns = (state.sidebar_scroll_y + step).min(state.sidebar_max_scroll);
-                                if ns != state.sidebar_scroll_y {
-                                    state.sidebar_scroll_y = ns;
-                                    need_repaint = true;
-                                }
-                            }
-                        } else if dir > 0 {
-                            let ns = (state.scroll_y - step).max(0);
-                            if ns != state.scroll_y {
-                                state.scroll_y = ns;
-                                need_repaint = true;
-                            }
-                        } else if dir < 0 {
-                            let ns = (state.scroll_y + step).min(state.max_scroll);
-                            if ns != state.scroll_y {
-                                state.scroll_y = ns;
-                                need_repaint = true;
-                            }
+                        }
+                        let sidebar_max = state.sidebar_max_scroll;
+                        if route_wheel(
+                            state.open_dropdown.as_ref(),
+                            &layout,
+                            &mut state.dd_ui,
+                            &mut state.hover_id,
+                            (&mut state.scroll_y, state.max_scroll),
+                            over_sidebar.then_some((&mut state.sidebar_scroll_y, sidebar_max)),
+                            step,
+                            dir,
+                            (bp.event_x as i32, bp.event_y as i32),
+                        ) {
+                            need_repaint = true;
                         }
                     } else if bp.detail == 1 {
+                        let dd_before = state.open_dropdown.as_ref().map(|d| d.key.clone());
                         if handle_click(
                             &mut state,
                             &layout,
@@ -3735,6 +4607,14 @@ fn run_gui(
                             &mut text,
                         ) {
                             need_repaint = true;
+                        }
+                        match state.open_dropdown.as_ref() {
+                            Some(dd) if dd_before.as_deref() != Some(dd.key.as_str()) => {
+                                // A newly opened dropdown starts with its current value in view.
+                                state.dd_ui = dropdown::DropdownUi::open(dd);
+                            }
+                            Some(_) => {}
+                            None => state.dd_ui = dropdown::DropdownUi::default(),
                         }
                     } else if bp.detail == 8 {
                         // Mouse Back button
@@ -3797,11 +4677,43 @@ fn run_gui(
                     } else if alt && ks == XK_LEFT {
                         state.go_back();
                         need_repaint = true;
+                    } else if state.open_dropdown.is_some() {
+                        // An open dropdown takes the keyboard: search, navigation, Enter, Esc.
+                        let key = if ks == XK_UP {
+                            Some(dropdown::DdKey::Up)
+                        } else if ks == XK_DOWN {
+                            Some(dropdown::DdKey::Down)
+                        } else if ks == XK_PAGE_UP {
+                            Some(dropdown::DdKey::PageUp)
+                        } else if ks == XK_PAGE_DOWN {
+                            Some(dropdown::DdKey::PageDown)
+                        } else if ks == XK_HOME {
+                            Some(dropdown::DdKey::Home)
+                        } else if ks == XK_END {
+                            Some(dropdown::DdKey::End)
+                        } else if ks == XK_RETURN || ks == XK_KP_ENTER {
+                            Some(dropdown::DdKey::Enter)
+                        } else if ks == XK_ESCAPE {
+                            Some(dropdown::DdKey::Escape)
+                        } else if ks == XK_DELETE
+                            || (ctrl && (ks == XK_BACKSPACE || ks == b'a' as u32 || ks == b'A' as u32))
+                        {
+                            Some(dropdown::DdKey::Clear)
+                        } else if ks == XK_BACKSPACE {
+                            Some(dropdown::DdKey::Backspace)
+                        } else if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
+                            clip.read_text(&conn, win, false, Duration::from_millis(150))
+                                .map(dropdown::DdKey::Text)
+                        } else {
+                            typed.map(dropdown::DdKey::Char)
+                        };
+                        if let Some(key) = key {
+                            if dropdown_key(&mut state, &layout, key) {
+                                need_repaint = true;
+                            }
+                        }
                     } else if ks == XK_ESCAPE {
-                        if state.open_dropdown.is_some() {
-                            state.open_dropdown = None;
-                            need_repaint = true;
-                        } else if !state.search_text.is_empty() {
+                        if !state.search_text.is_empty() {
                             state.search_text.clear();
                             state.search_hits.clear();
                             need_repaint = true;
@@ -3881,7 +4793,12 @@ fn run_gui(
 
         // Apply coalesced MotionNotify once per frame (zero hover/drag flicker!)
         if let Some((mx, my)) = last_motion {
-            if let Some(grab_off) = state.dragging_sidebar_scrollbar {
+            if state.dd_ui.drag.is_some() {
+                // Dragging the open dropdown's scrollbar thumb.
+                if dropdown_drag(&layout, &mut state.dd_ui, my) {
+                    need_repaint = true;
+                }
+            } else if let Some(grab_off) = state.dragging_sidebar_scrollbar {
                 let prev = state.sidebar_scroll_y;
                 apply_sidebar_scrollbar_drag(&mut state, &layout, my, grab_off);
                 if state.sidebar_scroll_y != prev {
@@ -3901,6 +4818,17 @@ fn run_gui(
                 let new_hover = top_hit.map(|h| h.id.clone());
                 let want_cursor = top_hit.map(|h| h.cursor).unwrap_or(CursorKind::Arrow);
                 cursors.set(&conn, win, want_cursor);
+                if let Some(row) = layout
+                    .dropdown
+                    .as_ref()
+                    .and_then(|g| g.row_at(mx, my, state.dd_ui.scroll))
+                {
+                    // The pointer drives the keyboard highlight too (one highlighted row).
+                    if state.dd_ui.sel != Some(row) {
+                        state.dd_ui.sel = Some(row);
+                        need_repaint = true;
+                    }
+                }
                 if new_hover != state.hover_id {
                     state.hover_id = new_hover;
                     need_repaint = true;
@@ -4322,22 +5250,55 @@ fn handle_cli_hooks(args: &[String], is_classic: bool) -> Option<i32> {
     )
 }
 
+/// `--mouse` and its long form `--mouse-properties` open the Mouse Properties dialog.
+pub fn is_mouse_arg(a: &str) -> bool {
+    a == "--mouse" || a == "--mouse-properties"
+}
+
+/// `--theme dark|light` (screenshots of the Mouse Properties dialog): `Some(true)` = light.
+pub fn theme_override_arg(args: &[String]) -> Result<Option<bool>, String> {
+    let mut out = None;
+    let mut i = 0;
+    while i < args.len() {
+        let val = if args[i] == "--theme" {
+            i += 1;
+            Some(args.get(i).map(String::as_str).unwrap_or(""))
+        } else {
+            args[i].strip_prefix("--theme=")
+        };
+        if let Some(v) = val {
+            out = match v.to_ascii_lowercase().as_str() {
+                "dark" => Some(false),
+                "light" => Some(true),
+                "" => return Err("nfua-settings: --theme needs dark or light".into()),
+                other => {
+                    return Err(format!(
+                        "nfua-settings: unknown theme {other:?} (expected: dark, light)"
+                    ))
+                }
+            };
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 /// Parse CLI launch arguments into an initial `ViewMode` (or error exit code 2).
 pub fn resolve_initial_mode(args: &[String]) -> Result<ViewMode, String> {
-    if args.iter().any(|a| a == "--mouse") {
+    if args.iter().any(|a| is_mouse_arg(a)) {
         let mut tab = mouseprops::MouseTab::Buttons;
         let mut i = 0;
         while i < args.len() {
             if args[i] == "--tab" {
                 let Some(val) = args.get(i + 1) else {
                     return Err(
-                        "nfua-settings: --tab needs a tab name (buttons, pointers, options, wheel, hardware)"
+                        "nfua-settings: --tab needs a tab name (buttons, pointers, options, wheel, hardware, esports)"
                             .into(),
                     );
                 };
                 tab = mouseprops::MouseTab::parse(val).ok_or_else(|| {
                     format!(
-                        "nfua-settings: unknown mouse tab {val:?} (expected: buttons, pointers, options, wheel, hardware)"
+                        "nfua-settings: unknown mouse tab {val:?} (expected: buttons, pointers, options, wheel, hardware, esports)"
                     )
                 })?;
                 i += 2;
@@ -4345,7 +5306,7 @@ pub fn resolve_initial_mode(args: &[String]) -> Result<ViewMode, String> {
             } else if let Some(val) = args[i].strip_prefix("--tab=") {
                 tab = mouseprops::MouseTab::parse(val).ok_or_else(|| {
                     format!(
-                        "nfua-settings: unknown mouse tab {val:?} (expected: buttons, pointers, options, wheel, hardware)"
+                        "nfua-settings: unknown mouse tab {val:?} (expected: buttons, pointers, options, wheel, hardware, esports)"
                     )
                 })?;
             }
@@ -4387,7 +5348,7 @@ pub fn resolve_initial_mode(args: &[String]) -> Result<ViewMode, String> {
                 skip_next = false;
                 continue;
             }
-            if a == "--shot" || a == "--page" || a == "--control" || a == "--tab" {
+            if a == "--shot" || a == "--page" || a == "--control" || a == "--tab" || a == "--theme" {
                 skip_next = true;
                 continue;
             }
@@ -4430,10 +5391,22 @@ fn __nfua_orig_main() {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "Usage: nfua-settings-rs [PAGE | --page NAME | --classic-system | --system | \
-             --control [SUB] | --control-panel | --mouse [--tab buttons|pointers|options|wheel|hardware] | \
-             --project | --list-pages [--json] | --status | --get KEY | --set KEY=VAL | --keys [--json] | \
-             --quit | --standalone | --bench-update | --shot PATH | --version | --help]"
+             --control [SUB] | --control-panel | --mouse[-properties] [--tab buttons|pointers|options|wheel|hardware|esports] \
+             [--theme dark|light] | \
+             --project | --apply-display-mode [--dry-run] | --sync-display-xorg [--dry-run] | --list-pages [--json] | --status | --get KEY | --set KEY=VAL | --keys [--json] | \
+             --quit | --standalone | --bench-update | --updates-json | --shot PATH | --version | --help]"
         );
+        return;
+    }
+    if args.iter().any(|a| a == "--sync-display-xorg") {
+        let dry_run = args.iter().any(|a| a == "--dry-run");
+        match display_layout::sync_xorg_cli(dry_run) {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => {
+                eprintln!("Display initializer not synced: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     if args.iter().any(|a| a == "--apply-display-mode") {
@@ -4445,15 +5418,19 @@ fn __nfua_orig_main() {
         let _ = backends::spawn_external("nfua-project", &[]);
         return;
     }
-    if args.iter().any(|a| a == "--bench-update") {
+    if args.iter().any(|a| a == "--bench-update" || a == "--updates-json") {
         let up = sysdata::load_update_status();
         println!(
             "{}",
             json!({
                 "installed_packages": up.installed_packages,
                 "pending_updates": up.pending_updates,
+                "pending_sample": up.pending_sample,
+                "source": up.update_source,
+                "last_checked": up.last_checked,
                 "history_entries": up.history.len(),
                 "parse_ms": up.parse_ms,
+                "scan_ms": up.scan_ms,
             })
         );
         return;
@@ -4479,7 +5456,7 @@ fn __nfua_orig_main() {
         return;
     }
 
-    let is_mouse_flag = args.iter().any(|a| a == "--mouse");
+    let is_mouse_flag = args.iter().any(|a| is_mouse_arg(a));
     let is_classic_flag = args.iter().any(|a| {
         matches!(
             a.as_str(),
@@ -4514,7 +5491,14 @@ fn __nfua_orig_main() {
 
     let _ = paths::home_dir();
     if let ViewMode::MouseProperties(tab) = initial_mode {
-        std::process::exit(mouseprops::run_mouseprops_gui(tab, standalone, shot));
+        let theme = match theme_override_arg(&args) {
+            Ok(t) => t,
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(2);
+            }
+        };
+        std::process::exit(mouseprops::run_mouseprops_gui(tab, standalone, shot, theme));
     }
     std::process::exit(run_gui(initial_mode, standalone, shot));
 }
@@ -4524,6 +5508,342 @@ mod audit_tests {
     use super::*;
     use crate::backends::{SettingHook, StorageRoot};
     use std::sync::Mutex;
+
+    #[test]
+    fn usb_buttons_run_on_release_and_drag_off_cancels() {
+        assert!(arms_on_release(usb_topology::REFRESH_HIT));
+        assert!(arms_on_release("action:mouse.usb") && arms_on_release("action:lat.usb"));
+        assert!(!arms_on_release("action:mouse.props") && !arms_on_release("live:smooth_gaming"));
+        let hit = |id: &str, x: i32| render::HitRect { id: id.into(), x, y: 0, w: 50, h: 20, cursor: CursorKind::Pointer };
+        let hits = vec![hit(usb_topology::REFRESH_HIT, 0), hit("action:mouse.usb", 60)];
+        assert!(released_on_armed(usb_topology::REFRESH_HIT, &hits, 10, 10), "release on the same button runs it");
+        assert!(!released_on_armed(usb_topology::REFRESH_HIT, &hits, 70, 10), "dragged onto another button: cancelled");
+        assert!(!released_on_armed(usb_topology::REFRESH_HIT, &hits, 10, 40), "dragged off: cancelled");
+    }
+
+    #[test]
+    fn gpu_clock_buttons_run_on_release() {
+        for id in [
+            "live:gpuclk_mode:snappy",
+            "live:gpuclk_cap:on",
+            "live:gpuclk_floor_inc",
+            "live:gpuclk_persist",
+            "live:gpuclk_apply",
+            "live:gpuclk_reset",
+            "live:gpuclk_refresh",
+            "live:pmz_mode:1",
+            "live:pmz_follow",
+        ] {
+            assert!(arms_on_release(id), "{id}");
+        }
+        assert!(!arms_on_release("slider:live_gpuclk_floor"), "sliders drag on press");
+        assert!(!arms_on_release("live:gpu_pl_apply"), "the power limit row keeps its behaviour");
+    }
+
+    #[test]
+    fn test_search_finds_gpu_tuning_and_cpu_clocks_and_links_open_them() {
+        let hw = HardwareInfo::default();
+        let ids = |q: &str| catalog::search_catalog(q, &hw, 20).iter().map(|h| (h.page_id, h.item_key)).collect::<Vec<_>>();
+        for q in ["gpu tuning", "vram", "jelly", "anti jelly", "powermizer", "radeon", "intel", "core cap", "gpu clock"] {
+            let hits = ids(q);
+            assert!(hits.iter().any(|(p, _)| *p == catalog::GPU_TUNING_PAGE), "{q:?} must find gpu-tuning, got {hits:?}");
+        }
+        for q in ["cpu clock", "downclock", "governor", "turbo", "epp"] {
+            let hits = ids(q);
+            assert!(hits.iter().any(|(p, _)| *p == "performance"), "{q:?} must find performance, got {hits:?}");
+        }
+        for (page, key) in [
+            ("powersleep", "power.gpuclk"),
+            ("performance", "perf.gpuclk"),
+            ("gaming-latency", "lat.gpuclk"),
+            ("display", "display.gputune"),
+            ("advanced-display", "advdisp.gputune"),
+        ] {
+            let items = catalog::build_page_items(page, &hw);
+            let it = items.iter().find(|i| i.key == key).unwrap_or_else(|| panic!("{page}: {key} missing"));
+            assert_eq!(it.label, catalog::GPU_TUNING_LINK_TITLE);
+            assert!(matches!(it.kind, catalog::ItemKind::Link { action: catalog::ItemAction::OpenPage("gpu-tuning") }), "{page}");
+        }
+        for alias in ["gpu-tuning", "gpu", "gpu-clocks", "graphics-tuning", "vram-floor", "powermizer"] {
+            assert!(catalog::find_page(alias).is_some_and(|p| p.id == "gpu-tuning"), "{alias}");
+        }
+        let page = catalog::find_page("gpu-tuning").unwrap();
+        assert_eq!((page.cat_id, page.title, page.icon), ("system", "GPU Tuning", "page-advanced-display"));
+        let sys: Vec<&str> = catalog::pages_in_category("system").iter().map(|p| p.id).collect();
+        let at = |id: &str| sys.iter().position(|p| *p == id).unwrap_or_else(|| panic!("{id} in {sys:?}"));
+        assert_eq!(at("gpu-tuning"), at("display") + 1, "right after Display");
+        assert!(catalog::find_page("power").is_some_and(|p| p.id == "powersleep"), "System → Power & sleep");
+
+        let gt = catalog::build_page_items("gpu-tuning", &hw);
+        assert!(gt.iter().any(|i| i.key == catalog::GPU_TUNING_ITEM && matches!(i.kind, catalog::ItemKind::Custom { kind: catalog::CustomKind::GpuTuning })));
+        let perf = catalog::build_page_items("performance", &hw);
+        let pos = |k: &str| perf.iter().position(|i| i.key == k).unwrap_or_else(|| panic!("{k}"));
+        assert!(pos(catalog::CPU_CLOCKS_ITEM) < pos("perf.mitigations"), "the CPU cockpit tops System → Performance");
+        assert!(matches!(perf[pos(catalog::CPU_CLOCKS_ITEM)].kind, catalog::ItemKind::Custom { kind: catalog::CustomKind::PerfCpuClocks }));
+        // The clocks section left Advanced display: only the link stays.
+        let adv = catalog::build_page_items("advanced-display", &hw);
+        assert!(!adv.iter().any(|i| matches!(i.kind, catalog::ItemKind::Custom { kind: catalog::CustomKind::GpuTuning })));
+        let p = |k: &str| adv.iter().position(|i| i.key == k).unwrap_or_else(|| panic!("{k}"));
+        assert!(p("advdisp.vrr_driver") < p("advdisp.gputune") && p("advdisp.gputune") < p("advdisp.games_hdr"));
+    }
+
+    /// Hit rects of the GPU / CPU cockpits: inside the page, no overlaps, buttons on MouseUp.
+    fn check_cockpit_hits(lay: &render::FrameLayout, ours: &dyn Fn(&str) -> bool, pw: i32, ph: i32, tag: &str) -> Vec<String> {
+        let hits: Vec<&render::HitRect> = lay.hits.iter().filter(|h| ours(&h.id)).collect();
+        for (i, a) in hits.iter().enumerate() {
+            assert!(a.w > 0 && a.h > 0 && a.x >= 0 && a.x + a.w <= pw && a.y + a.h <= ph, "{tag}: {} off-screen", a.id);
+            // The moved Power Limit row keeps its press behaviour; sliders drag on press.
+            if !a.id.starts_with("slider:") && !a.id.starts_with("live:gpu_pl_") {
+                assert!(arms_on_release(&a.id), "{tag}: {} must run on MouseUp", a.id);
+            }
+            for b in &hits[i + 1..] {
+                let overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(!overlap, "{tag}: {} overlaps {}", a.id, b.id);
+            }
+        }
+        hits.iter().map(|h| h.id.clone()).collect()
+    }
+
+    fn nvidia_desktop_tuning() -> gpu_tuning::GpuTuningState {
+        let mut st = gpu_tuning::sample_hybrid();
+        let mut nv = st.gpus.remove(1);
+        nv.card.suspended_rtd3 = false;
+        nv.card.runtime_status = "active".into();
+        nv.card.boot_vga = true;
+        gpu_tuning::GpuTuningState { gpus: vec![nv], default_sel: 0, form_factor: gpu_tuning::FormFactor::DesktopAc }
+    }
+
+    #[test]
+    fn test_gpu_tuning_page_layout_dark_and_light() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+        let items: &'static [PageItem] = Box::leak(catalog::build_page_items("gpu-tuning", &hw).into_boxed_slice());
+        let gc: &'static gpu_clocks::GpuClocksState = Box::leak(Box::new(gpu_clocks::sample_state()));
+        let gp: &'static sys_backends::GpuPowerLimitState = Box::leak(Box::new(sys_backends::GpuPowerLimitState {
+            current_w: 240.0,
+            default_w: 285.0,
+            min_w: 100.0,
+            max_w: 320.0,
+            boot_w: Some(240.0),
+            helper_ready: true,
+        }));
+        let desk: &'static gpu_tuning::GpuTuningState = Box::leak(Box::new(nvidia_desktop_tuning()));
+        let hybrid: &'static gpu_tuning::GpuTuningState = Box::leak(Box::new(gpu_tuning::sample_hybrid()));
+        let clk = gc.clocks.clone().unwrap();
+        let mut custom = gpu_clocks::ClockDraft::from_info(&clk);
+        custom.mode = gpu_clocks::ClockMode::Custom;
+        custom.cap_on = true;
+        let mut stock = custom;
+        stock.mode = gpu_clocks::ClockMode::Stock;
+        stock.cap_on = false;
+        let ours = |id: &str| {
+            id.starts_with("live:gpuclk_")
+                || id.starts_with("live:pmz_")
+                || id.starts_with("live:gpu_pl_")
+                || id.starts_with("live:gput_")
+                || id.starts_with("slider:live_gpu")
+        };
+        let (pw, ph) = (1090, 5200);
+        let base = |light: bool, style: theme::UiStyle| RenderView {
+            shell_light: light,
+            apps_light: light,
+            ui_style: style,
+            gpu_clocks: Some(gc),
+            gpu_power: Some(gp),
+            ..test_view(ViewMode::Page("gpu-tuning"), items)
+        };
+        for light in [false, true] {
+            for style in [theme::UiStyle::Classic, theme::UiStyle::Modern] {
+                // NVIDIA desktop: the full cockpit, no switcher.
+                for (draft, floor_on, cap_on) in [(None, false, true), (Some(custom), true, true), (Some(stock), false, false)] {
+                    let view = RenderView { gpu_tuning: Some(desk), gpu_clk_draft: draft, ..base(light, style) };
+                    let mut surf = ShmSurface::new_offscreen(pw as u32, ph as u32);
+                    let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+                    let tag = format!("nvidia light={light} style={style:?} draft={draft:?}");
+                    let ids = check_cockpit_hits(&lay, &ours, pw, ph, &tag);
+                    for want in [
+                        "live:gpu_pl_dec",
+                        "live:gpu_pl_inc",
+                        "live:gpu_pl_apply",
+                        "live:gpu_pl_reset",
+                        "slider:live_gpu_pl",
+                        "live:gpuclk_mode:stock",
+                        "live:gpuclk_mode:snappy",
+                        "live:gpuclk_mode:max",
+                        "live:gpuclk_mode:custom",
+                        "live:gpuclk_cap:off",
+                        "live:gpuclk_cap:on",
+                        "live:pmz_mode:2",
+                        "live:pmz_mode:0",
+                        "live:pmz_mode:1",
+                        "live:pmz_follow",
+                        "live:gpuclk_persist",
+                        "live:gpuclk_apply",
+                        "live:gpuclk_reset",
+                        "live:gpuclk_refresh",
+                    ] {
+                        assert!(ids.iter().any(|i| i == want), "{tag}: {want} missing in {ids:?}");
+                    }
+                    let has = |id: &str| ids.iter().any(|i| i == id);
+                    assert!(!ids.iter().any(|i| i.starts_with("live:gput_sel:")), "{tag}: one GPU, no switcher");
+                    assert_eq!(has("slider:live_gpuclk_floor"), floor_on, "{tag}: floor slider only for Custom");
+                    assert_eq!(has("live:gpuclk_floor_inc"), floor_on, "{tag}");
+                    assert_eq!(has("slider:live_gpuclk_cap"), cap_on, "{tag}: cap slider only with Cap Max Core");
+                    assert_eq!(has("live:gpuclk_cap_dec"), cap_on, "{tag}");
+                    let y = |id: &str| lay.hits.iter().find(|h| h.id == id).map(|h| h.y).unwrap();
+                    assert!(y("live:gpu_pl_apply") < y("live:gpuclk_mode:snappy"), "{tag}: power limit above the VRAM floor");
+                    assert!(y("live:gpuclk_cap:on") < y("live:pmz_mode:2") && y("live:pmz_follow") < y("live:gpuclk_persist"), "{tag}: PowerMizer before the boot step");
+                }
+
+                // Hybrid laptop: the switcher; the Intel display GPU is picked first.
+                for (sel, tag) in [(None, "intel"), (Some(1), "sleeping-nvidia"), (Some(2), "amd")] {
+                    let view = RenderView { gpu_tuning: Some(hybrid), gpu_sel: sel, ..base(light, style) };
+                    let mut surf = ShmSurface::new_offscreen(pw as u32, ph as u32);
+                    let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+                    let tag = format!("{tag} light={light} style={style:?}");
+                    let ids = check_cockpit_hits(&lay, &ours, pw, ph, &tag);
+                    for want in ["live:gput_sel:0", "live:gput_sel:1", "live:gput_sel:2", "live:gput_refresh"] {
+                        assert!(ids.iter().any(|i| i == want), "{tag}: {want} missing in {ids:?}");
+                    }
+                    assert!(
+                        !ids.iter().any(|i| i.starts_with("live:gpuclk_") || i.starts_with("live:pmz_") || i.starts_with("live:gpu_pl_")),
+                        "{tag}: NVIDIA controls only on an awake NVIDIA card: {ids:?}"
+                    );
+                    let amd = ids.iter().filter(|i| i.starts_with("live:gput_amd:")).count();
+                    assert_eq!(amd, if sel == Some(2) { 4 } else { 0 }, "{tag}: DPM presets only for the AMD card");
+                }
+            }
+        }
+
+        // Busy: Apply / Reset / Refresh disabled (no hit); a read-only card cannot Apply either.
+        let busy = RenderView { gpu_tuning: Some(desk), gpu_clocks: Some(gc), gpu_clk_busy: true, ..test_view(ViewMode::Page("gpu-tuning"), items) };
+        let mut surf = ShmSurface::new_offscreen(pw as u32, ph as u32);
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &busy, 1.0);
+        assert!(!lay.hits.iter().any(|h| matches!(h.id.as_str(), "live:gpuclk_apply" | "live:gpuclk_reset" | "live:gpuclk_refresh")));
+        assert!(lay.hits.iter().any(|h| h.id == "live:pmz_mode:1"), "PowerMizer stays usable");
+        let ro: &'static gpu_clocks::GpuClocksState = Box::leak(Box::new(gpu_clocks::GpuClocksState { helper_clocks: false, ..gpu_clocks::sample_state() }));
+        let view = RenderView { gpu_tuning: Some(desk), gpu_clocks: Some(ro), ..test_view(ViewMode::Page("gpu-tuning"), items) };
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+        assert!(!lay.hits.iter().any(|h| h.id == "live:gpuclk_apply"));
+        assert!(lay.hits.iter().any(|h| h.id == "live:gpuclk_refresh"));
+        // Not detected yet: a loading card, no controls.
+        let view = test_view(ViewMode::Page("gpu-tuning"), items);
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+        assert!(!lay.hits.iter().any(|h| ours(&h.id)));
+    }
+
+    #[test]
+    fn test_performance_cpu_clocks_layout_dark_and_light() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+        let items: &'static [PageItem] = Box::leak(catalog::build_page_items("performance", &hw).into_boxed_slice());
+        let unlocked: &'static cpu_clocks::CpuClocksState = Box::leak(Box::new(cpu_clocks::sample_unlocked()));
+        let locked: &'static cpu_clocks::CpuClocksState = Box::leak(Box::new(cpu_clocks::sample_locked()));
+        let info = &unlocked.info;
+        let mut custom = cpu_clocks::CpuDraft::from_info(info);
+        custom.set_floor(info, 3000);
+        let custom: &'static cpu_clocks::CpuDraft = Box::leak(Box::new(custom));
+        let ours = |id: &str| id.starts_with("live:cpuclk_") || id.starts_with("slider:live_cpuclk_");
+        let (pw, ph) = (1090, 4200);
+        for light in [false, true] {
+            for style in [theme::UiStyle::Classic, theme::UiStyle::Modern] {
+                for (draft, is_custom) in [(None, false), (Some(custom), true)] {
+                    let view = RenderView {
+                        shell_light: light,
+                        apps_light: light,
+                        ui_style: style,
+                        cpu_clocks: Some(unlocked),
+                        cpu_draft: draft,
+                        ..test_view(ViewMode::Page("performance"), items)
+                    };
+                    let mut surf = ShmSurface::new_offscreen(pw as u32, ph as u32);
+                    let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+                    let tag = format!("cpu light={light} style={style:?} custom={is_custom}");
+                    let ids = check_cockpit_hits(&lay, &ours, pw, ph, &tag);
+                    for want in [
+                        "live:cpuclk_mode:power-saver",
+                        "live:cpuclk_mode:balanced",
+                        "live:cpuclk_mode:high",
+                        "live:cpuclk_mode:max",
+                        "live:cpuclk_mode:custom",
+                        "slider:live_cpuclk_floor",
+                        "live:cpuclk_floor_dec",
+                        "live:cpuclk_floor_inc",
+                        "slider:live_cpuclk_cap",
+                        "live:cpuclk_cap_dec",
+                        "live:cpuclk_cap_inc",
+                        "live:cpuclk_turbo",
+                        "live:cpuclk_persist",
+                        "live:cpuclk_apply",
+                        "live:cpuclk_reset",
+                        "live:cpuclk_refresh",
+                    ] {
+                        assert!(ids.iter().any(|i| i == want), "{tag}: {want} missing in {ids:?}");
+                    }
+                    let picks = ids.iter().filter(|i| i.starts_with("live:cpuclk_gov:") || i.starts_with("live:cpuclk_epp:")).count();
+                    assert_eq!(picks > 0, is_custom, "{tag}: governor / EPP pills only in Custom");
+                    if is_custom {
+                        assert_eq!(picks, 2 + 5, "{tag}");
+                    }
+                }
+                // A firmware-locked CPU: the info card and Refresh, zero sliders.
+                let view = RenderView {
+                    shell_light: light,
+                    apps_light: light,
+                    ui_style: style,
+                    cpu_clocks: Some(locked),
+                    ..test_view(ViewMode::Page("performance"), items)
+                };
+                let mut surf = ShmSurface::new_offscreen(pw as u32, ph as u32);
+                let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+                let ids = check_cockpit_hits(&lay, &ours, pw, ph, "locked");
+                assert_eq!(ids, vec!["live:cpuclk_refresh".to_string()], "locked: only Refresh");
+            }
+        }
+        // Busy: Apply / Reset / Refresh disabled; not loaded: no controls.
+        let view = RenderView { cpu_clocks: Some(unlocked), cpu_busy: true, ..test_view(ViewMode::Page("performance"), items) };
+        let mut surf = ShmSurface::new_offscreen(pw as u32, ph as u32);
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+        assert!(!lay.hits.iter().any(|h| matches!(h.id.as_str(), "live:cpuclk_apply" | "live:cpuclk_reset" | "live:cpuclk_refresh")));
+        let view = test_view(ViewMode::Page("performance"), items);
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+        assert!(!lay.hits.iter().any(|h| ours(&h.id)));
+    }
+
+    #[test]
+    fn gpu_tuning_and_cpu_buttons_run_on_release() {
+        for id in [
+            "live:gput_sel:1",
+            "live:gput_amd:balanced",
+            "live:gput_refresh",
+            "live:cpuclk_mode:balanced",
+            "live:cpuclk_floor_inc",
+            "live:cpuclk_gov:performance",
+            "live:cpuclk_epp:power",
+            "live:cpuclk_turbo",
+            "live:cpuclk_persist",
+            "live:cpuclk_apply",
+            "live:cpuclk_reset",
+            "live:cpuclk_refresh",
+        ] {
+            assert!(arms_on_release(id), "{id}");
+        }
+        assert!(!arms_on_release("slider:live_cpuclk_floor"), "sliders drag on press");
+    }
+
+    #[test]
+    fn keyboard_layout_buttons_run_on_release() {
+        for id in ["live:kbl_up:1", "live:kbl_down:0", "live:kbl_rm:2", "choice:live_xkb_add"] {
+            assert!(arms_on_release(id), "{id}");
+        }
+        assert!(!arms_on_release("choice:live_xkb_switch"));
+    }
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -4589,6 +5909,32 @@ mod audit_tests {
             restore("NFUA_SHELL_THEME_FILE", &self.prev_theme_file);
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn test_cli_mouse_properties_esports_tab_and_theme() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let esports = ViewMode::MouseProperties(mouseprops::MouseTab::Esports);
+        for args in [
+            &["--mouse-properties", "--tab", "esports"][..],
+            &["--mouse", "--tab", "esports-mouse"][..],
+            &["--mouse-properties", "--tab=polling"][..],
+            &["--mouse", "--tab", "flatness", "--shot", "/tmp/x.png", "--theme", "light"][..],
+        ] {
+            assert_eq!(resolve_initial_mode(&s(args)).unwrap(), esports, "{args:?}");
+        }
+        assert_eq!(
+            resolve_initial_mode(&s(&["--mouse-properties"])).unwrap(),
+            ViewMode::MouseProperties(mouseprops::MouseTab::Buttons)
+        );
+        assert_eq!(theme_override_arg(&s(&["--mouse"])).unwrap(), None);
+        assert_eq!(theme_override_arg(&s(&["--theme", "dark"])).unwrap(), Some(false));
+        assert_eq!(theme_override_arg(&s(&["--theme", "Light"])).unwrap(), Some(true));
+        assert_eq!(theme_override_arg(&s(&["--theme=light"])).unwrap(), Some(true));
+        assert!(theme_override_arg(&s(&["--theme"])).is_err());
+        assert!(theme_override_arg(&s(&["--theme", "neon"])).is_err());
+        // A theme value is never taken for a page name.
+        assert_eq!(resolve_initial_mode(&s(&["--theme", "dark"])).unwrap(), ViewMode::Home);
     }
 
     #[test]
@@ -4704,6 +6050,10 @@ mod audit_tests {
         assert_eq!(backends::read_dotted(&desk, "wallpaper.mode"), Some(json!("picture")));
         assert_eq!(backends::read_dotted(&desk, "wallpaper.style"), Some(json!("fit")));
         assert_eq!(backends::read_dotted(&desk, "wallpaper.live"), Some(json!("aurora-silk")));
+        assert!(render::LIVE_WALLPAPER_CHOICES.contains(&("polyhedra", "Polyhedra")));
+        backends::write_dotted(&desk, "wallpaper.live", json!("polyhedra")).unwrap();
+        assert_eq!(backends::read_dotted(&desk, "wallpaper.live"), Some(json!("polyhedra")));
+        assert_eq!(backends::read_dotted(&desk, "wallpaper.mode"), Some(json!("picture")));
     }
 
     #[test]
@@ -4719,8 +6069,7 @@ mod audit_tests {
             "nfua-resmon", "nfua-restore", "nfua-security", "nfua-settings", "nfua-sharing",
             "nfua-snip", "nfua-sound", "nfua-startup", "nfua-studio", "nfua-syscheck",
             "nfua-sysprop", "nfua-taskbar", "nfua-taskmgr", "nfua-tray", "nfua-welcome",
-            "nvidia-settings", "xfce4-display-settings", "xfce4-keyboard-settings",
-            "xfce4-mime-settings",
+            "nvidia-settings",
         ]
         .into_iter()
         .collect();
@@ -4807,8 +6156,9 @@ mod audit_tests {
                         found_checks += 1;
                     }
                     (&"frames.corners", ItemKind::Choice { binding, .. }) => {
-                        assert_eq!(binding.file, "settings.json");
+                        assert_eq!((binding.app, binding.file), ("frames", "config.json"));
                         assert!(binding.default_val.is_i64());
+                        assert!(matches!(binding.hook, SettingHook::Reload { cmd: "nfua-wm", args: &["--reload"] }));
                         found_checks += 1;
                     }
                     (_, ItemKind::Button { action: ItemAction::Spawn(prog, args), .. })
@@ -5117,6 +6467,9 @@ mod audit_tests {
             show_font_details: false,
             status_banner: "",
             open_dropdown: None,
+            dropdown_scroll: 0,
+            dropdown_query: "",
+            dropdown_sel: None,
             focused_text_key: None,
             focused_text_buf: "",
             focused_text_all: false,
@@ -5138,13 +6491,25 @@ mod audit_tests {
             update_auto: None,
             apps_cache: None,
             mouse_state: None,
+            cursor_pick: None,
             brightness: None,
             gpu_power: None,
             gpu_pl_draft: None,
+            gpu_clocks: None,
+            gpu_clk_draft: None,
+            gpu_clk_busy: false,
+            gpu_clk_result: None,
+            gpu_tuning: None,
+            gpu_sel: None,
+            cpu_clocks: None,
+            cpu_draft: None,
+            cpu_busy: false,
+            cpu_result: None,
             sound_state: None,
             vfx_state: None,
             a11y_kb_state: None,
             battery_state: None,
+            laptop_state: None,
             mitigations: None,
             mit_draft: None,
             mem_zram: None,
@@ -5158,6 +6523,9 @@ mod audit_tests {
             touchpad_state: None,
             bluetooth_state: None,
             notif_senders: None,
+            usb_topology: None,
+            font_lists: None,
+            font_preview: None,
             page_items,
         }
     }
@@ -5206,6 +6574,9 @@ mod audit_tests {
             show_font_details: false,
             status_banner: "",
             open_dropdown: None,
+            dropdown_scroll: 0,
+            dropdown_query: "",
+            dropdown_sel: None,
             focused_text_key: None,
             focused_text_buf: "",
             focused_text_all: false,
@@ -5227,13 +6598,25 @@ mod audit_tests {
             update_auto: None,
             apps_cache: None,
             mouse_state: None,
+            cursor_pick: None,
             brightness: None,
             gpu_power: None,
             gpu_pl_draft: None,
+            gpu_clocks: None,
+            gpu_clk_draft: None,
+            gpu_clk_busy: false,
+            gpu_clk_result: None,
+            gpu_tuning: None,
+            gpu_sel: None,
+            cpu_clocks: None,
+            cpu_draft: None,
+            cpu_busy: false,
+            cpu_result: None,
             sound_state: None,
             vfx_state: None,
             a11y_kb_state: None,
             battery_state: None,
+            laptop_state: None,
             mitigations: None,
             mit_draft: None,
             mem_zram: None,
@@ -5247,6 +6630,9 @@ mod audit_tests {
             touchpad_state: None,
             bluetooth_state: None,
             notif_senders: None,
+            usb_topology: None,
+            font_lists: None,
+            font_preview: None,
             page_items: &[],
         };
         let mut surf = ShmSurface::new_offscreen(1090, 600);
@@ -5324,6 +6710,31 @@ mod audit_tests {
     }
 
     #[test]
+    fn test_nightlight_location_preset_fills_coordinates() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _env = TempEnv::new("nl_location");
+        let items = catalog::build_page_items("nightlight", &HardwareInfo::default());
+        let loc = items.iter().find(|i| i.key == "nightlight.location").expect("location dropdown");
+        let ItemKind::Choice { options, binding } = &loc.kind else {
+            panic!("nightlight.location must be a dropdown");
+        };
+        assert_eq!(options[0].1, "Auto (from system timezone)");
+        assert!(options.iter().any(|(v, l)| v == "kyiv" && l == "Kyiv"));
+        assert_eq!(binding.read_choice_str(options), "auto");
+        let lat = page_binding(&items, "nightlight.lat").expect("lat field");
+        let lon = page_binding(&items, "nightlight.lon").expect("lon field");
+        assert_eq!((lat.app, lat.key, lon.key), ("osd", "nightlight_lat", "nightlight_lon"));
+
+        // A city fills both manual fields; Manual leaves them alone.
+        assert_eq!(apply_nightlight_location(&items, "tokyo"), "");
+        assert_eq!((lat.read_str(), lon.read_str()), ("35.68".to_string(), "139.69".to_string()));
+        assert_eq!(apply_nightlight_location(&items, solar_presets::MANUAL), "");
+        assert_eq!(lon.read_str(), "139.69");
+        assert_eq!(apply_nightlight_location(&items, "los_angeles"), "");
+        assert_eq!(lon.read_str(), "-118.24");
+    }
+
+    #[test]
     fn test_text_edit_select_all_replaces_and_clears() {
         // Regression: Ctrl+A did nothing, so typing appended to the old value.
         let mut buf = String::from("21:00");
@@ -5373,6 +6784,30 @@ mod audit_tests {
     }
 
     #[test]
+    fn test_long_status_toast_wraps_inside_the_viewport_at_200_percent() {
+        // Regression: a 160-character link-probe message was cut to "... (using E..." on one line.
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("about", &HardwareInfo::default()).into_boxed_slice());
+        let (w, h, scale) = (2180u32, 1200u32, 2.0);
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        let short = RenderView { status_banner: "Saved", ..test_view(ViewMode::Page("about"), items) };
+        let one = render::render_frame(&mut surf, &mut text, &mut assets, &short, scale);
+        let one_t = one.hits.iter().find(|h| h.id == "toast:dismiss").expect("toast hit").clone();
+        let msg = render::toast_tests::PROBE;
+        let view = RenderView { status_banner: msg, ..test_view(ViewMode::Page("about"), items) };
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+        let t = lay.hits.iter().find(|h| h.id == "toast:dismiss").expect("toast hit");
+        assert!(t.h > one_t.h, "the long message gets more lines: {t:?} vs {one_t:?}");
+        assert!(t.y >= 0 && t.y + t.h <= h as i32, "toast off-screen: {t:?}");
+        assert!(t.x >= lay.sidebar_nav_w && t.x + t.w <= w as i32, "toast outside the content pane: {t:?}");
+        assert!(lay.max_scroll > one.max_scroll, "taller toast, more room reserved");
+    }
+
+    #[test]
     fn test_dropdown_grows_to_fit_its_longest_option() {
         // Regression: "Automatic (Compact on a small screen, else Full)" was cut to "...small s…".
         let Some(mut text) = TextEngine::new(None) else {
@@ -5396,6 +6831,398 @@ mod audit_tests {
         let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
         if let Some(h) = lay.hits.iter().find(|h| h.id.starts_with("choice:")) {
             assert_eq!(h.w, 520, "{}", h.id);
+        }
+    }
+
+    #[test]
+    fn test_fonts_page_pickers_lay_out_without_overlap() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("fonts", &HardwareInfo::default()).into_boxed_slice());
+        let lists = backends::FontLists {
+            ui: vec!["Test Sans".into(), "Other Sans".into()],
+            mono: vec!["Test Mono".into()],
+        };
+        for (w, h, scale) in [(1090u32, 2000u32, 1.0f32), (2180, 4000, 2.0)] {
+            let view = RenderView { font_lists: Some(&lists), ..test_view(ViewMode::Page("fonts"), items) };
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+            let order = [
+                "choice:font_ui",
+                "choice:font_mono",
+                "live:font_roles_reset",
+                "font_smoothing_toggle",
+                "font_details_toggle",
+            ];
+            let found: Vec<&render::HitRect> = order
+                .iter()
+                .map(|id| lay.hits.iter().find(|hh| hh.id == *id).unwrap_or_else(|| panic!("{id} at {scale}")))
+                .collect();
+            for pair in found.windows(2) {
+                assert!(pair[0].y + pair[0].h <= pair[1].y, "{:?} overlaps {:?} at {scale}", pair[0], pair[1]);
+            }
+            for hit in &found {
+                assert!(hit.x + hit.w <= w as i32, "{hit:?} past the right edge");
+            }
+            // Related settings links still follow the font widgets.
+            let last = found.last().unwrap();
+            assert!(lay.hits.iter().any(|hh| hh.y > last.y + last.h && hh.id.contains("fonts")),
+                "related links below the font widgets at {scale}");
+        }
+    }
+
+    #[test]
+    fn test_gap_controls_write_only_inside_the_sandbox() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let env = TempEnv::new("gap-controls");
+        let session = backends::app_cfg_path("session", "config.json");
+        assert!(session.starts_with(&env.root), "session settings stay in the sandbox");
+        backends::write_dotted(&session, "key_repeat_delay", json!(250)).unwrap();
+
+        let msg = sys_backends::set_numlock_at_login(false).unwrap();
+        assert!(msg.contains("off"), "{msg}");
+        assert_eq!(backends::read_dotted(&session, "numlock"), Some(json!(false)));
+        assert_eq!(backends::read_dotted(&session, "key_repeat_delay"), Some(json!(250)), "siblings kept");
+        assert_eq!(sys_backends::read_numlock_at_login(), (false, sys_backends::NumlockSource::Session));
+        sys_backends::set_numlock_at_login(true).unwrap();
+        assert_eq!(sys_backends::read_numlock_at_login().0, true);
+
+        // System-wide changes only ever describe themselves here.
+        assert_eq!(
+            sys_backends::set_timezone("Europe/Kyiv").unwrap(),
+            "Dry-run: would run timedatectl set-timezone Europe/Kyiv"
+        );
+        assert!(sys_backends::set_timezone("Europe/../../x").is_err());
+        let c = mouseprops::apply_cursor_choice("SomeTheme", 48).unwrap();
+        assert!(c.starts_with("Dry-run:"), "{c}");
+
+        // Repeat sliders round-trip as numbers the session reads.
+        let items = catalog::build_page_items("typing", &HardwareInfo::default());
+        for it in &items {
+            if let ItemKind::Slider { binding, .. } = &it.kind {
+                binding.write(json!(300)).unwrap();
+                assert_eq!(backends::read_dotted(&session, binding.key), Some(json!(300)));
+            }
+        }
+        assert_eq!(backends::read_dotted(&session, "numlock"), Some(json!(true)));
+    }
+
+    #[test]
+    fn test_gap_controls_render_their_live_hit_targets() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+        let tl = sys_backends::TimeLangState::default();
+        let pick = mouseprops::CursorPick {
+            theme: "PlainLight".into(),
+            size: 32,
+            themes: vec![("PlainLight".into(), "Plain Light".into())],
+            sizes: vec![24, 32, 48],
+        };
+        for (page, want) in [
+            ("typing", &["live:typ_numlock"][..]),
+            ("dateandtime", &["choice:live_dt_tz", "live:dt_ntp"][..]),
+            ("mouse", &["choice:live_cursor_theme", "choice:live_cursor_size"][..]),
+        ] {
+            let items: &'static [PageItem] = Box::leak(catalog::build_page_items(page, &hw).into_boxed_slice());
+            let view = RenderView {
+                timelang_state: Some(&tl),
+                cursor_pick: Some(&pick),
+                ..test_view(ViewMode::Page(page), items)
+            };
+            let mut surf = ShmSurface::new_offscreen(1090, 3000);
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+            for id in want {
+                assert!(lay.hits.iter().any(|h| h.id == *id), "{page}: {id} missing");
+            }
+            if page == "typing" {
+                let n = lay.hits.iter().filter(|h| h.id.starts_with("slider:")).count();
+                assert!(n >= 2, "typing has both repeat sliders: {n}");
+            }
+        }
+        // Without data the cards show a loading line instead of stale values.
+        let items: &'static [PageItem] = Box::leak(catalog::build_page_items("typing", &hw).into_boxed_slice());
+        let mut surf = ShmSurface::new_offscreen(1090, 3000);
+        let lay = render::render_frame(&mut surf, &mut text, &mut assets, &test_view(ViewMode::Page("typing"), items), 1.0);
+        assert!(!lay.hits.iter().any(|h| h.id == "live:typ_numlock"));
+    }
+
+    #[test]
+    fn test_keyboard_page_renders_free_form_layout_rows() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+        let items: &'static [PageItem] = Box::leak(catalog::build_page_items("keyboard-layouts", &hw).into_boxed_slice());
+        let ids = |layout: &str, text: &mut TextEngine, assets: &mut SettingsAssets| {
+            let tl = sys_backends::TimeLangState { xkb_layout: layout.into(), ..Default::default() };
+            let view = RenderView { timelang_state: Some(&tl), ..test_view(ViewMode::Page("keyboard-layouts"), items) };
+            let mut surf = ShmSurface::new_offscreen(1090, 3000);
+            let lay = render::render_frame(&mut surf, text, assets, &view, 1.0);
+            lay.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>()
+        };
+        let three = ids("us,ua,de", &mut text, &mut assets);
+        for want in ["live:kbl_up:1", "live:kbl_up:2", "live:kbl_down:0", "live:kbl_down:1", "live:kbl_rm:0", "live:kbl_rm:2", "choice:live_xkb_add", "choice:live_xkb_layouts", "choice:live_xkb_switch"] {
+            assert!(three.iter().any(|h| h == want), "{want} missing");
+        }
+        assert!(!three.iter().any(|h| h == "live:kbl_up:0" || h == "live:kbl_down:2"), "the ends cannot move further");
+        let one = ids("ua", &mut text, &mut assets);
+        assert!(!one.iter().any(|h| h.starts_with("live:kbl_")), "a single layout cannot be removed or moved");
+        let four = ids("us,ua,de,pl", &mut text, &mut assets);
+        assert!(!four.iter().any(|h| h == "choice:live_xkb_add"), "four layouts: Add is disabled");
+        assert!(four.iter().any(|h| h == "live:kbl_rm:3"));
+    }
+
+    #[test]
+    fn test_laptop_page_renders_only_detected_controls() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+        let items: &'static [PageItem] = Box::leak(catalog::build_page_items("laptop", &hw).into_boxed_slice());
+        let full = sys_backends::LaptopState {
+            is_laptop: true,
+            vendor: "Vendor Inc.".into(),
+            product: "Laptop 16".into(),
+            cpu_power: sys_backends::CpuPowerInfo {
+                supported: true,
+                pl1_watts: Some(15),
+                max_watts: Some(28),
+                mmio_present: true,
+                thermald_active: true,
+                thermald_installed: true,
+                ..Default::default()
+            },
+            fan: sys_backends::FanProfileInfo {
+                supported: true,
+                backend: "lg-laptop".into(),
+                label: "Vendor fan controller (lg-laptop)".into(),
+                current: "normal".into(),
+                choices: ["normal", "silent", "performance", "no-noise"]
+                    .iter()
+                    .map(|c| sys_backends::FanChoice { id: (*c).into(), label: (*c).into() })
+                    .collect(),
+            },
+            charge_limit: sys_backends::LaptopChargeInfo {
+                supported: true,
+                kind: "lg-laptop".into(),
+                percent: Some(80),
+                choices: vec![100, 80],
+            },
+            intel_psr: sys_backends::IntelPsrInfo { supported: true, disabled: true, active_now: false, needs_reboot: true },
+            extras: ["fn_lock", "usb_charge", "reader_mode"]
+                .iter()
+                .map(|k| sys_backends::LaptopExtraInfo { key: (*k).into(), label: (*k).into(), description: String::new(), enabled: false })
+                .collect(),
+        };
+        let desktop = sys_backends::LaptopState::default();
+        let ids = |state: &sys_backends::LaptopState, text: &mut TextEngine, assets: &mut SettingsAssets| {
+            let view = RenderView { laptop_state: Some(state), ..test_view(ViewMode::Page("laptop"), items) };
+            let mut surf = ShmSurface::new_offscreen(1090, 4000);
+            let lay = render::render_frame(&mut surf, text, assets, &view, 1.0);
+            lay.hits.iter().map(|h| h.id.clone()).filter(|h| h.starts_with("live:laptop_")).collect::<Vec<_>>()
+        };
+        let got = ids(&full, &mut text, &mut assets);
+        for want in [
+            "live:laptop_fan:normal",
+            "live:laptop_fan:no-noise",
+            "live:laptop_cpu",
+            "live:laptop_charge:80",
+            "live:laptop_charge:100",
+            "live:laptop_psr",
+            "live:laptop_extra:fn_lock",
+            "live:laptop_extra:usb_charge",
+            "live:laptop_extra:reader_mode",
+        ] {
+            assert!(got.iter().any(|h| h == want), "{want} missing in {got:?}");
+        }
+        assert!(ids(&desktop, &mut text, &mut assets).is_empty(), "a desktop shows no laptop controls");
+    }
+
+    fn font_dd(n: usize, current: usize) -> OpenDropdown {
+        let installed: Vec<String> = (0..n).map(|i| format!("Family {i:03}")).collect();
+        OpenDropdown {
+            key: "font_ui".into(),
+            x: 400,
+            y: 200,
+            w: 340,
+            options: backends::font_dropdown_options(&installed, Some(&format!("Family {current:03}"))),
+            current: format!("Family {current:03}"),
+        }
+    }
+
+    fn dd_layout(dd: &OpenDropdown, ui: &dropdown::DropdownUi, pw: i32, ph: i32, scale: f32) -> FrameLayout {
+        let filtered = dropdown::filter(&dd.options, &ui.query).len();
+        FrameLayout {
+            hits: Vec::new(),
+            sliders: Vec::new(),
+            max_scroll: 900,
+            scrollbar: None,
+            sidebar_max_scroll: 300,
+            sidebar_scroll_applied: 0,
+            sidebar_nav_w: 320,
+            sidebar_scrollbar: None,
+            dropdown: Some(dropdown::geometry(dd, filtered, ui.scroll, pw, ph, scale)),
+        }
+    }
+
+    #[test]
+    fn test_long_dropdown_scrolls_instead_of_overflowing() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("fonts", &HardwareInfo::default()).into_boxed_slice());
+        let dd = font_dd(200, 150);
+        let ui = dropdown::DropdownUi::open(&dd);
+        assert_eq!(ui.scroll, 151 - 3, "current value opens near the top");
+        for (scale, light) in [(1.0_f32, false), (2.0, true)] {
+            let s = |v: i32| ((v as f32) * scale).round() as i32;
+            let dd = OpenDropdown { x: s(400), y: s(200), w: s(340), ..dd.clone() };
+            let (pw, ph) = (s(1090), s(900));
+            let view = RenderView {
+                open_dropdown: Some(&dd),
+                dropdown_scroll: ui.scroll,
+                dropdown_sel: ui.sel,
+                apps_light: light,
+                shell_light: light,
+                ..test_view(ViewMode::Page("fonts"), items)
+            };
+            let mut surf = ShmSurface::new_offscreen(pw as u32, ph as u32);
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+            let g = lay.dropdown.clone().expect("popup geometry");
+            let rows: Vec<&render::HitRect> = lay.hits.iter().filter(|hh| hh.id.starts_with("dd_pick:font_ui:")).collect();
+            assert_eq!(rows.len(), dropdown::MAX_ROWS);
+            assert!(rows.iter().any(|hh| hh.id == "dd_pick:font_ui:Family 150"));
+            assert!(rows.iter().all(|hh| hh.y >= g.list_y && hh.y + hh.h <= g.y + g.h && hh.y + hh.h <= ph));
+            assert!(g.x >= 0 && g.x + g.w <= pw && g.y >= 0 && g.y + g.h <= ph);
+            let search = lay.hits.iter().find(|hh| hh.id == "dd_search").expect("search box on a long list");
+            assert!(search.y >= g.y && search.y + search.h <= g.list_y);
+            let sb = lay.hits.iter().find(|hh| hh.id == "dd_sb").expect("scrollbar on a long list");
+            assert!(rows.iter().all(|r| r.x + r.w <= sb.x), "rows stop before the scrollbar");
+            assert!(lay.hits.iter().any(|hh| hh.id == "dd_body"));
+            // The popup's hits are on top of every page hit under it.
+            let top = lay.hits.iter().rev().find(|hh| hh.contains(g.x + 2, g.y + g.h - 2)).unwrap();
+            assert!(top.id.starts_with("dd_"), "page item leaks through the popup: {}", top.id);
+        }
+    }
+
+    #[test]
+    fn test_dropdown_search_no_matches_renders_hint_row() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("fonts", &HardwareInfo::default()).into_boxed_slice());
+        let dd = font_dd(60, 3);
+        for (query, expect_rows) in [("family 05", 10), ("zzz", 0)] {
+            let view = RenderView {
+                open_dropdown: Some(&dd),
+                dropdown_query: query,
+                ..test_view(ViewMode::Page("fonts"), items)
+            };
+            let mut surf = ShmSurface::new_offscreen(1090, 900);
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+            let rows = lay.hits.iter().filter(|hh| hh.id.starts_with("dd_pick:")).count();
+            assert_eq!(rows, expect_rows, "query {query:?}");
+            assert_eq!(lay.hits.iter().any(|hh| hh.id == "dd_empty"), expect_rows == 0);
+            let g = lay.dropdown.unwrap();
+            assert!(g.h >= g.row_h, "never collapses to 0 height");
+            assert!(g.scrollbar.is_none(), "short filtered list does not scroll");
+        }
+    }
+
+    #[test]
+    fn test_wheel_with_open_dropdown_scrolls_only_the_list() {
+        let dd = font_dd(200, 0);
+        let mut ui = dropdown::DropdownUi::open(&dd);
+        let lay = dd_layout(&dd, &ui, 1090, 900, 1.0);
+        let g = lay.dropdown.clone().unwrap();
+        let (mut page, mut side) = (120, 40);
+        let mut hover = None;
+        let over_row = (g.x + 30, g.list_y + g.row_h + 5);
+        // Pointer over the list, then far outside it, then over the sidebar: never the page.
+        for (pt, sidebar) in [(over_row, false), ((5, 5), false), ((10, 700), true)] {
+            let before = ui.scroll;
+            let sb = sidebar.then_some((&mut side, 300));
+            assert!(route_wheel(Some(&dd), &lay, &mut ui, &mut hover, (&mut page, 900), sb, 48, -1, pt));
+            assert_eq!(ui.scroll, before + 3, "3 rows per notch");
+            assert_eq!((page, side), (120, 40), "page / sidebar must not move");
+        }
+        // The hover follows the row now under the pointer: scroll_top + row_idx.
+        assert!(route_wheel(Some(&dd), &lay, &mut ui, &mut hover, (&mut page, 900), None, 48, -1, over_row));
+        assert_eq!(ui.scroll, 12);
+        let want = format!("dd_pick:font_ui:{}", dd.options[12 + 1].0);
+        assert_eq!(ui.sel, Some(13));
+        assert_eq!(hover.as_deref(), Some(want.as_str()));
+        // Clamped at both ends.
+        for _ in 0..200 {
+            route_wheel(Some(&dd), &lay, &mut ui, &mut hover, (&mut page, 900), None, 48, -1, over_row);
+        }
+        assert_eq!(ui.scroll, g.max_first());
+        assert!(!route_wheel(Some(&dd), &lay, &mut ui, &mut hover, (&mut page, 900), None, 48, -1, over_row));
+        for _ in 0..200 {
+            route_wheel(Some(&dd), &lay, &mut ui, &mut hover, (&mut page, 900), None, 48, 1, over_row);
+        }
+        assert_eq!(ui.scroll, 0);
+        assert_eq!(page, 120);
+        // A short dropdown swallows the wheel too.
+        let short = OpenDropdown { options: dd.options[..4].to_vec(), ..dd.clone() };
+        let mut sui = dropdown::DropdownUi::open(&short);
+        let slay = dd_layout(&short, &sui, 1090, 900, 1.0);
+        assert!(!route_wheel(Some(&short), &slay, &mut sui, &mut hover, (&mut page, 900), None, 48, -1, (5, 5)));
+        assert_eq!(page, 120);
+        // With no dropdown open the page scrolls as before.
+        assert!(route_wheel(None, &slay, &mut sui, &mut hover, (&mut page, 900), None, 48, -1, (5, 5)));
+        assert_eq!(page, 168);
+    }
+
+    #[test]
+    fn test_dropdown_scrollbar_click_and_drag_keep_it_open() {
+        for scale in [1.0_f32, 2.0] {
+            let s = |v: i32| ((v as f32) * scale).round() as i32;
+            let mut dd = font_dd(200, 0);
+            dd.x = s(400);
+            dd.y = s(200);
+            dd.w = s(340);
+            let mut ui = dropdown::DropdownUi::open(&dd);
+            let lay = dd_layout(&dd, &ui, s(1090), s(900), scale);
+            let sb = lay.dropdown.as_ref().unwrap().scrollbar.unwrap();
+            let mx = sb.hit_x + sb.hit_w / 2;
+            // Track click near the bottom jumps there; the popup stays open (Some).
+            assert_eq!(dropdown_click("dd_sb", &lay, &mut ui, mx, sb.track_y + sb.track_h - 2), Some(true));
+            assert!(ui.scroll > 150, "scroll {}", ui.scroll);
+            let grab = ui.drag.expect("drag continues after a track click");
+            // Drag back to the top.
+            assert!(dropdown_drag(&lay, &mut ui, sb.track_y - s(40)));
+            assert_eq!(ui.scroll, 0);
+            // Drag past the bottom clamps at the last page.
+            dropdown_drag(&lay, &mut ui, sb.track_y + sb.track_h + s(40));
+            assert_eq!(ui.scroll as i32, sb.max_scroll);
+            assert_eq!(ui.drag, Some(grab));
+            // Thumb press starts a drag without jumping.
+            let mut ui2 = dropdown::DropdownUi::open(&dd);
+            let lay2 = dd_layout(&dd, &ui2, s(1090), s(900), scale);
+            let sb2 = lay2.dropdown.as_ref().unwrap().scrollbar.unwrap();
+            let before = ui2.scroll;
+            assert_eq!(dropdown_click("dd_sb", &lay2, &mut ui2, mx, sb2.thumb_y + 1), Some(true));
+            assert_eq!(ui2.scroll, before);
+            assert!(ui2.drag.is_some());
+            // Search box, padding and the hint row keep it open; rows and the page do not.
+            for id in ["dd_search", "dd_body", "dd_empty"] {
+                assert_eq!(dropdown_click(id, &lay, &mut ui, 0, 0), Some(false), "{id}");
+            }
+            assert_eq!(dropdown_click("dd_pick:font_ui:Family 001", &lay, &mut ui, 0, 0), None);
+            assert_eq!(dropdown_click("nav:home", &lay, &mut ui, 0, 0), None);
         }
     }
 
@@ -5483,3 +7310,4 @@ mod audit_tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+

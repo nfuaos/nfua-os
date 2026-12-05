@@ -17,6 +17,7 @@ mod drag_ghost;
 mod fs_ops;
 mod icons;
 mod menu_order;
+mod netdisc;
 mod netmap;
 mod openwith;
 mod options_ui;
@@ -25,6 +26,7 @@ mod region;
 mod render;
 mod status_info;
 mod theme_pal;
+mod thumb_queue;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -240,22 +242,93 @@ pub(crate) fn typed_char(conn: &RustConnection, keycode: u8, state: u16) -> Opti
     .decode_char(keycode, state)
 }
 
-/// Slow second click on an already-sole-selected item triggers inline rename:
-/// - Must already be the single selected item (`was_sole_selected == true`)
-/// - Must NOT be a fast double-click (`!is_dbl`, which opens the item at `< 420 ms`)
-/// - If the previous click was on this same row, elapsed time must be `>= 450 ms`.
-pub fn should_trigger_slow_click_rename(
-    was_sole_selected: bool,
-    is_dbl: bool,
-    same_row_elapsed_ms: Option<u128>,
-) -> bool {
-    if !was_sole_selected || is_dbl {
-        return false;
+/// A slow second click must come at least this long after the previous click on the same item
+/// (anything quicker is a double-click in progress).
+pub const SLOW_CLICK_MIN_MS: u128 = 600;
+/// ... and at most this long after it: an item left selected a while ago never pops a rename box
+/// when it is clicked again (F2 / context menu Rename still work at any time).
+pub const SLOW_CLICK_MAX_MS: u128 = 3000;
+/// A click this soon after the window got focus is the focus-activating click: never a rename.
+pub const FOCUS_CLICK_GUARD: Duration = Duration::from_millis(400);
+/// Rename starts this long after the button release, so the second click of a double-click
+/// (which opens the item) cancels it instead of landing inside a freshly opened rename box.
+pub const SLOW_RENAME_DELAY: Duration = Duration::from_millis(500);
+
+/// Everything the slow-click-to-rename decision looks at, captured at `ButtonPress`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlowClick {
+    /// The window already had focus before this press (and not just a moment ago).
+    pub window_focused: bool,
+    /// This item was the one and only selected item before the press.
+    pub was_sole_selected: bool,
+    /// The press is the second click of a double-click.
+    pub is_dbl: bool,
+    /// The press landed on the filename label (not the icon / thumbnail / empty tile area).
+    pub on_label: bool,
+    /// Ctrl, Shift or Alt is held.
+    pub modifiers: bool,
+    /// Time since the previous click on this same item; `None` when the previous click was
+    /// anywhere else (or there was none: keyboard selection, focus change, scroll ...).
+    pub same_item_elapsed_ms: Option<u128>,
+}
+
+/// Classic desktop rule for slow-click rename: a deliberate second plain click on the filename
+/// label of the already sole-selected item of a focused window, within
+/// `SLOW_CLICK_MIN_MS..=SLOW_CLICK_MAX_MS` of the previous click on that same item.
+pub fn should_trigger_slow_click_rename(c: SlowClick) -> bool {
+    c.window_focused
+        && c.was_sole_selected
+        && !c.is_dbl
+        && c.on_label
+        && !c.modifiers
+        && c
+            .same_item_elapsed_ms
+            .is_some_and(|ms| (SLOW_CLICK_MIN_MS..=SLOW_CLICK_MAX_MS).contains(&ms))
+}
+
+/// Whether a click counts as landing on the window's focused state: the window must be active
+/// and must not have gained focus within `FOCUS_CLICK_GUARD` (that press is the click-to-focus).
+pub fn window_focused_for_click(active_window: bool, focus_gained_ago: Option<Duration>) -> bool {
+    active_window && focus_gained_ago.is_none_or(|d| d >= FOCUS_CLICK_GUARD)
+}
+
+/// True when the press point lies on the filename label of item `idx`.
+pub fn click_on_label(label_rects: &[(usize, i32, i32, i32, i32)], idx: usize, x: i32, y: i32) -> bool {
+    label_rects
+        .iter()
+        .any(|&(i, lx, ly, lw, lh)| i == idx && rect_contains((lx, ly, lw, lh), x, y))
+}
+
+/// A slow-click rename armed at button release, started only after `due` if nothing else
+/// (another click, a key, focus loss, selection or folder change) happened meanwhile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSlowRename {
+    tab: usize,
+    idx: usize,
+    path: PathBuf,
+    due: Instant,
+}
+
+impl PendingSlowRename {
+    /// The rename may start now: still the same tab, the same sole-selected entry, focused window.
+    fn ready(&self, now: Instant, active_tab: usize, tab: &ExplorerTab, active_window: bool) -> bool {
+        now >= self.due
+            && active_window
+            && self.tab == active_tab
+            && tab.selected.len() == 1
+            && tab.selected.contains(&self.idx)
+            && tab.entries.get(self.idx).is_some_and(|e| e.path == self.path)
     }
-    match same_row_elapsed_ms {
-        Some(ms) => ms >= 450,
-        None => true,
+}
+
+/// F2 / context menu Rename: start inline rename on the sole selected entry right away
+/// (no slow-click timing, focus or label rules apply to the explicit command).
+fn rename_for_sole_selection(tab: &ExplorerTab) -> Option<InlineRename> {
+    if tab.selected.len() != 1 {
+        return None;
     }
+    let idx = *tab.selected.iter().next()?;
+    tab.entries.get(idx).map(|e| InlineRename::start(idx, &e.name, e.is_dir))
 }
 
 fn rect_contains(r: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
@@ -1244,7 +1317,7 @@ fn tab_session_spec(loc: &Location) -> Option<String> {
         Location::ThisPc => Some("My PC".into()),
         Location::QuickAccess => Some("Quick access".into()),
         Location::Recent => Some("recent:".into()),
-        Location::Network => Some("network:".into()),
+        Location::Network | Location::NetworkHost(_) => Some("network:".into()),
         Location::Trash => Some("trash:".into()),
         Location::Dir(p) => Some(p.display().to_string()),
         // A temporary copy of an archive inside another one is gone next time.
@@ -3924,6 +3997,8 @@ fn __nfua_orig_main() {
     let mut file_drag: Option<PendingFileDrag> = None;
     let mut drag_ghost = FileDragGhost::new();
     let mut last_click: Option<(String, Instant)> = None;
+    let mut focus_gained_at: Option<Instant> = None;
+    let mut pending_slow_rename: Option<PendingSlowRename> = None;
 
     let mut surf = ShmSurface::new(&conn);
     let mut layout = LayoutOutput::default();
@@ -4000,6 +4075,25 @@ fn __nfua_orig_main() {
 
     // Main Event Loop (poll on X11 fd + IPC fd + inotify fds)
     while !STOP.load(Ordering::SeqCst) {
+        // Start an armed slow-click rename once the double-click window has passed untouched
+        if let Some(p) = pending_slow_rename.as_ref() {
+            let now = Instant::now();
+            if now >= p.due {
+                let p = pending_slow_rename.take().expect("checked above");
+                let tab = &tabs[active_tab];
+                if inline_rename.is_none()
+                    && file_drag.is_none()
+                    && p.ready(now, active_tab, tab, active_window)
+                {
+                    if let Some(ent) = tab.entries.get(p.idx) {
+                        inline_rename = Some(InlineRename::start(p.idx, &ent.name, ent.is_dir));
+                        last_click = None;
+                        need_redraw = true;
+                    }
+                }
+            }
+        }
+
         // Poll async see-through folder & media thumbnail workers (non-blocking)
         if icons.poll_folder_thumbs() {
             need_redraw = true;
@@ -4029,6 +4123,18 @@ fn __nfua_orig_main() {
                 tabs[active_tab].reload_with_mapped(cfg.show_hidden, cfg.folders_first, &cfg.mapped);
                 tabs[active_tab].scroll = prev_scroll;
                 need_redraw = true;
+            }
+        }
+
+        // LAN discovery results (hosts / shares) arrived on the background thread
+        if netdisc::take_wake() {
+            for t in tabs.iter_mut().chain(secondary_tab.as_mut()) {
+                if matches!(t.loc, Location::Network | Location::NetworkHost(_)) {
+                    let prev_scroll = t.scroll;
+                    t.reload_with_mapped(cfg.show_hidden, cfg.folders_first, &cfg.mapped);
+                    t.scroll = prev_scroll;
+                    need_redraw = true;
+                }
             }
         }
 
@@ -5010,11 +5116,19 @@ fn __nfua_orig_main() {
                             }
                         }
                         Event::FocusIn(_) => {
+                            if !active_window {
+                                // The click that brings the window back must never count as a
+                                // second click on whatever was left selected.
+                                focus_gained_at = Some(Instant::now());
+                                last_click = None;
+                            }
                             active_window = true;
                             need_redraw = true;
                         }
                         Event::FocusOut(_) => {
                             active_window = false;
+                            last_click = None;
+                            pending_slow_rename = None;
                             need_redraw = true;
                         }
                         Event::LeaveNotify(_) => {
@@ -5178,10 +5292,20 @@ fn __nfua_orig_main() {
                             let mods = u16::from(bp.state);
                             let ctrl = (mods & 4) != 0;
                             let shift = (mods & 1) != 0;
+                            let alt = (mods & 8) != 0;
+                            // Any press (wheel, right, middle, a double-click's 2nd click) cancels
+                            // an armed slow-click rename; focus is judged before this press.
+                            pending_slow_rename = None;
+                            let focused_before_press = window_focused_for_click(
+                                active_window,
+                                focus_gained_at.map(|t| t.elapsed()),
+                            );
 
                             // Mouse wheel (buttons 4/5) routed strictly by pointer rect! Scrolling takes every
                             // event with a small step; only the discrete Ctrl+Wheel zoom is coalesced.
                             if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
+                                // Scrolling moves the items: the next click starts a fresh sequence
+                                last_click = None;
                                 if bp.detail > 5 {
                                     continue;
                                 }
@@ -6083,11 +6207,14 @@ fn __nfua_orig_main() {
                                                 collapse_on_release = true;
                                             } else if (tab.loc.as_dir().is_some()
                                                 || matches!(tab.loc, Location::Search { .. } | Location::Recent))
-                                                && should_trigger_slow_click_rename(
+                                                && should_trigger_slow_click_rename(SlowClick {
+                                                    window_focused: focused_before_press,
                                                     was_sole_selected,
                                                     is_dbl,
-                                                    same_hit_elapsed_ms,
-                                                )
+                                                    on_label: click_on_label(&layout.label_rects, idx, mx, my),
+                                                    modifiers: ctrl || shift || alt,
+                                                    same_item_elapsed_ms: same_hit_elapsed_ms,
+                                                })
                                             {
                                                 // Defer slow-click rename to release so dragging a selected item still works
                                                 rename_on_release = true;
@@ -6299,13 +6426,14 @@ fn __nfua_orig_main() {
                                             || matches!(tab.loc, Location::Search { .. } | Location::Recent)
                                         {
                                             if let Some(ent) = tab.entries.get(drag.pressed_idx) {
-                                                inline_rename = Some(InlineRename::start(
-                                                    drag.pressed_idx,
-                                                    &ent.name,
-                                                    ent.is_dir,
-                                                ));
-                                                last_click = None;
-                                                need_redraw = true;
+                                                // Armed, not started: a double-click's second press
+                                                // (or any other input) cancels it first.
+                                                pending_slow_rename = Some(PendingSlowRename {
+                                                    tab: active_tab,
+                                                    idx: drag.pressed_idx,
+                                                    path: ent.path.clone(),
+                                                    due: Instant::now() + SLOW_RENAME_DELAY,
+                                                });
                                             }
                                         }
                                     }
@@ -6349,6 +6477,10 @@ fn __nfua_orig_main() {
                             let ctrl = (mods & 4) != 0;
                             let shift = (mods & 1) != 0;
                             let alt = (mods & 8) != 0;
+                            pending_slow_rename = None;
+                            if inline_rename.is_none() {
+                                last_click = None;
+                            }
 
                             // Keyboard input clears any stale right-click context targets immediately
                             // (unless a context menu from this batch is about to open).
@@ -7456,6 +7588,9 @@ fn __nfua_orig_main() {
                             if let Some((archive, _)) = tabs[active_tab].loc.as_archive() {
                                 archive_fs::forget_index(archive);
                             }
+                            if matches!(tabs[active_tab].loc, Location::Network | Location::NetworkHost(_)) {
+                                netdisc::invalidate();
+                            }
                             tabs[active_tab].reload_with_mapped(cfg.show_hidden, cfg.folders_first, &cfg.mapped);
                         }
                         need_redraw = true;
@@ -7808,7 +7943,7 @@ fn __nfua_orig_main() {
                                         &mut active_jobs, &mut repaint_host,
                                     ));
                                 }
-                            } else if tabs[active_tab].loc == Location::Network
+                            } else if matches!(tabs[active_tab].loc, Location::Network | Location::NetworkHost(_))
                                 && (first.path.to_string_lossy().starts_with("smb://")
                                     || first.path.to_string_lossy().starts_with("sftp://"))
                             {
@@ -8114,9 +8249,9 @@ fn __nfua_orig_main() {
                             }
                             need_redraw = true;
                         } else if sel.len() == 1 && in_real {
-                            let idx = sel[0];
-                            if let Some(e) = tabs[active_tab].entries.get(idx) {
-                                inline_rename = Some(InlineRename::start(idx, &e.name, e.is_dir));
+                            if let Some(ren) = rename_for_sole_selection(&tabs[active_tab]) {
+                                inline_rename = Some(ren);
+                                pending_slow_rename = None;
                                 last_click = None;
                                 need_redraw = true;
                             }
@@ -10235,7 +10370,14 @@ fn __nfua_orig_main() {
                                 }
                             }
                         } else if let Some(uri) = other.strip_prefix("mount_and_open_uri:") {
-                            if let Some(t) = netmap::parse_target(uri) {
+                            if let Some(host) = netdisc::host_only_target(uri) {
+                                // A whole computer: show its shared folders (listed in the background)
+                                icons.cancel_pending_folder_thumbs();
+                                tabs[active_tab].navigate_with_mapped(Location::NetworkHost(host), cfg.show_hidden, cfg.default_view, cfg.folders_first, true, &cfg.mapped);
+                                apply_saved_folder_pref(&mut tabs[active_tab], cfg.folders_first);
+                                window_geom::set_window_title(&conn, win, &tabs[active_tab].loc.title_with_drives(&local_drives, &net_drives));
+                                need_redraw = true;
+                            } else if let Some(t) = netmap::parse_target(uri) {
                                 let mut creds: Option<netmap::Credentials> = None;
                                 let mounted_res = loop {
                                     match netmap::mount_target(&t, creds.as_ref()) {
@@ -10588,6 +10730,11 @@ fn __nfua_orig_main() {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: netdisc::wake_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         let dir_debounce_pending = dir_watcher
             .as_ref()
@@ -10600,7 +10747,8 @@ fn __nfua_orig_main() {
                 || !archive_jobs.is_empty()
                 || !pending_extract_open.is_empty()
                 || status_notice.is_some()
-                || type_ahead_ts.is_some(),
+                || type_ahead_ts.is_some()
+                || pending_slow_rename.is_some(),
             reconnect_pending: !reconnect_reaped && reconnect_done.is_some(),
             drive_refresh_in: (visible && tabs[active_tab].loc == Location::ThisPc)
                 .then(|| DRIVE_REFRESH_EVERY.saturating_sub(last_drive_refresh.elapsed())),
@@ -12269,13 +12417,20 @@ mod tests {
 
     #[test]
     fn test_inline_rename_editor_and_slow_click_timing() {
-        // 1. Slow-click timing contract
-        assert!(!should_trigger_slow_click_rename(false, false, Some(600)));
-        assert!(!should_trigger_slow_click_rename(true, true, Some(200)));
-        assert!(!should_trigger_slow_click_rename(true, false, Some(435)));
-        assert!(should_trigger_slow_click_rename(true, false, Some(450)));
-        assert!(should_trigger_slow_click_rename(true, false, Some(900)));
-        assert!(should_trigger_slow_click_rename(true, false, None));
+        // 1. Slow-click timing contract (full rule set: test_slow_click_rename_desktop_rules)
+        let ok = SlowClick {
+            window_focused: true,
+            was_sole_selected: true,
+            is_dbl: false,
+            on_label: true,
+            modifiers: false,
+            same_item_elapsed_ms: Some(900),
+        };
+        assert!(should_trigger_slow_click_rename(ok));
+        assert!(!should_trigger_slow_click_rename(SlowClick { was_sole_selected: false, ..ok }));
+        assert!(!should_trigger_slow_click_rename(SlowClick { is_dbl: true, same_item_elapsed_ms: Some(200), ..ok }));
+        assert!(!should_trigger_slow_click_rename(SlowClick { same_item_elapsed_ms: Some(450), ..ok }));
+        assert!(!should_trigger_slow_click_rename(SlowClick { same_item_elapsed_ms: None, ..ok }));
 
         // 2. Initial selection: stem-only for files vs full-name for folders
         let f_ren = InlineRename::start(0, "report.pdf", false);
@@ -12397,7 +12552,7 @@ mod tests {
                 }
                 let disp = format!(":{num}");
                 let child = Command::new("Xvfb")
-                    .args([&disp, "-screen", "0", "1280x900x24", "-nolisten", "tcp"])
+                    .args([&disp, "-screen", "0", "1280x900x24", "-nolisten", "tcp", "-noreset"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -13763,6 +13918,130 @@ mod tests {
         }
     }
 
+    fn render_frame_px(pal: &ExplorerPalette) -> Option<(ShmSurface, render::LayoutOutput)> {
+        let mut text = TextEngine::new(None)?;
+        let mut icons = icons::ExplorerIcons::new("classic");
+        let dir = env::temp_dir().join(format!("nfua-explorer-neon-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let tabs = vec![ExplorerTab::new(Location::Dir(dir.clone()), false, ViewMode::Details, SortBy::Name, false, true)];
+        let pins: Vec<PathBuf> = Vec::new();
+        let drives: Vec<DriveInfo> = Vec::new();
+        let groups = HashSet::new();
+        let frames = theme_pal::FramesSettings::default();
+        let cut = HashSet::new();
+        let edit = render::LineEditState::default();
+        let st = RenderState {
+            tabs: &tabs,
+            active_tab: 0,
+            pins: &pins,
+            local_drives: &drives,
+            net_drives: &drives,
+            collapsed_groups: &groups,
+            nav_visible: true,
+            nav_width_log: 200,
+            nav_scroll: 0,
+            col_widths_log: [260, 150, 120, 90],
+            native_frame: true,
+            maximized: false,
+            active_window: true,
+            frames: &frames,
+            hover_id: None,
+            open_menu_tab: None,
+            selected_drive_key: None,
+            cut_paths: &cut,
+            show_ext: true,
+            folder_previews: false,
+            qa_expanded: true,
+            pc_expanded: true,
+            addr_editing: false,
+            addr_edit: &edit,
+            search_focused: false,
+            search_select_all: false,
+            search_loading: false,
+            quick_filter_open: false,
+            quick_filter: "",
+            type_ahead_badge: None,
+            inline_rename: None,
+            dragging_zoom: false,
+            dragging_nav_scroll: false,
+            dragging_content_scroll: false,
+            rubber_band: None,
+            status_notice: None,
+            show_col_tags: false,
+            show_col_rating: false,
+            details_pane: None,
+            secondary_tab: None,
+            active_pane: 0,
+            ntfs_banner: None,
+        };
+        let mut surf = ShmSurface::new_offscreen(1000, 640);
+        let out = render::render_explorer(&mut surf, &mut text, &mut icons, pal, 1.0, &st);
+        let _ = fs::remove_dir_all(&dir);
+        Some((surf, out))
+    }
+
+    fn rgb_at(s: &ShmSurface, x: i32, y: i32) -> (u8, u8, u8) {
+        let i = ((y as usize) * (s.width() as usize) + x as usize) * 4;
+        let p = s.pixels();
+        (p[i + 2], p[i + 1], p[i])
+    }
+
+    #[test]
+    fn test_modern_palette_titanium_neon_and_classic_untouched() {
+        use nfua_common_rs::theme::UiStyle;
+        let c = ExplorerPalette::for_style(false, "#0078d7", UiStyle::Classic);
+        let classic = ExplorerPalette::for_mode(false, "#0078d7");
+        assert!(!c.modern);
+        assert_eq!((c.bg, c.chrome, c.nav, c.status), (classic.bg, classic.chrome, classic.nav, classic.status));
+        let m = ExplorerPalette::for_style(false, "#0078d7", UiStyle::Modern);
+        assert!(m.modern);
+        assert_eq!(m.bg, (0x10, 0x18, 0x26));
+        assert_eq!(m.chrome, (0x14, 0x1f, 0x30));
+        assert_eq!(m.status, (0x0b, 0x10, 0x18));
+        assert_eq!(m.border, (0x24, 0x35, 0x4d));
+        assert_eq!(m.text, (0xee, 0xf4, 0xff));
+        let ml = ExplorerPalette::for_style(true, "#0078d7", UiStyle::Modern);
+        assert_eq!(ml.status, (0xf2, 0xf6, 0xfc));
+        assert_eq!(ml.border, (0xc5, 0xd4, 0xe8));
+        for col in [m.bg, m.chrome, m.nav, m.status, m.tabrow, m.hover, m.ftab, m.dialog, m.button, m.scroll_track] {
+            assert!(col.2 > col.0, "Modern slot {col:?} is neutral grey");
+        }
+        // Classic window-caption colours are shared.
+        assert_eq!(m.close_hover, classic.close_hover);
+    }
+
+    #[test]
+    fn test_render_modern_rounded_fields_and_no_classic_grey() {
+        use nfua_common_rs::theme::UiStyle;
+        let classic = ExplorerPalette::for_style(false, "#0078d7", UiStyle::Classic);
+        let modern = ExplorerPalette::for_style(false, "#0078d7", UiStyle::Modern);
+        let Some((cs, cout)) = render_frame_px(&classic) else {
+            return;
+        };
+        let Some((ms, mout)) = render_frame_px(&modern) else {
+            return;
+        };
+        // Restyle only: identical layout and hit targets.
+        assert_eq!(cout.addr_rect, mout.addr_rect);
+        assert_eq!(cout.search_rect, mout.search_rect);
+        let ids = |o: &render::LayoutOutput| o.hits.iter().map(|h| (h.id.clone(), h.x, h.y, h.w, h.h)).collect::<Vec<_>>();
+        assert_eq!(ids(&cout), ids(&mout));
+
+        for (x, y, w, _h) in [mout.addr_rect, mout.search_rect] {
+            // Classic: square corner = border stroke. Modern: corner rounded off to the chrome row.
+            assert_eq!(rgb_at(&cs, x, y), classic.border, "Classic field corner stays square");
+            assert_eq!(rgb_at(&ms, x, y), modern.chrome, "Modern field corner is rounded");
+            assert_eq!(rgb_at(&ms, x + w / 2, y), modern.border, "Modern field hairline");
+        }
+        // No Classic flat surfaces leak into the Modern frame.
+        let count = |s: &ShmSurface, c: (u8, u8, u8)| s.pixels().chunks_exact(4).filter(|p| (p[2], p[1], p[0]) == c).count();
+        for c in [classic.bg, classic.chrome, classic.nav, classic.status, classic.ftab, classic.scroll_track] {
+            assert!(count(&ms, c) < 60, "Classic grey {c:?} in Modern Explorer");
+        }
+        assert!(count(&cs, classic.bg) > 10_000, "Classic body stays flat");
+        assert_eq!(count(&cs, modern.status), 0, "no Titanium Neon in Classic");
+    }
+
     #[test]
     fn test_palette_keeps_extreme_accents_readable() {
         for (light, accent) in [(false, "#000000"), (true, "#ffffff"), (false, "#0078d7"), (true, "#00b7c3")] {
@@ -13904,18 +14183,215 @@ mod tests {
         assert_eq!(by_short, lbl_y - 6);
         assert_eq!(h_short, 44);
 
-        // Long name (~420px wide): expands centered around tile, clamped to pane bounds
-        let (bx_long, _, w_long, _) =
-            render::grid_inline_rename_rect(400, bw, lbl_y, rx, ry, usable_w, rh, 420, scale);
-        assert_eq!(w_long, 420 + 28);
-        assert_eq!(bx_long, 400 + (bw - w_long) / 2);
-        assert!(bx_long >= rx + 4 && bx_long + w_long <= rx + usable_w - 4);
+        // Long names never widen the box past the tile: at most the half-gutter (2px at 1x)
+        // on each side, so the neighbouring tiles stay fully visible; the text scrolls inside.
+        let gutter = render::sp(4, scale); // cell pitch = bw + 4px
+        for text_w in [420, 2000, 20_000] {
+            let (bx, _, w, _) = render::grid_inline_rename_rect(400, bw, lbl_y, rx, ry, usable_w, rh, text_w, scale);
+            assert_eq!(w, bw + render::sp(4, scale), "text {text_w}px");
+            assert_eq!(bx, 400 - render::sp(2, scale));
+            assert!(bx >= 400 - gutter / 2 && bx + w <= 400 + bw + gutter / 2, "box spills onto a neighbour tile");
+        }
+        // First column: still clamped inside the pane
+        let (bx_first, _, w_first, _) =
+            render::grid_inline_rename_rect(rx, bw, lbl_y, rx, ry, usable_w, rh, 2000, scale);
+        assert!(bx_first >= rx + 4 && bx_first + w_first <= rx + usable_w - 4);
+        // A pane narrower than the tile: the box shrinks to the pane
+        let (bx_n, _, w_n, _) = render::grid_inline_rename_rect(rx, bw, lbl_y, rx, ry, 150, rh, 2000, scale);
+        assert!(bx_n >= rx + 4 && bx_n + w_n <= rx + 150 - 4, "{bx_n} {w_n}");
+    }
 
-        // Extremely long name clamps to usable_w - 8
-        let (bx_huge, _, w_huge, _) =
-            render::grid_inline_rename_rect(40, bw, lbl_y, rx, ry, usable_w, rh, 2000, scale);
-        assert_eq!(bx_huge, rx + 4);
-        assert_eq!(w_huge, usable_w - 8);
+    #[test]
+    fn test_grid_label_rects_and_bounded_rename_box_on_xvfb() {
+        let Some(xvfb) = PrivateXvfb::start() else {
+            return; // Xvfb unavailable in minimal environment
+        };
+        let (conn, _) = RustConnection::connect(Some(&xvfb.display)).expect("connect Xvfb");
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let mut icons = ExplorerIcons::new("classic");
+        let pal = ExplorerPalette::for_mode(false, "#0078d7");
+        let frames = theme_pal::FramesSettings::default();
+        let root = PathBuf::from(format!("/tmp/nfua-explorer-test-gridren-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for n in ["Snip_20261205_065157_40.png", "Snip_20261205_065157_41.png", "Snip_20261205_065157_42.png"] {
+            fs::write(root.join(n), b"not really a png").unwrap();
+        }
+        let mut tab = ExplorerTab::new(Location::Dir(root.clone()), false, ViewMode::LargeIcons, SortBy::Name, false, true);
+        let idx = tab.entries.iter().position(|e| e.name == "Snip_20261205_065157_41.png").unwrap();
+        tab.selected.insert(idx);
+        let tabs = vec![tab];
+        let collapsed = HashSet::new();
+        let cut = HashSet::new();
+        let mut surf = ShmSurface::new(&conn);
+        surf.ensure_size(&conn, 900, 500);
+        let ren = InlineRename::start(idx, "Snip_20261205_065157_41.png", false);
+        let mut st = RenderState {
+            tabs: &tabs,
+            active_tab: 0,
+            pins: &[],
+            local_drives: &[],
+            net_drives: &[],
+            collapsed_groups: &collapsed,
+            nav_visible: true,
+            nav_width_log: 200,
+            nav_scroll: 0,
+            col_widths_log: [300, 130, 120, 80],
+            native_frame: false,
+            maximized: false,
+            active_window: true,
+            frames: &frames,
+            hover_id: None,
+            open_menu_tab: None,
+            selected_drive_key: None,
+            cut_paths: &cut,
+            show_ext: true,
+            folder_previews: false,
+            qa_expanded: true,
+            pc_expanded: true,
+            addr_editing: false,
+            addr_edit: &LineEditState::default(),
+            search_focused: false,
+            search_select_all: false,
+            search_loading: false,
+            quick_filter_open: false,
+            quick_filter: "",
+            type_ahead_badge: None,
+            inline_rename: None,
+            dragging_zoom: false,
+            dragging_nav_scroll: false,
+            dragging_content_scroll: false,
+            rubber_band: None,
+            status_notice: None,
+            show_col_tags: false,
+            show_col_rating: false,
+            details_pane: None,
+            secondary_tab: None,
+            active_pane: 0,
+            ntfs_banner: None,
+        };
+
+        let out = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, 1.0, &st);
+        let item = out.item_rects.iter().find(|r| r.0 == idx).copied().expect("tile drawn");
+        let (_, cx, cy, bw, bh) = item;
+        let lbl = out.label_rects.iter().find(|r| r.0 == idx).copied().expect("label rect recorded");
+        // The label sits below the 96px thumbnail and inside the tile
+        assert!(lbl.2 > cy + 96, "label must start below the thumbnail: {lbl:?} tile {item:?}");
+        assert!(lbl.1 >= cx && lbl.1 + lbl.3 <= cx + bw, "label inside tile: {lbl:?} {item:?}");
+        assert!(lbl.2 + lbl.4 <= cy + bh + 2);
+        // Thumbnail centre and empty tile corners are not on the label
+        assert!(!click_on_label(&out.label_rects, idx, cx + bw / 2, cy + 50));
+        assert!(!click_on_label(&out.label_rects, idx, cx + 1, cy + 1));
+        assert!(click_on_label(&out.label_rects, idx, lbl.1 + lbl.3 / 2, lbl.2 + lbl.4 / 2));
+        // Every visible tile has its own label rect, none overlapping another tile
+        for &(i, x, y, w, h) in &out.label_rects {
+            let (_, tx, ty, tw, th) = *out.item_rects.iter().find(|r| r.0 == i).unwrap();
+            assert!(x >= tx && x + w <= tx + tw && y >= ty && y + h <= ty + th + 2, "label {i} leaves its tile");
+        }
+
+        // Rename box for the long name stays on its own tile (no spill over the neighbours)
+        st.inline_rename = Some(&ren);
+        let out_r = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, 1.0, &st);
+        let (bx, _, w, _) = out_r.rename_rect.expect("rename box drawn");
+        assert!(bx >= cx - 2 && bx + w <= cx + bw + 2, "rename box {bx}+{w} spills over tile {cx}+{bw}");
+        assert!(out_r.label_rects.iter().all(|r| r.0 != idx), "no label rect under an open rename box");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_slow_click_rename_desktop_rules() {
+        let ok = SlowClick {
+            window_focused: true,
+            was_sole_selected: true,
+            is_dbl: false,
+            on_label: true,
+            modifiers: false,
+            same_item_elapsed_ms: Some(1200),
+        };
+        // The one valid case: plain click on the label of the focused window's sole selection,
+        // 600..=3000 ms after the previous click on that same item.
+        assert!(should_trigger_slow_click_rename(ok));
+        for ms in [SLOW_CLICK_MIN_MS, 601, 1500, 2999, SLOW_CLICK_MAX_MS] {
+            assert!(should_trigger_slow_click_rename(SlowClick { same_item_elapsed_ms: Some(ms), ..ok }), "{ms}");
+        }
+        // Clicking the thumbnail / icon body (not the filename label) never renames.
+        assert!(!should_trigger_slow_click_rename(SlowClick { on_label: false, ..ok }));
+        // A selection left from earlier (> 3 s) never pops a rename box.
+        for ms in [3001, 10_000, 120_000, u128::from(u32::MAX)] {
+            assert!(!should_trigger_slow_click_rename(SlowClick { same_item_elapsed_ms: Some(ms), ..ok }), "{ms}");
+        }
+        // No previous click on this item (selected by keyboard, focus change, scroll): no rename.
+        assert!(!should_trigger_slow_click_rename(SlowClick { same_item_elapsed_ms: None, ..ok }));
+        // The click that re-focuses the window never renames.
+        assert!(!should_trigger_slow_click_rename(SlowClick { window_focused: false, ..ok }));
+        // Double-click territory, multi-selection, not-yet-selected, modifiers.
+        for ms in [0, 200, 419, 450, 599] {
+            assert!(!should_trigger_slow_click_rename(SlowClick { same_item_elapsed_ms: Some(ms), ..ok }), "{ms}");
+        }
+        assert!(!should_trigger_slow_click_rename(SlowClick { is_dbl: true, ..ok }));
+        assert!(!should_trigger_slow_click_rename(SlowClick { was_sole_selected: false, ..ok }));
+        assert!(!should_trigger_slow_click_rename(SlowClick { modifiers: true, ..ok }));
+
+        // Focus guard: unfocused, or focused only a moment ago (the activating click) = not focused.
+        assert!(!window_focused_for_click(false, None));
+        assert!(!window_focused_for_click(false, Some(Duration::from_secs(60))));
+        assert!(!window_focused_for_click(true, Some(Duration::from_millis(5))));
+        assert!(!window_focused_for_click(true, Some(Duration::from_millis(399))));
+        assert!(window_focused_for_click(true, Some(FOCUS_CLICK_GUARD)));
+        assert!(window_focused_for_click(true, None));
+
+        // Label hit test only matches the item's own label rect.
+        let labels = vec![(3usize, 100, 200, 80, 16), (4usize, 220, 200, 80, 16)];
+        assert!(click_on_label(&labels, 3, 120, 205));
+        assert!(!click_on_label(&labels, 3, 120, 150), "thumbnail area above the label");
+        assert!(!click_on_label(&labels, 3, 240, 205), "another item's label");
+        assert!(!click_on_label(&[], 3, 120, 205));
+    }
+
+    #[test]
+    fn test_pending_slow_rename_and_f2_start() {
+        let root = PathBuf::from(format!("/tmp/nfua-explorer-test-slowren-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Snip_20261205_065157_41.png"), b"x").unwrap();
+        fs::write(root.join("other.txt"), b"y").unwrap();
+        let mut tab = ExplorerTab::new(Location::Dir(root.clone()), false, ViewMode::LargeIcons, SortBy::Name, false, true);
+        let idx = tab.entries.iter().position(|e| e.name == "Snip_20261205_065157_41.png").unwrap();
+        let other = tab.entries.iter().position(|e| e.name == "other.txt").unwrap();
+        tab.selected.clear();
+        tab.selected.insert(idx);
+
+        let t0 = Instant::now();
+        let p = PendingSlowRename { tab: 0, idx, path: tab.entries[idx].path.clone(), due: t0 + SLOW_RENAME_DELAY };
+        // Not before the double-click window has passed
+        assert!(!p.ready(t0, 0, &tab, true));
+        let later = t0 + SLOW_RENAME_DELAY;
+        assert!(p.ready(later, 0, &tab, true));
+        // Window lost focus, other tab, selection changed: never starts
+        assert!(!p.ready(later, 0, &tab, false));
+        assert!(!p.ready(later, 1, &tab, true));
+        tab.selected.insert(other);
+        assert!(!p.ready(later, 0, &tab, true));
+        tab.selected.clear();
+        tab.selected.insert(other);
+        assert!(!p.ready(later, 0, &tab, true));
+        // The entry at that index is a different file now (folder changed / reloaded)
+        tab.selected.clear();
+        tab.selected.insert(idx);
+        let stale = PendingSlowRename { path: root.join("gone.png"), ..p.clone() };
+        assert!(!stale.ready(later, 0, &tab, true));
+
+        // F2 / context-menu Rename starts at once on the sole selection (stem selected)
+        assert_eq!(XK_F2, 0xffbf);
+        let ren = rename_for_sole_selection(&tab).expect("F2 starts rename");
+        assert_eq!(ren.idx, idx);
+        assert_eq!(ren.text, "Snip_20261205_065157_41.png");
+        assert_eq!(ren.selected_text(), "Snip_20261205_065157_41");
+        tab.selected.insert(other);
+        assert!(rename_for_sole_selection(&tab).is_none(), "multi-selection goes to batch rename");
+        tab.selected.clear();
+        assert!(rename_for_sole_selection(&tab).is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -14,6 +14,7 @@
 
 mod drag_ghost;
 mod icons;
+mod idle_park;
 mod item_dialogs;
 mod item_ops;
 use item_ops::unique_path;
@@ -25,6 +26,7 @@ mod live_engine;
 mod menu_order;
 mod personalize;
 mod snapshots;
+mod tile_store;
 mod wallpaper;
 
 use std::collections::{HashMap, HashSet};
@@ -83,9 +85,12 @@ use crate::labels::wrap_label;
 use crate::lasso::PxRect;
 use crate::layout::{layout_key, sort_ids, Layout, LayoutStore, SortMeta};
 use crate::live_engine::{
-    is_game_mode_active, is_on_battery_power, is_session_locked_full, AuroraEngine, LiveScene,
-    MpvWallpaperGuard, StarfieldEngine,
+    build_overlay_row_index, composite_overlay_all, composite_overlay_rect, composite_overlay_rows,
+    is_game_mode_active, is_on_battery_power, is_session_locked_full, AdaptiveFps, AuroraEngine,
+    coalesce_present_strips, DirtyRect, LiveDirty, LiveScene, MAX_PRESENT_STRIPS, MpvWallpaperGuard, OverlayPx, PolyhedraEngine,
+    StarfieldEngine,
 };
+use crate::tile_store::CleanTile;
 use crate::wallpaper::{
     hue_interval_and_step, is_picture_path, render_wallpaper_into_surface, HueBboxCache,
     SlideshowState,
@@ -218,7 +223,7 @@ fn key_table() -> KeyTable {
             "off",
             1024,
             false,
-            "Live wallpaper engine: off, hue-shift, aurora-silk, starfield, or video:/path/to/loop.mp4",
+            "Live wallpaper engine: off, hue-shift, aurora-silk, starfield, polyhedra, or video:/path/to/loop.mp4",
         ),
     );
     t.insert(
@@ -2854,13 +2859,19 @@ fn build_desktop_empty_menu_raw(
         MenuItem::action("terminal", "Open in Terminal"),
         MenuItem::action("arrange_menu", menu_order::TOOL_ARRANGE),
     ];
+    // GPU block: the vendor driver tool (only when installed) plus the
+    // vendor-neutral GPU Tuning page, so every GPU gets a one-click entry.
+    out.push(MenuItem::Separator);
     if has_gpu_tool {
-        out.push(MenuItem::Separator);
         out.push(
             MenuItem::action("gpu_driver_settings", "Graphics Driver Settings")
                 .with_icon("nvidia-settings"),
         );
     }
+    out.push(
+        MenuItem::action("gpu_tuning", "GPU Tuning")
+            .with_icon(resolve_desktop_menu_icon_tinted("page-advanced-display", &accent)),
+    );
     out.push(MenuItem::Separator);
     let mut new_sub = vec![
         MenuItem::action("new_folder", "Folder").with_icon("folder"),
@@ -2899,6 +2910,9 @@ fn build_desktop_empty_menu_raw(
     out
 }
 
+/// Program + arguments the desktop's "GPU Tuning" entry launches.
+const GPU_TUNING_LAUNCH: (&str, &[&str]) = ("nfua-settings", &["--page", "gpu-tuning"]);
+
 fn build_desktop_empty_menu_opts(
     st: &DesktopState,
     has_clip: bool,
@@ -2923,12 +2937,19 @@ fn build_desktop_empty_menu(st: &DesktopState, has_clip: bool, live_scene: &Live
 fn desktop_menu_bg() -> (u8, u8, u8) {
     let th = theme::current_theme();
     let light = th.apps_mode == ThemeMode::Light;
-    if theme::ui_style().is_modern() {
-        ModernTokens::from_mode_accent(light, &th.accent).card
-    } else if light {
-        (242, 242, 242)
-    } else {
-        (43, 43, 43)
+    let modern = theme::ui_style()
+        .is_modern()
+        .then(|| ModernTokens::from_mode_accent(light, &th.accent));
+    desktop_menu_bg_for(modern.as_ref(), light)
+}
+
+/// Menu surface for the given look: the Titanium Neon card in Modern, the flat
+/// Classic menu grey otherwise (mirrors `context_menu::render_menu_into_themed`).
+fn desktop_menu_bg_for(modern: Option<&ModernTokens>, light: bool) -> (u8, u8, u8) {
+    match modern {
+        Some(tok) => tok.card,
+        None if light => (242, 242, 242),
+        None => (43, 43, 43),
     }
 }
 
@@ -2966,7 +2987,7 @@ fn resolve_desktop_menu_icon_tinted(stem: &str, accent_hex: &str) -> String {
         }
     }
     let inline = match stem {
-        "page-display" => PAGE_DISPLAY_SVG,
+        "page-display" | "page-advanced-display" => PAGE_DISPLAY_SVG,
         _ => SETTINGS_PERSONALISATION_SVG,
     };
     format!("tinted:{norm}:{inline}")
@@ -4837,22 +4858,21 @@ fn detect_pause_reason(
             wins = rep.children;
         }
     }
-    for w in wins {
-        if w == self_win || w == 0 {
-            continue;
-        }
-        let Ok(c_attr) = conn.get_window_attributes(w) else {
-            continue;
-        };
-        let Ok(c_geom) = conn.get_geometry(w) else {
-            continue;
-        };
-        let Ok(c_state) = conn.get_property(false, w, atoms.wm_state, AtomEnum::ANY, 0, 16) else {
-            continue;
-        };
-        let Ok(c_type) = conn.get_property(false, w, atoms.wm_type, AtomEnum::ANY, 0, 8) else {
-            continue;
-        };
+    // Batched: send every window's 4 requests first, then collect the replies in stacking order
+    // (one pipelined round trip instead of 4 per window).
+    let pending: Vec<_> = wins
+        .into_iter()
+        .filter(|&w| w != self_win && w != 0)
+        .filter_map(|w| {
+            let c_attr = conn.get_window_attributes(w).ok()?;
+            let c_geom = conn.get_geometry(w).ok()?;
+            let c_state = conn.get_property(false, w, atoms.wm_state, AtomEnum::ANY, 0, 16).ok()?;
+            let c_type = conn.get_property(false, w, atoms.wm_type, AtomEnum::ANY, 0, 8).ok()?;
+            Some((c_attr, c_geom, c_state, c_type))
+        })
+        .collect();
+    let _ = conn.flush();
+    for (c_attr, c_geom, c_state, c_type) in pending {
         let Ok(attr) = c_attr.reply() else {
             continue;
         };
@@ -4924,26 +4944,23 @@ fn save_surface_png(surface: &ShmSurface, path: &Path) -> Result<(), String> {
 
 const TILE_SZ: u32 = 128;
 
+/// Freed heap bytes after which the next idle moment calls `malloc_trim(0)`.
+const TRIM_AFTER_FREED: usize = 1 << 20;
+
 /// Compact premultiplied-alpha cache of the desktop icons/labels/selection overlay, extracted via
 /// exact 2-pass black/white difference matting. Rebuilt ONLY when icons/hover/selection/marquee
 /// change, allowing 4K procedural live wallpapers (`aurora-silk` / `starfield`) to composite 200+
 /// desktop icons + 3-pass drop shadows in < 0.8 ms (enabling silky 144 FPS at native 4K!).
-#[derive(Clone, Copy)]
-struct OverlayPx {
-    off: u32,
-    pb: u8,
-    pg: u8,
-    pr: u8,
-    inv_a: u8,
-}
-
 struct SparseOverlayCache {
     valid: bool,
     w: u32,
     h: u32,
     thumb_gen: u64,
     static_sig: u64,
+    /// Sorted by byte offset (built in scan order).
     pixels: Vec<OverlayPx>,
+    /// `row_start[y]` = first entry of `pixels` on row `y` or later (`h + 1` entries).
+    row_start: Vec<u32>,
 }
 
 impl SparseOverlayCache {
@@ -4955,13 +4972,19 @@ impl SparseOverlayCache {
             thumb_gen: 0,
             static_sig: 0,
             pixels: Vec::new(),
+            row_start: Vec::new(),
         }
     }
 
     fn clear_ram(&mut self) {
+        if !self.valid && self.pixels.capacity() == 0 && self.row_start.capacity() == 0 {
+            return;
+        }
         self.valid = false;
         self.pixels.clear();
         self.pixels.shrink_to_fit();
+        self.row_start.clear();
+        self.row_start.shrink_to_fit();
     }
 
     fn compute_static_sig(st: &DesktopState) -> u64 {
@@ -5021,6 +5044,8 @@ impl SparseOverlayCache {
         h
     }
 
+    /// Rebuild the cache when stale. Returns `true` when it was rebuilt: the rebuild draws on
+    /// `surface`, so its pixels must be repainted in full afterwards.
     fn ensure_built(
         &mut self,
         surface: &mut ShmSurface,
@@ -5028,7 +5053,7 @@ impl SparseOverlayCache {
         eng: &mut Option<TextEngine>,
         icon_loader: &mut IconLoader,
         shell_text_mode: TextMode,
-    ) {
+    ) -> bool {
         let cur_gen = crate::icons::video_thumb_generation();
         let sig = Self::compute_static_sig(st);
         if self.valid
@@ -5037,16 +5062,18 @@ impl SparseOverlayCache {
             && self.thumb_gen == cur_gen
             && self.static_sig == sig
         {
-            return;
+            return false;
         }
         self.w = surface.width();
         self.h = surface.height();
         self.thumb_gen = cur_gen;
         self.static_sig = sig;
         self.pixels.clear();
+        self.row_start.clear();
         if !st.cfg.show_icons {
+            self.row_start = vec![0; self.h as usize + 1];
             self.valid = true;
-            return;
+            return false;
         }
         // Pass 1: render static icons (no hover/drag/lasso!) over solid black -> C_black = alpha * C_fg
         surface.clear((0, 0, 0));
@@ -5083,30 +5110,77 @@ impl SparseOverlayCache {
             off += 4;
         }
         drop(over_black);
+        self.row_start = build_overlay_row_index(&self.pixels, self.w as usize * 4, self.h as usize);
         self.valid = true;
+        true
     }
 
     fn composite_into(&self, dst: &mut [u8]) {
-        let len = dst.len();
-        for p in &self.pixels {
-            let o = p.off as usize;
-            if o + 3 >= len {
-                continue;
-            }
-            if p.inv_a == 0 {
-                dst[o] = p.pb;
-                dst[o + 1] = p.pg;
-                dst[o + 2] = p.pr;
-                dst[o + 3] = 255;
-            } else {
-                let ia = p.inv_a as u32;
-                dst[o] = p.pb.saturating_add(((dst[o] as u32 * ia + 127) / 255) as u8);
-                dst[o + 1] = p.pg.saturating_add(((dst[o + 1] as u32 * ia + 127) / 255) as u8);
-                dst[o + 2] = p.pr.saturating_add(((dst[o + 2] as u32 * ia + 127) / 255) as u8);
-                dst[o + 3] = 255;
-            }
-        }
+        composite_overlay_all(dst, &self.pixels);
     }
+
+    /// Composite only rows `[y0, y1)` (ribbon-band frames).
+    fn composite_rows(&self, dst: &mut [u8], y0: u32, y1: u32) {
+        composite_overlay_rows(dst, &self.pixels, &self.row_start, y0 as usize, y1 as usize);
+    }
+
+    /// Composite only inside `r` (dirty-rect frames).
+    fn composite_rect(&self, dst: &mut [u8], r: DirtyRect) {
+        composite_overlay_rect(dst, &self.pixels, &self.row_start, self.w as usize * 4, r);
+    }
+}
+
+/// Anything drawn per frame on top of the cached icon overlay (hover frames, drag ghosts, the
+/// rename box, the rubber band): incremental live frames are only safe without it.
+fn dynamic_overlay_active(st: &DesktopState) -> bool {
+    st.hover.is_some()
+        || st.drop_hot.is_some()
+        || st.drag.as_ref().is_some_and(|d| d.active)
+        || st.rename.is_some()
+        || st.lasso.is_some()
+}
+
+/// Events that never draw on the backbuffer while a live wallpaper runs (window stacking,
+/// properties, exposures, pointer motion: anything they change sets `need_full_redraw`).
+fn live_benign_event(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Expose(_)
+            | Event::ConfigureNotify(_)
+            | Event::MapNotify(_)
+            | Event::UnmapNotify(_)
+            | Event::DestroyNotify(_)
+            | Event::PropertyNotify(_)
+            | Event::CreateNotify(_)
+            | Event::ReparentNotify(_)
+            | Event::GravityNotify(_)
+            | Event::CirculateNotify(_)
+            | Event::MotionNotify(_)
+            | Event::EnterNotify(_)
+            | Event::LeaveNotify(_)
+            | Event::FocusIn(_)
+            | Event::FocusOut(_)
+    )
+}
+
+/// IPC commands that only read state and never draw: a parked desktop answers them without
+/// reading its frame back from the X server.
+fn ipc_is_read_only(line: &str) -> bool {
+    let verb = line.split_whitespace().next().unwrap_or("");
+    matches!(verb, "STATUS" | "GET" | "KEYS" | "PING" | "ping")
+}
+
+/// `true` when `fd` has input waiting (non-blocking).
+fn fd_readable(fd: i32) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut p, 1, 0) > 0 && p.revents != 0 }
 }
 
 /// Keys of the tiles `r` touches (`r` already clipped to the surface).
@@ -5116,8 +5190,24 @@ fn tiles_of(r: PxRect) -> impl Iterator<Item = (u32, u32)> {
     span(r.y0, r.y1).flat_map(move |ty| xs.clone().map(move |tx| (tx, ty)))
 }
 
+/// Events a parked desktop can sleep through: the X server repaints exposures from the parked
+/// pixmap itself, and other windows moving only matter to live wallpapers, which never park.
+fn parked_noop_event(ev: &Event, win: Window, root: Window, workarea: u32, ghost: Option<Window>) -> bool {
+    match ev {
+        Event::Expose(e) => e.window == win,
+        Event::ConfigureNotify(c) => c.window != win && Some(c.window) != ghost,
+        Event::MapNotify(m) => m.window != win && Some(m.window) != ghost,
+        Event::UnmapNotify(u) => u.window != win && Some(u.window) != ghost,
+        Event::DestroyNotify(d) => d.window != win && Some(d.window) != ghost,
+        Event::PropertyNotify(p) => p.window == root && p.atom != workarea,
+        // Root substructure noise the loop never handles.
+        Event::CreateNotify(_) | Event::ReparentNotify(_) | Event::GravityNotify(_) | Event::CirculateNotify(_) => true,
+        _ => false,
+    }
+}
+
 struct CleanTileCache {
-    tiles: HashMap<(u32, u32), (u32, u32, Vec<u8>)>,
+    tiles: HashMap<(u32, u32), CleanTile>,
     dirty: HashSet<(u32, u32)>,
 }
 
@@ -5130,8 +5220,26 @@ impl CleanTileCache {
     }
 
     fn clear(&mut self) {
-        self.tiles.clear();
-        self.dirty.clear();
+        self.tiles = HashMap::new();
+        self.dirty = HashSet::new();
+    }
+
+    /// Pixel bytes the cached tiles keep on the heap.
+    fn heap_bytes(&self) -> usize {
+        self.tiles.values().map(CleanTile::heap_bytes).sum()
+    }
+
+    /// Drop every tile that is not dirty: right after [`Self::mark_overlay_regions`] on a clean
+    /// surface those are the tiles nothing covers any more (an old rubber band, a moved icon).
+    /// Returns the pixel bytes freed.
+    fn retain_dirty(&mut self) -> usize {
+        let before = self.heap_bytes();
+        let dirty = &self.dirty;
+        self.tiles.retain(|k, _| dirty.contains(k));
+        if self.tiles.capacity() > self.tiles.len() * 2 + 16 {
+            self.tiles.shrink_to_fit();
+        }
+        before - self.heap_bytes()
     }
 
     fn restore_dirty(&mut self, surface: &mut ShmSurface) {
@@ -5141,18 +5249,16 @@ impl CleanTileCache {
         let sw = surface.width() as usize;
         let dst = surface.pixels_mut();
         for (tx, ty) in self.dirty.drain() {
-            let Some((tw, th, buf)) = self.tiles.get(&(tx, ty)) else {
+            let Some(tile) = self.tiles.get(&(tx, ty)) else {
                 continue;
             };
             let x0 = (tx * TILE_SZ) as usize;
             let y0 = (ty * TILE_SZ) as usize;
-            let row_bytes = (*tw as usize) * 4;
-            for r in 0..(*th as usize) {
+            let row_bytes = (tile.width() as usize) * 4;
+            for r in 0..(tile.height() as usize) {
                 let d_off = ((y0 + r) * sw + x0) * 4;
-                let s_off = r * row_bytes;
-                if d_off + row_bytes <= dst.len() && s_off + row_bytes <= buf.len() {
-                    dst[d_off..d_off + row_bytes]
-                        .copy_from_slice(&buf[s_off..s_off + row_bytes]);
+                if d_off + row_bytes <= dst.len() {
+                    tile.read_span(r, 0, &mut dst[d_off..d_off + row_bytes]);
                 }
             }
         }
@@ -5164,16 +5270,15 @@ impl CleanTileCache {
         let r = r.clip(surface.width() as i32, surface.height() as i32);
         let dst = surface.pixels_mut();
         for key @ (tx, ty) in tiles_of(r) {
-            let Some((tw, th, buf)) = self.tiles.get(&key) else {
+            let Some(tile) = self.tiles.get(&key) else {
                 continue;
             };
             let (tx0, ty0) = ((tx * TILE_SZ) as i32, (ty * TILE_SZ) as i32);
             let x0 = r.x0.max(tx0);
-            let len = (r.x1.min(tx0 + *tw as i32) - x0) as usize * 4;
-            for y in r.y0.max(ty0)..r.y1.min(ty0 + *th as i32) {
+            let len = (r.x1.min(tx0 + tile.width() as i32) - x0) as usize * 4;
+            for y in r.y0.max(ty0)..r.y1.min(ty0 + tile.height() as i32) {
                 let d = (y as usize * sw + x0 as usize) * 4;
-                let s = ((y - ty0) as usize * *tw as usize + (x0 - tx0) as usize) * 4;
-                dst[d..d + len].copy_from_slice(&buf[s..s + len]);
+                tile.read_span((y - ty0) as usize, (x0 - tx0) as usize, &mut dst[d..d + len]);
             }
         }
     }
@@ -5184,16 +5289,15 @@ impl CleanTileCache {
         let r = r.clip(surface.width() as i32, surface.height() as i32);
         let src = surface.pixels();
         for key @ (tx, ty) in tiles_of(r) {
-            let Some((tw, th, buf)) = self.tiles.get_mut(&key) else {
+            let Some(tile) = self.tiles.get_mut(&key) else {
                 continue;
             };
             let (tx0, ty0) = ((tx * TILE_SZ) as i32, (ty * TILE_SZ) as i32);
             let x0 = r.x0.max(tx0);
-            let len = (r.x1.min(tx0 + *tw as i32) - x0) as usize * 4;
-            for y in r.y0.max(ty0)..r.y1.min(ty0 + *th as i32) {
+            let len = (r.x1.min(tx0 + tile.width() as i32) - x0) as usize * 4;
+            for y in r.y0.max(ty0)..r.y1.min(ty0 + tile.height() as i32) {
                 let s = (y as usize * sw + x0 as usize) * 4;
-                let d = ((y - ty0) as usize * *tw as usize + (x0 - tx0) as usize) * 4;
-                buf[d..d + len].copy_from_slice(&src[s..s + len]);
+                tile.write_span((y - ty0) as usize, (x0 - tx0) as usize, &src[s..s + len]);
             }
         }
     }
@@ -5225,15 +5329,8 @@ impl CleanTileCache {
                     let py0 = ty * TILE_SZ;
                     let tw = TILE_SZ.min(surface.width() - px0);
                     let th = TILE_SZ.min(surface.height() - py0);
-                    let row_bytes = (tw as usize) * 4;
-                    let mut buf = vec![0u8; row_bytes * (th as usize)];
-                    for r in 0..(th as usize) {
-                        let s_off = ((py0 as usize + r) * stride + px0 as usize) * 4;
-                        let d_off = r * row_bytes;
-                        buf[d_off..d_off + row_bytes]
-                            .copy_from_slice(&src[s_off..s_off + row_bytes]);
-                    }
-                    self.tiles.insert((tx, ty), (tw, th, buf));
+                    let tile = CleanTile::capture(src, stride, px0 as usize, py0 as usize, tw, th);
+                    self.tiles.insert((tx, ty), tile);
                 }
                 self.dirty.insert((tx, ty));
             }
@@ -5460,6 +5557,24 @@ fn build_drag_ghost_payload(st: &DesktopState, ids: &[String]) -> Option<DragGho
 
 // ---------------------------------------------------------------------------
 
+/// Whether a live-wallpaper (`aurora-silk` / `starfield`) frame was uploaded as the WHOLE
+/// screen. With SHM, `Band` / `Rects` frames upload only their changed strips through
+/// `present_rect`, so pixels outside them (an `Expose` left by a window dragged over the
+/// desktop) were not repainted. Empty `Rects` upload nothing at all.
+fn live_present_is_full(dirty: &LiveDirty, uses_shm: bool) -> bool {
+    match dirty {
+        LiveDirty::Full => true,
+        LiveDirty::Band { .. } => !uses_shm,
+        LiveDirty::Rects(rects) => !uses_shm && !rects.is_empty(),
+    }
+}
+
+/// The live pass covers this tick's `Expose` area only when it presented the full screen;
+/// a partial strip present must never suppress the `expose_bbox` blit.
+fn live_pass_covers_expose(full_presented: bool) -> bool {
+    full_presented
+}
+
 fn run_daemon(standalone: bool) -> i32 {
     shm_surface::configure_glibc_allocator();
     install_signals();
@@ -5642,14 +5757,17 @@ fn run_daemon(standalone: bool) -> i32 {
     surface.ensure_size(&conn, scr_w, scr_h);
 
     let mut live_scene = LiveScene::parse(&st.cfg.live_mode, &st.cfg.hue_shift);
-    let aurora_engine = AuroraEngine::new();
-    let starfield_engine = StarfieldEngine::new();
+    let mut aurora_engine = AuroraEngine::new();
+    let mut starfield_engine = StarfieldEngine::new();
+    let mut polyhedra_engine = PolyhedraEngine::new();
     let mut mpv_guard: Option<MpvWallpaperGuard> = None;
     let mut mpv_error = String::new();
     let mut live_phase: f32 = 0.0;
     let mut live_frames: u64 = 0;
+    let mut live_partial_frames: u64 = 0;
     let mut last_live_ms: f64 = 0.0;
     let mut last_live_tick = Instant::now();
+    let mut pending_shm_sync = false;
 
     let mut hue_cache: Option<HueBboxCache> = None;
     let mut wp_loaded = match &live_scene {
@@ -5659,6 +5777,10 @@ fn run_daemon(standalone: bool) -> i32 {
         }
         LiveScene::Starfield => {
             starfield_engine.render_bgra(surface.pixels_mut(), scr_w, scr_h, live_phase);
+            true
+        }
+        LiveScene::Polyhedra => {
+            polyhedra_engine.render_bgra(surface.pixels_mut(), scr_w, scr_h, live_phase);
             true
         }
         LiveScene::Video(vpath) => {
@@ -5715,6 +5837,35 @@ fn run_daemon(standalone: bool) -> i32 {
     if let Some(ref mut g) = mpv_guard {
         g.set_paused(live_paused);
     }
+    // The backbuffer still holds the last procedural live frame + cached icon overlay, untouched:
+    // the next frame may redraw only what moved (ribbon band / star boxes).
+    let mut live_surface_valid = false;
+    let mut prev_dyn_overlay = true;
+    let mut adaptive_fps = AdaptiveFps::new();
+    // Re-evaluate every auto-pause reason (one batched X11 round trip + 3 small state files).
+    macro_rules! refresh_pause {
+        () => {{
+            last_pause_check = Instant::now();
+            pause_reason = detect_pause_reason(
+                &conn,
+                root,
+                win,
+                &atoms,
+                scr_w as i32,
+                scr_h as i32,
+                st.cfg.pause_on_covered,
+                st.cfg.pause_on_battery,
+            );
+            let now_paused = pause_reason.is_some();
+            if now_paused != live_paused {
+                live_paused = now_paused;
+                adaptive_fps.reset();
+            }
+            if let Some(ref mut g) = mpv_guard {
+                g.set_paused(live_paused);
+            }
+        }};
+    }
 
     let xfd = conn.stream().as_raw_fd();
     let sfd = server.as_ref().map(|s| s.listener_fd()).unwrap_or(-1);
@@ -5728,6 +5879,12 @@ fn run_daemon(standalone: bool) -> i32 {
 
     let mut icon_loader = IconLoader::new();
     let mut clean_tiles = CleanTileCache::new();
+    let mut idle_park = idle_park::IdlePark::new();
+    let park_after = idle_park::park_after();
+    // The parked frame could not be read back: paint everything again.
+    let mut repaint_after_unpark = false;
+    // Big buffers were freed: give the heap pages back at the next idle moment.
+    let mut trim_pending = false;
     let mut sparse_overlay = SparseOverlayCache::new();
     let mut lasso_layer = lasso::LassoLayer::new();
     if matches!(live_scene, LiveScene::Off | LiveScene::Video(_)) {
@@ -5756,12 +5913,542 @@ fn run_daemon(standalone: bool) -> i32 {
     let mut deferred_events: Vec<Event> = Vec::new();
     let mut restart_after = false;
 
+    // poll(2) set: X, IPC listener, inotify, Desktop dir, background wake, then every accepted IPC
+    // client still waiting for its line (a client accepted before its bytes arrived must wake the
+    // loop too, or its reply would wait for the next unrelated wake-up).
+    const PFD_IPC_CLIENTS: usize = 5;
+    macro_rules! build_pollfds {
+        () => {{
+            let pfd = |fd: i32| libc::pollfd {
+                fd,
+                events: if fd >= 0 { libc::POLLIN } else { 0 },
+                revents: 0,
+            };
+            let mut v = vec![pfd(xfd), pfd(sfd), pfd(ifd), pfd(dfd), pfd(wfd)];
+            if let Some(ref srv) = server {
+                v.extend(srv.client_fds().into_iter().map(pfd));
+            }
+            v
+        }};
+    }
+    // Sleep while parked until something happens. `true`: only IPC is waiting (listener or a
+    // client), nothing else needs the backbuffer. `false`: X events, file watches, background
+    // work or a stop request: the caller unparks.
+    macro_rules! parked_wait {
+        () => {{
+            let mut pfds = build_pollfds!();
+            let mut ipc_only = false;
+            loop {
+                for p in pfds.iter_mut() {
+                    p.revents = 0;
+                }
+                let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+                if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    break;
+                }
+                if STOP_REQUESTED.load(Ordering::Relaxed) || pfds[2..PFD_IPC_CLIENTS].iter().any(|p| p.revents != 0) {
+                    break;
+                }
+                if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    break;
+                }
+                let mut dropped = false;
+                loop {
+                    match conn.poll_for_event() {
+                        Ok(Some(ev)) => {
+                            if parked_noop_event(&ev, win, root, atoms.net_workarea, drag_ghost.window()) {
+                                dropped = true;
+                            } else {
+                                deferred_events.push(ev);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            STOP_REQUESTED.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                // Window stacking changed under a parked desktop: re-check the pause state later.
+                need_pause_recheck |= dropped;
+                if !deferred_events.is_empty() || STOP_REQUESTED.load(Ordering::Relaxed) {
+                    break;
+                }
+                if pfds[1].revents != 0 || pfds[PFD_IPC_CLIENTS..].iter().any(|p| p.revents != 0) {
+                    ipc_only = true;
+                    break;
+                }
+            }
+            ipc_only
+        }};
+    }
+
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         let mut need_full_redraw = false;
         let mut need_lasso_redraw = false;
         let mut need_wp_reload = false;
         let mut need_rescan = false;
         let mut cfg_changed = false;
+        if std::mem::take(&mut repaint_after_unpark) {
+            need_wp_reload = true;
+        }
+
+        // Socket commands (shared by the parked fast path below and the normal path).
+        let mut quit_after = false;
+        macro_rules! serve_ipc {
+            () => {
+                if let Some(ref mut srv) = server {
+                    let _ = srv.poll_once(|line, _peer| {
+                        let trimmed = line.trim();
+                        // Only read-only commands are answered from a parked frame: anything that may draw
+                        // brings the backbuffer back first (a failed read-back repaints it whole).
+                        if idle_park.is_parked() && !ipc_is_read_only(trimmed) && !idle_park.unpark(&conn, win, &mut surface) {
+                            need_wp_reload = true;
+                        }
+                        if let Some(r) = cli::serve_hook(
+                            trimmed,
+                            &keys,
+                            || keys.effective(&config::read(&config_path())),
+                            |k, v| {
+                                let mut root_map = config::read(&config_path());
+                                config::set_in(&mut root_map, k, v);
+                                config::atomic_write_json(&config_path(), &root_map)
+                                    .map_err(|e| e.to_string())?;
+                                cfg_changed = true;
+                                Ok(())
+                            },
+                            || {
+                                let items_json = st.status_items_json(text_engine.as_mut());
+                                let mut m = Map::new();
+                                m.insert("items".into(), items_json);
+                                m.insert("item_count".into(), json!(st.items.len()));
+                                let mut sel_vec: Vec<String> = st.selected.iter().cloned().collect();
+                                sel_vec.sort();
+                                m.insert("selected".into(), json!(sel_vec));
+                                m.insert("current".into(), json!(st.current));
+                                m.insert("icons_shown".into(), json!(st.cfg.show_icons));
+                                m.insert("show_icons".into(), json!(st.cfg.show_icons));
+                                m.insert("icon_size".into(), json!(st.cfg.icon_size));
+                                m.insert(
+                                    "grid".into(),
+                                    json!({
+                                        "cols": st.layout.cols,
+                                        "rows": st.layout.rows,
+                                        "cell": [st.cw, st.ch],
+                                        "key": st.layout.key,
+                                        "area": [st.area.x, st.area.y, st.area.w, st.area.h],
+                                    }),
+                                );
+                                m.insert("scale".into(), json!(scale));
+                                m.insert("editing".into(), json!(st.rename.is_some()));
+                                m.insert("auto_arrange".into(), json!(st.cfg.auto_arrange));
+                                m.insert("align_to_grid".into(), json!(st.cfg.align_to_grid));
+                                m.insert("sort".into(), json!([st.cfg.sort_by, st.cfg.sort_desc]));
+                                m.insert(
+                                    "wallpaper".into(),
+                                    json!({
+                                        "mode": st.cfg.wp_mode,
+                                        "mode_in_force": st.cfg.effective_wp_mode(),
+                                        "style": st.cfg.wp_style,
+                                        "image": st.cfg.wp_image,
+                                        "shown": st.effective_wallpaper_image(),
+                                        "color": st.cfg.wp_color_hex,
+                                        "loaded": wp_loaded,
+                                    }),
+                                );
+                                m.insert("wallpaper_image".into(), json!(st.cfg.wp_image));
+                                m.insert("wallpaper_hue_shift".into(), json!(st.cfg.hue_shift));
+                                m.insert("live_mode".into(), json!(live_scene.label()));
+                                m.insert("live_fps".into(), json!(st.cfg.live_fps));
+                                m.insert(
+                                    "live_fps_effective".into(),
+                                    json!(adaptive_fps.fps(st.cfg.live_fps.clamp(1, 240))),
+                                );
+                                m.insert("live_paused".into(), json!(live_paused));
+                                m.insert("pause_reason".into(), json!(pause_reason));
+                                m.insert("pause_on_covered".into(), json!(st.cfg.pause_on_covered));
+                                m.insert("thumbnails".into(), json!(st.cfg.thumbnails));
+                                m.insert("drop_text".into(), json!(st.cfg.drop_text));
+                                m.insert("live_frames".into(), json!(live_frames));
+                                m.insert("live_partial_frames".into(), json!(live_partial_frames));
+                                m.insert("last_live_ms".into(), json!(last_live_ms));
+                                m.insert(
+                                    "mpv_running".into(),
+                                    json!(mpv_guard.as_mut().map(|g| g.is_alive()).unwrap_or(false)),
+                                );
+                                m.insert(
+                                    "mpv_paused".into(),
+                                    json!(mpv_guard.as_ref().map(|g| g.is_paused()).unwrap_or(false)),
+                                );
+                                m.insert("mpv_error".into(), json!(mpv_error));
+                                m.insert("hue_paused".into(), json!(live_paused));
+                                m.insert("hue_frames".into(), json!(hue_frames));
+                                m.insert("last_hue_ms".into(), json!(last_hue_ms));
+                                m.insert(
+                                    "memory".into(),
+                                    json!({
+                                        "surface_bytes": surface.pixels().len(),
+                                        "tile_cache_bytes": clean_tiles.heap_bytes(),
+                                        "hue_cache_bytes": hue_cache.as_ref().map_or(0, HueBboxCache::heap_bytes),
+                                        "parked": idle_park.is_parked(),
+                                        "parks": idle_park.parks(),
+                                        "park_after_ms": park_after.map(|d| d.as_millis() as u64),
+                                    }),
+                                );
+                                m.insert("socket".into(), json!(sock.to_string_lossy()));
+                                m.insert("window".into(), json!(win));
+                                m
+                            },
+                        ) {
+                            return Some(r);
+                        }
+
+                        let mut parts = trimmed.splitn(2, ' ');
+                        let cmd = parts.next().unwrap_or("");
+                        let arg = parts.next().unwrap_or("").trim();
+                        match cmd {
+                            "PING" | "ping" => Some("PONG".into()),
+                            "QUIT" | "quit" => {
+                                let _force = arg == "force" || arg == "--force";
+                                quit_after = true;
+                                Some("ok".into())
+                            }
+                            "restart" => {
+                                let _force = arg == "force" || arg == "--force";
+                                restart_after = true;
+                                quit_after = true;
+                                Some("ok".into())
+                            }
+                            "import" => {
+                                let xfce_dir = xfce_desktop_dir();
+                                let imported = layout::import_xfdesktop_from_dir(
+                                    &xfce_dir,
+                                    &st.cfg.desktop_dir,
+                                    &paths::home_dir(),
+                                    Some(scr_w),
+                                    Some(scr_h),
+                                );
+                                if imported.is_empty() {
+                                    Some("error: no xfdesktop icon layout found".into())
+                                } else {
+                                    st.snapshot("Before xfdesktop import", None);
+                                    let mut count = 0usize;
+                                    let live_set: HashSet<String> =
+                                        st.layout.live.iter().cloned().collect();
+                                    for (id, (gx, gy)) in imported {
+                                        if live_set.contains(&id) {
+                                            let (cx, cy) = st.layout.clamp(gx, gy);
+                                            st.layout.set_pos(&id, cx, cy);
+                                            count += 1;
+                                        }
+                                    }
+                                    let _ = st.store.save(&st.layout);
+                                    need_full_redraw = true;
+                                    Some(format!("ok: imported {count} icons"))
+                                }
+                            }
+                            "reload" => {
+                                cfg_changed = true;
+                                need_rescan = true;
+                                Some("ok".into())
+                            }
+                            "refresh" => {
+                                icon_loader.clear();
+                                need_wp_reload = true;
+                                need_rescan = true;
+                                Some("ok".into())
+                            }
+                            "personalize" => {
+                                if !test_mode && !paths::in_automation() {
+                                    let _ = paths::spawn_reaped(
+                                        paths::self_command(APP)
+                                            .arg("--personalize")
+                                            .stdin(Stdio::null())
+                                            .stdout(Stdio::null())
+                                            .stderr(Stdio::null()),
+                                    );
+                                }
+                                Some("ok".into())
+                            }
+                            "icons" => {
+                                st.cfg.show_icons = match arg {
+                                    "on" => true,
+                                    "off" => false,
+                                    _ => !st.cfg.show_icons,
+                                };
+                                persist_config_key("show_icons", json!(st.cfg.show_icons));
+                                need_full_redraw = true;
+                                Some(if st.cfg.show_icons {
+                                    "shown".into()
+                                } else {
+                                    "hidden".into()
+                                })
+                            }
+                            "arrange" => {
+                                let by = if arg.is_empty() { None } else { Some(arg) };
+                                if let Some(b) = by {
+                                    if !matches!(b, "name" | "size" | "type" | "date") {
+                                        return Some("error: name, size, type or date".into());
+                                    }
+                                }
+                                st.arrange(by, by.map(|_| false));
+                                need_full_redraw = true;
+                                Some("ok".into())
+                            }
+                            "select" => {
+                                if let Ok(names) = serde_json::from_str::<Vec<String>>(arg) {
+                                    st.selected.clear();
+                                    for n in &names {
+                                        if st.by_id.contains_key(n) {
+                                            st.selected.insert(n.clone());
+                                        }
+                                    }
+                                    if let Some(first) = names.first().filter(|n| st.by_id.contains_key(*n)) {
+                                        st.current = Some(first.clone());
+                                        st.anchor = Some(first.clone());
+                                    }
+                                    need_full_redraw = true;
+                                    Some("ok".into())
+                                } else {
+                                    Some("error: bad arguments".into())
+                                }
+                            }
+                            "nextbg" => {
+                                if st.cfg.effective_wp_mode() == "slideshow" && st.slideshow.advance() {
+                                    need_wp_reload = true;
+                                    Some("ok".into())
+                                } else {
+                                    Some("error: no slideshow running".into())
+                                }
+                            }
+                            "wallpaper" => {
+                                if arg.starts_with('{') {
+                                    if let Ok(v) = serde_json::from_str::<Value>(arg) {
+                                        if let Some(img) = v.get("image").and_then(Value::as_str) {
+                                            st.cfg.wp_image = img.to_string();
+                                            st.cfg.wp_mode = if img.is_empty() {
+                                                "color".into()
+                                            } else {
+                                                "picture".into()
+                                            };
+                                            persist_config_key("wallpaper.image", json!(img));
+                                            persist_config_key("wallpaper.mode", json!(st.cfg.wp_mode));
+                                        }
+                                        if let Some(stl) = v.get("style").and_then(Value::as_str) {
+                                            if !stl.is_empty() {
+                                                st.cfg.wp_style = stl.to_string();
+                                                persist_config_key("wallpaper.style", json!(stl));
+                                            }
+                                        }
+                                        if let Some(col) = v.get("color").and_then(Value::as_str) {
+                                            if !col.is_empty() {
+                                                st.cfg.wp_color = parse_hex_rgb(col);
+                                                st.cfg.wp_color_hex = col.to_string();
+                                                persist_config_key("wallpaper.color", json!(col));
+                                            }
+                                        }
+                                        need_wp_reload = true;
+                                        Some("ok".into())
+                                    } else {
+                                        Some("error: bad arguments".into())
+                                    }
+                                } else {
+                                    let mut wp_parts = arg.split_whitespace();
+                                    if let Some(img) = wp_parts.next() {
+                                        st.cfg.wp_image = img.to_string();
+                                        st.cfg.wp_mode = "picture".into();
+                                        if let Some(stl) = wp_parts.next() {
+                                            st.cfg.wp_style = stl.to_string();
+                                        }
+                                        need_wp_reload = true;
+                                        Some("ok".into())
+                                    } else {
+                                        Some("error: missing wallpaper path".into())
+                                    }
+                                }
+                            }
+                            "hue-bench" => {
+                                live_surface_valid = false;
+                                if hue_cache.is_none() {
+                                    clean_tiles.restore_dirty(&mut surface);
+                                    clean_tiles.clear();
+                                    hue_cache = HueBboxCache::extract_from_bgra(surface.pixels(), scr_w, scr_h);
+                                }
+                                let t0 = Instant::now();
+                                let mut compute_ms = 0.0;
+                                if let Some(ref hc) = hue_cache {
+                                    hue_deg = (hue_deg + 15.0) % 360.0;
+                                    surface.clear(st.cfg.wp_color);
+                                    hc.apply_hue_to_bgra(surface.pixels_mut(), scr_w, hue_deg);
+                                    compute_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
+                                    draw_desktop_overlay(
+                                        &mut surface,
+                                        &mut st,
+                                        &mut text_engine,
+                                        &mut icon_loader,
+                                        shell_text_mode,
+                                    );
+                                    let _ = surface.present(&conn, win, gc, depth);
+                                    let _ = conn.flush();
+                                }
+                                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                                last_hue_ms = (dt * 100.0).round() / 100.0;
+                                hue_frames += 1;
+                                let bbox_px = hue_cache.as_ref().map(|h| h.w * h.h).unwrap_or(0);
+                                Some(
+                                    json!({
+                                        "ok": true,
+                                        "frame_ms": last_hue_ms,
+                                        "compute_ms": compute_ms,
+                                        "bbox_pixels": bbox_px,
+                                        "full_pixels": scr_w * scr_h,
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                            "live-bench" => {
+                                live_surface_valid = false;
+                                let scene_name = if arg.is_empty() { "aurora-silk" } else { arg };
+                                let t0 = Instant::now();
+                                live_phase += 0.12;
+                                match scene_name {
+                                    "starfield" => starfield_engine.render_bgra(
+                                        surface.pixels_mut(),
+                                        scr_w,
+                                        scr_h,
+                                        live_phase,
+                                    ),
+                                    "polyhedra" => polyhedra_engine.render_bgra(
+                                        surface.pixels_mut(),
+                                        scr_w,
+                                        scr_h,
+                                        live_phase,
+                                    ),
+                                    _ => aurora_engine.render_bgra(
+                                        surface.pixels_mut(),
+                                        scr_w,
+                                        scr_h,
+                                        live_phase,
+                                    ),
+                                }
+                                let compute_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
+                                draw_desktop_overlay(
+                                    &mut surface,
+                                    &mut st,
+                                    &mut text_engine,
+                                    &mut icon_loader,
+                                    shell_text_mode,
+                                );
+                                let _ = surface.present(&conn, win, gc, depth);
+                                let _ = conn.flush();
+                                let dt = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
+                                last_live_ms = dt;
+                                live_frames += 1;
+                                Some(
+                                    json!({
+                                        "ok": true,
+                                        "scene": scene_name,
+                                        "frame_ms": dt,
+                                        "compute_ms": compute_ms,
+                                        "width": scr_w,
+                                        "height": scr_h,
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                            "menu-shot" if test_mode => {
+                                let mut mp = arg.splitn(2, ' ');
+                                let kind = mp.next().unwrap_or("empty");
+                                if let Some(out) = mp.next().map(str::trim).filter(|s| !s.is_empty()) {
+                                    let has_clip = clipboard
+                                        .as_ref()
+                                        .map(|cm| cm.has_owner(&conn, win))
+                                        .unwrap_or(false);
+                                    let light_menu = theme::current_theme().apps_mode == ThemeMode::Light;
+                                    let m = if let Some(want_id) = kind.strip_prefix("item:") {
+                                        if let Some(&idx) = st.by_id.get(want_id) {
+                                            build_desktop_item_menu_opts(&st, &st.items[idx], has_clip, light_menu, false)
+                                        } else if let Some(it) = st.items.iter().find(|i| !i.is_special) {
+                                            build_desktop_item_menu_opts(&st, it, has_clip, light_menu, false)
+                                        } else {
+                                            build_desktop_empty_menu(&st, has_clip, &live_scene)
+                                        }
+                                    } else if kind == "item" && !st.items.is_empty() {
+                                        let target = st
+                                            .items
+                                            .iter()
+                                            .find(|i| !i.is_special)
+                                            .unwrap_or(&st.items[0]);
+                                        build_desktop_item_menu_opts(&st, target, has_clip, light_menu, false)
+                                    } else {
+                                        build_desktop_empty_menu(&st, has_clip, &live_scene)
+                                    };
+                                    if let Some(ref mut eng) = text_engine {
+                                        eng.set_mode(shell_text_mode);
+                                        match context_menu::save_menu_png_themed(
+                                            &conn,
+                                            eng,
+                                            &mut icon_loader,
+                                            &m,
+                                            None,
+                                            scale,
+                                            Some(light_menu),
+                                            Path::new(out),
+                                        ) {
+                                            Ok(()) => Some("ok".into()),
+                                            Err(e) => Some(format!("error: {e}")),
+                                        }
+                                    } else {
+                                        Some("error: no text engine".into())
+                                    }
+                                } else {
+                                    Some("error: missing path".into())
+                                }
+                            }
+                            "shot" if test_mode => {
+                                if !arg.is_empty() {
+                                    match save_surface_png(&surface, Path::new(arg)) {
+                                        Ok(()) => Some("ok".into()),
+                                        Err(e) => Some(format!("error: {e}")),
+                                    }
+                                } else {
+                                    Some("error: missing path".into())
+                                }
+                            }
+                            _ => Some("error: unknown command".into()),
+                        }
+                    });
+                }
+
+            };
+        }
+
+        // A parked desktop woken only by its IPC socket answers read-only commands (STATUS, GET,
+        // PING, KEYS) straight from the parked state: reading a whole 4K frame back from the X
+        // server costs 50-120 ms and those commands never draw. Anything else unparks first.
+        if idle_park.is_parked() {
+            loop {
+                refresh_pause!();
+                serve_ipc!();
+                let wants_work = need_full_redraw
+                    || need_lasso_redraw
+                    || need_wp_reload
+                    || need_rescan
+                    || cfg_changed
+                    || quit_after
+                    || !idle_park.is_parked()
+                    || STOP_REQUESTED.load(Ordering::Relaxed);
+                if wants_work || !parked_wait!() {
+                    break;
+                }
+            }
+            if quit_after {
+                break;
+            }
+            if idle_park.is_parked() && !idle_park.unpark(&conn, win, &mut surface) {
+                need_wp_reload = true;
+            }
+        }
 
         // Drain completed background copy/move/duplicate/template jobs without blocking X11!
         for done in bg_wake.drain() {
@@ -5794,6 +6481,10 @@ fn run_daemon(standalone: bool) -> i32 {
         if cur_thumb_gen != last_seen_thumb_gen {
             last_seen_thumb_gen = cur_thumb_gen;
             need_full_redraw = true;
+            // A thumbnail batch finished: its decode buffers are free now.
+            if !crate::icons::has_pending_thumb_work() {
+                trim_pending = true;
+            }
         }
 
         // Fire pending slow second-click rename timer
@@ -5915,6 +6606,9 @@ fn run_daemon(standalone: bool) -> i32 {
             deferred_events.push(ev);
         }
         for ev in deferred_events.drain(..) {
+            if !live_benign_event(&ev) {
+                live_surface_valid = false;
+            }
             match ev {
                 Event::Expose(e) if e.window == win => {
                     let x0 = i32::from(e.x);
@@ -6244,6 +6938,12 @@ fn run_daemon(standalone: bool) -> i32 {
                                     scr_h,
                                     live_phase,
                                 ),
+                                LiveScene::Polyhedra => polyhedra_engine.render_bgra(
+                                    surface.pixels_mut(),
+                                    scr_w,
+                                    scr_h,
+                                    live_phase,
+                                ),
                                 LiveScene::HueShift => {
                                     if let Some(ref hc) = hue_cache {
                                         hc.apply_hue_to_bgra(surface.pixels_mut(), scr_w, hue_deg);
@@ -6530,6 +7230,10 @@ fn run_daemon(standalone: bool) -> i32 {
                                         spawn_detached(&nv.to_string_lossy(), &[], Some(&paths::home_dir()));
                                     }
                                 }
+                                "gpu_tuning" if !test_mode && !paths::in_automation() => {
+                                    let (prog, args) = GPU_TUNING_LAUNCH;
+                                    spawn_detached(prog, args, Some(&paths::home_dir()));
+                                }
                                 "sort_name" => st.arrange(Some("name"), None),
                                 "sort_size" => st.arrange(Some("size"), None),
                                 "sort_type" => st.arrange(Some("type"), None),
@@ -6691,6 +7395,10 @@ fn run_daemon(standalone: bool) -> i32 {
                                     persist_config_key("wallpaper.live", json!("starfield"));
                                     cfg_changed = true;
                                 }
+                                "live_polyhedra" => {
+                                    persist_config_key("wallpaper.live", json!("polyhedra"));
+                                    cfg_changed = true;
+                                }
                                 "terminal" if !test_mode && !paths::in_automation() => {
                                     spawn_detached("nfua-terminal", &[], Some(&st.cfg.desktop_dir));
                                 }
@@ -6706,6 +7414,21 @@ fn run_daemon(standalone: bool) -> i32 {
                                     }
                                 }
                                 "personalize" => {
+                                    // Launch standalone `nfua-desktop --personalize` so the desktop
+                                    // daemon's live wallpaper loop keeps animating smoothly behind it!
+                                    let spawned_detached = if !test_mode && !paths::in_automation() {
+                                        paths::spawn_reaped(
+                                            paths::self_command(APP)
+                                                .arg("--personalize")
+                                                .stdin(Stdio::null())
+                                                .stdout(Stdio::null())
+                                                .stderr(Stdio::null()),
+                                        )
+                                        .is_ok()
+                                    } else {
+                                        false
+                                    };
+                                    if !spawned_detached {
                                     if let Some(ref mut eng) = text_engine {
                                         eng.set_mode(shell_text_mode);
                                         let mut on_ev = |ev: personalize::PersonalizeEvent,
@@ -6738,6 +7461,14 @@ fn run_daemon(standalone: bool) -> i32 {
                                                         }
                                                         LiveScene::Starfield => {
                                                             starfield_engine.render_bgra(
+                                                                surface.pixels_mut(),
+                                                                scr_w,
+                                                                scr_h,
+                                                                live_phase,
+                                                            );
+                                                        }
+                                                        LiveScene::Polyhedra => {
+                                                            polyhedra_engine.render_bgra(
                                                                 surface.pixels_mut(),
                                                                 scr_w,
                                                                 scr_h,
@@ -6841,6 +7572,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                         cfg_changed = true;
                                         need_wp_reload = true;
                                         need_rescan = true;
+                                    }
                                     }
                                 }
                                 "open_settings" if !test_mode && !paths::in_automation() => {
@@ -7875,422 +8607,15 @@ fn run_daemon(standalone: bool) -> i32 {
 
         // Refresh live pause status before answering socket commands so STATUS is always current!
         // Not during a rubber band over a still wallpaper: asking every window costs more than the frame.
+        // Only when a command is actually waiting: the per-frame check runs on the throttled path.
         let band_only = need_lasso_redraw && !need_full_redraw && matches!(live_scene, LiveScene::Off);
-        if !band_only {
-            pause_reason = detect_pause_reason(
-                &conn,
-                root,
-                win,
-                &atoms,
-                scr_w as i32,
-                scr_h as i32,
-                st.cfg.pause_on_covered,
-                st.cfg.pause_on_battery,
-            );
-            let pre_paused = pause_reason.is_some();
-            if pre_paused != live_paused {
-                live_paused = pre_paused;
-                if let Some(ref mut g) = mpv_guard {
-                    g.set_paused(live_paused);
-                }
-            }
+        let ipc_waiting = fd_readable(sfd) || server.as_ref().is_some_and(|srv| !srv.client_fds().is_empty());
+        if !band_only && ipc_waiting {
+            refresh_pause!();
         }
 
         // Socket commands
-        let mut quit_after = false;
-        if let Some(ref mut srv) = server {
-            let _ = srv.poll_once(|line, _peer| {
-                let trimmed = line.trim();
-                if let Some(r) = cli::serve_hook(
-                    trimmed,
-                    &keys,
-                    || keys.effective(&config::read(&config_path())),
-                    |k, v| {
-                        let mut root_map = config::read(&config_path());
-                        config::set_in(&mut root_map, k, v);
-                        config::atomic_write_json(&config_path(), &root_map)
-                            .map_err(|e| e.to_string())?;
-                        cfg_changed = true;
-                        Ok(())
-                    },
-                    || {
-                        let items_json = st.status_items_json(text_engine.as_mut());
-                        let mut m = Map::new();
-                        m.insert("items".into(), items_json);
-                        m.insert("item_count".into(), json!(st.items.len()));
-                        let mut sel_vec: Vec<String> = st.selected.iter().cloned().collect();
-                        sel_vec.sort();
-                        m.insert("selected".into(), json!(sel_vec));
-                        m.insert("current".into(), json!(st.current));
-                        m.insert("icons_shown".into(), json!(st.cfg.show_icons));
-                        m.insert("show_icons".into(), json!(st.cfg.show_icons));
-                        m.insert("icon_size".into(), json!(st.cfg.icon_size));
-                        m.insert(
-                            "grid".into(),
-                            json!({
-                                "cols": st.layout.cols,
-                                "rows": st.layout.rows,
-                                "cell": [st.cw, st.ch],
-                                "key": st.layout.key,
-                                "area": [st.area.x, st.area.y, st.area.w, st.area.h],
-                            }),
-                        );
-                        m.insert("scale".into(), json!(scale));
-                        m.insert("editing".into(), json!(st.rename.is_some()));
-                        m.insert("auto_arrange".into(), json!(st.cfg.auto_arrange));
-                        m.insert("align_to_grid".into(), json!(st.cfg.align_to_grid));
-                        m.insert("sort".into(), json!([st.cfg.sort_by, st.cfg.sort_desc]));
-                        m.insert(
-                            "wallpaper".into(),
-                            json!({
-                                "mode": st.cfg.wp_mode,
-                                "mode_in_force": st.cfg.effective_wp_mode(),
-                                "style": st.cfg.wp_style,
-                                "image": st.cfg.wp_image,
-                                "shown": st.effective_wallpaper_image(),
-                                "color": st.cfg.wp_color_hex,
-                                "loaded": wp_loaded,
-                            }),
-                        );
-                        m.insert("wallpaper_image".into(), json!(st.cfg.wp_image));
-                        m.insert("wallpaper_hue_shift".into(), json!(st.cfg.hue_shift));
-                        m.insert("live_mode".into(), json!(live_scene.label()));
-                        m.insert("live_fps".into(), json!(st.cfg.live_fps));
-                        m.insert("live_paused".into(), json!(live_paused));
-                        m.insert("pause_reason".into(), json!(pause_reason));
-                        m.insert("pause_on_covered".into(), json!(st.cfg.pause_on_covered));
-                        m.insert("thumbnails".into(), json!(st.cfg.thumbnails));
-                        m.insert("drop_text".into(), json!(st.cfg.drop_text));
-                        m.insert("live_frames".into(), json!(live_frames));
-                        m.insert("last_live_ms".into(), json!(last_live_ms));
-                        m.insert(
-                            "mpv_running".into(),
-                            json!(mpv_guard.as_mut().map(|g| g.is_alive()).unwrap_or(false)),
-                        );
-                        m.insert(
-                            "mpv_paused".into(),
-                            json!(mpv_guard.as_ref().map(|g| g.is_paused()).unwrap_or(false)),
-                        );
-                        m.insert("mpv_error".into(), json!(mpv_error));
-                        m.insert("hue_paused".into(), json!(live_paused));
-                        m.insert("hue_frames".into(), json!(hue_frames));
-                        m.insert("last_hue_ms".into(), json!(last_hue_ms));
-                        m.insert("socket".into(), json!(sock.to_string_lossy()));
-                        m.insert("window".into(), json!(win));
-                        m
-                    },
-                ) {
-                    return Some(r);
-                }
-
-                let mut parts = trimmed.splitn(2, ' ');
-                let cmd = parts.next().unwrap_or("");
-                let arg = parts.next().unwrap_or("").trim();
-                match cmd {
-                    "PING" | "ping" => Some("PONG".into()),
-                    "QUIT" | "quit" => {
-                        let _force = arg == "force" || arg == "--force";
-                        quit_after = true;
-                        Some("ok".into())
-                    }
-                    "restart" => {
-                        let _force = arg == "force" || arg == "--force";
-                        restart_after = true;
-                        quit_after = true;
-                        Some("ok".into())
-                    }
-                    "import" => {
-                        let xfce_dir = xfce_desktop_dir();
-                        let imported = layout::import_xfdesktop_from_dir(
-                            &xfce_dir,
-                            &st.cfg.desktop_dir,
-                            &paths::home_dir(),
-                            Some(scr_w),
-                            Some(scr_h),
-                        );
-                        if imported.is_empty() {
-                            Some("error: no xfdesktop icon layout found".into())
-                        } else {
-                            st.snapshot("Before xfdesktop import", None);
-                            let mut count = 0usize;
-                            let live_set: HashSet<String> =
-                                st.layout.live.iter().cloned().collect();
-                            for (id, (gx, gy)) in imported {
-                                if live_set.contains(&id) {
-                                    let (cx, cy) = st.layout.clamp(gx, gy);
-                                    st.layout.set_pos(&id, cx, cy);
-                                    count += 1;
-                                }
-                            }
-                            let _ = st.store.save(&st.layout);
-                            need_full_redraw = true;
-                            Some(format!("ok: imported {count} icons"))
-                        }
-                    }
-                    "reload" => {
-                        cfg_changed = true;
-                        need_rescan = true;
-                        Some("ok".into())
-                    }
-                    "refresh" => {
-                        icon_loader.clear();
-                        need_wp_reload = true;
-                        need_rescan = true;
-                        Some("ok".into())
-                    }
-                    "personalize" => {
-                        if !test_mode && !paths::in_automation() {
-                            let _ = paths::spawn_reaped(
-                                paths::self_command(APP)
-                                    .arg("--personalize")
-                                    .stdin(Stdio::null())
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null()),
-                            );
-                        }
-                        Some("ok".into())
-                    }
-                    "icons" => {
-                        st.cfg.show_icons = match arg {
-                            "on" => true,
-                            "off" => false,
-                            _ => !st.cfg.show_icons,
-                        };
-                        persist_config_key("show_icons", json!(st.cfg.show_icons));
-                        need_full_redraw = true;
-                        Some(if st.cfg.show_icons {
-                            "shown".into()
-                        } else {
-                            "hidden".into()
-                        })
-                    }
-                    "arrange" => {
-                        let by = if arg.is_empty() { None } else { Some(arg) };
-                        if let Some(b) = by {
-                            if !matches!(b, "name" | "size" | "type" | "date") {
-                                return Some("error: name, size, type or date".into());
-                            }
-                        }
-                        st.arrange(by, by.map(|_| false));
-                        need_full_redraw = true;
-                        Some("ok".into())
-                    }
-                    "select" => {
-                        if let Ok(names) = serde_json::from_str::<Vec<String>>(arg) {
-                            st.selected.clear();
-                            for n in &names {
-                                if st.by_id.contains_key(n) {
-                                    st.selected.insert(n.clone());
-                                }
-                            }
-                            if let Some(first) = names.first().filter(|n| st.by_id.contains_key(*n)) {
-                                st.current = Some(first.clone());
-                                st.anchor = Some(first.clone());
-                            }
-                            need_full_redraw = true;
-                            Some("ok".into())
-                        } else {
-                            Some("error: bad arguments".into())
-                        }
-                    }
-                    "nextbg" => {
-                        if st.cfg.effective_wp_mode() == "slideshow" && st.slideshow.advance() {
-                            need_wp_reload = true;
-                            Some("ok".into())
-                        } else {
-                            Some("error: no slideshow running".into())
-                        }
-                    }
-                    "wallpaper" => {
-                        if arg.starts_with('{') {
-                            if let Ok(v) = serde_json::from_str::<Value>(arg) {
-                                if let Some(img) = v.get("image").and_then(Value::as_str) {
-                                    st.cfg.wp_image = img.to_string();
-                                    st.cfg.wp_mode = if img.is_empty() {
-                                        "color".into()
-                                    } else {
-                                        "picture".into()
-                                    };
-                                    persist_config_key("wallpaper.image", json!(img));
-                                    persist_config_key("wallpaper.mode", json!(st.cfg.wp_mode));
-                                }
-                                if let Some(stl) = v.get("style").and_then(Value::as_str) {
-                                    if !stl.is_empty() {
-                                        st.cfg.wp_style = stl.to_string();
-                                        persist_config_key("wallpaper.style", json!(stl));
-                                    }
-                                }
-                                if let Some(col) = v.get("color").and_then(Value::as_str) {
-                                    if !col.is_empty() {
-                                        st.cfg.wp_color = parse_hex_rgb(col);
-                                        st.cfg.wp_color_hex = col.to_string();
-                                        persist_config_key("wallpaper.color", json!(col));
-                                    }
-                                }
-                                need_wp_reload = true;
-                                Some("ok".into())
-                            } else {
-                                Some("error: bad arguments".into())
-                            }
-                        } else {
-                            let mut wp_parts = arg.split_whitespace();
-                            if let Some(img) = wp_parts.next() {
-                                st.cfg.wp_image = img.to_string();
-                                st.cfg.wp_mode = "picture".into();
-                                if let Some(stl) = wp_parts.next() {
-                                    st.cfg.wp_style = stl.to_string();
-                                }
-                                need_wp_reload = true;
-                                Some("ok".into())
-                            } else {
-                                Some("error: missing wallpaper path".into())
-                            }
-                        }
-                    }
-                    "hue-bench" => {
-                        if hue_cache.is_none() {
-                            clean_tiles.restore_dirty(&mut surface);
-                            clean_tiles.clear();
-                            hue_cache = HueBboxCache::extract_from_bgra(surface.pixels(), scr_w, scr_h);
-                        }
-                        let t0 = Instant::now();
-                        let mut compute_ms = 0.0;
-                        if let Some(ref hc) = hue_cache {
-                            hue_deg = (hue_deg + 15.0) % 360.0;
-                            surface.clear(st.cfg.wp_color);
-                            hc.apply_hue_to_bgra(surface.pixels_mut(), scr_w, hue_deg);
-                            compute_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
-                            draw_desktop_overlay(
-                                &mut surface,
-                                &mut st,
-                                &mut text_engine,
-                                &mut icon_loader,
-                                shell_text_mode,
-                            );
-                            let _ = surface.present(&conn, win, gc, depth);
-                            let _ = conn.flush();
-                        }
-                        let dt = t0.elapsed().as_secs_f64() * 1000.0;
-                        last_hue_ms = (dt * 100.0).round() / 100.0;
-                        hue_frames += 1;
-                        let bbox_px = hue_cache.as_ref().map(|h| h.w * h.h).unwrap_or(0);
-                        Some(
-                            json!({
-                                "ok": true,
-                                "frame_ms": last_hue_ms,
-                                "compute_ms": compute_ms,
-                                "bbox_pixels": bbox_px,
-                                "full_pixels": scr_w * scr_h,
-                            })
-                            .to_string(),
-                        )
-                    }
-                    "live-bench" => {
-                        let scene_name = if arg.is_empty() { "aurora-silk" } else { arg };
-                        let t0 = Instant::now();
-                        live_phase += 0.12;
-                        match scene_name {
-                            "starfield" => starfield_engine.render_bgra(
-                                surface.pixels_mut(),
-                                scr_w,
-                                scr_h,
-                                live_phase,
-                            ),
-                            _ => aurora_engine.render_bgra(
-                                surface.pixels_mut(),
-                                scr_w,
-                                scr_h,
-                                live_phase,
-                            ),
-                        }
-                        let compute_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
-                        draw_desktop_overlay(
-                            &mut surface,
-                            &mut st,
-                            &mut text_engine,
-                            &mut icon_loader,
-                            shell_text_mode,
-                        );
-                        let _ = surface.present(&conn, win, gc, depth);
-                        let _ = conn.flush();
-                        let dt = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
-                        last_live_ms = dt;
-                        live_frames += 1;
-                        Some(
-                            json!({
-                                "ok": true,
-                                "scene": scene_name,
-                                "frame_ms": dt,
-                                "compute_ms": compute_ms,
-                                "width": scr_w,
-                                "height": scr_h,
-                            })
-                            .to_string(),
-                        )
-                    }
-                    "menu-shot" if test_mode => {
-                        let mut mp = arg.splitn(2, ' ');
-                        let kind = mp.next().unwrap_or("empty");
-                        if let Some(out) = mp.next().map(str::trim).filter(|s| !s.is_empty()) {
-                            let has_clip = clipboard
-                                .as_ref()
-                                .map(|cm| cm.has_owner(&conn, win))
-                                .unwrap_or(false);
-                            let light_menu = theme::current_theme().apps_mode == ThemeMode::Light;
-                            let m = if let Some(want_id) = kind.strip_prefix("item:") {
-                                if let Some(&idx) = st.by_id.get(want_id) {
-                                    build_desktop_item_menu_opts(&st, &st.items[idx], has_clip, light_menu, false)
-                                } else if let Some(it) = st.items.iter().find(|i| !i.is_special) {
-                                    build_desktop_item_menu_opts(&st, it, has_clip, light_menu, false)
-                                } else {
-                                    build_desktop_empty_menu(&st, has_clip, &live_scene)
-                                }
-                            } else if kind == "item" && !st.items.is_empty() {
-                                let target = st
-                                    .items
-                                    .iter()
-                                    .find(|i| !i.is_special)
-                                    .unwrap_or(&st.items[0]);
-                                build_desktop_item_menu_opts(&st, target, has_clip, light_menu, false)
-                            } else {
-                                build_desktop_empty_menu(&st, has_clip, &live_scene)
-                            };
-                            if let Some(ref mut eng) = text_engine {
-                                eng.set_mode(shell_text_mode);
-                                match context_menu::save_menu_png_themed(
-                                    &conn,
-                                    eng,
-                                    &mut icon_loader,
-                                    &m,
-                                    None,
-                                    scale,
-                                    Some(light_menu),
-                                    Path::new(out),
-                                ) {
-                                    Ok(()) => Some("ok".into()),
-                                    Err(e) => Some(format!("error: {e}")),
-                                }
-                            } else {
-                                Some("error: no text engine".into())
-                            }
-                        } else {
-                            Some("error: missing path".into())
-                        }
-                    }
-                    "shot" if test_mode => {
-                        if !arg.is_empty() {
-                            match save_surface_png(&surface, Path::new(arg)) {
-                                Ok(()) => Some("ok".into()),
-                                Err(e) => Some(format!("error: {e}")),
-                            }
-                        } else {
-                            Some("error: missing path".into())
-                        }
-                    }
-                    _ => Some("error: unknown command".into()),
-                }
-            });
-        }
+        serve_ipc!();
 
         if quit_after {
             break;
@@ -8344,6 +8669,10 @@ fn run_daemon(standalone: bool) -> i32 {
             }
             st.label_cache.clear();
             live_scene = LiveScene::parse(&st.cfg.live_mode, &st.cfg.hue_shift);
+            live_surface_valid = false;
+            if live_scene != old_live {
+                adaptive_fps.reset();
+            }
             if st.cfg.wp_image != old_img
                 || st.cfg.wp_style != old_style
                 || st.cfg.wp_color != old_col
@@ -8382,7 +8711,7 @@ fn run_daemon(standalone: bool) -> i32 {
                         hue_cache = None;
                         need_wp_reload = true;
                     }
-                    LiveScene::AuroraSilk | LiveScene::Starfield => {
+                    LiveScene::AuroraSilk | LiveScene::Starfield | LiveScene::Polyhedra => {
                         hue_cache = None;
                     }
                 }
@@ -8422,28 +8751,8 @@ fn run_daemon(standalone: bool) -> i32 {
             } else {
                 None
             };
+            trim_pending = true;
             need_full_redraw = true;
-        }
-
-        // Re-check coverage + Game Mode + LockWatch + battery auto-pause contract!
-        if !band_only {
-            pause_reason = detect_pause_reason(
-                &conn,
-                root,
-                win,
-                &atoms,
-                scr_w as i32,
-                scr_h as i32,
-                st.cfg.pause_on_covered,
-                st.cfg.pause_on_battery,
-            );
-            let next_paused = pause_reason.is_some();
-            if next_paused != live_paused {
-                live_paused = next_paused;
-                if let Some(ref mut g) = mpv_guard {
-                    g.set_paused(live_paused);
-                }
-            }
         }
 
         // Only the rubber band moved: repaint what it changed. Moving wallpapers draw every frame whole.
@@ -8470,74 +8779,131 @@ fn run_daemon(standalone: bool) -> i32 {
             drag_pause_until = None;
         }
 
-        // Throttled auto-pause recheck (at most once per 350 ms, deferred while actively dragging
-        // so synchronous X11 queries never stall 160 Hz window drags!)
-        if need_pause_recheck && !drag_active && last_pause_check.elapsed() >= Duration::from_millis(350) {
+        // Auto-pause recheck: event-driven (window / property events, at most once per 350 ms)
+        // plus a 1.5 s heartbeat for Game Mode / lock / battery state on any wake-up. Deferred
+        // while actively dragging so X11 queries never stall 160 Hz window drags!
+        let since_check = last_pause_check.elapsed();
+        let event_due = need_pause_recheck && since_check >= Duration::from_millis(350);
+        let heartbeat_due = !band_only && since_check >= Duration::from_millis(1500);
+        if (event_due || heartbeat_due) && !drag_active {
             need_pause_recheck = false;
-            last_pause_check = Instant::now();
-            pause_reason = detect_pause_reason(
-                &conn,
-                root,
-                win,
-                &atoms,
-                scr_w as i32,
-                scr_h as i32,
-                st.cfg.pause_on_covered,
-                st.cfg.pause_on_battery,
-            );
-            live_paused = pause_reason.is_some();
-            if let Some(ref mut g) = mpv_guard {
-                g.set_paused(live_paused);
-            }
+            refresh_pause!();
         }
 
         let mut presented_this_iter = false;
 
-        // Procedural Live Wallpaper tick (`aurora-silk` / `starfield`) — keeps animating smoothly
-        // even during window drags (capped to <= 60 FPS during active drag + partial-rect Expose blits!)
-        if matches!(live_scene, LiveScene::AuroraSilk | LiveScene::Starfield) && !live_paused {
-            let base_fps = st.cfg.live_fps.clamp(1, 240) as u64;
-            let fps = if drag_active { base_fps.min(60) } else { base_fps };
+        // Procedural Live Wallpaper tick (`aurora-silk` / `starfield` / `polyhedra`) — keeps animating
+        // smoothly even during window drags (capped to <= 60 FPS during active drag + partial-rect Expose blits!)
+        if matches!(live_scene, LiveScene::AuroraSilk | LiveScene::Starfield | LiveScene::Polyhedra) && !live_paused {
+            let base_fps = st.cfg.live_fps.clamp(1, 240);
+            let eff_fps = adaptive_fps.fps(base_fps) as u64;
+            let fps = if drag_active { eff_fps.min(60) } else { eff_fps };
             let frame_interval = Duration::from_micros(1_000_000 / fps);
             if last_live_tick.elapsed() >= frame_interval || need_full_redraw {
                 let dt_s = last_live_tick.elapsed().as_secs_f32().min(0.25);
                 last_live_tick = Instant::now();
                 live_phase = (live_phase + dt_s * 0.45) % 1000.0;
-                let t0 = Instant::now();
-                sparse_overlay.ensure_built(
-                    &mut surface,
-                    &mut st,
-                    &mut text_engine,
-                    &mut icon_loader,
-                    shell_text_mode,
-                );
-                match live_scene {
-                    LiveScene::AuroraSilk => {
-                        aurora_engine.render_bgra(surface.pixels_mut(), scr_w, scr_h, live_phase);
-                    }
-                    LiveScene::Starfield => {
-                        starfield_engine.render_bgra(surface.pixels_mut(), scr_w, scr_h, live_phase);
-                    }
-                    _ => {}
+                // Wait for Xorg to finish reading the previous frame's SHM pixels right BEFORE we
+                // overwrite `surface` (pipelined with inter-frame sleep, preventing 1-frame icon
+                // flicker without stalling right after `present_rect`!).
+                if pending_shm_sync {
+                    let _ = conn.sync();
+                    pending_shm_sync = false;
                 }
-                sparse_overlay.composite_into(surface.pixels_mut());
-                draw_desktop_dynamic_overlay(
+                let t0 = Instant::now();
+                let rebuilt = sparse_overlay.ensure_built(
                     &mut surface,
                     &mut st,
                     &mut text_engine,
                     &mut icon_loader,
                     shell_text_mode,
-                    true,
                 );
-                let _ = surface.present(&conn, win, gc, depth);
+                let dyn_overlay = dynamic_overlay_active(&st);
+                // Redraw only what moved when the backbuffer still holds the previous live frame.
+                let incremental =
+                    live_surface_valid && !need_full_redraw && !rebuilt && !dyn_overlay && !prev_dyn_overlay;
+                let dirty = match live_scene {
+                    LiveScene::AuroraSilk => {
+                        aurora_engine.render_bgra_dirty(surface.pixels_mut(), scr_w, scr_h, live_phase, incremental)
+                    }
+                    LiveScene::Polyhedra => {
+                        polyhedra_engine.render_bgra_dirty(surface.pixels_mut(), scr_w, scr_h, live_phase, incremental)
+                    }
+                    _ => starfield_engine.render_bgra_dirty(surface.pixels_mut(), scr_w, scr_h, live_phase, incremental),
+                };
+                if dirty != LiveDirty::Full {
+                    live_partial_frames += 1;
+                }
+                let full_presented = live_present_is_full(&dirty, surface.uses_shm());
+                match dirty {
+                    LiveDirty::Band { y0, y1 } => {
+                        sparse_overlay.composite_rows(surface.pixels_mut(), y0, y1);
+                        let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        if surface.uses_shm() {
+                            let _ = surface.present_rect(&conn, win, gc, depth, 0, y0 as i32, scr_w as i32, (y1 - y0) as i32);
+                            pending_shm_sync = true;
+                        } else {
+                            let _ = surface.present(&conn, win, gc, depth);
+                        }
+                        if !rebuilt {
+                            adaptive_fps.record(cpu_ms as f32, base_fps);
+                        }
+                    }
+                    LiveDirty::Rects(rects) => {
+                        for &r in &rects {
+                            sparse_overlay.composite_rect(surface.pixels_mut(), r);
+                        }
+                        let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        if surface.uses_shm() {
+                            // Composite per star (tight), but upload in <= 16 strips: hundreds of
+                            // tiny XShmPutImage requests per frame cost Xorg far more than the bytes.
+                            let strips = coalesce_present_strips(&rects, scr_h, MAX_PRESENT_STRIPS);
+                            for r in &strips {
+                                let _ = surface.present_rect(&conn, win, gc, depth, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+                            }
+                            if !strips.is_empty() {
+                                pending_shm_sync = true;
+                            }
+                        } else if !rects.is_empty() {
+                            let _ = surface.present(&conn, win, gc, depth);
+                        }
+                        if !rebuilt {
+                            adaptive_fps.record(cpu_ms as f32, base_fps);
+                        }
+                    }
+                    LiveDirty::Full => {
+                        sparse_overlay.composite_into(surface.pixels_mut());
+                        draw_desktop_dynamic_overlay(
+                            &mut surface,
+                            &mut st,
+                            &mut text_engine,
+                            &mut icon_loader,
+                            shell_text_mode,
+                            true,
+                        );
+                        let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let _ = surface.present(&conn, win, gc, depth);
+                        if !rebuilt {
+                            adaptive_fps.record(cpu_ms as f32, base_fps);
+                        }
+                    }
+                }
                 let _ = conn.flush();
-                last_live_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
+                let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                last_live_ms = (frame_ms * 100.0).round() / 100.0;
                 live_frames += 1;
+                live_surface_valid = true;
+                prev_dyn_overlay = dyn_overlay;
                 need_full_redraw = false;
-                presented_this_iter = true;
+                // Partial strip presents leave the rest of any Expose area unpainted: let the
+                // `expose_bbox` blit below repaint it from the finished surface.
+                if live_pass_covers_expose(full_presented) {
+                    presented_this_iter = true;
+                }
             }
-        } else {
+        } else if live_paused || !matches!(live_scene, LiveScene::HueShift) {
             sparse_overlay.clear_ram();
+            live_surface_valid = false;
         }
 
         // R18 Slow Ambient Hue-Shift tick
@@ -8556,15 +8922,36 @@ fn run_daemon(standalone: bool) -> i32 {
                     if let Some(ref hc) = hue_cache {
                         let t0 = Instant::now();
                         hue_deg = (hue_deg + step_deg) % 360.0;
-                        surface.clear(st.cfg.wp_color);
+                        // Idle desktop: reuse the cached icon overlay instead of drawing every icon
+                        // and label again. Hover / drag / rename / rubber band: the exact old path.
+                        let use_cache = !dynamic_overlay_active(&st);
+                        if use_cache {
+                            // A rebuild draws on the surface; the hue pass below repaints all of it.
+                            sparse_overlay.ensure_built(
+                                &mut surface,
+                                &mut st,
+                                &mut text_engine,
+                                &mut icon_loader,
+                                shell_text_mode,
+                            );
+                        }
+                        let fills_screen = hc.x0 == 0 && hc.y0 == 0 && hc.w == scr_w && hc.h == scr_h;
+                        if !fills_screen {
+                            surface.clear(st.cfg.wp_color);
+                        }
                         hc.apply_hue_to_bgra(surface.pixels_mut(), scr_w, hue_deg);
-                        draw_desktop_overlay(
-                            &mut surface,
-                            &mut st,
-                            &mut text_engine,
-                            &mut icon_loader,
-                            shell_text_mode,
-                        );
+                        if use_cache {
+                            sparse_overlay.composite_into(surface.pixels_mut());
+                        } else {
+                            draw_desktop_overlay(
+                                &mut surface,
+                                &mut st,
+                                &mut text_engine,
+                                &mut icon_loader,
+                                shell_text_mode,
+                            );
+                        }
+                        live_surface_valid = false;
                         let _ = surface.present(&conn, win, gc, depth);
                         let _ = conn.flush();
                         last_hue_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
@@ -8578,6 +8965,10 @@ fn run_daemon(standalone: bool) -> i32 {
         }
 
         if need_full_redraw {
+            if pending_shm_sync {
+                let _ = conn.sync();
+                pending_shm_sync = false;
+            }
             if !need_wp_reload {
                 let img = st.effective_wallpaper_image();
                 match live_scene {
@@ -8588,6 +8979,10 @@ fn run_daemon(standalone: bool) -> i32 {
                     LiveScene::Starfield => {
                         clean_tiles.clear();
                         starfield_engine.render_bgra(surface.pixels_mut(), scr_w, scr_h, live_phase);
+                    }
+                    LiveScene::Polyhedra => {
+                        clean_tiles.clear();
+                        polyhedra_engine.render_bgra(surface.pixels_mut(), scr_w, scr_h, live_phase);
                     }
                     LiveScene::HueShift => {
                         clean_tiles.clear();
@@ -8614,6 +9009,10 @@ fn run_daemon(standalone: bool) -> i32 {
             }
             if matches!(live_scene, LiveScene::Off | LiveScene::Video(_)) {
                 clean_tiles.mark_overlay_regions(&surface, &mut st, &mut text_engine);
+                // Tiles an old rubber band or a moved icon left behind: give them back.
+                if st.lasso.is_none() && clean_tiles.retain_dirty() >= TRIM_AFTER_FREED {
+                    trim_pending = true;
+                }
             }
             // The band goes on last, over a desktop the following frames can restore.
             let band = st.lasso.take();
@@ -8626,6 +9025,7 @@ fn run_daemon(standalone: bool) -> i32 {
             );
             st.lasso = band;
             lasso_layer.restart(&mut surface, &st, matches!(live_scene, LiveScene::Off));
+            live_surface_valid = false;
             let _ = surface.present(&conn, win, gc, depth);
             let _ = conn.flush();
             presented_this_iter = true;
@@ -8642,9 +9042,9 @@ fn run_daemon(standalone: bool) -> i32 {
             if need_pause_recheck { 120 } else { -1 }
         } else {
             match live_scene {
-                LiveScene::AuroraSilk | LiveScene::Starfield => {
-                    let base_fps = st.cfg.live_fps.clamp(1, 240) as u64;
-                    let fps = if drag_active { base_fps.min(60) } else { base_fps };
+                LiveScene::AuroraSilk | LiveScene::Starfield | LiveScene::Polyhedra => {
+                    let eff_fps = adaptive_fps.fps(st.cfg.live_fps.clamp(1, 240)) as u64;
+                    let fps = if drag_active { eff_fps.min(60) } else { eff_fps };
                     let interval = Duration::from_micros(1_000_000 / fps);
                     let rem = interval.saturating_sub(last_live_tick.elapsed());
                     (rem.as_millis() as i32).clamp(1, 1000)
@@ -8700,35 +9100,29 @@ fn run_daemon(standalone: bool) -> i32 {
             continue;
         }
 
-        let mut pfds = [
-            libc::pollfd {
-                fd: xfd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: sfd,
-                events: if sfd >= 0 { libc::POLLIN } else { 0 },
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: ifd,
-                events: if ifd >= 0 { libc::POLLIN } else { 0 },
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: dfd,
-                events: if dfd >= 0 { libc::POLLIN } else { 0 },
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wfd,
-                events: if wfd >= 0 { libc::POLLIN } else { 0 },
-                revents: 0,
-            },
-        ];
-        unsafe {
-            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+        let mut pfds = build_pollfds!();
+        if std::mem::take(&mut trim_pending) {
+            shm_surface::trim_heap();
+        }
+        // A still desktop waits `park_after` first: if nothing comes, its frame moves into an X
+        // pixmap and the 4K backbuffer goes back to the OS until something needs drawing.
+        let park_wait = match park_after {
+            Some(d) if timeout_ms < 0 && matches!(live_scene, LiveScene::Off) && surface.is_allocated() => {
+                Some(d.as_millis().min(i32::MAX as u128) as i32)
+            }
+            _ => None,
+        };
+        let ready = unsafe {
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, park_wait.unwrap_or(timeout_ms))
+        };
+        if park_wait.is_some() && ready == 0 && idle_park.park(&conn, win, gc, depth, &mut surface) {
+            // Woken only by IPC: stay parked, the next iteration answers it from the parked state.
+            if parked_wait!() {
+                continue;
+            }
+            if !idle_park.unpark(&conn, win, &mut surface) {
+                repaint_after_unpark = true;
+            }
         }
     }
 
@@ -9197,6 +9591,22 @@ fn __nfua_orig_main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn partial_live_presents_never_suppress_expose() {
+        let rects = vec![DirtyRect { x0: 0, y0: 0, x1: 10, y1: 10 }];
+        // SHM partial uploads (strips only) must leave the Expose blit active.
+        assert!(!live_pass_covers_expose(live_present_is_full(&LiveDirty::Band { y0: 0, y1: 40 }, true)));
+        assert!(!live_pass_covers_expose(live_present_is_full(&LiveDirty::Rects(rects.clone()), true)));
+        // Nothing presented at all.
+        assert!(!live_pass_covers_expose(live_present_is_full(&LiveDirty::Rects(Vec::new()), true)));
+        assert!(!live_pass_covers_expose(live_present_is_full(&LiveDirty::Rects(Vec::new()), false)));
+        // Whole-screen uploads cover any Expose area.
+        assert!(live_pass_covers_expose(live_present_is_full(&LiveDirty::Full, true)));
+        assert!(live_pass_covers_expose(live_present_is_full(&LiveDirty::Full, false)));
+        assert!(live_pass_covers_expose(live_present_is_full(&LiveDirty::Band { y0: 0, y1: 40 }, false)));
+        assert!(live_pass_covers_expose(live_present_is_full(&LiveDirty::Rects(rects), false)));
+    }
+
     pub(crate) fn make_test_desktop_state(dir: &Path) -> DesktopState {
         let mut cfg = load_config();
         cfg.desktop_dir = dir.to_path_buf();
@@ -9279,6 +9689,7 @@ mod tests {
             "Open in Terminal",
             "Arrange this menu...",
             "Graphics Driver Settings",
+            "GPU Tuning",
             "New",
             "Display settings",
             "Personalize",
@@ -9307,6 +9718,11 @@ mod tests {
             !labels2.iter().any(|l| l == "Graphics Driver Settings"),
             "driver settings entry should be omitted when its tool is absent"
         );
+        let p_gpu2 = labels2.iter().position(|l| l == "GPU Tuning").unwrap_or_else(|| {
+            panic!("GPU Tuning must stay in the menu without a vendor driver tool: {labels2:?}")
+        });
+        let p_disp2 = labels2.iter().position(|l| l == "Display settings").unwrap();
+        assert!(p_gpu2 < p_disp2, "GPU Tuning should sit above Display settings: {labels2:?}");
         for it in &menu2 {
             if let MenuItem::Action { id, enabled, .. } = it {
                 if id == "undo" {
@@ -9314,6 +9730,54 @@ mod tests {
                 }
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn action_index(items: &[MenuItem], want: &str) -> Option<usize> {
+        items
+            .iter()
+            .position(|it| matches!(it, MenuItem::Action { id, .. } if id == want))
+    }
+
+    #[test]
+    fn test_desktop_bg_menu_gpu_tuning_with_and_without_driver_tool() {
+        let dir = PathBuf::from(format!("/tmp/nfua-desktop-test-gputune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let st = make_test_desktop_state(&dir);
+
+        // With the vendor driver tool: GPU Tuning sits right after it in one block.
+        let with_tool = build_desktop_empty_menu_opts(&st, false, &LiveScene::Off, true, false);
+        let p_drv = action_index(&with_tool, "gpu_driver_settings").expect("driver tool entry");
+        let p_gpu = action_index(&with_tool, "gpu_tuning").expect("GPU Tuning with driver tool");
+        assert_eq!(p_gpu, p_drv + 1, "GPU Tuning must follow Graphics Driver Settings");
+        assert!(matches!(with_tool[p_drv - 1], MenuItem::Separator));
+        assert!(matches!(with_tool[p_gpu + 1], MenuItem::Separator));
+
+        // Without it (other GPU vendors): GPU Tuning keeps its own separator block.
+        let no_tool = build_desktop_empty_menu_opts(&st, false, &LiveScene::Off, false, false);
+        assert!(action_index(&no_tool, "gpu_driver_settings").is_none());
+        let p_gpu = action_index(&no_tool, "gpu_tuning").expect("GPU Tuning without driver tool");
+        assert!(matches!(no_tool[p_gpu - 1], MenuItem::Separator));
+        assert!(matches!(no_tool[p_gpu + 1], MenuItem::Separator));
+        assert!(p_gpu < action_index(&no_tool, "display").unwrap());
+
+        for menu in [&with_tool, &no_tool] {
+            let MenuItem::Action { label, icon, enabled, .. } = &menu[action_index(menu, "gpu_tuning").unwrap()]
+            else {
+                unreachable!()
+            };
+            assert_eq!(label, "GPU Tuning");
+            assert!(*enabled, "GPU Tuning must always be clickable");
+            let ic = icon.as_deref().expect("GPU Tuning must have an icon");
+            assert!(ic.starts_with("tinted:#"), "GPU Tuning icon must be accent-tinted: {ic}");
+            assert!(IconLoader::new().load(ic, 32).is_some(), "GPU Tuning icon must decode");
+        }
+
+        // Dispatch: opens the Settings GPU Tuning page.
+        assert_eq!(GPU_TUNING_LAUNCH.0, "nfua-settings");
+        assert_eq!(GPU_TUNING_LAUNCH.1, &["--page", "gpu-tuning"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -10227,5 +10691,116 @@ mod tests {
         st.selected.clear();
         assert_ne!(SparseOverlayCache::compute_static_sig(&st), idle, "cached overlay must be rebuilt");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod modern_menu_tests {
+    use super::*;
+    use nfua_common_rs::modern_ui::ModernPaletteId;
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "NFUA_DESKTOP_MENU_STYLE_CHILD";
+
+    #[test]
+    fn desktop_menu_bg_titanium_vs_classic() {
+        let tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#0078d7");
+        let m = desktop_menu_bg_for(Some(&tok), false);
+        assert_eq!(m, tok.card);
+        assert!(m.2 > m.0, "Titanium slate surface is blue-tinted");
+        assert_ne!(m, (43, 43, 43));
+        // Classic stays the flat menu greys, untouched.
+        assert_eq!(desktop_menu_bg_for(None, false), (43, 43, 43));
+        assert_eq!(desktop_menu_bg_for(None, true), (242, 242, 242));
+        // Menu icon tint stays visible on the Titanium surface.
+        let tint = visible_menu_tint("#0078d7", m);
+        let rgb = theme::hex_to_rgb(&tint).unwrap();
+        assert!(theme::contrast_ratio_rgb(rgb, m) >= 3.4);
+    }
+
+    fn sample_desktop_menu() -> Vec<MenuItem> {
+        vec![
+            MenuItem::submenu("View", vec![MenuItem::action("v_large", "Large icons")]),
+            MenuItem::submenu("Sort by", vec![MenuItem::action("s_name", "Name")]),
+            MenuItem::action("refresh", "Refresh"),
+            MenuItem::Separator,
+            MenuItem::action("paste", "Paste").with_enabled(false),
+            MenuItem::Separator,
+            MenuItem::action("personalize", "Personalize"),
+        ]
+    }
+
+    /// Render the menu through the shared renderer under the pinned UI style; returns
+    /// (corner pixel, top-edge midpoint pixel, interior pixel, width).
+    fn render_probe() -> Option<((u8, u8, u8), (u8, u8, u8), (u8, u8, u8))> {
+        let mut eng = TextEngine::new(None)?;
+        let mut icons = nfua_common_rs::icon_loader::IconLoader::new();
+        let items = sample_desktop_menu();
+        let scale = 2.0;
+        let geom = context_menu::measure_menu(&items, &mut eng, scale);
+        let mut surf = ShmSurface::new_offscreen(geom.width, geom.height);
+        context_menu::render_menu_into_themed(
+            &mut surf, &mut eng, &mut icons, &items, &geom, None, scale, Some(false),
+        );
+        let w = geom.width as i32;
+        let px = |x: i32, y: i32| {
+            let o = ((y * w + x) * 4) as usize;
+            let d = surf.pixels();
+            (d[o + 2], d[o + 1], d[o])
+        };
+        Some((px(0, 0), px(w / 2, 0), px(w / 2, 6)))
+    }
+
+    /// Child half: runs only inside the env-pinned child process spawned below.
+    #[test]
+    fn child_render_probe() {
+        let Ok(style) = std::env::var(CHILD_ENV) else {
+            return;
+        };
+        let Some((corner, edge, inner)) = render_probe() else {
+            println!("PROBE none");
+            return;
+        };
+        println!(
+            "PROBE {style} {:02x}{:02x}{:02x} {:02x}{:02x}{:02x} {:02x}{:02x}{:02x}",
+            corner.0, corner.1, corner.2, edge.0, edge.1, edge.2, inner.0, inner.1, inner.2
+        );
+    }
+
+    fn run_child(style: &str) -> Option<Vec<String>> {
+        let exe = std::env::current_exe().ok()?;
+        let dir = std::env::temp_dir().join(format!("nfua-desktop-menu-probe-{}", std::process::id()));
+        let out = Command::new(exe)
+            .args(["--exact", "modern_menu_tests::child_render_probe", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, style)
+            .env("NFUA_SHELL_UI_STYLE", style)
+            .env("NFUA_SHELL_THEME", "dark:dark")
+            .env("NFUA_SHELL_ACCENT", "#0078d7")
+            .env("NFUA_SHELL_THEME_FILE", dir.join("theme.json"))
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let line = text.lines().find_map(|l| l.find("PROBE ").map(|i| l[i..].to_string()))?;
+        Some(line.split_whitespace().map(str::to_string).collect())
+    }
+
+    #[test]
+    fn desktop_menu_modern_titanium_rounded_vs_classic_square() {
+        let (Some(modern), Some(classic)) = (run_child("modern"), run_child("classic")) else {
+            panic!("probe child did not report");
+        };
+        if modern.get(1).map(String::as_str) == Some("none") {
+            return; // no fonts on this host: renderer needs a TextEngine
+        }
+        let tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#0078d7");
+        let hex = |c: (u8, u8, u8)| format!("{:02x}{:02x}{:02x}", c.0, c.1, c.2);
+        // Modern: the hairline runs along the straight edge but curves away from the corner
+        // (rounded; the common menu's X11 SHAPE mask clips the corner on screen), slate card inside.
+        assert_eq!(modern[3], hex(tok.border_strong), "Modern hairline on the straight edge");
+        assert_ne!(modern[2], hex(tok.border_strong), "Modern corner must be rounded");
+        assert_eq!(modern[4], hex(tok.card), "Modern surface is the Titanium card");
+        // Classic: sharp 90-degree box, flat #2b2b2b surface with the #535353 border at the corner.
+        assert_eq!(classic[2], "535353");
+        assert_eq!(classic[4], "2b2b2b");
     }
 }

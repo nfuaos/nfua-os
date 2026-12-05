@@ -350,7 +350,44 @@ fn test_network_agent_dbus_secret_roundtrip_and_flyout_live_xtest() {
     assert!(st_fly["open_ms"].as_f64().unwrap_or(999.0) < 50.0);
     // Positioned at bottom-right of 3840x2160 screen
     assert!(st_fly["rect"]["x"].as_i64().unwrap() > 2500);
-    assert!(st_fly["rect"]["y"].as_i64().unwrap() > 1000);
+    // Bottom edge anchored on the work area (taller since the ping card sits in the footer).
+    let fly_bottom = st_fly["rect"]["y"].as_i64().unwrap() + st_fly["rect"]["h"].as_i64().unwrap();
+    assert!(fly_bottom > 1900, "rect {}", st_fly["rect"]);
+    assert!(st_fly["rect"]["y"].as_i64().unwrap() > 400, "rect {}", st_fly["rect"]);
+
+    // Live ping card: one fenced round on open, six tiered rows, Re-ping fires on mouse-up only.
+    assert_eq!(st_fly["ping"]["active"], true);
+    assert_eq!(st_fly["ping"]["rounds"], 1);
+    assert_eq!(st_fly["ping"]["link"], "Ethernet \u{b7} 1000 Mbps");
+    assert_eq!(st_fly["ping"]["button"], "Re-ping");
+    let prow = st_fly["ping"]["rows"].as_array().unwrap();
+    assert_eq!(prow.len(), 6);
+    assert_eq!(prow[0]["label"], "Router");
+    assert_eq!(prow[0]["tier"], "good");
+    assert_eq!(prow[5]["tier"], "bad");
+    let card = &st_fly["flyout"]["ping_card_rect"];
+    let link = &st_fly["flyout"]["link_rect"];
+    assert!(
+        card["y"].as_i64().unwrap() + card["h"].as_i64().unwrap() <= link["y"].as_i64().unwrap(),
+        "card sits above the settings link"
+    );
+    let (px, py) = rect_center(&st_fly["flyout"]["ping_button_rect"]);
+    let root = xconn.setup().roots[0].root;
+    // Press, drag off, release: cancelled.
+    xconn.xtest_fake_input(6, 0, 0, root, px, py, 0).unwrap();
+    xconn.xtest_fake_input(4, 1, 0, root, px, py, 0).unwrap();
+    xconn.flush().unwrap();
+    wait_status(&sock, Duration::from_secs(2), |j| j["flyout"]["ping_pressed"] == true);
+    assert_eq!(status_json(&sock).unwrap()["ping"]["rounds"], 1, "press alone never fires");
+    xconn.xtest_fake_input(6, 0, 0, root, px, py - 200, 0).unwrap();
+    xconn.xtest_fake_input(5, 1, 0, root, px, py - 200, 0).unwrap();
+    xconn.flush().unwrap();
+    let st_off = wait_status(&sock, Duration::from_secs(2), |j| j["flyout"]["ping_pressed"] == false);
+    assert_eq!(st_off["ping"]["rounds"], 1, "drag-off release cancels");
+    assert_eq!(st_off["visible"], true);
+    // Plain click: fires on release.
+    xtest_click(&xconn, px, py, 1);
+    wait_status(&sock, Duration::from_secs(2), |j| j["ping"]["rounds"] == 2);
 
     // Click "Neighbour" Wi-Fi row
     let neigh_row = st_fly["flyout"]["rows"]

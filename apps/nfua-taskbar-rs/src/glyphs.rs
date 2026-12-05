@@ -1097,6 +1097,70 @@ pub fn draw_mute_slash(surf: &mut ShmSurface, x: i32, y: i32, size: i32, red: Rg
     blit_premul_pixmap(surf, x, y, &pm);
 }
 
+/// Microphone: capsule, holder arc and stand, stroked in `ink` inside a `box_px` square centred
+/// on (`cx`, `cy`). Muted adds the red slash of the speaker glyph, rimmed in `rim`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mic_glyph(
+    surf: &mut ShmSurface,
+    cx: i32,
+    cy: i32,
+    box_px: i32,
+    ink: Rgb,
+    muted: bool,
+    red: Rgb,
+    rim: Rgb,
+) {
+    let size = box_px.max(10);
+    let Some(mut pm) = tiny_skia::Pixmap::new(size as u32, size as u32) else {
+        return;
+    };
+    let s = size as f32;
+    let lw = (s / 12.0).max(1.25);
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(ink.0, ink.1, ink.2, 255);
+    paint.anti_alias = true;
+    // Capsule
+    let (cw, ch) = (s * 0.30, s * 0.50);
+    let (cx0, cy0) = ((s - cw) / 2.0, s * 0.08);
+    if let Some(r) = tiny_skia::Rect::from_xywh(cx0, cy0, cw, ch) {
+        let mut pb = tiny_skia::PathBuilder::new();
+        let rad = cw / 2.0;
+        pb.move_to(r.left(), r.top() + rad);
+        pb.quad_to(r.left(), r.top(), r.left() + rad, r.top());
+        pb.quad_to(r.right(), r.top(), r.right(), r.top() + rad);
+        pb.line_to(r.right(), r.bottom() - rad);
+        pb.quad_to(r.right(), r.bottom(), r.left() + rad, r.bottom());
+        pb.quad_to(r.left(), r.bottom(), r.left(), r.bottom() - rad);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            pm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+        }
+    }
+    // Holder arc, stem and foot
+    let mut pb = tiny_skia::PathBuilder::new();
+    let (al, ar, at) = (s * 0.22, s * 0.78, s * 0.40);
+    let ab = s * 0.70;
+    pb.move_to(al, at);
+    pb.cubic_to(al, ab + s * 0.02, ar, ab + s * 0.02, ar, at);
+    pb.move_to(s / 2.0, ab);
+    pb.line_to(s / 2.0, s * 0.88);
+    pb.move_to(s * 0.32, s * 0.90);
+    pb.line_to(s * 0.68, s * 0.90);
+    if let Some(path) = pb.finish() {
+        let stroke = tiny_skia::Stroke {
+            width: lw,
+            line_cap: tiny_skia::LineCap::Round,
+            ..Default::default()
+        };
+        pm.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+    }
+    let (x, y) = (cx - size / 2, cy - size / 2);
+    blit_premul_pixmap(surf, x, y, &pm);
+    if muted {
+        draw_mute_slash(surf, x, y, size, red, rim);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6. Volume Speaker Glyph (Exact `glyphs.py` surface_volume: Outline Speaker + Waves / X)
 // ---------------------------------------------------------------------------

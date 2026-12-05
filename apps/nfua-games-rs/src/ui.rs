@@ -38,12 +38,14 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::covers::{CoverLoader, CoverMode};
+use crate::enforce::{self, LaunchStatus};
 use crate::library::{self, Game, LaunchPlan, LibraryScan, LinksSnapshot};
 use crate::pe;
+use crate::recipes;
 use crate::setup;
 use crate::store::{
-    self, GameProfile, PickCandidate, PickEntry, Settings, APP, CPU_MODES, DISPLAY_NAME, FPS_MAX,
-    HUD_MODES, SHORT, SORTS, TILE_VIEWS, VERSION, VIEWS,
+    self, GameProfile, PickCandidate, PickEntry, Settings, APP, CPU_MODES, DISPLAY_NAME, FPS_AUTO,
+    FPS_MAX, HUD_MODES, SHORT, SORTS, TILE_VIEWS, VERSION, VIEWS,
 };
 use crate::webapi;
 use crate::theme_esports::{
@@ -202,6 +204,44 @@ enum HitAction {
     ChooseCoverBtn,
     HideToggle,
     UninstallBtn,
+    /// `[ Easy ] [ Advanced ]` pill in the PERFORMANCE header.
+    UiModeSeg(String),
+    /// One of the Easy profile cards (competitive / smooth / standard).
+    EasyProfile(String),
+    /// The Easy "FPS Overlay" row (off / minimal / detailed).
+    EasyHud(String),
+    /// Advanced V-Sync row (default / on / off).
+    VsyncSeg(String),
+}
+
+impl HitAction {
+    /// Buttons, pills and cards fire on MouseUp inside the same target (drag off = cancel);
+    /// fields, combos, tiles and scrollbars still act on press.
+    fn on_release(&self) -> bool {
+        matches!(
+            self,
+            HitAction::PlayBtn
+                | HitAction::FavToggle
+                | HitAction::PendingApplyBtn
+                | HitAction::GmSeg(_)
+                | HitAction::FpsUp
+                | HitAction::FpsDown
+                | HitAction::FpsField
+                | HitAction::RestoreToggle
+                | HitAction::SteamOptToggle
+                | HitAction::AdvToggle
+                | HitAction::CopyWrapBtn
+                | HitAction::ToolBtn(_)
+                | HitAction::Wow64Toggle
+                | HitAction::ChooseCoverBtn
+                | HitAction::HideToggle
+                | HitAction::UninstallBtn
+                | HitAction::UiModeSeg(_)
+                | HitAction::EasyProfile(_)
+                | HitAction::EasyHud(_)
+                | HitAction::VsyncSeg(_)
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +308,17 @@ struct AppState {
     fps_rect: (i32, i32, i32, i32),
     visible_cache: Vec<usize>,
     visible_cols: i32,
+    /// The button / card under a held left button (fires on release inside it).
+    pressed: Option<HitRect>,
+    /// Primary screen refresh rate (for the Hz - 3 cap shown in the panel).
+    refresh_hz: Option<u32>,
+    /// What the last start of each game applied / failed (`launch-status.json`).
+    launch_status: HashMap<String, LaunchStatus>,
+    launch_status_mtime: Option<std::time::SystemTime>,
+    /// A GE-Proton is installed in Steam's compatibilitytools.d (Overwatch's prebake line).
+    ge_installed: bool,
+    /// Re-read the launch status every second for a while after a start.
+    status_watch_until: Option<Instant>,
 }
 
 impl AppState {
@@ -330,7 +381,14 @@ impl AppState {
             fps_rect: (0, 0, 0, 0),
             visible_cache: Vec::new(),
             visible_cols: 3,
+            pressed: None,
+            refresh_hz: env::var("NFUA_GAMES_REFRESH").ok().and_then(|_| enforce::refresh_hz()),
+            launch_status: HashMap::new(),
+            launch_status_mtime: None,
+            ge_installed: ge_proton_installed(),
+            status_watch_until: None,
         };
+        st.reload_launch_status();
         st.rebuild_visible();
         // First-fill empty filter fallback (matches Python window.py lines 512-519)
         if st.visible_cache.is_empty() && !st.scan.games.is_empty() && (st.show_value != "all" || st.view != "all") {
@@ -353,6 +411,45 @@ impl AppState {
             st.run_what_to_play(false, &[]);
         }
         st
+    }
+
+    /// Re-reads `launch-status.json` when it changed. Returns true when it did.
+    fn reload_launch_status(&mut self) -> bool {
+        let mtime = std::fs::metadata(enforce::status_path()).and_then(|m| m.modified()).ok();
+        if mtime == self.launch_status_mtime {
+            return false;
+        }
+        self.launch_status_mtime = mtime;
+        self.launch_status = enforce::load_statuses();
+        true
+    }
+
+    fn is_easy(&self) -> bool {
+        self.settings.ui_mode != "advanced"
+    }
+
+    /// Applies an Easy profile to a game. A Steam game also gets the Game Library's launch
+    /// option switched on, so the profile reaches it (APPLY & PLAY writes it).
+    fn set_easy_profile(&mut self, gid: &str, id: &str) {
+        let Some(g) = self.scan.games.iter().find(|g| g.id == gid).cloned() else {
+            return;
+        };
+        let all = self.settings.steam_options_all;
+        let title = enforce::EASY_PROFILES
+            .iter()
+            .find(|(k, _, _)| *k == id)
+            .map(|(_, t, _)| *t)
+            .unwrap_or(id);
+        let mut changed = false;
+        self.update_profile(gid, |p| {
+            changed = enforce::apply_easy_profile(p, id);
+            if changed && g.source == "steam" && p.steam_option == "default" && !all && !library::has_wrapper(&g) {
+                p.steam_option = "on".into();
+            }
+        });
+        if changed && library::automation_gate().is_none() {
+            self.say_toast(format!("{title} profile set for {}.", g.name), 2500, false);
+        }
     }
 
     fn effective_dark(&self) -> bool {
@@ -409,6 +506,7 @@ impl AppState {
             sc.steam.running = true;
         }
         self.scan = sc;
+        self.ge_installed = ge_proton_installed();
         self.profiles = store::load_all_profiles();
         self.steam_records = store::load_steam_records();
         self.pending_steam =
@@ -665,9 +763,58 @@ impl AppState {
         {
             return;
         }
-        if let Some(prog) = g.launch.first() {
+        // Steam's own games get the settings through Steam's launch option; say plainly when
+        // that is switched off, instead of starting with the settings silently ignored.
+        if g.source == "steam" && !library::has_wrapper(&g) && !self.pending_steam.contains(&g.appid) {
+            let prof = self.profile_of(&g.id);
+            let pl = enforce::plan_launch(
+                &prof,
+                &enforce::EnforceCtx {
+                    refresh_hz: self.refresh_hz,
+                    has_gamemode: true,
+                    has_presets: true,
+                    ..Default::default()
+                },
+            );
+            if !pl.items.is_empty() {
+                self.say_toast(
+                    format!(
+                        "Starting {}: Steam starts it without the Game Library, so its settings ({}) do not reach it. Switch on “Use Game Library settings for this game” in Advanced.",
+                        g.name,
+                        pl.items.join(", ")
+                    ),
+                    9000,
+                    true,
+                );
+            }
+        }
+        // Overwatch on Steam: started through `--play`, which writes the per-game GE-Proton
+        // mapping first (closing Steam for a moment when it runs without it: Steam rewrites
+        // config.vdf on exit) and pre-bakes DirectX 12. Opening steam://rungameid directly
+        // without that mapping makes Steam hang on "Invalid platform".
+        let argv = if g.source == "steam" && !g.appid.is_empty() && recipes::is_overwatch_game(&g) {
+            let t = recipes::target_for_game(&g, library::find_steam_root(), false);
+            if recipes::plan_play_step(&t, library::steam_running()) == recipes::PlayStep::ShutdownWriteLaunch {
+                self.say_toast(
+                    format!(
+                        "Starting {}: Steam closes for a moment (up to {} s) to set GE-Proton for this game, then starts it.",
+                        g.name,
+                        recipes::SHUTDOWN_WAIT.as_secs()
+                    ),
+                    9000,
+                    false,
+                );
+            }
+            let mut a = nfua_common_rs::paths::self_exec_argv(APP);
+            a.extend(["--play".to_string(), g.id.clone()]);
+            a
+        } else {
+            setup::play_argv(&g, &nfua_common_rs::paths::self_exec_argv(APP))
+        };
+        self.status_watch_until = Some(Instant::now() + Duration::from_secs(30));
+        if let Some(prog) = argv.first() {
             let mut cmd = Command::new(prog);
-            cmd.args(&g.launch[1..])
+            cmd.args(&argv[1..])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -2817,64 +2964,23 @@ fn render_panel(
         py += mh + s(12);
     }
 
+    // 4b. What the last start applied, and what failed (never silently swallowed).
+    py = draw_launch_status(surf, text, st, &g.id, pal, scale, cx, cw, py, clip);
+
+    // Easy mode: three profile cards, the overlay row and the "Will apply on Play" bar.
+    if st.is_easy() {
+        py = draw_easy_performance(surf, text, st, &g, &prof, pal, scale, cx, cw, py, clip, (y, h), hits);
+        py = draw_stats_row(surf, text, &g, pal, scale, cx, cw, py, clip);
+        py = draw_easy_utilities(surf, text, &g, &prof, pal, scale, cx, cw, py, clip, (y, h), hits);
+        finish_panel(surf, st, pal, scale, x, y, w, h, sb_w, py + pad, start_y, hits);
+        return;
+    }
+
+    // Overwatch: the automatic prebake (Advanced has no chip bar: one line instead).
+    py = draw_prebake_line(surf, text, st, &g, pal, scale, cx, cw, py, clip);
+
     // 5. Stats Row: PLAY TIME | LAST PLAYED | TWO WEEKS (Steam) | SIZE
-    let (sl_asc, _, sl_lh) = text.line_metrics(9.0, scale, FontRole::UiBold);
-    let (sv_asc, _, sv_lh) = text.line_metrics(15.0, scale, FontRole::UiBold);
-    let mut stat_items: Vec<(&str, String)> = vec![
-        ("PLAY TIME", store::fmt_playtime_full(g.playtime)),
-        (
-            "LAST PLAYED",
-            if g.last_played > 0 {
-                store::fmt_date(g.last_played)
-            } else {
-                "Never".into()
-            },
-        ),
-    ];
-    if g.source == "steam" {
-        stat_items.push(("TWO WEEKS", store::fmt_playtime_2wks(g.playtime_2wks)));
-    }
-    stat_items.push((
-        "SIZE",
-        if g.size > 0 {
-            store::fmt_size(g.size)
-        } else {
-            "-".into()
-        },
-    ));
-    let mut sx = cx;
-    for (lbl, val) in &stat_items {
-        let lw = measure_spaced_text(text, lbl, 9.0, scale, FontRole::UiBold, s(1));
-        let vw = text.measure_width(val, 15.0, scale, FontRole::UiBold);
-        if py >= clip.y0 && py + sl_lh + s(2) + sv_lh <= clip.y1 {
-            draw_spaced_text(
-                surf,
-                text,
-                sx,
-                py + sl_asc,
-                cx + cw,
-                lbl,
-                9.0,
-                scale,
-                FontRole::UiBold,
-                s(1),
-                pal.text_dim,
-            );
-            surf.draw_text(
-                text,
-                sx,
-                py + sl_lh + s(2) + sv_asc,
-                cx + cw,
-                val,
-                15.0,
-                scale,
-                FontRole::UiBold,
-                pal.text,
-            );
-        }
-        sx += lw.max(vw) + s(18);
-    }
-    py += sl_lh + s(2) + sv_lh + s(14);
+    py = draw_stats_row(surf, text, &g, pal, scale, cx, cw, py, clip);
 
     // 6. Card 1 — PERFORMANCE
     let lbl_col_w = s(134);
@@ -2885,12 +2991,14 @@ fn render_panel(
     let (_, _, h12_lh) = text.line_metrics(12.0, scale, FontRole::UiBold);
     let (r12_asc, _, r12_lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
 
-    let perf_card_h = s(12) + h12_lh + s(10) + 5 * (row_h + row_sp) + s(22) + s(12);
+    let head_h = mode_head_h(text, scale);
+    let perf_card_h = s(12) + head_h + s(10) + 6 * (row_h + row_sp) + s(22) + s(12);
     draw_esports_card(surf, cx, py, cw, perf_card_h, scale, pal, true, clip);
 
     let mut cy_c = py + s(12);
     draw_section_heading(surf, text, cx + s(16), cy_c, UiIcon::Gauge, "PERFORMANCE", pal, scale, clip);
-    cy_c += h12_lh + s(10);
+    draw_mode_pill(surf, text, &st.settings.ui_mode, cx + cw - s(16), cy_c, pal, scale, clip, (y, h), hits);
+    cy_c += head_h + s(10);
 
     // Row 1: Game Mode segmented (Leave | On | Off)
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
@@ -2989,7 +3097,12 @@ fn render_panel(
             pal.text,
         );
     }
-    let fps_txt = if prof.fps_cap <= 0 {
+    let fps_txt = if prof.fps_cap == FPS_AUTO {
+        match st.refresh_hz {
+            Some(hz) => format!("Hz - 3 ({} FPS)", enforce::auto_cap(hz)),
+            None => "Hz - 3".into(),
+        }
+    } else if prof.fps_cap <= 0 {
         "No cap".into()
     } else {
         format!("{} FPS", prof.fps_cap)
@@ -3024,6 +3137,39 @@ fn render_panel(
             action: HitAction::FpsField,
         });
     }
+    cy_c += row_h + row_sp;
+
+    // Row 3b: V-Sync segmented (Leave | On | Off)
+    if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
+        surf.draw_text(
+            text,
+            cx + s(16),
+            cy_c + (row_h - r12_lh) / 2 + r12_asc,
+            val_x - s(8),
+            "V-Sync",
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+    }
+    let vs_w3 = val_w / 3;
+    let vs_ws = [vs_w3, vs_w3, val_w - vs_w3 * 2];
+    draw_segmented(
+        surf,
+        text,
+        val_x,
+        cy_c,
+        &vs_ws,
+        row_h,
+        &[("default", "Leave"), ("on", "On"), ("off", "Off")],
+        &prof.vsync,
+        true,
+        pal,
+        scale,
+        clip,
+        |v, rx, ry, rw, rh| push_hit(hits, rx, ry, rw, rh, (y, h), HitAction::VsyncSeg(v.to_string())),
+    );
     cy_c += row_h + row_sp;
 
     // Row 4: Performance overlay
@@ -3579,8 +3725,27 @@ fn render_panel(
         }
     }
     py += bh + pad;
+    finish_panel(surf, st, pal, scale, x, y, w, h, sb_w, py, start_y, hits);
+}
 
-    let total_panel_h = (py - start_y) + pad;
+/// Scroll range + the panel's scrollbar. `end_y` is the y below the last widget (with padding).
+#[allow(clippy::too_many_arguments)]
+fn finish_panel(
+    surf: &mut ShmSurface,
+    st: &mut AppState,
+    pal: &EsportsPalette,
+    scale: f32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    sb_w: i32,
+    end_y: i32,
+    start_y: i32,
+    hits: &mut Vec<HitRect>,
+) {
+    let pad = ((18.0 * scale).round()) as i32;
+    let total_panel_h = (end_y - start_y) + pad;
     st.panel_max_scroll = (total_panel_h - h).max(0);
     st.panel_scroll = st.panel_scroll.clamp(0, st.panel_max_scroll);
 
@@ -3599,6 +3764,570 @@ fn render_panel(
         false,
     );
 }
+
+/// PLAY TIME | LAST PLAYED | TWO WEEKS (Steam) | SIZE. Returns the y below it.
+#[allow(clippy::too_many_arguments)]
+fn draw_stats_row(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    g: &Game,
+    pal: &EsportsPalette,
+    scale: f32,
+    cx: i32,
+    cw: i32,
+    mut py: i32,
+    clip: ClipRect,
+) -> i32 {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let (sl_asc, _, sl_lh) = text.line_metrics(9.0, scale, FontRole::UiBold);
+    let (sv_asc, _, sv_lh) = text.line_metrics(15.0, scale, FontRole::UiBold);
+    let mut stat_items: Vec<(&str, String)> = vec![
+        ("PLAY TIME", store::fmt_playtime_full(g.playtime)),
+        (
+            "LAST PLAYED",
+            if g.last_played > 0 {
+                store::fmt_date(g.last_played)
+            } else {
+                "Never".into()
+            },
+        ),
+    ];
+    if g.source == "steam" {
+        stat_items.push(("TWO WEEKS", store::fmt_playtime_2wks(g.playtime_2wks)));
+    }
+    stat_items.push((
+        "SIZE",
+        if g.size > 0 {
+            store::fmt_size(g.size)
+        } else {
+            "-".into()
+        },
+    ));
+    let mut sx = cx;
+    for (lbl, val) in &stat_items {
+        let lw = measure_spaced_text(text, lbl, 9.0, scale, FontRole::UiBold, s(1));
+        let vw = text.measure_width(val, 15.0, scale, FontRole::UiBold);
+        if py >= clip.y0 && py + sl_lh + s(2) + sv_lh <= clip.y1 {
+            draw_spaced_text(
+                surf,
+                text,
+                sx,
+                py + sl_asc,
+                cx + cw,
+                lbl,
+                9.0,
+                scale,
+                FontRole::UiBold,
+                s(1),
+                pal.text_dim,
+            );
+            surf.draw_text(
+                text,
+                sx,
+                py + sl_lh + s(2) + sv_asc,
+                cx + cw,
+                val,
+                15.0,
+                scale,
+                FontRole::UiBold,
+                pal.text,
+            );
+        }
+        sx += lw.max(vw) + s(18);
+    }
+    py += sl_lh + s(2) + sv_lh + s(14);
+
+    py
+}
+
+/// A hit rect clipped to the panel's visible band `(top, height)`; nothing when scrolled away.
+fn push_hit(hits: &mut Vec<HitRect>, x: i32, y: i32, w: i32, h: i32, band: (i32, i32), action: HitAction) {
+    let (by, bh) = band;
+    if y + h > by && y < by + bh && w > 0 {
+        let y0 = y.max(by);
+        hits.push(HitRect {
+            x,
+            y: y0,
+            w,
+            h: (y + h).min(by + bh) - y0,
+            cursor: CursorKind::Pointer,
+            action,
+        });
+    }
+}
+
+/// A solid rectangle cut to `clip`.
+fn fill_clipped(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, rgb: (u8, u8, u8), clip: ClipRect) {
+    let cl = clip.intersect(ClipRect::full(surf));
+    let (x0, y0) = (x.max(cl.x0), y.max(cl.y0));
+    let (x1, y1) = ((x + w).min(cl.x1), (y + h).min(cl.y1));
+    if x0 < x1 && y0 < y1 {
+        surf.fill_rect(x0, y0, x1 - x0, y1 - y0, rgb);
+    }
+}
+
+/// The `[ Easy ] [ Advanced ]` pill, right-aligned at `right`, vertically centred on a
+/// section heading drawn at `head_y`.
+#[allow(clippy::too_many_arguments)]
+fn draw_mode_pill(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    mode: &str,
+    right: i32,
+    head_y: i32,
+    pal: &EsportsPalette,
+    scale: f32,
+    clip: ClipRect,
+    band: (i32, i32),
+    hits: &mut Vec<HitRect>,
+) {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let ph = s(24);
+    let items = [("easy", "Easy"), ("advanced", "Advanced")];
+    let ws: Vec<i32> = items
+        .iter()
+        .map(|(_, l)| text.measure_width(l, 12.0, scale, FontRole::UiBold) + s(26))
+        .collect();
+    let total: i32 = ws.iter().sum();
+    let py = head_y + (s(18) - ph) / 2;
+    let cur = if mode == "advanced" { "advanced" } else { "easy" };
+    draw_segmented(surf, text, right - total, py, &ws, ph, &items, cur, true, pal, scale, clip, |v, rx, ry, rw, rh| {
+        push_hit(hits, rx, ry, rw, rh, band, HitAction::UiModeSeg(v.to_string()));
+    });
+}
+
+/// Row height of a section heading that carries the mode pill.
+fn mode_head_h(text: &mut TextEngine, scale: f32) -> i32 {
+    let (_, _, lh) = text.line_metrics(12.0, scale, FontRole::UiBold);
+    lh.max(((21.0 * scale).round()) as i32)
+}
+
+/// Lays chips out in rows of `max_w`: `(x offset, row)` per item, the row count and chip height.
+fn layout_chips(text: &mut TextEngine, items: &[String], max_w: i32, scale: f32) -> (Vec<(i32, i32)>, i32, i32) {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let pad = s(5).max(3);
+    let sp = s(1).max(1);
+    let gap = s(6);
+    let (_, _, lh) = text.line_metrics(9.0, scale, FontRole::UiBold);
+    let ch = lh + s(2).max(2);
+    let mut out = Vec::with_capacity(items.len());
+    let (mut x, mut row) = (0, 0);
+    for it in items {
+        let w = measure_spaced_text(text, it, 9.0, scale, FontRole::UiBold, sp) + pad * 2;
+        if x > 0 && x + w > max_w {
+            x = 0;
+            row += 1;
+        }
+        out.push((x, row));
+        x += w + gap;
+    }
+    let rows = if items.is_empty() { 0 } else { row + 1 };
+    (out, rows, ch)
+}
+
+/// The last start's result for this game: a red-edged warning box when a setting was not
+/// applied, otherwise one quiet line with what was applied.
+#[allow(clippy::too_many_arguments)]
+fn draw_launch_status(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &AppState,
+    gid: &str,
+    pal: &EsportsPalette,
+    scale: f32,
+    cx: i32,
+    cw: i32,
+    mut py: i32,
+    clip: ClipRect,
+) -> i32 {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let Some(ls) = st.launch_status.get(gid) else {
+        return py;
+    };
+    let (a11, _, l11) = text.line_metrics(11.0, scale, FontRole::UiRegular);
+    if ls.warnings.is_empty() {
+        if ls.applied.is_empty() {
+            return py;
+        }
+        let line = format!("Last start applied: {}", ls.applied.join(" · "));
+        let el = text.elide_right(&line, cw, 11.0, scale, FontRole::UiRegular);
+        if py >= clip.y0 && py + l11 <= clip.y1 {
+            surf.draw_text(text, cx, py + a11, cx + cw, &el, 11.0, scale, FontRole::UiRegular, pal.text_dim);
+        }
+        return py + l11 + s(12);
+    }
+    let (ab, _, lb) = text.line_metrics(12.0, scale, FontRole::UiBold);
+    let inner = cw - s(28);
+    let mut lines: Vec<String> = Vec::new();
+    for w in &ls.warnings {
+        lines.extend(wrap_lines(text, w, inner, 11.0, scale, FontRole::UiRegular, 3));
+    }
+    lines.truncate(8);
+    let box_h = s(10) + lb + s(4) + (lines.len() as i32) * (l11 + s(2)) + s(10);
+    let cut = s(8).max(2);
+    let b = s(1).max(1);
+    fill_chamfer_rect(surf, cx, py, cw, box_h, cut, ChamferCorners::TL_BR, pal.card, clip);
+    stroke_chamfer_rect(surf, cx, py, cw, box_h, cut, ChamferCorners::TL_BR, b, pal.danger, 255, clip);
+    fill_clipped(surf, cx + b, py + cut, s(4).max(2), box_h - cut * 2, pal.danger, clip);
+    let tx = cx + s(16);
+    let mut ly = py + s(10);
+    if ly >= clip.y0 && ly + lb <= clip.y1 {
+        surf.draw_text(
+            text,
+            tx,
+            ly + ab,
+            cx + cw - s(8),
+            "Last start: not every setting was applied",
+            12.0,
+            scale,
+            FontRole::UiBold,
+            pal.danger,
+        );
+    }
+    ly += lb + s(4);
+    for ln in &lines {
+        if ly >= clip.y0 && ly + l11 <= clip.y1 {
+            surf.draw_text(text, tx, ly + a11, cx + cw - s(8), ln, 11.0, scale, FontRole::UiRegular, pal.text);
+        }
+        ly += l11 + s(2);
+    }
+    py += box_h + s(12);
+    py
+}
+
+/// Easy mode's PERFORMANCE card: mode pill, three profile cards, the overlay row and the
+/// read-only "Will apply on Play" checklist. Returns the y below the card.
+#[allow(clippy::too_many_arguments)]
+fn draw_easy_performance(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &AppState,
+    g: &Game,
+    prof: &GameProfile,
+    pal: &EsportsPalette,
+    scale: f32,
+    cx: i32,
+    cw: i32,
+    py: i32,
+    clip: ClipRect,
+    band: (i32, i32),
+    hits: &mut Vec<HitRect>,
+) -> i32 {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let head_h = mode_head_h(text, scale);
+    let ix = cx + s(16);
+    let iw = cw - s(32);
+    let card_h = s(56);
+    let card_gap = s(8);
+    let row_h = s(29);
+    let (b14, _, l14) = text.line_metrics(14.0, scale, FontRole::UiBold);
+    let (a11, _, l11) = text.line_metrics(11.0, scale, FontRole::UiRegular);
+    let (a12, _, l12) = text.line_metrics(12.0, scale, FontRole::UiRegular);
+    let (a9, _, l9) = text.line_metrics(9.0, scale, FontRole::UiBold);
+
+    let chosen = enforce::easy_profile_of(prof);
+    let mut items = enforce::checklist(prof, st.refresh_hz);
+    // Overwatch's automatic prebake leads the bar: green, or amber when GE-Proton is missing.
+    let prebake = recipes::play_item(g, st.ge_installed);
+    if let Some((it, _)) = prebake {
+        items.insert(0, it.to_string());
+    }
+    let (chip_pos, chip_rows, chip_h) = layout_chips(text, &items, iw, scale);
+    let perf_default = {
+        let d = GameProfile::default();
+        prof.game_mode == d.game_mode
+            && prof.cpu_mode == d.cpu_mode
+            && prof.fps_cap == d.fps_cap
+            && prof.vsync == d.vsync
+            && prof.preset == d.preset
+    };
+    let custom_note = if chosen.is_none() && !perf_default {
+        wrap_lines(
+            text,
+            "Custom settings from Advanced mode are in use. Pick a profile to replace them.",
+            iw,
+            11.0,
+            scale,
+            FontRole::UiRegular,
+            2,
+        )
+    } else if chosen.is_none() {
+        wrap_lines(text, "Pick a profile: one click sets everything for this game.", iw, 11.0, scale, FontRole::UiRegular, 2)
+    } else {
+        Vec::new()
+    };
+    let note_h = if custom_note.is_empty() { 0 } else { (custom_note.len() as i32) * (l11 + s(2)) + s(6) };
+    let bar_body_h = if chip_rows == 0 { l11 } else { chip_rows * (chip_h + s(6)) - s(6) };
+    let total_h = s(14)
+        + head_h
+        + s(12)
+        + note_h
+        + 3 * card_h
+        + 2 * card_gap
+        + s(14)
+        + row_h
+        + s(14)
+        + l9
+        + s(8)
+        + bar_body_h
+        + s(16);
+    draw_esports_card(surf, cx, py, cw, total_h, scale, pal, true, clip);
+
+    let mut cy = py + s(14);
+    draw_section_heading(surf, text, ix, cy, UiIcon::Gauge, "PERFORMANCE", pal, scale, clip);
+    draw_mode_pill(surf, text, &st.settings.ui_mode, cx + cw - s(16), cy, pal, scale, clip, band, hits);
+    cy += head_h + s(12);
+
+    for ln in &custom_note {
+        if cy >= clip.y0 && cy + l11 <= clip.y1 {
+            surf.draw_text(text, ix, cy + a11, ix + iw, ln, 11.0, scale, FontRole::UiRegular, pal.note);
+        }
+        cy += l11 + s(2);
+    }
+    if !custom_note.is_empty() {
+        cy += s(6);
+    }
+
+    // Profile cards.
+    let held = match &st.pressed {
+        Some(HitRect { action: HitAction::EasyProfile(id), .. }) => Some(id.as_str()),
+        _ => None,
+    };
+    let cut = s(8).max(2);
+    for &(id, title, sub) in enforce::EASY_PROFILES {
+        let sel = chosen == Some(id);
+        let bg = if held == Some(id) {
+            pal.hover_tile
+        } else if sel {
+            pal.card_top
+        } else {
+            pal.field
+        };
+        let bw = if sel { s(2).max(1) } else { s(1).max(1) };
+        fill_chamfer_rect(surf, ix, cy, iw, card_h, cut, ChamferCorners::TL_BR, bg, clip);
+        stroke_chamfer_rect(
+            surf,
+            ix,
+            cy,
+            iw,
+            card_h,
+            cut,
+            ChamferCorners::TL_BR,
+            bw,
+            if sel { pal.accent } else { pal.card_border },
+            255,
+            clip,
+        );
+        if sel {
+            fill_clipped(surf, ix + bw, cy + cut, s(4).max(2), card_h - cut * 2, pal.accent, clip);
+        }
+        // Right column: ACTIVE chip on the chosen card.
+        let mut right = ix + iw - s(12);
+        if sel {
+            let lbl = "ACTIVE";
+            let cwid = measure_spaced_text(text, lbl, 9.0, scale, FontRole::UiBold, s(1).max(1)) + s(5).max(3) * 2;
+            let chy = cy + (card_h - (l9 + s(2).max(2))) / 2;
+            draw_chip(surf, text, right - cwid, chy, lbl, pal.seg_on_text, pal.accent_text_bg, None, scale, clip);
+            right -= cwid + s(10);
+        }
+        let tx = ix + s(16);
+        let block = l14 + s(3) + l11;
+        let ty = cy + (card_h - block) / 2;
+        if ty >= clip.y0 && ty + block <= clip.y1 {
+            surf.draw_text(text, tx, ty + b14, right, title, 14.0, scale, FontRole::UiBold, pal.text);
+            // Smooth shows its live cap: the refresh rate minus 3.
+            if id == "smooth" {
+                if let Some(hz) = st.refresh_hz {
+                    let tw = text.measure_width(title, 14.0, scale, FontRole::UiBold);
+                    let live = format!("{} FPS on {hz} Hz", enforce::auto_cap(hz));
+                    surf.draw_text(
+                        text,
+                        tx + tw + s(10),
+                        ty + b14,
+                        right,
+                        &live,
+                        12.0,
+                        scale,
+                        FontRole::UiBold,
+                        pal.accent,
+                    );
+                }
+            }
+            let el = text.elide_right(sub, right - tx, 11.0, scale, FontRole::UiRegular);
+            surf.draw_text(text, tx, ty + l14 + s(3) + a11, right, &el, 11.0, scale, FontRole::UiRegular, pal.text_dim);
+        }
+        push_hit(hits, ix, cy, iw, card_h, band, HitAction::EasyProfile(id.to_string()));
+        cy += card_h + card_gap;
+    }
+    cy += s(14) - card_gap;
+
+    // FPS Overlay: Off | Minimal | Full.
+    let lbl_w = s(110);
+    if cy >= clip.y0 && cy + row_h <= clip.y1 {
+        surf.draw_text(
+            text,
+            ix,
+            cy + (row_h - l12) / 2 + a12,
+            ix + lbl_w - s(8),
+            "FPS Overlay",
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            pal.text,
+        );
+    }
+    let sw = iw - lbl_w;
+    let w3 = sw / 3;
+    let ws = [w3, w3, sw - w3 * 2];
+    draw_segmented(surf, text, ix + lbl_w, cy, &ws, row_h, enforce::EASY_HUD, &prof.hud, true, pal, scale, clip, |v, rx, ry, rw, rh| {
+        push_hit(hits, rx, ry, rw, rh, band, HitAction::EasyHud(v.to_string()));
+    });
+    cy += row_h + s(14);
+
+    // Live enforcement bar.
+    if cy >= clip.y0 && cy + l9 <= clip.y1 {
+        draw_spaced_text(
+            surf,
+            text,
+            ix,
+            cy + a9,
+            ix + iw,
+            "WILL APPLY ON PLAY",
+            9.0,
+            scale,
+            FontRole::UiBold,
+            s(1).max(1),
+            pal.text_dim,
+        );
+    }
+    cy += l9 + s(8);
+    if items.is_empty() {
+        if cy >= clip.y0 && cy + l11 <= clip.y1 {
+            surf.draw_text(
+                text,
+                ix,
+                cy + a11,
+                ix + iw,
+                "Nothing extra: the game starts with its own settings.",
+                11.0,
+                scale,
+                FontRole::UiRegular,
+                pal.text_dim,
+            );
+        }
+    } else {
+        let steam_off = g.source == "steam"
+            && !library::has_wrapper(g)
+            && prof.steam_option == "off";
+        for (i, (it, &(ox, row))) in items.iter().zip(chip_pos.iter()).enumerate() {
+            let (fg, bg, border) = if let Some((_, missing)) = prebake.filter(|_| i == 0) {
+                let c = if missing { pal.note } else { pal.running };
+                (c, pal.card, Some(c))
+            } else if steam_off {
+                (pal.text_faint, pal.card, Some(pal.line))
+            } else {
+                (pal.chip_text, pal.chip, Some(pal.card_border))
+            };
+            draw_chip(surf, text, ix + ox, cy + row * (chip_h + s(6)), it, fg, bg, border, scale, clip);
+        }
+    }
+    py + total_h + s(14)
+}
+
+/// A GE-Proton in Steam's compatibilitytools.d (read once per library scan).
+fn ge_proton_installed() -> bool {
+    library::find_steam_root().is_some_and(|r| recipes::newest_ge_proton(&r).is_some())
+}
+
+/// Advanced mode: Overwatch's automatic prebake as one "Will apply on Play" line, green, or
+/// amber with the reason when GE-Proton is not installed. Other games: nothing drawn.
+#[allow(clippy::too_many_arguments)]
+fn draw_prebake_line(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &AppState,
+    g: &Game,
+    pal: &EsportsPalette,
+    scale: f32,
+    cx: i32,
+    cw: i32,
+    py: i32,
+    clip: ClipRect,
+) -> i32 {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let Some((item, missing)) = recipes::play_item(g, st.ge_installed) else {
+        return py;
+    };
+    let (a11, _, l11) = text.line_metrics(11.0, scale, FontRole::UiBold);
+    let mut line = format!("Will apply on Play: {item}");
+    if missing {
+        line.push_str(&format!(" — {}", recipes::GE_MISSING));
+    }
+    let col = if missing { pal.note } else { pal.running };
+    let lines = wrap_lines(text, &line, cw, 11.0, scale, FontRole::UiBold, 3);
+    let mut y = py;
+    for ln in &lines {
+        if y >= clip.y0 && y + l11 <= clip.y1 {
+            surf.draw_text(text, cx, y + a11, cx + cw, ln, 11.0, scale, FontRole::UiBold, col);
+        }
+        y += l11 + s(2);
+    }
+    y + s(10)
+}
+
+/// Easy mode's compact utility buttons (wrap to a second row on a narrow panel).
+#[allow(clippy::too_many_arguments)]
+fn draw_easy_utilities(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    g: &Game,
+    prof: &GameProfile,
+    pal: &EsportsPalette,
+    scale: f32,
+    cx: i32,
+    cw: i32,
+    py: i32,
+    clip: ClipRect,
+    band: (i32, i32),
+    hits: &mut Vec<HitRect>,
+) -> i32 {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let bh = s(30);
+    let gap = s(8);
+    let mut specs: Vec<(&str, Option<UiIcon>, bool, bool, HitAction)> = vec![
+        (
+            "Game folder",
+            Some(UiIcon::Folder),
+            !g.folder.is_empty() && g.available,
+            false,
+            HitAction::ToolBtn("folder".into()),
+        ),
+        ("Logs", Some(UiIcon::Document), true, false, HitAction::ToolBtn("logs".into())),
+        ("Choose cover...", None, true, false, HitAction::ChooseCoverBtn),
+        ("Hide from the library", None, true, prof.hidden, HitAction::HideToggle),
+    ];
+    if (g.source == "steam" && g.installed && g.available) || g.source == "local" {
+        specs.push(("Uninstall...", None, true, false, HitAction::UninstallBtn));
+    }
+    let (mut bx, mut by) = (cx, py);
+    for (lbl, icon, enabled, checked, action) in specs {
+        let bw = text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + if icon.is_some() { s(36) } else { s(24) };
+        if bx > cx && bx + bw > cx + cw {
+            bx = cx;
+            by += bh + gap;
+        }
+        match icon {
+            Some(ic) => draw_icon_button(surf, text, bx, by, bw, bh, ic, lbl, enabled, pal, scale, clip),
+            None => draw_push_button(surf, text, bx, by, bw, bh, lbl, false, checked, enabled, pal, scale, clip),
+        }
+        if enabled {
+            push_hit(hits, bx, by, bw, bh, band, action);
+        }
+        bx += bw + gap;
+    }
+    by + bh
+}
+
 
 // ---------------------------------------------------------------------------
 // Reusable Widget Painters (1:1 Esports look)
@@ -5264,6 +5993,9 @@ pub fn run_window(opts: RunOptions) -> i32 {
     let mut clipboard = ClipboardManager::new(&conn).ok();
 
     let mut st = AppState::new(&opts);
+    if st.refresh_hz.is_none() && env::var_os("NFUA_GAMES_REFRESH").is_none() {
+        st.refresh_hz = enforce::refresh_hz_on(&conn, screen_num);
+    }
     // Probe links (`nfua-gamemode`, `nfua-presets`, `nfua-overlay`) off the main thread!
     let (links_tx, links_rx): (mpsc::Sender<LinksSnapshot>, Receiver<LinksSnapshot>) = mpsc::channel();
     if opts.shot.is_some() {
@@ -5388,6 +6120,13 @@ pub fn run_window(opts: RunOptions) -> i32 {
         if covers.poll_completed() {
             dirty = true;
         }
+        // A start wrote what it applied / what failed?
+        if st.reload_launch_status() {
+            dirty = true;
+        }
+        if st.status_watch_until.is_some_and(|t| Instant::now() >= t) {
+            st.status_watch_until = None;
+        }
         // Toast expiration?
         if let Some(ref toast) = st.toast {
             if Instant::now() >= toast.until {
@@ -5507,6 +6246,29 @@ pub fn run_window(opts: RunOptions) -> i32 {
                     if br.detail == 1 {
                         st.drag_grid_sb = None;
                         st.drag_panel_sb = None;
+                        if let Some(held) = st.pressed.take() {
+                            let (px, py) = (br.event_x as i32, br.event_y as i32);
+                            // Released outside the button / card it was pressed on: cancelled.
+                            if held.contains(px, py) {
+                                handle_click_action(
+                                    held.action,
+                                    py,
+                                    br.root_x as i32,
+                                    br.root_y as i32,
+                                    &conn,
+                                    screen_num,
+                                    win_h.window,
+                                    win_h.gc,
+                                    &mut surf,
+                                    &mut text,
+                                    &mut icons,
+                                    &mut clipboard,
+                                    &mut st,
+                                    scale,
+                                );
+                            }
+                            dirty = true;
+                        }
                     }
                 }
                 Event::ButtonPress(bp) if bp.event == win_h.window => {
@@ -5578,7 +6340,8 @@ pub fn run_window(opts: RunOptions) -> i32 {
                     if bp.detail == 1 {
                         // Commit env edit if clicking away from Env field
                         let prev_focus = st.focus;
-                        let hit_clone = hits.iter().rev().find(|h| h.contains(px, py)).map(|h| h.action.clone());
+                        let hit_rect = hits.iter().rev().find(|h| h.contains(px, py)).cloned();
+                        let hit_clone = hit_rect.as_ref().map(|h| h.action.clone());
                         let is_env_hit = matches!(hit_clone, Some(HitAction::EnvField));
                         if prev_focus == FocusField::Env && !is_env_hit {
                             commit_env_edit(&mut st);
@@ -5588,7 +6351,10 @@ pub fn run_window(opts: RunOptions) -> i32 {
                             Some(HitAction::EnvField) => FocusField::Env,
                             _ => FocusField::Grid,
                         };
-                        if let Some(action) = hit_clone {
+                        st.pressed = None;
+                        if let Some(held) = hit_rect.filter(|h| h.action.on_release()) {
+                            st.pressed = Some(held);
+                        } else if let Some(action) = hit_clone {
                             handle_click_action(
                                 action,
                                 py,
@@ -5853,12 +6619,15 @@ pub fn run_window(opts: RunOptions) -> i32 {
             continue;
         }
         let has_ipc_clients = ipc_server.as_ref().is_some_and(|srv| !srv.client_fds().is_empty());
-        let timeout_ms = main_loop_timeout_ms(
+        let mut timeout_ms = main_loop_timeout_ms(
             st.toast.as_ref().map(|t| t.until),
             links_pending,
             has_ipc_clients,
             Instant::now(),
         );
+        if st.status_watch_until.is_some() {
+            timeout_ms = if timeout_ms < 0 { 1000 } else { timeout_ms.min(1000) };
+        }
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
         }
@@ -6287,13 +7056,14 @@ fn handle_click_action(
         }
         HitAction::FpsField => {
             if let Some(gid) = st.selected_id.clone() {
-                // Quick preset cycle on direct click: 0 -> 60 -> 120 -> 144 -> 160 -> 240 -> 0
+                // Quick cycle: none -> 60 -> 120 -> 144 -> 160 -> 240 -> Hz - 3 -> none
                 let next = match st.profile_of(&gid).fps_cap {
                     0 => 60,
                     1..=60 => 120,
                     61..=120 => 144,
                     121..=144 => 160,
                     145..=160 => 240,
+                    161.. => FPS_AUTO,
                     _ => 0,
                 };
                 st.update_profile(&gid, |p| p.fps_cap = next);
@@ -6399,6 +7169,31 @@ fn handle_click_action(
         }
         HitAction::AdvToggle => {
             st.advanced_open = !st.advanced_open;
+        }
+        HitAction::UiModeSeg(mode) => {
+            if st.settings.ui_mode != mode {
+                if let Err(e) = st.settings.save_key("ui_mode", json!(mode)) {
+                    // A read-only config still switches the view for this window.
+                    st.settings.ui_mode = mode;
+                    st.say_toast(format!("The view could not be saved: {e}"), 4000, true);
+                }
+                st.panel_scroll = 0;
+            }
+        }
+        HitAction::EasyProfile(id) => {
+            if let Some(gid) = st.selected_id.clone() {
+                st.set_easy_profile(&gid, &id);
+            }
+        }
+        HitAction::EasyHud(v) => {
+            if let Some(gid) = st.selected_id.clone() {
+                st.update_profile(&gid, |p| p.hud = v);
+            }
+        }
+        HitAction::VsyncSeg(v) => {
+            if let Some(gid) = st.selected_id.clone() {
+                st.update_profile(&gid, |p| p.vsync = v);
+            }
         }
         HitAction::CopyWrapBtn => {
             if let Some(g) = st.selected_game() {
@@ -6658,6 +7453,10 @@ fn commit_env_edit(st: &mut AppState) {
 }
 
 fn step_fps(cur: i32, delta: i32) -> i32 {
+    if cur < 0 {
+        // From "Hz - 3": up starts the numbers at 60, down switches the cap off.
+        return if delta > 0 { 60 } else { 0 };
+    }
     if delta > 0 {
         if cur == 0 {
             60
@@ -6923,6 +7722,61 @@ mod typed_text_tests {
         assert_eq!(wizard_name_after_path("My Game", "Setup", true), "My Game");
         // ...unless they cleared the field again.
         assert_eq!(wizard_name_after_path("", "Setup", true), "Setup");
+    }
+
+    #[test]
+    fn buttons_pills_and_cards_fire_on_release_fields_on_press() {
+        for a in [
+            HitAction::PlayBtn,
+            HitAction::UiModeSeg("easy".into()),
+            HitAction::EasyProfile("smooth".into()),
+            HitAction::EasyHud("off".into()),
+            HitAction::VsyncSeg("on".into()),
+            HitAction::GmSeg("on".into()),
+            HitAction::ToolBtn("logs".into()),
+            HitAction::HideToggle,
+            HitAction::ChooseCoverBtn,
+        ] {
+            assert!(a.on_release(), "{a:?}");
+        }
+        for a in [
+            HitAction::SearchBox,
+            HitAction::EnvField,
+            HitAction::GridTile("x".into()),
+            HitAction::CpuCombo(0, 0),
+            HitAction::HudCombo(0, 0),
+        ] {
+            assert!(!a.on_release(), "{a:?}");
+        }
+        let r = HitRect {
+            x: 10,
+            y: 10,
+            w: 20,
+            h: 10,
+            cursor: CursorKind::Pointer,
+            action: HitAction::PlayBtn,
+        };
+        // Dragged off before release: cancelled.
+        assert!(r.contains(15, 15) && !r.contains(31, 15) && !r.contains(15, 20));
+    }
+
+    #[test]
+    fn fps_steps_leave_the_refresh_rate_cap_cleanly() {
+        assert_eq!(step_fps(FPS_AUTO, 10), 60);
+        assert_eq!(step_fps(FPS_AUTO, -10), 0);
+        assert_eq!(step_fps(0, 10), 60);
+        assert_eq!(step_fps(60, -10), 50);
+        assert_eq!(step_fps(10, -10), 0);
+    }
+
+    #[test]
+    fn ui_mode_defaults_to_easy() {
+        assert_eq!(Settings::default().ui_mode, "easy");
+        assert_eq!(Settings::from_map(&Map::new()).ui_mode, "easy");
+        let mut m = Map::new();
+        m.insert("ui_mode".into(), json!("advanced"));
+        assert_eq!(Settings::from_map(&m).ui_mode, "advanced");
+        assert!(store::key_table().parse("ui_mode", &json!("expert")).is_err());
     }
 
     #[test]

@@ -2275,6 +2275,47 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             countdown_shoot_at = Some(Instant::now() + Duration::from_millis(150));
                             return Some("ok".into());
                         }
+                        // If the dimmed overlay is already open (e.g. double Print press or
+                        // duplicate hotkey trigger), NEVER re-grab the root window — doing so
+                        // would screenshot our own dimmed overlay! Keep the clean un-dimmed
+                        // `raw_frame`, update mode/flags if requested, and repaint cleanly.
+                        if overlay_open && raw_frame.is_some() {
+                            let new_mode = match verb {
+                                "pickcolor" => OverlayMode::ColorPicker,
+                                "snipwin" => OverlayMode::Window,
+                                _ => OverlayMode::Region,
+                            };
+                            if overlay_mode != new_mode {
+                                overlay_mode = new_mode;
+                                if overlay_mode == OverlayMode::Window {
+                                    let skip = own_windows(
+                                        ov_win,
+                                        clip_win,
+                                        &editor_win,
+                                        &post_bar,
+                                        &toast_win,
+                                        &pinned_wins,
+                                    );
+                                    let wins = list_window_rects(&conn, root, &skip);
+                                    win_hover = hovered_window_rect(
+                                        &wins,
+                                        drag_cur.0,
+                                        drag_cur.1,
+                                        scr_w as i32,
+                                        scr_h as i32,
+                                    );
+                                    cached_windows = Some(wins);
+                                }
+                            }
+                            if verb == "snippaint" {
+                                overlay_open_in_paint = true;
+                            }
+                            if verb == "snipbar" {
+                                overlay_force_bar = Some(true);
+                            }
+                            need_full_repaint = true;
+                            return Some("ok".into());
+                        }
                         settings = keys.effective(&config::read(&config_path()));
                         let ready = parts
                             .get(2)

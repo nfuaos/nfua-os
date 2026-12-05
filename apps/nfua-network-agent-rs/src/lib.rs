@@ -12,6 +12,7 @@
 mod flyout;
 mod icons;
 mod nm_dbus;
+mod pingcard;
 mod secret_modal;
 mod state;
 
@@ -48,6 +49,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use crate::flyout::{FlyoutView, RightClickTarget};
+use crate::pingcard::{Notify, PingBoard};
 use crate::nm_dbus::{execute_action, is_fenced, read_live_nm_state, spawn_agent_thread, NetAction, SecretQueue, AGENT_IDENTIFIER};
 use crate::secret_modal::{ModalOutcome, SecretModalView};
 use crate::state::{NetState, SecretReply, SecretReq};
@@ -366,6 +368,17 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
     };
 
     let mut flyout = FlyoutView::new();
+    // Live ping card: probes run only while the flyout is open (fixed samples when fenced).
+    let mut ping_board = PingBoard::new(fenced);
+    let ping_notify: Notify = Arc::new(|| {
+        let fd = WAKE_W_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let b = [1u8];
+            unsafe {
+                libc::write(fd, b.as_ptr() as *const libc::c_void, 1);
+            }
+        }
+    });
     let mut modal: Option<SecretModalView> = None;
     let mut active_view = ActiveView::Hidden;
     let mut win_x = 0i32;
@@ -578,6 +591,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                 net_state = read_live_nm_state();
             }
             flyout.reset_on_open();
+            ping_board.start_round(&ping_notify);
+            flyout.ping = Some(ping_board.card(&net_state));
             if let Some(ref sel) = opts.select_row {
                 flyout.selected = Some(sel.clone());
             }
@@ -639,6 +654,14 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
             let mut b = [0u8; 32];
             unsafe {
                 while libc::read(wake_r, b.as_mut_ptr() as *mut libc::c_void, b.len()) > 0 {}
+            }
+        }
+        if active_view == ActiveView::Flyout {
+            if ping_board.auto_due(Instant::now()) && ping_board.start_round(&ping_notify) {
+                need_repaint = true;
+            }
+            if ping_board.take_dirty() {
+                need_repaint = true;
             }
         }
 
@@ -773,6 +796,14 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                     if flyout.on_scrollbar_release() {
                         need_repaint = true;
                     }
+                    if flyout.ping_pressed {
+                        // Mouse-up on the button fires it; released elsewhere = cancelled.
+                        flyout.ping_pressed = false;
+                        if flyout.ping_button_at(br.event_x as i32, br.event_y as i32) {
+                            ping_board.start_round(&ping_notify);
+                        }
+                        need_repaint = true;
+                    }
                 }
                 Event::ButtonPress(bp) if active_view == ActiveView::Flyout => {
                     let px = bp.event_x as i32;
@@ -793,6 +824,11 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                     }
                     if bp.detail == 1 {
                         if flyout.on_scrollbar_press(px, py) {
+                            need_repaint = true;
+                            continue;
+                        }
+                        if flyout.ping_button_at(px, py) {
+                            flyout.ping_pressed = true;
                             need_repaint = true;
                             continue;
                         }
@@ -1068,6 +1104,7 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                             json!(surface.width() * surface.height() * 4),
                         );
                         st.insert("network".into(), net_state.to_status_json());
+                        st.insert("ping".into(), ping_board.status_json(&net_state));
                         if active_view == ActiveView::Flyout {
                             st.insert("flyout".into(), flyout.state_json(win_x, win_y));
                         }
@@ -1099,6 +1136,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                             );
                         }
                         flyout.reset_on_open();
+                        ping_board.start_round(&ping_notify);
+                        flyout.ping = Some(ping_board.card(&net_state));
                         kb_grab.take();
                         ptr_grab.take();
                         let (kg, pg) = present_flyout(
@@ -1122,6 +1161,8 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
                                 net_state = read_live_nm_state();
                             }
                             flyout.reset_on_open();
+                            ping_board.start_round(&ping_notify);
+                            flyout.ping = Some(ping_board.card(&net_state));
                             kb_grab.take();
                             ptr_grab.take();
                             let (kg, pg) = present_flyout(
@@ -1252,6 +1293,10 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
 
         if quit_now || x_dead {
             break;
+        }
+
+        if active_view == ActiveView::Flyout && (need_relayout || need_repaint) {
+            flyout.ping = Some(ping_board.card(&net_state));
         }
 
         if need_relayout {
@@ -1389,7 +1434,18 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
             grab_wait_since = None;
             None
         };
-        let timeout_ms = loop_timeout_ms(opts.auto_exit_ms.is_some(), grab_retry, secret_deferred);
+        if active_view != ActiveView::Flyout && ping_board.is_active() {
+            ping_board.stop();
+            flyout.ping = None;
+            flyout.ping_pressed = false;
+        }
+        let mut timeout_ms = loop_timeout_ms(opts.auto_exit_ms.is_some(), grab_retry, secret_deferred);
+        if active_view == ActiveView::Flyout {
+            if let Some(ms) = ping_board.wait_ms(Instant::now()) {
+                let ms = ms.max(1);
+                timeout_ms = if timeout_ms < 0 { ms } else { timeout_ms.min(ms) };
+            }
+        }
         unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
         }

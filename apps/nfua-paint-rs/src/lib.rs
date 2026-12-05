@@ -78,6 +78,51 @@ struct LaunchOpts {
     geometry_override: Option<(i32, i32)>,
 }
 
+/// Identity of an open dropdown: (menubar index, anchor x, anchor y).
+type MenuKey = (Option<usize>, i32, i32);
+
+fn menu_key(m: &OpenMenu) -> MenuKey {
+    (m.menu_index, m.anchor_x, m.anchor_y)
+}
+
+/// Dropdown items run on mouse-up: when the release lands on the item the press armed, or on
+/// any item of a dropdown the same press opened (press on a title, drag, release).
+fn release_runs_menu_item(armed: Option<&str>, released_on: &str, opened_by_this_press: bool) -> bool {
+    armed == Some(released_on) || opened_by_this_press
+}
+
+/// In-window modal controls (buttons, toggles, swatches, unit radios, text fields).
+fn is_modal_control(act: &HitAction) -> bool {
+    matches!(
+        act,
+        HitAction::ColorPickerApply(_)
+            | HitAction::ModalClose
+            | HitAction::UnsavedSave
+            | HitAction::UnsavedDiscard
+            | HitAction::ResizeUnit(_)
+            | HitAction::ResizeField(_)
+            | HitAction::ResizeToggleAspect
+            | HitAction::ResizeToggleSmooth
+            | HitAction::ResizeApply
+            | HitAction::CanvasField(_)
+            | HitAction::CanvasAnchor(..)
+            | HitAction::CanvasToggleTransparent
+            | HitAction::CanvasApply
+            | HitAction::QualityDelta(_)
+            | HitAction::QualityApply
+    )
+}
+
+/// Text fields take focus on the mouse-down like any edit box; everything else is mouse-up.
+fn modal_control_acts_on_press(act: &HitAction) -> bool {
+    matches!(act, HitAction::ResizeField(_) | HitAction::CanvasField(_))
+}
+
+/// An armed modal control runs only when the left release lands on that same control.
+fn modal_release_fires(armed: Option<&HitAction>, released_on: Option<&HitAction>) -> bool {
+    armed.is_some() && armed == released_on
+}
+
 struct AppState {
     cfg_path: PathBuf,
     cfg: PaintConfig,
@@ -93,6 +138,13 @@ struct AppState {
     status_note: String,
     open_menu: Option<OpenMenu>,
     menu_hover_idx: Option<usize>,
+    /// Dropdown item armed by a press (it runs on the mouse-up over the same item).
+    menu_armed: Option<String>,
+    /// Button of the current press + which dropdown was open when it went down
+    /// (a dropdown that a press opened accepts press-drag-release on its items).
+    menu_press: Option<(u8, Option<MenuKey>)>,
+    /// In-window modal control armed by a left press (runs on the mouse-up over it).
+    modal_armed: Option<HitAction>,
     shape_drag: Option<ShapeDrag>,
     text_edit: Option<TextEditState>,
     crop: Option<CropState>,
@@ -173,6 +225,9 @@ impl AppState {
             status_note,
             open_menu: None,
             menu_hover_idx: None,
+            menu_armed: None,
+            menu_press: None,
+            modal_armed: None,
             shape_drag: None,
             text_edit: None,
             crop: None,
@@ -756,6 +811,126 @@ impl AppState {
                 false
             }
         }
+    }
+
+    /// Run a clicked in-window modal control (called on its mouse-up, or on the press for
+    /// text-field focus). Returns whether the frame needs a repaint.
+    fn activate_modal_hit(&mut self, act: HitAction, text: &mut TextEngine) -> bool {
+        let mut need = false;
+        match act {
+            HitAction::ColorPickerApply(c) => {
+                if let Some(ActiveModal::ColorPicker(m)) = self.modal.take() {
+                    if m.slot == 1 { self.cfg.color1 = c; } else { self.cfg.color2 = c; }
+                }
+                need = true;
+            }
+            HitAction::ModalClose => {
+                self.modal = None;
+                need = true;
+            }
+            HitAction::UnsavedSave => {
+                if let Some(ActiveModal::UnsavedConfirm { action }) = self.modal.take() {
+                    if self.save_current(text, false) {
+                        self.execute_pending_action(action, text);
+                    }
+                }
+                need = true;
+            }
+            HitAction::UnsavedDiscard => {
+                if let Some(ActiveModal::UnsavedConfirm { action }) = self.modal.take() {
+                    self.execute_pending_action(action, text);
+                }
+                need = true;
+            }
+            HitAction::ResizeUnit(pct) => {
+                if let Some(ActiveModal::Resize(ref mut m)) = self.modal {
+                    m.set_unit(pct);
+                    need = true;
+                }
+            }
+            HitAction::ResizeField(fld) => {
+                if let Some(ActiveModal::Resize(ref mut m)) = self.modal {
+                    m.active_field = fld;
+                    need = true;
+                }
+            }
+            HitAction::ResizeToggleAspect => {
+                if let Some(ActiveModal::Resize(ref mut m)) = self.modal {
+                    m.keep_aspect = !m.keep_aspect;
+                    m.sync_aspect(true);
+                    need = true;
+                }
+            }
+            HitAction::ResizeToggleSmooth => {
+                if let Some(ActiveModal::Resize(ref mut m)) = self.modal {
+                    m.smooth = !m.smooth;
+                    need = true;
+                }
+            }
+            HitAction::ResizeApply => {
+                if let Some(ActiveModal::Resize(m)) = self.modal.take() {
+                    let (nw, nh) = m.target_size();
+                    let (kh, kv) = m.skew_degrees();
+                    self.canvas.resize_image_ex(nw, nh, m.smooth, kh, kv, self.cfg.color2);
+                    self.view.center(self.canvas.w, self.canvas.h, self.scale);
+                    self.title_dirty = true;
+                    self.status_note = format!("Resized to {} × {} px.", self.canvas.w, self.canvas.h);
+                    need = true;
+                }
+            }
+            HitAction::CanvasField(fld) => {
+                if let Some(ActiveModal::CanvasSize(ref mut m)) = self.modal {
+                    m.active_field = fld;
+                    need = true;
+                }
+            }
+            HitAction::CanvasAnchor(ax, ay) => {
+                if let Some(ActiveModal::CanvasSize(ref mut m)) = self.modal {
+                    m.anchor_x = ax;
+                    m.anchor_y = ay;
+                    need = true;
+                }
+            }
+            HitAction::CanvasToggleTransparent => {
+                if let Some(ActiveModal::CanvasSize(ref mut m)) = self.modal {
+                    m.transparent = !m.transparent;
+                    need = true;
+                }
+            }
+            HitAction::CanvasApply => {
+                if let Some(ActiveModal::CanvasSize(m)) = self.modal.take() {
+                    let (nw, nh) = m.target_size();
+                    self.canvas.resize_canvas_anchored(nw, nh, m.anchor_x, m.anchor_y, self.cfg.color2, m.transparent);
+                    self.view.center(self.canvas.w, self.canvas.h, self.scale);
+                    self.title_dirty = true;
+                    self.status_note = format!("Canvas size set to {} × {} px.", self.canvas.w, self.canvas.h);
+                    need = true;
+                }
+            }
+            HitAction::QualityDelta(delta) => {
+                if let Some(ActiveModal::Quality(ref mut m)) = self.modal {
+                    m.quality = (m.quality + delta).clamp(1, 100);
+                    need = true;
+                }
+            }
+            HitAction::QualityApply => {
+                if let Some(ActiveModal::Quality(m)) = self.modal.take() {
+                    if m.is_webp {
+                        self.cfg.webp_quality = m.quality.clamp(1, 100);
+                    } else {
+                        self.cfg.jpeg_quality = m.quality.clamp(1, 100);
+                    }
+                    if let Some(tp) = m.target_path {
+                        self.save_to_path_direct(&tp);
+                    } else {
+                        self.status_note = format!("{} quality set to {}%.", m.fmt_label, m.quality);
+                    }
+                    need = true;
+                }
+            }
+            _ => {}
+        }
+        need
     }
 
     fn save_current(&mut self, text_eng: &mut TextEngine, ask_dialog: bool) -> bool {
@@ -1909,6 +2084,7 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                 view: &app.view,
                 active_tool: app.active_tool,
                 hover_action: app.hover_action.as_ref(),
+                pressed_action: app.modal_armed.as_ref(),
                 cursor_win: app.cursor_win,
                 cursor_img: app.cursor_img,
                 status_note: &app.status_note,
@@ -2146,6 +2322,9 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                         continue;
                     }
 
+                    app.menu_armed = None;
+                    app.menu_press = Some((bp.detail, app.open_menu.as_ref().map(menu_key)));
+
                     // Search hits in reverse order (topmost overlays first)
                     let mut matched: Option<(HitAction, i32, i32, i32, i32)> = None;
                     for hb in layout.hits.iter().rev() {
@@ -2155,146 +2334,36 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                         }
                     }
 
-                    // Modal click handling
+                    // Modal click handling: buttons, toggles and swatches arm on the left press
+                    // and run on the mouse-up over the same control (dragging off cancels);
+                    // text fields take focus on the press.
                     if app.modal.is_some() {
-                        if let Some((act, ..)) = matched {
-                            match act {
-                                HitAction::ColorPickerApply(c) => {
-                                    if let Some(ActiveModal::ColorPicker(m)) = app.modal.take() {
-                                        if m.slot == 1 { app.cfg.color1 = c; } else { app.cfg.color2 = c; }
-                                    }
-                                    need = true;
-                                }
-                                HitAction::ModalClose => {
-                                    app.modal = None;
-                                    need = true;
-                                }
-                                HitAction::UnsavedSave => {
-                                    if let Some(ActiveModal::UnsavedConfirm { action }) = app.modal.take() {
-                                        if app.save_current(&mut text, false) {
-                                            app.execute_pending_action(action, &mut text);
-                                        }
-                                    }
-                                    need = true;
-                                }
-                                HitAction::UnsavedDiscard => {
-                                    if let Some(ActiveModal::UnsavedConfirm { action }) = app.modal.take() {
-                                        app.execute_pending_action(action, &mut text);
-                                    }
-                                    need = true;
-                                }
-                                HitAction::ResizeUnit(pct) => {
-                                    if let Some(ActiveModal::Resize(ref mut m)) = app.modal {
-                                        m.set_unit(pct);
-                                        need = true;
-                                    }
-                                }
-                                HitAction::ResizeField(fld) => {
-                                    if let Some(ActiveModal::Resize(ref mut m)) = app.modal {
-                                        m.active_field = fld;
-                                        need = true;
-                                    }
-                                }
-                                HitAction::ResizeToggleAspect => {
-                                    if let Some(ActiveModal::Resize(ref mut m)) = app.modal {
-                                        m.keep_aspect = !m.keep_aspect;
-                                        m.sync_aspect(true);
-                                        need = true;
-                                    }
-                                }
-                                HitAction::ResizeToggleSmooth => {
-                                    if let Some(ActiveModal::Resize(ref mut m)) = app.modal {
-                                        m.smooth = !m.smooth;
-                                        need = true;
-                                    }
-                                }
-                                HitAction::ResizeApply => {
-                                    if let Some(ActiveModal::Resize(m)) = app.modal.take() {
-                                        let (nw, nh) = m.target_size();
-                                        let (kh, kv) = m.skew_degrees();
-                                        app.canvas.resize_image_ex(nw, nh, m.smooth, kh, kv, app.cfg.color2);
-                                        app.view.center(app.canvas.w, app.canvas.h, app.scale);
-                                        app.title_dirty = true;
-                                        app.status_note = format!("Resized to {} × {} px.", app.canvas.w, app.canvas.h);
-                                        need = true;
-                                    }
-                                }
-                                HitAction::CanvasField(fld) => {
-                                    if let Some(ActiveModal::CanvasSize(ref mut m)) = app.modal {
-                                        m.active_field = fld;
-                                        need = true;
-                                    }
-                                }
-                                HitAction::CanvasAnchor(ax, ay) => {
-                                    if let Some(ActiveModal::CanvasSize(ref mut m)) = app.modal {
-                                        m.anchor_x = ax;
-                                        m.anchor_y = ay;
-                                        need = true;
-                                    }
-                                }
-                                HitAction::CanvasToggleTransparent => {
-                                    if let Some(ActiveModal::CanvasSize(ref mut m)) = app.modal {
-                                        m.transparent = !m.transparent;
-                                        need = true;
-                                    }
-                                }
-                                HitAction::CanvasApply => {
-                                    if let Some(ActiveModal::CanvasSize(m)) = app.modal.take() {
-                                        let (nw, nh) = m.target_size();
-                                        app.canvas.resize_canvas_anchored(nw, nh, m.anchor_x, m.anchor_y, app.cfg.color2, m.transparent);
-                                        app.view.center(app.canvas.w, app.canvas.h, app.scale);
-                                        app.title_dirty = true;
-                                        app.status_note = format!("Canvas size set to {} × {} px.", app.canvas.w, app.canvas.h);
-                                        need = true;
-                                    }
-                                }
-                                HitAction::QualityDelta(delta) => {
-                                    if let Some(ActiveModal::Quality(ref mut m)) = app.modal {
-                                        m.quality = (m.quality + delta).clamp(1, 100);
-                                        need = true;
-                                    }
-                                }
-                                HitAction::QualityApply => {
-                                    if let Some(ActiveModal::Quality(m)) = app.modal.take() {
-                                        if m.is_webp {
-                                            app.cfg.webp_quality = m.quality.clamp(1, 100);
-                                        } else {
-                                            app.cfg.jpeg_quality = m.quality.clamp(1, 100);
-                                        }
-                                        if let Some(tp) = m.target_path {
-                                            app.save_to_path_direct(&tp);
-                                        } else {
-                                            app.status_note = format!("{} quality set to {}%.", m.fmt_label, m.quality);
-                                        }
-                                        need = true;
-                                    }
-                                }
-                                _ => {
-                                    if !matches!(
-                                        app.modal,
-                                        Some(
-                                            ActiveModal::UnsavedConfirm { .. }
-                                                | ActiveModal::Resize(_)
-                                                | ActiveModal::CanvasSize(_)
-                                                | ActiveModal::Quality(_)
-                                        )
-                                    ) {
-                                        app.modal = None;
+                        app.modal_armed = None;
+                        match matched {
+                            Some((act, ..)) if is_modal_control(&act) => {
+                                if bp.detail == 1 {
+                                    if modal_control_acts_on_press(&act) {
+                                        need |= app.activate_modal_hit(act, &mut text);
+                                    } else {
+                                        app.modal_armed = Some(act);
                                         need = true;
                                     }
                                 }
                             }
-                        } else if !matches!(
-                            app.modal,
-                            Some(
-                                ActiveModal::UnsavedConfirm { .. }
-                                    | ActiveModal::Resize(_)
-                                    | ActiveModal::CanvasSize(_)
-                                    | ActiveModal::Quality(_)
-                            )
-                        ) {
-                            app.modal = None;
-                            need = true;
+                            _ => {
+                                if !matches!(
+                                    app.modal,
+                                    Some(
+                                        ActiveModal::UnsavedConfirm { .. }
+                                            | ActiveModal::Resize(_)
+                                            | ActiveModal::CanvasSize(_)
+                                            | ActiveModal::Quality(_)
+                                    )
+                                ) {
+                                    app.modal = None;
+                                    need = true;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -2302,7 +2371,8 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                     // Open dropdown menu handling
                     if app.open_menu.is_some() {
                         if let Some((HitAction::MenuItem(id), ..)) = matched {
-                            app.run_menu_action(&id, &mut text, pw as i32, ph as i32);
+                            // Mouse-down only arms the item; it runs on ButtonRelease.
+                            app.menu_armed = Some(id);
                             need = true;
                             continue;
                         }
@@ -2610,7 +2680,29 @@ fn run_paint(opts: LaunchOpts) -> i32 {
                         pending_hover = Some((px, py));
                     }
                 }
-                Event::ButtonRelease(_) => {
+                Event::ButtonRelease(br) => {
+                    if br.detail == 1 {
+                        if let Some(armed_ctl) = app.modal_armed.take() {
+                            let (px, py) = (br.event_x as i32, br.event_y as i32);
+                            let released_on = layout.hits.iter().rev().find(|h| h.contains(px, py)).map(|h| &h.action);
+                            if modal_release_fires(Some(&armed_ctl), released_on) {
+                                app.activate_modal_hit(armed_ctl, &mut text);
+                            }
+                            need = true;
+                        }
+                    }
+                    let armed = app.menu_armed.take();
+                    if let Some((button, menu_before)) = app.menu_press.take() {
+                        let (px, py) = (br.event_x as i32, br.event_y as i32);
+                        let open_now = app.open_menu.as_ref().map(menu_key);
+                        let released_on = layout.hits.iter().rev().find(|h| h.contains(px, py)).map(|h| h.action.clone());
+                        if let (true, Some(_), Some(HitAction::MenuItem(id))) = (button == br.detail, open_now, released_on) {
+                            if release_runs_menu_item(armed.as_deref(), &id, open_now != menu_before) {
+                                app.run_menu_action(&id, &mut text, pw as i32, ph as i32);
+                                need = true;
+                            }
+                        }
+                    }
                     if let Some((px, py, shift, ctrl, alt)) = pending_drag_motion.take() {
                         if app.handle_canvas_motion(px, py, shift, ctrl, alt) {
                             need = true;
@@ -3253,6 +3345,54 @@ fn __nfua_orig_main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dropdown_items_run_on_release_only() {
+        use super::release_runs_menu_item as runs;
+        assert!(runs(Some("save_as"), "save_as", false), "press + release on the same item");
+        assert!(!runs(Some("save_as"), "save", false), "pressed one item, released on another");
+        assert!(!runs(None, "save_as", false), "release without a press on an item");
+        assert!(runs(None, "save_as", true), "press on the title, drag, release on the item");
+    }
+
+    #[test]
+    fn modal_buttons_run_on_release_over_the_same_control() {
+        use super::{is_modal_control, modal_control_acts_on_press, modal_release_fires as fires};
+        use crate::ui::HitAction as A;
+        // Press -> release inside the same button fires.
+        assert!(fires(Some(&A::ResizeApply), Some(&A::ResizeApply)));
+        assert!(fires(Some(&A::UnsavedSave), Some(&A::UnsavedSave)));
+        // Press -> drag off -> release outside (or on another control) cancels.
+        assert!(!fires(Some(&A::UnsavedSave), None));
+        assert!(!fires(Some(&A::UnsavedSave), Some(&A::UnsavedDiscard)));
+        assert!(!fires(Some(&A::CanvasAnchor(0, 0)), Some(&A::CanvasAnchor(1, 1))));
+        // A release without an armed control (e.g. the click that opened the modal) is inert.
+        assert!(!fires(None, Some(&A::QualityApply)));
+        // Text fields focus on press; buttons, toggles and swatches wait for the mouse-up.
+        assert!(modal_control_acts_on_press(&A::ResizeField(1)));
+        assert!(modal_control_acts_on_press(&A::CanvasField(0)));
+        for a in [A::ModalClose, A::UnsavedSave, A::UnsavedDiscard, A::ResizeApply, A::ResizeToggleAspect,
+                  A::CanvasApply, A::CanvasToggleTransparent, A::QualityApply, A::QualityDelta(5),
+                  A::ColorPickerApply((1, 2, 3)), A::ResizeUnit(true)] {
+            assert!(is_modal_control(&a), "{a:?} is a modal control");
+            assert!(!modal_control_acts_on_press(&a), "{a:?} must run on mouse-up");
+        }
+        assert!(!is_modal_control(&A::Undo), "base-window hits are not modal controls");
+    }
+
+    #[test]
+    fn pressed_modal_hit_only_while_pointer_on_armed_control() {
+        use crate::ui::{pressed_modal_hit, HitAction as A, HitBox};
+        let hits = vec![
+            HitBox { x: 0, y: 0, w: 50, h: 20, action: A::UnsavedSave },
+            HitBox { x: 60, y: 0, w: 50, h: 20, action: A::ModalClose },
+        ];
+        let save = A::UnsavedSave;
+        assert_eq!(pressed_modal_hit(&hits, Some(&save), Some((10, 10))).map(|h| h.x), Some(0));
+        assert!(pressed_modal_hit(&hits, Some(&save), Some((70, 10))).is_none(), "dragged onto another button");
+        assert!(pressed_modal_hit(&hits, Some(&save), Some((200, 10))).is_none(), "dragged off");
+        assert!(pressed_modal_hit(&hits, None, Some((10, 10))).is_none(), "nothing armed");
+    }
+
     use super::*;
     use crate::theme::ShapeMode;
 

@@ -221,7 +221,15 @@ impl OsdDaemon {
         let depth = screen.root_depth;
         let root_visual = screen.root_visual;
 
-        let scale = x11::app_scale(wire::APP);
+        let scale = {
+            let s = x11::app_scale(wire::APP);
+            let strict = f64::from(nfua_common_rs::shm_surface::detect_scale_strict(Some(&conn), screen_num));
+            if (s - 1.0).abs() < 0.01 && (strict - 1.0).abs() > 0.01 {
+                strict.clamp(1.0, 4.0)
+            } else {
+                s
+            }
+        };
         let settings = OsdSettings::load();
         let theme_cache = ThemeCache::new();
         let text_renderer = TextRenderer::new();

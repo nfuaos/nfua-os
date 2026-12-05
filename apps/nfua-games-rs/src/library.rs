@@ -90,6 +90,13 @@ pub struct Game {
 }
 
 impl Game {
+    #[cfg(test)]
+    pub fn for_tests(source: &str, launch: Vec<String>) -> Self {
+        let mut g = launcher_game(format!("{source}:test"), source, "", "Test Game", String::new());
+        g.launch = launch;
+        g
+    }
+
     pub fn is_installed(&self) -> bool {
         self.installed || self.installing
     }
@@ -2766,7 +2773,10 @@ pub fn build_plan(g: &Game, prof: &GameProfile, snap: &LinksSnapshot) -> LaunchP
                 _ => {}
             }
         }
-        let needs_env = prof.fps_cap > 0
+        let needs_env = prof.fps_cap != 0
+            || prof.vsync != "default"
+            || !prof.preset.is_empty()
+            || prof.cpu_mode != "default"
             || prof.hud == "off"
             || prof.game_mode == "on"
             || !prof.env.is_empty()

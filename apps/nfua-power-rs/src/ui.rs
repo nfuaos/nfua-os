@@ -204,6 +204,7 @@ struct AppState {
     pos: usize,
     laptop_demo: bool,
     laptop: bool,
+    form_factor: FormFactor,
     has_method: bool,
     can_sleep: bool,
     plans: PlansInfo,
@@ -261,6 +262,7 @@ impl AppState {
             pos: 0,
             laptop_demo: opts.laptop_demo,
             laptop: false,
+            form_factor: FormFactor::Desktop,
             has_method: false,
             can_sleep: true,
             plans: PlansInfo::default(),
@@ -332,6 +334,11 @@ impl AppState {
             self.upower.battery.state = Some("discharging".into());
         }
         self.laptop = self.upower.is_laptop();
+        self.form_factor = if self.laptop {
+            FormFactor::Laptop
+        } else {
+            detect_form_factor()
+        };
         self.cooling = power::cooling_state(Some(!cooling::in_automation()));
         self.has_method = power::override_prog("display_off").is_some();
         self.can_sleep = power::possible("sleep");
@@ -1774,24 +1781,22 @@ fn render_plans_page(
 
     let active = st.plans.active.clone();
 
-    let descs = [
-        (
-            "balanced",
-            "Automatically balances performance with energy consumption on capable hardware.",
-        ),
-        (
-            "power-saver",
-            "Saves energy by reducing your computer's performance where possible.",
-        ),
-        (
-            "performance",
-            "Favors performance, but may use more energy.",
-        ),
-        (
-            "max-performance",
-            "Never sleeps, never turns off display or hard disks, never returns to login screen — uninterrupted maximum performance.",
-        ),
-    ];
+    let on_battery = st.upower.effective_on_battery();
+    y += draw_profile_badge(
+        surf,
+        text,
+        x,
+        y,
+        w,
+        &profile_badge_text(st.form_factor, on_battery),
+        scale,
+        pal,
+        clip_top,
+        clip_bot,
+    );
+    y += px(10.0, scale);
+
+    let descs = plan_descriptions(st.form_factor, on_battery);
     for (name, desc) in descs {
         let is_act = active.as_deref() == Some(name);
         y += render_plan_row(st, surf, text, scale, x, y, w, name, desc, true, is_act, clip_top, clip_bot);
@@ -1970,11 +1975,7 @@ fn render_plan_row(
     let (asc, _desc, lh) = text.line_metrics(12.0, scale, FontRole::UiBold);
     let radio_cx = x as f32 + 8.0 * scale;
     let radio_cy = y as f32 + lh as f32 * 0.5;
-    let title = if name == "balanced" {
-        format!("{} (recommended)", plan_text(name))
-    } else {
-        plan_text(name).to_string()
-    };
+    let title = plan_row_title(name);
 
     let radio_id = HitId::PlanRadio(name.to_string());
     let edit_id = HitId::PlanEdit(name.to_string());
@@ -2096,6 +2097,136 @@ fn render_plan_row(
     );
     cy += dh + px(12.0, scale);
     cy - y
+}
+
+// ------------------------------------------------------------------ form factor & plan texts
+
+/// The hardware class the power plans are tuned for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormFactor {
+    Desktop,
+    Laptop,
+}
+
+pub const POWER_SUPPLY_DIR: &str = "/sys/class/power_supply";
+pub const DMI_CHASSIS_TYPE: &str = "/sys/class/dmi/id/chassis_type";
+/// SMBIOS chassis types of battery-powered machines: Portable, Laptop, Notebook, Hand Held,
+/// Sub Notebook, Convertible, Detachable.
+pub const LAPTOP_CHASSIS: [u32; 7] = [8, 9, 10, 11, 14, 31, 32];
+
+/// Desktop or laptop, from the live sysfs.
+pub fn detect_form_factor() -> FormFactor {
+    detect_form_factor_in(Path::new(POWER_SUPPLY_DIR), Path::new(DMI_CHASSIS_TYPE))
+}
+
+fn read_trimmed(p: &Path) -> Option<String> {
+    std::fs::read_to_string(p).ok().map(|s| s.trim().to_string())
+}
+
+/// A system battery (`type == Battery`, `scope != Device`) under `power_supply_dir` means a
+/// laptop: wireless mice / keyboards / headsets report `scope = Device` and never count.
+/// Without one, a laptop-class DMI chassis type still means a laptop.
+pub fn detect_form_factor_in(power_supply_dir: &Path, dmi_chassis: &Path) -> FormFactor {
+    if let Ok(rd) = std::fs::read_dir(power_supply_dir) {
+        for e in rd.flatten() {
+            let d = e.path();
+            let is_battery = read_trimmed(&d.join("type")).is_some_and(|t| t.eq_ignore_ascii_case("Battery"));
+            let device_scope = read_trimmed(&d.join("scope")).is_some_and(|s| s.eq_ignore_ascii_case("Device"));
+            if is_battery && !device_scope {
+                return FormFactor::Laptop;
+            }
+        }
+    }
+    let chassis = read_trimmed(dmi_chassis).and_then(|s| s.parse::<u32>().ok());
+    match chassis {
+        Some(c) if LAPTOP_CHASSIS.contains(&c) => FormFactor::Laptop,
+        _ => FormFactor::Desktop,
+    }
+}
+
+/// The detected-profile pill shown above the plan list.
+pub fn profile_badge_text(ff: FormFactor, on_battery: bool) -> String {
+    match (ff, on_battery) {
+        (FormFactor::Desktop, _) => "Desktop Profile (AC) \u{2014} Auto-detected".into(),
+        (FormFactor::Laptop, false) => "Laptop Profile \u{b7} Plugged In (AC) \u{2014} Auto-detected".into(),
+        (FormFactor::Laptop, true) => {
+            "Laptop Profile \u{b7} On Battery \u{2014} Auto-detected (Eco GPU/CPU floors active)".into()
+        }
+    }
+}
+
+/// Plan radio title in the plan list.
+pub fn plan_row_title(name: &str) -> String {
+    match name {
+        "balanced" => "Balanced \u{2014} NFUA Snappy (recommended)".into(),
+        "max-performance" => "Maximum performance (Zero Downclock)".into(),
+        _ => plan_text(name).to_string(),
+    }
+}
+
+/// What each plan does to CPU, GPU VRAM, PowerMizer, fans and battery, for this machine.
+pub fn plan_descriptions(ff: FormFactor, on_battery: bool) -> [(&'static str, &'static str); 4] {
+    let balanced = if ff == FormFactor::Laptop && on_battery {
+        "Battery-friendly smoothness \u{2014} drops GPU VRAM to stock idle and uses eco CPU balance_power on battery, then automatically unlocks full Snappy P3 desktop clocks when plugged in."
+    } else {
+        "Instant zero-lag desktop without high idle power \u{2014} keeps a mid-tier GPU VRAM floor (P3, e.g. ~5001 MHz) and ~45% CPU floor on AC to eliminate 1-second 4K/high-Hz window drag lag while fans stay silent at 0%. Auto-drops to stock on laptop battery."
+    };
+    [
+        ("balanced", balanced),
+        (
+            "power-saver",
+            "Lowest idle power & max battery \u{2014} lets CPU drop to minimum MHz (powersave / EPP power) and GPU VRAM drop to stock 405 MHz (P8). Best for laptops on battery or quiet overnight idle.",
+        ),
+        (
+            "performance",
+            "Fast gaming & heavy work \u{2014} CPU performance governor (~65% floor, EPP performance), Snappy P3 GPU VRAM floor, and NVIDIA Adaptive boost (AMD peak profile) on AC.",
+        ),
+        (
+            "max-performance",
+            "All out, zero downclocking \u{2014} locks CPU min clock to max (Turbo ON), locks GPU to Prefer Maximum Performance + full VRAM floor (no ramp delay), never sleeps, and never dims the display.",
+        ),
+    ]
+}
+
+/// Sharp-cornered pill with the detected profile; returns its height.
+fn draw_profile_badge(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    w: i32,
+    label: &str,
+    scale: f32,
+    pal: Palette,
+    clip_top: i32,
+    clip_bot: i32,
+) -> i32 {
+    let (asc, _desc, lh) = text.line_metrics(12.0, scale, FontRole::UiBold);
+    let pad_x = px(10.0, scale);
+    let pad_y = px(4.0, scale);
+    let tw = text.measure_width(label, 12.0, scale, FontRole::UiBold);
+    let bw_pill = (tw + 2 * pad_x).min(w);
+    let h = lh + 2 * pad_y;
+    if y + h >= clip_top && y <= clip_bot {
+        surf.fill_rect(x, y, bw_pill, h, pal.cp_info_bg);
+        surf.stroke_rect(x, y, bw_pill, h, scale.round().max(1.0) as i32, pal.cp_info_line);
+        let bw = surf.width();
+        let bh = surf.height();
+        text.draw_line_bgra(
+            surf.pixels_mut(),
+            bw,
+            bh,
+            x + pad_x,
+            y + pad_y + asc,
+            x + bw_pill - pad_x,
+            label,
+            12.0,
+            scale,
+            FontRole::UiBold,
+            pal.cp_text,
+        );
+    }
+    h
 }
 
 fn build_honest_text(info: &PlansInfo, cooling: &CoolingState) -> (String, bool) {
@@ -4546,6 +4677,104 @@ fn push_search_char(text: &mut String, ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_supply(root: &Path, name: &str, files: &[(&str, &str)]) {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        for (k, v) in files {
+            std::fs::write(d.join(k), format!("{v}\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_detect_form_factor_fake_sysfs() {
+        let root = std::env::temp_dir().join(format!("nfua-power-ff-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let no_dmi = root.join("missing-chassis");
+        let dmi = root.join("chassis_type");
+
+        // Desktop with a wireless mouse + keyboard battery (scope = Device) and a mains entry.
+        let desk = root.join("desk");
+        fake_supply(&desk, "hidpp_battery_0", &[("type", "Battery"), ("scope", "Device")]);
+        fake_supply(&desk, "hid-kbd-battery", &[("type", "Battery"), ("scope", "Device")]);
+        fake_supply(&desk, "AC", &[("type", "Mains"), ("online", "1")]);
+        assert_eq!(detect_form_factor_in(&desk, &no_dmi), FormFactor::Desktop);
+        std::fs::write(&dmi, "3\n").unwrap();
+        assert_eq!(detect_form_factor_in(&desk, &dmi), FormFactor::Desktop, "chassis 3 = desktop");
+
+        // Laptop with BAT0 (no scope file, or scope = System).
+        let lap = root.join("lap");
+        fake_supply(&lap, "BAT0", &[("type", "Battery")]);
+        assert_eq!(detect_form_factor_in(&lap, &no_dmi), FormFactor::Laptop);
+        let lap2 = root.join("lap2");
+        fake_supply(&lap2, "BAT1", &[("type", "Battery"), ("scope", "System")]);
+        assert_eq!(detect_form_factor_in(&lap2, &no_dmi), FormFactor::Laptop);
+
+        // DMI chassis fallback: no system battery visible, laptop-class chassis.
+        for c in LAPTOP_CHASSIS {
+            std::fs::write(&dmi, format!("{c}\n")).unwrap();
+            assert_eq!(detect_form_factor_in(&desk, &dmi), FormFactor::Laptop, "chassis {c}");
+        }
+        for c in ["1", "3", "4", "6", "7", "13", "35", "junk"] {
+            std::fs::write(&dmi, format!("{c}\n")).unwrap();
+            assert_eq!(detect_form_factor_in(&desk, &dmi), FormFactor::Desktop, "chassis {c}");
+        }
+        // No power_supply folder at all.
+        assert_eq!(detect_form_factor_in(&root.join("none"), &no_dmi), FormFactor::Desktop);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_profile_badge_texts() {
+        assert_eq!(profile_badge_text(FormFactor::Desktop, false), "Desktop Profile (AC) \u{2014} Auto-detected");
+        assert_eq!(profile_badge_text(FormFactor::Desktop, true), "Desktop Profile (AC) \u{2014} Auto-detected");
+        assert_eq!(
+            profile_badge_text(FormFactor::Laptop, false),
+            "Laptop Profile \u{b7} Plugged In (AC) \u{2014} Auto-detected"
+        );
+        assert_eq!(
+            profile_badge_text(FormFactor::Laptop, true),
+            "Laptop Profile \u{b7} On Battery \u{2014} Auto-detected (Eco GPU/CPU floors active)"
+        );
+    }
+
+    #[test]
+    fn test_plan_titles_and_descriptions_are_clear() {
+        assert_eq!(plan_row_title("balanced"), "Balanced \u{2014} NFUA Snappy (recommended)");
+        assert_eq!(plan_row_title("power-saver"), "Power saver");
+        assert_eq!(plan_row_title("performance"), "High performance");
+        assert_eq!(plan_row_title("max-performance"), "Maximum performance (Zero Downclock)");
+
+        for (ff, bat) in [
+            (FormFactor::Desktop, false),
+            (FormFactor::Laptop, false),
+            (FormFactor::Laptop, true),
+        ] {
+            let d = plan_descriptions(ff, bat);
+            let names: Vec<_> = d.iter().map(|(n, _)| *n).collect();
+            assert_eq!(names, ["balanced", "power-saver", "performance", "max-performance"]);
+            for (name, desc) in d {
+                assert!(desc.contains("CPU"), "{name}: CPU explained");
+                assert!(desc.contains("GPU"), "{name}: GPU explained");
+                assert!(desc.len() > 80, "{name}: a real sentence");
+            }
+            let get = |n: &str| d.iter().find(|(k, _)| *k == n).unwrap().1;
+            assert!(get("power-saver").contains("405 MHz") && get("power-saver").contains("battery"));
+            assert!(get("performance").contains("Adaptive") && get("performance").contains("EPP performance"));
+            assert!(get("max-performance").contains("Prefer Maximum Performance"));
+            assert!(get("max-performance").contains("Turbo ON"));
+            let bal = get("balanced");
+            assert!(bal.contains("battery"), "balanced mentions battery");
+            if ff == FormFactor::Laptop && bat {
+                assert!(bal.starts_with("Battery-friendly smoothness"));
+                assert!(bal.contains("balance_power") && bal.contains("plugged in"));
+            } else {
+                assert!(bal.starts_with("Instant zero-lag desktop"));
+                assert!(bal.contains("P3") && bal.contains("45% CPU floor") && bal.contains("fans"));
+            }
+        }
+    }
 
     fn drafts(plan: &str) -> (ButtonsDraft, EditDraft) {
         (

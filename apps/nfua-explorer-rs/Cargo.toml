@@ -8,6 +8,7 @@ description = "Drop-in fast native Rust File Explorer with multi-tab, My PC, Tra
 
 [dependencies]
 nfua-common-rs = { path = "../../crates/nfua-common-rs" }
+nfua-ui = { path = "../../crates/nfua-ui" }
 image.workspace = true
 libc.workspace = true
 png.workspace = true

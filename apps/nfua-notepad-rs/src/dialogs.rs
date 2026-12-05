@@ -512,6 +512,8 @@ pub fn show_unsaved_dialog(
 
     let mut focused_btn: usize = 0; // 0 = Save, 1 = Don't Save, 2 = Cancel
     let mut hovered_btn: Option<usize> = None;
+    // Button pressed with the left button: it fires on mouse-up over the same button.
+    let mut pressed_btn: Option<usize> = None;
 
     let render = |mw: &mut ModalWin,
                   text: &mut TextEngine,
@@ -633,7 +635,12 @@ pub fn show_unsaved_dialog(
                 }
                 Event::ButtonPress(bp) if bp.event == mw.win && bp.detail == 1 => {
                     let (px, py) = (i32::from(bp.event_x), i32::from(bp.event_y));
-                    if let Some(idx) = btn_rects.iter().position(|r| r.contains(px, py)) {
+                    pressed_btn = btn_rects.iter().position(|r| r.contains(px, py));
+                }
+                Event::ButtonRelease(br) if br.event == mw.win && br.detail == 1 => {
+                    let (px, py) = (i32::from(br.event_x), i32::from(br.event_y));
+                    let over = btn_rects.iter().position(|r| r.contains(px, py));
+                    if let Some(idx) = pressed_btn.take().filter(|&p| Some(p) == over) {
                         choice = match idx {
                             0 => UnsavedChoice::Save,
                             1 => UnsavedChoice::DontSave,

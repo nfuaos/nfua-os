@@ -83,6 +83,18 @@ pub const POWER_ROWS: &[(&str, &str, Option<char>)] = &[
 
 pub const MAX_ROWS: usize = 5;
 
+/// Main page: the five actions as one row of square tiles (logical px).
+pub const TILE_W: i32 = 128;
+pub const TILE_H: i32 = 112;
+pub const TILE_GAP: i32 = 12;
+/// Troubleshoot page: one tile per row in a centred column (logical px).
+pub const LIST_W: i32 = 440;
+pub const LIST_H: i32 = 40;
+pub const LIST_STRIDE: i32 = 46;
+/// Header with the 3x3 emblem and the screen title (logical px from the monitor top).
+pub const HEADER_TOP: i32 = 18;
+pub const HEADER_H: i32 = 44;
+
 #[derive(Debug, Clone)]
 pub struct Item {
     pub id: String,
@@ -200,8 +212,25 @@ impl Model {
 
     fn col(&self) -> (i32, i32) {
         let (mx, _my, mw, _mh) = self.mon;
-        let w = self.px(360);
+        let w = self.px(LIST_W);
         (mx + (mw - w) / 2, w)
+    }
+
+    /// Left edge of the main page's tile row.
+    fn tile_row_x(&self) -> i32 {
+        let (mx, _my, mw, _mh) = self.mon;
+        let n = MAIN_LINKS.len() as i32;
+        let total = n * self.px(TILE_W) + (n - 1) * self.px(TILE_GAP);
+        mx + (mw - total) / 2
+    }
+
+    /// Header strip (emblem + title), shown on every page but pick mode.
+    pub fn header_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        if self.page == "pick" {
+            return None;
+        }
+        let (mx, my, mw, _mh) = self.mon;
+        Some((mx, my + self.px(HEADER_TOP), mw, self.px(HEADER_H)))
     }
 
     fn panel_h(&self, n: usize) -> i32 {
@@ -224,12 +253,11 @@ impl Model {
     /// `(rows_on_screen, top_of_links, cancel_y)` — exact 1:1 port of `Model._geometry()`.
     fn geometry(&self, page: &str) -> (usize, i32, i32) {
         let (_mx, my, _mw, mh) = self.mon;
-        let n_links = if page == "main" {
-            MAIN_LINKS.len()
+        let block = if page == "main" {
+            self.px(TILE_H) + self.px(6)
         } else {
-            TROUBLE_LINKS.len()
-        } as i32;
-        let block = n_links * self.px(46);
+            TROUBLE_LINKS.len() as i32 * self.px(LIST_STRIDE)
+        };
         let below = self.below_links(page);
         let shift = if page == "troubleshoot" {
             self.px(30)
@@ -394,11 +422,18 @@ impl Model {
         } else {
             "troubleshoot"
         });
+        let tx = self.tile_row_x();
         for (i, &(iid, label, acc)) in links.iter().enumerate() {
+            let rect = if self.page == "main" {
+                let x = tx + (i as i32) * (self.px(TILE_W) + self.px(TILE_GAP));
+                (x, top, self.px(TILE_W), self.px(TILE_H))
+            } else {
+                (cx, top + (i as i32) * self.px(LIST_STRIDE), cw, self.px(LIST_H))
+            };
             items.push(Item {
                 id: iid.to_string(),
                 kind: "link",
-                rect: (cx, top + (i as i32) * self.px(46), cw, self.px(40)),
+                rect,
                 label: label.to_string(),
                 accel: acc,
                 enabled: true,
@@ -427,10 +462,10 @@ impl Model {
             id: "cancel".into(),
             kind: "button",
             rect: (
-                mx + (mw - self.px(120)) / 2,
+                mx + (mw - self.px(160)) / 2,
                 cancel_y,
-                self.px(120),
-                self.px(34),
+                self.px(160),
+                self.px(36),
             ),
             label: "Cancel".into(),
             accel: None,
@@ -841,7 +876,8 @@ impl Model {
         self.activate(target)
     }
 
-    fn row_of_focus(&self) -> Option<usize> {
+    /// Row the one-key E / F / G accelerators act on (badged in the panel).
+    pub fn row_of_focus(&self) -> Option<usize> {
         if let Some(it) = self.find(&self.focus) {
             if it.row.is_some() {
                 return it.row;
@@ -1096,5 +1132,46 @@ mod tests {
         assert!(m.focus_visible);
         // One key 'f' activates force:0
         assert_eq!(m.key(b'f' as u32, true), Some("force:0".to_string()));
+    }
+
+    #[test]
+    fn test_main_tile_row_header_and_mouse_up_drag_off() {
+        for &(w, h, sc) in &[(3840, 2160, 2.0f32), (1920, 1080, 1.0), (1366, 768, 1.0), (1280, 720, 1.0)] {
+            let mut m = Model::new(w, h, sc, None);
+            m.set_rows(vec![mk_row(1, "Hung Game", 3001, true, Protection::None)]);
+            let tiles: Vec<Item> = m.layout().into_iter().filter(|it| it.kind == "link").collect();
+            assert_eq!(tiles.len(), MAIN_LINKS.len());
+            for (a, b) in tiles.iter().zip(tiles.iter().skip(1)) {
+                assert_eq!(a.rect.1, b.rect.1, "one row on {w}x{h}");
+                assert_eq!(a.rect.2, a.rect.3 + m.px(TILE_W - TILE_H), "tile size on {w}x{h}");
+                assert!(a.rect.0 + a.rect.2 < b.rect.0, "tiles overlap on {w}x{h}");
+            }
+            let first = tiles[0].rect;
+            let last = tiles[tiles.len() - 1].rect;
+            assert!(first.0 >= 0 && last.0 + last.2 <= w, "row fits {w}x{h}");
+            let (_hx, hy, _hw, hh) = m.header_rect().unwrap();
+            let (_px, py, _pw, ph) = m.panel_rect().unwrap();
+            assert!(hy + hh <= py, "header clears the panel on {w}x{h}");
+            assert!(py + ph <= first.1, "panel clears the tiles on {w}x{h}");
+        }
+
+        let mut m = Model::new(3840, 2160, 2.0, None);
+        let lock = m.find("lock").unwrap();
+        let (cx, cy) = (lock.rect.0 + lock.rect.2 / 2, lock.rect.1 + lock.rect.3 / 2);
+        // Press arms only; dragging off and releasing elsewhere cancels.
+        m.press(cx, cy);
+        assert_eq!(m.pressed.as_deref(), Some("lock"));
+        assert_eq!(m.release(cx, cy - m.px(400)), None);
+        assert_eq!(m.pressed, None);
+        // Press + release on the same tile fires on the release.
+        m.press(cx, cy);
+        assert_eq!(m.release(cx, cy), Some("lock".to_string()));
+        // Pressing one tile and releasing on another fires neither.
+        let tm = m.find("taskmgr").unwrap();
+        m.press(cx, cy);
+        assert_eq!(m.release(tm.rect.0 + 4, tm.rect.1 + 4), None);
+        // Header is hidden in pick mode.
+        m.page = "pick";
+        assert!(m.header_rect().is_none());
     }
 }

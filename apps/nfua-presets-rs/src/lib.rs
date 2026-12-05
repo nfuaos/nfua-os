@@ -284,6 +284,63 @@ fn resolve_self_binary() -> PathBuf {
     env::current_exe().unwrap_or_else(|_| PathBuf::from(APP))
 }
 
+/// Hit-test one point of the wheel window (window-relative pixels).
+/// `HoverTarget::None` = outside the blades (a click there closes the wheel).
+fn wheel_hit(side: u32, scale: f32, n: usize, rel_x: i32, rel_y: i32) -> HoverTarget {
+    let cx = (side as f32) * 0.5;
+    let dx = rel_x as f32 - cx;
+    let dy = rel_y as f32 - cx;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist <= R_IN * scale {
+        HoverTarget::Centre
+    } else if dist <= (OUTER_BOUND + 150.0) * scale && n > 0 {
+        let ang = (-dy).atan2(dx).to_degrees().rem_euclid(360.0);
+        HoverTarget::Slice(index_for_angle(n, ang))
+    } else {
+        HoverTarget::None
+    }
+}
+
+/// What a left / middle button release does on the open wheel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseAction {
+    /// Press and release on the same blade: apply that preset.
+    Choose(usize),
+    /// Press and release on the hub or outside: close the wheel.
+    Close(&'static str),
+    /// Pressed on one target, released on another: the click is dropped, the wheel stays open.
+    DragOff,
+    /// A release without a press seen by the wheel (the press opened it): ignored.
+    Ignore,
+}
+
+fn wheel_release_action(pressed: Option<HoverTarget>, released: HoverTarget) -> ReleaseAction {
+    match pressed {
+        None => ReleaseAction::Ignore,
+        Some(p) if p != released => ReleaseAction::DragOff,
+        Some(HoverTarget::Slice(i)) => ReleaseAction::Choose(i),
+        Some(HoverTarget::Centre) => ReleaseAction::Close("centre"),
+        Some(HoverTarget::None) => ReleaseAction::Close("outside"),
+    }
+}
+
+/// Number keys pick a blade by position: the top-row digit or the keypad digit,
+/// matched on the base (group 0) keymap so they work in any layout (Ukrainian too).
+fn digit_index(phys: &PhysicalKeys, kc: u8) -> Option<usize> {
+    const XK_KP_1: u32 = 0xffb1;
+    (0..9u32)
+        .find(|&d| phys.is_keycode(kc, 0x0031 + d) || phys.is_keycode(kc, XK_KP_1 + d))
+        .map(|d| d as usize)
+}
+
+/// The preset `state.json` says is active (the single source of truth for `--status`).
+fn disk_active() -> Option<String> {
+    model::read_state()
+        .get("active")
+        .and_then(Value::as_str)
+        .map(String::from)
+}
+
 fn spawn_apply_process(preset_id: &str, test_mode: bool) {
     if model::in_automation() || test_mode {
         return;
@@ -371,6 +428,7 @@ fn run_app(initial: InitialMode) -> i32 {
         EventMask::EXPOSURE
             | EventMask::KEY_PRESS
             | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
             | EventMask::POINTER_MOTION,
     ) {
         Ok(w) => w,
@@ -424,6 +482,7 @@ fn run_app(initial: InitialMode) -> i32 {
         .and_then(Value::as_str)
         .map(String::from);
     let mut wheel_hover = HoverTarget::None;
+    let mut wheel_pressed: Option<HoverTarget> = None;
     let mut wheel_shown = false;
     let mut wheel_shown_at: Option<Instant> = None;
     let mut wheel_paints: u64 = 0;
@@ -500,10 +559,7 @@ fn run_app(initial: InitialMode) -> i32 {
                          paints: &mut u64,
                          ctx: &mut Ctx| {
         *presets = model::wheel_order(&model::load_presets().0);
-        *active_id = model::read_state()
-            .get("active")
-            .and_then(Value::as_str)
-            .map(String::from);
+        *active_id = disk_active();
         *hover = HoverTarget::None;
         let (px, py) = conn
             .query_pointer(root)
@@ -741,18 +797,13 @@ fn run_app(initial: InitialMode) -> i32 {
                     need_wheel_repaint = true;
                 }
                 Event::MotionNotify(e) => {
-                    let cx = (side as f32) * 0.5;
-                    let dx = (e.root_x as i32 - win_x) as f32 - cx;
-                    let dy = (e.root_y as i32 - win_y) as f32 - cx;
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    let new_h = if dist <= R_IN * scale {
-                        HoverTarget::Centre
-                    } else if dist <= (OUTER_BOUND + 150.0) * scale && !wheel_presets.is_empty() {
-                        let ang = (-dy).atan2(dx).to_degrees().rem_euclid(360.0);
-                        HoverTarget::Slice(index_for_angle(wheel_presets.len(), ang))
-                    } else {
-                        HoverTarget::None
-                    };
+                    let new_h = wheel_hit(
+                        side,
+                        scale,
+                        wheel_presets.len(),
+                        e.root_x as i32 - win_x,
+                        e.root_y as i32 - win_y,
+                    );
                     if new_h != wheel_hover {
                         wheel_hover = new_h;
                         need_wheel_repaint = true;
@@ -773,24 +824,27 @@ fn run_app(initial: InitialMode) -> i32 {
                         );
                         open_editor_tab = Some(ConfigTab::Wheel);
                     } else if e.detail == 1 || e.detail == 2 {
-                        let cx = (side as f32) * 0.5;
-                        let dx = (e.root_x as i32 - win_x) as f32 - cx;
-                        let dy = (e.root_y as i32 - win_y) as f32 - cx;
-                        let dist = (dx * dx + dy * dy).sqrt();
-                        if dist <= R_IN * scale || dist > (OUTER_BOUND + 150.0) * scale {
-                            hide_wheel(
-                                if dist <= R_IN * scale { "centre" } else { "outside" },
-                                &conn,
-                                &mut wheel_surface,
-                                &mut under_buf,
-                                &mut grab_guard,
-                                &mut wheel_shown,
-                                &mut wheel_shown_at,
-                                &mut last_event,
-                            );
-                        } else if !wheel_presets.is_empty() {
-                            let ang = (-dy).atan2(dx).to_degrees().rem_euclid(360.0);
-                            let idx = index_for_angle(wheel_presets.len(), ang);
+                        // Act on the release (MouseUp), like a real button: remember
+                        // where the press landed; a release elsewhere drops the click.
+                        wheel_pressed = Some(wheel_hit(
+                            side,
+                            scale,
+                            wheel_presets.len(),
+                            e.root_x as i32 - win_x,
+                            e.root_y as i32 - win_y,
+                        ));
+                    }
+                }
+                Event::ButtonRelease(e) if e.detail == 1 || e.detail == 2 => {
+                    let rel = wheel_hit(
+                        side,
+                        scale,
+                        wheel_presets.len(),
+                        e.root_x as i32 - win_x,
+                        e.root_y as i32 - win_y,
+                    );
+                    match wheel_release_action(wheel_pressed.take(), rel) {
+                        ReleaseAction::Choose(idx) => {
                             if let Some(pr) = wheel_presets.get(idx).cloned() {
                                 hide_wheel(
                                     "",
@@ -802,11 +856,28 @@ fn run_app(initial: InitialMode) -> i32 {
                                     &mut wheel_shown_at,
                                     &mut last_event,
                                 );
-                                active_id = if pr.restore { None } else { Some(pr.id.clone()) };
+                                active_id = Some(pr.id.clone());
                                 last_event = Some(("chosen".into(), pr.id.clone()));
                                 spawn_apply_process(&pr.id, test_mode);
                             }
                         }
+                        ReleaseAction::Close(why) => {
+                            hide_wheel(
+                                why,
+                                &conn,
+                                &mut wheel_surface,
+                                &mut under_buf,
+                                &mut grab_guard,
+                                &mut wheel_shown,
+                                &mut wheel_shown_at,
+                                &mut last_event,
+                            );
+                        }
+                        ReleaseAction::DragOff => {
+                            last_event = Some(("drag-off".into(), String::new()));
+                            wheel_shown_at = Some(Instant::now());
+                        }
+                        ReleaseAction::Ignore => {}
                     }
                 }
                 Event::KeyPress(e) => {
@@ -861,7 +932,7 @@ fn run_app(initial: InitialMode) -> i32 {
                                     &mut wheel_shown_at,
                                     &mut last_event,
                                 );
-                                active_id = if pr.restore { None } else { Some(pr.id.clone()) };
+                                active_id = Some(pr.id.clone());
                                 last_event = Some(("chosen".into(), pr.id.clone()));
                                 spawn_apply_process(&pr.id, test_mode);
                             }
@@ -877,27 +948,21 @@ fn run_app(initial: InitialMode) -> i32 {
                                 &mut last_event,
                             );
                         }
-                    } else {
-                        for d in 0..6u32 {
-                            if phys_keys.is_keycode(kc, 0x0031 + d) {
-                                if let Some(pr) = wheel_presets.get(d as usize).cloned() {
-                                    hide_wheel(
-                                        "",
-                                        &conn,
-                                        &mut wheel_surface,
-                                        &mut under_buf,
-                                        &mut grab_guard,
-                                        &mut wheel_shown,
-                                        &mut wheel_shown_at,
-                                        &mut last_event,
-                                    );
-                                    active_id =
-                                        if pr.restore { None } else { Some(pr.id.clone()) };
-                                    last_event = Some(("chosen".into(), pr.id.clone()));
-                                    spawn_apply_process(&pr.id, test_mode);
-                                }
-                                break;
-                            }
+                    } else if let Some(d) = digit_index(&phys_keys, kc) {
+                        if let Some(pr) = wheel_presets.get(d).cloned() {
+                            hide_wheel(
+                                "",
+                                &conn,
+                                &mut wheel_surface,
+                                &mut under_buf,
+                                &mut grab_guard,
+                                &mut wheel_shown,
+                                &mut wheel_shown_at,
+                                &mut last_event,
+                            );
+                            active_id = Some(pr.id.clone());
+                            last_event = Some(("chosen".into(), pr.id.clone()));
+                            spawn_apply_process(&pr.id, test_mode);
                         }
                     }
                     wheel_shown_at = Some(Instant::now());
@@ -988,8 +1053,18 @@ fn run_app(initial: InitialMode) -> i32 {
                         );
                         st.insert("editor".into(), ed_status.clone());
                         st.insert("keep".into(), json!(keep));
-                        st.insert("active".into(), json!(active_id));
+                        // state.json is the truth: the apply runs in its own process and
+                        // may be refused, so the daemon's own guess is never reported.
                         let disk_st = model::read_state();
+                        st.insert(
+                            "active".into(),
+                            disk_st.get("active").cloned().unwrap_or(Value::Null),
+                        );
+                        st.insert(
+                            "active_name".into(),
+                            disk_st.get("active_name").cloned().unwrap_or(Value::Null),
+                        );
+                        st.insert("wheel_active".into(), json!(active_id));
                         st.insert(
                             "snapshot".into(),
                             json!(disk_st.get("snapshot").is_some_and(|v| !v.is_null())),
@@ -1027,6 +1102,7 @@ fn run_app(initial: InitialMode) -> i32 {
                             &mut wheel_ctx,
                         );
                         grab_guard = Some(WheelGrabGuard::try_acquire(&conn, wheel_win));
+                        wheel_pressed = None;
                         Some("OK".into())
                     }
                     "EDIT" => {
@@ -1325,14 +1401,7 @@ fn cmd_apply(name: &str, plan_only: bool, quiet: bool, force: bool) -> i32 {
         .and_then(Value::as_bool)
         != Some(false);
     let shown = if !quiet && osd_enabled {
-        let line = if res["ok"].as_bool() == Some(true) {
-            "Applied".to_string()
-        } else {
-            res["refused"]
-                .as_str()
-                .unwrap_or("Applied with warnings")
-                .to_string()
-        };
+        let line = model::apply_summary(&res);
         model::show_feedback(&ctx, &p.name, &line)
     } else {
         "none"
@@ -1785,4 +1854,32 @@ fn __nfua_orig_main() {
         other => fail(&format!("unknown option {other} (see --help)"), 2),
     };
     std::process::exit(rc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_release_acts_only_where_it_was_pressed() {
+        use HoverTarget::*;
+        assert_eq!(wheel_release_action(Some(Slice(1)), Slice(1)), ReleaseAction::Choose(1));
+        assert_eq!(wheel_release_action(Some(Slice(1)), Slice(2)), ReleaseAction::DragOff);
+        assert_eq!(wheel_release_action(Some(Slice(0)), Centre), ReleaseAction::DragOff);
+        assert_eq!(wheel_release_action(Some(Centre), Centre), ReleaseAction::Close("centre"));
+        assert_eq!(wheel_release_action(Some(None), None), ReleaseAction::Close("outside"));
+        assert_eq!(wheel_release_action(Option::None, Slice(0)), ReleaseAction::Ignore);
+    }
+
+    #[test]
+    fn test_wheel_hit_centre_slice_outside() {
+        let side = (SIDE_LOGICAL * 2.0).round() as u32;
+        let c = side as i32 / 2;
+        assert_eq!(wheel_hit(side, 2.0, 3, c, c), HoverTarget::Centre);
+        // The grabbed pointer can be far outside the window.
+        assert_eq!(wheel_hit(side, 2.0, 3, -1000, -1000), HoverTarget::None);
+        let r = ((R_IN + 40.0) * 2.0) as i32;
+        assert!(matches!(wheel_hit(side, 2.0, 3, c + r, c), HoverTarget::Slice(_)));
+        assert!(matches!(wheel_hit(side, 2.0, 0, c + r, c), HoverTarget::None));
+    }
 }

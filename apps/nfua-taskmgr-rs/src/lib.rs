@@ -2,6 +2,7 @@
 //! at 200% HiDPI with zero uncomposited X11 flicker, zero dotted-zero monospace,
 //! lazy NVML GPU telemetry, and `<= 5 MB` hidden resident footprint.
 
+mod bus;
 mod dialogs;
 mod nvml;
 mod render;
@@ -118,7 +119,7 @@ fn socket_path(standalone: bool) -> PathBuf {
 fn key_table() -> KeyTable {
     let mut t = KeyTable::new();
     t.insert("themeMode", KeySpec::word("follow", &["follow", "dark", "light"], "Theme mode"));
-    t.insert("alwaysOnTop", KeySpec::bool(true, "Keep window on top"));
+    t.insert("alwaysOnTop", KeySpec::bool(false, "Keep window on top"));
     t.insert("keepRunning", KeySpec::bool(true, "Keep running in background"));
     t.insert("groupByType", KeySpec::bool(true, "Group processes by type"));
     t.insert("cpuPerCore", KeySpec::bool(false, "Show logical processors grid"));
@@ -313,6 +314,10 @@ struct XUi {
     width: u32,
     height: u32,
     mapped: bool,
+    /// Minimized / unmapped by the window manager (cached from `WM_STATE` / map events, so
+    /// the telemetry tick never needs a round trip to know it). While set, the loop only
+    /// feeds the tray rings and never repaints.
+    iconic: bool,
     hits: Vec<HitRect>,
 }
 
@@ -444,6 +449,7 @@ impl XUi {
             width: w,
             height: h,
             mapped: false,
+            iconic: false,
             hits: Vec::new(),
         };
         if always_on_top {
@@ -608,6 +614,14 @@ impl XUi {
         let _ = self.conn.flush();
     }
 
+    /// Record the minimized state; true when the window just came back from minimized
+    /// (the caller then resumes the full process scan and repaints at once).
+    fn set_iconic(&mut self, iconic: bool) -> bool {
+        let restored = iconic_restored(self.iconic, iconic);
+        self.iconic = iconic;
+        restored
+    }
+
     fn is_iconic_state(&self) -> bool {
         if let Ok(cookie) = self.conn.get_property(
             false,
@@ -754,6 +768,7 @@ impl XUi {
             let _ = self.conn.map_window(self.win);
             self.mapped = true;
         }
+        self.iconic = false;
         self.paint(tel, cfg, ui);
         self.raise_and_activate(cfg.always_on_top);
     }
@@ -911,7 +926,7 @@ fn open_file_location(exe_path: &str) {
     let abs_str = abs.to_string_lossy();
     let uri = format!("file://{}", percent_encode_path(&abs_str));
     // Prefer standard org.freedesktop.FileManager1.ShowItems over session D-Bus
-    if let Ok(conn) = zbus::blocking::Connection::session() {
+    if let Ok(conn) = crate::bus::session() {
         let uris = vec![uri.as_str()];
         if conn
             .call_method(
@@ -1380,59 +1395,55 @@ fn query_app_pids_raw(
 ) -> HashSet<u32> {
     let mut set = HashSet::new();
     let my_pid = std::process::id();
-    if let Ok(cookie) = conn.get_property(false, root, atoms.net_client_list, AtomEnum::WINDOW, 0, 256)
-    {
-        if let Ok(reply) = cookie.reply() {
-            if let Some(wins) = reply.value32() {
-                for w in wins {
-                    let mut skip = false;
-                    if let Ok(tc) =
-                        conn.get_property(false, w, atoms.net_wm_window_type, AtomEnum::ATOM, 0, 8)
-                    {
-                        if let Ok(tr) = tc.reply() {
-                            if let Some(first_ty) = tr.value32().and_then(|mut it| it.next()) {
-                                if first_ty != atoms.net_wm_window_type_normal
-                                    && first_ty != atoms.net_wm_window_type_dialog
-                                {
-                                    skip = true;
-                                }
-                            }
-                        }
-                    }
-                    if skip {
-                        continue;
-                    }
-                    if let Ok(sc) =
-                        conn.get_property(false, w, atoms.net_wm_state, AtomEnum::ATOM, 0, 16)
-                    {
-                        if let Ok(sr) = sc.reply() {
-                            if let Some(mut it) = sr.value32() {
-                                if it.any(|a| a == atoms.net_wm_state_skip_taskbar) {
-                                    skip = true;
-                                }
-                            }
-                        }
-                    }
-                    if skip {
-                        continue;
-                    }
-                    if let Ok(pc) =
-                        conn.get_property(false, w, atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1)
-                    {
-                        if let Ok(pr) = pc.reply() {
-                            if let Some(pid) = pr.value32().and_then(|mut it| it.next()) {
-                                if pid > 1 {
-                                    set.insert(pid);
-                                }
-                            }
-                        }
-                    }
-                }
+    // Two round trips per tick regardless of the window count: the client list, then ALL
+    // per-window property requests pipelined (a blocking reply per property and window used
+    // to wake this thread 1 + 3 * windows times every telemetry tick).
+    let wins: Vec<Window> = conn
+        .get_property(false, root, atoms.net_client_list, AtomEnum::WINDOW, 0, 256)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().map(|it| it.collect()))
+        .unwrap_or_default();
+    let cookies: Vec<_> = wins
+        .iter()
+        .map(|&w| {
+            (
+                conn.get_property(false, w, atoms.net_wm_window_type, AtomEnum::ATOM, 0, 8).ok(),
+                conn.get_property(false, w, atoms.net_wm_state, AtomEnum::ATOM, 0, 16).ok(),
+                conn.get_property(false, w, atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1).ok(),
+            )
+        })
+        .collect();
+    for (tc, sc, pc) in cookies {
+        let first_ty = tc
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut it| it.next()));
+        let skip_taskbar = sc
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.value32().is_some_and(|mut it| it.any(|a| a == atoms.net_wm_state_skip_taskbar)))
+            .unwrap_or(false);
+        let pid = pc
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut it| it.next()));
+        if app_window_counts(
+            first_ty,
+            skip_taskbar,
+            atoms.net_wm_window_type_normal,
+            atoms.net_wm_window_type_dialog,
+        ) {
+            if let Some(pid) = pid.filter(|&p| p > 1) {
+                set.insert(pid);
             }
         }
     }
     include_self_if_mapped(&mut set, mapped, my_pid);
     set
+}
+
+/// A client-list window counts as an app window when it is untyped or a normal / dialog
+/// window, and is not flagged skip-taskbar.
+fn app_window_counts(first_type: Option<u32>, skip_taskbar: bool, normal: u32, dialog: u32) -> bool {
+    first_type.is_none_or(|t| t == normal || t == dialog) && !skip_taskbar
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1629,7 +1640,7 @@ fn service_control_dbus(unit_short: &str, group: &str, verb: &str) -> Result<(),
         _ => return Err(format!("Unknown service action: {verb}")),
     };
     if is_user {
-        let conn = zbus::blocking::Connection::session()
+        let conn = crate::bus::session()
             .map_err(|e| format!("Session D-Bus connection failed: {e}"))?;
         return conn
             .call_method(
@@ -1642,7 +1653,7 @@ fn service_control_dbus(unit_short: &str, group: &str, verb: &str) -> Result<(),
             .map(|_| ())
             .map_err(|e| format!("Failed to {verb} user service {unit} via systemd1 D-Bus: {e}"));
     }
-    let conn = zbus::blocking::Connection::system()
+    let conn = crate::bus::system()
         .map_err(|e| format!("System D-Bus connection failed: {e}"))?;
     let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&conn)
         .destination("org.freedesktop.systemd1")
@@ -3180,6 +3191,21 @@ fn search_edit_for_key(ks: u32, ctrl: bool) -> SearchEdit {
 /// Sleep budget of the main loop when nothing is queued: short slices only while a
 /// background worker (services / sessions) is due to hand back results, otherwise
 /// straight to the next telemetry tick, so an idle window wakes once per tick.
+/// True on the minimized -> shown transition (full scan + repaint resume at once).
+fn iconic_restored(was_iconic: bool, now_iconic: bool) -> bool {
+    was_iconic && !now_iconic
+}
+
+/// Telemetry tick of the main loop: the configured refresh speed while the window can be
+/// seen, a 1 Hz tray-meter tick while it is hidden in the tray or minimized.
+fn tray_tick_interval_ms(paintable: bool, configured_ms: u64) -> u64 {
+    if paintable {
+        configured_ms
+    } else {
+        1000
+    }
+}
+
 fn main_loop_wait_ms(until_tick: Duration, async_in_flight: bool) -> i32 {
     let ms = until_tick.as_millis().min(i32::MAX as u128) as i32;
     if async_in_flight {
@@ -3348,6 +3374,8 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
     if let Some(ref ov) = opts.theme_override {
         cfg.theme_mode = ov.clone();
     }
+    // Classic or Modern (Titanium Neon): global `ui_style` or `app_ui_styles.taskmgr`.
+    theme_tm::refresh_ui_style();
 
     let mut ui = UiState::default();
     ui.col_widths = ColumnWidths::load();
@@ -3444,9 +3472,11 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
         }
 
         // 1. Poll IPC commands + X11 fd + tray wake pipe cleanly using libc::poll (zero busy-wait!)
-        let tick_iv = Duration::from_millis(if visible { cfg.interval_ms() } else { 1000 });
+        // Minimized windows tick like the hidden tray (1 Hz) and never repaint.
+        let paintable = visible && !xui.as_ref().is_some_and(|x| x.iconic);
+        let tick_iv = Duration::from_millis(tray_tick_interval_ms(paintable, cfg.interval_ms()));
         let until_tick = tick_iv.saturating_sub(last_tick.elapsed());
-        let wait_ms = if (visible && dirty) || !pending_xevents.is_empty() {
+        let wait_ms = if (paintable && dirty) || !pending_xevents.is_empty() {
             0
         } else {
             main_loop_wait_ms(until_tick, tel.async_in_flight())
@@ -3832,6 +3862,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                 obj.insert("gpu_available".into(), json!(!tel.gpus.is_empty()));
                 obj.insert("gpu_name".into(), json!(gpu_name));
                 obj.insert("theme_light".into(), json!(cfg.effective_light()));
+                obj.insert("ui_style".into(), json!(theme_tm::ui_style().as_str()));
                 obj.insert("open_ms".into(), json!(last_open_ms));
                 obj.insert("rects".into(), rects_json);
                 return Some(Value::Object(obj).to_string());
@@ -3931,6 +3962,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
             let mut deferred_speed: Option<(i32, i32)> = None;
             let mut deferred_gpu_slot: Option<(usize, i32, i32)> = None;
             let mut deferred_ctx: Option<DeferredCtx> = None;
+            let mut restored = false;
 
             if let Some(ref mut x) = xui {
                 while let Ok(Some(ev)) = x.conn.poll_for_event() {
@@ -3958,13 +3990,20 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                             }
                         }
                         Event::PropertyNotify(e) => {
-                            if e.atom == x.atoms.wm_state
-                                && cfg.hide_when_minimized
-                                && tray_handle.is_some()
-                                && x.is_iconic_state()
-                            {
-                                hide_requested = true;
+                            if e.atom == x.atoms.wm_state && e.window == x.win {
+                                // One round trip per WM_STATE change, never per tick.
+                                let now_iconic = x.is_iconic_state();
+                                restored |= x.set_iconic(now_iconic);
+                                if now_iconic && cfg.hide_when_minimized && tray_handle.is_some() {
+                                    hide_requested = true;
+                                }
                             }
+                        }
+                        Event::UnmapNotify(e) if e.window == x.win => {
+                            x.set_iconic(true);
+                        }
+                        Event::MapNotify(e) if e.window == x.win => {
+                            restored |= x.set_iconic(false);
                         }
                         Event::LeaveNotify(_) => {
                             if col_drag.is_none() {
@@ -4595,6 +4634,17 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                 }
             }
 
+            if restored && !hide_requested && !close_requested {
+                // Back from minimized: resume the full process scan + repaint immediately.
+                if let Some(ref x) = xui {
+                    let mut ap = x.query_app_pids();
+                    include_self_if_mapped(&mut ap, true, std::process::id());
+                    tel.sample_sys(true, Some(&ap));
+                }
+                last_tick = Instant::now();
+                dirty = true;
+            }
+
             if hide_requested && !close_requested {
                 save_window_state(xui.as_ref(), &ui, &mut cfg, saved_summary_geom);
                 visible = false;
@@ -4626,15 +4676,17 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
         // 4. Periodic 1 Hz (or configured speed) telemetry tick
         if last_tick.elapsed() >= tick_iv {
             last_tick = Instant::now();
-            if visible {
+            let iconic = xui.as_ref().is_some_and(|x| x.iconic);
+            if visible && !iconic {
                 if cfg.speed != 3 {
                     let ap = xui.as_ref().map(|x| x.query_app_pids());
                     tel.sample_sys(true, ap.as_ref());
                     dirty = true;
                 }
-            } else {
-                // Lightweight hidden 1 Hz ring sample (CPU + RAM + Disk + Net, zero /proc scan, zero NVML!)
-                tel.sample_sys(false, None);
+            } else if !visible || cfg.speed != 3 {
+                // Hidden / minimized: tray-only 1 Hz ring sample (zero /proc/<pid> scan, zero
+                // cpufreq / hwmon reads, zero NVML, zero repaint); full scan resumes on show.
+                tel.sample_tray();
             }
             if let Some(ref mut tr) = tray_handle {
                 let samples = tel.cpu_hist.slice_last(32);
@@ -4646,6 +4698,8 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
             if cur_cfg_m != last_cfg_mtime || cur_theme_m != last_theme_mtime {
                 last_cfg_mtime = cur_cfg_m;
                 last_theme_mtime = cur_theme_m;
+                // Classic <-> Modern switch, accent or palette change: rebuild the look live.
+                theme_tm::refresh_ui_style();
                 if opts.theme_override.is_none() {
                     let fresh = TaskMgrConfig::load();
                     cfg.theme_mode = fresh.theme_mode;
@@ -4667,8 +4721,12 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
             }
         }
 
-        // 5. Present single atomic frame if dirty (zero flicker!)
-        if visible && dirty {
+        // 5. Present single atomic frame if dirty (zero flicker!). A minimized window keeps
+        // `dirty` and paints once it is restored.
+        let iconic = xui.as_ref().is_some_and(|x| x.iconic);
+        if visible && dirty && iconic {
+            // nothing to show
+        } else if visible && dirty {
             if let Some(ref mut x) = xui {
                 x.paint(&tel, &cfg, &mut ui);
                 if col_drag.is_none() {
@@ -5297,6 +5355,166 @@ mod tests {
         assert!(!kill_pid_safe(std::process::id(), false));
     }
 
+    fn px_at(s: &ShmSurface, x: i32, y: i32) -> (u8, u8, u8) {
+        let i = ((y as usize) * (s.width() as usize) + x as usize) * 4;
+        let p = s.pixels();
+        (p[i + 2], p[i + 1], p[i])
+    }
+
+    #[test]
+    fn test_modern_palette_is_titanium_neon_and_classic_untouched() {
+        use nfua_common_rs::theme::UiStyle;
+        let classic = TmPalette::for_style(false, UiStyle::Classic, "#0078d7");
+        assert!(!classic.modern);
+        assert_eq!(classic.bg, (0x20, 0x20, 0x20));
+        assert_eq!(classic.panel, (0x2b, 0x2b, 0x2b));
+        assert_eq!(classic.border, (0x53, 0x53, 0x53));
+        assert_eq!(classic.heat(0.0), (0x2c, 0x2a, 0x21));
+
+        let m = TmPalette::for_style(false, UiStyle::Modern, "#0078d7");
+        assert!(m.modern);
+        assert_eq!(m.canvas, (0x0b, 0x10, 0x18), "window canvas");
+        assert_eq!(m.bg, (0x10, 0x18, 0x26), "table / page surface");
+        assert_eq!(m.nav, (0x14, 0x1f, 0x30), "header + tab bar");
+        assert_eq!(m.border, (0x24, 0x35, 0x4d), "hairline dividers");
+        assert_eq!(m.line, (0x24, 0x35, 0x4d));
+        assert_eq!(m.hover, (0x16, 0x23, 0x38), "row hover");
+        assert_eq!(m.text, (0xee, 0xf4, 0xff));
+        assert_eq!(m.graph_bg, (0x0b, 0x10, 0x18));
+        // Heat map starts on the neon surface (no brown-grey cells) and warms up.
+        assert_eq!(m.heat(0.0), m.panel);
+        assert!(m.heat(0.9).0 > m.heat(0.2).0);
+        // Graph series colours stay the semantic Classic ones.
+        assert_eq!(m.cpu, classic.cpu);
+
+        let ml = TmPalette::for_style(true, UiStyle::Modern, "#0078d7");
+        assert!(ml.light && ml.modern);
+        assert_eq!(ml.canvas, (0xf2, 0xf6, 0xfc));
+        assert_eq!(ml.bg, (0xff, 0xff, 0xff));
+        assert_eq!(ml.border, (0xc5, 0xd4, 0xe8));
+        assert_eq!(TmPalette::for_style(true, UiStyle::Classic, "#0078d7").bg, (0xff, 0xff, 0xff));
+
+        // No flat warm-grey Classic remnants in any Modern surface slot.
+        for c in [m.bg, m.canvas, m.nav, m.panel, m.hover, m.hover_soft, m.border, m.btn_bg, m.field_bg, m.graph_bg] {
+            assert!(c.2 > c.0, "Modern slot {c:?} is neutral grey");
+        }
+    }
+
+    #[test]
+    fn test_frame_box_classic_is_exact_stroke_rect() {
+        let classic = TmPalette::for_mode(false);
+        let mut a = ShmSurface::new_offscreen(80, 50);
+        let mut b = ShmSurface::new_offscreen(80, 50);
+        a.clear((1, 2, 3));
+        b.clear((1, 2, 3));
+        a.fill_rect(10, 10, 50, 30, (9, 9, 9));
+        b.fill_rect(10, 10, 50, 30, (9, 9, 9));
+        classic.frame_box(&mut a, 10, 10, 50, 30, 1, classic.cpu, 2.0);
+        b.stroke_rect(10, 10, 50, 30, 1, classic.cpu);
+        assert_eq!(a.pixels(), b.pixels());
+
+        let m = TmPalette::for_style(false, nfua_common_rs::theme::UiStyle::Modern, "#0078d7");
+        let mut c = ShmSurface::new_offscreen(80, 50);
+        c.clear((1, 2, 3));
+        c.fill_rect(10, 10, 50, 30, (9, 9, 9));
+        m.frame_box(&mut c, 10, 10, 50, 30, 1, m.cpu, 2.0);
+        assert_eq!(px_at(&c, 10, 10), (1, 2, 3), "Modern box corner is rounded off");
+        assert_eq!(px_at(&c, 35, 25), (9, 9, 9), "interior untouched");
+    }
+
+    #[test]
+    fn test_render_frame_modern_vs_classic() {
+        use crate::render::render_frame_with;
+        use nfua_common_rs::theme::UiStyle;
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let mut cfg = TaskMgrConfig::default();
+        cfg.theme_mode = "dark".into();
+        let tel = Telemetry::new();
+        let scale = 1.0;
+        let (w, h) = (900u32, 600u32);
+        let paint = |pal: &TmPalette, text: &mut TextEngine, icons: &mut IconLoader, ui: &mut UiState| {
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let hits = render_frame_with(&mut surf, text, icons, &tel, &cfg, ui, pal, scale);
+            (surf, hits)
+        };
+
+        let classic = TmPalette::for_style(false, UiStyle::Classic, "#0078d7");
+        let modern = TmPalette::for_style(false, UiStyle::Modern, "#0078d7");
+        let mut ui = UiState::default();
+        let (cs, chits) = paint(&classic, &mut text, &mut icons, &mut ui);
+        let mut ui = UiState::default();
+        let (ms, mhits) = paint(&modern, &mut text, &mut icons, &mut ui);
+
+        // Same layout: Modern only restyles, every hit target stays put.
+        let rects = |hs: &[HitRect]| hs.iter().map(|r| (r.x, r.y, r.w, r.h)).collect::<Vec<_>>();
+        assert_eq!(rects(&chits), rects(&mhits));
+
+        // Header strip (menu bar area, right side, no text there).
+        assert_eq!(px_at(&cs, w as i32 - 3, 3), classic.bg);
+        assert_eq!(px_at(&ms, w as i32 - 300, 3), modern.nav);
+        // Footer.
+        assert_eq!(px_at(&ms, w as i32 / 2, h as i32 - 2), modern.canvas);
+        assert_eq!(px_at(&cs, w as i32 / 2, h as i32 - 2), classic.bg);
+
+        // Search pill: its top-right corner pixel is the header, not a square border.
+        let sb = mhits.iter().find(|r| matches!(r.target, HitTarget::SearchBox)).expect("search box");
+        assert_eq!(px_at(&ms, sb.x + sb.w - 1, sb.y), modern.nav, "search pill corner");
+        assert_ne!(px_at(&cs, sb.x + sb.w - 1, sb.y), classic.bg, "Classic search box stays square");
+        assert_eq!(px_at(&ms, sb.x + sb.w / 2, sb.y + sb.h / 2), modern.field_bg);
+
+        // Active tab: rounded accent-soft pill with an accent underline.
+        let tab = mhits.iter().find(|r| matches!(r.target, HitTarget::Tab(MainTab::Processes))).expect("tab");
+        assert_eq!(px_at(&ms, tab.x + tab.w / 2, tab.y + 3), modern.tab_sel);
+        assert_eq!(px_at(&ms, tab.x + 1, tab.y), modern.nav, "tab pill corner");
+
+        // No flat warm-grey Classic remnants anywhere in the Modern frame.
+        let warm = [(0x20, 0x20, 0x20), (0x2b, 0x2b, 0x2b), (0x1e, 0x1e, 0x1e), (0x19, 0x19, 0x19), (0x53, 0x53, 0x53)];
+        for y in (0..h as i32).step_by(7) {
+            for x in (0..w as i32).step_by(7) {
+                let p = px_at(&ms, x, y);
+                assert!(!warm.contains(&p), "Classic grey {p:?} at ({x},{y}) in Modern");
+            }
+        }
+    }
+
+    #[test]
+    fn test_modern_end_task_is_accent_pill() {
+        use crate::render::render_frame_with;
+        use nfua_common_rs::theme::UiStyle;
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let mut cfg = TaskMgrConfig::default();
+        cfg.theme_mode = "dark".into();
+        let tel = Telemetry::new();
+        let modern = TmPalette::for_style(false, UiStyle::Modern, "#0078d7");
+        let mut ui = UiState::default();
+        ui.selected_pid = Some(1);
+        let mut surf = ShmSurface::new_offscreen(900, 600);
+        let hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &modern, 1.0);
+        let b = hits.iter().find(|r| matches!(r.target, HitTarget::FooterAction)).expect("End task");
+        assert_eq!(px_at(&surf, b.x + 3, b.y + b.h / 2 - 5), modern.tok.accent, "accent fill");
+        assert_eq!(px_at(&surf, b.x, b.y), modern.canvas, "pill corner is the footer canvas");
+    }
+
+    #[test]
+    fn test_ui_style_state_switches_live() {
+        use crate::theme_tm::{set_ui_style, ui_style};
+        use nfua_common_rs::theme::UiStyle;
+        set_ui_style(UiStyle::Modern);
+        assert_eq!(ui_style(), UiStyle::Modern);
+        assert!(TmPalette::current(false).modern);
+        set_ui_style(UiStyle::Classic);
+        assert_eq!(ui_style(), UiStyle::Classic);
+        let c = TmPalette::current(false);
+        assert!(!c.modern);
+        assert_eq!(c.bg, (0x20, 0x20, 0x20));
+    }
+
     #[test]
     fn test_theme_heatmap_dark_and_light() {
         let dark = TmPalette::for_mode(false);
@@ -5712,15 +5930,15 @@ Memory Device
         let d = mk_tmp_dir("cfg-corrupt");
         let ini_p = d.join("config.ini");
         let json_p = d.join("config.json");
-        let _ = fs::write(&json_p, "{ \"alwaysOnTop\": false, \"span\": 9999, TRUNCATED...");
+        let _ = fs::write(&json_p, "{ \"alwaysOnTop\": true, \"span\": 9999, TRUNCATED...");
         let cfg = TaskMgrConfig::load_from_paths(&ini_p, &json_p);
-        assert!(cfg.always_on_top, "default always_on_top must be true (unkillable reachable!)");
+        assert!(!cfg.always_on_top, "default always_on_top must be false on fresh installs");
         assert_eq!(cfg.span, 60);
 
-        // Explicit valid false is respected
-        let _ = fs::write(&json_p, r#"{"alwaysOnTop": false, "span": 1800, "showKernelTimes": true}"#);
+        // Explicit valid true is respected
+        let _ = fs::write(&json_p, r#"{"alwaysOnTop": true, "span": 1800, "showKernelTimes": true}"#);
         let cfg2 = TaskMgrConfig::load_from_paths(&ini_p, &json_p);
-        assert!(!cfg2.always_on_top);
+        assert!(cfg2.always_on_top);
         assert_eq!(cfg2.span, 1800);
         assert!(cfg2.show_kernel_times);
         let _ = fs::remove_dir_all(&d);
@@ -6286,6 +6504,33 @@ Memory Device
         assert_eq!(main_loop_wait_ms(Duration::from_millis(20), true), 20);
         // Absurd durations never overflow the poll() timeout.
         assert_eq!(main_loop_wait_ms(Duration::from_secs(u64::MAX / 2), false), i32::MAX);
+    }
+
+    #[test]
+    fn test_hidden_and_minimized_tick_at_tray_rate() {
+        // Visible: the configured refresh speed (incl. 100 ms "very high" and 500 ms "high").
+        assert_eq!(tray_tick_interval_ms(true, 1000), 1000);
+        assert_eq!(tray_tick_interval_ms(true, 100), 100);
+        assert_eq!(tray_tick_interval_ms(true, 500), 500);
+        // Hidden in the tray or minimized: 1 Hz tray meter tick whatever the speed.
+        assert_eq!(tray_tick_interval_ms(false, 100), 1000);
+        assert_eq!(tray_tick_interval_ms(false, 4000), 1000);
+        // Only the minimized -> shown edge resumes the full scan + repaint.
+        assert!(iconic_restored(true, false));
+        assert!(!iconic_restored(false, false));
+        assert!(!iconic_restored(false, true));
+        assert!(!iconic_restored(true, true));
+    }
+
+    #[test]
+    fn test_app_window_filter() {
+        let (normal, dialog, dock) = (10, 11, 12);
+        assert!(app_window_counts(None, false, normal, dialog));
+        assert!(app_window_counts(Some(normal), false, normal, dialog));
+        assert!(app_window_counts(Some(dialog), false, normal, dialog));
+        assert!(!app_window_counts(Some(dock), false, normal, dialog));
+        assert!(!app_window_counts(Some(normal), true, normal, dialog));
+        assert!(!app_window_counts(None, true, normal, dialog));
     }
 
     #[test]

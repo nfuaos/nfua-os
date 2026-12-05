@@ -493,6 +493,150 @@ pub fn is_release_of(ev: &Event, button: u8) -> bool {
     matches!(ev, Event::ButtonRelease(r) if r.detail == button)
 }
 
+/// What the pointer is over inside an open menu (main popup or submenu), for [`MenuClickState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuHit {
+    /// Outside both the main popup and the open submenu.
+    Outside,
+    /// An enabled `Action` row: the only kind of row a click can activate.
+    Action,
+    /// A `Submenu` row (opens on press / hover, never activates).
+    Submenu,
+    /// A separator, a disabled row, or padding inside a popup.
+    Inert,
+}
+
+/// What the modal menu loop must do after a pointer button event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuClickStep {
+    /// Keep the menu open.
+    Stay,
+    /// Activate the row under the pointer (only ever returned for [`MenuHit::Action`]).
+    Activate,
+    /// Close the menu without a choice.
+    Dismiss,
+}
+
+/// Button1..Button5 bits of an X event `state` (a mouse button is held down).
+const BUTTONS_HELD_MASK: u16 = 0x1f00;
+
+/// A release this soon after the menu opened, with no drag onto a row, is the release of the
+/// click that opened the menu (menubar title / right-click) and never closes it.
+pub const MENU_OPEN_RELEASE_GUARD: Duration = Duration::from_millis(120);
+
+/// Mouse-up activation for popup menus, as on a standard desktop:
+/// * press on a row only arms it; the row activates on the release of that same button
+///   while the pointer is still over an enabled row (drag off + release = no action);
+/// * press-drag-release also works: a menu opened by a held press (menubar title or
+///   right-click) activates the row where that held button is released, once the pointer
+///   has been dragged onto a row;
+/// * the release of the opening click itself never activates or closes the menu;
+/// * a press outside the menu dismisses at once.
+#[derive(Debug, Clone, Default)]
+pub struct MenuClickState {
+    armed_button: Option<u8>,
+    dragged_onto_item: bool,
+}
+
+impl MenuClickState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The button armed by a press on a row, if any.
+    pub fn armed_button(&self) -> Option<u8> {
+        self.armed_button
+    }
+
+    /// Pointer motion; `buttons_held` = any mouse button is down (press-drag in progress).
+    pub fn on_motion(&mut self, hit: MenuHit, buttons_held: bool) {
+        if buttons_held && hit == MenuHit::Action {
+            self.dragged_onto_item = true;
+        }
+    }
+
+    pub fn on_press(&mut self, button: u8, hit: MenuHit) -> MenuClickStep {
+        match hit {
+            MenuHit::Outside => {
+                self.armed_button = None;
+                MenuClickStep::Dismiss
+            }
+            MenuHit::Action => {
+                self.armed_button = Some(button);
+                MenuClickStep::Stay
+            }
+            MenuHit::Submenu | MenuHit::Inert => {
+                self.armed_button = None;
+                MenuClickStep::Stay
+            }
+        }
+    }
+
+    /// `since_open` = time since the menu was mapped.
+    pub fn on_release(&mut self, button: u8, hit: MenuHit, since_open: Duration) -> MenuClickStep {
+        if let Some(armed) = self.armed_button {
+            if armed != button {
+                return MenuClickStep::Stay;
+            }
+            self.armed_button = None;
+            self.dragged_onto_item = false;
+            return match hit {
+                MenuHit::Action => MenuClickStep::Activate,
+                MenuHit::Outside => MenuClickStep::Dismiss,
+                MenuHit::Submenu | MenuHit::Inert => MenuClickStep::Stay,
+            };
+        }
+        // Not armed: the release of the press that opened the menu (or of a press that only
+        // opened a submenu / hit a separator).
+        let dragged = std::mem::take(&mut self.dragged_onto_item);
+        match hit {
+            MenuHit::Action if dragged => MenuClickStep::Activate,
+            MenuHit::Outside if dragged && since_open >= MENU_OPEN_RELEASE_GUARD => MenuClickStep::Dismiss,
+            _ => MenuClickStep::Stay,
+        }
+    }
+}
+
+fn menu_row_at(y: i32, g: &MenuGeometry) -> Option<usize> {
+    g.row_rects.iter().position(|&(ry, rh)| y >= ry && y < ry + rh)
+}
+
+/// The open submenu as seen by [`classify_menu_point`]: (items, geometry, x, y).
+type SubView<'s> = Option<(&'s [MenuItem], &'s MenuGeometry, i32, i32)>;
+
+/// Classify root point (`rx`, `ry`) against the main popup at (`mx`, `my`) and the open
+/// submenu. Returns the hit kind, the action id (for [`MenuHit::Action`]) and the main-menu
+/// row index (when the point is on a main-menu row).
+fn classify_menu_point(
+    items: &[MenuItem],
+    geom: &MenuGeometry,
+    mx: i32,
+    my: i32,
+    sub: SubView<'_>,
+    rx: i32,
+    ry: i32,
+) -> (MenuHit, Option<String>, Option<usize>) {
+    if let Some((sitems, sgeom, sx, sy)) = sub {
+        if rx >= sx && rx < sx + sgeom.width as i32 && ry >= sy && ry < sy + sgeom.height as i32 {
+            return match menu_row_at(ry - sy, sgeom).map(|i| &sitems[i]) {
+                Some(MenuItem::Action { id, enabled: true, .. }) => (MenuHit::Action, Some(id.clone()), None),
+                _ => (MenuHit::Inert, None, None),
+            };
+        }
+    }
+    if rx >= mx && rx < mx + geom.width as i32 && ry >= my && ry < my + geom.height as i32 {
+        return match menu_row_at(ry - my, geom) {
+            Some(i) => match &items[i] {
+                MenuItem::Action { id, enabled: true, .. } => (MenuHit::Action, Some(id.clone()), Some(i)),
+                MenuItem::Submenu { .. } => (MenuHit::Submenu, None, Some(i)),
+                _ => (MenuHit::Inert, None, Some(i)),
+            },
+            None => (MenuHit::Inert, None, None),
+        };
+    }
+    (MenuHit::Outside, None, None)
+}
+
 /// Drain events until the `ButtonRelease` of `button` arrives (or `timeout` passes), while the
 /// caller still holds its pointer grab. Returns `true` if the release was swallowed.
 /// Call right before ungrabbing / unmapping a popup that closed on a `ButtonPress`.
@@ -742,6 +886,7 @@ pub fn show_menubar_menu_with_tick<'a>(
         EventMask::EXPOSURE
             | EventMask::KEY_PRESS
             | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
             | EventMask::POINTER_MOTION,
     ) else {
         return MenuOutcome::Closed;
@@ -901,7 +1046,10 @@ pub fn show_menubar_menu_with_tick<'a>(
     let tick_interval = Duration::from_millis(100);
     let mut last_tick = Instant::now();
     let x11_fd = conn.stream().as_raw_fd();
+    // Only an outside press that dismisses the menu leaves a release to swallow: items
+    // activate on ButtonRelease (mouse-up), so that release is already consumed.
     let mut pending_release: Option<u8> = None;
+    let mut click = MenuClickState::new();
 
     'modal: loop {
         if let Some(limit) = max_wait {
@@ -932,6 +1080,12 @@ pub fn show_menubar_menu_with_tick<'a>(
                 Event::MotionNotify(e) => {
                     let rx = e.root_x as i32;
                     let ry = e.root_y as i32;
+                    // Press-drag-release: remember that a held button dragged onto a row.
+                    let buttons_held = u16::from(e.state) & BUTTONS_HELD_MASK != 0;
+                    if buttons_held {
+                        let sv = sub_popup.as_ref().map(|(_, _, si, sg, sx, sy, _)| (si.as_slice(), sg, *sx, *sy));
+                        click.on_motion(classify_menu_point(items, &geom, mx, my, sv, rx, ry).0, true);
+                    }
                     // Seamless menubar flyover (File <-> Options <-> View): immediately switch!
                     if !menubar_rects.is_empty() {
                         if let Some((midx, _)) = menubar_rects.iter().enumerate().find(|(i, &(bx, by, bw, bh))| {
@@ -987,37 +1141,44 @@ pub fn show_menubar_menu_with_tick<'a>(
                 Event::ButtonPress(e) => {
                     let rx = e.root_x as i32;
                     let ry = e.root_y as i32;
-                    // Whatever this press does (pick / dismiss), its release must stay ours.
-                    pending_release = Some(e.detail);
-                    if let Some((_, _, ref sitems, ref sgeom, sx, sy, _)) = sub_popup {
-                        if rx >= sx && rx < sx + sgeom.width as i32 && ry >= sy && ry < sy + sgeom.height as i32 {
-                            if let Some(i) = hit_row(ry - sy, sgeom) {
-                                if let MenuItem::Action { id, enabled: true, .. } = &sitems[i] {
-                                    result = Some(id.clone());
-                                }
-                            }
-                            break 'modal;
+                    let sv = sub_popup.as_ref().map(|(_, _, si, sg, sx, sy, _)| (si.as_slice(), sg, *sx, *sy));
+                    let (hit, _, row) = classify_menu_point(items, &geom, mx, my, sv, rx, ry);
+                    if click.on_press(e.detail, hit) == MenuClickStep::Dismiss {
+                        // Click outside dismisses immediately; its release must stay ours.
+                        result = None;
+                        pending_release = Some(e.detail);
+                        break 'modal;
+                    }
+                    // An item press only arms it (activation happens on ButtonRelease);
+                    // a submenu row opens its submenu right away.
+                    if let Some(i) = row {
+                        if hovered != Some(i) {
+                            hovered = Some(i);
+                            need_repaint = true;
+                        }
+                        if let MenuItem::Submenu { items: sub_items, .. } = &items[i] {
+                            open_sub(i, sub_items, None, &mut sub_popup, text, icons, &mut on_host_event);
                         }
                     }
-                    if rx >= mx && rx < mx + geom.width as i32 && ry >= my && ry < my + geom.height as i32 {
-                        if let Some(i) = hit_row(ry - my, &geom) {
-                            match &items[i] {
-                                MenuItem::Action { id, enabled: true, .. } => {
-                                    result = Some(id.clone());
-                                    break 'modal;
-                                }
-                                MenuItem::Submenu { items: sub_items, .. } => {
-                                    hovered = Some(i);
-                                    need_repaint = true;
-                                    open_sub(i, sub_items, None, &mut sub_popup, text, icons, &mut on_host_event);
-                                }
-                                _ => {}
-                            }
+                }
+                Event::ButtonRelease(e) => {
+                    let rx = e.root_x as i32;
+                    let ry = e.root_y as i32;
+                    let sv = sub_popup.as_ref().map(|(_, _, si, sg, sx, sy, _)| (si.as_slice(), sg, *sx, *sy));
+                    let (hit, id, _) = classify_menu_point(items, &geom, mx, my, sv, rx, ry);
+                    match click.on_release(e.detail, hit, started.elapsed()) {
+                        MenuClickStep::Activate => {
+                            // The release already happened: nothing left to swallow.
+                            result = id;
+                            pending_release = None;
+                            break 'modal;
                         }
-                    } else {
-                        // Click outside dismisses immediately!
-                        result = None;
-                        break 'modal;
+                        MenuClickStep::Dismiss => {
+                            result = None;
+                            pending_release = None;
+                            break 'modal;
+                        }
+                        MenuClickStep::Stay => {}
                     }
                 }
                 Event::KeyPress(e) => {
@@ -1152,7 +1313,7 @@ pub fn show_menubar_menu_with_tick<'a>(
         }
     }
 
-    // Click-through guard: if the menu closed on a ButtonPress (item picked or outside click),
+    // Click-through guard: if the menu closed on a ButtonPress (outside click),
     // eat its trailing ButtonRelease while the pointer grab is still ours, so it never reaches
     // (and activates) the control under the pointer in the parent window.
     if let (Some(button), true) = (pending_release, _ptr_grab.is_some()) {
@@ -1191,6 +1352,111 @@ mod tests {
         assert!(!is_release_of(&rel3, 1), "other button's release is not the trailing one");
         assert!(!is_release_of(&press1, 1), "a press is never the trailing release");
         assert!(is_release_of(&rel3, 3));
+    }
+
+    const LATE: Duration = Duration::from_millis(500);
+    const EARLY: Duration = Duration::from_millis(30);
+
+    #[test]
+    fn test_press_on_action_arms_without_activating() {
+        let mut c = MenuClickState::new();
+        assert_eq!(c.on_press(1, MenuHit::Action), MenuClickStep::Stay);
+        assert_eq!(c.armed_button(), Some(1));
+    }
+
+    #[test]
+    fn test_release_on_action_activates() {
+        let mut c = MenuClickState::new();
+        c.on_press(1, MenuHit::Action);
+        assert_eq!(c.on_release(1, MenuHit::Action, LATE), MenuClickStep::Activate);
+        assert_eq!(c.armed_button(), None);
+    }
+
+    #[test]
+    fn test_press_on_action_drag_off_release_does_not_activate() {
+        let mut c = MenuClickState::new();
+        c.on_press(1, MenuHit::Action);
+        c.on_motion(MenuHit::Inert, true);
+        assert_eq!(c.on_release(1, MenuHit::Inert, LATE), MenuClickStep::Stay, "separator / disabled: stay open");
+        c.on_press(1, MenuHit::Action);
+        assert_eq!(c.on_release(1, MenuHit::Outside, LATE), MenuClickStep::Dismiss, "released outside: close, no pick");
+        c.on_press(1, MenuHit::Action);
+        assert_eq!(c.on_release(1, MenuHit::Submenu, LATE), MenuClickStep::Stay);
+    }
+
+    #[test]
+    fn test_press_outside_dismisses() {
+        let mut c = MenuClickState::new();
+        assert_eq!(c.on_press(1, MenuHit::Outside), MenuClickStep::Dismiss);
+        assert_eq!(c.on_press(3, MenuHit::Outside), MenuClickStep::Dismiss);
+    }
+
+    #[test]
+    fn test_press_on_inert_or_submenu_stays_unarmed() {
+        let mut c = MenuClickState::new();
+        assert_eq!(c.on_press(1, MenuHit::Inert), MenuClickStep::Stay);
+        assert_eq!(c.armed_button(), None);
+        assert_eq!(c.on_press(1, MenuHit::Submenu), MenuClickStep::Stay);
+        assert_eq!(c.armed_button(), None);
+        assert_eq!(c.on_release(1, MenuHit::Submenu, LATE), MenuClickStep::Stay);
+    }
+
+    #[test]
+    fn test_opening_click_release_keeps_menu_open() {
+        // Menubar title / right-click: the opening press's release arrives unarmed.
+        let mut c = MenuClickState::new();
+        assert_eq!(c.on_release(1, MenuHit::Outside, EARLY), MenuClickStep::Stay);
+        assert_eq!(c.on_release(3, MenuHit::Outside, LATE), MenuClickStep::Stay, "held without dragging: stay");
+        // Right-click menu opens under the pointer: a release on the first row without a drag stays.
+        assert_eq!(c.on_release(3, MenuHit::Action, EARLY), MenuClickStep::Stay);
+        assert_eq!(c.on_release(3, MenuHit::Action, LATE), MenuClickStep::Stay);
+        // Plain motion without a held button is hover, not a drag.
+        c.on_motion(MenuHit::Action, false);
+        assert_eq!(c.on_release(1, MenuHit::Action, LATE), MenuClickStep::Stay);
+    }
+
+    #[test]
+    fn test_press_drag_release_activates() {
+        let mut c = MenuClickState::new();
+        c.on_motion(MenuHit::Action, true);
+        assert_eq!(c.on_release(1, MenuHit::Action, EARLY), MenuClickStep::Activate);
+        // Drag onto a row, then off the menu and release: close without a pick (after the guard).
+        c.on_motion(MenuHit::Action, true);
+        assert_eq!(c.on_release(1, MenuHit::Outside, LATE), MenuClickStep::Dismiss);
+        c.on_motion(MenuHit::Action, true);
+        assert_eq!(c.on_release(1, MenuHit::Outside, EARLY), MenuClickStep::Stay);
+    }
+
+    #[test]
+    fn test_other_button_release_does_not_fire_armed_item() {
+        let mut c = MenuClickState::new();
+        c.on_press(1, MenuHit::Action);
+        assert_eq!(c.on_release(3, MenuHit::Action, LATE), MenuClickStep::Stay);
+        assert_eq!(c.on_release(1, MenuHit::Action, LATE), MenuClickStep::Activate);
+    }
+
+    #[test]
+    fn test_classify_menu_point() {
+        let items = vec![
+            MenuItem::action("save_as", "Save As..."),
+            MenuItem::Separator,
+            MenuItem::submenu("More", vec![MenuItem::action("inner", "Inner")]),
+            MenuItem::action("off", "Off").with_enabled(false),
+        ];
+        let row = |y: i32, h: i32| (y, h);
+        let geom = MenuGeometry { width: 100, height: 80, row_rects: vec![row(2, 20), row(22, 6), row(28, 20), row(48, 20)] };
+        let sub_items = vec![MenuItem::action("inner", "Inner")];
+        let sgeom = MenuGeometry { width: 50, height: 24, row_rects: vec![row(2, 20)] };
+        let (mx, my) = (10, 10);
+        let c = |rx, ry, sub: SubView<'_>| classify_menu_point(&items, &geom, mx, my, sub, rx, ry);
+        assert_eq!(c(20, 15, None), (MenuHit::Action, Some("save_as".into()), Some(0)));
+        assert_eq!(c(20, 34, None), (MenuHit::Inert, None, Some(1)));
+        assert_eq!(c(20, 40, None), (MenuHit::Submenu, None, Some(2)));
+        assert_eq!(c(20, 60, None), (MenuHit::Inert, None, Some(3)));
+        assert_eq!(c(5, 5, None).0, MenuHit::Outside);
+        let sv: SubView<'_> = Some((sub_items.as_slice(), &sgeom, 108, 38));
+        assert_eq!(c(120, 45, sv), (MenuHit::Action, Some("inner".into()), None));
+        assert_eq!(c(120, 61, sv), (MenuHit::Inert, None, None));
     }
 
     #[test]

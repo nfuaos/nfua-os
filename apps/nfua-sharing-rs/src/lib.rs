@@ -125,6 +125,8 @@ fn cmd_list(as_json: bool) -> i32 {
     } else {
         println!("Network discovery (wsdd): not installed");
     }
+    let mdns: shares::MdnsState = serde_json::from_value(st["mdns"].clone()).unwrap_or_default();
+    println!("Network announcement (mDNS): {}", mdns.summary());
     let prot = st["password_protected"].as_bool().unwrap_or(true);
     let m2g = st["map_to_guest"].as_str().unwrap_or("never");
     println!(
@@ -509,6 +511,37 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn test_mdns_announcement_state_is_read_without_touching_it() {
+        let dir = make_temp_dir("mdns");
+        let file = dir.join("services").join("smb.service");
+        let none = shares::mdns_state_at(&file);
+        assert_eq!(none, shares::MdnsState::default());
+        assert_eq!(none.summary(), "mDNS daemon not installed");
+
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let off = shares::mdns_state_at(&file);
+        assert_eq!(off, shares::MdnsState { installed: true, advertised: false, foreign: false });
+        assert!(off.summary().starts_with("off"));
+
+        let ours = format!(
+            "<?xml version=\"1.0\" standalone='no'?>\n<!-- {} (_smb._tcp) -->\n<service-group>\n  <name replace-wildcards=\"yes\">%h</name>\n  <service>\n    <type>_smb._tcp</type>\n    <port>445</port>\n  </service>\n</service-group>\n",
+            shares::MDNS_MARK
+        );
+        fs::write(&file, &ours).unwrap();
+        let on = shares::mdns_state_at(&file);
+        assert!(on.installed && on.advertised && !on.foreign);
+        assert_eq!(on.summary(), "on (_smb._tcp, port 445)");
+        assert_eq!(fs::read_to_string(&file).unwrap(), ours, "reading never rewrites the file");
+
+        fs::write(&file, "<service-group><name>by hand</name></service-group>\n").unwrap();
+        let foreign = shares::mdns_state_at(&file);
+        assert!(foreign.installed && !foreign.advertised && foreign.foreign);
+        let v = serde_json::to_value(foreign).unwrap();
+        assert_eq!(v, json!({"installed": true, "advertised": false, "foreign": true}));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

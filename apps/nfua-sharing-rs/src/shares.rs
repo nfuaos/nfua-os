@@ -24,6 +24,10 @@ pub const ID: &str = "sharing";
 pub const REAL_SMBCONF: &str = "/etc/samba/smb.conf";
 pub const INCLUDE_FILE: &str = "/etc/samba/nfua-sharing.conf";
 pub const SERVICE_FILE: &str = "/usr/share/dbus-1/system-services/io.github.nfuaos.Sharing1.service";
+/// mDNS announcement the root helper writes while file sharing is on (`_smb._tcp`, port 445).
+pub const MDNS_SMB_SERVICE: &str = "/etc/avahi/services/smb.service";
+/// Marker inside the helper's announcement; a file without it was written by somebody else.
+pub const MDNS_MARK: &str = "nfua-sharing: announces this computer's file sharing";
 pub const EVERYONE: &str = "S-1-1-0";
 pub const USER_SID_PREFIX: &str = "S-1-22-1-";
 pub const GROUP_SID_PREFIX: &str = "S-1-22-2-";
@@ -1448,6 +1452,39 @@ pub fn own_share_network_paths(conf: &Conf) -> Vec<String> {
 }
 
 /// Complete state snapshot matching Python `shares.state()`.
+/// Whether this computer announces its file sharing on the local network (read-only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MdnsState {
+    /// The mDNS daemon's services folder exists.
+    pub installed: bool,
+    /// The helper's own `_smb._tcp` announcement is in place.
+    pub advertised: bool,
+    /// A file of the same name that the helper did not write (left alone).
+    pub foreign: bool,
+}
+
+impl MdnsState {
+    pub fn summary(&self) -> &'static str {
+        match (self.installed, self.advertised, self.foreign) {
+            (false, _, _) => "mDNS daemon not installed",
+            (_, true, _) => "on (_smb._tcp, port 445)",
+            (_, _, true) => "a service file of its own is in place (left as it is)",
+            _ => "off (announced while file sharing is on)",
+        }
+    }
+}
+
+pub fn mdns_state_at(service_file: &Path) -> MdnsState {
+    let installed = service_file.parent().is_some_and(Path::is_dir);
+    let text = fs::read_to_string(service_file).ok();
+    let advertised = text.as_deref().is_some_and(|t| t.contains(MDNS_MARK) && t.contains("_smb._tcp"));
+    MdnsState { installed, advertised, foreign: text.is_some() && !advertised }
+}
+
+pub fn mdns_state() -> MdnsState {
+    mdns_state_at(Path::new(&prog("mdns_smb_service", MDNS_SMB_SERVICE)))
+}
+
 pub fn state_json(with_units: bool) -> Value {
     let conf = Conf::load(None);
     let shares: Vec<Value> = read_shares(&conf).iter().map(Share::as_json).collect();
@@ -1475,6 +1512,7 @@ pub fn state_json(with_units: bool) -> Value {
     obj.insert("conf_shares".into(), json!(conf.sections));
     if with_units {
         obj.insert("units".into(), serde_json::to_value(unit_states()).unwrap_or(json!({})));
+        obj.insert("mdns".into(), serde_json::to_value(mdns_state()).unwrap_or(json!({})));
     }
     Value::Object(obj)
 }

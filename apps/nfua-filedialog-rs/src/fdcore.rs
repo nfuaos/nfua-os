@@ -244,6 +244,48 @@ impl DialogSettings {
         m
     }
 
+    /// Settings stored in an explicit file (tests).
+    #[cfg(test)]
+    pub fn at(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// The dialog's own per-folder memory: `{path: {"sort", "desc", "view"}}`.
+    pub fn folder_entries(&self) -> Map<String, Value> {
+        self.fresh()
+            .get("folders")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Remember a sort and/or view picked inside the dialog for `dir` (at most 200 folders kept).
+    pub fn remember_folder(&self, dir: &Path, sort: Option<(&str, bool)>, view: Option<&str>) {
+        let key = normalize_path(dir).to_string_lossy().into_owned();
+        let mut all = self.folder_entries();
+        let mut entry = all
+            .remove(&key)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if let Some((col, desc)) = sort {
+            entry.insert("sort".into(), json!(col));
+            entry.insert("desc".into(), json!(desc));
+        }
+        if let Some(v) = view {
+            entry.insert("view".into(), json!(v));
+        }
+        all.insert(key, Value::Object(entry));
+        while all.len() > 200 {
+            match all.keys().next().cloned() {
+                Some(first) => {
+                    all.remove(&first);
+                }
+                None => break,
+            }
+        }
+        self.set_value("folders", Value::Object(all));
+    }
+
     pub fn idle_minutes(&self) -> u64 {
         self.fresh()
             .get("idle_minutes")
@@ -697,6 +739,47 @@ fn match_char_class(ch: char, p: &[char], start: usize) -> Option<(bool, usize)>
 // Filters & Choices & Request
 // ---------------------------------------------------------------------------
 
+/// Display form of one glob: every single-letter case-fold class (`[pP]`, `[Pp]`) becomes the
+/// lowercase letter, so `*.[jJ][pP][eE][gG]` reads `*.jpeg`. Other classes (`[ab]`, `[!x]`,
+/// `[0-9]`) and unterminated brackets are kept verbatim. Display only, never for matching.
+pub fn display_glob(glob: &str) -> String {
+    let chars: Vec<char> = glob.chars().collect();
+    let mut out = String::with_capacity(glob.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '[' && i + 3 < chars.len() && chars[i + 3] == ']' {
+            let (a, b) = (chars[i + 1], chars[i + 2]);
+            let fold = a != b
+                && a.is_alphabetic()
+                && b.is_alphabetic()
+                && a.to_lowercase().eq(b.to_lowercase());
+            if fold {
+                out.extend(a.to_lowercase());
+                i += 4;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// [`display_glob`] over a list, dropping entries that repeat an earlier one ignoring case.
+pub fn display_globs(globs: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(globs.len());
+    let mut seen: Vec<String> = Vec::with_capacity(globs.len());
+    for g in globs {
+        let shown = display_glob(g);
+        let key = shown.to_lowercase();
+        if !seen.contains(&key) {
+            seen.push(key);
+            out.push(shown);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileFilter {
     pub name: String,
@@ -761,12 +844,16 @@ impl FileFilter {
     }
 
     /// Classic display label: `"Text Documents (*.txt;*.md)"`.
+    ///
+    /// Case-insensitive globs (`*.[pP][nN][gG]`) are shown as `*.png` and patterns that only
+    /// differ in case are listed once; [`Self::matches`] still uses the exact raw `globs`.
     pub fn label(&self) -> String {
         if self.name.contains('(') || self.globs.is_empty() {
             return self.name.clone();
         }
-        let shown: Vec<&str> = self.globs.iter().take(6).map(String::as_str).collect();
-        let more = if self.globs.len() > 6 { ";..." } else { "" };
+        let shown = display_globs(&self.globs);
+        let more = if shown.len() > 6 { ";..." } else { "" };
+        let shown: Vec<&str> = shown.iter().take(6).map(String::as_str).collect();
         format!("{} ({}{})", self.name, shown.join(";"), more)
     }
 
@@ -1294,6 +1381,59 @@ mod tests {
         let u = path_to_uri(&p);
         assert!(u.starts_with("file:///tmp/My%20Folder/"));
         assert_eq!(path_from_uri(&u), Some(p));
+    }
+
+    #[test]
+    fn case_fold_globs_get_a_clean_label_but_match_exactly_as_sent() {
+        assert_eq!(display_glob("*.[pP][nN][gG]"), "*.png");
+        assert_eq!(display_glob("*.[Pp][Nn][Gg]"), "*.png");
+        assert_eq!(display_glob("*.[jJ][pP][eE][gG]"), "*.jpeg");
+        assert_eq!(display_glob("*.[wW][eE][bB][pP]"), "*.webp");
+        assert_eq!(display_glob("*.[mM]4[vV]"), "*.m4v");
+        assert_eq!(display_glob("*.[тТ][xX][tT]"), "*.тxt");
+        // Not single-letter case folds: kept as written
+        assert_eq!(display_glob("*.[ab]"), "*.[ab]");
+        assert_eq!(display_glob("*.[!xX]"), "*.[!xX]");
+        assert_eq!(display_glob("*.[0-9]"), "*.[0-9]");
+        assert_eq!(display_glob("*.[pp]"), "*.[pp]");
+        assert_eq!(display_glob("*.[pP"), "*.[pP");
+        assert_eq!(display_glob("*.[]"), "*.[]");
+        assert_eq!(display_glob(""), "");
+        assert_eq!(display_glob("*"), "*");
+
+        // What a browser sends for "Add images or videos"
+        let f = FileFilter::new(
+            "Custom Files",
+            vec![
+                (0, "*.[pP][jJ][pP]".into()),
+                (0, "*.[jJ][pP][eE][gG]".into()),
+                (0, "*.[pP][nN][gG]".into()),
+                (0, "*.png".into()),
+                (0, "*.PNG".into()),
+                (0, "*.[jJ][pP][gG]".into()),
+            ],
+        );
+        assert_eq!(f.label(), "Custom Files (*.pjp;*.jpeg;*.png;*.jpg)");
+        assert!(!f.label().contains('['));
+        // Raw globs are untouched and still match any case
+        assert!(f.globs.contains(&"*.[pP][nN][gG]".to_string()));
+        assert!(f.matches("Snip_20261204_173243_59.PNG"));
+        assert!(f.matches("photo.JpEg"));
+        assert!(!f.matches("clip.mp4"));
+
+        // More than 6 distinct display patterns still gets the "..." tail
+        let many: Vec<(u32, String)> = ["a", "b", "c", "d", "e", "f", "g"]
+            .iter()
+            .map(|e| (0u32, format!("*.[{}{}]", e, e.to_uppercase())))
+            .collect();
+        let f = FileFilter::new("Many", many);
+        assert_eq!(f.label(), "Many (*.a;*.b;*.c;*.d;*.e;*.f;...)");
+        // Case duplicates collapse before the 6-item cut-off
+        let dup = FileFilter::new(
+            "Dup",
+            vec![(0, "*.[tT][xX][tT]".into()), (0, "*.TXT".into()), (0, "*.Txt".into())],
+        );
+        assert_eq!(dup.label(), "Dup (*.txt)");
     }
 
     #[test]

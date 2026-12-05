@@ -48,6 +48,7 @@ use crate::fs_data::{
     list_drives, list_recent_files, list_trash_entries, move_to_trash, populate_drive_stats,
     qa_fallback_icon, qa_icon_key, search_directory_recursive, sort_entries, AssetIcons,
     DirEntryItem, DriveInfo, ExplorerPrefs, Location, SortCol, ViewMode,
+    explorer_folder_pref, explorer_folders_file, folder_pref_in, FolderViewPref,
 };
 
 const XK_BACKSPACE: u32 = 0xff08;
@@ -67,6 +68,9 @@ const ROW_H: i32 = 22;
 const HEADER_H: i32 = 25;
 const NAV_ROW_H: i32 = 22;
 const SCROLL_W: i32 = 17;
+/// Smallest list scrollbar thumb (logical px). With 24 px a 2,000-item folder showed only a
+/// tiny nub in the top corner that read as "no scrollbar at all".
+const LIST_MIN_THUMB: i32 = 40;
 
 pub struct RunOptions {
     pub theme_override: Option<bool>, // Some(true)=light, Some(false)=dark
@@ -131,7 +135,10 @@ struct Palette {
     head_line: (u8, u8, u8),
     head_hover: (u8, u8, u8),
     scroll_track: (u8, u8, u8),
+    /// 1 px line on the track's inner edge: the track stays visible even with a tiny thumb.
+    scroll_edge: (u8, u8, u8),
     scroll_handle: (u8, u8, u8),
+    scroll_handle_hover: (u8, u8, u8),
     button: (u8, u8, u8),
     button_hover: (u8, u8, u8),
     button_border: (u8, u8, u8),
@@ -185,7 +192,9 @@ impl Palette {
                 head_line: (0xe5, 0xe5, 0xe5),
                 head_hover: (0xd9, 0xeb, 0xf9),
                 scroll_track: (0xf0, 0xf0, 0xf0),
-                scroll_handle: (0xcd, 0xcd, 0xcd),
+                scroll_edge: (0xdc, 0xdc, 0xdc),
+                scroll_handle: (0xc2, 0xc2, 0xc2),
+                scroll_handle_hover: (0xa6, 0xa6, 0xa6),
                 button: (0xe1, 0xe1, 0xe1),
                 button_hover: (0xe5, 0xf1, 0xfb),
                 button_border: (0xad, 0xad, 0xad),
@@ -231,8 +240,11 @@ impl Palette {
                 head_text: (0xde, 0xde, 0xde),
                 head_line: (0x63, 0x63, 0x63),
                 head_hover: (0x43, 0x43, 0x43),
-                scroll_track: (0x17, 0x17, 0x17),
-                scroll_handle: (0x4d, 0x4d, 0x4d),
+                // Was 0x17 track / 0x4d thumb on the 0x20 list: nearly invisible.
+                scroll_track: (0x2b, 0x2b, 0x2b),
+                scroll_edge: (0x3c, 0x3c, 0x3c),
+                scroll_handle: (0x6e, 0x6e, 0x6e),
+                scroll_handle_hover: (0x8c, 0x8c, 0x8c),
                 button: (0x33, 0x33, 0x33),
                 button_hover: (0x3d, 0x3d, 0x3d),
                 button_border: (0x9b, 0x9b, 0x9b),
@@ -801,6 +813,10 @@ struct ChooserState {
     sort_col: SortCol,
     sort_asc: bool,
     view_mode: ViewMode,
+    /// View for folders without a remembered one (the dialog's global `view` setting).
+    default_view: ViewMode,
+    /// Explorer's per-folder memory (`folders.json`): read-only, never written here.
+    explorer_folders: PathBuf,
     nav_visible: bool,
     nav_width_log: i32,
     nav_scroll: usize,
@@ -871,6 +887,10 @@ impl ChooserState {
             sort_col: SortCol::Name,
             sort_asc: true,
             view_mode,
+            default_view: view_mode,
+            explorer_folders: explorer_folders_file(&nfua_common_rs::paths::xdg_base(
+                nfua_common_rs::paths::XdgKind::Config,
+            )),
             nav_visible: true,
             nav_width_log: 200,
             nav_scroll: 0,
@@ -902,8 +922,33 @@ impl ChooserState {
         // Nothing is selected when the dialog opens: the first arrow key selects the first item.
         // (An implicit selection made "Select Folder" return the first subfolder instead of the
         // folder on screen, and Enter in Open dive into it.)
+        st.apply_folder_prefs();
         st.reload();
         st
+    }
+
+    /// Sort / view for the folder on screen: a choice made earlier in this dialog for that
+    /// folder, else Explorer's per-folder setting, else Name A-Z and the default view.
+    fn folder_pref(&self) -> Option<FolderViewPref> {
+        let Location::Dir(dir) = &self.loc else {
+            return None;
+        };
+        let explorer = explorer_folder_pref(&self.explorer_folders, dir);
+        let own = folder_pref_in(&self.settings.folder_entries(), dir);
+        match (explorer, own) {
+            (None, None) => None,
+            (e, o) => Some(e.unwrap_or_default().overlay(o.unwrap_or_default())),
+        }
+    }
+
+    /// Apply [`Self::folder_pref`] on entering a folder (before listing it).
+    fn apply_folder_prefs(&mut self) {
+        if !matches!(self.loc, Location::Dir(_)) {
+            return;
+        }
+        let pref = self.folder_pref().unwrap_or_default();
+        (self.sort_col, self.sort_asc) = pref.sort.unwrap_or((SortCol::Name, true));
+        self.view_mode = pref.view.unwrap_or(self.default_view);
     }
 
     fn current_filter(&self) -> Option<&FileFilter> {
@@ -1004,6 +1049,7 @@ impl ChooserState {
         self.selected.clear();
         self.last_clicked = None;
         self.list_scroll = 0;
+        self.apply_folder_prefs();
 
         // Clear File name box on navigation in Open/Folder unless holding a typed glob pattern
         if self.req.mode != DialogMode::Save {
@@ -1209,11 +1255,20 @@ impl ChooserState {
             self.sort_asc = true;
         }
         sort_entries(&mut self.entries, self.sort_col, self.sort_asc);
+        // Remembered in the dialog's own config (Explorer's folders.json stays untouched)
+        if let Location::Dir(dir) = &self.loc {
+            self.settings
+                .remember_folder(dir, Some((self.sort_col.as_key(), !self.sort_asc)), None);
+        }
     }
 
     fn set_view_mode(&mut self, v: ViewMode) {
         self.view_mode = v;
+        self.default_view = v;
         self.settings.set_value("view", json!(v.as_str()));
+        if let Location::Dir(dir) = &self.loc {
+            self.settings.remember_folder(dir, None, Some(v.as_str()));
+        }
     }
 
     fn bottom_panel_height_log(&self) -> i32 {
@@ -1304,6 +1359,13 @@ fn render_dialog(
     let ph = surf.height() as i32;
     let pal = Palette::for_mode(st.light, st.accent);
     let mut hits = Vec::with_capacity(96);
+    // Thumbnail priority: drop queued decodes of another folder or of items no longer drawn,
+    // so what this frame shows is decoded first.
+    icons.set_thumb_scope(match &st.loc {
+        Location::Dir(d) => Some(d.as_path()),
+        _ => None,
+    });
+    icons.begin_thumb_frame();
 
     surf.clear(pal.bg);
     let (asc, _, lh) = text.line_metrics(UI_LPX, scale, FontRole::UiRegular);
@@ -1804,9 +1866,7 @@ fn render_dialog(
                 ) {
                     let active = st.hover.as_ref() == Some(&HitId::NavScrollbar)
                         || matches!(st.dragging_sb, Some(ScrollDrag::Nav(_)));
-                    let thumb_col = if active { pal.hover } else { pal.scroll_handle };
-                    surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
-                    surf.fill_rect(sb.track_x + px1, sb.thumb_y, sb.track_w - px1 * 2, sb.thumb_h, thumb_col);
+                    draw_vscrollbar(surf, &sb, active, &pal, px1);
                     hits.push(HitBox {
                         rect: Rect::new(sb.hit_x, sb.track_y, sb.hit_w, sb.track_h),
                         id: HitId::NavScrollbar,
@@ -2479,14 +2539,12 @@ fn render_details_pane(
             visible_rows as i32,
             total as i32,
             st.list_scroll as i32,
-            s(24),
+            s(LIST_MIN_THUMB),
             s(14).max(14),
         ) {
             let active = st.hover.as_ref() == Some(&HitId::ListScrollbar)
                 || matches!(st.dragging_sb, Some(ScrollDrag::List(_)));
-            let thumb_col = if active { pal.hover } else { pal.scroll_handle };
-            surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
-            surf.fill_rect(sb.track_x + px1, sb.thumb_y, sb.track_w - px1 * 2, sb.thumb_h, thumb_col);
+            draw_vscrollbar(surf, &sb, active, pal, px1);
             hits.push(HitBox {
                 rect: Rect::new(sb.hit_x, sb.track_y, sb.hit_w, sb.track_h),
                 id: HitId::ListScrollbar,
@@ -2495,6 +2553,69 @@ fn render_details_pane(
         }
     }
     None
+}
+
+/// Wrap an icon-grid label onto at most 2 lines that each fit `max_w` (as reported by
+/// `measure`). Breaks after a space, `_`, `-` or `.` when that keeps a reasonable first line,
+/// otherwise mid-word; the ellipsis (`…`) only ever ends line 2.
+fn wrap_label_2(name: &str, max_w: i32, measure: &mut dyn FnMut(&str) -> i32) -> Vec<String> {
+    const ELL: &str = "\u{2026}";
+    if name.is_empty() || measure(name) <= max_w {
+        return vec![name.to_string()];
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let prefix = |n: usize| chars[..n].iter().collect::<String>();
+    // Longest prefix that fits (width grows with length: binary search).
+    let fit = |measure: &mut dyn FnMut(&str) -> i32, src: &[char], suffix: &str| -> usize {
+        let (mut lo, mut hi) = (0usize, src.len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let cand: String = src[..mid].iter().collect::<String>() + suffix;
+            if measure(&cand) <= max_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+    let k = fit(measure, &chars, "").max(1);
+    let mut brk = k;
+    if let Some(j) = (1..k).rev().find(|&j| matches!(chars[j - 1], ' ' | '_' | '-' | '.')) {
+        if j * 2 >= k {
+            brk = j;
+        }
+    }
+    let line1 = prefix(brk).trim_end().to_string();
+    let rest: Vec<char> = chars[brk..]
+        .iter()
+        .copied()
+        .skip_while(|c| *c == ' ')
+        .collect();
+    if rest.is_empty() {
+        return vec![line1];
+    }
+    let rest_s: String = rest.iter().collect();
+    if measure(&rest_s) <= max_w {
+        return vec![line1, rest_s];
+    }
+    let m = fit(measure, &rest, ELL);
+    let line2: String = rest[..m].iter().collect::<String>().trim_end().to_string() + ELL;
+    vec![line1, line2]
+}
+
+/// Paint a vertical scrollbar: track, inner edge line, thumb.
+fn draw_vscrollbar(surf: &mut ShmSurface, sb: &VScrollbar, active: bool, pal: &Palette, px1: i32) {
+    surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
+    surf.fill_rect(sb.track_x, sb.track_y, px1, sb.track_h, pal.scroll_edge);
+    let thumb = if active { pal.scroll_handle_hover } else { pal.scroll_handle };
+    surf.fill_rect(
+        sb.track_x + px1 * 2,
+        sb.thumb_y,
+        (sb.track_w - px1 * 3).max(px1),
+        sb.thumb_h,
+        thumb,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2514,9 +2635,10 @@ fn render_icons_pane(
     let (ico_log, cell_w_log, cell_h_log) = match st.view_mode {
         ViewMode::Small => (16, 170, 24),
         ViewMode::List => (16, 200, 22),
-        ViewMode::Medium => (48, 92, 82),
-        ViewMode::Large => (64, 112, 102),
-        ViewMode::XLarge => (96, 144, 134),
+        // Cell height = 6 top + icon + 4 gap + 2 label lines (16 each) + bottom padding
+        ViewMode::Medium => (48, 92, 96),
+        ViewMode::Large => (64, 112, 112),
+        ViewMode::XLarge => (96, 144, 144),
         ViewMode::Details => (16, 200, 22),
     };
     let ico_px = s(ico_log);
@@ -2590,19 +2712,27 @@ fn render_icons_pane(
                     surf.blit_icon(rr.x + (rr.w - ico_px) / 2, rr.y + s(6), ic);
                 }
             }
-            let tw = text.measure_width(&ent.name, UI_LPX, scale, FontRole::UiRegular);
-            let tx = (rr.x + (rr.w - tw) / 2).max(rr.x + s(4));
-            surf.draw_text(
-                text,
-                tx,
-                rr.y + ico_px + s(10) + asc,
-                rr.x + rr.w - s(4),
-                &ent.name,
-                UI_LPX,
-                scale,
-                FontRole::UiRegular,
-                pal.text,
-            );
+            // Up to 2 centred lines; only line 2 is ellipsized (was a hard cut at ~13 chars).
+            let lbl_max_w = (rr.w - s(8)).max(s(24));
+            let lines = wrap_label_2(&ent.name, lbl_max_w, &mut |t: &str| {
+                text.measure_width(t, UI_LPX, scale, FontRole::UiRegular)
+            });
+            let line_h = s(16);
+            for (li, line) in lines.iter().enumerate() {
+                let tw = text.measure_width(line, UI_LPX, scale, FontRole::UiRegular);
+                let tx = (rr.x + (rr.w - tw) / 2).max(rr.x + s(4));
+                surf.draw_text(
+                    text,
+                    tx,
+                    rr.y + ico_px + s(10) + asc + (li as i32) * line_h,
+                    rr.x + rr.w - s(4),
+                    line,
+                    UI_LPX,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
+            }
         }
         hits.push(HitBox { rect: rr, id: hid });
     }
@@ -2617,14 +2747,12 @@ fn render_icons_pane(
             vis_rows as i32,
             st.entries.len().div_ceil(cols) as i32,
             (first / cols) as i32,
-            s(24),
+            s(LIST_MIN_THUMB),
             s(14).max(14),
         ) {
             let active = st.hover.as_ref() == Some(&HitId::ListScrollbar)
                 || matches!(st.dragging_sb, Some(ScrollDrag::List(_)));
-            let thumb_col = if active { pal.hover } else { pal.scroll_handle };
-            surf.fill_rect(sb.track_x, sb.track_y, sb.track_w, sb.track_h, pal.scroll_track);
-            surf.fill_rect(sb.track_x + px1, sb.thumb_y, sb.track_w - px1 * 2, sb.thumb_h, thumb_col);
+            draw_vscrollbar(surf, &sb, active, pal, px1);
             hits.push(HitBox {
                 rect: Rect::new(sb.hit_x, sb.track_y, sb.hit_w, sb.track_h),
                 id: HitId::ListScrollbar,
@@ -2811,15 +2939,37 @@ pub fn run_chooser_ui_with_cache(
     let min_w = ((MIN_W as f32) * scale).round() as u32;
     let min_h = ((MIN_H as f32) * scale).round() as u32;
 
-    let (init_x, init_y, init_w, init_h) = if let Some(g) =
-        geom_store.as_ref().and_then(|s| s.load("main", scale))
-    {
-        window_geom::clamp_to_workarea(&conn, screen_num, g.x, g.y, g.w, g.h, min_w, min_h)
-    } else {
+    // Placement: centred over a live caller window, else the saved spot when it is still on a
+    // monitor, else centred on the primary monitor. Never off-screen, never 0x0 (monitor layout
+    // and HiDPI scale may have changed since the size was saved).
+    let root_win = conn.setup().roots[screen_num].root;
+    let parent_xid = crate::placement::parse_parent_xid(&st.req.parent_window);
+    let parent_rect =
+        parent_xid.and_then(|xid| crate::placement::live_parent_rect(&conn, root_win, xid));
+    let saved = geom_store.as_ref().and_then(|s| s.load("main", scale));
+    let (want_w, want_h, saved_pos) = match saved {
+        Some(g) if g.w > 0 && g.h > 0 => (g.w, g.h, Some((g.x, g.y))),
+        _ => (def_w, def_h, None),
+    };
+    let (init_x, init_y, init_w, init_h) = {
         let scr = &conn.setup().roots[screen_num];
-        let cx = ((scr.width_in_pixels as i32) - def_w as i32) / 2;
-        let cy = ((scr.height_in_pixels as i32) - def_h as i32) / 2;
-        window_geom::clamp_to_workarea(&conn, screen_num, cx, cy, def_w, def_h, min_w, min_h)
+        let full = nfua_common_rs::x11::Rect {
+            x: 0,
+            y: 0,
+            width: i32::from(scr.width_in_pixels),
+            height: i32::from(scr.height_in_pixels),
+        };
+        let wa = nfua_common_rs::x11::workarea(&conn, root_win, full);
+        crate::placement::place_dialog(
+            want_w,
+            want_h,
+            min_w,
+            min_h,
+            saved_pos,
+            parent_rect,
+            &crate::placement::monitors(&conn, root_win),
+            crate::placement::ScreenRect::new(wa.x, wa.y, wa.width, wa.height),
+        )
     };
     st.expanded_h_px = init_h;
 
@@ -2868,35 +3018,36 @@ pub fn run_chooser_ui_with_cache(
     window_geom::set_wm_class(&conn, win, APP_NAME, APP_NAME);
     set_dialog_window_type(&conn, win);
 
-    // Optional WM_TRANSIENT_FOR from portal parent_window ("x11:<hex>")
-    if let Some(hex) = st.req.parent_window.strip_prefix("x11:") {
-        if let Ok(parent_xid) = u32::from_str_radix(hex.trim(), 16) {
-            if parent_xid != 0 {
-                let _ = conn.change_property32(
-                    PropMode::REPLACE,
-                    win,
-                    AtomEnum::WM_TRANSIENT_FOR,
-                    AtomEnum::WINDOW,
-                    &[parent_xid],
-                );
-            }
-        }
+    // WM_TRANSIENT_FOR only for a parent that exists and is mapped: a stale or bogus XID can
+    // make a window manager hide or mis-stack the dialog behind its caller.
+    let transient_parent = parent_xid.filter(|_| parent_rect.is_some());
+    if let Some(parent) = transient_parent {
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_TRANSIENT_FOR,
+            AtomEnum::WINDOW,
+            &[parent],
+        );
     }
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, init_w, actual_h);
     let mut layout = render_dialog(&mut surf, text, icons, &st, scale);
 
-    // Zero-flicker: map after initial frame is rendered into SHM!
+    // Zero-flicker: map after initial frame is rendered into SHM, wait until the WM really
+    // mapped it, then raise + activate so it always shows up above the calling app.
+    let mut pending_events: std::collections::VecDeque<Event> = std::collections::VecDeque::new();
     let _ = conn.map_window(win);
-    let _ = surf.present(&conn, win, gc, depth);
-    window_geom::raise_and_activate(&conn, root, win);
-    let _ = conn.set_input_focus(
-        x11rb::protocol::xproto::InputFocus::PARENT,
-        win,
-        x11rb::CURRENT_TIME,
-    );
     let _ = conn.flush();
+    let mapped = crate::placement::wait_until_mapped(
+        &conn,
+        win,
+        Duration::from_millis(800),
+        &mut pending_events,
+    );
+    let _ = surf.present(&conn, win, gc, depth);
+    crate::placement::raise_and_activate(&conn, root, win, transient_parent, mapped);
     let open_ms = (t0.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
 
     if let Ok(marks_path) = std::env::var("NFUA_FILEDIALOG_MARKS") {
@@ -2950,7 +3101,11 @@ pub fn run_chooser_ui_with_cache(
 
     let xfd = conn.stream().as_raw_fd();
     let mut result: Option<DialogResult> = None;
-    let mut held_event: Option<Event> = None;
+    // Action button (Save / Open, Cancel, Hide Folders) pressed with the left button: it fires
+    // on the ButtonRelease over the same button (mouse-up); dragging off cancels the click.
+    let mut pressed_btn: Option<HitId> = None;
+    // Set when the X connection broke: the dialog can never be answered, so end it.
+    let x_lost = Cell::new(false);
     // A flag someone can set without a wake fd (or a missing eventfd) needs a short poll timer.
     let flags_need_timer = (opts.cancel_flag.is_some() || opts.stop_flag.is_some())
         && !opts.cancel_wake.as_ref().is_some_and(Wake::is_live);
@@ -3006,10 +3161,13 @@ pub fn run_chooser_ui_with_cache(
             need_redraw = true;
         }
 
-        while let Some(ev) = held_event
-            .take()
-            .or_else(|| conn.poll_for_event().ok().flatten())
-        {
+        while let Some(ev) = pending_events.pop_front().or_else(|| match conn.poll_for_event() {
+            Ok(ev) => ev,
+            Err(_) => {
+                x_lost.set(true);
+                None
+            }
+        }) {
             match ev {
                 Event::Expose(ex) => {
                     if ex.count == 0 {
@@ -3064,6 +3222,42 @@ pub fn run_chooser_ui_with_cache(
                         st.dragging_splitter = false;
                         if st.dragging_sb.take().is_some() {
                             need_redraw = true;
+                        }
+                        if let Some(btn) = pressed_btn.take() {
+                            need_redraw = true;
+                            let over = hit_test(&layout.hits, br.event_x as i32, br.event_y as i32);
+                            if !button_click_completes(&btn, over.as_ref()) {
+                                continue;
+                            }
+                            match btn {
+                                HitId::HideFolders => {
+                                    toggle_collapse(&conn, win, &mut surf, &mut st, scale);
+                                }
+                                HitId::Accept => {
+                                    if let Some(res) = try_accept(
+                                        &conn,
+                                        screen_num,
+                                        win,
+                                        gc,
+                                        depth,
+                                        &mut surf,
+                                        text,
+                                        &mut st,
+                                        scale,
+                                    ) {
+                                        result = Some(res);
+                                    }
+                                }
+                                HitId::Cancel => {
+                                    result = Some(DialogResult {
+                                        code: 1,
+                                        paths: Vec::new(),
+                                        filter_index: None,
+                                        choices: Vec::new(),
+                                    });
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -3155,6 +3349,7 @@ pub fn run_chooser_ui_with_cache(
                     if bp.detail != 1 {
                         continue;
                     }
+                    pressed_btn = None;
 
                     let shift = bp.state.contains(KeyButMask::SHIFT);
                     let ctrl = bp.state.contains(KeyButMask::CONTROL);
@@ -3628,33 +3823,10 @@ pub fn run_chooser_ui_with_cache(
                                     }
                                 }
                             }
-                            HitId::HideFolders => {
-                                toggle_collapse(&conn, win, &mut surf, &mut st, scale);
+                            btn @ (HitId::HideFolders | HitId::Accept | HitId::Cancel) => {
+                                // Mouse-down only arms the button; it fires on ButtonRelease.
+                                pressed_btn = Some(btn);
                                 need_redraw = true;
-                            }
-                            HitId::Accept => {
-                                if let Some(res) = try_accept(
-                                    &conn,
-                                    screen_num,
-                                    win,
-                                    gc,
-                                    depth,
-                                    &mut surf,
-                                    text,
-                                    &mut st,
-                                    scale,
-                                ) {
-                                    result = Some(res);
-                                }
-                                need_redraw = true;
-                            }
-                            HitId::Cancel => {
-                                result = Some(DialogResult {
-                                    code: 1,
-                                    paths: Vec::new(),
-                                    filter_index: None,
-                                    choices: Vec::new(),
-                                });
                             }
                             HitId::NavScrollbar | HitId::ListScrollbar => {}
                         }
@@ -3810,6 +3982,15 @@ pub fn run_chooser_ui_with_cache(
             });
         }
 
+        if x_lost.get() && result.is_none() {
+            result = Some(DialogResult {
+                code: 2,
+                paths: Vec::new(),
+                filter_index: None,
+                choices: Vec::new(),
+            });
+        }
+
         if need_redraw && result.is_none() {
             layout = render_dialog(&mut surf, text, icons, &st, scale);
             let _ = surf.present(&conn, win, gc, depth);
@@ -3822,9 +4003,16 @@ pub fn run_chooser_ui_with_cache(
 
         // Replies read while drawing can leave events in x11rb's queue, where poll() on the
         // socket would not see them: take one out first so the loop never stalls on it.
-        if let Ok(Some(ev)) = conn.poll_for_event() {
-            held_event = Some(ev);
-            continue;
+        match conn.poll_for_event() {
+            Ok(Some(ev)) => {
+                pending_events.push_back(ev);
+                continue;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                x_lost.set(true);
+                continue;
+            }
         }
 
         // Block until X, the test socket, a finished job / thumbnail, a portal Close or a
@@ -3906,6 +4094,11 @@ fn window_to_root(conn: &RustConnection, win: Window, x: i32, y: i32) -> (i32, i
         }
     }
     (x, y)
+}
+
+/// A pressed action button fires only when the release lands on that same button.
+fn button_click_completes(pressed: &HitId, released_over: Option<&HitId>) -> bool {
+    released_over == Some(pressed)
 }
 
 fn hit_test(hits: &[HitBox], px: i32, py: i32) -> Option<HitId> {
@@ -5280,6 +5473,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn action_buttons_fire_only_on_release_over_the_pressed_button() {
+        assert!(button_click_completes(&HitId::Accept, Some(&HitId::Accept)));
+        assert!(button_click_completes(&HitId::Cancel, Some(&HitId::Cancel)));
+        assert!(button_click_completes(&HitId::HideFolders, Some(&HitId::HideFolders)));
+        // Dragged off before releasing: no action.
+        assert!(!button_click_completes(&HitId::Accept, None));
+        assert!(!button_click_completes(&HitId::Accept, Some(&HitId::Cancel)));
+        assert!(!button_click_completes(&HitId::Cancel, Some(&HitId::FileListBg)));
+    }
+
+    #[test]
     fn wheel_moves_one_row_per_event_in_the_right_direction() {
         assert_eq!(wheel_scrolled(5, 10, 4), 4);
         assert_eq!(wheel_scrolled(5, 10, 5), 6);
@@ -5435,5 +5639,206 @@ mod tests {
         let empty = xkb::CoreKeymap::default();
         assert_eq!(text_keysym(&empty, 0, &pk, 10, g1, false), 0);
         assert_eq!(text_keysym(&km, 0, &pk, 255, 0, false), 0);
+    }
+}
+
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("nfua-fd-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn px(surf: &ShmSurface, x: i32, y: i32) -> (u8, u8, u8) {
+        let i = ((y as usize) * (surf.width() as usize) + x as usize) * 4;
+        let p = surf.pixels();
+        (p[i + 2], p[i + 1], p[i])
+    }
+
+    fn diff(a: (u8, u8, u8), b: (u8, u8, u8)) -> i32 {
+        (a.0 as i32 - b.0 as i32)
+            .abs()
+            .max((a.1 as i32 - b.1 as i32).abs())
+            .max((a.2 as i32 - b.2 as i32).abs())
+    }
+
+    #[test]
+    fn large_folder_shows_a_visible_scrollbar_in_every_view() {
+        // 2,029 screenshots: 7x4 Medium grid on a 960x560 @ 200% dialog, as seen live.
+        let root = temp_dir("bigsb");
+        for i in 0..2029 {
+            fs::write(root.join(format!("Snip_20261204_{i:06}.png")), b"").unwrap();
+        }
+        let mut req = DialogRequest::new(DialogMode::Open);
+        req.current_folder = Some(root.clone());
+        let mut text = TextEngine::new(None).expect("UI font");
+        let mut icons = AssetIcons::new();
+        for light in [false, true] {
+            let mut st = ChooserState::new(req.clone(), DialogSettings::open(), light, (0, 120, 215));
+            assert_eq!(st.entries.len(), 2029);
+            let pal = Palette::for_mode(light, (0, 120, 215));
+            for (w, h, scale) in [(1920u32, 1120u32, 2.0f32), (960, 560, 1.0)] {
+                for vm in [ViewMode::Medium, ViewMode::Large, ViewMode::XLarge, ViewMode::Details] {
+                    for scroll in [0usize, 1000, 2028] {
+                        st.view_mode = vm;
+                        st.list_scroll = scroll;
+                        let mut surf = ShmSurface::new_offscreen(w, h);
+                        let out = render_dialog(&mut surf, &mut text, &mut icons, &st, scale);
+                        let ctx = format!("{vm:?} light={light} {w}x{h}@{scale} scroll={scroll}");
+                        let sb = out.list_scrollbar.unwrap_or_else(|| panic!("no scrollbar: {ctx}"));
+                        let lr = &out.list_rect;
+                        // Flush with the right edge of the list, inside the window
+                        assert_eq!(sb.track_x + sb.track_w, lr.x + lr.w, "{ctx}");
+                        assert!(sb.track_x + sb.track_w <= w as i32, "{ctx}");
+                        assert!(sb.track_w >= (SCROLL_W as f32 * scale) as i32, "{ctx}");
+                        let min_thumb = ((LIST_MIN_THUMB as f32) * scale).round() as i32;
+                        assert!(sb.thumb_h >= min_thumb, "thumb {} < {min_thumb}: {ctx}", sb.thumb_h);
+                        // Really painted, with contrast against the list background
+                        let cx = sb.track_x + sb.track_w / 2;
+                        let thumb_px = px(&surf, cx, sb.thumb_y + sb.thumb_h / 2);
+                        assert!(diff(thumb_px, pal.bg) >= 50, "thumb invisible {thumb_px:?}: {ctx}");
+                        let track_y = if sb.thumb_y - sb.track_y > 4 {
+                            sb.track_y + 2
+                        } else {
+                            sb.thumb_y + sb.thumb_h + 2
+                        };
+                        let track_px = px(&surf, cx, track_y);
+                        assert!(diff(track_px, pal.bg) >= 10, "track invisible {track_px:?}: {ctx}");
+                        let edge_px = px(&surf, sb.track_x, track_y);
+                        assert!(diff(edge_px, pal.bg) >= 20, "track edge invisible: {ctx}");
+                        // Thumb tracks the scroll position
+                        if scroll == 0 {
+                            assert_eq!(sb.thumb_y, sb.track_y, "{ctx}");
+                        } else if scroll == 2028 {
+                            assert_eq!(sb.thumb_y + sb.thumb_h, sb.track_y + sb.track_h, "{ctx}");
+                        }
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explorer_folder_sort_and_view_are_honored_read_only_and_dialog_choices_remembered() {
+        let base = temp_dir("folderprefs");
+        let xdg = base.join("xdg"); // fake XDG_CONFIG_HOME
+        let shots = base.join("Screenshots");
+        let plain = base.join("Plain");
+        fs::create_dir_all(&shots).unwrap();
+        fs::create_dir_all(&plain).unwrap();
+        let now = std::time::SystemTime::now();
+        for (name, age_days) in [("Alpha_old.png", 30u64), ("Beta_mid.png", 10), ("Zulu_new.png", 0)] {
+            let p = shots.join(name);
+            fs::write(&p, b"x").unwrap();
+            let f = fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(now - Duration::from_secs(age_days * 86_400)).unwrap();
+        }
+        fs::write(plain.join("b.txt"), b"x").unwrap();
+        fs::write(plain.join("a.txt"), b"x").unwrap();
+
+        let folders = explorer_folders_file(&xdg);
+        fs::create_dir_all(folders.parent().unwrap()).unwrap();
+        let explorer_json = serde_json::to_string_pretty(&json!({
+            fdcore::normalize_path(&shots).to_string_lossy(): {"sort": "date", "desc": true, "view": "large"}
+        }))
+        .unwrap();
+        fs::write(&folders, &explorer_json).unwrap();
+        let sig_before = nfua_common_rs::config::signature(&folders);
+
+        let mut req = DialogRequest::new(DialogMode::Open);
+        req.current_folder = Some(plain.clone());
+        let mut st = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+        // Isolate from the real config: own settings + Explorer file in the temp tree
+        st.settings = DialogSettings::at(base.join("filedialog.json"));
+        st.explorer_folders = folders.clone();
+        st.default_view = ViewMode::Details;
+
+        st.navigate(Location::Dir(shots.clone()), true);
+        assert_eq!((st.sort_col, st.sort_asc), (SortCol::Date, false));
+        assert_eq!(st.view_mode, ViewMode::Large);
+        let names: Vec<&str> = st.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Zulu_new.png", "Beta_mid.png", "Alpha_old.png"], "newest first");
+
+        // A folder Explorer knows nothing about: Name A-Z, default view
+        st.navigate(Location::Dir(plain.clone()), true);
+        assert_eq!((st.sort_col, st.sort_asc), (SortCol::Name, true));
+        assert_eq!(st.view_mode, ViewMode::Details);
+        assert_eq!(st.entries[0].name, "a.txt");
+
+        // Symlinked / un-normalized path to the same folder still finds Explorer's entry
+        let link = base.join("shots-link");
+        std::os::unix::fs::symlink(&shots, &link).unwrap();
+        st.navigate(Location::Dir(link.clone()), true);
+        assert_eq!((st.sort_col, st.sort_asc, st.view_mode), (SortCol::Date, false, ViewMode::Large));
+        st.navigate(Location::Dir(plain.join("..").join("Screenshots")), true);
+        assert_eq!((st.sort_col, st.sort_asc), (SortCol::Date, false));
+
+        // A sort picked in the dialog is remembered (in the dialog's own config) and wins
+        st.navigate(Location::Dir(shots.clone()), true);
+        st.toggle_sort(SortCol::Name);
+        assert_eq!((st.sort_col, st.sort_asc), (SortCol::Name, true));
+        st.navigate(Location::Dir(plain.clone()), true);
+        st.navigate(Location::Dir(shots.clone()), true);
+        assert_eq!((st.sort_col, st.sort_asc), (SortCol::Name, true));
+        assert_eq!(st.view_mode, ViewMode::Large, "Explorer's view still applies");
+        assert_eq!(st.entries[0].name, "Alpha_old.png");
+        // ... and survives into a new dialog
+        let mut req = DialogRequest::new(DialogMode::Open);
+        req.current_folder = Some(plain.clone());
+        let mut st2 = ChooserState::new(req, DialogSettings::open(), false, (0, 120, 215));
+        st2.settings = DialogSettings::at(base.join("filedialog.json"));
+        st2.explorer_folders = folders.clone();
+        st2.navigate(Location::Dir(shots.clone()), true);
+        assert_eq!((st2.sort_col, st2.sort_asc), (SortCol::Name, true));
+
+        // Explorer's file was only ever read
+        assert_eq!(fs::read_to_string(&folders).unwrap(), explorer_json);
+        assert_eq!(nfua_common_rs::config::signature(&folders), sig_before);
+        let explorer_dir: Vec<_> = fs::read_dir(folders.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(explorer_dir.len(), 1, "nothing created next to folders.json: {explorer_dir:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn grid_labels_wrap_onto_two_lines_with_ellipsis_only_on_line_two() {
+        let mut m = |t: &str| t.chars().count() as i32 * 10;
+        // Fits: one line, untouched
+        assert_eq!(wrap_label_2("a.png", 100, &mut m), vec!["a.png"]);
+        assert_eq!(wrap_label_2("", 100, &mut m), vec![""]);
+        // Breaks after the underscore instead of mid-number
+        let l = wrap_label_2("Snip_20261204_1732.png", 140, &mut m);
+        assert_eq!(l, vec!["Snip_20261204_", "1732.png"]);
+        // Too long for two lines: line 1 full, line 2 ellipsized, both fit
+        let l = wrap_label_2("Snip_20261204_173243_59_converted_copy.png", 140, &mut m);
+        assert_eq!(l.len(), 2);
+        assert!(!l[0].contains('\u{2026}'));
+        assert!(l[1].ends_with('\u{2026}'));
+        assert!(l.iter().all(|x| m(x) <= 140), "{l:?}");
+        assert!(l[0].starts_with("Snip_20261204_"));
+        // No break characters: character wrap
+        let l = wrap_label_2("abcdefghijklmnopqrstuvwxyz", 100, &mut m);
+        assert_eq!(l[0], "abcdefghij");
+        assert_eq!(l[1].chars().count(), 10);
+        assert!(l[1].ends_with('\u{2026}'));
+        // Space break drops the space
+        assert_eq!(
+            wrap_label_2("Holiday photos 2026.jpg", 160, &mut m),
+            vec!["Holiday photos", "2026.jpg"]
+        );
+        // Multibyte names never split inside a char
+        let l = wrap_label_2("Знімок_екрана_2026_12_04.png", 120, &mut m);
+        assert!(l.len() == 2 && l.iter().all(|x| m(x) <= 120), "{l:?}");
+        // Narrow column still makes progress
+        let l = wrap_label_2("abc", 5, &mut m);
+        assert_eq!(l[0], "a");
     }
 }

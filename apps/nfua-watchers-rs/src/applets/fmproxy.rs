@@ -33,7 +33,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use zbus::blocking::connection::Builder as ConnBuilder;
 use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
@@ -726,7 +725,7 @@ fn spawn_session_bus_monitors(conn: Connection, metrics: Arc<ProxyMetrics>) {
 fn spawn_logind_session_watcher() {
     let login_bus_env = env::var("NFUA_EXPLORER_FMPROXY_LOGIN_BUS").ok();
     let lbus = if login_bus_env.as_deref() == Some("session") {
-        Connection::session().ok()
+        crate::session_bus().ok()
     } else if in_hidden_test() {
         None
     } else {
@@ -827,7 +826,7 @@ fn run_daemon() -> i32 {
         }
     };
 
-    let fwd_bus = match Connection::session() {
+    let fwd_bus = match crate::session_bus() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{APP}: session bus unavailable: {e}");
@@ -840,7 +839,7 @@ fn run_daemon() -> i32 {
         ..Default::default()
     });
 
-    let conn = match ConnBuilder::session()
+    let conn = match crate::session_bus_builder()
         .and_then(|b| b.name(FM1_NAME))
         .and_then(|b| b.name(XFCE_NAME))
         .map(|b| b.allow_name_replacements(false).replace_existing_names(false))

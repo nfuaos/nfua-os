@@ -714,6 +714,8 @@ pub struct RenderState<'a> {
     pub view: &'a Viewport,
     pub active_tool: ToolKind,
     pub hover_action: Option<&'a HitAction>,
+    /// Modal control held down by a left press (drawn pressed while the pointer is on it).
+    pub pressed_action: Option<&'a HitAction>,
     pub cursor_win: Option<(i32, i32)>,
     pub cursor_img: Option<(i32, i32)>,
     pub status_note: &'a str,
@@ -739,6 +741,16 @@ pub struct FrameLayout {
     pub layers_sb: Option<VScrollbar>,
     pub canvas_hsb: Option<HScrollbar>,
     pub canvas_vsb: Option<VScrollbar>,
+}
+
+/// The modal control drawn pressed: the armed one, only while the pointer is still on it.
+pub(crate) fn pressed_modal_hit<'h>(
+    modal_hits: &'h [HitBox],
+    pressed: Option<&HitAction>,
+    cursor: Option<(i32, i32)>,
+) -> Option<&'h HitBox> {
+    let (pressed, (cx, cy)) = (pressed?, cursor?);
+    modal_hits.iter().rev().find(|h| h.contains(cx, cy)).filter(|h| &h.action == pressed)
 }
 
 /// Draw the ENTIRE 1:1 NFUA Paint window into `surf` atomically (single buffer, zero flicker!).
@@ -1363,6 +1375,7 @@ pub fn render_frame(
     // 9. Active Native X11 Modal (ColorPicker / Shortcuts / About / UnsavedConfirm)
     // -----------------------------------------------------------------------
     if let Some(modal) = st.modal {
+        let modal_hits_from = hits.len();
         match modal {
             ActiveModal::ColorPicker(m) => render_color_modal(surf, text, m, pal, st.scale, &mut hits),
             ActiveModal::Resize(m) => render_resize_modal(surf, text, m, pal, st.scale, st.hover_action, &mut hits),
@@ -1380,6 +1393,9 @@ pub fn render_frame(
                     .unwrap_or("Untitled");
                 render_unsaved_modal(surf, text, doc_name, pal, st.scale, st.hover_action, &mut hits);
             }
+        }
+        if let Some(hb) = pressed_modal_hit(&hits[modal_hits_from..], st.pressed_action, st.cursor_win) {
+            surf.blend_rect(hb.x, hb.y, hb.w, hb.h, (0, 0, 0), 48);
         }
     }
 

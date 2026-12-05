@@ -51,6 +51,7 @@ use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use crate::appimage;
+use crate::licence;
 use crate::aptplan::{self, AptPlan, PlanRequest};
 use crate::auto_updates::{self, AutoConfig, UserAutoPrefs};
 use crate::autofix;
@@ -594,6 +595,9 @@ enum HitAction {
     ModalConfirm,
     ModalCancel,
     ModalRedTick,
+    LicenceTick,
+    LicenceAccept,
+    LicenceDecline,
     ModalToggleDetails,
     ModalAutoToggleEnabled,
     ModalAutoCycleSchedule,
@@ -635,6 +639,8 @@ pub(crate) enum ScrollTarget {
     ModalConfirm,
     ModalProgressLog,
     ModalRollback,
+    ModalEula,
+    LicencePrompt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1005,6 +1011,35 @@ pub(crate) fn plan_extras_action(
     plan
 }
 
+/// The publisher licence text in the confirm dialog.
+#[derive(Debug, Clone)]
+pub(crate) enum EulaState {
+    Loading,
+    Ready(licence::EulaDoc),
+    /// Could not be read before set-up (why): the user is asked when the package shows it.
+    Missing(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EulaView {
+    pub(crate) package: String,
+    pub(crate) state: EulaState,
+    pub(crate) scroll: i32,
+    pub(crate) max_scroll: i32,
+}
+
+/// A running job's package presents its licence: read it, then accept or decline.
+#[derive(Debug)]
+pub(crate) struct LicencePrompt {
+    pub(crate) job_id: u64,
+    pub(crate) doc: licence::EulaDoc,
+    pub(crate) ticked: bool,
+    pub(crate) scroll: i32,
+    pub(crate) max_scroll: i32,
+    /// The job's question waits on this; dropping it declines.
+    pub(crate) reply: mpsc::Sender<bool>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ModalKind {
     Confirm {
@@ -1019,6 +1054,8 @@ pub(crate) enum ModalKind {
         followup: PendingFollowup,
         scroll: i32,
         max_scroll: i32,
+        /// A package that asks for its publisher's licence: the text to read before ticking.
+        eula: Option<EulaView>,
     },
     Progress {
         status_line: String,
@@ -1078,6 +1115,7 @@ impl ModalState {
                 followup: PendingFollowup::None,
                 scroll: 0,
                 max_scroll: 0,
+                eula: None,
             },
         }
     }
@@ -1121,6 +1159,17 @@ impl ModalState {
 
 pub(crate) enum BgEvent {
     UpdatesLoaded(AptPlan),
+    /// The licence text for the confirm dialog was read (or could not be).
+    EulaLoaded {
+        package: String,
+        result: Result<licence::EulaDoc, String>,
+    },
+    /// A running job's package presents its licence and waits for the user.
+    LicencePrompt {
+        job_id: u64,
+        doc: licence::EulaDoc,
+        reply: mpsc::Sender<bool>,
+    },
     Progress {
         job_id: u64,
         phase: String,
@@ -1222,6 +1271,39 @@ fn op_action_words(op: &str, app_label: &str) -> (String, String) {
     }
 }
 
+/// Answer a package's questions with the licence choice from the confirm dialog; the log line says what
+/// was answered. Every other question keeps its package default.
+/// The text next to the confirm dialog's tick: removals, a publisher licence, or both.
+fn tick_label(req: Option<&PlanRequest>, lines: &[ModalLine], eula: Option<&EulaView>) -> &'static str {
+    let red_pkgs = lines.iter().any(|l| l.is_red && l.version.is_some());
+    match (req.is_some_and(|r| r.licence_accepted), red_pkgs, eula.map(licence_tick_state)) {
+        (true, _, Some(licence::TickState::Loading)) => licence::TICK_TEXT_LOADING,
+        (true, _, Some(licence::TickState::AskLive)) => licence::TICK_TEXT_ASK_LIVE,
+        (true, true, _) => licence::TICK_TEXT_WITH_RED,
+        (true, false, _) => licence::TICK_TEXT,
+        _ => "I understand: listed packages will be removed or downgraded",
+    }
+}
+
+fn licence_tick_state(e: &EulaView) -> licence::TickState {
+    match e.state {
+        EulaState::Loading => licence::TickState::Loading,
+        EulaState::Ready(_) => licence::TickState::Read,
+        EulaState::Missing(_) => licence::TickState::AskLive,
+    }
+}
+
+fn answer_question(token: &str, qid: &str, questions: &str, accepted: bool) -> String {
+    let (answers, licences) = licence::answers(questions, accepted);
+    let sent = deb::answer_helper_question(token, qid, &Value::Object(answers).to_string());
+    match (licences.is_empty(), accepted, sent) {
+        (_, _, false) => "The package's question could not be answered; its defaults are kept.".to_string(),
+        (true, _, true) => "The package asked a question; its default answer is kept.".to_string(),
+        (false, true, true) => format!("Publisher licence accepted ({}).", licences.join(", ")),
+        (false, false, true) => format!("Publisher licence not accepted ({}).", licences.join(", ")),
+    }
+}
+
 fn phase_status_text(phase: &str, text: &str) -> String {
     if !text.trim().is_empty() {
         return text.trim().to_string();
@@ -1237,6 +1319,10 @@ fn phase_status_text(phase: &str, text: &str) -> String {
 }
 
 pub(crate) struct AppState {
+    /// A running job asks for a licence (drawn over everything).
+    pub(crate) licence_prompt: Option<LicencePrompt>,
+    /// Where the confirm dialog's licence reader is (wheel routing).
+    eula_rect: RectI,
     pub(crate) page: PageId,
     view_mode: ViewMode,
     extras_view_mode: ViewMode,
@@ -1405,6 +1491,8 @@ impl AppState {
             apt_history,
             pending_after_job: None,
             opened_file,
+            licence_prompt: None,
+            eula_rect: RectI { x: 0, y: 0, w: 0, h: 0 },
             modal: None,
             hover_idx: None,
             mouse_x: -1,
@@ -1476,6 +1564,14 @@ impl AppState {
                 }) => *scroll,
                 _ => 0,
             },
+            ScrollTarget::ModalEula => match &self.modal {
+                Some(ModalState {
+                    kind: ModalKind::Confirm { eula: Some(e), .. },
+                    ..
+                }) => e.scroll,
+                _ => 0,
+            },
+            ScrollTarget::LicencePrompt => self.licence_prompt.as_ref().map_or(0, |p| p.scroll),
         }
     }
 
@@ -1518,6 +1614,27 @@ impl AppState {
                     *scroll = val.clamp(0, *max_scroll);
                 }
             }
+            ScrollTarget::ModalEula => {
+                if let Some(ModalState {
+                    kind: ModalKind::Confirm { eula: Some(e), .. },
+                    ..
+                }) = &mut self.modal
+                {
+                    e.scroll = val.clamp(0, e.max_scroll);
+                }
+            }
+            ScrollTarget::LicencePrompt => {
+                if let Some(p) = self.licence_prompt.as_mut() {
+                    p.scroll = val.clamp(0, p.max_scroll);
+                }
+            }
+        }
+    }
+
+    /// The user's choice on the live licence prompt (`None` = closed: declined).
+    pub(crate) fn answer_licence_prompt(&mut self, accept: bool) {
+        if let Some(p) = self.licence_prompt.take() {
+            let _ = p.reply.send(accept && p.ticked);
         }
     }
 
@@ -1694,6 +1811,28 @@ impl AppState {
                     self.updates_ticked = vec![false; plan.upgrade.len()];
                     self.updates_plan = Some(plan);
                 }
+                BgEvent::EulaLoaded { package, result } => {
+                    if let Some(ModalState {
+                        kind: ModalKind::Confirm { eula: Some(e), .. },
+                        ..
+                    }) = &mut self.modal
+                    {
+                        if e.package == package && matches!(e.state, EulaState::Loading) {
+                            e.state = match result {
+                                Ok(doc) => EulaState::Ready(doc),
+                                Err(why) => EulaState::Missing(why),
+                            };
+                            e.scroll = 0;
+                        }
+                    }
+                }
+                BgEvent::LicencePrompt { job_id, doc, reply } => {
+                    if job_id != self.active_job_id {
+                        // Not ours any more: dropping `reply` declines.
+                        continue;
+                    }
+                    self.licence_prompt = Some(LicencePrompt { job_id, doc, ticked: false, scroll: 0, max_scroll: 0, reply });
+                }
                 BgEvent::Progress {
                     job_id,
                     phase,
@@ -1801,6 +1940,9 @@ impl AppState {
                     history,
                     refresh_updates,
                 } => {
+                    if self.licence_prompt.as_ref().is_some_and(|p| p.job_id == job_id) {
+                        self.licence_prompt = None;
+                    }
                     if job_id != self.active_job_id {
                         continue;
                     }
@@ -2440,6 +2582,37 @@ impl AppState {
         let mut final_req = req;
         final_req.accept_remove = plan.remove.iter().map(|e| e.name.clone()).collect();
         final_req.accept_downgrade = plan.downgrade.iter().map(|e| e.name.clone()).collect();
+        // A package that asks for its publisher's licence: the tick below is the user's answer. The job
+        // only starts once it is ticked, so the request carries the acceptance from here on.
+        let licensed = licence::licence_packages(
+            plan.install
+                .iter()
+                .chain(&plan.reinstall)
+                .map(|e| e.name.as_str())
+                .chain(final_req.packages.iter().map(String::as_str)),
+        );
+        let needs_licence = !licensed.is_empty() && licence::wants_debconf(&final_req);
+        let mut eula = None;
+        if needs_licence {
+            lines.push(ModalLine::header("Publisher licence:", false));
+            lines.push(ModalLine::plain(
+                format!(
+                    "{} downloads files from their publisher while it is set up. Read their End-User License \
+                     Agreement below and tick the box to accept it; without it the package is not set up.",
+                    licensed.join(", ")
+                ),
+                false,
+            ));
+            final_req.licence_accepted = true;
+            let package = licensed[0].clone();
+            eula = Some(EulaView { package: package.clone(), state: EulaState::Loading, scroll: 0, max_scroll: 0 });
+            let (tx, wake) = (self.bg_tx.clone(), Arc::clone(&self.wake));
+            std::thread::spawn(move || {
+                let result = licence::load_eula(&package, &licence::EulaSources::live());
+                let _ = tx.send(BgEvent::EulaLoaded { package, result });
+                wake.wake();
+            });
+        }
         let title = match final_req.op.as_str() {
             "remove" | "purge" => "Confirm removal",
             "autoremove" => "Remove unused packages",
@@ -2450,8 +2623,8 @@ impl AppState {
             heading: "These changes will be made to this PC:".to_string(),
             kind: ModalKind::Confirm {
                 lines,
-                needs_red_tick: !red.is_empty(),
-                red_ticked: red.is_empty(),
+                needs_red_tick: !red.is_empty() || needs_licence,
+                red_ticked: red.is_empty() && !needs_licence,
                 is_error_only: false,
                 confirm_label: "Continue".to_string(),
                 pending_req: Some(final_req),
@@ -2460,6 +2633,7 @@ impl AppState {
                 followup: PendingFollowup::None,
                 scroll: 0,
                 max_scroll: 0,
+                eula,
             },
         });
     }
@@ -2481,10 +2655,11 @@ impl AppState {
         let Some(modal) = self.modal.take() else { return };
         let ModalKind::Confirm {
             is_error_only,
-            pending_req,
+            mut pending_req,
             app_label,
             cleanup_dir,
             followup,
+            eula,
             ..
         } = modal.kind
         else {
@@ -2494,6 +2669,9 @@ impl AppState {
         if is_error_only {
             cleanup_temp_dir(cleanup_dir.as_deref());
             return;
+        }
+        if let (Some(req), Some(e)) = (pending_req.as_mut(), eula.as_ref()) {
+            licence::apply_tick(req, licence_tick_state(e));
         }
         if let Some(req) = pending_req {
             if !matches!(followup, PendingFollowup::None) {
@@ -2700,6 +2878,10 @@ impl AppState {
                 },
                 "token": token,
             });
+            // A package that asks for a licence: its questions come to this window to be answered.
+            if licence::wants_debconf(&req) {
+                payload["debconf"] = json!(true);
+            }
             if let Some(ref dpath) = req.deb {
                 let _ = tx.send(BgEvent::Progress {
                     job_id,
@@ -2742,6 +2924,12 @@ impl AppState {
 
             let tx_sig = tx.clone();
             let wake_sig = Arc::clone(&wake);
+            let (q_token, mode) = (token.clone(), licence::LicenceMode::of(&req));
+            let q_package = licence::licence_packages(req.packages.iter().map(String::as_str))
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let mut q_seen: Option<licence::EulaDoc> = None;
             let run_res = deb::call_helper_run_streaming(&payload, &token, move |sig| {
                 match sig {
                     HelperSignal::Progress { phase, percent, text } => {
@@ -2779,6 +2967,21 @@ impl AppState {
                     HelperSignal::Output(line) => {
                         let _ = tx_sig.send(BgEvent::LogLine { job_id, line });
                     }
+                    HelperSignal::Question { qid, questions } => {
+                        let accepted = match licence::question_step(&questions, &q_package, mode, &mut q_seen) {
+                            licence::QuestionStep::Answer(_, names) => mode == licence::LicenceMode::Accepted && !names.is_empty(),
+                            licence::QuestionStep::AskUser(doc) => {
+                                // The package presents its licence now: show it and wait for the user
+                                // (a little less than the helper waits, so the job never hangs).
+                                let (rtx, rrx) = mpsc::channel();
+                                let _ = tx_sig.send(BgEvent::LicencePrompt { job_id, doc, reply: rtx });
+                                wake_sig.wake();
+                                rrx.recv_timeout(Duration::from_secs(1780)).unwrap_or(false)
+                            }
+                        };
+                        let line = answer_question(&q_token, &qid, &questions, accepted);
+                        let _ = tx_sig.send(BgEvent::LogLine { job_id, line });
+                    }
                 }
                 wake_sig.wake();
             });
@@ -2792,11 +2995,13 @@ impl AppState {
                         req.packages.clone()
                     };
                     dpkg::append_history(&req.op, &hist_pkgs, ok, Some(if ok { 0 } else { 1 }), false);
+                    let note = res.get("note").and_then(Value::as_str).filter(|n| !n.trim().is_empty());
                     let msg = if ok {
-                        "Done!".to_string()
+                        note.map_or_else(|| "Done!".to_string(), |n| format!("Done! {n}"))
                     } else {
                         res.get("error")
                             .and_then(Value::as_str)
+                            .or(note)
                             .unwrap_or("Package job finished with warnings.")
                             .to_string()
                     };
@@ -3207,6 +3412,7 @@ impl AppState {
                 followup: PendingFollowup::SteamSetup,
                 scroll: 0,
                 max_scroll: 0,
+                eula: None,
             },
         });
     }
@@ -3247,6 +3453,7 @@ impl AppState {
                 followup: PendingFollowup::SetDefaultTool { tool },
                 scroll: 0,
                 max_scroll: 0,
+                eula: None,
             },
         });
     }
@@ -3300,6 +3507,20 @@ impl AppState {
             let mut steam_note = None;
             if with_steam {
                 steam_note = steam::bootstrap(&cancel_flag, |line| report(None, line)).err();
+                // No "Processing Vulkan shaders" before the first game; the user can turn it back on.
+                if steam_note.is_none() {
+                    match steam::disable_shader_precaching_for_home(&paths::home_dir()) {
+                        Ok(steam::ShaderOutcome::Set) => {
+                            report(None, "Steam shader pre-caching is off (Settings > Downloads).".to_string())
+                        }
+                        Ok(steam::ShaderOutcome::SteamRunning) => report(
+                            None,
+                            "Steam is running, so shader pre-caching was left as it is.".to_string(),
+                        ),
+                        Ok(steam::ShaderOutcome::NoSteam) => {}
+                        Err(e) => report(None, format!("Shader pre-caching was left on: {e}")),
+                    }
+                }
             }
             let mut ge_path = None;
             let res = if cancel_flag.load(Ordering::Relaxed) {
@@ -3431,6 +3652,7 @@ impl AppState {
                 },
                 scroll: 0,
                 max_scroll: 0,
+                eula: None,
             },
         });
     }
@@ -3524,6 +3746,7 @@ impl AppState {
                 },
                 scroll: 0,
                 max_scroll: 0,
+                eula: None,
             },
         });
     }
@@ -3616,6 +3839,8 @@ impl AppState {
                     HelperSignal::Output(line) => {
                         let _ = tx_sig.send(BgEvent::LogLine { job_id, line });
                     }
+                    // This request does not route package questions (no `debconf`).
+                    HelperSignal::Question { .. } => {}
                 }
                 wake_sig.wake();
             });
@@ -3767,6 +3992,7 @@ impl AppState {
                     },
                     scroll: 0,
                     max_scroll: 0,
+                eula: None,
                 },
             });
             return;
@@ -3858,6 +4084,8 @@ impl AppState {
                     HelperSignal::Output(line) => {
                         let _ = tx_sig.send(BgEvent::LogLine { job_id, line });
                     }
+                    // This request does not route package questions (no `debconf`).
+                    HelperSignal::Question { .. } => {}
                 }
                 wake_sig.wake();
             });
@@ -5183,8 +5411,184 @@ fn render_all(
         st.scrollbars.clear();
         render_modal(surf, text, st, pal, scale, w, h, &mut hits);
     }
+    if st.licence_prompt.is_some() {
+        hits.clear();
+        st.scrollbars.clear();
+        render_licence_prompt(surf, text, st, pal, scale, w, h, &mut hits);
+    }
 
     hits
+}
+
+/// Rows of a licence reader: (text, is_title, is_blank). Paragraphs are wrapped to `wrap_w`.
+fn eula_rows(text: &mut TextEngine, doc: &licence::EulaDoc, scale: f32, wrap_w: i32) -> Vec<(String, bool, bool)> {
+    let mut rows = Vec::new();
+    if !doc.title.trim().is_empty() {
+        for l in wrap_lines(text, doc.title.trim(), pt(9.5), scale, FontRole::UiBold, wrap_w, 1000) {
+            rows.push((l, true, false));
+        }
+        rows.push((String::new(), false, true));
+    }
+    for para in licence::display_paragraphs(&doc.text) {
+        if para.is_empty() {
+            rows.push((String::new(), false, true));
+            continue;
+        }
+        for l in wrap_lines(text, &para, pt(9.0), scale, FontRole::UiRegular, wrap_w, 10_000) {
+            rows.push((l, false, false));
+        }
+    }
+    rows
+}
+
+/// A calm, scrollable licence reader (neutral card, regular text, own scrollbar).
+#[allow(clippy::too_many_arguments)]
+fn draw_eula_text(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &mut AppState,
+    pal: &Palette,
+    scale: f32,
+    r: RectI,
+    body: Result<&licence::EulaDoc, &str>,
+    scroll: &mut i32,
+    max_scroll: &mut i32,
+    target: ScrollTarget,
+) {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    fill_rounded_rect(surf, r.x, r.y, r.w, r.h, s(8), pal.field);
+    stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, s(8), s(1).max(1), pal.field_border);
+    let sb_w = s(SCROLLBAR_W_LPX);
+    let pad = s(12);
+    let wrap_w = r.w - pad * 2 - sb_w - s(4);
+    let (ra, _, rlh) = text.line_metrics(pt(9.0), scale, FontRole::UiRegular);
+    let (ta, _, tlh) = text.line_metrics(pt(9.5), scale, FontRole::UiBold);
+    let rows: Vec<(String, bool, bool)> = match body {
+        Ok(doc) => {
+            let mut v = eula_rows(text, doc, scale, wrap_w);
+            v.push((String::new(), false, true));
+            for l in wrap_lines(text, &format!("Text read from {}.", doc.source), pt(9.0), scale, FontRole::UiRegular, wrap_w, 4) {
+                v.push((l, false, false));
+            }
+            v
+        }
+        Err(msg) => wrap_lines(text, msg, pt(9.0), scale, FontRole::UiRegular, wrap_w, 40)
+            .into_iter()
+            .map(|l| (l, false, false))
+            .collect(),
+    };
+    let step = |t: bool| if t { tlh + s(3) } else { rlh + s(3) };
+    let content_h: i32 = rows.iter().map(|(_, t, _)| step(*t)).sum::<i32>() + pad * 2;
+    *max_scroll = (content_h - r.h).max(0);
+    *scroll = (*scroll).clamp(0, *max_scroll);
+    let mut y = r.y + pad - *scroll;
+    let dim = body.is_err();
+    for (line, is_title, blank) in &rows {
+        let lh = if *is_title { tlh } else { rlh };
+        if !blank && y >= r.y + s(2) && y + lh <= r.y + r.h - s(2) {
+            let (role, size, asc) = if *is_title { (FontRole::UiBold, pt(9.5), ta) } else { (FontRole::UiRegular, pt(9.0), ra) };
+            let col = if dim { pal.text_dim } else { pal.text };
+            surf.draw_text(text, r.x + pad, y + asc, r.x + r.w - pad - sb_w, line, size, scale, role, col);
+        }
+        y += step(*is_title);
+    }
+    if *max_scroll > 0 {
+        let (hov, drag) = st.scrollbar_visual_state(target);
+        if let Some(geom) =
+            draw_scrollbar(surf, pal, scale, r.x + r.w - sb_w - s(2), r.y + s(4), r.h - s(8), *scroll, *max_scroll, target, hov, drag)
+        {
+            st.scrollbars.push(geom);
+        }
+    }
+}
+
+/// The confirm dialog's licence reader (loading / text / could not be read).
+fn draw_eula_reader(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &mut AppState,
+    pal: &Palette,
+    scale: f32,
+    r: RectI,
+    e: &mut EulaView,
+) {
+    let (mut sc, mut mx) = (e.scroll, e.max_scroll);
+    let missing;
+    let body = match &e.state {
+        EulaState::Ready(doc) => Ok(doc),
+        EulaState::Loading => Err("Reading the End-User License Agreement from the package..."),
+        EulaState::Missing(why) => {
+            missing = format!(
+                "{why} The package presents its End-User License Agreement while it is set up: App Installer \
+                 then shows it to you in full, and you accept or decline it there. Nothing is accepted for you."
+            );
+            Err(missing.as_str())
+        }
+    };
+    draw_eula_text(surf, text, st, pal, scale, r, body, &mut sc, &mut mx, ScrollTarget::ModalEula);
+    e.scroll = sc;
+    e.max_scroll = mx;
+}
+
+/// A running job's package presents its licence: the full text, a tick, Accept / Decline.
+#[allow(clippy::too_many_arguments)]
+fn render_licence_prompt(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &mut AppState,
+    pal: &Palette,
+    scale: f32,
+    w: i32,
+    h: i32,
+    hits: &mut Vec<HitRect>,
+) {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let Some(mut p) = st.licence_prompt.take() else { return };
+    surf.dim_all(105);
+    let (mx, my, mw, mh) = compute_modal_rect(w, h, 640, 600, scale);
+    let pad = s(20);
+    fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
+    stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
+    let (ta, _, tlh) = text.line_metrics(pt(12.0), scale, FontRole::UiBold);
+    let (la, _, llh) = text.line_metrics(pt(9.5), scale, FontRole::UiRegular);
+    let (ba, _, blh) = text.line_metrics(pt(9.0), scale, FontRole::UiBold);
+    let mut y = my + s(18);
+    surf.draw_text(text, mx + pad, y + ta, mx + mw - pad, "End-User License Agreement", pt(12.0), scale, FontRole::UiBold, pal.text);
+    y += tlh + s(4);
+    let sub = format!("{} asks you to accept its publisher's licence before it is set up.", p.doc.package);
+    for l in wrap_lines(text, &sub, pt(9.5), scale, FontRole::UiRegular, mw - pad * 2, 2) {
+        surf.draw_text(text, mx + pad, y + la, mx + mw - pad, &l, pt(9.5), scale, FontRole::UiRegular, pal.text_dim);
+        y += llh + s(2);
+    }
+    y += s(8);
+    let btn_h = s(32);
+    let tick_h = s(44);
+    let r = RectI { x: mx + pad, y, w: mw - pad * 2, h: (my + mh - s(16) - btn_h - tick_h - s(8) - y).max(s(60)) };
+    let (mut sc, mut msc) = (p.scroll, p.max_scroll);
+    draw_eula_text(surf, text, st, pal, scale, r, Ok(&p.doc), &mut sc, &mut msc, ScrollTarget::LicencePrompt);
+    p.scroll = sc;
+    p.max_scroll = msc;
+    let ty = r.y + r.h + s(10);
+    let cb = s(16);
+    draw_checkbox(surf, r.x, ty + s(2), cb, p.ticked, pal.field, pal.accent, pal.accent);
+    for (i, l) in wrap_lines(text, licence::TICK_TEXT, pt(9.0), scale, FontRole::UiBold, r.w - cb - s(10), 2).iter().enumerate() {
+        surf.draw_text(text, r.x + cb + s(8), ty + (i as i32) * (blh + s(2)) + ba, mx + mw - pad, l, pt(9.0), scale, FontRole::UiBold, pal.text);
+    }
+    hits.push(HitRect { x: r.x, y: ty - s(4), w: r.w, h: tick_h, action: HitAction::LicenceTick, cursor: CursorKind::Pointer });
+    let by = my + mh - s(16) - btn_h;
+    let bw_dec = calc_button_width(text, "Decline", scale, false, 96);
+    let bw_ok = calc_button_width(text, "Accept", scale, true, 110);
+    let dx = mx + mw - pad - bw_dec;
+    let ox = dx - s(10) - bw_ok;
+    let hov = |x: i32, bw: i32| st.mouse_x >= x && st.mouse_x < x + bw && st.mouse_y >= by && st.mouse_y < by + btn_h;
+    let (ok_hov, dec_hov) = (hov(ox, bw_ok), hov(dx, bw_dec));
+    draw_button(surf, text, pal, scale, ox, by, bw_ok, btn_h, "Accept", p.ticked, p.ticked, p.ticked && ok_hov, false);
+    draw_button(surf, text, pal, scale, dx, by, bw_dec, btn_h, "Decline", !p.ticked, true, dec_hov, false);
+    if p.ticked {
+        hits.push(HitRect { x: ox, y: by, w: bw_ok, h: btn_h, action: HitAction::LicenceAccept, cursor: CursorKind::Pointer });
+    }
+    hits.push(HitRect { x: dx, y: by, w: bw_dec, h: btn_h, action: HitAction::LicenceDecline, cursor: CursorKind::Pointer });
+    st.licence_prompt = Some(p);
 }
 
 /// Render strictly centered, never-clipped 200% HiDPI modal (`Confirm changes` or live `Progress`).
@@ -5218,11 +5622,16 @@ fn render_modal(
             red_ticked,
             is_error_only,
             confirm_label,
+            pending_req,
             scroll,
             max_scroll,
+            eula,
             ..
         } => {
-            let (mx, my, mw, mh) = compute_modal_rect(w, h, 580, 440, scale);
+            let tick_text = tick_label(pending_req.as_ref(), lines, eula.as_ref());
+            // With a licence to read the dialog is taller: the change list on top, the text below.
+            let (pref_w, pref_h) = if eula.is_some() { (640, 640) } else { (580, 440) };
+            let (mx, my, mw, mh) = compute_modal_rect(w, h, pref_w, pref_h, scale);
             let pad = s(20);
             fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
             stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
@@ -5271,7 +5680,16 @@ fn render_modal(
             let btn_h = s(32);
             let red_block_h = if *needs_red_tick { s(44) } else { 0 };
             let bot_reserved = red_block_h + btn_h + s(30);
-            let list_h = (my + mh - list_y - bot_reserved).max(s(90));
+            let avail_h = (my + mh - list_y - bot_reserved).max(s(90));
+            // The licence reader gets most of the room; the change list keeps at least a few rows.
+            let (list_h, eula_y, eula_h) = match eula {
+                Some(_) => {
+                    let lh = (avail_h * 30 / 100).max(s(72));
+                    let gap = s(10);
+                    (lh, list_y + lh + gap, (avail_h - lh - gap).max(s(60)))
+                }
+                None => (avail_h, 0, 0),
+            };
 
             fill_rounded_rect(surf, list_x, list_y, list_w, list_h, s(8), pal.field);
             stroke_rounded_rect(surf, list_x, list_y, list_w, list_h, s(8), s(1).max(1), pal.line);
@@ -5402,13 +5820,26 @@ fn render_modal(
                 }
             }
 
+            st.eula_rect = RectI { x: 0, y: 0, w: 0, h: 0 };
+            if let Some(e) = eula.as_mut() {
+                let r = RectI { x: list_x, y: eula_y, w: list_w, h: eula_h };
+                st.eula_rect = r;
+                draw_eula_reader(surf, text, st, pal, scale, r, e);
+            }
+            let tick_top = if eula.is_some() { eula_y + eula_h } else { list_y + list_h };
+            // Removals are a warning (red); a licence alone is a calm, readable choice.
+            let red_pkgs = lines.iter().any(|l| l.is_red && l.version.is_some());
+            let tick_col = if red_pkgs || eula.is_none() { pal.critical } else { pal.text };
+            let tick_box = if red_pkgs || eula.is_none() { pal.critical } else { pal.accent };
+            let tick_off = eula.as_ref().is_some_and(|e| matches!(e.state, EulaState::Loading));
             if *needs_red_tick {
-                let ty = list_y + list_h + s(10);
+                let ty = tick_top + s(10);
                 let cb = s(16);
-                draw_checkbox(surf, list_x, ty + s(2), cb, *red_ticked, pal.field, pal.critical, pal.critical);
+                let (tick_col, tick_box) = if tick_off { (pal.text_disabled, pal.text_disabled) } else { (tick_col, tick_box) };
+                draw_checkbox(surf, list_x, ty + s(2), cb, *red_ticked, pal.field, tick_box, tick_box);
                 let warn_lines = wrap_lines(
                     text,
-                    "I understand: listed packages will be removed or downgraded",
+                    tick_text,
                     pt(9.0),
                     scale,
                     FontRole::UiBold,
@@ -5425,17 +5856,19 @@ fn render_modal(
                         pt(9.0),
                         scale,
                         FontRole::UiBold,
-                        pal.critical,
+                        tick_col,
                     );
                 }
-                hits.push(HitRect {
-                    x: list_x,
-                    y: ty - s(4),
-                    w: list_w,
-                    h: red_block_h,
-                    action: HitAction::ModalRedTick,
-                    cursor: CursorKind::Pointer,
-                });
+                if !tick_off {
+                    hits.push(HitRect {
+                        x: list_x,
+                        y: ty - s(4),
+                        w: list_w,
+                        h: red_block_h,
+                        action: HitAction::ModalRedTick,
+                        cursor: CursorKind::Pointer,
+                    });
+                }
             }
 
             let by = my + mh - s(16) - btn_h;
@@ -9291,6 +9724,7 @@ fn apply_shot_demo_modal(st: &mut AppState, kind: &str) {
                     followup: PendingFollowup::None,
                     scroll: 0,
                     max_scroll: 0,
+                eula: None,
                 },
             });
         }
@@ -9770,8 +10204,15 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                         let step = ((48.0 * scale).round() as i32).max(24);
                         let delta = if dir > 0 { -step } else { step };
                         let (wx, wy) = (bp.event_x as i32, bp.event_y as i32);
-                        if let Some(ref mut m) = st.modal {
+                        let er = st.eula_rect;
+                        let in_eula = er.w > 0 && wx >= er.x && wx < er.x + er.w && wy >= er.y && wy < er.y + er.h;
+                        if let Some(p) = st.licence_prompt.as_mut() {
+                            p.scroll = (p.scroll + delta).clamp(0, p.max_scroll);
+                        } else if let Some(ref mut m) = st.modal {
                             match &mut m.kind {
+                                ModalKind::Confirm { eula: Some(e), .. } if in_eula => {
+                                    e.scroll = (e.scroll + delta).clamp(0, e.max_scroll);
+                                }
                                 ModalKind::Confirm { scroll, max_scroll, .. } => {
                                     *scroll = (*scroll + delta).clamp(0, *max_scroll);
                                 }
@@ -10145,13 +10586,23 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                             }
                             HitAction::ModalRedTick => {
                                 if let Some(ModalState {
-                                    kind: ModalKind::Confirm { red_ticked, .. },
+                                    kind: ModalKind::Confirm { red_ticked, eula, .. },
                                     ..
                                 }) = &mut st.modal
                                 {
-                                    *red_ticked = !*red_ticked;
+                                    // The licence cannot be accepted before its text is there to read.
+                                    if !eula.as_ref().is_some_and(|e| matches!(e.state, EulaState::Loading)) {
+                                        *red_ticked = !*red_ticked;
+                                    }
                                 }
                             }
+                            HitAction::LicenceTick => {
+                                if let Some(p) = st.licence_prompt.as_mut() {
+                                    p.ticked = !p.ticked;
+                                }
+                            }
+                            HitAction::LicenceAccept => st.answer_licence_prompt(true),
+                            HitAction::LicenceDecline => st.answer_licence_prompt(false),
                             HitAction::ModalToggleDetails => {
                                 if let Some(ModalState {
                                     kind: ModalKind::Progress { show_details, .. },
@@ -10322,6 +10773,19 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                     let base_ks = pkeys.group0_keysym(kp.detail);
                     // Layout-aware printable character (US, Ukrainian, Caps Lock, AltGr).
                     let typed = typed_char(&tkeys, l3_mask, kp.detail, u16::from(kp.state));
+
+                    // A package waits for its licence answer: Escape declines, Enter accepts once ticked.
+                    if st.licence_prompt.is_some() {
+                        match base_ks {
+                            XK_ESCAPE => st.answer_licence_prompt(false),
+                            XK_RETURN if st.licence_prompt.as_ref().is_some_and(|p| p.ticked) => {
+                                st.answer_licence_prompt(true)
+                            }
+                            _ => {}
+                        }
+                        need_redraw = true;
+                        continue;
+                    }
 
                     if st.modal.is_some() {
                         if matches!(
@@ -10942,5 +11406,211 @@ mod tests {
                 assert!(avail - bottom >= s(12), "win_h={win_h} scale={scale}");
             }
         }
+    }
+
+    // ---- Publisher licence (EULA) reader -----------------------------------------------
+
+    fn eula_opts(tag: &str) -> LaunchOpts {
+        LaunchOpts {
+            page: PageId::Browse,
+            initial_category: None,
+            initial_entry: None,
+            initial_package: None,
+            initial_search: None,
+            initial_select: Vec::new(),
+            initial_file: None,
+            install_ge_proton: false,
+            shot: None,
+            shot_demo: None,
+            standalone: true,
+            cfg_path: std::env::temp_dir().join(format!("nfua-install-eula-{tag}-cfg.json")),
+            sock_path: std::env::temp_dir().join(format!("nfua-install-eula-{tag}.sock")),
+            keys: crate::build_key_table(),
+        }
+    }
+
+    /// A long, plain licence in debconf form (no real publisher's wording).
+    fn sample_doc() -> licence::EulaDoc {
+        let mut text = String::new();
+        for i in 1..=24 {
+            text.push_str(&format!(
+                "{i}. SECTION {i}. The publisher grants you a licence to use the example fonts on this \
+                 computer. You may not sell them on their own. This paragraph is long enough to wrap.\n\n"
+            ));
+        }
+        licence::EulaDoc {
+            package: "ttf-mscorefonts-installer".into(),
+            title: "EXAMPLE FONTS END-USER LICENSE AGREEMENT".into(),
+            text,
+            source: "a test".into(),
+        }
+    }
+
+    fn licence_modal(state: EulaState) -> ModalState {
+        ModalState {
+            title: "Confirm changes".into(),
+            heading: "These changes will be made to this PC:".into(),
+            kind: ModalKind::Confirm {
+                lines: vec![
+                    ModalLine::header("Will be installed (1):", false),
+                    ModalLine::pkg("ttf-mscorefonts-installer", "3.8", false),
+                    ModalLine::header("Publisher licence:", false),
+                    ModalLine::plain("Read the End-User License Agreement below.", false),
+                ],
+                needs_red_tick: true,
+                red_ticked: false,
+                is_error_only: false,
+                confirm_label: "Continue".into(),
+                pending_req: Some(PlanRequest {
+                    op: "install".into(),
+                    packages: vec!["ttf-mscorefonts-installer".into()],
+                    licence_accepted: true,
+                    ..Default::default()
+                }),
+                app_label: "Classic web fonts".into(),
+                cleanup_dir: None,
+                followup: PendingFollowup::None,
+                scroll: 0,
+                max_scroll: 0,
+                eula: Some(EulaView { package: "ttf-mscorefonts-installer".into(), state, scroll: 0, max_scroll: 0 }),
+            },
+        }
+    }
+
+    fn has(hits: &[HitRect], a: HitAction) -> bool {
+        hits.iter().any(|h| format!("{:?}", h.action) == format!("{a:?}"))
+    }
+
+    #[test]
+    fn eula_text_is_shown_scrollable_and_gates_the_tick() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut icons = AppIcons::new();
+        for (scale, dark) in [(1.0f32, true), (2.0, false)] {
+            let pal = Palette::from_theme(dark, (0x00, 0x78, 0xd7));
+            let mut st = AppState::new(&eula_opts(&format!("gate{scale}")), scale);
+            let (sw, sh) = ((1280.0 * scale) as u32, (860.0 * scale) as u32);
+            let mut surf = ShmSurface::new_offscreen(sw, sh);
+
+            // Loading: nothing to read yet, so the box cannot be ticked and Continue is off.
+            st.modal = Some(licence_modal(EulaState::Loading));
+            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+            assert!(!has(&hits, HitAction::ModalRedTick), "no tick while the text is loading");
+            assert!(!has(&hits, HitAction::ModalConfirm));
+            if let Some(ModalState { kind: ModalKind::Confirm { lines, pending_req, eula, .. }, .. }) = &st.modal {
+                assert_eq!(tick_label(pending_req.as_ref(), lines, eula.as_ref()), licence::TICK_TEXT_LOADING);
+            }
+
+            // The text arrives: shown in its own scrollable reader, tick enabled.
+            st.bg_tx.send(BgEvent::EulaLoaded { package: "ttf-mscorefonts-installer".into(), result: Ok(sample_doc()) }).unwrap();
+            assert!(st.poll_bg_events());
+            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+            assert!(has(&hits, HitAction::ModalRedTick), "tick once the text is there");
+            let er = st.eula_rect;
+            assert!(er.w > (400.0 * scale) as i32 && er.h > (200.0 * scale) as i32, "a roomy reader: {er:?}");
+            assert!(er.y + er.h <= sh as i32 && er.x + er.w <= sw as i32);
+            assert!(st.scrollbars.iter().any(|g| g.target == ScrollTarget::ModalEula), "the long text scrolls");
+            let Some(ModalState { kind: ModalKind::Confirm { lines, pending_req, eula: Some(e), .. }, .. }) = &st.modal else {
+                panic!("confirm modal")
+            };
+            assert!(e.max_scroll > 0);
+            assert_eq!(tick_label(pending_req.as_ref(), lines, Some(e)), licence::TICK_TEXT);
+            // Calm reader: text drawn, but no glaring red inside it.
+            let pix = surf.pixels();
+            let stride = sw as usize * 4;
+            let (mut inked, mut red) = (0, 0);
+            for y in er.y + 4..er.y + er.h - 4 {
+                for x in er.x + 4..er.x + er.w - 24 {
+                    let o = y as usize * stride + x as usize * 4;
+                    let c = (pix[o + 2], pix[o + 1], pix[o]);
+                    if c != pal.field {
+                        inked += 1;
+                    }
+                    if c == pal.critical {
+                        red += 1;
+                    }
+                }
+            }
+            assert!(inked > 2000, "licence text is drawn ({inked} px)");
+            assert_eq!(red, 0, "no red text in the licence reader");
+            // Wheel over the reader scrolls the reader (set_scroll clamps to its range).
+            st.set_scroll(ScrollTarget::ModalEula, 10_000);
+            let max = st.get_scroll(ScrollTarget::ModalEula);
+            assert!(max > 0);
+            st.set_scroll(ScrollTarget::ModalEula, -5);
+            assert_eq!(st.get_scroll(ScrollTarget::ModalEula), 0);
+
+            // Could not be read before set-up: the tick means "ask me when the package shows it".
+            st.modal = Some(licence_modal(EulaState::Loading));
+            st.bg_tx.send(BgEvent::EulaLoaded { package: "ttf-mscorefonts-installer".into(), result: Err("no source".into()) }).unwrap();
+            st.poll_bg_events();
+            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+            assert!(has(&hits, HitAction::ModalRedTick));
+            let Some(ModalState { kind: ModalKind::Confirm { lines, pending_req, eula: Some(e), .. }, .. }) = &st.modal else {
+                panic!("confirm modal")
+            };
+            assert_eq!(tick_label(pending_req.as_ref(), lines, Some(e)), licence::TICK_TEXT_ASK_LIVE);
+            let mut req = pending_req.clone().unwrap();
+            licence::apply_tick(&mut req, licence_tick_state(e));
+            assert!(req.licence_ask_live && !req.licence_accepted, "nothing accepted unseen");
+            assert_eq!(licence::LicenceMode::of(&req), licence::LicenceMode::AskWhenShown);
+            assert!(licence::wants_debconf(&req));
+        }
+    }
+
+    #[test]
+    fn eula_for_another_package_does_not_replace_the_text() {
+        let mut st = AppState::new(&eula_opts("other"), 1.0);
+        st.modal = Some(licence_modal(EulaState::Loading));
+        st.bg_tx.send(BgEvent::EulaLoaded { package: "other-package".into(), result: Ok(sample_doc()) }).unwrap();
+        st.poll_bg_events();
+        assert!(matches!(
+            st.modal,
+            Some(ModalState { kind: ModalKind::Confirm { eula: Some(EulaView { state: EulaState::Loading, .. }), .. }, .. })
+        ));
+    }
+
+    #[test]
+    fn live_licence_prompt_needs_the_tick_and_answers_the_job() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut icons = AppIcons::new();
+        let pal = Palette::from_theme(true, (0x00, 0x78, 0xd7));
+        let mut st = AppState::new(&eula_opts("live"), 2.0);
+        let mut surf = ShmSurface::new_offscreen(2560, 1720);
+        let (tx, rx) = mpsc::channel();
+        st.active_job_id = 7;
+        st.bg_tx.send(BgEvent::LicencePrompt { job_id: 7, doc: sample_doc(), reply: tx }).unwrap();
+        st.poll_bg_events();
+        assert!(st.licence_prompt.is_some());
+        let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, 2.0);
+        assert!(has(&hits, HitAction::LicenceTick) && has(&hits, HitAction::LicenceDecline));
+        assert!(!has(&hits, HitAction::LicenceAccept), "Accept only after the tick");
+        assert!(st.scrollbars.iter().any(|g| g.target == ScrollTarget::LicencePrompt));
+        assert!(hits.iter().all(|h| matches!(
+            h.action,
+            HitAction::LicenceTick | HitAction::LicenceAccept | HitAction::LicenceDecline
+        )), "nothing under the prompt can be clicked");
+        st.licence_prompt.as_mut().unwrap().ticked = true;
+        let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, 2.0);
+        assert!(has(&hits, HitAction::LicenceAccept));
+        st.answer_licence_prompt(true);
+        assert_eq!(rx.recv().unwrap(), true);
+        assert!(st.licence_prompt.is_none());
+
+        // Declined, or accepted without the tick, answers false; a finished job drops the prompt.
+        for ticked in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            st.licence_prompt = Some(LicencePrompt { job_id: 7, doc: sample_doc(), ticked, scroll: 0, max_scroll: 0, reply: tx });
+            st.answer_licence_prompt(!ticked);
+            assert_eq!(rx.recv().unwrap(), false);
+        }
+        let (tx, rx) = mpsc::channel();
+        st.licence_prompt = Some(LicencePrompt { job_id: 7, doc: sample_doc(), ticked: true, scroll: 0, max_scroll: 0, reply: tx });
+        st.licence_prompt = None;
+        assert!(rx.recv().is_err(), "a dropped prompt reads as declined in the job");
+        // A prompt for a job that is no longer the active one is declined at once.
+        let (tx, rx) = mpsc::channel();
+        st.bg_tx.send(BgEvent::LicencePrompt { job_id: 99, doc: sample_doc(), reply: tx }).unwrap();
+        st.poll_bg_events();
+        assert!(st.licence_prompt.is_none() && rx.recv().is_err());
     }
 }

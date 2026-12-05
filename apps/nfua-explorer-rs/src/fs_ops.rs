@@ -5224,54 +5224,101 @@ pub fn list_network_entries(mapped: &[crate::netmap::MappedEntry]) -> Vec<DirEnt
         }
     }
 
-    // 4. Optional quick Avahi mDNS SMB host discovery (skipped in automated tests)
-    if !is_automated_session() {
-        if let Ok(output) = Command::new("avahi-browse")
-            .args(["-t", "-p", "_smb._tcp"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if output.status.success() {
-                let txt = String::from_utf8_lossy(&output.stdout);
-                for line in txt.lines() {
-                    if !line.starts_with('+') {
-                        continue;
-                    }
-                    let cols: Vec<&str> = line.split(';').collect();
-                    if cols.len() >= 4 {
-                        let host = cols[3].trim();
-                        if !host.is_empty() {
-                            let uri = format!("smb://{host}/");
-                            if seen.insert(uri.clone()) {
-                                out.push(DirEntryItem {
-                                    name_lower: host.to_lowercase(),
-                                    name: host.to_string(),
-                                    path: PathBuf::from(uri),
-                                    is_dir: true,
-                                    is_symlink: false,
-                                    is_appimage: false,
-                                    is_archive: false,
-                                    is_video: false,
-                                    is_image: false,
-                                    size: 0,
-                                    mtime: 0,
-                                    kind_label: "Network computer (SMB)".into(),
-                                    icon_name: "network".into(),
-                                    trash_orig: None,
-                                    trash_info: None,
-                                    archive_member: None,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // 4. LAN computers sharing files over SMB (Avahi + gio, discovered on a background
+    //    thread; this only reads the cache and starts a scan when it is stale).
+    crate::netdisc::request_hosts();
+    let (hosts, _scanning) = crate::netdisc::cached_hosts();
+    append_discovered_hosts(&mut out, &mut seen, &hosts);
 
     out
+}
+
+fn network_item(name: String, path: PathBuf, kind_label: &str, icon_name: &str) -> DirEntryItem {
+    DirEntryItem {
+        name_lower: name.to_lowercase(),
+        name,
+        path,
+        is_dir: true,
+        is_symlink: false,
+        is_appimage: false,
+        is_archive: false,
+        is_video: false,
+        is_image: false,
+        size: 0,
+        mtime: 0,
+        kind_label: kind_label.into(),
+        icon_name: icon_name.into(),
+        trash_orig: None,
+        trash_info: None,
+        archive_member: None,
+    }
+}
+
+/// Add discovered SMB computers (`smb://<host>/`) that are not listed yet. Duplicates are
+/// matched by host key (case, `.local`, brackets) and by resolved address.
+pub fn append_discovered_hosts(
+    out: &mut Vec<DirEntryItem>,
+    seen: &mut HashSet<String>,
+    hosts: &[crate::netdisc::SmbHost],
+) {
+    for h in crate::netdisc::dedup_hosts(hosts.to_vec()) {
+        let key = format!("smb-host:{}", crate::netdisc::host_key(&h.host));
+        let addr_key = h.address.as_ref().map(|a| format!("smb-host:{}", crate::netdisc::host_key(a)));
+        if seen.contains(&key) || addr_key.as_ref().is_some_and(|k| seen.contains(k)) {
+            continue;
+        }
+        seen.insert(key);
+        if let Some(k) = addr_key {
+            seen.insert(k);
+        }
+        out.push(network_item(h.name.clone(), PathBuf::from(h.uri()), "Network computer (SMB)", "this_pc"));
+    }
+}
+
+/// Shares of one network computer: a share that is already mounted (GVFS / CIFS / mapped)
+/// points at its local folder, the others at `smb://<host>/<share>/` (mounted on open).
+pub fn host_share_entries(
+    shares: &[crate::netdisc::SmbShare],
+    mounted: impl Fn(&str) -> Option<PathBuf>,
+) -> Vec<DirEntryItem> {
+    shares
+        .iter()
+        .map(|s| match mounted(&s.name) {
+            Some(mp) => network_item(s.name.clone(), mp, "Shared folder (connected)", "drive_net"),
+            None => network_item(s.name.clone(), PathBuf::from(&s.uri), "Shared folder", "folder"),
+        })
+        .collect()
+}
+
+/// List a network computer's shares from the discovery cache (starts a scan if needed).
+pub fn list_host_shares(host: &str) -> (Vec<DirEntryItem>, crate::netdisc::ShareView) {
+    crate::netdisc::request_shares(host);
+    let view = crate::netdisc::cached_shares(host);
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let items = host_share_entries(&view.shares, |share| {
+        let t = crate::netmap::MapTarget::Smb { server: host.to_string(), share: share.to_string(), rest: Vec::new() };
+        crate::netmap::fuse_path(&t).or_else(|| cifs_mount_for(&mounts, host, share))
+    });
+    (items, view)
+}
+
+/// Mount point of a kernel CIFS mount of `//host/share` in `/proc/mounts` text.
+pub fn cifs_mount_for(mounts: &str, host: &str, share: &str) -> Option<PathBuf> {
+    let hk = crate::netdisc::host_key(host);
+    for line in mounts.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 || !matches!(cols[2], "cifs" | "smb3") {
+            continue;
+        }
+        let src = unescape_mount(cols[0]);
+        let Some(rest) = src.strip_prefix("//") else { continue };
+        let mut parts = rest.splitn(3, '/');
+        let (srv, shr) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        if crate::netdisc::host_key(srv) == hk && shr.eq_ignore_ascii_case(share) {
+            return Some(PathBuf::from(unescape_mount(cols[1])));
+        }
+    }
+    None
 }
 
 /// Mount an unmounted local block device via `udisksctl mount -b <dev>`.

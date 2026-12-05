@@ -6,10 +6,10 @@
 
 ### 100% Pure-Rust gaming Linux OS (`nfua-wm` + `nfua-sessiond` + `nfua-helperd` + 86 built-in apps) — **0.69 GB idle RAM**, **real uncomposited hardware fullscreen**, **Day 1 Fortnite Linux Beta**, **Laptop Command Center**, **Pressure Vessel zero-copy OBS capture**, and **1-click live OTA updates**.
 
-**[Website &amp; Downloads](https://nfuaos.org)** · **[Pure-Rust Shell Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Beta 3.5 Patch Notes](https://nfuaos.org/patches#beta-3.4)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
+**[Website &amp; Downloads](https://nfuaos.org)** · **[Pure-Rust Shell Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Beta 3.7 Patch Notes](https://nfuaos.org/patches#beta-3.7)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
 [![Release](https://img.shields.io/github/v/release/nfuaos/nfua-os?label=release&style=flat-square&color=1f6feb)](https://github.com/nfuaos/nfua-os/releases/latest)
-[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%203.3-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-3.3)
+[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%203.7-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-3.7)
 [![Rust Shell](https://img.shields.io/badge/stack-100%25%20Pure%20Rust%20%28Zero%20Xfce%29-f97316?style=flat-square)](https://github.com/nfuaos/nfua-shell-rs)
 [![License](https://img.shields.io/badge/license-Unlicense%20%2F%20GPL--2.0-2ea043?style=flat-square)](LICENSE)
 [![Base](https://img.shields.io/badge/base-Ubuntu%2026.04%20LTS-e95420?style=flat-square)](https://ubuntu.com)
@@ -25,7 +25,7 @@
 </div>
 
 > [!IMPORTANT]
-> **NFUA OS 26.04 Beta 3.5 (Esports Edition)** is live with **fresh AMD & Intel + NVIDIA ISOs** and 1-click GPG-signed APT OTA ([read the visual Patch Notes](https://nfuaos.org/patches#beta-3.4))! Includes **Alt+Left-Drag for borderless games**, bulletproof **Chrome/Electron Open & Save file dialogs**, **viewport-first Explorer & FileDialog thumbnail queues**, **52-city / Auto-timezone Night Light**, **Laptop Command Center** (fan profiles, RAPL CPU power-limit unlock, battery charge caps, Intel `i915` PSR2 freeze fix), and **Steam Pressure Vessel zero-copy Vulkan OBS capture**. Zero Xfce, zero PyQt6, zero Electron. Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or drop by [Discord](https://nfuaos.org/discord).
+> **NFUA OS 26.04 Beta 3.7 (Polyhedra 3D & Window Physics)** is live with **fresh AMD & Intel + NVIDIA ISOs** and 1-click GPG-signed APT OTA ([read the visual Patch Notes](https://nfuaos.org/patches#beta-3.7))! Includes a **Pure-Rust 3D Z-buffered Morphing Polyhedra Live Wallpaper** (`1.4–1.8 ms/frame` at native 4K, 0.00% CPU in games), **Analytical Spring-Mass Window Physics** (`Instant` / `Crisp Springs` / `Elastic`, 0.00% idle CPU, 0.0 ms fullscreen game bypass), **SDF Squircle Corners ($n=4$)** & **3-Way Window Buttons** (`Classic` / `Modern Pills` / `Color Dots`, Left & Right), **OKLCH Perceptual Color Engine**, **2D Safe-Triangle Submenus**, **Full Modern (Titanium Neon) Consistency Sweep**, **Dedicated GPU Tuning & CPU Downclock Control (True Power Engine)**, **Raw Xorg Display Initializer**, **Scrollable Fonts EULA Reader**, and **Welcome JPEG Wallpaper Previews**. Zero Xfce, zero PyQt6, zero Electron. Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or drop by [Discord](https://nfuaos.org/discord).
 
 > [!NOTE]
 > The full Pure-Rust desktop workspace (`Cargo.toml`, `crates/nfua-common-rs`, `apps/nfua-*-rs` — 80 crates, 2,754+ unit tests, 0 warnings) now lives directly at the root of this repository (mirrored in [`nfuaos/nfua-shell-rs`](https://github.com/nfuaos/nfua-shell-rs)). The legacy Beta 1.3 Python/PyQt6 implementation remains permanently preserved on tag [`v26.04-beta1.3`](https://github.com/nfuaos/nfua-os/tree/v26.04-beta1.3).
@@ -112,14 +112,14 @@ The entire desktop shell, window manager, and 86 everyday apps are written from 
 
 ---
 
-## Two Signed ISO Editions (Fresh Beta 3.5 ISOs + 1-Click OTA)
+## Two Signed ISO Editions (Fresh Beta 3.7 ISOs + 1-Click OTA)
 
 Download official, GPG-signed ISOs from **[nfuaos.org](https://nfuaos.org/#download)** or the **[GitHub Latest Release](https://github.com/nfuaos/nfua-os/releases/latest)**:
 
 | Edition | Filename | Size | SHA-256 | Best For |
 | :--- | :--- | :---: | :--- | :--- |
-| **NVIDIA Edition** | [`nfua-os-nvidia-26.04-beta3.5-amd64.iso`](https://dl.nfuaos.org/beta3.5/nfua-os-nvidia-26.04-beta3.5-amd64.iso) | `2.19 GB` | `8e95c48779f5ba5e5da72aead17afee9b775a6766ea3d6204cd2994cbc2ff9b4` | NVIDIA GTX 16 / RTX 20–50 — ships with Canonical-signed `nvidia-driver-595-open` (Secure Boot ready), 32-bit Vulkan/Steam libs, 4 EAC v2 GRUB flags, and GPU power-cap support |
-| **AMD & Intel Edition** | [`nfua-os-26.04-beta3.5-amd64.iso`](https://dl.nfuaos.org/beta3.5/nfua-os-26.04-beta3.5-amd64.iso) | `1.86 GB` | `194be63a85e6263524fe031edac572e30fde2add6102d49b4242ece1f91da7a6` | AMD Radeon, Intel Iris Xe / Arc, GTX 10 &amp; older GPUs, laptops, and VMs — open-source Mesa / Vulkan drivers |
+| **NVIDIA Edition** | [`nfua-os-nvidia-26.04-beta3.7-amd64.iso`](https://dl.nfuaos.org/beta3.7/nfua-os-nvidia-26.04-beta3.7-amd64.iso) | `2.19 GB` | `5f8f582121c8ed0a61b4ba31229168da8afe8d60d99f79a572eba207f78468d9` | NVIDIA GTX 16 / RTX 20–50 — ships with Canonical-signed `nvidia-driver-595-open` (Secure Boot ready), 32-bit Vulkan/Steam libs, 4 EAC v2 GRUB flags, and GPU power-cap support |
+| **AMD & Intel Edition** | [`nfua-os-26.04-beta3.7-amd64.iso`](https://dl.nfuaos.org/beta3.7/nfua-os-26.04-beta3.7-amd64.iso) | `1.86 GB` | `8094a5e86ba8b2dc14afbc4e99e98f33b98818f364bd02c01b83ff9a95c3f5a6` | AMD Radeon, Intel Iris Xe / Arc, GTX 10 &amp; older GPUs, laptops, and VMs — open-source Mesa / Vulkan drivers |
 
 ---
 
@@ -142,7 +142,7 @@ Tested a game, anti-cheat title, or GPU configuration? Share it in [Issues](http
 
 Checked December 2026. If any detail below becomes outdated, [open an issue](https://github.com/nfuaos/nfua-os/issues) and we'll update it.
 
-| | **NFUA OS (Beta 3.5)** | **CachyOS** | **Bazzite** | **Linux Mint** |
+| | **NFUA OS (Beta 3.7)** | **CachyOS** | **Bazzite** | **Linux Mint** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Base** | Ubuntu 26.04 LTS | Arch (rolling) | Fedora Atomic (immutable) | Ubuntu LTS |
 | **Display Stack** | **100% Xfce-Free Pure-Rust** (`nfua-wm` + `nfua-sessiond` + `nfua-shell-rs`) on uncomposited **X11** | KDE / GNOME / Wayland | KDE / GNOME / Wayland | Cinnamon / Xfce / MATE |
@@ -177,12 +177,12 @@ Checked December 2026. If any detail below becomes outdated, [open an issue](htt
 
 ### 1. Download &amp; Verify GPG + SHA-256
 
-Download `SHA256SUMS`, `SHA256SUMS.asc`, and `NFUA-RELEASE-KEY.asc` from [`release/`](release/), the [GitHub Release](https://github.com/nfuaos/nfua-os/releases/latest), or `https://dl.nfuaos.org/beta3.5/`:
+Download `SHA256SUMS`, `SHA256SUMS.asc`, and `NFUA-RELEASE-KEY.asc` from [`release/`](release/), the [GitHub Release](https://github.com/nfuaos/nfua-os/releases/latest), or `https://dl.nfuaos.org/beta3.7/`:
 
 ```bash
-curl -LO https://dl.nfuaos.org/beta3.5/NFUA-RELEASE-KEY.asc
-curl -LO https://dl.nfuaos.org/beta3.5/SHA256SUMS
-curl -LO https://dl.nfuaos.org/beta3.5/SHA256SUMS.asc
+curl -LO https://dl.nfuaos.org/beta3.7/NFUA-RELEASE-KEY.asc
+curl -LO https://dl.nfuaos.org/beta3.7/SHA256SUMS
+curl -LO https://dl.nfuaos.org/beta3.7/SHA256SUMS.asc
 gpg --import NFUA-RELEASE-KEY.asc
 # Expected offline primary key fingerprint:
 # DEF0 17D6 768B 0C7F 5D27 7037 815B 6BD8 8CD3 15D2
@@ -196,7 +196,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 - **Rufus** or **balenaEtcher** on Windows / macOS
 - **Linux CLI** (replace `/dev/sdX` with your USB device):
   ```bash
-  sudo dd if=nfua-os-nvidia-26.04-beta3.5-amd64.iso of=/dev/sdX bs=4M status=progress oflag=sync
+  sudo dd if=nfua-os-nvidia-26.04-beta3.7-amd64.iso of=/dev/sdX bs=4M status=progress oflag=sync
   ```
 
 Updates are always **manual** — NFUA OS never silently reboots or forces background upgrades while you play.

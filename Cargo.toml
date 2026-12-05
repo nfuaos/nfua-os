@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/nfua-common-rs",
+    "crates/nfua-ui",
     "apps/nfua-osd-rs",
     "apps/nfua-searchd-rs",
     "apps/nfua-watchers-rs",
@@ -81,6 +82,7 @@ members = [
     "apps/nfua-wm-rs",
     "apps/nfua-session-rs",
     "apps/nfua-helperd-rs",
+    "apps/nfua-dispatcher-rs",
 ]
 
 [workspace.package]

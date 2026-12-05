@@ -67,6 +67,11 @@ const GL_EXTENSIONS: c_uint = 0x1F03;
 const GL_TEXTURE_ENV: c_uint = 0x2300;
 const GL_TEXTURE_ENV_MODE: c_uint = 0x2200;
 const GL_REPLACE: c_int = 0x1E01;
+const GL_MODULATE: c_int = 0x2100;
+const GL_BLEND: c_uint = 0x0BE2;
+const GL_SRC_ALPHA: c_uint = 0x0302;
+const GL_ONE_MINUS_SRC_ALPHA: c_uint = 0x0303;
+const GL_COLOR_BUFFER_BIT: c_uint = 0x4000;
 const GL_TEXTURE_MAG_FILTER: c_uint = 0x2800;
 const GL_TEXTURE_MIN_FILTER: c_uint = 0x2801;
 const GL_TEXTURE_WRAP_S: c_uint = 0x2802;
@@ -136,6 +141,10 @@ functions!(Gl {
     end = c"glEnd" ();
     tex_coord = c"glTexCoord2f" (c_float, c_float);
     vertex = c"glVertex2f" (c_float, c_float);
+    clear_color = c"glClearColor" (c_float, c_float, c_float, c_float);
+    clear = c"glClear" (c_uint);
+    color = c"glColor4f" (c_float, c_float, c_float, c_float);
+    blend_func = c"glBlendFunc" (c_uint, c_uint);
 });
 
 functions!(Extra {
@@ -371,6 +380,7 @@ impl Presenter {
         let mut s = Surface {
             p: Rc::clone(self), back, win: 0, attached: size, source, named: None, front: None, textures: [0; 2],
             framebuffer: 0,
+            look: (1.0, 1.0),
         };
         if !s.attach(size) {
             return None;
@@ -422,18 +432,19 @@ impl Presenter {
         ok
     }
 
-    /// Draw the bound texture over the whole viewport. `low` is the texture row at its bottom.
+    /// Draw the bound texture over the whole viewport, or centred at `scale` of it. `low` is the texture
+    /// row at its bottom.
     ///
     /// # Safety
     /// The context is current.
-    unsafe fn quad(&self, low: c_float, high: c_float) {
+    unsafe fn quad(&self, low: c_float, high: c_float, scale: c_float) {
         // SAFETY: see above.
         unsafe {
             (self.gl.begin)(GL_QUADS);
             let corners = [(-1.0, -1.0, 0.0, low), (1.0, -1.0, 1.0, low), (1.0, 1.0, 1.0, high), (-1.0, 1.0, 0.0, high)];
             for (x, y, s, t) in corners {
                 (self.gl.tex_coord)(s, t);
-                (self.gl.vertex)(x, y);
+                (self.gl.vertex)(x * scale, y * scale);
             }
             (self.gl.end)();
         }
@@ -497,6 +508,8 @@ pub struct Surface {
     textures: [c_uint; 2],
     /// Draws into the finished frame.
     framebuffer: c_uint,
+    /// Scale and opacity the finished frame is shown with (the open pop-in), `(1, 1)` = as it is.
+    look: (c_float, c_float),
 }
 
 impl Surface {
@@ -595,7 +608,7 @@ impl Surface {
                 (p.gl.scissor)(area.x, area.y, area.w, area.h);
             }
             let top = if self.source.inverted { 0.0 } else { 1.0 };
-            p.quad(top, 1.0 - top);
+            p.quad(top, 1.0 - top, 1.0);
             (p.gl.disable)(GL_SCISSOR_TEST);
             // The copy is on its way before the client's pixmap is given back.
             (p.gl.flush)();
@@ -615,13 +628,38 @@ impl Surface {
             (self.p.extra.bind_framebuffer)(GL_FRAMEBUFFER, 0);
             (self.p.gl.viewport)(0, 0, w, h);
             (self.p.gl.bind_texture)(GL_TEXTURE_2D, self.textures[1]);
-            self.p.quad(1.0, 0.0);
+            let (scale, alpha) = self.look;
+            if (scale, alpha) == (1.0, 1.0) {
+                self.p.quad(1.0, 0.0, 1.0);
+            } else {
+                // The pop-in: the frame a little smaller and see-through over a dark backdrop.
+                let gl = &self.p.gl;
+                (gl.clear_color)(0.0, 0.0, 0.0, 1.0);
+                (gl.clear)(GL_COLOR_BUFFER_BIT);
+                (gl.enable)(GL_BLEND);
+                (gl.blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+                (gl.tex_env)(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+                (gl.color)(1.0, 1.0, 1.0, alpha);
+                self.p.quad(1.0, 0.0, scale);
+                (gl.color)(1.0, 1.0, 1.0, 1.0);
+                (gl.tex_env)(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+                (gl.disable)(GL_BLEND);
+            }
             if !self.p.alive() {
                 return false;
             }
             (self.p.gl.swap_buffers)(self.p.dpy, self.win);
         }
         self.p.settled()
+    }
+
+    /// Show the frame at `scale` (0.5..=1) and `alpha` (0..=1) from now on. True when that changed what is
+    /// shown and a finished frame is there to show again.
+    pub fn set_look(&mut self, scale: c_float, alpha: c_float) -> bool {
+        let look = (scale.clamp(0.5, 1.0), alpha.clamp(0.0, 1.0));
+        let changed = look != self.look;
+        self.look = look;
+        changed && self.front.is_some()
     }
 
     /// The client's pixmap is about to go.

@@ -17,6 +17,7 @@ mod geproton;
 mod icons;
 mod language;
 mod launch;
+mod licence;
 mod resolve_setup;
 mod rollback;
 mod steam;
@@ -293,6 +294,8 @@ fn run_packages_cli(argv: &[String]) -> i32 {
         deb: None,
         accept_remove: o.accept_remove.clone(),
         accept_downgrade: o.accept_downgrade.clone(),
+        licence_accepted: false,
+        licence_ask_live: false,
     };
     let plan = aptplan::simulate(&req);
     let red = aptplan::red_lines(&plan);
@@ -634,11 +637,70 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
     std::process::Termination::report(__nfua_orig_main())
 }
 
+/// Exit code of a CLI run whose reader closed stdout / stderr early (128 + SIGPIPE, like a shell).
+const BROKEN_PIPE_EXIT: i32 = 141;
+
+/// True for the panic `println!` / `eprintln!` raise when their stream's reader is gone.
+fn is_broken_pipe_print_panic(msg: &str) -> bool {
+    msg.starts_with("failed printing to std") && (msg.contains("Broken pipe") || msg.contains("os error 32"))
+}
+
+/// A caller (e.g. Settings) may close our stdout before we finish printing. `println!` then
+/// panics on `BrokenPipe`, and with `panic = "abort"` that is a SIGABRT core dump. Exit quietly
+/// instead; every other panic still goes through the previous hook unchanged.
+fn install_broken_pipe_guard() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if is_broken_pipe_print_panic(msg) {
+            std::process::exit(BROKEN_PIPE_EXIT);
+        }
+        prev(info);
+    }));
+}
+
+/// Pure CLI modes only talk to the terminal / pipes and `gdbus` children, never to sockets, so
+/// the default SIGPIPE action (quiet termination, no core) is safe and standard there. The GUI /
+/// IPC path keeps Rust's ignored SIGPIPE so a vanished socket peer is an error, not a kill.
+fn restore_default_sigpipe() {
+    // SAFETY: setting a signal disposition to SIG_DFL at startup, before any threads exist.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+/// Modes that print and exit without the window or its single-instance socket.
+/// (`--install-ge-proton` opens the window, `--status` / `--quit` / `Other` may use the socket.)
+fn is_pure_cli_mode(mode: &ParsedCliMode) -> bool {
+    matches!(
+        mode,
+        ParsedCliMode::Version
+            | ParsedCliMode::Help
+            | ParsedCliMode::Updates(_)
+            | ParsedCliMode::Packages(_)
+            | ParsedCliMode::Language(_)
+            | ParsedCliMode::MakerUpdates { .. }
+            | ParsedCliMode::GeProton { .. }
+            | ParsedCliMode::CheckOnly { .. }
+    )
+}
+
 fn __nfua_orig_main() {
+    install_broken_pipe_guard();
     // Lossy: a non-UTF-8 argument (e.g. a file name) must not panic before the window opens.
     let args: Vec<String> = env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
 
-    match classify_cli_args(&args) {
+    let mode = classify_cli_args(&args);
+    if is_pure_cli_mode(&mode) {
+        restore_default_sigpipe();
+    }
+
+    match mode {
         ParsedCliMode::Version => {
             println!("{VERSION}");
             return;
@@ -1640,6 +1702,27 @@ pub(crate) fn build_ipc_handover_message(ui_args: &UiLaunchArgs) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn broken_pipe_guard_matches_only_print_panics() {
+        assert!(super::is_broken_pipe_print_panic("failed printing to stdout: Broken pipe (os error 32)"));
+        assert!(super::is_broken_pipe_print_panic("failed printing to stderr: Broken pipe (os error 32)"));
+        assert!(!super::is_broken_pipe_print_panic("failed printing to stdout: No space left on device (os error 28)"));
+        assert!(!super::is_broken_pipe_print_panic("index out of bounds: Broken pipe"));
+    }
+
+    #[test]
+    fn sigpipe_default_only_for_pure_cli_modes() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let pure = |v: &[&str]| super::is_pure_cli_mode(&super::classify_cli_args(&s(v)));
+        assert!(pure(&["--updates", "check"]));
+        assert!(pure(&["--version"]));
+        assert!(pure(&["--packages", "list"]));
+        assert!(!pure(&["--install-ge-proton"]));
+        assert!(!pure(&["--status"]));
+        assert!(!pure(&["--quit"]));
+        assert!(!pure(&[]));
+    }
+
     use super::*;
     use std::collections::HashMap;
     use std::fs;
@@ -1665,6 +1748,49 @@ mod tests {
         assert!(map["heldpkg"].essential);
         assert_eq!(dpkg::held_packages(&map), vec!["heldpkg".to_string()]);
         let _ = fs::remove_file(&tmp);
+    }
+
+    /// Real `apt-get -s upgrade --with-new-pkgs` output (APT 3, Ubuntu 26.04): most `Inst`
+    /// lines end with ordering annotations (`[]`, `[a:amd64 on b:amd64] ...`). Those lines used
+    /// to be dropped, so the Updates page under-counted (76 of 146 on the dev box).
+    pub(crate) const APT_SIM_UPGRADE_FIXTURE: &str = include_str!("../testdata/apt_sim_upgrade.txt");
+
+    #[test]
+    fn inst_lines_with_trailing_ordering_brackets_are_counted() {
+        let plan = aptplan::parse_simulation(APT_SIM_UPGRADE_FIXTURE, 0);
+        assert!(plan.ok, "errors: {:?}", plan.errors);
+        let ups: Vec<&str> = plan.upgrade.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(ups, ["eject", "fdisk", "libblkid1", "libblkid1:i386", "linux-image-generic"]);
+        let new: Vec<&str> = plan.install.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(new, ["linux-image-7.0.0-44-generic", "linux-headers-7.0.0-44"]);
+        // Matches apt's own summary line exactly: "5 upgraded, 2 newly installed".
+        assert_eq!(plan.upgrade.len(), plan.counts.upgraded);
+        assert_eq!(plan.install.len(), plan.counts.new);
+        assert_eq!(plan.updates_waiting(), 7);
+        let b = &plan.upgrade[2];
+        assert_eq!(b.from.as_deref(), Some("2.41.3-3ubuntu2.2"));
+        assert_eq!(b.version, "2.41.3-3ubuntu2.4");
+        assert_eq!(b.arch, "amd64");
+        assert!(b.security);
+        assert_eq!(plan.upgrade[3].arch, "i386");
+        assert_eq!(plan.install[1].arch, "all");
+        // Phased (deferred) and kept-back packages are never counted as waiting updates.
+        assert_eq!(plan.phased.len(), 5);
+        assert_eq!(plan.kept_back.len(), 3);
+        for n in plan.phased.iter().chain(&plan.kept_back) {
+            assert!(!ups.contains(&n.as_str()) && !new.contains(&n.as_str()), "{n} counted");
+        }
+    }
+
+    #[test]
+    fn up_to_date_simulation_reports_zero_waiting() {
+        let out = "Reading package lists...\nBuilding dependency tree...\nReading state information...\n\
+                   Calculating upgrade...\nThe following upgrades have been deferred due to phasing:\n  \
+                   libdrm2 libgbm1 mesa-libgallium\n0 upgraded, 0 newly installed, 0 to remove and 3 not upgraded.\n";
+        let plan = aptplan::parse_simulation(out, 0);
+        assert!(plan.ok);
+        assert_eq!(plan.updates_waiting(), 0, "3 phased packages are not 3 updates");
+        assert_eq!(plan.phased, ["libdrm2", "libgbm1", "mesa-libgallium"]);
     }
 
     #[test]
@@ -2011,6 +2137,71 @@ E: Unable to satisfy dependencies. Reached two conflicting assignments:
         );
         // Mismatched token must be ignored cleanly
         assert_eq!(deb::parse_gdbus_signal_line(p_line, "other_token"), None);
+    }
+
+    #[test]
+    fn helper_question_signal_is_parsed_for_the_licence_answer() {
+        let tok = "deadbeef01234567";
+        // gdbus quotes a string holding an apostrophe with double quotes and escapes the inner ones.
+        let q_line = r#"/io/github/nfuaos/Install1: io.github.nfuaos.Install1.Question ('deadbeef01234567', '1', "[{\"name\": \"msttcorefonts/accepted-mscorefonts-eula\", \"type\": \"boolean\", \"description\": \"Do you accept the publisher's licence \u00e9?\", \"licence\": true}]")"#;
+        let Some(deb::HelperSignal::Question { qid, questions }) = deb::parse_gdbus_signal_line(q_line, tok) else {
+            panic!("no question parsed");
+        };
+        assert_eq!(qid, "1");
+        let v: serde_json::Value = serde_json::from_str(&questions).unwrap();
+        assert_eq!(v[0]["description"], "Do you accept the publisher's licence \u{e9}?");
+        let (yes, names) = licence::answers(&questions, true);
+        assert_eq!(serde_json::Value::Object(yes), json!({"msttcorefonts/accepted-mscorefonts-eula": "true"}));
+        assert_eq!(names.len(), 1);
+        assert_eq!(serde_json::Value::Object(licence::answers(&questions, false).0)["msttcorefonts/accepted-mscorefonts-eula"], "false");
+        assert_eq!(deb::parse_gdbus_signal_line(q_line, "other_token"), None);
+        // The licence package's catalog entry routes its questions; a plain package does not.
+        let cat = CatalogStore::load(&HashMap::new());
+        let key = cat.resolve_entry("classic-web-fonts").unwrap();
+        let pkg = cat.get(&key).unwrap().pkg_id.clone();
+        let req = PlanRequest { op: "install".into(), packages: vec![pkg], ..Default::default() };
+        assert!(licence::wants_debconf(&req));
+        assert!(!licence::wants_debconf(&PlanRequest { op: "install".into(), packages: vec!["vlc".into()], ..Default::default() }));
+    }
+
+    #[test]
+    fn a_long_licence_note_survives_the_signal_line_and_is_shown_before_the_answer() {
+        // How `gdbus monitor` prints a string argument: double quotes when it holds an apostrophe,
+        // with backslashes and the quote escaped.
+        fn gv(s: &str) -> String {
+            let q = if s.contains('\'') { '"' } else { '\'' };
+            let mut o = String::from(q);
+            for c in s.chars() {
+                match c {
+                    '\\' => o.push_str("\\\\"),
+                    '\n' => o.push_str("\\n"),
+                    c if c == q => {
+                        o.push('\\');
+                        o.push(c);
+                    }
+                    c => o.push(c),
+                }
+            }
+            o.push(q);
+            o
+        }
+        let tok = "deadbeef01234567";
+        let text: String = (1..=80).map(|i| format!("{i}. The publisher's terms, \"quoted\" part {i}.\n\n")).collect();
+        let note = json!([{"name": "msttcorefonts/present-mscorefonts-eula", "type": "note",
+            "description": "EXAMPLE FONTS END-USER LICENSE AGREEMENT", "extended": text, "licence": false}])
+        .to_string();
+        let line = format!("/io/github/nfuaos/Install1: io.github.nfuaos.Install1.Question ('{tok}', '1', {})", gv(&note));
+        let Some(deb::HelperSignal::Question { qid, questions }) = deb::parse_gdbus_signal_line(&line, tok) else {
+            panic!("no question parsed");
+        };
+        assert_eq!(qid, "1");
+        assert_eq!(questions, note, "the JSON comes through unchanged");
+        let mut seen = None;
+        let step = licence::question_step(&questions, "ttf-mscorefonts-installer", licence::LicenceMode::AskWhenShown, &mut seen);
+        assert_eq!(step, licence::QuestionStep::Answer(serde_json::Map::new(), Vec::new()), "the note keeps its default");
+        let doc = seen.expect("the text is kept for the licence question");
+        assert_eq!(doc.text, text);
+        assert_eq!(licence::display_paragraphs(&doc.text).iter().filter(|p| !p.is_empty()).count(), 80);
     }
 
     fn build_test_deb(dir: &Path, pkg: &str, version: &str, arch: &str) -> PathBuf {

@@ -11,7 +11,7 @@
 
 use crate::catalog::{self, Catalog};
 use crate::config::{startup_config_file, Excluder, SearchConfig, SearchPaths};
-use crate::index::{trim_heap, SearchIndex, SysThrottle};
+use crate::index::{trim_heap, tune_allocator, SearchIndex, SysThrottle};
 use crate::query;
 use crate::usage::{now_secs, UsageStore};
 use nfua_common_rs::config;
@@ -21,6 +21,7 @@ use nfua_common_rs::paths;
 use nfua_common_rs::theme::{self, ThemeTarget};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
@@ -261,6 +262,7 @@ impl SharedState {
                 "roots": idx.roots.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
                 "index_bytes": idx.approx_bytes(),
                 "content_bytes": idx.approx_content_bytes(),
+                "heap_bytes": idx.heap_bytes(),
             },
             "version": VERSION,
             "pid": std::process::id(),
@@ -351,8 +353,9 @@ enum WatchKind {
 
 struct WatchTable {
     fd: OwnedFd,
-    wd_to_info: HashMap<i32, (PathBuf, WatchKind)>,
-    path_to_wd: HashMap<PathBuf, i32>,
+    /// Both maps share one `Rc<Path>` per watched directory (the path is stored once).
+    wd_to_info: HashMap<i32, (Rc<Path>, WatchKind)>,
+    path_to_wd: HashMap<Rc<Path>, i32>,
     budget: usize,
     unwatched: usize,
 }
@@ -375,7 +378,7 @@ impl WatchTable {
     }
 
     fn clear_indexed(&mut self) {
-        let to_rm: Vec<(i32, PathBuf)> = self
+        let to_rm: Vec<(i32, Rc<Path>)> = self
             .wd_to_info
             .iter()
             .filter(|(_, (_, k))| *k == WatchKind::IndexedDir)
@@ -390,6 +393,8 @@ impl WatchTable {
             self.path_to_wd.remove(&p);
         }
         self.unwatched = 0;
+        self.wd_to_info.shrink_to_fit();
+        self.path_to_wd.shrink_to_fit();
     }
 
     fn add(&mut self, dir: &Path, kind: WatchKind) {
@@ -406,8 +411,9 @@ impl WatchTable {
         // SAFETY: Valid inotify fd and NUL-terminated path.
         let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), c_path.as_ptr(), WATCH_MASK) };
         if wd >= 0 {
-            self.wd_to_info.insert(wd, (dir.to_path_buf(), kind));
-            self.path_to_wd.insert(dir.to_path_buf(), wd);
+            let shared: Rc<Path> = Rc::from(dir);
+            self.wd_to_info.insert(wd, (Rc::clone(&shared), kind));
+            self.path_to_wd.insert(shared, wd);
         } else if kind == WatchKind::IndexedDir {
             self.unwatched += 1;
         }
@@ -429,7 +435,41 @@ impl WatchTable {
 }
 
 /// Live-index changes are persisted at most this often (and once more when idle / on exit).
-const SAVE_INTERVAL: Duration = Duration::from_secs(15);
+/// 120 s avoids rewriting a multi-megabyte snapshot every few seconds during active disk writes
+/// while still persisting cleanly on `Quit` / `SIGTERM` and after explicit rescans.
+const SAVE_INTERVAL: Duration = Duration::from_secs(120);
+
+/// Lower ONLY the calling background indexer thread's CPU niceness (`+10`) and Linux I/O
+/// scheduling class (`IOPRIO_CLASS_IDLE`) so startup validation and rescans never compete with
+/// login, games, browsers, or UI threads — especially on older dual/quad-core CPUs and SATA SSDs.
+fn lower_indexer_thread_priority() {
+    // SAFETY: `PRIO_PROCESS` with `who = 0` targets only the calling thread on Linux;
+    // `SYS_ioprio_set` with `IOPRIO_WHO_PROCESS = 1, who = 0, IOPRIO_CLASS_IDLE = 3 << 13`
+    // is a best-effort kernel hint (failure is harmless under restricted seccomp/containers).
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+        const IOPRIO_CLASS_IDLE_VAL: libc::c_long = 3 << 13;
+        let _ = libc::syscall(
+            libc::SYS_ioprio_set,
+            IOPRIO_WHO_PROCESS,
+            0 as libc::c_long,
+            IOPRIO_CLASS_IDLE_VAL,
+        );
+    }
+}
+
+/// Remove orphaned legacy SQLite content cache files left behind by pre-Beta-3 installations
+/// (`nfua-searchd-rs` stores everything in the compact `NFUAIDX1` `index.db` snapshot).
+fn prune_legacy_content_cache(content_db: &Path) {
+    let base = content_db.as_os_str().to_string_lossy();
+    for suffix in ["", "-wal", "-shm"] {
+        let p = PathBuf::from(format!("{base}{suffix}"));
+        if p.exists() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
 
 /// `poll(2)` timeout for the indexer loop: `-1` (sleep forever) while the index is clean,
 /// otherwise the milliseconds left until the deferred save is due (at least 1 ms).
@@ -451,6 +491,7 @@ fn build_config_file_watcher(spaths: &SearchPaths) -> Option<FileWatcher> {
 }
 
 fn run_indexer_loop(shared: Arc<SharedState>, cmd_r: OwnedFd) {
+    lower_indexer_thread_priority();
     let budget = read_lock(&shared.cfg).effective_watch_budget();
     let mut watches = WatchTable::new(budget).ok();
     let mut cfg_watcher = build_config_file_watcher(&shared.spaths);
@@ -479,14 +520,26 @@ fn run_indexer_loop(shared: Arc<SharedState>, cmd_r: OwnedFd) {
         let mut fresh = SearchIndex::new();
         let dirs = if use_snapshot {
             if let Some(prev) = SearchIndex::load_from_disk(&shared.spaths.index_db) {
-                fresh.sync_from_snapshot(&prev, &cfg_snap, &excluder, Some(thr))
+                // Publish the persisted snapshot immediately so Win+S queries work in <200 ms
+                // after login instead of returning empty during the background validation walk.
+                {
+                    let mut idx_w = write_lock(&shared.index);
+                    *idx_w = prev;
+                }
+                register_desktop_watches(w);
+                // Hold a read lock while validating against live metadata so queries continue
+                // concurrently with zero cloning of `prev`.
+                let idx_r = read_lock(&shared.index);
+                fresh.sync_from_snapshot(&idx_r, &cfg_snap, &excluder, Some(thr))
             } else {
                 fresh.full_build_throttled(&cfg_snap, &excluder, thr)
             }
         } else {
             fresh.full_build_throttled(&cfg_snap, &excluder, thr)
         };
-        let _ = fresh.save_to_disk(&shared.spaths.index_db);
+        if fresh.save_to_disk(&shared.spaths.index_db).is_ok() {
+            prune_legacy_content_cache(&shared.spaths.content_db);
+        }
 
         {
             let mut idx_w = write_lock(&shared.index);
@@ -570,6 +623,9 @@ fn run_indexer_loop(shared: Arc<SharedState>, cmd_r: OwnedFd) {
                 if idx_r.save_to_disk(&shared.spaths.index_db).is_ok() {
                     index_dirty = false;
                 }
+                drop(idx_r);
+                // Hand the save's and the event burst's freed scratch pages back to the OS.
+                trim_heap();
             }
             last_save = Instant::now();
             continue;
@@ -1127,6 +1183,7 @@ fn handle_client(shared: Arc<SharedState>, mut stream: UnixStream) {
 
 /// Run a single full indexing pass + write `status.json` and exit (`--once` mode).
 pub fn run_once() -> i32 {
+    tune_allocator();
     let spaths = SearchPaths::resolve();
     let _ = fs::create_dir_all(&spaths.cache_dir);
     let _ = fs::create_dir_all(&spaths.data_dir);
@@ -1169,6 +1226,7 @@ pub fn run_once() -> i32 {
 
 /// Run the unified search daemon until `quit` or termination signal.
 pub fn run_daemon() -> i32 {
+    tune_allocator();
     STOP_FLAG.store(false, Ordering::SeqCst);
     let spaths = SearchPaths::resolve();
     let _ = fs::create_dir_all(&spaths.cache_dir);
@@ -1335,9 +1393,9 @@ mod tests {
         assert_eq!(save_timeout_ms(false, Duration::ZERO), -1);
         assert_eq!(save_timeout_ms(false, Duration::from_secs(3600)), -1);
         // Dirty: wait only for the rest of the save window, never 0 (no busy loop).
-        assert_eq!(save_timeout_ms(true, Duration::ZERO), 15_000);
-        assert_eq!(save_timeout_ms(true, Duration::from_secs(10)), 5_000);
-        assert_eq!(save_timeout_ms(true, Duration::from_secs(15)), 1);
+        assert_eq!(save_timeout_ms(true, Duration::ZERO), 120_000);
+        assert_eq!(save_timeout_ms(true, Duration::from_secs(100)), 20_000);
+        assert_eq!(save_timeout_ms(true, Duration::from_secs(120)), 1);
         assert_eq!(save_timeout_ms(true, Duration::from_secs(99_999)), 1);
     }
 }

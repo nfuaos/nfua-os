@@ -1,8 +1,8 @@
 //! Live system-backed custom widgets for `nfua-settings-rs`.
 //!
 //! Renders real-time interactive controls and telemetry cards for Mouse, Update Auto,
-//! Display Brightness & GPU Power Limit, Sound (pactl), Visual Effects & Accessibility
-//! (live xfconf), AutoPlay, Battery, Performance (Mitigations + Memory/ZRAM), Accounts,
+//! Display Brightness, GPU Tuning (NVIDIA / AMD / Intel), CPU clocks, Sound (pactl), Visual Effects & Accessibility
+//! (live xfconf), AutoPlay, Battery, Laptop, Performance (Mitigations + Memory/ZRAM), Accounts,
 //! Time & Language, Default Apps, Network Status, Gaming Live Status, Touchpad, and Bluetooth.
 
 use nfua_common_rs::shm_surface::ShmSurface;
@@ -160,6 +160,108 @@ fn draw_live_combo_row(
     y + s(6)
 }
 
+/// The numbered active layouts (↑ / ↓ / × per row, all on release) and the searchable Add picker.
+#[allow(clippy::too_many_arguments)]
+fn draw_layout_list(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    hits: &mut Vec<HitRect>,
+    pal: &Palette,
+    at: &AdvTheme,
+    view: &RenderView<'_>,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    ph: i32,
+    pairs: &[sys_backends::LayoutPair],
+    scale: f32,
+) -> i32 {
+    let s = |v: i32| sc(v, scale);
+    let vis = |yy: i32, hh: i32| yy + hh > 0 && yy < ph;
+    y += s(8);
+    let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
+    if vis(y, llh) {
+        surf.draw_text(text, x, y + la, x + w, "Active keyboard layouts", 15.0, scale, FontRole::UiRegular, pal.text);
+    }
+    y += llh + s(4);
+    y = draw_wrapped_dim(
+        surf, text, x, y, w, ph,
+        "Up to 4 layouts. The first one is the default; the switch key goes through them in this order. Every change applies at once and is kept for every sign-in (~/.config/nfua/session/keyboard.json).",
+        13.0, pal.dim, scale,
+    );
+    y += s(6);
+
+    let n = pairs.len();
+    let cw = s(560).min(w);
+    let row_h = s(40);
+    let card_h = (n.max(1) as i32) * row_h + s(2);
+    if vis(y, card_h) {
+        draw_styled_card(surf, at, x, y, cw, card_h, at.card_bg, at.border);
+    }
+    let (ra, _, rlh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
+    let (bw, bh, gap) = (s(30), s(28), s(6));
+    let btn_x0 = x + cw - s(10) - 3 * bw - 2 * gap;
+    if n == 0 && vis(y, row_h) {
+        surf.draw_text(text, x + s(14), y + s(1) + (row_h - rlh) / 2 + ra, x + cw, "No layouts reported by the X server", 14.0, scale, FontRole::UiRegular, at.dim);
+    }
+    for (i, pair) in pairs.iter().enumerate() {
+        let ry = y + s(1) + (i as i32) * row_h;
+        if !vis(ry, row_h) {
+            continue;
+        }
+        let row_bg = if i % 2 == 1 { at.card_alt } else { at.card_bg };
+        if i % 2 == 1 {
+            surf.fill_rect(x + 1, ry, cw - 2, row_h, row_bg);
+        }
+        let ink = theme::ensure_visible_on_bg(at.text, row_bg, 4.5);
+        let label = sys_backends::layout_row_label(i, pair);
+        let mut tx_max = btn_x0 - s(10);
+        if i == 0 {
+            let tag = "Default";
+            let tw = text.measure_width(tag, 12.0, scale, FontRole::UiRegular);
+            let (ta, _, tlh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
+            let tag_x = btn_x0 - s(12) - tw;
+            let dim = theme::ensure_visible_on_bg(at.dim, row_bg, 3.5);
+            surf.draw_text(text, tag_x, ry + (row_h - tlh) / 2 + ta, btn_x0, tag, 12.0, scale, FontRole::UiRegular, dim);
+            tx_max = tag_x - s(10);
+        }
+        let el = text.elide_right(&label, tx_max - x - s(14), 14.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, x + s(14), ry + (row_h - rlh) / 2 + ra, tx_max, &el, 14.0, scale, FontRole::UiRegular, ink);
+        let by = ry + (row_h - bh) / 2;
+        let btns = [
+            (format!("live:kbl_up:{i}"), "\u{2191}", i > 0),
+            (format!("live:kbl_down:{i}"), "\u{2193}", i + 1 < n),
+            (format!("live:kbl_rm:{i}"), "\u{00d7}", n > 1),
+        ];
+        for (k, (id, glyph, enabled)) in btns.iter().enumerate() {
+            let bx = btn_x0 + (k as i32) * (bw + gap);
+            draw_styled_btn(surf, text, hits, at, id, glyph, bx, by, bw, bh, false, *enabled, view.hover_id, scale);
+        }
+    }
+    y += card_h + s(10);
+
+    let full = n >= sys_backends::MAX_XKB_GROUPS;
+    let combo_w = s(340).min(w);
+    let ch = s(32);
+    if vis(y, ch) {
+        if full {
+            draw_styled_btn(surf, text, hits, at, "choice:live_xkb_add", "+ Add layout\u{2026}", x, y, combo_w, ch, false, false, view.hover_id, scale);
+        } else {
+            let hid = "choice:live_xkb_add";
+            draw_styled_combo(surf, text, at, x, y, combo_w, ch, "+ Add layout\u{2026}", view.hover_id == Some(hid), scale);
+            hits.push(HitRect { id: hid.into(), x, y, w: combo_w, h: ch, cursor: CursorKind::Pointer });
+        }
+    }
+    y += ch + s(6);
+    let hint = if full {
+        "X11 keeps at most 4 layouts at once: remove one to add another."
+    } else {
+        "Search by language or code, for example: ger or de, pol or pl, sp or es."
+    };
+    y = draw_wrapped_dim(surf, text, x, y, w, ph, hint, 13.0, pal.dim, scale);
+    y + s(6)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_kv_card(
     surf: &mut ShmSurface,
@@ -272,6 +374,695 @@ fn draw_loading_card(
         );
     }
     y + ch + s(10)
+}
+
+/// A bold sub-heading inside a live widget.
+#[allow(clippy::too_many_arguments)]
+fn draw_live_subhead(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &Palette,
+    x: i32,
+    y: i32,
+    w: i32,
+    ph: i32,
+    title: &str,
+    scale: f32,
+) -> i32 {
+    let s = |v: i32| sc(v, scale);
+    let y = y + s(12);
+    let (a, _, lh) = text.line_metrics(16.0, scale, FontRole::UiBold);
+    if y + lh > 0 && y < ph {
+        surf.draw_text(text, x, y + a, x + w, title, 16.0, scale, FontRole::UiBold, pal.text);
+    }
+    y + lh + s(4)
+}
+
+/// One row of 1-click choice buttons; the active one is filled with the accent colour. Wraps when
+/// the row is too narrow. `items` = `(hit id, label, active)`.
+#[allow(clippy::too_many_arguments)]
+fn draw_live_pill_row(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    hits: &mut Vec<HitRect>,
+    at: &AdvTheme,
+    view: &RenderView<'_>,
+    x: i32,
+    y: i32,
+    w: i32,
+    ph: i32,
+    items: &[(String, String, bool)],
+    scale: f32,
+) -> i32 {
+    let s = |v: i32| sc(v, scale);
+    let bh = s(32);
+    let gap = s(8);
+    let (mut cx, mut cy) = (x, y + s(6));
+    for (id, label, active) in items {
+        let bw = (text.measure_width(label, 13.5, scale, FontRole::UiRegular) + s(32)).max(s(84)).min(w);
+        if cx > x && cx + bw > x + w {
+            cx = x;
+            cy += bh + gap;
+        }
+        if cy + bh > 0 && cy < ph {
+            draw_styled_btn(surf, text, hits, at, id, label, cx, cy, bw, bh, *active, true, view.hover_id, scale);
+        }
+        cx += bw + gap;
+    }
+    cy + bh + s(8)
+}
+
+/// `[−] [value] [+]` nudge buttons around a read-only value box.
+#[allow(clippy::too_many_arguments)]
+fn draw_nudge_row(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    hits: &mut Vec<HitRect>,
+    at: &AdvTheme,
+    view: &RenderView<'_>,
+    x: i32,
+    y: i32,
+    ph: i32,
+    dec: (&str, &str),
+    value: &str,
+    inc: (&str, &str),
+    scale: f32,
+) -> i32 {
+    let s = |v: i32| sc(v, scale);
+    let bh = s(30);
+    if y + bh > 0 && y < ph {
+        let bw = |t: &mut TextEngine, l: &str| (t.measure_width(l, 13.5, scale, FontRole::UiRegular) + s(24)).max(s(76));
+        let mut cx = x;
+        let dw = bw(text, dec.1);
+        draw_styled_btn(surf, text, hits, at, dec.0, dec.1, cx, y, dw, bh, false, true, view.hover_id, scale);
+        cx += dw + s(6);
+        let box_w = (text.measure_width(value, 13.5, scale, FontRole::UiRegular) + s(24)).max(s(100));
+        if at.modern {
+            fill_round_rect(surf, cx, y, box_w, bh, at.r_input, at.field_bg, 255);
+            crate::assets::stroke_round_rect(surf, cx, y, box_w, bh, at.r_input, 1.0, at.field_border);
+        } else {
+            surf.fill_rect(cx, y, box_w, bh, at.field_bg);
+            surf.stroke_rect(cx, y, box_w, bh, 1, at.field_border);
+        }
+        let ink = theme::ensure_visible_on_bg(at.text, at.field_bg, 4.5);
+        let (va, _, vlh) = text.line_metrics(13.5, scale, FontRole::UiRegular);
+        let tw = text.measure_width(value, 13.5, scale, FontRole::UiRegular);
+        surf.draw_text(text, cx + (box_w - tw) / 2, y + (bh - vlh) / 2 + va, cx + box_w, value, 13.5, scale, FontRole::UiRegular, ink);
+        cx += box_w + s(6);
+        let iw = bw(text, inc.1);
+        draw_styled_btn(surf, text, hits, at, inc.0, inc.1, cx, y, iw, bh, false, true, view.hover_id, scale);
+    }
+    y + bh + s(8)
+}
+
+/// A status line in a card with a coloured edge: green = done, red = error, accent = waiting.
+#[allow(clippy::too_many_arguments)]
+fn draw_status_banner(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    at: &AdvTheme,
+    x: i32,
+    y: i32,
+    w: i32,
+    ph: i32,
+    msg: &str,
+    edge: (u8, u8, u8),
+    scale: f32,
+) -> i32 {
+    let s = |v: i32| sc(v, scale);
+    let lines = wrap_lines(text, msg, w - s(36), 13.0, scale, FontRole::UiRegular, 4);
+    let (a, _, lh) = text.line_metrics(13.0, scale, FontRole::UiRegular);
+    let h = (lines.len().max(1) as i32) * (lh + s(2)) + s(16);
+    if y + h > 0 && y < ph {
+        draw_styled_card(surf, at, x, y, w, h, at.card_bg, at.border);
+        surf.fill_rect(x + 1, y + 1, s(4).max(3), h - 2, edge);
+        let ink = theme::ensure_visible_on_bg(at.text, at.card_bg, 4.5);
+        let mut ly = y + s(8);
+        for ln in &lines {
+            surf.draw_text(text, x + s(18), ly + a, x + w - s(12), ln, 13.0, scale, FontRole::UiRegular, ink);
+            ly += lh + s(2);
+        }
+    }
+    y + h + s(10)
+}
+
+/// Small non-clickable chips (the GPU Tuning header badges).
+#[allow(clippy::too_many_arguments)]
+fn draw_badge_row(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    at: &AdvTheme,
+    x: i32,
+    y: i32,
+    w: i32,
+    ph: i32,
+    badges: &[(String, bool)],
+    scale: f32,
+) -> i32 {
+    let s = |v: i32| sc(v, scale);
+    let bh = s(26);
+    let gap = s(8);
+    let (a, _, lh) = text.line_metrics(12.5, scale, FontRole::UiRegular);
+    let (mut cx, mut cy) = (x, y + s(4));
+    for (label, accent) in badges {
+        let bw = (text.measure_width(label, 12.5, scale, FontRole::UiRegular) + s(24)).min(w);
+        if cx > x && cx + bw > x + w {
+            cx = x;
+            cy += bh + gap;
+        }
+        if cy + bh > 0 && cy < ph {
+            let edge = if *accent { at.accent } else { at.border };
+            draw_styled_card(surf, at, cx, cy, bw, bh, at.card_alt, edge);
+            let ink = theme::ensure_visible_on_bg(at.text, at.card_alt, 4.5);
+            let lbl = text.elide_right(label, bw - s(20), 12.5, scale, FontRole::UiRegular);
+            surf.draw_text(text, cx + s(12), cy + (bh - lh) / 2 + a, cx + bw - s(8), &lbl, 12.5, scale, FontRole::UiRegular, ink);
+        }
+        cx += bw + gap;
+    }
+    cy + bh + s(10)
+}
+
+/// A row of plain action buttons `(id, label, primary, enabled)`; disabled ones get no hit.
+#[allow(clippy::too_many_arguments)]
+fn draw_action_row(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    hits: &mut Vec<HitRect>,
+    at: &AdvTheme,
+    view: &RenderView<'_>,
+    x: i32,
+    y: i32,
+    w: i32,
+    ph: i32,
+    buttons: &[(&str, &str, bool, bool)],
+    scale: f32,
+) -> i32 {
+    let s = |v: i32| sc(v, scale);
+    let bh = s(32);
+    let gap = s(8);
+    let (mut cx, mut cy) = (x, y);
+    for (id, lbl, primary, enabled) in buttons {
+        let bw = (text.measure_width(lbl, 13.5, scale, FontRole::UiRegular) + s(32)).max(s(110)).min(w);
+        if cx > x && cx + bw > x + w {
+            cx = x;
+            cy += bh + gap;
+        }
+        if cy + bh > 0 && cy < ph {
+            draw_styled_btn(surf, text, hits, at, id, lbl, cx, cy, bw, bh, *primary && *enabled, *enabled, view.hover_id, scale);
+        }
+        cx += bw + gap;
+    }
+    cy + bh + s(10)
+}
+
+/// GPU Power Limit (NVIDIA): `−10 W` / value / `+10 W` / Apply / Default.
+#[allow(clippy::too_many_arguments)]
+fn draw_gpu_power_limit(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    hits: &mut Vec<HitRect>,
+    sliders: &mut Vec<SliderTrack>,
+    pal: &Palette,
+    at: &AdvTheme,
+    view: &RenderView<'_>,
+    gpu: &sys_backends::GpuPowerLimitState,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    ph: i32,
+    scale: f32,
+) -> i32 {
+    let s = |v: i32| sc(v, scale);
+    let vis = |yy: i32, hh: i32| yy + hh > 0 && yy < ph;
+    y = draw_live_subhead(surf, text, pal, x, y, w, ph, "Power Limit (Watts)", scale);
+    let target_w = view
+        .gpu_pl_draft
+        .unwrap_or_else(|| gpu.current_w.round() as u32)
+        .clamp(gpu.min_w.ceil() as u32, (gpu.max_w.floor() as u32).max(gpu.min_w.ceil() as u32));
+    let boot_s = gpu
+        .boot_w
+        .map(|w| format!("{w:.0} W (gpu-power-limit.service)"))
+        .unwrap_or_else(|| "Not persisted at boot".into());
+    let rows = vec![
+        ("Active limit", format!("{:.0} W (default {:.0} W)", gpu.current_w, gpu.default_w)),
+        ("Allowed range", format!("{:.0} W – {:.0} W", gpu.min_w, gpu.max_w)),
+        ("Boot persistence", boot_s),
+    ];
+    y = draw_kv_card(surf, text, at, x, y, w, ph, &rows, scale);
+
+    let lo_w = gpu.min_w.ceil() as i64;
+    let hi_w = gpu.max_w.floor() as i64;
+    if hi_w > lo_w {
+        let sl_lbl = format!("{target_w} W");
+        y = draw_live_slider_row(
+            surf, text, hits, sliders, pal, x, y, w, ph,
+            "live_gpu_pl",
+            "Target power limit",
+            i64::from(target_w),
+            lo_w,
+            hi_w,
+            1,
+            &sl_lbl,
+            "",
+            scale,
+        );
+    }
+
+    let bh = s(30);
+    if vis(y, bh) {
+        let mut cx = x;
+        draw_styled_btn(surf, text, hits, at, "live:gpu_pl_dec", "−10 W", cx, y, s(66), bh, false, true, view.hover_id, scale);
+        cx += s(72);
+        let box_w = s(84);
+        if at.modern {
+            fill_round_rect(surf, cx, y, box_w, bh, at.r_input, at.field_bg, 255);
+            crate::assets::stroke_round_rect(surf, cx, y, box_w, bh, at.r_input, 1.0, at.field_border);
+        } else {
+            surf.fill_rect(cx, y, box_w, bh, at.field_bg);
+            surf.stroke_rect(cx, y, box_w, bh, 1, at.field_border);
+        }
+        let txt_s = format!("{target_w} W");
+        let ink = theme::ensure_visible_on_bg(at.text, at.field_bg, 4.5);
+        let (va, _, vlh) = text.line_metrics(13.5, scale, FontRole::UiRegular);
+        let tw = text.measure_width(&txt_s, 13.5, scale, FontRole::UiRegular);
+        surf.draw_text(text, cx + (box_w - tw) / 2, y + (bh - vlh) / 2 + va, cx + box_w, &txt_s, 13.5, scale, FontRole::UiRegular, ink);
+        cx += box_w + s(6);
+        draw_styled_btn(surf, text, hits, at, "live:gpu_pl_inc", "+10 W", cx, y, s(66), bh, false, true, view.hover_id, scale);
+        cx += s(74);
+        let changed = target_w != gpu.current_w.round() as u32;
+        draw_styled_btn(surf, text, hits, at, "live:gpu_pl_apply", "Apply", cx, y, s(86), bh, changed, true, view.hover_id, scale);
+        cx += s(92);
+        draw_styled_btn(surf, text, hits, at, "live:gpu_pl_reset", "Default", cx, y, s(86), bh, false, true, view.hover_id, scale);
+    }
+    y + bh + s(8)
+}
+
+/// The GPU helper result / busy line shared by every vendor section.
+#[allow(clippy::too_many_arguments)]
+fn draw_gpu_result(surf: &mut ShmSurface, text: &mut TextEngine, at: &AdvTheme, view: &RenderView<'_>, x: i32, mut y: i32, w: i32, ph: i32, scale: f32) -> i32 {
+    if view.gpu_clk_busy {
+        y = draw_status_banner(
+            surf, text, at, x, y, w, ph,
+            "Applying GPU settings… confirm the password prompt (Polkit) if one appears.",
+            at.accent,
+            scale,
+        );
+    } else if let Some((ok, msg)) = view.gpu_clk_result {
+        y = draw_status_banner(surf, text, at, x, y, w, ph, msg, if *ok { at.ok } else { at.err }, scale);
+    }
+    y
+}
+
+/// NVIDIA: telemetry, Power Limit, VRAM Idle Floor (anti-jelly), Core Clock Cap, PowerMizer, boot step.
+#[allow(clippy::too_many_arguments)]
+fn draw_gpu_clocks(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    hits: &mut Vec<HitRect>,
+    sliders: &mut Vec<SliderTrack>,
+    pal: &Palette,
+    at: &AdvTheme,
+    view: &RenderView<'_>,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    ph: i32,
+    scale: f32,
+) -> i32 {
+    use crate::gpu_clocks::{self, ClockDraft, ClockMode};
+    let Some(gc) = view.gpu_clocks else {
+        if let Some(gpu) = view.gpu_power {
+            return draw_gpu_power_limit(surf, text, hits, sliders, pal, at, view, gpu, x, y, w, ph, scale);
+        }
+        return draw_loading_card(surf, text, at, x, y, w, ph, "Reading GPU telemetry and clocks (GPU helper / nvidia-smi)…", scale);
+    };
+
+    let rows = gpu_clocks::telemetry_rows(gc);
+    y = draw_kv_card(surf, text, at, x, y, w, ph, &rows, scale);
+    if let Some(gpu) = view.gpu_power {
+        y = draw_gpu_power_limit(surf, text, hits, sliders, pal, at, view, gpu, x, y, w, ph, scale);
+    }
+
+    let clocks = gc.clocks.as_ref();
+    let draft = clocks.map(|c| view.gpu_clk_draft.unwrap_or_else(|| ClockDraft::from_info(c)));
+    if let (Some(c), Some(d)) = (clocks, draft) {
+        // VRAM idle floor presets.
+        y = draw_live_subhead(surf, text, pal, x, y, w, ph, "Desktop Snappiness — VRAM Idle Floor (Anti-Jelly)", scale);
+        let pills: Vec<(String, String, bool)> = ClockMode::ALL
+            .iter()
+            .map(|m| (format!("live:gpuclk_mode:{}", m.as_str()), m.button_label().to_string(), d.mode == *m))
+            .collect();
+        y = draw_live_pill_row(surf, text, hits, at, view, x, y, w, ph, &pills, scale);
+        let note = match d.mode {
+            ClockMode::Stock => "The driver lowers VRAM clocks freely when idle (lowest power).".to_string(),
+            ClockMode::Snappy => format!(
+                "Keeps VRAM at {} MHz or more. Prevents VRAM from dropping to {} MHz (P8) on high-Hz/4K displays — kills 1-second window-drag lag at ~19 W & 0% fan.",
+                c.recommended_vram_floor_mhz, c.min_mem_mhz
+            ),
+            ClockMode::Max => format!("VRAM stays at its full {} MHz all the time (most power, no downclock).", c.max_mem_mhz),
+            ClockMode::Custom => format!("Pick the lowest VRAM clock allowed, {} – {} MHz.", c.min_mem_mhz, c.max_mem_mhz),
+        };
+        y = draw_wrapped_dim(surf, text, x, y, w, ph, &note, 13.0, pal.dim, scale);
+        if d.mode == ClockMode::Custom && c.max_mem_mhz > c.min_mem_mhz {
+            let v = d.vram_floor.clamp(c.min_mem_mhz, c.max_mem_mhz);
+            let lbl = format!("{v} MHz");
+            y = draw_live_slider_row(
+                surf, text, hits, sliders, pal, x, y, w, ph,
+                "live_gpuclk_floor",
+                "VRAM idle floor",
+                i64::from(v),
+                i64::from(c.min_mem_mhz),
+                i64::from(c.max_mem_mhz),
+                1,
+                &lbl,
+                "",
+                scale,
+            );
+            y = draw_nudge_row(
+                surf, text, hits, at, view, x, y, ph,
+                ("live:gpuclk_floor_dec", "−250 MHz"),
+                &lbl,
+                ("live:gpuclk_floor_inc", "+250 MHz"),
+                scale,
+            );
+        } else {
+            y += sc(6, scale);
+        }
+
+        // Core clock cap.
+        y = draw_live_subhead(surf, text, pal, x, y, w, ph, "Core Clock Cap (Optional Efficiency / Cool & Quiet)", scale);
+        let cap_pills = vec![
+            ("live:gpuclk_cap:off".to_string(), "Unlimited (Stock)".to_string(), !d.cap_on),
+            ("live:gpuclk_cap:on".to_string(), "Cap Max Core".to_string(), d.cap_on),
+        ];
+        y = draw_live_pill_row(surf, text, hits, at, view, x, y, w, ph, &cap_pills, scale);
+        if d.cap_on && c.max_gr_mhz > c.min_gr_mhz {
+            let v = d.core_cap.clamp(c.min_gr_mhz, c.max_gr_mhz);
+            let lbl = format!("{v} MHz");
+            y = draw_live_slider_row(
+                surf, text, hits, sliders, pal, x, y, w, ph,
+                "live_gpuclk_cap",
+                "Maximum core clock",
+                i64::from(v),
+                i64::from(c.min_gr_mhz),
+                i64::from(c.max_gr_mhz),
+                1,
+                &lbl,
+                "",
+                scale,
+            );
+            y = draw_nudge_row(
+                surf, text, hits, at, view, x, y, ph,
+                ("live:gpuclk_cap_dec", "−50 MHz"),
+                &lbl,
+                ("live:gpuclk_cap_inc", "+50 MHz"),
+                scale,
+            );
+        } else {
+            y = draw_wrapped_dim(surf, text, x, y, w, ph, "The core boosts as high as the card allows.", 13.0, pal.dim, scale);
+        }
+    }
+
+    // PowerMizer (live, no password).
+    y = draw_live_subhead(surf, text, pal, x, y, w, ph, "PowerMizer Mode (Zero-Root, On the Fly)", scale);
+    let active = gc.powermizer_active();
+    let pm_pills: Vec<(String, String, bool)> = [2u8, 0, 1]
+        .iter()
+        .map(|m| {
+            let lbl = if *m == 1 { "Prefer Max Performance (1)".to_string() } else { gpu_clocks::powermizer_label(*m).to_string() };
+            (format!("live:pmz_mode:{m}"), lbl, active == *m)
+        })
+        .collect();
+    y = draw_live_pill_row(surf, text, hits, at, view, x, y, w, ph, &pm_pills, scale);
+    y = draw_wrapped_dim(
+        surf, text, x, y, w, ph,
+        "Applies at once through nvidia-settings (no password). Max Performance keeps clocks high while apps run.",
+        13.0, pal.dim, scale,
+    );
+    y = draw_live_toggle_block(
+        surf, text, hits, pal, x, y, w, ph,
+        "live:pmz_follow",
+        "Follow Power Plan automatically",
+        gc.powermizer.follow_plan,
+        "Saved for the power plan switch: Power saver → Adaptive, Balanced → Auto, High performance → Max Performance.",
+        Some("Stored in: ~/.config/nfua/settings/gpu.json → powermizer_mode, powermizer_follow_plan"),
+        view.show_details,
+        scale,
+    );
+
+    if let (Some(c), Some(d)) = (clocks, draft) {
+        let can_write = gc.helper_clocks && !view.gpu_clk_busy;
+        y = draw_live_subhead(surf, text, pal, x, y, w, ph, "Boot Persistence", scale);
+        y = draw_live_toggle_block(
+            surf, text, hits, pal, x, y, w, ph,
+            "live:gpuclk_persist",
+            "Apply at boot (AC power only — skips automatically on laptop battery)",
+            d.persist,
+            "",
+            Some("Stored by the GPU helper (io.github.nfuaos.Gpu1) as a boot step."),
+            view.show_details,
+            scale,
+        );
+        y = draw_action_row(
+            surf, text, hits, at, view, x, y, w, ph,
+            &[
+                ("live:gpuclk_apply", "Apply Clocks", d.differs(c), can_write),
+                ("live:gpuclk_reset", "Reset to Stock", false, can_write),
+                ("live:gpuclk_refresh", "Refresh", false, !view.gpu_clk_busy),
+            ],
+            scale,
+        );
+        if !gc.helper_clocks {
+            y = draw_status_banner(
+                surf, text, at, x, y, w, ph,
+                "Read-only: the GPU helper (io.github.nfuaos.Gpu1) is not installed or does not support clocks yet. Live numbers come from nvidia-smi; PowerMizer above still works.",
+                at.warn,
+                scale,
+            );
+        }
+    }
+    draw_gpu_result(surf, text, at, view, x, y, w, ph, scale)
+}
+
+/// Settings → System → GPU Tuning: the header badges, the GPU switcher and the selected card's cockpit.
+#[allow(clippy::too_many_arguments)]
+fn draw_gpu_tuning(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    hits: &mut Vec<HitRect>,
+    sliders: &mut Vec<SliderTrack>,
+    pal: &Palette,
+    at: &AdvTheme,
+    view: &RenderView<'_>,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    ph: i32,
+    scale: f32,
+) -> i32 {
+    use crate::gpu_tuning::{self, GpuVendor};
+    let Some(gt) = view.gpu_tuning else {
+        return draw_loading_card(surf, text, at, x, y, w, ph, "Detecting graphics cards (sysfs, no card is woken up)…", scale);
+    };
+    let count = match gt.gpus.len() {
+        0 => "No GPU detected".to_string(),
+        1 => "1 GPU detected".to_string(),
+        n => format!("{n} GPUs detected"),
+    };
+    let mut badges = vec![(gt.form_factor.label().to_string(), true), (count, false)];
+    if gt.gpus.iter().any(|g| g.card.suspended_rtd3) {
+        badges.push(("Hybrid graphics · RTD3-safe".to_string(), false));
+    }
+    y = draw_badge_row(surf, text, at, x, y, w, ph, &badges, scale);
+    let Some((sel, e)) = gt.selected(view.gpu_sel) else {
+        let rows = vec![("Graphics", "No graphics card was found under /sys/class/drm.".to_string())];
+        return draw_kv_card(surf, text, at, x, y, w, ph, &rows, scale);
+    };
+    if gt.gpus.len() > 1 {
+        let pills: Vec<(String, String, bool)> =
+            gt.gpus.iter().enumerate().map(|(i, g)| (format!("live:gput_sel:{i}"), g.card.pill_label(), i == sel)).collect();
+        y = draw_live_pill_row(surf, text, hits, at, view, x, y, w, ph, &pills, scale);
+    }
+    let c = &e.card;
+    let refresh = [("live:gput_refresh", "Refresh", false, !view.gpu_clk_busy)];
+
+    if c.suspended_rtd3 {
+        let rows = vec![("GPU", c.display_name()), gpu_tuning::device_row(c), ("Power State", gpu_tuning::SUSPENDED_BADGE.to_string())];
+        y = draw_kv_card(surf, text, at, x, y, w, ph, &rows, scale);
+        y = draw_wrapped_dim(
+            surf, text, x, y, w, ph,
+            "The kernel has put this card to sleep to save battery. Settings does not wake it just to read numbers; start a game or app on it, then press Refresh.",
+            13.0, pal.dim, scale,
+        );
+        return draw_action_row(surf, text, hits, at, view, x, y + sc(6, scale), w, ph, &refresh, scale);
+    }
+
+    match c.vendor {
+        GpuVendor::Nvidia if view.gpu_clocks.is_some() || view.gpu_power.is_some() => {
+            draw_gpu_clocks(surf, text, hits, sliders, pal, at, view, x, y, w, ph, scale)
+        }
+        GpuVendor::Amd if e.amd.is_some() => {
+            let t = e.amd.as_ref().map(|t| (*t).clone()).unwrap_or_default();
+            y = draw_kv_card(surf, text, at, x, y, w, ph, &gpu_tuning::amd_rows(c, &t), scale);
+            y = draw_live_subhead(surf, text, pal, x, y, w, ph, "DPM Performance Mode", scale);
+            let active = gpu_tuning::amd_active_plan(&t.perf_level);
+            let pills: Vec<(String, String, bool)> = gpu_tuning::AMD_PLANS
+                .iter()
+                .map(|(plan, lbl, _)| (format!("live:gput_amd:{plan}"), lbl.to_string(), active == Some(*plan)))
+                .collect();
+            y = draw_live_pill_row(surf, text, hits, at, view, x, y, w, ph, &pills, scale);
+            let mut note = "Sets power_dpm_force_performance_level through the GPU helper (io.github.nfuaos.Gpu1.ApplyPowerPlan, password prompt). On battery the driver keeps auto.".to_string();
+            if t.cap_w.is_none() {
+                note.push_str(" This card does not expose a manual power cap.");
+            } else {
+                note.push_str(" The power cap is shown read-only.");
+            }
+            if gt.has_vendor(GpuVendor::Nvidia) {
+                note.push_str(" With an NVIDIA card present, the helper applies power plans to the NVIDIA card first.");
+            }
+            y = draw_wrapped_dim(surf, text, x, y, w, ph, &note, 13.0, pal.dim, scale);
+            y = draw_action_row(surf, text, hits, at, view, x, y + sc(6, scale), w, ph, &refresh, scale);
+            draw_gpu_result(surf, text, at, view, x, y, w, ph, scale)
+        }
+        GpuVendor::Intel if e.intel.is_some() => {
+            let t = e.intel.clone().unwrap_or_default();
+            y = draw_kv_card(surf, text, at, x, y, w, ph, &gpu_tuning::intel_rows(c, &t), scale);
+            y = draw_wrapped_dim(
+                surf, text, x, y, w, ph,
+                "Intel GT clocks are shown read-only. The driver scales them between the allowed range on its own; the power plan (Power & sleep) decides how eagerly the whole chip boosts.",
+                13.0, pal.dim, scale,
+            );
+            draw_action_row(surf, text, hits, at, view, x, y + sc(6, scale), w, ph, &refresh, scale)
+        }
+        _ => {
+            let rows = vec![("GPU", c.display_name()), gpu_tuning::device_row(c), ("Power State", gpu_tuning::power_state_text(c))];
+            y = draw_kv_card(surf, text, at, x, y, w, ph, &rows, scale);
+            let msg = if c.vendor == GpuVendor::Nvidia {
+                "No live numbers: the GPU helper and nvidia-smi did not answer."
+            } else {
+                "This card has no tuning controls here; its driver manages the clocks."
+            };
+            y = draw_wrapped_dim(surf, text, x, y, w, ph, msg, 13.0, pal.dim, scale);
+            draw_action_row(surf, text, hits, at, view, x, y + sc(6, scale), w, ph, &refresh, scale)
+        }
+    }
+}
+
+/// Settings → System → Performance → CPU Clocks & Downclock Control.
+#[allow(clippy::too_many_arguments)]
+fn draw_cpu_clocks(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    hits: &mut Vec<HitRect>,
+    sliders: &mut Vec<SliderTrack>,
+    pal: &Palette,
+    at: &AdvTheme,
+    view: &RenderView<'_>,
+    x: i32,
+    mut y: i32,
+    w: i32,
+    ph: i32,
+    scale: f32,
+) -> i32 {
+    use crate::cpu_clocks::{self, CpuDraft, CpuMode};
+    let Some(cc) = view.cpu_clocks else {
+        return draw_loading_card(surf, text, at, x, y, w, ph, "Reading CPU clocks (helper / sysfs)…", scale);
+    };
+    y = draw_kv_card(surf, text, at, x, y, w, ph, &cpu_clocks::telemetry_rows(cc), scale);
+    let c = &cc.info;
+    if !c.available {
+        return draw_action_row(surf, text, hits, at, view, x, y, w, ph, &[("live:cpuclk_refresh", "Refresh", false, !view.cpu_busy)], scale);
+    }
+    let d = view.cpu_draft.cloned().unwrap_or_else(|| CpuDraft::from_info(c));
+    let (floor, cap, gov, epp, turbo) = d.resolve(c);
+
+    y = draw_live_subhead(surf, text, pal, x, y, w, ph, "CPU Downclock Presets", scale);
+    let pills: Vec<(String, String, bool)> = CpuMode::ALL
+        .iter()
+        .map(|m| (format!("live:cpuclk_mode:{}", m.as_str()), m.button_label().to_string(), d.mode == *m))
+        .collect();
+    y = draw_live_pill_row(surf, text, hits, at, view, x, y, w, ph, &pills, scale);
+    let note = match d.mode {
+        CpuMode::Stock => "Stock: the driver's own range and defaults.".to_string(),
+        CpuMode::PowerSaver => "Lowest floor, power-saving EPP and Turbo off: coolest and quietest.".to_string(),
+        CpuMode::Balanced => format!("Keeps every core at {floor} MHz or more so the desktop never feels sluggish after idle."),
+        CpuMode::High => format!("Keeps every core at {floor} MHz or more with a performance-leaning EPP."),
+        CpuMode::Max => format!("Every core stays at {cap} MHz: zero downclock (most power and heat)."),
+        CpuMode::Custom => "Your own floor, cap, governor, EPP and Turbo.".to_string(),
+    };
+    y = draw_wrapped_dim(surf, text, x, y, w, ph, &note, 13.0, pal.dim, scale);
+
+    let (lo, hi) = (i64::from(c.hw_min_mhz), i64::from(c.hw_max_mhz));
+    let floor_lbl = format!("{floor} MHz");
+    y = draw_live_slider_row(surf, text, hits, sliders, pal, x, y, w, ph, "live_cpuclk_floor", "Minimum clock floor", i64::from(floor), lo, hi, 1, &floor_lbl, "", scale);
+    y = draw_nudge_row(surf, text, hits, at, view, x, y, ph, ("live:cpuclk_floor_dec", "−100 MHz"), &floor_lbl, ("live:cpuclk_floor_inc", "+100 MHz"), scale);
+    let cap_lbl = format!("{cap} MHz");
+    y = draw_live_slider_row(surf, text, hits, sliders, pal, x, y, w, ph, "live_cpuclk_cap", "Maximum clock cap", i64::from(cap), lo, hi, 1, &cap_lbl, "", scale);
+    y = draw_nudge_row(surf, text, hits, at, view, x, y, ph, ("live:cpuclk_cap_dec", "−100 MHz"), &cap_lbl, ("live:cpuclk_cap_inc", "+100 MHz"), scale);
+    if c.turbo_supported {
+        y = draw_live_toggle_block(
+            surf, text, hits, pal, x, y, w, ph,
+            "live:cpuclk_turbo",
+            "Turbo Boost",
+            turbo,
+            "Lets the cores run above their base clock when there is thermal headroom.",
+            None,
+            view.show_details,
+            scale,
+        );
+    }
+    if d.mode == CpuMode::Custom {
+        if !c.available_governors.is_empty() {
+            y = draw_live_subhead(surf, text, pal, x, y, w, ph, "Governor", scale);
+            let pills: Vec<(String, String, bool)> =
+                c.available_governors.iter().map(|g| (format!("live:cpuclk_gov:{g}"), g.clone(), *g == gov)).collect();
+            y = draw_live_pill_row(surf, text, hits, at, view, x, y, w, ph, &pills, scale);
+        }
+        if !c.available_epp.is_empty() {
+            y = draw_live_subhead(surf, text, pal, x, y, w, ph, "Energy Performance Preference (EPP)", scale);
+            let pills: Vec<(String, String, bool)> =
+                c.available_epp.iter().map(|e| (format!("live:cpuclk_epp:{e}"), e.clone(), *e == epp)).collect();
+            y = draw_live_pill_row(surf, text, hits, at, view, x, y, w, ph, &pills, scale);
+        }
+    } else {
+        let g = if gov.is_empty() { "—" } else { &gov };
+        let e = if epp.is_empty() { "not exposed" } else { &epp };
+        y = draw_wrapped_dim(surf, text, x, y, w, ph, &format!("Governor {g} · EPP {e} (pick Custom to choose them yourself)."), 13.0, pal.dim, scale);
+    }
+    y = draw_live_toggle_block(
+        surf, text, hits, pal, x, y, w, ph,
+        "live:cpuclk_persist",
+        "Apply at boot (AC power only — skips automatically on laptop battery)",
+        d.persist,
+        "",
+        Some("Stored by the helper (io.github.nfuaos.Gpu1.SetCpuClockPolicy) as a boot step."),
+        view.show_details,
+        scale,
+    );
+    let can_write = cc.can_write() && !view.cpu_busy;
+    y = draw_action_row(
+        surf, text, hits, at, view, x, y, w, ph,
+        &[
+            ("live:cpuclk_apply", "Apply CPU Clocks", d.differs(c), can_write),
+            ("live:cpuclk_reset", "Reset to Stock", false, can_write),
+            ("live:cpuclk_refresh", "Refresh", false, !view.cpu_busy),
+        ],
+        scale,
+    );
+    if !cc.can_write() {
+        y = draw_status_banner(
+            surf, text, at, x, y, w, ph,
+            "Read-only: the helper (io.github.nfuaos.Gpu1) does not offer CPU clock control yet. Live numbers come straight from sysfs.",
+            at.warn,
+            scale,
+        );
+    }
+    if view.cpu_busy {
+        y = draw_status_banner(surf, text, at, x, y, w, ph, "Applying CPU clocks… confirm the password prompt (Polkit) if one appears.", at.accent, scale);
+    } else if let Some((ok, msg)) = view.cpu_result {
+        y = draw_status_banner(surf, text, at, x, y, w, ph, msg, if *ok { at.ok } else { at.err }, scale);
+    }
+    y
 }
 
 /// Dispatch rendering for all live system-backed custom widgets.
@@ -530,93 +1321,20 @@ pub fn render_live_custom(
                 y = draw_live_toggle_block(
                     surf, text, hits, pal, x, y, w, ph,
                     "advdisp:toggle_vrr",
-                    "Variable refresh rate (G-SYNC / FreeSync)",
+                    "Variable refresh rate (Adaptive-Sync / VRR)",
                     info.vrr_on,
-                    "Match this with your monitor's FreeSync / Adaptive-Sync OSD setting.",
+                    "Match your monitor OSD setting. Tip: on uncomposited Linux with stable high FPS, keeping VRR Off (here and in your monitor OSD) usually feels just as smooth with the lowest possible input lag.",
                     Some(vrr_det),
                     view.show_details,
                     scale,
                 );
             }
 
-            if let Some(gpu) = view.gpu_power {
-                y += s(8);
-                let (ha, _, hlh) = text.line_metrics(18.0, scale, FontRole::UiRegular);
-                if vis(y, hlh) {
-                    surf.draw_text(text, x, y + ha, x + w, "GPU Power Limit (NVIDIA)", 18.0, scale, FontRole::UiRegular, pal.text);
-                }
-                y += hlh + s(6);
-                let target_w = view
-                    .gpu_pl_draft
-                    .unwrap_or_else(|| gpu.current_w.round() as u32)
-                    .clamp(gpu.min_w.ceil() as u32, (gpu.max_w.floor() as u32).max(gpu.min_w.ceil() as u32));
-                let boot_s = gpu
-                    .boot_w
-                    .map(|w| format!("{w:.0} W (gpu-power-limit.service)"))
-                    .unwrap_or_else(|| "Not persisted at boot".into());
-                let rows = vec![
-                    ("Active limit", format!("{:.0} W (default {:.0} W)", gpu.current_w, gpu.default_w)),
-                    ("Allowed range", format!("{:.0} W – {:.0} W", gpu.min_w, gpu.max_w)),
-                    ("Boot persistence", boot_s),
-                ];
-                y = draw_kv_card(surf, text, &at, x, y, w, ph, &rows, scale);
-
-                let lo_w = gpu.min_w.ceil() as i64;
-                let hi_w = gpu.max_w.floor() as i64;
-                if hi_w > lo_w {
-                    let sl_lbl = format!("{target_w} W");
-                    y = draw_live_slider_row(
-                        surf,
-                        text,
-                        hits,
-                        sliders,
-                        pal,
-                        x,
-                        y,
-                        w,
-                        ph,
-                        "live_gpu_pl",
-                        "Target power limit",
-                        i64::from(target_w),
-                        lo_w,
-                        hi_w,
-                        1,
-                        &sl_lbl,
-                        "",
-                        scale,
-                    );
-                }
-
-                let bh = s(30);
-                if vis(y, bh) {
-                    let mut cx = x;
-                    draw_styled_btn(surf, text, hits, &at, "live:gpu_pl_dec", "−10 W", cx, y, s(66), bh, false, true, view.hover_id, scale);
-                    cx += s(72);
-                    let box_w = s(84);
-                    if at.modern {
-                        fill_round_rect(surf, cx, y, box_w, bh, at.r_input, at.field_bg, 255);
-                        crate::assets::stroke_round_rect(surf, cx, y, box_w, bh, at.r_input, 1.0, at.field_border);
-                    } else {
-                        surf.fill_rect(cx, y, box_w, bh, at.field_bg);
-                        surf.stroke_rect(cx, y, box_w, bh, 1, at.field_border);
-                    }
-                    let txt_s = format!("{target_w} W");
-                    let ink = theme::ensure_visible_on_bg(at.text, at.field_bg, 4.5);
-                    let (va, _, vlh) = text.line_metrics(13.5, scale, FontRole::UiRegular);
-                    let tw = text.measure_width(&txt_s, 13.5, scale, FontRole::UiRegular);
-                    surf.draw_text(text, cx + (box_w - tw) / 2, y + (bh - vlh) / 2 + va, cx + box_w, &txt_s, 13.5, scale, FontRole::UiRegular, ink);
-                    cx += box_w + s(6);
-                    draw_styled_btn(surf, text, hits, &at, "live:gpu_pl_inc", "+10 W", cx, y, s(66), bh, false, true, view.hover_id, scale);
-                    cx += s(74);
-                    let changed = target_w != gpu.current_w.round() as u32;
-                    draw_styled_btn(surf, text, hits, &at, "live:gpu_pl_apply", "Apply", cx, y, s(86), bh, changed, true, view.hover_id, scale);
-                    cx += s(92);
-                    draw_styled_btn(surf, text, hits, &at, "live:gpu_pl_reset", "Default", cx, y, s(86), bh, false, true, view.hover_id, scale);
-                }
-                y += bh + s(8);
-            }
             y
         }
+
+        CustomKind::GpuTuning => draw_gpu_tuning(surf, text, hits, sliders, pal, &at, view, x, y, w, ph, scale),
+        CustomKind::PerfCpuClocks => draw_cpu_clocks(surf, text, hits, sliders, pal, &at, view, x, y, w, ph, scale),
 
         CustomKind::SoundControls => {
             let Some(snd) = view.sound_state else {
@@ -881,6 +1599,146 @@ pub fn render_live_custom(
             y
         }
 
+        CustomKind::LaptopLive => {
+            let Some(lt) = view.laptop_state else {
+                return draw_loading_card(surf, text, &at, x, y, w, ph, "Detecting laptop drivers (/sys/devices/platform, /sys/class/powercap)…", scale);
+            };
+            let model = [lt.vendor.as_str(), lt.product.as_str()]
+                .iter()
+                .filter(|t| !t.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let caps = lt.capabilities();
+            let mut rows = vec![
+                ("Model", if model.is_empty() { "Not reported".to_string() } else { model }),
+                ("Detected controls", if caps.is_empty() { "None".to_string() } else { caps }),
+            ];
+            if !lt.is_laptop || !lt.has_controls() {
+                rows.push(("Laptop", "This computer does not report laptop battery or vendor controls.".into()));
+            }
+            y = draw_kv_card(surf, text, &at, x, y, w, ph, &rows, scale);
+
+            if lt.fan.supported {
+                y = draw_live_subhead(surf, text, pal, x, y, w, ph, "Cooling & fan profile", scale);
+                y = draw_wrapped_dim(surf, text, x, y, w, ph, &format!("Driver: {}", lt.fan.label), 13.0, pal.dim, scale);
+                let items: Vec<(String, String, bool)> = lt
+                    .fan
+                    .choices
+                    .iter()
+                    .map(|c| (format!("live:laptop_fan:{}", c.id), c.label.clone(), c.id == lt.fan.current))
+                    .collect();
+                y = draw_live_pill_row(surf, text, hits, &at, view, x, y, w, ph, &items, scale);
+            }
+
+            let cpu = &lt.cpu_power;
+            if cpu.supported {
+                y = draw_live_subhead(surf, text, pal, x, y, w, ph, "CPU power limit (max performance)", scale);
+                let max = cpu.max_watts.unwrap_or(28);
+                let daemon = if !cpu.thermald_installed {
+                    "not installed"
+                } else if cpu.thermald_active {
+                    "active"
+                } else {
+                    "paused"
+                };
+                let status = if cpu.unlocked {
+                    format!("Unlocked to {max} W · Thermal daemon {daemon}")
+                } else {
+                    let now = cpu.pl1_watts.map_or("unknown".to_string(), |p| format!("{p} W"));
+                    format!("Current limit: {now} · Rated TDP: {max} W · Thermal daemon: {daemon}")
+                };
+                y = draw_live_toggle_block(
+                    surf, text, hits, pal, x, y, w, ph,
+                    "live:laptop_cpu",
+                    "Unlock manufacturer CPU power throttle (PL1)",
+                    cpu.unlocked,
+                    &status,
+                    Some(if cpu.mmio_present {
+                        "Applied via: /sys/class/powercap/intel-rapl-mmio:0 (+ intel-rapl:0, never lowered) and a boot unit"
+                    } else {
+                        "Applied via: /sys/class/powercap/intel-rapl:0 and a boot unit"
+                    }),
+                    view.show_details,
+                    scale,
+                );
+                y = draw_wrapped_dim(
+                    surf, text, x, y - s(4), w, ph,
+                    "Pauses the conservative thermal daemon and raises the CPU wattage cap to the processor's rated TDP for higher sustained gaming performance. Fans run louder and the chassis gets warmer; hardware thermal protection (~100°C) stays active.",
+                    12.5, pal.dim, scale,
+                ) + s(4);
+            }
+
+            let cl = &lt.charge_limit;
+            if cl.supported {
+                y = draw_live_subhead(surf, text, pal, x, y, w, ph, "Battery charge limit", scale);
+                let now = match cl.percent {
+                    Some(100) => "Charges to 100% (no limit)".to_string(),
+                    Some(p) => format!("Stops charging at {p}%"),
+                    None => "Current limit: unknown".to_string(),
+                };
+                y = draw_wrapped_dim(surf, text, x, y, w, ph, &now, 13.0, pal.dim, scale);
+                let items: Vec<(String, String, bool)> = cl
+                    .choices
+                    .iter()
+                    .map(|&p| {
+                        let lbl = match (p, cl.kind.as_str()) {
+                            (100, _) => "100% (full)".to_string(),
+                            (60, "ideapad-acpi") => "~60% (conservation)".to_string(),
+                            (80, _) => "80% (recommended)".to_string(),
+                            _ => format!("{p}%"),
+                        };
+                        (format!("live:laptop_charge:{p}"), lbl, cl.percent == Some(p))
+                    })
+                    .collect();
+                y = draw_live_pill_row(surf, text, hits, &at, view, x, y, w, ph, &items, scale);
+                y = draw_wrapped_dim(
+                    surf, text, x, y - s(4), w, ph,
+                    "Keeping the battery below full most of the time slows its wear. Kept for every start.",
+                    12.5, pal.dim, scale,
+                ) + s(4);
+            }
+
+            let psr = &lt.intel_psr;
+            if psr.supported {
+                y = draw_live_subhead(surf, text, pal, x, y, w, ph, "Display & graphics fixes", scale);
+                y = draw_live_toggle_block(
+                    surf, text, hits, pal, x, y, w, ph,
+                    "live:laptop_psr",
+                    "Fix Intel laptop screen & window freezing (disable Panel Self-Refresh)",
+                    psr.disabled,
+                    "Fixes visual freezes on Intel eDP laptop displays where windows stop updating until you move the mouse (writes i915.enable_psr=0).",
+                    Some("Stored in: /etc/modprobe.d/99-nfua-intel-no-psr.conf (initramfs updated)"),
+                    view.show_details,
+                    scale,
+                );
+                if psr.needs_reboot {
+                    let (a, _, lh) = text.line_metrics(13.5, scale, FontRole::UiBold);
+                    if vis(y, lh) {
+                        surf.draw_text(text, x, y + a, x + w, "Restart required to apply", 13.5, scale, FontRole::UiBold, pal.warn);
+                    }
+                    y += lh + s(8);
+                }
+            }
+
+            if !lt.extras.is_empty() {
+                y = draw_live_subhead(surf, text, pal, x, y, w, ph, "Hardware extras", scale);
+                for e in &lt.extras {
+                    y = draw_live_toggle_block(
+                        surf, text, hits, pal, x, y, w, ph,
+                        &format!("live:laptop_extra:{}", e.key),
+                        &e.label,
+                        e.enabled,
+                        &e.description,
+                        None,
+                        view.show_details,
+                        scale,
+                    );
+                }
+            }
+            y
+        }
+
         CustomKind::PerfMitigations => {
             let Some(mit) = view.mitigations else {
                 return draw_loading_card(surf, text, &at, x, y, w, ph, "Reading CPU mitigations (nfua-sysprop / /proc/cmdline)…", scale);
@@ -1076,7 +1934,6 @@ pub fn render_live_custom(
             };
             let rows = vec![
                 ("Current date & time", dt.current_time.clone()),
-                ("Time zone", dt.timezone.clone()),
                 (
                     "Clock synchronisation",
                     if dt.ntp_synced {
@@ -1098,6 +1955,15 @@ pub fn render_live_custom(
                 "Keeps the system clock synced with network time servers via timedatectl set-ntp.",
                 Some("Applied via: timedatectl set-ntp true|false"),
                 view.show_details,
+                scale,
+            );
+
+            y = draw_live_combo_row(
+                surf, text, hits, pal, &at, view, x, y, w, ph,
+                "live_dt_tz",
+                "Time zone",
+                &dt.timezone.replace('_', " "),
+                "Applied to the whole system via timedatectl set-timezone (asks for your password).",
                 scale,
             );
 
@@ -1290,42 +2156,75 @@ pub fn render_live_custom(
             draw_kv_card(surf, text, &at, x, y + s(4), w, ph, &rows, scale)
         }
 
+        CustomKind::TypingLive => {
+            let Some(dt) = view.timelang_state else {
+                return draw_loading_card(surf, text, &at, x, y, w, ph, "Reading keyboard layouts (setxkbmap -query)…", scale);
+            };
+            let rows = vec![
+                ("Keyboard layouts", sys_backends::describe_xkb_layouts(&dt.xkb_layout, &dt.xkb_variant)),
+                ("Switch layouts with", sys_backends::describe_layout_switch(&dt.xkb_layout, &dt.xkb_switch)),
+                ("Caps Lock key", sys_backends::describe_caps_lock(&dt.xkb_options)),
+            ];
+            y = draw_kv_card(surf, text, &at, x, y, w, ph, &rows, scale);
+            let stored = format!("Read from: {}", dt.numlock_source.label());
+            y = draw_live_toggle_block(
+                surf, text, hits, pal, x, y, w, ph,
+                "live:typ_numlock",
+                "NumLock at sign-in",
+                dt.numlock_login,
+                "Turns the number pad's NumLock on when you sign in.",
+                Some(&stored),
+                view.show_details,
+                scale,
+            );
+            y
+        }
+
+        CustomKind::CursorLive => {
+            let Some(cp) = view.cursor_pick else {
+                return draw_loading_card(surf, text, &at, x, y, w, ph, "Reading pointer themes…", scale);
+            };
+            y = draw_live_combo_row(
+                surf, text, hits, pal, &at, view, x, y, w, ph,
+                "live_cursor_theme",
+                "Cursor theme",
+                &cp.theme_label(),
+                "",
+                scale,
+            );
+            y = draw_live_combo_row(
+                surf, text, hits, pal, &at, view, x, y, w, ph,
+                "live_cursor_size",
+                "Cursor size",
+                &crate::mouseprops::cursor_size_label(cp.size),
+                "Applied right away; apps started earlier pick it up when they restart.",
+                scale,
+            );
+            y
+        }
+
         CustomKind::KeyboardLayoutsLive => {
             let Some(dt) = view.timelang_state else {
                 return draw_loading_card(surf, text, &at, x, y, w, ph, "Reading active XKB layouts (setxkbmap -query)…", scale);
             };
-            let layout_lbl = match dt.xkb_layout.as_str() {
-                "us,ua" => "English (US) + Ukrainian (us,ua)",
-                "us" => "English (US) only (us)",
-                "us,de" => "English (US) + German (us,de)",
-                "us,pl" => "English (US) + Polish (us,pl)",
-                "us,fr" => "English (US) + French (us,fr)",
-                "gb,ua" => "English (UK) + Ukrainian (gb,ua)",
-                other => other,
-            };
+            let pairs = sys_backends::active_layout_pairs(&dt.xkb_layout, &dt.xkb_variant);
+            y = draw_layout_list(surf, text, hits, pal, &at, view, x, y, w, ph, &pairs, scale);
+            let layout_lbl = sys_backends::layouts_label(&dt.xkb_layout);
             y = draw_live_combo_row(
                 surf, text, hits, pal, &at, view, x, y, w, ph,
                 "live_xkb_layouts",
-                "Active keyboard layouts",
-                layout_lbl,
-                "Applies immediately via setxkbmap -layout and persists to xfconf keyboard-layout.",
+                "Quick presets",
+                &layout_lbl,
+                "Replaces the whole list with a ready-made set.",
                 scale,
             );
-            let sw_lbl = if dt.xkb_options.contains("grp:alt_shift_toggle") {
-                "Alt + Shift"
-            } else if dt.xkb_options.contains("grp:win_space_toggle") {
-                "Win + Space"
-            } else if dt.xkb_options.contains("grp:caps_toggle") {
-                "Caps Lock"
-            } else {
-                "Ctrl + Shift on release (NFUA ctrl-shift-layout)"
-            };
+            let sw_lbl = sys_backends::switch_label(&dt.xkb_switch);
             y = draw_live_combo_row(
                 surf, text, hits, pal, &at, view, x, y, w, ph,
                 "live_xkb_switch",
                 "Switch input language shortcut",
-                sw_lbl,
-                "Recommended: Ctrl + Shift on release avoids breaking Ctrl+Shift+<key> app shortcuts.",
+                &sw_lbl,
+                "Recommended: Ctrl + Shift on release never breaks Ctrl+Shift+<key> shortcuts of apps.",
                 scale,
             );
             let rows = vec![
@@ -1609,6 +2508,8 @@ pub fn render_live_custom(
                 .collect();
             draw_kv_card(surf, text, &at, x, y, w, ph, &rows, scale)
         }
+
+        CustomKind::UsbTopologyLive => crate::usb_topology::render_page(surf, text, hits, &at, view, x, y, w, ph, scale),
 
         CustomKind::NotifSenders => {
             let Some(ns) = view.notif_senders else {

@@ -210,19 +210,18 @@ impl Magnet {
     pub fn pull(&mut self, raw: Rect, workareas: &[Rect], reach: i32) -> i32 {
         let away = |x: i32| (raw.x - x).abs();
         // Own side to own side only, on monitors the window is level with.
-        let mut flush: Vec<i32> = workareas
-            .iter()
-            .filter(|wa| raw.y < wa.bottom() && raw.bottom() > wa.y)
-            .flat_map(|wa| [wa.x, wa.right() - raw.w])
-            .collect();
-        if reach <= 0 {
-            flush.clear();
-        }
-        if let Some(x) = flush.iter().copied().filter(|&x| away(x) <= reach).min_by_key(|&x| away(x)) {
+        // Walked twice instead of collected: nothing is allocated on a motion tick.
+        let flush = || {
+            workareas
+                .iter()
+                .filter(move |wa| reach > 0 && raw.y < wa.bottom() && raw.bottom() > wa.y)
+                .flat_map(|wa| [wa.x, wa.right() - raw.w])
+        };
+        if let Some(x) = flush().filter(|&x| away(x) <= reach).min_by_key(|&x| away(x)) {
             self.held = Some(x);
             return x;
         }
-        self.held = self.held.filter(|&x| flush.contains(&x) && away(x) < 2 * reach);
+        self.held = self.held.filter(|&x| flush().any(|f| f == x) && away(x) < 2 * reach);
         self.held.map_or(raw.x, |x| x + (raw.x - x).signum() * 2 * (away(x) - reach))
     }
 }

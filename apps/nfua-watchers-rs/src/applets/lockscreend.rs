@@ -40,7 +40,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use zbus::blocking::connection::Builder as ConnBuilder;
 use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath};
@@ -1145,7 +1144,7 @@ fn run_daemon() -> i32 {
     }
 
     // Export `io.github.nfuaos.LockScreen` on session bus if reachable
-    let _session_dbus = ConnBuilder::session()
+    let _session_dbus = crate::session_bus_builder()
         .and_then(|b| b.name(DBUS_NAME))
         .map(|b| b.allow_name_replacements(false).replace_existing_names(false))
         .and_then(|b| {
@@ -1621,6 +1620,29 @@ DPMS (Display Power Management Signaling):
         let big = idle_poll_timeout_ms(i64::MAX, u64::MAX, Some(0), true, false, 15_000);
         assert_eq!(big, libc::c_int::MAX);
         assert_eq!(idle_poll_timeout_ms(-5, MIN, Some(0), true, false, 15_000), -1);
+    }
+
+    #[test]
+    fn test_idle_poll_timeout_never_sub_second_when_idle() {
+        const MIN: u64 = 60_000;
+        // Never auto-lock (pinned 0): block forever for every observed idle time.
+        for idle_now in [0, 499, 30 * MIN, u64::MAX] {
+            assert_eq!(idle_poll_timeout_ms(0, MIN, Some(idle_now), true, false, 15_000), -1);
+        }
+        // Lock in 10 min, user active a moment ago: one wakeup at the deadline, not every 500 ms.
+        let t = idle_poll_timeout_ms(10, MIN, Some(500), true, false, 15_000);
+        assert_eq!(t as u64, 10 * MIN - 500 + 50);
+        // Every reachable state sleeps at least ~1 s unless the deadline is truly that close.
+        for (mins, idle_now, pinned, retry) in [
+            (10, 0, true, false),
+            (10, 0, false, false),
+            (0, 0, false, false),
+            (10, 10 * MIN, true, false),
+            (10, 0, true, true),
+        ] {
+            let t = idle_poll_timeout_ms(mins, MIN, Some(idle_now), pinned, retry, 15_000);
+            assert!(t == -1 || t >= 1_000, "{mins} {idle_now} {pinned} {retry} -> {t}");
+        }
     }
 
     #[test]

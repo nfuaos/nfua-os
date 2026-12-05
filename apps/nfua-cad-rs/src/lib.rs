@@ -2818,6 +2818,31 @@ fn cmd_list(as_json: bool) -> i32 {
     0
 }
 
+/// Sample row for the `--page raw` shot preset.
+fn shot_row(win: u32, title: &str, pid: u32, kind: &'static str, culprit: bool, group: Vec<u32>) -> Row {
+    Row {
+        win,
+        title: title.to_string(),
+        app: title.to_string(),
+        appid: String::new(),
+        pid,
+        pid_start: None,
+        owner: pid,
+        owner_start: None,
+        sure: true,
+        hint: String::new(),
+        kind,
+        window_hidden: false,
+        protection: Protection::None,
+        group_root: group.first().copied(),
+        group,
+        group_starts: HashMap::new(),
+        culprit,
+        state: String::new(),
+        age: if culprit { 6.0 } else { 0.0 },
+    }
+}
+
 fn cmd_standalone(args: &[String]) -> i32 {
     shm_surface::configure_glibc_allocator();
     let t0 = Instant::now();
@@ -2915,6 +2940,16 @@ fn cmd_standalone(args: &[String]) -> i32 {
             model.page = "main";
             model.power_open = true;
             model.focus_to(POWER_ROWS[0].0, true);
+        }
+        "raw" => {
+            // Shot preset: a frozen full-screen game holds keyboard and mouse.
+            model.raw_kbd = true;
+            model.raw_ptr = true;
+            model.settling = false;
+            model.set_rows(vec![
+                shot_row(1, "Arena Shooter", 4242, "hung", true, vec![4242, 4243]),
+                shot_row(2, "Music Player", 5150, "window", false, Vec::new()),
+            ]);
         }
         _ => {}
     }

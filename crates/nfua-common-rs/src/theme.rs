@@ -519,11 +519,12 @@ fn parse_xsettings_font_name(xml: &str) -> Option<String> {
     if fam.is_empty() { None } else { Some(fam) }
 }
 
-/// Cached watcher state for `theme.json` + `fonts.json` using cheap `stat()` checks.
+/// Cached watcher state for `theme.json`, `fonts.json`, and `font-roles.json` using cheap `stat()` checks.
 #[derive(Debug, Clone)]
 pub struct ThemeCache {
     theme_sig: Option<FileSig>,
     fonts_sig: Option<FileSig>,
+    roles_sig: Option<FileSig>,
     snapshot: ThemeSnapshot,
     ui_style: UiStyle,
 }
@@ -532,31 +533,36 @@ impl ThemeCache {
     pub fn new() -> Self {
         let theme_sig = config::signature(&theme_file());
         let fonts_sig = config::signature(&fonts_file());
+        let roles_sig = config::signature(&paths::shell_file("font-roles.json"));
         let snapshot = current_theme();
         let ui_style = ui_style();
         Self {
             theme_sig,
             fonts_sig,
+            roles_sig,
             snapshot,
             ui_style,
         }
     }
 
-    /// Refresh if either `theme.json` or `fonts.json` changed on disk (or env pin active).
-    /// Returns `true` if the snapshot or `ui_style` changed.
+    /// Refresh if `theme.json`, `fonts.json`, or `font-roles.json` changed on disk (or env pin active).
+    /// Returns `true` if the snapshot, `ui_style`, or font roles changed.
     pub fn refresh(&mut self) -> bool {
         let t_sig = config::signature(&theme_file());
         let f_sig = config::signature(&fonts_file());
+        let r_sig = config::signature(&paths::shell_file("font-roles.json"));
+        let roles_changed = r_sig != self.roles_sig;
         let pinned = env::var_os("NFUA_SHELL_THEME").is_some()
             || env::var_os("NFUA_SHELL_ACCENT").is_some()
             || env::var_os("NFUA_SHELL_UI_STYLE").is_some()
             || env::var_os("NFUA_SHELL_FONT_SMOOTHING").is_some();
-        if pinned || t_sig != self.theme_sig || f_sig != self.fonts_sig {
+        if pinned || t_sig != self.theme_sig || f_sig != self.fonts_sig || roles_changed {
             self.theme_sig = t_sig;
             self.fonts_sig = f_sig;
+            self.roles_sig = r_sig;
             let next = current_theme();
             let next_style = ui_style();
-            if next != self.snapshot || next_style != self.ui_style {
+            if next != self.snapshot || next_style != self.ui_style || roles_changed {
                 self.snapshot = next;
                 self.ui_style = next_style;
                 return true;

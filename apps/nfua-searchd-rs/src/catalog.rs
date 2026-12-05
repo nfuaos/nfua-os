@@ -528,6 +528,39 @@ fn settings_alias(binary: &str) -> Option<(Option<&'static str>, &'static str)> 
             None,
             "rstrui system restore restore point restore points system protection",
         )),
+        "nfua-terminal" => Some((
+            None,
+            "cmd command prompt console terminal shell bash cli prompt",
+        )),
+        "nfua-explorer" => Some((
+            None,
+            "file explorer files folders this pc computer drives my computer",
+        )),
+        "nfua-settings" => Some((
+            None,
+            "settings control panel preferences system display audio network update",
+        )),
+        "nfua-calc" => Some((None, "calculator calc math hex converter")),
+        "nfua-notepad" => Some((None, "notepad text editor notes txt")),
+        "nfua-paint" => Some((None, "paint mspaint draw image editor crop picture")),
+        "nfua-snip" => Some((None, "snip snipping tool screenshot capture screen")),
+        "nfua-sound" => Some((None, "sound audio speakers volume mixer microphone mmsys")),
+        "nfua-devmgr" => Some((None, "device manager devmgmt hardware drivers gpu")),
+        "nfua-diskmgmt" => Some((None, "disk management diskmgmt partition format volume drive")),
+        "nfua-services" => Some((None, "services services.msc systemd daemons")),
+        "nfua-regedit" => Some((None, "registry editor regedit config keys")),
+        "nfua-sysprop" => Some((None, "system properties sysdm environment variables path computer name")),
+        "nfua-msinfo" => Some((None, "system information msinfo32 specs hardware cpu gpu ram bios")),
+        "nfua-programs" => Some((None, "programs and features add remove uninstall apps appwiz")),
+        "nfua-firewall" => Some((None, "firewall security ports ufw wf.msc")),
+        "nfua-clock" => Some((None, "clock timer stopwatch alarm")),
+        "nfua-update" => Some((None, "update upgrade system update check for updates")),
+        "nfua-games" => Some((None, "games game library steam proton launch")),
+        "nfua-syscheck" => Some((None, "syscheck stress test health benchmark burn")),
+        "nfua-cleanup" => Some((None, "disk cleanup clean space cache temp")),
+        "nfua-photoviewer" => Some((None, "photos photo viewer image gallery picture")),
+        "nfua-compmgmt" => Some((None, "computer management compmgmt.msc mmc admin tools")),
+        "nfua-accounts" => Some((None, "user accounts users password autologin netplwiz")),
         "galculator" => Some((None, "calculator calc")),
         "xfce4-taskmanager" => Some((None, "task manager processes")),
         "xfce4-terminal" => Some((None, "command prompt cmd console terminal")),
@@ -541,9 +574,16 @@ const BUILTIN_SETTINGS: &[(&str, &str, &str, &str, &str)] = &[
     (
         "set:display",
         "Display settings",
-        "resolution refresh rate hz monitor screen scale scaling dpi orientation",
-        "xfce4-display-settings",
+        "resolution refresh rate hz monitor screen scale scaling dpi orientation brightness",
+        "nfua-settings --page display",
         "preferences-desktop-display",
+    ),
+    (
+        "set:gpu-tuning",
+        "GPU Tuning",
+        "gpu tuning graphics vram floor clocks power limit watts powermizer anti jelly",
+        "nfua-settings --page gpu-tuning",
+        "video-display",
     ),
     (
         "set:sound",
@@ -556,7 +596,7 @@ const BUILTIN_SETTINGS: &[(&str, &str, &str, &str, &str)] = &[
         "set:network",
         "Network & Internet",
         "wifi wi-fi ethernet vpn network adapter ip address dns proxy internet",
-        "nm-connection-editor",
+        "nfua-settings --page network",
         "network-workgroup",
     ),
     (
@@ -577,35 +617,62 @@ const BUILTIN_SETTINGS: &[(&str, &str, &str, &str, &str)] = &[
         "set:personalization",
         "Themes and personalization",
         "theme colors fonts icons dark mode light mode wallpaper background",
-        "nfua-settings",
+        "nfua-settings --page personalization",
         "preferences-desktop-theme",
     ),
     (
         "set:date-time",
         "Date & time settings",
         "clock time zone timezone date format calendar",
-        "xfce4-settings-manager",
+        "nfua-settings --page date-time",
         "preferences-system-time",
     ),
     (
         "set:keyboard",
         "Keyboard settings",
         "shortcuts hotkeys layout language repeat delay typing",
-        "xfce4-keyboard-settings",
+        "nfua-settings --page keyboard",
         "preferences-desktop-keyboard",
     ),
     (
         "set:mouse",
         "Mouse & touchpad settings",
-        "pointer cursor speed touchpad scroll buttons",
-        "xfce4-mouse-settings",
+        "pointer cursor speed touchpad scroll buttons sensitivity polling",
+        "nfua-settings --page mouse",
         "preferences-desktop-peripherals",
     ),
 ];
 
-/// Query `nfua-settings --list-pages --json` when `NFUA_SEARCH_SETTINGS_BIN` is configured.
+fn find_settings_bin() -> Option<String> {
+    if let Some(override_bin) = env_override("SETTINGS_BIN") {
+        return (!override_bin.is_empty()).then_some(override_bin);
+    }
+    if cfg!(test) {
+        return None;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("nfua-settings");
+            if sibling.is_file() {
+                return Some(sibling.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for dir in std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default()
+    {
+        let cand = dir.join("nfua-settings");
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Query `nfua-settings --list-pages --json` (auto-discovered on PATH or via `NFUA_SEARCH_SETTINGS_BIN`).
 fn load_external_settings_pages() -> Vec<CatalogItem> {
-    let Some(exe) = env_override("SETTINGS_BIN") else {
+    let Some(exe) = find_settings_bin() else {
         return Vec::new();
     };
     if !Path::new(&exe).is_file() {
@@ -904,6 +971,7 @@ impl Catalog {
                 continue;
             }
             let kws: Vec<String> = kw_str.split_whitespace().map(String::from).collect();
+            let argv: Vec<String> = cmd.split_whitespace().map(String::from).collect();
             items.push(make_item(
                 "setting",
                 key.to_string(),
@@ -911,7 +979,7 @@ impl Catalog {
                 "System settings".into(),
                 String::new(),
                 kws,
-                vec![cmd.to_string()],
+                argv,
                 icon.to_string(),
                 String::new(),
                 false,

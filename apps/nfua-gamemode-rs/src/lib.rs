@@ -1439,4 +1439,329 @@ mod tests {
         assert_eq!(core::read_settings(), before, "a pick with no background CPU is not saved");
         assert!(st.toast.contains("no CPU for background"), "{}", st.toast);
     }
+
+    // ------------------------------------------------------------ strict enforcement
+
+    fn fake_proc(pid: u32, comm: &str, argv: &[&str], game: bool, jiffies: u64) -> core::Proc {
+        core::Proc {
+            pid,
+            ppid: 1,
+            comm: comm.into(),
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            exe: format!("/usr/bin/{comm}"),
+            state: 'S',
+            game,
+            jiffies,
+            start_ticks: "100".into(),
+        }
+    }
+
+    #[test]
+    fn test_game_env_markers_strong_weak_and_baseline() {
+        for item in [
+            "SteamGameId=730",
+            "SteamAppId=1172470",
+            "STEAM_COMPAT_APP_ID=2357570",
+            "STEAM_COMPAT_DATA_PATH=/games/compatdata/2357570",
+            "WINEPREFIX=/games/pfx",
+            "NFUA_GAMEMODE_GAME=1",
+            "HEROIC_APP_NAME=Fortress",
+            "LUTRIS_GAME_UUID=abc",
+            "UMU_ID=umu-1",
+            "PROTON_VERB=waitforexitandrun",
+            "DXVK_STATE_CACHE_PATH=/games/cache",
+            "VKD3D_CONFIG=dxr",
+            "GAMEMODERUNEXEC=prime-run",
+            "WINEFSYNC=1",
+            "WINEESYNC=1",
+            "WINELOADER=/opt/proton/bin/wine",
+            "PROTON_LOG=1",
+            "MANGOHUD=1",
+        ] {
+            let env = format!("PATH=/usr/bin\0{item}\0HOME=/h\0");
+            assert!(core::is_game_env(env.as_bytes()), "{item} must mark a game");
+        }
+        for item in [
+            "SteamAppId=0",
+            "SteamGameId=0",
+            "STEAM_COMPAT_APP_ID=",
+            "MANGOHUD=0",
+            "NFUA_GAMEMODE_GAME=0",
+            "WINEFSYNC=0",
+            "NOT_SteamAppId=5",
+            "SteamAppIdX=5",
+        ] {
+            assert!(!core::is_game_env(item.as_bytes()), "{item} must not mark a game");
+        }
+        // A weak marker the daemon itself carries (exported session-wide) is ignored,
+        // a strong one never is.
+        let base: BTreeSet<Vec<u8>> = [b"MANGOHUD=1".to_vec(), b"WINEFSYNC=1".to_vec()].into();
+        assert!(!core::is_game_env_with(b"MANGOHUD=1\0WINEFSYNC=1\0", &base));
+        assert!(core::is_game_env_with(b"MANGOHUD=1\0WINEESYNC=1\0", &base));
+        assert!(core::is_game_env_with(b"MANGOHUD=1\0SteamAppId=440\0", &base));
+    }
+
+    #[test]
+    fn test_exe_games_and_helper_exclusions() {
+        let a = |s: &str| vec![s.to_string()];
+        assert!(core::is_game_exe("Shooter-Win64-S", &a(r"Z:\games\Shooter\Shooter-Win64-Shipping.exe")));
+        assert!(core::is_game_exe("game.exe", &[]));
+        assert!(core::is_game_exe("wine64-preload", &a("C:/Games/Arena/Arena.exe")));
+        assert!(!core::is_game_exe("cs2", &a("/games/cs2")));
+        assert!(!core::is_game_exe("sleep", &a("sleep")));
+        for helper in [
+            "wineserver",
+            "services.exe",
+            "winedevice.exe",
+            "plugplay.exe",
+            "svchost.exe",
+            "rpcss.exe",
+            "explorer.exe",
+            "tabtip.exe",
+            "conhost.exe",
+            "start.exe",
+            "steam.exe",
+            "steamwebhelper.exe",
+            "epicgameslauncher.exe",
+            "battle.net.exe",
+            "agent.exe",
+            "launcher.exe",
+            "crashhandler.exe",
+            "crashpad_handler.exe",
+            "MyGameLauncher.exe",
+            "setup.exe",
+            "unins000.exe",
+            "UnityCrashHandler64.exe",
+        ] {
+            let argv = a(&format!(r"C:\windows\system32\{helper}"));
+            assert!(!core::is_game_exe("wine", &argv), "{helper} is not a game");
+        }
+
+        // detect_game: blocklist always wins, allowlist and exe add games.
+        let none = BTreeSet::new();
+        let empty: Vec<String> = Vec::new();
+        let block = vec!["arena.exe".to_string()];
+        let allow = vec!["mytool".to_string()];
+        let argv = a("C:/Games/Arena/Arena.exe");
+        assert!(core::detect_game("Arena.exe", &argv, "", b"", (&empty, &empty), &none));
+        assert!(!core::detect_game("Arena.exe", &argv, "", b"SteamAppId=1\0", (&empty, &block), &none));
+        assert!(core::detect_game("mytool", &a("mytool"), "/usr/bin/mytool", b"", (&allow, &empty), &none));
+        assert!(!core::detect_game("bash", &a("bash"), "/usr/bin/bash", b"PATH=/x\0", (&empty, &empty), &none));
+    }
+
+    #[test]
+    fn test_nice_wrappers_floor_and_targets() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _sb = Sandbox::new("nice");
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let cpid = child.id();
+        let start = sys::get_nice(cpid).expect("own child nice is readable");
+        // Raising nice on an own process is always allowed.
+        sys::set_nice(cpid, (start + 3).min(19)).unwrap();
+        assert_eq!(sys::get_nice(cpid), Some((start + 3).min(19)));
+        assert!(sys::get_nice(0).is_none());
+        assert!(sys::set_nice(0, 5).is_err());
+        let floor = sys::nice_floor();
+        assert!((-20..=20).contains(&floor));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(core::nice_change_ok(0, 10, 0));
+        assert!(!core::nice_change_ok(0, 10, 20), "an unprivileged change could not be undone");
+        assert!(!core::nice_change_ok(10, 10, -20));
+        assert!(core::nice_change_ok(0, -5, -10));
+        assert!(!core::nice_change_ok(0, -5, 0));
+        assert_eq!(core::game_nice_target(&json!({"process_nice": -5}), -20), -5);
+        assert_eq!(core::game_nice_target(&json!({"process_nice": -15}), -5), -5);
+        assert_eq!(core::game_nice_target(&json!({"process_nice": 7}), -20), 0);
+        assert_eq!(core::game_nice_target(&json!({}), 20), 20);
+    }
+
+    #[test]
+    fn test_split_reenforces_drifted_threads_every_pass() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _sb = Sandbox::new("reenforce");
+        let n = sys::num_cpus();
+        if n < 2 {
+            return;
+        }
+        let all: BTreeSet<usize> = (0..n).collect();
+        let game_cpus: BTreeSet<usize> = [0].into();
+        let rest_cpus: BTreeSet<usize> = (1..n).collect();
+        let mut bg = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut game = Command::new("sleep")
+            .arg("60")
+            .env("NFUA_GAMEMODE_GAME", "1")
+            .spawn()
+            .unwrap();
+        let (bpid, gpid) = (bg.id(), game.id());
+        std::thread::sleep(Duration::from_millis(50));
+        let before_bg = sys::get_affinity(bpid).unwrap();
+
+        let mut st = json!({
+            "on": true, "split": true, "since": core::now_epoch(),
+            "game_cpus": game_cpus, "rest_cpus": rest_cpus, "low_cpus": rest_cpus,
+        });
+        let procs = core::processes(false);
+        assert!(procs[&gpid].game, "NFUA_GAMEMODE_GAME=1 child is a game");
+        assert!(!procs[&bpid].game);
+        let s1 = core::split_now(&mut st, &procs, true);
+        assert!(s1.moved >= 2, "{s1:?}");
+        assert_eq!(s1.re_enforced, 0);
+        assert_eq!(sys::get_affinity(gpid).unwrap(), game_cpus);
+        assert_eq!(sys::get_affinity(bpid).unwrap(), rest_cpus);
+        assert!(s1.pinned_game_threads >= 1 && s1.pinned_bg_threads >= 1);
+
+        // Steady state: nothing to write.
+        let s2 = core::split_now(&mut st, &procs, true);
+        assert_eq!((s2.moved, s2.re_enforced), (0, 0), "{s2:?}");
+
+        // Both processes reset their own masks: the next pass puts them back.
+        assert!(sys::set_affinity(gpid, &all));
+        assert!(sys::set_affinity(bpid, &all));
+        let s3 = core::split_now(&mut st, &procs, true);
+        assert_eq!(s3.re_enforced, 2, "{s3:?}");
+        assert_eq!(sys::get_affinity(gpid).unwrap(), game_cpus);
+        assert_eq!(sys::get_affinity(bpid).unwrap(), rest_cpus);
+
+        // The first saved mask is kept for the rollback.
+        assert!(core::unsplit(&mut st) >= 1);
+        assert_eq!(sys::get_affinity(bpid).unwrap(), before_bg);
+
+        for c in [&mut bg, &mut game] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    #[test]
+    fn test_renice_saves_and_restore_puts_back() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _sb = Sandbox::new("renice");
+        let mut low = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+        let (lpid, opid) = (low.id(), other.id());
+        std::thread::sleep(Duration::from_millis(50));
+        let start = sys::get_nice(lpid).unwrap();
+        let other_start = sys::get_nice(opid).unwrap();
+        let procs = core::processes(false);
+        let mut st = json!({"on": true, "low_pids": [lpid]});
+
+        // An account that could never undo it changes nothing.
+        let held = core::renice_now(&mut st, &procs, &BTreeSet::new(), &json!({}), 20);
+        assert_eq!(held, 0);
+        assert_eq!(sys::get_nice(lpid), Some(start));
+
+        // With room to undo (floor at the current value) the lowered app goes to +10.
+        let held = core::renice_now(&mut st, &procs, &BTreeSet::new(), &json!({}), start);
+        assert_eq!(held, 1);
+        assert_eq!(sys::get_nice(lpid), Some(core::BG_NICE));
+        assert_eq!(sys::get_nice(opid), Some(other_start), "unlisted apps keep their nice");
+        assert_eq!(core::reniced_bg(&st), 1);
+        assert_eq!(st["nices"][lpid.to_string()]["orig"], start);
+
+        // The app drifts back on its own: re-applied, still one saved record.
+        let _ = sys::set_nice(lpid, 12);
+        let held = core::renice_now(&mut st, &procs, &BTreeSet::new(), &json!({}), start);
+        assert_eq!(held, 1);
+        // Raising 12 -> 10 needs privilege; the value only has to stay lowered.
+        assert!(sys::get_nice(lpid).unwrap() >= core::BG_NICE);
+        let _ = sys::set_nice(lpid, core::BG_NICE);
+
+        // Restore: put back where the account may, always clears the records.
+        let back = core::restore_nices(&mut st);
+        if sys::nice_floor() <= start {
+            assert_eq!(back, 1);
+            assert_eq!(sys::get_nice(lpid), Some(start));
+        } else {
+            assert_eq!(back, 0);
+        }
+        assert_eq!(core::reniced_bg(&st), 0);
+
+        // A record whose thread no longer has the value Game Mode set is left alone.
+        let mut stale = json!({"nices": {opid.to_string(): {"pid": opid, "orig": -5, "set": 15, "kind": "bg"}}});
+        assert_eq!(core::restore_nices(&mut stale), 0);
+        assert_eq!(sys::get_nice(opid), Some(other_start));
+
+        for c in [&mut low, &mut other] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    #[test]
+    fn test_heavy_background_detection() {
+        let _g = ENV_LOCK.lock().unwrap();
+        core::clear_heavy();
+        let mut procs = BTreeMap::new();
+        procs.insert(70001, fake_proc(70001, "indexer", &["/usr/bin/indexer"], false, 100));
+        procs.insert(70002, fake_proc(70002, "idle-daemon", &["/usr/bin/idle-daemon"], false, 100));
+        procs.insert(70003, fake_proc(70003, "skipme", &["/usr/bin/skipme"], false, 100));
+        procs.insert(70004, fake_proc(70004, "Arena.exe", &["C:/Arena.exe"], true, 100));
+        assert!(core::heavy_pids(&procs, &BTreeSet::new()).is_empty(), "first call only records");
+        std::thread::sleep(Duration::from_millis(600));
+        let burn = (sys::clk_tck() * 0.6) as u64; // one full CPU for the interval
+        for pid in [70001, 70003, 70004] {
+            procs.get_mut(&pid).unwrap().jiffies += burn;
+        }
+        let heavy = core::heavy_pids(&procs, &BTreeSet::from([70003]));
+        assert_eq!(heavy, BTreeSet::from([70001]), "games, skipped and idle processes are not heavy");
+        core::clear_heavy();
+    }
+
+    #[test]
+    fn test_status_reports_enforcement_telemetry() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let _sb = Sandbox::new("telemetry");
+        let mut game = Command::new("sleep")
+            .arg("60")
+            .env("SteamAppId", "440")
+            .spawn()
+            .unwrap();
+        let gpid = game.id();
+        std::thread::sleep(Duration::from_millis(50));
+        let st = core::status();
+        for k in [
+            "detected_games",
+            "game_cpus",
+            "rest_cpus",
+            "pinned_game_threads",
+            "pinned_bg_threads",
+            "reniced_bg",
+            "re_enforced",
+        ] {
+            assert!(st.get(k).is_some(), "--status lacks {k}: {st}");
+        }
+        let found = st["detected_games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["pid"] == gpid)
+            .cloned()
+            .expect("the SteamAppId child is listed");
+        assert_eq!(found["name"], "sleep");
+        assert!(found["threads"].as_u64().unwrap() >= 1);
+
+        let r = core::on(None, None, false);
+        assert_eq!(r["on"], true);
+        let tick_st = core::tick(Some(true));
+        assert_eq!(tick_st["on"], true);
+        let st_on = core::status();
+        if st_on["split"] == true {
+            let g = st_on["game_cpus"].as_array().unwrap();
+            assert!(!g.is_empty());
+            assert!(st_on["pinned_game_threads"].as_u64().unwrap() >= 1, "{st_on}");
+            let aff: Vec<Value> = sys::get_affinity(gpid).unwrap().into_iter().map(|c| json!(c)).collect();
+            assert_eq!(&aff, g);
+        }
+        assert!(st_on["re_enforced"].is_u64());
+        let off = core::off("user", false);
+        assert_eq!(off["on"], false);
+        let st_off = core::status();
+        assert_eq!(st_off["re_enforced"], 0);
+        assert_eq!(st_off["game_cpus"], json!([]));
+        let _ = game.kill();
+        let _ = game.wait();
+        core::clear_game_watch();
+    }
 }

@@ -4,6 +4,10 @@
 //!
 //! The server settings written here always limit access to private networks (`hosts allow`), and
 //! file sharing is only switched on while those settings are in place and read by the server.
+//!
+//! While file sharing is on, the server is also announced on the local network through the mDNS
+//! daemon (`/etc/avahi/services/smb.service`, `_smb._tcp` on port 445), so other computers list it
+//! under Network without any setup; the file goes away again when file sharing is turned off.
 
 use super::{accounts, args, method, not_supported, Access, Info, Method, Prepared, Reply, Service};
 use crate::error::{HelperError, Result};
@@ -53,6 +57,12 @@ const MARK: &str = "# nfua-sharing: Advanced sharing settings (added by the shar
                     removing the package removes these two lines)";
 const BACKUP: &str = "smb.conf.before-nfua-sharing";
 const SMBD: &str = "smbd.service";
+/// The mDNS daemon's folder of static services; it only exists when the daemon is installed.
+const AVAHI_DIR: &str = "/etc/avahi/services";
+const AVAHI_SMB: &str = "/etc/avahi/services/smb.service";
+/// First line of the announcement body: a file without it is somebody else's and is never touched.
+const AVAHI_MARK: &str = "<!-- nfua-sharing: announces this computer's file sharing (_smb._tcp); \
+                          removed again when file sharing is turned off -->";
 const WSDD: &str = "wsdd-server.service";
 
 const SYSTEM_DENY: &[&str] =
@@ -61,6 +71,22 @@ const HOME_DENY: &[&str] = &[".ssh", ".config", ".local", ".gnupg"];
 /// This computer and every private range, nothing else. (In two pieces: the source check for home
 /// network addresses would take the whole range for one machine.)
 const HOSTS_ALLOW: &str = concat!("127. 10. 172.16.0.0/12 192", ".168. ::1 fe80::/10 fc00::/7");
+
+/// The mDNS announcement of the file server: the host name (`%h`), SMB over TCP on port 445.
+fn avahi_smb_text() -> String {
+    format!(
+        "<?xml version=\"1.0\" standalone='no'?>\n\
+         <!DOCTYPE service-group SYSTEM \"avahi-service.dtd\">\n\
+         {AVAHI_MARK}\n\
+         <service-group>\n\
+         \x20 <name replace-wildcards=\"yes\">%h</name>\n\
+         \x20 <service>\n\
+         \x20   <type>_smb._tcp</type>\n\
+         \x20   <port>445</port>\n\
+         \x20 </service>\n\
+         </service-group>\n"
+    )
+}
 
 /// The server settings, always written as a whole.
 fn include_text(protected: bool, homes: &[String]) -> String {
@@ -245,6 +271,7 @@ impl Sharing {
         let user = self.user_of(uid)?;
         let include = self.read(INCLUDE)?.map(|t| settings(&t));
         let (smbd, wsdd) = self.units()?;
+        let (avahi, advertised) = self.avahi_state()?;
         let has_password = if self.has(Tool::PdbEdit) {
             Some(self.run(Tool::PdbEdit, &["-d", "0", "-L", "-u", &user])?.ok)
         } else {
@@ -255,6 +282,7 @@ impl Sharing {
             "user": user,
             "has_password": has_password,
             "units": {"smbd": smbd.json(), "wsdd": wsdd.json()},
+            "mdns": {"installed": avahi, "advertised": advertised},
             "password_protected":
                 include.as_ref().map(|i| i.get("usershare allow guests").map(String::as_str) == Some("no")),
             "include": include,
@@ -373,6 +401,34 @@ impl Sharing {
         Ok(())
     }
 
+    /// `(daemon installed, our announcement in place)`.
+    fn avahi_state(&self) -> Result<(bool, bool)> {
+        let installed = self.cfg.path(AVAHI_DIR).is_dir();
+        let ours = self.read(AVAHI_SMB)?.is_some_and(|t| t.contains(AVAHI_MARK));
+        Ok((installed, ours))
+    }
+
+    /// Announce the file server on the local network while it runs, and stop when it stops. The
+    /// mDNS daemon watches its folder, so nothing needs a restart. A file of the same name that
+    /// somebody else wrote stays as it is; without the daemon there is nothing to do.
+    fn advertise(&self, on: bool) -> Result<()> {
+        let (installed, ours) = self.avahi_state()?;
+        if on {
+            if !installed {
+                return Ok(());
+            }
+            if self.read(AVAHI_SMB)?.is_some_and(|t| !t.contains(AVAHI_MARK)) {
+                return Ok(());
+            }
+            return self.write(AVAHI_SMB, &avahi_smb_text());
+        }
+        if !ours {
+            return Ok(());
+        }
+        std::fs::remove_file(self.cfg.path(AVAHI_SMB))
+            .map_err(|e| HelperError::failed(format!("{AVAHI_SMB} was not removed: {e}")))
+    }
+
     fn set_protected(&self, on: bool) -> Result<()> {
         self.packaged_setup()?;
         let old = self.read(INCLUDE)?.ok_or_else(|| {
@@ -427,7 +483,12 @@ impl Service for Sharing {
                 if on {
                     s.check_private()?;
                 }
-                s.switch(SMBD, on)
+                s.switch(SMBD, on)?;
+                s.advertise(on).map_err(|mut e| {
+                    let state = if on { "on" } else { "off" };
+                    e.message = format!("File sharing is {state}, but the network announcement was not updated: {}", e.message);
+                    e
+                })
             }),
             "SetDiscovery" => switch(|s, on| {
                 s.packaged_setup()?;
@@ -533,6 +594,61 @@ mod tests {
         b.call("SetDiscovery", &(true,)).unwrap();
         b.call("SetFileSharing", &(false,)).unwrap();
         assert_eq!(b.json("GetState", &())["units"]["smbd"]["active"], false);
+    }
+
+    #[test]
+    fn file_sharing_is_announced_on_the_local_network_while_it_is_on() {
+        let r = root("sh-mdns");
+        r.write(&format!("{AVAHI_DIR}/other.service"), "<service-group/>\n");
+        let b = bench(&r, system(true), true);
+        assert_eq!(b.json("GetState", &())["mdns"], json!({"installed": true, "advertised": false}));
+        b.call("SetFileSharing", &(true,)).unwrap();
+        let t = r.read(AVAHI_SMB);
+        assert!(t.starts_with("<?xml version=\"1.0\" standalone='no'?>\n<!DOCTYPE service-group SYSTEM \"avahi-service.dtd\">\n"), "{t}");
+        assert!(t.contains(AVAHI_MARK));
+        assert!(t.contains("  <name replace-wildcards=\"yes\">%h</name>\n"), "{t}");
+        assert!(t.contains("    <type>_smb._tcp</type>\n    <port>445</port>\n"), "{t}");
+        assert!(t.trim_end().ends_with("</service-group>"));
+        assert_eq!(b.json("GetState", &())["mdns"], json!({"installed": true, "advertised": true}));
+        // On again: same file, no error.
+        b.call("SetFileSharing", &(true,)).unwrap();
+        assert_eq!(r.read(AVAHI_SMB), t);
+        b.call("SetFileSharing", &(false,)).unwrap();
+        assert!(!r.path(AVAHI_SMB).exists());
+        assert_eq!(r.read(&format!("{AVAHI_DIR}/other.service")), "<service-group/>\n");
+        assert_eq!(b.json("GetState", &())["mdns"], json!({"installed": true, "advertised": false}));
+        // Off twice is fine too.
+        b.call("SetFileSharing", &(false,)).unwrap();
+    }
+
+    #[test]
+    fn the_announcement_needs_the_mdns_daemon_and_never_takes_over_a_foreign_file() {
+        let r = root("sh-mdns-none");
+        let b = bench(&r, system(true), true);
+        b.call("SetFileSharing", &(true,)).unwrap();
+        assert!(!r.path(AVAHI_DIR).exists(), "no daemon: no folder made for it");
+        assert_eq!(b.json("GetState", &())["mdns"], json!({"installed": false, "advertised": false}));
+        b.call("SetFileSharing", &(false,)).unwrap();
+
+        let r = root("sh-mdns-foreign");
+        let mine = "<service-group><name>by hand</name></service-group>\n";
+        r.write(AVAHI_SMB, mine);
+        let b = bench(&r, system(true), true);
+        b.call("SetFileSharing", &(true,)).unwrap();
+        assert_eq!(r.read(AVAHI_SMB), mine);
+        b.call("SetFileSharing", &(false,)).unwrap();
+        assert_eq!(r.read(AVAHI_SMB), mine);
+        assert_eq!(b.json("GetState", &())["mdns"]["advertised"], false);
+    }
+
+    #[test]
+    fn no_announcement_when_sharing_is_refused() {
+        let r = root("sh-mdns-refused");
+        r.write(&format!("{AVAHI_DIR}/.keep"), "");
+        // Not packaged and no settings file: the private-network check refuses.
+        let b = bench(&r, system(true), false);
+        assert_eq!(b.error("SetFileSharing", &(true,)), "Failed");
+        assert!(!r.path(AVAHI_SMB).exists());
     }
 
     #[test]

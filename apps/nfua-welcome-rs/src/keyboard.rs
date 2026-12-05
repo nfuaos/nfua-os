@@ -1,6 +1,7 @@
 //! Step 1: keyboard layouts, switch key, autostart switcher detection, and `org.freedesktop.locale1`.
 //!
-//! Mirrors `nfua_welcome/keyboard.py` and `nfua_welcome/locale1.py`.
+//! The layouts are kept in `~/.config/nfua/session/keyboard.json`; `nfua-sessiond` sets them at every
+//! sign-in and switches on the release of Ctrl+Shift / Alt+Shift itself (no XKB `grp:` option then).
 
 use crate::safety::{self, Refused};
 use serde::{Deserialize, Serialize};
@@ -15,23 +16,21 @@ use zbus::proxy::MethodFlags;
 
 pub const RULES: &str = "/usr/share/X11/xkb/rules/evdev.lst";
 pub const SYSTEM_KEYBOARD: &str = "/etc/default/keyboard";
-pub const CHANNEL: &str = "keyboard-layout";
-pub const P_DISABLE: &str = "/Default/XkbDisable";
-pub const P_LAYOUT: &str = "/Default/XkbLayout";
-pub const P_VARIANT: &str = "/Default/XkbVariant";
-pub const P_GROUP: &str = "/Default/XkbOptions/Group";
-pub const P_COMPOSE: &str = "/Default/XkbOptions/Compose";
+pub const CTRL_SHIFT_RELEASE: &str = "ctrl_shift_release";
+pub const ALT_SHIFT_RELEASE: &str = "alt_shift_release";
 
 pub const KEEP: &str = "keep";
 pub const NONE: &str = "none";
 
+/// Switch keys offered, the recommended one first. The `*_release` ones are done by the session on
+/// key release, so Ctrl+Shift+<key> shortcuts of programs keep working.
 pub const SWITCH_KEYS: &[(&str, &str)] = &[
-    ("grp:alt_shift_toggle", "Alt+Shift"),
-    ("grp:ctrl_shift_toggle", "Ctrl+Shift"),
-    ("grp:win_space_toggle", "Super+Space"),
+    (CTRL_SHIFT_RELEASE, "Ctrl+Shift (on release)"),
+    (ALT_SHIFT_RELEASE, "Alt+Shift (on release)"),
+    ("grp:win_space_toggle", "Win+Space"),
     ("grp:caps_toggle", "Caps Lock"),
-    ("grp:shifts_toggle", "Both Shift keys together"),
-    ("grp:alt_space_toggle", "Alt+Space"),
+    ("grp:alt_shift_toggle", "Alt+Shift (XKB)"),
+    ("grp:ctrl_shift_toggle", "Ctrl+Shift (XKB)"),
 ];
 
 pub const KNOWN_SWITCHERS: &[&str] = &[
@@ -89,11 +88,32 @@ pub struct OtherTool {
     pub pid: Option<u32>,
 }
 
+/// `~/.config/nfua/session/keyboard.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedKeyboard {
+    #[serde(default)]
+    pub layouts: Vec<String>,
+    #[serde(default)]
+    pub variants: Vec<String>,
+    /// Missing in the file means the session's default, Ctrl+Shift on release.
+    #[serde(default = "default_switch")]
+    pub switch: String,
+    /// Missing: the session keeps the options the X server has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
+    #[serde(default)]
+    pub model: String,
+}
+
+fn default_switch() -> String {
+    CTRL_SHIFT_RELEASE.to_string()
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KeyboardState {
     pub session: SessionXkb,
-    pub xfconf: HashMap<String, String>,
-    pub xfce_manages: bool,
+    /// keyboard.json, when there is one.
+    pub saved: Option<SavedKeyboard>,
     pub system: SystemXkb,
     pub switch: String,
     pub others: Vec<OtherTool>,
@@ -116,6 +136,18 @@ pub struct PlanStep {
     pub dbus: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
+    /// Write this as keyboard.json (atomically) instead of running a program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save: Option<Value>,
+    /// A failure is only noted (the session may not be running).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub best_effort: bool,
+}
+
+impl PlanStep {
+    fn run(what: String, argv: Vec<String>) -> Self {
+        Self { what, argv, dbus: None, args: None, save: None, best_effort: false }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +159,34 @@ pub struct KeyboardPlan {
     pub layouts: Vec<String>,
     pub variants: Vec<String>,
     pub system: bool,
+}
+
+/// `~/.config/nfua/session/keyboard.json`.
+pub fn keyboard_json_path() -> PathBuf {
+    nfua_common_rs::paths::xdg_base(nfua_common_rs::paths::XdgKind::Config)
+        .join(nfua_common_rs::paths::ROOT)
+        .join("session")
+        .join("keyboard.json")
+}
+
+/// keyboard.json, `None` when missing or unreadable.
+pub fn saved_now(path_override: Option<&Path>) -> Option<SavedKeyboard> {
+    let p = path_override.map(Path::to_path_buf).unwrap_or_else(keyboard_json_path);
+    let text = fs::read_to_string(p).ok()?;
+    let mut k: SavedKeyboard = serde_json::from_str(&text).ok()?;
+    k.layouts.retain(|l| !l.trim().is_empty());
+    k.variants.resize(k.layouts.len(), String::new());
+    Some(k)
+}
+
+/// The XKB option the sign-in screen uses for a switch value (it has no release switch).
+pub fn system_switch_option(sw: &str) -> String {
+    match sw {
+        CTRL_SHIFT_RELEASE => "grp:ctrl_shift_toggle".to_string(),
+        ALT_SHIFT_RELEASE => "grp:alt_shift_toggle".to_string(),
+        s if s.starts_with("grp:") => s.to_string(),
+        _ => String::new(),
+    }
 }
 
 pub fn rules_path() -> PathBuf {
@@ -259,30 +319,15 @@ pub fn layout_name(lay: &str, var: &str, cat: &XkbCatalog) -> String {
 }
 
 pub fn switch_label(opt: &str) -> String {
+    if opt.is_empty() || opt == NONE {
+        return "none".to_string();
+    }
     for &(k, n) in SWITCH_KEYS {
         if k == opt {
             return n.to_string();
         }
     }
     opt.to_string()
-}
-
-pub fn xfconf_now() -> HashMap<String, String> {
-    let mut props = HashMap::new();
-    let Ok(r) = safety::run(&["xfconf-query", "-c", CHANNEL, "-lv"], 5, true) else {
-        return props;
-    };
-    if r.code != 0 {
-        return props;
-    }
-    for line in r.stdout.lines() {
-        if line.starts_with('/') {
-            if let Some((k, v)) = line.split_once(' ') {
-                props.insert(k.trim().to_string(), v.trim().to_string());
-            }
-        }
-    }
-    props
 }
 
 pub fn session_now() -> SessionXkb {
@@ -374,16 +419,36 @@ pub fn system_default(path_override: Option<&Path>) -> SystemXkb {
     }
 }
 
+/// The layouts to start from: the saved ones, else those in use now, else the system default.
 pub fn start_layouts(st: &KeyboardState) -> (Vec<String>, Vec<String>) {
-    if !st.xfce_manages && !st.system.layouts.is_empty() {
-        return (st.system.layouts.clone(), st.system.variants.clone());
+    let pick = |lays: &[String], vars: &[String]| {
+        let mut vars = vars.to_vec();
+        vars.resize(lays.len(), String::new());
+        (lays.to_vec(), vars)
+    };
+    if let Some(k) = st.saved.as_ref().filter(|k| !k.layouts.is_empty()) {
+        return pick(&k.layouts, &k.variants);
     }
-    if !st.session.layouts.is_empty() {
-        let mut vars = st.session.variants.clone();
-        vars.resize(st.session.layouts.len(), String::new());
-        return (st.session.layouts.clone(), vars);
+    if st.session.layouts.iter().any(|l| !l.is_empty()) {
+        return pick(&st.session.layouts, &st.session.variants);
+    }
+    if !st.system.layouts.is_empty() {
+        return pick(&st.system.layouts, &st.system.variants);
     }
     (vec!["us".to_string()], vec![String::new()])
+}
+
+/// The switch in force: keyboard.json's, else a live `grp:` option, else the session's default.
+pub fn current_switch(saved: Option<&SavedKeyboard>, session: &SessionXkb) -> String {
+    if let Some(k) = saved {
+        return k.switch.trim().to_string();
+    }
+    session
+        .options
+        .iter()
+        .find(|o| o.starts_with("grp:"))
+        .cloned()
+        .unwrap_or_else(default_switch)
 }
 
 fn desktop_keys(path: &Path) -> HashMap<String, String> {
@@ -585,18 +650,9 @@ pub fn switchers() -> Vec<OtherTool> {
 
 pub fn now() -> KeyboardState {
     let s = session_now();
-    let x = xfconf_now();
+    let saved = saved_now(None);
     let sw = switchers();
-    let grp = s
-        .options
-        .iter()
-        .find(|o| o.starts_with("grp:"))
-        .cloned()
-        .unwrap_or_default();
-    let xfce_manages = !x.is_empty()
-        && x.get(P_DISABLE)
-            .map(|v| !v.eq_ignore_ascii_case("true"))
-            .unwrap_or(true);
+    let grp = current_switch(saved.as_ref(), &s);
     let other_switcher: Vec<OtherTool> = sw
         .iter()
         .filter(|o| o.kind == "switcher")
@@ -604,8 +660,7 @@ pub fn now() -> KeyboardState {
         .collect();
     KeyboardState {
         session: s,
-        xfconf: x,
-        xfce_manages,
+        saved,
         system: system_default(None),
         switch: grp,
         others: sw,
@@ -621,7 +676,7 @@ fn is_valid_layout_token(v: &str) -> bool {
 }
 
 fn is_valid_switch_opt(v: &str) -> bool {
-    if v == KEEP || v == NONE {
+    if matches!(v, KEEP | NONE | CTRL_SHIFT_RELEASE | ALT_SHIFT_RELEASE) {
         return true;
     }
     let Some(rest) = v.strip_prefix("grp:") else {
@@ -682,13 +737,12 @@ pub fn plan(choice: &KeyboardChoice, state_opt: Option<&KeyboardState>) -> Resul
         }
     };
     let s = &st.session;
-    let x = &st.xfconf;
     let mut notes = Vec::new();
     let mut red = Vec::new();
     let mut steps = Vec::new();
 
-    let current_grp = st.switch.clone();
-    let grp = if !st.other_switcher.is_empty() {
+    let current = st.switch.clone();
+    let switch = if !st.other_switcher.is_empty() {
         if c.switch != KEEP {
             let names = st
                 .other_switcher
@@ -700,16 +754,17 @@ pub fn plan(choice: &KeyboardChoice, state_opt: Option<&KeyboardState>) -> Resul
                 "The switch key is left alone: {names} already switches layouts."
             ));
         }
-        current_grp
+        current
     } else if c.switch == KEEP {
-        current_grp
+        current
     } else if c.switch == NONE {
         String::new()
     } else {
         c.switch.clone()
     };
+    let grp = if switch.starts_with("grp:") { switch.clone() } else { String::new() };
 
-    if c.layouts.len() > 1 && grp.is_empty() && st.other_switcher.is_empty() {
+    if c.layouts.len() > 1 && switch.is_empty() && st.other_switcher.is_empty() {
         notes.push(
             "No switch key: the layouts can only be changed from the taskbar's layout button."
                 .to_string(),
@@ -718,110 +773,47 @@ pub fn plan(choice: &KeyboardChoice, state_opt: Option<&KeyboardState>) -> Resul
 
     let lay = c.layouts.join(",");
     let var = c.variants.join(",");
+    let model = st.saved.as_ref().map(|k| k.model.clone()).unwrap_or_default();
 
-    let xset = |prop: &str, kind: &str, value: &str| -> Vec<String> {
-        if x.contains_key(prop) {
-            vec![
-                "xfconf-query".into(),
-                "-c".into(),
-                CHANNEL.into(),
-                "-p".into(),
-                prop.into(),
-                "-s".into(),
-                value.into(),
-            ]
-        } else {
-            vec![
-                "xfconf-query".into(),
-                "-c".into(),
-                CHANNEL.into(),
-                "-p".into(),
-                prop.into(),
-                "-n".into(),
-                "-t".into(),
-                kind.into(),
-                "-s".into(),
-                value.into(),
-            ]
-        }
+    // keyboard.json: the session sets it at every sign-in. Saved options stay; without any, the
+    // session keeps what the X server has.
+    let saved = SavedKeyboard {
+        layouts: c.layouts.clone(),
+        variants: c.variants.clone(),
+        switch: switch.clone(),
+        options: st.saved.as_ref().and_then(|k| k.options.clone()),
+        model: model.clone(),
     };
-
-    let takeover = !st.xfce_manages;
-    if takeover {
-        steps.push(PlanStep {
-            what: "Let the desktop settings keep the keyboard layouts".to_string(),
-            argv: xset(P_DISABLE, "bool", "false"),
-            dbus: None,
-            args: None,
-        });
-    }
+    let variants_text = if c.variants.iter().all(|v| v.is_empty()) {
+        "the standard ones".to_string()
+    } else {
+        c.variants
+            .iter()
+            .map(|v| if v.is_empty() { "standard" } else { v.as_str() })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     steps.push(PlanStep {
-        what: format!("Layouts for every sign-in: {lay}"),
-        argv: xset(P_LAYOUT, "string", &lay),
+        what: format!(
+            "Layouts for every sign-in: {lay} (variants: {variants_text}; switch key: {})",
+            switch_label(&switch)
+        ),
+        argv: Vec::new(),
         dbus: None,
         args: None,
+        save: serde_json::to_value(&saved).ok(),
+        best_effort: false,
     });
-    steps.push(PlanStep {
-        what: if c.variants.iter().all(|v| v.is_empty()) {
-            "Layout variants: the standard ones".to_string()
-        } else {
-            let shown: Vec<&str> = c
-                .variants
-                .iter()
-                .map(|v| if v.is_empty() { "standard" } else { v.as_str() })
-                .collect();
-            format!("Layout variants: {}", shown.join(", "))
-        },
-        argv: xset(P_VARIANT, "string", &var),
-        dbus: None,
-        args: None,
-    });
-    if !grp.is_empty() || x.contains_key(P_GROUP) {
-        let lbl = if grp.is_empty() {
-            "none".to_string()
-        } else {
-            switch_label(&grp)
-        };
-        steps.push(PlanStep {
-            what: format!("Switch key: {lbl}"),
-            argv: xset(P_GROUP, "string", &grp),
-            dbus: None,
-            args: None,
-        });
-    }
 
-    let others: Vec<String> = s
-        .options
-        .iter()
-        .filter(|o| !o.starts_with("grp:"))
-        .cloned()
-        .collect();
-    let compose: Vec<&String> = others.iter().filter(|o| o.starts_with("compose:")).collect();
-    if takeover && !compose.is_empty() && !x.contains_key(P_COMPOSE) {
-        steps.push(PlanStep {
-            what: "Keep the Compose key".to_string(),
-            argv: xset(P_COMPOSE, "string", compose[0]),
-            dbus: None,
-            args: None,
-        });
-    }
-    let dropped: Vec<&str> = others
-        .iter()
-        .filter(|o| !o.starts_with("compose:"))
-        .map(String::as_str)
-        .collect();
-    if takeover && !dropped.is_empty() {
-        red.push(format!(
-            "The desktop settings keep only the switch key and the Compose key. From the next sign-in \
-             these keyboard options are no longer set: {}.",
-            dropped.join(", ")
-        ));
-    }
-
+    let others: Vec<String> = match &saved.options {
+        Some(list) => list.iter().filter(|o| !o.starts_with("grp:")).cloned().collect(),
+        None => s.options.iter().filter(|o| !o.starts_with("grp:")).cloned().collect(),
+    };
     let mut live: Vec<String> = vec!["setxkbmap".into()];
-    if !s.model.is_empty() {
+    let live_model = if model.is_empty() { s.model.clone() } else { model };
+    if !live_model.is_empty() {
         live.push("-model".into());
-        live.push(s.model.clone());
+        live.push(live_model.clone());
     }
     live.extend([
         "-layout".into(),
@@ -839,20 +831,22 @@ pub fn plan(choice: &KeyboardChoice, state_opt: Option<&KeyboardState>) -> Resul
         live.push("-option".into());
         live.push(opts.join(","));
     }
+    steps.push(PlanStep::run("Use the layouts now, in this session".to_string(), live));
     steps.push(PlanStep {
-        what: "Use the layouts now, in this session".to_string(),
-        argv: live,
-        dbus: None,
-        args: None,
+        best_effort: true,
+        ..PlanStep::run(
+            "Tell the session about the new switch key".to_string(),
+            vec!["nfua-sessiond".into(), "--reload-keyboard".into()],
+        )
     });
 
     if c.system {
-        let model = if s.model.is_empty() {
+        let model = if live_model.is_empty() {
             "pc105".to_string()
         } else {
-            s.model.clone()
+            live_model
         };
-        let args = vec![lay, model, var, grp.clone()];
+        let args = vec![lay, model, var, system_switch_option(&switch)];
         let mut argv = vec![
             "org.freedesktop.locale1".to_string(),
             "SetX11Keyboard".to_string(),
@@ -864,6 +858,8 @@ pub fn plan(choice: &KeyboardChoice, state_opt: Option<&KeyboardState>) -> Resul
             argv,
             dbus: Some("locale1.SetX11Keyboard".to_string()),
             args: Some(args),
+            save: None,
+            best_effort: false,
         });
         red.push(
             "The system default changes the keyboard of the sign-in screen and of every new user on \
@@ -889,7 +885,7 @@ pub fn plan(choice: &KeyboardChoice, state_opt: Option<&KeyboardState>) -> Resul
         steps,
         notes,
         red,
-        switch: grp,
+        switch,
         layouts: c.layouts,
         variants: c.variants,
         system: c.system,
@@ -1024,9 +1020,21 @@ where
     let mut done: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
     let mut sys_kind: Option<String> = None;
+    let mut notes: Vec<String> = Vec::new();
 
     for st in &p.steps {
         on_step(&st.what);
+        if let Some(doc) = &st.save {
+            let path = keyboard_json_path();
+            match write_saved(&path, doc) {
+                Ok(()) => done.push(st.what.clone()),
+                Err(e) => {
+                    ok = false;
+                    failed.push(json!({ "what": st.what, "error": format!("{}: {e}", path.display()) }));
+                }
+            }
+            continue;
+        }
         if st.dbus.as_deref() == Some("locale1.SetX11Keyboard") {
             let args = st.args.as_deref().unwrap_or(&[]);
             let lay = args.first().map(String::as_str).unwrap_or("");
@@ -1051,6 +1059,14 @@ where
             continue;
         }
         let argv_ref: Vec<&str> = st.argv.iter().map(String::as_str).collect();
+        if st.best_effort {
+            match safety::run(&argv_ref, 5, false) {
+                Ok(r) if r.code == 0 => done.push(st.what.clone()),
+                // Without a running session the file is read at the next sign-in.
+                _ => notes.push("The session was not told; the switch key works from the next sign-in.".to_string()),
+            }
+            continue;
+        }
         match safety::run(&argv_ref, 20, false) {
             Ok(r) if r.code == 0 => done.push(st.what.clone()),
             Ok(r) => {
@@ -1076,8 +1092,17 @@ where
         "done": done,
         "failed": failed,
     });
+    if !notes.is_empty() {
+        out["notes"] = json!(notes);
+    }
     if let Some(sk) = sys_kind {
         out["system"] = json!(sk);
     }
     Ok(out)
+}
+
+/// Write keyboard.json in one step (a reader sees the old or the new contents, never half).
+fn write_saved(path: &Path, doc: &Value) -> std::io::Result<()> {
+    let text = serde_json::to_string_pretty(doc).map_err(std::io::Error::other)?;
+    nfua_common_rs::config::atomic_write_text(path, &format!("{text}\n"))
 }

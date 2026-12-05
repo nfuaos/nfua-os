@@ -13,10 +13,12 @@ use crate::gpu::{self, GpuStatus};
 use crate::keyboard::{self, KeyboardChoice, KeyboardState, XkbCatalog};
 use crate::marker;
 use crate::network::{self, NetworkState};
+use crate::os_update::{self, OsUpdateChoice, UpdateCheck};
 use crate::restore::{self, RestoreState};
 use crate::safety::{self, APP, DISPLAY_NAME, OS_NAME};
 use crate::starter::{self, BrowserChoice, StarterState};
 use crate::studio::{self, LookChoice, LookState, WallpaperInfo};
+use crate::system_setup::{self, DisplayChoice, PowerChoice, SystemChoice, SystemState};
 
 use nfua_common_rs::cli::{self, KeyTable};
 use nfua_common_rs::dialogs::{self, ConfirmOpts};
@@ -62,11 +64,19 @@ const MOD_SUPER: u16 = 1 << 6;
 const STEPS: &[(&str, &str)] = &[
     ("network", "Internet"),
     ("keyboard", "Keyboard"),
+    ("system", "Display & Power"),
     ("look", "Look & Style"),
-    ("extras", "Apps & Extras"),
+    ("extras", "Apps & Update"),
 ];
-const IDX_WORKING: usize = 4;
-const IDX_DONE: usize = 5;
+const IDX_NET: usize = 0;
+const IDX_KB: usize = 1;
+const IDX_SYS: usize = 2;
+const IDX_LOOK: usize = 3;
+const IDX_EXTRAS: usize = 4;
+const IDX_WORKING: usize = 5;
+const IDX_DONE: usize = 6;
+/// Pages incl. Working and Done (per-page scroll offsets).
+const PAGES: usize = IDX_DONE + 1;
 
 struct FlagshipTool {
     id: &'static str,
@@ -235,6 +245,8 @@ enum BgMsg {
     RestoreLoaded(RestoreState),
     RestoreCreated(Value),
     GpuLoaded(GpuStatus),
+    SysLoaded(SystemState),
+    UpdChecked(UpdateCheck),
     PlanReady(Vec<String>),
     WorkNote(String),
     Finished(Value),
@@ -289,6 +301,16 @@ enum HitAction {
     ExToggleApp(String),
     ExToggleExtra(String),
     ExOpenImport,
+    SysPickMaxRate,
+    SysCombo(SysCombo),
+    SysComboItem(usize),
+    SysScale(u32),
+    SysPreset(String),
+    SysScroll(u32),
+    SysCursor(u32),
+    SysNumlock,
+    SysTestSound,
+    UpdToggle,
     DoneOpenEntry(String, String),
     DoneOpenTool(String),
     DoneCreateRestore,
@@ -301,6 +323,16 @@ enum HitAction {
     BodyScrollbar,
     KbListScrollbar,
     ModalScrollbar,
+}
+
+/// Dropdowns of the Display & Power page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SysCombo {
+    Rate,
+    ScreenOff,
+    Sleep,
+    Lock,
+    Sink,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +403,29 @@ struct WizardState {
     kb_note_open: bool,
     kb_note_text: String,
 
+    // Display & Power (`None` = left as it is / not touched yet)
+    sys_state: Option<SystemState>,
+    sys_rate: Option<f64>,
+    sys_scale: Option<u32>,
+    /// Preset id; `None` until the state is loaded (then the auto preset for this PC).
+    sys_preset: Option<String>,
+    sys_screen_off: u32,
+    sys_sleep: u32,
+    sys_lock: String,
+    sys_scroll: Option<u32>,
+    sys_cursor: Option<u32>,
+    sys_numlock: Option<bool>,
+    sys_sink: Option<String>,
+    sys_combo: Option<SysCombo>,
+    sys_combo_rect: Rect,
+    sys_note: Option<(String, String)>,
+
+    // NFUA OS update card
+    upd_check: Option<UpdateCheck>,
+    /// Start a check at the next loop pass (set when the network comes up).
+    upd_request: bool,
+    upd_enabled: bool,
+
     // Look & Style
     look_state: Option<LookState>,
     chosen_ui_style: Option<String>,
@@ -425,10 +480,11 @@ struct WizardState {
     ready_look: bool,
     ready_extras: bool,
     ready_gpu: bool,
+    ready_sys: bool,
 
     // Scroll & interaction
-    body_scroll: [i32; 6],
-    body_max_scroll: [i32; 6],
+    body_scroll: [i32; PAGES],
+    body_max_scroll: [i32; PAGES],
     body_clip: Rect,
     body_scrollbar: Option<VScrollbar>,
     modal_scrollbar: Option<VScrollbar>,
@@ -500,6 +556,25 @@ impl WizardState {
             kb_note_open: false,
             kb_note_text: String::new(),
 
+            sys_state: None,
+            sys_rate: None,
+            sys_scale: None,
+            sys_preset: None,
+            sys_screen_off: 10,
+            sys_sleep: 30,
+            sys_lock: "sleep".to_string(),
+            sys_scroll: None,
+            sys_cursor: None,
+            sys_numlock: None,
+            sys_sink: None,
+            sys_combo: None,
+            sys_combo_rect: Rect::default(),
+            sys_note: None,
+
+            upd_check: None,
+            upd_request: false,
+            upd_enabled: true,
+
             look_state: None,
             chosen_ui_style: None,
             ui_style_note: None,
@@ -548,9 +623,10 @@ impl WizardState {
             ready_look: false,
             ready_extras: false,
             ready_gpu: false,
+            ready_sys: false,
 
-            body_scroll: [0; 6],
-            body_max_scroll: [0; 6],
+            body_scroll: [0; PAGES],
+            body_max_scroll: [0; PAGES],
             body_clip: Rect::default(),
             body_scrollbar: None,
             modal_scrollbar: None,
@@ -569,7 +645,97 @@ impl WizardState {
     }
 
     fn all_ready(&self) -> bool {
-        self.ready_net && self.ready_kb && self.ready_look && self.ready_extras && self.ready_gpu
+        self.ready_net && self.ready_kb && self.ready_look && self.ready_extras && self.ready_gpu && self.ready_sys
+    }
+
+    /// Close every dropdown (a click elsewhere, Esc, Tab, a scrollbar press).
+    fn close_combos(&mut self) {
+        self.kb_combo_open = false;
+        self.sys_combo = None;
+    }
+
+    fn sys_preset_id(&self) -> &str {
+        if let Some(ref p) = self.sys_preset {
+            return p.as_str();
+        }
+        system_setup::auto_preset(self.sys_state.as_ref().is_some_and(|s| s.laptop))
+    }
+
+    fn sys_power_choice(&self) -> PowerChoice {
+        let mut pc = PowerChoice::preset(self.sys_preset_id());
+        if pc.preset == "custom" {
+            pc.screen_off = self.sys_screen_off;
+            pc.sleep = self.sys_sleep;
+            pc.lock = self.sys_lock.clone();
+        }
+        pc
+    }
+
+    fn sys_scale_now(&self) -> u32 {
+        self.sys_scale
+            .or_else(|| self.sys_state.as_ref().map(|s| s.scale_percent))
+            .unwrap_or(100)
+    }
+
+    /// The cursor size (24/32/48) shown as picked: the user's pick, else the saved one.
+    fn sys_cursor_now(&self) -> Option<u32> {
+        self.sys_cursor.or_else(|| {
+            let st = self.sys_state.as_ref()?;
+            system_setup::cursor_logical_from(st.cursor_size, st.scale_percent)
+        })
+    }
+
+    fn sys_sink_now(&self) -> Option<String> {
+        self.sys_sink
+            .clone()
+            .or_else(|| self.sys_state.as_ref().and_then(|s| s.default_sink.clone()))
+    }
+
+    /// Step 3: only what differs from the machine now (power always: the Day-1 preset).
+    fn system_choice(&self) -> Option<SystemChoice> {
+        if self.skipped.contains("system") {
+            return None;
+        }
+        let st = self.sys_state.as_ref()?;
+        let mut c = SystemChoice::default();
+        if let (Some(r), Some(d)) = (self.sys_rate, st.display.as_ref()) {
+            if (r - d.rate).abs() > 0.01 {
+                c.display = Some(DisplayChoice {
+                    output: d.output.clone(),
+                    width: d.width,
+                    height: d.height,
+                    rate: r,
+                });
+            }
+        }
+        c.scale = self.sys_scale.filter(|s| *s != st.scale_percent);
+        c.power = Some(self.sys_power_choice());
+        c.scroll_lines = self.sys_scroll.filter(|n| *n != st.scroll_lines);
+        c.cursor_size = self.sys_cursor.filter(|n| {
+            system_setup::cursor_logical_from(st.cursor_size, st.scale_percent) != Some(*n)
+        });
+        // A scale change moves the pixel size of the pointer too: keep the picked size.
+        if c.cursor_size.is_none() && c.scale.is_some() {
+            c.cursor_size = system_setup::cursor_logical_from(st.cursor_size, st.scale_percent);
+        }
+        c.numlock = self.sys_numlock.filter(|n| *n != st.numlock);
+        c.audio_sink = self
+            .sys_sink
+            .clone()
+            .filter(|s| st.default_sink.as_deref() != Some(s.as_str()));
+        Some(c)
+    }
+
+    fn os_update_choice(&self) -> Option<OsUpdateChoice> {
+        if self.skipped.contains("extras") || !self.upd_enabled {
+            return None;
+        }
+        match self.upd_check {
+            Some(UpdateCheck::Available { ref items, .. }) => Some(OsUpdateChoice {
+                packages: items.iter().map(|i| i.package.clone()).collect(),
+            }),
+            _ => None,
+        }
     }
 
     fn palette(&self) -> Palette {
@@ -707,7 +873,12 @@ impl WizardState {
         };
         let lays: Vec<String> = self.kb_active.iter().map(|(l, _)| l.clone()).collect();
         let vars: Vec<String> = self.kb_active.iter().map(|(_, v)| v.clone()).collect();
-        let same = lays == st.session.layouts && vars == st.session.variants;
+        // Unchanged only when keyboard.json already holds them: layouts in use but never saved would be
+        // gone after the next restart.
+        let same = st
+            .saved
+            .as_ref()
+            .is_some_and(|k| k.layouts == lays && k.variants == vars);
         if same && sw == keyboard::KEEP && !self.kb_system {
             return None;
         }
@@ -741,9 +912,10 @@ impl WizardState {
             if self.chosen_accent_surfaces != st_ref.accent_surfaces {
                 c.accent_surfaces = Some(self.chosen_accent_surfaces);
             }
-            if let Some(ref wp) = self.chosen_wallpaper {
-                c.wallpaper = Some(wp.clone());
-            }
+        }
+        // The picture is written straight into the desktop config: no NFUA Studio needed.
+        if let Some(ref wp) = self.chosen_wallpaper {
+            c.wallpaper = Some(wp.clone());
         }
         if let Some(ref us) = self.chosen_ui_style {
             let cur_us = st
@@ -838,6 +1010,8 @@ impl WizardState {
             extras: self.ex_choice(),
             apps: self.apps_choice(),
             browser: self.browser_choice(),
+            system: self.system_choice(),
+            os_update: self.os_update_choice(),
         }
     }
 
@@ -897,7 +1071,7 @@ impl WizardState {
     }
 
     fn first_step_idx(&self) -> usize {
-        if self.net_auto_skipped { 1 } else { 0 }
+        if self.net_auto_skipped { IDX_KB } else { IDX_NET }
     }
 
     fn status_json(&self) -> Value {
@@ -933,6 +1107,7 @@ impl WizardState {
                 "look": self.ready_look,
                 "extras": self.ready_extras,
                 "gpu": self.ready_gpu,
+                "system": self.ready_sys,
             },
             "skipped": skipped,
             "marker": marker::read(),
@@ -974,6 +1149,17 @@ impl WizardState {
             "ui_style": self.current_ui_style_id(),
             "live_wallpaper": self.current_live_wallpaper_id(),
             "tool_last": self.done_tool_last,
+            "system": {
+                "laptop": self.sys_state.as_ref().map(|s| s.laptop),
+                "display": self.sys_state.as_ref().and_then(|s| s.display.as_ref()).map(system_setup::display_line),
+                "preset": self.sys_preset_id(),
+                "choice": self.system_choice(),
+            },
+            "os_update": {
+                "check": self.upd_check,
+                "enabled": self.upd_enabled,
+                "choice": self.os_update_choice(),
+            },
         })
     }
 
@@ -987,13 +1173,17 @@ impl WizardState {
                 }
                 self.net_state = Some(st);
                 self.ready_net = true;
+                // The update check needs the network: start it unless known offline.
+                if online != Some(false) && self.upd_check.is_none() {
+                    self.upd_request = true;
+                }
                 if !self.net_checked_once {
                     self.net_checked_once = true;
                     if !self.net_user_opened && (online == Some(true) || !avail) {
                         self.net_auto_skipped = true;
                         self.skipped.insert("network".to_string());
-                        if self.step == 0 {
-                            self.step = 1;
+                        if self.step == IDX_NET {
+                            self.step = IDX_KB;
                         }
                     }
                 }
@@ -1013,6 +1203,13 @@ impl WizardState {
                 self.net_busy = false;
                 self.net_pass.clear();
                 let ok = conn.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                let settled = matches!(
+                    self.upd_check,
+                    Some(UpdateCheck::Checking | UpdateCheck::Available { .. } | UpdateCheck::UpToDate { .. } | UpdateCheck::NotInstalled)
+                );
+                if ok && !settled {
+                    self.upd_request = true;
+                }
                 if ok {
                     let ssid = conn.get("ssid").and_then(|v| v.as_str()).unwrap_or("");
                     self.net_note = Some((format!("Connected to {ssid}."), "good".into()));
@@ -1130,6 +1327,16 @@ impl WizardState {
                 self.gpu_state = Some(st);
                 self.ready_gpu = true;
             }
+            BgMsg::SysLoaded(st) => {
+                if self.sys_lock.is_empty() {
+                    self.sys_lock = "sleep".into();
+                }
+                self.sys_state = Some(st);
+                self.ready_sys = true;
+            }
+            BgMsg::UpdChecked(chk) => {
+                self.upd_check = Some(chk);
+            }
             BgMsg::PlanReady(lines) => {
                 if let Some(ref mut m) = self.modal {
                     if m.title == "What Finish will do" {
@@ -1154,6 +1361,41 @@ impl WizardState {
     }
 }
 
+use crate::draw::THUMB_SIDE;
+
+/// Logical size limits of the centred wizard card.
+const CARD_MAX_W: f32 = 920.0;
+/// Tall enough that the Look & Style page (the longest one) fits without scrolling on a
+/// 1080-logical-px screen (1080p at 100 %, 4K at 200 %); smaller screens scroll the body.
+const CARD_MAX_H: f32 = 1000.0;
+
+/// The centred wizard card for a `sw × sh` device-pixel surface at scale `s`: up to
+/// `CARD_MAX_W × CARD_MAX_H` logical px, keeping a margin on screens that are smaller
+/// (1366×768, 1080p at 150 %, 4K at 200 % all get a card that fits the screen).
+pub(crate) fn wizard_card_rect(sw: i32, sh: i32, s: f32) -> Rect {
+    let px = |v: f32| (v * s).round() as i32;
+    let card_w = px(CARD_MAX_W).min((sw - px(40.0)).max(px(520.0))).min(sw);
+    let card_h = px(CARD_MAX_H).min((sh - px(32.0)).max(px(420.0))).min(sh);
+    Rect::new((sw - card_w) / 2, (sh - card_h) / 2, card_w, card_h)
+}
+
+/// Flow `widths` left to right from `x`, wrapping to a new row before anything would cross
+/// `x + w`. Returns each item's `(dx, row)`; an item wider than `w` gets a row of its own.
+pub(crate) fn flow_rows(widths: &[i32], w: i32, gap: i32) -> Vec<(i32, i32)> {
+    let mut out = Vec::with_capacity(widths.len());
+    let mut cx = 0;
+    let mut row = 0;
+    for &bw in widths {
+        if cx > 0 && cx + bw > w {
+            cx = 0;
+            row += 1;
+        }
+        out.push((cx, row));
+        cx += bw + gap;
+    }
+    out
+}
+
 fn spawn_initial_loads(tx: &BgTx, wp_list: &[WallpaperInfo], backdrop_path: Option<&str>, backdrop_side: u32) {
     if let Some(bp) = backdrop_path {
         let bp = bp.to_string();
@@ -1164,14 +1406,14 @@ fn spawn_initial_loads(tx: &BgTx, wp_list: &[WallpaperInfo], backdrop_path: Opti
             }
         });
     }
-    if !wp_list.is_empty() {
-        let paths: Vec<String> = wp_list.iter().map(|w| w.path.clone()).collect();
+    // One thread per thumbnail: a 4K JPEG / PNG takes a moment each, and the strip should
+    // fill in together rather than one card at a time.
+    for w in wp_list {
+        let p = w.path.clone();
         let tx = tx.clone();
         std::thread::spawn(move || {
-            for p in paths {
-                if let Some(img) = DecodedImage::decode_file(&p, 260) {
-                    let _ = tx.send(BgMsg::WallpaperDecoded(p, 260, img));
-                }
+            if let Some(img) = DecodedImage::decode_file(&p, THUMB_SIDE) {
+                let _ = tx.send(BgMsg::WallpaperDecoded(p, THUMB_SIDE, img));
             }
         });
     }
@@ -1215,6 +1457,25 @@ fn spawn_initial_loads(tx: &BgTx, wp_list: &[WallpaperInfo], backdrop_path: Opti
             let _ = tx.send(BgMsg::GpuLoaded(gpu::nvidia_driver_status(None)));
         });
     }
+    {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(BgMsg::SysLoaded(system_setup::now()));
+        });
+    }
+}
+
+/// Start the read-only NFUA OS update check on a worker thread (never blocks the UI).
+fn start_update_check(st: &mut WizardState, tx: &BgTx) {
+    st.upd_request = false;
+    if matches!(st.upd_check, Some(UpdateCheck::Checking)) {
+        return;
+    }
+    st.upd_check = Some(UpdateCheck::Checking);
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(BgMsg::UpdChecked(os_update::check()));
+    });
 }
 
 fn set_frameless_fullscreen(conn: &RustConnection, root: Window, win: Window) {
@@ -1286,11 +1547,7 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     }
 
     // 2. Centered elevated Code C rounded window card (responsive across 1366x768, 1080p@150%, 4K@200%)
-    let card_w = px(920.0).min((sw - px(40.0)).max(px(520.0))).min(sw);
-    let card_h = px(660.0).min((sh - px(32.0)).max(px(420.0))).min(sh);
-    let card_x = (sw - card_w) / 2;
-    let card_y = (sh - card_h) / 2;
-    let card = Rect::new(card_x, card_y, card_w, card_h);
+    let card = wizard_card_rect(sw, sh, s);
     let r_win_px = ModernTokens::radius_px(pal.tok.r_window, card.w, card.h, s);
     let bw_1 = px(1.0).max(1);
     fill_rounded_rect(surf, card.x, card.y, card.w, card.h, r_win_px, pal.card);
@@ -1796,28 +2053,34 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
 
     // Hero Row (40×40 icon + H1 + subtitle)
     let (hero_icon, hero_title, hero_sub, hero_icon_col) = match st.step {
-        0 => (
+        IDX_NET => (
             "network",
             "Let's get you connected",
             "Pick a Wi-Fi network or open Network Settings. You can also skip this step.",
             pal.accent,
         ),
-        1 => (
+        IDX_KB => (
             "keyboard",
             "Language & Keyboard",
             "Choose the layouts you type with and how to switch between them.",
             pal.accent,
         ),
-        2 => (
+        IDX_SYS => (
+            "system",
+            "Display & Power",
+            "Refresh rate, scale, screen off & sleep, mouse, NumLock and sound output.",
+            pal.accent,
+        ),
+        IDX_LOOK => (
             "look",
             "Look & Style",
             "Switch between Classic and Modern (Titanium Neon), theme, accent, folder style & live wallpaper.",
             pal.accent,
         ),
-        3 => (
+        IDX_EXTRAS => (
             "extras",
-            "Apps & Extras",
-            "Pick a starter pack, browser, or optional apps; NFUA Store confirms before installing.",
+            "Apps & Update",
+            "Keep NFUA OS current, then pick a starter pack, browser, or apps; NFUA Store confirms first.",
             pal.accent,
         ),
         IDX_WORKING => (
@@ -1894,10 +2157,11 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
     let content_start_y = content_top - scroll_y;
 
     let content_end_y = match st.step {
-        0 => render_page_network(st, surf, text, &pal, body_x, content_start_y, inner_w, scroll_clip),
-        1 => render_page_keyboard(st, surf, text, &pal, body_x, content_start_y, inner_w, scroll_clip),
-        2 => render_page_look(st, surf, text, &pal, body_x, content_start_y, inner_w, scroll_clip),
-        3 => render_page_extras(st, surf, text, &pal, body_x, content_start_y, inner_w, scroll_clip),
+        IDX_NET => render_page_network(st, surf, text, &pal, body_x, content_start_y, inner_w, scroll_clip),
+        IDX_KB => render_page_keyboard(st, surf, text, &pal, body_x, content_start_y, inner_w, scroll_clip),
+        IDX_SYS => render_page_system(st, surf, text, &pal, body_x, content_start_y, inner_w, scroll_clip),
+        IDX_LOOK => render_page_look(st, surf, text, &pal, body_x, content_start_y, inner_w, scroll_clip),
+        IDX_EXTRAS => render_page_extras(st, surf, text, &pal, body_x, content_start_y, inner_w, scroll_clip),
         IDX_WORKING => render_page_working(st, surf, text, &pal, body_x, content_start_y, inner_w, scroll_clip),
         _ => render_page_done(st, surf, text, &pal, body_x, content_start_y, inner_w, scroll_clip),
     };
@@ -1961,8 +2225,15 @@ fn render_wizard(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEng
         });
     }
 
-    // Floating switch-key dropdown overlay (Step 1)
-    if st.step == 1 && st.kb_combo_open {
+    // Floating dropdown of the Display & Power page
+    if st.step == IDX_SYS {
+        if let Some(which) = st.sys_combo {
+            render_sys_combo(st, surf, text, &pal, which, card);
+        }
+    }
+
+    // Floating switch-key dropdown overlay (Keyboard step)
+    if st.step == IDX_KB && st.kb_combo_open {
         let row_h = px(28.0);
         let menu_h = (st.kb_switch_options.len() as i32) * row_h + px(6.0);
         let mut my = st.kb_combo_rect.bottom() + px(2.0);
@@ -2383,6 +2654,423 @@ fn draw_badge(
         clip,
     );
     bw
+}
+
+// ---------------------------------------------------------------------------
+// Page 2: Display & Power
+// ---------------------------------------------------------------------------
+
+/// Labels of a Display & Power dropdown and the index shown as picked.
+fn sys_combo_items(st: &WizardState, which: SysCombo) -> (Vec<String>, Option<usize>) {
+    match which {
+        SysCombo::Rate => {
+            let Some(d) = st.sys_state.as_ref().and_then(|s| s.display.as_ref()) else {
+                return (Vec::new(), None);
+            };
+            let cur = st.sys_rate.unwrap_or(d.rate);
+            let sel = d.rates.iter().position(|r| (r - cur).abs() < 0.005);
+            (d.rates.iter().map(|r| system_setup::rate_label(*r)).collect(), sel)
+        }
+        SysCombo::ScreenOff => (
+            system_setup::SCREEN_OFF_TIMES.iter().map(|m| system_setup::minutes_label(*m)).collect(),
+            system_setup::SCREEN_OFF_TIMES.iter().position(|m| *m == st.sys_screen_off),
+        ),
+        SysCombo::Sleep => (
+            system_setup::SLEEP_TIMES.iter().map(|m| system_setup::minutes_label(*m)).collect(),
+            system_setup::SLEEP_TIMES.iter().position(|m| *m == st.sys_sleep),
+        ),
+        SysCombo::Lock => (
+            system_setup::LOCK_MODES.iter().map(|(_, l)| l.to_string()).collect(),
+            system_setup::LOCK_MODES.iter().position(|(k, _)| *k == st.sys_lock),
+        ),
+        SysCombo::Sink => {
+            let Some(s) = st.sys_state.as_ref() else {
+                return (Vec::new(), None);
+            };
+            let cur = st.sys_sink_now();
+            let sel = s.sinks.iter().position(|k| Some(&k.name) == cur.as_ref());
+            (s.sinks.iter().map(|k| k.description.clone()).collect(), sel)
+        }
+    }
+}
+
+/// Take the picked item of an open Display & Power dropdown.
+fn pick_sys_combo_item(st: &mut WizardState, which: SysCombo, idx: usize) {
+    match which {
+        SysCombo::Rate => {
+            if let Some(r) = st
+                .sys_state
+                .as_ref()
+                .and_then(|s| s.display.as_ref())
+                .and_then(|d| d.rates.get(idx).copied())
+            {
+                st.sys_rate = Some(r);
+            }
+        }
+        SysCombo::ScreenOff => {
+            if let Some(m) = system_setup::SCREEN_OFF_TIMES.get(idx) {
+                st.sys_screen_off = *m;
+            }
+        }
+        SysCombo::Sleep => {
+            if let Some(m) = system_setup::SLEEP_TIMES.get(idx) {
+                st.sys_sleep = *m;
+            }
+        }
+        SysCombo::Lock => {
+            if let Some((k, _)) = system_setup::LOCK_MODES.get(idx) {
+                st.sys_lock = (*k).to_string();
+            }
+        }
+        SysCombo::Sink => {
+            if let Some(name) = st
+                .sys_state
+                .as_ref()
+                .and_then(|s| s.sinks.get(idx))
+                .map(|k| k.name.clone())
+            {
+                st.sys_sink = Some(name);
+                st.sys_note = None;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dropdown(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    r: Rect,
+    label: &str,
+    open: bool,
+    hovered: bool,
+    enabled: bool,
+    pal: &Palette,
+    s: f32,
+    clip: Option<Rect>,
+) {
+    let px = |v: f32| (v * s).round() as i32;
+    let bw = px(1.0).max(1);
+    let rad = ModernTokens::radius_px(pal.tok.r_input, r.w, r.h, s);
+    let bcol = if !enabled {
+        pal.panel_line
+    } else if open || hovered {
+        pal.accent
+    } else {
+        pal.field_border
+    };
+    fill_round_rect(surf, r, rad as f32, if enabled { pal.field } else { pal.panel }, Some((bcol, bw as f32)), clip);
+    let (_, _, lh) = text.line_metrics(12.0, s, FontRole::UiRegular);
+    let elided = text.elide_right(label, (r.w - px(36.0)).max(10), 12.0, s, FontRole::UiRegular);
+    draw_text_clipped(
+        surf,
+        text,
+        &elided,
+        r.x + px(10.0),
+        r.y + (r.h - lh) / 2,
+        12.0,
+        s,
+        FontRole::UiRegular,
+        if enabled { pal.text } else { pal.text_disabled },
+        clip,
+    );
+    // Chevron
+    let cx = (r.right() - px(16.0)) as f32;
+    let cy = (r.y + r.h / 2) as f32;
+    let a = 4.0 * s;
+    let (y0, y1) = if open { (cy + a * 0.5, cy - a * 0.5) } else { (cy - a * 0.5, cy + a * 0.5) };
+    let col = if enabled { pal.text_dim } else { pal.text_disabled };
+    draw_line(surf, cx - a, y0, cx, y1, (1.5 * s).max(1.0), col, clip);
+    draw_line(surf, cx, y1, cx + a, y0, (1.5 * s).max(1.0), col, clip);
+}
+
+/// The open Display & Power dropdown list, drawn over the page.
+fn render_sys_combo(st: &mut WizardState, surf: &mut ShmSurface, text: &mut TextEngine, pal: &Palette, which: SysCombo, card: Rect) {
+    let s = st.scale;
+    let px = |v: f32| (v * s).round() as i32;
+    let (items, sel) = sys_combo_items(st, which);
+    if items.is_empty() {
+        return;
+    }
+    let row_h = px(28.0);
+    let menu_h = (items.len() as i32) * row_h + px(6.0);
+    let anchor = st.sys_combo_rect;
+    let mut my = anchor.bottom() + px(2.0);
+    if my + menu_h > card.bottom() - px(8.0) {
+        my = (anchor.y - menu_h - px(2.0)).max(card.y + px(8.0));
+    }
+    let mr = Rect::new(anchor.x, my, anchor.w.max(px(180.0)), menu_h);
+    fill_round_rect(surf, mr, 6.0 * s, pal.field, Some((pal.accent, s.max(1.0))), None);
+    let (_, _, lh) = text.line_metrics(12.0, s, FontRole::UiRegular);
+    for (idx, lbl) in items.iter().enumerate() {
+        let rr = Rect::new(mr.x + px(3.0), mr.y + px(3.0) + (idx as i32) * row_h, mr.w - px(6.0), row_h);
+        let is_sel = Some(idx) == sel;
+        if is_sel {
+            fill_round_rect(surf, rr, 4.0 * s, pal.accent, None, None);
+        } else if st.hovered == Some(HitAction::SysComboItem(idx)) {
+            fill_round_rect(surf, rr, 4.0 * s, pal.hover_list, None, None);
+        }
+        let elided = text.elide_right(lbl, rr.w - px(16.0), 12.0, s, FontRole::UiRegular);
+        draw_text_clipped(
+            surf,
+            text,
+            &elided,
+            rr.x + px(8.0),
+            rr.y + (rr.h - lh) / 2,
+            12.0,
+            s,
+            FontRole::UiRegular,
+            if is_sel { pal.accent_fg } else { pal.text },
+            None,
+        );
+        st.hits.push(HitRegion {
+            rect: rr,
+            action: HitAction::SysComboItem(idx),
+            cursor: CursorKind::Pointer,
+            enabled: true,
+        });
+    }
+}
+
+/// Push a hit region clipped to the page.
+fn push_hit(st: &mut WizardState, r: Rect, clip: Rect, action: HitAction, enabled: bool) {
+    if let Some(hr) = r.intersect(clip) {
+        st.hits.push(HitRegion {
+            rect: hr,
+            action,
+            cursor: if enabled { CursorKind::Pointer } else { CursorKind::Arrow },
+            enabled,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_page_system(
+    st: &mut WizardState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &Palette,
+    x: i32,
+    start_y: i32,
+    w: i32,
+    clip: Rect,
+) -> i32 {
+    let s = st.scale;
+    let px = |v: f32| (v * s).round() as i32;
+    let bw_1 = px(1.0).max(1);
+    let mut y = start_y;
+    let (_, _, lh13) = text.line_metrics(13.5, s, FontRole::UiBold);
+    let (_, _, lh12) = text.line_metrics(12.0, s, FontRole::UiRegular);
+    let (_, _, lh11) = text.line_metrics(11.0, s, FontRole::UiRegular);
+    let (_, _, lh105) = text.line_metrics(10.5, s, FontRole::UiBold);
+    let cl = Some(clip);
+
+    let Some(sys) = st.sys_state.clone() else {
+        draw_text_clipped(surf, text, "Reading your display, power, mouse and sound settings...", x, y, 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
+        return y + lh12 + px(10.0);
+    };
+    let pad = px(14.0);
+    let row_h = px(28.0);
+    let label_w = px(130.0);
+    let seg_gap = px(6.0);
+
+    // ---- Card 1: Monitor -------------------------------------------------------------
+    {
+        let card_h = px(10.0) + lh13 + px(4.0) + lh12 + px(10.0) + row_h + px(8.0) + row_h + px(12.0);
+        let cr = Rect::new(x, y, w, card_h);
+        draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
+        draw_text_clipped(surf, text, "Monitor", cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
+        // Accent hint pill: one click picks the highest rate.
+        let hint = sys.display.as_ref().and_then(system_setup::max_rate_hint);
+        if let Some((max, ref label)) = hint {
+            let picked_max = st.sys_rate.is_some_and(|r| (r - max).abs() < 0.005);
+            let lbl = if picked_max { format!("{} \u{2713}", system_setup::rate_label(max)) } else { label.clone() };
+            let tw = text.measure_width(&lbl, 10.5, s, FontRole::UiBold) + px(16.0);
+            let bh = lh105 + px(5.0);
+            let cy = cr.y + px(10.0) + lh13 / 2;
+            let hovered = st.hovered == Some(HitAction::SysPickMaxRate);
+            let bg = if hovered { pal.accent_hover } else { pal.accent };
+            draw_badge(surf, text, cr.right() - pad, cy, &lbl, bg, pal.accent_fg, None, true, s, cl);
+            push_hit(st, Rect::new(cr.right() - pad - tw, cy - bh / 2, tw, bh), clip, HitAction::SysPickMaxRate, true);
+        }
+        let mut ly = cr.y + px(10.0) + lh13 + px(4.0);
+        let line = match (&sys.display, &sys.display_error) {
+            (Some(d), _) => system_setup::display_line(d),
+            (None, Some(e)) => format!("Refresh rate cannot be changed here: {e}"),
+            (None, None) => "No monitor information.".to_string(),
+        };
+        draw_text_clipped(surf, text, &line, cr.x + pad, ly, 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
+        ly += lh12 + px(10.0);
+
+        // Refresh rate dropdown
+        draw_text_clipped(surf, text, "Refresh rate", cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
+        let dd = Rect::new(cr.x + pad + label_w, ly, px(170.0), row_h);
+        let cur_rate = st.sys_rate.or_else(|| sys.display.as_ref().map(|d| d.rate));
+        let rate_lbl = cur_rate.map(system_setup::rate_label).unwrap_or_else(|| "\u{2014}".into());
+        let en = sys.display.as_ref().is_some_and(|d| d.rates.len() > 1);
+        let open = st.sys_combo == Some(SysCombo::Rate);
+        draw_dropdown(surf, text, dd, &rate_lbl, open, st.hovered == Some(HitAction::SysCombo(SysCombo::Rate)), en, pal, s, cl);
+        if open {
+            st.sys_combo_rect = dd;
+        }
+        push_hit(st, dd, clip, HitAction::SysCombo(SysCombo::Rate), en);
+        ly += row_h + px(8.0);
+
+        // Display scale pills
+        draw_text_clipped(surf, text, "Display scale", cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
+        let cur_scale = st.sys_scale_now();
+        let mut sx = cr.x + pad + label_w;
+        for &pct in system_setup::SCALES {
+            let lbl = format!("{pct}%");
+            let pw = px(62.0);
+            let r = Rect::new(sx, ly, pw, row_h);
+            let act = HitAction::SysScale(pct);
+            draw_seg_button(surf, text, r, &lbl, pct == cur_scale, true, st.hovered.as_ref() == Some(&act), pal, s, cl);
+            push_hit(st, r, clip, act, true);
+            sx += pw + seg_gap;
+        }
+        if st.sys_scale.is_some_and(|p| p != sys.scale_percent) {
+            draw_text_clipped(surf, text, "next sign-in", sx + px(4.0), ly + (row_h - lh11) / 2, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
+        }
+        y = cr.bottom() + px(10.0);
+    }
+
+    // ---- Card 2: Screen off, sleep & lock -------------------------------------------------
+    {
+        let preset = st.sys_preset_id().to_string();
+        let custom = preset == "custom";
+        let values = system_setup::power_values(&st.sys_power_choice()).ok();
+        let card_h = px(10.0) + lh13 + px(8.0) + row_h + px(8.0) + lh11
+            + if custom { px(10.0) + lh11 + px(4.0) + row_h } else { 0 }
+            + px(12.0);
+        let cr = Rect::new(x, y, w, card_h);
+        draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
+        draw_text_clipped(surf, text, "Screen off, sleep & lock", cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
+        let det = if sys.laptop { "Detected: laptop" } else { "Detected: desktop PC" };
+        let dw = text.measure_width(det, 11.0, s, FontRole::UiRegular);
+        draw_text_clipped(surf, text, det, cr.right() - pad - dw, cr.y + px(10.0) + (lh13 - lh11) / 2, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
+        let mut ly = cr.y + px(10.0) + lh13 + px(8.0);
+        let mut sx = cr.x + pad;
+        for (id, label) in system_setup::POWER_PRESETS {
+            let pw = text.measure_width(label, 11.5, s, FontRole::UiBold) + px(28.0);
+            let r = Rect::new(sx, ly, pw, row_h);
+            let act = HitAction::SysPreset((*id).to_string());
+            draw_seg_button(surf, text, r, label, preset == *id, true, st.hovered.as_ref() == Some(&act), pal, s, cl);
+            push_hit(st, r, clip, act, true);
+            sx += pw + seg_gap;
+        }
+        ly += row_h + px(8.0);
+        let summary = values.as_ref().map(system_setup::power_summary).unwrap_or_default();
+        draw_text_clipped(surf, text, &summary, cr.x + pad, ly, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
+        ly += lh11;
+        if custom {
+            ly += px(10.0);
+            let gap = px(10.0);
+            let col_w = (cr.w - pad * 2 - gap * 2) / 3;
+            let cols = [
+                ("Turn off screen", SysCombo::ScreenOff, system_setup::minutes_label(st.sys_screen_off)),
+                ("Put PC to sleep", SysCombo::Sleep, system_setup::minutes_label(st.sys_sleep)),
+                ("Lock screen", SysCombo::Lock, system_setup::lock_label(&st.sys_lock).to_string()),
+            ];
+            for (i, (title, which, value)) in cols.into_iter().enumerate() {
+                let cx = cr.x + pad + (i as i32) * (col_w + gap);
+                draw_text_clipped(surf, text, title, cx, ly, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
+                let dd = Rect::new(cx, ly + lh11 + px(4.0), col_w, row_h);
+                let open = st.sys_combo == Some(which);
+                draw_dropdown(surf, text, dd, &value, open, st.hovered == Some(HitAction::SysCombo(which)), true, pal, s, cl);
+                if open {
+                    st.sys_combo_rect = dd;
+                }
+                push_hit(st, dd, clip, HitAction::SysCombo(which), true);
+            }
+        }
+        y = cr.bottom() + px(10.0);
+    }
+
+    // ---- Card 3: Mouse & keyboard ---------------------------------------------------------
+    {
+        let card_h = px(10.0) + lh13 + px(8.0) + row_h + px(8.0) + row_h + px(8.0) + px(26.0) + px(10.0);
+        let cr = Rect::new(x, y, w, card_h);
+        draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
+        draw_text_clipped(surf, text, "Mouse & keyboard", cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
+        let acc = "Pointer acceleration stays flat (raw)";
+        let aw = text.measure_width(acc, 11.0, s, FontRole::UiRegular);
+        draw_text_clipped(surf, text, acc, cr.right() - pad - aw, cr.y + px(10.0) + (lh13 - lh11) / 2, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
+        let mut ly = cr.y + px(10.0) + lh13 + px(8.0);
+
+        draw_text_clipped(surf, text, "Wheel scroll speed", cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
+        let cur_lines = st.sys_scroll.unwrap_or(sys.scroll_lines);
+        let mut sx = cr.x + pad + label_w;
+        for (n, label) in system_setup::SCROLL_LINES {
+            let pw = text.measure_width(label, 11.5, s, FontRole::UiBold) + px(26.0);
+            let r = Rect::new(sx, ly, pw, row_h);
+            let act = HitAction::SysScroll(*n);
+            draw_seg_button(surf, text, r, label, *n == cur_lines, true, st.hovered.as_ref() == Some(&act), pal, s, cl);
+            push_hit(st, r, clip, act, true);
+            sx += pw + seg_gap;
+        }
+        ly += row_h + px(8.0);
+
+        draw_text_clipped(surf, text, "Cursor size", cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text, cl);
+        let cur_cursor = st.sys_cursor_now();
+        let mut sx = cr.x + pad + label_w;
+        for (n, label) in system_setup::CURSOR_SIZES {
+            let pw = text.measure_width(label, 11.5, s, FontRole::UiBold) + px(26.0);
+            let r = Rect::new(sx, ly, pw, row_h);
+            let act = HitAction::SysCursor(*n);
+            draw_seg_button(surf, text, r, label, cur_cursor == Some(*n), true, st.hovered.as_ref() == Some(&act), pal, s, cl);
+            push_hit(st, r, clip, act, true);
+            sx += pw + seg_gap;
+        }
+        ly += row_h + px(8.0);
+
+        let nl = "NumLock on at sign-in";
+        let tr = Rect::new(cr.x + pad, ly, px(48.0) + text.measure_width(nl, 12.0, s, FontRole::UiRegular), px(26.0));
+        let on = st.sys_numlock.unwrap_or(sys.numlock);
+        draw_toggle_row(surf, text, tr, nl, on, true, st.hovered == Some(HitAction::SysNumlock), pal, s, cl);
+        push_hit(st, tr, clip, HitAction::SysNumlock, true);
+        y = cr.bottom() + px(10.0);
+    }
+
+    // ---- Card 4: Sound output ---------------------------------------------------------------
+    {
+        let note_h = if st.sys_note.is_some() { px(6.0) + lh11 } else { 0 };
+        let card_h = px(10.0) + lh13 + px(8.0) + row_h + note_h + px(12.0);
+        let cr = Rect::new(x, y, w, card_h);
+        draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
+        draw_text_clipped(surf, text, "Sound output", cr.x + pad, cr.y + px(10.0), 13.5, s, FontRole::UiBold, pal.heading, cl);
+        let ly = cr.y + px(10.0) + lh13 + px(8.0);
+        if sys.sinks.is_empty() {
+            draw_text_clipped(surf, text, "No speakers or headphones were found (you can pick them later in Sound settings).", cr.x + pad, ly + (row_h - lh12) / 2, 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
+        } else {
+            let test_w = px(90.0);
+            let dd_w = (cr.w - pad * 2 - test_w - px(10.0)).min(px(460.0));
+            let dd = Rect::new(cr.x + pad, ly, dd_w, row_h);
+            let cur = st.sys_sink_now();
+            let label = sys
+                .sinks
+                .iter()
+                .find(|k| Some(&k.name) == cur.as_ref())
+                .map(|k| k.description.clone())
+                .unwrap_or_else(|| "Choose speakers or headphones".into());
+            let open = st.sys_combo == Some(SysCombo::Sink);
+            draw_dropdown(surf, text, dd, &label, open, st.hovered == Some(HitAction::SysCombo(SysCombo::Sink)), true, pal, s, cl);
+            if open {
+                st.sys_combo_rect = dd;
+            }
+            push_hit(st, dd, clip, HitAction::SysCombo(SysCombo::Sink), true);
+            let tb = Rect::new(dd.right() + px(10.0), ly, test_w, row_h);
+            let ten = cur.is_some();
+            draw_button(surf, text, tb, "Test", false, ten, st.hovered == Some(HitAction::SysTestSound), pal, s, cl);
+            push_hit(st, tb, clip, HitAction::SysTestSound, ten);
+        }
+        if let Some((ref msg, ref kind)) = st.sys_note {
+            let col = if kind == "warn" { pal.warn } else { pal.text_dim };
+            draw_text_clipped(surf, text, msg, cr.x + pad, ly + row_h + px(6.0), 11.0, s, FontRole::UiRegular, col, cl);
+        }
+        y = cr.bottom() + px(10.0);
+    }
+    y
 }
 
 // ---------------------------------------------------------------------------
@@ -3038,7 +3726,7 @@ fn render_page_keyboard(
     }
     y = list_r.bottom() + px(8.0);
 
-    // Switch layouts with: [Alt+Shift] [Ctrl+Shift] [Super+Space] [Combo v]
+    // Switch layouts with: [Combo v]
     let sw_en = st
         .kb_state
         .as_ref()
@@ -3558,7 +4246,7 @@ fn render_page_look(
     }
 
     let cb_h = px(30.0);
-    let (mut cx, cb_y) = if side_by_side_corners {
+    let (cx, cb_y) = if side_by_side_corners {
         (corner_x, y + (ft_h - cb_h) / 2)
     } else {
         y += ft_h + px(10.0);
@@ -3577,9 +4265,17 @@ fn render_page_look(
         y += lh14 + px(6.0);
         (x, y)
     };
-    for spec in studio::CORNER_RADII {
-        let bw = text.measure_width(spec.title, 11.5, s, FontRole::UiBold) + px(22.0);
-        let r = Rect::new(cx, cb_y, bw, cb_h);
+    let corner_widths: Vec<i32> = studio::CORNER_RADII
+        .iter()
+        .map(|spec| text.measure_width(spec.title, 11.5, s, FontRole::UiBold) + px(22.0))
+        .collect();
+    let corner_avail = if side_by_side_corners { x + w - corner_x } else { w };
+    let corner_flow = flow_rows(&corner_widths, corner_avail, px(6.0));
+    let corner_rows = corner_flow.iter().map(|(_, r)| *r).max().unwrap_or(0) + 1;
+    for (ci, spec) in studio::CORNER_RADII.iter().enumerate() {
+        let bw = corner_widths[ci];
+        let (dx, row) = corner_flow[ci];
+        let r = Rect::new(cx + dx, cb_y + row * (cb_h + px(6.0)), bw, cb_h);
         let act = HitAction::LookCorner(spec.value);
         draw_seg_button(
             surf,
@@ -3601,15 +4297,15 @@ fn render_page_look(
                 enabled: true,
             });
         }
-        cx += bw + px(6.0);
     }
+    let corners_bottom = cb_y + corner_rows * (cb_h + px(6.0)) - px(6.0);
     y = if side_by_side_corners {
-        y + ft_h + px(12.0)
+        (y + ft_h).max(corners_bottom) + px(12.0)
     } else {
-        cb_y + cb_h + px(12.0)
+        corners_bottom + px(12.0)
     };
 
-    // 5. Wallpaper & Live Wallpaper (Off / Aurora Silk / Starfield)
+    // 5. Wallpaper & Live Wallpaper (Off / Aurora Silk / Starfield / Polyhedra)
     let cur_lw = st.current_live_wallpaper_id();
     let lw_h = px(28.0);
     let mut lw_specs = Vec::new();
@@ -3679,13 +4375,15 @@ fn render_page_look(
         }
         y += lw_h + px(8.0);
     } else {
+        // Narrow: "Live Wallpaper:" under the heading, then the buttons, wrapping as needed so
+        // none of them is cut off at the right edge.
         y += lh14 + px(6.0);
-        let mut lwx = x;
+        let lbl_inline = lw_lbl_w + px(8.0) + total_lw_w <= w;
         draw_text_clipped(
             surf,
             text,
             lw_lbl,
-            lwx,
+            x,
             y + (lw_h - lh12) / 2,
             12.0,
             s,
@@ -3693,9 +4391,17 @@ fn render_page_look(
             pal.text_dim,
             Some(clip),
         );
-        lwx += lw_lbl_w + px(8.0);
-        for (lwid, lwtitle, bw) in lw_specs {
-            let r = Rect::new(lwx, y, bw, lw_h);
+        let (bx, bw_avail) = if lbl_inline {
+            (x + lw_lbl_w + px(8.0), w - lw_lbl_w - px(8.0))
+        } else {
+            y += lw_h + px(4.0);
+            (x, w)
+        };
+        let widths: Vec<i32> = lw_specs.iter().map(|(_, _, bw)| *bw).collect();
+        let flow = flow_rows(&widths, bw_avail, px(6.0));
+        let rows = flow.iter().map(|(_, r)| *r).max().unwrap_or(0) + 1;
+        for ((lwid, lwtitle, bw), (dx, row)) in lw_specs.into_iter().zip(flow) {
+            let r = Rect::new(bx + dx, y + row * (lw_h + px(6.0)), bw, lw_h);
             let act = HitAction::LookLiveWallpaper(lwid.to_string());
             draw_seg_button(
                 surf,
@@ -3717,20 +4423,23 @@ fn render_page_look(
                     enabled: true,
                 });
             }
-            lwx += bw + px(6.0);
         }
-        y += lw_h + px(8.0);
+        y += rows * (lw_h + px(6.0)) + px(2.0);
     }
 
     if !st.wp_list.is_empty() {
         let wp_gap = px(8.0);
         let count = st.wp_list.len().max(1) as i32;
-        let wp_w = ((w - (count - 1) * wp_gap) / count).clamp(px(108.0), px(158.0));
+        let wp_w = ((w - (count - 1) * wp_gap) / count).clamp(px(108.0), px(158.0)).min(w);
         let wp_h = px(80.0);
         let cur_wp = st.current_wallpaper_id().to_string();
         let wps = st.wp_list.clone();
+        // Wrap onto a second row on a narrow card instead of running past the right edge.
+        let flow = flow_rows(&vec![wp_w; wps.len()], w, wp_gap);
+        let rows = flow.iter().map(|(_, r)| *r).max().unwrap_or(0) + 1;
         for (i, wp) in wps.iter().enumerate() {
-            let r = Rect::new(x + (i as i32) * (wp_w + wp_gap), y, wp_w, wp_h);
+            let (dx, row) = flow[i];
+            let r = Rect::new(x + dx, y + row * (wp_h + wp_gap), wp_w, wp_h);
             let act = HitAction::LookWallpaper(wp.id.clone());
             draw_wallpaper_card(
                 surf,
@@ -3754,7 +4463,7 @@ fn render_page_look(
                 });
             }
         }
-        y += wp_h + px(10.0);
+        y += rows * (wp_h + wp_gap) - wp_gap + px(10.0);
     }
 
     if let Some(ref ls) = st.look_state {
@@ -3796,6 +4505,9 @@ fn render_page_extras(
     let (_, _, lh14) = text.line_metrics(14.0, s, FontRole::UiBold);
     let (_, _, lh12) = text.line_metrics(12.0, s, FontRole::UiRegular);
     let (_, _, lh11) = text.line_metrics(11.0, s, FontRole::UiRegular);
+
+    // NFUA OS System Update card (read-only check started once online)
+    y = render_update_card(st, surf, text, pal, x, y, w, clip);
 
     // Offline banner if offline
     if st.net_state.as_ref().and_then(|n| n.online) == Some(false) {
@@ -4343,6 +5055,69 @@ fn render_page_extras(
     y
 }
 
+/// The live "NFUA OS System Update" card at the top of the Apps & Update page.
+#[allow(clippy::too_many_arguments)]
+fn render_update_card(
+    st: &mut WizardState,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &Palette,
+    x: i32,
+    y: i32,
+    w: i32,
+    clip: Rect,
+) -> i32 {
+    let s = st.scale;
+    let px = |v: f32| (v * s).round() as i32;
+    let bw_1 = px(1.0).max(1);
+    let cl = Some(clip);
+    let pad = px(14.0);
+    let (_, _, lh13) = text.line_metrics(13.0, s, FontRole::UiBold);
+    let (_, _, lh12) = text.line_metrics(12.0, s, FontRole::UiRegular);
+    let (_, _, lh11) = text.line_metrics(11.0, s, FontRole::UiRegular);
+    let chk = st.upd_check.clone().unwrap_or(UpdateCheck::Checking);
+    let title = "NFUA OS System Update";
+    match chk {
+        UpdateCheck::Available { ref items, size } => {
+            let card_h = px(10.0) + lh13 + px(6.0) + lh12 + px(4.0) + (items.len() as i32) * lh11 + px(10.0) + px(26.0) + px(12.0);
+            let cr = Rect::new(x, y, w, card_h);
+            draw_modern_card(surf, cr, Some(pal.tok.accent_soft), Some((pal.accent, px(2.0).max(2))), pal, s, cl);
+            draw_text_clipped(surf, text, title, cr.x + pad, cr.y + px(10.0), 13.0, s, FontRole::UiBold, pal.heading, cl);
+            draw_badge(surf, text, cr.right() - pad, cr.y + px(10.0) + lh13 / 2, &os_update::format_size(size), pal.accent, pal.accent_fg, None, true, s, cl);
+            let mut ly = cr.y + px(10.0) + lh13 + px(6.0);
+            draw_text_clipped(surf, text, &chk.headline(), cr.x + pad, ly, 12.0, s, FontRole::UiBold, pal.accent, cl);
+            ly += lh12 + px(4.0);
+            for it in items {
+                let line = format!("{}: {} \u{2192} {}", it.package, it.installed, it.latest);
+                draw_text_clipped(surf, text, &line, cr.x + pad, ly, 11.0, s, FontRole::UiRegular, pal.text_dim, cl);
+                ly += lh11;
+            }
+            ly += px(10.0);
+            let lbl = "Update NFUA OS to the latest build on Finish (recommended)";
+            let tr = Rect::new(cr.x + pad, ly, px(48.0) + text.measure_width(lbl, 12.0, s, FontRole::UiRegular), px(26.0));
+            draw_toggle_row(surf, text, tr, lbl, st.upd_enabled, true, st.hovered == Some(HitAction::UpdToggle), pal, s, cl);
+            push_hit(st, tr, clip, HitAction::UpdToggle, true);
+            cr.bottom() + px(10.0)
+        }
+        UpdateCheck::UpToDate { .. } => {
+            let card_h = px(10.0) + lh13 + px(12.0);
+            let cr = Rect::new(x, y, w, card_h);
+            draw_modern_card(surf, cr, Some(pal.panel), Some((pal.good, bw_1)), pal, s, cl);
+            draw_text_clipped(surf, text, title, cr.x + pad, cr.y + px(10.0), 13.0, s, FontRole::UiBold, pal.heading, cl);
+            draw_badge(surf, text, cr.right() - pad, cr.y + px(10.0) + lh13 / 2, &format!("\u{2713} {}", chk.headline()), pal.good, pal.accent_fg, None, true, s, cl);
+            cr.bottom() + px(10.0)
+        }
+        other => {
+            let card_h = px(10.0) + lh13 + px(4.0) + lh12 + px(12.0);
+            let cr = Rect::new(x, y, w, card_h);
+            draw_modern_card(surf, cr, Some(pal.panel), Some((pal.panel_line, bw_1)), pal, s, cl);
+            draw_text_clipped(surf, text, title, cr.x + pad, cr.y + px(10.0), 13.0, s, FontRole::UiBold, pal.heading, cl);
+            draw_text_clipped(surf, text, &other.headline(), cr.x + pad, cr.y + px(10.0) + lh13 + px(4.0), 12.0, s, FontRole::UiRegular, pal.text_dim, cl);
+            cr.bottom() + px(10.0)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_app_card(
     st: &mut WizardState,
@@ -4693,9 +5468,14 @@ fn render_page_done(
 
     for (key, name) in [
         ("keyboard", "Keyboard"),
+        ("system", "Display & Power"),
         ("look", "Look & Style"),
         ("extras", "Apps & Extras"),
+        ("os_update", "NFUA OS update"),
     ] {
+        if key == "os_update" && parts.get(key).is_none() {
+            continue;
+        }
         let Some(p) = parts.get(key) else {
             draw_done_summary_row(surf, text, pal, x, w, s, clip, name, "Left as it was", pal.text_dim, &mut y);
             continue;
@@ -4713,6 +5493,27 @@ fn render_page_done(
                         .and_then(|f| f.get("error"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("Failed");
+                    draw_done_summary_row(surf, text, pal, x, w, s, clip, name, err, pal.warn, &mut y);
+                }
+            }
+            "system" | "os_update" => {
+                let first_err = p
+                    .get("failed")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|f| f.get("error"))
+                    .or_else(|| p.get("error"))
+                    .and_then(|v| v.as_str());
+                if ok {
+                    let msg = if key == "system" {
+                        let n = p.get("done").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                        if n == 1 { "1 setting applied".to_string() } else { format!("{n} settings applied") }
+                    } else {
+                        "Updated to the latest build".to_string()
+                    };
+                    draw_done_summary_row(surf, text, pal, x, w, s, clip, name, &msg, pal.good, &mut y);
+                } else {
+                    let err = first_err.unwrap_or("Did not apply");
                     draw_done_summary_row(surf, text, pal, x, w, s, clip, name, err, pal.warn, &mut y);
                 }
             }
@@ -5053,7 +5854,7 @@ fn try_press_scrollbar(st: &mut WizardState, mx: i32, my: i32) -> bool {
         }
         return false;
     }
-    if st.step == 1 && !st.kb_combo_open {
+    if st.step == IDX_KB && !st.kb_combo_open {
         if let Some(sb) = st.kb_list_scrollbar {
             if let Some((grab, jumped)) = sb.on_press(mx, my) {
                 if let Some(ns) = jumped {
@@ -5064,7 +5865,7 @@ fn try_press_scrollbar(st: &mut WizardState, mx: i32, my: i32) -> bool {
             }
         }
     }
-    if !st.kb_combo_open {
+    if !st.kb_combo_open && st.sys_combo.is_none() {
         if let Some(sb) = st.body_scrollbar {
             if let Some((grab, jumped)) = sb.on_press(mx, my) {
                 if let Some(ns) = jumped {
@@ -5151,7 +5952,7 @@ fn release_target(st: &mut WizardState, mx: i32, my: i32) -> Option<HitAction> {
 fn next_focus(st: &WizardState, back: bool) -> FocusField {
     let mut order: Vec<FocusField> = Vec::new();
     match st.step {
-        0 => {
+        IDX_NET => {
             let secured = st
                 .net_selected_idx
                 .and_then(|i| st.net_state.as_ref().and_then(|n| n.networks.get(i)))
@@ -5161,7 +5962,7 @@ fn next_focus(st: &WizardState, back: bool) -> FocusField {
                 order.push(FocusField::NetPass);
             }
         }
-        1 => {
+        IDX_KB => {
             order.push(FocusField::KbSearch);
             order.push(FocusField::KbTest);
         }
@@ -5187,9 +5988,12 @@ fn handle_action(
     gc: u32,
     depth: u8,
 ) {
-    // Close switch combo on any click outside combo items
+    // Close the dropdowns on any click outside their own items
     if !matches!(action, HitAction::KbSwitchCombo | HitAction::KbComboItem(_)) {
         st.kb_combo_open = false;
+    }
+    if !matches!(action, HitAction::SysCombo(_) | HitAction::SysComboItem(_)) {
+        st.sys_combo = None;
     }
 
     match action {
@@ -5426,7 +6230,7 @@ fn handle_action(
         HitAction::ExOpenWifi => {
             st.net_user_opened = true;
             st.net_auto_skipped = false;
-            st.step = 0;
+            st.step = IDX_NET;
         }
         HitAction::ExTogglePack(pid) => {
             st.toggle_pack(&pid);
@@ -5465,6 +6269,58 @@ fn handle_action(
                     .to_string()
             });
             st.import_last = Some(r);
+        }
+        HitAction::SysPickMaxRate => {
+            if let Some((max, _)) = st
+                .sys_state
+                .as_ref()
+                .and_then(|s| s.display.as_ref())
+                .and_then(system_setup::max_rate_hint)
+            {
+                st.sys_rate = Some(max);
+            }
+        }
+        HitAction::SysCombo(which) => {
+            st.sys_combo = if st.sys_combo == Some(which) { None } else { Some(which) };
+        }
+        HitAction::SysComboItem(idx) => {
+            if let Some(which) = st.sys_combo.take() {
+                pick_sys_combo_item(st, which, idx);
+            }
+        }
+        HitAction::SysScale(pct) => {
+            st.sys_scale = Some(pct);
+        }
+        HitAction::SysPreset(id) => {
+            st.sys_preset = Some(id);
+        }
+        HitAction::SysScroll(n) => {
+            st.sys_scroll = Some(n);
+        }
+        HitAction::SysCursor(n) => {
+            st.sys_cursor = Some(n);
+        }
+        HitAction::SysNumlock => {
+            let now = st
+                .sys_numlock
+                .unwrap_or_else(|| st.sys_state.as_ref().map(|s| s.numlock).unwrap_or(true));
+            st.sys_numlock = Some(!now);
+        }
+        HitAction::SysTestSound => {
+            let Some(sink) = st.sys_sink_now() else {
+                return;
+            };
+            st.sys_note = Some(if let Some(ref g) = st.gate_text {
+                (format!("Preview: no sound is played. {g}"), "dim".into())
+            } else {
+                match system_setup::play_test(&sink) {
+                    Ok(m) => (m, "dim".into()),
+                    Err(e) => (e, "warn".into()),
+                }
+            });
+        }
+        HitAction::UpdToggle => {
+            st.upd_enabled = !st.upd_enabled;
         }
         HitAction::DoneOpenEntry(eid, title) => {
             let r = match starter::launch_entry(&eid) {
@@ -5982,6 +6838,9 @@ pub fn run_gui(opts: UiOptions) -> i32 {
             st.apply_bg_msg(msg);
             dirty = true;
         }
+        if st.upd_request {
+            start_update_check(&mut st, &tx);
+        }
 
         // Poll IPC Unix socket commands
         if let Some(ref mut srv) = server {
@@ -6048,8 +6907,11 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                 .as_deref()
                 .map(|p| st.wp_cache.get_cached(p, backdrop_side).is_some())
                 .unwrap_or(true);
+            let thumbs_ready = st.step != IDX_LOOK
+                || st.wp_list.iter().all(|w| st.wp_cache.get_cached(&w.path, THUMB_SIDE).is_some());
             if !shot_saved
-                && ((st.all_ready() && bp_ready) || shot_start.elapsed() >= Duration::from_secs(4))
+                && ((st.all_ready() && bp_ready && thumbs_ready)
+                    || shot_start.elapsed() >= Duration::from_secs(8))
             {
                 render_wizard(&mut st, &mut surf, &mut text);
                 let _ = surf.present(&conn, win, gc, depth);
@@ -6235,7 +7097,7 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                                 m.scroll_y = ns;
                                 dirty = true;
                             }
-                        } else if st.step == 1
+                        } else if st.step == IDX_KB
                             && st.kb_list_rect.contains(mx, my)
                             && st.kb_list_max_scroll > 0
                         {
@@ -6254,14 +7116,14 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                         }
                     } else if e.detail == 1 {
                         if try_press_scrollbar(&mut st, mx, my) {
-                            st.kb_combo_open = false;
+                            st.close_combos();
                             dirty = true;
                         } else if let Some((act, _)) = hit_test(&st, mx, my) {
                             // Acts on the release over the same control (see ButtonRelease).
                             st.pressed = Some(act);
                         } else {
                             st.pressed = None;
-                            st.kb_combo_open = false;
+                            st.close_combos();
                             st.focus = FocusField::None;
                             dirty = true;
                         }
@@ -6306,8 +7168,8 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                     // Esc NEVER closes Welcome (1:1 parity with Python keyPressEvent): it closes the
                     // dropdown, else leaves the text field (so Enter goes to Next again).
                     if ks == XK_ESCAPE {
-                        if st.kb_combo_open {
-                            st.kb_combo_open = false;
+                        if st.kb_combo_open || st.sys_combo.is_some() {
+                            st.close_combos();
                             dirty = true;
                         } else if st.focus != FocusField::None {
                             st.focus = FocusField::None;
@@ -6318,7 +7180,7 @@ pub fn run_gui(opts: UiOptions) -> i32 {
                     // Tab / Shift+Tab move through the page's text fields and out of them.
                     if ks == XK_TAB || ks == XK_ISO_LEFT_TAB {
                         if !st.busy {
-                            st.kb_combo_open = false;
+                            st.close_combos();
                             st.focus = next_focus(&st, shift || ks == XK_ISO_LEFT_TAB);
                             dirty = true;
                         }
@@ -6794,5 +7656,207 @@ mod tests {
         }
         drop(rx);
         assert!(tx.send(BgMsg::WorkNote(String::new())).is_err());
+    }
+
+    /// A real JPEG (encoded by the `image` crate) of one solid-ish colour.
+    fn jpeg_bytes(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, _| {
+            let k = (x % 32) as u8;
+            image::Rgb([rgb[0].saturating_add(k), rgb[1], rgb[2]])
+        });
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+            .encode_image(&img)
+            .unwrap();
+        assert_eq!(&out[..3], &[0xFF, 0xD8, 0xFF], "JPEG SOI marker");
+        out
+    }
+
+    fn look_fixture(tag: &str) -> (std::path::PathBuf, Vec<WallpaperInfo>) {
+        let dir = std::env::temp_dir().join(format!("nfua-welcome-look-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cols = [
+            ("nfua-crimson-chevron-4k", "Crimson Chevron", [200, 20, 40]),
+            ("nfua-midnight-silk-4k", "Midnight Silk", [30, 40, 160]),
+            ("nfua-ember-ridge-4k", "Ember Ridge", [220, 110, 20]),
+            ("nfua-emerald-blade-4k", "Emerald Blade", [20, 170, 80]),
+            ("nfua-amethyst-eclipse-4k", "Amethyst Eclipse", [140, 50, 190]),
+        ];
+        let list = cols
+            .iter()
+            .map(|(id, title, rgb)| {
+                let p = dir.join(format!("{id}.jpg"));
+                std::fs::write(&p, jpeg_bytes(640, 360, *rgb)).unwrap();
+                WallpaperInfo {
+                    id: id.to_string(),
+                    title: title.to_string(),
+                    subtitle: String::new(),
+                    path: p.to_string_lossy().into_owned(),
+                }
+            })
+            .collect();
+        (dir, list)
+    }
+
+    #[test]
+    fn jpeg_png_webp_wallpapers_decode_to_real_pixels() {
+        let jpg = jpeg_bytes(1280, 720, [200, 30, 40]);
+        let d = DecodedImage::decode_bytes(&jpg, THUMB_SIDE).expect("JPEG decodes");
+        assert!(d.w <= THUMB_SIDE && d.h <= THUMB_SIDE && d.w > 0 && d.h > 0);
+        assert_eq!((d.w, d.h), (260, 146), "thumbnail keeps the 16:9 aspect");
+        let mid = ((d.h / 2 * d.w + d.w / 2) * 4) as usize;
+        assert!(d.rgba[mid] > 150 && d.rgba[mid + 1] < 80 && d.rgba[mid + 3] == 255, "red, opaque");
+
+        let rgb = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(64, 32, image::Rgb([10, 200, 90])));
+        for fmt in [image::ImageFormat::Png, image::ImageFormat::WebP] {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            rgb.write_to(&mut buf, fmt).unwrap();
+            let d = DecodedImage::decode_bytes(buf.get_ref(), THUMB_SIDE).unwrap_or_else(|| panic!("{fmt:?} decodes"));
+            assert_eq!((d.w, d.h), (64, 32), "small images are not upscaled");
+            assert_eq!(&d.rgba[..4], &[10, 200, 90, 255], "{fmt:?} pixels");
+        }
+
+        // From disk, by extension and by content (a JPEG saved as .png still decodes).
+        let dir = std::env::temp_dir().join(format!("nfua-welcome-jpg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.jpg", "b.jpeg", "c-mislabelled.png"] {
+            let p = dir.join(name);
+            std::fs::write(&p, &jpg).unwrap();
+            assert!(DecodedImage::decode_file(p.to_str().unwrap(), 1920).is_some(), "{name}");
+        }
+        std::fs::write(dir.join("broken.jpg"), b"not an image").unwrap();
+        assert!(DecodedImage::decode_file(dir.join("broken.jpg").to_str().unwrap(), 260).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flow_rows_wraps_before_the_right_edge() {
+        assert_eq!(flow_rows(&[40, 40, 40], 200, 6), vec![(0, 0), (46, 0), (92, 0)]);
+        assert_eq!(flow_rows(&[80, 80, 80], 170, 6), vec![(0, 0), (86, 0), (0, 1)]);
+        assert_eq!(flow_rows(&[300, 20], 100, 6), vec![(0, 0), (0, 1)], "an over-wide item gets its own row");
+        assert!(flow_rows(&[], 100, 6).is_empty());
+    }
+
+    /// Render the Look & Style page on an offscreen surface with real JPEG thumbnails and
+    /// check its geometry: nothing clipped, nothing past the right edge, no overlap.
+    fn check_look_layout(sw: u32, sh: u32, s: f32, expect_no_scroll: bool) {
+        let Some(mut text) = TextEngine::new(None) else {
+            eprintln!("no fonts: layout check skipped");
+            return;
+        };
+        let (dir, list) = look_fixture(&format!("{sw}x{sh}"));
+        let mut st = dummy_wizard(IDX_LOOK);
+        st.scale = s;
+        st.step = IDX_LOOK;
+        st.wp_list = list.clone();
+        st.backdrop_path = Some(list[0].path.clone());
+        for w in &list {
+            let img = DecodedImage::decode_file(&w.path, THUMB_SIDE).expect("JPEG thumbnail");
+            st.wp_cache.insert(w.path.clone(), THUMB_SIDE, img);
+        }
+        let bside = sw.max(sh).clamp(640, 1920);
+        let bimg = DecodedImage::decode_file(&list[0].path, bside).unwrap();
+        st.wp_cache.insert(list[0].path.clone(), bside, bimg);
+        let mut surf = ShmSurface::new_offscreen(sw, sh);
+        render_wizard(&mut st, &mut surf, &mut text);
+        let px = |v: f32| (v * s).round() as i32;
+        let clip = st.body_clip;
+        let card = wizard_card_rect(sw as i32, sh as i32, s);
+        assert!(card.x >= 0 && card.y >= 0 && card.right() <= sw as i32 && card.bottom() <= sh as i32);
+        let max_sc = st.body_max_scroll[IDX_LOOK];
+        if expect_no_scroll {
+            assert_eq!(max_sc, 0, "{sw}x{sh}@{s}: the whole page fits without scrolling");
+        }
+        // Scroll through the page; keep each control's largest visible rect in page coordinates
+        // (a control cut by the scroll clip at one offset is whole at another).
+        let mut best: Vec<(HitAction, Rect)> = Vec::new();
+        let mut sc = 0;
+        loop {
+            st.body_scroll[IDX_LOOK] = sc;
+            render_wizard(&mut st, &mut surf, &mut text);
+            for h in &st.hits {
+                let r = Rect::new(h.rect.x, h.rect.y + sc, h.rect.w, h.rect.h);
+                match best.iter_mut().find(|(a, _)| *a == h.action) {
+                    Some((_, old)) if old.w * old.h < r.w * r.h => *old = r,
+                    Some(_) => {}
+                    None => best.push((h.action.clone(), r)),
+                }
+            }
+            if sc >= max_sc {
+                break;
+            }
+            sc = (sc + px(40.0)).min(max_sc);
+        }
+        let hits = |f: &dyn Fn(&HitAction) -> bool| -> Vec<Rect> {
+            best.iter().filter(|(a, _)| f(a)).map(|(_, r)| *r).collect()
+        };
+        let ui = hits(&|a| matches!(a, HitAction::LookUiStyle(_)));
+        let styles = hits(&|a| matches!(a, HitAction::LookStyle(_)));
+        assert_eq!(ui.len(), 2);
+        assert_eq!(styles.len(), 2);
+        for r in ui.iter() {
+            assert_eq!(r.h, px(188.0), "{sw}x{sh}@{s}: Shell UI card keeps its full height");
+        }
+        for r in styles.iter() {
+            assert_eq!(r.h, px(172.0), "{sw}x{sh}@{s}: Classic Desktop / Modern Centered never clipped");
+            assert!(r.y > ui[0].bottom(), "style cards sit below the Shell UI cards");
+        }
+        let right_edge = clip.right() - px(12.0);
+        let live = hits(&|a| matches!(a, HitAction::LookLiveWallpaper(_)));
+        assert_eq!(live.len(), 4, "{sw}x{sh}@{s}: Off / Aurora Silk / Starfield / Polyhedra all shown");
+        for r in &live {
+            assert!(r.right() <= right_edge, "{sw}x{sh}@{s}: live wallpaper pill {r:?} past {right_edge}");
+            assert!(r.w > px(30.0) && r.h == px(28.0), "pill not clipped: {r:?}");
+        }
+        let wps = hits(&|a| matches!(a, HitAction::LookWallpaper(_)));
+        assert_eq!(wps.len(), list.len());
+        for r in &wps {
+            assert!(r.right() <= right_edge && r.h == px(80.0), "{sw}x{sh}@{s}: wallpaper card {r:?}");
+        }
+        // No two clickable things on the page overlap.
+        let page: Vec<Rect> = best
+            .iter()
+            .filter(|(a, _)| {
+                matches!(
+                    a,
+                    HitAction::LookUiStyle(_)
+                        | HitAction::LookStyle(_)
+                        | HitAction::LookMode(_)
+                        | HitAction::LookAccent(_)
+                        | HitAction::LookFolder(_)
+                        | HitAction::LookCorner(_)
+                        | HitAction::LookLiveWallpaper(_)
+                        | HitAction::LookWallpaper(_)
+                )
+            })
+            .map(|(_, r)| *r)
+            .collect();
+        for (i, a) in page.iter().enumerate() {
+            for b in &page[i + 1..] {
+                assert!(a.intersect(*b).is_none(), "{sw}x{sh}@{s}: {a:?} overlaps {b:?}");
+            }
+        }
+        // The thumbnails show the JPEG's colours (not an empty / black card).
+        let pix = surf.pixels();
+        let stride = sw as usize * 4;
+        let r0 = wps[0];
+        let (cx, cy) = ((r0.x + r0.w / 2) as usize, (r0.y - sc + px(28.0)) as usize);
+        let o = cy * stride + cx * 4;
+        let (b, g, r) = (pix[o], pix[o + 1], pix[o + 2]);
+        assert!(r > 150 && g < 90 && b < 110, "{sw}x{sh}@{s}: crimson thumbnail pixel is ({r},{g},{b})");
+        let r1 = wps[3];
+        let o = (r1.y - sc + px(28.0)) as usize * stride + (r1.x + r1.w / 2) as usize * 4;
+        assert!(pix[o + 1] > 120 && pix[o + 2] < 100, "emerald thumbnail is green");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn look_page_layout_fits_at_100_and_200_percent() {
+        check_look_layout(1920, 1080, 1.0, true);
+        check_look_layout(3840, 2160, 2.0, true);
+        // Small screens scroll, but still never clip a card or push a pill off the edge.
+        check_look_layout(1366, 768, 1.0, false);
+        check_look_layout(1280, 800, 1.5, false);
     }
 }
