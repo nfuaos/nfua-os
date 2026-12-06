@@ -1300,6 +1300,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nfua-setup-rs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nfua-common-rs",
+ "serde",
+ "serde_json",
+ "x11rb",
+]
+
+[[package]]
 name = "nfua-sharing-rs"
 version = "0.1.0"
 dependencies = [
@@ -1601,7 +1612,6 @@ dependencies = [
  "serde",
  "serde_json",
  "x11rb",
- "zbus",
 ]
 
 [[package]]

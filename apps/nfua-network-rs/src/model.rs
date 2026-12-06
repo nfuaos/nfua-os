@@ -269,7 +269,7 @@ pub fn speed_text(mbps: u32) -> String {
     if mbps == 0 {
         return String::new();
     }
-    if mbps >= 1000 && mbps % 1000 == 0 {
+    if mbps >= 1000 && mbps.is_multiple_of(1000) {
         return format!("{} Gbps", mbps / 1000);
     }
     if mbps >= 1000 {
@@ -310,7 +310,7 @@ pub fn format_num(n: u64) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, &c) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c as char);
@@ -739,6 +739,59 @@ fn group_wifi_networks(
 }
 
 /// Read a full `NetworkSnapshot` (honoring `$NFUA_NETWORK_FIXTURE` JSON for hermetic GUI/CLI tests).
+/// True if `iface` is a real VPN tunnel interface (`tun+`, `wg+`, `tap+`, `ppp+`, etc.)
+/// rather than a physical Ethernet / Wi-Fi / loopback adapter (`enp5s0`, `wlan0`, `eth0`, ...).
+pub fn is_valid_tunnel_iface(iface: &str) -> bool {
+    let trimmed = iface.trim();
+    if trimmed.is_empty() || trimmed.len() > 15 {
+        return false;
+    }
+    let base = trimmed.strip_suffix('+').unwrap_or(trimmed);
+    if base.is_empty() {
+        return false;
+    }
+    let bytes = base.as_bytes();
+    if !bytes[0].is_ascii_alphabetic()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return false;
+    }
+    const TUNNEL_PREFIXES: &[&str] = &[
+        "tun",
+        "tap",
+        "wg",
+        "ppp",
+        "ipsec",
+        "xfrm",
+        "utun",
+        "tailscale",
+        "nordlynx",
+        "mullvad",
+        "proton",
+    ];
+    let low = base.to_ascii_lowercase();
+    TUNNEL_PREFIXES.iter().any(|&pfx| {
+        if let Some(rest) = low.strip_prefix(pfx) {
+            rest.is_empty()
+                || matches!(rest.as_bytes()[0], b'0'..=b'9' | b'-' | b'_')
+        } else {
+            false
+        }
+    })
+}
+
+fn is_tunnel_device(dev: &Device) -> bool {
+    let iface = if dev.ip_iface.is_empty() {
+        dev.iface.as_str()
+    } else {
+        dev.ip_iface.as_str()
+    };
+    !matches!(dev.kind.as_str(), "ethernet" | "wifi" | "loopback" | "bridge")
+        && is_valid_tunnel_iface(iface)
+}
+
 pub fn snapshot(client: &mut NmClient) -> NetworkSnapshot {
     if let Ok(fixture) = env::var("NFUA_NETWORK_FIXTURE") {
         if !fixture.is_empty() {
@@ -1039,11 +1092,11 @@ pub fn snapshot(client: &mut NmClient) -> NetworkSnapshot {
                 if let Some(dev) = snap
                     .devices
                     .iter()
-                    .find(|d| d.active.as_deref() == Some(a.path.as_str()))
+                    .find(|d| d.active.as_deref() == Some(a.path.as_str()) && is_tunnel_device(d))
                     .or_else(|| {
                         snap.devices
                             .iter()
-                            .find(|d| a.devices.iter().any(|dp| dp == &d.path))
+                            .find(|d| a.devices.iter().any(|dp| dp == &d.path) && is_tunnel_device(d))
                     })
                 {
                     p.device_iface = if dev.ip_iface.is_empty() {
@@ -1088,7 +1141,7 @@ pub fn snapshot(client: &mut NmClient) -> NetworkSnapshot {
     snap
 }
 
-pub fn visible_devices<'a>(snap: &'a NetworkSnapshot, show_hidden: bool) -> Vec<&'a Device> {
+pub fn visible_devices(snap: &NetworkSnapshot, show_hidden: bool) -> Vec<&Device> {
     snap.devices
         .iter()
         .filter(|d| show_hidden || (!K::is_hidden_kind(&d.kind) && d.real))
@@ -1663,5 +1716,31 @@ mod tests {
         assert_eq!(security_of(0, K::SEC_KEY_MGMT_PSK, 0), "wpa-psk");
         assert_eq!(security_of(0, 0, K::SEC_KEY_MGMT_SAE), "sae");
         assert_eq!(security_of(0, 0, K::SEC_KEY_MGMT_8021X), "wpa-eap");
+    }
+
+    #[test]
+    fn test_tunnel_iface_allowlist_rejects_physical_adapters() {
+        assert!(is_valid_tunnel_iface("tun+"));
+        assert!(is_valid_tunnel_iface("tun0"));
+        assert!(is_valid_tunnel_iface("wg+"));
+        assert!(is_valid_tunnel_iface("wg-office"));
+        assert!(is_valid_tunnel_iface("tap0"));
+        assert!(is_valid_tunnel_iface("ppp0"));
+        assert!(!is_valid_tunnel_iface("enp5s0"));
+        assert!(!is_valid_tunnel_iface("wlan0"));
+        assert!(!is_valid_tunnel_iface("eth0"));
+        assert!(!is_valid_tunnel_iface("lo"));
+        assert!(!is_valid_tunnel_iface("+"));
+        assert!(!is_valid_tunnel_iface("tun0;id"));
+        assert!(!is_valid_tunnel_iface("tunnel_eth0"));
+
+        assert!(!is_tunnel_device(&eth("enp5s0", K::ACTIVATED, "Wired")));
+        let wg_dev = Device {
+            iface: "wg0".into(),
+            ip_iface: "wg0".into(),
+            kind: "wireguard".into(),
+            ..Default::default()
+        };
+        assert!(is_tunnel_device(&wg_dev));
     }
 }

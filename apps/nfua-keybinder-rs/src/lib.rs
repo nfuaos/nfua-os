@@ -12,6 +12,7 @@ mod gate;
 mod journal;
 mod kb_view;
 mod keyboard;
+mod layouts;
 mod look;
 mod model;
 mod names;
@@ -32,7 +33,9 @@ use readers::CollectResult;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
@@ -54,8 +57,8 @@ usage: nfua-keybinder [--list [--json] [--all] [--layer L] [--key K]] [--plan \"
   --undo [ID]         undo the last change (or change ID) of the journal
   --changes [--json]  the journal: every change, what it did, its backup
   --changed-keys      shortcut properties changed through Key Binder (net of undos), one per line
-  --export FILE       write a profile of the own shortcut lists + remaps (read only)
-  --import FILE       make the shortcut lists + remaps equal to a profile (backup first)
+  --export FILE       write a profile of the own shortcut lists + remaps (read only, 0600, fails if exists)
+  --import FILE [--yes]  dry-run planned changes for a profile; pass --yes to backup and apply
   --backups           list the automatic backups
   --restore-backup F  put a backup (or profile) back
   --reset-remaps      remove every own key remap and load the plain keyboard map again
@@ -298,6 +301,47 @@ fn write_command(word: &str, args: &[String]) -> i32 {
                 println!("nothing to change: the settings already equal {f}");
                 return 0;
             }
+            if word == "--import" && !has_flag(args, "--yes") {
+                if has_flag(args, "--json") {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "dry_run": true,
+                            "file": f,
+                            "ops": ops,
+                        }))
+                        .unwrap_or_else(|_| "{}".into())
+                    );
+                } else {
+                    println!("Planned changes for {f} ({} op(s)):", ops.len());
+                    for op in &ops {
+                        let kind = op.get("kind").and_then(Value::as_str).unwrap_or("op");
+                        match kind {
+                            "xfconf" => {
+                                let p = op.get("path").and_then(Value::as_str).unwrap_or("");
+                                match op.get("after").and_then(Value::as_str) {
+                                    Some(v) => println!("  set {p} = {v:?}"),
+                                    None => println!("  reset {p}"),
+                                }
+                            }
+                            "remaps" => {
+                                println!("  xkb remaps = {}", op.get("after").unwrap_or(&Value::Null));
+                            }
+                            "file" => {
+                                let p = op.get("path").and_then(Value::as_str).unwrap_or("");
+                                if op.get("after").is_some_and(Value::is_null) {
+                                    println!("  remove {p}");
+                                } else {
+                                    println!("  write {p}");
+                                }
+                            }
+                            _ => println!("  {op}"),
+                        }
+                    }
+                    println!("(dry run: nothing changed; pass --yes to apply)");
+                }
+                return 0;
+            }
             let base = Path::new(&f)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -532,9 +576,23 @@ fn dispatch(args: &[String]) -> i32 {
             }
         };
         let body = serde_json::to_string_pretty(&snap).unwrap_or_else(|_| "{}".into());
-        if let Err(e) = fs::write(&dst, body) {
-            eprintln!("{APP}: {e}");
-            return 1;
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&dst)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(body.as_bytes()) {
+                    eprintln!("{APP}: {e}");
+                    return 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("{APP}: {e}");
+                return 1;
+            }
         }
         let n_xf = snap["xfconf"].as_object().map(|m| m.len()).unwrap_or(0);
         let n_rm = snap["xkb"]["remaps"]
@@ -605,7 +663,8 @@ fn dispatch(args: &[String]) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {

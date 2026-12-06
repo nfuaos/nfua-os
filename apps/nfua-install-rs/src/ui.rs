@@ -31,6 +31,7 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{InstanceLock, LineServer};
@@ -52,7 +53,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::appimage;
 use crate::licence;
-use crate::aptplan::{self, AptPlan, PlanRequest};
+use crate::aptplan::{self, AptPlan, PlanEntry, PlanRequest};
 use crate::auto_updates::{self, AutoConfig, UserAutoPrefs};
 use crate::autofix;
 use crate::catalog::{self, AppItem, CatalogStore, DebRouteSpec, BROWSE_CATS, RESOLVE_DOWNLOAD_URL};
@@ -778,7 +779,7 @@ pub(crate) enum PathPromptKind {
 pub(crate) enum PendingFollowup {
     None,
     WinBoatDeb {
-        item: AppItem,
+        item: Box<AppItem>,
         missing_apt: Vec<String>,
     },
     ResolveInstall {
@@ -805,7 +806,7 @@ pub(crate) enum PendingFollowup {
     LaunchSteamStage2,
     /// Epic Games Store `.deb` finished cleanly: configure GPU rendering and launch seamlessly.
     ConfigureAndLaunchEpic,
-    /// Discord `.deb` finished cleanly: configure `SKIP_HOST_UPDATE: true` to prevent lockout walls.
+    /// Discord `.deb` finished cleanly: select the catalog card without disabling Discord updates.
     ConfigureDiscord,
     /// Replace the user's own default compatibility tool (asked for in a confirmation).
     SetDefaultTool { tool: String },
@@ -843,7 +844,7 @@ pub(crate) fn resolve_remove_route(
             .filter(|s| !s.is_empty())
             .unwrap_or(&item.pkg_id)
             .to_string();
-        if app_id.is_empty() {
+        if app_id.is_empty() || !aptplan::valid_flatpak_id(&app_id) {
             return RemoveRoute::None;
         }
         let scope_flag = if flatpak_apps
@@ -921,12 +922,14 @@ pub(crate) fn plan_extras_action(
                 }
                 "flatpak" => {
                     if let Some(ref fid) = st.flatpak {
-                        if is_remove {
-                            if fp_set.contains(fid.as_str()) {
+                        if aptplan::valid_flatpak_id(fid) {
+                            if is_remove {
+                                if fp_set.contains(fid.as_str()) {
+                                    push_uniq(&mut plan.flatpak_ids, fid.clone());
+                                }
+                            } else if !fp_set.contains(fid.as_str()) {
                                 push_uniq(&mut plan.flatpak_ids, fid.clone());
                             }
-                        } else if !fp_set.contains(fid.as_str()) {
-                            push_uniq(&mut plan.flatpak_ids, fid.clone());
                         }
                     }
                 }
@@ -971,12 +974,14 @@ pub(crate) fn plan_extras_action(
                         push_uniq(&mut plan.apt_pkgs, pkg.to_string());
                     }
                 } else if let Some(fid) = part.strip_prefix("flatpak:") {
-                    if is_remove {
-                        if fp_set.contains(fid) {
+                    if aptplan::valid_flatpak_id(fid) {
+                        if is_remove {
+                            if fp_set.contains(fid) {
+                                push_uniq(&mut plan.flatpak_ids, fid.to_string());
+                            }
+                        } else if !fp_set.contains(fid) {
                             push_uniq(&mut plan.flatpak_ids, fid.to_string());
                         }
-                    } else if !fp_set.contains(fid) {
-                        push_uniq(&mut plan.flatpak_ids, fid.to_string());
                     }
                 } else if let Some(comp) = by_id.get(part.as_str()) {
                     visit_comp(comp, &mut plan);
@@ -997,12 +1002,14 @@ pub(crate) fn plan_extras_action(
                         push_uniq(&mut plan.apt_pkgs, pkg.to_string());
                     }
                 } else if let Some(fid) = part.strip_prefix("flatpak:") {
-                    if is_remove {
-                        if fp_set.contains(fid) {
+                    if aptplan::valid_flatpak_id(fid) {
+                        if is_remove {
+                            if fp_set.contains(fid) {
+                                push_uniq(&mut plan.flatpak_ids, fid.to_string());
+                            }
+                        } else if !fp_set.contains(fid) {
                             push_uniq(&mut plan.flatpak_ids, fid.to_string());
                         }
-                    } else if !fp_set.contains(fid) {
-                        push_uniq(&mut plan.flatpak_ids, fid.to_string());
                     }
                 }
             }
@@ -1048,14 +1055,14 @@ pub(crate) enum ModalKind {
         red_ticked: bool,
         is_error_only: bool,
         confirm_label: String,
-        pending_req: Option<PlanRequest>,
+        pending_req: Option<Box<PlanRequest>>,
         app_label: String,
         cleanup_dir: Option<PathBuf>,
         followup: PendingFollowup,
         scroll: i32,
         max_scroll: i32,
         /// A package that asks for its publisher's licence: the text to read before ticking.
-        eula: Option<EulaView>,
+        eula: Option<Box<EulaView>>,
     },
     Progress {
         status_line: String,
@@ -1808,7 +1815,7 @@ impl AppState {
             changed = true;
             match ev {
                 BgEvent::UpdatesLoaded(plan) => {
-                    self.updates_ticked = vec![false; plan.upgrade.len()];
+                    self.updates_ticked = vec![true; plan.upgrade.len()];
                     self.updates_plan = Some(plan);
                 }
                 BgEvent::EulaLoaded { package, result } => {
@@ -2070,23 +2077,19 @@ impl AppState {
     fn wait_updates_for_shot(&mut self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while self.updates_plan.is_none() && Instant::now() < deadline {
-            if let Ok(ev) = self.bg_rx.recv_timeout(Duration::from_millis(50)) {
-                if let BgEvent::UpdatesLoaded(plan) = ev {
-                    self.updates_ticked = vec![false; plan.upgrade.len()];
-                    self.updates_plan = Some(plan);
-                    break;
-                }
+            if let Ok(BgEvent::UpdatesLoaded(plan)) = self.bg_rx.recv_timeout(Duration::from_millis(50)) {
+                self.updates_ticked = vec![true; plan.upgrade.len()];
+                self.updates_plan = Some(plan);
+                break;
             }
         }
     }
 
     fn open_file(&mut self, path: &Path) {
         let low = path.to_string_lossy().to_ascii_lowercase();
-        if low.ends_with(".zip") || low.ends_with(".run") {
-            if resolve_setup::inspect_archive(path).is_ok() {
-                self.start_resolve_archive_flow(path);
-                return;
-            }
+        if (low.ends_with(".zip") || low.ends_with(".run")) && resolve_setup::inspect_archive(path).is_ok() {
+            self.start_resolve_archive_flow(path);
+            return;
         }
         let mut insp = deb::inspect_file(path);
         if !insp.name.is_empty() {
@@ -2110,6 +2113,17 @@ impl AppState {
         deb_path: Option<String>,
         app_label: Option<String>,
     ) {
+        self.start_apt_change_with_hash(op, pkgs, deb_path, None, app_label);
+    }
+
+    fn start_apt_change_with_hash(
+        &mut self,
+        op: &str,
+        pkgs: Vec<String>,
+        deb_path: Option<String>,
+        deb_sha256: Option<String>,
+        app_label: Option<String>,
+    ) {
         if let Some(why) = aptplan::automation_refusal() {
             self.modal = Some(ModalState::info(
                 "App Installer",
@@ -2127,6 +2141,7 @@ impl AppState {
             op: op.to_string(),
             packages: pkgs,
             deb: deb_path,
+            deb_sha256,
             ..Default::default()
         };
         if op == "refresh" {
@@ -2148,7 +2163,13 @@ impl AppState {
                 "accept": {"remove": [], "downgrade": []},
                 "token": tok,
             });
-            deb::call_helper_run(&refresh_req).map(|_| ())
+            deb::call_helper_run(&refresh_req).and_then(|res| {
+                if deb::helper_ok(&res) {
+                    Ok(())
+                } else {
+                    Err(deb::helper_error(&res, "Package list refresh failed."))
+                }
+            })
         });
     }
 
@@ -2225,7 +2246,13 @@ impl AppState {
                     "accept": {"remove": [], "downgrade": []},
                     "token": tok,
                 });
-                deb::call_helper_run(&refresh_req).map(|_| ())
+                deb::call_helper_run(&refresh_req).and_then(|res| {
+                    if deb::helper_ok(&res) {
+                        Ok(())
+                    } else {
+                        Err(deb::helper_error(&res, "Package list refresh failed."))
+                    }
+                })
             },
         );
     }
@@ -2366,6 +2393,7 @@ impl AppState {
                 op: "deb".to_string(),
                 packages: Vec::new(),
                 deb: Some(dl.deb_path.to_string_lossy().into_owned()),
+                deb_sha256: Some(insp.sha256.clone()),
                 ..Default::default()
             };
             let tx_r = tx.clone();
@@ -2605,7 +2633,7 @@ impl AppState {
             ));
             final_req.licence_accepted = true;
             let package = licensed[0].clone();
-            eula = Some(EulaView { package: package.clone(), state: EulaState::Loading, scroll: 0, max_scroll: 0 });
+            eula = Some(Box::new(EulaView { package: package.clone(), state: EulaState::Loading, scroll: 0, max_scroll: 0 }));
             let (tx, wake) = (self.bg_tx.clone(), Arc::clone(&self.wake));
             std::thread::spawn(move || {
                 let result = licence::load_eula(&package, &licence::EulaSources::live());
@@ -2627,7 +2655,7 @@ impl AppState {
                 red_ticked: red.is_empty() && !needs_licence,
                 is_error_only: false,
                 confirm_label: "Continue".to_string(),
-                pending_req: Some(final_req),
+                pending_req: Some(Box::new(final_req)),
                 app_label,
                 cleanup_dir,
                 followup: PendingFollowup::None,
@@ -2670,14 +2698,14 @@ impl AppState {
             cleanup_temp_dir(cleanup_dir.as_deref());
             return;
         }
-        if let (Some(req), Some(e)) = (pending_req.as_mut(), eula.as_ref()) {
+        if let (Some(req), Some(e)) = (pending_req.as_deref_mut(), eula.as_deref()) {
             licence::apply_tick(req, licence_tick_state(e));
         }
         if let Some(req) = pending_req {
             if !matches!(followup, PendingFollowup::None) {
                 self.pending_after_job = Some(followup);
             }
-            self.start_helper_job(req, app_label, cleanup_dir);
+            self.start_helper_job(*req, app_label, cleanup_dir);
         } else {
             cleanup_temp_dir(cleanup_dir.as_deref());
             self.run_pending_followup(followup);
@@ -2700,7 +2728,7 @@ impl AppState {
                         Some("WinBoat prerequisites".to_string()),
                     );
                 } else {
-                    self.start_deb_program_install(item);
+                    self.start_deb_program_install(*item);
                 }
             }
             PendingFollowup::ResolveInstall {
@@ -2797,14 +2825,6 @@ impl AppState {
                 }
             }
             PendingFollowup::ConfigureDiscord => {
-                let note = if !aptplan::is_automation_session() {
-                    match autofix::configure_discord_skip_host_update(&paths::home_dir()) {
-                        Ok(_) => "Discord is installed and ready (update lockout disabled \u{2014} apply updates anytime from the Updates tab).",
-                        Err(_) => "Discord is installed and ready.",
-                    }
-                } else {
-                    "Discord is installed and ready."
-                };
                 if let Some(discord_item) = self
                     .catalog
                     .items
@@ -2815,7 +2835,7 @@ impl AppState {
                     self.selected_key = Some(discord_item.key.clone());
                     self.detail_scroll_y = 0;
                 }
-                self.status_note = note.to_string();
+                self.status_note = "Discord is installed and ready.".to_string();
             }
             PendingFollowup::SetDefaultTool { tool } => {
                 match steam::apply_default(&paths::home_dir(), &tool, true) {
@@ -2836,7 +2856,27 @@ impl AppState {
         }
     }
 
-    /// Immediately switch to the live progress modal and execute the privileged helper call
+    /// Verify that a staged `.deb` matches its pinned verified SHA-256 immediately before invoking helperd.
+pub(crate) fn verify_pinned_deb_before_helper(
+    dpath: &str,
+    deb_sha256: Option<&str>,
+) -> Result<String, String> {
+    let expected = deb_sha256.ok_or_else(|| {
+        "Missing verified SHA-256 digest for package file; installation refused.".to_string()
+    })?;
+    if !deb::is_valid_sha256_hex(expected) {
+        return Err("Pinned package SHA-256 digest is invalid.".to_string());
+    }
+    let (_, sha) = deb::sha256_file(Path::new(dpath))?;
+    if !sha.eq_ignore_ascii_case(expected) {
+        return Err(
+            "The package file changed after verification and was rejected for safety.".to_string(),
+        );
+    }
+    Ok(sha)
+}
+
+/// Immediately switch to the live progress modal and execute the privileged helper call
     /// on a background thread so the UI never freezes (even while Polkit is open!).
     fn start_helper_job(
         &mut self,
@@ -2890,8 +2930,9 @@ impl AppState {
                     status: "Verifying package checksum...".to_string(),
                 });
                 wake.wake();
-                match deb::sha256_file(Path::new(dpath)) {
-                    Ok((_, sha)) => {
+                let verified_res = Self::verify_pinned_deb_before_helper(dpath, req.deb_sha256.as_deref());
+                match verified_res {
+                    Ok(sha) => {
                         payload["deb"] = json!(dpath);
                         payload["sha256"] = json!(sha);
                     }
@@ -2988,7 +3029,7 @@ impl AppState {
 
             let (ok, message) = match run_res {
                 Ok(res) => {
-                    let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    let ok = deb::helper_ok(&res);
                     let hist_pkgs = if req.packages.is_empty() && !app_label.is_empty() {
                         vec![app_label.clone()]
                     } else {
@@ -3107,7 +3148,7 @@ impl AppState {
                             let _ = autofix::cleanup_removed_desktop_shortcuts(
                                 &desktop_dir,
                                 app_id,
-                                &[app_id.clone()],
+                                std::slice::from_ref(app_id),
                             );
                         }
                     }
@@ -3286,7 +3327,7 @@ impl AppState {
         std::thread::spawn(move || {
             let (ok, message) = match auto_updates::apply_settings(&cfg, &prefs) {
                 Ok(res) => {
-                    let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    let ok = deb::helper_ok(&res);
                     if ok {
                         (true, auto_updates::summary_line(&cfg))
                     } else {
@@ -3320,6 +3361,10 @@ impl AppState {
                 return;
             }
             if let Some(ref fid) = it.flatpak_id {
+                if !aptplan::valid_flatpak_id(fid) {
+                    self.status_note = format!("Invalid Flatpak application ID: {fid}");
+                    return;
+                }
                 self.start_flatpak_job(
                     &format!("Installing {}", it.title),
                     &format!("Installing {} from Flathub...", it.title),
@@ -3327,6 +3372,7 @@ impl AppState {
                         "install".into(),
                         "--user".into(),
                         "-y".into(),
+                        "--".into(),
                         "flathub".into(),
                         fid.clone(),
                     ],
@@ -3365,6 +3411,7 @@ impl AppState {
                         "uninstall".into(),
                         scope_flag.into(),
                         "-y".into(),
+                        "--".into(),
                         app_id,
                     ],
                 );
@@ -3406,7 +3453,7 @@ impl AppState {
                 red_ticked: true,
                 is_error_only: false,
                 confirm_label: "Continue".to_string(),
-                pending_req: Some(PlanRequest { op: "install".to_string(), packages, ..Default::default() }),
+                pending_req: Some(Box::new(PlanRequest { op: "install".to_string(), packages, ..Default::default() })),
                 app_label: title,
                 cleanup_dir: None,
                 followup: PendingFollowup::SteamSetup,
@@ -3534,7 +3581,7 @@ impl AppState {
                         return Ok(format!("{} is already installed", rel.tag));
                     }
                     let r = geproton::install_latest(rel, &cancel_flag, report.clone())?;
-                    dpkg::append_history("ge-proton", &[r.tag.clone()], true, Some(0), false);
+                    dpkg::append_history("ge-proton", std::slice::from_ref(&r.tag), true, Some(0), false);
                     let kept_note = if r.kept_older.is_empty() {
                         String::new()
                     } else {
@@ -3647,7 +3694,7 @@ impl AppState {
                 app_label: "WinBoat".to_string(),
                 cleanup_dir: None,
                 followup: PendingFollowup::WinBoatDeb {
-                    item,
+                    item: Box::new(item),
                     missing_apt: prereqs.missing_apt,
                 },
                 scroll: 0,
@@ -3847,7 +3894,7 @@ impl AppState {
             cleanup_temp_dir(staged.staging_dir.as_deref());
             let (ok, message) = match res {
                 Ok(v) => {
-                    let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    let ok = deb::helper_ok(&v);
                     dpkg::append_history(
                         "install-resolve",
                         &[format!("DaVinci Resolve {edition} {version}")],
@@ -4091,8 +4138,8 @@ impl AppState {
             });
             let (ok, message) = match res {
                 Ok(v) => {
-                    let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
-                    dpkg::append_history("undo", &[set_id.clone()], ok, Some(if ok { 0 } else { 1 }), false);
+                    let ok = deb::helper_ok(&v);
+                    dpkg::append_history("undo", std::slice::from_ref(&set_id), ok, Some(if ok { 0 } else { 1 }), false);
                     if ok {
                         (true, format!("Reverted update set {set_id}."))
                     } else {
@@ -4226,15 +4273,20 @@ impl AppState {
             let mut all_ok = true;
             let mut last_err = String::new();
             for fid in &flatpak_ids {
+                if !aptplan::valid_flatpak_id(fid) {
+                    all_ok = false;
+                    last_err = format!("Invalid Flatpak application ID: {fid}");
+                    continue;
+                }
                 let scope_flag = if fp_apps.iter().any(|a| a.id == *fid && a.scope == "system") {
                     "--system"
                 } else {
                     "--user"
                 };
                 let args: Vec<String> = if is_remove {
-                    vec!["uninstall".into(), scope_flag.into(), "-y".into(), fid.clone()]
+                    vec!["uninstall".into(), scope_flag.into(), "-y".into(), "--".into(), fid.clone()]
                 } else {
-                    vec!["install".into(), "--user".into(), "-y".into(), "flathub".into(), fid.clone()]
+                    vec!["install".into(), "--user".into(), "-y".into(), "--".into(), "flathub".into(), fid.clone()]
                 };
                 let _ = tx.send(BgEvent::Progress {
                     job_id,
@@ -4342,7 +4394,13 @@ impl AppState {
             return;
         }
         if info.kind == "deb" {
-            self.start_apt_change("deb", Vec::new(), Some(info.path), Some(info.name));
+            self.start_apt_change_with_hash(
+                "deb",
+                Vec::new(),
+                Some(info.path),
+                Some(info.sha256),
+                Some(info.name),
+            );
         } else if info.kind == "appimage" {
             self.start_appimage_install(PathBuf::from(&info.path), info.name);
         }
@@ -4371,7 +4429,7 @@ impl AppState {
         std::thread::spawn(move || {
             let (ok, message) = match appimage::install(&src, None) {
                 Ok(res) => {
-                    dpkg::append_history("appimage-install", &[res.name.clone()], true, Some(0), false);
+                    dpkg::append_history("appimage-install", std::slice::from_ref(&res.name), true, Some(0), false);
                     (
                         true,
                         format!(
@@ -4421,7 +4479,7 @@ impl AppState {
         }
         match appimage::remove(&entry.id, None) {
             Ok(removed) => {
-                dpkg::append_history("appimage-remove", &[removed.name.clone()], true, Some(0), false);
+                dpkg::append_history("appimage-remove", std::slice::from_ref(&removed.name), true, Some(0), false);
                 self.appimages = dpkg::read_appimages();
                 self.history = dpkg::read_history();
                 self.selected_appimage = None;
@@ -4880,7 +4938,8 @@ fn calc_button_width(
     min_logical_w: i32,
 ) -> i32 {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let tw = text.measure_width(label, pt(9.0), scale, FontRole::UiBold);
+    let lbl = i18n::tr_dyn(label);
+    let tw = text.measure_width(&lbl, pt(9.0), scale, FontRole::UiBold);
     let sh = if with_shield { s(14) + s(6) } else { 0 };
     (tw + sh + s(26)).max(s(min_logical_w))
 }
@@ -4996,7 +5055,7 @@ fn draw_pill_button(
 
     fill_rounded_rect(surf, x, y, w, h, radius, bg);
     if let Some(bc) = bdr {
-        stroke_rounded_rect(surf, x, y, w, h, radius, bdr_w, bc);
+        stroke_rounded_rect(surf, (x, y, w, h), radius, bdr_w, bc);
     }
 
     let lpx = if full_pill { pt(8.5) } else { pt(9.0) };
@@ -5013,7 +5072,8 @@ fn draw_pill_button(
     };
     let icon_gap = if icon_sz > 0 { s(5) } else { 0 };
     let max_lbl_w = (w - icon_sz - icon_gap - s(12)).max(s(24));
-    let vis = elide_text(text, label, lpx, scale, role, max_lbl_w);
+    let lbl = i18n::tr_dyn(label);
+    let vis = elide_text(text, &lbl, lpx, scale, role, max_lbl_w);
     let tw = text.measure_width(&vis, lpx, scale, role);
     let total_w = icon_sz + icon_gap + tw;
     let start_x = x + ((w - total_w) / 2).max(s(6));
@@ -5055,12 +5115,13 @@ fn draw_badge_pill(
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let lpx = pt(7.8);
     let role = FontRole::UiBold;
-    let tw = text.measure_width(label, lpx, scale, role);
+    let lbl = i18n::tr_dyn(label);
+    let tw = text.measure_width(&lbl, lpx, scale, role);
     let pw = tw + s(14);
     let r = h / 2;
     fill_rounded_rect(surf, x, y, pw, h, r, bg);
     if let Some(bc) = bdr {
-        stroke_rounded_rect(surf, x, y, pw, h, r, s(1).max(1), bc);
+        stroke_rounded_rect(surf, (x, y, pw, h), r, s(1).max(1), bc);
     }
     let (a, d, _) = text.line_metrics(lpx, scale, role);
     surf.draw_text(
@@ -5068,7 +5129,7 @@ fn draw_badge_pill(
         x + s(7),
         y + (h + a - d) / 2,
         x + pw - s(4),
-        label,
+        &lbl,
         lpx,
         scale,
         role,
@@ -5096,12 +5157,13 @@ fn draw_working_badge_pill(
     let role = FontRole::UiBold;
     let sp_sz = s(11);
     let sp_gap = s(5);
-    let tw = text.measure_width(label, lpx, scale, role);
+    let lbl = i18n::tr_dyn(label);
+    let tw = text.measure_width(&lbl, lpx, scale, role);
     let pw = sp_sz + sp_gap + tw + s(14);
     let r = h / 2;
     fill_rounded_rect(surf, x, y, pw, h, r, bg);
     if let Some(bc) = bdr {
-        stroke_rounded_rect(surf, x, y, pw, h, r, s(1).max(1), bc);
+        stroke_rounded_rect(surf, (x, y, pw, h), r, s(1).max(1), bc);
     }
     draw_spinner_icon(surf, x + s(6), y + (h - sp_sz) / 2, sp_sz, fg, spinner_angle_deg());
     let (a, d, _) = text.line_metrics(lpx, scale, role);
@@ -5110,7 +5172,7 @@ fn draw_working_badge_pill(
         x + s(6) + sp_sz + sp_gap,
         y + (h + a - d) / 2,
         x + pw - s(4),
-        label,
+        &lbl,
         lpx,
         scale,
         role,
@@ -5226,7 +5288,7 @@ fn render_all(
         hdr_x + logo_sz + s(10),
         hdr_y + (logo_sz + ba - bd) / 2,
         sb_w - s(10),
-        "App Installer",
+        i18n::tr("App Installer"),
         pt(11.0),
         scale,
         FontRole::UiBold,
@@ -5306,7 +5368,7 @@ fn render_all(
             ix + ic_sz + s(10),
             baseline,
             row_inset + row_w - s(8) - badge_reserve,
-            label,
+            i18n::tr(label),
             pt(9.5),
             scale,
             role,
@@ -5353,7 +5415,13 @@ fn render_all(
 
     // Subtle footer stats at bottom of navigation rail
     let inst_curated = st.catalog.items.iter().filter(|it| it.installed).count();
-    let foot_str = format!("{} installed \u{00b7} {} apps", inst_curated, st.catalog.items.len());
+    let foot_str = format!(
+        "{} {} \u{00b7} {} {}",
+        inst_curated,
+        i18n::tr("installed"),
+        st.catalog.items.len(),
+        i18n::tr("apps")
+    );
     let (fa, _, fh) = text.line_metrics(pt(8.2), scale, FontRole::UiRegular);
     let foot_y = h - fh - s(14);
     if foot_y > ny + s(20) {
@@ -5381,14 +5449,14 @@ fn render_all(
         let bx = rx + s(18);
         let bw = rw - s(36);
         fill_rounded_rect(surf, bx, s(10), bw, bh, s(7), pal.alpha_bg);
-        stroke_rounded_rect(surf, bx, s(10), bw, bh, s(7), s(1).max(1), pal.alpha_border);
+        stroke_rounded_rect(surf, (bx, s(10), bw, bh), s(7), s(1).max(1), pal.alpha_border);
         let (ra, rd, _) = text.line_metrics(pt(8.5), scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             bx + s(12),
             s(10) + (bh + ra - rd) / 2,
             bx + bw - s(12),
-            "Read-only: started from an automation session. Searching and checking plans still work.",
+            i18n::tr("Read-only: started from an automation session. Searching and checking plans still work."),
             pt(8.5),
             scale,
             FontRole::UiRegular,
@@ -5457,7 +5525,7 @@ fn draw_eula_text(
 ) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     fill_rounded_rect(surf, r.x, r.y, r.w, r.h, s(8), pal.field);
-    stroke_rounded_rect(surf, r.x, r.y, r.w, r.h, s(8), s(1).max(1), pal.field_border);
+    stroke_rounded_rect(surf, (r.x, r.y, r.w, r.h), s(8), s(1).max(1), pal.field_border);
     let sb_w = s(SCROLLBAR_W_LPX);
     let pad = s(12);
     let wrap_w = r.w - pad * 2 - sb_w - s(4);
@@ -5548,14 +5616,15 @@ fn render_licence_prompt(
     let (mx, my, mw, mh) = compute_modal_rect(w, h, 640, 600, scale);
     let pad = s(20);
     fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
-    stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
+    stroke_rounded_rect(surf, (mx, my, mw, mh), s(12), s(1).max(1), pal.card_border_hover);
     let (ta, _, tlh) = text.line_metrics(pt(12.0), scale, FontRole::UiBold);
     let (la, _, llh) = text.line_metrics(pt(9.5), scale, FontRole::UiRegular);
     let (ba, _, blh) = text.line_metrics(pt(9.0), scale, FontRole::UiBold);
     let mut y = my + s(18);
-    surf.draw_text(text, mx + pad, y + ta, mx + mw - pad, "End-User License Agreement", pt(12.0), scale, FontRole::UiBold, pal.text);
+    surf.draw_text(text, mx + pad, y + ta, mx + mw - pad, i18n::tr("End-User License Agreement"), pt(12.0), scale, FontRole::UiBold, pal.text);
     y += tlh + s(4);
-    let sub = format!("{} asks you to accept its publisher's licence before it is set up.", p.doc.package);
+    let sub = i18n::tr("{pkg} asks you to accept its publisher's licence before it is set up.")
+        .replace("{pkg}", &p.doc.package);
     for l in wrap_lines(text, &sub, pt(9.5), scale, FontRole::UiRegular, mw - pad * 2, 2) {
         surf.draw_text(text, mx + pad, y + la, mx + mw - pad, &l, pt(9.5), scale, FontRole::UiRegular, pal.text_dim);
         y += llh + s(2);
@@ -5570,7 +5639,7 @@ fn render_licence_prompt(
     p.max_scroll = msc;
     let ty = r.y + r.h + s(10);
     let cb = s(16);
-    draw_checkbox(surf, r.x, ty + s(2), cb, p.ticked, pal.field, pal.accent, pal.accent);
+    draw_checkbox(surf, r.x, ty + s(2), cb, p.ticked, (pal.field, pal.accent, pal.accent));
     for (i, l) in wrap_lines(text, licence::TICK_TEXT, pt(9.0), scale, FontRole::UiBold, r.w - cb - s(10), 2).iter().enumerate() {
         surf.draw_text(text, r.x + cb + s(8), ty + (i as i32) * (blh + s(2)) + ba, mx + mw - pad, l, pt(9.0), scale, FontRole::UiBold, pal.text);
     }
@@ -5628,13 +5697,13 @@ fn render_modal(
             eula,
             ..
         } => {
-            let tick_text = tick_label(pending_req.as_ref(), lines, eula.as_ref());
+            let tick_text = tick_label(pending_req.as_deref(), lines, eula.as_deref());
             // With a licence to read the dialog is taller: the change list on top, the text below.
             let (pref_w, pref_h) = if eula.is_some() { (640, 640) } else { (580, 440) };
             let (mx, my, mw, mh) = compute_modal_rect(w, h, pref_w, pref_h, scale);
             let pad = s(20);
             fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
-            stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
+            stroke_rounded_rect(surf, (mx, my, mw, mh), s(12), s(1).max(1), pal.card_border_hover);
 
             // Header with icon tile + bold 12pt title + 9.5pt subtitle (zero overlap!)
             let tile_sz = s(40);
@@ -5692,7 +5761,7 @@ fn render_modal(
             };
 
             fill_rounded_rect(surf, list_x, list_y, list_w, list_h, s(8), pal.field);
-            stroke_rounded_rect(surf, list_x, list_y, list_w, list_h, s(8), s(1).max(1), pal.line);
+            stroke_rounded_rect(surf, (list_x, list_y, list_w, list_h), s(8), s(1).max(1), pal.line);
 
             let sb_w = s(SCROLLBAR_W_LPX);
             let inner_w = list_w - sb_w - s(6);
@@ -5821,7 +5890,7 @@ fn render_modal(
             }
 
             st.eula_rect = RectI { x: 0, y: 0, w: 0, h: 0 };
-            if let Some(e) = eula.as_mut() {
+            if let Some(e) = eula.as_deref_mut() {
                 let r = RectI { x: list_x, y: eula_y, w: list_w, h: eula_h };
                 st.eula_rect = r;
                 draw_eula_reader(surf, text, st, pal, scale, r, e);
@@ -5836,7 +5905,7 @@ fn render_modal(
                 let ty = tick_top + s(10);
                 let cb = s(16);
                 let (tick_col, tick_box) = if tick_off { (pal.text_disabled, pal.text_disabled) } else { (tick_col, tick_box) };
-                draw_checkbox(surf, list_x, ty + s(2), cb, *red_ticked, pal.field, tick_box, tick_box);
+                draw_checkbox(surf, list_x, ty + s(2), cb, *red_ticked, (pal.field, tick_box, tick_box));
                 let warn_lines = wrap_lines(
                     text,
                     tick_text,
@@ -5929,7 +5998,7 @@ fn render_modal(
             let (mx, my, mw, mh) = compute_modal_rect(w, h, 560, pref_h, scale);
             let pad = s(20);
             fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
-            stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
+            stroke_rounded_rect(surf, (mx, my, mw, mh), s(12), s(1).max(1), pal.card_border_hover);
 
             let mut cy = my + s(18);
             surf.draw_text(
@@ -5963,7 +6032,7 @@ fn render_modal(
             let bar_h = s(12);
             let bar_r = bar_h / 2;
             fill_rounded_rect(surf, bar_x, cy, bar_w, bar_h, bar_r, pal.field);
-            stroke_rounded_rect(surf, bar_x, cy, bar_w, bar_h, bar_r, s(1).max(1), pal.line);
+            stroke_rounded_rect(surf, (bar_x, cy, bar_w, bar_h), bar_r, s(1).max(1), pal.line);
 
             let inner_x = bar_x + s(1);
             let inner_y = cy + s(1);
@@ -6050,7 +6119,7 @@ fn render_modal(
             if *show_details {
                 let log_h = (by - cy - s(12)).max(s(64));
                 fill_rounded_rect(surf, bar_x, cy, bar_w, log_h, s(8), pal.field);
-                stroke_rounded_rect(surf, bar_x, cy, bar_w, log_h, s(8), s(1).max(1), pal.line);
+                stroke_rounded_rect(surf, (bar_x, cy, bar_w, log_h), s(8), s(1).max(1), pal.line);
                 let (ma, _, mlh) = text.line_metrics(pt(8.5), scale, FontRole::Mono);
                 let lstep = mlh + s(3);
                 let total_log_h = (log_lines.len() as i32) * lstep + s(8);
@@ -6169,7 +6238,7 @@ fn render_modal(
             let (mx, my, mw, mh) = compute_modal_rect(w, h, 560, 446, scale);
             let pad = s(20);
             fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
-            stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
+            stroke_rounded_rect(surf, (mx, my, mw, mh), s(12), s(1).max(1), pal.card_border_hover);
 
             let mut cy = my + s(18);
             surf.draw_text(
@@ -6214,9 +6283,7 @@ fn render_modal(
                 cy + (row_h - cb) / 2,
                 cb,
                 cfg.enabled,
-                pal.field,
-                pal.card_border_hover,
-                pal.accent,
+                (pal.field, pal.card_border_hover, pal.accent),
             );
             surf.draw_text(
                 text,
@@ -6357,7 +6424,7 @@ fn render_modal(
             );
             let mid_x = ctrl_x + step_w + s(6);
             fill_rounded_rect(surf, mid_x, cy, mid_w, btn_h, s(6), pal.field);
-            stroke_rounded_rect(surf, mid_x, cy, mid_w, btn_h, s(6), s(1).max(1), pal.line);
+            stroke_rounded_rect(surf, (mid_x, cy, mid_w, btn_h), s(6), s(1).max(1), pal.line);
             let tw = text.measure_width(&cfg.time, pt(9.5), scale, FontRole::UiBold);
             surf.draw_text(
                 text,
@@ -6501,9 +6568,7 @@ fn render_modal(
                 cy + (s(24) - cb) / 2,
                 cb,
                 prefs.flatpak_auto,
-                pal.field,
-                pal.card_border_hover,
-                pal.accent,
+                (pal.field, pal.card_border_hover, pal.accent),
             );
             surf.draw_text(
                 text,
@@ -6532,9 +6597,7 @@ fn render_modal(
                 cy + (s(24) - cb) / 2,
                 cb,
                 prefs.maker_updates,
-                pal.field,
-                pal.card_border_hover,
-                pal.accent,
+                (pal.field, pal.card_border_hover, pal.accent),
             );
             surf.draw_text(
                 text,
@@ -6607,7 +6670,7 @@ fn render_modal(
             let (mx, my, mw, mh) = compute_modal_rect(w, h, 620, 460, scale);
             let pad = s(20);
             fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
-            stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
+            stroke_rounded_rect(surf, (mx, my, mw, mh), s(12), s(1).max(1), pal.card_border_hover);
 
             let mut cy = my + s(18);
             surf.draw_text(text, mx + pad, cy + ta, mx + mw - pad, &modal.title, pt(12.0), scale, FontRole::UiBold, pal.text);
@@ -6621,7 +6684,7 @@ fn render_modal(
             let list_y = cy;
             let list_h = (my + mh - list_y - btn_h - s(30)).max(s(120));
             fill_rounded_rect(surf, list_x, list_y, list_w, list_h, s(8), pal.field);
-            stroke_rounded_rect(surf, list_x, list_y, list_w, list_h, s(8), s(1).max(1), pal.line);
+            stroke_rounded_rect(surf, (list_x, list_y, list_w, list_h), s(8), s(1).max(1), pal.line);
 
             let total_rows = sets.len() + apt_history.len();
             let row_h = s(44);
@@ -6748,7 +6811,7 @@ fn render_modal(
             let (mx, my, mw, mh) = compute_modal_rect(w, h, 560, 232, scale);
             let pad = s(20);
             fill_rounded_rect(surf, mx, my, mw, mh, s(12), pal.card);
-            stroke_rounded_rect(surf, mx, my, mw, mh, s(12), s(1).max(1), pal.card_border_hover);
+            stroke_rounded_rect(surf, (mx, my, mw, mh), s(12), s(1).max(1), pal.card_border_hover);
 
             let mut cy = my + s(18);
             surf.draw_text(text, mx + pad, cy + ta, mx + mw - pad, &modal.title, pt(12.0), scale, FontRole::UiBold, pal.text);
@@ -6760,7 +6823,7 @@ fn render_modal(
             let field_w = mw - pad * 2;
             let field_h = s(34);
             fill_rounded_rect(surf, field_x, cy, field_w, field_h, s(7), pal.field);
-            stroke_rounded_rect(surf, field_x, cy, field_w, field_h, s(7), s(1).max(1), pal.accent);
+            stroke_rounded_rect(surf, (field_x, cy, field_w, field_h), s(7), s(1).max(1), pal.accent);
             let shown = if input_text.is_empty() {
                 "/path/to/file...".to_string()
             } else {
@@ -6842,7 +6905,7 @@ fn render_browse_page(
         mx,
         y + (hdr_h + ta - td) / 2,
         mx + s(140),
-        "Apps",
+        i18n::tr("Apps"),
         pt(14.5),
         scale,
         FontRole::UiBold,
@@ -6854,13 +6917,15 @@ fn render_browse_page(
     let seg_y = y + (hdr_h - seg_h) / 2;
     let seg_pad = s(2);
     let ic_sm = s(12);
-    let w_cards = (text.measure_width("Cards", pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(72));
-    let w_list = (text.measure_width("List", pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(64));
+    let cards_lbl = i18n::tr("Cards");
+    let list_lbl = i18n::tr("List");
+    let w_cards = (text.measure_width(cards_lbl, pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(72));
+    let w_list = (text.measure_width(list_lbl, pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(64));
     let view_seg_w = w_cards + w_list + seg_pad * 2;
     let view_seg_x = mx + mw - view_seg_w;
 
     fill_rounded_rect(surf, view_seg_x, seg_y, view_seg_w, seg_h, s(7), pal.field);
-    stroke_rounded_rect(surf, view_seg_x, seg_y, view_seg_w, seg_h, s(7), s(1).max(1), pal.card_border);
+    stroke_rounded_rect(surf, (view_seg_x, seg_y, view_seg_w, seg_h), s(7), s(1).max(1), pal.card_border);
 
     let (va, vd, _) = text.line_metrics(pt(8.5), scale, FontRole::UiBold);
     let draw_view_seg = |surf: &mut ShmSurface, text: &mut TextEngine, sx: i32, sw: i32, lbl: &str, is_cards: bool, active: bool, hov: bool| {
@@ -6897,23 +6962,24 @@ fn render_browse_page(
 
     let c_x = view_seg_x + seg_pad;
     let l_x = c_x + w_cards;
-    draw_view_seg(surf, text, c_x, w_cards, "Cards", true, st.view_mode == ViewMode::Cards, st.is_hovered(c_x, seg_y, w_cards, seg_h));
+    draw_view_seg(surf, text, c_x, w_cards, cards_lbl, true, st.view_mode == ViewMode::Cards, st.is_hovered(c_x, seg_y, w_cards, seg_h));
     hits.push(HitRect { x: c_x, y: seg_y, w: w_cards, h: seg_h, action: HitAction::ViewMode(ViewMode::Cards), cursor: CursorKind::Pointer });
-    draw_view_seg(surf, text, l_x, w_list, "List", false, st.view_mode == ViewMode::Table, st.is_hovered(l_x, seg_y, w_list, seg_h));
+    draw_view_seg(surf, text, l_x, w_list, list_lbl, false, st.view_mode == ViewMode::Table, st.is_hovered(l_x, seg_y, w_list, seg_h));
     hits.push(HitRect { x: l_x, y: seg_y, w: w_list, h: seg_h, action: HitAction::ViewMode(ViewMode::Table), cursor: CursorKind::Pointer });
 
     // Source Filter segmented pill (`All` / `Official` / `Archive` / `Flathub`) to the left of View Switcher
     let mut src_widths: Vec<(SourceFilter, &str, i32)> = Vec::new();
     let mut src_total_w = seg_pad * 2;
     for &(sf, slbl) in SourceFilter::ALL_VARIANTS {
-        let tw = (text.measure_width(slbl, pt(8.3), scale, FontRole::UiBold) + s(16)).max(s(40));
-        src_widths.push((sf, slbl, tw));
+        let tlbl = i18n::tr(slbl);
+        let tw = (text.measure_width(tlbl, pt(8.3), scale, FontRole::UiBold) + s(16)).max(s(40));
+        src_widths.push((sf, tlbl, tw));
         src_total_w += tw;
     }
     let src_seg_x = view_seg_x - s(10) - src_total_w;
     if src_seg_x > mx + s(78) {
         fill_rounded_rect(surf, src_seg_x, seg_y, src_total_w, seg_h, s(7), pal.field);
-        stroke_rounded_rect(surf, src_seg_x, seg_y, src_total_w, seg_h, s(7), s(1).max(1), pal.card_border);
+        stroke_rounded_rect(surf, (src_seg_x, seg_y, src_total_w, seg_h), s(7), s(1).max(1), pal.card_border);
         let mut sx = src_seg_x + seg_pad;
         let sy = seg_y + seg_pad;
         let sh = seg_h - seg_pad * 2;
@@ -6927,7 +6993,7 @@ fn render_browse_page(
                 fill_rounded_rect(surf, sx, sy, sw, sh, s(5), pal.nav_hover);
             }
             let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
-            let fg = if active { pal.text } else if hov { pal.text } else { pal.text_dim };
+            let fg = if active || hov { pal.text } else { pal.text_dim };
             let lw = text.measure_width(slbl, pt(8.3), scale, role);
             surf.draw_text(
                 text,
@@ -6968,7 +7034,7 @@ fn render_browse_page(
         pal.field_border
     };
     fill_rounded_rect(surf, mx, y, field_w, tb_h, s(6), pal.field);
-    stroke_rounded_rect(surf, mx, y, field_w, tb_h, s(6), s(1).max(1), field_bdr);
+    stroke_rounded_rect(surf, (mx, y, field_w, tb_h), s(6), s(1).max(1), field_bdr);
 
     let mag_sz = s(14);
     draw_search_icon(
@@ -7103,10 +7169,7 @@ fn render_browse_page(
             );
             stroke_rounded_rect(
                 surf,
-                px,
-                y,
-                pw,
-                pill_h,
+                (px, y, pw, pill_h),
                 pill_h / 2,
                 s(1).max(1),
                 if hov { pal.card_border_hover } else { pal.card_border },
@@ -7302,7 +7365,7 @@ fn render_browse_cards(
         let ey = vp_y + s(24);
         if ey + empty_h <= vp_bot {
             fill_rounded_rect(surf, area_x, ey, area_w, empty_h, s(10), pal.card);
-            stroke_rounded_rect(surf, area_x, ey, area_w, empty_h, s(10), s(1).max(1), pal.card_border);
+            stroke_rounded_rect(surf, (area_x, ey, area_w, empty_h), s(10), s(1).max(1), pal.card_border);
             let msg = if st.search_active && st.search_full {
                 "Nothing found under this source filter. Pick All sources or reset filters."
             } else if st.search_active {
@@ -7649,7 +7712,7 @@ fn render_browse_cards(
                 let dy = vp_y + cur_y - st.scroll_y;
                 if dy >= vp_y && dy + row_h <= vp_bot {
                     fill_rounded_rect(surf, area_x, dy, area_w, row_h, s(8), pal.card);
-                    stroke_rounded_rect(surf, area_x, dy, area_w, row_h, s(8), s(1).max(1), pal.card_border);
+                    stroke_rounded_rect(surf, (area_x, dy, area_w, row_h), s(8), s(1).max(1), pal.card_border);
                     let ic_sz = s(20);
                     draw_cube_icon(surf, area_x + s(12), dy + (row_h - ic_sz) / 2, ic_sz, pal.accent);
                     let rbase = dy + (row_h + da - dd) / 2;
@@ -7723,10 +7786,7 @@ fn render_browse_cards(
                     );
                     stroke_rounded_rect(
                         surf,
-                        area_x,
-                        dy,
-                        area_w,
-                        row_h,
+                        (area_x, dy, area_w, row_h),
                         s(8),
                         s(1).max(1),
                         if row_hov { pal.card_border_hover } else { pal.card_border },
@@ -8109,7 +8169,7 @@ fn render_browse_table(
     ) {
         st.scrollbars.push(geom);
     }
-    stroke_rounded_rect(surf, x, y, w, h, r, s(1).max(1), pal.card_border);
+    stroke_rounded_rect(surf, (x, y, w, h), r, s(1).max(1), pal.card_border);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8134,7 +8194,7 @@ fn render_details_pane(
     let r = s(10);
     let pad = s(16);
     fill_rounded_rect(surf, dx, dy, dw, dh, r, pal.card);
-    stroke_rounded_rect(surf, dx, dy, dw, dh, r, s(1).max(1), pal.card_border);
+    stroke_rounded_rect(surf, (dx, dy, dw, dh), r, s(1).max(1), pal.card_border);
 
     // Header: 60x60 soft icon tile + 48x48 icon + title + source/alpha pills + rounded X close button
     let tile_sz = s(58);
@@ -8485,42 +8545,192 @@ fn render_details_pane(
     }
 }
 
-/// Status line under the Updates table. Starts with the same total as the sidebar badge; new
-/// packages are named separately because the table only lists upgrades.
-fn updates_note(plan: &AptPlan) -> String {
-    let total = plan.updates_waiting();
-    if total == 0 {
-        return "No pending system package updates.".to_string();
+/// What the Updates page shows, decided from the last read-only simulation alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdatesView {
+    /// The first simulation is still running.
+    Loading,
+    /// Package lists are out of date or were never fetched: invite a check, never an error.
+    NeedsCheck,
+    /// The simulation failed for another reason (e.g. another program holds the package lock).
+    Failed(String),
+    UpToDate,
+    Available { total: usize, nfua: usize, security: usize, new: usize },
+}
+
+/// NFUA OS's own packages are listed first, under their own heading.
+fn is_nfua_package(e: &PlanEntry) -> bool {
+    e.name.to_ascii_lowercase().starts_with("nfua") || e.origin.to_ascii_lowercase().contains("nfua")
+}
+
+fn updates_view(plan: Option<&AptPlan>, checked_secs: Option<u64>) -> UpdatesView {
+    let Some(p) = plan else { return UpdatesView::Loading };
+    if p.stale_cache {
+        return UpdatesView::NeedsCheck;
     }
-    let sec = plan.upgrade.iter().filter(|e| e.security).count();
-    let new = plan.install.len();
-    let mut extra = Vec::new();
-    if sec > 0 {
-        extra.push(format!("{sec} security"));
+    if !p.ok {
+        let first = p
+            .errors
+            .first()
+            .and_then(|e| e.lines().map(str::trim).find(|l| !l.is_empty()))
+            .unwrap_or("APT did not say why")
+            .to_string();
+        return UpdatesView::Failed(first);
     }
-    if new > 0 {
-        extra.push(format!("{new} new package{}", if new == 1 { "" } else { "s" }));
+    let total = p.updates_waiting();
+    if total > 0 {
+        return UpdatesView::Available {
+            total,
+            nfua: p.upgrade.iter().chain(&p.install).filter(|e| is_nfua_package(e)).count(),
+            security: p.upgrade.iter().filter(|e| e.security).count(),
+            new: p.install.len(),
+        };
     }
-    let detail = if extra.is_empty() {
-        String::new()
+    if checked_secs.is_none() {
+        UpdatesView::NeedsCheck
     } else {
-        format!(" ({})", extra.join(", "))
+        UpdatesView::UpToDate
+    }
+}
+
+/// Headline and one calm detail line for the status card. The headline total is the sidebar
+/// badge total.
+fn updates_hero_text(view: &UpdatesView, last_checked: &str) -> (String, String) {
+    let last = format!("Last checked: {last_checked}");
+    match view {
+        UpdatesView::Loading => ("Looking for updates\u{2026}".to_string(), "Reading the local package list.".to_string()),
+        UpdatesView::NeedsCheck => (
+            "Check for NFUA OS & system updates".to_string(),
+            format!("Package list is out of date \u{2014} click Check for updates to refresh. \u{00b7} {last}"),
+        ),
+        UpdatesView::Failed(why) => (
+            "Couldn't read the package list".to_string(),
+            format!("{why} \u{00b7} Click Check for updates to try again."),
+        ),
+        UpdatesView::UpToDate => ("You're up to date".to_string(), last),
+        UpdatesView::Available { total, nfua, security, new } => {
+            let mut parts = Vec::new();
+            if *nfua > 0 {
+                parts.push(format!("{} for NFUA OS", plural(*nfua, "update", "updates")));
+            }
+            if *security > 0 {
+                parts.push(format!("{security} security"));
+            }
+            if *new > 0 {
+                parts.push(plural(*new, "new package", "new packages"));
+            }
+            parts.push(last);
+            (
+                format!("{} available", plural(*total, "update", "updates")),
+                parts.join(" \u{00b7} "),
+            )
+        }
+    }
+}
+
+/// One line of the grouped update list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateRow {
+    /// Group heading: NFUA OS (`true`) or System & Apps, with its item count.
+    Heading(bool, usize),
+    /// Index into `AptPlan::upgrade` (also the index into `updates_ticked`).
+    Item(usize),
+}
+
+/// NFUA OS updates first, then System & Apps; a heading only for groups that have items.
+fn update_rows(plan: &AptPlan) -> Vec<UpdateRow> {
+    let (nfua, other): (Vec<usize>, Vec<usize>) =
+        (0..plan.upgrade.len()).partition(|&i| is_nfua_package(&plan.upgrade[i]));
+    let mut rows = Vec::with_capacity(plan.upgrade.len() + 2);
+    for (is_nfua, group) in [(true, nfua), (false, other)] {
+        if !group.is_empty() {
+            rows.push(UpdateRow::Heading(is_nfua, group.len()));
+            rows.extend(group.into_iter().map(UpdateRow::Item));
+        }
+    }
+    rows
+}
+
+/// "Automatic updates: Off" / "Automatic updates: Daily at 03:00".
+fn auto_updates_short(cfg: &AutoConfig) -> String {
+    if !cfg.enabled {
+        return "Automatic updates: Off".to_string();
+    }
+    let when = if cfg.schedule == "weekly" {
+        format!("Weekly on {} at {}", auto_updates::DAYS_SHORT[(cfg.day as usize).min(6)], cfg.time)
+    } else {
+        format!("Daily at {}", cfg.time)
     };
-    format!("{total} update{} waiting{detail}.", if total == 1 { "" } else { "s" })
+    let what = if cfg.what == "all" { "" } else { ", security only" };
+    format!("Automatic updates: {when}{what}")
 }
 
-/// Height of everything below the Updates table: gap, status note, GE-Proton card, divider and
-/// the two button rows. `note_h` is the measured status line height in physical pixels.
-fn updates_footer_height(note_h: i32, scale: f32) -> i32 {
+/// Version pill: `old › new` (old dimmed, a drawn chevron, new bold), or just `› new` when the pair
+/// would not fit in `max_w`. Drawn right-aligned so it ends at `right`; returns its left edge.
+#[allow(clippy::too_many_arguments)]
+fn draw_version_badge(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &Palette,
+    scale: f32,
+    right: i32,
+    y: i32,
+    h: i32,
+    e: &PlanEntry,
+    max_w: i32,
+) -> i32 {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    s(8) + note_h + s(6) + s(60) + s(12) + s(10) + s(32) + s(8) + s(32)
+    let lpx = pt(7.8);
+    let (pad, gap, chev) = (s(8), s(5), s(5));
+    let new_w = text.measure_width(&e.version, lpx, scale, FontRole::UiBold);
+    let mut old = e.from.as_deref().filter(|f| !f.is_empty() && *f != e.version);
+    let old_w = old.map_or(0, |f| text.measure_width(f, lpx, scale, FontRole::UiRegular));
+    let pair_w = pad + old_w + gap + chev + gap + new_w + pad;
+    if old.is_some() && pair_w > max_w {
+        old = None;
+    }
+    let w = match old {
+        Some(_) => pair_w,
+        None => pad + chev + gap + new_w + pad,
+    }
+    .min(max_w.max(s(40)));
+    let x = right - w;
+    fill_rounded_rect(surf, x, y, w, h, h / 2, pal.header_bg);
+    stroke_rounded_rect(surf, (x, y, w, h), h / 2, s(1).max(1), pal.line);
+    let (a, d, _) = text.line_metrics(lpx, scale, FontRole::UiBold);
+    let base = y + (h + a - d) / 2;
+    let mut cx = x + pad;
+    if let Some(f) = old {
+        surf.draw_text(text, cx, base, cx + old_w + s(1), f, lpx, scale, FontRole::UiRegular, pal.text_dim);
+        cx += old_w + gap;
+    }
+    // Chevron "›"
+    let (mid, half) = (y as f32 + h as f32 / 2.0, chev as f32 * 0.8);
+    let lw = (1.4 * scale).max(1.2);
+    crate::icons::draw_line(surf, cx as f32, mid - half, cx as f32 + chev as f32 - lw / 2.0, mid, lw, pal.text_dim);
+    crate::icons::draw_line(surf, cx as f32 + chev as f32 - lw / 2.0, mid, cx as f32, mid + half, lw, pal.text_dim);
+    cx += chev + gap;
+    surf.draw_text(text, cx, base, x + w - s(4), &e.version, lpx, scale, FontRole::UiBold, pal.text);
+    x
 }
 
-/// Package table height for `avail` physical pixels: the table gives way first, so the bottom
-/// buttons keep a 12 px logical margin. Never smaller than its header and one row.
-fn updates_table_height(avail: i32, note_h: i32, scale: f32) -> i32 {
+fn link_width(text: &mut TextEngine, label: &str, scale: f32) -> i32 {
+    text.measure_width(&i18n::tr_dyn(label), pt(9.0), scale, FontRole::UiRegular) + ((4.0 * scale).round() as i32)
+}
+
+/// A quiet text link vertically centred in `h`; underlined on hover.
+#[allow(clippy::too_many_arguments)]
+fn draw_link(surf: &mut ShmSurface, text: &mut TextEngine, pal: &Palette, scale: f32, x: i32, y: i32, h: i32, label: &str, hovered: bool) -> i32 {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    (avail - updates_footer_height(note_h, scale) - s(12)).max(s(68))
+    let lbl = i18n::tr_dyn(label);
+    let w = link_width(text, &lbl, scale);
+    let (a, d, _) = text.line_metrics(pt(9.0), scale, FontRole::UiRegular);
+    let base = y + (h + a - d) / 2;
+    surf.draw_text(text, x + s(2), base, x + w, &lbl, pt(9.0), scale, FontRole::UiRegular, pal.link);
+    if hovered {
+        surf.fill_rect(x + s(2), base + s(2), w - s(4), s(1).max(1), pal.link);
+    }
+    w
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8538,326 +8748,290 @@ fn render_updates_page(
     hits: &mut Vec<HitRect>,
 ) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let one = s(1).max(1);
     let mx = rx + s(20);
     let mw = rw - s(40);
     let mut y = ry + s(14);
-
-    let (ta, td, th) = text.line_metrics(pt(14.5), scale, FontRole::UiBold);
-    let (sa, sd, sh) = text.line_metrics(pt(9.2), scale, FontRole::UiRegular);
-    let (fa, fd, _) = text.line_metrics(pt(8.8), scale, FontRole::UiRegular);
-
-    // Header row: Bold "Updates" + right-aligned "Patch Notes" pill button
-    let hdr_h = th.max(s(28));
-    surf.draw_text(
-        text,
-        mx,
-        y + (hdr_h + ta - td) / 2,
-        mx + mw - s(160),
-        "Updates",
-        pt(14.5),
-        scale,
-        FontRole::UiBold,
-        pal.text,
-    );
-    let pn_lbl = "Patch Notes";
-    let pn_w = calc_button_width(text, pn_lbl, scale, false, 102);
-    let pn_h = s(28);
-    let pn_x = mx + mw - pn_w;
-    let pn_y = y + (hdr_h - pn_h) / 2;
-    draw_button(surf, text, pal, scale, pn_x, pn_y, pn_w, pn_h, pn_lbl, false, true, st.is_hovered(pn_x, pn_y, pn_w, pn_h), false);
-    hits.push(HitRect { x: pn_x, y: pn_y, w: pn_w, h: pn_h, action: HitAction::UpdatesPatchNotes, cursor: CursorKind::Pointer });
-    y += hdr_h + s(4);
-
-    let sub_vis = elide_text(
-        text,
-        "Updates are only checked and installed when you click, unless automatic updates are enabled.",
-        pt(9.2),
-        scale,
-        FontRole::UiRegular,
-        mw,
-    );
-    surf.draw_text(text, mx, y + sa, mx + mw, &sub_vis, pt(9.2), scale, FontRole::UiRegular, pal.text_dim);
-    y += sh + s(12);
-
-    // Action toolbar: [Check for updates] [Update all] [Update selected] ... Last checked
+    let bottom = ry + rh - s(12);
     let bh = s(32);
-    let has_ups = st
-        .updates_plan
-        .as_ref()
-        .is_some_and(|p| p.ok && (!p.upgrade.is_empty() || !p.install.is_empty()));
-    let has_ticked = st.updates_ticked.iter().any(|&b| b);
+    let (ta, td, th) = text.line_metrics(pt(14.5), scale, FontRole::UiBold);
+    let (fa, fd, fh) = text.line_metrics(pt(8.8), scale, FontRole::UiRegular);
 
-    let w_chk = calc_button_width(text, "Check for updates", scale, true, 152);
-    let w_all = calc_button_width(text, "Update all", scale, true, 108);
-    let w_sel = calc_button_width(text, "Update selected", scale, false, 126);
-    draw_button(surf, text, pal, scale, mx, y, w_chk, bh, "Check for updates", !has_ups, true, st.is_hovered(mx, y, w_chk, bh), true);
-    hits.push(HitRect { x: mx, y, w: w_chk, h: bh, action: HitAction::UpdatesCheck, cursor: CursorKind::Pointer });
+    // ---- Header: "Updates" + a quiet "Patch Notes" link on the right
+    let hdr_h = th.max(s(28));
+    let pn_lbl = i18n::tr("Patch Notes");
+    let pn_w = link_width(text, pn_lbl, scale);
+    let pn_x = mx + mw - pn_w;
+    surf.draw_text(text, mx, y + (hdr_h + ta - td) / 2, pn_x - s(12), i18n::tr("Updates"), pt(14.5), scale, FontRole::UiBold, pal.text);
+    let pn_hov = st.is_hovered(pn_x, y, pn_w, hdr_h);
+    draw_link(surf, text, pal, scale, pn_x, y, hdr_h, pn_lbl, pn_hov);
+    hits.push(HitRect { x: pn_x, y, w: pn_w, h: hdr_h, action: HitAction::UpdatesPatchNotes, cursor: CursorKind::Pointer });
+    y += hdr_h + s(10);
 
-    let x2 = mx + w_chk + s(8);
-    draw_button(surf, text, pal, scale, x2, y, w_all, bh, "Update all", has_ups, has_ups, has_ups && st.is_hovered(x2, y, w_all, bh), true);
-    if has_ups {
-        hits.push(HitRect { x: x2, y, w: w_all, h: bh, action: HitAction::UpdatesAll, cursor: CursorKind::Pointer });
-    }
+    // ---- Status card: icon, headline, one detail line, one primary action
+    let last_checked = st.updates_checked_secs.map(dpkg::format_datetime).unwrap_or_else(|| "never".to_string());
+    let view = updates_view(st.updates_plan.as_ref(), st.updates_checked_secs);
+    let (headline, detail) = updates_hero_text(&view, &last_checked);
+    let hero_h = s(84);
+    fill_rounded_rect(surf, mx, y, mw, hero_h, s(12), pal.card);
+    stroke_rounded_rect(surf, (mx, y, mw, hero_h), s(12), one, pal.card_border);
 
-    let x3 = x2 + w_all + s(8);
-    draw_button(surf, text, pal, scale, x3, y, w_sel, bh, "Update selected", false, has_ticked, has_ticked && st.is_hovered(x3, y, w_sel, bh), false);
-    if has_ticked {
-        hits.push(HitRect { x: x3, y, w: w_sel, h: bh, action: HitAction::UpdatesSelected, cursor: CursorKind::Pointer });
-    }
-
-    let last_str = format!(
-        "Last checked: {}",
-        st.updates_checked_secs
-            .map(dpkg::format_datetime)
-            .unwrap_or_else(|| "never".to_string())
-    );
-    let last_w = text.measure_width(&last_str, pt(8.5), scale, FontRole::UiRegular);
-    if mx + mw - last_w > x3 + w_sel + s(10) {
-        surf.draw_text(
-            text,
-            mx + mw - last_w,
-            y + (bh + fa - fd) / 2,
-            mx + mw,
-            &last_str,
-            pt(8.5),
-            scale,
-            FontRole::UiRegular,
-            pal.text_dim,
-        );
-    }
-    y += bh + s(12);
-
-    // Rounded upgrades card
-    let tree_h = updates_table_height(ry + rh - y, sh, scale);
-    let r = s(10);
-    fill_rounded_rect(surf, mx, y, mw, tree_h, r, pal.card);
-
-    let hdr_tbl = s(30);
-    fill_rounded_rect_clipped(surf, mx + s(1), y + s(1), mw - s(2), hdr_tbl + r, r - s(1), pal.header_bg, y + s(1), y + hdr_tbl);
-    surf.fill_rect(mx + s(1), y + hdr_tbl, mw - s(2), s(1).max(1), pal.line);
-
-    let sb_w = s(SCROLLBAR_W_LPX);
-    let inner_w = (mw - sb_w - s(6)).max(s(220));
-    let c1 = (inner_w * 38 / 100).max(s(176));
-    let c2 = s(112);
-    let c3 = s(112);
-    let (tha, thd, _) = text.line_metrics(pt(8.2), scale, FontRole::UiBold);
-    let hb = y + (hdr_tbl + tha - thd) / 2;
-    surf.draw_text(text, mx + s(12), hb, mx + c1, "PACKAGE", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-    surf.draw_text(text, mx + c1 + s(8), hb, mx + c1 + c2, "INSTALLED", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-    surf.draw_text(text, mx + c1 + c2 + s(8), hb, mx + c1 + c2 + c3, "NEW VERSION", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-    surf.draw_text(text, mx + c1 + c2 + c3 + s(8), hb, mx + inner_w - s(6), "SOURCE", pt(8.2), scale, FontRole::UiBold, pal.text_dim);
-
-    let body_top = y + hdr_tbl + s(1);
-    let body_bot = y + tree_h - s(2);
-    let body_h = (body_bot - body_top).max(s(40));
-
-    match &st.updates_plan {
-        Some(plan) if plan.ok && !plan.upgrade.is_empty() => {
-            let r_h = s(34);
-            let total_h = (plan.upgrade.len() as i32) * r_h + s(4);
-            st.updates_max_scroll_y = (total_h - body_h).max(0);
-            st.updates_scroll_y = st.updates_scroll_y.clamp(0, st.updates_max_scroll_y);
-            let mut r_y = body_top - st.updates_scroll_y;
-            let row_w = inner_w - s(2);
-            let cb_sz = s(15);
-            let ic_sz = s(16);
-            let pill_h = s(18);
-            for (idx, u) in plan.upgrade.iter().enumerate() {
-                if r_y >= body_top && r_y + r_h <= body_bot {
-                    let ticked = st.updates_ticked.get(idx).copied().unwrap_or(false);
-                    let hov = st.is_hovered(mx + s(1), r_y, row_w, r_h);
-                    let row_bg = if ticked {
-                        pal.selected
-                    } else if hov {
-                        pal.card_hover
-                    } else if idx % 2 == 1 {
-                        pal.row_alt
-                    } else {
-                        pal.card
-                    };
-                    surf.fill_rect(mx + s(1), r_y, row_w, r_h, row_bg);
-                    if idx + 1 < plan.upgrade.len() {
-                        surf.fill_rect(mx + s(12), r_y + r_h - s(1).max(1), row_w - s(24), s(1).max(1), pal.line);
-                    }
-                    draw_checkbox(surf, mx + s(10), r_y + (r_h - cb_sz) / 2, cb_sz, ticked, pal.field, pal.card_border_hover, pal.accent);
-                    let ic_x = mx + s(10) + cb_sz + s(8);
-                    let ic_y = r_y + (r_h - ic_sz) / 2;
-                    if u.security {
-                        draw_shield_icon(surf, ic_x, ic_y, ic_sz, pal.alpha_fg);
-                    } else {
-                        draw_cube_icon(surf, ic_x, ic_y, ic_sz, pal.text_dim);
-                    }
-                    let rb = r_y + (r_h + fa - fd) / 2;
-                    let nx = ic_x + ic_sz + s(8);
-                    let nvis = elide_text(text, &u.name, pt(8.8), scale, FontRole::UiBold, (mx + c1 - nx - s(6)).max(s(40)));
-                    surf.draw_text(text, nx, rb, mx + c1 - s(4), &nvis, pt(8.8), scale, FontRole::UiBold, pal.text);
-                    let fvis = elide_text(text, u.from.as_deref().unwrap_or("-"), pt(8.6), scale, FontRole::UiRegular, c2 - s(12));
-                    surf.draw_text(text, mx + c1 + s(8), rb, mx + c1 + c2 - s(4), &fvis, pt(8.6), scale, FontRole::UiRegular, pal.text_dim);
-                    let vvis = elide_text(text, &u.version, pt(8.6), scale, FontRole::UiRegular, c3 - s(12));
-                    surf.draw_text(text, mx + c1 + c2 + s(8), rb, mx + c1 + c2 + c3 - s(4), &vvis, pt(8.6), scale, FontRole::UiRegular, pal.text);
-
-                    let mut fx = mx + c1 + c2 + c3 + s(8);
-                    if u.security {
-                        let pw = draw_badge_pill(
-                            surf,
-                            text,
-                            scale,
-                            fx,
-                            r_y + (r_h - pill_h) / 2,
-                            pill_h,
-                            "Security",
-                            pal.alpha_bg,
-                            Some(pal.alpha_border),
-                            pal.alpha_fg,
-                        );
-                        fx += pw + s(6);
-                    }
-                    let orig = u.origin.split(',').next().unwrap_or("");
-                    if !orig.is_empty() && fx + s(24) < mx + inner_w {
-                        let ovis = elide_text(text, orig, pt(8.4), scale, FontRole::UiRegular, (mx + inner_w - fx - s(8)).max(s(24)));
-                        surf.draw_text(text, fx, rb, mx + inner_w - s(6), &ovis, pt(8.4), scale, FontRole::UiRegular, pal.text_dim);
-                    }
-                    hits.push(HitRect {
-                        x: mx + s(1),
-                        y: r_y,
-                        w: row_w,
-                        h: r_h,
-                        action: HitAction::UpdatesTogglePkg(idx),
-                        cursor: CursorKind::Pointer,
-                    });
-                }
-                r_y += r_h;
-            }
-            let (sb_hov, sb_drag) = st.scrollbar_visual_state(ScrollTarget::Updates);
-            if let Some(geom) = draw_scrollbar(
-                surf,
-                pal,
-                scale,
-                mx + mw - sb_w - s(2),
-                body_top + s(2),
-                body_h - s(4),
-                st.updates_scroll_y,
-                st.updates_max_scroll_y,
-                ScrollTarget::Updates,
-                sb_hov,
-                sb_drag,
-            ) {
-                st.scrollbars.push(geom);
-            }
-        }
-        Some(plan) if plan.ok => {
-            st.updates_max_scroll_y = 0;
-            st.updates_scroll_y = 0;
-            // Clean up-to-date empty state with emerald check circle
-            let circ = s(36);
-            let cx = mx + (mw - circ) / 2;
-            let cy = body_top + (body_h - circ - s(26)) / 2;
-            if cy >= body_top + s(6) {
-                fill_rounded_rect(surf, cx, cy, circ, circ, circ / 2, pal.installed_bg);
-                stroke_rounded_rect(surf, cx, cy, circ, circ, circ / 2, s(1).max(1), pal.installed_border);
-                draw_check_icon(surf, cx + s(9), cy + s(9), circ - s(18), pal.installed_fg);
-                let msg = "This PC is up to date";
-                let tw = text.measure_width(msg, pt(10.0), scale, FontRole::UiBold);
-                surf.draw_text(text, mx + (mw - tw) / 2, cy + circ + s(12) + sa, mx + mw - s(16), msg, pt(10.0), scale, FontRole::UiBold, pal.text);
-            }
-        }
-        Some(plan) => {
-            st.updates_max_scroll_y = 0;
-            st.updates_scroll_y = 0;
-            let err_msg = format!(
-                "Package lists could not be read: {}",
-                plan.errors.first().map(String::as_str).unwrap_or("unknown error")
-            );
-            let evis = elide_text(text, &err_msg, pt(9.0), scale, FontRole::UiRegular, mw - s(28));
-            surf.draw_text(text, mx + s(14), body_top + s(18) + sa, mx + mw - s(14), &evis, pt(9.0), scale, FontRole::UiRegular, pal.critical);
-        }
-        None => {
-            st.updates_max_scroll_y = 0;
-            st.updates_scroll_y = 0;
-            let msg = "Reading package lists...";
-            let tw = text.measure_width(msg, pt(9.5), scale, FontRole::UiRegular);
-            surf.draw_text(text, mx + (mw - tw) / 2, body_top + body_h / 2, mx + mw - s(16), msg, pt(9.5), scale, FontRole::UiRegular, pal.text_dim);
-        }
-    }
-    stroke_rounded_rect(surf, mx, y, mw, tree_h, r, s(1).max(1), pal.card_border);
-    y += tree_h + s(8);
-
-    // Status note
-    let note_txt = match &st.updates_plan {
-        None => "Checking available updates...".to_string(),
-        Some(p) if !p.ok => "Click Check for updates to refresh package lists.".to_string(),
-        Some(p) => updates_note(p),
+    let (cta_lbl, cta_action, cta_on) = match &view {
+        UpdatesView::Available { total, .. } => (format!("Install updates ({total})"), HitAction::UpdatesAll, true),
+        UpdatesView::Loading => ("Check for updates".to_string(), HitAction::UpdatesCheck, false),
+        _ => ("Check for updates".to_string(), HitAction::UpdatesCheck, true),
     };
-    surf.draw_text(text, mx + s(2), y + fa, mx + mw, &note_txt, pt(8.6), scale, FontRole::UiRegular, pal.text_dim);
-    y += sh + s(6);
+    let cta_w = calc_button_width(text, &cta_lbl, scale, true, 150);
+    let cta_x = mx + mw - s(18) - cta_w;
+    let btn_y = y + (hero_h - bh) / 2;
+    draw_button(surf, text, pal, scale, cta_x, btn_y, cta_w, bh, &cta_lbl, true, cta_on, cta_on && st.is_hovered(cta_x, btn_y, cta_w, bh), true);
+    if cta_on {
+        hits.push(HitRect { x: cta_x, y: btn_y, w: cta_w, h: bh, action: cta_action, cursor: CursorKind::Pointer });
+    }
+    let mut text_right = cta_x - s(16);
+    if matches!(view, UpdatesView::Available { .. }) {
+        let rc_w = calc_button_width(text, "Re-check", scale, false, 84);
+        let rc_x = cta_x - s(8) - rc_w;
+        draw_button(surf, text, pal, scale, rc_x, btn_y, rc_w, bh, "Re-check", false, true, st.is_hovered(rc_x, btn_y, rc_w, bh), false);
+        hits.push(HitRect { x: rc_x, y: btn_y, w: rc_w, h: bh, action: HitAction::UpdatesCheck, cursor: CursorKind::Pointer });
+        text_right = rc_x - s(16);
+    }
 
-    // Sleek GE-Proton card with icon tile
-    let ge_lbl = if st.catalog.ge_state.installed.is_empty() {
-        "Install GE-Proton..."
+    let circ = s(44);
+    let ic_x = mx + s(18);
+    let ic_y = y + (hero_h - circ) / 2;
+    let (circ_bg, circ_bdr, ink) = match &view {
+        UpdatesView::UpToDate => (pal.installed_bg, pal.installed_border, pal.installed_fg),
+        UpdatesView::Failed(_) => (pal.alpha_bg, pal.alpha_border, pal.alpha_fg),
+        UpdatesView::Available { .. } => (blend_rgb(pal.card, pal.accent, if pal.dark { 0.24 } else { 0.12 }), pal.accent, pal.accent),
+        _ => (pal.icon_tile, pal.card_border, pal.text_dim),
+    };
+    fill_rounded_rect(surf, ic_x, ic_y, circ, circ, circ / 2, circ_bg);
+    stroke_rounded_rect(surf, (ic_x, ic_y, circ, circ), circ / 2, one, circ_bdr);
+    let gl = s(22);
+    let (gx, gy) = (ic_x + (circ - gl) / 2, ic_y + (circ - gl) / 2);
+    match &view {
+        UpdatesView::UpToDate => draw_check_icon(surf, gx, gy, gl, ink),
+        UpdatesView::Loading => draw_spinner_icon(surf, gx, gy, gl, ink, spinner_angle_deg()),
+        _ => draw_sidebar_icon(surf, gx, gy, gl, SidebarIconKind::Updates, ink, pal.accent, false),
+    }
+
+    let tx = ic_x + circ + s(16);
+    let (ha, hd, hh) = text.line_metrics(pt(12.5), scale, FontRole::UiBold);
+    let block_h = hh + s(4) + fh;
+    let top = y + (hero_h - block_h) / 2;
+    let tmax = (text_right - tx).max(s(80));
+    let hvis = elide_text(text, &i18n::tr_dyn(&headline), pt(12.5), scale, FontRole::UiBold, tmax);
+    surf.draw_text(text, tx, top + ha, tx + tmax, &hvis, pt(12.5), scale, FontRole::UiBold, pal.text);
+    let dvis = elide_text(text, &i18n::tr_dyn(&detail), pt(8.8), scale, FontRole::UiRegular, tmax);
+    surf.draw_text(text, tx, top + hh + s(4) + fa, tx + tmax, &dvis, pt(8.8), scale, FontRole::UiRegular, pal.text_dim);
+    let _ = (hd, fd);
+    y += hero_h + s(14);
+
+    // ---- Pinned bottom: gaming card, divider, maintenance & preferences bar
+    let ge_h = s(58);
+    let bar_y_pinned = bottom - bh;
+    let ge_y_pinned = bar_y_pinned - s(12) - one - s(12) - ge_h;
+    let list_plan = st.updates_plan.as_ref().filter(|p| p.ok && !p.upgrade.is_empty()).cloned();
+    let ge_y = if let Some(plan) = list_plan {
+        render_update_list(surf, text, st, pal, scale, mx, y, mw, (ge_y_pinned - s(14) - y).max(bh + s(8) + s(80)), &plan, hits);
+        ge_y_pinned.max(y + bh + s(8) + s(80) + s(14))
     } else {
-        "Check / Update GE-Proton"
+        st.updates_max_scroll_y = 0;
+        st.updates_scroll_y = 0;
+        y
     };
-    let ge_bw = calc_button_width(text, ge_lbl, scale, false, 156);
-    let ge_h = s(60);
-    let ge_hov = st.is_hovered(mx, y, mw, ge_h);
-    fill_rounded_rect(surf, mx, y, mw, ge_h, s(10), if ge_hov { pal.card_hover } else { pal.card });
-    stroke_rounded_rect(surf, mx, y, mw, ge_h, s(10), s(1).max(1), if ge_hov { pal.card_border_hover } else { pal.card_border });
 
-    let tile_sz = s(40);
-    let tile_x = mx + s(12);
-    let tile_y = y + (ge_h - tile_sz) / 2;
-    fill_rounded_rect(surf, tile_x, tile_y, tile_sz, tile_sz, s(9), pal.icon_tile);
-    let gic = s(28);
+    // Gaming compatibility card
+    let installed_tag = st.catalog.ge_state.installed.first().map(|g| g.tag.clone());
+    let ge_lbl = if installed_tag.is_some() { "Check" } else { "Install" };
+    let ge_bw = calc_button_width(text, ge_lbl, scale, false, 84);
+    fill_rounded_rect(surf, mx, ge_y, mw, ge_h, s(12), pal.card);
+    stroke_rounded_rect(surf, (mx, ge_y, mw, ge_h), s(12), one, pal.card_border);
+    let tile = s(36);
+    let tile_x = mx + s(14);
+    let tile_y = ge_y + (ge_h - tile) / 2;
+    fill_rounded_rect(surf, tile_x, tile_y, tile, tile, s(9), pal.icon_tile);
+    let gic = s(24);
     if let Some(pm) = icons.app_icon("steam", "steam", None, gic as u32) {
-        surf.blit_icon(tile_x + (tile_sz - gic) / 2, tile_y + (tile_sz - gic) / 2, pm);
+        surf.blit_icon(tile_x + (tile - gic) / 2, tile_y + (tile - gic) / 2, pm);
     } else {
-        draw_procedural_app_icon(surf, tile_x + (tile_sz - gic) / 2, tile_y + (tile_sz - gic) / 2, gic, "gaming", "ge-proton");
+        draw_procedural_app_icon(surf, tile_x + (tile - gic) / 2, tile_y + (tile - gic) / 2, gic, "gaming", "ge-proton");
     }
-
-    let gtx = tile_x + tile_sz + s(12);
-    let g_max = mx + mw - ge_bw - s(20);
-    surf.draw_text(text, gtx, y + s(12) + sa, g_max, "GE-Proton (Steam / NFUA Games)", pt(9.5), scale, FontRole::UiBold, pal.text);
-    let ge_sub = if let Some(first) = st.catalog.ge_state.installed.first() {
-        format!("Installed: {} \u{00b7} Click Check for updates to check GitHub releases", first.tag)
-    } else {
-        "Not installed \u{00b7} Click Check for updates to check GitHub releases".to_string()
+    let gbx = mx + mw - ge_bw - s(14);
+    let gby = ge_y + (ge_h - bh) / 2;
+    let gtx = tile_x + tile + s(12);
+    let gmax = (gbx - s(12) - gtx).max(s(60));
+    let (ba, _, bhh) = text.line_metrics(pt(9.5), scale, FontRole::UiBold);
+    let gtop = ge_y + (ge_h - (bhh + s(2) + fh)) / 2;
+    let gt_vis = elide_text(text, "Gaming compatibility", pt(9.5), scale, FontRole::UiBold, gmax);
+    surf.draw_text(text, gtx, gtop + ba, gtx + gmax, &gt_vis, pt(9.5), scale, FontRole::UiBold, pal.text);
+    let ge_sub = match &installed_tag {
+        Some(tag) => format!("{tag} installed \u{00b7} used by Steam and NFUA Games"),
+        None => "GE-Proton is not installed \u{00b7} needed by many Steam games".to_string(),
     };
-    let ge_sub_vis = elide_text(text, &ge_sub, pt(8.6), scale, FontRole::UiRegular, (g_max - gtx).max(s(60)));
-    surf.draw_text(text, gtx, y + s(12) + sh + s(4) + fa, g_max, &ge_sub_vis, pt(8.6), scale, FontRole::UiRegular, pal.text_dim);
-
-    let gbx = mx + mw - ge_bw - s(12);
-    let gby = y + (ge_h - bh) / 2;
+    let ge_sub_vis = elide_text(text, &ge_sub, pt(8.8), scale, FontRole::UiRegular, gmax);
+    surf.draw_text(text, gtx, gtop + bhh + s(2) + fa, gtx + gmax, &ge_sub_vis, pt(8.8), scale, FontRole::UiRegular, pal.text_dim);
     draw_button(surf, text, pal, scale, gbx, gby, ge_bw, bh, ge_lbl, false, true, st.is_hovered(gbx, gby, ge_bw, bh), false);
     hits.push(HitRect { x: gbx, y: gby, w: ge_bw, h: bh, action: HitAction::UpdatesGeProton, cursor: CursorKind::Pointer });
-    y += ge_h + s(12);
 
-    // Bottom footer row: Automatic updates + Undo / Remove old files
-    surf.fill_rect(mx, y, mw, s(1).max(1), pal.line);
-    y += s(10);
+    // Maintenance & preferences bar
+    let div_y = (ge_y + ge_h + s(12)).max(bar_y_pinned - s(12) - one);
+    surf.fill_rect(mx, div_y, mw, one, pal.line);
+    let bar_y = div_y + one + s(12);
+    let mut right = mx + mw;
+    let cw = calc_button_width(text, "Clean cache\u{2026}", scale, false, 104);
+    right -= cw;
+    draw_button(surf, text, pal, scale, right, bar_y, cw, bh, "Clean cache\u{2026}", false, true, st.is_hovered(right, bar_y, cw, bh), false);
+    hits.push(HitRect { x: right, y: bar_y, w: cw, h: bh, action: HitAction::UpdatesClean, cursor: CursorKind::Pointer });
+    if !st.rollback_sets.is_empty() || !st.apt_history.is_empty() {
+        let uw = calc_button_width(text, "Undo last update", scale, false, 124);
+        right -= s(8) + uw;
+        draw_button(surf, text, pal, scale, right, bar_y, uw, bh, "Undo last update", false, true, st.is_hovered(right, bar_y, uw, bh), false);
+        hits.push(HitRect { x: right, y: bar_y, w: uw, h: bh, action: HitAction::UpdatesRollback, cursor: CursorKind::Pointer });
+    }
+    let cfg_lbl = "Configure\u{2026}";
+    let cfg_w = link_width(text, cfg_lbl, scale);
+    let auto_max = (right - s(16) - cfg_w - s(8) - mx).max(s(60));
+    let auto_vis = elide_text(text, &auto_updates_short(&st.auto_cfg), pt(8.8), scale, FontRole::UiRegular, auto_max);
+    let auto_w = text.measure_width(&auto_vis, pt(8.8), scale, FontRole::UiRegular);
+    surf.draw_text(text, mx, bar_y + (bh + fa - fd) / 2, mx + auto_max, &auto_vis, pt(8.8), scale, FontRole::UiRegular, pal.text_dim);
+    let cfg_x = mx + auto_w + s(8);
+    let cfg_hov = st.is_hovered(cfg_x, bar_y, cfg_w, bh);
+    draw_link(surf, text, pal, scale, cfg_x, bar_y, bh, cfg_lbl, cfg_hov);
+    hits.push(HitRect { x: cfg_x, y: bar_y, w: cfg_w, h: bh, action: HitAction::UpdatesAuto, cursor: CursorKind::Pointer });
+}
 
-    let aw = calc_button_width(text, "Automatic updates...", scale, true, 166);
-    let cw = calc_button_width(text, "Remove old files...", scale, false, 140);
-    let uw = calc_button_width(text, "Undo this update", scale, true, 148);
-    let btn_y = y;
+/// Selection line plus the grouped, scrollable list of upgrades in `[y, y + avail)`.
+#[allow(clippy::too_many_arguments)]
+fn render_update_list(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    st: &mut AppState,
+    pal: &Palette,
+    scale: f32,
+    mx: i32,
+    mut y: i32,
+    mw: i32,
+    avail: i32,
+    plan: &AptPlan,
+    hits: &mut Vec<HitRect>,
+) {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let one = s(1).max(1);
+    let bh = s(32);
+    let (fa, fd, _) = text.line_metrics(pt(8.8), scale, FontRole::UiRegular);
 
-    let auto_summary = auto_updates::summary_line(&st.auto_cfg);
-    let auto_vis = elide_text(text, &auto_summary, pt(9.2), scale, FontRole::UiRegular, (mw - aw - s(16)).max(s(120)));
-    surf.draw_text(text, mx + s(2), btn_y + (bh + sa - sd) / 2, mx + mw - aw - s(12), &auto_vis, pt(9.2), scale, FontRole::UiRegular, pal.text_dim);
-    let ax = mx + mw - aw;
-    draw_button(surf, text, pal, scale, ax, btn_y, aw, bh, "Automatic updates...", false, true, st.is_hovered(ax, btn_y, aw, bh), true);
-    hits.push(HitRect { x: ax, y: btn_y, w: aw, h: bh, action: HitAction::UpdatesAuto, cursor: CursorKind::Pointer });
+    // Selection line: "Update selected (K)" appears only for a partial selection.
+    let m = plan.upgrade.len();
+    let k = (0..m).filter(|&i| st.updates_ticked.get(i).copied().unwrap_or(false)).count();
+    let mut sel_right = mx + mw;
+    if k > 0 && k < m {
+        let lbl = format!("Update selected ({k})");
+        let w = calc_button_width(text, &lbl, scale, true, 140);
+        sel_right -= w;
+        draw_button(surf, text, pal, scale, sel_right, y, w, bh, &lbl, false, true, st.is_hovered(sel_right, y, w, bh), true);
+        hits.push(HitRect { x: sel_right, y, w, h: bh, action: HitAction::UpdatesSelected, cursor: CursorKind::Pointer });
+    }
+    let sel_txt = if k == m {
+        format!("All {m} selected \u{00b7} untick any you want to skip for now")
+    } else if k == 0 {
+        "None selected \u{00b7} Install updates still installs everything".to_string()
+    } else {
+        format!("{k} of {m} selected")
+    };
+    let sel_vis = elide_text(text, &sel_txt, pt(8.8), scale, FontRole::UiRegular, (sel_right - mx - s(16)).max(s(60)));
+    surf.draw_text(text, mx + s(2), y + (bh + fa - fd) / 2, sel_right - s(12), &sel_vis, pt(8.8), scale, FontRole::UiRegular, pal.text_dim);
     y += bh + s(8);
 
-    let cx_clean = mx + mw - cw;
-    draw_button(surf, text, pal, scale, cx_clean, y, cw, bh, "Remove old files...", false, true, st.is_hovered(cx_clean, y, cw, bh), false);
-    hits.push(HitRect { x: cx_clean, y, w: cw, h: bh, action: HitAction::UpdatesClean, cursor: CursorKind::Pointer });
-    let has_rollback = !st.rollback_sets.is_empty() || !st.apt_history.is_empty();
-    let ux = cx_clean - s(8) - uw;
-    draw_button(surf, text, pal, scale, ux, y, uw, bh, "Undo this update", false, has_rollback, has_rollback && st.is_hovered(ux, y, uw, bh), true);
-    if has_rollback {
-        hits.push(HitRect { x: ux, y, w: uw, h: bh, action: HitAction::UpdatesRollback, cursor: CursorKind::Pointer });
+    // Grouped list card
+    let card_h = (avail - bh - s(8)).max(s(80));
+    let r = s(12);
+    fill_rounded_rect(surf, mx, y, mw, card_h, r, pal.card);
+    let body_top = y + s(4);
+    let body_bot = y + card_h - s(4);
+    let body_h = body_bot - body_top;
+    let sb_w = s(SCROLLBAR_W_LPX);
+    let row_w = mw - sb_w - s(6);
+    let rows = update_rows(plan);
+    let head_h = s(30);
+    let item_h = s(40);
+    let total_h: i32 = rows.iter().map(|r| if matches!(r, UpdateRow::Heading(..)) { head_h } else { item_h }).sum::<i32>() + s(4);
+    st.updates_max_scroll_y = (total_h - body_h).max(0);
+    st.updates_scroll_y = st.updates_scroll_y.clamp(0, st.updates_max_scroll_y);
+
+    let (ha, hd, _) = text.line_metrics(pt(8.2), scale, FontRole::UiBold);
+    let (na, nd, _) = text.line_metrics(pt(9.2), scale, FontRole::UiBold);
+    let cb = s(16);
+    let ic = s(16);
+    let pill_h = s(20);
+    let mut r_y = body_top - st.updates_scroll_y;
+    for (ri, row) in rows.iter().enumerate() {
+        let h = if matches!(row, UpdateRow::Heading(..)) { head_h } else { item_h };
+        if r_y >= body_top && r_y + h <= body_bot {
+            match *row {
+                UpdateRow::Heading(is_nfua, n) => {
+                    let (lbl, col) = if is_nfua { ("NFUA OS", pal.accent) } else { ("SYSTEM & APPS", pal.text_dim) };
+                    let base = r_y + (h + ha - hd) / 2 + s(2);
+                    surf.draw_text(text, mx + s(16), base, mx + row_w - s(80), lbl, pt(8.2), scale, FontRole::UiBold, col);
+                    let cnt = plural(n, "update", "updates");
+                    let cw = text.measure_width(&cnt, pt(8.2), scale, FontRole::UiRegular);
+                    surf.draw_text(text, mx + row_w - s(12) - cw, base, mx + row_w, &cnt, pt(8.2), scale, FontRole::UiRegular, pal.text_dim);
+                }
+                UpdateRow::Item(idx) => {
+                    let u = &plan.upgrade[idx];
+                    let ticked = st.updates_ticked.get(idx).copied().unwrap_or(false);
+                    let hov = st.is_hovered(mx + s(4), r_y, row_w - s(4), h);
+                    if hov {
+                        fill_rounded_rect(surf, mx + s(6), r_y + s(2), row_w - s(8), h - s(4), s(8), pal.card_hover);
+                    }
+                    if matches!(rows.get(ri + 1), Some(UpdateRow::Item(_))) {
+                        surf.fill_rect(mx + s(48), r_y + h - one, row_w - s(60), one, pal.line);
+                    }
+                    draw_checkbox(surf, mx + s(16), r_y + (h - cb) / 2, cb, ticked, (pal.field, pal.card_border_hover, pal.accent));
+                    let ix = mx + s(16) + cb + s(12);
+                    let iy = r_y + (h - ic) / 2;
+                    if u.security {
+                        draw_shield_icon(surf, ix, iy, ic, pal.alpha_fg);
+                    } else {
+                        draw_cube_icon(surf, ix, iy, ic, if is_nfua_package(u) { pal.accent } else { pal.text_dim });
+                    }
+                    // Right side: optional Security badge, then the version badge.
+                    let right = mx + row_w - s(12);
+                    let py = r_y + (h - pill_h) / 2;
+                    let mut bx = draw_version_badge(surf, text, pal, scale, right, py, pill_h, u, (row_w * 45 / 100).max(s(90)));
+                    if u.security {
+                        let sw = text.measure_width("Security", pt(7.8), scale, FontRole::UiBold) + s(14);
+                        bx -= s(6) + sw;
+                        draw_badge_pill(surf, text, scale, bx, py, pill_h, "Security", pal.alpha_bg, Some(pal.alpha_border), pal.alpha_fg);
+                    }
+                    let nx = ix + ic + s(10);
+                    let nmax = (bx - s(12) - nx).max(s(40));
+                    let nvis = elide_text(text, &u.name, pt(9.2), scale, FontRole::UiBold, nmax);
+                    surf.draw_text(text, nx, r_y + (h + na - nd) / 2, nx + nmax, &nvis, pt(9.2), scale, FontRole::UiBold, pal.text);
+                    hits.push(HitRect { x: mx + s(4), y: r_y, w: row_w - s(4), h, action: HitAction::UpdatesTogglePkg(idx), cursor: CursorKind::Pointer });
+                }
+            }
+        }
+        r_y += h;
     }
+    let (sb_hov, sb_drag) = st.scrollbar_visual_state(ScrollTarget::Updates);
+    if let Some(geom) = draw_scrollbar(
+        surf,
+        pal,
+        scale,
+        mx + mw - sb_w - s(2),
+        body_top + s(2),
+        body_h - s(4),
+        st.updates_scroll_y,
+        st.updates_max_scroll_y,
+        ScrollTarget::Updates,
+        sb_hov,
+        sb_drag,
+    ) {
+        st.scrollbars.push(geom);
+    }
+    stroke_rounded_rect(surf, (mx, y, mw, card_h), r, one, pal.card_border);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8891,7 +9065,7 @@ fn render_extras_page(
         mx,
         y + (hdr_h + ta - td) / 2,
         mx + mw - s(160),
-        "NFUA Extras",
+        i18n::tr("NFUA Extras"),
         pt(14.5),
         scale,
         FontRole::UiBold,
@@ -8902,12 +9076,14 @@ fn render_extras_page(
     let seg_y = y + (hdr_h - seg_h) / 2;
     let seg_pad = s(2);
     let ic_sm = s(12);
-    let w_cards = (text.measure_width("Cards", pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(72));
-    let w_list = (text.measure_width("List", pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(64));
+    let ex_cards_lbl = i18n::tr("Cards");
+    let ex_list_lbl = i18n::tr("List");
+    let w_cards = (text.measure_width(ex_cards_lbl, pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(72));
+    let w_list = (text.measure_width(ex_list_lbl, pt(8.5), scale, FontRole::UiBold) + ic_sm + s(24)).max(s(64));
     let seg_w = w_cards + w_list + seg_pad * 2;
     let seg_x = mx + mw - seg_w;
     fill_rounded_rect(surf, seg_x, seg_y, seg_w, seg_h, s(7), pal.field);
-    stroke_rounded_rect(surf, seg_x, seg_y, seg_w, seg_h, s(7), s(1).max(1), pal.card_border);
+    stroke_rounded_rect(surf, (seg_x, seg_y, seg_w, seg_h), s(7), s(1).max(1), pal.card_border);
 
     let (va, vd, _) = text.line_metrics(pt(8.5), scale, FontRole::UiBold);
     let draw_ex_seg = |surf: &mut ShmSurface, text: &mut TextEngine, sx: i32, sw: i32, lbl: &str, is_cards: bool, act: bool, hov: bool| {
@@ -8933,9 +9109,9 @@ fn render_extras_page(
     };
     let cx_seg = seg_x + seg_pad;
     let lx_seg = cx_seg + w_cards;
-    draw_ex_seg(surf, text, cx_seg, w_cards, "Cards", true, st.extras_view_mode == ViewMode::Cards, st.is_hovered(cx_seg, seg_y, w_cards, seg_h));
+    draw_ex_seg(surf, text, cx_seg, w_cards, ex_cards_lbl, true, st.extras_view_mode == ViewMode::Cards, st.is_hovered(cx_seg, seg_y, w_cards, seg_h));
     hits.push(HitRect { x: cx_seg, y: seg_y, w: w_cards, h: seg_h, action: HitAction::ExtrasViewMode(ViewMode::Cards), cursor: CursorKind::Pointer });
-    draw_ex_seg(surf, text, lx_seg, w_list, "List", false, st.extras_view_mode == ViewMode::Table, st.is_hovered(lx_seg, seg_y, w_list, seg_h));
+    draw_ex_seg(surf, text, lx_seg, w_list, ex_list_lbl, false, st.extras_view_mode == ViewMode::Table, st.is_hovered(lx_seg, seg_y, w_list, seg_h));
     hits.push(HitRect { x: lx_seg, y: seg_y, w: w_list, h: seg_h, action: HitAction::ExtrasViewMode(ViewMode::Table), cursor: CursorKind::Pointer });
 
     y += hdr_h + s(4);
@@ -9018,7 +9194,7 @@ fn render_extras_page(
             let cb_sz = s(16);
             let cb_y = if is_compact { dy + (ch - cb_sz) / 2 } else { dy + s(13) };
             if cb_y >= vp_y && cb_y + cb_sz <= vp_bot {
-                draw_checkbox(surf, mx + s(12), cb_y, cb_sz, ex.checked, pal.field, pal.card_border_hover, pal.accent);
+                draw_checkbox(surf, mx + s(12), cb_y, cb_sz, ex.checked, (pal.field, pal.card_border_hover, pal.accent));
                 hits.push(HitRect {
                     x: mx + s(6),
                     y: (cb_y - s(6)).max(vp_y),
@@ -9109,7 +9285,7 @@ fn render_extras_page(
 
     // Right elevated details card for selected Extra
     fill_rounded_rect(surf, right_x, vp_y, right_w, vp_h, s(10), pal.card);
-    stroke_rounded_rect(surf, right_x, vp_y, right_w, vp_h, s(10), s(1).max(1), pal.card_border);
+    stroke_rounded_rect(surf, (right_x, vp_y, right_w, vp_h), s(10), s(1).max(1), pal.card_border);
 
     if let Some(ex) = st.catalog.extras.get(st.selected_extra) {
         let pad = s(16);
@@ -9227,14 +9403,14 @@ fn render_sources_page(
     let (ha, hd, hh) = text.line_metrics(pt(11.0), scale, FontRole::UiBold);
     let (tha, thd, _) = text.line_metrics(pt(8.2), scale, FontRole::UiBold);
 
-    surf.draw_text(text, mx, y + ta, mx + mw, "Sources & History", pt(14.5), scale, FontRole::UiBold, pal.text);
+    surf.draw_text(text, mx, y + ta, mx + mw, i18n::tr("Sources & History"), pt(14.5), scale, FontRole::UiBold, pal.text);
     y += th + s(4);
     surf.draw_text(
         text,
         mx,
         y + sa,
         mx + mw,
-        "Manage additional package sources (Flatpak and AppImages) and review recent changes.",
+        i18n::tr("Manage additional package sources (Flatpak and AppImages) and review recent changes."),
         pt(9.2),
         scale,
         FontRole::UiRegular,
@@ -9252,11 +9428,11 @@ fn render_sources_page(
 
     // Card 1: Flatpak
     let fp_msg = if !st.catalog.flatpak_on {
-        "Flatpak is off. Turning it on installs the flatpak package from the distribution. Flathub can then be added for your account."
+        i18n::tr("Flatpak is off. Turning it on installs the flatpak package from the distribution. Flathub can then be added for your account.")
     } else if !st.catalog.flathub_on {
-        "Flatpak is enabled. Add the Flathub repository to browse and install Flathub apps for your account."
+        i18n::tr("Flatpak is enabled. Add the Flathub repository to browse and install Flathub apps for your account.")
     } else {
-        "Flatpak and Flathub are enabled. Sandboxed apps installed here appear in your launcher automatically."
+        i18n::tr("Flatpak and Flathub are enabled. Sandboxed apps installed here appear in your launcher automatically.")
     };
     let fp_lines = wrap_lines(text, fp_msg, pt(9.0), scale, FontRole::UiRegular, card_w - s(32), 4);
     let fp_h = s(64) + (fp_lines.len() as i32) * (sh + s(2)) + bh + s(22);
@@ -9581,7 +9757,7 @@ fn render_file_page(
         let card_h = (ry + rh - y - s(16)).max(s(200));
         let pad = s(20);
         fill_rounded_rect(surf, mx, y, mw, card_h, s(10), pal.card);
-        stroke_rounded_rect(surf, mx, y, mw, card_h, s(10), s(1).max(1), pal.card_border);
+        stroke_rounded_rect(surf, (mx, y, mw, card_h), s(10), s(1).max(1), pal.card_border);
 
         let ix = mx + pad;
         let iw = mw - pad * 2;
@@ -9645,7 +9821,7 @@ fn render_file_page(
 
         // Subtle red-tinted trust notice banner
         fill_rounded_rect(surf, ix, trust_y, iw, trust_h, s(8), pal.critical_bg);
-        stroke_rounded_rect(surf, ix, trust_y, iw, trust_h, s(8), s(1).max(1), pal.critical);
+        stroke_rounded_rect(surf, (ix, trust_y, iw, trust_h), s(8), s(1).max(1), pal.critical);
         let trust = if st.page == PageId::AppImage {
             "AppImages run without a sandbox, with all of your rights: install only AppImages from people you trust."
         } else {
@@ -9714,11 +9890,11 @@ fn apply_shot_demo_modal(st: &mut AppState, kind: &str) {
                     red_ticked: true,
                     is_error_only: false,
                     confirm_label: "Continue".to_string(),
-                    pending_req: Some(PlanRequest {
+                    pending_req: Some(Box::new(PlanRequest {
                         op: "install".to_string(),
                         packages: vec!["audacity".to_string()],
                         ..Default::default()
-                    }),
+                    })),
                     app_label: "Audacity".to_string(),
                     cleanup_dir: None,
                     followup: PendingFollowup::None,
@@ -9788,6 +9964,7 @@ pub(crate) fn idle_poll_timeout_ms(animating: bool, no_inotify: bool, ipc_client
 pub fn run_ui(opts: LaunchOpts) -> i32 {
     let t0 = Instant::now();
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
     unsafe {
         libc::signal(libc::SIGTERM, on_sig as *const () as usize as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_sig as *const () as usize as libc::sighandler_t);
@@ -9893,7 +10070,7 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
             return 1;
         }
     };
-    window_geom::set_window_title(&conn, win.window, "App Installer");
+    window_geom::set_window_title(&conn, win.window, i18n::tr("App Installer"));
     window_geom::set_wm_class(&conn, win.window, "nfua-install", "nfua-install");
 
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
@@ -9904,7 +10081,7 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
     }
 
     let mut surf = ShmSurface::new(&conn);
-    surf.ensure_size(&conn, init_w as u32, init_h as u32);
+    surf.ensure_size(&conn, init_w, init_h);
 
     if opts.shot.is_some() && st.page == PageId::Updates {
         st.wait_updates_for_shot(Duration::from_millis(3500));
@@ -9950,7 +10127,8 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
     let mut last_anim_paint = Instant::now();
     // inotify on theme.json / fonts.json: zero idle wakeups. Without inotify the old 400 ms
     // signature poll stays as the fallback.
-    let mut theme_watcher = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    let mut theme_watcher =
+        FileWatcher::new(&[theme::theme_file(), theme::fonts_file(), i18n::locale_file()]).ok();
     let mut theme_dirty = false;
     // An event pulled off the queue by the pre-sleep check, handled on the next pass.
     let mut pending_ev: Option<Event> = None;
@@ -9976,6 +10154,11 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
         };
         if theme_due {
             last_theme_check = Instant::now();
+            let prev_loc = i18n::active_locale();
+            if i18n::reload_active_locale() != prev_loc {
+                window_geom::set_window_title(&conn, win.window, i18n::tr("App Installer"));
+                need_redraw = true;
+            }
             if theme_cache.refresh() {
                 let ns = theme_cache.snapshot().clone();
                 dark = ns.apps_mode != ThemeMode::Light;
@@ -10563,6 +10746,7 @@ pub fn run_ui(opts: LaunchOpts) -> i32 {
                                         "remote-add".into(),
                                         "--user".into(),
                                         "--if-not-exists".into(),
+                                        "--".into(),
                                         "flathub".into(),
                                         "https://dl.flathub.org/repo/flathub.flatpakrepo".into(),
                                     ],
@@ -11118,7 +11302,6 @@ fn show_about(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aptplan::PlanEntry;
 
     // ---- Batch-2 manual-QA regressions -------------------------------------------------
 
@@ -11377,33 +11560,238 @@ mod tests {
         }
     }
 
+    fn upgrade(name: &str, origin: &str, security: bool) -> PlanEntry {
+        PlanEntry {
+            name: name.into(),
+            from: Some("2.41.3-3ubuntu2.2".into()),
+            version: "2.41.3-3ubuntu2.4".into(),
+            arch: "amd64".into(),
+            origin: origin.into(),
+            security,
+            purge: false,
+        }
+    }
+
+    /// What an old package list really prints: upgrade names, then APT gives up on a version
+    /// that no configured source offers any more.
+    const STALE_SIM: &str = "NOTE: This is only a simulation!\n\
+        Reading package lists...\nBuilding dependency tree...\nCalculating upgrade...\n\
+        The following packages will be upgraded:\n  eject fdisk\n\
+        2 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n\
+        E: Can't find a source to download version '2.41.3-3ubuntu2.4' of 'eject:amd64'\n";
+
     #[test]
-    fn updates_badge_and_page_text_show_the_same_total() {
-        let mut plan = AptPlan { ok: true, ..AptPlan::default() };
-        assert_eq!(updates_note(&plan), "No pending system package updates.");
-        plan.upgrade = vec![entry(false); 42];
-        plan.install = vec![entry(false); 4];
-        assert_eq!(plan.updates_waiting(), 46);
-        assert_eq!(updates_note(&plan), "46 updates waiting (4 new packages).");
-        plan.upgrade[0].security = true;
-        assert_eq!(updates_note(&plan), "46 updates waiting (1 security, 4 new packages).");
-        // New packages alone still count, exactly like the badge.
-        plan.upgrade.clear();
-        plan.install.truncate(1);
-        assert_eq!(updates_note(&plan), "1 update waiting (1 new package).");
+    fn stale_package_list_is_a_calm_check_prompt_not_an_error() {
+        let plan = aptplan::parse_simulation(STALE_SIM, 100);
+        assert!(!plan.ok && plan.stale_cache);
+        let view = updates_view(Some(&plan), Some(1_700_000_000));
+        assert_eq!(view, UpdatesView::NeedsCheck);
+        let (head, detail) = updates_hero_text(&view, "2026-12-02 09:00");
+        assert_eq!(head, "Check for NFUA OS & system updates");
+        assert!(detail.starts_with("Package list is out of date"), "{detail}");
+        assert!(detail.contains("Last checked: 2026-12-02 09:00"));
+        assert!(!detail.contains("Can't find a source"), "no raw APT text: {detail}");
+        // The badge stays empty: nothing is known to be waiting yet.
+        assert_eq!(plan.updates_waiting(), 0);
+
+        // A real failure is still explained, in one calm line.
+        let lock = aptplan::parse_simulation("E: Could not get lock /var/lib/dpkg/lock-frontend.\n", 100);
+        assert!(!lock.stale_cache);
+        let view = updates_view(Some(&lock), None);
+        assert!(matches!(&view, UpdatesView::Failed(w) if w.starts_with("Could not get lock")));
+        assert_eq!(updates_hero_text(&view, "never").0, "Couldn't read the package list");
     }
 
     #[test]
-    fn updates_table_shrinks_to_keep_bottom_margin() {
-        for scale in [1.0f32, 1.25, 1.5, 2.0] {
-            let s = |v: i32| ((v as f32) * scale).round() as i32;
-            let note_h = s(17);
-            // Smallest window (480) with the read-only banner, up to a tall one.
-            for win_h in [MIN_H, 560, 692, 1000] {
-                let avail = s(win_h) - s(44) - s(14) - s(28) - s(4) - note_h - s(12) - s(44);
-                let table = updates_table_height(avail, note_h, scale);
-                let bottom = table + updates_footer_height(note_h, scale);
-                assert!(avail - bottom >= s(12), "win_h={win_h} scale={scale}");
+    fn updates_hero_covers_every_state_and_matches_the_badge() {
+        assert_eq!(updates_view(None, None), UpdatesView::Loading);
+        let mut plan = AptPlan { ok: true, ..AptPlan::default() };
+        // Lists never fetched: invite a check rather than claim "up to date".
+        assert_eq!(updates_view(Some(&plan), None), UpdatesView::NeedsCheck);
+        let view = updates_view(Some(&plan), Some(1));
+        assert_eq!(view, UpdatesView::UpToDate);
+        assert_eq!(updates_hero_text(&view, "2026-12-05 10:00"), ("You're up to date".to_string(), "Last checked: 2026-12-05 10:00".to_string()));
+
+        plan.upgrade = vec![entry(false); 42];
+        plan.install = vec![entry(false); 4];
+        plan.upgrade[0].security = true;
+        plan.upgrade[1].name = "nfua-desktop".into();
+        let view = updates_view(Some(&plan), Some(1));
+        assert_eq!(view, UpdatesView::Available { total: plan.updates_waiting(), nfua: 1, security: 1, new: 4 });
+        let (head, detail) = updates_hero_text(&view, "x");
+        assert_eq!(head, "46 updates available");
+        assert_eq!(detail, "1 update for NFUA OS \u{00b7} 1 security \u{00b7} 4 new packages \u{00b7} Last checked: x");
+        // New packages alone still count, exactly like the badge.
+        plan.upgrade.clear();
+        plan.install.truncate(1);
+        assert_eq!(updates_hero_text(&updates_view(Some(&plan), Some(1)), "x").0, "1 update available");
+    }
+
+    #[test]
+    fn nfua_os_updates_are_grouped_first() {
+        let plan = AptPlan {
+            ok: true,
+            upgrade: vec![
+                upgrade("eject", "Ubuntu:26.04/resolute-updates", false),
+                upgrade("nfua-wm", "NFUA:stable", false),
+                upgrade("fdisk", "Ubuntu:26.04/resolute-security", true),
+                upgrade("libnfua-shell", "NFUA OS:stable", false),
+            ],
+            ..AptPlan::default()
+        };
+        assert_eq!(
+            update_rows(&plan),
+            vec![
+                UpdateRow::Heading(true, 2),
+                UpdateRow::Item(1),
+                UpdateRow::Item(3),
+                UpdateRow::Heading(false, 2),
+                UpdateRow::Item(0),
+                UpdateRow::Item(2),
+            ]
+        );
+        let only_system = AptPlan { upgrade: vec![upgrade("eject", "", false)], ..AptPlan::default() };
+        assert_eq!(update_rows(&only_system), vec![UpdateRow::Heading(false, 1), UpdateRow::Item(0)]);
+    }
+
+    #[test]
+    fn automatic_updates_summary_is_short() {
+        let mut cfg = AutoConfig { enabled: false, ..Default::default() };
+        assert_eq!(auto_updates_short(&cfg), "Automatic updates: Off");
+        cfg.enabled = true;
+        cfg.schedule = "daily".into();
+        cfg.time = "03:00".into();
+        cfg.what = "all".into();
+        assert_eq!(auto_updates_short(&cfg), "Automatic updates: Daily at 03:00");
+        cfg.what = "security".into();
+        assert!(auto_updates_short(&cfg).ends_with(", security only"));
+    }
+
+    fn count(hits: &[HitRect], f: impl Fn(&HitAction) -> bool) -> usize {
+        hits.iter().filter(|h| f(&h.action)).count()
+    }
+
+    /// Every Updates control is inside the page and no two of them overlap.
+    fn assert_updates_controls_fit(hits: &[HitRect], left: i32, w: i32, h: i32, ctx: &str) {
+        let page: Vec<&HitRect> = hits.iter().filter(|h| format!("{:?}", h.action).starts_with("Updates")).collect();
+        for r in &page {
+            assert!(r.x >= left && r.y >= 0 && r.x + r.w <= w && r.y + r.h <= h, "{ctx}: {:?} off page", r.action);
+        }
+        for (i, a) in page.iter().enumerate() {
+            for b in &page[i + 1..] {
+                let overlap = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(!overlap, "{ctx}: {:?} overlaps {:?}", a.action, b.action);
+            }
+        }
+    }
+
+    #[test]
+    fn updates_page_states_render_cleanly_at_every_scale_and_theme() {
+        let Some(mut text) = TextEngine::new(None) else { return };
+        let mut icons = AppIcons::new();
+        let many: Vec<PlanEntry> = (0..30)
+            .map(|i| {
+                if i % 7 == 0 {
+                    upgrade(&format!("nfua-module-{i}"), "NFUA:stable", false)
+                } else {
+                    upgrade(&format!("system-package-with-a-long-name-{i}"), "Ubuntu:26.04/resolute-updates", i % 5 == 0)
+                }
+            })
+            .collect();
+        let states: Vec<(&str, Option<AptPlan>, Option<u64>)> = vec![
+            ("loading", None, Some(1)),
+            ("stale", Some(aptplan::parse_simulation(STALE_SIM, 100)), Some(1)),
+            ("up-to-date", Some(AptPlan { ok: true, ..AptPlan::default() }), Some(1)),
+            ("available", Some(AptPlan { ok: true, upgrade: many, ..AptPlan::default() }), Some(1)),
+        ];
+        for dark in [true, false] {
+            let pal = Palette::from_theme(dark, (0x00, 0x78, 0xd7));
+            for scale in [1.0f32, 1.25, 1.5, 2.0] {
+                for (win_w, win_h) in [(MIN_W, MIN_H), (DEFAULT_W, 692)] {
+                    let tag = format!("upd{}{}{}", dark as u8, (scale * 100.0) as i32, win_w);
+                    let mut st = AppState::new(&eula_opts(&tag), scale);
+                    st.page = PageId::Updates;
+                    st.updates_loaded = true;
+                    st.rollback_sets.clear();
+                    st.apt_history.clear();
+                    st.mouse_x = -1;
+                    st.mouse_y = -1;
+                    let (sw, sh) = ((win_w as f32 * scale).round() as u32, (win_h as f32 * scale).round() as u32);
+                    let mut surf = ShmSurface::new_offscreen(sw, sh);
+                    for (name, plan, checked) in &states {
+                        let ctx = format!("{name} dark={dark} scale={scale} win={win_w}x{win_h}");
+                        st.updates_ticked = vec![true; plan.as_ref().map_or(0, |p| p.upgrade.len())];
+                        st.updates_plan = plan.clone();
+                        st.updates_checked_secs = *checked;
+                        st.updates_scroll_y = 0;
+                        let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+
+                        // Always: patch notes, gaming card, automatic updates, clean cache. No undo on a fresh system.
+                        for a in [HitAction::UpdatesPatchNotes, HitAction::UpdatesGeProton, HitAction::UpdatesAuto, HitAction::UpdatesClean] {
+                            assert!(has(&hits, a.clone()), "{ctx}: {a:?}");
+                        }
+                        assert!(!has(&hits, HitAction::UpdatesRollback), "{ctx}: undo hidden without history");
+                        assert!(!has(&hits, HitAction::UpdatesSelected), "{ctx}: nothing unticked yet");
+                        let rows = count(&hits, |a| matches!(a, HitAction::UpdatesTogglePkg(_)));
+                        if *name == "available" {
+                            assert!(has(&hits, HitAction::UpdatesAll), "{ctx}");
+                            assert_eq!(count(&hits, |a| matches!(a, HitAction::UpdatesCheck)), 1, "{ctx}: one Re-check");
+                            assert!(rows >= 2, "{ctx}: list shows rows ({rows})");
+                            assert!(st.updates_max_scroll_y > 0, "{ctx}: 30 updates scroll");
+                        } else {
+                            // Idle: no table, no install button, one Check button (not while loading).
+                            assert_eq!(rows, 0, "{ctx}: no empty spreadsheet");
+                            assert!(!has(&hits, HitAction::UpdatesAll), "{ctx}");
+                            assert_eq!(has(&hits, HitAction::UpdatesCheck), *name != "loading", "{ctx}");
+                            assert_eq!(st.updates_max_scroll_y, 0);
+                        }
+
+                        let side = (SIDEBAR_W as f32 * scale).round() as i32;
+                        assert_updates_controls_fit(&hits, side, sw as i32, sh as i32, &ctx);
+
+                        // No red anywhere on the page, even for the stale package list.
+                        let pix = surf.pixels();
+                        let stride = sw as usize * 4;
+                        let mut red = 0;
+                        for y in 0..sh as usize {
+                            for x in side as usize..sw as usize {
+                                let o = y * stride + x * 4;
+                                if (pix[o + 2], pix[o + 1], pix[o]) == pal.critical {
+                                    red += 1;
+                                }
+                            }
+                        }
+                        assert_eq!(red, 0, "{ctx}: no red on the Updates page");
+
+                        if *name == "available" {
+                            // Untick one: the secondary "Update selected" appears beside the list.
+                            st.updates_ticked[0] = false;
+                            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+                            assert!(has(&hits, HitAction::UpdatesSelected), "{ctx}: partial selection");
+                            st.updates_ticked.iter_mut().for_each(|t| *t = false);
+                            let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+                            assert!(!has(&hits, HitAction::UpdatesSelected), "{ctx}: nothing to update selectively");
+                            assert!(has(&hits, HitAction::UpdatesAll));
+                        }
+                        // With history, Undo joins the bottom bar without overlapping anything.
+                        st.apt_history = vec![rollback::AptHistoryEntry {
+                            start_date: "2026-12-01  10:00:00".into(),
+                            end_date: "2026-12-01  10:01:00".into(),
+                            commandline: "apt-get upgrade".into(),
+                            requested_by: String::new(),
+                            install: Vec::new(),
+                            upgrade: Vec::new(),
+                            downgrade: Vec::new(),
+                            remove: Vec::new(),
+                            purge: Vec::new(),
+                            error: None,
+                        }];
+                        let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, scale);
+                        assert!(has(&hits, HitAction::UpdatesRollback), "{ctx}: undo offered");
+                        assert_updates_controls_fit(&hits, side, sw as i32, sh as i32, &ctx);
+                        st.apt_history.clear();
+                    }
+                }
             }
         }
     }
@@ -11461,18 +11849,18 @@ mod tests {
                 red_ticked: false,
                 is_error_only: false,
                 confirm_label: "Continue".into(),
-                pending_req: Some(PlanRequest {
+                pending_req: Some(Box::new(PlanRequest {
                     op: "install".into(),
                     packages: vec!["ttf-mscorefonts-installer".into()],
                     licence_accepted: true,
                     ..Default::default()
-                }),
+                })),
                 app_label: "Classic web fonts".into(),
                 cleanup_dir: None,
                 followup: PendingFollowup::None,
                 scroll: 0,
                 max_scroll: 0,
-                eula: Some(EulaView { package: "ttf-mscorefonts-installer".into(), state, scroll: 0, max_scroll: 0 }),
+                eula: Some(Box::new(EulaView { package: "ttf-mscorefonts-installer".into(), state, scroll: 0, max_scroll: 0 })),
             },
         }
     }
@@ -11497,7 +11885,7 @@ mod tests {
             assert!(!has(&hits, HitAction::ModalRedTick), "no tick while the text is loading");
             assert!(!has(&hits, HitAction::ModalConfirm));
             if let Some(ModalState { kind: ModalKind::Confirm { lines, pending_req, eula, .. }, .. }) = &st.modal {
-                assert_eq!(tick_label(pending_req.as_ref(), lines, eula.as_ref()), licence::TICK_TEXT_LOADING);
+                assert_eq!(tick_label(pending_req.as_deref(), lines, eula.as_deref()), licence::TICK_TEXT_LOADING);
             }
 
             // The text arrives: shown in its own scrollable reader, tick enabled.
@@ -11513,7 +11901,7 @@ mod tests {
                 panic!("confirm modal")
             };
             assert!(e.max_scroll > 0);
-            assert_eq!(tick_label(pending_req.as_ref(), lines, Some(e)), licence::TICK_TEXT);
+            assert_eq!(tick_label(pending_req.as_deref(), lines, Some(e)), licence::TICK_TEXT);
             // Calm reader: text drawn, but no glaring red inside it.
             let pix = surf.pixels();
             let stride = sw as usize * 4;
@@ -11548,8 +11936,8 @@ mod tests {
             let Some(ModalState { kind: ModalKind::Confirm { lines, pending_req, eula: Some(e), .. }, .. }) = &st.modal else {
                 panic!("confirm modal")
             };
-            assert_eq!(tick_label(pending_req.as_ref(), lines, Some(e)), licence::TICK_TEXT_ASK_LIVE);
-            let mut req = pending_req.clone().unwrap();
+            assert_eq!(tick_label(pending_req.as_deref(), lines, Some(e)), licence::TICK_TEXT_ASK_LIVE);
+            let mut req = (**pending_req.as_ref().unwrap()).clone();
             licence::apply_tick(&mut req, licence_tick_state(e));
             assert!(req.licence_ask_live && !req.licence_accepted, "nothing accepted unseen");
             assert_eq!(licence::LicenceMode::of(&req), licence::LicenceMode::AskWhenShown);
@@ -11563,10 +11951,10 @@ mod tests {
         st.modal = Some(licence_modal(EulaState::Loading));
         st.bg_tx.send(BgEvent::EulaLoaded { package: "other-package".into(), result: Ok(sample_doc()) }).unwrap();
         st.poll_bg_events();
-        assert!(matches!(
-            st.modal,
-            Some(ModalState { kind: ModalKind::Confirm { eula: Some(EulaView { state: EulaState::Loading, .. }), .. }, .. })
-        ));
+        let Some(ModalState { kind: ModalKind::Confirm { eula: Some(e), .. }, .. }) = &st.modal else {
+            panic!("confirm modal");
+        };
+        assert!(matches!(e.state, EulaState::Loading));
     }
 
     #[test]
@@ -11593,7 +11981,7 @@ mod tests {
         let hits = render_all(&mut surf, &mut text, &mut icons, &mut st, &pal, 2.0);
         assert!(has(&hits, HitAction::LicenceAccept));
         st.answer_licence_prompt(true);
-        assert_eq!(rx.recv().unwrap(), true);
+        assert!(rx.recv().unwrap());
         assert!(st.licence_prompt.is_none());
 
         // Declined, or accepted without the tick, answers false; a finished job drops the prompt.
@@ -11601,7 +11989,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             st.licence_prompt = Some(LicencePrompt { job_id: 7, doc: sample_doc(), ticked, scroll: 0, max_scroll: 0, reply: tx });
             st.answer_licence_prompt(!ticked);
-            assert_eq!(rx.recv().unwrap(), false);
+            assert!(!rx.recv().unwrap());
         }
         let (tx, rx) = mpsc::channel();
         st.licence_prompt = Some(LicencePrompt { job_id: 7, doc: sample_doc(), ticked: true, scroll: 0, max_scroll: 0, reply: tx });

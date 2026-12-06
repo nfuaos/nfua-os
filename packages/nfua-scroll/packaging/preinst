@@ -7,6 +7,12 @@ install|upgrade)
         dpkg-divert ${DPKG_ROOT:+--root="$DPKG_ROOT"} --package nfua-scroll --add --rename \
             --divert /usr/lib/xorg/modules/input/libinput_drv.so.nfua-orig \
             /usr/lib/xorg/modules/input/libinput_drv.so
+        # Keep a temporary fallback link until dpkg unpacks our patched driver,
+        # so an aborted upgrade never leaves Xorg without libinput_drv.so.
+        if [ -e "${DPKG_ROOT:-}/usr/lib/xorg/modules/input/libinput_drv.so.nfua-orig" ] \
+           && [ ! -e "${DPKG_ROOT:-}/usr/lib/xorg/modules/input/libinput_drv.so" ]; then
+            ln -s libinput_drv.so.nfua-orig "${DPKG_ROOT:-}/usr/lib/xorg/modules/input/libinput_drv.so" || true
+        fi
     fi
     ;;
 esac

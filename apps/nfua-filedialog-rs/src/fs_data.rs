@@ -12,6 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use nfua_common_rs::config;
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::Value;
@@ -149,10 +150,10 @@ impl Location {
                 .and_then(|s| s.to_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| p.display().to_string()),
-            Self::ThisPc => "My PC".to_string(),
-            Self::Recent => "Recent files".to_string(),
-            Self::Network => "Network".to_string(),
-            Self::Trash => "Recycle Bin".to_string(),
+            Self::ThisPc => i18n::tr("My PC").to_string(),
+            Self::Recent => i18n::tr("Recent files").to_string(),
+            Self::Network => i18n::t(MsgKey::Network).to_string(),
+            Self::Trash => i18n::tr("Recycle Bin").to_string(),
         }
     }
 }
@@ -170,10 +171,15 @@ pub struct DriveInfo {
 
 impl DriveInfo {
     pub fn display_name(&self) -> String {
-        if let Some(ref l) = self.letter {
-            format!("{} ({}:)", self.label, l)
+        let base = if self.label == "Local Disk" && i18n::current_locale() != "en" {
+            i18n::tr("Local Disk")
         } else {
-            self.label.clone()
+            self.label.as_str()
+        };
+        if let Some(ref l) = self.letter {
+            format!("{base} ({l}:)")
+        } else {
+            base.to_string()
         }
     }
 
@@ -524,6 +530,11 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
+pub struct SortOrder {
+    pub col: SortCol,
+    pub asc: bool,
+}
+
 pub fn list_directory(
     dir: &Path,
     show_hidden: bool,
@@ -531,9 +542,9 @@ pub fn list_directory(
     type_filter: Option<&FileFilter>,
     typed_patterns: Option<&[String]>,
     search_query: &str,
-    sort_col: SortCol,
-    sort_asc: bool,
+    sort: SortOrder,
 ) -> Vec<DirEntryItem> {
+    let SortOrder { col: sort_col, asc: sort_asc } = sort;
     let q = search_query.trim().to_lowercase();
     let mut items = Vec::with_capacity(64);
     if let Ok(rd) = fs::read_dir(dir) {
@@ -611,8 +622,7 @@ pub fn search_directory_recursive(
             type_filter,
             typed_patterns,
             "",
-            sort_col,
-            sort_asc,
+            SortOrder { col: sort_col, asc: sort_asc },
         );
     }
 
@@ -661,10 +671,12 @@ pub fn search_directory_recursive(
             };
             let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
 
-            if is_dir && !is_link && depth < MAX_DEPTH {
-                if visited.insert((lmeta.dev(), lmeta.ino())) {
-                    queue.push_back((path.clone(), depth + 1));
-                }
+            if is_dir
+                && !is_link
+                && depth < MAX_DEPTH
+                && visited.insert((lmeta.dev(), lmeta.ino()))
+            {
+                queue.push_back((path.clone(), depth + 1));
             }
 
             if dirs_only && !is_dir {
@@ -765,7 +777,7 @@ pub fn list_recent_files(
             }
         }
     }
-    out.sort_by(|a, b| b.mtime.cmp(&a.mtime));
+    out.sort_by_key(|a| std::cmp::Reverse(a.mtime));
     out.truncate(80);
     out
 }
@@ -782,8 +794,7 @@ pub fn list_trash_entries(search_query: &str) -> Vec<DirEntryItem> {
         None,
         None,
         search_query,
-        SortCol::Name,
-        true,
+        SortOrder { col: SortCol::Name, asc: true },
     )
 }
 
@@ -931,10 +942,10 @@ pub fn populate_drive_stats(drives: &mut [DriveInfo]) {
 /// Build classic Explorer breadcrumb chain: `[(label, Location)]`.
 pub fn build_breadcrumbs(loc: &Location, drives: &[DriveInfo]) -> Vec<(String, Location)> {
     match loc {
-        Location::ThisPc => vec![("My PC".to_string(), Location::ThisPc)],
-        Location::Recent => vec![("Recent files".to_string(), Location::Recent)],
-        Location::Network => vec![("Network".to_string(), Location::Network)],
-        Location::Trash => vec![("Recycle Bin".to_string(), Location::Trash)],
+        Location::ThisPc => vec![(i18n::tr("My PC").to_string(), Location::ThisPc)],
+        Location::Recent => vec![(i18n::tr("Recent files").to_string(), Location::Recent)],
+        Location::Network => vec![(i18n::t(MsgKey::Network).to_string(), Location::Network)],
+        Location::Trash => vec![(i18n::tr("Recycle Bin").to_string(), Location::Trash)],
         Location::Dir(dir) => {
             let norm = normalize_path(dir);
             // Find deepest matching drive mount point
@@ -942,7 +953,7 @@ pub fn build_breadcrumbs(loc: &Location, drives: &[DriveInfo]) -> Vec<(String, L
                 .iter()
                 .filter(|d| norm.starts_with(&d.mount_point))
                 .max_by_key(|d| d.mount_point.as_os_str().len());
-            let mut crumbs = vec![("My PC".to_string(), Location::ThisPc)];
+            let mut crumbs = vec![(i18n::tr("My PC").to_string(), Location::ThisPc)];
             if let Some(drv) = best_drive {
                 crumbs.push((drv.display_name(), Location::Dir(drv.mount_point.clone())));
                 if let Ok(rel) = norm.strip_prefix(&drv.mount_point) {
@@ -1588,6 +1599,7 @@ mod tests {
 
     #[test]
     fn breadcrumbs_keep_raw_non_utf8_names_in_their_paths() {
+        let _guard = crate::test_locale_guard("en");
         // A folder named with invalid UTF-8 shows a lossy label, but clicking the crumb must
         // navigate to the real folder, not to a path containing U+FFFD.
         let raw = OsStr::from_bytes(b"bad\xffname");

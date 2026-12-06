@@ -652,6 +652,46 @@ fn raw_hotkeys_work_over_a_keyboard_grab_and_fire_once() {
     assert_eq!(d.exit_code(), 0);
 }
 
+/// An open popup (combobox dropdown, context menu) holds an active keyboard grab, so no passive
+/// grab fires. The screen snip key must still work then, on the first press, and only once.
+#[test]
+fn snip_hotkey_fires_on_first_press_while_a_popup_holds_the_keyboard() {
+    use x11rb::protocol::xproto::{GrabMode, GrabStatus};
+    const S: u32 = 0x0073;
+    let b = Box_::new("snip-popup");
+    b.script("snipper", "echo snipper $* >> \"$OUT\"");
+    b.config("nfua/session/config.json", &json!({"wm_wait_ms": 0}));
+    // As imported from an older desktop: no "raw" field.
+    b.config("nfua/session/hotkeys.json", &json!([{"accel": "<Super><Shift>s", "command": "snipper"}]));
+    let mut d = b.daemon(&["--start"]);
+    let st = wait_for("the hotkey", || {
+        let st = b.status();
+        (st["hotkeys"]["grabbed"] == json!(1)).then_some(st)
+    });
+    assert_eq!(st["hotkeys"]["raw"], json!(true), "the snip key is watched raw by default");
+    let hold = |n: usize| {
+        [SUPER, SHIFT, S].iter().for_each(|&k| b.key(k, true));
+        wait_for("snipper", || (b.count("snipper") == n).then_some(()));
+        [S, SHIFT, SUPER].iter().for_each(|&k| b.key(k, false));
+    };
+    let settle = || std::thread::sleep(Duration::from_millis(250));
+
+    // Plain desktop: one press, one snip.
+    hold(1);
+    settle();
+    assert_eq!(b.count("snipper"), 1);
+
+    // A popup grabs the keyboard: the very first press still starts exactly one snip.
+    let g = b.conn.grab_keyboard(false, b.xroot(), 0u32, GrabMode::ASYNC, GrabMode::ASYNC);
+    assert_eq!(g.unwrap().reply().unwrap().status, GrabStatus::SUCCESS);
+    hold(2);
+    settle();
+    assert_eq!(b.count("snipper"), 2, "first press under the popup grab, counted once");
+    b.conn.ungrab_keyboard(0u32).unwrap().check().unwrap();
+    b.ok(&["--logout"]);
+    assert_eq!(d.exit_code(), 0);
+}
+
 #[test]
 fn key_repeat_follows_the_settings_and_zero_leaves_it_alone() {
     use x11rb::protocol::xkb;
@@ -753,6 +793,8 @@ fn input_settings_are_set_at_sign_in_and_on_change() {
         b.atom("libinput Accel Speed"),
         b.atom("libinput Tapping Enabled"),
     );
+    let nat = b.atom("libinput Natural Scrolling Enabled");
+    let dwt = b.atom("libinput Disable While Typing Enabled");
     let enabled = b.atom("Device Enabled");
     let put = |dev, prop, kind: u32, v: xinput::XIChangePropertyAux| {
         b.conn.xinput_xi_change_property(dev, PropMode::REPLACE, prop, kind, 1, &v).unwrap().check().unwrap();
@@ -761,7 +803,10 @@ fn input_settings_are_set_at_sign_in_and_on_change() {
     let byte = |v: u8| xinput::XIChangePropertyAux::Data8(vec![v]);
     put(mouse, left, int, byte(0));
     put(mouse, speed, float, xinput::XIChangePropertyAux::Data32(vec![0f32.to_bits()]));
+    put(mouse, nat, int, byte(0));
     put(pad, tap, int, byte(1));
+    put(pad, nat, int, byte(0));
+    put(pad, dwt, int, byte(1));
     let get = |dev, prop| {
         let r = b.conn.xinput_xi_get_property(dev, false, prop, 0u32, 0, 1).unwrap().reply().unwrap();
         match r.items {
@@ -776,15 +821,30 @@ fn input_settings_are_set_at_sign_in_and_on_change() {
     };
     assert_eq!((controls(), get(pad, enabled)), ([false; 4], 1));
 
-    let want = json!({"mouse_left_handed": "on", "pointer_speed": 11, "touchpad_enabled": "off",
-                      "a11y_sticky_keys": "on", "a11y_mouse_keys": "on"});
+    let want = json!({
+        "mouse_left_handed": "on",
+        "pointer_speed": 11,
+        "touchpad_enabled": "off",
+        "touchpad_tap_to_click": "off",
+        "touchpad_natural_scroll": "on",
+        "touchpad_disable_while_typing": "off",
+        "a11y_sticky_keys": "on",
+        "a11y_mouse_keys": "on"
+    });
     b.config("nfua/session/config.json", &bare(&b, want));
     let mut d = b.daemon(&["--start"]);
     wait_for("the settings", || {
-        (get(mouse, left) == 1 && f32::from_bits(get(mouse, speed)) == 1.0 && get(pad, enabled) == 0).then_some(())
+        (get(mouse, left) == 1
+            && f32::from_bits(get(mouse, speed)) == 1.0
+            && get(pad, enabled) == 0
+            && get(pad, tap) == 0
+            && get(pad, nat) == 1
+            && get(pad, dwt) == 0)
+            .then_some(())
     });
     wait_for("the keyboard switches", || (controls() == [true, false, false, true]).then_some(()));
     assert_eq!(get(mouse, enabled), 1, "only touchpads are switched off");
+    assert_eq!(get(mouse, nat), 0, "touchpad_natural_scroll must never change mice");
 
     // Changed while it runs, as the Settings page does it.
     b.config("nfua/session/config.json", &bare(&b, json!({"mouse_left_handed": "off", "a11y_sticky_keys": "off", "touchpad_enabled": "on"})));
@@ -1004,6 +1064,19 @@ fn keyboard_layouts_are_migrated_set_and_switched_on_release() {
     b.press(&[ALT, SHIFT]);
     wait_for("Alt+Shift", || (group() == 1).then_some(()));
     assert!(b.count("setxkbmap -layout us,ua -variant , -option  -option compose:menu") >= 1, "{:?}", b.out());
+
+    // Preserve active layout group and NumLock across --reload-keyboard (setxkbmap).
+    let numlock_on = || {
+        let st = xkb::get_state(&probe, 0x100).unwrap().reply().unwrap();
+        (u16::from(st.locked_mods) & 0x10) != 0
+    };
+    b.ok(&["--set", "numlock", "on"]);
+    wait_for("numlock on", || numlock_on().then_some(()));
+    b.ok(&["--reload-keyboard"]);
+    assert_eq!(group(), 1, "active layout group must survive setxkbmap reload");
+    assert!(numlock_on(), "numlock state must survive setxkbmap reload");
+    b.ok(&["--set", "numlock", "off"]);
+    wait_for("numlock off", || (!numlock_on()).then_some(()));
 
     // The old file is not read again.
     fs::remove_file(b.root.join("home/.config/nfua/session/keyboard.json")).unwrap();

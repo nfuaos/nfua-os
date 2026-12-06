@@ -7,6 +7,8 @@ use std::ffi::CStr;
 use std::fs;
 use std::path::Path;
 
+use nfua_common_rs::i18n;
+
 pub const DESTRUCTIVE_KEYWORDS: &[&str] = &[
     "udisks2.modify-device",
     "udisks2.filesystem",
@@ -58,6 +60,7 @@ pub struct RequesterInfo {
     pub comm: String,
     pub program: String,
     pub command_line: String,
+    pub unverified: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,11 +192,37 @@ pub fn unwrap_env_command(cmdline: &str) -> String {
     tokens[0].clone()
 }
 
+/// Read the command line from either `command_line` (`pkexec`) or `command-line`.
+pub fn detail_command_line(details: &HashMap<String, String>) -> &str {
+    ["command_line", "command-line"]
+        .into_iter()
+        .filter_map(|k| details.get(k).map(|s| s.trim()))
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+}
+
+fn proc_stat_start_time(pdir: &Path) -> Option<u64> {
+    let raw = fs::read(pdir.join("stat")).ok()?;
+    let pos = raw.iter().rposition(|&b| b == b')')?;
+    let after = &raw[pos.saturating_add(2).min(raw.len())..];
+    let text = String::from_utf8_lossy(after);
+    text.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+const REQUESTER_START_TIME_KEYS: &[&str] = &[
+    "polkit.subject-start-time",
+    "polkit.requester-start-time",
+    "polkit.caller-start-time",
+    "start-time",
+];
+
 /// Resolve requester PID, `/proc/<pid>/exe` path, and command metadata from Polkit details.
 pub fn resolve_requester(details: &HashMap<String, String>, proc_root: &Path) -> RequesterInfo {
     let mut pid: Option<u32> = None;
+    let mut has_pid_key = false;
     for key in REQUESTER_PID_KEYS {
         if let Some(raw) = details.get(*key) {
+            has_pid_key = true;
             let trimmed = raw.trim();
             if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
                 if let Ok(n) = trimmed.parse::<u32>() {
@@ -206,15 +235,44 @@ pub fn resolve_requester(details: &HashMap<String, String>, proc_root: &Path) ->
         }
     }
 
+    let expected_start_time: Option<u64> = REQUESTER_START_TIME_KEYS
+        .iter()
+        .find_map(|k| details.get(*k))
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+
     let mut exe = String::new();
     let mut comm = String::new();
+    let mut unverified = has_pid_key && pid.is_none();
     if let Some(p) = pid {
         let pdir = proc_root.join(p.to_string());
-        if let Ok(target) = fs::read_link(pdir.join("exe")) {
-            exe = target.to_string_lossy().into_owned();
-        }
-        if let Ok(raw) = fs::read(pdir.join("comm")) {
-            comm = String::from_utf8_lossy(&raw).trim().to_string();
+        if !pdir.exists() {
+            unverified = true;
+        } else {
+            let st_before = proc_stat_start_time(&pdir);
+            if let Ok(target) = fs::read_link(pdir.join("exe")) {
+                exe = target.to_string_lossy().into_owned();
+            }
+            if let Ok(raw) = fs::read(pdir.join("comm")) {
+                comm = String::from_utf8_lossy(&raw).trim().to_string();
+            }
+            let st_after = proc_stat_start_time(&pdir);
+            let start_changed = match (st_before, st_after) {
+                (Some(a), Some(b)) => a != b,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            let expected_mismatch = match (expected_start_time, st_after.or(st_before)) {
+                (Some(exp), Some(actual)) => exp != actual,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if start_changed || expected_mismatch {
+                exe.clear();
+                comm.clear();
+                unverified = true;
+            } else if exe.is_empty() {
+                unverified = true;
+            }
         }
     }
 
@@ -226,10 +284,8 @@ pub fn resolve_requester(details: &HashMap<String, String>, proc_root: &Path) ->
             .get("program")
             .map(|s| s.trim().to_string())
             .unwrap_or_default(),
-        command_line: details
-            .get("command-line")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default(),
+        command_line: detail_command_line(details).to_string(),
+        unverified,
     }
 }
 
@@ -296,7 +352,7 @@ fn title_case(s: &str) -> String {
 /// by root, while a requester can put any text into the details.
 pub fn shell_app_title(action_id: &str) -> Option<&'static str> {
     let part = action_id.trim().strip_prefix("io.github.nfuaos.")?.split('.').next()?;
-    Some(match part {
+    let en = match part {
         "accounts" => "User Accounts",
         "cleanup" => "Disk Cleanup",
         "devmgr" => "Device Manager",
@@ -311,7 +367,8 @@ pub fn shell_app_title(action_id: &str) -> Option<&'static str> {
         "sharing" => "Folder Sharing",
         "sysprop" => "System Properties",
         _ => return None,
-    })
+    };
+    Some(i18n::tr(en))
 }
 
 /// Derive a clean human-readable application/component name from Polkit metadata.
@@ -319,10 +376,7 @@ pub fn friendly_app_name(action_id: &str, details: &HashMap<String, String>) -> 
     if let Some(title) = shell_app_title(action_id) {
         return title.to_string();
     }
-    let cmdline = details
-        .get("command-line")
-        .map(|s| s.trim())
-        .unwrap_or("");
+    let cmdline = detail_command_line(details);
     let prog = details.get("program").map(|s| s.trim()).unwrap_or("");
     if !prog.is_empty() {
         let base = basename(prog);
@@ -334,9 +388,9 @@ pub fn friendly_app_name(action_id: &str, details: &HashMap<String, String>) -> 
         }
         return base.to_string();
     }
-    for key in ["polkit.app_name", "command-line", "unit", "service"] {
+    for key in ["polkit.app_name", "command_line", "command-line", "unit", "service"] {
         if let Some(val) = details.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            if key == "command-line" {
+            if key == "command_line" || key == "command-line" {
                 let cmd = unwrap_env_command(val);
                 if !cmd.is_empty() {
                     return basename(&cmd).to_string();
@@ -348,7 +402,7 @@ pub fn friendly_app_name(action_id: &str, details: &HashMap<String, String>) -> 
     }
     let aid = action_id.trim();
     if aid.is_empty() {
-        return "System Action".to_string();
+        return i18n::tr("System Action").to_string();
     }
     let parts: Vec<&str> = aid.split('.').filter(|p| !p.is_empty()).collect();
     if parts.len() >= 2 {
@@ -574,8 +628,9 @@ pub fn format_details(
     details: &HashMap<String, String>,
     requester: &RequesterInfo,
 ) -> Vec<(String, String)> {
+    let req_lbl = i18n::tr("Requester").to_string();
     let mut rows = vec![(
-        "Action ID".to_string(),
+        i18n::tr("Action ID").to_string(),
         if action_id.is_empty() {
             "—".to_string()
         } else {
@@ -584,15 +639,41 @@ pub fn format_details(
     )];
 
     if !requester.exe.is_empty() {
-        let val = match requester.pid {
-            Some(pid) => format!("{} (PID {pid})", requester.exe),
-            None => requester.exe.clone(),
+        let val = match (requester.pid, requester.unverified) {
+            (Some(pid), true) => format!(
+                "{} (PID {pid}, {})",
+                requester.exe,
+                i18n::tr("could not be verified")
+            ),
+            (Some(pid), false) => format!("{} (PID {pid})", requester.exe),
+            (None, true) => format!("{} ({})", requester.exe, i18n::tr("could not be verified")),
+            (None, false) => requester.exe.clone(),
         };
-        rows.push(("Requester".to_string(), val));
+        rows.push((req_lbl, val));
     } else if !requester.comm.is_empty() {
         if let Some(pid) = requester.pid {
-            rows.push(("Requester".to_string(), format!("{} (PID {pid})", requester.comm)));
+            let val = if requester.unverified {
+                format!(
+                    "{} (PID {pid}, {})",
+                    requester.comm,
+                    i18n::tr("could not be verified")
+                )
+            } else {
+                format!("{} (PID {pid})", requester.comm)
+            };
+            rows.push((req_lbl, val));
+        } else if requester.unverified {
+            rows.push((
+                req_lbl,
+                format!("{} ({})", requester.comm, i18n::tr("could not be verified")),
+            ));
         }
+    } else if requester.unverified {
+        let val = match requester.pid {
+            Some(pid) => format!("PID {pid} ({})", i18n::tr("could not be verified")),
+            None => i18n::tr("could not be verified").to_string(),
+        };
+        rows.push((req_lbl, val));
     }
 
     let mut keys: Vec<&String> = details.keys().collect();
@@ -606,46 +687,75 @@ pub fn format_details(
             .replace("polkit.", "")
             .replace(['_', '-'], " ");
         let pretty_k = title_case(stripped.trim());
-        rows.push((pretty_k, v.to_string()));
+        rows.push((i18n::tr_dyn(&pretty_k).into_owned(), v.to_string()));
     }
     rows
 }
 
 /// Format the requester subtitle line displayed inside the action card (if any).
 ///
-/// The shell's apps reach their helper through a D-Bus command-line tool, whose path says nothing
-/// to the user: such a caller is named after the app the action belongs to. Every other program is
-/// shown as it is, and the raw path and PID always stay in the details.
+/// Always shows the real executable path; marks bus CLI wrappers (`gdbus`, `busctl`, `dbus-send`)
+/// explicitly with `(via <tool>, PID n)` alongside the resolved path, and flags exited or changed
+/// requesters as `"could not be verified"`.
 pub fn requester_card_line(action_id: &str, req: &RequesterInfo) -> Option<String> {
+    let prefix = if i18n::current_locale() == "en" {
+        "Requested by".to_string()
+    } else {
+        i18n::tr("Requester").to_string()
+    };
+    let unverified_lbl = i18n::tr("could not be verified");
+    if req.unverified {
+        if !req.exe.is_empty() {
+            if let Some(pid) = req.pid {
+                return Some(format!("{prefix}: {} (PID {pid}, {unverified_lbl})", req.exe));
+            }
+            return Some(format!("{prefix}: {} ({unverified_lbl})", req.exe));
+        }
+        if let Some(pid) = req.pid {
+            if !req.comm.is_empty() {
+                return Some(format!("{prefix}: {} (PID {pid}, {unverified_lbl})", req.comm));
+            }
+            return Some(format!("{prefix}: PID {pid} ({unverified_lbl})"));
+        }
+        return Some(format!("{prefix}: {unverified_lbl}"));
+    }
+    let clean_exe = req.exe.strip_suffix(" (deleted)").unwrap_or(&req.exe);
     let is_bus_tool = matches!(
-        req.exe.strip_suffix(" (deleted)").unwrap_or(&req.exe),
+        clean_exe,
         "/usr/bin/gdbus" | "/usr/bin/busctl" | "/usr/bin/dbus-send"
     );
     if let Some(title) = shell_app_title(action_id).filter(|_| is_bus_tool) {
-        return Some(format!("Requested by: {title}"));
+        let tool = basename(clean_exe);
+        if let Some(pid) = req.pid {
+            return Some(format!(
+                "{prefix}: {title} (via {tool}, PID {pid}) — {}",
+                req.exe
+            ));
+        }
+        return Some(format!("{prefix}: {title} (via {tool}) — {}", req.exe));
     }
     let exe_is_multicall = req.exe.ends_with("/nfua-shell-bin")
         || req.exe.ends_with("/nfua-shell-bin (deleted)")
         || req.exe == "nfua-shell-bin";
     if exe_is_multicall && !req.comm.is_empty() {
         if let Some(pid) = req.pid {
-            return Some(format!("Requested by: {} (PID {pid})", req.comm));
+            return Some(format!("{prefix}: {} ({}, PID {pid})", req.comm, req.exe));
         }
-        return Some(format!("Requested by: {}", req.comm));
+        return Some(format!("{prefix}: {} ({})", req.comm, req.exe));
     }
     if !req.exe.is_empty() {
         if let Some(pid) = req.pid {
-            return Some(format!("Requested by: {} (PID {pid})", req.exe));
+            return Some(format!("{prefix}: {} (PID {pid})", req.exe));
         }
-        return Some(format!("Requested by: {}", req.exe));
+        return Some(format!("{prefix}: {}", req.exe));
     }
     if !req.comm.is_empty() {
         if let Some(pid) = req.pid {
-            return Some(format!("Requested by: {} (PID {pid})", req.comm));
+            return Some(format!("{prefix}: {} (PID {pid})", req.comm));
         }
     }
     if let Some(pid) = req.pid {
-        return Some(format!("Requested by: PID {pid}"));
+        return Some(format!("{prefix}: PID {pid}"));
     }
     None
 }
@@ -660,7 +770,7 @@ pub fn primary_and_secondary_message(
         .get("polkit.message")
         .map(|s| s.trim())
         .unwrap_or("");
-    let primary = if !polkit_msg.is_empty()
+    let primary_raw = if !polkit_msg.is_empty()
         && (raw.is_empty() || raw.to_ascii_lowercase().starts_with("authentication is required"))
     {
         polkit_msg.to_string()
@@ -669,10 +779,11 @@ pub fn primary_and_secondary_message(
     } else if !polkit_msg.is_empty() {
         polkit_msg.to_string()
     } else {
-        "Authentication is required to perform this action.".to_string()
+        i18n::tr("Authentication is required to perform this action.").to_string()
     };
-    let secondary = if !polkit_msg.is_empty() && polkit_msg != primary {
-        Some(polkit_msg.to_string())
+    let primary = i18n::tr_dyn(&primary_raw).into_owned();
+    let secondary = if !polkit_msg.is_empty() && polkit_msg != primary_raw {
+        Some(i18n::tr_dyn(polkit_msg).into_owned())
     } else {
         None
     };
@@ -710,6 +821,7 @@ mod tests {
 
     #[test]
     fn test_friendly_app_name_and_env_unwrap() {
+        let _lk = crate::test_locale_guard("en");
         let empty = HashMap::new();
         assert_eq!(
             friendly_app_name("io.github.nfuaos.diskmgmt.format", &empty),
@@ -739,6 +851,7 @@ mod tests {
 
     #[test]
     fn test_requester_line_names_the_app_behind_a_bus_tool() {
+        let _lk = crate::test_locale_guard("en");
         let req = |exe: &str| RequesterInfo {
             pid: Some(4242),
             exe: exe.into(),
@@ -747,13 +860,38 @@ mod tests {
         };
         let line = |action: &str, exe: &str| requester_card_line(action, &req(exe)).unwrap();
         let install = "io.github.nfuaos.install.run";
-        assert_eq!(line(install, "/usr/bin/gdbus"), "Requested by: App Installer");
-        assert_eq!(line(install, "/usr/bin/gdbus (deleted)"), "Requested by: App Installer");
+        assert_eq!(
+            line(install, "/usr/bin/gdbus"),
+            "Requested by: App Installer (via gdbus, PID 4242) — /usr/bin/gdbus"
+        );
+        assert_eq!(
+            line(install, "/usr/bin/gdbus (deleted)"),
+            "Requested by: App Installer (via gdbus, PID 4242) — /usr/bin/gdbus (deleted)"
+        );
+        assert_eq!(
+            line(install, "/usr/bin/busctl"),
+            "Requested by: App Installer (via busctl, PID 4242) — /usr/bin/busctl"
+        );
+        // Multicall binary also shows the real exe path.
+        assert_eq!(
+            line(install, "/usr/bin/nfua-shell-bin"),
+            "Requested by: x (/usr/bin/nfua-shell-bin, PID 4242)"
+        );
         // Nothing else may hide behind the title.
         assert_eq!(line(install, "/tmp/gdbus"), "Requested by: /tmp/gdbus (PID 4242)");
         assert_eq!(
             line("org.freedesktop.systemd1.manage-units", "/usr/bin/gdbus"),
             "Requested by: /usr/bin/gdbus (PID 4242)"
+        );
+        // Unverified / exited requester is flagged.
+        let exited = RequesterInfo {
+            pid: Some(9876),
+            unverified: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            requester_card_line(install, &exited).unwrap(),
+            "Requested by: PID 9876 (could not be verified)"
         );
         let rows = format_details(install, &HashMap::new(), &req("/usr/bin/gdbus"));
         assert!(rows.contains(&("Requester".into(), "/usr/bin/gdbus (PID 4242)".into())));
@@ -763,11 +901,24 @@ mod tests {
     fn test_resolve_requester_and_bad_pids() {
         let mut det = HashMap::new();
         det.insert("polkit.subject-pid".into(), std::process::id().to_string());
-        det.insert("command-line".into(), "/usr/bin/env /bin/true".into());
+        det.insert("command_line".into(), "/usr/bin/env /bin/true".into());
         let r = resolve_requester(&det, Path::new("/proc"));
         assert_eq!(r.pid, Some(std::process::id()));
         assert!(!r.exe.is_empty());
+        assert!(!r.unverified);
         assert_eq!(r.command_line, "/usr/bin/env /bin/true");
+
+        let mut exited_det = HashMap::new();
+        exited_det.insert("polkit.subject-pid".into(), "999999999".into());
+        let exited_req = resolve_requester(&exited_det, Path::new("/proc"));
+        assert!(exited_req.unverified);
+
+        let mut mismatch_det = HashMap::new();
+        mismatch_det.insert("polkit.subject-pid".into(), std::process::id().to_string());
+        mismatch_det.insert("polkit.subject-start-time".into(), "1".into());
+        let mismatch_req = resolve_requester(&mismatch_det, Path::new("/proc"));
+        assert!(mismatch_req.unverified);
+        assert!(mismatch_req.exe.is_empty());
 
         for bad in ["²", "١٢٣", "-5", "0", "abc"] {
             let mut bd = HashMap::new();
@@ -775,6 +926,7 @@ mod tests {
             let br = resolve_requester(&bd, Path::new("/proc"));
             assert_eq!(br.pid, None);
             assert!(br.exe.is_empty());
+            assert!(br.unverified);
         }
     }
 
@@ -796,6 +948,7 @@ mod tests {
 
     #[test]
     fn test_format_details() {
+        let _lk = crate::test_locale_guard("en");
         let mut det = HashMap::new();
         det.insert("device".into(), "/dev/nvme0n1p3".into());
         det.insert("polkit.caller".into(), "app".into());

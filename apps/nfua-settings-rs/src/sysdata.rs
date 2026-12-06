@@ -287,14 +287,13 @@ fn parse_bench_file(path: &Path) -> Option<BenchElo> {
     let val: Value = serde_json::from_str(&txt).ok()?;
     let entry: &serde_json::Map<String, Value> = if let Some(arr) = val.as_array() {
         arr.iter().rev().find_map(Value::as_object)?
-    } else if let Some(obj) = val.as_object() {
+    } else {
+        let obj = val.as_object()?;
         if let Some(runs) = obj.get("runs").and_then(Value::as_array) {
             runs.iter().rev().find_map(Value::as_object)?
         } else {
             obj
         }
-    } else {
-        return None;
     };
 
     let has_v3 = entry.get("total_elo").is_some()
@@ -1198,12 +1197,10 @@ pub fn load_hardware_info() -> HardwareInfo {
 }
 
 fn estimate_installed_ram_gb(usable_gb: f64) -> Option<f64> {
-    for &std_gb in &[4.0_f64, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0] {
-        if usable_gb <= std_gb && usable_gb >= std_gb * 0.85 {
-            return Some(std_gb);
-        }
-    }
-    None
+    [4.0_f64, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0]
+        .iter()
+        .find(|&&std_gb| usable_gb <= std_gb && usable_gb >= std_gb * 0.85)
+        .copied()
 }
 
 fn detect_xfce_version() -> String {

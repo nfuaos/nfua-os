@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::MenuItem;
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::{
     self, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_UP,
 };
@@ -133,10 +134,86 @@ impl MenuCustomization {
     }
 }
 
+fn canonical_key_for_action_id(id: &str, raw_label: &str) -> Option<&'static str> {
+    match id {
+        "refresh" => Some("Refresh"),
+        "paste" | "item_paste_into" => Some("Paste"),
+        "paste_shortcut" => Some("Paste shortcut"),
+        "undo" => Some("Undo"),
+        "redo" => Some("Redo"),
+        "terminal" => Some("Open in Terminal"),
+        "arrange_menu" | "item_arrange_menu" => Some(TOOL_ARRANGE),
+        "item_edit_menu" => Some(TOOL_EDIT),
+        "gpu_driver_settings" => Some("Graphics Driver Settings"),
+        "gpu_tuning" => Some("GPU Tuning"),
+        "next_bg" => Some("Next desktop background"),
+        "display" => Some("Display settings"),
+        "personalize" => Some("Personalize"),
+        "item_open" => Some("Open"),
+        "item_quick_look" => Some("Quick Look"),
+        "set_wallpaper" => Some("Set as desktop background"),
+        "item_edit_paint" => Some("Edit with Paint"),
+        "item_edit_notepad" => Some("Edit with Notepad"),
+        "item_extract_all" => Some("Extract All..."),
+        "item_extract_here" => Some("Extract here"),
+        "item_extract_folder" => {
+            if raw_label.contains('"') {
+                Some("Extract to")
+            } else {
+                Some("Extract each to its own folder")
+            }
+        }
+        "item_iso_mount" => Some("Mount"),
+        "item_iso_unmount" => Some("Unmount"),
+        "item_iso_write_usb" => Some("Write to USB..."),
+        "item_cut" => Some("Cut"),
+        "item_copy" => Some("Copy"),
+        "item_duplicate" => Some("Duplicate"),
+        "item_create_link_in" => Some("Create link in..."),
+        "item_create_shortcut" => Some("Create shortcut"),
+        "item_delete" => Some("Delete"),
+        "item_rename" => Some("Rename"),
+        "item_copy_path" => Some("Copy as path"),
+        "item_props" => Some("Properties"),
+        _ => None,
+    }
+}
+
+fn canonical_key_for_submenu(raw_label: &str) -> Option<&'static str> {
+    const SUBMENU_KEYS: &[&str] = &[
+        "View",
+        "Sort by",
+        "New",
+        "Open with",
+        "Actions",
+        "Send to",
+        "Rating",
+        "Copy to",
+        "Move to",
+    ];
+    SUBMENU_KEYS
+        .iter()
+        .copied()
+        .find(|&canon| raw_label == canon || i18n::tr(canon) == raw_label)
+}
+
 pub fn menu_item_key(item: &MenuItem) -> Option<String> {
     let raw = match item {
         MenuItem::Separator => return None,
-        MenuItem::Action { label, .. } | MenuItem::Submenu { label, .. } => label.trim(),
+        MenuItem::Action { id, label, .. } => {
+            let trimmed = label.trim();
+            if let Some(canon) = canonical_key_for_action_id(id.as_str(), trimmed) {
+                return Some(canon.to_string());
+            }
+            trimmed
+        }
+        MenuItem::Submenu { label, .. } => {
+            let trimmed = label.trim();
+            if let Some(canon) = canonical_key_for_submenu(trimmed) {
+                return Some(canon.to_string());
+            }
+            trimmed
+        }
     };
     if raw.starts_with("Undo ") || raw == "Undo" {
         return Some("Undo".to_string());
@@ -288,11 +365,10 @@ pub fn apply_menu_order(
 fn collapse_separators(items: Vec<MenuItem>) -> Vec<MenuItem> {
     let mut out = Vec::with_capacity(items.len());
     for it in items {
-        if matches!(it, MenuItem::Separator) {
-            if out.is_empty() || matches!(out.last(), Some(MenuItem::Separator)) {
+        if matches!(it, MenuItem::Separator)
+            && (out.is_empty() || matches!(out.last(), Some(MenuItem::Separator))) {
                 continue;
             }
-        }
         out.push(it);
     }
     while matches!(out.last(), Some(MenuItem::Separator)) {
@@ -473,8 +549,8 @@ pub fn show_menu_arranger_dialog(
         parent,
         text,
         scale,
-        "Arrange menu — Desktop",
-        "Arrange Desktop right-click menu",
+        i18n::tr("Arrange menu — Desktop"),
+        i18n::tr("Arrange Desktop right-click menu"),
         initial_keys,
         default_keys,
         initial_hidden,
@@ -578,7 +654,8 @@ pub fn show_menu_arranger_dialog_titled(
     let mut drag: Option<RowDrag> = None;
     let mut need_draw = true;
     let mut mapped = false;
-    let mut row_rects: Vec<(usize, (i32, i32, i32, i32), (i32, i32, i32, i32))> = Vec::new();
+    type RowRect = (i32, i32, i32, i32);
+    let mut row_rects: Vec<(usize, RowRect, RowRect)> = Vec::new();
 
     let mut outcome: Option<MenuArrangerOutcome> = None;
 
@@ -591,7 +668,21 @@ pub fn show_menu_arranger_dialog_titled(
         let sub_y = head_y + sp(21, scale);
         let list_x = pad;
         let list_y = sub_y + sp(22, scale);
-        let btn_col_w = sp(114, scale);
+        let up_lbl = i18n::tr("Move Up");
+        let down_lbl = i18n::tr("Move Down");
+        let hide_lbl = i18n::tr("Hide");
+        let show_lbl = i18n::tr("Show");
+        let reset_lbl = i18n::tr("Reset default");
+        let ok_lbl = i18n::tr("OK");
+        let cancel_lbl = i18n::tr("Cancel");
+        let hidden_lbl = i18n::tr("Hidden");
+        let btn_pad = sp(22, scale);
+        let max_side_w = [up_lbl, down_lbl, hide_lbl, show_lbl, reset_lbl]
+            .into_iter()
+            .map(|lbl| text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + btn_pad)
+            .max()
+            .unwrap_or(0);
+        let btn_col_w = sp(114, scale).max(max_side_w).min((w - pad * 4) / 2);
         let list_w = w - pad * 3 - btn_col_w;
         let list_h = h - list_y - sp(54, scale);
         let row_h = sp(28, scale);
@@ -611,7 +702,12 @@ pub fn show_menu_arranger_dialog_titled(
         let toggle_r = (side_x, list_y + (sbtn_h + sp(8, scale)) * 2, btn_col_w, sbtn_h);
         let reset_r = (side_x, list_y + list_h - sbtn_h, btn_col_w, sbtn_h);
 
-        let bbtn_w = sp(86, scale);
+        let max_bot_w = [ok_lbl, cancel_lbl]
+            .into_iter()
+            .map(|lbl| text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + btn_pad)
+            .max()
+            .unwrap_or(0);
+        let bbtn_w = sp(86, scale).max(max_bot_w).min((w - pad * 3) / 2);
         let bbtn_h = sp(28, scale);
         let bbtn_y = h - pad - bbtn_h;
         let cancel_r = (w - pad - bbtn_w, bbtn_y, bbtn_w, bbtn_h);
@@ -625,7 +721,7 @@ pub fn show_menu_arranger_dialog_titled(
             surf.draw_text(text, pad, head_y + asc_b, w - pad, heading, 13.5, scale, FontRole::UiBold, fg);
             let (asc_s, _, _) = text.line_metrics(10.0, scale, FontRole::UiRegular);
             let sub_txt = text.elide_right(
-                "Drag rows to reorder or toggle switches to hide. Shift+right-click shows all.",
+                i18n::tr("Drag rows to reorder or toggle switches to hide. Shift+right-click shows all."),
                 w - pad * 2,
                 10.0,
                 scale,
@@ -653,7 +749,7 @@ pub fn show_menu_arranger_dialog_titled(
 
             let sw_w = sp(30, scale);
             let sw_h = sp(15, scale);
-            let hidden_tw = text.measure_width("Hidden", 9.5, scale, FontRole::UiRegular);
+            let hidden_tw = text.measure_width(hidden_lbl, 9.5, scale, FontRole::UiRegular);
             let tag_pad_x = sp(5, scale);
             let tag_w = hidden_tw + tag_pad_x * 2;
             let tag_h = sp(16, scale);
@@ -688,7 +784,7 @@ pub fn show_menu_arranger_dialog_titled(
                         tx_tag + tag_pad_x,
                         tby,
                         tx_tag + tag_w - 1,
-                        "Hidden",
+                        hidden_lbl,
                         9.5,
                         scale,
                         FontRole::UiRegular,
@@ -702,7 +798,8 @@ pub fn show_menu_arranger_dialog_titled(
                 let tx = grip_x + sp(14, scale);
                 let tcol = if dimmed_slot || !visible { disabled } else { fg };
                 let max_lbl_w = (right_limit - tx).max(24);
-                let disp = text.elide_right(label, max_lbl_w, 12.0, scale, FontRole::UiRegular);
+                let tr_label = i18n::tr_dyn(label);
+                let disp = text.elide_right(tr_label.as_ref(), max_lbl_w, 12.0, scale, FontRole::UiRegular);
                 let by = ry + (row_h + asc_r - desc_r) / 2;
                 surf.draw_text(text, tx, by, right_limit, &disp, 12.0, scale, FontRole::UiRegular, tcol);
             };
@@ -803,15 +900,19 @@ pub fn show_menu_arranger_dialog_titled(
 
             let can_up = !rows.is_empty() && sel > 0;
             let can_down = !rows.is_empty() && sel + 1 < rows.len();
-            let toggle_lbl = if rows.get(sel).is_some_and(|r| r.1) { "Hide" } else { "Show" };
-            draw_btn(&mut surf, text, up_r, "Move Up", hover_id == 1, false, can_up);
-            draw_btn(&mut surf, text, down_r, "Move Down", hover_id == 2, false, can_down);
+            let toggle_lbl = if rows.get(sel).is_some_and(|r| r.1) {
+                hide_lbl
+            } else {
+                show_lbl
+            };
+            draw_btn(&mut surf, text, up_r, up_lbl, hover_id == 1, false, can_up);
+            draw_btn(&mut surf, text, down_r, down_lbl, hover_id == 2, false, can_down);
             draw_btn(&mut surf, text, toggle_r, toggle_lbl, hover_id == 3, false, !rows.is_empty());
-            draw_btn(&mut surf, text, reset_r, "Reset default", hover_id == 4, false, true);
+            draw_btn(&mut surf, text, reset_r, reset_lbl, hover_id == 4, false, true);
 
             surf.fill_rect(pad, bbtn_y - sp(10, scale), w - pad * 2, t1, rule);
-            draw_btn(&mut surf, text, ok_r, "OK", hover_id == 5, true, true);
-            draw_btn(&mut surf, text, cancel_r, "Cancel", hover_id == 6, false, true);
+            draw_btn(&mut surf, text, ok_r, ok_lbl, hover_id == 5, true, true);
+            draw_btn(&mut surf, text, cancel_r, cancel_lbl, hover_id == 6, false, true);
 
             let _ = surf.present(conn, win, gc, depth);
             if !mapped {

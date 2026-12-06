@@ -13,7 +13,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use nfua_common_rs::paths;
+use nfua_common_rs::{i18n, paths};
 use nfua_common_rs::shm_surface::ShmSurface;
 
 use crate::glyphs::Rgb;
@@ -54,15 +54,32 @@ impl BatteryInfo {
         let pct = self.percent;
         match (self.state, self.minutes) {
             (ChargeState::Discharging, Some(m)) if m > 0 => {
-                format!("{pct}% · {} left", format_mins(m))
+                if i18n::active_locale() == "en" {
+                    format!("{pct}% · {} left", format_mins(m))
+                } else {
+                    format!("{pct}% · {} ({})", i18n::tr("on battery"), format_mins(m))
+                }
             }
-            (ChargeState::Discharging, _) => format!("{pct}% · on battery"),
+            (ChargeState::Discharging, _) => format!("{pct}% · {}", i18n::tr("on battery")),
             (ChargeState::Charging, Some(m)) if m > 0 => {
-                format!("{pct}% · charging, {} until full", format_mins(m))
+                if i18n::active_locale() == "en" {
+                    format!("{pct}% · charging, {} until full", format_mins(m))
+                } else {
+                    format!("{pct}% · {} ({})", i18n::tr("Charging"), format_mins(m))
+                }
             }
-            (ChargeState::Charging, _) => format!("{pct}% · charging"),
-            (ChargeState::Full, _) => format!("{pct}% · fully charged"),
-            (ChargeState::Idle, _) => format!("{pct}% · plugged in, not charging"),
+            (ChargeState::Charging, _) => {
+                let lbl = if i18n::active_locale() == "en" {
+                    "charging"
+                } else {
+                    i18n::tr("Charging")
+                };
+                format!("{pct}% · {lbl}")
+            }
+            (ChargeState::Full, _) => format!("{pct}% · {}", i18n::tr("fully charged")),
+            (ChargeState::Idle, _) => {
+                format!("{pct}% · {}", i18n::tr("plugged in, not charging"))
+            }
         }
     }
 }
@@ -156,6 +173,39 @@ fn mains_online_in(root: &Path) -> Option<bool> {
     if seen { Some(false) } else { None }
 }
 
+const MAX_ETA_MINUTES: u32 = 24 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatUnit {
+    EnergyUwh,
+    ChargeUah,
+}
+
+fn read_battery_sample(d: &Path) -> Option<(f64, f64, f64, BatUnit)> {
+    if let (Some(n), Some(f)) = (read_f64(&d.join("energy_now")), read_f64(&d.join("energy_full"))) {
+        if f > 0.0 {
+            let r = read_f64(&d.join("power_now")).unwrap_or(0.0).abs();
+            return Some((n.max(0.0), f, r, BatUnit::EnergyUwh));
+        }
+    }
+    if let (Some(n), Some(f)) = (read_f64(&d.join("charge_now")), read_f64(&d.join("charge_full"))) {
+        if f > 0.0 {
+            let current = read_f64(&d.join("current_now")).unwrap_or(0.0).abs();
+            let voltage_uv = read_f64(&d.join("voltage_now"))
+                .filter(|&v| v > 0.0)
+                .or_else(|| read_f64(&d.join("voltage_min_design")).filter(|&v| v > 0.0))
+                .or_else(|| read_f64(&d.join("voltage_max_design")).filter(|&v| v > 0.0));
+            if let Some(v) = voltage_uv {
+                // Convert µAh / µA * µV -> µWh / µW so mixed energy_* + charge_* laptops sum uniformly.
+                let k = v / 1_000_000.0;
+                return Some((n.max(0.0) * k, f * k, current * k, BatUnit::EnergyUwh));
+            }
+            return Some((n.max(0.0), f, current, BatUnit::ChargeUah));
+        }
+    }
+    None
+}
+
 pub fn read_battery_in(root: &Path) -> Option<BatteryInfo> {
     let bats = find_batteries_in(root);
     if bats.is_empty() {
@@ -164,6 +214,7 @@ pub fn read_battery_in(root: &Path) -> Option<BatteryInfo> {
     let mut now = 0.0f64;
     let mut full = 0.0f64;
     let mut rate = 0.0f64;
+    let mut unit_kind: Option<BatUnit> = None;
     let mut have_energy = true;
     let mut states = Vec::new();
     let mut any_unreliable = false;
@@ -172,22 +223,16 @@ pub fn read_battery_in(root: &Path) -> Option<BatteryInfo> {
         if is_unreliable_ec(d) {
             any_unreliable = true;
         }
-        let mut found = false;
-        for (unit, rate_name) in [("energy", "power_now"), ("charge", "current_now")] {
-            if let (Some(n), Some(f)) = (
-                read_f64(&d.join(format!("{unit}_now"))),
-                read_f64(&d.join(format!("{unit}_full"))),
-            ) {
-                if f > 0.0 {
-                    now += n.max(0.0);
-                    full += f;
-                    rate += read_f64(&d.join(rate_name)).unwrap_or(0.0).abs();
-                    found = true;
-                    break;
-                }
+        if let Some((n, f, r, u)) = read_battery_sample(d) {
+            match unit_kind {
+                None => unit_kind = Some(u),
+                Some(prev) if prev != u => have_energy = false,
+                _ => {}
             }
-        }
-        if !found {
+            now += n;
+            full += f;
+            rate += r;
+        } else {
             have_energy = false;
         }
         states.push(
@@ -230,9 +275,13 @@ pub fn read_battery_in(root: &Path) -> Option<BatteryInfo> {
     let reliable = !any_unreliable;
     let minutes = if have_energy && rate > 0.0 {
         match state {
-            ChargeState::Discharging => Some(((60.0 * now / rate).round() as u32).min(99 * 60)),
+            ChargeState::Discharging => {
+                let mins = (60.0 * now / rate).round() as u32;
+                (mins <= MAX_ETA_MINUTES).then_some(mins)
+            }
             ChargeState::Charging if reliable => {
-                Some(((60.0 * (full - now).max(0.0) / rate).round() as u32).min(99 * 60))
+                let mins = (60.0 * (full - now).max(0.0) / rate).round() as u32;
+                (mins <= 99 * 60).then_some(mins)
             }
             _ => None,
         }
@@ -269,7 +318,7 @@ impl DeviceBattery {
     /// Compact display string, e.g. `"DualSense Wireless Controller: 85%"`.
     pub fn display_line(&self) -> String {
         if self.status.eq_ignore_ascii_case("charging") {
-            format!("{}: {}% (Charging)", self.name, self.percent)
+            format!("{}: {}% ({})", self.name, self.percent, i18n::tr("Charging"))
         } else {
             format!("{}: {}%", self.name, self.percent)
         }
@@ -316,7 +365,7 @@ fn friendly_peripheral_name(dir: &Path) -> String {
     } else if low.starts_with("wacom_battery") {
         "Pen Tablet".to_string()
     } else if low.starts_with("hid-") && low.ends_with("-battery") {
-        "Bluetooth Device".to_string()
+        i18n::tr("Bluetooth Device").to_string()
     } else {
         raw.replace('_', " ")
     };
@@ -362,7 +411,7 @@ pub fn read_device_batteries_in(root: &Path) -> Vec<DeviceBattery> {
             });
         }
     }
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
     out
 }
 
@@ -462,7 +511,7 @@ pub fn read_bluez_device_batteries() -> Vec<DeviceBattery> {
                     .and_then(|v| <&str>::try_from(v).ok())
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or("Bluetooth Device")
+            .unwrap_or_else(|| i18n::tr("Bluetooth Device"))
             .to_string();
         out.push(DeviceBattery {
             name,
@@ -470,7 +519,7 @@ pub fn read_bluez_device_batteries() -> Vec<DeviceBattery> {
             status: String::new(),
         });
     }
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
     out
 }
 
@@ -486,7 +535,7 @@ pub fn merge_device_batteries(
             out.push(b);
         }
     }
-    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
     out
 }
 
@@ -919,6 +968,7 @@ mod tests {
 
     #[test]
     fn device_battery_parser_reads_peripherals_and_ignores_system_supplies() {
+        let _lg = crate::tests::LocaleTestGuard::acquire("en");
         use std::sync::atomic::{AtomicUsize, Ordering};
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -1025,6 +1075,59 @@ mod tests {
         // Present adapter (e.g. hci0) -> true
         fs::create_dir_all(root.join("hci0")).unwrap();
         assert!(has_bluetooth_adapter_in(&root));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_energy_and_charge_batteries_normalize_and_suppress_24h_eta_spikes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "nfua-mix-bat-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+
+        // BAT0 reports uWh (energy_full = 24 Wh, energy_now = 12 Wh = 50%).
+        let b0 = root.join("BAT0");
+        fs::create_dir_all(&b0).unwrap();
+        fs::write(b0.join("type"), "Battery\n").unwrap();
+        fs::write(b0.join("energy_full"), "24000000\n").unwrap();
+        fs::write(b0.join("energy_now"), "12000000\n").unwrap();
+        fs::write(b0.join("power_now"), "6000000\n").unwrap(); // 6 W
+        fs::write(b0.join("capacity"), "50\n").unwrap();
+        fs::write(b0.join("status"), "Discharging\n").unwrap();
+
+        // BAT1 reports uAh at 12V -> 24 Wh full, 24 Wh now (100%), combined 36/48 Wh = 75%!
+        // Total discharging power: 6 W + (0.5 A * 12 V = 6 W) = 12 W -> 36 Wh / 12 W = 3h = 180 min!
+        let b1 = root.join("BAT1");
+        fs::create_dir_all(&b1).unwrap();
+        fs::write(b1.join("type"), "Battery\n").unwrap();
+        fs::write(b1.join("charge_full"), "2000000\n").unwrap();
+        fs::write(b1.join("charge_now"), "2000000\n").unwrap();
+        fs::write(b1.join("current_now"), "500000\n").unwrap();
+        fs::write(b1.join("voltage_now"), "12000000\n").unwrap();
+        fs::write(b1.join("capacity"), "100\n").unwrap();
+        fs::write(b1.join("status"), "Idle\n").unwrap();
+
+        let info = read_battery_in(&root).expect("mixed batteries");
+        assert_eq!(info.percent, 75, "must weight 24Wh+24Wh uniformly, not mix uWh+uAh");
+        assert_eq!(info.state, ChargeState::Discharging);
+        assert_eq!(info.minutes, Some(180));
+
+        // Wild >24h discharging ETA spike (tiny power_now) is suppressed cleanly.
+        fs::write(b0.join("power_now"), "100000\n").unwrap(); // 0.1 W
+        fs::write(b1.join("current_now"), "10000\n").unwrap(); // 0.12 W
+        let spiked = read_battery_in(&root).expect("spiked ETA battery");
+        assert_eq!(spiked.minutes, None, ">24h discharging ETA must be suppressed");
+
+        // Mixed units without voltage on BAT1 fall back to capacity average rather than mixing units.
+        fs::remove_file(b1.join("voltage_now")).unwrap();
+        let fallback = read_battery_in(&root).expect("capacity fallback");
+        assert_eq!(fallback.percent, 75);
+        assert_eq!(fallback.minutes, None);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

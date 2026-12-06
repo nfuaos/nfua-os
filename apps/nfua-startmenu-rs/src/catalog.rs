@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::{self, IconLoader, IconPixmap};
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Value};
@@ -420,7 +421,7 @@ pub fn ordered_folder_apps<'a>(
         .iter()
         .filter(|a| a.id != "info.desktop" && a.category == category)
         .collect();
-    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    list.sort_by_key(|a| a.name.to_lowercase());
     let fkey = format!("/{category}");
     if let Some(saved) = folder_order.get(&fkey) {
         if !saved.is_empty() {
@@ -456,16 +457,16 @@ pub fn suggest_folder_name(app_ids: &[String], apps: &[DesktopApp]) -> String {
     if !sets.is_empty() {
         for (cat, lbl) in map {
             if sets.iter().all(|s| s.contains(cat)) {
-                return lbl.to_string();
+                return i18n::tr(lbl).to_string();
             }
         }
         for (cat, lbl) in map {
             if sets.iter().any(|s| s.contains(cat)) {
-                return lbl.to_string();
+                return i18n::tr(lbl).to_string();
             }
         }
     }
-    "New folder".to_string()
+    i18n::tr("New folder").to_string()
 }
 
 pub fn find_command(name: &str) -> Option<PathBuf> {
@@ -782,7 +783,7 @@ pub fn scan_desktop_apps() -> Vec<DesktopApp> {
         }
     }
     let mut apps: Vec<DesktopApp> = seen.into_values().collect();
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
 
@@ -949,7 +950,7 @@ pub fn app_sub_entries<'a>(
         Vec::new()
     };
 
-    kids.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    kids.sort_by_key(|a| a.name.to_lowercase());
     let mut seen: HashSet<&str> = HashSet::new();
     let uniq: Vec<&'a DesktopApp> = kids
         .into_iter()
@@ -1030,7 +1031,7 @@ pub fn make_pin(target: &str) -> Option<String> {
         let app = parse_desktop_file(&path)?;
         (app.name, app.exec, app.icon)
     } else {
-        (base, format!("xdg-open {quoted}"), "text-x-generic".to_string())
+        (base, format!("xdg-open {quoted}"), recent_file_icon(&path).to_string())
     };
     let dir = pins_dir();
     let _ = fs::create_dir_all(&dir);
@@ -1086,6 +1087,111 @@ pub fn record_usage(app_id: &str) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Recent Items File-Type Icon Resolution (path / extension -> freedesktop icon + vector fallback)
+// ---------------------------------------------------------------------------
+
+/// Coarse file-type category used to pick a distinct icon for Recent Items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    Folder,
+    Image,
+    Video,
+    Audio,
+    Archive,
+    Pdf,
+    Code,
+    Document,
+    Other,
+}
+
+impl FileKind {
+    pub const ALL: [FileKind; 9] = [
+        FileKind::Folder,
+        FileKind::Image,
+        FileKind::Video,
+        FileKind::Audio,
+        FileKind::Archive,
+        FileKind::Pdf,
+        FileKind::Code,
+        FileKind::Document,
+        FileKind::Other,
+    ];
+
+    /// Classify a filesystem path: real directories are folders, everything else by extension.
+    pub fn from_path(path: &Path) -> Self {
+        if path.is_dir() {
+            return FileKind::Folder;
+        }
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(Self::from_extension)
+            .unwrap_or(FileKind::Other)
+    }
+
+    /// Classify by (case-insensitive) file extension, without the leading dot.
+    pub fn from_extension(ext: &str) -> Self {
+        match ext.to_ascii_lowercase().as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "svg" | "avif" | "tif" | "tiff"
+            | "ico" => FileKind::Image,
+            "mp4" | "mkv" | "webm" | "mov" | "avi" | "flv" | "m4v" => FileKind::Video,
+            "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" => FileKind::Audio,
+            "zip" | "tar" | "gz" | "tgz" | "xz" | "zst" | "7z" | "rar" | "bz2" | "iso" | "img"
+            | "deb" | "appimage" => FileKind::Archive,
+            "pdf" => FileKind::Pdf,
+            "rs" | "py" | "js" | "ts" | "c" | "cpp" | "h" | "hpp" | "sh" | "json" | "toml"
+            | "yaml" | "yml" | "xml" | "html" | "css" | "md" => FileKind::Code,
+            "txt" | "log" | "doc" | "docx" | "odt" | "rtf" => FileKind::Document,
+            _ => FileKind::Other,
+        }
+    }
+
+    /// Primary freedesktop icon name (distinct per category).
+    pub fn icon_name(self) -> &'static str {
+        self.icon_candidates()[0]
+    }
+
+    /// Theme icon names tried in priority order before the built-in vector fallback.
+    pub fn icon_candidates(self) -> &'static [&'static str] {
+        match self {
+            FileKind::Folder => &["folder", "inode-directory"],
+            FileKind::Image => &["image-x-generic", "image-png"],
+            FileKind::Video => &["video-x-generic"],
+            FileKind::Audio => &["audio-x-generic"],
+            FileKind::Archive => &["package-x-generic", "application-x-archive"],
+            FileKind::Pdf => &["application-pdf"],
+            FileKind::Code => &["text-x-script", "text-x-source"],
+            FileKind::Document => &["text-x-generic"],
+            FileKind::Other => &["application-octet-stream", "text-x-generic"],
+        }
+    }
+
+    /// Reverse lookup used by the shared icon painter (`draw_app_icon`).
+    pub fn from_icon_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.icon_name() == name)
+    }
+
+    /// Crisp, colourful built-in SVG used when the active icon theme lacks the icon.
+    pub fn fallback_svg(self) -> &'static str {
+        match self {
+            FileKind::Folder => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M3 7a2 2 0 0 1 2-2h7l3 3h12a2 2 0 0 1 2 2v2H3z" fill="#d49b2a"/><rect x="3" y="10" width="26" height="17" rx="2" fill="#f2c34b"/><rect x="3" y="10" width="26" height="2.5" rx="1" fill="#ffdf7a"/></svg>"##,
+            FileKind::Image => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="3" y="5" width="26" height="22" rx="3" fill="#0e7490"/><rect x="5" y="7" width="22" height="18" rx="1.5" fill="#bae6fd"/><circle cx="21.5" cy="12" r="2.6" fill="#facc15"/><path d="M5 25l7-9 5 6 3-3 7 6z" fill="#0d9488"/><path d="M12 16l5 6-3 3H5z" fill="#2563eb"/></svg>"##,
+            FileKind::Video => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="3" y="6" width="26" height="20" rx="3" fill="#7c3aed"/><g fill="#ede9fe"><rect x="5" y="8" width="3" height="3" rx=".5"/><rect x="5" y="14.5" width="3" height="3" rx=".5"/><rect x="5" y="21" width="3" height="3" rx=".5"/><rect x="24" y="8" width="3" height="3" rx=".5"/><rect x="24" y="14.5" width="3" height="3" rx=".5"/><rect x="24" y="21" width="3" height="3" rx=".5"/></g><path d="M13 11v10l8-5z" fill="#fff"/></svg>"##,
+            FileKind::Audio => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="3" y="3" width="26" height="26" rx="6" fill="#db2777"/><path d="M13 8l10-2v14.5a3.5 3 0 1 1-2-2.7V10l-6 1.2v11.3a3.5 3 0 1 1-2-2.7z" fill="#fff"/></svg>"##,
+            FileKind::Archive => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M4 10l4-5h16l4 5z" fill="#a16207"/><rect x="4" y="10" width="24" height="18" rx="2" fill="#ca8a04"/><rect x="14" y="10" width="4" height="18" fill="#fde68a"/><rect x="12.5" y="15" width="7" height="5" rx="1" fill="#78350f"/></svg>"##,
+            FileKind::Pdf => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M7 3h13l6 6v20H7z" fill="#fff" stroke="#b91c1c" stroke-width="1.5"/><path d="M20 3v6h6" fill="#fecaca" stroke="#b91c1c" stroke-width="1.5"/><rect x="4" y="15" width="18" height="9" rx="1.5" fill="#dc2626"/><path d="M7 22v-5h2a1.5 1.5 0 0 1 0 3H7M12 17v5h1.5a2.5 2.5 0 0 0 0-5zM18 22v-5h3M18 19.5h2.5" fill="none" stroke="#fff" stroke-width="1.1"/></svg>"##,
+            FileKind::Code => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M7 3h13l6 6v20H7z" fill="#1e293b"/><path d="M20 3v6h6z" fill="#475569"/><path d="M14 14l-4 4 4 4M19 14l4 4-4 4" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##,
+            FileKind::Document => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M7 3h13l6 6v20H7z" fill="#fff" stroke="#2563eb" stroke-width="1.5"/><path d="M20 3v6h6" fill="#bfdbfe" stroke="#2563eb" stroke-width="1.5"/><path d="M10.5 14h11M10.5 18h11M10.5 22h7" stroke="#2563eb" stroke-width="1.6" stroke-linecap="round"/></svg>"##,
+            FileKind::Other => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M7 3h13l6 6v20H7z" fill="#f1f5f9" stroke="#64748b" stroke-width="1.5"/><path d="M20 3v6h6" fill="#cbd5e1" stroke="#64748b" stroke-width="1.5"/></svg>"##,
+        }
+    }
+}
+
+/// Freedesktop icon name for a Recent Items entry (`image-x-generic`, `folder`, ...).
+pub fn recent_file_icon(path: &Path) -> &'static str {
+    FileKind::from_path(path).icon_name()
+}
+
 #[derive(Debug, Clone)]
 pub struct RecentFile {
     pub path: PathBuf,
@@ -1133,7 +1239,7 @@ pub fn read_recent_files(limit: usize) -> Vec<RecentFile> {
                 break;
             }
             let p = PathBuf::from(&p_str);
-            if p.is_file() && seen.insert(p.clone()) {
+            if (p.is_file() || p.is_dir()) && seen.insert(p.clone()) {
                 let title = p
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -1168,7 +1274,7 @@ pub fn read_recent_files(limit: usize) -> Vec<RecentFile> {
                     }
                 })
                 .collect();
-            entries.sort_by(|a, b| b.0.cmp(&a.0));
+            entries.sort_by_key(|e| std::cmp::Reverse(e.0));
             for (_, p) in entries {
                 if out.len() >= limit {
                     break;
@@ -1181,7 +1287,7 @@ pub fn read_recent_files(limit: usize) -> Vec<RecentFile> {
                     out.push(RecentFile {
                         path: p,
                         title,
-                        subtitle: "Documents".into(),
+                        subtitle: i18n::t(MsgKey::Documents).into(),
                     });
                 }
             }
@@ -1634,12 +1740,11 @@ pub fn category_icon_slug(category: &str) -> &'static str {
         "help" | "education" => "help",
         "internet" | "network" | "nfua os links" => "internet",
         "multimedia" | "audiovideo" => "multimedia",
-        "office" => "office",
-        "settings" => "system",
-        "system" | "nfua administrative tools" | "administrative tools" => {
-            "nfua-administrative-tools"
-        }
+        "nfua administrative tools" | "administrative tools" => "nfua-administrative-tools",
         "nfua system" => "nfua-system",
+        "office" => "office",
+        "settings" => "settings",
+        "system" => "system",
         "lost & found" => "lost-and-found",
         "utilities" | "utility" | "accessories" | "science" | "science & math" => "utilities",
         _ => "utilities",
@@ -1745,6 +1850,20 @@ impl IconCache {
         self.loader.load(icon, target_px)
     }
 
+    /// Load a Recent Items file-type icon: active theme candidates first, then the built-in
+    /// colourful vector fallback so images/videos/etc. never collapse to a plain text sheet.
+    pub fn load_file_kind(&mut self, kind: FileKind, target_px: u32) -> Option<&IconPixmap> {
+        let key = (format!("#filekind:{kind:?}"), target_px);
+        if !self.link_cache.contains_key(&key) {
+            let found = self
+                .loader
+                .load_any(kind.icon_candidates(), target_px)
+                .or_else(|| icon_loader::decode_svg_bytes(kind.fallback_svg().as_bytes(), target_px));
+            self.link_cache.insert(key.clone(), found);
+        }
+        self.link_cache.get(&key).and_then(|o| o.as_ref())
+    }
+
     /// Load bundled NFUA OS Links SVG or active XDG theme icon (`web-browser`, `applications-games`, etc.).
     pub fn load_link_icon(&mut self, icon_name: &str, target_px: u32) -> Option<&IconPixmap> {
         let key = (icon_name.to_string(), target_px);
@@ -1761,7 +1880,8 @@ impl IconCache {
         self.link_cache.get(&key).and_then(|o| o.as_ref())
     }
 
-    /// Load category icon PNG (`<slug>-<colourway>_<px>.png`) from installed NFUA assets or IconLoader.
+    /// Load category icon: bundled NFUA OS 5.0 Titanium Neon SVGs first, then optional
+    /// disk assets (`resolve_category_icon_path`) and XDG icon theme fallback.
     pub fn load_category(
         &mut self,
         category: &str,
@@ -1771,8 +1891,12 @@ impl IconCache {
         let slug = category_icon_slug(category);
         let key = (format!("{slug}-{colourway}"), target_px);
         if !self.cat_cache.contains_key(&key) {
-            let mut found = resolve_category_icon_path(category, colourway, target_px)
-                .and_then(|p| icon_loader::decode_icon_file(&p, target_px));
+            let mut found = crate::category_icons::bundled_category_icon_svg(slug, colourway)
+                .and_then(|svg| icon_loader::decode_svg_bytes(svg.as_bytes(), target_px));
+            if found.is_none() {
+                found = resolve_category_icon_path(category, colourway, target_px)
+                    .and_then(|p| icon_loader::decode_icon_file(&p, target_px));
+            }
             if found.is_none() {
                 let fallback_name = match slug {
                     "development" => "applications-development",
@@ -1781,8 +1905,8 @@ impl IconCache {
                     "internet" => "applications-internet",
                     "multimedia" => "applications-multimedia",
                     "office" => "applications-office",
-                    "system" => "preferences-system",
-                    "nfua-administrative-tools" | "nfua-system" => "applications-system",
+                    "settings" => "preferences-system",
+                    "system" | "nfua-administrative-tools" | "nfua-system" => "applications-system",
                     "help" => "help-contents",
                     _ => "applications-utilities",
                 };
@@ -2157,11 +2281,11 @@ fn parse_searchd_item(item: &Value, default_cat: &str) -> Option<SearchHit> {
         };
         shorten_home_path(&parent)
     } else if kind == "setting" {
-        "Settings".into()
+        i18n::tr("Settings").into()
     } else if kind == "control" {
-        "Control Panel".into()
+        i18n::tr("Control Panel").into()
     } else if kind == "command" {
-        "Run command".into()
+        i18n::tr("Run command").into()
     } else {
         String::new()
     };
@@ -2423,7 +2547,7 @@ fn score_local_candidate(q: &str, qwords: &[&str], primary: &str, secondary: &st
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
-    if s_words.iter().any(|w| *w == q) {
+    if s_words.contains(&q) {
         return 54;
     }
     if s_words.iter().any(|w| w.starts_with(q)) {
@@ -2499,13 +2623,18 @@ pub fn local_search(
 
     let mut scored_settings: Vec<(i32, &NfuaSettingPage)> = Vec::new();
     for page in NFUA_SETTINGS_PAGES {
-        let secondary = format!("{} {} {}", page.subtitle, page.keywords, page.id);
-        let score = score_local_candidate(&q, &qwords, page.title, &secondary);
+        let title_tr = i18n::tr(page.title);
+        let sub_tr = i18n::tr(page.subtitle);
+        let secondary = format!(
+            "{} {} {} {} {}",
+            page.title, page.subtitle, sub_tr, page.keywords, page.id
+        );
+        let score = score_local_candidate(&q, &qwords, title_tr, &secondary);
         if score > 0 {
             scored_settings.push((score, page));
         }
     }
-    scored_settings.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
+    scored_settings.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(b.1.title)));
 
     let mut scored_cp: Vec<(i32, &ControlPanelEntry)> = Vec::new();
     for cp in cp_items {
@@ -2514,8 +2643,9 @@ pub fn local_search(
             .first()
             .and_then(|s| Path::new(s).file_name().and_then(|f| f.to_str()))
             .unwrap_or("");
-        let secondary = format!("{} {} {}", cp.keywords, cmd_bin, cp.id);
-        let score = score_local_candidate(&q, &qwords, &cp.name, &secondary);
+        let title_tr = i18n::tr_dyn(&cp.name);
+        let secondary = format!("{} {} {} {}", cp.name, cp.keywords, cmd_bin, cp.id);
+        let score = score_local_candidate(&q, &qwords, title_tr.as_ref(), &secondary);
         if score > 0 {
             scored_cp.push((score, cp));
         }
@@ -2527,7 +2657,7 @@ pub fn local_search(
         let sub = if !app.generic.is_empty() {
             app.generic.clone()
         } else {
-            app.category.clone()
+            i18n::tr_dyn(&app.category).into_owned()
         };
         raw.push(SearchHit {
             kind: "app".into(),
@@ -2549,8 +2679,8 @@ pub fn local_search(
         raw.push(SearchHit {
             kind: "setting".into(),
             group: "Settings".into(),
-            title: page.title.into(),
-            subtitle: page.subtitle.into(),
+            title: i18n::tr(page.title).into(),
+            subtitle: i18n::tr(page.subtitle).into(),
             path_or_id: format!("settings:{}", page.id),
             icon: page.icon.into(),
             argv: vec![bin, "--page".into(), page.id.into()],
@@ -2563,8 +2693,8 @@ pub fn local_search(
         raw.push(SearchHit {
             kind: "control".into(),
             group: "Control Panel".into(),
-            title: cp.name.clone(),
-            subtitle: "Control Panel".into(),
+            title: i18n::tr_dyn(&cp.name).into_owned(),
+            subtitle: i18n::tr("Control Panel").into(),
             path_or_id: cp.id.clone(),
             icon: cp.icon.clone(),
             argv: cp.cmd.clone(),

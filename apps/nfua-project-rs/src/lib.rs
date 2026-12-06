@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
@@ -106,12 +107,6 @@ fn state_path() -> PathBuf {
         .join("nfua")
         .join("settings")
         .join("project.json")
-}
-
-fn settings_config_dir() -> PathBuf {
-    paths::xdg_base(XdgKind::Config)
-        .join("nfua")
-        .join("settings")
 }
 
 fn key_table() -> KeyTable {
@@ -351,6 +346,7 @@ fn apply_topology_update(
 
 fn run_app(opts: LaunchOpts) -> i32 {
     shm_surface::configure_glibc_allocator();
+    let _ = i18n::reload_active_locale();
     install_signals();
 
     if opts.dry_run {
@@ -482,13 +478,15 @@ fn run_app(opts: LaunchOpts) -> i32 {
             });
     };
 
-    // Watch theme/fonts + settings/project.json for live changes
-    let mut watch_dirs = vec![paths::shell_config_dir()];
-    let sdir = settings_config_dir();
-    if sdir.is_dir() {
-        watch_dirs.push(sdir);
-    }
-    let mut watcher = FileWatcher::new(&watch_dirs).ok();
+    // Watch theme/fonts + locale.json + settings/project.json for live changes
+    let locale_file = i18n::locale_file();
+    let watch_files = vec![
+        theme::theme_file(),
+        theme::fonts_file(),
+        locale_file.clone(),
+        state_path(),
+    ];
+    let mut watcher = FileWatcher::new(&watch_files).ok();
 
     let current_theme_eff = |ov: Option<ThemeMode>| -> ThemeSnapshot {
         let mut th = theme::current_theme();
@@ -1073,7 +1071,11 @@ fn run_app(opts: LaunchOpts) -> i32 {
                     );
                     let kept = if let Some(secs) = guard_timeout_secs(test_mode, dry_run) {
                         let th = current_theme_eff(theme_override);
-                        let summary = format!("Layout changed to {}", choice_title(choice));
+                        let summary = if i18n::current_locale() == "en" {
+                            format!("Layout changed to {}", choice_title(choice))
+                        } else {
+                            format!("{}: {}", i18n::tr("Display"), choice_title(choice))
+                        };
                         let (dec, rev_err) = run_keep_or_revert_modal(
                             &conn,
                             screen_num,
@@ -1158,7 +1160,11 @@ fn run_app(opts: LaunchOpts) -> i32 {
                     );
                     let kept = if let Some(secs) = guard_timeout_secs(test_mode, dry_run) {
                         let th = current_theme_eff(theme_override);
-                        let summary = format!("Refresh rate changed to {hz} Hz");
+                        let summary = if i18n::current_locale() == "en" {
+                            format!("Refresh rate changed to {hz} Hz")
+                        } else {
+                            format!("{}: {hz} Hz", i18n::tr("Refresh rate"))
+                        };
                         let (dec, rev_err) = run_keep_or_revert_modal(
                             &conn,
                             screen_num,
@@ -1285,6 +1291,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                 match verb.as_str() {
                     "PING" => Some("PONG".into()),
                     "SHOW" | "PROJECT" => {
+                        let _ = i18n::reload_active_locale();
                         if visible {
                             if snap.outs.len() >= 2 {
                                 selected = (selected + 1) % CHOICES.len();
@@ -1318,6 +1325,7 @@ fn run_app(opts: LaunchOpts) -> i32 {
                         Some("OK".into())
                     }
                     "TOGGLE" => {
+                        let _ = i18n::reload_active_locale();
                         if visible {
                             hide_flyout(
                                 &conn,
@@ -1459,9 +1467,13 @@ fn run_app(opts: LaunchOpts) -> i32 {
             }
         }
 
-        // 5. Watch shell theme/fonts & project.json live changes
+        // 5. Watch shell theme/fonts, locale.json & project.json live changes
         if let Some(ref mut w) = watcher {
-            if !w.drain_changes().is_empty() {
+            let changed = w.drain_changes();
+            if !changed.is_empty() {
+                if changed.contains(&locale_file) {
+                    let _ = i18n::reload_active_locale();
+                }
                 state = config::read(&state_path());
                 if visible {
                     need_repaint = true;
@@ -1567,10 +1579,12 @@ fn print_help() {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
@@ -1697,5 +1711,29 @@ mod tests {
         assert_eq!(loop_timeout_ms(Some(Duration::from_secs(9)), false, false), 500);
         assert_eq!(loop_timeout_ms(Some(Duration::from_secs(9)), true, true), 30);
         assert_eq!(loop_timeout_ms(Some(Duration::from_millis(120)), false, true), 120);
+    }
+
+    #[test]
+    fn test_project_i18n_uk_and_en() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = i18n::active_locale();
+
+        i18n::set_active_locale("en").unwrap();
+        assert_eq!(choice_title("duplicate"), "Duplicate");
+        assert_eq!(choice_title("extend"), "Extend");
+        assert_eq!(choice_title("second"), "Second screen only");
+
+        i18n::set_active_locale("uk").unwrap();
+        assert_eq!(choice_title("duplicate"), "Дублювати");
+        assert_eq!(choice_title("extend"), "Розширити");
+        assert_eq!(choice_title("second"), "Лише другий екран");
+        assert_eq!(i18n::tr("Project"), "Проєктування");
+        assert_eq!(i18n::tr("Refresh rate"), "Частота оновлення");
+        assert_eq!(i18n::tr("Display settings"), "Параметри дисплея");
+        assert_eq!(i18n::tr("Keep changes"), "Зберегти зміни");
+        assert_eq!(i18n::tr("Revert"), "Повернути");
+
+        let _ = i18n::set_active_locale(&prev);
     }
 }

@@ -145,20 +145,36 @@ pub fn merge_dxvk_config(existing: Option<&str>, ours: &[(&str, &str)]) -> Strin
         .join("; ")
 }
 
-/// Merges overlay-layer items (`a=b,c`) into an existing `MANGOHUD_CONFIG`; ours win per key.
+/// Merges overlay-layer items (`a=b,c`) into an existing `MANGOHUD_CONFIG`;
+/// always places `read_cfg` first and never emits `no_display` in the env var.
 pub fn merge_mango_config(existing: Option<&str>, ours: &[String]) -> String {
     let key = |item: &str| item.split('=').next().unwrap_or("").trim().to_string();
-    let our_keys: Vec<String> = ours.iter().map(|i| key(i)).collect();
-    let mut out: Vec<String> = existing
-        .unwrap_or("")
-        .split(',')
-        .map(str::trim)
-        .filter(|i| !i.is_empty() && !our_keys.contains(&key(i)))
-        .map(String::from)
+    let our_keys: Vec<String> = ours
+        .iter()
+        .map(|i| key(i))
+        .filter(|k| !k.is_empty() && k != "no_display" && k != "read_cfg")
         .collect();
+    let mut out: Vec<String> = vec!["read_cfg".to_string()];
+    for item in existing.unwrap_or("").split(',').map(str::trim) {
+        if item.is_empty() {
+            continue;
+        }
+        let k = key(item);
+        if k == "read_cfg" || k == "no_display" || our_keys.contains(&k) {
+            continue;
+        }
+        if !out.iter().any(|x| x == item) {
+            out.push(item.to_string());
+        }
+    }
     for i in ours {
-        if !out.contains(i) {
-            out.push(i.clone());
+        let trimmed = i.trim();
+        let k = key(trimmed);
+        if trimmed.is_empty() || k == "read_cfg" || k == "no_display" {
+            continue;
+        }
+        if !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
         }
     }
     out.join(",")
@@ -271,8 +287,9 @@ pub fn plan_launch(p: &GameProfile, ctx: &EnforceCtx) -> EnforcePlan {
         pl.items.push(if on { "V-Sync ON" } else { "V-Sync OFF" }.into());
     }
 
-    // 4. Overlay. A cap or V-Sync also goes through the overlay layer (OpenGL and native Vulkan games),
-    //    kept hidden when the overlay itself is off or left as it is.
+    // 4. Overlay. A cap or V-Sync also goes through the overlay layer (OpenGL and native Vulkan games);
+    //    `read_cfg` comes first in `MANGOHUD_CONFIG` and `no_display` is never emitted in the env var
+    //    so `MangoHud.conf` controls visibility on Alt+R.
     let wants_layer = !mango.is_empty();
     match p.hud.as_str() {
         "minimal" | "pro" | "detailed" | "custom" => {
@@ -284,7 +301,6 @@ pub fn plan_launch(p: &GameProfile, ctx: &EnforceCtx) -> EnforcePlan {
         "off" => {
             if wants_layer {
                 set(&mut pl.env_set, "MANGOHUD", "1");
-                mango.push("no_display".into());
             } else {
                 pl.env_unset.push("MANGOHUD".into());
             }
@@ -293,12 +309,8 @@ pub fn plan_launch(p: &GameProfile, ctx: &EnforceCtx) -> EnforcePlan {
             let layer_on = inh("MANGOHUD").is_some() || own(&pl, "MANGOHUD").is_some();
             if wants_layer {
                 set(&mut pl.env_set, "MANGOHUD", "1");
-                if !layer_on {
-                    mango.push("no_display".into());
-                }
             } else if !layer_on && inh("MANGOHUD_CONFIG").is_none() {
-                // Keep the overlay one key away (Alt+R) without showing it.
-                mango.push("no_display".into());
+                mango.push("read_cfg".into());
             }
         }
     }
@@ -571,9 +583,11 @@ mod tests {
         assert!(dx.contains("dxgi.syncInterval = 0") && dx.contains("d3d9.presentInterval = 0"), "{dx}");
         assert_eq!(env_of(&pl, "MANGOHUD"), Some("1"));
         let mh = env_of(&pl, "MANGOHUD_CONFIG").unwrap();
-        for want in ["fps_limit=0", "vsync=1", "gl_vsync=0", "no_display"] {
+        assert!(mh.starts_with("read_cfg"), "read_cfg must be first in {mh}");
+        for want in ["read_cfg", "fps_limit=0", "vsync=1", "gl_vsync=0"] {
             assert!(mh.split(',').any(|i| i == want), "{want} missing in {mh}");
         }
+        assert!(!mh.split(',').any(|i| i == "no_display" || i.starts_with("no_display=")), "{mh}");
         assert_eq!(
             pl.items,
             vec!["Game Mode ON", "Game CCD CPU Pin", "Uncapped FPS", "V-Sync OFF", "Max FPS preset", "Auto-restore"]
@@ -670,8 +684,8 @@ mod tests {
         assert!(!pl.game_mode && pl.cpu_mode.is_none() && pl.preset.is_none());
         assert!(pl.items.is_empty());
         assert!(pl.warnings.is_empty());
-        // Only the hidden overlay hook stays (Alt+R), as before.
-        assert_eq!(env_of(&pl, "MANGOHUD_CONFIG"), Some("no_display"));
+        // Only the read_cfg hook stays so Alt+R toggles live via MangoHud.conf.
+        assert_eq!(env_of(&pl, "MANGOHUD_CONFIG"), Some("read_cfg"));
     }
 
     #[test]

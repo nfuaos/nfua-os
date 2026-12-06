@@ -2418,7 +2418,7 @@ pub fn run_daemon() -> i32 {
                 if cm > 0.0 {
                     if t >= cm {
                         d.keep_check(i);
-                    } else if keep_next_ms.map_or(true, |cur| cm < cur) {
+                    } else if keep_next_ms.is_none_or(|cur| cm < cur) {
                         keep_next_ms = Some(cm);
                     }
                 }

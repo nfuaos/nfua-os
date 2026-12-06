@@ -24,6 +24,7 @@ use nfua_common_rs::context_menu::{
     save_menu_png_themed, show_context_menu_with_expose, show_menubar_menu_with_tick,
     show_popup_with_tick, MenuItem, MenuMark, MenuOutcome, PopupHostEvent,
 };
+use nfua_common_rs::i18n::{self, t, MsgKey};
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::paths;
@@ -46,12 +47,12 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::render::{
-    auto_fit_column, render_frame, HitRect, HitTarget, MainTab, PerfItem, SortCol, UiState,
+    auto_fit_column, render_frame_into, HitRect, HitTarget, MainTab, PerfItem, SortCol, UiState,
 };
 use crate::telemetry::{gpu_metric_label_for, read_process_details, ProcSection, Telemetry};
 use crate::theme_tm::{
-    normalize_span, ColumnWidths, TableKind, TaskMgrConfig, ALL_GPU_METRIC_IDS, COL_MAX_LOGICAL,
-    COL_MIN_LOGICAL,
+    normalize_span, ColumnWidths, TableKind, TaskMgrConfig, TmPalette, ALL_GPU_METRIC_IDS,
+    COL_MAX_LOGICAL, COL_MIN_LOGICAL,
 };
 use crate::tray::{TrayEvent, TrayHandle};
 
@@ -277,6 +278,7 @@ fn clamp_geometry_to_workarea(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_wm_normal_hints(conn: &RustConnection, win: Window, x: i32, y: i32, w: u32, h: u32, min_w: u32, min_h: u32) {
     // ICCCM WM_SIZE_HINTS (18 u32s): USPosition|PPosition|USSize|PSize|PMinSize|PWinGravity
     let mut hints = [0u32; 18];
@@ -386,19 +388,20 @@ impl XUi {
         .ok()?;
         conn.create_gc(gc, win, &CreateGCAux::new()).ok()?;
 
+        let title = i18n::tr("Task Manager");
         let _ = conn.change_property8(
             PropMode::REPLACE,
             win,
             AtomEnum::WM_NAME,
             AtomEnum::STRING,
-            b"Task Manager",
+            title.as_bytes(),
         );
         let _ = conn.change_property8(
             PropMode::REPLACE,
             win,
             atoms.net_wm_name,
             atoms.utf8_string,
-            b"Task Manager",
+            title.as_bytes(),
         );
         let _ = conn.change_property8(
             PropMode::REPLACE,
@@ -464,6 +467,25 @@ impl XUi {
             xui.apply_always_on_top(true);
         }
         Some(xui)
+    }
+
+    fn update_title(&self) {
+        let title = i18n::tr("Task Manager");
+        let _ = self.conn.change_property8(
+            PropMode::REPLACE,
+            self.win,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            title.as_bytes(),
+        );
+        let _ = self.conn.change_property8(
+            PropMode::REPLACE,
+            self.win,
+            self.atoms.net_wm_name,
+            self.atoms.utf8_string,
+            title.as_bytes(),
+        );
+        let _ = self.conn.flush();
     }
 
     fn apply_font_family(&mut self, font_family: &str) {
@@ -777,14 +799,18 @@ impl XUi {
         let w = self.width.max(160);
         let h = self.height.max(110);
         self.surf.ensure_size(&self.conn, w, h);
-        self.hits = render_frame(
+        let pal = TmPalette::current(cfg.effective_light());
+        self.hits.clear();
+        render_frame_into(
             &mut self.surf,
             &mut self.text,
             &mut self.icons,
             tel,
             cfg,
             ui,
+            &pal,
             self.scale,
+            &mut self.hits,
         );
         let _ = self.surf.present(&self.conn, self.win, self.gc, self.depth);
         let _ = self.conn.flush();
@@ -1107,8 +1133,8 @@ fn execute_run_new_task(xui: &mut XUi, cfg: &TaskMgrConfig, cmd_text: &str, as_a
                 &xui.pkeys,
                 scale,
                 light,
-                "Create new task",
-                "Administrative task blocked",
+                i18n::tr("Create new task"),
+                i18n::tr("Administrative task blocked"),
                 &format!(
                     "Tasks with administrative privileges are not started from an automation session ({marker} is set). Start them from your own desktop session."
                 ),
@@ -1145,8 +1171,8 @@ fn execute_run_new_task(xui: &mut XUi, cfg: &TaskMgrConfig, cmd_text: &str, as_a
                 &xui.pkeys,
                 scale,
                 light,
-                "Create new task",
-                "Could not start task with administrative privileges",
+                i18n::tr("Create new task"),
+                i18n::tr("Could not start task with administrative privileges"),
                 &format!("\"{trimmed}\" could not be started via pkexec: {e}"),
                 || {
                     let _ = surf.present(conn, win, gc, depth);
@@ -1191,8 +1217,8 @@ fn execute_run_new_task(xui: &mut XUi, cfg: &TaskMgrConfig, cmd_text: &str, as_a
                 &xui.pkeys,
                 scale,
                 light,
-                "Create new task",
-                "Could not open task",
+                i18n::tr("Create new task"),
+                i18n::tr("Could not open task"),
                 &format!("Cannot find or open \"{trimmed}\": {e}"),
                 || {
                     let _ = surf.present(conn, win, gc, depth);
@@ -1241,11 +1267,11 @@ fn confirm_and_end_pid(
             )
         };
         let btn = if tree {
-            "End process tree"
+            i18n::tr("End process tree")
         } else if force {
-            "Force kill"
+            i18n::tr("Force kill")
         } else {
-            "End process"
+            i18n::tr("End process")
         };
         let conn = &xui.conn;
         let win = xui.win;
@@ -1260,7 +1286,7 @@ fn confirm_and_end_pid(
             &xui.pkeys,
             xui.scale,
             cfg.effective_light(),
-            "Task Manager",
+            i18n::tr("Task Manager"),
             &heading,
             &body,
             btn,
@@ -1299,14 +1325,14 @@ fn confirm_and_end_selected(xui: &mut XUi, tel: &Telemetry, cfg: &TaskMgrConfig,
                     &xui.pkeys,
                     xui.scale,
                     cfg.effective_light(),
-                    "Task Manager",
+                    i18n::tr("Task Manager"),
                     &format!("Do you want to end \"{}\"?", g.display_name),
                     &format!(
                         "This will end {} process(es) belonging to \"{}\". Any unsaved data will be lost.",
                         g.children.len(),
                         g.display_name
                     ),
-                    "End task",
+                    i18n::tr("End task"),
                     false,
                     || {
                         let _ = surf.present(conn, win, gc, depth);
@@ -1327,61 +1353,69 @@ fn build_options_menu(cfg: &TaskMgrConfig) -> Vec<MenuItem> {
     let chk = |on: bool| if on { MenuMark::Check } else { MenuMark::None };
     let rad = |on: bool| if on { MenuMark::Radio } else { MenuMark::None };
     vec![
-        MenuItem::action("always_on_top", "Always on top").with_mark(chk(cfg.always_on_top)),
-        MenuItem::action("minimize_on_use", "Minimize on use").with_mark(chk(cfg.minimize_on_use)),
-        MenuItem::action("hide_when_minimized", "Hide when minimized").with_mark(chk(cfg.hide_when_minimized)),
+        MenuItem::action("always_on_top", i18n::tr("Always on top")).with_mark(chk(cfg.always_on_top)),
+        MenuItem::action("minimize_on_use", i18n::tr("Minimize on use")).with_mark(chk(cfg.minimize_on_use)),
+        MenuItem::action("hide_when_minimized", i18n::tr("Hide when minimized")).with_mark(chk(cfg.hide_when_minimized)),
         MenuItem::Separator,
-        MenuItem::action("tray_icon", "Show tray icon with CPU graph").with_mark(chk(cfg.tray_icon)),
-        MenuItem::action("keep_running", "Keep running in the background (instant open)").with_mark(chk(cfg.keep_running)),
-        MenuItem::action("record_app_history", "Record app history").with_mark(chk(cfg.record_app_history)),
-        MenuItem::action("confirm_end_task", "Always ask before ending a task").with_mark(chk(cfg.confirm_end_task)),
+        MenuItem::action("tray_icon", i18n::tr("Show tray icon with CPU graph")).with_mark(chk(cfg.tray_icon)),
+        MenuItem::action("keep_running", i18n::tr("Keep running in the background (instant open)")).with_mark(chk(cfg.keep_running)),
+        MenuItem::action("record_app_history", i18n::tr("Record app history")).with_mark(chk(cfg.record_app_history)),
+        MenuItem::action("confirm_end_task", i18n::tr("Always ask before ending a task")).with_mark(chk(cfg.confirm_end_task)),
         MenuItem::Separator,
         MenuItem::submenu(
-            "Theme",
+            i18n::tr("Theme"),
             vec![
-                MenuItem::action("theme_follow", "Follow the shell (default)").with_mark(rad(cfg.theme_mode == "follow")),
-                MenuItem::action("theme_dark", "Dark").with_mark(rad(cfg.theme_mode == "dark")),
-                MenuItem::action("theme_light", "Light").with_mark(rad(cfg.theme_mode == "light")),
+                MenuItem::action("theme_follow", i18n::tr("Follow the shell (default)")).with_mark(rad(cfg.theme_mode == "follow")),
+                MenuItem::action("theme_dark", i18n::tr("Dark")).with_mark(rad(cfg.theme_mode == "dark")),
+                MenuItem::action("theme_light", i18n::tr("Light")).with_mark(rad(cfg.theme_mode == "light")),
             ],
         ),
         MenuItem::submenu(
-            "Font",
+            i18n::tr("Style"),
             vec![
-                MenuItem::action("font_shell", "Shell font (Arial)").with_mark(rad(cfg.font_family.is_empty())),
+                MenuItem::action("style_follow", i18n::tr("Follow the shell (default)")).with_mark(rad(cfg.ui_style_mode == "follow")),
+                MenuItem::action("style_classic", i18n::tr("Classic (Sharp corners)")).with_mark(rad(cfg.ui_style_mode == "classic")),
+                MenuItem::action("style_modern", i18n::tr("Modern (Rounded)")).with_mark(rad(cfg.ui_style_mode == "modern")),
+            ],
+        ),
+        MenuItem::submenu(
+            i18n::tr("Font"),
+            vec![
+                MenuItem::action("font_shell", i18n::tr("Shell font (Arial)")).with_mark(rad(cfg.font_family.is_empty())),
                 MenuItem::action("font_lib", "Liberation Sans").with_mark(rad(cfg.font_family == "Liberation Sans")),
             ],
         ),
         MenuItem::submenu(
-            "Text size",
+            i18n::tr("Text size"),
             vec![
-                MenuItem::action("fsize_9", "Small (9 pt)").with_mark(rad((cfg.font_pt - 9.0).abs() < 0.2)),
-                MenuItem::action("fsize_105", "Medium (10.5 pt)").with_mark(rad((cfg.font_pt - 10.5).abs() < 0.2)),
-                MenuItem::action("fsize_12", "Large (12 pt)").with_mark(rad((cfg.font_pt - 12.0).abs() < 0.2)),
+                MenuItem::action("fsize_9", i18n::tr("Small (9 pt)")).with_mark(rad((cfg.font_pt - 9.0).abs() < 0.2)),
+                MenuItem::action("fsize_105", i18n::tr("Medium (10.5 pt)")).with_mark(rad((cfg.font_pt - 10.5).abs() < 0.2)),
+                MenuItem::action("fsize_12", i18n::tr("Large (12 pt)")).with_mark(rad((cfg.font_pt - 12.0).abs() < 0.2)),
             ],
         ),
         MenuItem::submenu(
-            "Network units",
+            i18n::tr("Network units"),
             vec![
-                MenuItem::action("net_0", "Kbps / Mbps (automatic)").with_mark(rad(cfg.net_unit == 0)),
-                MenuItem::action("net_1", "KB/s / MB/s (automatic)").with_mark(rad(cfg.net_unit == 1)),
-                MenuItem::action("net_2", "Kbps").with_mark(rad(cfg.net_unit == 2)),
-                MenuItem::action("net_3", "Mbps").with_mark(rad(cfg.net_unit == 3)),
-                MenuItem::action("net_4", "KB/s").with_mark(rad(cfg.net_unit == 4)),
-                MenuItem::action("net_5", "MB/s").with_mark(rad(cfg.net_unit == 5)),
+                MenuItem::action("net_0", i18n::tr("Kbps / Mbps (automatic)")).with_mark(rad(cfg.net_unit == 0)),
+                MenuItem::action("net_1", i18n::tr("KB/s / MB/s (automatic)")).with_mark(rad(cfg.net_unit == 1)),
+                MenuItem::action("net_2", i18n::tr("Kbps")).with_mark(rad(cfg.net_unit == 2)),
+                MenuItem::action("net_3", i18n::tr("Mbps")).with_mark(rad(cfg.net_unit == 3)),
+                MenuItem::action("net_4", i18n::tr("KB/s")).with_mark(rad(cfg.net_unit == 4)),
+                MenuItem::action("net_5", i18n::tr("MB/s")).with_mark(rad(cfg.net_unit == 5)),
             ],
         ),
         MenuItem::Separator,
         MenuItem::submenu(
-            "Set default tab",
+            i18n::tr("Set default tab"),
             vec![
-                MenuItem::action("deftab_", "Last used").with_mark(rad(cfg.default_tab.is_empty())),
-                MenuItem::action("deftab_processes", "Processes").with_mark(rad(cfg.default_tab == "processes")),
-                MenuItem::action("deftab_performance", "Performance").with_mark(rad(cfg.default_tab == "performance")),
-                MenuItem::action("deftab_history", "App history").with_mark(rad(cfg.default_tab == "history")),
-                MenuItem::action("deftab_startup", "Startup").with_mark(rad(cfg.default_tab == "startup")),
-                MenuItem::action("deftab_users", "Users").with_mark(rad(cfg.default_tab == "users")),
-                MenuItem::action("deftab_details", "Details").with_mark(rad(cfg.default_tab == "details")),
-                MenuItem::action("deftab_services", "Services").with_mark(rad(cfg.default_tab == "services")),
+                MenuItem::action("deftab_", i18n::tr("Last used")).with_mark(rad(cfg.default_tab.is_empty())),
+                MenuItem::action("deftab_processes", i18n::tr("Processes")).with_mark(rad(cfg.default_tab == "processes")),
+                MenuItem::action("deftab_performance", i18n::tr("Performance")).with_mark(rad(cfg.default_tab == "performance")),
+                MenuItem::action("deftab_history", i18n::tr("App history")).with_mark(rad(cfg.default_tab == "history")),
+                MenuItem::action("deftab_startup", i18n::tr("Startup")).with_mark(rad(cfg.default_tab == "startup")),
+                MenuItem::action("deftab_users", i18n::tr("Users")).with_mark(rad(cfg.default_tab == "users")),
+                MenuItem::action("deftab_details", i18n::tr("Details")).with_mark(rad(cfg.default_tab == "details")),
+                MenuItem::action("deftab_services", i18n::tr("Services")).with_mark(rad(cfg.default_tab == "services")),
             ],
         ),
     ]
@@ -1481,7 +1515,8 @@ fn tick_live_host_during_popup(
     let w = width.max(160);
     let h = height.max(110);
     surf.ensure_size(conn, w, h);
-    *hits = render_frame(surf, text, icons, tel, cfg, ui, scale);
+    let pal = TmPalette::current(cfg.effective_light());
+    render_frame_into(surf, text, icons, tel, cfg, ui, &pal, scale, hits);
     let _ = surf.present(conn, win, gc, depth);
     let _ = conn.flush();
     if let Some(ref mut tr) = tray_handle {
@@ -1871,7 +1906,7 @@ fn build_span_items(cur_span: usize, prefix: &str) -> Vec<MenuItem> {
         (1800, "30 minutes"),
     ]
     .into_iter()
-    .map(|(n, lbl)| MenuItem::action(format!("{prefix}{n}"), lbl).with_mark(rad(cur_span == n)))
+    .map(|(n, lbl)| MenuItem::action(format!("{prefix}{n}"), i18n::tr(lbl)).with_mark(rad(cur_span == n)))
     .collect()
 }
 
@@ -1881,9 +1916,12 @@ fn build_gpu_slot_items(cfg: &TaskMgrConfig, slot_idx: usize, video_unsplit: boo
     ALL_GPU_METRIC_IDS
         .iter()
         .map(|&id| {
-            MenuItem::action(format!("gmetric_{id}"), gpu_metric_label_for(id, video_unsplit))
-                .with_mark(if cur == id { MenuMark::Radio } else { MenuMark::None })
-                .with_enabled(true)
+            MenuItem::action(
+                format!("gmetric_{id}"),
+                i18n::tr(gpu_metric_label_for(id, video_unsplit)),
+            )
+            .with_mark(if cur == id { MenuMark::Radio } else { MenuMark::None })
+            .with_enabled(true)
         })
         .collect()
 }
@@ -1915,29 +1953,29 @@ fn show_gpu_slot_menu(
 fn build_top_menu_items(menu_idx: usize, cfg: &TaskMgrConfig, ui: &UiState) -> Vec<MenuItem> {
     match menu_idx {
         0 => vec![
-            MenuItem::action("run_new", "Run new task"),
+            MenuItem::action("run_new", i18n::tr("Run new task")),
             MenuItem::Separator,
-            MenuItem::action("exit", "Exit"),
+            MenuItem::action("exit", i18n::tr("Exit")),
         ],
         1 => build_options_menu(cfg),
         _ => vec![
-            MenuItem::action("refresh", "Refresh now").with_shortcut("F5"),
+            MenuItem::action("refresh", i18n::tr("Refresh now")).with_shortcut("F5"),
             MenuItem::submenu(
-                "Update speed",
+                i18n::tr("Update speed"),
                 vec![
-                    MenuItem::action("speed_4", "Ultra High (0.1s)").with_mark(if cfg.speed == 4 { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("speed_0", "High (0.5s)").with_mark(if cfg.speed == 0 { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("speed_1", "Normal (1s)").with_mark(if cfg.speed == 1 { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("speed_2", "Low (2s)").with_mark(if cfg.speed == 2 { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("speed_3", "Paused").with_mark(if cfg.speed == 3 { MenuMark::Radio } else { MenuMark::None }),
+                    MenuItem::action("speed_4", i18n::tr("Ultra High (0.1s)")).with_mark(if cfg.speed == 4 { MenuMark::Radio } else { MenuMark::None }),
+                    MenuItem::action("speed_0", i18n::tr("High (0.5s)")).with_mark(if cfg.speed == 0 { MenuMark::Radio } else { MenuMark::None }),
+                    MenuItem::action("speed_1", i18n::tr("Normal (1s)")).with_mark(if cfg.speed == 1 { MenuMark::Radio } else { MenuMark::None }),
+                    MenuItem::action("speed_2", i18n::tr("Low (2s)")).with_mark(if cfg.speed == 2 { MenuMark::Radio } else { MenuMark::None }),
+                    MenuItem::action("speed_3", i18n::tr("Paused")).with_mark(if cfg.speed == 3 { MenuMark::Radio } else { MenuMark::None }),
                 ],
             ),
-            MenuItem::submenu("Graph time span", build_span_items(cfg.span, "span_")),
+            MenuItem::submenu(i18n::tr("Graph time span"), build_span_items(cfg.span, "span_")),
             MenuItem::Separator,
-            MenuItem::action("summary_view", "Summary view").with_mark(if ui.summary_mode == 1 { MenuMark::Check } else { MenuMark::None }),
-            MenuItem::action("group_by_type", "Group by type").with_mark(if cfg.group_by_type { MenuMark::Check } else { MenuMark::None }),
-            MenuItem::action("expand_all", "Expand all"),
-            MenuItem::action("collapse_all", "Collapse all"),
+            MenuItem::action("summary_view", i18n::tr("Summary view")).with_mark(if ui.summary_mode == 1 { MenuMark::Check } else { MenuMark::None }),
+            MenuItem::action("group_by_type", i18n::tr("Group by type")).with_mark(if cfg.group_by_type { MenuMark::Check } else { MenuMark::None }),
+            MenuItem::action("expand_all", i18n::tr("Expand all")),
+            MenuItem::action("collapse_all", i18n::tr("Collapse all")),
         ],
     }
 }
@@ -2108,6 +2146,21 @@ fn show_top_menu(
         "theme_follow" => { cfg.theme_mode = "follow".into(); cfg.save(); }
         "theme_dark" => { cfg.theme_mode = "dark".into(); cfg.save(); }
         "theme_light" => { cfg.theme_mode = "light".into(); cfg.save(); }
+        "style_follow" => {
+            cfg.ui_style_mode = "follow".into();
+            theme_tm::refresh_ui_style_for(&cfg.ui_style_mode);
+            cfg.save();
+        }
+        "style_classic" => {
+            cfg.ui_style_mode = "classic".into();
+            theme_tm::refresh_ui_style_for(&cfg.ui_style_mode);
+            cfg.save();
+        }
+        "style_modern" => {
+            cfg.ui_style_mode = "modern".into();
+            theme_tm::refresh_ui_style_for(&cfg.ui_style_mode);
+            cfg.save();
+        }
         "font_shell" => {
             cfg.font_family.clear();
             xui.apply_font_family(&cfg.font_family);
@@ -2202,11 +2255,11 @@ fn show_speed_menu(
     tray_handle: &mut Option<TrayHandle>,
 ) {
     let items = vec![
-        MenuItem::action("4", "Ultra High (10x / 0.1s)").with_mark(if cfg.speed == 4 { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("0", "High (2x / 0.5s)").with_mark(if cfg.speed == 0 { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("1", "Normal (1x / 1s)").with_mark(if cfg.speed == 1 { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("2", "Low (2s)").with_mark(if cfg.speed == 2 { MenuMark::Radio } else { MenuMark::None }),
-        MenuItem::action("3", "Paused").with_mark(if cfg.speed == 3 { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("4", i18n::tr("Ultra High (10x / 0.1s)")).with_mark(if cfg.speed == 4 { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("0", i18n::tr("High (2x / 0.5s)")).with_mark(if cfg.speed == 0 { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("1", i18n::tr("Normal (1x / 1s)")).with_mark(if cfg.speed == 1 { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("2", i18n::tr("Low (2s)")).with_mark(if cfg.speed == 2 { MenuMark::Radio } else { MenuMark::None }),
+        MenuItem::action("3", i18n::tr("Paused")).with_mark(if cfg.speed == 3 { MenuMark::Radio } else { MenuMark::None }),
     ];
     let (rx, ry) = xui.translate_to_root(ax as i16, (ay - 125).max(0) as i16);
     if let Some(v) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
@@ -2253,40 +2306,40 @@ fn show_tab_context_menu(
             let mut items = Vec::new();
             if can_expand {
                 let is_exp = group_key.as_ref().is_some_and(|k| ui.expanded_groups.contains(k));
-                items.push(MenuItem::action("toggle_expand", if is_exp { "Collapse" } else { "Expand" }));
+                items.push(MenuItem::action("toggle_expand", if is_exp { i18n::tr("Collapse") } else { i18n::tr("Expand") }));
                 items.push(MenuItem::Separator);
             }
             if has_win {
-                items.push(MenuItem::action("switch_to", "Switch to"));
-                items.push(MenuItem::action("bring_front", "Bring to front"));
-                items.push(MenuItem::action("win_minimize", "Minimize"));
-                items.push(MenuItem::action("win_maximize", "Maximize"));
+                items.push(MenuItem::action("switch_to", i18n::tr("Switch to")));
+                items.push(MenuItem::action("bring_front", i18n::tr("Bring to front")));
+                items.push(MenuItem::action("win_minimize", i18n::tr("Minimize")));
+                items.push(MenuItem::action("win_maximize", i18n::tr("Maximize")));
                 items.push(MenuItem::Separator);
             }
-            if let Some(_) = restart_key {
-                items.push(MenuItem::action("restart_shell", "Restart"));
+            if restart_key.is_some() {
+                items.push(MenuItem::action("restart_shell", i18n::tr("Restart")));
             }
-            items.push(MenuItem::action("end_task", "End task").with_enabled(!prot));
-            items.push(MenuItem::action("force_kill", "Force kill (SIGKILL)").with_danger().with_enabled(!prot));
-            items.push(MenuItem::action("suspend", if is_stopped { "Resume" } else { "Suspend" }).with_enabled(!prot));
+            items.push(MenuItem::action("end_task", i18n::tr("End task")).with_enabled(!prot));
+            items.push(MenuItem::action("force_kill", i18n::tr("Force kill (SIGKILL)")).with_danger().with_enabled(!prot));
+            items.push(MenuItem::action("suspend", if is_stopped { i18n::tr("Resume") } else { i18n::tr("Suspend") }).with_enabled(!prot));
             items.push(MenuItem::Separator);
             items.push(MenuItem::submenu(
-                "Set priority",
+                i18n::tr("Set priority"),
                 vec![
-                    MenuItem::action("prio_-20", "Realtime").with_mark(rad(cur_prio == "Realtime")).with_enabled(!prot),
-                    MenuItem::action("prio_-10", "High").with_mark(rad(cur_prio == "High")).with_enabled(!prot),
-                    MenuItem::action("prio_-5", "Above normal").with_mark(rad(cur_prio == "Above normal")).with_enabled(!prot),
-                    MenuItem::action("prio_0", "Normal").with_mark(rad(cur_prio == "Normal")).with_enabled(!prot),
-                    MenuItem::action("prio_5", "Below normal").with_mark(rad(cur_prio == "Below normal")).with_enabled(!prot),
-                    MenuItem::action("prio_19", "Low").with_mark(rad(cur_prio == "Low")).with_enabled(!prot),
+                    MenuItem::action("prio_-20", i18n::tr("Realtime")).with_mark(rad(cur_prio == "Realtime")).with_enabled(!prot),
+                    MenuItem::action("prio_-10", i18n::tr("High")).with_mark(rad(cur_prio == "High")).with_enabled(!prot),
+                    MenuItem::action("prio_-5", i18n::tr("Above normal")).with_mark(rad(cur_prio == "Above normal")).with_enabled(!prot),
+                    MenuItem::action("prio_0", i18n::tr("Normal")).with_mark(rad(cur_prio == "Normal")).with_enabled(!prot),
+                    MenuItem::action("prio_5", i18n::tr("Below normal")).with_mark(rad(cur_prio == "Below normal")).with_enabled(!prot),
+                    MenuItem::action("prio_19", i18n::tr("Low")).with_mark(rad(cur_prio == "Low")).with_enabled(!prot),
                 ],
             ));
             items.push(MenuItem::Separator);
-            items.push(MenuItem::action("go_details", "Go to details"));
-            items.push(MenuItem::action("open_loc", "Open file location"));
-            items.push(MenuItem::action("search_online", "Search online"));
-            items.push(MenuItem::action("copy_cmd", "Copy path/command"));
-            items.push(MenuItem::action("properties", "Properties"));
+            items.push(MenuItem::action("go_details", i18n::tr("Go to details")));
+            items.push(MenuItem::action("open_loc", i18n::tr("Open file location")));
+            items.push(MenuItem::action("search_online", i18n::tr("Search online")));
+            items.push(MenuItem::action("copy_cmd", i18n::tr("Copy path/command")));
+            items.push(MenuItem::action("properties", t(MsgKey::Properties)));
             if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
                     "toggle_expand" => {
@@ -2379,40 +2432,40 @@ fn show_tab_context_menu(
             let rad = |b: bool| if b { MenuMark::Radio } else { MenuMark::None };
             let chk = |b: bool| if b { MenuMark::Check } else { MenuMark::None };
             let items = vec![
-                MenuItem::action("end_task", "End task").with_enabled(!prot),
-                MenuItem::action("end_tree", "End process tree").with_enabled(!prot),
-                MenuItem::action("suspend", if is_stopped { "Resume" } else { "Suspend" }).with_enabled(!prot),
+                MenuItem::action("end_task", i18n::tr("End task")).with_enabled(!prot),
+                MenuItem::action("end_tree", i18n::tr("End process tree")).with_enabled(!prot),
+                MenuItem::action("suspend", if is_stopped { i18n::tr("Resume") } else { i18n::tr("Suspend") }).with_enabled(!prot),
                 MenuItem::submenu(
-                    "Send signal",
+                    i18n::tr("Send signal"),
                     vec![
-                        MenuItem::action("sig_INT", "SIGINT (Interrupt)").with_enabled(!prot),
-                        MenuItem::action("sig_HUP", "SIGHUP (Hangup / Reload)").with_enabled(!prot),
-                        MenuItem::action("sig_STOP", "SIGSTOP (Pause)").with_enabled(!prot),
-                        MenuItem::action("sig_CONT", "SIGCONT (Continue)").with_enabled(!prot),
+                        MenuItem::action("sig_INT", i18n::tr("SIGINT (Interrupt)")).with_enabled(!prot),
+                        MenuItem::action("sig_HUP", i18n::tr("SIGHUP (Hangup / Reload)")).with_enabled(!prot),
+                        MenuItem::action("sig_STOP", i18n::tr("SIGSTOP (Pause)")).with_enabled(!prot),
+                        MenuItem::action("sig_CONT", i18n::tr("SIGCONT (Continue)")).with_enabled(!prot),
                     ],
                 ),
                 MenuItem::Separator,
                 MenuItem::submenu(
-                    "Set priority",
+                    i18n::tr("Set priority"),
                     vec![
-                        MenuItem::action("prio_-20", "Realtime").with_mark(rad(cur_prio == "Realtime")).with_enabled(!prot),
-                        MenuItem::action("prio_-10", "High").with_mark(rad(cur_prio == "High")).with_enabled(!prot),
-                        MenuItem::action("prio_-5", "Above normal").with_mark(rad(cur_prio == "Above normal")).with_enabled(!prot),
-                        MenuItem::action("prio_0", "Normal").with_mark(rad(cur_prio == "Normal")).with_enabled(!prot),
-                        MenuItem::action("prio_5", "Below normal").with_mark(rad(cur_prio == "Below normal")).with_enabled(!prot),
-                        MenuItem::action("prio_19", "Low").with_mark(rad(cur_prio == "Low")).with_enabled(!prot),
+                        MenuItem::action("prio_-20", i18n::tr("Realtime")).with_mark(rad(cur_prio == "Realtime")).with_enabled(!prot),
+                        MenuItem::action("prio_-10", i18n::tr("High")).with_mark(rad(cur_prio == "High")).with_enabled(!prot),
+                        MenuItem::action("prio_-5", i18n::tr("Above normal")).with_mark(rad(cur_prio == "Above normal")).with_enabled(!prot),
+                        MenuItem::action("prio_0", i18n::tr("Normal")).with_mark(rad(cur_prio == "Normal")).with_enabled(!prot),
+                        MenuItem::action("prio_5", i18n::tr("Below normal")).with_mark(rad(cur_prio == "Below normal")).with_enabled(!prot),
+                        MenuItem::action("prio_19", i18n::tr("Low")).with_mark(rad(cur_prio == "Low")).with_enabled(!prot),
                     ],
                 ),
-                MenuItem::action("set_affinity", "Set affinity").with_enabled(!prot),
-                MenuItem::action("wait_chain", "Analyze wait chain"),
-                MenuItem::action("go_service", "Go to service(s)").with_enabled(svc_unit.is_some()),
+                MenuItem::action("set_affinity", i18n::tr("Set affinity")).with_enabled(!prot),
+                MenuItem::action("wait_chain", i18n::tr("Analyze wait chain")),
+                MenuItem::action("go_service", i18n::tr("Go to service(s)")).with_enabled(svc_unit.is_some()),
                 MenuItem::Separator,
-                MenuItem::action("open_loc", "Open file location"),
-                MenuItem::action("properties", "Properties"),
-                MenuItem::action("search_online", "Search online"),
-                MenuItem::action("copy_cmd", "Copy command line"),
+                MenuItem::action("open_loc", i18n::tr("Open file location")),
+                MenuItem::action("properties", t(MsgKey::Properties)),
+                MenuItem::action("search_online", i18n::tr("Search online")),
+                MenuItem::action("copy_cmd", i18n::tr("Copy command line")),
                 MenuItem::Separator,
-                MenuItem::action("toggle_kthreads", "Show kernel threads").with_mark(chk(ui.show_kernel_threads)),
+                MenuItem::action("toggle_kthreads", i18n::tr("Show kernel threads")).with_mark(chk(ui.show_kernel_threads)),
             ];
             if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
@@ -2504,15 +2557,15 @@ fn show_tab_context_menu(
             let Some(svc) = tel.services.get(idx).cloned() else { return };
             let running = svc.status == "Running" || svc.status == "Starting";
             let items = vec![
-                MenuItem::action("svc_start", "Start").with_enabled(!running),
-                MenuItem::action("svc_stop", "Stop").with_enabled(running || svc.status == "Finished"),
-                MenuItem::action("svc_restart", "Restart"),
+                MenuItem::action("svc_start", i18n::tr("Start")).with_enabled(!running),
+                MenuItem::action("svc_stop", i18n::tr("Stop")).with_enabled(running || svc.status == "Finished"),
+                MenuItem::action("svc_restart", i18n::tr("Restart")),
                 MenuItem::Separator,
-                MenuItem::action("open_services", "Open Services"),
-                MenuItem::action("open_eventviewer", "Open log in Event Viewer"),
-                MenuItem::action("go_details", "Go to details").with_enabled(svc.pid.is_some_and(|p| p > 0)),
-                MenuItem::action("search_online", "Search online"),
-                MenuItem::action("copy_name", "Copy name"),
+                MenuItem::action("open_services", i18n::tr("Open Services")),
+                MenuItem::action("open_eventviewer", i18n::tr("Open log in Event Viewer")),
+                MenuItem::action("go_details", i18n::tr("Go to details")).with_enabled(svc.pid.is_some_and(|p| p > 0)),
+                MenuItem::action("search_online", i18n::tr("Search online")),
+                MenuItem::action("copy_name", i18n::tr("Copy name")),
             ];
             if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
@@ -2540,7 +2593,7 @@ fn show_tab_context_menu(
                                     &xui.pkeys,
                                     xui.scale,
                                     light,
-                                    "Services",
+                                    i18n::tr("Services"),
                                     &format!("Could not {verb} {}", svc.name),
                                     &err,
                                     || {
@@ -2586,11 +2639,11 @@ fn show_tab_context_menu(
                 .and_then(|g| g.children.first().map(|c| c.pid));
             let prot = running_pid.is_none_or(protected::is_protected);
             let items = vec![
-                MenuItem::action("switch_to", "Switch to").with_enabled(running_pid.is_some()),
-                MenuItem::action("end_task", "End task").with_enabled(running_pid.is_some() && !prot),
+                MenuItem::action("switch_to", i18n::tr("Switch to")).with_enabled(running_pid.is_some()),
+                MenuItem::action("end_task", i18n::tr("End task")).with_enabled(running_pid.is_some() && !prot),
                 MenuItem::Separator,
-                MenuItem::action("delete_hist", "Delete usage history"),
-                MenuItem::action("copy_name", "Copy"),
+                MenuItem::action("delete_hist", i18n::tr("Delete usage history")),
+                MenuItem::action("copy_name", i18n::tr("Copy")),
             ];
             if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
@@ -2623,12 +2676,12 @@ fn show_tab_context_menu(
         DeferredCtx::Startup { rx, ry, idx } => {
             let Some(st) = tel.startup.get(idx).cloned() else { return };
             let items = vec![
-                MenuItem::action("toggle", if st.enabled { "Disable" } else { "Enable" }),
+                MenuItem::action("toggle", if st.enabled { i18n::tr("Disable") } else { i18n::tr("Enable") }),
                 MenuItem::Separator,
-                MenuItem::action("open_loc", "Open file location"),
-                MenuItem::action("open_nfua_startup", "Open NFUA Startup"),
-                MenuItem::action("search_online", "Search online"),
-                MenuItem::action("props", "Properties"),
+                MenuItem::action("open_loc", i18n::tr("Open file location")),
+                MenuItem::action("open_nfua_startup", i18n::tr("Open NFUA Startup")),
+                MenuItem::action("search_online", i18n::tr("Search online")),
+                MenuItem::action("props", t(MsgKey::Properties)),
             ];
             if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
@@ -2672,26 +2725,26 @@ fn show_tab_context_menu(
                     .is_some_and(|g| g.children.len() > 1);
                 if can_exp {
                     let is_exp = ui.expanded_user_groups.contains(gk);
-                    items.push(MenuItem::action("toggle_grp", if is_exp { "Collapse" } else { "Expand" }));
+                    items.push(MenuItem::action("toggle_grp", if is_exp { i18n::tr("Collapse") } else { i18n::tr("Expand") }));
                 }
                 let p = pid.unwrap_or(0);
                 let prot = protected::is_protected(p);
-                items.push(MenuItem::action("end_task", "End task").with_enabled(p > 0 && !prot));
-                items.push(MenuItem::action("go_details", "Go to details").with_enabled(p > 0));
-                items.push(MenuItem::action("open_loc", "Open file location").with_enabled(p > 0));
-                items.push(MenuItem::action("properties", "Properties").with_enabled(p > 0));
+                items.push(MenuItem::action("end_task", i18n::tr("End task")).with_enabled(p > 0 && !prot));
+                items.push(MenuItem::action("go_details", i18n::tr("Go to details")).with_enabled(p > 0));
+                items.push(MenuItem::action("open_loc", i18n::tr("Open file location")).with_enabled(p > 0));
+                items.push(MenuItem::action("properties", t(MsgKey::Properties)).with_enabled(p > 0));
             } else if let Some(p) = pid {
                 let prot = protected::is_protected(p);
-                items.push(MenuItem::action("end_task", "End task").with_enabled(!prot));
-                items.push(MenuItem::action("go_details", "Go to details"));
-                items.push(MenuItem::action("open_loc", "Open file location"));
-                items.push(MenuItem::action("properties", "Properties"));
+                items.push(MenuItem::action("end_task", i18n::tr("End task")).with_enabled(!prot));
+                items.push(MenuItem::action("go_details", i18n::tr("Go to details")));
+                items.push(MenuItem::action("open_loc", i18n::tr("Open file location")));
+                items.push(MenuItem::action("properties", t(MsgKey::Properties)));
             } else {
                 let is_exp = ui.expanded_users.contains(&uid);
-                items.push(MenuItem::action("toggle_user", if is_exp { "Collapse" } else { "Expand" }));
+                items.push(MenuItem::action("toggle_user", if is_exp { i18n::tr("Collapse") } else { i18n::tr("Expand") }));
                 items.push(MenuItem::Separator);
                 items.push(
-                    MenuItem::action("sign_out", "Sign out")
+                    MenuItem::action("sign_out", i18n::tr("Sign out"))
                         .with_danger()
                         .with_enabled(uid == my_uid),
                 );
@@ -2719,7 +2772,7 @@ fn show_tab_context_menu(
                                     &xui.pkeys,
                                     xui.scale,
                                     light,
-                                    "Sign out",
+                                    i18n::tr("Sign out"),
                                     "Sign out blocked in automation session",
                                     &format!("Cannot sign out from an automation/test session ({marker})."),
                                     || {
@@ -2740,10 +2793,10 @@ fn show_tab_context_menu(
                                     &xui.pkeys,
                                     xui.scale,
                                     light,
-                                    "Sign out",
-                                    "Sign out of this session?",
-                                    "Signing out will close all open programs in your desktop session. Any unsaved work will be lost.",
-                                    "Sign out",
+                                    i18n::tr("Sign out"),
+                                    i18n::tr("Sign out of this session?"),
+                                    i18n::tr("Signing out will close all open programs in your desktop session. Any unsaved work will be lost."),
+                                    i18n::tr("Sign out"),
                                     true,
                                     || {
                                         let _ = surf.present(conn, win, gc, depth);
@@ -2792,11 +2845,11 @@ fn show_tab_context_menu(
         }
         DeferredCtx::PerfSide { rx, ry } => {
             let items = vec![
-                MenuItem::action("summary", "Summary view").with_mark(if ui.summary_mode == 1 { MenuMark::Check } else { MenuMark::None }),
-                MenuItem::action("toggle_graphs", if ui.show_side_graphs { "Hide graphs" } else { "Show graphs" }),
-                MenuItem::submenu("Graph time span", build_span_items(cfg.span, "span_")),
+                MenuItem::action("summary", i18n::tr("Summary view")).with_mark(if ui.summary_mode == 1 { MenuMark::Check } else { MenuMark::None }),
+                MenuItem::action("toggle_graphs", if ui.show_side_graphs { i18n::tr("Hide graphs") } else { i18n::tr("Show graphs") }),
+                MenuItem::submenu(i18n::tr("Graph time span"), build_span_items(cfg.span, "span_")),
                 MenuItem::Separator,
-                MenuItem::action("reset_order", "Reset order").with_enabled(!cfg.perf_order.is_empty()),
+                MenuItem::action("reset_order", i18n::tr("Reset order")).with_enabled(!cfg.perf_order.is_empty()),
             ];
             if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
@@ -2826,40 +2879,40 @@ fn show_tab_context_menu(
             let mut items = Vec::new();
             if ui.perf_sel == PerfItem::Cpu {
                 items.push(MenuItem::submenu(
-                    "Change graph to",
+                    i18n::tr("Change graph to"),
                     vec![
-                        MenuItem::action("cpu_overall", "Overall utilization").with_mark(rad(!cfg.cpu_per_core)),
-                        MenuItem::action("cpu_percore", "Logical processors").with_mark(rad(cfg.cpu_per_core)),
+                        MenuItem::action("cpu_overall", i18n::tr("Overall utilization")).with_mark(rad(!cfg.cpu_per_core)),
+                        MenuItem::action("cpu_percore", i18n::tr("Logical processors")).with_mark(rad(cfg.cpu_per_core)),
                     ],
                 ));
-                items.push(MenuItem::action("kernel_times", "Show kernel times").with_mark(chk(cfg.show_kernel_times)));
+                items.push(MenuItem::action("kernel_times", i18n::tr("Show kernel times")).with_mark(chk(cfg.show_kernel_times)));
                 items.push(MenuItem::Separator);
             }
-            items.push(MenuItem::action("graph_summary", "Graph summary view").with_mark(chk(ui.summary_mode == 2)));
-            items.push(MenuItem::submenu("Graph time span", build_span_items(cfg.span, "span_")));
+            items.push(MenuItem::action("graph_summary", i18n::tr("Graph summary view")).with_mark(chk(ui.summary_mode == 2)));
+            items.push(MenuItem::submenu(i18n::tr("Graph time span"), build_span_items(cfg.span, "span_")));
 
             let mut view_sub = vec![
                 MenuItem::submenu(
-                    "Update speed",
+                    i18n::tr("Update speed"),
                     vec![
-                        MenuItem::action("speed_4", "Ultra High (0.1s)").with_mark(rad(cfg.speed == 4)),
-                        MenuItem::action("speed_0", "High (0.5s)").with_mark(rad(cfg.speed == 0)),
-                        MenuItem::action("speed_1", "Normal (1s)").with_mark(rad(cfg.speed == 1)),
-                        MenuItem::action("speed_2", "Low (2s)").with_mark(rad(cfg.speed == 2)),
-                        MenuItem::action("speed_3", "Paused").with_mark(rad(cfg.speed == 3)),
+                        MenuItem::action("speed_4", i18n::tr("Ultra High (0.1s)")).with_mark(rad(cfg.speed == 4)),
+                        MenuItem::action("speed_0", i18n::tr("High (0.5s)")).with_mark(rad(cfg.speed == 0)),
+                        MenuItem::action("speed_1", i18n::tr("Normal (1s)")).with_mark(rad(cfg.speed == 1)),
+                        MenuItem::action("speed_2", i18n::tr("Low (2s)")).with_mark(rad(cfg.speed == 2)),
+                        MenuItem::action("speed_3", i18n::tr("Paused")).with_mark(rad(cfg.speed == 3)),
                     ],
                 ),
                 MenuItem::action(
                     "toggle_graphs",
-                    if ui.show_side_graphs { "Hide sidebar graphs" } else { "Show sidebar graphs" },
+                    if ui.show_side_graphs { i18n::tr("Hide sidebar graphs") } else { i18n::tr("Show sidebar graphs") },
                 ),
                 MenuItem::Separator,
-                MenuItem::action("sel_cpu", "CPU").with_mark(rad(ui.perf_sel == PerfItem::Cpu)),
-                MenuItem::action("sel_mem", "Memory").with_mark(rad(ui.perf_sel == PerfItem::Memory)),
+                MenuItem::action("sel_cpu", i18n::tr("CPU")).with_mark(rad(ui.perf_sel == PerfItem::Cpu)),
+                MenuItem::action("sel_mem", i18n::tr("Memory")).with_mark(rad(ui.perf_sel == PerfItem::Memory)),
             ];
             for (gi, _) in tel.gpus.iter().enumerate() {
                 view_sub.push(
-                    MenuItem::action(format!("sel_gpu:{gi}"), format!("GPU {gi}"))
+                    MenuItem::action(format!("sel_gpu:{gi}"), format!("{} {gi}", i18n::tr("GPU")))
                         .with_mark(rad(ui.perf_sel == PerfItem::Gpu(gi))),
                 );
             }
@@ -2871,11 +2924,11 @@ fn show_tab_context_menu(
             }
             for (ni, n) in tel.nets.iter().enumerate() {
                 view_sub.push(
-                    MenuItem::action(format!("sel_net:{ni}"), n.label.clone())
+                    MenuItem::action(format!("sel_net:{ni}"), i18n::tr_dyn(&n.label))
                         .with_mark(rad(ui.perf_sel == PerfItem::Net(ni))),
                 );
             }
-            items.push(MenuItem::submenu("View", view_sub));
+            items.push(MenuItem::submenu(i18n::tr("View"), view_sub));
 
             if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
@@ -2941,12 +2994,12 @@ fn show_tab_context_menu(
                 _ => false,
             };
             let items = vec![
-                MenuItem::submenu("Change graph to", build_gpu_slot_items(cfg, slot, video_unsplit)),
-                MenuItem::action("reset_gpu", "Reset GPU graphs"),
+                MenuItem::submenu(i18n::tr("Change graph to"), build_gpu_slot_items(cfg, slot, video_unsplit)),
+                MenuItem::action("reset_gpu", i18n::tr("Reset GPU graphs")),
                 MenuItem::Separator,
-                MenuItem::action("graph_summary", "Graph summary view")
+                MenuItem::action("graph_summary", i18n::tr("Graph summary view"))
                     .with_mark(if ui.summary_mode == 2 { MenuMark::Check } else { MenuMark::None }),
-                MenuItem::submenu("Graph time span", build_span_items(cfg.span, "span_")),
+                MenuItem::submenu(i18n::tr("Graph time span"), build_span_items(cfg.span, "span_")),
             ];
             if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 if let Some(mid) = act.strip_prefix("gmetric_") {
@@ -2975,20 +3028,20 @@ fn show_tab_context_menu(
             let chk = |b: bool| if b { MenuMark::Check } else { MenuMark::None };
             let mut items = Vec::new();
             if col.is_some() {
-                items.push(MenuItem::action("autofit_col", "Auto-fit this column"));
+                items.push(MenuItem::action("autofit_col", i18n::tr("Auto-fit this column")));
             }
-            items.push(MenuItem::action("autofit_all", "Auto-fit all columns"));
+            items.push(MenuItem::action("autofit_all", i18n::tr("Auto-fit all columns")));
             if tab == TableKind::Details {
                 items.push(MenuItem::Separator);
                 let col_labels = [
-                    (1usize, "PID"),
-                    (2, "Status"),
-                    (3, "User name"),
-                    (4, "CPU"),
-                    (5, "Memory (private)"),
-                    (6, "Threads"),
-                    (7, "Priority"),
-                    (8, "Command line"),
+                    (1usize, i18n::tr("PID")),
+                    (2, i18n::tr("Status")),
+                    (3, i18n::tr("User name")),
+                    (4, i18n::tr("CPU")),
+                    (5, i18n::tr("Memory (private)")),
+                    (6, i18n::tr("Threads")),
+                    (7, i18n::tr("Priority")),
+                    (8, i18n::tr("Command line")),
                 ];
                 let sub: Vec<MenuItem> = col_labels
                     .iter()
@@ -2997,14 +3050,14 @@ fn show_tab_context_menu(
                             .with_mark(chk(!ui.details_hidden_cols.contains(&ci)))
                     })
                     .collect();
-                items.push(MenuItem::submenu("Select columns", sub));
+                items.push(MenuItem::submenu(i18n::tr("Select columns"), sub));
                 items.push(
-                    MenuItem::action("toggle_kthreads", "Show kernel threads")
+                    MenuItem::action("toggle_kthreads", i18n::tr("Show kernel threads"))
                         .with_mark(chk(ui.show_kernel_threads)),
                 );
             }
             items.push(MenuItem::Separator);
-            items.push(MenuItem::action("reset_cols", "Reset column widths"));
+            items.push(MenuItem::action("reset_cols", i18n::tr("Reset column widths")));
             if let Some(act) = show_menu_on_xui(xui, &items, rx, ry, tel, cfg, ui, last_tick, tray_handle) {
                 match act.as_str() {
                     "autofit_col" => {
@@ -3197,12 +3250,12 @@ fn iconic_restored(was_iconic: bool, now_iconic: bool) -> bool {
 }
 
 /// Telemetry tick of the main loop: the configured refresh speed while the window can be
-/// seen, a 1 Hz tray-meter tick while it is hidden in the tray or minimized.
+/// seen, a low-wake 2.5s tick while it is hidden in the tray or minimized.
 fn tray_tick_interval_ms(paintable: bool, configured_ms: u64) -> u64 {
     if paintable {
         configured_ms
     } else {
-        1000
+        2500
     }
 }
 
@@ -3243,10 +3296,16 @@ fn tray_tooltip(tel: &Telemetry) -> String {
         0
     };
     let cpu = tel.cpu_pct.round() as i32;
+    let l_cpu = i18n::tr("CPU");
+    let l_mem = i18n::tr("Memory");
     if let Some(gpu) = tel.primary_gpu() {
-        format!("CPU {cpu}%   Memory {mem_pct}%   GPU {:.0}%", gpu.sample.util_3d)
+        format!(
+            "{l_cpu} {cpu}%   {l_mem} {mem_pct}%   {} {:.0}%",
+            i18n::tr("GPU"),
+            gpu.sample.util_3d
+        )
     } else {
-        format!("CPU {cpu}%   Memory {mem_pct}%")
+        format!("{l_cpu} {cpu}%   {l_mem} {mem_pct}%")
     }
 }
 
@@ -3274,12 +3333,12 @@ fn show_tray_context_menu(
     let items = vec![
         MenuItem::action(
             "toggle_show",
-            if visible { "Hide Task Manager" } else { "Open Task Manager" },
+            if visible { i18n::tr("Hide Task Manager") } else { i18n::tr("Open Task Manager") },
         ),
-        MenuItem::action("always_on_top", "Always on top")
+        MenuItem::action("always_on_top", i18n::tr("Always on top"))
             .with_mark(if cfg.always_on_top { MenuMark::Check } else { MenuMark::None }),
         MenuItem::Separator,
-        MenuItem::action("quit", "Quit"),
+        MenuItem::action("quit", i18n::tr("Quit")),
     ];
     let light = cfg.effective_light();
     if let Some(ref mut x) = xui {
@@ -3290,9 +3349,7 @@ fn show_tray_context_menu(
         return None;
     };
     let scale = detect_scale_strict(Some(&conn), screen_num);
-    let Some(mut text) = TextEngine::new(None) else {
-        return None;
-    };
+    let mut text = TextEngine::new(None)?;
     let mut icons = IconLoader::new();
     let picked = show_context_menu_with_expose(
         &conn,
@@ -3370,16 +3427,20 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
         }
     };
 
+    i18n::reload_active_locale();
+
     let mut cfg = TaskMgrConfig::load();
     if let Some(ref ov) = opts.theme_override {
         cfg.theme_mode = ov.clone();
     }
-    // Classic or Modern (Titanium Neon): global `ui_style` or `app_ui_styles.taskmgr`.
-    theme_tm::refresh_ui_style();
+    // Classic or Modern (Titanium Neon): per-app `uiStyleMode` else global `ui_style` / `app_ui_styles.taskmgr`.
+    theme_tm::refresh_ui_style_for(&cfg.ui_style_mode);
 
-    let mut ui = UiState::default();
-    ui.col_widths = ColumnWidths::load();
-    ui.show_side_graphs = cfg.show_side_graphs;
+    let mut ui = UiState {
+        col_widths: ColumnWidths::load(),
+        show_side_graphs: cfg.show_side_graphs,
+        ..UiState::default()
+    };
     if let Some(t) = opts.initial_tab {
         ui.tab = t;
     } else if !cfg.default_tab.is_empty() {
@@ -3434,8 +3495,8 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
             }
         }
     } else {
-        // Initial lightweight sample so tray tooltip/meter is populated right away
-        tel.sample_sys(false, None);
+        // Initial lightweight sample (skipping DRM/NVML GPU scans so sleeping dGPUs stay asleep!)
+        tel.sample_tray();
     }
 
     sync_tray(&mut tray_handle, tray_allowed && cfg.tray_icon, &tel);
@@ -3443,8 +3504,10 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
     let mut last_tick = Instant::now();
     let cfg_watch_path = theme_tm::config_path();
     let theme_watch_path = nfua_common_rs::theme::theme_file();
+    let locale_watch_path = i18n::locale_file();
     let mut last_cfg_mtime = fs::metadata(&cfg_watch_path).and_then(|m| m.modified()).ok();
     let mut last_theme_mtime = fs::metadata(&theme_watch_path).and_then(|m| m.modified()).ok();
+    let mut last_locale_mtime = fs::metadata(&locale_watch_path).and_then(|m| m.modified()).ok();
     let mut dirty = false;
     let mut quit = false;
     let mut last_open_ms: f64 = 0.0;
@@ -3769,10 +3832,10 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                             | HitTarget::ServiceRow(_)
                             | HitTarget::StartupRow(_)
                             | HitTarget::AppHistRow { .. }
-                            | HitTarget::UserRow(_) => {
-                                if first_row_rect.is_null() {
-                                    first_row_rect = r;
-                                }
+                            | HitTarget::UserRow(_)
+                                if first_row_rect.is_null() =>
+                            {
+                                first_row_rect = r;
                             }
                             _ => {}
                         }
@@ -3871,6 +3934,14 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
         });
 
         if need_show {
+            let cur_loc_m = fs::metadata(&locale_watch_path).and_then(|m| m.modified()).ok();
+            if cur_loc_m != last_locale_mtime {
+                last_locale_mtime = cur_loc_m;
+                i18n::reload_active_locale();
+                if let Some(ref x) = xui {
+                    x.update_title();
+                }
+            }
             let t0 = Instant::now();
             visible = true;
             tel.set_gpu_active(true);
@@ -4248,7 +4319,7 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                         HitTarget::GpuSlotGraph(slot) | HitTarget::GpuSlotCaption(slot) => {
                                             deferred_ctx = Some(DeferredCtx::GpuGraph { rx, ry, slot });
                                         }
-                                        HitTarget::PerfSidebar { .. } => {
+                                        HitTarget::PerfSidebar { .. } | HitTarget::PerfSidebarBg => {
                                             deferred_ctx = Some(DeferredCtx::PerfSide { rx, ry });
                                         }
                                         HitTarget::PerfGraphArea => {
@@ -4394,6 +4465,13 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                                             } else {
                                                 drag_side = Some((idx, my, item.clone()));
                                                 ui.perf_sel = item;
+                                            }
+                                        }
+                                        HitTarget::PerfSidebarBg => {
+                                            if is_dbl_click {
+                                                drag_side = None;
+                                                ui.drag_side_insert = None;
+                                                toggle_summary_view(x, &mut ui, &tel, &mut saved_summary_geom);
                                             }
                                         }
                                         HitTarget::PerfGraphArea => {
@@ -4692,17 +4770,18 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                 let samples = tel.cpu_hist.slice_last(32);
                 tr.update(tel.cpu_pct, &samples, &tray_tooltip(&tel));
             }
-            // Live-reload theme/config if changed externally (e.g. from Settings or Personalize)
+            // Live-reload theme/config/locale if changed externally (e.g. from Settings or Personalize)
             let cur_cfg_m = fs::metadata(&cfg_watch_path).and_then(|m| m.modified()).ok();
             let cur_theme_m = fs::metadata(&theme_watch_path).and_then(|m| m.modified()).ok();
+            let cur_loc_m = fs::metadata(&locale_watch_path).and_then(|m| m.modified()).ok();
+            let mut reloaded_any = false;
             if cur_cfg_m != last_cfg_mtime || cur_theme_m != last_theme_mtime {
                 last_cfg_mtime = cur_cfg_m;
                 last_theme_mtime = cur_theme_m;
-                // Classic <-> Modern switch, accent or palette change: rebuild the look live.
-                theme_tm::refresh_ui_style();
                 if opts.theme_override.is_none() {
                     let fresh = TaskMgrConfig::load();
                     cfg.theme_mode = fresh.theme_mode;
+                    cfg.ui_style_mode = fresh.ui_style_mode;
                     cfg.always_on_top = fresh.always_on_top;
                     cfg.minimize_on_use = fresh.minimize_on_use;
                     cfg.hide_when_minimized = fresh.hide_when_minimized;
@@ -4715,9 +4794,24 @@ fn run_daemon(opts: LaunchOpts) -> i32 {
                     cfg.span = fresh.span;
                     cfg.net_unit = fresh.net_unit;
                 }
-                if visible {
-                    dirty = true;
+                // Classic <-> Modern switch, accent or palette change: rebuild the look live.
+                theme_tm::refresh_ui_style_for(&cfg.ui_style_mode);
+                reloaded_any = true;
+            }
+            if cur_loc_m != last_locale_mtime {
+                last_locale_mtime = cur_loc_m;
+                i18n::reload_active_locale();
+                if let Some(ref x) = xui {
+                    x.update_title();
                 }
+                if let Some(ref mut tr) = tray_handle {
+                    let samples = tel.cpu_hist.slice_last(32);
+                    tr.update(tel.cpu_pct, &samples, &tray_tooltip(&tel));
+                }
+                reloaded_any = true;
+            }
+            if reloaded_any && visible {
+                dirty = true;
             }
         }
 
@@ -4795,6 +4889,14 @@ fn apply_live_config_key(
                 return Err("themeMode must be follow|dark|light".into());
             }
             cfg.theme_mode = s;
+        }
+        "uiStyleMode" => {
+            let s = val.as_str().ok_or("uiStyleMode needs string")?.to_ascii_lowercase();
+            if !matches!(s.as_str(), "follow" | "classic" | "modern") {
+                return Err("uiStyleMode must be follow|classic|modern".into());
+            }
+            cfg.ui_style_mode = s;
+            theme_tm::refresh_ui_style_for(&cfg.ui_style_mode);
         }
         "alwaysOnTop" => {
             let b = as_bool().ok_or("alwaysOnTop needs bool")?;
@@ -4934,7 +5036,8 @@ fn print_help() {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -5333,6 +5436,29 @@ mod tests {
     use super::*;
     use crate::telemetry::is_whole_disk;
     use crate::theme_tm::TmPalette;
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCALE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct LocaleTestGuard {
+        _lock: MutexGuard<'static, ()>,
+        prev: String,
+    }
+
+    impl LocaleTestGuard {
+        fn set(loc: &str) -> Self {
+            let lock = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = i18n::active_locale();
+            let _ = i18n::set_active_locale(loc);
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for LocaleTestGuard {
+        fn drop(&mut self) {
+            let _ = i18n::set_active_locale(&self.prev);
+        }
+    }
 
     #[test]
     fn test_whole_disk_filter() {
@@ -5424,14 +5550,17 @@ mod tests {
 
     #[test]
     fn test_render_frame_modern_vs_classic() {
+        let _lg = LocaleTestGuard::set("en");
         use crate::render::render_frame_with;
         use nfua_common_rs::theme::UiStyle;
         let Some(mut text) = TextEngine::new(None) else {
             return;
         };
         let mut icons = IconLoader::new();
-        let mut cfg = TaskMgrConfig::default();
-        cfg.theme_mode = "dark".into();
+        let cfg = TaskMgrConfig {
+            theme_mode: "dark".into(),
+            ..TaskMgrConfig::default()
+        };
         let tel = Telemetry::new();
         let scale = 1.0;
         let (w, h) = (900u32, 600u32);
@@ -5482,23 +5611,113 @@ mod tests {
 
     #[test]
     fn test_modern_end_task_is_accent_pill() {
+        let _lg = LocaleTestGuard::set("en");
         use crate::render::render_frame_with;
         use nfua_common_rs::theme::UiStyle;
         let Some(mut text) = TextEngine::new(None) else {
             return;
         };
         let mut icons = IconLoader::new();
-        let mut cfg = TaskMgrConfig::default();
-        cfg.theme_mode = "dark".into();
+        let cfg = TaskMgrConfig {
+            theme_mode: "dark".into(),
+            ..TaskMgrConfig::default()
+        };
         let tel = Telemetry::new();
         let modern = TmPalette::for_style(false, UiStyle::Modern, "#0078d7");
-        let mut ui = UiState::default();
-        ui.selected_pid = Some(1);
+        let mut ui = UiState {
+            selected_pid: Some(1),
+            ..UiState::default()
+        };
         let mut surf = ShmSurface::new_offscreen(900, 600);
         let hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &modern, 1.0);
         let b = hits.iter().find(|r| matches!(r.target, HitTarget::FooterAction)).expect("End task");
         assert_eq!(px_at(&surf, b.x + 3, b.y + b.h / 2 - 5), modern.tok.accent, "accent fill");
         assert_eq!(px_at(&surf, b.x, b.y), modern.canvas, "pill corner is the footer canvas");
+    }
+
+    #[test]
+    fn test_cozy_warm_and_pastel_modern_colors_propagation() {
+        let _lg = LocaleTestGuard::set("en");
+        use nfua_common_rs::i18n::{t_for, MsgKey};
+        use nfua_common_rs::theme::{contrast_ratio_rgb, UiStyle};
+        use nfua_common_rs::themes_gallery::find_theme;
+
+        for id in ["warm-cream", "latte-linen", "sakura-pastel", "sky-pastel"] {
+            let preset = find_theme(id).expect(id);
+            let overrides = preset.modern_colors_map();
+            let pal = TmPalette::for_style_with_overrides(
+                true,
+                UiStyle::Modern,
+                preset.accent_hex,
+                &overrides,
+            );
+            assert!(pal.modern && pal.light, "{id}: modern light");
+            assert_eq!(pal.canvas, preset.surface_bg, "{id}: canvas");
+            assert_eq!(pal.bg, preset.card_bg, "{id}: card/bg");
+            assert_eq!(pal.text, preset.text_fg, "{id}: text");
+            assert_eq!(pal.grey, preset.muted_fg, "{id}: muted");
+            assert!(
+                contrast_ratio_rgb(pal.text, pal.bg) >= 4.5,
+                "{id}: text contrast"
+            );
+            assert!(
+                contrast_ratio_rgb(pal.blue, pal.bg) >= 3.5,
+                "{id}: accent contrast"
+            );
+
+            // Classic Sharp stays untouched even when modern_colors is present.
+            let classic = TmPalette::for_style_with_overrides(
+                true,
+                UiStyle::Classic,
+                preset.accent_hex,
+                &overrides,
+            );
+            assert!(!classic.modern);
+            assert_eq!(classic.bg, (0xff, 0xff, 0xff));
+
+            // Pinned Dark mode ignores light Cozy/Pastel surface overrides.
+            let pinned_dark = TmPalette::for_style_with_overrides(
+                false,
+                UiStyle::Modern,
+                preset.accent_hex,
+                &overrides,
+            );
+            assert_ne!(pinned_dark.canvas, preset.surface_bg);
+            assert!(pinned_dark.bg.0 < 60 && pinned_dark.bg.1 < 60);
+        }
+
+        // Dark presets (Amber Dusk / Nordic Slate) also propagate cleanly, and pinned Light
+        // rejects dark surface overrides.
+        for id in ["amber-dusk", "nordic-slate"] {
+            let preset = find_theme(id).expect(id);
+            let overrides = preset.modern_colors_map();
+            let pal = TmPalette::for_style_with_overrides(
+                false,
+                UiStyle::Modern,
+                preset.accent_hex,
+                &overrides,
+            );
+            assert!(pal.modern && !pal.light);
+            assert_eq!(pal.canvas, preset.surface_bg, "{id}: dark canvas");
+            assert_eq!(pal.bg, preset.card_bg, "{id}: dark card");
+            assert_eq!(pal.text, preset.text_fg, "{id}: dark text");
+
+            let pinned_light = TmPalette::for_style_with_overrides(
+                true,
+                UiStyle::Modern,
+                preset.accent_hex,
+                &overrides,
+            );
+            assert_eq!(pinned_light.bg, (0xff, 0xff, 0xff));
+        }
+
+        // Verify i18n common button/label English defaults & Ukrainian translations.
+        assert_eq!(t_for("en", MsgKey::Ok), "OK");
+        assert_eq!(t_for("en", MsgKey::Cancel), "Cancel");
+        assert_eq!(t_for("en", MsgKey::Close), "Close");
+        assert_eq!(t_for("en", MsgKey::Refresh), "Refresh");
+        assert_eq!(t_for("en", MsgKey::Properties), "Properties");
+        assert_ne!(t_for("uk", MsgKey::Properties), "Properties");
     }
 
     #[test]
@@ -5529,9 +5748,10 @@ mod tests {
 
     #[test]
     fn test_options_menu_has_all_cpp_entries_and_submenus() {
+        let _lg = LocaleTestGuard::set("en");
         let cfg = TaskMgrConfig::default();
         let items = build_options_menu(&cfg);
-        assert_eq!(items.len(), 15, "Options menu must have 7 flags + 5 submenus + 3 separators");
+        assert_eq!(items.len(), 16, "Options menu must have 7 flags + 6 submenus + 3 separators");
         let labels: Vec<&str> = items
             .iter()
             .filter_map(|it| match it {
@@ -5550,6 +5770,7 @@ mod tests {
                 "Record app history",
                 "Always ask before ending a task",
                 "Theme",
+                "Style",
                 "Font",
                 "Text size",
                 "Network units",
@@ -5626,6 +5847,7 @@ Memory Device
 
     #[test]
     fn test_gpu_slot_switching_swap_reset_and_enabled_menu() {
+        let _lg = LocaleTestGuard::set("en");
         let mut cfg = TaskMgrConfig::default();
         assert_eq!(
             cfg.normalized_gpu_slots(),
@@ -5813,6 +6035,7 @@ Memory Device
 
     #[test]
     fn test_kernel_times_rings_span_30m_and_menubar_items() {
+        let _lg = LocaleTestGuard::set("en");
         use crate::telemetry::{calc_cpu_pcts, parse_proc_stat, StatCpu, RING_CAP};
 
         assert_eq!(RING_CAP, 18_000, "RING_CAP must hold 30 real minutes even at Ultra High 10x (0.1s)");
@@ -5981,8 +6204,8 @@ Memory Device
         // Top-left border pixel must be opaque #9aa89a in ARGB32 BE
         assert_eq!(&px[0..4], &[0xff, 0x9a, 0xa8, 0x9a]);
         // Must contain red bar pixel (#e05030) for the 92% sample!
-        let has_red = px.chunks_exact(4).any(|c| c == [0xff, 0xe0, 0x50, 0x30]);
-        let has_green = px.chunks_exact(4).any(|c| c == [0xff, 0x5f, 0xd6, 0x4a]);
+        let has_red = px.as_chunks::<4>().0.contains(&[0xff, 0xe0, 0x50, 0x30]);
+        let has_green = px.as_chunks::<4>().0.contains(&[0xff, 0x5f, 0xd6, 0x4a]);
         assert!(has_red, "92% CPU bar must render warm red");
         assert!(has_green, "45% CPU bar must render crisp green");
     }
@@ -6085,15 +6308,18 @@ Memory Device
 
     #[test]
     fn test_column_autofit_measures_header_and_visible_cells() {
+        let _lg = LocaleTestGuard::set("en");
         let Some(mut text) = TextEngine::new(None) else {
             return;
         };
         let cfg = TaskMgrConfig::default();
         let mut tel = Telemetry::new();
         tel.sample_sys(true, None);
-        let mut ui = UiState::default();
-        ui.last_vis_rows = 20;
-        ui.last_table_view_w_log = 1043;
+        let mut ui = UiState {
+            last_vis_rows: 20,
+            last_table_view_w_log: 1043,
+            ..UiState::default()
+        };
 
         // Shrink Processes Name column to minimum 40 logical px, then auto-fit -> must expand cleanly
         ui.col_widths.set_col(TableKind::Processes, 0, COL_MIN_LOGICAL, 1043);
@@ -6242,7 +6468,7 @@ Memory Device
             "[Desktop Entry]\nName=Custom Explorer\nExec=/usr/lib/nfua-os/nfua-shell-bin nfua-explorer %U\nIcon=nfua-explorer\n",
         )
         .unwrap();
-        let scanned = crate::telemetry::DesktopRegistry::scan_dirs(&[d.clone()]);
+        let scanned = crate::telemetry::DesktopRegistry::scan_dirs(std::slice::from_ref(&d));
         assert!(scanned.lookup("nfua-shell-bin").is_none());
         assert_eq!(
             crate::telemetry::derive_friendly_name_and_icon(
@@ -6399,11 +6625,13 @@ Memory Device
         let (ty2, th2) = crate::render::scrollbar_thumb(100, 400, 80, 80, 20.0, 100.0);
         assert_eq!(ty2 + th2, 500);
 
-        let mut ui = UiState::default();
-        ui.scroll_track_y = 100;
-        ui.scroll_track_h = 400;
-        ui.last_total_rows = 100;
-        ui.last_vis_rows = 20;
+        let mut ui = UiState {
+            scroll_track_y: 100,
+            scroll_track_h: 400,
+            last_total_rows: 100,
+            last_vis_rows: 20,
+            ..UiState::default()
+        };
         assert!(!begin_scroll_drag(&mut ui, 140)); // grab inside thumb: stays at 0
         assert_eq!(ui.scroll_grab_off, 40);
         assert!(update_scroll_from_y(&mut ui, 460));
@@ -6435,8 +6663,10 @@ Memory Device
 
     #[test]
     fn test_delete_key_only_ends_visible_selection() {
-        let mut ui = UiState::default();
-        ui.selected_pid = Some(4242);
+        let mut ui = UiState {
+            selected_pid: Some(4242),
+            ..UiState::default()
+        };
         for (tab, want) in [
             (MainTab::Processes, true),
             (MainTab::Details, true),
@@ -6512,9 +6742,9 @@ Memory Device
         assert_eq!(tray_tick_interval_ms(true, 1000), 1000);
         assert_eq!(tray_tick_interval_ms(true, 100), 100);
         assert_eq!(tray_tick_interval_ms(true, 500), 500);
-        // Hidden in the tray or minimized: 1 Hz tray meter tick whatever the speed.
-        assert_eq!(tray_tick_interval_ms(false, 100), 1000);
-        assert_eq!(tray_tick_interval_ms(false, 4000), 1000);
+        // Hidden in the tray or minimized: low-wake 2.5s tray meter tick whatever the speed.
+        assert_eq!(tray_tick_interval_ms(false, 100), 2500);
+        assert_eq!(tray_tick_interval_ms(false, 4000), 2500);
         // Only the minimized -> shown edge resumes the full scan + repaint.
         assert!(iconic_restored(true, false));
         assert!(!iconic_restored(false, false));
@@ -6544,5 +6774,160 @@ Memory Device
         assert!(!user_write_blocked_for(private, true, Some(home)), "private test HOME stays writable");
         assert!(user_write_blocked_for(private, true, None), "unknown home: refuse");
         assert!(user_write_blocked_for(private, true, Some(std::path::Path::new("/"))), "root home: refuse");
+    }
+
+    #[test]
+    fn test_uk_i18n_menus_tabs_tooltip_and_layout() {
+        let _lg = LocaleTestGuard::set("uk");
+        use crate::render::{render_frame_with, TAB_NAMES};
+
+        // Top menus keep canonical internal action IDs while translating labels to Ukrainian.
+        let cfg = TaskMgrConfig::default();
+        let ui_def = UiState::default();
+        let file_items = build_top_menu_items(0, &cfg, &ui_def);
+        assert!(matches!(
+            &file_items[0],
+            MenuItem::Action { id, label, .. } if id == "run_new" && label == "Запустити нове завдання"
+        ));
+        assert!(matches!(
+            &file_items[2],
+            MenuItem::Action { id, label, .. } if id == "exit" && label != "Exit"
+        ));
+
+        let opts_items = build_options_menu(&cfg);
+        assert_eq!(opts_items.len(), 16);
+        assert!(matches!(
+            &opts_items[0],
+            MenuItem::Action { id, label, .. } if id == "always_on_top" && label == "Поверх інших вікон"
+        ));
+
+        let view_items = build_top_menu_items(2, &cfg, &ui_def);
+        assert!(view_items.iter().any(|it| matches!(
+            it,
+            MenuItem::Submenu { label, .. } if label != "Graph time span"
+        )));
+
+        let span_items = build_span_items(60, "span_");
+        let span_labels: Vec<&str> = span_items
+            .iter()
+            .filter_map(|it| match it {
+                MenuItem::Action { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            span_labels,
+            vec!["60 секунд", "2 хвилини", "5 хвилин", "15 хвилин", "30 хвилин"]
+        );
+
+        let gpu_unsplit = build_gpu_slot_items(&cfg, 0, true);
+        assert!(gpu_unsplit.iter().any(|it| matches!(
+            it,
+            MenuItem::Action { id, label, .. } if id == "gmetric_dec" && label == "Відео"
+        )));
+
+        // All 7 tabs translate cleanly into Ukrainian.
+        let uk_tabs: Vec<&str> = TAB_NAMES.iter().map(|&n| i18n::tr(n)).collect();
+        assert_eq!(
+            uk_tabs,
+            vec![
+                "Процеси",
+                "Швидкодія",
+                "Журнал програм",
+                "Автозапуск",
+                "Користувачі",
+                "Деталі",
+                "Служби",
+            ]
+        );
+
+        let mut tel = Telemetry::new();
+        tel.sample_sys(true, None);
+        let tip = tray_tooltip(&tel);
+        assert!(tip.contains("Пам'ять") || tip.contains("CPU"), "unexpected tooltip: {tip}");
+
+        // Render every main tab + Performance views + Fewer details at 200% scale in Ukrainian
+        // and verify non-overlapping menu, tab, and footer hit targets.
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = IconLoader::new();
+        let pal = TmPalette::for_mode(false);
+        let scale = 2.0;
+        let mut surf = ShmSurface::new_offscreen(2120, 1400);
+
+        for tab in [
+            MainTab::Processes,
+            MainTab::Performance,
+            MainTab::AppHistory,
+            MainTab::Startup,
+            MainTab::Users,
+            MainTab::Details,
+            MainTab::Services,
+        ] {
+            let mut ui = UiState {
+                tab,
+                selected_pid: Some(1),
+                selected_startup: Some(0),
+                ..UiState::default()
+            };
+            let hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, scale);
+
+            let menu_rects: Vec<&HitRect> = hits
+                .iter()
+                .filter(|r| matches!(r.target, HitTarget::Menu(_)))
+                .collect();
+            assert_eq!(menu_rects.len(), 3);
+            for w in menu_rects.windows(2) {
+                assert!(w[0].x + w[0].w <= w[1].x, "menu overlap on {tab:?}");
+            }
+
+            let tab_rects: Vec<&HitRect> = hits
+                .iter()
+                .filter(|r| matches!(r.target, HitTarget::Tab(_)))
+                .collect();
+            assert_eq!(tab_rects.len(), 7, "all 7 uk tabs should fit at 1060x700@200%");
+            for w in tab_rects.windows(2) {
+                assert!(w[0].x + w[0].w <= w[1].x, "tab overlap on {tab:?}");
+            }
+
+            if let (Some(tog), Some(act)) = (
+                hits.iter().find(|r| matches!(r.target, HitTarget::ToggleFewer)),
+                hits.iter().find(|r| matches!(r.target, HitTarget::FooterAction)),
+            ) {
+                assert!(tog.x + tog.w <= act.x, "footer toggle/action overlap on {tab:?}");
+            }
+        }
+
+        // Verify Performance subpages (Cpu, Memory, Disk, Net, Gpu) render cleanly in Ukrainian.
+        for perf_sel in [
+            PerfItem::Cpu,
+            PerfItem::Memory,
+            PerfItem::Disk(0),
+            PerfItem::Net(0),
+            PerfItem::Gpu(0),
+        ] {
+            let mut ui = UiState {
+                tab: MainTab::Performance,
+                perf_sel,
+                ..UiState::default()
+            };
+            let hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui, &pal, scale);
+            let resmon = hits.iter().find(|r| matches!(r.target, HitTarget::FooterResmon)).unwrap();
+            let span_pill = hits.iter().find(|r| matches!(r.target, HitTarget::FooterSpanPill)).unwrap();
+            let spd_pill = hits.iter().find(|r| matches!(r.target, HitTarget::FooterSpeedPill)).unwrap();
+            assert!(resmon.x + resmon.w <= span_pill.x);
+            assert!(span_pill.x + span_pill.w <= spd_pill.x);
+        }
+
+        // Verify Fewer details compact mode renders cleanly in Ukrainian.
+        let mut ui_fewer = UiState {
+            fewer: true,
+            selected_pid: Some(1),
+            ..UiState::default()
+        };
+        let fewer_hits = render_frame_with(&mut surf, &mut text, &mut icons, &tel, &cfg, &mut ui_fewer, &pal, scale);
+        assert!(fewer_hits.iter().any(|r| matches!(r.target, HitTarget::ToggleFewer)));
+        assert!(fewer_hits.iter().any(|r| matches!(r.target, HitTarget::FooterAction)));
     }
 }

@@ -426,7 +426,7 @@ fn inst_line(l: &str) -> Option<Item> {
         Some(r) => r.split_once("] ").map(|(v, r)| (Some(v.to_string()), r))?,
         None => (None, rest),
     };
-    let inner = &rest.strip_prefix('(')?[..];
+    let inner = rest.strip_prefix('(')?;
     let inner = &inner[..inner.find("])")?];
     let (head, arch) = inner.rsplit_once('[')?;
     let (version, origin) = head.split_once(' ').unwrap_or((head, ""));

@@ -914,3 +914,88 @@ fn test_resilience_corrupt_files_and_live_startup_memcap_switch() {
         .iter()
         .any(|x| x["name"] == "steady_file.txt"));
 }
+
+#[test]
+fn test_power_command_palette_daemon_protocol_and_safety_guards() {
+    let sb = Sandbox::new("power-palette");
+    let _daemon = sb.spawn_daemon();
+    let _ = sb.wait_idle();
+
+    // 1. Instant Unit & Data Converters
+    for (q, expected_val) in [
+        ("64 gb to mib", "61035.15625 MiB"),
+        ("2 tb to gib", "1862.645149 GiB"),
+        ("512 mb to kb", "512000 KB"),
+        ("1000 mbps to mb/s", "125 MB/s"),
+        ("100 km to mi", "62.13711922 mi"),
+        ("72 f to c", "22.22222222 °C"),
+        ("32 c to f", "89.6 °F"),
+        ("10 kg to lb", "22.04622622 lb"),
+        ("180 cm to ft", "5.905511811 ft"),
+        ("240 mph to kmh", "386.24256 km/h"),
+    ] {
+        let r = sb.call(json!({"op": "search", "id": 60, "q": q})).unwrap();
+        assert_eq!(r["best"]["type"], "calc", "{q}: {r}");
+        assert_eq!(r["best"]["value"], expected_val, "{q}: {r}");
+        assert!(!r["best"]["badge"].as_str().unwrap_or("").is_empty(), "{q}");
+    }
+
+    // 2. Live #HEX / rgb(...) Color Swatch Inspector
+    for (q, expected_hex, expected_rgb) in [
+        ("#0078D7", "#0078D7", json!([0, 120, 215])),
+        ("#FAF5EB", "#FAF5EB", json!([250, 245, 235])),
+        ("rgb(0, 120, 215)", "#0078D7", json!([0, 120, 215])),
+    ] {
+        let r = sb.call(json!({"op": "search", "id": 61, "q": q})).unwrap();
+        assert_eq!(r["best"]["type"], "color", "{q}: {r}");
+        assert_eq!(r["best"]["name"], expected_hex, "{q}: {r}");
+        assert_eq!(r["best"]["color_rgb"], expected_rgb, "{q}: {r}");
+        let sub = r["best"]["sub"].as_str().unwrap_or("");
+        assert!(sub.contains("rgb(") && sub.contains("hsl("), "{q}: {sub}");
+    }
+
+    // 3. 1-line OS commands: theme / lang / wallpaper (+ zero Russian)
+    for (q, kind, target) in [
+        ("theme warm cream", "theme", "warm-cream"),
+        ("theme obsidian", "theme", "nfua-obsidian"),
+        ("theme midnight neon", "theme", "midnight-neon"),
+        ("theme sakura", "theme", "sakura-pastel"),
+        ("theme esports", "theme", "esports-stealth"),
+        ("theme classic", "theme", "classic-sharp"),
+        ("lang uk", "lang", "uk"),
+        ("lang en", "lang", "en"),
+        ("lang de", "lang", "de"),
+        ("lang ja", "lang", "ja"),
+        ("wallpaper borealis", "wallpaper", "borealis"),
+        ("wallpaper comets", "wallpaper", "comets"),
+        ("wallpaper rain", "wallpaper", "rain"),
+        ("wallpaper sakura", "wallpaper", "sakura"),
+        ("wallpaper embers", "wallpaper", "embers"),
+        ("wallpaper synthwave", "wallpaper", "synthwave"),
+        ("wallpaper chevron", "wallpaper", "chevron"),
+    ] {
+        let r = sb.call(json!({"op": "search", "id": 62, "q": q})).unwrap();
+        assert_eq!(r["best"]["type"], "command", "{q}: {r}");
+        assert_eq!(r["best"]["cmd_kind"], kind, "{q}: {r}");
+        assert_eq!(r["best"]["cmd_target"], target, "{q}: {r}");
+    }
+
+    let r_ru = sb
+        .call(json!({"op": "search", "id": 63, "q": "lang ru"}))
+        .unwrap();
+    assert!(
+        !collect_items(&r_ru).iter().any(|it| it["type"] == "command"),
+        "Russian locale must never appear: {r_ru}"
+    );
+
+    // 4. power_exec writes cleanly into sandboxed /tmp XDG_CONFIG_HOME (never real ~/.config)
+    let r_exec = sb
+        .call(json!({"op": "power_exec", "id": 64, "kind": "theme", "target": "warm-cream"}))
+        .unwrap();
+    assert_eq!(r_exec["ok"], true);
+    assert_eq!(r_exec["applied"], true);
+    let theme_path = sb.root.join("xdg_cfg/nfua/shell/theme.json");
+    let theme_val: Value =
+        serde_json::from_str(&fs::read_to_string(&theme_path).unwrap()).unwrap();
+    assert_eq!(theme_val["active_preset"], "warm-cream");
+}

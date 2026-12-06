@@ -393,6 +393,16 @@ impl GlobalHotkeyListener {
         }
     }
 
+    /// Inspect a `KeyPress` delivered to an active modal window grab (such as `panel_win`)
+    /// so panel/capture hotkeys (notably `Alt+Z`) still close or toggle cleanly when grabbed.
+    pub fn handle_grabbed_keypress(
+        &mut self,
+        kp: &x11rb::protocol::xproto::KeyPressEvent,
+    ) -> Option<String> {
+        let mods = keybut_to_mods(kp.state);
+        self.match_and_debounce(kp.detail, mods)
+    }
+
     /// Release all passive root grabs cleanly.
     pub fn ungrab_all(&mut self, conn: &RustConnection) {
         let lock_variants = [

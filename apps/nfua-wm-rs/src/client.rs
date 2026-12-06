@@ -4,6 +4,7 @@ use crate::composite::Redirect;
 use crate::ewmh::{Atoms, Ewmh, ALL_DESKTOPS};
 use crate::geom::{Extents, Rect, SizeHints, Strut, MAX_DIM};
 use crate::icon::Icon;
+use crate::organize::TilePlacement;
 use crate::snap::{Place, Zone};
 use crate::stack::Layer;
 use std::sync::Arc;
@@ -224,6 +225,8 @@ pub struct Client {
     pub float: Rect,
     /// Fills this half or quarter instead of the floating geometry.
     pub snap: Option<Zone>,
+    /// Arbitrary layout tile / custom split ratio (superset of `snap`).
+    pub tile: Option<TilePlacement>,
     /// Current outer frame geometry.
     pub outer: Rect,
     pub extents: Extents,
@@ -254,6 +257,10 @@ pub struct Client {
     pub painted: Option<crate::frame::TitleLook>,
     /// Rounded corners of the frame.
     pub rounding: Rounding,
+    /// Damage watch (`ReportLevel::NON_EMPTY`) on a client that has not drawn anything since it was
+    /// mapped; `NONE` once it has. Until then a window without a background shows only the stale
+    /// screen it was mapped over, which the server would carry along with every move.
+    pub unpainted: u32,
 }
 
 /// Rounded-corner state of a frame.
@@ -300,7 +307,12 @@ impl Client {
     /// Neither maximized nor fullscreen nor snapped: `float` is what the user sees.
     pub fn is_normal(&self) -> bool {
         let s = &self.state;
-        !s.fullscreen && !s.max_h && !s.max_v && self.snap.is_none()
+        !s.fullscreen && !s.max_h && !s.max_v && self.snap.is_none() && self.tile.is_none()
+    }
+
+    /// True if currently snapped to a classic zone or arbitrary layout tile.
+    pub fn is_snapped(&self) -> bool {
+        self.snap.is_some() || self.tile.is_some()
     }
 
     pub fn can_snap(&self) -> bool {

@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::modern_ui::{self, ModernTokens};
 use nfua_common_rs::scrollbar::{HScrollbar, VScrollbar};
@@ -245,14 +246,15 @@ impl Viewer {
     }
 
     pub fn window_title(&self) -> String {
+        let app_title = i18n::tr("PDF Viewer");
         let Some(doc) = &self.doc else {
-            return "PDF Viewer".to_string();
+            return app_title.to_string();
         };
         let file = file_label(&doc.path);
         if doc.info.title.is_empty() || doc.info.title == file {
-            format!("{file} - PDF Viewer")
+            format!("{file} - {app_title}")
         } else {
-            format!("{} ({file}) - PDF Viewer", doc.info.title)
+            format!("{} ({file}) - {app_title}", doc.info.title)
         }
     }
 
@@ -493,11 +495,13 @@ impl Viewer {
             if page != self.page && w as f32 * h as f32 > pdf::MAX_PREFETCH_PX {
                 continue;
             }
+            let (uw, uh) = pdf::page_px(self.page_pt_unrotated(page), dpi);
             jobs.push(RenderJob {
                 generation,
                 page,
                 rotation: self.rotation,
-                dpi_centi: (dpi * 100.0).round() as u32,
+                width_px: uw.max(1) as u32,
+                height_px: uh.max(1) as u32,
             });
         }
         self.renderer.request(jobs, self.invert);
@@ -570,7 +574,8 @@ impl Viewer {
                 match result {
                     Ok(hits) => {
                         // First match on the visible page or after it, else wrap to the start.
-                        self.find.index = hits.iter().position(|m| m.page >= self.page).unwrap_or(0);
+                        let idx = hits.partition_point(|m| m.page < self.page);
+                        self.find.index = if idx < hits.len() { idx } else { 0 };
                         self.find.hits = hits;
                         self.show_match();
                     }
@@ -770,6 +775,7 @@ impl Viewer {
         self.find.error = None;
         self.find.pending = false;
         if self.find.query.trim().is_empty() {
+            self.search_serial.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return;
         }
         if let Some(doc) = &self.doc {
@@ -869,12 +875,21 @@ impl Viewer {
         } else if self.find.query.trim().is_empty() {
             String::new()
         } else if self.find.pending {
-            "Searching…".to_string()
+            i18n::tr("Searching…").to_string()
         } else if let Some(m) = self.find.hits.get(self.find.index) {
             let page = m.page;
-            format!("Match {}/{} (p.{page})", self.find.index + 1, self.find.hits.len())
+            if i18n::current_locale() == "en" {
+                format!("Match {}/{} (p.{page})", self.find.index + 1, self.find.hits.len())
+            } else {
+                format!(
+                    "{}/{} ({} {page})",
+                    self.find.index + 1,
+                    self.find.hits.len(),
+                    i18n::tr("Page")
+                )
+            }
         } else {
-            "No matches".to_string()
+            i18n::tr("No matches").to_string()
         }
     }
 
@@ -1336,7 +1351,9 @@ impl Viewer {
         } else {
             ((255, 200, 0), (255, 120, 0))
         };
-        for i in 0..self.find.hits.len() {
+        let first = self.find.hits.partition_point(|m| m.page < self.page);
+        let after = first + self.find.hits[first..].partition_point(|m| m.page == self.page);
+        for i in first..after {
             let is_current = i == self.find.index;
             for r in self.match_rects(i) {
                 let x0 = r.x.max(vp.x);
@@ -1364,15 +1381,18 @@ impl Viewer {
         let top = vp.y + (vp.h - icon.h as i32 - 2 * line) / 2;
         surf.blit_icon(cx - icon.w as i32 / 2, top, &icon);
 
-        let opening = self
-            .opening
-            .as_ref()
-            .map(|p| format!("Opening {}…", file_label(p)));
+        let opening = self.opening.as_ref().map(|p| {
+            if i18n::current_locale() == "en" {
+                format!("Opening {}…", file_label(p))
+            } else {
+                format!("{} {}", i18n::tr("Loading..."), file_label(p))
+            }
+        });
         let (message, color) = match (opening, &self.error) {
             (Some(m), _) => (m, self.tok.muted),
             (None, Some(e)) => (e.clone(), self.tok.danger),
             (None, None) => (
-                "Drop a PDF here or click Open (Ctrl+O)".to_string(),
+                i18n::tr("Drop a PDF here or click Open (Ctrl+O)").to_string(),
                 self.tok.text,
             ),
         };
@@ -1426,28 +1446,42 @@ impl Viewer {
         };
         let plain = |action: Action, label: &str| Some((action, label.to_string(), label.to_string()));
         let mut items = vec![
-            plain(Action::Open, "Open"),
+            plain(Action::Open, i18n::tr("Open")),
             None,
-            plain(Action::Prev, "Prev"),
+            plain(Action::Prev, i18n::tr("Prev")),
             Some((Action::PageField, page_label, format!("{count}| / {count}"))),
-            plain(Action::Next, "Next"),
+            plain(Action::Next, i18n::tr("Next")),
             None,
             plain(Action::ZoomOut, "−"),
             Some((Action::ZoomReset, zoom, "400%".to_string())),
             plain(Action::ZoomIn, "+"),
-            plain(Action::FitWidth, if level == 0 { "Fit Width" } else { "Width" }),
-            plain(Action::FitPage, if level == 0 { "Fit Page" } else { "Page" }),
+            plain(
+                Action::FitWidth,
+                if level == 0 {
+                    i18n::tr("Fit Width")
+                } else {
+                    i18n::tr("Width")
+                },
+            ),
+            plain(
+                Action::FitPage,
+                if level == 0 {
+                    i18n::tr("Fit Page")
+                } else {
+                    i18n::tr("Page")
+                },
+            ),
             None,
         ];
         if level < 2 {
-            items.push(plain(Action::Rotate, "Rotate"));
+            items.push(plain(Action::Rotate, i18n::tr("Rotate")));
         }
         if level < 3 {
-            items.push(plain(Action::Invert, "Invert"));
+            items.push(plain(Action::Invert, i18n::tr("Invert")));
         }
-        items.push(plain(Action::Find, "Find"));
+        items.push(plain(Action::Find, i18n::tr("Find")));
         if level < 2 {
-            items.push(plain(Action::Print, "Print"));
+            items.push(plain(Action::Print, i18n::tr("Print")));
         }
         items
     }
@@ -1546,8 +1580,8 @@ impl Viewer {
         let mut right = bar.x + bar.w - pad;
         for (action, label) in [
             (Action::FindClose, "×"),
-            (Action::FindNext, "Next"),
-            (Action::FindPrev, "Prev"),
+            (Action::FindNext, i18n::tr("Next")),
+            (Action::FindPrev, i18n::tr("Prev")),
         ] {
             let bw = (self.label_width(label) + 2 * self.px(8.0)).max(btn_h);
             right -= bw;
@@ -1586,7 +1620,14 @@ impl Viewer {
             h: btn_h,
         };
         if self.find.query.is_empty() && !focused {
-            self.draw_text_at(surf, input.x, input, "Find in document", FONT_PX, muted);
+            self.draw_text_at(
+                surf,
+                input.x,
+                input,
+                i18n::tr("Find in document"),
+                FONT_PX,
+                muted,
+            );
         } else {
             // Keep the end of a long query, with the caret, in view.
             let selected = focused && self.find.replace_on_type;
@@ -1641,7 +1682,8 @@ impl Viewer {
 
 fn file_label(path: &Path) -> String {
     path.file_name()
-        .map(|n| n.to_string_lossy().chars().filter(|c| !c.is_control()).collect())
+        .map(|n| pdf::sanitize_pdf_label(&n.to_string_lossy(), pdf::MAX_TITLE_CHARS))
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "PDF".to_string())
 }
 
@@ -1699,7 +1741,7 @@ fn blit_page(surf: &mut ShmSurface, pix: &Pixmap, area: Area, clip: Area) {
             let from = (x0 - area.x) as usize * 4;
             row.copy_from_slice(&src[from..from + row.len()]);
         } else {
-            for (d, &c) in row.chunks_exact_mut(4).zip(&columns) {
+            for (d, &c) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
                 d.copy_from_slice(&src[c..c + 4]);
             }
         }

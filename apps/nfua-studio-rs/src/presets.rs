@@ -9,7 +9,7 @@ use crate::packs;
 use crate::store::{self, format_date_today, format_timestamp_now, SHORT};
 use crate::userlayer::{self, ChoiceEntry};
 use crate::zipio;
-use nfua_common_rs::config;
+use nfua_common_rs::{config, i18n};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::theme as shell_theme;
 use serde_json::{json, Map, Value};
@@ -195,6 +195,10 @@ pub fn part_title(pid: &str) -> String {
     }
 }
 
+pub fn tr_part_title(pid: &str) -> String {
+    i18n::tr_dyn(&part_title(pid)).into_owned()
+}
+
 pub fn value_text(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
@@ -208,12 +212,12 @@ pub fn value_text(v: &Value) -> String {
 pub fn show_value(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
-        Value::Bool(b) => if *b { "on" } else { "off" }.into(),
+        Value::Bool(b) => i18n::tr(if *b { "On" } else { "Off" }).into(),
         Value::Object(o) if o.contains_key("source") => {
             let src = o.get("source").and_then(Value::as_str).unwrap_or("");
             match o.get("tint").and_then(Value::as_bool) {
-                Some(true) => format!("{src}  (recoloured)"),
-                Some(false) => format!("{src}  (own colours)"),
+                Some(true) => format!("{src}  ({})", i18n::tr_dyn("recoloured")),
+                Some(false) => format!("{src}  ({})", i18n::tr_dyn("own colours")),
                 None => src.to_string(),
             }
         }

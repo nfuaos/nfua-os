@@ -42,7 +42,7 @@ x11rb::atom_manager! {
         _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN, _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_ABOVE, _NET_WM_STATE_BELOW,
         _NET_WM_STATE_FOCUSED, _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER,
-        _NFUA_SHELL_POPUP,
+        _NFUA_SHELL_POPUP, _NFUA_WM_SNAP_RECT,
     }
 }
 
@@ -111,12 +111,15 @@ impl Lab {
         let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("nfua-wm-it-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        for d in ["home", "config/nfua/shell", "cache", "run"] {
+        for d in ["home", "config/nfua/shell", "config/nfua/wm", "cache", "run"] {
             fs::create_dir_all(dir.join(d)).unwrap();
         }
         fs::set_permissions(dir.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(dir.join("config/nfua/shell/theme.json"), r##"{"apps":"dark","shell":"dark"}"##).unwrap();
         fs::write(dir.join("config/nfua/shell/fonts.json"), r#"{"smoothing":"off"}"#).unwrap();
+        // Default non-physics integration tests to immediate geometry/opacity; physics tests
+        // opt back in explicitly via `Lab::with` or `lab.frames_config`.
+        fs::write(dir.join("config/nfua/wm/config.json"), r#"{"window_physics":"off"}"#).unwrap();
         // Stand-in for the Shut Down box that Alt+F4 on the desktop starts: it only writes down its call.
         let stand_in = dir.join("shutdown-dialog.sh");
         let log = dir.join("shutdown-dialog.log");
@@ -170,7 +173,10 @@ impl Lab {
     }
 
     /// Settings for the next window manager.
-    fn configure(&self, config: Value) {
+    fn configure(&self, mut config: Value) {
+        if let Some(obj) = config.as_object_mut() {
+            obj.entry("window_physics").or_insert_with(|| serde_json::json!("off"));
+        }
         fs::create_dir_all(self.dir.join("config/nfua/wm")).unwrap();
         fs::write(self.dir.join("config/nfua/wm/config.json"), config.to_string()).unwrap();
     }
@@ -636,6 +642,81 @@ fn types_and_motif_hints_decide_decorations() {
     assert_eq!(lab.extents(w), [2, 2, 62, 2]);
 }
 
+/// Colour of the striped desktop at row `y`: a different colour every 4 rows, so any vertical
+/// shift of its picture shows.
+fn stripe(y: i32) -> u32 {
+    let band = (y / 4) as u32;
+    0x01_00_00 * (band % 251) + 0x00_01_00 * (band * 7 % 253) + 0x40
+}
+
+/// A game window maps without a background (`BackPixmap::NONE`) and, before it has drawn anything,
+/// drops its decorations (`_MOTIF_WM_HINTS`): its client moves up inside the frame by the title bar
+/// height. The server copies the window's contents along with every move, and the contents of a
+/// window that never drew are only the stale screen it was mapped over: copied 62 px up, the whole
+/// desktop under it jumps up by one title bar, with a ghost band of the old picture at the bottom.
+#[test]
+fn unpainted_window_losing_its_title_bar_does_not_shift_the_screen() {
+    let lab = Lab::new("stale-shift");
+    let c = &lab.conn;
+    let a = &lab.a;
+    // Striped desktop, painted once.
+    let desk = lab.typed(a._NET_WM_WINDOW_TYPE_DESKTOP, 0, 0, 3840, 2160);
+    lab.map_managed(desk);
+    let gc = c.generate_id().unwrap();
+    c.create_gc(gc, desk, &CreateGCAux::new()).unwrap();
+    for y in (0..2160).step_by(4) {
+        c.change_gc(gc, &ChangeGCAux::new().foreground(stripe(y))).unwrap();
+        c.poly_fill_rectangle(desk, gc, &[Rectangle { x: 0, y: y as i16, width: 3840, height: 4 }]).unwrap();
+    }
+    lab.settle();
+    assert_eq!(lab.pixel(800, 500), stripe(500));
+
+    let motif = |win: Window, deco: u32| {
+        let m = a._MOTIF_WM_HINTS;
+        c.change_property32(PropMode::REPLACE, win, m, m, &[2, 0, deco, 0, 0]).unwrap();
+        lab.settle();
+    };
+    let bare_window = |x: i16, y: i16| {
+        let win = c.generate_id().unwrap();
+        c.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT, win, lab.root, x, y, 1600, 1000, 0,
+            WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new().background_pixmap(x11rb::NONE).event_mask(EventMask::STRUCTURE_NOTIFY),
+        )
+        .unwrap();
+        lab.user_position(win, x.into(), y.into());
+        win
+    };
+
+    // The game: decorated at first, borderless right after the map, before its first frame.
+    let game = bare_window(0, 0);
+    lab.map_managed(game);
+    assert_eq!(lab.inner(game), (2, 62, 1600, 1000));
+    motif(game, 0);
+    assert_eq!(lab.inner(game), (0, 0, 1600, 1000));
+    for y in [100, 300, 500, 900] {
+        let p = lab.pixel(800, y);
+        assert_ne!(p, stripe(y + 62), "row {y} shows the desktop from 62 rows lower: the screen jumped up");
+        assert!(p == 0 || p == stripe(y), "row {y}: neither black nor the desktop in place: {p:06x}");
+    }
+    // No ghost of the old picture at the bottom edge either.
+    let p = lab.pixel(800, 980);
+    assert!(p == 0 || p == stripe(980), "bottom band: {p:06x}");
+
+    // A window that has drawn keeps its picture through the same change: no flash, no blanking.
+    let app = bare_window(2000, 300);
+    lab.map_managed(app);
+    let red = c.generate_id().unwrap();
+    c.create_gc(red, app, &CreateGCAux::new().foreground(0xd0_20_20)).unwrap();
+    c.poly_fill_rectangle(app, red, &[Rectangle { x: 0, y: 0, width: 1600, height: 1000 }]).unwrap();
+    lab.settle();
+    motif(app, 0);
+    assert_eq!(lab.inner(app), (2000, 300, 1600, 1000));
+    assert_eq!(lab.pixel(2800, 800), 0xd0_20_20, "the drawn picture moved along");
+    motif(app, 1);
+    assert_eq!(lab.pixel(2800, 800), 0xd0_20_20, "and back");
+}
+
 #[test]
 fn override_redirect_windows_are_left_alone_and_stay_on_top() {
     let lab = Lab::new("override");
@@ -866,6 +947,74 @@ fn unplaced_windows_are_centred_cascaded_and_fitted() {
     lab.map_managed(dialog);
     let d = lab.outer(dialog);
     assert_eq!((d.0 + d.2 / 2, d.1 + d.3 / 2), (x + w / 2, y + h / 2), "dialog centred on its parent");
+}
+
+#[test]
+fn same_program_windows_cascade_instead_of_stacking_on_one_spot() {
+    let mut lab = Lab::bare("same-spot");
+    lab.configure(serde_json::json!({ "window_memory": true }));
+    // The program was last closed at (400, 300): frame origin plus client size.
+    let saved = serde_json::json!({ "windows": { "cascade-probe": { "x": 400, "y": 300, "w": 900, "h": 600, "used": 1 } } });
+    fs::write(lab.dir.join("config/nfua/wm/window-memory.json"), saved.to_string()).unwrap();
+    lab.start_wm(&[]);
+    lab.dock();
+    let area = lab.workarea();
+    let (ax, ay, aw, ah) = (area[0] as i32, area[1] as i32, area[2] as i32, area[3] as i32);
+    let classed = |class: &str, x: i16, y: i16| {
+        let win = lab.raw_window(x, y, 900, 600);
+        let wm_class = format!("{class}\0{class}\0");
+        lab.conn
+            .change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, wm_class.as_bytes())
+            .unwrap();
+        lab.title(win, "Untitled");
+        win
+    };
+    let check = |what: &str, wins: &[Window], first: (i32, i32)| {
+        let spots: Vec<(i32, i32)> = wins.iter().map(|&w| lab.outer(w)).map(|(x, y, ..)| (x, y)).collect();
+        assert_eq!(spots[0], first, "{what}: the first window opens exactly where asked");
+        for (i, &w) in wins.iter().enumerate() {
+            let (x, y, w, h) = lab.outer(w);
+            assert!(x >= ax && y >= ay && x + w <= ax + aw && y + h <= ay + ah, "{what} #{i} inside the workarea");
+        }
+        for (i, a) in spots.iter().enumerate() {
+            for b in &spots[i + 1..] {
+                assert!((a.0 - b.0).abs() > 32 || (a.1 - b.1).abs() > 32, "{what}: {a:?} and {b:?} overlap: {spots:?}");
+            }
+        }
+        for pair in spots.windows(2) {
+            assert!(pair[1].0 > pair[0].0 && pair[1].1 > pair[0].1, "{what}: steps down-right: {spots:?}");
+        }
+    };
+
+    // Window memory: all five instances recall the same spot.
+    let remembered: Vec<Window> = (0..5).map(|_| classed("cascade-probe", 0, 0)).collect();
+    for &w in &remembered {
+        lab.map_managed(w);
+    }
+    check("remembered", &remembered, (400, 300));
+
+    // A program that places itself (USPosition) at its own saved spot, five at once.
+    let placed: Vec<Window> = (0..5)
+        .map(|_| {
+            let w = classed("self-placer", 1600, 900);
+            lab.user_position(w, 1600, 900);
+            w
+        })
+        .collect();
+    for &w in &placed {
+        lab.map(w);
+    }
+    until("all five to be managed", || placed.iter().all(|w| lab.client_list().contains(w)));
+    lab.settle();
+    check("self-placed", &placed, (1600, 900));
+
+    // A closed window frees its spot for the next one.
+    lab.conn.destroy_window(placed[0]).unwrap();
+    until("the first to go", || !lab.client_list().contains(&placed[0]));
+    let again = classed("self-placer", 1600, 900);
+    lab.user_position(again, 1600, 900);
+    lab.map_managed(again);
+    assert_eq!((lab.outer(again).0, lab.outer(again).1), (1600, 900), "the freed spot is reused");
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1877,4 +2026,235 @@ fn vertical_stretch_on_top_and_bottom_edge_resize() {
     let (dx, dy, dw, _dh) = lab.outer(dec);
     lab.drag((dx + dw / 2, dy), (dx + dw / 2, 0));
     assert_eq!(lab.outer(dec), (dx, wy, dw, wh), "decorated top-edge resize stretches vertically");
+}
+
+impl Lab {
+    fn title_point(&self, win: Window) -> (i32, i32) {
+        let (x, y, w, _) = self.outer(win);
+        (x + w / 2, y + 14)
+    }
+
+    fn csd(&self, x: i16, y: i16, w: u16, h: u16) -> Window {
+        let win = self.raw_window(x, y, w, h);
+        self.user_position(win, x.into(), y.into());
+        self.conn
+            .change_property32(PropMode::REPLACE, win, self.a._MOTIF_WM_HINTS, self.a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0])
+            .unwrap();
+        self.map_managed(win);
+        win
+    }
+}
+
+#[test]
+fn snap_assist_ipc_and_glued_seam_resize_work_end_to_end() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    let lab = Lab::new("snap_glue");
+    let sock_path = lab.dir.join("run").join(format!("nfua-alttab{}.sock", lab.display));
+    let listener = UnixListener::bind(&sock_path).expect("bind mock alttab sock");
+    listener.set_nonblocking(true).unwrap();
+
+    let (wx, wy, ww, wh) = (0, 0, 3840, 2160);
+    let w1 = lab.normal(200, 200, 900, 600);
+    let w2 = lab.normal(1400, 300, 820, 540);
+    let orig_w1 = lab.outer(w1);
+    let orig_w2 = lab.outer(w2);
+
+    // 1. Drag w1 to the left screen edge -> snaps Left and notifies Snap Assist for Right half.
+    let t = lab.title_point(w1);
+    lab.drag(t, (0, 600));
+    assert_eq!(lab.outer(w1), (wx, wy, ww / 2, wh), "w1 snapped to left half");
+
+    let mut msg = String::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok((mut s, _)) = listener.accept() {
+            s.set_nonblocking(false).unwrap();
+            let _ = s.read_to_string(&mut msg);
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        msg,
+        format!("snap_rect {w1} {} {wy} {} {wh} 5000 0 10000 10000 1 1\n", ww / 2, ww / 2),
+        "Snap Assist must receive exact free right-half tile"
+    );
+
+    // 2. Simulate Snap Assist placing w2 into the right half via _NFUA_WM_SNAP_RECT.
+    lab.message(w2, lab.a._NFUA_WM_SNAP_RECT, [5000, 0, 10000, 10000, (1 << 8) | 1]);
+    lab.settle();
+    assert_eq!(lab.outer(w2), (ww / 2, wy, ww / 2, wh), "w2 glued to right half");
+
+    // 3. Glued seam resize: drag w1's right border +240px right -> BOTH w1 and w2 resize in lockstep!
+    let seam_x = lab.outer(w1).0 + lab.outer(w1).2 - 2;
+    lab.drag((seam_x, 900), (seam_x + 240, 900));
+    let o1 = lab.outer(w1);
+    let o2 = lab.outer(w2);
+    assert_eq!(o1.0 + o1.2, o2.0, "zero gap along glued seam after drag");
+    assert!((o1.2 - (ww / 2 + 240)).abs() <= 4, "w1 grew along seam: {o1:?}");
+    assert!((o2.2 - (ww / 2 - 240)).abs() <= 4, "w2 shrank in lockstep: {o2:?}");
+
+    // 4. Dragging w1 away restores its original pre-snap width (preserved across seam resize!).
+    let t1 = lab.title_point(w1);
+    lab.drag(t1, (1600, 900));
+    assert_eq!(lab.outer(w1).2, orig_w1.2, "w1 restores original width");
+    let t2 = lab.title_point(w2);
+    lab.drag(t2, (1600, 1000));
+    assert_eq!(lab.outer(w2).2, orig_w2.2, "w2 restores original width");
+}
+
+#[test]
+fn top_snap_bar_drops_into_67_33_layout_and_notifies_snap_assist() {
+    use nfua_wm_rs::geom::Rect;
+    use nfua_wm_rs::organize::{top_bar_geometry, LayoutId};
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    let lab = Lab::with("top_bar", serde_json::json!({"snap_bar": true}));
+    let sock_path = lab.dir.join("run").join(format!("nfua-alttab{}.sock", lab.display));
+    let listener = UnixListener::bind(&sock_path).expect("bind mock alttab sock");
+    listener.set_nonblocking(true).unwrap();
+
+    let w1 = lab.normal(300, 400, 900, 600);
+    let _w2 = lab.normal(1400, 400, 800, 500);
+
+    // Target the 67/33 layout card's slot 0 inside the Top Snap Bar at the Xvfb's detected scale.
+    let scale = nfua_common_rs::shm_surface::detect_scale_strict(Some(&lab.conn), 0).max(1.0);
+    let mon = Rect::new(0, 0, 3840, 2160);
+    let bar = top_bar_geometry(mon, scale);
+    let slot0 = bar
+        .slots
+        .iter()
+        .find(|s| s.layout == LayoutId::Focus67 && s.slot == 0)
+        .expect("Focus67 slot 0");
+    let drop_x = bar.bounds.x + slot0.rect.x + slot0.rect.w / 2;
+    let drop_y = bar.bounds.y + slot0.rect.y + slot0.rect.h / 2;
+
+    // Drag w1 to top-center trigger strip first, then down onto Focus67 slot 0 and release.
+    let start = lab.title_point(w1);
+    lab.pointer(start.0, start.1);
+    lab.button(1, true);
+    for i in 1..=6 {
+        let px = start.0 + (1920 - start.0) * i / 6;
+        let py = start.1 + (4 - start.1) * i / 6;
+        lab.pointer(px, py);
+    }
+    lab.settle();
+    lab.pointer(drop_x, drop_y);
+    lab.settle();
+    lab.button(1, false);
+    lab.settle();
+
+    let o1 = lab.outer(w1);
+    let want_w = (3840 * 6667) / 10000;
+    assert_eq!(o1, (0, 0, want_w, 2160), "w1 snapped to 67% focus left slot");
+
+    let mut msg = String::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok((mut s, _)) = listener.accept() {
+            s.set_nonblocking(false).unwrap();
+            let _ = s.read_to_string(&mut msg);
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    assert!(
+        msg.contains("6667 0 10000 10000 2 1"),
+        "Snap Assist must offer the 33% right complement of Focus67: got {msg:?}"
+    );
+}
+
+#[test]
+fn super_z_layout_flyout_snaps_frameless_csd_window_into_three_columns() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    let lab = Lab::with("flyout_kbd", serde_json::json!({"key_bindings": true}));
+    let sock_path = lab.dir.join("run").join(format!("nfua-alttab{}.sock", lab.display));
+    let listener = UnixListener::bind(&sock_path).expect("bind mock alttab sock");
+    listener.set_nonblocking(true).unwrap();
+
+    // Frameless CSD window (like a modern browser or editor) + second window for Snap Assist.
+    let csd = lab.csd(500, 300, 1000, 600);
+    let _other = lab.normal(1700, 300, 800, 500);
+    lab.message(csd, lab.a._NET_ACTIVE_WINDOW, [2, 0, 0, 0, 0]);
+    lab.settle();
+
+    // Press Super+Z -> press '3' (ThreeCol card, slot 0) -> press Return!
+    const XK_SUPER_L: u32 = 0xffeb;
+    const XK_Z: u32 = 0x7a;
+    const XK_3: u32 = 0x33;
+    const XK_RETURN: u32 = 0xff0d;
+    lab.key(XK_SUPER_L, true);
+    lab.key(XK_Z, true);
+    lab.key(XK_Z, false);
+    lab.key(XK_SUPER_L, false);
+    lab.settle();
+    lab.key(XK_3, true);
+    lab.key(XK_3, false);
+    lab.settle();
+    lab.key(XK_RETURN, true);
+    lab.key(XK_RETURN, false);
+    lab.settle();
+
+    let want_w = (3840 * 3333) / 10000;
+    assert_eq!(lab.outer(csd), (0, 0, want_w, 2160), "CSD window snapped to ThreeCol slot 0 via Super+Z");
+
+    let mut msg = String::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok((mut s, _)) = listener.accept() {
+            s.set_nonblocking(false).unwrap();
+            let _ = s.read_to_string(&mut msg);
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    assert!(
+        msg.contains("3333 0 6667 10000 4 1"),
+        "Snap Assist must offer column 2 of ThreeCol: got {msg:?}"
+    );
+}
+
+#[test]
+fn shift_drag_power_zones_drops_into_middle_column_and_spans_with_ctrl() {
+    let lab = Lab::with("shift_zones", serde_json::json!({"zone_preset": "three_col", "snap_gap_px": 0}));
+    let w1 = lab.normal(200, 300, 900, 600);
+    const XK_SHIFT_L: u32 = 0xffe1;
+    const XK_CONTROL_L: u32 = 0xffe3;
+
+    // 1. Shift+Drag over middle column (x = 1920) -> snaps to 3333..6667.
+    let start = lab.title_point(w1);
+    lab.pointer(start.0, start.1);
+    lab.button(1, true);
+    lab.key(XK_SHIFT_L, true);
+    lab.pointer(1920, 900);
+    lab.settle();
+    lab.button(1, false);
+    lab.key(XK_SHIFT_L, false);
+    lab.settle();
+
+    let x0 = (3840 * 3333) / 10000;
+    let x1 = (3840 * 6667) / 10000;
+    assert_eq!(lab.outer(w1), (x0, 0, x1 - x0, 2160), "Shift+Drag snapped into middle column");
+
+    // 2. Shift+Ctrl+Drag from column 1 across column 2 -> spans 0..6667 (two thirds)!
+    let start2 = lab.title_point(w1);
+    lab.pointer(start2.0, start2.1);
+    lab.button(1, true);
+    lab.key(XK_SHIFT_L, true);
+    lab.pointer(400, 900);
+    lab.settle();
+    lab.key(XK_CONTROL_L, true);
+    lab.pointer(1920, 900);
+    lab.settle();
+    lab.button(1, false);
+    lab.key(XK_CONTROL_L, false);
+    lab.key(XK_SHIFT_L, false);
+    lab.settle();
+
+    assert_eq!(lab.outer(w1), (0, 0, x1, 2160), "Shift+Ctrl+Drag spanned columns 1+2");
 }

@@ -368,7 +368,7 @@ fn test_actioncenter_dbus_actions_xtest_panel_shm_drop_and_raii_ungrab() {
     assert_eq!(st_v["toasts"].as_array().unwrap().len(), 0);
     let invoked = st_v["invoked"].as_array().unwrap();
     assert!(
-        invoked.iter().any(|x| x[0] == Value::from(nid1) && x[1] == Value::from("stop")),
+        invoked.iter().any(|x| x[0] == nid1 && x[1] == "stop"),
         "expected ActionInvoked({nid1}, 'stop'), got {invoked:?}"
     );
 
@@ -583,7 +583,7 @@ fn test_actioncenter_panel_xtest_widgets_and_cli_contract() {
     let xroot = xconn.setup().roots[xscr].root;
 
     let get_stats = || -> Value {
-        let AskResult::Reply(s) = ipc::ask(&env.sock(), "STATS", Duration::from_secs(1)).into() else {
+        let AskResult::Reply(s) = ipc::ask(&env.sock(), "STATS", Duration::from_secs(1)) else {
             panic!("STATS failed");
         };
         serde_json::from_str(&s).unwrap()

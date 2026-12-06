@@ -268,28 +268,26 @@ pub fn primary_monitor<C: Connection>(
         .map(|r| r.output)
         .unwrap_or(x11rb::NONE);
     if primary_out != x11rb::NONE {
-        if let Ok(info) = conn
+        if let Ok(Ok(info)) = conn
             .randr_get_output_info(primary_out, CURRENT_TIME)
-            .and_then(|c| Ok(c.reply()))
+            .map(|c| c.reply())
         {
-            if let Ok(info) = info {
-                let name = String::from_utf8_lossy(&info.name).into_owned();
-                if info.crtc != x11rb::NONE {
-                    if let Ok(Ok(crtc)) = conn
-                        .randr_get_crtc_info(info.crtc, CURRENT_TIME)
-                        .map(|c| c.reply())
-                    {
-                        if crtc.width > 0 && crtc.height > 0 {
-                            return (
-                                Rect {
-                                    x: i32::from(crtc.x),
-                                    y: i32::from(crtc.y),
-                                    width: i32::from(crtc.width),
-                                    height: i32::from(crtc.height),
-                                },
-                                Some(name),
-                            );
-                        }
+            let name = String::from_utf8_lossy(&info.name).into_owned();
+            if info.crtc != x11rb::NONE {
+                if let Ok(Ok(crtc)) = conn
+                    .randr_get_crtc_info(info.crtc, CURRENT_TIME)
+                    .map(|c| c.reply())
+                {
+                    if crtc.width > 0 && crtc.height > 0 {
+                        return (
+                            Rect {
+                                x: i32::from(crtc.x),
+                                y: i32::from(crtc.y),
+                                width: i32::from(crtc.width),
+                                height: i32::from(crtc.height),
+                            },
+                            Some(name),
+                        );
                     }
                 }
             }

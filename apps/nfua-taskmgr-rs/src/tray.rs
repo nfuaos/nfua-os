@@ -10,6 +10,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
 use zbus::blocking::Connection as BusConn;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
@@ -94,6 +95,9 @@ struct TrayShared {
     dirty_tip: bool,
 }
 
+type TrayPixmapEntry = (i32, i32, Vec<u8>);
+type TrayToolTip = (String, Vec<TrayPixmapEntry>, String, String);
+
 struct SniObject {
     shared: Arc<Mutex<TrayShared>>,
     tx: mpsc::Sender<TrayEvent>,
@@ -124,7 +128,7 @@ impl SniObject {
 
     #[zbus(property)]
     fn title(&self) -> String {
-        "Task Manager".into()
+        i18n::tr("Task Manager").into()
     }
 
     #[zbus(property)]
@@ -181,12 +185,12 @@ impl SniObject {
     }
 
     #[zbus(property)]
-    fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
+    fn tool_tip(&self) -> TrayToolTip {
         let tip = self
             .shared
             .lock()
             .map(|g| g.tooltip.clone())
-            .unwrap_or_else(|_| "Task Manager".into());
+            .unwrap_or_else(|_| i18n::tr("Task Manager").into());
         (String::new(), Vec::new(), tip, String::new())
     }
 

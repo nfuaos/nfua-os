@@ -151,10 +151,11 @@ pub fn font_roles_file() -> PathBuf {
 /// Validate and normalize `#rrggbb` hex colour string.
 pub fn parse_hex(s: &str) -> Option<String> {
     let trimmed = s.trim();
-    if trimmed.len() == 7 && trimmed.starts_with('#') {
-        if u32::from_str_radix(&trimmed[1..], 16).is_ok() {
-            return Some(trimmed.to_ascii_lowercase());
-        }
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && u32::from_str_radix(&trimmed[1..], 16).is_ok()
+    {
+        return Some(trimmed.to_ascii_lowercase());
     }
     None
 }
@@ -189,7 +190,8 @@ pub fn mix_hex(a: &str, b: &str, t: f64) -> String {
     format!("#{:02x}{:02x}{:02x}", mix(r1, r2), mix(g1, g2), mix(b1, b2))
 }
 
-fn relative_luminance(rgb: (u8, u8, u8)) -> f64 {
+/// WCAG 2.1 relative luminance (`0.0..=1.0`) for an sRGB `(r, g, b)` triple.
+pub fn relative_luminance_rgb(rgb: (u8, u8, u8)) -> f64 {
     let lin = |c: u8| {
         let x = f64::from(c) / 255.0;
         if x <= 0.03928 {
@@ -203,8 +205,8 @@ fn relative_luminance(rgb: (u8, u8, u8)) -> f64 {
 
 /// WCAG contrast ratio between two RGB triples (`1.0..=21.0`).
 pub fn contrast_ratio_rgb(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
-    let la = relative_luminance(a);
-    let lb = relative_luminance(b);
+    let la = relative_luminance_rgb(a);
+    let lb = relative_luminance_rgb(b);
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
 }
@@ -225,7 +227,7 @@ pub fn ensure_visible_on_bg(fg: (u8, u8, u8), bg: (u8, u8, u8), min_ratio: f64) 
     if contrast_ratio_rgb(fg, bg) >= min_ratio {
         return fg;
     }
-    let bg_dark = relative_luminance(bg) < 0.2;
+    let bg_dark = relative_luminance_rgb(bg) < 0.2;
     let max_ch = fg.0.max(fg.1).max(fg.2);
     let min_ch = fg.0.min(fg.1).min(fg.2);
     let chroma = max_ch.saturating_sub(min_ch);
@@ -377,10 +379,7 @@ pub fn read_smoothing_from(path: &Path, default: FontSmoothing) -> FontSmoothing
 
 /// Inspect `~/.config/fontconfig/fonts.conf` for an explicit `<edit mode="assign" name="antialias">`.
 fn fontconfig_antialias_fallback() -> Option<FontSmoothing> {
-    let fc = paths::xdg_base(paths::XdgKind::Config)
-        .join("fontconfig")
-        .join("fonts.conf");
-    let text = fs::read_to_string(fc).ok()?;
+    let text = fs::read_to_string(fontconfig_file()).ok()?;
     // Find last occurrence of name="antialias" followed by <bool>false|true</bool>.
     let mut found = None;
     let mut rest = text.as_str();
@@ -419,6 +418,124 @@ pub fn font_smoothing() -> FontSmoothing {
         return s;
     }
     fontconfig_antialias_fallback().unwrap_or(FontSmoothing::On)
+}
+
+/// Path to the user's Fontconfig file (`~/.config/fontconfig/fonts.conf`).
+pub fn fontconfig_file() -> PathBuf {
+    paths::xdg_base(paths::XdgKind::Config)
+        .join("fontconfig")
+        .join("fonts.conf")
+}
+
+const FONTCONFIG_MARK: &str = "Written by NFUA OS";
+
+/// Fontconfig XML that every toolkit (GTK, Qt, browsers, game launchers) reads for smoothing.
+pub fn fontconfig_xml(on: bool) -> String {
+    let (aa, style, rgba) = if on {
+        ("true", "hintslight", "rgb")
+    } else {
+        ("false", "hintfull", "none")
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<!-- {FONTCONFIG_MARK} (Smooth edges of screen fonts). Changes here are replaced on the next switch. -->
+<fontconfig>
+  <match target="font">
+    <edit mode="assign" name="antialias"><bool>{aa}</bool></edit>
+    <edit mode="assign" name="hinting"><bool>true</bool></edit>
+    <edit mode="assign" name="hintstyle"><const>{style}</const></edit>
+    <edit mode="assign" name="rgba"><const>{rgba}</const></edit>
+  </match>
+</fontconfig>
+"#
+    )
+}
+
+/// `Xft.*` resources matching [`fontconfig_xml`] for `xrdb -merge`.
+pub fn xft_resources(on: bool) -> String {
+    let (aa, style, rgba) = if on {
+        (1, "hintslight", "rgb")
+    } else {
+        (0, "hintfull", "none")
+    };
+    format!("Xft.antialias: {aa}\nXft.hinting: 1\nXft.hintstyle: {style}\nXft.rgba: {rgba}\n")
+}
+
+/// Ask running shell daemons to re-read their settings (best effort, never blocks, never fails).
+/// Skipped inside test harnesses and without an X display.
+pub fn reload_shell_daemons(daemons: &[&str]) {
+    if paths::in_test() || env::var("DISPLAY").map(|d| d.is_empty()).unwrap_or(true) {
+        return;
+    }
+    for d in daemons {
+        let mut cmd = std::process::Command::new(d);
+        cmd.arg("--reload")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let _ = paths::spawn_reaped(&mut cmd);
+    }
+}
+
+fn merge_xft_resources(on: bool) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new("xrdb")
+        .arg("-merge")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(xft_resources(on).as_bytes());
+    }
+    let _ = std::thread::Builder::new()
+        .name("nfua-xrdb-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+/// Switch font smoothing for the whole session: `fonts.json`, the user's Fontconfig file, the X
+/// resources and the running shell. No external helper is needed.
+pub fn apply_font_smoothing(on: bool) -> Result<(), String> {
+    apply_font_smoothing_in(on, &fonts_file(), &fontconfig_file(), true)
+}
+
+/// [`apply_font_smoothing`] with explicit files. `run_xrdb` (ignored inside test harnesses and
+/// without `$DISPLAY`) also merges the `Xft.*` resources and asks the shell daemons to reload.
+pub fn apply_font_smoothing_in(
+    on: bool,
+    fonts_json: &Path,
+    fontconfig_file: &Path,
+    run_xrdb: bool,
+) -> Result<(), String> {
+    let mut patch = Map::new();
+    patch.insert(
+        "smoothing".into(),
+        json!(if on { FontSmoothing::On } else { FontSmoothing::Off }.as_str()),
+    );
+    config::merge_write(fonts_json, &patch, &[], true)
+        .map_err(|e| format!("write font smoothing: {e}"))?;
+    // A hand-written file is kept once as `fonts.conf.bak` before NFUA OS takes it over.
+    if let Ok(old) = fs::read_to_string(fontconfig_file) {
+        let bak = PathBuf::from(format!("{}.bak", fontconfig_file.display()));
+        if !old.contains(FONTCONFIG_MARK) && !bak.exists() {
+            let _ = fs::write(&bak, old);
+        }
+    }
+    config::atomic_write_text(fontconfig_file, &fontconfig_xml(on))
+        .map_err(|e| format!("{}: {e}", fontconfig_file.display()))?;
+    let display = env::var("DISPLAY").map(|d| !d.is_empty()).unwrap_or(false);
+    if run_xrdb && display && !paths::in_test() {
+        merge_xft_resources(on);
+        reload_shell_daemons(&["nfua-wm", "nfua-taskbar", "nfua-desktop"]);
+    }
+    Ok(())
 }
 
 /// Read the current effective `ThemeSnapshot` honouring env pins and config files.
@@ -695,5 +812,54 @@ mod tests {
         assert_eq!(contrast_ink((0xff, 0xd7, 0x00)), (16, 16, 16));
         // Deep red #e81123 -> white ink
         assert_eq!(contrast_ink((0xe8, 0x11, 0x23)), (255, 255, 255));
+    }
+
+    #[test]
+    fn test_apply_font_smoothing_writes_json_and_fontconfig() {
+        let fonts = temp_file("fonts.json");
+        let fc = fonts.parent().unwrap().join("fontconfig").join("fonts.conf");
+        fs::write(&fonts, r#"{"ui_size": 9, "hinting": "slight"}"#).unwrap();
+        fs::create_dir_all(fc.parent().unwrap()).unwrap();
+        fs::write(&fc, "<fontconfig><!-- mine --></fontconfig>").unwrap();
+
+        apply_font_smoothing_in(true, &fonts, &fc, false).unwrap();
+        assert_eq!(read_smoothing_from(&fonts, FontSmoothing::Off), FontSmoothing::On);
+        let m = config::read(&fonts);
+        assert_eq!(m.get("ui_size"), Some(&json!(9)));
+        assert_eq!(m.get("hinting"), Some(&json!("slight")));
+        let xml = fs::read_to_string(&fc).unwrap();
+        assert!(xml.starts_with("<?xml version=\"1.0\""));
+        assert!(xml.contains("<!DOCTYPE fontconfig"));
+        assert!(xml.contains(r#"name="antialias"><bool>true</bool>"#));
+        assert!(xml.contains(r#"name="hinting"><bool>true</bool>"#));
+        assert!(xml.contains("<const>hintslight</const>"));
+        assert!(xml.contains("<const>rgb</const>"));
+        assert_eq!(xml.matches("<fontconfig>").count(), 1);
+        assert_eq!(xml.matches("</fontconfig>").count(), 1);
+        assert_eq!(xml.matches("<edit ").count(), xml.matches("</edit>").count());
+
+        apply_font_smoothing_in(false, &fonts, &fc, false).unwrap();
+        assert_eq!(read_smoothing_from(&fonts, FontSmoothing::On), FontSmoothing::Off);
+        assert_eq!(config::read(&fonts).get("ui_size"), Some(&json!(9)));
+        let xml = fs::read_to_string(&fc).unwrap();
+        assert!(xml.contains(r#"name="antialias"><bool>false</bool>"#));
+        assert!(xml.contains("<const>hintfull</const>"));
+        assert!(xml.contains("<const>none</const>"));
+        assert!(!xml.contains("hintslight"));
+        // The hand-written file was kept once and never overwritten by our own output.
+        let bak = fs::read_to_string(fc.with_file_name("fonts.conf.bak")).unwrap();
+        assert_eq!(bak, "<fontconfig><!-- mine --></fontconfig>");
+    }
+
+    #[test]
+    fn test_xft_resources_match_fontconfig() {
+        assert_eq!(
+            xft_resources(true),
+            "Xft.antialias: 1\nXft.hinting: 1\nXft.hintstyle: hintslight\nXft.rgba: rgb\n"
+        );
+        assert_eq!(
+            xft_resources(false),
+            "Xft.antialias: 0\nXft.hinting: 1\nXft.hintstyle: hintfull\nXft.rgba: none\n"
+        );
     }
 }

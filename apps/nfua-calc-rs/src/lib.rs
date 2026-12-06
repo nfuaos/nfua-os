@@ -23,6 +23,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::shm_surface::{self, detect_scale_strict, PhysicalKeys, ShmSurface};
@@ -33,7 +34,7 @@ use serde_json::{json, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     AtomEnum, BackPixmap, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux,
-    EventMask, Gravity, KeyButMask, PropMode, WindowClass,
+    EventMask, Gravity, PropMode, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -282,6 +283,7 @@ fn idle_poll_timeout(flash_until: Option<Instant>, no_inotify: bool, short_poll:
 }
 
 fn run_gui(opts: LaunchOpts) -> i32 {
+    let mut locale_sig = i18n::reload_active_locale();
     let t0 = Instant::now();
     shm_surface::configure_glibc_allocator();
     unsafe {
@@ -337,7 +339,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
     let scr_w = screen.width_in_pixels as i32;
     let scr_h = screen.height_in_pixels as i32;
     let scale = if let Ok(s) = env::var("NFUA_CALC_SCALE") {
-        s.parse::<f32>().ok().filter(|&v| v >= 1.0 && v <= 4.0)
+        s.parse::<f32>().ok().filter(|&v| (1.0..=4.0).contains(&v))
             .unwrap_or_else(|| detect_scale_strict(Some(&conn), screen_num))
     } else {
         detect_scale_strict(Some(&conn), screen_num)
@@ -453,7 +455,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
         &aux,
     );
     let _ = conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0));
-    set_window_title(&conn, win, &atoms, "Calculator");
+    set_window_title(&conn, win, &atoms, i18n::tr("Calculator"));
     set_wm_class(&conn, win, "nfua-calc", "nfua-calc");
     set_window_icon(&conn, win, &atoms);
     let _ = conn.change_property32(
@@ -526,12 +528,13 @@ fn run_gui(opts: LaunchOpts) -> i32 {
 
     let theme_path = theme::theme_file();
     let fonts_path = theme::fonts_file();
+    let locale_path = i18n::locale_file();
     let mut theme_sig = config::signature(&theme_path);
     let mut fonts_sig = config::signature(&fonts_path);
     let mut last_sig_check = Instant::now();
-    // inotify on theme.json / fonts.json: zero idle wakeups. Without inotify fall back to a
+    // inotify on theme.json / fonts.json / locale.json: zero idle wakeups. Without inotify fall back to a
     // 300 ms signature poll.
-    let mut file_watcher = FileWatcher::new(&[theme_path.clone(), fonts_path.clone()]).ok();
+    let mut file_watcher = FileWatcher::new(&[theme_path.clone(), fonts_path.clone(), locale_path]).ok();
     let mut sig_dirty = false;
     // The rates thread writes one byte to `rates_wake_tx` after sending its result.
     let (rates_wake_rx, rates_wake_tx) = match UnixStream::pair() {
@@ -655,6 +658,12 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                     FontSmoothing::Off => TextMode::HardPixel,
                     FontSmoothing::On => TextMode::Smooth,
                 });
+                need_redraw = true;
+            }
+            let nl = i18n::reload_active_locale();
+            if nl != locale_sig {
+                locale_sig = nl;
+                set_window_title(&conn, win, &atoms, i18n::tr("Calculator"));
                 need_redraw = true;
             }
         }
@@ -1393,7 +1402,7 @@ fn run_gui(opts: LaunchOpts) -> i32 {
                     need_redraw = true;
                 }
                 Event::KeyPress(kp) => {
-                    let key = decode_key(&conn, &pkeys, kp.detail, KeyButMask::from(kp.state));
+                    let key = decode_key(&conn, &pkeys, kp.detail, kp.state);
                     // Currency picker search typing
                     if let PopupKind::CurPicker(which) = st.popup {
                         if key.keysym == XK_ESCAPE {
@@ -1949,10 +1958,12 @@ fn map_page_key(mode: &str, k: &x11_util::CalcKey) -> Option<String> {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("nfua-calc-rs 0.1.0");
@@ -2068,7 +2079,7 @@ fn __nfua_orig_main() {
             "--scientific" => mode = Some("scientific".into()),
             "--programmer" => mode = Some("programmer".into()),
             "--theme" if i + 1 < args.len() => {
-                theme_override = Some(args[i + 1].to_ascii_lowercase() != "light");
+                theme_override = Some(!args[i + 1].eq_ignore_ascii_case("light"));
                 i += 1;
             }
             "--shot" if i + 1 < args.len() => {
@@ -2796,5 +2807,126 @@ mod tests {
         assert_eq!(std::io::Read::read(&mut wake_rx, &mut b).unwrap(), 1);
         assert_eq!(rx.try_recv().unwrap().unwrap_err(), "unsupported rates URL");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_themes_warm_cream_pastels_and_toggle_maintain_wcag_and_no_specular() {
+        use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
+        use nfua_common_rs::theme::contrast_ratio_rgb;
+        use nfua_common_rs::themes_gallery::{all_themes, find_theme};
+
+        for preset in all_themes() {
+            let full = preset.modern_colors_map();
+            let mut legacy = full.clone();
+            legacy.remove("key_num");
+            legacy.remove("key_op");
+
+            for (kind, ov) in [("full", &full), ("legacy", &legacy)] {
+                let mut tok = ModernTokens::for_palette(
+                    preset.modern_palette_id(),
+                    !preset.dark_mode,
+                    preset.accent_hex,
+                );
+                tok.apply_overrides(ov);
+                let pal = crate::ui::Palette::from_tokens(tok);
+
+                assert!(
+                    contrast_ratio_rgb(pal.tok.text, pal.tok.key_num) >= 4.5,
+                    "{} {kind} text/key_num",
+                    preset.id
+                );
+                assert!(
+                    contrast_ratio_rgb(pal.tok.text, pal.tok.key_op) >= 4.5,
+                    "{} {kind} text/key_op",
+                    preset.id
+                );
+                assert!(
+                    contrast_ratio_rgb(pal.tok.text, pal.num_hover) >= 4.5,
+                    "{} {kind} text/num_hover",
+                    preset.id
+                );
+                assert!(
+                    contrast_ratio_rgb(pal.tok.text, pal.num_press) >= 4.5,
+                    "{} {kind} text/num_press",
+                    preset.id
+                );
+                assert!(
+                    contrast_ratio_rgb(pal.tok.text, pal.op_hover) >= 4.5,
+                    "{} {kind} text/op_hover",
+                    preset.id
+                );
+                assert!(
+                    contrast_ratio_rgb(pal.accent_light, pal.tok.accent_soft) >= 4.5,
+                    "{} {kind} accent_light/accent_soft",
+                    preset.id
+                );
+                assert!(
+                    contrast_ratio_rgb(pal.accent_light, pal.tok.card) >= 4.5,
+                    "{} {kind} accent_light/card",
+                    preset.id
+                );
+                assert!(
+                    contrast_ratio_rgb(pal.tok.accent_ink, pal.eq_hover) >= 3.5,
+                    "{} {kind} accent_ink/eq_hover",
+                    preset.id
+                );
+            }
+        }
+
+        // Toggle dark while Warm Cream modern_colors is active -> no light-on-dark button smear
+        let warm = find_theme("warm-cream").unwrap();
+        let warm_map = warm.modern_colors_map();
+        let mut dark_tok =
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, warm.accent_hex);
+        dark_tok.apply_overrides(&warm_map);
+        let dark_pal = crate::ui::Palette::from_tokens(dark_tok);
+        assert!(!dark_pal.tok.is_light);
+        assert!(contrast_ratio_rgb(dark_pal.tok.text, dark_pal.tok.key_num) >= 12.0);
+        assert!(contrast_ratio_rgb(dark_pal.tok.text, dark_pal.tok.key_op) >= 12.0);
+
+        // Render Standard calculator at 200% scale under dark palette & verify key "7" has no specular shelf
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let scale = 2.0f32;
+        let w = px(360.0, scale) as u32;
+        let h = px(560.0, scale) as u32;
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        let mut st = AppState::from_settings(&CalcSettings::default(), true);
+        let hits = render(&mut surf, &mut text, &mut st, scale);
+        let key7 = hits
+            .iter()
+            .find(|hr| hr.key_id.as_deref() == Some("7"))
+            .expect("key 7 hit");
+        // 3 px inside top of key 7 should match key_num (not a brighter horizontal specular bar)
+        let bw = 2;
+        let px_at = |x: i32, y: i32| -> (u8, u8, u8) {
+            let i = ((y as usize) * (surf.width() as usize) + x as usize) * 4;
+            let b = surf.pixels();
+            (b[i + 2], b[i + 1], b[i])
+        };
+        let center_top_y = key7.y + bw + 1;
+        let sample_top = px_at(key7.x + key7.w / 2, center_top_y);
+        let sample_below = px_at(key7.x + key7.w / 2, center_top_y + 4);
+        assert_eq!(sample_top, sample_below, "dark digit button has no top grey specular shelf");
+    }
+
+    fn test_locale_guard(lang: &str) -> std::sync::MutexGuard<'static, ()> {
+        static LOCALE_MTX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCALE_MTX.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = nfua_common_rs::i18n::set_active_locale(lang);
+        guard
+    }
+
+    #[test]
+    fn test_i18n_uk_calc_homonyms_and_labels() {
+        let _lg = test_locale_guard("uk");
+        assert_eq!(crate::ui::category_label("Volume"), "Об'єм");
+        assert_eq!(crate::ui::category_label("Power"), "Потужність");
+        assert_eq!(crate::ui::category_label("Length"), "Довжина");
+        assert_eq!(i18n::tr("Calculator"), "Калькулятор");
+        assert_eq!(i18n::tr("Currency"), "Валюта");
+        assert_eq!(i18n::tr(crate::engine::currency_name("USD")), "Сполучені Штати — долар");
+        let _ = i18n::set_active_locale("en");
     }
 }

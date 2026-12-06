@@ -59,12 +59,11 @@ fn pci_dev(
     root: &Path,
     parents: &[&str],
     slot: &str,
-    vendor: &str,
-    device: &str,
-    cls: &str,
+    ids: (&str, &str, &str),
     control: Option<&str>,
     runtime: Option<&str>,
 ) -> PathBuf {
+    let (vendor, device, cls) = ids;
     let mut d = root.join("sys/devices/pci0000:00");
     for p in parents {
         d.push(p);
@@ -96,7 +95,7 @@ fn pci_dev(
 }
 
 fn mk_bridge(root: &Path, slot: &str, control: &str, vendor: &str, device: &str) {
-    pci_dev(root, &[], slot, vendor, device, "0x060400", Some(control), Some("active"));
+    pci_dev(root, &[], slot, (vendor, device, "0x060400"), Some(control), Some("active"));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -115,7 +114,7 @@ fn mk_card(
     runtime: &str,
     dev_nodes: bool,
 ) -> PathBuf {
-    let d = pci_dev(root, parents, slot, vendor, device, "0x030000", Some("auto"), Some(runtime));
+    let d = pci_dev(root, parents, slot, (vendor, device, "0x030000"), Some("auto"), Some(runtime));
     w(&d.join("uevent"), &format!("DRIVER={driver}\nPCI_SLOT_NAME={slot}"));
     w(&d.join("boot_vga"), if boot_vga { "1" } else { "0" });
     let drv = root.join("sys/bus/pci/drivers").join(driver);
@@ -673,7 +672,7 @@ fn write_zoneinfo(root: &Path) {
 #[test]
 fn test_distro_formula_full_hard_rule_regdom_and_refusals() {
     let gib: u64 = 1 << 30;
-    assert_eq!(distro_mode::min_free_kib(1 * gib), 65536);
+    assert_eq!(distro_mode::min_free_kib(gib), 65536);
     assert_eq!(distro_mode::min_free_kib(4 * gib), 65536);
     assert_eq!(distro_mode::min_free_kib(16 * gib), 167772);
     assert_eq!(distro_mode::min_free_kib(64 * gib), 671089);
@@ -1015,7 +1014,7 @@ fn test_firstboot_fingerprint_conditions_and_aud20_reconcile() {
 
     // Stock gpu-manager.service with !nogpumanager in cmdline: switched off, nothing runs.
     let r2 = td.path().join("fb-cmdline");
-    pci_dev(&r2, &[], "0000:2b:00.0", "0x10de", "0x2782", "0x030000", Some("on"), Some("active"));
+    pci_dev(&r2, &[], "0000:2b:00.0", ("0x10de", "0x2782", "0x030000"), Some("on"), Some("active"));
     w(&r2.join("usr/lib/systemd/system/gpu-manager.service"), "[Unit]\nConditionKernelCommandLine=!nogpumanager\nConditionPathExists=/etc/missing");
     fs::create_dir_all(r2.join("etc/systemd/system/display-manager.service.wants")).unwrap();
     symlink("/usr/lib/systemd/system/gpu-manager.service", r2.join("etc/systemd/system/display-manager.service.wants/gpu-manager.service")).unwrap();
@@ -1123,4 +1122,48 @@ fn test_corrupt_records_and_empty_args_do_not_panic() {
     let (rc, _, err) = run_cli(&[], &env, Some(1000));
     assert_eq!(rc, 2);
     assert!(err.starts_with("usage:"));
+}
+
+#[test]
+fn test_prime_run_supports_mesa_and_firstboot_reconciles_mesa_hybrid() {
+    let prime = std::str::from_utf8(plan::PRIME_RUN_BYTES).unwrap();
+    assert!(prime.contains("DRI_PRIME=1"), "prime-run must support Intel+AMD Mesa offload");
+    assert!(prime.contains("__NV_PRIME_RENDER_OFFLOAD=1"), "prime-run must keep NVIDIA offload");
+
+    // Mesa hybrid laptop (i915 + amdgpu) with same PCI fingerprint across boots:
+    // plugging a monitor into amdgpu moves AutoAddGPU-off out, unplugging restores it!
+    let td = TempDir::new("mesa-reconcile");
+    let r = td.path().join("fb-mesa");
+    mk_common(&r);
+    mk_card(&r, 0, &[], "0000:00:02.0", "0x8086", "0x46a6", "i915", true, 128, &["eDP-1"], &["eDP-1"], "active", true);
+    mk_bridge(&r, "0000:00:01.0", "on", "0x8086", "0x0151");
+    mk_card(&r, 1, &["0000:00:01.0"], "0000:01:00.0", "0x1002", "0x6660", "amdgpu", false, 129, &["HDMI-A-1"], &[], "suspended", true);
+
+    let marked = "# nfua-hwsetup, hybrid GPU sleep.\nSection \"ServerFlags\"\n    Option \"AutoAddGPU\" \"off\"\nEndSection";
+    let xconf = r.join("etc/X11/xorg.conf.d/31-nfua-hybrid-gpu-sleep.conf");
+    let bk = r.join("var/backups/nfua-hwsetup/xconf-before-nvidia.conf");
+    w(&xconf, marked);
+    let env = EnvMap::new();
+
+    // First boot: no active dGPU output -> xconf stays in place, fingerprint recorded.
+    assert_eq!(firstboot::main_firstboot(Some(&r.to_string_lossy()), &env, &mut |_| {}), 0);
+    assert!(xconf.is_file());
+    assert!(!bk.exists());
+
+    // Plug external monitor onto amdgpu -> dGPU wakes active + HDMI-A-1 connected, SAME PCI fingerprint!
+    let dev1 = r.join("sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0");
+    w(&dev1.join("power/runtime_status"), "active");
+    w(&r.join("sys/class/drm/card1-HDMI-A-1/status"), "connected");
+    w(&r.join("sys/class/drm/card1-HDMI-A-1/enabled"), "enabled");
+    assert_eq!(firstboot::main_firstboot(Some(&r.to_string_lossy()), &env, &mut |_| {}), 0);
+    assert!(!xconf.exists(), "must reconcile xconf on Mesa hybrid even when PCI fingerprint unchanged");
+    assert!(bk.is_file());
+
+    // Unplug monitor -> dGPU goes back to suspended with no outputs -> xconf restored with same fingerprint!
+    w(&r.join("sys/class/drm/card1-HDMI-A-1/status"), "disconnected");
+    w(&r.join("sys/class/drm/card1-HDMI-A-1/enabled"), "disabled");
+    w(&dev1.join("power/runtime_status"), "suspended");
+    assert_eq!(firstboot::main_firstboot(Some(&r.to_string_lossy()), &env, &mut |_| {}), 0);
+    assert!(xconf.is_file(), "must restore xconf when Mesa dGPU output disconnects");
+    assert!(!bk.exists());
 }

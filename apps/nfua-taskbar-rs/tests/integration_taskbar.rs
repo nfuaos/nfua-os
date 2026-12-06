@@ -326,7 +326,15 @@ fn test_taskbar_r13_strut_edges_modern_center_and_logo_state() {
     let get_val: Value = serde_json::from_slice(&get_out.stdout).unwrap();
     assert_eq!(get_val.as_str(), Some("bottom"));
 
-    // 2. Classic Normal exact Python Beta 1.3 geometry at 200% HiDPI (3840x2160)
+    // 2. Fresh-install default alignment is centered; switching to left matches exact Classic Normal 200% HiDPI geometry (3840x2160)
+    let g_def: Value = serde_json::from_str(&fs::read_to_string(env.geom()).unwrap()).unwrap();
+    assert_eq!(g_def["alignment"], "center");
+    assert!(env
+        .base_cmd(tb_bin)
+        .args(["--set", "alignment", "left"])
+        .status()
+        .unwrap()
+        .success());
     let g0: Value = serde_json::from_str(&fs::read_to_string(env.geom()).unwrap()).unwrap();
     assert_eq!(g0["rect"], serde_json::json!([0, 2080, 3840, 80]));
     assert_eq!(g0["parts"]["start"], serde_json::json!([0, 2080, 100, 80]));

@@ -86,6 +86,31 @@ pub fn ensure_backup() -> Result<String, String> {
     Ok(p.to_string_lossy().into_owned())
 }
 
+pub fn check_cad_xfconf_change(path: &str, value: Option<&str>) -> Result<(), String> {
+    if nfua_common_rs::session::cad_rebind_allowed() {
+        return Ok(());
+    }
+    let (is_cmd, accel) = if let Some(rest) = path.strip_prefix("/commands/custom/") {
+        (true, rest)
+    } else if let Some(rest) = path.strip_prefix("/xfwm4/custom/") {
+        (false, rest)
+    } else {
+        return Ok(());
+    };
+    if accel == "override" || accel.ends_with("/startup-notify") {
+        return Ok(());
+    }
+    if !nfua_session_rs::hotkeys::Accel::parse(accel).is_ok_and(|a| a.is_security_chord()) {
+        return Ok(());
+    }
+    match value {
+        None => Err(crate::plan::cad_notice()),
+        Some(v) if is_cmd && nfua_session_rs::hotkeys::is_security_command(v) => Ok(()),
+        Some("") if !is_cmd => Ok(()),
+        Some(_) => Err(crate::plan::cad_notice()),
+    }
+}
+
 pub fn read_profile(path: &Path) -> Result<Value, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let d: Value =
@@ -109,14 +134,14 @@ pub fn read_profile(path: &Path) -> Result<Value, String> {
                 path.display()
             ));
         }
-        let ok_val = v
+        let Some(val) = v
             .as_object()
             .and_then(|o| o.get("value"))
             .and_then(Value::as_str)
-            .is_some();
-        if !ok_val {
+        else {
             return Err(format!("{}: bad value for {p}", path.display()));
-        }
+        };
+        check_cad_xfconf_change(p, Some(val)).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     if let Some(rmap) = obj.get("xkb").and_then(|x| x.get("remaps")).and_then(Value::as_object) {
         for (k, v) in rmap {
@@ -147,12 +172,14 @@ pub fn ops_for_profile(prof: &Value) -> Result<Vec<Value>, String> {
     let mut to_remove: Vec<&String> = mine.iter().filter(|p| !want.contains_key(*p)).collect();
     to_remove.sort_by(|a, b| b.matches('/').count().cmp(&a.matches('/').count()).then_with(|| a.cmp(b)));
     for p in to_remove {
+        check_cad_xfconf_change(p, None)?;
         ops.push(json!({"kind": "xfconf", "path": p, "type": store::prop_type(p), "after": Value::Null}));
     }
     let mut to_set: Vec<(&String, &Value)> = want.iter().collect();
     to_set.sort_by(|a, b| a.0.matches('/').count().cmp(&b.0.matches('/').count()).then_with(|| a.0.cmp(b.0)));
     for (p, v) in to_set {
         let val = v.get("value").and_then(Value::as_str).unwrap_or("");
+        check_cad_xfconf_change(p, Some(val))?;
         if now.get(p).map(String::as_str) != Some(val) {
             let typ = v
                 .get("type")
@@ -403,9 +430,6 @@ pub fn ops_restore_all(result: &CollectResult) -> Vec<Value> {
             .filter(|p| p.starts_with(&prefix) && p.as_str() != over)
             .collect();
         cur.sort_by(|a, b| b.matches('/').count().cmp(&a.matches('/').count()).then_with(|| a.cmp(b)));
-        for p in cur {
-            ops.push(json!({"kind": "xfconf", "path": p, "type": store::prop_type(p), "after": Value::Null}));
-        }
         let droot = format!("/{g}/default");
         let dprefix = format!("{droot}/");
         let mut defs: Vec<(&String, &String)> = result
@@ -414,6 +438,18 @@ pub fn ops_restore_all(result: &CollectResult) -> Vec<Value> {
             .filter(|(p, _)| p.starts_with(&dprefix))
             .collect();
         defs.sort_by(|a, b| a.0.matches('/').count().cmp(&b.0.matches('/').count()).then_with(|| a.0.cmp(b.0)));
+        let restored_paths: BTreeSet<String> = defs
+            .iter()
+            .map(|(p, _)| format!("{root}{}", &p[droot.len()..]))
+            .collect();
+        for p in cur {
+            if restored_paths.contains(p)
+                && check_cad_xfconf_change(p, None).is_err()
+            {
+                continue;
+            }
+            ops.push(json!({"kind": "xfconf", "path": p, "type": store::prop_type(p), "after": Value::Null}));
+        }
         for (p, v) in defs {
             let dst = format!("{root}{}", &p[droot.len()..]);
             ops.push(json!({"kind": "xfconf", "path": dst, "type": store::prop_type(&dst), "after": v}));
@@ -443,7 +479,9 @@ fn do_op(op: &Value) -> Result<Value, String> {
                 "before".into(),
                 before.map(Value::String).unwrap_or(Value::Null),
             );
-            match out.get("after").and_then(Value::as_str) {
+            let after_val = out.get("after").and_then(Value::as_str);
+            check_cad_xfconf_change(&path, after_val)?;
+            match after_val {
                 None => store::xf_remove(&path)?,
                 Some(val) => {
                     let typ = out.get("type").and_then(Value::as_str);
@@ -542,8 +580,7 @@ pub fn undo(entry_id: Option<u64>) -> Result<Value, ApplyError> {
     let target = match entry_id {
         None => journal::effective(&es)
             .into_iter()
-            .filter(|x| x.get("partial_undo_of").is_none())
-            .last()
+            .rfind(|x| x.get("partial_undo_of").is_none())
             .ok_or_else(|| ApplyError::Other("nothing to undo".into()))?,
         Some(id) => {
             let e = es

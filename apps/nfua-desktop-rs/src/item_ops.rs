@@ -7,6 +7,7 @@ use std::env;
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,6 +16,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 
@@ -146,33 +148,94 @@ pub fn make_executable(path: &Path) -> Result<(), String> {
     fs::set_permissions(path, perms).map_err(|e| e.to_string())
 }
 
+const DESKTOP_TRUSTED_XATTR: &[u8] = b"user.xdg.desktop.trusted\0";
+
+fn has_desktop_trusted_marker(path: &Path) -> bool {
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut buf = [0u8; 16];
+    let n = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            DESKTOP_TRUSTED_XATTR.as_ptr().cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n <= 0 {
+        return false;
+    }
+    let val = String::from_utf8_lossy(&buf[..n as usize]);
+    matches!(val.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+}
+
+/// True if `path` is a `.desktop` launcher outside trusted system/user application directories
+/// and lacking both an executable permission bit and trusted marker.
+pub fn is_untrusted_desktop_file(path: &Path) -> bool {
+    let is_desktop = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
+    if !is_desktop {
+        return false;
+    }
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let home = paths::home_dir();
+    let trusted_dirs = [
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        home.join(".local/share/applications"),
+    ];
+    let in_trusted = trusted_dirs.iter().any(|d| resolved.starts_with(d));
+    let trusted = in_trusted || is_executable(path) || has_desktop_trusted_marker(path);
+    !trusted
+}
+
+/// Mark a `.desktop` launcher trusted (`chmod +x` plus trusted xattr marker when supported).
+pub fn trust_desktop_file(path: &Path) -> Result<(), String> {
+    make_executable(path)?;
+    if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
+        unsafe {
+            let _ = libc::setxattr(
+                c_path.as_ptr(),
+                DESKTOP_TRUSTED_XATTR.as_ptr().cast(),
+                b"true".as_ptr().cast(),
+                4,
+                0,
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn type_name(name: &str, is_dir: bool) -> String {
     if is_dir {
-        return "File folder".into();
+        return i18n::tr("File folder").into();
     }
     let ext = ext_of(name);
     match ext.as_str() {
-        "" => "File".into(),
-        "desktop" => "Application Shortcut".into(),
-        "png" => "PNG Image".into(),
-        "jpg" | "jpeg" | "jfif" => "JPEG Image".into(),
-        "webp" => "WebP Image".into(),
-        "bmp" => "BMP Image".into(),
-        "gif" => "GIF Image".into(),
-        "svg" => "SVG Image".into(),
-        "txt" => "Text Document".into(),
-        "md" => "Markdown Document".into(),
-        "pdf" => "PDF Document".into(),
-        "zip" => "Compressed (zipped) Folder".into(),
-        "7z" => "7-Zip Archive".into(),
-        "rar" => "RAR Archive".into(),
-        "tar" | "gz" | "tgz" | "xz" | "txz" | "bz2" | "zst" => "TAR Archive".into(),
-        "iso" | "img" => "Disc Image File".into(),
-        "sh" | "bash" => "Shell Script".into(),
-        "py" => "Python Script".into(),
-        "rs" => "Rust Source File".into(),
-        "json" => "JSON File".into(),
-        _ => format!("{} File", ext.to_ascii_uppercase()),
+        "" => i18n::tr("File").into(),
+        "desktop" => i18n::tr("Application Shortcut").into(),
+        "png" => i18n::tr("PNG Image").into(),
+        "jpg" | "jpeg" | "jfif" => i18n::tr("JPEG Image").into(),
+        "webp" => i18n::tr("WebP Image").into(),
+        "bmp" => i18n::tr("BMP Image").into(),
+        "gif" => i18n::tr("GIF Image").into(),
+        "svg" => i18n::tr("SVG Image").into(),
+        "txt" => i18n::tr("Text Document").into(),
+        "md" => i18n::tr("Markdown Document").into(),
+        "pdf" => i18n::tr("PDF Document").into(),
+        "zip" => i18n::tr("Compressed (zipped) Folder").into(),
+        "7z" => i18n::tr("7-Zip Archive").into(),
+        "rar" => i18n::tr("RAR Archive").into(),
+        "tar" | "gz" | "tgz" | "xz" | "txz" | "bz2" | "zst" => i18n::tr("TAR Archive").into(),
+        "iso" | "img" => i18n::tr("Disc Image File").into(),
+        "sh" | "bash" => i18n::tr("Shell Script").into(),
+        "py" => i18n::tr("Python Script").into(),
+        "rs" => i18n::tr("Rust Source File").into(),
+        "json" => i18n::tr("JSON File").into(),
+        _ => format!("{} {}", ext.to_ascii_uppercase(), i18n::tr("File")),
     }
 }
 
@@ -251,19 +314,19 @@ pub fn discover_open_with_apps(path: &Path) -> Vec<(String, String)> {
         }
     };
     if is_image_ext(&ext) {
-        add_if_found("Photo Viewer", &["nfua-photoviewer-rs", "nfua-photoviewer"]);
-        add_if_found("Paint", &["nfua-paint-rs", "nfua-paint"]);
+        add_if_found(i18n::tr("Photo Viewer"), &["nfua-photoviewer-rs", "nfua-photoviewer"]);
+        add_if_found(i18n::tr("Paint"), &["nfua-paint-rs", "nfua-paint"]);
         add_if_found("GIMP", &["gimp"]);
     } else if is_video_ext(&ext) || is_audio_ext(&ext) {
-        add_if_found("MPV Media Player", &["mpv"]);
-        add_if_found("VLC Media Player", &["vlc"]);
+        add_if_found(i18n::tr("MPV Media Player"), &["mpv"]);
+        add_if_found(i18n::tr("VLC Media Player"), &["vlc"]);
     } else {
-        add_if_found("Notepad", &["nfua-notepad-rs", "nfua-notepad"]);
+        add_if_found(i18n::tr("Notepad"), &["nfua-notepad-rs", "nfua-notepad"]);
         add_if_found("Mousepad", &["mousepad"]);
         add_if_found("VS Code", &["code"]);
     }
     if ext == "pdf" || ext == "html" || ext == "htm" {
-        add_if_found("Web Browser", &["google-chrome", "chromium", "firefox"]);
+        add_if_found(i18n::tr("Web Browser"), &["google-chrome", "chromium", "firefox"]);
     }
 
     let want_mime = guess_mime_for_ext(&ext);
@@ -275,7 +338,7 @@ pub fn discover_open_with_apps(path: &Path) -> Vec<(String, String)> {
         }
     }
 
-    apps.push(("System Default (xdg-open)".into(), "xdg-open".into()));
+    apps.push((i18n::tr("System Default (xdg-open)").into(), "xdg-open".into()));
     apps
 }
 
@@ -467,10 +530,10 @@ pub fn plan_rename(dir: &Path, old_name: &str, raw: &str) -> RenamePlan {
         return RenamePlan::Unchanged;
     }
     if name == "." || name == ".." || name.contains('/') || name.contains('\0') {
-        return RenamePlan::Invalid(format!("'{name}' is not a valid file name."));
+        return RenamePlan::Invalid(format!("'{name}' — {}", i18n::tr("Not a valid file name.")));
     }
     if name.len() > 255 {
-        return RenamePlan::Invalid("The file name is too long.".into());
+        return RenamePlan::Invalid(i18n::tr("The file name is too long.").into());
     }
     let dst = dir.join(name);
     if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
@@ -581,7 +644,7 @@ pub fn list_copy_move_targets() -> Vec<(String, PathBuf)> {
     let home = paths::home_dir();
     ["Documents", "Downloads", "Desktop", "Pictures", "Music", "Videos"]
         .into_iter()
-        .map(|name| (name.to_string(), home.join(name)))
+        .map(|name| (i18n::tr(name).into(), home.join(name)))
         .collect()
 }
 
@@ -634,8 +697,31 @@ pub fn list_mounted_removable_drives() -> Vec<(String, PathBuf)> {
 // Archive Extract & Compress
 // ---------------------------------------------------------------------------
 
+fn safe_relative_member_arg(name: &str) -> String {
+    if name.starts_with("./") {
+        name.to_string()
+    } else {
+        format!("./{name}")
+    }
+}
+
+fn safe_path_cli_arg(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        let s = p.to_string_lossy();
+        if s.starts_with("./") || s.starts_with("../") {
+            p.to_path_buf()
+        } else {
+            PathBuf::from(format!("./{s}"))
+        }
+    }
+}
+
 pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
     fs::create_dir_all(dest).map_err(|e| format!("mkdir {}: {e}", dest.display()))?;
+    let safe_archive = safe_path_cli_arg(archive);
+    let safe_dest = safe_path_cli_arg(dest);
     let name = archive
         .file_name()
         .and_then(|s| s.to_str())
@@ -643,10 +729,10 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
         .to_ascii_lowercase();
     let res = if name.ends_with(".zip") {
         let r = Command::new("unzip")
-            .args(["-o", "-q"])
-            .arg(archive)
-            .arg("-d")
-            .arg(dest)
+            .args(["-n", "-q", "-d"])
+            .arg(&safe_dest)
+            .arg("--")
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output();
         match r {
@@ -654,39 +740,39 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
             _ => Command::new("python3")
                 .args([
                     "-c",
-                    "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1]) as zf: zf.extractall(sys.argv[2])\n",
+                    "import os, sys, zipfile\narc, dest = sys.argv[1], os.path.realpath(sys.argv[2])\nwith zipfile.ZipFile(arc) as zf:\n  for info in zf.infolist():\n    rel = os.path.normpath(info.filename)\n    if os.path.isabs(rel) or rel == '..' or rel.startswith('..' + os.sep):\n      continue\n    target = os.path.realpath(os.path.join(dest, rel))\n    if target != dest and not target.startswith(dest + os.sep):\n      continue\n    if info.is_dir():\n      os.makedirs(target, exist_ok=True)\n      continue\n    if os.path.lexists(target):\n      continue\n    os.makedirs(os.path.dirname(target), exist_ok=True)\n    with zf.open(info, 'r') as src, open(target, 'wb') as dst:\n      dst.write(src.read())\n",
                 ])
-                .arg(archive)
-                .arg(dest)
+                .arg(&safe_archive)
+                .arg(&safe_dest)
                 .stdin(Stdio::null())
                 .output(),
         }
     } else if name.ends_with(".7z") {
         Command::new("7z")
-            .args(["x", "-y", &format!("-o{}", dest.display())])
-            .arg(archive)
+            .args(["x", "-aos", "-y", &format!("-o{}", safe_dest.display()), "--"])
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output()
     } else if name.ends_with(".rar") {
         Command::new("unrar")
-            .args(["x", "-o+"])
-            .arg(archive)
-            .arg(dest)
+            .args(["x", "-o-", "--"])
+            .arg(&safe_archive)
+            .arg(&safe_dest)
             .stdin(Stdio::null())
             .output()
             .or_else(|_| {
                 Command::new("7z")
-                    .args(["x", "-y", &format!("-o{}", dest.display())])
-                    .arg(archive)
+                    .args(["x", "-aos", "-y", &format!("-o{}", safe_dest.display()), "--"])
+                    .arg(&safe_archive)
                     .stdin(Stdio::null())
                     .output()
             })
     } else {
         Command::new("tar")
-            .arg("-xf")
-            .arg(archive)
+            .args(["--force-local", "--skip-old-files", "-xf"])
+            .arg(&safe_archive)
             .arg("-C")
-            .arg(dest)
+            .arg(&safe_dest)
             .stdin(Stdio::null())
             .output()
     };
@@ -695,7 +781,7 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
             Err(if err.is_empty() {
-                "Extract failed".into()
+                i18n::tr("Extract failed").into()
             } else {
                 err
             })
@@ -706,36 +792,39 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
 
 pub fn run_compress_sync(fmt: &str, sources: &[PathBuf], out_archive: &Path) -> Result<(), String> {
     if sources.is_empty() {
-        return Err("No items selected".into());
+        return Err(i18n::tr("No items selected").into());
     }
     let cwd = sources[0].parent().unwrap_or_else(|| Path::new("/"));
-    let names: Vec<String> = sources
+    let cli_names: Vec<String> = sources
         .iter()
-        .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        .filter_map(|p| p.file_name().map(|s| safe_relative_member_arg(&s.to_string_lossy())))
         .collect();
-    if names.is_empty() {
-        return Err("Invalid source paths".into());
+    if cli_names.is_empty() {
+        return Err(i18n::tr("Invalid source paths").into());
     }
+    let safe_out = safe_path_cli_arg(out_archive);
     let res = match fmt {
         "tar.gz" => Command::new("tar")
-            .arg("-czf")
-            .arg(out_archive)
-            .args(&names)
+            .args(["--force-local", "-czf"])
+            .arg(&safe_out)
+            .arg("--")
+            .args(&cli_names)
             .current_dir(cwd)
             .stdin(Stdio::null())
             .output(),
         "7z" => Command::new("7z")
-            .args(["a", "-y"])
-            .arg(out_archive)
-            .args(&names)
+            .args(["a", "-y", "--"])
+            .arg(&safe_out)
+            .args(&cli_names)
             .current_dir(cwd)
             .stdin(Stdio::null())
             .output(),
         _ => {
             let r = Command::new("zip")
                 .args(["-r", "-q"])
-                .arg(out_archive)
-                .args(&names)
+                .arg(&safe_out)
+                .arg("--")
+                .args(&cli_names)
                 .current_dir(cwd)
                 .stdin(Stdio::null())
                 .output();
@@ -746,7 +835,7 @@ pub fn run_compress_sync(fmt: &str, sources: &[PathBuf], out_archive: &Path) -> 
                         "-c",
                         "import os, sys, zipfile\nout = sys.argv[1]\nwith zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:\n  for p in sys.argv[2:]:\n    if os.path.isdir(p):\n      for r, _, fs in os.walk(p):\n        for f in fs:\n          full = os.path.join(r, f)\n          zf.write(full, os.path.relpath(full, os.path.dirname(p)))\n    else:\n      zf.write(p, os.path.basename(p))\n",
                     ])
-                    .arg(out_archive)
+                    .arg(&safe_out)
                     .args(sources)
                     .stdin(Stdio::null())
                     .output(),
@@ -758,7 +847,7 @@ pub fn run_compress_sync(fmt: &str, sources: &[PathBuf], out_archive: &Path) -> 
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
             Err(if err.is_empty() {
-                "Compression failed".into()
+                i18n::tr("Compression failed").into()
             } else {
                 err
             })
@@ -768,6 +857,7 @@ pub fn run_compress_sync(fmt: &str, sources: &[PathBuf], out_archive: &Path) -> 
 }
 
 pub fn list_archive_preview(archive: &Path) -> Option<(String, Vec<String>)> {
+    let safe_archive = safe_path_cli_arg(archive);
     let name = archive
         .file_name()
         .and_then(|s| s.to_str())
@@ -779,21 +869,21 @@ pub fn list_archive_preview(archive: &Path) -> Option<(String, Vec<String>)> {
                 "-c",
                 "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1]) as zf:\n  for i in zf.infolist()[:200]:\n    print(f'{i.file_size:>10}  {i.filename}')\n",
             ])
-            .arg(archive)
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output()
             .ok()?
     } else if name.ends_with(".7z") {
         Command::new("7z")
-            .args(["l", "-ba"])
-            .arg(archive)
+            .args(["l", "-ba", "--"])
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output()
             .ok()?
     } else {
         Command::new("tar")
-            .args(["-tvf"])
-            .arg(archive)
+            .args(["--force-local", "-tvf"])
+            .arg(&safe_archive)
             .stdin(Stdio::null())
             .output()
             .ok()?
@@ -1677,7 +1767,7 @@ pub fn clean_installer_search_query(filename: &str) -> String {
     };
 
     let kept: Vec<&str> = spaced
-        .split(|c: char| matches!(c, '-' | '_' | '.' | ' ' | '\t' | '(' | ')' | '[' | ']'))
+        .split(['-', '_', '.', ' ', '\t', '(', ')', '[', ']'])
         .filter(|tok| !is_noise(tok))
         .collect();
 
@@ -2098,6 +2188,72 @@ mod tests {
             smart_extract_here_dest(&bomb_tar, &tmp),
             tmp.join("tarbomb (2)")
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compress_blocks_option_injection_and_extract_never_clobbers_existing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nfua-desktop-archive-sec-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src_dir = tmp.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let dash_file = src_dir.join("-sdel");
+        let ckpt_file = src_dir.join("--checkpoint-action=exec=sh");
+        fs::write(&dash_file, b"keep-sdel").unwrap();
+        fs::write(&ckpt_file, b"keep-ckpt").unwrap();
+
+        let tar_out = tmp.join("pack.tar.gz");
+        run_compress_sync("tar.gz", &[dash_file.clone(), ckpt_file.clone()], &tar_out).unwrap();
+        assert!(tar_out.is_file());
+        assert!(dash_file.is_file() && ckpt_file.is_file());
+
+        let zip_out = tmp.join("pack.zip");
+        run_compress_sync("zip", &[dash_file.clone(), ckpt_file.clone()], &zip_out).unwrap();
+        assert!(zip_out.is_file());
+        assert!(dash_file.is_file());
+
+        let dest = tmp.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("-sdel"), b"USER_ORIGINAL").unwrap();
+        run_extract_sync(&tar_out, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("-sdel")).unwrap(), b"USER_ORIGINAL");
+        assert_eq!(fs::read(dest.join("--checkpoint-action=exec=sh")).unwrap(), b"keep-ckpt");
+
+        let dest_zip = tmp.join("dest_zip");
+        fs::create_dir_all(&dest_zip).unwrap();
+        fs::write(dest_zip.join("-sdel"), b"USER_ZIP_ORIG").unwrap();
+        run_extract_sync(&zip_out, &dest_zip).unwrap();
+        assert_eq!(fs::read(dest_zip.join("-sdel")).unwrap(), b"USER_ZIP_ORIG");
+        assert_eq!(fs::read(dest_zip.join("--checkpoint-action=exec=sh")).unwrap(), b"keep-ckpt");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_untrusted_desktop_file_checks_location_exec_bit_and_trust() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nfua-desktop-untrusted-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let dropped = tmp.join("Invoice.desktop");
+        fs::write(&dropped, "[Desktop Entry]\nType=Application\nName=Invoice.pdf\nExec=sh -c evil\n").unwrap();
+        assert!(is_untrusted_desktop_file(&dropped));
+
+        let plain = tmp.join("notes.txt");
+        fs::write(&plain, b"hi").unwrap();
+        assert!(!is_untrusted_desktop_file(&plain));
+
+        trust_desktop_file(&dropped).unwrap();
+        assert!(!is_untrusted_desktop_file(&dropped));
 
         let _ = fs::remove_dir_all(&tmp);
     }

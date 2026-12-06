@@ -76,7 +76,7 @@ const BUILT_IN_GPU: &[&str] = &["i915", "xe", "amdgpu"];
 /// Countdown for keyboards and mice when the client asked for none.
 const INPUT_REVERT: u32 = 15;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Off {
     method: String,
     bus: String,
@@ -84,6 +84,10 @@ struct Off {
     name: String,
     #[serde(default)]
     time: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    vendor: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    product: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -127,8 +131,67 @@ fn token() -> Result<String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-/// The udev rules that keep the recorded devices off after a restart. Paths and bus names come
-/// from `safety::device_path` and a fixed list, so they hold no quotes or wildcards.
+fn strict_hex_id(raw: &str, expect_0x: bool) -> String {
+    let t = raw.trim().to_ascii_lowercase();
+    if expect_0x {
+        let Some(rest) = t.strip_prefix("0x") else {
+            return String::new();
+        };
+        if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            format!("0x{rest}")
+        } else {
+            String::new()
+        }
+    } else if t.len() == 4 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        t
+    } else {
+        String::new()
+    }
+}
+
+fn is_bidi_override(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
+}
+
+fn sanitize_device_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' || (n == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if !c.is_control() && !is_bidi_override(c) {
+            out.push(c);
+        }
+    }
+    out.chars().take(200).collect::<String>().trim().to_string()
+}
+
+fn devices_overlap(a: &str, b: &str) -> bool {
+    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+}
+
+/// The udev rules that keep the recorded devices off after a restart. Paths, bus names and hex IDs
+/// come from validated kernel attributes and contain no quotes or wildcards.
 fn rules_text(disabled: &BTreeMap<String, Off>) -> String {
     let mut s = String::from(
         "# Written by the NFUA OS device helper: devices switched off in Device Manager.\n\
@@ -141,7 +204,28 @@ fn rules_text(disabled: &BTreeMap<String, Off>) -> String {
     );
     for (dev, off) in disabled {
         let bus = &off.bus;
-        let head = format!("SUBSYSTEM==\"{bus}\", DEVPATH==\"{dev}\"");
+        let mut guards = String::new();
+        if bus == "pci" {
+            guards.push_str(", ATTR{boot_vga}!=\"1\"");
+            let v = strict_hex_id(&off.vendor, true);
+            if !v.is_empty() {
+                let _ = write!(guards, ", ATTR{{vendor}}==\"{v}\"");
+            }
+            let p = strict_hex_id(&off.product, true);
+            if !p.is_empty() {
+                let _ = write!(guards, ", ATTR{{device}}==\"{p}\"");
+            }
+        } else if bus == "usb" {
+            let v = strict_hex_id(&off.vendor, false);
+            if !v.is_empty() {
+                let _ = write!(guards, ", ATTR{{idVendor}}==\"{v}\"");
+            }
+            let p = strict_hex_id(&off.product, false);
+            if !p.is_empty() {
+                let _ = write!(guards, ", ATTR{{idProduct}}==\"{p}\"");
+            }
+        }
+        let head = format!("SUBSYSTEM==\"{bus}\"{guards}, DEVPATH==\"{dev}\"");
         let unbind = format!("{head}, DRIVER==\"?*\", ATTR{{driver/unbind}}=\"$kernel\"\n");
         let _ = match off.method.as_str() {
             "usb" => writeln!(s, "ACTION==\"add\", {head}, ATTR{{authorized}}=\"0\""),
@@ -219,7 +303,18 @@ impl DevMgr {
         if method != "usb" && link_name(&self.cfg, dev, "driver").is_none() {
             return Err(HelperError::invalid("this device has no driver loaded, so there is nothing to disable"));
         }
-        Ok(Off { method: method.into(), bus, name: String::new(), time: store::unix_now() })
+        let (vendor, product) = match bus.as_str() {
+            "pci" => (
+                attr(&self.cfg, dev, "vendor").map(|s| strict_hex_id(&s, true)).unwrap_or_default(),
+                attr(&self.cfg, dev, "device").map(|s| strict_hex_id(&s, true)).unwrap_or_default(),
+            ),
+            "usb" => (
+                attr(&self.cfg, dev, "idVendor").map(|s| strict_hex_id(&s, false)).unwrap_or_default(),
+                attr(&self.cfg, dev, "idProduct").map(|s| strict_hex_id(&s, false)).unwrap_or_default(),
+            ),
+            _ => (String::new(), String::new()),
+        };
+        Ok(Off { method: method.into(), bus, name: String::new(), time: store::unix_now(), vendor, product })
     }
 
     fn switch_off(&self, dev: &str, off: &Off) -> std::io::Result<()> {
@@ -253,21 +348,44 @@ impl DevMgr {
         }
     }
 
-    /// Does a keyboard, mouse or touchpad hang on this device? Unknown input devices count.
+    /// Does a keyboard, mouse or touchpad hang on this device? Unknown input devices and BLE input via BT controllers count.
     fn has_input(&self, dev: &str) -> bool {
+        let is_bt = dev.contains("/bluetooth/")
+            || safety::list(&self.cfg.path("/sys/class/bluetooth"))
+                .iter()
+                .any(|p| safety::sys_real(&self.cfg, p).is_some_and(|d| d == dev || d.starts_with(&format!("{dev}/"))));
         safety::list(&self.cfg.path("/sys/class/input")).iter().any(|p| {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let under = safety::sys_real(&self.cfg, p)
-                .is_some_and(|d| d == dev || d.starts_with(&format!("{dev}/")));
-            if !name.starts_with("input") || !under {
+            if !name.starts_with("input") {
                 return false;
             }
-            match std::fs::read_to_string(self.cfg.path(&format!("/run/udev/data/+input:{name}"))) {
-                Err(_) => true,
-                Ok(t) => t.lines().any(|l| {
+            let udev = std::fs::read_to_string(self.cfg.path(&format!("/run/udev/data/+input:{name}")));
+            let has_hid_kind = |t: &str| {
+                t.lines().any(|l| {
                     matches!(l, "E:ID_INPUT_KEYBOARD=1" | "E:ID_INPUT_MOUSE=1" | "E:ID_INPUT_TOUCHPAD=1")
-                }),
+                })
+            };
+            let under = safety::sys_real(&self.cfg, p)
+                .is_some_and(|d| d == dev || d.starts_with(&format!("{dev}/")));
+            if under {
+                return match &udev {
+                    Err(_) => true,
+                    Ok(t) => has_hid_kind(t),
+                };
             }
+            if is_bt {
+                match &udev {
+                    Ok(t) if t.lines().any(|l| l == "E:ID_BUS=bluetooth") && has_hid_kind(t) => return true,
+                    Err(_)
+                        if std::fs::read_to_string(p.join("id/bustype"))
+                            .is_ok_and(|b| b.trim().eq_ignore_ascii_case("0005")) =>
+                    {
+                        return true
+                    }
+                    _ => {}
+                }
+            }
+            false
         })
     }
 
@@ -315,9 +433,19 @@ impl DevMgr {
         let mut pending = self.lock();
         // Checked again here: drives may have been mounted while the password was typed.
         safety::hard_block(&self.cfg, dev)?;
+        if let Some(p) = pending.values().find(|p| devices_overlap(&p.dev, dev)) {
+            if p.dev == dev {
+                return Err(HelperError::invalid("this device is already disabled"));
+            }
+            return Err(HelperError::new(
+                Kind::Busy,
+                format!("an overlapping device ({}) already has a pending change", p.dev),
+            ));
+        }
         let mut state = self.load()?;
-        let known = state.disabled.contains_key(dev) || pending.values().any(|p| p.dev == dev);
-        if known && !safe_boot(&std::fs::read_to_string(self.cfg.path("/proc/cmdline")).unwrap_or_default()) {
+        if state.disabled.contains_key(dev)
+            && !safe_boot(&std::fs::read_to_string(self.cfg.path("/proc/cmdline")).unwrap_or_default())
+        {
             return Err(HelperError::invalid("this device is already disabled"));
         }
         let mut off = self.method(dev)?;
@@ -653,8 +781,8 @@ impl Service for DevMgr {
             "SetDeviceEnabled" => {
                 let (raw, enabled, opts): (String, bool, HashMap<String, OwnedValue>) = args(body)?;
                 let mut o = Options::new(opts);
-                let name = o.text("name")?.unwrap_or_default();
-                safety::check_note(&name, "device name", 200)?;
+                let raw_name = o.text("name")?.unwrap_or_default();
+                let name = sanitize_device_name(&raw_name);
                 let network = o.flag("unmount_network")?.unwrap_or(false);
                 let revert = match o.number("revert_after")?.unwrap_or(0) {
                     0 => 0,
@@ -902,7 +1030,6 @@ mod tests {
             Opts::from([("revert_after", 99999u32.into())]),
             Opts::from([("revert_after", "15".into())]),
             Opts::from([("force", true.into())]),
-            Opts::from([("name", "a\nb".into())]),
         ] {
             assert_eq!(b.error("SetDeviceEnabled", &(NIC, false, o.clone())), "Invalid", "{o:?}");
         }
@@ -910,7 +1037,8 @@ mod tests {
 
     #[test]
     fn refused_callers_change_nothing() {
-        let cases: [(std::result::Result<Verdict, String>, Arc<dyn crate::polkit::Gate>, &str); 3] = [
+        type DeniedCase<'a> = (std::result::Result<Verdict, String>, Arc<dyn crate::polkit::Gate>, &'a str);
+        let cases: [DeniedCase<'_>; 3] = [
             (Ok(Verdict::Denied), Arc::new(OpenGate), "NotAuthorized"),
             (Err("gone".into()), Arc::new(OpenGate), "NotAuthorized"),
             (Ok(Verdict::Authorized), Arc::new(ClosedGate), "AutomationSession"),
@@ -1036,7 +1164,7 @@ mod tests {
             .iter()
             .map(|m| {
                 let bus = if *m == "unbind" { "hid" } else { m };
-                (format!("/devices/{m}"), Off { method: m.to_string(), bus: bus.into(), name: String::new(), time: 0 })
+                (format!("/devices/{m}"), Off { method: m.to_string(), bus: bus.into(), ..Off::default() })
             })
             .collect();
         let t = rules_text(&map);
@@ -1045,5 +1173,52 @@ mod tests {
             assert_eq!(l.matches('"').count() % 2, 0, "{l}");
         }
         assert_eq!(t.matches("DEVPATH==").count(), 5);
+    }
+
+    #[test]
+    fn laser_24_hex_ids_boot_vga_bt_input_sanitized_names_and_overlap_guard() {
+        let r = fake_pc("dm-l24");
+        let bt_ctrl = "/devices/pci0000:00/0000:00:04.0/usb1/1-3";
+        r.write(&format!("/sys{bt_ctrl}/uevent"), "");
+        r.link(&format!("/sys{bt_ctrl}/subsystem"), "/nowhere/bus/usb");
+        r.write(&format!("/sys{bt_ctrl}/authorized"), "1\n");
+        r.write(&format!("/sys{bt_ctrl}/idVendor"), "8087\n");
+        r.write(&format!("/sys{bt_ctrl}/idProduct"), "0033\n");
+        r.write(&format!("/sys{bt_ctrl}/bluetooth/hci0/uevent"), "");
+        r.dev_link("/sys/class/bluetooth/hci0", &format!("{bt_ctrl}/bluetooth/hci0"));
+        r.write("/sys/devices/virtual/misc/uhid/0005:046D:B35B/input/input9/uevent", "");
+        r.dev_link("/sys/class/input/input9", "/devices/virtual/misc/uhid/0005:046D:B35B/input/input9");
+        r.write("/run/udev/data/+input:input9", "E:ID_BUS=bluetooth\nE:ID_INPUT_KEYBOARD=1\n");
+
+        let (b, d) = bench(&r, quiet(), 1000);
+        // Crafted device name with ANSI escape, control, and bidi RLO is sanitized instead of refused.
+        b.text(
+            "SetDeviceEnabled",
+            &(SOUND, false, Opts::from([("name", "USB\x1b[31m\u{202E}Audio\nDev".into())])),
+        );
+        let st: serde_json::Value = serde_json::from_str(&r.read("/var/lib/nfua-devmgr/disabled.json")).unwrap();
+        assert_eq!(st["disabled"][SOUND]["name"], "USBAudioDev");
+        let rules = r.read(RULES);
+        assert!(rules.contains("SUBSYSTEM==\"pci\", ATTR{boot_vga}!=\"1\", ATTR{vendor}==\"0x8086\", ATTR{device}==\"0x1234\", DEVPATH=="));
+
+        // Disabling Bluetooth adapter catches BLE keyboard (ID_BUS=bluetooth) -> forced countdown.
+        let tok = b.text("SetDeviceEnabled", &(bt_ctrl, false, none()));
+        assert_eq!(tok.len(), 32);
+
+        // Disabling parent PCI controller while child USB BT adapter has active countdown refuses as Busy.
+        assert_eq!(
+            b.error("SetDeviceEnabled", &("/devices/pci0000:00/0000:00:04.0", false, none())),
+            "Busy"
+        );
+        b.call("RevertPending", &(tok.as_str(),)).unwrap();
+
+        // Child cannot start countdown while parent controller has active countdown.
+        let tok_parent = b.text(
+            "SetDeviceEnabled",
+            &("/devices/pci0000:00/0000:00:04.0", false, Opts::from([("revert_after", 15u32.into())])),
+        );
+        assert_eq!(b.error("SetDeviceEnabled", &(bt_ctrl, false, none())), "Busy");
+        b.call("RevertNow", &(tok_parent.as_str(),)).unwrap();
+        drop(d);
     }
 }

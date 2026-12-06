@@ -147,7 +147,7 @@ pub struct PowerX11 {
 impl Drop for PowerX11 {
     fn drop(&mut self) {
         self.bright_guard.release(&self.conn);
-        let ids: Vec<u32> = self.alarms.drain(..).collect();
+        let ids: Vec<u32> = std::mem::take(&mut self.alarms);
         for id in ids {
             self.destroy_alarm_raw(id);
         }
@@ -342,8 +342,7 @@ impl PowerX11 {
             }
             Event::Unknown(raw) => {
                 if let Some(alarm_ev) = self.sync_alarm_event {
-                    if raw.len() >= 12 && (raw[0] & 0x7f) == alarm_ev {
-                        let id = u32::from_ne_bytes([raw[8], raw[9], raw[10], raw[11]]);
+                    if let Some(id) = parse_xsync_alarm_notify(&raw, alarm_ev) {
                         out.push(PowerXEvent::Alarm { id });
                     }
                 }
@@ -527,4 +526,39 @@ fn create_xsync_alarm(
     req[40..44].copy_from_slice(&1u32.to_ne_bytes());
     let bufs = [IoSlice::new(&req)];
     conn.send_request_without_reply(&bufs, Vec::new()).is_ok()
+}
+
+/// Extract the `XSyncAlarm` ID from a raw XSync `AlarmNotify` wire event (`raw[4..8]`).
+pub fn parse_xsync_alarm_notify(raw: &[u8], alarm_ev: u8) -> Option<u32> {
+    if raw.len() < 8 || (raw[0] & 0x7f) != alarm_ev {
+        return None;
+    }
+    Some(u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xsync_alarm_notify_reads_alarm_id_from_bytes_4_to_8() {
+        let alarm_ev = 92u8;
+        let expected_id = 0x0140_0007u32;
+        let mut raw = [0u8; 32];
+        raw[0] = alarm_ev;
+        raw[1] = 1; // XSyncAlarmNotify
+        raw[4..8].copy_from_slice(&expected_id.to_ne_bytes());
+        // Put non-matching counter_value_hi in bytes 8..12 to prove we do not read 8..12.
+        raw[8..12].copy_from_slice(&0xDEAD_BEEFu32.to_ne_bytes());
+        assert_eq!(parse_xsync_alarm_notify(&raw, alarm_ev), Some(expected_id));
+
+        // SendEvent bit (0x80) should still match
+        raw[0] = alarm_ev | 0x80;
+        assert_eq!(parse_xsync_alarm_notify(&raw, alarm_ev), Some(expected_id));
+
+        // Wrong event code or truncated event rejected
+        raw[0] = alarm_ev + 1;
+        assert_eq!(parse_xsync_alarm_notify(&raw, alarm_ev), None);
+        assert_eq!(parse_xsync_alarm_notify(&[alarm_ev, 1, 0, 0, 1, 2, 3], alarm_ev), None);
+    }
 }

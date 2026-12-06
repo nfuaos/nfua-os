@@ -4,6 +4,7 @@
 //! `lightdm.conf.d/*.conf` in sorted name order, then `lightdm.conf` (last wins).
 
 use crate::accounts::State;
+use nfua_common_rs::i18n;
 use serde::Serialize;
 use std::env;
 use std::fs;
@@ -155,9 +156,17 @@ pub fn status(state: Option<&State>) -> AutologinStatus {
 pub fn can_turn_off() -> Result<(), String> {
     let b = blockers();
     if !b.is_empty() {
+        if i18n::active_locale() == "en" {
+            return Err(format!(
+                "Automatic sign-in is also set in {}, which AccountsService does not change. Run this \
+                 once in a terminal, then try again:\n{}",
+                b.join(", "),
+                migration_command()
+            ));
+        }
         return Err(format!(
-            "Automatic sign-in is also set in {}, which AccountsService does not change. Run this \
-             once in a terminal, then try again:\n{}",
+            "{}: {}\n{}",
+            i18n::tr("Automatic Sign-in"),
             b.join(", "),
             migration_command()
         ));

@@ -3,6 +3,7 @@
 
 use crate::composite::Choice;
 use crate::frame::{ButtonSide, ButtonStyle, TitleAlign, MAX_CORNER_LPX};
+use crate::organize::LayoutId;
 use crate::physics::PhysicsMode;
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::paths;
@@ -49,6 +50,22 @@ pub struct WmConfig {
     pub workspaces: u32,
     /// Half, quarter and maximize zones at the screen edges while dragging.
     pub edge_snap: bool,
+    /// Notify Snap Assist (`nfua-alttab`) after snapping a window so the user can glue a neighbor.
+    pub snap_assist: bool,
+    /// Show the Top-Edge Snap Bar when dragging a window to the top-center border.
+    pub snap_bar: bool,
+    /// Show the Snap Layouts Flyout when hovering a window's Maximize button (Super+Z always works).
+    pub snap_layouts_hover: bool,
+    /// Resize adjacent snapped windows together when dragging their shared seam.
+    pub snap_resize_adjacent: bool,
+    /// Hold Shift while dragging to reveal full-screen Power Zones (Shift+Ctrl spans multiple zones).
+    pub shift_zones: bool,
+    /// Default layout preset for Shift-Drag Power Zones.
+    pub zone_preset: LayoutId,
+    /// Uniform gap in logical px between snapped/tiled windows (0 = seamless flush).
+    pub snap_gap_px: i32,
+    /// Automatically stretch full vertical workarea height on top/bottom edge resize.
+    pub vertical_stretch: bool,
     /// Reach of the glue at the left and right workarea borders in logical px, 0 = off.
     pub edge_magnet_px: i32,
     /// Reopen windows where they were closed.
@@ -102,6 +119,42 @@ pub fn key_table() -> KeyTable {
     );
     t.insert("workspaces", KeySpec::int(4, 1, 16, "number of virtual desktops"));
     t.insert("edge_snap", KeySpec::bool(true, "snap windows dragged to a screen edge or corner"));
+    t.insert(
+        "snap_assist",
+        KeySpec::bool(true, "offer remaining windows to glue next to a freshly snapped window"),
+    );
+    t.insert(
+        "snap_bar",
+        KeySpec::bool(false, "show the top-edge layout bar when dragging a window to the top center"),
+    );
+    t.insert(
+        "snap_layouts_hover",
+        KeySpec::bool(false, "show the snap layout grid when hovering the Maximize button"),
+    );
+    t.insert(
+        "snap_resize_adjacent",
+        KeySpec::bool(true, "resize adjacent snapped windows together when dragging their shared border"),
+    );
+    t.insert(
+        "shift_zones",
+        KeySpec::bool(true, "hold Shift while dragging to drop windows into full-screen power zones"),
+    );
+    t.insert(
+        "zone_preset",
+        KeySpec::word(
+            "three_col",
+            LayoutId::PRESET_NAMES,
+            "default layout preset for Shift-drag power zones",
+        ),
+    );
+    t.insert(
+        "snap_gap_px",
+        KeySpec::int(0, 0, 24, "gap in logical px between tiled windows (0 = seamless flush)"),
+    );
+    t.insert(
+        "vertical_stretch",
+        KeySpec::bool(true, "stretch a window full height when resizing its top or bottom edge to the screen border"),
+    );
     t.insert(
         "edge_magnet_px",
         KeySpec::int(
@@ -158,6 +211,18 @@ impl WmConfig {
             },
             workspaces: int("workspaces", 4) as u32,
             edge_snap: on("edge_snap"),
+            snap_assist: on("snap_assist"),
+            snap_bar: on("snap_bar"),
+            snap_layouts_hover: on("snap_layouts_hover"),
+            snap_resize_adjacent: on("snap_resize_adjacent"),
+            shift_zones: on("shift_zones"),
+            zone_preset: eff
+                .get("zone_preset")
+                .and_then(Value::as_str)
+                .and_then(LayoutId::parse)
+                .unwrap_or(LayoutId::ThreeCol),
+            snap_gap_px: int("snap_gap_px", 0) as i32,
+            vertical_stretch: on("vertical_stretch"),
             edge_magnet_px: int("edge_magnet_px", 12) as i32,
             window_memory: on("window_memory"),
             alt_drag: on("alt_drag"),
@@ -212,7 +277,7 @@ pub struct FrameLook {
     pub accent_surfaces: bool,
     /// The application icon in the title bar.
     pub show_icon: bool,
-    /// Window motion: `off` (instant, the default), `springs` or `elastic`.
+    /// Window motion: `off` (instant, the default), `springs` (crisp glide) or `elastic`.
     pub window_physics: PhysicsMode,
 }
 
@@ -237,10 +302,11 @@ pub fn frame_look_paths() -> Vec<PathBuf> {
     vec![frames.join("config.json"), frames.join("settings.json"), path()]
 }
 
-/// Files whose change asks for a new frame look: the frames settings and the shell theme.
+/// Files whose change asks for a new frame look: the frames settings, the shell theme and `a11y.json`.
 pub fn look_watch_paths() -> Vec<PathBuf> {
     let mut v = frame_look_paths();
     v.push(nfua_common_rs::theme::theme_file());
+    v.push(nfua_common_rs::a11y::a11y_file());
     v
 }
 
@@ -470,9 +536,10 @@ mod tests {
     }
 
     #[test]
-    fn window_physics_is_off_unless_set_and_follows_the_file_order() {
+    fn window_physics_defaults_to_off_and_follows_the_file_order() {
         let of = |maps: &[Map<String, Value>]| FrameLook::from_maps(maps).window_physics;
-        assert_eq!(of(&[]), PhysicsMode::Off, "instant placement by default");
+        assert_eq!(of(&[]), PhysicsMode::Off, "instant (off) by default for lowest latency");
+        assert_eq!(of(&[map(json!({"window_physics": "off"}))]), PhysicsMode::Off);
         assert_eq!(of(&[map(json!({"window_physics": "springs"}))]), PhysicsMode::Springs);
         assert_eq!(of(&[map(json!({"window_physics": "ELASTIC"}))]), PhysicsMode::Elastic);
         assert_eq!(of(&[map(json!({"window_physics": true}))]), PhysicsMode::Springs);
@@ -480,7 +547,7 @@ mod tests {
         // frames/config.json beats frames/settings.json beats wm/config.json; an unknown word is off.
         let three = |a: Value, b: Value, c: Value| of(&[map(a), map(b), map(c)]);
         assert_eq!(three(json!({}), json!({"window_physics": "elastic"}), json!({"window_physics": "springs"})), PhysicsMode::Elastic);
-        assert_eq!(three(json!({}), json!({}), json!({"window_physics": "springs"})), PhysicsMode::Springs);
+        assert_eq!(three(json!({}), json!({}), json!({"window_physics": "off"})), PhysicsMode::Off);
         assert_eq!(three(json!({"window_physics": "warp"}), json!({}), json!({"window_physics": "springs"})), PhysicsMode::Off);
         // `--set window_physics …` writes wm/config.json; the key table knows the three words.
         let t = key_table();
@@ -533,7 +600,11 @@ mod tests {
         assert!(t.parse("workspaces", &json!("17")).is_err());
         assert!(t.parse("focus_mode", &json!("hover")).is_err());
         assert_eq!(t.parse("titlebar_height", &json!("36")).unwrap(), json!(36));
-        assert_eq!(t.names().len(), 13);
+        assert_eq!(t.parse("snap_gap_px", &json!("8")).unwrap(), json!(8));
+        assert!(t.parse("snap_gap_px", &json!("25")).is_err());
+        assert_eq!(t.parse("zone_preset", &json!("priority_center")).unwrap(), json!("priority_center"));
+        assert!(t.parse("zone_preset", &json!("invalid")).is_err());
+        assert_eq!(t.names().len(), 21);
     }
 
     #[test]

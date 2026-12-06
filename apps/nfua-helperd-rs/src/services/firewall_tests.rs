@@ -357,7 +357,8 @@ fn kill_switch_blocks_everything_but_the_tunnel_and_goes_away_cleanly() {
     assert_eq!(g.b.json("GetVpnKillSwitch", &())["was_enabled"], false);
     assert!(g.ufw4().contains("192.168.0.0/16") && g.ufw4().contains("out_wg+"));
     g.b.call("SetVpnKillSwitch", &(false, Fields::new())).unwrap();
-    assert_eq!((g.ufw4(), &g.state()["enabled"]), (before, &json!(false)));
+    // Turning the kill switch off must remove its rules without silently disabling ufw.
+    assert_eq!((g.ufw4(), &g.state()["enabled"]), (before, &json!(true)));
     assert_eq!(g.b.json("GetVpnKillSwitch", &())["active"], false);
     for (key, v) in [
         ("endpoints", ZValue::from(vec!["any"])), ("endpoints", vec!["0.0.0.0/0"].into()), ("endpoints", vec!["vpn.example.org"].into()),
@@ -476,8 +477,37 @@ fn local_addresses_are_told_from_others() {
     for yes in ["10.0.0.0/8", "192.168.0.0/16", "172.16.0.1", "fe80::/10", "fd00::1"] {
         assert!(is_private(yes), "{yes}");
     }
-    for no in ["8.8.8.8", "0.0.0.0/0", "2001:db8::1", "x", ""] {
+    for no in ["8.8.8.8", "100.64.0.1", "100.64.0.0/10", "10.0.0.0/1", "172.16.0.0/8", "0.0.0.0/0", "2001:db8::1", "fe80::/5", "x", ""] {
         assert!(!is_private(no), "{no}");
     }
     assert!(lan_only("Network Discovery") && !lan_only("Web"));
+}
+
+#[test]
+fn interface_scoped_rules_respect_profile_transitions_and_lan_rejects_cgnat() {
+    let g = rig("fw-iface", "");
+    let mut f = web();
+    f.insert("interface", "lan0".into());
+    f.insert("profiles", vec!["private"].into());
+    g.b.text("AddRule", &(f,));
+    // Initially lan0 is public, so private-scoped interface rule must NOT be applied.
+    assert_eq!(g.ufw4().trim(), "");
+    g.private();
+    assert!(g.ufw4().contains(" in_lan0"), "{}", g.ufw4());
+    g.b.call("SetNetworkCategory", &("lan0", "public")).unwrap();
+    assert_eq!(g.ufw4().trim(), "");
+
+    // lan() filters out CGNAT (100.64.0.0/10) and public IPs (203.0.113.0/24).
+    let net = Networks {
+        here: vec![("wan0".into(), "up".into()), ("cg0".into(), "up".into()), ("lan0".into(), "up".into())],
+        types: BTreeMap::from([("lan0".into(), "private".into()), ("cg0".into(), "private".into()), ("wan0".into(), "private".into())]),
+    };
+    let r = temp_root("fw-cgnat");
+    let run = MockRunner::new(|_, _| {
+        ok(r#"[{"ifname": "lan0", "addr_info": [{"local": "192.168.10.5", "prefixlen": 24}]},
+              {"ifname": "cg0", "addr_info": [{"local": "100.64.1.2", "prefixlen": 10}]},
+              {"ifname": "wan0", "addr_info": [{"local": "203.0.113.5", "prefixlen": 24}]}]"#)
+    });
+    let fw = Firewall::new(r.config(), run);
+    assert_eq!(fw.lan(&net, &["private".into()]).unwrap(), ["192.168.10.0/24"]);
 }

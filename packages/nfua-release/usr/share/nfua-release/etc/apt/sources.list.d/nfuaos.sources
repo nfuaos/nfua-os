@@ -1,7 +1,9 @@
-# NFUA OS package repository
+# NFUA OS 26.04 Pure-Rust official package repository (signed with the NFUA OS archive key).
+# Carries only the Pure-Rust desktop core (nfua-shell-rs) and the OS / asset packages; the
+# older dl.nfuaos.org/apt suite stays as it is for Beta 1.x systems.
 Enabled: yes
 Types: deb
-URIs: https://dl.nfuaos.org/apt
+URIs: https://dl.nfuaos.org/apt-rust
 Suites: resolute
 Components: main
 Architectures: amd64

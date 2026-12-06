@@ -38,6 +38,10 @@ const EXTRA_IMAGE_MS: u64 = 500;
 
 const SHORT: ReadLimits = limits(500, 2000, TEXT_CAP);
 const IMAGE: ReadLimits = limits(2500, 8000, IMAGE_CAP);
+/// Overall deadline for reading text / metadata formats during one clipboard capture.
+pub const COPY_TEXT_DEADLINE: Duration = Duration::from_secs(3);
+/// Overall deadline for reading image formats during one clipboard capture.
+pub const COPY_IMAGE_DEADLINE: Duration = Duration::from_secs(10);
 
 const fn limits(first_ms: u64, total_ms: u64, cap: usize) -> ReadLimits {
     ReadLimits {
@@ -48,6 +52,19 @@ const fn limits(first_ms: u64, total_ms: u64, cap: usize) -> ReadLimits {
     }
 }
 
+pub fn clamp_limits(lim: ReadLimits, deadline: Instant, now: Instant) -> Option<ReadLimits> {
+    let left = deadline.saturating_duration_since(now);
+    if left.is_zero() {
+        return None;
+    }
+    Some(ReadLimits {
+        first: lim.first.min(left),
+        stall: lim.stall.min(left),
+        total: lim.total.min(left),
+        cap: lim.cap,
+    })
+}
+
 pub fn is_secret_value(raw: &[u8]) -> bool {
     String::from_utf8_lossy(raw)
         .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0')
@@ -56,11 +73,19 @@ pub fn is_secret_value(raw: &[u8]) -> bool {
 
 /// Read the current clipboard into the store. Returns true when an item was added or renewed.
 pub fn capture(conn: &RustConnection, clip: &mut Selection, store: &mut ClipStore) -> bool {
+    let copy_start = Instant::now();
+    let text_deadline = copy_start + COPY_TEXT_DEADLINE;
+    let image_deadline = copy_start + COPY_IMAGE_DEADLINE;
+
     let targets_atom = clip.atom(conn, "TARGETS");
-    let targets: Vec<Atom> = match clip.read(conn, targets_atom, ReadLimits::new(1000, 1500, 1 << 20)) {
+    let Some(tlim) = clamp_limits(ReadLimits::new(1000, 1500, 1 << 20), text_deadline, Instant::now()) else {
+        return false;
+    };
+    let targets: Vec<Atom> = match clip.read(conn, targets_atom, tlim) {
         ReadOutcome::Data(b) => b
-            .chunks_exact(4)
-            .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>().0
+            .iter()
+            .map(|c| u32::from_ne_bytes(*c))
             .collect(),
         // Very old clients know no TARGETS: they are asked directly below.
         ReadOutcome::Refused => Vec::new(),
@@ -74,27 +99,33 @@ pub fn capture(conn: &RustConnection, clip: &mut Selection, store: &mut ClipStor
         if !legacy && !targets.contains(&hint) {
             continue;
         }
-        match clip.read(conn, hint, ReadLimits::new(500, 1000, 4096)) {
+        let Some(slim) = clamp_limits(ReadLimits::new(500, 1000, 4096), text_deadline, Instant::now()) else {
+            return false;
+        };
+        match clip.read(conn, hint, slim) {
             ReadOutcome::Data(v) if !is_secret_value(&v) => {}
             ReadOutcome::Refused => {}
             _ => return false,
         }
     }
 
-    let mut fetch = |name: &str, lim: ReadLimits| -> ReadOutcome {
+    let mut fetch = |name: &str, lim: ReadLimits, dl: Instant| -> ReadOutcome {
         let atom = clip.atom(conn, name);
         if !legacy && !targets.contains(&atom) {
             return ReadOutcome::Refused;
         }
-        clip.read(conn, atom, lim)
+        let Some(clamped) = clamp_limits(lim, dl, Instant::now()) else {
+            return ReadOutcome::Timeout;
+        };
+        clip.read(conn, atom, clamped)
     };
     // `Superseded` ends the reading; what is complete by then is still worth keeping.
     let mut over = false;
-    let mut take = |name: &str, lim: ReadLimits| -> Option<Vec<u8>> {
+    let mut take = |name: &str, lim: ReadLimits, dl: Instant| -> Option<Vec<u8>> {
         if over {
             return None;
         }
-        let res = fetch(name, lim);
+        let res = fetch(name, lim, dl);
         over = res == ReadOutcome::Superseded;
         res.data().filter(|d| !d.is_empty())
     };
@@ -104,9 +135,9 @@ pub fn capture(conn: &RustConnection, clip: &mut Selection, store: &mut ClipStor
     let mut gnome = None;
     let mut kde = None;
     if !legacy {
-        uris = take(M_URIS, SHORT);
-        gnome = take(M_GNOME, SHORT);
-        kde = take(M_KDE_CUT, SHORT);
+        uris = take(M_URIS, SHORT, text_deadline);
+        gnome = take(M_GNOME, SHORT, text_deadline);
+        kde = take(M_KDE_CUT, SHORT, text_deadline);
     }
     if uris.is_none() {
         uris = gnome.as_deref().and_then(uris_from_gnome);
@@ -117,12 +148,12 @@ pub fn capture(conn: &RustConnection, clip: &mut Selection, store: &mut ClipStor
 
     let mut text = None;
     for name in TEXT_SOURCES {
-        text = take(name, SHORT);
+        text = take(name, SHORT, text_deadline);
         if text.is_some() {
             break;
         }
     }
-    let html = if legacy { None } else { take(M_HTML, SHORT) };
+    let html = if legacy { None } else { take(M_HTML, SHORT, text_deadline) };
 
     if let Some(list) = uris.as_ref().filter(|_| is_files) {
         for (mime, data) in [(M_KDE_CUT, kde), (M_GNOME, gnome), (M_TEXT, text), (M_HTML, html)] {
@@ -145,7 +176,7 @@ pub fn capture(conn: &RustConnection, clip: &mut Selection, store: &mut ClipStor
             let lim = ReadLimits::new(400, 1000, TEXT_IMAGE_CAP);
             if let Some((name, d)) = IMAGE_SOURCES
                 .iter()
-                .find_map(|n| take(n, lim).map(|d| (*n, d)))
+                .find_map(|n| take(n, lim, text_deadline).map(|d| (*n, d)))
             {
                 extras.push((name.to_string(), d));
             }
@@ -160,17 +191,21 @@ pub fn capture(conn: &RustConnection, clip: &mut Selection, store: &mut ClipStor
     let mut room = IMAGE_CAP;
     let mut extra_until: Option<Instant> = None;
     for name in IMAGE_SOURCES {
-        let lim = match extra_until {
-            None => IMAGE,
-            Some(until) => {
-                let left = until.saturating_duration_since(Instant::now());
-                ReadLimits { first: left, total: left, stall: left, cap: room }
-            }
-        };
-        if lim.total.is_zero() || room == 0 {
+        if room == 0 {
             break;
         }
-        if let Some(d) = take(name, lim) {
+        let eff_dl = extra_until.map_or(image_deadline, |u| u.min(image_deadline));
+        let Some(lim) = clamp_limits(
+            ReadLimits {
+                cap: room,
+                ..IMAGE
+            },
+            eff_dl,
+            Instant::now(),
+        ) else {
+            break;
+        };
+        if let Some(d) = take(name, lim, eff_dl) {
             room = room.saturating_sub(d.len());
             images.push((name.to_string(), d));
             extra_until
@@ -259,5 +294,21 @@ mod tests {
         for v in [&b""[..], b"0", b"public", b"not secret"] {
             assert!(!is_secret_value(v), "{v:?}");
         }
+    }
+
+    #[test]
+    fn test_clamp_limits_enforces_overall_copy_deadlines() {
+        let now = Instant::now();
+        let expired = now - Duration::from_millis(1);
+        assert!(clamp_limits(SHORT, expired, now).is_none());
+
+        let rem = Duration::from_millis(450);
+        let c = clamp_limits(IMAGE, now + rem, now).expect("remaining time");
+        assert!(c.first <= rem);
+        assert!(c.stall <= rem);
+        assert!(c.total <= rem);
+        assert_eq!(c.cap, IMAGE.cap);
+        assert_eq!(COPY_TEXT_DEADLINE, Duration::from_secs(3));
+        assert_eq!(COPY_IMAGE_DEADLINE, Duration::from_secs(10));
     }
 }

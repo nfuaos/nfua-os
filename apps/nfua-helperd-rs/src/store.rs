@@ -59,7 +59,12 @@ pub fn ensure_dir(dir: &Path, mode: u32) -> io::Result<()> {
 /// Take a lock file, waiting at most `wait`. The lock lives as long as the file; `None` = someone else
 /// has it.
 pub fn lock(path: &Path, wait: Duration) -> io::Result<Option<File>> {
-    let f = OpenOptions::new().append(true).create(true).mode(0o644).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    let f = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
     let end = Instant::now() + wait;
     loop {
         match f.try_lock() {

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::{self, detect_scale_strict, ShmSurface};
 use nfua_common_rs::text::TextEngine;
 use nfua_common_rs::xdnd::parse_uri_list;
@@ -82,6 +83,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
 
 /// Entry point for the multi-call binary. `args` does not contain the program name.
 pub fn run_entry(args: &[String]) -> i32 {
+    let _ = i18n::reload_active_locale();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{HELP}");
         return 0;
@@ -507,8 +509,23 @@ mod tests {
             assert_eq!((icon.w, icon.h), (size, size));
             assert_eq!(icon.rgba.len(), (size * size * 4) as usize);
             assert_eq!(icon.rgba[3], 0, "corner is transparent");
-            let red = icon.rgba.chunks_exact(4).filter(|p| *p == [0xd9, 0x2d, 0x20, 255]).count();
+            let red = icon.rgba.as_chunks::<4>().0.iter().filter(|p| **p == [0xd9, 0x2d, 0x20, 255]).count();
             assert!(red > 0, "red band at {size}px");
         }
+    }
+
+    #[test]
+    fn test_i18n_uk_pdf_viewer_labels() {
+        let prev = i18n::active_locale();
+        let _ = i18n::set_active_locale("uk");
+        let title = i18n::tr("PDF Viewer");
+        let open = i18n::tr("Open");
+        let fit_w = i18n::tr("Fit Width");
+        let find_ph = i18n::tr("Find in document");
+        let _ = i18n::set_active_locale(&prev);
+        assert_eq!(title, "Переглядач PDF");
+        assert_eq!(open, "Відкрити");
+        assert_eq!(fit_w, "За шириною");
+        assert_eq!(find_ph, "Знайти в документі");
     }
 }

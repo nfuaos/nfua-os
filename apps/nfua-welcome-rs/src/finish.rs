@@ -3,7 +3,6 @@
 //! Mirrors `nfua_welcome/finish.py`.
 
 use crate::extras;
-use crate::keyboard::{self, KeyboardChoice, KeyboardState};
 use crate::marker;
 use crate::os_update::{self, OsUpdateChoice};
 use crate::safety::{self, Refused};
@@ -15,24 +14,19 @@ use serde_json::{json, Map, Value};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Choice {
-    pub keyboard: Option<KeyboardChoice>,
     pub look: Option<LookChoice>,
     pub extras: Option<Vec<String>>,
     pub apps: Option<Vec<String>>,
     pub browser: Option<BrowserChoice>,
-    /// Step 3 "Display & Power".
+    /// Step 1 "Display & Power".
     #[serde(default)]
     pub system: Option<SystemChoice>,
-    /// Step 5 "Apps & Update": upgrade the NFUA OS packages on Finish.
+    /// Step 3 "Apps & Updates": upgrade the NFUA OS packages on Finish.
     #[serde(default)]
     pub os_update: Option<OsUpdateChoice>,
 }
 
 pub fn normal(choice: &Choice) -> Result<Choice, String> {
-    let kb = match &choice.keyboard {
-        Some(k) => Some(keyboard::normal(k)?),
-        None => None,
-    };
     let lk = match &choice.look {
         Some(l) => Some(studio::normal(l)?),
         None => None,
@@ -61,7 +55,6 @@ pub fn normal(choice: &Choice) -> Result<Choice, String> {
         None => None,
     };
     Ok(Choice {
-        keyboard: kb,
         look: lk,
         extras: ex,
         apps,
@@ -71,12 +64,8 @@ pub fn normal(choice: &Choice) -> Result<Choice, String> {
     })
 }
 
-pub fn plan(choice: &Choice, kb_state: Option<&KeyboardState>) -> Result<Value, String> {
+pub fn plan(choice: &Choice) -> Result<Value, String> {
     let c = normal(choice)?;
-    let kb_part = match &c.keyboard {
-        Some(k) => serde_json::to_value(keyboard::plan(k, kb_state)?).unwrap_or(json!({})),
-        None => json!({ "skipped": true }),
-    };
     let look_part = match &c.look {
         Some(l) => studio::plan(l)?,
         None => json!({ "skipped": true }),
@@ -146,7 +135,6 @@ pub fn plan(choice: &Choice, kb_state: Option<&KeyboardState>) -> Result<Value, 
         "gate": safety::gate(),
         "marker": marker::path().to_string_lossy(),
         "parts": {
-            "keyboard": kb_part,
             "system": system_part,
             "look": look_part,
             "extras": extras_part,
@@ -159,35 +147,6 @@ pub fn text(p: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     let empty = json!({});
     let parts = p.get("parts").unwrap_or(&empty);
-
-    // Keyboard
-    let k = parts.get("keyboard").unwrap_or(&empty);
-    if k.get("skipped").and_then(|v| v.as_bool()).unwrap_or(false) {
-        lines.push("Keyboard: left as it is.".to_string());
-    } else {
-        lines.push("Keyboard:".to_string());
-        if let Some(steps) = k.get("steps").and_then(|v| v.as_array()) {
-            for s in steps {
-                if let Some(w) = s.get("what").and_then(|v| v.as_str()) {
-                    lines.push(format!("  - {w}"));
-                }
-            }
-        }
-        if let Some(reds) = k.get("red").and_then(|v| v.as_array()) {
-            for r in reds {
-                if let Some(s) = r.as_str() {
-                    lines.push(format!("  ! {s}"));
-                }
-            }
-        }
-        if let Some(notes) = k.get("notes").and_then(|v| v.as_array()) {
-            for n in notes {
-                if let Some(s) = n.as_str() {
-                    lines.push(format!("  {s}"));
-                }
-            }
-        }
-    }
 
     // Display & Power (absent in plans from before this step existed: nothing printed)
     if let Some(sys) = parts.get("system") {
@@ -215,6 +174,7 @@ pub fn text(p: &Value) -> Vec<String> {
         && lk.get("ui_style").is_none()
         && lk.get("live_wallpaper").is_none()
         && lk.get("wallpaper").is_none()
+        && lk.get("taskbar_alignment").is_none()
         && lk.get("startmenu_layout").is_none()
         && lk.get("folder_icons").is_none()
         && lk.get("icon_style").is_none()
@@ -262,7 +222,7 @@ pub fn text(p: &Value) -> Vec<String> {
                 .map(|s| s.title)
                 .unwrap_or(val);
             lines.push(format!(
-                "  - shell UI design: {label} (theme.json -> ui_style={val})"
+                "  - Shell UI style: {label} (theme.json -> ui_style={val})"
             ));
         }
         if let Some(lw) = lk.get("live_wallpaper") {
@@ -286,22 +246,27 @@ pub fn text(p: &Value) -> Vec<String> {
                 "  - desktop picture: {name} (desktop/config.json -> wallpaper.mode=picture)"
             ));
         }
+        if let Some(tb) = lk.get("taskbar_alignment") {
+            let val = tb.get("value").and_then(|v| v.as_str()).unwrap_or("left");
+            let label = studio::TASKBAR_ALIGNMENTS
+                .iter()
+                .find(|(id, _)| *id == val)
+                .map(|(_, t)| *t)
+                .unwrap_or(val);
+            lines.push(format!(
+                "  - Taskbar alignment: {label} (taskbar/config.json -> alignment={val})"
+            ));
+        }
         if let Some(sm) = lk.get("startmenu_layout") {
             let val = sm.get("value").and_then(|v| v.as_str()).unwrap_or("classic");
-            let label = if val == "classic" {
-                "Classic 2-column"
-            } else {
-                "Modern Grid"
-            };
-            if sm.get("available").and_then(|v| v.as_bool()).unwrap_or(false) {
-                lines.push(format!(
-                    "  - Start menu layout: {label} (nfua-startmenu --set layout={val})"
-                ));
-            } else {
-                lines.push(format!(
-                    "  - Start menu layout: {label} (skipped: NFUA Start menu is not installed)"
-                ));
-            }
+            let label = studio::START_MENU_LAYOUTS
+                .iter()
+                .find(|(id, _)| *id == val)
+                .map(|(_, t)| *t)
+                .unwrap_or(val);
+            lines.push(format!(
+                "  - Start menu style: {label} (startmenu/config.json -> layout={val})"
+            ));
         }
         if let Some(fi) = lk.get("folder_icons") {
             let val = fi.get("value").and_then(|v| v.as_str()).unwrap_or("classic");
@@ -346,11 +311,11 @@ pub fn text(p: &Value) -> Vec<String> {
                 .unwrap_or_else(|| format!("{val} px"));
             if cr.get("available").and_then(|v| v.as_bool()).unwrap_or(false) {
                 lines.push(format!(
-                    "  - window corners: {label} (frames/config.json -> corner_radius={val}; nfua-wm --reload)"
+                    "  - Corners: {label} (frames/config.json -> corner_radius={val}; nfua-wm --reload)"
                 ));
             } else {
                 lines.push(format!(
-                    "  - window corners: {label} ({val} px; skipped: NFUA Frames is not installed)"
+                    "  - Corners: {label} ({val} px; skipped: NFUA Frames is not installed)"
                 ));
             }
         }
@@ -510,14 +475,6 @@ where
     let mut all_ok = true;
     let mut parts = Map::new();
 
-    if let Some(ref kb) = c.keyboard {
-        on_step("keyboard", "Setting up the keyboard...");
-        let r = keyboard::apply(kb, None, |w| on_step("keyboard", w))?;
-        let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-        all_ok &= ok;
-        parts.insert("keyboard".into(), r);
-    }
-
     if let Some(ref sc) = c.system {
         on_step("system", "Applying display, power, mouse & sound settings...");
         let r = system_setup::apply(sc, |w| on_step("system", w))?;
@@ -664,7 +621,7 @@ where
     }
 
     let mut summary = Map::new();
-    for p in ["keyboard", "system", "look", "extras", "os_update"] {
+    for p in ["system", "look", "extras", "os_update"] {
         let status = match parts.get(p) {
             None => "skipped",
             Some(v) => {

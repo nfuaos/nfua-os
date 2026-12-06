@@ -40,11 +40,11 @@ impl Sha256 {
             let block = std::mem::take(&mut self.rest);
             self.block(&block);
         }
-        let mut blocks = data.chunks_exact(64);
-        for b in &mut blocks {
+        let (chunks, rem) = data.as_chunks::<64>();
+        for b in chunks {
             self.block(b);
         }
-        self.rest.extend_from_slice(blocks.remainder());
+        self.rest.extend_from_slice(rem);
     }
 
     pub fn finish(mut self) -> String {
@@ -54,7 +54,7 @@ impl Sha256 {
             end.push(0);
         }
         end.extend_from_slice(&(self.len * 8).to_be_bytes());
-        for b in end.chunks_exact(64) {
+        for b in end.as_chunks::<64>().0 {
             self.block(b);
         }
         self.h.iter().map(|x| format!("{x:08x}")).collect()
@@ -62,8 +62,8 @@ impl Sha256 {
 
     fn block(&mut self, block: &[u8]) {
         let mut w = [0u32; 64];
-        for (i, c) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+        for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*c);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);

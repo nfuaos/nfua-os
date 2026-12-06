@@ -265,8 +265,10 @@ pub mod tests {
         last.trim().into()
     }
 
-    fn server(dir: &Path, wait: u64, here: bool) -> (Arc<Debconf>, Arc<Mutex<Vec<(String, String)>>>) {
-        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    type SeenQuestions = Arc<Mutex<Vec<(String, String)>>>;
+
+    fn server(dir: &Path, wait: u64, here: bool) -> (Arc<Debconf>, SeenQuestions) {
+        let seen: SeenQuestions = Arc::default();
         let s = seen.clone();
         let ask: Ask = Box::new(move |q, t| s.lock().unwrap().push((q.into(), t.into())));
         let d = Debconf::start(dir, "0123456789abcdef0", Duration::from_secs(wait), ask, Box::new(move || here)).unwrap();

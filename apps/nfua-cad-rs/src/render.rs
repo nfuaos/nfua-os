@@ -6,6 +6,7 @@
 //!   4K fullscreen Ctrl+Alt+Del page, touching only the active UI bounding tiles (~1–3 MB
 //!   instead of 33 MB of solid background pixels!).
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme;
@@ -36,7 +37,7 @@ impl Rgba {
         Self { r, g, b, a: 255 }
     }
 
-    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
 
@@ -182,7 +183,7 @@ pub fn look(light: bool, accent_hex: &str) -> CadLook {
             bg: (242, 242, 242),
             text: (0, 0, 0),
             dim: Rgba::rgb(76, 76, 76),
-            hover: Rgba::rgba(0, 0, 0, 20),
+            hover: Rgba::new(0, 0, 0, 20),
             disabled: Rgba::rgb(154, 154, 154),
             panel: Rgba::rgb(255, 255, 255),
             panel_border: Rgba::rgb(196, 196, 196),
@@ -209,12 +210,12 @@ pub fn look(light: bool, accent_hex: &str) -> CadLook {
         CadLook {
             bg,
             text: ink,
-            dim: Rgba::rgba(ink.0, ink.1, ink.2, 190),
-            hover: Rgba::rgba(ink.0, ink.1, ink.2, 30),
-            disabled: Rgba::rgba(ink.0, ink.1, ink.2, 110),
-            panel: Rgba::rgba(ink.0, ink.1, ink.2, 12),
-            panel_border: Rgba::rgba(ink.0, ink.1, ink.2, 40),
-            warn_bg: Rgba::rgba(245, 166, 35, 30),
+            dim: Rgba::new(ink.0, ink.1, ink.2, 190),
+            hover: Rgba::new(ink.0, ink.1, ink.2, 30),
+            disabled: Rgba::new(ink.0, ink.1, ink.2, 110),
+            panel: Rgba::new(ink.0, ink.1, ink.2, 12),
+            panel_border: Rgba::new(ink.0, ink.1, ink.2, 40),
+            warn_bg: Rgba::new(245, 166, 35, 30),
             warn_text: (255, 241, 168),
             warn_icon: (255, 208, 74),
             menu: (43, 43, 43),
@@ -605,10 +606,10 @@ impl TileBlitter {
 
         // 0. Header: emblem + title on the left, key hint on the right.
         if let Some((hx, hy, hw, hh)) = m.header_rect() {
-            if let Some(r) = clamp((hx, hy - 2, m.px(520).min(hw), hh + 4)) {
+            if let Some(r) = clamp((hx, hy - 2, m.px(680).min(hw), hh + 4)) {
                 tiles.push(r);
             }
-            let rw = m.px(320).min(hw);
+            let rw = m.px(440).min(hw);
             if let Some(r) = clamp((hx + hw - rw, hy - 2, rw, hh + 4)) {
                 tiles.push(r);
             }
@@ -628,7 +629,7 @@ impl TileBlitter {
                 }
             } else if m.page == "main" && ((m.checking_n > 0 && !m.checking) || (m.checking && m.raw()))
             {
-                let tw = m.px(760).min(mw);
+                let tw = m.px(980).min(mw);
                 if let Some(r) = clamp((mx + (mw - tw) / 2, my + m.px(86), tw, m.px(40))) {
                     tiles.push(r);
                 }
@@ -713,7 +714,7 @@ impl TileBlitter {
 
         // 8. Footer limits line
         if m.footer && matches!(m.page, "main" | "troubleshoot") {
-            let fw = m.px(820).min(mw);
+            let fw = m.px(1100).min(mw);
             if let Some(r) = clamp((mx + (mw - fw) / 2, my + mh - m.px(34), fw, m.px(28))) {
                 tiles.push(r);
             }
@@ -889,6 +890,45 @@ fn draw_text_rect(
     cv.draw_text(eng, tx, by, x + w, s, size, scale, role, rgb);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_text_rect_fit(
+    cv: &mut CanvasView<'_>,
+    text: &mut Option<TextEngine>,
+    rect: (i32, i32, i32, i32),
+    align: Align,
+    s: &str,
+    rgb: (u8, u8, u8),
+    size: f32,
+    bold: bool,
+    scale: f32,
+) {
+    if !cv.intersects(rect) || s.is_empty() {
+        return;
+    }
+    let Some(eng) = text.as_mut() else {
+        return;
+    };
+    let role = if bold {
+        FontRole::UiBold
+    } else {
+        FontRole::UiRegular
+    };
+    let w = rect.2.max(1);
+    let mut chosen = size;
+    for cand in [size, (size - 1.5).max(9.5), (size - 3.0).max(9.5), (size - 4.5).max(9.5)] {
+        chosen = cand;
+        if eng.measure_width(s, cand, scale, role) <= w {
+            break;
+        }
+    }
+    let fitted = if eng.measure_width(s, chosen, scale, role) > w {
+        eng.elide_right(s, w, chosen, scale, role)
+    } else {
+        s.to_string()
+    };
+    draw_text_rect(cv, text, rect, align, &fitted, rgb, chosen, bold, scale);
+}
+
 fn fill_rgba(cv: &mut CanvasView<'_>, rect: (i32, i32, i32, i32), col: Rgba) {
     cv.blend_rect(rect.0, rect.1, rect.2, rect.3, col.tuple(), col.a);
 }
@@ -936,7 +976,7 @@ fn fill_polygon(cv: &mut CanvasView<'_>, pts: &[(f32, f32)], rgb: (u8, u8, u8)) 
             }
         }
         xs.sort_by(|a, b| a.total_cmp(b));
-        for pair in xs.chunks_exact(2) {
+        for pair in xs.as_chunks::<2>().0 {
             let xa = (pair[0].floor() as i32).max(cv.ox);
             let xb = (pair[1].ceil() as i32).min(cv.ox + cv.w - 1);
             for px in xa..=xb {
@@ -1118,7 +1158,7 @@ fn paint_tile(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model,
     let lh = m.px(17);
     let mut ly = if lines.len() > 1 { y + m.px(64) } else { y + m.px(72) };
     for ln in &lines {
-        draw_text_rect(cv, text, (x + m.px(4), ly + off, w - m.px(8), lh), Align::Center, ln, c.text, size, true, m.s);
+        draw_text_rect_fit(cv, text, (x + m.px(4), ly + off, w - m.px(8), lh), Align::Center, ln, c.text, size, true, m.s);
         ly += lh + m.px(1);
     }
 }
@@ -1144,7 +1184,7 @@ fn paint_list_tile(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &M
         paint_badge(cv, text, m, c, right, y + (h - kh) / 2 + off, kh, &k, (hover || focus).then_some(t));
     }
     let lx = x + m.px(48);
-    draw_text_rect(cv, text, (lx, y + off, (right - m.px(8) - lx).max(1), h), Align::Left, &it.label, c.text, 16.0, true, m.s);
+    draw_text_rect_fit(cv, text, (lx, y + off, (right - m.px(8) - lx).max(1), h), Align::Left, &it.label, c.text, 16.0, true, m.s);
 }
 
 /// Bottom-left `Troubleshoot ▸` corner with its `[R]` badge.
@@ -1170,7 +1210,7 @@ fn paint_corner(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Mode
     if let Some(k) = key_label(m, it) {
         lx += paint_badge(cv, text, m, c, lx, y + (h - kh) / 2, kh, &k, (hover || focus).then_some(t)) + m.px(10);
     }
-    draw_text_rect(cv, text, (lx, y, (x + w - lx).max(1), h), Align::Left, &it.label, c.text, 16.0, false, m.s);
+    draw_text_rect_fit(cv, text, (lx, y, (x + w - lx - m.px(4)).max(1), h), Align::Left, &it.label, c.text, 16.0, false, m.s);
 }
 
 fn paint_button(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model, c: &CadLook, it: &Item) {
@@ -1184,8 +1224,8 @@ fn paint_button(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Mode
     let badge = key_label(m, it).filter(|_| it.enabled);
     let kh = (h - m.px(12)).max(m.px(14));
     let kw = badge.as_deref().map_or(0, |k| badge_width(text, m, kh, k));
-    let lab_w = w - if kw > 0 { kw + m.px(10) } else { 0 };
-    draw_text_rect(cv, text, (x, y + off, lab_w, h), Align::Center, &it.label, fg, 15.0, true, m.s);
+    let lab_w = (w - m.px(8) - if kw > 0 { kw + m.px(10) } else { 0 }).max(1);
+    draw_text_rect_fit(cv, text, (x + m.px(4), y + off, lab_w, h), Align::Center, &it.label, fg, 15.0, true, m.s);
     if let Some(k) = badge {
         paint_badge(cv, text, m, c, x + w - m.px(8) - kw, y + (h - kh) / 2 + off, kh, &k, (hover || focus).then_some(t));
     }
@@ -1270,7 +1310,7 @@ fn paint_menu(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Model,
             right -= kw;
             paint_badge(cv, text, m, c, right, y + (h - kh) / 2, kh, &k, None);
         }
-        draw_text_rect(
+        draw_text_rect_fit(
             cv,
             text,
             (x + m.px(16), y, (right - m.px(8) - x - m.px(16)).max(1), h),
@@ -1301,14 +1341,14 @@ fn paint_header(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Mode
     let sep = m.px(2).max(1);
     cv.fill_rect(x, hy + hh / 2 - m.px(10), sep, m.px(20), LOGO_OUTER);
     x += sep + m.px(14);
-    draw_text_rect(cv, text, (x, hy, m.px(260), hh), Align::Left, HEADER_SUB, c.dim.over(c.bg), 18.0, false, m.s);
-    let rw = m.px(300);
-    draw_text_rect(
+    draw_text_rect_fit(cv, text, (x, hy, m.px(340), hh), Align::Left, i18n::tr(HEADER_SUB), c.dim.over(c.bg), 18.0, false, m.s);
+    let rw = m.px(400);
+    draw_text_rect_fit(
         cv,
         text,
         (hx + hw - m.px(32) - rw, hy, rw, hh),
         Align::Right,
-        HEADER_HINT,
+        i18n::tr(HEADER_HINT),
         c.dim.over(c.bg),
         13.0,
         false,
@@ -1470,14 +1510,18 @@ fn paint_panel(
         let dim_rgb = c.dim.over(c.bg);
         if m.page == "main" && m.checking_n > 0 && !m.checking {
             let n = m.checking_n;
-            let msg = format!(
-                "Waiting for {n} window{} to answer\u{2026}",
-                if n == 1 { "" } else { "s" }
-            );
-            draw_text_rect(
+            let msg = if i18n::current_locale() == "en" {
+                format!(
+                    "Waiting for {n} window{} to answer\u{2026}",
+                    if n == 1 { "" } else { "s" }
+                )
+            } else {
+                format!("{} {n}\u{2026}", i18n::tr("Waiting for"))
+            };
+            draw_text_rect_fit(
                 cv,
                 text,
-                (mx, my + m.px(90), mw, m.px(30)),
+                (mx + m.px(20), my + m.px(90), mw - m.px(40), m.px(30)),
                 Align::Center,
                 &msg,
                 dim_rgb,
@@ -1486,12 +1530,12 @@ fn paint_panel(
                 m.s,
             );
         } else if m.page == "main" && m.checking && m.raw() {
-            draw_text_rect(
+            draw_text_rect_fit(
                 cv,
                 text,
-                (mx, my + m.px(90), mw, m.px(30)),
+                (mx + m.px(20), my + m.px(90), mw - m.px(40), m.px(30)),
                 Align::Center,
-                "Looking for the program that holds the keyboard\u{2026}",
+                i18n::tr("Looking for the program that holds the keyboard\u{2026}"),
                 dim_rgb,
                 16.0,
                 false,
@@ -1518,40 +1562,45 @@ fn paint_panel(
             .iter()
             .any(|r| matches!(r.kind, "focused" | "popup"));
     let head = if has_hung {
-        "Not responding"
+        i18n::tr("Not responding")
     } else if has_slow {
-        "Not answering yet"
+        i18n::tr("Not answering yet")
     } else if has_raw_suspect {
-        "These may be holding the keyboard and mouse"
+        i18n::tr("These may be holding the keyboard and mouse")
     } else {
-        "Programs"
+        i18n::tr("Programs")
     };
-    draw_text_rect(
-        cv,
-        text,
-        (x + m.px(20), y + m.px(10), w - m.px(40), m.px(34)),
-        Align::Left,
-        head,
-        c.text,
-        20.0,
-        false,
-        m.s,
-    );
 
+    let mut more_w = 0;
     if m.rows.len() > 1 {
         let vis = m.visible();
         let vis_len = vis.end.saturating_sub(vis.start);
-        let more = if m.rows.len() > vis_len {
+        let more = if i18n::current_locale() == "en" {
+            if m.rows.len() > vis_len {
+                format!(
+                    "{}\u{2013}{} of {} programs  \u{2191}\u{2193} / wheel",
+                    vis.start + 1,
+                    vis.end,
+                    m.rows.len()
+                )
+            } else {
+                format!("{} programs", m.rows.len())
+            }
+        } else if m.rows.len() > vis_len {
             format!(
-                "{}\u{2013}{} of {} programs  \u{2191}\u{2193} / wheel",
+                "{}\u{2013}{} / {} {}  \u{2191}\u{2193}",
                 vis.start + 1,
                 vis.end,
-                m.rows.len()
+                m.rows.len(),
+                i18n::tr("Programs")
             )
         } else {
-            format!("{} programs", m.rows.len())
+            format!("{} {}", m.rows.len(), i18n::tr("Programs"))
         };
-        draw_text_rect(
+        if let Some(eng) = text.as_mut() {
+            more_w = eng.measure_width(&more, 13.0, m.s, FontRole::UiRegular);
+        }
+        draw_text_rect_fit(
             cv,
             text,
             (x + m.px(20), y + m.px(14), w - m.px(40), m.px(30)),
@@ -1564,6 +1613,23 @@ fn paint_panel(
         );
     }
 
+    let head_max_w = if more_w > 0 {
+        (w - m.px(56) - more_w).max(m.px(180))
+    } else {
+        w - m.px(40)
+    };
+    draw_text_rect_fit(
+        cv,
+        text,
+        (x + m.px(20), y + m.px(10), head_max_w, m.px(34)),
+        Align::Left,
+        head,
+        c.text,
+        20.0,
+        false,
+        m.s,
+    );
+
     for i in m.visible() {
         let r = &m.rows[i];
         let ry = y + m.px(52) + ((i - m.top) as i32) * m.px(56);
@@ -1574,7 +1640,13 @@ fn paint_panel(
         if row_focused {
             fill_rgba(cv, (x + m.px(4), ry, w - m.px(8), m.px(52)), c.hover);
         }
-        let tw = (w - m.px(20) - m.px(360)).max(m.px(100));
+        let first_btn_x = items
+            .iter()
+            .filter(|it| it.row == Some(i))
+            .map(|it| it.rect.0)
+            .min()
+            .unwrap_or(x + w - m.px(20) - m.px(340));
+        let tw = (first_btn_x - x - m.px(32)).max(m.px(100));
         let title_str = if let Some(eng) = text.as_mut() {
             eng.elide_right(&r.title, tw, 16.0, m.s, FontRole::UiBold)
         } else {
@@ -1648,26 +1720,35 @@ fn paint_warning(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Mod
         m.s,
     );
 
-    let what = if m.raw_kbd && m.raw_ptr {
-        "keyboard and mouse"
-    } else if m.raw_kbd {
-        "keyboard"
-    } else {
-        "mouse"
-    };
-    let first = if m.raw_kbd {
+    let is_en = i18n::current_locale() == "en";
+    let first = if !m.raw_kbd {
+        i18n::tr("Another program holds the mouse. Clicks here also reach it.").to_string()
+    } else if is_en {
+        let what = if m.raw_kbd && m.raw_ptr {
+            "keyboard and mouse"
+        } else {
+            "keyboard"
+        };
         format!("Another program holds the {what}. Keys you press here also reach it.")
     } else {
-        "Another program holds the mouse. Clicks here also reach it.".to_string()
+        let what_tr = if m.raw_kbd && m.raw_ptr {
+            i18n::tr("keyboard and mouse")
+        } else {
+            i18n::tr("Keyboard")
+        };
+        format!(
+            "{} ({what_tr})",
+            i18n::tr("Another program holds the mouse. Clicks here also reach it.")
+        )
     };
     let second = if !m.rows.is_empty() {
-        "Force kill it (F) to get them back."
+        i18n::tr("Force kill it (F) to get them back.")
     } else {
-        "Pick a window to end (K) if you know which one."
+        i18n::tr("Pick a window to end (K) if you know which one.")
     };
     let lx = tx + s + m.px(14);
     let lw = (w - (lx - x) - m.px(10)).max(20);
-    draw_text_rect(
+    draw_text_rect_fit(
         cv,
         text,
         (lx, y + m.px(6), lw, m.px(22)),
@@ -1678,7 +1759,7 @@ fn paint_warning(cv: &mut CanvasView<'_>, text: &mut Option<TextEngine>, m: &Mod
         false,
         m.s,
     );
-    draw_text_rect(
+    draw_text_rect_fit(
         cv,
         text,
         (lx, y + m.px(29), lw, m.px(22)),
@@ -1774,12 +1855,12 @@ fn render_page_into(
         if m.page == "troubleshoot" {
             if let Some(first_link) = items.iter().find(|it| it.kind == "link") {
                 let (x, y, _w, _h) = first_link.rect;
-                draw_text_rect(
+                draw_text_rect_fit(
                     cv,
                     text,
                     (x, y - m.px(60), m.px(600), m.px(40)),
                     Align::Left,
-                    "Troubleshoot",
+                    i18n::tr("Troubleshoot"),
                     c.text,
                     28.0,
                     false,
@@ -1816,18 +1897,18 @@ fn render_page_into(
 
     if !m.status.is_empty() {
         let sr = m.status_rect();
-        draw_text_rect(cv, text, sr, Align::Center, &m.status, c.text, 16.0, false, m.s);
+        draw_text_rect_fit(cv, text, sr, Align::Center, &m.status, c.text, 16.0, false, m.s);
     }
 
     if m.footer && matches!(m.page, "main" | "troubleshoot") {
         let (mx, my, mw, mh) = m.mon;
         let dim_rgb = c.dim.over(c.bg);
-        draw_text_rect(
+        draw_text_rect_fit(
             cv,
             text,
-            (mx, my + mh - m.px(30), mw, m.px(20)),
+            (mx + m.px(24), my + mh - m.px(30), mw - m.px(48), m.px(20)),
             Align::Center,
-            FOOTER,
+            i18n::tr(FOOTER),
             dim_rgb,
             13.0,
             false,
@@ -1875,26 +1956,26 @@ pub fn render_banner(
     let mut cv = CanvasView::new(surface.pixels_mut(), w, h, 0, 0);
     cv.clear(c.banner);
     cv.stroke_rect(0, 0, w, h, m.px(1).max(1), c.banner_border);
-    draw_text_rect(
+    draw_text_rect_fit(
         &mut cv,
         text,
-        (0, m.px(6), w, m.px(28)),
+        (m.px(16), m.px(6), (w - m.px(32)).max(1), m.px(28)),
         Align::Center,
-        "Click the window you want to end. Esc cancels.",
+        i18n::tr("Click the window you want to end. Esc cancels."),
         c.banner_text,
         17.0,
         false,
         m.s,
     );
     let sub = if raw_ptr {
-        "The click also reaches that window: another program holds the mouse."
+        i18n::tr("The click also reaches that window: another program holds the mouse.")
     } else {
-        "Nothing is ended until you choose on the next page."
+        i18n::tr("Nothing is ended until you choose on the next page.")
     };
-    draw_text_rect(
+    draw_text_rect_fit(
         &mut cv,
         text,
-        (0, m.px(34), w, m.px(22)),
+        (m.px(16), m.px(34), (w - m.px(32)).max(1), m.px(22)),
         Align::Center,
         sub,
         c.banner_text,

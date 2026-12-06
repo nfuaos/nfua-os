@@ -10,6 +10,7 @@
 //! - Single-display "Only one display found." + "Detect" button state
 //! - Error/status message area, key hint and pinned bottom "Display settings" link
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use nfua_common_rs::theme::{self, ThemeMode, ThemeSnapshot};
@@ -347,7 +348,7 @@ pub fn render_flyout(
         s(PAD + LOGO + 10.0),
         s(22.0 + 17.0),
         pw - s(PAD),
-        "Project",
+        i18n::tr("Project"),
         20.0,
         scale,
         FontRole::UiRegular,
@@ -364,7 +365,7 @@ pub fn render_flyout(
             s(PAD),
             s(y_log) + (s(CHIP_H) + a_c - d_c) / 2,
             pw - s(PAD),
-            "No display information yet",
+            i18n::tr("No display information yet"),
             12.0,
             scale,
             FontRole::UiRegular,
@@ -373,7 +374,7 @@ pub fn render_flyout(
         y_log += CHIP_H + 4.0;
     }
     for b in badges.iter().take(MAX_CHIPS) {
-        let lbl = b.label();
+        let lbl = b.localized_label();
         let tw = text.layout_line(&lbl, 12.0, scale, FontRole::UiRegular).width_phys;
         let cx = s(PAD);
         let cy = s(y_log);
@@ -397,12 +398,17 @@ pub fn render_flyout(
         y_log += CHIP_H + 4.0;
     }
     if badges.len() > MAX_CHIPS {
+        let more_lbl = if i18n::current_locale() == "en" {
+            format!("+{} more", badges.len() - MAX_CHIPS)
+        } else {
+            format!("+{} {}", badges.len() - MAX_CHIPS, i18n::tr("More"))
+        };
         surf.draw_text(
             text,
             s(PAD),
             s(y_log) + a_c,
             pw - s(PAD),
-            &format!("+{} more", badges.len() - MAX_CHIPS),
+            &more_lbl,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -477,16 +483,38 @@ pub fn render_flyout(
             scale,
         );
 
-        // Centred 13px title along the bottom
+        // Centred title along the bottom (auto-fits width so translated labels never clip)
         let title = choice_title(choice_id);
-        let ttw = text.layout_line(title, 13.0, scale, FontRole::UiRegular).width_phys;
+        let max_title_w = (tw - s(10.0)).max(8);
+        let mut title_px = 13.0f32;
+        if text
+            .layout_line(title, title_px, scale, FontRole::UiRegular)
+            .width_phys
+            > max_title_w
+        {
+            for candidate in [12.0f32, 11.0, 10.0] {
+                title_px = candidate;
+                if text
+                    .layout_line(title, candidate, scale, FontRole::UiRegular)
+                    .width_phys
+                    <= max_title_w
+                {
+                    break;
+                }
+            }
+        }
+        let title_shown = text.elide_right(title, max_title_w, title_px, scale, FontRole::UiRegular);
+        let ttw_shown = text
+            .layout_line(&title_shown, title_px, scale, FontRole::UiRegular)
+            .width_phys;
+        let (a_fit, _, _) = text.line_metrics(title_px, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
-            tx + ((tw - ttw) / 2).max(s(6.0)),
-            ty + th - s(14.0) - (a_t / 6),
+            tx + ((tw - ttw_shown) / 2).max(s(5.0)),
+            ty + th - s(14.0) - (a_fit / 6).max(a_t / 6).min(a_fit),
             tx + tw - s(4.0),
-            title,
-            13.0,
+            &title_shown,
+            title_px,
             scale,
             FontRole::UiRegular,
             ink,
@@ -514,7 +542,7 @@ pub fn render_flyout(
             s(PAD),
             s(y_log) + a_rh,
             pw - s(PAD),
-            "Refresh rate",
+            i18n::tr("Refresh rate"),
             12.0,
             scale,
             FontRole::UiRegular,
@@ -585,7 +613,7 @@ pub fn render_flyout(
             s(PAD),
             s(y_log) + a_one,
             pw - s(PAD),
-            "Only one display found.",
+            i18n::tr("Only one display found."),
             14.0,
             scale,
             FontRole::UiRegular,
@@ -596,7 +624,7 @@ pub fn render_flyout(
         let bx = s(PAD);
         let by = s(y_log);
         let bh = s(28.0);
-        let lbl = "Detect";
+        let lbl = i18n::tr("Detect");
         let tw = text.layout_line(lbl, 14.0, scale, FontRole::UiRegular).width_phys;
         let bw = (tw + s(36.0)).max(s(80.0));
         let is_hov = st.hovered == HoverTarget::Detect && !st.busy;
@@ -653,20 +681,41 @@ pub fn render_flyout(
     }
 
     if tiles_enabled {
+        let hint_lbl = i18n::tr(KEY_HINT);
+        let max_hint_w = (pw - s(PAD * 2.0)).max(8);
+        let mut hint_px = 11.0f32;
+        if text
+            .layout_line(hint_lbl, hint_px, scale, FontRole::UiRegular)
+            .width_phys
+            > max_hint_w
+        {
+            for candidate in [10.0f32, 9.5] {
+                hint_px = candidate;
+                if text
+                    .layout_line(hint_lbl, candidate, scale, FontRole::UiRegular)
+                    .width_phys
+                    <= max_hint_w
+                {
+                    break;
+                }
+            }
+        }
+        let hint_shown =
+            text.elide_right(hint_lbl, max_hint_w, hint_px, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             s(PAD),
             hint_y,
             pw - s(PAD),
-            KEY_HINT,
-            11.0,
+            &hint_shown,
+            hint_px,
             scale,
             FontRole::UiRegular,
             pal.dim,
         );
     }
 
-    let link_lbl = "Display settings";
+    let link_lbl = i18n::tr("Display settings");
     let (a_lk, d_lk, _) = text.line_metrics(14.0, scale, FontRole::UiRegular);
     let lk_w = text
         .layout_line(link_lbl, 14.0, scale, FontRole::UiRegular)
@@ -859,7 +908,7 @@ mod tests {
             for (cx, cy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
                 assert_eq!(px_at(&surf, cx, cy), blue, "rounded logo corner at scale {scale}");
             }
-            assert!(x1 - x0 + 1 <= (LOGO * scale).round() as i32);
+            assert!(x1 - x0 < (LOGO * scale).round() as i32);
             for (i, r) in hits.tiles.iter().enumerate() {
                 assert!(r.w > 0 && r.h > 0);
                 assert_eq!(

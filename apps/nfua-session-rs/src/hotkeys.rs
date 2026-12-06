@@ -30,8 +30,13 @@ const XK_KP_DELETE: u32 = 0xff9f;
 /// What Ctrl+Alt+Del runs, whatever `hotkeys.json` says.
 const SECURITY_COMMAND: [&str; 2] = ["nfua-cad", "--show"];
 /// Hotkeys that work over fullscreen programs without `"raw": true`.
+///
+/// The screen snip key is one of them: snipping an open popup (combobox dropdown, context menu)
+/// is the point, and such a popup holds an active keyboard grab that blocks every passive grab, so
+/// the first press used to vanish into the popup.
 const DEFAULT_RAW: &[&str] = &[
     "<Primary><Shift>Escape",
+    "<Super><Shift>s",
     "<Super>l",
     "<Alt>z",
     "XF86AudioRaiseVolume",
@@ -39,6 +44,8 @@ const DEFAULT_RAW: &[&str] = &[
     "XF86AudioMute",
     "XF86MonBrightnessUp",
     "XF86MonBrightnessDown",
+    "XF86KbdBrightnessUp",
+    "XF86KbdBrightnessDown",
     "XF86AudioPlay",
     "XF86AudioPause",
     "XF86AudioStop",
@@ -219,6 +226,8 @@ pub fn default_hotkeys() -> Vec<Hotkey> {
         ("XF86AudioMute", "nfua-osd volume mute", "Mute"),
         ("XF86MonBrightnessUp", "nfua-osd brightness up", "Brightness up"),
         ("XF86MonBrightnessDown", "nfua-osd brightness down", "Brightness down"),
+        ("XF86KbdBrightnessUp", "nfua-osd kbd-brightness up", "Keyboard brightness up"),
+        ("XF86KbdBrightnessDown", "nfua-osd kbd-brightness down", "Keyboard brightness down"),
         ("XF86AudioPlay", "nfua-osd media play", "Play / pause"),
         ("XF86AudioPause", "nfua-osd media pause", "Pause"),
         ("XF86AudioStop", "nfua-osd media stop", "Stop"),
@@ -537,6 +546,25 @@ pub fn import_into(xml: &Path, target: &Path) -> Result<Value, String> {
 
 // ---------------------------------------------------------------------------- grab engine
 
+/// Modifier mask (`Mod2` fallback) currently holding `XK_NUM_LOCK`.
+pub(crate) fn numlock_mod_mask(conn: &RustConnection) -> ModMask {
+    let bits = Keymap::load(conn)
+        .map(|km| km.numlock_bits())
+        .unwrap_or_else(|_| u16::from(ModMask::M2));
+    for (bit, m) in [
+        (1 << 3, ModMask::M1),
+        (1 << 4, ModMask::M2),
+        (1 << 5, ModMask::M3),
+        (1 << 6, ModMask::M4),
+        (1 << 7, ModMask::M5),
+    ] {
+        if bits & bit != 0 {
+            return m;
+        }
+    }
+    ModMask::M2
+}
+
 /// Every combination of the lock modifiers in `locks`, each once.
 pub fn lock_permutations(locks: &[u16]) -> Vec<u16> {
     let mut out = vec![0u16];
@@ -613,6 +641,10 @@ impl Keymap {
 
     fn lock_mask(&self) -> u16 {
         self.locks.iter().fold(0, |a, b| a | b)
+    }
+
+    fn numlock_bits(&self) -> u16 {
+        self.locks.get(1).copied().filter(|&b| b != 0).unwrap_or_else(|| u16::from(ModMask::M2))
     }
 
     /// Keycodes producing `keysym` and whether Shift is part of it. Unshifted keys of the first
@@ -1104,6 +1136,14 @@ mod tests {
         };
         assert_eq!(command_of("<Super>i").as_deref(), Some("nfua-settings"));
         assert_eq!(command_of("<Primary><Shift>Escape").as_deref(), Some("nfua-taskmgr --show"));
+        assert_eq!(
+            command_of("XF86KbdBrightnessUp").as_deref(),
+            Some("nfua-osd kbd-brightness up")
+        );
+        assert_eq!(
+            command_of("XF86KbdBrightnessDown").as_deref(),
+            Some("nfua-osd kbd-brightness down")
+        );
     }
 
     #[test]
@@ -1139,6 +1179,11 @@ mod tests {
             assert!(Binding::new(&Hotkey::new(a, "x", ""), false).raw, "{a}");
         }
         assert!(is_default_raw(&accel("<Shift><Control>Escape")) && is_default_raw(&accel("<Super>L")));
+        // The snip key, also as an imported binding without the field, in any modifier order.
+        assert!(is_default_raw(&accel("<Shift><Super>s")) && is_default_raw(&accel("<Super><Shift>S")));
+        let imported: Hotkey =
+            serde_json::from_str(r#"{"accel":"<Super><Shift>s","command":"snip","comment":"imported"}"#).unwrap();
+        assert!(Binding::new(&imported, false).raw);
         for a in ["<Super>e", "z", "<Primary>Escape", "<Alt><Shift>z"] {
             assert!(!is_default_raw(&accel(a)), "{a}");
         }

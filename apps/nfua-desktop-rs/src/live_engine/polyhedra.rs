@@ -23,14 +23,18 @@
 //! during a dwell, invisibly.
 //!
 //! # Rendering
-//! The whole drawing stays inside the projected cage sphere, so the dirty region is one fixed
-//! square per screen size (≈ 19 % of a 4K frame). Its backdrop (radial gradient + ordered dither)
-//! is cached once; each frame restores it and redraws the solid in row bands on the live pool.
-//! Every pixel's value depends only on the frame and its own coordinates, never on the band split,
-//! so incremental frames are pixel-identical to full ones.
+//! The whole drawing stays inside the projected cage sphere: one fixed square per screen size
+//! (≈ 19 % of a 4K frame), split into 32 × 32 px tiles. Its backdrop (radial gradient + ordered
+//! dither + the static silhouette ring) is cached once. Each frame bins its front facets (the
+//! meshes are closed, so back faces are culled) and lines into the tiles they can touch; only
+//! tiles touched now or last frame are restored and redrawn, each with its own 2 KB `u16` depth
+//! buffer (quantised over the crystal's depth span), and they reach the X server as at most 16
+//! disjoint rectangles. Tile rows run on a pool of at most 4 threads (one core complex), small
+//! frames on the calling thread. Every pixel's value depends only on the frame and its own
+//! coordinates, never on the tile split, so incremental frames are pixel-identical to full ones.
 
-use super::{live_pool, lock, split_rows, DirtyRect, LiveDirty};
-use std::sync::{Mutex, OnceLock};
+use super::{live_worker_count, lock, palette, split_rows, DirtyRect, LiveColor, LiveDirty, WorkerPool};
+use std::sync::OnceLock;
 
 type V3 = [f64; 3];
 
@@ -72,10 +76,11 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 }
 
 /// The golden ratio φ = (1 + √5) / 2.
-pub const PHI: f64 = 1.618_033_988_749_895;
+pub const PHI: f64 = std::f64::consts::GOLDEN_RATIO;
 
-/// Phase units per full morph cycle. The desktop advances `live_phase` by 0.45 / s and wraps it
-/// at 1000, so one cycle lasts ≈ 89 s and 40 divides the wrap: the loop is seamless.
+/// Phase units per full morph cycle. The desktop advances `live_phase` by 0.45 / s ×
+/// `wallpaper.live_speed` and wraps it at 1000, so one cycle lasts ≈ 89 s at speed 1 (≈ 178 s at
+/// the default 0.5) and 40 divides the wrap: the loop is seamless.
 const CYCLE: f64 = 40.0;
 /// The wrap period of `live_phase`; rotation speeds are whole turns per period.
 const PHASE_WRAP: f64 = 1000.0;
@@ -498,18 +503,41 @@ fn mat_apply(m: &[[f64; 3]; 3], p: V3) -> V3 {
 }
 
 // ---------------------------------------------------------------------------
-// Frame preparation (single-threaded, tiny) + band rasterisation (pool)
+// Frame preparation (single-threaded, tiny) + tiled rasterisation
 // ---------------------------------------------------------------------------
 
-/// One screen-space triangle: vertices, `1/z` plane, packed colour.
+/// Tile edge (px). One tile's `u16` depth buffer is 2 KB and stays in L1 while it is drawn.
+const TILE: usize = 32;
+/// Tile columns are tracked as bits of one `u128` per tile row.
+const MAX_TILE_COLS: usize = 128;
+/// Spare depth entries after a tile's buffer (see the line kernel).
+const Z_PAD: usize = 4;
+/// Empty depth. Depth is quantised distance: 0 = nearest, `Z_EMPTY - 1` = farthest.
+const Z_EMPTY: u16 = u16::MAX;
+/// Render threads at most: 4 stay within one core complex's shared L3 on large multi-die parts
+/// and wake few cores at high frame rates.
+const MAX_THREADS: usize = 4;
+/// Frames with fewer tiles to draw stay on the calling thread (no wake-ups at all).
+const SERIAL_TILES: u32 = 64;
+/// Upload rectangles per incremental frame (the desktop's per-frame request budget).
+const MAX_RECTS: usize = super::MAX_PRESENT_STRIPS;
+
+/// The scene's own small pool (see [`MAX_THREADS`]); the shared live pool is sized for the
+/// full-screen scenes.
+fn poly_pool() -> &'static WorkerPool {
+    static POOL: OnceLock<WorkerPool> = OnceLock::new();
+    POOL.get_or_init(|| WorkerPool::new(live_worker_count().min(MAX_THREADS)))
+}
+
+/// One screen-space triangle: vertices, quantised depth plane, packed colour.
 struct RTri {
     p: [[f32; 2]; 3],
     y0: f32,
     y1: f32,
-    /// `iz(x, y) = a·x + b·y + c` with `iz = CAM_DIST / z` (bigger = nearer).
-    a: f32,
-    b: f32,
-    c: f32,
+    /// Quantised depth `q(x, y) = qa·x + qb·y + qc` (smaller = nearer, see [`Frame::depth`]).
+    qa: f32,
+    qb: f32,
+    qc: f32,
     col: u32,
 }
 
@@ -525,10 +553,42 @@ struct RLine {
     core: [f32; 3],
     /// Glow colour × strength.
     glow: [f32; 3],
+    /// Distance (px) past which the segment adds nothing.
+    reach: f32,
     /// Multiplier when the segment is hidden behind a facet (0 = invisible).
     hidden: f32,
     /// Polyline piece: pixels past the end point belong to the next piece (no double-lit joints).
     open_end: bool,
+}
+
+/// Per-line constants of the row kernel.
+struct LineK {
+    dx: f32,
+    dy: f32,
+    inv_len2: f32,
+    reach2: f32,
+    /// Row span: centre `x0 + (yc - y0) · dx_dy`, half-width `half` (`None` when near-horizontal).
+    slope: Option<(f32, f32)>,
+    diz: f32,
+}
+
+impl LineK {
+    fn new(l: &RLine) -> Option<Self> {
+        let (dx, dy) = (l.x1 - l.x0, l.y1 - l.y0);
+        let len2 = dx * dx + dy * dy;
+        if len2 < 1e-6 {
+            return None;
+        }
+        let slope = (dy.abs() > 1e-3).then(|| (dx / dy, l.reach * len2.sqrt() / dy.abs()));
+        Some(Self {
+            dx,
+            dy,
+            inv_len2: 1.0 / len2,
+            reach2: l.reach * l.reach,
+            slope,
+            diz: l.iz1 - l.iz0,
+        })
+    }
 }
 
 struct Frame {
@@ -537,8 +597,12 @@ struct Frame {
     /// Core half-width and glow radius (px).
     hw: f32,
     glow_r: f32,
-    /// Silhouette ring of the cage sphere: centre, radius, half-width, colour.
-    ring: (f32, f32, f32, f32, [f32; 3]),
+    /// Row-kernel constants of `lines` (`None` = degenerate, draws nothing).
+    line_k: Vec<Option<LineK>>,
+    /// Depth quantisation over this frame's crystal: `q = (iz_hi - iz) · scale`, so
+    /// `iz = iz_hi - q · inv_scale` (`iz = CAM_DIST / z`, bigger = nearer).
+    iz_hi: f32,
+    inv_scale: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -585,10 +649,102 @@ impl View {
     }
 }
 
+/// Per-frame colours of the crystal, its edges and the armillary cage rings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PolyPalette {
+    /// Glowing edge halo and bright edge core.
+    accent: [f32; 3],
+    core_col: [f32; 3],
+    /// Armillary cage ring lines.
+    cage: [f32; 3],
+    /// Facet shading: dark / lit titanium base, specular glint, fresnel rim, back rim, fill light.
+    dark: [f64; 3],
+    light: [f64; 3],
+    spec: [f64; 3],
+    fres: [f64; 3],
+    rim: [f64; 3],
+    fill: [f64; 3],
+}
+
+/// Colours baked into the cached backdrop: the halo gradient and the cage's silhouette ring.
+/// They stay fixed for a theme (`hue_shift` uses a neutral midnight), so the cache never goes
+/// stale while the crystal's own colours change every frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PolyBackdrop {
+    outer: [f64; 3],
+    center: [f64; 3],
+    ring: [f32; 3],
+}
+
+/// The signature Cyan Ice crystal.
+const CYAN_ICE: PolyPalette = PolyPalette {
+    accent: [0.0, 200.0, 255.0],
+    core_col: [150.0, 232.0, 255.0],
+    cage: [30.0, 70.0, 105.0],
+    dark: [17.0, 28.0, 46.0],
+    light: [31.0, 51.0, 82.0],
+    spec: [200.0, 228.0, 255.0],
+    fres: [0.0, 200.0, 255.0],
+    rim: [255.0, 186.0, 92.0],
+    fill: [112.0, 82.0, 210.0],
+};
+
+/// `#060910` at the rim of the glow → `#0d1726` at the crystal's centre.
+const CYAN_ICE_BACKDROP: PolyBackdrop = PolyBackdrop { outer: [6.0, 9.0, 16.0], center: [13.0, 23.0, 38.0], ring: [26.0, 52.0, 80.0] };
+
+impl PolyPalette {
+    /// Palette of `color` at scene clock `phase` (`accent` = the shell accent colour).
+    fn new(color: LiveColor, accent: [u8; 3], phase: f32) -> Self {
+        let Some(t) = palette::tones(color, accent, phase) else { return CYAN_ICE };
+        let d = |c: [f32; 3]| c.map(f64::from);
+        let (glow, core) = (t.glow, t.core);
+        // Borealis keeps a violet fill and a teal back rim (the soft violet-emerald sheen);
+        // the other themes light the back rim with the bright core.
+        let (rim, fill) = match color {
+            LiveColor::Borealis => ([0.0, 224.0, 200.0], [168.0, 85.0, 247.0]),
+            _ => (palette::mix(core, t.second, 0.5), t.second),
+        };
+        Self {
+            accent: glow,
+            core_col: core,
+            cage: palette::mix([22.0, 24.0, 30.0], glow, 0.34),
+            dark: d(palette::mix([15.0, 17.0, 23.0], glow, 0.05)),
+            light: d(palette::mix([26.0, 29.0, 38.0], glow, 0.12)),
+            spec: d(palette::mix(core, [255.0; 3], 0.4)),
+            fres: d(glow),
+            rim: d(rim),
+            fill: d(fill),
+        }
+    }
+}
+
+impl PolyBackdrop {
+    fn new(color: LiveColor, accent: [u8; 3]) -> Self {
+        let tinted = |outer: [f64; 3], center: [f64; 3], ring: [u8; 3]| Self { outer, center, ring: palette::rgb(ring) };
+        match color {
+            LiveColor::Default => CYAN_ICE_BACKDROP,
+            // Deep arctic midnight `#040a14` → `#071522`.
+            LiveColor::Borealis => tinted([4.0, 10.0, 20.0], [7.0, 21.0, 34.0], [14, 70, 70]),
+            // Warm dark obsidian.
+            LiveColor::Crimson => tinted([10.0, 6.0, 8.0], [32.0, 13.0, 18.0], [84, 22, 40]),
+            LiveColor::Emerald => tinted([5.0, 10.0, 9.0], [10.0, 28.0, 22.0], [16, 72, 46]),
+            LiveColor::Violet => tinted([8.0, 6.0, 16.0], [22.0, 14.0, 40.0], [58, 30, 88]),
+            LiveColor::Gold => tinted([11.0, 9.0, 5.0], [32.0, 23.0, 10.0], [84, 62, 14]),
+            LiveColor::Accent => {
+                let g = palette::tones(color, accent, 0.0).map_or([0.0; 3], |t| t.glow);
+                let c = palette::mix([7.0, 9.0, 14.0], g, 0.06);
+                Self { outer: [6.0, 8.0, 12.0], center: c.map(f64::from), ring: palette::mix([16.0, 18.0, 24.0], g, 0.26) }
+            }
+            // Neutral deep midnight `#0a0f1a`: the crystal turns through the prism over it.
+            LiveColor::HueShift => tinted([5.0, 8.0, 13.0], [10.0, 15.0, 26.0], [34, 40, 54]),
+        }
+    }
+}
+
 const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
 
-/// Backdrop: `#060910` at the rim of the glow → `#0d1726` at the crystal's centre, as a
-/// 1024-entry Q8 lookup over the squared normalised distance (no sqrt per pixel).
+/// Backdrop: the theme's rim colour at the edge of the glow → its centre colour behind the
+/// crystal, as a 1024-entry Q8 lookup over the squared normalised distance (no sqrt per pixel).
 struct Backdrop {
     cx2: i64,
     cy2: i64,
@@ -598,10 +754,9 @@ struct Backdrop {
 }
 
 impl Backdrop {
-    fn new(w: u32, h: u32, view: &View) -> Self {
+    fn new(w: u32, h: u32, view: &View, colors: &PolyBackdrop) -> Self {
         let rg = 0.70 * f64::from(w.max(h)).max(1.0);
-        let outer = [6.0, 9.0, 16.0];
-        let center = [13.0, 23.0, 38.0];
+        let (outer, center) = (colors.outer, colors.center);
         let lut = (0..=1024)
             .map(|i| {
                 let t2 = f64::from(i) / 1024.0;
@@ -636,19 +791,79 @@ pub struct PolyhedraEngine {
     backdrop: Option<Backdrop>,
     /// Fixed drawing region for the current size.
     region: DirtyRect,
-    /// Cached backdrop pixels of `region` (row-major, region width).
-    bg_region: Vec<u32>,
-    /// `1/z` depth buffer over `region` (0 = empty).
-    zbuf: Vec<f32>,
+    /// Cached backdrop of `region` with the cage's silhouette ring, BGRA bytes, row-major at
+    /// region width.
+    bg_region: Vec<u8>,
     /// Region of the frame the surface holds.
     prev_region: Option<DirtyRect>,
+    /// Tile edge (px; [`TILE`] unless the region is wider than [`MAX_TILE_COLS`] tiles) and the
+    /// tile grid over `region`.
+    tile: usize,
+    tiles_x: usize,
+    tiles_y: usize,
+    /// Per tile row, bit `c` = tile column `c` holds a facet or line this frame / the last one.
+    cur_tiles: Vec<u128>,
+    prev_tiles: Vec<u128>,
+    /// Tiles redrawn this frame (always a superset of `cur_tiles | prev_tiles`).
+    draw_tiles: Vec<u128>,
+    /// Indices of the facets / lines touching each tile (row-major), in drawing order.
+    tri_bins: Vec<Vec<u32>>,
+    line_bins: Vec<Vec<u32>>,
     verts: Vec<V3>,
+    color: LiveColor,
+    accent: [u8; 3],
+    /// Backdrop colours `bg_region` / `backdrop` were built with.
+    bg_colors: PolyBackdrop,
 }
 
 impl Default for PolyhedraEngine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Bits `0..n` set.
+fn low_bits(n: usize) -> u128 {
+    if n >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << n) - 1
+    }
+}
+
+/// X extent of the triangle `p` inside the horizontal slab `[ya, yb]`.
+fn tri_slab_x(p: &[[f32; 2]; 3], ya: f32, yb: f32) -> Option<(f32, f32)> {
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for k in 0..3 {
+        let (a, b) = (p[k], p[(k + 1) % 3]);
+        if a[1] >= ya && a[1] <= yb {
+            lo = lo.min(a[0]);
+            hi = hi.max(a[0]);
+        }
+        for yy in [ya, yb] {
+            if (a[1] - yy) * (b[1] - yy) < 0.0 {
+                let x = a[0] + (yy - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+        }
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// X extent of the segment inside the horizontal slab `[ya, yb]`.
+fn seg_slab_x(l: &RLine, ya: f32, yb: f32) -> Option<(f32, f32)> {
+    let dy = l.y1 - l.y0;
+    if dy.abs() < 1e-6 {
+        return (l.y0 >= ya && l.y0 <= yb).then(|| (l.x0.min(l.x1), l.x0.max(l.x1)));
+    }
+    let (ta, tb) = ((ya - l.y0) / dy, (yb - l.y0) / dy);
+    let (t0, t1) = (ta.min(tb).max(0.0), ta.max(tb).min(1.0));
+    if t0 > t1 {
+        return None;
+    }
+    let (xa, xb) = (l.x0 + (l.x1 - l.x0) * t0, l.x0 + (l.x1 - l.x0) * t1);
+    Some((xa.min(xb), xa.max(xb)))
 }
 
 impl PolyhedraEngine {
@@ -659,33 +874,67 @@ impl PolyhedraEngine {
             backdrop: None,
             region: DirtyRect { x0: 0, y0: 0, x1: 0, y1: 0 },
             bg_region: Vec::new(),
-            zbuf: Vec::new(),
             prev_region: None,
+            tile: TILE,
+            tiles_x: 0,
+            tiles_y: 0,
+            cur_tiles: Vec::new(),
+            prev_tiles: Vec::new(),
+            draw_tiles: Vec::new(),
+            tri_bins: Vec::new(),
+            line_bins: Vec::new(),
             verts: Vec::new(),
+            color: LiveColor::Default,
+            accent: [0, 120, 215],
+            bg_colors: CYAN_ICE_BACKDROP,
         }
     }
 
+    /// Select the colour theme (`wallpaper.live_color`) and the shell accent it may follow. A
+    /// theme with other backdrop colours rebuilds the cached backdrop (next frame is a full one).
+    pub fn set_color(&mut self, color: LiveColor, accent: [u8; 3]) {
+        self.color = color;
+        self.accent = accent;
+    }
+
     fn ensure_size(&mut self, w: u32, h: u32) {
-        if self.size == (w, h) && self.view.is_some() {
+        let colors = PolyBackdrop::new(self.color, self.accent);
+        if self.size == (w, h) && self.view.is_some() && self.bg_colors == colors {
             return;
         }
         let view = View::new(w, h);
-        let bd = Backdrop::new(w, h, &view);
+        let bd = Backdrop::new(w, h, &view, &colors);
         let r = view.region(w, h);
         let rw = (r.x1 - r.x0).max(0) as usize;
         let rh = (r.y1 - r.y0).max(0) as usize;
-        let mut bg = vec![0u32; rw * rh];
-        for (dy, row) in bg.chunks_exact_mut(rw.max(1)).take(rh).enumerate() {
-            for (dx, px) in row.iter_mut().enumerate() {
-                *px = bd.px(r.x0 as usize + dx, r.y0 as usize + dy);
+        let mut bg = vec![0u8; rw * rh * 4];
+        for (dy, row) in bg.chunks_exact_mut((rw * 4).max(1)).take(rh).enumerate() {
+            for (dx, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px.copy_from_slice(&bd.px(r.x0 as usize + dx, r.y0 as usize + dy).to_le_bytes());
             }
         }
+        // The cage's silhouette ring never moves: bake it into the cached backdrop.
+        let ring = (view.cx as f32, view.cy as f32, view.cage_px() as f32, (0.5 * view.px) as f32, colors.ring);
+        draw_ring(&mut bg, rw * 4, (r.x0 as usize, r.y0 as usize), (r.x0 as usize, r.x1 as usize), (r.y0 as usize, r.y1 as usize), ring);
+        let mut tile = TILE;
+        while rw.div_ceil(tile) > MAX_TILE_COLS {
+            tile += TILE;
+        }
+        let (tx, ty) = (rw.div_ceil(tile), rh.div_ceil(tile));
         self.size = (w, h);
+        self.bg_colors = colors;
         self.view = Some(view);
         self.backdrop = Some(bd);
         self.region = r;
         self.bg_region = bg;
-        self.zbuf = vec![0.0; rw * rh];
+        self.tile = tile;
+        self.tiles_x = tx;
+        self.tiles_y = ty;
+        self.cur_tiles = vec![0; ty];
+        self.prev_tiles = vec![0; ty];
+        self.draw_tiles = vec![0; ty];
+        self.tri_bins = vec![Vec::new(); tx * ty];
+        self.line_bins = vec![Vec::new(); tx * ty];
         self.prev_region = None;
     }
 
@@ -695,9 +944,10 @@ impl PolyhedraEngine {
     }
 
     /// Render a frame. With `incremental` (the surface still holds this engine's previous frame,
-    /// untouched apart from the same icon overlay) only the crystal's region is restored from the
-    /// cached backdrop and redrawn (`LiveDirty::Rects`, one rectangle = previous ∪ current region);
-    /// otherwise the whole frame (`Full`).
+    /// untouched apart from the same icon overlay) only the 32 px tiles the crystal, its edges or
+    /// the cage rings cover now or covered last frame are restored and redrawn; they come back as
+    /// at most [`MAX_RECTS`] disjoint rectangles (`LiveDirty::Rects`), every pixel of which was
+    /// redrawn from scratch. Otherwise the whole frame (`Full`).
     pub fn render_bgra_dirty(&mut self, dst: &mut [u8], w: u32, h: u32, phase: f32, incremental: bool) -> LiveDirty {
         let iw = w as usize;
         let ih = h as usize;
@@ -706,11 +956,11 @@ impl PolyhedraEngine {
         }
         self.ensure_size(w, h);
         let stride = iw * 4;
-        let pool = live_pool();
         let incremental = incremental && self.prev_region == Some(self.region);
 
         if !incremental {
             // Whole backdrop from the gradient function (bit-identical to the region cache).
+            let pool = poly_pool();
             let parts = if ih < 256 { 1 } else { pool.workers() };
             let per = ih.div_ceil(parts);
             let spans: Vec<(usize, usize)> = (0..parts).map(|i| (i * per, ((i + 1) * per).min(ih))).collect();
@@ -720,7 +970,7 @@ impl PolyhedraEngine {
                 let mut g = lock(&jobs[i]);
                 let (y0, _, ref mut chunk) = *g;
                 for (dy, row) in chunk.chunks_exact_mut(stride).enumerate() {
-                    for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                    for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         px.copy_from_slice(&bd.px(x, y0 + dy).to_le_bytes());
                     }
                 }
@@ -729,13 +979,22 @@ impl PolyhedraEngine {
         }
 
         let region = self.region;
+        let mut rects = Vec::new();
         if !region.is_empty() {
             let frame = self.prepare(phase);
+            self.bin(&frame);
+            if incremental {
+                rects = self.plan_dirty();
+            } else {
+                let all = low_bits(self.tiles_x);
+                self.draw_tiles.fill(all);
+            }
             self.raster(dst, stride, &frame);
+            std::mem::swap(&mut self.prev_tiles, &mut self.cur_tiles);
         }
         self.prev_region = Some(region);
         if incremental {
-            LiveDirty::Rects(if region.is_empty() { Vec::new() } else { vec![region] })
+            LiveDirty::Rects(rects)
         } else {
             LiveDirty::Full
         }
@@ -744,6 +1003,7 @@ impl PolyhedraEngine {
     /// Geometry, transform, shading and projection of one frame.
     fn prepare(&mut self, phase: f32) -> Frame {
         let view = self.view.expect("view");
+        let pal = PolyPalette::new(self.color, self.accent, phase);
         let (shape, radius, _) = shape_at(cycle_pos(phase));
         let mut verts = std::mem::take(&mut self.verts);
         let mesh = build_shape(shape, radius, &mut verts);
@@ -752,6 +1012,17 @@ impl PolyhedraEngine {
         let vv: Vec<V3> = verts.iter().map(|p| mat_apply(&rot, *p)).collect();
         let proj: Vec<(f64, f64, f64)> = vv.iter().map(|p| view.project(*p)).collect();
         debug_assert_eq!(vv.len(), mesh.nverts);
+
+        // Depth quantisation range: the crystal's own `iz` span plus a small margin (facets are
+        // planar, so their interior never leaves it); 65 534 steps across it.
+        let (mut iz_lo, mut iz_hi) = (f64::MAX, f64::MIN);
+        for p in &proj {
+            iz_lo = iz_lo.min(p.2);
+            iz_hi = iz_hi.max(p.2);
+        }
+        let span = (iz_hi - iz_lo).max(1e-3);
+        let (iz_lo, iz_hi) = (iz_lo - 0.02 * span, iz_hi + 0.02 * span);
+        let qscale = f64::from(Z_EMPTY - 1) / (iz_hi - iz_lo);
 
         // Face normals (view space, mesh winding = outward) and validity.
         let normals: Vec<Option<V3>> = mesh
@@ -785,35 +1056,47 @@ impl PolyhedraEngine {
             let c = z0 - a * x0 - b * y0;
             let centre = mul(add(add(vv[t[0] as usize], vv[t[1] as usize]), vv[t[2] as usize]), 1.0 / 3.0);
             let v = normalize(sub(cam, centre));
-            let n = if dot(n, v) < 0.0 { mul(n, -1.0) } else { n };
-            let col = shade(n, v, key, fill, back);
+            // Back faces: both meshes are closed, so whatever a back face covers, a nearer front
+            // face covers too (planar facet: the sign holds over the whole triangle).
+            if dot(n, v) < 0.0 {
+                continue;
+            }
+            let col = shade(&pal, n, v, key, fill, back);
             tris.push(RTri {
                 p: [[x0 as f32, y0 as f32], [x1 as f32, y1 as f32], [x2 as f32, y2 as f32]],
                 y0: y0.min(y1).min(y2) as f32,
                 y1: y0.max(y1).max(y2) as f32,
-                a: a as f32,
-                b: b as f32,
-                c: c as f32,
+                qa: (-a * qscale) as f32,
+                qb: (-b * qscale) as f32,
+                qc: ((iz_hi - c) * qscale) as f32,
                 col,
             });
         }
 
-        let mut lines = Vec::with_capacity(mesh.edges.len() + 160);
+        let hw = (0.6 * view.px) as f32;
+        let glow_r = view.glow_r() as f32;
+        let reach_of = |glow: &[f32; 3]| {
+            let has_glow = glow.iter().any(|c| *c > 0.0);
+            if has_glow { glow_r.max(hw + 1.0) } else { hw + 1.0 }
+        };
+        let mut lines = Vec::with_capacity(mesh.edges.len() + 200);
         // Cage first (drawn beneath the crystal's own edges): two great circles turning on their
         // own slow axes, like the rings of an armillary sphere.
         let cage_rot = rotation(ph, [-13.0, 7.0, 5.0], [1.1, 0.4, 0.0]);
         for (k, tilt) in [(0usize, 0.0f64), (1, std::f64::consts::FRAC_PI_2)] {
             let segs = 96;
+            let tilt_rot = rotation(0.0, [0.0; 3], [tilt * 0.5, 0.3, 0.0]);
             let pt = |i: usize| -> (f64, f64, f64) {
                 let a = std::f64::consts::TAU * i as f64 / segs as f64;
                 let (s, c) = a.sin_cos();
                 let p = if k == 0 { [c * CAGE_R, 0.0, s * CAGE_R] } else { [0.0, c * CAGE_R, s * CAGE_R] };
-                let tilted = mat_apply(&rotation(0.0, [0.0; 3], [tilt * 0.5, 0.3, 0.0]), p);
-                view.project(mat_apply(&cage_rot, tilted))
+                view.project(mat_apply(&cage_rot, mat_apply(&tilt_rot, p)))
             };
             let mut prev = pt(0);
             for i in 1..=segs {
                 let cur = pt(i);
+                let glow = [0.0; 3];
+                let reach = reach_of(&glow);
                 lines.push(RLine {
                     x0: prev.0 as f32,
                     y0: prev.1 as f32,
@@ -821,8 +1104,9 @@ impl PolyhedraEngine {
                     y1: cur.1 as f32,
                     iz0: prev.2 as f32,
                     iz1: cur.2 as f32,
-                    core: [30.0, 70.0, 105.0],
-                    glow: [0.0; 3],
+                    core: pal.cage,
+                    glow,
+                    reach,
                     hidden: 0.25,
                     open_end: true,
                 });
@@ -832,8 +1116,7 @@ impl PolyhedraEngine {
 
         // Crystal edges: every fold of the surface, weighted by how sharp it is (flat internal
         // splits fade out, so subdivisions never show and creases fade in continuously).
-        let accent = [0.0f32, 200.0, 255.0];
-        let core_col = [150.0f32, 232.0, 255.0];
+        let (accent, core_col) = (pal.accent, pal.core_col);
         for e in &mesh.edges {
             let n0 = normals[e.f0 as usize];
             let n1 = if e.f1 == u16::MAX { None } else { normals[e.f1 as usize] };
@@ -849,6 +1132,8 @@ impl PolyhedraEngine {
             if (pa.0 - pb.0).abs() + (pa.1 - pb.1).abs() < 0.05 {
                 continue;
             }
+            let glow = accent.map(|c| c * 0.42 * crease);
+            let reach = reach_of(&glow);
             lines.push(RLine {
                 x0: pa.0 as f32,
                 y0: pa.1 as f32,
@@ -857,53 +1142,184 @@ impl PolyhedraEngine {
                 iz0: pa.2 as f32,
                 iz1: pb.2 as f32,
                 core: core_col.map(|c| c * 0.95 * crease),
-                glow: accent.map(|c| c * 0.42 * crease),
+                glow,
+                reach,
                 hidden: 0.13,
                 open_end: false,
             });
         }
         self.verts = verts;
-        let cage = view.cage_px() as f32;
+        let line_k = lines.iter().map(LineK::new).collect();
         Frame {
             tris,
             lines,
-            hw: (0.6 * view.px) as f32,
-            glow_r: view.glow_r() as f32,
-            ring: (view.cx as f32, view.cy as f32, cage, (0.5 * view.px) as f32, [26.0, 52.0, 80.0]),
+            hw,
+            glow_r,
+            line_k,
+            iz_hi: iz_hi as f32,
+            inv_scale: (1.0 / qscale) as f32,
         }
     }
 
-    /// Restore the region's backdrop and draw `frame` into it, in row bands on the live pool.
+    /// Bin every facet and line into the tiles it can touch (conservatively: per tile row, its
+    /// extent inside that row's slab, widened by a pixel / its reach) and mark `cur_tiles`.
+    fn bin(&mut self, frame: &Frame) {
+        let tile = self.tile;
+        let (tx, ty) = (self.tiles_x, self.tiles_y);
+        let r = self.region;
+        let (rx0, ry0, ry1) = (r.x0 as f32, r.y0 as f32, r.y1 as f32);
+        let ts = tile as f32;
+        for b in self.tri_bins.iter_mut().chain(self.line_bins.iter_mut()) {
+            b.clear();
+        }
+        self.cur_tiles.fill(0);
+        if tx == 0 || ty == 0 {
+            return;
+        }
+        // Inclusive tile index range covering `[lo, hi]` px along an axis starting at `o`.
+        let span = |lo: f32, hi: f32, o: f32, n: usize| -> Option<(usize, usize)> {
+            let a = ((lo - o) / ts).floor();
+            let b = ((hi - o) / ts).floor();
+            if b < 0.0 || a >= n as f32 || a > b {
+                return None;
+            }
+            Some((a.max(0.0) as usize, (b as usize).min(n - 1)))
+        };
+        let slab = |j: usize| (ry0 + (j * tile) as f32, (ry0 + ((j + 1) * tile) as f32).min(ry1));
+        for (i, t) in frame.tris.iter().enumerate() {
+            let Some((j0, j1)) = span(t.y0 - 1.0, t.y1 + 1.0, ry0, ty) else { continue };
+            for j in j0..=j1 {
+                let (ya, yb) = slab(j);
+                let Some((lo, hi)) = tri_slab_x(&t.p, ya - 1.0, yb + 1.0) else { continue };
+                let Some((c0, c1)) = span(lo - 1.0, hi + 1.0, rx0, tx) else { continue };
+                for c in c0..=c1 {
+                    self.tri_bins[j * tx + c].push(i as u32);
+                }
+                self.cur_tiles[j] |= low_bits(c1 + 1) & !low_bits(c0);
+            }
+        }
+        for (i, l) in frame.lines.iter().enumerate() {
+            let (dx, dy) = (l.x1 - l.x0, l.y1 - l.y0);
+            if dx * dx + dy * dy < 1e-6 {
+                continue;
+            }
+            let m = l.reach + 1.0;
+            let Some((j0, j1)) = span(l.y0.min(l.y1) - m, l.y0.max(l.y1) + m, ry0, ty) else { continue };
+            for j in j0..=j1 {
+                let (ya, yb) = slab(j);
+                let Some((lo, hi)) = seg_slab_x(l, ya - m, yb + m) else { continue };
+                let Some((c0, c1)) = span(lo - m, hi + m, rx0, tx) else { continue };
+                for c in c0..=c1 {
+                    self.line_bins[j * tx + c].push(i as u32);
+                }
+                self.cur_tiles[j] |= low_bits(c1 + 1) & !low_bits(c0);
+            }
+        }
+    }
+
+    /// Choose the incremental upload rectangles: every tile drawn now or last frame must be
+    /// covered; the cover is at most [`MAX_RECTS`] disjoint rectangles (groups of whole tile rows
+    /// × runs of the group's tile columns), the group split minimising the covered area (a small
+    /// dynamic programme over tile rows). Sets `draw_tiles` to exactly the covered tiles, so every
+    /// pixel of every rectangle is redrawn from scratch (the overlay is composited onto it once).
+    fn plan_dirty(&mut self) -> Vec<DirtyRect> {
+        let ty = self.tiles_y;
+        let masks: Vec<u128> = (0..ty).map(|j| self.cur_tiles[j] | self.prev_tiles[j]).collect();
+        let runs = |m: u128| (m & !(m << 1)).count_ones() as usize;
+        const NONE: u64 = u64::MAX;
+        // best[j][k]: least cost covering rows `0..j` with exactly `k` rectangles.
+        let mut best = vec![[NONE; MAX_RECTS + 1]; ty + 1];
+        let mut from = vec![[0usize; MAX_RECTS + 1]; ty + 1];
+        best[0][0] = 0;
+        for j in 1..=ty {
+            let mut m = 0u128;
+            for i in (0..j).rev() {
+                m |= masks[i];
+                let n = runs(m);
+                if n > MAX_RECTS {
+                    break;
+                }
+                // Area in tiles, plus a little per request so equal areas prefer fewer rects.
+                let cost = u64::from(m.count_ones()) * (j - i) as u64 * 16 + n as u64;
+                for k in n..=MAX_RECTS {
+                    let b = best[i][k - n];
+                    if b != NONE && b + cost < best[j][k] {
+                        best[j][k] = b + cost;
+                        from[j][k] = i;
+                    }
+                }
+            }
+        }
+        self.draw_tiles.fill(0);
+        let Some(mut k) = (0..=MAX_RECTS).filter(|&k| best[ty][k] != NONE).min_by_key(|&k| (best[ty][k], k)) else {
+            // Unreachable (a single group over every row fits as long as one row does); keep a
+            // safe fallback: the whole region.
+            self.draw_tiles.fill(low_bits(self.tiles_x));
+            return vec![self.region];
+        };
+        let (tile, r) = (self.tile as i32, self.region);
+        let mut rects = Vec::new();
+        let mut j = ty;
+        while j > 0 {
+            let i = from[j][k];
+            let m = masks[i..j].iter().fold(0u128, |a, b| a | b);
+            for row in &mut self.draw_tiles[i..j] {
+                *row = m;
+            }
+            let mut rest = m;
+            while rest != 0 {
+                let c0 = rest.trailing_zeros();
+                let c1 = c0 + (!(rest >> c0)).trailing_zeros().min(128 - c0);
+                rest &= !(low_bits(c1 as usize) & !low_bits(c0 as usize));
+                rects.push(DirtyRect {
+                    x0: r.x0 + c0 as i32 * tile,
+                    y0: r.y0 + i as i32 * tile,
+                    x1: (r.x0 + c1 as i32 * tile).min(r.x1),
+                    y1: (r.y0 + j as i32 * tile).min(r.y1),
+                });
+            }
+            k -= runs(m);
+            j = i;
+        }
+        rects.reverse();
+        rects
+    }
+
+    /// Draw every tile of `draw_tiles`: restore its backdrop, the cage silhouette ring and (when it
+    /// holds any this frame) its binned facets and lines. Tile rows run on the scene pool.
     fn raster(&mut self, dst: &mut [u8], stride: usize, frame: &Frame) {
         let r = self.region;
-        let (rx0, rx1) = (r.x0 as usize, r.x1 as usize);
+        let tile = self.tile;
         let (ry0, ry1) = (r.y0 as usize, r.y1 as usize);
-        let rw = rx1 - rx0;
-        let rh = ry1 - ry0;
-        let pool = live_pool();
-        let parts = if rh < 64 { 1 } else { (pool.workers() * 2).min(rh.div_ceil(16)) };
-        let per = rh.div_ceil(parts);
-        let spans: Vec<(usize, usize)> = (0..parts)
-            .map(|i| (ry0 + i * per, (ry0 + (i + 1) * per).min(ry1)))
-            .filter(|s| s.0 < s.1)
-            .collect();
-        let rows = split_rows(&mut dst[..ry1 * stride], stride, &spans);
-        let mut zrest: &mut [f32] = &mut self.zbuf[..rw * rh];
-        let mut zchunks = Vec::with_capacity(spans.len());
-        for &(a, b) in &spans {
-            let (head, tail) = std::mem::take(&mut zrest).split_at_mut((b - a) * rw);
-            zchunks.push(Mutex::new(head));
-            zrest = tail;
+        let rows: Vec<usize> = (0..self.tiles_y).filter(|&j| self.draw_tiles[j] != 0).collect();
+        if rows.is_empty() {
+            return;
         }
-        let bg = &self.bg_region;
-        let job = |i: usize| {
-            let mut rg = lock(&rows[i]);
-            let (y0, y1, ref mut chunk) = *rg;
-            let mut zg = lock(&zchunks[i]);
-            let band = Band { y0, y1, x0: rx0, x1: rx1, stride, rows: chunk, z: &mut zg };
-            draw_band(band, &bg[(y0 - ry0) * rw..(y1 - ry0) * rw], frame);
+        let spans: Vec<(usize, usize)> = rows.iter().map(|&j| (ry0 + j * tile, (ry0 + (j + 1) * tile).min(ry1))).collect();
+        let ntiles: u32 = rows.iter().map(|&j| self.draw_tiles[j].count_ones()).sum();
+        let bands = split_rows(&mut dst[..ry1 * stride], stride, &spans);
+        let ctx = TileCtx {
+            frame,
+            bg: &self.bg_region,
+            region: r,
+            tile,
+            tiles_x: self.tiles_x,
+            stride,
+            draw: &self.draw_tiles,
+            cur: &self.cur_tiles,
+            tri_bins: &self.tri_bins,
+            line_bins: &self.line_bins,
         };
-        pool.run(rows.len(), &job);
+        let job = |i: usize| {
+            let mut g = lock(&bands[i]);
+            let (y0, y1, ref mut chunk) = *g;
+            ctx.draw_row(rows[i], y0, y1, chunk);
+        };
+        if ntiles < SERIAL_TILES {
+            (0..bands.len()).for_each(job);
+        } else {
+            poly_pool().run(bands.len(), &job);
+        }
     }
 }
 
@@ -940,11 +1356,10 @@ fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Faceted titanium: dark base lit by a key light, violet fill, cyan fresnel rim, warm back rim
-/// and a sharp specular glint.
-fn shade(n: V3, v: V3, key: V3, fill: V3, back: V3) -> u32 {
-    let dark = [17.0, 28.0, 46.0];
-    let light = [31.0, 51.0, 82.0];
+/// Faceted titanium: dark base lit by a key light, a fill light, a fresnel rim in the glow colour,
+/// a back rim and a sharp specular glint (Cyan Ice: violet fill, cyan fresnel, warm gold rim).
+fn shade(pal: &PolyPalette, n: V3, v: V3, key: V3, fill: V3, back: V3) -> u32 {
+    let (dark, light) = (pal.dark, pal.light);
     let d1 = dot(n, key).max(0.0);
     let d2 = dot(n, fill).max(0.0);
     let h = normalize(add(key, v));
@@ -955,183 +1370,367 @@ fn shade(n: V3, v: V3, key: V3, fill: V3, back: V3) -> u32 {
     for k in 0..3 {
         let base = dark[k] + (light[k] - dark[k]) * d1;
         let lit = base * (0.75 + 0.9 * d1);
-        let spec_c = [200.0, 228.0, 255.0][k];
-        let cyan = [0.0, 200.0, 255.0][k];
-        let gold = [255.0, 186.0, 92.0][k];
-        let violet = [112.0, 82.0, 210.0][k];
+        let spec_c = pal.spec[k];
+        let cyan = pal.fres[k];
+        let gold = pal.rim[k];
+        let violet = pal.fill[k];
         c[k] = lit + spec_c * spec + cyan * fres * 0.20 + gold * rim * 0.09 + violet * d2 * 0.10;
     }
     let ch = |v: f64| (v.round().clamp(0.0, 255.0)) as u32;
     0xFF00_0000 | (ch(c[0]) << 16) | (ch(c[1]) << 8) | ch(c[2])
 }
 
-/// One horizontal band `[y0, y1)` × region columns `[x0, x1)`: its surface rows (full stride,
-/// starting at row `y0`) and its depth rows (region width).
-struct Band<'a> {
-    y0: usize,
-    y1: usize,
+/// Read-only state shared by the tile-row jobs of one frame.
+struct TileCtx<'a> {
+    frame: &'a Frame,
+    bg: &'a [u8],
+    region: DirtyRect,
+    tile: usize,
+    tiles_x: usize,
+    stride: usize,
+    draw: &'a [u128],
+    cur: &'a [u128],
+    tri_bins: &'a [Vec<u32>],
+    line_bins: &'a [Vec<u32>],
+}
+
+/// One tile `[x0, x1) × [y0, y1)` of a tile-row band whose surface rows (full stride) start at
+/// row `y0`, and the tile's depth buffer (`tile` px per row).
+struct TilePx<'a> {
     x0: usize,
     x1: usize,
+    y0: usize,
+    y1: usize,
     stride: usize,
     rows: &'a mut [u8],
-    z: &'a mut [f32],
+    z: &'a mut [u16],
+    zw: usize,
 }
 
-impl Band<'_> {
+impl TilePx<'_> {
     #[inline]
-    fn add_px(&mut self, x: usize, y: usize, rgb: [f32; 3], a: f32) {
-        let off = (y - self.y0) * self.stride + x * 4;
-        let px = &mut self.rows[off..off + 3];
-        // BGRA byte order.
-        for (k, ch) in [2usize, 1, 0].into_iter().enumerate() {
-            let v = f32::from(px[k]) + rgb[ch] * a;
-            px[k] = v.min(255.0) as u8;
-        }
+    fn zi(&self, x: usize, y: usize) -> usize {
+        (y - self.y0) * self.zw + x - self.x0
     }
 }
 
-fn draw_band(mut b: Band<'_>, bg: &[u32], frame: &Frame) {
-    let rw = b.x1 - b.x0;
-    // 1. Backdrop restore + depth clear.
-    for y in b.y0..b.y1 {
-        let off = (y - b.y0) * b.stride + b.x0 * 4;
-        let src = &bg[(y - b.y0) * rw..(y - b.y0 + 1) * rw];
-        for (d, s) in b.rows[off..off + rw * 4].chunks_exact_mut(4).zip(src) {
-            d.copy_from_slice(&s.to_le_bytes());
-        }
-    }
-    b.z.fill(0.0);
-
-    // 2. Cage silhouette ring (behind everything; the crystal never reaches it).
-    {
-        let (cx, cy, rr, hw, col) = frame.ring;
-        let outer = rr + hw + 1.0;
-        let inner = (rr - hw - 1.0).max(0.0);
-        for y in b.y0..b.y1 {
-            let dy = y as f32 + 0.5 - cy;
-            if dy.abs() >= outer {
+impl TileCtx<'_> {
+    fn draw_row(&self, j: usize, y0: usize, y1: usize, chunk: &mut [u8]) {
+        // `Z_PAD` spare entries: the line kernel reads up to 3 lanes past a row's end (masked).
+        let mut z_stack = [Z_EMPTY; TILE * TILE + Z_PAD];
+        let mut z_heap = Vec::new();
+        let z: &mut [u16] = if self.tile == TILE {
+            &mut z_stack
+        } else {
+            z_heap.resize(self.tile * self.tile + Z_PAD, Z_EMPTY);
+            &mut z_heap
+        };
+        let (rx0, rx1, ry0) = (self.region.x0 as usize, self.region.x1 as usize, self.region.y0 as usize);
+        let rw = rx1 - rx0;
+        // Row spans of the facets met in this tile row, computed once and shared by its tiles.
+        let rows = y1 - y0;
+        let mut span_slot = vec![u32::MAX; self.frame.tris.len()];
+        let mut spans: Vec<[i32; 2]> = Vec::new();
+        let mut m = self.draw[j];
+        while m != 0 {
+            let c = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let x0 = rx0 + c * self.tile;
+            let x1 = (x0 + self.tile).min(rx1);
+            if x0 >= x1 {
                 continue;
             }
-            let xo = (outer * outer - dy * dy).sqrt();
-            let xi = if dy.abs() < inner { (inner * inner - dy * dy).sqrt() } else { 0.0 };
-            for (lo, hi) in [(cx - xo, cx - xi), (cx + xi, cx + xo)] {
-                let xa = ((lo - 0.5).floor().max(b.x0 as f32)) as usize;
-                let xb = ((hi + 0.5).ceil().min(b.x1 as f32)) as usize;
-                for x in xa..xb {
-                    let dx = x as f32 + 0.5 - cx;
-                    let d = (dx * dx + dy * dy).sqrt();
-                    let a = (hw + 0.5 - (d - rr).abs()).clamp(0.0, 1.0);
-                    if a > 0.0 {
-                        b.add_px(x, y, col, a);
+            // 1. Backdrop (+ the static cage silhouette ring) restore.
+            for y in y0..y1 {
+                let d = (y - y0) * self.stride + x0 * 4;
+                let s = ((y - ry0) * rw + (x0 - rx0)) * 4;
+                chunk[d..d + (x1 - x0) * 4].copy_from_slice(&self.bg[s..s + (x1 - x0) * 4]);
+            }
+            let mut t = TilePx { x0, x1, y0, y1, stride: self.stride, rows: chunk, z, zw: self.tile };
+            if self.cur[j] & (1u128 << c) != 0 {
+                // 2. Depth clear (this tile only) + facets, 3. lines.
+                t.z.fill(Z_EMPTY);
+                let bin = j * self.tiles_x + c;
+                for &i in &self.tri_bins[bin] {
+                    let tri = &self.frame.tris[i as usize];
+                    let slot = &mut span_slot[i as usize];
+                    if *slot == u32::MAX {
+                        *slot = (spans.len() / rows) as u32;
+                        spans.extend((y0..y1).map(|y| facet_span(tri, y)));
+                    }
+                    let at = *slot as usize * rows;
+                    facet(&mut t, tri, &spans[at..at + rows]);
+                }
+                for &i in &self.line_bins[bin] {
+                    if let Some(k) = &self.frame.line_k[i as usize] {
+                        line(&mut t, &self.frame.lines[i as usize], k, self.frame);
                     }
                 }
             }
         }
     }
+}
 
-    // 3. Facets: exact scanline spans at pixel centres, depth-tested in `1/z`.
-    for t in &frame.tris {
-        let ya = ((t.y0 - 0.5).ceil().max(b.y0 as f32)) as usize;
-        let yb = ((t.y1 - 0.5).ceil().min(b.y1 as f32)).max(0.0) as usize;
-        for y in ya..yb.max(ya) {
-            let yc = y as f32 + 0.5;
-            let mut xl = f32::MAX;
-            let mut xr = f32::MIN;
-            for k in 0..3 {
-                let (p, q) = (t.p[k], t.p[(k + 1) % 3]);
-                if (p[1] <= yc && yc < q[1]) || (q[1] <= yc && yc < p[1]) {
-                    let x = p[0] + (yc - p[1]) * (q[0] - p[0]) / (q[1] - p[1]);
-                    xl = xl.min(x);
-                    xr = xr.max(x);
-                }
-            }
-            if xl > xr {
-                continue;
-            }
-            let xa = ((xl - 0.5).ceil().max(b.x0 as f32)) as usize;
-            let xb = ((xr - 0.5).ceil().min(b.x1 as f32)).max(0.0) as usize;
-            if xa >= xb {
-                continue;
-            }
-            let zrow = (y - b.y0) * rw;
-            let prow = (y - b.y0) * b.stride;
-            let bytes = t.col.to_le_bytes();
+/// Cage silhouette ring (anti-aliased circle, additive) into `buf` (rows of `stride` bytes whose
+/// pixel `(0, 0)` is screen `origin`), clipped to `xs × ys`.
+fn draw_ring(
+    buf: &mut [u8],
+    stride: usize,
+    origin: (usize, usize),
+    xs: (usize, usize),
+    ys: (usize, usize),
+    ring: (f32, f32, f32, f32, [f32; 3]),
+) {
+    let (cx, cy, rr, hw, col) = ring;
+    let outer = rr + hw + 1.0;
+    let inner = (rr - hw - 1.0).max(0.0);
+    for y in ys.0..ys.1 {
+        let dy = y as f32 + 0.5 - cy;
+        if dy.abs() >= outer {
+            continue;
+        }
+        let xo = (outer * outer - dy * dy).sqrt();
+        let xi = if dy.abs() < inner { (inner * inner - dy * dy).sqrt() } else { 0.0 };
+        for (lo, hi) in [(cx - xo, cx - xi), (cx + xi, cx + xo)] {
+            let xa = ((lo - 0.5).floor().max(xs.0 as f32)) as usize;
+            let xb = ((hi + 0.5).ceil().min(xs.1 as f32)) as usize;
             for x in xa..xb {
-                let iz = t.a * (x as f32 + 0.5) + t.b * yc + t.c;
-                let zp = &mut b.z[zrow + x - b.x0];
-                if iz > *zp {
-                    *zp = iz;
-                    b.rows[prow + x * 4..prow + x * 4 + 4].copy_from_slice(&bytes);
+                let dx = x as f32 + 0.5 - cx;
+                let d = (dx * dx + dy * dy).sqrt();
+                let a = (hw + 0.5 - (d - rr).abs()).clamp(0.0, 1.0);
+                if a > 0.0 {
+                    let off = (y - origin.1) * stride + (x - origin.0) * 4;
+                    add_rgb(&mut buf[off..off + 3], col, a);
                 }
             }
         }
     }
+}
 
-    // 4. Lines: anti-aliased core + soft glow, z-tested against the facets.
-    let hw = frame.hw;
-    for l in &frame.lines {
-        let has_glow = l.glow.iter().any(|c| *c > 0.0);
-        let reach = if has_glow { frame.glow_r.max(hw + 1.0) } else { hw + 1.0 };
-        let (minx, maxx) = (l.x0.min(l.x1) - reach, l.x0.max(l.x1) + reach);
-        let (miny, maxy) = (l.y0.min(l.y1) - reach, l.y0.max(l.y1) + reach);
-        if maxy < b.y0 as f32 || miny >= b.y1 as f32 || maxx < b.x0 as f32 || minx >= b.x1 as f32 {
+/// Additive BGR blend of `rgb · a`, saturating at 255.
+#[inline]
+fn add_rgb(px: &mut [u8], rgb: [f32; 3], a: f32) {
+    for (k, ch) in [2usize, 1, 0].into_iter().enumerate() {
+        let v = f32::from(px[k]) + rgb[ch] * a;
+        px[k] = v.min(255.0) as u8;
+    }
+}
+
+/// `v.floor()` / `v.ceil()` as integers without a libm call (baseline x86-64 has no rounding
+/// instruction); exact for every value a screen coordinate takes.
+#[inline]
+fn floor_i(v: f32) -> i32 {
+    let i = v as i32;
+    i - i32::from(i as f32 > v)
+}
+
+#[inline]
+fn ceil_i(v: f32) -> i32 {
+    let i = v as i32;
+    i + i32::from((i as f32) < v)
+}
+
+/// Truncate `v` (already clamped into `0.0..=65535.0` with `max` / `min`, which also map NaN to
+/// the lower bound) to an integer: the same value as `v as i32`, without the saturation checks
+/// that keep the pixel loops from vectorising.
+#[inline(always)]
+fn to_i32_in_range(v: f32) -> i32 {
+    debug_assert!((0.0..=65535.0).contains(&v));
+    // SAFETY: every caller clamps `v` into 0..=65535 (finite, representable in i32).
+    unsafe { v.to_int_unchecked::<i32>() }
+}
+
+/// Pixel-centre offsets of the lanes of a row chunk.
+const LANE_X: [f32; TILE] = {
+    let mut a = [0.0f32; TILE];
+    let mut i = 0;
+    while i < TILE {
+        a[i] = i as f32 + 0.5;
+        i += 1;
+    }
+    a
+};
+
+/// Exact scanline spans at pixel centres, depth-tested in quantised depth (branch-free lanes).
+/// Unclipped pixel span `[xa, xb)` of facet `t` on row `y` (pixel centres inside; empty when
+/// `xa >= xb`).
+fn facet_span(t: &RTri, y: usize) -> [i32; 2] {
+    let yc = y as f32 + 0.5;
+    if yc < t.y0 || yc > t.y1 {
+        return [0, 0];
+    }
+    let mut xl = f32::MAX;
+    let mut xr = f32::MIN;
+    for k in 0..3 {
+        let (p, q) = (t.p[k], t.p[(k + 1) % 3]);
+        if (p[1] <= yc && yc < q[1]) || (q[1] <= yc && yc < p[1]) {
+            let x = p[0] + (yc - p[1]) * (q[0] - p[0]) / (q[1] - p[1]);
+            xl = xl.min(x);
+            xr = xr.max(x);
+        }
+    }
+    if xl > xr {
+        return [0, 0];
+    }
+    [ceil_i(xl - 0.5), ceil_i(xr - 0.5)]
+}
+
+/// Fill facet `t` into the tile from its row spans (`spans[r]` = row `b.y0 + r`), depth-tested in
+/// quantised depth (branch-free lanes).
+fn facet(b: &mut TilePx<'_>, t: &RTri, spans: &[[i32; 2]]) {
+    for (r, &[sa, sb]) in spans.iter().enumerate() {
+        let y = b.y0 + r;
+        let yc = y as f32 + 0.5;
+        let xa = sa.max(b.x0 as i32) as usize;
+        let xb = sb.min(b.x1 as i32).max(0) as usize;
+        if xa >= xb {
             continue;
         }
-        let (dx, dy) = (l.x1 - l.x0, l.y1 - l.y0);
-        let len2 = dx * dx + dy * dy;
-        if len2 < 1e-6 {
-            continue;
+        let n = xb - xa;
+        let zrow = b.zi(xa, y);
+        let prow = (y - b.y0) * b.stride;
+        let qy = t.qb * yc + t.qc;
+        let xaf = xa as f32;
+        let mut q = [0i32; TILE];
+        let lanes = n.min(TILE);
+        for (qi, lx) in q[..lanes].iter_mut().zip(&LANE_X) {
+            *qi = to_i32_in_range((t.qa * (xaf + lx) + qy).max(0.0).min(f32::from(Z_EMPTY - 1)));
         }
-        let seg_len = len2.sqrt();
-        let ya = ((miny - 0.5).floor().max(b.y0 as f32)) as usize;
-        let yb = ((maxy + 0.5).ceil().min(b.y1 as f32)).max(0.0) as usize;
-        for y in ya..yb.max(ya) {
-            let yc = y as f32 + 0.5;
-            let (mut lo, mut hi) = (minx, maxx);
-            if dy.abs() > 1e-3 {
-                let xl = l.x0 + (yc - l.y0) * dx / dy;
-                let half = reach * seg_len / dy.abs();
-                lo = lo.max(xl - half);
-                hi = hi.min(xl + half);
+        // Tiles wider than `TILE` (very large screens only): the remaining lanes one by one.
+        let depth = |i: usize| {
+            if i < TILE {
+                q[i]
+            } else {
+                to_i32_in_range((t.qa * ((xa + i) as f32 + 0.5) + qy).max(0.0).min(f32::from(Z_EMPTY - 1)))
             }
-            let xa = ((lo - 0.5).floor().max(b.x0 as f32)) as usize;
-            let xb = ((hi + 0.5).ceil().min(b.x1 as f32)).max(0.0) as usize;
-            for x in xa..xb.max(xa) {
-                let xc = x as f32 + 0.5;
-                let t_raw = ((xc - l.x0) * dx + (yc - l.y0) * dy) / len2;
-                if l.open_end && t_raw >= 1.0 {
-                    continue;
-                }
-                let t = t_raw.clamp(0.0, 1.0);
-                let (ex, ey) = (xc - (l.x0 + dx * t), yc - (l.y0 + dy * t));
-                let d = (ex * ex + ey * ey).sqrt();
-                if d >= reach {
-                    continue;
-                }
-                let core = (hw + 0.5 - d).clamp(0.0, 1.0);
-                let glow = if has_glow {
-                    let g = 1.0 - d / frame.glow_r;
-                    g * g
-                } else {
-                    0.0
-                };
-                if core <= 0.0 && glow <= 0.0 {
-                    continue;
-                }
-                let iz = l.iz0 + (l.iz1 - l.iz0) * t;
-                let zb = b.z[(y - b.y0) * rw + x - b.x0];
-                let vis = if iz >= zb * 0.993 { 1.0 } else { l.hidden };
-                if vis <= 0.0 {
-                    continue;
-                }
-                let g = if vis < 1.0 { 0.0 } else { glow };
-                let rgb = [
-                    l.core[0] * core + l.glow[0] * g,
-                    l.core[1] * core + l.glow[1] * g,
-                    l.core[2] * core + l.glow[2] * g,
-                ];
-                b.add_px(x, y, rgb, vis);
+        };
+        let zs = &mut b.z[zrow..zrow + n];
+        let ps = &mut b.rows[prow + xa * 4..prow + xb * 4];
+        if let (Some(ps), true) = (super::row_px(ps), n <= TILE) {
+            for ((zp, p), &qi) in zs.iter_mut().zip(ps.iter_mut()).zip(&q) {
+                let nearer = qi < i32::from(*zp);
+                *zp = if nearer { qi as u16 } else { *zp };
+                *p = if nearer { t.col } else { *p };
             }
+        } else {
+            let bytes = t.col.to_le_bytes();
+            for (i, (zp, p)) in zs.iter_mut().zip(ps.as_chunks_mut::<4>().0.iter_mut()).enumerate() {
+                let qi = depth(i);
+                if qi < i32::from(*zp) {
+                    *zp = qi as u16;
+                    p.copy_from_slice(&bytes);
+                }
+            }
+        }
+    }
+}
+
+/// Saturating additive blend of `add` (per channel, `[r, g, b]` planes) into packed BGRA pixels.
+#[inline]
+fn add_planes(px: &mut [u8], add: &[[f32; TILE]; 3]) {
+    let ch = |v: u32, a: f32| to_i32_in_range(((v & 0xFF) as i32 as f32 + a).clamp(0.0, 255.0)) as u32;
+    if let Some(px) = super::row_px(px) {
+        for (i, p) in px.iter_mut().enumerate() {
+            let v = *p;
+            let (r, g, bl) = (ch(v >> 16, add[0][i]), ch(v >> 8, add[1][i]), ch(v, add[2][i]));
+            *p = (v & 0xFF00_0000) | (r << 16) | (g << 8) | bl;
+        }
+    } else {
+        for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            p[0] = ch(u32::from(p[0]), add[2][i]) as u8;
+            p[1] = ch(u32::from(p[1]), add[1][i]) as u8;
+            p[2] = ch(u32::from(p[2]), add[0][i]) as u8;
+        }
+    }
+}
+
+/// Shared per-line state of the row kernel.
+struct LineRow<'a> {
+    l: &'a RLine,
+    k: &'a LineK,
+    core_r: f32,
+    inv_glow: f32,
+    iz_hi: f32,
+    inv_scale: f32,
+    /// `t_raw` never reaches this bound when the end is closed.
+    t_end: f32,
+}
+
+impl LineRow<'_> {
+    /// Contributions of lanes `0..m` (`n` <= `m` = lanes inside the row segment) into `add`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn lanes(&self, ex0: f32, ey0: f32, ty: f32, zs: &[u16], m: usize, n: usize, add: &mut [[f32; TILE]; 3]) {
+        let (l, k) = (self.l, self.k);
+        for i in 0..m {
+            let exl = ex0 + LANE_X[i];
+            let t_raw = (exl * k.dx + ty) * k.inv_len2;
+            let t = t_raw.clamp(0.0, 1.0);
+            let (ex, ey) = (exl - k.dx * t, ey0 - k.dy * t);
+            let d2 = ex * ex + ey * ey;
+            let d = d2.sqrt();
+            let core = (self.core_r - d).clamp(0.0, 1.0);
+            let g = 1.0 - d * self.inv_glow;
+            let glow = g * g;
+            let iz = l.iz0 + k.diz * t;
+            let zq = zs[i];
+            let visible = (zq == Z_EMPTY) | (iz >= (self.iz_hi - f32::from(zq) * self.inv_scale) * 0.993);
+            let inside = (d2 < k.reach2) & (t_raw < self.t_end) & (i < n);
+            // Visible: core + glow; behind a facet: the dimmed core only. Lines without glow have
+            // a zero glow colour (and `reach` < the glow radius, so `glow` stays finite).
+            let w = if inside { 1.0 } else { 0.0 };
+            let (wc, wg) = if visible { (core * w, glow * w) } else { (core * w * l.hidden, 0.0) };
+            for c in 0..3 {
+                add[c][i] = l.core[c] * wc + l.glow[c] * wg;
+            }
+        }
+    }
+}
+
+/// Anti-aliased core + soft glow, z-tested against the facets. Each row chunk (at most a tile's
+/// width) is one branch-free pass over its lanes rounded up to 4 (vectorised: every lane runs the
+/// same arithmetic, lanes outside the line weigh 0), then one saturating add into the surface.
+fn line(b: &mut TilePx<'_>, l: &RLine, k: &LineK, frame: &Frame) {
+    let reach = l.reach;
+    let (minx, maxx) = (l.x0.min(l.x1) - reach, l.x0.max(l.x1) + reach);
+    let (miny, maxy) = (l.y0.min(l.y1) - reach, l.y0.max(l.y1) + reach);
+    if maxy < b.y0 as f32 || miny >= b.y1 as f32 || maxx < b.x0 as f32 || minx >= b.x1 as f32 {
+        return;
+    }
+    let lr = LineRow {
+        l,
+        k,
+        core_r: frame.hw + 0.5,
+        inv_glow: 1.0 / frame.glow_r,
+        iz_hi: frame.iz_hi,
+        inv_scale: frame.inv_scale,
+        t_end: if l.open_end { 1.0 } else { f32::INFINITY },
+    };
+    let ya = floor_i(miny - 0.5).max(b.y0 as i32) as usize;
+    let yb = ceil_i(maxy + 0.5).min(b.y1 as i32).max(0) as usize;
+    let mut add = [[0f32; TILE]; 3];
+    for y in ya..yb.max(ya) {
+        let yc = y as f32 + 0.5;
+        let (mut lo, mut hi) = (minx, maxx);
+        if let Some((dx_dy, half)) = k.slope {
+            let xl = l.x0 + (yc - l.y0) * dx_dy;
+            lo = lo.max(xl - half);
+            hi = hi.min(xl + half);
+        }
+        let xa = floor_i(lo - 0.5).max(b.x0 as i32) as usize;
+        let xb = ceil_i(hi + 0.5).min(b.x1 as i32).max(0) as usize;
+        let ey0 = yc - l.y0;
+        let ty = ey0 * k.dy;
+        let mut x = xa;
+        while x < xb {
+            let n = (xb - x).min(TILE);
+            let m = (n + 3) & !3;
+            let zrow = b.zi(x, y);
+            let zs = &b.z[zrow..zrow + m];
+            lr.lanes(x as f32 - l.x0, ey0, ty, zs, m, n, &mut add);
+            let off = (y - b.y0) * b.stride + x * 4;
+            add_planes(&mut b.rows[off..off + n * 4], &add);
+            x += n;
         }
     }
 }
@@ -1305,7 +1904,7 @@ mod tests {
 
     fn bg_at(w: u32, h: u32, x: usize, y: usize) -> u32 {
         let v = View::new(w, h);
-        Backdrop::new(w, h, &v).px(x, y)
+        Backdrop::new(w, h, &v, &CYAN_ICE_BACKDROP).px(x, y)
     }
 
     #[test]
@@ -1316,7 +1915,7 @@ mod tests {
         let reg = PolyhedraEngine::region_for(w, h);
         for s in Solid::ALL {
             eng.render_bgra(&mut buf, w, h, PolyhedraEngine::phase_of(s));
-            assert!(buf.chunks_exact(4).all(|p| p[3] == 255));
+            assert!(buf.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
             let mut facet = 0;
             let mut edge = 0;
             for y in reg.y0 as usize..reg.y1 as usize {
@@ -1343,20 +1942,199 @@ mod tests {
         for (w, h) in [(640u32, 360u32), (1280, 720), (333, 517)] {
             let mut inc = PolyhedraEngine::new();
             let mut full = PolyhedraEngine::new();
+            // `poisoned` gets every region pixel scrambled before each frame: whatever lies inside
+            // the returned rectangles must still come out exact (the desktop composites its icon
+            // overlay onto those pixels once, so each must be redrawn from scratch).
+            let mut poisoned_eng = PolyhedraEngine::new();
             let mut a = vec![0u8; (w * h * 4) as usize];
             let mut b = a.clone();
+            let mut p = a.clone();
             let reg = PolyhedraEngine::region_for(w, h);
             assert_eq!(inc.render_bgra_dirty(&mut a, w, h, 0.0, true), LiveDirty::Full);
-            // Steps across stella, the mesh swap, the stars and the wrap.
+            assert_eq!(poisoned_eng.render_bgra_dirty(&mut p, w, h, 0.0, true), LiveDirty::Full);
+            // Steps across stella, the mesh swap, the stars and the wrap, then small 144 FPS
+            // steps (most tiles stay untouched).
             let mut phase = 0.0f32;
-            for step in 0..40 {
-                phase = (phase + 1.0 + step as f32 * 0.37) % 1000.0;
+            for step in 0..60 {
+                phase = if step < 40 { (phase + 1.0 + step as f32 * 0.37) % 1000.0 } else { phase + 0.45 / 144.0 };
                 let d = inc.render_bgra_dirty(&mut a, w, h, phase, true);
-                assert_eq!(d, LiveDirty::Rects(vec![reg]));
+                let LiveDirty::Rects(rects) = d else { panic!("incremental frame must be Rects") };
+                assert!(rects.len() <= MAX_RECTS, "{} rects", rects.len());
+                for (i, r) in rects.iter().enumerate() {
+                    assert!(!r.is_empty() && r.x0 >= reg.x0 && r.y0 >= reg.y0 && r.x1 <= reg.x1 && r.y1 <= reg.y1);
+                    for o in &rects[i + 1..] {
+                        let overlap = r.x0 < o.x1 && o.x0 < r.x1 && r.y0 < o.y1 && o.y0 < r.y1;
+                        assert!(!overlap, "{r:?} overlaps {o:?}");
+                    }
+                }
                 full.render_bgra(&mut b, w, h, phase);
                 assert!(a == b, "{w}x{h} phase {phase}: incremental frame differs from full");
+
+                for y in reg.y0..reg.y1 {
+                    for x in reg.x0..reg.x1 {
+                        let o = (y as usize * w as usize + x as usize) * 4;
+                        p[o] ^= 0x5A;
+                        p[o + 1] = p[o + 1].wrapping_add(77);
+                    }
+                }
+                let d = poisoned_eng.render_bgra_dirty(&mut p, w, h, phase, true);
+                assert_eq!(d, LiveDirty::Rects(rects.clone()));
+                for r in &rects {
+                    for y in r.y0..r.y1 {
+                        let o = (y as usize * w as usize + r.x0 as usize) * 4;
+                        let e = o + (r.x1 - r.x0) as usize * 4;
+                        assert!(p[o..e] == b[o..e], "{w}x{h} phase {phase}: stale pixel inside {r:?}");
+                    }
+                }
             }
         }
+    }
+
+    /// Summed RGB the crystal adds over the backdrop inside the region (its overall tint).
+    fn crystal_tint(eng: &mut PolyhedraEngine, w: u32, h: u32, phase: f32) -> [u64; 3] {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        eng.render_bgra(&mut buf, w, h, phase);
+        let reg = PolyhedraEngine::region_for(w, h);
+        let mut sum = [0u64; 3];
+        for y in reg.y0 as usize..reg.y1 as usize {
+            for x in reg.x0 as usize..reg.x1 as usize {
+                let o = (y * w as usize + x) * 4;
+                // Bright pixels only (edges, glints, rims): the shared titanium base cancels out.
+                if u32::from(buf[o]) + u32::from(buf[o + 1]) + u32::from(buf[o + 2]) > 220 {
+                    for (k, s) in sum.iter_mut().enumerate() {
+                        *s += u64::from(buf[o + 2 - k]);
+                    }
+                }
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn default_theme_is_the_original_cyan_ice() {
+        assert_eq!(PolyPalette::new(LiveColor::Default, [255, 0, 0], 123.0), CYAN_ICE);
+        assert_eq!(PolyBackdrop::new(LiveColor::Default, [255, 0, 0]), CYAN_ICE_BACKDROP);
+        assert_eq!(CYAN_ICE.accent, [0.0, 200.0, 255.0]);
+        assert_eq!(CYAN_ICE.core_col, [150.0, 232.0, 255.0]);
+        // An explicit `Default` renders exactly like a fresh engine.
+        let (w, h) = (320u32, 180u32);
+        let (mut a, mut b) = (vec![0u8; (w * h * 4) as usize], vec![0u8; (w * h * 4) as usize]);
+        PolyhedraEngine::new().render_bgra(&mut a, w, h, 7.0);
+        let mut e = PolyhedraEngine::new();
+        e.set_color(LiveColor::Crimson, [0; 3]);
+        e.render_bgra(&mut b, w, h, 7.0);
+        assert!(a != b);
+        e.set_color(LiveColor::Default, [0; 3]);
+        e.render_bgra(&mut b, w, h, 7.0);
+        assert!(a == b, "back to Default restores the signature frame");
+    }
+
+    #[test]
+    fn themes_tint_the_crystal_distinctly() {
+        let (w, h) = (640u32, 360u32);
+        let ph = PolyhedraEngine::phase_of(Solid::SmallStellatedDodecahedron);
+        let tint = |c: LiveColor, accent: [u8; 3]| {
+            let mut e = PolyhedraEngine::new();
+            e.set_color(c, accent);
+            crystal_tint(&mut e, w, h, ph)
+        };
+        let [r, g, b] = tint(LiveColor::Default, [0; 3]);
+        assert!(b > g && g > r * 2, "default: cyan {r} {g} {b}");
+        let [r, g, b] = tint(LiveColor::Crimson, [0; 3]);
+        assert!(r > g * 3 / 2 && r > b, "crimson: red-dominant {r} {g} {b}");
+        let [r, g, b] = tint(LiveColor::Emerald, [0; 3]);
+        assert!(g > r * 2 && g > b, "emerald: green-dominant {r} {g} {b}");
+        let [r, g, b] = tint(LiveColor::Borealis, [0; 3]);
+        assert!(g > r * 2 && g > b / 2, "borealis: emerald / cyan {r} {g} {b}");
+        let [r, g, b] = tint(LiveColor::Violet, [0; 3]);
+        assert!(b > g && r > g, "violet {r} {g} {b}");
+        let [r, g, b] = tint(LiveColor::Gold, [0; 3]);
+        assert!(r > b * 2 && g > b * 3 / 2, "gold {r} {g} {b}");
+        // Follow Accent tracks the shell accent: a red accent gives a red crystal.
+        let [r, g, b] = tint(LiveColor::Accent, [232, 17, 35]);
+        assert!(r > g * 3 / 2 && r > b * 3 / 2, "accent red {r} {g} {b}");
+        let [r, g, b] = tint(LiveColor::Accent, [16, 124, 16]);
+        assert!(g > r * 3 / 2 && g > b * 3 / 2, "accent green {r} {g} {b}");
+    }
+
+    #[test]
+    fn hue_shift_turns_over_time_inside_the_dirty_tiles() {
+        let (w, h) = (640u32, 360u32);
+        let ph = PolyhedraEngine::phase_of(Solid::StellaOctangula);
+        let mut e = PolyhedraEngine::new();
+        e.set_color(LiveColor::HueShift, [0; 3]);
+        // A third of a turn apart (same geometry: the dwell is long), the tint has moved on.
+        let step = 120.0 / (360.0 * 86.0 / 1000.0);
+        let a = crystal_tint(&mut e, w, h, ph);
+        let b = crystal_tint(&mut e, w, h, ph + step * 0.02);
+        let c = crystal_tint(&mut e, w, h, ph + step);
+        let dom = |s: [u64; 3]| (0..3).max_by_key(|&k| s[k]).unwrap();
+        assert_eq!(dom(a), dom(b), "small step: same hue family");
+        assert_ne!(dom(a), dom(c), "{a:?} vs {c:?}");
+        // The backdrop stays the neutral midnight cache: incremental frames stay exact and every
+        // changed pixel lies in the returned rectangles (all inside the fixed region).
+        let reg = PolyhedraEngine::region_for(w, h);
+        let mut inc = PolyhedraEngine::new();
+        let mut full = PolyhedraEngine::new();
+        inc.set_color(LiveColor::HueShift, [0; 3]);
+        full.set_color(LiveColor::HueShift, [0; 3]);
+        let mut cur = vec![0u8; (w * h * 4) as usize];
+        let mut want = cur.clone();
+        assert_eq!(inc.render_bgra_dirty(&mut cur, w, h, ph, true), LiveDirty::Full);
+        for k in 1..12 {
+            let phase = ph + k as f32 * 0.4;
+            let before = cur.clone();
+            let LiveDirty::Rects(rects) = inc.render_bgra_dirty(&mut cur, w, h, phase, true) else {
+                panic!("hue_shift frames stay incremental");
+            };
+            full.render_bgra(&mut want, w, h, phase);
+            assert!(cur == want, "phase {phase}: incremental differs from full");
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    let o = (y * w as i32 + x) as usize * 4;
+                    if cur[o..o + 4] != before[o..o + 4] {
+                        assert!(rects.iter().any(|r| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1), "({x},{y}) changed outside");
+                        assert!(x >= reg.x0 && x < reg.x1 && y >= reg.y0 && y < reg.y1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn switching_theme_rebuilds_the_backdrop_with_a_full_frame() {
+        let (w, h) = (320u32, 180u32);
+        let mut e = PolyhedraEngine::new();
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        assert_eq!(e.render_bgra_dirty(&mut buf, w, h, 1.0, true), LiveDirty::Full);
+        assert!(matches!(e.render_bgra_dirty(&mut buf, w, h, 1.1, true), LiveDirty::Rects(_)));
+        e.set_color(LiveColor::Crimson, [0; 3]);
+        assert_eq!(e.render_bgra_dirty(&mut buf, w, h, 1.2, true), LiveDirty::Full);
+        let corner = PolyBackdrop::new(LiveColor::Crimson, [0; 3]);
+        assert!(corner.center[0] > corner.center[2], "warm obsidian");
+        // Hue shift over a neutral midnight: switching the hue never touches the cache.
+        e.set_color(LiveColor::HueShift, [0; 3]);
+        assert_eq!(e.render_bgra_dirty(&mut buf, w, h, 1.3, true), LiveDirty::Full);
+        assert!(matches!(e.render_bgra_dirty(&mut buf, w, h, 30.0, true), LiveDirty::Rects(_)));
+        assert_eq!(PolyBackdrop::new(LiveColor::HueShift, [0; 3]).center, [10.0, 15.0, 26.0], "#0a0f1a");
+    }
+
+    #[test]
+    fn small_steps_upload_far_less_than_the_region() {
+        let (w, h) = (1920u32, 1080u32);
+        let reg = PolyhedraEngine::region_for(w, h);
+        let reg_area = i64::from(reg.x1 - reg.x0) * i64::from(reg.y1 - reg.y0);
+        let mut eng = PolyhedraEngine::new();
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let mut total = 0i64;
+        let n = 40;
+        for i in 0..n {
+            let ph = i as f32 * (CYCLE as f32 / n as f32);
+            eng.render_bgra_dirty(&mut buf, w, h, ph - 0.003, true);
+            let LiveDirty::Rects(r) = eng.render_bgra_dirty(&mut buf, w, h, ph, true) else { panic!() };
+            total += r.iter().map(|r| i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0)).sum::<i64>();
+        }
+        assert!(total < reg_area * i64::from(n), "average upload {} of region {reg_area}", total / i64::from(n));
     }
 
     #[test]
@@ -1369,7 +2147,56 @@ mod tests {
         assert!(r.x1 <= 10 && r.y1 <= 6);
         let mut tiny = vec![0u8; 10 * 6 * 4];
         PolyhedraEngine::new().render_bgra(&mut tiny, 10, 6, 3.0);
-        assert!(tiny.chunks_exact(4).all(|p| p[3] == 255));
+        assert!(tiny.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+    }
+
+    fn process_cpu_ms() -> f64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: plain syscall writing into a local timespec.
+        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+        ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1e6
+    }
+
+    /// `cargo test --release -p nfua-desktop-rs polyhedra_bench_4k -- --ignored --nocapture`
+    /// 4K incremental frames at 144 FPS steps across the whole morph cycle: wall time, process CPU
+    /// time (all threads) and the pixels the desktop would upload to the X server.
+    /// `POLYHEDRA_DUMP_DIR=dir` also writes the raw frames (for before / after comparisons).
+    #[test]
+    #[ignore]
+    fn polyhedra_bench_4k() {
+        let (w, h) = (3840u32, 2160u32);
+        let mut eng = PolyhedraEngine::new();
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        eng.render_bgra(&mut buf, w, h, 0.0);
+        let dump = std::env::var("POLYHEDRA_DUMP_DIR").ok();
+        let step = 0.45f32 / 144.0;
+        let n = 400;
+        let (mut wall, mut cpu, mut px) = (0.0f64, 0.0f64, 0i64);
+        for i in 0..n {
+            let ph = i as f32 * (CYCLE as f32 / n as f32);
+            eng.render_bgra_dirty(&mut buf, w, h, ph - step, true);
+            let (t0, c0) = (std::time::Instant::now(), process_cpu_ms());
+            let d = eng.render_bgra_dirty(&mut buf, w, h, ph, true);
+            cpu += process_cpu_ms() - c0;
+            wall += t0.elapsed().as_secs_f64() * 1000.0;
+            px += match d {
+                LiveDirty::Rects(r) => super::super::coalesce_present_strips(&r, h, super::super::MAX_PRESENT_STRIPS)
+                    .iter()
+                    .map(|r| i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0))
+                    .sum::<i64>(),
+                _ => i64::from(w) * i64::from(h),
+            };
+            if let (Some(dir), true) = (&dump, i % 20 == 0) {
+                std::fs::write(format!("{dir}/frame-{i:03}.raw"), &buf).unwrap();
+            }
+        }
+        let nf = f64::from(n);
+        eprintln!(
+            "polyhedra 4K: wall {:.3} ms/frame, process CPU {:.3} ms/frame, uploaded {:.2} % of the screen",
+            wall / nf,
+            cpu / nf,
+            px as f64 / nf / f64::from(w * h) * 100.0
+        );
     }
 
     /// `POLYHEDRA_PREVIEW_DIR=/tmp cargo test -p nfua-desktop-rs polyhedra_preview -- --ignored`
@@ -1394,7 +2221,7 @@ mod tests {
             let ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
             eprintln!("{}: {ms:.2} ms / incremental 4K frame", s.name());
             let mut rgba = buf.clone();
-            for p in rgba.chunks_exact_mut(4) {
+            for p in rgba.as_chunks_mut::<4>().0 {
                 p.swap(0, 2);
             }
             let path = format!("{dir}/polyhedra-preview-{}.png", i + 1);
@@ -1411,7 +2238,7 @@ mod tests {
         phases.extend([3.0, 9.5, 20.0, 27.0, 37.5]);
         for (i, ph) in phases.into_iter().enumerate() {
             eng.render_bgra(&mut buf, w, h, ph);
-            for p in buf.chunks_exact_mut(4) {
+            for p in buf.as_chunks_mut::<4>().0 {
                 p.swap(0, 2);
             }
             let f = std::fs::File::create(format!("{dir}/polyhedra-frame-{i:02}.png")).unwrap();

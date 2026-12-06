@@ -1,14 +1,18 @@
 Package: nfua-live
-Version: 26.04~beta1.3
+Version: 26.04~beta5.0
 Architecture: all
-Maintainer: NFUA OS <hinoobfromua@gmail.com>
-Depends: nfua-calamares-settings
+Maintainer: NoobFromUA-YT <358082442+NoobFromUA-YT@users.noreply.github.com>
+Depends: nfua-setup
 Section: admin
 Priority: optional
 Multi-Arch: foreign
 Description: NFUA OS live session parts
  Only in the live session: the "Install NFUA OS" launcher and its desktop
- copy, the installer steps the installer runs on the live side (EFI and clock
- checks, removal of the live parts, the graphics driver choice, the system
- defaults, the boot entry), the shared EFI folder warning and the test hooks
- of the virtual machine tests. The installer removes this package.
+ copy, the polkit rule that lets the live user start the installer
+ (nfua-setup) without a password, the installer steps nfua-setup runs on the
+ live side (EFI and clock checks, removal of the live parts, the graphics
+ driver choice, the system defaults, the boot entry), the shared EFI folder
+ warning, the display start (every monitor at its native mode and highest
+ refresh rate, left to right, and the HiDPI scale before the desktop paints)
+ and the test hooks of the virtual machine tests. The installer removes this
+ package.

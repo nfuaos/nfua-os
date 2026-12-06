@@ -606,16 +606,19 @@ pub fn classify(all: &[ProcInfo], cfg: &Config, ctx: &Context, maps: &mut dyn Ma
             }
         }
     }
-    for pid in &pids {
-        if cls[pid].0 != Class::Launcher {
-            continue;
-        }
-        let nearest_launcher = ancestors(*pid)
-            .into_iter()
-            .find(|a| cls.get(a).map(|c| c.0) == Some(Class::Launcher));
-        if host.contains(pid) || nearest_launcher.map(|l| host.contains(&l)).unwrap_or(false) {
-            cls.insert(*pid, (Class::GameSupport, "hosts the game".into(), false));
-        }
+    let promote: Vec<u32> = pids
+        .iter()
+        .copied()
+        .filter(|pid| cls[pid].0 == Class::Launcher)
+        .filter(|pid| {
+            let nearest_launcher = ancestors(*pid)
+                .into_iter()
+                .find(|a| cls.get(a).map(|c| c.0) == Some(Class::Launcher));
+            host.contains(pid) || nearest_launcher.is_some_and(|l| host.contains(&l))
+        })
+        .collect();
+    for pid in promote {
+        cls.insert(pid, (Class::GameSupport, "hosts the game".into(), false));
     }
 
     let mut out: Vec<Classified> = all

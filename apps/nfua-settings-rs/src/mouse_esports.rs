@@ -1156,14 +1156,6 @@ fn draw_badge(
     );
 }
 
-fn fmt_hz(hz: f64) -> String {
-    if hz <= 0.0 {
-        "0 Hz".into()
-    } else {
-        format!("{} Hz", hz.round() as i64)
-    }
-}
-
 /// Render the Esports Pro tab into the content box `(x, y, w, h)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_tab_esports(
@@ -1178,6 +1170,7 @@ pub(super) fn render_tab_esports(
     h: i32,
     scale: f32,
 ) {
+    let loc = crate::l10n::view_locale(&st.active_locale);
     let col = EspColors::new(st.light);
     let gap = sc(6, scale);
     let a_h = sc(104, scale);
@@ -1192,35 +1185,73 @@ pub(super) fn render_tab_esports(
         .unwrap_or_else(|| sys_backends::notch_to_speed(st.model.applied.speed_notch).abs());
 
     // ---- A. Polling rate & jitter -------------------------------------------------------
-    draw_group_box(surf, text, pal, x, y, w, a_h, "Polling Rate & Jitter (125 \u{2013} 8000 Hz)", scale);
+    draw_group_box(
+        surf,
+        text,
+        pal,
+        x,
+        y,
+        w,
+        a_h,
+        crate::l10n::tr_for(loc, "Polling Rate & Jitter (125 \u{2013} 8000 Hz)"),
+        scale,
+    );
     let ix = x + sc(10, scale);
     let iy = y + sc(20, scale);
-    let left_w = sc(148, scale);
+    let left_w = sc(162, scale);
     let live_hz = live.poll.live_hz(now);
     let tier = live.poll.tier();
     let target = live.poll.target_ns();
     let big_c = if live_hz > 0.0 { pal.text } else { pal.dim };
-    let lh_big = text_at(surf, text, ix, iy - sc(2, scale), ix + left_w, &fmt_hz(live_hz), 22.0, FontRole::UiBold, big_c, scale);
+    let lh_big = text_at(
+        surf,
+        text,
+        ix,
+        iy - sc(2, scale),
+        ix + left_w,
+        &crate::l10n::tr_esports_hz(loc, live_hz),
+        22.0,
+        FontRole::UiBold,
+        big_c,
+        scale,
+    );
     let mut ry = iy - sc(2, scale) + lh_big;
     let rows: [(&str, String, (u8, u8, u8)); 4] = [
         (
-            "Peak",
-            if live.poll.peak_hz() > 0.0 { fmt_hz(live.poll.peak_hz()) } else { "\u{2014}".into() },
+            crate::l10n::tr_for(loc, "Peak"),
+            if live.poll.peak_hz() > 0.0 {
+                crate::l10n::tr_esports_hz(loc, live.poll.peak_hz())
+            } else {
+                "\u{2014}".into()
+            },
             pal.text,
         ),
         (
-            "Tier",
-            tier.map(|t| format!("{t} Hz")).unwrap_or_else(|| "\u{2014}".into()),
-            if tier.is_some_and(|t| t >= 1000) { col.good } else if tier.is_some() { col.warn } else { pal.text },
+            crate::l10n::tr_for(loc, "Tier"),
+            tier.map(|t| crate::l10n::tr_esports_hz_u32(loc, t))
+                .unwrap_or_else(|| "\u{2014}".into()),
+            if tier.is_some_and(|t| t >= 1000) {
+                col.good
+            } else if tier.is_some() {
+                col.warn
+            } else {
+                pal.text
+            },
         ),
         (
-            "Avg interval",
-            live.poll.avg_interval_ms().map(|v| format!("{v:.2} ms")).unwrap_or_else(|| "\u{2014}".into()),
+            crate::l10n::tr_for(loc, "Avg interval"),
+            live.poll
+                .avg_interval_ms()
+                .map(|v| crate::l10n::tr_esports_ms(loc, v))
+                .unwrap_or_else(|| "\u{2014}".into()),
             pal.text,
         ),
         (
-            "P99 spike",
-            live.poll.p99_ms().map(|v| format!("{v:.2} ms")).unwrap_or_else(|| "\u{2014}".into()),
+            crate::l10n::tr_for(loc, "P99 spike"),
+            live.poll
+                .p99_ms()
+                .map(|v| crate::l10n::tr_esports_ms(loc, v))
+                .unwrap_or_else(|| "\u{2014}".into()),
             match (live.poll.p99_ms(), target) {
                 (Some(p), Some(t)) => match classify_interval((p * 1e6) as u64, t) {
                     IntervalClass::Tight => col.good,
@@ -1232,9 +1263,15 @@ pub(super) fn render_tab_esports(
         ),
     ];
     let (_, _, row_lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+    let poll_k_w = rows
+        .iter()
+        .map(|(l, _, _)| text.measure_width(l, 11.5, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0)
+        .clamp(sc(66, scale), left_w - sc(64, scale));
     for (label, value, vc) in rows.iter() {
-        text_at(surf, text, ix, ry, ix + sc(70, scale), label, 11.5, FontRole::UiRegular, pal.dim, scale);
-        text_at(surf, text, ix + sc(72, scale), ry, ix + left_w, value, 11.5, FontRole::UiRegular, *vc, scale);
+        text_at(surf, text, ix, ry, ix + poll_k_w, label, 11.5, FontRole::UiRegular, pal.dim, scale);
+        text_at(surf, text, ix + poll_k_w + sc(6, scale), ry, ix + left_w, value, 11.5, FontRole::UiRegular, *vc, scale);
         ry += row_lh;
     }
 
@@ -1280,15 +1317,15 @@ pub(super) fn render_tab_esports(
             dx += dash * 2;
         }
         let lbl = match tier {
-            Some(t) => format!("target {:.2} ms ({t} Hz)", 1000.0 / t as f64),
-            None => "median interval".into(),
+            Some(t) => crate::l10n::tr_esports_target_ms(loc, t),
+            None => crate::l10n::tr_for(loc, "median interval").into(),
         };
         text_at(surf, text, sx + sc(5, scale), sy + sc(3, scale), sx + sw - sc(4, scale), &lbl, 10.5, FontRole::UiRegular, pal.dim, scale);
     } else {
         let msg = if let Some(ref e) = live.probe_error {
-            format!("Live test unavailable: {e}")
+            crate::l10n::format_esports_probe_error(loc, e)
         } else {
-            "Move the mouse in fast circles".to_string()
+            crate::l10n::tr_for(loc, "Move the mouse in fast circles").to_string()
         };
         let (asc, _, lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
         let el = text.elide_right(&msg, sw - sc(12, scale), 11.5, scale, FontRole::UiRegular);
@@ -1308,11 +1345,21 @@ pub(super) fn render_tab_esports(
 
     // ---- B. Flatness verifier --------------------------------------------------------------
     let by = y + a_h + gap;
-    draw_group_box(surf, text, pal, x, by, w, b_h, "Raw / Flatness Verifier (1:1 Accel Spotter)", scale);
+    draw_group_box(
+        surf,
+        text,
+        pal,
+        x,
+        by,
+        w,
+        b_h,
+        crate::l10n::tr_for(loc, "Raw / Flatness Verifier (1:1 Accel Spotter)"),
+        scale,
+    );
     let badge_h = sc(22, scale);
     let pad_x = ix;
     let pad_y = by + sc(20, scale);
-    let pad_w = (w * 52 / 100).max(sc(150, scale));
+    let pad_w = (w * 49 / 100).max(sc(144, scale));
     let pad_h = (b_h - sc(20, scale) - badge_h - sc(16, scale)).max(sc(60, scale));
     surf.fill_rect(pad_x, pad_y, pad_w, pad_h, col.pad_bg);
     let cell = sc(16, scale).max(4);
@@ -1370,27 +1417,53 @@ pub(super) fn render_tab_esports(
             blit_skia_pixmap(surf, pad_x, pad_y, &pm);
         }
     } else {
-        let hint = "Sweep slowly, then flick fast";
+        let hint = crate::l10n::tr_for(loc, "Sweep slowly, then flick fast");
         let (asc, _, lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+        let max_hw = (pad_w - sc(12, scale)).max(sc(40, scale));
         let tw = text.measure_width(hint, 11.5, scale, FontRole::UiRegular);
-        surf.draw_text(
-            text,
-            pad_x + ((pad_w - tw) / 2).max(sc(4, scale)),
-            pad_y + (pad_h - lh) / 2 + asc,
-            pad_x + pad_w - sc(4, scale),
-            hint,
-            11.5,
-            scale,
-            FontRole::UiRegular,
-            pal.dim,
-        );
+        if tw <= max_hw {
+            surf.draw_text(
+                text,
+                pad_x + (pad_w - tw) / 2,
+                pad_y + (pad_h - lh) / 2 + asc,
+                pad_x + pad_w - sc(4, scale),
+                hint,
+                11.5,
+                scale,
+                FontRole::UiRegular,
+                pal.dim,
+            );
+        } else {
+            let lines = crate::render::wrap_lines(text, hint, max_hw, 11.5, scale, FontRole::UiRegular, 3);
+            let shown = &lines[..lines.len().min(2)];
+            let total_h = lh * shown.len() as i32;
+            let start_y = pad_y + (pad_h - total_h) / 2 + asc;
+            for (i, line) in shown.iter().enumerate() {
+                let line_s = if i + 1 == shown.len() && lines.len() > 2 {
+                    text.elide_right(line, max_hw, 11.5, scale, FontRole::UiRegular)
+                } else {
+                    line.clone()
+                };
+                let lw = text.measure_width(&line_s, 11.5, scale, FontRole::UiRegular);
+                surf.draw_text(
+                    text,
+                    pad_x + ((pad_w - lw) / 2).max(sc(4, scale)),
+                    start_y + i as i32 * lh,
+                    pad_x + pad_w - sc(4, scale),
+                    &line_s,
+                    11.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.dim,
+                );
+            }
+        }
     }
 
     // Readouts
     let fl = &live.flat;
     let rx = pad_x + pad_w + sc(10, scale);
     let rmax = x + w - sc(10, scale);
-    let lbl_w = sc(62, scale);
     let mut yy = pad_y;
     let gain_s = |g: Option<f64>| g.map(|v| format!("{v:.2}x")).unwrap_or_else(|| "\u{2014}".into());
     let sampled = fl.slow.n + fl.fast.n > 0 || fl.last_speed_cpms > 0.0;
@@ -1402,20 +1475,37 @@ pub(super) fn render_tab_esports(
         }
     };
     let readouts: [(&str, String); 6] = [
-        ("Raw \u{0394}", delta(fl.last_raw, 0)),
-        ("Screen \u{0394}", delta(fl.last_ptr, 1)),
-        ("Gain", gain_s(fl.gain())),
-        ("Slow", format!("{} \u{00b7} {}/{}", gain_s(fl.slow.gain()), fl.slow.n.min(999), FLAT_MIN_SAMPLES)),
-        ("Fast", format!("{} \u{00b7} {}/{}", gain_s(fl.fast.gain()), fl.fast.n.min(999), FLAT_MIN_SAMPLES)),
-        ("Fast/Slow", gain_s(fl.ratio())),
+        (crate::l10n::tr_for(loc, "Raw \u{0394}"), delta(fl.last_raw, 0)),
+        (crate::l10n::tr_for(loc, "Screen \u{0394}"), delta(fl.last_ptr, 1)),
+        (crate::l10n::tr_for(loc, "Gain"), gain_s(fl.gain())),
+        (
+            crate::l10n::tr_for(loc, "Slow"),
+            format!("{} \u{00b7} {}/{}", gain_s(fl.slow.gain()), fl.slow.n.min(999), FLAT_MIN_SAMPLES),
+        ),
+        (
+            crate::l10n::tr_for(loc, "Fast"),
+            format!("{} \u{00b7} {}/{}", gain_s(fl.fast.gain()), fl.fast.n.min(999), FLAT_MIN_SAMPLES),
+        ),
+        (crate::l10n::tr_for(loc, "Fast/Slow"), gain_s(fl.ratio())),
     ];
+    let avail_ro = (rmax - rx).max(sc(100, scale));
+    let measured_ro = readouts
+        .iter()
+        .map(|(l, _)| text.measure_width(l, 11.5, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let lbl_w = (measured_ro + sc(6, scale)).clamp(sc(60, scale), (avail_ro - sc(70, scale)).max(sc(60, scale)));
     for (label, value) in readouts.iter() {
-        text_at(surf, text, rx, yy, rx + lbl_w, label, 11.5, FontRole::UiRegular, pal.dim, scale);
+        text_at(surf, text, rx, yy, rx + lbl_w - sc(4, scale), label, 11.5, FontRole::UiRegular, pal.dim, scale);
         text_at(surf, text, rx + lbl_w, yy, rmax, value, 11.5, FontRole::UiRegular, pal.text, scale);
         yy += row_lh;
     }
+    let reset_lbl = crate::l10n::tr_for(loc, "Reset Test");
     let btn_h = sc(22, scale);
-    let btn_w = (rmax - rx).min(sc(110, scale));
+    let btn_w = (rmax - rx).min(
+        (text.measure_width(reset_lbl, 12.0, scale, FontRole::UiRegular) + sc(16, scale))
+            .max(sc(96, scale)),
+    );
     let btn_y = (pad_y + pad_h - btn_h).max(yy + sc(4, scale));
     draw_button(
         surf,
@@ -1423,7 +1513,7 @@ pub(super) fn render_tab_esports(
         &mut lay.hits,
         pal,
         "btn:esp_reset",
-        "Reset Test",
+        reset_lbl,
         rx,
         btn_y,
         btn_w,
@@ -1448,7 +1538,7 @@ pub(super) fn render_tab_esports(
         pad_y + pad_h + sc(6, scale),
         w - sc(20, scale),
         badge_h,
-        &verdict.label(),
+        &crate::l10n::tr_esports_verdict(loc, &verdict),
         badge_c,
         scale,
     );
@@ -1456,11 +1546,32 @@ pub(super) fn render_tab_esports(
 
     // ---- C. Hardware & kernel checklist -------------------------------------------------------
     let cy = by + b_h + gap;
-    draw_group_box(surf, text, pal, x, cy, w, c_h, "Hardware & Kernel Esport Spotter", scale);
+    draw_group_box(
+        surf,
+        text,
+        pal,
+        x,
+        cy,
+        w,
+        c_h,
+        crate::l10n::tr_for(loc, "Hardware & Kernel Esport Spotter"),
+        scale,
+    );
     let row_h = sc(15, scale);
     let mut ry = cy + sc(18, scale);
     let dot = sc(7, scale).max(3);
-    let label_w = sc(78, scale);
+    let l_dev = crate::l10n::tr_for(loc, "Device");
+    let l_bus = crate::l10n::tr_for(loc, "USB bus");
+    let l_acc = crate::l10n::tr_for(loc, "Accel");
+    let l_pwr = crate::l10n::tr_for(loc, "USB power");
+    let l_hid = crate::l10n::tr_for(loc, "HID access");
+    let l_scr = crate::l10n::tr_for(loc, "Scroll / paste");
+    let lbl_tw = [l_dev, l_bus, l_acc, l_pwr, l_hid, l_scr]
+        .iter()
+        .map(|s| text.measure_width(s, 11.5, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let label_w = (dot + sc(6, scale) + lbl_tw + sc(6, scale)).clamp(sc(78, scale), w * 38 / 100);
     let row = |surf: &mut ShmSurface, text: &mut TextEngine, ry: i32, label: &str, value: &str, c: (u8, u8, u8), max_x: i32| {
         surf.fill_rect(ix, ry + (row_h - dot) / 2, dot, dot, c);
         text_at(surf, text, ix + dot + sc(6, scale), ry, ix + label_w, label, 11.5, FontRole::UiRegular, pal.dim, scale);
@@ -1470,14 +1581,14 @@ pub(super) fn render_tab_esports(
     let mouse = hw.and_then(|h| h.mice.first());
     // Device
     let (dev_s, dev_c) = match (hw, mouse) {
-        (None, _) => ("Not scanned".to_string(), pal.dim),
-        (Some(_), None) => ("No USB mouse or receiver found".to_string(), col.warn),
-        (Some(h), Some(m)) => {
-            let more = if h.mice.len() > 1 { format!("  (+{} more)", h.mice.len() - 1) } else { String::new() };
-            (format!("{} \u{00b7} {}{more}", m.display_name(), m.vid_pid()), col.good)
-        }
+        (None, _) => (crate::l10n::tr_for(loc, "Not scanned").to_string(), pal.dim),
+        (Some(_), None) => (crate::l10n::tr_for(loc, "No USB mouse or receiver found").to_string(), col.warn),
+        (Some(h), Some(m)) => (
+            crate::l10n::format_esports_device(loc, &m.display_name(), &m.vid_pid(), h.mice.len().saturating_sub(1)),
+            col.good,
+        ),
     };
-    row(surf, text, ry, "Device", &dev_s, dev_c, vmax);
+    row(surf, text, ry, l_dev, &dev_s, dev_c, vmax);
     ry += row_h;
     // Bus speed
     let (bus_s, bus_c) = match mouse {
@@ -1489,21 +1600,26 @@ pub(super) fn render_tab_esports(
                 BusClass::Full | BusClass::Low => col.warn,
                 BusClass::Unknown => pal.dim,
             };
-            (lbl, c)
+            (crate::l10n::tr_esports_bus_label(loc, &lbl), c)
         }
     };
     // Acceleration row's button size, shared with the USB Ports button.
-    let fbw = sc(118, scale);
+    let usb_lbl = crate::l10n::tr_for(loc, "USB Ports");
+    let flat_lbl = crate::l10n::tr_for(loc, "Force Pure Flat 1:1");
+    let max_btn_w = (vmax - ix - label_w - sc(44, scale)).max(sc(68, scale));
+    let fbw = (text.measure_width(flat_lbl, 12.0, scale, FontRole::UiRegular) + sc(16, scale))
+        .clamp(sc(110, scale), max_btn_w);
     let fbh = sc(18, scale);
-    let ubw = sc(78, scale);
-    row(surf, text, ry, "USB bus", &bus_s, bus_c, vmax - ubw - sc(6, scale));
+    let ubw = (text.measure_width(usb_lbl, 12.0, scale, FontRole::UiRegular) + sc(16, scale))
+        .clamp(sc(74, scale), max_btn_w);
+    row(surf, text, ry, l_bus, &bus_s, bus_c, vmax - ubw - sc(6, scale));
     draw_button(
         surf,
         text,
         &mut lay.hits,
         pal,
         USB_PORTS_BTN,
-        "USB Ports",
+        usb_lbl,
         vmax - ubw,
         ry + (row_h - fbh) / 2 - sc(1, scale),
         ubw,
@@ -1517,24 +1633,21 @@ pub(super) fn render_tab_esports(
     // Acceleration
     let (acc_s, acc_c) = match hw {
         None => ("\u{2014}".to_string(), pal.dim),
-        Some(h) if h.accel.devices == 0 => ("No libinput mouse".to_string(), pal.dim),
-        Some(h) if h.accel.is_pure_flat() => ("Pure Flat (0.00)".to_string(), col.good),
+        Some(h) if h.accel.devices == 0 => (crate::l10n::tr_for(loc, "No libinput mouse").to_string(), pal.dim),
+        Some(h) if h.accel.is_pure_flat() => (crate::l10n::tr_for(loc, "Pure Flat (0.00)").to_string(), col.good),
         Some(h) => (
-            format!(
-                "Adaptive / Scaled ({}/{} flat, speed {:.2})",
-                h.accel.flat, h.accel.devices, h.accel.max_abs_speed
-            ),
+            crate::l10n::format_esports_accel_scaled(loc, h.accel.flat, h.accel.devices, h.accel.max_abs_speed),
             col.bad,
         ),
     };
-    row(surf, text, ry, "Accel", &acc_s, acc_c, vmax - fbw - sc(6, scale));
+    row(surf, text, ry, l_acc, &acc_s, acc_c, vmax - fbw - sc(6, scale));
     draw_button(
         surf,
         text,
         &mut lay.hits,
         pal,
         "btn:esp_flat",
-        "Force Pure Flat 1:1",
+        flat_lbl,
         vmax - fbw,
         ry + (row_h - fbh) / 2 - sc(1, scale),
         fbw,
@@ -1548,36 +1661,41 @@ pub(super) fn render_tab_esports(
     // USB power
     let (pw_s, pw_c) = match mouse.and_then(|m| m.power_control.as_deref()) {
         None => ("\u{2014}".to_string(), pal.dim),
-        Some("on") => ("Always Awake (on)".to_string(), col.good),
-        Some(other) => (
-            format!("Autosuspend ({other} \u{2014} may micro-stutter wireless receivers)"),
-            col.warn,
-        ),
+        Some("on") => (crate::l10n::tr_for(loc, "Always Awake (on)").to_string(), col.good),
+        Some(other) => (crate::l10n::format_esports_autosuspend(loc, other), col.warn),
     };
-    row(surf, text, ry, "USB power", &pw_s, pw_c, vmax);
+    row(surf, text, ry, l_pwr, &pw_s, pw_c, vmax);
     ry += row_h;
     // Raw HID access
     let (hid_s, hid_c) = match hw.map(|h| h.hidraw) {
         None => ("\u{2014}".to_string(), pal.dim),
-        Some(HidrawAccess::Ready) => ("WebHID / Wine Ready (hidraw read/write)".to_string(), col.good),
-        Some(HidrawAccess::Partial { ok, total }) => (format!("Partial hidraw access ({ok}/{total})"), col.warn),
-        Some(HidrawAccess::Denied) => ("No hidraw uaccess (configurators cannot connect)".to_string(), col.warn),
-        Some(HidrawAccess::NoNodes) => ("No hidraw node for this device".to_string(), pal.dim),
+        Some(access) => {
+            let c = match access {
+                HidrawAccess::Ready => col.good,
+                HidrawAccess::NoNodes => pal.dim,
+                HidrawAccess::Partial { .. } | HidrawAccess::Denied => col.warn,
+            };
+            (crate::l10n::format_esports_hidraw_string(loc, access), c)
+        }
     };
-    row(surf, text, ry, "HID access", &hid_s, hid_c, vmax);
+    row(surf, text, ry, l_hid, &hid_s, hid_c, vmax);
     ry += row_h;
     // Scroll & middle paste
     let (sp_s, sp_c) = match hw {
         None => ("\u{2014}".to_string(), pal.dim),
         Some(h) => {
-            let paste = if h.middle_paste { "paste on" } else { "paste off" };
+            let paste = crate::l10n::tr_for(loc, if h.middle_paste { "paste on" } else { "paste off" });
             let c = if h.scroll_ok && !h.middle_paste { col.good } else { col.warn };
             let scroll = h.scroll_status.split(" \u{00b7} ").next().unwrap_or("").trim();
-            let scroll = if scroll.is_empty() { "Wheel helper unknown" } else { scroll };
+            let scroll = if scroll.is_empty() {
+                crate::l10n::tr_for(loc, "Wheel helper unknown").to_string()
+            } else {
+                crate::l10n::tr_scroll_status(loc, scroll).to_string()
+            };
             (format!("{scroll} \u{00b7} {paste}"), c)
         }
     };
-    row(surf, text, ry, "Scroll / paste", &sp_s, sp_c, vmax);
+    row(surf, text, ry, l_scr, &sp_s, sp_c, vmax);
 }
 
 /// `[ USB Ports ]` next to the USB bus row: opens Settings > Devices > USB.

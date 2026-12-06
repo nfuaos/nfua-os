@@ -514,6 +514,27 @@ pub fn next_group(current: u8, count: u8) -> u8 {
     }
 }
 
+/// Snapshot of the active XKB layout group and Num Lock latch state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XkbLiveState {
+    pub group: u8,
+    pub numlock: bool,
+}
+
+/// Clamp `group` into `0..num_groups` (or `None` when the keymap reports zero groups).
+pub fn clamp_group(group: u8, num_groups: u8) -> Option<u8> {
+    (num_groups > 0).then(|| group.min(num_groups - 1))
+}
+
+/// `(affect_mod_locks, mod_locks)` arguments for `xkb_latch_lock_state`.
+pub fn numlock_lock_args(mask: ModMask, want: Option<bool>) -> (ModMask, ModMask) {
+    match want {
+        Some(true) => (mask, mask),
+        Some(false) => (mask, ModMask::default()),
+        None => (ModMask::default(), ModMask::default()),
+    }
+}
+
 /// Switches layouts on the release of Ctrl+Shift or Alt+Shift, fed with raw XInput 2 events.
 #[derive(Default)]
 pub struct LayoutSwitcher {
@@ -589,7 +610,7 @@ impl LayoutSwitcher {
         Ok(done)
     }
 
-    fn lock_next(&mut self) -> Result<bool, AnyError> {
+    fn ensure_xkb(&mut self) -> Result<&RustConnection, AnyError> {
         if self.xkb.is_none() {
             let (conn, _) = x11rb::connect(None)?;
             if !conn.xkb_use_extension(1, 0)?.reply()?.supported {
@@ -597,7 +618,73 @@ impl LayoutSwitcher {
             }
             self.xkb = Some(conn);
         }
-        let Some(conn) = &self.xkb else { return Ok(false) };
+        Ok(self.xkb.as_ref().expect("just initialized"))
+    }
+
+    /// Read current active layout group and Num Lock state over our dedicated XKB connection.
+    pub fn read_xkb_state(&mut self) -> Option<XkbLiveState> {
+        for attempt in 0..2 {
+            let res: Result<XkbLiveState, AnyError> = (|| {
+                let conn = self.ensure_xkb()?;
+                let num_mask = crate::hotkeys::numlock_mod_mask(conn);
+                let state = conn.xkb_get_state(USE_CORE_KEYBOARD)?.reply()?;
+                Ok(XkbLiveState {
+                    group: u8::from(state.locked_group) & 0x03,
+                    numlock: (u16::from(state.locked_mods) & u16::from(num_mask)) != 0,
+                })
+            })();
+            match res {
+                Ok(st) => return Some(st),
+                Err(_) if attempt == 0 => self.xkb = None,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// Apply active layout group and/or Num Lock state via XKB `latch_lock_state`.
+    pub fn apply_xkb_state(&mut self, group: Option<u8>, numlock: Option<bool>) -> Result<(), AnyError> {
+        if group.is_none() && numlock.is_none() {
+            return Ok(());
+        }
+        for attempt in 0..2 {
+            let res: Result<(), AnyError> = (|| {
+                let conn = self.ensure_xkb()?;
+                let groups = conn.xkb_get_controls(USE_CORE_KEYBOARD)?.reply()?.num_groups;
+                let num_mask = crate::hotkeys::numlock_mod_mask(conn);
+                let (affect_mods, lock_mods) = numlock_lock_args(num_mask, numlock);
+                let (lock_group, target_group) = match group.and_then(|g| clamp_group(g, groups)) {
+                    Some(g) => (true, xkb::Group::from(g)),
+                    None => (false, xkb::Group::from(0u8)),
+                };
+                if affect_mods == ModMask::default() && !lock_group {
+                    return Ok(());
+                }
+                let none = ModMask::default();
+                conn.xkb_latch_lock_state(
+                    USE_CORE_KEYBOARD,
+                    affect_mods,
+                    lock_mods,
+                    lock_group,
+                    target_group,
+                    none,
+                    false,
+                    0,
+                )?
+                .check()?;
+                Ok(())
+            })();
+            match res {
+                Ok(()) => return Ok(()),
+                Err(_) if attempt == 0 => self.xkb = None,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn lock_next(&mut self) -> Result<bool, AnyError> {
+        let conn = self.ensure_xkb()?;
         let groups = conn.xkb_get_controls(USE_CORE_KEYBOARD)?.reply()?.num_groups;
         if groups < 2 {
             return Ok(false);
@@ -1015,5 +1102,15 @@ mod tests {
         assert!(key_down(&[0, 0b10], 9));
         assert!(!key_down(&[0, 0b10], 8));
         assert!(!key_down(&[0], 200));
+    }
+
+    #[test]
+    fn xkb_group_clamp_and_numlock_args() {
+        assert_eq!(clamp_group(2, 4), Some(2));
+        assert_eq!(clamp_group(3, 2), Some(1));
+        assert_eq!(clamp_group(0, 0), None);
+        assert_eq!(numlock_lock_args(ModMask::M2, Some(true)), (ModMask::M2, ModMask::M2));
+        assert_eq!(numlock_lock_args(ModMask::M2, Some(false)), (ModMask::M2, ModMask::default()));
+        assert_eq!(numlock_lock_args(ModMask::M2, None), (ModMask::default(), ModMask::default()));
     }
 }

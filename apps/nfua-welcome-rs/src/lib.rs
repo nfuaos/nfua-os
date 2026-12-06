@@ -4,7 +4,8 @@ mod draw;
 mod extras;
 mod finish;
 mod gpu;
-mod keyboard;
+mod lang;
+mod layout;
 mod marker;
 mod network;
 mod os_update;
@@ -16,7 +17,6 @@ mod system_setup;
 mod ui;
 
 use finish::Choice;
-use keyboard::KeyboardChoice;
 use nfua_common_rs::cli::{self, KeyTable};
 use nfua_common_rs::ipc;
 use nfua_common_rs::paths;
@@ -33,7 +33,8 @@ use system_setup::{DisplayChoice, PowerChoice, SystemChoice};
 use ui::UiOptions;
 
 const HELP_TEXT: &str = "\
-Welcome (NFUA OS): the first sign-in setup (keyboard, display & power, look, apps, OS update).
+Welcome (NFUA OS): the first sign-in setup (display & power, look, apps & updates).
+Language and keyboard layouts come from the installer (Settings > Keyboard layouts).
 
     nfua-welcome                       open Welcome (also when it was done before)
     nfua-welcome --standalone          open Welcome in a standalone resizable window
@@ -42,15 +43,15 @@ Welcome (NFUA OS): the first sign-in setup (keyboard, display & power, look, app
                                        (boot=casper), else opens Welcome
     nfua-welcome --reset               forget that this user was welcomed (shows at the next sign-in)
     nfua-welcome --plan [CHOICE]       what Finish would do (JSON, nothing changed); CHOICE:
-        --layouts us,ua [--variants ,] [--switch keep|none|grp:...] [--system-keyboard]
         --refresh-rate HZ  --display-scale 100|125|150|175|200
         --power always-on|balanced|custom [--screen-off 0|5|10|15|30|60]
                 [--sleep 0|15|30|60|120] [--lock never|sleep|screen-off]
         --scroll-lines 3|5|8  --cursor-size 24|32|48  --numlock on|off  --audio-sink NAME
         --mode light|dark  --accent '#rrggbb'  --accent-surfaces yes|no
-        --ui-style classic|modern  --style classic|modern
-        --folder-icons classic|esports  --corner-radius 0|4|8|12
-        --live-wallpaper off|aurora-silk|starfield|polyhedra
+        --taskbar-alignment left|center  --corner-radius 0|4|8|12
+        --ui-style classic|modern  --start-menu classic|modern
+        --folder-icons classic|esports
+        --live-wallpaper off|aurora-silk|starfield|polyhedra|twilight-comets|midnight-rain|sakura-night
         --extras ID[,ID...]  --apps ID[,ID...]  --browser ID [--default-browser] [--pin-browser]
         --os-update [PKG,...]   upgrade the NFUA OS packages (administrator password)
     nfua-welcome --finish [CHOICE] --yes   do it without the window (refused from an automation session)
@@ -87,23 +88,6 @@ fn has_flag(args: &[String], name: &str) -> bool {
 
 fn choice_from(args: &[String]) -> Result<Choice, String> {
     let mut c = Choice::default();
-    if let Some(lays_raw) = opt(args, "--layouts")? {
-        let layouts: Vec<String> = lays_raw.split(',').map(str::to_string).collect();
-        let variants: Vec<String> = opt(args, "--variants")?
-            .unwrap_or("")
-            .split(',')
-            .map(str::to_string)
-            .collect();
-        let switch = opt(args, "--switch")?.unwrap_or("keep").to_string();
-        let system = has_flag(args, "--system-keyboard");
-        c.keyboard = Some(KeyboardChoice {
-            layouts,
-            variants,
-            switch,
-            system,
-        });
-    }
-
     let mut look = LookChoice::default();
     let mut has_look = false;
     if let Some(p) = opt(args, "--preset")? {
@@ -130,8 +114,12 @@ fn choice_from(args: &[String]) -> Result<Choice, String> {
         look.ui_style = Some(us.to_string());
         has_look = true;
     }
-    if let Some(s) = opt(args, "--style")? {
-        look.style = Some(s.to_string());
+    if let Some(a) = opt(args, "--taskbar-alignment")? {
+        look.taskbar_alignment = Some(a.to_string());
+        has_look = true;
+    }
+    if let Some(l) = opt(args, "--start-menu")? {
+        look.startmenu_layout = Some(l.to_string());
         has_look = true;
     }
     if let Some(w) = opt(args, "--wallpaper")? {
@@ -205,7 +193,7 @@ fn num_opt(args: &[String], name: &str) -> Result<Option<u32>, String> {
 }
 
 /// `--refresh-rate`, `--display-scale`, `--power ...`, `--scroll-lines`, `--cursor-size`,
-/// `--numlock`, `--audio-sink` (step 3, Display & Power).
+/// `--numlock`, `--audio-sink` (the Display & Power step).
 fn system_choice_from(args: &[String]) -> Result<Option<SystemChoice>, String> {
     let mut sc = SystemChoice::default();
     if let Some(r) = opt(args, "--refresh-rate")? {
@@ -355,17 +343,13 @@ fn run_cli(args: Vec<String>) -> i32 {
                 })
             })
             .collect();
-        let styles: Vec<Value> = studio::STYLES
+        let taskbar_alignments: Vec<Value> = studio::TASKBAR_ALIGNMENTS
             .iter()
-            .map(|s| {
-                json!({
-                    "id": s.id,
-                    "title": s.title,
-                    "subtitle": s.subtitle,
-                    "desc": s.desc,
-                    "startmenu_layout": s.startmenu_layout,
-                })
-            })
+            .map(|(id, title)| json!({ "id": id, "title": title }))
+            .collect();
+        let start_menu_layouts: Vec<Value> = studio::START_MENU_LAYOUTS
+            .iter()
+            .map(|(id, title)| json!({ "id": id, "title": title }))
             .collect();
         let folder_styles: Vec<Value> = studio::FOLDER_STYLES
             .iter()
@@ -375,25 +359,51 @@ fn run_cli(args: Vec<String>) -> i32 {
             .iter()
             .map(|c| json!({ "value": c.value, "title": c.title }))
             .collect();
-        let switch_keys: Vec<Value> = keyboard::SWITCH_KEYS
+        let themes_gallery: Vec<Value> = studio::curated_themes()
             .iter()
-            .map(|(k, n)| json!([k, n]))
+            .map(|p| p.to_json())
+            .collect();
+        let showcase_wallpapers: Vec<Value> = studio::SHOWCASE_WALLPAPERS
+            .iter()
+            .map(|sw| {
+                json!({
+                    "id": sw.id,
+                    "title": sw.title,
+                    "subtitle": sw.subtitle,
+                })
+            })
+            .collect();
+        let locales: Vec<Value> = lang::all_locales()
+            .iter()
+            .map(|m| {
+                json!({
+                    "code": m.code,
+                    "native_name": m.native_name,
+                    "english_name": m.english_name,
+                    "rtl": m.rtl,
+                })
+            })
             .collect();
         dump(&json!({
             "marker": marker::read(),
             "marker_path": marker::path().to_string_lossy(),
             "gate": safety::gate(),
+            "locale": nfua_common_rs::i18n::active_locale(),
+            "locales": locales,
             "network": network::now(false),
-            "keyboard": keyboard::now(),
-            "switch_keys": switch_keys,
             "system": system_setup::now(),
             "look": studio::now(),
+            "theme_preset": studio::active_theme_preset_id(),
+            "themes_gallery": themes_gallery,
             "ui_styles": ui_styles,
-            "styles": styles,
+            "taskbar_alignments": taskbar_alignments,
+            "start_menu_layouts": start_menu_layouts,
             "folder_styles": folder_styles,
             "corner_radii": corner_radii,
             "wallpapers": studio::wallpapers(),
             "live_wallpapers": live_wallpapers,
+            "showcase_wallpaper": studio::current_showcase_wallpaper_id(),
+            "showcase_wallpapers": showcase_wallpapers,
             "accents": studio::ACCENTS,
             "extras": extras::now(),
             "starter": starter::now(),
@@ -411,7 +421,7 @@ fn run_cli(args: Vec<String>) -> i32 {
             Err(e) => return fail(&e, 2),
         };
         if !is_finish {
-            match finish::plan(&c, None) {
+            match finish::plan(&c) {
                 Ok(mut p) => {
                     let lines = finish::text(&p);
                     p["text"] = json!(lines);
@@ -454,9 +464,9 @@ fn run_cli(args: Vec<String>) -> i32 {
                 let Some(v) = args.get(i) else {
                     return fail("--step needs a value", 2);
                 };
-                match v.parse::<usize>() {
-                    Ok(n) if n <= 6 => initial_step = Some(n),
-                    _ => return fail("--step must be 0..6", 2),
+                match ui::step_from_arg(v) {
+                    Some(n) => initial_step = Some(n),
+                    None => return fail(ui::STEP_ARG_HELP, 2),
                 }
             }
             "--theme" => {
@@ -554,7 +564,6 @@ fn __nfua_orig_main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keyboard::KeyboardState;
     use std::fs;
     use std::sync::Mutex;
 
@@ -615,146 +624,20 @@ mod tests {
     }
 
     #[test]
-    fn test_keyboard_catalog_and_plan() {
-        let dir = env::temp_dir().join(format!("nfua-rust-lab-kb-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let rules = dir.join("evdev.lst");
-        fs::write(
-            &rules,
-            "! layout\n  us  English (US)\n  ua  Ukrainian\n  zz  Zzzland\n  custom  A user-defined custom Layout\n\
-             ! variant\n  phonetic  ua: Ukrainian (phonetic)\n\
-             ! option\n  grp:alt_shift_toggle  Alt+Shift\n",
-        )
-        .unwrap();
-        let cat = keyboard::catalog(Some(&rules));
-        assert_eq!(cat.layouts.len(), 3); // custom stripped
-        let ord = keyboard::ordered_layouts(&cat.layouts);
-        assert_eq!(ord[0].0, "us");
-        assert_eq!(ord[1].0, "ua");
-        assert_eq!(ord[2].0, "zz");
-        assert_eq!(keyboard::layout_name("ua", "phonetic", &cat), "Ukrainian (phonetic)");
-
-        // Test /etc/default/keyboard reader & start_layouts
-        let sys_kb = dir.join("keyboard");
-        fs::write(&sys_kb, "XKBMODEL=\"pc105\"\nXKBLAYOUT=\"us,ua\"\nXKBVARIANT=\",\"\n").unwrap();
-        let sysd = keyboard::system_default(Some(&sys_kb));
-        assert_eq!(sysd.layouts, vec!["us", "ua"]);
-        let st = KeyboardState {
-            system: sysd,
-            session: keyboard::SessionXkb {
-                model: "pc105".into(),
-                layouts: vec!["us".into()],
-                variants: vec!["".into()],
-                options: vec!["compose:menu".into(), "caps:swapescape".into(), "grp:alt_shift_toggle".into()],
-                ok: true,
-            },
-            switch: "grp:alt_shift_toggle".into(),
-            ..Default::default()
-        };
-        let (sl, _sv) = keyboard::start_layouts(&st);
-        assert_eq!(sl, vec!["us"], "the layouts in use come before the system default");
-        let (sl, _sv) = keyboard::start_layouts(&KeyboardState { session: Default::default(), ..st.clone() });
-        assert_eq!(sl, vec!["us", "ua"], "then the system default");
-
-        // The recommended switch key comes first.
-        assert_eq!(keyboard::SWITCH_KEYS[0], ("ctrl_shift_release", "Ctrl+Shift (on release)"));
-        assert!(keyboard::SWITCH_KEYS.iter().any(|(k, _)| *k == "alt_shift_release"));
-
-        // Ctrl+Shift on release: saved for every sign-in, no grp: option live, the session is told.
-        let ch = KeyboardChoice {
-            layouts: vec!["us".into(), "ua".into()],
-            variants: vec!["".into(), "".into()],
-            switch: "ctrl_shift_release".into(),
-            system: true,
-        };
-        let p = keyboard::plan(&ch, Some(&st)).unwrap();
-        assert_eq!(p.switch, "ctrl_shift_release");
-        let save = p.steps[0].save.as_ref().expect("keyboard.json is written first");
-        assert_eq!(save["layouts"], serde_json::json!(["us", "ua"]));
-        assert_eq!(save["switch"], serde_json::json!("ctrl_shift_release"));
-        assert!(save.get("options").is_none(), "no saved options: the session keeps the server's");
-        assert!(p.steps[0].what.contains("variants: the standard ones"), "{}", p.steps[0].what);
-        let live = &p.steps.iter().find(|s| s.argv.first().map(String::as_str) == Some("setxkbmap")).unwrap().argv;
-        assert_eq!(
-            live,
-            &["setxkbmap", "-model", "pc105", "-layout", "us,ua", "-variant", ",", "-option", "", "-option", "compose:menu,caps:swapescape"]
-        );
-        let tell = p.steps.iter().find(|s| s.argv == ["nfua-sessiond", "--reload-keyboard"]).unwrap();
-        assert!(tell.best_effort);
-        assert!(p.steps.iter().all(|s| s.argv.first().map(String::as_str) != Some("xfconf-query")));
-        let sys = p.steps.iter().find(|s| s.dbus.as_deref() == Some("locale1.SetX11Keyboard")).unwrap();
-        assert_eq!(sys.args.as_ref().unwrap()[3], "grp:ctrl_shift_toggle", "the sign-in screen has no release switch");
-        assert!(p.red.iter().any(|r| r.contains("administrator password")));
-
-        // An XKB switch key goes into the live options; "keep" keeps the current one.
-        let ch_var = KeyboardChoice {
-            layouts: vec!["us".into(), "ua".into()],
-            variants: vec!["".into(), "phonetic".into()],
-            switch: "keep".into(),
-            system: false,
-        };
-        let pv = keyboard::plan(&ch_var, Some(&st)).unwrap();
-        assert!(pv.steps[0].what.contains("variants: standard, phonetic"), "{}", pv.steps[0].what);
-        assert_eq!(pv.switch, "grp:alt_shift_toggle");
-        let live = &pv.steps[1].argv;
-        assert_eq!(live.last().unwrap(), "compose:menu,caps:swapescape,grp:alt_shift_toggle");
-        assert!(!pv.steps.iter().any(|s| s.dbus.is_some()));
-
-        // Saved options and model stay; "none" leaves no switch key.
-        let saved = keyboard::SavedKeyboard {
-            layouts: vec!["us".into(), "de".into()],
-            variants: vec!["".into(), "".into()],
-            switch: "alt_shift_release".into(),
-            options: Some(vec!["compose:menu".into()]),
-            model: "pc104".into(),
-        };
-        let with_file = KeyboardState { saved: Some(saved.clone()), switch: "alt_shift_release".into(), ..st.clone() };
-        assert_eq!(keyboard::start_layouts(&with_file).0, vec!["us", "de"], "the saved layouts come first");
-        let none = KeyboardChoice { layouts: vec!["us".into(), "de".into()], variants: vec![], switch: "none".into(), system: false };
-        let pn = keyboard::plan(&none, Some(&with_file)).unwrap();
-        let save = pn.steps[0].save.as_ref().unwrap();
-        assert_eq!((save["switch"].as_str(), save["model"].as_str()), (Some(""), Some("pc104")));
-        assert_eq!(save["options"], serde_json::json!(["compose:menu"]));
-        assert_eq!(
-            pn.steps[1].argv,
-            ["setxkbmap", "-model", "pc104", "-layout", "us,de", "-variant", ",", "-option", "", "-option", "compose:menu"]
-        );
-        assert!(pn.notes.iter().any(|n| n.contains("taskbar")));
-
-        // keyboard.json is read back as written.
-        let kb_file = dir.join("keyboard.json");
-        fs::write(&kb_file, serde_json::to_string(&saved).unwrap()).unwrap();
-        assert_eq!(keyboard::saved_now(Some(&kb_file)), Some(saved));
-        fs::write(&kb_file, r#"{"layouts": ["us", "ua"]}"#).unwrap();
-        let k = keyboard::saved_now(Some(&kb_file)).unwrap();
-        assert_eq!((k.switch.as_str(), k.variants.len()), ("ctrl_shift_release", 2), "the session's default switch");
-        assert_eq!(keyboard::current_switch(Some(&k), &st.session), "ctrl_shift_release");
-        assert_eq!(keyboard::current_switch(None, &st.session), "grp:alt_shift_toggle");
-        assert_eq!(keyboard::current_switch(None, &Default::default()), "ctrl_shift_release");
-
-        // Invalid layout rejected
-        let bad = KeyboardChoice {
-            layouts: vec!["bad;rm".into()],
-            variants: vec![],
-            switch: "keep".into(),
-            system: false,
-        };
-        assert!(keyboard::normal(&bad).is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn test_studio_validation_and_mapping() {
-        assert_eq!(studio::startmenu_layout_for_style("classic"), Some("classic"));
-        assert_eq!(studio::startmenu_layout_for_style("modern"), Some("modern"));
+        assert_eq!(studio::parse_taskbar_alignment("Centered"), Some("center"));
+        assert_eq!(studio::parse_taskbar_alignment("left"), Some("left"));
+        assert_eq!(studio::parse_taskbar_alignment("right"), None);
+        assert_eq!(studio::parse_startmenu_layout("MODERN"), Some("modern"));
+        assert_eq!(studio::parse_startmenu_layout("tiles"), None);
         assert_eq!(studio::icon_style_for_folder_style("classic"), Some("line"));
         assert_eq!(studio::icon_style_for_folder_style("esports"), Some("sharp"));
 
         let ok = LookChoice {
             mode: Some("dark".into()),
             accent: Some("#0078D7".into()),
-            style: Some("modern".into()),
+            taskbar_alignment: Some("centre".into()),
+            startmenu_layout: Some("Classic".into()),
             folder_icons: Some("esports".into()),
             corner_radius: Some(8),
             ..Default::default()
@@ -762,6 +645,10 @@ mod tests {
         let norm = studio::normal(&ok).unwrap();
         assert_eq!(norm.accent.as_deref(), Some("#0078d7"));
         assert_eq!(norm.corner_radius, Some(8));
+        assert_eq!(norm.taskbar_alignment.as_deref(), Some("center"));
+        assert_eq!(norm.startmenu_layout.as_deref(), Some("classic"));
+        assert!(studio::normal(&LookChoice { taskbar_alignment: Some("right".into()), ..Default::default() }).is_err());
+        assert!(studio::normal(&LookChoice { startmenu_layout: Some("tiles".into()), ..Default::default() }).is_err());
 
         let bad_hex = LookChoice {
             accent: Some("red".into()),
@@ -813,18 +700,16 @@ mod tests {
     #[test]
     fn test_cli_choice_parser_and_plan_text() {
         let args: Vec<String> = [
-            "--layouts",
-            "us,ua",
-            "--switch",
-            "grp:alt_shift_toggle",
             "--mode",
             "dark",
             "--accent",
             "#0078d7",
             "--accent-surfaces",
             "yes",
-            "--style",
-            "modern",
+            "--taskbar-alignment",
+            "center",
+            "--start-menu",
+            "classic",
             "--folder-icons",
             "esports",
             "--corner-radius",
@@ -841,8 +726,8 @@ mod tests {
         .collect();
         let ch = choice_from(&args).unwrap();
         let norm = finish::normal(&ch).unwrap();
-        assert_eq!(norm.keyboard.as_ref().unwrap().layouts, vec!["us", "ua"]);
-        assert_eq!(norm.look.as_ref().unwrap().style.as_deref(), Some("modern"));
+        assert_eq!(norm.look.as_ref().unwrap().taskbar_alignment.as_deref(), Some("center"));
+        assert_eq!(norm.look.as_ref().unwrap().startmenu_layout.as_deref(), Some("classic"));
         assert_eq!(norm.look.as_ref().unwrap().corner_radius, Some(8));
         assert_eq!(norm.apps.as_ref().unwrap(), &vec!["steam", "discord"]);
         assert!(norm.browser.as_ref().unwrap().set_default);
@@ -851,7 +736,6 @@ mod tests {
         // Plan text formatting for skipped parts
         let empty_plan = json!({
             "parts": {
-                "keyboard": { "skipped": true },
                 "look": { "skipped": true },
                 "extras": { "skipped": true }
             }
@@ -860,7 +744,6 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "Keyboard: left as it is.",
                 "Look: left as it is.",
                 "Components: none picked."
             ]
@@ -914,17 +797,114 @@ mod tests {
 
     #[test]
     fn test_palette_dark_and_light() {
-        let dark = draw::Palette::for_mode(false, Some("#e81123"));
+        use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
+        let dark = draw::Palette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            false,
+            "#e81123",
+        ));
         assert_eq!(dark.accent, (0xe8, 0x11, 0x23));
         assert_eq!(dark.stage, (0x06, 0x07, 0x09));
         assert_eq!(dark.card, (0x12, 0x15, 0x1c));
         assert_eq!(dark.tok.r_card, 12);
         assert_eq!(dark.tok.r_pill, 999);
 
-        let light = draw::Palette::for_mode(true, Some("#0078d7"));
+        let light = draw::Palette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            true,
+            "#0078d7",
+        ));
         assert_eq!(light.accent, (0x00, 0x78, 0xd7));
         assert_eq!(light.stage, (0xf5, 0xf6, 0xf9));
         assert_eq!(light.card, (0xff, 0xff, 0xff));
+    }
+
+    /// The four Layout & Style controls each change exactly one key in one file: every other file
+    /// and every sibling key stays byte-for-byte the same, for all 32 combinations.
+    #[test]
+    fn test_layout_controls_write_only_their_own_key() {
+        use nfua_common_rs::theme::UiStyle;
+
+        let _g = ENV_LOCK.lock().unwrap();
+        let tmp = env::temp_dir().join(format!("nfua-rust-lab-welcome-layout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let prev_h = env::var_os("NFUA_HARNESS");
+        let prev_f = env::var_os("NFUA_WELCOME_FENCE");
+        env::set_var("NFUA_HARNESS", "1");
+        env::set_var("NFUA_WELCOME_FENCE", &tmp);
+
+        let tb = tmp.join("taskbar.json");
+        let fr = tmp.join("frames.json");
+        let th = tmp.join("theme.json");
+        let sm = tmp.join("startmenu.json");
+        fs::write(&tb, r#"{"style":"modern","alignment":"left","accent":false,"tasks":{"pinned":["a"]}}"#).unwrap();
+        fs::write(&fr, r#"{"corner_radius":0,"button_layout":"O|HMC","accent_border":true}"#).unwrap();
+        fs::write(&th, r##"{"apps":"dark","shell":"dark","accent":"#e81123","ui_style":"classic"}"##).unwrap();
+        fs::write(&sm, r#"{"layout":"classic","width":500,"modern_show_recent":false}"#).unwrap();
+        let read = |p: &std::path::Path| -> Value { serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap() };
+        let snap = || [read(&tb), read(&fr), read(&th), read(&sm)];
+        // Everything except `key` in file `idx` is unchanged between `a` and `b`.
+        let only = |a: &[Value; 4], b: &[Value; 4], idx: usize, key: &str| {
+            for i in 0..4 {
+                let (mut x, mut y) = (a[i].clone(), b[i].clone());
+                if i == idx {
+                    x.as_object_mut().unwrap().remove(key);
+                    y.as_object_mut().unwrap().remove(key);
+                }
+                assert_eq!(x, y, "writing {key} touched file #{i}");
+            }
+        };
+
+        for (align, _) in studio::TASKBAR_ALIGNMENTS {
+            for cr in studio::CORNER_RADII {
+                for us in [UiStyle::Classic, UiStyle::Modern] {
+                    for (layout, _) in studio::START_MENU_LAYOUTS {
+                        let s0 = snap();
+                        studio::merge_taskbar_alignment_file(&tb, align).unwrap();
+                        let s1 = snap();
+                        only(&s0, &s1, 0, "alignment");
+                        studio::merge_corner_radius_file(&fr, cr.value).unwrap();
+                        let s2 = snap();
+                        only(&s1, &s2, 1, "corner_radius");
+                        studio::merge_ui_style_file(&th, us).unwrap();
+                        let s3 = snap();
+                        only(&s2, &s3, 2, "ui_style");
+                        studio::merge_startmenu_layout_file(&sm, layout).unwrap();
+                        let s4 = snap();
+                        only(&s3, &s4, 3, "layout");
+                        assert_eq!(studio::read_taskbar_alignment_from(&tb), *align);
+                        assert_eq!(studio::read_corner_radius_from(&fr), cr.value);
+                        assert_eq!(nfua_common_rs::theme::read_ui_style_from(&th), us);
+                        assert_eq!(studio::read_startmenu_layout_from(&sm), *layout);
+                    }
+                }
+            }
+        }
+        // The taskbar look and the pinned list survive every alignment change.
+        assert_eq!(read(&tb)["style"], json!("modern"));
+        assert_eq!(read(&tb)["tasks"]["pinned"], json!(["a"]));
+        // Unknown words are refused and write nothing.
+        let before = snap();
+        assert!(studio::merge_taskbar_alignment_file(&tb, "right").is_err());
+        assert!(studio::merge_startmenu_layout_file(&sm, "tiles").is_err());
+        assert!(studio::merge_corner_radius_file(&fr, 5).is_err());
+        assert_eq!(snap(), before);
+        // Missing files read as the apps' own defaults.
+        assert_eq!(studio::read_taskbar_alignment_from(&tmp.join("none.json")), "center");
+        assert_eq!(studio::read_startmenu_layout_from(&tmp.join("none.json")), "classic");
+        // Outside the fence is refused.
+        assert!(studio::merge_taskbar_alignment_file(std::path::Path::new("/tmp/outside-fence-tb.json"), "center").is_err());
+
+        match prev_h {
+            Some(v) => env::set_var("NFUA_HARNESS", v),
+            None => env::remove_var("NFUA_HARNESS"),
+        }
+        match prev_f {
+            Some(v) => env::set_var("NFUA_WELCOME_FENCE", v),
+            None => env::remove_var("NFUA_WELCOME_FENCE"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1172,36 +1152,6 @@ mod tests {
     }
 
     #[test]
-    fn test_catalog_offers_no_russian_language_layouts() {
-        let dir = env::temp_dir().join(format!("nfua-welcome-ru-filter-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let rules = dir.join("evdev.lst");
-        fs::write(
-            &rules,
-            "! layout\n  us              English (US)\n  ua              Ukrainian\n  ru              Russian\n  by              Belarusian\n\n! variant\n  rus             us: Russian (US, phonetic)\n  phonetic        ua: Ukrainian (phonetic)\n  ru              by: Russian (Belarus)\n  latin           by: Belarusian (Latin)\n  tt              ru: Tatar\n",
-        )
-        .unwrap();
-        let cat = keyboard::catalog(Some(&rules));
-        let ids: Vec<&str> = cat.layouts.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(ids, vec!["us", "ua", "by"]);
-        let all_names = cat
-            .layouts
-            .iter()
-            .map(|(_, n)| n.clone())
-            .chain(cat.variants.values().flatten().map(|(_, n)| n.clone()))
-            .collect::<Vec<_>>();
-        assert!(all_names.iter().all(|n| !n.to_ascii_lowercase().contains("russian")), "{all_names:?}");
-        assert_eq!(cat.variants.get("ua").map(Vec::len), Some(1));
-        assert_eq!(cat.variants.get("by").map(Vec::len), Some(1));
-        assert!(keyboard::is_russian_language("  Russian (legacy)"));
-        assert!(!keyboard::is_russian_language("Belarusian"));
-        assert!(!keyboard::is_russian_language("Rus"));
-        assert!(!keyboard::is_russian_language(""));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn test_marker_survives_corrupt_empty_and_non_object_files() {
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = env::temp_dir().join(format!("nfua-welcome-marker-chaos-{}", std::process::id()));
@@ -1254,13 +1204,12 @@ mod tests {
             let a: Vec<String> = bad.iter().map(|s| (*s).to_string()).collect();
             assert!(choice_from(&a).and_then(|c| finish::normal(&c)).is_err(), "{bad:?}");
         }
-        // No step-3 flags -> step 3 is left alone
+        // No Display & Power flags -> that step is left alone
         assert!(choice_from(&["--mode".to_string(), "dark".to_string()]).unwrap().system.is_none());
 
         // Finish plan text: new parts sit in wizard order
         let p = json!({
             "parts": {
-                "keyboard": { "skipped": true },
                 "system": { "steps": [
                     { "what": "refresh rate: HDMI-1 at 2560\u{d7}1440 -> 144 Hz", "argv": ["xrandr"] },
                     { "what": "display scale: 150% (new apps and the next sign-in)", "file": "/x", "set": {} }
@@ -1271,10 +1220,10 @@ mod tests {
             }
         });
         let lines = finish::text(&p);
-        assert_eq!(lines[0], "Keyboard: left as it is.");
-        assert_eq!(lines[1], "Display & Power:");
-        assert!(lines[2].contains("144 Hz") && lines[3].contains("150%"));
-        assert_eq!(lines[4], "Look: left as it is.");
+        assert_eq!(lines[0], "Display & Power:", "the plan opens on step 1");
+        assert!(lines[1].contains("144 Hz") && lines[2].contains("150%"));
+        assert_eq!(lines[3], "Look: left as it is.");
+        assert!(lines.iter().all(|l| !l.contains("Keyboard")), "the installer owns the keyboard: {lines:?}");
         let upd = lines.iter().position(|l| l.starts_with("NFUA OS update (last")).unwrap();
         assert!(lines[upd + 2].contains("upgrade nfua-shell-rs (apt-get install --only-upgrade)"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("  ! NFUA OS update: asks for the administrator password")));
@@ -1372,6 +1321,293 @@ mod tests {
             Some(v) => env::set_var("NFUA_WELCOME_FENCE", v),
             None => env::remove_var("NFUA_WELCOME_FENCE"),
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        cleanup: Option<PathBuf>,
+    }
+
+    impl EnvGuard {
+        fn new(keys: &[&'static str], cleanup: Option<PathBuf>) -> Self {
+            let saved = keys.iter().map(|&k| (k, env::var_os(k))).collect();
+            Self { saved, cleanup }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.saved.drain(..) {
+                match v {
+                    Some(val) => env::set_var(k, val),
+                    None => env::remove_var(k),
+                }
+            }
+            if let Some(ref p) = self.cleanup {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
+    }
+
+    #[test]
+    fn test_curated_themes_gallery_apply_gate_and_fence() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let all = studio::curated_themes();
+        assert_eq!(all.len(), 10);
+        let flagships: Vec<&str> = studio::flagship_themes().iter().map(|p| p.name).collect();
+        assert_eq!(
+            flagships,
+            vec![
+                "NFUA Obsidian",
+                "Midnight Neon",
+                "Warm Cream",
+                "Sakura Pastel",
+                "Esports Stealth",
+                "Classic Sharp",
+            ]
+        );
+
+        let tmp = env::temp_dir().join(format!("nfua-welcome-preset-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let cfg_home = tmp.join(".config");
+        let nfua_root = cfg_home.join("nfua");
+        fs::create_dir_all(nfua_root.join("shell")).unwrap();
+        fs::write(nfua_root.join("shell/theme.json"), r#"{"keep_sibling":42}"#).unwrap();
+
+        let _env = EnvGuard::new(
+            &[
+                "XDG_CONFIG_HOME",
+                "NFUA_HARNESS",
+                "NFUA_WELCOME_FENCE",
+                "NFUA_AUTOMATION",
+                "NFUA_WELCOME_READONLY",
+            ],
+            Some(tmp.clone()),
+        );
+        env::set_var("XDG_CONFIG_HOME", &cfg_home);
+        env::set_var("NFUA_HARNESS", "1");
+        env::set_var("NFUA_WELCOME_FENCE", &tmp);
+
+        let warm = nfua_common_rs::themes_gallery::find_theme("warm-cream").unwrap();
+
+        // 1. Gated automation or read-only sessions refuse applying presets
+        env::set_var("NFUA_AUTOMATION", "1");
+        assert!(studio::apply_theme_preset(warm).is_err());
+        env::remove_var("NFUA_AUTOMATION");
+
+        env::set_var("NFUA_WELCOME_READONLY", "1");
+        assert!(studio::apply_theme_preset(warm).is_err());
+        env::remove_var("NFUA_WELCOME_READONLY");
+
+        // Also stays refused if the outer session is an automation session (e.g. CLAUDE* / AGY*)
+        if safety::gate().is_some() {
+            assert!(studio::apply_theme_preset(warm).is_err());
+        } else {
+            studio::apply_theme_preset(warm).expect("apply inside fence outside automation");
+        }
+
+        // 2. Outside fence must be refused
+        assert!(studio::apply_theme_preset_fenced(
+            warm,
+            std::path::Path::new("/tmp/outside-fence-nfua")
+        )
+        .is_err());
+
+        // 3. Fenced config-dir application writes Warm Cream + Cozy Warm modern_colors & keeps siblings
+        studio::apply_theme_preset_fenced(warm, &nfua_root).unwrap();
+        assert_eq!(
+            nfua_common_rs::themes_gallery::active_theme_id_from_dir(&nfua_root).as_deref(),
+            Some("warm-cream")
+        );
+        let th = nfua_common_rs::config::read(&nfua_root.join("shell/theme.json"));
+        assert_eq!(th.get("keep_sibling"), Some(&json!(42)));
+        assert_eq!(th.get("apps"), Some(&json!("light")));
+        assert_eq!(th.get("accent"), Some(&json!("#c85a32")));
+        assert_eq!(
+            nfua_common_rs::config::get_in(&th, "modern_colors.canvas"),
+            Some(&json!("#faf5eb"))
+        );
+    }
+
+    #[test]
+    fn test_locale_persist_gate_and_fence() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = env::temp_dir().join(format!("nfua-welcome-locale-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let loc_path = tmp.join("locale.json");
+
+        let _env = EnvGuard::new(
+            &[
+                "NFUA_AUTOMATION",
+                "NFUA_WELCOME_READONLY",
+                "NFUA_HARNESS",
+                "NFUA_WELCOME_FENCE",
+                "NFUA_LOCALE_FILE",
+            ],
+            Some(tmp.clone()),
+        );
+        env::set_var("NFUA_HARNESS", "1");
+        env::set_var("NFUA_WELCOME_FENCE", &tmp);
+        env::set_var("NFUA_LOCALE_FILE", &loc_path);
+
+        // 1. Gated automation & read-only refuse persist_locale without creating file
+        env::set_var("NFUA_AUTOMATION", "1");
+        assert!(lang::persist_locale("uk").is_err());
+        assert!(!loc_path.exists());
+        env::remove_var("NFUA_AUTOMATION");
+
+        env::set_var("NFUA_WELCOME_READONLY", "1");
+        assert!(lang::persist_locale("de").is_err());
+        assert!(!loc_path.exists());
+        env::remove_var("NFUA_WELCOME_READONLY");
+
+        if safety::gate().is_some() {
+            assert!(lang::persist_locale("uk").is_err());
+            assert!(!loc_path.exists());
+        }
+
+        // 2. Outside fence is refused
+        assert!(lang::save_locale_fenced(
+            std::path::Path::new("/tmp/outside-welcome-fence-locale.json"),
+            "uk"
+        )
+        .is_err());
+        assert!(!std::path::Path::new("/tmp/outside-welcome-fence-locale.json").exists());
+
+        // 3. Inside fence validates locale, rejects Russian, and persists canonical tag
+        assert!(lang::save_locale_fenced(&loc_path, "ru").is_err());
+        assert!(lang::save_locale_fenced(&loc_path, "ru-RU").is_err());
+        let meta = lang::save_locale_fenced(&loc_path, "uk-UA").expect("save uk-UA inside fence");
+        assert_eq!(meta.code, "uk");
+        assert_eq!(
+            nfua_common_rs::i18n::load_locale_from(&loc_path).as_deref(),
+            Some("uk")
+        );
+        assert_eq!(
+            lang::tr("uk", nfua_common_rs::i18n::MsgKey::WelcomeToNfua),
+            "Ласкаво просимо до NFUA OS"
+        );
+    }
+
+    #[test]
+    fn test_showcase_wallpapers_merge_and_gate() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let titles: Vec<&str> = studio::SHOWCASE_WALLPAPERS.iter().map(|s| s.title).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Crimson Chevron (0% CPU)",
+                "Aurora Borealis",
+                "Twilight Comets",
+                "Midnight Rain",
+                "Sakura Night",
+            ]
+        );
+
+        let tmp = env::temp_dir().join(format!("nfua-welcome-showcase-wp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let desk = tmp.join("desktop/config.json");
+        fs::create_dir_all(desk.parent().unwrap()).unwrap();
+        fs::write(&desk, r#"{"show_icons":true}"#).unwrap();
+
+        let _env = EnvGuard::new(
+            &[
+                "XDG_CONFIG_HOME",
+                "NFUA_HARNESS",
+                "NFUA_WELCOME_FENCE",
+                "NFUA_WELCOME_READONLY",
+            ],
+            Some(tmp.clone()),
+        );
+        env::set_var("XDG_CONFIG_HOME", &tmp);
+        env::set_var("NFUA_HARNESS", "1");
+        env::set_var("NFUA_WELCOME_FENCE", &tmp);
+
+        env::set_var("NFUA_WELCOME_READONLY", "1");
+        assert!(studio::write_showcase_wallpaper("aurora-borealis").is_err());
+        env::remove_var("NFUA_WELCOME_READONLY");
+
+        // Outside fence is refused
+        assert!(studio::merge_showcase_wallpaper_file(
+            std::path::Path::new("/tmp/outside-fence-showcase-desk.json"),
+            "aurora-borealis"
+        )
+        .is_err());
+
+        studio::merge_showcase_wallpaper_file(&desk, "aurora-borealis").unwrap();
+        let v = nfua_common_rs::config::read(&desk);
+        assert_eq!(v["show_icons"], json!(true));
+        assert_eq!(v["wallpaper"]["mode"], json!("live"));
+        assert_eq!(v["wallpaper"]["live"], json!("aurora-silk"));
+        assert_eq!(v["wallpaper"]["live_color"], json!("borealis"));
+
+        studio::merge_showcase_wallpaper_file(&desk, "twilight-comets").unwrap();
+        assert_eq!(studio::read_live_wallpaper_from(&desk), "twilight-comets");
+
+        studio::merge_showcase_wallpaper_file(&desk, "crimson-chevron").unwrap();
+        let v2 = nfua_common_rs::config::read(&desk);
+        assert_eq!(v2["wallpaper"]["mode"], json!("picture"));
+        assert_eq!(v2["wallpaper"]["live"], json!("off"));
+        assert!(v2["wallpaper"]["image"]
+            .as_str()
+            .is_some_and(|p| p.contains("nfua-crimson-chevron-4k")));
+    }
+
+    #[test]
+    fn test_laser37_welcome_security_and_utf8_truncation() {
+        // 1. UTF-8 char-boundary truncation never panics on Cyrillic error messages.
+        let uk = "Помилка встановлення: ".repeat(15);
+        let clipped = safety::clip_str(&uk, 200);
+        assert!(clipped.len() <= 200);
+        assert!(uk.is_char_boundary(clipped.len()));
+
+        // 2. Strict gdbus reply parsing in os_update rejects garbage/malformed tuples.
+        assert!(os_update::parse_gdbus_reply("('{\"ok\": true}',)").is_some());
+        assert!(os_update::parse_gdbus_reply("('{\"ok\": true}' trailing)").is_none());
+        assert!(os_update::parse_gdbus_reply("not a tuple").is_none());
+
+        // 3. When xrandr rejects refresh rate, display-mode.json & Xorg sync steps are skipped!
+        let tmp = env::temp_dir().join(format!("nfua-welcome-xrandr-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let dm_path = tmp.join("display-mode.json");
+        let files = system_setup::Files {
+            scale: tmp.join("scale.json"),
+            power: tmp.join("power.json"),
+            lockscreen: tmp.join("lock.json"),
+            session: tmp.join("session.json"),
+            scroll: tmp.join("scroll.json"),
+            display_mode: dm_path.clone(),
+        };
+        let ch = SystemChoice {
+            display: Some(DisplayChoice {
+                output: "HDMI-1".into(),
+                width: 2560,
+                height: 1440,
+                rate: 240.0,
+            }),
+            ..Default::default()
+        };
+        let steps = system_setup::plan_with(&ch, &files, true);
+        let mut ran = Vec::new();
+        let res = system_setup::apply_steps_with(
+            &steps,
+            |_| {},
+            |st| {
+                ran.push(st.what.clone());
+                if st.argv.first().map(String::as_str) == Some("xrandr") {
+                    Err("xrandr: cannot find mode 2560x1440".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(res["ok"], json!(false));
+        assert_eq!(ran.len(), 1, "display-mode.json and --sync-display-xorg must be skipped when xrandr fails");
+        assert!(!dm_path.exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

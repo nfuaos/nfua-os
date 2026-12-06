@@ -254,17 +254,32 @@ pub fn symbols_dir() -> PathBuf {
     folder().join("xkb")
 }
 
+pub fn forbidden_remap_target(sym: &str) -> bool {
+    let low = sym.to_ascii_lowercase();
+    low.starts_with("xf86_")
+        || matches!(
+            low.as_str(),
+            "terminate_server"
+                | "xf86poweroff"
+                | "xf86sleep"
+                | "xf86suspend"
+                | "xf86hibernate"
+                | "xf86logoff"
+        )
+}
+
 /// A remap entry is safe to write into an XKB symbols file: the key is an XKB key name
 /// (`AC01`, `CAPS`, `LWIN` ...) and the value a plain keysym name (`Menu`, `XF86AudioMute`,
-/// `U0444`, `0x1008ff13`). Anything else (braces, quotes, `;`, spaces) could rewrite other keys
-/// of the keymap, so it is dropped (corrupt `remaps.json`) or refused (imported profile).
+/// `U0444`, `0x1008ff13`). Anything else (braces, quotes, `;`, spaces) or dangerous
+/// server/VT-switch keysyms (`XF86_*`, `Terminate_Server`, power keys) are dropped/refused.
 pub fn valid_remap(key: &str, sym: &str) -> bool {
     let key_ok = !key.is_empty()
         && key.len() <= 16
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'));
     let sym_ok = !sym.is_empty()
         && sym.len() <= 64
-        && sym.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        && sym.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !forbidden_remap_target(sym);
     key_ok && sym_ok
 }
 

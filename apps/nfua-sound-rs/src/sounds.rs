@@ -94,10 +94,7 @@ pub fn cfg_path() -> PathBuf {
     if let Some(ov) = env::var_os("NFUA_SOUND_CONFIG").filter(|v| !v.is_empty()) {
         return PathBuf::from(ov);
     }
-    paths::xdg_base(XdgKind::Config)
-        .join("nfua")
-        .join("sound")
-        .join("settings.json")
+    crate::pa::config_dir().join("settings.json")
 }
 
 pub fn load_settings() -> SoundSettings {
@@ -368,7 +365,7 @@ pub fn available_schemes() -> Vec<(String, String)> {
         seen.insert("freedesktop".to_string());
     }
     let mut sorted: Vec<(String, String)> = themes.into_iter().collect();
-    sorted.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()));
+    sorted.sort_by_key(|a| a.1.to_ascii_lowercase());
     for (tid, title) in sorted {
         if seen.insert(tid.clone()) {
             schemes.push((tid, title));
@@ -502,7 +499,7 @@ pub fn read_scheme(st: &SoundSettings) -> SchemeModel {
             id: eid,
         })
         .collect();
-    events.sort_by(|a, b| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()));
+    events.sort_by_key(|a| a.label.to_ascii_lowercase());
 
     let fallback_test = theme_files(DEFAULT_SCHEME)
         .get("audio-test-signal")

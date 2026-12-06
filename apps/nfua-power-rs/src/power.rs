@@ -26,11 +26,18 @@ pub const WHO: &str = APP;
 pub const WHY: &str = "Power Options handles the power and sleep buttons";
 pub const KEYS_WHAT: &str =
     "handle-power-key:handle-suspend-key:handle-hibernate-key:handle-lid-switch";
+pub const KEYS_WHAT_BASE: &str =
+    "handle-power-key:handle-suspend-key:handle-hibernate-key";
 pub const KEYS_NEEDED: &[&str] = &[
     "handle-power-key",
     "handle-suspend-key",
     "handle-hibernate-key",
     "handle-lid-switch",
+];
+pub const KEYS_NEEDED_BASE: &[&str] = &[
+    "handle-power-key",
+    "handle-suspend-key",
+    "handle-hibernate-key",
 ];
 pub const IDLE_WHY: &str = "Presentation mode: the PC is set never to sleep";
 pub const XFPM: &str = "xfce4-power-manager";
@@ -606,18 +613,35 @@ pub fn pid_alive(pid: u32) -> bool {
     true
 }
 
-pub fn keys_holder(rows: Option<&[InhibitorRow]>, who_names: &[&str]) -> Option<u32> {
+pub fn keys_what_for_upower(up: &UpowerState) -> &'static str {
+    if up.reachable && up.lid_present {
+        KEYS_WHAT
+    } else {
+        KEYS_WHAT_BASE
+    }
+}
+
+pub fn keys_holder_for(
+    rows: Option<&[InhibitorRow]>,
+    who_names: &[&str],
+    include_lid: bool,
+) -> Option<u32> {
     let rows = rows?;
+    let needed = if include_lid { KEYS_NEEDED } else { KEYS_NEEDED_BASE };
     for r in rows {
         if r.mode != "block" || !who_names.contains(&r.who.as_str()) || !pid_alive(r.pid) {
             continue;
         }
         let parts: HashSet<&str> = r.what.split(':').collect();
-        if KEYS_NEEDED.iter().all(|k| parts.contains(k)) {
+        if needed.iter().all(|k| parts.contains(k)) {
             return Some(r.pid);
         }
     }
     None
+}
+
+pub fn keys_holder(rows: Option<&[InhibitorRow]>, who_names: &[&str]) -> Option<u32> {
+    keys_holder_for(rows, who_names, false)
 }
 
 pub fn keys_holders(rows: Option<&[InhibitorRow]>) -> Vec<&InhibitorRow> {
@@ -1108,12 +1132,18 @@ pub fn may_run_ppd_set(automation: bool, test: bool, stand_in: bool) -> bool {
 pub static GPU_TUNED_BY_DAEMON: AtomicBool = AtomicBool::new(false);
 
 pub fn set_plan(name: &str) -> (bool, String) {
-    set_plan_ex(name, None)
+    set_plan_ex(name, None, true)
 }
 
-/// [`set_plan`] for short-lived callers (CLI): when no daemon takes over the GPU tuning, wait up
-/// to `gpu_wait` (capped at [`gpu_tune::TIMEOUT`]) so the background step is not cut off by exit.
-pub fn set_plan_ex(name: &str, gpu_wait: Option<Duration>) -> (bool, String) {
+/// [`set_plan`] with optional GPU wait budget and control over whether plan-default
+/// `lock_on_idle` / `hdd_spindown` / `max-performance` timeouts are applied.
+/// Automatic switches (battery saver, AC/battery auto-profile) pass `apply_plan_defaults = false`
+/// so the user's `lock_on_idle` preference is preserved.
+pub fn set_plan_ex(
+    name: &str,
+    gpu_wait: Option<Duration>,
+    apply_plan_defaults: bool,
+) -> (bool, String) {
     let norm = normalize_plan(name);
     if !PLANS.contains(&norm.as_str()) {
         return (
@@ -1121,6 +1151,8 @@ pub fn set_plan_ex(name: &str, gpu_wait: Option<Duration>) -> (bool, String) {
             format!("unknown plan {norm:?} (balanced, power-saver, performance, max-performance)"),
         );
     }
+    // Migrate legacy Beta 4 top-level timeouts into the previous active plan BEFORE changing `plan`.
+    let _ = migrate_legacy_timeouts();
     let info = plans();
     let ppd_target = if may_run_ppd_set(cooling::in_automation(), in_test(), power_env("PPCTL").is_some()) {
         ppd_target_for_plan(&norm, &info.ppd_offered)
@@ -1141,24 +1173,26 @@ pub fn set_plan_ex(name: &str, gpu_wait: Option<Duration>) -> (bool, String) {
     let mut delta = Map::new();
     delta.insert("plan".into(), json!(norm));
     delta.insert("presentation_mode".into(), json!(is_max));
-    delta.insert("lock_on_idle".into(), json!(pdef.lock_on_idle));
-    delta.insert("hdd_spindown".into(), json!(pdef.hdd_spindown));
-    if is_max {
-        let mut per_plan = raw
-            .get("plan_timeouts")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let mut pmap = per_plan
-            .get("max-performance")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        for (k, v) in plan_timeout_defaults("max-performance") {
-            pmap.insert(k.to_string(), json!(v));
+    if apply_plan_defaults {
+        delta.insert("lock_on_idle".into(), json!(pdef.lock_on_idle));
+        delta.insert("hdd_spindown".into(), json!(pdef.hdd_spindown));
+        if is_max {
+            let mut per_plan = raw
+                .get("plan_timeouts")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut pmap = per_plan
+                .get("max-performance")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for (k, v) in plan_timeout_defaults("max-performance") {
+                pmap.insert(k.to_string(), json!(v));
+            }
+            per_plan.insert("max-performance".into(), Value::Object(pmap));
+            delta.insert("plan_timeouts".into(), Value::Object(per_plan));
         }
-        per_plan.insert("max-performance".into(), Value::Object(pmap));
-        delta.insert("plan_timeouts".into(), Value::Object(per_plan));
     }
     if let Err(e) = config::merge_write(&cfg, &delta, &[], true) {
         return (false, format!("failed to save plan: {e}"));
@@ -1218,11 +1252,12 @@ pub fn timeouts_for_plan(plan: Option<&str>, data: Option<&Map<String, Value>>) 
         .and_then(Value::as_object);
 
     let mut out = Map::new();
+    let legacy_owner = saved_plan(Some(raw)).unwrap_or_else(|| "balanced".into());
     for (k, def_v) in defaults {
         let spec = table.get(k);
         let val = if let Some(v) = plan_map.and_then(|pm| pm.get(k)) {
             spec.map(|s| s.effective(Some(v))).unwrap_or_else(|| json!(def_v))
-        } else if p != "max-performance" {
+        } else if p != "max-performance" && p == legacy_owner {
             if let Some(v) = raw.get(k) {
                 spec.map(|s| s.effective(Some(v))).unwrap_or_else(|| json!(def_v))
             } else {
@@ -1234,6 +1269,65 @@ pub fn timeouts_for_plan(plan: Option<&str>, data: Option<&Map<String, Value>>) 
         out.insert(k.to_string(), val);
     }
     out
+}
+
+/// Migrate legacy Beta 4 top-level `display_off` / `sleep_after` (`TIMEOUT_KEYS`) into
+/// `plan_timeouts[active]` so switching plans after upgrading does not zero Balanced or
+/// Power Saver.
+pub fn migrate_legacy_timeouts_in_map(
+    raw: &Map<String, Value>,
+    fallback_plan: &str,
+) -> Option<Map<String, Value>> {
+    if !TIMEOUT_KEYS.iter().any(|&k| raw.contains_key(k)) {
+        return None;
+    }
+    let active = saved_plan(Some(raw)).unwrap_or_else(|| {
+        let n = normalize_plan(fallback_plan);
+        if PLANS.contains(&n.as_str()) {
+            n
+        } else {
+            "balanced".into()
+        }
+    });
+    let table = key_table();
+    let mut per_plan = raw
+        .get("plan_timeouts")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut pmap = per_plan
+        .get(&active)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for &k in TIMEOUT_KEYS {
+        if let Some(v) = raw.get(k) {
+            if !pmap.contains_key(k) {
+                let effective = table
+                    .get(k)
+                    .map(|s| s.effective(Some(v)))
+                    .unwrap_or_else(|| v.clone());
+                pmap.insert(k.to_string(), effective);
+            }
+        }
+    }
+    per_plan.insert(active, Value::Object(pmap));
+    let mut delta = Map::new();
+    delta.insert("plan_timeouts".into(), Value::Object(per_plan));
+    Some(delta)
+}
+
+pub fn migrate_legacy_timeouts() -> Result<(), String> {
+    let cfg = config_file();
+    let raw = config::read(&cfg);
+    if !TIMEOUT_KEYS.iter().any(|&k| raw.contains_key(k)) {
+        return Ok(());
+    }
+    let fallback = saved_plan(Some(&raw)).unwrap_or_else(active_plan);
+    if let Some(delta) = migrate_legacy_timeouts_in_map(&raw, &fallback) {
+        config::merge_write(&cfg, &delta, TIMEOUT_KEYS, true)?;
+    }
+    Ok(())
 }
 
 pub fn all_plan_timeouts(data: Option<&Map<String, Value>>) -> Map<String, Value> {
@@ -1287,6 +1381,7 @@ pub fn settings(plan: Option<&str>, data: Option<&Map<String, Value>>) -> Map<St
     eff
 }
 
+#[allow(dead_code)]
 pub fn clear_active_plan_overrides(
     raw: &Map<String, Value>,
     values: &Map<String, Value>,
@@ -1313,15 +1408,36 @@ pub fn clear_active_plan_overrides(
 }
 
 pub fn write_offline(values: &Map<String, Value>) -> Result<(), String> {
+    let _ = migrate_legacy_timeouts();
     let cfg = config_file();
     let raw = config::read(&cfg);
-    let mut merge = values.clone();
-    if TIMEOUT_KEYS.iter().any(|&k| values.contains_key(k)) {
-        if let Some(new_per) = clear_active_plan_overrides(&raw, values, &active_plan()) {
-            merge.insert("plan_timeouts".into(), new_per);
+    let mut merge = Map::new();
+    let active = active_plan();
+    let mut per_plan = raw
+        .get("plan_timeouts")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut pmap = per_plan
+        .get(&active)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut touched_timeouts = false;
+    for (k, v) in values {
+        if TIMEOUT_KEYS.contains(&k.as_str()) {
+            pmap.insert(k.clone(), v.clone());
+            touched_timeouts = true;
+        } else {
+            merge.insert(k.clone(), v.clone());
         }
     }
-    config::merge_write(&cfg, &merge, &[], true).map(|_| ())
+    if touched_timeouts {
+        per_plan.insert(active, Value::Object(pmap));
+        merge.insert("plan_timeouts".into(), Value::Object(per_plan));
+    }
+    let remove = if touched_timeouts { TIMEOUT_KEYS } else { &[] };
+    config::merge_write(&cfg, &merge, remove, true).map(|_| ())
 }
 
 pub fn send_settings(values: &Map<String, Value>) -> (bool, String) {
@@ -1330,6 +1446,7 @@ pub fn send_settings(values: &Map<String, Value>) -> (bool, String) {
         Err(e) => return (false, e),
     };
     let s = daemon_socket_path();
+    let _ = migrate_legacy_timeouts();
     let reply = if s.exists() {
         let payload = serde_json::to_string(&parsed).unwrap_or_else(|_| "{}".into());
         ipc::ask(&s, &format!("SETMANY {payload}"), Duration::from_secs(3))
@@ -1375,6 +1492,7 @@ pub fn send_plan_timeouts(plan: &str, values: &Map<String, Value>) -> (bool, Str
         Err(e) => return (false, e),
     };
     let s = daemon_socket_path();
+    let _ = migrate_legacy_timeouts();
     let reply = if s.exists() {
         let payload = json!({"plan": norm, "values": parsed});
         ipc::ask(

@@ -2,6 +2,7 @@
 //! mirroring `nfua-search/query.py` over the compact in-memory `SearchIndex` and `Catalog`.
 
 use crate::calc;
+use crate::power_cmd;
 use crate::catalog::{recent_xbel_files, startmenu_usage, Catalog, CatalogItem};
 use crate::config::{
     glob_match, kind_cat, scrub_content, strip_markup, SearchConfig, C_DONE, F_DIR, F_HIDDEN,
@@ -40,6 +41,7 @@ fn cat_title(cat: &str) -> &'static str {
         "files" => "Other files",
         "web" => "Search the web",
         "answers" => "Answers",
+        "commands" => "Commands",
         _ => "Results",
     }
 }
@@ -311,12 +313,19 @@ pub fn execute_search(
     };
 
     let mut scored_items: Vec<(f64, String, Value)> = Vec::new(); // (score, cat, json)
-    let calc_hit = if cat == "all" && types.is_none() {
+    let palette_hits = if matches!(cat, "all" | "settings") && types.is_none() {
+        power_cmd::evaluate_power_palette(q, cat)
+    } else {
+        Vec::new()
+    };
+    let palette_has_unit = palette_hits.iter().any(|p| p.item_type == "calc");
+    let calc_hit = if cat == "all" && types.is_none() && !palette_has_unit && palette_hits.is_empty() {
         calc::evaluate(q)
     } else {
         None
     };
-    let has_confident_calc = calc_hit.as_ref().map(|c| c.confident).unwrap_or(false);
+    let has_confident_calc = calc_hit.as_ref().map(|c| c.confident).unwrap_or(false)
+        || !palette_hits.is_empty();
 
     // 1. Catalog matches (apps & settings)
     if matches!(cat, "all" | "apps" | "settings")
@@ -692,7 +701,12 @@ pub fn execute_search(
         }
     }
 
-    // 3. Specials (calculator/base/unit/currency, direct path + prefix completion, URL)
+    // 3. Specials (power palette, calculator/base/unit/currency, direct path + prefix completion, URL)
+    if matches!(cat, "all" | "settings") && types.is_none() {
+        for p in palette_hits {
+            scored_items.push((p.score, p.cat.clone(), p.to_json()));
+        }
+    }
     if cat == "all" && types.is_none() {
         if let Some(c) = calc_hit {
             let sc = if c.confident { 200.0 } else { 45.0 };
@@ -1256,7 +1270,14 @@ pub fn extract_snippet(idx: &SearchIndex, cfg: &SearchConfig, path: &str, q: &st
     let width = 220usize;
     let max_lines = 3usize;
     let chars: Vec<char> = collapsed.chars().collect();
-    let lower_chars: Vec<char> = collapsed.to_lowercase().chars().collect();
+    let mut lower_chars: Vec<char> = Vec::with_capacity(chars.len());
+    let mut lower_to_orig: Vec<usize> = Vec::with_capacity(chars.len());
+    for (orig_idx, &ch) in chars.iter().enumerate() {
+        for lc in ch.to_lowercase() {
+            lower_chars.push(lc);
+            lower_to_orig.push(orig_idx);
+        }
+    }
     let mut out = Vec::new();
     let mut used: Vec<(usize, usize)> = Vec::new();
 
@@ -1269,18 +1290,20 @@ pub fn extract_snippet(idx: &SearchIndex, cfg: &SearchConfig, path: &str, q: &st
         while out.len() < max_lines && start + wc.len() <= lower_chars.len() {
             let found = (start..=lower_chars.len() - wc.len())
                 .find(|&pos| lower_chars[pos..pos + wc.len()] == wc[..]);
-            let Some(i) = found else { break };
-            start = i + wc.len();
-            if used.iter().any(|&(a, b)| a <= i && i < b) {
+            let Some(li) = found else { break };
+            start = li + wc.len();
+            let orig_i = lower_to_orig.get(li).copied().unwrap_or(chars.len()).min(chars.len());
+            if used.iter().any(|&(a, b)| a <= orig_i && orig_i < b) {
                 continue;
             }
-            let mut a = i.saturating_sub(width / 3);
+            let mut a = orig_i.saturating_sub(width / 3);
             let b = (a + width).min(chars.len());
-            if a > 0 {
-                if let Some(sp) = (a..i).find(|&k| chars[k] == ' ') {
+            if a > 0 && a < orig_i {
+                if let Some(sp) = (a..orig_i).find(|&k| chars[k] == ' ') {
                     a = sp + 1;
                 }
             }
+            let a = a.min(b);
             used.push((a, b));
             let piece: String = chars[a..b].iter().collect();
             let piece = piece.trim();
@@ -1309,5 +1332,71 @@ mod tests {
         assert!(looks_like_url("example.com"));
         assert!(looks_like_url("https://nfua.dev/docs"));
         assert!(!looks_like_url("hello world"));
+    }
+
+    #[test]
+    fn test_power_palette_integration_in_execute_search() {
+        let idx = SearchIndex::new();
+        let cat = Catalog::load();
+        let tmp_db = std::env::temp_dir().join(format!(
+            "nfua-query-power-test-{}.json",
+            std::process::id()
+        ));
+        let usage = UsageStore::load(tmp_db.clone());
+        let cfg = SearchConfig::default();
+
+        // Data rate conversion hits best match with DATA RATE badge
+        let r_rate = execute_search(&idx, &cat, &usage, &cfg, "1000 mbps to mb/s", "all", None, None, false, None);
+        assert_eq!(r_rate.response["best"]["type"], "calc");
+        assert_eq!(r_rate.response["best"]["value"], "125 MB/s");
+        assert_eq!(r_rate.response["best"]["badge"], "DATA RATE");
+
+        // Color inspector hits best match with RGB + HSL + WCAG metadata
+        let r_col = execute_search(&idx, &cat, &usage, &cfg, "#FAF5EB", "all", None, None, false, None);
+        assert_eq!(r_col.response["best"]["type"], "color");
+        assert_eq!(r_col.response["best"]["name"], "#FAF5EB");
+        assert_eq!(r_col.response["best"]["color_rgb"], json!([250, 245, 235]));
+
+        // 1-line commands rank exact preset as best match, zero Russian results
+        let r_th = execute_search(&idx, &cat, &usage, &cfg, "theme warm cream", "all", None, None, false, None);
+        assert_eq!(r_th.response["best"]["type"], "command");
+        assert_eq!(r_th.response["best"]["cmd_kind"], "theme");
+        assert_eq!(r_th.response["best"]["cmd_target"], "warm-cream");
+
+        let r_ru = execute_search(&idx, &cat, &usage, &cfg, "lang russian", "all", None, None, false, None);
+        assert_ne!(r_ru.response["best"]["type"], "command");
+
+        let _ = std::fs::remove_file(tmp_db);
+    }
+
+    #[test]
+    fn test_extract_snippet_with_expanding_unicode_never_panics() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-query-unicode-snip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("istanbul.txt");
+        // U+0130 ('İ') expands to two chars ("i\u{307}") on .to_lowercase(), shifting lower_chars.
+        let mut body = "İstanbul ".repeat(40);
+        body.push_str("needle target phrase at the tail");
+        std::fs::write(&file, &body).unwrap();
+
+        let cfg = SearchConfig {
+            locations: vec![dir.to_string_lossy().into_owned()],
+            content_skip_private: false,
+            ..SearchConfig::default()
+        };
+        let spaths = crate::config::SearchPaths::resolve();
+        let excluder = crate::config::Excluder::from_config(&cfg, &spaths);
+        let mut idx = SearchIndex::new();
+        idx.full_build(&cfg, &excluder);
+
+        let lines = extract_snippet(&idx, &cfg, &file.to_string_lossy(), "needle");
+        assert!(!lines.is_empty());
+        assert!(lines.iter().any(|l| l.contains("needle")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

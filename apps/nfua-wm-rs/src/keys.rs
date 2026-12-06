@@ -20,12 +20,15 @@ const REAL: u16 = SHIFT | CTRL | ALT | SUPER;
 
 const XK_F4: u32 = 0xffc1;
 const XK_D: u32 = 0x64;
+const XK_Z: u32 = 0x7a;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Close,
     Menu,
     Snap(Dir),
+    /// Open the Snap Layouts Flyout for the active window (`Super+Z`).
+    SnapLayouts,
     /// Desktop `n` places further.
     Desktop(i32),
     ShowDesktop,
@@ -33,13 +36,14 @@ pub enum Action {
     MoveMonitor(i32),
 }
 
-const TABLE: [(u32, u16, &str, Action); 11] = [
+const TABLE: [(u32, u16, &str, Action); 12] = [
     (XK_F4, ALT, "Alt+F4", Action::Close),
     (XK_SPACE, ALT, "Alt+Space", Action::Menu),
     (XK_LEFT, SUPER, "Super+Left", Action::Snap(Dir::Left)),
     (XK_RIGHT, SUPER, "Super+Right", Action::Snap(Dir::Right)),
     (XK_UP, SUPER, "Super+Up", Action::Snap(Dir::Up)),
     (XK_DOWN, SUPER, "Super+Down", Action::Snap(Dir::Down)),
+    (XK_Z, SUPER, "Super+Z", Action::SnapLayouts),
     (XK_LEFT, SUPER | CTRL, "Super+Ctrl+Left", Action::Desktop(-1)),
     (XK_RIGHT, SUPER | CTRL, "Super+Ctrl+Right", Action::Desktop(1)),
     (XK_D, SUPER, "Super+D", Action::ShowDesktop),

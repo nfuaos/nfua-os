@@ -1167,17 +1167,22 @@ pub fn as_json(root: &str, v: &DistroValues, parts: &[DistroPart], refused: Opti
     })
 }
 
+pub struct DistroOpts<'a> {
+    pub target: Option<&'a str>,
+    pub ram: Option<u64>,
+    pub locale: Option<&'a str>,
+    pub timezone: Option<&'a str>,
+    pub dry: bool,
+    pub js: bool,
+    pub do_undo: bool,
+}
+
 pub fn main_distro(
-    target: Option<&str>,
-    ram: Option<u64>,
-    locale: Option<&str>,
-    timezone: Option<&str>,
-    dry: bool,
-    js: bool,
-    do_undo: bool,
+    opts: DistroOpts<'_>,
     env: &EnvMap,
     out: &mut dyn FnMut(&str),
 ) -> i32 {
+    let DistroOpts { target, ram, locale, timezone, dry, js, do_undo } = opts;
     if let Some(why) = target_problem(target, env) {
         if js {
             let payload = serde_json::json!({

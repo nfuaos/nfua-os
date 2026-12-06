@@ -54,7 +54,7 @@ impl TempRoot {
         std::os::unix::fs::symlink(target, f).unwrap();
     }
     /// A link to a device, absolute but inside the fake root.
-    fn dev_link(&self, p: &str, dev: &str) {
+    pub fn dev_link(&self, p: &str, dev: &str) {
         self.link(p, self.path(&format!("/sys{dev}")).to_str().unwrap());
     }
     pub fn use_mapper_root(&self) {
@@ -94,6 +94,8 @@ pub fn fake_pc(tag: &str) -> TempRoot {
     r.write("/sys/bus/pci/drivers_probe", "");
     dev("/devices/pci0000:00/0000:00:01.0", "pci", "pcieport", "0x060400\n");
     dev(GPU, "pci", "gfx", "0x030000\n");
+    r.write(&format!("/sys{GPU}/vendor"), "0x10de\n");
+    r.write(&format!("/sys{GPU}/device"), "0x2684\n");
     r.write(&format!("/sys{GPU}/boot_vga"), "1\n");
     r.write(&format!("/sys{GPU}/drm/card0/card0-DP-1/status"), "connected\n");
     r.dev_link("/sys/class/drm/card0-DP-1", &format!("{GPU}/drm/card0/card0-DP-1"));
@@ -102,11 +104,19 @@ pub fn fake_pc(tag: &str) -> TempRoot {
     r.write(&format!("/sys{DISK}/nvme0n1p2/uevent"), "");
     r.dev_link("/sys/dev/block/259:2", &format!("{DISK}/nvme0n1p2"));
     dev(NIC, "pci", "netdrv", "0x020000\n");
+    r.write(&format!("/sys{NIC}/vendor"), "0x8086\n");
+    r.write(&format!("/sys{NIC}/device"), "0x15f3\n");
     dev(SOUND, "pci", "snd", "0x040300\n");
+    r.write(&format!("/sys{SOUND}/vendor"), "0x8086\n");
+    r.write(&format!("/sys{SOUND}/device"), "0x1234\n");
     dev("/devices/pci0000:00/0000:00:04.0", "pci", "xhci", "0x0c0330\n");
+    r.write("/sys/devices/pci0000:00/0000:00:04.0/vendor", "0x8086\n");
+    r.write("/sys/devices/pci0000:00/0000:00:04.0/device", "0xa12f\n");
     for (d, input) in [(USB_KBD, true), (USB_STICK, false)] {
         dev(d, "usb", "usb", "");
         r.write(&format!("/sys{d}/authorized"), "1\n");
+        r.write(&format!("/sys{d}/idVendor"), "046d\n");
+        r.write(&format!("/sys{d}/idProduct"), if input { "c52b\n" } else { "abcd\n" });
         if input {
             r.write(&format!("/sys{d}/1-1:1.0/input/input5/uevent"), "");
             r.dev_link("/sys/class/input/input5", &format!("{d}/1-1:1.0/input/input5"));

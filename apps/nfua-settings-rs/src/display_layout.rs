@@ -1237,7 +1237,8 @@ mod tests {
     #[test]
     fn no_gaps_or_overlaps_in_any_combination() {
         // Row, column, L, middle one shifted, 2x2; each with every combination of scales.
-        let sets: [&[((u32, u32), (i32, i32))]; 6] = [
+        type LayoutSet<'a> = &'a [((u32, u32), (i32, i32))];
+        let sets: [LayoutSet<'_>; 6] = [
             &[(UHD, (0, 0)), (FHD, (3840, 300))],
             &[(FHD, (0, 0)), ((2560, 1440), (1920, -200)), ((1366, 768), (4480, 100))],
             &[(FHD, (0, 0)), (FHD, (0, 1080)), (FHD, (0, 2160))],
@@ -1601,8 +1602,8 @@ mod tests {
             ],
         }));
         // G-SYNC is never forced on, and only NVIDIA hears about it.
-        assert!(xorg_spec(&[a.clone()], "amd", true).unwrap().get("allow_gsync_compatible").is_none());
-        assert!(xorg_spec(&[a.clone()], "nvidia", false).unwrap().get("allow_gsync_compatible").is_none());
+        assert!(xorg_spec(std::slice::from_ref(&a), "amd", true).unwrap().get("allow_gsync_compatible").is_none());
+        assert!(xorg_spec(std::slice::from_ref(&a), "nvidia", false).unwrap().get("allow_gsync_compatible").is_none());
         // Without a primary the first one is.
         let mut c = b.clone();
         c.primary = false;
@@ -1621,7 +1622,7 @@ mod tests {
         assert!(xorg_spec(&monitors_of_saved(&mixed), "nvidia", false).unwrap_err().contains("scaled"));
         let mut old = saved(&a);
         (old.layout, old.primary) = (None, None);
-        assert_eq!(monitors_of_saved(&[old])[0].primary, true);
+        assert!(monitors_of_saved(&[old])[0].primary);
     }
 
     #[test]

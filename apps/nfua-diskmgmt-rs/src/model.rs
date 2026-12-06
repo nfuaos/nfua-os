@@ -8,10 +8,11 @@
 //!   EFI System Partitions, volumes holding an installed OS or kept backups, `protected.json`.
 //! - **Tier C (Normal warning):** data volumes and free space on non-Tier-A disks.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::CString;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -131,7 +132,7 @@ pub fn format_commas(n: u64) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 && (bytes.len() - i) % 3 == 0 {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(b as char);
@@ -333,6 +334,9 @@ pub struct Volume {
     pub parttypename: String,
     pub partflags: String,
     pub mounts: Vec<String>,
+    pub held_mounts: Vec<String>,
+    pub held_paths: Vec<String>,
+    pub held_swap: bool,
     pub fsavail: Option<u64>,
     pub fssize: Option<u64>,
     pub number: usize,
@@ -581,6 +585,7 @@ pub struct Disk {
     pub pttype: String,
     pub ptuuid: String,
     pub sector: u64,
+    pub diskseq: Option<u64>,
     pub whole_fstype: String,
     pub volume_ids: Vec<String>,
     pub segments: Vec<Segment>,
@@ -760,6 +765,8 @@ pub struct Source {
     pub root_prefix: String,
     pub restart_script: PathBuf,
     pub proc_dir: PathBuf,
+    pub efivars_dir: PathBuf,
+    pub fstab_path: PathBuf,
     pub user: String,
 }
 
@@ -822,8 +829,57 @@ impl Source {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/proc")),
+            efivars_dir: env::var("NFUA_DISKMGMT_EFIVARS")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/sys/firmware/efi/efivars")),
+            fstab_path: env::var("NFUA_DISKMGMT_FSTAB")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/etc/fstab")),
             user,
         }
+    }
+
+    pub fn read_booted_esp_partuuid(&self) -> Option<String> {
+        // systemd-boot / shim / stub LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+        let p = self
+            .efivars_dir
+            .join("LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f");
+        let bytes = fs::read(p).ok()?;
+        if bytes.len() < 6 {
+            return None;
+        }
+        let u16s: Vec<u16> = bytes[4..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let s = String::from_utf16_lossy(&u16s)
+            .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+            .to_ascii_lowercase();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    pub fn read_fstab_system_entries(&self) -> Vec<(String, String)> {
+        let Ok(raw) = fs::read_to_string(&self.fstab_path) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 2 || parts[0].starts_with('#') {
+                continue;
+            }
+            let mp = parts[1].replace("\\040", " ");
+            if SYSTEM_MOUNTS.contains(&mp.as_str()) {
+                out.push((parts[0].to_string(), mp));
+            }
+        }
+        out
     }
 
     pub fn real_path(&self, mount: &str) -> PathBuf {
@@ -1133,11 +1189,141 @@ pub fn split_shell_words(cmd: &str) -> Vec<String> {
     out
 }
 
+fn read_active_swap_ids() -> (HashSet<String>, HashSet<String>) {
+    let mut ids = HashSet::new();
+    let mut paths = HashSet::new();
+    let swaps_path = env::var("NFUA_DISKMGMT_SWAPS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/proc/swaps".to_string());
+    let Ok(raw) = fs::read_to_string(swaps_path) else {
+        return (ids, paths);
+    };
+    for line in raw.lines().skip(1) {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 2 && parts[1] == "partition" {
+            let p = parts[0].replace("\\040", " ");
+            if let Ok(md) = fs::metadata(&p) {
+                let rdev = md.rdev();
+                if rdev != 0 {
+                    let maj = libc::major(rdev);
+                    let min = libc::minor(rdev);
+                    ids.insert(format!("{maj}:{min}"));
+                }
+            }
+            if let Ok(canon) = fs::canonicalize(&p) {
+                paths.insert(canon.to_string_lossy().into_owned());
+            }
+            paths.insert(p);
+        }
+    }
+    (ids, paths)
+}
+
+fn collect_btrfs_mounts_by_uuid(mounts_by_dev: &MountMaps) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let Ok(rd) = fs::read_dir("/sys/class/block") else {
+        return map;
+    };
+    for ent in rd.flatten() {
+        let kname = ent.file_name().to_string_lossy().into_owned();
+        let sys_p = ent.path();
+        let dev_id = read_trimmed(&sys_p.join("dev")).unwrap_or_default();
+        if dev_id.is_empty() {
+            continue;
+        }
+        let udev = read_udev_block(&dev_id);
+        if udev.get("ID_FS_TYPE").map(String::as_str) != Some("btrfs") {
+            continue;
+        }
+        let Some(uuid) = udev.get("ID_FS_UUID").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let mps = mounts_for(mounts_by_dev, &format!("/dev/{kname}"), &dev_id);
+        if !mps.is_empty() {
+            let entry = map.entry(uuid.clone()).or_default();
+            for m in mps {
+                if !entry.contains(&m) {
+                    entry.push(m);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn collect_sysfs_holders_info(
+    kname: &str,
+    mounts_by_dev: &MountMaps,
+    swap_dev_ids: &HashSet<String>,
+    swap_paths: &HashSet<String>,
+    btrfs_mounts: &HashMap<String, Vec<String>>,
+) -> (Vec<String>, Vec<String>, Vec<String>, bool) {
+    let mut held_mounts = Vec::new();
+    let mut held_paths = Vec::new();
+    let mut holders = Vec::new();
+    let mut held_swap = false;
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(kname.to_string());
+    queue.push_back(kname.to_string());
+
+    while let Some(cur) = queue.pop_front() {
+        let holders_dir = PathBuf::from(format!("/sys/class/block/{cur}/holders"));
+        let Ok(rd) = fs::read_dir(&holders_dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let hk = ent.file_name().to_string_lossy().into_owned();
+            if hk.is_empty() || !visited.insert(hk.clone()) {
+                continue;
+            }
+            holders.push(hk.clone());
+            let h_sys = PathBuf::from(format!("/sys/class/block/{hk}"));
+            let h_dev_id = read_trimmed(&h_sys.join("dev")).unwrap_or_default();
+            let h_dev_path = format!("/dev/{hk}");
+            held_paths.push(h_dev_path.clone());
+            if let Some(dm_name) = read_trimmed(&h_sys.join("dm/name")) {
+                if !dm_name.is_empty() {
+                    held_paths.push(format!("/dev/mapper/{dm_name}"));
+                }
+            }
+            for mp in mounts_for(mounts_by_dev, &h_dev_path, &h_dev_id) {
+                if !held_mounts.contains(&mp) {
+                    held_mounts.push(mp);
+                }
+            }
+            let h_udev = read_udev_block(&h_dev_id);
+            if h_udev.get("ID_FS_TYPE").map(String::as_str) == Some("btrfs") {
+                if let Some(uuid) = h_udev.get("ID_FS_UUID") {
+                    if let Some(extra_mps) = btrfs_mounts.get(uuid) {
+                        for mp in extra_mps {
+                            if !held_mounts.contains(mp) {
+                                held_mounts.push(mp.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if (!h_dev_id.is_empty() && swap_dev_ids.contains(&h_dev_id))
+                || swap_paths.contains(&h_dev_path)
+            {
+                held_swap = true;
+            }
+            queue.push_back(hk);
+        }
+    }
+    held_mounts.sort_by_key(|m| mount_rank(m));
+    (held_mounts, held_paths, holders, held_swap)
+}
+
 /// Fast zero-subprocess native reader using `/sys/block`, `/run/udev/data/b*`,
 /// `/proc/self/mountinfo`, and `libc::statvfs`.
 fn read_sysfs_block_devices() -> Result<Vec<Value>, String> {
     let entries = fs::read_dir("/sys/block").map_err(|e| e.to_string())?;
     let mounts_by_dev = read_mountinfo_map();
+    let (swap_dev_ids, swap_paths) = read_active_swap_ids();
+    let btrfs_mounts = collect_btrfs_mounts_by_uuid(&mounts_by_dev);
     let mut devices = Vec::new();
 
     for entry in entries.flatten() {
@@ -1155,6 +1341,7 @@ fn read_sysfs_block_devices() -> Result<Vec<Value>, String> {
         let udev = read_udev_block(&dev_id);
         let sectors = read_u64(&sys_path.join("size")).unwrap_or(0);
         let log_sec = read_u64(&sys_path.join("queue/logical_block_size")).unwrap_or(512);
+        let diskseq = read_u64(&sys_path.join("diskseq"));
         let size = sectors.saturating_mul(512);
         let is_rom = kname.starts_with("sr")
             || udev.get("ID_TYPE").map(|s| s.as_str()) == Some("cd");
@@ -1193,7 +1380,26 @@ fn read_sysfs_block_devices() -> Result<Vec<Value>, String> {
             .or_else(|| udev.get("ID_FS_LABEL").cloned());
         let uuid = udev.get("ID_FS_UUID").cloned();
 
-        let disk_mounts = mounts_for(&mounts_by_dev, &path, &dev_id);
+        let mut disk_mounts = mounts_for(&mounts_by_dev, &path, &dev_id);
+        if fstype.as_deref() == Some("btrfs") {
+            if let Some(ref bu) = uuid {
+                if let Some(extra) = btrfs_mounts.get(bu) {
+                    for mp in extra {
+                        if !disk_mounts.contains(mp) {
+                            disk_mounts.push(mp.clone());
+                        }
+                    }
+                    disk_mounts.sort_by_key(|m| mount_rank(m));
+                }
+            }
+        }
+        let (d_held_mounts, d_held_paths, d_holders, d_held_swap) = collect_sysfs_holders_info(
+            &kname,
+            &mounts_by_dev,
+            &swap_dev_ids,
+            &swap_paths,
+            &btrfs_mounts,
+        );
         let (fsavail, fssize, fsused) = disk_mounts
             .first()
             .and_then(|m| statvfs_sizes(m))
@@ -1218,7 +1424,29 @@ fn read_sysfs_block_devices() -> Result<Vec<Value>, String> {
                 let p_sectors = read_u64(&ppath.join("size")).unwrap_or(0);
                 let p_size = p_sectors.saturating_mul(512);
                 let p_devpath = format!("/dev/{pname}");
-                let p_mounts = mounts_for(&mounts_by_dev, &p_devpath, &p_dev_id);
+                let p_fstype = p_udev.get("ID_FS_TYPE").cloned();
+                let p_uuid = p_udev.get("ID_FS_UUID").cloned();
+                let mut p_mounts = mounts_for(&mounts_by_dev, &p_devpath, &p_dev_id);
+                if p_fstype.as_deref() == Some("btrfs") {
+                    if let Some(ref bu) = p_uuid {
+                        if let Some(extra) = btrfs_mounts.get(bu) {
+                            for mp in extra {
+                                if !p_mounts.contains(mp) {
+                                    p_mounts.push(mp.clone());
+                                }
+                            }
+                            p_mounts.sort_by_key(|m| mount_rank(m));
+                        }
+                    }
+                }
+                let (p_held_mounts, p_held_paths, p_holders, p_held_swap) =
+                    collect_sysfs_holders_info(
+                        &pname,
+                        &mounts_by_dev,
+                        &swap_dev_ids,
+                        &swap_paths,
+                        &btrfs_mounts,
+                    );
                 let (pa, pt, pu) = p_mounts
                     .first()
                     .and_then(|m| statvfs_sizes(m))
@@ -1236,10 +1464,10 @@ fn read_sysfs_block_devices() -> Result<Vec<Value>, String> {
                     "path": p_devpath,
                     "type": "part",
                     "size": p_size,
-                    "fstype": p_udev.get("ID_FS_TYPE"),
+                    "fstype": p_fstype,
                     "fsver": p_udev.get("ID_FS_VERSION"),
                     "label": p_udev.get("ID_FS_LABEL_ENC").map(|s| unescape_udev(s)).or_else(|| p_udev.get("ID_FS_LABEL").cloned()),
-                    "uuid": p_udev.get("ID_FS_UUID"),
+                    "uuid": p_uuid,
                     "partuuid": p_udev.get("ID_PART_ENTRY_UUID"),
                     "parttype": p_parttype,
                     "parttypename": p_parttypename,
@@ -1248,6 +1476,10 @@ fn read_sysfs_block_devices() -> Result<Vec<Value>, String> {
                     "pttype": pttype,
                     "ptuuid": ptuuid,
                     "mountpoints": p_mounts,
+                    "held_mounts": p_held_mounts,
+                    "held_paths": p_held_paths,
+                    "holders": p_holders,
+                    "held_swap": p_held_swap,
                     "fsavail": pa,
                     "fssize": pt,
                     "fsused": pu,
@@ -1271,6 +1503,10 @@ fn read_sysfs_block_devices() -> Result<Vec<Value>, String> {
             "pttype": pttype,
             "ptuuid": ptuuid,
             "mountpoints": disk_mounts,
+            "held_mounts": d_held_mounts,
+            "held_paths": d_held_paths,
+            "holders": d_holders,
+            "held_swap": d_held_swap,
             "fsavail": fsavail,
             "fssize": fssize,
             "fsused": fsused,
@@ -1283,6 +1519,7 @@ fn read_sysfs_block_devices() -> Result<Vec<Value>, String> {
             "ro": ro,
             "hotplug": hotplug,
             "log-sec": log_sec,
+            "diskseq": diskseq,
             "wwn": wwn,
             "rev": rev,
             "children": children,
@@ -1424,8 +1661,10 @@ fn read_mountinfo_map() -> (HashMap<String, Vec<String>>, HashMap<String, Vec<St
     (by_dev_path, by_maj_min)
 }
 
+type MountMaps = (HashMap<String, Vec<String>>, HashMap<String, Vec<String>>);
+
 fn mounts_for(
-    maps: &(HashMap<String, Vec<String>>, HashMap<String, Vec<String>>),
+    maps: &MountMaps,
     dev_path: &str,
     dev_id: &str,
 ) -> Vec<String> {
@@ -2028,6 +2267,7 @@ impl Layout {
                     .unwrap_or("")
                     .to_string(),
                 sector,
+                diskseq: n.get("diskseq").and_then(Value::as_u64),
                 whole_fstype: n
                     .get("fstype")
                     .and_then(Value::as_str)
@@ -2042,7 +2282,7 @@ impl Layout {
                 smart: SmartInfo::unavailable("not read"),
             };
 
-            // Fill partitions & unallocated gaps
+            // Fill partitions & unallocated gaps (plus whole-disk crypt/lvm/raid holders!)
             let mut kids: Vec<&Value> = n
                 .get("children")
                 .and_then(Value::as_array)
@@ -2052,9 +2292,23 @@ impl Layout {
                         .collect()
                 })
                 .unwrap_or_default();
+            let has_non_part_holders = n
+                .get("children")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .any(|c| c.get("type").and_then(Value::as_str) != Some("part"))
+                })
+                .unwrap_or(false)
+                || !n
+                    .get("held_mounts")
+                    .and_then(Value::as_array)
+                    .map(|a| a.is_empty())
+                    .unwrap_or(true)
+                || n.get("held_swap").and_then(Value::as_bool).unwrap_or(false);
 
-            if kids.is_empty() && (!d.whole_fstype.is_empty() || d.is_rom) {
-                if !(d.is_rom && d.whole_fstype.is_empty()) {
+            if kids.is_empty() && (!d.whole_fstype.is_empty() || d.is_rom || has_non_part_holders) {
+                if !(d.is_rom && d.whole_fstype.is_empty() && !has_non_part_holders) {
                     let v = build_volume(n, &d, true);
                     d.volume_ids.push(v.id.clone());
                     d.segments.push(Segment::Volume(v.id.clone()));
@@ -2062,27 +2316,34 @@ impl Layout {
                 }
             } else {
                 kids.sort_by_key(|c| c.get("start").and_then(Value::as_u64).unwrap_or(0));
-                let mut pos: u64 = if !d.pttype.is_empty() { 2048 } else { 0 };
+                // Linux sysfs `start` is ALWAYS in 512-byte sectors even on 4K logical-sector drives.
+                // Do all gap math strictly in bytes!
+                let mut pos_bytes: u64 = if !d.pttype.is_empty() { MIB } else { 0 };
                 let sec = d.sector;
-                let end_usable = (d.size / sec).saturating_sub(if d.pttype == "gpt" { 34 } else { 0 });
+                let end_usable_bytes = d
+                    .size
+                    .saturating_sub(if d.pttype == "gpt" { 34u64.saturating_mul(sec) } else { 0 });
 
                 for c in kids {
                     let v = build_volume(c, &d, false);
                     if v.is_extended() {
                         continue;
                     }
-                    let st = v.start.unwrap_or(0);
-                    if v.start.is_some() && st > pos && (st - pos).saturating_mul(sec) >= GAP_MIN {
+                    let st_bytes = v.start.unwrap_or(0).saturating_mul(512);
+                    if v.start.is_some()
+                        && st_bytes > pos_bytes
+                        && st_bytes.saturating_sub(pos_bytes) >= GAP_MIN
+                    {
                         d.segments.push(Segment::Gap(Gap {
-                            id: format!("{}:free@{}", d.kname, pos),
+                            id: format!("{}:free@{}", d.kname, pos_bytes),
                             disk_id: d.id.clone(),
                             disk_number: d.number,
-                            start: pos,
-                            size: (st - pos).saturating_mul(sec),
+                            start: pos_bytes,
+                            size: st_bytes - pos_bytes,
                             disk_refuse: String::new(),
                         }));
                     }
-                    pos = pos.max(st.saturating_add(v.size / sec));
+                    pos_bytes = pos_bytes.max(st_bytes.saturating_add(v.size));
                     if v.is_msr() {
                         d.hidden_parts.push((
                             v.path.clone(),
@@ -2101,15 +2362,15 @@ impl Layout {
                 }
 
                 if !d.pttype.is_empty()
-                    && end_usable > pos
-                    && (end_usable - pos).saturating_mul(sec) >= GAP_MIN
+                    && end_usable_bytes > pos_bytes
+                    && end_usable_bytes.saturating_sub(pos_bytes) >= GAP_MIN
                 {
                     d.segments.push(Segment::Gap(Gap {
-                        id: format!("{}:free@{}", d.kname, pos),
+                        id: format!("{}:free@{}", d.kname, pos_bytes),
                         disk_id: d.id.clone(),
                         disk_number: d.number,
-                        start: pos,
-                        size: (end_usable - pos).saturating_mul(sec),
+                        start: pos_bytes,
+                        size: end_usable_bytes - pos_bytes,
                         disk_refuse: String::new(),
                     }));
                 }
@@ -2135,6 +2396,31 @@ impl Layout {
                 roms.push(d);
             } else {
                 disks.push(d);
+            }
+        }
+
+        // Propagate mounts across multi-device Btrfs volumes sharing the same UUID
+        let mut btrfs_by_uuid: HashMap<String, Vec<String>> = HashMap::new();
+        for v in &volumes {
+            if v.fstype == "btrfs" && !v.uuid.is_empty() {
+                let entry = btrfs_by_uuid.entry(v.uuid.clone()).or_default();
+                for m in v.mounts.iter().chain(v.held_mounts.iter()) {
+                    if !entry.contains(m) {
+                        entry.push(m.clone());
+                    }
+                }
+            }
+        }
+        for v in &mut volumes {
+            if v.fstype == "btrfs" && !v.uuid.is_empty() {
+                if let Some(shared) = btrfs_by_uuid.get(&v.uuid) {
+                    for m in shared {
+                        if !v.mounts.contains(m) {
+                            v.mounts.push(m.clone());
+                        }
+                    }
+                    v.mounts.sort_by_key(|m| mount_rank(m));
+                }
             }
         }
 
@@ -2168,10 +2454,10 @@ impl Layout {
         for (idx, vol) in self.volumes.iter().enumerate() {
             for m in &vol.mounts {
                 let prefix = format!("{}/", m.trim_end_matches('/'));
-                if path == m || path.starts_with(&prefix) {
-                    if best.is_none() || m.len() > best.unwrap().1 {
-                        best = Some((idx, m.len()));
-                    }
+                if (path == m || path.starts_with(&prefix))
+                    && (best.is_none() || m.len() > best.unwrap().1)
+                {
+                    best = Some((idx, m.len()));
                 }
             }
         }
@@ -2196,11 +2482,14 @@ impl Layout {
 
         for (i, v) in self.volumes.iter_mut().enumerate() {
             let mut f = Vec::new();
-            if v.mounts.iter().any(|m| m == "/") {
+            if v.mounts.iter().any(|m| m == "/") || v.held_mounts.iter().any(|m| m == "/") {
                 f.push("System".to_string());
                 f.push("Boot".to_string());
             }
-            if swap_devs.contains(v.path.as_str()) {
+            if swap_devs.contains(v.path.as_str())
+                || v.held_swap
+                || v.held_paths.iter().any(|p| swap_devs.contains(p.as_str()))
+            {
                 v.swap = true;
                 f.push("Page File".to_string());
             } else if holds_swap_file[i] {
@@ -2337,6 +2626,9 @@ impl Layout {
             "/media/".to_string(),
         ];
 
+        let booted_esp = src.read_booted_esp_partuuid();
+        let fstab_sys = src.read_fstab_system_entries();
+
         // Evaluate disks + roms
         let num_disks = self.disks.len();
         let total = num_disks + self.roms.len();
@@ -2353,15 +2645,93 @@ impl Layout {
                     .collect()
             };
 
-            let has_sys = vol_indices.iter().any(|&vi| {
+            let mut child_own_refuses: Vec<(usize, String, bool)> = Vec::with_capacity(vol_indices.len());
+            let mut any_child_sys = false;
+            let mut first_child_refuse = String::new();
+            for &vi in &vol_indices {
                 let v = &self.volumes[vi];
-                v.mounts
+                let sysm: Vec<String> = v
+                    .mounts
                     .iter()
-                    .any(|m| SYSTEM_MOUNTS.contains(&m.as_str()))
-                    || v.swap
+                    .chain(v.held_mounts.iter())
+                    .filter(|m| SYSTEM_MOUNTS.contains(&m.as_str()))
+                    .cloned()
+                    .collect();
+                let fstab_match = fstab_sys.iter().find_map(|(spec, mp)| {
+                    let matched = spec == &v.path
+                        || (!v.uuid.is_empty()
+                            && spec
+                                .strip_prefix("UUID=")
+                                .is_some_and(|u| u.eq_ignore_ascii_case(&v.uuid)))
+                        || (!v.partuuid.is_empty()
+                            && spec
+                                .strip_prefix("PARTUUID=")
+                                .is_some_and(|pu| pu.eq_ignore_ascii_case(&v.partuuid)))
+                        || (!v.label.is_empty() && spec == &format!("LABEL={}", v.label));
+                    matched.then(|| mp.clone())
+                });
+                let is_booted_esp = v.is_efi()
+                    && booted_esp
+                        .as_deref()
+                        .is_some_and(|b| !v.partuuid.is_empty() && v.partuuid.eq_ignore_ascii_case(b));
+                let is_swap = v.swap
+                    || v.held_swap
                     || swap_devs.contains(v.path.as_str())
-                    || holds_swap_file[vi]
-            });
+                    || v.held_paths.iter().any(|p| swap_devs.contains(p.as_str()));
+
+                let (own, is_sys) = if !sysm.is_empty() {
+                    let via = if v.mounts.iter().any(|m| SYSTEM_MOUNTS.contains(&m.as_str())) {
+                        format!(
+                            "in use by the running system (mounted at {})",
+                            primary_mount(&sysm)
+                        )
+                    } else {
+                        format!(
+                            "in use by the running system via mapped/encrypted volume (mounted at {})",
+                            primary_mount(&sysm)
+                        )
+                    };
+                    (via, true)
+                } else if is_booted_esp {
+                    (
+                        "booted EFI System Partition (efivars LoaderDevicePartUUID)".to_string(),
+                        true,
+                    )
+                } else if let Some(fmp) = fstab_match {
+                    (
+                        format!("configured in /etc/fstab as a system mount ({fmp})"),
+                        true,
+                    )
+                } else if is_swap {
+                    ("in use as swap".to_string(), true)
+                } else if holds_swap_file[vi] {
+                    ("holds the active swap file".to_string(), true)
+                } else if matches!(
+                    v.fstype.as_str(),
+                    "LVM2_member" | "linux_raid_member" | "zfs_member"
+                ) {
+                    (format!("part of a {} set", v.fs_name()), false)
+                } else if v.fstype == "crypto_LUKS" && !v.held_mounts.is_empty() {
+                    (
+                        format!(
+                            "unlocked encrypted volume in use (mounted at {})",
+                            primary_mount(&v.held_mounts)
+                        ),
+                        false,
+                    )
+                } else {
+                    (String::new(), false)
+                };
+                if is_sys {
+                    any_child_sys = true;
+                }
+                if !own.is_empty() && first_child_refuse.is_empty() {
+                    first_child_refuse = own.clone();
+                }
+                child_own_refuses.push((vi, own, is_sys));
+            }
+
+            let has_sys = any_child_sys;
             let has_efi = vol_indices.iter().any(|&vi| self.volumes[vi].is_efi());
             let has_linux_fs = vol_indices.iter().any(|&vi| {
                 LINUX_ROOT_FS.contains(&self.volumes[vi].fstype.as_str())
@@ -2380,6 +2750,8 @@ impl Layout {
 
             if has_sys {
                 d.refuse = "the disk of the running system".to_string();
+            } else if !first_child_refuse.is_empty() {
+                d.refuse = format!("holds a protected volume ({first_child_refuse})");
             }
             if has_efi {
                 d.boots = if has_linux_fs {
@@ -2423,33 +2795,10 @@ impl Layout {
             }
 
             // Classify each volume on this disk
-            for &vi in &vol_indices {
+            for (vi, own, _) in child_own_refuses {
                 let v = &mut self.volumes[vi];
                 v.disk_refuse = d_refuse.clone();
                 v.disk_boots = d_boots.clone();
-                let sysm: Vec<String> = v
-                    .mounts
-                    .iter()
-                    .filter(|m| SYSTEM_MOUNTS.contains(&m.as_str()))
-                    .cloned()
-                    .collect();
-                let own = if !sysm.is_empty() {
-                    format!(
-                        "in use by the running system (mounted at {})",
-                        primary_mount(&sysm)
-                    )
-                } else if v.swap || swap_devs.contains(v.path.as_str()) {
-                    "in use as swap".to_string()
-                } else if holds_swap_file[vi] {
-                    "holds the active swap file".to_string()
-                } else if matches!(
-                    v.fstype.as_str(),
-                    "LVM2_member" | "linux_raid_member" | "zfs_member"
-                ) {
-                    format!("part of a {} set", v.fs_name())
-                } else {
-                    String::new()
-                };
                 v.refuse = own.clone();
                 if own.is_empty() {
                     let mut dz = d_danger.clone();
@@ -2693,19 +3042,97 @@ impl Layout {
         for d in self.all_disks() {
             b.insert(
                 format!("d:{}", d.id),
-                format!("{}:{}:{}:{}", d.size, d.pttype, d.status(), d.volume_ids.len()),
+                format!(
+                    "{}:{}:{}:{}:{}:{}:{}:{:?}",
+                    d.size,
+                    d.pttype,
+                    d.status(),
+                    d.volume_ids.len(),
+                    d.serial,
+                    d.wwn,
+                    d.ptuuid,
+                    d.diskseq
+                ),
             );
         }
         for v in &self.volumes {
             b.insert(
                 format!("v:{}", v.id),
                 format!(
-                    "{}:{}:{}:{}:{:?}:{:?}",
-                    v.size, v.fstype, v.label, v.letter, v.mounts, v.fsavail
+                    "{}:{}:{}:{}:{:?}:{:?}:{}:{}:{:?}:{:?}:{}",
+                    v.size,
+                    v.fstype,
+                    v.label,
+                    v.letter,
+                    v.mounts,
+                    v.fsavail,
+                    v.uuid,
+                    v.partuuid,
+                    v.start,
+                    v.held_mounts,
+                    v.held_swap
                 ),
             );
         }
         serde_json::to_string(&b).unwrap_or_default()
+    }
+}
+
+fn collect_descendant_usage(
+    node: &Value,
+    skip_direct_parts: bool,
+    held_mounts: &mut Vec<String>,
+    held_paths: &mut Vec<String>,
+    held_swap: &mut bool,
+) {
+    if let Some(arr) = node.get("held_mounts").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if !s.is_empty() && !held_mounts.iter().any(|x| x == s) {
+                    held_mounts.push(s.to_string());
+                }
+            }
+        }
+    }
+    if let Some(arr) = node.get("held_paths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if !s.is_empty() && !held_paths.iter().any(|x| x == s) {
+                    held_paths.push(s.to_string());
+                }
+            }
+        }
+    }
+    if node.get("held_swap").and_then(Value::as_bool).unwrap_or(false) {
+        *held_swap = true;
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for ch in children {
+            let ctype = ch.get("type").and_then(Value::as_str).unwrap_or("");
+            if skip_direct_parts && ctype == "part" {
+                continue;
+            }
+            if let Some(p) = ch.get("path").and_then(Value::as_str) {
+                if !p.is_empty() && !held_paths.iter().any(|x| x == p) {
+                    held_paths.push(p.to_string());
+                }
+            }
+            for mp in parse_mounts_json(ch) {
+                if mp == "[SWAP]" {
+                    *held_swap = true;
+                } else if !held_mounts.contains(&mp) {
+                    held_mounts.push(mp);
+                }
+            }
+            if ch.get("fstype").and_then(Value::as_str) == Some("swap") {
+                if let Some(arr) = ch.get("mountpoints").and_then(Value::as_array) {
+                    if arr.iter().any(|v| v.as_str() == Some("[SWAP]")) {
+                        *held_swap = true;
+                    }
+                }
+            }
+            collect_descendant_usage(ch, false, held_mounts, held_paths, held_swap);
+        }
     }
 }
 
@@ -2726,6 +3153,14 @@ fn build_volume(node: &Value, disk: &Disk, whole_disk: bool) -> Volume {
     } else {
         parse_part_num(&disk.kname, &kname)
     };
+    let mut held_mounts = Vec::new();
+    let mut held_paths = Vec::new();
+    let mut held_swap = false;
+    collect_descendant_usage(node, whole_disk, &mut held_mounts, &mut held_paths, &mut held_swap);
+    held_mounts.sort_by_key(|m| mount_rank(m));
+    let mut mounts = parse_mounts_json(node);
+    let swap_here = mounts.iter().any(|m| m == "[SWAP]");
+    mounts.retain(|m| m != "[SWAP]");
     Volume {
         id: kname.clone(),
         kname,
@@ -2780,14 +3215,17 @@ fn build_volume(node: &Value, disk: &Disk, whole_disk: bool) -> Volume {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        mounts: parse_mounts_json(node),
+        mounts,
+        held_mounts,
+        held_paths,
+        held_swap,
         fsavail: node.get("fsavail").and_then(Value::as_u64),
         fssize: node.get("fssize").and_then(Value::as_u64),
         number,
         whole_disk,
         letter: String::new(),
         flags: Vec::new(),
-        swap: false,
+        swap: swap_here,
         refuse: String::new(),
         danger: Vec::new(),
         contents: VolumeContents::default(),

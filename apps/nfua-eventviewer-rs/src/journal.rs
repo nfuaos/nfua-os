@@ -7,9 +7,10 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::CStr;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -410,12 +411,16 @@ impl StringPool {
     }
 }
 
+pub const MAX_STORE_EVENTS: usize = 50_000;
+const LOADER_CHANNEL_CAP: usize = 64;
+
 #[derive(Debug)]
 pub struct EventStore {
     pub events: Vec<EventRecord>,
     pub pool: StringPool,
     pub history_done: bool,
     pub error: Option<String>,
+    pub max_events: usize,
 }
 
 impl Default for EventStore {
@@ -426,11 +431,16 @@ impl Default for EventStore {
 
 impl EventStore {
     pub fn new() -> Self {
+        Self::with_cap(MAX_STORE_EVENTS)
+    }
+
+    pub fn with_cap(max_events: usize) -> Self {
         Self {
             events: Vec::new(),
             pool: StringPool::new(),
             history_done: false,
             error: None,
+            max_events: max_events.max(1),
         }
     }
 
@@ -589,6 +599,16 @@ impl EventStore {
     }
 
     pub fn push_raw(&mut self, raw: RawEvent) {
+        if self.events.len() >= self.max_events {
+            if let Some((oldest_idx, _)) = self
+                .events
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.rt_usec)
+            {
+                self.events.swap_remove(oldest_idx);
+            }
+        }
         let source_id = self.pool.intern(&raw.source);
         let unit_id = self.pool.intern(&raw.unit);
         let comm_id = self.pool.intern(&raw.comm);
@@ -888,8 +908,10 @@ impl FilterState {
     }
 }
 
+pub type ParsedIds = (Vec<(u16, u16)>, HashSet<u16>);
+
 /// Parse event ID filter expression like `"1,3,5-99,-76"`.
-pub fn parse_ids(text: &str) -> Result<(Vec<(u16, u16)>, HashSet<u16>), String> {
+pub fn parse_ids(text: &str) -> Result<ParsedIds, String> {
     let mut inc = Vec::new();
     let mut exc = HashSet::new();
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1035,7 +1057,7 @@ pub fn filter_and_sort(
 
 pub enum LoaderMsg {
     Batch(Vec<RawEvent>),
-    Live(RawEvent),
+    Live(Box<RawEvent>),
     Done,
     Error(String),
 }
@@ -1092,11 +1114,37 @@ fn should_tail_spec(spec: &LogSpec, boot_id: Option<&str>) -> bool {
     )
 }
 
+fn send_loader_msg(
+    tx: &mpsc::SyncSender<LoaderMsg>,
+    stop: &AtomicBool,
+    mut msg: LoaderMsg,
+    drop_if_full: bool,
+) -> bool {
+    let mut tries = 0usize;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Err(mpsc::TrySendError::Full(returned)) => {
+                if drop_if_full && tries >= 10 {
+                    return true;
+                }
+                msg = returned;
+                tries += 1;
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 impl LogLoader {
     pub fn spawn(spec: LogSpec, boot_id: Option<String>, max_events: usize) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(LOADER_CHANNEL_CAP);
         let (wake_rd, wake_wr) = match wake_pipe() {
             Some((r, w)) => (Some(r), Some(w)),
             None => (None, None),
@@ -1124,13 +1172,13 @@ impl LogLoader {
             if !stop_bg.load(Ordering::Relaxed) {
                 match res {
                     Ok(()) => {
-                        let _ = tx.send(LoaderMsg::Done);
+                        let _ = send_loader_msg(&tx, &stop_bg, LoaderMsg::Done, false);
                         if should_tail_spec(&spec, boot_id.as_deref()) {
                             tail_journalctl(&spec, &tx, &stop_bg, wake_rd.as_ref());
                         }
                     }
                     Err(e) => {
-                        let _ = tx.send(LoaderMsg::Error(e));
+                        let _ = send_loader_msg(&tx, &stop_bg, LoaderMsg::Error(e), false);
                     }
                 }
             }
@@ -1446,7 +1494,7 @@ fn load_fake_journal(
     path: &Path,
     spec: &LogSpec,
     boot_id: Option<&str>,
-    tx: &mpsc::Sender<LoaderMsg>,
+    tx: &mpsc::SyncSender<LoaderMsg>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
@@ -1470,9 +1518,9 @@ fn load_fake_journal(
         }
     }
     // Sort newest first matching live journal order
-    all.sort_by(|a, b| b.rt_usec.cmp(&a.rt_usec));
+    all.sort_by_key(|a| std::cmp::Reverse(a.rt_usec));
     if !all.is_empty() {
-        let _ = tx.send(LoaderMsg::Batch(all));
+        let _ = send_loader_msg(tx, stop, LoaderMsg::Batch(all), false);
     }
     Ok(())
 }
@@ -1564,7 +1612,7 @@ fn load_journalctl(
     spec: &LogSpec,
     boot_id: Option<&str>,
     max_events: usize,
-    tx: &mpsc::Sender<LoaderMsg>,
+    tx: &mpsc::SyncSender<LoaderMsg>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let mut cmd = Command::new("journalctl");
@@ -1605,7 +1653,7 @@ fn load_journalctl(
                 total_kept += 1;
                 if batch.len() >= batch_target {
                     let send_vec = std::mem::take(&mut batch);
-                    if tx.send(LoaderMsg::Batch(send_vec)).is_err() {
+                    if !send_loader_msg(tx, stop, LoaderMsg::Batch(send_vec), false) {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Ok(());
@@ -1617,7 +1665,7 @@ fn load_journalctl(
     }
 
     if !batch.is_empty() {
-        let _ = tx.send(LoaderMsg::Batch(batch));
+        let _ = send_loader_msg(tx, stop, LoaderMsg::Batch(batch), false);
     }
     let _ = child.wait();
     Ok(())
@@ -1628,7 +1676,7 @@ fn load_journalctl(
 /// the child process immediately on log switch or shutdown.
 fn tail_journalctl(
     spec: &LogSpec,
-    tx: &mpsc::Sender<LoaderMsg>,
+    tx: &mpsc::SyncSender<LoaderMsg>,
     stop: &AtomicBool,
     wake: Option<&OwnedFd>,
 ) {
@@ -1711,7 +1759,12 @@ fn tail_journalctl(
                             if !trimmed.is_empty() {
                                 if let Some(ev) = parse_json_event(trimmed, true) {
                                     if keep_for_spec(spec, &ev)
-                                        && tx.send(LoaderMsg::Live(ev)).is_err()
+                                        && !send_loader_msg(
+                                            tx,
+                                            stop,
+                                            LoaderMsg::Live(Box::new(ev)),
+                                            true,
+                                        )
                                     {
                                         eof = true;
                                         break;
@@ -1770,7 +1823,31 @@ fn parse_apt_timestamp(s: &str) -> i64 {
     if secs > 0 { secs * 1_000_000 } else { 0 }
 }
 
-fn load_setup(tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBool) -> Result<(), String> {
+fn clip_str_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+fn format_apt_cmd_head(cmd: &str, counts: &[String]) -> String {
+    let shown = if cmd.chars().count() > 160 {
+        format!("{}...", clip_str_chars(cmd, 157))
+    } else {
+        cmd.to_string()
+    };
+    format!(
+        "Package changes by \"{}\" ({}).",
+        shown,
+        if counts.is_empty() {
+            "no packages".into()
+        } else {
+            counts.join(", ")
+        }
+    )
+}
+
+fn load_setup(tx: &mpsc::SyncSender<LoaderMsg>, stop: &AtomicBool) -> Result<(), String> {
     let mut events = Vec::new();
     let apt_path = Path::new("/var/log/apt/history.log");
     if let Ok(content) = fs::read_to_string(apt_path) {
@@ -1810,15 +1887,7 @@ fn load_setup(tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBool) -> Result<(), Str
                         }
                     }
                     let has_err = cur.contains_key("Error");
-                    let head = format!(
-                        "Package changes by \"{}\" ({}).",
-                        if cmd.len() > 160 { &cmd[..157] } else { &cmd },
-                        if counts.is_empty() {
-                            "no packages".into()
-                        } else {
-                            counts.join(", ")
-                        }
-                    );
+                    let head = format_apt_cmd_head(&cmd, &counts);
                     let mut msg = head;
                     if let Some(err) = cur.get("Error") {
                         msg.push_str(&format!("\nError: {err}"));
@@ -1936,9 +2005,9 @@ fn load_setup(tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBool) -> Result<(), Str
         }
     }
 
-    events.sort_by(|a, b| b.rt_usec.cmp(&a.rt_usec));
+    events.sort_by_key(|a| std::cmp::Reverse(a.rt_usec));
     if !events.is_empty() {
-        let _ = tx.send(LoaderMsg::Batch(events));
+        let _ = send_loader_msg(tx, stop, LoaderMsg::Batch(events), false);
     }
     Ok(())
 }
@@ -1961,7 +2030,7 @@ fn signal_name(sig: i64) -> String {
     }
 }
 
-fn load_crashes(tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBool) -> Result<(), String> {
+fn load_crashes(tx: &mpsc::SyncSender<LoaderMsg>, stop: &AtomicBool) -> Result<(), String> {
     let mut events = Vec::new();
     let mut seen: HashSet<(u32, i64)> = HashSet::new();
 
@@ -2137,9 +2206,9 @@ fn load_crashes(tx: &mpsc::Sender<LoaderMsg>, stop: &AtomicBool) -> Result<(), S
         }
     }
 
-    events.sort_by(|a, b| b.rt_usec.cmp(&a.rt_usec));
+    events.sort_by_key(|a| std::cmp::Reverse(a.rt_usec));
     if !events.is_empty() {
-        let _ = tx.send(LoaderMsg::Batch(events));
+        let _ = send_loader_msg(tx, stop, LoaderMsg::Batch(events), false);
     }
     Ok(())
 }
@@ -2176,7 +2245,7 @@ fn read_saved_text(path: &Path) -> Result<String, String> {
 
 fn load_saved_file(
     path: &Path,
-    tx: &mpsc::Sender<LoaderMsg>,
+    tx: &mpsc::SyncSender<LoaderMsg>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
     let ext = path
@@ -2212,13 +2281,17 @@ fn load_saved_file(
             if let Some(ev) = parse_json_event(&ln, kept < 250) {
                 batch.push(ev);
                 kept += 1;
-                if batch.len() >= 1000 {
-                    let _ = tx.send(LoaderMsg::Batch(std::mem::take(&mut batch)));
+                if batch.len() >= 1000
+                    && !send_loader_msg(tx, stop, LoaderMsg::Batch(std::mem::take(&mut batch)), false)
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(());
                 }
             }
         }
         if !batch.is_empty() {
-            let _ = tx.send(LoaderMsg::Batch(batch));
+            let _ = send_loader_msg(tx, stop, LoaderMsg::Batch(batch), false);
         }
         let _ = child.wait();
         return Ok(());
@@ -2251,9 +2324,9 @@ fn load_saved_file(
             }
         }
     }
-    batch.sort_by(|a, b| b.rt_usec.cmp(&a.rt_usec));
+    batch.sort_by_key(|a| std::cmp::Reverse(a.rt_usec));
     if !batch.is_empty() {
-        let _ = tx.send(LoaderMsg::Batch(batch));
+        let _ = send_loader_msg(tx, stop, LoaderMsg::Batch(batch), false);
     }
     Ok(())
 }
@@ -2316,7 +2389,7 @@ pub fn list_boots() -> Vec<BootInfo> {
             })
         })
         .collect();
-    res.sort_by(|a, b| b.index.cmp(&a.index));
+    res.sort_by_key(|a| std::cmp::Reverse(a.index));
     res
 }
 
@@ -2402,11 +2475,71 @@ pub fn load_unit_groups() -> UnitGroups {
 // Export (CSV / Tab-delimited TXT) & Log Properties metadata
 // ---------------------------------------------------------------------------
 
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
+pub fn strip_ansi_and_controls(s: &str, keep_newlines: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            match it.peek().copied() {
+                Some('[') => {
+                    it.next();
+                    for nc in it.by_ref() {
+                        if ('\x40'..='\x7e').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    it.next();
+                    while let Some(nc) = it.next() {
+                        if nc == '\x07' {
+                            break;
+                        }
+                        if nc == '\x1b' && it.peek() == Some(&'\\') {
+                            it.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    it.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if c == '\n' && keep_newlines {
+            out.push('\n');
+            continue;
+        }
+        if c == '\t' && keep_newlines {
+            out.push(' ');
+            continue;
+        }
+        if c == '\r' || c.is_control() {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub fn sanitize_spreadsheet_cell(s: &str, keep_newlines: bool) -> String {
+    let cleaned = strip_ansi_and_controls(s, keep_newlines);
+    let trimmed = cleaned.trim_start_matches(' ');
+    if trimmed.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{cleaned}")
     } else {
-        s.to_string()
+        cleaned
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    let safe = sanitize_spreadsheet_cell(s, true);
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
 
@@ -2438,10 +2571,43 @@ pub fn export_events_fmt(
     path: &Path,
     fmt: ExportFormat,
 ) -> Result<usize, String> {
+    export_events_impl(store, rows, path, fmt, false)
+}
+
+pub fn export_events_exclusive(
+    store: &EventStore,
+    rows: &[usize],
+    path: &Path,
+    tab_delimited: bool,
+) -> Result<usize, String> {
+    let fmt = if tab_delimited {
+        ExportFormat::Txt
+    } else {
+        ExportFormat::from_path(path)
+    };
+    export_events_impl(store, rows, path, fmt, true)
+}
+
+fn export_events_impl(
+    store: &EventStore,
+    rows: &[usize],
+    path: &Path,
+    fmt: ExportFormat,
+    exclusive: bool,
+) -> Result<usize, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
     }
-    let mut file = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    if exclusive {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
     let head = [
         "Level",
         "Date and Time",
@@ -2456,22 +2622,24 @@ pub fn export_events_fmt(
             writeln!(file, "{}", head.join("\t")).map_err(|e| e.to_string())?;
             for &idx in rows {
                 let ev = &store.events[idx];
-                let msg = ev.message.replace('\r', "");
-                let msg_cell = if msg.contains('\n') || msg.contains('\t') {
-                    format!("\"{}\"", msg.replace('"', "\"\""))
-                } else {
-                    msg
+                let txt_cell = |val: &str| {
+                    let s = sanitize_spreadsheet_cell(val, true);
+                    if s.contains('\n') || s.contains('\t') || s.contains('"') {
+                        format!("\"{}\"", s.replace('"', "\"\""))
+                    } else {
+                        s
+                    }
                 };
                 writeln!(
                     file,
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    level_name(ev.level),
-                    format_time(ev.rt_usec),
-                    store.source(idx),
+                    txt_cell(level_name(ev.level)),
+                    txt_cell(&format_time(ev.rt_usec)),
+                    txt_cell(store.source(idx)),
                     ev.eid,
-                    category_name(ev.cat),
-                    user_name(ev.uid),
-                    msg_cell
+                    txt_cell(category_name(ev.cat)),
+                    txt_cell(&user_name(ev.uid)),
+                    txt_cell(&ev.message)
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -2543,6 +2711,7 @@ pub fn export_events_fmt(
     Ok(rows.len())
 }
 
+#[cfg(test)]
 pub fn export_events(
     store: &EventStore,
     rows: &[usize],
@@ -3123,7 +3292,7 @@ mod tests {
 
         let json_path = tmp_dir.join("out.jsonl");
         assert_eq!(export_events(&store, &[0], &json_path, false).unwrap(), 1);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(64);
         let stop = AtomicBool::new(false);
         load_saved_file(&json_path, &tx, &stop).expect("reload saved jsonl");
         let mut reloaded = Vec::new();
@@ -3188,7 +3357,7 @@ mod tests {
     fn test_saved_log_rejects_non_files_and_survives_bad_utf8() {
         let dir = env::temp_dir().join(format!("nfua-ev-chaos-saved-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(64);
         let stop = AtomicBool::new(false);
         // A directory and a missing path are refused with a message, not a hang or panic.
         assert!(load_saved_file(&dir, &tx, &stop).is_err());
@@ -3229,5 +3398,66 @@ mod tests {
         assert_eq!(unsafe { libc::poll(&mut pfd, 1, 1000) }, 1, "stop() wakes the tailer");
         assert!(pfd.revents & (libc::POLLHUP | libc::POLLIN) != 0);
         assert!(loader.stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn test_store_cap_ukrainian_apt_truncation_and_csv_sanitization() {
+        let mut st = EventStore::with_cap(3);
+        for rt in [100, 200, 300, 400] {
+            st.push_raw(RawEvent {
+                rt_usec: rt,
+                prio: 6,
+                level: INFORMATION,
+                cat: 0,
+                eid: 1,
+                uid: NO_UID,
+                pid: 1,
+                source: "src".into(),
+                unit: String::new(),
+                comm: String::new(),
+                hostname: String::new(),
+                boot_id: String::new(),
+                transport: String::new(),
+                message_id: String::new(),
+                message: format!("msg-{rt}"),
+                fields: vec![],
+            });
+        }
+        assert_eq!(st.events.len(), 3);
+        assert!(!st.events.iter().any(|e| e.rt_usec == 100));
+
+        let ua_cmd = format!("apt install /home/user/Завантаження/{}", "пакет".repeat(40));
+        assert!(ua_cmd.len() > 160);
+        let head = format_apt_cmd_head(&ua_cmd, &["Install: 1".into()]);
+        assert!(head.contains("...") && head.contains("Завантаження"));
+
+        let mut exp = EventStore::new();
+        exp.push_raw(RawEvent {
+            rt_usec: 1_764_669_627_000_000,
+            prio: 3,
+            level: ERROR,
+            cat: 0,
+            eid: 7,
+            uid: NO_UID,
+            pid: 2,
+            source: "=cmd|' /C calc'!A0".into(),
+            unit: String::new(),
+            comm: String::new(),
+            hostname: String::new(),
+            boot_id: String::new(),
+            transport: String::new(),
+            message_id: String::new(),
+            message: "\x1b[31m+1+1\x1b[0m @SUM(A1)".into(),
+            fields: vec![],
+        });
+        let p = env::temp_dir().join(format!("nfua-ev-csv-sec-{}.csv", std::process::id()));
+        let _ = fs::remove_file(&p);
+        export_events_exclusive(&exp, &[0], &p, false).unwrap();
+        let body = fs::read_to_string(&p).unwrap();
+        assert!(!body.contains('\x1b'));
+        assert!(body.contains("'=cmd|"));
+        assert!(body.contains("'+1+1 @SUM(A1)"));
+        assert!(export_events_exclusive(&exp, &[0], &p, false).is_err());
+        let _ = fs::remove_file(&p);
     }
 }

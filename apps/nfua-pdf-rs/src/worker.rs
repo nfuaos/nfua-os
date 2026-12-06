@@ -5,13 +5,15 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths;
 
 use crate::pdf::{self, PdfInfo, Pixmap};
@@ -86,8 +88,9 @@ pub struct RenderJob {
     pub generation: u64,
     pub page: u32,
     pub rotation: u8,
-    /// Resolution in hundredths of a DPI.
-    pub dpi_centi: u32,
+    /// Target unrotated pixel bounds passed to `pdftoppm -scale-to-x/-scale-to-y`.
+    pub width_px: u32,
+    pub height_px: u32,
 }
 
 struct Running {
@@ -213,6 +216,16 @@ fn finish_running(shared: &Shared, token: u64) -> Option<Running> {
     Some(st.running.swap_remove(idx))
 }
 
+/// Expected maximum raw PPM (`P6`) byte size for an explicit `-scale-to-x W -scale-to-y H` render.
+pub(crate) fn ppm_byte_cap(width_px: u32, height_px: u32) -> u64 {
+    let w = u64::from(width_px.max(1));
+    let h = u64::from(height_px.max(1));
+    w.saturating_add(1)
+        .saturating_mul(h.saturating_add(1))
+        .saturating_mul(3)
+        .saturating_add(64)
+}
+
 /// Rasterize one page through a pipe. `None` means the render was cancelled meanwhile.
 fn render_page(
     shared: &Shared,
@@ -222,9 +235,29 @@ fn render_page(
     invert: bool,
 ) -> Option<Result<Pixmap, String>> {
     let page = job.page.to_string();
+    let req_w = job.width_px.max(1);
+    let req_h = job.height_px.max(1);
+    if (req_w as f64) * (req_h as f64) > f64::from(pdf::MAX_RASTER_PX) {
+        let cancelled = finish_running(shared, token).is_some_and(|r| r.cancelled);
+        return (!cancelled).then(|| Err("Requested page raster exceeds limit".into()));
+    }
+    let sw = req_w.to_string();
+    let sh = req_h.to_string();
+    let max_ppm = ppm_byte_cap(req_w, req_h);
     let spawned = Command::new("pdftoppm")
-        .args(["-q", "-cropbox", "-f", &page, "-l", &page, "-r"])
-        .arg(format!("{}.{:02}", job.dpi_centi / 100, job.dpi_centi % 100))
+        .args([
+            "-q",
+            "-cropbox",
+            "-f",
+            &page,
+            "-l",
+            &page,
+            "-scale-to-x",
+            &sw,
+            "-scale-to-y",
+            &sh,
+            "--",
+        ])
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -247,8 +280,16 @@ fn render_page(
             }
         }
     }
-    let mut ppm = Vec::new();
-    let read_ok = stdout.is_some_and(|mut out| out.read_to_end(&mut ppm).is_ok());
+    let ppm = read_capped(stdout, max_ppm + 1);
+    let overflowed = ppm.len() as u64 > max_ppm;
+    if overflowed {
+        let mut st = lock(&shared.state);
+        if let Some(r) = st.running.iter_mut().find(|r| r.token == token) {
+            if let Some(c) = r.child.as_mut() {
+                let _ = c.kill();
+            }
+        }
+    }
 
     // The entry leaves the shared list before `wait`, so nobody can signal a reaped process.
     let mut running = finish_running(shared, token)?;
@@ -260,14 +301,18 @@ fn render_page(
     if running.cancelled {
         return None;
     }
-    let decoded = if read_ok && exit_ok {
+    let decoded = if !overflowed && exit_ok {
         pdf::parse_ppm_p6(&ppm)
     } else {
         None
     };
     drop(ppm);
     let Some(decoded) = decoded else {
-        return Some(Err(format!("Page {} could not be displayed", job.page)));
+        return Some(Err(if i18n::current_locale() == "en" {
+            format!("Page {} could not be displayed", job.page)
+        } else {
+            format!("{} {}: {}", i18n::tr("Page"), job.page, i18n::tr("Failed"))
+        }));
     };
     let mut pix = pdf::rotate_cw(decoded, job.rotation);
     if invert {
@@ -282,6 +327,9 @@ fn render_page(
 // ---------------------------------------------------------------------------
 
 fn tool_error(tool: &str, e: &std::io::Error) -> String {
+    if i18n::current_locale() != "en" {
+        return format!("{tool}: {}", i18n::tr("Failed"));
+    }
     if e.kind() == std::io::ErrorKind::NotFound {
         format!("{tool} is missing (install the poppler-utils package)")
     } else {
@@ -302,9 +350,9 @@ fn run_tool(tool: &str, args: &[&str], path: &Path, tail: &[&str]) -> Result<Str
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
     if String::from_utf8_lossy(&out.stderr).contains("Incorrect password") {
-        Err("This PDF is protected with a password".to_string())
+        Err(i18n::tr("This PDF is protected with a password").to_string())
     } else {
-        Err("This file is damaged or not a PDF".to_string())
+        Err(i18n::tr("This file is damaged or not a PDF").to_string())
     }
 }
 
@@ -312,13 +360,14 @@ fn run_tool(tool: &str, args: &[&str], path: &Path, tail: &[&str]) -> Result<Str
 pub fn load_document(path: PathBuf, doc: u64, notifier: Notifier) {
     spawn_thread("pdf-info", move || {
         let result = if path.is_dir() {
-            Err("This is a folder, not a PDF file".to_string())
+            Err(i18n::tr("This is a folder, not a PDF file").to_string())
         } else if path.is_file() {
             run_tool("pdfinfo", &["-enc", "UTF-8"], &path, &[]).and_then(|out| {
-                pdf::parse_pdfinfo(&out).ok_or_else(|| "This PDF has no readable pages".to_string())
+                pdf::parse_pdfinfo(&out)
+                    .ok_or_else(|| i18n::tr("This PDF has no readable pages").to_string())
             })
         } else {
-            Err("The file does not exist".to_string())
+            Err(i18n::tr("The file does not exist").to_string())
         };
         let info = result.as_ref().ok().cloned();
         notifier.send(UiEvent::Opened { doc, result });
@@ -345,6 +394,13 @@ pub struct Searcher {
     path: PathBuf,
     text: Arc<Mutex<Option<PageText>>>,
     latest: Arc<AtomicU64>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for Searcher {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Searcher {
@@ -355,6 +411,7 @@ impl Searcher {
             path,
             text: Arc::default(),
             latest,
+            dropped: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -364,9 +421,10 @@ impl Searcher {
         let path = self.path.clone();
         let text = Arc::clone(&self.text);
         let latest = Arc::clone(&self.latest);
+        let dropped = Arc::clone(&self.dropped);
         let notifier = notifier.clone();
         spawn_thread("pdf-search", move || {
-            let outdated = || latest.load(Ordering::SeqCst) != serial;
+            let outdated = || dropped.load(Ordering::SeqCst) || latest.load(Ordering::SeqCst) != serial;
             let mut slot = lock(&text);
             if outdated() {
                 return;
@@ -374,12 +432,13 @@ impl Searcher {
             let cached = slot.clone();
             let pages = match cached {
                 Some(p) => p,
-                None => match extract_text(&path) {
+                None => match extract_text(&path, outdated) {
                     Ok(p) => {
                         let p = Arc::new(p);
                         *slot = Some(Arc::clone(&p));
                         p
                     }
+                    Err(_) if outdated() => return,
                     Err(e) => {
                         notifier.send(UiEvent::SearchDone {
                             serial,
@@ -393,7 +452,9 @@ impl Searcher {
             if outdated() {
                 return;
             }
-            let hits = pdf::search_words(&pages, &query);
+            let Some(hits) = pdf::search_words_cancellable(&pages, &query, outdated) else {
+                return;
+            };
             notifier.send(UiEvent::SearchDone {
                 serial,
                 result: Ok(hits),
@@ -408,9 +469,9 @@ impl Searcher {
 /// memory stays bounded and the cut-off dump still parses.
 const MAX_TEXT_BYTES: u64 = 256 * 1024 * 1024;
 
-fn extract_text(path: &Path) -> Result<Vec<pdf::PageWords>, String> {
+fn extract_text(path: &Path, outdated: impl Fn() -> bool) -> Result<Vec<pdf::PageWords>, String> {
     let mut child = Command::new("pdftotext")
-        .args(["-q", "-bbox", "-cropbox", "-enc", "UTF-8"])
+        .args(["-q", "-bbox", "-cropbox", "-enc", "UTF-8", "--"])
         .arg(path)
         .arg("-")
         .stdin(Stdio::null())
@@ -418,15 +479,63 @@ fn extract_text(path: &Path) -> Result<Vec<pdf::PageWords>, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| tool_error("pdftotext", &e))?;
-    let out = read_capped(child.stdout.take(), MAX_TEXT_BYTES);
-    let truncated = out.len() as u64 >= MAX_TEXT_BYTES;
-    if truncated {
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing pdftotext stdout".to_string())?;
+    let fd = stdout.as_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 32 * 1024];
+    let mut cancelled = false;
+    let mut truncated = false;
+    loop {
+        if outdated() {
+            cancelled = true;
+            break;
+        }
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let left = (MAX_TEXT_BYTES as usize).saturating_sub(out.len());
+                if n >= left {
+                    out.extend_from_slice(&buf[..left]);
+                    truncated = true;
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe {
+                    let _ = libc::poll(&mut pfd, 1, 40);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    drop(stdout);
+    if cancelled || truncated {
         let _ = child.kill();
     }
     // Always reaped, also after a kill.
     let ok = child.wait().is_ok_and(|s| s.success());
+    if cancelled {
+        return Err("search cancelled".into());
+    }
     if !ok && !truncated {
-        return Err("The text of this file could not be read".to_string());
+        return Err(i18n::tr("The text of this file could not be read").to_string());
     }
     Ok(pdf::parse_bbox_pages(&String::from_utf8_lossy(&out)))
 }
@@ -461,7 +570,14 @@ fn run_file_dialog(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> 
     );
     if have_native {
         let mut cmd = paths::applet_command("nfua-filedialog");
-        cmd.args(["--open", "--title", "Open PDF", "--filter", "PDF documents|*.pdf;*.PDF"]);
+        let title = i18n::tr("Open PDF");
+        let filter_name = if i18n::current_locale() == "en" {
+            "PDF documents"
+        } else {
+            i18n::tr("PDF file")
+        };
+        let filter_arg = format!("{filter_name}|*.pdf;*.PDF");
+        cmd.args(["--open", "--title", title, "--filter", &filter_arg]);
         if let Some(dir) = start_dir {
             cmd.arg("--dir").arg(dir);
         }
@@ -471,19 +587,26 @@ fn run_file_dialog(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> 
     }
     let mut cmd = Command::new("zenity");
     cmd.args(zenity_args(start_dir));
-    dialog_choice(&mut cmd).ok_or_else(|| "No file dialog is available".to_string())
+    dialog_choice(&mut cmd).ok_or_else(|| i18n::tr("No file dialog is available").to_string())
 }
 
 /// Fallback dialog arguments. A folder given as `--filename` with a trailing slash makes the
 /// dialog start inside it, like the native dialog's `--dir`.
 pub fn zenity_args(start_dir: Option<&Path>) -> Vec<OsString> {
+    let title = i18n::tr("Open PDF");
+    let filter_name = if i18n::current_locale() == "en" {
+        "PDF documents"
+    } else {
+        i18n::tr("PDF file")
+    };
     let mut args: Vec<OsString> = [
-        "--file-selection",
-        "--title=Open PDF",
-        "--file-filter=PDF documents | *.pdf *.PDF",
+        "--file-selection".to_string(),
+        format!("--title={title}"),
+        format!("--file-filter={filter_name} | *.pdf *.PDF"),
     ]
+    .into_iter()
     .map(OsString::from)
-    .to_vec();
+    .collect();
     if let Some(dir) = start_dir.filter(|d| d.is_absolute()) {
         let mut arg = OsString::from("--filename=");
         arg.push(dir.as_os_str());
@@ -521,7 +644,7 @@ pub fn print_file(path: PathBuf, notifier: Notifier) {
 
 fn run_print(path: &Path) -> String {
     if paths::in_automation() || paths::in_test() {
-        return "Printing is turned off in automated sessions".to_string();
+        return i18n::tr("Printing is turned off in automated sessions").to_string();
     }
     let default_set = Command::new("lpstat")
         .arg("-d")
@@ -530,7 +653,7 @@ fn run_print(path: &Path) -> String {
         .output()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("default destination:"));
     if !default_set {
-        return "No default printer is set".to_string();
+        return i18n::tr("No default printer is set").to_string();
     }
     let mut cmd = Command::new("lp");
     cmd.arg(path)
@@ -538,8 +661,14 @@ fn run_print(path: &Path) -> String {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     match paths::spawn_reaped(&mut cmd) {
-        Ok(_) => "Sent to the default printer".to_string(),
-        Err(e) => format!("Printing failed: {e}"),
+        Ok(_) => i18n::tr("Sent to the default printer").to_string(),
+        Err(e) => {
+            if i18n::current_locale() == "en" {
+                format!("Printing failed: {e}")
+            } else {
+                format!("{} — {}: {e}", i18n::tr("Print"), i18n::tr("Failed"))
+            }
+        }
     }
 }
 
@@ -553,6 +682,13 @@ mod tests {
         assert_eq!(read_capped(Some(&b"ab"[..]), 4), b"ab");
         assert!(read_capped(None::<&[u8]>, 4).is_empty());
         assert!(read_capped(Some(std::io::repeat(7)), 1 << 16).len() == 1 << 16, "endless pipe");
+    }
+
+    #[test]
+    fn test_ppm_byte_cap_bounds_large_pages_without_overflow() {
+        assert_eq!(ppm_byte_cap(100, 200), 101 * 201 * 3 + 64);
+        assert!(ppm_byte_cap(800, 1000) < 3 * 1024 * 1024);
+        assert_eq!(ppm_byte_cap(0, 0), 2 * 2 * 3 + 64);
     }
 
     #[test]

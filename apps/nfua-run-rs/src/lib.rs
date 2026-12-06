@@ -5,7 +5,7 @@
 //! icon, desktop-themed HiDPI Xcursors, full `names.toml` / `$PATH` / `.desktop` / URL / SMB /
 //! power-safe resolver, inline autocomplete + live semantic suggestions popup + MRU dropdown popup
 //! + modal ErrorBox with `"Did you mean…?"` & `"Search NFUA OS"`, window position save/restore,
-//! and 100% CLI + Unix socket IPC compatibility.
+//!   and 100% CLI + Unix socket IPC compatibility.
 
 mod complete;
 mod config_store;
@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli;
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::modern_ui::ModernTokens;
@@ -237,7 +238,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     // Single-instance hand-over unless `--standalone` or `--shot` or `--test-sock`
     let _instance_lock: Option<InstanceLock> = if !opts.standalone && opts.shot.is_none() && opts.test_sock.is_none() {
         let msg = match &opts.initial_text {
-            Some(t) => format!("SHOW\t={t}"),
+            Some(t) => format!("SHOW\t={}", edit::single_line(t)),
             None => "SHOW\t".to_string(),
         };
         match ipc::ask(&sock_path, &msg, Duration::from_secs(3)) {
@@ -286,6 +287,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     };
 
     let scale = detect_scale_strict(Some(&conn), screen_num);
+    let mut active_locale = i18n::reload_active_locale();
     let mut theme_cache = ThemeCache::new();
     let mut pal = Palette::from_snapshot(theme_cache.snapshot(), theme::ui_style());
     let mut text_engine = match TextEngine::new(None) {
@@ -355,7 +357,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
         return 1;
     }
     let _ = conn.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0));
-    x11_util::set_window_title(&conn, win, &atoms, "Run");
+    x11_util::set_window_title(&conn, win, &atoms, i18n::tr("Run"));
     x11_util::set_wm_class(&conn, win, APP, APP);
     x11_util::set_dialog_type(&conn, win, &atoms);
     x11_util::set_wm_normal_hints_fixed(&conn, win, &atoms, target_x, target_y, pw, ph);
@@ -434,8 +436,9 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     if let Some(ref shot_path) = opts.shot {
         if opts.open_dropdown && !history.is_empty() {
             if let Ok(mut dd) = PopupWin::new(&conn, screen_num) {
-                let (dw, dh) = ui::dropdown_size(history.len(), scale, pal.ui_style);
-                let layout = MainLayout::compute(scale, pal.ui_style);
+                let layout = MainLayout::compute_for_engine(&mut text_engine, scale, pal.ui_style);
+                let (dw, dh) =
+                    ui::dropdown_size_for_width(layout.combo.w, history.len(), scale, pal.ui_style);
                 let dd_gap = if pal.is_modern() { px(4, scale) } else { 0 };
                 let dd_r = popup_card_radius(&pal, dw, dh, scale);
                 let (cx, cy) = x11_util::client_screen_pos(&conn, root, win).unwrap_or((target_x, target_y));
@@ -515,10 +518,11 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
     let mut moved_by_user = false;
     let mut frame_synced = false;
 
-    let mut layout = MainLayout::compute(scale, pal.ui_style);
+    let mut layout = MainLayout::compute_for_engine(&mut text_engine, scale, pal.ui_style);
     if opts.open_dropdown && !history.is_empty() {
         if let Some(ref mut dd) = dropdown {
-            let (dw, dh) = ui::dropdown_size(history.len(), scale, pal.ui_style);
+            let (dw, dh) =
+                ui::dropdown_size_for_width(layout.combo.w, history.len(), scale, pal.ui_style);
             let dd_gap = if pal.is_modern() { px(4, scale) } else { 0 };
             let dd_r = popup_card_radius(&pal, dw, dh, scale);
             let (cx, cy) = x11_util::client_screen_pos(&conn, root, win).unwrap_or((target_x, target_y));
@@ -562,7 +566,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
             return;
         }
         let Some(ref mut d) = dd else { return };
-        let (dw, dh) = ui::dropdown_size(history.len(), scale, pal.ui_style);
+        let (dw, dh) = ui::dropdown_size_for_width(layout.combo.w, history.len(), scale, pal.ui_style);
         let dd_gap = if pal.is_modern() { px(4, scale) } else { 0 };
         let (cx, cy) = x11_util::client_screen_pos(&conn, root, win).unwrap_or((target_x, target_y));
         let mut py = cy + layout.combo.y + layout.combo.h + dd_gap;
@@ -632,7 +636,8 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
         *sug_hover = None;
         *sug_navigated = false;
         if let Some(ref mut s) = sp {
-            let (sw, sh) = ui::suggest_size(suggestions.len(), scale, pal.ui_style);
+            let (sw, sh) =
+                ui::suggest_size_for_width(layout.combo.w, suggestions.len(), scale, pal.ui_style);
             let sug_gap = if pal.is_modern() { px(4, scale) } else { px(2, scale) };
             let (cx, cy) = x11_util::client_screen_pos(&conn, root, win).unwrap_or((target_x, target_y));
             let mut py = cy + layout.combo.y + layout.combo.h + sug_gap;
@@ -781,17 +786,23 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
             }
         }
 
-        // Live theme / ui_style / smoothing reload every 250ms
+        // Live theme / ui_style / smoothing / locale reload every 250ms
         if last_theme_check.elapsed() >= Duration::from_millis(250) {
             last_theme_check = Instant::now();
-            if theme_cache.refresh() {
+            let new_locale = i18n::reload_active_locale();
+            let locale_changed = new_locale != active_locale;
+            if locale_changed {
+                active_locale = new_locale;
+                x11_util::set_window_title(&conn, win, &atoms, i18n::tr("Run"));
+            }
+            if theme_cache.refresh() || locale_changed {
                 let prev_style = pal.ui_style;
                 pal = Palette::from_snapshot(theme_cache.snapshot(), theme_cache.ui_style());
                 text_engine.set_mode(TextMode::from(theme_cache.snapshot().font_smoothing));
                 error_icon = None;
                 need_main = true;
-                if pal.ui_style != prev_style {
-                    layout = MainLayout::compute(scale, pal.ui_style);
+                if pal.ui_style != prev_style || locale_changed {
+                    layout = MainLayout::compute_for_engine(&mut text_engine, scale, pal.ui_style);
                     if dropdown.as_ref().is_some_and(|d| d.visible) {
                         open_dropdown_fn(
                             &mut dropdown,
@@ -861,6 +872,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
 
         // Service Unix socket IPC commands
         if let Some(ref mut srv) = server {
+            let ipc_test_mode = env::var("NFUA_RUN_TEST").ok().as_deref() == Some("1");
             srv.poll_once(|line, _pid| {
                 // Standard CLI hook protocol (`STATUS`, `GET`, `SET`, `SETMANY`)
                 if let Some(reply) = cli::serve_hook(
@@ -923,9 +935,16 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     };
                 }
                 if line == "SHOW" || line.starts_with("SHOW\t") {
+                    let new_locale = i18n::reload_active_locale();
+                    if new_locale != active_locale {
+                        active_locale = new_locale;
+                        x11_util::set_window_title(&conn, win, &atoms, i18n::tr("Run"));
+                        layout = MainLayout::compute_for_engine(&mut text_engine, scale, pal.ui_style);
+                        need_main = true;
+                    }
                     if let Some(arg) = line.strip_prefix("SHOW\t") {
                         if let Some(new_txt) = arg.strip_prefix('=') {
-                            edit.set_text_selected(new_txt);
+                            edit.set_text_selected(&edit::single_line(new_txt));
                             hide_dropdown_fn(&mut dropdown);
                             hide_suggest_fn(
                                 &mut suggest_pop,
@@ -946,9 +965,15 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     running = false;
                     return Some("OK".into());
                 }
-                // Test / A-B benchmark helpers
+                // Test / A-B benchmark helpers (restricted to NFUA_RUN_TEST=1)
                 if let Some(path) = line.strip_prefix("SHOT ") {
+                    if !ipc_test_mode {
+                        return Some("ERR test mode only".into());
+                    }
                     let p = Path::new(path.trim());
+                    if fs::symlink_metadata(p).is_ok() || p.extension().and_then(|e| e.to_str()) != Some("png") {
+                        return Some("ERR invalid shot path".into());
+                    }
                     ui::render_main(
                         &mut surf,
                         &mut text_engine,
@@ -998,7 +1023,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                         ThemeMode::Dark
                     };
                     pal = Palette::from_mode(mode, &theme_cache.snapshot().accent, st);
-                    layout = MainLayout::compute(scale, pal.ui_style);
+                    layout = MainLayout::compute_for_engine(&mut text_engine, scale, pal.ui_style);
                     error_icon = None;
                     need_main = true;
                     if dropdown.as_ref().is_some_and(|d| d.visible) {
@@ -1068,7 +1093,10 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     return Some("OK".into());
                 }
                 if let Some(t) = line.strip_prefix("SET_TEXT ") {
-                    edit.set_text_selected(t);
+                    if !ipc_test_mode {
+                        return Some("ERR test mode only".into());
+                    }
+                    edit.set_text_selected(&edit::single_line(t));
                     need_main = true;
                     return Some("OK".into());
                 }
@@ -1865,10 +1893,8 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                                     edit.move_right(shift, true);
                                     need_main = true;
                                 }
-                                XK_BACKSPACE => {
-                                    if edit.delete_word_back() {
-                                        text_edited = true;
-                                    }
+                                XK_BACKSPACE if edit.delete_word_back() => {
+                                    text_edited = true;
                                 }
                                 _ => {}
                             }
@@ -2031,7 +2057,7 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
                     Err(err) => {
                         spawn_error_box(
                             &mut error_box,
-                            if q.is_empty() { "Search" } else { &q },
+                            if q.is_empty() { i18n::tr("Search") } else { &q },
                             &err,
                             Vec::new(),
                             "",
@@ -2272,8 +2298,9 @@ fn run_dialog(opts: LaunchOptions) -> i32 {
 }
 
 fn pick_file_dialog(home: &str) -> Option<String> {
+    let browse_title = format!("--title={}", i18n::tr("Browse...").trim_end_matches("..."));
     let candidates: &[(&str, &[&str])] = &[
-        ("zenity", &["--file-selection", "--title=Browse"]),
+        ("zenity", &["--file-selection", &browse_title]),
         ("kdialog", &["--getopenfilename", home]),
     ];
     for &(bin, args) in candidates {
@@ -2314,7 +2341,7 @@ fn save_composite_png(
 
     let mut rgba = vec![0u8; (total_w as usize) * (total_h as usize) * 4];
     // Fill opaque black background below main window (matches Xvfb root background)
-    for ch in rgba.chunks_exact_mut(4) {
+    for ch in rgba.as_chunks_mut::<4>().0 {
         ch[3] = 255;
     }
 
@@ -2461,7 +2488,8 @@ fn handle_do_clear_history(sock: &Path) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -2604,13 +2632,15 @@ fn __nfua_orig_main() {
         i += 1;
     }
 
-    let initial_text = explicit_text.or_else(|| {
-        if positional.is_empty() {
-            None
-        } else {
-            Some(positional.join(" "))
-        }
-    });
+    let initial_text = explicit_text
+        .or_else(|| {
+            if positional.is_empty() {
+                None
+            } else {
+                Some(positional.join(" "))
+            }
+        })
+        .map(|t| edit::single_line(&t));
 
     std::process::exit(run_dialog(LaunchOptions {
         initial_text,

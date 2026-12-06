@@ -70,7 +70,9 @@ fn parse_regdb(data: &[u8]) -> BTreeSet<String> {
         return BTreeSet::new();
     }
     data[8..]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .take_while(|e| e[2] != 0 || e[3] != 0)
         .filter_map(|e| std::str::from_utf8(&e[..2]).ok())
         .filter(|c| is_code(c))

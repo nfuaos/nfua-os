@@ -14,25 +14,31 @@ mod archive_write;
 mod dialogs_ui;
 mod dir_watch;
 mod drag_ghost;
+mod event_drain;
 mod fs_ops;
 mod icons;
+mod map_input;
 mod menu_order;
 mod netdisc;
 mod netmap;
 mod openwith;
 mod options_ui;
 mod panels_ui;
+mod quicklook;
 mod region;
 mod render;
 mod status_info;
 mod theme_pal;
 mod thumb_queue;
+mod titlebar;
 
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -40,7 +46,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use archive_fs::{ArchiveJob, ArchiveTask};
+use archive_fs::{ArchiveJob, ArchiveTask, Extracted};
 use dialogs_ui::PropertiesTarget;
 use dir_watch::DirWatcher;
 use drag_ghost::{FileDragGhost, PendingFileDrag};
@@ -55,6 +61,7 @@ use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark, MenuOutcome};
 use nfua_common_rs::dialogs::{self, ConfirmOpts};
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::paths::{self, XdgKind};
@@ -69,13 +76,13 @@ use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::x11::{workarea, Rect};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
-use nfua_common_rs::xdnd::{XdndEvent, XdndSource, XdndTarget};
+use nfua_common_rs::xdnd::{XdndSource, XdndTarget};
 use render::{ExplorerTab, InlineRename, LayoutOutput, LineEditState, Location, RenderState};
 use serde_json::{json, Map, Value};
 use theme_pal::ExplorerPalette;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    ClientMessageEvent, ConnectionExt, EventMask, PropMode, Window,
+    AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, NotifyMode, PropMode, Window,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -299,6 +306,62 @@ pub fn click_on_label(label_rects: &[(usize, i32, i32, i32, i32)], idx: usize, x
         .any(|&(i, lx, ly, lw, lh)| i == idx && rect_contains((lx, ly, lw, lh), x, y))
 }
 
+/// True when the press point lies in the file-drag region of item `idx`:
+/// - In Details view, only `[icon_x .. filename_end + pad]` inside the `Name` column;
+///   presses to the right of the filename or in `Date modified` / `Type` / `Size` return
+///   `false` so a pointer drag starts rubber-band marquee selection instead.
+/// - In all non-Details views (List, Icons, Tiles), the entire item cell is draggable.
+pub fn on_name_drag_zone(
+    view: ViewMode,
+    details_drag_rects: &[(usize, i32, i32, i32, i32)],
+    idx: usize,
+    x: i32,
+    y: i32,
+) -> bool {
+    if view != ViewMode::Details {
+        return true;
+    }
+    details_drag_rects
+        .iter()
+        .any(|&(i, dx, dy, dw, dh)| i == idx && rect_contains((dx, dy, dw, dh), x, y))
+}
+
+/// Compute the active marquee rectangle from press `origin` and pointer `cur` once
+/// movement crosses `threshold` (or keep updating an already-active marquee).
+pub fn compute_marquee_rect(
+    origin: (i32, i32),
+    cur: (i32, i32),
+    threshold: i32,
+    already_active: bool,
+) -> Option<(i32, i32, i32, i32)> {
+    let x0 = origin.0.min(cur.0);
+    let y0 = origin.1.min(cur.1);
+    let rw = (cur.0 - origin.0).abs();
+    let rh = (cur.1 - origin.1).abs();
+    if already_active || rw > threshold || rh > threshold {
+        Some((x0, y0, rw, rh))
+    } else {
+        None
+    }
+}
+
+/// Replace `selected` with every item in `item_rects` whose bounds intersect `marquee`.
+pub fn select_items_in_marquee(
+    marquee: (i32, i32, i32, i32),
+    item_rects: &[(usize, i32, i32, i32, i32)],
+    selected: &mut HashSet<usize>,
+) {
+    let (x0, y0, rw, rh) = marquee;
+    let x1 = x0 + rw.max(1);
+    let y1 = y0 + rh.max(1);
+    selected.clear();
+    for &(idx, ix, iy, iw, ih) in item_rects {
+        if ix < x1 && ix + iw > x0 && iy < y1 && iy + ih > y0 {
+            selected.insert(idx);
+        }
+    }
+}
+
 /// A slow-click rename armed at button release, started only after `due` if nothing else
 /// (another click, a key, focus loss, selection or folder change) happened meanwhile.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,7 +421,7 @@ fn commit_inline_rename(
     }
     if let (Some(member), Some((archive, _))) = (ent.archive_member.as_ref(), tab.loc.as_archive()) {
         let archive = archive.clone();
-        let job = FileJobHandle::new(JobKind::Extract, &[archive.clone()], &archive);
+        let job = FileJobHandle::new(JobKind::Extract, std::slice::from_ref(&archive), &archive);
         return match archive_write::rename_in_archive(&archive, member, &new_name, &job) {
             Ok(renamed) => {
                 tab.reload(cfg.show_hidden, cfg.folders_first);
@@ -537,7 +600,7 @@ fn key_table() -> KeyTable {
     t.insert("show_col_rating", KeySpec::bool(false, "Show Rating column in Details view"));
     t.insert(
         "folder_icons",
-        KeySpec::word("classic", &["classic", "esports"], "Folder icon set: classic or esports"),
+        KeySpec::word("esports", &["classic", "esports"], "Folder icon set: classic or esports"),
     );
     t.insert("menu_tools", KeySpec::bool(true, "Show menu customization tools"));
     t.insert(
@@ -724,7 +787,7 @@ impl ExplorerConfig {
             details_pane: get_b("details_pane", false),
             show_col_tags: get_b("show_col_tags", false),
             show_col_rating: get_b("show_col_rating", false),
-            folder_icons: get_s("folder_icons", "classic"),
+            folder_icons: get_s("folder_icons", "esports"),
             menu_tools: get_b("menu_tools", true),
             resolve_convert_menu: get_s("resolve_convert_menu", "auto"),
             native_frame: get_b("native_frame", false),
@@ -1193,27 +1256,47 @@ fn parse_target_with_drives(
     net: &[DriveInfo],
 ) -> (Location, Option<PathBuf>) {
     let trimmed = arg.trim().trim_matches('"');
+    let active_lang = i18n::active_locale();
+    let trimmed_low = trimmed.to_lowercase();
+    let eq_local = |key: MsgKey| trimmed_low == i18n::t(key).to_lowercase();
+    let eq_tr = |en: &'static str| trimmed_low == i18n::tr(en).to_lowercase();
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("my pc")
         || trimmed.eq_ignore_ascii_case("this pc")
         || trimmed.eq_ignore_ascii_case("computer")
         || trimmed.eq_ignore_ascii_case("pc")
+        || eq_local(MsgKey::ThisComputer)
+        || eq_tr("My PC")
+        || eq_tr("This PC")
     {
         return (Location::ThisPc, None);
     }
-    if trimmed.eq_ignore_ascii_case("quick access") {
+    if trimmed.eq_ignore_ascii_case("quick access")
+        || eq_tr("Quick access")
+        || (active_lang != "en" && eq_local(MsgKey::Home))
+    {
         return (Location::QuickAccess, None);
     }
     if trimmed.eq_ignore_ascii_case("recent")
         || trimmed.eq_ignore_ascii_case("recent files")
         || trimmed.starts_with("recent:")
+        || eq_tr("Recent files")
+        || (active_lang != "en" && eq_local(MsgKey::Recent))
     {
         return (Location::Recent, None);
     }
-    if trimmed.eq_ignore_ascii_case("network") || trimmed.starts_with("network:") {
+    if trimmed.eq_ignore_ascii_case("network")
+        || trimmed.starts_with("network:")
+        || eq_tr("Network")
+        || (active_lang != "en" && eq_local(MsgKey::Network))
+    {
         return (Location::Network, None);
     }
-    if trimmed.starts_with("trash:") || trimmed.eq_ignore_ascii_case("recycle bin") {
+    if trimmed.starts_with("trash:")
+        || trimmed.eq_ignore_ascii_case("recycle bin")
+        || eq_local(MsgKey::Trash)
+        || eq_tr("Recycle Bin")
+    {
         return (Location::Trash, None);
     }
     let (want_select, raw) = if let Some(rest) = trimmed.strip_prefix("select:") {
@@ -1242,9 +1325,9 @@ fn parse_target_with_drives(
         }
     } else if let Some(rest) = raw.strip_prefix("file://") {
         fs_ops::percent_decode_path(rest)
-    } else if raw.starts_with("~/") {
+    } else if let Some(rest) = raw.strip_prefix("~/") {
         paths::home_dir()
-            .join(&raw[2..])
+            .join(rest)
             .to_string_lossy()
             .into_owned()
     } else if raw == "~" {
@@ -1649,6 +1732,174 @@ fn ensure_pos_visible(tab: &mut ExplorerTab, pos: usize, cols: i32, vis_rows: i3
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickLookKeyAction {
+    Consumed { redraw: bool },
+    OpenCurrent,
+    NotHandled,
+}
+
+fn selected_pos_and_entry(tab: &ExplorerTab) -> Option<(usize, &DirEntryItem)> {
+    if let Some(anc) = tab.anchor {
+        if tab.selected.contains(&anc) {
+            if let Some(pos) = tab.filtered.iter().position(|&i| i == anc) {
+                if let Some(ent) = tab.entries.get(anc) {
+                    return Some((pos, ent));
+                }
+            }
+        }
+    }
+    for (pos, &idx) in tab.filtered.iter().enumerate() {
+        if tab.selected.contains(&idx) {
+            if let Some(ent) = tab.entries.get(idx) {
+                return Some((pos, ent));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn open_quick_look_for_tab(
+    tab: &ExplorerTab,
+    icons: &mut ExplorerIcons,
+    cache: &mut quicklook::QuickLookCache,
+    win_w: i32,
+    win_h: i32,
+    scale: f32,
+    fallback_first: bool,
+) -> Option<quicklook::QuickLookState> {
+    if tab.loc == Location::ThisPc {
+        return None;
+    }
+    let (pos, ent) = match selected_pos_and_entry(tab) {
+        Some(pair) => pair,
+        None if fallback_first => {
+            let &idx = tab.filtered.first()?;
+            (0, tab.entries.get(idx)?)
+        }
+        None => return None,
+    };
+    let (max_w, max_h) = quicklook::preview_viewport_for_window(win_w, win_h, scale);
+    Some(quicklook::QuickLookState::from_entry(
+        ent,
+        icons,
+        cache,
+        pos,
+        tab.filtered.len(),
+        max_w,
+        max_h,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_quick_look_selection(
+    ql: &mut quicklook::QuickLookState,
+    tab: &mut ExplorerTab,
+    icons: &mut ExplorerIcons,
+    cache: &mut quicklook::QuickLookCache,
+    delta: isize,
+    cols: i32,
+    vis_rows: i32,
+    max_scroll: i32,
+    win_w: i32,
+    win_h: i32,
+    scale: f32,
+) -> bool {
+    let len = tab.filtered.len();
+    if len == 0 {
+        return false;
+    }
+    let cur_pos = tab
+        .filtered
+        .iter()
+        .position(|&i| tab.entries.get(i).is_some_and(|e| e.path == ql.path))
+        .or_else(|| selected_pos_and_entry(tab).map(|(p, _)| p))
+        .unwrap_or(0);
+    let next_pos = if delta < 0 {
+        cur_pos.saturating_sub(1)
+    } else {
+        (cur_pos + 1).min(len - 1)
+    };
+    let idx = tab.filtered[next_pos];
+    tab.selected.clear();
+    tab.selected.insert(idx);
+    tab.anchor = Some(idx);
+    ensure_pos_visible(tab, next_pos, cols, vis_rows, max_scroll);
+    if let Some(ent) = tab.entries.get(idx) {
+        let (max_w, max_h) = quicklook::preview_viewport_for_window(win_w, win_h, scale);
+        *ql = quicklook::QuickLookState::from_entry(ent, icons, cache, next_pos, len, max_w, max_h);
+        return true;
+    }
+    false
+}
+
+/// Handle `Space`, `Esc`, `Up`/`Down`/`Left`/`Right`, `PageUp`/`PageDown`, `Home`/`End`, and
+/// `Enter` for the instant floating Quick-Look overlay.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_quick_look_key(
+    ql: &mut Option<quicklook::QuickLookState>,
+    ks: u32,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    tab: &mut ExplorerTab,
+    icons: &mut ExplorerIcons,
+    cache: &mut quicklook::QuickLookCache,
+    cols: i32,
+    vis_rows: i32,
+    max_scroll: i32,
+    ql_max_scroll: usize,
+    ql_page_rows: usize,
+    win_w: i32,
+    win_h: i32,
+    scale: f32,
+) -> QuickLookKeyAction {
+    if let Some(ref mut cur) = *ql {
+        if ks == 0x20 || ks == XK_ESCAPE {
+            *ql = None;
+            return QuickLookKeyAction::Consumed { redraw: true };
+        }
+        if ks == XK_RETURN || ks == XK_KP_ENTER {
+            *ql = None;
+            return QuickLookKeyAction::OpenCurrent;
+        }
+        if ks == XK_UP || ks == XK_LEFT {
+            step_quick_look_selection(cur, tab, icons, cache, -1, cols, vis_rows, max_scroll, win_w, win_h, scale);
+            return QuickLookKeyAction::Consumed { redraw: true };
+        }
+        if ks == XK_DOWN || ks == XK_RIGHT {
+            step_quick_look_selection(cur, tab, icons, cache, 1, cols, vis_rows, max_scroll, win_w, win_h, scale);
+            return QuickLookKeyAction::Consumed { redraw: true };
+        }
+        if ks == XK_PRIOR {
+            cur.scroll = cur.scroll.saturating_sub(ql_page_rows.max(4));
+            return QuickLookKeyAction::Consumed { redraw: true };
+        }
+        if ks == XK_NEXT {
+            cur.scroll = (cur.scroll + ql_page_rows.max(4)).min(ql_max_scroll);
+            return QuickLookKeyAction::Consumed { redraw: true };
+        }
+        if ks == XK_HOME {
+            cur.scroll = 0;
+            return QuickLookKeyAction::Consumed { redraw: true };
+        }
+        if ks == XK_END {
+            cur.scroll = ql_max_scroll;
+            return QuickLookKeyAction::Consumed { redraw: true };
+        }
+        return QuickLookKeyAction::Consumed { redraw: false };
+    }
+
+    if ks == 0x20 && !ctrl && !alt && !shift {
+        if let Some(opened) = open_quick_look_for_tab(tab, icons, cache, win_w, win_h, scale, false) {
+            *ql = Some(opened);
+            return QuickLookKeyAction::Consumed { redraw: true };
+        }
+        return QuickLookKeyAction::Consumed { redraw: false };
+    }
+    QuickLookKeyAction::NotHandled
+}
+
 /// Apply saved per-folder View & Sort preference (if any) when navigating into `Location::Dir`.
 fn apply_saved_folder_pref(tab: &mut ExplorerTab, folders_first: bool) {
     let Some(dir) = tab.loc.as_dir().cloned() else {
@@ -1927,33 +2178,129 @@ fn send_wm_moveresize(conn: &RustConnection, root: Window, win: Window, rx: i32,
     }
 }
 
-fn toggle_wm_maximize(conn: &RustConnection, root: Window, win: Window) {
-    let Ok(st_c) = conn.intern_atom(false, b"_NET_WM_STATE") else {
-        return;
-    };
-    let Ok(st_a) = st_c.reply() else {
-        return;
-    };
-    let Ok(mh_c) = conn.intern_atom(false, b"_NET_WM_STATE_MAXIMIZED_HORZ") else {
-        return;
-    };
-    let Ok(mh_a) = mh_c.reply() else {
-        return;
-    };
-    let Ok(mv_c) = conn.intern_atom(false, b"_NET_WM_STATE_MAXIMIZED_VERT") else {
-        return;
-    };
-    let Ok(mv_a) = mv_c.reply() else {
-        return;
-    };
-    let ev = ClientMessageEvent::new(32, win, st_a.atom, [2, mh_a.atom, mv_a.atom, 1, 0]);
-    let _ = conn.send_event(
-        false,
-        root,
-        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-        ev,
-    );
-    let _ = conn.flush();
+/// `_NET_WM_MOVERESIZE` direction for a press at `(mx, my)` in a frameless (client-side decorated)
+/// window of `w` x `h` px, or `None` when the point is not on its resize border.
+///
+/// Left, right and bottom take an outer `grip` px strip; the top only a thinner two-thirds strip
+/// so the tabs and caption buttons right below it keep their clicks. Corners reach `2 * grip` along
+/// each edge, so they are easy to hit. Directions are EWMH: 0 TL, 1 T, 2 TR, 3 R, 4 BR, 5 B, 6 BL, 7 L.
+fn frameless_resize_dir(mx: i32, my: i32, w: i32, h: i32, grip: i32) -> Option<u32> {
+    if grip <= 0 || mx < 0 || my < 0 || mx >= w || my >= h {
+        return None;
+    }
+    let top_grip = (grip * 2 / 3).max(1);
+    let reach = grip * 2;
+    let (mut left, mut right) = (mx < grip, mx >= w - grip);
+    let (mut top, mut bottom) = (my < top_grip, my >= h - grip);
+    if left || right {
+        top |= !bottom && my < reach;
+        bottom |= !top && my >= h - reach;
+    }
+    if top || bottom {
+        left |= !right && mx < reach;
+        right |= !left && mx >= w - reach;
+    }
+    match (top, bottom, left, right) {
+        (true, _, true, _) => Some(0),
+        (true, _, _, true) => Some(2),
+        (true, ..) => Some(1),
+        (_, true, true, _) => Some(6),
+        (_, true, _, true) => Some(4),
+        (_, true, ..) => Some(5),
+        (_, _, true, _) => Some(7),
+        (_, _, _, true) => Some(3),
+        _ => None,
+    }
+}
+
+/// Resize cursor for an EWMH `_NET_WM_MOVERESIZE` edge direction.
+fn resize_cursor_for_dir(dir: u32) -> CursorKind {
+    match dir {
+        0 | 4 => CursorKind::ResizeNWSE,
+        2 | 6 => CursorKind::ResizeNESW,
+        1 | 5 => CursorKind::ResizeNS,
+        _ => CursorKind::ResizeEW,
+    }
+}
+
+/// The resize border under the pointer of the main window, when it has one: frameless mode only,
+/// never while maximized (a maximized window has no free edges).
+fn frame_edge_dir(native_frame: bool, maximized: bool, mx: i32, my: i32, w: u32, h: u32, scale: f32) -> Option<u32> {
+    if native_frame || maximized {
+        return None;
+    }
+    frameless_resize_dir(mx, my, w as i32, h as i32, render::sp(6, scale))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WmStateAtoms {
+    net_wm_state: u32,
+    max_horz: u32,
+    max_vert: u32,
+}
+
+impl WmStateAtoms {
+    fn intern(conn: &RustConnection) -> Option<Self> {
+        let s = conn.intern_atom(false, b"_NET_WM_STATE").ok()?;
+        let h = conn.intern_atom(false, b"_NET_WM_STATE_MAXIMIZED_HORZ").ok()?;
+        let v = conn.intern_atom(false, b"_NET_WM_STATE_MAXIMIZED_VERT").ok()?;
+        Some(Self {
+            net_wm_state: s.reply().ok()?.atom,
+            max_horz: h.reply().ok()?.atom,
+            max_vert: v.reply().ok()?.atom,
+        })
+    }
+
+    fn query_maximized(&self, conn: &RustConnection, win: Window) -> bool {
+        let Ok(Ok(rep)) = conn
+            .get_property(false, win, self.net_wm_state, AtomEnum::ATOM, 0, 32)
+            .map(|c| c.reply())
+        else {
+            return false;
+        };
+        let Some(vals) = rep.value32() else {
+            return false;
+        };
+        let mut h = false;
+        let mut v = false;
+        for a in vals {
+            if a == self.max_horz {
+                h = true;
+            } else if a == self.max_vert {
+                v = true;
+            }
+        }
+        h && v
+    }
+
+    fn toggle_maximize(&self, conn: &RustConnection, root: Window, win: Window) {
+        let ev = ClientMessageEvent::new(
+            32,
+            win,
+            self.net_wm_state,
+            [2, self.max_horz, self.max_vert, 1, 0],
+        );
+        let _ = conn.send_event(
+            false,
+            root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        );
+        let _ = conn.flush();
+    }
+}
+
+fn toggle_wm_maximize(
+    conn: &RustConnection,
+    root: Window,
+    win: Window,
+    wm_atoms: Option<&WmStateAtoms>,
+) {
+    if let Some(atoms) = wm_atoms {
+        atoms.toggle_maximize(conn, root, win);
+    } else if let Some(atoms) = WmStateAtoms::intern(conn) {
+        atoms.toggle_maximize(conn, root, win);
+    }
 }
 
 fn iconify_window(conn: &RustConnection, root: Window, win: Window) {
@@ -2047,6 +2394,12 @@ fn open_explorer_file(
                     }
                 }
                 fs_ops::AppImageOpenPlan::PromptRunOnce(p) => {
+                    let is_en = i18n::current_locale() == "en";
+                    let heading = if is_en {
+                        format!("Run {name}?")
+                    } else {
+                        format!("{} {name}?", i18n::tr("Run"))
+                    };
                     let ok = dialogs::show_confirm_dialog(
                         conn,
                         screen_num,
@@ -2055,11 +2408,11 @@ fn open_explorer_file(
                         scale,
                         pal.light,
                         &ConfirmOpts {
-                            title: "Run AppImage",
-                            heading: &format!("Run {name}?"),
-                            body: "This AppImage is not marked executable yet. Only run AppImages from sources you trust.",
-                            confirm_label: "Run once",
-                            cancel_label: "Cancel",
+                            title: i18n::tr("Run AppImage"),
+                            heading: &heading,
+                            body: i18n::tr("This AppImage is not marked executable yet. Only run AppImages from sources you trust."),
+                            confirm_label: i18n::tr("Run once"),
+                            cancel_label: i18n::tr("Cancel"),
                             danger: false,
                         },
                         repaint_host,
@@ -2135,6 +2488,17 @@ fn open_explorer_file(
         }
         fs_ops::FileOpenKind::Normal => {
             if fs_ops::is_untrusted_desktop_file(path) {
+                let is_en = i18n::current_locale() == "en";
+                let heading = if is_en {
+                    format!("Launch '{name}'?")
+                } else {
+                    format!("{} '{name}'?", i18n::tr("Run"))
+                };
+                let body = if is_en {
+                    "This .desktop launcher is outside trusted application folders or not marked executable. Only run launchers from sources you trust."
+                } else {
+                    i18n::tr("This AppImage is not marked executable yet. Only run AppImages from sources you trust.")
+                };
                 let ok = dialogs::show_confirm_dialog(
                     conn,
                     screen_num,
@@ -2143,11 +2507,11 @@ fn open_explorer_file(
                     scale,
                     pal.light,
                     &ConfirmOpts {
-                        title: "Untrusted Application Launcher",
-                        heading: &format!("Launch '{name}'?"),
-                        body: "This .desktop launcher is outside trusted application folders or not marked executable. Only run launchers from sources you trust.",
-                        confirm_label: "Launch Anyway",
-                        cancel_label: "Cancel",
+                        title: if is_en { "Untrusted Application Launcher" } else { i18n::tr("Warning") },
+                        heading: &heading,
+                        body,
+                        confirm_label: if is_en { "Launch Anyway" } else { i18n::tr("Run") },
+                        cancel_label: i18n::tr("Cancel"),
                         danger: true,
                     },
                     repaint_host,
@@ -2172,6 +2536,46 @@ fn save_surface_png(surf: &ShmSurface, path: &Path) -> Result<(), String> {
     surf.save_png(path)
 }
 
+#[inline]
+fn repaint_front_buffer(surf: &ShmSurface, conn: &RustConnection, win: Window, gc: u32, depth: u8) {
+    let _ = surf.present_rect(conn, win, gc, depth, 0, 0, surf.width() as i32, surf.height() as i32);
+    let _ = conn.flush();
+}
+
+#[cfg(test)]
+pub(crate) static TEST_I18N_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct TestLocaleGuard {
+    prev_locale: String,
+    prev_env: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for TestLocaleGuard {
+    fn drop(&mut self) {
+        match &self.prev_env {
+            Some(v) => env::set_var("NFUA_LOCALE_FILE", v),
+            None => env::remove_var("NFUA_LOCALE_FILE"),
+        }
+        let _ = i18n::set_active_locale(&self.prev_locale);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_locale_guard(code: &str) -> TestLocaleGuard {
+    let lock = TEST_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_locale = i18n::active_locale();
+    let prev_env = env::var_os("NFUA_LOCALE_FILE");
+    i18n::set_active_locale(code).expect("valid test locale");
+    TestLocaleGuard {
+        prev_locale,
+        prev_env,
+        _lock: lock,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Properties & Up-Navigation Resolvers (100% deterministic & unit-testable)
 // ---------------------------------------------------------------------------
@@ -2179,7 +2583,7 @@ fn save_surface_png(surf: &ShmSurface, path: &Path) -> Result<(), String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolvedPropsTarget {
     SystemProps,
-    Drive(DriveInfo),
+    Drive(Box<DriveInfo>),
     Paths(Vec<PathBuf>),
     ArchiveSelected,
     None,
@@ -2215,7 +2619,7 @@ pub fn resolve_properties_target(
         if !ctx_ps.is_empty() {
             if ctx_ps.len() == 1 {
                 if let Some(drv) = fs_ops::drive_at(&ctx_ps[0], local_drives, net_drives) {
-                    return ResolvedPropsTarget::Drive(drv.clone());
+                    return ResolvedPropsTarget::Drive(Box::new(drv.clone()));
                 }
             }
             return ResolvedPropsTarget::Paths(ctx_ps.to_vec());
@@ -2229,7 +2633,7 @@ pub fn resolve_properties_target(
                 .chain(net_drives.iter())
                 .find(|d| d.key == dkey)
             {
-                return ResolvedPropsTarget::Drive(drv.clone());
+                return ResolvedPropsTarget::Drive(Box::new(drv.clone()));
             }
         }
         return ResolvedPropsTarget::SystemProps;
@@ -2238,7 +2642,7 @@ pub fn resolve_properties_target(
     if !selected_paths.is_empty() {
         if selected_paths.len() == 1 {
             if let Some(drv) = fs_ops::drive_at(&selected_paths[0], local_drives, net_drives) {
-                return ResolvedPropsTarget::Drive(drv.clone());
+                return ResolvedPropsTarget::Drive(Box::new(drv.clone()));
             }
         }
         return ResolvedPropsTarget::Paths(selected_paths.to_vec());
@@ -2247,7 +2651,7 @@ pub fn resolve_properties_target(
     // Empty-space background Properties in a directory: Drive Properties ONLY if literally at a drive root
     if let Location::Dir(d) = loc {
         if let Some(drv) = fs_ops::drive_at(d, local_drives, net_drives) {
-            return ResolvedPropsTarget::Drive(drv.clone());
+            return ResolvedPropsTarget::Drive(Box::new(drv.clone()));
         }
         return ResolvedPropsTarget::Paths(vec![d.clone()]);
     }
@@ -2328,9 +2732,20 @@ fn archive_action(id: &str) -> ArchiveAction {
         | "create_shortcut" | "shortcut_desktop" | "create_link_in" | "resolve_convert" | "convert_image"
         | "set_wallpaper" | "edit_file" | "open_with_choose" | "open_terminal_sel" | "run_in_terminal"
         | "make_executable" | "allow_run" | "pin_current" | "pin_selected" | "share_folder" | "checksums"
+        | "map_current_as_drive" | "map_selected_as_drive"
         | "send_to_start" | "send_to_phone" | "play_media_playlist" | "iso_mount" | "iso_write_usb"
         | "quick_look" => ArchiveAction::ReadOnly,
         _ => ArchiveAction::AsIs,
+    }
+}
+
+/// Folder a `Map as drive...` on the selection maps: the one selected folder or share
+/// (never an archive member, which has no real path).
+fn map_as_drive_selected_path(tab: &ExplorerTab) -> Option<PathBuf> {
+    let sel = tab.selected_entries();
+    match sel.as_slice() {
+        [e] if e.is_dir && e.archive_member.is_none() => Some(e.path.clone()),
+        _ => None,
     }
 }
 
@@ -2449,13 +2864,15 @@ fn start_archive_add(
     )))
 }
 
+type PlannedArchiveNames = (Vec<PathBuf>, Vec<String>);
+
 /// The sources to add and the name each gets, after asking `ask(source, name, existing item,
 /// conflicts left)` about every taken name. `Ok(None)`: the user cancelled.
 fn plan_archive_names(
     sources: &[PathBuf],
     existing: &HashMap<String, DirEntryItem>,
     mut ask: impl FnMut(&Path, &str, &DirEntryItem, usize) -> Option<(ConflictAction, bool)>,
-) -> Result<Option<(Vec<PathBuf>, Vec<String>)>, String> {
+) -> Result<Option<PlannedArchiveNames>, String> {
     let names: Vec<String> = sources.iter().map(|s| archive_write::plain_name(s)).collect::<Result<_, _>>()?;
     let mut left = names.iter().filter(|n| existing.contains_key(*n)).count();
     let mut taken: HashSet<String> = existing.keys().cloned().collect();
@@ -2521,11 +2938,32 @@ fn select_in_archive_views(
     }
 }
 
+fn count_noun(count: usize, one: &str, many: &'static str) -> String {
+    if i18n::current_locale() == "en" {
+        format!("{count} {one}{}", if count == 1 { "" } else { "s" })
+    } else {
+        format!("{count} {}", i18n::tr(many))
+    }
+}
+
+fn undo_redo_menu_label(key: &'static str, act: Option<&UndoAction>) -> String {
+    match act {
+        None => i18n::tr(key).into(),
+        Some(a) => {
+            let verb = if a.label() == "New item" && i18n::current_locale() != "en" {
+                i18n::tr("Create").into()
+            } else {
+                i18n::tr_dyn(a.label())
+            };
+            format!("{} {verb}", i18n::tr(key))
+        }
+    }
+}
+
 fn archive_job_note(done: &archive_fs::Extracted, what: &str) -> String {
-    let items = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
-    let mut note = format!("{what} ({})", items(done.files, "file"));
-    if done.skipped > 0 {
-        note.push_str(&format!(", {} left out", items(done.skipped, "symbolic link")));
+    let mut note = format!("{what} ({})", count_noun(done.files, "file", "Files"));
+    if done.skipped > 0 && i18n::current_locale() == "en" {
+        note.push_str(&format!(", {} left out", count_noun(done.skipped, "symbolic link", "Files")));
     }
     note
 }
@@ -2589,48 +3027,40 @@ fn build_menubar_items_ext(
     let has_archive = sel.iter().any(|e| e.is_archive);
     match tab_name {
         "File" => vec![
-            MenuItem::action("new_tab", "Open new tab").with_shortcut("Ctrl+T"),
-            MenuItem::action("new_window", "Open new window").with_shortcut("Ctrl+N"),
-            MenuItem::action("close_tab", "Close tab")
+            MenuItem::action("new_tab", i18n::tr("Open new tab")).with_shortcut("Ctrl+T"),
+            MenuItem::action("new_window", i18n::tr("Open new window")).with_shortcut("Ctrl+N"),
+            MenuItem::action("close_tab", i18n::tr("Close tab"))
                 .with_shortcut("Ctrl+W")
                 .with_enabled(tabs_len > 1),
-            MenuItem::action("open_terminal", "Open terminal here")
+            MenuItem::action("open_terminal", i18n::tr("Open terminal here"))
                 .with_icon("utilities-terminal")
                 .with_enabled(in_dir),
             MenuItem::Separator,
-            MenuItem::action("toggle_hidden", "Hidden items")
+            MenuItem::action("toggle_hidden", i18n::tr("Hidden items"))
                 .with_mark(if cfg.show_hidden { MenuMark::Check } else { MenuMark::None })
                 .with_shortcut("Ctrl+H"),
-            MenuItem::action("toggle_ext", "File name extensions")
+            MenuItem::action("toggle_ext", i18n::tr("File name extensions"))
                 .with_mark(if cfg.show_ext { MenuMark::Check } else { MenuMark::None }),
             MenuItem::Separator,
-            MenuItem::action("quit_win", "Close").with_shortcut("Alt+F4"),
+            MenuItem::action("quit_win", i18n::t(MsgKey::Close)).with_shortcut("Alt+F4"),
         ],
         "Computer" => vec![
-            MenuItem::action("props", "Properties").with_shortcut("Alt+Enter"),
+            MenuItem::action("props", i18n::t(MsgKey::Properties)).with_shortcut("Alt+Enter"),
             MenuItem::Separator,
-            MenuItem::action("map_network_drive", "Map network drive..."),
-            MenuItem::action("disconnect_network_drive", "Disconnect network drive...")
+            MenuItem::action("map_network_drive", i18n::tr("Map network drive...")),
+            MenuItem::action("disconnect_network_drive", i18n::tr("Disconnect network drive..."))
                 .with_enabled(!cfg.mapped.is_empty()),
             MenuItem::Separator,
-            MenuItem::action("open_settings", "Open Settings"),
-            MenuItem::action("system_props", "System properties"),
+            MenuItem::action("open_settings", i18n::tr("Open Settings")),
+            MenuItem::action("system_props", i18n::tr("System properties")),
             MenuItem::Separator,
-            MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+            MenuItem::action("refresh", i18n::t(MsgKey::Refresh)).with_shortcut("F5"),
         ],
         "Home" => {
-            let undo_lbl = undo
-                .done
-                .last()
-                .map(|a| format!("Undo {}", a.label()))
-                .unwrap_or_else(|| "Undo".into());
-            let redo_lbl = undo
-                .undone
-                .last()
-                .map(|a| format!("Redo {}", a.label()))
-                .unwrap_or_else(|| "Redo".into());
+            let undo_lbl = undo_redo_menu_label("Undo", undo.done.last());
+            let redo_lbl = undo_redo_menu_label("Redo", undo.undone.last());
             vec![
-                MenuItem::action("pin_current", "Pin to Quick access").with_enabled(in_dir),
+                MenuItem::action("pin_current", i18n::tr("Pin to Quick access")).with_enabled(in_dir),
                 MenuItem::Separator,
                 MenuItem::action("undo", undo_lbl)
                     .with_shortcut("Ctrl+Z")
@@ -2639,48 +3069,58 @@ fn build_menubar_items_ext(
                     .with_shortcut("Ctrl+Y")
                     .with_enabled(!undo.undone.is_empty()),
                 MenuItem::Separator,
-                MenuItem::action("copy", "Copy").with_shortcut("Ctrl+C").with_enabled(has_sel),
-                MenuItem::action("paste", "Paste")
+                MenuItem::action("copy", i18n::t(MsgKey::Copy)).with_shortcut("Ctrl+C").with_enabled(has_sel),
+                MenuItem::action("paste", i18n::t(MsgKey::Paste))
                     .with_shortcut("Ctrl+V")
                     .with_enabled((in_dir || arc_writable) && has_clip),
-                MenuItem::action("cut", "Cut")
+                MenuItem::action("cut", i18n::t(MsgKey::Cut))
                     .with_shortcut("Ctrl+X")
                     .with_enabled(has_sel && in_real_items),
-                MenuItem::action("copy_path", "Copy path").with_shortcut("Ctrl+Shift+C"),
+                MenuItem::action("copy_path", i18n::tr("Copy path")).with_shortcut("Ctrl+Shift+C"),
                 MenuItem::Separator,
-                MenuItem::action("trash", "Delete")
+                MenuItem::action("trash", i18n::t(MsgKey::Delete))
                     .with_shortcut("Del")
                     .with_enabled(has_sel && (!in_archive || arc_writable)),
-                MenuItem::action("perm_delete", "Permanently delete")
+                MenuItem::action("perm_delete", i18n::tr("Permanently delete"))
                     .with_shortcut("Shift+Del")
                     .with_danger()
                     .with_enabled(has_sel && (!in_archive || arc_writable)),
-                MenuItem::action("toggle_confirm_trash", "Show recycle confirmation")
-                    .with_mark(if cfg.confirm_trash { MenuMark::Check } else { MenuMark::None }),
-                MenuItem::action("rename", if sel.len() > 1 { "Batch rename..." } else { "Rename" })
-                    .with_shortcut("F2")
-                    .with_enabled(has_sel && (in_real_items || (arc_writable && sel.len() == 1))),
+                MenuItem::action(
+                    "toggle_confirm_trash",
+                    i18n::tr("Display delete confirmation dialog"),
+                )
+                .with_mark(if cfg.confirm_trash { MenuMark::Check } else { MenuMark::None }),
+                MenuItem::action(
+                    "rename",
+                    if sel.len() > 1 {
+                        i18n::tr("Batch rename...")
+                    } else {
+                        i18n::t(MsgKey::Rename)
+                    },
+                )
+                .with_shortcut("F2")
+                .with_enabled(has_sel && (in_real_items || (arc_writable && sel.len() == 1))),
                 MenuItem::Separator,
-                MenuItem::action("new_folder", "New folder")
+                MenuItem::action("new_folder", i18n::t(MsgKey::NewFolder))
                     .with_shortcut("Ctrl+Shift+N")
                     .with_enabled(in_dir || arc_writable),
-                MenuItem::action("new_text", "New text document").with_enabled(in_dir),
+                MenuItem::action("new_text", i18n::tr("New text document")).with_enabled(in_dir),
                 MenuItem::Separator,
-                MenuItem::action("props", "Properties").with_shortcut("Alt+Enter"),
-                MenuItem::action("select_all", "Select all").with_shortcut("Ctrl+A"),
-                MenuItem::action("select_none", "Select none"),
-                MenuItem::action("invert_sel", "Invert selection"),
+                MenuItem::action("props", i18n::t(MsgKey::Properties)).with_shortcut("Alt+Enter"),
+                MenuItem::action("select_all", i18n::t(MsgKey::SelectAll)).with_shortcut("Ctrl+A"),
+                MenuItem::action("select_none", i18n::tr("Select none")),
+                MenuItem::action("invert_sel", i18n::tr("Invert selection")),
             ]
         }
         "Share" => vec![
-            MenuItem::action("zip_sel", "Zip").with_enabled(has_sel && in_real_items),
-            MenuItem::action("targz_sel", "tar.gz archive").with_enabled(has_sel && in_real_items),
-            MenuItem::action("7z_sel", "7z archive").with_enabled(has_sel && in_real_items),
+            MenuItem::action("zip_sel", i18n::tr("Compress to ZIP")).with_enabled(has_sel && in_real_items),
+            MenuItem::action("targz_sel", i18n::tr("Compress to tar.gz")).with_enabled(has_sel && in_real_items),
+            MenuItem::action("7z_sel", i18n::tr("Compress to 7z")).with_enabled(has_sel && in_real_items),
             MenuItem::Separator,
-            MenuItem::action("extract_here", "Extract here").with_enabled(has_archive && in_real_items),
-            MenuItem::action("extract_folder", "Extract to folder").with_enabled(has_archive && in_real_items),
+            MenuItem::action("extract_here", i18n::tr("Extract here")).with_enabled(has_archive && in_real_items),
+            MenuItem::action("extract_folder", i18n::tr("Extract to folder")).with_enabled(has_archive && in_real_items),
             MenuItem::Separator,
-            MenuItem::action("copy_path", "Copy path"),
+            MenuItem::action("copy_path", i18n::tr("Copy path")),
         ],
         "View" => {
             let v_mark = |m: ViewMode| {
@@ -2699,71 +3139,71 @@ fn build_menubar_items_ext(
             };
             let in_pc = tab.loc == Location::ThisPc;
             vec![
-                MenuItem::action("toggle_nav", "Navigation pane")
+                MenuItem::action("toggle_nav", i18n::tr("Navigation pane"))
                     .with_mark(if cfg.nav_visible { MenuMark::Check } else { MenuMark::None }),
-                MenuItem::action("toggle_details_pane", "Details pane")
+                MenuItem::action("toggle_details_pane", i18n::tr("Details pane"))
                     .with_mark(if cfg.details_pane { MenuMark::Check } else { MenuMark::None })
                     .with_shortcut("Alt+P"),
-                MenuItem::action("toggle_dual_pane", "Dual pane")
+                MenuItem::action("toggle_dual_pane", i18n::tr("Dual pane"))
                     .with_mark(if dual_pane { MenuMark::Check } else { MenuMark::None })
                     .with_shortcut("F3"),
                 MenuItem::Separator,
-                MenuItem::action("view:xlarge", "Extra large icons")
+                MenuItem::action("view:xlarge", i18n::tr("Extra large icons"))
                     .with_mark(v_mark(ViewMode::ExtraLargeIcons))
                     .with_shortcut("Ctrl+Shift+1")
                     .with_enabled(!in_pc),
-                MenuItem::action("view:large", "Large icons")
+                MenuItem::action("view:large", i18n::tr("Large icons"))
                     .with_mark(v_mark(ViewMode::LargeIcons))
                     .with_shortcut("Ctrl+Shift+2")
                     .with_enabled(!in_pc),
-                MenuItem::action("view:medium", "Medium icons")
+                MenuItem::action("view:medium", i18n::tr("Medium icons"))
                     .with_mark(v_mark(ViewMode::MediumIcons))
                     .with_shortcut("Ctrl+Shift+3")
                     .with_enabled(!in_pc),
-                MenuItem::action("view:small", "Small icons")
+                MenuItem::action("view:small", i18n::tr("Small icons"))
                     .with_mark(v_mark(ViewMode::SmallIcons))
                     .with_shortcut("Ctrl+Shift+4")
                     .with_enabled(!in_pc),
-                MenuItem::action("view:list", "List")
+                MenuItem::action("view:list", i18n::tr("List"))
                     .with_mark(v_mark(ViewMode::List))
                     .with_shortcut("Ctrl+Shift+5")
                     .with_enabled(!in_pc),
-                MenuItem::action("view:details", "Details")
+                MenuItem::action("view:details", i18n::tr("Details"))
                     .with_mark(v_mark(ViewMode::Details))
                     .with_shortcut("Ctrl+Shift+6")
                     .with_enabled(!in_pc),
-                MenuItem::action("view:tiles", "Tiles")
+                MenuItem::action("view:tiles", i18n::tr("Tiles"))
                     .with_mark(v_mark(ViewMode::Tiles))
                     .with_enabled(!in_pc),
                 MenuItem::Separator,
                 MenuItem::submenu(
-                    "Sort by",
+                    i18n::t(MsgKey::SortBy),
                     vec![
-                        MenuItem::action("sort:name", "Name").with_mark(s_mark(SortBy::Name)),
-                        MenuItem::action("sort:date", "Date modified").with_mark(s_mark(SortBy::Date)),
-                        MenuItem::action("sort:type", "Type").with_mark(s_mark(SortBy::Type)),
-                        MenuItem::action("sort:size", "Size").with_mark(s_mark(SortBy::Size)),
+                        MenuItem::action("sort:name", i18n::t(MsgKey::Name)).with_mark(s_mark(SortBy::Name)),
+                        MenuItem::action("sort:date", i18n::t(MsgKey::DateModified)).with_mark(s_mark(SortBy::Date)),
+                        MenuItem::action("sort:type", i18n::tr("Type")).with_mark(s_mark(SortBy::Type)),
+                        MenuItem::action("sort:size", i18n::tr("Size")).with_mark(s_mark(SortBy::Size)),
                         MenuItem::Separator,
-                        MenuItem::action("sort:asc", "Ascending")
+                        MenuItem::action("sort:asc", i18n::tr("Ascending"))
                             .with_mark(if !tab.sort_desc { MenuMark::Radio } else { MenuMark::None }),
-                        MenuItem::action("sort:desc", "Descending")
+                        MenuItem::action("sort:desc", i18n::tr("Descending"))
                             .with_mark(if tab.sort_desc { MenuMark::Radio } else { MenuMark::None }),
                         MenuItem::Separator,
-                        MenuItem::action("toggle_folders_first", "Folders first")
+                        MenuItem::action("toggle_folders_first", i18n::tr("Folders first"))
                             .with_mark(if cfg.folders_first { MenuMark::Check } else { MenuMark::None }),
                     ],
                 ),
                 MenuItem::Separator,
-                MenuItem::action("toggle_ext", "File name extensions")
+                MenuItem::action("toggle_ext", i18n::tr("File name extensions"))
                     .with_mark(if cfg.show_ext { MenuMark::Check } else { MenuMark::None }),
-                MenuItem::action("toggle_hidden", "Hidden items")
+                MenuItem::action("toggle_hidden", i18n::tr("Hidden items"))
                     .with_mark(if cfg.show_hidden { MenuMark::Check } else { MenuMark::None })
                     .with_shortcut("Ctrl+H"),
-                MenuItem::action("toggle_folder_previews", "Folder previews")
+                MenuItem::action("toggle_folder_previews", i18n::tr("Folder previews"))
                     .with_mark(if cfg.folder_previews { MenuMark::Check } else { MenuMark::None }),
                 MenuItem::Separator,
-                MenuItem::action("open_options", "Options..."),
-                MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                MenuItem::action("open_options", i18n::tr("Options...")),
+                MenuItem::action("refresh", i18n::t(MsgKey::Refresh)).with_shortcut("F5"),
             ]
         }
         _ => Vec::new(),
@@ -2772,14 +3212,14 @@ fn build_menubar_items_ext(
 
 fn build_this_pc_bg_menu(cfg: &ExplorerConfig) -> Vec<MenuItem> {
     vec![
-        MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+        MenuItem::action("refresh", i18n::t(MsgKey::Refresh)).with_shortcut("F5"),
         MenuItem::Separator,
-        MenuItem::action("map_network_drive", "Map network drive..."),
-        MenuItem::action("disconnect_network_drive", "Disconnect network drive...")
+        MenuItem::action("map_network_drive", i18n::tr("Map network drive...")),
+        MenuItem::action("disconnect_network_drive", i18n::tr("Disconnect network drive..."))
             .with_enabled(!cfg.mapped.is_empty()),
         MenuItem::Separator,
-        MenuItem::action("open_settings", "Open Settings"),
-        MenuItem::action("system_props", "Properties").with_shortcut("Alt+Enter"),
+        MenuItem::action("open_settings", i18n::tr("Open Settings")),
+        MenuItem::action("system_props", i18n::t(MsgKey::Properties)).with_shortcut("Alt+Enter"),
     ]
 }
 
@@ -2820,75 +3260,80 @@ fn build_file_context_menu_raw(
             return (
                 None,
                 vec![
-                    MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                    MenuItem::action("refresh", i18n::t(MsgKey::Refresh)).with_shortcut("F5"),
                     MenuItem::Separator,
-                    MenuItem::action("arc_paste", "Paste")
+                    MenuItem::action("arc_paste", i18n::t(MsgKey::Paste))
                         .with_shortcut("Ctrl+V")
                         .with_icon("edit-paste")
                         .with_enabled(writable && has_clip),
-                    MenuItem::action("arc_new_folder", "New folder").with_icon("folder-new").with_enabled(writable),
+                    MenuItem::action("arc_new_folder", i18n::t(MsgKey::NewFolder)).with_icon("folder-new").with_enabled(writable),
                     MenuItem::Separator,
-                    MenuItem::action("arc_extract_all", "Extract all here..."),
+                    MenuItem::action("arc_extract_all", i18n::tr("Extract all here...")),
                     MenuItem::Separator,
-                    MenuItem::action("props", "Properties").with_icon("document-properties"),
+                    MenuItem::action("props", i18n::t(MsgKey::Properties)).with_icon("document-properties"),
                 ],
             );
         }
         let mut items = Vec::new();
         if sel.len() == 1 {
-            items.push(MenuItem::action("open", "Open").with_shortcut("Enter"));
+            items.push(MenuItem::action("open", i18n::t(MsgKey::Open)).with_shortcut("Enter"));
         }
-        items.push(MenuItem::action("arc_extract_sel", "Extract selected..."));
-        items.push(MenuItem::action("arc_extract_all", "Extract all here..."));
+        items.push(MenuItem::action("arc_extract_sel", i18n::tr("Extract selected...")));
+        items.push(MenuItem::action("arc_extract_all", i18n::tr("Extract all here...")));
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("arc_copy", "Copy").with_shortcut("Ctrl+C").with_icon("edit-copy"));
+        items.push(MenuItem::action("arc_copy", i18n::t(MsgKey::Copy)).with_shortcut("Ctrl+C").with_icon("edit-copy"));
         if sel.len() == 1 && sel[0].is_dir {
             items.push(
-                MenuItem::action("arc_paste_into", "Paste into folder")
+                MenuItem::action("arc_paste_into", i18n::tr("Paste into folder"))
                     .with_icon("edit-paste")
                     .with_enabled(writable && has_clip),
             );
         }
         items.push(MenuItem::Separator);
         items.push(
-            MenuItem::action("arc_delete", "Delete")
+            MenuItem::action("arc_delete", i18n::t(MsgKey::Delete))
                 .with_shortcut("Del")
                 .with_icon("edit-delete")
                 .with_danger()
                 .with_enabled(writable),
         );
-        items.push(MenuItem::action("rename", "Rename").with_shortcut("F2").with_enabled(writable && sel.len() == 1));
+        items.push(MenuItem::action("rename", i18n::t(MsgKey::Rename)).with_shortcut("F2").with_enabled(writable && sel.len() == 1));
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("props", "Properties").with_shortcut("Alt+Enter").with_icon("document-properties"));
+        items.push(MenuItem::action("props", i18n::t(MsgKey::Properties)).with_shortcut("Alt+Enter").with_icon("document-properties"));
         return (None, items);
     }
 
     if tab.loc == Location::Trash {
+        let empty_trash_lbl = if i18n::active_locale() == "en" {
+            "Empty Recycle Bin"
+        } else {
+            i18n::t(MsgKey::EmptyTrash)
+        };
         if sel.is_empty() {
             return (
                 None,
                 vec![
-                    MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                    MenuItem::action("refresh", i18n::t(MsgKey::Refresh)).with_shortcut("F5"),
                     MenuItem::Separator,
-                    MenuItem::action("trash_restore_all", "Restore all items")
+                    MenuItem::action("trash_restore_all", i18n::tr("Restore all items"))
                         .with_enabled(!tab.entries.is_empty()),
-                    MenuItem::action("trash_empty", "Empty Recycle Bin")
+                    MenuItem::action("trash_empty", empty_trash_lbl)
                         .with_danger()
                         .with_enabled(!tab.entries.is_empty()),
                     MenuItem::Separator,
-                    MenuItem::action("trash_props", "Properties").with_icon("document-properties"),
+                    MenuItem::action("trash_props", i18n::t(MsgKey::Properties)).with_icon("document-properties"),
                 ],
             );
         }
         return (
             None,
             vec![
-                MenuItem::action("trash_restore", "Restore"),
-                MenuItem::action("perm_delete", "Delete permanently")
+                MenuItem::action("trash_restore", i18n::t(MsgKey::Restore)),
+                MenuItem::action("perm_delete", i18n::tr("Delete permanently"))
                     .with_shortcut("Del")
                     .with_danger(),
                 MenuItem::Separator,
-                MenuItem::action("props", "Properties").with_shortcut("Alt+Enter"),
+                MenuItem::action("props", i18n::t(MsgKey::Properties)).with_shortcut("Alt+Enter"),
             ],
         );
     }
@@ -2896,59 +3341,51 @@ fn build_file_context_menu_raw(
     if sel.is_empty() {
         let cur_dir = tab.loc.as_dir();
         let is_pinned = cur_dir.is_some_and(|d| cfg.pins.contains(d));
-        let undo_lbl = undo
-            .done
-            .last()
-            .map(|a| format!("Undo {}", a.label()))
-            .unwrap_or_else(|| "Undo".into());
-        let redo_lbl = undo
-            .undone
-            .last()
-            .map(|a| format!("Redo {}", a.label()))
-            .unwrap_or_else(|| "Redo".into());
+        let undo_lbl = undo_redo_menu_label("Undo", undo.done.last());
+        let redo_lbl = undo_redo_menu_label("Redo", undo.undone.last());
 
         let mut bg = vec![
             MenuItem::submenu(
-                "View",
+                i18n::t(MsgKey::View),
                 vec![
-                    MenuItem::action("view:xlarge", "Extra large icons")
+                    MenuItem::action("view:xlarge", i18n::tr("Extra large icons"))
                         .with_mark(if tab.view == ViewMode::ExtraLargeIcons { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("view:large", "Large icons")
+                    MenuItem::action("view:large", i18n::tr("Large icons"))
                         .with_mark(if tab.view == ViewMode::LargeIcons { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("view:medium", "Medium icons")
+                    MenuItem::action("view:medium", i18n::tr("Medium icons"))
                         .with_mark(if tab.view == ViewMode::MediumIcons { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("view:small", "Small icons")
+                    MenuItem::action("view:small", i18n::tr("Small icons"))
                         .with_mark(if tab.view == ViewMode::SmallIcons { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("view:list", "List")
+                    MenuItem::action("view:list", i18n::tr("List"))
                         .with_mark(if tab.view == ViewMode::List { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("view:details", "Details")
+                    MenuItem::action("view:details", i18n::tr("Details"))
                         .with_mark(if tab.view == ViewMode::Details { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("view:tiles", "Tiles")
+                    MenuItem::action("view:tiles", i18n::tr("Tiles"))
                         .with_mark(if tab.view == ViewMode::Tiles { MenuMark::Radio } else { MenuMark::None }),
                 ],
             ),
             MenuItem::submenu(
-                "Sort by",
+                i18n::t(MsgKey::SortBy),
                 vec![
-                    MenuItem::action("sort:name", "Name")
+                    MenuItem::action("sort:name", i18n::t(MsgKey::Name))
                         .with_mark(if tab.sort == SortBy::Name { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("sort:date", "Date modified")
+                    MenuItem::action("sort:date", i18n::t(MsgKey::DateModified))
                         .with_mark(if tab.sort == SortBy::Date { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("sort:type", "Type")
+                    MenuItem::action("sort:type", i18n::tr("Type"))
                         .with_mark(if tab.sort == SortBy::Type { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("sort:size", "Size")
+                    MenuItem::action("sort:size", i18n::tr("Size"))
                         .with_mark(if tab.sort == SortBy::Size { MenuMark::Radio } else { MenuMark::None }),
                     MenuItem::Separator,
-                    MenuItem::action("sort:asc", "Ascending")
+                    MenuItem::action("sort:asc", i18n::tr("Ascending"))
                         .with_mark(if !tab.sort_desc { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("sort:desc", "Descending")
+                    MenuItem::action("sort:desc", i18n::tr("Descending"))
                         .with_mark(if tab.sort_desc { MenuMark::Radio } else { MenuMark::None }),
                     MenuItem::Separator,
-                    MenuItem::action("toggle_folders_first", "Folders first")
+                    MenuItem::action("toggle_folders_first", i18n::tr("Folders first"))
                         .with_mark(if cfg.folders_first { MenuMark::Check } else { MenuMark::None }),
                 ],
             ),
-            MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+            MenuItem::action("refresh", i18n::t(MsgKey::Refresh)).with_shortcut("F5"),
             MenuItem::Separator,
             MenuItem::action("undo", undo_lbl)
                 .with_shortcut("Ctrl+Z")
@@ -2960,32 +3397,38 @@ fn build_file_context_menu_raw(
         if cur_dir.is_some() {
             bg.push(MenuItem::Separator);
             if is_pinned {
-                bg.push(MenuItem::action("unpin_current", "Unpin from Quick access"));
+                bg.push(MenuItem::action("unpin_current", i18n::tr("Unpin from Quick access")));
             } else {
-                bg.push(MenuItem::action("pin_current", "Pin to Quick access"));
+                bg.push(MenuItem::action("pin_current", i18n::tr("Pin to Quick access")));
             }
+            bg.push(MenuItem::action("map_current_as_drive", i18n::tr("Map as drive...")));
             bg.push(MenuItem::Separator);
-            bg.push(MenuItem::action("paste", "Paste").with_shortcut("Ctrl+V").with_enabled(has_clip));
-            bg.push(MenuItem::action("paste_shortcut", "Paste shortcut").with_enabled(has_clip));
-            bg.push(MenuItem::action("open_terminal", "Open Terminal here").with_icon("utilities-terminal"));
+            bg.push(MenuItem::action("paste", i18n::t(MsgKey::Paste)).with_shortcut("Ctrl+V").with_enabled(has_clip));
+            bg.push(MenuItem::action("paste_shortcut", i18n::tr("Paste shortcut")).with_enabled(has_clip));
+            bg.push(MenuItem::action("open_terminal", i18n::tr("Open Terminal here")).with_icon("utilities-terminal"));
             bg.push(MenuItem::Separator);
+            let new_folder_sub_lbl = if i18n::active_locale() == "en" {
+                "Folder"
+            } else {
+                i18n::t(MsgKey::NewFolder)
+            };
             bg.push(MenuItem::submenu(
-                "New",
+                i18n::tr("New"),
                 vec![
-                    MenuItem::action("new_folder", "Folder").with_shortcut("Ctrl+Shift+N"),
+                    MenuItem::action("new_folder", new_folder_sub_lbl).with_shortcut("Ctrl+Shift+N"),
                     MenuItem::Separator,
-                    MenuItem::action("new_text", "Text Document"),
+                    MenuItem::action("new_text", i18n::tr("Text Document")),
                 ],
             ));
             bg.push(MenuItem::Separator);
-            bg.push(MenuItem::action("edit_menu:background", menu_order::TOOL_EDIT));
-            bg.push(MenuItem::action("arrange_menu:background", menu_order::TOOL_ARRANGE));
+            bg.push(MenuItem::action("edit_menu:background", i18n::tr(menu_order::TOOL_EDIT)));
+            bg.push(MenuItem::action("arrange_menu:background", i18n::tr(menu_order::TOOL_ARRANGE)));
             bg.push(MenuItem::Separator);
-            bg.push(MenuItem::action("props", "Properties").with_shortcut("Alt+Enter").with_icon("document-properties"));
+            bg.push(MenuItem::action("props", i18n::t(MsgKey::Properties)).with_shortcut("Alt+Enter").with_icon("document-properties"));
         } else if tab.loc == Location::Recent {
             bg.push(MenuItem::Separator);
             bg.push(
-                MenuItem::action("clear_recent", "Clear recent files")
+                MenuItem::action("clear_recent", i18n::tr("Clear recent files"))
                     .with_enabled(!tab.entries.is_empty()),
             );
         }
@@ -2994,32 +3437,35 @@ fn build_file_context_menu_raw(
 
     let first = sel[0];
     let single = sel.len() == 1;
-    let mut items = vec![MenuItem::action("open", "Open").with_shortcut("Enter")];
+    let mut items = vec![MenuItem::action("open", i18n::t(MsgKey::Open)).with_shortcut("Enter")];
     if matches!(tab.loc, Location::Search { .. } | Location::Recent) {
-        items.push(MenuItem::action("open_file_location", "Open file location"));
+        items.push(MenuItem::action("open_file_location", i18n::tr("Open file location")));
     }
     if first.is_dir {
-        items.push(MenuItem::action("open_new_tab", "Open in new tab"));
-        items.push(MenuItem::action("open_new_window", "Open in new window"));
+        items.push(MenuItem::action("open_new_tab", i18n::tr("Open in new tab")));
+        items.push(MenuItem::action("open_new_window", i18n::tr("Open in new window")));
         let all_pinned = sel.iter().filter(|e| e.is_dir).all(|e| cfg.pins.contains(&e.path));
         if all_pinned {
-            items.push(MenuItem::action("unpin_selected", "Unpin from Quick access"));
+            items.push(MenuItem::action("unpin_selected", i18n::tr("Unpin from Quick access")));
         } else {
-            items.push(MenuItem::action("pin_selected", "Pin to Quick access"));
+            items.push(MenuItem::action("pin_selected", i18n::tr("Pin to Quick access")));
         }
         if single {
-            items.push(MenuItem::action("open_terminal_sel", "Open Terminal here").with_icon("utilities-terminal"));
+            items.push(MenuItem::action("map_selected_as_drive", i18n::tr("Map as drive...")));
+        }
+        if single {
+            items.push(MenuItem::action("open_terminal_sel", i18n::tr("Open Terminal here")).with_icon("utilities-terminal"));
             if !first.is_symlink {
-                items.push(MenuItem::action("share_folder", "Give access to / Share"));
+                items.push(MenuItem::action("share_folder", i18n::tr("Give access to / Share")));
             }
         }
     } else if single {
         if first.is_image {
-            items.push(MenuItem::action("edit_file", "Edit"));
-            items.push(MenuItem::action("convert_image", "Convert / Resize image..."));
-            items.push(MenuItem::action("set_wallpaper", "Set as desktop background"));
+            items.push(MenuItem::action("edit_file", i18n::t(MsgKey::Edit)));
+            items.push(MenuItem::action("convert_image", i18n::tr("Convert / Resize image...")));
+            items.push(MenuItem::action("set_wallpaper", i18n::tr("Set as desktop background")));
         } else if fs_ops::is_text_like(&first.path) {
-            items.push(MenuItem::action("edit_file", "Edit with Notepad"));
+            items.push(MenuItem::action("edit_file", i18n::tr("Edit with Notepad")));
         }
         let ow_apps = fs_ops::discover_open_with_apps(&first.path);
         let mut ow_items: Vec<MenuItem> = ow_apps
@@ -3027,37 +3473,42 @@ fn build_file_context_menu_raw(
             .map(|(lbl, cmd)| MenuItem::action(format!("open_with:{cmd}"), lbl))
             .collect();
         ow_items.push(MenuItem::Separator);
-        ow_items.push(MenuItem::action("open_with_choose", "Choose another app..."));
-        items.push(MenuItem::submenu("Open with", ow_items));
+        ow_items.push(MenuItem::action("open_with_choose", i18n::tr("Choose another app...")));
+        items.push(MenuItem::submenu(i18n::t(MsgKey::OpenWith), ow_items));
         items.push(
-            MenuItem::action("quick_look", "Quick Look")
-                .with_shortcut("Ctrl+Space")
+            MenuItem::action("quick_look", i18n::tr("Quick Look"))
+                .with_shortcut("Space")
                 .with_icon("view-preview"),
         );
     }
 
     if single && first.is_appimage {
-        items.push(MenuItem::action("allow_run", "Allow & Run AppImage").with_icon("nfua-install"));
+        items.push(MenuItem::action("allow_run", i18n::tr("Allow & Run AppImage")).with_icon("nfua-install"));
     }
     if fs_ops::resolve_menu_enabled(&cfg.resolve_convert_menu) && sel.iter().all(|e| e.is_video) {
-        items.push(MenuItem::action("resolve_convert", "Convert for DaVinci Resolve..."));
+        items.push(MenuItem::action("resolve_convert", i18n::tr("Convert for DaVinci Resolve...")));
     }
 
     // Play media playlist (for audio/video files or a single local folder containing media)
     let has_media_sel = sel.iter().any(|e| !e.is_dir && fs_ops::is_media_file(&e.path))
         || (single && first.is_dir && fs_ops::folder_has_media(&first.path));
     if has_media_sel {
-        items.push(MenuItem::action("play_media_playlist", "Play media playlist").with_icon("media-playback-start"));
+        items.push(MenuItem::action("play_media_playlist", i18n::tr("Play media playlist")).with_icon("media-playback-start"));
     }
 
     // Archive extraction actions (matching Python explorer.py 1:1)
     if sel.iter().any(|e| e.is_archive) {
-        items.push(MenuItem::action("extract_all", "Extract All..."));
-        items.push(MenuItem::action("extract_here", "Extract here"));
+        items.push(MenuItem::action("extract_all", i18n::tr("Extract All...")));
+        items.push(MenuItem::action("extract_here", i18n::tr("Extract here")));
         let stem = if single {
-            format!("Extract to \"{}/\"", fs_ops::archive_stem(&first.name))
+            let ext_verb = if i18n::current_locale() == "en" {
+                "Extract to"
+            } else {
+                i18n::tr("Extract")
+            };
+            format!("{ext_verb} \"{}/\"", fs_ops::archive_stem(&first.name))
         } else {
-            "Extract each to its own folder".to_string()
+            i18n::tr("Extract each to its own folder").to_string()
         };
         items.push(MenuItem::action("extract_folder", stem));
     }
@@ -3065,56 +3516,56 @@ fn build_file_context_menu_raw(
     // Disk image (.iso / .img): Mount / Unmount & Write to USB...
     if single && !first.is_dir && fs_ops::is_disk_image_name(&first.name) {
         if fs_ops::image_loop_devices(&first.path).is_empty() {
-            items.push(MenuItem::action("iso_mount", "Mount").with_icon("media-optical"));
+            items.push(MenuItem::action("iso_mount", i18n::tr("Mount")).with_icon("media-optical"));
         } else {
-            items.push(MenuItem::action("iso_unmount", "Unmount").with_icon("media-optical"));
+            items.push(MenuItem::action("iso_unmount", i18n::tr("Unmount")).with_icon("media-optical"));
         }
-        items.push(MenuItem::action("iso_write_usb", "Write to USB...").with_icon("drive-removable-media"));
+        items.push(MenuItem::action("iso_write_usb", i18n::tr("Write to USB...")).with_icon("drive-removable-media"));
     }
 
     // Actions ▸ submenu (Open Terminal here, Checksums, Compress, Run executable)
     let mut act_sub = vec![
         MenuItem::action(
             if single && first.is_dir { "open_terminal_sel" } else { "open_terminal" },
-            "Open Terminal here",
+            i18n::tr("Open Terminal here"),
         )
         .with_icon("utilities-terminal"),
     ];
     if single && !first.is_dir {
-        act_sub.push(MenuItem::action("checksums", "Checksums (SHA-256 / MD5)..."));
+        act_sub.push(MenuItem::action("checksums", i18n::tr("Checksums (SHA-256 / MD5)...")));
     }
     act_sub.push(MenuItem::Separator);
-    act_sub.push(MenuItem::action("zip_sel", "Compress to ZIP"));
-    act_sub.push(MenuItem::action("targz_sel", "Compress to tar.gz"));
-    act_sub.push(MenuItem::action("7z_sel", "Compress to 7z"));
+    act_sub.push(MenuItem::action("zip_sel", i18n::tr("Compress to ZIP")));
+    act_sub.push(MenuItem::action("targz_sel", i18n::tr("Compress to tar.gz")));
+    act_sub.push(MenuItem::action("7z_sel", i18n::tr("Compress to 7z")));
     if single && !first.is_dir && fs_ops::is_shell_or_exec(&first.path) {
         act_sub.push(MenuItem::Separator);
-        act_sub.push(MenuItem::action("run_in_terminal", "Run in Terminal"));
+        act_sub.push(MenuItem::action("run_in_terminal", i18n::tr("Run in Terminal")));
         if !fs_ops::is_executable(&first.path) {
-            act_sub.push(MenuItem::action("make_executable", "Make executable"));
+            act_sub.push(MenuItem::action("make_executable", i18n::tr("Make executable")));
         }
     }
-    items.push(MenuItem::submenu("Actions", act_sub));
+    items.push(MenuItem::submenu(i18n::tr("Actions"), act_sub));
 
     items.push(MenuItem::Separator);
 
     // Send to ▸ submenu (Desktop shortcut, Documents, Downloads, Compressed ZIP, mounted USB drives)
     let home = paths::home_dir();
     let mut send_sub = vec![
-        MenuItem::action("shortcut_desktop", "Desktop (create shortcut)"),
-        MenuItem::action("send_to_start", "Start menu (pin)"),
+        MenuItem::action("shortcut_desktop", i18n::tr("Desktop (create shortcut)")),
+        MenuItem::action("send_to_start", i18n::tr("Start menu (pin)")),
         MenuItem::action(
             format!("copy_to_dir:{}", home.join("Documents").display()),
-            "Documents",
+            i18n::t(MsgKey::Documents),
         ),
         MenuItem::action(
             format!("copy_to_dir:{}", home.join("Downloads").display()),
-            "Downloads",
+            i18n::t(MsgKey::Downloads),
         ),
-        MenuItem::action("zip_sel", "Compressed (zipped) folder"),
+        MenuItem::action("zip_sel", i18n::tr("Compressed (zipped) folder")),
     ];
     if sel.iter().any(|e| !e.is_dir) && fs_ops::phonelink_available() {
-        send_sub.push(MenuItem::action("send_to_phone", "Phone"));
+        send_sub.push(MenuItem::action("send_to_phone", i18n::tr("Phone")));
     }
     let removables = fs_ops::list_removable_send_targets(local_drives);
     if !removables.is_empty() {
@@ -3126,11 +3577,11 @@ fn build_file_context_menu_raw(
             );
         }
     }
-    items.push(MenuItem::submenu("Send to", send_sub));
+    items.push(MenuItem::submenu(i18n::tr("Send to"), send_sub));
 
     // Rating ▸ submenu (Clear rating, ★ .. ★★★★★ persisted via user.nfua.rating xattr / sidecar)
     let cur_rating = if single { fs_ops::get_rating(&first.path) } else { 0 };
-    let mut rate_sub = vec![MenuItem::action("rate:0", "Clear rating").with_mark(if single && cur_rating == 0 {
+    let mut rate_sub = vec![MenuItem::action("rate:0", i18n::tr("Clear rating")).with_mark(if single && cur_rating == 0 {
         MenuMark::Radio
     } else {
         MenuMark::None
@@ -3145,57 +3596,57 @@ fn build_file_context_menu_raw(
             }),
         );
     }
-    items.push(MenuItem::submenu("Rating", rate_sub));
+    items.push(MenuItem::submenu(i18n::tr("Rating"), rate_sub));
 
     items.push(MenuItem::Separator);
 
     // Clipboard + Copy to / Move to
-    items.push(MenuItem::action("cut", "Cut").with_shortcut("Ctrl+X").with_icon("edit-cut"));
-    items.push(MenuItem::action("copy", "Copy").with_shortcut("Ctrl+C").with_icon("edit-copy"));
+    items.push(MenuItem::action("cut", i18n::t(MsgKey::Cut)).with_shortcut("Ctrl+X").with_icon("edit-cut"));
+    items.push(MenuItem::action("copy", i18n::t(MsgKey::Copy)).with_shortcut("Ctrl+C").with_icon("edit-copy"));
     if single && first.is_dir {
-        items.push(MenuItem::action("paste_into", "Paste").with_shortcut("Ctrl+V").with_enabled(has_clip));
+        items.push(MenuItem::action("paste_into", i18n::t(MsgKey::Paste)).with_shortcut("Ctrl+V").with_enabled(has_clip));
     }
     let cm_targets = fs_ops::list_copy_move_targets();
     let mut copy_to_sub: Vec<MenuItem> = cm_targets
         .iter()
-        .map(|(lbl, p)| MenuItem::action(format!("copy_to_dir:{}", p.display()), lbl.clone()))
+        .map(|(_, p)| MenuItem::action(format!("copy_to_dir:{}", p.display()), render::sidebar_pin_label(p)))
         .collect();
     copy_to_sub.push(MenuItem::Separator);
-    copy_to_sub.push(MenuItem::action("copy_to_choose", "Choose folder..."));
-    items.push(MenuItem::submenu("Copy to", copy_to_sub));
+    copy_to_sub.push(MenuItem::action("copy_to_choose", i18n::tr("Choose folder...")));
+    items.push(MenuItem::submenu(i18n::tr("Copy to"), copy_to_sub));
 
     let mut move_to_sub: Vec<MenuItem> = cm_targets
         .iter()
-        .map(|(lbl, p)| MenuItem::action(format!("move_to_dir:{}", p.display()), lbl.clone()))
+        .map(|(_, p)| MenuItem::action(format!("move_to_dir:{}", p.display()), render::sidebar_pin_label(p)))
         .collect();
     move_to_sub.push(MenuItem::Separator);
-    move_to_sub.push(MenuItem::action("move_to_choose", "Choose folder..."));
-    items.push(MenuItem::submenu("Move to", move_to_sub));
+    move_to_sub.push(MenuItem::action("move_to_choose", i18n::tr("Choose folder...")));
+    items.push(MenuItem::submenu(i18n::tr("Move to"), move_to_sub));
 
     items.push(MenuItem::Separator);
 
     // Duplicate, Link, Shortcut, Delete, Rename, Edit/Arrange menu
-    items.push(MenuItem::action("duplicate", "Duplicate").with_shortcut("Ctrl+D"));
-    items.push(MenuItem::action("create_link_in", "Create link in..."));
-    items.push(MenuItem::action("create_shortcut", "Create shortcut"));
+    items.push(MenuItem::action("duplicate", i18n::tr("Duplicate")).with_shortcut("Ctrl+D"));
+    items.push(MenuItem::action("create_link_in", i18n::tr("Create link in...")));
+    items.push(MenuItem::action("create_shortcut", i18n::tr("Create shortcut")));
     items.push(
-        MenuItem::action("trash", "Delete")
+        MenuItem::action("trash", i18n::t(MsgKey::Delete))
             .with_shortcut("Del")
             .with_icon("user-trash")
             .with_danger(),
     );
     items.push(
-        MenuItem::action("rename", if single { "Rename" } else { "Batch rename..." })
+        MenuItem::action("rename", if single { i18n::t(MsgKey::Rename) } else { i18n::tr("Batch rename...") })
             .with_shortcut("F2")
             .with_icon("edit-rename"),
     );
-    items.push(MenuItem::action("edit_menu:items", menu_order::TOOL_EDIT));
-    items.push(MenuItem::action("arrange_menu:items", menu_order::TOOL_ARRANGE));
+    items.push(MenuItem::action("edit_menu:items", i18n::tr(menu_order::TOOL_EDIT)));
+    items.push(MenuItem::action("arrange_menu:items", i18n::tr(menu_order::TOOL_ARRANGE)));
 
     items.push(MenuItem::Separator);
-    items.push(MenuItem::action("copy_path", "Copy as path").with_shortcut("Ctrl+Shift+C"));
+    items.push(MenuItem::action("copy_path", i18n::tr("Copy as path")).with_shortcut("Ctrl+Shift+C"));
     items.push(
-        MenuItem::action("props", "Properties")
+        MenuItem::action("props", i18n::t(MsgKey::Properties))
             .with_shortcut("Alt+Enter")
             .with_icon("document-properties"),
     );
@@ -3226,67 +3677,67 @@ fn build_file_context_menu_with_drives(
 fn build_drive_context_menu_raw(d: &DriveInfo, cfg: &ExplorerConfig, has_clip: bool) -> Vec<MenuItem> {
     if d.locked {
         return vec![
-            MenuItem::action("unlock_drive", "Unlock Drive...").with_shortcut("Enter"),
+            MenuItem::action("unlock_drive", i18n::tr("Unlock Drive...")).with_shortcut("Enter"),
             MenuItem::Separator,
-            MenuItem::action("drive_props", "Properties").with_shortcut("Alt+Enter"),
+            MenuItem::action("drive_props", i18n::t(MsgKey::Properties)).with_shortcut("Alt+Enter"),
         ];
     }
     let mut items = vec![
-        MenuItem::action("open_drive", "Open").with_shortcut("Enter"),
-        MenuItem::action("open_drive_tab", "Open in new tab"),
-        MenuItem::action("open_drive_window", "Open in new window"),
+        MenuItem::action("open_drive", i18n::t(MsgKey::Open)).with_shortcut("Enter"),
+        MenuItem::action("open_drive_tab", i18n::tr("Open in new tab")),
+        MenuItem::action("open_drive_window", i18n::tr("Open in new window")),
     ];
     if let Some(ref mp) = d.mount_point {
         if cfg.pins.contains(mp) {
-            items.push(MenuItem::action("unpin_drive", "Unpin from Quick access"));
+            items.push(MenuItem::action("unpin_drive", i18n::tr("Unpin from Quick access")));
         } else {
-            items.push(MenuItem::action("pin_drive", "Pin to Quick access"));
+            items.push(MenuItem::action("pin_drive", i18n::tr("Pin to Quick access")));
         }
         items.push(
-            MenuItem::action("open_drive_term", "Open Terminal here")
+            MenuItem::action("open_drive_term", i18n::tr("Open Terminal here"))
                 .with_icon("utilities-terminal")
                 .with_enabled(d.mounted),
         );
     }
     items.push(MenuItem::Separator);
     if d.mapped_target.is_some() {
-        items.push(MenuItem::action("disconnect_drive", "Disconnect"));
+        items.push(MenuItem::action("disconnect_drive", i18n::tr("Disconnect")));
     } else if !d.network && d.kind != "os" {
         if d.mounted || d.kind == "optical" {
-            items.push(MenuItem::action("eject_drive", "Eject"));
+            items.push(MenuItem::action("eject_drive", i18n::tr("Eject")));
         } else {
-            items.push(MenuItem::action("open_drive", "Mount"));
+            items.push(MenuItem::action("open_drive", i18n::tr("Mount")));
         }
     }
     if d.key != "/" && d.kind != "os" {
-        items.push(MenuItem::action("change_drive_letter", "Change drive letter..."));
+        items.push(MenuItem::action("change_drive_letter", i18n::tr("Change drive letter...")));
     }
     if d.mapped_target.is_none()
         && !d.network
         && matches!(d.kind.as_str(), "os" | "fixed" | "usb")
         && !d.dev.is_empty()
     {
-        items.push(MenuItem::action("open_diskmgmt", "Open in Disk Management"));
+        items.push(MenuItem::action("open_diskmgmt", i18n::tr("Open in Disk Management")));
     }
     if d.mount_point.is_some() {
-        items.push(MenuItem::action("paste_drive", "Paste").with_enabled(has_clip && d.mounted));
-        items.push(MenuItem::action("copy_drive_path", "Copy as path"));
+        items.push(MenuItem::action("paste_drive", i18n::t(MsgKey::Paste)).with_enabled(has_clip && d.mounted));
+        items.push(MenuItem::action("copy_drive_path", i18n::tr("Copy as path")));
     }
     items.push(MenuItem::Separator);
     if d.mapped_target.is_none() && d.mounted && d.mount_point.is_some() && !d.network {
-        items.push(MenuItem::action("disk_cleanup", "Disk Cleanup"));
+        items.push(MenuItem::action("disk_cleanup", i18n::tr("Disk Cleanup")));
     }
     if d.mapped_target.is_none() && !d.network && d.kind != "os" && !d.dev.is_empty() {
-        items.push(MenuItem::action("format_drive", "Format..."));
+        items.push(MenuItem::action("format_drive", i18n::tr("Format...")));
         if d.kind == "usb" {
-            items.push(MenuItem::action("wipe_drive", "Clean and Format...").with_danger());
+            items.push(MenuItem::action("wipe_drive", i18n::tr("Clean and Format...")).with_danger());
         }
     }
     items.push(MenuItem::Separator);
-    items.push(MenuItem::action("arrange_menu:drive", menu_order::TOOL_ARRANGE));
+    items.push(MenuItem::action("arrange_menu:drive", i18n::tr(menu_order::TOOL_ARRANGE)));
     items.push(MenuItem::Separator);
     items.push(
-        MenuItem::action("drive_props", "Properties")
+        MenuItem::action("drive_props", i18n::t(MsgKey::Properties))
             .with_shortcut("Alt+Enter")
             .with_icon("document-properties"),
     );
@@ -3315,58 +3766,63 @@ fn build_drive_context_menu_opts(
 fn build_sidebar_pin_menu(idx: usize, pin: &Path, pins_len: usize, has_clip: bool) -> Vec<MenuItem> {
     let p = pin.display().to_string();
     vec![
-        MenuItem::action(format!("goto_pin:{idx}"), "Open").with_shortcut("Enter"),
-        MenuItem::action(format!("nav_new_tab:{p}"), "Open in new tab"),
-        MenuItem::action(format!("nav_new_win:{p}"), "Open in new window"),
+        MenuItem::action(format!("goto_pin:{idx}"), i18n::t(MsgKey::Open)).with_shortcut("Enter"),
+        MenuItem::action(format!("nav_new_tab:{p}"), i18n::tr("Open in new tab")),
+        MenuItem::action(format!("nav_new_win:{p}"), i18n::tr("Open in new window")),
         MenuItem::Separator,
-        MenuItem::action(format!("unpin_idx:{idx}"), "Unpin from Quick access"),
-        MenuItem::action(format!("move_pin_up:{idx}"), "Move up").with_enabled(idx > 0),
-        MenuItem::action(format!("move_pin_down:{idx}"), "Move down").with_enabled(idx + 1 < pins_len),
-        MenuItem::action(format!("nav_term:{p}"), "Open Terminal here").with_icon("utilities-terminal"),
+        MenuItem::action(format!("unpin_idx:{idx}"), i18n::tr("Unpin from Quick access")),
+        MenuItem::action(format!("move_pin_up:{idx}"), i18n::tr("Move up")).with_enabled(idx > 0),
+        MenuItem::action(format!("move_pin_down:{idx}"), i18n::tr("Move down")).with_enabled(idx + 1 < pins_len),
+        MenuItem::action(format!("nav_term:{p}"), i18n::tr("Open Terminal here")).with_icon("utilities-terminal"),
         MenuItem::Separator,
-        MenuItem::action(format!("nav_paste:{p}"), "Paste").with_enabled(has_clip),
-        MenuItem::action(format!("nav_copy_path:{p}"), "Copy as path"),
+        MenuItem::action(format!("nav_paste:{p}"), i18n::t(MsgKey::Paste)).with_enabled(has_clip),
+        MenuItem::action(format!("nav_copy_path:{p}"), i18n::tr("Copy as path")),
         MenuItem::Separator,
-        MenuItem::action(format!("nav_props:{p}"), "Properties").with_shortcut("Alt+Enter"),
+        MenuItem::action(format!("nav_props:{p}"), i18n::t(MsgKey::Properties)).with_shortcut("Alt+Enter"),
     ]
 }
 
 fn build_sidebar_special_menu(kind: &str, cfg: &ExplorerConfig, cur_dir: Option<&PathBuf>) -> Vec<MenuItem> {
     let mut items = vec![
-        MenuItem::action(format!("nav_open_special:{kind}"), "Open"),
-        MenuItem::action(format!("nav_tab_special:{kind}"), "Open in new tab"),
-        MenuItem::action(format!("nav_win_special:{kind}"), "Open in new window"),
+        MenuItem::action(format!("nav_open_special:{kind}"), i18n::t(MsgKey::Open)),
+        MenuItem::action(format!("nav_tab_special:{kind}"), i18n::tr("Open in new tab")),
+        MenuItem::action(format!("nav_win_special:{kind}"), i18n::tr("Open in new window")),
     ];
     match kind {
         "qa" => {
             if let Some(cur) = cur_dir {
                 items.push(MenuItem::Separator);
                 if cfg.pins.contains(cur) {
-                    items.push(MenuItem::action("unpin_current", "Unpin current folder"));
+                    items.push(MenuItem::action("unpin_current", i18n::tr("Unpin current folder")));
                 } else {
-                    items.push(MenuItem::action("pin_current", "Pin current folder"));
+                    items.push(MenuItem::action("pin_current", i18n::tr("Pin current folder")));
                 }
             }
         }
         "pc" => {
             items.push(MenuItem::Separator);
-            items.push(MenuItem::action("refresh", "Refresh").with_shortcut("F5"));
+            items.push(MenuItem::action("refresh", i18n::t(MsgKey::Refresh)).with_shortcut("F5"));
             items.push(MenuItem::Separator);
-            items.push(MenuItem::action("map_network_drive", "Map network drive..."));
+            items.push(MenuItem::action("map_network_drive", i18n::tr("Map network drive...")));
             items.push(
-                MenuItem::action("disconnect_network_drive", "Disconnect network drive...")
+                MenuItem::action("disconnect_network_drive", i18n::tr("Disconnect network drive..."))
                     .with_enabled(!cfg.mapped.is_empty()),
             );
             items.push(MenuItem::Separator);
-            items.push(MenuItem::action("open_diskmgmt_any", "Open in Disk Management"));
-            items.push(MenuItem::action("open_settings", "Open Settings"));
-            items.push(MenuItem::action("system_props", "Properties"));
+            items.push(MenuItem::action("open_diskmgmt_any", i18n::tr("Open in Disk Management")));
+            items.push(MenuItem::action("open_settings", i18n::tr("Open Settings")));
+            items.push(MenuItem::action("system_props", i18n::t(MsgKey::Properties)));
         }
         "trash" => {
+            let empty_trash_lbl = if i18n::active_locale() == "en" {
+                "Empty Recycle Bin"
+            } else {
+                i18n::t(MsgKey::EmptyTrash)
+            };
             items.push(MenuItem::Separator);
-            items.push(MenuItem::action("trash_empty", "Empty Recycle Bin").with_danger());
+            items.push(MenuItem::action("trash_empty", empty_trash_lbl).with_danger());
             items.push(MenuItem::Separator);
-            items.push(MenuItem::action("trash_props", "Properties").with_icon("document-properties"));
+            items.push(MenuItem::action("trash_props", i18n::t(MsgKey::Properties)).with_icon("document-properties"));
         }
         _ => {}
     }
@@ -3375,14 +3831,14 @@ fn build_sidebar_special_menu(kind: &str, cfg: &ExplorerConfig, cur_dir: Option<
 
 fn build_column_header_menu(cfg: &ExplorerConfig) -> Vec<MenuItem> {
     vec![
-        MenuItem::action("col_noop_name", "Name").with_mark(MenuMark::Check).with_enabled(false),
-        MenuItem::action("col_noop_date", "Date modified").with_mark(MenuMark::Check).with_enabled(false),
-        MenuItem::action("col_noop_type", "Type").with_mark(MenuMark::Check).with_enabled(false),
-        MenuItem::action("col_noop_size", "Size").with_mark(MenuMark::Check).with_enabled(false),
+        MenuItem::action("col_noop_name", i18n::t(MsgKey::Name)).with_mark(MenuMark::Check).with_enabled(false),
+        MenuItem::action("col_noop_date", i18n::t(MsgKey::DateModified)).with_mark(MenuMark::Check).with_enabled(false),
+        MenuItem::action("col_noop_type", i18n::tr("Type")).with_mark(MenuMark::Check).with_enabled(false),
+        MenuItem::action("col_noop_size", i18n::tr("Size")).with_mark(MenuMark::Check).with_enabled(false),
         MenuItem::Separator,
-        MenuItem::action("toggle_col_tags", "Tags")
+        MenuItem::action("toggle_col_tags", i18n::tr("Tags"))
             .with_mark(if cfg.show_col_tags { MenuMark::Check } else { MenuMark::None }),
-        MenuItem::action("toggle_col_rating", "Rating")
+        MenuItem::action("toggle_col_rating", i18n::tr("Rating"))
             .with_mark(if cfg.show_col_rating { MenuMark::Check } else { MenuMark::None }),
     ]
 }
@@ -3392,7 +3848,8 @@ fn build_column_header_menu(cfg: &ExplorerConfig) -> Vec<MenuItem> {
 // ---------------------------------------------------------------------------
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::Termination::report(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3443,6 +3900,7 @@ fn has_cross_folder_conflicts(sources: &[PathBuf], dest: &Path) -> bool {
 }
 
 fn open_copy_job_ui() -> Option<(RustConnection, usize, TextEngine, ExplorerPalette, f32)> {
+    let _ = i18n::reload_active_locale();
     let (conn, screen_num) = RustConnection::connect(None).ok()?;
     let scale = detect_scale_strict(Some(&conn), screen_num);
     let mut text = TextEngine::new(None)?;
@@ -3566,8 +4024,8 @@ pub fn run_copy_job_cli(cli: &CopyJobCli, interactive: bool) -> Result<(), Vec<S
                     text,
                     pal,
                     *scale,
-                    "File Operation Error",
-                    "One or more items could not be processed:",
+                    i18n::tr("File Operation Error"),
+                    i18n::tr("One or more items could not be processed:"),
                     &errs,
                     &mut noop,
                 );
@@ -3590,6 +4048,7 @@ fn startup_action_for(args: &[String]) -> Option<&'static str> {
 
 fn __nfua_orig_main() {
     install_signals();
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     let sock = socket_path();
     let keys = key_table();
@@ -3777,6 +4236,7 @@ fn __nfua_orig_main() {
     };
     apply_fonts(&mut text);
 
+    let _ = i18n::reload_active_locale();
     let mut pal = ExplorerPalette::live();
     let mut frames = theme_pal::read_frames_settings();
     let mut icons = ExplorerIcons::new(&cfg.folder_icons);
@@ -3804,7 +4264,7 @@ fn __nfua_orig_main() {
         .as_ref()
         .and_then(|s| s.load("main", scale))
         .unwrap_or_else(|| SavedGeom::new(120, 80, default_w, default_h, false, scale));
-    let (wx, wy, ww, wh) = window_geom::clamp_to_workarea(
+    let (wx, wy, ww, wh) = window_geom::clamp_client_to_workarea(
         &conn,
         screen_num,
         saved.x,
@@ -3827,6 +4287,7 @@ fn __nfua_orig_main() {
         None,
         EventMask::EXPOSURE
             | EventMask::STRUCTURE_NOTIFY
+            | EventMask::PROPERTY_CHANGE
             | EventMask::KEY_PRESS
             | EventMask::BUTTON_PRESS
             | EventMask::BUTTON_RELEASE
@@ -3855,10 +4316,11 @@ fn __nfua_orig_main() {
     let _ = xdnd.advertise(&conn, win);
     let mut xdnd_source = XdndSource::new(&conn).expect("XdndSource");
 
-    // Watch shell theme.json and fonts.json for live reload + active folder inotify watcher
+    // Watch shell theme.json, fonts.json, and locale.json for live reload + active folder inotify watcher
     let mut watcher = FileWatcher::new(&[
         paths::shell_file("theme.json"),
         paths::shell_file("fonts.json"),
+        i18n::locale_file(),
     ])
     .ok();
     let mut dir_watcher = DirWatcher::new().ok();
@@ -3955,6 +4417,11 @@ fn __nfua_orig_main() {
     // UI interactive state
     let mut cur_w = ww;
     let mut cur_h = wh;
+    // Cached `_NET_WM_STATE` maximize state updated on `PropertyNotify` (zero per-frame round-trips).
+    let wm_atoms = WmStateAtoms::intern(&conn);
+    let mut win_maximized = wm_atoms
+        .as_ref()
+        .is_some_and(|a| a.query_maximized(&conn, win));
     let mut visible = !is_daemon;
     let mut active_window = true;
     let mut hover_id: Option<String> = None;
@@ -3995,12 +4462,22 @@ fn __nfua_orig_main() {
     let mut rubber_origin: Option<(i32, i32)> = None;
     let mut rubber_band: Option<(i32, i32, i32, i32)> = None;
     let mut file_drag: Option<PendingFileDrag> = None;
+    let mut archive_stage: Option<ArchiveDragStage> = None;
+    let (stage_wake_rx, stage_wake_tx) = UnixStream::pair().expect("archive drag wake pipe");
+    let _ = stage_wake_rx.set_nonblocking(true);
+    let _ = stage_wake_tx.set_nonblocking(true);
     let mut drag_ghost = FileDragGhost::new();
     let mut last_click: Option<(String, Instant)> = None;
+    // Frameless caption: drag-to-move armed on press, double-click toggles maximize.
+    let mut caption = titlebar::CaptionState::default();
     let mut focus_gained_at: Option<Instant> = None;
     let mut pending_slow_rename: Option<PendingSlowRename> = None;
+    let mut quick_look: Option<quicklook::QuickLookState> = None;
+    let mut quick_look_cache = quicklook::QuickLookCache::default();
+    let mut ql_sb_grab: Option<i32> = None;
 
     let mut surf = ShmSurface::new(&conn);
+    surf.enable_double_buffer(&conn);
     let mut layout = LayoutOutput::default();
 
     let mut need_redraw = visible;
@@ -4008,7 +4485,8 @@ fn __nfua_orig_main() {
 
     // Paint initial frame BEFORE map_window (zero flash!)
     if visible {
-        surf.ensure_size(&conn, cur_w as u32, cur_h as u32);
+        surf.ensure_size(&conn, cur_w, cur_h);
+        let _ = surf.sync_before_draw(&conn);
         let st = RenderState {
             tabs: &tabs,
             active_tab,
@@ -4021,7 +4499,7 @@ fn __nfua_orig_main() {
             nav_scroll,
             col_widths_log: cfg.col_widths,
             native_frame: cfg.native_frame,
-            maximized: false,
+            maximized: win_maximized,
             active_window,
             frames: &frames,
             hover_id: hover_id.as_deref(),
@@ -4052,11 +4530,12 @@ fn __nfua_orig_main() {
             secondary_tab: secondary_tab.as_ref(),
             active_pane,
             ntfs_banner: None,
+            quick_look: quick_look.as_ref(),
         };
         layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
-        let _ = surf.present(&conn, win, gc, depth);
+        let _ = surf.present_async(&conn, win, gc, depth);
         let _ = conn.map_window(win);
-        let _ = surf.present(&conn, win, gc, depth);
+        let _ = surf.present_and_swap(&conn, win, gc, depth);
         let _ = conn.flush();
         mapped = true;
         need_redraw = false;
@@ -4069,9 +4548,14 @@ fn __nfua_orig_main() {
     let mut pending_menu_open: Option<(usize, i32, i32)> = None;
     let mut pending_ctx_menu: Option<PendingCtxMenu> = None;
     let mut pending_drive_ctx: Option<DriveInfo> = None;
+    // Folder text the next `Map Network Drive` dialog starts with (`Map as drive...`)
+    let mut map_prefill: Option<String> = None;
     let mut pending_ctx_paths: Option<Vec<PathBuf>> = None;
     let mut pending_ctx_default_keys: Vec<String> = Vec::new();
     let mut pending_ipc_props: Option<Vec<PathBuf>> = None;
+
+    // Event taken off the X11 queue right before sleeping; handled first on the next pass.
+    let mut carry_ev: Option<Event> = None;
 
     // Main Event Loop (poll on X11 fd + IPC fd + inotify fds)
     while !STOP.load(Ordering::SeqCst) {
@@ -4097,6 +4581,68 @@ fn __nfua_orig_main() {
         // Poll async see-through folder & media thumbnail workers (non-blocking)
         if icons.poll_folder_thumbs() {
             need_redraw = true;
+        }
+
+        // Drain async archive drag-out wake pipe & complete activation off the pointer-grab thread
+        let mut wake_buf = [0u8; 64];
+        while (&stage_wake_rx).read(&mut wake_buf).unwrap_or(0) > 0 {}
+        if let Some(res) = archive_stage.as_ref().and_then(|st| st.rx.try_recv().ok()) {
+            let st = archive_stage.take().expect("checked above");
+            match res {
+                Ok(done) if !done.top.is_empty() => {
+                    if let Some(ref mut drag) = file_drag {
+                        if drag.staging {
+                            drag.paths = done.top;
+                            drag.staged = true;
+                            drag.staging = false;
+                            let drag_ctx = FileDragCtx {
+                                screen_num,
+                                root,
+                                depth,
+                                cur_w,
+                                cur_h,
+                                text: &mut text,
+                                icons: &mut icons,
+                                pal: &pal,
+                                file_drag: &mut file_drag,
+                                archive_stage: &mut archive_stage,
+                                stage_wake_tx: &stage_wake_tx,
+                                drag_ghost: &mut drag_ghost,
+                                xdnd_source: &mut xdnd_source,
+                            };
+                            if let Some(ref mut drag_mut) = *drag_ctx.file_drag {
+                                begin_active_file_drag(
+                                    &conn,
+                                    win,
+                                    &mut cursors,
+                                    scale,
+                                    drag_mut,
+                                    drag_ctx.screen_num,
+                                    drag_ctx.depth,
+                                    drag_ctx.text,
+                                    drag_ctx.icons,
+                                    drag_ctx.pal,
+                                    drag_ctx.drag_ghost,
+                                    drag_ctx.xdnd_source,
+                                    st.last_rx,
+                                    st.last_ry,
+                                    st.last_mtime,
+                                );
+                            }
+                            need_redraw = true;
+                        }
+                    }
+                }
+                res => {
+                    let why = res
+                        .err()
+                        .unwrap_or_else(|| "Nothing could be taken out of the archive".into());
+                    status_notice = Some((why, Instant::now()));
+                    file_drag = None;
+                    cursors.set(&conn, win, CursorKind::Arrow);
+                    need_redraw = true;
+                }
+            }
         }
 
         // Poll background deep-search results (non-blocking, monotonic search_gen)
@@ -4141,6 +4687,11 @@ fn __nfua_orig_main() {
         // Archives that were still being read when they were opened
         for t in tabs.iter_mut().chain(secondary_tab.as_mut()) {
             need_redraw |= t.poll_archive(cfg.show_hidden, cfg.folders_first);
+        }
+        if let Some(ref mut ql) = quick_look {
+            if ql.poll_pending_archive() {
+                need_redraw = true;
+            }
         }
 
         // Finished extractions from inside archives
@@ -4215,8 +4766,7 @@ fn __nfua_orig_main() {
                         let (file, member) = (&done.top[0], &job.members[0]);
                         if !archive_fs::is_browsable_archive(file) {
                             let mut repaint_arc = || {
-                                let _ = surf.present(&conn, win, gc, depth);
-                                let _ = conn.flush();
+                                repaint_front_buffer(&surf, &conn, win, gc, depth);
                             };
                             open_explorer_file(
                                 file,
@@ -4382,8 +4932,7 @@ fn __nfua_orig_main() {
         for (kind, srcs, dest, err) in busy_retry_jobs {
             if let Some(first_src) = srcs.first() {
                 let mut repaint_host = || {
-                    let _ = surf.present(&conn, win, gc, depth);
-                    let _ = conn.flush();
+                    repaint_front_buffer(&surf, &conn, win, gc, depth);
                 };
                 if panels_ui::show_busy_unlocker_dialog(
                     &conn,
@@ -4474,8 +5023,7 @@ fn __nfua_orig_main() {
                 ));
                 if visible && !fs_ops::is_automated_session() {
                     let mut repaint_host = || {
-                        let _ = surf.present(&conn, win, gc, depth);
-                        let _ = conn.flush();
+                        repaint_front_buffer(&surf, &conn, win, gc, depth);
                     };
                     dialogs_ui::show_error_dialog(
                         &conn,
@@ -4484,8 +5032,8 @@ fn __nfua_orig_main() {
                         &mut text,
                         &pal,
                         scale,
-                        "File Operation Error",
-                        "One or more items could not be processed:",
+                        i18n::tr("File Operation Error"),
+                        i18n::tr("One or more items could not be processed:"),
                         &collected_job_errors,
                         &mut repaint_host,
                     );
@@ -4498,8 +5046,7 @@ fn __nfua_orig_main() {
         if let Some(ipc_ps) = pending_ipc_props.take() {
             if !ipc_ps.is_empty() {
                 let mut repaint_host = || {
-                    let _ = surf.present(&conn, win, gc, depth);
-                    let _ = conn.flush();
+                    repaint_front_buffer(&surf, &conn, win, gc, depth);
                 };
                 let out = dialogs_ui::show_properties_dialog(
                     &conn,
@@ -4545,13 +5092,19 @@ fn __nfua_orig_main() {
             }
         }
 
-        // Check inotify theme/fonts changes
+        // Check inotify theme/fonts/locale changes
         if let Some(ref mut fw) = watcher {
             let evs = fw.drain_changes();
             if !evs.is_empty() {
+                let _ = i18n::reload_active_locale();
                 pal = ExplorerPalette::live();
                 frames = theme_pal::read_frames_settings();
                 apply_fonts(&mut text);
+                window_geom::set_window_title(
+                    &conn,
+                    win,
+                    &tabs[active_tab].loc.title_with_drives(&local_drives, &net_drives),
+                );
                 need_redraw = true;
             }
         }
@@ -4572,6 +5125,9 @@ fn __nfua_orig_main() {
                 }
                 if trimmed == "HIDE" {
                     visible = false;
+                    quick_look = None;
+                    quick_look_cache.clear();
+                    ql_sb_grab = None;
                     let _ = conn.unmap_window(win);
                     surf.release(&conn);
                     icons.clear_caches();
@@ -4596,8 +5152,9 @@ fn __nfua_orig_main() {
                         "entries": t.entries.len(),
                         "filtered": t.filtered.len(),
                         "selection_count": sel.len(),
+                        "quick_look_open": quick_look.is_some(),
                         "last_load_ms": t.last_load_ms,
-                        "shm_bytes": if visible { (surf.width() as u64) * (surf.height() as u64) * 4 } else { 0 },
+                        "shm_bytes": if visible { (surf.width() as u64) * (surf.height() as u64) * 4 * if surf.is_double_buffered() { 2 } else { 1 } } else { 0 },
                         "theme": if pal.light { "light" } else { "dark" },
                         "windows": [{
                             "id": win,
@@ -4697,6 +5254,8 @@ fn __nfua_orig_main() {
                 if let Some(rest) = trimmed.strip_prefix("OPEN\t").or_else(|| trimmed.strip_prefix("OPEN ")) {
                     pending_ctx_paths = None;
                     pending_drive_ctx = None;
+                    quick_look = None;
+                    ql_sb_grab = None;
                     if rest.trim().is_empty() && visible {
                         // Already visible and asked to open with no specific path: stay on current folder and focus!
                         window_geom::raise_and_activate(&conn, root, win);
@@ -4724,7 +5283,7 @@ fn __nfua_orig_main() {
                 }
                 if let Some(rest) = trimmed.strip_prefix("PROPS\t") {
                     let ps: Vec<PathBuf> = rest
-                        .split(|c| c == '\x1f' || c == '\t')
+                        .split(['\x1f', '\t'])
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(|s| {
@@ -4804,6 +5363,7 @@ fn __nfua_orig_main() {
                         }
                     }
                     surf.ensure_size(&conn, cur_w, cur_h);
+                    let _ = surf.sync_before_draw(&conn);
                     let st = RenderState {
                         tabs: &tabs,
                         active_tab,
@@ -4847,9 +5407,14 @@ fn __nfua_orig_main() {
                         secondary_tab: secondary_tab.as_ref(),
                         active_pane,
                         ntfs_banner: None,
+                        quick_look: quick_look.as_ref(),
                     };
                     layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
-                    return Some(match save_surface_png(&surf, &out_p) {
+                    let shot_res = save_surface_png(&surf, &out_p);
+                    if visible && mapped {
+                        let _ = surf.present_and_swap(&conn, win, gc, depth);
+                    }
+                    return Some(match shot_res {
                         Ok(()) => "OK".to_string(),
                         Err(e) => format!("ERR {e}"),
                     });
@@ -5039,12 +5604,35 @@ fn __nfua_orig_main() {
             });
         }
 
-        // Poll X11 events (coalesce consecutive MotionNotify to avoid drag/hover flicker!)
-        let mut last_motion: Option<(i32, i32, i32, i32, u16, u32)> = None;
-        while let Ok(Some(ev)) = conn.poll_for_event() {
+        // Poll X11 events. MotionNotify is coalesced across the whole pass (exposure events do
+        // not break the coalescing) and the pass is bounded so redraw/present always gets a turn.
+        let mut motion: event_drain::MotionCoalescer<(i32, i32, i32, i32, u16, u32)> =
+            event_drain::MotionCoalescer::new(event_drain::DRAIN_BUDGET);
+        while !motion.budget_exhausted() {
+            let ev = match carry_ev.take() {
+                Some(ev) => ev,
+                None => match conn.poll_for_event() {
+                    Ok(Some(ev)) => ev,
+                    _ => break,
+                },
+            };
+            motion.count();
             match ev {
                 Event::MotionNotify(m) => {
-                    last_motion = Some((
+                    // A held caption press becomes a window move only once the pointer really moves.
+                    if caption.is_pending() {
+                        if u16::from(m.state) & u16::from(x11rb::protocol::xproto::KeyButMask::BUTTON1) == 0 {
+                            caption.release();
+                        } else if let Some(anchor) = caption.motion(
+                            m.root_x as i32,
+                            m.root_y as i32,
+                            render::sp(titlebar::CAPTION_DRAG_THRESHOLD_LOGICAL, scale),
+                        ) {
+                            send_wm_moveresize(&conn, root, win, anchor.rx, anchor.ry, 8);
+                        }
+                        continue;
+                    }
+                    motion.push_motion((
                         m.event_x as i32,
                         m.event_y as i32,
                         m.root_x as i32,
@@ -5054,7 +5642,7 @@ fn __nfua_orig_main() {
                     ));
                 }
                 other => {
-                    if let Some((mx, my, rx, ry, mstate, mtime)) = last_motion.take() {
+                    if let Some((mx, my, rx, ry, mstate, mtime)) = motion.before_event(&other) {
                         let mut drag_ctx = FileDragCtx {
                             screen_num,
                             root,
@@ -5065,9 +5653,10 @@ fn __nfua_orig_main() {
                             icons: &mut icons,
                             pal: &pal,
                             file_drag: &mut file_drag,
+                            archive_stage: &mut archive_stage,
+                            stage_wake_tx: &stage_wake_tx,
                             drag_ghost: &mut drag_ghost,
                             xdnd_source: &mut xdnd_source,
-                            status_notice: &mut status_notice,
                         };
                         handle_motion(
                             &conn,
@@ -5091,6 +5680,8 @@ fn __nfua_orig_main() {
                             &mut nav_sb_grab,
                             &mut content_sb_grab,
                             &mut pane2_sb_grab,
+                            &mut ql_sb_grab,
+                            &mut quick_look,
                             &mut nav_scroll,
                             &mut rubber_origin,
                             &mut rubber_band,
@@ -5098,12 +5689,33 @@ fn __nfua_orig_main() {
                             &mut tabs[active_tab],
                             &mut secondary_tab,
                             &mut need_redraw,
+                            win_maximized,
                         );
                     }
                     match other {
-                        Event::Expose(_) => {
-                            if visible {
-                                need_redraw = true;
+                        Event::Expose(e) => {
+                            let frame_ready = mapped
+                                && surf.width() == cur_w
+                                && surf.height() == cur_h;
+                            match event_drain::expose_action(
+                                e.window,
+                                (i32::from(e.x), i32::from(e.y), i32::from(e.width), i32::from(e.height)),
+                                win,
+                                drag_ghost.window(),
+                                visible,
+                                need_redraw,
+                                frame_ready,
+                            ) {
+                                event_drain::ExposeAction::PresentRect { x, y, w, h } => {
+                                    // The frame is already rendered: blit just the uncovered strip.
+                                    let _ = surf.present_rect(&conn, win, gc, depth, x, y, w, h);
+                                    if e.count == 0 {
+                                        let _ = conn.flush();
+                                    }
+                                }
+                                event_drain::ExposeAction::RepaintGhost => drag_ghost.repaint(&conn),
+                                event_drain::ExposeAction::Redraw => need_redraw = true,
+                                event_drain::ExposeAction::Ignore => {}
                             }
                         }
                         Event::ConfigureNotify(cn) if cn.window == win => {
@@ -5113,6 +5725,18 @@ fn __nfua_orig_main() {
                                 cur_w = nw;
                                 cur_h = nh;
                                 need_redraw = true;
+                            }
+                        }
+                        Event::PropertyNotify(pn)
+                            if pn.window == win
+                                && wm_atoms.as_ref().is_some_and(|a| a.net_wm_state == pn.atom) =>
+                        {
+                            if let Some(ref a) = wm_atoms {
+                                let next = a.query_maximized(&conn, win);
+                                if next != win_maximized {
+                                    win_maximized = next;
+                                    need_redraw = true;
+                                }
                             }
                         }
                         Event::FocusIn(_) => {
@@ -5127,12 +5751,37 @@ fn __nfua_orig_main() {
                         }
                         Event::FocusOut(_) => {
                             active_window = false;
+                            caption.reset();
                             last_click = None;
                             pending_slow_rename = None;
                             need_redraw = true;
                         }
-                        Event::LeaveNotify(_) => {
-                            if hover_id.take().is_some() {
+                        Event::LeaveNotify(ln) => {
+                            let mut dirty = hover_id.take().is_some();
+                            if ln.mode == NotifyMode::GRAB {
+                                dirty |= cancel_active_drags(
+                                    &conn,
+                                    win,
+                                    &mut cursors,
+                                    &mut caption,
+                                    &mut file_drag,
+                                    &mut archive_stage,
+                                    &mut drag_ghost,
+                                    &mut xdnd_source,
+                                    &mut dragging_splitter,
+                                    &mut dragging_col,
+                                    &mut dragging_zoom,
+                                    &mut dragging_nav_scroll,
+                                    &mut dragging_content_scroll,
+                                    &mut nav_sb_grab,
+                                    &mut content_sb_grab,
+                                    &mut pane2_sb_grab,
+                                    &mut ql_sb_grab,
+                                    &mut rubber_origin,
+                                    &mut rubber_band,
+                                );
+                            }
+                            if dirty {
                                 need_redraw = true;
                             }
                         }
@@ -5205,8 +5854,7 @@ fn __nfua_orig_main() {
                                         status_notice = Some((why, Instant::now()));
                                     } else {
                                         let mut repaint_host = || {
-                                            let _ = surf.present(&conn, win, gc, depth);
-                                            let _ = conn.flush();
+                                            repaint_front_buffer(&surf, &conn, win, gc, depth);
                                         };
                                         match start_archive_add(
                                             archive, inner_dir, dropped, false, &conn, screen_num, win, &mut text, &pal, scale, &mut active_jobs,
@@ -5231,8 +5879,7 @@ fn __nfua_orig_main() {
                                 };
                                 if let Some(dest) = target_dir {
                                     let mut repaint_host = || {
-                                        let _ = surf.present(&conn, win, gc, depth);
-                                        let _ = conn.flush();
+                                        repaint_front_buffer(&surf, &conn, win, gc, depth);
                                     };
                                     if start_copy_move_with_ui(
                                         &conn,
@@ -5256,6 +5903,10 @@ fn __nfua_orig_main() {
                         Event::ClientMessage(cm) => {
                             if cm.window == win && cm.data.as_data32()[0] == wm_delete {
                                 file_drag = None;
+                                cancel_archive_drag_stage(&mut archive_stage);
+                                quick_look = None;
+                                quick_look_cache.clear();
+                                ql_sb_grab = None;
                                 drag_ghost.hide(&conn);
                                 xdnd_source.cancel(&conn, win);
                                 if is_daemon {
@@ -5269,7 +5920,7 @@ fn __nfua_orig_main() {
                                 }
                             } else if xdnd_source.handle_client_message(&cm) {
                                 // XdndStatus / XdndFinished handled
-                            } else if {
+                            } else {
                                 if cm.type_ == xdnd.xdnd_position {
                                     let packed = cm.data.as_data32()[2];
                                     let (rx, ry) = ((packed >> 16) as u16 as i16, (packed & 0xffff) as u16 as i16);
@@ -5279,12 +5930,13 @@ fn __nfua_orig_main() {
                                         .and_then(|c| c.reply().ok())
                                         .map(|r| (r.dst_x as i32, r.dst_y as i32));
                                 }
-                                xdnd.handle_client_message(&conn, win, &cm) == XdndEvent::DropRequested
-                            } {
-                                // SelectionNotify will deliver the dropped paths
+                                // SelectionNotify will deliver the dropped paths on DropRequested.
+                                let _ = xdnd.handle_client_message(&conn, win, &cm);
                             }
                         }
                         Event::ButtonPress(bp) => {
+                            // Only a caption press keeps the caption click sequence going.
+                            let caption_seq = std::mem::take(&mut caption);
                             let mx = bp.event_x as i32;
                             let my = bp.event_y as i32;
                             let rx = bp.root_x as i32;
@@ -5300,6 +5952,60 @@ fn __nfua_orig_main() {
                                 active_window,
                                 focus_gained_at.map(|t| t.elapsed()),
                             );
+
+                            // Floating Quick-Look overlay captures wheel & pointer clicks cleanly
+                            if let Some(ref mut ql) = quick_look {
+                                if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
+                                    last_click = None;
+                                    if bp.detail <= 5 {
+                                        let next = if dir > 0 {
+                                            ql.scroll.saturating_sub(1)
+                                        } else {
+                                            (ql.scroll + 1).min(layout.quicklook_max_scroll)
+                                        };
+                                        if next != ql.scroll {
+                                            ql.scroll = next;
+                                            need_redraw = true;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if bp.detail == 1 {
+                                    let hit = layout.hits.iter().rev().find(|r| r.contains(mx, my));
+                                    match hit.map(|h| h.id.as_str()) {
+                                        Some("quicklook:close") => {
+                                            quick_look = None;
+                                            ql_sb_grab = None;
+                                            need_redraw = true;
+                                        }
+                                        Some("quicklook:open") | Some("quicklook:open_body") => {
+                                            quick_look = None;
+                                            ql_sb_grab = None;
+                                            pending_actions.push("open".into());
+                                            need_redraw = true;
+                                        }
+                                        Some("quicklook:scroll") => {
+                                            if let Some(sb) = layout.quicklook_sb {
+                                                if let Some((grab, jumped)) = sb.on_press(mx, my) {
+                                                    ql_sb_grab = Some(grab);
+                                                    if let Some(ns) = jumped {
+                                                        ql.scroll = (ns.max(0) as usize)
+                                                            .min(layout.quicklook_max_scroll);
+                                                    }
+                                                    need_redraw = true;
+                                                }
+                                            }
+                                        }
+                                        Some("quicklook:card") => {}
+                                        _ => {
+                                            quick_look = None;
+                                            ql_sb_grab = None;
+                                            need_redraw = true;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
 
                             // Mouse wheel (buttons 4/5) routed strictly by pointer rect! Scrolling takes every
                             // event with a small step; only the discrete Ctrl+Wheel zoom is coalesced.
@@ -5441,6 +6147,18 @@ fn __nfua_orig_main() {
                                 }
                             }
 
+                            // Frameless mode: a left press on the window's own resize border hands the
+                            // resize to the window manager (`_NET_WM_MOVERESIZE`), edges and corners.
+                            if bp.detail == 1 {
+                                if let Some(dir) =
+                                    frame_edge_dir(cfg.native_frame, win_maximized, mx, my, cur_w, cur_h, scale)
+                                {
+                                    last_click = None;
+                                    send_wm_moveresize(&conn, root, win, rx, ry, dir);
+                                    continue;
+                                }
+                            }
+
                             let hit = layout
                                 .hits
                                 .iter()
@@ -5453,8 +6171,9 @@ fn __nfua_orig_main() {
                                 if details_pane_state.tags_editing {
                                     details_pane_state.commit_tags();
                                 }
-                                if file_drag.as_ref().is_some_and(|d| d.active) {
+                                if file_drag.as_ref().is_some_and(|d| d.active || d.staging) {
                                     file_drag = None;
+                                    cancel_archive_drag_stage(&mut archive_stage);
                                     drag_ghost.hide(&conn);
                                     xdnd_source.cancel(&conn, win);
                                     cursors.set(&conn, win, CursorKind::Arrow);
@@ -5699,6 +6418,10 @@ fn __nfua_orig_main() {
                                 if let Some(h) = hit {
                                     if h.id == "btn:close" {
                                         file_drag = None;
+                                        cancel_archive_drag_stage(&mut archive_stage);
+                                        quick_look = None;
+                                        quick_look_cache.clear();
+                                        ql_sb_grab = None;
                                         drag_ghost.hide(&conn);
                                         xdnd_source.cancel(&conn, win);
                                         if is_daemon {
@@ -5713,7 +6436,7 @@ fn __nfua_orig_main() {
                                     } else if h.id == "btn:min" {
                                         iconify_window(&conn, root, win);
                                     } else if h.id == "btn:max" {
-                                        toggle_wm_maximize(&conn, root, win);
+                                        toggle_wm_maximize(&conn, root, win, wm_atoms.as_ref());
                                     } else if h.id == "qat:props" {
                                         pending_actions.push("props".into());
                                     } else if h.id == "qat:newfolder" {
@@ -5876,7 +6599,7 @@ fn __nfua_orig_main() {
                                             qa_expanded = !qa_expanded;
                                         } else {
                                             tabs[active_tab].navigate_with_mapped(Location::QuickAccess, cfg.show_hidden, cfg.default_view, cfg.folders_first, true, &cfg.mapped);
-                                            window_geom::set_window_title(&conn, win, "Quick access");
+                                            window_geom::set_window_title(&conn, win, &tabs[active_tab].loc.title());
                                         }
                                         need_redraw = true;
                                     } else if h.id == "navitem:pc" {
@@ -5884,20 +6607,20 @@ fn __nfua_orig_main() {
                                             pc_expanded = !pc_expanded;
                                         } else {
                                             tabs[active_tab].navigate_with_mapped(Location::ThisPc, cfg.show_hidden, cfg.default_view, cfg.folders_first, true, &cfg.mapped);
-                                            window_geom::set_window_title(&conn, win, "My PC");
+                                            window_geom::set_window_title(&conn, win, &tabs[active_tab].loc.title());
                                         }
                                         need_redraw = true;
                                     } else if h.id == "navitem:recent" {
                                         tabs[active_tab].navigate_with_mapped(Location::Recent, cfg.show_hidden, cfg.default_view, cfg.folders_first, true, &cfg.mapped);
-                                        window_geom::set_window_title(&conn, win, "Recent files");
+                                        window_geom::set_window_title(&conn, win, &tabs[active_tab].loc.title());
                                         need_redraw = true;
                                     } else if h.id == "navitem:net" {
                                         tabs[active_tab].navigate_with_mapped(Location::Network, cfg.show_hidden, cfg.default_view, cfg.folders_first, true, &cfg.mapped);
-                                        window_geom::set_window_title(&conn, win, "Network");
+                                        window_geom::set_window_title(&conn, win, &tabs[active_tab].loc.title());
                                         need_redraw = true;
                                     } else if h.id == "navitem:trash" {
                                         tabs[active_tab].navigate_with_mapped(Location::Trash, cfg.show_hidden, cfg.default_view, cfg.folders_first, true, &cfg.mapped);
-                                        window_geom::set_window_title(&conn, win, "Recycle Bin");
+                                        window_geom::set_window_title(&conn, win, &tabs[active_tab].loc.title());
                                         need_redraw = true;
                                     } else if let Some(rest) = h.id.strip_prefix("unpin:navpin:") {
                                         if let Ok(pi) = rest.parse::<usize>() {
@@ -6168,6 +6891,13 @@ fn __nfua_orig_main() {
                                         }
                                         if let Ok(idx) = ri_s.parse::<usize>() {
                                             let tab = &mut tabs[active_tab];
+                                            let in_drag_zone = on_name_drag_zone(
+                                                tab.view,
+                                                &layout.details_drag_rects,
+                                                idx,
+                                                mx,
+                                                my,
+                                            );
                                             let was_selected = tab.selected.contains(&idx);
                                             let was_sole_selected =
                                                 tab.selected.len() == 1 && was_selected;
@@ -6178,6 +6908,9 @@ fn __nfua_orig_main() {
 
                                             if is_dbl {
                                                 file_drag = None;
+                                                cancel_archive_drag_stage(&mut archive_stage);
+                                                rubber_origin = None;
+                                                rubber_band = None;
                                                 tab.selected.clear();
                                                 tab.selected.insert(idx);
                                                 pending_actions.push("open".into());
@@ -6202,11 +6935,12 @@ fn __nfua_orig_main() {
                                                     tab.selected.insert(idx);
                                                     tab.anchor = Some(idx);
                                                 }
-                                            } else if was_multi_selected {
+                                            } else if in_drag_zone && was_multi_selected {
                                                 // Keep multi-selection intact for dragging; collapse on release if not dragged
                                                 collapse_on_release = true;
-                                            } else if (tab.loc.as_dir().is_some()
-                                                || matches!(tab.loc, Location::Search { .. } | Location::Recent))
+                                            } else if in_drag_zone
+                                                && (tab.loc.as_dir().is_some()
+                                                    || matches!(tab.loc, Location::Search { .. } | Location::Recent))
                                                 && should_trigger_slow_click_rename(SlowClick {
                                                     window_focused: focused_before_press,
                                                     was_sole_selected,
@@ -6224,17 +6958,21 @@ fn __nfua_orig_main() {
                                                 tab.anchor = Some(idx);
                                             }
 
-                                            // Arm XDND + internal file drag for real filesystem entries (Dir, Search, Recent!)
-                                            // Inside an archive the members are staged as real files once the drag starts.
+                                            // Arm XDND + internal file drag ONLY inside the drag zone (icon + filename
+                                            // in Details view, or whole item cell in icon/tiles views). Outside the
+                                            // Name drag zone in Details view, plain left-drag starts marquee selection.
                                             let archive_src = tab.loc.as_archive().map(|(a, inner)| {
                                                 (a.clone(), inner.to_string(), selected_members(tab))
                                             });
-                                            if !is_dbl
+                                            if in_drag_zone
+                                                && !is_dbl
                                                 && (tab.loc.as_dir().is_some()
                                                     || archive_src.is_some()
                                                     || matches!(tab.loc, Location::Search { .. } | Location::Recent))
                                                 && tab.selected.contains(&idx)
                                             {
+                                                rubber_origin = None;
+                                                rubber_band = None;
                                                 let real_paths: Vec<PathBuf> = tab
                                                     .selected_entries()
                                                     .into_iter()
@@ -6262,17 +7000,28 @@ fn __nfua_orig_main() {
                                                             primary_path: ent.path.clone(),
                                                             active: false,
                                                             archive_src,
+                                                            staging: false,
                                                             staged: false,
                                                         });
                                                     }
                                                 }
+                                            } else if !in_drag_zone && !is_dbl && !ctrl && !shift {
+                                                file_drag = None;
+                                                cancel_archive_drag_stage(&mut archive_stage);
+                                                rubber_origin = Some((mx, my));
                                             }
                                             need_redraw = true;
                                         }
                                     }
-                                } else if !cfg.native_frame && my < layout.title_h_px {
-                                    // Drag frameless titlebar to move window!
-                                    send_wm_moveresize(&conn, root, win, rx, ry, 8);
+                                } else if !cfg.native_frame && my < layout.caption_h_px {
+                                    // Empty caption space (title bar + empty menu tab row) of the frameless
+                                    // window: double-click toggles maximize <-> restore; a press that then
+                                    // drags hands the move to the window manager (see `titlebar`).
+                                    let slop = render::sp(titlebar::CAPTION_DBL_SLOP_LOGICAL, scale);
+                                    caption = caption_seq;
+                                    if caption.press(now, rx, ry, slop) == titlebar::CaptionPress::ToggleMaximize {
+                                        toggle_wm_maximize(&conn, root, win, wm_atoms.as_ref());
+                                    }
                                 } else {
                                     // Click empty space inside secondary pane (if Dual Pane active)
                                     if let Some((px2, py2, pw2, ph2)) = layout.pane2_content_rect {
@@ -6323,8 +7072,10 @@ fn __nfua_orig_main() {
                             }
                         }
                         Event::ButtonRelease(br) if br.detail == 1 => {
+                            caption.release();
                             drag_ghost.hide(&conn);
                             if let Some(drag) = file_drag.take() {
+                                cancel_archive_drag_stage(&mut archive_stage);
                                 if drag.active {
                                     cursors.set(&conn, win, CursorKind::Arrow);
                                     let mx = br.event_x as i32;
@@ -6369,8 +7120,7 @@ fn __nfua_orig_main() {
                                                 status_notice = Some((why, Instant::now()));
                                             } else {
                                                 let mut repaint_host = || {
-                                                    let _ = surf.present(&conn, win, gc, depth);
-                                                    let _ = conn.flush();
+                                                    repaint_front_buffer(&surf, &conn, win, gc, depth);
                                                 };
                                                 match start_archive_add(
                                                     archive, inner_dir, drag.paths.clone(), false, &conn, screen_num, win, &mut text, &pal, scale, &mut active_jobs,
@@ -6382,8 +7132,7 @@ fn __nfua_orig_main() {
                                             }
                                         } else if on_self {
                                             let mut repaint_host = || {
-                                                let _ = surf.present(&conn, win, gc, depth);
-                                                let _ = conn.flush();
+                                                repaint_front_buffer(&surf, &conn, win, gc, depth);
                                             };
                                             execute_internal_drop(
                                                 &conn,
@@ -6409,6 +7158,10 @@ fn __nfua_orig_main() {
                                             );
                                         }
                                     }
+                                    need_redraw = true;
+                                } else if drag.staging {
+                                    xdnd_source.cancel(&conn, win);
+                                    cursors.set(&conn, win, CursorKind::Arrow);
                                     need_redraw = true;
                                 } else {
                                     xdnd_source.cancel(&conn, win);
@@ -6470,6 +7223,9 @@ fn __nfua_orig_main() {
                                 rubber_band = None;
                                 need_redraw = true;
                             }
+                            if ql_sb_grab.take().is_some() {
+                                need_redraw = true;
+                            }
                         }
                         Event::KeyPress(kp) => {
                             let ks = normalize_shortcut_keysym(pkeys.group0_keysym(kp.detail));
@@ -6489,12 +7245,19 @@ fn __nfua_orig_main() {
                                 pending_drive_ctx = None;
                             }
 
-                            // Cancel active file drag & unmap floating ghost immediately on Escape
-                            if ks == XK_ESCAPE && file_drag.as_ref().is_some_and(|d| d.active) {
+                            // Cancel active file drag or marquee selection on Escape
+                            if ks == XK_ESCAPE && file_drag.as_ref().is_some_and(|d| d.active || d.staging) {
                                 file_drag = None;
+                                cancel_archive_drag_stage(&mut archive_stage);
                                 drag_ghost.hide(&conn);
                                 xdnd_source.cancel(&conn, win);
                                 cursors.set(&conn, win, CursorKind::Arrow);
+                                need_redraw = true;
+                                continue;
+                            }
+                            if ks == XK_ESCAPE && (rubber_origin.is_some() || rubber_band.is_some()) {
+                                rubber_origin = None;
+                                rubber_band = None;
                                 need_redraw = true;
                                 continue;
                             }
@@ -6921,6 +7684,53 @@ fn __nfua_orig_main() {
                                 continue;
                             }
 
+                            if !tabs[active_tab].quick_filter_open {
+                                let is_pane2 = dual_pane && active_pane == 1 && secondary_tab.is_some();
+                                let (vcols, vrows, mmax) = if is_pane2 {
+                                    (layout.pane2_visible_cols, layout.pane2_visible_rows, layout.pane2_max_scroll)
+                                } else {
+                                    (layout.visible_cols, layout.visible_rows, layout.max_scroll)
+                                };
+                                let ql_tab = if is_pane2 {
+                                    secondary_tab.as_mut().unwrap()
+                                } else {
+                                    &mut tabs[active_tab]
+                                };
+                                match handle_quick_look_key(
+                                    &mut quick_look,
+                                    ks,
+                                    ctrl,
+                                    shift,
+                                    alt,
+                                    ql_tab,
+                                    &mut icons,
+                                    &mut quick_look_cache,
+                                    vcols,
+                                    vrows,
+                                    mmax,
+                                    layout.quicklook_max_scroll,
+                                    layout.quicklook_page_rows,
+                                    cur_w as i32,
+                                    cur_h as i32,
+                                    scale,
+                                ) {
+                                    QuickLookKeyAction::Consumed { redraw } => {
+                                        if redraw {
+                                            type_ahead_buf.clear();
+                                            type_ahead_ts = None;
+                                            need_redraw = true;
+                                        }
+                                        continue;
+                                    }
+                                    QuickLookKeyAction::OpenCurrent => {
+                                        pending_actions.push("open".into());
+                                        need_redraw = true;
+                                        continue;
+                                    }
+                                    QuickLookKeyAction::NotHandled => {}
+                                }
+                            }
+
                             // Global Explorer keyboard shortcuts (layout-independent group0 keysym)
                             if ks == XK_F1 {
                                 pending_actions.push("about".into());
@@ -6940,7 +7750,7 @@ fn __nfua_orig_main() {
                                 active_pane = 1 - active_pane;
                                 need_redraw = true;
                             } else if ks == XK_F11 {
-                                toggle_wm_maximize(&conn, root, win);
+                                toggle_wm_maximize(&conn, root, win, wm_atoms.as_ref());
                             } else if ks == XK_MENU || (shift && ks == XK_F10) {
                                 // Open context menu at selected item (or content pane center)
                                 let (win_x, win_y) = window_geom::query_outer_geometry(&conn, root, win)
@@ -7258,8 +8068,8 @@ fn __nfua_orig_main() {
                 }
             }
         }
-        // Apply final coalesced motion event
-        if let Some((mx, my, rx, ry, mstate, mtime)) = last_motion.take() {
+        // Apply final coalesced motion event (once per pass)
+        if let Some((mx, my, rx, ry, mstate, mtime)) = motion.take_final() {
             let mut drag_ctx = FileDragCtx {
                 screen_num,
                 root,
@@ -7270,9 +8080,10 @@ fn __nfua_orig_main() {
                 icons: &mut icons,
                 pal: &pal,
                 file_drag: &mut file_drag,
+                archive_stage: &mut archive_stage,
+                stage_wake_tx: &stage_wake_tx,
                 drag_ghost: &mut drag_ghost,
                 xdnd_source: &mut xdnd_source,
-                status_notice: &mut status_notice,
             };
             handle_motion(
                 &conn,
@@ -7296,6 +8107,8 @@ fn __nfua_orig_main() {
                 &mut nav_sb_grab,
                 &mut content_sb_grab,
                 &mut pane2_sb_grab,
+                &mut ql_sb_grab,
+                &mut quick_look,
                 &mut nav_scroll,
                 &mut rubber_origin,
                 &mut rubber_band,
@@ -7303,6 +8116,7 @@ fn __nfua_orig_main() {
                 &mut tabs[active_tab],
                 &mut secondary_tab,
                 &mut need_redraw,
+                win_maximized,
             );
         }
 
@@ -7373,15 +8187,17 @@ fn __nfua_orig_main() {
                         secondary_tab: secondary_tab.as_ref(),
                         active_pane,
                         ntfs_banner: None,
+                        quick_look: quick_look.as_ref(),
                     };
+                    surf.ensure_size(&conn, cur_w, cur_h);
+                    let _ = surf.sync_before_draw(&conn);
                     layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
-                    let _ = surf.present(&conn, win, gc, depth);
+                    let _ = surf.present_and_swap(&conn, win, gc, depth);
                     let _ = conn.flush();
                 }
 
                 let mut repaint_host = || {
-                    let _ = surf.present(&conn, win, gc, depth);
-                    let _ = conn.flush();
+                    repaint_front_buffer(&surf, &conn, win, gc, depth);
                 };
                 match context_menu::show_menubar_menu_with_expose(
                     &conn,
@@ -7466,14 +8282,16 @@ fn __nfua_orig_main() {
                     secondary_tab: secondary_tab.as_ref(),
                     active_pane,
                     ntfs_banner: None,
+                    quick_look: quick_look.as_ref(),
                 };
+                surf.ensure_size(&conn, cur_w, cur_h);
+                let _ = surf.sync_before_draw(&conn);
                 layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
-                let _ = surf.present(&conn, win, gc, depth);
+                let _ = surf.present_and_swap(&conn, win, gc, depth);
                 let _ = conn.flush();
             }
             let mut repaint_host = || {
-                let _ = surf.present(&conn, win, gc, depth);
-                let _ = conn.flush();
+                repaint_front_buffer(&surf, &conn, win, gc, depth);
             };
             let menu_geom = context_menu::measure_menu(&items, &mut text, scale);
             let screen = &conn.setup().roots[screen_num];
@@ -7517,8 +8335,7 @@ fn __nfua_orig_main() {
             let batch = std::mem::take(&mut pending_actions);
             for act in batch {
                 let mut repaint_host = || {
-                    let _ = surf.present(&conn, win, gc, depth);
-                    let _ = conn.flush();
+                    repaint_front_buffer(&surf, &conn, win, gc, depth);
                 };
                 // The archive view this action is about, if it is about one
                 let pane2 = secondary_tab.as_ref().filter(|_| dual_pane && active_pane == 1);
@@ -7557,6 +8374,9 @@ fn __nfua_orig_main() {
                         need_redraw = true;
                     }
                     "quit_win" => {
+                        quick_look = None;
+                        quick_look_cache.clear();
+                        ql_sb_grab = None;
                         if is_daemon {
                             visible = false;
                             let _ = conn.unmap_window(win);
@@ -7596,6 +8416,8 @@ fn __nfua_orig_main() {
                         need_redraw = true;
                     }
                     "nav_back" => {
+                        quick_look = None;
+                        ql_sb_grab = None;
                         let tab = &mut tabs[active_tab];
                         if let Some(prev) = tab.back.pop() {
                             tab.fwd.push(tab.loc.clone());
@@ -7607,6 +8429,8 @@ fn __nfua_orig_main() {
                         }
                     }
                     "nav_fwd" => {
+                        quick_look = None;
+                        ql_sb_grab = None;
                         let tab = &mut tabs[active_tab];
                         if let Some(next) = tab.fwd.pop() {
                             tab.back.push(tab.loc.clone());
@@ -7618,6 +8442,8 @@ fn __nfua_orig_main() {
                         }
                     }
                     "nav_up" => {
+                        quick_look = None;
+                        ql_sb_grab = None;
                         let (next, select_child) = resolve_up_for_location(
                             &tabs[active_tab].loc,
                             &local_drives,
@@ -7652,6 +8478,8 @@ fn __nfua_orig_main() {
                         spawn_new_window(&tgt);
                     }
                     "new_tab" => {
+                        quick_look = None;
+                        ql_sb_grab = None;
                         let loc = tabs[active_tab].loc.clone();
                         let mut nt = ExplorerTab::new(
                             loc,
@@ -7669,6 +8497,8 @@ fn __nfua_orig_main() {
                         need_redraw = true;
                     }
                     "close_tab" => {
+                        quick_look = None;
+                        ql_sb_grab = None;
                         if tabs.len() > 1 {
                             let closed = tabs.remove(active_tab);
                             closed_tabs.push(closed.loc);
@@ -7886,6 +8716,17 @@ fn __nfua_orig_main() {
                         }
                         let sel: Vec<_> = tabs[active_tab].selected_entries().into_iter().cloned().collect();
                         if sel.len() > 15 {
+                            let is_en = i18n::current_locale() == "en";
+                            let heading = if is_en {
+                                format!("Open {} items?", sel.len())
+                            } else {
+                                format!("{} ({})?", i18n::tr("Open"), sel.len())
+                            };
+                            let body = if is_en {
+                                "Opening many items at once may slow down your desktop.".to_string()
+                            } else {
+                                i18n::format_items_count(i18n::current_locale(), sel.len())
+                            };
                             let ok = dialogs::show_confirm_dialog(
                                 &conn,
                                 screen_num,
@@ -7894,11 +8735,11 @@ fn __nfua_orig_main() {
                                 scale,
                                 pal.light,
                                 &ConfirmOpts {
-                                    title: "Open Multiple Items",
-                                    heading: &format!("Open {} items?", sel.len()),
-                                    body: "Opening many items at once may slow down your desktop.",
-                                    confirm_label: "Open",
-                                    cancel_label: "Cancel",
+                                    title: if is_en { "Open Multiple Items" } else { i18n::tr("Open") },
+                                    heading: &heading,
+                                    body: &body,
+                                    confirm_label: i18n::tr("Open"),
+                                    cancel_label: i18n::tr("Cancel"),
                                     danger: false,
                                 },
                                 &mut repaint_host,
@@ -8066,6 +8907,18 @@ fn __nfua_orig_main() {
                             }
                         }
                     }
+                    "map_current_as_drive" | "map_selected_as_drive" => {
+                        let tab = &tabs[active_tab];
+                        let dir = if act == "map_selected_as_drive" {
+                            map_as_drive_selected_path(tab)
+                        } else {
+                            tab.loc.as_dir().cloned()
+                        };
+                        if let Some(dir) = dir {
+                            map_prefill = Some(map_input::map_prefill_for(&dir));
+                            pending_actions.push("map_network_drive".into());
+                        }
+                    }
                     "pin_selected" => {
                         let dirs: Vec<PathBuf> = tabs[active_tab]
                             .selected_entries()
@@ -8098,7 +8951,15 @@ fn __nfua_orig_main() {
                             cut_paths = if is_cut { ps.iter().cloned().collect() } else { HashSet::new() };
                             clipboard.set_file_uris(&conn, win, fs_ops::paths_to_uri_list(&ps), is_cut);
                             status_notice = Some((
-                                format!("{} {} item(s)", if is_cut { "Cut" } else { "Copied" }, ps.len()),
+                                if i18n::current_locale() == "en" {
+                                    format!("{} {} item(s)", if is_cut { "Cut" } else { "Copied" }, ps.len())
+                                } else {
+                                    format!(
+                                        "{}: {}",
+                                        i18n::tr(if is_cut { "Cut" } else { "Copied" }),
+                                        i18n::format_items_count(i18n::current_locale(), ps.len())
+                                    )
+                                },
                                 Instant::now(),
                             ));
                             need_redraw = true;
@@ -8126,7 +8987,7 @@ fn __nfua_orig_main() {
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             clipboard.set_text(&conn, win, txt);
-                            status_notice = Some(("Path copied to clipboard".into(), Instant::now()));
+                            status_notice = Some((i18n::tr("Copy as path").into(), Instant::now()));
                             need_redraw = true;
                         }
                     }
@@ -8289,14 +9150,24 @@ fn __nfua_orig_main() {
                                 .partition(|p| fs_ops::should_immediate_delete(p, &cfg.trash_limits));
                             let total_n = imm_ps.len() + trash_ps.len();
                             let proceed = if cfg.confirm_trash || !imm_ps.is_empty() {
-                                let body = if !imm_ps.is_empty() && trash_ps.is_empty() {
+                                let is_en = i18n::current_locale() == "en";
+                                let perm_only = !imm_ps.is_empty() && trash_ps.is_empty();
+                                let first_name = trash_ps
+                                    .first()
+                                    .or_else(|| imm_ps.first())
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("item");
+                                let body = if !is_en {
+                                    if total_n == 1 {
+                                        format!("'{first_name}'")
+                                    } else {
+                                        i18n::format_items_count(i18n::current_locale(), total_n)
+                                    }
+                                } else if perm_only {
                                     format!("Permanently delete {} item(s) (Recycle Bin immediate-delete policy)?", imm_ps.len())
                                 } else if total_n == 1 {
-                                    let first = trash_ps.first().or_else(|| imm_ps.first());
-                                    format!(
-                                        "Move '{}' to the Recycle Bin?",
-                                        first.and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("item")
-                                    )
+                                    format!("Move '{first_name}' to the Recycle Bin?")
                                 } else {
                                     format!("Move these {total_n} items to the Recycle Bin?")
                                 };
@@ -8308,16 +9179,16 @@ fn __nfua_orig_main() {
                                     scale,
                                     pal.light,
                                     &ConfirmOpts {
-                                        title: "Delete File",
-                                        heading: if !imm_ps.is_empty() && trash_ps.is_empty() {
-                                            "Permanently delete?"
+                                        title: i18n::tr("Delete File"),
+                                        heading: if perm_only {
+                                            i18n::tr("Permanently delete?")
                                         } else {
-                                            "Move to Recycle Bin?"
+                                            i18n::tr("Move to Recycle Bin?")
                                         },
                                         body: &body,
-                                        confirm_label: "Yes",
-                                        cancel_label: "No",
-                                        danger: !imm_ps.is_empty() && trash_ps.is_empty(),
+                                        confirm_label: i18n::tr("Yes"),
+                                        cancel_label: i18n::tr("No"),
+                                        danger: perm_only,
                                     },
                                     &mut repaint_host,
                                 )
@@ -8371,7 +9242,17 @@ fn __nfua_orig_main() {
                             tabs[active_tab].selected_paths()
                         };
                         if !ps.is_empty() {
-                            let body = if ps.len() == 1 {
+                            let is_en = i18n::current_locale() == "en";
+                            let body = if !is_en {
+                                if ps.len() == 1 {
+                                    format!(
+                                        "'{}'",
+                                        ps[0].file_name().and_then(|s| s.to_str()).unwrap_or("item")
+                                    )
+                                } else {
+                                    i18n::format_items_count(i18n::current_locale(), ps.len())
+                                }
+                            } else if ps.len() == 1 {
                                 format!(
                                     "Are you sure you want to permanently delete '{}'?\nThis cannot be undone.",
                                     ps[0].file_name().and_then(|s| s.to_str()).unwrap_or("item")
@@ -8390,11 +9271,11 @@ fn __nfua_orig_main() {
                                 scale,
                                 pal.light,
                                 &ConfirmOpts {
-                                    title: "Delete Permanently",
-                                    heading: "Permanently delete?",
+                                    title: i18n::tr("Delete Permanently"),
+                                    heading: i18n::tr("Permanently delete?"),
                                     body: &body,
-                                    confirm_label: "Delete",
-                                    cancel_label: "Cancel",
+                                    confirm_label: i18n::tr("Delete"),
+                                    cancel_label: i18n::tr("Cancel"),
                                     danger: true,
                                 },
                                 &mut repaint_host,
@@ -8440,11 +9321,11 @@ fn __nfua_orig_main() {
                             scale,
                             pal.light,
                             &ConfirmOpts {
-                                title: "Empty Recycle Bin",
-                                heading: "Empty the Recycle Bin?",
-                                body: "All items in the Recycle Bin will be permanently deleted.",
-                                confirm_label: "Empty",
-                                cancel_label: "Cancel",
+                                title: i18n::tr("Empty Recycle Bin"),
+                                heading: i18n::tr("Empty the Recycle Bin?"),
+                                body: i18n::tr("All items in the Recycle Bin will be permanently deleted."),
+                                confirm_label: i18n::tr("Empty"),
+                                cancel_label: i18n::tr("Cancel"),
                                 danger: true,
                             },
                             &mut repaint_host,
@@ -8455,7 +9336,7 @@ fn __nfua_orig_main() {
                                 Vec::new(),
                                 PathBuf::new(),
                             ));
-                            status_notice = Some(("Emptying the Recycle Bin...".into(), Instant::now()));
+                            status_notice = Some((i18n::tr("Emptying the Recycle Bin...").into(), Instant::now()));
                         }
                         need_redraw = true;
                     }
@@ -8535,8 +9416,8 @@ fn __nfua_orig_main() {
                                         &mut text,
                                         &pal,
                                         scale,
-                                        "Archive Safety Warning",
-                                        "Extraction blocked:",
+                                        i18n::tr("Warning"),
+                                        i18n::tr("Archive"),
                                         &[bomb_err],
                                         &mut repaint_host,
                                     );
@@ -8596,7 +9477,14 @@ fn __nfua_orig_main() {
                                 &mut repaint_host,
                             ) {
                                 tabs[active_tab].reload(cfg.show_hidden, cfg.folders_first);
-                                status_notice = Some(("Resolve conversion complete".into(), Instant::now()));
+                                status_notice = Some((
+                                    if i18n::current_locale() == "en" {
+                                        "Resolve conversion complete".into()
+                                    } else {
+                                        format!("{}: {}", i18n::tr("Convert for DaVinci Resolve"), i18n::tr("Done"))
+                                    },
+                                    Instant::now(),
+                                ));
                             }
                             need_redraw = true;
                         }
@@ -8658,6 +9546,9 @@ fn __nfua_orig_main() {
                             scale,
                             &free,
                             &cfg.map_history,
+                            map_prefill.take().as_deref(),
+                            &mut clipboard,
+                            &mut icons.loader,
                             &mut repaint_host,
                         ) {
                             if let Some(t) = netmap::parse_target(&req.target) {
@@ -8952,7 +9843,7 @@ fn __nfua_orig_main() {
                         if let Some(drv) = pending_drive_ctx.take() {
                             if let Some(mp) = drv.mount_point {
                                 clipboard.set_text(&conn, win, format!("\"{}\"", mp.display()));
-                                status_notice = Some(("Path copied to clipboard".into(), Instant::now()));
+                                status_notice = Some((i18n::tr("Copy as path").into(), Instant::now()));
                                 need_redraw = true;
                             }
                         }
@@ -9169,8 +10060,8 @@ fn __nfua_orig_main() {
                                         &mut text,
                                         &pal,
                                         scale,
-                                        "Archive Safety Warning",
-                                        "Extraction blocked:",
+                                        i18n::tr("Warning"),
+                                        i18n::tr("Archive"),
                                         &[bomb_err],
                                         &mut repaint_host,
                                     );
@@ -9343,7 +10234,7 @@ fn __nfua_orig_main() {
                                 pending_actions.push("system_props".into());
                             }
                             ResolvedPropsTarget::Drive(drv) => {
-                                pending_drive_ctx = Some(drv);
+                                pending_drive_ctx = Some(*drv);
                                 pending_actions.push("drive_props".into());
                             }
                             ResolvedPropsTarget::ArchiveSelected => {
@@ -9387,60 +10278,27 @@ fn __nfua_orig_main() {
                         }
                     }
                     "quick_look" => {
-                        if tabs[active_tab].loc != Location::ThisPc && !matches!(tabs[active_tab].loc, Location::Archive { .. }) {
-                            let all_files: Vec<PathBuf> = tabs[active_tab]
-                                .filtered
-                                .iter()
-                                .filter_map(|&i| tabs[active_tab].entries.get(i))
-                                .filter(|e| e.path.exists())
-                                .map(|e| e.path.clone())
-                                .collect();
-                            let sel_ps = tabs[active_tab].selected_paths();
-                            let target = sel_ps.first().cloned().or_else(|| all_files.first().cloned());
-                            if let Some(t) = target {
-                                let list = if all_files.contains(&t) { all_files } else { vec![t.clone()] };
-                                let start_idx = list.iter().position(|p| p == &t).unwrap_or(0);
-                                if let Some(open_p) = dialogs_ui::show_quick_look_dialog(
-                                    &conn,
-                                    screen_num,
-                                    win,
-                                    &mut text,
-                                    &mut icons,
-                                    &pal,
-                                    scale,
-                                    &list,
-                                    start_idx,
-                                    &mut repaint_host,
-                                ) {
-                                    if open_p.is_dir() {
-                                        icons.cancel_pending_folder_thumbs();
-                                        tabs[active_tab].navigate_with_mapped(Location::Dir(open_p), cfg.show_hidden, cfg.default_view, cfg.folders_first, true, &cfg.mapped);
-                                        apply_saved_folder_pref(&mut tabs[active_tab], cfg.folders_first);
-                                    } else if archive_fs::is_browsable_archive(&open_p) {
-                                        icons.cancel_pending_folder_thumbs();
-                                        tabs[active_tab].navigate_with_mapped(
-                                            Location::Archive { archive_path: open_p, inner_dir: String::new() },
-                                            cfg.show_hidden,
-                                            cfg.default_view,
-                                            cfg.folders_first,
-                                            true,
-                                            &cfg.mapped,
-                                        );
-                                    } else {
-                                        open_explorer_file(
-                                            &open_p,
-                                            &conn,
-                                            screen_num,
-                                            win,
-                                            &mut text,
-                                            &mut icons,
-                                            &pal,
-                                            scale,
-                                            &mut status_notice,
-                                            &mut repaint_host,
-                                        );
-                                    }
-                                }
+                        if quick_look.is_some() {
+                            quick_look = None;
+                            ql_sb_grab = None;
+                            need_redraw = true;
+                        } else {
+                            let ql_tab = if dual_pane && active_pane == 1 {
+                                secondary_tab.as_ref().unwrap_or(&tabs[active_tab])
+                            } else {
+                                &tabs[active_tab]
+                            };
+                            if let Some(opened) = open_quick_look_for_tab(
+                                ql_tab,
+                                &mut icons,
+                                &mut quick_look_cache,
+                                cur_w as i32,
+                                cur_h as i32,
+                                scale,
+                                true,
+                            ) {
+                                quick_look = Some(opened);
+                                ql_sb_grab = None;
                                 need_redraw = true;
                             }
                         }
@@ -9494,10 +10352,10 @@ fn __nfua_orig_main() {
                                 &mut text,
                                 &pal,
                                 scale,
-                                "Create link in...",
-                                "Destination folder for symbolic link(s):",
+                                i18n::tr("Create link in..."),
+                                i18n::tr("Destination folder:"),
                                 &init,
-                                "Create Link",
+                                i18n::tr("Create"),
                                 &mut repaint_host,
                             ) {
                                 let dest = PathBuf::from(dest_s);
@@ -9770,7 +10628,7 @@ fn __nfua_orig_main() {
                                     &mut repaint_host,
                                 ) {
                                     clipboard.set_text(&conn, win, sha);
-                                    status_notice = Some(("SHA-256 copied to clipboard".into(), Instant::now()));
+                                    status_notice = Some((i18n::tr("Copy SHA-256").into(), Instant::now()));
                                 }
                                 need_redraw = true;
                             }
@@ -9869,10 +10727,10 @@ fn __nfua_orig_main() {
                                 &mut text,
                                 &pal,
                                 scale,
-                                "Extract selected...",
-                                "Extract selected archive items to folder:",
+                                i18n::tr("Extract selected..."),
+                                i18n::tr("Destination folder:"),
                                 &def_dest,
-                                "Extract",
+                                i18n::tr("Extract"),
                                 &mut repaint_host,
                             ) {
                                 let dest = PathBuf::from(dest_s);
@@ -9947,12 +10805,17 @@ fn __nfua_orig_main() {
                             status_notice = Some((why, Instant::now()));
                             continue;
                         }
+                        let is_en = i18n::current_locale() == "en";
                         let body = match members.as_slice() {
-                            [one] => format!(
+                            [one] if is_en => format!(
                                 "Delete '{}' from the archive?\nThis cannot be undone.",
                                 archive_fs::split_member(one).1
                             ),
-                            many => format!("Delete these {} items from the archive?\nThis cannot be undone.", many.len()),
+                            [one] => format!("'{}'", archive_fs::split_member(one).1),
+                            many if is_en => {
+                                format!("Delete these {} items from the archive?\nThis cannot be undone.", many.len())
+                            }
+                            many => i18n::format_items_count(i18n::current_locale(), many.len()),
                         };
                         let yes = dialogs::show_confirm_dialog(
                             &conn,
@@ -9962,11 +10825,11 @@ fn __nfua_orig_main() {
                             scale,
                             pal.light,
                             &ConfirmOpts {
-                                title: "Delete File",
-                                heading: "Delete from the archive?",
+                                title: i18n::tr("Delete File"),
+                                heading: if is_en { "Delete from the archive?" } else { i18n::tr("Permanently delete?") },
                                 body: &body,
-                                confirm_label: "Yes",
-                                cancel_label: "No",
+                                confirm_label: i18n::tr("Yes"),
+                                cancel_label: i18n::tr("No"),
                                 danger: true,
                             },
                             &mut repaint_host,
@@ -10051,10 +10914,10 @@ fn __nfua_orig_main() {
                                 &mut text,
                                 &pal,
                                 scale,
-                                if is_move { "Move to..." } else { "Copy to..." },
-                                "Destination folder:",
+                                if is_move { i18n::tr("Move to...") } else { i18n::tr("Copy to...") },
+                                i18n::tr("Destination folder:"),
                                 &init,
-                                if is_move { "Move" } else { "Copy" },
+                                if is_move { i18n::tr("Move") } else { i18n::tr("Copy") },
                                 &mut repaint_host,
                             ) {
                                 let dest = PathBuf::from(dest_s);
@@ -10220,8 +11083,10 @@ fn __nfua_orig_main() {
                                 .filter(|v| !v.is_empty())
                                 .unwrap_or_else(|| active_t.selected_paths());
                             let dest = PathBuf::from(dp);
-                            if !ps.is_empty() && dest.is_dir() && !fs_ops::fenced_out(&dest) {
-                                if start_copy_move_with_ui(
+                            if !ps.is_empty()
+                                && dest.is_dir()
+                                && !fs_ops::fenced_out(&dest)
+                                && start_copy_move_with_ui(
                                     &conn,
                                     screen_num,
                                     win,
@@ -10233,9 +11098,9 @@ fn __nfua_orig_main() {
                                     dest,
                                     &mut active_jobs,
                                     &mut repaint_host,
-                                ) {
-                                    need_redraw = true;
-                                }
+                                )
+                            {
+                                need_redraw = true;
                             }
                         } else if let Some(dp) = other.strip_prefix("move_to_dir:") {
                             let active_t = if dual_pane && active_pane == 1 {
@@ -10248,8 +11113,10 @@ fn __nfua_orig_main() {
                                 .filter(|v| !v.is_empty())
                                 .unwrap_or_else(|| active_t.selected_paths());
                             let dest = PathBuf::from(dp);
-                            if !ps.is_empty() && dest.is_dir() && !fs_ops::fenced_out(&dest) {
-                                if start_copy_move_with_ui(
+                            if !ps.is_empty()
+                                && dest.is_dir()
+                                && !fs_ops::fenced_out(&dest)
+                                && start_copy_move_with_ui(
                                     &conn,
                                     screen_num,
                                     win,
@@ -10261,18 +11128,26 @@ fn __nfua_orig_main() {
                                     dest,
                                     &mut active_jobs,
                                     &mut repaint_host,
-                                ) {
-                                    need_redraw = true;
-                                }
+                                )
+                            {
+                                need_redraw = true;
                             }
                         } else if let Some(surface) = other
                             .strip_prefix("arrange_menu:")
                             .or_else(|| other.strip_prefix("edit_menu:"))
                         {
-                            let title = match surface {
-                                "background" => "Empty space",
-                                "drive" => "Drives",
-                                _ => "Files and folders",
+                            let title: String = if i18n::current_locale() == "en" {
+                                match surface {
+                                    "background" => "Empty space".into(),
+                                    "drive" => "Drives".into(),
+                                    _ => "Files and folders".into(),
+                                }
+                            } else {
+                                match surface {
+                                    "background" => i18n::tr("Folder").into(),
+                                    "drive" => i18n::tr("Devices and drives").into(),
+                                    _ => i18n::tr("Files").into(),
+                                }
                             };
                             let defaults = if pending_ctx_default_keys.is_empty() {
                                 let (_, raw) = build_file_context_menu_raw(
@@ -10297,7 +11172,7 @@ fn __nfua_orig_main() {
                                 &mut text,
                                 &pal,
                                 scale,
-                                title,
+                                &title,
                                 &start,
                                 &defaults,
                                 cfg.menu_custom.hidden_for(surface),
@@ -10305,10 +11180,10 @@ fn __nfua_orig_main() {
                             ) {
                                 if out.reset_default {
                                     cfg.menu_custom.set_surface(surface, Vec::new(), Vec::new());
-                                    status_notice = Some(("Menu reset to default".into(), Instant::now()));
+                                    status_notice = Some((i18n::tr("Reset default").into(), Instant::now()));
                                 } else {
                                     cfg.menu_custom.set_surface(surface, out.order, out.hidden);
-                                    status_notice = Some(("Context menu updated".into(), Instant::now()));
+                                    status_notice = Some((i18n::tr("Arrange right-click menu").into(), Instant::now()));
                                 }
                                 let _ = cfg.menu_custom.save_to(&config_path());
                                 need_redraw = true;
@@ -10494,7 +11369,7 @@ fn __nfua_orig_main() {
                             open_terminal_in(Path::new(p_s));
                         } else if let Some(p_s) = other.strip_prefix("nav_copy_path:") {
                             clipboard.set_text(&conn, win, format!("\"{p_s}\""));
-                            status_notice = Some(("Path copied to clipboard".into(), Instant::now()));
+                            status_notice = Some((i18n::tr("Copy as path").into(), Instant::now()));
                             need_redraw = true;
                         } else if let Some(p_s) = other.strip_prefix("nav_paste:") {
                             let dest = PathBuf::from(p_s);
@@ -10648,7 +11523,8 @@ fn __nfua_orig_main() {
                 .and_then(|d| fs_ops::is_ntfs_mount(d))
                 .filter(|mp| !ntfs_dismissed.contains(mp))
                 .and_then(|mp| ntfs_cache.get(&mp).and_then(|v| v.clone()));
-            surf.ensure_size(&conn, cur_w as u32, cur_h as u32);
+            surf.ensure_size(&conn, cur_w, cur_h);
+            let _ = surf.sync_before_draw(&conn);
             let st = RenderState {
                 tabs: &tabs,
                 active_tab,
@@ -10661,7 +11537,7 @@ fn __nfua_orig_main() {
                 nav_scroll,
                 col_widths_log: cfg.col_widths,
                 native_frame: cfg.native_frame,
-                maximized: window_geom::is_maximized(&conn, win),
+                maximized: win_maximized,
                 active_window,
                 frames: &frames,
                 hover_id: hover_id.as_deref(),
@@ -10692,24 +11568,35 @@ fn __nfua_orig_main() {
                 secondary_tab: secondary_tab.as_ref(),
                 active_pane,
                 ntfs_banner: active_ntfs_banner.as_ref(),
+                quick_look: quick_look.as_ref(),
             };
             layout = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
             nav_scroll = nav_scroll.clamp(0, layout.nav_max_scroll);
-            let _ = surf.present(&conn, win, gc, depth);
             if !mapped {
+                let _ = surf.present_async(&conn, win, gc, depth);
                 let _ = conn.map_window(win);
-                let _ = surf.present(&conn, win, gc, depth);
+                let _ = surf.present_and_swap(&conn, win, gc, depth);
                 mapped = true;
+            } else {
+                let _ = surf.present_and_swap(&conn, win, gc, depth);
             }
             let _ = conn.flush();
-            // `window_geom::is_maximized` above performs an X11 roundtrip that may have
-            // read and buffered incoming X11 events inside x11rb's user-space queue.
-            // Immediately loop once before sleeping in `libc::poll` so buffered input has 0ms latency!
             continue;
         }
 
-        // Efficient poll() on X11 + IPC + config inotify + active dir inotify fds (0% idle CPU!)
-        let mut pfds = [
+        // Round-trips above (motion handling, menus) may have buffered X11 events in user space,
+        // and a budget-capped drain may have left some: never sleep on the socket with work queued.
+        if let Ok(Some(ev)) = conn.poll_for_event() {
+            carry_ev = Some(ev);
+            continue;
+        }
+
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
+
+        // Efficient poll() on X11 + IPC (listener + active client_fds) + config/dir inotify fds (0% idle CPU!)
+        let mut pfds = vec![
             libc::pollfd {
                 fd: conn.stream().as_raw_fd(),
                 events: libc::POLLIN,
@@ -10735,13 +11622,31 @@ fn __nfua_orig_main() {
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: stage_wake_rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
+        if let Some(ref srv) = server {
+            for cfd in srv.client_fds() {
+                pfds.push(libc::pollfd {
+                    fd: cfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
         let dir_debounce_pending = dir_watcher
             .as_ref()
             .is_some_and(DirWatcher::has_pending_debounce);
-        let archive_loading = tabs.iter().chain(secondary_tab.as_ref()).any(|t| t.archive_loading);
+        let archive_loading = tabs.iter().chain(secondary_tab.as_ref()).any(|t| t.archive_loading)
+            || quick_look.as_ref().is_some_and(quicklook::QuickLookState::is_loading);
         let timeout_ms = idle_poll_timeout_ms(IdleWork {
-            loading: icons.has_pending_folder_thumbs() || search_loading || archive_loading,
+            loading: icons.has_pending_folder_thumbs()
+                || search_loading
+                || archive_loading
+                || archive_stage.is_some(),
             jobs: dir_debounce_pending
                 || !active_jobs.is_empty()
                 || !archive_jobs.is_empty()
@@ -10775,12 +11680,12 @@ fn __nfua_orig_main() {
     if visible {
         if let Some(ref store) = geom_store {
             if let Some((ox, oy, ow, oh)) = window_geom::query_outer_geometry(&conn, root, win) {
-                let maxed = window_geom::is_maximized(&conn, win);
-                let _ = store.save("main", SavedGeom::new(ox, oy, ow, oh, maxed, scale));
+                let _ = store.save("main", SavedGeom::new(ox, oy, ow, oh, win_maximized, scale));
             }
         }
     }
 
+    cancel_archive_drag_stage(&mut archive_stage);
     drag_ghost.hide(&conn);
     xdnd_source.cancel(&conn, win);
     cursors.release(&conn);
@@ -10788,6 +11693,187 @@ fn __nfua_orig_main() {
     let _ = conn.free_gc(gc);
     let _ = conn.destroy_window(win);
     let _ = conn.flush();
+}
+
+struct ArchiveDragStage {
+    job: Arc<FileJobHandle>,
+    rx: mpsc::Receiver<Result<Extracted, String>>,
+    last_rx: i32,
+    last_ry: i32,
+    last_mtime: u32,
+}
+
+fn cancel_archive_drag_stage(stage: &mut Option<ArchiveDragStage>) {
+    if let Some(st) = stage.take() {
+        st.job.cancelled.store(true, Ordering::SeqCst);
+    }
+}
+
+fn spawn_archive_drag_stage(
+    archive: PathBuf,
+    members: Vec<String>,
+    wake_tx: &UnixStream,
+    rx_pos: i32,
+    ry_pos: i32,
+    mtime: u32,
+) -> ArchiveDragStage {
+    let job = Arc::new(FileJobHandle::new(
+        JobKind::Extract,
+        std::slice::from_ref(&archive),
+        &archive,
+    ));
+    let job_worker = Arc::clone(&job);
+    let (tx, rx) = mpsc::channel();
+    let mut wake = wake_tx.try_clone().ok();
+    std::thread::Builder::new()
+        .name("nfua-arc-drag".into())
+        .spawn(move || {
+            let res = archive_fs::extract_for_clipboard(&archive, &members, &job_worker);
+            let _ = tx.send(res);
+            if let Some(ref mut w) = wake {
+                let _ = w.write_all(&[1u8]);
+            }
+        })
+        .ok();
+    ArchiveDragStage {
+        job,
+        rx,
+        last_rx: rx_pos,
+        last_ry: ry_pos,
+        last_mtime: mtime,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn begin_active_file_drag(
+    conn: &RustConnection,
+    win: Window,
+    cursors: &mut CursorManager,
+    scale: f32,
+    drag: &mut PendingFileDrag,
+    screen_num: usize,
+    depth: u8,
+    text: &mut TextEngine,
+    icons: &mut ExplorerIcons,
+    pal: &ExplorerPalette,
+    drag_ghost: &mut FileDragGhost,
+    xdnd_source: &mut XdndSource,
+    rx: i32,
+    ry: i32,
+    mtime: u32,
+) {
+    drag.active = true;
+    let ghost_win = drag_ghost.show(conn, screen_num, depth, text, icons, pal, drag, rx, ry, scale);
+    let mut ignore = vec![win];
+    if let Some(gw) = ghost_win {
+        ignore.push(gw);
+    }
+    xdnd_source.begin(conn, win, &drag.paths, ignore, mtime);
+    if let Some(gw) = ghost_win {
+        xdnd_source.add_ignore_window(gw);
+    }
+    cursors.set(conn, win, CursorKind::Grabbing);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clear_non_xdnd_drag_flags(
+    dragging_splitter: &mut bool,
+    dragging_col: &mut Option<(usize, i32, i32)>,
+    dragging_zoom: &mut bool,
+    dragging_nav_scroll: &mut bool,
+    dragging_content_scroll: &mut bool,
+    nav_sb_grab: &mut Option<i32>,
+    content_sb_grab: &mut Option<i32>,
+    pane2_sb_grab: &mut Option<i32>,
+    ql_sb_grab: &mut Option<i32>,
+    rubber_origin: &mut Option<(i32, i32)>,
+    rubber_band: &mut Option<(i32, i32, i32, i32)>,
+) -> bool {
+    let mut changed = false;
+    if *dragging_splitter {
+        *dragging_splitter = false;
+        changed = true;
+    }
+    if dragging_col.take().is_some() {
+        changed = true;
+    }
+    if *dragging_zoom {
+        *dragging_zoom = false;
+        changed = true;
+    }
+    if *dragging_nav_scroll {
+        *dragging_nav_scroll = false;
+        changed = true;
+    }
+    if *dragging_content_scroll {
+        *dragging_content_scroll = false;
+        changed = true;
+    }
+    let g0 = nav_sb_grab.take().is_some();
+    let g1 = content_sb_grab.take().is_some();
+    let g2 = pane2_sb_grab.take().is_some();
+    let g3 = ql_sb_grab.take().is_some();
+    if g0 || g1 || g2 || g3 {
+        changed = true;
+    }
+    let r0 = rubber_origin.take().is_some();
+    let r1 = rubber_band.take().is_some();
+    if r0 || r1 {
+        changed = true;
+    }
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cancel_active_drags(
+    conn: &RustConnection,
+    win: Window,
+    cursors: &mut CursorManager,
+    caption: &mut titlebar::CaptionState,
+    file_drag: &mut Option<PendingFileDrag>,
+    archive_stage: &mut Option<ArchiveDragStage>,
+    drag_ghost: &mut FileDragGhost,
+    xdnd_source: &mut XdndSource,
+    dragging_splitter: &mut bool,
+    dragging_col: &mut Option<(usize, i32, i32)>,
+    dragging_zoom: &mut bool,
+    dragging_nav_scroll: &mut bool,
+    dragging_content_scroll: &mut bool,
+    nav_sb_grab: &mut Option<i32>,
+    content_sb_grab: &mut Option<i32>,
+    pane2_sb_grab: &mut Option<i32>,
+    ql_sb_grab: &mut Option<i32>,
+    rubber_origin: &mut Option<(i32, i32)>,
+    rubber_band: &mut Option<(i32, i32, i32, i32)>,
+) -> bool {
+    caption.release();
+    let had_file = file_drag.take().is_some();
+    let had_stage = archive_stage.is_some();
+    cancel_archive_drag_stage(archive_stage);
+    let had_ghost = drag_ghost.window().is_some();
+    if had_file || had_ghost {
+        drag_ghost.hide(conn);
+        xdnd_source.cancel(conn, win);
+    }
+    let had_other = clear_non_xdnd_drag_flags(
+        dragging_splitter,
+        dragging_col,
+        dragging_zoom,
+        dragging_nav_scroll,
+        dragging_content_scroll,
+        nav_sb_grab,
+        content_sb_grab,
+        pane2_sb_grab,
+        ql_sb_grab,
+        rubber_origin,
+        rubber_band,
+    );
+    if had_file || had_stage || had_ghost || had_other {
+        cursors.set(conn, win, CursorKind::Arrow);
+        true
+    } else {
+        false
+    }
 }
 
 struct FileDragCtx<'a> {
@@ -10800,9 +11886,10 @@ struct FileDragCtx<'a> {
     icons: &'a mut ExplorerIcons,
     pal: &'a ExplorerPalette,
     file_drag: &'a mut Option<PendingFileDrag>,
+    archive_stage: &'a mut Option<ArchiveDragStage>,
+    stage_wake_tx: &'a UnixStream,
     drag_ghost: &'a mut FileDragGhost,
     xdnd_source: &'a mut XdndSource,
-    status_notice: &'a mut Option<(String, Instant)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10993,6 +12080,8 @@ fn handle_motion(
     nav_sb_grab: &mut Option<i32>,
     content_sb_grab: &mut Option<i32>,
     pane2_sb_grab: &mut Option<i32>,
+    ql_sb_grab: &mut Option<i32>,
+    quick_look: &mut Option<quicklook::QuickLookState>,
     nav_scroll: &mut i32,
     rubber_origin: &mut Option<(i32, i32)>,
     rubber_band: &mut Option<(i32, i32, i32, i32)>,
@@ -11000,6 +12089,7 @@ fn handle_motion(
     tab: &mut ExplorerTab,
     secondary_tab: &mut Option<ExplorerTab>,
     need_redraw: &mut bool,
+    win_maximized: bool,
 ) {
     let btn1_down = (mstate & 256) != 0;
 
@@ -11102,8 +12192,25 @@ fn handle_motion(
         return;
     }
 
+    if let Some(grab) = *ql_sb_grab {
+        if !btn1_down {
+            *ql_sb_grab = None;
+            *need_redraw = true;
+            return;
+        }
+        if let (Some(sb), Some(ref mut ql)) = (layout.quicklook_sb, quick_look.as_mut()) {
+            let next = (sb.drag_scroll(my, grab).max(0) as usize).min(layout.quicklook_max_scroll);
+            if next != ql.scroll {
+                ql.scroll = next;
+                *need_redraw = true;
+            }
+        }
+        return;
+    }
+
     if drag_ctx.file_drag.is_some() && !btn1_down {
         *drag_ctx.file_drag = None;
+        cancel_archive_drag_stage(drag_ctx.archive_stage);
         drag_ctx.drag_ghost.hide(conn);
         drag_ctx.xdnd_source.cancel(conn, win);
         cursors.set(conn, win, CursorKind::Arrow);
@@ -11111,53 +12218,52 @@ fn handle_motion(
         return;
     }
     if let Some(ref mut drag) = *drag_ctx.file_drag {
+        if drag.staging {
+            if let Some(ref mut st) = *drag_ctx.archive_stage {
+                st.last_rx = rx;
+                st.last_ry = ry;
+                st.last_mtime = mtime;
+            }
+            cursors.set(conn, win, CursorKind::Wait);
+            return;
+        }
         let thresh = render::sp(6, scale).max(6);
         if !drag.active
             && ((mx - drag.start_mx).abs() >= thresh || (my - drag.start_my).abs() >= thresh)
         {
             if let Some((archive, _, members)) = drag.archive_src.as_ref().filter(|_| !drag.staged) {
-                // Out of an archive: real files are what other windows and programs can take
+                // Extract archive members asynchronously off the pointer-grab thread so Explorer
+                // and the global X11 pointer never freeze during extraction.
+                drag.staging = true;
+                *drag_ctx.archive_stage = Some(spawn_archive_drag_stage(
+                    archive.clone(),
+                    members.clone(),
+                    drag_ctx.stage_wake_tx,
+                    rx,
+                    ry,
+                    mtime,
+                ));
                 cursors.set(conn, win, CursorKind::Wait);
                 let _ = conn.flush();
-                let job = FileJobHandle::new(JobKind::Extract, &[archive.clone()], archive);
-                match archive_fs::extract_for_clipboard(archive, members, &job) {
-                    Ok(done) if !done.top.is_empty() => {
-                        drag.paths = done.top;
-                        drag.staged = true;
-                    }
-                    res => {
-                        let why = res.err().unwrap_or_else(|| "Nothing could be taken out of the archive".into());
-                        *drag_ctx.status_notice = Some((why, Instant::now()));
-                        *drag_ctx.file_drag = None;
-                        cursors.set(conn, win, CursorKind::Arrow);
-                        *need_redraw = true;
-                        return;
-                    }
-                }
+                return;
             }
-            drag.active = true;
-            let ghost_win = drag_ctx.drag_ghost.show(
+            begin_active_file_drag(
                 conn,
+                win,
+                cursors,
+                scale,
+                drag,
                 drag_ctx.screen_num,
                 drag_ctx.depth,
                 drag_ctx.text,
                 drag_ctx.icons,
                 drag_ctx.pal,
-                drag,
+                drag_ctx.drag_ghost,
+                drag_ctx.xdnd_source,
                 rx,
                 ry,
-                scale,
+                mtime,
             );
-            let mut ignore = vec![win];
-            if let Some(gw) = ghost_win {
-                ignore.push(gw);
-            }
-            drag_ctx
-                .xdnd_source
-                .begin(conn, win, &drag.paths, ignore, mtime);
-            if let Some(gw) = ghost_win {
-                drag_ctx.xdnd_source.add_ignore_window(gw);
-            }
         }
         if drag.active {
             drag_ctx.drag_ghost.move_to(conn, drag_ctx.screen_num, rx, ry);
@@ -11225,22 +12331,11 @@ fn handle_motion(
         }
     }
 
-    if let Some((ox, oy)) = *rubber_origin {
+    if let Some(origin) = *rubber_origin {
         if btn1_down {
-            let x0 = ox.min(mx);
-            let y0 = oy.min(my);
-            let rw = (mx - ox).abs();
-            let rh = (my - oy).abs();
-            if rw > 4 || rh > 4 {
-                *rubber_band = Some((x0, y0, rw, rh));
-                let x1 = x0 + rw;
-                let y1 = y0 + rh;
-                tab.selected.clear();
-                for &(idx, ix, iy, iw, ih) in &layout.item_rects {
-                    if ix < x1 && ix + iw > x0 && iy < y1 && iy + ih > y0 {
-                        tab.selected.insert(idx);
-                    }
-                }
+            if let Some(rect) = compute_marquee_rect(origin, (mx, my), 4, rubber_band.is_some()) {
+                *rubber_band = Some(rect);
+                select_items_in_marquee(rect, &layout.item_rects, &mut tab.selected);
                 *need_redraw = true;
                 return;
             }
@@ -11249,6 +12344,17 @@ fn handle_motion(
             *rubber_band = None;
             *need_redraw = true;
         }
+    }
+
+    // Frameless mode: the window's own resize border (edges and corners) comes before any hover.
+    let held = mstate & (256 | 512 | 1024) != 0;
+    let edge = frame_edge_dir(cfg.native_frame, win_maximized, mx, my, drag_ctx.cur_w, drag_ctx.cur_h, scale);
+    if let Some(dir) = edge.filter(|_| !held) {
+        cursors.set(conn, win, resize_cursor_for_dir(dir));
+        if hover_id.take().is_some() {
+            *need_redraw = true;
+        }
+        return;
     }
 
     let nh = layout
@@ -11282,6 +12388,64 @@ fn handle_motion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frameless_resize_border_covers_all_eight_directions() {
+        // 1000 x 700 window, 12 px grip (6 logical px at 200 %): top strip 8 px, corners reach 24 px.
+        let (w, h, g) = (1000, 700, 12);
+        let at = |x, y| frameless_resize_dir(x, y, w, h, g);
+        assert_eq!(at(0, 0), Some(0), "top left");
+        assert_eq!(at(500, 0), Some(1), "top");
+        assert_eq!(at(500, 7), Some(1), "top strip is 8 px");
+        assert_eq!(at(999, 0), Some(2), "top right");
+        assert_eq!(at(999, 350), Some(3), "right");
+        assert_eq!(at(999, 699), Some(4), "bottom right");
+        assert_eq!(at(500, 699), Some(5), "bottom");
+        assert_eq!(at(500, 688), Some(5), "bottom strip is 12 px");
+        assert_eq!(at(0, 699), Some(6), "bottom left");
+        assert_eq!(at(0, 350), Some(7), "left");
+        // Generous corners along each edge.
+        assert_eq!(at(20, 0), Some(0));
+        assert_eq!(at(0, 20), Some(0));
+        assert_eq!(at(980, 699), Some(4));
+        assert_eq!(at(999, 680), Some(4));
+        assert_eq!(at(985, 3), Some(2));
+    }
+
+    #[test]
+    fn frameless_resize_border_leaves_the_inside_and_caption_buttons_alone() {
+        let (w, h, g) = (1000, 700, 12);
+        let at = |x, y| frameless_resize_dir(x, y, w, h, g);
+        for (x, y) in [(500, 350), (12, 350), (987, 350), (500, 8), (500, 687), (30, 30)] {
+            assert_eq!(at(x, y), None, "({x}, {y}) is inside");
+        }
+        // The caption buttons sit at the top right below the thin top strip: only that strip and
+        // the corner reach resize, the rest of the close button (well inside the right strip) clicks.
+        assert_eq!(at(960, 20), None, "close button");
+        assert_eq!(at(900, 4), Some(1), "top strip above the buttons");
+        // Outside the window, no grip, or a degenerate size: nothing.
+        assert_eq!(at(-1, 10), None);
+        assert_eq!(at(1000, 10), None);
+        assert_eq!(at(10, 700), None);
+        assert_eq!(frameless_resize_dir(0, 0, w, h, 0), None);
+        assert_eq!(frameless_resize_dir(0, 0, 0, 0, g), None);
+    }
+
+    #[test]
+    fn frame_edge_is_only_for_frameless_restored_windows() {
+        assert_eq!(frame_edge_dir(false, false, 0, 350, 1000, 700, 2.0), Some(7));
+        assert_eq!(frame_edge_dir(true, false, 0, 350, 1000, 700, 2.0), None, "native frame: the WM resizes");
+        assert_eq!(frame_edge_dir(false, true, 0, 350, 1000, 700, 2.0), None, "maximized: no free edges");
+        assert_eq!(frame_edge_dir(false, false, 6, 350, 1000, 700, 1.0), None, "6 px at 100 %");
+        assert_eq!(frame_edge_dir(false, false, 11, 350, 1000, 700, 2.0), Some(7), "12 px at 200 %");
+        for (dir, kind) in [
+            (0, CursorKind::ResizeNWSE), (4, CursorKind::ResizeNWSE), (2, CursorKind::ResizeNESW),
+            (6, CursorKind::ResizeNESW), (1, CursorKind::ResizeNS), (5, CursorKind::ResizeNS),
+            (3, CursorKind::ResizeEW), (7, CursorKind::ResizeEW),
+        ] {
+            assert_eq!(resize_cursor_for_dir(dir), kind, "{dir}");
+        }
+    }
     use nfua_common_rs::text::FontRole;
 
     fn collect_labels(items: &[MenuItem], out: &mut Vec<String>) {
@@ -11360,6 +12524,7 @@ mod tests {
 
     #[test]
     fn test_all_context_menus_populated_and_zero_truncation_200pct() {
+        let _i18n_guard = test_locale_guard("en");
         let mut text = TextEngine::new(None).expect("TextEngine");
         let cfg = ExplorerConfig {
             show_hidden: false,
@@ -11675,6 +12840,7 @@ mod tests {
 
     #[test]
     fn test_archive_browsing_zip_and_targz_and_zipslip_guard() {
+        let _i18n_guard = test_locale_guard("en");
         let root = PathBuf::from(format!("/tmp/nfua-explorer-test-arcbrowse-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let src = root.join("src");
@@ -11793,6 +12959,7 @@ mod tests {
 
     #[test]
     fn test_archive_history_search_sort_status_and_read_only_guard() {
+        let _i18n_guard = test_locale_guard("en");
         let root = PathBuf::from(format!("/tmp/nfua-explorer-test-arcui-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("src/docs/nested")).unwrap();
@@ -11929,6 +13096,7 @@ mod tests {
 
     #[test]
     fn test_archive_works_like_a_folder_drop_menu_and_rename() {
+        let _i18n_guard = test_locale_guard("en");
         let root = PathBuf::from(format!("/tmp/nfua-explorer-test-arcfolder-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("src/KESH/sub")).unwrap();
@@ -12093,6 +13261,7 @@ mod tests {
 
     #[test]
     fn test_properties_folder_inside_drive_vs_drive_root() {
+        let _i18n_guard = test_locale_guard("en");
         let data_drv = DriveInfo {
             key: "uuid-datadrv".into(),
             label: "DataDrive".into(),
@@ -12120,8 +13289,8 @@ mod tests {
         // 1. Right-clicking Screenshots inside DataDrive (D:) -> Folder Properties (Paths), NOT Drive Properties!
         let r1 = resolve_properties_target(
             &Location::Dir(drive_root.clone()),
-            &[folder.clone()],
-            Some(&[folder.clone()]),
+            std::slice::from_ref(&folder),
+            Some(std::slice::from_ref(&folder)),
             None,
             &local,
             &[],
@@ -12148,7 +13317,7 @@ mod tests {
             &local,
             &[],
         );
-        assert_eq!(r3, ResolvedPropsTarget::Drive(data_drv.clone()));
+        assert_eq!(r3, ResolvedPropsTarget::Drive(Box::new(data_drv.clone())));
 
         // 4. Drive tile on This PC -> Drive Properties!
         let r4 = resolve_properties_target(
@@ -12159,11 +13328,12 @@ mod tests {
             &local,
             &[],
         );
-        assert_eq!(r4, ResolvedPropsTarget::Drive(data_drv));
+        assert_eq!(r4, ResolvedPropsTarget::Drive(Box::new(data_drv)));
     }
 
     #[test]
     fn test_menu_arranger_persistence_reorder_and_hide() {
+        let _i18n_guard = test_locale_guard("en");
         let dir = PathBuf::from(format!("/tmp/nfua-explorer-test-menuorder-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -12278,6 +13448,7 @@ mod tests {
 
     #[test]
     fn test_this_pc_and_mapped_drive_menus_1_to_1() {
+        let _i18n_guard = test_locale_guard("en");
         let mut text = TextEngine::new(None).expect("TextEngine");
         let mut cfg = ExplorerConfig {
             show_hidden: false,
@@ -12601,6 +13772,7 @@ mod tests {
 
     #[test]
     fn test_sidebar_scroll_and_properties_dialog_clicks_on_xvfb() {
+        let _i18n_guard = test_locale_guard("en");
         let Some(xvfb) = PrivateXvfb::start() else {
             return; // Xvfb unavailable in minimal environment
         };
@@ -12709,6 +13881,7 @@ mod tests {
             secondary_tab: None,
             active_pane: 0,
             ntfs_banner: None,
+            quick_look: None,
         };
         let out_top = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, 1.0, &st_top);
         assert!(out_top.nav_max_scroll > 0, "sidebar must need scrolling with 25 rows in 420px window");
@@ -12739,27 +13912,25 @@ mod tests {
             // Wait for modal dialog window (444x486) to map on root
             let mut dlg_win: Option<Window> = None;
             for _ in 0..120 {
-                if let Ok(tree) = c2.query_tree(root2).and_then(|c| Ok(c.reply())) {
-                    if let Ok(rep) = tree {
-                        for &w in rep.children.iter().rev() {
-                            let viewable = c2
-                                .get_window_attributes(w)
-                                .ok()
-                                .and_then(|c| c.reply().ok())
-                                .is_some_and(|a| a.map_state == x11rb::protocol::xproto::MapState::VIEWABLE);
-                            let right_sz = c2
-                                .get_geometry(w)
-                                .ok()
-                                .and_then(|c| c.reply().ok())
-                                .is_some_and(|g| g.width == 444 && g.height == 486);
-                            if viewable && right_sz {
-                                dlg_win = Some(w);
-                                break;
-                            }
-                        }
-                        if dlg_win.is_some() {
+                if let Ok(Ok(rep)) = c2.query_tree(root2).map(|c| c.reply()) {
+                    for &w in rep.children.iter().rev() {
+                        let viewable = c2
+                            .get_window_attributes(w)
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .is_some_and(|a| a.map_state == x11rb::protocol::xproto::MapState::VIEWABLE);
+                        let right_sz = c2
+                            .get_geometry(w)
+                            .ok()
+                            .and_then(|c| c.reply().ok())
+                            .is_some_and(|g| g.width == 444 && g.height == 486);
+                        if viewable && right_sz {
+                            dlg_win = Some(w);
                             break;
                         }
+                    }
+                    if dlg_win.is_some() {
+                        break;
                     }
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -12846,6 +14017,7 @@ mod tests {
 
     #[test]
     fn test_my_pc_naming_and_explorer_search() {
+        let _i18n_guard = test_locale_guard("en");
         assert_eq!(Location::ThisPc.title(), "My PC");
         let crumbs = render::build_breadcrumbs(&Location::ThisPc, &[], &[]);
         assert_eq!(crumbs.first().map(|(l, _)| l.as_str()), Some("My PC"));
@@ -12918,6 +14090,7 @@ mod tests {
 
     #[test]
     fn test_wave1_search_from_this_pc_menu_properties_rename_and_restore() {
+        let _i18n_guard = test_locale_guard("en");
         let tmp = PathBuf::from(format!("/tmp/nfua-explorer-test-w1-search-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let sub = tmp.join("projects/alpha");
@@ -13000,6 +14173,7 @@ mod tests {
 
     #[test]
     fn test_wave1_properties_stale_ctx_regression_and_tiles_no_gap() {
+        let _i18n_guard = test_locale_guard("en");
         let tmp = PathBuf::from(format!("/tmp/nfua-explorer-test-w1-props-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let folder = tmp.join("Photos");
@@ -13034,8 +14208,8 @@ mod tests {
         // Step 1: Right-click `Photos` folder while inside `tmp` -> Properties targets `Photos`
         let r_folder = resolve_properties_target(
             &Location::Dir(tmp.clone()),
-            &[folder.clone()],
-            Some(&[folder.clone()]),
+            std::slice::from_ref(&folder),
+            Some(std::slice::from_ref(&folder)),
             None,
             &local,
             &[],
@@ -13046,7 +14220,7 @@ mod tests {
         // Properties MUST resolve to `a.png`, NEVER the enclosing `Photos` folder or drive!
         let r_file = resolve_properties_target(
             &Location::Dir(folder.clone()),
-            &[photo_a.clone()],
+            std::slice::from_ref(&photo_a),
             None,
             None,
             &local,
@@ -13116,6 +14290,7 @@ mod tests {
                 secondary_tab: None,
                 active_pane: 0,
                 ntfs_banner: None,
+                quick_look: None,
             };
             let out = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, 1.0, &st);
             let h0 = out.hits.iter().find(|h| h.id == "row:0").expect("tile 0 hit");
@@ -13283,6 +14458,7 @@ mod tests {
 
     #[test]
     fn test_wave1_recent_xbel_parsing_and_settings_key_table_parity() {
+        let _i18n_guard = test_locale_guard("en");
         let tmp = PathBuf::from(format!("/tmp/nfua-explorer-test-w1-recent-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -13400,6 +14576,7 @@ mod tests {
 
     #[test]
     fn test_wave2_folder_options_config_roundtrip_and_defaults() {
+        let _i18n_guard = test_locale_guard("en");
         use options_ui::{FolderOptionsValues, OptionsTab};
 
         assert_eq!(OptionsTab::from_str("general"), OptionsTab::General);
@@ -13462,6 +14639,7 @@ mod tests {
 
     #[test]
     fn test_wave2_openwith_discovery_and_paint_never_default() {
+        let _i18n_guard = test_locale_guard("en");
         let tmp = PathBuf::from(format!("/tmp/nfua-explorer-test-w2-openwith-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let apps_dir = tmp.join("applications");
@@ -13523,6 +14701,7 @@ mod tests {
 
     #[test]
     fn test_wave2_batch_rename_templates_collisions_and_undo() {
+        let _i18n_guard = test_locale_guard("en");
         use panels_ui::{
             execute_batch_rename, preview_batch_rename, BatchRenameMode, FindReplaceOpts,
             NumberedOpts,
@@ -13594,7 +14773,7 @@ mod tests {
         };
         // No {n} -> auto-appends (1),(2),(3) so no collision; test explicit duplicate via FindReplace
         let _ = same_num;
-        let dup_all = vec![a.clone(), b.clone()];
+        let dup_all = [a.clone(), b.clone()];
         let rows_dup = vec![
             panels_ui::BatchRenameRow {
                 old_path: dup_all[0].clone(),
@@ -13636,6 +14815,7 @@ mod tests {
 
     #[test]
     fn test_wave2_tags_xattr_roundtrip_and_details_columns() {
+        let _i18n_guard = test_locale_guard("en");
         let tmp = PathBuf::from(format!("/tmp/nfua-explorer-test-w2-tags-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -13668,6 +14848,7 @@ mod tests {
 
     #[test]
     fn test_wave2_dual_pane_split_and_transfer_target() {
+        let _i18n_guard = test_locale_guard("en");
         let tmp = PathBuf::from(format!("/tmp/nfua-explorer-test-w2-dual-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let dir_a = tmp.join("left");
@@ -13742,6 +14923,7 @@ mod tests {
 
     #[test]
     fn test_wave2_image_convert_ntfs_session_recycle_and_busy() {
+        let _i18n_guard = test_locale_guard("en");
         let tmp = PathBuf::from(format!("/tmp/nfua-explorer-test-w2-extras-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
@@ -13900,6 +15082,7 @@ mod tests {
 
     #[test]
     fn test_drive_dialog_flags_and_special_location_targets() {
+        let _i18n_guard = test_locale_guard("en");
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
         assert_eq!(startup_action_for(&s(&["--map-drive"])), Some("map_network_drive"));
         assert_eq!(
@@ -13973,6 +15156,7 @@ mod tests {
             secondary_tab: None,
             active_pane: 0,
             ntfs_banner: None,
+            quick_look: None,
         };
         let mut surf = ShmSurface::new_offscreen(1000, 640);
         let out = render::render_explorer(&mut surf, &mut text, &mut icons, pal, 1.0, &st);
@@ -14012,6 +15196,7 @@ mod tests {
 
     #[test]
     fn test_render_modern_rounded_fields_and_no_classic_grey() {
+        let _i18n_guard = test_locale_guard("en");
         use nfua_common_rs::theme::UiStyle;
         let classic = ExplorerPalette::for_style(false, "#0078d7", UiStyle::Classic);
         let modern = ExplorerPalette::for_style(false, "#0078d7", UiStyle::Modern);
@@ -14034,7 +15219,9 @@ mod tests {
             assert_eq!(rgb_at(&ms, x + w / 2, y), modern.border, "Modern field hairline");
         }
         // No Classic flat surfaces leak into the Modern frame.
-        let count = |s: &ShmSurface, c: (u8, u8, u8)| s.pixels().chunks_exact(4).filter(|p| (p[2], p[1], p[0]) == c).count();
+        let count = |s: &ShmSurface, c: (u8, u8, u8)| {
+            s.pixels().as_chunks::<4>().0.iter().filter(|p| (p[2], p[1], p[0]) == c).count()
+        };
         for c in [classic.bg, classic.chrome, classic.nav, classic.status, classic.ftab, classic.scroll_track] {
             assert!(count(&ms, c) < 60, "Classic grey {c:?} in Modern Explorer");
         }
@@ -14203,6 +15390,7 @@ mod tests {
 
     #[test]
     fn test_grid_label_rects_and_bounded_rename_box_on_xvfb() {
+        let _i18n_guard = test_locale_guard("en");
         let Some(xvfb) = PrivateXvfb::start() else {
             return; // Xvfb unavailable in minimal environment
         };
@@ -14269,6 +15457,7 @@ mod tests {
             secondary_tab: None,
             active_pane: 0,
             ntfs_banner: None,
+            quick_look: None,
         };
 
         let out = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, 1.0, &st);
@@ -14481,5 +15670,1024 @@ mod tests {
         assert_eq!(idle_poll_timeout_ms(this_pc(15_000)), 15_000);
         assert_eq!(idle_poll_timeout_ms(this_pc(0)), 10);
         assert_eq!(idle_poll_timeout_ms(this_pc(u64::MAX)), IDLE_POLL_MAX_MS);
+    }
+
+    #[test]
+    fn test_warm_cream_and_pastel_modern_rendering_surfaces() {
+        let _i18n_guard = test_locale_guard("en");
+        use nfua_common_rs::themes_gallery::{apply_theme_to_config_dir, find_theme};
+
+        let dir = env::temp_dir().join(format!("nfua-explorer-warm-render-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let theme_json = dir.join("shell").join("theme.json");
+
+        // Warm Cream transforms sidebar, toolbar, file pane, and status bar into warm paper
+        let wc = find_theme("warm-cream").expect("warm-cream preset");
+        apply_theme_to_config_dir(wc, &dir).expect("apply warm-cream");
+        let wpal = ExplorerPalette::from_theme_file(&theme_json);
+        assert!(wpal.light && wpal.modern);
+        assert_eq!(wpal.bg, (0xff, 0xfd, 0xf8));
+        assert_eq!(wpal.status, (0xfa, 0xf5, 0xeb));
+        assert_eq!(wpal.text, (0x2c, 0x24, 0x1e));
+        assert_eq!(wpal.accent, (0xc8, 0x5a, 0x32));
+
+        if let Some((wsurf, wout)) = render_frame_px(&wpal) {
+            let count = |s: &ShmSurface, c: (u8, u8, u8)| {
+                s.pixels().as_chunks::<4>().0.iter().filter(|p| (p[2], p[1], p[0]) == c).count()
+            };
+            assert!(count(&wsurf, wpal.bg) > 10_000, "Warm Cream file pane bg missing");
+            assert!(count(&wsurf, wpal.status) > 2_000, "Warm Cream status bar missing");
+            assert!(count(&wsurf, wpal.nav) > 2_000, "Warm Cream sidebar missing");
+            assert!(count(&wsurf, wpal.chrome) > 2_000, "Warm Cream toolbar missing");
+            assert_eq!(count(&wsurf, (0xf2, 0xf6, 0xfc)), 0, "cool Titanium base leaked");
+            assert_eq!(count(&wsurf, (0xea, 0xf0, 0xf8)), 0, "cool Titanium sidebar leaked");
+            assert!(wout.nav_rect.2 > 0 && wout.content_rect.2 > 0);
+        }
+
+        // Latte Linen, Sakura Pastel & Sky Pastel propagate with WCAG AA contrast
+        for id in ["latte-linen", "sakura-pastel", "sky-pastel"] {
+            let preset = find_theme(id).expect("pastel preset");
+            apply_theme_to_config_dir(preset, &dir).unwrap();
+            let ppal = ExplorerPalette::from_theme_file(&theme_json);
+            assert_eq!(ppal.bg, preset.card_bg);
+            assert_eq!(ppal.status, preset.surface_bg);
+            assert!(theme::contrast_ratio_rgb(ppal.text, ppal.bg) >= 4.5);
+            assert!(theme::contrast_ratio_rgb(ppal.text, ppal.nav) >= 4.5);
+            assert!(theme::contrast_ratio_rgb(ppal.text, ppal.status) >= 4.5);
+        }
+
+        // NFUA Obsidian keeps deep navy-slate Titanium Neon fidelity
+        let obs = find_theme("nfua-obsidian").expect("nfua-obsidian");
+        apply_theme_to_config_dir(obs, &dir).unwrap();
+        let opal = ExplorerPalette::from_theme_file(&theme_json);
+        assert!(!opal.light && opal.modern);
+        assert_eq!(opal.status, (0x0b, 0x10, 0x18));
+        assert_eq!(opal.bg, (0x10, 0x18, 0x26));
+        assert_eq!(opal.text, (0xee, 0xf4, 0xff));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_explorer_i18n_uk_and_de_sidebar_menus_status_and_reload() {
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let tmp = env::temp_dir().join(format!("nfua-explorer-i18n-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let locale_path = tmp.join("locale.json");
+
+        // Guard serializes access to ACTIVE_LOCALE_IDX & NFUA_LOCALE_FILE and restores both on drop.
+        let _guard = test_locale_guard("uk");
+        env::set_var("NFUA_LOCALE_FILE", &locale_path);
+
+        let home = tmp.join("home");
+        for folder in ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"] {
+            fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        let sample_file = home.join("Documents").join("note.txt");
+        fs::write(&sample_file, b"hello").unwrap();
+
+        let cfg = make_test_config();
+        let undo = UndoStack::default();
+        let mut tab = ExplorerTab::new(
+            Location::Dir(home.join("Documents")),
+            false,
+            ViewMode::Details,
+            SortBy::Name,
+            false,
+            true,
+        );
+        tab.selected.insert(0);
+
+        let assert_locale_surface = |lang: &str, expected: &[(&str, &str)], text: &mut TextEngine| {
+            let mut lookup = HashMap::new();
+            for &(k, v) in expected {
+                lookup.insert(k, v);
+            }
+            // 1. Sidebar quick-access & special labels
+            assert_eq!(render::sidebar_special_label("qa"), lookup["home"]);
+            assert_eq!(render::sidebar_pin_label_for(lang, &home, &home), lookup["home"]);
+            assert_eq!(render::sidebar_pin_label_for(lang, &home.join("Desktop"), &home), lookup["desktop"]);
+            assert_eq!(render::sidebar_pin_label_for(lang, &home.join("Documents"), &home), lookup["documents"]);
+            assert_eq!(render::sidebar_pin_label_for(lang, &home.join("Downloads"), &home), lookup["downloads"]);
+            assert_eq!(render::sidebar_pin_label_for(lang, &home.join("Pictures"), &home), lookup["pictures"]);
+            assert_eq!(render::sidebar_pin_label_for(lang, &home.join("Music"), &home), lookup["music"]);
+            assert_eq!(render::sidebar_pin_label_for(lang, &home.join("Videos"), &home), lookup["videos"]);
+            assert_eq!(render::sidebar_special_label("trash"), lookup["trash"]);
+            assert_eq!(render::sidebar_special_label("pc"), lookup["this_computer"]);
+
+            // 2. Standard context menus & Home/View menubars + zero truncation at 200%
+            let sel_tab = tab.clone();
+            let mut bg_tab = tab.clone();
+            bg_tab.selected.clear();
+            let mut sel_labels = Vec::new();
+            let fm = build_file_context_menu(&sel_tab, &cfg, true, &undo);
+            collect_labels(&fm, &mut sel_labels);
+            assert_no_menu_truncation(&fm, text, 2.0);
+            for key in ["copy", "cut", "rename", "delete", "properties"] {
+                assert!(
+                    sel_labels.iter().any(|l| l == lookup[key]),
+                    "[{lang}] selection ctx menu missing {key}='{}': {sel_labels:?}",
+                    lookup[key]
+                );
+            }
+
+            let bgm = build_file_context_menu(&bg_tab, &cfg, true, &undo);
+            let mut bg_labels = Vec::new();
+            collect_labels(&bgm, &mut bg_labels);
+            assert_no_menu_truncation(&bgm, text, 2.0);
+            for key in ["paste", "new_folder", "refresh", "properties"] {
+                assert!(
+                    bg_labels.iter().any(|l| l == lookup[key]),
+                    "[{lang}] bg ctx menu missing {key}='{}': {bg_labels:?}",
+                    lookup[key]
+                );
+            }
+
+            let hm = build_menubar_items("Home", &sel_tab, &cfg, true, &undo, 1);
+            let mut hm_labels = Vec::new();
+            collect_labels(&hm, &mut hm_labels);
+            assert_no_menu_truncation(&hm, text, 2.0);
+            for key in ["copy", "cut", "paste", "rename", "delete", "properties", "new_folder"] {
+                assert!(
+                    hm_labels.iter().any(|l| l == lookup[key]),
+                    "[{lang}] Home menu missing {key}='{}': {hm_labels:?}",
+                    lookup[key]
+                );
+            }
+
+            let vm = build_menubar_items("View", &sel_tab, &cfg, true, &undo, 1);
+            let mut vm_labels = Vec::new();
+            collect_labels(&vm, &mut vm_labels);
+            assert_no_menu_truncation(&vm, text, 2.0);
+            assert!(vm_labels.iter().any(|l| l == lookup["refresh"]));
+
+            // 3. Status bar format_items_count
+            assert_eq!(
+                status_info::segments(251, None, &[], None, None),
+                [lookup["count_251"]]
+            );
+        };
+
+        // Test live locale reload for Ukrainian ("uk")
+        i18n::save_locale_to(&locale_path, "uk").expect("save uk");
+        assert_eq!(i18n::reload_active_locale(), "uk");
+        assert_locale_surface(
+            "uk",
+            &[
+                ("home", "Головна"),
+                ("desktop", "Стільниця"),
+                ("documents", "Документи"),
+                ("downloads", "Завантаження"),
+                ("pictures", "Зображення"),
+                ("music", "Музика"),
+                ("videos", "Відео"),
+                ("trash", "Кошик"),
+                ("this_computer", "Цей комп'ютер"),
+                ("copy", "Копіювати"),
+                ("cut", "Вирізати"),
+                ("paste", "Вставити"),
+                ("rename", "Перейменувати"),
+                ("delete", "Видалити"),
+                ("properties", "Властивості"),
+                ("new_folder", "Нова тека"),
+                ("refresh", "Оновити"),
+                ("count_251", "251 елементів"),
+            ],
+            &mut text,
+        );
+        assert_eq!(parse_target_with_drives("Цей комп'ютер", false, &[], &[]).0, Location::ThisPc);
+        assert_eq!(parse_target_with_drives("Головна", false, &[], &[]).0, Location::QuickAccess);
+        assert_eq!(parse_target_with_drives("Кошик", false, &[], &[]).0, Location::Trash);
+
+        // Test live locale reload for German ("de")
+        i18n::save_locale_to(&locale_path, "de").expect("save de");
+        assert_eq!(i18n::reload_active_locale(), "de");
+        assert_locale_surface(
+            "de",
+            &[
+                ("home", "Start"),
+                ("desktop", "Desktop"),
+                ("documents", "Dokumente"),
+                ("downloads", "Downloads"),
+                ("pictures", "Bilder"),
+                ("music", "Musik"),
+                ("videos", "Videos"),
+                ("trash", "Papierkorb"),
+                ("this_computer", "Dieser Computer"),
+                ("copy", "Kopieren"),
+                ("cut", "Ausschneiden"),
+                ("paste", "Einfügen"),
+                ("rename", "Umbenennen"),
+                ("delete", "Löschen"),
+                ("properties", "Eigenschaften"),
+                ("new_folder", "Neuer Ordner"),
+                ("refresh", "Aktualisieren"),
+                ("count_251", "251 Elemente"),
+            ],
+            &mut text,
+        );
+
+        // English default remains 100% compatible with existing default labels & tests
+        i18n::set_active_locale("en").expect("set en");
+        assert_eq!(render::sidebar_special_label("qa"), "Quick access");
+        assert_eq!(render::sidebar_special_label("pc"), "My PC");
+        assert_eq!(render::sidebar_special_label("trash"), "Recycle Bin");
+        assert_eq!(render::sidebar_pin_label_for("en", &home, &home), "Home");
+        assert_eq!(render::sidebar_pin_label_for("en", &home.join("Desktop"), &home), "Desktop");
+        assert_eq!(render::sidebar_pin_label_for("en", &home.join("Documents"), &home), "Documents");
+        assert_eq!(render::sidebar_pin_label_for("en", &home.join("Downloads"), &home), "Downloads");
+        assert_eq!(render::sidebar_pin_label_for("en", &home.join("Pictures"), &home), "Pictures");
+        assert_eq!(render::sidebar_pin_label_for("en", &home.join("Music"), &home), "Music");
+        assert_eq!(render::sidebar_pin_label_for("en", &home.join("Videos"), &home), "Videos");
+        assert_eq!(status_info::segments(1, None, &[], None, None), ["1 item"]);
+        assert_eq!(status_info::segments(251, None, &[], None, None), ["251 items"]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_double_buffered_shm_ping_pong_and_expose_front_slot() {
+        let _i18n_guard = test_locale_guard("en");
+        // Deterministic offscreen ping-pong verification
+        let mut off = ShmSurface::new_offscreen(120, 80);
+        off.enable_double_buffer_offscreen();
+        assert!(off.is_double_buffered());
+        assert_eq!(off.active_buffer_index(), 0);
+        assert_eq!(off.front_buffer_index(), 0);
+        off.clear((0xff, 0xfd, 0xf8));
+        assert_eq!(rgb_at(&off, 10, 10), (0xff, 0xfd, 0xf8));
+        off.swap_buffers();
+        assert_eq!(off.active_buffer_index(), 1);
+        assert_eq!(off.front_buffer_index(), 0);
+
+        // Full X11 MIT-SHM verification on private Xvfb (never touching :0)
+        let Some(xvfb) = PrivateXvfb::start() else {
+            return;
+        };
+        let (conn, screen_num) = RustConnection::connect(Some(&xvfb.display)).expect("connect Xvfb");
+        let zfw = window_geom::create_zero_flicker_window(
+            &conn,
+            screen_num,
+            0,
+            0,
+            640,
+            400,
+            320,
+            200,
+            None,
+            EventMask::EXPOSURE,
+        )
+        .expect("create hidden Xvfb window");
+        let win = zfw.window;
+        let gc = zfw.gc;
+        let depth = zfw.depth;
+
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let mut icons = ExplorerIcons::new("classic");
+        let pal = ExplorerPalette::for_style(true, "#c85a32", nfua_common_rs::theme::UiStyle::Modern);
+        let dir = env::temp_dir().join(format!("nfua-explorer-shm2buf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tabs = vec![ExplorerTab::new(Location::Dir(dir.clone()), false, ViewMode::Details, SortBy::Name, false, true)];
+        let frames = theme_pal::FramesSettings::default();
+        let groups = HashSet::new();
+        let cut = HashSet::new();
+        let edit = render::LineEditState::default();
+        let st = RenderState {
+            tabs: &tabs,
+            active_tab: 0,
+            pins: &[],
+            local_drives: &[],
+            net_drives: &[],
+            collapsed_groups: &groups,
+            nav_visible: true,
+            nav_width_log: 200,
+            nav_scroll: 0,
+            col_widths_log: [260, 140, 110, 80],
+            native_frame: true,
+            maximized: false,
+            active_window: true,
+            frames: &frames,
+            hover_id: None,
+            open_menu_tab: None,
+            selected_drive_key: None,
+            cut_paths: &cut,
+            show_ext: true,
+            folder_previews: false,
+            qa_expanded: true,
+            pc_expanded: true,
+            addr_editing: false,
+            addr_edit: &edit,
+            search_focused: false,
+            search_select_all: false,
+            search_loading: false,
+            quick_filter_open: false,
+            quick_filter: "",
+            type_ahead_badge: None,
+            inline_rename: None,
+            dragging_zoom: false,
+            dragging_nav_scroll: false,
+            dragging_content_scroll: false,
+            rubber_band: None,
+            status_notice: None,
+            show_col_tags: false,
+            show_col_rating: false,
+            details_pane: None,
+            secondary_tab: None,
+            active_pane: 0,
+            ntfs_banner: None,
+            quick_look: None,
+        };
+
+        let mut surf = ShmSurface::new(&conn);
+        surf.enable_double_buffer(&conn);
+        surf.ensure_size(&conn, 640, 400);
+        assert!(surf.is_double_buffered());
+        assert!(surf.is_allocated());
+
+        // Frame 0 pre-map + map + swap -> draw_idx flips 0 -> 1, front_idx stays 0
+        surf.sync_before_draw(&conn).unwrap();
+        let _ = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, 1.0, &st);
+        surf.present_async(&conn, win, gc, depth).unwrap();
+        let _ = conn.map_window(win);
+        surf.present_and_swap(&conn, win, gc, depth).unwrap();
+        assert_eq!(surf.front_buffer_index(), 0);
+        assert_eq!(surf.active_buffer_index(), 1);
+
+        // Expose repair reads fresh front slot (0) cleanly while back slot (1) is untouched
+        repaint_front_buffer(&surf, &conn, win, gc, depth);
+        surf.present_rect(&conn, win, gc, depth, 10, 10, 80, 60).unwrap();
+
+        // Frame 1 into slot 1 -> present_and_swap updates front_idx to 1 and flips draw_idx back to 0
+        surf.sync_before_draw(&conn).unwrap();
+        let _ = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, 1.0, &st);
+        surf.present_and_swap(&conn, win, gc, depth).unwrap();
+        assert_eq!(surf.front_buffer_index(), 1);
+        assert_eq!(surf.active_buffer_index(), 0);
+
+        // HIDE release + re-show re-allocates double buffer cleanly
+        surf.release(&conn);
+        assert!(surf.is_double_buffered());
+        surf.ensure_size(&conn, 640, 400);
+        assert!(surf.is_allocated());
+        surf.release(&conn);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_quick_look_space_esc_arrow_stepping_and_full_render() {
+        let _i18n_guard = test_locale_guard("en");
+        let dir = env::temp_dir().join(format!("nfua-explorer-ql-nav-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("00_folder")).unwrap();
+        fs::write(dir.join("00_folder").join("nested.txt"), b"inside").unwrap();
+
+        let png_p = dir.join("01_pic.png");
+        {
+            let f = fs::File::create(&png_p).unwrap();
+            let mut enc = png::Encoder::new(f, 320, 180);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&vec![140u8; 320 * 180 * 4]).unwrap();
+        }
+        fs::write(
+            dir.join("02_code.rs"),
+            b"// Header comment\nfn hello() {\n    println!(\"hi\");\n}\n",
+        )
+        .unwrap();
+        let zip_st = Command::new("zip")
+            .args(["-q"])
+            .arg(dir.join("03_pack.zip"))
+            .arg("01_pic.png")
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(zip_st.success());
+
+        let mut tab = ExplorerTab::new(
+            Location::Dir(dir.clone()),
+            false,
+            ViewMode::Details,
+            SortBy::Name,
+            false,
+            true,
+        );
+        assert_eq!(tab.filtered.len(), 4);
+
+        let mut icons = ExplorerIcons::new("classic");
+        let mut cache = quicklook::QuickLookCache::default();
+        let mut ql: Option<quicklook::QuickLookState> = None;
+
+        // 1. Space with nothing selected does NOT open Quick-Look
+        let act0 = handle_quick_look_key(
+            &mut ql, 0x20, false, false, false, &mut tab, &mut icons, &mut cache, 1, 10, 0, 0, 10, 1000, 640, 1.0,
+        );
+        assert_eq!(act0, QuickLookKeyAction::Consumed { redraw: false });
+        assert!(ql.is_none());
+
+        // 2. Select 01_pic.png (index 1) and press Space -> opens Image Quick-Look
+        let pic_idx = tab.filtered[1];
+        tab.selected.insert(pic_idx);
+        tab.anchor = Some(pic_idx);
+        let act1 = handle_quick_look_key(
+            &mut ql, 0x20, false, false, false, &mut tab, &mut icons, &mut cache, 1, 10, 0, 0, 10, 1000, 640, 1.0,
+        );
+        assert_eq!(act1, QuickLookKeyAction::Consumed { redraw: true });
+        assert_eq!(ql.as_ref().unwrap().name, "01_pic.png");
+        assert!(matches!(ql.as_ref().unwrap().kind, quicklook::QuickLookKind::Image { orig_w: 320, orig_h: 180, .. }));
+
+        // 3. Down -> advances selection to 02_code.rs and live-updates Quick-Look
+        handle_quick_look_key(
+            &mut ql, XK_DOWN, false, false, false, &mut tab, &mut icons, &mut cache, 1, 10, 0, 0, 10, 1000, 640, 1.0,
+        );
+        assert_eq!(tab.selected_paths(), vec![dir.join("02_code.rs")]);
+        assert_eq!(ql.as_ref().unwrap().name, "02_code.rs");
+        assert!(matches!(ql.as_ref().unwrap().kind, quicklook::QuickLookKind::Text { .. }));
+
+        // 4. Right -> advances selection to 03_pack.zip and live-updates Quick-Look
+        handle_quick_look_key(
+            &mut ql, XK_RIGHT, false, false, false, &mut tab, &mut icons, &mut cache, 1, 10, 0, 0, 10, 1000, 640, 1.0,
+        );
+        assert_eq!(tab.selected_paths(), vec![dir.join("03_pack.zip")]);
+        assert_eq!(ql.as_ref().unwrap().name, "03_pack.zip");
+        assert!(matches!(ql.as_ref().unwrap().kind, quicklook::QuickLookKind::Archive { .. }));
+
+        // 5. Up -> steps back to 02_code.rs; Left twice -> steps to 00_folder
+        handle_quick_look_key(
+            &mut ql, XK_UP, false, false, false, &mut tab, &mut icons, &mut cache, 1, 10, 0, 0, 10, 1000, 640, 1.0,
+        );
+        assert_eq!(ql.as_ref().unwrap().name, "02_code.rs");
+        handle_quick_look_key(
+            &mut ql, XK_LEFT, false, false, false, &mut tab, &mut icons, &mut cache, 1, 10, 0, 0, 10, 1000, 640, 1.0,
+        );
+        handle_quick_look_key(
+            &mut ql, XK_LEFT, false, false, false, &mut tab, &mut icons, &mut cache, 1, 10, 0, 0, 10, 1000, 640, 1.0,
+        );
+        assert_eq!(ql.as_ref().unwrap().name, "00_folder");
+        assert!(matches!(ql.as_ref().unwrap().kind, quicklook::QuickLookKind::Folder { item_count: 1, .. }));
+
+        // 6. Full offscreen Explorer render with Quick-Look overlay open
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let pal = ExplorerPalette::for_style(false, "#0078d7", nfua_common_rs::theme::UiStyle::Modern);
+        let frames = theme_pal::FramesSettings::default();
+        let groups = HashSet::new();
+        let cut = HashSet::new();
+        let edit = render::LineEditState::default();
+        let tabs = vec![tab.clone()];
+        let st = RenderState {
+            tabs: &tabs,
+            active_tab: 0,
+            pins: &[],
+            local_drives: &[],
+            net_drives: &[],
+            collapsed_groups: &groups,
+            nav_visible: true,
+            nav_width_log: 200,
+            nav_scroll: 0,
+            col_widths_log: [260, 140, 110, 80],
+            native_frame: true,
+            maximized: false,
+            active_window: true,
+            frames: &frames,
+            hover_id: None,
+            open_menu_tab: None,
+            selected_drive_key: None,
+            cut_paths: &cut,
+            show_ext: true,
+            folder_previews: false,
+            qa_expanded: true,
+            pc_expanded: true,
+            addr_editing: false,
+            addr_edit: &edit,
+            search_focused: false,
+            search_select_all: false,
+            search_loading: false,
+            quick_filter_open: false,
+            quick_filter: "",
+            type_ahead_badge: None,
+            inline_rename: None,
+            dragging_zoom: false,
+            dragging_nav_scroll: false,
+            dragging_content_scroll: false,
+            rubber_band: None,
+            status_notice: None,
+            show_col_tags: false,
+            show_col_rating: false,
+            details_pane: None,
+            secondary_tab: None,
+            active_pane: 0,
+            ntfs_banner: None,
+            quick_look: ql.as_ref(),
+        };
+        let mut surf = ShmSurface::new_offscreen(1000, 640);
+        let out = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, 1.0, &st);
+        assert!(out.quicklook_rect.is_some());
+        assert!(out.hits.last().is_some_and(|h| h.id.starts_with("quicklook:")));
+        let open_h = out.hits.iter().find(|h| h.id == "quicklook:open").expect("open btn");
+        let close_h = out.hits.iter().find(|h| h.id == "quicklook:close").expect("close btn");
+        assert_eq!(
+            out.hits.iter().rev().find(|h| h.contains(open_h.x + open_h.w / 2, open_h.y + open_h.h / 2)).map(|h| h.id.as_str()),
+            Some("quicklook:open")
+        );
+        assert_eq!(
+            out.hits.iter().rev().find(|h| h.contains(close_h.x + close_h.w / 2, close_h.y + close_h.h / 2)).map(|h| h.id.as_str()),
+            Some("quicklook:close")
+        );
+        assert_eq!(
+            out.hits.iter().rev().find(|h| h.contains(4, 4)).map(|h| h.id.as_str()),
+            Some("quicklook:backdrop")
+        );
+
+        // 7. Space again closes Quick-Look; reopen + Esc closes; reopen + Return emits OpenCurrent
+        handle_quick_look_key(
+            &mut ql, 0x20, false, false, false, &mut tab, &mut icons, &mut cache, 1, 10, 0, 0, 10, 1000, 640, 1.0,
+        );
+        assert!(ql.is_none());
+
+        handle_quick_look_key(
+            &mut ql, 0x20, false, false, false, &mut tab, &mut icons, &mut cache, 1, 10, 0, 0, 10, 1000, 640, 1.0,
+        );
+        assert!(ql.is_some());
+        handle_quick_look_key(
+            &mut ql, XK_ESCAPE, false, false, false, &mut tab, &mut icons, &mut cache, 1, 10, 0, 0, 10, 1000, 640, 1.0,
+        );
+        assert!(ql.is_none());
+
+        handle_quick_look_key(
+            &mut ql, 0x20, false, false, false, &mut tab, &mut icons, &mut cache, 1, 10, 0, 0, 10, 1000, 640, 1.0,
+        );
+        let act_open = handle_quick_look_key(
+            &mut ql, XK_RETURN, false, false, false, &mut tab, &mut icons, &mut cache, 1, 10, 0, 0, 10, 1000, 640, 1.0,
+        );
+        assert_eq!(act_open, QuickLookKeyAction::OpenCurrent);
+        assert!(ql.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_details_view_name_drag_zone_vs_marquee_zone() {
+        let _i18n_guard = test_locale_guard("en");
+        let dir = PathBuf::from(format!("/tmp/nfua-explorer-test-detdrag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub_dir")).unwrap();
+        fs::write(dir.join("a.txt"), b"1").unwrap();
+        fs::write(
+            dir.join("very_long_filename_that_should_be_elided_inside_name_column.txt"),
+            b"2",
+        )
+        .unwrap();
+
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let mut icons = ExplorerIcons::new("classic");
+        let pal = ExplorerPalette::for_mode(false, "#0078d7");
+        let frames = theme_pal::FramesSettings::default();
+        let tab = ExplorerTab::new(Location::Dir(dir.clone()), false, ViewMode::Details, SortBy::Name, false, true);
+        let tabs = vec![tab];
+        let collapsed = HashSet::new();
+        let cut = HashSet::new();
+        let col_widths = [300, 130, 120, 80];
+        let st = RenderState {
+            tabs: &tabs,
+            active_tab: 0,
+            pins: &[],
+            local_drives: &[],
+            net_drives: &[],
+            collapsed_groups: &collapsed,
+            nav_visible: true,
+            nav_width_log: 200,
+            nav_scroll: 0,
+            col_widths_log: col_widths,
+            native_frame: false,
+            maximized: false,
+            active_window: true,
+            frames: &frames,
+            hover_id: None,
+            open_menu_tab: None,
+            selected_drive_key: None,
+            cut_paths: &cut,
+            show_ext: true,
+            folder_previews: false,
+            qa_expanded: true,
+            pc_expanded: true,
+            addr_editing: false,
+            addr_edit: &LineEditState::default(),
+            search_focused: false,
+            search_select_all: false,
+            search_loading: false,
+            quick_filter_open: false,
+            quick_filter: "",
+            type_ahead_badge: None,
+            inline_rename: None,
+            dragging_zoom: false,
+            dragging_nav_scroll: false,
+            dragging_content_scroll: false,
+            rubber_band: None,
+            status_notice: None,
+            show_col_tags: false,
+            show_col_rating: false,
+            details_pane: None,
+            secondary_tab: None,
+            active_pane: 0,
+            ntfs_banner: None,
+            quick_look: None,
+        };
+
+        for scale in [1.0_f32, 2.0_f32] {
+            let w = (1000.0 * scale) as u32;
+            let h = (500.0 * scale) as u32;
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let out = render::render_explorer(&mut surf, &mut text, &mut icons, &pal, scale, &st);
+            let (cx, _, cw, _) = out.content_rect;
+            let c0 = render::sp(col_widths[0], scale);
+            let c1 = render::sp(col_widths[1], scale);
+            let c2 = render::sp(col_widths[2], scale);
+            let name_col_right = cx + c0;
+
+            assert_eq!(out.details_drag_rects.len(), 3, "every Details row has a drag rect");
+            for &(idx, dx, dy, dw, dh) in &out.details_drag_rects {
+                assert!(dx >= cx + render::sp(22, scale), "starts at icon_x, past chevron");
+                assert!(dx + dw <= name_col_right, "clamped inside Name column");
+                let mid_y = dy + dh / 2;
+
+                // On icon -> file drag zone
+                assert!(on_name_drag_zone(ViewMode::Details, &out.details_drag_rects, idx, dx + 2, mid_y));
+                // On filename label -> file drag zone
+                let lbl = out.label_rects.iter().find(|r| r.0 == idx).copied().expect("label rect");
+                assert!(on_name_drag_zone(
+                    ViewMode::Details,
+                    &out.details_drag_rects,
+                    idx,
+                    lbl.1 + lbl.3 / 2,
+                    mid_y
+                ));
+                // Date modified, Type, Size, and right margin -> NOT drag zone (marquee selection!)
+                for col_x in [
+                    name_col_right + render::sp(12, scale),
+                    name_col_right + c1 + render::sp(12, scale),
+                    name_col_right + c1 + c2 + render::sp(12, scale),
+                    cx + cw - render::sp(8, scale),
+                ] {
+                    let hit = out.hits.iter().rev().find(|r| r.contains(col_x, mid_y)).map(|r| r.id.as_str());
+                    assert_eq!(hit, Some(format!("row:{idx}").as_str()));
+                    assert!(!on_name_drag_zone(ViewMode::Details, &out.details_drag_rects, idx, col_x, mid_y));
+                }
+            }
+
+            // Short file "a.txt" has wide blank space to the right of its filename inside the Name column
+            let short_idx = tabs[0].entries.iter().position(|e| e.name == "a.txt").unwrap();
+            let (_, sdx, sdy, sdw, sdh) = *out
+                .details_drag_rects
+                .iter()
+                .find(|r| r.0 == short_idx)
+                .unwrap();
+            let gap_x = sdx + sdw + render::sp(16, scale);
+            assert!(gap_x < name_col_right, "blank gap inside Name column exists for short name");
+            assert!(!on_name_drag_zone(
+                ViewMode::Details,
+                &out.details_drag_rects,
+                short_idx,
+                gap_x,
+                sdy + sdh / 2
+            ));
+
+            // Directory expand chevron stays hit-testable ahead of row:{idx}
+            let dir_idx = tabs[0].entries.iter().position(|e| e.name == "sub_dir").unwrap();
+            let (_, ddx, ddy, _, ddh) = *out.details_drag_rects.iter().find(|r| r.0 == dir_idx).unwrap();
+            let chev_hit = out
+                .hits
+                .iter()
+                .rev()
+                .find(|r| r.contains(cx + render::sp(8, scale), ddy + ddh / 2))
+                .map(|r| r.id.as_str());
+            assert_eq!(chev_hit, Some(format!("exp:{dir_idx}").as_str()));
+            assert!(!on_name_drag_zone(
+                ViewMode::Details,
+                &out.details_drag_rects,
+                dir_idx,
+                ddx - render::sp(6, scale),
+                ddy + ddh / 2
+            ));
+        }
+
+        // Non-Details views remain draggable across the entire item cell
+        assert!(on_name_drag_zone(ViewMode::LargeIcons, &[], 0, 10, 10));
+        assert!(on_name_drag_zone(ViewMode::Tiles, &[], 0, 10, 10));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_details_view_marquee_drag_selects_rows_2_to_5_and_renders_overlay() {
+        let _i18n_guard = test_locale_guard("en");
+        let dir = PathBuf::from(format!("/tmp/nfua-explorer-test-detmarq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..10 {
+            fs::write(dir.join(format!("item_{i:02}.txt")), b"data").unwrap();
+        }
+
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let mut icons = ExplorerIcons::new("classic");
+        let pal = ExplorerPalette::for_mode(false, "#0078d7");
+        let frames = theme_pal::FramesSettings::default();
+        let mut tab = ExplorerTab::new(Location::Dir(dir.clone()), false, ViewMode::Details, SortBy::Name, false, true);
+        let collapsed = HashSet::new();
+        let cut = HashSet::new();
+        let col_widths = [300, 130, 120, 80];
+
+        // Short window so all vertical space is filled with rows (zero empty space at bottom)
+        let mut surf = ShmSurface::new_offscreen(900, 320);
+        let addr_edit = LineEditState::default();
+        macro_rules! mk_state {
+            ($t:expr, $rb:expr) => {
+                RenderState {
+                    tabs: $t,
+                    active_tab: 0,
+                    pins: &[],
+                    local_drives: &[],
+                    net_drives: &[],
+                    collapsed_groups: &collapsed,
+                    nav_visible: true,
+                    nav_width_log: 200,
+                    nav_scroll: 0,
+                    col_widths_log: col_widths,
+                    native_frame: false,
+                    maximized: false,
+                    active_window: true,
+                    frames: &frames,
+                    hover_id: None,
+                    open_menu_tab: None,
+                    selected_drive_key: None,
+                    cut_paths: &cut,
+                    show_ext: true,
+                    folder_previews: false,
+                    qa_expanded: true,
+                    pc_expanded: true,
+                    addr_editing: false,
+                    addr_edit: &addr_edit,
+                    search_focused: false,
+                    search_select_all: false,
+                    search_loading: false,
+                    quick_filter_open: false,
+                    quick_filter: "",
+                    type_ahead_badge: None,
+                    inline_rename: None,
+                    dragging_zoom: false,
+                    dragging_nav_scroll: false,
+                    dragging_content_scroll: false,
+                    rubber_band: $rb,
+                    status_notice: None,
+                    show_col_tags: false,
+                    show_col_rating: false,
+                    details_pane: None,
+                    secondary_tab: None,
+                    active_pane: 0,
+                    ntfs_banner: None,
+                    quick_look: None,
+                }
+            };
+        }
+        let out = {
+            let st_base = mk_state!(std::slice::from_ref(&tab), None);
+            render::render_explorer(&mut surf, &mut text, &mut icons, &pal, 1.0, &st_base)
+        };
+        let base_pixels = surf.pixels().to_vec();
+
+        let r2 = out.item_rects.iter().find(|r| r.0 == 2).copied().expect("row 2");
+        let r5 = out.item_rects.iter().find(|r| r.0 == 5).copied().expect("row 5");
+        let (cx, _, _, _) = out.content_rect;
+        let date_col_x = cx + col_widths[0] + 20;
+        let size_col_x = cx + col_widths[0] + col_widths[1] + col_widths[2] + 20;
+
+        // Starting in Date modified on row 2 is outside Name drag zone
+        assert!(!on_name_drag_zone(ViewMode::Details, &out.details_drag_rects, 2, date_col_x, r2.2 + r2.4 / 2));
+
+        // Small jitter below threshold does not activate marquee
+        let origin = (date_col_x, r2.2 + r2.4 / 2);
+        assert_eq!(compute_marquee_rect(origin, (origin.0 + 2, origin.1 + 2), 4, false), None);
+
+        // Drag from row 2 (Date modified) to row 5 (Size) selects rows 2..=5 cleanly
+        let end = (size_col_x, r5.2 + r5.4 / 2);
+        let marquee = compute_marquee_rect(origin, end, 4, false).expect("marquee starts");
+        select_items_in_marquee(marquee, &out.item_rects, &mut tab.selected);
+        assert_eq!(tab.selected, HashSet::from([2, 3, 4, 5]));
+
+        // Straight vertical marquee drag (zero horizontal delta) also selects rows 2..=5
+        let vert_marquee = compute_marquee_rect(origin, (origin.0, end.1), 4, false).expect("vertical marquee");
+        select_items_in_marquee(vert_marquee, &out.item_rects, &mut tab.selected);
+        assert_eq!(tab.selected, HashSet::from([2, 3, 4, 5]));
+
+        // Dragging back inside threshold while active shrinks selection cleanly
+        let shrunk = compute_marquee_rect(origin, (origin.0 + 1, origin.1 + 1), 4, true).expect("stays active");
+        select_items_in_marquee(shrunk, &out.item_rects, &mut tab.selected);
+        assert_eq!(tab.selected, HashSet::from([2]));
+
+        // Restore rows 2..=5 selection and verify the marquee overlay visibly renders
+        select_items_in_marquee(marquee, &out.item_rects, &mut tab.selected);
+        {
+            let st_marq = mk_state!(std::slice::from_ref(&tab), Some(marquee));
+            render::render_explorer(&mut surf, &mut text, &mut icons, &pal, 1.0, &st_marq);
+        }
+        assert_ne!(surf.pixels(), base_pixels.as_slice(), "marquee selection & overlay must change rendered pixels");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_explorer_uk_complete_menus_tabs_and_labels() {
+        let _i18n_guard = test_locale_guard("uk");
+        let mut text = TextEngine::new(None).expect("TextEngine");
+        let dir = env::temp_dir().join(format!("nfua-explorer-uk-menus-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("sample.txt"), b"uk test").unwrap();
+
+        // 1. Menubar tabs all resolve to Ukrainian
+        assert_eq!(render::menubar_tab_display("File"), "Файл");
+        assert_eq!(render::menubar_tab_display("Home"), "Головна");
+        assert_eq!(render::menubar_tab_display("Computer"), "Комп'ютер");
+        assert_eq!(render::menubar_tab_display("Share"), "Поділитися");
+        assert_eq!(render::menubar_tab_display("View"), "Вигляд");
+
+        let cfg = make_test_config();
+        let undo = UndoStack::default();
+        let mut tab = ExplorerTab::new(
+            Location::Dir(dir.clone()),
+            false,
+            ViewMode::Details,
+            SortBy::Name,
+            false,
+            true,
+        );
+        tab.selected.insert(0);
+
+        // 2. Explorer's ENTIRE View menu + Sort by submenu in Ukrainian
+        let vm = build_menubar_items_ext("View", &tab, &cfg, true, &undo, 2, false);
+        let mut vm_labels = Vec::new();
+        collect_labels(&vm, &mut vm_labels);
+        assert_no_menu_truncation(&vm, &mut text, 2.0);
+        for expected_uk in [
+            "Панель навігації",
+            "Панель відомостей",
+            "Двопанельний режим",
+            "Величезні значки",
+            "Великі значки",
+            "Середні значки",
+            "Дрібні значки",
+            "Список",
+            "Деталі",
+            "Плитка",
+            "Сортувати за",
+            "Назва",
+            "Дата змінення",
+            "Тип",
+            "Розмір",
+            "За зростанням",
+            "За спаданням",
+            "Теки спочатку",
+            "Розширення імен файлів",
+            "Приховані елементи",
+            "Ескізи тек",
+            "Параметри...",
+            "Оновити",
+        ] {
+            assert!(
+                vm_labels.iter().any(|l| l == expected_uk),
+                "View menu missing Ukrainian '{expected_uk}': {vm_labels:?}"
+            );
+        }
+        for leaked_en in [
+            "Navigation pane",
+            "Details pane",
+            "Dual pane",
+            "Extra large icons",
+            "Large icons",
+            "Medium icons",
+            "Small icons",
+            "List",
+            "Details",
+            "Tiles",
+            "Sort by",
+            "File name extensions",
+            "Hidden items",
+            "Folder previews",
+            "Options...",
+            "Refresh",
+        ] {
+            assert!(
+                !vm_labels.iter().any(|l| l == leaked_en),
+                "View menu leaked English '{leaked_en}': {vm_labels:?}"
+            );
+        }
+        // Verify internal action IDs remain unchanged
+        let vm_ids: Vec<&str> = vm
+            .iter()
+            .filter_map(|it| match it {
+                MenuItem::Action { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        for req_id in [
+            "toggle_nav",
+            "toggle_details_pane",
+            "toggle_dual_pane",
+            "view:xlarge",
+            "view:details",
+            "view:tiles",
+            "toggle_ext",
+            "toggle_hidden",
+            "toggle_folder_previews",
+            "open_options",
+            "refresh",
+        ] {
+            assert!(vm_ids.contains(&req_id), "View menu missing internal id '{req_id}': {vm_ids:?}");
+        }
+
+        // 3. File, Home, Computer, Share menus all resolve cleanly without truncation
+        for (tab_id, expected_sample) in [
+            ("File", "Відкрити нову вкладку"),
+            ("Home", "Скасувати"),
+            ("Computer", "Підключити мережевий диск..."),
+            ("Share", "Стиснути в ZIP"),
+        ] {
+            let items = build_menubar_items_ext(tab_id, &tab, &cfg, true, &undo, 2, false);
+            let mut labels = Vec::new();
+            collect_labels(&items, &mut labels);
+            assert_no_menu_truncation(&items, &mut text, 2.0);
+            assert!(
+                labels.iter().any(|l| l == expected_sample),
+                "{tab_id} menu missing '{expected_sample}': {labels:?}"
+            );
+        }
+
+        // 4. Special locations & DriveInfo display name preserve internal keys while localizing display
+        let local_drv = DriveInfo {
+            key: "/".into(),
+            label: "System".into(),
+            name: "Local Disk (C:)".into(),
+            letter: Some("C".into()),
+            mount_point: Some(PathBuf::from("/")),
+            dev: "/dev/nvme0n1p2".into(),
+            fs_type: "ext4".into(),
+            kind: "os".into(),
+            total_bytes: Some(500_000_000_000),
+            free_bytes: Some(200_000_000_000),
+            mounted: true,
+            network: false,
+            encrypted: false,
+            locked: false,
+            enc_type: String::new(),
+            clear_key: false,
+            host: String::new(),
+            mapped_target: None,
+        };
+        assert_eq!(local_drv.display_name(), "Локальний диск (C:)");
+        assert_eq!(Location::ThisPc.title(), "Цей комп'ютер");
+        assert_eq!(Location::QuickAccess.title(), "Головна");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drag_grab_cleanup_clears_all_drag_flags_and_archive_stage_wakes_nonblocking() {
+        let mut s = true;
+        let mut col = Some((1, 10, 200));
+        let mut z = true;
+        let mut ns = true;
+        let mut cs = true;
+        let mut ng = Some(5);
+        let mut cg = Some(6);
+        let mut pg = Some(7);
+        let mut qg = Some(8);
+        let mut ro = Some((10, 20));
+        let mut rb = Some((10, 20, 30, 40));
+        assert!(clear_non_xdnd_drag_flags(
+            &mut s, &mut col, &mut z, &mut ns, &mut cs, &mut ng, &mut cg, &mut pg, &mut qg, &mut ro, &mut rb,
+        ));
+        assert!(!s && col.is_none() && !z && !ns && !cs);
+        assert!(ng.is_none() && cg.is_none() && pg.is_none() && qg.is_none());
+        assert!(ro.is_none() && rb.is_none());
+        assert!(!clear_non_xdnd_drag_flags(
+            &mut s, &mut col, &mut z, &mut ns, &mut cs, &mut ng, &mut cg, &mut pg, &mut qg, &mut ro, &mut rb,
+        ));
+
+        let (wake_rx, wake_tx) = UnixStream::pair().unwrap();
+        let _ = wake_rx.set_nonblocking(true);
+        let mut stage = Some(spawn_archive_drag_stage(
+            PathBuf::from("/nonexistent/archive.zip"),
+            vec!["a.txt".into()],
+            &wake_tx,
+            100,
+            200,
+            1,
+        ));
+        let job = Arc::clone(&stage.as_ref().unwrap().job);
+        cancel_archive_drag_stage(&mut stage);
+        assert!(job.cancelled.load(Ordering::SeqCst));
+        assert!(stage.is_none());
     }
 }

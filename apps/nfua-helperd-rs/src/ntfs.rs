@@ -39,7 +39,7 @@ fn u64_at(b: &[u8], at: usize) -> Res<u64> {
     bytes(b, at).map(u64::from_le_bytes)
 }
 fn text16(b: &[u8]) -> String {
-    let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     String::from_utf16_lossy(&units)
 }
 /// The file reference without its sequence number.

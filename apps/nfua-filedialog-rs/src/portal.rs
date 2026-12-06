@@ -12,6 +12,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{InstanceLock, LineServer};
 use nfua_common_rs::shm_surface;
 use nfua_common_rs::text::TextEngine;
@@ -309,11 +310,13 @@ impl PortalFileChooser {
         server: &zbus::ObjectServer,
         kind: &str,
         handle: ObjectPath<'_>,
-        app_id: &str,
-        parent_window: &str,
-        title: &str,
+        meta: (&str, &str, &str),
         options: HashMap<String, Value<'_>>,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        // Reload active locale on every portal request so language changes take effect immediately
+        // in the warm 30-minute resident daemon without requiring a restart.
+        let _ = i18n::reload_active_locale();
+        let (app_id, parent_window, title) = meta;
         let req = decode_portal_request(kind, title, app_id, parent_window, &options);
         let handle_str = handle.as_str().to_string();
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -398,7 +401,7 @@ impl PortalFileChooser {
         title: &str,
         options: HashMap<String, Value<'_>>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        self.run_request(server, "open", handle, app_id, parent_window, title, options)
+        self.run_request(server, "open", handle, (app_id, parent_window, title), options)
             .await
     }
 
@@ -411,7 +414,7 @@ impl PortalFileChooser {
         title: &str,
         options: HashMap<String, Value<'_>>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        self.run_request(server, "save", handle, app_id, parent_window, title, options)
+        self.run_request(server, "save", handle, (app_id, parent_window, title), options)
             .await
     }
 
@@ -428,9 +431,7 @@ impl PortalFileChooser {
             server,
             "savefiles",
             handle,
-            app_id,
-            parent_window,
-            title,
+            (app_id, parent_window, title),
             options,
         )
         .await
@@ -630,7 +631,7 @@ pub fn decode_portal_request(
     req.app_id = app_id.to_string();
     req.parent_window = parent_window.to_string();
     if !title.trim().is_empty() {
-        req.title = title.to_string();
+        req.title = i18n::tr_dyn(title.trim()).into_owned();
     }
     req.modal = options.get("modal").and_then(value_as_bool).unwrap_or(true);
     req.multiple = mode == DialogMode::Open
@@ -646,7 +647,7 @@ pub fn decode_portal_request(
     if let Some(lbl) = options.get("accept_label").and_then(value_as_str) {
         let clean = strip_mnemonic(&lbl);
         if !clean.is_empty() {
-            req.accept_label = clean;
+            req.accept_label = i18n::tr_dyn(&clean).into_owned();
         }
     }
 
@@ -776,6 +777,7 @@ fn daemon_poll_timeout_ms(remaining: Option<Duration>, jobs_running: bool) -> i3
 
 pub fn run_portal_daemon(stop: Arc<AtomicBool>) -> i32 {
     shm_surface::configure_glibc_allocator();
+    let _ = i18n::reload_active_locale();
 
     let bname = bus_name();
     let settings = DialogSettings::open();
@@ -1023,6 +1025,7 @@ pub fn format_try_response(code: u32, results: &HashMap<String, OwnedValue>) -> 
 /// D-Bus and print the portal `Response` JSON (refused in automation sessions unless
 /// `NFUA_FILEDIALOG_TRY_OK` is set).
 pub fn run_try_dialog(kind: &str) -> i32 {
+    let _ = i18n::reload_active_locale();
     if !matches!(kind, "open" | "save" | "folder" | "multi") {
         eprintln!("{APP_NAME}: --try expects open|save|folder|multi");
         return cli::USAGE;
@@ -1096,18 +1099,18 @@ pub fn run_try_dialog(kind: &str) -> i32 {
         opts.insert("current_name", Value::Str("New Text Document.txt".into()));
         save_filters = vec![
             (
-                "Text Documents".to_string(),
+                i18n::tr("Text Documents").to_string(),
                 vec![(0u32, "*.txt".to_string())],
             ),
-            ("All Files".to_string(), vec![(0u32, "*".to_string())]),
+            (i18n::tr("All Files").to_string(), vec![(0u32, "*".to_string())]),
         ];
         opts.insert("filters", Value::from(save_filters));
     }
 
     let (method, title) = match kind {
-        "save" => ("SaveFile", "Save As"),
-        "folder" => ("OpenFile", "Select Folder"),
-        _ => ("OpenFile", "Open"),
+        "save" => ("SaveFile", i18n::tr("Save As")),
+        "folder" => ("OpenFile", i18n::tr("Select Folder")),
+        _ => ("OpenFile", i18n::tr("Open")),
     };
 
     let call_res: zbus::Result<zbus::zvariant::OwnedObjectPath> =
@@ -1166,6 +1169,7 @@ mod tests {
 
     #[test]
     fn test_decode_portal_request_filters_and_bytes_folder() {
+        let _guard = crate::test_locale_guard("en");
         let mut opts: HashMap<String, Value<'_>> = HashMap::new();
         opts.insert("multiple".into(), Value::Bool(true));
         opts.insert("accept_label".into(), Value::Str("_Choose".into()));
@@ -1184,6 +1188,7 @@ mod tests {
 
     #[test]
     fn test_decode_portal_request_directory_mode() {
+        let _guard = crate::test_locale_guard("en");
         let mut opts: HashMap<String, Value<'_>> = HashMap::new();
         opts.insert("directory".into(), Value::Bool(true));
         let req = decode_portal_request("open", "", "org.test.App", "", &opts);
@@ -1218,8 +1223,7 @@ mod tests {
             None,
             None,
             "needle",
-            crate::fs_data::SortCol::Name,
-            true,
+            crate::fs_data::SortOrder { col: crate::fs_data::SortCol::Name, asc: true },
         );
         assert!(flat.is_empty());
 

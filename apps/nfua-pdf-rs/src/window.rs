@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nfua_common_rs::clipboard::ClipboardManager;
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::shm_surface::{detect_scale_strict, PhysicalKeys, ShmSurface};
 use nfua_common_rs::text::TextEngine;
@@ -110,7 +111,8 @@ pub fn run(file: Option<&Path>, page: u32) -> Result<(), String> {
     let xkb_event = xkb::enable_xkb_text_input(&conn);
     let mut keys = PhysicalKeys::from_connection(&conn);
     let mut text_keys = TextKeys::from_connection(&conn);
-    let mut theme_watch = FileWatcher::new(&[theme::theme_file(), theme::fonts_file()]).ok();
+    let mut theme_watch =
+        FileWatcher::new(&[theme::theme_file(), theme::fonts_file(), i18n::locale_file()]).ok();
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, w, h);
@@ -213,6 +215,7 @@ pub fn run(file: Option<&Path>, page: u32) -> Result<(), String> {
         }
         if let Some(watch) = theme_watch.as_mut() {
             if !watch.drain_changes().is_empty() {
+                let _ = i18n::reload_active_locale();
                 viewer.reload_theme();
                 dirty = true;
             }

@@ -1259,7 +1259,7 @@ pub fn stage_destdir(destdir: &str, out: &mut dyn FnMut(&str)) -> i32 {
 Type=Application
 NoDisplay=true
 StartupNotify=false
-OnlyShowIn=XFCE;
+OnlyShowIn=NFUA;XFCE;
 Name=Hardware setup (video and hybrid GPU defaults)
 Comment=Applies VA-API video decoding and hybrid GPU defaults at sign-in (nfua-hwsetup)
 Exec=/usr/bin/nfua-hwsetup --user --auto

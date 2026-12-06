@@ -92,6 +92,7 @@ fn avahi_smb_text() -> String {
 fn include_text(protected: bool, homes: &[String]) -> String {
     let mut deny: Vec<String> = SYSTEM_DENY.iter().map(|s| s.to_string()).collect();
     deny.extend(homes.iter().flat_map(|h| HOME_DENY.iter().map(move |n| format!("{h}/{n}"))));
+    let restrict_anon = if protected { "restrict anonymous = 2\n" } else { "" };
     format!(
         "# nfua-sharing: Advanced sharing settings (Control Panel > Network and Sharing Center).\n\
          # Written as a whole by nfua-sharing (its install.py and root service); use the app to\n\
@@ -105,7 +106,13 @@ fn include_text(protected: bool, homes: &[String]) -> String {
          load printers = no\n\
          printing = bsd\n\
          printcap name = /dev/null\n\
-         disable spoolss = yes\n",
+         disable spoolss = yes\n\
+         server signing = mandatory\n\
+         server smb encrypt = desired\n\
+         smb ports = 445\n\
+         disable netbios = yes\n\
+         wide links = no\n\
+         {restrict_anon}",
         if protected { "no" } else { "yes" },
         if protected { "never" } else { "bad user" },
         deny.join(" "),
@@ -165,9 +172,12 @@ fn with_include(text: &str, line: &str) -> String {
 }
 
 fn check_password(p: &str) -> Result<()> {
+    let len = p.chars().count();
     let why = if p.is_empty() {
         "The password is empty"
-    } else if p.chars().count() > 127 {
+    } else if len < 8 {
+        "The password must be at least 8 characters"
+    } else if len > 127 {
         "The password is longer than 127 characters"
     } else if p.contains(['\n', '\r', '\0']) {
         "The password has a line break or a NUL in it"
@@ -365,7 +375,7 @@ impl Sharing {
         self.reload()
     }
 
-    /// File sharing is only switched on behind the private-network limit.
+    /// File sharing is only switched on behind the private-network limit and hardened Samba defaults.
     fn check_private(&self) -> Result<()> {
         let refuse = |why: &str| {
             Err(HelperError::failed(format!(
@@ -375,8 +385,19 @@ impl Sharing {
         let Some(ours) = self.read(INCLUDE)? else {
             return refuse("the sharing settings file is missing");
         };
-        if settings(&ours).get("hosts allow").map(String::as_str) != Some(HOSTS_ALLOW) {
+        let s = settings(&ours);
+        if s.get("hosts allow").map(String::as_str) != Some(HOSTS_ALLOW) {
             return refuse("the sharing settings do not limit access to private networks");
+        }
+        let has_eq = |k: &str, want: &str| s.get(k).is_some_and(|v| v.eq_ignore_ascii_case(want));
+        if !has_eq("server signing", "mandatory")
+            || !has_eq("server smb encrypt", "desired")
+            || s.get("smb ports").map(String::as_str) != Some("445")
+            || !has_eq("disable netbios", "yes")
+            || !has_eq("wide links", "no")
+            || (has_eq("usershare allow guests", "no") && s.get("restrict anonymous").map(String::as_str) != Some("2"))
+        {
+            return refuse("the sharing settings are missing required SMB security restrictions");
         }
         if !has_include(&self.read(SMB_CONF)?.unwrap_or_default(), &self.include_line()) {
             return refuse("the file server does not read the sharing settings");
@@ -403,8 +424,10 @@ impl Sharing {
 
     /// `(daemon installed, our announcement in place)`.
     fn avahi_state(&self) -> Result<(bool, bool)> {
-        let installed = self.cfg.path(AVAHI_DIR).is_dir();
-        let ours = self.read(AVAHI_SMB)?.is_some_and(|t| t.contains(AVAHI_MARK));
+        let installed = std::fs::symlink_metadata(self.cfg.path(AVAHI_DIR)).is_ok_and(|m| m.is_dir());
+        let is_sym = std::fs::symlink_metadata(self.cfg.path(AVAHI_SMB))
+            .is_ok_and(|m| !m.file_type().is_file());
+        let ours = !is_sym && self.read(AVAHI_SMB)?.is_some_and(|t| t.contains(AVAHI_MARK));
         Ok((installed, ours))
     }
 
@@ -415,6 +438,11 @@ impl Sharing {
         let (installed, ours) = self.avahi_state()?;
         if on {
             if !installed {
+                return Ok(());
+            }
+            if std::fs::symlink_metadata(self.cfg.path(AVAHI_SMB))
+                .is_ok_and(|m| !m.file_type().is_file())
+            {
                 return Ok(());
             }
             if self.read(AVAHI_SMB)?.is_some_and(|t| !t.contains(AVAHI_MARK)) {
@@ -492,6 +520,9 @@ impl Service for Sharing {
             }),
             "SetDiscovery" => switch(|s, on| {
                 s.packaged_setup()?;
+                if on {
+                    s.check_private()?;
+                }
                 s.switch(WSDD, on)
             }),
             "SetPasswordProtected" => switch(Sharing::set_protected),
@@ -708,12 +739,12 @@ mod tests {
         assert_eq!(run.lines(), ["SmbPasswd -s -a alice"]);
         assert_eq!(*run.stdin.lock().unwrap(), ["s3cret word\ns3cret word\n"]);
         assert!(!r.read("/var/lib/nfua-sharing/changes.log").contains("s3cret"));
-        for p in ["", "a\nb", "a\0b", &"x".repeat(128)] {
+        for p in ["", "short7", "a\nb", "a\0b", &"x".repeat(128)] {
             // A NUL cannot even be sent.
             assert!(p.contains('\0') || b.error("SetPassword", &(p,)) == "Invalid");
         }
         // Not in the account list: no password for nobody.
-        assert!(b.call_as(":1.6", "SetPassword", &("x",)).is_err());
+        assert!(b.call_as(":1.6", "SetPassword", &("abcdefgh",)).is_err());
         assert_eq!(run.lines().len(), 1);
         assert_eq!(b.auth.asked.lock().unwrap()[0], (PASSWORD.to_string(), true));
     }
@@ -746,7 +777,7 @@ mod tests {
             for m in ["SetFileSharing", "SetDiscovery", "SetPasswordProtected"] {
                 assert_eq!(b.error(m, &(true,)), want);
             }
-            assert_eq!(b.error("SetPassword", &("x",)), want);
+            assert_eq!(b.error("SetPassword", &("abcdefgh",)), want);
             assert_eq!(b.error("GetSessions", &()), want);
             assert_eq!(b.error("GetState", &()), want);
         }
@@ -754,5 +785,35 @@ mod tests {
         assert_eq!(b.error("SetFileSharing", &(true,)), "AutomationSession");
         assert!(run.lines().is_empty());
         assert_eq!(before, snapshot(&r.path("/etc")));
+    }
+
+    #[test]
+    fn hardened_smb_settings_and_avahi_symlink_protection() {
+        let r = root("sh-hard");
+        let run = system(true);
+        let b = bench(&r, run.clone(), false);
+        let good = include_text(true, &[]);
+        r.write(INCLUDE, &good);
+        r.write(SMB_CONF, &with_include(CONF, &format!("   include = {INCLUDE}")));
+
+        // Weakened signing fails check_private for both SetFileSharing and SetDiscovery.
+        r.write(INCLUDE, &good.replace("server signing = mandatory", "server signing = auto"));
+        assert_eq!(b.error("SetFileSharing", &(true,)), "Failed");
+        assert_eq!(b.error("SetDiscovery", &(true,)), "Failed");
+
+        // Missing restrict anonymous = 2 when protected fails check_private.
+        r.write(INCLUDE, &good.replace("restrict anonymous = 2\n", ""));
+        assert_eq!(b.error("SetFileSharing", &(true,)), "Failed");
+
+        // Valid hardened config succeeds.
+        r.write(INCLUDE, &good);
+        b.call("SetDiscovery", &(true,)).unwrap();
+
+        // Symlink Avahi dir or service file is never followed or written.
+        r.write("/elsewhere/evil", AVAHI_MARK);
+        r.link(AVAHI_DIR, r.path("/elsewhere").to_str().unwrap());
+        assert_eq!(b.json("GetState", &())["mdns"], json!({"installed": false, "advertised": false}));
+        b.call("SetFileSharing", &(true,)).unwrap();
+        assert!(!r.path("/elsewhere/smb.service").exists());
     }
 }

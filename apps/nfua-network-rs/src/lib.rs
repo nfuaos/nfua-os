@@ -174,7 +174,7 @@ fn run_agent_hook(flag: &str) -> i32 {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&r) {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&v).unwrap_or_else(|_| r)
+                        serde_json::to_string_pretty(&v).unwrap_or(r)
                     );
                 } else {
                     println!("{r}");
@@ -386,6 +386,7 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() -> ExitCode  {
+    let _ = nfua_common_rs::i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     ExitCode::from(run(args).clamp(0, 255) as u8)
 }
@@ -396,6 +397,16 @@ mod tests {
     use crate::model::{Device, IpConfig, IpSettings, NetworkSnapshot, ProfileSummary, RadioState, WifiNetwork};
     use crate::linkinfo::LinkStats;
     use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static LOCALE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct LocaleReset(String);
+    impl Drop for LocaleReset {
+        fn drop(&mut self) {
+            let _ = nfua_common_rs::i18n::set_active_locale(&self.0);
+        }
+    }
 
     fn sample_snapshot() -> NetworkSnapshot {
         NetworkSnapshot {
@@ -576,6 +587,10 @@ mod tests {
         use nfua_common_rs::shm_surface::ShmSurface;
         use nfua_common_rs::text::TextEngine;
 
+        let _g = LOCALE_LOCK.lock().unwrap();
+        let _reset = LocaleReset(nfua_common_rs::i18n::active_locale().to_string());
+        let _ = nfua_common_rs::i18n::set_active_locale("en");
+
         let Some(mut text) = TextEngine::new(None) else {
             return;
         };
@@ -673,6 +688,10 @@ mod tests {
 
     #[test]
     fn test_ui_state_transitions_and_views() {
+        let _g = LOCALE_LOCK.lock().unwrap();
+        let _reset = LocaleReset(nfua_common_rs::i18n::active_locale().to_string());
+        let _ = nfua_common_rs::i18n::set_active_locale("en");
+
         let snap = sample_snapshot();
         let mut st = state::UiState::new(
             snap.clone(),
@@ -730,5 +749,84 @@ mod tests {
         assert!(!dark.light && light.light);
         assert_ne!(dark.page, light.page);
         let _ = HashMap::<String, String>::new();
+    }
+
+    #[test]
+    fn test_i18n_ukrainian_render_all_views() {
+        use nfua_common_rs::i18n;
+        use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
+        use nfua_common_rs::shm_surface::ShmSurface;
+        use nfua_common_rs::text::TextEngine;
+
+        let _g = LOCALE_LOCK.lock().unwrap();
+        let _reset = LocaleReset(i18n::active_locale().to_string());
+        i18n::set_active_locale("uk").unwrap();
+
+        let snap = sample_snapshot();
+        let mut st = state::UiState::new(
+            snap.clone(),
+            None,
+            state::ViewMode::Main { page: "status".into() },
+            "status".into(),
+            "tiles".into(),
+            false,
+        );
+        assert_eq!(render::tr_window_title(&st), "Параметри мережі");
+        st.view = state::ViewMode::Adapters;
+        assert_eq!(render::tr_window_title(&st), "Мережеві підключення");
+        st.view = state::ViewMode::DetailsDialog { iface: "eth0".into() };
+        assert_eq!(render::tr_window_title(&st), "Відомості про мережеве підключення");
+        assert_eq!(render::tr_text("Problem found: eth0 is disabled."), "Виявлено проблему: eth0 вимкнено.");
+        assert_eq!(render::tr_text("Actions").as_ref(), i18n::tr("Actions"));
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        assert!(crate::draw::switch_width(&mut text, 2.0) > 100);
+
+        let mut icons = icons::NetIconCache::new();
+        let pal = theme::NetPalette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            false,
+            "#3898ff",
+        ));
+
+        for view in [
+            state::ViewMode::Main { page: "status".into() },
+            state::ViewMode::Main { page: "ethernet".into() },
+            state::ViewMode::Main { page: "wifi".into() },
+            state::ViewMode::Main { page: "airplane".into() },
+            state::ViewMode::Main { page: "hotspot".into() },
+            state::ViewMode::Main { page: "vpn".into() },
+            state::ViewMode::Main { page: "proxy".into() },
+            state::ViewMode::Adapters,
+            state::ViewMode::StatusDialog { iface: "eth0".into() },
+            state::ViewMode::DetailsDialog { iface: "eth0".into() },
+            state::ViewMode::PropertiesDialog { profile_path: "/prof/1".into() },
+            state::ViewMode::IpDialog { profile_path: "/prof/1".into(), fam: 4 },
+            state::ViewMode::AdvancedIpDialog { profile_path: "/prof/1".into(), fam: 4 },
+            state::ViewMode::ConfigureDialog { profile_path: "/prof/1".into() },
+            state::ViewMode::DiagnoseDialog { iface: "eth0".into() },
+            state::ViewMode::ResetDialog,
+            state::ViewMode::OverviewDialog,
+            state::ViewMode::KeepDialog,
+            state::ViewMode::KnownNetworksDialog,
+            state::ViewMode::RegDomainDialog,
+        ] {
+            let mut vst = state::UiState::new(
+                snap.clone(),
+                None,
+                view,
+                "status".into(),
+                "details".into(),
+                false,
+            );
+            vst.init_props_edit("/prof/1");
+            vst.init_ip_edit("/prof/1", 4);
+            vst.run_diagnose_sync("eth0");
+            let mut surf = ShmSurface::new_offscreen(1840, 1300);
+            render::render(&mut surf, &mut text, &mut icons, &mut vst, &pal, 2.0);
+            assert!(!vst.hits.is_empty());
+        }
     }
 }

@@ -66,10 +66,16 @@ fn hit(name: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|p| glob_match(name, p))
 }
 
+fn env_bool_trusted_for_test() -> bool {
+    cfg!(test) || in_harness()
+}
+
 pub fn effective_uid() -> u32 {
-    if let Ok(v) = env::var("NFUA_SERVICES_UID") {
-        if let Ok(uid) = v.trim().parse::<u32>() {
-            return uid;
+    if env_bool_trusted_for_test() {
+        if let Ok(v) = env::var("NFUA_SERVICES_UID") {
+            if let Ok(uid) = v.trim().parse::<u32>() {
+                return uid;
+            }
         }
     }
     // SAFETY: `getuid()` has no preconditions and always succeeds.
@@ -80,9 +86,11 @@ pub fn effective_uid() -> u32 {
 /// Power Options inhibitor does not leave the power button unguarded).
 /// Honors `$NFUA_SERVICES_XFPM=running|absent` for deterministic tests.
 pub fn xfpm_running() -> bool {
-    if let Ok(v) = env::var("NFUA_SERVICES_XFPM") {
-        if !v.is_empty() {
-            return v == "running";
+    if env_bool_trusted_for_test() {
+        if let Ok(v) = env::var("NFUA_SERVICES_XFPM") {
+            if !v.is_empty() {
+                return v == "running";
+            }
         }
     }
     // SAFETY: `getuid()` always succeeds.
@@ -211,14 +219,14 @@ const WARNINGS_USER: &[(&[&str], &str)] = &[
     ),
 ];
 
-/// Return the warning description for a unit, or `None` if no warning applies.
-pub fn warning_reason(scope: Scope, name: &str, resident_app: Option<&str>) -> Option<String> {
+/// Return the warning description across any of the unit's names/aliases, or `None`.
+pub fn warning_reason_for(scope: Scope, names: &[&str], resident_app: Option<&str>) -> Option<String> {
     let rules = match scope {
         Scope::System => WARNINGS_SYSTEM,
         Scope::User => WARNINGS_USER,
     };
     for (patterns, why) in rules {
-        if hit(name, patterns) {
+        if names.iter().any(|n| hit(n, patterns)) {
             return Some((*why).to_string());
         }
     }
@@ -232,8 +240,14 @@ pub fn warning_reason(scope: Scope, name: &str, resident_app: Option<&str>) -> O
     None
 }
 
-/// Hard-blocked actions (`stop`, `restart`, `pause`, `disabled`) -> reason.
-pub fn hard_blocks(scope: Scope, name: &str) -> BTreeMap<String, String> {
+/// Return the warning description for a unit, or `None` if no warning applies.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn warning_reason(scope: Scope, name: &str, resident_app: Option<&str>) -> Option<String> {
+    warning_reason_for(scope, &[name], resident_app)
+}
+
+/// Hard-blocked actions (`stop`, `restart`, `pause`, `disabled`) across all unit `Names`.
+pub fn hard_blocks_for(scope: Scope, names: &[&str]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     match scope {
         Scope::System => {
@@ -250,7 +264,7 @@ pub fn hard_blocks(scope: Scope, name: &str) -> BTreeMap<String, String> {
                     "the system message bus: logind, polkit, NetworkManager and this desktop lose it at once (the session freezes or ends)",
                 ),
                 (
-                    vec!["systemd-logind.service"],
+                    vec!["systemd-logind.service", "dbus-org.freedesktop.login1.service"],
                     &["stop", "restart", "pause"],
                     "logind holds this session's seat: X loses the keyboard, mouse and display devices, and the Power Options power-button lock goes with it",
                 ),
@@ -282,7 +296,7 @@ pub fn hard_blocks(scope: Scope, name: &str) -> BTreeMap<String, String> {
                 ),
             ];
             for (patterns, actions, why) in rules {
-                if hit(name, &patterns) {
+                if names.iter().any(|n| hit(n, &patterns)) {
                     for &a in actions {
                         out.entry(a.to_string()).or_insert_with(|| why.to_string());
                     }
@@ -290,13 +304,16 @@ pub fn hard_blocks(scope: Scope, name: &str) -> BTreeMap<String, String> {
             }
         }
         Scope::User => {
-            if hit(name, &["dbus.service", "dbus-broker.service"]) {
+            if names
+                .iter()
+                .any(|n| hit(n, &["dbus.service", "dbus-broker.service"]))
+            {
                 let why = "the session message bus: every desktop program (taskbar, settings, this window) loses it at once";
                 for a in ["stop", "restart", "pause"] {
                     out.entry(a.to_string()).or_insert_with(|| why.to_string());
                 }
             }
-            if !xfpm_running() && hit(name, POWER_UNITS) {
+            if !xfpm_running() && names.iter().any(|n| hit(n, POWER_UNITS)) {
                 let why = "the Power Options power-button handler holds logind's power-key lock and xfce4-power-manager is not running: without it the next press of the power button powers the PC off at once";
                 for a in ["stop", "disabled"] {
                     out.entry(a.to_string()).or_insert_with(|| why.to_string());
@@ -307,11 +324,22 @@ pub fn hard_blocks(scope: Scope, name: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// Hard-blocked actions (`stop`, `restart`, `pause`, `disabled`) -> reason.
+pub fn hard_blocks(scope: Scope, name: &str) -> BTreeMap<String, String> {
+    hard_blocks_for(scope, &[name])
+}
+
+pub fn is_critical_for(scope: Scope, names: &[&str]) -> bool {
+    let patterns = match scope {
+        Scope::System => CRITICAL_SYSTEM,
+        Scope::User => CRITICAL_USER,
+    };
+    names.iter().any(|n| hit(n, patterns))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn is_critical(scope: Scope, name: &str) -> bool {
-    match scope {
-        Scope::System => hit(name, CRITICAL_SYSTEM),
-        Scope::User => hit(name, CRITICAL_USER),
-    }
+    is_critical_for(scope, &[name])
 }
 
 pub fn blocked_text(why: &str) -> String {
@@ -452,14 +480,14 @@ pub fn in_harness() -> bool {
 
 /// Gate deciding whether mutations may be sent to a manager (`None` = allowed).
 pub fn change_gate(is_fake: bool) -> Option<String> {
-    if is_fake {
-        return None;
-    }
     if env::var("NFUA_SERVICES_READONLY")
         .ok()
         .is_some_and(|v| !v.is_empty())
     {
         return Some("read-only mode ($NFUA_SERVICES_READONLY): nothing is changed".into());
+    }
+    if is_fake {
+        return None;
     }
     if in_harness() {
         return Some("inside a test harness only the stand-in manager may be changed".into());
@@ -517,5 +545,15 @@ mod tests {
     #[test]
     fn test_fake_bypasses_gate() {
         assert!(change_gate(true).is_none());
+        let alias_blocks = hard_blocks_for(
+            Scope::System,
+            &["dbus-org.freedesktop.foo.service", "systemd-logind.service"],
+        );
+        assert!(alias_blocks.contains_key("stop"));
+        assert!(alias_blocks.contains_key("restart"));
+        assert!(is_critical_for(
+            Scope::System,
+            &["dbus-org.freedesktop.foo.service", "systemd-logind.service"],
+        ));
     }
 }

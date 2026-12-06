@@ -22,6 +22,7 @@ const DBUS_REQUEST_NAME_REPLY_ALREADY_OWNER: c_int = 4;
 
 const DBUS_MESSAGE_TYPE_METHOD_CALL: c_int = 1;
 const DBUS_MESSAGE_TYPE_SIGNAL: c_int = 4;
+const DBUS_DISPATCH_DATA_REMAINS: c_int = 0;
 
 const DBUS_TYPE_INVALID: c_int = 0;
 const DBUS_TYPE_BYTE: c_int = b'y' as c_int;
@@ -72,6 +73,8 @@ type FnConnClose = unsafe extern "C" fn(*mut c_void);
 type FnConnUnref = unsafe extern "C" fn(*mut c_void);
 type FnConnReadWrite = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnConnPopMessage = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type FnConnGetUnixFd = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
+type FnConnGetDispatchStatus = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnConnSend = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u32) -> c_int;
 type FnConnFlush = unsafe extern "C" fn(*mut c_void);
 type FnConnSendWithReplyBlock =
@@ -121,6 +124,8 @@ struct LibDbus {
     conn_unref: FnConnUnref,
     conn_read_write: FnConnReadWrite,
     conn_pop_message: FnConnPopMessage,
+    conn_get_unix_fd: Option<FnConnGetUnixFd>,
+    conn_get_dispatch_status: Option<FnConnGetDispatchStatus>,
     conn_send: FnConnSend,
     conn_flush: FnConnFlush,
     conn_send_with_reply_block: FnConnSendWithReplyBlock,
@@ -159,55 +164,65 @@ impl LibDbus {
             return None;
         }
         macro_rules! sym {
-            ($name:literal) => {{
+            ($name:literal, $ty:ty) => {{
                 let c = CString::new($name).ok()?;
                 let p = libc::dlsym(lib, c.as_ptr());
                 if p.is_null() {
                     libc::dlclose(lib);
                     return None;
                 }
-                std::mem::transmute(p)
+                std::mem::transmute::<*mut c_void, $ty>(p)
+            }};
+        }
+        macro_rules! opt_sym {
+            ($name:literal, $ty:ty) => {{
+                CString::new($name).ok().and_then(|c| {
+                    let p = libc::dlsym(lib, c.as_ptr());
+                    (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, $ty>(p))
+                })
             }};
         }
         Some(Self {
             lib,
-            error_init: sym!("dbus_error_init"),
-            error_free: sym!("dbus_error_free"),
-            error_is_set: sym!("dbus_error_is_set"),
-            bus_get_private: sym!("dbus_bus_get_private"),
-            conn_open_private: sym!("dbus_connection_open_private"),
-            bus_register: sym!("dbus_bus_register"),
-            conn_set_exit: sym!("dbus_connection_set_exit_on_disconnect"),
-            conn_close: sym!("dbus_connection_close"),
-            conn_unref: sym!("dbus_connection_unref"),
-            conn_read_write: sym!("dbus_connection_read_write"),
-            conn_pop_message: sym!("dbus_connection_pop_message"),
-            conn_send: sym!("dbus_connection_send"),
-            conn_flush: sym!("dbus_connection_flush"),
-            conn_send_with_reply_block: sym!("dbus_connection_send_with_reply_and_block"),
-            bus_request_name: sym!("dbus_bus_request_name"),
-            bus_add_match: sym!("dbus_bus_add_match"),
-            bus_get_unique_name: sym!("dbus_bus_get_unique_name"),
-            msg_get_type: sym!("dbus_message_get_type"),
-            msg_is_method_call: sym!("dbus_message_is_method_call"),
-            msg_is_signal: sym!("dbus_message_is_signal"),
-            msg_get_sender: sym!("dbus_message_get_sender"),
-            msg_get_path: sym!("dbus_message_get_path"),
-            msg_get_member: sym!("dbus_message_get_member"),
-            msg_new_method_call: sym!("dbus_message_new_method_call"),
-            msg_new_method_return: sym!("dbus_message_new_method_return"),
-            msg_new_signal: sym!("dbus_message_new_signal"),
-            msg_unref: sym!("dbus_message_unref"),
-            iter_init: sym!("dbus_message_iter_init"),
-            iter_init_append: sym!("dbus_message_iter_init_append"),
-            iter_get_arg_type: sym!("dbus_message_iter_get_arg_type"),
-            iter_get_basic: sym!("dbus_message_iter_get_basic"),
-            iter_next: sym!("dbus_message_iter_next"),
-            iter_recurse: sym!("dbus_message_iter_recurse"),
-            iter_get_fixed_array: sym!("dbus_message_iter_get_fixed_array"),
-            iter_append_basic: sym!("dbus_message_iter_append_basic"),
-            iter_open_container: sym!("dbus_message_iter_open_container"),
-            iter_close_container: sym!("dbus_message_iter_close_container"),
+            error_init: sym!("dbus_error_init", FnErrorInit),
+            error_free: sym!("dbus_error_free", FnErrorFree),
+            error_is_set: sym!("dbus_error_is_set", FnErrorIsSet),
+            bus_get_private: sym!("dbus_bus_get_private", FnBusGetPrivate),
+            conn_open_private: sym!("dbus_connection_open_private", FnConnOpenPrivate),
+            bus_register: sym!("dbus_bus_register", FnBusRegister),
+            conn_set_exit: sym!("dbus_connection_set_exit_on_disconnect", FnConnSetExit),
+            conn_close: sym!("dbus_connection_close", FnConnClose),
+            conn_unref: sym!("dbus_connection_unref", FnConnUnref),
+            conn_read_write: sym!("dbus_connection_read_write", FnConnReadWrite),
+            conn_pop_message: sym!("dbus_connection_pop_message", FnConnPopMessage),
+            conn_get_unix_fd: opt_sym!("dbus_connection_get_unix_fd", FnConnGetUnixFd),
+            conn_get_dispatch_status: opt_sym!("dbus_connection_get_dispatch_status", FnConnGetDispatchStatus),
+            conn_send: sym!("dbus_connection_send", FnConnSend),
+            conn_flush: sym!("dbus_connection_flush", FnConnFlush),
+            conn_send_with_reply_block: sym!("dbus_connection_send_with_reply_and_block", FnConnSendWithReplyBlock),
+            bus_request_name: sym!("dbus_bus_request_name", FnBusRequestName),
+            bus_add_match: sym!("dbus_bus_add_match", FnBusAddMatch),
+            bus_get_unique_name: sym!("dbus_bus_get_unique_name", FnBusGetUniqueName),
+            msg_get_type: sym!("dbus_message_get_type", FnMsgGetType),
+            msg_is_method_call: sym!("dbus_message_is_method_call", FnMsgIsMethodCall),
+            msg_is_signal: sym!("dbus_message_is_signal", FnMsgIsSignal),
+            msg_get_sender: sym!("dbus_message_get_sender", FnMsgGetSender),
+            msg_get_path: sym!("dbus_message_get_path", FnMsgGetPath),
+            msg_get_member: sym!("dbus_message_get_member", FnMsgGetMember),
+            msg_new_method_call: sym!("dbus_message_new_method_call", FnMsgNewMethodCall),
+            msg_new_method_return: sym!("dbus_message_new_method_return", FnMsgNewMethodReturn),
+            msg_new_signal: sym!("dbus_message_new_signal", FnMsgNewSignal),
+            msg_unref: sym!("dbus_message_unref", FnMsgUnref),
+            iter_init: sym!("dbus_message_iter_init", FnIterInit),
+            iter_init_append: sym!("dbus_message_iter_init_append", FnIterInitAppend),
+            iter_get_arg_type: sym!("dbus_message_iter_get_arg_type", FnIterGetArgType),
+            iter_get_basic: sym!("dbus_message_iter_get_basic", FnIterGetBasic),
+            iter_next: sym!("dbus_message_iter_next", FnIterNext),
+            iter_recurse: sym!("dbus_message_iter_recurse", FnIterRecurse),
+            iter_get_fixed_array: sym!("dbus_message_iter_get_fixed_array", FnIterGetFixedArray),
+            iter_append_basic: sym!("dbus_message_iter_append_basic", FnIterAppendBasic),
+            iter_open_container: sym!("dbus_message_iter_open_container", FnIterOpenContainer),
+            iter_close_container: sym!("dbus_message_iter_close_container", FnIterCloseContainer),
         })
     }
 }
@@ -221,7 +236,7 @@ impl Drop for LibDbus {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SniItem {
     pub service: String,
     pub bus: String,
@@ -281,6 +296,8 @@ pub struct SniWatcher {
     stop: Arc<AtomicBool>,
     wake_rx: c_int,
     wake_tx: c_int,
+    cmd_wake_rx: c_int,
+    cmd_wake_tx: c_int,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -304,6 +321,14 @@ impl SniWatcher {
                 (-1, -1)
             }
         };
+        let mut cmd_fds = [0 as c_int; 2];
+        let (cmd_rx, cmd_tx) = unsafe {
+            if libc::pipe2(cmd_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) == 0 {
+                (cmd_fds[0], cmd_fds[1])
+            } else {
+                (-1, -1)
+            }
+        };
 
         let shared = Arc::new(Mutex::new(SharedState::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -317,7 +342,7 @@ impl SniWatcher {
             let sh = Arc::clone(&shared);
             let st = Arc::clone(&stop);
             Some(thread::spawn(move || unsafe {
-                run_dbus_worker(sh, st, tx, target_icon_px, address);
+                run_dbus_worker(sh, st, tx, cmd_rx, target_icon_px, address);
             }))
         } else {
             None
@@ -328,6 +353,8 @@ impl SniWatcher {
             stop,
             wake_rx: rx,
             wake_tx: tx,
+            cmd_wake_rx: cmd_rx,
+            cmd_wake_tx: cmd_tx,
             handle,
         }
     }
@@ -381,6 +408,7 @@ impl SniWatcher {
         if let Ok(mut g) = self.shared.lock() {
             g.commands.push(cmd);
         }
+        notify_pipe(self.cmd_wake_tx);
     }
 
     pub fn activate_dbus_menu_item(&self, bus: &str, menu_path: &str, id: i32) {
@@ -395,6 +423,7 @@ impl SniWatcher {
 impl Drop for SniWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        notify_pipe(self.cmd_wake_tx);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -405,6 +434,21 @@ impl Drop for SniWatcher {
             if self.wake_tx >= 0 {
                 libc::close(self.wake_tx);
             }
+            if self.cmd_wake_rx >= 0 {
+                libc::close(self.cmd_wake_rx);
+            }
+            if self.cmd_wake_tx >= 0 {
+                libc::close(self.cmd_wake_tx);
+            }
+        }
+    }
+}
+
+fn drain_pipe(fd: c_int) {
+    if fd >= 0 {
+        let mut buf = [0u8; 64];
+        unsafe {
+            while libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) > 0 {}
         }
     }
 }
@@ -701,7 +745,12 @@ pub(crate) fn decode_sni_pixmaps(pixmaps: &[RawPixmap], target_px: u32) -> Optio
     let (w, h) = (pm.w as u32, pm.h as u32);
     let len = (w as usize) * (h as usize) * 4;
     let mut rgba = vec![0u8; len];
-    for (dst, src) in rgba.chunks_exact_mut(4).zip(pm.argb[..len].chunks_exact(4)) {
+    for (dst, src) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(pm.argb[..len].as_chunks::<4>().0.iter())
+    {
         dst[0] = src[1];
         dst[1] = src[2];
         dst[2] = src[3];
@@ -834,6 +883,22 @@ impl SniRetryQueue {
 
     pub(crate) fn len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Milliseconds until the earliest queued retry deadline (`Some(0)` if already due).
+    pub(crate) fn next_due_ms(&self, now: Instant) -> Option<i32> {
+        self.pending
+            .values()
+            .map(|(_, due)| {
+                if *due <= now {
+                    0
+                } else {
+                    due.saturating_duration_since(now)
+                        .as_millis()
+                        .clamp(1, i32::MAX as u128) as i32
+                }
+            })
+            .min()
     }
 }
 
@@ -1307,10 +1372,8 @@ pub(crate) struct RawDbusMenuNode {
 fn cleanup_separators(items: Vec<DbusMenuItem>) -> Vec<DbusMenuItem> {
     let mut out: Vec<DbusMenuItem> = Vec::with_capacity(items.len());
     for item in items {
-        if item.is_separator {
-            if out.is_empty() || out.last().is_some_and(|prev| prev.is_separator) {
-                continue;
-            }
+        if item.is_separator && (out.is_empty() || out.last().is_some_and(|prev| prev.is_separator)) {
+            continue;
         }
         out.push(item);
     }
@@ -1754,6 +1817,7 @@ unsafe fn run_dbus_worker(
     shared: Arc<Mutex<SharedState>>,
     stop: Arc<AtomicBool>,
     wake_tx: c_int,
+    cmd_wake_rx: c_int,
     target_icon_px: u32,
     address: Option<String>,
 ) {
@@ -1899,14 +1963,14 @@ unsafe fn run_dbus_worker(
                             } else {
                                 format!("{s}/StatusNotifierItem")
                             };
-                            if !items_map.contains_key(&full) {
-                                let item = fetch_sni_item(&d, conn, &full, target_icon_px);
+                            if let std::collections::hash_map::Entry::Vacant(e) = items_map.entry(full) {
+                                let item = fetch_sni_item(&d, conn, e.key(), target_icon_px);
                                 probes += 1;
-                                retry.on_first_probe(&full, sni_item_needs_retry(&item), Instant::now());
+                                retry.on_first_probe(e.key(), sni_item_needs_retry(&item), Instant::now());
                                 let owner = dbus_get_name_owner(&d, conn, &item.bus);
-                                owner_by_key.insert(full.clone(), owner);
-                                item_order.push(full.clone());
-                                items_map.insert(full, item);
+                                owner_by_key.insert(e.key().clone(), owner);
+                                item_order.push(e.key().clone());
+                                e.insert(item);
                             }
                             (d.iter_next)(&mut ait);
                         }
@@ -1940,7 +2004,13 @@ unsafe fn run_dbus_worker(
     publish(&items_map, &item_order, unread, own_watcher);
     (d.conn_flush)(conn);
 
+    let mut dbus_fd: c_int = -1;
+    let has_dbus_fd = d
+        .conn_get_unix_fd
+        .is_some_and(|f| f(conn, &mut dbus_fd) != 0 && dbus_fd >= 0);
+
     while !stop.load(Ordering::SeqCst) {
+        drain_pipe(cmd_wake_rx);
         // Dispatch queued commands from main thread
         let pending_cmds: Vec<SniCommand> = if let Ok(mut g) = shared.lock() {
             std::mem::take(&mut g.commands)
@@ -2024,7 +2094,7 @@ unsafe fn run_dbus_worker(
             (d.conn_flush)(conn);
         }
 
-        if (d.conn_read_write)(conn, 60) == 0 {
+        if (d.conn_read_write)(conn, 0) == 0 {
             break;
         }
         let mut changed = false;
@@ -2214,14 +2284,14 @@ unsafe fn run_dbus_worker(
                             } else {
                                 format!("{s}/StatusNotifierItem")
                             };
-                            if !items_map.contains_key(&full) {
-                                let item = fetch_sni_item(&d, conn, &full, target_icon_px);
+                            if let std::collections::hash_map::Entry::Vacant(e) = items_map.entry(full) {
+                                let item = fetch_sni_item(&d, conn, e.key(), target_icon_px);
                                 probes += 1;
-                                retry.on_first_probe(&full, sni_item_needs_retry(&item), Instant::now());
+                                retry.on_first_probe(e.key(), sni_item_needs_retry(&item), Instant::now());
                                 let owner = dbus_get_name_owner(&d, conn, &item.bus);
-                                owner_by_key.insert(full.clone(), owner);
-                                item_order.push(full.clone());
-                                items_map.insert(full, item);
+                                owner_by_key.insert(e.key().clone(), owner);
+                                item_order.push(e.key().clone());
+                                e.insert(item);
                                 changed = true;
                             }
                         }
@@ -2288,6 +2358,7 @@ unsafe fn run_dbus_worker(
                             .collect();
                         for key in matched {
                             let Some(it) = items_map.get_mut(&key) else { continue };
+                            let before = it.clone();
                             let signal_status = if member == "NewStatus" {
                                 let mut sit: DBusMessageIter = std::mem::zeroed();
                                 if (d.iter_init)(msg, &mut sit) != 0 {
@@ -2312,7 +2383,9 @@ unsafe fn run_dbus_worker(
                             if !sni_item_needs_retry(it) {
                                 retry.forget(&key);
                             }
-                            changed = true;
+                            if *it != before {
+                                changed = true;
+                            }
                         }
                     }
                 } else if (d.msg_is_signal)(msg, c_props.as_ptr(), c_props_changed.as_ptr()) != 0 {
@@ -2340,27 +2413,76 @@ unsafe fn run_dbus_worker(
                 retry.forget(&key);
                 continue;
             };
+            let before = it.clone();
             let (bus, path) = (it.bus.clone(), it.path.clone());
             let props = probe_sni_props(&d, conn, &bus, &path);
             probes += 1;
             if !props.is_empty() {
                 apply_sni_props(it, &props, target_icon_px);
-                changed = true;
             }
             if it.pid == 0 {
                 it.pid = dbus_get_connection_pid(&d, conn, &bus);
+            }
+            if *it != before {
+                changed = true;
             }
             retry.on_retry_probe(&key, sni_item_needs_retry(it), Instant::now());
         }
         if changed {
             publish(&items_map, &item_order, unread, own_watcher);
-            (d.conn_flush)(conn);
         }
+        (d.conn_flush)(conn);
         if published_stats != (probes, retry.len()) {
             published_stats = (probes, retry.len());
             if let Ok(mut g) = shared.lock() {
                 g.probe_count = probes;
                 g.retry_pending = retry.len();
+            }
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let has_cmds = shared.lock().map(|g| !g.commands.is_empty()).unwrap_or(false);
+        let has_buffered = d
+            .conn_get_dispatch_status
+            .is_some_and(|f| f(conn) == DBUS_DISPATCH_DATA_REMAINS);
+        if has_cmds || has_buffered {
+            continue;
+        }
+        let timeout_ms = retry.next_due_ms(Instant::now()).unwrap_or(-1);
+        if timeout_ms == 0 {
+            continue;
+        }
+        if has_dbus_fd && cmd_wake_rx >= 0 {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: dbus_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: cmd_wake_rx,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = libc::poll(pfds.as_mut_ptr(), 2, timeout_ms);
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            } else if (pfds[0].revents & libc::POLLNVAL) != 0 {
+                break;
+            }
+        } else {
+            let fallback = if timeout_ms < 0 {
+                1000
+            } else {
+                timeout_ms.min(1000)
+            };
+            if (d.conn_read_write)(conn, fallback) == 0 {
+                break;
             }
         }
     }
@@ -3135,5 +3257,25 @@ mod tests {
         assert_eq!(watcher.probe_stats(), (max, 0), "no polling after the last retry");
         let item = find_item(&watcher, &name).expect("item still listed");
         assert_eq!((item.id.as_str(), item.title.as_str()), (name.as_str(), name.as_str()));
+    }
+
+    #[test]
+    fn test_sni_retry_next_due_ms_and_drop_wakes_immediately() {
+        let mut q = SniRetryQueue::default();
+        let t0 = Instant::now();
+        assert_eq!(q.next_due_ms(t0), None);
+        q.on_first_probe("a", true, t0);
+        assert_eq!(q.next_due_ms(t0), Some(250));
+        assert_eq!(q.next_due_ms(t0 + Duration::from_millis(250)), Some(0));
+
+        // Real bus idle watcher must wake and join quickly via cmd_wake pipe on Drop.
+        let Some(bus) = PrivateBus::start("drop-wake") else {
+            return;
+        };
+        let watcher = SniWatcher::start_on_address(&bus.address, 24);
+        wait_for(5, || watcher.snapshot().2.then_some(())).expect("watcher owns name");
+        let start = Instant::now();
+        drop(watcher);
+        assert!(start.elapsed() < Duration::from_millis(400), "Drop must wake poll() without sleeping");
     }
 }

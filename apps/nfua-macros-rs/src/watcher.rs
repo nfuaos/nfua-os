@@ -10,6 +10,7 @@ use crate::model::{self, MacroRule, Rule};
 use crate::store::{self, Settings};
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::LineServer;
+use nfua_common_rs::lockwatch;
 use serde_json::json;
 use std::collections::HashSet;
 use std::os::fd::AsRawFd;
@@ -488,7 +489,7 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
                     matcher.reset();
                 }
                 Event::XinputRawKeyPress(raw) => {
-                    if paused {
+                    if should_suppress_input(lockwatch::is_session_locked(), paused, &mut matcher) {
                         continue;
                     }
                     if settings.pause_on_gamemode && gm_cache.is_active(&cfg.gamemode_file) {
@@ -533,9 +534,16 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
                         keymap.lookup_char(kc, mods_bits)
                     };
                     if let Some(ch) = ch_opt {
+                        if should_suppress_input(lockwatch::is_session_locked(), paused, &mut matcher) {
+                            continue;
+                        }
                         if let Some(mut hit) =
                             matcher.feed_char(ch, &active_window.wm_class, &active_window.title, true)
                         {
+                            if lockwatch::is_session_locked() {
+                                matcher.reset();
+                                continue;
+                            }
                             let _ = executor.execute_snippet(&mut hit.rule, &hit.endchar, None);
                             // Update in-memory rotate_index for this rule too.
                             for r in &mut rules {
@@ -555,7 +563,7 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
                     }
                 }
                 Event::KeyPress(kp) => {
-                    if paused {
+                    if should_suppress_input(lockwatch::is_session_locked(), paused, &mut matcher) {
                         continue;
                     }
                     if settings.pause_on_gamemode && gm_cache.is_active(&cfg.gamemode_file) {
@@ -774,6 +782,15 @@ pub fn run_watcher(cfg: WatcherConfig) -> Result<i32, String> {
     Ok(0)
 }
 
+fn should_suppress_input(is_locked: bool, paused: bool, matcher: &mut HotstringMatcher) -> bool {
+    if paused || is_locked {
+        matcher.reset();
+        true
+    } else {
+        false
+    }
+}
+
 fn cleanup_signal_pipe(sig_r: i32, sig_w: i32) {
     SIGNAL_WRITE_FD.store(-1, Ordering::Relaxed);
     // SAFETY: restoring default signal handlers and closing owned pipe fds.
@@ -829,5 +846,28 @@ mod tests {
         let km = us_ua();
         assert_eq!(km.resolve_hotkey_keycode("a"), Some(10));
         assert_eq!(km.resolve_hotkey_keycode("F13"), None);
+    }
+
+    #[test]
+    fn locked_session_suppresses_and_resets_hotstring_matcher() {
+        let s = crate::model::normalize_rule_value(&serde_json::json!({
+            "id": "s_lock",
+            "kind": "snippet",
+            "name": "Sig",
+            "trigger": ";sig",
+            "boundary": "endchar",
+            "template": "SecretSignature",
+        }))
+        .unwrap();
+        let mut m = HotstringMatcher::new(&[s], 64);
+        assert!(!should_suppress_input(false, false, &mut m));
+        for ch in ";sig".chars() {
+            let _ = m.feed_char(ch, "", "", true);
+        }
+        assert_eq!(m.buffer_text(), ";sig");
+
+        // When locked, raw input is suppressed and the buffered partial trigger is wiped.
+        assert!(should_suppress_input(true, false, &mut m));
+        assert!(m.buffer_text().is_empty());
     }
 }

@@ -120,8 +120,11 @@ pub const POLKIT_POLICY_BYTES: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?
 "#;
 
 pub const PRIME_RUN_BYTES: &[u8] = br#"#!/bin/sh
-# NFUA OS: run a program on the discrete NVIDIA GPU via PRIME render offload.
-exec env __NV_PRIME_RENDER_OFFLOAD=1 __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only -- "$@"
+# NFUA OS: run a program on the discrete GPU via PRIME render offload (NVIDIA or Mesa).
+if [ -e /proc/driver/nvidia/version ] || [ -d /sys/module/nvidia ] || [ -d /sys/module/nvidia_drm ]; then
+    exec env __NV_PRIME_RENDER_OFFLOAD=1 __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only -- "$@"
+fi
+exec env DRI_PRIME=1 -- "$@"
 "#;
 
 pub const DISPATCHER_WRAPPER_BYTES: &[u8] = br#"#!/bin/sh

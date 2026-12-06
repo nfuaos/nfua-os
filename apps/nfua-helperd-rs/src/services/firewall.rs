@@ -15,7 +15,7 @@ use crate::{packages, read_optional, safety, store, Config};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -195,7 +195,11 @@ impl Rule {
     fn specs(&self, net: &Networks) -> Vec<Spec> {
         let every = PROFILES.iter().all(|p| self.profiles.iter().any(|x| x == p));
         let ifaces: Vec<String> = if !self.interface.is_empty() {
-            vec![self.interface.clone()]
+            if every || self.profiles.iter().any(|p| p == net.category(&self.interface)) {
+                vec![self.interface.clone()]
+            } else {
+                vec![]
+            }
         } else if every {
             vec![String::new()]
         } else {
@@ -412,6 +416,14 @@ fn check_rule(f: &Map<String, Value>) -> Result<Rule> {
             return invalid(format!("the {k} is too long or has control characters"));
         }
     }
+    if !r.app.is_empty()
+        && (r.app.chars().count() > 128
+            || r.app.starts_with('-')
+            || r.app.contains('\'')
+            || r.app.chars().any(char::is_control))
+    {
+        return invalid("the application profile name is not valid");
+    }
     // With "any" several ports become one rule for tcp and one for udp.
     r.local_ports = safety::check_ports(&text("local_ports", "")?, "tcp")?;
     r.remote_ports = safety::check_ports(&text("remote_ports", "")?, "tcp")?;
@@ -432,7 +444,12 @@ fn check_rule(f: &Map<String, Value>) -> Result<Rule> {
     profiles.dedup();
     r.profiles = profiles;
     r.program = text("program", "")?;
-    if !r.program.is_empty() && (!r.program.starts_with('/') || r.program.len() > 4096 || r.program.chars().any(char::is_control)) {
+    if !r.program.is_empty()
+        && (!r.program.starts_with('/')
+            || r.program.len() > 4096
+            || r.program.chars().any(char::is_control)
+            || r.program.split('/').any(|s| s == ".."))
+    {
         return invalid("a program is a full path");
     }
     r.interface = text("interface", "")?;
@@ -1143,7 +1160,12 @@ impl Firewall {
             }
             for a in link["addr_info"].as_array().into_iter().flatten() {
                 let text = format!("{}/{}", a["local"].as_str().unwrap_or(""), a["prefixlen"].as_u64().unwrap_or(99));
-                out.extend(safety::check_address(&text).ok().flatten().filter(|n| !out.contains(n)));
+                out.extend(
+                    safety::check_address(&text)
+                        .ok()
+                        .flatten()
+                        .filter(|n| is_private(n) && !out.contains(n)),
+                );
             }
         }
         Ok(out)
@@ -1159,7 +1181,10 @@ impl Firewall {
                     && (r.direction.as_str(), r.action.as_str()) == ("in", "allow")
                     && r.local_addresses.is_empty()
                     && r.interface.is_empty()
-                    && (r.remote_addresses.is_empty() || (lan_only(name) && r.remote_addresses.iter().all(|a| is_private(a))))
+                    && (r.remote_addresses.is_empty()
+                        || (lan_only(name)
+                            && r.group == "Allowed apps"
+                            && r.remote_addresses.iter().all(|a| is_private(a))))
             })
             .cloned()
             .collect()
@@ -1178,7 +1203,7 @@ impl Firewall {
         }
         for f in self.foreign(s)? {
             let x = &f.spec;
-            let plain = x.src.is_empty() && x.dst.is_empty() && !f.route;
+            let plain = (x.src.is_empty() || (lan && is_private(&x.src))) && x.dst.is_empty() && !f.route;
             if x.app == name && x.direction == "in" && x.action == "allow" && plain {
                 self.drop_spec(x)?;
             }
@@ -1196,13 +1221,16 @@ impl Firewall {
         }
         for (n, id) in mine.iter().enumerate() {
             self.unapply(s, id)?;
+            if n > 0 || profiles.is_empty() {
+                s.rules.remove(id);
+                s.order.retain(|x| x != id);
+                continue;
+            }
             if let Some(r) = s.rules.get_mut(id) {
-                r.enabled = n == 0 && !profiles.is_empty();
-                if r.enabled {
-                    r.profiles = profiles.to_vec();
-                    if lan {
-                        r.remote_addresses = from.clone();
-                    }
+                r.enabled = true;
+                r.profiles = profiles.to_vec();
+                if lan {
+                    r.remote_addresses = from.clone();
                 }
             }
             self.apply(s, id, false)?;
@@ -1265,7 +1293,7 @@ impl Firewall {
         s.networks.insert(iface.into(), category.into());
         for id in s.order.clone() {
             let r = &s.rules[&id];
-            let every = PROFILES.iter().all(|p| r.profiles.iter().any(|x| x == p)) || !r.interface.is_empty();
+            let every = PROFILES.iter().all(|p| r.profiles.iter().any(|x| x == p));
             if !r.enabled || id.starts_with("killswitch-") || (every && !r.applied.is_empty()) {
                 continue;
             }
@@ -1282,12 +1310,15 @@ impl Firewall {
         }
         s.order.retain(|i| !i.starts_with("killswitch-"));
         let before = s.kill_switch.take().filter(|k| k["active"] == true);
-        let was_on = before.as_ref().map(|k| k["was_enabled"] == true);
         let Some(k) = want else {
-            // It switched the firewall on, so it switches it off again.
-            return if was_on == Some(false) { self.ufw(&["disable"]).map(drop) } else { Ok(()) };
+            // Keep the firewall active (never silently `ufw disable`) when the kill switch turns off.
+            let _ = before;
+            return Ok(());
         };
-        let was_on = was_on.map_or_else(|| self.is_on(), Ok)?;
+        let was_on = before
+            .as_ref()
+            .map(|k| k["was_enabled"] == true)
+            .map_or_else(|| self.is_on(), Ok)?;
         // Each one goes on top of the last: the blocking rule first, so the others end up above it.
         for (id, r) in k.rules().into_iter().rev() {
             s.insert(&id, r, true);
@@ -1391,12 +1422,38 @@ impl Firewall {
     }
 }
 
-/// A local address or network.
+/// A local address or network (RFC1918 / link-local / loopback / ULA; rejects CGNAT, public, and overbroad masks).
 fn is_private(a: &str) -> bool {
-    let host = a.split('/').next().unwrap_or("");
+    let (host, prefix) = match a.split_once('/') {
+        Some((h, p)) => match p.parse::<u32>() {
+            Ok(n) => (h, Some(n)),
+            Err(_) => return false,
+        },
+        None => (a, None),
+    };
     match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v)) => v.is_private() || v.is_link_local() || v == Ipv4Addr::LOCALHOST,
-        Ok(IpAddr::V6(v)) => (v.segments()[0] & 0xfe00) == 0xfc00 || (v.segments()[0] & 0xffc0) == 0xfe80,
+        Ok(IpAddr::V4(v)) => {
+            let p = prefix.unwrap_or(32);
+            if p > 32 {
+                return false;
+            }
+            let o = v.octets();
+            (o[0] == 10 && p >= 8)
+                || (o[0] == 172 && (16..=31).contains(&o[1]) && p >= 12)
+                || (o[0] == 192 && o[1] == 168 && p >= 16)
+                || (o[0] == 169 && o[1] == 254 && p >= 16)
+                || (o[0] == 127 && p >= 8)
+        }
+        Ok(IpAddr::V6(v)) => {
+            let p = prefix.unwrap_or(128);
+            if p > 128 {
+                return false;
+            }
+            let s = v.segments();
+            ((s[0] & 0xfe00) == 0xfc00 && p >= 7)
+                || ((s[0] & 0xffc0) == 0xfe80 && p >= 10)
+                || (v == Ipv6Addr::LOCALHOST && p == 128)
+        }
         Err(_) => false,
     }
 }

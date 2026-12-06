@@ -205,6 +205,7 @@ impl Drop for ChildGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_test_window(
     conn: &RustConnection,
     screen_num: usize,

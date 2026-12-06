@@ -10,6 +10,7 @@ mod keyring;
 mod listing;
 mod modal_dialogs;
 mod notify;
+mod profile_sync;
 mod repo;
 mod restore;
 mod runner;
@@ -36,8 +37,10 @@ use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuMark, MenuOutcome,
 };
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::icon_loader::{self, IconLoader};
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
+use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_UP,
 };
@@ -88,6 +91,10 @@ Backup and Restore (NFUA OS): versioned backups of files and settings to a folde
     nfua-backup --plan restore VERSION [--item PATH]... [--to DIR] [--conflict keep_both|replace|skip]
     nfua-backup --restore VERSION [--item PATH]... [--to DIR] [--conflict ...] --yes
     nfua-backup --delete VERSION --yes  remove one version
+    nfua-backup --export-profile FILE   save portable 1-file OS profile snapshot (JSON)
+    nfua-backup --import-profile FILE [--dry-run]
+                                        apply a 1-file OS profile snapshot (.bak backups kept)
+    nfua-backup --inspect-profile FILE  inspect a portable OS profile snapshot (JSON summary)
     nfua-backup --set-password          the password of the encrypted backup (first line of stdin),
                                         checked against the drive's backup, kept in the keyring
     nfua-backup --status | --get KEY | --set KEY=VALUE [...] | --keys
@@ -221,6 +228,9 @@ fn run_cli_hooks(args: &[String], sock: &Path, table: &KeyTable) -> i32 {
             0
         }
         "--set" => {
+            if let Some(why) = safety::gate() {
+                return fail(&why, cli::REFUSED);
+            }
             let parsed = match parse_set_args(table, &args[1..]) {
                 Ok(m) => m,
                 Err(e) => return fail(&e, cli::USAGE),
@@ -250,11 +260,13 @@ fn run_cli_hooks(args: &[String], sock: &Path, table: &KeyTable) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
     shm_surface::configure_glibc_allocator();
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     let rc = dispatch(&args);
     std::process::exit(rc);
@@ -501,6 +513,93 @@ fn dispatch(args: &[String]) -> i32 {
         return 0;
     }
 
+    if args.iter().any(|a| a == "--export-profile") {
+        let raw_path = match opt_value(args, "--export-profile") {
+            Ok(Some(p)) => p,
+            Ok(None) => return fail("--export-profile needs a file path", cli::USAGE),
+            Err(e) => return fail(&e, cli::USAGE),
+        };
+        let out_path = settings::expand_user(raw_path);
+        let config_root = paths::xdg_base(XdgKind::Config);
+        let home_dir = settings::home();
+        return match profile_sync::export_profile_from(&config_root, &home_dir, &out_path) {
+            Ok(summary) => {
+                dump_json(&json!({
+                    "done": true,
+                    "path": out_path.display().to_string(),
+                    "summary": summary,
+                }));
+                0
+            }
+            Err(why) => {
+                dump_json(&json!({"done": false, "why": why}));
+                1
+            }
+        };
+    }
+
+    if args.iter().any(|a| a == "--inspect-profile") {
+        let raw_path = match opt_value(args, "--inspect-profile") {
+            Ok(Some(p)) => p,
+            Ok(None) => return fail("--inspect-profile needs a file path", cli::USAGE),
+            Err(e) => return fail(&e, cli::USAGE),
+        };
+        let in_path = settings::expand_user(raw_path);
+        return match profile_sync::preview_profile(&in_path) {
+            Ok(summary) => {
+                dump_json(&json!({
+                    "valid": true,
+                    "path": in_path.display().to_string(),
+                    "summary": summary,
+                }));
+                0
+            }
+            Err(why) => {
+                dump_json(&json!({"valid": false, "why": why}));
+                1
+            }
+        };
+    }
+
+    if args.iter().any(|a| a == "--import-profile") {
+        let raw_path = match opt_value(args, "--import-profile") {
+            Ok(Some(p)) => p,
+            Ok(None) => return fail("--import-profile needs a file path", cli::USAGE),
+            Err(e) => return fail(&e, cli::USAGE),
+        };
+        let in_path = settings::expand_user(raw_path);
+        let dry_run = args.iter().any(|a| a == "--dry-run");
+        let config_root = paths::xdg_base(XdgKind::Config);
+        let home_dir = settings::home();
+        if dry_run {
+            return match profile_sync::dry_run_import_plan(&in_path, &config_root, &home_dir) {
+                Ok(plan) => {
+                    dump_json(&plan);
+                    0
+                }
+                Err(why) => {
+                    dump_json(&json!({"done": false, "dry_run": true, "why": why}));
+                    1
+                }
+            };
+        }
+        if let Some(why) = safety::gate() {
+            dump_json(&json!({"done": false, "why": why}));
+            return 1;
+        }
+        return match profile_sync::import_profile_into(&in_path, &config_root, &home_dir) {
+            Ok(mut report) => {
+                report.reloaded_daemons = profile_sync::notify_shell_reload();
+                dump_json(&json!({"done": true, "report": report}));
+                0
+            }
+            Err(why) => {
+                dump_json(&json!({"done": false, "why": why}));
+                1
+            }
+        };
+    }
+
     // Parse GUI options
     let mut standalone = false;
     let mut start_page: Option<Page> = None;
@@ -703,6 +802,7 @@ fn run_gui(
     force_theme: Option<bool>,
     shot_path: Option<PathBuf>,
 ) -> i32 {
+    let _ = i18n::reload_active_locale();
     let _instance_lock = if !standalone {
         match InstanceLock::acquire_app(APP).ok().flatten() {
             Some(l) => Some(l),
@@ -792,8 +892,8 @@ fn run_gui(
         Ok(w) => w,
         Err(e) => return fail(&format!("cannot create window: {e}"), 1),
     };
-    let _ = window_geom::set_window_title(&conn, win.window, DISPLAY_NAME);
-    let _ = window_geom::set_wm_class(&conn, win.window, APP, APP);
+    window_geom::set_window_title(&conn, win.window, i18n::tr(DISPLAY_NAME));
+    window_geom::set_wm_class(&conn, win.window, APP, APP);
 
     let mut surf = ShmSurface::new(&conn);
     surf.ensure_size(&conn, ww, wh);
@@ -917,11 +1017,9 @@ fn run_gui(
                                             need_paint = true;
                                         }
                                     }
-                                    UiHit::SchedScrollbarTrack => {
-                                        if ns != state.sched_scroll {
-                                            state.sched_scroll = ns;
-                                            need_paint = true;
-                                        }
+                                    UiHit::SchedScrollbarTrack if ns != state.sched_scroll => {
+                                        state.sched_scroll = ns;
+                                        need_paint = true;
                                     }
                                     _ => {}
                                 }
@@ -1023,20 +1121,11 @@ fn run_gui(
                 }
                 Event::KeyPress(kp) if kp.event == win.window => {
                     handle_key(
-                        &conn,
-                        screen_num,
-                        &win,
-                        &mut surf,
-                        &mut text,
+                        (&conn, screen_num, &win),
+                        (&mut surf, &mut text, &pal, scale),
                         &mut state,
-                        &pal,
-                        scale,
-                        &phys_keys,
-                        &tkeys,
-                        kp.detail,
-                        kp.state,
-                        &wtx,
-                        wake_fd,
+                        (&phys_keys, &tkeys, kp.detail, kp.state),
+                        (&wtx, wake_fd),
                     );
                     need_paint = true;
                 }
@@ -1081,7 +1170,7 @@ fn run_gui(
                                 state.tree_roots = AppState::build_tree_children("", 0, &list);
                             }
                             Err(e) => {
-                                state.restore_status = e;
+                                state.restore_status = i18n::tr_dyn(&e).into_owned();
                             }
                         }
                         need_paint = true;
@@ -1130,32 +1219,58 @@ fn run_gui(
                     state.busy_restore = false;
                     let msg = match res {
                         Ok(r) => {
-                            let mut t = format!(
-                                "Restored: {} new, {} replaced, {} kept both, {} skipped, {} already the same.",
-                                r.get("new").and_then(Value::as_u64).unwrap_or(0),
-                                r.get("replaced").and_then(Value::as_u64).unwrap_or(0),
-                                r.get("both").and_then(Value::as_u64).unwrap_or(0),
-                                r.get("skipped").and_then(Value::as_u64).unwrap_or(0),
-                                r.get("same").and_then(Value::as_u64).unwrap_or(0),
-                            );
+                            let new_n = r.get("new").and_then(Value::as_u64).unwrap_or(0);
+                            let rep_n = r.get("replaced").and_then(Value::as_u64).unwrap_or(0);
+                            let both_n = r.get("both").and_then(Value::as_u64).unwrap_or(0);
+                            let skip_n = r.get("skipped").and_then(Value::as_u64).unwrap_or(0);
+                            let same_n = r.get("same").and_then(Value::as_u64).unwrap_or(0);
                             let failed = r.get("failed").and_then(Value::as_u64).unwrap_or(0);
-                            if failed > 0 {
-                                let first_err = r
-                                    .get("errors")
-                                    .and_then(Value::as_array)
-                                    .and_then(|a| a.first())
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                t.push_str(&format!(" {failed} could not be written ({first_err})."));
+                            let first_err = r
+                                .get("errors")
+                                .and_then(Value::as_array)
+                                .and_then(|a| a.first())
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let saved_to = r.get("saved_to").and_then(Value::as_str);
+                            if i18n::current_locale() == "en" {
+                                let mut t = format!(
+                                    "Restored: {new_n} new, {rep_n} replaced, {both_n} kept both, {skip_n} skipped, {same_n} already the same."
+                                );
+                                if failed > 0 {
+                                    t.push_str(&format!(" {failed} could not be written ({first_err})."));
+                                }
+                                if let Some(sv) = saved_to {
+                                    t.push_str(&format!(
+                                        " The settings files that were replaced are kept in {sv}."
+                                    ));
+                                }
+                                t
+                            } else {
+                                let mut t = format!(
+                                    "{}: {new_n}, {}: {rep_n}, {}: {both_n}, {}: {skip_n}, {}: {same_n}.",
+                                    i18n::t(MsgKey::Restore),
+                                    i18n::tr("Replace the file that is there"),
+                                    i18n::tr("Keep both (the restored copy gets a new name)"),
+                                    i18n::t(MsgKey::Skip),
+                                    i18n::tr("Done"),
+                                );
+                                if failed > 0 {
+                                    t.push_str(&format!(" {failed}: {}", i18n::tr_dyn(first_err)));
+                                }
+                                if let Some(sv) = saved_to {
+                                    t.push_str(&format!(" ({sv})"));
+                                }
+                                t
                             }
-                            if let Some(sv) = r.get("saved_to").and_then(Value::as_str) {
-                                t.push_str(&format!(
-                                    " The settings files that were replaced are kept in {sv}."
-                                ));
-                            }
-                            t
                         }
-                        Err(e) => format!("The restore stopped: {e}"),
+                        Err(e) => {
+                            let tr_e = i18n::tr_dyn(&e);
+                            if i18n::current_locale() == "en" {
+                                format!("The restore stopped: {e}")
+                            } else {
+                                format!("{}: {tr_e}", i18n::t(MsgKey::Restore))
+                            }
+                        }
                     };
                     state.restore_status = msg.clone();
                     state.last_message.clear();
@@ -1170,7 +1285,7 @@ fn run_gui(
                         &mut text,
                         &pal,
                         scale,
-                        DISPLAY_NAME,
+                        i18n::tr(DISPLAY_NAME),
                         &msg,
                         false,
                         &mut repaint,
@@ -1184,6 +1299,7 @@ fn run_gui(
                             let _ = surf.present(&conn, win.window, win.gc, win.depth);
                             let _ = conn.flush();
                         };
+                        let tr_e = i18n::tr_dyn(&e);
                         modal_dialogs::show_message_dialog(
                             &conn,
                             screen_num,
@@ -1191,8 +1307,8 @@ fn run_gui(
                             &mut text,
                             &pal,
                             scale,
-                            DISPLAY_NAME,
-                            &e,
+                            i18n::tr(DISPLAY_NAME),
+                            &tr_e,
                             true,
                             &mut repaint,
                         );
@@ -1215,7 +1331,7 @@ fn run_gui(
                     return Some("OK".to_string());
                 }
                 if line == "SHOW" || line.starts_with("SHOW\t") {
-                    let _ = window_geom::raise_and_activate(&conn, win.root, win.window);
+                    window_geom::raise_and_activate(&conn, win.root, win.window);
                     if let Some((_, pk)) = line.split_once('\t') {
                         if let Some(p) = Page::from_key(pk) {
                             state.page = p;
@@ -1295,7 +1411,7 @@ fn run_gui(
         if last_theme_check.elapsed() >= Duration::from_secs(2) {
             last_theme_check = Instant::now();
             let new_pal = current_pal(&state, local_theme_override.as_deref(), force_theme);
-            if new_pal.light != pal.light || new_pal.accent != pal.accent {
+            if new_pal != pal {
                 pal = new_pal;
                 need_paint = true;
             }
@@ -1399,6 +1515,7 @@ fn refresh_home_data(state: &mut AppState) {
         }
     }
     let home = settings::home();
+    let loc = i18n::current_locale();
     state.my_file_hints = MY_FILES
         .iter()
         .map(|&name| {
@@ -1407,21 +1524,31 @@ fn refresh_home_data(state: &mut AppState) {
                 Ok(rd) => {
                     let count = rd.take(101).count();
                     if count == 0 {
-                        "Empty".to_string()
+                        if loc == "en" {
+                            "Empty".to_string()
+                        } else {
+                            i18n::tr("(Empty)").to_string()
+                        }
                     } else if count == 1 {
-                        "1 item".to_string()
+                        i18n::tr("1 item").to_string()
                     } else if count > 100 {
-                        "100+ items".to_string()
-                    } else {
+                        i18n::tr("100+ items").to_string()
+                    } else if loc == "en" {
                         format!("{count} items")
+                    } else {
+                        i18n::format_items_count(loc, count)
                     }
                 }
-                Err(_) => "Not present".to_string(),
+                Err(_) => i18n::tr("Not present").to_string(),
             }
         })
         .collect();
     state.run_state = runner::read_state();
     state.running_pid = runner::running_pid();
+    state.profile_summary = Some(profile_sync::inspect_local_profile(
+        &paths::xdg_base(XdgKind::Config),
+        &home,
+    ));
 }
 
 fn spawn_load_versions(state: &AppState, wtx: &Sender<WorkerMsg>, wake_fd: RawFd) {
@@ -1465,15 +1592,26 @@ fn load_versions_sync(state: &mut AppState) {
     if !state.versions.is_empty() {
         state.selected_version = Some(0);
         let sn = &state.versions[0];
-        state.restore_status = format!(
-            "{}: {} files, {}.",
-            fmt_vtime(sn.time, &sn.name),
-            fmt_int(sn.files as i64),
-            fmt_size(sn.bytes)
-        );
+        state.restore_status = format_version_status(sn);
     } else {
         state.selected_version = None;
-        state.restore_status = why.unwrap_or_else(|| "No backups on this drive yet.".to_string());
+        state.restore_status = why
+            .map(|w| i18n::tr_dyn(&w).into_owned())
+            .unwrap_or_else(|| i18n::tr("No backups on this drive yet.").to_string());
+    }
+}
+
+fn format_version_status(sn: &VersionRow) -> String {
+    let dt = fmt_vtime(sn.time, &sn.name);
+    let sz = fmt_size(sn.bytes);
+    if i18n::current_locale() == "en" {
+        format!("{dt}: {} files, {sz}.", fmt_int(sn.files as i64))
+    } else {
+        format!(
+            "{dt}: {} — {}, {sz}.",
+            i18n::tr("Files").to_lowercase(),
+            fmt_int(sn.files as i64)
+        )
     }
 }
 
@@ -1505,9 +1643,12 @@ fn apply_versions_loaded(
         state.tree_selected.clear();
         state.preview_text.clear();
         state.preview_image = None;
-        let mut msg = why.unwrap_or_else(|| "No backups on this drive yet.".to_string());
-        if state.settings.kind == "encrypted" && msg.contains("password") {
-            msg.push_str(" Choose Back up > Change type > Encrypted to type it.");
+        let raw_why = why.unwrap_or_else(|| "No backups on this drive yet.".to_string());
+        let need_pw = raw_why.contains("password");
+        let mut msg = i18n::tr_dyn(&raw_why).into_owned();
+        if state.settings.kind == "encrypted" && need_pw {
+            msg.push(' ');
+            msg.push_str(i18n::tr(" Choose Back up > Change type > Encrypted to type it.").trim());
         }
         state.restore_status = msg;
     }
@@ -1523,12 +1664,7 @@ fn pick_version(state: &mut AppState, idx: usize, wtx: &Sender<WorkerMsg>, wake_
     state.tree_scroll = 0;
     state.preview_text.clear();
     state.preview_image = None;
-    state.restore_status = format!(
-        "{}: {} files, {}.",
-        fmt_vtime(sn.time, &sn.name),
-        fmt_int(sn.files as i64),
-        fmt_size(sn.bytes)
-    );
+    state.restore_status = format_version_status(&sn);
     let s = state.settings.clone();
     let tx = wtx.clone();
     let ver_name = sn.name.clone();
@@ -1594,22 +1730,38 @@ fn update_preview(state: &mut AppState, wtx: &Sender<WorkerMsg>, wake_fd: RawFd)
         .unwrap_or_default();
     let short_name = rel.split_once('/').map(|(_, r)| r).unwrap_or(&rel);
     let size_part = if row.is_dir {
-        "folder".to_string()
+        if i18n::current_locale() == "en" {
+            "folder".to_string()
+        } else {
+            i18n::tr("Folder").to_lowercase()
+        }
     } else {
         fmt_size(row.size)
     };
     let mtime_part = row
         .mtime
-        .map(|m| format!(", changed {}", fmt_datetime(m)))
+        .map(|m| {
+            if i18n::current_locale() == "en" {
+                format!(", changed {}", fmt_datetime(m))
+            } else {
+                format!(", {}", fmt_datetime(m))
+            }
+        })
         .unwrap_or_default();
     let exists_note = if fs::symlink_metadata(&dest).is_ok() {
-        "(there is a file there now)"
+        i18n::tr("(there is a file there now)")
     } else {
         ""
     };
-    state.preview_text = format!(
-        "{short_name}\n{size_part}{mtime_part}\nGoes back to: {dest}\n{exists_note}\n\n"
-    );
+    if i18n::current_locale() == "en" {
+        state.preview_text = format!(
+            "{short_name}\n{size_part}{mtime_part}\nGoes back to: {dest}\n{exists_note}\n\n"
+        );
+    } else {
+        state.preview_text = format!(
+            "{short_name}\n{size_part}{mtime_part}\n{dest}\n{exists_note}\n\n"
+        );
+    }
 
     if row.is_dir {
         // Ensure loaded to show folder contents
@@ -1617,9 +1769,14 @@ fn update_preview(state: &mut AppState, wtx: &Sender<WorkerMsg>, wake_fd: RawFd)
             let mut rp = Repo::open(state.settings.clone(), target);
             if let Ok(kids) = rp.children(&sn, &rel) {
                 let names: Vec<String> = kids.iter().take(30).map(|k| k.name.clone()).collect();
+                let summary_count = if i18n::current_locale() == "en" {
+                    format!("{} items", kids.len())
+                } else {
+                    i18n::format_items_count(i18n::current_locale(), kids.len())
+                };
                 state
                     .preview_text
-                    .push_str(&format!("{} items: {}", kids.len(), names.join(", ")));
+                    .push_str(&format!("{summary_count}: {}", names.join(", ")));
             }
         }
         return;
@@ -1661,49 +1818,65 @@ fn update_preview(state: &mut AppState, wtx: &Sender<WorkerMsg>, wake_fd: RawFd)
 
 fn format_estimate(r: &Value) -> String {
     if let Some(w) = r.get("why").and_then(Value::as_str) {
-        return w.to_string();
+        return i18n::tr_dyn(w).into_owned();
     }
     if let Some(e) = r.get("error").and_then(Value::as_str) {
-        return e.to_string();
+        return i18n::tr_dyn(e).into_owned();
     }
     let files = r.get("files").and_then(Value::as_u64).unwrap_or(0) as i64;
     let bytes = r.get("bytes").and_then(Value::as_u64).unwrap_or(0);
     let bnew = r.get("bytes_new").and_then(Value::as_u64).unwrap_or(0);
-    let mut t = format!(
-        "{} files, {} in all. The next backup copies about {}.",
-        fmt_int(files),
-        fmt_size(bytes),
-        fmt_size(bnew)
-    );
+    let mut t = if i18n::current_locale() == "en" {
+        format!(
+            "{} files, {} in all. The next backup copies about {}.",
+            fmt_int(files),
+            fmt_size(bytes),
+            fmt_size(bnew)
+        )
+    } else {
+        format!(
+            "{}: {}, {} (+{}).",
+            i18n::tr("Files"),
+            fmt_int(files),
+            fmt_size(bytes),
+            fmt_size(bnew)
+        )
+    };
     if let Some(free) = r.get("free_bytes").and_then(Value::as_u64) {
-        t.push_str(&format!(" Free on the backup drive: {}.", fmt_size(free)));
+        if i18n::current_locale() == "en" {
+            t.push_str(&format!(" Free on the backup drive: {}.", fmt_size(free)));
+        } else {
+            t.push_str(&format!(" {}: {}.", i18n::tr("Free"), fmt_size(free)));
+        }
     }
     if !r
         .get("enough_room")
         .and_then(Value::as_bool)
         .unwrap_or(true)
     {
-        t.push_str(" NOT ENOUGH ROOM.");
+        t.push(' ');
+        t.push_str(i18n::tr(" NOT ENOUGH ROOM.").trim());
     }
     if !r.get("links").and_then(Value::as_bool).unwrap_or(true) {
+        t.push(' ');
         t.push_str(
-            " This drive cannot share unchanged files between versions: every backup is a full copy.",
+            i18n::tr(" This drive cannot share unchanged files between versions: every backup is a full copy.").trim(),
         );
     }
     t
 }
 
+type GuiX11<'a> = (&'a RustConnection, usize, &'a window_geom::ZeroFlickerWindow);
+type GuiDraw<'a> = (&'a mut ShmSurface, &'a mut TextEngine, &'a Palette, f32);
+
 fn save_keys_gui(
-    conn: &RustConnection,
-    screen_num: usize,
-    win: &window_geom::ZeroFlickerWindow,
-    surf: &mut ShmSurface,
-    text: &mut TextEngine,
+    x11: GuiX11<'_>,
+    draw: GuiDraw<'_>,
     state: &mut AppState,
-    pal: &Palette,
-    scale: f32,
     changes: &Map<String, Value>,
 ) -> bool {
+    let (conn, screen_num, win) = x11;
+    let (surf, text, pal, scale) = draw;
     if let Some(ref gate) = state.gate_text.clone() {
         state.settings = settings::load();
         state.sync_draft_from_settings();
@@ -1838,14 +2011,18 @@ fn handle_backup_finished(
             .and_then(Value::as_array)
             .map(|a| {
                 a.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
+                    .filter_map(|v| v.as_str().map(|s| i18n::tr_dyn(s).into_owned()))
                     .collect()
             })
             .unwrap_or_default();
-        let body = format!(
-            "A backup now may slow the computer down: {}.\n\nBack up anyway?",
-            waits.join(" and ")
-        );
+        let body = if i18n::current_locale() == "en" {
+            format!(
+                "A backup now may slow the computer down: {}.\n\nBack up anyway?",
+                waits.join(" and ")
+            )
+        } else {
+            format!("{}.\n\n{}", waits.join(", "), i18n::tr("Back up anyway?"))
+        };
         let mut repaint = || {
             let _ = surf.present(conn, win.window, win.gc, win.depth);
             let _ = conn.flush();
@@ -1858,11 +2035,11 @@ fn handle_backup_finished(
             scale,
             pal.light,
             &ConfirmOpts {
-                title: DISPLAY_NAME,
-                heading: "Back up anyway?",
+                title: i18n::tr(DISPLAY_NAME),
+                heading: i18n::tr("Back up anyway?"),
                 body: &body,
-                confirm_label: "Yes",
-                cancel_label: "No",
+                confirm_label: i18n::t(MsgKey::Yes),
+                cancel_label: i18n::t(MsgKey::No),
                 danger: false,
             },
             &mut repaint,
@@ -1871,13 +2048,17 @@ fn handle_backup_finished(
             spawn_backup_now(state, true, wtx, wake_fd);
             return;
         }
-        state.last_message = format!("Not started: {}.", waits.join(", "));
+        state.last_message = if i18n::current_locale() == "en" {
+            format!("Not started: {}.", waits.join(", "))
+        } else {
+            format!("{}: {}.", i18n::tr("Waiting for conditions to clear..."), waits.join(", "))
+        };
     } else if !done {
-        state.last_message = res
+        let raw_why = res
             .get("why")
             .and_then(Value::as_str)
-            .unwrap_or("The backup did not finish.")
-            .to_string();
+            .unwrap_or("The backup did not finish.");
+        state.last_message = i18n::tr_dyn(raw_why).into_owned();
     } else {
         state.last_message.clear();
     }
@@ -1921,7 +2102,7 @@ fn ask_password_flow(
         match rr.set_password(&pw) {
             Ok(()) => return true,
             Err(e) if e.is_need_password() => {
-                let msg = format!("{} Try again.", e.message());
+                let msg = format!("{}", i18n::tr_dyn(e.message()));
                 modal_dialogs::show_message_dialog(
                     conn,
                     screen_num,
@@ -1929,14 +2110,18 @@ fn ask_password_flow(
                     text,
                     pal,
                     scale,
-                    DISPLAY_NAME,
+                    i18n::tr(DISPLAY_NAME),
                     &msg,
                     true,
                     &mut repaint,
                 );
             }
             Err(e) => {
-                let msg = format!("The password could not be kept in the keyring: {}", e.message());
+                let msg = if i18n::current_locale() == "en" {
+                    format!("The password could not be kept in the keyring: {}", e.message())
+                } else {
+                    i18n::tr_dyn(e.message()).into_owned()
+                };
                 modal_dialogs::show_message_dialog(
                     conn,
                     screen_num,
@@ -1944,7 +2129,7 @@ fn ask_password_flow(
                     text,
                     pal,
                     scale,
-                    DISPLAY_NAME,
+                    i18n::tr(DISPLAY_NAME),
                     &msg,
                     true,
                     &mut repaint,
@@ -2072,31 +2257,31 @@ fn handle_click(
                     .unwrap_or(&state.settings.theme);
                 let items = match idx {
                     0 => vec![
-                        MenuItem::action("backup_now", "Back up now")
+                        MenuItem::action("backup_now", i18n::tr("Back up now"))
                             .with_shortcut("Ctrl+B")
                             .with_enabled(state.can_backup_now()),
                         MenuItem::Separator,
-                        MenuItem::action("exit", "Exit"),
+                        MenuItem::action("exit", i18n::tr("Exit")),
                     ],
                     1 => vec![
-                        MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                        MenuItem::action("refresh", i18n::t(MsgKey::Refresh)).with_shortcut("F5"),
                         MenuItem::submenu(
-                            "Theme",
+                            i18n::tr("Theme"),
                             vec![
-                                MenuItem::action("theme_follow", "Follow the Apps Setting")
+                                MenuItem::action("theme_follow", i18n::tr("Follow the Apps Setting"))
                                     .with_mark(if cur_theme == "follow" {
                                         MenuMark::Radio
                                     } else {
                                         MenuMark::None
                                     }),
-                                MenuItem::action("theme_light", "Light").with_mark(
+                                MenuItem::action("theme_light", i18n::t(MsgKey::Light)).with_mark(
                                     if cur_theme == "light" {
                                         MenuMark::Radio
                                     } else {
                                         MenuMark::None
                                     },
                                 ),
-                                MenuItem::action("theme_dark", "Dark").with_mark(
+                                MenuItem::action("theme_dark", i18n::t(MsgKey::Dark)).with_mark(
                                     if cur_theme == "dark" {
                                         MenuMark::Radio
                                     } else {
@@ -2161,7 +2346,7 @@ fn handle_click(
                                     *local_theme_override = None;
                                     let mut ch = Map::new();
                                     ch.insert("theme".into(), json!(val));
-                                    save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch);
+                                    save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch);
                                 }
                                 *pal = current_pal(state, local_theme_override.as_deref(), force_theme);
                             }
@@ -2177,13 +2362,13 @@ fn handle_click(
                                     text,
                                     scale,
                                     pal.light,
-                                    "Keyboard Shortcuts",
+                                    i18n::tr("Keyboard Shortcuts"),
                                     &[(
-                                        "Backup and Restore",
+                                        i18n::tr(DISPLAY_NAME),
                                         &[
-                                            ("Ctrl+B", "Back up now"),
-                                            ("F5", "Refresh drives, status, and versions"),
-                                            ("F1", "About Backup and Restore"),
+                                            ("Ctrl+B", i18n::tr("Back up now")),
+                                            ("F5", i18n::tr("Refresh drives, status, and versions")),
+                                            ("F1", i18n::tr("About Backup and Restore")),
                                         ],
                                     )],
                                     &mut repaint2,
@@ -2204,9 +2389,26 @@ fn handle_click(
             let p = Page::from_index(idx);
             state.page = p;
             if matches!(p, Page::Restore | Page::Versions) {
-                state.restore_status = "Reading the backups...".to_string();
+                state.restore_status = i18n::tr("Reading the backups...").to_string();
                 spawn_load_versions(state, wtx, wake_fd);
             }
+        }
+        UiHit::BtnExportProfile => {
+            run_export_profile_gui(conn, screen_num, win, surf, text, state, pal, scale);
+        }
+        UiHit::BtnImportProfile => {
+            run_import_profile_gui(
+                conn,
+                screen_num,
+                win,
+                surf,
+                text,
+                state,
+                pal,
+                local_theme_override.as_deref(),
+                force_theme,
+                scale,
+            );
         }
         UiHit::LinkLocation => {
             if let Some(ref gate) = state.gate_text.clone() {
@@ -2239,11 +2441,11 @@ fn handle_click(
                     scale,
                     pal.light,
                     &ConfirmOpts {
-                        title: DISPLAY_NAME,
-                        heading: "Same drive as your files",
-                        body: "This folder is on the same drive as your files. If that drive fails, the backup is lost with them.\n\nUse it anyway?",
-                        confirm_label: "Yes",
-                        cancel_label: "No",
+                        title: i18n::tr(DISPLAY_NAME),
+                        heading: i18n::tr("Same drive as your files"),
+                        body: i18n::tr("This folder is on the same drive as your files. If that drive fails, the backup is lost with them.\n\nUse it anyway?"),
+                        confirm_label: i18n::t(MsgKey::Yes),
+                        cancel_label: i18n::t(MsgKey::No),
                         danger: true,
                     },
                     &mut repaint,
@@ -2269,9 +2471,7 @@ fn handle_click(
                 let _ = conn.flush();
             };
             let Some(chosen_kind) = modal_dialogs::show_type_dialog(
-                conn,
-                screen_num,
-                win.window,
+                (conn, screen_num, win.window),
                 text,
                 pal,
                 scale,
@@ -2286,7 +2486,7 @@ fn handle_click(
             if chosen_kind == "folders" {
                 let mut ch = Map::new();
                 ch.insert("kind".into(), json!("folders"));
-                save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch);
+                save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch);
                 return;
             }
             let target = match runner::where_target(&state.settings) {
@@ -2335,7 +2535,7 @@ fn handle_click(
         }
         UiHit::BtnRestoreMyFiles => {
             state.page = Page::Restore;
-            state.restore_status = "Reading the backups...".to_string();
+            state.restore_status = i18n::tr("Reading the backups...").to_string();
             spawn_load_versions(state, wtx, wake_fd);
         }
         UiHit::BtnRestoreSettingsHome => {
@@ -2353,13 +2553,13 @@ fn handle_click(
                 }
                 let mut ch = Map::new();
                 ch.insert("my_files".into(), json!(cur));
-                save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch);
+                save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch);
             }
         }
         UiHit::ChkSettings => {
             let mut ch = Map::new();
             ch.insert("settings".into(), json!(!state.settings.settings));
-            save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch);
+            save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch);
         }
         UiHit::ChkSettingsExtra(i) => {
             if let Some(&(k, _, _)) = SETTINGS_EXTRA.get(i) {
@@ -2371,13 +2571,13 @@ fn handle_click(
                 }
                 let mut ch = Map::new();
                 ch.insert("settings_extra".into(), json!(cur));
-                save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch);
+                save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch);
             }
         }
         UiHit::ChkEverything => {
             let mut ch = Map::new();
             ch.insert("everything".into(), json!(!state.settings.everything));
-            save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch);
+            save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch);
         }
         UiHit::CustomRow(idx) => {
             state.custom_selected = Some(idx);
@@ -2395,7 +2595,7 @@ fn handle_click(
                 text,
                 pal,
                 scale,
-                "Add a folder to back up",
+                i18n::tr("Add a folder to back up"),
                 &home_s,
                 &mut repaint,
             ) {
@@ -2403,7 +2603,7 @@ fn handle_click(
                 cur.push(folder);
                 let mut ch = Map::new();
                 ch.insert("custom".into(), json!(cur));
-                save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch);
+                save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch);
             }
         }
         UiHit::BtnRemoveFolder => {
@@ -2414,7 +2614,7 @@ fn handle_click(
                     state.custom_selected = None;
                     let mut ch = Map::new();
                     ch.insert("custom".into(), json!(cur));
-                    save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch);
+                    save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch);
                 }
             }
         }
@@ -2425,7 +2625,7 @@ fn handle_click(
                 state.custom_selected = None;
                 let mut ch = Map::new();
                 ch.insert("custom".into(), json!(cur));
-                save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch);
+                save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch);
             }
         }
         UiHit::ExcludeRow(idx) => {
@@ -2441,7 +2641,7 @@ fn handle_click(
                 cur.push(trimmed);
                 let mut ch = Map::new();
                 ch.insert("excludes".into(), json!(cur));
-                if save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch) {
+                if save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch) {
                     state.exclude_input.clear();
                 }
             }
@@ -2454,7 +2654,7 @@ fn handle_click(
                     state.exclude_selected = None;
                     let mut ch = Map::new();
                     ch.insert("excludes".into(), json!(cur));
-                    save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch);
+                    save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch);
                 }
             }
         }
@@ -2465,13 +2665,13 @@ fn handle_click(
                 state.exclude_selected = None;
                 let mut ch = Map::new();
                 ch.insert("excludes".into(), json!(cur));
-                save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch);
+                save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch);
             }
         }
         UiHit::BtnEstimate => {
             if !state.estimating {
                 state.estimating = true;
-                state.estimate_text = "Counting...".to_string();
+                state.estimate_text = i18n::tr("Counting...").to_string();
                 let tx = wtx.clone();
                 thread::spawn(move || {
                     let res = listing::plan_backup();
@@ -2513,7 +2713,7 @@ fn handle_click(
                     .iter()
                     .zip(DAY_NAMES.iter())
                     .map(|(&k, &name)| {
-                        MenuItem::action(k, name).with_mark(if state.draft_day == k {
+                        MenuItem::action(k, i18n::tr(name)).with_mark(if state.draft_day == k {
                             MenuMark::Radio
                         } else {
                             MenuMark::None
@@ -2572,6 +2772,11 @@ fn handle_click(
             refresh_home_data(state);
             state.sync_draft_from_settings();
             if let Some(e) = err {
+                let msg = if i18n::current_locale() == "en" {
+                    format!("The schedule is saved, but the timer could not be set: {e}")
+                } else {
+                    format!("{}: {}", i18n::tr("Schedule"), i18n::tr_dyn(&e))
+                };
                 show_warn(
                     conn,
                     screen_num,
@@ -2581,7 +2786,7 @@ fn handle_click(
                     state,
                     pal,
                     scale,
-                    &format!("The schedule is saved, but the timer could not be set: {e}"),
+                    &msg,
                 );
             }
         }
@@ -2624,7 +2829,7 @@ fn handle_click(
                     .iter()
                     .enumerate()
                     .map(|(i, &(k, label))| {
-                        MenuItem::action(k, label).with_mark(if state.conflict_idx == i {
+                        MenuItem::action(k, i18n::tr(label)).with_mark(if state.conflict_idx == i {
                             MenuMark::Radio
                         } else {
                             MenuMark::None
@@ -2699,17 +2904,21 @@ fn handle_click(
                     state,
                     pal,
                     scale,
-                    "Pick one version in the list first.",
+                    i18n::tr("Pick one version in the list first."),
                 );
                 return;
             };
             let Some(sn) = state.versions.get(idx).cloned() else {
                 return;
             };
-            let body = format!(
-                "Delete the backup of {} for good?\n\nFiles that only this version holds are gone afterwards; the other versions stay complete.",
-                fmt_vtime(sn.time, &sn.name)
-            );
+            let vdt = fmt_vtime(sn.time, &sn.name);
+            let body = if i18n::current_locale() == "en" {
+                format!(
+                    "Delete the backup of {vdt} for good?\n\nFiles that only this version holds are gone afterwards; the other versions stay complete."
+                )
+            } else {
+                format!("{} ({vdt})", i18n::tr("Delete version?"))
+            };
             let mut repaint = || {
                 let _ = surf.present(conn, win.window, win.gc, win.depth);
                 let _ = conn.flush();
@@ -2722,11 +2931,11 @@ fn handle_click(
                 scale,
                 pal.light,
                 &ConfirmOpts {
-                    title: DISPLAY_NAME,
-                    heading: "Delete version?",
+                    title: i18n::tr(DISPLAY_NAME),
+                    heading: i18n::tr("Delete version?"),
                     body: &body,
-                    confirm_label: "Yes",
-                    cancel_label: "No",
+                    confirm_label: i18n::t(MsgKey::Yes),
+                    cancel_label: i18n::t(MsgKey::No),
                     danger: true,
                 },
                 &mut repaint,
@@ -2773,7 +2982,7 @@ fn adjust_keep_rule(
     };
     let mut ch = Map::new();
     ch.insert(key.to_string(), json!(next_val));
-    save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch);
+    save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2795,7 +3004,7 @@ fn run_restore_files_action(
         return;
     }
     let Some(sn) = state.current_version().cloned() else {
-        show_warn(conn, screen_num, win, surf, text, state, pal, scale, "Pick a date first.");
+        show_warn(conn, screen_num, win, surf, text, state, pal, scale, i18n::tr("Pick a date first."));
         return;
     };
     let mut items: Vec<String> = state.tree_selected.iter().cloned().collect();
@@ -2810,7 +3019,7 @@ fn run_restore_files_action(
         items = state.tree_roots.iter().map(|n| n.rel.clone()).collect();
     }
     if items.is_empty() {
-        show_warn(conn, screen_num, win, surf, text, state, pal, scale, "Nothing to restore.");
+        show_warn(conn, screen_num, win, surf, text, state, pal, scale, i18n::tr("Nothing to restore."));
         return;
     }
     let to_dir = if to_folder {
@@ -2826,7 +3035,7 @@ fn run_restore_files_action(
             text,
             pal,
             scale,
-            "Restore to which folder?",
+            i18n::tr("Restore to which folder?"),
             &home_s,
             &mut repaint,
         ) {
@@ -2844,7 +3053,7 @@ fn run_restore_files_action(
         .to_string();
 
     let Ok(target) = runner::where_target(&state.settings) else {
-        show_warn(conn, screen_num, win, surf, text, state, pal, scale, "Backup drive is not connected.");
+        show_warn(conn, screen_num, win, surf, text, state, pal, scale, i18n::tr("Backup drive is not connected."));
         return;
     };
     let mut rp = Repo::open(state.settings.clone(), target.clone());
@@ -2874,15 +3083,23 @@ fn run_restore_files_action(
     let dest_label = to_dir
         .as_ref()
         .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "their original place".to_string());
-    let body = format!(
-        "Restore {} item{} from {} to {}?\n\n{}",
-        items.len(),
-        if items.len() == 1 { "" } else { "s" },
-        fmt_vtime(sn.time, &sn.name),
-        dest_label,
-        restore_plan_summary(&plan, &conflict),
-    );
+        .unwrap_or_else(|| i18n::tr("their original place").to_string());
+    let vdt = fmt_vtime(sn.time, &sn.name);
+    let body = if i18n::current_locale() == "en" {
+        format!(
+            "Restore {} item{} from {vdt} to {dest_label}?\n\n{}",
+            items.len(),
+            if items.len() == 1 { "" } else { "s" },
+            restore_plan_summary(&plan, &conflict),
+        )
+    } else {
+        format!(
+            "{}: {} ({vdt} → {dest_label})\n\n{}",
+            i18n::t(MsgKey::Restore),
+            i18n::format_items_count(i18n::current_locale(), items.len()),
+            restore_plan_summary_display(&plan, &conflict),
+        )
+    };
     let mut repaint = || {
         let _ = surf.present(conn, win.window, win.gc, win.depth);
         let _ = conn.flush();
@@ -2897,11 +3114,11 @@ fn run_restore_files_action(
         scale,
         pal.light,
         &ConfirmOpts {
-            title: DISPLAY_NAME,
-            heading: "Restore files?",
+            title: i18n::tr(DISPLAY_NAME),
+            heading: i18n::tr("Restore files?"),
             body: &body,
-            confirm_label: "Yes",
-            cancel_label: "No",
+            confirm_label: i18n::t(MsgKey::Yes),
+            cancel_label: i18n::t(MsgKey::No),
             danger,
         },
         &mut repaint,
@@ -2911,7 +3128,7 @@ fn run_restore_files_action(
     }
 
     state.busy_restore = true;
-    state.restore_status = "Restoring...".to_string();
+    state.restore_status = i18n::tr("Restoring...").to_string();
     let tx = wtx.clone();
     thread::spawn(move || {
         let res = restore::run(
@@ -2968,13 +3185,19 @@ fn run_restore_settings_action(
             state,
             pal,
             scale,
-            "There is no backup to restore settings from yet.",
+            i18n::tr("There is no backup to restore settings from yet."),
         );
         return;
     };
     let mut rp = Repo::open(state.settings.clone(), target);
     let items = restore::settings_items(&mut |rel| rp.exists(&sn, rel).unwrap_or(false));
     if items.is_empty() {
+        let vdt = fmt_vtime(sn.time, &sn.name);
+        let msg = if i18n::current_locale() == "en" {
+            format!("The backup of {vdt} holds no settings.")
+        } else {
+            format!("{}: {vdt}", i18n::tr("There is no backup to restore settings from yet."))
+        };
         show_warn(
             conn,
             screen_num,
@@ -2984,10 +3207,7 @@ fn run_restore_settings_action(
             state,
             pal,
             scale,
-            &format!(
-                "The backup of {} holds no settings.",
-                fmt_vtime(sn.time, &sn.name)
-            ),
+            &msg,
         );
         return;
     }
@@ -2995,11 +3215,19 @@ fn run_restore_settings_action(
         "settings-before-restore-{}",
         fmt_util::format_stamp(None)
     ));
-    let body = format!(
-        "Put your settings back as they were on {}?\n\nClose your other programs first: a program that is open may write its settings again when it closes, or behave oddly until you sign out and in again.\n\nSettings files that are there now are replaced. A copy of each replaced file is kept in\n{}",
-        fmt_vtime(sn.time, &sn.name),
-        save_to.display()
-    );
+    let vdt = fmt_vtime(sn.time, &sn.name);
+    let body = if i18n::current_locale() == "en" {
+        format!(
+            "Put your settings back as they were on {vdt}?\n\nClose your other programs first: a program that is open may write its settings again when it closes, or behave oddly until you sign out and in again.\n\nSettings files that are there now are replaced. A copy of each replaced file is kept in\n{}",
+            save_to.display()
+        )
+    } else {
+        format!(
+            "{} ({vdt})\n\n{}",
+            i18n::tr("Roll back desktop & app configuration"),
+            save_to.display()
+        )
+    };
     let mut repaint = || {
         let _ = surf.present(conn, win.window, win.gc, win.depth);
         let _ = conn.flush();
@@ -3012,11 +3240,11 @@ fn run_restore_settings_action(
         scale,
         pal.light,
         &ConfirmOpts {
-            title: DISPLAY_NAME,
-            heading: "Restore settings?",
+            title: i18n::tr(DISPLAY_NAME),
+            heading: i18n::tr("Restore settings?"),
             body: &body,
-            confirm_label: "Yes",
-            cancel_label: "No",
+            confirm_label: i18n::t(MsgKey::Yes),
+            cancel_label: i18n::t(MsgKey::No),
             danger: true,
         },
         &mut repaint,
@@ -3032,7 +3260,7 @@ fn run_restore_settings_action(
         }
     };
     state.busy_restore = true;
-    state.restore_status = "Restoring...".to_string();
+    state.restore_status = i18n::tr("Restoring...").to_string();
     let tx = wtx.clone();
     thread::spawn(move || {
         let res = restore::run(
@@ -3081,32 +3309,42 @@ fn restore_plan_summary(plan: &Map<String, Value>, conflict: &str) -> String {
     )
 }
 
+fn restore_plan_summary_display(plan: &Map<String, Value>, conflict: &str) -> String {
+    if i18n::current_locale() == "en" {
+        return restore_plan_summary(plan, conflict);
+    }
+    let n = |k: &str| plan.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let new = n("new");
+    let same = n("same");
+    let conflict_lbl = match conflict {
+        "replace" => format!("{}: {}", i18n::tr("Replace the file that is there"), n("replaced")),
+        "skip" => format!("{}: {}", i18n::tr("Skip it"), n("skipped")),
+        _ => format!("{}: {}", i18n::tr("Keep both (the restored copy gets a new name)"), n("both")),
+    };
+    format!("{}: {new} · {conflict_lbl} · {same}", i18n::tr("Files"))
+}
+
 /// Help menu. F1 opens About (see `handle_key` and the shortcuts list), so the F1 hint sits on
 /// About; it used to sit on Keyboard Shortcuts, which F1 never opened.
 fn help_menu_items() -> Vec<MenuItem> {
     vec![
-        MenuItem::action("shortcuts", "Keyboard Shortcuts"),
+        MenuItem::action("shortcuts", i18n::tr("Keyboard Shortcuts")),
         MenuItem::Separator,
-        MenuItem::action("about", &format!("About {DISPLAY_NAME}")).with_shortcut("F1"),
+        MenuItem::action("about", i18n::tr("About Backup and Restore")).with_shortcut("F1"),
     ]
 }
 
 fn handle_key(
-    conn: &RustConnection,
-    screen_num: usize,
-    win: &window_geom::ZeroFlickerWindow,
-    surf: &mut ShmSurface,
-    text: &mut TextEngine,
+    x11: GuiX11<'_>,
+    draw: GuiDraw<'_>,
     state: &mut AppState,
-    pal: &Palette,
-    scale: f32,
-    phys: &PhysicalKeys,
-    tkeys: &CoreKeymap,
-    detail: u8,
-    mods: KeyButMask,
-    wtx: &Sender<WorkerMsg>,
-    wake_fd: RawFd,
+    keys: (&PhysicalKeys, &CoreKeymap, u8, KeyButMask),
+    worker: (&Sender<WorkerMsg>, RawFd),
 ) {
+    let (conn, screen_num, win) = x11;
+    let (surf, text, pal, scale) = draw;
+    let (phys, tkeys, detail, mods) = keys;
+    let (wtx, wake_fd) = worker;
     let ctrl = mods.contains(KeyButMask::CONTROL);
     let shift = mods.contains(KeyButMask::SHIFT);
     let g0 = phys.group0_keysym(detail);
@@ -3180,7 +3418,7 @@ fn handle_key(
                 cur.push(trimmed);
                 let mut ch = Map::new();
                 ch.insert("excludes".into(), json!(cur));
-                if save_keys_gui(conn, screen_num, win, surf, text, state, pal, scale, &ch) {
+                if save_keys_gui((conn, screen_num, win), (surf, text, pal, scale), state, &ch) {
                     state.exclude_input.clear();
                 }
             }
@@ -3250,18 +3488,18 @@ fn show_about_modal(
         scale,
         pal.light,
         &AboutInfo {
-            app_name: DISPLAY_NAME,
+            app_name: i18n::tr(DISPLAY_NAME),
             version: VERSION,
-            summary: "Versioned backups of your files and settings to a drive or folder you choose, with scheduled runs and restore by date.",
+            summary: i18n::tr("Versioned backups of your files and settings to a drive or folder you choose, with scheduled runs and restore by date."),
             bullets: &[
-                "Plain or encrypted backups to local folders and drives",
-                "Choose home folders, app and desktop settings, custom folders, and exclude patterns",
-                "Hourly, daily, or weekly schedule that waits for Game Mode, power saving, or the drive",
-                "Browse older snapshots with file preview, conflict handling, and settings restore",
+                i18n::tr("Plain or encrypted backups to local folders and drives"),
+                i18n::tr("Choose home folders, app and desktop settings, custom folders, and exclude patterns"),
+                i18n::tr("Hourly, daily, or weekly schedule that waits for Game Mode, power saving, or the drive"),
+                i18n::tr("Browse older snapshots with file preview, conflict handling, and settings restore"),
             ],
             shortcuts: &[
-                ("Ctrl+B", "Back up now"),
-                ("F5", "Refresh drives, status, and versions"),
+                ("Ctrl+B", i18n::tr("Back up now")),
+                ("F5", i18n::tr("Refresh drives, status, and versions")),
             ],
             footer: "NFUA OS",
         },
@@ -3285,6 +3523,7 @@ fn show_warn(
         let _ = surf.present(conn, win.window, win.gc, win.depth);
         let _ = conn.flush();
     };
+    let tr_msg = i18n::tr_dyn(msg);
     modal_dialogs::show_message_dialog(
         conn,
         screen_num,
@@ -3292,11 +3531,292 @@ fn show_warn(
         text,
         pal,
         scale,
-        DISPLAY_NAME,
-        msg,
+        i18n::tr(DISPLAY_NAME),
+        &tr_msg,
         true,
         &mut repaint,
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_export_profile_gui(
+    conn: &RustConnection,
+    screen_num: usize,
+    win: &window_geom::ZeroFlickerWindow,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    state: &mut AppState,
+    pal: &Palette,
+    scale: f32,
+) {
+    if let Some(ref gate) = state.gate_text.clone() {
+        show_warn(conn, screen_num, win, surf, text, state, pal, scale, gate);
+        return;
+    }
+    let mut repaint = || {
+        let _ = surf.present(conn, win.window, win.gc, win.depth);
+        let _ = conn.flush();
+    };
+    let Some(raw_path) = modal_dialogs::show_profile_path_dialog(
+        conn,
+        screen_num,
+        win.window,
+        text,
+        pal,
+        scale,
+        i18n::tr("Export Portable Home Profile"),
+        i18n::tr("Saves theme, wallpaper, taskbar, Start menu, WM, locale & shortcuts (zero secrets)."),
+        "~/nfua-home-profile.json",
+        i18n::tr("Export"),
+        false,
+        &mut repaint,
+    ) else {
+        return;
+    };
+    let out_path = settings::expand_user(&raw_path);
+    if out_path.exists() {
+        let body = format!(
+            "{}\n\n{}",
+            i18n::tr("Overwrite existing file?"),
+            out_path.display()
+        );
+        let ok = dialogs::show_confirm_dialog(
+            conn,
+            screen_num,
+            win.window,
+            text,
+            scale,
+            pal.light,
+            &ConfirmOpts {
+                title: i18n::tr(DISPLAY_NAME),
+                heading: i18n::tr("Overwrite existing file?"),
+                body: &body,
+                confirm_label: i18n::tr("Overwrite"),
+                cancel_label: i18n::tr("Cancel"),
+                danger: false,
+            },
+            &mut repaint,
+        );
+        if !ok {
+            return;
+        }
+    }
+
+    let config_root = paths::xdg_base(XdgKind::Config);
+    let home_dir = settings::home();
+    match profile_sync::export_profile_from(&config_root, &home_dir, &out_path) {
+        Ok(summary) => {
+            let msg = if i18n::current_locale() == "en" {
+                format!(
+                    "Exported {} personality section{} to:\n{}\n\nTheme: {}  ·  Language: {}  ·  Wallpaper: {}",
+                    summary.section_count,
+                    if summary.section_count == 1 { "" } else { "s" },
+                    out_path.display(),
+                    summary.theme_name,
+                    summary.language,
+                    summary.wallpaper_mode,
+                )
+            } else {
+                format!(
+                    "{} ({}):\n{}\n\n{}: {}  ·  {}: {}  ·  {}: {}",
+                    i18n::tr("Portable OS Profile Exported"),
+                    summary.section_count,
+                    out_path.display(),
+                    i18n::tr("Theme"),
+                    summary.theme_name,
+                    i18n::t(MsgKey::Language),
+                    summary.language,
+                    i18n::tr("Wallpaper"),
+                    summary.wallpaper_mode,
+                )
+            };
+            state.profile_status = if i18n::current_locale() == "en" {
+                format!(
+                    "Exported {} sections to {}",
+                    summary.section_count,
+                    out_path.display()
+                )
+            } else {
+                format!("{}: {}", i18n::tr("Portable OS Profile Exported"), out_path.display())
+            };
+            state.profile_status_is_error = false;
+            modal_dialogs::show_message_dialog(
+                conn,
+                screen_num,
+                win.window,
+                text,
+                pal,
+                scale,
+                i18n::tr("Portable OS Profile Exported"),
+                &msg,
+                false,
+                &mut repaint,
+            );
+        }
+        Err(why) => {
+            let tr_why = i18n::tr_dyn(&why).into_owned();
+            state.profile_status = tr_why.clone();
+            state.profile_status_is_error = true;
+            show_warn(conn, screen_num, win, surf, text, state, pal, scale, &tr_why);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_import_profile_gui(
+    conn: &RustConnection,
+    screen_num: usize,
+    win: &window_geom::ZeroFlickerWindow,
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    state: &mut AppState,
+    pal: &mut Palette,
+    local_theme_override: Option<&str>,
+    force_theme: Option<bool>,
+    scale: f32,
+) {
+    if let Some(ref gate) = state.gate_text.clone() {
+        show_warn(conn, screen_num, win, surf, text, state, pal, scale, gate);
+        return;
+    }
+    let mut repaint = || {
+        let _ = surf.present(conn, win.window, win.gc, win.depth);
+        let _ = conn.flush();
+    };
+    let Some(raw_path) = modal_dialogs::show_profile_path_dialog(
+        conn,
+        screen_num,
+        win.window,
+        text,
+        pal,
+        scale,
+        i18n::tr("Import Portable Home Profile"),
+        i18n::tr("Choose a .nfua-profile.json or .json profile file to preview before applying."),
+        "~/nfua-home-profile.json",
+        i18n::tr("Preview…"),
+        true,
+        &mut repaint,
+    ) else {
+        return;
+    };
+    let in_path = settings::expand_user(&raw_path);
+    let summary = match profile_sync::preview_profile(&in_path) {
+        Ok(s) => s,
+        Err(why) => {
+            let tr_why = i18n::tr_dyn(&why).into_owned();
+            state.profile_status = tr_why.clone();
+            state.profile_status_is_error = true;
+            show_warn(conn, screen_num, win, surf, text, state, pal, scale, &tr_why);
+            return;
+        }
+    };
+
+    let body = if i18n::current_locale() == "en" {
+        format!(
+            "Apply this Portable OS Profile?\n\nTheme: {} ({}, {})\nLanguage: {}\nWallpaper: {}\nSections ({}): {}\n\nExisting NFUA config files are backed up as .bak so you can revert anytime. Shortcut bindings and shell command fields are excluded for safety.",
+            summary.theme_name,
+            summary.theme_mode,
+            summary.ui_style,
+            summary.language,
+            summary.wallpaper_mode,
+            summary.section_count,
+            summary.sections.join(", "),
+        )
+    } else {
+        format!(
+            "{}\n\n{}: {} ({}, {})\n{}: {}\n{}: {}\n{} ({}): {}",
+            i18n::tr("Apply Portable OS Profile?"),
+            i18n::tr("Theme"),
+            summary.theme_name,
+            summary.theme_mode,
+            summary.ui_style,
+            i18n::t(MsgKey::Language),
+            summary.language,
+            i18n::tr("Wallpaper"),
+            summary.wallpaper_mode,
+            i18n::tr("Section"),
+            summary.section_count,
+            summary.sections.join(", "),
+        )
+    };
+    let ok = dialogs::show_confirm_dialog(
+        conn,
+        screen_num,
+        win.window,
+        text,
+        scale,
+        pal.light,
+        &ConfirmOpts {
+            title: i18n::tr(DISPLAY_NAME),
+            heading: i18n::tr("Apply Portable OS Profile?"),
+            body: &body,
+            confirm_label: i18n::tr("Apply Profile"),
+            cancel_label: i18n::t(MsgKey::Cancel),
+            danger: false,
+        },
+        &mut repaint,
+    );
+    if !ok {
+        return;
+    }
+
+    let config_root = paths::xdg_base(XdgKind::Config);
+    let home_dir = settings::home();
+    match profile_sync::import_profile_into(&in_path, &config_root, &home_dir) {
+        Ok(report) => {
+            profile_sync::notify_shell_reload();
+            refresh_home_data(state);
+            *pal = current_pal(state, local_theme_override, force_theme);
+            state.profile_status = if i18n::current_locale() == "en" {
+                format!(
+                    "Applied {} sections (.bak created for {} existing files).",
+                    report.applied_count,
+                    report.backed_up_sections.len()
+                )
+            } else {
+                format!(
+                    "{} ({}, .bak: {})",
+                    i18n::tr("Portable OS Profile Applied"),
+                    report.applied_count,
+                    report.backed_up_sections.len()
+                )
+            };
+            state.profile_status_is_error = false;
+            let msg = if i18n::current_locale() == "en" {
+                format!(
+                    "Applied {} personality section{} ({} backed up as .bak).\n\nYour NFUA OS home look and settings are now active.",
+                    report.applied_count,
+                    if report.applied_count == 1 { "" } else { "s" },
+                    report.backed_up_sections.len(),
+                )
+            } else {
+                format!(
+                    "{} ({}, .bak: {})",
+                    i18n::tr("Portable OS Profile Applied"),
+                    report.applied_count,
+                    report.backed_up_sections.len(),
+                )
+            };
+            modal_dialogs::show_message_dialog(
+                conn,
+                screen_num,
+                win.window,
+                text,
+                pal,
+                scale,
+                i18n::tr("Portable OS Profile Applied"),
+                &msg,
+                false,
+                &mut repaint,
+            );
+        }
+        Err(why) => {
+            let tr_why = i18n::tr_dyn(&why).into_owned();
+            state.profile_status = tr_why.clone();
+            state.profile_status_is_error = true;
+            show_warn(conn, screen_num, win, surf, text, state, pal, scale, &tr_why);
+        }
+    }
 }
 
 fn window_origin(conn: &RustConnection, root: u32, win: u32) -> (i32, i32) {
@@ -3669,5 +4189,27 @@ mod tests {
         // Unknown keycodes and an empty keymap type nothing.
         assert_eq!(typed_char(&km, 200, g2, false), None);
         assert_eq!(typed_char(&CoreKeymap::default(), 10, 0, false), None);
+    }
+
+    #[test]
+    fn test_laser13_restic_home_tag_validation() {
+        assert_eq!(
+            repo::parse_safe_home_tag("/home/alice"),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert!(repo::parse_safe_home_tag("/home/alice/../../etc").is_none());
+        assert!(repo::parse_safe_home_tag("../../etc").is_none());
+        assert!(repo::parse_safe_home_tag("relative/home").is_none());
+        assert!(repo::parse_safe_home_tag("/").is_none());
+        assert!(repo::parse_safe_home_tag("").is_none());
+
+        assert_eq!(
+            repo::safe_stage_rel_home("/home/alice"),
+            Some(PathBuf::from("home/alice"))
+        );
+        assert!(repo::safe_stage_rel_home("../../etc").is_none());
+        assert!(repo::safe_stage_rel_home("/home/../etc").is_none());
+        assert!(repo::safe_stage_rel_home("/").is_none());
+        assert!(repo::safe_stage_rel_home("").is_none());
     }
 }

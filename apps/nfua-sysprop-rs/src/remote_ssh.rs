@@ -77,8 +77,14 @@ pub trait SshOps {
 }
 
 /// Start (enable + start ssh.service) or stop (stop + disable ssh.service, and stop + disable
-/// ssh.socket when present). Refuses with the gate text when a read-only gate is set.
-pub fn toggle_ssh(ssh: &ClassicRemoteState, gate: Option<&str>, ops: &dyn SshOps) -> Result<SshAction, String> {
+/// ssh.socket when present). Refuses with the gate text when a read-only gate is set, and
+/// refuses starting SSH unless `confirmed_start` is true.
+pub fn toggle_ssh(
+    ssh: &ClassicRemoteState,
+    gate: Option<&str>,
+    confirmed_start: bool,
+    ops: &dyn SshOps,
+) -> Result<SshAction, String> {
     if let Some(g) = gate {
         return Err(g.to_string());
     }
@@ -92,12 +98,15 @@ pub fn toggle_ssh(ssh: &ClassicRemoteState, gate: Option<&str>, ops: &dyn SshOps
             }
             ops.stop(SSH_SERVICE)?;
             if ssh.socket.is_some() {
-                let _ = ops.disable(SSH_SOCKET);
+                ops.disable(SSH_SOCKET)?;
             }
             ops.disable(SSH_SERVICE)?;
             Ok(SshAction::Stop)
         }
         _ => {
+            if !confirmed_start {
+                return Err("Enabling the SSH server requires confirmation.".into());
+            }
             ops.enable(SSH_SERVICE)?;
             ops.start(SSH_SERVICE)?;
             Ok(SshAction::Start)
@@ -164,7 +173,6 @@ pub fn ssh_port_from_listing(v: &Value) -> SshPortState {
             let lport = s(r, "local_port");
             matches!(action.as_str(), "allow" | "limit")
                 && (enabled.is_empty() || enabled.eq_ignore_ascii_case("yes"))
-                && !lport.eq_ignore_ascii_case("any")
                 && ports_cover(&lport, 22)
                 && proto_has_tcp(&s(r, "protocol"))
         })
@@ -268,9 +276,9 @@ pub fn ssh_box_layout(x: i32, cy: i32, pw: i32, bh: i32, scale: f32) -> SshBoxLa
     let giw = pw - spx(20, scale);
     let by = cy + g_h - spx(12, scale) - bh;
     let gap = spx(6, scale);
-    let ssh_w = spx(112, scale);
-    let port_w = spx(130, scale);
-    let svc_w = spx(95, scale);
+    let ssh_w = spx(124, scale);
+    let port_w = spx(136, scale);
+    let svc_w = spx(86, scale);
     SshBoxLayout {
         group: Rect::new(x, cy, pw, g_h),
         text_x: gx,
@@ -345,32 +353,67 @@ mod tests {
     fn toggle_refuses_under_gate_without_any_call() {
         let rec = Rec::default();
         for s in [st(true, "stopped", false), st(true, "running", true), st(false, "not_installed", false)] {
-            let err = toggle_ssh(&s, Some("Started from an automation session"), &rec).unwrap_err();
+            let err = toggle_ssh(&s, Some("Started from an automation session"), true, &rec).unwrap_err();
             assert!(err.contains("automation"));
         }
         assert!(rec.0.borrow().is_empty());
     }
 
     #[test]
+    fn toggle_start_requires_confirmation() {
+        let rec = Rec::default();
+        let err = toggle_ssh(&st(true, "stopped", false), None, false, &rec).unwrap_err();
+        assert!(err.contains("confirmation"));
+        assert!(rec.0.borrow().is_empty());
+    }
+
+    #[test]
     fn toggle_start_and_stop_sequences() {
         let rec = Rec::default();
-        assert_eq!(toggle_ssh(&st(true, "stopped", false), None, &rec), Ok(SshAction::Start));
+        assert_eq!(toggle_ssh(&st(true, "stopped", false), None, true, &rec), Ok(SshAction::Start));
         assert_eq!(*rec.0.borrow(), ["enable ssh.service", "start ssh.service"]);
 
         let rec = Rec::default();
-        assert_eq!(toggle_ssh(&st(true, "running", false), None, &rec), Ok(SshAction::Stop));
+        assert_eq!(toggle_ssh(&st(true, "running", false), None, false, &rec), Ok(SshAction::Stop));
         assert_eq!(*rec.0.borrow(), ["stop ssh.service", "disable ssh.service"]);
 
         let rec = Rec::default();
-        assert_eq!(toggle_ssh(&st(true, "listening", true), None, &rec), Ok(SshAction::Stop));
+        assert_eq!(toggle_ssh(&st(true, "listening", true), None, false, &rec), Ok(SshAction::Stop));
         assert_eq!(
             *rec.0.borrow(),
             ["stop ssh.socket", "stop ssh.service", "disable ssh.socket", "disable ssh.service"]
         );
 
         let rec = Rec::default();
-        assert!(toggle_ssh(&st(false, "not_installed", false), None, &rec).is_err());
+        assert!(toggle_ssh(&st(false, "not_installed", false), None, true, &rec).is_err());
         assert!(rec.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn toggle_stop_propagates_socket_disable_error() {
+        struct FailDisableSocket(Rec);
+        impl SshOps for FailDisableSocket {
+            fn enable(&self, u: &str) -> Result<(), String> {
+                self.0.enable(u)
+            }
+            fn disable(&self, u: &str) -> Result<(), String> {
+                if u == SSH_SOCKET {
+                    Err("socket disable failed".into())
+                } else {
+                    self.0.disable(u)
+                }
+            }
+            fn start(&self, u: &str) -> Result<(), String> {
+                self.0.start(u)
+            }
+            fn stop(&self, u: &str) -> Result<(), String> {
+                self.0.stop(u)
+            }
+        }
+        let ops = FailDisableSocket(Rec::default());
+        let err = toggle_ssh(&st(true, "listening", true), None, false, &ops).unwrap_err();
+        assert!(err.contains("socket disable failed"));
+        assert_eq!(*ops.0.0.borrow(), ["stop ssh.socket", "stop ssh.service"]);
     }
 
     fn listing(enabled: bool, inbound: Value, apps: Value) -> Value {
@@ -390,6 +433,11 @@ mod tests {
         // On, explicit 22/tcp rule.
         let r22 = json!([{"action":"Allow","enabled":"Yes","local_port":"22","protocol":"TCP"}]);
         assert!(ssh_port_from_listing(&listing(true, r22, json!([]))).allowed);
+        // On, "any" inbound rule covering TCP allows 22/tcp; UDP-only "any" does not.
+        let any_tcp = json!([{"action":"Allow","enabled":"Yes","local_port":"any","protocol":"TCP"}]);
+        assert!(ssh_port_from_listing(&listing(true, any_tcp, json!([]))).allowed);
+        let any_udp = json!([{"action":"Allow","enabled":"Yes","local_port":"any","protocol":"UDP"}]);
+        assert!(!ssh_port_from_listing(&listing(true, any_udp, json!([]))).allowed);
         // Range covering 22, but UDP only -> not allowed.
         let udp = json!([{"action":"Allow","enabled":"Yes","local_port":"20:30","protocol":"UDP"}]);
         assert!(!ssh_port_from_listing(&listing(true, udp, json!([]))).allowed);

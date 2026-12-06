@@ -23,8 +23,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use nfua_common_rs::cli;
-use nfua_common_rs::ipc;
+use nfua_common_rs::{cli, i18n, ipc};
 use serde_json::json;
 
 use crate::store::{PickCandidate, Settings, APP, VERSION};
@@ -360,7 +359,9 @@ fn cmd_steam_options(args: &[String]) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    i18n::reload_active_locale();
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn parse_run_args(args: &[String]) -> Result<(Option<String>, Vec<String>), &'static str> {
@@ -1575,8 +1576,7 @@ mod tests {
         let g1 = dummy_game("steam:100", "Alpha", "steam", true);
         let mut g2 = dummy_game("steam:200", "Beta", "steam", true);
         g2.launch_options = "nfua-games --run %command%".into();
-        let mut settings = Settings::default();
-        settings.steam_options_all = true;
+        let settings = Settings { steam_options_all: true, ..Default::default() };
         let pending = library::pending_steam_appids(&[g1, g2], &settings, &std::collections::HashMap::new());
         assert!(pending.contains("100"));
         assert!(!pending.contains("200"));

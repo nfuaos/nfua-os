@@ -98,8 +98,7 @@ fn test_editor_flick_tail_pinned_routing_and_redo() {
     let before = mapped_toplevels(&conn, root);
     let bar = *before
         .iter()
-        .filter(|w| w.4 < 200 && w.3 > 300)
-        .last()
+        .rfind(|w| w.4 < 200 && w.3 > 300)
         .expect("post-capture bar window");
     // First bar entry = "Pin on screen".
     xtest_move(&conn, (bar.1 + (bar.3 as i32) / 10) as i16, (bar.2 + bar.4 as i32 / 2) as i16);

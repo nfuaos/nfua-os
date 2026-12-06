@@ -9,11 +9,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use nfua_common_rs::i18n;
 
 use crate::fs_model::{is_hidden_name, Entry};
 
@@ -107,12 +109,16 @@ impl ArchiveVfs {
     }
 }
 
+/// Maximum uncompressed member size allowed for F3 archive preview extraction (64 MiB).
+pub const MAX_F3_EXTRACT_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct ArchiveMember {
     /// Normalized path inside archive (no leading/trailing slash).
     pub inner_path: String,
     pub name: String,
     pub is_dir: bool,
+    pub is_special: bool,
     pub size: u64,
     pub mtime: i64,
 }
@@ -126,8 +132,12 @@ pub enum ArchiveError {
 impl std::fmt::Display for ArchiveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ArchiveError::NeedPassword { wrong: false } => write!(f, "Archive is password protected."),
-            ArchiveError::NeedPassword { wrong: true } => write!(f, "Incorrect archive password."),
+            ArchiveError::NeedPassword { wrong: false } => {
+                write!(f, "{}", i18n::tr("Archive is password protected."))
+            }
+            ArchiveError::NeedPassword { wrong: true } => {
+                write!(f, "{}", i18n::tr("Incorrect archive password."))
+            }
             ArchiveError::Message(m) => write!(f, "{m}"),
         }
     }
@@ -155,13 +165,21 @@ impl ArchiveIndex {
         }
     }
 
-    fn insert_member(&mut self, raw_path: &str, is_dir: bool, size: u64, mtime: i64, encrypted: bool) {
+    fn insert_member(
+        &mut self,
+        raw_path: &str,
+        is_dir: bool,
+        is_special: bool,
+        size: u64,
+        mtime: i64,
+        encrypted: bool,
+    ) {
         let norm = normalize_inner_path(raw_path);
         if norm.is_empty() {
             return;
         }
         let parts: Vec<&str> = norm.split('/').collect();
-        if parts.iter().any(|&p| p == "..") {
+        if parts.contains(&"..") {
             return;
         }
         if encrypted {
@@ -182,6 +200,7 @@ impl ArchiveIndex {
                     inner_path: full.clone(),
                     name: part.to_string(),
                     is_dir: true,
+                    is_special: false,
                     size: 0,
                     mtime: 0,
                 };
@@ -208,6 +227,7 @@ impl ArchiveIndex {
             inner_path: norm.clone(),
             name: name.clone(),
             is_dir,
+            is_special: !is_dir && is_special,
             size: if is_dir { 0 } else { size },
             mtime,
         };
@@ -239,9 +259,7 @@ impl ArchiveIndex {
                 false,
                 m.size,
                 m.mtime,
-                hidden,
-                false,
-                false,
+                (hidden, false, false),
             );
             ent.archive_inner = Some(m.inner_path.clone());
             out.push(ent);
@@ -312,6 +330,7 @@ pub fn parse_7z_slt(archive_path: &Path, stamp: (i64, u64), stdout: &str) -> Arc
     let mut idx = ArchiveIndex::new(archive_path.to_path_buf(), stamp);
     let mut cur_path: Option<String> = None;
     let mut cur_folder = false;
+    let mut cur_special = false;
     let mut cur_size: u64 = 0;
     let mut cur_mtime: i64 = 0;
     let mut cur_enc = false;
@@ -319,14 +338,16 @@ pub fn parse_7z_slt(archive_path: &Path, stamp: (i64, u64), stdout: &str) -> Arc
     let flush = |idx: &mut ArchiveIndex,
                  cur_path: &mut Option<String>,
                  cur_folder: &mut bool,
+                 cur_special: &mut bool,
                  cur_size: &mut u64,
                  cur_mtime: &mut i64,
                  cur_enc: &mut bool| {
         if let Some(p) = cur_path.take() {
             let is_dir = *cur_folder || p.ends_with('/') || p.ends_with('\\');
-            idx.insert_member(&p, is_dir, *cur_size, *cur_mtime, *cur_enc);
+            idx.insert_member(&p, is_dir, *cur_special, *cur_size, *cur_mtime, *cur_enc);
         }
         *cur_folder = false;
+        *cur_special = false;
         *cur_size = 0;
         *cur_mtime = 0;
         *cur_enc = false;
@@ -339,6 +360,7 @@ pub fn parse_7z_slt(archive_path: &Path, stamp: (i64, u64), stdout: &str) -> Arc
                 &mut idx,
                 &mut cur_path,
                 &mut cur_folder,
+                &mut cur_special,
                 &mut cur_size,
                 &mut cur_mtime,
                 &mut cur_enc,
@@ -353,6 +375,7 @@ pub fn parse_7z_slt(archive_path: &Path, stamp: (i64, u64), stdout: &str) -> Arc
                             &mut idx,
                             &mut cur_path,
                             &mut cur_folder,
+                            &mut cur_special,
                             &mut cur_size,
                             &mut cur_mtime,
                             &mut cur_enc,
@@ -366,6 +389,21 @@ pub fn parse_7z_slt(archive_path: &Path, stamp: (i64, u64), stdout: &str) -> Arc
                 "Attributes" => {
                     if v.starts_with('D') || v.contains(" d") {
                         cur_folder = true;
+                    }
+                    let vt = v.trim();
+                    if v.contains('L')
+                        || vt.starts_with('l')
+                        || vt.starts_with('c')
+                        || vt.starts_with('b')
+                        || vt.starts_with('p')
+                        || vt.starts_with('s')
+                    {
+                        cur_special = true;
+                    }
+                }
+                "Symbolic Link" | "Hard Link" => {
+                    if !v.trim().is_empty() {
+                        cur_special = true;
                     }
                 }
                 "Size" => {
@@ -385,6 +423,7 @@ pub fn parse_7z_slt(archive_path: &Path, stamp: (i64, u64), stdout: &str) -> Arc
         &mut idx,
         &mut cur_path,
         &mut cur_folder,
+        &mut cur_special,
         &mut cur_size,
         &mut cur_mtime,
         &mut cur_enc,
@@ -436,10 +475,16 @@ pub fn parse_tar_tv(archive_path: &Path, stamp: (i64, u64), stdout: &str) -> Arc
             }
         }
         let is_dir = mode.starts_with('d') || name_part.ends_with('/');
+        let is_special = mode.starts_with('l')
+            || mode.starts_with('h')
+            || mode.starts_with('c')
+            || mode.starts_with('b')
+            || mode.starts_with('p')
+            || mode.starts_with('s');
         let size = size_s.parse::<u64>().unwrap_or(0);
         let dt = format!("{date_s} {time_s}");
         let mtime = parse_iso_datetime(&dt);
-        idx.insert_member(name_part, is_dir, size, mtime, false);
+        idx.insert_member(name_part, is_dir, is_special, size, mtime, false);
     }
     idx
 }
@@ -713,26 +758,225 @@ fn extract_raw_to_dir(
     Ok(())
 }
 
+/// Run an extractor command that writes a single member's bytes to stdout,
+/// streaming at most `max_bytes` into `dst` (created with `create_new` + `O_NOFOLLOW` + `0600`).
+fn stream_extract_to_file(
+    mut cmd: Command,
+    password: Option<&str>,
+    dst: &Path,
+    max_bytes: u64,
+) -> Result<(bool, String), ArchiveError> {
+    if let Some(par) = dst.parent() {
+        fs::create_dir_all(par)
+            .map_err(|e| ArchiveError::Message(format!("Cannot create staging directory: {e}")))?;
+    }
+    if password.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ArchiveError::Message(format!("Archive extractor failed: {e}")))?;
+
+    if let Some(pw) = password {
+        if let Some(mut stdin) = child.stdin.take() {
+            let mut line = Vec::with_capacity(pw.len() + 1);
+            line.extend_from_slice(pw.as_bytes());
+            line.push(b'\n');
+            let _ = stdin.write_all(&line);
+        }
+    }
+
+    let stderr_handle = child.stderr.take().map(|se| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = se.take(64 * 1024).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let mut outf = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)
+        .map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            ArchiveError::Message(format!("Cannot create temp file: {e}"))
+        })?;
+
+    let mut total: u64 = 0;
+    let mut exceeded = false;
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total = total.saturating_add(n as u64);
+                    if total > max_bytes {
+                        exceeded = true;
+                        let _ = child.kill();
+                        break;
+                    }
+                    if let Err(e) = outf.write_all(&buf[..n]) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = fs::remove_file(dst);
+                        return Err(ArchiveError::Message(format!("Write failed: {e}")));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_file(dst);
+                    return Err(ArchiveError::Message(format!("Read failed: {e}")));
+                }
+            }
+        }
+    }
+    let _ = outf.flush();
+    drop(outf);
+
+    let status = child
+        .wait()
+        .map_err(|e| ArchiveError::Message(format!("Extractor wait failed: {e}")))?;
+    let stderr_str = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if exceeded {
+        let _ = fs::remove_file(dst);
+        return Err(ArchiveError::Message(format!(
+            "Archive member exceeds {} MiB preview limit",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    if !status.success() {
+        let _ = fs::remove_file(dst);
+        return Ok((false, stderr_str));
+    }
+    Ok((true, stderr_str))
+}
+
 /// Extract one member from an archive into a temporary directory (for F3 View / opening).
 /// Returns `(temp_root_to_cleanup, extracted_file_path)`.
+/// Enforces `MAX_F3_EXTRACT_BYTES` (`<= 64 MiB`) and rejects symlinks/special files.
 pub fn extract_member_to_temp(
     archive_path: &Path,
     inner_path: &str,
     password: Option<&str>,
 ) -> Result<(PathBuf, PathBuf), ArchiveError> {
     let norm = normalize_inner_path(inner_path);
-    if norm.is_empty() {
-        return Err(ArchiveError::Message("Empty archive member path".into()));
+    if norm.is_empty() || norm.split('/').any(|s| s == "..") {
+        return Err(ArchiveError::Message("Invalid archive member path".into()));
     }
+    let idx = load_archive_index(archive_path, password)?;
+    if let Some(m) = idx.members.get(&norm) {
+        if m.is_dir {
+            return Err(ArchiveError::Message("Cannot preview directory member".into()));
+        }
+        if m.is_special {
+            return Err(ArchiveError::Message(
+                "Refusing to preview symlink or special archive entry".into(),
+            ));
+        }
+        if m.size > MAX_F3_EXTRACT_BYTES {
+            return Err(ArchiveError::Message(format!(
+                "Archive member exceeds {} MiB preview limit ({} bytes)",
+                MAX_F3_EXTRACT_BYTES / (1024 * 1024),
+                m.size
+            )));
+        }
+    }
+
     let tmp = make_temp_extract_dir("view")
         .map_err(|e| ArchiveError::Message(format!("Cannot create temp directory: {e}")))?;
-    if let Err(e) = extract_raw_to_dir(archive_path, &[norm.clone()], &tmp, password) {
+    let extracted = tmp.join(&norm);
+
+    if is_tar_archive(archive_path) {
+        let mut cmd = Command::new("tar");
+        cmd.arg("-xOf").arg(archive_path).arg("--").arg(&norm);
+        match stream_extract_to_file(cmd, None, &extracted, MAX_F3_EXTRACT_BYTES) {
+            Ok((true, _)) => {}
+            Ok((false, _)) => {
+                let mut cmd2 = Command::new("tar");
+                cmd2.arg("-xOf")
+                    .arg(archive_path)
+                    .arg("--")
+                    .arg(format!("./{norm}"));
+                match stream_extract_to_file(cmd2, None, &extracted, MAX_F3_EXTRACT_BYTES) {
+                    Ok((true, _)) => {}
+                    Ok((false, err2)) => {
+                        let _ = fs::remove_dir_all(&tmp);
+                        let msg = err2.trim();
+                        return Err(ArchiveError::Message(if msg.is_empty() {
+                            "tar extract failed".into()
+                        } else {
+                            msg.to_string()
+                        }));
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&tmp);
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+        }
+    } else if !is_deb_archive(archive_path) {
+        let mut cmd = Command::new("7z");
+        cmd.args(["x", "-so", "-y", "-bb0"]);
+        if password.is_none() {
+            cmd.arg("-p");
+        }
+        cmd.arg("--").arg(archive_path).arg(&norm);
+        match stream_extract_to_file(cmd, password, &extracted, MAX_F3_EXTRACT_BYTES) {
+            Ok((true, _)) => {}
+            Ok((false, stderr)) => {
+                let _ = fs::remove_dir_all(&tmp);
+                if stderr_needs_password(&stderr, "") {
+                    return Err(ArchiveError::NeedPassword {
+                        wrong: password.is_some(),
+                    });
+                }
+                let msg = stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("Archive extraction failed")
+                    .trim()
+                    .to_string();
+                return Err(ArchiveError::Message(msg));
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+        }
+    } else if let Err(e) =
+        extract_raw_to_dir(archive_path, std::slice::from_ref(&norm), &tmp, password)
+    {
         let _ = fs::remove_dir_all(&tmp);
         return Err(e);
     }
-    let extracted = tmp.join(&norm);
-    if extracted.exists() {
-        return Ok((tmp, extracted));
+
+    if let Ok(md) = fs::symlink_metadata(&extracted) {
+        if !md.file_type().is_symlink() && md.is_file() && md.len() <= MAX_F3_EXTRACT_BYTES {
+            return Ok((tmp, extracted));
+        }
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(ArchiveError::Message(
+            "Refusing non-regular or oversized extracted archive member".into(),
+        ));
     }
     let _ = fs::remove_dir_all(&tmp);
     Err(ArchiveError::Message(format!(
@@ -840,7 +1084,26 @@ pub fn stage_members_for_copy(
 #[cfg(test)]
 fn copy_tree_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
     let md = fs::symlink_metadata(src)?;
-    if md.is_dir() && !md.file_type().is_symlink() {
+    if md.file_type().is_symlink() {
+        if let Ok(dmd) = fs::symlink_metadata(dst) {
+            if dmd.is_dir() && !dmd.file_type().is_symlink() {
+                fs::remove_dir_all(dst)?;
+            } else {
+                fs::remove_file(dst)?;
+            }
+        }
+        let target = fs::read_link(src)?;
+        return std::os::unix::fs::symlink(target, dst);
+    }
+    if md.is_dir() {
+        if let Ok(dmd) = fs::symlink_metadata(dst) {
+            if dmd.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to write through destination symlink",
+                ));
+            }
+        }
         fs::create_dir_all(dst)?;
         for ent in fs::read_dir(src)? {
             let ent = ent?;
@@ -848,10 +1111,31 @@ fn copy_tree_overwrite(src: &Path, dst: &Path) -> io::Result<()> {
         }
         Ok(())
     } else {
+        if !md.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to copy non-regular file",
+            ));
+        }
         if let Some(par) = dst.parent() {
             fs::create_dir_all(par)?;
         }
-        fs::copy(src, dst)?;
+        if let Ok(dmd) = fs::symlink_metadata(dst) {
+            if dmd.file_type().is_symlink() {
+                fs::remove_file(dst)?;
+            }
+        }
+        let mut inf = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(src)?;
+        let mut outf = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dst)?;
+        io::copy(&mut inf, &mut outf)?;
         Ok(())
     }
 }
@@ -1024,6 +1308,34 @@ mod tests {
             Err(ArchiveError::NeedPassword { wrong: true })
         ));
         let _ = fs::remove_dir_all(&vt);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn w6_f3_extract_rejects_oversized_member_and_symlinks() {
+        let tmp = mk_tmp("f3cap");
+        let src = tmp.join("src");
+        fs::create_dir_all(&src).unwrap();
+        // Create a sparse 70 MiB file -> compresses tiny, exceeds 64 MiB uncompressed limit!
+        let big = src.join("huge.bin");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(70 * 1024 * 1024).unwrap();
+        drop(f);
+        std::os::unix::fs::symlink("/etc/passwd", src.join("sym.txt")).unwrap();
+
+        let tar_path = tmp.join("bomb.tar.gz");
+        let st = Command::new("tar")
+            .args(["-czf"])
+            .arg(&tar_path)
+            .args(["-C"])
+            .arg(&src)
+            .args(["huge.bin", "sym.txt"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        assert!(extract_member_to_temp(&tar_path, "huge.bin", None).is_err());
+        assert!(extract_member_to_temp(&tar_path, "sym.txt", None).is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1,7 +1,7 @@
 //! X event dispatch: turns protocol events and client messages into [`Wm`] operations.
 
 use crate::client::WinType;
-use crate::ewmh::ALL_DESKTOPS;
+use crate::ewmh::{Atoms, ALL_DESKTOPS};
 use crate::frame::{edge_cursor, Button, Hit};
 use crate::geom::{Extents, Rect, ResizeEdges, MAX_DIM};
 use crate::wm::{buttons_of, debug, is_alt_drag_press, may_move, DragOp, GeomRequest, Leave, Wm, WM_STATE_ICONIC};
@@ -24,6 +24,13 @@ const DOUBLE_CLICK_MS: u32 = 400;
 /// Any client can send these, so extreme values must not overflow the geometry arithmetic.
 pub fn coord(v: u32) -> i32 {
     (v as i32).clamp(-MAX_DIM, MAX_DIM)
+}
+
+/// Whether a `_NET_WM_STATE` request toggles maximize (horizontally or vertically) and nothing that
+/// must stay instant (fullscreen).
+fn maximize_toggle(a: &Atoms, known: &[u32]) -> bool {
+    known.iter().any(|&at| at == a._NET_WM_STATE_MAXIMIZED_HORZ || at == a._NET_WM_STATE_MAXIMIZED_VERT)
+        && !known.contains(&a._NET_WM_STATE_FULLSCREEN)
 }
 
 /// What the main loop should do after an event.
@@ -74,10 +81,18 @@ impl Wm {
 
     /// Handle everything that is pending without blocking, then flush.
     pub fn drain_events(&mut self, ptr: &mut Pointer) -> Result<Flow, String> {
+        let mut saw_event = false;
         loop {
             match self.next_event()? {
-                Some(Event::MotionNotify(m)) => ptr.motion = Some(m),
+                Some(Event::MotionNotify(m)) => {
+                    saw_event = true;
+                    if self.drag.is_some() {
+                        self.record_drag_motion(m.root_x.into(), m.root_y.into(), m.time);
+                    }
+                    ptr.motion = Some(m);
+                }
                 Some(e) => {
+                    saw_event = true;
                     // While dragging, the window's own echoes (configure, expose, crossing, property,
                     // damage, frame counters) do not break up a burst of a high-rate mouse: only the
                     // newest motion of the whole burst is applied.
@@ -95,9 +110,7 @@ impl Wm {
                 None => break,
             }
         }
-        if self.drag.is_none() {
-            self.renderer.idle(&self.x.conn);
-        }
+        self.sync_shm_idle(Instant::now(), saw_event);
         self.x.conn.flush().map_err(|e| format!("lost the X connection: {e}"))?;
         Ok(Flow::Continue)
     }
@@ -166,6 +179,9 @@ impl Wm {
             Event::ButtonPress(e) => self.on_press(&e, ptr),
             Event::ButtonRelease(e) => self.on_release(&e, ptr),
             Event::KeyPress(e) => {
+                if self.flyout_key(e.detail) {
+                    return Flow::Continue;
+                }
                 if let Some(a) = self.keys.find(e.detail, e.state.into()) {
                     self.run_key(a);
                 }
@@ -174,10 +190,12 @@ impl Wm {
             Event::XinputRawKeyPress(e) => {
                 let hook = self.raw.as_mut().and_then(|r| r.pressed(&self.x.conn, self.x.root, e.detail));
                 hook.into_iter().for_each(|h| xi2::launch(h, self.conf.raw_input_hooks));
+                self.refresh_drag_modifiers();
             }
             Event::XinputRawKeyRelease(e) => {
                 let hook = self.raw.as_mut().and_then(|r| r.released(e.detail));
                 hook.into_iter().for_each(|h| xi2::launch(h, self.conf.raw_input_hooks));
+                self.refresh_drag_modifiers();
             }
             Event::XinputRawButtonPress(_) => {
                 if let Some(r) = self.raw.as_mut() {
@@ -185,6 +203,9 @@ impl Wm {
                 }
             }
             Event::DamageNotify(e) => {
+                if self.client_painted(e.drawable, e.damage) {
+                    return Flow::Continue;
+                }
                 if let Some(r) = self.clients.get_mut(&e.drawable).and_then(|c| c.redirect.as_mut()) {
                     // The top bit of the level: further areas of the same report follow.
                     let more = u8::from(e.level) & 0x80 != 0;
@@ -213,6 +234,13 @@ impl Wm {
                 }
             }
             Event::Expose(e) => {
+                if self.flyout.as_ref().is_some_and(|f| f.win == e.window) {
+                    if let Some(mut f) = self.flyout.take() {
+                        f.paint(&self.x.conn, &mut self.renderer);
+                        self.flyout = Some(f);
+                    }
+                    return Flow::Continue;
+                }
                 let mut all = self.clients.values_mut().filter_map(|c| c.redirect.as_mut());
                 if let Some(r) = all.find(|r| r.back() == Some(e.window)) {
                     let area = Rect::new(e.x.into(), e.y.into(), e.width.into(), e.height.into());
@@ -220,6 +248,11 @@ impl Wm {
                 }
             }
             Event::EnterNotify(e) => {
+                if self.flyout.as_ref().is_some_and(|f| f.win == e.event) {
+                    self.flyout_enter();
+                    self.flyout_motion(e.root_x.into(), e.root_y.into());
+                    return Flow::Continue;
+                }
                 // Windows moving under a resting pointer do not count as the user pointing at them.
                 let at = (e.root_x, e.root_y);
                 let real = e.mode == NotifyMode::NORMAL && at != ptr.last_enter;
@@ -229,6 +262,10 @@ impl Wm {
                 }
             }
             Event::LeaveNotify(e) => {
+                if self.flyout.as_ref().is_some_and(|f| f.win == e.event) {
+                    self.flyout_leave();
+                    return Flow::Continue;
+                }
                 if self.frames.contains_key(&e.event) && self.drag.is_none() && e.mode == NotifyMode::NORMAL {
                     self.set_hover(None);
                     self.cursors.set(&self.x.conn, e.event, CursorKind::Arrow);
@@ -348,6 +385,7 @@ impl Wm {
             self.update_title(win);
         } else if prop == a._NET_WM_SYNC_REQUEST_COUNTER {
             store!(counters = self.x.read_counters(win));
+            self.clear_resize_sync(win);
             // A new counter needs a new clock.
             self.drop_redirect(win);
             self.watch_frames(win);
@@ -357,8 +395,8 @@ impl Wm {
             store!(bypass = self.x.read_bypass(win));
             self.recheck.insert(win);
         } else if is(AtomEnum::WM_HINTS) {
-            let (input, urgent, _) = self.x.read_wm_hints(win);
-            store!(input = input);
+            let (wm_input, urgent, _) = self.x.read_wm_hints(win);
+            store!(input = wm_input);
             if urgent && self.focus != Some(win) {
                 self.set_state(win, |s| s.attention = true);
             }
@@ -366,11 +404,15 @@ impl Wm {
             store!(transient_for = self.x.read_transient(win));
             self.restack();
         } else if is(AtomEnum::WM_CLASS) {
-            let (instance, class) = self.x.read_class(win);
-            store!(listed = self.conf.wants_composite(&instance, &class), instance = instance, class = class);
+            let (inst, cls) = self.x.read_class(win);
+            store!(listed = self.conf.wants_composite(&inst, &cls), instance = inst, class = cls);
             self.recheck.insert(win);
         } else if prop == a.WM_PROTOCOLS {
-            store!(protocols = self.x.read_protocols(win));
+            let next = self.x.read_protocols(win);
+            if !next.sync {
+                self.clear_resize_sync(win);
+            }
+            store!(protocols = next);
         } else if prop == a._MOTIF_WM_HINTS {
             store!(motif = self.x.read_motif(win));
             self.decorations_changed(win);
@@ -425,7 +467,7 @@ impl Wm {
             return;
         }
         match e.type_ {
-            t if t == a._NET_ACTIVE_WINDOW => self.activate(win),
+            t if t == a._NET_ACTIVE_WINDOW => self.activate_request(win, d[0]),
             t if t == a._NET_CLOSE_WINDOW => self.close(win),
             t if t == a.WM_CHANGE_STATE && d[0] == WM_STATE_ICONIC => self.minimize(win),
             t if t == a._NET_WM_STATE => self.on_state_message(win, d[0], [d[1], d[2]]),
@@ -449,6 +491,7 @@ impl Wm {
                 });
             }
             t if t == a._NET_WM_MOVERESIZE => self.on_moveresize(win, &d),
+            t if t == a._NFUA_WM_SNAP_RECT => self.on_snap_rect_message(win, &d),
             _ => {}
         }
     }
@@ -469,13 +512,23 @@ impl Wm {
             2 => !all_set,
             _ => return,
         };
-        self.set_state(win, |s| {
-            for at in known {
-                if let Some(f) = s.field(&a, at) {
-                    *f = on;
+        // A client's own Maximize / Restore button (client-side decorations) glides like ours does.
+        // Fullscreen never glides: it stays instant and unredirected.
+        let glide = maximize_toggle(&a, &known) && !c.state.fullscreen;
+        let apply = move |wm: &mut Self| {
+            wm.set_state(win, |s| {
+                for at in known {
+                    if let Some(f) = s.field(&a, at) {
+                        *f = on;
+                    }
                 }
-            }
-        });
+            })
+        };
+        if glide {
+            self.with_motion(None, apply);
+        } else {
+            apply(self);
+        }
     }
 
     fn on_moveresize(&mut self, win: Window, d: &[u32; 5]) {
@@ -491,7 +544,14 @@ impl Wm {
                 None => return,
             },
         };
-        self.begin_drag(win, op, at, Some(if d[3] == 0 { 1 } else { d[3].min(255) as u8 }));
+        let mods = self
+            .x
+            .conn
+            .query_pointer(self.x.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map_or(0, |p| u16::from(p.mask));
+        self.begin_drag(win, op, at, Some(if d[3] == 0 { 1 } else { d[3].min(255) as u8 }), mods);
     }
 
     /// `_NET_REQUEST_FRAME_EXTENTS`: tell a not yet mapped window what its frame will look like.
@@ -526,11 +586,33 @@ impl Wm {
 
     fn on_press(&mut self, e: &ButtonPressEvent, ptr: &mut Pointer) {
         ptr.menu_press = None;
+        if self.flyout.as_ref().is_some_and(|f| f.win == e.event) {
+            if e.detail == 1
+                && self.flyout.as_ref().is_some_and(|f| f.geom.contains_root(e.root_x.into(), e.root_y.into()))
+            {
+                self.flyout_click(e.root_x.into(), e.root_y.into());
+            } else {
+                self.close_flyout();
+            }
+            return;
+        }
+        if self.flyout.is_some() {
+            self.close_flyout();
+            if e.event == self.x.root {
+                return;
+            }
+        }
         if let Some(&win) = self.grips.get(&e.event) {
             if e.detail == 1 && self.drag.is_none() {
                 let edges = self.ring_hit(win, e.event_x, e.event_y);
                 self.clicked(win);
-                self.begin_drag(win, DragOp::Resize(edges), (e.root_x.into(), e.root_y.into()), Some(1));
+                self.begin_drag(
+                    win,
+                    DragOp::Resize(edges),
+                    (e.root_x.into(), e.root_y.into()),
+                    Some(1),
+                    u16::from(e.state),
+                );
             }
             return;
         }
@@ -544,7 +626,7 @@ impl Wm {
                 }
                 let _ = self.x.conn.allow_events(Allow::ASYNC_POINTER, e.time);
                 self.clicked(win);
-                self.begin_drag(win, DragOp::Move, (e.root_x.into(), e.root_y.into()), Some(1));
+                self.begin_drag(win, DragOp::Move, (e.root_x.into(), e.root_y.into()), Some(1), u16::from(e.state));
                 return;
             }
         }
@@ -588,18 +670,21 @@ impl Wm {
                     self.toggle_maximize(win);
                 } else {
                     ptr.last_title_click = Some((win, e.time, at.0, at.1));
-                    self.begin_drag(win, DragOp::Move, at, Some(1));
+                    self.begin_drag(win, DragOp::Move, at, Some(1), u16::from(e.state));
                 }
             }
-            Hit::Edge(edges) => self.begin_drag(win, DragOp::Resize(edges), at, Some(1)),
+            Hit::Edge(edges) => self.begin_drag(win, DragOp::Resize(edges), at, Some(1), u16::from(e.state)),
             Hit::None => {}
         }
     }
 
     fn on_release(&mut self, e: &ButtonReleaseEvent, ptr: &mut Pointer) {
-        if self.drag.is_some() {
-            self.drag_motion(e.root_x.into(), e.root_y.into());
-            self.finish_drag(e.root_x.into(), e.root_y.into());
+        if let Some(d) = self.drag {
+            if !(4..=5).contains(&e.detail) && d.drag_button.is_none_or(|b| b == e.detail) {
+                self.note_drag_release(e.time);
+                self.drag_motion(e.root_x.into(), e.root_y.into(), u16::from(e.state));
+                self.finish_drag(e.root_x.into(), e.root_y.into());
+            }
             return;
         }
         if e.detail == 3 {
@@ -633,7 +718,10 @@ impl Wm {
 
     fn on_motion(&mut self, e: MotionNotifyEvent) {
         if self.drag.is_some() {
-            return self.drag_motion(e.root_x.into(), e.root_y.into());
+            return self.drag_motion(e.root_x.into(), e.root_y.into(), u16::from(e.state));
+        }
+        if self.flyout.as_ref().is_some_and(|f| f.win == e.event) {
+            return self.flyout_motion(e.root_x.into(), e.root_y.into());
         }
         if let Some(&win) = self.grips.get(&e.event) {
             let edges = self.ring_hit(win, e.event_x, e.event_y);

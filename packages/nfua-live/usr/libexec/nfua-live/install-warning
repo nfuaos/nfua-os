@@ -1,13 +1,20 @@
 #!/bin/sh
 # install-warning TITLE TEXT: a warning the installer shows during its install steps (README 6).
 # Exit 0 = continue (also when the window is closed or nothing could be shown), 3 = stop.
-# The window is the live system's GTK one; xmessage (always on the image) when that fails.
+# The window is nfua-setup's own native one (`nfua-setup --warning`, exit 0 / 3, 4 = no window);
+# xmessage (always on the image) when that fails.
+# install-warning --check-nvidia: the live session's graphics notice (`nfua-setup --check-nvidia-warning`).
+# The fast suite points NFUA_INSTALL_SETUP at a stand-in.
+setup="${NFUA_INSTALL_SETUP:-/usr/libexec/nfua/nfua-setup}"
 rc=0
-NO_AT_BRIDGE=1 python3 -I /usr/share/nfua-live/install-warning.py "$@" || rc=$?
+if [ "${1:-}" = "--check-nvidia" ]; then
+    "$setup" --check-nvidia-warning || rc=$?
+    exit "$rc"
+fi
+"$setup" --warning "${1:-}" "${2:-}" || rc=$?
 case "$rc" in
 0|3) exit "$rc" ;;
 esac
-[ "${1:-}" = "--check-nvidia" ] && exit "$rc"
 rc=0
 xmessage -center -title "$1" -buttons "Continue installing:0,Stop installing:3" \
     -default "Continue installing" "$1

@@ -291,76 +291,115 @@ fn controls(c: &mut Ctx, st: &CheckupUi, x: i32, y0: i32, w: i32) -> i32 {
     let pal = *c.pal;
     let running = st.running();
     let mut y = y0;
-    y += c.label(x, y, x + w, "1-Click Full PC Checkup", 14.0, FontRole::UiBold, pal.tok.text);
+    y += c.wrapped(
+        x,
+        y,
+        w,
+        crate::i18n::tr("1-Click Full PC Checkup"),
+        14.0,
+        FontRole::UiBold,
+        pal.tok.text,
+    );
     y += c.s(2);
     y += c.wrapped(
         x,
         y,
         w,
-        "Seven checks in one go: monitor link, USB polling, mouse flatness, CPU / RAM / GPU stress, then storage health, network jitter and anti-cheat readiness. Problems are listed first, each with where to look.",
+        crate::i18n::tr("Seven checks in one go: monitor link, USB polling, mouse flatness, CPU / RAM / GPU stress, then storage health, network jitter and anti-cheat readiness. Problems are listed first, each with where to look."),
         11.5,
         FontRole::UiRegular,
         pal.tok.muted,
     );
     y += c.s(12);
 
-    // Mode pills.
+    // Mode pills (label expands dynamically and pills wrap onto second row if narrow).
     let ph = c.s(28);
-    let label_w = c.s(92);
-    c.label_mid(x, y, ph, x + label_w, "Burn length", 11.5, FontRole::UiBold, pal.tok.muted);
+    let pgap = c.s(8);
+    let burn_lbl = crate::i18n::tr("Burn length");
+    let label_w = (c.text_w(burn_lbl, 11.5, FontRole::UiBold) + c.s(14)).max(c.s(92));
+    c.label_mid(x, y, ph, x + label_w, burn_lbl, 11.5, FontRole::UiBold, pal.tok.muted);
+    let norm_lbl = crate::i18n::tr("Normal · 10 s per burn");
+    let quick_lbl = crate::i18n::tr("Quick · 3 s per burn");
     let mut px = x + label_w;
-    px += c.pill(HitId::CheckupMode(false), "Normal · 10 s per burn", px, y, ph, !st.quick, !running) + c.s(8);
-    c.pill(HitId::CheckupMode(true), "Quick · 3 s per burn", px, y, ph, st.quick, !running);
-    y += ph + c.s(16);
+    let mut py = y;
+    let norm_pw = c.text_w(norm_lbl, 12.0, if !st.quick { FontRole::UiBold } else { FontRole::UiRegular }) + c.s(26);
+    if px + norm_pw > x + w && px > x + label_w {
+        px = x + label_w;
+        py += ph + pgap;
+    }
+    px += c.pill(HitId::CheckupMode(false), norm_lbl, px, py, ph, !st.quick, !running) + pgap;
+    let quick_pw = c.text_w(quick_lbl, 12.0, if st.quick { FontRole::UiBold } else { FontRole::UiRegular }) + c.s(26);
+    if px + quick_pw > x + w && px > x + label_w {
+        px = x + label_w;
+        py += ph + pgap;
+    }
+    c.pill(HitId::CheckupMode(true), quick_lbl, px, py, ph, st.quick, !running);
+    y = py + ph + c.s(16);
 
-    // Primary action.
+    // Primary action + wrapped hints.
     let bh = c.s(44);
     let (label, kind) = if running {
-        ("STOP", BtnKind::Danger)
+        (crate::i18n::tr("STOP"), BtnKind::Danger)
     } else {
-        ("Run 1-Click Full PC Checkup", BtnKind::Primary)
+        (crate::i18n::tr("Run 1-Click Full PC Checkup"), BtnKind::Primary)
     };
     let bw = button(c, HitId::CheckupRun, label, x, y, bh, 14.0, kind, c.s(260));
     let hint_x = x + bw + c.s(16);
-    let lh = c.line_h(11.5, FontRole::UiRegular);
-    let hy = y + (bh - lh * 2) / 2;
+    let avail_hint = x + w - hint_x;
     let opts = st.options();
-    let line1 = format!(
-        "About {} s in total · CPU, RAM and GPU burns stop at their thermal limits",
-        opts.burn().as_secs() * 3 + 4
-    );
+    let line1 = crate::i18n::checkup_about_total(opts.burn().as_secs() * 3 + 4);
     let line2 = if running {
-        "Esc or STOP ends the checkup at once."
+        crate::i18n::tr("Esc or STOP ends the checkup at once.")
     } else {
-        "Leaving this tab or closing the window stops a running checkup."
+        crate::i18n::tr("Leaving this tab or closing the window stops a running checkup.")
     };
-    c.label(hint_x, hy, x + w, &line1, 11.5, FontRole::UiBold, pal.tok.text);
-    c.label(hint_x, hy + lh, x + w, line2, 11.5, FontRole::UiRegular, pal.tok.muted);
-    y += bh + c.s(14);
+    if avail_hint >= c.s(220) {
+        let was = c.draw;
+        c.draw = false;
+        let h1 = c.wrapped(hint_x, 0, avail_hint, &line1, 11.5, FontRole::UiBold, pal.tok.text);
+        let h2 = c.wrapped(hint_x, 0, avail_hint, line2, 11.5, FontRole::UiRegular, pal.tok.muted);
+        c.draw = was;
+        let hints_h = h1 + h2;
+        let hy = y + ((bh - hints_h) / 2).max(0);
+        c.wrapped(hint_x, hy, avail_hint, &line1, 11.5, FontRole::UiBold, pal.tok.text);
+        c.wrapped(hint_x, hy + h1, avail_hint, line2, 11.5, FontRole::UiRegular, pal.tok.muted);
+        y += bh.max(hints_h) + c.s(14);
+    } else {
+        y += bh + c.s(8);
+        y += c.wrapped(x, y, w, &line1, 11.5, FontRole::UiBold, pal.tok.text);
+        y += c.wrapped(x, y, w, line2, 11.5, FontRole::UiRegular, pal.tok.muted) + c.s(14);
+    }
 
-    // Step tracker: seven chips.
+    // Step tracker: seven chips (7 or 4 columns depending on widest chip text).
     let cg = c.s(6);
     let chip_h = c.s(30);
-    let cols = if (w - cg * 6) / 7 >= c.s(96) { 7 } else { 4 };
-    let chip_w = (w - cg * (cols - 1)) / cols;
+    let mut tags = Vec::with_capacity(STEP_COUNT);
+    let mut max_tag_w = 0i32;
     for (i, def) in checkup::STEPS.iter().enumerate() {
-        let cx = x + (i as i32 % cols) * (chip_w + cg);
-        let cy = y + (i as i32 / cols) * (chip_h + cg);
         let res = st.done.iter().find(|r| r.step == i + 1);
         let current = running && st.step == Some(i) && res.is_none();
-        let (bg, bd, fg) = match res {
-            Some(r) => status_colors(&pal, r.status),
-            None if current => (pal.tok.accent_soft, pal.tok.accent, pal.tok.accent),
+        let tag = match res {
+            Some(r) => format!("{} {}", i + 1, crate::i18n::checkup_chip_status_tr(r.status)),
+            None if current => format!("{} {}", i + 1, crate::i18n::tr("RUNNING")),
+            None => format!("{} {}", i + 1, crate::i18n::checkup_short_chip_tr(def.id)),
+        };
+        max_tag_w = max_tag_w.max(c.text_w(&tag, 10.5, FontRole::UiBold));
+        tags.push((tag, res.map(|r| r.status), current));
+    }
+    let min_chip_w = (max_tag_w + c.s(14)).max(c.s(96));
+    let cols = if (w - cg * 6) / 7 >= min_chip_w { 7 } else { 4 };
+    let chip_w = (w - cg * (cols - 1)) / cols;
+    for (i, (tag, status_opt, current)) in tags.iter().enumerate() {
+        let cx = x + (i as i32 % cols) * (chip_w + cg);
+        let cy = y + (i as i32 / cols) * (chip_h + cg);
+        let (bg, bd, fg) = match status_opt {
+            Some(s) => status_colors(&pal, *s),
+            None if *current => (pal.tok.accent_soft, pal.tok.accent, pal.tok.accent),
             None => (pal.tok.card2, pal.tok.border, pal.tok.muted),
         };
         c.rrect(cx, cy, chip_w, chip_h, 8, bg, Some(bd));
-        let tag = match res {
-            Some(r) => format!("{} {}", i + 1, r.status.pill()),
-            None if current => format!("{} RUNNING", i + 1),
-            None => format!("{} {}", i + 1, short_title(def.id)),
-        };
-        let tw = c.text_w(&tag, 10.5, FontRole::UiBold);
-        c.label_mid(cx + ((chip_w - tw) / 2).max(c.s(4)), cy, chip_h, cx + chip_w - c.s(2), &tag, 10.5, FontRole::UiBold, fg);
+        let tw = c.text_w(tag, 10.5, FontRole::UiBold);
+        c.label_mid(cx + ((chip_w - tw) / 2).max(c.s(4)), cy, chip_h, cx + chip_w - c.s(2), tag, 10.5, FontRole::UiBold, fg);
     }
     let rows = (STEP_COUNT as i32 + cols - 1) / cols;
     y += rows * chip_h + (rows - 1) * cg + c.s(12);
@@ -368,11 +407,15 @@ fn controls(c: &mut Ctx, st: &CheckupUi, x: i32, y0: i32, w: i32) -> i32 {
     // Live progress.
     if running {
         let idx = st.step.unwrap_or(0);
-        let head = checkup::step_label(idx);
-        y += c.label(x, y, x + w, &head, 13.0, FontRole::UiBold, pal.tok.text);
-        let sub = if st.live.is_empty() { "Working...".to_string() } else { st.live.clone() };
+        let head = crate::i18n::checkup_step_label_tr(idx);
+        y += c.wrapped(x, y, w, &head, 13.0, FontRole::UiBold, pal.tok.text);
+        let sub = if st.live.is_empty() {
+            crate::i18n::tr("Working...").to_string()
+        } else {
+            crate::i18n::checkup_live_tr(&st.live).into_owned()
+        };
         let el = st.started.map_or(0.0, |t| t.elapsed().as_secs_f64());
-        let right = format!("Elapsed {}", stress_ui::fmt_mmss(el));
+        let right = crate::i18n::checkup_elapsed_tr(&stress_ui::fmt_mmss(el));
         let rw = c.text_w(&right, 11.5, FontRole::UiRegular);
         c.label(x + w - rw, y, x + w, &right, 11.5, FontRole::UiRegular, pal.tok.muted);
         y += c.label(x, y, x + w - rw - c.s(12), &sub, 11.5, FontRole::UiRegular, pal.tok.muted);
@@ -393,10 +436,7 @@ fn controls(c: &mut Ctx, st: &CheckupUi, x: i32, y0: i32, w: i32) -> i32 {
             x,
             y,
             w,
-            &format!(
-                "Safe sandbox: started from an agent session, test harness, or read-only mode — burns are capped at {} s and the GPU stress step is skipped.",
-                checkup::SANDBOX_SECS
-            ),
+            &crate::i18n::checkup_sandbox_note(checkup::SANDBOX_SECS),
             11.5,
             FontRole::UiRegular,
             pal.warn_fg,
@@ -404,62 +444,53 @@ fn controls(c: &mut Ctx, st: &CheckupUi, x: i32, y0: i32, w: i32) -> i32 {
     }
     if let Some(m) = st.message.as_deref() {
         y += c.s(8);
-        y += c.wrapped(x, y, w, m, 12.0, FontRole::UiBold, pal.bad_fg);
+        let m_tr = crate::i18n::checkup_start_err_tr(m);
+        y += c.wrapped(x, y, w, &m_tr, 12.0, FontRole::UiBold, pal.bad_fg);
     }
     y - y0
-}
-
-fn short_title(id: &str) -> &'static str {
-    match id {
-        "display" => "Display",
-        "usb" => "USB",
-        "mouse" => "Mouse",
-        "cpu" => "CPU",
-        "ram" => "RAM",
-        "gpu" => "GPU",
-        _ => "Disk · Net",
-    }
 }
 
 fn scorecard(c: &mut Ctx, st: &CheckupUi, x: i32, y0: i32, w: i32) -> i32 {
     let pal = *c.pal;
     let mut y = y0;
-    y += c.label(x, y, x + w, "What's Good · What's Off · Where to Look", 14.0, FontRole::UiBold, pal.tok.text);
+    y += c.wrapped(
+        x,
+        y,
+        w,
+        crate::i18n::tr("What's Good · What's Off · Where to Look"),
+        14.0,
+        FontRole::UiBold,
+        pal.tok.text,
+    );
     y += c.s(10);
 
     // Verdict banner.
     let (headline, sub, bg, border, fg) = match &st.report {
         Some(r) => {
-            let sub = format!(
-                "{} passed · {} warning{} · {} issue{} · {} skipped · finished in {:.1} s{}",
-                r.passed,
-                r.warnings,
-                if r.warnings == 1 { "" } else { "s" },
-                r.issues,
-                if r.issues == 1 { "" } else { "s" },
-                r.skipped,
-                r.elapsed_s,
-                if r.quick { " · quick mode" } else { "" }
-            );
+            let sub = crate::i18n::checkup_summary_sub(r);
             let (bg, bd, fg) = match r.overall {
                 Overall::AllClear => (pal.good_bg, pal.good_border, pal.good_fg),
                 Overall::Attention => (pal.warn_bg, pal.warn_border, pal.warn_fg),
                 Overall::Critical => (pal.bad_bg, pal.tok.danger, pal.bad_fg),
                 Overall::Stopped => (pal.tok.card2, pal.tok.border, pal.tok.text),
             };
-            (r.headline.clone(), sub, bg, bd, fg)
+            (crate::i18n::checkup_verdict_tr(r), sub, bg, bd, fg)
         }
         None => (
-            format!("CHECKING — {}/{} STEPS DONE", st.done.len(), STEP_COUNT),
-            "Results appear below as each step finishes.".to_string(),
+            crate::i18n::checkup_checking_head(st.done.len()),
+            crate::i18n::tr("Results appear below as each step finishes.").to_string(),
             pal.info_bg,
             pal.info_border,
             pal.info_fg,
         ),
     };
     let bpad = c.s(14);
-    let head_h = c.line_h(17.0, FontRole::UiBold);
-    let sub_h = c.line_h(11.5, FontRole::UiRegular);
+    let banner_tw = (w - bpad * 2 - c.s(4)).max(80);
+    let was = c.draw;
+    c.draw = false;
+    let head_h = c.wrapped(x + bpad + c.s(4), 0, banner_tw, &headline, 17.0, FontRole::UiBold, fg);
+    let sub_h = c.wrapped(x + bpad + c.s(4), 0, banner_tw, &sub, 11.5, FontRole::UiRegular, pal.tok.text);
+    c.draw = was;
     let bh = bpad * 2 + head_h + c.s(4) + sub_h;
     c.rrect(x, y, w, bh, pal.tok.r_tile, bg, Some(border));
     if c.vis(y, bh) {
@@ -471,8 +502,8 @@ fn scorecard(c: &mut Ctx, st: &CheckupUi, x: i32, y0: i32, w: i32) -> i32 {
         };
         c.surf.fill_rect(x + c.s(1), y + c.s(8), c.s(4), bh - c.s(16), edge);
     }
-    c.label(x + bpad + c.s(4), y + bpad, x + w - bpad, &headline, 17.0, FontRole::UiBold, fg);
-    c.label(x + bpad + c.s(4), y + bpad + head_h + c.s(4), x + w - bpad, &sub, 11.5, FontRole::UiRegular, pal.tok.text);
+    c.wrapped(x + bpad + c.s(4), y + bpad, banner_tw, &headline, 17.0, FontRole::UiBold, fg);
+    c.wrapped(x + bpad + c.s(4), y + bpad + head_h + c.s(4), banner_tw, &sub, 11.5, FontRole::UiRegular, pal.tok.text);
     y += bh + c.s(14);
 
     // Rows: problems first.
@@ -484,13 +515,13 @@ fn scorecard(c: &mut Ctx, st: &CheckupUi, x: i32, y0: i32, w: i32) -> i32 {
     };
     for (i, r) in rows.iter().enumerate() {
         if i == 0 && n_off > 0 {
-            section(c, &mut y, "WHAT'S OFF · WHERE TO LOOK");
+            section(c, &mut y, crate::i18n::tr("WHAT'S OFF · WHERE TO LOOK"));
         }
         if i == n_off && i < rows.len() {
             if n_off > 0 {
                 y += c.s(6);
             }
-            section(c, &mut y, "WHAT'S GOOD");
+            section(c, &mut y, crate::i18n::tr("WHAT'S GOOD"));
         }
         y += row(c, i, r, x, y, w) + c.s(8);
     }
@@ -500,20 +531,28 @@ fn scorecard(c: &mut Ctx, st: &CheckupUi, x: i32, y0: i32, w: i32) -> i32 {
 fn row(c: &mut Ctx, i: usize, r: &CheckResult, x: i32, y: i32, w: i32) -> i32 {
     let pal = *c.pal;
     let pad = c.s(14);
-    let pill_w = c.s(64);
+    let pill_w = [Status::Pass, Status::Warn, Status::Fail, Status::Skip]
+        .into_iter()
+        .map(|s| c.text_w(crate::i18n::checkup_chip_status_tr(s), 11.0, FontRole::UiBold) + c.s(22))
+        .max()
+        .unwrap_or(0)
+        .max(c.s(64));
     let pill_h = c.s(24);
     let btn_h = c.s(30);
-    let btn_label = "Open →";
+    let btn_label = crate::i18n::tr("Open →");
     let btn_w = c.text_w(btn_label, 12.0, FontRole::UiBold) + c.s(36);
     let tx = x + pad + pill_w + c.s(14);
-    let tw = (x + w - pad - btn_w - c.s(16)) - tx;
+    let tw = ((x + w - pad - btn_w - c.s(16)) - tx).max(c.s(120));
+
+    let title = format!("{}. {}", r.step, crate::i18n::tr(r.title));
+    let metrics = crate::i18n::checkup_metrics_tr(&r.metrics);
+    let advice = crate::i18n::checkup_where_to_look(&r.advice);
 
     // Measure the text column.
-    let title_h = c.line_h(13.0, FontRole::UiBold);
     let was = c.draw;
     c.draw = false;
-    let metrics_h = c.wrapped(tx, 0, tw, &r.metrics, 11.5, FontRole::UiRegular, pal.tok.muted);
-    let advice = if r.advice.is_empty() { String::new() } else { format!("Where to look: {}", r.advice) };
+    let title_h = c.wrapped(tx, 0, tw, &title, 13.0, FontRole::UiBold, pal.tok.text);
+    let metrics_h = c.wrapped(tx, 0, tw, &metrics, 11.5, FontRole::UiRegular, pal.tok.muted);
     let advice_h = if advice.is_empty() { 0 } else { c.s(4) + c.wrapped(tx, 0, tw, &advice, 11.5, FontRole::UiBold, pal.tok.text) };
     c.draw = was;
     let content_h = title_h + c.s(3) + metrics_h + advice_h;
@@ -532,14 +571,13 @@ fn row(c: &mut Ctx, i: usize, r: &CheckResult, x: i32, y: i32, w: i32) -> i32 {
     // Pill.
     let (pbg, pbd, pfg) = status_colors(&pal, r.status);
     c.rrect(x + pad, top, pill_w, pill_h, pal.tok.r_pill, pbg, Some(pbd));
-    let pl = r.status.pill();
+    let pl = crate::i18n::checkup_chip_status_tr(r.status);
     let plw = c.text_w(pl, 11.0, FontRole::UiBold);
     c.label_mid(x + pad + (pill_w - plw) / 2, top, pill_h, x + pad + pill_w, pl, 11.0, FontRole::UiBold, pfg);
     // Text column.
-    let title = format!("{}. {}", r.step, r.title);
     let mut ty = top;
-    ty += c.label(tx, ty, tx + tw, &title, 13.0, FontRole::UiBold, pal.tok.text) + c.s(3);
-    ty += c.wrapped(tx, ty, tw, &r.metrics, 11.5, FontRole::UiRegular, pal.tok.muted);
+    ty += c.wrapped(tx, ty, tw, &title, 13.0, FontRole::UiBold, pal.tok.text) + c.s(3);
+    ty += c.wrapped(tx, ty, tw, &metrics, 11.5, FontRole::UiRegular, pal.tok.muted);
     if !advice.is_empty() {
         let col = if r.status == Status::Fail { pal.bad_fg } else if r.status == Status::Warn { pal.warn_fg } else { pal.tok.muted };
         c.wrapped(tx, ty + c.s(4), tw, &advice, 11.5, FontRole::UiBold, col);

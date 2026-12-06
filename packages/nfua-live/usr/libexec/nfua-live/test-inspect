@@ -4,6 +4,13 @@
 set -u
 dev="$(lsblk -rno PATH,FSTYPE | awk '$2 == "btrfs" { print $1; exit }')"
 esp="$(lsblk -rno PATH,PARTTYPE | awk 'tolower($2) == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" { print $1; exit }')"
+# no partition of the ESP type (an installer that wrote a wrong type GUID): the first vfat partition on
+# the installed system's own disk, named so the log shows it
+if [ -z "$esp" ] && [ -n "$dev" ]; then
+    disk="$(lsblk -rno PKNAME "$dev" 2>/dev/null | head -1)"
+    [ -n "$disk" ] && esp="$(lsblk -rno PATH,FSTYPE,PKNAME | awk -v d="$disk" '$2 == "vfat" && $3 == d { print $1; exit }')"
+    [ -n "$esp" ] && echo "== inspect: no ESP type GUID: vfat $esp (type $(lsblk -rno PARTTYPE "$esp"))"
+fi
 top=/run/nfua-inspect/top
 mkdir -p "$top" /run/nfua-inspect/esp
 echo "== inspect: btrfs $dev, esp ${esp:-none}"
@@ -15,21 +22,26 @@ echo "== grub linux lines"; grep -E '^\s*linux\s' "$r/boot/grub/grub.cfg" | head
 echo "== grub settings"; grep -hE '^GRUB_(DISTRIBUTOR|CMDLINE_LINUX|DISABLE_OS_PROBER|TIMEOUT)=' "$r/etc/default/grub" "$r"/etc/default/grub.d/*.cfg 2>/dev/null
 echo "== initramfs modules"; grep -hE '^MODULES=' "$r/etc/initramfs-tools/initramfs.conf" "$r"/etc/initramfs-tools/conf.d/* 2>/dev/null; echo "(end)"
 echo "== install log"; cat "$top/@log/nfua-install.log" 2>&1; echo "(end)"
-echo "== live packages left"; for p in casper calamares calamares-data nfua-live nfua-calamares-settings; do dpkg --admindir="$r/var/lib/dpkg" -s "$p" 2>/dev/null | grep -q '^Status: install ok installed' && echo "LEFT $p"; done; echo "(end)"
+echo "== live packages left"; for p in casper nfua-live nfua-setup; do dpkg --admindir="$r/var/lib/dpkg" -s "$p" 2>/dev/null | grep -q '^Status: install ok installed' && echo "LEFT $p"; done; echo "(end)"
 echo "== NVIDIA driver"; dpkg --admindir="$r/var/lib/dpkg" -l 2>/dev/null | awk '/^ii/ && $2 ~ /^(nvidia-|libnvidia-|linux-modules-nvidia-|xserver-xorg-video-nvidia)/ { print "PKG", $2 }'; cat "$r/var/lib/nfua-install/gpu-driver.record" 2>/dev/null; echo "(end)"
 echo "== fresh-install packages"; for p in cryptsetup-initramfs wpasupplicant dnsmasq-base xserver-xorg-video-fbdev xserver-xorg-video-vesa pipewire-alsa libspa-0.2-bluetooth mate-polkit xdg-user-dirs avahi-daemon libnss-mdns apparmor rtkit at-spi2-core arc-theme acl mesa-utils vulkan-tools vainfo systemd-coredump fonts-noto-cjk; do dpkg --admindir="$r/var/lib/dpkg" -s "$p" 2>/dev/null | grep -q '^Status: install ok installed' || echo "MISSING $p"; done; echo "(end)"
 echo "== polkit agent"; a="$r/etc/xdg/autostart/polkit-mate-authentication-agent-1.desktop"; [ -x "$r/usr/libexec/polkit-mate-authentication-agent-1" ] && echo "agent program present"; grep -E '^(Exec|OnlyShowIn|NotShowIn|Hidden)=' "$a" 2>&1; echo "(end)"
 echo "== grub package"; dpkg --admindir="$r/var/lib/dpkg" -l 'grub-pc' 'grub-efi-amd64' 'shim-signed' 2>/dev/null | awk '/^ii/ { print $2, $3 }'
-echo "== live files left"; for f in /etc/calamares /usr/libexec/nfua-live /usr/share/nfua-live /usr/share/applications/nfua-install-os.desktop /etc/xdg/autostart/nfua-live-session.desktop; do [ -e "$r$f" ] && echo "LEFT $f"; done; echo "(end)"
+echo "== live files left"; for f in /usr/libexec/nfua/nfua-setup /usr/libexec/nfua-live /usr/share/nfua-live /usr/share/polkit-1/rules.d/49-nfua-live-setup.rules /usr/share/polkit-1/actions/io.github.nfuaos.setup.policy /usr/share/applications/nfua-install-os.desktop /etc/xdg/autostart/nfua-live-session.desktop; do [ -e "$r$f" ] && echo "LEFT $f"; done; echo "(end)"
 echo "== usr local files"; (cd "$r/usr/local" && find . ! -type d ! -type l | sed 's/^/FILE /'; find . -type l -lname '/*' | sed 's/^/LINK /'); echo "(end)"
 echo "== nfua packages"; dpkg --admindir="$r/var/lib/dpkg" -l 'nfua-*' 'python3-nfua-*' 2>/dev/null | awk '/^ii/ { print "PKG", $2, $3 }'; echo "(end)"
 echo "== lightdm"; grep -hE '^(user-session|greeter-session|autologin-user|autologin-session)=' "$r"/usr/share/lightdm/lightdm.conf.d/*.conf "$r"/etc/lightdm/lightdm.conf.d/*.conf "$r/etc/lightdm/lightdm.conf" 2>/dev/null | sed 's/^/SET /'; echo "(end)"
 echo "== session file"; grep -E '^(Exec|DesktopNames)=' "$r/usr/share/xsessions/nfua.desktop" 2>&1; echo "(end)"
-echo "== pmu capability"; pmu="$r/usr/libexec/nfua/nfua-taskmgr-gpu-pmu"; [ -f "$pmu" ] && echo "helper present"; echo "xattr bytes: $(python3 -I -c 'import os, sys
-try:
-    print(len(os.getxattr(sys.argv[1], "security.capability")))
-except OSError:
-    print(0)' "$pmu" 2>/dev/null)"; getcap "$pmu" 2>&1; echo "(end)"
+echo "== pmu capability"; pmu="$r/usr/libexec/nfua/nfua-taskmgr-gpu-pmu"
+if [ -f "$pmu" ]; then
+    # the Beta 2 helper (an older image): its capability xattr size and getcap's reading
+    echo "helper present"
+    echo "xattr bytes: $(getfattr --absolute-names --only-values -n security.capability "$pmu" 2>/dev/null | wc -c)"
+    getcap "$pmu" 2>&1
+else
+    echo "helper absent (the Pure-Rust Task Manager needs none)"
+fi
+echo "(end)"
 echo "== sharing services"; for u in smbd nmbd wsdd-server; do [ -e "$r/etc/systemd/system/multi-user.target.wants/$u.service" ] && echo "ENABLED $u"; done; grep '^sambashare:' "$r/etc/group"; echo "(end)"
 echo "== restore entry"; echo "restore entries in grub.cfg: $(grep -c "NFUA OS: restore points" "$r/boot/grub/grub.cfg" 2>/dev/null)"; echo "(end)"
 echo "== session checks"; for f in "$top"/@home/*/nfua-check-*.txt; do [ -f "$f" ] && { echo "-- ${f##*/}"; cat "$f"; }; done; echo "(end)"

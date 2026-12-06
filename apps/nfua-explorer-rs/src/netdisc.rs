@@ -142,9 +142,11 @@ pub fn live_blocked() -> bool {
     gated && env::var_os("NFUA_EXPLORER_ALLOW_LIVE_NET").is_none()
 }
 
+pub type MockHostsPayload = (Vec<SmbHost>, HashMap<String, Vec<String>>);
+
 /// Inject a deterministic host / share list (tests). `None` removes it.
 #[allow(dead_code)]
-pub fn set_mock(hosts: Option<(Vec<SmbHost>, HashMap<String, Vec<String>>)>) {
+pub fn set_mock(hosts: Option<MockHostsPayload>) {
     let mut st = lock();
     st.mock = hosts.map(|(hosts, shares)| Mock { hosts, shares });
     st.hosts.clear();
@@ -373,10 +375,9 @@ pub fn host_only_target(text: &str) -> Option<String> {
     let t = text.trim().trim_matches('"').trim();
     let rest = if t.len() >= 6 && t[..6].eq_ignore_ascii_case("smb://") {
         t[6..].to_string()
-    } else if let Some(r) = t.strip_prefix("\\\\").or_else(|| t.strip_prefix("//")) {
-        r.replace('\\', "/")
     } else {
-        return None;
+        let r = t.strip_prefix("\\\\").or_else(|| t.strip_prefix("//"))?;
+        r.replace('\\', "/")
     };
     let (authority, path) = rest.split_once('/').unwrap_or((rest.as_str(), ""));
     if path.split('/').any(|s| !s.is_empty()) {
@@ -576,7 +577,7 @@ fn list_host_shares_live(host: &str) -> Result<Vec<SmbShare>, String> {
             if ok {
                 listed = Some(parse_gio_shares(host, &out));
             } else {
-                last_err = err.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("").to_string();
+                last_err = err.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
             }
         }
     }
@@ -589,7 +590,7 @@ fn list_host_shares_live(host: &str) -> Result<Vec<SmbShare>, String> {
             return Ok(v);
         }
         if last_err.is_empty() {
-            last_err = err.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("").to_string();
+            last_err = err.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
         }
     }
     let why = last_err.strip_prefix("gio: ").unwrap_or(&last_err).to_string();
@@ -617,7 +618,7 @@ struct Wr {
 
 impl Wr {
     fn pad(&mut self, n: usize) {
-        while self.b.len() % n != 0 {
+        while !self.b.len().is_multiple_of(n) {
             self.b.push(0);
         }
     }

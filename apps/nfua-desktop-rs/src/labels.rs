@@ -142,7 +142,15 @@ pub fn wrap_label<F: FnMut(&str) -> i32>(
         if cut == 0 {
             cut = n.max(1);
         }
-        let head = slice_str(&chars, 0, cut).trim_end().to_string();
+        let mut head = slice_str(&chars, 0, cut).trim_end().to_string();
+        while cut > 1 && adv(&head) > width {
+            cut -= 1;
+            head = slice_str(&chars, 0, cut).trim_end().to_string();
+        }
+        if head.is_empty() {
+            head = slice_str(&chars, 0, 1);
+            cut = 1;
+        }
         lines.push(head);
         rest = slice_str(&chars, cut, chars.len()).trim_start().to_string();
     }

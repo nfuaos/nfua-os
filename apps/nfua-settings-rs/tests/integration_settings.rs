@@ -273,6 +273,8 @@ fn test_settings_pages_shots_and_live_xtest_interaction() {
     // 1. Verify all major 200% HiDPI page renders via --shot (Dark + Light)
     for (flag, val, fname) in [
         ("--page", "home", "home.png"),
+        ("--page", "display", "display.png"),
+        ("--page", "language", "language.png"),
         ("--page", "background", "bg.png"),
         ("--page", "colours", "colours.png"),
         ("--page", "themes-icons", "themes.png"),

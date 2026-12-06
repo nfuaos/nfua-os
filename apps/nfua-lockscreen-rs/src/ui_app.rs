@@ -10,11 +10,13 @@ use crate::settings::{self, LockConfig};
 use crate::view::{FixedClock, LockState, LockView, UiStateJson, WRONG_TEXT};
 use crate::x11_util::{self, MinuteTimerFd, SignalPipe, XkbMonitor};
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_ESCAPE, XK_RETURN, XK_SPACE,
 };
 use nfua_common_rs::text::TextEngine;
+use nfua_common_rs::theme;
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
@@ -99,18 +101,18 @@ fn spawn_power_action(
     updates: Arc<Mutex<WorkerUpdates>>,
     wake: RawFd,
 ) {
-    let (cmd_name, arg, verb): (&str, &str, &str) = match what {
-        "Sleep" => ("systemctl", "suspend", "sleep"),
-        "Shut down" => ("systemctl", "poweroff", "shut down"),
-        "Restart" => ("systemctl", "reboot", "restart"),
+    let (cmd_name, arg, verb, action_tr): (&str, &str, &str, &str) = match what {
+        "Sleep" => ("systemctl", "suspend", "sleep", i18n::tr("Sleep")),
+        "Shut down" => ("systemctl", "poweroff", "shut down", i18n::tr("Shut down")),
+        "Restart" => ("systemctl", "reboot", "restart", i18n::tr("Restart")),
         _ => return,
     };
     if what != "Sleep" {
         view.state = LockState::Bye;
         view.bye_text = if what == "Shut down" {
-            "Shutting down".to_string()
+            i18n::tr("Shutting down").to_string()
         } else {
-            "Restarting".to_string()
+            i18n::tr("Restarting").to_string()
         };
     }
     eprintln!("lockui: power: {cmd_name} {arg}");
@@ -123,6 +125,8 @@ fn spawn_power_action(
         .unwrap_or(90.0);
     let is_sleep = what == "Sleep";
     let verb_s = verb.to_string();
+    let action_s = action_tr.to_string();
+    let is_en = i18n::current_locale() == "en";
     let arg_s = arg.to_string();
     let cmd_s = cmd_name.to_string();
 
@@ -138,7 +142,11 @@ fn spawn_power_action(
             Err(e) => {
                 eprintln!("lockui: power: cannot run {cmd_s}: {e}");
                 if let Ok(mut u) = updates.lock() {
-                    u.power_failed = Some(format!("Couldn't {verb_s}. {e}"));
+                    u.power_failed = Some(if is_en {
+                        format!("Couldn't {verb_s}. {e}")
+                    } else {
+                        format!("{action_s}: {}: {e}", i18n::tr("Failed"))
+                    });
                 }
                 wake_fd(wake);
                 return;
@@ -162,7 +170,11 @@ fn spawn_power_action(
         let Some(st) = status else {
             eprintln!("lockui: power: {cmd_s} {arg_s} gave no answer in 30 s");
             if let Ok(mut u) = updates.lock() {
-                u.power_failed = Some(format!("Couldn't {verb_s}. The system did not answer."));
+                u.power_failed = Some(if is_en {
+                    format!("Couldn't {verb_s}. The system did not answer.")
+                } else {
+                    format!("{action_s}: {}", i18n::tr("Failed"))
+                });
             }
             wake_fd(wake);
             return;
@@ -190,7 +202,11 @@ fn spawn_power_action(
             };
             eprintln!("lockui: power: {cmd_s} {arg_s} failed ({st:?}): {first}");
             if let Ok(mut u) = updates.lock() {
-                u.power_failed = Some(format!("Couldn't {verb_s}.{suffix}"));
+                u.power_failed = Some(if is_en {
+                    format!("Couldn't {verb_s}.{suffix}")
+                } else {
+                    format!("{action_s}: {}{suffix}", i18n::tr("Failed"))
+                });
             }
             wake_fd(wake);
             return;
@@ -202,7 +218,11 @@ fn spawn_power_action(
         thread::sleep(Duration::from_secs_f64(wait_s));
         eprintln!("lockui: power: still running {wait_s:.0} s after {cmd_s} {arg_s}");
         if let Ok(mut u) = updates.lock() {
-            u.power_failed = Some(format!("Couldn't {verb_s}. The PC is still running."));
+            u.power_failed = Some(if is_en {
+                format!("Couldn't {verb_s}. The PC is still running.")
+            } else {
+                format!("{action_s}: {}", i18n::tr("Failed"))
+            });
         }
         wake_fd(wake);
     });
@@ -258,7 +278,7 @@ fn spawn_switch_user(updates: Arc<Mutex<WorkerUpdates>>, wake: RawFd) {
         eprintln!("lockui: the login screen did NOT come up: still on {own_vt}");
         if let Ok(mut u) = updates.lock() {
             u.note = Some((
-                "Couldn't open the sign-in screen".to_string(),
+                i18n::tr("Couldn't open the sign-in screen").to_string(),
                 Instant::now() + Duration::from_secs(8),
             ));
         }
@@ -468,6 +488,7 @@ fn pidfd_open_raw(pid: u32) -> Option<OwnedFd> {
 }
 
 pub fn run_saver() -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     let wid_raw = env::var("XSCREENSAVER_WINDOW").unwrap_or_default();
     let wid: Window = if let Some(hex) = wid_raw.strip_prefix("0x").or_else(|| wid_raw.strip_prefix("0X")) {
@@ -546,7 +567,13 @@ pub fn run_saver() -> i32 {
     cursors.set(&conn, child_win, CursorKind::Blank);
 
     let cfg_path = settings::config_path();
+    let theme_path = theme::theme_file();
+    let desktop_cfg_path = settings::desktop_config_path();
+    let locale_path = i18n::locale_file();
     let mut cfg_sig = settings::file_signature(&cfg_path);
+    let mut theme_sig = settings::file_signature(&theme_path);
+    let mut desktop_sig = settings::file_signature(&desktop_cfg_path);
+    let mut locale_sig = settings::file_signature(&locale_path);
     let mut view = LockView::new(settings::load_config_from(&cfg_path), true);
     let xkb = XkbMonitor::open(None);
     let (layout_codes, xkb_options) = settings::query_xkb_names(None);
@@ -604,7 +631,14 @@ pub fn run_saver() -> i32 {
     let xi2_ok = x11_util::enable_xi2_raw(&conn, root, layout_sw.is_some());
     let minute_fd = MinuteTimerFd::new();
     let pidfd = xsl_pid.and_then(pidfd_open_raw);
-    let mut cfg_watcher = FileWatcher::new(&[cfg_path.clone(), settings::ui_state_path()]).ok();
+    let mut cfg_watcher = FileWatcher::new(&[
+        cfg_path.clone(),
+        settings::ui_state_path(),
+        theme_path.clone(),
+        desktop_cfg_path.clone(),
+        locale_path.clone(),
+    ])
+    .ok();
 
     eprintln!(
         "lockui: saver ready {}x{} at {},{} socket {} role {} (monitor index {}{})",
@@ -695,9 +729,7 @@ pub fn run_saver() -> i32 {
                 *cur = m;
             }
         };
-        if view.is_animating() {
-            clamp_to(&mut timeout_ms, 8);
-        } else if !xi2_ok && view.slide > 0.0 {
+        if view.is_animating() || (!xi2_ok && view.slide > 0.0) {
             clamp_to(&mut timeout_ms, 8);
         }
         if view.secondary {
@@ -791,14 +823,14 @@ pub fn run_saver() -> i32 {
                     }
                     view.info = msg;
                     view.info_until = Some(Instant::now() + Duration::from_secs(15));
-                    view.to_signin();
+                    view.enter_signin();
                     dirty = true;
                 }
                 if let Some((msg, until)) = u.note.take() {
                     view.note = msg;
                     view.note_until = Some(until);
                     if view.slide <= 0.0 {
-                        view.to_signin();
+                        view.enter_signin();
                     }
                     dirty = true;
                 }
@@ -827,7 +859,23 @@ pub fn run_saver() -> i32 {
                 let sig = settings::file_signature(&cfg_path);
                 if sig != cfg_sig {
                     cfg_sig = sig;
+                    view.set_explicit_background(settings::user_config_sets_background(&cfg_path));
                     view.set_cfg(settings::load_config_from(&cfg_path));
+                    dirty = true;
+                }
+                let tsig = settings::file_signature(&theme_path);
+                let dsig = settings::file_signature(&desktop_cfg_path);
+                if tsig != theme_sig || dsig != desktop_sig {
+                    theme_sig = tsig;
+                    desktop_sig = dsig;
+                    if view.refresh_theme_if_needed() {
+                        dirty = true;
+                    }
+                }
+                let lsig = settings::file_signature(&locale_path);
+                if lsig != locale_sig {
+                    locale_sig = lsig;
+                    let _ = i18n::reload_active_locale();
                     dirty = true;
                 }
             }
@@ -900,6 +948,7 @@ pub fn run_saver() -> i32 {
                     };
                     match word {
                         "hello" => {
+                            let _ = i18n::reload_active_locale();
                             pam_lines.clear();
                             before_lines.clear();
                             view.wrong_text.clear();
@@ -910,7 +959,7 @@ pub fn run_saver() -> i32 {
                             view.dots = 0;
                             view.power_menu = false;
                             view.a11y_menu = false;
-                            view.to_signin();
+                            view.enter_signin();
                             if let Some(ref xm) = xkb {
                                 let (g, caps) = xm.state();
                                 let code = layout_codes
@@ -963,7 +1012,7 @@ pub fn run_saver() -> i32 {
                             if !pam_lines.is_empty() {
                                 view.wrong_text = pam_lines.join("\n");
                             } else if !before_lines.is_empty() {
-                                let mut all = vec![WRONG_TEXT.to_string()];
+                                let mut all = vec![i18n::tr(WRONG_TEXT).to_string()];
                                 all.extend(before_lines.iter().cloned());
                                 view.wrong_text = all.join("\n");
                             } else {
@@ -996,7 +1045,7 @@ pub fn run_saver() -> i32 {
                             if view.info_until.is_none() {
                                 view.info.clear();
                             }
-                            view.to_lock();
+                            view.enter_lock();
                             dirty = true;
                         }
                         "layoutnext" => {
@@ -1019,7 +1068,7 @@ pub fn run_saver() -> i32 {
                         view.info.clear();
                     }
                     if !matches!(view.state, LockState::Welcome | LockState::Bye) {
-                        view.to_lock();
+                        view.enter_lock();
                     }
                     dirty = true;
                 }
@@ -1314,6 +1363,7 @@ pub fn preview_poll_timeout_ms(animating: bool, have_watcher: bool) -> i32 {
 }
 
 pub fn run_preview() -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     let sig_pipe = match SignalPipe::install(false, false) {
         Ok(p) => p,
@@ -1367,7 +1417,7 @@ pub fn run_preview() -> i32 {
             return 1;
         }
     };
-    window_geom::set_window_title(&conn, win.window, "Lock screen preview");
+    window_geom::set_window_title(&conn, win.window, i18n::tr("Lock screen preview"));
     window_geom::set_wm_class(&conn, win.window, "nfua-lockscreen", "nfua-lockscreen");
 
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
@@ -1379,7 +1429,13 @@ pub fn run_preview() -> i32 {
     };
 
     let cfg_path = settings::config_path();
+    let theme_path = theme::theme_file();
+    let desktop_cfg_path = settings::desktop_config_path();
+    let locale_path = i18n::locale_file();
     let mut cfg_sig = settings::file_signature(&cfg_path);
+    let mut theme_sig = settings::file_signature(&theme_path);
+    let mut desktop_sig = settings::file_signature(&desktop_cfg_path);
+    let mut locale_sig = settings::file_signature(&locale_path);
     let mut view = LockView::new(settings::load_config_from(&cfg_path), false);
     let layout_codes = settings::query_xkb_layouts(None);
     let evdev_map = settings::load_evdev_short_map(Path::new(settings::EVDEV_XML));
@@ -1427,7 +1483,13 @@ pub fn run_preview() -> i32 {
 
     // inotify on the config file: zero idle wakeups. Without inotify fall back to a
     // 1 s stat poll (the old behaviour).
-    let mut cfg_watcher = FileWatcher::new(std::slice::from_ref(&cfg_path)).ok();
+    let mut cfg_watcher = FileWatcher::new(&[
+        cfg_path.clone(),
+        theme_path.clone(),
+        desktop_cfg_path.clone(),
+        locale_path.clone(),
+    ])
+    .ok();
     let mut last_cfg_poll = Instant::now();
     let mut running = true;
     let mut dirty = false;
@@ -1555,14 +1617,14 @@ pub fn run_preview() -> i32 {
                 Event::ButtonPress(bp) => {
                     if let Some(dir) = WheelCoalescer::dir_from_button(bp.detail) {
                         if wheel.accept(dir, bp.time) && view.state == LockState::Lock {
-                            view.to_signin();
+                            view.enter_signin();
                             dirty = true;
                         }
                         continue;
                     }
                     if bp.detail == 1 {
                         if view.state == LockState::Lock {
-                            view.to_signin();
+                            view.enter_signin();
                             dirty = true;
                         } else {
                             view.pressed = view.hit(f32::from(bp.event_x), f32::from(bp.event_y));
@@ -1662,20 +1724,20 @@ pub fn run_preview() -> i32 {
                             scale,
                             false,
                             &AboutInfo {
-                                app_name: "NFUA Lock Screen",
+                                app_name: i18n::tr("NFUA Lock Screen"),
                                 version: settings::VERSION,
-                                summary: "Fail-closed X11 lock screen frontend with smooth curtain, acrylic sign-in, and accessibility controls.",
+                                summary: i18n::tr("Fail-closed X11 lock screen frontend with smooth curtain, acrylic sign-in, and accessibility controls."),
                                 bullets: &[
-                                    "Fail-closed xsecurelock + authproto_pam integration",
-                                    "200% HiDPI crisp rendering with zero idle wakeups",
-                                    "Keyboard layout indicator, Power & Accessibility menus",
+                                    i18n::tr("Fail-closed xsecurelock + authproto_pam integration"),
+                                    i18n::tr("200% HiDPI crisp rendering with zero idle wakeups"),
+                                    i18n::tr("Keyboard layout indicator, Power & Accessibility menus"),
                                 ],
                                 shortcuts: &[
-                                    ("Any key / Space", "Lift lock curtain"),
-                                    ("Enter", "Submit password / Dismiss error"),
-                                    ("Esc", "Return to lock curtain"),
-                                    ("Ctrl+U", "Clear password box"),
-                                    ("F1", "About Lock Screen"),
+                                    (i18n::tr("Any key / Space"), i18n::tr("Lift lock curtain")),
+                                    ("Enter", i18n::tr("Submit password / Dismiss error")),
+                                    ("Esc", i18n::tr("Return to lock curtain")),
+                                    ("Ctrl+U", i18n::tr("Clear password box")),
+                                    ("F1", i18n::tr("About Lock Screen")),
                                 ],
                                 footer: "NFUA OS",
                             },
@@ -1686,7 +1748,7 @@ pub fn run_preview() -> i32 {
                     }
                     match view.state {
                         LockState::Lock => {
-                            view.to_signin();
+                            view.enter_signin();
                             if keysym_is_printable(ks) && ks != XK_SPACE && !ctrl {
                                 view.dots = 1;
                             }
@@ -1700,7 +1762,7 @@ pub fn run_preview() -> i32 {
                         }
                         LockState::Welcome => {
                             if ks == XK_ESCAPE {
-                                view.to_lock();
+                                view.enter_lock();
                                 dirty = true;
                             }
                         }
@@ -1708,7 +1770,7 @@ pub fn run_preview() -> i32 {
                             if ks == XK_ESCAPE {
                                 // Cancel wipes the typed password, like the auth module does.
                                 view.dots = 0;
-                                view.to_lock();
+                                view.enter_lock();
                             } else if matches!(ks, XK_RETURN | XK_KP_ENTER) {
                                 if view.dots > 0 {
                                     view.state = if preview_accept {
@@ -1744,7 +1806,24 @@ pub fn run_preview() -> i32 {
             let sig = settings::file_signature(&cfg_path);
             if sig != cfg_sig {
                 cfg_sig = sig;
+                view.set_explicit_background(settings::user_config_sets_background(&cfg_path));
                 view.set_cfg(settings::load_config_from(&cfg_path));
+                dirty = true;
+            }
+            let tsig = settings::file_signature(&theme_path);
+            let dsig = settings::file_signature(&desktop_cfg_path);
+            if tsig != theme_sig || dsig != desktop_sig {
+                theme_sig = tsig;
+                desktop_sig = dsig;
+                if view.refresh_theme_if_needed() {
+                    dirty = true;
+                }
+            }
+            let lsig = settings::file_signature(&locale_path);
+            if lsig != locale_sig {
+                locale_sig = lsig;
+                let _ = i18n::reload_active_locale();
+                window_geom::set_window_title(&conn, win.window, i18n::tr("Lock screen preview"));
                 dirty = true;
             }
         }
@@ -1898,13 +1977,13 @@ pub fn apply_demo_preset(view: &mut LockView, cfg: &mut LockConfig, state_name: 
             view.state = LockState::Wrong;
             view.slide = 1.0;
             view.wrong_text =
-                "The account is locked due to 3 failed logins.\n(10 minutes left to unlock)"
+                i18n::tr("The account is locked due to 3 failed logins.\n(10 minutes left to unlock)")
                     .to_string();
         }
         "power-failed" => {
             view.state = LockState::SignIn;
             view.slide = 1.0;
-            view.info = "Couldn't shut down. Call to PowerOff failed: Interactive authentication required."
+            view.info = i18n::tr("Couldn't shut down. Call to PowerOff failed: Interactive authentication required.")
                 .to_string();
         }
         "secondary" => {
@@ -1926,6 +2005,7 @@ pub fn apply_demo_preset(view: &mut LockView, cfg: &mut LockConfig, state_name: 
 }
 
 pub fn run_demo(opts: DemoOpts) -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     if !DEMO_STATES.contains(&opts.state.as_str()) {
         eprintln!(

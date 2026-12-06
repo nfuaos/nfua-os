@@ -229,15 +229,23 @@ impl Points {
         Ok(())
     }
 
-    /// Copies the archived separate /boot of a point back, then updates the boot menu.
-    fn restore_boot(&self, archive: &Path, log: &dyn Fn(&str)) -> Result<bool> {
+    /// Copies the archived separate /boot of a point back, then updates the boot menu when `regen` is true.
+    fn restore_boot(&self, archive: &Path, regen: bool, log: &dyn Fn(&str)) -> Result<bool> {
         if !self.separate_boot() || !archive.is_dir() {
             return Ok(false);
         }
         let boot = self.cfg.path("/boot");
         store::ensure_dir(&boot, 0o755).map_err(failed)?;
-        let mut a: Vec<String> =
-            ["-aHAXx", "--numeric-ids", "--modify-window=-1", "--delete"].map(String::from).to_vec();
+        let mut a: Vec<String> = [
+            "-aHAXx",
+            "--numeric-ids",
+            "--modify-window=-1",
+            "--delay-updates",
+            "--delete-after",
+            "--fsync",
+        ]
+        .map(String::from)
+        .to_vec();
         a.extend(BOOT_LEFT_OUT.iter().map(|r| format!("--exclude={r}")));
         a.extend(KEPT_ON_RESTORE.iter().filter_map(|k| k.strip_prefix("/boot")).map(|r| format!("--exclude={r}")));
         a.push(format!("{}/", archive.display()));
@@ -247,10 +255,12 @@ impl Points {
         if out.code != Some(0) {
             return Err(HelperError::failed(format!("could not restore the separate /boot: {}", out.why())));
         }
-        match self.tool(Tool::UpdateGrub, &[]) {
-            Ok(o) if o.ok => {}
-            Ok(o) => log(&format!("update-grub failed after restoring /boot: {}", short(&o.why(), 200))),
-            Err(e) => log(&format!("update-grub could not run after restoring /boot: {}", e.message)),
+        if regen {
+            match self.tool(Tool::UpdateGrub, &[]) {
+                Ok(o) if o.ok => {}
+                Ok(o) => log(&format!("update-grub failed after restoring /boot: {}", short(&o.why(), 200))),
+                Err(e) => log(&format!("update-grub could not run after restoring /boot: {}", e.message)),
+            }
         }
         Ok(true)
     }
@@ -373,7 +383,7 @@ impl Points {
         if out.code != Some(0) {
             return Err(HelperError::failed(format!("rsync stopped: {}", out.why())));
         }
-        self.restore_boot(&self.boot_archive(id)?, log)?;
+        self.restore_boot(&self.boot_archive(id)?, true, log)?;
         Ok(format!("{} files restored", stats.get("new_files").and_then(Value::as_u64).unwrap_or(0)))
     }
 
@@ -417,30 +427,50 @@ impl Points {
             }
         };
         progress("restore", 0.0, &format!("Restoring the system to {id}"));
+        let mut synthetic_running = false;
         let made = (|| -> Result<()> {
-            match fs::symlink_metadata(&staging) {
-                Ok(m) if m.is_dir() => self.btrfs(&["subvolume", "delete", &staging.to_string_lossy()])?,
-                Ok(_) => fs::remove_file(&staging).map_err(failed)?,
-                Err(_) => {}
+            self.private_dir(&store_dir)?;
+            if fs::symlink_metadata(&staging).is_ok() {
+                let mut orphan = store_dir.join(format!(".orphan-{uid}"));
+                if fs::symlink_metadata(&orphan).is_ok() {
+                    orphan = store_dir.join(format!(".orphan-{uid}-{}", store::unix_now()));
+                }
+                fs::rename(&staging, &orphan).map_err(failed)?;
             }
             self.btrfs(&["subvolume", "snapshot", &src.to_string_lossy(), &staging.to_string_lossy()])?;
+            self.carry_over(&cur, &staging)?;
+            self.apply_table_fixes(&staging.join(STATE_REL), &staging, &tables, log)?;
+            let staged_state = staging.join(STATE_REL);
+            let staged_running = staged_state.join("running.json");
+            if !staged_running.exists() {
+                let host_running = self.state("running.json");
+                if host_running.is_file() {
+                    store::ensure_dir(&staged_state, 0o755).map_err(failed)?;
+                    let body = fs::read(&host_running).map_err(failed)?;
+                    store::write_atomic(&staged_running, &body, 0o644).map_err(failed)?;
+                } else {
+                    write_json(&staged_running, &json!({"id": id, "undo_id": uid}), 0o644)?;
+                    synthetic_running = true;
+                }
+            }
             unsafe { libc::sync() };
             Ok(())
         })();
         if let Err(e) = made {
+            let _ = self.delete_subvolume(&staging);
             drop_undo_boot();
             did_not_start(&mut res, &e.message);
             return Ok(Restored { result: res, next_state_dir: None });
         }
         if let Err(e) = exchange(&cur, &staging) {
-            let _ = self.btrfs(&["subvolume", "delete", &staging.to_string_lossy()]);
+            let _ = self.delete_subvolume(&staging);
             drop_undo_boot();
             did_not_start(&mut res, &e.to_string());
             return Ok(Restored { result: res, next_state_dir: None });
         }
         if let Err(e) = fs::rename(&staging, &undo) {
             let back = exchange(&cur, &staging).map_err(failed).and_then(|()| {
-                self.btrfs(&["subvolume", "delete", &staging.to_string_lossy()])
+                self.delete_subvolume(&staging)
             });
             if back.is_ok() {
                 drop_undo_boot();
@@ -456,12 +486,15 @@ impl Points {
         let mut skipped = Vec::new();
         let mut boot_restored = false;
         let after = (|| -> Result<()> {
-            self.carry_over(&undo, &cur)?;
             self.move_nested(&undo, &cur, &nested, &mut moved, &mut skipped, log);
-            self.apply_table_fixes(&next, &cur, &tables, log)?;
             if src_boot.is_dir() {
                 boot_restored = true;
-                self.restore_boot(&src_boot, log)?;
+                // Keep update-grub off: `/` is still the old `@` here, so running update-grub would bake
+                // `subvol=@nfua-restore/<uid>` into `/boot/grub/grub.cfg` on separate-/boot (LUKS2) installs.
+                self.restore_boot(&src_boot, false, log)?;
+            }
+            if synthetic_running {
+                let _ = fs::remove_file(next.join("running.json"));
             }
             let mut more = Map::new();
             more.insert("new_bytes".into(), Value::Null);
@@ -479,7 +512,7 @@ impl Points {
         })();
         if let Err(e) = after {
             if boot_restored && undo_boot_saved && undo_boot.is_dir() {
-                if let Err(e2) = self.restore_boot(&undo_boot, log) {
+                if let Err(e2) = self.restore_boot(&undo_boot, false, log) {
                     log(&format!("could not restore the separate /boot from the undo archive: {}", e2.message));
                 }
             }
@@ -534,9 +567,7 @@ impl Points {
                 }
             }
         }
-        for n in ["pending.json", "running.json"] {
-            let _ = fs::remove_file(new.join(STATE_REL).join(n));
-        }
+        let _ = fs::remove_file(new.join(STATE_REL).join("pending.json"));
         Ok(())
     }
 
@@ -721,16 +752,17 @@ impl Points {
         }
         let mut aside = None;
         if fs::symlink_metadata(cur).is_ok() {
+            // Atomically exchange cur and undo so `@` never stops existing mid-rollback.
+            if let Err(e) = exchange(cur, undo) {
+                return Some(format!("the old @ could not be swapped back: {e}"));
+            }
+            let _ = self.private_dir(store_dir);
             let a = store_dir.join(format!(".failed-{uid}"));
-            if let Err(e) = fs::rename(cur, &a) {
-                return Some(format!("the half-restored @ could not be moved aside: {e}"));
+            match fs::rename(undo, &a) {
+                Ok(()) => aside = Some(a),
+                Err(e) => log(&format!("the half-restored copy {} could not be moved aside: {e}", undo.display())),
             }
-            aside = Some(a);
-        }
-        if let Err(e) = fs::rename(undo, cur) {
-            if let Some(a) = &aside {
-                let _ = fs::rename(a, cur);
-            }
+        } else if let Err(e) = fs::rename(undo, cur) {
             return Some(format!("the old @ could not be renamed back: {e}"));
         }
         match aside {
@@ -740,7 +772,7 @@ impl Points {
                 stuck.join(", ")
             )),
             Some(a) => {
-                if let Err(e) = self.btrfs(&["subvolume", "delete", &a.to_string_lossy()]) {
+                if let Err(e) = self.delete_subvolume(&a) {
                     log(&format!("the half-restored copy {} could not be removed: {}", a.display(), e.message));
                 }
             }

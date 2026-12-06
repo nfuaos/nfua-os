@@ -400,8 +400,10 @@ fn test_fmproxy_dbus_show_items_folders_properties_forward_and_quit() {
 // 2 & 3. Mock org.freedesktop.login1 for powerd & lockscreend
 // ---------------------------------------------------------------------------
 
+type MockInhibitorRow = (String, String, String, String, u32);
+
 struct MockLogind {
-    inhibitors: Arc<Mutex<Vec<(String, String, String, String, u32)>>>,
+    inhibitors: Arc<Mutex<Vec<MockInhibitorRow>>>,
     suspends: Arc<AtomicU64>,
     xfpm_present: Arc<AtomicBool>,
     session_path: String,
@@ -759,7 +761,16 @@ fn test_lockscreend_fail_closed_was_locked_session_filter_and_prepare_sleep() {
         )
         .expect("emit PrepareForSleep(false)");
 
-    // Trigger Lock via io.github.nfuaos.LockScreen D-Bus interface
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let txt = fs::read_to_string(&lock_log).unwrap_or_default();
+        if txt.contains("after waking (lock was not up before sleep):1:") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Trigger Lock via io.github.nfuaos.LockScreen D-Bus interface after wake relock completes
     let ok: bool = bus
         .call_method(
             Some("io.github.nfuaos.LockScreen"),
@@ -808,6 +819,126 @@ fn test_lockscreend_fail_closed_was_locked_session_filter_and_prepare_sleep() {
     assert_eq!(st["sleep_inhibitor_held"], true, "sleep inhibitor must be re-taken on wake");
     assert!(st["lock_triggers"].as_u64().unwrap() >= 5);
 
+    // Security F1: rogue peer on the bus must NEVER forge NameOwnerChanged, Session.Unlock,
+    // or PrepareForSleep even on OUR session object path.
+    let rogue_conn = sb.connect_bus();
+    let rogue_name = rogue_conn.unique_name().unwrap().to_string();
+    let mock_name = mock_conn.unique_name().unwrap().to_string();
+    rogue_conn
+        .emit_signal(
+            None::<zbus::names::BusName<'_>>,
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+            &("org.freedesktop.login1", mock_name.as_str(), rogue_name.as_str()),
+        )
+        .expect("emit spoofed NameOwnerChanged");
+    rogue_conn
+        .emit_signal(
+            None::<zbus::names::BusName<'_>>,
+            "/org/freedesktop/login1/session/_1",
+            "org.freedesktop.login1.Session",
+            "Unlock",
+            &(),
+        )
+        .expect("emit spoofed Session.Unlock");
+    rogue_conn
+        .emit_signal(
+            None::<zbus::names::BusName<'_>>,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            &(true,),
+        )
+        .expect("emit spoofed PrepareForSleep");
+
+    thread::sleep(Duration::from_millis(120));
+    let st_out = sb.cmd(bin, &["--status"]).output().unwrap();
+    let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st["unlock_triggers"], 0, "rogue Session.Unlock MUST be ignored!");
+    assert_eq!(st["sleep_missed"], false, "rogue PrepareForSleep MUST be ignored!");
+    assert_eq!(st["last_lock_reason"], "dbus Lock");
+
+    // Genuine Session.Unlock from actual org.freedesktop.login1 owner MUST work.
+    mock_conn
+        .emit_signal(
+            None::<zbus::names::BusName<'_>>,
+            "/org/freedesktop/login1/session/_1",
+            "org.freedesktop.login1.Session",
+            "Unlock",
+            &(),
+        )
+        .expect("emit real Session.Unlock");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let st_out = sb.cmd(bin, &["--status"]).output().unwrap();
+        if let Ok(st) = serde_json::from_slice::<Value>(&st_out.stdout) {
+            if st["unlock_triggers"] == 1 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let st_out = sb.cmd(bin, &["--status"]).output().unwrap();
+    let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st["unlock_triggers"], 1);
+
+    // Verify org.freedesktop.ScreenSaver is owned, tracks Inhibit/UnInhibit, and SetActive(false)
+    // cannot unlock.
+    wait_for_bus_name(&bus, "org.freedesktop.ScreenSaver");
+    let ss_cookie: u32 = bus
+        .call_method(
+            Some("org.freedesktop.ScreenSaver"),
+            "/org/freedesktop/ScreenSaver",
+            Some("org.freedesktop.ScreenSaver"),
+            "Inhibit",
+            &("chromium", "Playing video"),
+        )
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap();
+    assert_ne!(ss_cookie, 0);
+    // Foreign connection cannot clear another caller's inhibitor cookie
+    rogue_conn
+        .call_method(
+            Some("org.freedesktop.ScreenSaver"),
+            "/org/freedesktop/ScreenSaver",
+            Some("org.freedesktop.ScreenSaver"),
+            "UnInhibit",
+            &(ss_cookie,),
+        )
+        .unwrap();
+    let st_out = sb.cmd(bin, &["--status"]).output().unwrap();
+    let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st["screensaver_inhibitors"], 1);
+
+    bus.call_method(
+        Some("org.freedesktop.ScreenSaver"),
+        "/org/freedesktop/ScreenSaver",
+        Some("org.freedesktop.ScreenSaver"),
+        "UnInhibit",
+        &(ss_cookie,),
+    )
+    .unwrap();
+    let st_out = sb.cmd(bin, &["--status"]).output().unwrap();
+    let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st["screensaver_inhibitors"], 0);
+
+    let set_false_ok: bool = bus
+        .call_method(
+            Some("org.freedesktop.ScreenSaver"),
+            "/ScreenSaver",
+            Some("org.freedesktop.ScreenSaver"),
+            "SetActive",
+            &(false,),
+        )
+        .unwrap()
+        .body()
+        .deserialize()
+        .unwrap();
+    assert!(!set_false_ok, "ScreenSaver SetActive(false) must never unlock");
+
     // --keys --json
     let kout = sb.cmd(bin, &["--keys", "--json"]).output().unwrap();
     assert!(kout.status.success());
@@ -848,6 +979,20 @@ impl MockAvahiServer {
     }
 }
 
+type AvahiResolvedRow = (
+    i32,
+    i32,
+    String,
+    String,
+    String,
+    String,
+    i32,
+    String,
+    u16,
+    Vec<Vec<u8>>,
+    u32,
+);
+
 struct MockAvahiResolver;
 #[interface(name = "org.freedesktop.Avahi.Server")]
 impl MockAvahiResolver {
@@ -861,7 +1006,7 @@ impl MockAvahiResolver {
         domain: String,
         _aprotocol: i32,
         _flags: u32,
-    ) -> (i32, i32, String, String, String, String, i32, String, u16, Vec<Vec<u8>>, u32) {
+    ) -> AvahiResolvedRow {
         (
             iface,
             proto,

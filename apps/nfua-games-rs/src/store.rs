@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
-use nfua_common_rs::config;
+use nfua_common_rs::{config, i18n};
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 
@@ -123,71 +123,71 @@ pub fn key_table() -> KeyTable {
     let mut keys = KeyTable::new();
     keys.insert(
         "theme",
-        KeySpec::word("follow", &["follow", "light", "dark"], "look: follow the apps setting, or pinned light / dark"),
+        KeySpec::word("follow", &["follow", "light", "dark"], i18n::tr("look: follow the apps setting, or pinned light / dark")),
     );
     keys.insert(
         "tile_size",
-        KeySpec::word("large", &["small", "medium", "large"], "size of the game tiles"),
+        KeySpec::word("large", &["small", "medium", "large"], i18n::tr("size of the game tiles")),
     );
     keys.insert(
         "layout",
-        KeySpec::word("tiles", &["tiles", "list"], "the games as tiles (covers) or as a list (dense rows for big libraries: sortable columns, type to find)"),
+        KeySpec::word("tiles", &["tiles", "list"], i18n::tr("the games as tiles (covers) or as a list (dense rows for big libraries: sortable columns, type to find)")),
     );
     keys.insert(
         "sort",
-        KeySpec::word("recent", &["recent", "name", "playtime"], "order of the tiles: last played, name, play time"),
+        KeySpec::word("recent", &["recent", "name", "playtime"], i18n::tr("order of the tiles: last played, name, play time")),
     );
     keys.insert(
         "start_view",
-        KeySpec::word("all", &["all", "recent", "favourites", "steam", "local", "running"], "the list on the left the window opens with: the last one chosen (Hidden is not kept)"),
+        KeySpec::word("all", &["all", "recent", "favourites", "steam", "local", "running"], i18n::tr("the list on the left the window opens with: the last one chosen (Hidden is not kept)")),
     );
     keys.insert(
         "list_sort",
-        KeySpec::word("none", &["none", "name", "source", "state", "size", "last", "time"], "the list view's column sort (a header click); none = the sort box's order"),
+        KeySpec::word("none", &["none", "name", "source", "state", "size", "last", "time"], i18n::tr("the list view's column sort (a header click); none = the sort box's order")),
     );
     keys.insert(
         "list_sort_desc",
-        KeySpec::bool(false, "the list view's column sort goes downwards"),
+        KeySpec::bool(false, i18n::tr("the list view's column sort goes downwards")),
     );
     keys.insert(
         "show",
-        KeySpec::word("all", &["installed", "not_installed", "all"], "the filter on top (all owned / installed / not installed): the last choice, kept across starts"),
+        KeySpec::word("all", &["installed", "not_installed", "all"], i18n::tr("the filter on top (all owned / installed / not installed): the last choice, kept across starts")),
     );
     keys.insert(
         "confirm_play",
-        KeySpec::bool(false, "ask before starting a game"),
+        KeySpec::bool(false, i18n::tr("ask before starting a game")),
     );
     keys.insert(
         "pick_not_installed",
-        KeySpec::bool(true, "What to play?: also pick games that are not installed (the first pick is still one that is, when there is one)"),
+        KeySpec::bool(true, i18n::tr("What to play?: also pick games that are not installed (the first pick is still one that is, when there is one)")),
     );
     keys.insert(
         "ask_password",
-        KeySpec::bool(true, "ask for my password before installing or running programs (polkit's window; off = only the are-you-sure confirmation)"),
+        KeySpec::bool(true, i18n::tr("ask for my password before installing or running programs (polkit's window; off = only the are-you-sure confirmation)")),
     );
     keys.insert(
         "steam_options_all",
-        KeySpec::bool(false, "the automatic Steam setup: every Steam game (new ones too) gets the Game Library's launch option whenever Steam is closed; off = only games switched on one by one"),
+        KeySpec::bool(false, i18n::tr("the automatic Steam setup: every Steam game (new ones too) gets the Game Library's launch option whenever Steam is closed; off = only games switched on one by one")),
     );
     keys.insert(
         "steam_setup_asked",
-        KeySpec::bool(false, "the first-start card about the Steam setup was answered"),
+        KeySpec::bool(false, i18n::tr("the first-start card about the Steam setup was answered")),
     );
     keys.insert(
         "steam_online",
-        KeySpec::bool(false, "the full list of owned games through Steam's Web API"),
+        KeySpec::bool(false, i18n::tr("the full list of owned games through Steam's Web API")),
     );
     keys.insert(
         "online_covers",
-        KeySpec::bool(false, "download covers of games that are not installed from Steam's picture server"),
+        KeySpec::bool(false, i18n::tr("download covers of games that are not installed from Steam's picture server")),
     );
     keys.insert(
         "ui_mode",
-        KeySpec::word("easy", &["easy", "advanced"], "the game panel: easy (three one-click profiles) or advanced (every setting)"),
+        KeySpec::word("easy", &["easy", "advanced"], i18n::tr("the game panel: easy (three one-click profiles) or advanced (every setting)")),
     );
     keys.insert(
         "steam_shader_precaching",
-        KeySpec::bool(false, "Steam shader pre-caching in config.vdf (off by default once applied; requires Steam closed)"),
+        KeySpec::bool(false, i18n::tr("Steam shader pre-caching in config.vdf (off by default once applied; requires Steam closed)")),
     );
     keys
 }

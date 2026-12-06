@@ -4,6 +4,7 @@
 //! `Client::float`; only [`crate::client::Client::snap`] says that it currently fills a zone.
 
 use crate::geom::{Extents, Rect, ResizeEdges, SizeHints};
+use crate::organize::TilePlacement;
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
@@ -33,6 +34,8 @@ pub enum Zone {
 pub enum Target {
     Maximize,
     Zone(Zone),
+    /// Arbitrary multi-layout slot or Shift-drag power zone (including multi-zone spans).
+    Tile(TilePlacement),
     /// Vertical stretch across the workarea height on top/bottom edge resize.
     VerticalStretch,
 }

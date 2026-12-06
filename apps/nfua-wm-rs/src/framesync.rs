@@ -123,6 +123,34 @@ struct Watch {
     extended: bool,
     value: i64,
     pace: Pace,
+    /// Pending `_NET_WM_SYNC_REQUEST` value awaiting client counter ack and when it was sent.
+    pending_sync: Option<(i64, Instant)>,
+    /// Highest `_NET_WM_SYNC_REQUEST` value issued so consecutive requests remain monotonic even
+    /// after a timeout fallback.
+    last_requested: Option<i64>,
+}
+
+/// Whether counter `value` satisfies an in-flight `_NET_WM_SYNC_REQUEST` for `target`.
+///
+/// Extended counters must also land on an even ("finished painting") value.
+pub fn sync_reached(value: i64, target: i64, extended: bool) -> bool {
+    value >= target && (!extended || value & 1 == 0)
+}
+
+/// Next strictly increasing `_NET_WM_SYNC_REQUEST` value for a watched counter.
+///
+/// Extended counters also count normal frames, so we step ahead by 240 (even) and stay above any
+/// previously requested value so a late ack of a timed-out request never satisfies a newer one.
+pub fn next_sync_value(current: i64, last_requested: Option<i64>, extended: bool) -> i64 {
+    if extended {
+        let base = current.saturating_add(240);
+        let floor = last_requested.map_or(base, |prev| prev.saturating_add(2));
+        base.max(floor) & !1
+    } else {
+        let base = current.saturating_add(1);
+        let floor = last_requested.map_or(base, |prev| prev.saturating_add(1));
+        base.max(floor)
+    }
 }
 
 /// Every followed window. A watch lives as long as its counter, whoever the window's parent is.
@@ -143,6 +171,10 @@ impl FrameSync {
 
     pub fn set_refresh(&mut self, refresh: Duration) {
         self.refresh = refresh;
+    }
+
+    pub fn refresh(&self) -> Duration {
+        self.refresh
     }
 
     /// Follow the frame counter of `win` through an alarm that fires on every increase.
@@ -172,7 +204,18 @@ impl FrameSync {
             Some((join(now), alarm))
         };
         let Some((value, alarm)) = start() else { return };
-        self.watches.insert(win, Watch { counter, alarm, extended, value, pace: Pace::default() });
+        self.watches.insert(
+            win,
+            Watch {
+                counter,
+                alarm,
+                extended,
+                value,
+                pace: Pace::default(),
+                pending_sync: None,
+                last_requested: None,
+            },
+        );
         if value != 0 {
             // A frame finished before anybody listened may be waited for already.
             self.finished(win, value, false, None, now);
@@ -198,12 +241,37 @@ impl FrameSync {
             return None;
         }
         w.value = join(e.counter_value);
+        if w.pending_sync.is_some_and(|(target, _)| sync_reached(w.value, target, w.extended)) {
+            w.pending_sync = None;
+        }
         Some((win, w.value))
     }
 
+    /// Return the next `_NET_WM_SYNC_REQUEST` `(value, extended)` for `win`, or `None` when `win`
+    /// has no watched counter or an earlier request is still awaiting ack within `timeout`.
+    pub fn resize_request(&mut self, win: Window, now: Instant, timeout: Duration) -> Option<(i64, bool)> {
+        let w = self.watches.get_mut(&win)?;
+        if w.pending_sync.is_some_and(|(_, since)| now.saturating_duration_since(since) < timeout) {
+            return None;
+        }
+        let next = next_sync_value(w.value, w.last_requested, w.extended);
+        w.last_requested = Some(next);
+        w.pending_sync = Some((next, now));
+        Some((next, w.extended))
+    }
+
+    /// Record a `_NET_WM_SYNC_REQUEST` value generated elsewhere (by `Redirect`'s clock) so this
+    /// watch stays monotonic if redirection is later dropped.
+    pub fn note_sync_request(&mut self, win: Window, value: i64, now: Instant) {
+        if let Some(w) = self.watches.get_mut(&win) {
+            w.last_requested = Some(w.last_requested.map_or(value, |prev| prev.max(value)));
+            w.pending_sync = Some((value, now));
+        }
+    }
+
     /// The counter reached `value`. `shown_by` is the presentation that brings the frame to the screen.
-    pub fn finished(&mut self, win: Window, value: i64, redirected: bool, shown_by: Option<u32>, now: Instant) {
-        let interval = if redirected { self.refresh } else { DIRECT };
+    pub fn finished(&mut self, win: Window, value: i64, _redirected: bool, shown_by: Option<u32>, now: Instant) {
+        let interval = self.refresh;
         if let Some(w) = self.watches.get_mut(&win).filter(|w| w.extended && value & 1 == 0) {
             w.pace.finished(value, interval, shown_by, now);
         }
@@ -310,5 +378,73 @@ mod tests {
         assert_eq!(mode_interval(&mode(1, 4000, 2000)), None);
         let twice = randr::ModeInfo { mode_flags: ModeFlag::INTERLACE, ..mode(74_250_000, 2200, 1125) };
         assert_eq!(mode_interval(&twice), Some(Duration::from_micros(16_666)));
+    }
+
+    #[test]
+    fn sync_request_values_stay_monotonic_and_respect_timeout() {
+        // Basic counter: 0 -> 1, and if a timeout occurs before ack, the next request advances to 2
+        // so a late ack of 1 cannot prematurely unlock resize 2.
+        assert_eq!(next_sync_value(0, None, false), 1);
+        assert_eq!(next_sync_value(0, Some(1), false), 2);
+        assert_eq!(next_sync_value(5, Some(2), false), 6);
+
+        // Extended counter: always even and strictly advancing even across odd in-flight values.
+        assert_eq!(next_sync_value(0, None, true), 240);
+        assert_eq!(next_sync_value(5, None, true), 244);
+        assert_eq!(next_sync_value(5, Some(244), true), 246);
+
+        // Completion rule: basic accepts >= target; extended requires even >= target.
+        assert!(!sync_reached(0, 1, false));
+        assert!(sync_reached(1, 1, false));
+        assert!(sync_reached(2, 1, false));
+        assert!(!sync_reached(239, 240, true));
+        assert!(!sync_reached(241, 240, true), "odd means still painting");
+        assert!(sync_reached(240, 240, true));
+        assert!(sync_reached(242, 240, true));
+
+        // Watch state machine: holds new requests during timeout, releases on ack or expiry.
+        let t0 = Instant::now();
+        let timeout = ms(40);
+        let mut fs = FrameSync { available: true, refresh: DIRECT, watches: HashMap::new() };
+        fs.watches.insert(
+            77,
+            Watch {
+                counter: 10,
+                alarm: 20,
+                extended: true,
+                value: 4,
+                pace: Pace::default(),
+                pending_sync: None,
+                last_requested: None,
+            },
+        );
+        // Unredirected window still paces at `self.refresh` (e.g. 160 Hz, never forced down to 60 Hz).
+        fs.set_refresh(Duration::from_micros(6_250));
+        fs.finished(77, 6, false, None, t0);
+        let pace_msg_due = fs.due();
+        assert_eq!(pace_msg_due, Some(t0));
+        fs.watches.get_mut(&77).unwrap().pace.take(t0);
+        fs.finished(77, 8, false, None, t0 + Duration::from_millis(1));
+        assert_eq!(fs.due(), Some(t0 + Duration::from_micros(6_250)));
+        fs.watches.get_mut(&77).unwrap().pace = Pace::default();
+        fs.watches.get_mut(&77).unwrap().value = 4;
+        assert_eq!(fs.resize_request(77, t0, timeout), Some((244, true)));
+        assert_eq!(fs.resize_request(77, t0 + ms(16), timeout), None, "in flight within 40 ms timeout");
+        assert_eq!(fs.resize_request(77, t0 + ms(39), timeout), None);
+        // Timeout fallback at 40 ms produces a strictly higher even counter.
+        assert_eq!(fs.resize_request(77, t0 + ms(40), timeout), Some((246, true)));
+        // Stale odd/earlier counter updates do not clear the newer request.
+        {
+            let w = fs.watches.get_mut(&77).unwrap();
+            w.value = 244;
+            assert!(!sync_reached(w.value, w.pending_sync.unwrap().0, true));
+            w.value = 247;
+            assert!(!sync_reached(w.value, w.pending_sync.unwrap().0, true));
+            w.value = 248;
+            if w.pending_sync.is_some_and(|(target, _)| sync_reached(w.value, target, w.extended)) {
+                w.pending_sync = None;
+            }
+        }
+        assert_eq!(fs.resize_request(77, t0 + ms(41), timeout), Some((488, true)), "ack unlocked immediately");
     }
 }

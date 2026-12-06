@@ -13,6 +13,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nfua_common_rs::i18n;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, Window};
 use x11rb::rust_connection::RustConnection;
 
@@ -351,9 +352,14 @@ impl AudioState {
 
     pub fn tooltip(&self) -> String {
         if self.muted {
-            "Speakers: muted".into()
+            i18n::tr("Speakers: muted").into()
         } else {
-            format!("Speakers: {}%", self.level)
+            let prefix = i18n::tr("Speakers: muted")
+                .split(':')
+                .next()
+                .unwrap_or("Speakers")
+                .trim();
+            format!("{prefix}: {}%", self.level)
         }
     }
 }
@@ -372,7 +378,7 @@ impl Default for NetworkState {
     fn default() -> Self {
         Self {
             kind: NetKind::Wired,
-            label: "Ethernet: Connected".into(),
+            label: i18n::tr("Ethernet: Connected").into(),
         }
     }
 }
@@ -383,22 +389,22 @@ impl NetworkState {
             match ov.as_str() {
                 "wired" => {
                     self.kind = NetKind::Wired;
-                    self.label = "Ethernet: Connected".into();
+                    self.label = i18n::tr("Ethernet: Connected").into();
                     return;
                 }
                 "wifi" => {
                     self.kind = NetKind::Wifi(4);
-                    self.label = "Wi-Fi: Connected".into();
+                    self.label = i18n::tr("Wi-Fi: Connected").into();
                     return;
                 }
                 "disconnected" => {
                     self.kind = NetKind::Disconnected;
-                    self.label = "Not connected".into();
+                    self.label = i18n::tr("Not connected").into();
                     return;
                 }
                 "airplane" => {
                     self.kind = NetKind::Airplane;
-                    self.label = "Airplane mode".into();
+                    self.label = i18n::tr("Airplane mode").into();
                     return;
                 }
                 _ => {}
@@ -437,10 +443,10 @@ impl NetworkState {
 
         if wired_up {
             self.kind = NetKind::Wired;
-            self.label = "Ethernet: Connected".into();
+            self.label = i18n::tr("Ethernet: Connected").into();
         } else if wifi_up {
             self.kind = NetKind::Wifi(4);
-            self.label = "Wi-Fi: Connected".into();
+            self.label = i18n::tr("Wi-Fi: Connected").into();
         } else {
             // Check rfkill for airplane mode
             let rf_dir = Path::new(&sys_root).join("class/rfkill");
@@ -460,10 +466,10 @@ impl NetworkState {
             }
             if radios > 0 && blocked == radios {
                 self.kind = NetKind::Airplane;
-                self.label = "Airplane mode".into();
+                self.label = i18n::tr("Airplane mode").into();
             } else {
                 self.kind = NetKind::Disconnected;
-                self.label = "Not connected".into();
+                self.label = i18n::tr("Not connected").into();
             }
         }
     }
@@ -502,14 +508,18 @@ pub fn format_clock_tm(tm: &libc::tm, time_fmt: &str, date_fmt: &str, with_secon
     let y = tm.tm_year + 1900;
     let m = tm.tm_mon + 1;
     let d = tm.tm_mday;
-    let wd = WD_SHORT
-        .get(tm.tm_wday.clamp(0, 6) as usize)
-        .copied()
-        .unwrap_or("Mon");
-    let mn = MON_SHORT
-        .get(tm.tm_mon.clamp(0, 11) as usize)
-        .copied()
-        .unwrap_or("Jan");
+    let wd = i18n::tr(
+        WD_SHORT
+            .get(tm.tm_wday.clamp(0, 6) as usize)
+            .copied()
+            .unwrap_or("Mon"),
+    );
+    let mn = i18n::tr(
+        MON_SHORT
+            .get(tm.tm_mon.clamp(0, 11) as usize)
+            .copied()
+            .unwrap_or("Jan"),
+    );
 
     let date = match date_fmt.trim() {
         "" => String::new(),

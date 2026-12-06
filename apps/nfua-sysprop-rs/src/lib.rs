@@ -1,6 +1,7 @@
 //! System Properties (`nfua-sysprop-rs`) — 1:1 native Rust drop-in replacement for `nfua-sysprop`.
 
 mod envd;
+mod i18n;
 mod idle;
 mod keymap;
 mod palette;
@@ -387,6 +388,7 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() -> ExitCode  {
+    i18n::reload();
     ExitCode::from((run_main() & 0xff) as u8)
 }
 
@@ -516,6 +518,15 @@ mod tests {
                 libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
             }
             let _ = self.child.wait();
+        }
+    }
+
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
     }
 
@@ -651,7 +662,8 @@ mod tests {
             .args(["--tab", "name"])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = child_cmd.spawn().unwrap();
+        let mut child_guard = ChildGuard(child_cmd.spawn().unwrap());
+        let child = &mut child_guard.0;
 
         // Wait until --status reports running: true
         let dl = Instant::now() + Duration::from_secs(5);
@@ -725,6 +737,7 @@ mod tests {
             let _ = child.wait();
             panic!("nfua-sysprop-rs did not exit after --quit");
         }
+        let _ = child.wait();
 
         // Verify windows.json geometry was persisted on close
         let win_json = te.cfg.join("nfua").join("sysprop").join("windows.json");
@@ -757,7 +770,8 @@ mod tests {
             .args(["--tab", "name"])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = child_cmd.spawn().unwrap();
+        let mut child_guard = ChildGuard(child_cmd.spawn().unwrap());
+        let child = &mut child_guard.0;
 
         // Wait for running
         let dl = Instant::now() + Duration::from_secs(5);
@@ -790,7 +804,7 @@ mod tests {
             if let Ok(c) = x11rb::protocol::xproto::ConnectionExt::get_geometry(&conn, w) {
                 if let Ok(g) = c.reply() {
                     if g.width >= 800 && g.height >= 900 {
-                        target_geom = Some((g.x as i16, g.y as i16));
+                        target_geom = Some((g.x, g.y));
                         break;
                     }
                 }

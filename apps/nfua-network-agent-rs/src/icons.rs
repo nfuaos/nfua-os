@@ -480,14 +480,14 @@ pub fn draw_eye_icon(
 /// Crisp NFUA checkbox (blue accent fill + white checkmark when checked, matching `agent-wifi-retry-*.png`).
 pub fn draw_checkbox(
     surf: &mut ShmSurface,
-    x: i32,
-    y: i32,
+    pos: (i32, i32),
     size_px: i32,
     checked: bool,
     enabled: bool,
     accent: (u8, u8, u8),
     light: bool,
 ) {
+    let (x, y) = pos;
     let sz = size_px.max(10);
     let border_t = (sz / 14).max(1);
     if checked {

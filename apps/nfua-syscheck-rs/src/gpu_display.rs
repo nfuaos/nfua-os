@@ -1248,11 +1248,11 @@ fn run_glx_vram_probe(chunk_mb: u32) -> QuickVramTestResult {
                     ),
                 }
             } else {
-                let gen_buf_p = glx_gpa(b"glGenBuffers\0".as_ptr());
-                let del_buf_p = glx_gpa(b"glDeleteBuffers\0".as_ptr());
-                let bind_buf_p = glx_gpa(b"glBindBuffer\0".as_ptr());
-                let buf_data_p = glx_gpa(b"glBufferData\0".as_ptr());
-                let get_sub_p = glx_gpa(b"glGetBufferSubData\0".as_ptr());
+                let gen_buf_p = glx_gpa(c"glGenBuffers".as_ptr().cast());
+                let del_buf_p = glx_gpa(c"glDeleteBuffers".as_ptr().cast());
+                let bind_buf_p = glx_gpa(c"glBindBuffer".as_ptr().cast());
+                let buf_data_p = glx_gpa(c"glBufferData".as_ptr().cast());
+                let get_sub_p = glx_gpa(c"glGetBufferSubData".as_ptr().cast());
                 if gen_buf_p.is_null()
                     || del_buf_p.is_null()
                     || bind_buf_p.is_null()
@@ -1295,7 +1295,7 @@ fn run_glx_vram_probe(chunk_mb: u32) -> QuickVramTestResult {
                     let mut readback = vec![0u8; tile_bytes];
                     for idx in 0..tiles {
                         let p4 = pats[(idx as usize) % pats.len()];
-                        for chunk in pat_buf.chunks_exact_mut(4) {
+                        for chunk in pat_buf.as_chunks_mut::<4>().0 {
                             chunk.copy_from_slice(&p4);
                         }
                         let mut vbo = 0u32;

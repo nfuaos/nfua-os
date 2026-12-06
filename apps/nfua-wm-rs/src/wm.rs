@@ -13,6 +13,11 @@ use crate::hung::HungDialogs;
 use crate::keys::{Action, Keys};
 use crate::memory::{self, Memory};
 use crate::menu::{self, Choice};
+use crate::organize::{
+    self, GluedPartner, LayoutFlyout, LayoutId, PowerZonesInput, PowerZonesOverlay, SeamCandidate,
+    TilePlacement,
+    TileRect, TopSnapBar,
+};
 use crate::physics::{self, Appearance, DragVelocity, PhysicsMode, PhysicsWorld};
 use crate::snap::{self, Dir, Magnet, Preview, Step, Target, Zone};
 use crate::stack;
@@ -24,10 +29,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
+use x11rb::protocol::damage::{self, ReportLevel};
 use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xproto::{
     AtomEnum, BackPixmap, ButtonIndex, ChangeWindowAttributesAux, ClientMessageEvent, ClipOrdering,
-    ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode,
+    ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, GrabMode,
     GrabStatus, Gravity, InputFocus, MapState, ModMask, PropMode, Rectangle, SetMode, StackMode, Window,
     WindowClass, CONFIGURE_NOTIFY_EVENT,
 };
@@ -41,6 +47,8 @@ pub const WM_STATE_ICONIC: u32 = 3;
 
 /// A client that leaves a ping unanswered this long counts as hung.
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
+/// New windows whose frame would start this close (logical px, both axes) to an open one cascade.
+const CASCADE_NEAR_LPX: i32 = 16;
 
 /// Buttons that focus and raise on click; the wheel scrolls without focusing.
 const FOCUS_BUTTONS: [ButtonIndex; 3] = [ButtonIndex::M1, ButtonIndex::M2, ButtonIndex::M3];
@@ -51,11 +59,41 @@ pub enum DragOp {
     Resize(ResizeEdges),
 }
 
-/// Least time between two resizes sent to the client during an interactive resize (~83 Hz). A
-/// 1000 Hz mouse would otherwise queue up to 1000 `ConfigureWindow` a second, which big toolkits
-/// fall behind on.
+/// Fallback time between two resizes sent to the client during an interactive resize (~83 Hz) when
+/// no display refresh interval is supplied. Active drags override this with `self.sync.refresh()`.
 pub const RESIZE_PACE_MS: u64 = 12;
 const RESIZE_PACE: Duration = Duration::from_millis(RESIZE_PACE_MS);
+/// Keep the MIT-SHM scratch surface allocated for 2 s after drags, glides, or hover paints end so
+/// rapid animations never destroy and recreate shared memory every frame.
+const SHM_IDLE_GRACE: Duration = Duration::from_secs(2);
+
+/// Maximum wait for a client's `_NET_WM_SYNC_REQUEST` counter acknowledgment before advancing an
+/// interactive resize anyway, so a stalled or slow application never freezes resizing.
+pub const RESIZE_SYNC_TIMEOUT_MS: u64 = 40;
+const RESIZE_SYNC_TIMEOUT: Duration = Duration::from_millis(RESIZE_SYNC_TIMEOUT_MS);
+
+/// In-flight `_NET_WM_SYNC_REQUEST` handshake gating the next interactive resize configure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncWait {
+    pub win: Window,
+    pub target: i64,
+    pub extended: bool,
+    pub sent_at: Instant,
+}
+
+impl SyncWait {
+    pub fn satisfied_by(&self, win: Window, value: i64) -> bool {
+        self.win == win && framesync::sync_reached(value, self.target, self.extended)
+    }
+
+    pub fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.sent_at) >= RESIZE_SYNC_TIMEOUT
+    }
+
+    pub fn due(&self) -> Instant {
+        self.sent_at + RESIZE_SYNC_TIMEOUT
+    }
+}
 
 /// Least time between two moves sent to the server during an interactive move (~250 Hz, above the
 /// refresh rate of any monitor in use). A 4000 / 8000 Hz mouse otherwise sends a `ConfigureWindow`,
@@ -65,6 +103,11 @@ const RESIZE_PACE: Duration = Duration::from_millis(RESIZE_PACE_MS);
 pub const MOVE_PACE_MS: u64 = 4;
 const MOVE_PACE: Duration = Duration::from_millis(MOVE_PACE_MS);
 
+/// Hovering the Maximize button this long opens the Snap Layouts Flyout.
+const MAX_HOVER_DELAY: Duration = Duration::from_millis(350);
+/// Grace window when moving the pointer from the Maximize button down into the Flyout.
+const FLYOUT_LEAVE_GRACE: Duration = Duration::from_millis(240);
+
 /// Interactive move or resize in progress (pointer actively grabbed).
 #[derive(Debug, Clone, Copy)]
 pub struct Drag {
@@ -72,6 +115,10 @@ pub struct Drag {
     pub op: DragOp,
     start: (i32, i32),
     origin: Rect,
+    /// Outer frame rect at drag start (used by glued seam resize).
+    origin_outer: Rect,
+    /// Original pre-snap floating geometry preserved during glued seam resize.
+    glued_float: Option<Rect>,
     /// The pointer left the click threshold.
     began: bool,
     /// Snap zone under the pointer, applied on release.
@@ -80,6 +127,8 @@ pub struct Drag {
     magnet: Magnet,
     /// When the last geometry went to the server.
     last_apply_at: Option<Instant>,
+    /// Pending `_NET_WM_SYNC_REQUEST` ack awaited before sending the next resize configure.
+    sync_wait: Option<SyncWait>,
     /// `float` holds a geometry the server has not got yet.
     pending: bool,
     /// Snap preview colour, read from the theme once per drag (not on every zone change).
@@ -87,13 +136,19 @@ pub struct Drag {
     /// The window was gliding when it was grabbed: its floating geometry before it was stopped, given
     /// back (and the glide resumed) when the press turns out to be a plain click.
     resume: Option<Rect>,
+    /// Pointer button index that started the drag (`1..=3`); wheel/other releases cannot end it.
+    pub drag_button: Option<u8>,
+    /// Minimum interval between resize configures for this drag (paced from the monitor refresh).
+    resize_pace: Duration,
 }
 
 impl Drag {
     fn new(win: Window, op: DragOp, start: (i32, i32), origin: Rect) -> Self {
         Self {
-            win, op, start, origin, began: false, target: None, magnet: Magnet::default(),
-            last_apply_at: None, pending: false, accent: None, resume: None,
+            win, op, start, origin, origin_outer: origin, glued_float: None,
+            began: false, target: None, magnet: Magnet::default(),
+            last_apply_at: None, sync_wait: None, pending: false, accent: None, resume: None,
+            drag_button: None, resize_pace: RESIZE_PACE,
         }
     }
 
@@ -101,30 +156,42 @@ impl Drag {
     fn pace(&self) -> Duration {
         match self.op {
             DragOp::Move => MOVE_PACE,
-            DragOp::Resize(_) => RESIZE_PACE,
+            DragOp::Resize(_) => self.resize_pace,
         }
     }
 
-    /// Whether a new geometry may go to the server at `now`: the first at once, then once per pace.
+    /// Whether a new geometry may go to the server at `now`: the first at once, then once per pace,
+    /// and for sync-capable resize clients not before the previous frame is acknowledged or timed out.
     fn may_apply(&self, now: Instant) -> bool {
-        self.last_apply_at.is_none_or(|t| now.saturating_duration_since(t) >= self.pace())
+        let pace_ok = self.last_apply_at.is_none_or(|t| now.saturating_duration_since(t) >= self.pace());
+        let sync_ok = self.sync_wait.is_none_or(|w| w.expired(now));
+        pace_ok && sync_ok
     }
 
     /// Note a new geometry in `float` at `now`; `applied` = it went to the server.
     fn note_geometry(&mut self, now: Instant, applied: bool) {
         if applied {
             self.last_apply_at = Some(now);
+            if self.sync_wait.is_some_and(|w| w.expired(now)) {
+                self.sync_wait = None;
+            }
         }
         self.pending = !applied;
     }
 
-    /// Milliseconds (rounded up) until the held-back geometry is due, if one is held back.
-    fn wait_ms(&self, now: Instant) -> Option<i32> {
+    /// Duration until the held-back geometry is due, if one is held back.
+    fn wait(&self, now: Instant) -> Option<Duration> {
         if !self.pending {
             return None;
         }
-        let due = self.last_apply_at.map_or(now, |t| t + self.pace());
-        Some(due.saturating_duration_since(now).as_micros().div_ceil(1000) as i32)
+        let pace_due = self.last_apply_at.map_or(now, |t| t + self.pace());
+        let due = self.sync_wait.map_or(pace_due, |w| pace_due.max(w.due()));
+        Some(due.saturating_duration_since(now))
+    }
+
+    /// Milliseconds (rounded up) until the held-back geometry is due, if one is held back.
+    fn wait_ms(&self, now: Instant) -> Option<i32> {
+        self.wait(now).map(|d| d.as_micros().div_ceil(1000) as i32)
     }
 }
 
@@ -192,6 +259,18 @@ pub struct Wm {
     pub raw: Option<Watcher>,
     pub menu: Option<menu::Open>,
     preview: Preview,
+    /// Top-Edge Snap Bar shown while dragging a window near top-center.
+    top_bar: TopSnapBar,
+    /// Snap Layouts Flyout opened by hovering Maximize or pressing Super+Z.
+    pub flyout: Option<LayoutFlyout>,
+    /// Full-screen Shift-drag Power Zones overlay.
+    power_zones: PowerZonesOverlay,
+    /// Armed deadline to open the Maximize-hover Flyout (0% idle CPU when None).
+    max_hover_due: Option<(Window, Instant)>,
+    /// Short grace deadline before closing a hover-opened Flyout after the pointer leaves Maximize.
+    flyout_leave_due: Option<Instant>,
+    /// Adjacent snapped windows moving in lockstep during a glued seam resize.
+    glued: Vec<GluedPartner>,
     /// Workareas of the monitors for the edge magnet, reused on every motion of a move.
     drag_areas: Vec<Rect>,
     /// Open menus and switchers of the shell that manage themselves, and where they opened.
@@ -224,6 +303,8 @@ pub struct Wm {
     settled_ids: Vec<Window>,
     /// Windows that just opened and may get the pop-in once they turn out to be shown through OpenGL.
     opening: HashMap<Window, Instant>,
+    /// Deadline to release the scratch MIT-SHM title/overlay surface after idle grace.
+    shm_idle_at: Option<Instant>,
 }
 
 impl Wm {
@@ -241,6 +322,8 @@ impl Wm {
         let monitors = x.monitors(screen);
         let engine = Engine::probe(&x, conf.composite_backend);
         let sync = FrameSync::probe(&x);
+        let mut physics = PhysicsWorld::new(effective_physics_mode(look.window_physics, reduce_motion_enabled()));
+        physics.set_refresh_hz(1.0 / sync.refresh().as_secs_f64());
         let desktop = x
             .get32(x.root, x.atoms._NET_CURRENT_DESKTOP, AtomEnum::CARDINAL, 1)
             .first()
@@ -255,13 +338,16 @@ impl Wm {
             engine, vendor_gpu: crate::config::vendor_gpu_driver_loaded(std::path::Path::new("/")),
             sync, recheck: HashSet::new(), grips: HashMap::new(),
             memory: Memory::load(memory::path()),
-            keys: Keys::default(), raw: None, menu: None, preview: Preview::default(), drag_areas: Vec::new(),
+            keys: Keys::default(), raw: None, menu: None, preview: Preview::default(),
+            top_bar: TopSnapBar::default(), flyout: None, power_zones: PowerZonesOverlay::default(),
+            max_hover_due: None, flyout_leave_due: None, glued: Vec::new(),
+            drag_areas: Vec::new(),
             shell_popups: HashMap::new(), focused_dock: None,
             app_starting_until: None,
             hung_dialogs: HungDialogs::default(),
             fullscreen_active: None,
             shutdown_dialog_at: None,
-            physics: PhysicsWorld::new(look.window_physics),
+            physics,
             look,
             reload_requested: false,
             motion: false,
@@ -270,6 +356,7 @@ impl Wm {
             motion_ids: Vec::new(),
             settled_ids: Vec::new(),
             opening: HashMap::new(),
+            shm_idle_at: None,
         }
     }
 
@@ -359,6 +446,7 @@ impl Wm {
     /// WM that everything is released.
     pub fn shutdown(&mut self) {
         self.end_drag();
+        self.close_flyout();
         self.hung_dialogs.shutdown();
         let active = self.focus.take();
         for w in self.stacked.clone() {
@@ -450,6 +538,7 @@ impl Wm {
             icon: None,
             life: Life::Fine,
             snap: None,
+            tile: None,
             instance, class, transient_for, desktop,
             strut: x.read_strut(win, self.screen),
             float: Rect::new(geo.x.into(), geo.y.into(), geo.width.into(), geo.height.into()),
@@ -460,6 +549,7 @@ impl Wm {
             client_mapped: attrs.map_state != MapState::UNMAPPED,
             ignore_unmaps: 0,
             grabbed: false, shaped: false, painted: None, rounding: Rounding::default(),
+            unpainted: x11rb::NONE,
         };
         if !client.can_maximize() {
             client.state.max_h = false;
@@ -469,7 +559,11 @@ impl Wm {
             client.icon = x.read_icon(win, self.renderer.metrics.icon as u32).map(Arc::new);
         }
         match self.adopted_snap(&client).filter(|_| adopt) {
-            Some((float, zone)) => (client.float, client.snap) = (float, Some(zone)),
+            Some((float, zone)) => {
+                client.float = float;
+                client.snap = Some(zone);
+                client.tile = Some(TilePlacement::from_zone(zone));
+            }
             None => client.float = self.initial_geometry(&client, adopt),
         }
         if self.frame_client(&mut client).is_err() {
@@ -480,6 +574,14 @@ impl Wm {
             return;
         }
 
+        // Windows found at startup have long drawn themselves; a new one has not yet.
+        if !adopt && self.engine.has_damage() {
+            client.unpainted = self.x.conn.generate_id().unwrap_or(x11rb::NONE);
+            let made = damage::create(&self.x.conn, client.unpainted, win, ReportLevel::NON_EMPTY);
+            if made.is_err() {
+                client.unpainted = x11rb::NONE;
+            }
+        }
         self.frames.insert(client.frame, win);
         self.grips.insert(client.grip, win);
         self.list.push(win);
@@ -567,12 +669,16 @@ impl Wm {
         conn.create_window(
             x11rb::COPY_DEPTH_FROM_PARENT, c.frame, self.x.root, -10, -10, 1, 1, 0,
             WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT,
-            &CreateWindowAux::new().override_redirect(1).event_mask(mask),
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .background_pixmap(BackPixmap::NONE)
+                .bit_gravity(Gravity::NORTH_WEST)
+                .event_mask(mask),
         )?;
         conn.create_window(
             x11rb::COPY_DEPTH_FROM_PARENT, c.title, c.frame, 0, 0, 1, 1, 0,
             WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT,
-            &CreateWindowAux::new(),
+            &CreateWindowAux::new().bit_gravity(Gravity::NORTH_WEST),
         )?;
         if self.conf.alt_drag && !c.kind.is_shell() {
             // On the frame, an ancestor of the client: wins over the client's own click grabs.
@@ -599,8 +705,14 @@ impl Wm {
         self.drop_redirect(win);
         self.hung_dialogs.dismiss(win);
         let Some(c) = self.clients.remove(&win) else { return };
-        if self.drag.is_some_and(|d| d.win == win) {
+        if self.drag.is_some_and(|d| d.win == win) || self.glued.iter().any(|p| p.win == win) {
             self.end_drag();
+        }
+        if self.flyout.as_ref().is_some_and(|f| f.target == win) {
+            self.close_flyout();
+        }
+        if self.max_hover_due.is_some_and(|(w, _)| w == win) {
+            self.max_hover_due = None;
         }
         self.frames.remove(&c.frame);
         self.grips.remove(&c.grip);
@@ -614,6 +726,9 @@ impl Wm {
         let conn = &self.x.conn;
         let a = &self.x.atoms;
         if how != Leave::Gone {
+            if c.unpainted != x11rb::NONE {
+                let _ = damage::destroy(conn, c.unpainted);
+            }
             let _ = conn.change_window_attributes(
                 win,
                 &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
@@ -647,6 +762,7 @@ impl Wm {
         if how == Leave::Release {
             return;
         }
+        self.sync.forget(&self.x.conn, win);
 
         self.update_client_list();
         if c.strut.is_some() {
@@ -707,10 +823,17 @@ impl Wm {
         if !placed_by_client {
             o = match parent {
                 Some(p) => clamp_into(centred(ow, oh, p.outer), area),
-                None => self.cascade(centred(ow, oh, area), area),
+                None => self.cascade(clamp_into(centred(ow, oh, area), area), area, c.desktop),
             };
-        } else if c.decorated() && (self.monitors.iter().all(|m| m.overlap(o) == 0) || (o.y < area.y && !adopt)) {
-            o = clamp_into(o, area);
+        } else {
+            if c.decorated() && (self.monitors.iter().all(|m| m.overlap(o) == 0) || (o.y < area.y && !adopt)) {
+                o = clamp_into(o, area);
+            }
+            // Programs that restore their own last spot (`USPosition`/`PPosition`) would open every
+            // new instance exactly on top of the previous one.
+            if !adopt && !covering && c.memorable() {
+                o = self.cascade(o, area, c.desktop);
+            }
         }
         Rect::new(o.x, o.y, r.w, r.h)
     }
@@ -718,7 +841,9 @@ impl Wm {
     /// `_NFUA_WM_RESTORE`: the floating geometry, then for a snapped window the frame it had and the zone.
     fn read_restore(&self, win: Window) -> Vec<Rect> {
         let v = self.x.get32(win, self.x.atoms._NFUA_WM_RESTORE, AtomEnum::CARDINAL, 8);
-        v.chunks_exact(4)
+        v.as_chunks::<4>()
+            .0
+            .iter()
             .map(|r| Rect::new(r[0] as i32, r[1] as i32, (r[2] as i32).max(1), (r[3] as i32).max(1)))
             .collect()
     }
@@ -756,7 +881,7 @@ impl Wm {
         }
         let (ow, oh) = e.outer_size(r.w, r.h);
         // A second window of the same program steps aside instead of hiding the first.
-        let o = self.cascade(Rect::new(r.x, r.y, ow, oh), area);
+        let o = self.cascade(Rect::new(r.x, r.y, ow, oh), area, c.desktop);
         Some(Rect::new(o.x, o.y, r.w, r.h))
     }
 
@@ -771,22 +896,18 @@ impl Wm {
         }
     }
 
-    /// Step down-right while another window already starts at the same spot.
-    fn cascade(&self, first: Rect, area: Rect) -> Rect {
-        let step = self.renderer.metrics.title;
-        let mut r = clamp_into(first, area);
-        for _ in 0..self.clients.len() {
-            let taken = self.clients.values().any(|c| c.shown && (c.outer.x, c.outer.y) == (r.x, r.y));
-            if !taken {
-                break;
-            }
-            let next = clamp_into(Rect { x: r.x + step, y: r.y + step, ..r }, area);
-            if next == r {
-                break;
-            }
-            r = next;
-        }
-        r
+    /// Step down-right while another floating window on `desktop` already starts at (nearly) the
+    /// same spot, so every new window of a program shows its own title bar and left edge.
+    fn cascade(&self, first: Rect, area: Rect, desktop: Option<u32>) -> Rect {
+        let d = desktop.unwrap_or(self.desktop);
+        let taken: Vec<(i32, i32)> = self
+            .clients
+            .values()
+            .filter(|c| c.kind.framed() && c.is_normal() && !c.state.hidden && c.on_desktop(d))
+            .map(|c| (c.outer.x, c.outer.y))
+            .collect();
+        let m = &self.renderer.metrics;
+        geom::cascade_slot(first, area, m.title, m.px(CASCADE_NEAR_LPX), &taken)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -846,6 +967,7 @@ impl Wm {
     /// RandR or root size change.
     pub fn screen_changed(&mut self) {
         self.sync.set_refresh(framesync::refresh_interval(&self.x));
+        self.physics.set_refresh_hz(1.0 / self.sync.refresh().as_secs_f64());
         let screen = self.x.screen_rect();
         let monitors = self.x.monitors(screen);
         if screen == self.screen && monitors == self.monitors {
@@ -853,6 +975,7 @@ impl Wm {
         }
         self.screen = screen;
         self.monitors = monitors;
+        self.physics.clear_bounds();
         for w in self.list.clone() {
             let strut = self.x.read_strut(w, screen);
             let Some(c) = self.clients.get_mut(&w) else { continue };
@@ -872,6 +995,11 @@ impl Wm {
             }
         }
         self.refit_all();
+        for w in self.list.clone() {
+            self.update_grip(w);
+        }
+        self.update_fullscreen_active();
+        self.restack();
     }
 
     // -----------------------------------------------------------------------------------------
@@ -894,8 +1022,15 @@ impl Wm {
             if c.state.max_v {
                 (r.y, r.h) = (wa.y, wa.h);
             }
+        } else if let Some(tp) = c.tile {
+            r = tp.tile.fit(self.workarea_of(r), self.snap_gap_px(), &c.hints, e);
         } else if let Some(zone) = c.snap {
-            r = zone.fit(self.workarea_of(r), &c.hints, e);
+            let gap = self.snap_gap_px();
+            r = if gap > 0 {
+                TileRect::from_zone(zone).fit(self.workarea_of(r), gap, &c.hints, e)
+            } else {
+                zone.fit(self.workarea_of(r), &c.hints, e)
+            };
         }
         (r, e)
     }
@@ -916,6 +1051,12 @@ impl Wm {
         }
         if resized && e.inner_size(outer.w, outer.h) != old_e.inner_size(old.w, old.h) {
             self.announce_resize(win);
+        }
+        let blank = self.clients.get(&win).is_some_and(|c| {
+            stale_pixels_would_move(c, (old.x + old_e.left, old.y + old_e.top), (outer.x + e.left, outer.y + e.top))
+        });
+        if blank {
+            self.blank_unpainted(win);
         }
         let conn = &self.x.conn;
         let frame_aux = ConfigureWindowAux::new()
@@ -947,6 +1088,10 @@ impl Wm {
         if redecorated {
             let _ = if e == Extents::NONE { conn.unmap_window(title) } else { conn.map_window(title) };
         }
+        if blank {
+            // Also where the window grew onto: one black picture until its first frame.
+            fill_black(conn, win);
+        }
         if force || e != old_e {
             let v = [e.left as u32, e.right as u32, e.top as u32, e.bottom as u32];
             self.x.set_cardinals(win, self.x.atoms._NET_FRAME_EXTENTS, &v);
@@ -961,13 +1106,18 @@ impl Wm {
                 r.placed(&self.x.conn, inner, Instant::now());
             }
             // Looking again asks the server about every child (round trips): never on each tick of a
-            // move the user drags, end_drag does it once.
+            // move or resize the user drags, end_drag does it once.
             // A glide asks once, when it comes to rest (see `motion_done`).
-            let candidate = (c.listed || !c.counters.is_empty()) && !gliding;
+            let user_resizing = self.drag.is_some_and(|d| {
+                d.began
+                    && matches!(d.op, DragOp::Resize(_))
+                    && (d.win == win || self.glued.iter().any(|p| p.win == win))
+            });
+            let candidate = (c.listed || !c.counters.is_empty()) && !gliding && !user_resizing;
             if candidate && (resized || !user_moving(self.drag.as_ref(), win)) {
                 self.recheck.insert(win);
             }
-            if c.snap.is_some() && !gliding {
+            if c.is_snapped() && !gliding {
                 self.write_restore(win);
             }
         }
@@ -1008,6 +1158,24 @@ impl Wm {
         let _ = self.x.conn.send_event(false, win, EventMask::STRUCTURE_NOTIFY, ev);
     }
 
+    /// The client drew its first picture: from now on the server may carry its contents along.
+    pub fn client_painted(&mut self, win: Window, watch: u32) -> bool {
+        let Some(c) = self.clients.get_mut(&win).filter(|c| c.unpainted == watch && watch != x11rb::NONE) else {
+            return false;
+        };
+        c.unpainted = x11rb::NONE;
+        let _ = damage::destroy(&self.x.conn, watch);
+        true
+    }
+
+    /// Replace the stale screen copy of a client that never drew by black, before it gets moved.
+    fn blank_unpainted(&mut self, win: Window) {
+        let Some(c) = self.clients.get_mut(&win) else { return };
+        let watch = std::mem::replace(&mut c.unpainted, x11rb::NONE);
+        let _ = damage::destroy(&self.x.conn, watch);
+        fill_black(&self.x.conn, win);
+    }
+
     /// Move / resize on behalf of the client or a pager. Axes owned by maximize or fullscreen are kept.
     pub fn request_geometry(&mut self, win: Window, req: GeomRequest) {
         let Some(c) = self.clients.get(&win) else { return };
@@ -1015,9 +1183,9 @@ impl Wm {
         let gravity = req.gravity.unwrap_or(c.hints.gravity);
         let s = c.state;
         // The user's tools take a window out of its snap zone, the client itself does not.
-        let unsnap = req.constrain && c.snap.is_some() && !s.fullscreen;
+        let unsnap = req.constrain && c.is_snapped() && !s.fullscreen;
         let mut f = if unsnap { Rect { x: c.outer.x, y: c.outer.y, ..c.inner() } } else { c.float };
-        let held = s.fullscreen || (c.snap.is_some() && !unsnap);
+        let held = s.fullscreen || (c.is_snapped() && !unsnap);
         let (free_x, free_y) = (!held && !s.max_h, !held && !s.max_v);
         // While the user drags the window, its own position requests (games that keep re-asserting
         // where they think they are) must not yank it back: the pointer wins.
@@ -1044,6 +1212,7 @@ impl Wm {
             c.float = f;
             if unsnap {
                 c.snap = None;
+                c.tile = None;
                 self.write_restore(win);
             }
         }
@@ -1121,7 +1290,7 @@ impl Wm {
     /// Size and radius the frame of `c` should be rounded with, `None` for the plain rectangle:
     /// no radius set, a client with its own shape, maximized, fullscreen or snapped / tiled.
     pub fn rounding_for(&self, c: &Client) -> Option<(i32, i32, i32)> {
-        let floating = c.snap.is_none() && !c.state.max_h && !c.state.max_v && !c.state.fullscreen && !c.shaped;
+        let floating = !c.is_snapped() && !c.state.max_h && !c.state.max_v && !c.state.fullscreen && !c.shaped;
         let r = self.renderer.metrics.corner_radius_for((c.outer.w, c.outer.h), c.extents, floating);
         (r > 0).then_some((c.outer.w, c.outer.h, r))
     }
@@ -1253,6 +1422,26 @@ impl Wm {
         let old = std::mem::replace(&mut self.hover, now);
         for (w, _) in old.into_iter().chain(now) {
             self.update_title(w);
+        }
+        match now {
+            Some((w, Button::Maximize))
+                if self.conf.edge_snap
+                    && self.conf.snap_layouts_hover
+                    && self.drag.is_none()
+                    && self.pressed.is_none()
+                    && self.clients.get(&w).is_some_and(Client::can_snap) =>
+            {
+                self.flyout_leave_due = None;
+                if self.flyout.as_ref().is_none_or(|f| f.target != w) {
+                    self.max_hover_due = Some((w, Instant::now() + MAX_HOVER_DELAY));
+                }
+            }
+            _ => {
+                self.max_hover_due = None;
+                if self.flyout.as_ref().is_some_and(|f| !f.keyboard_mode) {
+                    self.flyout_leave_due = Some(Instant::now() + FLYOUT_LEAVE_GRACE);
+                }
+            }
         }
     }
 
@@ -1443,12 +1632,14 @@ impl Wm {
 
     pub fn minimize(&mut self, win: Window) {
         if self.clients.get(&win).is_some_and(|c| !c.kind.is_shell() && !c.state.hidden) {
+            self.close_flyout();
             self.set_state(win, |s| s.hidden = true);
         }
     }
 
     pub fn showing_desktop(&mut self, on: bool) {
         if self.showing_desktop != on {
+            self.close_flyout();
             self.showing_desktop = on;
             self.x.set_cardinals(self.x.root, self.x.atoms._NET_SHOWING_DESKTOP, &[u32::from(on)]);
             self.sync_visibility();
@@ -1459,6 +1650,7 @@ impl Wm {
         if d >= self.desktops || d == self.desktop {
             return;
         }
+        self.close_flyout();
         self.desktop = d;
         self.x.set_cardinals(self.x.root, self.x.atoms._NET_CURRENT_DESKTOP, &[d]);
         self.showing_desktop(false);
@@ -1537,6 +1729,12 @@ impl Wm {
         c.state = new;
         if (new.max_h && !old.max_h) || (new.max_v && !old.max_v) {
             c.snap = None;
+            c.tile = None;
+        }
+        if (old.hidden, old.fullscreen, old.max_h, old.max_v) != (new.hidden, new.fullscreen, new.max_h, new.max_v)
+            || self.flyout.as_ref().is_some_and(|f| f.target == win)
+        {
+            self.close_flyout();
         }
         if new.fullscreen {
             // Before anything else: a game must never run through an off-screen pixmap.
@@ -1582,12 +1780,12 @@ impl Wm {
         let Some(c) = self.clients.get(&win) else { return };
         let (conn, a) = (&self.x.conn, &self.x.atoms);
         let words = |r: Rect| [r.x as u32, r.y as u32, r.w as u32, r.h as u32];
-        match c.snap {
-            _ if c.is_normal() => {
-                let _ = conn.delete_property(win, a._NFUA_WM_RESTORE);
-            }
-            Some(_) => self.x.set_cardinals(win, a._NFUA_WM_RESTORE, &[words(c.float), words(c.outer)].concat()),
-            None => self.x.set_cardinals(win, a._NFUA_WM_RESTORE, &words(c.float)),
+        if c.is_normal() {
+            let _ = conn.delete_property(win, a._NFUA_WM_RESTORE);
+        } else if c.is_snapped() {
+            self.x.set_cardinals(win, a._NFUA_WM_RESTORE, &[words(c.float), words(c.outer)].concat());
+        } else {
+            self.x.set_cardinals(win, a._NFUA_WM_RESTORE, &words(c.float));
         }
         match c.snap {
             Some(z) => self.x.set_cardinals(win, a._NFUA_WM_SNAP, &[z.code()]),
@@ -1763,6 +1961,7 @@ impl Wm {
 
     /// Bring a window to the user: right desktop, not minimized, raised, focused.
     pub fn activate(&mut self, win: Window) {
+        self.close_flyout();
         let Some(c) = self.clients.get(&win) else { return };
         let desktop = c.desktop.filter(|_| !c.on_desktop(self.desktop));
         self.showing_desktop(false);
@@ -1774,6 +1973,38 @@ impl Wm {
         }
         self.raise(win);
         self.set_focus(Some(win));
+    }
+
+    fn allows_focus_over_fullscreen(&self, win: Window) -> bool {
+        let Some(c) = self.clients.get(&win) else { return false };
+        if self.focus == Some(win) || c.state.fullscreen || self.is_borderless_fullscreen(c) {
+            return true;
+        }
+        self.ancestors(win).into_iter().any(|a| {
+            self.focus == Some(a)
+                || self.clients.get(&a).is_some_and(|p| p.state.fullscreen || self.is_borderless_fullscreen(p))
+        })
+    }
+
+    /// Handle a client `_NET_ACTIVE_WINDOW` request (`source` = EWMH `d[0]`).
+    /// Prevents focus stealing or virtual-desktop switches during drags or by background apps over
+    /// fullscreen games, setting `_NET_WM_STATE_DEMANDS_ATTENTION` instead.
+    pub fn activate_request(&mut self, win: Window, source: u32) {
+        if !self.clients.contains_key(&win) {
+            return;
+        }
+        if should_block_activate(
+            source,
+            self.drag.is_some(),
+            self.fullscreen_active(),
+            self.allows_focus_over_fullscreen(win),
+        ) {
+            if self.focus != Some(win) {
+                self.set_state(win, |s| s.attention = true);
+            }
+            return;
+        }
+        self.activate(win);
     }
 
     /// Install the click-to-focus grab on every window a click should focus or raise.
@@ -1838,8 +2069,19 @@ impl Wm {
     // Interactive move / resize
     // -----------------------------------------------------------------------------------------
 
+    /// Physical pixel gap between tiled windows from `conf.snap_gap_px`.
+    pub fn snap_gap_px(&self) -> i32 {
+        if self.conf.snap_gap_px <= 0 {
+            0
+        } else {
+            self.renderer.metrics.px(self.conf.snap_gap_px)
+        }
+    }
+
     /// Grab the pointer and start dragging. `button` (1-based) must still be held when given.
-    pub fn begin_drag(&mut self, win: Window, op: DragOp, at: (i32, i32), button: Option<u8>) {
+    pub fn begin_drag(&mut self, win: Window, op: DragOp, at: (i32, i32), button: Option<u8>, mods: u16) {
+        self.close_flyout();
+        self.max_hover_due = None;
         let Some(c) = self.clients.get(&win) else { return };
         let allowed = match op {
             DragOp::Move => may_move(c),
@@ -1877,24 +2119,98 @@ impl Wm {
         }
         // Grabbed mid-flight: it stops right where it is, so the pointer takes it from there.
         let resume = self.stop_motion_for_drag(win);
-        let Some(origin) = self.clients.get(&win).map(|c| c.float) else {
+        let Some((origin, origin_outer, snapped, desktop)) =
+            self.clients.get(&win).map(|c| (c.float, c.outer, c.is_snapped(), c.desktop))
+        else {
             let _ = self.x.conn.ungrab_pointer(CURRENT_TIME);
             return;
         };
+
+        // Detect adjacent snapped neighbors along the dragged border for glued seam resize.
+        // Holding Alt (Mod1 = 1 << 3) temporarily detaches to resize only this window.
+        self.glued.clear();
+        let mut glued_float = None;
+        if let DragOp::Resize(edges) = op {
+            const ALT_MASK: u16 = 1 << 3;
+            if self.conf.snap_resize_adjacent && snapped && (mods & ALT_MASK) == 0 {
+                let here_mon = self.monitor_of(origin_outer);
+                let m = &self.renderer.metrics;
+                let cands: Vec<SeamCandidate> = self
+                    .clients
+                    .values()
+                    .filter(|o| {
+                        o.win != win
+                            && o.shown
+                            && !o.state.hidden
+                            && !o.state.fullscreen
+                            && !o.state.maximized()
+                            && o.can_resize()
+                            && o.is_snapped()
+                            && o.on_desktop(desktop.unwrap_or(self.desktop))
+                            && self.monitor_of(o.outer) == here_mon
+                    })
+                    .map(|o| {
+                        let (mcw, mch) = m.min_client(o.decorated());
+                        let min_cw = o.hints.min.0.max(mcw);
+                        let min_ch = o.hints.min.1.max(mch);
+                        SeamCandidate {
+                            win: o.win,
+                            outer: o.outer,
+                            min_outer: o.extents.outer_size(min_cw, min_ch),
+                            snapped: true,
+                        }
+                    })
+                    .collect();
+                self.glued = organize::find_glued_partners(
+                    win,
+                    origin_outer,
+                    snapped,
+                    edges,
+                    &cands,
+                    self.snap_gap_px(),
+                );
+                if !self.glued.is_empty() {
+                    glued_float = Some(origin);
+                }
+            }
+        }
+
         self.pointer_track.clear();
-        self.drag = Some(Drag { resume, ..Drag::new(win, op, at, origin) });
+        let mut drag = Drag::new(win, op, at, origin);
+        drag.resume = resume;
+        drag.origin_outer = origin_outer;
+        drag.glued_float = glued_float;
+        drag.drag_button = button;
+        drag.resize_pace = self.sync.refresh();
+        self.drag = Some(drag);
     }
 
-    pub fn drag_motion(&mut self, x: i32, y: i32) {
+    /// Record an X11 `MotionNotify` pointer sample before motion coalescing for throw velocity.
+    pub(crate) fn record_drag_motion(&mut self, x: i32, y: i32, time_ms: u32) {
+        if self.physics.enabled() && self.drag.is_some_and(|d| d.op == DragOp::Move) {
+            self.pointer_track.push_x11(x, y, time_ms, Instant::now());
+        }
+    }
+
+    /// Record the X11 `ButtonRelease` server timestamp so release stillness matches the motion stream.
+    pub(crate) fn note_drag_release(&mut self, time_ms: u32) {
+        if self.physics.enabled() && self.drag.is_some_and(|d| d.op == DragOp::Move) {
+            self.pointer_track.note_release_x11(time_ms, Instant::now());
+        }
+    }
+
+    pub fn drag_motion(&mut self, x: i32, y: i32, mods: u16) {
+        const SHIFT_MASK: u16 = 1;
+        const CTRL_MASK: u16 = 1 << 2;
         let Some(mut d) = self.drag else { return };
         let Some(c) = self.clients.get(&d.win) else { return };
-        if d.op == DragOp::Move && self.physics.enabled() {
+        if d.op == DragOp::Move && self.physics.enabled() && !self.pointer_track.used_x11() {
             self.pointer_track.push(x, y, Instant::now());
         }
         let threshold = (4.0 * self.renderer.metrics.scale) as i32;
         if !d.began {
             let hit_stretch_edge = match d.op {
-                DragOp::Resize(e) if (y - d.start.1).abs() >= 1 => {
+                DragOp::Resize(e) if self.glued.is_empty() && (y - d.start.1).abs() >= 1 => {
                     self.resize_stretch_target(c, e, y).is_some()
                 }
                 _ => false,
@@ -1903,8 +2219,8 @@ impl Wm {
                 return;
             }
             d.began = true;
-            if c.state.max_h || c.state.max_v || c.snap.is_some() {
-                let snapped = c.snap.is_some();
+            if self.glued.is_empty() && (c.state.max_h || c.state.max_v || c.is_snapped()) {
+                let snapped = c.is_snapped();
                 let (float, outer, inner) = (c.float, c.outer, c.inner());
                 d.origin = match d.op {
                     DragOp::Move if snapped => {
@@ -1923,12 +2239,55 @@ impl Wm {
                 if let Some(c) = self.clients.get_mut(&d.win) {
                     c.float = origin;
                     c.snap = None;
+                    c.tile = None;
                 }
                 self.set_state(d.win, |s| (s.max_h, s.max_v) = (false, false));
                 self.write_restore(d.win);
             }
             self.drag = Some(d);
         }
+
+        // Glued seam resize: update primary + every adjacent partner in lockstep!
+        if let DragOp::Resize(edges) = d.op {
+            if !self.glued.is_empty() {
+                let (dx, dy) = (x - d.start.0, y - d.start.1);
+                let wa = self.workarea_of(d.origin_outer);
+                let gap = self.snap_gap_px();
+                let m = &self.renderer.metrics;
+                let c = &self.clients[&d.win];
+                let (mcw, mch) = m.min_client(c.decorated());
+                let p_min = c.extents.outer_size(c.hints.min.0.max(mcw), c.hints.min.1.max(mch));
+                let (p_next, partners_next) = organize::solve_glued_resize(
+                    d.origin_outer, p_min, edges, dx, dy, &self.glued, wa,
+                );
+                let now = Instant::now();
+                let apply = d.may_apply(now);
+                let p_tile = TileRect::from_outer(p_next, wa, gap);
+                if let (Some(c), Some(t)) = (self.clients.get_mut(&d.win), p_tile) {
+                    c.snap = t.to_zone();
+                    c.tile = Some(TilePlacement::custom(t, None));
+                }
+                for &(pw, pr) in &partners_next {
+                    if let (Some(pc), Some(pt)) = (self.clients.get_mut(&pw), TileRect::from_outer(pr, wa, gap)) {
+                        pc.snap = pt.to_zone();
+                        pc.tile = Some(TilePlacement::custom(pt, None));
+                    }
+                }
+                if apply {
+                    d.sync_wait = None;
+                    self.drag = Some(d);
+                    self.apply_geometry(d.win, false);
+                    for &(pw, _) in &partners_next {
+                        self.apply_geometry(pw, false);
+                    }
+                    d.sync_wait = self.drag.and_then(|cur| cur.sync_wait);
+                }
+                d.note_geometry(now, apply);
+                self.drag = Some(d);
+                return;
+            }
+        }
+
         let c = &self.clients[&d.win];
         let (dx, dy) = (x - d.start.0, y - d.start.1);
         let m = &self.renderer.metrics;
@@ -1953,13 +2312,56 @@ impl Wm {
             }
             DragOp::Resize(e) => e.apply(d.origin, dx, dy, &c.hints, m.min_client(c.decorated())),
         };
-        let target = match d.op {
-            DragOp::Move => self.snap_target(c, x, y),
-            DragOp::Resize(e) => self.resize_stretch_target(c, e, y),
+        let can_snap = self.conf.edge_snap && c.can_snap();
+        let shift_zones_active =
+            d.op == DragOp::Move && can_snap && self.conf.shift_zones && (mods & SHIFT_MASK) != 0;
+
+        let target = if shift_zones_active {
+            self.top_bar.hide(&self.x.conn);
+            let wa = self.workarea_of(Rect::new(x, y, 1, 1));
+            let preset = self.conf.zone_preset;
+            let gap = self.snap_gap_px();
+            let span_multi = (mods & CTRL_MASK) != 0;
+            self.power_zones
+                .update(
+                    &self.x.conn,
+                    self.x.root,
+                    &mut self.renderer,
+                    PowerZonesInput { wa, preset, gap_px: gap, x, y, span_multi },
+                )
+                .map(|(tile, slot)| Target::Tile(TilePlacement { tile, layout: Some(preset), slot }))
+        } else {
+            if self.power_zones.is_open() {
+                self.power_zones.hide(&self.x.conn);
+            }
+            match d.op {
+                DragOp::Move if can_snap && self.conf.snap_bar => {
+                    let mon = self.monitors.iter().copied().find(|m| m.contains(x, y));
+                    let scale = self.renderer.metrics.scale;
+                    if let Some(monitor) = mon.filter(|&m| organize::top_bar_trigger(x, y, m, scale, self.top_bar.is_open())) {
+                        let hovered = self.top_bar.update(&self.x.conn, self.x.root, &mut self.renderer, monitor, x, y);
+                        hovered.and_then(|(layout, slot)| TilePlacement::from_layout(layout, slot).map(Target::Tile))
+                    } else {
+                        self.top_bar.hide(&self.x.conn);
+                        let c = &self.clients[&d.win];
+                        self.snap_target(c, x, y)
+                    }
+                }
+                DragOp::Move => {
+                    let c = &self.clients[&d.win];
+                    self.snap_target(c, x, y)
+                }
+                DragOp::Resize(e) => {
+                    let c = &self.clients[&d.win];
+                    self.resize_stretch_target(c, e, y)
+                }
+            }
         };
+
+        let c_float = self.clients[&d.win].float;
         // The same geometry again (pointer jitter inside a clamp or the magnet): nothing to send, and
         // the pace is left for the next real change.
-        if next != c.float || d.pending {
+        if next != c_float || d.pending {
             if let Some(c) = self.clients.get_mut(&d.win) {
                 c.float = next;
             }
@@ -1968,15 +2370,31 @@ impl Wm {
             let now = Instant::now();
             let apply = d.may_apply(now);
             if apply {
+                d.sync_wait = None;
+                self.drag = Some(d);
                 self.apply_geometry(d.win, false);
+                d.sync_wait = self.drag.and_then(|cur| cur.sync_wait);
             }
             d.note_geometry(now, apply);
         }
         let old_target = d.target;
         d.target = target;
         self.drag = Some(d);
-        if target != old_target {
+        if shift_zones_active {
+            // PowerZonesOverlay draws its own live frame highlight.
+            self.preview.hide(&self.x.conn);
+        } else if target != old_target {
             self.show_preview(d.win, target, x, y);
+        }
+    }
+
+    /// Re-evaluate Shift/Ctrl drag modifiers immediately on raw key press/release while moving.
+    pub fn refresh_drag_modifiers(&mut self) {
+        if !self.drag.is_some_and(|d| d.op == DragOp::Move && self.conf.shift_zones && self.conf.edge_snap) {
+            return;
+        }
+        if let Some(p) = self.x.conn.query_pointer(self.x.root).ok().and_then(|c| c.reply().ok()) {
+            self.drag_motion(p.root_x.into(), p.root_y.into(), u16::from(p.mask));
         }
     }
 
@@ -1992,7 +2410,7 @@ impl Wm {
     /// Top-edge or bottom-edge resize pushed all the way to the top or bottom of the workarea
     /// triggers vertical full-height stretch (keeping the window's horizontal position and width).
     fn resize_stretch_target(&self, c: &Client, e: ResizeEdges, y: i32) -> Option<Target> {
-        if !self.conf.edge_snap || !c.can_maximize() || !c.is_normal() {
+        if !self.conf.edge_snap || !self.conf.vertical_stretch || !c.can_maximize() || !c.is_normal() {
             return None;
         }
         snap::stretch_at(e, y, self.workarea_of(c.outer), self.renderer.metrics.scale)
@@ -2003,9 +2421,17 @@ impl Wm {
             return self.preview.hide(&self.x.conn);
         };
         let wa = self.workarea_of(Rect::new(x, y, 1, 1));
+        let gap = self.snap_gap_px();
         let r = match target {
             Target::Maximize => wa,
-            Target::Zone(z) => z.fit(wa, &c.hints, c.extents),
+            Target::Zone(z) => {
+                if gap > 0 {
+                    TileRect::from_zone(z).fit(wa, gap, &c.hints, c.extents)
+                } else {
+                    z.fit(wa, &c.hints, c.extents)
+                }
+            }
+            Target::Tile(tp) => tp.tile.fit(wa, gap, &c.hints, c.extents),
             Target::VerticalStretch => {
                 let wa = self.workarea_of(c.outer);
                 Rect::new(c.outer.x, wa.y, c.outer.w, wa.h)
@@ -2023,9 +2449,20 @@ impl Wm {
         self.preview.show(&self.x.conn, self.x.root, r, self.renderer.metrics.scale, accent);
     }
 
-    /// How long the main loop may sleep before a held-back move or resize is due.
+    /// Exact duration the main loop may sleep before a held-back move or resize is due.
+    pub fn next_drag_wait(&self) -> Option<Duration> {
+        self.drag.and_then(|d| d.wait(Instant::now()))
+    }
+
+    /// How long the main loop may sleep (rounded up to ms) before a held-back move or resize is due.
     pub fn next_drag_wait_ms(&self) -> Option<i32> {
         self.drag.and_then(|d| d.wait_ms(Instant::now()))
+    }
+
+    /// Whether a held-back drag geometry is currently ready to flush.
+    pub fn drag_flush_due_now(&self) -> bool {
+        let now = Instant::now();
+        self.drag.is_some_and(|d| d.pending && d.may_apply(now))
     }
 
     /// Send the held-back move or resize once its pace is over, so the window lands exactly under
@@ -2034,9 +2471,15 @@ impl Wm {
         let Some(mut d) = self.drag else { return };
         let now = Instant::now();
         if d.pending && d.may_apply(now) {
+            d.sync_wait = None;
+            self.drag = Some(d);
             self.apply_geometry(d.win, false);
+            for p in self.glued.clone() {
+                self.apply_geometry(p.win, false);
+            }
             // The poll timeout fired with no event behind it: nothing else flushes this request.
             let _ = self.x.conn.flush();
+            d.sync_wait = self.drag.and_then(|cur| cur.sync_wait);
             d.note_geometry(now, true);
             self.drag = Some(d);
         }
@@ -2047,7 +2490,13 @@ impl Wm {
     pub fn commit_pending_drag(&mut self) {
         let Some(mut d) = self.drag.filter(|d| d.pending) else { return };
         let now = Instant::now();
+        d.sync_wait = None;
+        self.drag = Some(d);
         self.apply_geometry(d.win, false);
+        for p in self.glued.clone() {
+            self.apply_geometry(p.win, false);
+        }
+        d.sync_wait = self.drag.and_then(|cur| cur.sync_wait);
         d.note_geometry(now, true);
         self.drag = Some(d);
         let _ = self.x.conn.flush();
@@ -2058,13 +2507,24 @@ impl Wm {
     pub fn end_drag(&mut self) {
         if let Some(d) = self.drag.filter(|d| d.pending) {
             self.apply_geometry(d.win, false);
+            for p in self.glued.clone() {
+                self.apply_geometry(p.win, false);
+            }
         }
         if let Some(d) = self.drag.take() {
             self.preview.hide(&self.x.conn);
+            self.top_bar.hide(&self.x.conn);
+            self.power_zones.hide(&self.x.conn);
+            let glued = std::mem::take(&mut self.glued);
             let _ = self.x.conn.ungrab_pointer(CURRENT_TIME);
             // Skipped on every move tick: whether the window now covers a monitor, once.
             if self.clients.get(&d.win).is_some_and(|c| c.listed || !c.counters.is_empty()) {
                 self.recheck.insert(d.win);
+            }
+            for p in glued {
+                if self.clients.get(&p.win).is_some_and(|c| c.listed || !c.counters.is_empty()) {
+                    self.recheck.insert(p.win);
+                }
             }
         }
     }
@@ -2072,10 +2532,11 @@ impl Wm {
     /// The button was released: stop dragging and fill the snap zone under the pointer, if any.
     pub fn finish_drag(&mut self, x: i32, y: i32) {
         let drag = self.drag;
+        let was_glued = !self.glued.is_empty();
         // Measured before anything else moves: how fast the pointer went as the button came up.
         let velocity = drag
             .filter(|d| d.op == DragOp::Move && self.physics.enabled())
-            .map_or((0.0, 0.0), |_| self.pointer_track.velocity(Instant::now()));
+            .map_or((0.0, 0.0), |_| self.pointer_track.release_velocity(Instant::now()));
         self.pointer_track.clear();
         self.end_drag();
         let Some(d) = drag else { return };
@@ -2086,6 +2547,16 @@ impl Wm {
                     c.float = float;
                 }
                 self.with_motion(None, |wm| wm.apply_geometry(d.win, false));
+            }
+            return;
+        }
+        if was_glued {
+            // Keep pre-snap floating restore geometry intact after glued seam resize.
+            if let Some(orig_float) = d.glued_float {
+                if let Some(c) = self.clients.get_mut(&d.win) {
+                    c.float = orig_float;
+                }
+                self.write_restore(d.win);
             }
             return;
         }
@@ -2104,6 +2575,7 @@ impl Wm {
         let throw = physics::is_throw(velocity).then_some(velocity);
         self.with_motion(throw, |wm| match target {
             Target::Zone(z) => wm.snap_to(d.win, z, monitor),
+            Target::Tile(tp) => wm.snap_tile(d.win, tp, monitor, true),
             Target::Maximize => {
                 wm.move_float(d.win, monitor);
                 wm.set_state(d.win, |s| (s.max_h, s.max_v) = (true, true));
@@ -2119,7 +2591,7 @@ impl Wm {
     /// bounce. It always comes to rest fully inside the workarea (when it fits); `off` stays put.
     fn glide(&mut self, win: Window, velocity: (f64, f64)) {
         let Some(c) = self.clients.get(&win).filter(|c| self.may_glide(c)) else { return };
-        if c.snap.is_some() || c.state.maximized() {
+        if c.is_snapped() || c.state.maximized() {
             return;
         }
         let area = self.workarea_of(c.outer);
@@ -2131,7 +2603,7 @@ impl Wm {
     }
 
     // -----------------------------------------------------------------------------------------
-    // Snapping and window keys
+    // Snapping, organizing layouts, Snap Assist and window keys
     // -----------------------------------------------------------------------------------------
 
     /// Move the floating geometry to `monitor`, keeping its place relative to the monitor corner.
@@ -2152,23 +2624,91 @@ impl Wm {
         }
     }
 
-    /// Fill `zone` of `monitor`, remembering the floating geometry.
+    /// Fill `zone` of `monitor`, remembering the floating geometry and notifying Snap Assist.
     pub fn snap_to(&mut self, win: Window, zone: Zone, monitor: usize) {
-        self.with_motion(None, |wm| wm.snap_to_now(win, zone, monitor));
+        self.snap_tile(win, TilePlacement::from_zone(zone), monitor, true);
     }
 
-    fn snap_to_now(&mut self, win: Window, zone: Zone, monitor: usize) {
+    /// Fill an arbitrary layout `placement` on `monitor`, remembering the floating geometry.
+    pub fn snap_tile(&mut self, win: Window, placement: TilePlacement, monitor: usize, offer_assist: bool) {
+        self.with_motion(None, |wm| wm.snap_tile_now(win, placement, monitor, offer_assist));
+    }
+
+    fn snap_tile_now(&mut self, win: Window, placement: TilePlacement, monitor: usize, offer_assist: bool) {
         if !self.clients.get(&win).is_some_and(Client::can_snap) {
             return;
         }
         self.remember(win);
         self.move_float(win, monitor);
         if let Some(c) = self.clients.get_mut(&win) {
-            c.snap = Some(zone);
+            c.snap = placement.tile.to_zone();
+            c.tile = Some(placement);
         }
         self.set_state(win, |s| (s.max_h, s.max_v) = (false, false));
         self.apply_geometry(win, false);
         self.write_restore(win);
+        if offer_assist {
+            self.fire_snap_assist(win, placement, monitor);
+        }
+    }
+
+    /// Handle `_NFUA_WM_SNAP_RECT` from Snap Assist (`nfua-alttab`): snap `win` natively into the
+    /// offered fractional tile so it preserves `float`, joins glued seams, and glides if enabled.
+    pub fn on_snap_rect_message(&mut self, win: Window, d: &[u32; 5]) {
+        let Some(c) = self.clients.get(&win).filter(|c| c.can_snap()) else { return };
+        let tile = TileRect::new(d[0] as u16, d[1] as u16, d[2] as u16, d[3] as u16);
+        if !tile.is_valid() {
+            return;
+        }
+        let packed = d[4];
+        let layout = LayoutId::from_code((packed >> 8) & 0xff);
+        let slot_raw = (packed & 0xff) as usize;
+        let slot = (slot_raw < 255).then_some(slot_raw);
+        let chain = (packed & (1 << 16)) != 0;
+        let mon_idx = ((packed >> 17) & 0x1f) as usize;
+        let monitor = if mon_idx < self.monitors.len() && (packed & (1 << 22)) != 0 {
+            mon_idx
+        } else {
+            self.monitor_of(c.outer)
+        };
+        if c.state.hidden {
+            self.set_state(win, |s| s.hidden = false);
+        }
+        self.activate(win);
+        let placement = TilePlacement { tile, layout, slot };
+        self.snap_tile(win, placement, monitor, chain);
+    }
+
+    /// Ask `nfua-alttab` to open Snap Assist inside the next unoccupied sibling slot on `monitor`.
+    fn fire_snap_assist(&self, win: Window, placed: TilePlacement, monitor: usize) {
+        if !self.conf.snap_assist {
+            return;
+        }
+        let Some(mon_rect) = self.monitors.get(monitor).copied() else { return };
+        let wa = self.workarea_in(mon_rect);
+        let gap = self.snap_gap_px();
+        let desktop = self.clients.get(&win).and_then(|c| c.desktop).unwrap_or(self.desktop);
+        let mut occupied = Vec::new();
+        let mut has_other_candidate = false;
+        for o in self.clients.values() {
+            if o.win == win || !o.kind.framed() || o.state.skip_taskbar {
+                continue;
+            }
+            if o.shown && !o.state.hidden && o.on_desktop(desktop) {
+                has_other_candidate = true;
+                if self.monitor_of(o.outer) == monitor {
+                    occupied.push(o.outer);
+                }
+            }
+        }
+        if !has_other_candidate {
+            return;
+        }
+        if let Some((next_tile, next_rect, next_layout, next_slot)) =
+            organize::next_free_slot(placed, wa, gap, &occupied)
+        {
+            let _ = organize::notify_snap_assist(win, next_rect, next_tile, next_layout, next_slot);
+        }
     }
 
     /// Back to the floating geometry from maximized or snapped.
@@ -2179,10 +2719,212 @@ impl Wm {
     fn restore_now(&mut self, win: Window) {
         if let Some(c) = self.clients.get_mut(&win).filter(|c| !c.state.fullscreen) {
             c.snap = None;
+            c.tile = None;
             self.set_state(win, |s| (s.max_h, s.max_v) = (false, false));
             self.apply_geometry(win, false);
             self.write_restore(win);
         }
+    }
+
+    /// Open the Snap Layouts Flyout for `win`. When `keyboard_mode` is true (`Super+Z`), grab the
+    /// keyboard so arrows / Tab / 1..6 / Enter / Esc work without touching the mouse.
+    pub fn open_flyout(&mut self, win: Window, keyboard_mode: bool) {
+        self.close_flyout();
+        self.max_hover_due = None;
+        self.flyout_leave_due = None;
+        let Some(c) = self.clients.get(&win).filter(|c| c.can_snap() && c.shown && !c.state.hidden) else {
+            return;
+        };
+        let wa = self.workarea_of(c.outer);
+        let anchor = if c.decorated() && c.extents.top > 0 {
+            let m = &self.renderer.metrics;
+            let bx = match m.side {
+                frame::ButtonSide::Right => c.outer.right() - m.button_w * 2 + m.button_w / 2,
+                frame::ButtonSide::Left => c.outer.x + m.button_w * 2,
+            };
+            (bx, c.outer.y + c.extents.top)
+        } else {
+            // Frameless CSD window (e.g. web browser / IDE): anchor near its top-right corner.
+            (c.outer.right() - self.renderer.metrics.px(48), c.outer.y + self.renderer.metrics.px(36))
+        };
+        let Some(fly) = LayoutFlyout::open(
+            &self.x.conn,
+            self.x.root,
+            &mut self.renderer,
+            win,
+            anchor,
+            wa,
+            keyboard_mode,
+        ) else {
+            return;
+        };
+        if keyboard_mode {
+            let _ = self.x.conn.grab_keyboard(
+                false,
+                self.x.root,
+                CURRENT_TIME,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+            );
+            // Also grab pointer (`owner_events = true`) so clicking any window outside the flyout
+            // cleanly dismisses it and releases the keyboard grab.
+            let mask = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
+            let _ = self.x.conn.grab_pointer(
+                true,
+                self.x.root,
+                mask,
+                GrabMode::ASYNC,
+                GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                CURRENT_TIME,
+            );
+        }
+        let initial_hover = fly.hovered;
+        self.flyout = Some(fly);
+        if let Some((layout, slot)) = initial_hover {
+            self.preview_flyout_slot(win, layout, slot);
+        }
+    }
+
+    pub fn close_flyout(&mut self) {
+        self.flyout_leave_due = None;
+        if let Some(fly) = self.flyout.take() {
+            if fly.keyboard_mode {
+                let _ = self.x.conn.ungrab_keyboard(CURRENT_TIME);
+                if self.drag.is_none() {
+                    let _ = self.x.conn.ungrab_pointer(CURRENT_TIME);
+                }
+            }
+            fly.destroy(&self.x.conn);
+            if self.drag.is_none() {
+                self.preview.hide(&self.x.conn);
+            }
+        }
+    }
+
+    fn preview_flyout_slot(&mut self, target_win: Window, layout: LayoutId, slot: usize) {
+        let Some(tp) = TilePlacement::from_layout(layout, slot) else { return };
+        let Some(c) = self.clients.get(&target_win) else { return };
+        let wa = self.workarea_of(c.outer);
+        let r = tp.tile.fit(wa, self.snap_gap_px(), &c.hints, c.extents);
+        let rgb = theme::hex_to_rgb(&theme::current_theme().accent);
+        let accent = frame::pixel(rgb.unwrap_or(self.renderer.palette.border_active));
+        self.preview.show(&self.x.conn, self.x.root, r, self.renderer.metrics.scale, accent);
+        // Keep the Flyout stacked cleanly above the full-screen Preview outline.
+        if let Some(fly) = self.flyout.as_ref() {
+            let _ = self
+                .x
+                .conn
+                .configure_window(fly.win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        }
+    }
+
+    pub fn flyout_motion(&mut self, root_x: i32, root_y: i32) {
+        self.flyout_leave_due = None;
+        let (target_win, changed, hovered) = {
+            let Some(fly) = self.flyout.as_mut() else { return };
+            let ch = fly.set_hover(&self.x.conn, &mut self.renderer, root_x, root_y);
+            (fly.target, ch, fly.hovered)
+        };
+        if changed {
+            match hovered {
+                Some((layout, slot)) => self.preview_flyout_slot(target_win, layout, slot),
+                None => self.preview.hide(&self.x.conn),
+            }
+        }
+    }
+
+    pub fn flyout_click(&mut self, root_x: i32, root_y: i32) {
+        let picked = self.flyout.as_ref().and_then(|f| f.geom.hit(root_x, root_y).map(|p| (f.target, p)));
+        self.close_flyout();
+        if let Some((target_win, (layout, slot))) = picked {
+            self.apply_flyout_pick(target_win, layout, slot);
+        }
+    }
+
+    pub fn flyout_leave(&mut self) {
+        if self.flyout.as_ref().is_some_and(|f| !f.keyboard_mode) {
+            self.flyout_leave_due = Some(Instant::now() + FLYOUT_LEAVE_GRACE);
+        }
+    }
+
+    pub fn flyout_enter(&mut self) {
+        self.flyout_leave_due = None;
+    }
+
+    /// Handle a KeyPress while the `Super+Z` Snap Layouts Flyout is open. Returns true if consumed.
+    pub fn flyout_key(&mut self, keycode: u8) -> bool {
+        if self.flyout.is_none() {
+            return false;
+        }
+        let map = nfua_common_rs::shm_surface::PhysicalKeys::from_connection(&self.x.conn);
+        let is = |sym: u32| map.code_for_keysym(sym) == Some(keycode);
+        const XK_ESCAPE: u32 = 0xff1b;
+        const XK_RETURN: u32 = 0xff0d;
+        const XK_KP_ENTER: u32 = 0xff8d;
+        const XK_TAB: u32 = 0xff09;
+        const XK_LEFT: u32 = 0xff51;
+        const XK_UP: u32 = 0xff52;
+        const XK_RIGHT: u32 = 0xff53;
+        const XK_DOWN: u32 = 0xff54;
+
+        if is(XK_ESCAPE) {
+            self.close_flyout();
+            return true;
+        }
+        if is(XK_RETURN) || is(XK_KP_ENTER) {
+            let picked = self.flyout.as_ref().and_then(|f| f.hovered.map(|p| (f.target, p)));
+            self.close_flyout();
+            if let Some((target_win, (layout, slot))) = picked {
+                self.apply_flyout_pick(target_win, layout, slot);
+            }
+            return true;
+        }
+        let delta = if is(XK_RIGHT) || is(XK_TAB) {
+            Some(1)
+        } else if is(XK_LEFT) {
+            Some(-1)
+        } else if is(XK_DOWN) {
+            Some(3)
+        } else if is(XK_UP) {
+            Some(-3)
+        } else {
+            None
+        };
+        if let Some(d) = delta {
+            let (target_win, hovered) = {
+                let Some(fly) = self.flyout.as_mut() else { return true };
+                fly.step_keyboard(&self.x.conn, &mut self.renderer, d);
+                (fly.target, fly.hovered)
+            };
+            if let Some((layout, slot)) = hovered {
+                self.preview_flyout_slot(target_win, layout, slot);
+            }
+            return true;
+        }
+        // Digits 1..=6 jump straight to layout card 1..6 (pressing again cycles its slots).
+        for idx in 0..6u32 {
+            if is(0x31 + idx) {
+                let (target_win, hovered) = {
+                    let Some(fly) = self.flyout.as_mut() else { return true };
+                    fly.jump_layout(&self.x.conn, &mut self.renderer, idx as usize);
+                    (fly.target, fly.hovered)
+                };
+                if let Some((layout, slot)) = hovered {
+                    self.preview_flyout_slot(target_win, layout, slot);
+                }
+                return true;
+            }
+        }
+        true
+    }
+
+    fn apply_flyout_pick(&mut self, win: Window, layout: LayoutId, slot: usize) {
+        let Some(tp) = TilePlacement::from_layout(layout, slot) else { return };
+        let Some(monitor) = self.clients.get(&win).map(|c| self.monitor_of(c.outer)) else { return };
+        self.activate(win);
+        self.snap_tile(win, tp, monitor, true);
     }
 
     fn snap_key(&mut self, win: Window, dir: Dir) {
@@ -2256,6 +2998,13 @@ impl Wm {
             // The desktop, the taskbar or nothing has the keyboard: ask how to leave instead.
             (Action::Close, None) => self.open_shutdown_dialog(),
             (Action::Snap(dir), Some(w)) => self.snap_key(w, dir),
+            (Action::SnapLayouts, Some(w)) => {
+                if self.flyout.is_some() {
+                    self.close_flyout();
+                } else {
+                    self.open_flyout(w, true);
+                }
+            }
             (Action::MoveMonitor(delta), Some(w)) => self.move_to_monitor(w, delta),
             (Action::Menu, Some(w)) => {
                 let r = self.clients[&w].inner();
@@ -2315,7 +3064,7 @@ impl Wm {
     pub fn update_grip(&mut self, win: Window) {
         let ring = |c: &Client| self.renderer.metrics.ring_rect(c.outer);
         let Some(c) = self.clients.get(&win) else { return };
-        let want = wants_grip(c).then(|| ring(c));
+        let want = wants_grip_on(c, &self.monitors).then(|| ring(c));
         if want == c.grip_at {
             return;
         }
@@ -2365,8 +3114,20 @@ impl Wm {
         }
     }
 
+    /// Clear an active resize sync wait when the client's sync counter or protocol changes.
+    pub fn clear_resize_sync(&mut self, win: Window) {
+        if let Some(d) = self.drag.as_mut().filter(|d| d.sync_wait.is_some_and(|w| w.win == win)) {
+            d.sync_wait = None;
+        }
+    }
+
     /// A frame counter moved: show the finished frame or let it settle, then decide when the client may go on.
     pub fn counter_moved(&mut self, win: Window, value: i64, now: Instant) {
+        if let Some(d) = self.drag.as_mut() {
+            if d.sync_wait.is_some_and(|w| w.satisfied_by(win, value)) {
+                d.sync_wait = None;
+            }
+        }
         let redirect = self.clients.get_mut(&win).and_then(|c| c.redirect.as_mut());
         let redirected = redirect.is_some();
         let shown_by = redirect.and_then(|r| {
@@ -2474,14 +3235,32 @@ impl Wm {
         }
     }
 
-    /// Tell a redirected client about the coming resize, so its old frame stays until the new one is
-    /// complete.
+    /// Tell a sync-capable client about the coming resize so it synchronizes its next rendered
+    /// frame with the new size (and, during interactive resize, paces the next configure until the
+    /// client acknowledges or `RESIZE_SYNC_TIMEOUT` elapses).
     fn announce_resize(&mut self, win: Window) {
-        let Some(c) = self.clients.get_mut(&win).filter(|c| c.protocols.sync) else { return };
-        let Some((v, ext)) = c.redirect.as_mut().and_then(|r| r.resize_request(Instant::now())) else { return };
+        let now = Instant::now();
+        let Some((v, ext)) = (|| -> Option<(i64, bool)> {
+            let c = self.clients.get_mut(&win).filter(|c| c.protocols.sync && c.shown && c.client_mapped)?;
+            if let Some(r) = c.redirect.as_mut().filter(|r| r.follows_sync()) {
+                let req = r.resize_request(now)?;
+                self.sync.note_sync_request(win, req.0, now);
+                Some(req)
+            } else {
+                self.sync.resize_request(win, now, RESIZE_SYNC_TIMEOUT)
+            }
+        })() else {
+            return;
+        };
         let time = self.server_time();
         let data = [v as u32, (v >> 32) as u32, u32::from(ext)];
         self.send_protocol(win, self.x.atoms._NET_WM_SYNC_REQUEST, time, data);
+        if let Some(d) = self.drag.as_mut() {
+            let matches_drag = d.win == win || (d.sync_wait.is_none() && self.glued.iter().any(|p| p.win == win));
+            if matches!(d.op, DragOp::Resize(_)) && matches_drag {
+                d.sync_wait = Some(SyncWait { win, target: v, extended: ext, sent_at: now });
+            }
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2501,6 +3280,24 @@ impl Wm {
         }
     }
 
+    /// Keep the scratch MIT-SHM surface warm while drags, glides, or UI overlays are active, and
+    /// arm/bump the 2 s idle release grace timer.
+    pub fn sync_shm_idle(&mut self, now: Instant, saw_activity: bool) {
+        if !self.renderer.is_shm_allocated() {
+            self.shm_idle_at = None;
+            return;
+        }
+        let active = self.drag.is_some()
+            || self.physics.is_active()
+            || self.flyout.is_some()
+            || self.max_hover_due.is_some();
+        if active || saw_activity {
+            self.shm_idle_at = Some(now + SHM_IDLE_GRACE);
+        } else {
+            self.shm_idle_at.get_or_insert(now + SHM_IDLE_GRACE);
+        }
+    }
+
     /// When [`Self::tick`] has something to do next.
     pub fn next_deadline(&self) -> Option<Instant> {
         let of_client = |c: &Client| {
@@ -2514,6 +3311,9 @@ impl Wm {
             .chain(self.memory.due())
             .chain(self.sync.due())
             .chain(self.app_starting_until)
+            .chain(self.max_hover_due.map(|(_, t)| t))
+            .chain(self.flyout_leave_due)
+            .chain(self.shm_idle_at)
             .chain(self.physics.next_frame())
             .min()
     }
@@ -2526,6 +3326,17 @@ impl Wm {
     pub fn tick(&mut self, now: Instant) {
         if self.app_starting_until.is_some_and(|u| u <= now) {
             self.clear_app_starting();
+        }
+        if let Some((w, due)) = self.max_hover_due {
+            if due <= now {
+                self.max_hover_due = None;
+                if self.hover == Some((w, Button::Maximize)) && self.drag.is_none() && self.pressed.is_none() {
+                    self.open_flyout(w, false);
+                }
+            }
+        }
+        if self.flyout_leave_due.is_some_and(|due| due <= now) {
+            self.close_flyout();
         }
         if self.physics.next_frame().is_some_and(|t| t <= now) {
             self.motion_tick(now);
@@ -2547,6 +3358,17 @@ impl Wm {
         }
         self.hung_dialogs.reap();
         self.memory.save_if_due(now);
+        if self.shm_idle_at.is_some_and(|due| due <= now)
+            && self.drag.is_none()
+            && !self.physics.is_active()
+            && self.flyout.is_none()
+            && self.max_hover_due.is_none()
+        {
+            self.renderer.idle(&self.x.conn);
+            self.shm_idle_at = None;
+        } else {
+            self.sync_shm_idle(now, self.physics.is_active());
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2583,6 +3405,10 @@ impl Wm {
     fn motion_frame(&mut self, win: Window, goal: Rect) -> Option<Rect> {
         let c = self.clients.get(&win)?;
         let may = self.may_glide(c);
+        let from = c.outer;
+        let area = self.workarea_of(goal);
+        let throw = self.throw.take();
+        let want_bounds = motion_bounds_for(self.physics.mode(), throw.is_some(), goal, area);
         if self.physics.contains(win) {
             if !may {
                 self.physics.cancel(win);
@@ -2593,19 +3419,22 @@ impl Wm {
                 self.physics.place(win, goal);
                 return None;
             }
-            self.physics.retarget(win, goal);
+            if let Some(v) = throw {
+                self.physics.animate(win, from, goal, Some(v), Instant::now());
+            } else {
+                self.physics.retarget(win, goal);
+            }
+            self.physics.set_bounds(win, want_bounds);
             return self.physics.current(win);
         }
-        let from = c.outer;
         if !self.motion || !may || from.w <= 0 || from.h <= 0 || from == goal {
             return None;
         }
-        if !self.physics.animate(win, from, goal, self.throw.take(), Instant::now()) {
+        if !self.physics.animate(win, from, goal, throw, Instant::now()) {
             return None;
         }
-        // Soft bounce instead of a frame that swings past the screen edge.
-        let area = self.workarea_of(goal);
-        self.physics.set_bounds(win, Some(area));
+        // Soft bounce only on throws or Elastic transitions whose target lies inside `area`.
+        self.physics.set_bounds(win, want_bounds);
         self.physics.current(win)
     }
 
@@ -2640,23 +3469,25 @@ impl Wm {
         if c.listed || !c.counters.is_empty() {
             self.recheck.insert(win);
         }
-        if c.snap.is_some() {
+        if c.is_snapped() {
             self.write_restore(win);
         }
     }
 
-    /// Stop a glide because the user grabbed the window: a floating window stays exactly where it is
-    /// shown (its floating geometry becomes that frame). Returns the floating geometry from before.
+    /// Stop a glide because the user grabbed the window: a floating window stays where it is shown
+    /// (its floating geometry becomes that frame), while a snapped or maximized window holds in
+    /// place at `at` without teleporting to the final target until dragged or released. Returns the
+    /// floating geometry from before.
     fn stop_motion_for_drag(&mut self, win: Window) -> Option<Rect> {
         let at = self.physics.cancel(win)?;
         self.show_appearance(win, Appearance::SHOWN);
         let c = self.clients.get_mut(&win)?;
         let before = c.float;
-        if c.snap.is_none() && !c.state.maximized() {
+        if !c.is_snapped() && !c.state.maximized() {
             let (w, h) = c.extents.inner_size(at.w, at.h);
             c.float = Rect::new(at.x, at.y, w.max(1), h.max(1));
+            self.apply_geometry(win, false);
         }
-        self.apply_geometry(win, false);
         Some(before)
     }
 
@@ -2686,6 +3517,9 @@ impl Wm {
         if old.titlebar_height != self.conf.titlebar_height {
             let scale = self.renderer.metrics.scale;
             self.renderer.set_metrics(self.metrics_at(scale));
+            self.refit_all();
+        }
+        if old.snap_gap_px != self.conf.snap_gap_px {
             self.refit_all();
         }
         self.apply_inputs(
@@ -2726,7 +3560,9 @@ impl Wm {
     pub fn apply_look(&mut self, look: FrameLook) -> bool {
         let changed = look != self.look;
         self.look = look;
-        self.set_physics(look.window_physics);
+        let effective = effective_physics_mode(look.window_physics, reduce_motion_enabled());
+        let physics_changed = effective != self.physics.mode();
+        self.set_physics(effective);
         let metrics = self.metrics_at(self.renderer.metrics.scale);
         if metrics != self.renderer.metrics {
             self.renderer.set_metrics(metrics);
@@ -2739,7 +3575,7 @@ impl Wm {
         for w in self.list.clone() {
             self.update_shape(w);
         }
-        changed
+        changed || physics_changed
     }
 
     /// The display scale changed: new decoration sizes, icons and cursors.
@@ -2829,6 +3665,25 @@ pub fn covers_monitor_on(c: &Client, monitors: &[Rect]) -> bool {
 
 /// Undecorated normal window that fills a whole monitor: a borderless fullscreen game without
 /// `_NET_WM_STATE_FULLSCREEN`. A smaller undecorated window (windowed borderless) is never one.
+/// A mapped client that never drew shows nothing but the stale screen it was mapped over (no
+/// background of its own: games, GL / Vulkan surfaces). The server copies a window's contents along
+/// with every move, so moving it on screen — e.g. one title bar up when it drops its decorations or
+/// goes fullscreen right after the map — would show the whole desktop under it jumped by that much,
+/// with a ghost band of the old picture where it grew. Drawn windows and pure resizes in place are fine.
+fn stale_pixels_would_move(c: &Client, from: (i32, i32), to: (i32, i32)) -> bool {
+    c.unpainted != x11rb::NONE && c.shown && c.client_mapped && c.redirect.is_none() && from != to
+}
+
+/// Paint the whole of `win` black, as its first frame would. Same as a black background pixel.
+fn fill_black(conn: &impl x11rb::connection::Connection, win: Window) {
+    let Ok(gc) = conn.generate_id() else { return };
+    if conn.create_gc(gc, win, &CreateGCAux::new().foreground(0).graphics_exposures(0)).is_ok() {
+        let all = Rectangle { x: 0, y: 0, width: u16::MAX, height: u16::MAX };
+        let _ = conn.poly_fill_rectangle(win, gc, &[all]);
+        let _ = conn.free_gc(gc);
+    }
+}
+
 pub fn is_borderless_fullscreen_on(c: &Client, monitors: &[Rect]) -> bool {
     !c.kind.is_shell() && c.kind == WinType::Normal && !c.state.hidden && covers_monitor_on(c, monitors)
 }
@@ -2954,6 +3809,46 @@ pub fn wants_grip(c: &Client) -> bool {
         && !c.shaped
 }
 
+/// Whether `c` gets the invisible resize ring around its frame, also excluding borderless-fullscreen
+/// windows covering a monitor so the ring never bleeds onto an adjacent monitor.
+pub fn wants_grip_on(c: &Client, monitors: &[Rect]) -> bool {
+    wants_grip(c) && !is_borderless_fullscreen_on(c, monitors)
+}
+
+/// Effective [`PhysicsMode`] after honoring `a11y.json`'s `reduce_motion` toggle.
+pub fn effective_physics_mode(configured: PhysicsMode, reduce_motion: bool) -> PhysicsMode {
+    if reduce_motion { PhysicsMode::Off } else { configured }
+}
+
+/// Edge-bounce bounds for a gliding frame: only applied for pointer throws or `Elastic` mode,
+/// and only when `goal` fits completely inside `area` (never trapping off-screen restores).
+pub fn motion_bounds_for(mode: PhysicsMode, has_throw: bool, goal: Rect, area: Rect) -> Option<Rect> {
+    let goal_in_area = goal.x >= area.x
+        && goal.y >= area.y
+        && goal.right() <= area.right()
+        && goal.bottom() <= area.bottom();
+    ((has_throw || mode == PhysicsMode::Elastic) && goal_in_area).then_some(area)
+}
+
+/// Pure rule deciding whether `_NET_ACTIVE_WINDOW` must be demoted to urgency attention instead of
+/// stealing focus or switching virtual desktops.
+pub fn should_block_activate(
+    source: u32,
+    drag_active: bool,
+    fullscreen_active: bool,
+    allowed_over_fullscreen: bool,
+) -> bool {
+    drag_active || (source != 2 && fullscreen_active && !allowed_over_fullscreen)
+}
+
+fn reduce_motion_enabled() -> bool {
+    if cfg!(test) {
+        false
+    } else {
+        nfua_common_rs::a11y::load_from(&nfua_common_rs::a11y::a11y_file()).reduce_motion
+    }
+}
+
 /// Diagnostics on stderr when `NFUA_WM_DEBUG` is set.
 pub fn debug(msg: &str) {
     if std::env::var_os("NFUA_WM_DEBUG").is_some() {
@@ -2988,6 +3883,7 @@ mod tests {
             strut: None,
             float: Rect::default(),
             snap: None,
+            tile: None,
             outer: Rect::default(),
             extents: Extents::NONE,
             orig_border: 0,
@@ -3004,6 +3900,7 @@ mod tests {
             life: Life::Fine,
             painted: None,
             rounding: Rounding::default(),
+            unpainted: x11rb::NONE,
         }
     }
 
@@ -3341,7 +4238,7 @@ mod tests {
     #[test]
     fn main_loop_sleeps_no_longer_than_the_held_back_drag() {
         let src = include_str!("lib.rs");
-        assert!(src.contains("wm.next_drag_wait_ms()"), "poll timeout follows the drag pace");
+        assert!(src.contains("wm.next_drag_wait()"), "poll timeout follows the drag pace");
         assert!(src.contains("wm.flush_pending_drag()"), "held-back geometry goes out after the events");
         let body = include_str!("wm.rs");
         let body = body.split("pub fn flush_pending_drag(&mut self) {").nth(1).unwrap();
@@ -3398,7 +4295,7 @@ mod tests {
         for sync in [".reply()", "query_pointer", "get_geometry", "get_property", "current_theme"] {
             assert!(!body.contains(sync), "{sync} in apply_geometry");
         }
-        let motion = src.split("pub fn drag_motion(&mut self, x: i32, y: i32) {").nth(1).unwrap();
+        let motion = src.split("pub fn drag_motion(&mut self, x: i32, y: i32, mods: u16) {").nth(1).unwrap();
         let motion = &motion[..motion.find("\n    }\n").unwrap()];
         for slow in ["collect()", ".reply()", "current_theme", "Vec::new"] {
             assert!(!motion.contains(slow), "{slow} in drag_motion");
@@ -3477,5 +4374,124 @@ mod tests {
         let clients = HashMap::from([(1, browser), (2, settings), (3, dialog_for(3, 2))]);
         assert_eq!(transient_ancestors(&clients, 3), [2, 1]);
         assert_eq!(hidden_ancestors(&clients, 3), [2, 1]);
+    }
+
+    #[test]
+    fn only_a_shown_never_drawn_window_moving_on_screen_is_blanked() {
+        let mut c = mock_client(1, WinType::Normal, Some(0), State::default());
+        (c.shown, c.client_mapped, c.unpainted) = (true, true, 7);
+        let (titled, bare) = ((2, 62), (0, 0));
+        assert!(stale_pixels_would_move(&c, titled, bare), "losing the title bar moves it up 62 px");
+        assert!(!stale_pixels_would_move(&c, bare, bare), "a resize in place copies nothing wrong");
+        let drawn = Client { unpainted: x11rb::NONE, ..mock_client(1, WinType::Normal, Some(0), State::default()) };
+        assert!(!stale_pixels_would_move(&Client { shown: true, client_mapped: true, ..drawn }, titled, bare));
+        c.shown = false;
+        assert!(!stale_pixels_would_move(&c, titled, bare), "nothing on screen while the frame is unmapped");
+    }
+
+    #[test]
+    fn resize_sync_wait_gates_bursts_until_ack_or_40ms_timeout_fallback() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+        let edges = ResizeEdges::new(false, true, false, true);
+        let mut d = Drag::new(7, DragOp::Resize(edges), (0, 0), Rect::default());
+
+        // Step 1 applies immediately and arms an extended SyncWait.
+        assert!(d.may_apply(t0));
+        d.sync_wait = Some(SyncWait { win: 7, target: 240, extended: true, sent_at: t0 });
+        d.note_geometry(t0, true);
+
+        // At 16 ms (> RESIZE_PACE_MS = 12 ms), configure must STILL wait while SyncWait is unacked!
+        let t16 = t0 + ms(16);
+        assert!(!d.may_apply(t16), "held back for pending _NET_WM_SYNC_REQUEST ack");
+        d.note_geometry(t16, false);
+        assert!(d.pending);
+        assert_eq!(d.wait_ms(t16), Some(24), "main loop sleeps until the 40 ms sync timeout, not 12 ms");
+
+        // Odd/in-flight or wrong-window counter notifications never prematurely release the gate.
+        let sw = d.sync_wait.unwrap();
+        assert!(!sw.satisfied_by(99, 240));
+        assert!(!sw.satisfied_by(7, 239));
+        assert!(!sw.satisfied_by(7, 241), "odd extended counter means still painting");
+        assert!(sw.satisfied_by(7, 240), "even target completes extended frame");
+
+        // Case A: client ack arrives at 18 ms -> immediately unblocked since >= 12 ms pace.
+        let t18 = t0 + ms(18);
+        d.sync_wait = None;
+        assert!(d.may_apply(t18));
+        d.note_geometry(t18, true);
+        assert!(!d.pending);
+
+        // Case B: fast client ack at 4 ms -> sync clears, pace still holds until 12 ms.
+        let t20 = t0 + ms(20);
+        d.sync_wait = Some(SyncWait { win: 7, target: 480, extended: true, sent_at: t20 });
+        d.note_geometry(t20, true);
+        d.sync_wait = None;
+        assert!(!d.may_apply(t20 + ms(4)), "pace still caps fast client above 83 Hz");
+        d.note_geometry(t20 + ms(4), false);
+        assert_eq!(d.wait_ms(t20 + ms(4)), Some(8));
+        assert!(d.may_apply(t20 + ms(RESIZE_PACE_MS)));
+        d.note_geometry(t20 + ms(RESIZE_PACE_MS), true);
+
+        // Case C: stalled client never acks -> 40 ms timeout fallback guarantees resize never hangs.
+        let t40_start = t0 + ms(40);
+        d.sync_wait = Some(SyncWait { win: 7, target: 720, extended: true, sent_at: t40_start });
+        d.note_geometry(t40_start, true);
+        assert!(!d.may_apply(t40_start + ms(39)));
+        d.note_geometry(t40_start + ms(39), false);
+        assert_eq!(d.wait_ms(t40_start + ms(39)), Some(1));
+        assert_eq!(RESIZE_SYNC_TIMEOUT_MS, 40);
+        assert!(d.may_apply(t40_start + ms(RESIZE_SYNC_TIMEOUT_MS)), "timeout releases stalled resize");
+    }
+
+    #[test]
+    fn frame_creation_uses_north_west_gravity_and_none_background() {
+        let src = include_str!("wm.rs");
+        let body = src.split("fn frame_client(").nth(1).unwrap();
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.contains(".background_pixmap(BackPixmap::NONE)"), "frame never clears to black");
+        assert!(body.contains(".bit_gravity(Gravity::NORTH_WEST)"), "frame keeps pixels pinned on resize");
+
+        let apply_body = src.split("pub fn apply_geometry(&mut self, win: Window, force: bool) {").nth(1).unwrap();
+        let apply_body = &apply_body[..apply_body.find("\n    }\n").unwrap()];
+        assert!(apply_body.contains("!user_resizing"), "no per-tick child query_tree round trips during resize");
+    }
+
+    #[test]
+    fn resize_pace_tracks_160_hz_refresh_and_borderless_fullscreen_has_no_grip() {
+        let edges = ResizeEdges::new(false, true, false, true);
+        let t0 = Instant::now();
+        let mut d = Drag::new(1, DragOp::Resize(edges), (0, 0), Rect::default());
+        d.resize_pace = Duration::from_micros(6_250);
+        assert_eq!(d.pace(), Duration::from_micros(6_250));
+        d.note_geometry(t0, true);
+        assert!(!d.may_apply(t0 + Duration::from_micros(6_000)));
+        d.note_geometry(t0 + Duration::from_micros(6_000), false);
+        assert_eq!(d.wait(t0 + Duration::from_micros(6_000)), Some(Duration::from_micros(250)));
+        assert!(d.may_apply(t0 + Duration::from_micros(6_250)));
+
+        let monitors = [Rect::new(0, 0, 3840, 2160), Rect::new(3840, 0, 1920, 1080)];
+        let borderless = windowed_borderless_game(10, monitors[0]);
+        assert!(wants_grip(&borderless));
+        assert!(!wants_grip_on(&borderless, &monitors), "borderless-fullscreen must never bleed grip onto neighbor monitor");
+        let smaller = windowed_borderless_game(11, Rect::new(100, 100, 1600, 900));
+        assert!(wants_grip_on(&smaller, &monitors));
+
+        assert_eq!(effective_physics_mode(PhysicsMode::Elastic, true), PhysicsMode::Off);
+        assert_eq!(effective_physics_mode(PhysicsMode::Springs, true), PhysicsMode::Off);
+        assert_eq!(effective_physics_mode(PhysicsMode::Elastic, false), PhysicsMode::Elastic);
+
+        let area = Rect::new(0, 0, 1920, 1080);
+        assert_eq!(motion_bounds_for(PhysicsMode::Springs, false, Rect::new(100, 100, 800, 600), area), None);
+        assert_eq!(motion_bounds_for(PhysicsMode::Springs, true, Rect::new(100, 100, 800, 600), area), Some(area));
+        assert_eq!(motion_bounds_for(PhysicsMode::Elastic, false, Rect::new(100, 100, 800, 600), area), Some(area));
+        assert_eq!(motion_bounds_for(PhysicsMode::Elastic, false, Rect::new(2200, 100, 800, 600), area), None);
+        assert_eq!(motion_bounds_for(PhysicsMode::Elastic, true, Rect::new(2200, 100, 800, 600), area), None);
+
+        assert!(should_block_activate(2, true, false, false), "never switch focus mid-drag");
+        assert!(should_block_activate(1, false, true, false), "background app blocked over fullscreen");
+        assert!(!should_block_activate(2, false, true, false), "pager/switcher allowed over fullscreen");
+        assert!(!should_block_activate(1, false, true, true), "descendant/fullscreen self allowed");
+        assert!(!should_block_activate(1, false, false, false), "normal focus allowed when idle");
     }
 }

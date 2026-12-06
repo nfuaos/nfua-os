@@ -352,6 +352,12 @@ fn test_safety_gate_blocks_mutations_allows_reads() {
         let out = sb.run(&["--set", "schedule=daily"], &gate_env);
         assert_eq!(out.status.code(), Some(1));
 
+        // Non-schedule/target/kind keys must ALSO be refused by the automation gate
+        let out2 = sb.run(&["--set", "excludes=[]"], &gate_env);
+        assert_eq!(out2.status.code(), Some(1));
+        let out3 = sb.run(&["--set", "my_files=[]"], &gate_env);
+        assert_eq!(out3.status.code(), Some(1));
+
         // Read-only commands MUST succeed
         let (rc, list) = sb.run_json(&["--list", "--json"], &gate_env);
         assert_eq!(rc, 0);
@@ -775,4 +781,175 @@ fn test_live_x11_gui_navigation_ipc_and_geom_zero_drift() {
         .expect("run --standalone --shot");
     assert!(out.status.success());
     assert!(fs::metadata(&shot).unwrap().len() > 10_000);
+
+    // Verify Cozy Warm modern_colors + Modern Rounded & Classic Sharp UI styles render cleanly
+    let warm_theme = sb.home.join(".config/nfua/shell/theme.json");
+    write_file(
+        &warm_theme,
+        &serde_json::json!({
+            "apps": "light",
+            "shell": "light",
+            "accent": "#c85a32",
+            "ui_style": "modern",
+            "active_preset": "warm-cream",
+            "modern_colors": {
+                "canvas": "#faf5eb",
+                "sidebar": "#f2ece1",
+                "card": "#fffdf8",
+                "card2": "#f7f2e8",
+                "hover": "#eae3d8",
+                "border": "#ddd4c6",
+                "border_strong": "#c4b9a9",
+                "text": "#2c241e",
+                "muted": "#645549"
+            }
+        })
+        .to_string(),
+    );
+    let mut env_warm = sb.base_env();
+    env_warm.insert("DISPLAY".into(), xvfb.disp.clone());
+    env_warm.insert("NFUA_SCALE_FACTOR".into(), "2".into());
+    let shot_warm = sb.root.join("cozy_warm_modern.png");
+    let out_warm = Command::new("prlimit")
+        .args([
+            "--core=1:1",
+            bin_path(),
+            "--standalone",
+            "--shot",
+            shot_warm.to_str().unwrap(),
+        ])
+        .env_clear()
+        .envs(&env_warm)
+        .output()
+        .expect("run Cozy Warm --shot");
+    assert!(out_warm.status.success());
+    assert!(fs::metadata(&shot_warm).unwrap().len() > 10_000);
+}
+
+#[test]
+fn test_portable_profile_cli_export_inspect_dry_run_gate_and_import() {
+    let sb_src = Sandbox::new("prof_src");
+    let sb_dst = Sandbox::new("prof_dst");
+
+    // Populate source personality configs in sb_src
+    let nfua_src = sb_src.home.join(".config/nfua");
+    write_file(
+        &nfua_src.join("shell/theme.json"),
+        &serde_json::json!({
+            "apps": "dark",
+            "shell": "dark",
+            "accent": "#f59e0b",
+            "ui_style": "modern",
+            "active_preset": "amber-dusk"
+        })
+        .to_string(),
+    );
+    write_file(
+        &nfua_src.join("desktop/config.json"),
+        &serde_json::json!({
+            "wallpaper": {
+                "mode": "picture",
+                "image": format!("{}/Pictures/home-view.png", sb_src.home.display())
+            }
+        })
+        .to_string(),
+    );
+    write_file(&nfua_src.join("locale.json"), r#"{"locale":"uk"}"#);
+    write_file(
+        &nfua_src.join("wm/config.json"),
+        r#"{"window_physics":"springs","snap":true}"#,
+    );
+    // Secret file that must never be exported
+    write_file(
+        &nfua_src.join("actioncenter/home-assistant.json"),
+        r#"{"token":"secret-ha-xyz"}"#,
+    );
+
+    // 1. --export-profile
+    let bundle = sb_src.root.join("portable-home.nfua-profile.json");
+    let (rc, exp) = sb_src.run_json(&["--export-profile", bundle.to_str().unwrap()], &[]);
+    assert_eq!(rc, 0, "export failed: {exp}");
+    assert_eq!(exp["done"], true);
+    assert_eq!(exp["summary"]["theme_name"], "Amber Dusk");
+    assert_eq!(exp["summary"]["language_code"], "uk");
+    // 4 added above + shell/fonts.json seeded by Sandbox::new
+    assert_eq!(exp["summary"]["section_count"], 5);
+
+    let raw_bundle = fs::read_to_string(&bundle).unwrap();
+    assert!(raw_bundle.contains("~/Pictures/home-view.png"));
+    assert!(!raw_bundle.contains(&format!("{}/", sb_src.home.display())));
+    assert!(!raw_bundle.contains("secret-ha-xyz"));
+
+    // 2. --inspect-profile works under CLAUDECODE=1 & NFUA_BACKUP_READONLY=1
+    for (var, val) in [("CLAUDECODE", "1"), ("NFUA_BACKUP_READONLY", "1")] {
+        let (rc, insp) = sb_dst.run_json(&["--inspect-profile", bundle.to_str().unwrap()], &[(var, val)]);
+        assert_eq!(rc, 0, "inspect failed: {insp}");
+        assert_eq!(insp["valid"], true);
+        assert_eq!(insp["summary"]["theme_name"], "Amber Dusk");
+        assert_eq!(insp["summary"]["language"], "Ukrainian (uk)");
+
+        // 3. --import-profile --dry-run succeeds under gate and touches nothing
+        let (rc, dry) = sb_dst.run_json(
+            &["--import-profile", bundle.to_str().unwrap(), "--dry-run"],
+            &[(var, val)],
+        );
+        assert_eq!(rc, 0, "dry-run failed: {dry}");
+        assert_eq!(dry["dry_run"], true);
+        assert_eq!(dry["valid"], true);
+        assert!(!sb_dst.home.join(".config/nfua/locale.json").exists());
+
+        // 4. Live --import-profile MUST be refused under CLAUDECODE / READONLY gate
+        let (rc, blocked) = sb_dst.run_json(
+            &["--import-profile", bundle.to_str().unwrap()],
+            &[(var, val)],
+        );
+        assert_eq!(rc, 1, "import must be refused under {var}");
+        assert_eq!(blocked["done"], false);
+        assert!(!sb_dst.home.join(".config/nfua/locale.json").exists());
+    }
+
+    // 5. Copy bundle into sb_dst's fence and run real --import-profile
+    let dst_bundle = sb_dst.root.join("imported-home.nfua-profile.json");
+    fs::copy(&bundle, &dst_bundle).unwrap();
+    let (rc, imp) = sb_dst.run_json(&["--import-profile", dst_bundle.to_str().unwrap()], &[]);
+    assert_eq!(rc, 0, "import failed: {imp}");
+    assert_eq!(imp["done"], true);
+    assert_eq!(imp["report"]["applied_count"], 5);
+    assert_eq!(
+        imp["report"]["backed_up_sections"],
+        serde_json::json!(["shell/fonts.json", "shell/theme.json"])
+    );
+    assert!(sb_dst.home.join(".config/nfua/shell/theme.json.bak").is_file());
+    assert!(sb_dst.home.join(".config/nfua/shell/fonts.json.bak").is_file());
+
+    let dst_desktop: Value = serde_json::from_str(
+        &fs::read_to_string(sb_dst.home.join(".config/nfua/desktop/config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        dst_desktop["wallpaper"]["image"],
+        format!("{}/Pictures/home-view.png", sb_dst.home.display())
+    );
+    let dst_locale: Value = serde_json::from_str(
+        &fs::read_to_string(sb_dst.home.join(".config/nfua/locale.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dst_locale["locale"], "uk");
+
+    // 6. Path-traversal profile rejected cleanly
+    let bad_bundle = sb_dst.root.join("evil.json");
+    write_file(
+        &bad_bundle,
+        &serde_json::json!({
+            "schema_version": 1,
+            "exported_at": "2026-12-06T00:00:00Z",
+            "configs": {
+                "../../.ssh/authorized_keys": {"evil": true}
+            }
+        })
+        .to_string(),
+    );
+    let (rc, bad_imp) = sb_dst.run_json(&["--import-profile", bad_bundle.to_str().unwrap()], &[]);
+    assert_eq!(rc, 1);
+    assert_eq!(bad_imp["done"], false);
 }

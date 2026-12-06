@@ -2,8 +2,9 @@
 
 use crate::presets::{self, ApplyResult};
 use crate::store;
-use nfua_common_rs::theme as shell_theme;
+use nfua_common_rs::{i18n, theme as shell_theme};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -83,10 +84,70 @@ pub struct PropSpec {
     pub label: &'static str,
 }
 
+impl PropSpec {
+    pub fn tr_label(&self) -> &'static str {
+        i18n::tr(self.label)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ElementSpec {
     pub title: &'static str,
     pub props: Vec<PropSpec>,
+}
+
+impl ElementSpec {
+    pub fn tr_title(&self) -> &'static str {
+        i18n::tr(self.title)
+    }
+}
+
+/// Human-friendly translated display label for a canonical property choice value.
+pub fn tr_choice_value(raw: &str) -> Cow<'_, str> {
+    let key = match raw {
+        "classic" => Some("Classic"),
+        "modern" => Some("Modern"),
+        "dots" => Some("Color Dots"),
+        "left" => Some("Left"),
+        "center" => Some("Center"),
+        "right" => Some("Right"),
+        "bottom" => Some("Bottom"),
+        "top" => Some("Top"),
+        "small" => Some("Small"),
+        "normal" => Some("Normal"),
+        "large" => Some("Large"),
+        "follow" => Some("Follow shell"),
+        "dark" => Some("Dark"),
+        "light" => Some("Light"),
+        "black" => Some("Black"),
+        "picture" => Some("Picture"),
+        "color" => Some("Color"),
+        "slideshow" => Some("Slideshow"),
+        "fill" => Some("Fill"),
+        "fit" => Some("Fit"),
+        "stretch" => Some("Stretch"),
+        "tile" => Some("Tile"),
+        "span" => Some("Span"),
+        "auto" => Some("Auto"),
+        "symbol" => Some("Symbol"),
+        "bottom-right" => {
+            return Cow::Owned(format!("{}, {}", i18n::tr("Bottom"), i18n::tr("Right")));
+        }
+        "top-right" => {
+            return Cow::Owned(format!("{}, {}", i18n::tr("Top"), i18n::tr("Right")));
+        }
+        "bottom-left" => {
+            return Cow::Owned(format!("{}, {}", i18n::tr("Bottom"), i18n::tr("Left")));
+        }
+        "top-left" => {
+            return Cow::Owned(format!("{}, {}", i18n::tr("Top"), i18n::tr("Left")));
+        }
+        _ => None,
+    };
+    match key {
+        Some(k) => Cow::Borrowed(i18n::tr(k)),
+        None => i18n::tr_dyn(raw),
+    }
 }
 
 /// Title bar button styles, the same values `nfua-wm`, Personalization and Settings use.

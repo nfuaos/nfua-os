@@ -9,9 +9,32 @@
 //!   with left accent bar, type & pinned pills, relative timestamps, and inline rounded
 //!   `Pin` / `Delete (×)` / `More (⋯)` action pills.
 
+use std::borrow::Cow;
+
+fn slot_label(n: usize) -> Cow<'static, str> {
+    const SLOTS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    if (1..=9).contains(&n) {
+        Cow::Borrowed(SLOTS[n - 1])
+    } else {
+        Cow::Owned(n.to_string())
+    }
+}
+
+fn file_card_note(extra: usize, cut: bool) -> Option<Cow<'static, str>> {
+    let more_word = i18n::tr("More").to_lowercase();
+    let cut_word = i18n::tr("Cut").to_lowercase();
+    match (extra > 0, cut) {
+        (true, true) => Some(Cow::Owned(format!("+ {extra} {more_word}  ·  {cut_word}"))),
+        (true, false) => Some(Cow::Owned(format!("+ {extra} {more_word}"))),
+        (false, true) => Some(Cow::Owned(cut_word)),
+        (false, false) => None,
+    }
+}
+
 use std::collections::HashMap;
 use std::fs;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, mix_rgb, stroke_rounded_rect, ModernTokens,
@@ -160,10 +183,10 @@ pub enum FilterTab {
 impl FilterTab {
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Pinned => "Pinned",
-            Self::Images => "Images",
-            Self::Files => "Files",
+            Self::All => i18n::tr("All"),
+            Self::Pinned => i18n::tr("Pinned"),
+            Self::Images => i18n::tr("Images"),
+            Self::Files => i18n::tr("Files"),
         }
     }
 }
@@ -202,6 +225,7 @@ pub struct PopupLayout {
     pub modern: bool,
     pub cards: Vec<LayoutCard>,
     pub header_label: &'static str,
+    pub header_is_restore: bool,
     pub header_enabled: bool,
     pub clear_rect: IRect,
     pub search_rect: IRect,
@@ -328,7 +352,7 @@ pub fn elide_middle(
     let mut hi = chars.len() - 1;
     while lo <= hi {
         let mid = (lo + hi) / 2;
-        let left_n = (mid + 1) / 2;
+        let left_n = mid.div_ceil(2);
         let right_n = mid - left_n;
         let mut cand = String::with_capacity(mid + 3);
         cand.extend(&chars[..left_n]);
@@ -450,13 +474,70 @@ impl PopupLayout {
         workarea_h_phys: i32,
         modern: bool,
     ) -> Self {
-        let width = sc(if modern { MOD_POPUP_W } else { POPUP_W }, scale);
+        let base_width = sc(if modern { MOD_POPUP_W } else { POPUP_W }, scale);
         let pad = sc(PAD, scale);
         let head_h = sc(if modern { MOD_HEAD_H } else { HEAD_H }, scale);
         let gap = sc(if modern { MOD_GAP } else { GAP }, scale);
         let cp_x = sc(CP_X, scale);
         let cp_y = sc(CP_Y, scale);
         let more_sz = sc(MORE, scale);
+
+        let (header_label, header_is_restore, header_enabled) = if store.has_unpinned() {
+            (i18n::tr("Clear all"), false, true)
+        } else if store.is_restorable() {
+            (i18n::tr("Restore"), true, true)
+        } else {
+            (i18n::tr("Clear all"), false, false)
+        };
+
+        let (width, clear_w, tab_items, clear_h) = if modern {
+            let clear_text_w = text
+                .as_mut()
+                .map(|e| e.measure_width(header_label, 12.0, scale, FontRole::UiBold))
+                .unwrap_or_else(|| sc(52, scale));
+            let clear_w = clear_text_w + sc(22, scale);
+            let clear_h = sc(26, scale);
+            let title_text_w = text
+                .as_mut()
+                .map(|e| e.measure_width(i18n::tr("Clipboard"), 15.5, scale, FontRole::UiBold))
+                .unwrap_or_else(|| sc(76, scale));
+            let head_need_w = pad + sc(2, scale) + title_text_w + sc(48, scale) + clear_w + pad;
+            let has_files =
+                tab == FilterTab::Files || store.items.iter().any(|i| i.kind == ItemKind::Files);
+            let mut tabs = vec![FilterTab::All, FilterTab::Pinned, FilterTab::Images];
+            if has_files {
+                tabs.push(FilterTab::Files);
+            }
+            let mut tab_items = Vec::with_capacity(tabs.len());
+            let mut tabs_total_w = pad * 2;
+            for (ti, t) in tabs.into_iter().enumerate() {
+                let lw = text
+                    .as_mut()
+                    .map(|e| e.measure_width(t.label(), 11.5, scale, FontRole::UiBold))
+                    .unwrap_or_else(|| sc(36, scale));
+                let tw_tab = lw + sc(22, scale);
+                if ti > 0 {
+                    tabs_total_w += sc(6, scale);
+                }
+                tabs_total_w += tw_tab;
+                tab_items.push((t, tw_tab));
+            }
+            let w = base_width.max(head_need_w).max(tabs_total_w);
+            (w, clear_w, tab_items, clear_h)
+        } else {
+            let clear_text_w = text
+                .as_mut()
+                .map(|e| e.measure_width(header_label, 13.0, scale, FontRole::UiRegular))
+                .unwrap_or_else(|| sc(56, scale));
+            let clear_w = clear_text_w + sc(20, scale);
+            let title_text_w = text
+                .as_mut()
+                .map(|e| e.measure_width(i18n::tr("Clipboard"), 15.0, scale, FontRole::UiRegular))
+                .unwrap_or_else(|| sc(74, scale));
+            let head_need_w = pad + sc(2, scale) + title_text_w + sc(16, scale) + clear_w + pad;
+            (base_width.max(head_need_w), clear_w, Vec::new(), head_h - sc(18, scale))
+        };
+
         let cw = width - 2 * pad;
         let tw = if modern {
             (cw - sc(MOD_CP_L + MOD_CP_R, scale)).max(sc(60, scale))
@@ -464,22 +545,8 @@ impl PopupLayout {
             (cw - cp_x - more_sz - sc(4, scale)).max(sc(40, scale))
         };
 
-        let (header_label, header_enabled) = if store.has_unpinned() {
-            ("Clear all", true)
-        } else if store.is_restorable() {
-            ("Restore", true)
-        } else {
-            ("Clear all", false)
-        };
-
         let (clear_rect, search_rect, search_clear_rect, tab_rects) = if modern {
             let title_h = sc(MOD_TITLE_H, scale);
-            let clear_text_w = text
-                .as_mut()
-                .map(|e| e.measure_width(header_label, 12.0, scale, FontRole::UiBold))
-                .unwrap_or_else(|| sc(52, scale));
-            let clear_w = clear_text_w + sc(22, scale);
-            let clear_h = sc(26, scale);
             let cr = IRect::new(
                 width - pad - clear_w,
                 (title_h - clear_h) / 2,
@@ -498,37 +565,21 @@ impl PopupLayout {
             } else {
                 None
             };
-            let has_files =
-                tab == FilterTab::Files || store.items.iter().any(|i| i.kind == ItemKind::Files);
-            let mut tabs = vec![FilterTab::All, FilterTab::Pinned, FilterTab::Images];
-            if has_files {
-                tabs.push(FilterTab::Files);
-            }
             let ty = title_h + sc(MOD_SEARCH_H + 8, scale);
             let th = sc(MOD_TAB_H, scale);
             let mut tx = pad;
-            let mut trects = Vec::with_capacity(tabs.len());
-            for t in tabs {
-                let lw = text
-                    .as_mut()
-                    .map(|e| e.measure_width(t.label(), 11.5, scale, FontRole::UiBold))
-                    .unwrap_or_else(|| sc(36, scale));
-                let tw_tab = lw + sc(22, scale);
+            let mut trects = Vec::with_capacity(tab_items.len());
+            for (t, tw_tab) in tab_items {
                 trects.push((t, IRect::new(tx, ty, tw_tab, th)));
                 tx += tw_tab + sc(6, scale);
             }
             (cr, sr, scr, trects)
         } else {
-            let clear_text_w = text
-                .as_mut()
-                .map(|e| e.measure_width(header_label, 13.0, scale, FontRole::UiRegular))
-                .unwrap_or_else(|| sc(56, scale));
-            let clear_w = clear_text_w + sc(20, scale);
             let cr = IRect::new(
                 width - pad - clear_w + sc(6, scale),
                 sc(9, scale),
                 clear_w,
-                head_h - sc(18, scale),
+                clear_h,
             );
             (cr, IRect::new(0, 0, 0, 0), None, Vec::new())
         };
@@ -635,6 +686,7 @@ impl PopupLayout {
             modern,
             cards,
             header_label,
+            header_is_restore,
             header_enabled,
             clear_rect,
             search_rect,
@@ -815,6 +867,7 @@ impl PopupLayout {
 // ---------------------------------------------------------------------------
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn blend_px(buf: &mut [u8], stride: usize, bw: i32, bh: i32, x: i32, y: i32, rgb: (u8, u8, u8), alpha: u8) {
     if alpha == 0 || x < 0 || y < 0 || x >= bw || y >= bh {
         return;
@@ -1024,6 +1077,7 @@ fn draw_aa_ring(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_aa_segment(
     surface: &mut ShmSurface,
     ax: f32,
@@ -1236,7 +1290,7 @@ pub fn format_relative_time(item_time: f64, now_secs: f64) -> String {
     }
     let diff = (now_secs - item_time).max(0.0);
     if diff < 45.0 {
-        "Just now".into()
+        i18n::tr("Just now").into()
     } else if diff < 3600.0 {
         let mins = ((diff / 60.0).round() as u64).max(1);
         format!("{mins}m ago")
@@ -1344,9 +1398,9 @@ pub fn render_popup(
     if st.layout.cards.is_empty() {
         if let Some(eng) = text.as_mut() {
             let msg = if st.filter.is_empty() {
-                "Nothing here yet"
+                i18n::tr("Nothing here yet")
             } else {
-                "No matches"
+                i18n::tr("No matches")
             };
             let mw = eng.measure_width(msg, 15.0, scale, FontRole::UiRegular);
             let (asc, _, lh) = eng.line_metrics(15.0, scale, FontRole::UiRegular);
@@ -1366,7 +1420,7 @@ pub fn render_popup(
                 vp,
             );
             if st.filter.is_empty() {
-                let sub = "Copy text, pictures or files and they show up here.";
+                let sub = i18n::tr("Copy text, pictures or files and they show up here.");
                 let sub_lines = wrap_card_lines(eng, sub, pw - 2 * pad, 12.0, scale, 2);
                 let (s_asc, _, s_lh) = eng.line_metrics(12.0, scale, FontRole::UiRegular);
                 for (li, ln) in sub_lines.iter().enumerate() {
@@ -1541,16 +1595,8 @@ pub fn render_popup(
                         }
                     }
                     let extra = it.files.len().saturating_sub(FILE_ROWS);
-                    let mut notes = Vec::new();
-                    if extra > 0 {
-                        notes.push(format!("+ {extra} more"));
-                    }
-                    if it.cut {
-                        notes.push("cut".into());
-                    }
-                    if !notes.is_empty() {
+                    if let Some(joined) = file_card_note(extra, it.cut) {
                         if let Some(eng) = text.as_mut() {
-                            let joined = notes.join("  ·  ");
                             let (asc, _, _) = eng.line_metrics(12.0, scale, FontRole::UiRegular);
                             let ny = y0
                                 + (it.files.len().min(FILE_ROWS) as i32) * row_h
@@ -1601,7 +1647,7 @@ pub fn render_popup(
             // Quick-paste number hint (1..9) in bottom-right corner
             if let Some(&slot_num) = vis_hint.get(&i) {
                 if let Some(eng) = text.as_mut() {
-                    let s_num = slot_num.to_string();
+                    let s_num = slot_label(slot_num);
                     let nw = eng.measure_width(&s_num, 12.0, scale, FontRole::UiRegular);
                     let (asc, _, lh) = eng.line_metrics(12.0, scale, FontRole::UiRegular);
                     let nx_box = if it.pinned && rc.h < sc(64, scale) {
@@ -1642,7 +1688,7 @@ pub fn render_popup(
                 pad + sc(2, scale),
                 (head_h - lh) / 2 + asc,
                 cr.x - sc(4, scale),
-                "Clipboard",
+                i18n::tr("Clipboard"),
                 15.0,
                 scale,
                 FontRole::UiRegular,
@@ -1775,26 +1821,26 @@ fn render_popup_modern(
         if let Some(eng) = text.as_mut() {
             let (headline, subtitle) = if !st.filter.is_empty() {
                 (
-                    "No matching clips",
-                    "Try a different search term or clear the filter.",
+                    i18n::tr("No matching clips"),
+                    i18n::tr("Try a different search term or clear the filter."),
                 )
             } else {
                 match st.tab {
                     FilterTab::Pinned => (
-                        "No pinned items",
-                        "Click the pin pill on any clip to keep it here.",
+                        i18n::tr("No pinned items"),
+                        i18n::tr("Click the pin pill on any clip to keep it here."),
                     ),
                     FilterTab::Images => (
-                        "No images yet",
-                        "Screenshots and copied pictures appear here.",
+                        i18n::tr("No images yet"),
+                        i18n::tr("Screenshots and copied pictures appear here."),
                     ),
                     FilterTab::Files => (
-                        "No copied files",
-                        "Files copied from your file manager appear here.",
+                        i18n::tr("No copied files"),
+                        i18n::tr("Files copied from your file manager appear here."),
                     ),
                     FilterTab::All => (
-                        "Nothing here yet",
-                        "Copy text, pictures or files and they show up here.",
+                        i18n::tr("Nothing here yet"),
+                        i18n::tr("Copy text, pictures or files and they show up here."),
                     ),
                 }
             };
@@ -1911,13 +1957,6 @@ fn render_popup_modern(
                 let bd_r = (card_r - half_bw).max(0) as f32;
                 fill_rounded_rect_clipped(surface, rc, card_r as f32, card_bg, vp);
                 stroke_rounded_rect_clipped(surface, bd_rc, bd_r, bw as f32, border_col, vp);
-                if !tok.is_light && rc.w > card_r * 2 + 4 {
-                    let sy = rc.y + bw;
-                    if sy >= vp.y && sy + bw <= vp.bottom() {
-                        let spec = mix_rgb(card_bg, (255, 255, 255), 0.12);
-                        surface.fill_rect(rc.x + card_r, sy, rc.w - card_r * 2, bw, spec);
-                    }
-                }
             }
 
             // Crisp left accent bar on selected or hovered card
@@ -1943,7 +1982,7 @@ fn render_popup_modern(
 
             // Quick-paste 1..9 keycap badge
             if let Some(&slot_num) = vis_hint.get(&i) {
-                let badge_s = slot_num.to_string();
+                let badge_s = slot_label(slot_num);
                 let bsz = sc(18, scale);
                 let brc = IRect::new(mx, meta_y + (meta_h - bsz) / 2, bsz, bsz);
                 if brc.right() <= meta_max_x {
@@ -1977,7 +2016,7 @@ fn render_popup_modern(
             // Type pill ("Text" | "Image" | "Files")
             let (type_lbl, type_bg, type_fg) = match it.kind {
                 ItemKind::Text => (
-                    "Text",
+                    i18n::tr("Text"),
                     if tok.is_light {
                         tok.card2
                     } else {
@@ -1985,8 +2024,8 @@ fn render_popup_modern(
                     },
                     tok.muted,
                 ),
-                ItemKind::Image => ("Image", mix_rgb(card_bg, tok.accent, 0.18), tok.accent),
-                ItemKind::Files => ("Files", mix_rgb(card_bg, tok.warning, 0.18), tok.warning),
+                ItemKind::Image => (i18n::tr("Image"), mix_rgb(card_bg, tok.accent, 0.18), tok.accent),
+                ItemKind::Files => (i18n::tr("Files"), mix_rgb(card_bg, tok.warning, 0.18), tok.warning),
             };
             if let Some(eng) = text.as_mut() {
                 let lw = eng.measure_width(type_lbl, 10.5, scale, FontRole::UiBold);
@@ -2016,7 +2055,7 @@ fn render_popup_modern(
             // "Pinned" pill when pinned
             if it.pinned {
                 if let Some(eng) = text.as_mut() {
-                    let plbl = "Pinned";
+                    let plbl = i18n::tr("Pinned");
                     let lw = eng.measure_width(plbl, 10.5, scale, FontRole::UiBold);
                     let pw_pill = lw + sc(12, scale);
                     let ph_pill = sc(18, scale);
@@ -2323,16 +2362,8 @@ fn render_popup_modern(
                         }
                     }
                     let extra = it.files.len().saturating_sub(FILE_ROWS);
-                    let mut notes = Vec::new();
-                    if extra > 0 {
-                        notes.push(format!("+ {extra} more"));
-                    }
-                    if it.cut {
-                        notes.push("cut".into());
-                    }
-                    if !notes.is_empty() {
+                    if let Some(joined) = file_card_note(extra, it.cut) {
                         if let Some(eng) = text.as_mut() {
-                            let joined = notes.join("  ·  ");
                             let (asc, _, _) = eng.line_metrics(11.5, scale, FontRole::UiRegular);
                             let ny = y0
                                 + (it.files.len().min(FILE_ROWS) as i32) * row_h
@@ -2371,7 +2402,7 @@ fn render_popup_modern(
             title_x,
             (title_h - lh) / 2 + asc,
             cr.x - sc(8, scale),
-            "Clipboard",
+            i18n::tr("Clipboard"),
             15.5,
             scale,
             FontRole::UiBold,
@@ -2412,7 +2443,7 @@ fn render_popup_modern(
     let cr_r = ModernTokens::radius_px(tok.r_pill, cr.w, cr.h, scale);
     let (cr_bg, cr_bd, cr_fg) = if !st.layout.header_enabled {
         (tok.card, tok.border, mix_rgb(tok.canvas, tok.muted, 0.55))
-    } else if st.layout.header_label == "Restore" {
+    } else if st.layout.header_is_restore {
         if clear_down {
             (tok.accent, tok.accent, tok.accent_ink)
         } else if clear_hov {
@@ -2483,7 +2514,7 @@ fn render_popup_modern(
                 search_tx,
                 base_y,
                 search_right,
-                "Type to filter clipboard…",
+                i18n::tr("Type to filter clipboard…"),
                 12.5,
                 scale,
                 FontRole::UiRegular,
@@ -2596,12 +2627,8 @@ fn render_popup_modern(
         }
     }
 
-    // 4. Outer 14 lpx rounded Titanium Neon floating frame + dark specular top rim
+    // 4. Outer 14 lpx rounded Titanium Neon floating frame
     stroke_rounded_rect(surface, 0, 0, pw, ph, win_r, bw, tok.border_strong);
-    if !tok.is_light && pw > win_r * 2 + 4 {
-        let rim = mix_rgb(tok.canvas, (255, 255, 255), 0.12);
-        surface.fill_rect(win_r, bw, pw - win_r * 2, bw, rim);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2668,6 +2695,7 @@ mod tests {
 
     #[test]
     fn test_layout_dynamic_height_and_hit_test() {
+        let _lg = crate::test_locale_guard("en");
         let dir = env::temp_dir().join(format!("nfua-rust-lab-layout-ut-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut st = ClipStore::open(dir.clone(), 10, 10, 16);
@@ -2754,6 +2782,7 @@ mod tests {
 
     #[test]
     fn test_modern_layout_tabs_and_inline_pills() {
+        let _lg = crate::test_locale_guard("en");
         let dir =
             env::temp_dir().join(format!("nfua-rust-lab-modern-layout-ut-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2811,6 +2840,7 @@ mod tests {
 
     #[test]
     fn test_relative_time_formatting() {
+        let _lg = crate::test_locale_guard("en");
         let now = 1_700_000_000.0;
         assert_eq!(format_relative_time(now - 10.0, now), "Just now");
         assert_eq!(format_relative_time(now - 180.0, now), "3m ago");

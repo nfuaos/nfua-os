@@ -7,7 +7,7 @@ use crate::rules;
 use crate::sysbus::{self, HelperClient, HostnamedClient, SystemdClient, TimedatedClient};
 use nfua_common_rs::config;
 use nfua_common_rs::paths::{self, XdgKind};
-use nfua_common_rs::session;
+use nfua_common_rs::theme;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -655,114 +655,255 @@ pub fn restore_detail(st: &Value) -> String {
 // Visual effects
 // ---------------------------------------------------------------------------
 
+/// Every Visual Effects row in Performance Options: `(key, label)`, in display order. Each one is a
+/// real switch of the shell (window manager, taskbar, desktop, Explorer, theme or fonts).
+pub const EFFECTS: &[(&str, &str)] = &[
+    ("font_smoothing", "Smooth edges of screen fonts"),
+    ("rounded_corners", "Rounded window corners"),
+    ("window_physics", "Animate windows with Crisp Springs motion"),
+    ("edge_snap", "Snap windows automatically when dragged to screen edges"),
+    ("snap_assist", "Show Snap Assist to tile neighboring windows"),
+    ("snap_bar", "Show top-edge Snap Layouts bar when dragging windows"),
+    ("snap_layouts_hover", "Show Snap Layouts grid when hovering Maximize"),
+    ("shift_zones", "Hold Shift while dragging for power layout zones"),
+    ("snap_resize_adjacent", "Resize adjacent snapped windows together"),
+    ("window_memory", "Remember last window position and size"),
+    ("taskbar_previews", "Show live window preview thumbnails on taskbar hover"),
+    ("thumbnails", "Show thumbnails instead of icons on the desktop"),
+    ("folder_previews", "Show content previews on folder icons"),
+    ("icon_shadows", "Use drop shadows for icon labels on the desktop"),
+    ("modern_ui", "Modern Titanium Neon shell style"),
+];
+
+/// Corner radius written when "Rounded window corners" is switched on.
+pub const ROUNDED_CORNER_LPX: i64 = 8;
+
+/// Effects that are on under "Let NFUA OS choose what's best for my computer": crisp, low-latency
+/// window handling without extra drawing.
+const AUTO_ON: &[&str] = &[
+    "edge_snap",
+    "snap_assist",
+    "shift_zones",
+    "snap_resize_adjacent",
+    "window_memory",
+    "taskbar_previews",
+    "thumbnails",
+    "folder_previews",
+    "icon_shadows",
+];
+
+/// Values of preset `idx` (0 = let NFUA OS choose, 1 = best appearance, 2 = best performance);
+/// `None` for Custom.
+pub fn effects_preset(idx: usize) -> Option<BTreeMap<String, bool>> {
+    let on: fn(&str) -> bool = match idx {
+        0 => |k| AUTO_ON.contains(&k),
+        1 => |_| true,
+        2 => |_| false,
+        _ => return None,
+    };
+    Some(EFFECTS.iter().map(|&(k, _)| (k.to_string(), on(k))).collect())
+}
+
+/// Preset index (0-2) whose values are exactly `vals`, else 3 (Custom).
+pub fn matching_preset(vals: &BTreeMap<String, bool>) -> usize {
+    (0..3)
+        .find(|&i| effects_preset(i).is_some_and(|p| p.iter().all(|(k, v)| vals.get(k) == Some(v))))
+        .unwrap_or(3)
+}
+
+fn app_config_dir(app: &str) -> PathBuf {
+    paths::config_dir(app).unwrap_or_else(|_| paths::xdg_base(XdgKind::Config).join("nfua").join(app))
+}
+
+fn dir_override(var: &str, app: &str) -> PathBuf {
+    env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_config_dir(app))
+}
+
 pub fn desktop_config_path() -> PathBuf {
-    paths::config_dir("desktop")
-        .unwrap_or_else(|_| paths::xdg_base(XdgKind::Config).join("nfua").join("desktop"))
-        .join("config.json")
+    dir_override("NFUA_DESKTOP_CONFIG_DIR", "desktop").join("config.json")
 }
 
-const NO_XFCONF: &str = "The window manager always shows window contents.";
-
-/// `xfconf-query ARGS`. Any call starts the old desktop's settings daemon, so it is only made while that
-/// desktop's session manager runs.
-fn xfconf(args: &[&str]) -> Result<String, String> {
-    xfconf_for(session::Facts::gather(), args, |args| {
-        let q = tool("xfconf-query").ok_or("xfconf-query is not installed")?;
-        match run_cmd(&q, args) {
-            (0, out, _) => Ok(out.trim().to_string()),
-            (_, _, err) => Err(err.trim().to_string()),
-        }
-    })
+pub fn taskbar_config_path() -> PathBuf {
+    dir_override("NFUA_TASKBAR_CONFIG_DIR", "taskbar").join("config.json")
 }
 
-fn xfconf_for(
-    f: session::Facts,
-    args: &[&str],
-    run: impl FnOnce(&[&str]) -> Result<String, String>,
-) -> Result<String, String> {
-    if f.old_session { run(args) } else { Err(NO_XFCONF.into()) }
+pub fn explorer_config_path() -> PathBuf {
+    env::var_os("NFUA_EXPLORER_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths::xdg_base(XdgKind::Config).join("nfua").join("explorer").join("config.json"))
 }
 
-/// Windows keep their contents while dragged; `None` when that is no setting here.
-fn drag_contents(query: impl Fn(&[&str]) -> Result<String, String>) -> Option<bool> {
-    let moving = query(&["-c", "xfwm4", "-p", "/general/box_move"]).ok()?;
-    let sizing = query(&["-c", "xfwm4", "-p", "/general/box_resize"]).unwrap_or_default();
-    Some(moving == "false" && sizing != "true")
+pub fn wm_config_path() -> PathBuf {
+    app_config_dir("wm").join("config.json")
 }
 
-fn set_drag_contents(on: bool, query: impl Fn(&[&str]) -> Result<String, String>) -> Result<(), String> {
-    let outline = if on { "false" } else { "true" };
-    query(&["-c", "xfwm4", "-p", "/general/box_move", "-s", outline])?;
-    query(&["-c", "xfwm4", "-p", "/general/box_resize", "-s", outline])?;
-    Ok(())
+/// The window manager's frame-look files, first one wins per key: `frames/config.json`, the older
+/// `frames/settings.json`, then `wm/config.json`.
+pub fn frame_look_paths() -> [PathBuf; 3] {
+    let frames = app_config_dir("frames");
+    [frames.join("config.json"), frames.join("settings.json"), wm_config_path()]
 }
 
+type BoolEffectSpec = (&'static str, fn() -> PathBuf, &'static str, bool);
+
+/// On/off switches stored as one JSON boolean: `(effect, file, dotted key, default)`.
+const BOOL_EFFECTS: &[BoolEffectSpec] = &[
+    ("edge_snap", wm_config_path, "edge_snap", true),
+    ("snap_assist", wm_config_path, "snap_assist", true),
+    ("snap_bar", wm_config_path, "snap_bar", false),
+    ("snap_layouts_hover", wm_config_path, "snap_layouts_hover", false),
+    ("shift_zones", wm_config_path, "shift_zones", true),
+    ("snap_resize_adjacent", wm_config_path, "snap_resize_adjacent", true),
+    ("window_memory", wm_config_path, "window_memory", true),
+    ("taskbar_previews", taskbar_config_path, "tasks.previews", true),
+    ("thumbnails", desktop_config_path, "thumbnails", true),
+    ("folder_previews", explorer_config_path, "folder_previews", true),
+    ("icon_shadows", desktop_config_path, "label.shadow", true),
+];
+
+fn as_int(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+/// `window_physics` as the window manager reads it: springs / elastic are motion, any other word is
+/// off, `true` / `false` mean springs / off.
+fn physics_on(v: &Value) -> Option<bool> {
+    match v {
+        Value::String(s) => Some(matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "springs" | "spring" | "crisp" | "crisp_springs" | "crisp-springs" | "elastic" | "elastic_physics"
+                | "elastic-physics" | "bouncy"
+        )),
+        Value::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn frame_look_maps() -> Vec<Map<String, Value>> {
+    frame_look_paths().iter().map(|p| config::read(p)).collect()
+}
+
+fn first_in<T>(maps: &[Map<String, Value>], key: &str, f: impl Fn(&Value) -> Option<T>) -> Option<T> {
+    maps.iter().find_map(|m| m.get(key).and_then(&f))
+}
+
+fn corner_radius() -> i64 {
+    first_in(&frame_look_maps(), "corner_radius", as_int).unwrap_or(0)
+}
+
+fn window_physics_on() -> bool {
+    first_in(&frame_look_maps(), "window_physics", physics_on).unwrap_or(false)
+}
+
+/// Current state of every effect in [`EFFECTS`]. All of them are real switches, so every value is
+/// `Some`.
 pub fn effects() -> HashMap<String, Option<bool>> {
     let mut out = HashMap::new();
-    out.insert("drag_contents".into(), drag_contents(xfconf));
+    out.insert("font_smoothing".into(), Some(theme::font_smoothing().is_smooth()));
+    out.insert("rounded_corners".into(), Some(corner_radius() > 0));
+    out.insert("window_physics".into(), Some(window_physics_on()));
+    for &(k, file, key, default) in BOOL_EFFECTS {
+        let m = config::read(&file());
+        let v = config::get_in(&m, key).and_then(Value::as_bool).unwrap_or(default);
+        out.insert(k.into(), Some(v));
+    }
+    out.insert(
+        "modern_ui".into(),
+        Some(theme::read_ui_style_from(&theme::theme_file()).is_modern()),
+    );
+    out
+}
 
-    let smooth = tool("nfua-fonts").and_then(|f| {
-        let (rc, o, _) = run_cmd(&f, &["--status"]);
-        if rc != 0 {
-            return None;
+fn write_one(path: &Path, key: &str, v: Value) -> Result<(), String> {
+    let mut map = Map::new();
+    map.insert(key.into(), v);
+    config::merge_write(path, &map, &[], true).map(|_| ())
+}
+
+fn set_one(k: &str, v: bool, live: bool) -> Result<(), String> {
+    match k {
+        "font_smoothing" => {
+            theme::apply_font_smoothing_in(v, &theme::fonts_file(), &theme::fontconfig_file(), live)
         }
-        let v: Value = serde_json::from_str(&o).ok()?;
-        let s = v.get("setting")?.get("smoothing")?.as_str()?;
-        Some(s == "on")
-    });
-    out.insert("font_smoothing".into(), smooth);
+        "rounded_corners" => {
+            // Keep a radius the user already picked; only 0 <-> 8 is switched here.
+            if v == (corner_radius() > 0) {
+                return Ok(());
+            }
+            let r = if v { ROUNDED_CORNER_LPX } else { 0 };
+            write_one(&frame_look_paths()[0], "corner_radius", json!(r))
+        }
+        "window_physics" => {
+            // Keep elastic motion when it is already on.
+            if v == window_physics_on() {
+                return Ok(());
+            }
+            let mode = if v { "springs" } else { "off" };
+            // frames/config.json wins over wm/config.json and is what Settings & Personalize read;
+            // always write it there (plus legacy frames/settings.json if it already has the key)
+            // and keep wm/config.json in sync.
+            let [frames, legacy, wm] = frame_look_paths();
+            write_one(&frames, "window_physics", json!(mode))?;
+            if config::read(&legacy).contains_key("window_physics") {
+                write_one(&legacy, "window_physics", json!(mode))?;
+            }
+            write_one(&wm, "window_physics", json!(mode))
+        }
+        "modern_ui" => write_one(
+            &theme::theme_file(),
+            "ui_style",
+            json!(if v { theme::UiStyle::Modern } else { theme::UiStyle::Classic }.as_str()),
+        ),
+        _ => match BOOL_EFFECTS.iter().find(|e| e.0 == k) {
+            Some(&(_, file, key, _)) => write_one(&file(), key, json!(v)),
+            None => Err(format!("unknown visual effect: {k}")),
+        },
+    }
+}
 
-    let dc = desktop_config_path();
-    if tool("nfua-desktop").is_some() || dc.exists() {
-        let d = config::read(&dc);
-        let shadow = d
-            .get("label")
-            .and_then(|l| l.get("shadow"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let thumbs = d
-            .get("thumbnails")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        out.insert("icon_shadows".into(), Some(shadow));
-        out.insert("thumbnails".into(), Some(thumbs));
-    } else {
-        out.insert("icon_shadows".into(), None);
-        out.insert("thumbnails".into(), None);
+/// Shell programs that must re-read their settings after `changes`.
+pub fn effects_reload_targets(changes: &BTreeMap<String, bool>) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    let mut add = |d: &'static str| {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    };
+    for k in changes.keys() {
+        match k.as_str() {
+            "rounded_corners" | "window_physics" | "edge_snap" | "snap_assist" | "snap_bar"
+            | "snap_layouts_hover" | "shift_zones" | "snap_resize_adjacent" | "window_memory" => add("nfua-wm"),
+            "taskbar_previews" => add("nfua-taskbar"),
+            "thumbnails" | "icon_shadows" => add("nfua-desktop"),
+            "modern_ui" => {
+                add("nfua-wm");
+                add("nfua-taskbar");
+                add("nfua-desktop");
+            }
+            _ => {}
+        }
     }
     out
 }
 
+/// Write `changes` (only keys whose value differs should be passed) and make the running shell show
+/// them. Nothing is reloaded inside a test harness.
 pub fn set_effects(changes: &BTreeMap<String, bool>) -> Vec<(String, Option<String>)> {
-    let mut results = Vec::new();
-    for (k, &v) in changes {
-        let res: Result<(), String> = match k.as_str() {
-            "drag_contents" => set_drag_contents(v, xfconf),
-            "font_smoothing" => {
-                if let Some(f) = tool("nfua-fonts") {
-                    let (rc, _, err) = run_cmd(&f, &["--smoothing", if v { "on" } else { "off" }]);
-                    if rc != 0 {
-                        Err(err.trim().to_string())
-                    } else {
-                        Ok(())
-                    }
-                } else {
-                    Err("nfua-fonts is not installed".into())
-                }
-            }
-            "icon_shadows" | "thumbnails" => {
-                let dc = desktop_config_path();
-                let mut map = Map::new();
-                if k == "icon_shadows" {
-                    map.insert("label.shadow".into(), json!(v));
-                } else {
-                    map.insert("thumbnails".into(), json!(v));
-                }
-                config::merge_write(&dc, &map, &[], true).map(|_| ())
-            }
-            _ => Ok(()),
-        };
-        results.push((k.clone(), res.err()));
+    set_effects_with(changes, !paths::in_test() && !sysbus::in_harness())
+}
+
+/// [`set_effects`]; `live` = merge the X font resources and ask the shell daemons to reload.
+pub fn set_effects_with(changes: &BTreeMap<String, bool>, live: bool) -> Vec<(String, Option<String>)> {
+    let results: Vec<(String, Option<String>)> =
+        changes.iter().map(|(k, &v)| (k.clone(), set_one(k, v, live).err())).collect();
+    if live {
+        theme::reload_shell_daemons(&effects_reload_targets(changes));
     }
     results
 }
@@ -1477,32 +1618,6 @@ pub fn print_listing(d: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-
-    #[test]
-    fn xfconf_query_only_while_its_session_runs() {
-        let spawned = RefCell::new(Vec::new());
-        let with = |f: session::Facts| {
-            let spawned = &spawned;
-            move |args: &[&str]| {
-                xfconf_for(f, args, |a| {
-                    spawned.borrow_mut().push(a.join(" "));
-                    Ok("false".into())
-                })
-            }
-        };
-        let own = session::Facts { sessiond: true, nfua_desktop: true, ..Default::default() };
-        for f in [own, session::Facts::default()] {
-            assert_eq!(drag_contents(with(f)), None);
-            assert_eq!(set_drag_contents(true, with(f)), Err(NO_XFCONF.into()));
-            assert!(spawned.borrow().is_empty(), "{f:?}: {spawned:?}");
-        }
-        let old = session::Facts { old_session: true, ..Default::default() };
-        assert_eq!(drag_contents(with(old)), Some(true));
-        assert_eq!(set_drag_contents(false, with(old)), Ok(()));
-        assert_eq!(spawned.borrow().len(), 4);
-        assert!(spawned.borrow()[3].ends_with("/general/box_resize -s true"));
-    }
 
     #[test]
     fn autostart_exec_arguments_are_quoted_and_line_breaks_refused() {
@@ -1518,5 +1633,243 @@ mod tests {
         for bad in ["/usr/bin/x\nExec=/tmp/evil", "x\r", "", "   ", "a\0b"] {
             assert!(set_sunshine_autostart_desktop(true, bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// Sandboxed `XDG_CONFIG_HOME` with every config override cleared; restored on drop.
+    struct EffectsSandbox {
+        dir: PathBuf,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    static EFFECTS_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const SANDBOX_VARS: &[&str] = &[
+        "XDG_CONFIG_HOME",
+        "NFUA_SHELL_FONT_SMOOTHING",
+        "NFUA_SHELL_FONTS_FILE",
+        "NFUA_SHELL_THEME_FILE",
+        "NFUA_SHELL_UI_STYLE",
+        "NFUA_DESKTOP_CONFIG_DIR",
+        "NFUA_TASKBAR_CONFIG_DIR",
+        "NFUA_EXPLORER_CONFIG",
+    ];
+
+    impl EffectsSandbox {
+        fn new(tag: &str) -> Self {
+            let lock = EFFECTS_ENV.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = env::temp_dir().join(format!("nfua-sysprop-effects-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let saved = SANDBOX_VARS.iter().map(|&k| (k, env::var_os(k))).collect();
+            for k in SANDBOX_VARS {
+                env::remove_var(k);
+            }
+            env::set_var("XDG_CONFIG_HOME", &dir);
+            Self { dir, saved, _lock: lock }
+        }
+
+        fn file(&self, rel: &str) -> PathBuf {
+            self.dir.join(rel)
+        }
+
+        fn seed(&self, rel: &str, v: Value) {
+            let p = self.file(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, v.to_string()).unwrap();
+        }
+
+        fn read(&self, rel: &str) -> Map<String, Value> {
+            config::read(&self.file(rel))
+        }
+    }
+
+    impl Drop for EffectsSandbox {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(v) => env::set_var(k, v),
+                    None => env::remove_var(k),
+                }
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn effect_map(pairs: &[(&str, bool)]) -> BTreeMap<String, bool> {
+        pairs.iter().map(|&(k, v)| (k.to_string(), v)).collect()
+    }
+
+    fn current() -> BTreeMap<String, bool> {
+        effects().into_iter().map(|(k, v)| (k, v.expect("every effect is a real switch"))).collect()
+    }
+
+    #[test]
+    fn every_visual_effect_is_live_on_a_clean_system() {
+        let _sb = EffectsSandbox::new("clean");
+        let e = effects();
+        assert_eq!(e.len(), 15);
+        for &(k, _) in EFFECTS {
+            assert!(matches!(e.get(k), Some(Some(_))), "{k} is greyed out");
+        }
+        let expect = effect_map(&[
+            ("font_smoothing", true),
+            ("rounded_corners", false),
+            ("window_physics", false),
+            ("edge_snap", true),
+            ("snap_assist", true),
+            ("snap_bar", false),
+            ("snap_layouts_hover", false),
+            ("shift_zones", true),
+            ("snap_resize_adjacent", true),
+            ("window_memory", true),
+            ("taskbar_previews", true),
+            ("thumbnails", true),
+            ("folder_previews", true),
+            ("icon_shadows", true),
+            ("modern_ui", false),
+        ]);
+        assert_eq!(current(), expect);
+        // Labels are unique and EFFECTS lists every key exactly once.
+        let keys: HashSet<&str> = EFFECTS.iter().map(|e| e.0).collect();
+        assert_eq!(keys.len(), EFFECTS.len());
+    }
+
+    #[test]
+    fn set_effects_round_trips_and_keeps_sibling_keys() {
+        let sb = EffectsSandbox::new("roundtrip");
+        sb.seed("nfua/wm/config.json", json!({"focus_mode": "sloppy", "workspaces": 6}));
+        sb.seed("nfua/frames/config.json", json!({"button_side": "left"}));
+        sb.seed("nfua/taskbar/config.json", json!({"tasks": {"labels": "never"}, "style": "modern"}));
+        sb.seed("nfua/desktop/config.json", json!({"label": {"color": "#ffffff"}, "icon_size": 48}));
+        sb.seed("nfua/explorer/config.json", json!({"view": "details"}));
+        sb.seed("nfua/shell/theme.json", json!({"accent": "#00ffcc", "shell": "dark"}));
+        sb.seed("nfua/shell/fonts.json", json!({"ui_size": 10}));
+
+        let flipped: BTreeMap<String, bool> = current().into_iter().map(|(k, v)| (k, !v)).collect();
+        let res = set_effects_with(&flipped, false);
+        assert!(res.iter().all(|(_, e)| e.is_none()), "{res:?}");
+        assert_eq!(current(), flipped);
+
+        let wm = sb.read("nfua/wm/config.json");
+        assert_eq!(wm["window_physics"], json!("springs"));
+        assert_eq!(wm["snap_bar"], json!(true));
+        assert_eq!(wm["snap_layouts_hover"], json!(true));
+        assert_eq!(wm["edge_snap"], json!(false));
+        assert_eq!(wm["focus_mode"], json!("sloppy"));
+        assert_eq!(wm["workspaces"], json!(6));
+        let fr = sb.read("nfua/frames/config.json");
+        assert_eq!(fr["corner_radius"], json!(8));
+        assert_eq!(fr["window_physics"], json!("springs"));
+        assert_eq!(fr["button_side"], json!("left"));
+        let tb = sb.read("nfua/taskbar/config.json");
+        assert_eq!(tb["tasks"]["previews"], json!(false));
+        assert_eq!(tb["tasks"]["labels"], json!("never"));
+        assert_eq!(tb["style"], json!("modern"));
+        let dk = sb.read("nfua/desktop/config.json");
+        assert_eq!(dk["thumbnails"], json!(false));
+        assert_eq!(dk["label"]["shadow"], json!(false));
+        assert_eq!(dk["label"]["color"], json!("#ffffff"));
+        assert_eq!(dk["icon_size"], json!(48));
+        let ex = sb.read("nfua/explorer/config.json");
+        assert_eq!(ex["folder_previews"], json!(false));
+        assert_eq!(ex["view"], json!("details"));
+        let th = sb.read("nfua/shell/theme.json");
+        assert_eq!(th["ui_style"], json!("modern"));
+        assert_eq!(th["accent"], json!("#00ffcc"));
+        let fo = sb.read("nfua/shell/fonts.json");
+        assert_eq!(fo["smoothing"], json!("off"));
+        assert_eq!(fo["ui_size"], json!(10));
+        let fc = fs::read_to_string(sb.file("fontconfig/fonts.conf")).unwrap();
+        assert!(fc.contains(r#"name="antialias"><bool>false</bool>"#));
+
+        // And back again.
+        let back: BTreeMap<String, bool> = flipped.iter().map(|(k, &v)| (k.clone(), !v)).collect();
+        assert!(set_effects_with(&back, false).iter().all(|(_, e)| e.is_none()));
+        assert_eq!(current(), back);
+        assert_eq!(sb.read("nfua/frames/config.json")["corner_radius"], json!(0));
+        assert_eq!(sb.read("nfua/frames/config.json")["window_physics"], json!("off"));
+        assert_eq!(sb.read("nfua/wm/config.json")["window_physics"], json!("off"));
+        assert_eq!(sb.read("nfua/shell/theme.json")["ui_style"], json!("classic"));
+        assert_eq!(sb.read("nfua/shell/fonts.json")["smoothing"], json!("on"));
+        assert_eq!(sb.read("nfua/taskbar/config.json")["tasks"]["previews"], json!(true));
+        assert_eq!(sb.read("nfua/explorer/config.json")["folder_previews"], json!(true));
+    }
+
+    #[test]
+    fn corners_and_motion_keep_user_choices_and_frames_precedence() {
+        let sb = EffectsSandbox::new("frames");
+        // A radius the user picked and elastic motion both count as on and are left alone.
+        sb.seed("nfua/frames/config.json", json!({"corner_radius": 12}));
+        sb.seed("nfua/wm/config.json", json!({"window_physics": "elastic"}));
+        assert_eq!(effects()["rounded_corners"], Some(true));
+        assert_eq!(effects()["window_physics"], Some(true));
+        set_effects_with(&effect_map(&[("rounded_corners", true), ("window_physics", true)]), false);
+        assert_eq!(sb.read("nfua/frames/config.json")["corner_radius"], json!(12));
+        assert_eq!(sb.read("nfua/wm/config.json")["window_physics"], json!("elastic"));
+
+        // frames/config.json wins over wm/config.json: an "off" there is what the WM uses ...
+        sb.seed("nfua/frames/config.json", json!({"window_physics": "off", "corner_radius": "0"}));
+        assert_eq!(effects()["window_physics"], Some(false));
+        assert_eq!(effects()["rounded_corners"], Some(false));
+        // ... so turning motion on switches it there too and it is never shadowed.
+        set_effects_with(&effect_map(&[("window_physics", true), ("rounded_corners", true)]), false);
+        assert_eq!(sb.read("nfua/frames/config.json")["window_physics"], json!("springs"));
+        assert_eq!(sb.read("nfua/wm/config.json")["window_physics"], json!("springs"));
+        assert_eq!(sb.read("nfua/frames/config.json")["corner_radius"], json!(8));
+        assert_eq!(effects()["window_physics"], Some(true));
+        set_effects_with(&effect_map(&[("window_physics", false)]), false);
+        assert_eq!(sb.read("nfua/frames/config.json")["window_physics"], json!("off"));
+        assert_eq!(effects()["window_physics"], Some(false));
+
+        assert!(set_effects_with(&effect_map(&[("drag_contents", true)]), false)[0].1.is_some());
+    }
+
+    #[test]
+    fn visual_effect_presets_match_their_maps() {
+        let auto = effect_map(&[
+            ("window_physics", false),
+            ("edge_snap", true),
+            ("snap_assist", true),
+            ("shift_zones", true),
+            ("snap_resize_adjacent", true),
+            ("window_memory", true),
+            ("taskbar_previews", true),
+            ("thumbnails", true),
+            ("folder_previews", true),
+            ("icon_shadows", true),
+            ("font_smoothing", false),
+            ("rounded_corners", false),
+            ("snap_bar", false),
+            ("snap_layouts_hover", false),
+            ("modern_ui", false),
+        ]);
+        assert_eq!(effects_preset(0).unwrap(), auto);
+        let all = |v: bool| -> BTreeMap<String, bool> { EFFECTS.iter().map(|&(k, _)| (k.to_string(), v)).collect() };
+        assert_eq!(effects_preset(1).unwrap(), all(true));
+        assert_eq!(effects_preset(2).unwrap(), all(false));
+        assert_eq!(effects_preset(3), None);
+        for i in 0..3 {
+            assert_eq!(matching_preset(&effects_preset(i).unwrap()), i);
+        }
+        let mut custom = auto.clone();
+        custom.insert("snap_bar".into(), true);
+        assert_eq!(matching_preset(&custom), 3);
+        assert_eq!(matching_preset(&BTreeMap::new()), 3);
+    }
+
+    #[test]
+    fn effect_changes_reload_only_the_programs_that_show_them() {
+        assert_eq!(effects_reload_targets(&effect_map(&[("snap_bar", true)])), vec!["nfua-wm"]);
+        assert_eq!(effects_reload_targets(&effect_map(&[("taskbar_previews", false)])), vec!["nfua-taskbar"]);
+        assert_eq!(
+            effects_reload_targets(&effect_map(&[("icon_shadows", true), ("thumbnails", false)])),
+            vec!["nfua-desktop"]
+        );
+        assert_eq!(
+            effects_reload_targets(&effect_map(&[("modern_ui", true)])),
+            vec!["nfua-wm", "nfua-taskbar", "nfua-desktop"]
+        );
+        assert!(effects_reload_targets(&effect_map(&[("folder_previews", true), ("font_smoothing", true)])).is_empty());
     }
 }

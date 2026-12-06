@@ -494,6 +494,7 @@ pub fn build_history_revert_request(entry: &AptHistoryEntry) -> Result<PlanReque
         packages: if op == "remove" { to_remove.clone() } else { to_install },
         remove: if op == "change" { to_remove } else { Vec::new() },
         deb: None,
+        deb_sha256: None,
         accept_remove: Vec::new(),
         accept_downgrade,
         licence_accepted: false,

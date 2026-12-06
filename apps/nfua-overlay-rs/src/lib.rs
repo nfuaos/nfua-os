@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::cli;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
 use nfua_common_rs::modern_ui::ModernTokens;
@@ -46,7 +48,8 @@ use x11rb::protocol::randr::ConnectionExt as RandrExt;
 use x11rb::protocol::shape::{self, ConnectionExt as ShapeExt};
 use x11rb::protocol::xproto::{
     Arc, AtomEnum, BackPixmap, ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux,
-    EventMask, Gravity, InputFocus, KeyButMask, Rectangle, StackMode, WindowClass,
+    EventMask, Gravity, ImageFormat, ImageOrder, InputFocus, KeyButMask, Rectangle, StackMode,
+    WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -342,6 +345,140 @@ fn apply_rounded_shape(
     }
 }
 
+/// Capture the exact live desktop/game rectangle `(wx, wy, cw, ch)` from the X11 root window
+/// before mapping `panel_win` and apply a fast 2-pass separable frosted glass blur.
+/// Gracefully returns `None` on unsupported byte orders, off-screen/headless errors, or BadMatch.
+fn capture_blurred_backdrop(
+    conn: &RustConnection,
+    screen_num: usize,
+    wx: i32,
+    wy: i32,
+    cw: u32,
+    ch: u32,
+    scale: f32,
+) -> Option<Vec<u8>> {
+    if cw == 0 || ch == 0 || conn.setup().image_byte_order != ImageOrder::LSB_FIRST {
+        return None;
+    }
+    let screen = conn.setup().roots.get(screen_num)?;
+    let rw = i32::from(screen.width_in_pixels);
+    let rh = i32::from(screen.height_in_pixels);
+    let rx0 = wx.max(0);
+    let ry0 = wy.max(0);
+    let rx1 = (wx.saturating_add(cw as i32)).min(rw);
+    let ry1 = (wy.saturating_add(ch as i32)).min(rh);
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return None;
+    }
+    let gw = (rx1 - rx0) as u16;
+    let gh = (ry1 - ry0) as u16;
+    let img = conn
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            screen.root,
+            rx0 as i16,
+            ry0 as i16,
+            gw,
+            gh,
+            u32::MAX,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let row_bytes = usize::from(gw).checked_mul(4)?;
+    let needed_src = row_bytes.checked_mul(usize::from(gh))?;
+    if img.depth < 24 || img.data.len() < needed_src {
+        return None;
+    }
+    let radius = (5.0 * scale).round().clamp(4.0, 14.0) as usize;
+    let blurred = if rx0 == wx && ry0 == wy && u32::from(gw) == cw && u32::from(gh) == ch {
+        draw::frosted_blur_bgra(&img.data, cw, ch, radius)
+    } else {
+        let total = (cw as usize).checked_mul(ch as usize)?.checked_mul(4)?;
+        let mut buf = vec![0u8; total];
+        for px in buf.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[18, 12, 9, 255]);
+        }
+        let ox = (rx0 - wx) as usize;
+        let oy = (ry0 - wy) as usize;
+        for y in 0..usize::from(gh) {
+            let src_off = y * row_bytes;
+            let dst_off = ((oy + y) * (cw as usize) + ox) * 4;
+            buf[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&img.data[src_off..src_off + row_bytes]);
+        }
+        draw::frosted_blur_bgra(&buf, cw, ch, radius)
+    };
+    if blurred.is_empty() {
+        None
+    } else {
+        Some(blurred)
+    }
+}
+
+fn is_fullscreen_active(conn: &RustConnection, screen_num: usize) -> bool {
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return false;
+    };
+    let Ok(atom_c) = conn.intern_atom(false, b"_NFUA_FULLSCREEN_ACTIVE") else {
+        return false;
+    };
+    let Ok(atom_r) = atom_c.reply() else {
+        return false;
+    };
+    let Ok(prop_c) = conn.get_property(
+        false,
+        screen.root,
+        atom_r.atom,
+        AtomEnum::CARDINAL,
+        0,
+        1,
+    ) else {
+        return false;
+    };
+    prop_c
+        .reply()
+        .ok()
+        .and_then(|r| r.value32().and_then(|mut it| it.next()))
+        .is_some_and(|v| v == 1)
+}
+
+/// Resize/crop an existing blurred panel backdrop without unmapping `panel_win` (so active
+/// keyboard & pointer grabs are never dropped when opening or closing drawers).
+fn adapt_panel_backdrop(
+    prev: Option<&(i32, i32, u32, u32, Vec<u8>)>,
+    wx: i32,
+    wy: i32,
+    cw: u32,
+    ch: u32,
+) -> Option<(i32, i32, u32, u32, Vec<u8>)> {
+    let (bx, by, bw, bh, src) = prev?;
+    if *bw == 0 || *bh == 0 || cw == 0 || ch == 0 {
+        return None;
+    }
+    let expected_src = (*bw as usize).checked_mul(*bh as usize)?.checked_mul(4)?;
+    if src.len() < expected_src {
+        return None;
+    }
+    let total = (cw as usize).checked_mul(ch as usize)?.checked_mul(4)?;
+    let mut dst = vec![0u8; total];
+    let bw_i = *bw as i32;
+    let bh_i = *bh as i32;
+    let cw_u = cw as usize;
+    for ny in 0..ch as i32 {
+        let sy = (wy + ny - *by).clamp(0, bh_i - 1) as usize;
+        let src_row = sy * (*bw as usize);
+        let dst_row = (ny as usize) * cw_u;
+        for nx in 0..cw as i32 {
+            let sx = (wx + nx - *bx).clamp(0, bw_i - 1) as usize;
+            let soff = (src_row + sx) * 4;
+            let doff = (dst_row + nx as usize) * 4;
+            dst[doff..doff + 4].copy_from_slice(&src[soff..soff + 4]);
+        }
+    }
+    Some((wx, wy, cw, ch, dst))
+}
+
 /// Detect the active window's friendly app/game name via `_NET_ACTIVE_WINDOW` -> `WM_CLASS`,
 /// falling back cleanly to `"Desktop"`.
 fn active_game_name(conn: &RustConnection, screen_num: usize) -> String {
@@ -465,7 +602,7 @@ fn create_or_window(
     .ok()?;
     conn.create_gc(gc, win, &CreateGCAux::new()).ok()?;
     window_geom::set_wm_class(conn, win, APP, DISPLAY_NAME);
-    window_geom::set_window_title(conn, win, DISPLAY_NAME);
+    window_geom::set_window_title(conn, win, i18n::tr("NFUA Overlay"));
     Some((win, gc))
 }
 
@@ -554,7 +691,7 @@ fn send_capture_cmd(line: &str) -> (bool, Value) {
     }
     (
         false,
-        json!({"done": false, "why": "the capture daemon is not running"}),
+        json!({"done": false, "why": i18n::tr("the capture daemon is not running")}),
     )
 }
 
@@ -581,9 +718,6 @@ struct UiRes {
     dot_gc: u32,
     dot_surf: ShmSurface,
     dot_shaped: bool,
-    hud_win: u32,
-    hud_gc: u32,
-    hud_surf: ShmSurface,
 }
 
 impl UiRes {
@@ -611,14 +745,10 @@ impl UiRes {
         let (dot_win, dot_gc) =
             create_or_window(&conn, screen_num, 0, 0, 100, 32, EventMask::EXPOSURE)?;
         let dot_shaped = apply_clickthrough(&conn, dot_win);
-        let (hud_win, hud_gc) =
-            create_or_window(&conn, screen_num, 0, 0, 100, 100, EventMask::EXPOSURE)?;
-        let _ = apply_clickthrough(&conn, hud_win);
 
         let panel_surf = ShmSurface::new(&conn);
         let splash_surf = ShmSurface::new(&conn);
         let dot_surf = ShmSurface::new(&conn);
-        let hud_surf = ShmSurface::new(&conn);
         let cursors = CursorManager::new(&conn, screen_num, scale);
         Some((
             conn,
@@ -643,14 +773,12 @@ impl UiRes {
                 dot_gc,
                 dot_surf,
                 dot_shaped,
-                hud_win,
-                hud_gc,
-                hud_surf,
             },
         ))
     }
 
     fn reload_theme_and_fonts(&mut self) -> Palette {
+        i18n::reload_active_locale();
         self.text.set_mode(match shell_theme::font_smoothing() {
             FontSmoothing::Off => TextMode::HardPixel,
             FontSmoothing::On => TextMode::Smooth,
@@ -662,7 +790,6 @@ impl UiRes {
         self.panel_surf.release(conn);
         self.splash_surf.release(conn);
         self.dot_surf.release(conn);
-        self.hud_surf.release(conn);
         self.menu_icons.clear();
         self.text.flush_cache();
         let _ = conn.flush();
@@ -684,21 +811,23 @@ struct DaemonCtx {
     dot_visible: bool,
     dot_spec: Option<StatusPillSpec>,
     dot_geom: [i32; 4],
+    /// Always `false` in the daemon: the X11 corner preview window is ONLY mapped inside
+    /// `settings_win::open_hud_preview_window` when the user explicitly clicks Preview.
     hud_visible: bool,
-    hud_geom: [i32; 4],
     hud_state: CornerHudState,
     capture: CaptureController,
-    sys: SysSampler,
     panel: PanelState,
     pal: Palette,
     last_refresh: Instant,
     last_gpu: Instant,
-    last_hud_tick: Instant,
     idle_since: Option<Instant>,
     /// When the own hotkey opened the panel, until the session's `TOGGLE` for that press came.
     hotkey_opened: Option<Instant>,
     idle_quit_ms: u64,
     no_grab: bool,
+    /// Cached live X11 frosted backdrop `(wx, wy, cw, ch, blurred_bgra)` captured BEFORE mapping
+    /// `panel_win` so hover/click repaints reuse it cleanly without self-capture darkening.
+    panel_backdrop: Option<(i32, i32, u32, u32, Vec<u8>)>,
     events: Vec<Value>,
     event_seq: u64,
 }
@@ -729,19 +858,17 @@ impl DaemonCtx {
             dot_spec: None,
             dot_geom: [0; 4],
             hud_visible: false,
-            hud_geom: [0; 4],
             hud_state: CornerHudState::new(160.0),
             capture: CaptureController::new(),
-            sys: SysSampler::new(),
             panel,
             pal,
             last_refresh: Instant::now(),
             last_gpu: Instant::now(),
-            last_hud_tick: Instant::now(),
             idle_since: None,
             hotkey_opened: None,
             idle_quit_ms,
             no_grab,
+            panel_backdrop: None,
             events: Vec::new(),
             event_seq: 0,
         }
@@ -852,7 +979,7 @@ impl DaemonCtx {
                 conn,
                 res,
                 "error",
-                &json!({"title": "Instant Replay stopped", "subtitle": e, "tone": "warn", "icon": "replay"}),
+                &json!({"title": i18n::tr("Instant Replay stopped"), "subtitle": e, "tone": "warn", "icon": "replay"}),
             );
         }
         self.sync_status_pill(conn, res);
@@ -892,7 +1019,12 @@ impl DaemonCtx {
             self.execute_action(conn, res, PanelAction::ToggleReplay, None);
         }
         if want != self.panel.cap.replay {
-            let why = self.panel.cap.last_error.as_deref().unwrap_or("Instant Replay failed");
+            let why = self
+                .panel
+                .cap
+                .last_error
+                .as_deref()
+                .unwrap_or_else(|| i18n::tr("Instant Replay failed"));
             return format!("ERR {why}");
         }
         format!("OK {}", json!({"replay": want, "seconds": self.panel.cfg.replay_seconds}))
@@ -917,7 +1049,7 @@ impl DaemonCtx {
                 (false, ans) => Err(ans
                     .get("why")
                     .and_then(Value::as_str)
-                    .unwrap_or("Replay save failed")
+                    .unwrap_or_else(|| i18n::tr("Replay save failed"))
                     .to_string()),
             }
         } else {
@@ -939,7 +1071,7 @@ impl DaemonCtx {
                     conn,
                     res,
                     "error",
-                    &json!({"title": "Replay not saved", "subtitle": e, "tone": "warn", "icon": "replay"}),
+                    &json!({"title": i18n::tr("Replay not saved"), "subtitle": e, "tone": "warn", "icon": "replay"}),
                 );
                 Err(e)
             }
@@ -947,7 +1079,9 @@ impl DaemonCtx {
     }
 
     fn sync_status_pill(&mut self, conn: &RustConnection, res: &mut UiRes) {
-        if !self.dry_run && lockwatch::is_session_locked() {
+        if (!self.dry_run && lockwatch::is_session_locked())
+            || is_fullscreen_active(conn, res.screen_num)
+        {
             self.hide_status_pill(conn, res);
             return;
         }
@@ -971,16 +1105,7 @@ impl DaemonCtx {
         let scale = detect_scale_strict(Some(conn), res.screen_num);
         res.scale = scale;
         let (w, h) = spec.measure(&mut res.text, scale);
-        let (x, y) = spec.place(
-            &self.panel.cfg.dot,
-            scr.0,
-            scr.1,
-            scr.2,
-            scr.3,
-            w as i32,
-            h as i32,
-            scale,
-        );
+        let (x, y) = spec.place(&self.panel.cfg.dot, scr, (w as i32, h as i32), scale);
         res.dot_surf.ensure_size(conn, w, h);
         spec.render(
             &mut res.dot_surf,
@@ -1098,7 +1223,7 @@ impl DaemonCtx {
         let (pw, ph) = self.panel.compute_size(scale, true);
         let (raw_x, raw_y) = self
             .panel
-            .compute_position(scr.0, scr.1, scr.2, scr.3, pw as i32, ph as i32, scale);
+            .compute_position(scr, (pw as i32, ph as i32), scale);
         let (wx, wy, cw, ch) = window_geom::clamp_to_workarea(
             conn,
             res.screen_num,
@@ -1114,12 +1239,44 @@ impl DaemonCtx {
         self.panel.win_w = cw;
         self.panel.win_h = ch;
 
+        let backdrop_matches = self
+            .panel_backdrop
+            .as_ref()
+            .is_some_and(|(bx, by, bw, bh, _)| *bx == wx && *by == wy && *bw == cw && *bh == ch);
+        let need_map = map_and_raise;
+        if !backdrop_matches {
+            if self.panel_visible && !need_map {
+                // Keep `panel_win` mapped so modal keyboard & pointer grabs stay intact during
+                // resize (e.g. toggling a drawer); reuse/clamp the existing blurred backdrop.
+                if let Some(adapted) =
+                    adapt_panel_backdrop(self.panel_backdrop.as_ref(), wx, wy, cw, ch)
+                {
+                    self.panel_backdrop = Some(adapted);
+                }
+            } else {
+                self.panel_backdrop =
+                    capture_blurred_backdrop(conn, res.screen_num, wx, wy, cw, ch, scale)
+                        .map(|px| (wx, wy, cw, ch, px));
+            }
+        }
+
         res.panel_surf.ensure_size(conn, cw, ch);
+        let backdrop_slice = self
+            .panel_backdrop
+            .as_ref()
+            .and_then(|(bx, by, bw, bh, px)| {
+                if *bx == wx && *by == wy && *bw == cw && *bh == ch {
+                    Some(px.as_slice())
+                } else {
+                    None
+                }
+            });
         self.panel.render(
             &mut res.panel_surf,
             &mut res.text,
             &mut res.icons,
             &self.pal,
+            backdrop_slice,
             scale,
             true,
         );
@@ -1141,11 +1298,11 @@ impl DaemonCtx {
             .y(wy)
             .width(cw)
             .height(ch);
-        if map_and_raise {
+        if need_map {
             cfg_aux = cfg_aux.stack_mode(StackMode::ABOVE);
         }
         let _ = conn.configure_window(res.panel_win, &cfg_aux);
-        if map_and_raise {
+        if need_map {
             let _ = conn.map_window(res.panel_win);
         }
         let depth = conn.setup().roots[res.screen_num].root_depth;
@@ -1165,7 +1322,7 @@ impl DaemonCtx {
             .get("corner")
             .and_then(Value::as_str)
             .unwrap_or(&self.panel.cfg.dot);
-        let (x, y) = spec.place(corner, scr.0, scr.1, scr.2, scr.3, w as i32, h as i32, scale);
+        let (x, y) = spec.place(corner, scr, (w as i32, h as i32), scale);
 
         res.splash_surf.ensure_size(conn, w, h);
         spec.render(
@@ -1222,67 +1379,77 @@ impl DaemonCtx {
         }
     }
 
-    fn paint_corner_hud(&mut self, conn: &RustConnection, res: &mut UiRes, map_and_raise: bool) {
-        let (scr, hz) = query_screen_info(conn, res.screen_num);
-        self.hud_state.step(hz);
-        self.sys.sample();
-        let scale = res.scale;
-        let (w, h) = corner::measure_corner_hud(&self.panel.cfg, scale);
-        let (x, y) = corner::place_corner_hud(
-            &self.panel.cfg,
-            scr.0,
-            scr.1,
-            scr.2,
-            scr.3,
-            w as i32,
-            h as i32,
-            scale,
-        );
-        res.hud_surf.ensure_size(conn, w, h);
-        corner::render_corner_hud(
-            &mut res.hud_surf,
-            &mut res.text,
-            &self.panel.cfg,
-            &self.pal,
-            self.panel.gpu.as_ref(),
-            &self.sys,
-            &self.hud_state,
-            scale,
-        );
-        let r_hud =
-            ModernTokens::radius_px(self.pal.tok.r_card, w as i32, h as i32, scale) as u16;
-        let _ = apply_rounded_shape(conn, res.hud_win, w as u16, h as u16, r_hud, true);
-        let mut aux = ConfigureWindowAux::new().x(x).y(y).width(w).height(h);
-        if map_and_raise {
-            aux = aux.stack_mode(StackMode::ABOVE);
-        }
-        let _ = conn.configure_window(res.hud_win, &aux);
-        if map_and_raise {
-            let _ = conn.map_window(res.hud_win);
-        }
-        let depth = conn.setup().roots[res.screen_num].root_depth;
-        let _ = res.hud_surf.present(conn, res.hud_win, res.hud_gc, depth);
-        let _ = conn.flush();
-        self.hud_geom = [x, y, w as i32, h as i32];
-        self.hud_visible = true;
-        self.panel.hud_visible = true;
-    }
-
-    fn hide_corner_hud(&mut self, conn: &RustConnection, res: &mut UiRes) {
-        if self.hud_visible {
-            let _ = conn.unmap_window(res.hud_win);
-            res.hud_surf.release(conn);
-            let _ = conn.flush();
-        }
+    /// Cycle Performance HUD (`off -> minimal -> full -> off`) and atomically sync MangoHud.conf.
+    /// Never maps any X11 corner window on desktop or over fullscreen games.
+    fn cycle_hud_mode_at(&mut self, cfg_path: &Path, mango_path: &Path) -> &'static str {
+        let (patch, next_mode) = settings::cycle_hud_mode_patch(&self.panel.cfg);
+        let _ = settings::apply_settings_at(cfg_path, mango_path, patch);
+        self.panel.cfg = OverlaySettings::from_path(cfg_path);
         self.hud_visible = false;
         self.panel.hud_visible = false;
-        if !self.panel_visible
-            && !self.splash_visible
-            && !self.dot_visible
-            && !self.capture.is_busy()
-        {
-            res.release_surfaces(conn);
+        self.push_event(
+            "hud_mode",
+            json!({
+                "mode": next_mode,
+                "preset": self.panel.cfg.hud_preset,
+                "hud_start": self.panel.cfg.hud_start,
+            }),
+        );
+        next_mode
+    }
+
+    fn cycle_hud_mode(&mut self) -> &'static str {
+        let cfg_p = settings::settings_path();
+        let mango_p = settings::mango_conf_path();
+        self.cycle_hud_mode_at(&cfg_p, &mango_p)
+    }
+
+    fn set_hud_mode_at(&mut self, mode: &str, cfg_path: &Path, mango_path: &Path) {
+        let mut m = Map::new();
+        match mode {
+            "off" => {
+                m.insert("hud_start".into(), json!("hidden"));
+            }
+            "minimal" => {
+                if matches!(self.panel.cfg.hud_preset.as_str(), "pro" | "detailed" | "custom") {
+                    m.insert("hud_full_preset".into(), json!(self.panel.cfg.hud_preset));
+                }
+                m.insert("hud_preset".into(), json!("minimal"));
+                m.insert("hud_start".into(), json!("shown"));
+            }
+            _ => {
+                if self.panel.cfg.hud_preset == "minimal" {
+                    let full = if matches!(
+                        self.panel.cfg.hud_full_preset.as_str(),
+                        "pro" | "detailed" | "custom"
+                    ) {
+                        self.panel.cfg.hud_full_preset.as_str()
+                    } else {
+                        "pro"
+                    };
+                    m.insert("hud_preset".into(), json!(full));
+                }
+                m.insert("hud_start".into(), json!("shown"));
+            }
         }
+        let _ = settings::apply_settings_at(cfg_path, mango_path, m);
+        self.panel.cfg = OverlaySettings::from_path(cfg_path);
+        self.hud_visible = false;
+        self.panel.hud_visible = false;
+        self.push_event(
+            "hud_mode",
+            json!({
+                "mode": self.panel.hud_mode(),
+                "preset": self.panel.cfg.hud_preset,
+                "hud_start": self.panel.cfg.hud_start,
+            }),
+        );
+    }
+
+    fn set_hud_mode(&mut self, mode: &str) {
+        let cfg_p = settings::settings_path();
+        let mango_p = settings::mango_conf_path();
+        self.set_hud_mode_at(mode, &cfg_p, &mango_p);
     }
 
     fn open_panel(&mut self, conn: &RustConnection, res: &mut UiRes) {
@@ -1297,7 +1464,13 @@ impl DaemonCtx {
         self.refresh_capture_state();
         self.panel.gpu = gpu::probe_gpu();
         self.panel.set_drawer(None);
-        self.panel.select_key("replay");
+        self.panel.select_key(if self.panel.replay_unavailable() {
+            "replay_install"
+        } else {
+            "replay_toggle"
+        });
+        self.panel.clear_kbd_focus();
+        self.panel_backdrop = None;
         self.panel_visible = true;
         self.last_refresh = Instant::now();
         self.last_gpu = Instant::now();
@@ -1311,11 +1484,16 @@ impl DaemonCtx {
         self.panel.grabbed = false;
         self.panel.mouse_grabbed = false;
         self.panel.hover_key = None;
+        self.panel.clear_kbd_focus();
         self.panel.active_drag_slider = None;
         self.panel.set_drawer(None);
         let _ = conn.unmap_window(res.panel_win);
         res.panel_surf.release(conn);
+        self.panel_backdrop = None;
+        res.menu_icons.clear();
+        res.text.flush_cache();
         let _ = conn.flush();
+        shm_surface::trim_heap();
         write_runtime_flag(&settings::panel_flag_path(), false);
         if !self.splash_visible
             && !self.hud_visible
@@ -1387,13 +1565,13 @@ impl DaemonCtx {
                         let why = ans
                             .get("why")
                             .and_then(Value::as_str)
-                            .unwrap_or("Instant Replay failed");
+                            .unwrap_or_else(|| i18n::tr("Instant Replay failed"));
                         self.panel.cap.last_error = Some(why.to_string());
                         self.show_splash(
                             conn,
                             res,
                             "error",
-                            &json!({"title": "Instant Replay failed", "subtitle": why, "tone": "warn", "icon": "replay"}),
+                            &json!({"title": i18n::tr("Instant Replay failed"), "subtitle": why, "tone": "warn", "icon": "replay"}),
                         );
                     }
                     self.refresh_capture_state();
@@ -1416,7 +1594,7 @@ impl DaemonCtx {
                                 conn,
                                 res,
                                 "error",
-                                &json!({"title": "Instant Replay failed", "subtitle": e, "tone": "warn", "icon": "replay"}),
+                                &json!({"title": i18n::tr("Instant Replay failed"), "subtitle": e, "tone": "warn", "icon": "replay"}),
                             );
                         }
                     }
@@ -1439,7 +1617,7 @@ impl DaemonCtx {
                             conn,
                             res,
                             "error",
-                            &json!({"title": "App Installer", "subtitle": e, "tone": "warn", "icon": "replay"}),
+                            &json!({"title": i18n::tr("App Installer"), "subtitle": e, "tone": "warn", "icon": "replay"}),
                         );
                     }
                 }
@@ -1479,13 +1657,13 @@ impl DaemonCtx {
                         let why = ans
                             .get("why")
                             .and_then(Value::as_str)
-                            .unwrap_or("Recording failed");
+                            .unwrap_or_else(|| i18n::tr("Recording failed"));
                         self.panel.cap.last_error = Some(why.to_string());
                         self.show_splash(
                             conn,
                             res,
                             "error",
-                            &json!({"title": "Recording failed", "subtitle": why, "tone": "warn", "icon": "record"}),
+                            &json!({"title": i18n::tr("Recording failed"), "subtitle": why, "tone": "warn", "icon": "record"}),
                         );
                     }
                     self.refresh_capture_state();
@@ -1515,7 +1693,7 @@ impl DaemonCtx {
                                 conn,
                                 res,
                                 "error",
-                                &json!({"title": "Recording failed", "subtitle": e, "tone": "warn", "icon": "record"}),
+                                &json!({"title": i18n::tr("Recording failed"), "subtitle": e, "tone": "warn", "icon": "record"}),
                             );
                         }
                     }
@@ -1572,16 +1750,15 @@ impl DaemonCtx {
                         conn,
                         res,
                         "error",
-                        &json!({"title": "Screenshot failed", "subtitle": e, "tone": "warn", "icon": "shot"}),
+                        &json!({"title": i18n::tr("Screenshot failed"), "subtitle": e, "tone": "warn", "icon": "shot"}),
                     );
                 }
             }
             PanelAction::OpenSettings(page) => {
                 let _ = settings_win::open_settings_window(page.as_deref(), self.dry_run);
                 self.panel.cfg = OverlaySettings::load();
-                if self.hud_visible {
-                    self.paint_corner_hud(conn, res, false);
-                }
+                self.panel.bench_cfg = settings::BenchSettings::load();
+                self.panel.bench_running = capture::bench_is_running();
                 self.push_event("settings_closed", json!({"page": page}));
             }
             PanelAction::OpenBenchmarks => {
@@ -1591,9 +1768,6 @@ impl DaemonCtx {
             PanelAction::OpenHudPreview => {
                 let _ = settings_win::open_hud_preview_window(self.dry_run);
                 self.panel.cfg = OverlaySettings::load();
-                if self.hud_visible {
-                    self.paint_corner_hud(conn, res, false);
-                }
                 self.push_event("hud_preview_closed", json!({}));
             }
             PanelAction::OpenLastClip => {
@@ -1629,19 +1803,8 @@ impl DaemonCtx {
                     let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
                 }
             }
-            PanelAction::ToggleHud => {
-                if self.hud_visible {
-                    self.hide_corner_hud(conn, res);
-                } else {
-                    self.paint_corner_hud(conn, res, true);
-                }
-                let mut m = Map::new();
-                m.insert(
-                    "hud_start".into(),
-                    json!(if self.hud_visible { "shown" } else { "hidden" }),
-                );
-                let _ = settings::apply_settings(m);
-                self.panel.cfg = OverlaySettings::load();
+            PanelAction::CycleHud | PanelAction::ToggleHud => {
+                self.cycle_hud_mode();
             }
             PanelAction::ToggleBench => {
                 if self.dry_run {
@@ -1651,7 +1814,7 @@ impl DaemonCtx {
                             conn,
                             res,
                             "bench_started",
-                            &json!({"label": "Live run"}),
+                            &json!({"label": i18n::tr("Live run")}),
                         );
                     } else {
                         self.show_splash(
@@ -1682,9 +1845,6 @@ impl DaemonCtx {
                 m.insert("hud_preset".into(), json!(preset));
                 let _ = settings::apply_settings(m);
                 self.panel.cfg = OverlaySettings::load();
-                if self.hud_visible {
-                    self.paint_corner_hud(conn, res, false);
-                }
             }
             PanelAction::ApplyFpsCap(val) => {
                 let v = val.clamp(0, 1000);
@@ -1740,15 +1900,42 @@ impl DaemonCtx {
                 self.panel.bench_cfg.vsync = next.to_string();
                 self.panel.bench_cfg.save_and_sync();
             }
+            PanelAction::SetVsync(mode) => {
+                let clean = match mode.as_str() {
+                    "off" => "off",
+                    "on" => "on",
+                    _ => "game",
+                };
+                self.panel.bench_cfg.vsync = clean.to_string();
+                self.panel.bench_cfg.save_and_sync();
+            }
+            PanelAction::SetHudMode(mode) => {
+                self.set_hud_mode(&mode);
+            }
+            PanelAction::SetHudBackdrop(val) => {
+                let clean = if val.eq_ignore_ascii_case("card") {
+                    "card"
+                } else {
+                    "transparent"
+                };
+                let mut m = Map::new();
+                m.insert("hud_backdrop".into(), json!(clean));
+                let _ = settings::apply_settings(m);
+                self.panel.cfg = OverlaySettings::load();
+            }
+            PanelAction::ToggleHotkeys => {
+                let next = !self.panel.cfg.hotkeys_enabled;
+                let mut m = Map::new();
+                m.insert("hotkeys_enabled".into(), json!(next));
+                let _ = settings::apply_settings(m);
+                self.panel.cfg = OverlaySettings::load();
+            }
             PanelAction::SetHudOpacity(pct) => {
                 let v = pct.clamp(0, 100);
                 let mut m = Map::new();
                 m.insert("hud_opacity".into(), json!(v));
                 let _ = settings::apply_settings(m);
                 self.panel.cfg = OverlaySettings::load();
-                if self.hud_visible {
-                    self.paint_corner_hud(conn, res, false);
-                }
             }
             PanelAction::SetHudScale(pct) => {
                 let v = pct.clamp(50, 300);
@@ -1756,9 +1943,6 @@ impl DaemonCtx {
                 m.insert("hud_scale".into(), json!(v));
                 let _ = settings::apply_settings(m);
                 self.panel.cfg = OverlaySettings::load();
-                if self.hud_visible {
-                    self.paint_corner_hud(conn, res, false);
-                }
             }
             PanelAction::SetMicGain(db) => {
                 let v = db.clamp(0, 20);
@@ -1807,12 +1991,9 @@ impl DaemonCtx {
             "mic" => self.execute_action(conn, res, PanelAction::ToggleMic, None),
             "screenshot" => self.execute_action(conn, res, PanelAction::Screenshot, None),
             "open_last" => self.execute_action(conn, res, PanelAction::OpenLastClip, None),
-            "fps" => self.execute_action(conn, res, PanelAction::ToggleHud, None),
+            "fps" => self.execute_action(conn, res, PanelAction::CycleHud, None),
             "hud_reset" => {
                 self.hud_state = CornerHudState::new(160.0);
-                if self.hud_visible {
-                    self.paint_corner_hud(conn, res, false);
-                }
             }
             "bench" => self.execute_action(conn, res, PanelAction::ToggleBench, None),
             _ => {}
@@ -1924,7 +2105,12 @@ fn keysym_to_nav_name(ks: u32) -> Option<String> {
     }
 }
 
-fn poll_fds(server: &Option<LineServer>, conn: Option<&RustConnection>, timeout_ms: libc::c_int) {
+fn poll_fds(
+    server: &Option<LineServer>,
+    conn: Option<&RustConnection>,
+    extra_fd: Option<std::os::fd::RawFd>,
+    timeout_ms: libc::c_int,
+) {
     let mut pfds = Vec::new();
     if let Some(ref srv) = server {
         pfds.push(libc::pollfd {
@@ -1946,6 +2132,15 @@ fn poll_fds(server: &Option<LineServer>, conn: Option<&RustConnection>, timeout_
             events: libc::POLLIN,
             revents: 0,
         });
+    }
+    if let Some(fd) = extra_fd {
+        if fd >= 0 {
+            pfds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
     }
     if !pfds.is_empty() {
         unsafe {
@@ -2041,27 +2236,39 @@ fn handle_ipc_line(
             }
         }
         "HUD_SHOW" => {
-            if let (Some(c), Some(r)) = (conn, res) {
-                ctx.pal = r.reload_theme_and_fonts();
-                ctx.panel.gpu = gpu::probe_gpu();
-                ctx.paint_corner_hud(c, r, true);
+            if let Some(why) = settings::readonly_reason(ctx.dry_run) {
+                return format!("ERR {why}");
+            }
+            if ctx.panel.hud_mode() == "off" {
+                ctx.cycle_hud_mode();
+            }
+            if ctx.panel_visible {
+                if let (Some(c), Some(r)) = (conn, res) {
+                    ctx.paint_panel(c, r, false);
+                }
             }
             "OK".to_string()
         }
         "HUD_HIDE" => {
-            if let (Some(c), Some(r)) = (conn, res) {
-                ctx.hide_corner_hud(c, r);
+            if let Some(why) = settings::readonly_reason(ctx.dry_run) {
+                return format!("ERR {why}");
+            }
+            ctx.set_hud_mode("off");
+            if ctx.panel_visible {
+                if let (Some(c), Some(r)) = (conn, res) {
+                    ctx.paint_panel(c, r, false);
+                }
             }
             "OK".to_string()
         }
         "HUD_TOGGLE" => {
-            if let (Some(c), Some(r)) = (conn, res) {
-                if ctx.hud_visible {
-                    ctx.hide_corner_hud(c, r);
-                } else {
-                    ctx.pal = r.reload_theme_and_fonts();
-                    ctx.panel.gpu = gpu::probe_gpu();
-                    ctx.paint_corner_hud(c, r, true);
+            if let Some(why) = settings::readonly_reason(ctx.dry_run) {
+                return format!("ERR {why}");
+            }
+            ctx.cycle_hud_mode();
+            if ctx.panel_visible {
+                if let (Some(c), Some(r)) = (conn, res) {
+                    ctx.paint_panel(c, r, false);
                 }
             }
             "OK".to_string()
@@ -2153,6 +2360,7 @@ fn handle_ipc_line(
             "running": true,
             "visible": ctx.panel_visible,
             "hud_visible": ctx.hud_visible,
+            "hud_mode": ctx.panel.hud_mode(),
             "splash_visible": ctx.splash_visible,
             "dot_visible": ctx.dot_visible,
             "fps": ctx.hud_state.fps,
@@ -2185,6 +2393,14 @@ fn handle_ipc_line(
                 ctx.dispatch_hotkey_action(c, r, rest);
                 return "OK".to_string();
             }
+            if rest == "fps" {
+                ctx.cycle_hud_mode();
+                return "OK".to_string();
+            }
+            if rest == "hud_reset" {
+                ctx.hud_state = CornerHudState::new(160.0);
+                return "OK".to_string();
+            }
             "ERR no display".to_string()
         }
         "EVENTS" => {
@@ -2208,6 +2424,8 @@ fn run_panel_active_session(
     res: &mut UiRes,
     ctx: &mut DaemonCtx,
     server: &mut Option<LineServer>,
+    mut locale_watch: Option<&mut FileWatcher>,
+    global_keys: &mut Option<hotkeys::GlobalHotkeyListener>,
 ) {
     let (mut kb_guard, mut ptr_guard) = acquire_panel_grabs(conn, res.panel_win, ctx.no_grab);
     ctx.panel.grabbed = kb_guard.is_some();
@@ -2249,10 +2467,36 @@ fn run_panel_active_session(
         let mut need_close = false;
         let mut open_ctx_menu: Option<(i32, i32)> = None;
         let mut pending_action: Option<(PanelAction, Option<String>)> = None;
+        let mut fired_hotkeys: Vec<String> = Vec::new();
         let mut dirty_panel = false;
         let mut latest_motion: Option<(i32, i32)> = None;
 
         while let Some(ev) = next_x_event(conn) {
+            if let Some(ref mut hk) = *global_keys {
+                let matched = hk.handle_event(conn, &ev).or_else(|| {
+                    if let Event::KeyPress(ref kp) = ev {
+                        if kp.event == res.panel_win {
+                            return hk.handle_grabbed_keypress(kp);
+                        }
+                    }
+                    None
+                });
+                if let Some(act) = matched {
+                    if act == "panel" {
+                        ctx.push_event("hotkey", json!({"action": act}));
+                        ctx.hotkey_opened = Some(Instant::now());
+                        need_close = true;
+                    } else {
+                        fired_hotkeys.push(act);
+                    }
+                    if matches!(ev, Event::KeyPress(_)) {
+                        continue;
+                    }
+                }
+            }
+            if need_close && matches!(ev, Event::KeyPress(_)) {
+                continue;
+            }
             match ev {
                 Event::Expose(ex) if ex.count == 0 => {
                     let depth = conn.setup().roots[res.screen_num].root_depth;
@@ -2268,9 +2512,6 @@ fn run_panel_active_session(
                         let _ = conn.flush();
                     } else if ex.window == res.dot_win && ctx.dot_visible {
                         let _ = res.dot_surf.present(conn, res.dot_win, res.dot_gc, depth);
-                        let _ = conn.flush();
-                    } else if ex.window == res.hud_win && ctx.hud_visible {
-                        let _ = res.hud_surf.present(conn, res.hud_win, res.hud_gc, depth);
                         let _ = conn.flush();
                     }
                 }
@@ -2379,6 +2620,7 @@ fn run_panel_active_session(
                         }
                         if let Some(r) = ctx.panel.spin_up_rect {
                             if r.contains(px, py) && ctx.panel.readonly.is_none() {
+                                ctx.panel.clear_kbd_focus();
                                 ctx.panel.select_key("fps_cap_spin");
                                 ctx.panel.fps_spin_val = (ctx.panel.fps_spin_val + 1).min(1000);
                                 dirty_panel = true;
@@ -2387,6 +2629,7 @@ fn run_panel_active_session(
                         }
                         if let Some(r) = ctx.panel.spin_down_rect {
                             if r.contains(px, py) && ctx.panel.readonly.is_none() {
+                                ctx.panel.clear_kbd_focus();
                                 ctx.panel.select_key("fps_cap_spin");
                                 ctx.panel.fps_spin_val = (ctx.panel.fps_spin_val - 1).max(0);
                                 dirty_panel = true;
@@ -2394,6 +2637,7 @@ fn run_panel_active_session(
                             }
                         }
                         if let Some(hit) = ctx.panel.hit_test(px, py) {
+                            ctx.panel.clear_kbd_focus();
                             if hit == "close" {
                                 need_close = true;
                             } else if hit == "fps_cap_spin" {
@@ -2413,26 +2657,24 @@ fn run_panel_active_session(
                         }
                     }
                 }
-                Event::ButtonRelease(br) => {
-                    if br.detail == 1 {
-                        if let Some(which) = ctx.panel.active_drag_slider.take() {
-                            match which {
-                                "hud_opacity" => {
-                                    pending_action = Some((
-                                        PanelAction::SetHudOpacity(ctx.panel.cfg.hud_opacity),
-                                        None,
-                                    ));
-                                }
-                                "mic_gain" => {
-                                    pending_action = Some((
-                                        PanelAction::SetMicGain(ctx.panel.cfg.mic_gain_db),
-                                        None,
-                                    ));
-                                }
-                                _ => {}
+                Event::ButtonRelease(br) if br.detail == 1 => {
+                    if let Some(which) = ctx.panel.active_drag_slider.take() {
+                        match which {
+                            "hud_opacity" => {
+                                pending_action = Some((
+                                    PanelAction::SetHudOpacity(ctx.panel.cfg.hud_opacity),
+                                    None,
+                                ));
                             }
-                            dirty_panel = true;
+                            "mic_gain" => {
+                                pending_action = Some((
+                                    PanelAction::SetMicGain(ctx.panel.cfg.mic_gain_db),
+                                    None,
+                                ));
+                            }
+                            _ => {}
                         }
+                        dirty_panel = true;
                     }
                 }
                 _ => {}
@@ -2449,9 +2691,6 @@ fn run_panel_active_session(
                             if pct != ctx.panel.cfg.hud_opacity {
                                 ctx.panel.cfg.hud_opacity = pct;
                                 dirty_panel = true;
-                                if ctx.hud_visible {
-                                    ctx.paint_corner_hud(conn, res, false);
-                                }
                             }
                         }
                     }
@@ -2486,26 +2725,34 @@ fn run_panel_active_session(
             ctx.close_panel(conn, res);
             break;
         }
+        for act in fired_hotkeys {
+            ctx.dispatch_hotkey_action(conn, res, &act);
+            dirty_panel = true;
+            if !ctx.panel_visible {
+                break;
+            }
+        }
+        if !ctx.panel_visible {
+            break;
+        }
 
         // 2. Apply any X11-triggered action/repaint immediately before answering IPC `STATE`
         if let Some((rx, ry)) = open_ctx_menu {
             drop(kb_guard.take());
             drop(ptr_guard.take());
+            let hud_lbl = i18n::tr(match ctx.panel.hud_mode() {
+                "off" => "Perf HUD: Minimal",
+                "minimal" => "Perf HUD: Full",
+                _ => "Perf HUD: Turn Off",
+            });
             let items = vec![
-                MenuItem::action(
-                    "toggle_hud",
-                    if ctx.hud_visible {
-                        "Hide Performance HUD"
-                    } else {
-                        "Show Performance HUD"
-                    },
-                )
-                .with_shortcut(&ctx.panel.cfg.key_for("fps")),
-                MenuItem::action("hotkeys", "Hotkeys Reference\u{2026}"),
+                MenuItem::action("toggle_hud", hud_lbl)
+                    .with_shortcut(ctx.panel.cfg.key_for("fps")),
+                MenuItem::action("hotkeys", i18n::tr("Hotkeys & All Settings\u{2026}")),
                 MenuItem::Separator,
-                MenuItem::action("about", "About NFUA Overlay\u{2026}"),
+                MenuItem::action("about", i18n::tr("About NFUA Overlay\u{2026}")),
                 MenuItem::Separator,
-                MenuItem::action("close", "Close Panel").with_shortcut("Esc"),
+                MenuItem::action("close", i18n::tr("Close")).with_shortcut("Esc"),
             ];
             let depth = conn.setup().roots[res.screen_num].root_depth;
             let mut repaint = || {
@@ -2536,6 +2783,28 @@ fn run_panel_active_session(
                         None,
                     ),
                     "about" => {
+                        let app_name = i18n::tr("NFUA Overlay");
+                        let summary = i18n::tr(
+                            "Native zero-overhead Alt+Z gaming overlay, replay strip, and performance HUD.",
+                        );
+                        let b1 = i18n::tr("Zero-flicker uncomposited 160 Hz MIT-SHM rendering");
+                        let b2 = i18n::tr(
+                            "Click-through X11 XShape corner splash & performance HUD",
+                        );
+                        let b3 = i18n::tr(
+                            "RAII leak-proof keyboard/pointer grabs & < 5 MB hidden RSS",
+                        );
+                        let s1 = i18n::tr("Toggle overlay panel");
+                        let s2 = i18n::tr("Save instant replay");
+                        let s3 = i18n::tr("Start / stop recording");
+                        let s4 = i18n::tr("Cycle in-game MangoHud (Off / Minimal / Full)");
+                        let bullets_arr = [b1, b2, b3];
+                        let shortcuts_arr = [
+                            ("Alt+Z", s1),
+                            ("Alt+F10", s2),
+                            ("Alt+F9", s3),
+                            ("Alt+R", s4),
+                        ];
                         let mut rep2 = || {};
                         dialogs::show_about_dialog(
                             conn,
@@ -2545,20 +2814,11 @@ fn run_panel_active_session(
                             res.scale,
                             ctx.pal.light,
                             &AboutInfo {
-                                app_name: DISPLAY_NAME,
+                                app_name,
                                 version: VERSION,
-                                summary: "Native zero-overhead Alt+Z gaming overlay, replay strip, and performance HUD.",
-                                bullets: &[
-                                    "Zero-flicker uncomposited 160 Hz MIT-SHM rendering",
-                                    "Click-through X11 XShape corner splash & performance HUD",
-                                    "RAII leak-proof keyboard/pointer grabs & < 5 MB hidden RSS",
-                                ],
-                                shortcuts: &[
-                                    ("Alt+Z", "Toggle overlay panel"),
-                                    ("Alt+F10", "Save instant replay"),
-                                    ("Alt+F9", "Start / stop recording"),
-                                    ("Alt+R", "Toggle performance HUD"),
-                                ],
+                                summary,
+                                bullets: &bullets_arr,
+                                shortcuts: &shortcuts_arr,
                                 footer: "NFUA OS",
                             },
                             &mut rep2,
@@ -2660,21 +2920,26 @@ fn run_panel_active_session(
             ctx.panel.gpu = gpu::probe_gpu();
             repaint_needed = true;
         }
+        if let Some(ref mut fw) = locale_watch {
+            let prev = i18n::current_locale();
+            if !fw.drain_changes().is_empty() && i18n::reload_active_locale() != prev {
+                window_geom::set_window_title(conn, res.panel_win, i18n::tr("NFUA Overlay"));
+                repaint_needed = true;
+            }
+        }
         if repaint_needed {
             ctx.paint_panel(conn, res, false);
-        }
-        if ctx.hud_visible
-            && now.duration_since(ctx.last_hud_tick)
-                >= Duration::from_millis(ctx.panel.cfg.hud_sampling_ms.clamp(100, 2000) as u64)
-        {
-            ctx.last_hud_tick = now;
-            ctx.paint_corner_hud(conn, res, false);
         }
 
         if dirty_panel || open_ctx_menu.is_some() {
             continue;
         }
-        poll_fds(server, Some(conn), if ctx.capture.saving() { 30 } else { 250 });
+        poll_fds(
+            server,
+            Some(conn),
+            locale_watch.as_deref().map(FileWatcher::as_raw_fd),
+            if ctx.capture.saving() { 30 } else { 250 },
+        );
     }
     // Both kb_guard and ptr_guard are automatically dropped here!
     ctx.panel.grabbed = false;
@@ -2737,22 +3002,66 @@ fn run_shot_mode(
         ctx.hide_splash(&conn, &mut res);
     }
     if let Some(ref sp) = shot_hud {
-        ctx.paint_corner_hud(&conn, &mut res, true);
+        let (scr, hz) = query_screen_info(&conn, res.screen_num);
+        let scale = detect_scale_strict(Some(&conn), res.screen_num);
+        res.scale = scale;
+        ctx.pal = res.reload_theme_and_fonts();
+        ctx.panel.gpu = gpu::probe_gpu();
+        ctx.hud_state.step(hz);
+        let (w, h) = corner::measure_corner_hud(&ctx.panel.cfg, scale);
+        let (x, y) = corner::place_corner_hud(&ctx.panel.cfg, scr, (w as i32, h as i32), scale);
+        let mut off = ShmSurface::new_offscreen(w, h);
+        let sys = SysSampler::new();
+        corner::render_corner_hud(
+            &mut off,
+            &mut res.text,
+            &ctx.panel.cfg,
+            &ctx.pal,
+            ctx.panel.gpu.as_ref(),
+            &sys,
+            &ctx.hud_state,
+            scale,
+        );
         let open_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
-        let _ = res.hud_surf.save_png(sp);
+        let _ = off.save_png(sp);
         println!(
             "{}",
             json!({
                 "open_ms": open_ms,
                 "shot": sp,
-                "geometry": ctx.hud_geom,
+                "geometry": [x, y, w as i32, h as i32],
             })
         );
-        ctx.hide_corner_hud(&conn, &mut res);
     }
     res.cursors.release(&conn);
     res.release_surfaces(&conn);
     0
+}
+
+fn sync_global_hotkeys(
+    conn: &RustConnection,
+    res: &UiRes,
+    ctx: &mut DaemonCtx,
+    global_keys: &mut Option<hotkeys::GlobalHotkeyListener>,
+    force_enable: bool,
+) {
+    let want = force_enable || ctx.panel.cfg.hotkeys_enabled;
+    if want && global_keys.is_none() {
+        let root = conn.setup().roots[res.screen_num].root;
+        if let Ok(hk) =
+            hotkeys::GlobalHotkeyListener::start(conn, root, &ctx.panel.cfg, ctx.dry_run)
+        {
+            ctx.push_event(
+                "hotkeys_ready",
+                json!({"xi2": hk.xi2_active(), "bindings": hk.binding_count()}),
+            );
+            *global_keys = Some(hk);
+        }
+    } else if !want {
+        if let Some(mut hk) = global_keys.take() {
+            hk.ungrab_all(conn);
+        }
+    }
 }
 
 fn run_daemon(
@@ -2809,7 +3118,15 @@ fn run_daemon(
     };
 
     let mut server = LineServer::bind(&panel_sock).ok().flatten();
+    let mut locale_watch = FileWatcher::new(&[i18n::locale_file()]).ok();
+    i18n::reload_active_locale();
+    if enable_hotkeys && !dry_run {
+        settings::set_key_helper_active(true);
+    }
     let mut ctx = DaemonCtx::new(dry_run, standalone);
+    if !dry_run && settings::readonly_reason(dry_run).is_none() {
+        let _ = settings::write_mango_conf(None);
+    }
 
     // Lazy X11 + FreeType + SHM: hidden `--daemon` allocates ZERO X11/SHM/FreeType until shown
     // (unless global X11 hotkey listening is active via `--key-helper` or `hotkeys_enabled`).
@@ -2842,15 +3159,12 @@ fn run_daemon(
         }
     }
 
-    if start_visible && ensure_ui(&mut ui_opt) {
+    if start_hud {
+        ctx.cycle_hud_mode();
+        shm_surface::trim_heap();
+    } else if start_visible && ensure_ui(&mut ui_opt) {
         if let Some((ref conn, ref mut res)) = ui_opt {
             ctx.open_panel(conn, res);
-        }
-    } else if start_hud && ensure_ui(&mut ui_opt) {
-        if let Some((ref conn, ref mut res)) = ui_opt {
-            ctx.pal = res.reload_theme_and_fonts();
-            ctx.panel.gpu = gpu::probe_gpu();
-            ctx.paint_corner_hud(conn, res, true);
         }
     } else {
         shm_surface::trim_heap();
@@ -2868,9 +3182,26 @@ fn run_daemon(
     }
 
     while !STOP.load(Ordering::SeqCst) {
+        if let Some(ref mut fw) = locale_watch {
+            let prev = i18n::current_locale();
+            if !fw.drain_changes().is_empty() && i18n::reload_active_locale() != prev {
+                if let Some((ref conn, ref mut res)) = ui_opt {
+                    window_geom::set_window_title(conn, res.panel_win, i18n::tr("NFUA Overlay"));
+                    ctx.sync_status_pill(conn, res);
+                }
+            }
+        }
         if ctx.panel_visible {
             if let Some((ref conn, ref mut res)) = ui_opt {
-                run_panel_active_session(conn, res, &mut ctx, &mut server);
+                run_panel_active_session(
+                    conn,
+                    res,
+                    &mut ctx,
+                    &mut server,
+                    locale_watch.as_mut(),
+                    &mut global_keys,
+                );
+                sync_global_hotkeys(conn, res, &mut ctx, &mut global_keys, enable_hotkeys);
             }
             if STOP.load(Ordering::SeqCst) {
                 break;
@@ -2880,7 +3211,7 @@ fn run_daemon(
         let mut pending_settings: Option<Option<String>> = None;
         if let Some(ref mut srv) = server {
             srv.poll_once(|line, _pid| {
-                let verb = line.trim().split_whitespace().next().unwrap_or("");
+                let verb = line.split_whitespace().next().unwrap_or("");
                 let needs_ui = line.trim() != "REPLAY status" && matches!(
                     verb,
                     "SHOW"
@@ -2920,6 +3251,7 @@ fn run_daemon(
             if ensure_ui(&mut ui_opt) {
                 if let Some((ref conn, ref mut res)) = ui_opt {
                     ctx.execute_action(conn, res, PanelAction::OpenSettings(page), None);
+                    sync_global_hotkeys(conn, res, &mut ctx, &mut global_keys, enable_hotkeys);
                 }
             }
         }
@@ -2947,9 +3279,6 @@ fn run_daemon(
                         } else if ex.window == res.dot_win && ctx.dot_visible {
                             let _ = res.dot_surf.present(conn, res.dot_win, res.dot_gc, depth);
                             let _ = conn.flush();
-                        } else if ex.window == res.hud_win && ctx.hud_visible {
-                            let _ = res.hud_surf.present(conn, res.hud_win, res.hud_gc, depth);
-                            let _ = conn.flush();
                         }
                     }
                 }
@@ -2974,21 +3303,10 @@ fn run_daemon(
                     let _ = ctx.tick_capture_and_overlays(conn, res);
                 }
             }
-            if ctx.hud_visible
-                && now.duration_since(ctx.last_hud_tick)
-                    >= Duration::from_millis(ctx.panel.cfg.hud_sampling_ms.clamp(100, 2000) as u64)
-            {
-                ctx.last_hud_tick = now;
-                ctx.panel.gpu = gpu::probe_gpu();
-                ctx.paint_corner_hud(conn, res, false);
-            }
         }
 
-        let active_work = ctx.panel_visible
-            || ctx.splash_visible
-            || ctx.hud_visible
-            || ctx.dot_visible
-            || ctx.capture.is_busy();
+        let active_work =
+            ctx.panel_visible || ctx.splash_visible || ctx.dot_visible || ctx.capture.is_busy();
         if active_work {
             ctx.idle_since = None;
         }
@@ -3000,11 +3318,7 @@ fn run_daemon(
 
         let timeout_ms: libc::c_int = if ctx.capture.saving() {
             30 // the clip lands within moments: confirm it right away
-        } else if ctx.hud_visible
-            || ctx.splash_visible
-            || ctx.dot_visible
-            || ctx.capture.is_busy()
-        {
+        } else if ctx.splash_visible || ctx.dot_visible || ctx.capture.is_busy() {
             250
         } else if let Some(since) = ctx.idle_since {
             let rem = Duration::from_millis(ctx.idle_quit_ms)
@@ -3015,7 +3329,12 @@ fn run_daemon(
         } else {
             -1 // Infinite wait: 0 wakeups/sec and 0.00% idle CPU!
         };
-        poll_fds(&server, ui_opt.as_ref().map(|(c, _)| c), timeout_ms);
+        poll_fds(
+            &server,
+            ui_opt.as_ref().map(|(c, _)| c),
+            locale_watch.as_ref().map(FileWatcher::as_raw_fd),
+            timeout_ms,
+        );
     }
 
     // Always cleanly finalize active recordings & stop child capture processes before exit!
@@ -3026,12 +3345,14 @@ fn run_daemon(
         }
         ctx.hide_status_pill(conn, res);
         ctx.hide_splash(conn, res);
-        ctx.hide_corner_hud(conn, res);
         res.cursors.release(conn);
         res.release_surfaces(conn);
     }
     write_runtime_flag(&settings::panel_flag_path(), false);
     write_runtime_flag(&settings::splash_flag_path(), false);
+    if enable_hotkeys && !dry_run {
+        settings::set_key_helper_active(false);
+    }
     0
 }
 
@@ -3059,7 +3380,7 @@ fn print_help() {
           nfua-overlay-rs --hud                print Performance HUD configuration JSON (read-only)\n\
           nfua-overlay-rs --hud-items          list every Performance HUD item as JSON (read-only)\n\
           nfua-overlay-rs --hud-env [PRESET]   print MANGOHUD_CONFIG fragment (current|minimal|pro|detailed|custom)\n\
-          nfua-overlay-rs --hud-window         toggle live click-through Corner Performance HUD\n\
+          nfua-overlay-rs --hud-window         cycle in-game MangoHud preset (Off / Minimal / Full; never maps a desktop X11 window)\n\
           nfua-overlay-rs --hotkeys            list hotkeys as JSON (read-only)\n\
           nfua-overlay-rs --launch-option      print launch option line (read-only)\n\
           nfua-overlay-rs --status [--json]    daemon + settings status JSON\n\
@@ -3117,7 +3438,7 @@ fn run_replay_cli(args: &[String], wire: &str, dry_run: bool, socks: &[&Path]) -
             }
             None => r.strip_prefix("ERR ").unwrap_or(&r).to_string(),
         },
-        None => "the overlay daemon is not running (start it with --daemon)".to_string(),
+        None => i18n::tr("the overlay daemon is not running (start it with --daemon)").to_string(),
     };
     println!("{}", json!({"done": false, "why": why}));
     1
@@ -3174,10 +3495,12 @@ fn wait_for_save_completion(sock: &Path, timeout: Duration) -> bool {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
@@ -3335,7 +3658,18 @@ fn __nfua_orig_main() {
             std::process::exit(run_daemon(true, false, false, dry_run, standalone));
         }
         if action == "fps" {
-            std::process::exit(run_daemon(false, true, false, dry_run, standalone));
+            let cur = OverlaySettings::load();
+            let (patch, mode) = settings::cycle_hud_mode_patch(&cur);
+            if let Err(e) = settings::apply_settings(patch) {
+                eprintln!("{APP}: {e}");
+                std::process::exit(1);
+            }
+            let next = OverlaySettings::load();
+            println!(
+                "{}",
+                json!({"ok": true, "action": "fps", "mode": mode, "hud_preset": next.hud_preset, "hud_start": next.hud_start})
+            );
+            return;
         }
         if action == "bench" {
             let bcfg = settings::BenchSettings::load();
@@ -3532,12 +3866,27 @@ fn __nfua_orig_main() {
             let _ = ipc::ask(&panel_sock, "HIDE", Duration::from_millis(800));
             return;
         }
-        if args.iter().any(|a| a == "--hud-window")
-            && matches!(
+        if args.iter().any(|a| a == "--hud-window") {
+            if let Some(why) = settings::readonly_reason(dry_run) {
+                println!("{}", json!({"done": false, "why": why}));
+                std::process::exit(1);
+            }
+            if !matches!(
                 ipc::ask(&panel_sock, "HUD_TOGGLE", Duration::from_millis(800)),
                 AskResult::Reply(_)
-            )
-        {
+            ) {
+                let cur = OverlaySettings::load();
+                let (patch, mode) = settings::cycle_hud_mode_patch(&cur);
+                if let Err(e) = settings::apply_settings(patch) {
+                    eprintln!("{APP}: {e}");
+                    std::process::exit(1);
+                }
+                let next = OverlaySettings::load();
+                println!(
+                    "{}",
+                    json!({"ok": true, "mode": mode, "hud_preset": next.hud_preset, "hud_start": next.hud_start})
+                );
+            }
             return;
         }
         if args.is_empty()
@@ -3550,11 +3899,10 @@ fn __nfua_orig_main() {
         }
     }
 
-    let start_hud = args.iter().any(|a| a == "--hud-window");
-    let start_vis = !is_daemon && !start_hud;
+    let start_vis = !is_daemon;
     std::process::exit(run_daemon(
         start_vis,
-        start_hud,
+        false,
         is_key_helper,
         dry_run,
         standalone,
@@ -3562,9 +3910,34 @@ fn __nfua_orig_main() {
 }
 
 #[cfg(test)]
+static TEST_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct LocaleTestGuard<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
+    prev: &'static str,
+}
+
+#[cfg(test)]
+impl Drop for LocaleTestGuard<'_> {
+    fn drop(&mut self) {
+        let _ = i18n::set_active_locale(self.prev);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_locale_guard(code: &str) -> LocaleTestGuard<'static> {
+    let g = TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = i18n::current_locale();
+    let _ = i18n::set_active_locale(code);
+    LocaleTestGuard { _guard: g, prev }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::settings::{BenchSettings, OverlaySettings};
+    use nfua_common_rs::modern_ui::ModernPaletteId;
     use std::path::Path;
 
     #[test]
@@ -3583,6 +3956,7 @@ mod tests {
         let kt = settings::key_table();
         assert!(kt.get("replay_seconds").is_some());
         assert!(kt.get("hud_preset").is_some());
+        assert!(kt.get("hud_backdrop").is_some());
         assert!(kt.get("key_panel").is_some());
         assert!(kt.get("key_save_replay").is_some());
         assert!(kt.get("panel_corner").is_some());
@@ -3590,6 +3964,8 @@ mod tests {
         let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
         assert_eq!(s.replay_seconds, 60);
         assert_eq!(s.hud_preset, "pro");
+        assert_eq!(s.hud_backdrop, "transparent");
+        assert!(s.is_transparent_backdrop());
         assert_eq!(s.key_for("panel"), "Alt+Z");
         assert_eq!(s.key_for("save_replay"), "Alt+F10");
         assert_eq!(s.key_for("record"), "Alt+F9");
@@ -3628,12 +4004,13 @@ mod tests {
     }
 
     #[test]
-    fn test_keys_tile_opens_hotkeys_settings_page() {
+    fn test_settings_rail_opens_full_settings_window() {
         let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
         let mut p = PanelState::new(s, None, 60.0);
+        assert_eq!(p.press("settings"), PanelAction::OpenSettings(None));
         assert_eq!(
-            p.press("settings"),
-            PanelAction::OpenSettings(Some("hotkeys".to_string()))
+            settings_win::SettingsPage::from_name(Some("hud")),
+            settings_win::SettingsPage::Hud
         );
         assert_eq!(
             settings_win::SettingsPage::from_name(Some("hotkeys")),
@@ -3652,67 +4029,94 @@ mod tests {
     }
 
     #[test]
-    fn test_panel_keyboard_navigation_and_drawers() {
+    fn test_panel_minimal_3tile_and_rail_keyboard_navigation() {
         let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
         let mut p = PanelState::new(s, None, 160.0);
-        assert_eq!(p.focus_key, "replay");
-        assert_eq!(p.auto_fps_cap(), 157);
+        p.recorder = replay::Availability::Ready("/bin/true".into());
+        assert_eq!(p.focus_key, "replay_toggle");
+        assert!(!p.kbd_focus);
         assert_eq!(p.open_drawer, None);
+        assert_eq!(
+            p.nav_order(),
+            vec![
+                "replay_toggle",
+                "record_toggle",
+                "hud_cycle",
+                "mic",
+                "folder",
+                "settings",
+                "close",
+            ]
+        );
 
         let act = p.handle_key_name("Return");
-        assert_eq!(act, PanelAction::None);
-        assert_eq!(p.open_drawer, Some(Drawer::Replay));
+        assert_eq!(act, PanelAction::ToggleReplay);
 
-        let act2 = p.handle_key_name("Escape");
-        assert_eq!(act2, PanelAction::None);
-        assert_eq!(p.open_drawer, None);
-
-        let act3 = p.handle_key_name("Escape");
-        assert_eq!(act3, PanelAction::ClosePanel);
-
-        p.select_key("replay");
         p.handle_key_name("Right");
-        assert_eq!(p.focus_key, "record");
-        p.handle_key_name("Right");
-        assert_eq!(p.focus_key, "fps_cap");
-        p.handle_key_name("Right");
-        assert_eq!(p.focus_key, "fps_cap_menu");
-        p.handle_key_name("Return");
-        assert_eq!(p.open_drawer, Some(Drawer::FpsCap));
+        assert_eq!(p.focus_key, "record_toggle");
+        assert!(p.kbd_focus);
+        assert_eq!(p.handle_key_name("Return"), PanelAction::ToggleRecord);
 
-        p.select_key("fps_cap_spin");
-        p.fps_spin_val = 0;
-        p.handle_key_name("1");
-        p.handle_key_name("4");
-        p.handle_key_name("4");
-        assert_eq!(p.fps_spin_val, 144);
-        p.handle_key_name("BackSpace");
-        assert_eq!(p.fps_spin_val, 14);
-        p.handle_key_name("plus");
-        assert_eq!(p.fps_spin_val, 15);
-        p.handle_key_name("minus");
-        assert_eq!(p.fps_spin_val, 14);
+        p.handle_key_name("Right");
+        assert_eq!(p.focus_key, "hud_cycle");
+        assert_eq!(p.handle_key_name("Return"), PanelAction::CycleHud);
+
+        p.handle_key_name("Right");
+        assert_eq!(p.focus_key, "mic");
+        p.handle_key_name("Down");
+        assert_eq!(p.focus_key, "folder");
+        assert_eq!(p.handle_key_name("Return"), PanelAction::OpenFolder);
+        p.handle_key_name("Down");
+        assert_eq!(p.focus_key, "settings");
+        p.handle_key_name("Down");
+        assert_eq!(p.focus_key, "close");
+        p.handle_key_name("Up");
+        assert_eq!(p.focus_key, "settings");
+        p.handle_key_name("Left");
+        assert_eq!(p.focus_key, "hud_cycle");
+        assert_eq!(p.handle_key_name("Escape"), PanelAction::ClosePanel);
+
+        // When Replay is active & capturing (not busy), 1-click Save (Alt+F10) is enabled
+        p.cap.replay = true;
+        assert!(p.nav_order().contains(&"sall"));
+        assert!(!p.is_enabled("sall"));
+        assert_eq!(p.press("sall"), PanelAction::None);
+        p.cap.capturing = true;
+        assert!(p.is_enabled("sall"));
+        assert_eq!(p.press("sall"), PanelAction::SaveReplay(None));
+        p.cap.busy = true;
+        assert!(!p.is_enabled("sall"));
+        p.cap.busy = false;
+        assert_eq!(p.press("mic"), PanelAction::ToggleMic);
+        assert_eq!(p.press("hud_cycle"), PanelAction::CycleHud);
     }
 
     #[test]
     fn test_panel_readonly_gate() {
+        let _guard = test_locale_guard("en");
         let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
         let mut p = PanelState::new(s, Some("Read-only test".into()), 60.0);
-        assert!(!p.is_enabled("fps_cap"));
-        assert!(!p.is_enabled("vsync"));
+        assert!(!p.is_enabled("replay_toggle"));
+        assert!(!p.is_enabled("sall"));
+        assert!(!p.is_enabled("record_toggle"));
+        assert!(!p.is_enabled("hud_cycle"));
         assert!(!p.is_enabled("mic"));
-        assert!(!p.is_enabled("hud_opacity_slider"));
-        assert!(!p.is_enabled("mic_gain_slider"));
-        assert!(!p.is_enabled("hud_scale_100"));
-        assert!(p.is_enabled("replay"));
         assert!(p.is_enabled("settings"));
-        assert_eq!(p.press("vsync"), PanelAction::None);
-        assert_eq!(p.press("hud_scale_125"), PanelAction::None);
+        assert!(p.is_enabled("folder"));
+        assert!(p.is_enabled("close"));
+        assert_eq!(p.press("replay_toggle"), PanelAction::None);
+        assert_eq!(p.press("hud_cycle"), PanelAction::None);
+        assert_eq!(p.press("mic"), PanelAction::None);
+        assert_eq!(p.press("settings"), PanelAction::OpenSettings(None));
     }
 
     #[test]
     fn test_c6_titanium_neon_palette_tokens() {
-        let dark = Palette::from_tokens(ModernTokens::from_mode_accent(false, "#3898ff"));
+        let dark = Palette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            false,
+            "#3898ff",
+        ));
         assert!(!dark.light);
         assert_eq!(dark.tok.canvas, (0x06, 0x07, 0x09));
         assert_eq!(dark.tok.sidebar, (0x0c, 0x0e, 0x13));
@@ -3725,7 +4129,11 @@ mod tests {
         assert_eq!(dark.tok.r_input, 10);
         assert_eq!(dark.tok.r_pill, 999);
 
-        let light = Palette::from_tokens(ModernTokens::from_mode_accent(true, "#0078d7"));
+        let light = Palette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            true,
+            "#0078d7",
+        ));
         assert!(light.light);
         assert_eq!(light.tok.canvas, (0xf5, 0xf6, 0xf9));
         assert_eq!(light.tok.card, (0xff, 0xff, 0xff));
@@ -3736,22 +4144,20 @@ mod tests {
         let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
         let mut p = PanelState::new(s, None, 160.0);
         let (w0, h0) = p.compute_size(2.0, true);
-        assert_eq!(w0, 1680);
-        assert!((380..=410).contains(&h0));
-        p.recorder = replay::Availability::Missing;
-        p.set_drawer(Some(Drawer::Replay));
-        let (w1, h1) = p.compute_size(2.0, true);
-        assert_eq!(w1, 1680);
-        assert_eq!(h1 - h0, 104);
-        p.recorder = replay::Availability::Ready("/bin/true".into());
-        assert_eq!(p.compute_size(2.0, true).1 - h0, 172);
-        p.set_drawer(Some(Drawer::Hud));
-        let (_, h2) = p.compute_size(2.0, true);
-        assert_eq!(h2 - h0, 172);
+        assert_eq!(w0, 1104);
+        assert_eq!(h0, 312);
+        let (px, py) = p.compute_position((0, 0, 3840, 2160), (w0 as i32, h0 as i32), 2.0);
+        assert_eq!(px, (3840 - 1104) / 2);
+        assert_eq!(py, 24);
+
+        p.readonly = Some("Read-only".into());
+        let (_, h_note) = p.compute_size(2.0, true);
+        assert_eq!(h_note - h0, 60);
     }
 
     #[test]
     fn test_splash_spec_all_kinds() {
+        let _guard = test_locale_guard("en");
         let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
         let sp = SplashSpec::from_event(
             "replay_saved",
@@ -3785,6 +4191,7 @@ mod tests {
 
     #[test]
     fn test_format_helpers() {
+        let _guard = test_locale_guard("en");
         assert_eq!(settings::format_mmss(0), "0:00");
         assert_eq!(settings::format_mmss(125), "2:05");
         assert_eq!(settings::format_length_text(30), "30 s");
@@ -3835,6 +4242,7 @@ mod tests {
 
     #[test]
     fn test_status_pill_spec_recording_and_replay() {
+        let _guard = test_locale_guard("en");
         assert!(StatusPillSpec::from_capture(false, false, false, 0, false, false, "top-right").is_none());
         assert!(StatusPillSpec::from_capture(true, false, true, 5, false, false, "off").is_none());
         let rec = StatusPillSpec::from_capture(true, false, true, 65, true, false, "top-right")
@@ -3854,20 +4262,20 @@ mod tests {
     }
 
     #[test]
-    fn test_replay_card_states_and_drawer_actions() {
+    fn test_replay_card_states_and_minimal_actions() {
+        let _guard = test_locale_guard("en");
         let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
         let mut p = PanelState::new(s, None, 160.0);
         p.recorder = replay::Availability::Ready("/bin/true".into());
-        assert_eq!(p.replay_card_text(), "OFF");
+        assert_eq!(p.replay_card_text(), "Off");
         p.cap.replay = true;
         p.cap.capturing = true;
-        assert_eq!(p.replay_card_text(), "ON \u{b7} 60s");
+        assert_eq!(p.replay_card_text(), "On \u{b7} 60s");
         p.cap.buffer_seconds = 120;
-        assert_eq!(p.replay_card_text(), "ON \u{b7} 120s");
-        p.set_drawer(Some(Drawer::Replay));
-        assert_eq!(p.press("len30"), PanelAction::SetReplaySeconds(30));
-        assert_eq!(p.press("len120"), PanelAction::SetReplaySeconds(120));
+        assert_eq!(p.replay_card_text(), "On \u{b7} 120s");
         assert_eq!(p.press("sall"), PanelAction::SaveReplay(None));
+        p.cap.waiting = true;
+        assert_eq!(p.replay_card_text(), "Armed");
 
         p.cap = CaptureState::default();
         p.recorder = replay::Availability::Missing;
@@ -3893,6 +4301,7 @@ mod tests {
 
     #[test]
     fn test_replay_ipc_routing_without_a_display() {
+        let _guard = test_locale_guard("en");
         let mut ctx = DaemonCtx::new(true, true);
         let mut pending = None;
         let mut ask = |line: &str| handle_ipc_line(line, &mut ctx, None, None, &mut pending);
@@ -3919,5 +4328,628 @@ mod tests {
         assert_eq!(plan["desktop_capture"], true);
         assert!(plan["gsr_argv"].is_array());
         assert!(plan["ffmpeg_argv"].is_array());
+    }
+
+    #[test]
+    fn test_build_shape_rects_from_alpha_spans_bands_and_invariants() {
+        // 1. Empty transparent buffer -> empty rects
+        let empty = vec![0u8; 16 * 12 * 4];
+        assert!(corner::build_shape_rects_from_alpha(&empty, 16, 12, 128).is_empty());
+
+        // 2. Solid box -> 1 rect per band
+        let mut solid = vec![0u8; 10 * 10 * 4];
+        for y in 2..7 {
+            for x in 3..8 {
+                let off = (y * 10 + x) * 4;
+                solid[off + 3] = 255;
+            }
+        }
+        let rects = corner::build_shape_rects_from_alpha(&solid, 10, 10, 128);
+        let tuples = |rs: &[Rectangle]| -> Vec<(i16, i16, u16, u16)> {
+            rs.iter().map(|r| (r.x, r.y, r.width, r.height)).collect()
+        };
+        assert_eq!(tuples(&rects), vec![(3, 2, 5, 5)]);
+
+        // 3. Multiple horizontal spans + identical consecutive rows + threshold + gap row -> exact YX_BANDED RLE
+        let mut buf = vec![0u8; 12 * 8 * 4];
+        let set_a = |b: &mut [u8], x: usize, y: usize, a: u8| {
+            b[(y * 12 + x) * 4 + 3] = a;
+        };
+        // Band 1: rows 1 & 2 have [1..4) and [7..10), plus sub-threshold pixel at x=5
+        for y in 1..=2 {
+            for x in 1..4 {
+                set_a(&mut buf, x, y, 200);
+            }
+            set_a(&mut buf, 5, y, 127); // below threshold=128
+            for x in 7..10 {
+                set_a(&mut buf, x, y, 128); // exact threshold=128
+            }
+        }
+        // Row 3 is empty gap -> prevents band 1 from merging with band 2!
+        // Band 2: row 4 has same spans [1..4) and [7..10)
+        for x in 1..4 {
+            set_a(&mut buf, x, 4, 255);
+        }
+        for x in 7..10 {
+            set_a(&mut buf, x, 4, 255);
+        }
+        let r2 = corner::build_shape_rects_from_alpha(&buf, 12, 8, 128);
+        assert_eq!(
+            tuples(&r2),
+            vec![(1, 1, 3, 2), (7, 1, 3, 2), (1, 4, 3, 1), (7, 4, 3, 1)]
+        );
+    }
+
+    #[test]
+    fn test_transparent_hud_leaves_bg_alpha_zero_and_letters_opaque() {
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        assert!(s.is_transparent_backdrop());
+        let scale = 2.0;
+        let (w, h) = corner::measure_corner_hud(&s, scale);
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        let mut eng = TextEngine::new(None).expect("text engine");
+        let pal = Palette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            false,
+            "#3898ff",
+        ));
+        let st = CornerHudState::new(160.0);
+        let g = gpu::GpuStats {
+            name: "Example GPU 4070 Ti".into(),
+            temp: Some(42),
+            load: Some(6),
+            power: Some(19),
+            vram_used_mib: Some(3584.0),
+            ..Default::default()
+        };
+        corner::render_corner_hud(&mut surf, &mut eng, &s, &pal, Some(&g), &SysSampler::new(), &st, scale);
+
+        let px = surf.pixels();
+        let total = (w as usize) * (h as usize);
+        let opaque_cnt = px.as_chunks::<4>().0.iter().filter(|c| c[3] >= 128).count();
+        let zero_cnt = px.as_chunks::<4>().0.iter().filter(|c| c[3] == 0).count();
+        // Corner pixels must be completely transparent (alpha == 0)!
+        assert_eq!(px[3], 0, "top-left corner must stay alpha=0");
+        assert_eq!(px[(w as usize - 1) * 4 + 3], 0, "top-right corner must stay alpha=0");
+        // Most of the HUD area stays transparent see-through background!
+        assert!(
+            zero_cnt > total / 2,
+            "expected majority transparent bg pixels: zero={zero_cnt} total={total}"
+        );
+        // Outlined text & frametime polyline must produce opaque pixels!
+        assert!(
+            opaque_cnt > 1500,
+            "expected crisp opaque outlined letters/graph, got {opaque_cnt}"
+        );
+
+        let rects = corner::build_shape_rects_from_alpha(px, w, h, 128);
+        assert!(!rects.is_empty());
+        // Verify strict ClipOrdering::YX_BANDED invariants across all generated rects
+        let mut prev_y = i16::MIN;
+        let mut prev_h = 0u16;
+        let mut prev_x = i16::MIN;
+        for r in &rects {
+            assert!(r.width > 0 && r.height > 0);
+            if r.y == prev_y {
+                assert_eq!(r.height, prev_h);
+                assert!(r.x > prev_x);
+            } else {
+                assert!(r.y >= prev_y.saturating_add(prev_h as i16));
+                prev_y = r.y;
+                prev_h = r.height;
+            }
+            prev_x = r.x + r.width as i16 - 1;
+        }
+
+        // Solid card mode fills the card instead of leaving background alpha 0
+        let mut s_card = s.clone();
+        s_card.hud_backdrop = "card".into();
+        let mut surf_c = ShmSurface::new_offscreen(w, h);
+        corner::render_corner_hud(&mut surf_c, &mut eng, &s_card, &pal, Some(&g), &SysSampler::new(), &st, scale);
+        assert_eq!(surf_c.pixels()[((h as usize / 2) * (w as usize) + (w as usize / 2)) * 4 + 3], 255);
+
+        if let Ok(out_path) = env::var("NFUA_HUD_PREVIEW_PNG") {
+            if !out_path.trim().is_empty() {
+                // Split backdrop composite preview: left=bright snow white, right=dark forest shadow
+                let mut scene = ShmSurface::new_offscreen(w, h);
+                scene.fill_rect(0, 0, w as i32 / 2, h as i32, (238, 244, 250));
+                scene.fill_rect(w as i32 / 2, 0, w as i32 - w as i32 / 2, h as i32, (16, 20, 28));
+                let dst = scene.pixels_mut();
+                for (i, c) in px.as_chunks::<4>().0.iter().enumerate() {
+                    let a = c[3] as u32;
+                    if a > 0 {
+                        let inv = 255 - a;
+                        let off = i * 4;
+                        dst[off] = ((c[0] as u32 * a + dst[off] as u32 * inv + 127) / 255) as u8;
+                        dst[off + 1] = ((c[1] as u32 * a + dst[off + 1] as u32 * inv + 127) / 255) as u8;
+                        dst[off + 2] = ((c[2] as u32 * a + dst[off + 2] as u32 * inv + 127) / 255) as u8;
+                    }
+                }
+                let p = Path::new(&out_path);
+                if let Some(parent) = p.parent() {
+                    fs::create_dir_all(parent).expect("create hud preview parent dir");
+                }
+                scene.save_png(p).expect("save NFUA_HUD_PREVIEW_PNG");
+            }
+        }
+    }
+
+    #[test]
+    fn test_hud_drag_placement_roundtrip() {
+        let scr = (0, 0, 3840, 2160);
+        let size = (490, 520);
+        let scale = 2.0;
+        for target in [(40, 60), (3200, 50), (48, 1550), (3100, 1520)] {
+            let (pos, ox, oy) = corner::hud_placement_from_coords(scr, target, size, scale);
+            let mut cfg = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+            cfg.hud_position = pos;
+            cfg.hud_offset_x = ox;
+            cfg.hud_offset_y = oy;
+            let placed = corner::place_corner_hud(&cfg, scr, size, scale);
+            assert_eq!(placed, target, "round-trip failed for {target:?}");
+        }
+    }
+
+    #[test]
+    fn test_alt_r_cycles_mangohud_and_never_maps_corner_window() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("nfua-overlay-hud-test-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_p = dir.join("settings.json");
+        let mango_p = dir.join("MangoHud.conf");
+        fs::write(
+            &cfg_p,
+            r#"{"hud_preset":"custom","hud_items":"fps,gpu_load,cpu_load","hud_start":"hidden","hotkeys_enabled":true}"#,
+        )
+        .unwrap();
+
+        let mut ctx = DaemonCtx::new(true, true);
+        ctx.panel.cfg = OverlaySettings::from_path(&cfg_p);
+        assert!(!ctx.hud_visible);
+        assert_eq!(ctx.panel.hud_mode(), "off");
+        assert_eq!(hud::launch_option(), "MANGOHUD=1 MANGOHUD_CONFIG=read_cfg %command%");
+
+        // 1. Off -> Minimal: atomic MangoHud.conf write with fps_only + no toggle_hud + no no_display
+        assert_eq!(ctx.cycle_hud_mode_at(&cfg_p, &mango_p), "minimal");
+        assert!(!ctx.hud_visible, "Alt+R must never map X11 corner_win");
+        assert!(!ctx.panel.hud_visible);
+        assert_eq!(ctx.panel.hud_mode(), "minimal");
+        assert_eq!(ctx.panel.cfg.hud_full_preset, "custom");
+        let mh1 = fs::read_to_string(&mango_p).expect("MangoHud.conf minimal");
+        assert!(mh1.contains("fps_only\n"));
+        assert!(mh1.contains("background_alpha=0.00\n"));
+        assert!(!mh1.contains("\nno_display\n"));
+        assert!(!mh1.contains("toggle_hud="), "daemon handles Alt+R directly");
+
+        // 2. Minimal -> Full: restores custom preset, drops fps_only, keeps no_display absent
+        assert_eq!(ctx.cycle_hud_mode_at(&cfg_p, &mango_p), "full");
+        assert!(!ctx.hud_visible, "Alt+R must never map X11 corner_win");
+        assert_eq!(ctx.panel.hud_mode(), "full");
+        assert_eq!(ctx.panel.cfg.hud_preset, "custom");
+        let mh2 = fs::read_to_string(&mango_p).expect("MangoHud.conf full");
+        assert!(!mh2.contains("fps_only"));
+        assert!(mh2.contains("gpu_stats\n"));
+        assert!(mh2.contains("cpu_stats\n"));
+        assert!(mh2.contains("background_alpha=0.00\n"));
+        assert!(!mh2.contains("\nno_display\n"));
+
+        // 3. Full -> Off: writes no_display while preserving preferred full preset
+        assert_eq!(ctx.cycle_hud_mode_at(&cfg_p, &mango_p), "off");
+        assert!(!ctx.hud_visible, "Alt+R must never map X11 corner_win");
+        assert_eq!(ctx.panel.hud_mode(), "off");
+        assert_eq!(ctx.panel.cfg.hud_preset, "custom");
+        let mh3 = fs::read_to_string(&mango_p).expect("MangoHud.conf off");
+        assert!(mh3.lines().any(|l| l.trim() == "no_display"));
+        assert_eq!(
+            ctx.panel.state_json(false, json!({}), json!({}), ctx.hud_visible)["hud_open"],
+            false
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ipc_state_and_hud_mode_without_corner_window() {
+        let mut ctx = DaemonCtx::new(true, true);
+        assert!(!ctx.hud_visible);
+        let mut pending = None;
+        let st_raw = handle_ipc_line("STATE", &mut ctx, None, None, &mut pending);
+        let st: Value = serde_json::from_str(&st_raw).expect("STATE json");
+        assert_eq!(st["hud_open"], false);
+        assert!(matches!(st["hud_mode"].as_str(), Some("off" | "minimal" | "full")));
+
+        let status_raw = handle_ipc_line("STATUS", &mut ctx, None, None, &mut pending);
+        let status: Value = serde_json::from_str(&status_raw).expect("STATUS json");
+        assert_eq!(status["hud_visible"], false);
+        assert!(matches!(status["hud_mode"].as_str(), Some("off" | "minimal" | "full")));
+        assert!(!ctx.hud_visible);
+    }
+
+    #[test]
+    fn test_wcag_aa_contrast_and_render_overlay_panel_v4_preview_png() {
+        for palette_id in [
+            ModernPaletteId::TitaniumNeon,
+            ModernPaletteId::HighSepGraphite,
+        ] {
+            for is_light in [false, true] {
+                for accent in ["#0078d7", "#3898ff"] {
+                    let tok = ModernTokens::for_palette(palette_id, is_light, accent);
+                    for bg in [tok.canvas, tok.sidebar, tok.card, tok.card2] {
+                        let muted = theme::muted_aa(&tok, bg);
+                        assert!(
+                            shell_theme::contrast_ratio_rgb(muted, bg) >= 4.5,
+                            "muted_aa failed WCAG AA on {bg:?}: {:?}",
+                            muted
+                        );
+                    }
+                    for fill in [tok.accent, tok.danger, tok.warning, tok.success] {
+                        let (sbg, sfg) = theme::solid_pill_pair(fill);
+                        assert!(
+                            shell_theme::contrast_ratio_rgb(sfg, sbg) >= 4.5,
+                            "solid_pill_pair failed WCAG AA for {fill:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify minimalist obsidian surface contrast for hero tile text & active accents
+        let obsidian = (14, 18, 26);
+        for fg in [(34, 197, 94), (239, 68, 68), (56, 189, 248), (255, 255, 255)] {
+            let safe_fg = theme::ensure_aa_fg(fg, obsidian);
+            assert!(
+                shell_theme::contrast_ratio_rgb(safe_fg, obsidian) >= 4.5,
+                "accent contrast insufficient on obsidian: {fg:?} -> {safe_fg:?}"
+            );
+        }
+
+        let _guard = test_locale_guard("en");
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        let mut p = PanelState::new(s.clone(), None, 160.0);
+        p.recorder = replay::Availability::Ready("/bin/true".into());
+        p.cap.replay = true;
+        p.cap.capturing = true;
+        p.cap.buffer_seconds = 60;
+        p.cfg.hud_start = "shown".into();
+        p.cfg.hud_preset = "minimal".into();
+        p.cfg.hotkeys_enabled = true;
+
+        let scale = 2.0f32;
+        let (pw, ph) = p.compute_size(scale, true);
+        assert_eq!((pw, ph), (1104, 312));
+        let mut eng = TextEngine::new(None).expect("text engine");
+        eng.set_mode(TextMode::HardPixel);
+        let mut icons = OverlayIcons::new();
+        let pal = Palette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            false,
+            "#0078d7",
+        ));
+
+        // 1. Solid fallback (`backdrop = None`) still renders cleanly with 8 hit targets
+        let mut surf_solid = ShmSurface::new_offscreen(pw, ph);
+        p.render(&mut surf_solid, &mut eng, &mut icons, &pal, None, scale, true);
+        assert_eq!(p.hits.len(), 8, "3 tiles + save pill + 4 rail buttons = 8 hits");
+
+        // 2. Synthesize a vibrant cosmic nebula / game backdrop to showcase live frosted glass
+        let scene_w = 1320u32;
+        let scene_h = 460u32;
+        let mut scene = ShmSurface::new_offscreen(scene_w, scene_h);
+        {
+            let sw = scene_w as f32;
+            let sh = scene_h as f32;
+            let buf = scene.pixels_mut();
+            for y in 0..scene_h {
+                let fy = y as f32 / sh;
+                for x in 0..scene_w {
+                    let fx = x as f32 / sw;
+                    // Layered colorful nebula clouds + diagonal plasma beams + horizon glow
+                    let n1 = (-( (fx - 0.24).powi(2) * 10.0 + (fy - 0.36).powi(2) * 14.0 )).exp();
+                    let n2 = (-( (fx - 0.54).powi(2) * 11.0 + (fy - 0.42).powi(2) * 10.0 )).exp();
+                    let n3 = (-( (fx - 0.80).powi(2) * 12.0 + (fy - 0.34).powi(2) * 13.0 )).exp();
+                    let beam = (-( (fy - (0.70 - fx * 0.48)).powi(2) * 55.0 )).exp();
+                    let grid_x = if x % 64 < 2 { 0.16 } else { 0.0 };
+                    let grid_y = if y % 64 < 2 && fy > 0.55 { 0.18 } else { 0.0 };
+                    let wave = (fx * 18.0 + fy * 10.0).sin() * 0.5 + 0.5;
+                    let r = 14.0
+                        + 30.0 * (1.0 - fy)
+                        + 215.0 * n2
+                        + 235.0 * n1 * 0.45
+                        + 170.0 * beam * 0.65
+                        + 55.0 * wave * n2
+                        + grid_x * 90.0;
+                    let g = 18.0
+                        + 42.0 * n1
+                        + 195.0 * n1
+                        + 70.0 * n2
+                        + 195.0 * n3
+                        + 120.0 * beam
+                        + grid_y * 140.0;
+                    let b = 36.0
+                        + 68.0 * (1.0 - fx * 0.4)
+                        + 135.0 * n1
+                        + 225.0 * n2
+                        + 255.0 * n3
+                        + 210.0 * beam
+                        + (grid_x + grid_y) * 180.0;
+                    let idx = ((y * scene_w + x) * 4) as usize;
+                    buf[idx] = b.clamp(0.0, 255.0) as u8;
+                    buf[idx + 1] = g.clamp(0.0, 255.0) as u8;
+                    buf[idx + 2] = r.clamp(0.0, 255.0) as u8;
+                    buf[idx + 3] = 255;
+                }
+            }
+            // Crisp bright stars + game planet orb so the frosted blur visually pops
+            draw::fill_circle(&mut scene, 360.0, 170.0, 32.0, (251, 191, 36));
+            draw::fill_circle(&mut scene, 710.0, 195.0, 42.0, (236, 72, 153));
+            draw::fill_circle(&mut scene, 1020.0, 155.0, 36.0, (56, 189, 248));
+            for &(sx, sy, sr, sc) in &[
+                (140.0, 90.0, 2.5, (255, 255, 255)),
+                (290.0, 110.0, 3.0, (167, 243, 208)),
+                (520.0, 130.0, 3.2, (253, 224, 71)),
+                (640.0, 240.0, 2.8, (244, 114, 182)),
+                (870.0, 120.0, 3.0, (125, 211, 252)),
+                (1170.0, 260.0, 2.6, (255, 255, 255)),
+                (210.0, 375.0, 2.4, (196, 181, 253)),
+                (960.0, 390.0, 2.8, (103, 232, 249)),
+            ] {
+                draw::fill_circle(&mut scene, sx, sy, sr, sc);
+            }
+        }
+
+        let dx = ((scene_w - pw) / 2) as usize;
+        let dy = 36usize;
+        let mut crop = vec![0u8; (pw * ph * 4) as usize];
+        for row in 0..ph as usize {
+            let src_off = ((dy + row) * scene_w as usize + dx) * 4;
+            let dst_off = row * (pw as usize) * 4;
+            let len = (pw as usize) * 4;
+            crop[dst_off..dst_off + len].copy_from_slice(&scene.pixels()[src_off..src_off + len]);
+        }
+        let blurred = draw::frosted_blur_bgra(&crop, pw, ph, (5.0 * scale).round() as usize);
+        assert_eq!(blurred.len(), crop.len());
+
+        let mut surf_glass = ShmSurface::new_offscreen(pw, ph);
+        p.render(
+            &mut surf_glass,
+            &mut eng,
+            &mut icons,
+            &pal,
+            Some(&blurred),
+            scale,
+            true,
+        );
+        assert_eq!(p.hits.len(), 8);
+
+        // Verify frosted glass interior genuinely blends underlying nebula brightness (differs from solid)
+        let mid_idx = ((150usize * pw as usize) + (pw as usize / 2)) * 4;
+        assert_ne!(
+            &surf_glass.pixels()[mid_idx..mid_idx + 3],
+            &surf_solid.pixels()[mid_idx..mid_idx + 3],
+            "frosted panel pixels must blend live blurred backdrop instead of opaque obsidian"
+        );
+
+        // Composite onto colorful nebula scene using exact outer rounded pill clip (zero square corners)
+        let r_win = ModernTokens::radius_px(pal.tok.r_window, pw as i32, ph as i32, scale) as f32;
+        let pre_corner_pixel = [
+            scene.pixels()[(dy * scene_w as usize + dx) * 4],
+            scene.pixels()[(dy * scene_w as usize + dx) * 4 + 1],
+            scene.pixels()[(dy * scene_w as usize + dx) * 4 + 2],
+        ];
+        {
+            let sw = scene_w as usize;
+            let spx = scene.pixels_mut();
+            let gpx = surf_glass.pixels();
+            let pw_f = pw as f32;
+            let ph_f = ph as f32;
+            for py in 0..ph as usize {
+                let fy = py as f32 + 0.5;
+                let dy_edge = if fy < r_win {
+                    r_win - fy
+                } else if fy > ph_f - r_win {
+                    fy - (ph_f - r_win)
+                } else {
+                    0.0
+                };
+                for px in 0..pw as usize {
+                    let fx = px as f32 + 0.5;
+                    let dx_edge = if fx < r_win {
+                        r_win - fx
+                    } else if fx > pw_f - r_win {
+                        fx - (pw_f - r_win)
+                    } else {
+                        0.0
+                    };
+                    let cov = if dx_edge == 0.0 || dy_edge == 0.0 {
+                        1.0
+                    } else {
+                        (r_win + 0.5 - (dx_edge * dx_edge + dy_edge * dy_edge).sqrt()).clamp(0.0, 1.0)
+                    };
+                    if cov > 0.001 {
+                        let di = ((dy + py) * sw + (dx + px)) * 4;
+                        let si = (py * pw as usize + px) * 4;
+                        if cov >= 0.999 {
+                            spx[di..di + 4].copy_from_slice(&gpx[si..si + 4]);
+                        } else {
+                            let inv = 1.0 - cov;
+                            spx[di] = ((spx[di] as f32) * inv + (gpx[si] as f32) * cov).round() as u8;
+                            spx[di + 1] = ((spx[di + 1] as f32) * inv + (gpx[si + 1] as f32) * cov).round() as u8;
+                            spx[di + 2] = ((spx[di + 2] as f32) * inv + (gpx[si + 2] as f32) * cov).round() as u8;
+                            spx[di + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        // Corner pixel outside rounded pill radius remains exact untouched nebula backdrop!
+        assert_eq!(
+            &scene.pixels()[(dy * scene_w as usize + dx) * 4..(dy * scene_w as usize + dx) * 4 + 3],
+            &pre_corner_pixel,
+            "outer rounded corner outside X11 Shape mask must have zero square dark artifact"
+        );
+
+        // Also verify active-recording & HUD Off state renders cleanly with 7 hits
+        let mut p_rec = PanelState::new(s, None, 160.0);
+        p_rec.recorder = replay::Availability::Ready("/bin/true".into());
+        p_rec.cap.replay = false;
+        p_rec.cap.recording = true;
+        p_rec.cap.record_seconds = 84;
+        p_rec.cfg.hud_start = "hidden".into();
+        let mut surf_rec = ShmSurface::new_offscreen(pw, ph);
+        p_rec.render(&mut surf_rec, &mut eng, &mut icons, &pal, Some(&blurred), scale, true);
+        assert_eq!(p_rec.hits.len(), 7, "3 tiles + 4 rail buttons = 7 hits when Replay off");
+
+        if let Ok(out_path) = env::var("NFUA_OVERLAY_PREVIEW_PNG") {
+            if !out_path.trim().is_empty() {
+                let path = Path::new(&out_path);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).expect("create preview parent dir");
+                }
+                scene.save_png(path).expect("save NFUA_OVERLAY_PREVIEW_PNG");
+            }
+        }
+    }
+
+    #[test]
+    fn test_overlay_i18n_uk_and_en() {
+        let _guard = test_locale_guard("uk");
+        let s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        let mut p = PanelState::new(s.clone(), None, 160.0);
+        p.recorder = replay::Availability::Ready("/bin/true".into());
+        assert_eq!(p.replay_card_text(), "Вимк.");
+        p.cap.replay = true;
+        p.cap.capturing = true;
+        assert_eq!(p.replay_card_text(), "Увімк. · 60с");
+        assert!(p.status_text().contains("Миттєвий повтор"));
+
+        let sp = SplashSpec::from_event(
+            "replay_saved",
+            &json!({"seconds": 120, "path": "/tmp/Game_Clip.mkv"}),
+            &s,
+        );
+        assert!(sp.title.contains("Повтор збережено"));
+        assert!(sp.subtitle.contains("Game_Clip.mkv"));
+
+        let pill = StatusPillSpec::from_capture(true, false, true, 12, true, true, "top-right")
+            .expect("recording muted pill");
+        assert!(pill.full_label().contains("МІКР. ВИМК."));
+
+        let scale = 2.0f32;
+        let (pw, ph) = p.compute_size(scale, true);
+        let mut surf = ShmSurface::new_offscreen(pw, ph);
+        let mut eng = TextEngine::new(None).expect("text engine");
+        let mut icons = OverlayIcons::new();
+        let pal = Palette::from_tokens(ModernTokens::for_palette(
+            ModernPaletteId::TitaniumNeon,
+            false,
+            "#3898ff",
+        ));
+        p.render(&mut surf, &mut eng, &mut icons, &pal, None, scale, true);
+        assert_eq!(p.hits.len(), 8);
+
+        let mut sw = ShmSurface::new_offscreen(1840, 1280);
+        let mut sst = settings_win::SettingsWinState::new(settings_win::SettingsPage::Hud, true);
+        for page in settings_win::SettingsPage::ALL {
+            sst.page = page;
+            settings_win::render_settings_window(&mut sw, &mut eng, &mut sst, &pal.tok, scale);
+            assert!(sst.hit_count() > 0);
+        }
+        assert_eq!(settings_win::SettingsPage::Hotkeys.label(), "Гарячі клавіші");
+
+        let mut bv = bench::BenchViewerState::new(true);
+        bv.runs.clear();
+        bench::render_bench_viewer(&mut sw, &mut eng, &mut bv, &pal.tok, scale);
+    }
+
+    #[test]
+    fn test_hud_read_cfg_first_no_display_and_key_helper_toggle_suppression() {
+        let mut s = OverlaySettings::from_path(Path::new("/nonexistent/settings.json"));
+        s.hotkeys_enabled = false;
+        s.hud_start = "shown".into();
+
+        // env_line MUST start with read_cfg and NEVER emit no_display
+        let env_pro = hud::env_line(&s, "pro").unwrap();
+        assert!(env_pro.starts_with("read_cfg"), "got {env_pro}");
+        assert!(!env_pro.split(',').any(|t| t == "no_display" || t.starts_with("no_display=")));
+
+        // When shown, block_lines emits no_display=0
+        let shown_no_helper = hud::block_lines_with_helper(&s, false);
+        assert!(shown_no_helper.iter().any(|l| l == "no_display=0"), "{shown_no_helper:?}");
+        assert!(shown_no_helper.iter().any(|l| l.starts_with("toggle_hud=")), "{shown_no_helper:?}");
+
+        // When --key-helper is active, toggle_hud= MUST be suppressed even if s.hotkeys_enabled == false
+        let shown_with_helper = hud::block_lines_with_helper(&s, true);
+        assert!(shown_with_helper.iter().any(|l| l == "no_display=0"));
+        assert!(!shown_with_helper.iter().any(|l| l.starts_with("toggle_hud=")), "{shown_with_helper:?}");
+    }
+
+    #[test]
+    fn test_merge_mango_text_survives_missing_end_marker() {
+        let old = format!("{}\nfps_limit=60\nuser_custom=1\n", settings::MANGO_BEGIN);
+        let ours = vec!["fps".into(), "no_display=0".into()];
+        let merged = settings::merge_mango_text(&old, &ours, None);
+        assert!(merged.contains("user_custom=1"), "unclosed BEGIN must not delete user lines:\n{merged}");
+        assert!(merged.contains(settings::MANGO_END), "{merged}");
+        assert_eq!(merged.matches(settings::MANGO_BEGIN).count(), 1);
+    }
+
+    #[test]
+    fn test_gpu_sysfs_rtd3_simpledrm_and_intel_clock() {
+        let dir = env::temp_dir().join(format!("nfua-ov-gpu-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let drm = dir.join("sys/class/drm");
+
+        // card0: simpledrm (must be skipped even with temp1_input!)
+        let c0 = drm.join("card0/device");
+        fs::create_dir_all(c0.join("hwmon/hwmon0")).unwrap();
+        fs::write(c0.join("uevent"), "DRIVER=simpledrm\n").unwrap();
+        fs::write(c0.join("hwmon/hwmon0/temp1_input"), "99000\n").unwrap();
+
+        // card1: offload GPU suspended via RTD3 (must be skipped!)
+        let c1 = drm.join("card1/device");
+        fs::create_dir_all(c1.join("power")).unwrap();
+        fs::create_dir_all(c1.join("hwmon/hwmon1")).unwrap();
+        fs::write(c1.join("vendor"), "0x10de\n").unwrap();
+        fs::write(c1.join("boot_vga"), "0\n").unwrap();
+        fs::write(c1.join("power/runtime_status"), "suspended\n").unwrap();
+        fs::write(c1.join("hwmon/hwmon1/temp1_input"), "80000\n").unwrap();
+
+        // card2: active boot Intel iGPU with gt_act_freq_mhz
+        let c2 = drm.join("card2");
+        fs::create_dir_all(c2.join("device/power")).unwrap();
+        fs::write(c2.join("device/vendor"), "0x8086\n").unwrap();
+        fs::write(c2.join("device/boot_vga"), "1\n").unwrap();
+        fs::write(c2.join("device/power/runtime_status"), "active\n").unwrap();
+        fs::write(c2.join("gt_act_freq_mhz"), "1150\n").unwrap();
+
+        let st = gpu::read_sysfs_gpu_in(&drm).expect("active Intel iGPU selected");
+        assert_eq!(st.name, "Intel GPU");
+        assert_eq!(st.clock_mhz, Some(1150));
+        assert_eq!(st.temp, None);
+
+        // Also verify VA-API render node selection skips simpledrm/suspended dGPU and picks renderD128
+        let dev_drm = drm.join("card2/device/drm");
+        fs::create_dir_all(&dev_drm).unwrap();
+        fs::write(dev_drm.join("renderD128"), "").unwrap();
+        fs::create_dir_all(dir.join("dev/dri")).unwrap();
+        fs::write(dir.join("dev/dri/renderD128"), "").unwrap();
+        let node = capture::pick_vaapi_render_node_in(&dir, true).expect("vaapi render node");
+        assert_eq!(node, "/dev/dri/renderD128");
+        let va_argv = capture::build_ffmpeg_record_argv_for_encoder(
+            &OverlaySettings::from_path(Path::new("/nonexistent/settings.json")),
+            ":0",
+            (0, 0, 1920, 1080),
+            Path::new("/tmp/out.mp4"),
+            "h264_vaapi",
+            Some(&node),
+        );
+        assert!(va_argv.windows(2).any(|w| w == ["-vaapi_device", "/dev/dri/renderD128"]), "{va_argv:?}");
+        assert!(va_argv.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]), "{va_argv:?}");
+        assert!(va_argv.iter().any(|a| a.contains("format=nv12,hwupload")), "{va_argv:?}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

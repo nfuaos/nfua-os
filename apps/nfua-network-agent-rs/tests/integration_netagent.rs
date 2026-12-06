@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -80,7 +80,7 @@ fn spawn_xvfb(disp_n: u32) -> ProcGuard {
     g
 }
 
-fn status_json(sock: &PathBuf) -> Option<Value> {
+fn status_json(sock: &Path) -> Option<Value> {
     if let AskResult::Reply(st) = ipc::ask(sock, "STATUS", Duration::from_millis(400)) {
         serde_json::from_str::<Value>(&st).ok()
     } else {
@@ -88,7 +88,7 @@ fn status_json(sock: &PathBuf) -> Option<Value> {
     }
 }
 
-fn wait_status<F: Fn(&Value) -> bool>(sock: &PathBuf, timeout: Duration, pred: F) -> Value {
+fn wait_status<F: Fn(&Value) -> bool>(sock: &Path, timeout: Duration, pred: F) -> Value {
     let t0 = Instant::now();
     while t0.elapsed() < timeout {
         if let Some(v) = status_json(sock) {
@@ -209,6 +209,7 @@ fn test_network_agent_dbus_secret_roundtrip_and_flyout_live_xtest() {
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
             .env("NFUA_NET_AGENT_SERVER", &sock)
             .env("NFUA_NET_AGENT_TEST", "1")
+            .env("NFUA_LOCK_STATE", "unlocked")
             .env("NFUA_NET_DRYRUN", &dry_log)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -599,6 +600,7 @@ fn test_single_active_disconnect_warning_vpn_cancel_and_standalone_cli() {
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
             .env("NFUA_NET_AGENT_SERVER", &sock)
             .env("NFUA_NET_AGENT_TEST", "1")
+            .env("NFUA_LOCK_STATE", "unlocked")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

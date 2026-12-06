@@ -21,6 +21,7 @@ mod view;
 mod x11_util;
 
 use nfua_common_rs::cli;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{self, AskResult};
 use nfua_common_rs::paths;
 use settings::{APP, VERSION};
@@ -228,10 +229,12 @@ fn parse_demo_args(args: &[String]) -> Result<ui_app::DemoOpts, String> {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         print_help();
@@ -564,6 +567,18 @@ mod tests {
 
     #[test]
     fn test_fixed_clock_24h_12h_and_date() {
+        struct Restore(String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(&self.0);
+            }
+        }
+        static LS_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lk = LS_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = i18n::active_locale();
+        let _restore = Restore(prev);
+
+        let _ = i18n::set_active_locale("en");
         let fc = FixedClock::parse("2026-11-16 10:24").expect("parse");
         assert_eq!(fc.format_time(true), ("10:24".to_string(), None));
         assert_eq!(fc.format_time(false), ("10:24".to_string(), Some("AM")));
@@ -572,6 +587,15 @@ mod tests {
         let pm = FixedClock::parse("2026-11-16 15:05").expect("parse");
         assert_eq!(pm.format_time(true), ("15:05".to_string(), None));
         assert_eq!(pm.format_time(false), ("3:05".to_string(), Some("PM")));
+
+        let _ = i18n::set_active_locale("uk");
+        assert_eq!(
+            fc.format_date(),
+            format!("{}, {} 16", i18n::tr("Monday"), i18n::tr("November"))
+        );
+        assert_ne!(fc.format_date(), "Monday, November 16");
+        assert_ne!(i18n::tr("High Contrast"), "High Contrast");
+        assert_ne!(i18n::tr(view::WRONG_TEXT), view::WRONG_TEXT);
     }
 
     #[test]
@@ -686,10 +710,10 @@ mod tests {
         }
 
         // Verify Lock -> SignIn -> Lock transitions and slide targets
-        view.to_signin();
+        view.enter_signin();
         assert_eq!(view.state, view::LockState::SignIn);
         assert!(view.is_animating());
-        view.to_lock();
+        view.enter_lock();
         assert_eq!(view.state, view::LockState::Lock);
         assert_eq!(view.dots, 0);
         assert!(!view.power_menu);
@@ -794,7 +818,7 @@ mod tests {
         assert!(!p.exists());
         fs::write(&p, format!("{}\n", settings::now_text())).unwrap();
         assert!(p.exists());
-        assert!(daemon::lock_marker_is_up_in(&dir, None) == false);
+        assert!(!daemon::lock_marker_is_up_in(&dir, None));
         let me = std::process::id();
         fs::write(dir.join(format!("locked-{me}")), "1").unwrap();
         assert!(daemon::lock_marker_is_up_in(&dir, Some(me)));
@@ -1176,5 +1200,73 @@ DPMS (Display Power Management Signaling):
                 assert!(lbl.is_ascii(), "{code}: {lbl} must be Latin");
             }
         }
+    }
+
+    #[test]
+    fn test_lock_theme_sync_modern_classic_cozy_warm_and_fallback_backdrop() {
+        let dir = PathBuf::from(format!("/tmp/nfua-rust-lab-ls-theme-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let theme_p = dir.join("theme.json");
+
+        // 1. Cozy Warm light preset with modern_colors overrides & app_ui_styles.lockscreen
+        fs::write(
+            &theme_p,
+            r##"{
+                "shell": "light",
+                "accent": "#c2410c",
+                "ui_style": "classic",
+                "app_ui_styles": {"lockscreen": "modern"},
+                "active_preset": "warm-cream",
+                "modern_colors": {
+                    "canvas": "#fff9ef",
+                    "card": "#ffffff",
+                    "card2": "#fbf5ea",
+                    "text": "#2c2218",
+                    "muted": "#6e5c4a"
+                }
+            }"##,
+        )
+        .unwrap();
+        let th = settings::LockTheme::from_theme_path(&theme_p, None, None, None);
+        assert!(th.is_light);
+        assert!(th.rounded, "app_ui_styles.lockscreen=modern should override global classic");
+        assert_eq!(th.canvas, (0xff, 0xf9, 0xef));
+        assert_eq!(th.card2, (0xfb, 0xf5, 0xea));
+        assert_eq!(th.active_preset.as_deref(), Some("warm-cream"));
+
+        // 2. Mismatched dark/light overrides should be rejected cleanly when polarity conflicts
+        let forced_dark = settings::LockTheme::from_theme_path(
+            &theme_p,
+            Some(nfua_common_rs::theme::UiStyle::Classic),
+            Some("#000000"),
+            Some(nfua_common_rs::theme::ThemeMode::Dark),
+        );
+        assert!(!forced_dark.is_light);
+        assert!(!forced_dark.rounded);
+        assert_ne!(forced_dark.canvas, (0xff, 0xf9, 0xef));
+        assert!(
+            nfua_common_rs::theme::contrast_ratio_rgb(forced_dark.accent, forced_dark.card) >= 3.5,
+            "extreme #000000 accent on dark lock card must be lifted for WCAG legibility"
+        );
+
+        // 3. Fallback static picture resolution inside isolated directory + solid light backdrop check
+        let bg_dir = dir.join("backgrounds");
+        fs::create_dir_all(&bg_dir).unwrap();
+        assert_eq!(settings::resolve_fallback_picture_in(std::slice::from_ref(&bg_dir)), None);
+        let fallback_img = bg_dir.join("nfua-crimson-chevron-4k.jpg");
+        fs::write(&fallback_img, b"fake-jpeg-marker").unwrap();
+        assert_eq!(
+            settings::resolve_fallback_picture_in(std::slice::from_ref(&bg_dir)).as_ref(),
+            Some(&fallback_img)
+        );
+
+        // 4. Light solid backdrop detection (Warm Cream vs Crimson/Blue)
+        let warm_img = graphics::solid_bgra((0xff, 0xf9, 0xef), 32, 32);
+        assert!(graphics::backdrop_is_light(&warm_img));
+        let blue_img = graphics::default_picture(64, 36);
+        assert!(!graphics::backdrop_is_light(&blue_img));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

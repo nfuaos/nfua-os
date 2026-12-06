@@ -929,25 +929,11 @@ impl CatalogStore {
             let title = pr.get("title").and_then(Value::as_str).unwrap_or(pid).to_string();
             let about = pr.get("about").and_then(Value::as_str).unwrap_or("").to_string();
             let publisher = pr.get("publisher").and_then(Value::as_str).unwrap_or("").to_string();
-            let note = {
-                let raw_note = pr
-                    .get("note")
-                    .and_then(Value::as_str)
-                    .map(String::from)
-                    .or_else(|| if pid == "obs" { Some(OBS_GAMECAPTURE_NOTE.to_string()) } else { None });
-                if pid == "discord" {
-                    let lockout_note = "App Installer automatically configures SKIP_HOST_UPDATE so Discord will not lock you out with a mandatory .deb download wall — apply updates anytime from App Installer's Updates tab.";
-                    match raw_note {
-                        Some(existing) if existing.contains("Updates tab") => Some(existing),
-                        Some(existing) if !existing.trim().is_empty() => {
-                            Some(format!("{existing} {lockout_note}"))
-                        }
-                        _ => Some(lockout_note.to_string()),
-                    }
-                } else {
-                    raw_note
-                }
-            };
+            let note = pr
+                .get("note")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| if pid == "obs" { Some(OBS_GAMECAPTURE_NOTE.to_string()) } else { None });
             let tag_badge = pr.get("badge").and_then(Value::as_str).unwrap_or("").to_string();
             let checked = pr.get("checked").and_then(Value::as_str).unwrap_or("").to_string();
             let url = route.and_then(|r| r.get("url")).and_then(Value::as_str).map(String::from);
@@ -1894,7 +1880,7 @@ fn fallback_programs_json() -> Value {
     json!({
         "programs": [
             {"id": "epic-games", "title": "Epic Games Store (Fortnite Linux Beta)", "badge": "New", "names": ["epic", "epic games", "epic games store", "epic games launcher", "egs", "fortnite"], "publisher": "Epic Games, Inc.", "about": "Official native Linux Epic Games Store (.deb) from Epic Games", "note": "Official native Linux Epic Games Store (.deb). Installs Proton runtime on first launch; Fortnite on Linux is available when Epic enables it for your account/PC. Open System Check -> Anti-Cheat Readiness to verify UEFI Secure Boot, TPM 2.0, BPF LSM, IOMMU, and kernel lockdown. Downloaded over HTTPS from the maker's official host (launcher-public-service-prod06.ol.epicgames.com); every redirect must stay on the maker's listed hosts.", "route": {"via": "deb", "url": "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncher-x86_64.deb", "hosts": ["launcher-public-service-prod06.ol.epicgames.com", "content-download-egs.distro.on.epicgames.com", "launcher.epicgames.com"], "package": "epic-games-launcher", "source": "Official Epic Games Launcher self-updates; Check for updates also checks Epic's Linux .deb redirect."}},
-            {"id": "discord", "title": "Discord", "names": ["discord"], "publisher": "Discord Inc.", "about": "Voice, video and text chat for communities and friends", "note": "App Installer automatically configures SKIP_HOST_UPDATE so Discord will not lock you out with a mandatory .deb download wall — apply updates anytime from App Installer's Updates tab. Downloaded over HTTPS from the maker's official host (discord.com); every redirect must stay on the maker's listed hosts.", "route": {"via": "deb", "url": "https://discord.com/api/download?platform=linux&format=deb", "hosts": ["discord.com", "stable.dl2.discordapp.net"], "package": "discord", "source": "Check for updates asks Discord for its current version."}},
+            {"id": "discord", "title": "Discord", "names": ["discord"], "publisher": "Discord Inc.", "about": "Voice, video and text chat for communities and friends", "note": "Downloaded over HTTPS from the maker's official host (discord.com); every redirect must stay on the maker's listed hosts. Keeps Discord's built-in updater enabled so security updates apply promptly.", "route": {"via": "deb", "url": "https://discord.com/api/download?platform=linux&format=deb", "hosts": ["discord.com", "stable.dl2.discordapp.net"], "package": "discord", "source": "Check for updates asks Discord for its current version."}},
             {"id": "chrome", "title": "Google Chrome", "names": ["chrome", "google chrome"], "publisher": "Google LLC", "about": "Google's web browser", "note": "Downloaded over HTTPS from the maker's official host (dl.google.com); every redirect must stay on the maker's listed hosts.", "route": {"via": "deb", "url": "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb", "hosts": ["dl.google.com"], "package": "google-chrome-stable", "source": "Adds Google's own signed update source."}},
             {"id": "firefox", "title": "Firefox", "names": ["firefox"], "publisher": "Mozilla", "about": "Mozilla's web browser", "route": {"via": "flathub", "id": "org.mozilla.firefox", "package": "firefox"}},
             {"id": "photocraft", "title": "PhotoCraft", "badge": "Early Alpha", "names": ["photocraft"], "publisher": "storytold (MIT / Apache-2.0)", "about": "Native Rust open-source layered raster and PSD image editor", "route": {"via": "deb", "url": "https://github.com/storytold/photocraft/releases", "hosts": gh_hosts, "package": "photocraft", "digest": {"kind": "github-release", "api": "https://api.github.com/repos/storytold/photocraft/releases?per_page=10", "asset_pattern": "\\.deb$", "allow_prerelease": true}, "source": "GitHub Releases"}},

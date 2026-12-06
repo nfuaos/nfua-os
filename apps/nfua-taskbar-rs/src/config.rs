@@ -130,7 +130,7 @@ pub fn key_table() -> KeyTable {
     t.insert(
         "alignment",
         KeySpec::word(
-            "left",
+            "center",
             &["left", "center"],
             "App group alignment: left or center",
         ),
@@ -482,6 +482,15 @@ pub fn default_items() -> Vec<String> {
     ]
 }
 
+/// Pinned apps for a fresh install (no `tasks.pinned` / `pinned` key yet): Explorer, the web
+/// browser, the App Installer, then Settings. A saved list, even an empty one, is always kept.
+pub fn default_pinned() -> Vec<String> {
+    DEFAULT_PINNED.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Desktop file ids (without `.desktop`) behind [`default_pinned`].
+pub const DEFAULT_PINNED: [&str; 4] = ["nfua-explorer", "firefox", "nfua-install", "nfua-settings"];
+
 pub fn read_nested<'a>(raw: &'a Map<String, Value>, dotted: &str) -> Option<&'a Value> {
     if let Some(v) = raw.get(dotted) {
         return Some(v);
@@ -689,6 +698,10 @@ pub struct TaskbarConfig {
 
 impl TaskbarConfig {
     pub fn from_raw(raw: &Map<String, Value>) -> Self {
+        Self::from_raw_for_display(raw, 0, 1.0)
+    }
+
+    pub fn from_raw_for_display(raw: &Map<String, Value>, mon_h: i32, scale: f32) -> Self {
         let get_str = |k: &str, d: &str| {
             read_nested(raw, k)
                 .and_then(|v| v.as_str())
@@ -714,26 +727,30 @@ impl TaskbarConfig {
             })
         };
 
+        let explicit_size = read_nested(raw, "size").is_some()
+            || get_bool("small_buttons", false)
+            || read_nested(raw, "height").is_some();
+        let small_laptop = mon_h > 0 && mon_h <= 800 && scale <= 1.05;
         let style = match get_str("style", "classic").as_str() {
             "modern" => BarStyle::Modern,
             _ => BarStyle::Classic,
         };
-        let mut size = match get_str("size", "normal").as_str() {
-            "small" => BarSize::Small,
-            "large" => BarSize::Large,
-            _ => BarSize::Normal,
+        let mut size = if !explicit_size && small_laptop {
+            BarSize::Normal
+        } else {
+            match get_str("size", "normal").as_str() {
+                "small" => BarSize::Small,
+                "large" => BarSize::Large,
+                _ => BarSize::Normal,
+            }
         };
         if get_bool("small_buttons", false) {
             size = BarSize::Small;
         }
-        let default_align = if style == BarStyle::Modern {
-            "center"
-        } else {
-            "left"
-        };
+        let default_align = "center";
         let alignment = match get_str("alignment", default_align).as_str() {
-            "center" => BarAlign::Center,
-            _ => BarAlign::Left,
+            "left" => BarAlign::Left,
+            _ => BarAlign::Center,
         };
         let edge = match get_str("edge", "bottom").as_str() {
             "top" => BarEdge::Top,
@@ -802,14 +819,7 @@ impl TaskbarConfig {
             .or_else(|| read_nested(raw, "pinned"))
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-            .unwrap_or_else(|| {
-                vec![
-                    "nfua-explorer".into(),
-                    "firefox".into(),
-                    "nfua-install".into(),
-                    "nfua-settings".into(),
-                ]
-            });
+            .unwrap_or_else(default_pinned);
 
         let tray_shown: Option<Vec<String>> = match read_nested(raw, "tray.shown") {
             Some(Value::Array(a)) => {
@@ -1457,4 +1467,46 @@ fn compute_vertical_layout(
     }
 
     lay
+}
+
+#[cfg(test)]
+mod default_pins_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_fresh_install_pins_settings_after_explorer_browser_and_installer() {
+        let pins = default_pinned();
+        assert_eq!(pins.len(), 4);
+        assert_eq!(pins[0], "nfua-explorer", "Explorer first");
+        assert_eq!(pins[2], "nfua-install");
+        assert_eq!(pins.last().map(String::as_str), Some("nfua-settings"), "Settings after Explorer, browser, installer");
+        assert_eq!(pins.iter().filter(|p| p.as_str() == "nfua-settings").count(), 1, "pinned once");
+        assert!(pins.iter().all(|p| !p.ends_with(".desktop")), "ids, not file names");
+    }
+
+    #[test]
+    fn test_saved_pins_are_never_replaced_by_the_defaults() {
+        let cfg = |v: Value| TaskbarConfig::from_raw(v.as_object().unwrap());
+        // Fresh install: no key at all -> defaults, Settings included.
+        assert_eq!(cfg(json!({})).pinned, default_pinned());
+        // A user's own list (nested or flat key) is kept as is, without Settings added.
+        assert_eq!(cfg(json!({"tasks": {"pinned": ["nfua-explorer", "my-editor"]}})).pinned, ["nfua-explorer", "my-editor"]);
+        assert_eq!(cfg(json!({"pinned": ["my-editor"]})).pinned, ["my-editor"]);
+        // Someone who unpinned everything stays empty.
+        assert!(cfg(json!({"tasks": {"pinned": []}})).pinned.is_empty());
+    }
+
+    #[test]
+    fn test_small_laptop_display_defaults_to_normal_40px() {
+        let empty = Map::new();
+        let laptop = TaskbarConfig::from_raw_for_display(&empty, 768, 1.0);
+        assert_eq!(laptop.size, BarSize::Normal);
+        assert_eq!(laptop.height_logical, 40);
+
+        let large_explicit = json!({"size": "large"});
+        let overridden = TaskbarConfig::from_raw_for_display(large_explicit.as_object().unwrap(), 768, 1.0);
+        assert_eq!(overridden.size, BarSize::Large);
+        assert_eq!(overridden.height_logical, 52);
+    }
 }

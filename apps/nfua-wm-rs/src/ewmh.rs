@@ -31,6 +31,9 @@ x11rb::atom_manager! {
         _NFUA_WM_RESTORE,
         // Snap zone number of a window that fills a half or quarter.
         _NFUA_WM_SNAP,
+        // ClientMessage requesting the WM to snap a window into a fractional tile rect
+        // ([x0, y0, x1, y1, layout_and_slot_packed]). Sent by Snap Assist.
+        _NFUA_WM_SNAP_RECT,
         // Marks menus and switchers of the shell that manage themselves.
         _NFUA_SHELL_POPUP,
         // Root ClientMessage sent by NFUA launchers so the WM shows the animated AppStarting cursor.
@@ -98,6 +101,7 @@ impl Atoms {
             self._NET_WM_STATE_SKIP_TASKBAR, self._NET_WM_STATE_SKIP_PAGER, self._NET_WM_STATE_HIDDEN,
             self._NET_WM_STATE_FULLSCREEN, self._NET_WM_STATE_ABOVE, self._NET_WM_STATE_BELOW,
             self._NET_WM_STATE_DEMANDS_ATTENTION, self._NET_WM_STATE_FOCUSED,
+            self._NFUA_WM_SNAP_RECT,
         ]
     }
 }

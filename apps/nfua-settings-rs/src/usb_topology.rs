@@ -899,9 +899,17 @@ fn device_ink(d: &UsbDevice) -> Ink {
     }
 }
 
-/// The chips shown under a device name: `(text, ink)`.
+#[cfg(test)]
 pub(crate) fn device_chips(d: &UsbDevice) -> Vec<(String, Ink)> {
-    let mut v = vec![(d.class.label().to_string(), if d.is_gaming_pointer() { Ink::Accent } else { Ink::Dim })];
+    device_chips_for("en", d)
+}
+
+/// The localized chips shown under a device name: `(text, ink)`.
+pub(crate) fn device_chips_for(loc: &str, d: &UsbDevice) -> Vec<(String, Ink)> {
+    let mut v = vec![(
+        crate::l10n::tr_usb_dev_class(loc, d.class).to_string(),
+        if d.is_gaming_pointer() { Ink::Accent } else { Ink::Dim },
+    )];
     let port_ink = if d.depth == 0 {
         Ink::Ok
     } else if d.is_gaming_pointer() {
@@ -909,7 +917,7 @@ pub(crate) fn device_chips(d: &UsbDevice) -> Vec<(String, Ink)> {
     } else {
         Ink::Warn
     };
-    v.push((format!("Port {} · {}", d.sysname, d.port_label()), port_ink));
+    v.push((crate::l10n::tr_usb_port_place(loc, d), port_ink));
     let sp_ink = if d.speed_mbps >= 480.0 {
         Ink::Ok
     } else if d.is_gaming_pointer() {
@@ -917,21 +925,24 @@ pub(crate) fn device_chips(d: &UsbDevice) -> Vec<(String, Ink)> {
     } else {
         Ink::Dim
     };
-    v.push((speed_label(d.speed_mbps), sp_ink));
+    v.push((crate::l10n::tr_usb_speed_label(loc, d.speed_mbps), sp_ink));
     if let Some(hz) = d.poll_hz() {
-        let txt = if hz >= 8000 { format!("{} capable", hz_label(hz)) } else { hz_label(hz) };
+        let txt = crate::l10n::tr_usb_poll_cap(loc, hz);
         let k = if hz >= 1000 { Ink::Ok } else if d.is_gaming_pointer() { Ink::Warn } else { Ink::Dim };
         v.push((txt, k));
     }
     match d.power_control.as_str() {
-        "on" => v.push(("Always Awake".into(), Ink::Ok)),
-        "auto" => v.push(("Autosuspend".into(), if d.is_gaming_pointer() { Ink::Err } else { Ink::Warn })),
+        "on" => v.push((crate::l10n::tr_for(loc, "Always Awake").into(), Ink::Ok)),
+        "auto" => v.push((
+            crate::l10n::tr_for(loc, "Autosuspend").into(),
+            if d.is_gaming_pointer() { Ink::Err } else { Ink::Warn },
+        )),
         _ => {}
     }
     match d.hid_access {
-        Some(HidrawAccess::Ready) => v.push(("WebHID Ready".into(), Ink::Ok)),
+        Some(HidrawAccess::Ready) => v.push((crate::l10n::tr_for(loc, "WebHID Ready").into(), Ink::Ok)),
         Some(HidrawAccess::Partial { ok, total }) => v.push((format!("hidraw {ok}/{total}"), Ink::Warn)),
-        Some(HidrawAccess::Denied) => v.push(("No hidraw uaccess".into(), Ink::Warn)),
+        Some(HidrawAccess::Denied) => v.push((crate::l10n::tr_for(loc, "No hidraw uaccess").into(), Ink::Warn)),
         Some(HidrawAccess::NoNodes) | None => {}
     }
     v
@@ -1049,6 +1060,7 @@ pub(crate) fn render_page(
 ) -> i32 {
     let s = |v: i32| sc(v, scale);
     let vis = |yy: i32, hh: i32| yy + hh > 0 && yy < ph;
+    let loc = crate::l10n::view_locale(view.active_locale);
     let topo = view.usb_topology;
     let pad = s(16);
 
@@ -1056,24 +1068,27 @@ pub(crate) fn render_page(
     let strip_h = s(76);
     if vis(y, strip_h) {
         draw_styled_card(surf, at, x, y, w, strip_h, at.card_bg, at.border);
-        let bw = s(132);
+        let ref_lbl = crate::l10n::tr_for(loc, "Refresh Ports");
+        let bw = (text.measure_width(ref_lbl, 13.5, scale, FontRole::UiRegular) + s(28))
+            .max(s(132))
+            .min((w / 3).max(s(120)));
         let bh = s(32);
         let bx = x + w - pad - bw;
-        draw_styled_btn(surf, text, hits, at, REFRESH_HIT, "Refresh Ports", bx, y + (strip_h - bh) / 2, bw, bh, true, true, view.hover_id, scale);
+        draw_styled_btn(surf, text, hits, at, REFRESH_HIT, ref_lbl, bx, y + (strip_h - bh) / 2, bw, bh, true, true, view.hover_id, scale);
         let stats: Vec<(String, &str, (u8, u8, u8))> = match topo {
-            None => vec![("…".into(), "Scanning USB buses", at.dim)],
+            None => vec![("…".into(), crate::l10n::tr_for(loc, "Scanning USB buses"), at.dim)],
             Some(t) => {
                 let bott = t.count(Verdict::Bottleneck);
                 vec![
-                    (format!("{}", t.active_count()), "Active buses", at.text),
-                    (format!("{}", t.controller_count()), "Controllers", at.text),
-                    (format!("{}", t.count(Verdict::CleanDirect)), "Clean Direct", at.ok),
-                    (format!("{}", t.device_count()), "Devices", at.text),
-                    (format!("{bott}"), "Bottlenecks", if bott > 0 { at.err } else { at.ok }),
+                    (format!("{}", t.active_count()), crate::l10n::tr_for(loc, "Active buses"), at.text),
+                    (format!("{}", t.controller_count()), crate::l10n::tr_for(loc, "Controllers"), at.text),
+                    (format!("{}", t.count(Verdict::CleanDirect)), crate::l10n::tr_for(loc, "Clean Direct"), at.ok),
+                    (format!("{}", t.device_count()), crate::l10n::tr_for(loc, "Devices"), at.text),
+                    (format!("{bott}"), crate::l10n::tr_for(loc, "Bottlenecks"), if bott > 0 { at.err } else { at.ok }),
                 ]
             }
         };
-        let avail = bx - x - pad;
+        let avail = (bx - x - pad - s(8)).max(s(80));
         let tile_w = (avail / stats.len().max(1) as i32).max(s(70));
         let (va, _, vlh) = text.line_metrics(22.0, scale, FontRole::UiBold);
         let (la, _, llh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
@@ -1088,7 +1103,7 @@ pub(crate) fn render_page(
             }
             let vc = theme::ensure_visible_on_bg(*col, at.card_bg, 4.5);
             surf.draw_text(text, tx, top + va, tx + tile_w - s(12), val, 22.0, scale, FontRole::UiBold, vc);
-            let el = text.elide_right(lbl, tile_w - s(14), 12.0, scale, FontRole::UiRegular);
+            let el = text.elide_right(lbl, (tile_w - s(14)).max(s(24)), 12.0, scale, FontRole::UiRegular);
             surf.draw_text(text, tx, top + vlh + s(2) + la, tx + tile_w - s(12), &el, 12.0, scale, FontRole::UiRegular, at.dim);
         }
     }
@@ -1101,14 +1116,18 @@ pub(crate) fn render_page(
         let h = s(46);
         if vis(y, h) {
             draw_styled_card(surf, at, x, y, w, h, at.card_bg, at.border);
-            draw_line(surf, text, x + pad, y + s(14), x + w - pad, "No USB root hubs found under /sys/bus/usb/devices.", 13.5, FontRole::UiRegular, at.dim, scale);
+            draw_line(
+                surf, text, x + pad, y + s(14), x + w - pad,
+                crate::l10n::tr_for(loc, "No USB root hubs found under /sys/bus/usb/devices."),
+                13.5, FontRole::UiRegular, at.dim, scale,
+            );
         }
         return y + h + s(12);
     }
 
     // --- Esport tip banner ----------------------------------------------------------------
-    if let Some(tip) = &topo.tip {
-        let lines = wrap_lines(text, tip, w - pad * 2 - s(10), 13.0, scale, FontRole::UiBold, 4);
+    if let Some(tip) = crate::l10n::tr_usb_tip(loc, topo) {
+        let lines = wrap_lines(text, &tip, w - pad * 2 - s(10), 13.0, scale, FontRole::UiBold, 4);
         let (_, _, lh) = text.line_metrics(13.0, scale, FontRole::UiBold);
         let h = s(20) + lines.len() as i32 * (lh + s(2));
         if vis(y, h) {
@@ -1134,14 +1153,28 @@ pub(crate) fn render_page(
         let inner_w = w - pad * 2;
         let dot = s(8);
         let chips_x_off = dot + s(10);
-        let chip_rows: Vec<Vec<(String, Ink)>> = bus.devices.iter().map(device_chips).collect();
+        let chip_rows: Vec<Vec<(String, Ink)>> = bus.devices.iter().map(|d| device_chips_for(loc, d)).collect();
         let row_hs: Vec<i32> = chip_rows
             .iter()
             .map(|c| s(10) + nlh + s(6) + chip_flow_height(text, inner_w - chips_x_off, c, scale) + s(10))
             .collect();
         let show_advice = matches!(bus.grade.verdict, Verdict::SharedBus | Verdict::Bottleneck);
-        let reasons: Vec<String> = if show_advice { bus.grade.reasons.iter().take(3).cloned().collect() } else { Vec::new() };
-        let advice_lines = if show_advice { wrap_lines(text, &bus.grade.advice, inner_w, 12.5, scale, FontRole::UiBold, 3) } else { Vec::new() };
+        let reasons: Vec<String> = if show_advice {
+            bus.grade
+                .reasons
+                .iter()
+                .take(3)
+                .map(|r| crate::l10n::tr_usb_bus_reason(loc, r).into_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let advice_tr = crate::l10n::tr_usb_bus_advice(loc, &bus.grade.advice);
+        let advice_lines = if show_advice {
+            wrap_lines(text, &advice_tr, inner_w, 12.5, scale, FontRole::UiBold, 3)
+        } else {
+            Vec::new()
+        };
         let (_, _, alh) = text.line_metrics(12.5, scale, FontRole::UiBold);
         let head_h = s(14) + hlh.max(pill_h) + s(4) + slh + s(12);
         let advice_h = if show_advice { advice_lines.len() as i32 * (alh + s(2)) + reasons.len() as i32 * (slh + s(3)) + s(10) } else { 0 };
@@ -1155,20 +1188,21 @@ pub(crate) fn render_page(
             surf.fill_rect(x, y, s(4), card_h, if bus.grade.verdict == Verdict::Empty { at.divider } else { vcol });
 
             // Header: title + verdict pill (+ score).
-            let pill = bus.grade.verdict.label();
+            let pill = crate::l10n::tr_usb_verdict(loc, bus.grade.verdict);
             let pw = chip_w(text, pill, 11.5, scale, FontRole::UiBold);
-            let score_txt = format!("Score {}", bus.grade.score);
+            let score_txt = crate::l10n::tr_usb_score(loc, u32::from(bus.grade.score));
             let sw = text.measure_width(&score_txt, 12.0, scale, FontRole::UiBold);
             let px = x + w - pad - pw;
             let hy = y + s(14);
-            draw_line(surf, text, x + pad, hy + (hlh.max(pill_h) - hlh) / 2, px - sw - s(20), &bus.header(), 15.0, FontRole::UiBold, at.text, scale);
+            let header_txt = crate::l10n::tr_usb_bus_header(loc, bus);
+            draw_line(surf, text, x + pad, hy + (hlh.max(pill_h) - hlh) / 2, px - sw - s(20), &header_txt, 15.0, FontRole::UiBold, at.text, scale);
             let pill_bg = if bus.grade.verdict == Verdict::Empty { blend_rgb(at.dim, at.card_bg, 0.35) } else { vcol };
             draw_chip(surf, text, at, px, hy + (hlh.max(pill_h) - pill_h) / 2, pill_h, pill, pill_bg, 11.5, FontRole::UiBold, true, scale);
             let sc_col = theme::ensure_visible_on_bg(if bus.grade.verdict == Verdict::Empty { at.dim } else { vcol }, at.card_bg, 4.5);
             draw_line(surf, text, px - sw - s(10), hy + (hlh.max(pill_h) - slh) / 2, px - s(4), &score_txt, 12.0, FontRole::UiBold, sc_col, scale);
 
             // Sub-line: IRQ, driver, PCI address, sibling bus.
-            let mut sub = vec![bus.irq_label()];
+            let mut sub = vec![crate::l10n::tr_usb_irq_label(loc, bus)];
             if !bus.driver.is_empty() {
                 sub.push(bus.driver.clone());
             }
@@ -1176,8 +1210,7 @@ pub(crate) fn render_page(
                 sub.push(format!("PCI {} [{:04x}:{:04x}]", p.bdf, p.vendor, p.device));
             }
             if !bus.sibling_buses.is_empty() {
-                let list: Vec<String> = bus.sibling_buses.iter().map(|b| format!("{b:03}")).collect();
-                sub.push(format!("same controller as Bus {}", list.join(", ")));
+                sub.push(crate::l10n::tr_usb_sibling_bus(loc, &bus.sibling_buses));
             }
             let sy = hy + hlh.max(pill_h) + s(4);
             draw_line(surf, text, x + pad, sy, x + w - pad, &sub.join("  ·  "), 12.0, FontRole::UiRegular, at.dim, scale);
@@ -1198,7 +1231,8 @@ pub(crate) fn render_page(
 
             surf.fill_rect(x + pad, ry - s(6), inner_w, 1, at.divider);
             if bus.devices.is_empty() {
-                draw_line(surf, text, x + pad, ry + s(4), x + w - pad, &format!("No devices. {}", bus.grade.advice), 12.0, FontRole::UiRegular, at.dim, scale);
+                let no_dev = crate::l10n::tr_usb_no_devices(loc, &bus.grade.advice);
+                draw_line(surf, text, x + pad, ry + s(4), x + w - pad, &no_dev, 12.0, FontRole::UiRegular, at.dim, scale);
             }
             for (i, (d, chips)) in bus.devices.iter().zip(&chip_rows).enumerate() {
                 let rh = row_hs[i];
@@ -1225,8 +1259,10 @@ pub(crate) fn render_page(
     }
 
     // Legend footer.
-    let legend = "Read-only: sysfs, /proc/interrupts and /dev/hidraw, no root. Polling = fastest HID interrupt endpoint (bInterval). \
-                  CPU-Direct controllers have the shortest path to the cores; keep a 4K/8K receiver alone on one.";
+    let legend = crate::l10n::tr_for(
+        loc,
+        "Read-only: sysfs, /proc/interrupts and /dev/hidraw, no root. Polling = fastest HID interrupt endpoint (bInterval). CPU-Direct controllers have the shortest path to the cores; keep a 4K/8K receiver alone on one.",
+    );
     let lines = wrap_lines(text, legend, w, 12.0, scale, FontRole::UiRegular, 4);
     for ln in &lines {
         if vis(y, slh) {

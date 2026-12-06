@@ -7,7 +7,7 @@ use std::ffi::CStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn real_home() -> PathBuf {
+pub fn real_home() -> PathBuf {
     unsafe {
         let pw = libc::getpwuid(libc::getuid());
         if !pw.is_null() && !(*pw).pw_dir.is_null() {

@@ -435,7 +435,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("slot {slot} failed"));
             assert_eq!(pix.w, 32);
             assert_eq!(pix.h, 32);
-            assert!(pix.rgba.chunks_exact(4).any(|p| p[3] > 0));
+            assert!(pix.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
         }
     }
 }

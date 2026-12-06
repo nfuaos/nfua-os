@@ -27,6 +27,9 @@ nfua-helperd: root helper of the NFUA OS system tools (started by the system bus
   processor job (root only; started by nfua-cpu-clocks.service):
   --cpu-boot-apply     set the kept processor clock policy again (/etc/nfua/cpu-clocks.json, else the
                        balanced preset); on battery power or without cpufreq nothing is done, exit 0
+
+  charge limit job (root only; started by nfua-settings-charge-limit.service):
+  --chargelimit-boot   reapply the saved battery charge limit (/var/lib/nfua-settings/charge-limit.json)
 ";
 
 pub fn run(args: Vec<String>) -> i32 {
@@ -51,7 +54,7 @@ pub fn run(args: Vec<String>) -> i32 {
                 None => return usage("--root needs a full path"),
             },
             "--status" | "--list-services" | "--version" | "--restore-boot" | "--restore-scheduled"
-            | "--restore-apt-hook" | "--gpu-boot-apply" | "--cpu-boot-apply" => {
+            | "--restore-apt-hook" | "--gpu-boot-apply" | "--cpu-boot-apply" | "--chargelimit-boot" => {
                 if mode.is_some() {
                     return usage("only one of the modes at a time");
                 }
@@ -81,6 +84,7 @@ pub fn run(args: Vec<String>) -> i32 {
         (Some(m), None) if job => return restore_job(m, cfg),
         (Some("--gpu-boot-apply"), None) => return gpu_boot(cfg),
         (Some("--cpu-boot-apply"), None) => return cpu_boot(cfg),
+        (Some("--chargelimit-boot"), None) => return chargelimit_boot(cfg),
         (Some("--version"), None) => println!("nfua-helperd {}", env!("CARGO_PKG_VERSION")),
         (Some("--list-services"), None) => print!("{}", list_services()),
         (Some("--status"), None) => println!("{}", status(&cfg)),
@@ -172,6 +176,21 @@ fn cpu_boot(cfg: Config) -> i32 {
     crate::services::gpu::cpu_boot_apply(cfg, runner, &|t: &str| println!("{t}"))
 }
 
+/// Reapply the kept battery charge limit at boot across all supported backends.
+fn chargelimit_boot(cfg: Config) -> i32 {
+    let set = |k: &str| std::env::var_os(k).is_some();
+    if set("NFUA_HARNESS") || set("NFUA_NO_BUS") || set("NFUA_HIDDEN_DISPLAY") {
+        eprintln!("nfua-helperd: the battery charge limit is not changed inside a test harness");
+        return 3;
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("nfua-helperd: --chargelimit-boot runs as root, started by nfua-settings-charge-limit.service");
+        return 3;
+    }
+    let runner = std::sync::Arc::new(crate::runner::SystemRunner);
+    crate::services::chargelimit::boot_apply(cfg, runner, &|t: &str| println!("{t}"))
+}
+
 fn usage(problem: &str) -> i32 {
     eprint!("nfua-helperd: {problem}\n\n{USAGE}");
     2
@@ -248,11 +267,15 @@ mod tests {
         assert_eq!(run(&["--gpu-boot-apply", "--root", "/tmp"]), 2);
         assert_eq!(run(&["--gpu-boot-apply", "--status"]), 2);
         assert_eq!(run(&["--gpu-boot-apply", "--service", "gpu"]), 2);
-        // The same for the processor job.
+        // The same for the processor and charge limit jobs.
         assert_eq!(run(&["--cpu-boot-apply", "--root", "/tmp"]), 2);
         assert_eq!(run(&["--cpu-boot-apply", "--gpu-boot-apply"]), 2);
         assert_eq!(run(&["--cpu-boot-apply", "--service", "gpu"]), 2);
         assert_eq!(run(&["--cpu-boot-apply", "--state-dir", "relative"]), 2);
+        assert_eq!(run(&["--chargelimit-boot", "--root", "/tmp"]), 2);
+        assert_eq!(run(&["--chargelimit-boot", "--status"]), 2);
+        assert_eq!(run(&["--chargelimit-boot", "--service", "chargelimit"]), 2);
+        assert_eq!(run(&["--chargelimit-boot", "--state-dir", "relative"]), 2);
     }
 
     #[test]

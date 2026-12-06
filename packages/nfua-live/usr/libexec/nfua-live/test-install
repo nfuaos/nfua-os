@@ -1,0 +1,33 @@
+#!/bin/sh
+# QEMU tests only (`nfua.test=install`, started as root by session-start): read the install plan the
+# host handed in through QEMU's firmware config (fw_cfg name opt/nfua/setup-plan, tests/install.sh) and
+# run the installer without a window: `nfua-setup --unattended PLAN`. Its output and the exit status
+# ("nfua-setup-test: exit N") go to /run/nfua-test/setup.log, which test-watch copies to the serial
+# console. The plan holds the throwaway VM's test password: it is read into a root-only file and
+# deleted after the run.
+set -u
+out="${NFUA_TEST_OUT:-/run/nfua-test}"
+setup="${NFUA_INSTALL_SETUP:-/usr/libexec/nfua/nfua-setup}"
+fwcfg="${NFUA_TEST_FWCFG:-/sys/firmware/qemu_fw_cfg/by_name/opt/nfua/setup-plan/raw}"
+mkdir -p "$out"
+log="$out/setup.log"
+plan="$out/setup-plan.json"
+say() { echo "nfua-setup-test: $*" >> "$log"; }
+[ -r "$fwcfg" ] || modprobe qemu_fw_cfg 2>/dev/null || true
+if [ ! -r "$fwcfg" ]; then
+    say "FAILED: no install plan at $fwcfg (start the VM with the fw_cfg file opt/nfua/setup-plan)"
+    say "exit 2"
+    exit 2
+fi
+if [ ! -x "$setup" ]; then
+    say "FAILED: the installer $setup is missing"
+    say "exit 2"
+    exit 2
+fi
+(umask 077 && cat "$fwcfg" > "$plan")
+say "plan read ($(wc -c < "$plan") bytes), starting $setup --unattended"
+rc=0
+"$setup" --unattended "$plan" >> "$log" 2>&1 || rc=$?
+rm -f "$plan"
+say "exit $rc"
+exit "$rc"

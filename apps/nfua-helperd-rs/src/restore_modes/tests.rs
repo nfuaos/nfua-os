@@ -321,6 +321,107 @@ fn a_btrfs_restore_swaps_the_subvolume_and_keeps_the_old_one() {
     assert!(run.lines().iter().any(|l| l.ends_with(&format!("{undo} ro true"))));
 }
 
+#[test]
+fn btrfs_separate_boot_skips_update_grub_keeps_orphan_and_preserves_pending_on_running_fail() {
+    // 1. Separate /boot on btrfs restore uses --delay-updates --delete-after --fsync and NEVER runs update-grub.
+    let mut r_btrfs = "1 0 0:20 /@ / rw - btrfs /dev/sda1 rw\n2 1 8:2 / /boot rw - ext4 /dev/sda2 rw\n".to_string();
+    r_btrfs += "3 1 0:20 /@home /home rw - btrfs /dev/sda1 rw\n";
+    let g = Rig::new("rb-btrfs-boot", &r_btrfs, "{\"enabled\": true}");
+    let top = g.r.path("/run/nfua-restore/top");
+    fill(&top.join("@"), "v1");
+    fs::create_dir_all(top.join("@/usr/lib/modules/7.0.0-1-generic")).unwrap();
+    fs::write(top.join("@/usr/lib/modules/7.0.0-1-generic/modules.dep"), "").unwrap();
+    g.r.write("/boot/vmlinuz-7.0.0-1-generic", "oldboot");
+    // Leftover staging directory must be renamed to .orphan-<uid>, not deleted via btrfs subvolume delete.
+    fs::create_dir_all(top.join("@.nfua-new")).unwrap();
+    let run = MockRunner::new(|t, a| match (t, a.first().copied()) {
+        (Tool::Btrfs, Some("subvolume")) if a[1] == "snapshot" => {
+            let (src, dst) = (a[a.len() - 2], a[a.len() - 1]);
+            copy_tree(Path::new(src), Path::new(dst));
+            ok("")
+        }
+        (Tool::Cp, _) => {
+            let (src, dst) = (Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+            if src.is_dir() { copy_tree(src, dst) } else { fs::copy(src, dst).map(drop).unwrap() }
+            ok("")
+        }
+        (Tool::Rsync, _) => {
+            copy_tree(Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+            ok("")
+        }
+        (Tool::Blkid, _) => ok("UUID=AA\n"),
+        _ => ok(""),
+    });
+    let mut job = g.job();
+    job.runner = run.clone();
+    let id = job.points().create("Before", "Manual", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+    fs::write(top.join("@/etc/version"), "v2").unwrap();
+    g.pend(&id);
+    let res = job.boot_run().unwrap();
+    assert_eq!(res["ok"], json!(true));
+    assert!(!run.lines().iter().any(|l| l.starts_with("UpdateGrub")));
+    assert!(run.lines().iter().any(|l| l.contains("--delay-updates --delete-after --fsync")));
+    assert!(fs::read_dir(top.join("@nfua-restore")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".orphan-")));
+
+    // 2. If running.json cannot be written, boot_run aborts WITHOUT removing pending.json.
+    let g2 = Rig::new("rb-run-err", EXT4, "{\"enabled\": true}");
+    let id2 = g2.make_point("Manual");
+    g2.pend(&id2);
+    // Block creating running.json by planting a non-empty directory at running.json.
+    fs::create_dir_all(g2.r.path(&format!("{STATE}/running.json/keep"))).unwrap();
+    let res2 = g2.job().boot_run().unwrap();
+    assert_eq!((&res2["ok"], &res2["changed"], &res2["reboot"]), (&json!(false), &json!(false), &json!(false)));
+    assert!(g2.r.path(&format!("{STATE}/pending.json")).is_file(), "pending.json must remain when running.json fails");
+
+    // 3. Post-swap failure on btrfs invokes put_back via atomic exchange(), restores @ to v2, and removes .failed-<uid>.
+    let mut r_btrfs2 = "1 0 0:20 /@ / rw - btrfs /dev/sda1 rw\n2 1 8:2 / /boot rw - ext4 /dev/sda2 rw\n".to_string();
+    r_btrfs2 += "3 1 0:20 /@home /home rw - btrfs /dev/sda1 rw\n";
+    let g3 = Rig::new("rb-putback", &r_btrfs2, "{\"enabled\": true}");
+    let top3 = g3.r.path("/run/nfua-restore/top");
+    fill(&top3.join("@"), "v1");
+    fs::create_dir_all(top3.join("@/usr/lib/modules/7.0.0-1-generic")).unwrap();
+    fs::write(top3.join("@/usr/lib/modules/7.0.0-1-generic/modules.dep"), "").unwrap();
+    g3.r.write("/boot/vmlinuz-7.0.0-1-generic", "oldboot");
+    let fail_once = std::sync::atomic::AtomicBool::new(true);
+    let run3 = MockRunner::new(move |t, a| match (t, a.first().copied()) {
+        (Tool::Btrfs, Some("subvolume")) if a[1] == "snapshot" => {
+            copy_tree(Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+            ok("")
+        }
+        (Tool::Btrfs, Some("subvolume")) if a[1] == "delete" => {
+            fs::remove_dir_all(a[2]).unwrap();
+            ok("")
+        }
+        (Tool::Cp, _) => {
+            let (src, dst) = (Path::new(a[a.len() - 2]), Path::new(a[a.len() - 1]));
+            if src.is_dir() { copy_tree(src, dst) } else { fs::copy(src, dst).map(drop).unwrap() }
+            ok("")
+        }
+        (Tool::Rsync, _) => {
+            let dst = a[a.len() - 1];
+            if dst.ends_with("/boot/")
+                && a.contains(&"--delete-after")
+                && fail_once.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return fail("boot restore disk full");
+            }
+            copy_tree(Path::new(a[a.len() - 2]), Path::new(dst));
+            ok("")
+        }
+        (Tool::Blkid, _) => ok("UUID=AA\n"),
+        _ => ok(""),
+    });
+    let mut job3 = g3.job();
+    job3.runner = run3.clone();
+    let id3 = job3.points().create("Before", "Manual", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+    fs::write(top3.join("@/etc/version"), "v2").unwrap();
+    g3.pend(&id3);
+    let res3 = job3.boot_run().unwrap();
+    assert_eq!((&res3["ok"], &res3["changed"]), (&json!(false), &json!(false)));
+    assert_eq!(fs::read_to_string(top3.join("@/etc/version")).unwrap(), "v2");
+    assert!(run3.lines().iter().any(|l| l.starts_with("Btrfs subvolume delete") && l.contains(".failed-")));
+}
+
 // ---- --restore-scheduled
 
 #[test]
@@ -402,7 +503,7 @@ fn the_apt_hook_makes_one_point_before_package_changes() {
     assert!(j.apt_hook(UPGRADE).is_err());
     assert!(g.said.lock().unwrap().last().unwrap().starts_with("NFUA OS: no restore point made"));
     // A held lock (a restore point job of the window) is not waited for.
-    let _lock = JobLock::take(&g.r.config(), Duration::ZERO).unwrap();
+    let _lock = JobLock::take(&g.r.config(), Duration::from_secs(1)).unwrap();
     assert!(g.job().apt_hook(UPGRADE).unwrap_err().contains("another restore point job"));
 }
 

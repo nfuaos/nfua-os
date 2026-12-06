@@ -226,4 +226,27 @@ mod tests {
         assert_eq!(s.base, o.canvas);
         assert_eq!(s.surface, o.card);
     }
+
+    #[test]
+    fn light_custom_theme_overrides_and_polarity_guard() {
+        let warm = nfua_common_rs::themes_gallery::find_theme("warm-cream").unwrap();
+        let ov = warm.modern_colors_map();
+
+        let mut light = tokens_for(ModernPaletteId::TitaniumNeon, true, warm.accent_hex);
+        light.apply_overrides(&ov);
+        assert_eq!(light.canvas, warm.surface_bg);
+        assert_eq!(light.card, warm.card_bg);
+        assert_eq!(light.text, warm.text_fg);
+        assert!(theme::contrast_ratio_rgb(light.text, light.key_num) >= 4.5);
+        assert!(theme::contrast_ratio_rgb(light.text, light.key_op) >= 4.5);
+
+        let dark_base = tokens_for(ModernPaletteId::TitaniumNeon, false, warm.accent_hex);
+        let mut dark = dark_base;
+        dark.apply_overrides(&ov);
+        assert_eq!(dark.canvas, dark_base.canvas);
+        assert_eq!(dark.card, dark_base.card);
+        assert_eq!(dark.text, dark_base.text);
+        assert_eq!(dark.key_num, dark_base.key_num);
+        assert_eq!(dark.key_op, dark_base.key_op);
+    }
 }

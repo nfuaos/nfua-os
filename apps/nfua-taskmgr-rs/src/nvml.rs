@@ -39,7 +39,7 @@ struct NvmlMem {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Default, Clone, Copy)]
 struct NvmlPciInfo {
     bus_id_legacy: [libc::c_char; 16],
     domain: libc::c_uint,
@@ -48,20 +48,6 @@ struct NvmlPciInfo {
     pci_device_id: libc::c_uint,
     pci_sub_system_id: libc::c_uint,
     bus_id: [libc::c_char; 32],
-}
-
-impl Default for NvmlPciInfo {
-    fn default() -> Self {
-        Self {
-            bus_id_legacy: [0; 16],
-            domain: 0,
-            bus: 0,
-            device: 0,
-            pci_device_id: 0,
-            pci_sub_system_id: 0,
-            bus_id: [0; 32],
-        }
-    }
 }
 
 #[repr(C)]
@@ -211,19 +197,43 @@ impl NvmlReader {
                 return None;
             }
             macro_rules! opt_sym {
-                ($s:literal) => {{
+                ($s:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $s.as_ptr());
-                    if p.is_null() { None } else { Some(std::mem::transmute(p)) }
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<*mut libc::c_void, $ty>(p))
+                    }
                 }};
             }
-            let fn_init: Option<unsafe extern "C" fn() -> libc::c_int> = opt_sym!(c"nvmlInit_v2");
-            let fn_shutdown: Option<unsafe extern "C" fn() -> libc::c_int> = opt_sym!(c"nvmlShutdown");
-            let fn_count: Option<unsafe extern "C" fn(*mut libc::c_uint) -> libc::c_int> = opt_sym!(c"nvmlDeviceGetCount_v2");
-            let fn_handle: Option<unsafe extern "C" fn(libc::c_uint, *mut *mut libc::c_void) -> libc::c_int> = opt_sym!(c"nvmlDeviceGetHandleByIndex_v2");
-            let fn_name: Option<unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_char, libc::c_uint) -> libc::c_int> = opt_sym!(c"nvmlDeviceGetName");
-            let fn_pci: Option<unsafe extern "C" fn(*mut libc::c_void, *mut NvmlPciInfo) -> libc::c_int> =
-                opt_sym!(c"nvmlDeviceGetPciInfo_v3").or_else(|| opt_sym!(c"nvmlDeviceGetPciInfo"));
-            let fn_drv: Option<unsafe extern "C" fn(*mut libc::c_char, libc::c_uint) -> libc::c_int> = opt_sym!(c"nvmlSystemGetDriverVersion");
+            let fn_init = opt_sym!(c"nvmlInit_v2", unsafe extern "C" fn() -> libc::c_int);
+            let fn_shutdown = opt_sym!(c"nvmlShutdown", unsafe extern "C" fn() -> libc::c_int);
+            let fn_count = opt_sym!(
+                c"nvmlDeviceGetCount_v2",
+                unsafe extern "C" fn(*mut libc::c_uint) -> libc::c_int
+            );
+            let fn_handle = opt_sym!(
+                c"nvmlDeviceGetHandleByIndex_v2",
+                unsafe extern "C" fn(libc::c_uint, *mut *mut libc::c_void) -> libc::c_int
+            );
+            let fn_name = opt_sym!(
+                c"nvmlDeviceGetName",
+                unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_char, libc::c_uint) -> libc::c_int
+            );
+            let fn_pci = opt_sym!(
+                c"nvmlDeviceGetPciInfo_v3",
+                unsafe extern "C" fn(*mut libc::c_void, *mut NvmlPciInfo) -> libc::c_int
+            )
+            .or_else(|| {
+                opt_sym!(
+                    c"nvmlDeviceGetPciInfo",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut NvmlPciInfo) -> libc::c_int
+                )
+            });
+            let fn_drv = opt_sym!(
+                c"nvmlSystemGetDriverVersion",
+                unsafe extern "C" fn(*mut libc::c_char, libc::c_uint) -> libc::c_int
+            );
 
             let Some(init) = fn_init else {
                 libc::dlclose(h);
@@ -308,19 +318,58 @@ impl NvmlReader {
                 devs,
                 driver,
                 fn_shutdown,
-                fn_util: opt_sym!(c"nvmlDeviceGetUtilizationRates"),
-                fn_mem: opt_sym!(c"nvmlDeviceGetMemoryInfo"),
-                fn_enc: opt_sym!(c"nvmlDeviceGetEncoderUtilization"),
-                fn_dec: opt_sym!(c"nvmlDeviceGetDecoderUtilization"),
-                fn_temp: opt_sym!(c"nvmlDeviceGetTemperature"),
-                fn_power: opt_sym!(c"nvmlDeviceGetPowerUsage"),
-                fn_plimit: opt_sym!(c"nvmlDeviceGetEnforcedPowerLimit"),
-                fn_fan: opt_sym!(c"nvmlDeviceGetFanSpeed"),
-                fn_clock: opt_sym!(c"nvmlDeviceGetClockInfo"),
-                fn_pcie_gen: opt_sym!(c"nvmlDeviceGetCurrPcieLinkGeneration"),
-                fn_pcie_width: opt_sym!(c"nvmlDeviceGetCurrPcieLinkWidth"),
-                fn_gfx_procs: opt_sym!(c"nvmlDeviceGetGraphicsRunningProcesses_v3"),
-                fn_proc_util: opt_sym!(c"nvmlDeviceGetProcessUtilization"),
+                fn_util: opt_sym!(
+                    c"nvmlDeviceGetUtilizationRates",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut NvmlUtil) -> libc::c_int
+                ),
+                fn_mem: opt_sym!(
+                    c"nvmlDeviceGetMemoryInfo",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut NvmlMem) -> libc::c_int
+                ),
+                fn_enc: opt_sym!(
+                    c"nvmlDeviceGetEncoderUtilization",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut u32, *mut u32) -> libc::c_int
+                ),
+                fn_dec: opt_sym!(
+                    c"nvmlDeviceGetDecoderUtilization",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut u32, *mut u32) -> libc::c_int
+                ),
+                fn_temp: opt_sym!(
+                    c"nvmlDeviceGetTemperature",
+                    unsafe extern "C" fn(*mut libc::c_void, libc::c_int, *mut u32) -> libc::c_int
+                ),
+                fn_power: opt_sym!(
+                    c"nvmlDeviceGetPowerUsage",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut u32) -> libc::c_int
+                ),
+                fn_plimit: opt_sym!(
+                    c"nvmlDeviceGetEnforcedPowerLimit",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut u32) -> libc::c_int
+                ),
+                fn_fan: opt_sym!(
+                    c"nvmlDeviceGetFanSpeed",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut u32) -> libc::c_int
+                ),
+                fn_clock: opt_sym!(
+                    c"nvmlDeviceGetClockInfo",
+                    unsafe extern "C" fn(*mut libc::c_void, libc::c_int, *mut u32) -> libc::c_int
+                ),
+                fn_pcie_gen: opt_sym!(
+                    c"nvmlDeviceGetCurrPcieLinkGeneration",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut u32) -> libc::c_int
+                ),
+                fn_pcie_width: opt_sym!(
+                    c"nvmlDeviceGetCurrPcieLinkWidth",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut u32) -> libc::c_int
+                ),
+                fn_gfx_procs: opt_sym!(
+                    c"nvmlDeviceGetGraphicsRunningProcesses_v3",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut u32, *mut NvmlProcInfo) -> libc::c_int
+                ),
+                fn_proc_util: opt_sym!(
+                    c"nvmlDeviceGetProcessUtilization",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut NvmlProcUtil, *mut u32, u64) -> libc::c_int
+                ),
             })
         }
     }
@@ -353,8 +402,8 @@ impl NvmlReader {
                 if let Some(f) = self.fn_mem {
                     let mut m = NvmlMem::default();
                     if f(d.dev, &mut m) == 0 {
-                        s.vram_used_kb = (m.used / 1024) as u64;
-                        s.vram_total_kb = (m.total / 1024) as u64;
+                        s.vram_used_kb = m.used / 1024;
+                        s.vram_total_kb = m.total / 1024;
                     }
                 }
                 if let Some(f) = self.fn_enc {
@@ -492,7 +541,7 @@ impl Drop for NvmlReader {
 // Universal Linux DRM Scanner (AMD amdgpu, Intel i915/xe, NVIDIA, Multi-GPU)
 // ---------------------------------------------------------------------------
 
-fn is_card_entry(name: &str) -> bool {
+pub(crate) fn is_card_entry(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("card") else { return false };
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
@@ -516,7 +565,7 @@ fn drm_usable(vendor: u32, driver: &str) -> bool {
         "ast",
         "mgag200",
     ];
-    if SKIP.iter().any(|&s| s == driver) {
+    if SKIP.contains(&driver) {
         return false;
     }
     matches!(vendor, 0x10de | 0x1002 | 0x8086)
@@ -537,7 +586,7 @@ fn uevent_field<'a>(uevent: &'a str, key: &str) -> &'a str {
     ""
 }
 
-fn parse_hex_u32(s: &str) -> u32 {
+pub(crate) fn parse_hex_u32(s: &str) -> u32 {
     let t = s.trim();
     let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
     u32::from_str_radix(hex, 16).unwrap_or(0)
@@ -754,7 +803,7 @@ struct EnergyPrev {
 }
 
 pub struct DrmScanner {
-    sysroot: PathBuf,
+    pub(crate) sysroot: PathBuf,
     pci_cache: HashMap<(u32, u32, u32), String>,
     energy_prev: HashMap<String, EnergyPrev>,
     pid_fds: HashMap<u32, Vec<u32>>,
@@ -1192,7 +1241,7 @@ impl DrmScanner {
                 let ci = cards
                     .iter()
                     .position(|c| !pdev.is_empty() && c.slot == pdev)
-                    .or_else(|| if pdev.is_empty() { only_non_nv } else { only_non_nv });
+                    .or(only_non_nv);
                 let Some(ci) = ci else { continue };
                 if cards[ci].driver == "nvidia" || cards[ci].asleep {
                     continue;

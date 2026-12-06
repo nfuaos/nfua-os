@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::protected::Protection;
 
 use crate::hang::Row;
@@ -314,7 +315,11 @@ impl Model {
             return None;
         }
         let (mx, my, mw, _mh) = self.mon;
-        let w = self.px(820);
+        let w = if i18n::current_locale() == "en" {
+            self.px(820)
+        } else {
+            self.px(920).min(mw - self.px(40))
+        };
         let n = self.rows.len().min(self.rows_fit());
         Some((mx + (mw - w) / 2, my + self.px(70), w, self.panel_h(n)))
     }
@@ -332,7 +337,6 @@ impl Model {
         }
         if self.page == "confirm" {
             if let Some(ref c) = self.confirm {
-                let bw = self.px(140);
                 let bh = self.px(36);
                 let gap = self.px(12);
                 let mut ids: Vec<(&str, &str)> = vec![
@@ -343,6 +347,12 @@ impl Model {
                     ids.push(("confirm:game", "Kill game"));
                 }
                 ids.push(("confirm:cancel", "Cancel"));
+                let bw = if i18n::current_locale() == "en" {
+                    self.px(140)
+                } else {
+                    self.px(184)
+                        .min(((mw - self.px(48)) / (ids.len() as i32)) - gap)
+                };
                 let total = (ids.len() as i32) * bw + ((ids.len() as i32) - 1) * gap;
                 let x = mx + (mw - total) / 2;
                 let y = my + mh / 2 + self.px(40);
@@ -351,7 +361,7 @@ impl Model {
                         id: iid.to_string(),
                         kind: "button",
                         rect: (x + (i as i32) * (bw + gap), y, bw, bh),
-                        label: label.to_string(),
+                        label: i18n::tr(label).to_string(),
                         accel: None,
                         enabled: !(iid == "confirm:end" && c.no_end),
                         row: None,
@@ -366,7 +376,11 @@ impl Model {
                 let r = &self.rows[i];
                 let ry = y0 + self.px(52) + ((i - self.top) as i32) * self.px(56);
                 let bh = self.px(32);
-                let bw = self.px(104);
+                let bw = if i18n::current_locale() == "en" {
+                    self.px(104)
+                } else {
+                    self.px(148)
+                };
                 let gap = self.px(8);
                 let mut bx = x0 + w0 - self.px(16);
                 let enabled = r.protection != Protection::Critical && r.state != "gone";
@@ -378,7 +392,7 @@ impl Model {
                         id: format!("game:{i}"),
                         kind: "button",
                         rect: (bx, ry + self.px(10), bw, bh),
-                        label: "Kill game".into(),
+                        label: i18n::tr("Kill game").into(),
                         accel: None,
                         enabled,
                         row: Some(i),
@@ -390,7 +404,7 @@ impl Model {
                     id: format!("force:{i}"),
                     kind: "button",
                     rect: (bx, ry + self.px(10), bw, bh),
-                    label: "Force kill".into(),
+                    label: i18n::tr("Force kill").into(),
                     accel: None,
                     enabled,
                     row: Some(i),
@@ -401,7 +415,7 @@ impl Model {
                     id: format!("end:{i}"),
                     kind: "button",
                     rect: (bx, ry + self.px(10), bw, bh),
-                    label: "End task".into(),
+                    label: i18n::tr("End task").into(),
                     accel: None,
                     enabled,
                     row: Some(i),
@@ -434,7 +448,7 @@ impl Model {
                 id: iid.to_string(),
                 kind: "link",
                 rect,
-                label: label.to_string(),
+                label: i18n::tr(label).to_string(),
                 accel: acc,
                 enabled: true,
                 row: None,
@@ -442,32 +456,42 @@ impl Model {
         }
 
         if self.page == "main" {
+            let corner_w = if i18n::current_locale() == "en" {
+                self.px(200)
+            } else {
+                self.px(270)
+            };
             items.push(Item {
                 id: "troubleshoot".into(),
                 kind: "corner",
                 rect: (
                     mx + self.px(24),
                     my + mh - self.px(64),
-                    self.px(200),
+                    corner_w,
                     self.px(40),
                 ),
-                label: "Troubleshoot \u{25b8}".into(),
+                label: format!("{} \u{25b8}", i18n::tr("Troubleshoot")),
                 accel: Some('r'),
                 enabled: true,
                 row: None,
             });
         }
 
+        let cancel_w = if i18n::current_locale() == "en" {
+            self.px(160)
+        } else {
+            self.px(190)
+        };
         items.push(Item {
             id: "cancel".into(),
             kind: "button",
             rect: (
-                mx + (mw - self.px(160)) / 2,
+                mx + (mw - cancel_w) / 2,
                 cancel_y,
-                self.px(160),
+                cancel_w,
                 self.px(36),
             ),
-            label: "Cancel".into(),
+            label: i18n::tr("Cancel").into(),
             accel: None,
             enabled: true,
             row: None,
@@ -483,13 +507,17 @@ impl Model {
                     self.px(48),
                     self.px(48),
                 ),
-                label: "Power".into(),
+                label: i18n::tr("Power").into(),
                 accel: Some('u'),
                 enabled: true,
                 row: None,
             });
             if self.power_open {
-                let pw = self.px(260);
+                let pw = if i18n::current_locale() == "en" {
+                    self.px(260)
+                } else {
+                    self.px(320).min(mw - self.px(48))
+                };
                 let ph = self.px(40);
                 let px_ = mx + mw - self.px(24) - pw;
                 let py = my + mh - self.px(80) - (POWER_ROWS.len() as i32) * ph - self.px(8);
@@ -498,7 +526,7 @@ impl Model {
                         id: iid.to_string(),
                         kind: "menu",
                         rect: (px_, py + self.px(4) + (i as i32) * ph, pw, ph),
-                        label: label.to_string(),
+                        label: i18n::tr(label).to_string(),
                         accel: acc,
                         enabled: true,
                         row: None,
@@ -533,7 +561,11 @@ impl Model {
         let last_link = items.iter().rev().find(|it| it.kind == "link")?;
         let (_x, y, _w, h) = last_link.rect;
         let (mx, _my, mw, _mh) = self.mon;
-        let ww = self.px(760);
+        let ww = if i18n::current_locale() == "en" {
+            self.px(760)
+        } else {
+            self.px(860).min(mw - self.px(40))
+        };
         Some((mx + (mw - ww) / 2, y + h + self.px(28), ww, self.px(56)))
     }
 

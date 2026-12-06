@@ -795,6 +795,7 @@ mod tests {
             fs::create_dir_all(&target).unwrap();
             let _ = std::os::unix::fs::symlink(target, link);
         }
+        #[allow(clippy::too_many_arguments)]
         fn card(&self, card: &str, vendor: &str, device: &str, slot: &str, drv: &str, boot_vga: bool, status: &str) {
             let d = format!("sys/class/drm/{card}/device");
             self.put(&format!("{d}/vendor"), &format!("{vendor}\n"));

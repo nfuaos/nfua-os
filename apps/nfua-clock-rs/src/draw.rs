@@ -71,8 +71,7 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub fn for_mode(light: bool, accent_hex: &str) -> Self {
-        let tok = nfua_ui::palette::tokens(light, accent_hex);
+    pub fn from_tokens(light: bool, tok: ModernTokens) -> Self {
         let accent = tok.accent;
         let accent_hover = if light {
             mix_rgb(accent, (0, 0, 0), 0.12)
@@ -151,6 +150,11 @@ impl Palette {
             warning_soft: mix_rgb(tok.card, tok.warning, if light { 0.14 } else { 0.20 }),
             success_soft: mix_rgb(tok.card, tok.success, if light { 0.14 } else { 0.18 }),
         }
+    }
+
+    pub fn for_mode(light: bool, accent_hex: &str) -> Self {
+        let tok = nfua_ui::palette::tokens(light, accent_hex);
+        Self::from_tokens(light, tok)
     }
 }
 
@@ -244,7 +248,9 @@ pub fn load_tab_icons(loader: &mut IconLoader, size_px: u32) -> [Option<IconPixm
 }
 
 #[inline]
-fn blend_pixel(buf: &mut [u8], stride: usize, bw: i32, bh: i32, x: i32, y: i32, rgb: Rgb, a: f32) {
+fn blend_pixel(buf: &mut [u8], stride: usize, bounds: (i32, i32), pos: (i32, i32), rgb: Rgb, a: f32) {
+    let (bw, bh) = bounds;
+    let (x, y) = pos;
     if x < 0 || y < 0 || x >= bw || y >= bh || a <= 0.002 {
         return;
     }
@@ -332,11 +338,11 @@ pub fn draw_ring(
                 continue;
             }
             // Draw track first
-            blend_pixel(buf, stride, bw, bh, px, py, track_rgb, ring_cov);
+            blend_pixel(buf, stride, (bw, bh), (px, py), track_rgb, ring_cov);
 
             if frac > 0.0005 {
                 if frac >= 0.9995 {
-                    blend_pixel(buf, stride, bw, bh, px, py, arc_rgb, ring_cov);
+                    blend_pixel(buf, stride, (bw, bh), (px, py), arc_rgb, ring_cov);
                 } else {
                     // Angle clockwise from 12 o'clock (0..TAU)
                     let mut ang = dx.atan2(-dy);
@@ -351,7 +357,7 @@ pub fn draw_ring(
                     let cap_end = (half_w + 0.5 - d_end).clamp(0.0, 1.0);
                     let final_cov = sector_cov.max(cap_start).max(cap_end);
                     if final_cov > 0.002 {
-                        blend_pixel(buf, stride, bw, bh, px, py, arc_rgb, final_cov);
+                        blend_pixel(buf, stride, (bw, bh), (px, py), arc_rgb, final_cov);
                     }
                 }
             }
@@ -427,7 +433,7 @@ pub fn draw_tab_icon(surf: &mut ShmSurface, tab_idx: usize, x: i32, y: i32, sz: 
             };
             let cov = (hs + 0.5 - d).clamp(0.0, 1.0);
             if cov > 0.01 {
-                blend_pixel(buf, stride, bw, bh, px, py, rgb, cov);
+                blend_pixel(buf, stride, (bw, bh), (px, py), rgb, cov);
             }
         }
     }
@@ -509,7 +515,7 @@ pub fn draw_mic_icon(surf: &mut ShmSurface, x: i32, y: i32, size: i32, rgb: Rgb)
 
             let cov = (hs + 0.5 - d).clamp(0.0, 1.0);
             if cov > 0.01 {
-                blend_pixel(buf, stride, bw, bh, px, py, rgb, cov);
+                blend_pixel(buf, stride, (bw, bh), (px, py), rgb, cov);
             }
         }
     }
@@ -550,7 +556,7 @@ pub fn draw_checkmark(surf: &mut ShmSurface, x: i32, y: i32, sz: i32, rgb: Rgb) 
             let d = seg_dist(fx, fy, p0, p1).min(seg_dist(fx, fy, p1, p2));
             let cov = (hs + 0.5 - d).clamp(0.0, 1.0);
             if cov > 0.01 {
-                blend_pixel(buf, stride, bw, bh, px, py, rgb, cov);
+                blend_pixel(buf, stride, (bw, bh), (px, py), rgb, cov);
             }
         }
     }
@@ -582,7 +588,7 @@ pub fn draw_play_icon(surf: &mut ShmSurface, x: i32, y: i32, sz: i32, rgb: Rgb) 
             let cov_v = (max_dy - (fy - ym).abs() + 0.5).clamp(0.0, 1.0);
             let cov = cov_l.min(cov_r).min(cov_v);
             if cov > 0.01 {
-                blend_pixel(buf, stride, bw, bh, px, py, rgb, cov);
+                blend_pixel(buf, stride, (bw, bh), (px, py), rgb, cov);
             }
         }
     }
@@ -644,7 +650,7 @@ pub fn draw_restart_icon(surf: &mut ShmSurface, x: i32, y: i32, sz: i32, rgb: Rg
             d = d.min(seg_dist(fx, fy, tip, wing2));
             let cov = (hs + 0.5 - d).clamp(0.0, 1.0);
             if cov > 0.01 {
-                blend_pixel(buf, stride, bw, bh, px, py, rgb, cov);
+                blend_pixel(buf, stride, (bw, bh), (px, py), rgb, cov);
             }
         }
     }
@@ -689,7 +695,7 @@ pub fn draw_edit_icon(surf: &mut ShmSurface, x: i32, y: i32, sz: i32, rgb: Rgb) 
             let d = d_body.min(d_tip);
             let cov = (hs + 0.5 - d).clamp(0.0, 1.0);
             if cov > 0.01 {
-                blend_pixel(buf, stride, bw, bh, px, py, rgb, cov);
+                blend_pixel(buf, stride, (bw, bh), (px, py), rgb, cov);
             }
         }
     }
@@ -702,7 +708,11 @@ mod tests {
     #[test]
     fn test_c6_titanium_neon_palette_tokens() {
         // Canonical shared Titanium Neon ladder from `nfua-ui`.
-        let dark = Palette::for_mode(false, "#3898ff");
+        use nfua_common_rs::modern_ui::ModernPaletteId;
+        let dark = Palette::from_tokens(
+            false,
+            nfua_ui::palette::tokens_for(ModernPaletteId::TitaniumNeon, false, "#3898ff"),
+        );
         assert_eq!(dark.window, (0x0b, 0x10, 0x18));
         assert_eq!(dark.header_bg, (0x0e, 0x14, 0x1f));
         assert_eq!(dark.card, (0x10, 0x18, 0x26));
@@ -714,7 +724,10 @@ mod tests {
         assert_eq!(dark.text_dim, (0x8e, 0xa3, 0xc2));
         assert_eq!(dark.ring_track, dark.card2);
 
-        let light = Palette::for_mode(true, "#0078d7");
+        let light = Palette::from_tokens(
+            true,
+            nfua_ui::palette::tokens_for(ModernPaletteId::TitaniumNeon, true, "#0078d7"),
+        );
         assert_eq!(light.window, (0xf2, 0xf6, 0xfc));
         assert_eq!(light.header_bg, (0xea, 0xf0, 0xf8));
         assert_eq!(light.card, (0xff, 0xff, 0xff));

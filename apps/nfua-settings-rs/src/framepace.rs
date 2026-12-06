@@ -76,8 +76,8 @@ const VSYNC_KEYS: [&str; 2] = ["vsync", "present_mode"];
 pub fn parse(text: &str) -> Config {
     let get = |keys: &[&str]| {
         text.lines()
-            .filter_map(|l| value_range(l, keys).map(|r| l[r].to_string()))
-            .last()
+            .rev()
+            .find_map(|l| value_range(l, keys).map(|r| l[r].to_string()))
     };
     Config {
         fps_limit: get(&["fps_limit"]).and_then(|v| v.parse().ok()).unwrap_or(0.0),

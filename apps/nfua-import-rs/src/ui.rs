@@ -19,6 +19,7 @@ use nfua_common_rs::cli;
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::{IconLoader, IconPixmap};
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::modern_ui::{
@@ -200,13 +201,13 @@ enum WorkerMsg {
     Devices(Result<Vec<Device>, String>),
     ResolvedSpec(String, Option<Device>),
     ScanProgress(u64, usize, String),
-    ScanDone(u64, ScanOutcome),
+    ScanDone(u64, Box<ScanOutcome>),
     ImportProgress(ImportProgress),
     ImportDone(Result<ImportResult, String>),
 }
 
 enum ScanOutcome {
-    Ready(Device, Plan),
+    Ready(Device, Box<Plan>),
     Locked(Device),
     Error(String),
     Cancelled,
@@ -423,10 +424,10 @@ impl AppState {
             dragging_slider: false,
             dragging_sb: None,
             scan_head: String::new(),
-            scan_text: "Looking for photos and videos...".into(),
+            scan_text: i18n::tr("Looking for photos and videos...").into(),
             scan_gen: 0,
             scan_cancel: Arc::new(AtomicBool::new(false)),
-            prog_head: "Importing...".into(),
+            prog_head: i18n::tr("Importing...").into(),
             prog_text: String::new(),
             prog_file: String::new(),
             prog_frac: 0.0,
@@ -434,7 +435,7 @@ impl AppState {
             import_cancel: Arc::new(AtomicBool::new(false)),
             last_result: None,
             message: String::new(),
-            gate_text: safety::gate(),
+            gate_text: safety::gate().map(|g| i18n::tr_dyn(&g).into_owned()),
             painted: false,
             leaving: false,
             auto_open_single: false,
@@ -678,7 +679,7 @@ fn spawn_scan(
                     Ok(files) => {
                         let st = State::load();
                         let p = plan::build(dev.clone(), &files, &sett, &st, false);
-                        ScanOutcome::Ready(dev, p)
+                        ScanOutcome::Ready(dev, Box::new(p))
                     }
                     Err(ScanError::Cancelled) => ScanOutcome::Cancelled,
                     Err(ScanError::Gio(e)) => {
@@ -692,7 +693,7 @@ fn spawn_scan(
                 }
             }
         };
-        let _ = tx.send(WorkerMsg::ScanDone(gen, outcome));
+        let _ = tx.send(WorkerMsg::ScanDone(gen, Box::new(outcome)));
         wake_fd(wake_wr);
     });
 }
@@ -722,11 +723,11 @@ fn spawn_import(
         if let Ok(ref r) = res {
             if s.notify {
                 let title = if r.done {
-                    "Import finished"
+                    i18n::tr("Import finished")
                 } else {
-                    "Import stopped"
+                    i18n::tr("Import stopped")
                 };
-                importer::notify_send(title, &importer::result_text(r), false);
+                importer::notify_send(title, &importer::result_text_ui(r), false);
             }
         }
         let _ = tx.send(WorkerMsg::ImportDone(res));
@@ -756,8 +757,12 @@ fn start_open_device(
     state.scan_cancel = Arc::new(AtomicBool::new(false));
     state.scan_gen = state.scan_gen.wrapping_add(1);
     state.busy = Busy::Scan;
-    state.scan_head = format!("Looking on {}", dev.name);
-    state.scan_text = "Connecting...".into();
+    state.scan_head = if i18n::current_locale() == "uk" {
+        format!("Пошук на {}", dev.name)
+    } else {
+        format!("Looking on {}", dev.name)
+    };
+    state.scan_text = i18n::tr("Connecting...").into();
     state.page = Page::Scan;
     state.settings = settings::load();
     let mut sett = state.settings.clone();
@@ -784,7 +789,7 @@ fn enter_review(state: &mut AppState, thumbs: &ThumbLoader) {
     if let Some(ref p) = state.plan {
         for g in &p.groups {
             state.group_uis.push(GroupUi {
-                name_input: TextInput::new(&g.name, "Enter a name"),
+                name_input: TextInput::new(&g.name, i18n::tr("Enter a name")),
                 scroll_x: 0,
             });
             for b in &g.bundles {
@@ -852,18 +857,60 @@ fn group_check_state(g: &Group) -> CheckState {
 fn bundle_caption(b: &crate::media::Bundle) -> String {
     let mut extra = Vec::new();
     if b.live {
-        extra.push("Live".to_string());
+        extra.push(i18n::tr("Live").to_string());
     } else if b.files.len() > 1 {
         extra.push(format!("+{}", b.files.len() - 1));
     }
     if !b.is_new {
-        extra.push("old".to_string());
+        extra.push(if i18n::current_locale() == "uk" {
+            "раніше".to_string()
+        } else {
+            "old".to_string()
+        });
     }
     if extra.is_empty() {
         b.main.name.clone()
     } else {
         format!("{} · {}", extra.join(" · "), b.main.name)
     }
+}
+
+fn tr_err_ui(msg: &str) -> String {
+    let loc = i18n::current_locale();
+    if loc == "en" {
+        return msg.to_string();
+    }
+    let tr = i18n::tr_dyn(msg);
+    if tr != msg {
+        return tr.into_owned();
+    }
+    if loc == "uk" {
+        match msg {
+            "The phone is not connected any more." => {
+                return "Цей телефон більше не підключено.".to_string();
+            }
+            "The camera is not connected any more." => {
+                return "Цю камеру більше не підключено.".to_string();
+            }
+            "The memory card is not connected any more." => {
+                return "Цю карту пам’яті більше не підключено.".to_string();
+            }
+            "The folder is not connected any more." => {
+                return "Ця тека більше не підключена.".to_string();
+            }
+            "The device is not connected any more." => {
+                return "Цей пристрій більше не підключено.".to_string();
+            }
+            _ => {}
+        }
+        if let Some(rest) = msg.strip_prefix("not deleted: ") {
+            return format!("не видалено: {}", tr_err_ui(rest));
+        }
+        if let Some(rest) = msg.strip_prefix("could not remember this import: ") {
+            return format!("не вдалося запам’ятати цей імпорт: {rest}");
+        }
+    }
+    msg.to_string()
 }
 
 fn measure_gate_banner(
@@ -976,7 +1023,7 @@ fn render_window(
             let sub_y = head_y + lh20 + s(8);
             let sub_lines = widgets::wrap_lines(
                 text,
-                "Choose the phone, camera or memory card to import from.",
+                i18n::tr("Choose the phone, camera or memory card to import from."),
                 12.0,
                 scale,
                 FontRole::UiRegular,
@@ -991,7 +1038,7 @@ fn render_window(
             let list_r = Rect::new(pad, list_top, inner_w, list_h);
 
             if state.devs.is_empty() {
-                let hint_text = "No phone, camera or memory card with photos is connected. Connect one with its cable. On a phone choose \"File transfer\" in its USB notification, or unlock it and tap Trust when it asks about this computer.";
+                let hint_text = i18n::tr("No phone, camera or memory card with photos is connected. Connect one with its cable. On a phone choose \"File transfer\" in its USB notification, or unlock it and tap Trust when it asks about this computer.");
                 let cpad = s(18);
                 let well_sz = s(48);
                 let text_x = list_r.x + cpad + well_sz + s(16);
@@ -1021,7 +1068,7 @@ fn render_window(
                     text_x,
                     ty + asc14,
                     list_r.x + list_r.w - cpad,
-                    "No devices connected",
+                    i18n::tr("No devices connected"),
                     14.0,
                     scale,
                     FontRole::UiBold,
@@ -1118,7 +1165,7 @@ fn render_window(
                     }
 
                     // Right-side device kind pill badge
-                    let kind_lbl = devices::kind_text(&d.kind);
+                    let kind_lbl = i18n::tr(devices::kind_text(&d.kind));
                     let badge_h = s(22);
                     let badge_tw = text.measure_width(kind_lbl, 11.5, scale, FontRole::UiRegular);
                     let badge_w = badge_tw + s(16);
@@ -1179,8 +1226,15 @@ fn render_window(
                     }
                     if line2_top >= list_r.y && line2_top + lh12 <= list_bot {
                         let sub = match state.dev_last_imports.get(&d.id).copied().flatten() {
-                            Some(ts) => format!("Last import {}", plan::fmt_datetime(ts)),
-                            None => "Not imported from yet".to_string(),
+                            Some(ts) => {
+                                let dt = plan::fmt_datetime_ui(ts);
+                                if i18n::current_locale() == "uk" {
+                                    format!("Останній імпорт {dt}")
+                                } else {
+                                    format!("Last import {dt}")
+                                }
+                            }
+                            None => i18n::tr("Not imported from yet").to_string(),
                         };
                         surf.draw_text(
                             text,
@@ -1205,7 +1259,7 @@ fn render_window(
                 pad,
                 head_y + asc20,
                 w - pad,
-                DISPLAY_NAME,
+                i18n::tr(DISPLAY_NAME),
                 20.0,
                 scale,
                 FontRole::UiBold,
@@ -1232,15 +1286,20 @@ fn render_window(
             draw_footer_surface(surf, w, foot_y, foot_h, b1, &pal);
 
             let btn_y = foot_y + (foot_h - btn_h) / 2;
-            let open_w = s(172);
-            let ref_w = s(94);
+            let open_lbl = i18n::tr("Import from this device");
+            let ref_lbl = i18n::tr("Refresh");
+            let open_w =
+                (text.measure_width(open_lbl, 12.0, scale, FontRole::UiBold) + s(28)).max(s(172));
+            let ref_w =
+                (text.measure_width(ref_lbl, 12.0, scale, FontRole::UiRegular) + s(28)).max(s(94));
             let gap = s(8);
             state.hits.btn_open = Rect::new(w - pad - open_w, btn_y, open_w, btn_h);
             state.hits.btn_refresh = Rect::new(state.hits.btn_open.x - gap - ref_w, btn_y, ref_w, btn_h);
 
             if !state.dev_err.is_empty() {
                 let err_w = (state.hits.btn_refresh.x - pad - s(12)).max(s(80));
-                let elided = text.elide_right(&state.dev_err, err_w, 12.0, scale, FontRole::UiRegular);
+                let err_ui = tr_err_ui(&state.dev_err);
+                let elided = text.elide_right(&err_ui, err_w, 12.0, scale, FontRole::UiRegular);
                 let ty = btn_y + (btn_h - (asc12 + desc12)) / 2 + asc12;
                 surf.draw_text(
                     text,
@@ -1259,7 +1318,7 @@ fn render_window(
                 surf,
                 text,
                 state.hits.btn_refresh,
-                "Refresh",
+                ref_lbl,
                 scale,
                 &pal,
                 false,
@@ -1270,7 +1329,7 @@ fn render_window(
                 surf,
                 text,
                 state.hits.btn_open,
-                "Import from this device",
+                open_lbl,
                 scale,
                 &pal,
                 true,
@@ -1338,14 +1397,16 @@ fn render_window(
             let foot_h = s(56);
             let foot_y = h - foot_h;
             draw_footer_surface(surf, w, foot_y, foot_h, b1, &pal);
-            let bw = s(94);
+            let cancel_lbl = i18n::tr("Cancel");
+            let bw =
+                (text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular) + s(28)).max(s(94));
             let bh = s(32);
             state.hits.btn_scan_cancel = Rect::new(w - pad - bw, foot_y + (foot_h - bh) / 2, bw, bh);
             widgets::draw_button(
                 surf,
                 text,
                 state.hits.btn_scan_cancel,
-                "Cancel",
+                cancel_lbl,
                 scale,
                 &pal,
                 false,
@@ -1361,7 +1422,14 @@ fn render_window(
             let cx = pad + cpad + well_sz + s(16);
             let c_right = pad + inner_w - cpad;
             let cw = (c_right - cx).max(s(140));
-            let body_lines = widgets::wrap_lines(text, devices::LOCKED_MORE, 12.0, scale, FontRole::UiRegular, cw);
+            let body_lines = widgets::wrap_lines(
+                text,
+                i18n::tr(devices::LOCKED_MORE),
+                12.0,
+                scale,
+                FontRole::UiRegular,
+                cw,
+            );
             let pill_h = s(26);
             let card_h = (cpad * 2 + lh20 + s(10) + (body_lines.len() as i32) * lh12 + s(14) + pill_h)
                 .max(cpad * 2 + well_sz);
@@ -1388,7 +1456,7 @@ fn render_window(
                 cx,
                 cy + asc20,
                 c_right,
-                devices::LOCKED_TEXT,
+                i18n::tr(devices::LOCKED_TEXT),
                 20.0,
                 scale,
                 FontRole::UiBold,
@@ -1400,8 +1468,16 @@ fn render_window(
                 cy += lh12;
             }
             cy += s(14);
-            let dev_name = state.dev.as_ref().map(|d| d.name.as_str()).unwrap_or("Phone");
-            let lock_state = format!("{dev_name} · trying again every few seconds");
+            let dev_name = state
+                .dev
+                .as_ref()
+                .map(|d| d.name.as_str())
+                .unwrap_or_else(|| i18n::tr("Phone"));
+            let lock_state = if i18n::current_locale() == "uk" {
+                format!("{dev_name} · повторна спроба кожні кілька секунд")
+            } else {
+                format!("{dev_name} · trying again every few seconds")
+            };
             let ls_w = text.measure_width(&lock_state, 12.0, scale, FontRole::UiRegular);
             let pill_w = (ls_w + s(20)).min(cw);
             let pill_r = Rect::new(cx, cy, pill_w, pill_h);
@@ -1424,7 +1500,11 @@ fn render_window(
             let foot_h = s(56);
             let foot_y = h - foot_h;
             draw_footer_surface(surf, w, foot_y, foot_h, b1, &pal);
-            let bw = s(98);
+            let retry_lbl = i18n::tr("Try again");
+            let back_lbl = i18n::tr("Back");
+            let retry_w = text.measure_width(retry_lbl, 12.0, scale, FontRole::UiBold) + s(28);
+            let back_w = text.measure_width(back_lbl, 12.0, scale, FontRole::UiRegular) + s(28);
+            let bw = retry_w.max(back_w).max(s(98));
             let bh = s(32);
             let gap = s(8);
             let by = foot_y + (foot_h - bh) / 2;
@@ -1434,7 +1514,7 @@ fn render_window(
                 surf,
                 text,
                 state.hits.btn_retry,
-                "Try again",
+                retry_lbl,
                 scale,
                 &pal,
                 true,
@@ -1445,7 +1525,7 @@ fn render_window(
                 surf,
                 text,
                 state.hits.btn_locked_back,
-                "Back",
+                back_lbl,
                 scale,
                 &pal,
                 false,
@@ -1539,27 +1619,47 @@ fn render_window(
                     let photos_cnt = g.bundles.iter().filter(|b| b.kind == "photo").count();
                     let videos_cnt = g.bundles.len() - photos_cnt;
                     let mut kparts = Vec::new();
-                    if photos_cnt > 0 {
-                        kparts.push(plan::plural(photos_cnt, "photo", None));
-                    }
-                    if videos_cnt > 0 {
-                        kparts.push(plan::plural(videos_cnt, "video", None));
+                    let is_uk = i18n::current_locale() == "uk";
+                    if is_uk {
+                        if photos_cnt > 0 {
+                            kparts.push(format!("{} фото", plan::fmt_num_u64(photos_cnt as u64)));
+                        }
+                        if videos_cnt > 0 {
+                            kparts.push(format!("{} відео", plan::fmt_num_u64(videos_cnt as u64)));
+                        }
+                    } else {
+                        if photos_cnt > 0 {
+                            kparts.push(plan::plural(photos_cnt, "photo", None));
+                        }
+                        if videos_cnt > 0 {
+                            kparts.push(plan::plural(videos_cnt, "video", None));
+                        }
                     }
                     let g_new = g.bundles.iter().filter(|b| b.is_new).count();
                     let g_sel = g.bundles.iter().filter(|b| b.selected).count();
                     let g_sz: u64 = g.bundles.iter().map(|b| b.size).sum();
-                    let counts_str = format!(
-                        "{} · {} new · {} selected · {}",
-                        kparts.join(", "),
-                        plan::fmt_num_u64(g_new as u64),
-                        plan::fmt_num_u64(g_sel as u64),
-                        plan::fmt_size(g_sz)
-                    );
+                    let counts_str = if is_uk {
+                        format!(
+                            "{} · нових: {} · вибрано: {} · {}",
+                            kparts.join(", "),
+                            plan::fmt_num_u64(g_new as u64),
+                            plan::fmt_num_u64(g_sel as u64),
+                            plan::fmt_size_ui(g_sz)
+                        )
+                    } else {
+                        format!(
+                            "{} · {} new · {} selected · {}",
+                            kparts.join(", "),
+                            plan::fmt_num_u64(g_new as u64),
+                            plan::fmt_num_u64(g_sel as u64),
+                            plan::fmt_size_ui(g_sz)
+                        )
+                    };
                     let counts_w = text.measure_width(&counts_str, 12.0, scale, FontRole::UiRegular);
                     let counts_x = (gx_right - counts_w).max(gx + cb_sz + s(60));
 
                     if gy >= groups_top && gy + lh14 <= clip_bottom {
-                        let ghead = plan::group_heading(g);
+                        let ghead = plan::group_heading_ui(g);
                         surf.draw_text(
                             text,
                             gx + cb_sz + s(10),
@@ -1760,12 +1860,14 @@ fn render_window(
                         }
 
                         // Top-right crisp media badge (VIDEO / LIVE / OLD)
-                        let badge_spec: Option<(&str, (u8, u8, u8), (u8, u8, u8))> = if b.kind == "video" {
-                            Some(("VIDEO", pal.sidebar, pal.text))
+                        type BadgeSpec<'a> = (&'a str, (u8, u8, u8), (u8, u8, u8));
+                        let is_uk = i18n::current_locale() == "uk";
+                        let badge_spec: Option<BadgeSpec<'_>> = if b.kind == "video" {
+                            Some((if is_uk { "ВІДЕО" } else { "VIDEO" }, pal.sidebar, pal.text))
                         } else if b.live {
-                            Some(("LIVE", pal.accent, pal.accent_ink))
+                            Some((if is_uk { "НАЖИВО" } else { "LIVE" }, pal.accent, pal.accent_ink))
                         } else if !b.is_new {
-                            Some(("OLD", pal.sidebar, pal.text_dim))
+                            Some((if is_uk { "РАНІШЕ" } else { "OLD" }, pal.sidebar, pal.text_dim))
                         } else {
                             None
                         };
@@ -1852,10 +1954,24 @@ fn render_window(
                 surf.fill_rect(0, top_y, w, (groups_top - top_y).max(0), pal.window);
 
                 let dev_name = &p.device.name;
+                let is_uk = i18n::current_locale() == "uk";
                 let head = if total == 0 {
-                    format!("No photos or videos on {dev_name}")
+                    if is_uk {
+                        format!("Немає фото й відео на {dev_name}")
+                    } else {
+                        format!("No photos or videos on {dev_name}")
+                    }
                 } else if new_cnt > 0 {
-                    format!("{} found on {dev_name}", plan::plural(new_cnt, "new item", None))
+                    if is_uk {
+                        format!(
+                            "Знайдено {} на {dev_name}",
+                            plan::plural_uk(new_cnt, "новий елемент", "нові елементи", "нових елементів")
+                        )
+                    } else {
+                        format!("{} found on {dev_name}", plan::plural(new_cnt, "new item", None))
+                    }
+                } else if is_uk {
+                    format!("Немає нічого нового на {dev_name}")
                 } else {
                     format!("Nothing new on {dev_name}")
                 };
@@ -1871,16 +1987,27 @@ fn render_window(
                     pal.heading,
                 );
 
-                let sub = match p.last_import {
-                    Some(ts) => format!(
-                        "{} on the device · last import {}",
-                        plan::plural(total, "item", None),
-                        plan::fmt_datetime(ts)
-                    ),
-                    None => format!(
-                        "{} on the device · not imported from before",
-                        plan::plural(total, "item", None)
-                    ),
+                let sub = if is_uk {
+                    let items_uk = plan::plural_uk(total, "елемент", "елементи", "елементів");
+                    match p.last_import {
+                        Some(ts) => format!(
+                            "{items_uk} на пристрої · останній імпорт {}",
+                            plan::fmt_datetime_ui(ts)
+                        ),
+                        None => format!("{items_uk} на пристрої · ще не імпортовано"),
+                    }
+                } else {
+                    match p.last_import {
+                        Some(ts) => format!(
+                            "{} on the device · last import {}",
+                            plan::plural(total, "item", None),
+                            plan::fmt_datetime_ui(ts)
+                        ),
+                        None => format!(
+                            "{} on the device · not imported from before",
+                            plan::plural(total, "item", None)
+                        ),
+                    }
                 };
                 surf.draw_text(
                     text,
@@ -1902,7 +2029,7 @@ fn render_window(
                     lx,
                     ctrl_ty,
                     w - pad,
-                    "Select:",
+                    i18n::tr("Select:"),
                     12.0,
                     scale,
                     FontRole::UiRegular,
@@ -1913,13 +2040,14 @@ fn render_window(
                 let pill_pad = s(10);
                 let pill_gap = s(4);
 
-                let new_w = text.measure_width("All new", 12.0, scale, FontRole::UiBold) + pill_pad;
+                let new_lbl = i18n::tr("All new");
+                let new_w = text.measure_width(new_lbl, 12.0, scale, FontRole::UiBold) + pill_pad;
                 state.hits.link_new = Rect::new(lx, ctrl_y, new_w, ctrl_h);
                 widgets::draw_filter_pill(
                     surf,
                     text,
                     state.hits.link_new,
-                    "All new",
+                    new_lbl,
                     scale,
                     &pal,
                     active_new,
@@ -1927,13 +2055,14 @@ fn render_window(
                 );
                 lx += new_w + pill_gap;
 
-                let all_w = text.measure_width("All", 12.0, scale, FontRole::UiBold) + pill_pad;
+                let all_lbl = i18n::tr("All");
+                let all_w = text.measure_width(all_lbl, 12.0, scale, FontRole::UiBold) + pill_pad;
                 state.hits.link_all = Rect::new(lx, ctrl_y, all_w, ctrl_h);
                 widgets::draw_filter_pill(
                     surf,
                     text,
                     state.hits.link_all,
-                    "All",
+                    all_lbl,
                     scale,
                     &pal,
                     active_all,
@@ -1941,13 +2070,14 @@ fn render_window(
                 );
                 lx += all_w + pill_gap;
 
-                let none_w = text.measure_width("None", 12.0, scale, FontRole::UiBold) + pill_pad;
+                let none_lbl = i18n::tr("None");
+                let none_w = text.measure_width(none_lbl, 12.0, scale, FontRole::UiBold) + pill_pad;
                 state.hits.link_none = Rect::new(lx, ctrl_y, none_w, ctrl_h);
                 widgets::draw_filter_pill(
                     surf,
                     text,
                     state.hits.link_none,
-                    "None",
+                    none_lbl,
                     scale,
                     &pal,
                     active_none,
@@ -1955,16 +2085,16 @@ fn render_window(
                 );
                 lx += none_w;
 
-                let gt = plan::gap_text(gap_h);
+                let gt = plan::gap_text_ui(gap_h);
                 let gt_w = text.measure_width(&gt, 12.0, scale, FontRole::UiRegular);
                 // Reserve the widest step label so the slider track never moves under the
                 // cursor while dragging ("4 hours" -> "7 days" changes the label width).
                 let gt_slot = GAPS
                     .iter()
-                    .map(|&g| text.measure_width(&plan::gap_text(g), 12.0, scale, FontRole::UiRegular))
+                    .map(|&g| text.measure_width(&plan::gap_text_ui(g), 12.0, scale, FontRole::UiRegular))
                     .fold(gt_w, i32::max);
                 let slider_w = s(180);
-                let adj_lbl = "Adjust groups:";
+                let adj_lbl = i18n::tr("Adjust groups:");
                 let adj_w = text.measure_width(adj_lbl, 12.0, scale, FontRole::UiRegular);
                 let gt_x = w - pad - gt_w;
                 let slider_x = w - pad - gt_slot - s(10) - slider_w;
@@ -2029,23 +2159,44 @@ fn render_window(
                 surf.fill_rect(0, clip_bottom, w, (foot_y - clip_bottom).max(0), pal.window);
                 draw_footer_surface(surf, w, foot_y, foot_h, b1, &pal);
 
-                let back_w = s(86);
-                let imp_w = s(106);
-                let opt_w = s(126);
+                let opt_lbl = i18n::tr("More options...");
+                let back_lbl = i18n::tr("Back");
+                let imp_label = if sel_cnt > 0 {
+                    format!("{} {}", i18n::tr("Import"), plan::fmt_num_u64(sel_cnt as u64))
+                } else {
+                    i18n::tr("Import").to_string()
+                };
+                let back_w =
+                    (text.measure_width(back_lbl, 12.0, scale, FontRole::UiRegular) + s(28)).max(s(86));
+                let imp_w =
+                    (text.measure_width(&imp_label, 12.0, scale, FontRole::UiBold) + s(28)).max(s(106));
+                let opt_w =
+                    (text.measure_width(opt_lbl, 12.0, scale, FontRole::UiRegular) + s(28)).max(s(126));
                 let gap = s(8);
                 let btn_y = foot_y + (foot_h - btn_h) / 2;
                 state.hits.btn_rev_back = Rect::new(w - pad - back_w, btn_y, back_w, btn_h);
                 state.hits.btn_import = Rect::new(state.hits.btn_rev_back.x - gap - imp_w, btn_y, imp_w, btn_h);
                 state.hits.btn_options = Rect::new(state.hits.btn_import.x - gap - opt_w, btn_y, opt_w, btn_h);
 
-                let summary = format!(
-                    "{} selected ({}) · photos to {}, videos to {} · folders named \"{}\"",
-                    plan::fmt_num_u64(sel_cnt as u64),
-                    plan::fmt_size(sel_sz),
-                    settings::short_home(&p.dest.photo),
-                    settings::short_home(&p.dest.video),
-                    state.settings.pattern
-                );
+                let summary = if is_uk {
+                    format!(
+                        "Вибрано {} ({}) · фото до {}, відео до {} · теки «{}»",
+                        plan::fmt_num_u64(sel_cnt as u64),
+                        plan::fmt_size_ui(sel_sz),
+                        settings::short_home(&p.dest.photo),
+                        settings::short_home(&p.dest.video),
+                        state.settings.pattern
+                    )
+                } else {
+                    format!(
+                        "{} selected ({}) · photos to {}, videos to {} · folders named \"{}\"",
+                        plan::fmt_num_u64(sel_cnt as u64),
+                        plan::fmt_size_ui(sel_sz),
+                        settings::short_home(&p.dest.photo),
+                        settings::short_home(&p.dest.video),
+                        state.settings.pattern
+                    )
+                };
                 let max_sum_w = (state.hits.btn_options.x - pad - s(14)).max(s(100));
                 let sum_elided = text.elide_right(&summary, max_sum_w, 12.0, scale, FontRole::UiRegular);
                 let sum_y = if del_visible {
@@ -2070,7 +2221,7 @@ fn render_window(
                         pad,
                         sum_y + lh12 + s(3),
                         state.hits.btn_options.x - s(10),
-                        "Items will be deleted from the device after their copy is checked.",
+                        i18n::tr("Items will be deleted from the device after their copy is checked."),
                         12.0,
                         scale,
                         FontRole::UiRegular,
@@ -2082,18 +2233,13 @@ fn render_window(
                     surf,
                     text,
                     state.hits.btn_options,
-                    "More options...",
+                    opt_lbl,
                     scale,
                     &pal,
                     false,
                     true,
                     state.hits.btn_options.contains(hover.0, hover.1),
                 );
-                let imp_label = if sel_cnt > 0 {
-                    format!("Import {}", plan::fmt_num_u64(sel_cnt as u64))
-                } else {
-                    "Import".to_string()
-                };
                 widgets::draw_button(
                     surf,
                     text,
@@ -2109,7 +2255,7 @@ fn render_window(
                     surf,
                     text,
                     state.hits.btn_rev_back,
-                    "Back",
+                    back_lbl,
                     scale,
                     &pal,
                     false,
@@ -2186,14 +2332,16 @@ fn render_window(
             let foot_h = s(56);
             let foot_y = h - foot_h;
             draw_footer_surface(surf, w, foot_y, foot_h, b1, &pal);
-            let bw = s(94);
+            let cancel_lbl = i18n::tr("Cancel");
+            let bw =
+                (text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular) + s(28)).max(s(94));
             let bh = s(32);
             state.hits.btn_imp_cancel = Rect::new(w - pad - bw, foot_y + (foot_h - bh) / 2, bw, bh);
             widgets::draw_button(
                 surf,
                 text,
                 state.hits.btn_imp_cancel,
-                "Cancel",
+                cancel_lbl,
                 scale,
                 &pal,
                 false,
@@ -2209,46 +2357,64 @@ fn render_window(
             let cx = pad + cpad + well_sz + s(16);
             let c_right = pad + inner_w - cpad;
             let cw = (c_right - cx).max(s(140));
+            let is_uk = i18n::current_locale() == "uk";
 
             let (head, body, errs_str, has_folders, status_col) = if let Some(ref res) = state.last_result {
                 let (htxt, scol) = if res.cancelled {
-                    ("Import stopped", pal.tok.warning)
+                    (i18n::tr("Import stopped"), pal.tok.warning)
                 } else if res.failed > 0 {
-                    ("Import finished with problems", pal.warn)
+                    (i18n::tr("Import finished with problems"), pal.warn)
                 } else if res.imported == 0 && res.duplicates > 0 {
-                    ("Everything was already on this PC", pal.accent)
+                    (i18n::tr("Everything was already on this PC"), pal.accent)
                 } else {
-                    ("Import finished", pal.good)
+                    (i18n::tr("Import finished"), pal.good)
                 };
-                let mut btxt = format!("{}.", importer::capitalize_first(&importer::result_text(res)));
+                let mut btxt = format!("{}.", importer::capitalize_first(&importer::result_text_ui(res)));
                 if !res.folders.is_empty() {
                     let more = res.folders.len() - 1;
-                    let extra = if more > 0 {
-                        format!(" and {}", plan::plural(more, "other folder", None))
+                    if is_uk {
+                        let extra = if more > 0 {
+                            format!(
+                                " та ще в {}",
+                                plan::plural_uk(more, "іншій теці", "інших теках", "інших теках")
+                            )
+                        } else {
+                            String::new()
+                        };
+                        btxt.push_str(&format!(
+                            "\nЗбережено в {}{}",
+                            settings::short_home(&res.folders[0]),
+                            extra
+                        ));
                     } else {
-                        String::new()
-                    };
-                    btxt.push_str(&format!(
-                        "\nSaved in {}{}",
-                        settings::short_home(&res.folders[0]),
-                        extra
-                    ));
+                        let extra = if more > 0 {
+                            format!(" and {}", plan::plural(more, "other folder", None))
+                        } else {
+                            String::new()
+                        };
+                        btxt.push_str(&format!(
+                            "\nSaved in {}{}",
+                            settings::short_home(&res.folders[0]),
+                            extra
+                        ));
+                    }
                 }
                 let errs = res
                     .errors
                     .iter()
                     .map(|e| {
+                        let why = tr_err_ui(&e.why);
                         if e.item.is_empty() {
-                            e.why.clone()
+                            why
                         } else {
-                            format!("{}: {}", e.item, e.why)
+                            format!("{}: {}", e.item, why)
                         }
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
                 (htxt, btxt, errs, !res.folders.is_empty(), scol)
             } else {
-                ("Import finished", String::new(), String::new(), false, pal.good)
+                (i18n::tr("Import finished"), String::new(), String::new(), false, pal.good)
             };
 
             let body_lines = widgets::wrap_lines(text, &body, 12.0, scale, FontRole::UiRegular, cw);
@@ -2329,7 +2495,7 @@ fn render_window(
                     er.x + s(14),
                     ly + asc13,
                     er.x + er.w - s(14),
-                    "Problems",
+                    i18n::tr("Problems"),
                     13.5,
                     scale,
                     FontRole::UiBold,
@@ -2358,9 +2524,25 @@ fn render_window(
             draw_footer_surface(surf, w, foot_y, foot_h, b1, &pal);
             let bh = s(32);
             let btn_y = foot_y + (foot_h - bh) / 2;
-            let close_w = s(92);
-            let more_w = s(112);
-            let open_w = s(112);
+            let open_lbl = i18n::tr("Open folder");
+            let more_lbl = i18n::tr("Import more");
+            let close_lbl = i18n::tr("Close");
+            let close_w = (text.measure_width(
+                close_lbl,
+                12.0,
+                scale,
+                if !has_folders { FontRole::UiBold } else { FontRole::UiRegular },
+            ) + s(28))
+            .max(s(92));
+            let more_w =
+                (text.measure_width(more_lbl, 12.0, scale, FontRole::UiRegular) + s(28)).max(s(112));
+            let open_w = (text.measure_width(
+                open_lbl,
+                12.0,
+                scale,
+                if has_folders { FontRole::UiBold } else { FontRole::UiRegular },
+            ) + s(28))
+            .max(s(112));
             let gap = s(8);
             state.hits.btn_close = Rect::new(w - pad - close_w, btn_y, close_w, bh);
             state.hits.btn_import_more = Rect::new(state.hits.btn_close.x - gap - more_w, btn_y, more_w, bh);
@@ -2370,7 +2552,7 @@ fn render_window(
                 surf,
                 text,
                 state.hits.btn_open_folder,
-                "Open folder",
+                open_lbl,
                 scale,
                 &pal,
                 has_folders,
@@ -2381,7 +2563,7 @@ fn render_window(
                 surf,
                 text,
                 state.hits.btn_import_more,
-                "Import more",
+                more_lbl,
                 scale,
                 &pal,
                 false,
@@ -2392,7 +2574,7 @@ fn render_window(
                 surf,
                 text,
                 state.hits.btn_close,
-                "Close",
+                close_lbl,
                 scale,
                 &pal,
                 !has_folders,
@@ -2538,6 +2720,7 @@ fn show_about(
     light: bool,
     on_expose: &mut dyn FnMut(),
 ) {
+    let back_close = format!("{} / {}", i18n::tr("Back"), i18n::tr("Close"));
     dialogs::show_about_dialog(
         conn,
         screen_num,
@@ -2546,21 +2729,21 @@ fn show_about(
         scale,
         light,
         &AboutInfo {
-            app_name: DISPLAY_NAME,
+            app_name: i18n::tr(DISPLAY_NAME),
             version: VERSION,
-            summary: "Copies new photos and videos from a phone, camera or memory card into Pictures and Videos, grouped by date, without duplicates.",
+            summary: i18n::tr("Copies new photos and videos from a phone, camera or memory card into Pictures and Videos, grouped by date, without duplicates."),
             bullets: &[
-                "MTP phones, AFC mobile devices, PTP cameras, memory cards and folders",
-                "Stem-based bundles: Live Photo pairs, RAW + JPEG, and edit sidecars",
-                "SHA-256 deduplication and read-back verification before optional delete",
-                "200% HiDPI crisp rendering with live Dark & Light theme switching",
+                i18n::tr("MTP phones, AFC mobile devices, PTP cameras, memory cards and folders"),
+                i18n::tr("Stem-based bundles: Live Photo pairs, RAW + JPEG, and edit sidecars"),
+                i18n::tr("SHA-256 deduplication and read-back verification before optional delete"),
+                i18n::tr("200% HiDPI crisp rendering with live Dark & Light theme switching"),
             ],
             shortcuts: &[
-                ("F5", "Refresh connected devices"),
-                ("Enter", "Open selected device / Start import"),
-                ("F1", "About Import photos and videos"),
-                ("Esc", "Back / Close"),
-                ("Ctrl+Q", "Quit"),
+                ("F5", i18n::tr("Refresh connected devices")),
+                ("Enter", i18n::tr("Open selected device / Start import")),
+                ("F1", i18n::tr("About Import photos and videos")),
+                ("Esc", &back_close),
+                ("Ctrl+Q", i18n::tr("Quit")),
             ],
             footer: "NFUA OS",
         },
@@ -2569,6 +2752,7 @@ fn show_about(
 }
 
 pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>) -> i32 {
+    i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     let sock = ipc::socket_path(APP, false);
     let _lock = if !standalone {
@@ -2654,7 +2838,7 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
         return 1;
     };
 
-    window_geom::set_window_title(&conn, zfw.window, DISPLAY_NAME);
+    window_geom::set_window_title(&conn, zfw.window, i18n::tr(DISPLAY_NAME));
     window_geom::set_wm_class(&conn, zfw.window, APP, APP);
 
     let mut slot_icons = SlotIcons::new();
@@ -2790,7 +2974,11 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                         start_open_device(&mut state, d, &thumbs, &tx, wake_wr);
                     } else {
                         state.page = Page::Devices;
-                        state.dev_err = format!("No device {spec} is connected.");
+                        state.dev_err = if i18n::current_locale() == "uk" {
+                            format!("Пристрій {spec} не підключено.")
+                        } else {
+                            format!("No device {spec} is connected.")
+                        };
                         state.message = "no device".into();
                         if !monitor.start() {
                             state.poll_at = Some(Instant::now() + RETRY_INTERVAL);
@@ -2806,21 +2994,28 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                         } else {
                             String::new()
                         };
-                        state.scan_text = format!(
-                            "Found {} so far{suffix}",
-                            plan::plural(n, "photo or video", Some("photos and videos"))
-                        );
+                        state.scan_text = if i18n::current_locale() == "uk" {
+                            format!(
+                                "Поки знайдено {}{suffix}",
+                                plan::plural_uk(n, "фото чи відео", "фото чи відео", "фото й відео")
+                            )
+                        } else {
+                            format!(
+                                "Found {} so far{suffix}",
+                                plan::plural(n, "photo or video", Some("photos and videos"))
+                            )
+                        };
                         dirty = true;
                     }
                 }
                 WorkerMsg::ScanDone(gen, outcome) => {
                     if gen == state.scan_gen {
                         state.busy = Busy::None;
-                        match outcome {
+                        match *outcome {
                             ScanOutcome::Cancelled => {}
                             ScanOutcome::Ready(d, p) => {
                                 state.dev = Some(d);
-                                state.plan = Some(p);
+                                state.plan = Some(*p);
                                 enter_review(&mut state, &thumbs);
                                 dirty = true;
                             }
@@ -2834,10 +3029,13 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                             ScanOutcome::Error(msg) => {
                                 let dname = state.dev.as_ref().map(|d| d.name.clone()).unwrap_or_default();
                                 state.page = Page::Devices;
+                                let msg_ui = tr_err_ui(&msg);
                                 state.dev_err = if dname.is_empty() {
-                                    msg.clone()
+                                    msg_ui
+                                } else if i18n::current_locale() == "uk" {
+                                    format!("Не вдалося прочитати {dname}: {msg_ui}")
                                 } else {
-                                    format!("Could not read {dname}: {msg}")
+                                    format!("Could not read {dname}: {msg_ui}")
                                 };
                                 state.message = msg;
                                 spawn_refresh_devices(tx.clone(), wake_wr);
@@ -2849,13 +3047,23 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                 WorkerMsg::ImportProgress(v) => {
                     if state.page == Page::Progress {
                         let shown = (v.index + 1).min(v.items);
-                        state.prog_text = format!(
-                            "Item {} of {} · {} of {}",
-                            plan::fmt_num_u64(shown as u64),
-                            plan::fmt_num_u64(v.items as u64),
-                            plan::fmt_size(v.bytes),
-                            plan::fmt_size(v.bytes_total)
-                        );
+                        state.prog_text = if i18n::current_locale() == "uk" {
+                            format!(
+                                "Елемент {} із {} · {} з {}",
+                                plan::fmt_num_u64(shown as u64),
+                                plan::fmt_num_u64(v.items as u64),
+                                plan::fmt_size_ui(v.bytes),
+                                plan::fmt_size_ui(v.bytes_total)
+                            )
+                        } else {
+                            format!(
+                                "Item {} of {} · {} of {}",
+                                plan::fmt_num_u64(shown as u64),
+                                plan::fmt_num_u64(v.items as u64),
+                                plan::fmt_size_ui(v.bytes),
+                                plan::fmt_size_ui(v.bytes_total)
+                            )
+                        };
                         state.prog_frac = if v.bytes_total > 0 {
                             (v.bytes as f32 / v.bytes_total as f32).clamp(0.0, 1.0)
                         } else if v.items > 0 {
@@ -3173,26 +3381,26 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                             Page::Devices => {
                                 if let Some((idx, _)) = state.hits.dev_rows.iter().find(|(_, r)| r.contains(mx, my)) {
                                     state.dev_selected = *idx;
-                                    items.push(MenuItem::action("open_dev", "Import from this device").with_shortcut("Enter"));
-                                    items.push(MenuItem::action("forget_dev", "Forget import history...").with_danger());
+                                    items.push(MenuItem::action("open_dev", i18n::tr("Import from this device")).with_shortcut("Enter"));
+                                    items.push(MenuItem::action("forget_dev", i18n::tr("Forget import history...")).with_danger());
                                     items.push(MenuItem::Separator);
                                 }
-                                items.push(MenuItem::action("refresh", "Refresh").with_shortcut("F5"));
+                                items.push(MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"));
                             }
                             Page::Review => {
-                                items.push(MenuItem::action("sel_new", "Select all new"));
-                                items.push(MenuItem::action("sel_all", "Select all"));
-                                items.push(MenuItem::action("sel_none", "Select none"));
+                                items.push(MenuItem::action("sel_new", i18n::tr("Select all new")));
+                                items.push(MenuItem::action("sel_all", i18n::tr("Select all")));
+                                items.push(MenuItem::action("sel_none", i18n::tr("Select none")));
                                 items.push(MenuItem::Separator);
-                                items.push(MenuItem::action("options", "More options..."));
-                                items.push(MenuItem::action("back", "Back to devices"));
+                                items.push(MenuItem::action("options", i18n::tr("More options...")));
+                                items.push(MenuItem::action("back", i18n::tr("Back to devices")));
                             }
                             _ => {}
                         }
                         if !items.is_empty() {
                             items.push(MenuItem::Separator);
                         }
-                        items.push(MenuItem::action("about", "About Import photos and videos").with_shortcut("F1"));
+                        items.push(MenuItem::action("about", i18n::tr("About Import photos and videos")).with_shortcut("F1"));
 
                         let rx_root = i32::from(bp.root_x);
                         let ry_root = i32::from(bp.root_y);
@@ -3230,11 +3438,11 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                                                 scale,
                                                 state.pal.light,
                                                 &ConfirmOpts {
-                                                    title: "Forget device",
-                                                    heading: "Forget import history for this device?",
-                                                    body: "Files already on this PC are not deleted, but every item on the device will appear as new next time.",
-                                                    confirm_label: "Forget",
-                                                    cancel_label: "Cancel",
+                                                    title: i18n::tr("Forget device"),
+                                                    heading: i18n::tr("Forget import history for this device?"),
+                                                    body: i18n::tr("Files already on this PC are not deleted, but every item on the device will appear as new next time."),
+                                                    confirm_label: i18n::tr("Forget"),
+                                                    cancel_label: i18n::tr("Cancel"),
                                                     danger: true,
                                                 },
                                                 &mut on_exp,
@@ -3434,7 +3642,7 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                             if state.hits.btn_imp_cancel.contains(mx, my) && !state.prog_stopping {
                                 state.import_cancel.store(true, Ordering::Relaxed);
                                 state.prog_stopping = true;
-                                state.prog_text = "Stopping after the current item...".into();
+                                state.prog_text = i18n::tr("Stopping after the current item...").into();
                                 dirty = true;
                             }
                         }
@@ -3644,7 +3852,7 @@ pub fn run_gui(device_spec: String, standalone: bool, shot_path: Option<PathBuf>
                             if ks0 == XK_ESCAPE && !state.prog_stopping {
                                 state.import_cancel.store(true, Ordering::Relaxed);
                                 state.prog_stopping = true;
-                                state.prog_text = "Stopping after the current item...".into();
+                                state.prog_text = i18n::tr("Stopping after the current item...").into();
                                 dirty = true;
                             }
                         }
@@ -3890,11 +4098,11 @@ fn try_close(
             state.scale,
             state.pal.light,
             &ConfirmOpts {
-                title: DISPLAY_NAME,
-                heading: "An import is running. Stop it after the current item?",
-                body: "Items already copied remain safely saved on this PC.",
-                confirm_label: "Yes",
-                cancel_label: "No",
+                title: i18n::tr(DISPLAY_NAME),
+                heading: i18n::tr("An import is running. Stop it after the current item?"),
+                body: i18n::tr("Items already copied remain safely saved on this PC."),
+                confirm_label: i18n::tr("Yes"),
+                cancel_label: i18n::tr("No"),
                 danger: false,
             },
             &mut on_exp,
@@ -3987,6 +4195,8 @@ fn start_import_action(
         let _ = conn.flush();
     };
     if let Some(why) = safety::gate() {
+        let why_ui = i18n::tr_dyn(&why);
+        let app_ui = i18n::tr(DISPLAY_NAME);
         dialogs::show_confirm_dialog(
             conn,
             screen_num,
@@ -3995,11 +4205,11 @@ fn start_import_action(
             state.scale,
             state.pal.light,
             &ConfirmOpts {
-                title: DISPLAY_NAME,
-                heading: DISPLAY_NAME,
-                body: &why,
-                confirm_label: "OK",
-                cancel_label: "Close",
+                title: app_ui,
+                heading: app_ui,
+                body: &why_ui,
+                confirm_label: i18n::tr("OK"),
+                cancel_label: i18n::tr("Close"),
                 danger: false,
             },
             &mut on_exp,
@@ -4022,11 +4232,11 @@ fn start_import_action(
             state.scale,
             state.pal.light,
             &ConfirmOpts {
-                title: "Delete from device",
-                heading: "Delete the imported items from the device?",
-                body: "Each item is read again from the device and compared with its copy on this PC first; only matching items are deleted. Deleted items cannot be brought back on the device.",
-                confirm_label: "Yes",
-                cancel_label: "No",
+                title: i18n::tr("Delete from device"),
+                heading: i18n::tr("Delete the imported items from the device?"),
+                body: i18n::tr("Each item is read again from the device and compared with its copy on this PC first; only matching items are deleted. Deleted items cannot be brought back on the device."),
+                confirm_label: i18n::tr("Yes"),
+                cancel_label: i18n::tr("No"),
                 danger: true,
             },
             &mut on_exp,
@@ -4045,8 +4255,12 @@ fn start_import_action(
     state.busy = Busy::Import;
     state.prog_stopping = false;
     thumbs.clear();
-    state.prog_head = format!("Importing from {}", dev.name);
-    state.prog_text = "Starting...".into();
+    state.prog_head = if i18n::current_locale() == "uk" {
+        format!("Імпортування з {}", dev.name)
+    } else {
+        format!("Importing from {}", dev.name)
+    };
+    state.prog_text = i18n::tr("Starting...").into();
     state.prog_file.clear();
     state.prog_frac = 0.0;
     state.page = Page::Progress;

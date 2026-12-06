@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Value};
@@ -516,7 +517,11 @@ pub fn list_directory(
             let path = ent.path();
             let lmeta = fs::symlink_metadata(&path).ok();
             let is_symlink = lmeta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
-            let meta = fs::metadata(&path).ok().or(lmeta);
+            let meta = if is_symlink {
+                fs::metadata(&path).ok().or(lmeta)
+            } else {
+                lmeta
+            };
             let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
             let (size, mtime) = match meta {
                 Some(m) => (if is_dir { 0 } else { m.len() }, m.mtime()),
@@ -559,7 +564,11 @@ pub fn entry_from_path(path: &Path) -> Option<DirEntryItem> {
     let name = path.file_name()?.to_str()?;
     let lmeta = fs::symlink_metadata(path).ok()?;
     let is_symlink = lmeta.file_type().is_symlink();
-    let meta = fs::metadata(path).ok().unwrap_or(lmeta);
+    let meta = if is_symlink {
+        fs::metadata(path).ok().unwrap_or(lmeta)
+    } else {
+        lmeta
+    };
     let is_dir = meta.is_dir();
     let size = if is_dir { 0 } else { meta.len() };
     let mtime = meta.mtime();
@@ -1071,6 +1080,26 @@ pub struct DriveInfo {
 }
 
 impl DriveInfo {
+    /// Localized display name for UI surfaces while preserving canonical `name` / `label` for CLI/config.
+    pub fn display_name(&self) -> String {
+        if i18n::active_locale() == "en" {
+            return self.name.clone();
+        }
+        let tr_prefix = |prefix: &str, replacement: &str, name: &str| -> Option<String> {
+            if name == prefix {
+                Some(replacement.to_string())
+            } else {
+                name.strip_prefix(prefix)
+                    .filter(|rest| rest.starts_with(" ("))
+                    .map(|rest| format!("{replacement}{rest}"))
+            }
+        };
+        tr_prefix("Local Disk", i18n::tr("Local Disk"), &self.name)
+            .or_else(|| tr_prefix("USB Drive", i18n::tr("USB Drive"), &self.name))
+            .or_else(|| tr_prefix("DVD Drive", i18n::tr("CD / DVD Drive"), &self.name))
+            .unwrap_or_else(|| self.name.clone())
+    }
+
     pub fn icon_name(&self) -> &'static str {
         if self.locked {
             if self.kind == "usb" {
@@ -1374,7 +1403,7 @@ pub fn list_drives_with_mapped(
                 let parse_arr = |arr: Option<&Vec<Value>>, is_net: bool| -> Vec<DriveInfo> {
                     arr.map(|v| {
                         v.iter()
-                            .filter_map(|o| {
+                            .map(|o| {
                                 let label = o.get("label").and_then(Value::as_str).unwrap_or("Local Disk").to_string();
                                 let key = o.get("key").and_then(Value::as_str).unwrap_or(&label).to_string();
                                 let mp = o.get("mount").and_then(Value::as_str).map(PathBuf::from);
@@ -1390,7 +1419,7 @@ pub fn list_drives_with_mapped(
                                 let free = o.get("free").and_then(Value::as_u64);
                                 let host = o.get("host").and_then(Value::as_str).unwrap_or("").to_string();
                                 let mapped_target = o.get("mapped").and_then(Value::as_str).map(str::to_string);
-                                Some(DriveInfo {
+                                DriveInfo {
                                     key,
                                     label: label.clone(),
                                     name: label,
@@ -1409,7 +1438,7 @@ pub fn list_drives_with_mapped(
                                     clear_key,
                                     host,
                                     mapped_target,
-                                })
+                                }
                             })
                             .collect()
                     })
@@ -2497,7 +2526,7 @@ impl FileJobHandle {
             total_bytes: AtomicU64::new(0),
             done_bytes: AtomicU64::new(0),
             speed_bps: AtomicU64::new(0),
-            current_file: Mutex::new("Calculating...".to_string()),
+            current_file: Mutex::new(i18n::tr("Calculating...").to_owned()),
             speed_samples: Mutex::new(VecDeque::with_capacity(80)),
             created: Mutex::new(Vec::new()),
             moved_pairs: Mutex::new(Vec::new()),
@@ -2538,6 +2567,24 @@ impl FileJobHandle {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("destination");
+        let loc = i18n::active_locale();
+        if loc != "en" {
+            let count_s = i18n::format_items_count(&loc, n);
+            return match self.kind {
+                JobKind::EmptyTrash => i18n::tr("Emptying the Recycle Bin").to_owned(),
+                JobKind::Extract => format!("{} -> {dest_name}", i18n::tr("Extracting")),
+                JobKind::Copy
+                | JobKind::Move
+                | JobKind::CompressZip
+                | JobKind::CompressTarGz
+                | JobKind::Compress7z => {
+                    format!("{}: {count_s} -> {dest_name}", i18n::tr(self.kind.verb()))
+                }
+                JobKind::Trash | JobKind::Delete | JobKind::Duplicate => {
+                    format!("{}: {count_s}", i18n::tr(self.kind.verb()))
+                }
+            };
+        }
         match self.kind {
             JobKind::Copy | JobKind::Move => {
                 format!(
@@ -2573,6 +2620,30 @@ impl FileJobHandle {
 }
 
 pub fn fmt_eta(secs: u64) -> String {
+    if i18n::active_locale() != "en" {
+        if secs < 5 {
+            return i18n::tr("About 5 seconds").to_owned();
+        }
+        if secs < 60 {
+            return format!("~ {secs} {}", i18n::tr("Seconds"));
+        }
+        if secs < 3600 {
+            let mins = secs / 60;
+            let rem = secs % 60;
+            return if rem == 0 {
+                format!("~ {mins} {}", i18n::tr("Minutes"))
+            } else {
+                format!("~ {mins} {} {rem} {}", i18n::tr("Minutes"), i18n::tr("Seconds"))
+            };
+        }
+        let hrs = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        return if mins == 0 {
+            format!("~ {hrs} {}", i18n::tr("Hours"))
+        } else {
+            format!("~ {hrs} {} {mins} {}", i18n::tr("Hours"), i18n::tr("Minutes"))
+        };
+    }
     if secs < 5 {
         "About 5 seconds".to_string()
     } else if secs < 60 {
@@ -3092,6 +3163,17 @@ pub fn start_file_job_with_conflicts(
     handle
 }
 
+fn safe_archive_rel_arg(name: &str) -> Option<String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return None;
+    }
+    if name.starts_with("./") {
+        Some(name.to_string())
+    } else {
+        Some(format!("./{name}"))
+    }
+}
+
 pub fn run_compress_sync(kind: JobKind, sources: &[PathBuf], out_archive: &Path) -> Result<(), String> {
     if sources.is_empty() {
         return Err("No files selected".into());
@@ -3099,8 +3181,11 @@ pub fn run_compress_sync(kind: JobKind, sources: &[PathBuf], out_archive: &Path)
     let cwd = sources[0].parent().unwrap_or(Path::new("/"));
     let rels: Vec<String> = sources
         .iter()
-        .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(str::to_string))
+        .filter_map(|p| p.file_name().and_then(|s| s.to_str()).and_then(safe_archive_rel_arg))
         .collect();
+    if rels.is_empty() {
+        return Err("No valid files selected".into());
+    }
     let status = match kind {
         JobKind::CompressZip => {
             if Command::new("zip").arg("-v").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
@@ -3108,6 +3193,7 @@ pub fn run_compress_sync(kind: JobKind, sources: &[PathBuf], out_archive: &Path)
                     .arg("-r")
                     .arg("-q")
                     .arg(out_archive)
+                    .arg("--")
                     .args(&rels)
                     .current_dir(cwd)
                     .status()
@@ -3119,14 +3205,15 @@ pub fn run_compress_sync(kind: JobKind, sources: &[PathBuf], out_archive: &Path)
                         "import os, sys, zipfile\nout, root = sys.argv[1], sys.argv[2]\n\
                          with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:\n\
                           for n in sys.argv[3:]:\n\
-                           p = os.path.join(root, n)\n\
-                           if os.path.isdir(p):\n\
+                           rel = n[2:] if n.startswith('./') else n\n\
+                           p = os.path.join(root, rel)\n\
+                           if os.path.isdir(p) and not os.path.islink(p):\n\
                             for dp, _, fns in os.walk(p):\n\
                              for fn in fns:\n\
                               fp = os.path.join(dp, fn)\n\
                               zf.write(fp, os.path.relpath(fp, root))\n\
                            else:\n\
-                            zf.write(p, n)\n",
+                            zf.write(p, rel)\n",
                     )
                     .arg(out_archive)
                     .arg(cwd)
@@ -3137,12 +3224,14 @@ pub fn run_compress_sync(kind: JobKind, sources: &[PathBuf], out_archive: &Path)
         JobKind::CompressTarGz => Command::new("tar")
             .arg("-czf")
             .arg(out_archive)
+            .arg("--")
             .args(&rels)
             .current_dir(cwd)
             .status(),
         JobKind::Compress7z => Command::new("7z")
             .arg("a")
             .arg("-y")
+            .arg("--")
             .arg(out_archive)
             .args(&rels)
             .current_dir(cwd)
@@ -3166,7 +3255,7 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
     let status = if low.ends_with(".zip") {
         if Command::new("unzip").arg("-v").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
             Command::new("unzip")
-                .args(["-o", "-q", "-d"])
+                .args(["-n", "-q", "-d"])
                 .arg(dest)
                 .arg("--")
                 .arg(archive)
@@ -3176,7 +3265,21 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
             Command::new("python3")
                 .arg("-c")
                 .arg(
-                    "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1]) as zf: zf.extractall(sys.argv[2])\n",
+                    "import os, sys, zipfile\narc, dst = sys.argv[1], os.path.abspath(sys.argv[2])\n\
+                     with zipfile.ZipFile(arc) as zf:\n\
+                      for info in zf.infolist():\n\
+                       rel = os.path.normpath(info.filename)\n\
+                       if rel in ('', '.') or os.path.isabs(rel) or rel.startswith('..'): continue\n\
+                       target = os.path.abspath(os.path.join(dst, rel))\n\
+                       if os.path.commonpath([dst, target]) != dst: continue\n\
+                       if info.is_dir():\n\
+                        if not os.path.lexists(target): os.makedirs(target, exist_ok=True)\n\
+                       else:\n\
+                        parent = os.path.dirname(target)\n\
+                        os.makedirs(parent, exist_ok=True)\n\
+                        if not os.path.lexists(target):\n\
+                         with zf.open(info, 'r') as src, open(target, 'wb') as out:\n\
+                          out.write(src.read())\n",
                 )
                 .arg(archive)
                 .arg(dest)
@@ -3193,7 +3296,7 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
         || low.ends_with(".tzst")
     {
         Command::new("tar")
-            .args(["--force-local", "-xf"])
+            .args(["--force-local", "--skip-old-files", "-xf"])
             .arg(archive)
             .arg("-C")
             .arg(dest)
@@ -3201,6 +3304,7 @@ pub fn run_extract_sync(archive: &Path, dest: &Path) -> Result<(), String> {
     } else {
         Command::new("7z")
             .arg("x")
+            .arg("-aos")
             .arg("-y")
             .arg(format!("-o{}", dest.display()))
             .arg("--")
@@ -3511,6 +3615,18 @@ pub fn encrypted_subtitle_lines(d: &DriveInfo) -> (String, String) {
     } else {
         "LUKS"
     };
+    if i18n::active_locale() != "en" {
+        let line1 = match d.total_bytes {
+            Some(t) if t > 0 => format!("{} · {} ({enc_label})", fmt_size(t), i18n::tr("Device encryption")),
+            _ => format!("{} ({enc_label})", i18n::tr("Device encryption")),
+        };
+        let line2 = if d.enc_type == "bitlocker" && d.clear_key {
+            format!("{} · {}", i18n::tr("Locked (Clear key detected)"), i18n::tr("Unlock"))
+        } else {
+            format!("{} · {}", i18n::tr("Locked"), i18n::tr("Unlock"))
+        };
+        return (line1, line2);
+    }
     let line1 = match d.total_bytes {
         Some(t) if t > 0 => format!("{} · Encrypted ({enc_label})", fmt_size(t)),
         _ => format!("Encrypted ({enc_label})"),
@@ -4386,7 +4502,7 @@ pub fn folder_stats_with_disk_stream<F>(
             total = total.saturating_add(m.len());
             disk = disk.saturating_add(file_size_on_disk(&m));
         }
-        if seen % 128 == 0 && last_tick.elapsed() >= Duration::from_millis(50) {
+        if seen.is_multiple_of(128) && last_tick.elapsed() >= Duration::from_millis(50) {
             on_tick(total, disk, files, dirs, false);
             last_tick = Instant::now();
         }
@@ -5639,7 +5755,7 @@ pub fn clean_installer_search_query(filename: &str) -> String {
     };
 
     let kept: Vec<&str> = spaced
-        .split(|c: char| matches!(c, '-' | '_' | '.' | ' ' | '\t' | '(' | ')' | '[' | ']'))
+        .split(['-', '_', '.', ' ', '\t', '(', ')', '[', ']'])
         .filter(|tok| !is_noise(tok))
         .collect();
 
@@ -6654,7 +6770,7 @@ mod tests {
         let doc = dir.join("hello.txt");
         fs::write(&doc, b"hello nfua world").unwrap();
         let zip_out = dir.join("bundle.zip");
-        run_compress_sync(JobKind::CompressZip, &[doc.clone()], &zip_out).unwrap();
+        run_compress_sync(JobKind::CompressZip, std::slice::from_ref(&doc), &zip_out).unwrap();
         assert!(zip_out.is_file());
         let ext_dir = dir.join("extracted");
         run_extract_sync(&zip_out, &ext_dir).unwrap();
@@ -6956,5 +7072,47 @@ mod tests {
         assert_eq!(share_host_display("nas"), "nas");
         assert_eq!(share_host_display(".hidden"), ".hidden");
         assert_eq!(share_host_display(""), "");
+    }
+
+    #[test]
+    fn compress_blocks_option_injection_and_extract_never_clobbers_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-explorer-sec-arc-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        let dash_name = "--checkpoint-action=exec=touch pwned";
+        let f_dash = src.join(dash_name);
+        let f_normal = src.join("note.txt");
+        fs::write(&f_dash, b"dash-bytes").unwrap();
+        fs::write(&f_normal, b"new-bytes").unwrap();
+
+        let tgz = dir.join("bundle.tar.gz");
+        run_compress_sync(JobKind::CompressTarGz, &[f_dash.clone(), f_normal.clone()], &tgz).unwrap();
+        assert!(!src.join("pwned").exists() && !dir.join("pwned").exists());
+
+        let zip_p = dir.join("bundle.zip");
+        run_compress_sync(JobKind::CompressZip, &[f_dash, f_normal], &zip_p).unwrap();
+
+        // Extract must never clobber existing user files
+        let existing = dst.join("note.txt");
+        fs::write(&existing, b"keep-my-data").unwrap();
+        run_extract_sync(&zip_p, &dst).unwrap();
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-my-data");
+        assert_eq!(fs::read(dst.join(dash_name)).unwrap(), b"dash-bytes");
+
+        let dst_tar = dir.join("dst_tar");
+        fs::create_dir_all(&dst_tar).unwrap();
+        fs::write(dst_tar.join("note.txt"), b"keep-tar-data").unwrap();
+        run_extract_sync(&tgz, &dst_tar).unwrap();
+        assert_eq!(fs::read(dst_tar.join("note.txt")).unwrap(), b"keep-tar-data");
+        assert_eq!(fs::read(dst_tar.join(dash_name)).unwrap(), b"dash-bytes");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

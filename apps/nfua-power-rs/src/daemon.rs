@@ -13,26 +13,36 @@
 use crate::cooling;
 use crate::gpu_tune;
 use crate::idle_inhibit::{self, FullscreenAtoms, GamepadTracker};
-use crate::power::{self, UpowerState, APP, IDLE_WHY, KEYS_WHAT, TIMEOUT_KEYS, WHO, WHY};
+use crate::power::{self, UpowerState, APP, IDLE_WHY, TIMEOUT_KEYS, WHO, WHY};
 use crate::xinput::{PowerX11, PowerXEvent};
 use nfua_common_rs::cli;
 use nfua_common_rs::config;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{InstanceLock, LineServer};
+use nfua_common_rs::lockwatch::{self, LockCheckOptions, LockState};
 use nfua_common_rs::paths;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::env;
 use std::fs;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedFd as ZOwnedFd;
+
+const SLEEP_WHY: &str = "Lock the screen before the PC sleeps";
+const LOGIND_DEST: &str = "org.freedesktop.login1";
+const LOGIND_PATH: &str = "/org/freedesktop/login1";
+const LOGIND_IFACE: &str = "org.freedesktop.login1.Manager";
+const LOCK_WAIT_DEFAULT_MS: u64 = 1000;
+const LOCK_WAIT_TEST_MS: u64 = 300;
+const LOCK_POLL_STEP: Duration = Duration::from_millis(25);
 
 static TERM_FLAG: AtomicBool = AtomicBool::new(false);
 static SIG_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
@@ -175,6 +185,200 @@ struct ErrorEntry {
 enum DbusSignalMsg {
     UpowerChanged,
     PlanChanged,
+    LogindRestarted,
+}
+
+/// True if a `NUL`-separated environment block belongs to an automation session (`CLAUDE*`,
+/// `ANTIGRAVITY_*`, `AGY_*`, or non-zero `NFUA_AUTOMATION`). `NFUA_ALLOW_AUTOMATION_WRITE=1`
+/// only overrides this inside test runs (`allow_override == true`).
+pub fn environ_is_automation_with(environ: &[u8], allow_override: bool) -> bool {
+    let mut marked = false;
+    for entry in environ.split(|&b| b == 0) {
+        let Some(eq) = entry.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let (k, v) = (&entry[..eq], &entry[eq + 1..]);
+        if allow_override && k == b"NFUA_ALLOW_AUTOMATION_WRITE" && v == b"1" {
+            return false;
+        }
+        if v.is_empty() {
+            continue;
+        }
+        if k.starts_with(b"CLAUDE")
+            || k.starts_with(b"ANTIGRAVITY_")
+            || k.starts_with(b"AGY_")
+            || (k == b"NFUA_AUTOMATION" && v != b"0")
+        {
+            marked = true;
+        }
+    }
+    marked
+}
+
+pub fn peer_is_automation(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    let allow_override = cfg!(test) || power::in_test();
+    match fs::read(format!("/proc/{pid}/environ")) {
+        Ok(raw) => environ_is_automation_with(&raw, allow_override),
+        Err(_) => true,
+    }
+}
+
+pub fn is_mutating_ipc_cmd(line: &str) -> bool {
+    let cmd = line.split_whitespace().next().unwrap_or("");
+    cmd == "QUIT" || cmd == "DO" || cmd.starts_with("SET")
+}
+
+fn is_trusted_logind_signal(expected_owner: Option<&str>, sender: Option<&str>) -> bool {
+    expected_owner
+        .filter(|s| !s.is_empty())
+        .is_some_and(|owner| sender == Some(owner))
+}
+
+fn query_name_owner(bus: &Connection, name: &str) -> Option<String> {
+    bus.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "GetNameOwner",
+        &(name,),
+    )
+    .ok()
+    .and_then(|r| r.body().deserialize::<String>().ok())
+    .filter(|s| !s.is_empty())
+}
+
+fn lock_marker_active() -> bool {
+    let opts = LockCheckOptions {
+        fail_closed: false,
+        query_logind: false,
+        ..Default::default()
+    };
+    lockwatch::session_lock_state(&opts) == LockState::Locked
+}
+
+fn trigger_lock_before_sleep() -> bool {
+    let mut triggered = false;
+    if let Some(exe) = power::which("nfua-lockscreen") {
+        let mut cmd = Command::new(exe);
+        cmd.arg("--lock")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if paths::spawn_reaped(&mut cmd).is_ok() {
+            triggered = true;
+        }
+    } else if !power::in_test() {
+        let mut cmd = paths::applet_command("nfua-lockscreen");
+        cmd.arg("--lock")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if paths::spawn_reaped(&mut cmd).is_ok() {
+            triggered = true;
+        }
+    }
+    if !triggered {
+        let allow_session_bus = !power::in_test()
+            || env::var("DBUS_SESSION_BUS_ADDRESS")
+                .ok()
+                .is_some_and(|a| !a.is_empty() && !a.contains("/run/user"));
+        if allow_session_bus {
+            if let Ok(sbus) = Connection::session() {
+                if let Ok(rep) = sbus.call_method(
+                    Some("io.github.nfuaos.LockScreen"),
+                    "/io/github/nfuaos/LockScreen",
+                    Some("io.github.nfuaos.LockScreen"),
+                    "Lock",
+                    &(),
+                ) {
+                    if rep.body().deserialize::<bool>().unwrap_or(false) {
+                        triggered = true;
+                    }
+                }
+            }
+        }
+    }
+    triggered
+}
+
+fn sleep_lock_wait_duration() -> Duration {
+    let ms = power::power_env("LOCK_WAIT_MS")
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|v| v.clamp(25, 4000))
+        .unwrap_or_else(|| {
+            if power::in_test() {
+                LOCK_WAIT_TEST_MS
+            } else {
+                LOCK_WAIT_DEFAULT_MS
+            }
+        });
+    Duration::from_millis(ms)
+}
+
+fn wakeup_password_enabled() -> bool {
+    power::settings(None, None)
+        .get("wakeup_password")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+struct SleepCoordinator {
+    sleep_fd: Mutex<Option<ZOwnedFd>>,
+}
+
+impl SleepCoordinator {
+    fn new() -> Self {
+        Self {
+            sleep_fd: Mutex::new(None),
+        }
+    }
+
+    fn take_sleep_inhibitor(&self, bus: &Connection) -> Result<(), String> {
+        let mut guard = self.sleep_fd.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return Ok(());
+        }
+        match power::logind_inhibit(bus, "sleep", SLEEP_WHY, "delay") {
+            Ok(fd) => {
+                *guard = Some(fd);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn release_sleep_inhibitor(&self) {
+        let mut guard = self.sleep_fd.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    fn has_inhibitor(&self) -> bool {
+        self.sleep_fd
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    fn handle_prepare_sleep(&self, going: bool, bus: &Connection) {
+        if !going {
+            self.release_sleep_inhibitor();
+            let _ = self.take_sleep_inhibitor(bus);
+            return;
+        }
+        if wakeup_password_enabled() && !lock_marker_active() && trigger_lock_before_sleep() {
+            let deadline = Instant::now() + sleep_lock_wait_duration();
+            while Instant::now() < deadline {
+                if lock_marker_active() {
+                    break;
+                }
+                thread::sleep(LOCK_POLL_STEP);
+            }
+        }
+        self.release_sleep_inhibitor();
+    }
 }
 
 fn now_hms() -> String {
@@ -235,6 +439,8 @@ fn run_quiet(argv: &[&str]) -> (bool, String) {
 }
 
 fn notify(icon: &str, text: &str, urgent: bool) -> bool {
+    let _ = nfua_common_rs::i18n::reload_active_locale();
+    let title = crate::ui::tr_power("Power Options");
     let mut args = vec!["notify-send".to_string()];
     if urgent {
         args.push("-u".into());
@@ -242,7 +448,7 @@ fn notify(icon: &str, text: &str, urgent: bool) -> bool {
     }
     args.push("-i".into());
     args.push(icon.into());
-    args.push("Power Options".into());
+    args.push(title.into_owned());
     args.push(text.into());
     launch_detached(&args).0
 }
@@ -277,6 +483,8 @@ struct Handler {
     live: bool,
     bus: Option<Connection>,
     keys_fd: Option<ZOwnedFd>,
+    keys_include_lid: bool,
+    sleep_coord: Arc<SleepCoordinator>,
     idle_fd: Option<ZOwnedFd>,
     x: Option<PowerX11>,
     up: UpowerState,
@@ -312,7 +520,7 @@ struct Handler {
 }
 
 impl Handler {
-    fn new(bus: Option<Connection>) -> Self {
+    fn new(bus: Option<Connection>, sleep_coord: Arc<SleepCoordinator>) -> Self {
         let up = power::upower(bus.as_ref());
         let saver = load_json(&saver_path());
         let auto_profile = load_json(&auto_profile_path());
@@ -321,6 +529,8 @@ impl Handler {
             live: power::is_live_session(),
             bus,
             keys_fd: None,
+            keys_include_lid: false,
+            sleep_coord,
             idle_fd: None,
             x: None,
             up,
@@ -403,12 +613,23 @@ impl Handler {
 
     fn take_keys(&mut self) {
         if let Some(ref bus) = self.bus {
-            match power::logind_inhibit(bus, KEYS_WHAT, WHY, "block") {
+            let include_lid = self.up.reachable && self.up.lid_present;
+            let what = power::keys_what_for_upower(&self.up);
+            match power::logind_inhibit(bus, what, WHY, "block") {
                 Ok(fd) => {
-                    eprintln!("{} inhibitor held: {}", now_hms(), KEYS_WHAT);
+                    eprintln!("{} inhibitor held: {}", now_hms(), what);
                     self.keys_fd = Some(fd);
+                    self.keys_include_lid = include_lid;
                 }
                 Err(e) => self.log_error(e),
+            }
+        }
+    }
+
+    fn take_sleep(&mut self) {
+        if let Some(ref bus) = self.bus {
+            if let Err(e) = self.sleep_coord.take_sleep_inhibitor(bus) {
+                self.log_error(format!("sleep delay inhibitor: {e}"));
             }
         }
     }
@@ -418,7 +639,8 @@ impl Handler {
             return false;
         }
         let rows = power::inhibitors(self.bus.as_ref());
-        power::keys_holder(rows.as_deref(), &[WHO]) == Some(std::process::id())
+        power::keys_holder_for(rows.as_deref(), &[WHO], self.keys_include_lid)
+            == Some(std::process::id())
     }
 
     fn xfpm_active(&self) -> bool {
@@ -456,6 +678,10 @@ impl Handler {
     fn up_changed(&mut self) {
         let old = self.up.clone();
         self.up = power::upower(self.bus.as_ref());
+        let want_lid_key = self.up.reachable && self.up.lid_present;
+        if want_lid_key != self.keys_include_lid || self.keys_fd.is_none() {
+            self.take_keys();
+        }
         if self.up.lid_present && self.up.lid_closed != old.lid_closed {
             self.handle_lid(self.up.lid_closed);
         }
@@ -479,23 +705,28 @@ impl Handler {
         if w == was || !self.on_battery() {
             return;
         }
+        let _ = nfua_common_rs::i18n::reload_active_locale();
         let pct = self.up.battery.percent.unwrap_or(0.0).round() as i64;
         if w == "low" && !matches!(was, "critical" | "action") {
             self.warned.push("low".into());
-            notify(
-                "battery-low",
-                &format!("Battery low: {pct} % left. Plug in your PC."),
-                false,
-            );
+            let msg = if crate::is_uk() {
+                format!("Низький заряд батареї: залишилося {pct} %. Підключіть ПК до мережі.")
+            } else {
+                format!("Battery low: {pct} % left. Plug in your PC.")
+            };
+            notify("battery-low", &msg, false);
         } else if matches!(w, "critical" | "action") && !matches!(was, "critical" | "action") {
             self.warned.push("critical".into());
-            notify(
-                "battery-empty",
-                &format!(
+            let msg = if crate::is_uk() {
+                format!(
+                    "Критично низький заряд батареї: залишилося {pct} %. Підключіть живлення зараз, інакше ПК незабаром перейде в режим сну або вимкнеться."
+                )
+            } else {
+                format!(
                     "Battery very low: {pct} % left. Plug in now or your PC will sleep or shut down soon."
-                ),
-                true,
-            );
+                )
+            };
+            notify("battery-empty", &msg, true);
         }
         if self.warned.len() > 10 {
             let drain = self.warned.len() - 10;
@@ -533,7 +764,28 @@ impl Handler {
                     self.lid_display_off = r.0;
                     r
                 } else {
-                    self.do_action(&action)
+                    let r = self.do_action(&action);
+                    if !r.0 && matches!(action.as_str(), "sleep" | "hibernate") {
+                        let dpms = run_quiet(&["xset", "dpms", "force", "off"]);
+                        self.lid_display_off = dpms.0;
+                        let _ = nfua_common_rs::i18n::reload_active_locale();
+                        let msg = if crate::is_uk() {
+                            format!(
+                                "Не вдалося перевести ПК у режим сну під час закриття кришки ({}). Дисплей вимкнено.",
+                                r.1
+                            )
+                        } else {
+                            format!(
+                                "Could not put the PC to {action} when closing the lid ({}). Turned the display off instead.",
+                                r.1
+                            )
+                        };
+                        notify("dialog-warning", &msg, true);
+                        self.log_error(format!("lid {action} failed ({}); fell back to display_off", r.1));
+                        (false, format!("{}; fallback display_off: {}", r.1, dpms.1))
+                    } else {
+                        r
+                    }
                 };
                 let label = if docked {
                     format!("{action} (docked)")
@@ -593,7 +845,7 @@ impl Handler {
             }
             let prev = info.active.clone();
             if prev.as_deref() != Some("power-saver") {
-                let (ok, text) = power::set_plan("power-saver");
+                let (ok, text) = power::set_plan_ex("power-saver", None, false);
                 if !ok {
                     self.log_error(format!("battery saver: {text}"));
                     return;
@@ -606,20 +858,24 @@ impl Handler {
             if let Err(e) = save_json(&saver_path(), &self.saver) {
                 self.log_error(format!("saver state: {e}"));
             }
-            notify(
-                "battery-caution",
-                &format!(
-                    "Battery saver is on: battery at {} %. It turns off when you plug in.",
-                    pct.round() as i64
-                ),
-                false,
-            );
+            let _ = nfua_common_rs::i18n::reload_active_locale();
+            let pct_i = pct.round() as i64;
+            let msg = if crate::is_uk() {
+                format!(
+                    "Режим енергозбереження увімкнено: заряд батареї {pct_i} %. Він вимкнеться після підключення живлення."
+                )
+            } else {
+                format!(
+                    "Battery saver is on: battery at {pct_i} %. It turns off when you plug in."
+                )
+            };
+            notify("battery-caution", &msg, false);
         } else if !self.on_battery() {
             let prev = self.saver.previous_plan.clone();
             let info = power::plans();
             if let Some(ref p) = prev {
                 if info.active.as_deref() == Some("power-saver") {
-                    let (ok, text) = power::set_plan(p);
+                    let (ok, text) = power::set_plan_ex(p, None, false);
                     if !ok {
                         self.log_error(format!("battery saver off: {text}"));
                     }
@@ -731,7 +987,7 @@ impl Handler {
             if info.active == self.auto_profile.applied_plan
                 && info.offered.iter().any(|p| p == prev_plan)
             {
-                let (ok, text) = power::set_plan(prev_plan);
+                let (ok, text) = power::set_plan_ex(prev_plan, None, false);
                 if !ok {
                     self.log_error(format!("auto-profile plan restore: {text}"));
                 }
@@ -793,7 +1049,7 @@ impl Handler {
             };
             let mut applied = prev_plan.clone();
             if let Some(ref tp) = target_plan {
-                let (ok, text) = power::set_plan(tp);
+                let (ok, text) = power::set_plan_ex(tp, None, false);
                 if ok {
                     applied = Some(tp.clone());
                 } else {
@@ -1089,6 +1345,7 @@ impl Handler {
         let st_now = self.s();
         let mut m = Map::new();
         m.insert("inhibitor_held_by_me".into(), json!(self.keys_held()));
+        m.insert("sleep_inhibitor_held".into(), json!(self.sleep_coord.has_inhibitor()));
         m.insert("live_session".into(), json!(self.live));
         m.insert(
             "idle_limits".into(),
@@ -1137,9 +1394,12 @@ impl Handler {
         m
     }
 
-    fn handle_command(&mut self, line: &str, quit: &mut bool) -> Option<String> {
+    fn handle_command(&mut self, line: &str, peer_pid: u32, quit: &mut bool) -> Option<String> {
         if line == "PING" {
             return None; // LineServer answers PONG
+        }
+        if is_mutating_ipc_cmd(line) && peer_is_automation(peer_pid) {
+            return Some("ERR refused: automation sessions are read-only".into());
         }
         if line == "QUIT" {
             *quit = true;
@@ -1186,6 +1446,7 @@ impl Handler {
                 Ok(p) => p,
                 Err(e) => return Some(format!("ERR {}", e.replace('\n', " "))),
             };
+            let _ = power::migrate_legacy_timeouts();
             let cfg = power::config_file();
             let raw = config::read(&cfg);
             let mut per_plan = raw
@@ -1278,6 +1539,7 @@ impl Handler {
 }
 
 pub fn run_daemon() -> i32 {
+    let _ = nfua_common_rs::i18n::reload_active_locale();
     let _lock = match InstanceLock::acquire_app(APP) {
         Ok(Some(l)) => l,
         Ok(None) => {
@@ -1310,10 +1572,16 @@ pub fn run_daemon() -> i32 {
         }
     };
 
+    if !cooling::in_automation() {
+        let _ = power::migrate_legacy_timeouts();
+    }
     power::GPU_TUNED_BY_DAEMON.store(true, std::sync::atomic::Ordering::Relaxed);
-    let mut handler = Handler::new(bus);
-    // FIRST: take logind block inhibitor for power/sleep/hibernate/lid keys
+    let sleep_coord = Arc::new(SleepCoordinator::new());
+    let mut handler = Handler::new(bus, Arc::clone(&sleep_coord));
+    // FIRST: take logind block inhibitor for power/sleep/hibernate/(lid if laptop) keys
     handler.take_keys();
+    // AND take logind sleep delay inhibitor so PrepareForSleep can lock before sleep
+    handler.take_sleep();
 
     // Connect X11 for raw ACPI buttons + XSync IDLETIME + laptop brightness keys
     match PowerX11::connect() {
@@ -1361,7 +1629,7 @@ pub fn run_daemon() -> i32 {
         });
 
         let b_ppd = bus.clone();
-        let tx_ppd = dbus_tx;
+        let tx_ppd = dbus_tx.clone();
         thread::spawn(move || {
             let Ok(rule) = zbus::MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
@@ -1386,6 +1654,101 @@ pub fn run_daemon() -> i32 {
                 let b = 1u8;
                 unsafe {
                     let _ = libc::write(wake_fd, (&b as *const u8).cast(), 1);
+                }
+            }
+        });
+
+        let login1_owner = Arc::new(Mutex::new(query_name_owner(bus, LOGIND_DEST)));
+
+        let b_noc = bus.clone();
+        let tx_noc = dbus_tx;
+        let owner_noc = Arc::clone(&login1_owner);
+        let sc_noc = Arc::clone(&sleep_coord);
+        thread::spawn(move || {
+            let Ok(rule) = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender("org.freedesktop.DBus")
+                .and_then(|r| r.interface("org.freedesktop.DBus"))
+                .and_then(|r| r.member("NameOwnerChanged"))
+                .map(|r| r.build())
+            else {
+                return;
+            };
+            let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &b_noc, None)
+            else {
+                return;
+            };
+            for msg in iter {
+                let Ok(msg) = msg else {
+                    break;
+                };
+                if msg.header().sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus") {
+                    continue;
+                }
+                if let Ok((name, _old, new_owner)) =
+                    msg.body().deserialize::<(String, String, String)>()
+                {
+                    if name == LOGIND_DEST {
+                        {
+                            let mut g = owner_noc.lock().unwrap_or_else(|e| e.into_inner());
+                            *g = if new_owner.is_empty() {
+                                None
+                            } else {
+                                Some(new_owner.clone())
+                            };
+                        }
+                        if !new_owner.is_empty() {
+                            sc_noc.release_sleep_inhibitor();
+                            let _ = sc_noc.take_sleep_inhibitor(&b_noc);
+                            let _ = tx_noc.send(DbusSignalMsg::LogindRestarted);
+                            let b = 1u8;
+                            unsafe {
+                                let _ = libc::write(wake_fd, (&b as *const u8).cast(), 1);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let b_sleep = bus.clone();
+        let owner_sleep = Arc::clone(&login1_owner);
+        let sc_sleep = Arc::clone(&sleep_coord);
+        thread::spawn(move || {
+            let Ok(rule) = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender(LOGIND_DEST)
+                .and_then(|r| r.interface(LOGIND_IFACE))
+                .and_then(|r| r.member("PrepareForSleep"))
+                .and_then(|r| r.path(LOGIND_PATH))
+                .map(|r| r.build())
+            else {
+                return;
+            };
+            let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &b_sleep, None)
+            else {
+                return;
+            };
+            for msg in iter {
+                let Ok(msg) = msg else {
+                    break;
+                };
+                let sender = msg.header().sender().map(|s| s.as_str().to_string());
+                let trusted = {
+                    let mut g = owner_sleep.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_trusted_logind_signal(g.as_deref(), sender.as_deref()) {
+                        true
+                    } else {
+                        let fresh = query_name_owner(&b_sleep, LOGIND_DEST);
+                        *g = fresh;
+                        is_trusted_logind_signal(g.as_deref(), sender.as_deref())
+                    }
+                };
+                if !trusted {
+                    continue;
+                }
+                if let Ok(going) = msg.body().deserialize::<bool>() {
+                    sc_sleep.handle_prepare_sleep(going, &b_sleep);
                 }
             }
         });
@@ -1562,6 +1925,10 @@ pub fn run_daemon() -> i32 {
                     match msg {
                         DbusSignalMsg::UpowerChanged => handler.up_changed(),
                         DbusSignalMsg::PlanChanged => handler.apply_all(),
+                        DbusSignalMsg::LogindRestarted => {
+                            handler.take_keys();
+                            handler.take_sleep();
+                        }
                     }
                 }
             }
@@ -1578,7 +1945,7 @@ pub fn run_daemon() -> i32 {
         }
 
         if pfds[sock_start..].iter().any(|p| p.revents != 0) {
-            server.poll_once(|line, _pid| handler.handle_command(line, &mut quit));
+            server.poll_once(|line, pid| handler.handle_command(line, pid, &mut quit));
         }
 
         handler.poll_idle_inhibit();
@@ -1621,5 +1988,45 @@ mod tests {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
             libc::signal(libc::SIGHUP, libc::SIG_DFL);
         }
+    }
+
+    #[test]
+    fn peer_automation_gate_and_mutating_commands() {
+        assert!(is_mutating_ipc_cmd("DO sleep"));
+        assert!(is_mutating_ipc_cmd("SET display_off 5"));
+        assert!(is_mutating_ipc_cmd("SETMANY {}"));
+        assert!(is_mutating_ipc_cmd("SET_PLAN_TIMEOUTS {}"));
+        assert!(is_mutating_ipc_cmd("QUIT"));
+        assert!(!is_mutating_ipc_cmd("STATUS"));
+        assert!(!is_mutating_ipc_cmd("GET display_off"));
+        assert!(!is_mutating_ipc_cmd("PING"));
+
+        assert!(!environ_is_automation_with(b"HOME=/tmp\0DISPLAY=:0\0", false));
+        assert!(environ_is_automation_with(b"CLAUDECODE=1\0", false));
+        assert!(environ_is_automation_with(b"ANTIGRAVITY_AGENT=1\0", false));
+        assert!(environ_is_automation_with(b"AGY_SESSION=1\0", false));
+        assert!(environ_is_automation_with(b"NFUA_AUTOMATION=1\0", false));
+        assert!(!environ_is_automation_with(b"NFUA_AUTOMATION=0\0", false));
+        // Production (allow_override=false) must NEVER allow NFUA_ALLOW_AUTOMATION_WRITE=1 to bypass
+        assert!(environ_is_automation_with(
+            b"CLAUDECODE=1\0NFUA_ALLOW_AUTOMATION_WRITE=1\0",
+            false
+        ));
+        // Tests (allow_override=true) can opt in
+        assert!(!environ_is_automation_with(
+            b"CLAUDECODE=1\0NFUA_ALLOW_AUTOMATION_WRITE=1\0",
+            true
+        ));
+        assert!(peer_is_automation(0));
+        assert!(peer_is_automation(999_999_999));
+    }
+
+    #[test]
+    fn logind_signal_trust_filter_rejects_spoofed_senders() {
+        assert!(is_trusted_logind_signal(Some(":1.5"), Some(":1.5")));
+        assert!(!is_trusted_logind_signal(Some(":1.5"), Some(":1.99")));
+        assert!(!is_trusted_logind_signal(Some(":1.5"), None));
+        assert!(!is_trusted_logind_signal(None, Some(":1.5")));
+        assert!(!is_trusted_logind_signal(Some(""), Some("")));
     }
 }

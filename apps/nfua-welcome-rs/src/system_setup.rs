@@ -1,4 +1,4 @@
-//! Step 3 "Display & Power": the Day-1 settings people tune on a fresh install.
+//! Step 1 "Display & Power": the Day-1 settings people tune on a fresh install.
 //!
 //! - Monitor refresh rate (`xrandr --query`) and display scale (`shell/scale.json`).
 //! - Screen off / sleep / lock presets (`power/config.json`, `lockscreen/config.json`).
@@ -934,27 +934,55 @@ pub fn run_step(st: &Step) -> Result<(), String> {
     }
 }
 
-/// Do the plan. Refused from an automation session; fenced in a test harness.
-pub fn apply<F: FnMut(&str)>(c: &SystemChoice, mut note: F) -> Result<Value, Refused> {
-    safety::require()?;
-    let steps = plan_with(c, &Files::live(), safety::which("nfua-scroll").is_some());
+pub(crate) fn apply_steps_with<F, R>(steps: &[Step], mut note: F, mut run_fn: R) -> Value
+where
+    F: FnMut(&str),
+    R: FnMut(&Step) -> Result<(), String>,
+{
     let mut done = Vec::new();
     let mut failed = Vec::new();
     let mut warnings = Vec::new();
-    for st in &steps {
+    let mut xrandr_failed = false;
+    for st in steps {
+        let is_xrandr = st.argv.first().map(String::as_str) == Some("xrandr");
+        let is_display_follow = st
+            .file
+            .as_deref()
+            .is_some_and(|f| Path::new(f).file_name().and_then(|n| n.to_str()) == Some("display-mode.json"))
+            || (st.argv.first().map(String::as_str) == Some("nfua-settings")
+                && st.argv.iter().any(|a| a == "--sync-display-xorg"));
+        if xrandr_failed && is_display_follow {
+            warnings.push(json!({
+                "what": st.what,
+                "error": "Skipped because the requested display refresh rate failed."
+            }));
+            continue;
+        }
         note(&format!("Display & Power: {}...", st.what));
-        match run_step(st) {
+        match run_fn(st) {
             Ok(()) => done.push(st.what.clone()),
             Err(e) if st.best_effort => warnings.push(json!({ "what": st.what, "error": e })),
-            Err(e) => failed.push(json!({ "what": st.what, "error": e })),
+            Err(e) => {
+                if is_xrandr {
+                    xrandr_failed = true;
+                }
+                failed.push(json!({ "what": st.what, "error": e }));
+            }
         }
     }
-    Ok(json!({
+    json!({
         "ok": failed.is_empty(),
         "done": done,
         "failed": failed,
         "warnings": warnings,
-    }))
+    })
+}
+
+/// Do the plan. Refused from an automation session; fenced in a test harness.
+pub fn apply<F: FnMut(&str)>(c: &SystemChoice, note: F) -> Result<Value, Refused> {
+    safety::require()?;
+    let steps = plan_with(c, &Files::live(), safety::which("nfua-scroll").is_some());
+    Ok(apply_steps_with(&steps, note, run_step))
 }
 
 #[cfg(test)]

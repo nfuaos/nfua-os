@@ -52,8 +52,28 @@ pub static INFO: Info = Info {
 /// Members of these are administrators.
 const ADMIN_GROUPS: &[&str] = &["sudo", "admin"];
 /// Membership in these is as good as root: never the polkit tier that remembers the password.
-const PRIVILEGED: &[&str] =
-    &["sudo", "admin", "adm", "shadow", "disk", "root", "docker", "lxd", "libvirt", "kvm"];
+const PRIVILEGED: &[&str] = &[
+    "sudo",
+    "admin",
+    "adm",
+    "shadow",
+    "disk",
+    "root",
+    "docker",
+    "lxd",
+    "libvirt",
+    "kvm",
+    "input",
+    "kmem",
+    "systemd-journal",
+    "staff",
+    "wheel",
+    "incus-admin",
+    "nopasswdlogin",
+    "tty",
+    "video",
+    "lpadmin",
+];
 /// People's accounts (system accounts are below, `nobody` is above).
 const PEOPLE: std::ops::RangeInclusive<u32> = 1000..=60000;
 const SPARE_BYTES: u64 = 64 * 1024 * 1024;
@@ -356,7 +376,8 @@ impl Accounts {
                  sign-in screen would change the keyring's password too.",
             );
         }
-        if user == autologin_user(&self.cfg) {
+        let auto_name = autologin_user(&self.cfg);
+        if user == auto_name || db.users.get(&auto_name).is_some_and(|a| a.uid == u.uid) {
             return invalid(format!("Not for {user}: it signs in automatically, and an expired password stops that."));
         }
         let admins = db.admins();
@@ -377,6 +398,9 @@ impl Accounts {
         };
         if user == owner {
             return invalid("not a valid owner");
+        }
+        if has_running_processes(&self.cfg, u.uid) {
+            return invalid(format!("{user} has running processes or an active session: sign them out first"));
         }
         let home = |name: &str, x: &User| -> Result<Dir> {
             let path = self.cfg.path(&x.home);
@@ -474,6 +498,10 @@ impl Accounts {
         td.file().set_permissions(fs::Permissions::from_mode(0o700)).map_err(io_failed)?;
         let mut err = None;
         td.walk(&mut |d, n, _, st| {
+            // Skip and remove special files (device nodes, FIFOs, sockets) before changing ownership.
+            if !matches!(dirfd::kind(st), libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK) {
+                return d.unlink(n);
+            }
             // No set-id program may change hands; a changed owner would drop the bits on its own for
             // files, but not for folders.
             if dirfd::kind(st) != libc::S_IFLNK && st.st_mode & 0o6000 != 0 {
@@ -507,17 +535,52 @@ fn io_failed(e: std::io::Error) -> HelperError {
     HelperError::failed(e.to_string())
 }
 
-/// (entries, bytes of regular files) below a folder.
+/// (entries, bytes of regular files) below a folder; special files (FIFOs, sockets, devices) are excluded.
 fn tree_size(d: &Dir) -> std::io::Result<(u64, u64)> {
     let mut t = (0, 0);
     d.walk(&mut |_, _, _: &Path, st| {
+        let kind = dirfd::kind(st);
+        if !matches!(kind, libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK) {
+            return Ok(());
+        }
         t.0 += 1;
-        if dirfd::kind(st) == libc::S_IFREG {
+        if kind == libc::S_IFREG {
             t.1 += st.st_size as u64;
         }
         Ok(())
     })?;
     Ok(t)
+}
+
+fn has_running_processes(cfg: &Config, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(rd) = fs::read_dir(cfg.path("/proc")) else {
+        return false;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(ns) = name.to_str() else { continue };
+        if ns.is_empty() || !ns.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let p = e.path();
+        let status = p.join("status");
+        if fs::symlink_metadata(&status).is_ok_and(|m| m.is_file()) {
+            if let Ok(text) = fs::read_to_string(&status) {
+                if text.lines().any(|l| {
+                    l.strip_prefix("Uid:")
+                        .is_some_and(|rest| rest.split_whitespace().any(|u| u.parse::<u32>() == Ok(uid)))
+                }) {
+                    return true;
+                }
+                continue;
+            }
+        }
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.uid() == uid) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Free bytes for everybody on the disk of an open folder.
@@ -529,10 +592,24 @@ fn free_bytes(d: &Dir) -> std::io::Result<u64> {
     Ok(v.f_bavail * v.f_frsize)
 }
 
-/// The polkit action of a change to these groups.
-fn group_action(names: &[&str]) -> Access {
-    let risky = names.iter().any(|n| PRIVILEGED.contains(n));
-    Access::Change(if risky { ADMIN_GROUPS_ACTION } else { GROUPS })
+impl Accounts {
+    /// The polkit action of a change to these groups.
+    ///
+    /// Privileged root-equivalent groups and any system group (`gid < 1000`) always require fresh
+    /// admin authentication (`admin-groups`), never remembered `auth_admin_keep`.
+    fn group_action(&self, names: &[&str]) -> Access {
+        if names.iter().any(|n| PRIVILEGED.contains(n)) {
+            return Access::Change(ADMIN_GROUPS_ACTION);
+        }
+        let sys_group = match rows(&self.cfg, "/etc/group") {
+            Ok(list) => list.into_iter().any(|row| {
+                row.first().is_some_and(|g| names.contains(&g.as_str()))
+                    && row.get(2).and_then(|s| s.parse::<u32>().ok()).is_none_or(|gid| gid < 1000)
+            }),
+            Err(_) => true,
+        };
+        Access::Change(if sys_group { ADMIN_GROUPS_ACTION } else { GROUPS })
+    }
 }
 
 fn done(_: ()) -> Reply {
@@ -553,14 +630,16 @@ impl Service for Accounts {
                 let (name, text): (String, String) = args(body)?;
                 check_name(&name, "group name")?;
                 check_description(&text)?;
-                Prepared::new(group_action(&[&name]), json!({"group": name}), move |_| {
+                let action = self.group_action(&[&name]);
+                Prepared::new(action, json!({"group": name}), move |_| {
                     self.create_group(&name, &text).map(done)
                 })
             }
             "DeleteGroup" => {
                 let (name,): (String,) = args(body)?;
                 check_name(&name, "group name")?;
-                Prepared::new(group_action(&[&name]), json!({"group": name}), move |_| {
+                let action = self.group_action(&[&name]);
+                Prepared::new(action, json!({"group": name}), move |_| {
                     self.delete_group(&name).map(done)
                 })
             }
@@ -568,8 +647,9 @@ impl Service for Accounts {
                 let (old, new): (String, String) = args(body)?;
                 check_name(&old, "group name")?;
                 check_name(&new, "new group name")?;
+                let action = self.group_action(&[&old, &new]);
                 let log = json!({"old": old, "new": new});
-                Prepared::new(group_action(&[&old, &new]), log, move |_| self.rename_group(&old, &new).map(done))
+                Prepared::new(action, log, move |_| self.rename_group(&old, &new).map(done))
             }
             "SetMembers" => {
                 let (group, add, remove): (String, Vec<String>, Vec<String>) = args(body)?;
@@ -583,8 +663,9 @@ impl Service for Accounts {
                 if let Some(n) = add.iter().find(|n| remove.contains(n)) {
                     return invalid(format!("{n} is both added and removed"));
                 }
+                let action = self.group_action(&[&group]);
                 let log = json!({"group": group, "add": add, "remove": remove});
-                Prepared::new(group_action(&[&group]), log, move |_| {
+                Prepared::new(action, log, move |_| {
                     self.set_members(&group, &add, &remove).map(done)
                 })
             }
@@ -681,13 +762,38 @@ mod tests {
     #[test]
     fn privileged_groups_never_use_the_remembered_password() {
         let r = root("ac-tier");
+        let groups = r.read("/etc/group");
+        r.write("/etc/group", &format!("{groups}video:x:44:\nrender:x:109:\n"));
         let b = bench(&r, quiet());
         b.call("SetMembers", &("docker", &["carol"][..], NONE)).unwrap();
         b.call("SetMembers", &("team", &["bob"][..], NONE)).unwrap();
         let _ = b.call("RenameGroup", &("team", "lxd"));
         let _ = b.call("CreateGroup", &("kvm", ""));
+        // Newly added root-equivalent groups (input, kmem, systemd-journal, staff, wheel, incus-admin)
+        // and any system group (gid < 1000) require fresh admin authentication.
+        for g in ["input", "kmem", "systemd-journal", "staff", "wheel", "incus-admin"] {
+            b.call("CreateGroup", &(g, "")).unwrap();
+        }
+        b.call("SetMembers", &("video", &["carol"][..], NONE)).unwrap();
+        b.call("SetMembers", &("render", &["carol"][..], NONE)).unwrap();
         let asked: Vec<String> = b.auth.asked.lock().unwrap().iter().map(|a| a.0.clone()).collect();
-        assert_eq!(asked, [ADMIN_GROUPS_ACTION, GROUPS, ADMIN_GROUPS_ACTION, ADMIN_GROUPS_ACTION]);
+        assert_eq!(
+            asked,
+            [
+                ADMIN_GROUPS_ACTION,
+                GROUPS,
+                ADMIN_GROUPS_ACTION,
+                ADMIN_GROUPS_ACTION,
+                ADMIN_GROUPS_ACTION,
+                ADMIN_GROUPS_ACTION,
+                ADMIN_GROUPS_ACTION,
+                ADMIN_GROUPS_ACTION,
+                ADMIN_GROUPS_ACTION,
+                ADMIN_GROUPS_ACTION,
+                ADMIN_GROUPS_ACTION,
+                ADMIN_GROUPS_ACTION,
+            ]
+        );
     }
 
     #[test]
@@ -840,8 +946,13 @@ mod tests {
                     copy(&e.path(), &to);
                 } else if t.is_symlink() {
                     std::os::unix::fs::symlink(std::fs::read_link(e.path()).unwrap(), to).unwrap();
-                } else {
+                } else if t.is_file() {
                     std::fs::copy(e.path(), to).unwrap();
+                } else {
+                    use std::os::unix::ffi::OsStrExt;
+                    if let Ok(c_to) = std::ffi::CString::new(to.as_os_str().as_bytes()) {
+                        let _ = unsafe { libc::mkfifo(c_to.as_ptr(), 0o600) };
+                    }
                 }
             }
         }
@@ -908,5 +1019,39 @@ mod tests {
             assert!(b.call_as(":1.7", "KeepFiles", &("old", "me")).is_err());
             assert_eq!(std::fs::read_dir(r.path("/home/me/Desktop")).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn keep_files_blocks_running_processes_skips_fifos_and_guards_new_privileged_groups() {
+        let r_priv = root("ac-priv-new");
+        r_priv.write(
+            "/etc/group",
+            "sudo:x:27:alice\nplugdev:x:46:\nnopasswdlogin:x:1001:\ntty:x:1002:\nvideo:x:1003:\nlpadmin:x:1004:\n",
+        );
+        let b_priv = bench(&r_priv, quiet());
+        for g in ["nopasswdlogin", "tty", "video", "lpadmin"] {
+            b_priv.call("SetMembers", &(g, vec!["bob"], Vec::<&str>::new())).unwrap();
+            assert_eq!(
+                b_priv.auth.asked.lock().unwrap().pop().unwrap().0,
+                ADMIN_GROUPS_ACTION,
+                "group {g} must ask admin-groups action"
+            );
+        }
+
+        let Some(r) = homes("ac-proc-fifo") else { return };
+        // Special FIFO inside source home is stripped during copy and never chown'd or counted.
+        let fifo = r.path("/home/old/pipe.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let b = bench(&r, copier());
+        b.call_as(":1.7", "KeepFiles", &("old", "me")).unwrap();
+        let copied = r.path("/home/me/Desktop/Old_User's files");
+        assert!(copied.join("docs/a.txt").is_file());
+        assert!(std::fs::symlink_metadata(copied.join("pipe.fifo")).is_err(), "FIFO must be dropped");
+
+        // Running process matching target UID stops KeepFiles.
+        let uid = unsafe { libc::getuid() };
+        r.write("/proc/4242/status", &format!("Name:\tsh\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"));
+        assert_eq!(b.call_as(":1.7", "KeepFiles", &("old", "me")).unwrap_err().name().rsplit('.').next().unwrap(), "Invalid");
     }
 }

@@ -304,7 +304,7 @@ impl Install {
             j.cancelled = true;
             return true;
         }
-        let Some(j) = jobs.running.as_mut().filter(|j| mine(&j)) else { return false };
+        let Some(j) = jobs.running.as_mut().filter(|j| mine(j)) else { return false };
         let asking = j.questions.clone().filter(|q| q.waiting());
         if j.phase == "install" {
             // Cancel on a question = no answer, so the package keeps its default.

@@ -80,6 +80,7 @@ pub fn key_table() -> KeyTable {
     t.insert("hotkeys", KeySpec::bool(true, "grab the global hotkeys"));
     t.insert("key_repeat_delay", KeySpec::int(0, 0, 5000, "ms before a held key repeats, e.g. 250; 0 = leave as it is"));
     t.insert("key_repeat_rate", KeySpec::int(0, 0, 250, "repeats per second of a held key, e.g. 40; 0 = leave as it is"));
+    t.insert("numlock", KeySpec::word("auto", &["auto", "on", "off"], "Num Lock at sign-in and reload; auto = leave as it is"));
     inputprefs::add_keys(&mut t);
     crate::accessx::add_keys(&mut t);
     t.insert("import_legacy_hotkeys", KeySpec::bool(true, "import old shortcuts once when hotkeys.json is missing"));
@@ -188,6 +189,14 @@ impl SessionConfig {
         KeyRepeat { delay: of("key_repeat_delay"), rate: of("key_repeat_rate") }
     }
 
+    pub fn numlock(&self) -> Option<bool> {
+        match self.text("numlock") {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        }
+    }
+
     pub fn millis(&self, key: &str) -> std::time::Duration {
         std::time::Duration::from_millis(self.int(key).max(0) as u64)
     }
@@ -220,12 +229,14 @@ mod tests {
         assert_eq!(empty.text("cursor_theme"), "NFUA-Cursors");
         assert!(empty.flag("animations"));
         assert_eq!(empty.int("restart_limit"), 8);
+        assert_eq!(empty.numlock(), None);
         assert!(empty.services.is_empty());
         assert!(!empty.key_repeat().is_set(), "untouched unless asked for");
 
         let raw = json!({
             "animations": false,
             "cursor_size": 48,
+            "numlock": "on",
             "xft_rgba": "nonsense",
             "services": [
                 {"name": "nfua-osd", "enabled": false},
@@ -237,6 +248,7 @@ mod tests {
         let cfg = SessionConfig::from_map(raw.as_object().unwrap());
         assert!(!cfg.flag("animations"));
         assert_eq!(cfg.int("cursor_size"), 48);
+        assert_eq!(cfg.numlock(), Some(true));
         assert_eq!(cfg.text("xft_rgba"), "none");
         assert_eq!(cfg.services.len(), 2);
         assert!(!cfg.services[0].enabled);

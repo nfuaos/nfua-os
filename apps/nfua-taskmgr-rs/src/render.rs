@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::modern_ui::mix_rgb;
@@ -134,6 +135,7 @@ pub enum HitTarget {
     UserProcRow { pid: u32 },
     FewerRow(u32),
     PerfSidebar { item: PerfItem, id: String, idx: usize },
+    PerfSidebarBg,
     PerfGraphArea,
     GpuSlotCaption(usize),
     GpuSlotGraph(usize),
@@ -368,6 +370,7 @@ fn draw_user_icon(surf: &mut ShmSurface, x: i32, y: i32, sz: i32, col: Rgb) {
 }
 
 /// Draw real app icon via `IconLoader`, gear icon for `:service` / `Service Host:`, or C++ blue-header mini-window fallback!
+#[allow(clippy::too_many_arguments)]
 fn draw_item_icon(
     surf: &mut ShmSurface,
     icons: &mut IconLoader,
@@ -395,15 +398,16 @@ fn ellipsize(text: &mut TextEngine, s: &str, max_w: i32, pt: f32, scale: f32, ro
     if text.measure_width(s, pt, scale, role) <= max_w {
         return s.to_string();
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len().min(64) + 3);
     for ch in s.chars() {
-        let mut cand = out.clone();
-        cand.push(ch);
-        cand.push_str("...");
-        if text.measure_width(&cand, pt, scale, role) > max_w {
+        let prev = out.len();
+        out.push(ch);
+        out.push_str("...");
+        if text.measure_width(&out, pt, scale, role) > max_w {
+            out.truncate(prev);
             break;
         }
-        out.push(ch);
+        out.truncate(prev + ch.len_utf8());
     }
     out.push_str("...");
     out
@@ -624,6 +628,7 @@ pub fn scroll_offset_for_drag(pointer: i32, grab_off: i32, track_start: i32, tra
     (frac * max_offset as f64).round() as i64
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_hscrollbar(
     surf: &mut ShmSurface,
     x: i32,
@@ -923,20 +928,8 @@ fn draw_scrollbar(
     }
 }
 
-pub fn render_frame(
-    surf: &mut ShmSurface,
-    text: &mut TextEngine,
-    icons: &mut IconLoader,
-    tel: &Telemetry,
-    cfg: &TaskMgrConfig,
-    ui: &mut UiState,
-    scale: f32,
-) -> Vec<HitRect> {
-    let pal = TmPalette::current(cfg.effective_light());
-    render_frame_with(surf, text, icons, tel, cfg, ui, &pal, scale)
-}
-
-/// [`render_frame`] with an explicit palette (Classic or Modern).
+/// Test helper: [`render_frame_into`] returning a newly allocated `Vec<HitRect>`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_frame_with(
     surf: &mut ShmSurface,
@@ -948,19 +941,37 @@ pub fn render_frame_with(
     pal: &TmPalette,
     scale: f32,
 ) -> Vec<HitRect> {
+    let mut hits: Vec<HitRect> = Vec::with_capacity(128);
+    render_frame_into(surf, text, icons, tel, cfg, ui, pal, scale, &mut hits);
+    hits
+}
+
+/// [`render_frame_with`] reusing a caller-provided hit-rect buffer (zero per-frame Vec allocation).
+#[allow(clippy::too_many_arguments)]
+pub fn render_frame_into(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    icons: &mut IconLoader,
+    tel: &Telemetry,
+    cfg: &TaskMgrConfig,
+    ui: &mut UiState,
+    pal: &TmPalette,
+    scale: f32,
+    hits: &mut Vec<HitRect>,
+) {
     let pal = *pal;
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let pw = surf.width() as i32;
     let ph = surf.height() as i32;
-    let mut hits: Vec<HitRect> = Vec::with_capacity(128);
+    hits.clear();
 
     surf.fill_rect(0, 0, pw, ph, pal.bg);
 
     // Performance Summary View (`summary_mode == 1`: sidebar cards only) OR
     // Graph Summary View (`summary_mode == 2`: active live graph only, hiding chrome/sidebar/stats!)
     if !ui.fewer && ui.tab == MainTab::Performance && ui.summary_mode != 0 {
-        render_performance(surf, text, tel, cfg, ui, &pal, 0, ph, scale, &mut hits);
-        return hits;
+        render_performance(surf, text, tel, cfg, ui, &pal, 0, ph, scale, hits);
+        return;
     }
 
     // -----------------------------------------------------------------
@@ -977,7 +988,8 @@ pub fn render_frame_with(
     }
     let (ma, _, mlh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
     let mut mx = s(4);
-    for (idx, lbl) in ["File", "Options", "View"].iter().enumerate() {
+    for (idx, key) in ["File", "Options", "View"].iter().enumerate() {
+        let lbl = i18n::tr(key);
         let tw = text.measure_width(lbl, 9.0, scale * PT_TO_PX, FontRole::UiRegular);
         let mw = tw + s(16);
         let hov = ui.active_top_menu == Some(idx)
@@ -1024,12 +1036,13 @@ pub fn render_frame_with(
             } else {
                 draw_generic_app_icon(surf, s(10), y + (row_h - s(16)) / 2, s(16), &pal);
             }
-            surf.draw_text(text, s(34), y + (row_h - rlh) / 2 + ra, pw - s(16), &g.display_name, 9.5, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+            let disp = i18n::tr_dyn(&g.display_name);
+            surf.draw_text(text, s(34), y + (row_h - rlh) / 2 + ra, pw - s(16), &disp, 9.5, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
             hits.push(HitRect { x: 0, y, w: pw, h: row_h, target: HitTarget::FewerRow(pid) });
             y += row_h;
         }
-        render_footer(surf, text, &pal, cfg, ui, pw, ph, foot_h, scale, &mut hits);
-        return hits;
+        render_footer(surf, text, &pal, cfg, ui, pw, ph, foot_h, scale, hits);
+        return;
     }
 
     // -----------------------------------------------------------------
@@ -1052,7 +1065,7 @@ pub fn render_frame_with(
     ];
     let tab_widths: Vec<i32> = TAB_NAMES
         .iter()
-        .map(|lbl| text.measure_width(lbl, 9.0, scale * PT_TO_PX, FontRole::UiRegular) + s(20))
+        .map(|lbl| text.measure_width(i18n::tr(lbl), 9.0, scale * PT_TO_PX, FontRole::UiRegular) + s(20))
         .collect();
     let total_tabs_w: i32 = tab_widths.iter().sum::<i32>() + s(4);
 
@@ -1076,7 +1089,7 @@ pub fn render_frame_with(
 
     let mut tx = s(2);
     for (idx, t) in all_tabs.into_iter().enumerate().skip(ui.tab_scroll) {
-        let lbl = TAB_NAMES[idx];
+        let lbl = i18n::tr(TAB_NAMES[idx]);
         let tw = tab_widths[idx];
         if tx >= tabs_clip_right {
             break;
@@ -1158,7 +1171,11 @@ pub fn render_frame_with(
         let sx = pw - search_w - s(6);
         let sy = tab_y + s(2);
         let sh = tab_h - s(4);
-        let txt = if ui.search_text.is_empty() { "Search name or PID" } else { ui.search_text.as_str() };
+        let txt = if ui.search_text.is_empty() {
+            i18n::tr("Search name or PID")
+        } else {
+            ui.search_text.as_str()
+        };
         if pal.modern {
             // Rounded Titanium Neon pill input.
             let st = WidgetState {
@@ -1185,20 +1202,19 @@ pub fn render_frame_with(
     let body_y = tab_y + tab_h;
     let body_h = (ph - body_y - foot_h).max(1);
     match ui.tab {
-        MainTab::Processes => render_processes(surf, text, icons, tel, cfg, ui, &pal, body_y, body_h, scale, &mut hits),
-        MainTab::Performance => render_performance(surf, text, tel, cfg, ui, &pal, body_y, body_h, scale, &mut hits),
-        MainTab::AppHistory => render_app_history(surf, text, icons, tel, ui, &pal, body_y, body_h, scale, &mut hits),
-        MainTab::Startup => render_startup(surf, text, icons, tel, ui, &pal, body_y, body_h, scale, &mut hits),
-        MainTab::Users => render_users(surf, text, icons, tel, cfg, ui, &pal, body_y, body_h, scale, &mut hits),
-        MainTab::Details => render_details(surf, text, icons, tel, ui, &pal, body_y, body_h, scale, &mut hits),
-        MainTab::Services => render_services(surf, text, tel, ui, &pal, body_y, body_h, scale, &mut hits),
+        MainTab::Processes => render_processes(surf, text, icons, tel, cfg, ui, &pal, body_y, body_h, scale, hits),
+        MainTab::Performance => render_performance(surf, text, tel, cfg, ui, &pal, body_y, body_h, scale, hits),
+        MainTab::AppHistory => render_app_history(surf, text, icons, tel, ui, &pal, body_y, body_h, scale, hits),
+        MainTab::Startup => render_startup(surf, text, icons, tel, ui, &pal, body_y, body_h, scale, hits),
+        MainTab::Users => render_users(surf, text, icons, tel, cfg, ui, &pal, body_y, body_h, scale, hits),
+        MainTab::Details => render_details(surf, text, icons, tel, ui, &pal, body_y, body_h, scale, hits),
+        MainTab::Services => render_services(surf, text, tel, ui, &pal, body_y, body_h, scale, hits),
     }
 
     // -----------------------------------------------------------------
     // 4. Bottom Footer
     // -----------------------------------------------------------------
-    render_footer(surf, text, &pal, cfg, ui, pw, ph, foot_h, scale, &mut hits);
-    hits
+    render_footer(surf, text, &pal, cfg, ui, pw, ph, foot_h, scale, hits);
 }
 
 /// Sort quanta = the precision each column is shown with. Values that look
@@ -1284,19 +1300,19 @@ fn build_processes_flat<'a>(tel: &'a Telemetry, cfg: &TaskMgrConfig, ui: &UiStat
     if cfg.group_by_type {
         for (sec_idx, (title, sec, exp, list)) in [
             (
-                format!("Apps ({})", apps.len()),
+                format!("{} ({})", i18n::tr("Apps"), apps.len()),
                 ProcSection::Apps,
                 ui.apps_expanded,
                 &apps,
             ),
             (
-                format!("Background processes ({})", bgs.len()),
+                format!("{} ({})", i18n::tr("Background processes"), bgs.len()),
                 ProcSection::Background,
                 ui.bg_expanded,
                 &bgs,
             ),
             (
-                format!("System processes ({})", syss.len()),
+                format!("{} ({})", i18n::tr("System processes"), syss.len()),
                 ProcSection::System,
                 ui.sys_expanded,
                 &syss,
@@ -1401,17 +1417,18 @@ fn render_processes(
             .unwrap_or(0)
     );
 
-    let cols: [(i32, i32, &str, Option<&str>, bool, Option<SortCol>); 10] = [
-        (x_name, c_name, "Name", None, false, Some(SortCol::Name)),
-        (x_status, c_status, "Status", None, false, Some(SortCol::Status)),
-        (x_cpu, c_cpu, "CPU", Some(cpu_tot.as_str()), true, Some(SortCol::Cpu)),
-        (x_mem, c_mem, "Memory", Some(mem_tot.as_str()), true, Some(SortCol::Memory)),
-        (x_disk, c_disk, "Disk", Some(disk_tot.as_str()), true, Some(SortCol::Disk)),
-        (x_net, c_net, "Network", Some(net_tot.as_str()), true, Some(SortCol::Network)),
-        (x_gpu, c_gpu, "GPU", Some(gpu_tot.as_str()), true, Some(SortCol::Gpu)),
-        (x_geng, c_geng, "GPU engine", None, false, None),
-        (x_pwr, c_pwr, "Power usage", None, false, None),
-        (x_trd, c_trd, "Power usage trend", None, false, None),
+    type ProcColSpec<'a> = (i32, i32, &'a str, Option<&'a str>, bool, Option<SortCol>);
+    let cols: [ProcColSpec<'_>; 10] = [
+        (x_name, c_name, i18n::tr("Name"), None, false, Some(SortCol::Name)),
+        (x_status, c_status, i18n::tr("Status"), None, false, Some(SortCol::Status)),
+        (x_cpu, c_cpu, i18n::tr("CPU"), Some(cpu_tot.as_str()), true, Some(SortCol::Cpu)),
+        (x_mem, c_mem, i18n::tr("Memory"), Some(mem_tot.as_str()), true, Some(SortCol::Memory)),
+        (x_disk, c_disk, i18n::tr("Disk"), Some(disk_tot.as_str()), true, Some(SortCol::Disk)),
+        (x_net, c_net, i18n::tr("Network"), Some(net_tot.as_str()), true, Some(SortCol::Network)),
+        (x_gpu, c_gpu, i18n::tr("GPU"), Some(gpu_tot.as_str()), true, Some(SortCol::Gpu)),
+        (x_geng, c_geng, i18n::tr("GPU engine"), None, false, None),
+        (x_pwr, c_pwr, i18n::tr("Power usage"), None, false, None),
+        (x_trd, c_trd, i18n::tr("Power usage trend"), None, false, None),
     ];
 
     for (col_idx, (cx, cw, title, tot, right_align, sort_col)) in cols.iter().copied().enumerate() {
@@ -1627,10 +1644,11 @@ fn render_processes(
                 if ic_x + ic_sz > 0 && ic_x + ic_sz <= name_col_r {
                     draw_item_icon(surf, icons, &g.icon_key, &g.display_name, ic_x, ry + (row_h - ic_sz) / 2, ic_sz, pal);
                 }
+                let gname = i18n::tr_dyn(&g.display_name);
                 let lbl = if g.children.len() > 1 {
-                    format!("{} ({})", g.display_name, g.children.len())
+                    format!("{gname} ({})", g.children.len())
                 } else {
-                    g.display_name.clone()
+                    gname.into_owned()
                 };
                 draw_cell_text_left(
                     surf,
@@ -1653,8 +1671,8 @@ fn render_processes(
                     (x_disk, c_disk, g.disk_bps / (60.0 * 1024.0 * 1024.0), format!("{:.1} MB/s", g.disk_bps / (1024.0 * 1024.0)), true),
                     (x_net, c_net, g.net_bps / (6.0 * 1024.0 * 1024.0), fmt_net_col(g.net_bps, cfg.net_unit), true),
                     (x_gpu, c_gpu, g.gpu_pct as f64 / 70.0, format!("{}%", g.gpu_pct.round() as u32), true),
-                    (x_pwr, c_pwr, power_heat(g.power_score), fmt_power_label(g.power_score).into(), false),
-                    (x_trd, c_trd, power_heat(g.power_score), fmt_power_label(g.power_score).into(), false),
+                    (x_pwr, c_pwr, power_heat(g.power_score), i18n::tr(fmt_power_label(g.power_score)).into(), false),
+                    (x_trd, c_trd, power_heat(g.power_score), i18n::tr(fmt_power_label(g.power_score)).into(), false),
                 ];
                 // GPU engine column (0 heat base)
                 let ge_bg = pal.heat_mod(pal.heat(0.0), sel, hov);
@@ -1662,6 +1680,7 @@ fn render_processes(
                     surf.fill_rect(gx, ry, gw, (rh - 1).max(1), ge_bg);
                 }
                 if !g.gpu_engine.is_empty() {
+                    let ge_disp = i18n::tr_dyn(&g.gpu_engine);
                     draw_cell_text_left(
                         surf,
                         text,
@@ -1669,7 +1688,7 @@ fn render_processes(
                         base_y,
                         x_pwr - s(4),
                         table_w,
-                        &g.gpu_engine,
+                        &ge_disp,
                         9.0,
                         scale * PT_TO_PX,
                         FontRole::UiRegular,
@@ -1767,8 +1786,8 @@ fn render_processes(
                     (x_disk, c_disk, c.disk_bps / (60.0 * 1024.0 * 1024.0), format!("{:.1} MB/s", c.disk_bps / (1024.0 * 1024.0)), true),
                     (x_net, c_net, 0.0, "0.0 Mbps".into(), true),
                     (x_gpu, c_gpu, c.gpu_pct as f64 / 70.0, format!("{}%", c.gpu_pct.round() as u32), true),
-                    (x_pwr, c_pwr, power_heat(c.power_score), fmt_power_label(c.power_score).into(), false),
-                    (x_trd, c_trd, power_heat(c.power_score), fmt_power_label(c.power_score).into(), false),
+                    (x_pwr, c_pwr, power_heat(c.power_score), i18n::tr(fmt_power_label(c.power_score)).into(), false),
+                    (x_trd, c_trd, power_heat(c.power_score), i18n::tr(fmt_power_label(c.power_score)).into(), false),
                 ] {
                     if cw <= 1 {
                         continue;
@@ -2013,7 +2032,9 @@ fn draw_gpu_graphs_area(
                          w: i32,
                          gh: i32| {
         let mid = slots.get(slot_idx).map(|s| s.as_str()).unwrap_or("3d");
-        let (caption, top_right, max_v, data) = tel.gpu_metric_series(gi, mid, span);
+        let (raw_caption, raw_top_right, max_v, data) = tel.gpu_metric_series(gi, mid, span);
+        let caption = i18n::tr(raw_caption);
+        let top_right = i18n::tr_dyn(&raw_top_right);
         let right_w = text.measure_width(&top_right, 8.6, scale * PT_TO_PX, FontRole::UiRegular);
         let cap_max_w = (w - right_w - s(22)).max(s(40));
         let cap_ell = ellipsize(text, caption, cap_max_w, 8.6, scale * PT_TO_PX, FontRole::UiRegular);
@@ -2185,7 +2206,7 @@ fn render_performance(
     cards.push(SideCard {
         id: "cpu".into(),
         item: PerfItem::Cpu,
-        title: "CPU".into(),
+        title: i18n::tr("CPU").into(),
         compact_line: cpu_sub.clone(),
         line1: cpu_sub,
         line2: String::new(),
@@ -2203,7 +2224,7 @@ fn render_performance(
     cards.push(SideCard {
         id: "mem".into(),
         item: PerfItem::Memory,
-        title: "Memory".into(),
+        title: i18n::tr("Memory").into(),
         compact_line: mem_sub.clone(),
         line1: mem_sub,
         line2: String::new(),
@@ -2219,17 +2240,15 @@ fn render_performance(
         let (_, _, gmax, gdata) = tel.gpu_metric_series(gi, &gpu_slots[0], span);
         let util_max = g.util_3d.max(g.util_enc).max(g.util_dec);
         let g2 = if g.asleep {
-            "Powered down".into()
+            i18n::tr("Powered down").into()
         } else {
             let mut l = if g.is_nvml || (g.has & GPU_HAS_ENGINES) != 0 {
                 format!("{}%", util_max.round() as u32)
             } else {
                 "—".into()
             };
-            if g.is_nvml || (g.has & GPU_HAS_TEMP) != 0 {
-                if g.temp_c > 0 {
-                    l.push_str(&format!(" ({} °C)", g.temp_c));
-                }
+            if (g.is_nvml || (g.has & GPU_HAS_TEMP) != 0) && g.temp_c > 0 {
+                l.push_str(&format!(" ({} °C)", g.temp_c));
             }
             if (g.is_nvml || (g.has & GPU_HAS_POWER) != 0) && g.power_w > 0.5 {
                 l.push_str(&format!("  {} W", g.power_w.round() as i32));
@@ -2239,7 +2258,7 @@ fn render_performance(
         cards.push(SideCard {
             id: g.id.clone(),
             item: PerfItem::Gpu(gi),
-            title: format!("GPU {gi}"),
+            title: format!("{} {gi}", i18n::tr("GPU")),
             compact_line: g.name.clone(),
             line1: g.name.clone(),
             line2: g2,
@@ -2256,7 +2275,7 @@ fn render_performance(
         cards.push(SideCard {
             id: format!("net:{}", n.iface),
             item: PerfItem::Net(i),
-            title: n.label.clone(),
+            title: i18n::tr_dyn(&n.label).into_owned(),
             compact_line: format!("S: {s_str} R: {r_str}"),
             line1: format!("S: {s_str}"),
             line2: format!("R: {r_str}"),
@@ -2267,12 +2286,13 @@ fn render_performance(
         });
     }
     for (i, d) in tel.disks.iter().enumerate() {
+        let kind_disp = i18n::tr_dyn(&d.kind).into_owned();
         cards.push(SideCard {
             id: format!("disk:{}", d.dev),
             item: PerfItem::Disk(i),
             title: d.label.clone(),
-            compact_line: d.kind.clone(),
-            line1: d.kind.clone(),
+            compact_line: kind_disp.clone(),
+            line1: kind_disp,
             line2: format!("{}%", d.active_pct.round() as u32),
             col: pal.disk,
             data: d.history.slice_last(span),
@@ -2308,6 +2328,16 @@ fn render_performance(
     ui.perf_card_h = card_h;
     ui.perf_total_cards = cards.len();
     ui.perf_vis_cards = vis_cards;
+
+    // Cover the entire sidebar pane so double-clicking or right-clicking empty space
+    // below the last card toggles Summary view / opens the sidebar context menu.
+    hits.push(HitRect {
+        x: 0,
+        y: body_y,
+        w: side_w,
+        h: body_h,
+        target: HitTarget::PerfSidebarBg,
+    });
 
     let (ca, _, clh) = text.line_metrics(12.0, scale * PT_TO_PX, FontRole::UiRegular);
     let (sa, _, slh) = text.line_metrics(8.8, scale * PT_TO_PX, FontRole::UiRegular);
@@ -2411,7 +2441,8 @@ fn render_performance(
     let (big_a, _, _) = text.line_metrics(PT_BIG, scale * PT_TO_PX, FontRole::UiRegular);
     let (lbl_a, _, _) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
 
-    let span_label = if span < 120 { format!("{span} seconds") } else { format!("{} minutes", span / 60) };
+    let span_raw = if span < 120 { format!("{span} seconds") } else { format!("{} minutes", span / 60) };
+    let span_label = i18n::tr_dyn(&span_raw).into_owned();
     let chart_h = if stacked_stats {
         (body_h - s(350)).clamp(s(130), s(280))
     } else {
@@ -2420,15 +2451,15 @@ fn render_performance(
 
     match active_sel {
         PerfItem::Cpu => {
-            surf.draw_text(text, rx, y + h_a, rx + s(100), "CPU", 18.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+            surf.draw_text(text, rx, y + h_a, rx + s(160), i18n::tr("CPU"), 18.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
             let mdl_avail = (rw - s(70)).max(s(60));
             let mdl_ell = ellipsize(text, &tel.cpu_meta.model, mdl_avail, 10.5, scale * PT_TO_PX, FontRole::UiRegular);
             draw_text_right(surf, text, rx + rw, y + s(7) + m_a, rx + s(68), &mdl_ell, 10.5, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
             y += s(34);
             let top_cap = if cfg.cpu_per_core {
-                format!("% Utilization over {span_label}")
+                format!("{} ({span_label})", i18n::tr("% Utilization"))
             } else {
-                "% Utilization".into()
+                i18n::tr("% Utilization").into()
             };
             surf.draw_text(text, rx, y + cap_a, rx + rw - s(48), &top_cap, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
             draw_text_right(surf, text, rx + rw, y + cap_a, rx + s(140), "100%", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
@@ -2444,30 +2475,51 @@ fn render_performance(
             }
 
             // Big metrics (Uniform PT_BIG = 15.0pt!)
-            let big_right = if stacked_stats { rx + rw } else { rx + s(212) };
-            let spd_x = rx + if stacked_stats { s(112).min(rw / 2) } else { s(74) };
-            surf.draw_text(text, rx, y + lbl_a, spd_x, "Utilization", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+            let l_util = i18n::tr("Utilization");
+            let l_spd = i18n::tr("Speed");
+            let l_procs = i18n::tr("Processes");
+            let l_thr = i18n::tr("Threads");
+            let l_hdl = i18n::tr("Handles");
+            let l_up = i18n::tr("Up time");
+            let mut meas_s = |s_str: &str| text.measure_width(s_str, 8.8, scale * PT_TO_PX, FontRole::UiRegular);
+            let w_util = meas_s(l_util);
+            let w_spd = meas_s(l_spd);
+            let w_procs = meas_s(l_procs);
+            let w_thr = meas_s(l_thr);
+            let w_hdl = meas_s(l_hdl);
+            let spd_dx = s(74).max(w_util + s(12));
+            let thr_dx = s(72).max(w_procs + s(12));
+            let hdl_dx = (thr_dx + s(62)).max(thr_dx + w_thr + s(12));
+            let left_block_w = s(212)
+                .max(spd_dx + w_spd.max(s(88)) + s(12))
+                .max(hdl_dx + w_hdl.max(s(60)) + s(12));
+            let big_right = if stacked_stats { rx + rw } else { rx + left_block_w };
+            let spd_x = rx + if stacked_stats { s(112).max(w_util + s(12)).min(rw / 2) } else { spd_dx };
+            surf.draw_text(text, rx, y + lbl_a, spd_x, l_util, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
             surf.draw_text(text, rx, y + s(16) + big_a, spd_x, &format!("{}%", tel.cpu_pct.round() as u32), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-            surf.draw_text(text, spd_x, y + lbl_a, big_right, "Speed", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+            surf.draw_text(text, spd_x, y + lbl_a, big_right, l_spd, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
             surf.draw_text(text, spd_x, y + s(16) + big_a, big_right, &format!("{:.2} GHz", tel.cpu_ghz), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
 
             let y2 = y + s(46);
-            let thr_x = rx + if stacked_stats { s(112).min(rw / 2) } else { s(72) };
-            let hdl_x = rx + if stacked_stats { s(166).min((rw * 72) / 100) } else { s(134) };
-            surf.draw_text(text, rx, y2 + lbl_a, thr_x, "Processes", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+            let thr_x = rx + if stacked_stats { s(112).max(w_procs + s(10)).min(rw / 2) } else { thr_dx };
+            let hdl_x = rx + if stacked_stats { s(166).max(thr_x - rx + w_thr + s(10)).min((rw * 72) / 100) } else { hdl_dx };
+            surf.draw_text(text, rx, y2 + lbl_a, thr_x, l_procs, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
             surf.draw_text(text, rx, y2 + s(16) + big_a, thr_x, &tel.proc_count.to_string(), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-            surf.draw_text(text, thr_x, y2 + lbl_a, hdl_x, "Threads", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+            surf.draw_text(text, thr_x, y2 + lbl_a, hdl_x, l_thr, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
             surf.draw_text(text, thr_x, y2 + s(16) + big_a, hdl_x, &tel.thread_count.to_string(), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-            surf.draw_text(text, hdl_x, y2 + lbl_a, big_right, "Handles", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+            surf.draw_text(text, hdl_x, y2 + lbl_a, big_right, l_hdl, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
             surf.draw_text(text, hdl_x, y2 + s(16) + big_a, big_right, &tel.handle_count.to_string(), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
 
             let y3 = y + s(92);
-            surf.draw_text(text, rx, y3 + lbl_a, big_right, "Up time", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+            surf.draw_text(text, rx, y3 + lbl_a, big_right, l_up, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
             surf.draw_text(text, rx, y3 + s(16) + big_a, big_right, &fmt_uptime(tel.uptime_secs), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
 
             // Specs table (with hybrid P/E core summary & P/E clocks when hybrid!)
-            let (spec_x, spec_y0) = if stacked_stats { (rx, y3 + s(48)) } else { (rx + s(224), y) };
-            let spec_val = spec_x + s(112);
+            let (spec_x, spec_y0) = if stacked_stats {
+                (rx, y3 + s(48))
+            } else {
+                (rx + (left_block_w + s(12)).max(s(224)), y)
+            };
             let cores_str = if tel.cpu_meta.is_hybrid {
                 format!(
                     "{} ({} P-cores, {} E-cores)",
@@ -2477,21 +2529,27 @@ fn render_performance(
                 tel.cpu_meta.cores.to_string()
             };
             let mut specs: Vec<(&str, String)> = vec![
-                ("Base speed:", format!("{:.2} GHz", tel.cpu_meta.base_ghz)),
-                ("Sockets:", tel.cpu_meta.sockets.to_string()),
-                ("Cores:", cores_str),
-                ("Logical processors:", tel.cpu_meta.logical.to_string()),
+                (i18n::tr("Base speed:"), format!("{:.2} GHz", tel.cpu_meta.base_ghz)),
+                (i18n::tr("Sockets:"), tel.cpu_meta.sockets.to_string()),
+                (i18n::tr("Cores:"), cores_str),
+                (i18n::tr("Logical processors:"), tel.cpu_meta.logical.to_string()),
             ];
             if tel.cpu_meta.is_hybrid && tel.cpu_p_ghz > 0.0 && tel.cpu_e_ghz > 0.0 {
                 specs.push((
-                    "P / E clocks:",
+                    i18n::tr("P / E clocks:"),
                     format!("{:.2} / {:.2} GHz", tel.cpu_p_ghz, tel.cpu_e_ghz),
                 ));
             }
-            specs.push(("Virtualization:", tel.cpu_meta.virtualization.clone()));
-            specs.push(("L1 cache:", tel.cpu_meta.l1_cache.clone()));
-            specs.push(("L2 cache:", tel.cpu_meta.l2_cache.clone()));
-            specs.push(("L3 cache:", tel.cpu_meta.l3_cache.clone()));
+            specs.push((i18n::tr("Virtualization:"), i18n::tr_dyn(&tel.cpu_meta.virtualization).into_owned()));
+            specs.push((i18n::tr("L1 cache:"), tel.cpu_meta.l1_cache.clone()));
+            specs.push((i18n::tr("L2 cache:"), tel.cpu_meta.l2_cache.clone()));
+            specs.push((i18n::tr("L3 cache:"), tel.cpu_meta.l3_cache.clone()));
+            let max_spec_kw = specs
+                .iter()
+                .map(|(k, _)| text.measure_width(k, 9.0, scale * PT_TO_PX, FontRole::UiRegular))
+                .max()
+                .unwrap_or(0);
+            let spec_val = spec_x + s(112).max(max_spec_kw + s(8));
             for (i, (k, v)) in specs.iter().enumerate() {
                 let sy = spec_y0 + (i as i32) * s(18);
                 if sy + s(14) > body_y + body_h { break; }
@@ -2502,45 +2560,102 @@ fn render_performance(
         }
         PerfItem::Memory => {
             let tot_gb = tel.mem_total_kb as f64 / (1024.0 * 1024.0);
-            surf.draw_text(text, rx, y + h_a, rx + s(200), "Memory", 18.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+            surf.draw_text(text, rx, y + h_a, rx + s(240), i18n::tr("Memory"), 18.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
             draw_text_right(surf, text, rx + rw, y + s(7) + m_a, rx + s(120), &format!("{tot_gb:.1} GB"), 10.5, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
             y += s(34);
-            surf.draw_text(text, rx, y + cap_a, rx + s(200), "Memory usage", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+            surf.draw_text(text, rx, y + cap_a, rx + s(240), i18n::tr("Memory usage"), 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
             draw_text_right(surf, text, rx + rw, y + cap_a, rx + s(200), &format!("{tot_gb:.1} GB"), 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
             y += s(16);
 
             let mut detail_pairs: Vec<(&str, String)> = Vec::with_capacity(5);
             if !tel.dmi_speed.is_empty() {
-                detail_pairs.push(("Speed:", tel.dmi_speed.clone()));
+                detail_pairs.push((i18n::tr("Speed:"), tel.dmi_speed.clone()));
             }
             if !tel.dmi_slots.is_empty() {
-                detail_pairs.push(("Slots used:", tel.dmi_slots.clone()));
+                detail_pairs.push((i18n::tr("Slots used:"), tel.dmi_slots.clone()));
             }
             if !tel.dmi_form.is_empty() {
-                detail_pairs.push(("Form factor:", tel.dmi_form.clone()));
+                detail_pairs.push((i18n::tr("Form factor:"), tel.dmi_form.clone()));
             }
             let zram_str = if tel.zram_orig_kb > 0 {
                 format!(
-                    "{} stored in {}",
+                    "{} -> {}",
                     fmt_bytes(tel.zram_orig_kb as f64 * 1024.0, 1),
                     fmt_bytes(tel.zram_used_kb as f64 * 1024.0, 1)
                 )
             } else {
-                "Nothing".into()
+                i18n::tr("Nothing").into()
             };
-            detail_pairs.push(("Compressed (zram):", zram_str));
+            detail_pairs.push((i18n::tr("Compressed (zram):"), zram_str));
             let swap_str = if tel.swap_total_kb > 0 {
                 format!(
-                    "{} of {}",
+                    "{} / {}",
                     fmt_bytes(tel.swap_used_kb as f64 * 1024.0, 1),
                     fmt_bytes(tel.swap_total_kb as f64 * 1024.0, 1)
                 )
             } else {
-                "None".into()
+                i18n::tr("None").into()
             };
-            detail_pairs.push(("Swap in use:", swap_str));
+            detail_pairs.push((i18n::tr("Swap in use:"), swap_str));
 
-            let mem_side_by_side = rw >= s(640);
+            let in_use_kb_v = tel.mem_composition_kb().0;
+            let in_use_gb = in_use_kb_v as f64 / (1024.0 * 1024.0);
+            let zram_badge = if tel.zram_used_kb >= 1024 * 1024 {
+                format!("{:.1} GB", tel.zram_used_kb as f64 / (1024.0 * 1024.0))
+            } else {
+                format!("{:.0} MB", tel.zram_used_kb as f64 / 1024.0)
+            };
+            let avail_gb = tel.mem_avail_kb as f64 / (1024.0 * 1024.0);
+            let cache_gb = tel.mem_cached_kb as f64 / (1024.0 * 1024.0);
+            let comm_gb = tel.mem_committed_kb as f64 / (1024.0 * 1024.0);
+            let clim_gb = tel.mem_commit_limit_kb as f64 / (1024.0 * 1024.0);
+            let paged_str = if tel.mem_sreclaim_kb >= 1024 * 1024 {
+                format!("{:.1} GB", tel.mem_sreclaim_kb as f64 / (1024.0 * 1024.0))
+            } else {
+                format!("{:.0} MB", tel.mem_sreclaim_kb as f64 / 1024.0)
+            };
+            let nonpaged_str = if tel.mem_sunreclaim_kb >= 1024 * 1024 {
+                format!("{:.1} GB", tel.mem_sunreclaim_kb as f64 / (1024.0 * 1024.0))
+            } else {
+                format!("{:.0} MB", tel.mem_sunreclaim_kb as f64 / 1024.0)
+            };
+            let mem_grid = [
+                (i18n::tr("In use (Compressed)"), format!("{in_use_gb:.1} GB ({zram_badge})")),
+                (i18n::tr("Available"), format!("{avail_gb:.1} GB")),
+                (i18n::tr("Committed"), format!("{comm_gb:.1}/{clim_gb:.1} GB")),
+                (i18n::tr("Cached"), format!("{cache_gb:.1} GB")),
+                (i18n::tr("Paged pool"), paged_str),
+                (i18n::tr("Non-paged pool"), nonpaged_str),
+            ];
+            let mcol1_w = mem_grid
+                .iter()
+                .step_by(2)
+                .map(|(k, v)| {
+                    text.measure_width(k, 8.8, scale * PT_TO_PX, FontRole::UiRegular)
+                        .max(text.measure_width(v, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular))
+                })
+                .max()
+                .unwrap_or(0);
+            let mcol2_w = mem_grid
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .map(|(k, v)| {
+                    text.measure_width(k, 8.8, scale * PT_TO_PX, FontRole::UiRegular)
+                        .max(text.measure_width(v, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular))
+                })
+                .max()
+                .unwrap_or(0);
+            let max_pair_kw = detail_pairs
+                .iter()
+                .map(|(k, _)| text.measure_width(k, 9.0, scale * PT_TO_PX, FontRole::UiRegular))
+                .max()
+                .unwrap_or(0);
+            let sbs_col2_dx = s(172).max(mcol1_w + s(12));
+            let sbs_pairs_dx = s(330).max(sbs_col2_dx + s(148).max(mcol2_w + s(12)));
+            let sbs_pair_val_dx = s(126).max(max_pair_kw + s(10));
+            let mem_side_by_side = rw >= s(640).max(sbs_pairs_dx + sbs_pair_val_dx + s(80));
+
             let bar_h = s(34);
             let stats_h = if mem_side_by_side {
                 s(146)
@@ -2558,7 +2673,7 @@ fn render_performance(
             draw_text_right(surf, text, rx + rw, y + cap_a, rx + rw - s(40), "0", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
             y += s(20);
 
-            surf.draw_text(text, rx, y + cap_a, rx + s(220), "Memory composition", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+            surf.draw_text(text, rx, y + cap_a, rx + s(260), i18n::tr("Memory composition"), 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
             y += s(18);
             surf.fill_rect(rx, y, rw, bar_h, pal.graph_bg);
             let (in_use_kb, mod_kb, standby_kb, free_kb) = tel.mem_composition_kb();
@@ -2590,55 +2705,33 @@ fn render_performance(
             pal.frame_box(surf, rx, y, rw, bar_h, 1, pal.mem, scale);
             y += bar_h + s(14);
 
-            let in_use_gb = in_use_kb as f64 / (1024.0 * 1024.0);
-            let zram_badge = if tel.zram_used_kb >= 1024 * 1024 {
-                format!("{:.1} GB", tel.zram_used_kb as f64 / (1024.0 * 1024.0))
-            } else {
-                format!("{:.0} MB", tel.zram_used_kb as f64 / 1024.0)
-            };
-            let avail_gb = tel.mem_avail_kb as f64 / (1024.0 * 1024.0);
-            let cache_gb = tel.mem_cached_kb as f64 / (1024.0 * 1024.0);
-            let comm_gb = tel.mem_committed_kb as f64 / (1024.0 * 1024.0);
-            let clim_gb = tel.mem_commit_limit_kb as f64 / (1024.0 * 1024.0);
-            let paged_str = if tel.mem_sreclaim_kb >= 1024 * 1024 {
-                format!("{:.1} GB", tel.mem_sreclaim_kb as f64 / (1024.0 * 1024.0))
-            } else {
-                format!("{:.0} MB", tel.mem_sreclaim_kb as f64 / 1024.0)
-            };
-            let nonpaged_str = if tel.mem_sunreclaim_kb >= 1024 * 1024 {
-                format!("{:.1} GB", tel.mem_sunreclaim_kb as f64 / (1024.0 * 1024.0))
-            } else {
-                format!("{:.0} MB", tel.mem_sunreclaim_kb as f64 / 1024.0)
-            };
-
-            let mem_grid = [
-                ("In use (Compressed)", format!("{in_use_gb:.1} GB ({zram_badge})")),
-                ("Available", format!("{avail_gb:.1} GB")),
-                ("Committed", format!("{comm_gb:.1}/{clim_gb:.1} GB")),
-                ("Cached", format!("{cache_gb:.1} GB")),
-                ("Paged pool", paged_str),
-                ("Non-paged pool", nonpaged_str),
-            ];
-            let col2_dx = if mem_side_by_side { s(172) } else { (rw / 2).clamp(s(170), s(240)) };
+            let col2_dx = if mem_side_by_side { sbs_col2_dx } else { (rw / 2).max(mcol1_w + s(8)).clamp(s(170), s(260)) };
             let row_step = s(46);
             for (idx, (k, v)) in mem_grid.iter().enumerate() {
                 let cx = rx + ((idx % 2) as i32) * col2_dx;
                 let cy = y + ((idx / 2) as i32) * row_step;
-                let max_x = if idx % 2 == 0 { rx + col2_dx - s(6) } else if mem_side_by_side { rx + s(320) } else { rx + rw };
+                let max_x = if idx % 2 == 0 {
+                    rx + col2_dx - s(6)
+                } else if mem_side_by_side {
+                    rx + sbs_pairs_dx - s(6)
+                } else {
+                    rx + rw
+                };
                 surf.draw_text(text, cx, cy + lbl_a, max_x, k, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 surf.draw_text(text, cx, cy + s(16) + big_a, max_x, v, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
             }
 
             let (pair_x, pair_y0, pair_val_dx) = if mem_side_by_side {
-                (rx + s(330), y, s(126))
+                (rx + sbs_pairs_dx, y, sbs_pair_val_dx)
             } else {
-                (rx, y + row_step * 3 + s(6), col2_dx)
+                (rx, y + row_step * 3 + s(6), col2_dx.max(sbs_pair_val_dx))
             };
             for (i, (k, v)) in detail_pairs.iter().enumerate() {
                 let sy = pair_y0 + (i as i32) * s(19);
                 if sy + s(14) > body_y + body_h { break; }
                 surf.draw_text(text, pair_x, sy + lbl_a, pair_x + pair_val_dx - s(6), k, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                surf.draw_text(text, pair_x + pair_val_dx, sy + lbl_a, rx + rw, v, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                let v_ell = ellipsize(text, v, (rx + rw - (pair_x + pair_val_dx)).max(s(40)), 9.0, scale * PT_TO_PX, FontRole::UiRegular);
+                surf.draw_text(text, pair_x + pair_val_dx, sy + lbl_a, rx + rw, &v_ell, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
             }
         }
         PerfItem::Disk(di) => {
@@ -2648,7 +2741,17 @@ fn render_performance(
                 draw_text_right(surf, text, rx + rw, y + s(7) + m_a, rx + s(150), &mdl_ell, 10.5, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 y += s(34);
 
-                let disk_stacked = rw < s(480);
+                let l_act = i18n::tr("Active time");
+                let l_avg = i18n::tr("Average response time");
+                let l_rd = i18n::tr("Read speed");
+                let l_wr = i18n::tr("Write speed");
+                let mut meas_d = |s_str: &str| text.measure_width(s_str, 8.8, scale * PT_TO_PX, FontRole::UiRegular);
+                let col1_w = meas_d(l_act).max(meas_d(l_rd));
+                let col2_w = meas_d(l_avg).max(meas_d(l_wr));
+                let col_b_dx = s(118).max(col1_w + s(12));
+                let pairs_dx = s(266).max(col_b_dx + col2_w + s(14));
+
+                let disk_stacked = rw < s(480).max(pairs_dx + s(180));
                 let bottom_h = if disk_stacked { s(204) } else { s(108) };
                 let chrome_h = s(34 + 16 + 22 + 16 + 22 + 10);
                 let total_graph_h = (body_h - chrome_h - bottom_h).max(s(140));
@@ -2656,7 +2759,7 @@ fn render_performance(
                 let rate_h = (total_graph_h - active_h).max(s(56));
 
                 // 1. Active time graph
-                surf.draw_text(text, rx, y + cap_a, rx + s(200), "Active time", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, rx, y + cap_a, rx + s(240), l_act, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 draw_text_right(surf, text, rx + rw, y + cap_a, rx + s(200), "100%", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 y += s(16);
                 let active_data = d.history.slice_last(span);
@@ -2674,7 +2777,7 @@ fn render_performance(
                 } else {
                     nice_max(peak_bps * 1.05)
                 };
-                surf.draw_text(text, rx, y + cap_a, rx + s(220), "Disk transfer rate", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, rx, y + cap_a, rx + s(260), i18n::tr("Disk transfer rate"), 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 draw_text_right(surf, text, rx + rw, y + cap_a, rx + s(180), &fmt_rate_bytes(rate_max as f64), 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 y += s(16);
                 let rd_data = d.read_hist.slice_last(span);
@@ -2689,52 +2792,63 @@ fn render_performance(
                 y += s(20);
 
                 // Left 2x2 big stats — UNIFORM PT_BIG = 15.0pt on BOTH rows!
-                let col_b = rx + s(118);
-                let pairs_x = if disk_stacked { rx } else { rx + s(266) };
+                let col_b = rx + col_b_dx;
+                let pairs_x = if disk_stacked { rx } else { rx + pairs_dx };
                 let pairs_y0 = if disk_stacked { y + s(96) } else { y };
-                surf.draw_text(text, rx, y + lbl_a, col_b - s(4), "Active time", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, rx, y + lbl_a, col_b - s(4), l_act, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 surf.draw_text(text, rx, y + s(15) + big_a, col_b - s(4), &format!("{}%", d.active_pct.round() as u32), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-                surf.draw_text(text, col_b, y + lbl_a, if disk_stacked { rx + rw } else { pairs_x - s(6) }, "Average response time", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, col_b, y + lbl_a, if disk_stacked { rx + rw } else { pairs_x - s(6) }, l_avg, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 surf.draw_text(text, col_b, y + s(15) + big_a, if disk_stacked { rx + rw } else { pairs_x - s(6) }, &format!("{:.1} ms", d.avg_resp_ms), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
 
                 let y2 = y + s(48);
-                surf.draw_text(text, rx, y2 + lbl_a, col_b - s(4), "Read speed", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, rx, y2 + lbl_a, col_b - s(4), l_rd, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 surf.draw_text(text, rx, y2 + s(15) + big_a, col_b - s(4), &fmt_rate_bytes(d.read_bps), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-                surf.draw_text(text, col_b, y2 + lbl_a, if disk_stacked { rx + rw } else { pairs_x - s(6) }, "Write speed", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, col_b, y2 + lbl_a, if disk_stacked { rx + rw } else { pairs_x - s(6) }, l_wr, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 surf.draw_text(text, col_b, y2 + s(15) + big_a, if disk_stacked { rx + rw } else { pairs_x - s(6) }, &fmt_rate_bytes(d.write_bps), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
 
                 let cap_str = fmt_bytes(d.capacity_bytes as f64, 0);
-                for (i, (k, v)) in [
-                    ("Capacity:", cap_str),
-                    ("Device:", format!("/dev/{}", d.dev)),
-                    ("Mounted at:", d.mounted_at.clone()),
-                    ("System disk:", if d.is_system { "Yes".into() } else { "No".into() }),
-                    ("Type:", d.kind.clone()),
-                ]
-                .iter()
-                .enumerate()
-                {
+                let disk_pairs = [
+                    (i18n::tr("Capacity:"), cap_str),
+                    (i18n::tr("Device:"), format!("/dev/{}", d.dev)),
+                    (i18n::tr("Mounted at:"), i18n::tr_dyn(&d.mounted_at).into_owned()),
+                    (i18n::tr("System disk:"), if d.is_system { i18n::tr("Yes").into() } else { i18n::tr("No").into() }),
+                    (i18n::tr("Type:"), i18n::tr_dyn(&d.kind).into_owned()),
+                ];
+                let max_dkw = disk_pairs
+                    .iter()
+                    .map(|(k, _)| text.measure_width(k, 9.0, scale * PT_TO_PX, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(0);
+                let val_dx = s(92).max(max_dkw + s(8));
+                for (i, (k, v)) in disk_pairs.iter().enumerate() {
                     let sy = pairs_y0 + (i as i32) * s(19);
                     if sy + s(14) > body_y + body_h { break; }
-                    surf.draw_text(text, pairs_x, sy + lbl_a, pairs_x + s(88), k, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                    let v_ell = ellipsize(text, v, (rx + rw - (pairs_x + s(92))).max(s(60)), 9.0, scale * PT_TO_PX, FontRole::UiRegular);
-                    surf.draw_text(text, pairs_x + s(92), sy + lbl_a, rx + rw, &v_ell, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                    surf.draw_text(text, pairs_x, sy + lbl_a, pairs_x + val_dx - s(4), k, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                    let v_ell = ellipsize(text, v, (rx + rw - (pairs_x + val_dx)).max(s(60)), 9.0, scale * PT_TO_PX, FontRole::UiRegular);
+                    surf.draw_text(text, pairs_x + val_dx, sy + lbl_a, rx + rw, &v_ell, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 }
             }
         }
         PerfItem::Net(ni) => {
             if let Some(n) = tel.nets.get(ni) {
-                surf.draw_text(text, rx, y + h_a, rx + s(240), &n.label, 18.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                let net_title = i18n::tr_dyn(&n.label);
+                surf.draw_text(text, rx, y + h_a, rx + s(240), &net_title, 18.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 draw_text_right(surf, text, rx + rw, y + s(7) + m_a, rx + s(160), &n.iface, 10.5, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 y += s(34);
-                let net_stacked = rw < s(480);
+                let l_send = i18n::tr("Send");
+                let l_recv = i18n::tr("Receive");
+                let send_w = text.measure_width(l_send, 8.8, scale * PT_TO_PX, FontRole::UiRegular);
+                let recv_w = text.measure_width(l_recv, 8.8, scale * PT_TO_PX, FontRole::UiRegular);
+                let recv_dx = s(118).max(send_w + s(14));
+                let pairs_dx = s(238).max(recv_dx + recv_w.max(s(96)) + s(14));
+                let net_stacked = rw < s(480).max(pairs_dx + s(190));
                 let net_chart_h = if net_stacked {
                     (chart_h - s(52)).max(s(100))
                 } else {
                     chart_h
                 };
                 let peak = n.rx_hist.max_last(span).max(n.tx_hist.max_last(span)).max(100.0);
-                surf.draw_text(text, rx, y + cap_a, rx + s(200), "Throughput", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, rx, y + cap_a, rx + s(240), i18n::tr("Throughput"), 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 draw_text_right(surf, text, rx + rw, y + cap_a, rx + s(200), &format!("{:.0} Kbps", peak), 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 y += s(16);
                 let rx_d = n.rx_hist.slice_last(span);
@@ -2747,13 +2861,13 @@ fn render_performance(
                 surf.draw_text(text, rx, y + cap_a, rx + s(180), &span_label, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 draw_text_right(surf, text, rx + rw, y + cap_a, rx + rw - s(40), "0", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 y += s(20);
-                let recv_x = rx + s(118);
-                let pairs_x = if net_stacked { rx } else { rx + s(238) };
+                let recv_x = rx + recv_dx;
+                let pairs_x = if net_stacked { rx } else { rx + pairs_dx };
                 let pairs_y0 = if net_stacked { y + s(48) } else { y };
                 let recv_max_x = if net_stacked { rx + rw } else { pairs_x - s(6) };
-                surf.draw_text(text, rx, y + lbl_a, recv_x - s(4), "Send", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, rx, y + lbl_a, recv_x - s(4), l_send, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 surf.draw_text(text, rx, y + s(16) + big_a, recv_x - s(4), &fmt_net_rate(n.tx_bps, cfg.net_unit), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-                surf.draw_text(text, recv_x, y + lbl_a, recv_max_x, "Receive", 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, recv_x, y + lbl_a, recv_max_x, l_recv, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 surf.draw_text(text, recv_x, y + s(16) + big_a, recv_max_x, &fmt_net_rate(n.rx_bps, cfg.net_unit), PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
 
                 let link_str = if n.link_mbps >= 1000 && n.link_mbps % 1000 == 0 {
@@ -2764,15 +2878,20 @@ fn render_performance(
                     "—".into()
                 };
                 let mut pairs: Vec<(&str, String)> = vec![
-                    ("Adapter:", n.iface.clone()),
-                    ("Connection type:", n.conn_type.clone()),
-                    ("Link speed:", link_str),
-                    ("IPv4 address:", n.ipv4.clone()),
+                    (i18n::tr("Adapter:"), n.iface.clone()),
+                    (i18n::tr("Connection type:"), n.conn_type.clone()),
+                    (i18n::tr("Link speed:"), link_str),
+                    (i18n::tr("IPv4 address:"), n.ipv4.clone()),
                 ];
                 if let Some(dbm) = n.signal_dbm {
-                    pairs.push(("Signal strength:", format!("{dbm} dBm")));
+                    pairs.push((i18n::tr("Signal strength:"), format!("{dbm} dBm")));
                 }
-                let val_x = pairs_x + s(108);
+                let max_nkw = pairs
+                    .iter()
+                    .map(|(k, _)| text.measure_width(k, 9.0, scale * PT_TO_PX, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(0);
+                let val_x = pairs_x + s(108).max(max_nkw + s(8));
                 let val_max_w = (rx + rw - val_x).max(s(60));
                 for (i, (k, v)) in pairs.iter().enumerate() {
                     let sy = pairs_y0 + (i as i32) * s(19);
@@ -2786,7 +2905,7 @@ fn render_performance(
         PerfItem::Gpu(gi) => {
             if let Some(gs) = tel.gpus.get(gi) {
                 let g = &gs.sample;
-                let title = format!("GPU {gi}");
+                let title = format!("{} {gi}", i18n::tr("GPU"));
                 surf.draw_text(text, rx, y + h_a, rx + s(180), &title, 18.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 let gname_ell = ellipsize(text, &g.name, (rw - s(130)).max(s(80)), 10.5, scale * PT_TO_PX, FontRole::UiRegular);
                 draw_text_right(surf, text, rx + rw, y + s(7) + m_a, rx + s(120), &gname_ell, 10.5, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
@@ -2805,7 +2924,7 @@ fn render_performance(
                 // On an iGPU with no dedicated VRAM, show "Shared GPU memory" (never bogus "0.0/0.0 GB")!
                 let util_max = g.util_3d.max(g.util_enc).max(g.util_dec);
                 let util_txt = if g.asleep {
-                    "Asleep".into()
+                    i18n::tr("Asleep").into()
                 } else if g.is_nvml || (g.has & GPU_HAS_ENGINES) != 0 {
                     format!("{}%", util_max.round() as u32)
                 } else {
@@ -2814,15 +2933,15 @@ fn render_performance(
                 let (mem_lbl, mem_txt) = if !g.is_igpu && (g.vram_total_kb > 0 || (g.has & GPU_HAS_VRAM) != 0) {
                     let v_used = g.vram_used_kb as f64 / (1024.0 * 1024.0);
                     let v_tot = g.vram_total_kb as f64 / (1024.0 * 1024.0);
-                    ("Dedicated GPU memory", format!("{v_used:.1}/{v_tot:.1} GB"))
+                    (i18n::tr("Dedicated GPU memory"), format!("{v_used:.1}/{v_tot:.1} GB"))
                 } else {
                     let sh_used = g.shared_used_kb as f64 / (1024.0 * 1024.0);
                     let sh_tot_kb = if g.shared_total_kb > 0 { g.shared_total_kb } else { tel.mem_total_kb / 2 };
                     let sh_tot = sh_tot_kb as f64 / (1024.0 * 1024.0);
                     if sh_tot_kb > 0 {
-                        ("Shared GPU memory", format!("{sh_used:.1}/{sh_tot:.1} GB"))
+                        (i18n::tr("Shared GPU memory"), format!("{sh_used:.1}/{sh_tot:.1} GB"))
                     } else {
-                        ("Shared GPU memory", "—".into())
+                        (i18n::tr("Shared GPU memory"), "—".into())
                     }
                 };
                 let temp_txt = if !g.asleep && (g.is_nvml || (g.has & GPU_HAS_TEMP) != 0) && g.temp_c > 0 {
@@ -2843,7 +2962,7 @@ fn render_performance(
                 let clk_txt = if g.asleep {
                     "—".into()
                 } else if g.clock_idle {
-                    "Idle".into()
+                    i18n::tr("Idle").into()
                 } else if (g.has & GPU_HAS_CLOCK_GFX) != 0 && (g.has & GPU_HAS_CLOCK_MEM) == 0 && !g.is_nvml {
                     format!("{} MHz", g.clock_gfx_mhz)
                 } else if g.is_nvml || (g.has & (GPU_HAS_CLOCK_GFX | GPU_HAS_CLOCK_MEM)) != 0 {
@@ -2852,30 +2971,38 @@ fn render_performance(
                     "—".into()
                 };
 
-                let col2 = rx + s(116);
-                let col3 = rx + s(280);
-                surf.draw_text(text, rx, y + lbl_a, col2 - s(4), "Utilization", 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                let l_g_util = i18n::tr("Utilization");
+                let l_g_temp = i18n::tr("GPU Temperature");
+                let l_g_fan = i18n::tr("Fan speed");
+                let l_g_pwr = i18n::tr("Power draw");
+                let l_g_clk = i18n::tr("Clock speeds");
+                let mut meas_g = |s_str: &str| text.measure_width(s_str, 8.5, scale * PT_TO_PX, FontRole::UiRegular);
+                let c1_max = meas_g(l_g_util).max(meas_g(l_g_temp)).max(meas_g(l_g_fan));
+                let c2_max = meas_g(mem_lbl).max(meas_g(l_g_pwr)).max(meas_g(l_g_clk));
+                let col2 = rx + s(116).max(c1_max + s(12));
+                let col3 = col2 + s(164).max(c2_max + s(12));
+                surf.draw_text(text, rx, y + lbl_a, col2 - s(4), l_g_util, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 surf.draw_text(text, rx, y + s(14) + big_a, col2 - s(4), &util_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 surf.draw_text(text, col2, y + lbl_a, col3 - s(4), mem_lbl, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 surf.draw_text(text, col2, y + s(14) + big_a, col3 - s(4), &mem_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
 
                 let y2 = y + s(44);
-                surf.draw_text(text, rx, y2 + lbl_a, col2 - s(4), "GPU Temperature", 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, rx, y2 + lbl_a, col2 - s(4), l_g_temp, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 surf.draw_text(text, rx, y2 + s(14) + big_a, col2 - s(4), &temp_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-                surf.draw_text(text, col2, y2 + lbl_a, col3 - s(4), "Power draw", 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                surf.draw_text(text, col2, y2 + lbl_a, col3 - s(4), l_g_pwr, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                 surf.draw_text(text, col2, y2 + s(14) + big_a, col3 - s(4), &pwr_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
 
                 let y3 = y + s(88);
                 if y3 + s(32) <= body_y + body_h {
-                    surf.draw_text(text, rx, y3 + lbl_a, col2 - s(4), "Fan speed", 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                    surf.draw_text(text, rx, y3 + lbl_a, col2 - s(4), l_g_fan, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                     surf.draw_text(text, rx, y3 + s(14) + big_a, col2 - s(4), &fan_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-                    surf.draw_text(text, col2, y3 + lbl_a, col3 - s(4), "Clock speeds", 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                    surf.draw_text(text, col2, y3 + lbl_a, col3 - s(4), l_g_clk, 8.5, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
                     surf.draw_text(text, col2, y3 + s(14) + big_a, col3 - s(4), &clk_txt, PT_BIG, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 }
 
                 if col3 + s(140) <= rx + rw {
                     let shared_pair = if g.is_nvml {
-                        "Not used by the Linux driver".to_string()
+                        i18n::tr("Not used by the Linux driver").to_string()
                     } else if (g.has & GPU_HAS_SHARED) != 0 {
                         let sh_used = g.shared_used_kb as f64 / (1024.0 * 1024.0);
                         let sh_tot_kb = if g.shared_total_kb > 0 { g.shared_total_kb } else { tel.mem_total_kb / 2 };
@@ -2897,20 +3024,24 @@ fn render_performance(
                     } else {
                         "—".into()
                     };
-                    for (i, (k, v)) in [
-                        ("Driver version:", if g.driver.is_empty() { "System DRM".into() } else { g.driver.clone() }),
-                        ("Shared GPU memory:", shared_pair),
-                        ("PCIe link:", pcie_pair),
-                        ("Power limit:", plim_pair),
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
+                    let gpu_pairs = [
+                        (i18n::tr("Driver version:"), if g.driver.is_empty() { i18n::tr("System DRM").into() } else { g.driver.clone() }),
+                        (i18n::tr("Shared GPU memory:"), shared_pair),
+                        (i18n::tr("PCIe link:"), pcie_pair),
+                        (i18n::tr("Power limit:"), plim_pair),
+                    ];
+                    let max_gkw = gpu_pairs
+                        .iter()
+                        .map(|(k, _)| text.measure_width(k, 8.8, scale * PT_TO_PX, FontRole::UiRegular))
+                        .max()
+                        .unwrap_or(0);
+                    let gval_dx = s(122).max(max_gkw + s(8));
+                    for (i, (k, v)) in gpu_pairs.iter().enumerate() {
                         let sy = y + (i as i32) * s(19);
                         if sy + s(14) > body_y + body_h { break; }
-                        surf.draw_text(text, col3, sy + lbl_a, col3 + s(118), k, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
-                        let v_ell = ellipsize(text, v, (rx + rw - (col3 + s(122))).max(s(40)), 8.8, scale * PT_TO_PX, FontRole::UiRegular);
-                        surf.draw_text(text, col3 + s(122), sy + lbl_a, rx + rw, &v_ell, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                        surf.draw_text(text, col3, sy + lbl_a, col3 + gval_dx - s(4), k, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.grey);
+                        let v_ell = ellipsize(text, v, (rx + rw - (col3 + gval_dx)).max(s(40)), 8.8, scale * PT_TO_PX, FontRole::UiRegular);
+                        surf.draw_text(text, col3 + gval_dx, sy + lbl_a, rx + rw, &v_ell, 8.8, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                     }
                 }
             }
@@ -2993,15 +3124,15 @@ fn render_details(
     surf.fill_rect(0, body_y + hdr_h - 1, pw, 1, pal.line);
     let (la, _, llh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
     for (col_idx, (cx, cw, lbl, ralign, sc)) in [
-        (x_name, c_name, "Name", false, Some(SortCol::Name)),
-        (x_pid, c_pid, "PID", true, Some(SortCol::Pid)),
-        (x_stat, c_stat, "Status", false, Some(SortCol::Status)),
-        (x_user, c_user, "User name", false, Some(SortCol::User)),
-        (x_cpu, c_cpu, "CPU", true, Some(SortCol::Cpu)),
-        (x_mem, c_mem, "Memory (private)", true, Some(SortCol::Memory)),
-        (x_thr, c_thr, "Threads", true, None),
-        (x_pri, c_pri, "Priority", false, None),
-        (x_cmd, c_cmd, "Command line", false, None),
+        (x_name, c_name, i18n::tr("Name"), false, Some(SortCol::Name)),
+        (x_pid, c_pid, i18n::tr("PID"), true, Some(SortCol::Pid)),
+        (x_stat, c_stat, i18n::tr("Status"), false, Some(SortCol::Status)),
+        (x_user, c_user, i18n::tr("User name"), false, Some(SortCol::User)),
+        (x_cpu, c_cpu, i18n::tr("CPU"), true, Some(SortCol::Cpu)),
+        (x_mem, c_mem, i18n::tr("Memory (private)"), true, Some(SortCol::Memory)),
+        (x_thr, c_thr, i18n::tr("Threads"), true, None),
+        (x_pri, c_pri, i18n::tr("Priority"), false, None),
+        (x_cmd, c_cmd, i18n::tr("Command line"), false, None),
     ]
     .into_iter()
     .enumerate()
@@ -3114,7 +3245,8 @@ fn render_details(
             draw_cell_text_right(surf, text, x_pid + c_pid - s(6), by, x_pid + s(2), x_pid + c_pid - s(2), tw, &p.pid.to_string(), 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
         }
         if c_stat > 0 {
-            draw_cell_text_left(surf, text, x_stat + s(6), by, x_stat + c_stat - s(4), tw, &p.status, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+            let st_disp = i18n::tr_dyn(&p.status);
+            draw_cell_text_left(surf, text, x_stat + s(6), by, x_stat + c_stat - s(4), tw, &st_disp, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
         }
         if c_user > 0 {
             draw_cell_text_left(surf, text, x_user + s(6), by, x_user + c_user - s(4), tw, &p.user, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
@@ -3129,7 +3261,8 @@ fn render_details(
             draw_cell_text_right(surf, text, x_thr + c_thr - s(6), by, x_thr + s(2), x_thr + c_thr - s(2), tw, &p.threads.to_string(), 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
         }
         if c_pri > 0 {
-            draw_cell_text_left(surf, text, x_pri + s(6), by, x_pri + c_pri - s(4), tw, &p.priority, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+            let pri_disp = i18n::tr_dyn(&p.priority);
+            draw_cell_text_left(surf, text, x_pri + s(6), by, x_pri + c_pri - s(4), tw, &pri_disp, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
         }
         if c_cmd > 0 {
             draw_cell_text_left(surf, text, x_cmd + s(6), by, x_cmd + c_cmd - s(4), tw, &p.cmdline, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.dim);
@@ -3192,12 +3325,12 @@ fn render_services(
     surf.fill_rect(0, body_y + hdr_h - 1, pw, 1, pal.line);
     let (la, _, llh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
     for (col_idx, (cx, cw, lbl)) in [
-        (x_name, c_name, "Name"),
-        (x_pid, c_pid, "PID"),
-        (x_desc, c_desc, "Description"),
-        (x_stat, c_stat, "Status"),
-        (x_grp, c_grp, "Group"),
-        (x_stype, c_stype, "Startup type"),
+        (x_name, c_name, i18n::tr("Name")),
+        (x_pid, c_pid, i18n::tr("PID")),
+        (x_desc, c_desc, i18n::tr("Description")),
+        (x_stat, c_stat, i18n::tr("Status")),
+        (x_grp, c_grp, i18n::tr("Group")),
+        (x_stype, c_stype, i18n::tr("Startup type")),
     ]
     .into_iter()
     .enumerate()
@@ -3271,10 +3404,13 @@ fn render_services(
         if let Some(pid) = sv.pid {
             draw_cell_text_left(surf, text, x_pid + s(6), by, x_desc - s(4), tw, &pid.to_string(), 9.0, scale * PT_TO_PX, FontRole::UiRegular, tcol);
         }
+        let sv_stat = i18n::tr_dyn(&sv.status);
+        let sv_grp = i18n::tr_dyn(&sv.group);
+        let sv_stype = i18n::tr_dyn(&sv.startup_type);
         draw_cell_text_left(surf, text, x_desc + s(6), by, x_stat - s(4), tw, &sv.description, 9.0, scale * PT_TO_PX, FontRole::UiRegular, tcol);
-        draw_cell_text_left(surf, text, x_stat + s(6), by, x_grp - s(4), tw, &sv.status, 9.0, scale * PT_TO_PX, FontRole::UiRegular, tcol);
-        draw_cell_text_left(surf, text, x_grp + s(6), by, x_stype - s(4), tw, &sv.group, 9.0, scale * PT_TO_PX, FontRole::UiRegular, tcol);
-        draw_cell_text_left(surf, text, x_stype + s(6), by, x_stype + c_stype - s(4), tw, &sv.startup_type, 9.0, scale * PT_TO_PX, FontRole::UiRegular, tcol);
+        draw_cell_text_left(surf, text, x_stat + s(6), by, x_grp - s(4), tw, &sv_stat, 9.0, scale * PT_TO_PX, FontRole::UiRegular, tcol);
+        draw_cell_text_left(surf, text, x_grp + s(6), by, x_stype - s(4), tw, &sv_grp, 9.0, scale * PT_TO_PX, FontRole::UiRegular, tcol);
+        draw_cell_text_left(surf, text, x_stype + s(6), by, x_stype + c_stype - s(4), tw, &sv_stype, 9.0, scale * PT_TO_PX, FontRole::UiRegular, tcol);
         hits.push(HitRect { x: 0, y: ry, w: tw, h: rh, target: HitTarget::ServiceRow(*orig_i) });
     }
     draw_scrollbar(surf, tw, list_y, sb_w, list_h, ui.scroll_row, rows.len(), vis_rows, pal, ui.hover_xy, hits);
@@ -3326,10 +3462,10 @@ fn render_startup(
     surf.fill_rect(0, body_y + hdr_h - 1, pw, 1, pal.line);
     let (la, _, llh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
     for (col_idx, (cx, cw, lbl)) in [
-        (x_name, c_name, "Name"),
-        (x_pub, c_pub, "Publisher"),
-        (x_stat, c_stat, "Status"),
-        (x_imp, c_imp, "Startup impact"),
+        (x_name, c_name, i18n::tr("Name")),
+        (x_pub, c_pub, i18n::tr("Publisher")),
+        (x_stat, c_stat, i18n::tr("Status")),
+        (x_imp, c_imp, i18n::tr("Startup impact")),
     ]
     .into_iter()
     .enumerate()
@@ -3396,10 +3532,12 @@ fn render_startup(
         if ic_x + ic_sz > 0 && ic_x + ic_sz <= name_col_r {
             draw_item_icon(surf, icons, &it.icon_key, &it.name, ic_x, ry + (row_h - ic_sz) / 2, ic_sz, pal);
         }
+        let pub_disp = i18n::tr_dyn(&it.publisher);
+        let imp_disp = i18n::tr_dyn(&it.impact);
         draw_cell_text_left(surf, text, x_name + s(30), by, x_pub - s(6), tw, &it.name, 9.0, scale * PT_TO_PX, FontRole::UiRegular, col);
-        draw_cell_text_left(surf, text, x_pub + s(8), by, x_stat - s(6), tw, &it.publisher, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.dim);
-        draw_cell_text_left(surf, text, x_stat + s(8), by, x_imp - s(6), tw, if it.enabled { "Enabled" } else { "Disabled" }, 9.0, scale * PT_TO_PX, FontRole::UiRegular, col);
-        draw_cell_text_left(surf, text, x_imp + s(8), by, x_imp + c_imp - s(6), tw, &it.impact, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.dim);
+        draw_cell_text_left(surf, text, x_pub + s(8), by, x_stat - s(6), tw, &pub_disp, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.dim);
+        draw_cell_text_left(surf, text, x_stat + s(8), by, x_imp - s(6), tw, if it.enabled { i18n::tr("Enabled") } else { i18n::tr("Disabled") }, 9.0, scale * PT_TO_PX, FontRole::UiRegular, col);
+        draw_cell_text_left(surf, text, x_imp + s(8), by, x_imp + c_imp - s(6), tw, &imp_disp, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.dim);
         hits.push(HitRect { x: 0, y: ry, w: tw, h: rh, target: HitTarget::StartupRow(*orig_i) });
     }
     draw_scrollbar(surf, tw, list_y, sb_w, list_h, ui.scroll_row, rows.len(), vis_rows, pal, ui.hover_xy, hits);
@@ -3453,12 +3591,12 @@ fn render_app_history(
     let top_h = s(46);
     let (la, _, llh) = text.line_metrics(9.0, scale * PT_TO_PX, FontRole::UiRegular);
     let since_txt = if tel.app_history_since.is_empty() {
-        "Resource usage since Task Manager started for the current user account and the system.".to_string()
+        i18n::tr("Resource usage since Task Manager started for the current user account and the system.").to_string()
     } else {
         format!("Resource usage since {} for the current user account and the system.", tel.app_history_since)
     };
     surf.draw_text(text, s(12), body_y + s(8) + la, pw - s(12), &since_txt, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-    let clr_lbl = "Delete usage history";
+    let clr_lbl = i18n::tr("Delete usage history");
     let clr_w = text.measure_width(clr_lbl, 9.0, scale * PT_TO_PX, FontRole::UiRegular) + s(8);
     surf.draw_text(text, s(12), body_y + s(27) + la, s(12) + clr_w, clr_lbl, 9.0, scale * PT_TO_PX, FontRole::UiRegular, pal.link);
     hits.push(HitRect { x: s(10), y: body_y + s(24), w: clr_w, h: s(20), target: HitTarget::ClearAppHistory });
@@ -3481,11 +3619,11 @@ fn render_app_history(
     let c_last = layout.ws[4];
 
     for (col_idx, cx, cw, lbl) in [
-        (0usize, x_name, c_name, "Name"),
-        (1usize, x_cpu, c_cpu, "CPU time"),
-        (2usize, x_net, c_net, "Network"),
-        (3usize, x_gpu, c_gpu, "GPU time"),
-        (4usize, x_last, c_last, "Last used"),
+        (0usize, x_name, c_name, i18n::tr("Name")),
+        (1usize, x_cpu, c_cpu, i18n::tr("CPU time")),
+        (2usize, x_net, c_net, i18n::tr("Network")),
+        (3usize, x_gpu, c_gpu, i18n::tr("GPU time")),
+        (4usize, x_last, c_last, i18n::tr("Last used")),
     ] {
         if let Some((vx, vw)) = clip_rect_x(cx, cw, 0, tw) {
             let hov = ui.hover_col_divider.is_none()
@@ -3645,12 +3783,12 @@ fn render_users(
     let (ra, _, rlh) = text.line_metrics(9.2, scale * PT_TO_PX, FontRole::UiRegular);
 
     let cols: [(i32, i32, &str, Option<String>, SortCol); 6] = [
-        (x_user, c_user, "User", None, SortCol::Name),
-        (x_status, c_status, "Status", None, SortCol::Status),
-        (x_cpu, c_cpu, "CPU", Some(format!("{}%", tel.cpu_pct.round() as u32)), SortCol::Cpu),
-        (x_mem, c_mem, "Memory", Some(format!("{}%", tel.total_mem_pct())), SortCol::Memory),
-        (x_disk, c_disk, "Disk", Some(format!("{}%", tel.total_disk_pct())), SortCol::Disk),
-        (x_net, c_net, "Network", Some(format!("{}%", tel.total_net_pct())), SortCol::Network),
+        (x_user, c_user, i18n::tr("User"), None, SortCol::Name),
+        (x_status, c_status, i18n::tr("Status"), None, SortCol::Status),
+        (x_cpu, c_cpu, i18n::tr("CPU"), Some(format!("{}%", tel.cpu_pct.round() as u32)), SortCol::Cpu),
+        (x_mem, c_mem, i18n::tr("Memory"), Some(format!("{}%", tel.total_mem_pct())), SortCol::Memory),
+        (x_disk, c_disk, i18n::tr("Disk"), Some(format!("{}%", tel.total_disk_pct())), SortCol::Disk),
+        (x_net, c_net, i18n::tr("Network"), Some(format!("{}%", tel.total_net_pct())), SortCol::Network),
     ];
     for (col_idx, (cx, cw, lbl, top_val, scol)) in cols.into_iter().enumerate() {
         if let Some((vx, vw)) = clip_rect_x(cx, cw, 0, tw) {
@@ -3728,8 +3866,9 @@ fn render_users(
                 if ic_x + ic_sz > 0 && ic_x + ic_sz <= user_col_r {
                     draw_user_icon(surf, ic_x, ry + (row_h - ic_sz) / 2, ic_sz, pal.dim);
                 }
+                let u_stat = i18n::tr_dyn(&u.status);
                 draw_cell_text_left(surf, text, x_user + s(46), by, x_status - s(6), tw, &format!("{} ({})", u.user, u.proc_count), 9.2, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
-                draw_cell_text_left(surf, text, x_status + s(6), by, x_cpu - s(4), tw, &u.status, 9.2, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
+                draw_cell_text_left(surf, text, x_status + s(6), by, x_cpu - s(4), tw, &u_stat, 9.2, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 for (cx, cw, hf, val) in [
                     (x_cpu, c_cpu, u.cpu_pct as f64 / 50.0, format!("{:.1}%", u.cpu_pct)),
                     (x_mem, c_mem, (u.mem_kb as f64 / mem_tot_kb) * 4.0, format!("{:.1} MB", u.mem_kb as f64 / 1024.0)),
@@ -3772,10 +3911,11 @@ fn render_users(
                 if ic_x + ic_sz > 0 && ic_x + ic_sz <= user_col_r {
                     draw_item_icon(surf, icons, &g.icon_key, &g.display_name, ic_x, ry + (row_h - ic_sz) / 2, ic_sz, pal);
                 }
+                let gname = i18n::tr_dyn(&g.display_name);
                 let lbl = if g.children.len() > 1 {
-                    format!("{} ({})", g.display_name, g.children.len())
+                    format!("{gname} ({})", g.children.len())
                 } else {
-                    g.display_name.clone()
+                    gname.into_owned()
                 };
                 draw_cell_text_left(surf, text, x_user + s(60), by, x_status - s(6), tw, &lbl, 9.2, scale * PT_TO_PX, FontRole::UiRegular, pal.text);
                 for (cx, cw, hf, val) in [
@@ -3874,16 +4014,16 @@ pub fn auto_fit_column(
     match tab {
         TableKind::Processes => {
             let hdrs = [
-                "Name",
-                "Status",
-                "CPU",
-                "Memory",
-                "Disk",
-                "Network",
-                "GPU",
-                "GPU engine",
-                "Power usage",
-                "Power usage trend",
+                i18n::tr("Name"),
+                i18n::tr("Status"),
+                i18n::tr("CPU"),
+                i18n::tr("Memory"),
+                i18n::tr("Disk"),
+                i18n::tr("Network"),
+                i18n::tr("GPU"),
+                i18n::tr("GPU engine"),
+                i18n::tr("Power usage"),
+                i18n::tr("Power usage trend"),
             ];
             max_px = max_px.max(meas(hdrs[col], 9.0) + pad);
             match col {
@@ -3918,10 +4058,11 @@ pub fn auto_fit_column(
                     FlatProcRow::Group(g) => {
                         let w = match col {
                             0 => {
+                                let gname = i18n::tr_dyn(&g.display_name);
                                 let lbl = if g.children.len() > 1 {
-                                    format!("{} ({})", g.display_name, g.children.len())
+                                    format!("{gname} ({})", g.children.len())
                                 } else {
-                                    g.display_name.clone()
+                                    gname.into_owned()
                                 };
                                 s(52) + meas(&lbl, 9.2)
                             }
@@ -3930,8 +4071,8 @@ pub fn auto_fit_column(
                             4 => pad + meas(&format!("{:.1} MB/s", g.disk_bps / (1024.0 * 1024.0)), 9.2),
                             5 => pad + meas(&fmt_net_col(g.net_bps, cfg.net_unit), 9.2),
                             6 => pad + meas(&format!("{}%", g.gpu_pct.round() as u32), 9.2),
-                            7 => pad + meas(&g.gpu_engine, 9.0),
-                            8 | 9 => pad + meas(fmt_power_label(g.power_score), 9.0),
+                            7 => pad + meas(&i18n::tr_dyn(&g.gpu_engine), 9.0),
+                            8 | 9 => pad + meas(i18n::tr(fmt_power_label(g.power_score)), 9.0),
                             _ => 0,
                         };
                         max_px = max_px.max(w);
@@ -3944,7 +4085,7 @@ pub fn auto_fit_column(
                             4 => pad + meas(&format!("{:.1} MB/s", c.disk_bps / (1024.0 * 1024.0)), 9.0),
                             5 => pad + meas("0.0 Mbps", 9.0),
                             6 => pad + meas(&format!("{}%", c.gpu_pct.round() as u32), 9.0),
-                            8 | 9 => pad + meas(fmt_power_label(c.power_score), 8.8),
+                            8 | 9 => pad + meas(i18n::tr(fmt_power_label(c.power_score)), 8.8),
                             _ => 0,
                         };
                         max_px = max_px.max(w);
@@ -3954,7 +4095,13 @@ pub fn auto_fit_column(
             }
         }
         TableKind::AppHistory => {
-            let hdrs = ["Name", "CPU time", "Network", "GPU time", "Last used"];
+            let hdrs = [
+                i18n::tr("Name"),
+                i18n::tr("CPU time"),
+                i18n::tr("Network"),
+                i18n::tr("GPU time"),
+                i18n::tr("Last used"),
+            ];
             max_px = max_px.max(meas(hdrs[col], 9.0) + s(28));
             let rows = build_app_history_rows(tel, ui);
             for (_, r) in rows.iter().skip(ui.scroll_row).take(vis_n) {
@@ -3970,22 +4117,34 @@ pub fn auto_fit_column(
             }
         }
         TableKind::Startup => {
-            let hdrs = ["Name", "Publisher", "Status", "Startup impact"];
+            let hdrs = [
+                i18n::tr("Name"),
+                i18n::tr("Publisher"),
+                i18n::tr("Status"),
+                i18n::tr("Startup impact"),
+            ];
             max_px = max_px.max(meas(hdrs[col], 9.0) + pad);
             let rows = build_startup_rows(tel, ui);
             for (_, it) in rows.iter().skip(ui.scroll_row).take(vis_n) {
                 let w = match col {
                     0 => s(40) + meas(&it.name, 9.0),
-                    1 => pad + meas(&it.publisher, 9.0),
-                    2 => pad + meas(if it.enabled { "Enabled" } else { "Disabled" }, 9.0),
-                    3 => pad + meas(&it.impact, 9.0),
+                    1 => pad + meas(&i18n::tr_dyn(&it.publisher), 9.0),
+                    2 => pad + meas(if it.enabled { i18n::tr("Enabled") } else { i18n::tr("Disabled") }, 9.0),
+                    3 => pad + meas(&i18n::tr_dyn(&it.impact), 9.0),
                     _ => 0,
                 };
                 max_px = max_px.max(w);
             }
         }
         TableKind::Users => {
-            let hdrs = ["User", "Status", "CPU", "Memory", "Disk", "Network"];
+            let hdrs = [
+                i18n::tr("User"),
+                i18n::tr("Status"),
+                i18n::tr("CPU"),
+                i18n::tr("Memory"),
+                i18n::tr("Disk"),
+                i18n::tr("Network"),
+            ];
             max_px = max_px.max(meas(hdrs[col], 8.8) + pad);
             match col {
                 2 => max_px = max_px.max(meas(&format!("{}%", tel.cpu_pct.round() as u32), 12.0) + pad),
@@ -3999,7 +4158,7 @@ pub fn auto_fit_column(
                 let w = match row {
                     FlatUserRow::User(u) => match col {
                         0 => s(54) + meas(&format!("{} ({})", u.user, u.proc_count), 9.2),
-                        1 => pad + meas(&u.status, 9.2),
+                        1 => pad + meas(&i18n::tr_dyn(&u.status), 9.2),
                         2 => pad + meas(&format!("{:.1}%", u.cpu_pct), 9.2),
                         3 => pad + meas(&format!("{:.1} MB", u.mem_kb as f64 / 1024.0), 9.2),
                         4 => pad + meas(&format!("{:.1} MB/s", u.disk_bps / (1024.0 * 1024.0)), 9.2),
@@ -4035,15 +4194,15 @@ pub fn auto_fit_column(
         }
         TableKind::Details => {
             let hdrs = [
-                "Name",
-                "PID",
-                "Status",
-                "User name",
-                "CPU",
-                "Memory (private)",
-                "Threads",
-                "Priority",
-                "Command line",
+                i18n::tr("Name"),
+                i18n::tr("PID"),
+                i18n::tr("Status"),
+                i18n::tr("User name"),
+                i18n::tr("CPU"),
+                i18n::tr("Memory (private)"),
+                i18n::tr("Threads"),
+                i18n::tr("Priority"),
+                i18n::tr("Command line"),
             ];
             max_px = max_px.max(meas(hdrs[col], 9.0) + pad);
             let rows = build_details_rows(tel, ui);
@@ -4051,12 +4210,12 @@ pub fn auto_fit_column(
                 let w = match col {
                     0 => s(34) + meas(crate::telemetry::full_process_name(&p.name, &p.cmdline), 9.0),
                     1 => pad + meas(&p.pid.to_string(), 9.0),
-                    2 => pad + meas(&p.status, 9.0),
+                    2 => pad + meas(&i18n::tr_dyn(&p.status), 9.0),
                     3 => pad + meas(&p.user, 9.0),
                     4 => pad + meas(&format!("{:.1}", p.cpu_pct), 9.0),
                     5 => pad + meas(&format!("{} K", p.mem_kb), 9.0),
                     6 => pad + meas(&p.threads.to_string(), 9.0),
-                    7 => pad + meas(&p.priority, 9.0),
+                    7 => pad + meas(&i18n::tr_dyn(&p.priority), 9.0),
                     8 => pad + meas(&p.cmdline, 9.0),
                     _ => 0,
                 };
@@ -4064,7 +4223,14 @@ pub fn auto_fit_column(
             }
         }
         TableKind::Services => {
-            let hdrs = ["Name", "PID", "Description", "Status", "Group", "Startup type"];
+            let hdrs = [
+                i18n::tr("Name"),
+                i18n::tr("PID"),
+                i18n::tr("Description"),
+                i18n::tr("Status"),
+                i18n::tr("Group"),
+                i18n::tr("Startup type"),
+            ];
             max_px = max_px.max(meas(hdrs[col], 9.0) + pad);
             let rows = build_services_rows(tel, ui);
             for (_, sv) in rows.iter().skip(ui.scroll_row).take(vis_n) {
@@ -4072,9 +4238,9 @@ pub fn auto_fit_column(
                     0 => s(34) + meas(&sv.name, 9.0),
                     1 => sv.pid.map_or(0, |pid| pad + meas(&pid.to_string(), 9.0)),
                     2 => pad + meas(&sv.description, 9.0),
-                    3 => pad + meas(&sv.status, 9.0),
-                    4 => pad + meas(&sv.group, 9.0),
-                    5 => pad + meas(&sv.startup_type, 9.0),
+                    3 => pad + meas(&i18n::tr_dyn(&sv.status), 9.0),
+                    4 => pad + meas(&i18n::tr_dyn(&sv.group), 9.0),
+                    5 => pad + meas(&i18n::tr_dyn(&sv.startup_type), 9.0),
                     _ => 0,
                 };
                 max_px = max_px.max(w);
@@ -4111,7 +4277,11 @@ fn render_footer(
     let mid_y = fy + (foot_h - flh) / 2 + fa;
 
     // Left: "^ Fewer details" / "v More details"
-    let mode_lbl = if ui.fewer { "v  More details" } else { "^  Fewer details" };
+    let mode_lbl = if ui.fewer {
+        i18n::tr("v  More details")
+    } else {
+        i18n::tr("^  Fewer details")
+    };
     let mw = text.measure_width(mode_lbl, 9.5, scale * PT_TO_PX, FontRole::UiRegular) + s(16);
     let mhov = pt_in(ui.hover_xy.0, ui.hover_xy.1, s(8), fy + s(4), mw, foot_h - s(8));
     surf.draw_text(text, s(12), mid_y, s(12) + mw, mode_lbl, 9.5, scale * PT_TO_PX, FontRole::UiRegular, if mhov { pal.link } else { pal.text });
@@ -4119,14 +4289,15 @@ fn render_footer(
 
     if !ui.fewer && ui.tab == MainTab::Performance {
         let rx = s(12) + mw + s(12);
-        let rw = text.measure_width("Open Resource Monitor", 9.5, scale * PT_TO_PX, FontRole::UiRegular) + s(12);
-        surf.draw_text(text, rx, mid_y, rx + rw, "Open Resource Monitor", 9.5, scale * PT_TO_PX, FontRole::UiRegular, pal.link);
+        let resmon_lbl = i18n::tr("Open Resource Monitor");
+        let rw = text.measure_width(resmon_lbl, 9.5, scale * PT_TO_PX, FontRole::UiRegular) + s(12);
+        surf.draw_text(text, rx, mid_y, rx + rw, resmon_lbl, 9.5, scale * PT_TO_PX, FontRole::UiRegular, pal.link);
         hits.push(HitRect { x: rx, y: fy + s(4), w: rw, h: foot_h - s(8), target: HitTarget::FooterResmon });
 
         // Right-aligned Span & Speed pills matching cpp_performance_cpu.png!
         let sp_lbl = if cfg.span < 120 { format!("Span: {}s ▾", cfg.span) } else { format!("Span: {}m ▾", cfg.span / 60) };
-        let spd_name = ["2x", "1x", "Low", "Pause", "10x"][cfg.speed.min(4)];
-        let spd_lbl = format!("Speed: {spd_name} ▾");
+        let spd_name = ["2x", "1x", i18n::tr("Low"), i18n::tr("Pause"), "10x"][cfg.speed.min(4)];
+        let spd_lbl = format!("{} {spd_name} ▾", i18n::tr("Speed:"));
         let w2 = text.measure_width(&spd_lbl, 9.2, scale * PT_TO_PX, FontRole::UiRegular) + s(16);
         let w1 = text.measure_width(&sp_lbl, 9.2, scale * PT_TO_PX, FontRole::UiRegular) + s(16);
         let x2 = pw - w2 - s(10);
@@ -4152,14 +4323,15 @@ fn render_footer(
         hits.push(HitRect { x: x2, y: fy + s(6), w: w2, h: foot_h - s(12), target: HitTarget::FooterSpeedPill });
     } else if !ui.fewer && ui.tab == MainTab::Services {
         let sx = s(12) + mw + s(12);
-        let sw = text.measure_width("Open Services", 9.5, scale * PT_TO_PX, FontRole::UiRegular) + s(12);
-        surf.draw_text(text, sx, mid_y, sx + sw, "Open Services", 9.5, scale * PT_TO_PX, FontRole::UiRegular, pal.link);
+        let svc_lbl = i18n::tr("Open Services");
+        let sw = text.measure_width(svc_lbl, 9.5, scale * PT_TO_PX, FontRole::UiRegular) + s(12);
+        surf.draw_text(text, sx, mid_y, sx + sw, svc_lbl, 9.5, scale * PT_TO_PX, FontRole::UiRegular, pal.link);
         hits.push(HitRect { x: sx, y: fy + s(4), w: sw, h: foot_h - s(8), target: HitTarget::FooterServices });
     } else if ui.fewer || matches!(ui.tab, MainTab::Processes | MainTab::Details | MainTab::Startup) {
         let (btn_lbl, enabled) = if !ui.fewer && ui.tab == MainTab::Startup {
-            ("Disable / Enable", ui.selected_startup.is_some())
+            (i18n::tr("Disable / Enable"), ui.selected_startup.is_some())
         } else {
-            ("End task", ui.selected_pid.is_some() || ui.selected_proc_key.is_some())
+            (i18n::tr("End task"), ui.selected_pid.is_some() || ui.selected_proc_key.is_some())
         };
         let bw = text.measure_width(btn_lbl, 9.5, scale * PT_TO_PX, FontRole::UiRegular).max(s(66)) + s(28);
         let bh = s(24);

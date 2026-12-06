@@ -490,6 +490,7 @@ pub struct AllowPortSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct FilterSettings {
     #[serde(default)]
     pub profile: String,
@@ -499,15 +500,6 @@ pub struct FilterSettings {
     pub group: String,
 }
 
-impl Default for FilterSettings {
-    fn default() -> Self {
-        Self {
-            profile: String::new(),
-            state: String::new(),
-            group: String::new(),
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -1724,10 +1716,11 @@ pub fn turn_on_plan(
     }
     if let Some(ref lan_cidr) = lan {
         let fields = json!({
-            "name": "UPnP discovery replies",
+            "name": "UPnP SSDP multicast discovery",
             "group": "Network discovery",
             "protocol": "udp",
-            "remote_ports": "1900",
+            "local_ports": "1900",
+            "local_addresses": "239.255.255.250",
             "remote_addresses": lan_cidr,
             "profiles": lan_profile,
         });
@@ -1736,21 +1729,23 @@ pub fn turn_on_plan(
             "in",
             "allow",
             "udp",
-            "",
             "1900",
+            "",
             "",
             std::slice::from_ref(lan_cidr),
         );
         plan.push(PlanItem {
             key: "upnp".into(),
-            title: format!("UPnP discovery replies: incoming UDP from {lan_cidr}, source port 1900"),
-            why: "The torrent client's port mapping on the router and a browser's cast discovery need the router's answers.".into(),
-            on: true,
+            title: format!(
+                "UPnP / SSDP multicast discovery: incoming UDP 1900 from {lan_cidr} to 239.255.255.250"
+            ),
+            why: "Scoped strictly to SSDP multicast destination port 1900; ufw before.rules already covers multicast discovery on most LANs.".into(),
+            on: false,
             exists,
             fields,
             also: None,
             commands: vec![format!(
-                "ufw allow {on_clause}proto udp from {lan_cidr} port 1900 to any comment 'UPnP discovery replies'"
+                "ufw allow {on_clause}proto udp from {lan_cidr} to 239.255.255.250 port 1900 comment 'UPnP SSDP multicast discovery'"
             )],
         });
         for (name, addr) in trusted {
@@ -2145,7 +2140,7 @@ pub fn allowed_apps(state: &FirewallState) -> Vec<AllowedAppRow> {
             });
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -2554,9 +2549,9 @@ pub fn demo_mock_state(enabled: bool) -> FirewallState {
             direction: "in".into(),
             action: "allow".into(),
             protocol: "udp".into(),
-            local_ports: String::new(),
-            remote_ports: "1900".into(),
-            local_addresses: vec![],
+            local_ports: "1900".into(),
+            remote_ports: String::new(),
+            local_addresses: vec!["239.255.255.250".into()],
             remote_addresses: vec!["10.1.2.0/24".into()],
             profiles: vec!["private".into()],
             app: String::new(),
@@ -2736,6 +2731,35 @@ tcp   LISTEN 0 128 0.0.0.0:27036 0.0.0.0:* users:((\"game-store\",pid=400,fd=7))
         let partial: Defaults = serde_json::from_str("{\"incoming\": \"reject\"}").unwrap();
         assert_eq!((partial.incoming.as_str(), partial.outgoing.as_str()), ("reject", "accept"));
         assert_eq!(demo_mock_state(true).defaults.incoming, "drop");
+    }
+
+    #[test]
+    fn test_turn_on_plan_upnp_never_opens_all_local_udp_ports() {
+        let mut st = demo_mock_state(true);
+        st.enabled = false;
+        let mut info = HashMap::new();
+        info.insert(
+            "enp1s0".into(),
+            NetInfo {
+                name: "enp1s0".into(),
+                networks: vec!["10.1.2.0/24".into()],
+                addresses: vec!["10.1.2.50".into()],
+                state: "UP".into(),
+                gateway: "10.1.2.1".into(),
+            },
+        );
+        let plan = turn_on_plan(&st, &[], &info);
+        let upnp = plan.iter().find(|p| p.key == "upnp").expect("upnp item");
+        assert_eq!(upnp.fields["local_ports"], "1900");
+        assert_eq!(upnp.fields["local_addresses"], "239.255.255.250");
+        assert!(upnp.fields.get("remote_ports").is_none());
+        assert!(
+            upnp.commands
+                .iter()
+                .all(|c| !c.contains("port 1900 to any")),
+            "must never open all local UDP ports from sport 1900: {:?}",
+            upnp.commands
+        );
     }
 }
 

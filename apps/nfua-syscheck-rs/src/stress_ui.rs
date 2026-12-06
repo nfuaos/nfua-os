@@ -14,13 +14,6 @@ pub(super) const DURATIONS: [(&str, Option<u64>); 5] = [
     ("Manual (∞)", None),
 ];
 
-const MODE_SUBTITLES: [&str; 4] = [
-    "Per-core checksum burn",
-    "4-pattern bit-flip verify",
-    "Offscreen shader burn",
-    "CPU + GPU together",
-];
-
 const CPU_OPTS: [(&str, CoreSel); 3] = [
     ("All Cores", CoreSel::All),
     ("Half Cores", CoreSel::Half),
@@ -385,22 +378,37 @@ fn controls(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
     let pal = *c.pal;
     let running = st.running();
     let mut y = y0;
-    y += c.label(x, y, x + w, "Hardware Stress & Stability", 14.0, FontRole::UiBold, pal.tok.text);
+    y += c.label(
+        x,
+        y,
+        x + w,
+        crate::i18n::tr("Hardware Stress & Stability"),
+        14.0,
+        FontRole::UiBold,
+        pal.tok.text,
+    );
     y += c.s(2);
     y += c.wrapped(
         x,
         y,
         w,
-        "Finds unstable overclocks, undervolts, memory timings and weak cooling. Every test stops itself at its thermal limit, and Esc stops it at once.",
+        crate::i18n::tr("Finds unstable overclocks, undervolts, memory timings and weak cooling. Every test stops itself at its thermal limit, and Esc stops it at once."),
         11.5,
         FontRole::UiRegular,
         pal.tok.muted,
     );
     y += c.s(12);
 
-    // Mode tiles: 4 in a row, 2 x 2 when narrow.
+    // Mode tiles: 4 in a row when every title/subtitle fits cleanly, 2 x 2 when narrow/longer.
     let tgap = c.s(10);
-    let cols = if (w - tgap * 3) / 4 >= c.s(150) { 4 } else { 2 };
+    let mut max_mode_tw = 0i32;
+    for (i, kind) in StressKind::ALL.iter().enumerate() {
+        let lw = c.text_w(crate::i18n::tr(kind.label()), 13.0, FontRole::UiBold);
+        let sw = c.text_w(crate::i18n::stress_mode_subtitle(i), 11.0, FontRole::UiRegular);
+        max_mode_tw = max_mode_tw.max(lw).max(sw);
+    }
+    let min_tile_w = (max_mode_tw + c.s(54)).max(c.s(150));
+    let cols = if (w - tgap * 3) / 4 >= min_tile_w { 4 } else { 2 };
     let tw = (w - tgap * (cols - 1)) / cols;
     let th = c.s(66);
     for (i, kind) in StressKind::ALL.iter().enumerate() {
@@ -428,12 +436,12 @@ fn controls(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
         }
         let title_col = if !enabled && !sel { pal.text_disabled } else { pal.tok.text };
         let lx = tx + c.s(42);
-        c.label(lx, ty + c.s(13), tx + tw - c.s(8), kind.label(), 13.0, FontRole::UiBold, title_col);
+        c.label(lx, ty + c.s(13), tx + tw - c.s(8), crate::i18n::tr(kind.label()), 13.0, FontRole::UiBold, title_col);
         c.label(
             lx,
             ty + c.s(36),
             tx + tw - c.s(8),
-            MODE_SUBTITLES[i],
+            crate::i18n::stress_mode_subtitle(i),
             11.0,
             FontRole::UiRegular,
             if enabled || sel { pal.tok.muted } else { pal.text_disabled },
@@ -446,7 +454,14 @@ fn controls(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
     // Option rows.
     let ph = c.s(28);
     let pgap = c.s(8);
-    let label_w = c.s(92);
+    let dur_title = crate::i18n::tr("Duration");
+    let (otitle_key, opts_raw) = st.option_labels();
+    let otitle = crate::i18n::tr(otitle_key);
+    let label_w = c
+        .text_w(dur_title, 11.5, FontRole::UiBold)
+        .max(c.text_w(otitle, 11.5, FontRole::UiBold))
+        .saturating_add(c.s(14))
+        .max(c.s(92));
     let option_row = |c: &mut Ctx, y: i32, title: &str, items: &[(&str, bool)], mk: fn(usize) -> HitId| -> i32 {
         c.label_mid(x, y, ph, x + label_w, title, 11.5, FontRole::UiBold, pal.tok.muted);
         let mut px = x + label_w;
@@ -465,15 +480,22 @@ fn controls(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
     let durs: Vec<(&str, bool)> = DURATIONS
         .iter()
         .enumerate()
-        .map(|(i, (l, _))| (*l, i == st.dur_idx))
+        .map(|(i, (l, _))| (crate::i18n::tr(l), i == st.dur_idx))
         .collect();
-    y += option_row(c, y, "Duration", &durs, HitId::StressDur) + c.s(10);
-    let (otitle, opts) = st.option_labels();
+    y += option_row(c, y, dur_title, &durs, HitId::StressDur) + c.s(10);
+    let opts: Vec<(&str, bool)> = opts_raw
+        .into_iter()
+        .map(|(l, s)| (crate::i18n::tr(l), s))
+        .collect();
     y += option_row(c, y, otitle, &opts, HitId::StressOpt) + c.s(16);
 
     // Primary action.
     let bh = c.s(44);
-    let label = if running { "STOP TEST" } else { "Start Test" };
+    let label = if running {
+        crate::i18n::tr("STOP TEST")
+    } else {
+        crate::i18n::tr("Start Test")
+    };
     let bw = (c.text_w(label, 14.0, FontRole::UiBold) + c.s(64)).max(c.s(200));
     let id = HitId::StressStartStop;
     let hov = c.hover == Some(id) || c.pressed == Some(id);
@@ -495,25 +517,30 @@ fn controls(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
     c.hit(id, x, y, bw, bh, true);
 
     let hint_x = x + bw + c.s(16);
+    let avail_hint = x + w - hint_x;
     let cfg = st.config().normalized();
-    let hint1 = match st.kind {
-        StressKind::Cpu | StressKind::Ram => format!("CPU cutoff {:.0} °C", cfg.cpu_cutoff_c),
-        StressKind::Gpu => format!("GPU cutoff {:.0} °C", cfg.gpu_cutoff_c),
-        StressKind::Power => format!(
-            "CPU cutoff {:.0} °C · GPU cutoff {:.0} °C",
-            cfg.cpu_cutoff_c, cfg.gpu_cutoff_c
-        ),
-    };
+    let hint1 = crate::i18n::stress_cutoff_hint(st.kind, cfg.cpu_cutoff_c, cfg.gpu_cutoff_c);
     let hint2 = if running {
-        "Esc or STOP TEST ends the run and frees every thread."
+        crate::i18n::tr("Esc or STOP TEST ends the run and frees every thread.")
     } else {
-        "Leaving this tab or closing the window stops a running test."
+        crate::i18n::tr("Leaving this tab or closing the window stops a running test.")
     };
-    let lh = c.line_h(11.5, FontRole::UiRegular);
-    let hy = y + (bh - lh * 2) / 2;
-    c.label(hint_x, hy, x + w, &hint1, 11.5, FontRole::UiBold, pal.tok.text);
-    c.label(hint_x, hy + lh, x + w, hint2, 11.5, FontRole::UiRegular, pal.tok.muted);
-    y += bh;
+    if avail_hint >= c.s(220) {
+        let was = c.draw;
+        c.draw = false;
+        let h1 = c.wrapped(hint_x, 0, avail_hint, &hint1, 11.5, FontRole::UiBold, pal.tok.text);
+        let h2 = c.wrapped(hint_x, 0, avail_hint, hint2, 11.5, FontRole::UiRegular, pal.tok.muted);
+        c.draw = was;
+        let hints_h = h1 + h2;
+        let hy = y + ((bh - hints_h) / 2).max(0);
+        c.wrapped(hint_x, hy, avail_hint, &hint1, 11.5, FontRole::UiBold, pal.tok.text);
+        c.wrapped(hint_x, hy + h1, avail_hint, hint2, 11.5, FontRole::UiRegular, pal.tok.muted);
+        y += bh.max(hints_h);
+    } else {
+        y += bh + c.s(8);
+        y += c.wrapped(x, y, w, &hint1, 11.5, FontRole::UiBold, pal.tok.text);
+        y += c.wrapped(x, y, w, hint2, 11.5, FontRole::UiRegular, pal.tok.muted);
+    }
 
     if st.sandbox {
         y += c.s(10);
@@ -521,11 +548,10 @@ fn controls(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
             x,
             y,
             w,
-            &format!(
-                "Safe sandbox: started from an agent session, test harness, or read-only mode — runs are capped at {} s, {} CPU threads and {} MiB RAM, and the GPU is not loaded.",
+            &crate::i18n::stress_sandbox_note(
                 stress::SANDBOX_MAX_SECS,
                 stress::SANDBOX_MAX_THREADS,
-                stress::SANDBOX_MAX_RAM_BYTES / (1024 * 1024)
+                stress::SANDBOX_MAX_RAM_BYTES / (1024 * 1024),
             ),
             11.5,
             FontRole::UiRegular,
@@ -534,7 +560,8 @@ fn controls(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
     }
     if let Some(m) = st.message.as_deref() {
         y += c.s(10);
-        y += c.wrapped(x, y, w, m, 12.0, FontRole::UiBold, pal.bad_fg);
+        let m_tr = crate::i18n::stress_reason_tr(m);
+        y += c.wrapped(x, y, w, &m_tr, 12.0, FontRole::UiBold, pal.bad_fg);
     }
     y - y0
 }
@@ -634,35 +661,39 @@ fn tiles_for(pal: &Palette, kind: StressKind, s: Option<&StressSnapshot>) -> Vec
     let none = || "—".to_string();
     let cpu_temp = |s: Option<&StressSnapshot>| {
         let mut t = tile(
-            "CPU TEMP",
+            crate::i18n::tr("CPU TEMP"),
             s.map_or_else(none, |s| o(s.cpu_temp_c, 0) + if s.cpu_temp_c.is_some() { " °C" } else { "" }),
             s.map_or_else(
-                || format!("cutoff {:.0} °C", stress::DEFAULT_CPU_CUTOFF_C),
-                |s| format!("peak {} · cutoff {:.0}", o(s.cpu_peak_temp_c, 0), s.cpu_cutoff_c),
+                || crate::i18n::stress_tile_cutoff(stress::DEFAULT_CPU_CUTOFF_C),
+                |s| crate::i18n::stress_tile_peak_cutoff(&o(s.cpu_peak_temp_c, 0), s.cpu_cutoff_c),
             ),
         );
         t.col = s.and_then(|s| temp_col(pal, s.cpu_temp_c, s.cpu_cutoff_c));
         t
     };
     let cpu_mhz = |s: Option<&StressSnapshot>| {
-        tile("CPU CLOCK", s.map_or_else(none, |s| o(s.cpu_mhz, 0)), "MHz, average")
+        tile(
+            crate::i18n::tr("CPU CLOCK"),
+            s.map_or_else(none, |s| o(s.cpu_mhz, 0)),
+            crate::i18n::tr("MHz, average"),
+        )
     };
     let cpu_w = |s: Option<&StressSnapshot>| {
         tile(
-            "CPU PACKAGE",
+            crate::i18n::tr("CPU PACKAGE"),
             s.map_or_else(none, |s| o(s.cpu_watts, 0) + if s.cpu_watts.is_some() { " W" } else { "" }),
             if s.is_some_and(|s| s.cpu_watts.is_none()) {
-                "energy counter not readable"
+                crate::i18n::tr("energy counter not readable")
             } else {
-                "watts"
+                crate::i18n::tr("watts")
             },
         )
     };
     let hw = |s: Option<&StressSnapshot>| {
         let mut t = tile(
-            "HW ERRORS",
+            crate::i18n::tr("HW ERRORS"),
             s.map_or_else(none, |s| s.hw_errors_delta.map_or("—".into(), |v| v.to_string())),
-            "machine-check / ECC Δ",
+            crate::i18n::tr("machine-check / ECC Δ"),
         );
         if s.and_then(|s| s.hw_errors_delta).unwrap_or(0) > 0 {
             t.col = Some(pal.bad_fg);
@@ -673,43 +704,61 @@ fn tiles_for(pal: &Palette, kind: StressKind, s: Option<&StressSnapshot>) -> Vec
     let sens = gpu.and_then(|g| g.sensors.as_ref());
     let gpu_temp = || {
         let mut t = tile(
-            "GPU TEMP",
+            crate::i18n::tr("GPU TEMP"),
             sens.and_then(|x| x.temp_c).map_or_else(none, |v| format!("{v:.0} °C")),
             s.map_or_else(
-                || format!("cutoff {:.0} °C", stress::DEFAULT_GPU_CUTOFF_C),
-                |s| format!("cutoff {:.0} °C", s.gpu_cutoff_c),
+                || crate::i18n::stress_tile_cutoff(stress::DEFAULT_GPU_CUTOFF_C),
+                |s| crate::i18n::stress_tile_cutoff(s.gpu_cutoff_c),
             ),
         );
         t.col = s.and_then(|s| temp_col(pal, sens.and_then(|x| x.temp_c), s.gpu_cutoff_c));
         t
     };
-    let gpu_load = || tile("GPU LOAD", sens.and_then(|x| x.load_pct).map_or_else(none, |v| format!("{v:.0} %")), "utilisation");
-    let gpu_w = || tile("GPU POWER", sens.and_then(|x| x.watts).map_or_else(none, |v| format!("{v:.0} W")), "board watts");
-    let fps = || {
+    let gpu_load = || {
         tile(
-            "FPS",
-            gpu.map_or_else(none, |g| format!("{:.1}", g.fps)),
-            gpu.map_or_else(|| "offscreen render".to_string(), |g| g.resolution.clone()),
+            crate::i18n::tr("GPU LOAD"),
+            sens.and_then(|x| x.load_pct).map_or_else(none, |v| format!("{v:.0} %")),
+            crate::i18n::tr("utilisation"),
         )
     };
-    let fan = || tile("FAN", sens.and_then(|x| x.fan_pct).map_or_else(none, |v| format!("{v:.0} %")), "GPU fan duty");
+    let gpu_w = || {
+        tile(
+            crate::i18n::tr("GPU POWER"),
+            sens.and_then(|x| x.watts).map_or_else(none, |v| format!("{v:.0} W")),
+            crate::i18n::tr("board watts"),
+        )
+    };
+    let fps = || {
+        tile(
+            crate::i18n::tr("FPS"),
+            gpu.map_or_else(none, |g| format!("{:.1}", g.fps)),
+            gpu.map_or_else(|| crate::i18n::tr("offscreen render").to_string(), |g| g.resolution.clone()),
+        )
+    };
+    let fan = || {
+        tile(
+            crate::i18n::tr("FAN"),
+            sens.and_then(|x| x.fan_pct).map_or_else(none, |v| format!("{v:.0} %")),
+            crate::i18n::tr("GPU fan duty"),
+        )
+    };
     let clocks = || {
         tile(
-            "CORE / MEM",
+            crate::i18n::tr("CORE / MEM"),
             sens.map_or_else(none, |x| format!("{} / {}", o(x.core_mhz, 0), o(x.mem_mhz, 0))),
-            "MHz",
+            crate::i18n::tr("MHz"),
         )
     };
     let throttle = || {
         let v = sens.and_then(|x| x.throttle.clone());
         let mut t = tile(
-            "THROTTLING",
+            crate::i18n::tr("THROTTLING"),
             match v.as_deref() {
                 None => "—".into(),
-                Some("") => "None".into(),
-                Some(r) => r.to_string(),
+                Some("") => crate::i18n::tr("None").into(),
+                Some(r) => crate::i18n::stress_throttle_val_tr(r).into_owned(),
             },
-            "clock limit reasons",
+            crate::i18n::tr("clock limit reasons"),
         );
         if v.as_deref().is_some_and(|r| !r.is_empty()) {
             t.col = Some(pal.warn_fg);
@@ -718,14 +767,12 @@ fn tiles_for(pal: &Palette, kind: StressKind, s: Option<&StressSnapshot>) -> Vec
     };
     let renderer = || {
         let mut t = tile(
-            "RENDERER",
+            crate::i18n::tr("RENDERER"),
             gpu.map_or_else(none, |g| {
                 if g.renderer.is_empty() {
                     "—".into()
-                } else if g.software {
-                    "Software".into()
                 } else {
-                    "Hardware".into()
+                    crate::i18n::stress_renderer_kind_tr(g.software).into()
                 }
             }),
             gpu.map_or_else(String::new, |g| g.renderer.clone()),
@@ -737,8 +784,12 @@ fn tiles_for(pal: &Palette, kind: StressKind, s: Option<&StressSnapshot>) -> Vec
     };
     let errs = |s: Option<&StressSnapshot>| {
         let n = s.map_or(0, |s| s.errors_total);
-        let mut t = tile("ERRORS", s.map_or_else(none, |_| n.to_string()), "checksum + bit flips");
-        t.col = Some(if n > 0 { pal.bad_fg } else { pal.good_fg }).filter(|_| s.is_some());
+        let mut t = tile(
+            crate::i18n::tr("ERRORS"),
+            s.map_or_else(none, |_| n.to_string()),
+            crate::i18n::tr("checksum + bit flips"),
+        );
+        t.col = s.is_some().then_some(if n > 0 { pal.bad_fg } else { pal.good_fg });
         t
     };
     match kind {
@@ -750,9 +801,21 @@ fn tiles_for(pal: &Palette, kind: StressKind, s: Option<&StressSnapshot>) -> Vec
                 cpu_temp(s),
                 cpu_mhz(s),
                 cpu_w(s),
-                tile("CPU LOAD", s.map_or_else(none, |s| o(s.cpu_load_pct, 0) + if s.cpu_load_pct.is_some() { " %" } else { "" }), "whole system"),
-                tile("CHECKED BATCHES", s.map_or_else(none, |_| it.to_string()), "vs golden checksums"),
-                tile("THREADS", s.map_or_else(none, |_| n.to_string()), format!("{pinned} pinned to their core")),
+                tile(
+                    crate::i18n::tr("CPU LOAD"),
+                    s.map_or_else(none, |s| o(s.cpu_load_pct, 0) + if s.cpu_load_pct.is_some() { " %" } else { "" }),
+                    crate::i18n::tr("whole system"),
+                ),
+                tile(
+                    crate::i18n::tr("CHECKED BATCHES"),
+                    s.map_or_else(none, |_| it.to_string()),
+                    crate::i18n::tr("vs golden checksums"),
+                ),
+                tile(
+                    crate::i18n::tr("THREADS"),
+                    s.map_or_else(none, |_| n.to_string()),
+                    crate::i18n::stress_tile_pinned(pinned),
+                ),
                 errs(s),
                 hw(s),
             ]
@@ -760,20 +823,41 @@ fn tiles_for(pal: &Palette, kind: StressKind, s: Option<&StressSnapshot>) -> Vec
         StressKind::Ram => {
             let r = s.and_then(|s| s.ram.as_ref());
             let mut flips = tile(
-                "BIT-FLIP ERRORS",
+                crate::i18n::tr("BIT-FLIP ERRORS"),
                 r.map_or_else(none, |r| r.bit_errors.to_string()),
-                if r.is_some_and(|r| r.bit_errors > 0) { "UNSTABLE RAM" } else { "0 = pass" },
+                if r.is_some_and(|r| r.bit_errors > 0) {
+                    crate::i18n::tr("UNSTABLE RAM")
+                } else {
+                    crate::i18n::tr("0 = pass")
+                },
             );
             flips.col = r.map(|r| if r.bit_errors > 0 { pal.bad_fg } else { pal.good_fg });
+            let unit_gib = if crate::i18n::is_uk() { "ГіБ" } else { "GiB" };
+            let unit_gbps = if crate::i18n::is_uk() { "ГБ/с" } else { "GB/s" };
             vec![
-                tile("TESTED", r.map_or_else(none, |r| format!("{:.2} GiB", r.tested_gib)), "safe slice of free RAM"),
                 tile(
-                    "PATTERN",
-                    r.map_or_else(none, |r| short_pattern(&r.pattern).to_string()),
-                    r.map_or_else(|| "4 patterns, cycling".into(), |r| r.pattern.clone()),
+                    crate::i18n::tr("TESTED"),
+                    r.map_or_else(none, |r| format!("{:.2} {unit_gib}", r.tested_gib)),
+                    crate::i18n::tr("safe slice of free RAM"),
                 ),
-                tile("PASSES", r.map_or_else(none, |r| r.passes.to_string()), "completed patterns"),
-                tile("BANDWIDTH", r.map_or_else(none, |r| format!("{:.1} GB/s", r.gbps)), r.map_or_else(String::new, |r| format!("{} threads", r.threads))),
+                tile(
+                    crate::i18n::tr("PATTERN"),
+                    r.map_or_else(none, |r| crate::i18n::tr_dyn_or(short_pattern(&r.pattern)).into_owned()),
+                    r.map_or_else(
+                        || crate::i18n::tr("4 patterns, cycling").into(),
+                        |r| crate::i18n::tr_dyn_or(&r.pattern).into_owned(),
+                    ),
+                ),
+                tile(
+                    crate::i18n::tr("PASSES"),
+                    r.map_or_else(none, |r| r.passes.to_string()),
+                    crate::i18n::tr("completed patterns"),
+                ),
+                tile(
+                    crate::i18n::tr("BANDWIDTH"),
+                    r.map_or_else(none, |r| format!("{:.1} {unit_gbps}", r.gbps)),
+                    r.map_or_else(String::new, |r| crate::i18n::stress_tile_threads(r.threads)),
+                ),
                 flips,
                 cpu_temp(s),
                 cpu_mhz(s),
@@ -800,60 +884,80 @@ fn telemetry(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
     let snap = st.snap.as_ref();
     let shown_kind = snap.map_or(st.kind, |s| s.kind);
     let mut y = y0;
-    y += c.label(x, y, x + w, "Live Telemetry", 14.0, FontRole::UiBold, pal.tok.text);
+    y += c.label(
+        x,
+        y,
+        x + w,
+        crate::i18n::tr("Live Telemetry"),
+        14.0,
+        FontRole::UiBold,
+        pal.tok.text,
+    );
     y += c.s(10);
 
     // 1. Status banner.
     let (headline, detail, bg, border, fg) = match snap {
         None => (
-            "READY".to_string(),
-            "Choose a test and press Start Test. Live readings appear here twice a second.".to_string(),
+            crate::i18n::tr("READY").to_string(),
+            crate::i18n::tr("Choose a test and press Start Test. Live readings appear here twice a second.").to_string(),
             pal.tok.card2,
             pal.tok.border,
             pal.tok.text,
         ),
         Some(s) => {
             let detail = if s.errors_total > 0 {
-                s.first_error.clone().unwrap_or_default()
+                s.first_error
+                    .as_deref()
+                    .map(|e| crate::i18n::stress_reason_tr(e).into_owned())
+                    .unwrap_or_default()
             } else if s.hw_errors_delta.unwrap_or(0) > 0 {
-                format!(
-                    "The kernel logged {} new machine-check / ECC event(s) during the run.",
-                    s.hw_errors_delta.unwrap_or(0)
-                )
+                crate::i18n::stress_mce_detail(s.hw_errors_delta.unwrap_or(0))
             } else if let Some(r) = &s.stop_reason {
-                r.clone()
+                crate::i18n::stress_reason_tr(r).into_owned()
             } else if s.running {
-                format!("{} running — every result matches its reference so far.", s.kind.label())
+                crate::i18n::stress_running_detail(s.kind)
             } else {
                 String::new()
             };
             if s.errors_total > 0 || s.hw_errors_delta.unwrap_or(0) > 0 {
                 let n = s.errors_total.max(s.hw_errors_delta.unwrap_or(0));
                 (
-                    format!("{n} ERROR{} DETECTED", if n == 1 { "" } else { "S" }),
+                    crate::i18n::stress_error_banner_head(n),
                     detail,
                     pal.bad_bg,
                     pal.tok.danger,
                     pal.bad_fg,
                 )
             } else if s.verdict == "THERMAL STOP" {
-                ("STOPPED SAFELY".into(), detail, pal.warn_bg, pal.warn_border, pal.warn_fg)
+                (
+                    crate::i18n::tr("STOPPED SAFELY").into(),
+                    detail,
+                    pal.warn_bg,
+                    pal.warn_border,
+                    pal.warn_fg,
+                )
             } else {
-                ("0 ERRORS — STABLE".into(), detail, pal.good_bg, pal.good_border, pal.good_fg)
+                (
+                    crate::i18n::tr("0 ERRORS — STABLE").into(),
+                    detail,
+                    pal.good_bg,
+                    pal.good_border,
+                    pal.good_fg,
+                )
             }
         }
     };
     let bpad = c.s(14);
-    let head_h = c.line_h(18.0, FontRole::UiBold);
     let state_txt = match snap {
-        Some(s) if s.running => format!("RUNNING · {}", fmt_mmss(s.elapsed_s)),
-        Some(s) => format!("FINISHED · {}", fmt_mmss(s.elapsed_s)),
-        None => "IDLE".into(),
+        Some(s) => crate::i18n::stress_banner_state_tr(s.running, &fmt_mmss(s.elapsed_s)),
+        None => crate::i18n::tr("IDLE").into(),
     };
     let state_w = c.text_w(&state_txt, 11.5, FontRole::UiBold);
+    let head_avail = (w - bpad * 2 - state_w - c.s(12)).max(80);
     let text_w = w - bpad * 2;
     let was = c.draw;
     c.draw = false;
+    let head_h = c.wrapped(x + bpad, 0, head_avail, &headline, 18.0, FontRole::UiBold, fg);
     let det_h = if detail.is_empty() {
         0
     } else {
@@ -866,8 +970,9 @@ fn telemetry(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
         // Thick crimson edge so an unstable result reads at a glance.
         c.surf.fill_rect(x + c.s(1), y + c.s(8), c.s(4), bh - c.s(16), pal.tok.danger);
     }
-    c.label(x + bpad, y + bpad, x + w - bpad - state_w - c.s(12), &headline, 18.0, FontRole::UiBold, fg);
-    c.label_mid(x + w - bpad - state_w, y + bpad, head_h, x + w, &state_txt, 11.5, FontRole::UiBold, fg);
+    c.wrapped(x + bpad, y + bpad, head_avail, &headline, 18.0, FontRole::UiBold, fg);
+    let head_line_h = c.line_h(18.0, FontRole::UiBold);
+    c.label_mid(x + w - bpad - state_w, y + bpad, head_line_h, x + w, &state_txt, 11.5, FontRole::UiBold, fg);
     if !detail.is_empty() {
         c.wrapped(
             x + bpad,
@@ -883,19 +988,27 @@ fn telemetry(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
 
     // 2. Timer + countdown bar.
     let (left, right, frac) = match snap {
-        None => ("Elapsed 00:00".to_string(), "Duration: ".to_string() + DURATIONS[st.dur_idx].0, 0.0),
+        None => (
+            crate::i18n::tr("Elapsed 00:00").to_string(),
+            format!(
+                "{}{}",
+                crate::i18n::tr("Duration: "),
+                crate::i18n::tr(DURATIONS[st.dur_idx].0)
+            ),
+            0.0,
+        ),
         Some(s) => {
             let right = match (s.duration_s, s.finished) {
-                (_, true) => "Done".to_string(),
-                (Some(d), false) => format!("Remaining {}", fmt_mmss(d - s.elapsed_s)),
-                (None, false) => "Manual — runs until stopped".to_string(),
+                (_, true) => crate::i18n::tr("Done").to_string(),
+                (Some(d), false) => crate::i18n::stress_remaining_tr(&fmt_mmss(d - s.elapsed_s)),
+                (None, false) => crate::i18n::tr("Manual — runs until stopped").to_string(),
             };
             let frac = match s.duration_s {
                 _ if s.finished => 1.0,
                 Some(d) if d > 0.0 => (s.elapsed_s / d).clamp(0.0, 1.0),
                 _ => 0.0,
             };
-            (format!("Elapsed {}", fmt_mmss(s.elapsed_s)), right, frac)
+            (crate::i18n::checkup_elapsed_tr(&fmt_mmss(s.elapsed_s)), right, frac)
         }
     };
     let lh = c.label(x, y, x + w / 2, &left, 12.0, FontRole::UiBold, pal.tok.text);
@@ -911,10 +1024,18 @@ fn telemetry(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
     }
     y += bar_h + c.s(14);
 
-    // 3. Stat tiles.
+    // 3. Stat tiles (dynamically 4 or 2 columns so translated labels/subtitles never clip).
     let tiles = tiles_for(&pal, shown_kind, snap);
     let tgap = c.s(10);
-    let cols = if (w - tgap * 3) / 4 >= c.s(140) { 4 } else { 2 };
+    let mut max_stat_w = 0i32;
+    for t in &tiles {
+        let lw = c.text_w(t.label, 10.0, FontRole::UiBold);
+        let vw = c.text_w(&t.value, 17.0, FontRole::UiBold);
+        let sw = c.text_w(&t.sub, 10.0, FontRole::UiRegular);
+        max_stat_w = max_stat_w.max(lw).max(vw).max(sw);
+    }
+    let min_stat_w = (max_stat_w + c.s(26)).max(c.s(140));
+    let cols = if (w - tgap * 3) / 4 >= min_stat_w { 4 } else { 2 };
     let tw = (w - tgap * (cols - 1)) / cols;
     let th = c.s(70);
     for (i, t) in tiles.iter().enumerate() {
@@ -937,21 +1058,13 @@ fn telemetry(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
     if let Some(s) = snap.filter(|s| !s.cores.is_empty()) {
         let pinned = s.cores.iter().filter(|cs| cs.pinned).count();
         let bad = s.cores.iter().filter(|cs| cs.errors > 0).count();
-        y += c.label(x, y, x + w, "Per-Core Status", 12.5, FontRole::UiBold, pal.tok.text);
-        y += c.label(
+        y += c.label(x, y, x + w, crate::i18n::tr("Per-Core Status"), 12.5, FontRole::UiBold, pal.tok.text);
+        let sub_cores = crate::i18n::stress_cores_sub_tr(s.cores.len(), pinned, bad);
+        y += c.wrapped(
             x,
             y,
-            x + w,
-            &format!(
-                "{} threads, {} pinned · {}",
-                s.cores.len(),
-                pinned,
-                if bad == 0 {
-                    "every core matches its golden checksum".to_string()
-                } else {
-                    format!("{bad} core(s) returned a wrong checksum")
-                }
-            ),
+            w,
+            &sub_cores,
             11.0,
             FontRole::UiRegular,
             if bad > 0 { pal.bad_fg } else { pal.tok.muted },
@@ -991,18 +1104,20 @@ fn telemetry(c: &mut Ctx, st: &StressUi, x: i32, y0: i32, w: i32) -> i32 {
                 x,
                 y,
                 w,
-                &format!("Software renderer ({}): no hardware GPU context is available, so this load runs on the CPU and says nothing about the graphics card.", g.renderer),
+                &crate::i18n::stress_sw_renderer_warn(&g.renderer),
                 11.5,
                 FontRole::UiBold,
                 pal.warn_fg,
             ) + c.s(6);
         }
         if let Some(e) = &g.error {
-            y += c.wrapped(x, y, w, &format!("GPU: {e}"), 11.5, FontRole::UiBold, pal.bad_fg) + c.s(6);
+            let gpu_lbl = if crate::i18n::is_uk() { "ГП" } else { "GPU" };
+            y += c.wrapped(x, y, w, &format!("{gpu_lbl}: {e}"), 11.5, FontRole::UiBold, pal.bad_fg) + c.s(6);
         }
     }
     for n in snap.map(|s| s.notes.as_slice()).unwrap_or(&[]) {
-        y += c.wrapped(x, y, w, n, 11.0, FontRole::UiRegular, pal.tok.muted) + c.s(4);
+        let n_tr = crate::i18n::stress_note_tr(n);
+        y += c.wrapped(x, y, w, &n_tr, 11.0, FontRole::UiRegular, pal.tok.muted) + c.s(4);
     }
     y - y0
 }
@@ -1014,8 +1129,16 @@ fn sparkline(c: &mut Ctx, snap: Option<&StressSnapshot>, kind: StressKind, x: i3
     let head = c.line_h(11.0, FontRole::UiBold);
     let temp_col = mix_rgb(pal.tok.warning, pal.tok.danger, 0.35);
     let load_col = pal.tok.accent;
-    let tlabel = if kind == StressKind::Gpu { "GPU temperature (°C)" } else { "CPU temperature (°C)" };
-    let llabel = if kind == StressKind::Gpu { "GPU load (%)" } else { "CPU load (%)" };
+    let tlabel = if kind == StressKind::Gpu {
+        crate::i18n::tr("GPU temperature (°C)")
+    } else {
+        crate::i18n::tr("CPU temperature (°C)")
+    };
+    let llabel = if kind == StressKind::Gpu {
+        crate::i18n::tr("GPU load (%)")
+    } else {
+        crate::i18n::tr("CPU load (%)")
+    };
     let sw = c.s(10);
     if c.vis(y, head) {
         c.surf.fill_rect(x, y + (head - sw) / 2, sw, sw, temp_col);
@@ -1052,7 +1175,7 @@ fn sparkline(c: &mut Ctx, snap: Option<&StressSnapshot>, kind: StressKind, x: i3
             c.surf.fill_rect(dx, cy, dash.min(px0 + pw - dx), c.s(1).max(1), pal.tok.danger);
             dx += dash * 2;
         }
-        let cut_lbl = format!("cutoff {cutoff:.0} °C");
+        let cut_lbl = crate::i18n::stress_sparkline_cutoff(cutoff);
         let cw = c.text_w(&cut_lbl, 10.0, FontRole::UiRegular);
         let lh10 = c.line_h(10.0, FontRole::UiRegular);
         c.label(px0 + pw - cw - c.s(4), (cy - lh10 - c.s(1)).max(py0), px0 + pw, &cut_lbl, 10.0, FontRole::UiRegular, pal.bad_fg);
@@ -1084,7 +1207,7 @@ fn sparkline(c: &mut Ctx, snap: Option<&StressSnapshot>, kind: StressKind, x: i3
             series(&|smp: &stress::Sample| smp.temp_c, &map_t, temp_col);
         }
     } else {
-        let msg = "History appears here while a test runs.";
+        let msg = crate::i18n::tr("History appears here while a test runs.");
         let mw = c.text_w(msg, 11.5, FontRole::UiRegular);
         c.label_mid(px0 + (pw - mw) / 2, py0, ph, px0 + pw, msg, 11.5, FontRole::UiRegular, pal.tok.muted);
     }

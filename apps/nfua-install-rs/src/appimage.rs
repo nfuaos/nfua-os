@@ -208,8 +208,13 @@ pub fn elf_info(path: &Path) -> Result<ElfInfo, String> {
     };
     let offset = shoff.saturating_add(shentsize.saturating_mul(shnum));
     let mut update_info = String::new();
-    if offset > 0 && offset < size && matches!(shentsize, 40 | 64) && shnum > 0 && shnum <= 4096 {
-        if f.seek(SeekFrom::Start(shoff)).is_ok() {
+    if offset > 0
+        && offset < size
+        && matches!(shentsize, 40 | 64)
+        && shnum > 0
+        && shnum <= 4096
+        && f.seek(SeekFrom::Start(shoff)).is_ok()
+    {
             let tbl_len = (shentsize * shnum) as usize;
             let mut table = vec![0u8; tbl_len];
             if f.read_exact(&mut table).is_ok() {
@@ -254,7 +259,6 @@ pub fn elf_info(path: &Path) -> Result<ElfInfo, String> {
                                 }
                             }
                         }
-                    }
                 }
             }
         }

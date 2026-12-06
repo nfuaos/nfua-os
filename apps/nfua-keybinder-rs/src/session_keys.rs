@@ -65,6 +65,10 @@ fn edit(list: &mut Vec<Hotkey>, path: &str, value: Option<&str>) -> Result<bool,
     });
     match (at, value) {
         (Some(i), None) => {
+            if combo.as_ref().is_ok_and(Accel::is_security_chord) && !session::cad_rebind_allowed()
+            {
+                return Err(crate::plan::cad_notice());
+            }
             list.remove(i);
         }
         (None, None) => return Ok(false),
@@ -166,8 +170,8 @@ mod tests {
             let path = format!("{CUSTOM}{accel}");
             assert_eq!(edit(&mut l, &path, Some(v)).is_ok(), free, "{accel}");
             assert_eq!(edit(&mut l, &path, Some("")).is_ok(), free, "{accel} off");
+            assert_eq!(edit(&mut l, &path, None).is_ok(), free, "{accel} remove");
             assert!(edit(&mut l, &path, Some("/usr/bin/nfua-cad --show")).unwrap());
-            assert!(edit(&mut l, &path, None).unwrap(), "restoring the defaults removes first");
         }
 
         // The note about fullscreen programs survives a new command.

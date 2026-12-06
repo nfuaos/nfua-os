@@ -1,15 +1,15 @@
 #!/bin/sh
 # QEMU tests only (`nfua.test=install`, started by session-start): copy the installer's output
-# (/run/nfua-test/calamares.log) to the serial console, a fresh open each second (the serial login prompt
-# hangs up the port); when the installer's log reports a failed command, also write to the kernel log (the serial console shows it even after the serial login prompt
-# took the port) what keeps the installer's target mounts (/tmp/calamares-root-*) in use: processes with
-# their working folder, root or an open file there, and processes whose own mount namespace holds a copy
-# of the mount; then the installer log's last lines. Runs at most 20 minutes. Reads only.
+# (/run/nfua-test/setup.log, written by test-install) to the serial console, a fresh open each second
+# (the serial login prompt hangs up the port); when the installer failed (a non-zero exit of
+# nfua-setup, or a "FAILED" line), also write to the kernel log (the serial console shows it even after
+# the serial login prompt took the port) what keeps the installer's target mounts (/tmp/nfua-setup-root-*)
+# in use: processes with their working folder, root or an open file there, and processes whose own mount
+# namespace holds a copy of the mount; then the log's last lines. Runs at most 20 minutes. Reads only.
 echo on > /proc/sys/kernel/printk_devkmsg 2>/dev/null || true
 # both the kernel log and a fresh open of the serial port (the login prompt hung up the installer's own one)
 say() { echo "<2>nfua-test $*" > /dev/kmsg 2>/dev/null; echo "nfua-test $*" > /dev/ttyS0 2>/dev/null; }
-log=/root/.cache/calamares/session.log
-out=/run/nfua-test/calamares.log
+out=/run/nfua-test/setup.log
 sent=0
 forward() {
     n="$(wc -l < "$out" 2>/dev/null || echo 0)"
@@ -22,8 +22,8 @@ end=$(( $(date +%s) + 1200 ))
 say "watch started"
 while [ "$(date +%s)" -lt "$end" ]; do
     forward
-    if grep -qs 'returned non-zero exit status\|Installation failed' "$log"; then
-        for mp in $(awk '$5 ~ /^\/tmp\/calamares-root-/ { print $5 }' /proc/self/mountinfo | sort -u); do
+    if grep -qsE '^nfua-setup-test: exit [1-9]|^nfua-setup(-test)?: FAILED' "$out"; then
+        for mp in $(awk '$5 ~ /^\/tmp\/nfua-setup-root-/ { print $5 }' /proc/self/mountinfo | sort -u); do
             say "mounted: $mp"
             for p in /proc/[0-9]*; do
                 pid="${p#/proc/}"
@@ -39,11 +39,17 @@ while [ "$(date +%s)" -lt "$end" ]; do
             done
         done
         ps -eo pid,user,ppid,comm,args --sort=pid 2>/dev/null | grep -v " \[" | while IFS= read -r line; do say "ps: $line"; done
-        grep -h calamares-root /proc/[0-9]*/mountinfo 2>/dev/null | sort | uniq -c | while IFS= read -r line; do say "mountinfo: $line"; done
-        tail -n 60 "$log" | while IFS= read -r line; do say "log: $line"; done
+        grep -h nfua-setup-root /proc/[0-9]*/mountinfo 2>/dev/null | sort | uniq -c | while IFS= read -r line; do say "mountinfo: $line"; done
+        tail -n 60 "$out" | while IFS= read -r line; do say "log: $line"; done
         say "watch done"
         end=$(( $(date +%s) + 120 ))
         while [ "$(date +%s)" -lt "$end" ]; do forward; sleep 1; done
+        exit 0
+    fi
+    if grep -qs '^nfua-setup-test: exit 0' "$out"; then
+        end=$(( $(date +%s) + 30 ))
+        while [ "$(date +%s)" -lt "$end" ]; do forward; sleep 1; done
+        say "watch done"
         exit 0
     fi
     sleep 1

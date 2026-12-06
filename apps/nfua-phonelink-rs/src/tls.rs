@@ -88,12 +88,12 @@ fn openssl() -> Result<&'static OpenSslFns, String> {
                 return Err("libssl.so.3 not available".into());
             }
             macro_rules! sym {
-                ($h:expr, $name:expr) => {{
+                ($h:expr, $name:expr, $ty:ty) => {{
                     let p = libc::dlsym($h, $name.as_ptr());
                     if p.is_null() {
                         return Err(format!("missing OpenSSL symbol {:?}", $name));
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut c_void, $ty>(p)
                 }};
             }
             let peer_sym = {
@@ -111,34 +111,138 @@ fn openssl() -> Result<&'static OpenSslFns, String> {
             Ok(OpenSslFns {
                 _ssl_h: ssl_h,
                 _crypto_h: crypto_h,
-                tls_server_method: sym!(ssl_h, c"TLS_server_method"),
-                tls_client_method: sym!(ssl_h, c"TLS_client_method"),
-                ctx_new: sym!(ssl_h, c"SSL_CTX_new"),
-                ctx_free: sym!(ssl_h, c"SSL_CTX_free"),
-                ctx_use_cert_file: sym!(ssl_h, c"SSL_CTX_use_certificate_file"),
-                ctx_use_key_file: sym!(ssl_h, c"SSL_CTX_use_PrivateKey_file"),
-                ctx_set_verify: sym!(ssl_h, c"SSL_CTX_set_verify"),
-                ssl_new: sym!(ssl_h, c"SSL_new"),
-                ssl_free: sym!(ssl_h, c"SSL_free"),
-                ssl_set_fd: sym!(ssl_h, c"SSL_set_fd"),
-                ssl_accept: sym!(ssl_h, c"SSL_accept"),
-                ssl_connect: sym!(ssl_h, c"SSL_connect"),
-                ssl_read: sym!(ssl_h, c"SSL_read"),
-                ssl_write: sym!(ssl_h, c"SSL_write"),
-                ssl_shutdown: sym!(ssl_h, c"SSL_shutdown"),
-                ssl_get_error: sym!(ssl_h, c"SSL_get_error"),
-                ssl_pending: sym!(ssl_h, c"SSL_pending"),
-                ssl_get_peer_cert: std::mem::transmute(peer_sym),
-                x509_free: sym!(crypto_h, c"X509_free"),
-                i2d_x509: sym!(crypto_h, c"i2d_X509"),
-                x509_get_subject_name: sym!(crypto_h, c"X509_get_subject_name"),
-                x509_name_get_text_by_nid: sym!(crypto_h, c"X509_NAME_get_text_by_NID"),
-                x509_get_x509_pubkey: sym!(crypto_h, c"X509_get_X509_PUBKEY"),
-                i2d_x509_pubkey: sym!(crypto_h, c"i2d_X509_PUBKEY"),
-                bio_new_mem_buf: sym!(crypto_h, c"BIO_new_mem_buf"),
-                bio_free: sym!(crypto_h, c"BIO_free"),
-                pem_read_bio_x509: sym!(crypto_h, c"PEM_read_bio_X509"),
-                crypto_free: sym!(crypto_h, c"CRYPTO_free"),
+                tls_server_method: sym!(
+                    ssl_h,
+                    c"TLS_server_method",
+                    unsafe extern "C" fn() -> *const c_void
+                ),
+                tls_client_method: sym!(
+                    ssl_h,
+                    c"TLS_client_method",
+                    unsafe extern "C" fn() -> *const c_void
+                ),
+                ctx_new: sym!(
+                    ssl_h,
+                    c"SSL_CTX_new",
+                    unsafe extern "C" fn(*const c_void) -> *mut c_void
+                ),
+                ctx_free: sym!(ssl_h, c"SSL_CTX_free", unsafe extern "C" fn(*mut c_void)),
+                ctx_use_cert_file: sym!(
+                    ssl_h,
+                    c"SSL_CTX_use_certificate_file",
+                    unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int
+                ),
+                ctx_use_key_file: sym!(
+                    ssl_h,
+                    c"SSL_CTX_use_PrivateKey_file",
+                    unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int
+                ),
+                ctx_set_verify: sym!(
+                    ssl_h,
+                    c"SSL_CTX_set_verify",
+                    unsafe extern "C" fn(*mut c_void, c_int, Option<VerifyCb>)
+                ),
+                ssl_new: sym!(
+                    ssl_h,
+                    c"SSL_new",
+                    unsafe extern "C" fn(*mut c_void) -> *mut c_void
+                ),
+                ssl_free: sym!(ssl_h, c"SSL_free", unsafe extern "C" fn(*mut c_void)),
+                ssl_set_fd: sym!(
+                    ssl_h,
+                    c"SSL_set_fd",
+                    unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+                ),
+                ssl_accept: sym!(
+                    ssl_h,
+                    c"SSL_accept",
+                    unsafe extern "C" fn(*mut c_void) -> c_int
+                ),
+                ssl_connect: sym!(
+                    ssl_h,
+                    c"SSL_connect",
+                    unsafe extern "C" fn(*mut c_void) -> c_int
+                ),
+                ssl_read: sym!(
+                    ssl_h,
+                    c"SSL_read",
+                    unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int
+                ),
+                ssl_write: sym!(
+                    ssl_h,
+                    c"SSL_write",
+                    unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> c_int
+                ),
+                ssl_shutdown: sym!(
+                    ssl_h,
+                    c"SSL_shutdown",
+                    unsafe extern "C" fn(*mut c_void) -> c_int
+                ),
+                ssl_get_error: sym!(
+                    ssl_h,
+                    c"SSL_get_error",
+                    unsafe extern "C" fn(*const c_void, c_int) -> c_int
+                ),
+                ssl_pending: sym!(
+                    ssl_h,
+                    c"SSL_pending",
+                    unsafe extern "C" fn(*const c_void) -> c_int
+                ),
+                ssl_get_peer_cert: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*const c_void) -> *mut c_void,
+                >(peer_sym),
+                x509_free: sym!(crypto_h, c"X509_free", unsafe extern "C" fn(*mut c_void)),
+                i2d_x509: sym!(
+                    crypto_h,
+                    c"i2d_X509",
+                    unsafe extern "C" fn(*mut c_void, *mut *mut u8) -> c_int
+                ),
+                x509_get_subject_name: sym!(
+                    crypto_h,
+                    c"X509_get_subject_name",
+                    unsafe extern "C" fn(*const c_void) -> *mut c_void
+                ),
+                x509_name_get_text_by_nid: sym!(
+                    crypto_h,
+                    c"X509_NAME_get_text_by_NID",
+                    unsafe extern "C" fn(*mut c_void, c_int, *mut c_char, c_int) -> c_int
+                ),
+                x509_get_x509_pubkey: sym!(
+                    crypto_h,
+                    c"X509_get_X509_PUBKEY",
+                    unsafe extern "C" fn(*const c_void) -> *mut c_void
+                ),
+                i2d_x509_pubkey: sym!(
+                    crypto_h,
+                    c"i2d_X509_PUBKEY",
+                    unsafe extern "C" fn(*mut c_void, *mut *mut u8) -> c_int
+                ),
+                bio_new_mem_buf: sym!(
+                    crypto_h,
+                    c"BIO_new_mem_buf",
+                    unsafe extern "C" fn(*const c_void, c_int) -> *mut c_void
+                ),
+                bio_free: sym!(
+                    crypto_h,
+                    c"BIO_free",
+                    unsafe extern "C" fn(*mut c_void) -> c_int
+                ),
+                pem_read_bio_x509: sym!(
+                    crypto_h,
+                    c"PEM_read_bio_X509",
+                    unsafe extern "C" fn(
+                        *mut c_void,
+                        *mut *mut c_void,
+                        *mut c_void,
+                        *mut c_void,
+                    ) -> *mut c_void
+                ),
+                crypto_free: sym!(
+                    crypto_h,
+                    c"CRYPTO_free",
+                    unsafe extern "C" fn(*mut c_void, *const c_char, c_int)
+                ),
             })
         })
         .as_ref()
@@ -196,7 +300,10 @@ unsafe fn extract_x509_info(fns: &OpenSslFns, x509: *mut c_void) -> (Vec<u8>, Ve
     (cert_der, spki_der, cn)
 }
 
-pub fn parse_pem_cert_info(pem_bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Option<String>), String> {
+/// Parsed X.509 certificate DER, SPKI DER, and optional Common Name.
+pub type PemCertInfo = (Vec<u8>, Vec<u8>, Option<String>);
+
+pub fn parse_pem_cert_info(pem_bytes: &[u8]) -> Result<PemCertInfo, String> {
     let fns = openssl()?;
     unsafe {
         let bio = (fns.bio_new_mem_buf)(pem_bytes.as_ptr().cast(), pem_bytes.len() as c_int);
@@ -242,16 +349,12 @@ pub fn ensure_identity_cert(dir: &Path, device_id: &str) -> Result<CertBundle, S
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");
 
-    let need_gen = if cert_path.exists() && key_path.exists() {
-        match fs::read(&cert_path).ok().and_then(|b| parse_pem_cert_info(&b).ok()) {
-            Some((der, spki, Some(cn))) if !der.is_empty() && !spki.is_empty() && cn == device_id => {
-                false
-            }
-            _ => true,
-        }
-    } else {
-        true
-    };
+    let need_gen = !(cert_path.exists()
+        && key_path.exists()
+        && matches!(
+            fs::read(&cert_path).ok().and_then(|b| parse_pem_cert_info(&b).ok()),
+            Some((der, spki, Some(cn))) if !der.is_empty() && !spki.is_empty() && cn == device_id
+        ));
 
     if need_gen {
         let tmp_cert = dir.join(".cert.pem.tmp");
@@ -315,7 +418,7 @@ pub fn pinned_cert_path(dir: &Path, device_id: &str) -> PathBuf {
 
 pub fn save_pinned_cert(dir: &Path, device_id: &str, der: &[u8]) -> Result<(), String> {
     if der.is_empty() {
-        return Ok(());
+        return Err("refusing to pin empty peer certificate".into());
     }
     let p = pinned_cert_path(dir, device_id);
     if let Some(parent) = p.parent() {

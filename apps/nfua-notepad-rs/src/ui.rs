@@ -1,16 +1,27 @@
 //! 1:1 pixel-perfect NFUA Notepad layout, glyph-accurate hit-testing, word wrap,
-//! scrollbars, inline Find/Replace/GoTo/Path bars, Super User Mode gutter + syntax colors,
+//! scrollbars, inline Find/Replace/GoTo/Path bars, 1-click Plain/Code Mode toggle,
+//! monospace line-number gutter, syntax coloring, split Markdown preview,
 //! and zero-flicker MIT-SHM rendering at 100%-200%+ HiDPI scaling.
 
+use nfua_common_rs::i18n::{self, t, MsgKey};
+use nfua_common_rs::modern_ui::{
+    current_custom_colors, fill_rounded_rect, mix_rgb, stroke_rounded_rect,
+};
+use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme as shell_theme;
-use nfua_common_rs::scrollbar::clamp_len;
+use nfua_common_rs::theme::{self as shell_theme, UiStyle};
+use serde_json::{Map, Value};
 
-use crate::doc::{char_to_byte, tokenize_line, Document, Pos, TokenKind};
+use crate::doc::{char_to_byte, Document, Pos};
 use crate::fonts::EditorFont;
+use crate::markdown::render_markdown_preview;
 use crate::menus::TOP_MENUS;
 use crate::settings::NotepadSettings;
+use crate::syntax::{
+    detect_palette_kind, token_color_for_bg, tokenize_line_into, SyntaxLang, SyntaxPaletteKind,
+    TokenKind, TokenSpan,
+};
 
 /// Exact CSS/Qt point-to-logical-pixel factor (`9pt = 12 logical px = 24 phys px @ 200%`).
 pub const PT_TO_PX: f32 = 96.0 / 72.0;
@@ -56,9 +67,14 @@ impl Rect {
 pub enum HoverTarget {
     None,
     MenuItem(usize),
+    ModePlain,
+    ModeCode,
+    ModeCompactToggle,
+    PreviewToggle,
     BarButton(BarBtn),
     VScrollThumb,
     HScrollThumb,
+    PreviewScrollThumb,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +116,9 @@ pub struct UiState {
     pub active_menu: Option<usize>,
     pub hover: HoverTarget,
     pub caret_visible: bool,
+    pub code_mode: bool,
+    pub md_preview: bool,
+    pub preview_scroll_px: i32,
 }
 
 impl Default for UiState {
@@ -120,6 +139,9 @@ impl Default for UiState {
             active_menu: None,
             hover: HoverTarget::None,
             caret_visible: true,
+            code_mode: false,
+            md_preview: false,
+            preview_scroll_px: 0,
         }
     }
 }
@@ -128,10 +150,18 @@ impl Default for UiState {
 pub struct FrameLayout {
     pub menu_rects: [Rect; 5],
     pub menu_bar_rect: Rect,
+    pub plain_pill_rect: Option<Rect>,
+    pub code_pill_rect: Option<Rect>,
+    pub mode_toggle_rect: Option<Rect>,
+    pub preview_pill_rect: Option<Rect>,
     pub bar_primary_rect: Option<Rect>,
     pub bar_secondary_rect: Option<Rect>,
     pub bar_buttons: Vec<(Rect, BarBtn)>,
     pub editor_rect: Rect,
+    pub preview_rect: Option<Rect>,
+    pub preview_scroll_track: Option<Rect>,
+    pub preview_scroll_thumb: Option<Rect>,
+    pub preview_max_scroll: i32,
     pub text_x0: i32,
     pub gutter_w: i32,
     pub row_h: i32,
@@ -180,6 +210,18 @@ pub struct Palette {
     pub btn_hover_bg: (u8, u8, u8),
     pub accent: (u8, u8, u8),
     pub dim: (u8, u8, u8),
+    pub dlg_bg: (u8, u8, u8),
+    pub dlg_top_bg: (u8, u8, u8),
+    pub dlg_card_bg: (u8, u8, u8),
+    pub dlg_pill_bg: (u8, u8, u8),
+    pub dlg_pill_bdr: (u8, u8, u8),
+    pub dlg_div: (u8, u8, u8),
+    pub dlg_instr: (u8, u8, u8),
+    pub style_tone: SyntaxPaletteKind,
+}
+
+fn color_is_light(rgb: (u8, u8, u8)) -> bool {
+    (u32::from(rgb.0) * 299 + u32::from(rgb.1) * 587 + u32::from(rgb.2) * 114) >= 128_000
 }
 
 impl Palette {
@@ -222,6 +264,14 @@ impl Palette {
                 btn_hover_bg: (61, 61, 61),
                 accent,
                 dim: (154, 154, 154),
+                dlg_bg: (36, 36, 36),
+                dlg_top_bg: (43, 43, 43),
+                dlg_card_bg: (28, 28, 28),
+                dlg_pill_bg: (45, 45, 45),
+                dlg_pill_bdr: (82, 82, 82),
+                dlg_div: (64, 64, 64),
+                dlg_instr: (126, 196, 255),
+                style_tone: SyntaxPaletteKind::Dark,
             }
         } else {
             Self {
@@ -257,30 +307,117 @@ impl Palette {
                 btn_hover_bg: (229, 241, 251),
                 accent,
                 dim: (109, 109, 109),
+                dlg_bg: (240, 240, 240),
+                dlg_top_bg: (255, 255, 255),
+                dlg_card_bg: (255, 255, 255),
+                dlg_pill_bg: (230, 230, 230),
+                dlg_pill_bdr: (190, 190, 190),
+                dlg_div: (212, 212, 212),
+                dlg_instr: (0, 51, 153),
+                style_tone: SyntaxPaletteKind::Light,
             }
         }
     }
 
-    pub fn token_color(&self, kind: TokenKind, dark: bool) -> (u8, u8, u8) {
-        if dark {
-            match kind {
-                TokenKind::Keyword => (86, 156, 214),
-                TokenKind::String => (206, 145, 120),
-                TokenKind::Comment => (106, 153, 85),
-                TokenKind::Number => (181, 206, 168),
-                TokenKind::TypeName => (78, 201, 176),
-                TokenKind::Macro => (220, 220, 170),
-            }
-        } else {
-            match kind {
-                TokenKind::Keyword => (0, 0, 255),
-                TokenKind::String => (163, 21, 21),
-                TokenKind::Comment => (0, 128, 0),
-                TokenKind::Number => (9, 134, 88),
-                TokenKind::TypeName => (38, 127, 153),
-                TokenKind::Macro => (121, 94, 38),
+    /// Build a palette for `dark` and `accent`, applying `modern_colors` overrides when
+    /// `ui_style` is `Modern` and the override brightness matches `dark` (Cozy Warm,
+    /// Soft Pastel, and custom dark themes).
+    pub fn with_modern_overrides(
+        dark: bool,
+        accent: (u8, u8, u8),
+        ui_style: UiStyle,
+        overrides: &Map<String, Value>,
+    ) -> Self {
+        let mut pal = Self::for_mode(dark, accent);
+        if !ui_style.is_modern() || overrides.is_empty() {
+            return pal;
+        }
+        let get = |k: &str| {
+            overrides
+                .get(k)
+                .and_then(Value::as_str)
+                .and_then(shell_theme::hex_to_rgb)
+        };
+        let override_light = get("canvas").or_else(|| get("card")).map(color_is_light);
+        if let Some(ov_light) = override_light {
+            if ov_light != !dark {
+                return pal;
             }
         }
+        let canvas = get("canvas").unwrap_or(pal.bar_bg);
+        let card = get("card").unwrap_or(pal.ed_bg);
+        let sidebar = get("sidebar").unwrap_or_else(|| mix_rgb(canvas, card, 0.35));
+        let card2 = get("card2").unwrap_or_else(|| mix_rgb(card, canvas, 0.55));
+        let hover = get("hover").unwrap_or(pal.menu_hover_bg);
+        let border = get("border").unwrap_or(pal.menu_border);
+        let border_strong = get("border_strong").unwrap_or(pal.inp_bdr);
+        let text = shell_theme::ensure_visible_on_bg(get("text").unwrap_or(pal.ed_fg), card, 4.5);
+        let muted = shell_theme::ensure_visible_on_bg(get("muted").unwrap_or(pal.dim), card, 4.5);
+
+        let mut vis_acc = shell_theme::ensure_visible_on_bg(accent, card, 3.5);
+        if shell_theme::contrast_ratio_rgb(vis_acc, canvas) < 3.5 {
+            vis_acc = shell_theme::ensure_visible_on_bg(vis_acc, canvas, 3.5);
+        }
+
+        pal.ed_bg = card;
+        pal.ed_fg = text;
+        pal.caret = text;
+        pal.gutter_bg = card;
+        pal.gutter_fg = muted;
+        pal.gutter_cur = text;
+        pal.line_bg = card2;
+        pal.guide = border;
+        pal.menu_bg = card2;
+        pal.menu_fg = text;
+        pal.menu_border = border;
+        pal.menu_hover_bg = hover;
+        pal.menu_hover_bdr = border_strong;
+        pal.menu_press_bg = mix_rgb(card, vis_acc, if dark { 0.24 } else { 0.16 });
+        pal.menu_press_bdr = vis_acc;
+        pal.sel_bg = vis_acc;
+        pal.sel_fg = shell_theme::contrast_ink(vis_acc);
+        pal.find_match_bg = if dark {
+            mix_rgb(card, (217, 155, 38), 0.30)
+        } else {
+            mix_rgb(card, (255, 224, 102), 0.55)
+        };
+        pal.sb_track = sidebar;
+        pal.sb_thumb = border_strong;
+        pal.sb_hover = muted;
+        pal.status_bg = canvas;
+        pal.status_fg = text;
+        pal.status_line = border;
+        pal.bar_bg = canvas;
+        pal.inp_bg = card;
+        pal.inp_bdr = border_strong;
+        pal.btn_bg = card2;
+        pal.btn_bdr = border_strong;
+        pal.btn_hover_bg = hover;
+        pal.accent = vis_acc;
+        pal.dim = muted;
+        pal.dlg_bg = canvas;
+        pal.dlg_top_bg = card;
+        pal.dlg_card_bg = card;
+        pal.dlg_pill_bg = card2;
+        pal.dlg_pill_bdr = border;
+        pal.dlg_div = border;
+        pal.dlg_instr = shell_theme::ensure_visible_on_bg(vis_acc, card, 4.5);
+        pal.style_tone = detect_palette_kind(card, canvas);
+        pal
+    }
+
+    /// Resolve live Notepad palette from `shell/theme.json` (`ui_style` + `modern_colors`).
+    pub fn current(dark: bool, accent: (u8, u8, u8)) -> Self {
+        let ui_style = shell_theme::effective_ui_style("notepad");
+        if !ui_style.is_modern() {
+            return Self::for_mode(dark, accent);
+        }
+        let overrides = current_custom_colors();
+        Self::with_modern_overrides(dark, accent, ui_style, &overrides)
+    }
+
+    pub fn token_color(&self, kind: TokenKind) -> (u8, u8, u8) {
+        token_color_for_bg(kind, self.style_tone, self.ed_bg, self.line_bg)
     }
 }
 
@@ -454,24 +591,38 @@ pub fn hit_test_editor(
     ui: &UiState,
     layout: &FrameLayout,
     scale: f32,
-    px: i32,
-    py: i32,
+    pos: (i32, i32),
 ) -> Pos {
-    if layout.visual_rows.is_empty() {
+    let (px, py) = pos;
+    if layout.visual_rows.is_empty() || doc.lines.is_empty() {
         return Pos::new(0, 0);
     }
     let rel_y = (py - layout.editor_rect.y).max(0);
     let vis_idx = (rel_y / layout.row_h.max(1)) as usize;
-    let ridx = (ui.scroll_row + vis_idx).min(layout.visual_rows.len() - 1);
-    let vrow = layout.visual_rows[ridx];
-    let line_str = &doc.lines[vrow.line];
+    let ridx = ui
+        .scroll_row
+        .saturating_add(vis_idx)
+        .min(layout.visual_rows.len() - 1);
+    let Some(&vrow) = layout.visual_rows.get(ridx) else {
+        return Pos::new(0, 0);
+    };
+    let Some(line_str) = doc.lines.get(vrow.line) else {
+        return doc.doc_end();
+    };
     let lpx = editor_logical_px(st);
     let xs = line_char_xs(ed_font, line_str, lpx, scale);
-    let row_base_x = xs[vrow.col_start];
-    let target_x = (px - layout.text_x0 + ui.scroll_x).max(0) + row_base_x;
+    let max_col = xs.len().saturating_sub(1);
+    let c0 = vrow.col_start.min(max_col);
+    let c1 = vrow.col_end.min(max_col).max(c0);
+    let row_base_x = xs[c0];
+    let target_x = if px < layout.gutter_w {
+        row_base_x
+    } else {
+        (px - layout.text_x0 + ui.scroll_x).max(0) + row_base_x
+    };
 
-    let mut best_col = vrow.col_end;
-    for c in vrow.col_start..vrow.col_end {
+    let mut best_col = c1;
+    for c in c0..c1 {
         let mid = (xs[c] + xs[c + 1]) / 2;
         if target_x < mid {
             best_col = c;
@@ -492,13 +643,20 @@ pub fn pos_to_xy(
     scale: f32,
     pos: Pos,
 ) -> (i32, i32) {
+    if layout.visual_rows.is_empty() || doc.lines.is_empty() {
+        return (layout.text_x0 - ui.scroll_x, layout.editor_rect.y);
+    }
     let ridx = visual_row_of(&layout.visual_rows, pos);
-    let vrow = layout.visual_rows[ridx];
-    let line_str = &doc.lines[vrow.line];
+    let Some(&vrow) = layout.visual_rows.get(ridx) else {
+        return (layout.text_x0 - ui.scroll_x, layout.editor_rect.y);
+    };
+    let line_str = doc.lines.get(vrow.line).map(String::as_str).unwrap_or("");
     let lpx = editor_logical_px(st);
     let xs = line_char_xs(ed_font, line_str, lpx, scale);
-    let c = pos.col.min(xs.len().saturating_sub(1));
-    let x = layout.text_x0 - ui.scroll_x + (xs[c] - xs[vrow.col_start]);
+    let max_col = xs.len().saturating_sub(1);
+    let c0 = vrow.col_start.min(max_col);
+    let c = pos.col.min(max_col);
+    let x = layout.text_x0 - ui.scroll_x + (xs[c] - xs[c0]);
     let y = layout.editor_rect.y + ((ridx as i32 - ui.scroll_row as i32) * layout.row_h);
     (x, y)
 }
@@ -541,9 +699,10 @@ pub fn ensure_caret_visible(
         ui.scroll_x = 0;
     } else {
         let lpx = editor_logical_px(st);
-        let xs = line_char_xs(ed_font, &doc.lines[doc.cur.line], lpx, scale);
-        let cx = xs[doc.cur.col.min(xs.len() - 1)];
-        let view_w = (layout.editor_rect.w - layout.gutter_w - (4.0 * scale).round() as i32).max(20);
+        let line_str = doc.lines.get(doc.cur.line).map(String::as_str).unwrap_or("");
+        let xs = line_char_xs(ed_font, line_str, lpx, scale);
+        let cx = xs[doc.cur.col.min(xs.len().saturating_sub(1))];
+        let view_w = (layout.editor_rect.w - (layout.text_x0 - layout.editor_rect.x) - (4.0 * scale).round() as i32).max(20);
         ui.scroll_x = caret_scroll_x(cx, ui.scroll_x, view_w, scale);
     }
 }
@@ -583,8 +742,7 @@ fn draw_text_run_with_tabs(
     }
     let mut run_start_b = 0usize;
     let mut run_start_c = 0usize;
-    let mut c_idx = 0usize;
-    for (bidx, ch) in slice.char_indices() {
+    for (c_idx, (bidx, ch)) in slice.char_indices().enumerate() {
         if ch == '\t' {
             if bidx > run_start_b {
                 let rx = x_origin + (xs[col_offset + run_start_c] - base_col_x);
@@ -605,7 +763,6 @@ fn draw_text_run_with_tabs(
             run_start_b = bidx + 1;
             run_start_c = c_idx + 1;
         }
-        c_idx += 1;
     }
     if run_start_b < slice.len() {
         let rx = x_origin + (xs[col_offset + run_start_c] - base_col_x);
@@ -625,6 +782,168 @@ fn draw_text_run_with_tabs(
     }
 }
 
+struct EditorGeometry {
+    ed_y: i32,
+    avail_ed_h: i32,
+    sb_size: i32,
+    split_div_w: i32,
+    pane_total_w: i32,
+    preview_pane: Option<Rect>,
+    gutter_w: i32,
+    left_pad: i32,
+    right_pad: i32,
+    visual_rows: Vec<VisualRow>,
+    max_line_w: i32,
+    need_v: bool,
+    need_h: bool,
+    ed_h: i32,
+    visible_rows: usize,
+    ed_w: i32,
+    editor_rect: Rect,
+    text_x0: i32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_editor_geometry(
+    text: &mut TextEngine,
+    ed_font: &mut EditorFont,
+    doc: &Document,
+    st: &NotepadSettings,
+    ui: &UiState,
+    w: i32,
+    h: i32,
+    scale: f32,
+    row_h: i32,
+    ed_lpx: f32,
+    code_mode: bool,
+    show_preview: bool,
+) -> EditorGeometry {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let menu_h = s(23);
+    let bar_h = match ui.bar_mode {
+        BarMode::None => 0,
+        BarMode::Find | BarMode::GoTo | BarMode::OpenPath | BarMode::SavePath => s(34),
+        BarMode::Replace => s(66),
+    };
+    let status_h = if st.statusbar { s(22) } else { 0 };
+    let ed_y = menu_h + bar_h;
+    let avail_ed_h = (h - ed_y - status_h).max(row_h);
+    let sb_size = s(17);
+    let split_div_w = if show_preview { s(2).max(1) } else { 0 };
+    let pane_total_w = if show_preview {
+        ((w - split_div_w) / 2).max(40)
+    } else {
+        w
+    };
+    let preview_pane = if show_preview && w > pane_total_w + split_div_w + s(40) {
+        Some(Rect::new(
+            pane_total_w + split_div_w,
+            ed_y,
+            w - pane_total_w - split_div_w,
+            avail_ed_h,
+        ))
+    } else {
+        None
+    };
+
+    let gutter_w = if code_mode {
+        let digits = doc.lines.len().max(10).to_string().len().max(3);
+        let max_digit_w = ('0'..='9')
+            .map(|d| {
+                let mut buf = [0u8; 4];
+                let sd = d.encode_utf8(&mut buf);
+                text.measure_width(sd, ed_lpx, scale, FontRole::Mono)
+            })
+            .max()
+            .unwrap_or_else(|| ed_font.measure_width("9", ed_lpx, scale));
+        (max_digit_w * (digits as i32) + s(18)).min((pane_total_w / 3).max(s(24)))
+    } else {
+        0
+    };
+    let left_pad = if code_mode { s(8) } else { s(2).max(2) };
+    let right_pad = s(2).max(2);
+
+    let approx_vis = (avail_ed_h / row_h.max(1)).max(1) as usize;
+    let need_v_est = doc.lines.len() > approx_vis;
+    let est_vp_w = pane_total_w - if need_v_est { sb_size } else { 0 };
+    let wrap_w = (est_vp_w - gutter_w - left_pad - right_pad).max(64);
+    let (visual_rows, max_line_w) = build_visual_rows(ed_font, doc, st, scale, wrap_w);
+
+    let need_v = visual_rows.len() > approx_vis;
+    let vp_w_after_v = pane_total_w - if need_v { sb_size } else { 0 };
+    let need_h = !st.wrap && max_line_w > (vp_w_after_v - gutter_w - left_pad - right_pad);
+    let ed_h = (avail_ed_h - if need_h { sb_size } else { 0 }).max(row_h);
+    let visible_rows = (ed_h / row_h.max(1)).max(1) as usize;
+    let need_v = need_v || visual_rows.len() > visible_rows;
+    let ed_w = (pane_total_w - if need_v { sb_size } else { 0 }).max(40);
+    let editor_rect = Rect::new(0, ed_y, ed_w, ed_h);
+    let text_x0 = gutter_w + left_pad;
+
+    EditorGeometry {
+        ed_y,
+        avail_ed_h,
+        sb_size,
+        split_div_w,
+        pane_total_w,
+        preview_pane,
+        gutter_w,
+        left_pad,
+        right_pad,
+        visual_rows,
+        max_line_w,
+        need_v,
+        need_h,
+        ed_h,
+        visible_rows,
+        ed_w,
+        editor_rect,
+        text_x0,
+    }
+}
+
+/// Recompute editor layout metrics (`visual_rows`, `editor_rect`, etc.) before handling queued
+/// input so fast keyboard/mouse events between frames never index stale `FrameLayout` rows.
+#[allow(clippy::too_many_arguments)]
+pub fn refresh_layout(
+    layout: &mut FrameLayout,
+    text: &mut TextEngine,
+    ed_font: &mut EditorFont,
+    doc: &Document,
+    st: &NotepadSettings,
+    ui: &UiState,
+    win_w: i32,
+    win_h: i32,
+    scale: f32,
+) {
+    let (_ed_asc, row_h) = editor_row_height(ed_font, st, scale);
+    let ed_lpx = editor_logical_px(st);
+    let code_mode = ui.code_mode || st.super_mode;
+    let show_preview = code_mode && ui.md_preview && doc.detected_lang().is_markdown();
+    let geom = compute_editor_geometry(
+        text,
+        ed_font,
+        doc,
+        st,
+        ui,
+        win_w,
+        win_h,
+        scale,
+        row_h,
+        ed_lpx,
+        code_mode,
+        show_preview,
+    );
+    layout.editor_rect = geom.editor_rect;
+    layout.preview_rect = geom.preview_pane;
+    layout.text_x0 = geom.text_x0;
+    layout.gutter_w = geom.gutter_w;
+    layout.row_h = row_h;
+    layout.visible_rows = geom.visible_rows;
+    layout.total_rows = geom.visual_rows.len();
+    layout.max_line_w = geom.max_line_w;
+    layout.visual_rows = geom.visual_rows;
+}
+
 /// Compute layout and render the complete Notepad frame into `surf`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_frame(
@@ -641,7 +960,7 @@ pub fn render_frame(
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let w = surf.width() as i32;
     let h = surf.height() as i32;
-    let pal = Palette::for_mode(dark, accent);
+    let pal = Palette::current(dark, accent);
 
     let (ui_asc, ui_desc, _ui_lh) = text.line_metrics(UI_LOGICAL_PX, scale, FontRole::UiRegular);
     let (ed_asc, row_h) = editor_row_height(ed_font, st, scale);
@@ -659,7 +978,8 @@ pub fn render_frame(
     let pad_x = s(12);
     let menu_text_y = ((menu_h - bdr_px) - (ui_asc + ui_desc)) / 2 + ui_asc;
     for (i, label) in TOP_MENUS.iter().enumerate() {
-        let lw = text.measure_width(label, UI_LOGICAL_PX, scale, FontRole::UiRegular);
+        let disp = i18n::tr(label);
+        let lw = text.measure_width(disp, UI_LOGICAL_PX, scale, FontRole::UiRegular);
         let iw = lw + pad_x * 2;
         let r = Rect::new(mx, 0, iw, menu_h - bdr_px);
         menu_rects[i] = r;
@@ -677,13 +997,199 @@ pub fn render_frame(
             r.x + pad_x,
             menu_text_y,
             r.x + r.w - s(2),
-            label,
+            disp,
             UI_LOGICAL_PX,
             scale,
             FontRole::UiRegular,
             pal.menu_fg,
         );
         mx += iw;
+    }
+
+    // 1b. Right-aligned 1-click Plain / Code pill toggle (+ Markdown Preview pill when .md in Code mode)
+    let code_mode = ui.code_mode || st.super_mode;
+    let doc_lang = doc.detected_lang();
+    let active_lang = if code_mode { doc_lang } else { SyntaxLang::PlainText };
+    let show_preview = code_mode && ui.md_preview && doc_lang.is_markdown();
+
+    let mut plain_pill_rect = None;
+    let mut code_pill_rect = None;
+    let mut mode_toggle_rect = None;
+    let mut preview_pill_rect = None;
+
+    let pill_lpx = 8.5 * PT_TO_PX;
+    let (p_asc, p_desc, _) = text.line_metrics(pill_lpx, scale, FontRole::UiBold);
+    let pill_h = s(17).min((menu_h - bdr_px - s(4)).max(s(10)));
+    let pill_y = ((menu_h - bdr_px) - pill_h) / 2;
+    let pill_rad = pill_h / 2;
+    let pill_ty = pill_y + (pill_h - (p_asc + p_desc)) / 2 + p_asc;
+
+    let plain_lbl = i18n::tr("Plain");
+    let code_lbl = i18n::tr("Code");
+    let plain_w = text.measure_width(plain_lbl, pill_lpx, scale, FontRole::UiBold) + s(16);
+    let code_w = text.measure_width(code_lbl, pill_lpx, scale, FontRole::UiBold) + s(16);
+    let inner_pad = s(2);
+    let seg_total_w = plain_w + code_w + inner_pad * 2;
+    let mut right_cursor = w - s(8);
+
+    if right_cursor - seg_total_w >= mx + s(8) {
+        let cap_x = right_cursor - seg_total_w;
+        let cap_r = Rect::new(cap_x, pill_y, seg_total_w, pill_h);
+        fill_rounded_rect(surf, cap_r.x, cap_r.y, cap_r.w, cap_r.h, pill_rad, pal.dlg_pill_bg);
+        stroke_rounded_rect(surf, cap_r.x, cap_r.y, cap_r.w, cap_r.h, pill_rad, bdr_px, pal.dlg_pill_bdr);
+
+        let inner_h = (pill_h - inner_pad * 2).max(s(6));
+        let inner_y = pill_y + inner_pad;
+        let inner_rad = inner_h / 2;
+        let p_rect = Rect::new(cap_x + inner_pad, inner_y, plain_w, inner_h);
+        let c_rect = Rect::new(p_rect.x + plain_w, inner_y, code_w, inner_h);
+
+        let plain_hov = ui.hover == HoverTarget::ModePlain;
+        let code_hov = ui.hover == HoverTarget::ModeCode;
+
+        if !code_mode {
+            let active_bg = mix_rgb(pal.menu_bg, pal.ed_fg, if dark { 0.14 } else { 0.06 });
+            fill_rounded_rect(surf, p_rect.x, p_rect.y, p_rect.w, p_rect.h, inner_rad, active_bg);
+            stroke_rounded_rect(surf, p_rect.x, p_rect.y, p_rect.w, p_rect.h, inner_rad, bdr_px, pal.menu_border);
+        } else if plain_hov {
+            fill_rounded_rect(surf, p_rect.x, p_rect.y, p_rect.w, p_rect.h, inner_rad, pal.menu_hover_bg);
+        }
+
+        if code_mode {
+            fill_rounded_rect(surf, c_rect.x, c_rect.y, c_rect.w, c_rect.h, inner_rad, pal.accent);
+        } else if code_hov {
+            fill_rounded_rect(surf, c_rect.x, c_rect.y, c_rect.w, c_rect.h, inner_rad, pal.menu_hover_bg);
+            stroke_rounded_rect(surf, c_rect.x, c_rect.y, c_rect.w, c_rect.h, inner_rad, bdr_px, pal.accent);
+        }
+
+        let plain_fg = if !code_mode || plain_hov { pal.menu_fg } else { pal.dim };
+        let code_fg = if code_mode {
+            shell_theme::contrast_ink(pal.accent)
+        } else if code_hov || doc.is_explicit_code_file() {
+            shell_theme::ensure_visible_on_bg(pal.accent, pal.dlg_pill_bg, 3.5)
+        } else {
+            pal.dim
+        };
+
+        let p_tw = text.measure_width(plain_lbl, pill_lpx, scale, FontRole::UiBold);
+        surf.draw_text(
+            text,
+            p_rect.x + (p_rect.w - p_tw) / 2,
+            pill_ty,
+            p_rect.x + p_rect.w - s(2),
+            plain_lbl,
+            pill_lpx,
+            scale,
+            FontRole::UiBold,
+            plain_fg,
+        );
+        let c_tw = text.measure_width(code_lbl, pill_lpx, scale, FontRole::UiBold);
+        surf.draw_text(
+            text,
+            c_rect.x + (c_rect.w - c_tw) / 2,
+            pill_ty,
+            c_rect.x + c_rect.w - s(2),
+            code_lbl,
+            pill_lpx,
+            scale,
+            FontRole::UiBold,
+            code_fg,
+        );
+
+        plain_pill_rect = Some(p_rect);
+        code_pill_rect = Some(c_rect);
+        mode_toggle_rect = Some(cap_r);
+        right_cursor = cap_x - s(8);
+    } else {
+        // Ultra-narrow window fallback: single compact toggle pill so it never collides with Help
+        let lbl = if code_mode { code_lbl } else { plain_lbl };
+        let cw = text.measure_width(lbl, pill_lpx, scale, FontRole::UiBold) + s(14);
+        if right_cursor - cw >= mx + s(4) {
+            let cr = Rect::new(right_cursor - cw, pill_y, cw, pill_h);
+            let hov = ui.hover == HoverTarget::ModeCompactToggle;
+            let bg = if code_mode {
+                pal.accent
+            } else if hov {
+                pal.menu_hover_bg
+            } else {
+                pal.dlg_pill_bg
+            };
+            let fg = if code_mode {
+                shell_theme::contrast_ink(pal.accent)
+            } else {
+                pal.menu_fg
+            };
+            fill_rounded_rect(surf, cr.x, cr.y, cr.w, cr.h, pill_rad, bg);
+            stroke_rounded_rect(
+                surf,
+                cr.x,
+                cr.y,
+                cr.w,
+                cr.h,
+                pill_rad,
+                bdr_px,
+                if code_mode || hov { pal.accent } else { pal.dlg_pill_bdr },
+            );
+            let tw = text.measure_width(lbl, pill_lpx, scale, FontRole::UiBold);
+            surf.draw_text(
+                text,
+                cr.x + (cr.w - tw) / 2,
+                pill_ty,
+                cr.x + cr.w - s(2),
+                lbl,
+                pill_lpx,
+                scale,
+                FontRole::UiBold,
+                fg,
+            );
+            mode_toggle_rect = Some(cr);
+            right_cursor = cr.x - s(6);
+        }
+    }
+
+    if code_mode && doc_lang.is_markdown() {
+        let prev_lbl = i18n::tr("Preview");
+        let pw = text.measure_width(prev_lbl, pill_lpx, scale, FontRole::UiBold) + s(18);
+        if right_cursor - pw >= mx + s(6) {
+            let pr = Rect::new(right_cursor - pw, pill_y, pw, pill_h);
+            let hov = ui.hover == HoverTarget::PreviewToggle;
+            let bg = if ui.md_preview {
+                pal.accent
+            } else if hov {
+                pal.menu_hover_bg
+            } else {
+                pal.dlg_pill_bg
+            };
+            let fg = if ui.md_preview {
+                shell_theme::contrast_ink(pal.accent)
+            } else {
+                pal.menu_fg
+            };
+            fill_rounded_rect(surf, pr.x, pr.y, pr.w, pr.h, pill_rad, bg);
+            stroke_rounded_rect(
+                surf,
+                pr.x,
+                pr.y,
+                pr.w,
+                pr.h,
+                pill_rad,
+                bdr_px,
+                if ui.md_preview || hov { pal.accent } else { pal.dlg_pill_bdr },
+            );
+            let tw = text.measure_width(prev_lbl, pill_lpx, scale, FontRole::UiBold);
+            surf.draw_text(
+                text,
+                pr.x + (pr.w - tw) / 2,
+                pill_ty,
+                pr.x + pr.w - s(2),
+                prev_lbl,
+                pill_lpx,
+                scale,
+                FontRole::UiBold,
+                fg,
+            );
+            preview_pill_rect = Some(pr);
+        }
     }
 
     // 2. Inline Find / Replace / Go To / Open / Save Path bar (optional)
@@ -794,57 +1300,84 @@ pub fn render_frame(
 
         match ui.bar_mode {
             BarMode::Find | BarMode::Replace => {
+                let find_lbl = i18n::tr("Find what:");
+                let repl_lbl = i18n::tr("Replace:");
+                let next_lbl = i18n::tr("Find Next");
+                let prev_lbl = i18n::tr("Previous");
+                let case_lbl = i18n::tr("Match case");
+                let wrap_lbl = i18n::tr("Wrap around");
+                let repl_btn_lbl = i18n::tr("Replace");
+                let repl_all_lbl = i18n::tr("Replace All");
+
+                let mut meas = |txt: &str| {
+                    text.measure_width(txt, UI_LOGICAL_PX, scale, FontRole::UiRegular)
+                };
+                let lbl_w = meas(find_lbl).max(if ui.bar_mode == BarMode::Replace {
+                    meas(repl_lbl)
+                } else {
+                    0
+                });
+                let inp_x = s(88).max(s(10) + lbl_w + s(8));
+                let next_w = s(74).max(meas(next_lbl) + s(16));
+                let prev_w = s(66).max(meas(prev_lbl) + s(16));
+                let case_w = s(84).max(meas(case_lbl) + s(16));
+                let wrap_w = s(90).max(meas(wrap_lbl) + s(16));
+                let gap = s(6);
+                let buttons_w = next_w + prev_w + case_w + wrap_w + gap * 3 + s(8);
+                let avail_for_inp = w - inp_x - buttons_w - s(44);
+                let inp_w = s(220).min(avail_for_inp.max(s(110)));
+
                 surf.draw_text(
                     text,
                     s(10),
                     lbl_y1,
-                    s(86),
-                    "Find what:",
+                    inp_x - s(4),
+                    find_lbl,
                     UI_LOGICAL_PX,
                     scale,
                     FontRole::UiRegular,
                     pal.menu_fg,
                 );
-                let inp1 = Rect::new(s(88), r1_y, s(220), bh);
+                let inp1 = Rect::new(inp_x, r1_y, inp_w, bh);
                 draw_input(surf, text, inp1, &ui.find_query, ui.focus == InputFocus::BarPrimary, false);
                 bar_primary_rect = Some(inp1);
 
                 let mut bx = inp1.x + inp1.w + s(8);
-                draw_btn(surf, text, &mut bar_buttons, bx, r1_y, s(74), bh, "Find Next", BarBtn::FindNext, None);
-                bx += s(80);
-                draw_btn(surf, text, &mut bar_buttons, bx, r1_y, s(66), bh, "Previous", BarBtn::FindPrev, None);
-                bx += s(74);
+                draw_btn(surf, text, &mut bar_buttons, bx, r1_y, next_w, bh, next_lbl, BarBtn::FindNext, None);
+                bx += next_w + gap;
+                draw_btn(surf, text, &mut bar_buttons, bx, r1_y, prev_w, bh, prev_lbl, BarBtn::FindPrev, None);
+                bx += prev_w + gap;
                 draw_btn(
                     surf,
                     text,
                     &mut bar_buttons,
                     bx,
                     r1_y,
-                    s(84),
+                    case_w,
                     bh,
-                    "Match case",
+                    case_lbl,
                     BarBtn::ToggleCase,
                     Some(ui.match_case),
                 );
-                bx += s(90);
+                bx += case_w + gap;
                 draw_btn(
                     surf,
                     text,
                     &mut bar_buttons,
                     bx,
                     r1_y,
-                    s(90),
+                    wrap_w,
                     bh,
-                    "Wrap around",
+                    wrap_lbl,
                     BarBtn::ToggleWrap,
                     Some(ui.wrap_around),
                 );
-                bx += s(98);
+                bx += wrap_w + s(8);
 
-                if !ui.find_query.is_empty() {
+                if !ui.find_query.is_empty() && bx + s(32) < w - s(38) {
                     let cnt = doc.count_matches(&ui.find_query, ui.match_case);
                     let info = if cnt == 0 {
-                        "No matches".to_string()
+                        i18n::tr("No matches").to_string()
                     } else if cnt == 1 {
                         "1 match".to_string()
                     } else {
@@ -871,53 +1404,61 @@ pub fn render_frame(
                         text,
                         s(10),
                         lbl_y2,
-                        s(86),
-                        "Replace:",
+                        inp_x - s(4),
+                        repl_lbl,
                         UI_LOGICAL_PX,
                         scale,
                         FontRole::UiRegular,
                         pal.menu_fg,
                     );
-                    let inp2 = Rect::new(s(88), r2_y, s(220), bh);
+                    let inp2 = Rect::new(inp_x, r2_y, inp_w, bh);
                     draw_input(surf, text, inp2, &ui.repl_query, ui.focus == InputFocus::BarSecondary, false);
                     bar_secondary_rect = Some(inp2);
 
+                    let repl_w = s(74).max(text.measure_width(repl_btn_lbl, UI_LOGICAL_PX, scale, FontRole::UiRegular) + s(16));
+                    let repl_all_w = s(84).max(text.measure_width(repl_all_lbl, UI_LOGICAL_PX, scale, FontRole::UiRegular) + s(16));
                     let rx = inp2.x + inp2.w + s(8);
-                    draw_btn(surf, text, &mut bar_buttons, rx, r2_y, s(74), bh, "Replace", BarBtn::ReplaceOne, None);
+                    draw_btn(surf, text, &mut bar_buttons, rx, r2_y, repl_w, bh, repl_btn_lbl, BarBtn::ReplaceOne, None);
                     draw_btn(
                         surf,
                         text,
                         &mut bar_buttons,
-                        rx + s(80),
+                        rx + repl_w + gap,
                         r2_y,
-                        s(84),
+                        repl_all_w,
                         bh,
-                        "Replace All",
+                        repl_all_lbl,
                         BarBtn::ReplaceAll,
                         None,
                     );
                 }
             }
             BarMode::GoTo => {
+                let lbl = i18n::tr("Line number:");
+                let btn_lbl = i18n::tr("Go To");
+                let lbl_w = text.measure_width(lbl, UI_LOGICAL_PX, scale, FontRole::UiRegular);
+                let btn_w = s(66).max(text.measure_width(btn_lbl, UI_LOGICAL_PX, scale, FontRole::UiRegular) + s(16));
+                let inp_x = s(108).max(s(10) + lbl_w + s(8));
                 surf.draw_text(
                     text,
                     s(10),
                     lbl_y1,
-                    s(106),
-                    "Line number:",
+                    inp_x - s(4),
+                    lbl,
                     UI_LOGICAL_PX,
                     scale,
                     FontRole::UiRegular,
                     pal.menu_fg,
                 );
-                let inp1 = Rect::new(s(108), r1_y, s(120), bh);
+                let inp1 = Rect::new(inp_x, r1_y, s(120), bh);
                 draw_input(surf, text, inp1, &ui.goto_input, ui.focus == InputFocus::BarPrimary, ui.goto_prefilled);
                 bar_primary_rect = Some(inp1);
-                draw_btn(surf, text, &mut bar_buttons, inp1.x + inp1.w + s(8), r1_y, s(66), bh, "Go To", BarBtn::Confirm, None);
+                let bx = inp1.x + inp1.w + s(8);
+                draw_btn(surf, text, &mut bar_buttons, bx, r1_y, btn_w, bh, btn_lbl, BarBtn::Confirm, None);
                 let hint = format!("1 .. {}", doc.lines.len());
                 surf.draw_text(
                     text,
-                    inp1.x + inp1.w + s(84),
+                    bx + btn_w + s(10),
                     lbl_y1,
                     w - s(38),
                     &hint,
@@ -930,42 +1471,54 @@ pub fn render_frame(
             }
             BarMode::OpenPath | BarMode::SavePath => {
                 let is_save = ui.bar_mode == BarMode::SavePath;
-                let lbl = if is_save { "Save As:" } else { "Open path:" };
+                let lbl = i18n::tr(if is_save { "Save As:" } else { "Open path:" });
+                let lbl_w = text.measure_width(lbl, UI_LOGICAL_PX, scale, FontRole::UiRegular);
+                let inp_x = s(96).max(s(10) + lbl_w + s(8));
+                let ok_lbl = if is_save { t(MsgKey::Save) } else { t(MsgKey::Open) };
+                let ok_w = s(72).max(text.measure_width(ok_lbl, UI_LOGICAL_PX, scale, FontRole::UiRegular) + s(16));
+                let enc_lbl = if is_save {
+                    format!("{} v", i18n::tr_dyn(doc.encoding.short_label()))
+                } else {
+                    String::new()
+                };
+                let enc_btn_w = if is_save {
+                    s(118).max(text.measure_width(&enc_lbl, UI_LOGICAL_PX, scale, FontRole::UiRegular) + s(16))
+                } else {
+                    0
+                };
+                let enc_slot = if is_save { enc_btn_w + s(8) } else { 0 };
                 surf.draw_text(
                     text,
                     s(10),
                     lbl_y1,
-                    s(94),
+                    inp_x - s(4),
                     lbl,
                     UI_LOGICAL_PX,
                     scale,
                     FontRole::UiRegular,
                     pal.menu_fg,
                 );
-                let enc_w = if is_save { s(126) } else { 0 };
-                let inp_w = (w - s(230) - enc_w).max(s(140));
-                let inp1 = Rect::new(s(96), r1_y, inp_w, bh);
+                let inp_w = (w - inp_x - enc_slot - ok_w - s(48)).max(s(100));
+                let inp1 = Rect::new(inp_x, r1_y, inp_w, bh);
                 draw_input(surf, text, inp1, &ui.path_input, ui.focus == InputFocus::BarPrimary, false);
                 bar_primary_rect = Some(inp1);
                 let mut next_x = inp1.x + inp1.w + s(8);
                 if is_save {
-                    let enc_lbl = format!("{} v", doc.encoding.short_label());
                     draw_btn(
                         surf,
                         text,
                         &mut bar_buttons,
                         next_x,
                         r1_y,
-                        s(118),
+                        enc_btn_w,
                         bh,
                         &enc_lbl,
                         BarBtn::Encoding,
                         None,
                     );
-                    next_x += s(126);
+                    next_x += enc_slot;
                 }
-                let ok_lbl = if is_save { "Save" } else { "Open" };
-                draw_btn(surf, text, &mut bar_buttons, next_x, r1_y, s(72), bh, ok_lbl, BarBtn::Confirm, None);
+                draw_btn(surf, text, &mut bar_buttons, next_x, r1_y, ok_w, bh, ok_lbl, BarBtn::Confirm, None);
                 draw_btn(surf, text, &mut bar_buttons, w - s(32), r1_y, s(24), bh, "×", BarBtn::Close, None);
             }
             BarMode::None => {}
@@ -976,42 +1529,42 @@ pub fn render_frame(
     let status_h = if st.statusbar { s(22) } else { 0 };
     let status_rect = (status_h > 0).then(|| Rect::new(0, h - status_h, w, status_h));
 
-    // 4. Editor body geometry + scrollbars
-    let ed_y = menu_h + bar_h;
-    let avail_ed_h = (h - ed_y - status_h).max(row_h);
-    let sb_size = s(17);
-
-    // Super User Mode line-number gutter width (0 by default!)
-    let gutter_w = if st.super_mode {
-        let digits = doc.lines.len().max(10).to_string().len().max(3);
-        let sample = "9".repeat(digits);
-        let gw = ed_font.measure_width(&sample, ed_lpx, scale);
-        gw + s(18)
-    } else {
-        0
-    };
-    let base_margin = s(2).max(2);
-
-    // First pass visual rows to determine if vertical/horizontal scrollbars are needed
-    let approx_vis = (avail_ed_h / row_h.max(1)).max(1) as usize;
-    let need_v_est = doc.lines.len() > approx_vis;
-    let est_vp_w = w - if need_v_est { sb_size } else { 0 };
-    let wrap_w = (est_vp_w - gutter_w - base_margin * 2).max(64);
-    let (visual_rows, max_line_w) = build_visual_rows(ed_font, doc, st, scale, wrap_w);
-
-    let need_v = visual_rows.len() > approx_vis;
-    let vp_w_after_v = w - if need_v { sb_size } else { 0 };
-    let need_h = !st.wrap && max_line_w > (vp_w_after_v - gutter_w - base_margin * 2);
-    let ed_h = (avail_ed_h - if need_h { sb_size } else { 0 }).max(row_h);
-    let visible_rows = (ed_h / row_h.max(1)).max(1) as usize;
-    // Re-check need_v if horizontal scrollbar reduced ed_h
-    let need_v = need_v || visual_rows.len() > visible_rows;
-    let ed_w = (w - if need_v { sb_size } else { 0 }).max(40);
-    let editor_rect = Rect::new(0, ed_y, ed_w, ed_h);
-    let text_x0 = gutter_w + base_margin;
+    // 4. Editor body geometry + optional Split Markdown Preview + scrollbars
+    let geom = compute_editor_geometry(
+        text,
+        ed_font,
+        doc,
+        st,
+        ui,
+        w,
+        h,
+        scale,
+        row_h,
+        ed_lpx,
+        code_mode,
+        show_preview,
+    );
+    let ed_y = geom.ed_y;
+    let avail_ed_h = geom.avail_ed_h;
+    let sb_size = geom.sb_size;
+    let split_div_w = geom.split_div_w;
+    let pane_total_w = geom.pane_total_w;
+    let preview_pane = geom.preview_pane;
+    let gutter_w = geom.gutter_w;
+    let left_pad = geom.left_pad;
+    let right_pad = geom.right_pad;
+    let visual_rows = geom.visual_rows;
+    let max_line_w = geom.max_line_w;
+    let need_v = geom.need_v;
+    let need_h = geom.need_h;
+    let ed_h = geom.ed_h;
+    let visible_rows = geom.visible_rows;
+    let ed_w = geom.ed_w;
+    let editor_rect = geom.editor_rect;
+    let text_x0 = geom.text_x0;
 
     // Fill editor background
-    surf.fill_rect(0, ed_y, w, avail_ed_h, pal.ed_bg);
+    surf.fill_rect(0, ed_y, pane_total_w, avail_ed_h, pal.ed_bg);
     if gutter_w > 0 {
         surf.fill_rect(0, ed_y, gutter_w, ed_h, pal.gutter_bg);
         surf.fill_rect(gutter_w - bdr_px, ed_y, bdr_px, ed_h, pal.guide);
@@ -1019,17 +1572,14 @@ pub fn render_frame(
 
     let (sel_a, sel_b) = doc.sel_range();
     let has_sel = sel_a != sel_b;
-    let lang = if st.super_mode {
-        doc.detected_lang_name()
-    } else {
-        "Plain Text"
-    };
     let show_find_hi = matches!(ui.bar_mode, BarMode::Find | BarMode::Replace) && !ui.find_query.is_empty();
 
     let total_rows = visual_rows.len();
     let start_row = ui.scroll_row.min(total_rows.saturating_sub(1));
     let end_row = (start_row + visible_rows + 1).min(total_rows);
     let clip_right = ed_w;
+    let mut tok_buf: Vec<TokenSpan> = Vec::new();
+    let mut last_tok_line: Option<usize> = None;
 
     for (vis_i, ridx) in (start_row..end_row).enumerate() {
         let vrow = visual_rows[ridx];
@@ -1041,25 +1591,25 @@ pub fn render_frame(
         let line_str = &doc.lines[vrow.line];
         let is_cur_line = vrow.line == doc.cur.line;
 
-        if st.super_mode && is_cur_line {
-            surf.fill_rect(gutter_w, ry, ed_w - gutter_w, draw_h, pal.line_bg);
+        if code_mode && is_cur_line {
+            surf.fill_rect(gutter_w, ry, (ed_w - gutter_w).max(0), draw_h, pal.line_bg);
         }
 
-        // Line number in Super User Mode (only on first visual segment of a logical line)
+        // Line number in Code Mode (crisp tabular monospace metrics on exact baseline)
         if gutter_w > 0 && vrow.col_start == 0 {
             let num_s = format!("{}", vrow.line + 1);
-            let nw = ed_font.measure_width(&num_s, ed_lpx, scale);
+            let nw = text.measure_width(&num_s, ed_lpx, scale, FontRole::Mono);
             let nx = (gutter_w - s(8) - nw).max(s(2));
             let gcol = if is_cur_line { pal.gutter_cur } else { pal.gutter_fg };
-            ed_font.draw_line(
-                surf,
+            surf.draw_text(
+                text,
                 nx,
                 ry + ed_asc,
-                0,
                 gutter_w - s(4),
                 &num_s,
                 ed_lpx,
                 scale,
+                FontRole::Mono,
                 gcol,
             );
         }
@@ -1068,8 +1618,8 @@ pub fn render_frame(
         let base_col_x = xs[vrow.col_start];
         let x_origin = text_x0 - ui.scroll_x;
 
-        // Indent guides in Super User Mode
-        if st.super_mode && vrow.col_start == 0 {
+        // Indent guides in Code Mode
+        if code_mode && vrow.col_start == 0 {
             let leading_spaces = line_str.chars().take_while(|&c| c == ' ').count();
             if leading_spaces >= 4 {
                 let step = 4usize;
@@ -1132,18 +1682,21 @@ pub fn render_frame(
             }
         }
 
-        // Draw text (with syntax coloring in Super User Mode, and white text over selection)
+        // Draw text (with 9-language syntax coloring in Code Mode, and white text over selection)
         let row_b0 = char_to_byte(line_str, vrow.col_start);
         let row_b1 = char_to_byte(line_str, vrow.col_end);
         let row_slice = &line_str[row_b0..row_b1];
 
         if !row_slice.is_empty() {
-            if st.super_mode && lang != "Plain Text" {
-                let toks = tokenize_line(line_str, lang);
+            if code_mode && active_lang.is_code() {
+                if last_tok_line != Some(vrow.line) {
+                    tokenize_line_into(line_str, active_lang, &mut tok_buf);
+                    last_tok_line = Some(vrow.line);
+                }
                 let mut cur_c = vrow.col_start;
-                for (t0, t1, kind) in toks {
-                    let s0 = t0.max(vrow.col_start);
-                    let s1 = t1.min(vrow.col_end);
+                for &sp in &tok_buf {
+                    let s0 = sp.start.max(vrow.col_start);
+                    let s1 = sp.end.min(vrow.col_end);
                     if s0 >= s1 {
                         continue;
                     }
@@ -1157,7 +1710,7 @@ pub fn render_frame(
                     }
                     let b0 = char_to_byte(line_str, s0);
                     let b1 = char_to_byte(line_str, s1);
-                    let tcol = pal.token_color(kind, dark);
+                    let tcol = pal.token_color(sp.kind);
                     draw_text_run_with_tabs(
                         surf, ed_font, x_origin, ry + ed_asc, gutter_w, clip_right,
                         &line_str[b0..b1], &xs, s0, base_col_x, ed_lpx, scale, tcol,
@@ -1207,7 +1760,7 @@ pub fn render_frame(
         }
     }
 
-    // 5. Scrollbars (17 logical px)
+    // 5. Editor Scrollbars (17 logical px)
     let mut vscroll_track = None;
     let mut vscroll_thumb = None;
     if need_v {
@@ -1237,7 +1790,7 @@ pub fn render_frame(
     if need_h {
         let track = Rect::new(0, ed_y + ed_h, ed_w, sb_size);
         surf.fill_rect(track.x, track.y, track.w, track.h, pal.sb_track);
-        let view_w = (ed_w - gutter_w - base_margin * 2).max(1);
+        let view_w = (ed_w - gutter_w - left_pad - right_pad).max(1);
         let content_w = max_line_w.max(view_w + 1);
         let max_scroll = (content_w - view_w).max(1);
         let thumb_w = clamp_len(
@@ -1261,6 +1814,30 @@ pub fn render_frame(
         }
     }
 
+    // 5b. Split-Pane Rendered Markdown Preview (when .md + Code mode + Preview pill ON)
+    let mut preview_scroll_track = None;
+    let mut preview_scroll_thumb = None;
+    let mut preview_max_scroll = 0;
+    if let Some(pr) = preview_pane {
+        surf.fill_rect(pane_total_w, ed_y, split_div_w, avail_ed_h, pal.menu_border);
+        let mut pscroll = ui.preview_scroll_px;
+        let pm = render_markdown_preview(
+            surf,
+            text,
+            &doc.lines,
+            pr,
+            &mut pscroll,
+            st.font_pt,
+            st.zoom,
+            scale,
+            &pal,
+            ui.hover == HoverTarget::PreviewScrollThumb,
+        );
+        preview_scroll_track = pm.scroll_track;
+        preview_scroll_thumb = pm.scroll_thumb;
+        preview_max_scroll = pm.max_scroll;
+    }
+
     // 6. Status Bar (exact match to npui.py::StatusBar)
     let mut status_cells = Vec::new();
     if let Some(sr) = status_rect {
@@ -1274,9 +1851,9 @@ pub fn render_frame(
         } else {
             doc.default_eol.display_name().to_string()
         };
-        let enc_txt = doc.encoding.short_label().to_string();
-        let lang_txt = if st.super_mode {
-            doc.detected_lang_name().to_string()
+        let enc_txt = i18n::tr_dyn(doc.encoding.short_label()).into_owned();
+        let lang_txt = if code_mode {
+            i18n::tr_dyn(doc_lang.display_name()).into_owned()
         } else {
             String::new()
         };
@@ -1345,10 +1922,18 @@ pub fn render_frame(
     FrameLayout {
         menu_rects,
         menu_bar_rect,
+        plain_pill_rect,
+        code_pill_rect,
+        mode_toggle_rect,
+        preview_pill_rect,
         bar_primary_rect,
         bar_secondary_rect,
         bar_buttons,
         editor_rect,
+        preview_rect: preview_pane,
+        preview_scroll_track,
+        preview_scroll_thumb,
+        preview_max_scroll,
         text_x0,
         gutter_w,
         row_h,
@@ -1386,9 +1971,11 @@ mod tests {
         let content = (0..300).map(|i| format!("{i} {long}")).collect::<Vec<_>>().join("\n");
         let doc = Document::from_str(&content, None);
         let empty = Document::from_str("", None);
-        let mut ui = UiState::default();
-        ui.scroll_row = 10_000;
-        ui.scroll_x = 1_000_000;
+        let ui = UiState {
+            scroll_row: 10_000,
+            scroll_x: 1_000_000,
+            ..Default::default()
+        };
         for (w, h) in [(1, 1), (40, 30), (320, 240), (320, 60), (90, 2160)] {
             for wrap in [false, true] {
                 for zoom in [10, 100, 500] {
@@ -1449,5 +2036,236 @@ mod tests {
         let narrow = [row(0, 0, 1), row(0, 1, 2)];
         assert_eq!(row_caret_end(&narrow, 0), 0);
         assert_eq!(visual_row_of(&narrow, Pos::new(0, 0)), 0);
+    }
+
+    #[test]
+    fn cozy_warm_and_pastel_modern_colors_propagate_cleanly() {
+        use nfua_common_rs::i18n::{t_for, MsgKey};
+        use nfua_common_rs::themes_gallery::find_theme;
+
+        for id in ["warm-cream", "latte-linen", "sakura-pastel", "sky-pastel"] {
+            let preset = find_theme(id).expect(id);
+            let acc = shell_theme::hex_to_rgb(preset.accent_hex).unwrap();
+            let overrides = preset.modern_colors_map();
+            let pal = Palette::with_modern_overrides(false, acc, UiStyle::Modern, &overrides);
+            assert_eq!(pal.ed_bg, preset.card_bg, "{id}: editor bg");
+            assert_eq!(pal.bar_bg, preset.surface_bg, "{id}: bar bg");
+            assert_eq!(pal.status_bg, preset.surface_bg, "{id}: status bg");
+            assert_eq!(pal.dlg_bg, preset.surface_bg, "{id}: dialog bg");
+            assert_eq!(pal.dlg_card_bg, preset.card_bg, "{id}: dialog card");
+            assert_eq!(pal.ed_fg, preset.text_fg, "{id}: editor fg");
+            assert_eq!(pal.dim, preset.muted_fg, "{id}: muted fg");
+            assert!(
+                shell_theme::contrast_ratio_rgb(pal.ed_fg, pal.ed_bg) >= 4.5,
+                "{id}: text contrast"
+            );
+            assert!(
+                shell_theme::contrast_ratio_rgb(pal.accent, pal.ed_bg) >= 3.5,
+                "{id}: accent contrast"
+            );
+
+            // Classic Sharp ignores modern_colors and keeps crisp classic Light.
+            let classic = Palette::with_modern_overrides(false, acc, UiStyle::Classic, &overrides);
+            assert_eq!(classic.ed_bg, (255, 255, 255));
+            assert_eq!(classic.bar_bg, (240, 240, 240));
+
+            // Pinned Dark ignores light Cozy/Pastel surface overrides.
+            let pinned_dark = Palette::with_modern_overrides(true, acc, UiStyle::Modern, &overrides);
+            assert_eq!(pinned_dark.ed_bg, (30, 30, 30));
+        }
+
+        for id in ["amber-dusk", "nordic-slate"] {
+            let preset = find_theme(id).expect(id);
+            let acc = shell_theme::hex_to_rgb(preset.accent_hex).unwrap();
+            let overrides = preset.modern_colors_map();
+            let pal = Palette::with_modern_overrides(true, acc, UiStyle::Modern, &overrides);
+            assert_eq!(pal.ed_bg, preset.card_bg, "{id}: dark editor bg");
+            assert_eq!(pal.bar_bg, preset.surface_bg, "{id}: dark bar bg");
+            assert_eq!(pal.ed_fg, preset.text_fg, "{id}: dark text fg");
+
+            let pinned_light = Palette::with_modern_overrides(false, acc, UiStyle::Modern, &overrides);
+            assert_eq!(pinned_light.ed_bg, (255, 255, 255));
+        }
+
+        assert_eq!(t_for("en", MsgKey::Ok), "OK");
+        assert_eq!(t_for("en", MsgKey::Cancel), "Cancel");
+        assert_eq!(t_for("en", MsgKey::Save), "Save");
+        assert_eq!(t_for("en", MsgKey::Open), "Open");
+        assert_eq!(t_for("en", MsgKey::Dark), "Dark");
+        assert_eq!(t_for("en", MsgKey::Light), "Light");
+        assert_ne!(t_for("uk", MsgKey::Save), "Save");
+    }
+
+    #[test]
+    fn gutter_caret_math_and_roundtrip_hit_testing() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let Some(mut ed_font) = EditorFont::new(None, "Regular", text.mode()) else {
+            return;
+        };
+        let body = "fn alpha() {\n    let value = 42;\n    println!(\"hello\");\n}\n".repeat(4);
+        let doc = Document::from_str(&body, Some(std::path::PathBuf::from("demo.rs")));
+        let st = NotepadSettings::default();
+        let mut surf = ShmSurface::new_offscreen(1600, 1000);
+
+        let ui_plain = UiState { code_mode: false, ..Default::default() };
+        let l_plain = render_frame(&mut surf, &mut text, &mut ed_font, &doc, &st, &ui_plain, 2.0, true, (0, 120, 215));
+        assert_eq!(l_plain.gutter_w, 0);
+
+        let ui_code = UiState { code_mode: true, ..Default::default() };
+        let l_code = render_frame(&mut surf, &mut text, &mut ed_font, &doc, &st, &ui_code, 2.0, true, (0, 120, 215));
+        assert!(l_code.gutter_w > 0, "Code mode must allocate line-number gutter");
+        assert!(l_code.text_x0 > l_code.gutter_w);
+
+        for pos in [
+            Pos::new(0, 0),
+            Pos::new(0, 5),
+            Pos::new(1, 8),
+            Pos::new(10, 12),
+        ] {
+            let (px_plain, py_plain) = pos_to_xy(&mut ed_font, &doc, &st, &ui_plain, &l_plain, 2.0, pos);
+            let (px_code, py_code) = pos_to_xy(&mut ed_font, &doc, &st, &ui_code, &l_code, 2.0, pos);
+            assert_eq!(px_code - px_plain, l_code.text_x0 - l_plain.text_x0, "caret shift equals gutter+pad diff for {pos:?}");
+            assert_eq!(py_code, py_plain);
+            let hit_code = hit_test_editor(
+                &mut ed_font,
+                &doc,
+                &st,
+                &ui_code,
+                &l_code,
+                2.0,
+                (px_code, py_code + l_code.row_h / 2),
+            );
+            assert_eq!(hit_code, pos, "exact round-trip hit test in Code mode for {pos:?}");
+        }
+
+        // Clicking inside gutter while horizontally scrolled still hits start of line cleanly
+        let ui_scrolled = UiState {
+            code_mode: true,
+            scroll_x: 120,
+            ..Default::default()
+        };
+        let l_scr = render_frame(&mut surf, &mut text, &mut ed_font, &doc, &st, &ui_scrolled, 2.0, true, (0, 120, 215));
+        let (_, py_line2) = pos_to_xy(&mut ed_font, &doc, &st, &ui_scrolled, &l_scr, 2.0, Pos::new(1, 0));
+        let hit_gutter = hit_test_editor(
+            &mut ed_font,
+            &doc,
+            &st,
+            &ui_scrolled,
+            &l_scr,
+            2.0,
+            (l_scr.gutter_w / 2, py_line2 + l_scr.row_h / 2),
+        );
+        assert_eq!(hit_gutter, Pos::new(1, 0));
+    }
+
+    #[test]
+    fn toggle_pills_and_markdown_split_preview_layout() {
+        let _guard = crate::tests::LocaleTestGuard::set("en");
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let Some(mut ed_font) = EditorFont::new(None, "Regular", text.mode()) else {
+            return;
+        };
+        let md_doc = Document::from_str(
+            "# Heading\n\nText with **bold** and `code`.\n\n- item 1\n---\n",
+            Some(std::path::PathBuf::from("README.md")),
+        );
+        let st = NotepadSettings::default();
+        let mut surf = ShmSurface::new_offscreen(1800, 1100);
+
+        // Plain default on .md: Plain|Code pill present, no Preview pill, no split preview, no gutter
+        let ui_plain = UiState::default();
+        let l_plain = render_frame(&mut surf, &mut text, &mut ed_font, &md_doc, &st, &ui_plain, 2.0, false, (0, 120, 215));
+        assert!(l_plain.plain_pill_rect.is_some());
+        assert!(l_plain.code_pill_rect.is_some());
+        assert!(l_plain.preview_pill_rect.is_none());
+        assert!(l_plain.preview_rect.is_none());
+        assert_eq!(l_plain.gutter_w, 0);
+        let help_r = l_plain.menu_rects[4];
+        let plain_r = l_plain.plain_pill_rect.unwrap();
+        assert!(plain_r.x >= help_r.x + help_r.w, "toggle pill must never overlap Help");
+
+        // Code mode on .md: Preview pill appears; preview pane stays hidden until toggled ON
+        let ui_code = UiState { code_mode: true, md_preview: false, ..Default::default() };
+        let l_code = render_frame(&mut surf, &mut text, &mut ed_font, &md_doc, &st, &ui_code, 2.0, false, (0, 120, 215));
+        let prev_pill = l_code.preview_pill_rect.expect("Preview pill in Code mode on .md");
+        assert!(prev_pill.x >= help_r.x + help_r.w && prev_pill.x + prev_pill.w <= plain_r.x);
+        assert!(l_code.preview_rect.is_none());
+
+        // Code mode + md_preview ON: split pane places editor on left, preview on right
+        let ui_prev = UiState { code_mode: true, md_preview: true, ..Default::default() };
+        let l_prev = render_frame(&mut surf, &mut text, &mut ed_font, &md_doc, &st, &ui_prev, 2.0, true, (0, 120, 215));
+        let pr = l_prev.preview_rect.expect("split preview pane must exist");
+        assert!(pr.x >= l_prev.editor_rect.x + l_prev.editor_rect.w);
+        assert!(pr.w > 200 && pr.h > 200);
+
+        // Ultra-narrow window never panics even with Code + Preview ON
+        let mut tiny = ShmSurface::new_offscreen(120, 90);
+        let l_tiny = render_frame(&mut tiny, &mut text, &mut ed_font, &md_doc, &st, &ui_prev, 1.0, true, (0, 120, 215));
+        assert!(l_tiny.menu_bar_rect.w == 120);
+    }
+
+    #[test]
+    fn uk_i18n_inline_bars_and_menubar_have_no_overlap() {
+        let _guard = crate::tests::LocaleTestGuard::set("uk");
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let Some(mut ed_font) = EditorFont::new(None, "Regular", text.mode()) else {
+            return;
+        };
+        let md_doc = Document::from_str(
+            "# Heading\nalpha beta\n",
+            Some(std::path::PathBuf::from("README.md")),
+        );
+        let st = NotepadSettings::default();
+        let mut surf = ShmSurface::new_offscreen(1900, 1100);
+
+        for mode in [
+            BarMode::Find,
+            BarMode::Replace,
+            BarMode::GoTo,
+            BarMode::OpenPath,
+            BarMode::SavePath,
+        ] {
+            let ui = UiState {
+                bar_mode: mode,
+                code_mode: true,
+                find_query: "alpha".to_string(),
+                goto_input: "1".to_string(),
+                path_input: "/tmp/test.txt".to_string(),
+                ..Default::default()
+            };
+            let lay = render_frame(
+                &mut surf,
+                &mut text,
+                &mut ed_font,
+                &md_doc,
+                &st,
+                &ui,
+                2.0,
+                true,
+                (0, 120, 215),
+            );
+            let help_r = lay.menu_rects[4];
+            if let Some(prev) = lay.preview_pill_rect {
+                assert!(
+                    prev.x >= help_r.x + help_r.w,
+                    "{mode:?}: Preview pill overlaps Help menu"
+                );
+            }
+            if let Some(inp1) = lay.bar_primary_rect {
+                for &(br, btn) in &lay.bar_buttons {
+                    let overlap = inp1.x < br.x + br.w
+                        && inp1.x + inp1.w > br.x
+                        && inp1.y < br.y + br.h
+                        && inp1.y + inp1.h > br.y;
+                    assert!(!overlap, "{mode:?}: button {btn:?} overlaps primary input");
+                }
+            }
+        }
     }
 }

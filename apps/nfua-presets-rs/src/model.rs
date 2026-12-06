@@ -15,6 +15,7 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 
@@ -77,43 +78,47 @@ pub const AGENT_GATE: &str = "started from an automation session (agent-session 
     Performance Presets only lists and plans here (--list --json, --apply NAME --plan); \
     the user applies presets";
 
+pub fn display_name() -> &'static str {
+    i18n::tr(DISPLAY_NAME)
+}
+
 pub fn icon_title(slot: &str) -> &'static str {
     match slot {
-        "presets.maxfps" => "Speed",
-        "presets.smooth" => "Gauge",
-        "presets.normal" => "Back",
-        "presets.beauty" => "Sparkle",
-        _ => "Flash",
+        "presets.maxfps" => i18n::tr("Speed"),
+        "presets.smooth" => i18n::tr("Gauge"),
+        "presets.normal" => i18n::tr("Back"),
+        "presets.beauty" => i18n::tr("Sparkle"),
+        _ => i18n::tr("Flash"),
     }
 }
 
 pub fn setting_title(key: &str) -> &'static str {
     match key {
-        "compositor" => "Compositor",
-        "gamemode" => "Game Mode",
-        "gamemode_cpu" => "Game Mode CPUs",
-        "fps_cap" => "Frame cap",
-        "vsync" => "V-Sync",
-        "gpu_watts" => "GPU power limit",
-        "power_plan" => "Power plan",
-        _ => "Setting",
+        "compositor" => i18n::tr("Compositor"),
+        "gamemode" => i18n::tr("Game Mode"),
+        "gamemode_cpu" => i18n::tr("Game Mode CPUs"),
+        "fps_cap" => i18n::tr("Frame cap"),
+        "vsync" => i18n::tr("V-Sync"),
+        "gpu_watts" => i18n::tr("GPU power limit"),
+        "power_plan" => i18n::tr("Power plan"),
+        _ => i18n::tr("Setting"),
     }
 }
 
 pub fn plan_title(plan: &str) -> &str {
     match plan {
-        "balanced" => "Balanced",
-        "power-saver" => "Power saver",
-        "performance" => "High performance",
+        "balanced" => i18n::tr("Balanced"),
+        "power-saver" => i18n::tr("Power saver"),
+        "performance" => i18n::tr("High performance"),
         other => other,
     }
 }
 
 pub fn cpu_title(mode: &str) -> &str {
     match mode {
-        "auto" => "automatic split",
-        "manual" => "your CPU map",
-        "off" => "no split",
+        "auto" => i18n::tr("automatic split"),
+        "manual" => i18n::tr("your CPU map"),
+        "off" => i18n::tr("no split"),
         other => other,
     }
 }
@@ -331,7 +336,7 @@ pub fn glow_colour(preset: &Preset) -> Option<String> {
         h = (h / 6.0).rem_euclid(1.0);
         (h, s)
     };
-    let nl = (l + (1.0 - l) * 0.25).max(0.68).min(1.0);
+    let nl = (l + (1.0 - l) * 0.25).clamp(0.68, 1.0);
     let (nr, ng, nb) = if s.abs() < 1e-12 {
         (nl, nl, nl)
     } else {
@@ -832,6 +837,9 @@ pub fn wheel_order(items: &[Preset]) -> Vec<Preset> {
 }
 
 pub fn save_presets(items: &[Preset]) -> Result<Vec<Preset>, String> {
+    if in_automation() && !in_harness(None) {
+        return Err(AGENT_GATE.into());
+    }
     let clean = check_presets(items)?;
     let p = config_path();
     check_path(&p, None)?;
@@ -1307,28 +1315,45 @@ impl Ctx {
         self.gpu_info_cache = None;
     }
 
-    pub fn has_nvidia_read(&self) -> bool {
-        if let Some(v) = self.has_nvidia_cache {
-            return v;
-        }
+    fn drm_root(&self) -> PathBuf {
         let root = self
             .env
             .get("NFUA_GPU_ROOT")
             .or_else(|| self.env.get("NFUA_SYSROOT"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
-        let drm = root.join("sys/class/drm");
+        root.join("sys/class/drm")
+    }
+
+    fn card_is_active_nvidia(card_path: &Path) -> bool {
+        let dev = card_path.join("device");
+        let is_nv = fs::read_link(dev.join("driver"))
+            .ok()
+            .and_then(|t| t.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .is_some_and(|n| n == "nvidia");
+        if !is_nv {
+            return false;
+        }
+        let status = fs::read_to_string(dev.join("power/runtime_status"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        !matches!(status.as_str(), "suspended" | "suspending")
+    }
+
+    pub fn has_nvidia_read(&self) -> bool {
+        if let Some(v) = self.has_nvidia_cache {
+            return v;
+        }
+        let drm = self.drm_root();
         if let Ok(rd) = fs::read_dir(drm) {
             for ent in rd.flatten() {
                 let name = ent.file_name().to_string_lossy().to_string();
                 if !name.starts_with("card") || name.contains('-') {
                     continue;
                 }
-                let drv = ent.path().join("device/driver");
-                if let Ok(target) = fs::read_link(drv) {
-                    if target.file_name().and_then(|s| s.to_str()) == Some("nvidia") {
-                        return true;
-                    }
+                if Self::card_is_active_nvidia(&ent.path()) {
+                    return true;
                 }
             }
         }
@@ -1504,29 +1529,7 @@ impl Ctx {
         if let Some(v) = self.has_nvidia_cache {
             return v;
         }
-        let root = self
-            .env
-            .get("NFUA_GPU_ROOT")
-            .or_else(|| self.env.get("NFUA_SYSROOT"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let drm = root.join("sys/class/drm");
-        let mut found = false;
-        if let Ok(rd) = fs::read_dir(drm) {
-            for ent in rd.flatten() {
-                let name = ent.file_name().to_string_lossy().to_string();
-                if !name.starts_with("card") || name.contains('-') {
-                    continue;
-                }
-                let drv = ent.path().join("device/driver");
-                if let Ok(target) = fs::read_link(drv) {
-                    if target.file_name().and_then(|s| s.to_str()) == Some("nvidia") {
-                        found = true;
-                        break;
-                    }
-                }
-            }
-        }
+        let found = self.has_nvidia_read();
         self.has_nvidia_cache = Some(found);
         found
     }
@@ -1581,12 +1584,18 @@ pub fn short_when(texts: &[String]) -> String {
     let mut out = Vec::new();
     for w in texts {
         let mapped = match w.as_str() {
-            WHEN_NOW => "now",
-            WHEN_GM_ON => "when Game Mode turns on",
-            "games started from now on (Proton)" => "Proton games: next start",
-            WHEN_LIVE_MH => "MangoHud: live",
-            "games started from now on (MangoHud)" => "MangoHud: next start",
-            "games started from now on (launch wrapper)" => "OpenGL games: per-game wrapper",
+            WHEN_NOW => {
+                if i18n::current_locale() == "en" {
+                    "now"
+                } else {
+                    i18n::tr("Now")
+                }
+            }
+            WHEN_GM_ON => i18n::tr("when Game Mode turns on"),
+            "games started from now on (Proton)" => i18n::tr("Proton games: next start"),
+            WHEN_LIVE_MH => i18n::tr("MangoHud: live"),
+            "games started from now on (MangoHud)" => i18n::tr("MangoHud: next start"),
+            "games started from now on (launch wrapper)" => i18n::tr("OpenGL games: per-game wrapper"),
             _ => w.as_str(),
         };
         out.push(mapped.to_string());
@@ -1594,35 +1603,69 @@ pub fn short_when(texts: &[String]) -> String {
     out.join(" · ")
 }
 
-/// Exact Python `wheel.short(preset, hz, vrr)`.
-pub fn short_summary(preset: &Preset, hz: Option<u32>, vrr: bool) -> String {
+/// Crisp display subtitle used inside the radial wheel pill badge.
+pub fn wheel_subtitle(preset: &Preset, hz: Option<u32>, vrr: bool) -> String {
     if preset.restore {
-        return "Restore Settings".into();
+        return i18n::tr("Restore Settings").into();
     }
     let mut bits: Vec<String> = Vec::new();
     if let Some(ref cap) = preset.settings.fps_cap {
         match cap {
             FpsCap::Auto => match auto_cap_for_hz(hz, vrr) {
-                Some(n) => bits.push(format!("{n} FPS")),
-                None => bits.push("Hz - 3 cap".into()),
+                Some(n) => bits.push(format!("{n} {}", i18n::tr("FPS"))),
+                None => bits.push(i18n::tr("Hz - 3 Cap").into()),
             },
-            FpsCap::Fixed(0) => bits.push("No cap".into()),
-            FpsCap::Fixed(n) => bits.push(format!("{n} FPS")),
+            FpsCap::Fixed(0) => bits.push(i18n::tr("Uncapped").into()),
+            FpsCap::Fixed(n) => bits.push(format!("{n} {}", i18n::tr("FPS"))),
         }
     }
     if let Some(vs) = preset.settings.vsync {
-        bits.push(if vs { "V-Sync on" } else { "V-Sync off" }.into());
+        bits.push(if vs { i18n::tr("V-Sync On") } else { i18n::tr("V-Sync Off") }.into());
     }
     if preset.settings.compositor == Some(true) {
-        bits.insert(0, "compositor on".into());
+        bits.insert(0, i18n::tr("Compositor On").into());
     }
     if bits.is_empty() {
         if let Some(gm) = preset.settings.gamemode {
-            bits.push(if gm { "Game Mode on" } else { "Game Mode off" }.into());
+            bits.push(if gm { i18n::tr("Game Mode On") } else { i18n::tr("Game Mode Off") }.into());
         }
     }
     if bits.is_empty() {
-        "no changes".into()
+        i18n::tr("No Changes").into()
+    } else {
+        bits.join(" · ")
+    }
+}
+
+/// Exact Python `wheel.short(preset, hz, vrr)`.
+pub fn short_summary(preset: &Preset, hz: Option<u32>, vrr: bool) -> String {
+    if preset.restore {
+        return i18n::tr("Restore Settings").into();
+    }
+    let mut bits: Vec<String> = Vec::new();
+    if let Some(ref cap) = preset.settings.fps_cap {
+        match cap {
+            FpsCap::Auto => match auto_cap_for_hz(hz, vrr) {
+                Some(n) => bits.push(format!("{n} {}", i18n::tr("FPS"))),
+                None => bits.push(i18n::tr("Hz - 3 cap").into()),
+            },
+            FpsCap::Fixed(0) => bits.push(i18n::tr("No cap").into()),
+            FpsCap::Fixed(n) => bits.push(format!("{n} {}", i18n::tr("FPS"))),
+        }
+    }
+    if let Some(vs) = preset.settings.vsync {
+        bits.push(if vs { i18n::tr("V-Sync on") } else { i18n::tr("V-Sync off") }.into());
+    }
+    if preset.settings.compositor == Some(true) {
+        bits.insert(0, i18n::tr("compositor on").into());
+    }
+    if bits.is_empty() {
+        if let Some(gm) = preset.settings.gamemode {
+            bits.push(if gm { i18n::tr("Game Mode on") } else { i18n::tr("Game Mode off") }.into());
+        }
+    }
+    if bits.is_empty() {
+        i18n::tr("no changes").into()
     } else {
         bits.join(" · ")
     }
@@ -1630,30 +1673,34 @@ pub fn short_summary(preset: &Preset, hz: Option<u32>, vrr: bool) -> String {
 
 pub fn describe_value(setting: &str, value: &Value, ctx: &mut Ctx) -> String {
     if value.is_null() {
-        return "left as is".into();
+        return i18n::tr("left as is").into();
     }
     match setting {
         "gamemode" | "compositor" | "vsync" => {
             if value.as_bool() == Some(true) {
-                "on".into()
+                if i18n::current_locale() == "en" { "on" } else { i18n::tr("On") }.into()
             } else {
-                "off".into()
+                if i18n::current_locale() == "en" { "off" } else { i18n::tr("Off") }.into()
             }
         }
         "gamemode_cpu" => cpu_title(value.as_str().unwrap_or("")).to_string(),
         "fps_cap" => {
             if value.as_str() == Some("auto") {
                 if let Some(n) = cap_value(&FpsCap::Auto, ctx) {
-                    format!("{n} FPS (refresh rate - 3)")
+                    if i18n::current_locale() == "en" {
+                        format!("{n} FPS (refresh rate - 3)")
+                    } else {
+                        format!("{n} {} ({} − 3)", i18n::tr("FPS"), i18n::tr("Refresh rate"))
+                    }
                 } else {
-                    "Hz - 3 cap (refresh rate not known)".into()
+                    i18n::tr("Hz - 3 cap (refresh rate not known)").into()
                 }
             } else {
                 let n = value.as_i64().unwrap_or(0);
                 if n == 0 {
-                    "no cap".into()
+                    i18n::tr("no cap").into()
                 } else {
-                    format!("{n} FPS")
+                    format!("{n} {}", i18n::tr("FPS"))
                 }
             }
         }
@@ -1685,6 +1732,8 @@ pub fn power_info(ctx: &Ctx) -> Option<Value> {
 
 /// Said where a preset wants to switch the compositor under `nfua-wm`.
 const NO_COMPOSITOR: &str = "this window manager always draws without a compositor";
+/// Said where a preset wants to turn a compositor on: presets only ever switch it off.
+pub const NO_COMPOSITOR_ON: &str = "presets only switch the compositor off, never on";
 
 pub fn compositor_now(ctx: &Ctx) -> Option<bool> {
     if ctx.nfua_wm() {
@@ -1778,6 +1827,9 @@ pub fn parse_gpu_info_json(txt: &str) -> Option<GpuInfo> {
 }
 
 fn fetch_gpu_info(ctx: &Ctx) -> Option<GpuInfo> {
+    if !ctx.has_nvidia_read() {
+        return None;
+    }
     let conn = gpu_conn(ctx)?;
     let dbus = zbus::blocking::Proxy::new(
         &conn,
@@ -1825,28 +1877,32 @@ pub fn gpu_now(ctx: &Ctx) -> Option<u32> {
 
 pub fn gpu_set(ctx: &mut Ctx, watts: u32) -> (bool, String) {
     if let Some(why) = gate(Some(&ctx.env)) {
-        return (false, format!("GPU power limit: {why}"));
+        return (false, format!("{}: {why}", i18n::tr("GPU power limit")));
     }
     if !ctx.has_nvidia() {
-        return (false, format!("GPU power limit: {NOT_GPU}"));
+        return (false, format!("{}: {}", i18n::tr("GPU power limit"), i18n::tr(NOT_GPU)));
     }
     let Some(info) = gpu_info(ctx) else {
-        return (false, format!("GPU power limit: {NOT_YET}"));
+        return (false, format!("{}: {}", i18n::tr("GPU power limit"), i18n::tr(NOT_YET)));
     };
     if let (Some(lo), Some(hi)) = (info.limits.min, info.limits.max) {
         if watts < lo || watts > hi {
             return (
                 false,
-                format!("GPU power limit: outside the card's range {lo} to {hi} W"),
+                if i18n::current_locale() == "en" {
+                    format!("GPU power limit: outside the card's range {lo} to {hi} W")
+                } else {
+                    format!("{}: {} {lo}–{hi} W", i18n::tr("GPU power limit"), i18n::tr("Range"))
+                },
             );
         }
     }
     let Some(conn) = gpu_conn(ctx) else {
-        return (false, format!("GPU power limit: {NOT_YET}"));
+        return (false, format!("{}: {}", i18n::tr("GPU power limit"), i18n::tr(NOT_YET)));
     };
     let proxy = match zbus::blocking::Proxy::new(&conn, GPU_BUS_NAME, GPU_OBJ_PATH, GPU_BUS_NAME) {
         Ok(p) => p,
-        Err(e) => return (false, format!("GPU power limit: {e}")),
+        Err(e) => return (false, format!("{}: {e}", i18n::tr("GPU power limit"))),
     };
     let res = proxy.call_with_flags::<_, _, String>(
         "SetPowerLimit",
@@ -1866,22 +1922,22 @@ pub fn gpu_set(ctx: &mut Ctx, watts: u32) -> (bool, String) {
                     .get("previous")
                     .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.round() as u64)));
                 let detail = match prev {
-                    Some(p) => format!("GPU power limit {applied} W (was {p} W)"),
-                    None => format!("GPU power limit {applied} W"),
+                    Some(p) => format!("{} {applied} W (was {p} W)", i18n::tr("GPU power limit")),
+                    None => format!("{} {applied} W", i18n::tr("GPU power limit")),
                 };
                 (true, detail)
             } else {
-                (true, format!("GPU power limit {watts} W"))
+                (true, format!("{} {watts} W", i18n::tr("GPU power limit")))
             }
         }
         Err(e) => {
             let msg = e.to_string();
             if msg.contains("Dismissed") {
-                (false, "GPU power limit: the password prompt was closed".into())
+                (false, i18n::tr("GPU power limit: the password prompt was closed").into())
             } else {
                 let tail = msg.rsplit(':').next().unwrap_or(&msg).trim();
                 let short: String = tail.chars().take(200).collect();
-                (false, format!("GPU power limit: {short}"))
+                (false, format!("{}: {short}", i18n::tr("GPU power limit")))
             }
         }
     }
@@ -1937,7 +1993,11 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
     match setting {
         "compositor" if ctx.nfua_wm() => {
             step.available = false;
-            step.notes.push(NO_COMPOSITOR.into());
+            step.notes.push(i18n::tr(NO_COMPOSITOR).into());
+        }
+        "compositor" if value.as_bool() == Some(true) => {
+            step.available = false;
+            step.notes.push(i18n::tr(NO_COMPOSITOR_ON).into());
         }
         "compositor" => {
             if ctx.which("xfconf-query").is_none() {
@@ -1946,14 +2006,14 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
             } else {
                 step.when.push(WHEN_NOW.into());
                 if value.as_bool() == Some(true) {
-                    step.notes.push("costs frames in games".into());
+                    step.notes.push(i18n::tr("costs frames in games").into());
                 }
             }
         }
         "gamemode" => {
             if ctx.which("nfua-gamemode").is_none() {
                 step.available = false;
-                step.notes.push("Game Mode is not installed".into());
+                step.notes.push(i18n::tr("Game Mode is not installed").into());
             } else {
                 step.when.push(WHEN_NOW.into());
             }
@@ -1961,7 +2021,7 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
         "gamemode_cpu" => {
             if ctx.which("nfua-gamemode").is_none() {
                 step.available = false;
-                step.notes.push("Game Mode is not installed".into());
+                step.notes.push(i18n::tr("Game Mode is not installed").into());
             } else {
                 step.when.push(WHEN_GM_ON.into());
             }
@@ -1973,7 +2033,7 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
                     if cap_value(&c, ctx).is_none() {
                         step.available = false;
                         step.notes
-                            .push("the refresh rate is not known: left as is".into());
+                            .push(i18n::tr("the refresh rate is not known: left as is").into());
                         return step;
                     }
                 }
@@ -1984,7 +2044,7 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
                 step.when.push(format!("{WHEN_GAMES} (Proton)"));
             } else {
                 step.notes
-                    .push("no Proton user_settings.py found: Proton games keep their cap".into());
+                    .push(i18n::tr("no Proton user_settings.py found: Proton games keep their cap").into());
             }
             if setting == "fps_cap" {
                 step.when.push(WHEN_LIVE_MH.into());
@@ -1996,16 +2056,21 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
         "gpu_watts" => {
             if !ctx.has_nvidia() {
                 step.available = false;
-                step.notes.push(format!(
-                    "{NOT_GPU} (the power limit needs an NVIDIA card on NVIDIA's driver)"
-                ));
+                step.notes.push(if i18n::current_locale() == "en" {
+                    format!("{NOT_GPU} (the power limit needs an NVIDIA card on NVIDIA's driver)")
+                } else {
+                    i18n::tr(NOT_GPU).into()
+                });
             } else if let Some(info) = gpu_info(ctx) {
                 let want = value.as_u64().map(|v| v as u32).unwrap_or(0);
                 if let (Some(lo), Some(hi)) = (info.limits.min, info.limits.max) {
                     if want < lo || want > hi {
                         step.available = false;
-                        step.notes
-                            .push(format!("outside the card's range {lo} to {hi} W"));
+                        step.notes.push(if i18n::current_locale() == "en" {
+                            format!("outside the card's range {lo} to {hi} W")
+                        } else {
+                            format!("{}: {lo}–{hi} W", i18n::tr("Range"))
+                        });
                     } else {
                         step.when.push(format!(
                             "{WHEN_NOW} (asks for the password; also kept for the next start)"
@@ -2018,9 +2083,11 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
                 }
             } else {
                 step.available = false;
-                step.notes.push(format!(
-                    "{NOT_YET} (the Settings app's GPU helper is not installed)"
-                ));
+                step.notes.push(if i18n::current_locale() == "en" {
+                    format!("{NOT_YET} (the Settings app's GPU helper is not installed)")
+                } else {
+                    i18n::tr(NOT_YET).into()
+                });
             }
         }
         "power_plan" => {
@@ -2034,13 +2101,13 @@ pub fn plan_setting(setting: &str, value: &Value, ctx: &mut Ctx) -> PlanStep {
                 let want = value.as_str().unwrap_or("");
                 if !offered.contains(&want) {
                     step.available = false;
-                    step.notes.push("not offered on this PC".into());
+                    step.notes.push(i18n::tr("not offered on this PC").into());
                 } else {
                     step.when.push(WHEN_NOW.into());
                 }
             } else {
                 step.available = false;
-                step.notes.push("Power Options is not installed".into());
+                step.notes.push(i18n::tr("Power Options is not installed").into());
             }
         }
         _ => {}
@@ -2054,7 +2121,7 @@ pub fn plan_preset(preset: &Preset, ctx: &mut Ctx, state: &Map<String, Value>) -
     let snap = state.get("snapshot").and_then(Value::as_object);
     if preset.restore {
         if snap.is_some() && game_running(ctx, state) {
-            refused = Some(REFUSED_RESTORE_GAME.into());
+            refused = Some(i18n::tr(REFUSED_RESTORE_GAME).into());
         }
         if let Some(sn) = snap {
             if let Some(files) = sn.get("files").and_then(Value::as_object) {
@@ -2063,8 +2130,8 @@ pub fn plan_preset(preset: &Preset, ctx: &mut Ctx, state: &Map<String, Value>) -
                     fnames.sort_unstable();
                     steps.push(json!({
                         "setting": "files",
-                        "title": "Frame cap / V-Sync files",
-                        "text": "back to the saved values",
+                        "title": i18n::tr("Frame cap / V-Sync files"),
+                        "text": i18n::tr("back to the saved values"),
                         "files": fnames,
                         "when": [WHEN_GAMES],
                         "available": true,
@@ -2084,8 +2151,8 @@ pub fn plan_preset(preset: &Preset, ctx: &mut Ctx, state: &Map<String, Value>) -
         } else {
             steps.push(json!({
                 "setting": Value::Null,
-                "title": "Nothing to put back",
-                "text": "no preset has changed anything yet",
+                "title": i18n::tr("Nothing to put back"),
+                "text": i18n::tr("no preset has changed anything yet"),
                 "when": [],
                 "available": true,
                 "notes": []
@@ -2093,7 +2160,7 @@ pub fn plan_preset(preset: &Preset, ctx: &mut Ctx, state: &Map<String, Value>) -
         }
     } else {
         if preset.settings.compositor == Some(true) && game_running(ctx, state) {
-            refused = Some(REFUSED_GAME.into());
+            refused = Some(i18n::tr(REFUSED_GAME).into());
         }
         for (k, v) in preset.settings.active_pairs() {
             steps.push(plan_setting(k, &v, ctx).to_json());
@@ -2238,7 +2305,7 @@ pub fn sync_fps_to_hz(hz_arg: Option<&str>, ctx: &mut Ctx, plan_only: bool, forc
 
 fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
     match setting {
-        "compositor" if ctx.nfua_wm() => (value.as_bool() != Some(true), NO_COMPOSITOR.into()),
+        "compositor" if ctx.nfua_wm() => (value.as_bool() != Some(true), i18n::tr(NO_COMPOSITOR).into()),
         "compositor" => {
             let on = value.as_bool().unwrap_or(false);
             let Some(cmd) = ctx.which("xfconf-query") else {
@@ -2263,7 +2330,7 @@ fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
                     } else if !out.trim().is_empty() {
                         out.trim().to_string()
                     } else {
-                        format!("compositor {}", if on { "on" } else { "off" })
+                        format!("{} {}", i18n::tr("Compositor"), if on { i18n::tr("On") } else { i18n::tr("Off") })
                     };
                     (rc == 0, msg)
                 }
@@ -2273,7 +2340,7 @@ fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
         "gamemode" => {
             let on = value.as_bool().unwrap_or(false);
             let Some(cmd) = ctx.which("nfua-gamemode") else {
-                return (false, "Game Mode is not installed".into());
+                return (false, i18n::tr("Game Mode is not installed").into());
             };
             let argv = vec![
                 cmd.to_string_lossy().to_string(),
@@ -2287,7 +2354,7 @@ fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
                     } else if !out.trim().is_empty() {
                         out.trim().to_string()
                     } else {
-                        format!("Game Mode {}", if on { "on" } else { "off" })
+                        if on { i18n::tr("Game Mode on") } else { i18n::tr("Game Mode off") }.into()
                     },
                 ),
                 Err(e) => (false, e),
@@ -2296,7 +2363,7 @@ fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
         "gamemode_cpu" => {
             let mode = value.as_str().unwrap_or("auto");
             let Some(cmd) = ctx.which("nfua-gamemode") else {
-                return (false, "Game Mode is not installed".into());
+                return (false, i18n::tr("Game Mode is not installed").into());
             };
             let argv = vec![
                 cmd.to_string_lossy().to_string(),
@@ -2307,7 +2374,7 @@ fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
                 Ok((rc, out, err)) => (
                     rc == 0,
                     if rc == 0 {
-                        format!("Game Mode CPUs: {}", cpu_title(mode))
+                        format!("{}: {}", i18n::tr("Game Mode CPUs"), cpu_title(mode))
                     } else {
                         format!("{}{}", err.trim(), out.trim())
                     },
@@ -2318,7 +2385,7 @@ fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
         "power_plan" => {
             let name = value.as_str().unwrap_or("balanced");
             let Some(cmd) = ctx.which("nfua-power") else {
-                return (false, "Power Options is not installed".into());
+                return (false, i18n::tr("Power Options is not installed").into());
             };
             let argv = vec![
                 cmd.to_string_lossy().to_string(),
@@ -2341,11 +2408,11 @@ fn set_command(setting: &str, value: &Value, ctx: &mut Ctx) -> (bool, String) {
         }
         "gpu_watts" => {
             let Some(w) = value.as_u64().and_then(|v| u32::try_from(v).ok()) else {
-                return (false, "gpu_watts: invalid value".into());
+                return (false, format!("gpu_watts: {}", i18n::tr("Invalid value")));
             };
             gpu_set(ctx, w)
         }
-        _ => (false, format!("{setting}: not available")),
+        _ => (false, format!("{setting}: {}", i18n::tr("not available"))),
     }
 }
 
@@ -2361,13 +2428,13 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
     if preset.restore && !force && state.get("snapshot").is_some_and(|v| !v.is_null()) && game_running(ctx, &state) {
         return json!({
             "preset": preset.name, "id": preset.id, "restore": preset.restore,
-            "at": at, "steps": [], "ok": false, "refused": REFUSED_RESTORE_GAME
+            "at": at, "steps": [], "ok": false, "refused": i18n::tr(REFUSED_RESTORE_GAME)
         });
     }
     if !preset.restore && preset.settings.compositor == Some(true) && !force && game_running(ctx, &state) {
         return json!({
             "preset": preset.name, "id": preset.id, "restore": preset.restore,
-            "at": at, "steps": [], "ok": false, "refused": REFUSED_GAME
+            "at": at, "steps": [], "ok": false, "refused": i18n::tr(REFUSED_GAME)
         });
     }
     if let Err(e) = write_state(state.clone(), Some(&ctx.env)) {
@@ -2432,8 +2499,8 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
                 }
                 steps.push(json!({
                     "setting": "files",
-                    "title": "Frame cap / V-Sync",
-                    "text": "put back",
+                    "title": i18n::tr("Frame cap / V-Sync"),
+                    "text": if i18n::current_locale() == "en" { "put back" } else { i18n::tr("back to the saved values") },
                     "when": [WHEN_GAMES],
                     "ok": ok,
                     "detail": if errors.is_empty() { format!("{changed} file(s) put back") } else { errors.join("; ") }
@@ -2457,8 +2524,13 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
                     } else {
                         all_ok = false;
                     }
+                    let step_text = if i18n::current_locale() == "en" {
+                        format!("back to {desc}")
+                    } else {
+                        desc
+                    };
                     steps.push(json!({
-                        "setting": k, "title": setting_title(k), "text": format!("back to {desc}"),
+                        "setting": k, "title": setting_title(k), "text": step_text,
                         "when": [WHEN_NOW], "ok": ok, "detail": detail
                     }));
                 }
@@ -2473,9 +2545,9 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
         } else {
             steps.push(json!({
                 "setting": Value::Null,
-                "title": "Nothing to put back",
+                "title": i18n::tr("Nothing to put back"),
                 "ok": Value::Null,
-                "detail": "no preset has changed anything yet",
+                "detail": i18n::tr("no preset has changed anything yet"),
                 "when": []
             }));
         }
@@ -2498,7 +2570,7 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
             if !p.available {
                 steps.push(json!({
                     "setting": k, "title": p.title, "text": p.text, "ok": Value::Null,
-                    "detail": if p.notes.is_empty() { "not available".into() } else { p.notes.join("; ") },
+                    "detail": if p.notes.is_empty() { i18n::tr("not available").into() } else { p.notes.join("; ") },
                     "when": []
                 }));
                 continue;
@@ -2621,7 +2693,7 @@ pub fn apply_preset(preset: &Preset, ctx: &mut Ctx, presets: &[Preset], force: b
                 };
                 logo_res.push(json!({"state": st_name, "word": word, "ok": ok, "detail": detail}));
             } else {
-                logo_res.push(json!({"state": st_name, "word": word, "ok": false, "detail": "the taskbar is not installed"}));
+                logo_res.push(json!({"state": st_name, "word": word, "ok": false, "detail": i18n::tr("the taskbar is not installed")}));
             }
         }
     }
@@ -2672,13 +2744,13 @@ pub fn recover(ctx: &mut Ctx, presets: &[Preset]) -> Value {
         let _ = write_state(state.clone(), Some(&ctx.env));
     }
     if state.get("snapshot").is_none_or(|v| v.is_null()) {
-        return json!({"ok": true, "recovered": false, "reason": "no pending snapshot"});
+        return json!({"ok": true, "recovered": false, "reason": i18n::tr("no pending snapshot")});
     }
     if game_running(ctx, &state) {
-        return json!({"ok": true, "recovered": false, "reason": "game still running"});
+        return json!({"ok": true, "recovered": false, "reason": i18n::tr("game still running")});
     }
     let Some(norm) = presets.iter().find(|p| p.restore) else {
-        return json!({"ok": false, "recovered": false, "reason": "no restore preset"});
+        return json!({"ok": false, "recovered": false, "reason": i18n::tr("no restore preset")});
     };
     let mut res = apply_preset(norm, ctx, presets, false);
     let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -2707,6 +2779,17 @@ pub const QUICK_COLOURS: &[(&str, &str)] = &[
     ("Teal", "#008080"),
     ("Blue", "#0078d7"),
     ("Violet", "#a855f7"),
+];
+pub const CURATED_NEON_SWATCHES: &[(&str, &str)] = &[
+    ("Crimson Red", "#ff374b"),
+    ("Electric Violet", "#a855f7"),
+    ("Cyber Cyan", "#00e5ff"),
+    ("Emerald Frost", "#10b981"),
+    ("Pure Frost", "#ffffff"),
+    ("Sky Blue", "#38bdf8"),
+    ("Solar Amber", "#ff7a00"),
+    ("Gold Spark", "#f59e0b"),
+    ("Neon Rose", "#ec4899"),
 ];
 pub const NO_RULES: &[&str] = &[
     "builtin:mic",
@@ -2883,9 +2966,17 @@ fn is_valid_square(s: &str) -> bool {
 }
 
 pub fn load_logo_patterns() -> (LogoPatternsData, Option<String>) {
+    let (dark_bar, accent) = crate::configurator::current_bar_polarity_and_accent();
+    load_logo_patterns_from(&logo_patterns_path(), dark_bar, accent)
+}
+
+pub fn load_logo_patterns_from(
+    p: &Path,
+    dark_bar: bool,
+    accent: (u8, u8, u8),
+) -> (LogoPatternsData, Option<String>) {
     let builtins = builtin_patterns();
-    let p = logo_patterns_path();
-    let Ok(txt) = fs::read_to_string(&p) else {
+    let Ok(txt) = fs::read_to_string(p) else {
         return (
             LogoPatternsData {
                 builtins,
@@ -2989,7 +3080,7 @@ pub fn load_logo_patterns() -> (LogoPatternsData, Option<String>) {
                 .and_then(Value::as_u64)
                 .unwrap_or(2400)
                 .clamp(600, 10000) as u32;
-            custom.push(LogoPattern {
+            let mut pat = LogoPattern {
                 id: pid.clone(),
                 name,
                 squares,
@@ -2998,7 +3089,9 @@ pub fn load_logo_patterns() -> (LogoPatternsData, Option<String>) {
                 anim,
                 period_ms,
                 builtin: false,
-            });
+            };
+            crate::configurator::sanitize_logo_tricolor_inversion(&mut pat, dark_bar, accent);
+            custom.push(pat);
         }
     }
     let mut rules = Vec::new();
@@ -3055,15 +3148,30 @@ pub fn load_logo_patterns() -> (LogoPatternsData, Option<String>) {
 }
 
 pub fn save_logo_patterns(data: &LogoPatternsData) -> Result<(), String> {
+    if in_automation() && !in_harness(None) {
+        return Err(AGENT_GATE.into());
+    }
     let p = logo_patterns_path();
     check_path(&p, None)?;
+    let (dark_bar, accent) = crate::configurator::current_bar_polarity_and_accent();
+    save_logo_patterns_to(data, &p, dark_bar, accent)
+}
+
+pub fn save_logo_patterns_to(
+    data: &LogoPatternsData,
+    p: &Path,
+    dark_bar: bool,
+    accent: (u8, u8, u8),
+) -> Result<(), String> {
     let mut pats_map = Map::new();
     for pat in &data.patterns {
         let name = pat.name.trim();
         if name.is_empty() || name.chars().count() > 60 {
             return Err(format!("pattern {}: a name of 1 to 60 characters", pat.id));
         }
-        pats_map.insert(pat.id.clone(), pat.to_json());
+        let mut safe_pat = pat.clone();
+        crate::configurator::sanitize_logo_tricolor_inversion(&mut safe_pat, dark_bar, accent);
+        pats_map.insert(safe_pat.id.clone(), safe_pat.to_json());
     }
     let mut rules_arr = Vec::with_capacity(data.rules.len());
     for (i, r) in data.rules.iter().enumerate() {
@@ -3079,7 +3187,7 @@ pub fn save_logo_patterns(data: &LogoPatternsData) -> Result<(), String> {
     if let Some(dir) = p.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    config::atomic_write_json(&p, &obj).map_err(|e| e.to_string())
+    config::atomic_write_json(p, &obj).map_err(|e| e.to_string())
 }
 
 pub fn new_pattern_id(data: &LogoPatternsData, name: &str) -> String {
@@ -3161,7 +3269,7 @@ pub fn taskbar_get_str(ctx: &Ctx, key: &str, default: &str) -> String {
 
 pub fn taskbar_set_setting(ctx: &Ctx, key: &str, value: &Value) -> (bool, String) {
     let Some(cmd) = ctx.which("nfua-taskbar") else {
-        return (false, "the taskbar is not installed".into());
+        return (false, i18n::tr("the taskbar is not installed").into());
     };
     let argv = vec![
         cmd.to_string_lossy().to_string(),
@@ -3465,7 +3573,7 @@ pub fn load_single_logo_pattern(spec: &str) -> Result<LogoPattern, String> {
         .and_then(Value::as_u64)
         .unwrap_or(2400)
         .clamp(600, 10000) as u32;
-    Ok(LogoPattern {
+    let mut pat = LogoPattern {
         id: po
             .get("id")
             .and_then(Value::as_str)
@@ -3478,7 +3586,10 @@ pub fn load_single_logo_pattern(spec: &str) -> Result<LogoPattern, String> {
         anim,
         period_ms,
         builtin: false,
-    })
+    };
+    let (dark_bar, accent) = crate::configurator::current_bar_polarity_and_accent();
+    crate::configurator::sanitize_logo_tricolor_inversion(&mut pat, dark_bar, accent);
+    Ok(pat)
 }
 
 /// One OSD line saying what `apply_preset` really did, e.g.
@@ -3487,7 +3598,11 @@ pub fn load_single_logo_pattern(spec: &str) -> Result<LogoPattern, String> {
 /// so a click never looks like it worked when a lever did not move.
 pub fn apply_summary(res: &Value) -> String {
     if let Some(why) = res.get("refused").and_then(Value::as_str) {
-        return format!("Not applied: {why}");
+        return if i18n::current_locale() == "en" {
+            format!("Not applied: {why}")
+        } else {
+            format!("{}: {why}", i18n::tr("Failed"))
+        };
     }
     let mut done = Vec::new();
     let mut failed = Vec::new();
@@ -3507,13 +3622,18 @@ pub fn apply_summary(res: &Value) -> String {
         parts.push(done.join(" · "));
     }
     if !failed.is_empty() {
-        parts.push(format!("failed: {}", failed.join(", ")));
+        let prefix = if i18n::current_locale() == "en" {
+            "failed".to_string()
+        } else {
+            i18n::tr("Failed").to_lowercase()
+        };
+        parts.push(format!("{prefix}: {}", failed.join(", ")));
     }
     if !skipped.is_empty() {
         parts.push(format!("skipped: {}", skipped.join(", ")));
     }
     if parts.is_empty() {
-        "Applied (no changes)".into()
+        i18n::tr("Applied (no changes)").into()
     } else {
         parts.join(" · ")
     }
@@ -3542,7 +3662,7 @@ pub fn show_feedback(ctx: &Ctx, title: &str, line: &str) -> &'static str {
         let argv = vec![
             ns.to_string_lossy().to_string(),
             "-a".into(),
-            DISPLAY_NAME.into(),
+            display_name().into(),
             "-i".into(),
             APP.into(),
             "-t".into(),
@@ -3684,6 +3804,7 @@ mod tests {
 
     #[test]
     fn test_short_summary_vrr_off_and_on() {
+        let _g = crate::test_locale_guard("en");
         let defs = default_presets();
         assert_eq!(short_summary(&defs[0], Some(160), false), "No cap · V-Sync off");
         // Hz - 3 with or without VRR (the old build said "No cap" on fixed refresh).
@@ -3696,6 +3817,7 @@ mod tests {
 
     #[test]
     fn test_auto_cap_is_hz_minus_3_with_and_without_vrr() {
+        let _g = crate::test_locale_guard("en");
         assert_eq!(auto_cap_for_hz(Some(160), false), Some(157));
         assert_eq!(auto_cap_for_hz(Some(160), true), Some(157));
         assert_eq!(auto_cap_for_hz(Some(60), false), Some(57));
@@ -3716,6 +3838,11 @@ mod tests {
         );
         let step = plan_setting("fps_cap", &json!("auto"), &mut ctx);
         assert!(step.available);
+
+        // A preset can switch the compositor off, never on.
+        let on = plan_setting("compositor", &json!(true), &mut ctx);
+        assert!(!on.available && on.notes == [NO_COMPOSITOR_ON], "{:?}", on.notes);
+        assert!(!plan_setting("compositor", &json!(false), &mut ctx).notes.iter().any(|n| n == NO_COMPOSITOR_ON));
         assert!(!step.notes.iter().any(|n| n.contains("uncapped")), "{:?}", step.notes);
 
         // The MangoHud / Proton keys get the number itself.
@@ -3738,6 +3865,7 @@ mod tests {
 
     #[test]
     fn test_apply_summary_names_every_step() {
+        let _g = crate::test_locale_guard("en");
         let res = json!({"ok": false, "steps": [
             {"title": "Frame cap", "text": "157 FPS (refresh rate - 3)", "ok": true},
             {"title": "V-Sync", "text": "on", "ok": true},
@@ -3800,6 +3928,7 @@ mod tests {
 
     #[test]
     fn test_parse_gpu_info_json_and_harness_guard() {
+        let _g = crate::test_locale_guard("en");
         let info = parse_gpu_info_json(
             r#"{"limits":{"current":240.0,"min":100,"max":285.4,"default":285}}"#,
         )
@@ -3871,5 +4000,31 @@ mod tests {
         let found = find_preset(&ok, "ТИША").expect("upper-case Cyrillic finds the preset");
         assert_eq!(found.name, "Тиша");
         assert!(find_preset(&ok, "гРА").is_some());
+    }
+
+    #[test]
+    fn test_has_nvidia_respects_rtd3_runtime_status() {
+        let dir = std::env::temp_dir().join(format!("nfua-presets-rtd3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dev = dir.join("sys/class/drm/card1/device");
+        fs::create_dir_all(dev.join("power")).unwrap();
+        let drv_target = dir.join("sys/bus/pci/drivers/nvidia");
+        fs::create_dir_all(&drv_target).unwrap();
+        std::os::unix::fs::symlink(&drv_target, dev.join("driver")).unwrap();
+        fs::write(dev.join("power/runtime_status"), "suspended\n").unwrap();
+
+        let mut env_map = HashMap::new();
+        env_map.insert("NFUA_GPU_ROOT".into(), dir.to_string_lossy().into_owned());
+        let mut ctx = Ctx::from_env(env_map);
+        assert!(!ctx.has_nvidia_read(), "suspended dGPU must be skipped");
+        assert!(!ctx.has_nvidia(), "has_nvidia must not treat suspended GPU as active");
+        assert!(gpu_info(&mut ctx).is_none());
+
+        fs::write(dev.join("power/runtime_status"), "active\n").unwrap();
+        ctx.has_nvidia_cache = None;
+        ctx.gpu_info_cache = None;
+        assert!(ctx.has_nvidia_read());
+        assert!(ctx.has_nvidia());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -12,4 +12,4 @@ libc.workspace = true
 png.workspace = true
 serde_json.workspace = true
 # `xkb`: announce XKB so key events carry the active layout group (typing Ukrainian).
-x11rb = { workspace = true, features = ["xkb"] }
+x11rb = { workspace = true, features = ["xkb", "randr"] }

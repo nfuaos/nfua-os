@@ -495,11 +495,9 @@ fn wanted_stat(
     ctx: &Ctx,
     roots: &[String],
     path: &str,
-    mode: u32,
-    uid: u32,
-    mtime: i64,
-    atime: i64,
+    stat: (u32, u32, i64, i64),
 ) -> bool {
+    let (mode, uid, mtime, atime) = stat;
     let ftype = mode & libc::S_IFMT;
     if matches!(
         ftype,
@@ -560,6 +558,9 @@ fn wanted_stat(
 }
 
 fn usable_roots(cid: &str, ctx: &Ctx, system: bool) -> (Option<Fence>, Vec<String>, String) {
+    if !system && ctx.home.is_none() {
+        return (None, Vec::new(), "home folder is unknown".to_string());
+    }
     let all_roots = category_roots(cid, ctx);
     let existing: Vec<String> = all_roots
         .into_iter()
@@ -598,8 +599,7 @@ fn collect_files(
 ) -> Vec<(String, u64)> {
     let mut out = Vec::new();
     for r in roots {
-        let dev = fence.dev[r];
-        for (top, _dirs, names) in guard::walk(r, Some(dev)) {
+        for (top, _dirs, names) in fence.walk(r) {
             for n in names {
                 let p = format!("{top}/{n}");
                 let Ok(md) = fs::symlink_metadata(&p) else {
@@ -614,10 +614,7 @@ fn collect_files(
                     ctx,
                     roots,
                     &p,
-                    md.mode(),
-                    md.uid(),
-                    md.mtime(),
-                    md.atime(),
+                    (md.mode(), md.uid(), md.mtime(), md.atime()),
                 ) {
                     out.push((p, guard::allocated(&md)));
                 }
@@ -637,7 +634,11 @@ fn scan_file_category(cid: &str, ctx: &Ctx) -> ScanResult {
     };
     let (fence_opt, roots, why) = usable_roots(cid, ctx, pol.system);
     let Some(fence) = fence_opt else {
-        let fallback_view = category_roots(cid, ctx).into_iter().next();
+        let fallback_view = if !pol.system && ctx.home.is_none() {
+            None
+        } else {
+            category_roots(cid, ctx).into_iter().next()
+        };
         return ScanResult {
             available: why.is_empty(),
             reason: why,
@@ -696,8 +697,7 @@ where
     if !pol.keep_dirs {
         let mut seen = HashSet::new();
         for r in &roots {
-            let dev = fence.dev[r];
-            for d in guard::all_dirs(r, Some(dev)) {
+            for d in fence.all_dirs(r) {
                 if d == *r {
                     continue;
                 }
@@ -713,10 +713,7 @@ where
                             ctx,
                             &roots,
                             &d,
-                            md.mode(),
-                            md.uid(),
-                            md.mtime(),
-                            md.atime(),
+                            (md.mode(), md.uid(), md.mtime(), md.atime()),
                         )
                     } else {
                         true
@@ -739,10 +736,7 @@ where
                 ctx,
                 &roots,
                 &p_clone,
-                st.st_mode,
-                st.st_uid,
-                st.st_mtime,
-                st.st_atime,
+                (st.st_mode, st.st_uid, st.st_mtime, st.st_atime),
             )
         };
         match fence.remove_file(&p, Some(keep_fn)) {
@@ -1289,7 +1283,7 @@ fn scan_kernels(ctx: &Ctx) -> ScanResult {
     let fallback = kernel_fallbacks(&images, &run);
 
     let mut versions: Vec<String> = found.keys().cloned().collect();
-    versions.sort_by(|a, b| kernel_vkey(b).cmp(&kernel_vkey(a)));
+    versions.sort_by_key(|a| std::cmp::Reverse(kernel_vkey(a)));
 
     let mut rows = Vec::new();
     let mut offer_items = Vec::new();
@@ -1639,7 +1633,7 @@ where
         }
 
         if let Some(spec) = browser_spec(cid) {
-            if browser_running_pid(ctx, spec).is_some() {
+            if ctx.home.is_some() && browser_running_pid(ctx, spec).is_some() {
                 let (title, _, _) = browser_naming(Some(ctx), spec);
                 out.push(CleanedResult {
                     id: cid.clone(),

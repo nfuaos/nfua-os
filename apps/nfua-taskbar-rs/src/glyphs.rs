@@ -22,7 +22,7 @@ use crate::config::BarEdge;
 
 pub type Rgb = (u8, u8, u8);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IconRgba {
     pub w: u32,
     pub h: u32,
@@ -171,6 +171,83 @@ pub fn scale_rgba(src: &[u8], sw: u32, sh: u32, target: u32) -> IconRgba {
     }
 }
 
+/// Physical size of one tray icon (16 logical px) at `scale`: shared by the bar slots and the
+/// overflow flyout grid so an item never changes size when it moves between them.
+pub fn tray_icon_px(scale: f32) -> u32 {
+    (16.0 * scale).round().max(16.0) as u32
+}
+
+/// Pixels at or below this alpha count as empty margin when measuring an icon's content.
+const ICON_MARGIN_ALPHA: u8 = 16;
+
+/// Largest enlargement [`fit_icon_content`] applies to the content, so a deliberately tiny glyph
+/// (a status dot) is not blown up into a blob.
+pub const ICON_MAX_CONTENT_ZOOM: f32 = 1.5;
+
+/// Scale a tray icon to exactly `target`×`target`, first cropping the transparent margin the
+/// app baked around its artwork, so a padded pixmap (e.g. a 13 px glyph on a 16 px canvas)
+/// fills the slot like an edge-to-edge one.
+///
+/// The same amount is cut from every side (the smallest of the four margins), so the artwork
+/// keeps its own centring and aspect, and the crop never zooms the content more than
+/// [`ICON_MAX_CONTENT_ZOOM`]. Non-square canvases are centred on a square first.
+pub fn fit_icon_content(ic: &IconRgba, target: u32) -> IconRgba {
+    let target = target.max(1);
+    let (w, h) = (ic.w, ic.h);
+    if w == 0 || h == 0 || ic.rgba.len() < (w as usize) * (h as usize) * 4 {
+        return IconRgba {
+            w: target,
+            h: target,
+            rgba: vec![0; (target as usize) * (target as usize) * 4],
+        };
+    }
+    // Opaque bounding box.
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0u32, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            if ic.rgba[((y * w + x) as usize) * 4 + 3] > ICON_MARGIN_ALPHA {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return scale_rgba(&ic.rgba, w, h, target);
+    }
+    // Square canvas of side `side` with the source centred on it, then an equal crop all round.
+    let side = w.max(h);
+    let (ox, oy) = ((side - w) / 2, (side - h) / 2);
+    let margin = (x0 + ox)
+        .min(y0 + oy)
+        .min(side - (x1 + ox))
+        .min(side - (y1 + oy));
+    let min_side = ((side as f32 / ICON_MAX_CONTENT_ZOOM).ceil() as u32).clamp(1, side);
+    let margin = margin.min((side - min_side) / 2);
+    let crop = side - 2 * margin;
+    if margin == 0 && w == h {
+        return scale_rgba(&ic.rgba, w, h, target);
+    }
+    let mut sq = vec![0u8; (crop as usize) * (crop as usize) * 4];
+    for cy in 0..crop {
+        let sy = (cy + margin) as i64 - oy as i64;
+        if sy < 0 || sy >= h as i64 {
+            continue;
+        }
+        for cx in 0..crop {
+            let sx = (cx + margin) as i64 - ox as i64;
+            if sx < 0 || sx >= w as i64 {
+                continue;
+            }
+            let s = ((sy as usize) * (w as usize) + sx as usize) * 4;
+            let d = ((cy * crop + cx) as usize) * 4;
+            sq[d..d + 4].copy_from_slice(&ic.rgba[s..s + 4]);
+        }
+    }
+    scale_rgba(&sq, crop, crop, target)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_rounded_tile(
     surf: &mut ShmSurface,
@@ -192,7 +269,7 @@ pub fn draw_rounded_tile(
     let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5);
     let wf = w as f32;
     let hf = h as f32;
-    let k = 0.55228475 * r;
+    let k = 0.552_284_8 * r;
     let mut pb = tiny_skia::PathBuilder::new();
     pb.move_to(r, 0.0);
     pb.line_to(wf - r, 0.0);
@@ -1165,6 +1242,7 @@ pub fn draw_mic_glyph(
 // 6. Volume Speaker Glyph (Exact `glyphs.py` surface_volume: Outline Speaker + Waves / X)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_speaker_glyph(
     surf: &mut ShmSurface,
     cx: i32,
@@ -1360,7 +1438,7 @@ pub fn draw_ac_bubble_glyph(
     let rw = w as f32 - t as f32;
     let rh = body_h as f32 - t as f32;
     let r = (lw * 0.65).min(2.0).min(rw / 2.0).min(rh / 2.0);
-    let k = 0.55228475 * r;
+    let k = 0.552_284_8 * r;
     let mut pb = tiny_skia::PathBuilder::new();
     pb.move_to(rx + r, ry);
     pb.line_to(rx + rw - r, ry);
@@ -1412,8 +1490,10 @@ pub fn draw_ac_bubble_glyph(
     cpb.line_to(tx - tf, (y0 + h) as f32 - 2.0 * tf);
     cpb.close();
     if let Some(p) = cpb.finish() {
-        let mut clear_p = tiny_skia::Paint::default();
-        clear_p.blend_mode = tiny_skia::BlendMode::Clear;
+        let clear_p = tiny_skia::Paint {
+            blend_mode: tiny_skia::BlendMode::Clear,
+            ..Default::default()
+        };
         pm.fill_path(
             &p,
             &clear_p,

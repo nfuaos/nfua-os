@@ -143,16 +143,36 @@ impl XcursorLib {
             let (load_images, destroy_images) =
                 if !load_imgs_sym.is_null() && !destroy_imgs_sym.is_null() {
                     (
-                        Some(std::mem::transmute(load_imgs_sym)),
-                        Some(std::mem::transmute(destroy_imgs_sym)),
+                        Some(std::mem::transmute::<
+                            *mut libc::c_void,
+                            unsafe extern "C" fn(
+                                *const libc::c_char,
+                                *const libc::c_char,
+                                libc::c_int,
+                            ) -> *mut XcursorImagesRaw,
+                        >(load_imgs_sym)),
+                        Some(std::mem::transmute::<
+                            *mut libc::c_void,
+                            unsafe extern "C" fn(*mut XcursorImagesRaw),
+                        >(destroy_imgs_sym)),
                     )
                 } else {
                     (None, None)
                 };
             Some(Self {
                 handle: h,
-                load_image: std::mem::transmute(load_sym),
-                destroy_image: std::mem::transmute(destroy_sym),
+                load_image: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(
+                        *const libc::c_char,
+                        *const libc::c_char,
+                        libc::c_int,
+                    ) -> *mut XcursorImageRaw,
+                >(load_sym),
+                destroy_image: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut XcursorImageRaw),
+                >(destroy_sym),
                 load_images,
                 destroy_images,
             })
@@ -511,7 +531,7 @@ fn read_xsettings_prop_cursor<C: Connection>(
     screen_num: usize,
 ) -> (Option<String>, Option<i32>) {
     let sel_name = format!("_XSETTINGS_S{screen_num}");
-    let Ok(sel_r) = conn.intern_atom(false, sel_name.as_bytes()).and_then(|c| Ok(c.reply())) else {
+    let Ok(sel_r) = conn.intern_atom(false, sel_name.as_bytes()).map(|c| c.reply()) else {
         return (None, None);
     };
     let Ok(sel_r) = sel_r else {
@@ -869,7 +889,7 @@ mod tests {
         let (tw, th, tx, ty, tpx) = synthesize_fallback_cursor(CursorKind::Text, 48);
         assert_eq!((tw, th, tx, ty), (48, 48, 24, 24));
         assert_eq!(tpx.len(), 48 * 48 * 4);
-        assert!(tpx.chunks_exact(4).any(|px| px[3] == 255));
+        assert!(tpx.as_chunks::<4>().0.iter().any(|px| px[3] == 255));
     }
 
     #[test]

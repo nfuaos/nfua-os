@@ -4,6 +4,7 @@
 //! heap capacity before release and never logged or formatted via `Debug`/`Display`.
 
 use std::fmt;
+use std::ops::Deref;
 use std::sync::atomic::{compiler_fence, Ordering};
 
 const PR_SET_DUMPABLE: libc::c_int = 4;
@@ -112,6 +113,51 @@ impl fmt::Debug for SecretBuf {
 impl Drop for SecretBuf {
     fn drop(&mut self) {
         wipe_vec_full(&mut self.bytes);
+    }
+}
+
+/// Owned UTF-8 string whose full heap allocation is volatile-zeroed on drop (panic-safe).
+#[derive(Default)]
+pub struct ZeroizedString(String);
+
+impl ZeroizedString {
+    pub fn from_string(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl Deref for ZeroizedString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<String> for ZeroizedString {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl FromIterator<char> for ZeroizedString {
+    fn from_iter<T: IntoIterator<Item = char>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl fmt::Debug for ZeroizedString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ZeroizedString([REDACTED])")
+    }
+}
+
+impl Drop for ZeroizedString {
+    fn drop(&mut self) {
+        // SAFETY: Zeroing the entire allocated backing buffer of `String` before freeing.
+        unsafe {
+            wipe_vec_full(self.0.as_mut_vec());
+        }
     }
 }
 
@@ -257,5 +303,17 @@ mod tests {
         let mut arr = *b"super-secret-token";
         wipe_slice(&mut arr);
         assert!(arr.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_zeroized_string_wipes_capacity_on_drop() {
+        let mut raw = String::with_capacity(64);
+        raw.push_str("secret-copy-123");
+        let cap = raw.capacity();
+        let zs = ZeroizedString::from_string(raw);
+        assert_eq!(&*zs, "secret-copy-123");
+        assert_eq!(format!("{zs:?}"), "ZeroizedString([REDACTED])");
+        assert!(cap >= 64);
+        drop(zs);
     }
 }

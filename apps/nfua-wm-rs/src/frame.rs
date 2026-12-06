@@ -707,6 +707,11 @@ impl Renderer {
         }
     }
 
+    /// Whether scratch SHM surface is currently allocated.
+    pub fn is_shm_allocated(&self) -> bool {
+        self.surface.is_allocated()
+    }
+
     /// Give the scratch pixels back while nothing is being redrawn.
     pub fn idle(&mut self, conn: &RustConnection) {
         if self.surface.is_allocated() {
@@ -738,6 +743,38 @@ impl Renderer {
             Ok(pixmap)
         };
         run().map(|_| ()).map_err(|e| format!("title paint: {e}"))
+    }
+
+    /// Render an arbitrary overlay (`w` x `h` physical px) into the shared scratch surface and apply
+    /// it as the self-repainting background pixmap of `win`.
+    pub fn paint_overlay(
+        &mut self,
+        conn: &RustConnection,
+        win: Window,
+        w: i32,
+        h: i32,
+        draw_fn: impl FnOnce(&mut ShmSurface, Option<&mut TextEngine>),
+    ) -> Result<(), String> {
+        let uw = w.max(1) as u32;
+        let uh = h.max(1) as u32;
+        if self.surface.width() < uw || self.surface.height() < uh {
+            self.surface.ensure_size(conn, uw.max(self.surface.width()), uh.max(self.surface.height()));
+        }
+        draw_fn(&mut self.surface, self.text.as_mut());
+        let run = || -> Result<u32, Box<dyn std::error::Error>> {
+            let pixmap = conn.generate_id()?;
+            conn.create_pixmap(self.depth, pixmap, win, uw as u16, uh as u16)?;
+            let gc = conn.generate_id()?;
+            conn.create_gc(gc, pixmap, &CreateGCAux::new().graphics_exposures(0))?;
+            self.surface.present_rect(conn, pixmap, gc, self.depth, 0, 0, w.max(1), h.max(1))?;
+            conn.change_window_attributes(win, &ChangeWindowAttributesAux::new().background_pixmap(pixmap))?;
+            conn.clear_area(false, win, 0, 0, 0, 0)?;
+            conn.free_gc(gc)?;
+            conn.free_pixmap(pixmap)?;
+            conn.sync()?;
+            Ok(pixmap)
+        };
+        run().map(|_| ()).map_err(|e| format!("overlay paint: {e}"))
     }
 }
 

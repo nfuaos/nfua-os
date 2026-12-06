@@ -14,6 +14,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
+
 use crate::secret::{harden_memory, has_bad_wire_chars, is_test_mode, wipe_slice, SecretBuf};
 
 pub const DEFAULT_HELPER_PATHS: &[&str] = &[
@@ -154,7 +156,7 @@ enum Transport {
 impl Transport {
     fn write_secret_line(&mut self, secret: &SecretBuf) -> Result<(), String> {
         if has_bad_wire_chars(secret.as_bytes()) {
-            return Err("Invalid characters in authentication response.".into());
+            return Err(i18n::tr("Invalid characters in authentication response.").into());
         }
         let mut payload = Vec::with_capacity(secret.len_bytes() + 1);
         payload.extend_from_slice(secret.as_bytes());
@@ -163,14 +165,14 @@ impl Transport {
             Transport::Socket { writer } => writer
                 .write_all(&payload)
                 .and_then(|_| writer.flush())
-                .map_err(|_| "Authentication helper connection closed unexpectedly.".to_string()),
+                .map_err(|_| i18n::tr("Authentication helper connection closed unexpectedly.").to_string()),
             Transport::Process { stdin, .. } => {
                 if let Some(ref mut s) = stdin {
                     s.write_all(&payload)
                         .and_then(|_| s.flush())
-                        .map_err(|_| "Authentication helper connection closed unexpectedly.".to_string())
+                        .map_err(|_| i18n::tr("Authentication helper connection closed unexpectedly.").to_string())
                 } else {
-                    Err("Authentication helper connection closed unexpectedly.".to_string())
+                    Err(i18n::tr("Authentication helper connection closed unexpectedly.").to_string())
                 }
             }
         };
@@ -245,7 +247,7 @@ impl HelperSession {
                 &ev_tx,
                 HelperEvent::Completed {
                     ok: false,
-                    error: "Invalid authentication token or user.".into(),
+                    error: i18n::tr("Invalid authentication token or user.").into(),
                 },
                 self.wake_pipe_w,
             );
@@ -260,7 +262,7 @@ impl HelperSession {
                     &ev_tx,
                     HelperEvent::Completed {
                         ok: false,
-                        error: "Invalid characters in authentication response.".into(),
+                        error: i18n::tr("Invalid characters in authentication response.").into(),
                     },
                     self.wake_pipe_w,
                 );
@@ -278,7 +280,7 @@ impl HelperSession {
                 &ev_tx,
                 HelperEvent::Completed {
                     ok: false,
-                    error: "Missing user identity or authorization token.".into(),
+                    error: i18n::tr("Missing user identity or authorization token.").into(),
                 },
                 self.wake_pipe_w,
             );
@@ -400,7 +402,7 @@ fn run_helper_worker(
         }
 
         let Some(helper_bin) = find_helper_binary() else {
-            return Err("Polkit authentication helper binary is not installed.".into());
+            return Err(i18n::tr("Polkit authentication helper binary is not installed.").into());
         };
         let mut child = Command::new(&helper_bin)
             .arg(&username)
@@ -408,21 +410,21 @@ fn run_helper_worker(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|_| "Failed to launch polkit authentication helper.".to_string())?;
+            .map_err(|_| i18n::tr("Failed to launch polkit authentication helper.").to_string())?;
 
         let mut stdin = child
             .stdin
             .take()
-            .ok_or_else(|| "Failed to open helper stdin.".to_string())?;
+            .ok_or_else(|| i18n::tr("Failed to open helper stdin.").to_string())?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| "Failed to open helper stdout.".to_string())?;
+            .ok_or_else(|| i18n::tr("Failed to open helper stdout.").to_string())?;
         let stderr = child.stderr.take();
 
         if stdin.write_all(format!("{cookie}\n").as_bytes()).is_err() || stdin.flush().is_err() {
             reap_child(&mut child);
-            return Err("Failed to write authorization cookie to helper.".into());
+            return Err(i18n::tr("Failed to write authorization cookie to helper.").into());
         }
 
         // Drain stderr asynchronously so helper never blocks on pipe buffer.
@@ -436,7 +438,7 @@ fn run_helper_worker(
                     if line.to_ascii_lowercase().contains("setuid") {
                         if let Ok(mut g) = err_slot.lock() {
                             if g.is_empty() {
-                                *g = "Authentication helper lacks elevated permissions.".into();
+                                *g = i18n::tr("Authentication helper lacks elevated permissions.").into();
                             }
                         }
                         break;
@@ -506,7 +508,7 @@ fn run_helper_worker(
         }
         let hint = stderr_hint.lock().map(|g| g.clone()).unwrap_or_default();
         if hint.is_empty() {
-            "Authentication failed.".to_string()
+            i18n::tr("Authentication failed.").to_string()
         } else {
             hint
         }
@@ -520,7 +522,7 @@ fn run_helper_worker(
         } else {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                final_res = Some((false, "Authentication helper timed out.".into()));
+                final_res = Some((false, i18n::tr("Authentication helper timed out.").into()));
                 break;
             }
             cmd_rx.recv_timeout(left)
@@ -560,14 +562,18 @@ fn run_helper_worker(
                     } else if !hint.is_empty() {
                         hint
                     } else {
-                        "Incorrect password. Please try again.".to_string()
+                        i18n::tr("Incorrect password. Please try again.").to_string()
                     };
                     final_res = Some((false, err));
                     break;
                 }
                 if let Some(rest) = line.strip_prefix("PAM_PROMPT_ECHO_OFF") {
                     let prompt = rest.trim();
-                    let prompt = if prompt.is_empty() { "Password:" } else { prompt };
+                    let prompt = if prompt.is_empty() {
+                        i18n::tr("Password:").to_string()
+                    } else {
+                        i18n::tr_dyn(prompt).into_owned()
+                    };
                     if let Some(mut sec) = initial_secret.take() {
                         let wres = transport.write_secret_line(&sec);
                         sec.clear();
@@ -580,18 +586,22 @@ fn run_helper_worker(
                         waiting_user = true;
                         emit(HelperEvent::PromptRequested {
                             echo_on: false,
-                            prompt: prompt.to_string(),
+                            prompt,
                         });
                     }
                     continue;
                 }
                 if let Some(rest) = line.strip_prefix("PAM_PROMPT_ECHO_ON") {
                     let prompt = rest.trim();
-                    let prompt = if prompt.is_empty() { "Input:" } else { prompt };
+                    let prompt = if prompt.is_empty() {
+                        i18n::tr("Input:").to_string()
+                    } else {
+                        i18n::tr_dyn(prompt).into_owned()
+                    };
                     waiting_user = true;
                     emit(HelperEvent::PromptRequested {
                         echo_on: true,
-                        prompt: prompt.to_string(),
+                        prompt,
                     });
                     continue;
                 }

@@ -224,16 +224,17 @@ pub fn run(args: &[String]) -> i32 {
         return cli::REFUSED;
     };
 
+    nfua_common_rs::i18n::reload_active_locale();
     let scale = shm_surface::detect_scale_strict(Some(&conn), screen_num).max(1.0);
     let light = theme::current_theme().apps_mode == ThemeMode::Light;
     let app_name = display_title(&parsed.title);
-    let heading = format!("{app_name} is not responding");
+    let heading = nfua_common_rs::i18n::tr("{app} is not responding").replace("{app}", &app_name);
     let opts = ConfirmOpts {
         title: &app_name,
         heading: &heading,
-        body: "If you close the program, you might lose unsaved work. Do you want to end this process now?",
-        confirm_label: "End Process",
-        cancel_label: "Wait",
+        body: nfua_common_rs::i18n::tr("If you close the program, you might lose unsaved work. Do you want to end this process now?"),
+        confirm_label: nfua_common_rs::i18n::tr("End Process"),
+        cancel_label: nfua_common_rs::i18n::tr("Wait"),
         danger: true,
     };
 

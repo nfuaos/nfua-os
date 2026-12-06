@@ -21,13 +21,14 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperExt;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{
     draw_card, fill_rounded_rect, fill_rounded_rect_alpha, mix_rgb, stroke_rounded_rect,
     ModernTokens,
 };
 use nfua_common_rs::shm_surface::{self, create_popup_window, ShmSurface};
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::{self, ThemeMode, ThemeTarget, UiStyle};
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
 
 use crate::audio_route::mixer_pactl;
 use crate::battery::DeviceBattery;
@@ -97,17 +98,11 @@ fn popup_colors(mode: ThemeMode, flyout_override: Option<Rgb>, accent: Rgb) -> P
 }
 
 /// Resolve Code C — Soft Fluent `ModernTokens` for shell flyouts, honoring
-/// `ModernTokens::current(ThemeTarget::Shell)` and any explicit mode/accent overrides.
+/// dark & Cozy Warm / Pastel `modern_colors` from `shell/theme.json`.
 fn modern_tokens_for(mode: ThemeMode, accent: Rgb) -> ModernTokens {
-    let cur = ModernTokens::current(ThemeTarget::Shell);
     let want_light = mode == ThemeMode::Light;
     let want_hex = crate::palette::rgb_to_hex(accent);
-    let snap = theme::current_theme();
-    if cur.is_light == want_light && snap.accent.eq_ignore_ascii_case(&want_hex) {
-        cur
-    } else {
-        ModernTokens::from_mode_accent(want_light, &want_hex)
-    }
+    crate::palette::resolve_shell_modern_tokens(want_light, &want_hex)
 }
 
 /// Apply or clear an X11 SHAPE rounded-corner bounding mask (works without a compositor).
@@ -444,11 +439,9 @@ fn box_downscale_bgrx_to_rgba(raw: &[u8], sw: u32, sh: u32, tw: u32, th: u32) ->
                 sy += y_step;
             }
             let doff = ((dy * tw + dx) as usize) * 4;
-            if cnt > 0 {
-                rgba[doff] = (r_sum / cnt) as u8;
-                rgba[doff + 1] = (g_sum / cnt) as u8;
-                rgba[doff + 2] = (b_sum / cnt) as u8;
-            }
+            rgba[doff] = r_sum.checked_div(cnt).unwrap_or(0) as u8;
+            rgba[doff + 1] = g_sum.checked_div(cnt).unwrap_or(0) as u8;
+            rgba[doff + 2] = b_sum.checked_div(cnt).unwrap_or(0) as u8;
             rgba[doff + 3] = 255;
         }
     }
@@ -779,10 +772,10 @@ impl WindowPreviewPopup {
 
         let mut named_pm = None;
         if self.composite_ok {
-            if !self.redirected_frames.contains_key(&xid) {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.redirected_frames.entry(xid) {
                 if conn.composite_redirect_window(frame, Redirect::AUTOMATIC).is_ok() {
                     let _ = conn.sync();
-                    self.redirected_frames.insert(xid, frame);
+                    e.insert(frame);
                 }
             }
             if let Ok(pm) = conn.generate_id() {
@@ -1432,10 +1425,17 @@ impl TrayOverflowPopup {
         rx >= x && rx < x + w && ry >= y && ry < y + h
     }
 
+    /// Compact grid pitch for hidden tray icons (`(outer_pad, cell_size)` in physical px).
+    fn overflow_grid_metrics(scale: f32, ui_style: UiStyle) -> (i32, i32) {
+        let p = |l: f32| (l * scale).round() as i32;
+        let pad = if ui_style.is_modern() { p(5.0) } else { p(4.0) };
+        let cell = p(28.0);
+        (pad, cell)
+    }
+
     fn recompute_slot_layout(&mut self, scale: f32, ui_style: UiStyle) {
         let p = |l: f32| (l * scale).round() as i32;
-        let pad = if ui_style.is_modern() { p(8.0) } else { p(6.0) };
-        let cell = p(36.0);
+        let (pad, cell) = Self::overflow_grid_metrics(scale, ui_style);
         let cols = 3i32;
         let (w, h) = if self.slots.is_empty() && !self.show_extra_drop_slot {
             (p(176.0), p(48.0))
@@ -1577,10 +1577,27 @@ impl TrayOverflowPopup {
         accent: Rgb,
         ui_style: UiStyle,
     ) -> i32 {
-        let Some(ref mut surf) = self.surf else { return 0 };
+        let Some(mut surf) = self.surf.take() else { return 0 };
+        surf.ensure_size(conn, self.rect[2].max(1) as u32, self.rect[3].max(1) as u32);
+        let shape_r = self.draw(&mut surf, engine, scale, mode, flyout_bg, accent, ui_style);
+        self.surf = Some(surf);
+        shape_r
+    }
+
+    /// Paint the flyout at `self.rect`'s size into `surf`; returns the corner radius.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &self,
+        surf: &mut ShmSurface,
+        engine: &mut Option<TextEngine>,
+        scale: f32,
+        mode: ThemeMode,
+        flyout_bg: Option<Rgb>,
+        accent: Rgb,
+        ui_style: UiStyle,
+    ) -> i32 {
         let w = self.rect[2];
         let h = self.rect[3];
-        surf.ensure_size(conn, w.max(1) as u32, h.max(1) as u32);
 
         let p = |l: f32| (l * scale).round() as i32;
         let bdr = if self.drop_highlight {
@@ -1602,9 +1619,9 @@ impl TrayOverflowPopup {
 
             if self.slots.is_empty() && !self.show_extra_drop_slot {
                 let msg = if self.drop_highlight {
-                    "Drop icon here to hide"
+                    i18n::tr("Drop icon here to hide")
                 } else {
-                    "No hidden icons"
+                    i18n::tr("No hidden icons")
                 };
                 draw_text_centered_hv(
                     surf,
@@ -1620,7 +1637,7 @@ impl TrayOverflowPopup {
                     if self.drop_highlight { tok.accent } else { tok.text },
                 );
             } else {
-                let ico_sz = p(16.0).max(16) as u32;
+                let ico_sz = crate::glyphs::tray_icon_px(scale);
                 for (i, slot) in self.slots.iter().enumerate() {
                     let [sx, sy, sw, sh] = slot.rect;
                     let being_dragged = self
@@ -1667,8 +1684,7 @@ impl TrayOverflowPopup {
                     }
                 }
                 if self.show_extra_drop_slot {
-                    let pad = p(8.0);
-                    let cell = p(36.0);
+                    let (pad, cell) = Self::overflow_grid_metrics(scale, ui_style);
                     let idx = self.slots.len() as i32;
                     let r = idx / 3;
                     let c = idx % 3;
@@ -1725,9 +1741,9 @@ impl TrayOverflowPopup {
 
         if self.slots.is_empty() && !self.show_extra_drop_slot {
             let msg = if self.drop_highlight {
-                "Drop icon here to hide"
+                i18n::tr("Drop icon here to hide")
             } else {
-                "No hidden icons"
+                i18n::tr("No hidden icons")
             };
             draw_text_centered_hv(
                 surf,
@@ -1743,7 +1759,7 @@ impl TrayOverflowPopup {
                 pal.text,
             );
         } else {
-            let ico_sz = p(16.0).max(16) as u32;
+            let ico_sz = crate::glyphs::tray_icon_px(scale);
             for (i, slot) in self.slots.iter().enumerate() {
                 let [sx, sy, sw, sh] = slot.rect;
                 let being_dragged = self
@@ -1775,8 +1791,7 @@ impl TrayOverflowPopup {
                 }
             }
             if self.show_extra_drop_slot {
-                let pad = p(6.0);
-                let cell = p(36.0);
+                let (pad, cell) = Self::overflow_grid_metrics(scale, ui_style);
                 let idx = self.slots.len() as i32;
                 let r = idx / 3;
                 let c = idx % 3;
@@ -2076,9 +2091,9 @@ pub struct ClockFlyoutPopup {
     next_rect: [i32; 4],
     day_rects: [([i32; 4], (i32, i32, i32)); 42],
     connect_link_rect: [i32; 4],
-    open_clock_rect: [i32; 4],
-    calendars_rect: [i32; 4],
-    settings_rect: [i32; 4],
+    pub(crate) open_clock_rect: [i32; 4],
+    pub(crate) calendars_rect: [i32; 4],
+    pub(crate) settings_rect: [i32; 4],
     hover_btn: u8, // 0=none, 1=prev, 2=next, 3=open_clock, 4=calendars, 5=settings, 6=date_link, 7=connect_link
     hover_day: Option<usize>,
     shaped_radius: i32,
@@ -2158,7 +2173,7 @@ impl ClockFlyoutPopup {
         now_sec != self.last_second
     }
 
-    fn compute_size(
+    pub(crate) fn compute_size(
         &self,
         calendar: Option<&mut CalendarStore>,
         scale: f32,
@@ -2315,7 +2330,7 @@ impl ClockFlyoutPopup {
         conn: &RustConnection,
         engine: &mut Option<TextEngine>,
         solar_state: Option<&SolarState>,
-        mut calendar: Option<&mut CalendarStore>,
+        calendar: Option<&mut CalendarStore>,
         week_start: i32,
         scale: f32,
         mode: ThemeMode,
@@ -2323,14 +2338,46 @@ impl ClockFlyoutPopup {
         accent: Rgb,
         ui_style: UiStyle,
     ) -> i32 {
-        let Some(ref mut surf) = self.surf else { return 0 };
+        let Some(mut surf) = self.surf.take() else { return 0 };
+        let w = self.rect[2];
+        let h = self.rect[3];
+        surf.ensure_size(conn, w.max(1) as u32, h.max(1) as u32);
+        let shape_r = self.draw(
+            &mut surf,
+            engine,
+            solar_state,
+            calendar,
+            week_start,
+            scale,
+            mode,
+            flyout_bg,
+            accent,
+            ui_style,
+        );
+        self.surf = Some(surf);
+        shape_r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw(
+        &mut self,
+        surf: &mut ShmSurface,
+        engine: &mut Option<TextEngine>,
+        solar_state: Option<&SolarState>,
+        calendar: Option<&mut CalendarStore>,
+        week_start: i32,
+        scale: f32,
+        mode: ThemeMode,
+        flyout_bg: Option<Rgb>,
+        accent: Rgb,
+        ui_style: UiStyle,
+    ) -> i32 {
         self.last_second = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
         let w = self.rect[2];
         let h = self.rect[3];
-        surf.ensure_size(conn, w.max(1) as u32, h.max(1) as u32);
         let p = |l: f32| (l * scale).round() as i32;
         let bdr = p(1.0).max(1);
         let modern = ui_style.is_modern();
@@ -2372,24 +2419,51 @@ impl ClockFlyoutPopup {
             // Time + elevation row
             let mut y = pad + sky_h + p(10.0);
             let now_hm = format_hhmm(Some(st.now));
+            let is_en = i18n::active_locale() == "en";
             draw_text_centered_v(surf, engine, pad, y, p(26.0), w / 2, &now_hm, 20.0, scale, FontRole::UiBold, text_hi);
-            let elev_s = format!("Sun {:+.1}°", st.elevation);
+            let elev_s = if is_en {
+                format!("Sun {:+.1}°", st.elevation)
+            } else {
+                format!("{:+.1}°", st.elevation)
+            };
             draw_text_centered_v(surf, engine, w / 2, y, p(26.0), w - pad, &elev_s, 11.5, scale, FontRole::UiRegular, text_dim);
             y += p(30.0);
 
             // Progress header + bar
             let prog_lbl = format!(
                 "{} · {}%",
-                if st.day { "Daylight" } else { "Night" },
+                if st.day {
+                    i18n::tr("Daylight")
+                } else {
+                    i18n::tr("Night")
+                },
                 (st.phase * 100.0).round() as i32
             );
-            let rem_lbl = format!(
-                "{} to {}",
-                st.until_nice(st.next_event_epoch()),
-                if st.rise_next { "sunrise" } else { "sunset" }
-            );
-            draw_text_centered_v(surf, engine, pad, y, p(16.0), w / 2 + p(12.0), &prog_lbl, 11.0, scale, FontRole::UiRegular, text_dim);
-            draw_text_centered_v(surf, engine, w / 2 + p(10.0), y, p(16.0), w - pad, &rem_lbl, 11.0, scale, FontRole::UiRegular, if st.day { amber } else { blue });
+            let rem_lbl = if is_en {
+                format!(
+                    "{} to {}",
+                    st.until_nice(st.next_event_epoch()),
+                    if st.rise_next { "sunrise" } else { "sunset" }
+                )
+            } else {
+                format!(
+                    "{} · {}",
+                    st.until_nice(st.next_event_epoch()),
+                    if st.rise_next {
+                        i18n::tr("Sunrise")
+                    } else {
+                        i18n::tr("Sunset")
+                    }
+                )
+            };
+            let split_x = engine
+                .as_mut()
+                .map_or(w / 2 + p(12.0), |e| {
+                    (pad + e.measure_width(&prog_lbl, 11.0, scale, FontRole::UiRegular) + p(8.0))
+                        .clamp(w / 2 - p(10.0), w - pad - p(76.0))
+                });
+            draw_text_centered_v(surf, engine, pad, y, p(16.0), split_x, &prog_lbl, 11.0, scale, FontRole::UiRegular, text_dim);
+            draw_text_centered_v(surf, engine, split_x + p(4.0), y, p(16.0), w - pad, &rem_lbl, 11.0, scale, FontRole::UiRegular, if st.day { amber } else { blue });
             y += p(20.0);
             let bar_h = p(6.0).max(4);
             let fill_w = ((sky_w as f64) * st.phase.clamp(0.0, 1.0)).round() as i32;
@@ -2414,11 +2488,55 @@ impl ClockFlyoutPopup {
             let gap = p(8.0);
             let cw = (sky_w - gap) / 2;
             let ch = p(56.0);
+            let rise_hdr = i18n::tr("Sunrise").to_uppercase();
+            let set_hdr = i18n::tr("Sunset").to_uppercase();
+            let day_hdr = i18n::tr("Daylight").to_uppercase();
+            let moon_hdr = if is_en {
+                "MOON".to_string()
+            } else {
+                format!("{}%", st.moon_lit)
+            };
             let cards = [
-                ("SUNRISE", format_hhmm(st.next_rise), format!("in {}", st.until_nice(st.next_rise)), blue),
-                ("SUNSET", format_hhmm(st.next_set), format!("in {}", st.until_nice(st.next_set)), amber),
-                ("DAYLIGHT", format_span(st.daylight_sec), format!("Noon {}", format_hhmm(Some(st.solar_noon))), text_dim),
-                ("MOON", st.moon_name().to_string(), format!("{}% lit", st.moon_lit), blue),
+                (
+                    rise_hdr,
+                    format_hhmm(st.next_rise),
+                    if is_en {
+                        format!("in {}", st.until_nice(st.next_rise))
+                    } else {
+                        st.until_nice(st.next_rise)
+                    },
+                    blue,
+                ),
+                (
+                    set_hdr,
+                    format_hhmm(st.next_set),
+                    if is_en {
+                        format!("in {}", st.until_nice(st.next_set))
+                    } else {
+                        st.until_nice(st.next_set)
+                    },
+                    amber,
+                ),
+                (
+                    day_hdr,
+                    format_span(st.daylight_sec),
+                    if is_en {
+                        format!("Noon {}", format_hhmm(Some(st.solar_noon)))
+                    } else {
+                        format_hhmm(Some(st.solar_noon))
+                    },
+                    text_dim,
+                ),
+                (
+                    moon_hdr,
+                    st.moon_name().to_string(),
+                    if is_en {
+                        format!("{}% lit", st.moon_lit)
+                    } else {
+                        format!("{}%", st.moon_lit)
+                    },
+                    blue,
+                ),
             ];
             for (idx, (hdr, val, sub, sub_col)) in cards.iter().enumerate() {
                 let col = (idx % 2) as i32;
@@ -2536,7 +2654,15 @@ impl ClockFlyoutPopup {
 
         // Weekday headers
         let ws = week_start.rem_euclid(7) as usize;
-        let wd_names = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+        let wd_names = [
+            i18n::tr("Mo"),
+            i18n::tr("Tu"),
+            i18n::tr("We"),
+            i18n::tr("Th"),
+            i18n::tr("Fr"),
+            i18n::tr("Sa"),
+            i18n::tr("Su"),
+        ];
         let grid_w = w - pad * 2;
         let cell_w = grid_w / 7;
         let grid_x0 = (w - cell_w * 7) / 2;
@@ -2570,12 +2696,12 @@ impl ClockFlyoutPopup {
         let mut has_feeds = false;
         let mut cal_status = String::new();
 
-        if let Some(cal) = calendar.as_deref_mut() {
+        if let Some(cal) = calendar {
             has_feeds = cal.feed_count() > 0;
             cal_status = cal.status_text();
             {
                 let occs_map = cal.occurrences_between(first_ymd, last_ymd);
-                for slot in 0..42usize {
+                for (slot, cell) in cell_dots.iter_mut().enumerate() {
                     let ymd = add_days_ymd(first_ymd, slot as i64);
                     if let Some(list) = occs_map.get(&ymd) {
                         let mut dots = Vec::with_capacity(3);
@@ -2595,7 +2721,7 @@ impl ClockFlyoutPopup {
                                 dots.push(o.color);
                             }
                         }
-                        cell_dots[slot] = dots;
+                        *cell = dots;
                     }
                 }
                 if self.selected_ymd >= first_ymd && self.selected_ymd <= last_ymd {
@@ -2772,7 +2898,7 @@ impl ClockFlyoutPopup {
                     ev_y + p(4.0),
                     p(18.0),
                     w - pad - p(10.0),
-                    "No events",
+                    i18n::tr("No events"),
                     11.0,
                     scale,
                     FontRole::UiRegular,
@@ -2792,7 +2918,7 @@ impl ClockFlyoutPopup {
                         link_r[1],
                         link_r[3],
                         link_r[0] + link_r[2] - p(4.0),
-                        "Connect an online calendar (iCal)",
+                        i18n::tr("Connect an online calendar (iCal)"),
                         11.0,
                         scale,
                         FontRole::UiRegular,
@@ -2807,7 +2933,7 @@ impl ClockFlyoutPopup {
                     ev_y,
                     p(18.0),
                     w - pad,
-                    "No events",
+                    i18n::tr("No events"),
                     11.0,
                     scale,
                     FontRole::UiRegular,
@@ -2826,7 +2952,7 @@ impl ClockFlyoutPopup {
                         link_r[1],
                         link_r[3],
                         link_r[0] + link_r[2],
-                        "Connect an online calendar (iCal)",
+                        i18n::tr("Connect an online calendar (iCal)"),
                         11.0,
                         scale,
                         FontRole::UiRegular,
@@ -2883,7 +3009,11 @@ impl ClockFlyoutPopup {
             }
             if selected_events.len() > 4 {
                 let more_y = ev_y + 4 * (row_h + row_gap);
-                let more_s = format!("+ {} more", selected_events.len() - 4);
+                let more_s = if i18n::active_locale() == "en" {
+                    format!("+ {} more", selected_events.len() - 4)
+                } else {
+                    format!("+{}", selected_events.len() - 4)
+                };
                 draw_text_centered_v(
                     surf,
                     engine,
@@ -2943,7 +3073,11 @@ impl ClockFlyoutPopup {
             }
             if selected_events.len() > 4 {
                 let more_y = ev_y + 4 * (row_h + row_gap);
-                let more_s = format!("+ {} more", selected_events.len() - 4);
+                let more_s = if i18n::active_locale() == "en" {
+                    format!("+ {} more", selected_events.len() - 4)
+                } else {
+                    format!("+{}", selected_events.len() - 4)
+                };
                 draw_text_centered_v(
                     surf,
                     engine,
@@ -2961,21 +3095,63 @@ impl ClockFlyoutPopup {
         }
 
         // Footer buttons: Open Clock · Calendars... · Date & time
+        let open_lbl = i18n::tr("Open Clock");
+        let cal_lbl = i18n::tr("Calendars...");
+        let set_lbl = i18n::tr("Date & time");
+        let fit_footer_rects = |engine: &mut Option<TextEngine>,
+                                pt: f32,
+                                def: [i32; 3],
+                                gap_px: i32,
+                                pill_y: i32,
+                                pill_h: i32|
+         -> ([i32; 4], [i32; 4], [i32; 4]) {
+            let avail = (w - pad * 2 - gap_px * 2).max(p(120.0));
+            let [w0, w1, w2] = if let Some(e) = engine.as_mut() {
+                let pad_btn = p(12.0);
+                let n0 = e.measure_width(open_lbl, pt, scale, FontRole::UiRegular) + pad_btn;
+                let n1 = e.measure_width(cal_lbl, pt, scale, FontRole::UiRegular) + pad_btn;
+                let n2 = e.measure_width(set_lbl, pt, scale, FontRole::UiRegular) + pad_btn;
+                let sum = n0 + n1 + n2;
+                if sum <= def[0] + def[1] + def[2] && n0 <= def[0] && n1 <= def[1] && n2 <= def[2] {
+                    def
+                } else if sum > avail {
+                    let s0 = (n0 as f32 * avail as f32 / sum as f32).round() as i32;
+                    let s1 = (n1 as f32 * avail as f32 / sum as f32).round() as i32;
+                    [s0.max(p(40.0)), s1.max(p(40.0)), (avail - s0 - s1).max(p(40.0))]
+                } else {
+                    let extra = avail - sum;
+                    let e0 = extra / 3;
+                    let e1 = extra / 3;
+                    [n0 + e0, n1 + e1, n2 + (extra - e0 - e1)]
+                }
+            } else {
+                def
+            };
+            let r0 = [pad, pill_y, w0, pill_h];
+            let r1 = [pad + w0 + gap_px, pill_y, w1, pill_h];
+            let r2 = [w - pad - w2, pill_y, w2, pill_h];
+            (r0, r1, r2)
+        };
         if let Some(tok) = tok_opt {
             let foot_y = h - p(44.0);
             surf.fill_rect(pad, foot_y, w - pad * 2, bdr, col_border);
             let pill_y = foot_y + p(8.0);
             let pill_h = p(28.0);
-            let open_r = [pad, pill_y, p(92.0), pill_h];
-            let cal_r = [pad + p(98.0), pill_y, p(100.0), pill_h];
-            let set_r = [w - pad - p(96.0), pill_y, p(96.0), pill_h];
+            let (open_r, cal_r, set_r) = fit_footer_rects(
+                engine,
+                10.5,
+                [p(92.0), p(100.0), p(96.0)],
+                p(6.0),
+                pill_y,
+                pill_h,
+            );
             self.open_clock_rect = open_r;
             self.calendars_rect = cal_r;
             self.settings_rect = set_r;
             for (code, br, label) in [
-                (3u8, open_r, "Open Clock"),
-                (4u8, cal_r, "Calendars..."),
-                (5u8, set_r, "Date & time"),
+                (3u8, open_r, open_lbl),
+                (4u8, cal_r, cal_lbl),
+                (5u8, set_r, set_lbl),
             ] {
                 let pr = ModernTokens::radius_px(tok.r_pill, br[2], br[3], scale);
                 let hot = self.hover_btn == code;
@@ -2983,6 +3159,13 @@ impl ClockFlyoutPopup {
                 let rim = if hot { tok.accent } else { tok.border };
                 fill_rounded_rect(surf, br[0], br[1], br[2], br[3], pr, fill);
                 stroke_rounded_rect(surf, br[0], br[1], br[2], br[3], pr, bdr, rim);
+                let pt = if engine.as_mut().is_some_and(|e| {
+                    e.measure_width(label, 10.5, scale, FontRole::UiRegular) > br[2] - p(6.0)
+                }) {
+                    9.5
+                } else {
+                    10.5
+                };
                 draw_text_centered_hv(
                     surf,
                     engine,
@@ -2991,7 +3174,7 @@ impl ClockFlyoutPopup {
                     br[2],
                     br[3],
                     label,
-                    10.5,
+                    pt,
                     scale,
                     FontRole::UiRegular,
                     col_accent,
@@ -3000,9 +3183,14 @@ impl ClockFlyoutPopup {
         } else {
             let foot_y = h - p(36.0);
             surf.fill_rect(bdr, foot_y, w - bdr * 2, bdr, col_border);
-            let open_r = [pad, foot_y + p(4.0), p(92.0), p(28.0)];
-            let cal_r = [pad + p(96.0), foot_y + p(4.0), p(104.0), p(28.0)];
-            let set_r = [w - pad - p(96.0), foot_y + p(4.0), p(96.0), p(28.0)];
+            let (open_r, cal_r, set_r) = fit_footer_rects(
+                engine,
+                11.0,
+                [p(92.0), p(104.0), p(96.0)],
+                p(4.0),
+                foot_y + p(4.0),
+                p(28.0),
+            );
             self.open_clock_rect = open_r;
             self.calendars_rect = cal_r;
             self.settings_rect = set_r;
@@ -3015,9 +3203,28 @@ impl ClockFlyoutPopup {
             if self.hover_btn == 5 {
                 surf.fill_rect(set_r[0], set_r[1], set_r[2], set_r[3], col_hover);
             }
-            draw_text_centered_hv(surf, engine, open_r[0], open_r[1], open_r[2], open_r[3], "Open Clock", 11.0, scale, FontRole::UiRegular, col_accent);
-            draw_text_centered_hv(surf, engine, cal_r[0], cal_r[1], cal_r[2], cal_r[3], "Calendars...", 11.0, scale, FontRole::UiRegular, col_accent);
-            draw_text_centered_hv(surf, engine, set_r[0], set_r[1], set_r[2], set_r[3], "Date & time", 11.0, scale, FontRole::UiRegular, col_accent);
+            for (br, label) in [(open_r, open_lbl), (cal_r, cal_lbl), (set_r, set_lbl)] {
+                let pt = if engine.as_mut().is_some_and(|e| {
+                    e.measure_width(label, 11.0, scale, FontRole::UiRegular) > br[2] - p(4.0)
+                }) {
+                    9.5
+                } else {
+                    11.0
+                };
+                draw_text_centered_hv(
+                    surf,
+                    engine,
+                    br[0],
+                    br[1],
+                    br[2],
+                    br[3],
+                    label,
+                    pt,
+                    scale,
+                    FontRole::UiRegular,
+                    col_accent,
+                );
+            }
         }
         shape_r
     }
@@ -3185,13 +3392,13 @@ fn draw_event_dot(surf: &mut ShmSurface, cx: i32, cy: i32, radius: i32, rgb: Rgb
 
 fn format_selected_day_heading(ymd: (i32, i32, i32), now_year: i32) -> String {
     let wds = [
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-        "Sunday",
+        i18n::tr("Monday"),
+        i18n::tr("Tuesday"),
+        i18n::tr("Wednesday"),
+        i18n::tr("Thursday"),
+        i18n::tr("Friday"),
+        i18n::tr("Saturday"),
+        i18n::tr("Sunday"),
     ];
     let wd = wds[usize::from(weekday_mon0(ymd.0, ymd.1, ymd.2)).min(6)];
     if ymd.0 == now_year {
@@ -3203,7 +3410,7 @@ fn format_selected_day_heading(ymd: (i32, i32, i32), now_year: i32) -> String {
 
 fn format_occurrence_when(occ: &CalOccurrence, day: (i32, i32, i32)) -> String {
     if occ.all_day {
-        return "All day".to_string();
+        return i18n::tr("All day").to_string();
     }
     let a = if occ.start.ymd() == day {
         format!("{:02}:{:02}", occ.start.hour, occ.start.minute)
@@ -3244,13 +3451,13 @@ fn today_time_and_full_date() -> (String, String) {
         libc::localtime_r(&secs, &mut tm);
     }
     let wds = [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
+        i18n::tr("Sunday"),
+        i18n::tr("Monday"),
+        i18n::tr("Tuesday"),
+        i18n::tr("Wednesday"),
+        i18n::tr("Thursday"),
+        i18n::tr("Friday"),
+        i18n::tr("Saturday"),
     ];
     let wd = wds[tm.tm_wday.clamp(0, 6) as usize];
     let time_s = format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
@@ -3264,7 +3471,7 @@ fn today_time_and_full_date() -> (String, String) {
 }
 
 fn month_name(m: i32) -> &'static str {
-    match m {
+    let raw = match m {
         1 => "January",
         2 => "February",
         3 => "March",
@@ -3278,7 +3485,8 @@ fn month_name(m: i32) -> &'static str {
         11 => "November",
         12 => "December",
         _ => "January",
-    }
+    };
+    i18n::tr(raw)
 }
 
 // ---------------------------------------------------------------------------
@@ -3609,15 +3817,84 @@ fn draw_output_selector(
     );
 }
 
-/// Badge of the microphone row: crimson when muted, teal when live (deeper teal on light
-/// surfaces so white ink stays readable), and the ink with the most contrast on it.
-fn mic_badge_colors(muted: bool, light_surface: bool) -> (Rgb, Rgb) {
-    let bg = match (muted, light_surface) {
-        (true, _) => (0xdc, 0x14, 0x3c),
-        (false, true) => (0x00, 0x7a, 0x6c),
-        (false, false) => (0x2e, 0xd3, 0xb0),
-    };
-    (bg, theme::contrast_ink(bg))
+/// Refined status colors for the microphone badge: muted crimson vs live emerald,
+/// with matching border, status indicator dot, and WCAG-verified foreground ink.
+struct MicBadgeStyle {
+    bg: Rgb,
+    fg: Rgb,
+    border: Rgb,
+    dot: Rgb,
+}
+
+fn mic_badge_style(muted: bool, light_surface: bool, tok: Option<&ModernTokens>) -> MicBadgeStyle {
+    if let Some(tok) = tok {
+        let raw_status = if muted { tok.danger } else { tok.success };
+        let bg = mix_rgb(tok.card2, raw_status, if tok.is_light { 0.16 } else { 0.22 });
+        let border = mix_rgb(tok.border, raw_status, 0.58);
+        let raw_fg = if tok.is_light {
+            mix_rgb(raw_status, (0, 0, 0), 0.40)
+        } else {
+            mix_rgb(raw_status, (255, 255, 255), 0.65)
+        };
+        let fg = theme::ensure_visible_on_bg(raw_fg, bg, 4.5);
+        let dot = theme::ensure_visible_on_bg(raw_status, bg, 3.0);
+        return MicBadgeStyle { bg, fg, border, dot };
+    }
+    match (muted, light_surface) {
+        (true, false) => MicBadgeStyle {
+            bg: (0x4c, 0x16, 0x20),
+            fg: (0xff, 0xd4, 0xda),
+            border: (0x9f, 0x2c, 0x3e),
+            dot: (0xf8, 0x71, 0x71),
+        },
+        (false, false) => MicBadgeStyle {
+            bg: (0x14, 0x3b, 0x30),
+            fg: (0x7e, 0xf2, 0xc9),
+            border: (0x26, 0x73, 0x5b),
+            dot: (0x34, 0xd3, 0x99),
+        },
+        (true, true) => MicBadgeStyle {
+            bg: (0xfc, 0xe1, 0xe4),
+            fg: (0x99, 0x14, 0x28),
+            border: (0xe6, 0x95, 0xa0),
+            dot: (0xc8, 0x1e, 0x1e),
+        },
+        (false, true) => MicBadgeStyle {
+            bg: (0xd8, 0xf3, 0xe6),
+            fg: (0x0c, 0x59, 0x3a),
+            border: (0x7d, 0xc9, 0xa5),
+            dot: (0x0e, 0x87, 0x3b),
+        },
+    }
+}
+
+/// Draw a compact `"Output"` pill/tag inside the output header and return the X coordinate
+/// where the active output device label should begin.
+#[allow(clippy::too_many_arguments)]
+fn draw_output_badge(
+    surf: &mut ShmSurface,
+    engine: &mut Option<TextEngine>,
+    hdr: [i32; 4],
+    scale: f32,
+    modern: bool,
+    bg: Rgb,
+    border: Rgb,
+    fg: Rgb,
+) -> i32 {
+    let p = |l: f32| (l * scale).round() as i32;
+    let label = i18n::tr("Output");
+    let tw = engine.as_mut().map_or(p(40.0), |e| {
+        e.measure_width(label, 9.5, scale, FontRole::UiBold)
+    });
+    let bw = tw + p(12.0);
+    let bh = p(if modern { 18.0 } else { 16.0 });
+    let bx = hdr[0] + p(if modern { 6.0 } else { 4.0 });
+    let by = hdr[1] + (hdr[3] - bh) / 2;
+    let rad = if modern { bh / 2 } else { 0 };
+    fill_rounded_rect(surf, bx, by, bw, bh, rad, bg);
+    stroke_rounded_rect(surf, bx, by, bw, bh, rad, p(1.0).max(1), border);
+    draw_text_centered_hv(surf, engine, bx, by, bw, bh, label, 9.5, scale, FontRole::UiBold, fg);
+    bx + bw + p(8.0)
 }
 
 pub enum VolumeFlyoutHit {
@@ -3660,6 +3937,8 @@ pub struct VolumeFlyoutPopup {
     hover: VolumeHover,
     menu: Option<OutputMenu>,
     sep_y: i32,
+    output_sep_y: i32,
+    output_card_rect: [i32; 4],
     anchor_root: [i32; 4],
     anchor_edge: BarEdge,
     scr_w: i32,
@@ -3695,6 +3974,8 @@ impl VolumeFlyoutPopup {
             hover: VolumeHover::None,
             menu: None,
             sep_y: 0,
+            output_sep_y: 0,
+            output_card_rect: [0; 4],
             anchor_root: [0; 4],
             anchor_edge: BarEdge::Bottom,
             scr_w: 1920,
@@ -3745,20 +4026,23 @@ impl VolumeFlyoutPopup {
             .iter()
             .find(|s| s.is_default)
             .or_else(|| self.sinks.first())
-            .map_or_else(|| "Speakers (Default Output)".to_string(), |s| s.desc.clone())
+            .map_or_else(
+                || i18n::tr("Speakers (Default Output)").to_string(),
+                |s| s.desc.clone(),
+            )
     }
 
-    /// Heights of the output list under the header (0 while closed) and of the microphone row.
+    /// Heights of the open output list (0 while closed) and of the microphone inset sub-card.
     fn middle_heights(&self, scale: f32, ui_style: UiStyle) -> (i32, i32) {
         let p = |l: f32| (l * scale).round() as i32;
         let modern = ui_style.is_modern();
         let out_h = if self.outputs_open && self.sinks.len() > 1 {
-            p(8.0) + self.sinks.len() as i32 * p(if modern { 28.0 } else { 24.0 })
+            p(4.0) + self.sinks.len() as i32 * p(if modern { 28.0 } else { 24.0 })
         } else {
             0
         };
         let mic_h = if self.mic.is_some() {
-            p(if modern { 40.0 } else { 32.0 })
+            p(if modern { 46.0 } else { 38.0 })
         } else {
             0
         };
@@ -3790,9 +4074,9 @@ impl VolumeFlyoutPopup {
         if ui_style.is_modern() {
             let w = p(340.0);
             let h = if self.streams.is_empty() {
-                p(130.0) + extra_bottom
+                p(140.0) + extra_bottom
             } else {
-                p(170.0) + (self.streams.len() as i32) * p(48.0) + extra_bottom
+                p(188.0) + (self.streams.len() as i32) * p(48.0) + extra_bottom
             };
             return (w, h);
         }
@@ -3899,10 +4183,10 @@ impl VolumeFlyoutPopup {
         }
     }
 
-    /// Every rectangle of the flyout, top to bottom (Fitts's law: the flyout opens right above the
-    /// taskbar speaker, so the pointer comes in from the bottom and the daily controls sit there):
-    /// apps, separator, output switcher (+ its list, BT device batteries, BT stereo lock), the
-    /// Audio Center pill, the microphone row and, at the very bottom, the master slider.
+    /// Every rectangle of the flyout, top to bottom:
+    /// apps, separator, microphone inset sub-card, BT device batteries, BT stereo lock,
+    /// Audio Center pill, horizontal divider, and the grouped Output section at the bottom
+    /// (`Output` device header + optional list + master speaker slider, Fitts's-law pinned).
     /// Drawing and hit-testing both read these, so they cannot drift apart.
     fn layout(&mut self, w: i32, h: i32, scale: f32, ui_style: UiStyle) {
         let p = |l: f32| (l * scale).round() as i32;
@@ -3911,25 +4195,39 @@ impl VolumeFlyoutPopup {
         let pct_w = p(38.0);
         let n = self.streams.len() as i32;
 
-        // Bottom-up: master section, mic row, footer pill, BT lock, device batteries; the
-        // output header sits on top of them and its open list grows the flyout upward.
         let (bat_h, bt_h) = self.extra_bottom_heights(scale, ui_style);
         let (out_h, mic_h) = self.middle_heights(scale, ui_style);
-        let extra_bottom = bat_h + bt_h + out_h + mic_h;
-        let (master_h, footer_h) = if modern { (p(48.0), p(42.0)) } else { (p(46.0), p(32.0)) };
-        let top = h - p(if modern { 130.0 } else { 108.0 }) - extra_bottom;
-        let master_y = h - master_h;
-        let mic_y = master_y - mic_h;
-        let footer_y = mic_y - footer_h;
-        let bt_y = footer_y - bt_h;
-        let bat_y = bt_y - bat_h;
-        let (hdr, row_y, row_h, mute_w, gap) = if modern {
-            let hdr = [pad, top + p(10.0), w - pad * 2, p(30.0)];
-            (hdr, master_y + p(8.0), p(32.0), p(32.0), (p(10.0), p(8.0)))
+
+        let (hdr, row_y, row_h, mute_w, in_l, in_r, footer_y, bt_y, bat_y, mic_y) = if modern {
+            let card_bottom = h - p(10.0);
+            let card_h = p(76.0) + out_h;
+            let card_top = card_bottom - card_h;
+            self.output_card_rect = [pad, card_top, w - pad * 2, card_h];
+            self.output_sep_y = card_top - p(8.0);
+            let in_l = pad + p(8.0);
+            let in_r = w - pad - p(8.0);
+            let hdr = [in_l, card_top + p(6.0), in_r - in_l, p(28.0)];
+            let row_h = p(32.0);
+            let row_y = card_bottom - p(6.0) - row_h;
+            let footer_y = self.output_sep_y - p(40.0);
+            let bt_y = footer_y - bt_h;
+            let bat_y = bt_y - bat_h;
+            let mic_y = bat_y - mic_h;
+            (hdr, row_y, row_h, p(32.0), in_l, in_r, footer_y, bt_y, bat_y, mic_y)
         } else {
-            let hdr = [pad - p(4.0), top + p(6.0), w - (pad - p(4.0)) * 2, p(24.0)];
-            (hdr, master_y + p(9.0), p(28.0), p(30.0), (p(8.0), p(6.0)))
+            self.output_card_rect = [0; 4];
+            let row_h = p(28.0);
+            let row_y = h - p(6.0) - row_h;
+            let hdr_y = row_y - p(4.0) - out_h - p(24.0);
+            let hdr = [pad - p(2.0), hdr_y, w - (pad - p(2.0)) * 2, p(24.0)];
+            self.output_sep_y = hdr_y - p(6.0);
+            let footer_y = self.output_sep_y - p(32.0);
+            let bt_y = footer_y - bt_h;
+            let bat_y = bt_y - bat_h;
+            let mic_y = bat_y - mic_h;
+            (hdr, row_y, row_h, p(30.0), pad, w - pad, footer_y, bt_y, bat_y, mic_y)
         };
+
         self.header_rect = hdr;
         self.out_rows = if out_h > 0 {
             let item_h = p(if modern { 28.0 } else { 24.0 });
@@ -3942,20 +4240,24 @@ impl VolumeFlyoutPopup {
         };
         if mic_h > 0 {
             let (mr, bh) = if modern {
-                ([pad, mic_y + p(3.0), w - pad * 2, p(34.0)], p(24.0))
+                ([pad, mic_y + p(4.0), w - pad * 2, p(38.0)], p(24.0))
             } else {
-                ([pad - p(4.0), mic_y + p(2.0), w - (pad - p(4.0)) * 2, p(28.0)], p(20.0))
+                ([pad, mic_y + p(4.0), w - pad * 2, p(30.0)], p(22.0))
             };
-            let bw = p(84.0);
+            let bw = if i18n::active_locale() == "en" {
+                p(88.0)
+            } else {
+                p(132.0).min(mr[2] / 2)
+            };
             self.mic_rect = mr;
-            self.mic_badge_rect = [mr[0] + mr[2] - p(5.0) - bw, mr[1] + (mr[3] - bh) / 2, bw, bh];
+            self.mic_badge_rect = [mr[0] + mr[2] - p(7.0) - bw, mr[1] + (mr[3] - bh) / 2, bw, bh];
         } else {
             self.mic_rect = [0; 4];
             self.mic_badge_rect = [0; 4];
         }
-        self.mute_rect = [pad, row_y, mute_w, row_h];
-        let tr_x = pad + mute_w + gap.0;
-        self.track_rect = [tr_x, row_y, (w - pad - pct_w - tr_x - gap.1).max(p(40.0)), row_h];
+        self.mute_rect = [in_l, row_y, mute_w, row_h];
+        let tr_x = in_l + mute_w + p(8.0);
+        self.track_rect = [tr_x, row_y, (in_r - pct_w - tr_x - p(6.0)).max(p(40.0)), row_h];
         self.dev_bat_rect = if bat_h > 0 {
             [pad, bat_y + p(2.0), w - pad * 2, (bat_h - p(4.0)).max(p(16.0))]
         } else {
@@ -3967,31 +4269,31 @@ impl VolumeFlyoutPopup {
             [0; 4]
         };
         self.mixer_rect = if modern {
-            [pad, footer_y + p(6.0), w - pad * 2, p(28.0)]
+            [pad, footer_y + p(4.0), w - pad * 2, p(28.0)]
         } else {
             [pad, footer_y + p(3.0), w - pad * 2, p(26.0)]
         };
 
         // App rows
-        let (in_x, in_r, mut ay, step) = if modern {
+        let (app_in_x, app_in_r, mut ay, step) = if modern {
             (pad + p(10.0), w - pad - p(10.0), p(36.0), p(48.0))
         } else {
             (pad, w - pad, p(24.0), p(46.0))
         };
         for st in &mut self.streams {
-            st.row_rect = [in_x, ay, in_r - in_x, step];
+            st.row_rect = [app_in_x, ay, app_in_r - app_in_x, step];
             let out_w = p(128.0);
-            st.output_rect = [in_r - out_w, ay - p(1.0), out_w, p(17.0)];
+            st.output_rect = [app_in_r - out_w, ay - p(1.0), out_w, p(17.0)];
             let sy = ay + p(17.0);
-            st.mute_rect = [in_x, sy, p(26.0), p(24.0)];
-            let stx = in_x + p(26.0) + p(8.0);
-            st.track_rect = [stx, sy, (in_r - pct_w - stx - p(6.0)).max(p(40.0)), p(24.0)];
+            st.mute_rect = [app_in_x, sy, p(26.0), p(24.0)];
+            let stx = app_in_x + p(26.0) + p(8.0);
+            st.track_rect = [stx, sy, (app_in_r - pct_w - stx - p(6.0)).max(p(40.0)), p(24.0)];
             ay += step;
         }
         self.sep_y = match (n, modern) {
             (0, _) => 0,
-            (_, true) => top + p(6.0),
-            (_, false) => top,
+            (_, true) => p(48.0) + n * p(48.0),
+            (_, false) => p(28.0) + n * p(46.0),
         };
 
         // Output list: under its selector, moved up as far as it needs to stay inside.
@@ -4027,7 +4329,7 @@ impl VolumeFlyoutPopup {
         let by_hand = self.sinks.iter().find(|s| st.sink == Some(s.index) && !s.is_default);
         by_route
             .or(by_hand)
-            .map_or_else(|| "Default".to_string(), |s| s.desc.clone())
+            .map_or_else(|| i18n::tr("Default").to_string(), |s| s.desc.clone())
     }
 
     /// Name line (with the output selector) and icon of every app row.
@@ -4156,13 +4458,14 @@ impl VolumeFlyoutPopup {
         }
     }
 
-    /// Microphone row: glyph, name + level + `[M]` hint, and the one-click mute badge.
+    /// Microphone inset sub-card: glyph, name + level + `[M]` hint, and a refined status pill.
     fn draw_mic_row(
         &self,
         surf: &mut ShmSurface,
         engine: &mut Option<TextEngine>,
         scale: f32,
         ink: &MixerInk,
+        tok: Option<&ModernTokens>,
     ) {
         let Some(mic) = self.mic else { return };
         let p = |l: f32| (l * scale).round() as i32;
@@ -4170,57 +4473,127 @@ impl VolumeFlyoutPopup {
         let r = self.mic_rect;
         let hot = self.hover == VolumeHover::Mic;
         let down = hot && self.pressed == Some(VolumeHover::Mic);
-        let row_bg = if hot { ink.hover } else { ink.bg };
-        if ink.modern {
-            let rad = r[3] / 2;
-            fill_rounded_rect(surf, r[0], r[1], r[2], r[3], rad, row_bg);
-            let edge = if mic.muted { ink.danger } else { ink.border };
-            stroke_rounded_rect(surf, r[0], r[1], r[2], r[3], rad, bdr, edge);
+        let light = tok.map_or_else(
+            || theme::contrast_ink(ink.bg) != (255, 255, 255),
+            |t| t.is_light,
+        );
+        let row_bg = if let Some(t) = tok {
+            if hot {
+                t.hover
+            } else {
+                mix_rgb(t.canvas, t.card2, 0.72)
+            }
         } else if hot {
-            surf.fill_rect(r[0], r[1], r[2], r[3], row_bg);
-        }
+            ink.hover
+        } else {
+            crate::palette::blend_over(ink.bg, (0, 0, 0), if light { 0.04 } else { 0.16 })
+        };
+        let row_edge = if let Some(t) = tok {
+            if mic.muted {
+                mix_rgb(t.border, t.danger, 0.65)
+            } else if hot {
+                t.accent
+            } else {
+                t.border
+            }
+        } else if mic.muted {
+            ink.danger
+        } else if hot {
+            ink.accent
+        } else {
+            ink.border
+        };
+        let rad = if let Some(t) = tok {
+            ModernTokens::radius_px(t.r_card, r[2], r[3], scale)
+        } else {
+            0
+        };
+        fill_rounded_rect(surf, r[0], r[1], r[2], r[3], rad, row_bg);
+        stroke_rounded_rect(surf, r[0], r[1], r[2], r[3], rad, bdr, row_edge);
+
         let ic = if mic.muted { ink.danger } else { ink.text };
-        let gx = self.mute_rect[0] + self.mute_rect[2] / 2;
+        let gx = r[0] + p(18.0);
         crate::glyphs::draw_mic_glyph(surf, gx, r[1] + r[3] / 2, p(18.0), ic, mic.muted, ink.danger, row_bg);
 
         let badge = self.mic_badge_rect;
-        let tx = self.track_rect[0];
+        let tx = r[0] + p(36.0);
         let right = badge[0] - p(6.0);
-        let label = "Microphone";
-        let lw = engine.as_mut().map_or(p(64.0), |e| e.measure_width(label, 11.0, scale, FontRole::UiBold));
-        draw_text_centered_v(surf, engine, tx, r[1], r[3], right, label, 11.0, scale, FontRole::UiBold, ink.text);
-        let info = format!("{}%  [M]", mic.level);
-        draw_text_centered_v(
-            surf,
-            engine,
-            tx + lw + p(8.0),
-            r[1],
-            r[3],
-            right,
-            &info,
-            10.0,
-            scale,
-            FontRole::UiRegular,
-            ink.dim,
-        );
+        let label = i18n::tr("Microphone");
+        let lbl_pt = if engine.as_mut().is_some_and(|e| {
+            e.measure_width(label, 11.0, scale, FontRole::UiBold) > (right - tx).max(p(40.0))
+        }) {
+            9.5
+        } else {
+            11.0
+        };
+        let lw = engine.as_mut().map_or(p(64.0), |e| e.measure_width(label, lbl_pt, scale, FontRole::UiBold));
+        draw_text_centered_v(surf, engine, tx, r[1], r[3], right, label, lbl_pt, scale, FontRole::UiBold, ink.text);
+        let info = if tx + lw + p(44.0) > right {
+            format!("{}%", mic.level)
+        } else {
+            format!("{}%  [M]", mic.level)
+        };
+        if tx + lw + p(18.0) < right {
+            draw_text_centered_v(
+                surf,
+                engine,
+                tx + lw + p(6.0),
+                r[1],
+                r[3],
+                right,
+                &info,
+                9.5,
+                scale,
+                FontRole::UiRegular,
+                ink.dim,
+            );
+        }
 
-        let light = theme::contrast_ink(ink.bg) != (255, 255, 255);
-        let (bg, fg) = mic_badge_colors(mic.muted, light);
-        let bg = if down { mix_rgb(bg, (0, 0, 0), 0.2) } else { bg };
+        let mut st = mic_badge_style(mic.muted, light, tok);
+        if down {
+            st.bg = mix_rgb(st.bg, (0, 0, 0), 0.16);
+        }
         let brad = if ink.modern { badge[3] / 2 } else { 0 };
-        fill_rounded_rect(surf, badge[0], badge[1], badge[2], badge[3], brad, bg);
+        fill_rounded_rect(surf, badge[0], badge[1], badge[2], badge[3], brad, st.bg);
+        stroke_rounded_rect(surf, badge[0], badge[1], badge[2], badge[3], brad, bdr, st.border);
+        let dot_d = p(6.0).max(5);
+        let dot_x = badge[0] + p(9.0);
+        let dot_y = badge[1] + (badge[3] - dot_d) / 2;
+        fill_rounded_rect(
+            surf,
+            dot_x,
+            dot_y,
+            dot_d,
+            dot_d,
+            if ink.modern { dot_d / 2 } else { 0 },
+            st.dot,
+        );
+        let text_x = dot_x + dot_d + p(4.0);
+        let text_w = (badge[0] + badge[2] - p(6.0) - text_x).max(8);
+        let badge_txt = if mic.muted {
+            i18n::tr("Mic Muted")
+        } else {
+            i18n::tr("Mic Live")
+        };
+        let badge_pt = if engine.as_mut().is_some_and(|e| {
+            e.measure_width(badge_txt, 10.0, scale, FontRole::UiBold) > text_w
+        }) {
+            8.5
+        } else {
+            10.0
+        };
         draw_text_centered_hv(
             surf,
             engine,
-            badge[0],
+            text_x,
             badge[1],
-            badge[2],
+            text_w,
             badge[3],
-            if mic.muted { "Mic Muted" } else { "Mic Live" },
-            10.0,
+            badge_txt,
+            badge_pt,
             scale,
             FontRole::UiBold,
-            fg,
+            st.fg,
         );
     }
 
@@ -4247,7 +4620,7 @@ impl VolumeFlyoutPopup {
             }
             let label = match opt.checked_sub(1).and_then(|i| self.sinks.get(i)) {
                 Some(s) => s.desc.as_str(),
-                None => "Default",
+                None => i18n::tr("Default"),
             };
             draw_text_centered_v(
                 surf,
@@ -4314,36 +4687,38 @@ impl VolumeFlyoutPopup {
             let tok = modern_tokens_for(mode, accent);
             let shape_r = draw_modern_flyout_frame(surf, w, h, scale, &tok, flyout_bg, None, bdr);
 
-            // Output device switcher pill header (above the Audio Center pill)
+            // Horizontal divider separating top controls / Audio Center from the Output card
+            surf.fill_rect(pad, self.output_sep_y, w - pad * 2, bdr, tok.border);
+
+            // Grouped Output card enclosing the Output device header + open list + master slider
+            let oc = self.output_card_rect;
+            draw_modern_section_card(surf, oc[0], oc[1], oc[2], oc[3], scale, &tok);
+
             let hdr_r = self.header_rect;
-            let hdr_rad = ModernTokens::radius_px(tok.r_pill, hdr_r[2], hdr_r[3], scale);
+            let hdr_rad = ModernTokens::radius_px(tok.r_tile, hdr_r[2], hdr_r[3], scale);
             let hdr_hot = self.hover == VolumeHover::Header;
-            fill_rounded_rect(
+            if hdr_hot {
+                fill_rounded_rect(surf, hdr_r[0], hdr_r[1], hdr_r[2], hdr_r[3], hdr_rad, tok.hover);
+                stroke_rounded_rect(surf, hdr_r[0], hdr_r[1], hdr_r[2], hdr_r[3], hdr_rad, bdr, tok.accent);
+            }
+            let badge_border = mix_rgb(tok.border, tok.accent, 0.45);
+            let lbl_x = draw_output_badge(
                 surf,
-                hdr_r[0],
-                hdr_r[1],
-                hdr_r[2],
-                hdr_r[3],
-                hdr_rad,
-                if hdr_hot { tok.hover } else { tok.card2 },
-            );
-            stroke_rounded_rect(
-                surf,
-                hdr_r[0],
-                hdr_r[1],
-                hdr_r[2],
-                hdr_r[3],
-                hdr_rad,
-                bdr,
-                if hdr_hot { tok.accent } else { tok.border },
+                engine,
+                hdr_r,
+                scale,
+                true,
+                tok.accent_soft,
+                badge_border,
+                tok.accent,
             );
             draw_text_centered_v(
                 surf,
                 engine,
-                hdr_r[0] + p(12.0),
+                lbl_x,
                 hdr_r[1],
                 hdr_r[3],
-                hdr_r[0] + hdr_r[2] - p(if multi_sink { 32.0 } else { 12.0 }),
+                hdr_r[0] + hdr_r[2] - p(if multi_sink { 30.0 } else { 8.0 }),
                 &sink_lbl,
                 11.5,
                 scale,
@@ -4352,12 +4727,12 @@ impl VolumeFlyoutPopup {
             );
             self.draw_header_chevron(surf, scale, if hdr_hot { tok.text } else { tok.muted });
 
-            // Master slider row at the very bottom: circular mute pill + full-pill slider + percentage
+            // Master slider row inside the Output card: circular mute pill + full-pill slider + percentage
             let mute_r = self.mute_rect;
             let mute_rad = ModernTokens::radius_px(tok.r_pill, mute_r[2], mute_r[3], scale);
             let mute_hot = self.hover == VolumeHover::Mute;
             if mute_hot || muted {
-                let mbg = if mute_hot { tok.hover } else { tok.card2 };
+                let mbg = if mute_hot { tok.hover } else { tok.card };
                 let mbd = if muted { tok.danger } else { tok.border };
                 fill_rounded_rect(surf, mute_r[0], mute_r[1], mute_r[2], mute_r[3], mute_rad, mbg);
                 stroke_rounded_rect(surf, mute_r[0], mute_r[1], mute_r[2], mute_r[3], mute_rad, bdr, mbd);
@@ -4391,7 +4766,7 @@ impl VolumeFlyoutPopup {
             draw_text_centered_hv(
                 surf,
                 engine,
-                w - pad - pct_w,
+                w - pad - p(8.0) - pct_w,
                 row_y,
                 pct_w,
                 row_h,
@@ -4424,7 +4799,7 @@ impl VolumeFlyoutPopup {
                     p(16.0),
                     p(16.0),
                     in_r,
-                    "Apps",
+                    i18n::tr("Apps"),
                     10.0,
                     scale,
                     FontRole::UiBold,
@@ -4452,7 +4827,7 @@ impl VolumeFlyoutPopup {
                 surf.fill_rect(pad, self.sep_y, w - pad * 2, bdr, tok.border);
             }
             self.draw_output_list(surf, engine, scale, &ink);
-            self.draw_mic_row(surf, engine, scale, &ink);
+            self.draw_mic_row(surf, engine, scale, &ink, Some(&tok));
 
             // Connected Bluetooth / controller peripheral batteries strip (under the output switcher)
             if self.dev_bat_rect[3] > 0 && !self.device_batteries.is_empty() {
@@ -4537,7 +4912,7 @@ impl VolumeFlyoutPopup {
                     tr[1],
                     tr[3],
                     pill_x - p(6.0),
-                    "Keep BT Stereo (A2DP)",
+                    i18n::tr("Keep BT Stereo (A2DP)"),
                     10.5,
                     scale,
                     FontRole::UiRegular,
@@ -4575,7 +4950,7 @@ impl VolumeFlyoutPopup {
                 mix_r[1],
                 mix_r[2],
                 mix_r[3],
-                "Audio Center / Open Sound settings",
+                i18n::tr("Audio Center / Open Sound settings"),
                 11.0,
                 scale,
                 FontRole::UiRegular,
@@ -4590,22 +4965,34 @@ impl VolumeFlyoutPopup {
         surf.clear(pal.bg);
         surf.stroke_rect(0, 0, w, h, bdr, pal.border);
 
-        // Header row (clickable to switch output sink when multiple sinks exist!)
+        // Output header row right above the master speaker slider, clearly tagged "Output"
         let hdr_r = self.header_rect;
         if self.hover == VolumeHover::Header && multi_sink {
             surf.fill_rect(hdr_r[0], hdr_r[1], hdr_r[2], hdr_r[3], pal.hover);
         }
+        let out_tag_bg = crate::palette::blend_over(pal.bg, pal.accent, 0.16);
+        let out_tag_bdr = crate::palette::blend_over(pal.border, pal.accent, 0.50);
+        let lbl_x = draw_output_badge(
+            surf,
+            engine,
+            hdr_r,
+            scale,
+            false,
+            out_tag_bg,
+            out_tag_bdr,
+            pal.accent,
+        );
         draw_text_centered_v(
             surf,
             engine,
-            pad,
+            lbl_x,
             hdr_r[1],
             hdr_r[3],
             hdr_r[0] + hdr_r[2] - p(if multi_sink { 28.0 } else { 4.0 }),
             &sink_lbl,
-            11.5,
+            11.0,
             scale,
-            FontRole::UiRegular,
+            FontRole::UiBold,
             pal.text,
         );
         self.draw_header_chevron(surf, scale, pal.text);
@@ -4676,7 +5063,7 @@ impl VolumeFlyoutPopup {
                 p(6.0),
                 p(16.0),
                 w - pad,
-                "Apps",
+                i18n::tr("Apps"),
                 10.0,
                 scale,
                 FontRole::UiRegular,
@@ -4714,7 +5101,7 @@ impl VolumeFlyoutPopup {
             surf.fill_rect(pad, self.sep_y, w - pad * 2, bdr, pal.border);
         }
         self.draw_output_list(surf, engine, scale, &ink);
-        self.draw_mic_row(surf, engine, scale, &ink);
+        self.draw_mic_row(surf, engine, scale, &ink, None);
 
         // Connected peripheral batteries strip (Classic)
         if self.dev_bat_rect[3] > 0 && !self.device_batteries.is_empty() {
@@ -4747,8 +5134,14 @@ impl VolumeFlyoutPopup {
             if self.hover == VolumeHover::BtStereoLock {
                 surf.fill_rect(tr[0], tr[1], tr[2], tr[3], pal.hover);
             }
-            let badge = if self.bt_stereo_lock { "ON" } else { "OFF" };
-            let badge_w = p(36.0);
+            let badge = if self.bt_stereo_lock {
+                i18n::tr("On")
+            } else {
+                i18n::tr("Off")
+            };
+            let badge_w = engine
+                .as_mut()
+                .map_or(p(36.0), |e| (e.measure_width(badge, 10.0, scale, FontRole::UiBold) + p(12.0)).max(p(36.0)));
             let badge_x = tr[0] + tr[2] - badge_w;
             draw_text_centered_v(
                 surf,
@@ -4757,7 +5150,7 @@ impl VolumeFlyoutPopup {
                 tr[1],
                 tr[3],
                 badge_x - p(4.0),
-                "Keep BT Stereo (A2DP)",
+                i18n::tr("Keep BT Stereo (A2DP)"),
                 10.5,
                 scale,
                 FontRole::UiRegular,
@@ -4778,12 +5171,11 @@ impl VolumeFlyoutPopup {
             );
         }
 
-        // Sound settings band between the output block and the daily controls (mic + master):
-        // a hairline above and below it, edge to edge.
+        // Sound settings band above the Output divider: hairline above and edge-to-edge divider below.
         let mix_r = self.mixer_rect;
         let foot_y = mix_r[1] - p(3.0);
         surf.fill_rect(bdr, foot_y, w - bdr * 2, bdr, pal.border);
-        surf.fill_rect(bdr, foot_y + p(32.0) - bdr, w - bdr * 2, bdr, pal.border);
+        surf.fill_rect(bdr, self.output_sep_y, w - bdr * 2, bdr, pal.border);
         if self.hover == VolumeHover::Mixer {
             surf.fill_rect(mix_r[0], mix_r[1], mix_r[2], mix_r[3], pal.hover);
         }
@@ -4794,7 +5186,7 @@ impl VolumeFlyoutPopup {
             mix_r[1],
             mix_r[3],
             mix_r[0] + mix_r[2],
-            "Open Sound settings",
+            i18n::tr("Open Sound settings"),
             11.0,
             scale,
             FontRole::UiRegular,
@@ -5405,8 +5797,6 @@ impl BatteryFlyoutPopup {
                 || info.state == crate::battery::ChargeState::Full
             {
                 tok.success
-            } else if info.plugged {
-                tok.accent
             } else {
                 tok.accent
             };
@@ -5431,16 +5821,16 @@ impl BatteryFlyoutPopup {
                 p(82.0),
                 p(18.0),
                 w - pad,
-                "Power mode",
+                i18n::tr("Power mode"),
                 11.0,
                 scale,
                 FontRole::UiBold,
                 tok.muted,
             );
             let modes = [
-                ("power-saver", "Power saver"),
-                ("balanced", "Balanced"),
-                ("performance", "Performance"),
+                ("power-saver", i18n::tr("Power saver")),
+                ("balanced", i18n::tr("Balanced")),
+                ("performance", i18n::tr("Performance")),
             ];
             let my = p(104.0);
             let mh = p(34.0);
@@ -5480,7 +5870,14 @@ impl BatteryFlyoutPopup {
                     tok.muted
                 };
                 let role = if active { FontRole::UiBold } else { FontRole::UiRegular };
-                draw_text_centered_hv(surf, engine, rx, seg_y, sw, seg_h, lbl, 10.0, scale, role, fg);
+                let pt = if engine.as_mut().is_some_and(|e| {
+                    e.measure_width(lbl, 10.0, scale, role) > sw - p(6.0)
+                }) {
+                    8.5
+                } else {
+                    10.0
+                };
+                draw_text_centered_hv(surf, engine, rx, seg_y, sw, seg_h, lbl, pt, scale, role, fg);
             }
 
             // Optional screen brightness slider when laptop backlight exists
@@ -5493,7 +5890,7 @@ impl BatteryFlyoutPopup {
                     by,
                     p(18.0),
                     w - pad,
-                    "Screen brightness",
+                    i18n::tr("Screen brightness"),
                     11.0,
                     scale,
                     FontRole::UiBold,
@@ -5565,7 +5962,7 @@ impl BatteryFlyoutPopup {
                 set_r[1],
                 set_r[2],
                 set_r[3],
-                "Battery settings",
+                i18n::tr("Battery settings"),
                 11.0,
                 scale,
                 FontRole::UiRegular,
@@ -5626,16 +6023,16 @@ impl BatteryFlyoutPopup {
             p(74.0),
             p(18.0),
             w - pad,
-            "Power mode",
+            i18n::tr("Power mode"),
             11.0,
             scale,
             FontRole::UiRegular,
             pal.dim,
         );
         let modes = [
-            ("power-saver", "Power saver"),
-            ("balanced", "Balanced"),
-            ("performance", "Performance"),
+            ("power-saver", i18n::tr("Power saver")),
+            ("balanced", i18n::tr("Balanced")),
+            ("performance", i18n::tr("Performance")),
         ];
         let gap = p(6.0);
         let mw = (w - pad * 2 - gap * 2) / 3;
@@ -5655,7 +6052,14 @@ impl BatteryFlyoutPopup {
             };
             let fg = if active { theme::contrast_ink(pal.accent) } else { pal.text };
             draw_rounded_tile(surf, rx, my, mw, mh, p(3.0) as f32, bg, None);
-            draw_text_centered_hv(surf, engine, rx, my, mw, mh, lbl, 10.5, scale, FontRole::UiRegular, fg);
+            let pt = if engine.as_mut().is_some_and(|e| {
+                e.measure_width(lbl, 10.5, scale, FontRole::UiRegular) > mw - p(6.0)
+            }) {
+                8.5
+            } else {
+                10.5
+            };
+            draw_text_centered_hv(surf, engine, rx, my, mw, mh, lbl, pt, scale, FontRole::UiRegular, fg);
         }
 
         // Optional screen brightness slider when laptop backlight exists
@@ -5668,7 +6072,7 @@ impl BatteryFlyoutPopup {
                 by,
                 p(18.0),
                 w - pad,
-                "Screen brightness",
+                i18n::tr("Screen brightness"),
                 11.0,
                 scale,
                 FontRole::UiRegular,
@@ -5712,7 +6116,7 @@ impl BatteryFlyoutPopup {
             set_r[1],
             set_r[3],
             set_r[0] + set_r[2],
-            "Battery settings",
+            i18n::tr("Battery settings"),
             11.5,
             scale,
             FontRole::UiRegular,
@@ -5780,7 +6184,7 @@ impl BatteryFlyoutPopup {
             return 50;
         }
         let frac = ((mx - tx) as f32 / tw as f32).clamp(0.0, 1.0);
-        (frac * 100.0).round() as u8
+        ((frac * 100.0).round() as u8).clamp(5, 100)
     }
 
     pub fn handle_motion(&mut self, mx: i32, my: i32) -> (bool, Option<u8>) {
@@ -6044,17 +6448,29 @@ impl DrivesFlyoutPopup {
         let p = |l: f32| (l * scale).round() as i32;
         let dark = mode == ThemeMode::Dark;
         let is_modern = ui_style.is_modern();
+        let tok_opt = is_modern.then(|| modern_tokens_for(mode, accent));
         let bg = flyout_bg.unwrap_or(if dark { (0x1f, 0x1f, 0x1f) } else { (0xf3, 0xf3, 0xf3) });
-        let border = if dark { (0x3a, 0x3a, 0x3a) } else { (0xcc, 0xcc, 0xcc) };
-        let fg = if dark { (0xff, 0xff, 0xff) } else { (0x11, 0x11, 0x11) };
-        let sub = if dark { (0xaa, 0xaa, 0xaa) } else { (0x55, 0x55, 0x55) };
-        let card_bg = if dark { (0x29, 0x29, 0x29) } else { (0xff, 0xff, 0xff) };
-        let btn_bg = if dark { (0x38, 0x38, 0x38) } else { (0xe4, 0xe4, 0xe4) };
-        let btn_hover = theme::ensure_visible_on_bg(accent, card_bg, 3.5);
+        let border = tok_opt
+            .map(|t| t.border)
+            .unwrap_or(if dark { (0x3a, 0x3a, 0x3a) } else { (0xcc, 0xcc, 0xcc) });
+        let fg = tok_opt
+            .map(|t| t.text)
+            .unwrap_or(if dark { (0xff, 0xff, 0xff) } else { (0x11, 0x11, 0x11) });
+        let sub = tok_opt
+            .map(|t| t.muted)
+            .unwrap_or(if dark { (0xaa, 0xaa, 0xaa) } else { (0x55, 0x55, 0x55) });
+        let card_bg = tok_opt
+            .map(|t| t.card2)
+            .unwrap_or(if dark { (0x29, 0x29, 0x29) } else { (0xff, 0xff, 0xff) });
+        let btn_bg = tok_opt
+            .map(|t| t.hover)
+            .unwrap_or(if dark { (0x38, 0x38, 0x38) } else { (0xe4, 0xe4, 0xe4) });
+        let btn_hover = tok_opt
+            .map(|t| t.accent)
+            .unwrap_or_else(|| theme::ensure_visible_on_bg(accent, card_bg, 3.5));
 
         let bdr = p(1.0).max(1);
-        let shape_r = if is_modern {
-            let tok = modern_tokens_for(mode, accent);
+        let shape_r = if let Some(tok) = tok_opt {
             draw_modern_flyout_frame(surf, w, h, scale, &tok, flyout_bg, None, bdr)
         } else {
             surf.fill_rect(0, 0, w, h, bg);
@@ -6070,7 +6486,7 @@ impl DrivesFlyoutPopup {
             p(4.0),
             p(32.0),
             w - pad,
-            "Safely Remove Hardware",
+            i18n::tr("Safely Remove Hardware"),
             12.0,
             scale,
             FontRole::UiBold,
@@ -6087,7 +6503,7 @@ impl DrivesFlyoutPopup {
                 p(44.0),
                 p(40.0),
                 w - pad,
-                "No removable drives connected",
+                i18n::tr("No removable drives connected"),
                 11.0,
                 scale,
                 FontRole::UiRegular,
@@ -6099,6 +6515,12 @@ impl DrivesFlyoutPopup {
         let row_h = p(54.0);
         let gap = p(6.0);
         let mut cy = p(44.0);
+        let eject_lbl = i18n::tr("Eject");
+        let btn_w = engine.as_mut().map_or(p(68.0), |e| {
+            (e.measure_width(eject_lbl, 11.0, scale, FontRole::UiRegular) + p(18.0))
+                .max(p(68.0))
+                .min(p(116.0))
+        });
         for (idx, d) in self.drives.iter().enumerate() {
             let rx = pad;
             let rw = w - pad * 2;
@@ -6109,7 +6531,6 @@ impl DrivesFlyoutPopup {
                 surf.stroke_rect(rx, cy, rw, row_h, bdr, border);
             }
 
-            let btn_w = p(68.0);
             let btn_h = p(28.0);
             let bx = rx + rw - btn_w - p(10.0);
             let by = cy + (row_h - btn_h) / 2;
@@ -6131,7 +6552,7 @@ impl DrivesFlyoutPopup {
                 by,
                 btn_w,
                 btn_h,
-                "Eject",
+                eject_lbl,
                 11.0,
                 scale,
                 FontRole::UiRegular,
@@ -6218,6 +6639,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_overflow_flyout_icons_fill_tray_icon_px() {
+        for (scale, style) in [(1.0f32, UiStyle::Classic), (2.0, UiStyle::Classic), (2.0, UiStyle::Modern)] {
+            let ico = crate::glyphs::tray_icon_px(scale) as i32;
+            // A padded 22 px app pixmap, resolved the way the taskbar hands it to the flyout.
+            let mut raw = IconRgba { w: 22, h: 22, rgba: vec![0; 22 * 22 * 4] };
+            for y in 3..19 {
+                for x in 3..19 {
+                    let o = (y * 22 + x) * 4;
+                    raw.rgba[o..o + 4].copy_from_slice(&[230, 20, 20, 255]);
+                }
+            }
+            let icon = crate::glyphs::fit_icon_content(&raw, ico as u32);
+            let mut pop = TrayOverflowPopup::new();
+            pop.slots = vec![OverflowSlot {
+                id: "sampleapp".into(),
+                bus: String::new(),
+                path: String::new(),
+                title: "Sample".into(),
+                icon: Some(icon),
+                rect: [0; 4],
+            }];
+            pop.recompute_slot_layout(scale, style);
+            let [_, _, w, h] = pop.rect;
+            let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+            pop.draw(&mut surf, &mut None, scale, ThemeMode::Dark, None, (0x00, 0x78, 0xd7), style);
+            let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+            for y in 0..h {
+                for x in 0..w {
+                    let o = ((y * w + x) * 4) as usize;
+                    let b = &surf.pixels()[o..o + 3];
+                    if b[2] > 200 && b[1] < 60 && b[0] < 60 {
+                        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+                    }
+                }
+            }
+            assert_eq!(
+                (x1 - x0, y1 - y0),
+                (ico, ico),
+                "{style:?} at {scale}x: flyout icon must be the full {ico}px tray icon size"
+            );
+            let [sx, sy, sw, sh] = pop.slots[0].rect;
+            assert_eq!((x0 - sx, y0 - sy), ((sw - ico) / 2, (sh - ico) / 2), "centred in its cell");
+            let max_box = (38.0 * scale).round() as i32;
+            assert!(w <= max_box && h <= max_box, "{style:?} at {scale}x: single-icon box {w}x{h} should be compact (<={max_box})");
+        }
+    }
+
+    #[test]
     fn test_dual_mode_floating_inset_anchor_positions() {
         // Bottom taskbar at y=2080 on 3840x2160 (200% HiDPI, scale=2.0)
         let anchor = [3600, 2080, 156, 80];
@@ -6272,7 +6741,7 @@ mod tests {
 
         let vol = VolumeFlyoutPopup::new();
         assert_eq!(vol.compute_size(1.0, UiStyle::Classic), (330, 108));
-        assert_eq!(vol.compute_size(1.0, UiStyle::Modern), (340, 130));
+        assert_eq!(vol.compute_size(1.0, UiStyle::Modern), (340, 140));
 
         let bat = BatteryFlyoutPopup::new();
         assert_eq!(bat.compute_size(1.0, UiStyle::Classic), (312, 176));
@@ -6324,6 +6793,7 @@ mod tests {
 
     #[test]
     fn test_parse_mixer_streams_and_routes() {
+        let _guard = crate::tests::LocaleTestGuard::acquire("en");
         let vol = sample_mixer(9);
         assert_eq!((vol.sinks.len(), vol.streams.len()), (3, MAX_APP_ROWS));
         let st = &vol.streams[1];
@@ -6346,10 +6816,12 @@ mod tests {
         r[1] + r[3]
     }
 
-    /// Fitts's law, bottom-up: Apps < Output switcher < Audio Center < Microphone < Master slider,
-    /// the master slider right above the taskbar speaker the pointer comes from.
+    /// Unmistakable visual hierarchy + Fitts's law, top to bottom:
+    /// Apps < Microphone (inset sub-card) < BT batteries & lock < Audio Center <
+    /// Output divider < Output header (+ open list) < Master speaker slider at the bottom.
     #[test]
     fn test_volume_flyout_bottom_up_order_apps_output_center_mic_master() {
+        let _guard = crate::tests::LocaleTestGuard::acquire("en");
         for style in [UiStyle::Classic, UiStyle::Modern] {
             for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
                 for apps in [0usize, 1, 3, 6] {
@@ -6384,16 +6856,17 @@ mod tests {
                             y = bottom(st.track_rect);
                         }
                         if apps > 0 {
-                            assert!(y < vol.sep_y && vol.sep_y < vol.header_rect[1], "{ctx}");
+                            assert!(y <= vol.sep_y, "{ctx}");
+                            y = vol.sep_y;
                         }
-                        // 2. Output switcher (+ open list, BT batteries, BT stereo lock)
-                        assert!(y < vol.header_rect[1], "{ctx}");
-                        let mut y = bottom(vol.header_rect);
-                        assert_eq!(vol.out_rows.len(), if open { 4 } else { 0 }, "{ctx}");
-                        for &(r, _) in &vol.out_rows {
-                            assert!(r[1] >= y, "{ctx}");
-                            y = bottom(r);
+                        // 2. Microphone inset sub-card (cleanly separated from Output below)
+                        if mic {
+                            assert!(y <= vol.mic_rect[1], "{ctx}");
+                            y = bottom(vol.mic_rect);
+                        } else {
+                            assert_eq!(vol.mic_rect, [0; 4], "{ctx}");
                         }
+                        // 3. BT batteries & stereo lock
                         for r in [vol.dev_bat_rect, vol.bt_lock_rect] {
                             assert_eq!(r[3] > 0, bt, "{ctx}");
                             if bt {
@@ -6401,20 +6874,24 @@ mod tests {
                                 y = bottom(r);
                             }
                         }
-                        // 3. Audio Center pill
+                        // 4. Audio Center pill + Output divider
                         assert!(y <= vol.mixer_rect[1], "{ctx}");
-                        let y = bottom(vol.mixer_rect);
-                        // 4. Microphone row
-                        let y = if mic {
-                            assert!(y <= vol.mic_rect[1], "{ctx}");
-                            bottom(vol.mic_rect)
-                        } else {
-                            assert_eq!(vol.mic_rect, [0; 4], "{ctx}");
-                            y
-                        };
-                        // 5. Master slider, at the very bottom
+                        assert!(bottom(vol.mixer_rect) <= vol.output_sep_y, "{ctx}");
+                        assert!(vol.output_sep_y < vol.header_rect[1], "{ctx}");
+                        // 5. Output header (+ open list) directly above the Master speaker slider
+                        let mut y = bottom(vol.header_rect);
+                        assert_eq!(vol.out_rows.len(), if open { 4 } else { 0 }, "{ctx}");
+                        for &(r, _) in &vol.out_rows {
+                            assert!(r[1] >= y, "{ctx}");
+                            y = bottom(r);
+                        }
+                        // 6. Master speaker slider at the bottom
                         assert!(y < vol.track_rect[1] && y < vol.mute_rect[1], "{ctx}");
                         assert!(bottom(vol.track_rect) <= h && bottom(vol.mute_rect) <= h, "{ctx}");
+                        if style.is_modern() {
+                            assert!(vol.output_card_rect[1] <= vol.header_rect[1], "{ctx}");
+                            assert!(bottom(vol.track_rect) <= bottom(vol.output_card_rect), "{ctx}");
+                        }
                         for r in [vol.header_rect, vol.mixer_rect, vol.track_rect, vol.mic_rect, vol.bt_lock_rect] {
                             assert!(r[0] >= 0 && r[0] + r[2] <= w, "{ctx}");
                         }
@@ -6424,21 +6901,20 @@ mod tests {
                         let mut bare = sample_mixer(0);
                         let (_, bh) = lay(&mut bare, scale, style);
                         assert_eq!(h - vol.track_rect[1], bh - bare.track_rect[1], "{ctx}");
-                        let mic_h = vol.middle_heights(scale, style).1;
-                        assert_eq!(h - vol.mixer_rect[1], bh - bare.mixer_rect[1] + mic_h, "{ctx}");
-                        assert!(h - bottom(vol.track_rect) <= p_of(scale, 10.0), "{ctx}");
+                        let out_h = vol.middle_heights(scale, style).0;
+                        assert_eq!(h - vol.mixer_rect[1], bh - bare.mixer_rect[1] + out_h, "{ctx}");
+                        assert!(h - bottom(vol.track_rect) <= p_of(scale, 10.0) + p_of(scale, 6.0), "{ctx}");
                     }
                 }
             }
         }
     }
 
-    /// The whole esport strip (3 apps, BT output + stereo lock, controller battery, mic) in the
-    /// new bottom-up order renders in both themes and styles at 100-200 % with every section in
-    /// its own band. `NFUA_AUDIO_ORDER_SHOTS=<folder>` saves `audio-order-{dark,light}.png`
-    /// (Modern, 2x) plus every other combination for a look by eye.
+    /// The whole esport strip (3 apps, mic sub-card, controller battery, BT lock, Output section)
+    /// renders in both themes and styles at 100-200 % with every section in its own band.
     #[test]
     fn test_volume_flyout_bottom_up_order_renders_both_themes() {
+        let _guard = crate::tests::LocaleTestGuard::acquire("en");
         for style in [UiStyle::Classic, UiStyle::Modern] {
             for mode in [ThemeMode::Dark, ThemeMode::Light] {
                 for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
@@ -6478,11 +6954,11 @@ mod tests {
                     // Bands, top to bottom, never touch each other.
                     let bands = [
                         vol.streams.last().unwrap().row_rect,
-                        vol.header_rect,
+                        vol.mic_rect,
                         vol.dev_bat_rect,
                         vol.bt_lock_rect,
                         vol.mixer_rect,
-                        vol.mic_rect,
+                        vol.header_rect,
                         vol.track_rect,
                     ];
                     for pair in bands.windows(2) {
@@ -6490,16 +6966,21 @@ mod tests {
                     }
                     // The master slider's filled part shows the accent, right above the bottom edge.
                     let t = vol.track_rect;
-                    let accent = if style.is_modern() {
-                        modern_tokens_for(mode, (0x00, 0x78, 0xd7)).accent
+                    let tok_opt = if style.is_modern() {
+                        Some(modern_tokens_for(mode, (0x00, 0x78, 0xd7)))
                     } else {
-                        popup_colors(mode, None, (0x00, 0x78, 0xd7)).accent
+                        None
                     };
+                    let accent = tok_opt.as_ref().map_or_else(
+                        || popup_colors(mode, None, (0x00, 0x78, 0xd7)).accent,
+                        |t| t.accent,
+                    );
                     assert_eq!(px(t[0] + t[2] / 4, t[1] + t[3] / 2), accent, "{ctx}");
-                    // The mic badge is drawn in the mic row, above the master slider.
+                    // The mic badge is drawn in the mic inset sub-card with refined tinted bg.
                     let b = vol.mic_badge_rect;
                     let light = mode == ThemeMode::Light;
-                    assert_eq!(px(b[0] + p_of(scale, 5.0), b[1] + b[3] / 2), mic_badge_colors(false, light).0, "{ctx}");
+                    let want = mic_badge_style(false, light, tok_opt.as_ref()).bg;
+                    assert_eq!(px(b[0] + p_of(scale, 5.0), b[1] + b[3] / 2), want, "{ctx}");
                 }
             }
         }
@@ -6685,11 +7166,12 @@ mod tests {
             assert!(h > base_h, "flyout must expand cleanly for BT lock + peripheral battery");
             assert!(vol.dev_bat_rect[3] > 0);
             assert!(vol.bt_lock_rect[3] > 0);
-            // Under the output switcher, above the Audio Center pill and the master slider.
-            assert!(bottom(vol.header_rect) <= vol.dev_bat_rect[1]);
+            // Above Audio Center and the Output header + master slider.
             assert!(bottom(vol.dev_bat_rect) <= vol.bt_lock_rect[1]);
             assert!(bottom(vol.bt_lock_rect) <= vol.mixer_rect[1]);
-            assert!(bottom(vol.mixer_rect) < vol.track_rect[1]);
+            assert!(bottom(vol.mixer_rect) <= vol.output_sep_y);
+            assert!(vol.output_sep_y < vol.header_rect[1]);
+            assert!(bottom(vol.header_rect) < vol.track_rect[1]);
 
             let (bx, by) = mid(vol.bt_lock_rect);
             assert_eq!(vol.hover_at(bx, by), VolumeHover::BtStereoLock);
@@ -6786,6 +7268,7 @@ mod tests {
 
     #[test]
     fn test_output_switcher_moves_following_streams_and_keeps_pinned_ones() {
+        let _guard = crate::tests::LocaleTestGuard::acquire("en");
         for style in [UiStyle::Classic, UiStyle::Modern] {
             for scale in [1.0, 1.25, 1.5, 2.0] {
                 let mut vol = sample_mixer(3);
@@ -6803,8 +7286,7 @@ mod tests {
                     assert!(r[1] >= y_prev && r[0] + r[2] <= w, "{ctx}");
                     y_prev = r[1] + r[3];
                 }
-                assert!(y_prev <= vol.mixer_rect[1], "the list sits above the Audio Center pill ({ctx})");
-                assert!(y_prev < vol.track_rect[1], "and above the master slider ({ctx})");
+                assert!(y_prev < vol.track_rect[1], "the list sits between Output header and master slider ({ctx})");
 
                 // The current output: nothing to switch, the list closes.
                 let (x, y) = mid(vol.out_rows[0].0);
@@ -6842,6 +7324,7 @@ mod tests {
 
     #[test]
     fn test_mic_row_layout_toggle_and_key() {
+        let _guard = crate::tests::LocaleTestGuard::acquire("en");
         for style in [UiStyle::Classic, UiStyle::Modern] {
             for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
                 for apps in [0usize, 2, 5] {
@@ -6866,13 +7349,15 @@ mod tests {
                     assert!(h > bare_h, "{ctx}");
                     let m = vol.mic_rect;
                     let b = vol.mic_badge_rect;
-                    // BT rows < Audio Center < mic < master slider.
+                    // Mic sub-card < BT rows < Audio Center < Output divider < Output header < Master slider.
+                    assert!(bottom(m) <= vol.dev_bat_rect[1], "{ctx}");
                     assert!(bottom(vol.dev_bat_rect) <= vol.bt_lock_rect[1], "{ctx}");
                     assert!(bottom(vol.bt_lock_rect) <= vol.mixer_rect[1], "{ctx}");
-                    assert!(bottom(vol.mixer_rect) <= m[1], "{ctx}");
-                    assert!(bottom(m) < vol.track_rect[1], "{ctx}");
+                    assert!(bottom(vol.mixer_rect) <= vol.output_sep_y, "{ctx}");
+                    assert!(vol.output_sep_y < vol.header_rect[1], "{ctx}");
+                    assert!(bottom(vol.header_rect) < vol.track_rect[1], "{ctx}");
                     assert!(bottom(vol.track_rect) <= h && m[0] + m[2] <= w, "{ctx}");
-                    assert!(b[0] > vol.track_rect[0] && b[0] + b[2] <= m[0] + m[2], "{ctx}");
+                    assert!(b[0] > m[0] && b[0] + b[2] <= m[0] + m[2], "{ctx}");
                     assert!(b[1] >= m[1] && b[1] + b[3] <= m[1] + m[3], "{ctx}");
 
                     let (x, y) = mid(b);
@@ -6951,6 +7436,7 @@ mod tests {
 
     #[test]
     fn test_mic_badge_and_output_list_render_in_both_themes() {
+        let _guard = crate::tests::LocaleTestGuard::acquire("en");
         for style in [UiStyle::Classic, UiStyle::Modern] {
             for mode in [ThemeMode::Dark, ThemeMode::Light] {
                 for scale in [1.0, 1.5, 2.0] {
@@ -6975,19 +7461,26 @@ mod tests {
                         let b = vol.mic_badge_rect;
                         let got = px(b[0] + p_of(scale, 5.0), b[1] + b[3] / 2);
                         let light = mode == ThemeMode::Light;
-                        let want = mic_badge_colors(muted, light).0;
+                        let tok_opt = if style.is_modern() {
+                            Some(modern_tokens_for(mode, (0x00, 0x78, 0xd7)))
+                        } else {
+                            None
+                        };
+                        let st = mic_badge_style(muted, light, tok_opt.as_ref());
                         let ctx = format!("{style:?} {mode:?} {scale} muted={muted}");
-                        assert_eq!(got, want, "{ctx}");
-                        // Badge ink reads on the badge.
-                        let (bg, fg) = mic_badge_colors(muted, light);
-                        assert!(theme::contrast_ratio_rgb(bg, fg) >= 4.0, "{ctx}");
+                        assert_eq!(got, st.bg, "{ctx}");
+                        // Badge ink and status dot read clearly on the badge.
+                        assert!(theme::contrast_ratio_rgb(st.bg, st.fg) >= 4.5, "{ctx}");
+                        assert!(theme::contrast_ratio_rgb(st.bg, st.dot) >= 3.0, "{ctx}");
+                        let dot_d = p_of(scale, 6.0).max(5);
+                        let dot_px = px(b[0] + p_of(scale, 9.0) + dot_d / 2, b[1] + b[3] / 2);
+                        assert_eq!(dot_px, st.dot, "{ctx}");
                         // The current output is marked with the accent bar.
                         let r0 = vol.out_rows[0].0;
-                        let accent = if style.is_modern() {
-                            modern_tokens_for(mode, (0x00, 0x78, 0xd7)).accent
-                        } else {
-                            popup_colors(mode, None, (0x00, 0x78, 0xd7)).accent
-                        };
+                        let accent = tok_opt.as_ref().map_or_else(
+                            || popup_colors(mode, None, (0x00, 0x78, 0xd7)).accent,
+                            |t| t.accent,
+                        );
                         let bar = px(r0[0] + p_of(scale, 7.0) + 1, r0[1] + r0[3] / 2);
                         assert_eq!(bar, accent, "{ctx}");
                     }
@@ -7007,5 +7500,50 @@ mod tests {
             assert_eq!(h, base + mic_h, "{style:?}: only the mic row is added");
             assert_eq!(vol.sep_y, 0);
         }
+    }
+
+    #[test]
+    fn test_volume_flyout_uk_i18n_renders_cleanly_at_1x_and_2x() {
+        let _guard = crate::tests::LocaleTestGuard::acquire("uk");
+        let empty = VolumeFlyoutPopup::new();
+        assert_eq!(empty.active_sink_label(), i18n::tr("Speakers (Default Output)"));
+
+        for style in [UiStyle::Classic, UiStyle::Modern] {
+            for scale in [1.0, 2.0] {
+                let mut vol = sample_mixer(2);
+                vol.mic = Some(MicState { muted: true, level: 80 });
+                vol.sinks.push(AudioSinkEntry {
+                    index: 9,
+                    name: "bluez_output.AA_BB.a2dp-sink".into(),
+                    desc: "Wireless Headphones".into(),
+                    is_default: false,
+                });
+                vol.set_device_batteries(vec![DeviceBattery {
+                    name: "Controller".into(),
+                    percent: 75,
+                    status: "Discharging".into(),
+                }]);
+                assert_eq!(vol.output_label(&vol.streams[0]), i18n::tr("Default"));
+                let (w, h) = vol.compute_size(scale, style);
+                vol.rect = [0, 0, w, h];
+                let mut surf = ShmSurface::new_offscreen(w as u32, h as u32);
+                let mut eng = TextEngine::new(None);
+                vol.draw(&mut surf, &mut eng, 70, false, scale, ThemeMode::Dark, None, (0x00, 0x78, 0xd7), style);
+                assert!(vol.mic_badge_rect[0] > vol.mic_rect[0]);
+                assert!(vol.mic_badge_rect[0] + vol.mic_badge_rect[2] <= vol.mic_rect[0] + vol.mic_rect[2]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_battery_brightness_slider_clamps_minimum_to_5_percent() {
+        let mut bat = BatteryFlyoutPopup::new();
+        bat.bright_track = [20, 100, 200, 26];
+        assert_eq!(bat.brightness_for_x(0), 5);
+        assert_eq!(bat.brightness_for_x(20), 5);
+        assert_eq!(bat.brightness_for_x(24), 5);
+        assert_eq!(bat.brightness_for_x(120), 50);
+        assert_eq!(bat.brightness_for_x(220), 100);
+        assert_eq!(bat.brightness_for_x(300), 100);
     }
 }

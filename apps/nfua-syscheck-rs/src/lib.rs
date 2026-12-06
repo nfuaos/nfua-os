@@ -4,8 +4,10 @@
 mod audio_net;
 mod checkup;
 mod eac;
+mod esports_grade;
 mod gpu_display;
 mod hw_audit;
+mod i18n;
 mod privacy;
 mod processes;
 mod safety;
@@ -49,6 +51,7 @@ System Check (`nfua-syscheck`, M-55): on-demand OS health diagnostics, hardware 
     nfua-syscheck --display-link-json      live display link, DSC & HDMI/DP cable telemetry JSON
     nfua-syscheck --eac [--json]           8-point Anti-Cheat Readiness (Kernel & Boot Security) checklist
     nfua-syscheck --eac-json               same as --eac --json
+    nfua-syscheck --esports-grade [--json] Esports Latency Grade (S+..C) 6-point low-latency audit
     nfua-syscheck --scan [--json]          run read-only diagnostics across tabs
     nfua-syscheck --watchdog [--dry-run]   run periodic background check (skips fullscreen games)
     nfua-syscheck --status | --get KEY | --set KEY=VALUE | --keys [--json]
@@ -124,6 +127,16 @@ fn run_cli(args: &[String]) -> i32 {
         return 0;
     }
 
+    if args.iter().any(|a| a == "--esports-grade") {
+        let res = esports_grade::audit_live();
+        if args.iter().any(|a| a == "--json") {
+            dump_json(&res);
+        } else {
+            println!("{}", esports_grade::text_lines(&res).join("\n"));
+        }
+        return 0;
+    }
+
     if args.iter().any(|a| a == "--full-checkup") {
         return run_checkup_cli(args);
     }
@@ -137,6 +150,7 @@ fn run_cli(args: &[String]) -> i32 {
             "processes": processes::scan(),
             "hw_audit": hw_audit::scan(),
             "eac": eac::scan(),
+            "esports_grade": esports_grade::audit_live(),
             "gpu_display": gpu_display::scan(true),
             "audio_net": audio_net::scan(false),
             "storage_mem": storage_mem::scan(false),
@@ -355,6 +369,7 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
 }
 
 fn __nfua_orig_main() -> ExitCode  {
+    crate::i18n::reload();
     let args: Vec<String> = env::args().skip(1).collect();
     let rc = run_cli(&args);
     ExitCode::from((rc & 0xff) as u8)
@@ -1024,6 +1039,8 @@ mod tests {
         assert_eq!(run_cli(&["--status".into()]), 0);
         assert_eq!(run_cli(&["--get".into(), "theme".into()]), 0);
         assert_eq!(run_cli(&["--preflight".into(), "--json".into()]), 0);
+        assert_eq!(run_cli(&["--esports-grade".into()]), 0);
+        assert_eq!(run_cli(&["--esports-grade".into(), "--json".into()]), 0);
         assert_eq!(run_cli(&["--display-link-json".into()]), 0);
         assert_eq!(run_cli(&["--quit".into()]), 0);
 

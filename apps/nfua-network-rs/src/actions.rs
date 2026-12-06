@@ -255,7 +255,7 @@ pub fn apply_profile(
 
     let (cp, why) = if active {
         if let Some(d) = dev {
-            create_checkpoint(client, &[d.path.clone()], keep_seconds, 0)?
+            create_checkpoint(client, std::slice::from_ref(&d.path), keep_seconds, 0)?
         } else {
             (None, String::new())
         }
@@ -939,7 +939,7 @@ pub fn hotspot_on(
         return Err(NmError::new("Invalid", "This computer has no Wi-Fi adapter."));
     };
     let (cp, why) = if dev.primary {
-        create_checkpoint(client, &[dev.path.clone()], keep_seconds, 0)?
+        create_checkpoint(client, std::slice::from_ref(&dev.path), keep_seconds, 0)?
     } else {
         (None, String::new())
     };
@@ -1474,6 +1474,144 @@ pub fn set_vpn_allow_lan(
     Ok(())
 }
 
+/// Sanitize a VPN profile display name for `Firewall1.SetVpnKillSwitch`.
+pub fn sanitize_kill_switch_vpn_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let ok = !trimmed.is_empty()
+        && trimmed.chars().count() <= 40
+        && !trimmed.starts_with('-')
+        && !trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\'' | '"' | '\\'));
+    if ok {
+        trimmed.to_string()
+    } else {
+        "VPN".to_string()
+    }
+}
+
+/// Validate a VPN server endpoint (`1.2.3.4`, `1.2.3.4:51820/udp`, `[2001:db8::1]:443/tcp`)
+/// before passing it to `io.github.nfuaos.Firewall1.SetVpnKillSwitch`.
+/// Rejects wildcards (`0.0.0.0`, `0.0.0.0/0`, `::`, `any`), loopback, multicast, hostnames,
+/// invalid ports, and control/injection characters.
+pub fn validate_vpn_endpoint(raw: &str) -> Result<String, NmError> {
+    let s = raw.trim();
+    if s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(NmError::new("Invalid", format!("Invalid VPN server address: {raw:?}")));
+    }
+    let (addr_port, proto) = match s.rsplit_once('/') {
+        Some((h, p))
+            if matches!(p.to_ascii_lowercase().as_str(), "tcp" | "udp" | "any") =>
+        {
+            (h, Some(p.to_ascii_lowercase()))
+        }
+        _ => (s, None),
+    };
+    let (host, port) = if let Some(rest) = addr_port.strip_prefix('[') {
+        let Some((h, tail)) = rest.split_once(']') else {
+            return Err(NmError::new("Invalid", format!("Invalid IPv6 VPN endpoint: {raw:?}")));
+        };
+        let p = if tail.is_empty() {
+            ""
+        } else if let Some(p) = tail.strip_prefix(':') {
+            p
+        } else {
+            return Err(NmError::new("Invalid", format!("Invalid IPv6 VPN endpoint: {raw:?}")));
+        };
+        (h, p)
+    } else if addr_port.matches(':').count() == 1 {
+        addr_port.split_once(':').unwrap_or((addr_port, ""))
+    } else {
+        (addr_port, "")
+    };
+
+    if !port.is_empty() {
+        let port_ok = (1..=5).contains(&port.len())
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|n| n >= 1);
+        if !port_ok {
+            return Err(NmError::new("Invalid", format!("Invalid VPN endpoint port in {raw:?}")));
+        }
+    }
+
+    let (ip_str, cidr) = host
+        .split_once('/')
+        .map(|(a, b)| (a, Some(b)))
+        .unwrap_or((host, None));
+    let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+        return Err(NmError::new(
+            "Invalid",
+            format!("VPN Kill Switch requires numeric IP server addresses, got {raw:?}"),
+        ));
+    };
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_loopback() {
+        return Err(NmError::new(
+            "Invalid",
+            format!("Disallowed VPN server address {raw:?}"),
+        ));
+    }
+    let max_prefix = if ip.is_ipv4() { 32u32 } else { 128u32 };
+    if let Some(pfx) = cidr {
+        if !port.is_empty() {
+            return Err(NmError::new("Invalid", format!("CIDR endpoint cannot specify a port: {raw:?}")));
+        }
+        let ok = (1..=3).contains(&pfx.len())
+            && pfx.bytes().all(|b| b.is_ascii_digit())
+            && pfx.parse::<u32>().is_ok_and(|n| (1..=max_prefix).contains(&n));
+        if !ok {
+            return Err(NmError::new("Invalid", format!("Invalid CIDR prefix in VPN endpoint: {raw:?}")));
+        }
+    }
+
+    let formatted_host = match (ip, port.is_empty()) {
+        (std::net::IpAddr::V6(_), false) => format!("[{ip}]:{port}"),
+        (std::net::IpAddr::V6(_), true) => match cidr {
+            Some(p) => format!("{ip}/{p}"),
+            None => ip.to_string(),
+        },
+        (std::net::IpAddr::V4(_), false) => format!("{ip}:{port}"),
+        (std::net::IpAddr::V4(_), true) => match cidr {
+            Some(p) => format!("{ip}/{p}"),
+            None => ip.to_string(),
+        },
+    };
+    Ok(match proto {
+        Some(pr) if pr != "any" => format!("{formatted_host}/{pr}"),
+        _ => formatted_host,
+    })
+}
+
+/// Build validated `(vpn_name, interfaces, endpoints)` for `SetVpnKillSwitch`.
+/// Tunnel interface allowlist NEVER accepts physical adapters (`enp5s0`, `wlan0`, `eth0`, ...)
+/// or unvalidated profile interface names.
+pub fn build_kill_switch_targets(
+    profile: Option<&ProfileSummary>,
+) -> Result<(String, Vec<String>, Vec<String>), NmError> {
+    let mut vpn_name = "VPN".to_string();
+    let mut ifaces = vec!["tun+".to_string(), "wg+".to_string()];
+    let mut endpoints: Vec<String> = Vec::new();
+    if let Some(p) = profile {
+        vpn_name = sanitize_kill_switch_vpn_name(&p.id);
+        for cand in [&p.interface, &p.device_iface] {
+            let t = cand.trim();
+            if model::is_valid_tunnel_iface(t) && !ifaces.iter().any(|x| x == t) && ifaces.len() < 8 {
+                ifaces.insert(0, t.to_string());
+            }
+        }
+        for part in p.server.split([',', ' ']) {
+            let s = part.trim();
+            if s.is_empty() {
+                continue;
+            }
+            let valid = validate_vpn_endpoint(s)?;
+            if !endpoints.contains(&valid) && endpoints.len() < 16 {
+                endpoints.push(valid);
+            }
+        }
+    }
+    Ok((vpn_name, ifaces, endpoints))
+}
+
 /// Enable or disable the VPN Kill Switch via `io.github.nfuaos.Firewall1.SetVpnKillSwitch` (gated + polkit).
 pub fn set_vpn_kill_switch(
     client: &mut NmClient,
@@ -1490,25 +1628,8 @@ pub fn set_vpn_kill_switch(
     let mut opts: HashMap<String, OwnedValue> = HashMap::new();
     let mut vpn_name = "VPN".to_string();
     if enabled {
-        let mut ifaces = vec!["tun+".to_string(), "wg+".to_string()];
-        let mut endpoints: Vec<String> = Vec::new();
-        if let Some(p) = profile {
-            if !p.id.is_empty() {
-                vpn_name = p.id.clone();
-            }
-            if !p.interface.is_empty() && !ifaces.contains(&p.interface) {
-                ifaces.insert(0, p.interface.clone());
-            }
-            if !p.device_iface.is_empty() && !ifaces.contains(&p.device_iface) {
-                ifaces.insert(0, p.device_iface.clone());
-            }
-            for part in p.server.split([',', ' ']) {
-                let s = part.trim();
-                if !s.is_empty() {
-                    endpoints.push(s.to_string());
-                }
-            }
-        }
+        let (name, ifaces, endpoints) = build_kill_switch_targets(profile)?;
+        vpn_name = name;
         opts.insert(
             "vpn_name".into(),
             OwnedValue::try_from(Value::from(vpn_name.as_str())).unwrap(),
@@ -1529,6 +1650,41 @@ pub fn set_vpn_kill_switch(
     client.call_firewall_kill_switch(FW_BUS, FW_OBJ, FW_IFACE, enabled, opts)?;
     log_change("vpn kill switch", &vpn_name, if enabled { "on" } else { "off" }, "");
     Ok(kill_switch_state(client))
+}
+
+/// Extract a 36-char UUID from `nmcli connection import` output (`Connection '...' (<uuid>) ...`).
+pub fn extract_imported_uuid(stdout: &str) -> Option<String> {
+    for seg in stdout.split('(') {
+        if let Some((cand, _)) = seg.split_once(')') {
+            let c = cand.trim();
+            if c.len() == 36
+                && c.chars()
+                    .all(|ch| ch.is_ascii_hexdigit() || ch == '-')
+                && c.split('-').count() == 5
+            {
+                return Some(c.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn list_nmcli_uuids() -> Option<Vec<String>> {
+    let out = Command::new("nmcli")
+        .args(["-t", "-f", "UUID", "connection", "show"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect(),
+    )
 }
 
 /// Detect VPN file type (`openvpn` or `wireguard`) from extension and content.
@@ -1559,14 +1715,41 @@ pub fn vpn_import_file(file: &str) -> Result<String, String> {
     if !std::path::Path::new(file).is_file() {
         return Err(format!("The file {file} was not found."));
     }
+    let before_uuids = list_nmcli_uuids();
     let vpn_type = guess_vpn_type(file);
     let out = Command::new("nmcli")
         .args(["connection", "import", "type", vpn_type, "file", file])
         .output()
         .map_err(|e| format!("Could not run nmcli: {e}"))?;
     if out.status.success() {
-        log_change("vpn import", file, "imported", vpn_type);
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let mut target_uuids: Vec<String> = extract_imported_uuid(&msg).into_iter().collect();
+        if target_uuids.is_empty() {
+            if let (Some(before), Some(after)) = (before_uuids, list_nmcli_uuids()) {
+                for u in after {
+                    if !before.contains(&u) && !target_uuids.contains(&u) {
+                        target_uuids.push(u);
+                    }
+                }
+            }
+        }
+        if target_uuids.is_empty() {
+            return Err("VPN imported, but could not identify profile UUID to disable auto-connect.".into());
+        }
+        for uuid in &target_uuids {
+            let mod_out = Command::new("nmcli")
+                .args(["connection", "modify", uuid, "connection.autoconnect", "no"])
+                .output()
+                .map_err(|e| format!("Could not disable auto-connect on imported VPN: {e}"))?;
+            if !mod_out.status.success() {
+                let err = String::from_utf8_lossy(&mod_out.stderr).trim().to_string();
+                return Err(format!(
+                    "Imported VPN {uuid}, but failed to disable auto-connect: {err}"
+                ));
+            }
+        }
+        log_change("vpn import", file, "imported (autoconnect=no)", vpn_type);
+        Ok(msg)
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         Err(if err.is_empty() {
@@ -1686,5 +1869,58 @@ mod tests {
         assert!(list[0].soft);
         assert!(!list[0].hard);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_kill_switch_allowlist_and_server_validation() {
+        let mut p = ProfileSummary {
+            id: "Work VPN".into(),
+            kind: "vpn".into(),
+            interface: "enp5s0".into(),
+            device_iface: "wlan0".into(),
+            server: "203.0.113.9:51820/udp, [2001:db8::1]:443/tcp".into(),
+            ..Default::default()
+        };
+        let (name, ifaces, eps) = build_kill_switch_targets(Some(&p)).unwrap();
+        assert_eq!(name, "Work VPN");
+        assert_eq!(ifaces, vec!["tun+", "wg+"]);
+        assert!(!ifaces.contains(&"enp5s0".to_string()));
+        assert!(!ifaces.contains(&"wlan0".to_string()));
+        assert_eq!(eps, vec!["203.0.113.9:51820/udp", "[2001:db8::1]:443/tcp"]);
+
+        // Real tunnel interface is included
+        p.interface = "wg0".into();
+        p.device_iface = "tun0".into();
+        let (_, ifaces2, _) = build_kill_switch_targets(Some(&p)).unwrap();
+        assert!(ifaces2.contains(&"wg0".to_string()));
+        assert!(ifaces2.contains(&"tun0".to_string()));
+
+        // Dangerous or unvalidated VPN server addresses must be rejected
+        for bad in [
+            "0.0.0.0",
+            "0.0.0.0/0",
+            "::",
+            "::/0",
+            "any",
+            "127.0.0.1:1194",
+            "1.2.3.4:99999",
+            "vpn.example.com",
+            "1.2.3.4;rm",
+        ] {
+            p.server = bad.into();
+            assert!(
+                build_kill_switch_targets(Some(&p)).is_err(),
+                "expected rejection for server {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_extract_imported_uuid() {
+        assert_eq!(
+            extract_imported_uuid("Connection 'office' (12345678-1234-1234-1234-123456789abc) successfully added."),
+            Some("12345678-1234-1234-1234-123456789abc".to_string())
+        );
+        assert_eq!(extract_imported_uuid("no uuid here"), None);
     }
 }

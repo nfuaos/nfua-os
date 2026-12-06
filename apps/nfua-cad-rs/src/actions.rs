@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::session::{self, Leave};
 use serde_json::{json, Value};
@@ -47,11 +48,11 @@ pub fn defaults() -> HashMap<String, Vec<String>> {
 
 pub fn done_text(act: &str) -> &'static str {
     match act {
-        "ts:taskbar" => "Restarting the taskbar\u{2026}",
-        "ts:desktop" => "Restarting the desktop\u{2026}",
-        "ts:explorer" => "Restarting File Explorer\u{2026}",
-        "ts:wm" => "Restarting the window manager\u{2026}",
-        "ts:display" => "Fixing the display\u{2026}",
+        "ts:taskbar" => i18n::tr("Restarting the taskbar\u{2026}"),
+        "ts:desktop" => i18n::tr("Restarting the desktop\u{2026}"),
+        "ts:explorer" => i18n::tr("Restarting File Explorer\u{2026}"),
+        "ts:wm" => i18n::tr("Restarting the window manager\u{2026}"),
+        "ts:display" => i18n::tr("Fixing the display\u{2026}"),
         _ => "",
     }
 }

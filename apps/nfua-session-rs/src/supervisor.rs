@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::paths;
 use serde_json::{json, Value};
 
-use crate::config::{Restart, SessionConfig};
+use crate::config::{Restart, ServiceOverride, SessionConfig};
 use crate::hotkeys::split_command;
 
 // ------------------------------------------------------------------------------ environment.d
@@ -455,6 +455,153 @@ impl Service {
     }
 }
 
+/// Essential CORE services that MUST stay running even if an autostart entry is masked.
+const ESSENTIAL_CORE: &[&str] = &[
+    "nfua-desktop",
+    "nfua-taskbar",
+    "nfua-lockscreen",
+    "nfua-power",
+    "nfua-polkit-agent",
+];
+
+pub fn is_essential_service(name: &str) -> bool {
+    name == WM || ESSENTIAL_CORE.contains(&name)
+}
+
+fn autostart_desktop_disables(path: &Path) -> Option<&'static str> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return None;
+    };
+    if !meta.file_type().is_symlink() && !meta.is_file() {
+        return None;
+    }
+    let keys = desktop_group(&fs::read_to_string(path).unwrap_or_default());
+    let truthy = |k: &str| keys.get(k).is_some_and(|v| matches!(v.as_str(), "true" | "1"));
+    if keys.is_empty() {
+        Some("empty file")
+    } else if truthy("Hidden") {
+        Some("hidden")
+    } else if keys.get("X-GNOME-Autostart-enabled").is_some_and(|v| v == "false") {
+        Some("switched off")
+    } else {
+        None
+    }
+}
+
+fn candidate_desktop_ids(service_name: &str) -> Vec<String> {
+    let mut ids = vec![format!("{service_name}.desktop")];
+    if service_name == "nfua-searchd" {
+        ids.push("nfua-search-service.desktop".to_string());
+    }
+    ids
+}
+
+fn autostart_disabled_in(
+    user_autostart: &Path,
+    service_name: &str,
+    service_bin: Option<&str>,
+) -> Option<&'static str> {
+    for id in candidate_desktop_ids(service_name) {
+        if let Some(why) = autostart_desktop_disables(&user_autostart.join(id)) {
+            return Some(why);
+        }
+    }
+    let bin = service_bin?;
+    let Ok(rd) = fs::read_dir(user_autostart) else {
+        return None;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.extension().is_some_and(|e| e == "desktop") {
+            continue;
+        }
+        let Some(why) = autostart_desktop_disables(&p) else {
+            continue;
+        };
+        let keys = desktop_group(&fs::read_to_string(&p).unwrap_or_default());
+        let exec_bin = keys
+            .get("Exec")
+            .and_then(|e| parse_exec(e, "", &p).ok())
+            .and_then(|argv| base_name(&argv));
+        if exec_bin.as_deref() == Some(bin) {
+            return Some(why);
+        }
+    }
+    None
+}
+
+fn systemd_user_unit_active(unit: &str) -> bool {
+    if paths::in_test() {
+        return env::var("NFUA_SESSION_TEST_ACTIVE_UNITS")
+            .ok()
+            .is_some_and(|v| v.split(',').any(|u| u.trim() == unit));
+    }
+    let mut cmd = Command::new("systemctl");
+    cmd.args(["--user", "show", unit, "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState", "--value"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let end = Instant::now() + Duration::from_millis(500);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                if !st.success() {
+                    return false;
+                }
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = io::Read::read_to_string(&mut stdout, &mut out);
+                }
+                let lines: Vec<&str> = out.lines().map(str::trim).collect();
+                let load = lines.first().copied().unwrap_or("");
+                let active = lines.get(1).copied().unwrap_or("");
+                let unit_file = lines.get(2).copied().unwrap_or("");
+                return load == "loaded"
+                    && (matches!(active, "active" | "activating" | "reloading")
+                        || unit_file.starts_with("enabled"));
+            }
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Skip non-essential optional services disabled via `~/.config/autostart/*.desktop`
+/// (e.g. `nfua-startup --profile apply low-ram`) or already managed by systemd user units
+/// (specifically avoiding `nfua-searchd` / `nfua-search.service` double-spawn race).
+pub fn apply_optional_service_skips(
+    services: &mut [Service],
+    overrides: &[ServiceOverride],
+    user_autostart: &Path,
+    unit_active: &dyn Fn(&str) -> bool,
+) {
+    for s in services {
+        if is_essential_service(&s.name) || s.state != State::Waiting {
+            continue;
+        }
+        if overrides.iter().any(|o| o.name == s.name && o.enabled) {
+            continue;
+        }
+        if s.name == "nfua-searchd" && unit_active("nfua-search.service") {
+            s.state = State::Stopped;
+            s.last_exit = Some("systemd nfua-search.service active".into());
+            continue;
+        }
+        let bin = base_name(&s.argv);
+        if let Some(why) = autostart_disabled_in(user_autostart, &s.name, bin.as_deref()) {
+            s.state = State::Stopped;
+            s.last_exit = Some(format!("autostart {why}"));
+        }
+    }
+}
+
 /// The ordered service list for these settings. Not installed services are kept as `Missing`.
 pub fn build_services(cfg: &SessionConfig, dirs: &[PathBuf]) -> Vec<Service> {
     let wm_argv = match cfg.text("window_manager").trim() {
@@ -617,6 +764,13 @@ impl Supervisor {
     /// Load services and autostart entries and start the window manager.
     pub fn start(&mut self, cfg: &SessionConfig, desktops: &[String], now: Instant) {
         self.services = build_services(cfg, &self.dirs);
+        let user_autostart = paths::xdg_base(paths::XdgKind::Config).join("autostart");
+        apply_optional_service_skips(
+            &mut self.services,
+            &cfg.services,
+            &user_autostart,
+            &systemd_user_unit_active,
+        );
         if cfg.flag("autostart") {
             self.autostart = scan_autostart(&autostart_dirs(), desktops, &self.dirs);
             // The shell's own services have autostart files for other sessions, too.
@@ -1138,5 +1292,71 @@ mod tests {
         let now = Instant::now();
         sup.phase = Phase::WaitWm(now - Duration::from_secs(1));
         assert_eq!(sup.next_deadline(now), Some(now));
+    }
+
+    #[test]
+    fn optional_core_services_respect_hidden_autostart_while_essentials_stay() {
+        let t = Tmp::new("hidden-core");
+        let bins = vec![t.0.join("bin")];
+        for (srv, _) in CORE {
+            t.program(srv);
+        }
+        t.program("nfua-wm");
+        let auto = t.0.join("autostart");
+        for masked in [
+            "nfua-cad.desktop",
+            "nfua-osd.desktop",
+            "nfua-startmenu.desktop",
+            "nfua-search-service.desktop",
+            // Attempting to mask essential services MUST be ignored.
+            "nfua-lockscreen.desktop",
+            "nfua-power.desktop",
+            "nfua-taskbar.desktop",
+            "nfua-desktop.desktop",
+            "nfua-polkit-agent.desktop",
+        ] {
+            t.file(&format!("autostart/{masked}"), "[Desktop Entry]\nHidden=true\n");
+        }
+        let mut list = build_services(&cfg(json!({})), &bins);
+        apply_optional_service_skips(&mut list, &[], &auto, &|_| false);
+
+        let state_of = |name: &str| list.iter().find(|s| s.name == name).unwrap().state;
+        assert_eq!(state_of("nfua-cad"), State::Stopped);
+        assert_eq!(state_of("nfua-osd"), State::Stopped);
+        assert_eq!(state_of("nfua-startmenu"), State::Stopped);
+        assert_eq!(state_of("nfua-searchd"), State::Stopped);
+        assert_eq!(state_of("nfua-clipboard"), State::Waiting);
+
+        for essential in [
+            WM,
+            "nfua-desktop",
+            "nfua-taskbar",
+            "nfua-power",
+            "nfua-lockscreen",
+            "nfua-polkit-agent",
+        ] {
+            assert_eq!(state_of(essential), State::Waiting, "{essential} must stay active");
+        }
+    }
+
+    #[test]
+    fn nfua_searchd_skips_when_systemd_unit_is_active() {
+        let t = Tmp::new("searchd-unit");
+        let bins = vec![t.0.join("bin")];
+        t.program("nfua-wm");
+        t.program("nfua-searchd");
+        t.program("nfua-taskbar");
+        let mut list = build_services(&cfg(json!({})), &bins);
+        apply_optional_service_skips(&mut list, &[], &t.0.join("empty-auto"), &|u| {
+            u == "nfua-search.service"
+        });
+        assert_eq!(
+            list.iter().find(|s| s.name == "nfua-searchd").unwrap().state,
+            State::Stopped
+        );
+        assert_eq!(
+            list.iter().find(|s| s.name == "nfua-taskbar").unwrap().state,
+            State::Waiting
+        );
     }
 }

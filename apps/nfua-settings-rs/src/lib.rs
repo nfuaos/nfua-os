@@ -1,7 +1,8 @@
 //! `nfua-settings-rs`: 1:1 pixel-perfect & behavior-perfect native Rust NFUA Settings Hub
-//! + Classic Control Panel > System (`--classic-system` / `--system`) with NFUA Performance
+//! and Classic Control Panel > System (`--classic-system` / `--system`) with NFUA Performance
 //! Index ELO Card, Live Wallpapers, and zero-stall async native dpkg/apt Update & Security.
 
+mod a11y_page;
 mod accessx;
 mod adv_display;
 mod assets;
@@ -14,6 +15,9 @@ mod dropdown;
 mod framepace;
 mod gpu_clocks;
 mod gpu_tuning;
+mod l10n;
+pub mod lang_picker;
+pub mod mixed_hz;
 pub mod mouseprops;
 mod render;
 mod render_live;
@@ -35,7 +39,7 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::cli::{self, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config::{self, FileSig};
-use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::dialogs;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::modern_ui::ModernPaletteId;
@@ -174,6 +178,7 @@ struct AsyncData {
     adv_display: Option<AdvancedDisplayInfo>,
     adv_display_started: bool,
     adv_display_loading: bool,
+    mixed_hz_sync_status: Option<mixed_hz::ActiveSyncStatus>,
     brightness: Option<sys_backends::BrightnessState>,
     brightness_started: bool,
     gpu_power: Option<sys_backends::GpuPowerLimitState>,
@@ -268,6 +273,7 @@ struct AppState {
     armed_hit: Option<String>,
     dragging_scrollbar: Option<i32>,
     dragging_sidebar_scrollbar: Option<i32>,
+    dragging_lang_scrollbar: Option<i32>,
     focused_text_key: Option<String>,
     focused_text_buf: String,
     /// Ctrl+A in a text field: the next typed character replaces the whole value.
@@ -302,6 +308,20 @@ struct AppState {
     dd_ui: dropdown::DropdownUi,
     /// Text engine built for the current font roles, drawing the Fonts page previews.
     font_preview: render::FontPreviewCell,
+    /// Display page: "Pin GPU sync to fastest display" toggle state.
+    mixed_hz_pin_enabled: bool,
+    /// Language page: live search query for the 50-language picker.
+    lang_query: String,
+    /// Language page: selected BCP-47 locale tag awaiting Apply.
+    lang_draft: Option<String>,
+    /// Language page: first visible row index in the 50-language picker list.
+    lang_scroll: usize,
+    /// Currently active NFUA OS BCP-47 locale code.
+    active_locale: String,
+    /// Accessibility & Color Filters live config (`~/.config/nfua/shell/a11y.json`).
+    a11y_cfg: nfua_common_rs::a11y::A11yConfig,
+    /// Whether the optional `orca` screen-reader binary is installed on `PATH`.
+    a11y_orca_installed: bool,
 }
 
 impl AppState {
@@ -345,12 +365,24 @@ impl AppState {
         } else {
             Vec::new()
         };
+        let initial_sync_status = if matches!(mode, ViewMode::Page("display" | "advanced-display")) {
+            Some(mixed_hz::report_x11_sync_target(
+                conn,
+                root,
+                &mixed_hz::default_config_dir(),
+            ))
+        } else {
+            None
+        };
         let page_items = match mode {
             ViewMode::Page(pid) => catalog::build_page_items(pid, &hw),
             _ => Vec::new(),
         };
 
-        let async_data = Arc::new(Mutex::new(AsyncData::default()));
+        let async_data = Arc::new(Mutex::new(AsyncData {
+            mixed_hz_sync_status: initial_sync_status,
+            ..Default::default()
+        }));
 
         let st = Self {
             mode,
@@ -385,6 +417,7 @@ impl AppState {
             armed_hit: None,
             dragging_scrollbar: None,
             dragging_sidebar_scrollbar: None,
+            dragging_lang_scrollbar: None,
             focused_text_key: None,
             focused_text_buf: String::new(),
             focused_text_all: false,
@@ -410,6 +443,13 @@ impl AppState {
             wake_w,
             dd_ui: dropdown::DropdownUi::default(),
             font_preview: Default::default(),
+            mixed_hz_pin_enabled: mixed_hz::read_pin_fastest_enabled(&mixed_hz::default_config_dir()),
+            lang_query: String::new(),
+            lang_draft: None,
+            lang_scroll: 0,
+            active_locale: lang_picker::active_locale(),
+            a11y_cfg: a11y_page::load_config(),
+            a11y_orca_installed: a11y_page::is_orca_installed(),
         };
         st.ensure_async_for_mode(mode);
         st
@@ -488,9 +528,15 @@ impl AppState {
                     let ad2 = Arc::clone(&ad);
                     std::thread::spawn(move || {
                         let info = AdvancedDisplayInfo::collect();
+                        let outs = mixed_hz::from_display_outputs(&info.outputs);
+                        let cfg_dir = mixed_hz::default_config_dir();
+                        let pin_on = mixed_hz::read_pin_fastest_enabled(&cfg_dir);
+                        let _ = mixed_hz::persist_sync_dropin_at(&cfg_dir, &outs, pin_on);
+                        let sync_status = mixed_hz::describe_display_sync_line(&outs, &cfg_dir);
                         if let Ok(mut guard) = ad2.lock() {
                             guard.adv_display = Some(info);
                             guard.adv_display_loading = false;
+                            guard.mixed_hz_sync_status = Some(sync_status);
                         }
                         wake_fd(wake_w);
                     });
@@ -770,6 +816,15 @@ impl AppState {
         self.search_all = false;
         self.focused_text_all = false;
         self.status_banner.clear();
+        self.lang_query.clear();
+        self.lang_draft = None;
+        self.lang_scroll = 0;
+        self.dragging_lang_scrollbar = None;
+        self.mixed_hz_pin_enabled =
+            mixed_hz::read_pin_fastest_enabled(&mixed_hz::default_config_dir());
+        self.active_locale = lang_picker::active_locale();
+        self.a11y_cfg = a11y_page::load_config();
+        self.a11y_orca_installed = a11y_page::is_orca_installed();
         if next != ViewMode::Home {
             self.ensure_hw();
         }
@@ -806,8 +861,28 @@ impl AppState {
         self.icon_style = backends::own_read_str("icon_style", "line");
         self.home_layout = backends::own_read_str("home_layout", "stacked");
         self.show_details = backends::own_read_bool("show_details", false);
+        self.mixed_hz_pin_enabled =
+            mixed_hz::read_pin_fastest_enabled(&mixed_hz::default_config_dir());
+        nfua_common_rs::i18n::reload_active_locale();
+        self.active_locale = lang_picker::active_locale();
+        self.a11y_cfg = a11y_page::load_config();
+        self.a11y_orca_installed = a11y_page::is_orca_installed();
         if self.mode == ViewMode::ClassicSystem {
             self.bench = sysdata::load_bench_elo();
+        }
+        if matches!(
+            self.mode,
+            ViewMode::Page("language" | "keyboard-layouts" | "region" | "region-formats" | "dateandtime")
+        ) && self
+            .async_data
+            .lock()
+            .ok()
+            .is_some_and(|g| g.timelang_started)
+        {
+            self.refresh_live_async("timelang");
+        }
+        if !self.search_text.is_empty() {
+            self.update_search();
         }
         self.rebuild_page_items();
     }
@@ -1090,9 +1165,15 @@ impl AppState {
         let wake_w = self.wake_w;
         std::thread::spawn(move || {
             let info = AdvancedDisplayInfo::collect();
+            let outs = mixed_hz::from_display_outputs(&info.outputs);
+            let cfg_dir = mixed_hz::default_config_dir();
+            let pin_on = mixed_hz::read_pin_fastest_enabled(&cfg_dir);
+            let _ = mixed_hz::persist_sync_dropin_at(&cfg_dir, &outs, pin_on);
+            let sync_status = mixed_hz::describe_display_sync_line(&outs, &cfg_dir);
             if let Ok(mut g) = ad.lock() {
                 g.adv_display = Some(info);
                 g.adv_display_loading = false;
+                g.mixed_hz_sync_status = Some(sync_status);
             }
             wake_fd(wake_w);
         });
@@ -1100,7 +1181,7 @@ impl AppState {
 
     fn update_search(&mut self) {
         self.ensure_hw();
-        self.search_hits = catalog::search_catalog(&self.search_text, &self.hw, 10);
+        self.search_hits = catalog::search_catalog_in(&self.active_locale, &self.search_text, &self.hw, 10);
         self.search_sel = 0;
     }
 
@@ -1191,10 +1272,11 @@ pub fn watched_paths_for_view(mode: ViewMode, page_items: &[PageItem]) -> Vec<Pa
         }
     };
 
-    // Always watch shell-wide theme, font smoothing, and Settings' own config
+    // Always watch shell-wide theme, font smoothing, active locale, and Settings' own config
     push(theme::theme_file());
     push(theme::fonts_file());
     push(theme::font_roles_file());
+    push(nfua_common_rs::i18n::locale_file());
     push(backends::own_cfg_path());
 
     // Every SettingBinding on the active page
@@ -1211,6 +1293,16 @@ pub fn watched_paths_for_view(mode: ViewMode, page_items: &[PageItem]) -> Vec<Pa
 
     // Custom widgets that read config files directly without a SettingBinding
     match mode {
+        ViewMode::Page("display") => {
+            let cfg_dir = mixed_hz::default_config_dir();
+            push(mixed_hz::sync_prefs_path(&cfg_dir));
+            push(mixed_hz::dropin_path(&cfg_dir));
+        }
+        ViewMode::Page("language") => {
+            push(nfua_common_rs::i18n::locale_file());
+            push(sys_backends::keyboard_json_path());
+            push(paths::shell_file("region.json"));
+        }
         ViewMode::Page("background") => {
             push(sysdata::desktop_cfg_path());
         }
@@ -1220,6 +1312,9 @@ pub fn watched_paths_for_view(mode: ViewMode, page_items: &[PageItem]) -> Vec<Pa
         ViewMode::Page("colours") => {
             push(sysdata::taskbar_cfg_path());
             push(backends::frames_cfg_path());
+        }
+        ViewMode::Page("a11y-vision") => {
+            push(a11y_page::a11y_config_path());
         }
         ViewMode::ClassicSystem => {
             push(
@@ -1405,7 +1500,7 @@ fn save_surface_png(surf: &ShmSurface, path: &Path) -> Result<(), String> {
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
     let src = surf.pixels();
     let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-    for (s, d) in src.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+    for (s, d) in src.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -1440,6 +1535,17 @@ fn paint_state(
         // Every monitor has its own scale then.
         st.page_items.retain(|i| i.key != "display.scale");
     }
+    let loc = l10n::view_locale(&st.active_locale);
+    let banner_tr = l10n::translate_backend_message(loc, &st.status_banner);
+    let adv_msg_tr = l10n::translate_backend_message(loc, &st.adv_mode_msg);
+    let gpu_res_tr = snap
+        .gpu_clk_result
+        .as_ref()
+        .map(|(ok, m)| (*ok, l10n::translate_backend_message(loc, m).into_owned()));
+    let cpu_res_tr = snap
+        .cpu_result
+        .as_ref()
+        .map(|(ok, m)| (*ok, l10n::translate_backend_message(loc, m).into_owned()));
     let view = RenderView {
         mode: st.mode,
         shell_light: st.shell_light,
@@ -1465,7 +1571,7 @@ fn paint_state(
         open_expanders: &st.open_expanders,
         show_update_history: st.show_update_history,
         show_font_details: st.show_font_details,
-        status_banner: &st.status_banner,
+        status_banner: banner_tr.as_ref(),
         open_dropdown: st.open_dropdown.as_ref(),
         dropdown_scroll: st.dd_ui.scroll,
         dropdown_query: &st.dd_ui.query,
@@ -1483,7 +1589,7 @@ fn paint_state(
         adv_sel_output: st.adv_sel_output.as_deref(),
         adv_sel_res: st.adv_sel_res,
         adv_sel_rate: st.adv_sel_rate,
-        adv_mode_msg: &st.adv_mode_msg,
+        adv_mode_msg: adv_msg_tr.as_ref(),
         adv_sel_scales: &st.adv_sel_scales,
         monitors: if per_monitor { &monitors } else { &[] },
         display_secs: st.display_pending.as_ref().map(|_| st.display_secs),
@@ -1498,13 +1604,13 @@ fn paint_state(
         gpu_clocks: snap.gpu_clocks.as_ref(),
         gpu_clk_draft: st.gpu_clk_draft,
         gpu_clk_busy: snap.gpu_clk_busy,
-        gpu_clk_result: snap.gpu_clk_result.as_ref(),
+        gpu_clk_result: gpu_res_tr.as_ref(),
         gpu_tuning: snap.gpu_tuning.as_ref(),
         gpu_sel: st.gpu_sel,
         cpu_clocks: snap.cpu_clocks.as_ref(),
         cpu_draft: st.cpu_draft.as_ref(),
         cpu_busy: snap.cpu_busy,
-        cpu_result: snap.cpu_result.as_ref(),
+        cpu_result: cpu_res_tr.as_ref(),
         sound_state: snap.sound_state.as_ref(),
         vfx_state: snap.vfx_state.as_ref(),
         a11y_kb_state: snap.a11y_kb_state.as_ref(),
@@ -1526,6 +1632,14 @@ fn paint_state(
         usb_topology: snap.usb_topology.as_ref(),
         font_lists: snap.font_lists.as_ref(),
         font_preview: Some(&st.font_preview),
+        mixed_hz_pin_enabled: st.mixed_hz_pin_enabled,
+        mixed_hz_sync_status: snap.mixed_hz_sync_status.as_ref(),
+        lang_query: &st.lang_query,
+        lang_draft: st.lang_draft.as_deref(),
+        lang_scroll: st.lang_scroll,
+        active_locale: &st.active_locale,
+        a11y_cfg: st.a11y_cfg.clone(),
+        a11y_orca_installed: st.a11y_orca_installed,
         page_items: &st.page_items,
     };
     let layout = render::render_frame(surf, text, assets, &view, scale);
@@ -1590,6 +1704,10 @@ fn commit_focused_text(st: &mut AppState) {
         return;
     };
     st.focused_text_all = false;
+    if key == "lang_search" {
+        st.lang_query = st.focused_text_buf.clone();
+        return;
+    }
     let mut banner = None;
     let mut manual_coords = false;
     for item in &st.page_items {
@@ -1771,6 +1889,23 @@ fn apply_slider_at(st: &mut AppState, layout: &FrameLayout, key: &str, px: i32) 
             }
             return;
         }
+        "live_a11y_cv_strength" => {
+            let next = stepped.clamp(0, 100) as u8;
+            if st.a11y_cfg.color_vision_strength != next {
+                st.a11y_cfg.color_vision_strength = next;
+                persist_a11y_update(st, format!("Color filter strength set to {next}%."));
+            }
+            return;
+        }
+        "live_a11y_speech_rate" => {
+            let next = stepped.clamp(-100, 100) as i32;
+            if st.a11y_cfg.speech_rate != next {
+                st.a11y_cfg.speech_rate = next;
+                let lbl = a11y_page::format_speech_rate(next);
+                persist_a11y_update(st, format!("Speech rate set to {lbl}."));
+            }
+            return;
+        }
         _ => {}
     }
     for item in &st.page_items {
@@ -1852,6 +1987,23 @@ fn handle_click(
     }
 
     if id == "search" {
+        return true;
+    }
+    if id == "lang_search" {
+        st.focused_text_key = Some("lang_search".into());
+        st.focused_text_buf = st.lang_query.clone();
+        st.focused_text_all = false;
+        return true;
+    }
+    if id == "lang_sb" {
+        if let Some(lsb) = layout.lang_scrollbar {
+            if let Some((grab, jumped)) = lsb.on_press(mx, my) {
+                if let Some(ns) = jumped {
+                    st.lang_scroll = ns.clamp(0, lsb.max_scroll) as usize;
+                }
+                st.dragging_lang_scrollbar = Some(grab);
+            }
+        }
         return true;
     }
     if id == "toast:dismiss" {
@@ -1945,15 +2097,16 @@ fn handle_click(
             } else {
                 "dark"
             };
+            let loc = st.active_locale.as_str();
             st.open_dropdown = Some(OpenDropdown {
                 key: "colour_mode".into(),
                 x: h.x,
                 y: h.y + h.h,
                 w: h.w,
                 options: vec![
-                    ("light".into(), "Light".into()),
-                    ("dark".into(), "Dark".into()),
-                    ("custom".into(), "Custom".into()),
+                    ("light".into(), l10n::tr_for(loc, "Light").into()),
+                    ("dark".into(), l10n::tr_for(loc, "Dark").into()),
+                    ("custom".into(), l10n::tr_for(loc, "Custom").into()),
                 ],
                 current: cur.into(),
             });
@@ -2022,16 +2175,18 @@ fn handle_click(
                         .or_else(|| out.current.as_ref().map(|c| (c.w, c.h)))
                         .or_else(|| res_list.first().copied());
                     if key == "advdisp_res" {
+                        let loc = st.active_locale.as_str();
                         let best = res_list.first().copied();
                         let options: Vec<(String, String)> = res_list
                             .iter()
                             .map(|&(rw, rh)| {
                                 let k = format!("{rw}x{rh}");
-                                let lbl = if Some((rw, rh)) == best {
-                                    format!("{rw} × {rh} (Recommended)")
-                                } else {
-                                    format!("{rw} × {rh}")
-                                };
+                                let lbl = l10n::format_resolution_label(
+                                    loc,
+                                    rw,
+                                    rh,
+                                    Some((rw, rh)) == best,
+                                );
                                 (k, lbl)
                             })
                             .collect();
@@ -2050,6 +2205,7 @@ fn handle_click(
                     }
                     if key == "advdisp_rate" {
                         if let Some((rw, rh)) = cur_res {
+                            let loc = st.active_locale.as_str();
                             let rates = out.offered_rates(rw, rh, exact);
                             let cur_rate = st
                                 .adv_sel_rate
@@ -2066,7 +2222,15 @@ fn handle_click(
                                 .or_else(|| rates.first().copied());
                             let options: Vec<(String, String)> = rates
                                 .iter()
-                                .map(|&r| (format!("{r:.2}"), adv_display::format_rate(r)))
+                                .map(|&r| {
+                                    let rs = adv_display::format_rate(r);
+                                    let lbl = if l10n::is_uk(loc) {
+                                        rs.replace(" Hz", " Гц")
+                                    } else {
+                                        rs
+                                    };
+                                    (format!("{r:.2}"), lbl)
+                                })
                                 .collect();
                             let cur_k = cur_rate.map(|r| format!("{r:.2}")).unwrap_or_default();
                             st.open_dropdown = Some(OpenDropdown {
@@ -2090,12 +2254,17 @@ fn handle_click(
         for item in &st.page_items {
             if item.key == key {
                 if let ItemKind::Choice { options, binding } = &item.kind {
+                    let loc = st.active_locale.as_str();
+                    let tr_opts: Vec<(String, String)> = options
+                        .iter()
+                        .map(|(v, lbl)| (v.clone(), l10n::tr_choice_label(loc, lbl).into_owned()))
+                        .collect();
                     st.open_dropdown = Some(OpenDropdown {
                         key: key.to_string(),
                         x: h.x,
                         y: h.y + h.h,
                         w: h.w,
-                        options: options.clone(),
+                        options: tr_opts,
                         current: binding.read_choice_str(options),
                     });
                     return true;
@@ -2170,12 +2339,6 @@ fn handle_click(
         st.status_banner = format!("Live Wallpaper set to {wp}");
         return true;
     }
-    if let Some(fps_s) = id.strip_prefix("livefps:") {
-        if let Ok(fps) = fps_s.parse::<i64>() {
-            let _ = backends::write_dotted(&sysdata::desktop_cfg_path(), "wallpaper.live_fps", json!(fps));
-        }
-        return true;
-    }
     if id == "livewp_pause_cov" {
         let p = sysdata::desktop_cfg_path();
         let cur = backends::read_dotted(&p, "wallpaper.pause_on_covered")
@@ -2243,9 +2406,13 @@ fn handle_click(
                 } else {
                     format!("Link status: {} — {}", info.link.badge, info.link.summary)
                 };
+                let outs = mixed_hz::from_display_outputs(&info.outputs);
+                let sync_status =
+                    mixed_hz::describe_display_sync_line(&outs, &mixed_hz::default_config_dir());
                 if let Ok(mut g) = st.async_data.lock() {
                     g.adv_display = Some(info);
                     g.adv_display_loading = false;
+                    g.mixed_hz_sync_status = Some(sync_status);
                 }
                 st.adv_mode_msg = banner.clone();
                 st.status_banner = banner;
@@ -2905,13 +3072,7 @@ fn handle_live_dd_pick(st: &mut AppState, key: &str, val: &str) -> bool {
             true
         }
         "live_lang_display" => {
-            match sys_backends::set_display_language(val) {
-                Ok(msg) => {
-                    st.status_banner = msg;
-                    st.refresh_live_async("timelang");
-                }
-                Err(e) => st.status_banner = e,
-            }
+            apply_locale_live(st, val);
             true
         }
         "live_xkb_layouts" => {
@@ -2968,13 +3129,17 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
         current,
     };
     let snap = st.async_data.lock().map(|g| g.clone()).unwrap_or_default();
+    let loc = st.active_locale.as_str();
     match key {
         "font_ui" | "font_mono" => {
             let role = if key == "font_ui" { backends::FontRoleKey::Ui } else { backends::FontRoleKey::Mono };
             let cur = backends::read_font_role(role);
             let lists = snap.font_lists.unwrap_or_default();
             st.open_dropdown = Some(mk_dd(
-                backends::font_dropdown_options(lists.list(role), cur.as_deref()),
+                l10n::tr_font_dropdown_options(
+                    loc,
+                    backends::font_dropdown_options(lists.list(role), cur.as_deref()),
+                ),
                 cur.unwrap_or_default(),
             ));
             true
@@ -2987,9 +3152,9 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .unwrap_or_else(|| "0".into());
             st.open_dropdown = Some(mk_dd(
                 vec![
-                    ("0".into(), "RGB".into()),
-                    ("2".into(), "YCbCr 4:4:4".into()),
-                    ("1".into(), "YCbCr 4:2:2".into()),
+                    ("0".into(), l10n::tr_for(loc, "RGB").into()),
+                    ("2".into(), l10n::tr_for(loc, "YCbCr 4:4:4").into()),
+                    ("1".into(), l10n::tr_for(loc, "YCbCr 4:2:2").into()),
                 ],
                 cur,
             ));
@@ -3003,8 +3168,8 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .unwrap_or_else(|| "0".into());
             st.open_dropdown = Some(mk_dd(
                 vec![
-                    ("0".into(), "Full (0–255)".into()),
-                    ("1".into(), "Limited (16–235)".into()),
+                    ("0".into(), l10n::tr_for(loc, "Full (0–255)").into()),
+                    ("1".into(), l10n::tr_for(loc, "Limited (16–235)").into()),
                 ],
                 cur,
             ));
@@ -3015,19 +3180,19 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 if info.nvidia_active && info.has_nvidia_settings {
                     st.open_dropdown = Some(mk_dd(
                         vec![
-                            ("0".into(), "Auto".into()),
-                            ("1".into(), "6-bit".into()),
-                            ("2".into(), "8-bit".into()),
-                            ("3".into(), "10-bit".into()),
+                            ("0".into(), l10n::tr_for(loc, "Auto").into()),
+                            ("1".into(), l10n::tr_for(loc, "6-bit").into()),
+                            ("2".into(), l10n::tr_for(loc, "8-bit").into()),
+                            ("3".into(), l10n::tr_for(loc, "10-bit").into()),
                         ],
                         info.link.dither_depth_code.clone(),
                     ));
                 } else {
                     st.open_dropdown = Some(mk_dd(
                         vec![
-                            ("8".into(), "8-bit".into()),
-                            ("10".into(), "10-bit".into()),
-                            ("12".into(), "12-bit".into()),
+                            ("8".into(), l10n::tr_choice_label(loc, "8-bit").into_owned()),
+                            ("10".into(), l10n::tr_choice_label(loc, "10-bit").into_owned()),
+                            ("12".into(), l10n::tr_choice_label(loc, "12-bit").into_owned()),
                         ],
                         info.link.max_bpc_prop.unwrap_or(8).to_string(),
                     ));
@@ -3042,7 +3207,10 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 "left"
             };
             st.open_dropdown = Some(mk_dd(
-                vec![("left".into(), "Left".into()), ("right".into(), "Right".into())],
+                vec![
+                    ("left".into(), l10n::tr_for(loc, "Left").into()),
+                    ("right".into(), l10n::tr_for(loc, "Right").into()),
+                ],
                 cur.into(),
             ));
             true
@@ -3089,8 +3257,8 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .unwrap_or_else(|| "daily".into());
             st.open_dropdown = Some(mk_dd(
                 vec![
-                    ("daily".into(), "Every day".into()),
-                    ("weekly".into(), "Once a week".into()),
+                    ("daily".into(), l10n::tr_for(loc, "Every day").into()),
+                    ("weekly".into(), l10n::tr_for(loc, "Once a week").into()),
                 ],
                 cur,
             ));
@@ -3104,13 +3272,13 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .unwrap_or_else(|| "0".into());
             st.open_dropdown = Some(mk_dd(
                 vec![
-                    ("0".into(), "Monday".into()),
-                    ("1".into(), "Tuesday".into()),
-                    ("2".into(), "Wednesday".into()),
-                    ("3".into(), "Thursday".into()),
-                    ("4".into(), "Friday".into()),
-                    ("5".into(), "Saturday".into()),
-                    ("6".into(), "Sunday".into()),
+                    ("0".into(), l10n::tr_for(loc, "Monday").into()),
+                    ("1".into(), l10n::tr_for(loc, "Tuesday").into()),
+                    ("2".into(), l10n::tr_for(loc, "Wednesday").into()),
+                    ("3".into(), l10n::tr_for(loc, "Thursday").into()),
+                    ("4".into(), l10n::tr_for(loc, "Friday").into()),
+                    ("5".into(), l10n::tr_for(loc, "Saturday").into()),
+                    ("6".into(), l10n::tr_for(loc, "Sunday").into()),
                 ],
                 cur,
             ));
@@ -3140,8 +3308,8 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .unwrap_or_else(|| "security".into());
             st.open_dropdown = Some(mk_dd(
                 vec![
-                    ("security".into(), "Security updates only".into()),
-                    ("all".into(), "All updates".into()),
+                    ("security".into(), l10n::tr_for(loc, "Security updates only").into()),
+                    ("all".into(), l10n::tr_for(loc, "All updates").into()),
                 ],
                 cur,
             ));
@@ -3155,8 +3323,8 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .unwrap_or_else(|| "notify".into());
             st.open_dropdown = Some(mk_dd(
                 vec![
-                    ("notify".into(), "Check and tell me".into()),
-                    ("install".into(), "Check and install".into()),
+                    ("notify".into(), l10n::tr_for(loc, "Check and tell me").into()),
+                    ("install".into(), l10n::tr_for(loc, "Check and install").into()),
                 ],
                 cur,
             ));
@@ -3169,9 +3337,9 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                     .iter()
                     .map(|&p| {
                         let lbl = if p == 100 {
-                            "100% (no limit)".to_string()
+                            l10n::tr_for(loc, "100% (no limit)").to_string()
                         } else if p == 80 {
-                            "80% (recommended)".to_string()
+                            l10n::tr_for(loc, "80% (recommended)").to_string()
                         } else {
                             format!("{p}%")
                         };
@@ -3197,7 +3365,12 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
         }
         "live_cursor_size" => {
             if let Some(cp) = snap.cursor_pick.as_ref() {
-                st.open_dropdown = Some(mk_dd(cp.size_options(), cp.size.to_string()));
+                let opts = cp
+                    .sizes
+                    .iter()
+                    .map(|s| (s.to_string(), l10n::tr_cursor_size_label(loc, *s)))
+                    .collect();
+                st.open_dropdown = Some(mk_dd(opts, cp.size.to_string()));
             }
             true
         }
@@ -3209,9 +3382,9 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .unwrap_or_else(|| "system".into());
             st.open_dropdown = Some(mk_dd(
                 vec![
-                    ("system".into(), "Follow regional format".into()),
-                    ("24".into(), "24-hour".into()),
-                    ("12".into(), "12-hour (AM / PM)".into()),
+                    ("system".into(), l10n::tr_for(loc, "Follow regional format").into()),
+                    ("24".into(), l10n::tr_for(loc, "24-hour").into()),
+                    ("12".into(), l10n::tr_for(loc, "12-hour (AM / PM)").into()),
                 ],
                 cur,
             ));
@@ -3225,10 +3398,10 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .unwrap_or_else(|| "system".into());
             st.open_dropdown = Some(mk_dd(
                 vec![
-                    ("system".into(), "Follow regional format".into()),
-                    ("monday".into(), "Monday".into()),
-                    ("sunday".into(), "Sunday".into()),
-                    ("saturday".into(), "Saturday".into()),
+                    ("system".into(), l10n::tr_for(loc, "Follow regional format").into()),
+                    ("monday".into(), l10n::tr_for(loc, "Monday").into()),
+                    ("sunday".into(), l10n::tr_for(loc, "Sunday").into()),
+                    ("saturday".into(), l10n::tr_for(loc, "Saturday").into()),
                 ],
                 cur,
             ));
@@ -3242,15 +3415,15 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .unwrap_or_else(|| "UA".into());
             st.open_dropdown = Some(mk_dd(
                 vec![
-                    ("UA".into(), "Ukraine".into()),
-                    ("US".into(), "United States".into()),
-                    ("GB".into(), "United Kingdom".into()),
-                    ("DE".into(), "Germany".into()),
-                    ("PL".into(), "Poland".into()),
-                    ("CA".into(), "Canada".into()),
-                    ("FR".into(), "France".into()),
-                    ("JP".into(), "Japan".into()),
-                    ("system".into(), "Match system locale".into()),
+                    ("UA".into(), l10n::tr_for(loc, "Ukraine").into()),
+                    ("US".into(), l10n::tr_for(loc, "United States").into()),
+                    ("GB".into(), l10n::tr_for(loc, "United Kingdom").into()),
+                    ("DE".into(), l10n::tr_for(loc, "Germany").into()),
+                    ("PL".into(), l10n::tr_for(loc, "Poland").into()),
+                    ("CA".into(), l10n::tr_for(loc, "Canada").into()),
+                    ("FR".into(), l10n::tr_for(loc, "France").into()),
+                    ("JP".into(), l10n::tr_for(loc, "Japan").into()),
+                    ("system".into(), l10n::tr_for(loc, "Match system locale").into()),
                 ],
                 cur,
             ));
@@ -3267,7 +3440,7 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                     locs.push(common.to_string());
                 }
             }
-            let mut opts = vec![("system".into(), "Follow system locale".into())];
+            let mut opts = vec![("system".into(), l10n::tr_for(loc, "Follow system locale").into())];
             for l in locs {
                 opts.push((l.clone(), l));
             }
@@ -3282,10 +3455,10 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .unwrap_or_else(|| "DD.MM.YYYY".into());
             st.open_dropdown = Some(mk_dd(
                 vec![
-                    ("DD.MM.YYYY".into(), "DD.MM.YYYY (02.12.2026)".into()),
-                    ("YYYY-MM-DD".into(), "YYYY-MM-DD (2026-12-02)".into()),
-                    ("MM/DD/YYYY".into(), "MM/DD/YYYY (12/02/2026)".into()),
-                    ("DD/MM/YYYY".into(), "DD/MM/YYYY (02/12/2026)".into()),
+                    ("DD.MM.YYYY".into(), l10n::tr_region_date_option(loc, "DD.MM.YYYY", "DD.MM.YYYY (02.12.2026)").into()),
+                    ("YYYY-MM-DD".into(), l10n::tr_region_date_option(loc, "YYYY-MM-DD", "YYYY-MM-DD (2026-12-02)").into()),
+                    ("MM/DD/YYYY".into(), l10n::tr_region_date_option(loc, "MM/DD/YYYY", "MM/DD/YYYY (12/02/2026)").into()),
+                    ("DD/MM/YYYY".into(), l10n::tr_region_date_option(loc, "DD/MM/YYYY", "DD/MM/YYYY (02/12/2026)").into()),
                 ],
                 cur,
             ));
@@ -3299,29 +3472,19 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .unwrap_or_else(|| "metric".into());
             st.open_dropdown = Some(mk_dd(
                 vec![
-                    ("metric".into(), "Metric (km, °C, kg)".into()),
-                    ("imperial".into(), "Imperial (mi, °F, lb)".into()),
+                    ("metric".into(), l10n::tr_for(loc, "Metric (km, °C, kg)").into()),
+                    ("imperial".into(), l10n::tr_for(loc, "Imperial (mi, °F, lb)").into()),
                 ],
                 cur,
             ));
             true
         }
         "live_lang_display" => {
-            let (cur, mut locs) = snap
-                .timelang_state
-                .as_ref()
-                .map(|t| (t.display_language.clone(), t.installed_locales.clone()))
-                .unwrap_or_else(|| ("en_US.UTF-8".into(), Vec::new()));
-            for common in ["en_US.UTF-8", "en_GB.UTF-8", "uk_UA.UTF-8", "de_DE.UTF-8", "pl_PL.UTF-8"] {
-                if !locs.iter().any(|l| l == common) {
-                    locs.push(common.to_string());
-                }
-            }
-            if !cur.is_empty() && !locs.iter().any(|l| l == &cur) {
-                locs.insert(0, cur.clone());
-            }
-            let opts: Vec<(String, String)> = locs.into_iter().map(|l| (l.clone(), l)).collect();
-            st.open_dropdown = Some(mk_dd(opts, cur));
+            let cur = st
+                .lang_draft
+                .clone()
+                .unwrap_or_else(|| st.active_locale.clone());
+            st.open_dropdown = Some(mk_dd(lang_picker::dropdown_options(), cur));
             true
         }
         "live_xkb_layouts" => {
@@ -3332,10 +3495,10 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .unwrap_or_else(|| "us,ua".into());
             let mut opts: Vec<(String, String)> = sys_backends::KEYBOARD_LAYOUT_CHOICES
                 .iter()
-                .map(|(k, l)| ((*k).to_string(), format!("{l} ({k})")))
+                .map(|(k, _)| ((*k).to_string(), l10n::tr_xkb_layouts_preset_label(loc, k)))
                 .collect();
             if !cur.is_empty() && !opts.iter().any(|(k, _)| k == &cur) {
-                opts.insert(0, (cur.clone(), sys_backends::layouts_label(&cur)));
+                opts.insert(0, (cur.clone(), l10n::tr_xkb_layouts_preset_label(loc, &cur)));
             }
             st.open_dropdown = Some(mk_dd(opts, cur));
             true
@@ -3347,7 +3510,14 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
                 .map(|t| sys_backends::active_layout_pairs(&t.xkb_layout, &t.xkb_variant))
                 .unwrap_or_default();
             if active.len() < sys_backends::MAX_XKB_GROUPS {
-                st.open_dropdown = Some(mk_dd(sys_backends::add_layout_options(&active), String::new()));
+                let opts = sys_backends::add_layout_options(&active)
+                    .into_iter()
+                    .map(|(code, _)| {
+                        let desc = l10n::tr_xkb_layouts_desc(loc, &code, "");
+                        (code.clone(), format!("{desc} ({code})"))
+                    })
+                    .collect();
+                st.open_dropdown = Some(mk_dd(opts, String::new()));
             }
             true
         }
@@ -3359,10 +3529,10 @@ fn handle_live_choice_open(st: &mut AppState, key: &str, h: &render::HitRect) ->
             let cur = if cur_sw.is_empty() { "none".to_string() } else { cur_sw };
             let mut opts: Vec<(String, String)> = sys_backends::KEYBOARD_SWITCH_CHOICES
                 .iter()
-                .map(|(k, l)| ((*k).to_string(), (*l).to_string()))
+                .map(|(k, l)| ((*k).to_string(), l10n::tr_xkb_switch_label(loc, l).into_owned()))
                 .collect();
             if !opts.iter().any(|(k, _)| k == &cur) {
-                opts.insert(0, (cur.clone(), sys_backends::switch_label(&cur)));
+                opts.insert(0, (cur.clone(), l10n::tr_xkb_switch_label(loc, &sys_backends::switch_label(&cur)).into_owned()));
             }
             st.open_dropdown = Some(mk_dd(opts, cur));
             true
@@ -3738,6 +3908,69 @@ fn apply_layout_edit(st: &mut AppState, edit: &sys_backends::LayoutEdit) {
 /// Which armed hit a left release at `(mx, my)` should run: the same one still under the pointer.
 fn released_on_armed(armed: &str, hits: &[render::HitRect], mx: i32, my: i32) -> bool {
     hits.iter().rev().find(|h| h.contains(mx, my)).is_some_and(|h| h.id == armed)
+}
+
+fn persist_a11y_update(st: &mut AppState, applied_msg: String) {
+    match a11y_page::save_config(&st.a11y_cfg) {
+        Ok(a11y_page::A11ySaveOutcome::Saved(_)) => st.status_banner = applied_msg,
+        Ok(a11y_page::A11ySaveOutcome::DryRun(msg)) => st.status_banner = msg,
+        Err(e) => st.status_banner = format!("Could not save accessibility settings: {e}"),
+    }
+}
+
+fn apply_pin_fastest_sync_click(
+    cfg_dir: &Path,
+    loaded_outs: Option<&[mixed_hz::RandrOutput]>,
+    next: bool,
+) -> (String, Option<mixed_hz::ActiveSyncStatus>) {
+    let pref_res = mixed_hz::write_pin_fastest_enabled(cfg_dir, next);
+    let Some(outs) = loaded_outs else {
+        // Guard click-before-load: only save preference without wiping an existing drop-in when
+        // turning ON before `adv_display` has finished probing active RandR outputs.
+        if !next {
+            let dropin_res = mixed_hz::persist_sync_dropin_at(cfg_dir, &[], false);
+            mixed_hz::propagate_sync_env(cfg_dir, None);
+            let banner = match (pref_res, dropin_res) {
+                (_, Ok(mixed_hz::SyncPersistOutcome::DryRun(msg))) => msg,
+                (Ok(_), Ok(mixed_hz::SyncPersistOutcome::Removed { .. })) => {
+                    format!(
+                        "Disabled fastest-display GPU sync pin and removed {}.",
+                        mixed_hz::DROPIN_FILENAME
+                    )
+                }
+                (Ok(msg), Ok(_)) => msg,
+                (Err(e), _) | (_, Err(e)) => e,
+            };
+            return (banner, None);
+        }
+        return (pref_res.unwrap_or_else(|e| e), None);
+    };
+
+    let dropin_res = mixed_hz::persist_sync_dropin_at(cfg_dir, outs, next);
+    let hz_plan = mixed_hz::plan_mixed_hz(outs);
+    let dev_to_prop = if next && hz_plan.is_mixed_hz {
+        hz_plan.fastest_output.as_ref().map(|f| f.name.as_str())
+    } else {
+        None
+    };
+    mixed_hz::propagate_sync_env(cfg_dir, dev_to_prop);
+    let sync_status = mixed_hz::describe_display_sync_line(outs, cfg_dir);
+    let banner = match (pref_res, dropin_res) {
+        (_, Ok(mixed_hz::SyncPersistOutcome::DryRun(msg))) => msg,
+        (Ok(_), Ok(mixed_hz::SyncPersistOutcome::Written { device, .. })) => format!(
+            "Pinned GPU sync to fastest display ({device}) in ~/.config/environment.d/{}.",
+            mixed_hz::DROPIN_FILENAME
+        ),
+        (Ok(_), Ok(mixed_hz::SyncPersistOutcome::Removed { .. })) => {
+            format!(
+                "Disabled fastest-display GPU sync pin and removed {}.",
+                mixed_hz::DROPIN_FILENAME
+            )
+        }
+        (Ok(msg), Ok(_)) => msg,
+        (Err(e), _) | (_, Err(e)) => e,
+    };
+    (banner, Some(sync_status))
 }
 
 fn handle_live_action(st: &mut AppState, act: &str) -> bool {
@@ -4163,7 +4396,184 @@ fn handle_live_action(st: &mut AppState, act: &str) -> bool {
             }
             true
         }
+        "disp_pin_fastest_sync" => {
+            let next = !st.mixed_hz_pin_enabled;
+            st.mixed_hz_pin_enabled = next;
+            let cfg_dir = mixed_hz::default_config_dir();
+            let loaded_outs = st
+                .async_data
+                .lock()
+                .ok()
+                .and_then(|g| g.adv_display.as_ref().map(|i| mixed_hz::from_display_outputs(&i.outputs)));
+            let (banner, sync_status) = apply_pin_fastest_sync_click(&cfg_dir, loaded_outs.as_deref(), next);
+            if let (Some(status), Ok(mut g)) = (sync_status, st.async_data.lock()) {
+                g.mixed_hz_sync_status = Some(status);
+            }
+            st.status_banner = banner;
+            true
+        }
+        "disp_match_scale" => {
+            let info_opt = st.async_data.lock().ok().and_then(|g| g.adv_display.clone());
+            let Some(info) = info_opt else {
+                st.status_banner = "Display outputs are still loading…".into();
+                return true;
+            };
+            let outs = mixed_hz::from_display_outputs(&info.outputs);
+            let global = display_layout::session_scale();
+            let pri_scale = mixed_hz::effective_primary_scale(&outs, global);
+            let Some(dpi_plan) = mixed_hz::plan_mixed_dpi(&outs, pri_scale) else {
+                st.status_banner = "Connect at least two active monitors to match secondary scale.".into();
+                return true;
+            };
+            if !dpi_plan.mismatched_resolutions {
+                st.status_banner = dpi_plan.summary;
+                return true;
+            }
+            if let Some(why) = display_layout::refusal() {
+                let msg = format!(
+                    "Dry-run: would run xrandr {} ({why})",
+                    dpi_plan.secondary_xrandr_args.join(" ")
+                );
+                st.adv_mode_msg = msg.clone();
+                st.status_banner = msg;
+                return true;
+            }
+            let now = display_layout::active_monitors(&info.outputs, global);
+            match display_layout::apply(
+                &info,
+                &dpi_plan.monitors,
+                &now,
+                &mut display_layout::live_run,
+                Instant::now(),
+            ) {
+                Ok(Some(p)) => {
+                    st.open_dropdown = None;
+                    st.display_secs = p.seconds_left(Instant::now());
+                    st.display_pending = Some(p);
+                }
+                Ok(None) => {
+                    st.status_banner = "Secondary monitor scale already matches visual DPI.".into();
+                    st.display_choice_done();
+                }
+                Err(e) => {
+                    st.adv_mode_msg = e.clone();
+                    st.status_banner = e;
+                }
+            }
+            true
+        }
+        "lang_search_clear" => {
+            st.lang_query.clear();
+            st.lang_scroll = 0;
+            if st.focused_text_key.as_deref() == Some("lang_search") {
+                st.focused_text_buf.clear();
+                st.focused_text_all = false;
+            }
+            true
+        }
+        other if other.starts_with("lang_pick:") => {
+            let code = &other["lang_pick:".len()..];
+            if let Some(meta) = nfua_common_rs::i18n::try_resolve_locale(code) {
+                st.lang_draft = Some(meta.code.to_string());
+                true
+            } else {
+                false
+            }
+        }
+        "lang_apply" => {
+            let target = st
+                .lang_draft
+                .clone()
+                .unwrap_or_else(|| st.active_locale.clone());
+            apply_locale_live(st, &target);
+            true
+        }
+        other if other.starts_with("lang_install_extras:") => {
+            let code = &other["lang_install_extras:".len()..];
+            match lang_picker::install_language_extra_pack(code) {
+                Ok(msg) => st.status_banner = msg,
+                Err(e) => st.status_banner = e,
+            }
+            true
+        }
+        other if other.starts_with("a11y_cv_mode:") => {
+            let raw = &other["a11y_cv_mode:".len()..];
+            let Some(mode) = nfua_common_rs::a11y::ColorVisionMode::from_str_opt(raw) else {
+                return false;
+            };
+            st.a11y_cfg.color_vision_mode = mode;
+            let msg = format!(
+                "Color filter set to {} ({}%).",
+                a11y_page::mode_pill_label(mode),
+                st.a11y_cfg.clamped_color_vision_strength()
+            );
+            persist_a11y_update(st, msg);
+            true
+        }
+        other if other.starts_with("a11y_cv_preset:") => {
+            let raw = &other["a11y_cv_preset:".len()..];
+            let Ok(pct) = raw.parse::<u8>() else {
+                return false;
+            };
+            let clamped = pct.min(100);
+            st.a11y_cfg.color_vision_strength = clamped;
+            persist_a11y_update(st, format!("Color filter strength set to {clamped}%."));
+            true
+        }
+        other if other.starts_with("a11y_toggle:") => {
+            let field = &other["a11y_toggle:".len()..];
+            let (label, next) = match field {
+                "screen_reader" => {
+                    st.a11y_cfg.screen_reader = !st.a11y_cfg.screen_reader;
+                    ("Screen Reader announcements", st.a11y_cfg.screen_reader)
+                }
+                "atspi_bridge" => {
+                    st.a11y_cfg.atspi_bridge = !st.a11y_cfg.atspi_bridge;
+                    ("AT-SPI2 Accessibility Bridge", st.a11y_cfg.atspi_bridge)
+                }
+                "high_contrast" => {
+                    st.a11y_cfg.high_contrast = !st.a11y_cfg.high_contrast;
+                    ("High Contrast Mode", st.a11y_cfg.high_contrast)
+                }
+                "always_show_focus_ring" => {
+                    st.a11y_cfg.always_show_focus_ring = !st.a11y_cfg.always_show_focus_ring;
+                    ("Always Show Keyboard Focus Rings", st.a11y_cfg.always_show_focus_ring)
+                }
+                "reduce_motion" => {
+                    st.a11y_cfg.reduce_motion = !st.a11y_cfg.reduce_motion;
+                    ("Reduce Motion", st.a11y_cfg.reduce_motion)
+                }
+                _ => return false,
+            };
+            persist_a11y_update(
+                st,
+                format!("{label} turned {}.", if next { "on" } else { "off" }),
+            );
+            true
+        }
+        "a11y_install_orca" => {
+            match a11y_page::install_orca_screen_reader() {
+                Ok(msg) | Err(msg) => st.status_banner = msg,
+            }
+            true
+        }
         _ => false,
+    }
+}
+
+fn apply_locale_live(st: &mut AppState, target: &str) {
+    match lang_picker::apply_locale(target) {
+        Ok(msg) => {
+            st.active_locale = lang_picker::active_locale();
+            st.lang_draft = None;
+            st.rebuild_page_items();
+            if !st.search_text.is_empty() {
+                st.update_search();
+            }
+            st.status_banner = msg;
+            st.refresh_live_async("timelang");
+        }
+        Err(e) => st.status_banner = e,
     }
 }
 
@@ -4283,16 +4693,16 @@ fn run_gui(
     let depth = win_ctx.depth;
     let wm_delete = win_ctx.wm_delete_window;
 
-    let title = if is_classic { "System" } else { "Settings" };
-    window_geom::set_window_title(&conn, win, title);
-    window_geom::set_wm_class(&conn, win, app_id, "NFUASettings");
-
     let wake = WakePipe::new();
     let wake_r = wake.as_ref().map(|w| w.read_fd).unwrap_or(-1);
     let wake_w = wake.as_ref().map(|w| w.write_fd).unwrap_or(-1);
 
     let screen_height_px = conn.setup().roots[screen_num].height_in_pixels as u32;
     let mut state = AppState::load(initial_mode, &conn, root, screen_height_px, wake_w);
+    let title_key = if is_classic { "System" } else { "Settings" };
+    let mut title_locale = state.active_locale.clone();
+    window_geom::set_window_title(&conn, win, l10n::tr_for(&title_locale, title_key));
+    window_geom::set_wm_class(&conn, win, app_id, "NFUASettings");
 
     // For automated --shot captures of async pages, wait briefly so live data paints
     if shot_path.is_some() {
@@ -4560,11 +4970,13 @@ fn run_gui(
                     }
                     let was_sb = state.dragging_scrollbar.is_some()
                         || state.dragging_sidebar_scrollbar.is_some()
+                        || state.dragging_lang_scrollbar.is_some()
                         || state.dd_ui.drag.is_some();
                     state.dd_ui.drag = None;
                     state.dragging_slider = None;
                     state.dragging_scrollbar = None;
                     state.dragging_sidebar_scrollbar = None;
+                    state.dragging_lang_scrollbar = None;
                     if was_sb {
                         need_repaint = true;
                     }
@@ -4572,6 +4984,29 @@ fn run_gui(
                 Event::ButtonPress(bp) => {
                     let wheel_dir = WheelCoalescer::dir_from_button(bp.detail);
                     if let Some(dir) = wheel_dir {
+                        let (mx, my) = (bp.event_x as i32, bp.event_y as i32);
+                        let over_lang_list = state.open_dropdown.is_none()
+                            && layout
+                                .hits
+                                .iter()
+                                .any(|h| h.id == "lang_list_viewport" && h.contains(mx, my));
+                        if over_lang_list {
+                            let total = lang_picker::filter_locales(&state.lang_query).len();
+                            let max_s = total.saturating_sub(lang_picker::VISIBLE_ROWS);
+                            if max_s > 0 {
+                                let delta = dropdown::WHEEL_ROWS;
+                                let next = if dir > 0 {
+                                    state.lang_scroll.saturating_sub(delta)
+                                } else {
+                                    (state.lang_scroll + delta).min(max_s)
+                                };
+                                if next != state.lang_scroll {
+                                    state.lang_scroll = next;
+                                    need_repaint = true;
+                                }
+                                continue;
+                            }
+                        }
                         // Inherit global nfua-scroll 3x bursts directly without coalescing
                         let step = ((48.0 * scale).round() as i32).max(24);
                         let over_sidebar = matches!(state.mode, ViewMode::Page(_))
@@ -4639,6 +5074,7 @@ fn run_gui(
                             let _ = surface.present(&conn, win, gc, depth);
                             let _ = conn.flush();
                         };
+                        let about = l10n::about_info(&state.active_locale);
                         dialogs::show_about_dialog(
                             &conn,
                             screen_num,
@@ -4646,24 +5082,7 @@ fn run_gui(
                             &mut text,
                             scale,
                             light_now,
-                            &AboutInfo {
-                                app_name: "NFUA Settings",
-                                version: "1.0.0 (Native Rust)",
-                                summary: "Fast native X11 Settings Hub & Classic Control Panel > System.",
-                                bullets: &[
-                                    "12 categories & 66 sub-pages matching SETTINGS-MAP.md",
-                                    "Sub-millisecond search & zero-stall async system probes",
-                                    "Live Wallpapers Phase 2 & Classic System ELO Card",
-                                ],
-                                shortcuts: &[
-                                    ("Ctrl+F", "Find a setting"),
-                                    ("Alt+Left / Backspace", "Go back"),
-                                    ("F5", "Refresh live settings"),
-                                    ("F1", "About NFUA Settings"),
-                                    ("Esc", "Close search / Exit"),
-                                ],
-                                footer: "NFUA OS — Public Domain (Unlicense / CC0 1.0)",
-                            },
+                            &about,
                             &mut repaint_cb,
                         );
                         need_repaint = true;
@@ -4761,14 +5180,25 @@ fn run_gui(
                             need_repaint = true;
                         }
                     } else if state.focused_text_key.is_some() {
+                        let is_lang_search = state.focused_text_key.as_deref() == Some("lang_search");
                         if ctrl && (ks == b'a' as u32 || ks == b'A' as u32) {
                             state.focused_text_all = !state.focused_text_buf.is_empty();
                             need_repaint = true;
                         } else if ks == XK_BACKSPACE {
                             text_edit_backspace(&mut state.focused_text_buf, &mut state.focused_text_all);
+                            if is_lang_search {
+                                state.lang_query = state.focused_text_buf.clone();
+                                state.lang_scroll = 0;
+                            }
                             need_repaint = true;
                         } else if ks == XK_RETURN || ks == XK_KP_ENTER {
-                            commit_focused_text(&mut state);
+                            if is_lang_search {
+                                if let Some(first) = lang_picker::filter_locales(&state.lang_query).first() {
+                                    state.lang_draft = Some(first.code.to_string());
+                                }
+                            } else {
+                                commit_focused_text(&mut state);
+                            }
                             need_repaint = true;
                         } else if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
                             if let Some(pasted) =
@@ -4776,10 +5206,18 @@ fn run_gui(
                             {
                                 let clean: String = pasted.chars().filter(|c| *c >= ' ').take(200).collect();
                                 text_edit_insert(&mut state.focused_text_buf, &mut state.focused_text_all, &clean);
+                                if is_lang_search {
+                                    state.lang_query = state.focused_text_buf.clone();
+                                    state.lang_scroll = 0;
+                                }
                                 need_repaint = true;
                             }
                         } else if let Some(ch) = typed {
                             text_edit_insert(&mut state.focused_text_buf, &mut state.focused_text_all, ch.encode_utf8(&mut [0; 4]));
+                            if is_lang_search {
+                                state.lang_query = state.focused_text_buf.clone();
+                                state.lang_scroll = 0;
+                            }
                             need_repaint = true;
                         }
                     } else if ks == XK_BACKSPACE {
@@ -4797,6 +5235,14 @@ fn run_gui(
                 // Dragging the open dropdown's scrollbar thumb.
                 if dropdown_drag(&layout, &mut state.dd_ui, my) {
                     need_repaint = true;
+                }
+            } else if let Some(grab_off) = state.dragging_lang_scrollbar {
+                if let Some(lsb) = layout.lang_scrollbar {
+                    let next = lsb.drag_scroll(my, grab_off).clamp(0, lsb.max_scroll) as usize;
+                    if next != state.lang_scroll {
+                        state.lang_scroll = next;
+                        need_repaint = true;
+                    }
                 }
             } else if let Some(grab_off) = state.dragging_sidebar_scrollbar {
                 let prev = state.sidebar_scroll_y;
@@ -4847,6 +5293,22 @@ fn run_gui(
                 )
             {
                 state.randr_displays = probe_randr_summary(&conn, root);
+                if matches!(state.mode, ViewMode::Page("display" | "advanced-display")) {
+                    let st = mixed_hz::report_x11_sync_target(
+                        &conn,
+                        root,
+                        &mixed_hz::default_config_dir(),
+                    );
+                    if let Ok(mut g) = state.async_data.lock() {
+                        if g.mixed_hz_sync_status.is_none() {
+                            g.mixed_hz_sync_status = Some(st);
+                        }
+                    }
+                }
+            }
+            if state.active_locale != title_locale {
+                title_locale = state.active_locale.clone();
+                window_geom::set_window_title(&conn, win, l10n::tr_for(&title_locale, title_key));
             }
             page_watcher.snapshot_sigs();
             layout = paint_state(&mut surface, &mut text, &mut assets, &mut state, scale);
@@ -4927,6 +5389,10 @@ fn run_gui(
             async_or_ext_changed = true;
         }
         if async_or_ext_changed {
+            if state.active_locale != title_locale {
+                title_locale = state.active_locale.clone();
+                window_geom::set_window_title(&conn, win, l10n::tr_for(&title_locale, title_key));
+            }
             layout = paint_state(&mut surface, &mut text, &mut assets, &mut state, scale);
             let _ = surface.present(&conn, win, gc, depth);
             let _ = conn.flush();
@@ -5378,10 +5844,12 @@ pub fn resolve_initial_mode(args: &[String]) -> Result<ViewMode, String> {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = nfua_common_rs::i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -5442,13 +5910,16 @@ fn __nfua_orig_main() {
                 serde_json::to_string_pretty(&catalog::list_pages_json()).unwrap_or_default()
             );
         } else {
+            let loc = nfua_common_rs::i18n::current_locale();
+            let also_lbl = if l10n::is_uk(loc) { "також" } else { "also" };
             for c in &catalog::CATEGORIES {
-                println!("{}", c.title);
+                println!("{}", l10n::tr_for(loc, c.title));
                 for p in catalog::pages_in_category(c.id) {
+                    let pt = l10n::tr_for(loc, p.title);
                     if p.aliases.is_empty() {
-                        println!("  {:24} {}", p.id, p.title);
+                        println!("  {:24} {pt}", p.id);
                     } else {
-                        println!("  {:24} {}   (also: {})", p.id, p.title, p.aliases.join(", "));
+                        println!("  {:24} {pt}   ({also_lbl}: {})", p.id, p.aliases.join(", "));
                     }
                 }
             }
@@ -5568,10 +6039,14 @@ mod audit_tests {
             assert!(catalog::find_page(alias).is_some_and(|p| p.id == "gpu-tuning"), "{alias}");
         }
         let page = catalog::find_page("gpu-tuning").unwrap();
-        assert_eq!((page.cat_id, page.title, page.icon), ("system", "GPU Tuning", "page-advanced-display"));
+        assert_eq!((page.cat_id, page.title, page.icon), ("system", "GPU Tuning", "page-gpu"));
+        let cpu_page = catalog::find_page("performance").unwrap();
+        assert_eq!((cpu_page.cat_id, cpu_page.title, cpu_page.icon), ("system", "CPU Tuning", "page-cpu"));
         let sys: Vec<&str> = catalog::pages_in_category("system").iter().map(|p| p.id).collect();
         let at = |id: &str| sys.iter().position(|p| *p == id).unwrap_or_else(|| panic!("{id} in {sys:?}"));
-        assert_eq!(at("gpu-tuning"), at("display") + 1, "right after Display");
+        assert_eq!(at("advanced-display"), at("display") + 1, "Advanced display right after Display");
+        assert_eq!(at("gpu-tuning"), at("advanced-display") + 1, "GPU Tuning right after Advanced display");
+        assert_eq!(at("performance"), at("gpu-tuning") + 1, "CPU Tuning right after GPU Tuning");
         assert!(catalog::find_page("power").is_some_and(|p| p.id == "powersleep"), "System → Power & sleep");
 
         let gt = catalog::build_page_items("gpu-tuning", &hw);
@@ -5855,6 +6330,7 @@ mod audit_tests {
         prev_dry: Option<String>,
         prev_ui_style: Option<String>,
         prev_theme_file: Option<String>,
+        prev_a11y_file: Option<String>,
     }
 
     impl TempEnv {
@@ -5877,12 +6353,14 @@ mod audit_tests {
             let prev_dry = env::var("NFUA_SETTINGS_DRY_RUN").ok();
             let prev_ui_style = env::var("NFUA_SHELL_UI_STYLE").ok();
             let prev_theme_file = env::var("NFUA_SHELL_THEME_FILE").ok();
+            let prev_a11y_file = env::var(nfua_common_rs::a11y::A11Y_FILE_ENV).ok();
             env::set_var("XDG_CONFIG_HOME", &cfg);
             env::set_var("XDG_RUNTIME_DIR", &rt);
             env::set_var("XDG_DATA_HOME", &data);
             env::set_var("NFUA_SETTINGS_DRY_RUN", "1");
             env::remove_var("NFUA_SHELL_UI_STYLE");
             env::remove_var("NFUA_SHELL_THEME_FILE");
+            env::remove_var(nfua_common_rs::a11y::A11Y_FILE_ENV);
             Self {
                 root,
                 prev_cfg,
@@ -5891,6 +6369,7 @@ mod audit_tests {
                 prev_dry,
                 prev_ui_style,
                 prev_theme_file,
+                prev_a11y_file,
             }
         }
     }
@@ -5907,6 +6386,7 @@ mod audit_tests {
             restore("NFUA_SETTINGS_DRY_RUN", &self.prev_dry);
             restore("NFUA_SHELL_UI_STYLE", &self.prev_ui_style);
             restore("NFUA_SHELL_THEME_FILE", &self.prev_theme_file);
+            restore(nfua_common_rs::a11y::A11Y_FILE_ENV, &self.prev_a11y_file);
             let _ = fs::remove_dir_all(&self.root);
         }
     }
@@ -6526,6 +7006,14 @@ mod audit_tests {
             usb_topology: None,
             font_lists: None,
             font_preview: None,
+            mixed_hz_pin_enabled: true,
+            mixed_hz_sync_status: None,
+            lang_query: "",
+            lang_draft: None,
+            lang_scroll: 0,
+            active_locale: "en",
+            a11y_cfg: nfua_common_rs::a11y::A11yConfig::default(),
+            a11y_orca_installed: false,
             page_items,
         }
     }
@@ -6633,6 +7121,14 @@ mod audit_tests {
             usb_topology: None,
             font_lists: None,
             font_preview: None,
+            mixed_hz_pin_enabled: true,
+            mixed_hz_sync_status: None,
+            lang_query: "",
+            lang_draft: None,
+            lang_scroll: 0,
+            active_locale: "en",
+            a11y_cfg: nfua_common_rs::a11y::A11yConfig::default(),
+            a11y_orca_installed: false,
             page_items: &[],
         };
         let mut surf = ShmSurface::new_offscreen(1090, 600);
@@ -6888,7 +7384,7 @@ mod audit_tests {
         assert_eq!(backends::read_dotted(&session, "key_repeat_delay"), Some(json!(250)), "siblings kept");
         assert_eq!(sys_backends::read_numlock_at_login(), (false, sys_backends::NumlockSource::Session));
         sys_backends::set_numlock_at_login(true).unwrap();
-        assert_eq!(sys_backends::read_numlock_at_login().0, true);
+        assert!(sys_backends::read_numlock_at_login().0);
 
         // System-wide changes only ever describe themselves here.
         assert_eq!(
@@ -7070,6 +7566,7 @@ mod audit_tests {
             sidebar_nav_w: 320,
             sidebar_scrollbar: None,
             dropdown: Some(dropdown::geometry(dd, filtered, ui.scroll, pw, ph, scale)),
+            lang_scrollbar: None,
         }
     }
 
@@ -7255,7 +7752,7 @@ mod audit_tests {
     fn idle_loop_sleeps_instead_of_polling_twice_a_second() {
         // Idle with inotify covering everything: only the rare heartbeat.
         assert_eq!(idle_poll_timeout_ms(false, true, true), IDLE_HEARTBEAT_MS);
-        assert!(IDLE_HEARTBEAT_MS >= 5_000);
+        assert!(idle_poll_timeout_ms(false, true, true) >= 5_000);
         // The display "Keep changes?" countdown needs its tick.
         assert_eq!(idle_poll_timeout_ms(true, true, true), 500);
         // No wake pipe: async results are only seen by polling.
@@ -7308,6 +7805,748 @@ mod audit_tests {
         pw.watcher = FileWatcher::new(&pw.paths).ok();
         assert_eq!(pw.fully_covered(), pw.watcher.is_some());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn mk_disp_out(name: &str, w: u32, h: u32, rate: f64, primary: bool, x: i32, y: i32) -> adv_display::DisplayOutput {
+        let mode = adv_display::DisplayModeEntry {
+            w,
+            h,
+            rate,
+            pixel_clock_mhz: 600.0,
+            current: true,
+            preferred: true,
+        };
+        adv_display::DisplayOutput {
+            output: name.into(),
+            primary,
+            connection: "HDMI".into(),
+            rotation: "normal".into(),
+            x,
+            y,
+            fb_w: w,
+            fb_h: h,
+            width_mm: 700,
+            height_mm: 390,
+            name: format!("Monitor {name}"),
+            vrr_range: None,
+            edid_bytes: Vec::new(),
+            props: HashMap::new(),
+            modes: vec![mode.clone()],
+            current: Some(mode),
+        }
+    }
+
+    #[test]
+    fn test_display_multimon_sync_card_layout_and_conditional_scale_button() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo {
+            screen_height_px: 2160,
+            ..HardwareInfo::default()
+        };
+        let items: &'static [PageItem] = Box::leak(catalog::build_page_items("display", &hw).into_boxed_slice());
+
+        // Case 1: 4K 160 Hz + 1080p 60 Hz -> both toggle AND conditional "Match Secondary Monitor Scale" button appear
+        let mixed_info: &'static AdvancedDisplayInfo = Box::leak(Box::new(AdvancedDisplayInfo {
+            outputs: vec![
+                mk_disp_out("HDMI-0", 3840, 2160, 160.0, true, 0, 0),
+                mk_disp_out("DP-0", 1920, 1080, 60.0, false, 3840, 0),
+            ],
+            backend: "xrandr".into(),
+            ..Default::default()
+        }));
+        let mixed_sync: &'static mixed_hz::ActiveSyncStatus = Box::leak(Box::new(mixed_hz::ActiveSyncStatus {
+            active_device: Some("HDMI-0".into()),
+            source: "drop-in",
+            sync_to_vblank: Some(true),
+            fastest_output: Some("HDMI-0".into()),
+            fastest_hz: Some(160.0),
+            matches_fastest: true,
+            summary: "HDMI-0 (160 Hz) via 60-nfua-display-sync.conf".into(),
+        }));
+
+        for light in [false, true] {
+            for style in [theme::UiStyle::Classic, theme::UiStyle::Modern] {
+                let view = RenderView {
+                    shell_light: light,
+                    apps_light: light,
+                    ui_style: style,
+                    adv_display: Some(mixed_info),
+                    mixed_hz_pin_enabled: true,
+                    mixed_hz_sync_status: Some(mixed_sync),
+                    ..test_view(ViewMode::Page("display"), items)
+                };
+                let mut surf = ShmSurface::new_offscreen(1090, 2600);
+                let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+                assert!(
+                    lay.hits.iter().any(|h| h.id == "live:disp_pin_fastest_sync"),
+                    "pin toggle missing ({light}, {style:?})"
+                );
+                assert!(
+                    lay.hits.iter().any(|h| h.id == "live:disp_match_scale"),
+                    "Match Secondary Monitor Scale button must show for 4K + 1080p ({light}, {style:?})"
+                );
+            }
+        }
+
+        // Case 2: Dual 4K 3840x2160 (160 Hz + 60 Hz) -> toggle shown, Match Scale button NOT shown
+        let dual_4k: &'static AdvancedDisplayInfo = Box::leak(Box::new(AdvancedDisplayInfo {
+            outputs: vec![
+                mk_disp_out("HDMI-0", 3840, 2160, 160.0, true, 0, 0),
+                mk_disp_out("DP-0", 3840, 2160, 60.0, false, 3840, 0),
+            ],
+            backend: "xrandr".into(),
+            ..Default::default()
+        }));
+        let view_dual = RenderView {
+            adv_display: Some(dual_4k),
+            ..test_view(ViewMode::Page("display"), items)
+        };
+        let mut surf = ShmSurface::new_offscreen(1090, 2600);
+        let lay_dual = render::render_frame(&mut surf, &mut text, &mut assets, &view_dual, 1.0);
+        assert!(lay_dual.hits.iter().any(|h| h.id == "live:disp_pin_fastest_sync"));
+        assert!(
+            !lay_dual.hits.iter().any(|h| h.id == "live:disp_match_scale"),
+            "dual 4K must NOT show Match Secondary Monitor Scale button"
+        );
+
+        // Case 3: Single 4K 160 Hz -> toggle shown, Match Scale button NOT shown
+        let single_4k: &'static AdvancedDisplayInfo = Box::leak(Box::new(AdvancedDisplayInfo {
+            outputs: vec![mk_disp_out("HDMI-0", 3840, 2160, 160.0, true, 0, 0)],
+            backend: "xrandr".into(),
+            ..Default::default()
+        }));
+        let view_one = RenderView {
+            adv_display: Some(single_4k),
+            ..test_view(ViewMode::Page("display"), items)
+        };
+        let lay_one = render::render_frame(&mut surf, &mut text, &mut assets, &view_one, 1.0);
+        assert!(lay_one.hits.iter().any(|h| h.id == "live:disp_pin_fastest_sync"));
+        assert!(!lay_one.hits.iter().any(|h| h.id == "live:disp_match_scale"));
+    }
+
+    #[test]
+    fn test_language_page_50_locale_picker_renders_search_scroll_rtl_and_preview() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+        let items: &'static [PageItem] = Box::leak(catalog::build_page_items("language", &hw).into_boxed_slice());
+        let tl = sys_backends::TimeLangState {
+            xkb_layout: "us,ua,de".into(),
+            xkb_switch: "ctrl_shift_release".into(),
+            clock_mode: "system".into(),
+            installed_locales: vec!["en_US.UTF-8".into(), "uk_UA.UTF-8".into()],
+            ..Default::default()
+        };
+
+        for (w, h, scale) in [(1090u32, 3600u32, 1.0f32), (2180, 7200, 2.0)] {
+            for style in [theme::UiStyle::Classic, theme::UiStyle::Modern] {
+                let view = RenderView {
+                    ui_style: style,
+                    lang_draft: Some("uk"),
+                    active_locale: "en",
+                    timelang_state: Some(&tl),
+                    ..test_view(ViewMode::Page("language"), items)
+                };
+                let mut surf = ShmSurface::new_offscreen(w, h);
+                let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+
+                // Section 1: All 50 global display languages + live preview + Apply
+                assert!(lay.hits.iter().any(|h| h.id == "choice:live_lang_display"));
+                assert!(lay.hits.iter().any(|h| h.id == "lang_search"));
+                assert!(lay.hits.iter().any(|h| h.id == "lang_list_viewport"));
+                assert!(lay.hits.iter().any(|h| h.id == "lang_sb"));
+                assert!(lay.lang_scrollbar.is_some(), "50 languages must show scrollbar");
+                assert!(lay.hits.iter().any(|h| h.id == "live:lang_apply"));
+
+                let pick_hits: Vec<&render::HitRect> = lay
+                    .hits
+                    .iter()
+                    .filter(|hr| hr.id.starts_with("live:lang_pick:"))
+                    .collect();
+                assert_eq!(pick_hits.len(), lang_picker::VISIBLE_ROWS);
+                assert!(pick_hits.iter().any(|hr| hr.id == "live:lang_pick:en"));
+                assert!(pick_hits.iter().any(|hr| hr.id == "live:lang_pick:uk"));
+                for pair in pick_hits.windows(2) {
+                    assert!(
+                        pair[0].y + pair[0].h <= pair[1].y,
+                        "language rows overlap at scale {scale} ({style:?})"
+                    );
+                }
+
+                // Section 2: Inline Keyboard Layouts & Input Switching controls
+                for want in [
+                    "live:kbl_up:1",
+                    "live:kbl_up:2",
+                    "live:kbl_down:0",
+                    "live:kbl_down:1",
+                    "live:kbl_rm:0",
+                    "live:kbl_rm:2",
+                    "choice:live_xkb_add",
+                    "choice:live_xkb_layouts",
+                    "choice:live_xkb_switch",
+                    "action:lang.kb",
+                    "action:lang.region",
+                    "action:lang.dt",
+                ] {
+                    assert!(
+                        lay.hits.iter().any(|h| h.id == want),
+                        "expected {want} on Language page at scale {scale} ({style:?})"
+                    );
+                }
+            }
+        }
+
+        // Loading state before async timelang finishes still renders 50-language picker + region summary
+        let loading_view = RenderView {
+            lang_draft: Some("ja"),
+            active_locale: "en",
+            timelang_state: None,
+            ..test_view(ViewMode::Page("language"), items)
+        };
+        let mut loading_surf = ShmSurface::new_offscreen(1090, 3600);
+        let loading_lay = render::render_frame(&mut loading_surf, &mut text, &mut assets, &loading_view, 1.0);
+        assert!(loading_lay.hits.iter().any(|h| h.id == "live:lang_apply"));
+        assert!(loading_lay.hits.iter().any(|h| h.id == "action:lang.region"));
+
+        // Filtering by "rtl" shows only the 4 RTL languages without scrollbar
+        let rtl_view = RenderView {
+            lang_query: "rtl",
+            lang_draft: Some("ar"),
+            ..test_view(ViewMode::Page("language"), items)
+        };
+        let mut surf = ShmSurface::new_offscreen(1090, 3600);
+        let rtl_lay = render::render_frame(&mut surf, &mut text, &mut assets, &rtl_view, 1.0);
+        let rtl_picks: Vec<String> = rtl_lay
+            .hits
+            .iter()
+            .filter_map(|hr| hr.id.strip_prefix("live:lang_pick:").map(str::to_string))
+            .collect();
+        assert_eq!(rtl_picks, ["ar", "he", "ur", "fa", "ps", "ckb", "sd"]);
+        assert!(rtl_lay.hits.iter().any(|hr| hr.id == "live:lang_search_clear"));
+        assert!(rtl_lay.lang_scrollbar.is_none());
+
+        // Filtering by "russian" or "ru" renders zero language rows
+        for blocked in ["russian", "ru", "ru-RU"] {
+            let blocked_view = RenderView {
+                lang_query: blocked,
+                ..test_view(ViewMode::Page("language"), items)
+            };
+            let b_lay = render::render_frame(&mut surf, &mut text, &mut assets, &blocked_view, 1.0);
+            assert!(
+                !b_lay.hits.iter().any(|hr| hr.id.starts_with("live:lang_pick:")),
+                "blocked query {blocked:?} must show zero rows"
+            );
+        }
+
+        // PageWatcher watches locale.json, keyboard.json, and region.json on language page
+        // & display-sync.json + 60-nfua-display-sync.conf on display page
+        let _g = ENV_LOCK.lock().unwrap();
+        let _env = TempEnv::new("lang-disp-watcher");
+        let pw_lang = PageWatcher::new(ViewMode::Page("language"), items);
+        assert!(pw_lang.paths().contains(&nfua_common_rs::i18n::locale_file()));
+        assert!(pw_lang.paths().contains(&sys_backends::keyboard_json_path()));
+        assert!(pw_lang.paths().contains(&paths::shell_file("region.json")));
+        let disp_items = catalog::build_page_items("display", &hw);
+        let pw_disp = PageWatcher::new(ViewMode::Page("display"), &disp_items);
+        let cfg_dir = mixed_hz::default_config_dir();
+        assert!(pw_disp.paths().contains(&mixed_hz::sync_prefs_path(&cfg_dir)));
+        assert!(pw_disp.paths().contains(&mixed_hz::dropin_path(&cfg_dir)));
+    }
+
+    #[test]
+    fn test_language_page_conditional_ime_and_fonts_pack_card() {
+        let hw = HardwareInfo::default();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("language", &hw).into_boxed_slice());
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let tl = sys_backends::TimeLangState::default();
+
+        // Standard Latin/Cyrillic (en + uk) must NOT show the optional pack button
+        for std_code in ["en", "uk", "de"] {
+            let view = RenderView {
+                lang_draft: Some(std_code),
+                active_locale: "en",
+                timelang_state: Some(&tl),
+                ..test_view(ViewMode::Page("language"), items)
+            };
+            let mut surf = ShmSurface::new_offscreen(1090, 3600);
+            let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+            assert!(
+                !lay.hits.iter().any(|h| h.id.starts_with("live:lang_install_extras:")),
+                "{std_code} should not show optional IME/fonts pack card"
+            );
+        }
+
+        // CJK + Vietnamese + complex scripts show the conditional pack button with exact locale code
+        for code in ["ja", "zh-Hans", "zh-Hant", "ko", "vi", "th", "hi", "ar"] {
+            for (scale, style) in [(1.0, theme::UiStyle::Classic), (2.0, theme::UiStyle::Modern)] {
+                let w = (1090.0 * scale) as u32;
+                let h = (3600.0 * scale) as u32;
+                let view = RenderView {
+                    ui_style: style,
+                    lang_draft: Some(code),
+                    active_locale: "en",
+                    timelang_state: Some(&tl),
+                    ..test_view(ViewMode::Page("language"), items)
+                };
+                let mut surf = ShmSurface::new_offscreen(w, h);
+                let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+                let expected_id = format!("live:lang_install_extras:{code}");
+                assert!(
+                    lay.hits.iter().any(|hr| hr.id == expected_id),
+                    "expected {expected_id} button at scale {scale} ({style:?})"
+                );
+            }
+        }
+
+        // Active CJK locale still shows the card even when no draft is selected
+        let active_ja_view = RenderView {
+            lang_draft: None,
+            active_locale: "ja",
+            timelang_state: Some(&tl),
+            ..test_view(ViewMode::Page("language"), items)
+        };
+        let mut surf = ShmSurface::new_offscreen(1090, 3600);
+        let lay_active = render::render_frame(&mut surf, &mut text, &mut assets, &active_ja_view, 1.0);
+        assert!(lay_active.hits.iter().any(|hr| hr.id == "live:lang_install_extras:ja"));
+    }
+
+    fn surface_contains_rgb(surf: &ShmSurface, target: (u8, u8, u8)) -> bool {
+        surf.pixels()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[2] == target.0 && px[1] == target.1 && px[0] == target.2)
+    }
+
+    fn test_app_state(mode: ViewMode, page_items: Vec<PageItem>) -> AppState {
+        AppState {
+            mode,
+            history: Vec::new(),
+            shell_light: false,
+            apps_light: false,
+            custom_colour_mode: false,
+            ui_style: theme::UiStyle::Classic,
+            modern_palette: ModernPaletteId::from_str_opt("obsidian").unwrap(),
+            accent_hex: "#0078d7".into(),
+            palette_target: "accent".into(),
+            icon_style: "line".into(),
+            home_layout: "stacked".into(),
+            show_details: false,
+            search_text: String::new(),
+            search_focused: false,
+            search_hits: Vec::new(),
+            search_sel: 0,
+            hover_id: None,
+            scroll_y: 0,
+            max_scroll: 0,
+            sidebar_scroll_y: 0,
+            sidebar_max_scroll: 0,
+            ensure_sidebar_active_visible: false,
+            screen_height_px: 2160,
+            open_expanders: HashSet::new(),
+            show_update_history: false,
+            show_font_details: false,
+            status_banner: String::new(),
+            open_dropdown: None,
+            dragging_slider: None,
+            armed_hit: None,
+            dragging_scrollbar: None,
+            dragging_sidebar_scrollbar: None,
+            dragging_lang_scrollbar: None,
+            focused_text_key: None,
+            focused_text_buf: String::new(),
+            focused_text_all: false,
+            search_all: false,
+            hw: HardwareInfo::default(),
+            hw_loaded: true,
+            bench: test_bench(),
+            randr_displays: Vec::new(),
+            adv_sel_output: None,
+            adv_sel_res: None,
+            adv_sel_rate: None,
+            adv_mode_msg: String::new(),
+            adv_sel_scales: HashMap::new(),
+            display_pending: None,
+            display_secs: 0,
+            gpu_pl_draft: None,
+            gpu_clk_draft: None,
+            gpu_sel: None,
+            cpu_draft: None,
+            mit_draft: None,
+            page_items,
+            async_data: Arc::new(Mutex::new(AsyncData::default())),
+            wake_w: -1,
+            dd_ui: dropdown::DropdownUi::default(),
+            font_preview: Default::default(),
+            mixed_hz_pin_enabled: true,
+            lang_query: String::new(),
+            lang_draft: None,
+            lang_scroll: 0,
+            active_locale: "en".into(),
+            a11y_cfg: a11y_page::load_config(),
+            a11y_orca_installed: false,
+        }
+    }
+
+    #[test]
+    fn test_a11y_page_offscreen_render_cards_preview_and_persistence() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+        let items: &'static [PageItem] =
+            Box::leak(catalog::build_page_items("a11y-vision", &hw).into_boxed_slice());
+
+        // 1. Offscreen render across 100% and 200% scale, Dark & Light, Classic & Modern
+        for (w, h, scale) in [(1090u32, 2200u32, 1.0f32), (2180, 4400, 2.0)] {
+            for light in [false, true] {
+                for style in [theme::UiStyle::Classic, theme::UiStyle::Modern] {
+                    let cfg = nfua_common_rs::a11y::A11yConfig {
+                        screen_reader: true,
+                        atspi_bridge: true,
+                        high_contrast: true,
+                        always_show_focus_ring: false,
+                        reduce_motion: true,
+                        speech_rate: 30,
+                        speech_locale: None,
+                        color_vision_mode: nfua_common_rs::a11y::ColorVisionMode::Deuteranopia,
+                        color_vision_strength: 65,
+                    };
+                    let view = RenderView {
+                        shell_light: light,
+                        apps_light: light,
+                        ui_style: style,
+                        a11y_cfg: cfg.clone(),
+                        a11y_orca_installed: false,
+                        ..test_view(ViewMode::Page("a11y-vision"), items)
+                    };
+                    let mut surf = ShmSurface::new_offscreen(w, h);
+                    let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+
+                    let expected_hits = [
+                        "live:a11y_cv_mode:off",
+                        "live:a11y_cv_mode:protanopia",
+                        "live:a11y_cv_mode:deuteranopia",
+                        "live:a11y_cv_mode:tritanopia",
+                        "live:a11y_cv_mode:grayscale",
+                        "slider:live_a11y_cv_strength",
+                        "live:a11y_cv_preset:35",
+                        "live:a11y_cv_preset:65",
+                        "live:a11y_cv_preset:100",
+                        "live:a11y_toggle:screen_reader",
+                        "live:a11y_toggle:atspi_bridge",
+                        "slider:live_a11y_speech_rate",
+                        "live:a11y_install_orca",
+                        "live:a11y_toggle:high_contrast",
+                        "live:a11y_toggle:always_show_focus_ring",
+                        "live:a11y_toggle:reduce_motion",
+                        "action:a11y.display",
+                        "action:a11y.mouse",
+                    ];
+                    for want in expected_hits {
+                        assert!(
+                            lay.hits.iter().any(|hr| hr.id == want),
+                            "missing {want} at scale {scale} (light={light}, style={style:?})"
+                        );
+                    }
+
+                    // Ensure our interactive controls never overlap or leave the viewport horizontally.
+                    let a11y_hits: Vec<&render::HitRect> = lay
+                        .hits
+                        .iter()
+                        .filter(|hr| {
+                            hr.id.starts_with("live:a11y_") || hr.id.starts_with("slider:live_a11y_")
+                        })
+                        .collect();
+                    for (idx, a) in a11y_hits.iter().enumerate() {
+                        assert!(
+                            a.w > 0 && a.h > 0 && a.x >= 0 && a.x + a.w <= w as i32 && a.y + a.h <= h as i32,
+                            "{} out of bounds at scale {scale}: {a:?}",
+                            a.id
+                        );
+                        for b in &a11y_hits[idx + 1..] {
+                            let overlap = a.x < b.x + b.w
+                                && b.x < a.x + a.w
+                                && a.y < b.y + b.h
+                                && b.y < a.y + a.h;
+                            assert!(!overlap, "{} overlaps {} at scale {scale}", a.id, b.id);
+                        }
+                    }
+
+                    // Verify live Color-Strip Preview pixels: Original swatches, Corrected swatches, Status Pills
+                    for (_, orig, corr) in a11y_page::preview_swatches(&cfg) {
+                        assert!(
+                            surface_contains_rgb(&surf, orig),
+                            "missing original swatch {orig:?} at scale {scale}"
+                        );
+                        assert!(
+                            surface_contains_rgb(&surf, corr),
+                            "missing corrected swatch {corr:?} at scale {scale}"
+                        );
+                    }
+                    let (ok_rgb, warn_rgb, err_rgb) = a11y_page::preview_status_pills(&cfg, !light);
+                    for prgb in [ok_rgb, warn_rgb, err_rgb] {
+                        assert!(
+                            surface_contains_rgb(&surf, prgb),
+                            "missing status pill {prgb:?} at scale {scale} (light={light})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify all 5 color-vision modes render distinct preview colors & narrow 500px fits cleanly
+        for mode in nfua_common_rs::a11y::ColorVisionMode::ALL {
+            let cfg = nfua_common_rs::a11y::A11yConfig {
+                color_vision_mode: mode,
+                color_vision_strength: 100,
+                ..Default::default()
+            };
+            let view = RenderView {
+                a11y_cfg: cfg.clone(),
+                show_details: true,
+                ..test_view(ViewMode::Page("a11y-vision"), items)
+            };
+            let mut surf = ShmSurface::new_offscreen(1090, 2200);
+            let _ = render::render_frame(&mut surf, &mut text, &mut assets, &view, 1.0);
+            for (_, orig, corr) in a11y_page::preview_swatches(&cfg) {
+                assert!(surface_contains_rgb(&surf, orig));
+                assert!(surface_contains_rgb(&surf, corr));
+            }
+            let (ok_rgb, warn_rgb, err_rgb) = a11y_page::preview_status_pills(&cfg, true);
+            for prgb in [ok_rgb, warn_rgb, err_rgb] {
+                assert!(surface_contains_rgb(&surf, prgb));
+            }
+        }
+        {
+            let narrow_view = test_view(ViewMode::Page("a11y-vision"), items);
+            let mut narrow_surf = ShmSurface::new_offscreen(500, 2400);
+            let narrow_lay = render::render_frame(&mut narrow_surf, &mut text, &mut assets, &narrow_view, 1.0);
+            for h in narrow_lay
+                .hits
+                .iter()
+                .filter(|hr| hr.id.starts_with("live:a11y_") || hr.id.starts_with("slider:live_a11y_"))
+            {
+                assert!(h.x >= 0 && h.x + h.w <= 500, "narrow overflow on {}: {h:?}", h.id);
+            }
+        }
+
+        // 2. Verify live actions, slider updates, temp-dir persistence, and PageWatcher for a11y.json
+        let _g = ENV_LOCK.lock().unwrap();
+        let _env = TempEnv::new("a11y-page");
+        let a11y_path = a11y_page::a11y_config_path();
+
+        let mut st = test_app_state(
+            ViewMode::Page("a11y-vision"),
+            catalog::build_page_items("a11y-vision", &hw),
+        );
+        let mut pw = PageWatcher::new(ViewMode::Page("a11y-vision"), &st.page_items);
+        assert!(
+            pw.paths().contains(&a11y_path),
+            "PageWatcher must watch a11y.json on a11y-vision"
+        );
+        assert!(!pw.poll_changed());
+
+        assert!(handle_live_action(&mut st, "a11y_cv_mode:tritanopia"));
+        assert!(handle_live_action(&mut st, "a11y_cv_preset:35"));
+        assert!(handle_live_action(&mut st, "a11y_toggle:screen_reader"));
+        assert!(handle_live_action(&mut st, "a11y_toggle:atspi_bridge"));
+        assert!(handle_live_action(&mut st, "a11y_toggle:high_contrast"));
+        assert!(handle_live_action(&mut st, "a11y_toggle:always_show_focus_ring"));
+        assert!(handle_live_action(&mut st, "a11y_toggle:reduce_motion"));
+
+        let mut slider_surf = ShmSurface::new_offscreen(1090, 2200);
+        let lay_after = paint_state(&mut slider_surf, &mut text, &mut assets, &mut st, 1.0);
+        let str_track = lay_after
+            .sliders
+            .iter()
+            .find(|tr| tr.key == "live_a11y_cv_strength")
+            .expect("strength slider track");
+        apply_slider_at(&mut st, &lay_after, "live_a11y_cv_strength", str_track.x + str_track.w);
+        assert_eq!(st.a11y_cfg.color_vision_strength, 100);
+
+        let rate_track = lay_after
+            .sliders
+            .iter()
+            .find(|tr| tr.key == "live_a11y_speech_rate")
+            .expect("speech rate slider track");
+        apply_slider_at(&mut st, &lay_after, "live_a11y_speech_rate", rate_track.x + rate_track.w);
+        assert_eq!(st.a11y_cfg.speech_rate, 100);
+
+        let on_disk = nfua_common_rs::a11y::load_from(&a11y_path);
+        assert_eq!(on_disk, st.a11y_cfg);
+        assert!(on_disk.screen_reader);
+        assert!(on_disk.atspi_bridge);
+        assert!(on_disk.high_contrast);
+        assert!(on_disk.always_show_focus_ring);
+        assert!(on_disk.reduce_motion);
+        assert_eq!(
+            on_disk.color_vision_mode,
+            nfua_common_rs::a11y::ColorVisionMode::Tritanopia
+        );
+        assert_eq!(on_disk.color_vision_strength, 100);
+        assert_eq!(on_disk.speech_rate, 100);
+
+        // Orca button dry-runs cleanly in test/sandbox mode
+        assert!(handle_live_action(&mut st, "a11y_install_orca"));
+        assert!(st.status_banner.starts_with("Dry-run:"));
+
+        // External write to a11y.json triggers PageWatcher and reloads state
+        pw.snapshot_sigs();
+        assert!(!pw.poll_changed());
+        let external = nfua_common_rs::a11y::A11yConfig {
+            color_vision_mode: nfua_common_rs::a11y::ColorVisionMode::Grayscale,
+            color_vision_strength: 65,
+            speech_rate: -25,
+            ..Default::default()
+        };
+        nfua_common_rs::a11y::save_to(&a11y_path, &external).unwrap();
+        assert!(pw.poll_changed(), "external a11y.json edit triggers PageWatcher");
+        st.refresh_live();
+        assert_eq!(st.a11y_cfg, external);
+    }
+
+    #[test]
+    fn uk_offscreen_render_all_key_pages_1x_and_2x_stay_in_bounds() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut assets = SettingsAssets::new();
+        let hw = HardwareInfo::default();
+        let pages: Vec<(ViewMode, Vec<PageItem>)> = vec![
+            (ViewMode::Home, Vec::new()),
+            (ViewMode::ClassicSystem, Vec::new()),
+            (ViewMode::Page("display"), catalog::build_page_items("display", &hw)),
+            (ViewMode::Page("advanced-display"), catalog::build_page_items("advanced-display", &hw)),
+            (ViewMode::Page("language"), catalog::build_page_items("language", &hw)),
+            (ViewMode::Page("a11y-vision"), catalog::build_page_items("a11y-vision", &hw)),
+            (ViewMode::Page("usb"), catalog::build_page_items("usb", &hw)),
+            (ViewMode::Page("about"), catalog::build_page_items("about", &hw)),
+        ];
+        for (scale, w, h) in [(1.0_f32, 1090_u32, 900_u32), (1.0, 540, 600), (2.0, 2180, 1800)] {
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            for (mode, items) in &pages {
+                if *mode == ViewMode::ClassicSystem && w < 720 {
+                    continue;
+                }
+                let leaked: &'static [PageItem] = Box::leak(items.clone().into_boxed_slice());
+                let mut view = test_view(*mode, leaked);
+                view.active_locale = "uk";
+                view.status_banner = "Settings applied.";
+                view.search_text = "дисплей";
+                let lay = render::render_frame(&mut surf, &mut text, &mut assets, &view, scale);
+                assert!(lay.max_scroll >= 0, "{mode:?} @ {scale}x invalid max_scroll");
+                assert!(!lay.hits.is_empty(), "{mode:?} @ {scale}x emitted no hits");
+                for hr in &lay.hits {
+                    assert!(
+                        hr.x >= 0 && hr.x + hr.w <= surf.width() as i32,
+                        "hit {:?} overflows width {} on {mode:?} @ {scale}x: {hr:?}",
+                        hr.id,
+                        surf.width()
+                    );
+                }
+            }
+        }
+        // Classic System also fits cleanly at its documented min_w = 720.
+        let mut classic_min = ShmSurface::new_offscreen(720, 420);
+        let mut cview = test_view(ViewMode::ClassicSystem, &[]);
+        cview.active_locale = "uk";
+        let clay = render::render_frame(&mut classic_min, &mut text, &mut assets, &cview, 1.0);
+        for hr in &clay.hits {
+            assert!(
+                hr.x >= 0 && hr.x + hr.w <= 720,
+                "Classic min hit {:?} overflows 720: {hr:?}",
+                hr.id
+            );
+        }
+    }
+
+    #[test]
+    fn live_language_switch_in_settings_flips_locale_and_search_hits_at_once() {
+        struct Guard {
+            prev_loc: String,
+            prev_file: Option<String>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = nfua_common_rs::i18n::set_active_locale(&self.prev_loc);
+                unsafe {
+                    match &self.prev_file {
+                        Some(v) => env::set_var("NFUA_LOCALE_FILE", v),
+                        None => env::remove_var("NFUA_LOCALE_FILE"),
+                    }
+                }
+            }
+        }
+        let _gl = crate::lang_picker::tests::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ge = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = Guard {
+            prev_loc: nfua_common_rs::i18n::active_locale(),
+            prev_file: env::var("NFUA_LOCALE_FILE").ok(),
+        };
+        let env_guard = TempEnv::new("live-lang-flip");
+        let loc_file = env_guard.root.join("cfg/nfua/locale.json");
+        unsafe {
+            env::set_var("NFUA_LOCALE_FILE", &loc_file);
+        }
+        let _ = nfua_common_rs::i18n::set_active_locale("en");
+
+        let hw = HardwareInfo::default();
+        let mut st = test_app_state(
+            ViewMode::Page("language"),
+            catalog::build_page_items("language", &hw),
+        );
+        st.active_locale = "en".into();
+        st.search_text = "display".into();
+        st.update_search();
+        assert!(st.search_hits.iter().any(|h| h.display.starts_with("Display")));
+
+        assert!(handle_live_action(&mut st, "lang_pick:uk"));
+        assert!(handle_live_action(&mut st, "lang_apply"));
+        assert_eq!(st.active_locale, "uk");
+        assert!(st.lang_draft.is_none());
+        assert_eq!(nfua_common_rs::i18n::active_locale(), "uk");
+        assert_eq!(l10n::tr_for(&st.active_locale, "Settings"), "Параметри");
+        assert!(
+            st.search_hits.iter().any(|h| h.display.contains("Екран")),
+            "search hits should flip live to Ukrainian: {:?}",
+            st.search_hits
+        );
+
+        assert!(apply_dd_pick(&mut st, "live_lang_display", "en"));
+        assert_eq!(st.active_locale, "en");
+        assert_eq!(l10n::tr_for(&st.active_locale, "Settings"), "Settings");
+    }
+
+    #[test]
+    fn disp_pin_fastest_sync_before_load_preserves_existing_dropin() {
+        let dir = env::temp_dir().join(format!("nfua-settings-pin-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mixed = vec![
+            mixed_hz::RandrOutput::new("HDMI-0", 3840, 2160, 160.0, true),
+            mixed_hz::RandrOutput::new("DP-0", 1920, 1080, 60.0, false),
+        ];
+        mixed_hz::persist_sync_dropin_at(&dir, &mixed, true).unwrap();
+        let drop_p = mixed_hz::dropin_path(&dir);
+        assert!(drop_p.exists());
+
+        // Clicking ON before adv_display finishes loading must preserve the existing drop-in!
+        let _ = apply_pin_fastest_sync_click(&dir, None, true);
+        assert!(drop_p.exists(), "existing drop-in must survive early ON click before outputs load");
+        assert!(mixed_hz::read_pin_fastest_enabled(&dir));
+        const { assert!(render::FIRST_H <= 680); }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

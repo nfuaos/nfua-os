@@ -176,6 +176,7 @@ fn map_zbus_err(e: zbus::Error, err_prefix: Option<&str>) -> ServiceError {
     ServiceError::new("Bus", e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_typed<B, R>(
     conn: &Connection,
     dest: &str,
@@ -208,6 +209,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_void<B>(
     conn: &Connection,
     dest: &str,

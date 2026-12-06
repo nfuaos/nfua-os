@@ -1,10 +1,11 @@
 #!/bin/sh
-# Installer steps run by Calamares (shellprocess, live system side) with the target at $2.
+# Installer steps nfua-setup runs on the live system side with the target mounted at $2
+# (/tmp/nfua-setup-root-*), in this order: espcheck, clock, bootpkg, removelive, gpudriver, defaults, finish.
 #   espcheck    right after mount (nothing copied yet): when the target EFI partition holds the
 #               boot folder EFI/ubuntu of another installed system, warn (that system then boots
 #               through our GRUB menu and takes the folder back at its next GRUB update) and let the
 #               user continue (default) or stop; a copy of the folder goes to the target first
-#   clock       after Calamares' hwclock step: when this computer has another system that keeps the
+#   clock       after nfua-setup wrote the hardware clock (UTC): when this computer has another system that keeps the
 #               hardware clock in local time (an os-prober entry of type chain / efi: a system that
 #               starts through its own boot manager, or that boot manager's file on the target EFI
 #               partition; other Linux systems and macOS keep it in UTC), the installed system reads
@@ -39,7 +40,7 @@ root="${2:-}"
 # the sysfs root; the fast suite points it at a fake tree (README 6, installer tests)
 sys="${NFUA_INSTALL_SYS:-/sys}"
 case "$root" in
-    /tmp/calamares-root-*) ;;
+    /tmp/nfua-setup-root-*) ;;
     *) echo "install-step: refusing target '$root'" >&2; exit 1 ;;
 esac
 # espcheck runs before the system is copied: the target is only mounted
@@ -50,6 +51,9 @@ live="${NFUA_INSTALL_LIVE:-/usr/share/nfua-live}"
 dialog="${NFUA_INSTALL_DIALOG:-/usr/libexec/nfua-live/install-warning}"
 # nfua-hwsetup (shipped in the image, README 4.3) and /proc; the fast suite points them at stand-ins
 hwsetup="${NFUA_INSTALL_HWSETUP:-/usr/lib/nfua/nfua-hwsetup}"
+# Beta 3.2: the hardware defaults come from the Pure-Rust applet (nfua-hwsetup --distro); the Python
+# install.py of $hwsetup is only the fallback for an older live image that still has it
+hwbin="${NFUA_INSTALL_HWSETUP_BIN:-/usr/bin/nfua-hwsetup}"
 proc="${NFUA_INSTALL_PROC:-/proc}"
 # the initramfs drop-in of the installed system (README 6, "Installed initramfs")
 modconf=etc/initramfs-tools/conf.d/nfua-modules.conf
@@ -224,7 +228,7 @@ clock)
     mv -f "$adj.nfua-new" "$adj"
     note "clock: another system keeps the hardware clock in local time ($found): NFUA OS reads it as local time too (/etc/adjtime LOCAL; 'timedatectl set-local-rtc 0' switches it back to UTC)"
     { echo "rtc local"; echo "found $found"; } > "$rec"
-    # the clock itself: Calamares' hwclock step wrote this session's time in UTC. A network
+    # the clock itself: nfua-setup wrote this session's time to the hardware clock in UTC. A network
     # synchronized time is written again in local time; an unsynchronized one came from the
     # clock as the other system left it (local time), which the UTC write did not change
     synced="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)"
@@ -432,7 +436,7 @@ defaults)
     note() { echo "install-step: $*"; echo "$*" >> "$log"; }
     warn() { echo "install-step: $*" >&2; echo "WARNING: $*" >> "$log"; }
     # 1 hardware-scaled defaults (nfua-hwsetup --distro): the RAM of this computer (the one being
-    #   installed to), the language and time zone Calamares wrote into the target
+    #   installed to), the language and time zone nfua-setup wrote into the target
     ram="$(awk '$1 == "MemTotal:" && $3 == "kB" { printf "%.0f", $2 * 1024 }' "$proc/meminfo" 2>/dev/null || true)"
     case "$ram" in ""|*[!0-9]*) ram="" ;; esac
     loc="$(sed -nE 's/^LANG="?([^"]*)"?[[:space:]]*$/\1/p' "$root/etc/default/locale" 2>/dev/null | tail -n 1 || true)"
@@ -445,24 +449,28 @@ defaults)
     [ -z "$loc" ] || set -- "$@" --locale "$loc"
     [ -z "$tz" ] || set -- "$@" --timezone "$tz"
     # a failure leaves the archive's base defaults (a working system): warned, never fatal
-    if [ -f "$hwsetup/install.py" ]; then
+    if [ -x "$hwbin" ] || [ -f "$hwsetup/install.py" ]; then
         rc=0
         echo "nfua-hwsetup $*" >> "$log"
-        python3 -I -B "$hwsetup/install.py" "$@" >> "$log" 2>&1 || rc=$?
+        if [ -x "$hwbin" ]; then
+            "$hwbin" "$@" >> "$log" 2>&1 || rc=$?
+        else
+            python3 -I -B "$hwsetup/install.py" "$@" >> "$log" 2>&1 || rc=$?
+        fi
         if [ "$rc" -eq 0 ]; then
             note "hardware defaults written (nfua-hwsetup $*)"
         else
             warn "hardware defaults NOT written: nfua-hwsetup exit $rc (the base defaults stay; see /var/log/nfua-install.log)"
         fi
     else
-        warn "hardware defaults NOT written: $hwsetup/install.py is missing (the base defaults stay)"
+        warn "hardware defaults NOT written: $hwbin is missing (the base defaults stay)"
     fi
     # 2 Keep MODULES=most on installed systems (broad AHCI/NVMe/VMD/USB controller coverage).
     rm -f "$root/$modconf"
     note "initramfs: MODULES=most kept (broad storage/USB controller coverage)"
     # 3 the kernel line keeps the CPU mitigations on (README 5.6): a mitigations=off on the
-    #   target's GRUB_CMDLINE_LINUX / GRUB_CMDLINE_LINUX_DEFAULT is removed (Calamares' grubcfg
-    #   step after this one keeps what it finds; the user can set it later, README 6)
+    #   target's GRUB_CMDLINE_LINUX / GRUB_CMDLINE_LINUX_DEFAULT is removed (nfua-setup's GRUB
+    #   config step after this one keeps what it finds; the user can set it later, README 6)
     sq="'"
     for g in "$root/etc/default/grub" "$root"/etc/default/grub.d/*.cfg; do
         [ -f "$g" ] || continue
@@ -483,12 +491,43 @@ s/([^ ])  +/\\1 /g
             note "kernel line: mitigations=off removed from ${g#"$root"} (mitigations stay on)"
         fi
     done
-    # 4 G-11: Calamares writes Option "XkbVariant" "" when no variant is chosen, which makes Xorg
+    # 4 G-11: an installer may write Option "XkbVariant" "" when no variant is chosen, which makes Xorg
     #   log warnings; omit empty XkbVariant lines.
     kbd="$root/etc/X11/xorg.conf.d/00-keyboard.conf"
     if [ -f "$kbd" ] && grep -qE '^[[:space:]]*Option[[:space:]]+"XkbVariant"[[:space:]]+""[[:space:]]*$' "$kbd"; then
         sed -i -E '/^[[:space:]]*Option[[:space:]]+"XkbVariant"[[:space:]]+""[[:space:]]*$/d' "$kbd"
         note "keyboard: removed empty XkbVariant from /etc/X11/xorg.conf.d/00-keyboard.conf"
+    fi
+    # 5 Bare-metal install: purge VM guest agents (kept inside VMs for clipboard/display integration).
+    if [ -n "${NFUA_INSTALL_VIRT:-}" ]; then
+        virt="$NFUA_INSTALL_VIRT"
+    elif command -v systemd-detect-virt >/dev/null 2>&1; then
+        virt="$(systemd-detect-virt --vm 2>/dev/null || echo none)"
+    else
+        virt="none"
+    fi
+    if [ "$virt" = "none" ]; then
+        have_pkgs="$(installed)"
+        vm_pkgs=""
+        for p in open-vm-tools-desktop open-vm-tools spice-vdagent qemu-guest-agent; do
+            if printf '%s\n' "$have_pkgs" | grep -qxF -- "$p"; then
+                vm_pkgs="$vm_pkgs $p"
+            fi
+        done
+        vm_pkgs="${vm_pkgs# }"
+        if [ -n "$vm_pkgs" ]; then
+            rc=0
+            echo "apt-get purge -y --no-download $vm_pkgs" >> "$log"
+            # shellcheck disable=SC2086
+            in_target apt-get purge -y --no-download $vm_pkgs >> "$log" 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+                note "guest agents: purged on bare metal ($vm_pkgs)"
+            else
+                warn "guest agents: bare-metal purge failed (apt exit $rc): left installed ($vm_pkgs)"
+            fi
+        fi
+    else
+        note "guest agents: kept (virtual machine: $virt)"
     fi
     ;;
 finish)

@@ -116,7 +116,7 @@ pub fn sha256_bytes(data: &[u8]) -> String {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         sha256_compress(&mut h, chunk);
     }
     format!(
@@ -205,7 +205,7 @@ pub fn sha256_file(path: &Path) -> Result<(u64, String), String> {
         }
         rem.extend_from_slice(&buf[..n]);
         let full = (rem.len() / 64) * 64;
-        for chunk in rem[..full].chunks_exact(64) {
+        for chunk in rem[..full].as_chunks::<64>().0 {
             sha256_compress(&mut h, chunk);
         }
         rem.drain(..full);
@@ -216,7 +216,7 @@ pub fn sha256_file(path: &Path) -> Result<(u64, String), String> {
         rem.push(0);
     }
     rem.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in rem.chunks_exact(64) {
+    for chunk in rem.as_chunks::<64>().0 {
         sha256_compress(&mut h, chunk);
     }
     Ok((
@@ -404,13 +404,14 @@ pub fn extract_https_host(url: &str) -> Result<String, String> {
     Ok(host)
 }
 
-/// Strictly validate that `url` is `https://` and (when `allowed_hosts` is non-empty) on one of
-/// the maker's listed hosts. Returns the validated lowercase hostname.
+/// Strictly validate that `url` is `https://` on one of the maker's listed hosts.
+/// Rejects empty host allowlists so callers cannot accidentally bypass host pinning.
 pub fn validate_https_url(url: &str, allowed_hosts: &[String]) -> Result<String, String> {
+    if allowed_hosts.is_empty() {
+        return Err("Refusing download: allowed HTTPS host list is empty.".to_string());
+    }
     let host = extract_https_host(url)?;
-    if !allowed_hosts.is_empty()
-        && !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host))
-    {
+    if !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
         return Err(format!(
             "Refusing download from {host}: not one of the maker's listed HTTPS hosts."
         ));
@@ -952,7 +953,20 @@ where
     if cancelled.load(Ordering::Relaxed) {
         return Err("Download cancelled.".to_string());
     }
+    let is_github_route = spec
+        .digest
+        .as_ref()
+        .is_some_and(|d| d.kind == "github-release")
+        || (spec.digest.is_none() && derive_github_releases_api(&spec.url).is_some());
     let mut allowed_hosts = spec.hosts.clone();
+    if is_github_route && allowed_hosts.is_empty() {
+        allowed_hosts = vec![
+            "api.github.com".to_string(),
+            "github.com".to_string(),
+            "objects.githubusercontent.com".to_string(),
+            "release-assets.githubusercontent.com".to_string(),
+        ];
+    }
     validate_https_url(&spec.url, &allowed_hosts)?;
 
     // Resolve final download URL + optional SHA-256 checksum
@@ -1425,6 +1439,48 @@ pub fn parse_gdbus_signal_line(line: &str, expected_token: &str) -> Option<Helpe
     }
 }
 
+/// Strictly check if a parsed helper D-Bus reply succeeded (`ok == true`).
+pub fn helper_ok(res: &Value) -> bool {
+    res.get("ok").and_then(Value::as_bool) == Some(true)
+}
+
+/// Extract a human-readable error message from a failed helper D-Bus reply.
+pub fn helper_error(res: &Value, fallback: &str) -> String {
+    res.get("error")
+        .or_else(|| res.get("note"))
+        .or_else(|| res.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+/// Strictly parse `gdbus call` output (`('{"ok": true, ...}',)`) into a JSON object.
+/// Defaults `ok` to `false` if omitted or invalid, and NEVER fabricates `"ok": true` on parse error.
+pub fn parse_gdbus_reply(stdout: &str) -> Value {
+    let trimmed = stdout.trim();
+    if let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let inner = inner.trim().trim_end_matches(',').trim();
+        if inner.starts_with('\'') || inner.starts_with('"') {
+            let args = parse_gvariant_args(inner);
+            if args.len() == 1 {
+                if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&args[0]) {
+                    if !matches!(map.get("ok"), Some(Value::Bool(_))) {
+                        map.insert("ok".to_string(), json!(false));
+                    }
+                    return Value::Object(map);
+                }
+            }
+        }
+    }
+    json!({
+        "ok": false,
+        "error": "The system helper returned an unreadable reply.",
+        "raw": trimmed,
+    })
+}
+
 /// Call `io.github.nfuaos.Install1.Run` over system D-Bus via `gdbus` (polkit-authorized).
 /// Strictly refuses to run in automation sessions!
 pub fn call_helper_run(request: &Value) -> Result<Value, String> {
@@ -1552,18 +1608,7 @@ where
         return Err(translate_dbus_error(&err));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    // gdbus prints `('{"ok": true, ...}',)`
-    if let Some(start) = stdout.find('{') {
-        if let Some(end) = stdout.rfind('}') {
-            let unescaped = stdout[start..=end]
-                .replace("\\\"", "\"")
-                .replace("\\'", "'");
-            if let Ok(val) = serde_json::from_str::<Value>(&unescaped) {
-                return Ok(val);
-            }
-        }
-    }
-    Ok(json!({"ok": true, "raw": stdout.trim()}))
+    Ok(parse_gdbus_reply(&stdout))
 }
 
 /// Answer a `Question` of a running job (`answers` = JSON object of question name to value).

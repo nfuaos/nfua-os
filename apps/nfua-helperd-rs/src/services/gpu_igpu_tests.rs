@@ -70,16 +70,21 @@ fn dgpu(r: &TempRoot, status: &str) {
 
 #[test]
 fn the_intel_floor_of_each_plan() {
-    for (plan, ac, battery) in [
-        ("power-saver", 300, 300),
-        ("balanced", 800, 300),
-        ("performance", 1000, 300),
-        ("max-performance", 1300, 300),
+    for (plan, desktop_ac, laptop_ac, battery) in [
+        ("power-saver", 300, 300, 300),
+        ("balanced", 800, 300, 300),
+        ("performance", 1000, 1000, 300),
+        ("max-performance", 1300, 1300, 300),
     ] {
-        assert_eq!(intel_floor(plan, false, 300, 1300), ac, "{plan}");
-        assert_eq!(intel_floor(plan, true, 300, 1300), battery, "{plan}");
+        assert_eq!(intel_floor(plan, false, false, 300, 1300), desktop_ac, "{plan} desktop");
+        assert_eq!(intel_floor(plan, true, false, 300, 1300), laptop_ac, "{plan} laptop");
+        assert_eq!(intel_floor(plan, true, true, 300, 1300), battery, "{plan} battery");
+        assert_eq!(intel_floor(plan, false, true, 300, 1300), battery, "{plan} desktop+bat");
     }
-    assert_eq!(intel_floor("balanced", false, 500, 500), 500);
+    assert_eq!(intel_floor("balanced", false, false, 500, 500), 500);
+    // Iris Xe (RPn 300 .. RP0 1500) & HD 4000 (RPn 350 .. RP0 1050) stay at RPn on laptop balanced!
+    assert_eq!(intel_floor("balanced", true, false, 300, 1500), 300);
+    assert_eq!(intel_floor("balanced", true, false, 350, 1050), 350);
 }
 
 #[test]
@@ -89,18 +94,20 @@ fn a_sleeping_nvidia_card_of_a_hybrid_laptop_is_never_woken() {
         laptop(&r, plugged);
         dgpu(&r, "suspended");
         i915(&r);
-        // A card tool that would answer: it must still never be started.
+        // A card tool that would answer: it must still never be started (neither GetInfo nor ApplyPowerPlan!).
         let run = MockRunner::new(|t, _| match t {
             Tool::GpuSmi => ok("0, 00000000:01:00.0, Card\n"),
             _ => ok(""),
         });
+        let info = bench(&r, &run).json("GetInfo", &());
+        assert!(smi_calls(&run).is_empty(), "GetInfo woke RTD3 card: {:?}", run.lines());
+        assert_eq!((&info["nvidia_rtd3_suspended"], &info["card"]), (&json!(true), &Value::Null));
         let v = bench(&r, &run).json("ApplyPowerPlan", &("balanced",));
         assert!(smi_calls(&run).is_empty(), "{:?}", run.lines());
         assert_eq!((&v["nvidia_rtd3_suspended"], &v["vendor"]), (&json!(true), &json!("intel")));
-        let want = if plugged { "800" } else { "300" };
-        assert_eq!(r.read(&format!("{I915}/gt_min_freq_mhz")), want);
-        assert_eq!(v["intel"][0]["min_freq_mhz"], json!(want.parse::<u32>().unwrap()));
-        // The boot job leaves it asleep as well (on AC power).
+        assert_eq!(r.read(&format!("{I915}/gt_min_freq_mhz")), "300");
+        assert_eq!(v["intel"][0]["min_freq_mhz"], json!(300));
+        // The boot job leaves it asleep as well (on AC power) and keeps i915 at RPn.
         let said = Mutex::new(Vec::<String>::new());
         let say = |t: &str| said.lock().unwrap().push(t.to_string());
         assert_eq!(boot_apply(r.config(), run.clone(), &say), 0);
@@ -109,6 +116,18 @@ fn a_sleeping_nvidia_card_of_a_hybrid_laptop_is_never_woken() {
             assert!(said.lock().unwrap().iter().any(|l| l.contains("runtime D3")));
         }
     }
+    // Tablet chassis 30 counts as a laptop too.
+    let r = temp_root("gpu-rtd3-tablet");
+    r.write("/sys/class/dmi/id/chassis_type", "30\n");
+    dgpu(&r, "suspended");
+    i915(&r);
+    let run = MockRunner::new(|t, _| match t {
+        Tool::GpuSmi => ok("0, 00000000:01:00.0, Card\n"),
+        _ => ok(""),
+    });
+    assert_eq!(boot_apply(r.config(), run.clone(), &|_| {}), 0);
+    assert!(smi_calls(&run).is_empty(), "chassis 30 must treat as laptop");
+
     // Awake, the card tool is used as before.
     let r = temp_root("gpu-rtd3-awake");
     laptop(&r, true);
@@ -117,7 +136,7 @@ fn a_sleeping_nvidia_card_of_a_hybrid_laptop_is_never_woken() {
     let v = bench(&r, &run).json("ApplyPowerPlan", &("balanced",));
     assert!(!smi_calls(&run).is_empty());
     assert!(v.get("nvidia_rtd3_suspended").is_none());
-    // A desktop never skips the card tool, even with a sleeping card.
+    // A desktop never skips the card tool on ApplyPowerPlan, even with a sleeping card.
     let r = temp_root("gpu-rtd3-desktop");
     dgpu(&r, "suspended");
     let run = no_card_tool();
@@ -128,9 +147,9 @@ fn a_sleeping_nvidia_card_of_a_hybrid_laptop_is_never_woken() {
 #[test]
 fn intel_i915_and_xe_follow_all_four_plans() {
     let cases: [(&str, [u32; 2], [u32; 2]); 4] = [
-        // (plan, [i915 AC, xe AC]); on battery always the lowest.
+        // (plan, [i915 laptop AC, xe laptop AC]); on battery & laptop balanced always RPn.
         ("power-saver", [300, 400], [300, 400]),
-        ("balanced", [800, 1200], [300, 400]),
+        ("balanced", [300, 400], [300, 400]),
         ("performance", [1000, 1520], [300, 400]),
         ("max-performance", [1300, 2000], [300, 400]),
     ];
@@ -153,6 +172,13 @@ fn intel_i915_and_xe_follow_all_four_plans() {
             }
         }
     }
+    // Desktop Intel balanced still raises the floor to 50%.
+    let r = temp_root("gpu-intel-desktop-bal");
+    i915(&r);
+    let v = bench(&r, &no_card_tool()).json("ApplyPowerPlan", &("balanced",));
+    assert_eq!(r.read(&format!("{I915}/gt_min_freq_mhz")), "800");
+    assert_eq!(v["intel"][0]["min_freq_mhz"], 800);
+
     // A floor never passes the user's lower upper limit.
     let r = temp_root("gpu-intel-max");
     i915(&r);
@@ -180,13 +206,15 @@ fn the_boot_job_tunes_amd_only_and_intel_only_computers() {
         assert_eq!(boot_apply(r.config(), no_card_tool(), &say), 0, "{file:?}");
         assert_eq!(r.read(AMD_LEVEL_FILE), want, "{file:?}");
     }
-    // Intel only, i915 and xe: the balanced floor by default, the kept plan otherwise.
-    for (setup, min) in [(i915 as fn(&TempRoot), format!("{I915}/gt_min_freq_mhz")), (xe, format!("{XE}/min_freq"))] {
+    // Intel only, i915 and xe: hardware default (RPn) when no explicit user plan is saved!
+    for (setup, min, want_default) in [
+        (i915 as fn(&TempRoot), format!("{I915}/gt_min_freq_mhz"), "300"),
+        (xe, format!("{XE}/min_freq"), "400"),
+    ] {
         let r = temp_root("gpu-boot-intel");
         setup(&r);
         assert_eq!(boot_apply(r.config(), no_card_tool(), &say), 0);
-        let balanced = r.read(&min);
-        assert!(balanced == "800" || balanced == "1200", "{balanced}");
+        assert_eq!(r.read(&min), want_default);
         r.write(CLOCK_FILE, r#"{"mode": "max", "plan": "max-performance"}"#);
         assert_eq!(boot_apply(r.config(), no_card_tool(), &say), 0);
         assert!(r.read(&min) == "1300" || r.read(&min) == "2000");

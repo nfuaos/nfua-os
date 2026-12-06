@@ -20,6 +20,7 @@ use std::sync::OnceLock;
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 
@@ -55,19 +56,19 @@ impl DialogMode {
 
     pub fn default_title(self) -> &'static str {
         match self {
-            Self::Open => "Open",
-            Self::Save => "Save As",
-            Self::SaveFiles => "Select Folder",
-            Self::Folder => "Select Folder",
+            Self::Open => i18n::t(MsgKey::Open),
+            Self::Save => i18n::tr("Save As"),
+            Self::SaveFiles => i18n::tr("Select Folder"),
+            Self::Folder => i18n::tr("Select Folder"),
         }
     }
 
     pub fn default_accept_label(self) -> &'static str {
         match self {
-            Self::Open => "Open",
-            Self::Save => "Save",
-            Self::SaveFiles => "Save",
-            Self::Folder => "Select Folder",
+            Self::Open => i18n::t(MsgKey::Open),
+            Self::Save => i18n::t(MsgKey::Save),
+            Self::SaveFiles => i18n::t(MsgKey::Save),
+            Self::Folder => i18n::tr("Select Folder"),
         }
     }
 }
@@ -429,13 +430,23 @@ pub fn strip_unsafe_chars(text: &str) -> String {
 
 /// Sanitize an untrusted portal-supplied filename so it never escapes the chosen folder.
 pub fn sanitize_name(raw: &str) -> String {
+    let base = sanitize_entry_name(raw);
+    if base.starts_with('~') {
+        return String::new();
+    }
+    base
+}
+
+/// Sanitize a single-segment filename while preserving literal leading `~` (e.g. `~notes.txt`,
+/// `~$draft.docx`) when typed or picked inside the active directory.
+pub fn sanitize_entry_name(raw: &str) -> String {
     let cleaned = strip_unsafe_chars(raw.split('\0').next().unwrap_or(""));
     if cleaned.is_empty() {
         return String::new();
     }
     let normalized = cleaned.replace('\\', "/");
     let base = normalized.rsplit('/').next().unwrap_or("");
-    if base.is_empty() || base == "." || base == ".." || base.starts_with('~') {
+    if base.is_empty() || base == "." || base == ".." {
         return String::new();
     }
     base.to_string()
@@ -484,10 +495,9 @@ pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let path_part = if rest.starts_with('/') {
         rest
-    } else if let Some(idx) = rest.find('/') {
-        &rest[idx..]
     } else {
-        return None;
+        let idx = rest.find('/')?;
+        &rest[idx..]
     };
     let mut raw = Vec::with_capacity(path_part.len());
     let bytes = path_part.as_bytes();
@@ -848,13 +858,14 @@ impl FileFilter {
     /// Case-insensitive globs (`*.[pP][nN][gG]`) are shown as `*.png` and patterns that only
     /// differ in case are listed once; [`Self::matches`] still uses the exact raw `globs`.
     pub fn label(&self) -> String {
+        let disp_name = i18n::tr_dyn(&self.name);
         if self.name.contains('(') || self.globs.is_empty() {
-            return self.name.clone();
+            return disp_name.into_owned();
         }
         let shown = display_globs(&self.globs);
         let more = if shown.len() > 6 { ";..." } else { "" };
         let shown: Vec<&str> = shown.iter().take(6).map(String::as_str).collect();
-        format!("{} ({}{})", self.name, shown.join(";"), more)
+        format!("{} ({}{})", disp_name, shown.join(";"), more)
     }
 
     pub fn matches(&self, filename: &str) -> bool {
@@ -1054,7 +1065,7 @@ pub fn is_pattern(text: &str) -> bool {
 pub fn resolve_entry(text: &str, folder: &Path, allow_path: bool) -> PathBuf {
     let t = text.trim();
     if !allow_path {
-        let base = sanitize_name(t);
+        let base = sanitize_entry_name(t);
         return normalize_path(&folder.join(base));
     }
     let decoded = if t.starts_with("file://") {
@@ -1198,13 +1209,15 @@ pub fn interpret(
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("file");
-            return InterpretAction::Error(format!(
-                "{bn}\nFile not found.\nCheck the file name and try again."
-            ));
+            return InterpretAction::Error(if i18n::current_locale() == "en" {
+                format!("{bn}\nFile not found.\nCheck the file name and try again.")
+            } else {
+                format!("{bn}\n{}", i18n::tr("One or more items could not be processed:"))
+            });
         }
         return InterpretAction::Accept(resolved);
     }
-    if !allow_path && sanitize_name(&names[0]).is_empty() {
+    if !allow_path && sanitize_entry_name(&names[0]).is_empty() {
         return InterpretAction::None;
     }
     let p = resolve_entry(&names[0], folder, allow_path);
@@ -1212,29 +1225,45 @@ pub fn interpret(
         if p.is_dir() {
             return InterpretAction::Accept(vec![p]);
         }
-        return InterpretAction::Error(format!(
-            "{}\nPath does not exist.\nCheck the path and try again.",
-            p.display()
-        ));
+        return InterpretAction::Error(if i18n::current_locale() == "en" {
+            format!(
+                "{}\nPath does not exist.\nCheck the path and try again.",
+                p.display()
+            )
+        } else {
+            format!("{}\n{}", p.display(), i18n::tr("Invalid source paths"))
+        });
     }
     if p.is_dir() {
         return InterpretAction::Navigate(p);
     }
     let parent = p.parent().unwrap_or_else(|| Path::new("/"));
     if !parent.is_dir() {
-        return InterpretAction::Error(format!(
-            "{}\nPath does not exist.\nCheck the path and try again.",
-            parent.display()
-        ));
+        return InterpretAction::Error(if i18n::current_locale() == "en" {
+            format!(
+                "{}\nPath does not exist.\nCheck the path and try again.",
+                parent.display()
+            )
+        } else {
+            format!("{}\n{}", parent.display(), i18n::tr("Invalid source paths"))
+        });
     }
     if mode == DialogMode::Open {
         if p.exists() {
             return InterpretAction::Accept(vec![p]);
         }
-        return InterpretAction::Error(format!(
-            "{}\nFile not found.\nCheck the file name and try again.",
-            names[0]
-        ));
+        return InterpretAction::Error(if i18n::current_locale() == "en" {
+            format!(
+                "{}\nFile not found.\nCheck the file name and try again.",
+                names[0]
+            )
+        } else {
+            format!(
+                "{}\n{}",
+                names[0],
+                i18n::tr("One or more items could not be processed:")
+            )
+        });
     }
     // Save mode
     let with_e = with_ext(&names[0], flt);
@@ -1244,15 +1273,20 @@ pub fn interpret(
     }
     let sp_parent = sp.parent().unwrap_or_else(|| Path::new("/"));
     if !sp_parent.is_dir() {
-        return InterpretAction::Error(format!(
-            "{}\nPath does not exist.\nCheck the path and try again.",
-            sp_parent.display()
-        ));
+        return InterpretAction::Error(if i18n::current_locale() == "en" {
+            format!(
+                "{}\nPath does not exist.\nCheck the path and try again.",
+                sp_parent.display()
+            )
+        } else {
+            format!("{}\n{}", sp_parent.display(), i18n::tr("Invalid source paths"))
+        });
     }
     if !is_writable_dir(sp_parent) {
         return InterpretAction::Error(format!(
-            "{}\nYou can't save here. Please choose another location.",
-            sp_parent.display()
+            "{}\n{}",
+            sp_parent.display(),
+            i18n::tr("You can't save here. Please choose another location.")
         ));
     }
     if sp.symlink_metadata().is_ok() {
@@ -1385,6 +1419,7 @@ mod tests {
 
     #[test]
     fn case_fold_globs_get_a_clean_label_but_match_exactly_as_sent() {
+        let _guard = crate::test_locale_guard("en");
         assert_eq!(display_glob("*.[pP][nN][gG]"), "*.png");
         assert_eq!(display_glob("*.[Pp][Nn][Gg]"), "*.png");
         assert_eq!(display_glob("*.[jJ][pP][eE][gG]"), "*.jpeg");
@@ -1438,6 +1473,7 @@ mod tests {
 
     #[test]
     fn test_filter_label_matches_and_ext() {
+        let _guard = crate::test_locale_guard("en");
         let f_txt = FileFilter::new(
             "Text Documents",
             vec![(0, "*.txt".into()), (0, "*.md".into())],
@@ -1469,6 +1505,7 @@ mod tests {
 
     #[test]
     fn test_interpret_modes() {
+        let _guard = crate::test_locale_guard("en");
         let tmp = env::temp_dir().join(format!("nfua-rust-lab-fdcore-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("sub")).unwrap();
@@ -1498,6 +1535,27 @@ mod tests {
         assert_eq!(
             interpret("sub", &tmp, DialogMode::Folder, None, false, true),
             InterpretAction::Accept(vec![tmp.join("sub")])
+        );
+
+        // Typed and selected filenames beginning with '~' (e.g. backup/temp files) stay preserved
+        // cleanly without breaking portal `sanitize_name("~root") == ""`.
+        let tilde_file = tmp.join("~notes.txt");
+        fs::write(&tilde_file, b"tilde").unwrap();
+        assert_eq!(
+            interpret("~notes.txt", &tmp, DialogMode::Open, None, false, true),
+            InterpretAction::Accept(vec![tilde_file.clone()])
+        );
+        assert_eq!(
+            interpret("~notes.txt", &tmp, DialogMode::Open, None, false, false),
+            InterpretAction::Accept(vec![tilde_file.clone()])
+        );
+        assert_eq!(
+            interpret("~new_draft", &tmp, DialogMode::Save, Some(&flt), false, true),
+            InterpretAction::Accept(vec![tmp.join("~new_draft.txt")])
+        );
+        assert_eq!(
+            interpret("~notes.txt", &tmp, DialogMode::Save, Some(&flt), false, false),
+            InterpretAction::Replace(tilde_file)
         );
 
         let _ = fs::remove_dir_all(&tmp);

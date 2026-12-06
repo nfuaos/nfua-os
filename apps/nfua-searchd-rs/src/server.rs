@@ -11,7 +11,11 @@
 
 use crate::catalog::{self, Catalog};
 use crate::config::{startup_config_file, Excluder, SearchConfig, SearchPaths};
-use crate::index::{trim_heap, tune_allocator, SearchIndex, SysThrottle};
+use crate::index::{
+    prepare_single_upsert, trim_heap, tune_allocator, PreparedUpsert, SearchIndex, SysThrottle,
+    UpsertParentInfo,
+};
+use crate::power_cmd;
 use crate::query;
 use crate::usage::{now_secs, UsageStore};
 use nfua_common_rs::config;
@@ -69,7 +73,7 @@ extern "C" fn on_signal(_sig: libc::c_int) {
     STOP_FLAG.store(true, Ordering::SeqCst);
     let fd = WAKE_WRITE_FD.load(Ordering::SeqCst);
     if fd >= 0 {
-        let byte = [b'x'];
+        let byte = *b"x";
         // SAFETY: `write` is async-signal-safe; non-blocking pipe write wakes `poll`.
         unsafe {
             libc::write(fd, byte.as_ptr().cast(), 1);
@@ -98,7 +102,7 @@ fn make_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 }
 
 fn poke_pipe(fd: RawFd) {
-    let b = [b'x'];
+    let b = *b"x";
     // SAFETY: Valid non-blocking pipe fd.
     unsafe {
         libc::write(fd, b.as_ptr().cast(), 1);
@@ -655,13 +659,25 @@ fn run_indexer_loop(shared: Arc<SharedState>, cmd_r: OwnedFd) {
                     WatcherCmd::Rescan(Some(target)) => {
                         let cfg_snap = read_lock(&shared.cfg).clone();
                         let excluder = Excluder::from_config(&cfg_snap, &shared.spaths);
-                        let sub_dirs = {
-                            let mut idx_w = write_lock(&shared.index);
-                            let d = idx_w.rescan_subtree(&target, &cfg_snap, &excluder);
-                            if d.is_some() {
-                                let _ = idx_w.save_to_disk(&shared.spaths.index_db);
+                        // Lock-free subtree crawl & pdftotext/unzip extraction outside write_lock!
+                        let plan = {
+                            let idx_r = read_lock(&shared.index);
+                            idx_r.prepare_rescan_plan(&target)
+                        };
+                        let sub_dirs = match plan {
+                            Some(p) => {
+                                let done = p.execute(&cfg_snap, &excluder);
+                                let d = {
+                                    let mut idx_w = write_lock(&shared.index);
+                                    idx_w.commit_rescan(done)
+                                };
+                                if d.is_some() {
+                                    let idx_r = read_lock(&shared.index);
+                                    let _ = idx_r.save_to_disk(&shared.spaths.index_db);
+                                }
+                                d
                             }
-                            d
+                            None => None,
                         };
                         match sub_dirs {
                             Some(dirs) => {
@@ -708,13 +724,22 @@ fn run_indexer_loop(shared: Arc<SharedState>, cmd_r: OwnedFd) {
                     WatcherCmd::Check(path) => {
                         let cfg_snap = read_lock(&shared.cfg).clone();
                         let excluder = Excluder::from_config(&cfg_snap, &shared.spaths);
-                        let mut idx_w = write_lock(&shared.index);
-                        if fs::symlink_metadata(&path).is_err() {
-                            idx_w.remove_path(&path);
+                        let pinfo = {
+                            let idx_r = read_lock(&shared.index);
+                            idx_r.lookup_upsert_parent(&path)
+                        };
+                        let op = if let Some(info) = pinfo {
+                            prepare_single_upsert(&path, &info, &cfg_snap, &excluder)
+                        } else if fs::symlink_metadata(&path).is_err() {
+                            PreparedUpsert::Remove(path)
                         } else {
-                            let _ = idx_w.upsert_path(&path, &cfg_snap, &excluder);
+                            PreparedUpsert::Ignore
+                        };
+                        if !matches!(op, PreparedUpsert::Ignore) {
+                            let mut idx_w = write_lock(&shared.index);
+                            let _ = idx_w.commit_prepared_upsert(op);
+                            index_dirty = true;
                         }
-                        index_dirty = true;
                     }
                 }
             }
@@ -818,43 +843,46 @@ fn run_indexer_loop(shared: Arc<SharedState>, cmd_r: OwnedFd) {
                 if !touched_files.is_empty() {
                     let cfg_snap = read_lock(&shared.cfg).clone();
                     let excluder = Excluder::from_config(&cfg_snap, &shared.spaths);
-                    let mut new_dirs = Vec::new();
                     let count = touched_files.len() as u64;
+                    // Phase 1: Look up parents quickly under a shared read lock.
+                    let parent_infos: Vec<Option<UpsertParentInfo>> = {
+                        let idx_r = read_lock(&shared.index);
+                        touched_files
+                            .iter()
+                            .map(|(p, removed)| {
+                                if *removed {
+                                    None
+                                } else {
+                                    idx_r.lookup_upsert_parent(p)
+                                }
+                            })
+                            .collect()
+                    };
+                    // Phase 2: Perform all stat, subtree walks, .nosearch/depth checks, and
+                    // external pdftotext/unzip extraction completely outside ANY index lock!
+                    let ops: Vec<PreparedUpsert> = touched_files
+                        .into_iter()
+                        .zip(parent_infos)
+                        .filter_map(|((path, removed), pinfo)| {
+                            if removed {
+                                Some(PreparedUpsert::Remove(path))
+                            } else {
+                                let info = pinfo?;
+                                Some(prepare_single_upsert(&path, &info, &cfg_snap, &excluder))
+                            }
+                        })
+                        .collect();
+                    // Phase 3: Commit in-memory mutations quickly under write_lock.
+                    let mut new_dirs = Vec::new();
                     {
                         let mut idx_w = write_lock(&shared.index);
-                        for (path, removed) in touched_files {
-                            if removed {
-                                idx_w.remove_path(&path);
-                            } else if let Some(new_dir) =
-                                idx_w.upsert_path(&path, &cfg_snap, &excluder)
-                            {
-                                new_dirs.push(new_dir);
-                            }
+                        for op in ops {
+                            new_dirs.extend(idx_w.commit_prepared_upsert(op));
                         }
                     }
                     if let Some(ref mut wt) = watches {
                         for d in &new_dirs {
                             wt.add(d, WatchKind::IndexedDir);
-                        }
-                    }
-                    // Also index any children inside newly-created/moved-in directories
-                    if !new_dirs.is_empty() {
-                        let mut dir_stack = new_dirs;
-                        let mut idx_w = write_lock(&shared.index);
-                        while let Some(d) = dir_stack.pop() {
-                            if let Ok(rd) = fs::read_dir(&d) {
-                                for dent in rd.flatten() {
-                                    let child = dent.path();
-                                    if let Some(sub_dir) =
-                                        idx_w.upsert_path(&child, &cfg_snap, &excluder)
-                                    {
-                                        if let Some(ref mut wt) = watches {
-                                            wt.add(&sub_dir, WatchKind::IndexedDir);
-                                        }
-                                        dir_stack.push(sub_dir);
-                                    }
-                                }
-                            }
                         }
                     }
                     // Back off gently under heavy CPU load or battery discharging
@@ -946,6 +974,8 @@ fn dispatch_op(
                 && !key.is_empty()
                 && !key.starts_with("web:")
                 && !key.starts_with("calc:")
+                && !key.starts_with("color:")
+                && !key.starts_with("cmd:")
                 && !key.starts_with("url:")
             {
                 mutex_lock(&shared.usage).opened(key, name, &q);
@@ -1051,6 +1081,21 @@ fn dispatch_op(
             mutex_lock(&shared.usage).clear();
             Some(json!({}))
         }
+        "power_exec" => {
+            let kind = req.get("kind").and_then(Value::as_str).unwrap_or("");
+            let target = req.get("target").and_then(Value::as_str).unwrap_or("");
+            let dry = req
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let rep = power_cmd::execute_power_command(kind, target, None, dry);
+            Some(json!({
+                "ok": rep.ok,
+                "dry_run": rep.dry_run,
+                "applied": rep.applied,
+                "message": rep.message,
+            }))
+        }
         "quit" => {
             STOP_FLAG.store(true, Ordering::SeqCst);
             shared.send_cmd(WatcherCmd::Quit);
@@ -1151,12 +1196,7 @@ fn handle_client(shared: Arc<SharedState>, mut stream: UnixStream) {
                 Some("search" | "query")
             )
         };
-        let last_search = reqs
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| is_search_req(r))
-            .map(|(i, _)| i)
-            .last();
+        let last_search = reqs.iter().rposition(is_search_req);
 
         for (i, req) in reqs.iter().enumerate() {
             let rid = req.get("id").cloned().unwrap_or(Value::Null);

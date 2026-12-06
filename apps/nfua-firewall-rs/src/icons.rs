@@ -93,7 +93,7 @@ impl FirewallIcons {
             let ic = self.get("app", sz, pal).clone();
             out.push(ic.w);
             out.push(ic.h);
-            for px in ic.rgba.chunks_exact(4) {
+            for px in ic.rgba.as_chunks::<4>().0 {
                 let a = px[3] as u32;
                 let r = px[0] as u32;
                 let g = px[1] as u32;
@@ -283,6 +283,7 @@ impl Canvas {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stroke_arc(
         &mut self,
         cx: f32,
@@ -748,7 +749,11 @@ pub fn draw_checkbox_clipped<S: PixelTarget>(
     if r.intersect(clip).is_empty() {
         return;
     }
-    let rad = (size / 4).max(2);
+    let rad = if pal.corner_style.is_rounded() {
+        (size / 4).max(2)
+    } else {
+        0
+    };
     let border_col = if !enabled {
         pal.disabled_text
     } else if checked {
@@ -824,7 +829,7 @@ mod tests {
             assert_eq!(ic.w, 32);
             assert_eq!(ic.h, 32);
             assert!(
-                ic.rgba.chunks_exact(4).any(|p| p[3] > 0),
+                ic.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
                 "icon {name} rendered empty"
             );
         }

@@ -10,7 +10,8 @@ static NEXT_DISP: AtomicU32 = AtomicU32::new(270);
 use nfua_common_rs::ipc::{self, AskResult};
 use serde_json::{json, Value};
 use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{ConnectionExt, GrabMode, GrabStatus};
+use x11rb::protocol::shape::{self, SK};
+use x11rb::protocol::xproto::{ConnectionExt, GrabMode, GrabStatus, MapState};
 use x11rb::protocol::xtest::ConnectionExt as XTestExt;
 use x11rb::rust_connection::RustConnection;
 
@@ -242,12 +243,50 @@ fn xtest_ctrl_key(conn: &RustConnection, root: u32, ctrl_kc: u8, kc: u8) {
     conn.flush().unwrap();
 }
 
+fn rect_center_screen(gx: i16, gy: i16, r: &Value) -> (i16, i16) {
+    let rx = r[0].as_i64().expect("rect x") as i16;
+    let ry = r[1].as_i64().expect("rect y") as i16;
+    let rw = r[2].as_i64().expect("rect w") as i16;
+    let rh = r[3].as_i64().expect("rect h") as i16;
+    (gx + rx + rw / 2, gy + ry + rh / 2)
+}
+
+fn find_mapped_window(
+    conn: &RustConnection,
+    root: u32,
+    min_w: u16,
+    min_h: u16,
+) -> Option<(u32, i16, i16, u16, u16)> {
+    let tree = conn.query_tree(root).unwrap().reply().unwrap();
+    let mut found = None;
+    for w in tree.children {
+        if let Ok(ck) = conn.get_window_attributes(w) {
+            if let Ok(attr) = ck.reply() {
+                if attr.map_state == MapState::VIEWABLE {
+                    if let Ok(g) = conn.get_geometry(w).unwrap().reply() {
+                        if g.width >= min_w && g.height >= min_h {
+                            found = Some((w, g.x, g.y, g.width, g.height));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+fn rects_contain(rects: &[x11rb::protocol::xproto::Rectangle], x: i16, y: i16) -> bool {
+    rects
+        .iter()
+        .any(|r| x >= r.x && y >= r.y && x < r.x + r.width as i16 && y < r.y + r.height as i16)
+}
+
 #[test]
 fn test_presets_wheel_xshape_raii_ungrab_and_xtest_keys() {
     let mut env = HiddenXvfb::start("presets-wheel");
     env.spawn_daemon();
 
-    // 1. Open wheel & verify grab + paint
+    // 1. Open wheel & verify grab + paint + circular XShape mask (zero dark corners!)
     assert_eq!(
         ipc::ask(&env.sock(), "WHEEL", Duration::from_secs(2)),
         AskResult::Reply("OK".into())
@@ -257,9 +296,27 @@ fn test_presets_wheel_xshape_raii_ungrab_and_xtest_keys() {
     assert_eq!(st["wheel"]["grab_keyboard"], Value::Bool(true));
     assert!(st["wheel"]["paints"].as_u64().unwrap_or(0) >= 1);
 
-    // 2. Live X11 XTest key '1' selects Max FPS and releases grab via RAII Drop
     let (c2, s2) = RustConnection::connect(Some(&env.display)).unwrap();
     let root2 = c2.setup().roots[s2].root;
+    let (wheel_win, _wx, _wy, ww, wh) =
+        find_mapped_window(&c2, root2, 600, 600).expect("wheel window must be mapped");
+    assert_eq!((ww, wh), (720, 720), "200% HiDPI wheel must be 720x720");
+    let sr = shape::get_rectangles(&c2, wheel_win, SK::BOUNDING)
+        .unwrap()
+        .reply()
+        .unwrap();
+    assert!(
+        rects_contain(&sr.rectangles, 360, 360),
+        "circular XShape mask must cover wheel center"
+    );
+    for &(cx, cy) in &[(0i16, 0i16), (719, 0), (0, 719), (719, 719)] {
+        assert!(
+            !rects_contain(&sr.rectangles, cx, cy),
+            "corner ({cx},{cy}) must be clipped out by circular XShape mask"
+        );
+    }
+
+    // 2. Live X11 XTest key '1' selects Max FPS and releases grab via RAII Drop
     let kc_1 = find_keycode(&c2, b'1' as u32);
     xtest_key(&c2, root2, kc_1);
     std::thread::sleep(Duration::from_millis(120));
@@ -316,7 +373,28 @@ fn test_presets_wheel_xshape_raii_ungrab_and_xtest_keys() {
     assert_eq!(st_click["active"], Value::Null);
     assert_eq!(st_click["wheel_active"], json!("normal"));
 
-    // 3. Re-open wheel & CANCEL
+    // 3. Re-open wheel at screen center & click the center hub Edit pill -> opens Visual Customizer
+    c3.xtest_fake_input(6, 0, 0, root3, 1920, 1080, 0).unwrap();
+    c3.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        ipc::ask(&env.sock(), "WHEEL", Duration::from_secs(2)),
+        AskResult::Reply("OK".into())
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    // Hub Edit pill sits at (center_x, center_y + 23 * 2 = 1080 + 46 = 1126)
+    xtest_click(&c3, root3, 1920, 1126);
+    std::thread::sleep(Duration::from_millis(200));
+    let st_edit = env.status();
+    assert_eq!(st_edit["wheel"]["visible"], Value::Bool(false), "Edit click closes wheel");
+    assert_eq!(st_edit["visible"], Value::Bool(true), "Edit click opens Configurator");
+    assert_eq!(st_edit["editor"]["tab"], json!("wheel"));
+    assert_eq!(
+        ipc::ask(&env.sock(), "CLOSE-EDITOR", Duration::from_secs(2)),
+        AskResult::Reply("OK".into())
+    );
+
+    // 4. Re-open wheel & CANCEL
     assert_eq!(
         ipc::ask(&env.sock(), "WHEEL", Duration::from_secs(2)),
         AskResult::Reply("OK".into())
@@ -352,46 +430,81 @@ fn test_configurator_live_xtest_interactions_and_geom_save() {
     // Locate the Configurator window on Xvfb to compute exact screen coordinates
     let (conn, snum) = RustConnection::connect(Some(&env.display)).unwrap();
     let root = conn.setup().roots[snum].root;
-    let tree = conn.query_tree(root).unwrap().reply().unwrap();
-    let mut ed_geom = None;
-    for w in tree.children {
-        if let Ok(ck) = conn.get_window_attributes(w) {
-            if let Ok(attr) = ck.reply() {
-                if attr.map_state == x11rb::protocol::xproto::MapState::VIEWABLE {
-                    if let Ok(g) = conn.get_geometry(w).unwrap().reply() {
-                        if g.width > 1500 && g.height > 1000 {
-                            ed_geom = Some((w, g.x, g.y, g.width, g.height));
-                        }
-                    }
-                }
-            }
+    let (_ed_win, gx, gy, gw, gh) =
+        find_mapped_window(&conn, root, 1500, 1000).expect("Configurator window must be mapped");
+    assert_eq!(gw, 2280, "Default 200% HiDPI width = 1140 * 2");
+    assert_eq!(gh, 1160, "Default 200% HiDPI height = 580 * 2");
+
+    if let Ok(dir) = std::env::var("NFUA_PRESETS_CFG_PREVIEW_DIR") {
+        if !dir.is_empty() {
+            let p = Path::new(&dir);
+            let _ = fs::create_dir_all(p);
+            let shot_cmd = format!("SHOT {}", p.join("presets_cfg_wheel.png").display());
+            assert_eq!(
+                ipc::ask(&env.sock(), &shot_cmd, Duration::from_secs(3)),
+                AskResult::Reply("OK".into())
+            );
         }
     }
-    let (_ed_win, gx, gy, gw, gh) = ed_geom.expect("Configurator window must be mapped");
-    assert_eq!(gw, 2280, "Default 200% HiDPI width = 1140 * 2");
-    assert_eq!(gh, 1780, "Default 200% HiDPI height = 890 * 2");
 
-    // Click "Add" button in Wheel presets card: it sits at the card's bottom, so it
-    // moves with the 890 logical px window height (logical x ~ 64, y ~ 778 -> physical * 2)
-    xtest_click(&conn, root, gx + 128, gy + 1556);
+    // Click "+ Add Slice" pill button in right slice bar using live ui_rects
+    let add_r = &st["editor"]["ui_rects"]["add_slice"];
+    let (ax, ay) = rect_center_screen(gx, gy, add_r);
+    xtest_click(&conn, root, ax, ay);
     std::thread::sleep(Duration::from_millis(150));
     let st_add = env.status();
     assert_eq!(
         st_add["editor"]["presets"].as_array().unwrap().len(),
         4,
-        "Clicking Add button via XTest must append Preset 1"
+        "Clicking + Add Slice via XTest must append Slice 4"
     );
     assert_eq!(st_add["editor"]["changed"], Value::Bool(true));
 
-    // Press Ctrl+S via XTest to save settings.json
+    // Click Neon Cyan rim swatch (#00e5ff), FPS 60 pill, and V-Sync On pill visually via XTest!
+    let (sw_x, sw_y) = rect_center_screen(gx, gy, &st_add["editor"]["ui_rects"]["swatch_2"]);
+    xtest_click(&conn, root, sw_x, sw_y);
+    std::thread::sleep(Duration::from_millis(100));
+    let st_sw = env.status();
+    assert_eq!(st_sw["editor"]["current_preset"]["colour"], json!("#00e5ff"));
+
+    let (fx, fy) = rect_center_screen(gx, gy, &st_sw["editor"]["ui_rects"]["fps_60"]);
+    xtest_click(&conn, root, fx, fy);
+    std::thread::sleep(Duration::from_millis(100));
+    let st_fps = env.status();
+    assert_eq!(st_fps["editor"]["current_preset"]["settings"]["fps_cap"], json!(60));
+
+    let (vx, vy) = rect_center_screen(gx, gy, &st_fps["editor"]["ui_rects"]["vsync_on"]);
+    xtest_click(&conn, root, vx, vy);
+    std::thread::sleep(Duration::from_millis(100));
+    let st_vs = env.status();
+    assert_eq!(st_vs["editor"]["current_preset"]["settings"]["vsync"], Value::Bool(true));
+
+    // Press Ctrl+S or Save & Apply via XTest to save settings.json cleanly inside test fence
+    let (sax, say) = rect_center_screen(gx, gy, &st_vs["editor"]["ui_rects"]["save_apply"]);
+    xtest_click(&conn, root, sax, say);
+    std::thread::sleep(Duration::from_millis(150));
+    let st_saved = env.status();
+    assert_eq!(st_saved["editor"]["changed"], Value::Bool(false));
+    assert!(
+        st_saved["editor"]["status"].as_str().unwrap_or("").starts_with("Saved"),
+        "expected Saved status, got {:?}",
+        st_saved["editor"]["status"]
+    );
+    let saved_txt = fs::read_to_string(env.cfg.join("nfua/presets/settings.json")).unwrap();
+    let saved_json: Value = serde_json::from_str(&saved_txt).unwrap();
+    assert_eq!(saved_json["presets"].as_array().unwrap().len(), 4);
+
+    // Verify Ctrl+S also saves cleanly after making another change
+    let (u_x, u_y) = rect_center_screen(gx, gy, &st_saved["editor"]["ui_rects"]["fps_uncapped"]);
+    xtest_click(&conn, root, u_x, u_y);
+    std::thread::sleep(Duration::from_millis(80));
     let kc_ctrl = find_keycode(&conn, 0xffe3); // XK_Control_L
     let kc_s = find_keycode(&conn, b's' as u32);
     xtest_ctrl_key(&conn, root, kc_ctrl, kc_s);
     std::thread::sleep(Duration::from_millis(150));
-    let st_saved = env.status();
-    assert_eq!(st_saved["editor"]["changed"], Value::Bool(false));
-    assert_eq!(st_saved["editor"]["status"], json!("Saved."));
-    assert!(env.cfg.join("nfua/presets/settings.json").is_file());
+    let st_saved2 = env.status();
+    assert_eq!(st_saved2["editor"]["changed"], Value::Bool(false));
+    assert_eq!(st_saved2["editor"]["status"], json!("Saved"));
 
     // Switch to Start button tab
     assert_eq!(
@@ -402,6 +515,16 @@ fn test_configurator_live_xtest_interactions_and_geom_save() {
     let st_start = env.status();
     assert_eq!(st_start["editor"]["tab"], json!("start"));
     assert_eq!(st_start["editor"]["start"]["patterns"].as_array().unwrap().len(), 5);
+    if let Ok(dir) = std::env::var("NFUA_PRESETS_CFG_PREVIEW_DIR") {
+        if !dir.is_empty() {
+            let p = Path::new(&dir);
+            let shot_cmd = format!("SHOT {}", p.join("presets_cfg_start.png").display());
+            assert_eq!(
+                ipc::ask(&env.sock(), &shot_cmd, Duration::from_secs(3)),
+                AskResult::Reply("OK".into())
+            );
+        }
+    }
 
     // Close editor and verify WindowGeomStore persisted windows.json
     assert_eq!(
@@ -423,6 +546,12 @@ fn test_configurator_live_xtest_interactions_and_geom_save() {
 #[test]
 fn test_cli_contract_safety_gate_and_apply_restore() {
     let env = HiddenXvfb::start("presets-cli");
+
+    // 0. --help mentions both --edit and --configure aliases
+    let help = env.cmd().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help_txt = String::from_utf8_lossy(&help.stdout);
+    assert!(help_txt.contains("--edit") && help_txt.contains("--configure"), "{help_txt}");
 
     // 1. --list --json contract
     let out = env.cmd().args(["--list", "--json"]).output().unwrap();

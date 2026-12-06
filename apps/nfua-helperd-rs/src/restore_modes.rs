@@ -165,12 +165,22 @@ impl Job {
         let attempt = p["attempt"].as_u64().unwrap_or(0) + 1;
         p["attempt"] = attempt.into();
         p["started"] = now.into();
+        if let Err(e) = points::write_json(&self.state("running.json"), &p, 0o644) {
+            self.say(&format!("nfua-restore: {}; leaving restore pending", e.message));
+            return Some(json!({
+                "id": id,
+                "ok": false,
+                "changed": false,
+                "undo_id": p["undo_id"].clone(),
+                "message": format!("The restore did not start ({}). Nothing was changed.", e.message),
+                "reboot": false,
+            }));
+        }
         let write_running = |p: &Value| {
             if let Err(e) = points::write_json(&self.state("running.json"), p, 0o644) {
                 self.say(&format!("nfua-restore: {}", e.message));
             }
         };
-        write_running(&p);
         let _ = fs::remove_file(self.state("pending.json"));
         let undo_before = p["undo_id"].as_str().map(str::to_string);
         let mut next_state_dir = None;
@@ -354,7 +364,7 @@ impl Job {
             "NFUA OS: making a restore point ({kind}) before the package changes. This can take a few minutes..."
         ));
         let made = (|| {
-            let _lock = JobLock::take(&self.cfg, Duration::ZERO).map_err(|e| e.message)?;
+            let _lock = JobLock::take(&self.cfg, Duration::from_millis(50)).map_err(|e| e.message)?;
             let minutes = s.get("rate_minutes").and_then(Value::as_u64).unwrap_or(30);
             let pts = self.points();
             if minutes > 0 {

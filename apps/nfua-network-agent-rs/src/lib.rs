@@ -136,7 +136,7 @@ fn save_surface_png(surf: &ShmSurface, path: &Path) -> Result<(), String> {
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
     let src = surf.pixels();
     let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
-    for (s, d) in src.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+    for (s, d) in src.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -445,6 +445,9 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
         if !standalone && lockwatch::is_session_locked() {
             return (None, None);
         }
+        if *active_view != ActiveView::Flyout {
+            nfua_common_rs::i18n::reload_active_locale();
+        }
         let t0 = Instant::now();
         ensure_text_engine(text_engine);
         let (wx, wy, ww, wh) = workarea_rect(&conn, screen_num, scale);
@@ -522,6 +525,9 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
      -> Option<KeyboardGrabGuard<'_, RustConnection>> {
         if !standalone && lockwatch::is_session_locked() {
             return None;
+        }
+        if *active_view != ActiveView::SecretModal {
+            nfua_common_rs::i18n::reload_active_locale();
         }
         let t0 = Instant::now();
         ensure_text_engine(text_engine);
@@ -667,7 +673,7 @@ fn run_loop(opts: RuntimeOpts) -> i32 {
 
         // Process SecretAgent queue (cancellations & new incoming GetSecrets requests)
         if let Ok(mut g) = queue.lock() {
-            let cancelled: Vec<(String, String)> = g.cancelled.drain(..).collect();
+            let cancelled = std::mem::take(&mut g.cancelled);
             for (cp, sn) in cancelled {
                 let matches_active = modal
                     .as_ref()
@@ -1543,7 +1549,8 @@ fn send_ipc_or_exit(sock: &Path, cmd: &str) -> ! {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {

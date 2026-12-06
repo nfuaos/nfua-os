@@ -14,11 +14,12 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nfua_common_rs::cli;
+use nfua_common_rs::{cli, i18n};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
@@ -49,11 +50,12 @@ use crate::store::{
 };
 use crate::webapi;
 use crate::theme_esports::{
-    blit_chamfer_image, blit_image_clipped, blend_chamfer_rect, blend_chamfer_shade_v,
-    draw_caret_tri, draw_checkbox, draw_chip, draw_esports_card, draw_gold_corner_tick,
-    draw_spaced_text, draw_tile_glow, draw_ui_icon, fill_carbon_weave, fill_chamfer_grad_v,
-    fill_chamfer_rect, initials, measure_spaced_text, stroke_chamfer_rect, wrap_lines,
-    ChamferCorners, ClipRect, EsportsPalette, UiIcon,
+    blit_chamfer_image, blit_image_clipped, blend_chamfer_radial_glow, blend_chamfer_rect,
+    blend_chamfer_shade_v, draw_caret_tri, draw_chamfer_top_highlight, draw_checkbox, draw_chip,
+    draw_esports_card, draw_filled_circle_aa, draw_gold_corner_tick, draw_spaced_text,
+    draw_tile_glow, draw_ui_icon, extract_ambient_color, fill_carbon_weave, fill_chamfer_grad_v,
+    fill_chamfer_left_stripe, fill_chamfer_rect, initials, lerp_rgb, measure_spaced_text,
+    stroke_chamfer_rect, wrap_lines, ChamferCorners, ClipRect, EsportsPalette, UiIcon,
 };
 
 const DEFAULT_W: i32 = 1480;
@@ -260,6 +262,43 @@ impl HitRect {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HoverTarget {
+    None,
+    EasyProfile(String),
+    UninstallBtn,
+    HideToggle,
+    ChooseCoverBtn,
+    ToolBtn(String),
+    Refresh,
+    AddGame,
+    WhatToPlay,
+    OpenSettings,
+    ConnectSteamBtn,
+    SteamUndoBtn,
+    SteamSetupBtn,
+    FavToggle,
+}
+
+fn hover_target_for_action(action: &HitAction) -> HoverTarget {
+    match action {
+        HitAction::EasyProfile(id) => HoverTarget::EasyProfile(id.clone()),
+        HitAction::UninstallBtn => HoverTarget::UninstallBtn,
+        HitAction::HideToggle => HoverTarget::HideToggle,
+        HitAction::ChooseCoverBtn => HoverTarget::ChooseCoverBtn,
+        HitAction::ToolBtn(t) => HoverTarget::ToolBtn(t.clone()),
+        HitAction::Refresh => HoverTarget::Refresh,
+        HitAction::AddGame(_, _) => HoverTarget::AddGame,
+        HitAction::WhatToPlay => HoverTarget::WhatToPlay,
+        HitAction::OpenSettings => HoverTarget::OpenSettings,
+        HitAction::ConnectSteamBtn => HoverTarget::ConnectSteamBtn,
+        HitAction::SteamUndoBtn => HoverTarget::SteamUndoBtn,
+        HitAction::SteamSetupBtn => HoverTarget::SteamSetupBtn,
+        HitAction::FavToggle => HoverTarget::FavToggle,
+        _ => HoverTarget::None,
+    }
+}
+
 struct ToastState {
     text: String,
     warn: bool,
@@ -280,6 +319,7 @@ struct AppState {
     hover_tile: Option<String>,
     hover_nav: Option<String>,
     hover_play: bool,
+    hover_target: HoverTarget,
     focus: FocusField,
     advanced_open: bool,
     env_edit_text: String,
@@ -355,6 +395,7 @@ impl AppState {
             hover_tile: None,
             hover_nav: None,
             hover_play: false,
+            hover_target: HoverTarget::None,
             focus: FocusField::Grid,
             advanced_open: false,
             env_edit_text: String::new(),
@@ -435,11 +476,12 @@ impl AppState {
             return;
         };
         let all = self.settings.steam_options_all;
-        let title = enforce::EASY_PROFILES
+        let title_raw = enforce::EASY_PROFILES
             .iter()
             .find(|(k, _, _)| *k == id)
             .map(|(_, t, _)| *t)
             .unwrap_or(id);
+        let title = i18n::tr_dyn(title_raw);
         let mut changed = false;
         self.update_profile(gid, |p| {
             changed = enforce::apply_easy_profile(p, id);
@@ -448,7 +490,7 @@ impl AppState {
             }
         });
         if changed && library::automation_gate().is_none() {
-            self.say_toast(format!("{title} profile set for {}.", g.name), 2500, false);
+            self.say_toast(format!("{title} — {}", g.name), 2500, false);
         }
     }
 
@@ -533,8 +575,8 @@ impl AppState {
                 let gb = &self.scan.games[b];
                 let ord = match col {
                     "name" => ga.sort_name.cmp(&gb.sort_name),
-                    "source" => ga.source_list_label().cmp(gb.source_list_label()),
-                    "state" => ga.state_list_label().cmp(gb.state_list_label()),
+                    "source" => i18n::tr_dyn(ga.source_list_label()).cmp(&i18n::tr_dyn(gb.source_list_label())),
+                    "state" => i18n::tr_dyn(ga.state_list_label()).cmp(&i18n::tr_dyn(gb.state_list_label())),
                     "size" => ga.size.cmp(&gb.size),
                     "last" => ga.last_played.cmp(&gb.last_played),
                     "time" => ga.playtime.cmp(&gb.playtime),
@@ -654,12 +696,7 @@ impl AppState {
             .iter()
             .filter(|g| pick_all || g.is_installed())
             .count();
-        let expanded = pick_all && self.show_value == "installed" && n_pool > self.visible_cache.len();
-        self.picks_sub = if expanded {
-            format!("from {n_pool} game{}", if n_pool == 1 { "" } else { "s" })
-        } else {
-            format!("from {n_pool} game{} shown", if n_pool == 1 { "" } else { "s" })
-        };
+        self.picks_sub = format!("{n_pool} {}", i18n::tr("Games"));
         self.picks = got;
         self.picks_open = true;
     }
@@ -669,13 +706,13 @@ impl AppState {
         F: FnOnce(&mut GameProfile),
     {
         if let Some(why) = library::automation_gate() {
-            self.say_toast(why, 6000, true);
+            self.say_toast(i18n::tr_dyn(&why).into_owned(), 6000, true);
             return;
         }
         let mut prof = self.profile_of(gid);
         f(&mut prof);
         if let Err(e) = store::save_profile(gid, &prof) {
-            self.say_toast(e, 5000, true);
+            self.say_toast(i18n::tr_dyn(&e).into_owned(), 5000, true);
             return;
         }
         self.profiles.insert(gid.to_string(), prof.clone());
@@ -688,16 +725,24 @@ impl AppState {
         self.rebuild_visible();
     }
 
-    fn trigger_play(&mut self, gid: &str, conn: &RustConnection, screen_num: usize, win: u32, text: &mut TextEngine, scale: f32, repaint: &mut dyn FnMut()) {
+    fn trigger_play(
+        &mut self,
+        gid: &str,
+        x11: (&RustConnection, usize, u32),
+        text: &mut TextEngine,
+        scale: f32,
+        repaint: &mut dyn FnMut(),
+    ) {
+        let (conn, screen_num, win) = x11;
         let Some(g) = self.scan.games.iter().find(|g| g.id == gid).cloned() else {
             return;
         };
         if g.running {
-            self.say_toast(format!("{} is running.", g.name), 4000, false);
+            self.say_toast(format!("{}: {}", g.name, i18n::tr("Playing now")), 4000, false);
             return;
         }
         if g.installing {
-            self.say_toast(format!("{} is being installed by Steam.", g.name), 4000, false);
+            self.say_toast(format!("{}: {}", g.name, i18n::tr("Installing")), 4000, false);
             return;
         }
         if !g.installed && g.source == "steam" {
@@ -705,13 +750,16 @@ impl AppState {
             return;
         }
         if let Some(why) = library::automation_gate() {
-            self.say_toast(why, 6000, true);
+            self.say_toast(i18n::tr_dyn(&why).into_owned(), 6000, true);
             return;
         }
         if self.settings.confirm_play {
             let light = !self.effective_dark();
-            let title = format!("Start {}", g.name);
-            let heading = format!("Start {}?", g.name);
+            let title = format!("{} — {}", i18n::tr("Start"), g.name);
+            let heading = format!("{} {}?", i18n::tr("Start"), g.name);
+            let body_txt = i18n::tr("You asked to be asked before a game starts (Settings: Ask before starting a game).");
+            let ok_lbl = i18n::tr("Start");
+            let cancel_lbl = i18n::tr("Cancel");
             let ok = dialogs::show_confirm_dialog(
                 conn,
                 screen_num,
@@ -722,39 +770,39 @@ impl AppState {
                 &ConfirmOpts {
                     title: &title,
                     heading: &heading,
-                    body: "You asked to be asked before a game starts (Settings: Ask before starting a game).",
-                    confirm_label: "Play",
-                    cancel_label: "Cancel",
+                    body: body_txt,
+                    confirm_label: ok_lbl,
+                    cancel_label: cancel_lbl,
                     danger: false,
                 },
                 repaint,
             );
             if !ok {
-                self.say_toast(format!("{} was not started.", g.name), 3000, false);
+                self.say_toast(format!("{} — {}", g.name, i18n::tr("Cancel")), 3000, false);
                 return;
             }
         }
         // R23: 1-Click Apply & Play when a Steam game has pending launch options!
         let is_pending = g.source == "steam" && !g.appid.is_empty() && self.pending_steam.contains(&g.appid);
         if is_pending {
-            let res = library::apply_steam_options_to_disk(&self.scan, &self.settings, &self.profiles, true);
+            let res = library::apply_steam_options_to_disk(&self.scan, &self.settings, &self.profiles, false);
             match res {
                 Ok(n) => {
                     self.pending_steam.remove(&g.appid);
                     self.reload_library();
                     self.say_toast(
-                        format!("Steam settings applied ({n} updated). Starting {} ...", g.name),
+                        format!("{n} — {} ({})", i18n::tr("Apply & Play"), g.name),
                         5000,
                         false,
                     );
                 }
                 Err(e) => {
-                    self.say_toast(e, 6000, true);
+                    self.say_toast(i18n::tr_dyn(&e).into_owned(), 6000, true);
                     return;
                 }
             }
         } else {
-            self.say_toast(format!("Starting {} ...", g.name), 4000, false);
+            self.say_toast(format!("{}: {}", i18n::tr("Start"), g.name), 4000, false);
         }
 
         // Never launch real games in test/dry-run mode
@@ -777,11 +825,13 @@ impl AppState {
                 },
             );
             if !pl.items.is_empty() {
+                let items_joined: Vec<String> = pl.items.iter().map(|it| tr_plan_item(it)).collect();
                 self.say_toast(
                     format!(
-                        "Starting {}: Steam starts it without the Game Library, so its settings ({}) do not reach it. Switch on “Use Game Library settings for this game” in Advanced.",
+                        "{}: {} ({})",
                         g.name,
-                        pl.items.join(", ")
+                        i18n::tr("Steam starts this game: switch on “Use Game Library settings for this game” so the overlay (Alt+R), Game Mode and its settings reach it."),
+                        items_joined.join(", ")
                     ),
                     9000,
                     true,
@@ -834,12 +884,13 @@ impl AppState {
             return;
         }
         if g.source == "steam" && !g.appid.is_empty() {
+            let act_lbl = if which == "install" {
+                i18n::tr("Install")
+            } else {
+                i18n::tr("Uninstall")
+            };
             self.say_toast(
-                format!(
-                    "Steam's {} window opens for {}.",
-                    if which == "install" { "install" } else { "uninstall" },
-                    g.name
-                ),
+                format!("Steam ({act_lbl}) — {}", g.name),
                 4000,
                 false,
             );
@@ -853,7 +904,7 @@ impl AppState {
                 let _ = nfua_common_rs::paths::spawn_reaped(&mut cmd);
             }
         } else {
-            self.say_toast(format!("Uninstall for {} requires confirmation.", g.name), 4000, false);
+            self.say_toast(format!("{}: {}", i18n::tr("Uninstall"), g.name), 4000, false);
         }
     }
 
@@ -862,7 +913,7 @@ impl AppState {
             return;
         };
         if let Some(why) = library::automation_gate() {
-            self.say_toast(why, 6000, true);
+            self.say_toast(i18n::tr_dyn(&why).into_owned(), 6000, true);
             return;
         }
         let target = match tool {
@@ -871,11 +922,21 @@ impl AppState {
             "logs" => store::state_dir().join("logs").to_string_lossy().into_owned(),
             _ => g.prefix.clone(),
         };
+        let tool_lbl = match tool {
+            "folder" => i18n::tr("Game folder"),
+            "prefix" => i18n::tr("Open prefix"),
+            "logs" => i18n::tr("Logs"),
+            _ => i18n::tr("Wine settings"),
+        };
         if target.is_empty() {
-            self.say_toast(format!("No {tool} available for {}.", g.name), 3500, true);
+            self.say_toast(
+                format!("{tool_lbl} — {} ({})", g.name, i18n::tr("Not available")),
+                3500,
+                true,
+            );
             return;
         }
-        self.say_toast(format!("Opening {tool}: {target}"), 3500, false);
+        self.say_toast(format!("{tool_lbl}: {target}"), 3500, false);
         if env::var("NFUA_GAMES_DRYRUN").is_err() && env::var("NFUA_GAMES_FENCE").is_err() {
             let mut cmd = Command::new("xdg-open");
             cmd.arg(&target)
@@ -888,31 +949,31 @@ impl AppState {
 
     fn apply_all_steam_setup(&mut self) {
         if let Some(why) = library::automation_gate() {
-            self.say_toast(why, 6000, true);
+            self.say_toast(i18n::tr_dyn(&why).into_owned(), 6000, true);
             return;
         }
         let _ = self.settings.save_key("steam_options_all", json!(true));
         let _ = self.settings.save_key("steam_setup_asked", json!(true));
-        match library::apply_steam_options_to_disk(&self.scan, &self.settings, &self.profiles, true) {
+        match library::apply_steam_options_to_disk(&self.scan, &self.settings, &self.profiles, false) {
             Ok(n) => {
                 self.reload_library();
                 if n > 0 {
                     self.say_toast(
-                        format!("{n} Steam game{} set up.", if n == 1 { "" } else { "s" }),
+                        format!("{} ({n})", i18n::tr("Your Steam games are set up.")),
                         4000,
                         false,
                     );
                 } else {
-                    self.say_toast("Your Steam games are set up.", 4000, false);
+                    self.say_toast(i18n::tr("Your Steam games are set up."), 4000, false);
                 }
             }
-            Err(e) => self.say_toast(e, 6000, true),
+            Err(e) => self.say_toast(i18n::tr_dyn(&e).into_owned(), 6000, true),
         }
     }
 
     fn undo_all_steam_setup(&mut self) {
         if let Some(why) = library::automation_gate() {
-            self.say_toast(why, 6000, true);
+            self.say_toast(i18n::tr_dyn(&why).into_owned(), 6000, true);
             return;
         }
         let _ = self.settings.save_key("steam_options_all", json!(false));
@@ -926,12 +987,12 @@ impl AppState {
             }
         }
         self.profiles = store::load_all_profiles();
-        match library::apply_steam_options_to_disk(&self.scan, &self.settings, &self.profiles, true) {
+        match library::apply_steam_options_to_disk(&self.scan, &self.settings, &self.profiles, false) {
             Ok(_) => {
                 self.reload_library();
-                self.say_toast("Steam launch options restored.", 4000, false);
+                self.say_toast(i18n::tr("Steam launch options restored."), 4000, false);
             }
-            Err(e) => self.say_toast(e, 6000, true),
+            Err(e) => self.say_toast(i18n::tr_dyn(&e).into_owned(), 6000, true),
         }
     }
 
@@ -953,6 +1014,114 @@ impl AppState {
             json!(self.settings.steam_shader_precaching),
         );
         m
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Localized UI Helpers (display-only; preserves all IDs, paths & JSON fields)
+// ---------------------------------------------------------------------------
+
+fn fit_font_size(
+    text: &mut TextEngine,
+    s_txt: &str,
+    max_w: i32,
+    start_sz: f32,
+    min_sz: f32,
+    scale: f32,
+    role: FontRole,
+) -> f32 {
+    let mut sz = start_sz;
+    while sz > min_sz && text.measure_width(s_txt, sz, scale, role) > max_w {
+        sz = (sz - 0.5).max(min_sz);
+    }
+    sz
+}
+
+fn tr_plan_item(item: &str) -> String {
+    let tr = i18n::tr_dyn(item);
+    if tr.as_ref() != item {
+        return tr.into_owned();
+    }
+    if let Some(n) = item.strip_suffix(" FPS Cap") {
+        let tmpl = i18n::tr("Hz - 3 FPS Cap");
+        if tmpl.contains("Hz - 3") {
+            return tmpl.replacen("Hz - 3", n, 1);
+        }
+        if tmpl.contains("Гц − 3") {
+            return tmpl.replacen("Гц − 3", n, 1);
+        }
+        if tmpl.contains("Гц - 3") {
+            return tmpl.replacen("Гц - 3", n, 1);
+        }
+    }
+    if let Some(p) = item.strip_suffix(" preset") {
+        let lp = i18n::tr_dyn(p);
+        let pre = i18n::tr("Presets");
+        return format!("{pre}: {lp}");
+    }
+    item.to_string()
+}
+
+fn tr_pick_why(why: &str) -> String {
+    let suffix_raw = " · not installed";
+    let (core, has_ni) = match why.strip_suffix(suffix_raw) {
+        Some(c) => (c, true),
+        None => (why, false),
+    };
+    let tr_core = i18n::tr_dyn(core);
+    let mut out = tr_core.into_owned();
+    if has_ni {
+        out.push_str(i18n::tr(" · not installed"));
+    }
+    out
+}
+
+fn tr_last_played(g: &Game, now: i64) -> String {
+    let raw = g.last_played_subtitle(now);
+    let tr = i18n::tr_dyn(&raw);
+    if tr.as_ref() != raw {
+        return tr.into_owned();
+    }
+    if let Some(pct) = raw.strip_prefix("Installing ") {
+        return format!("{} {pct}", i18n::tr("Installing"));
+    }
+    if g.last_played > 0 && (now - g.last_played) / 86400 >= 14 {
+        return store::fmt_date(g.last_played);
+    }
+    raw
+}
+
+fn tr_steam_summary(info: &library::SteamInfo) -> String {
+    let raw = library::steam_summary_text(info);
+    let tr = i18n::tr_dyn(&raw);
+    if tr.as_ref() != raw {
+        return tr.into_owned();
+    }
+    if info.root.is_some() {
+        let libs = info.libraries.len();
+        let st_lbl = if info.running {
+            i18n::tr("Running")
+        } else {
+            i18n::tr("Off")
+        };
+        return format!("Steam: {st_lbl} · {libs}");
+    }
+    raw
+}
+
+fn tr_empty_library(info: &library::SteamInfo, games_dir: &std::path::Path) -> String {
+    let raw = library::empty_library_text(info, games_dir);
+    if i18n::current_locale() == "en" {
+        return raw;
+    }
+    if info.root.is_none() && info.program_installed {
+        format!(
+            "{} {}",
+            i18n::tr("No games here."),
+            i18n::tr("Steam is installed — start it once to finish setup")
+        )
+    } else {
+        i18n::tr("No games here.").to_string()
     }
 }
 
@@ -1072,13 +1241,13 @@ fn render_topbar(
     let pad_l = s(20);
     let pad_r = s(16);
     let pad_t = s(12);
-    let pad_b = s(14);
-    let sp = s(10);
-    let ctrl_h = s(30);
+    let pad_b = s(13);
+    let sp = s(9);
+    let ctrl_h = s(32);
 
-    // Measure every fixed control
-    let title_str = DISPLAY_NAME.to_uppercase();
-    let title_sp = s(3).max(1);
+    // Measure every fixed control with balanced breathing room
+    let title_str = i18n::tr(DISPLAY_NAME).to_uppercase();
+    let title_sp = s(2).max(1);
     let title_w = measure_spaced_text(text, &title_str, 17.0, scale, FontRole::UiBold, title_sp);
 
     let n_inst = st
@@ -1100,44 +1269,51 @@ fn render_topbar(
         .filter(|g| library::matches_filter(g, "all", "", "all"))
         .count();
     let seg_items = [
-        ("installed", format!("Installed ({n_inst})")),
-        ("not_installed", format!("Not installed ({n_not})")),
-        ("all", format!("All ({n_all})")),
+        ("installed", format!("{} ({n_inst})", i18n::tr("Installed"))),
+        ("not_installed", format!("{} ({n_not})", i18n::tr("Not installed"))),
+        ("all", format!("{} ({n_all})", i18n::tr("All"))),
     ];
-    let seg_ws: Vec<i32> = seg_items
+    let mut seg_ws: Vec<i32> = seg_items
         .iter()
         .map(|(_, t)| text.measure_width(t, 12.0, scale, FontRole::UiBold) + s(24))
         .collect();
-    let seg_w: i32 = seg_ws.iter().sum();
+    let mut seg_w: i32 = seg_ws.iter().sum();
 
-    let sort_lbl = SORTS
-        .iter()
-        .find(|(k, _)| *k == st.settings.sort)
-        .map(|(_, t)| *t)
-        .unwrap_or("Last played");
-    let sort_w = text.measure_width(sort_lbl, 12.0, scale, FontRole::UiRegular) + s(34);
+    let sort_lbl = i18n::tr(
+        SORTS
+            .iter()
+            .find(|(k, _)| *k == st.settings.sort)
+            .map(|(_, t)| *t)
+            .unwrap_or("Last played"),
+    );
+    let mut sort_w = text.measure_width(sort_lbl, 12.0, scale, FontRole::UiRegular) + s(34);
 
     let view_key = if st.settings.layout == "list" {
         "list"
     } else {
         st.settings.tile_size.as_str()
     };
-    let tiles_lbl = TILE_VIEWS
-        .iter()
-        .find(|(k, _)| *k == view_key)
-        .map(|(_, t)| *t)
-        .unwrap_or("Large tiles");
-    let tiles_w = text.measure_width(tiles_lbl, 12.0, scale, FontRole::UiRegular) + s(34);
+    let tiles_lbl = i18n::tr(
+        TILE_VIEWS
+            .iter()
+            .find(|(k, _)| *k == view_key)
+            .map(|(_, t)| *t)
+            .unwrap_or("Large tiles"),
+    );
+    let mut tiles_w = text.measure_width(tiles_lbl, 12.0, scale, FontRole::UiRegular) + s(34);
 
-    let pick_w = text.measure_width("What to play?", 12.0, scale, FontRole::UiRegular) + s(28);
-    let add_w = text.measure_width("Add a game...", 12.0, scale, FontRole::UiRegular) + s(34);
-    let set_w = text.measure_width("Settings...", 12.0, scale, FontRole::UiRegular) + s(28);
+    let pick_lbl = i18n::tr("What to play?");
+    let add_lbl = i18n::tr("Add a game...");
+    let set_lbl = i18n::tr("Settings...");
+    let mut pick_w = text.measure_width(pick_lbl, 12.0, scale, FontRole::UiRegular) + s(24);
+    let mut add_w = text.measure_width(add_lbl, 12.0, scale, FontRole::UiRegular) + s(40);
+    let mut set_w = text.measure_width(set_lbl, 12.0, scale, FontRole::UiRegular) + s(24);
     let ref_w = ctrl_h;
 
     let fixed_1row = pad_l
         + pad_r
         + title_w
-        + s(8)
+        + s(18)
         + seg_w
         + sort_w
         + tiles_w
@@ -1145,8 +1321,26 @@ fn render_topbar(
         + add_w
         + set_w
         + ref_w
-        + sp * 8;
-    let two_rows = (w - fixed_1row) < s(160);
+        + sp * 7;
+    let two_rows = (w - fixed_1row) < s(150);
+    if two_rows {
+        let r1_max_seg = (w - pad_l - pad_r - title_w - s(18) - s(90) - sp).max(s(120));
+        if seg_w > r1_max_seg && seg_w > 0 {
+            for sw in &mut seg_ws {
+                *sw = (*sw as i64 * r1_max_seg as i64 / seg_w as i64) as i32;
+            }
+            seg_w = seg_ws.iter().sum();
+        }
+        let r2_avail = (w - pad_l - pad_r - ref_w - sp * 4).max(s(220));
+        let r2_sum = sort_w + tiles_w + pick_w + add_w + set_w;
+        if r2_sum > r2_avail && r2_sum > 0 {
+            sort_w = (sort_w as i64 * r2_avail as i64 / r2_sum as i64) as i32;
+            tiles_w = (tiles_w as i64 * r2_avail as i64 / r2_sum as i64) as i32;
+            pick_w = (pick_w as i64 * r2_avail as i64 / r2_sum as i64) as i32;
+            add_w = (add_w as i64 * r2_avail as i64 / r2_sum as i64) as i32;
+            set_w = (r2_avail - sort_w - tiles_w - pick_w - add_w).max(s(40));
+        }
+    }
     let top_h = if two_rows {
         pad_t + ctrl_h + s(8) + ctrl_h + pad_b
     } else {
@@ -1154,7 +1348,7 @@ fn render_topbar(
     };
 
     let clip = ClipRect::rect(0, 0, w, top_h);
-    fill_carbon_weave(surf, 0, 0, w, top_h, scale, pal, clip);
+    fill_carbon_weave(surf, (0, 0, w, top_h), scale, pal, clip);
     let gold_w = s(2).max(1);
     surf.fill_rect(0, top_h - gold_w, w, gold_w, pal.gold_line);
 
@@ -1178,11 +1372,11 @@ fn render_topbar(
     x += title_w + s(18);
 
     let search_avail = if two_rows {
-        w - pad_r - seg_w - sp - x
+        (w - pad_r - seg_w - sp - x).max(s(64))
     } else {
-        (w - fixed_1row).clamp(s(160), s(320))
+        (w - fixed_1row).clamp(s(150), s(320))
     };
-    let search_w = search_avail.clamp(s(140), s(320));
+    let search_w = search_avail.min(s(320));
     draw_text_input(
         surf,
         text,
@@ -1191,7 +1385,7 @@ fn render_topbar(
         search_w,
         ctrl_h,
         &st.search_text,
-        "Search games",
+        i18n::tr("Search games"),
         st.focus == FocusField::Search,
         true,
         pal,
@@ -1208,7 +1402,7 @@ fn render_topbar(
     });
     if !st.search_text.is_empty() {
         let cx = x + search_w - s(24);
-        surf.draw_x_mark(cx, r1_y + s(6), s(18), s(18), s(4), s(1).max(1), pal.text_dim);
+        surf.draw_x_mark(cx, r1_y + s(7), s(18), s(18), s(4), s(1).max(1), pal.text_dim);
         hits.push(HitRect {
             x: cx,
             y: r1_y,
@@ -1287,17 +1481,20 @@ fn render_topbar(
     }
 
     // What to play?
-    draw_push_button(
+    draw_styled_button(
         surf,
         text,
         cx,
         cy,
         pick_w,
         ctrl_h,
-        "What to play?",
-        false,
-        st.picks_open,
-        true,
+        pick_lbl,
+        ButtonVisual {
+            checked: st.picks_open,
+            enabled: true,
+            hovered: st.hover_target == HoverTarget::WhatToPlay,
+            ..Default::default()
+        },
         pal,
         scale,
         clip,
@@ -1312,23 +1509,21 @@ fn render_topbar(
     });
     cx += pick_w + sp;
 
-    // Add a game...
-    draw_push_button(
+    // Add a game... (clean dedicated dropdown button with zero chevron overlap)
+    draw_dropdown_button(
         surf,
         text,
         cx,
         cy,
         add_w,
         ctrl_h,
-        "Add a game...",
-        false,
-        false,
+        add_lbl,
         true,
+        st.hover_target == HoverTarget::AddGame,
         pal,
         scale,
         clip,
     );
-    draw_caret_tri(surf, cx + add_w - s(10), cy + ctrl_h - s(8), s(3), false, pal.text_dim, clip);
     hits.push(HitRect {
         x: cx,
         y: cy,
@@ -1340,17 +1535,19 @@ fn render_topbar(
     cx += add_w + sp;
 
     // Settings...
-    draw_push_button(
+    draw_styled_button(
         surf,
         text,
         cx,
         cy,
         set_w,
         ctrl_h,
-        "Settings...",
-        false,
-        false,
-        true,
+        set_lbl,
+        ButtonVisual {
+            enabled: true,
+            hovered: st.hover_target == HoverTarget::OpenSettings,
+            ..Default::default()
+        },
         pal,
         scale,
         clip,
@@ -1365,15 +1562,32 @@ fn render_topbar(
     });
     cx += set_w + sp;
 
-    // Refresh icon button
-    let ic_sz = s(20);
+    // Refresh icon button (crisp matching elevated button container)
+    draw_styled_button(
+        surf,
+        text,
+        cx,
+        cy,
+        ref_w,
+        ctrl_h,
+        "",
+        ButtonVisual {
+            enabled: true,
+            hovered: st.hover_target == HoverTarget::Refresh,
+            ..Default::default()
+        },
+        pal,
+        scale,
+        clip,
+    );
+    let ic_sz = s(18);
     draw_ui_icon(
         surf,
         UiIcon::Refresh,
         cx + (ref_w - ic_sz) / 2,
         cy + (ctrl_h - ic_sz) / 2,
         ic_sz,
-        pal.text,
+        if st.hover_target == HoverTarget::Refresh { pal.text } else { pal.text_dim },
         scale,
         clip,
     );
@@ -1418,7 +1632,6 @@ fn render_sidebar(
         UiIcon::NavRunning,
         UiIcon::NavHidden,
     ];
-    let (asc13, _, lh13) = text.line_metrics(13.0, scale, FontRole::UiRegular);
     let (asc11, _, lh11) = text.line_metrics(11.0, scale, FontRole::UiBold);
 
     for (idx, &(key, title)) in VIEWS.iter().enumerate() {
@@ -1463,17 +1676,6 @@ fn render_sidebar(
             scale,
             clip,
         );
-        surf.draw_text(
-            text,
-            x + s(54),
-            ry + (row_h - lh13) / 2 + asc13,
-            x + w - s(50),
-            title,
-            13.0,
-            scale,
-            if on { FontRole::UiBold } else { FontRole::UiRegular },
-            if on { pal.text } else { pal.text_dim },
-        );
         let cnt = st
             .scan
             .games
@@ -1482,6 +1684,23 @@ fn render_sidebar(
             .count();
         let cnt_s = cnt.to_string();
         let cw = text.measure_width(&cnt_s, 11.0, scale, FontRole::UiBold);
+        let nav_lbl = i18n::tr(title);
+        let nav_role = if on { FontRole::UiBold } else { FontRole::UiRegular };
+        let nav_max_x = x + w - s(26) - cw;
+        let nav_fs = fit_font_size(text, nav_lbl, (nav_max_x - (x + s(54))).max(30), 13.0, 10.5, scale, nav_role);
+        let (n_asc, _, n_lh) = text.line_metrics(nav_fs, scale, nav_role);
+        let nav_el = text.elide_right(nav_lbl, (nav_max_x - (x + s(54))).max(30), nav_fs, scale, nav_role);
+        surf.draw_text(
+            text,
+            x + s(54),
+            ry + (row_h - n_lh) / 2 + n_asc,
+            nav_max_x,
+            &nav_el,
+            nav_fs,
+            scale,
+            nav_role,
+            if on { pal.text } else { pal.text_dim },
+        );
         surf.draw_text(
             text,
             x + w - s(20) - cw,
@@ -1503,177 +1722,358 @@ fn render_sidebar(
         });
     }
 
-    // Bottom status & Steam setup actions (laid out bottom-up so always pinned cleanly!)
-    let ml = s(20);
-    let mr = s(14);
-    let inner_w = w - ml - mr;
-    let (sasc, _, slh) = text.line_metrics(11.0, scale, FontRole::UiRegular);
-    let mut by = y + h - s(14);
-
-    // Steam summary line
-    let steam_summary = crate::library::steam_summary_text(&st.scan.steam);
-    let sum_lines = wrap_lines(text, &steam_summary, inner_w, 11.0, scale, FontRole::UiRegular, 3);
-    let sum_h = (sum_lines.len() as i32) * (slh + s(2));
-    by -= sum_h;
-    for (i, ln) in sum_lines.iter().enumerate() {
-        surf.draw_text(
-            text,
-            x + ml,
-            by + (i as i32) * (slh + s(2)) + sasc,
-            x + w - mr,
-            ln,
-            11.0,
-            scale,
-            FontRole::UiRegular,
-            pal.text_faint,
-        );
-    }
+    // Compact elevated Bottom-Left Status & Steam Footer Card
+    let card_x = x + s(12);
+    let card_w = w - s(24);
+    let pad_x = s(12);
+    let pad_t = s(11);
+    let pad_b = s(10);
+    let inner_w = card_w - pad_x * 2;
+    let card_cut = s(9).max(2);
 
     let has_steam_root = st.scan.steam.root.is_some();
     let has_steam_games = has_steam_root && st.scan.games.iter().any(|g| g.source == "steam");
     let steam_all = st.settings.steam_options_all;
     let has_recs = !st.steam_records.is_empty();
-    let btn_h = s(30);
 
-    // Connect Steam library button
-    if has_steam_root {
-        by -= btn_h + s(6);
-        let lbl = if st.settings.steam_online {
-            "Steam library: connected ✓"
+    let (k_asc, _, k_lh) = text.line_metrics(11.0, scale, FontRole::UiRegular);
+    let (v_asc, _, _) = text.line_metrics(11.0, scale, FontRole::UiBold);
+    let (s_asc, _, s_lh) = text.line_metrics(10.5, scale, FontRole::UiRegular);
+    let kv_step = k_lh + s(4);
+
+    let mut kv_rows: Vec<(&str, String, (u8, u8, u8))> = Vec::new();
+    if st.links.has_gamemode {
+        let on = st.links.gamemode_on;
+        kv_rows.push((
+            i18n::tr("Game Mode"),
+            if on { i18n::tr("On").into() } else { i18n::tr("Off").into() },
+            if on { pal.running } else { pal.text_dim },
+        ));
+    }
+    if st.links.has_presets {
+        kv_rows.push((i18n::tr("Presets"), st.links.presets.len().to_string(), pal.text));
+    }
+    if st.links.has_overlay {
+        let hud_val = st
+            .links
+            .hud
+            .as_deref()
+            .map(|h| i18n::tr_dyn(h).into_owned())
+            .unwrap_or_else(|| i18n::tr("None").to_string());
+        kv_rows.push((i18n::tr("Overlay HUD"), hud_val, pal.text));
+    }
+    if has_steam_games {
+        let (lbl, col) = if steam_all {
+            (i18n::tr("Auto ✓"), lerp_rgb(pal.running, pal.text, 0.25))
+        } else if has_recs {
+            (i18n::tr("Partial"), pal.note)
         } else {
-            "Connect Steam library..."
+            (i18n::tr("Off"), pal.text_faint)
         };
-        draw_push_button(surf, text, x + ml, by, inner_w, btn_h, lbl, false, false, true, pal, scale, clip);
-        hits.push(HitRect {
-            x: x + ml,
-            y: by,
-            w: inner_w,
-            h: btn_h,
-            cursor: CursorKind::Pointer,
-            action: HitAction::ConnectSteamBtn,
-        });
+        kv_rows.push((i18n::tr("Steam setup"), lbl.into(), col));
     }
 
-    // Undo Steam setup button
-    if has_steam_games && (steam_all || has_recs) {
-        by -= btn_h + s(6);
-        draw_push_button(
+    let fallback_lines = if kv_rows.is_empty() {
+        wrap_lines(
+            text,
+            i18n::tr("Game Mode, Presets and the overlay are not installed"),
+            inner_w,
+            10.5,
+            scale,
+            FontRole::UiRegular,
+            3,
+        )
+    } else {
+        Vec::new()
+    };
+    let kv_h = if kv_rows.is_empty() {
+        (fallback_lines.len() as i32) * (s_lh + s(2))
+    } else {
+        (kv_rows.len() as i32) * kv_step - s(3)
+    };
+
+    let show_setup_btn = has_steam_games && !steam_all;
+    let show_undo_btn = has_steam_games && (steam_all || has_recs);
+    let show_connect_btn = has_steam_root;
+    let btn_count = (show_setup_btn as i32) + (show_undo_btn as i32) + (show_connect_btn as i32);
+    let btn_h = s(28);
+    let btn_gap = s(6);
+    let btns_h = if btn_count > 0 {
+        btn_count * btn_h + (btn_count - 1) * btn_gap
+    } else {
+        0
+    };
+
+    let steam_summary = tr_steam_summary(&st.scan.steam);
+    let sum_lines = wrap_lines(text, &steam_summary, inner_w, 10.5, scale, FontRole::UiRegular, 2);
+    let sum_h = (sum_lines.len() as i32) * (s_lh + s(2));
+    let has_bottom = btn_count > 0 || !sum_lines.is_empty();
+    let div_h = if has_bottom { s(6) + s(1).max(1) + s(7) } else { 0 };
+    let sum_gap = if btn_count > 0 && !sum_lines.is_empty() { s(7) } else { 0 };
+
+    let card_h = pad_t + kv_h + div_h + btns_h + sum_gap + sum_h + pad_b;
+    let min_card_y = nav_y0 + (VIEWS.len() as i32) * row_h + s(8);
+    let card_y = (y + h - s(12) - card_h).max(min_card_y);
+
+    fill_chamfer_grad_v(
+        surf,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        card_cut,
+        ChamferCorners::TL_BR,
+        pal.card_top,
+        pal.card,
+        clip,
+    );
+    stroke_chamfer_rect(
+        surf,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        card_cut,
+        ChamferCorners::TL_BR,
+        s(1).max(1),
+        pal.card_border,
+        255,
+        clip,
+    );
+    draw_chamfer_top_highlight(
+        surf,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        card_cut,
+        ChamferCorners::TL_BR,
+        s(1).max(1),
+        s(1).max(1),
+        (255, 255, 255),
+        if pal.dark { 18 } else { 90 },
+        clip,
+    );
+
+    let ix = card_x + pad_x;
+    let mut fy = card_y + pad_t;
+
+    if kv_rows.is_empty() {
+        for ln in &fallback_lines {
+            if fy >= clip.y0 && fy + s_lh <= clip.y1 {
+                surf.draw_text(
+                    text,
+                    ix,
+                    fy + s_asc,
+                    ix + inner_w,
+                    ln,
+                    10.5,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+            }
+            fy += s_lh + s(2);
+        }
+    } else {
+        for (idx, (klbl, val, vcol)) in kv_rows.iter().enumerate() {
+            if fy >= clip.y0 && fy + k_lh <= clip.y1 {
+                let vw = text.measure_width(val, 11.0, scale, FontRole::UiBold);
+                let klbl_el = text.elide_right(klbl, (inner_w - vw - s(8)).max(24), 11.0, scale, FontRole::UiRegular);
+                surf.draw_text(
+                    text,
+                    ix,
+                    fy + k_asc,
+                    ix + inner_w - vw - s(6),
+                    &klbl_el,
+                    11.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text_dim,
+                );
+                surf.draw_text(
+                    text,
+                    ix + inner_w - vw,
+                    fy + v_asc,
+                    ix + inner_w,
+                    val,
+                    11.0,
+                    scale,
+                    FontRole::UiBold,
+                    *vcol,
+                );
+            }
+            fy += if idx + 1 < kv_rows.len() { kv_step } else { k_lh };
+        }
+    }
+
+    if has_bottom {
+        fy += s(6);
+        if fy >= clip.y0 && fy + s(1) <= clip.y1 {
+            surf.fill_rect(ix, fy, inner_w, s(1).max(1), pal.line);
+        }
+        fy += s(1).max(1) + s(7);
+    }
+
+    if show_setup_btn {
+        draw_styled_button_sized(
             surf,
             text,
-            x + ml,
-            by,
+            ix,
+            fy,
             inner_w,
             btn_h,
-            "Undo Steam setup",
-            false,
-            false,
-            true,
+            i18n::tr("Set up Steam games"),
+            11.5,
+            ButtonVisual {
+                enabled: true,
+                hovered: st.hover_target == HoverTarget::SteamSetupBtn,
+                ..Default::default()
+            },
             pal,
             scale,
             clip,
         );
         hits.push(HitRect {
-            x: x + ml,
-            y: by,
-            w: inner_w,
-            h: btn_h,
-            cursor: CursorKind::Pointer,
-            action: HitAction::SteamUndoBtn,
-        });
-    }
-
-    // Set up Steam games button
-    if has_steam_games && !steam_all {
-        by -= btn_h + s(6);
-        draw_push_button(
-            surf,
-            text,
-            x + ml,
-            by,
-            inner_w,
-            btn_h,
-            "Set up Steam games",
-            false,
-            false,
-            true,
-            pal,
-            scale,
-            clip,
-        );
-        hits.push(HitRect {
-            x: x + ml,
-            y: by,
+            x: ix,
+            y: fy,
             w: inner_w,
             h: btn_h,
             cursor: CursorKind::Pointer,
             action: HitAction::SteamSetupBtn,
         });
+        fy += btn_h + btn_gap;
     }
 
-    // Steam games status text
-    if has_steam_games {
-        let st_txt = if steam_all {
-            "Steam games: set up automatically ✓"
-        } else if has_recs {
-            "Steam games: some set up"
+    if show_undo_btn {
+        draw_styled_button_sized(
+            surf,
+            text,
+            ix,
+            fy,
+            inner_w,
+            btn_h,
+            i18n::tr("Undo Steam setup"),
+            11.5,
+            ButtonVisual {
+                enabled: true,
+                hovered: st.hover_target == HoverTarget::SteamUndoBtn,
+                ..Default::default()
+            },
+            pal,
+            scale,
+            clip,
+        );
+        hits.push(HitRect {
+            x: ix,
+            y: fy,
+            w: inner_w,
+            h: btn_h,
+            cursor: CursorKind::Pointer,
+            action: HitAction::SteamUndoBtn,
+        });
+        fy += btn_h + btn_gap;
+    }
+
+    if show_connect_btn {
+        let hov = st.hover_target == HoverTarget::ConnectSteamBtn;
+        let online = st.settings.steam_online;
+        let bcut = s(4).max(2);
+        let (bg_t, bg_b, brd) = if online {
+            (
+                lerp_rgb(pal.card_top, pal.running, if hov { 0.14 } else { 0.08 }),
+                lerp_rgb(pal.card, pal.running, if hov { 0.09 } else { 0.04 }),
+                lerp_rgb(pal.card_border, pal.running, if hov { 0.68 } else { 0.44 }),
+            )
         } else {
-            "Steam games: not set up"
+            (
+                if hov { lerp_rgb(pal.card_top, pal.hover_tile, 0.12) } else { pal.card_top },
+                pal.card,
+                if hov { lerp_rgb(pal.card_border, pal.hover_tile, 0.65) } else { pal.card_border },
+            )
         };
-        let lines = wrap_lines(text, st_txt, inner_w, 11.0, scale, FontRole::UiRegular, 2);
-        let lh_tot = (lines.len() as i32) * (slh + s(2));
-        by -= lh_tot + s(8);
-        for (i, ln) in lines.iter().enumerate() {
+        fill_chamfer_grad_v(surf, ix, fy, inner_w, btn_h, bcut, ChamferCorners::TL_BR, bg_t, bg_b, clip);
+        stroke_chamfer_rect(surf, ix, fy, inner_w, btn_h, bcut, ChamferCorners::TL_BR, s(1).max(1), brd, 255, clip);
+        draw_chamfer_top_highlight(
+            surf,
+            ix,
+            fy,
+            inner_w,
+            btn_h,
+            bcut,
+            ChamferCorners::TL_BR,
+            s(1).max(1),
+            s(1).max(1),
+            (255, 255, 255),
+            if pal.dark { 18 } else { 90 },
+            clip,
+        );
+
+        let dot_x = ix + s(12);
+        let dot_y = fy + btn_h / 2;
+        let lbl = if online {
+            i18n::tr("Steam library: connected ✓")
+        } else {
+            i18n::tr("Connect Steam library...")
+        };
+        if online {
+            draw_filled_circle_aa(surf, dot_x, dot_y, (5.2 * scale).max(3.0), pal.running, 56, clip);
+            draw_filled_circle_aa(surf, dot_x, dot_y, (3.0 * scale).max(2.0), pal.running, 255, clip);
+        } else {
+            draw_filled_circle_aa(surf, dot_x, dot_y, (2.6 * scale).max(2.0), pal.text_faint, 220, clip);
+        }
+        let role = if online { FontRole::UiBold } else { FontRole::UiRegular };
+        let (b_asc, _, b_lh) = text.line_metrics(11.5, scale, role);
+        let tw = text.measure_width(lbl, 11.5, scale, role);
+        let tx_area_x = ix + s(20);
+        let tx_area_w = (inner_w - s(24)).max(20);
+        let tx = tx_area_x + ((tx_area_w - tw).max(0)) / 2;
+        if fy >= clip.y0 && fy + btn_h <= clip.y1 {
+            let el = text.elide_right(lbl, tx_area_w, 11.5, scale, role);
             surf.draw_text(
                 text,
-                x + ml,
-                by + (i as i32) * (slh + s(2)) + sasc,
-                x + w - mr,
-                ln,
-                11.0,
+                tx,
+                fy + (btn_h - b_lh) / 2 + b_asc,
+                ix + inner_w - s(5),
+                &el,
+                11.5,
                 scale,
-                FontRole::UiRegular,
-                pal.text_dim,
+                role,
+                pal.text,
             );
         }
+        hits.push(HitRect {
+            x: ix,
+            y: fy,
+            w: inner_w,
+            h: btn_h,
+            cursor: CursorKind::Pointer,
+            action: HitAction::ConnectSteamBtn,
+        });
+        fy += btn_h;
     }
 
-    // Links status (Game Mode / Presets / Overlay HUD)
-    let mut parts = Vec::new();
-    if st.links.has_gamemode {
-        parts.push(format!(
-            "Game Mode: {}",
-            if st.links.gamemode_on { "on" } else { "off" }
-        ));
-    }
-    if st.links.has_presets {
-        parts.push(format!("Presets: {}", st.links.presets.len()));
-    }
-    if st.links.has_overlay {
-        parts.push(format!(
-            "Overlay HUD: {}",
-            st.links.hud.as_deref().unwrap_or("n/a")
-        ));
-    }
-    let links_txt = if parts.is_empty() {
-        "Game Mode, Presets and the overlay are not installed".into()
-    } else {
-        parts.join("\n")
-    };
-    let l_lines = wrap_lines(text, &links_txt, inner_w, 11.0, scale, FontRole::UiRegular, 4);
-    let l_h = (l_lines.len() as i32) * (slh + s(2));
-    by -= l_h + s(10);
-    for (i, ln) in l_lines.iter().enumerate() {
-        surf.draw_text(
-            text,
-            x + ml,
-            by + (i as i32) * (slh + s(2)) + sasc,
-            x + w - mr,
-            ln,
-            11.0,
-            scale,
-            FontRole::UiRegular,
-            pal.text_dim,
-        );
+    if !sum_lines.is_empty() {
+        fy += sum_gap;
+        let sum_col = lerp_rgb(pal.text_faint, pal.text_dim, 0.45);
+        for ln in &sum_lines {
+            if fy >= clip.y0 && fy + s_lh <= clip.y1 {
+                let lw = text.measure_width(ln, 10.5, scale, FontRole::UiRegular);
+                let tx = ix + ((inner_w - lw).max(0)) / 2;
+                surf.draw_text(
+                    text,
+                    tx,
+                    fy + s_asc,
+                    ix + inner_w,
+                    ln,
+                    10.5,
+                    scale,
+                    FontRole::UiRegular,
+                    sum_col,
+                );
+            }
+            fy += s_lh + s(2);
+        }
     }
 }
 
@@ -1700,7 +2100,8 @@ fn render_center(
     if show_setup_card {
         let card_x = x + s(22);
         let card_w = w - s(44);
-        let body = "So the performance overlay (Alt+R), Game Mode and each game's own settings work in your Steam games, the Game Library adds itself to how Steam starts them. Your own Steam settings stay, and new games are set up by themselves. Steam closes for a moment while this is done and opens again. You can undo it at any time.";
+        let head_txt = i18n::tr("SET UP YOUR STEAM GAMES");
+        let body = i18n::tr("Steam starts this game: switch on “Use Game Library settings for this game” so the overlay (Alt+R), Game Mode and its settings reach it.");
         let body_lines = wrap_lines(text, body, card_w - s(40), 12.0, scale, FontRole::UiRegular, 5);
         let (h_asc, _, h_lh) = text.line_metrics(14.0, scale, FontRole::UiBold);
         let (b_asc, _, b_lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
@@ -1716,7 +2117,7 @@ fn render_center(
             card_x + s(20),
             card_y + s(16) + h_asc,
             card_x + card_w - s(20),
-            "SET UP YOUR STEAM GAMES",
+            head_txt,
             14.0,
             scale,
             FontRole::UiBold,
@@ -1739,8 +2140,10 @@ fn render_center(
             ty += b_lh + s(2);
         }
         let by = ty + s(10);
-        let yes_w = text.measure_width("Set up all games", 12.0, scale, FontRole::UiBold) + s(28);
-        let no_w = text.measure_width("Not now", 12.0, scale, FontRole::UiRegular) + s(28);
+        let yes_lbl = i18n::tr("Set up all games");
+        let no_lbl = i18n::tr("Not now");
+        let yes_w = text.measure_width(yes_lbl, 12.0, scale, FontRole::UiBold) + s(28);
+        let no_w = text.measure_width(no_lbl, 12.0, scale, FontRole::UiRegular) + s(28);
         draw_push_button(
             surf,
             text,
@@ -1748,7 +2151,7 @@ fn render_center(
             by,
             yes_w,
             btn_h,
-            "Set up all games",
+            yes_lbl,
             true,
             false,
             true,
@@ -1771,7 +2174,7 @@ fn render_center(
             by,
             no_w,
             btn_h,
-            "Not now",
+            no_lbl,
             false,
             false,
             true,
@@ -1800,12 +2203,12 @@ fn render_center(
         let (b_asc, _, b_lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
         let (s_asc, _, s_lh) = text.line_metrics(11.0, scale, FontRole::UiRegular);
         let btn_h = s(28);
-        let content_h = if st.picks.is_empty() { s(40) } else { s(126) };
+        let content_h = if st.picks.is_empty() { s(40) } else { s(134) };
         let card_h = s(14) + h_lh + s(10) + content_h + s(10) + btn_h + s(14);
         draw_esports_card(surf, card_x, card_y, card_w, card_h, scale, pal, true, card_clip);
 
         // Header
-        let head_str = "WHAT TO PLAY?";
+        let head_str = i18n::tr("WHAT TO PLAY?");
         let hw = measure_spaced_text(text, head_str, 14.0, scale, FontRole::UiBold, s(2));
         draw_spaced_text(
             surf,
@@ -1836,7 +2239,7 @@ fn render_center(
         if st.picks.is_empty() {
             let empty_lines = wrap_lines(
                 text,
-                "Nothing to pick from here: change the filter, tick the box for games that are not installed, or play something new.",
+                i18n::tr("Nothing to pick from here: change the filter, tick the box for games that are not installed, or play something new."),
                 card_w - s(36),
                 12.0,
                 scale,
@@ -1939,7 +2342,8 @@ fn render_center(
                     );
                     py_t += b_lh + s(1);
                 }
-                let why_lines = wrap_lines(text, &pk.why, col_w, 11.0, scale, FontRole::UiRegular, 2);
+                let why_tr = tr_pick_why(&pk.why);
+                let why_lines = wrap_lines(text, &why_tr, col_w, 11.0, scale, FontRole::UiRegular, 2);
                 for ln in &why_lines {
                     surf.draw_text(
                         text,
@@ -1954,9 +2358,14 @@ fn render_center(
                     );
                     py_t += s_lh + s(1);
                 }
-                let p_lbl = if pk.installed { "Play" } else { "Install" };
-                let pb_w = s(88).min(col_w);
-                let sb_w = s(98).min(col_w);
+                let p_lbl = if pk.installed { i18n::tr("Start") } else { i18n::tr("Install") };
+                let sn_lbl = i18n::tr("Not this one");
+                let pb_w = (text.measure_width(p_lbl, 12.0, scale, FontRole::UiBold) + s(22))
+                    .max(s(88))
+                    .min(col_w);
+                let sb_w = (text.measure_width(sn_lbl, 12.0, scale, FontRole::UiRegular) + s(22))
+                    .max(s(98))
+                    .min(col_w);
                 let pb_y = row_y + content_h - btn_h * 2 - s(4);
                 let sb_y = row_y + content_h - btn_h;
                 draw_push_button(surf, text, col_x, pb_y, pb_w, btn_h, p_lbl, true, false, true, pal, scale, card_clip);
@@ -1968,7 +2377,7 @@ fn render_center(
                     cursor: CursorKind::Pointer,
                     action: HitAction::PickPlay(pk.id.clone()),
                 });
-                draw_push_button(surf, text, col_x, sb_y, sb_w, btn_h, "Not this one", false, false, true, pal, scale, card_clip);
+                draw_push_button(surf, text, col_x, sb_y, sb_w, btn_h, sn_lbl, false, false, true, pal, scale, card_clip);
                 hits.push(HitRect {
                     x: col_x,
                     y: sb_y,
@@ -1985,19 +2394,27 @@ fn render_center(
         let cb_sz = s(16);
         let cb_y = bot_y + (btn_h - cb_sz) / 2;
         draw_checkbox(surf, card_x + s(20), cb_y, cb_sz, st.settings.pick_not_installed, pal, scale, card_clip);
-        let cb_lbl = "Also games that are not installed";
+        let cb_lbl = i18n::tr("Also games that are not installed");
+        let sh_lbl = i18n::tr("Shuffle again");
+        let cl_lbl = i18n::tr("Close");
+        let cl_w = text.measure_width(cl_lbl, 12.0, scale, FontRole::UiRegular) + s(28);
+        let sh_w = text.measure_width(sh_lbl, 12.0, scale, FontRole::UiRegular) + s(28);
+        let cl_x = card_x + card_w - s(16) - cl_w;
+        let sh_x = cl_x - s(8) - sh_w;
+        let cb_max_x = (sh_x - s(10)).max(card_x + s(20) + cb_sz + s(60));
+        let cb_el = text.elide_right(cb_lbl, (cb_max_x - (card_x + s(20) + cb_sz + s(8))).max(40), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             card_x + s(20) + cb_sz + s(8),
             bot_y + (btn_h - b_lh) / 2 + b_asc,
-            card_x + card_w - s(200),
-            cb_lbl,
+            cb_max_x,
+            &cb_el,
             12.0,
             scale,
             FontRole::UiRegular,
             pal.text,
         );
-        let cb_w = cb_sz + s(12) + text.measure_width(cb_lbl, 12.0, scale, FontRole::UiRegular);
+        let cb_w = cb_sz + s(12) + text.measure_width(&cb_el, 12.0, scale, FontRole::UiRegular);
         hits.push(HitRect {
             x: card_x + s(20),
             y: bot_y,
@@ -2007,11 +2424,7 @@ fn render_center(
             action: HitAction::PickToggleNotInstalled,
         });
 
-        let cl_w = text.measure_width("Close", 12.0, scale, FontRole::UiRegular) + s(28);
-        let sh_w = text.measure_width("Shuffle again", 12.0, scale, FontRole::UiRegular) + s(28);
-        let cl_x = card_x + card_w - s(16) - cl_w;
-        let sh_x = cl_x - s(8) - sh_w;
-        draw_push_button(surf, text, sh_x, bot_y, sh_w, btn_h, "Shuffle again", false, false, true, pal, scale, card_clip);
+        draw_push_button(surf, text, sh_x, bot_y, sh_w, btn_h, sh_lbl, false, false, true, pal, scale, card_clip);
         hits.push(HitRect {
             x: sh_x,
             y: bot_y,
@@ -2020,7 +2433,7 @@ fn render_center(
             cursor: CursorKind::Pointer,
             action: HitAction::PickShuffle,
         });
-        draw_push_button(surf, text, cl_x, bot_y, cl_w, btn_h, "Close", false, false, true, pal, scale, card_clip);
+        draw_push_button(surf, text, cl_x, bot_y, cl_w, btn_h, cl_lbl, false, false, true, pal, scale, card_clip);
         hits.push(HitRect {
             x: cl_x,
             y: bot_y,
@@ -2035,13 +2448,14 @@ fn render_center(
     // 3. Optional owned hint
     if st.show_value != "installed" && !st.settings.steam_online && st.scan.steam.root.is_some() {
         let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-        let hint = "Steam games used on this PC. Connect your Steam library (bottom left) for the full list.";
+        let hint = i18n::tr("Steam games used on this PC. Connect your Steam library (bottom left) for the full list.");
+        let el_hint = text.elide_right(hint, (w - s(44)).max(100), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             x + s(22),
             cy + s(10) + asc,
             x + w - s(22),
-            hint,
+            &el_hint,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -2083,13 +2497,13 @@ fn render_game_grid(
         st.grid_max_scroll = 0;
         st.grid_scroll = 0;
         let msg = if !st.search_text.is_empty() {
-            format!("No game matches “{}”.", st.search_text)
+            format!("{} “{}”", i18n::tr("No games here."), st.search_text)
         } else if st.show_value == "not_installed" {
-            "Every Steam game this PC knows is installed.".into()
+            i18n::tr("Every Steam game this PC knows is installed.").into()
         } else if st.view == "all" {
-            crate::library::empty_library_text(&st.scan.steam, &st.scan.games_dir)
+            tr_empty_library(&st.scan.steam, &st.scan.games_dir)
         } else {
-            format!("Nothing in {}.", store::view_title(&st.view))
+            format!("{} ({})", i18n::tr("No games here."), i18n::tr(store::view_title(&st.view)))
         };
         let lines = wrap_lines(text, &msg, inner_w - s(40), 14.0, scale, FontRole::UiRegular, 4);
         let (asc, _, lh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
@@ -2133,7 +2547,7 @@ fn render_game_grid(
     let (sub_asc, _, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
     let (pt_asc, _, pt_lh) = text.line_metrics(11.0, scale, FontRole::UiBold);
     let (ini_asc, _, ini_lh) = text.line_metrics(34.0, scale, FontRole::UiBold);
-    let (fb_asc, _, fb_lh) = text.line_metrics(12.0, scale, FontRole::UiBold);
+    let (fb_asc, _, fb_lh) = text.line_metrics(12.5, scale, FontRole::UiBold);
 
     for (slot, &gi) in st.visible_cache.iter().enumerate() {
         let row = (slot as i32) / cols;
@@ -2151,7 +2565,7 @@ fn render_game_grid(
             draw_tile_glow(surf, tx, ty, tw, th, cut, scale, pal.glow, clip);
         }
 
-        // Tile cover art or gradient fallback
+        // Tile cover art or luxury ambient radial backdrop fallback
         let mut drew_art = false;
         if let Some(ref p) = g.covers.portrait {
             if let Some(im) = covers.get(p, tw as u32, th as u32, CoverMode::Crop, st.sync_covers) {
@@ -2161,31 +2575,134 @@ fn render_game_grid(
         }
         if !drew_art {
             fill_chamfer_grad_v(surf, tx, ty, tw, th, cut, ChamferCorners::TL_BR, pal.tile_a, pal.tile_b, clip);
+            draw_chamfer_top_highlight(
+                surf,
+                tx,
+                ty,
+                tw,
+                th,
+                cut,
+                ChamferCorners::TL_BR,
+                s(1).max(1),
+                s(1).max(1),
+                (255, 255, 255),
+                if pal.dark { 20 } else { 90 },
+                clip,
+            );
             let wide = g.covers.header.as_ref().or(g.covers.hero.as_ref());
             let mut drew_wide = false;
             if let Some(wp) = wide {
                 let wh = ((tw as f32) * 0.47).round() as u32;
                 if let Some(wim) = covers.get(wp, tw as u32, wh, CoverMode::Crop, st.sync_covers) {
+                    let ambient = extract_ambient_color(wim, pal.glow);
+                    blend_chamfer_radial_glow(
+                        surf,
+                        tx,
+                        ty,
+                        tw,
+                        th,
+                        cut,
+                        ChamferCorners::TL_BR,
+                        tx + tw / 2,
+                        ty + th / 2,
+                        ((tw as f32) * 0.85).round() as i32,
+                        ambient,
+                        if pal.dark { 64 } else { 36 },
+                        clip,
+                    );
                     let wy = ty + (th - wim.h as i32) / 2;
                     blit_chamfer_image(surf, wim, tx, wy, tx, ty, tw, th, cut, ChamferCorners::TL_BR, clip);
+                    let line_col = lerp_rgb(pal.card_border, ambient, 0.55);
+                    fill_clipped(surf, tx + s(1), wy - s(1).max(1), tw - s(2), s(1).max(1), line_col, clip);
+                    fill_clipped(surf, tx + s(1), wy + wim.h as i32, tw - s(2), s(1).max(1), line_col, clip);
                     drew_wide = true;
                 }
             }
             if !drew_wide {
+                let icon_cx = tx + tw / 2;
+                let icon_cy = ty + ((th as f32) * 0.35).round() as i32;
+                let mut ambient = lerp_rgb(pal.tile_a, pal.glow, 0.35);
                 let mut drew_icon = false;
                 if let Some(ref ip) = g.covers.icon {
-                    let side = ((tw as f32) * 0.46).round() as u32;
+                    let side = ((tw as f32) * 0.43).round() as u32;
                     if let Some(iim) = covers.get(ip, side, side, CoverMode::Fit, st.sync_covers) {
-                        let ix = tx + (tw - iim.w as i32) / 2;
-                        let iy = ty + ((th as f32) * 0.31).round() as i32 - (iim.h as i32) / 2;
+                        ambient = extract_ambient_color(iim, pal.glow);
+                        // Soft wide ambient wash + tighter studio spotlight behind centered icon
+                        blend_chamfer_radial_glow(
+                            surf,
+                            tx,
+                            ty,
+                            tw,
+                            th,
+                            cut,
+                            ChamferCorners::TL_BR,
+                            icon_cx,
+                            icon_cy,
+                            ((tw as f32) * 0.90).round() as i32,
+                            ambient,
+                            if pal.dark { 104 } else { 52 },
+                            clip,
+                        );
+                        blend_chamfer_radial_glow(
+                            surf,
+                            tx,
+                            ty,
+                            tw,
+                            th,
+                            cut,
+                            ChamferCorners::TL_BR,
+                            icon_cx,
+                            icon_cy,
+                            ((tw as f32) * 0.45).round() as i32,
+                            lerp_rgb(ambient, (255, 255, 255), 0.22),
+                            if pal.dark { 68 } else { 32 },
+                            clip,
+                        );
+                        let ix = icon_cx - (iim.w as i32) / 2;
+                        let iy = icon_cy - (iim.h as i32) / 2;
+                        if !iim.has_alpha {
+                            // Subtle elevation shadow + crisp 1px edge framing for opaque square icons
+                            let sh_clip = clip.intersect(ClipRect::rect(tx, ty, tw, th));
+                            let pad = s(2).max(1);
+                            let sh_x0 = (ix - pad).max(sh_clip.x0);
+                            let sh_y0 = (iy + pad).max(sh_clip.y0);
+                            let sh_x1 = (ix + iim.w as i32 + pad).min(sh_clip.x1);
+                            let sh_y1 = (iy + iim.h as i32 + pad).min(sh_clip.y1);
+                            if sh_x0 < sh_x1 && sh_y0 < sh_y1 {
+                                surf.blend_rect(sh_x0, sh_y0, sh_x1 - sh_x0, sh_y1 - sh_y0, (0, 0, 0), 80);
+                            }
+                        }
                         blit_chamfer_image(surf, iim, ix, iy, tx, ty, tw, th, cut, ChamferCorners::TL_BR, clip);
+                        if !iim.has_alpha {
+                            let frame_col = lerp_rgb(pal.card_border, ambient, 0.45);
+                            let b = s(1).max(1);
+                            if ix >= clip.x0 && iy >= clip.y0 && ix + iim.w as i32 <= clip.x1 && iy + iim.h as i32 <= clip.y1 {
+                                surf.stroke_rect(ix - b, iy - b, iim.w as i32 + b * 2, iim.h as i32 + b * 2, b, frame_col);
+                            }
+                        }
                         drew_icon = true;
                     }
                 }
                 if !drew_icon {
+                    ambient = lerp_rgb(pal.tile_a, pal.gold, 0.28);
+                    blend_chamfer_radial_glow(
+                        surf,
+                        tx,
+                        ty,
+                        tw,
+                        th,
+                        cut,
+                        ChamferCorners::TL_BR,
+                        icon_cx,
+                        icon_cy,
+                        ((tw as f32) * 0.72).round() as i32,
+                        ambient,
+                        if pal.dark { 58 } else { 32 },
+                        clip,
+                    );
                     let ini = initials(&g.name);
                     let iw = measure_spaced_text(text, &ini, 34.0, scale, FontRole::UiBold, s(3));
-                    let box_h = ((th as f32) * 0.62).round() as i32;
+                    let box_h = ((th as f32) * 0.56).round() as i32;
                     let iy = ty + (box_h - ini_lh) / 2 + ini_asc;
                     if iy - ini_asc >= clip.y0 && iy <= clip.y1 {
                         draw_spaced_text(
@@ -2203,21 +2720,35 @@ fn render_game_grid(
                         );
                     }
                 }
-                let fb_lines = wrap_lines(text, &g.name, tw - s(20), 12.0, scale, FontRole::UiBold, 3);
-                let mut fy = ty + ((th as f32) * 0.58).round() as i32;
+
+                // Subtle centered accent divider between icon and refined title
+                let div_y = ty + ((th as f32) * 0.585).round() as i32;
+                let div_w = ((tw as f32) * 0.36).round() as i32;
+                let div_x = tx + (tw - div_w) / 2;
+                let div_h = s(1).max(1);
+                let div_col = lerp_rgb(pal.card_border, ambient, 0.45);
+                let tick_w = (div_w / 3).max(s(10));
+                let tick_x = tx + (tw - tick_w) / 2;
+                let tick_col = lerp_rgb(ambient, (255, 255, 255), 0.30);
+                fill_clipped(surf, div_x, div_y, div_w, div_h, div_col, clip);
+                fill_clipped(surf, tick_x, div_y, tick_w, div_h, tick_col, clip);
+
+                // Refined typographic title cleanly balanced below the divider
+                let fb_lines = wrap_lines(text, &g.name, tw - s(24), 12.5, scale, FontRole::UiBold, 3);
+                let mut fy = div_y + s(13);
                 for ln in &fb_lines {
-                    let lw = text.measure_width(ln, 12.0, scale, FontRole::UiBold);
+                    let lw = text.measure_width(ln, 12.5, scale, FontRole::UiBold);
                     if fy >= clip.y0 && fy + fb_lh <= clip.y1 {
                         surf.draw_text(
                             text,
                             tx + (tw - lw) / 2,
                             fy + fb_asc,
-                            tx + tw - s(8),
+                            tx + tw - s(10),
                             ln,
-                            12.0,
+                            12.5,
                             scale,
                             FontRole::UiBold,
-                            (0xcf, 0xd8, 0xe6),
+                            (0xe4, 0xeb, 0xf5),
                         );
                     }
                     fy += fb_lh + s(2);
@@ -2248,14 +2779,14 @@ fn render_game_grid(
         // Badges
         let bx = tx + s(8);
         let by = ty + s(8);
-        let src_badge = g.source_badge();
+        let src_badge = i18n::tr_dyn(g.source_badge());
         if !src_badge.is_empty() {
             draw_chip(
                 surf,
                 text,
                 bx,
                 by,
-                src_badge,
+                &src_badge,
                 pal.chip_text,
                 pal.chip,
                 Some((0x2a, 0x38, 0x50)),
@@ -2264,13 +2795,14 @@ fn render_game_grid(
             );
         }
         if g.running {
-            let bw = measure_spaced_text(text, "RUNNING", 9.0, scale, FontRole::UiBold, s(1)) + s(10);
+            let run_lbl = i18n::tr("Running").to_uppercase();
+            let bw = measure_spaced_text(text, &run_lbl, 9.0, scale, FontRole::UiBold, s(1)) + s(10);
             draw_chip(
                 surf,
                 text,
                 tx + tw - s(8) - bw,
                 by,
-                "RUNNING",
+                &run_lbl,
                 (0x06, 0x14, 0x0c),
                 pal.running,
                 None,
@@ -2279,8 +2811,8 @@ fn render_game_grid(
             );
         } else if g.installing {
             let lbl = match g.progress {
-                Some(pr) => format!("INSTALLING {}%", (pr * 100.0) as i32),
-                None => "INSTALLING".into(),
+                Some(pr) => format!("{} {}%", i18n::tr("Installing").to_uppercase(), (pr * 100.0) as i32),
+                None => i18n::tr("Installing").to_uppercase(),
             };
             let bw = measure_spaced_text(text, &lbl, 9.0, scale, FontRole::UiBold, s(1)) + s(10);
             draw_chip(
@@ -2296,13 +2828,14 @@ fn render_game_grid(
                 clip,
             );
         } else if g.installed && !g.available {
-            let bw = measure_spaced_text(text, "OFFLINE", 9.0, scale, FontRole::UiBold, s(1)) + s(10);
+            let off_lbl = i18n::tr("Offline").to_uppercase();
+            let bw = measure_spaced_text(text, &off_lbl, 9.0, scale, FontRole::UiBold, s(1)) + s(10);
             draw_chip(
                 surf,
                 text,
                 tx + tw - s(8) - bw,
                 by,
-                "OFFLINE",
+                &off_lbl,
                 (255, 255, 255),
                 pal.danger,
                 None,
@@ -2382,7 +2915,7 @@ fn render_game_grid(
         }
         let sub_y = name_y + n_lh + s(2);
         if sub_y >= clip.y0 && sub_y + s(16) <= clip.y1 {
-            let sub = g.last_played_subtitle(now);
+            let sub = tr_last_played(g, now);
             let el = text.elide_right(&sub, tw, 11.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
@@ -2449,14 +2982,28 @@ fn render_game_list(
     let hdr_h = s(28);
     let row_h = s(30);
 
-    // Column widths matching `gamelist.py` (Source 130, Status 130, Size 90, Last played 120, Play time 110; Name stretches)
-    let fixed_cols = [
-        ("source", "Source", s(112), false),
-        ("state", "Status", s(134), false),
-        ("size", "Size", s(82), true),
-        ("last", "Last played", s(106), false),
-        ("time", "Play time", s(96), true),
+    // Column widths sized dynamically to fit localized header labels
+    let hdr_specs = [
+        ("source", i18n::tr("Source"), s(112), false),
+        ("state", i18n::tr("Status"), s(134), false),
+        ("size", i18n::tr("Size"), s(82), true),
+        ("last", i18n::tr("Last played"), s(106), false),
+        ("time", i18n::tr("Play time"), s(96), true),
     ];
+    let mut fixed_cols: Vec<(&str, &str, i32, bool)> = hdr_specs
+        .iter()
+        .map(|&(k, lbl, min_w, ralign)| {
+            let need = text.measure_width(&format!("{lbl} ▾"), 11.5, scale, FontRole::UiBold) + s(16);
+            (k, lbl, min_w.max(need), ralign)
+        })
+        .collect();
+    let max_fixed_sum = (inner_w - s(140)).max(s(200));
+    let raw_fixed_sum: i32 = fixed_cols.iter().map(|c| c.2).sum();
+    if raw_fixed_sum > max_fixed_sum && raw_fixed_sum > 0 {
+        for c in &mut fixed_cols {
+            c.2 = (c.2 as i64 * max_fixed_sum as i64 / raw_fixed_sum as i64) as i32;
+        }
+    }
     let fixed_sum: i32 = fixed_cols.iter().map(|c| c.2).sum();
     let name_w = (inner_w - fixed_sum).max(s(140));
 
@@ -2464,7 +3011,7 @@ fn render_game_list(
     surf.fill_rect(x, y, inner_w, hdr_h, pal.nav);
     surf.fill_rect(x, y + hdr_h - s(1).max(1), inner_w, s(1).max(1), pal.gold_line);
     let (h_asc, _, h_lh) = text.line_metrics(11.5, scale, FontRole::UiBold);
-    let cols_all: Vec<(&str, &str, i32, bool)> = std::iter::once(("name", "Name", name_w, false))
+    let cols_all: Vec<(&str, &str, i32, bool)> = std::iter::once(("name", i18n::tr("Name"), name_w, false))
         .chain(fixed_cols.iter().copied())
         .collect();
     let mut cx = x;
@@ -2473,9 +3020,10 @@ fn render_game_list(
         if st.list_sort_col == ckey {
             lbl.push_str(if st.list_sort_desc { " ▾" } else { " ▴" });
         }
-        let tw = text.measure_width(&lbl, 11.5, scale, FontRole::UiBold);
+        let el_lbl = text.elide_right(&lbl, (cw - s(10)).max(12), 11.5, scale, FontRole::UiBold);
+        let tw = text.measure_width(&el_lbl, 11.5, scale, FontRole::UiBold);
         let tx = if right_align {
-            cx + cw - s(8) - tw
+            (cx + cw - s(8) - tw).max(cx + s(4))
         } else {
             cx + s(8)
         };
@@ -2484,7 +3032,7 @@ fn render_game_list(
             tx,
             y + (hdr_h - h_lh) / 2 + h_asc,
             cx + cw - s(4),
-            &lbl,
+            &el_lbl,
             11.5,
             scale,
             FontRole::UiBold,
@@ -2511,7 +3059,7 @@ fn render_game_list(
 
     if st.visible_cache.is_empty() {
         let (asc, _, _) = text.line_metrics(14.0, scale, FontRole::UiRegular);
-        let msg = "No games here.";
+        let msg = i18n::tr("No games here.");
         let lw = text.measure_width(msg, 14.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
@@ -2582,7 +3130,7 @@ fn render_game_list(
         let ix = x + s(6);
         let iy = ry + (row_h - ic_px) / 2;
         let mut drew_ic = false;
-        if let Some(ref p) = g.covers.icon.as_ref().or(g.covers.portrait.as_ref()) {
+        if let Some(p) = g.covers.icon.as_ref().or(g.covers.portrait.as_ref()) {
             let mode = if g.covers.icon.is_some() {
                 CoverMode::Fit
             } else {
@@ -2632,14 +3180,14 @@ fn render_game_list(
             );
             let mut ccx = x + name_w;
             let vals = [
-                (g.source_list_label().to_string(), dim_fg, false, fixed_cols[0].2),
-                (g.state_list_label().to_string(), state_fg, false, fixed_cols[1].2),
+                (i18n::tr_dyn(g.source_list_label()).into_owned(), dim_fg, false, fixed_cols[0].2),
+                (i18n::tr_dyn(g.state_list_label()).into_owned(), state_fg, false, fixed_cols[1].2),
                 (store::fmt_size(g.size), dim_fg, true, fixed_cols[2].2),
                 (
                     if g.last_played > 0 {
                         store::fmt_date(g.last_played)
                     } else if g.is_installed() {
-                        "never".into()
+                        i18n::tr("Never").to_lowercase()
                     } else {
                         String::new()
                     },
@@ -2650,9 +3198,10 @@ fn render_game_list(
                 (store::fmt_playtime_list(g.playtime), dim_fg, true, fixed_cols[4].2),
             ];
             for (val, col_fg, ralign, cw) in vals {
-                let tw = text.measure_width(&val, 12.0, scale, FontRole::UiRegular);
+                let el_val = text.elide_right(&val, (cw - s(10)).max(12), 12.0, scale, FontRole::UiRegular);
+                let tw = text.measure_width(&el_val, 12.0, scale, FontRole::UiRegular);
                 let tx = if ralign {
-                    ccx + cw - s(8) - tw
+                    (ccx + cw - s(8) - tw).max(ccx + s(4))
                 } else {
                     ccx + s(8)
                 };
@@ -2661,7 +3210,7 @@ fn render_game_list(
                     tx,
                     base_y,
                     ccx + cw - s(4),
-                    &val,
+                    &el_val,
                     12.0,
                     scale,
                     FontRole::UiRegular,
@@ -2749,7 +3298,7 @@ fn render_panel(
         }
     }
     if !drew_hero {
-        fill_carbon_weave(surf, cx, py, cw, hero_h, scale, pal, clip.intersect(ClipRect::rect(cx, py, cw, hero_h)));
+        fill_carbon_weave(surf, (cx, py, cw, hero_h), scale, pal, clip.intersect(ClipRect::rect(cx, py, cw, hero_h)));
         // Cut BR triangle with panel background
         for yr in (hero_h - hero_cut)..hero_h {
             let cut_w = hero_cut - (hero_h - 1 - yr);
@@ -2804,26 +3353,28 @@ fn render_panel(
 
     // 2. Big Gold PLAY / APPLY & PLAY / INSTALL button + Favourite button
     let play_h = s(52);
-    let fav_w = s(84);
+    let fav_lbl = i18n::tr("Favourite");
+    let fav_w = (text.measure_width(fav_lbl, 12.0, scale, FontRole::UiRegular) + s(24))
+        .clamp(s(84), cw / 3);
     let play_w = cw - fav_w - s(10);
     let (play_mode, play_label) = if g.running {
-        ("running", "RUNNING".to_string())
+        ("running", i18n::tr("Running").to_uppercase())
     } else if g.installing {
         let l = match g.progress {
-            Some(pr) => format!("INSTALLING {} %", (pr * 100.0) as i32),
-            None => "INSTALLING".into(),
+            Some(pr) => format!("{} {} %", i18n::tr("Installing").to_uppercase(), (pr * 100.0) as i32),
+            None => i18n::tr("Installing").to_uppercase(),
         };
         ("off", l)
     } else if !g.installed && g.source == "steam" {
-        ("install", "INSTALL".into())
+        ("install", i18n::tr("Install").to_uppercase())
     } else if g.needs_setup {
-        ("setup", "SET UP".into())
+        ("setup", i18n::tr("SET UP").to_string())
     } else if !g.available {
-        ("off", "NOT AVAILABLE".into())
+        ("off", i18n::tr("NOT AVAILABLE").to_string())
     } else if pending_apply {
-        ("play", "APPLY & PLAY".into())
+        ("play", i18n::tr("APPLY & PLAY").to_string())
     } else {
-        ("play", "PLAY".into())
+        ("play", i18n::tr("Play").to_uppercase())
     };
     let play_cut = s(14).max(2);
     let play_fg = match play_mode {
@@ -2841,13 +3392,27 @@ fn render_panel(
             pal.gold_text
         }
     };
-    let (p_asc, _, p_lh) = text.line_metrics(17.0, scale, FontRole::UiBold);
-    let p_sp = s(2).max(1);
-    let p_tw = measure_spaced_text(text, &play_label, 17.0, scale, FontRole::UiBold, p_sp);
     let show_icon = matches!(play_mode, "play" | "running");
     let p_ic_sz = s(24);
     let p_iw = if show_icon { p_ic_sz + s(10) } else { 0 };
-    let px_start = cx + (play_w - p_tw - p_iw) / 2;
+    let avail_pw = (play_w - p_iw - s(20)).max(s(60));
+    let mut p_fs = 17.0f32;
+    let mut p_sp = s(2).max(1);
+    let mut p_tw = measure_spaced_text(text, &play_label, p_fs, scale, FontRole::UiBold, p_sp);
+    if p_tw > avail_pw {
+        p_sp = s(1).max(1);
+        p_tw = measure_spaced_text(text, &play_label, p_fs, scale, FontRole::UiBold, p_sp);
+    }
+    while p_fs > 11.5 && p_tw > avail_pw {
+        p_fs -= 0.5;
+        p_tw = measure_spaced_text(text, &play_label, p_fs, scale, FontRole::UiBold, p_sp);
+    }
+    if p_tw > avail_pw {
+        p_sp = 0;
+        p_tw = measure_spaced_text(text, &play_label, p_fs, scale, FontRole::UiBold, p_sp);
+    }
+    let (p_asc, _, p_lh) = text.line_metrics(p_fs, scale, FontRole::UiBold);
+    let px_start = cx + ((play_w - p_tw - p_iw) / 2).max(s(8));
     if show_icon {
         draw_ui_icon(
             surf,
@@ -2869,7 +3434,7 @@ fn render_panel(
             p_base,
             cx + play_w - s(8),
             &play_label,
-            17.0,
+            p_fs,
             scale,
             FontRole::UiBold,
             p_sp,
@@ -2890,17 +3455,20 @@ fn render_panel(
     let fav_h = s(32);
     let fav_y = py + (play_h - fav_h) / 2;
     let fav_x = cx + play_w + s(10);
-    draw_push_button(
+    draw_styled_button(
         surf,
         text,
         fav_x,
         fav_y,
         fav_w,
         fav_h,
-        "Favourite",
-        false,
-        prof.favourite,
-        true,
+        fav_lbl,
+        ButtonVisual {
+            checked: prof.favourite,
+            enabled: true,
+            hovered: st.hover_target == HoverTarget::FavToggle,
+            ..Default::default()
+        },
         pal,
         scale,
         clip,
@@ -2924,7 +3492,11 @@ fn render_panel(
     }
     let (n_asc, _, n_lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
     if !notes.is_empty() {
-        let joined = notes.join("\n");
+        let joined = notes
+            .iter()
+            .map(|n| i18n::tr_dyn(n).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
         let nlines = wrap_lines(text, &joined, cw, 12.0, scale, FontRole::UiRegular, 4);
         for ln in &nlines {
             if py >= clip.y0 && py + n_lh <= clip.y1 {
@@ -2937,10 +3509,10 @@ fn render_panel(
 
     // 4. R23 Pending Steam notice + "Close Steam and apply" button
     if pending_apply && st.scan.steam.running {
-        let btn_lbl = "Close Steam and apply";
-        let bw = text.measure_width(btn_lbl, 12.0, scale, FontRole::UiRegular) + s(24);
+        let btn_lbl = i18n::tr("Close Steam and apply");
+        let bw = (text.measure_width(btn_lbl, 12.0, scale, FontRole::UiRegular) + s(24)).min(cw / 2);
         let bh = s(30);
-        let msg = "The performance overlay and per-game settings apply after Steam is closed once.";
+        let msg = i18n::tr("The performance overlay and per-game settings apply after Steam is closed once.");
         let mlines = wrap_lines(text, msg, (cw - bw - s(10)).max(s(120)), 12.0, scale, FontRole::UiRegular, 3);
         let mh = ((mlines.len() as i32) * (n_lh + s(2))).max(bh);
         for (i, ln) in mlines.iter().enumerate() {
@@ -2971,7 +3543,21 @@ fn render_panel(
     if st.is_easy() {
         py = draw_easy_performance(surf, text, st, &g, &prof, pal, scale, cx, cw, py, clip, (y, h), hits);
         py = draw_stats_row(surf, text, &g, pal, scale, cx, cw, py, clip);
-        py = draw_easy_utilities(surf, text, &g, &prof, pal, scale, cx, cw, py, clip, (y, h), hits);
+        py = draw_easy_utilities(
+            surf,
+            text,
+            &g,
+            &prof,
+            pal,
+            scale,
+            cx,
+            cw,
+            py,
+            clip,
+            (y, h),
+            &st.hover_target,
+            hits,
+        );
         finish_panel(surf, st, pal, scale, x, y, w, h, sb_w, py + pad, start_y, hits);
         return;
     }
@@ -2983,7 +3569,20 @@ fn render_panel(
     py = draw_stats_row(surf, text, &g, pal, scale, cx, cw, py, clip);
 
     // 6. Card 1 — PERFORMANCE
-    let lbl_col_w = s(134);
+    let perf_lbls = [
+        i18n::tr("Game Mode"),
+        i18n::tr("CPUs for the game"),
+        i18n::tr("Frame cap"),
+        "V-Sync",
+        i18n::tr("Performance overlay"),
+        i18n::tr("Preset at start"),
+    ];
+    let max_plbl = perf_lbls
+        .iter()
+        .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let lbl_col_w = (max_plbl + s(16)).clamp(s(134), (cw - s(170)).max(s(134)));
     let val_x = cx + s(16) + lbl_col_w;
     let val_w = cw - s(32) - lbl_col_w;
     let row_h = s(29);
@@ -2996,18 +3595,20 @@ fn render_panel(
     draw_esports_card(surf, cx, py, cw, perf_card_h, scale, pal, true, clip);
 
     let mut cy_c = py + s(12);
-    draw_section_heading(surf, text, cx + s(16), cy_c, UiIcon::Gauge, "PERFORMANCE", pal, scale, clip);
+    let perf_head = i18n::tr("Performance").to_uppercase();
+    draw_section_heading(surf, text, cx + s(16), cy_c, UiIcon::Gauge, &perf_head, pal, scale, clip);
     draw_mode_pill(surf, text, &st.settings.ui_mode, cx + cw - s(16), cy_c, pal, scale, clip, (y, h), hits);
     cy_c += head_h + s(10);
 
-    // Row 1: Game Mode segmented (Leave | On | Off)
+    // Row 1: Game Mode segmented (Default | On | Off)
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
+        let gm_el = text.elide_right(perf_lbls[0], (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16),
             cy_c + (row_h - r12_lh) / 2 + r12_asc,
             val_x - s(8),
-            "Game Mode",
+            &gm_el,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -3016,6 +3617,11 @@ fn render_panel(
     }
     let gm_w3 = val_w / 3;
     let gm_ws = [gm_w3, gm_w3, val_w - gm_w3 * 2];
+    let gm_items = [
+        ("default", i18n::tr("Default")),
+        ("on", i18n::tr("On")),
+        ("off", i18n::tr("Off")),
+    ];
     draw_segmented(
         surf,
         text,
@@ -3023,7 +3629,7 @@ fn render_panel(
         cy_c,
         &gm_ws,
         row_h,
-        &[("default", "Leave"), ("on", "On"), ("off", "Off")],
+        &gm_items,
         &prof.game_mode,
         true,
         pal,
@@ -3046,12 +3652,13 @@ fn render_panel(
 
     // Row 2: CPUs for the game
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
+        let cpu_l_el = text.elide_right(perf_lbls[1], (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16),
             cy_c + (row_h - r12_lh) / 2 + r12_asc,
             val_x - s(8),
-            "CPUs for the game",
+            &cpu_l_el,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -3060,14 +3667,14 @@ fn render_panel(
     }
     let cpu_lbl = if prof.cpu_mode == "default" {
         match st.links.cpu_mode.as_deref() {
-            Some(c) => format!("Leave as it is (now: {c})"),
-            None => "Leave as it is".into(),
+            Some(c) => format!("{} ({c})", i18n::tr("Leave as it is")),
+            None => i18n::tr("Leave as it is").into(),
         }
     } else {
         CPU_MODES
             .iter()
             .find(|(k, _)| *k == prof.cpu_mode)
-            .map(|(_, t)| (*t).to_string())
+            .map(|(_, t)| i18n::tr(t).to_string())
             .unwrap_or_else(|| prof.cpu_mode.clone())
     };
     draw_combo_box(surf, text, val_x, cy_c, val_w, row_h, &cpu_lbl, true, pal, scale, clip);
@@ -3085,12 +3692,13 @@ fn render_panel(
 
     // Row 3: Frame cap spinbox
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
+        let fc_el = text.elide_right(perf_lbls[2], (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16),
             cy_c + (row_h - r12_lh) / 2 + r12_asc,
             val_x - s(8),
-            "Frame cap",
+            &fc_el,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -3099,11 +3707,11 @@ fn render_panel(
     }
     let fps_txt = if prof.fps_cap == FPS_AUTO {
         match st.refresh_hz {
-            Some(hz) => format!("Hz - 3 ({} FPS)", enforce::auto_cap(hz)),
-            None => "Hz - 3".into(),
+            Some(hz) => format!("{} ({} FPS)", i18n::tr("Hz - 3"), enforce::auto_cap(hz)),
+            None => i18n::tr("Hz - 3").into(),
         }
     } else if prof.fps_cap <= 0 {
-        "No cap".into()
+        i18n::tr("No cap").into()
     } else {
         format!("{} FPS", prof.fps_cap)
     };
@@ -3139,7 +3747,7 @@ fn render_panel(
     }
     cy_c += row_h + row_sp;
 
-    // Row 3b: V-Sync segmented (Leave | On | Off)
+    // Row 3b: V-Sync segmented (Default | On | Off)
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
         surf.draw_text(
             text,
@@ -3162,7 +3770,7 @@ fn render_panel(
         cy_c,
         &vs_ws,
         row_h,
-        &[("default", "Leave"), ("on", "On"), ("off", "Off")],
+        &gm_items,
         &prof.vsync,
         true,
         pal,
@@ -3174,12 +3782,13 @@ fn render_panel(
 
     // Row 4: Performance overlay
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
+        let po_el = text.elide_right(perf_lbls[4], (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16),
             cy_c + (row_h - r12_lh) / 2 + r12_asc,
             val_x - s(8),
-            "Performance overlay",
+            &po_el,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -3188,14 +3797,14 @@ fn render_panel(
     }
     let hud_lbl = if prof.hud == "default" {
         match st.links.hud.as_deref() {
-            Some(hname) => format!("Leave as it is (now: {hname})"),
-            None => "Leave as it is".into(),
+            Some(hname) => format!("{} ({})", i18n::tr("Leave as it is"), i18n::tr_dyn(hname)),
+            None => i18n::tr("Leave as it is").into(),
         }
     } else {
         HUD_MODES
             .iter()
             .find(|(k, _)| *k == prof.hud)
-            .map(|(_, t)| (*t).to_string())
+            .map(|(_, t)| i18n::tr(t).to_string())
             .unwrap_or_else(|| prof.hud.clone())
     };
     draw_combo_box(surf, text, val_x, cy_c, val_w, row_h, &hud_lbl, true, pal, scale, clip);
@@ -3213,12 +3822,13 @@ fn render_panel(
 
     // Row 5: Preset at start
     if cy_c >= clip.y0 && cy_c + row_h <= clip.y1 {
+        let ps_el = text.elide_right(perf_lbls[5], (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16),
             cy_c + (row_h - r12_lh) / 2 + r12_asc,
             val_x - s(8),
-            "Preset at start",
+            &ps_el,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -3226,14 +3836,14 @@ fn render_panel(
         );
     }
     let preset_lbl = if prof.preset.is_empty() {
-        "None".into()
+        i18n::tr("None").into()
     } else {
         st.links
             .presets
             .iter()
             .find(|p| p.id == prof.preset)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| prof.preset.clone())
+            .map(|p| i18n::tr_dyn(&p.name).into_owned())
+            .unwrap_or_else(|| i18n::tr_dyn(&prof.preset).into_owned())
     };
     draw_combo_box(surf, text, val_x, cy_c, val_w, row_h, &preset_lbl, true, pal, scale, clip);
     if cy_c + row_h > y && cy_c < y + h {
@@ -3252,12 +3862,14 @@ fn render_panel(
     let cb_sz = s(16);
     draw_checkbox(surf, cx + s(16), cy_c + s(2), cb_sz, prof.restore_after, pal, scale, clip);
     if cy_c >= clip.y0 && cy_c + s(22) <= clip.y1 {
+        let res_lbl = i18n::tr("Put everything back when the game quits");
+        let res_el = text.elide_right(res_lbl, (cw - s(40) - cb_sz).max(60), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             cx + s(16) + cb_sz + s(8),
             cy_c + s(2) + (cb_sz - r12_lh) / 2 + r12_asc,
             cx + cw - s(16),
-            "Put everything back when the game quits",
+            &res_el,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -3303,7 +3915,8 @@ fn render_panel(
     draw_esports_card(surf, cx, py, cw, launch_card_h, scale, pal, true, clip);
 
     let mut ly = py + s(14);
-    draw_section_heading(surf, text, cx + s(16), ly, UiIcon::Rocket, "LAUNCH", pal, scale, clip);
+    let launch_head = i18n::tr("Launch").to_uppercase();
+    draw_section_heading(surf, text, cx + s(16), ly, UiIcon::Rocket, &launch_head, pal, scale, clip);
     ly += h12_lh + s(10);
 
     let starts_with = if g.source == "steam" || g.source == "shortcut" {
@@ -3321,11 +3934,15 @@ fn render_panel(
             .unwrap_or(&g.exe)
             .to_string()
     } else {
-        "Not set up yet".into()
+        i18n::tr("Not set up yet").into()
     };
+    let sw_lbl = i18n::tr("Starts with");
+    let sw_w = text.measure_width(sw_lbl, 12.0, scale, FontRole::UiRegular);
+    let sw_val_x = (cx + s(16) + sw_w + s(12)).max(cx + s(96));
     if ly >= clip.y0 && ly + r12_lh <= clip.y1 {
-        surf.draw_text(text, cx + s(16), ly + r12_asc, cx + s(100), "Starts with", 12.0, scale, FontRole::UiRegular, pal.text);
-        surf.draw_text(text, cx + s(96), ly + r12_asc, cx + cw - s(16), &starts_with, 12.0, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, cx + s(16), ly + r12_asc, sw_val_x - s(6), sw_lbl, 12.0, scale, FontRole::UiRegular, pal.text);
+        let el = text.elide_right(&starts_with, (cx + cw - s(16) - sw_val_x).max(40), 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, sw_val_x, ly + r12_asc, cx + cw - s(16), &el, 12.0, scale, FontRole::UiRegular, pal.text);
     }
     ly += r12_lh + s(10);
 
@@ -3335,12 +3952,14 @@ fn render_panel(
                 && (st.settings.steam_options_all || library::has_wrapper(&g)));
         draw_checkbox(surf, cx + s(16), ly + s(2), cb_sz, on, pal, scale, clip);
         if ly >= clip.y0 && ly + s(22) <= clip.y1 {
+            let use_lbl = i18n::tr("Use Game Library settings for this game");
+            let use_el = text.elide_right(use_lbl, (cw - s(40) - cb_sz).max(60), 12.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 cx + s(16) + cb_sz + s(6),
                 ly + s(2) + (cb_sz - r12_lh) / 2 + r12_asc,
                 cx + cw - s(16),
-                "Use Game Library settings for this game",
+                &use_el,
                 12.0,
                 scale,
                 FontRole::UiRegular,
@@ -3365,35 +3984,41 @@ fn render_panel(
             .any(|(k, r)| r.old.as_deref().is_some_and(|o| !o.is_empty()) && k.ends_with(&format!(":{}", g.appid)));
         let st_line = if library::has_wrapper(&g) {
             if kept {
-                "Steam: set up ✓ · your own options kept"
+                i18n::tr("Steam: set up ✓ · your own options kept")
             } else {
-                "Steam: set up ✓"
+                i18n::tr("Steam: set up ✓")
             }
         } else if on && st.scan.steam.running {
-            "Steam: set up as soon as Steam closes"
+            i18n::tr("Steam: set up as soon as Steam closes")
         } else if on {
-            "Steam: being set up"
+            i18n::tr("Steam: being set up")
         } else if !g.launch_options.is_empty() {
-            "Steam: not set up · its own options are used"
+            i18n::tr("Steam: not set up · its own options are used")
         } else {
-            "Steam: not set up"
+            i18n::tr("Steam: not set up")
         };
         if ly >= clip.y0 && ly + r12_lh <= clip.y1 {
-            surf.draw_text(text, cx + s(16), ly + r12_asc, cx + cw - s(16), st_line, 12.0, scale, FontRole::UiRegular, pal.text_dim);
+            let st_el = text.elide_right(st_line, cw - s(32), 12.0, scale, FontRole::UiRegular);
+            surf.draw_text(text, cx + s(16), ly + r12_asc, cx + cw - s(16), &st_el, 12.0, scale, FontRole::UiRegular, pal.text_dim);
         }
         ly += r12_lh + s(10);
     }
 
     // ▸ Advanced toggle
-    let adv_lbl = if st.advanced_open { "▾ Advanced" } else { "▸ Advanced" };
+    let adv_lbl = if st.advanced_open {
+        i18n::tr("▾ Advanced")
+    } else {
+        i18n::tr("▸ Advanced")
+    };
+    let adv_w = text.measure_width(adv_lbl, 12.0, scale, FontRole::UiRegular) + s(16);
     if ly >= clip.y0 && ly + s(22) <= clip.y1 {
-        surf.draw_text(text, cx + s(16), ly + r12_asc, cx + s(140), adv_lbl, 12.0, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, cx + s(16), ly + r12_asc, cx + s(16) + adv_w, adv_lbl, 12.0, scale, FontRole::UiRegular, pal.text);
     }
     if ly + s(24) > y && ly < y + h {
         hits.push(HitRect {
             x: cx + s(14),
             y: ly.max(y),
-            w: s(110),
+            w: adv_w.max(s(110)),
             h: (ly + s(24)).min(y + h) - ly.max(y),
             cursor: CursorKind::Pointer,
             action: HitAction::AdvToggle,
@@ -3411,7 +4036,9 @@ fn render_panel(
             g.exe.clone()
         };
         if ly >= clip.y0 && ly + r12_lh <= clip.y1 {
-            surf.draw_text(text, cx + s(16), ly + r12_asc, val_x - s(8), "Program", 12.0, scale, FontRole::UiRegular, pal.text);
+            let pr_lbl = i18n::tr("Program");
+            let pr_el = text.elide_right(pr_lbl, (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
+            surf.draw_text(text, cx + s(16), ly + r12_asc, val_x - s(8), &pr_el, 12.0, scale, FontRole::UiRegular, pal.text);
             let el = text.elide_right(&prog_txt, val_w, 11.5, scale, FontRole::UiRegular);
             surf.draw_text(text, val_x, ly + r12_asc, cx + cw - s(16), &el, 11.5, scale, FontRole::UiRegular, pal.text_dim);
         }
@@ -3419,12 +4046,14 @@ fn render_panel(
 
         if g.source == "steam" || g.source == "shortcut" {
             if ly >= clip.y0 && ly + row_h <= clip.y1 {
+                let slo_lbl = i18n::tr("Steam launch options");
+                let slo_el = text.elide_right(slo_lbl, (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
                     cx + s(16),
                     ly + (row_h - r12_lh) / 2 + r12_asc,
                     val_x - s(8),
-                    "Steam launch options",
+                    &slo_el,
                     12.0,
                     scale,
                     FontRole::UiRegular,
@@ -3439,7 +4068,7 @@ fn render_panel(
                 val_w,
                 row_h,
                 &g.launch_options,
-                "none",
+                i18n::tr("none"),
                 false,
                 false,
                 pal,
@@ -3450,19 +4079,22 @@ fn render_panel(
         }
         if let Some(ref lo) = plan.launch_option {
             if ly >= clip.y0 && ly + row_h <= clip.y1 {
+                let wg_lbl = i18n::tr("With the Game Library");
+                let wg_el = text.elide_right(wg_lbl, (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
                 surf.draw_text(
                     text,
                     cx + s(16),
                     ly + (row_h - r12_lh) / 2 + r12_asc,
                     val_x - s(8),
-                    "With the Game Library",
+                    &wg_el,
                     12.0,
                     scale,
                     FontRole::UiRegular,
                     pal.text,
                 );
             }
-            let copy_w = s(78);
+            let copy_lbl = i18n::tr("Copy");
+            let copy_w = (text.measure_width(copy_lbl, 11.5, scale, FontRole::UiRegular) + s(32)).max(s(78));
             let field_w = (val_w - copy_w - s(6)).max(s(80));
             draw_text_input(surf, text, val_x, ly, field_w, row_h, lo, "", false, false, pal, scale, clip);
             draw_icon_button(
@@ -3473,7 +4105,7 @@ fn render_panel(
                 copy_w,
                 row_h,
                 UiIcon::Copy,
-                "Copy",
+                copy_lbl,
                 true,
                 pal,
                 scale,
@@ -3492,7 +4124,7 @@ fn render_panel(
             ly += row_h + s(6);
             let note_lines = wrap_lines(
                 text,
-                "Steam starts its games itself: this line in a game's Steam launch options lets the Game Library's settings reach it.",
+                i18n::tr("Steam starts its games itself: this line in a game's Steam launch options lets the Game Library's settings reach it."),
                 cw - s(32),
                 11.0,
                 scale,
@@ -3511,12 +4143,14 @@ fn render_panel(
 
         // Extra environment editable field
         if ly >= clip.y0 && ly + row_h <= clip.y1 {
+            let env_lbl = i18n::tr("Extra environment");
+            let env_el = text.elide_right(env_lbl, (val_x - cx - s(24)).max(40), 12.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 cx + s(16),
                 ly + (row_h - r12_lh) / 2 + r12_asc,
                 val_x - s(8),
-                "Extra environment",
+                &env_el,
                 12.0,
                 scale,
                 FontRole::UiRegular,
@@ -3531,7 +4165,7 @@ fn render_panel(
             val_w,
             row_h,
             &st.env_edit_text,
-            "NAME=value NAME2=value",
+            i18n::tr("NAME=value NAME2=value"),
             st.focus == FocusField::Env,
             false,
             pal,
@@ -3554,47 +4188,105 @@ fn render_panel(
     // 8. Card 3 — PROTON AND PREFIX
     let is32 = g.arch.as_deref() == Some("32-bit");
     let has_fixes = !g.fixes.is_empty() || g.sandboxed;
+    // 4 Tool buttons: Game folder | Open prefix | Wine settings | Logs (balanced wrap)
+    let avail_w = (cw - s(32)).max(s(40));
+    let tool_specs = [
+        ("folder", i18n::tr("Game folder"), UiIcon::Folder, !g.folder.is_empty() && g.available),
+        ("prefix", i18n::tr("Open prefix"), UiIcon::Folder, !g.prefix.is_empty()),
+        ("winecfg", i18n::tr("Wine settings"), UiIcon::Wrench, !g.prefix.is_empty() && !g.compat.is_empty()),
+        ("logs", i18n::tr("Logs"), UiIcon::Document, true),
+    ];
+    let tb_h = s(28);
+    let tb_gap = s(6);
+    let min_ws: Vec<i32> = tool_specs
+        .iter()
+        .map(|(_, tlbl, _, _)| (text.measure_width(tlbl, 11.5, scale, FontRole::UiRegular) + s(34)).min(avail_w))
+        .collect();
+    let one_row_need: i32 = min_ws.iter().sum::<i32>() + tb_gap * (tool_specs.len() as i32 - 1);
+    let balanced_2_fits = min_ws[0] + min_ws[1] + tb_gap <= avail_w
+        && min_ws[2] + min_ws[3] + tb_gap <= avail_w;
+    let tool_row_ranges: Vec<Vec<(usize, i32)>> = if one_row_need <= avail_w {
+        let extra = (avail_w - one_row_need).max(0);
+        let n = tool_specs.len() as i32;
+        vec![(0..4)
+            .map(|i| (i, min_ws[i] + extra / n + if i == 0 { extra % n } else { 0 }))
+            .collect()]
+    } else if balanced_2_fits {
+        let mut rows = Vec::with_capacity(2);
+        for pair in [[0usize, 1usize], [2usize, 3usize]] {
+            let row_min = min_ws[pair[0]] + min_ws[pair[1]] + tb_gap;
+            let extra = (avail_w - row_min).max(0);
+            rows.push(vec![
+                (pair[0], min_ws[pair[0]] + extra / 2 + extra % 2),
+                (pair[1], min_ws[pair[1]] + extra / 2),
+            ]);
+        }
+        rows
+    } else {
+        let mut rows: Vec<Vec<(usize, i32)>> = vec![Vec::new()];
+        let mut rx = 0i32;
+        for (idx, &bw) in min_ws.iter().enumerate() {
+            if rx > 0 && rx + bw > avail_w {
+                rows.push(Vec::new());
+                rx = 0;
+            }
+            rows.last_mut().unwrap().push((idx, bw));
+            rx += bw + tb_gap;
+        }
+        rows
+    };
+    let tool_rows = tool_row_ranges.len().max(1) as i32;
+    let tools_h = tool_rows * tb_h + (tool_rows - 1) * tb_gap + s(10);
     let pfx_card_h = s(14)
         + h12_lh
         + s(12)
         + s(24)
         + s(24)
         + if has_fixes { s(24) } else { 0 }
-        + s(36)
+        + tools_h
         + if is32 { s(48) } else { 0 }
         + s(16);
     draw_esports_card(surf, cx, py, cw, pfx_card_h, scale, pal, true, clip);
 
     let mut ry = py + s(14);
-    draw_section_heading(surf, text, cx + s(16), ry, UiIcon::Wrench, "PROTON AND PREFIX", pal, scale, clip);
+    draw_section_heading(surf, text, cx + s(16), ry, UiIcon::Wrench, i18n::tr("PROTON AND PREFIX"), pal, scale, clip);
     ry += h12_lh + s(12);
+
+    let pfx_lbls = ["Proton", i18n::tr("Prefix"), i18n::tr("Fixes")];
+    let pfx_col_w = pfx_lbls
+        .iter()
+        .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let pfx_val_x = cx + s(16) + pfx_col_w.max(s(58)) + s(12);
+    let pfx_val_w = (cx + cw - s(16) - pfx_val_x).max(60);
 
     let tool_disp = {
         let base = if !g.tool.is_empty() {
             g.tool.clone()
         } else if g.tool_why == "native" {
-            "Native (Linux)".into()
+            i18n::tr("Native (Linux)").into()
         } else {
-            "Not known yet".into()
+            i18n::tr("Not known yet").into()
         };
         if !g.tool_why.is_empty() && g.tool_why != "native" {
-            format!("{base} · {}", g.tool_why)
+            format!("{base} · {}", i18n::tr_dyn(&g.tool_why))
         } else {
             base
         }
     };
     if ry >= clip.y0 && ry + r12_lh <= clip.y1 {
-        surf.draw_text(text, cx + s(16), ry + r12_asc, cx + s(86), "Proton", 12.0, scale, FontRole::UiRegular, pal.text);
-        let el = text.elide_right(&tool_disp, cw - s(106), 12.0, scale, FontRole::UiRegular);
-        surf.draw_text(text, cx + s(86), ry + r12_asc, cx + cw - s(16), &el, 12.0, scale, FontRole::UiRegular, pal.text);
+        surf.draw_text(text, cx + s(16), ry + r12_asc, pfx_val_x - s(6), "Proton", 12.0, scale, FontRole::UiRegular, pal.text);
+        let el = text.elide_right(&tool_disp, pfx_val_w, 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, pfx_val_x, ry + r12_asc, cx + cw - s(16), &el, 12.0, scale, FontRole::UiRegular, pal.text);
     }
     ry += s(24);
 
-    let pfx_disp = if g.prefix.is_empty() { "None" } else { g.prefix.as_str() };
+    let pfx_disp = if g.prefix.is_empty() { i18n::tr("None") } else { g.prefix.as_str() };
     if ry >= clip.y0 && ry + r12_lh <= clip.y1 {
-        surf.draw_text(text, cx + s(16), ry + r12_asc, cx + s(86), "Prefix", 12.0, scale, FontRole::UiRegular, pal.text);
-        let el = text.elide_right(pfx_disp, cw - s(106), 11.5, scale, FontRole::UiRegular);
-        surf.draw_text(text, cx + s(86), ry + r12_asc, cx + cw - s(16), &el, 11.5, scale, FontRole::UiRegular, pal.text_dim);
+        surf.draw_text(text, cx + s(16), ry + r12_asc, pfx_val_x - s(6), pfx_lbls[1], 12.0, scale, FontRole::UiRegular, pal.text);
+        let el = text.elide_right(pfx_disp, pfx_val_w, 11.5, scale, FontRole::UiRegular);
+        surf.draw_text(text, pfx_val_x, ry + r12_asc, cx + cw - s(16), &el, 11.5, scale, FontRole::UiRegular, pal.text_dim);
     }
     ry += s(24);
 
@@ -3604,39 +4296,37 @@ fn render_panel(
             if !ftxt.is_empty() {
                 ftxt.push_str(" · ");
             }
-            ftxt.push_str("runs in a sandbox (bwrap)");
+            ftxt.push_str(i18n::tr("runs in a sandbox (bwrap)"));
         }
         if ry >= clip.y0 && ry + r12_lh <= clip.y1 {
-            surf.draw_text(text, cx + s(16), ry + r12_asc, cx + s(86), "Fixes", 12.0, scale, FontRole::UiRegular, pal.text);
-            let el = text.elide_right(&ftxt, cw - s(106), 11.5, scale, FontRole::UiRegular);
-            surf.draw_text(text, cx + s(86), ry + r12_asc, cx + cw - s(16), &el, 11.5, scale, FontRole::UiRegular, pal.text_dim);
+            surf.draw_text(text, cx + s(16), ry + r12_asc, pfx_val_x - s(6), pfx_lbls[2], 12.0, scale, FontRole::UiRegular, pal.text);
+            let el = text.elide_right(&ftxt, pfx_val_w, 11.5, scale, FontRole::UiRegular);
+            surf.draw_text(text, pfx_val_x, ry + r12_asc, cx + cw - s(16), &el, 11.5, scale, FontRole::UiRegular, pal.text_dim);
         }
         ry += s(24);
     }
 
-    // 4 Tool buttons: Game folder | Open prefix | Wine settings | Logs
-    let tool_specs = [
-        ("folder", "Game folder", UiIcon::Folder, !g.folder.is_empty() && g.available),
-        ("prefix", "Open prefix", UiIcon::Folder, !g.prefix.is_empty()),
-        ("winecfg", "Wine settings", UiIcon::Wrench, !g.prefix.is_empty() && !g.compat.is_empty()),
-        ("logs", "Logs", UiIcon::Document, true),
-    ];
-    let mut bx = cx + s(16);
-    let tb_h = s(28);
-    for (tkey, tlbl, tic, enabled) in tool_specs {
-        let bw = text.measure_width(tlbl, 11.5, scale, FontRole::UiRegular) + s(34);
-        draw_icon_button(surf, text, bx, ry, bw, tb_h, tic, tlbl, enabled, pal, scale, clip);
-        if enabled && ry + tb_h > y && ry < y + h {
-            hits.push(HitRect {
-                x: bx,
-                y: ry.max(y),
-                w: bw,
-                h: (ry + tb_h).min(y + h) - ry.max(y),
-                cursor: CursorKind::Pointer,
-                action: HitAction::ToolBtn(tkey.to_string()),
-            });
+    // 4 Tool buttons: Game folder | Open prefix | Wine settings | Logs (balanced wrap)
+    for (r_idx, row) in tool_row_ranges.iter().enumerate() {
+        if r_idx > 0 {
+            ry += tb_h + tb_gap;
         }
-        bx += bw + s(6);
+        let mut bx = cx + s(16);
+        for &(idx, bw) in row {
+            let (tkey, tlbl, tic, enabled) = tool_specs[idx];
+            draw_icon_button(surf, text, bx, ry, bw, tb_h, tic, tlbl, enabled, pal, scale, clip);
+            if enabled && ry + tb_h > y && ry < y + h {
+                hits.push(HitRect {
+                    x: bx,
+                    y: ry.max(y),
+                    w: bw,
+                    h: (ry + tb_h).min(y + h) - ry.max(y),
+                    cursor: CursorKind::Pointer,
+                    action: HitAction::ToolBtn(tkey.to_string()),
+                });
+            }
+            bx += bw + tb_gap;
+        }
     }
     ry += tb_h + s(10);
 
@@ -3644,12 +4334,14 @@ fn render_panel(
         let checked = plan.wow64_set || prof.wow64 == "on";
         draw_checkbox(surf, cx + s(16), ry, cb_sz, checked, pal, scale, clip);
         if ry >= clip.y0 && ry + s(22) <= clip.y1 {
+            let w64_lbl = i18n::tr("Run in 64-bit mode (so the overlay works)");
+            let w64_el = text.elide_right(w64_lbl, (cw - s(40) - cb_sz).max(60), 12.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 cx + s(16) + cb_sz + s(6),
                 ry + (cb_sz - r12_lh) / 2 + r12_asc,
                 cx + cw - s(16),
-                "Run in 64-bit mode (so the overlay works)",
+                &w64_el,
                 12.0,
                 scale,
                 FontRole::UiRegular,
@@ -3668,61 +4360,64 @@ fn render_panel(
         }
         ry += s(22);
         let wn = if plan.wow64_set {
-            "32-bit game: runs in 64-bit mode so the overlay works.".into()
+            i18n::tr("32-bit game: runs in 64-bit mode so the overlay works.").into()
+        } else if plan.wow64_why.is_empty() {
+            i18n::tr("runs as it is").into()
         } else {
-            format!("32-bit game: {}.", if plan.wow64_why.is_empty() { "runs as it is" } else { &plan.wow64_why })
+            i18n::tr_dyn(&plan.wow64_why).into_owned()
         };
         let (sasc, _, slh) = text.line_metrics(11.0, scale, FontRole::UiRegular);
         if ry >= clip.y0 && ry + slh <= clip.y1 {
-            surf.draw_text(text, cx + s(16), ry + sasc, cx + cw - s(16), &wn, 11.0, scale, FontRole::UiRegular, pal.text_dim);
+            let wn_el = text.elide_right(&wn, cw - s(32), 11.0, scale, FontRole::UiRegular);
+            surf.draw_text(text, cx + s(16), ry + sasc, cx + cw - s(16), &wn_el, 11.0, scale, FontRole::UiRegular, pal.text_dim);
         }
     }
     py += pfx_card_h + s(14);
 
-    // 9. Bottom row: Choose cover... | Hide from the library | Uninstall...
-    let mut btx = cx;
+    // 9. Bottom utility row: Choose cover… | Hide | Uninstall…
     let bh = s(30);
-    let cov_w = text.measure_width("Choose cover...", 12.0, scale, FontRole::UiRegular) + s(24);
-    draw_push_button(surf, text, btx, py, cov_w, bh, "Choose cover...", false, false, true, pal, scale, clip);
-    if py + bh > y && py < y + h {
-        hits.push(HitRect {
-            x: btx,
-            y: py.max(y),
-            w: cov_w,
-            h: (py + bh).min(y + h) - py.max(y),
-            cursor: CursorKind::Pointer,
-            action: HitAction::ChooseCoverBtn,
-        });
+    let hide_lbl = if prof.hidden { i18n::tr("Unhide") } else { i18n::tr("Hide") };
+    let can_uninst = (g.source == "steam" && g.installed && g.available) || g.source == "local";
+    let mut specs: Vec<(&str, bool, bool, bool, HitAction)> = vec![
+        (i18n::tr("Choose cover…"), false, true, st.hover_target == HoverTarget::ChooseCoverBtn, HitAction::ChooseCoverBtn),
+        (hide_lbl, prof.hidden, true, st.hover_target == HoverTarget::HideToggle, HitAction::HideToggle),
+    ];
+    if can_uninst {
+        specs.push((i18n::tr("Uninstall…"), false, true, st.hover_target == HoverTarget::UninstallBtn, HitAction::UninstallBtn));
     }
-    btx += cov_w + s(8);
-
-    let hide_w = text.measure_width("Hide from the library", 12.0, scale, FontRole::UiRegular) + s(24);
-    draw_push_button(surf, text, btx, py, hide_w, bh, "Hide from the library", false, prof.hidden, true, pal, scale, clip);
-    if py + bh > y && py < y + h {
-        hits.push(HitRect {
-            x: btx,
-            y: py.max(y),
-            w: hide_w,
-            h: (py + bh).min(y + h) - py.max(y),
-            cursor: CursorKind::Pointer,
-            action: HitAction::HideToggle,
-        });
-    }
-    btx += hide_w + s(8);
-
-    if (g.source == "steam" && g.installed && g.available) || g.source == "local" {
-        let un_w = text.measure_width("Uninstall...", 12.0, scale, FontRole::UiRegular) + s(24);
-        draw_push_button(surf, text, btx, py, un_w, bh, "Uninstall...", false, false, true, pal, scale, clip);
-        if py + bh > y && py < y + h {
-            hits.push(HitRect {
-                x: btx,
-                y: py.max(y),
-                w: un_w,
-                h: (py + bh).min(y + h) - py.max(y),
-                cursor: CursorKind::Pointer,
-                action: HitAction::UninstallBtn,
-            });
-        }
+    let gap = s(8);
+    let min_ws: Vec<i32> = specs
+        .iter()
+        .map(|(l, _, _, _, _)| text.measure_width(l, 12.0, scale, FontRole::UiRegular) + s(26))
+        .collect();
+    let total_min: i32 = min_ws.iter().sum::<i32>() + gap * (specs.len() as i32 - 1).max(0);
+    let extra_each = if total_min < cw { (cw - total_min) / specs.len() as i32 } else { 0 };
+    let rem = if total_min < cw { (cw - total_min) % specs.len() as i32 } else { 0 };
+    let mut btx = cx;
+    for (idx, ((lbl, checked, enabled, hovered, action), &mw)) in specs.into_iter().zip(min_ws.iter()).enumerate() {
+        let bw = mw + extra_each + if idx == 0 { rem } else { 0 };
+        let is_danger = matches!(action, HitAction::UninstallBtn);
+        draw_styled_button(
+            surf,
+            text,
+            btx,
+            py,
+            bw,
+            bh,
+            lbl,
+            ButtonVisual {
+                checked,
+                enabled,
+                hovered,
+                danger: is_danger,
+                ..Default::default()
+            },
+            pal,
+            scale,
+            clip,
+        );
+        push_hit(hits, btx, py, bw, bh, (y, h), action);
+        btx += bw + gap;
     }
     py += bh + pad;
     finish_panel(surf, st, pal, scale, x, y, w, h, sb_w, py, start_y, hits);
@@ -3765,7 +4460,7 @@ fn finish_panel(
     );
 }
 
-/// PLAY TIME | LAST PLAYED | TWO WEEKS (Steam) | SIZE. Returns the y below it.
+/// Crisp elevated N-cell summary bar: PLAY TIME | LAST PLAYED | TWO WEEKS (Steam) | SIZE.
 #[allow(clippy::too_many_arguments)]
 fn draw_stats_row(
     surf: &mut ShmSurface,
@@ -3779,64 +4474,161 @@ fn draw_stats_row(
     clip: ClipRect,
 ) -> i32 {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let (sl_asc, _, sl_lh) = text.line_metrics(9.0, scale, FontRole::UiBold);
-    let (sv_asc, _, sv_lh) = text.line_metrics(15.0, scale, FontRole::UiBold);
-    let mut stat_items: Vec<(&str, String)> = vec![
-        ("PLAY TIME", store::fmt_playtime_full(g.playtime)),
+    let (sl_asc, _, sl_lh) = text.line_metrics(8.5, scale, FontRole::UiBold);
+    let (sv_asc, _, sv_lh) = text.line_metrics(13.5, scale, FontRole::UiBold);
+    let mut stat_items: Vec<(String, String)> = vec![
+        (i18n::tr("PLAY TIME").to_string(), store::fmt_playtime_full(g.playtime)),
         (
-            "LAST PLAYED",
+            i18n::tr("LAST PLAYED").to_string(),
             if g.last_played > 0 {
                 store::fmt_date(g.last_played)
             } else {
-                "Never".into()
+                i18n::tr("Never").into()
             },
         ),
     ];
     if g.source == "steam" {
-        stat_items.push(("TWO WEEKS", store::fmt_playtime_2wks(g.playtime_2wks)));
+        stat_items.push((i18n::tr("TWO WEEKS").to_string(), store::fmt_playtime_2wks(g.playtime_2wks)));
     }
     stat_items.push((
-        "SIZE",
+        i18n::tr("Size").to_uppercase(),
         if g.size > 0 {
             store::fmt_size(g.size)
         } else {
             "-".into()
         },
     ));
+
+    let bar_h = s(56);
+    let cut = s(8).max(2);
+    fill_chamfer_grad_v(
+        surf,
+        cx,
+        py,
+        cw,
+        bar_h,
+        cut,
+        ChamferCorners::TL_BR,
+        pal.card_top,
+        pal.card,
+        clip,
+    );
+    stroke_chamfer_rect(
+        surf,
+        cx,
+        py,
+        cw,
+        bar_h,
+        cut,
+        ChamferCorners::TL_BR,
+        s(1).max(1),
+        pal.card_border,
+        255,
+        clip,
+    );
+    draw_chamfer_top_highlight(
+        surf,
+        cx,
+        py,
+        cw,
+        bar_h,
+        cut,
+        ChamferCorners::TL_BR,
+        s(1).max(1),
+        s(1).max(1),
+        (255, 255, 255),
+        if pal.dark { 18 } else { 90 },
+        clip,
+    );
+
+    // Proportional cell widths so long values (e.g. "11841 h 58 min") fit comfortably without elision
+    let need_ws: Vec<i32> = stat_items
+        .iter()
+        .map(|(lbl, val)| {
+            let lw = measure_spaced_text(text, lbl, 8.5, scale, FontRole::UiBold, s(1));
+            let vw = text.measure_width(val, 13.5, scale, FontRole::UiBold);
+            lw.max(vw) + s(22)
+        })
+        .collect();
+    let need_sum: i32 = need_ws.iter().sum();
+    let n = stat_items.len().max(1) as i32;
+    let mut cell_ws: Vec<i32> = if need_sum <= cw {
+        let extra = cw - need_sum;
+        let each = extra / n;
+        let rem = extra % n;
+        need_ws
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| w + each + if i == 0 { rem } else { 0 })
+            .collect()
+    } else {
+        let mut ws = Vec::with_capacity(stat_items.len());
+        let mut used = 0;
+        for (i, &nw) in need_ws.iter().enumerate() {
+            let w = if i + 1 == stat_items.len() {
+                (cw - used).max(s(40))
+            } else {
+                ((nw as i64 * cw as i64) / need_sum.max(1) as i64) as i32
+            };
+            ws.push(w);
+            used += w;
+        }
+        ws
+    };
+    let len = cell_ws.len();
+    if len > 0 {
+        let sum_prev: i32 = cell_ws[..len - 1].iter().sum();
+        cell_ws[len - 1] = (cw - sum_prev).max(s(40));
+    }
+
+    let block_h = sl_lh + s(4) + sv_lh;
+    let ty = py + (bar_h - block_h) / 2;
+    let div_pad = s(10);
     let mut sx = cx;
-    for (lbl, val) in &stat_items {
-        let lw = measure_spaced_text(text, lbl, 9.0, scale, FontRole::UiBold, s(1));
-        let vw = text.measure_width(val, 15.0, scale, FontRole::UiBold);
-        if py >= clip.y0 && py + sl_lh + s(2) + sv_lh <= clip.y1 {
+    for (idx, ((lbl, val), &cell_w)) in stat_items.iter().zip(cell_ws.iter()).enumerate() {
+        if idx > 0 {
+            fill_clipped(
+                surf,
+                sx,
+                py + div_pad,
+                s(1).max(1),
+                (bar_h - div_pad * 2).max(4),
+                pal.line,
+                clip,
+            );
+        }
+        let tx = sx + s(12);
+        let max_tx = sx + cell_w - s(8);
+        if ty >= clip.y0 && ty + block_h <= clip.y1 {
             draw_spaced_text(
                 surf,
                 text,
-                sx,
-                py + sl_asc,
-                cx + cw,
+                tx,
+                ty + sl_asc,
+                max_tx,
                 lbl,
-                9.0,
+                8.5,
                 scale,
                 FontRole::UiBold,
                 s(1),
                 pal.text_dim,
             );
+            let el = text.elide_right(val, (max_tx - tx).max(20), 13.5, scale, FontRole::UiBold);
             surf.draw_text(
                 text,
-                sx,
-                py + sl_lh + s(2) + sv_asc,
-                cx + cw,
-                val,
-                15.0,
+                tx,
+                ty + sl_lh + s(4) + sv_asc,
+                max_tx,
+                &el,
+                13.5,
                 scale,
                 FontRole::UiBold,
                 pal.text,
             );
         }
-        sx += lw.max(vw) + s(18);
+        sx += cell_w;
     }
-    py += sl_lh + s(2) + sv_lh + s(14);
-
+    py += bar_h + s(14);
     py
 }
 
@@ -3883,7 +4675,7 @@ fn draw_mode_pill(
 ) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let ph = s(24);
-    let items = [("easy", "Easy"), ("advanced", "Advanced")];
+    let items = [("easy", i18n::tr("Easy")), ("advanced", i18n::tr("Advanced"))];
     let ws: Vec<i32> = items
         .iter()
         .map(|(_, l)| text.measure_width(l, 12.0, scale, FontRole::UiBold) + s(26))
@@ -3949,7 +4741,8 @@ fn draw_launch_status(
         if ls.applied.is_empty() {
             return py;
         }
-        let line = format!("Last start applied: {}", ls.applied.join(" · "));
+        let applied_tr: Vec<String> = ls.applied.iter().map(|it| tr_plan_item(it)).collect();
+        let line = format!("{}: {}", i18n::tr("Last start: not every setting was applied").split(':').next().unwrap_or("Last start"), applied_tr.join(" · "));
         let el = text.elide_right(&line, cw, 11.0, scale, FontRole::UiRegular);
         if py >= clip.y0 && py + l11 <= clip.y1 {
             surf.draw_text(text, cx, py + a11, cx + cw, &el, 11.0, scale, FontRole::UiRegular, pal.text_dim);
@@ -3960,7 +4753,8 @@ fn draw_launch_status(
     let inner = cw - s(28);
     let mut lines: Vec<String> = Vec::new();
     for w in &ls.warnings {
-        lines.extend(wrap_lines(text, w, inner, 11.0, scale, FontRole::UiRegular, 3));
+        let wt = i18n::tr_dyn(w);
+        lines.extend(wrap_lines(text, &wt, inner, 11.0, scale, FontRole::UiRegular, 3));
     }
     lines.truncate(8);
     let box_h = s(10) + lb + s(4) + (lines.len() as i32) * (l11 + s(2)) + s(10);
@@ -3972,12 +4766,14 @@ fn draw_launch_status(
     let tx = cx + s(16);
     let mut ly = py + s(10);
     if ly >= clip.y0 && ly + lb <= clip.y1 {
+        let warn_hdr = i18n::tr("Last start: not every setting was applied");
+        let wh_el = text.elide_right(warn_hdr, (cw - s(24)).max(60), 12.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             tx,
             ly + ab,
             cx + cw - s(8),
-            "Last start: not every setting was applied",
+            &wh_el,
             12.0,
             scale,
             FontRole::UiBold,
@@ -4017,7 +4813,7 @@ fn draw_easy_performance(
     let head_h = mode_head_h(text, scale);
     let ix = cx + s(16);
     let iw = cw - s(32);
-    let card_h = s(56);
+    let card_h = s(58);
     let card_gap = s(8);
     let row_h = s(29);
     let (b14, _, l14) = text.line_metrics(14.0, scale, FontRole::UiBold);
@@ -4026,11 +4822,12 @@ fn draw_easy_performance(
     let (a9, _, l9) = text.line_metrics(9.0, scale, FontRole::UiBold);
 
     let chosen = enforce::easy_profile_of(prof);
-    let mut items = enforce::checklist(prof, st.refresh_hz);
+    let raw_items = enforce::checklist(prof, st.refresh_hz);
+    let mut items: Vec<String> = raw_items.iter().map(|it| tr_plan_item(it)).collect();
     // Overwatch's automatic prebake leads the bar: green, or amber when GE-Proton is missing.
     let prebake = recipes::play_item(g, st.ge_installed);
     if let Some((it, _)) = prebake {
-        items.insert(0, it.to_string());
+        items.insert(0, tr_plan_item(it));
     }
     let (chip_pos, chip_rows, chip_h) = layout_chips(text, &items, iw, scale);
     let perf_default = {
@@ -4044,7 +4841,7 @@ fn draw_easy_performance(
     let custom_note = if chosen.is_none() && !perf_default {
         wrap_lines(
             text,
-            "Custom settings from Advanced mode are in use. Pick a profile to replace them.",
+            i18n::tr("Custom settings from Advanced mode are in use. Pick a profile to replace them."),
             iw,
             11.0,
             scale,
@@ -4052,7 +4849,7 @@ fn draw_easy_performance(
             2,
         )
     } else if chosen.is_none() {
-        wrap_lines(text, "Pick a profile: one click sets everything for this game.", iw, 11.0, scale, FontRole::UiRegular, 2)
+        wrap_lines(text, i18n::tr("Pick a profile: one click sets everything for this game."), iw, 11.0, scale, FontRole::UiRegular, 2)
     } else {
         Vec::new()
     };
@@ -4074,7 +4871,8 @@ fn draw_easy_performance(
     draw_esports_card(surf, cx, py, cw, total_h, scale, pal, true, clip);
 
     let mut cy = py + s(14);
-    draw_section_heading(surf, text, ix, cy, UiIcon::Gauge, "PERFORMANCE", pal, scale, clip);
+    let perf_head = i18n::tr("Performance").to_uppercase();
+    draw_section_heading(surf, text, ix, cy, UiIcon::Gauge, &perf_head, pal, scale, clip);
     draw_mode_pill(surf, text, &st.settings.ui_mode, cx + cw - s(16), cy, pal, scale, clip, band, hits);
     cy += head_h + s(12);
 
@@ -4088,7 +4886,7 @@ fn draw_easy_performance(
         cy += s(6);
     }
 
-    // Profile cards.
+    // Profile cards with crisp active clarity: left accent stripe + tinted surface + ACTIVE micro-pill.
     let held = match &st.pressed {
         Some(HitRect { action: HitAction::EasyProfile(id), .. }) => Some(id.as_str()),
         _ => None,
@@ -4096,15 +4894,53 @@ fn draw_easy_performance(
     let cut = s(8).max(2);
     for &(id, title, sub) in enforce::EASY_PROFILES {
         let sel = chosen == Some(id);
-        let bg = if held == Some(id) {
-            pal.hover_tile
+        let hov = st.hover_target == HoverTarget::EasyProfile(id.to_string());
+        let bw = if sel { s(2).max(2) } else { s(1).max(1) };
+
+        if held == Some(id) {
+            fill_chamfer_rect(surf, ix, cy, iw, card_h, cut, ChamferCorners::TL_BR, pal.hover_tile, clip);
         } else if sel {
-            pal.card_top
+            let tint_top = lerp_rgb(pal.card_top, pal.accent, if pal.dark { 0.22 } else { 0.14 });
+            let tint_bot = lerp_rgb(pal.card, pal.accent, if pal.dark { 0.10 } else { 0.08 });
+            fill_chamfer_grad_v(surf, ix, cy, iw, card_h, cut, ChamferCorners::TL_BR, tint_top, tint_bot, clip);
+            draw_chamfer_top_highlight(
+                surf,
+                ix,
+                cy,
+                iw,
+                card_h,
+                cut,
+                ChamferCorners::TL_BR,
+                bw,
+                s(1).max(1),
+                (255, 255, 255),
+                if pal.dark { 28 } else { 110 },
+                clip,
+            );
+        } else if hov {
+            fill_chamfer_grad_v(
+                surf,
+                ix,
+                cy,
+                iw,
+                card_h,
+                cut,
+                ChamferCorners::TL_BR,
+                pal.card_top,
+                pal.card,
+                clip,
+            );
         } else {
-            pal.field
+            fill_chamfer_rect(surf, ix, cy, iw, card_h, cut, ChamferCorners::TL_BR, pal.field, clip);
+        }
+
+        let border_col = if sel {
+            pal.glow
+        } else if hov {
+            lerp_rgb(pal.card_border, pal.hover_tile, 0.65)
+        } else {
+            pal.card_border
         };
-        let bw = if sel { s(2).max(1) } else { s(1).max(1) };
-        fill_chamfer_rect(surf, ix, cy, iw, card_h, cut, ChamferCorners::TL_BR, bg, clip);
         stroke_chamfer_rect(
             surf,
             ix,
@@ -4114,47 +4950,116 @@ fn draw_easy_performance(
             cut,
             ChamferCorners::TL_BR,
             bw,
-            if sel { pal.accent } else { pal.card_border },
+            border_col,
             255,
             clip,
         );
         if sel {
-            fill_clipped(surf, ix + bw, cy + cut, s(4).max(2), card_h - cut * 2, pal.accent, clip);
+            fill_chamfer_left_stripe(
+                surf,
+                ix,
+                cy,
+                iw,
+                card_h,
+                cut,
+                ChamferCorners::TL_BR,
+                bw,
+                s(4).max(3),
+                pal.glow,
+                clip,
+            );
         }
-        // Right column: ACTIVE chip on the chosen card.
+
+        // Right column: crisp ACTIVE micro-pill on the chosen card.
         let mut right = ix + iw - s(12);
         if sel {
-            let lbl = "ACTIVE";
-            let cwid = measure_spaced_text(text, lbl, 9.0, scale, FontRole::UiBold, s(1).max(1)) + s(5).max(3) * 2;
-            let chy = cy + (card_h - (l9 + s(2).max(2))) / 2;
-            draw_chip(surf, text, right - cwid, chy, lbl, pal.seg_on_text, pal.accent_text_bg, None, scale, clip);
-            right -= cwid + s(10);
+            let lbl = i18n::tr("ACTIVE");
+            let dot_r = (2.4 * scale).max(2.0);
+            let pill_pad_x = s(8);
+            let pill_pad_y = s(4);
+            let sp_px = s(1).max(1);
+            let tw = measure_spaced_text(text, lbl, 9.0, scale, FontRole::UiBold, sp_px);
+            let dot_zone = s(10);
+            let pw = pill_pad_x * 2 + dot_zone + tw;
+            let ph = l9 + pill_pad_y * 2;
+            let px = right - pw;
+            let p_y = cy + (card_h - ph) / 2;
+            let p_cut = s(4).max(2);
+            let p_top = lerp_rgb(pal.accent_text_bg, (255, 255, 255), 0.10);
+            let p_bot = lerp_rgb(pal.accent_text_bg, (0, 0, 0), 0.12);
+            let p_brd = lerp_rgb(pal.accent_text_bg, pal.glow, 0.55);
+            fill_chamfer_grad_v(surf, px, p_y, pw, ph, p_cut, ChamferCorners::TL_BR, p_top, p_bot, clip);
+            stroke_chamfer_rect(surf, px, p_y, pw, ph, p_cut, ChamferCorners::TL_BR, s(1).max(1), p_brd, 255, clip);
+            draw_filled_circle_aa(surf, px + pill_pad_x + s(3), p_y + ph / 2, dot_r, pal.running, 255, clip);
+            if p_y >= clip.y0 && p_y + ph <= clip.y1 {
+                let cap_base = p_y + (ph + ((a9 as f32) * 0.72).round() as i32) / 2;
+                draw_spaced_text(
+                    surf,
+                    text,
+                    px + pill_pad_x + dot_zone,
+                    cap_base,
+                    px + pw - pill_pad_x + s(2),
+                    lbl,
+                    9.0,
+                    scale,
+                    FontRole::UiBold,
+                    sp_px,
+                    pal.seg_on_text,
+                );
+            }
+            right = px - s(10);
         }
         let tx = ix + s(16);
+        let tr_title = i18n::tr(title);
+        let tr_sub = i18n::tr(sub);
         let block = l14 + s(3) + l11;
         let ty = cy + (card_h - block) / 2;
         if ty >= clip.y0 && ty + block <= clip.y1 {
-            surf.draw_text(text, tx, ty + b14, right, title, 14.0, scale, FontRole::UiBold, pal.text);
+            surf.draw_text(
+                text,
+                tx,
+                ty + b14,
+                right,
+                tr_title,
+                14.0,
+                scale,
+                FontRole::UiBold,
+                if sel || hov { pal.text } else { lerp_rgb(pal.text, pal.text_dim, 0.12) },
+            );
             // Smooth shows its live cap: the refresh rate minus 3.
             if id == "smooth" {
                 if let Some(hz) = st.refresh_hz {
-                    let tw = text.measure_width(title, 14.0, scale, FontRole::UiBold);
-                    let live = format!("{} FPS on {hz} Hz", enforce::auto_cap(hz));
-                    surf.draw_text(
-                        text,
-                        tx + tw + s(10),
-                        ty + b14,
-                        right,
-                        &live,
-                        12.0,
-                        scale,
-                        FontRole::UiBold,
-                        pal.accent,
-                    );
+                    let tw = text.measure_width(tr_title, 14.0, scale, FontRole::UiBold);
+                    let live = format!("{} FPS · {hz} Hz", enforce::auto_cap(hz));
+                    let live_x = tx + tw + s(10);
+                    if live_x + s(30) < right {
+                        let live_el = text.elide_right(&live, right - live_x, 12.0, scale, FontRole::UiBold);
+                        surf.draw_text(
+                            text,
+                            live_x,
+                            ty + b14,
+                            right,
+                            &live_el,
+                            12.0,
+                            scale,
+                            FontRole::UiBold,
+                            if sel { pal.glow } else { pal.accent },
+                        );
+                    }
                 }
             }
-            let el = text.elide_right(sub, right - tx, 11.0, scale, FontRole::UiRegular);
-            surf.draw_text(text, tx, ty + l14 + s(3) + a11, right, &el, 11.0, scale, FontRole::UiRegular, pal.text_dim);
+            let el = text.elide_right(tr_sub, (right - tx).max(40), 11.0, scale, FontRole::UiRegular);
+            surf.draw_text(
+                text,
+                tx,
+                ty + l14 + s(3) + a11,
+                right,
+                &el,
+                11.0,
+                scale,
+                FontRole::UiRegular,
+                if sel { lerp_rgb(pal.text, pal.text_dim, 0.25) } else { pal.text_dim },
+            );
         }
         push_hit(hits, ix, cy, iw, card_h, band, HitAction::EasyProfile(id.to_string()));
         cy += card_h + card_gap;
@@ -4162,14 +5067,17 @@ fn draw_easy_performance(
     cy += s(14) - card_gap;
 
     // FPS Overlay: Off | Minimal | Full.
-    let lbl_w = s(110);
+    let fps_ov_lbl = i18n::tr("FPS Overlay");
+    let lbl_w = (text.measure_width(fps_ov_lbl, 12.0, scale, FontRole::UiRegular) + s(14))
+        .clamp(s(110), iw / 2);
     if cy >= clip.y0 && cy + row_h <= clip.y1 {
+        let lbl_el = text.elide_right(fps_ov_lbl, (lbl_w - s(8)).max(40), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             ix,
             cy + (row_h - l12) / 2 + a12,
             ix + lbl_w - s(8),
-            "FPS Overlay",
+            &lbl_el,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -4179,7 +5087,11 @@ fn draw_easy_performance(
     let sw = iw - lbl_w;
     let w3 = sw / 3;
     let ws = [w3, w3, sw - w3 * 2];
-    draw_segmented(surf, text, ix + lbl_w, cy, &ws, row_h, enforce::EASY_HUD, &prof.hud, true, pal, scale, clip, |v, rx, ry, rw, rh| {
+    let hud_pairs: Vec<(&str, &str)> = enforce::EASY_HUD
+        .iter()
+        .map(|&(v, lbl)| (v, i18n::tr(lbl)))
+        .collect();
+    draw_segmented(surf, text, ix + lbl_w, cy, &ws, row_h, &hud_pairs, &prof.hud, true, pal, scale, clip, |v, rx, ry, rw, rh| {
         push_hit(hits, rx, ry, rw, rh, band, HitAction::EasyHud(v.to_string()));
     });
     cy += row_h + s(14);
@@ -4192,7 +5104,7 @@ fn draw_easy_performance(
             ix,
             cy + a9,
             ix + iw,
-            "WILL APPLY ON PLAY",
+            i18n::tr("WILL APPLY ON PLAY"),
             9.0,
             scale,
             FontRole::UiBold,
@@ -4203,12 +5115,14 @@ fn draw_easy_performance(
     cy += l9 + s(8);
     if items.is_empty() {
         if cy >= clip.y0 && cy + l11 <= clip.y1 {
+            let nothing_lbl = i18n::tr("Nothing extra: the game starts with its own settings.");
+            let nothing_el = text.elide_right(nothing_lbl, iw, 11.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 ix,
                 cy + a11,
                 ix + iw,
-                "Nothing extra: the game starts with its own settings.",
+                &nothing_el,
                 11.0,
                 scale,
                 FontRole::UiRegular,
@@ -4259,9 +5173,9 @@ fn draw_prebake_line(
         return py;
     };
     let (a11, _, l11) = text.line_metrics(11.0, scale, FontRole::UiBold);
-    let mut line = format!("Will apply on Play: {item}");
+    let mut line = format!("{}: {}", i18n::tr("WILL APPLY ON PLAY"), tr_plan_item(item));
     if missing {
-        line.push_str(&format!(" — {}", recipes::GE_MISSING));
+        line.push_str(&format!(" — {}", i18n::tr(recipes::GE_MISSING)));
     }
     let col = if missing { pal.note } else { pal.running };
     let lines = wrap_lines(text, &line, cw, 11.0, scale, FontRole::UiBold, 3);
@@ -4275,7 +5189,17 @@ fn draw_prebake_line(
     y + s(10)
 }
 
-/// Easy mode's compact utility buttons (wrap to a second row on a narrow panel).
+struct UtilSpec<'a> {
+    lbl: &'a str,
+    icon: Option<UiIcon>,
+    enabled: bool,
+    checked: bool,
+    hovered: bool,
+    action: HitAction,
+}
+
+/// Easy mode's balanced utility strip (fits all 5 buttons cleanly on one row at normal widths,
+/// and splits evenly without an orphan button when resized very narrow).
 #[allow(clippy::too_many_arguments)]
 fn draw_easy_utilities(
     surf: &mut ShmSurface,
@@ -4289,43 +5213,125 @@ fn draw_easy_utilities(
     py: i32,
     clip: ClipRect,
     band: (i32, i32),
+    hover: &HoverTarget,
     hits: &mut Vec<HitRect>,
 ) -> i32 {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
     let bh = s(30);
-    let gap = s(8);
-    let mut specs: Vec<(&str, Option<UiIcon>, bool, bool, HitAction)> = vec![
-        (
-            "Game folder",
-            Some(UiIcon::Folder),
-            !g.folder.is_empty() && g.available,
-            false,
-            HitAction::ToolBtn("folder".into()),
-        ),
-        ("Logs", Some(UiIcon::Document), true, false, HitAction::ToolBtn("logs".into())),
-        ("Choose cover...", None, true, false, HitAction::ChooseCoverBtn),
-        ("Hide from the library", None, true, prof.hidden, HitAction::HideToggle),
+    let gap = s(6);
+    let hide_lbl = if prof.hidden { i18n::tr("Unhide") } else { i18n::tr("Hide") };
+    let mut specs = vec![
+        UtilSpec {
+            lbl: i18n::tr("Game folder"),
+            icon: Some(UiIcon::Folder),
+            enabled: !g.folder.is_empty() && g.available,
+            checked: false,
+            hovered: *hover == HoverTarget::ToolBtn("folder".into()),
+            action: HitAction::ToolBtn("folder".into()),
+        },
+        UtilSpec {
+            lbl: i18n::tr("Logs"),
+            icon: Some(UiIcon::Document),
+            enabled: true,
+            checked: false,
+            hovered: *hover == HoverTarget::ToolBtn("logs".into()),
+            action: HitAction::ToolBtn("logs".into()),
+        },
+        UtilSpec {
+            lbl: i18n::tr("Choose cover…"),
+            icon: None,
+            enabled: true,
+            checked: false,
+            hovered: *hover == HoverTarget::ChooseCoverBtn,
+            action: HitAction::ChooseCoverBtn,
+        },
+        UtilSpec {
+            lbl: hide_lbl,
+            icon: None,
+            enabled: true,
+            checked: prof.hidden,
+            hovered: *hover == HoverTarget::HideToggle,
+            action: HitAction::HideToggle,
+        },
     ];
     if (g.source == "steam" && g.installed && g.available) || g.source == "local" {
-        specs.push(("Uninstall...", None, true, false, HitAction::UninstallBtn));
+        specs.push(UtilSpec {
+            lbl: i18n::tr("Uninstall…"),
+            icon: None,
+            enabled: true,
+            checked: false,
+            hovered: *hover == HoverTarget::UninstallBtn,
+            action: HitAction::UninstallBtn,
+        });
     }
-    let (mut bx, mut by) = (cx, py);
-    for (lbl, icon, enabled, checked, action) in specs {
-        let bw = text.measure_width(lbl, 12.0, scale, FontRole::UiRegular) + if icon.is_some() { s(36) } else { s(24) };
-        if bx > cx && bx + bw > cx + cw {
-            bx = cx;
-            by += bh + gap;
+
+    let min_ws: Vec<i32> = specs
+        .iter()
+        .map(|sp| {
+            if sp.icon.is_some() {
+                text.measure_width(sp.lbl, 11.5, scale, FontRole::UiRegular) + s(32)
+            } else {
+                text.measure_width(sp.lbl, 11.5, scale, FontRole::UiRegular) + s(20)
+            }
+        })
+        .collect();
+    let total_min: i32 = min_ws.iter().sum::<i32>() + gap * (specs.len() as i32 - 1).max(0);
+
+    // Split into balanced rows only if single-row cannot fit
+    let two_rows = total_min > cw;
+    let split = specs.len().div_ceil(2);
+    let mut row_ranges: [std::ops::Range<usize>; 2] = if two_rows {
+        [0..split, split..specs.len()]
+    } else {
+        [0..specs.len(), specs.len()..specs.len()]
+    };
+
+    let mut cur_y = py;
+    for range in row_ranges.iter_mut() {
+        if range.start >= range.end {
+            continue;
         }
-        match icon {
-            Some(ic) => draw_icon_button(surf, text, bx, by, bw, bh, ic, lbl, enabled, pal, scale, clip),
-            None => draw_push_button(surf, text, bx, by, bw, bh, lbl, false, checked, enabled, pal, scale, clip),
+        let row_cnt = range.len() as i32;
+        let row_min: i32 = min_ws[range.clone()].iter().sum::<i32>() + gap * (row_cnt - 1).max(0);
+        let extra = (cw - row_min).max(0);
+        let add_each = extra / row_cnt.max(1);
+        let rem = extra % row_cnt.max(1);
+        let mut bx = cx;
+        for (idx_in_row, idx) in range.clone().enumerate() {
+            let sp = &specs[idx];
+            let bw = min_ws[idx] + add_each + if idx_in_row == 0 { rem } else { 0 };
+            let is_danger = matches!(sp.action, HitAction::UninstallBtn);
+            match sp.icon {
+                Some(ic) => draw_icon_button_ex(surf, text, bx, cur_y, bw, bh, ic, sp.lbl, sp.enabled, sp.hovered, pal, scale, clip),
+                None => draw_styled_button_sized(
+                    surf,
+                    text,
+                    bx,
+                    cur_y,
+                    bw,
+                    bh,
+                    sp.lbl,
+                    11.5,
+                    ButtonVisual {
+                        checked: sp.checked,
+                        enabled: sp.enabled,
+                        hovered: sp.hovered,
+                        danger: is_danger,
+                        ..Default::default()
+                    },
+                    pal,
+                    scale,
+                    clip,
+                ),
+            }
+            if sp.enabled {
+                push_hit(hits, bx, cur_y, bw, bh, band, sp.action.clone());
+            }
+            bx += bw + gap;
         }
-        if enabled {
-            push_hit(hits, bx, by, bw, bh, band, action);
-        }
-        bx += bw + gap;
+        cur_y += bh + gap;
     }
-    by + bh
+    cur_y - gap
 }
 
 
@@ -4367,6 +5373,91 @@ fn draw_section_heading(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ButtonVisual {
+    primary: bool,
+    checked: bool,
+    enabled: bool,
+    hovered: bool,
+    danger: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_icon_button_ex(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    icon: UiIcon,
+    label: &str,
+    enabled: bool,
+    hovered: bool,
+    pal: &EsportsPalette,
+    scale: f32,
+    clip: ClipRect,
+) {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let cl = clip.intersect(ClipRect::full(surf));
+    let x0 = x.max(cl.x0);
+    let y0 = y.max(cl.y0);
+    let x1 = (x + w).min(cl.x1);
+    let y1 = (y + h).min(cl.y1);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let b = s(1).max(1);
+    let (bg_top, bg_bot, border, fg) = if !enabled {
+        (pal.card, pal.card, pal.line, pal.text_faint)
+    } else if hovered {
+        (
+            lerp_rgb(pal.card_top, pal.hover_tile, 0.12),
+            pal.card,
+            lerp_rgb(pal.card_border, pal.hover_tile, 0.65),
+            pal.text,
+        )
+    } else {
+        (pal.card_top, pal.card, pal.card_border, pal.text)
+    };
+    fill_chamfer_grad_v(surf, x, y, w, h, 0, ChamferCorners::NONE, bg_top, bg_bot, cl);
+    if x >= cl.x0 && y >= cl.y0 && x + w <= cl.x1 && y + h <= cl.y1 {
+        surf.stroke_rect(x, y, w, h, b, border);
+    }
+    if enabled {
+        let sheen_y = y + b;
+        let sx0 = (x + b).max(cl.x0);
+        let sx1 = (x + w - b).min(cl.x1);
+        if sx0 < sx1 && sheen_y >= cl.y0 && sheen_y + b <= cl.y1 {
+            surf.blend_rect(sx0, sheen_y, sx1 - sx0, b, (255, 255, 255), if pal.dark { 18 } else { 90 });
+        }
+    }
+    let ic = s(14).min((w - s(8)).max(6)).min((h - s(4)).max(6));
+    let (asc, _, lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
+    let tw = text.measure_width(label, 11.5, scale, FontRole::UiRegular);
+    let btn_clip = cl.intersect(ClipRect::rect(
+        x + b,
+        y + b,
+        (w - 2 * b).max(0),
+        (h - 2 * b).max(0),
+    ));
+    let inner_w = (w - s(12)).max(ic);
+    let total = ic + s(5) + tw;
+    let sx = if total <= inner_w {
+        x + (w - total) / 2
+    } else {
+        x + s(6)
+    };
+    draw_ui_icon(surf, icon, sx, y + (h - ic) / 2, ic, fg, scale, btn_clip);
+    let base = y + (h - lh) / 2 + asc;
+    let text_x = sx + ic + s(5);
+    let text_max_x = x + w - s(5);
+    if base - asc >= btn_clip.y0 && base <= btn_clip.y1 && text_max_x - text_x >= s(8) {
+        let el = text.elide_right(label, text_max_x - text_x, 11.5, scale, FontRole::UiRegular);
+        surf.draw_text(text, text_x, base, text_max_x, &el, 11.5, scale, FontRole::UiRegular, fg);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_icon_button(
     surf: &mut ShmSurface,
@@ -4382,7 +5473,24 @@ fn draw_icon_button(
     scale: f32,
     clip: ClipRect,
 ) {
-    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    draw_icon_button_ex(surf, text, x, y, w, h, icon, label, enabled, false, pal, scale, clip);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_styled_button_sized(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: &str,
+    font_size: f32,
+    vis: ButtonVisual,
+    pal: &EsportsPalette,
+    scale: f32,
+    clip: ClipRect,
+) {
     let cl = clip.intersect(ClipRect::full(surf));
     let x0 = x.max(cl.x0);
     let y0 = y.max(cl.y0);
@@ -4391,23 +5499,176 @@ fn draw_icon_button(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let b = s(1).max(1);
-    let border = if enabled { pal.card_border } else { pal.line };
-    let fg = if enabled { pal.text } else { pal.text_faint };
-    surf.fill_rect(x0, y0, x1 - x0, y1 - y0, pal.card);
+    let b = (1.0 * scale).round().max(1.0) as i32;
+    let (bg_top, bg_bot, border, fg, role) = if vis.primary && vis.enabled {
+        (
+            if vis.hovered { pal.play_hover } else { pal.play_top },
+            pal.play_bottom,
+            pal.play_bottom,
+            pal.gold_text,
+            FontRole::UiBold,
+        )
+    } else if !vis.enabled {
+        (pal.card, pal.card, pal.line, pal.text_faint, FontRole::UiRegular)
+    } else if vis.danger {
+        if vis.hovered {
+            (
+                lerp_rgb(pal.card_top, pal.danger, if pal.dark { 0.28 } else { 0.16 }),
+                lerp_rgb(pal.card, pal.danger, if pal.dark { 0.18 } else { 0.10 }),
+                pal.danger,
+                if pal.dark { (0xff, 0xc8, 0xcf) } else { pal.danger },
+                FontRole::UiRegular,
+            )
+        } else {
+            (
+                pal.card_top,
+                pal.card,
+                lerp_rgb(pal.card_border, pal.danger, 0.20),
+                lerp_rgb(pal.text, pal.danger, 0.14),
+                FontRole::UiRegular,
+            )
+        }
+    } else if vis.checked {
+        (
+            lerp_rgb(pal.card_top, pal.accent, 0.20),
+            pal.card,
+            pal.accent,
+            pal.text,
+            FontRole::UiBold,
+        )
+    } else if vis.hovered {
+        (
+            lerp_rgb(pal.card_top, pal.hover_tile, 0.12),
+            pal.card,
+            lerp_rgb(pal.card_border, pal.hover_tile, 0.65),
+            pal.text,
+            FontRole::UiRegular,
+        )
+    } else {
+        (pal.card_top, pal.card, pal.card_border, pal.text, FontRole::UiRegular)
+    };
+    fill_chamfer_grad_v(surf, x, y, w, h, 0, ChamferCorners::NONE, bg_top, bg_bot, cl);
     if x >= cl.x0 && y >= cl.y0 && x + w <= cl.x1 && y + h <= cl.y1 {
         surf.stroke_rect(x, y, w, h, b, border);
     }
-    let ic = s(14);
-    let (asc, _, lh) = text.line_metrics(11.5, scale, FontRole::UiRegular);
-    let tw = text.measure_width(label, 11.5, scale, FontRole::UiRegular);
-    let total = ic + s(5) + tw;
-    let sx = x + (w - total) / 2;
-    draw_ui_icon(surf, icon, sx, y + (h - ic) / 2, ic, fg, scale, cl);
+    if vis.enabled {
+        let sheen_y = y + b;
+        let sx0 = (x + b).max(cl.x0);
+        let sx1 = (x + w - b).min(cl.x1);
+        if sx0 < sx1 && sheen_y >= cl.y0 && sheen_y + b <= cl.y1 {
+            let alpha = if vis.primary { 34 } else if pal.dark { 18 } else { 90 };
+            surf.blend_rect(sx0, sheen_y, sx1 - sx0, b, (255, 255, 255), alpha);
+        }
+    }
+    if !label.is_empty() {
+        let max_tw = (w - 10).max(16);
+        let fitted = fit_font_size(text, label, max_tw, font_size, (font_size - 2.5).max(8.5), scale, role);
+        let (asc, _, lh) = text.line_metrics(fitted, scale, role);
+        let el = text.elide_right(label, max_tw, fitted, scale, role);
+        let tw = text.measure_width(&el, fitted, scale, role);
+        let base = y + (h - lh) / 2 + asc;
+        if base - asc >= cl.y0 && base <= cl.y1 {
+            surf.draw_text(
+                text,
+                (x + (w - tw) / 2).max(x + 4),
+                base,
+                x + w - 4,
+                &el,
+                fitted,
+                scale,
+                role,
+                fg,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_styled_button(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: &str,
+    vis: ButtonVisual,
+    pal: &EsportsPalette,
+    scale: f32,
+    clip: ClipRect,
+) {
+    draw_styled_button_sized(surf, text, x, y, w, h, label, 12.0, vis, pal, scale, clip);
+}
+
+/// Elevated toolbar dropdown button (`Add a game...`) with dedicated caret zone & zero overlap.
+#[allow(clippy::too_many_arguments)]
+fn draw_dropdown_button(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: &str,
+    enabled: bool,
+    hovered: bool,
+    pal: &EsportsPalette,
+    scale: f32,
+    clip: ClipRect,
+) {
+    let s = |v: i32| ((v as f32) * scale).round() as i32;
+    let cl = clip.intersect(ClipRect::full(surf));
+    draw_styled_button(
+        surf,
+        text,
+        x,
+        y,
+        w,
+        h,
+        "",
+        ButtonVisual {
+            enabled,
+            hovered,
+            ..Default::default()
+        },
+        pal,
+        scale,
+        clip,
+    );
+    let caret_zone = s(22);
+    let div_x = x + w - caret_zone;
+    let div_pad = s(7);
+    let b = s(1).max(1);
+    fill_clipped(surf, div_x, y + div_pad, b, (h - div_pad * 2).max(2), pal.line, cl);
+
+    let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
+    let text_area_w = (w - caret_zone - s(6)).max(16);
+    let el = text.elide_right(label, text_area_w, 12.0, scale, FontRole::UiRegular);
+    let tw = text.measure_width(&el, 12.0, scale, FontRole::UiRegular);
+    let tx = x + ((w - caret_zone - tw).max(s(8))) / 2;
     let base = y + (h - lh) / 2 + asc;
     if base - asc >= cl.y0 && base <= cl.y1 {
-        surf.draw_text(text, sx + ic + s(5), base, x + w - 4, label, 11.5, scale, FontRole::UiRegular, fg);
+        surf.draw_text(
+            text,
+            tx,
+            base,
+            div_x - s(4),
+            &el,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+            if enabled { pal.text } else { pal.text_faint },
+        );
     }
+    draw_caret_tri(
+        surf,
+        x + w - caret_zone / 2,
+        y + h / 2,
+        s(3),
+        false,
+        if enabled { pal.text_dim } else { pal.text_faint },
+        cl,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4426,44 +5687,24 @@ fn draw_push_button(
     scale: f32,
     clip: ClipRect,
 ) {
-    let cl = clip.intersect(ClipRect::full(surf));
-    let x0 = x.max(cl.x0);
-    let y0 = y.max(cl.y0);
-    let x1 = (x + w).min(cl.x1);
-    let y1 = (y + h).min(cl.y1);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let b = (1.0 * scale).round().max(1.0) as i32;
-    let (bg, border, fg, role) = if primary && enabled {
-        (pal.play_top, pal.play_bottom, pal.gold_text, FontRole::UiBold)
-    } else if !enabled {
-        (pal.card, pal.line, pal.text_faint, FontRole::UiRegular)
-    } else if checked {
-        (pal.card_top, pal.accent, pal.text, FontRole::UiBold)
-    } else {
-        (pal.card, pal.card_border, pal.text, FontRole::UiRegular)
-    };
-    surf.fill_rect(x0, y0, x1 - x0, y1 - y0, bg);
-    if x >= cl.x0 && y >= cl.y0 && x + w <= cl.x1 && y + h <= cl.y1 {
-        surf.stroke_rect(x, y, w, h, b, border);
-    }
-    let (asc, _, lh) = text.line_metrics(12.0, scale, role);
-    let tw = text.measure_width(label, 12.0, scale, role);
-    let base = y + (h - lh) / 2 + asc;
-    if base - asc >= cl.y0 && base <= cl.y1 {
-        surf.draw_text(
-            text,
-            x + (w - tw) / 2,
-            base,
-            x + w - 4,
-            label,
-            12.0,
-            scale,
-            role,
-            fg,
-        );
-    }
+    draw_styled_button(
+        surf,
+        text,
+        x,
+        y,
+        w,
+        h,
+        label,
+        ButtonVisual {
+            primary,
+            checked,
+            enabled,
+            ..Default::default()
+        },
+        pal,
+        scale,
+        clip,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4490,19 +5731,28 @@ fn draw_combo_box(
         return;
     }
     let b = s(1).max(1);
-    surf.fill_rect(x0, y0, x1 - x0, y1 - y0, pal.field);
+    let bg_top = lerp_rgb(pal.field, pal.card_top, 0.48);
+    fill_chamfer_grad_v(surf, x, y, w, h, 0, ChamferCorners::NONE, bg_top, pal.field, cl);
     if x >= cl.x0 && y >= cl.y0 && x + w <= cl.x1 && y + h <= cl.y1 {
         surf.stroke_rect(x, y, w, h, b, pal.field_border);
+    }
+    if enabled {
+        let sheen_y = y + b;
+        let sx0 = (x + b).max(cl.x0);
+        let sx1 = (x + w - b).min(cl.x1);
+        if sx0 < sx1 && sheen_y >= cl.y0 && sheen_y + b <= cl.y1 {
+            surf.blend_rect(sx0, sheen_y, sx1 - sx0, b, (255, 255, 255), if pal.dark { 14 } else { 70 });
+        }
     }
     let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
     let base = y + (h - lh) / 2 + asc;
     if base - asc >= cl.y0 && base <= cl.y1 {
-        let el = text.elide_right(label, (w - s(26)).max(12), 12.0, scale, FontRole::UiRegular);
+        let el = text.elide_right(label, (w - s(30)).max(12), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
-            x + s(8),
+            x + s(10),
             base,
-            x + w - s(18),
+            x + w - s(22),
             &el,
             12.0,
             scale,
@@ -4512,7 +5762,7 @@ fn draw_combo_box(
     }
     draw_caret_tri(
         surf,
-        x + w - s(10),
+        x + w - s(12),
         y + h / 2,
         s(3),
         false,
@@ -4601,6 +5851,14 @@ fn draw_text_input(
     }
     let b = s(1).max(1);
     surf.fill_rect(x0, y0, x1 - x0, y1 - y0, pal.field);
+    if pal.dark {
+        let sh_y = y + b;
+        let sx0 = (x + b).max(cl.x0);
+        let sx1 = (x + w - b).min(cl.x1);
+        if sx0 < sx1 && sh_y >= cl.y0 && sh_y + b <= cl.y1 {
+            surf.blend_rect(sx0, sh_y, sx1 - sx0, b, (0, 0, 0), 42);
+        }
+    }
     if x >= cl.x0 && y >= cl.y0 && x + w <= cl.x1 && y + h <= cl.y1 {
         surf.stroke_rect(
             x,
@@ -4662,10 +5920,14 @@ fn draw_segmented<F>(
     fill_chamfer_rect(surf, x, y, total_w, h, outer_cut, ChamferCorners::TL_BR, pal.seg, clip);
     stroke_chamfer_rect(surf, x, y, total_w, h, outer_cut, ChamferCorners::TL_BR, b, pal.field_border, 255, clip);
 
-    let (asc, _, lh) = text.line_metrics(12.0, scale, FontRole::UiBold);
     let mut sx = x;
     for (idx, (&(val, lbl), &sw)) in items.iter().zip(widths.iter()).enumerate() {
         let on = val == current;
+        let prev_on = idx > 0 && items[idx - 1].0 == current;
+        if idx > 0 && !on && !prev_on {
+            let div_pad = s(7);
+            fill_clipped(surf, sx, y + div_pad, b, (h - div_pad * 2).max(2), pal.line, clip);
+        }
         if on {
             let corners = ChamferCorners {
                 tl: idx == 0,
@@ -4674,7 +5936,10 @@ fn draw_segmented<F>(
                 bl: false,
             };
             let pad = s(2);
-            fill_chamfer_rect(
+            let fill_base = if enabled { pal.accent_text_bg } else { pal.line };
+            let fill_top = if enabled { lerp_rgb(fill_base, (255, 255, 255), 0.10) } else { fill_base };
+            let fill_bot = if enabled { lerp_rgb(fill_base, (0, 0, 0), 0.12) } else { fill_base };
+            fill_chamfer_grad_v(
                 surf,
                 sx + pad,
                 y + pad,
@@ -4682,9 +5947,26 @@ fn draw_segmented<F>(
                 h - pad * 2,
                 inner_cut,
                 corners,
-                if enabled { pal.accent_text_bg } else { pal.line },
+                fill_top,
+                fill_bot,
                 clip,
             );
+            if enabled {
+                draw_chamfer_top_highlight(
+                    surf,
+                    sx + pad,
+                    y + pad,
+                    sw - pad * 2,
+                    h - pad * 2,
+                    inner_cut,
+                    corners,
+                    0,
+                    b,
+                    (255, 255, 255),
+                    36,
+                    clip,
+                );
+            }
         }
         let fg = if on {
             if enabled { pal.seg_on_text } else { pal.text_faint }
@@ -4693,16 +5975,20 @@ fn draw_segmented<F>(
         } else {
             pal.text_faint
         };
-        let tw = text.measure_width(lbl, 12.0, scale, FontRole::UiBold);
-        let base = y + (h - lh) / 2 + asc;
-        if base - asc >= clip.y0 && base <= clip.y1 {
+        let max_seg_w = (sw - 6).max(12);
+        let seg_fs = fit_font_size(text, lbl, max_seg_w, 12.0, 9.0, scale, FontRole::UiBold);
+        let (s_asc, _, s_lh) = text.line_metrics(seg_fs, scale, FontRole::UiBold);
+        let el_lbl = text.elide_right(lbl, max_seg_w, seg_fs, scale, FontRole::UiBold);
+        let tw = text.measure_width(&el_lbl, seg_fs, scale, FontRole::UiBold);
+        let base = y + (h - s_lh) / 2 + s_asc;
+        if base - s_asc >= clip.y0 && base <= clip.y1 {
             surf.draw_text(
                 text,
-                sx + (sw - tw) / 2,
+                (sx + (sw - tw) / 2).max(sx + 2),
                 base,
                 sx + sw - 2,
-                lbl,
-                12.0,
+                &el_lbl,
+                seg_fs,
                 scale,
                 FontRole::UiBold,
                 fg,
@@ -4776,8 +6062,22 @@ fn show_settings_dialog(
     repaint_host: &mut dyn FnMut(),
 ) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let dw = s(560) as u32;
-    let dh = s(320) as u32;
+    let forget_lbl = i18n::tr("Forget snoozed picks");
+    let close_lbl = i18n::tr("Close");
+    let fb_w = (text.measure_width(forget_lbl, 12.0, scale, FontRole::UiRegular) + s(28)).max(s(220));
+    let cl_w = (text.measure_width(close_lbl, 12.0, scale, FontRole::UiBold) + s(32)).max(s(96));
+    let lbls = [
+        i18n::tr("Ask for my password before installing or running programs"),
+        i18n::tr("Ask before starting a game"),
+        i18n::tr("What to play?: also pick games that are not installed"),
+    ];
+    let max_lbl_w = lbls
+        .iter()
+        .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiRegular))
+        .max()
+        .unwrap_or(0);
+    let dw = (s(72) + max_lbl_w).clamp(s(560), s(740)) as u32;
+    let dh = s(328) as u32;
     let screen = &conn.setup().roots[screen_num];
     let dx = (screen.width_in_pixels as i32 - dw as i32) / 2;
     let dy = (screen.height_in_pixels as i32 - dh as i32) / 2;
@@ -4799,7 +6099,7 @@ fn show_settings_dialog(
     ) else {
         return;
     };
-    window_geom::set_window_title(conn, win_h.window, "Game Library settings");
+    window_geom::set_window_title(conn, win_h.window, i18n::tr("Game Library settings"));
     window_geom::set_wm_class(conn, win_h.window, APP, APP);
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut surf = ShmSurface::new(conn);
@@ -4817,29 +6117,33 @@ fn show_settings_dialog(
         let (ha, _, hlh) = text.line_metrics(15.0, scale, FontRole::UiBold);
         let (ra, _, rlh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
         let mut y = s(18);
-        draw_spaced_text(surf, text, s(20), y + ha, w - s(20), "SETTINGS", 15.0, scale, FontRole::UiBold, s(2), pal.text);
+        let dlg_head = i18n::tr("Settings").to_uppercase();
+        draw_spaced_text(surf, text, s(20), y + ha, w - s(20), &dlg_head, 15.0, scale, FontRole::UiBold, s(2), pal.text);
         y += hlh + s(16);
 
         let cb = s(16);
+        let tx_max = (w - s(48) - cb).max(120);
         // 1. Ask for password
         draw_checkbox(surf, s(20), y, cb, st.settings.ask_password, &pal, scale, clip);
-        surf.draw_text(text, s(20) + cb + s(8), y + (cb - rlh) / 2 + ra, w - s(20), "Ask for my password before installing or running programs", 12.0, scale, FontRole::UiRegular, pal.text);
+        let l1 = text.elide_right(lbls[0], tx_max, 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, s(20) + cb + s(8), y + (cb - rlh) / 2 + ra, w - s(20), &l1, 12.0, scale, FontRole::UiRegular, pal.text);
         y += s(34);
 
         // 2. Ask before starting a game
         draw_checkbox(surf, s(20), y, cb, st.settings.confirm_play, &pal, scale, clip);
-        surf.draw_text(text, s(20) + cb + s(8), y + (cb - rlh) / 2 + ra, w - s(20), "Ask before starting a game", 12.0, scale, FontRole::UiRegular, pal.text);
+        let l2 = text.elide_right(lbls[1], tx_max, 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, s(20) + cb + s(8), y + (cb - rlh) / 2 + ra, w - s(20), &l2, 12.0, scale, FontRole::UiRegular, pal.text);
         y += s(34);
 
         // 3. Also pick not-installed games (R22)
         draw_checkbox(surf, s(20), y, cb, st.settings.pick_not_installed, &pal, scale, clip);
-        surf.draw_text(text, s(20) + cb + s(8), y + (cb - rlh) / 2 + ra, w - s(20), "What to play?: also pick games that are not installed", 12.0, scale, FontRole::UiRegular, pal.text);
+        let l3 = text.elide_right(lbls[2], tx_max, 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, s(20) + cb + s(8), y + (cb - rlh) / 2 + ra, w - s(20), &l3, 12.0, scale, FontRole::UiRegular, pal.text);
         y += s(34);
 
         // 4. Forget snoozed picks button
-        let fb_w = s(220);
         let bh = s(30);
-        draw_push_button(surf, text, s(20), y, fb_w, bh, "Forget snoozed picks", false, false, true, &pal, scale, clip);
+        draw_push_button(surf, text, s(20), y, fb_w, bh, forget_lbl, false, false, true, &pal, scale, clip);
         y += bh + s(14);
 
         if !note.is_empty() {
@@ -4847,8 +6151,7 @@ fn show_settings_dialog(
         }
 
         // Close button
-        let cl_w = s(96);
-        draw_push_button(surf, text, w - s(20) - cl_w, h - s(18) - bh, cl_w, bh, "Close", true, false, true, &pal, scale, clip);
+        draw_push_button(surf, text, w - s(20) - cl_w, h - s(18) - bh, cl_w, bh, close_lbl, true, false, true, &pal, scale, clip);
     };
 
     render_dlg(&mut surf, text, st, &note);
@@ -4888,7 +6191,6 @@ fn show_settings_dialog(
                     let (_, _, hlh) = text.line_metrics(15.0, scale, FontRole::UiBold);
                     let y0 = s(18) + hlh + s(16);
                     let bh = s(30);
-                    let cl_w = s(96);
                     if py >= y0 - s(4) && py < y0 + s(24) {
                         let next = !st.settings.ask_password;
                         let _ = st.settings.save_key("ask_password", json!(next));
@@ -4901,9 +6203,9 @@ fn show_settings_dialog(
                         let next = !st.settings.pick_not_installed;
                         let _ = st.settings.save_key("pick_not_installed", json!(next));
                         dirty = true;
-                    } else if px >= s(20) && px < s(240) && py >= y0 + s(100) && py < y0 + s(100) + bh {
+                    } else if px >= s(20) && px < s(20) + fb_w && py >= y0 + s(100) && py < y0 + s(100) + bh {
                         store::forget_snoozed();
-                        note = "Snoozed picks cleared.".into();
+                        note = i18n::tr("Snoozed picks cleared.").into();
                         dirty = true;
                     } else if px >= w - s(20) - cl_w && px < w - s(20) && py >= h - s(18) - bh && py < h - s(18) {
                         open = false;
@@ -4971,8 +6273,34 @@ fn show_installer_wizard_dialog(
     repaint_host: &mut dyn FnMut(),
 ) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let dw = s(640) as u32;
-    let dh = s(460) as u32;
+    let browse_lbl = i18n::tr("Browse...");
+    let cancel_lbl = i18n::tr("Cancel");
+    let browse_w = (text.measure_width(browse_lbl, 12.0, scale, FontRole::UiRegular) + s(24)).max(s(96));
+    let cancel_w = (text.measure_width(cancel_lbl, 12.0, scale, FontRole::UiRegular) + s(24)).max(s(96));
+    let mode_lbls = [
+        ("install", i18n::tr("Install setup")),
+        ("add", i18n::tr("Add unpacked")),
+        ("run-once", i18n::tr("Run once")),
+    ];
+    let seg_w = [
+        (text.measure_width(mode_lbls[0].1, 12.0, scale, FontRole::UiBold) + s(22)).max(s(120)),
+        (text.measure_width(mode_lbls[1].1, 12.0, scale, FontRole::UiBold) + s(22)).max(s(140)),
+        (text.measure_width(mode_lbls[2].1, 12.0, scale, FontRole::UiBold) + s(22)).max(s(120)),
+    ];
+    let seg_sum: i32 = seg_w.iter().sum();
+    let go_lbls = [i18n::tr("Install Game"), i18n::tr("Add Game"), i18n::tr("Run Once")];
+    let go_w = go_lbls
+        .iter()
+        .map(|l| text.measure_width(l, 12.0, scale, FontRole::UiBold) + s(28))
+        .max()
+        .unwrap_or(0)
+        .max(s(150));
+    let sb_lbl = i18n::tr("Run inside bwrap sandbox (isolated $HOME, PID/IPC, read-only system)");
+    let sb_w = text.measure_width(sb_lbl, 12.0, scale, FontRole::UiRegular);
+    let dw = (s(80) + sb_w)
+        .max(s(40) + seg_sum + s(190))
+        .clamp(s(640), s(780)) as u32;
+    let dh = s(468) as u32;
     let screen = &conn.setup().roots[screen_num];
     let dx = (screen.width_in_pixels as i32 - dw as i32) / 2;
     let dy = (screen.height_in_pixels as i32 - dh as i32) / 2;
@@ -4994,7 +6322,7 @@ fn show_installer_wizard_dialog(
     ) else {
         return;
     };
-    window_geom::set_window_title(conn, win_h.window, "Add Game / Installer Wizard");
+    window_geom::set_window_title(conn, win_h.window, i18n::tr("Add Game / Installer Wizard"));
     window_geom::set_wm_class(conn, win_h.window, APP, APP);
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut surf = ShmSurface::new(conn);
@@ -5084,7 +6412,7 @@ fn show_installer_wizard_dialog(
             pad,
             y + ha,
             w - pad,
-            "ADD GAME / INSTALLER WIZARD",
+            i18n::tr("ADD GAME / INSTALLER WIZARD"),
             15.0,
             scale,
             FontRole::UiBold,
@@ -5094,9 +6422,10 @@ fn show_installer_wizard_dialog(
         y += hlh + s(14);
 
         // 1. Setup file / executable path + Browse
-        surf.draw_text(text, pad, y + ra, w - pad, "Setup file or game program (.exe, .msi, or Linux binary)", 12.0, scale, FontRole::UiRegular, pal.note);
+        let setup_prompt = i18n::tr("Setup file or game program (.exe, .msi, or Linux binary)");
+        let setup_el = text.elide_right(setup_prompt, w - pad * 2, 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, pad, y + ra, w - pad, &setup_el, 12.0, scale, FontRole::UiRegular, pal.note);
         y += rlh + s(6);
-        let browse_w = s(96);
         let fld_h = s(30);
         let fld_w = w - pad * 2 - browse_w - s(8);
         draw_text_input(
@@ -5107,7 +6436,7 @@ fn show_installer_wizard_dialog(
             fld_w,
             fld_h,
             path_str,
-            "/path/to/setup.exe or game binary...",
+            "/path/to/setup.exe ...",
             focus_idx == 0,
             false,
             pal,
@@ -5121,7 +6450,7 @@ fn show_installer_wizard_dialog(
             y,
             browse_w,
             fld_h,
-            "Browse...",
+            browse_lbl,
             false,
             false,
             true,
@@ -5136,27 +6465,27 @@ fn show_installer_wizard_dialog(
         surf.fill_rect(pad, y, w - pad * 2, insp_h, pal.card);
         surf.stroke_rect(pad, y, w - pad * 2, insp_h, s(1).max(1), pal.card_border);
         let summary = match facts {
-            Some(f) if !f.error.is_empty() => format!("Inspect: {}", f.error),
+            Some(f) if !f.error.is_empty() => format!("{}", i18n::tr_dyn(&f.error)),
             Some(f) => {
-                let arch = f.arch.as_deref().unwrap_or("unknown arch");
+                let arch = f.arch.as_deref().unwrap_or(i18n::tr("Unknown"));
                 let sub = match f.gui {
                     Some(true) => "GUI",
-                    Some(false) => "Console",
-                    None => "Native",
+                    Some(false) => i18n::tr("Console"),
+                    None => i18n::tr("Native"),
                 };
                 let eng = f
                     .engine
                     .as_deref()
-                    .map(|e| format!(" · Engine: {e}"))
+                    .map(|e| format!(" · {}: {e}", i18n::tr("Engine")))
                     .unwrap_or_default();
                 let co = f
                     .info
                     .get("CompanyName")
                     .map(|c| format!(" · {c}"))
                     .unwrap_or_default();
-                format!("{} · {arch} {sub}{eng}{co}", f.kind_label)
+                format!("{} · {arch} {sub}{eng}{co}", i18n::tr_dyn(&f.kind_label))
             }
-            None => "Pick or enter a file to inspect PE32/PE64/MSI headers & installer hints.".into(),
+            None => i18n::tr("Pick or enter a file to inspect PE32/PE64/MSI headers & installer hints.").into(),
         };
         let summary_el = text.elide_right(&summary, w - pad * 2 - s(20), 11.5, scale, FontRole::UiRegular);
         surf.draw_text(
@@ -5173,7 +6502,7 @@ fn show_installer_wizard_dialog(
         y += insp_h + s(12);
 
         // 2. Game Name
-        surf.draw_text(text, pad, y + ra, w - pad, "Game name (creates ~/Games/<Name>)", 12.0, scale, FontRole::UiRegular, pal.note);
+        surf.draw_text(text, pad, y + ra, w - pad, i18n::tr("Game name (creates ~/Games/<Name>)"), 12.0, scale, FontRole::UiRegular, pal.note);
         y += rlh + s(6);
         draw_text_input(
             surf,
@@ -5183,7 +6512,7 @@ fn show_installer_wizard_dialog(
             w - pad * 2,
             fld_h,
             game_name,
-            "Game title...",
+            i18n::tr("Game title..."),
             focus_idx == 1,
             false,
             pal,
@@ -5193,7 +6522,6 @@ fn show_installer_wizard_dialog(
         y += fld_h + s(14);
 
         // 3. Mode segmented selector
-        let seg_w = [s(120), s(140), s(120)];
         draw_segmented(
             surf,
             text,
@@ -5201,11 +6529,7 @@ fn show_installer_wizard_dialog(
             y,
             &seg_w,
             s(28),
-            &[
-                ("install", "Install setup"),
-                ("add", "Add unpacked"),
-                ("run-once", "Run once"),
-            ],
+            &mode_lbls,
             mode,
             true,
             pal,
@@ -5213,10 +6537,11 @@ fn show_installer_wizard_dialog(
             clip,
             |_, _, _, _, _| {},
         );
-        let tool_el = text.elide_right(tool_label, w - pad - (pad + s(396)), 11.5, scale, FontRole::UiRegular);
+        let tool_x = pad + seg_sum + s(16);
+        let tool_el = text.elide_right(tool_label, (w - pad - tool_x).max(40), 11.5, scale, FontRole::UiRegular);
         surf.draw_text(
             surf_text_bypass(text),
-            pad + s(396),
+            tool_x,
             y + (s(28) - rlh) / 2 + ra,
             w - pad,
             &tool_el,
@@ -5230,12 +6555,13 @@ fn show_installer_wizard_dialog(
         // 4. bwrap Sandbox + Network checkboxes
         let cb = s(16);
         draw_checkbox(surf, pad, y, cb, sandbox_on, pal, scale, clip);
+        let sb_el = text.elide_right(sb_lbl, w - pad * 2 - cb - s(8), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             pad + cb + s(8),
             y + (cb - rlh) / 2 + ra,
             w - pad,
-            "Run inside bwrap sandbox (isolated $HOME, PID/IPC, read-only system)",
+            &sb_el,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -5243,12 +6569,14 @@ fn show_installer_wizard_dialog(
         );
         y += s(28);
         draw_checkbox(surf, pad, y, cb, network_on, pal, scale, clip);
+        let net_lbl = i18n::tr("Allow network access inside sandbox");
+        let net_el = text.elide_right(net_lbl, w - pad * 2 - cb - s(8), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             pad + cb + s(8),
             y + (cb - rlh) / 2 + ra,
             w - pad,
-            "Allow network access inside sandbox",
+            &net_el,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -5273,13 +6601,11 @@ fn show_installer_wizard_dialog(
 
         // Bottom buttons: Install / Add Game + Cancel
         let bh = s(32);
-        let cancel_w = s(96);
-        let go_w = s(150);
         let by = h - s(18) - bh;
         let primary_lbl = match mode {
-            "install" => "Install Game",
-            "add" => "Add Game",
-            _ => "Run Once",
+            "install" => go_lbls[0],
+            "add" => go_lbls[1],
+            _ => go_lbls[2],
         };
         draw_push_button(
             surf,
@@ -5288,7 +6614,7 @@ fn show_installer_wizard_dialog(
             by,
             cancel_w,
             bh,
-            "Cancel",
+            cancel_lbl,
             false,
             false,
             true,
@@ -5316,8 +6642,8 @@ fn show_installer_wizard_dialog(
     let tool_label = |idx: usize| -> String {
         tools
             .get(idx)
-            .map(|t| format!("Tool: {}", t.name))
-            .unwrap_or_else(|| "Tool: Native / Auto".into())
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| i18n::tr("Tool: Native / Auto").into())
     };
 
     let pal = st.palette();
@@ -5401,7 +6727,6 @@ fn show_installer_wizard_dialog(
                     let (_, _, hlh) = text.line_metrics(15.0, scale, FontRole::UiBold);
                     let (_, _, rlh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
                     let fld_h = s(30);
-                    let browse_w = s(96);
                     let fld_w = w - pad * 2 - browse_w - s(8);
 
                     let y_path = s(18) + hlh + s(14) + rlh + s(6);
@@ -5411,14 +6736,12 @@ fn show_installer_wizard_dialog(
                     let y_net = y_sb + s(28);
                     let bh = s(32);
                     let by = h - s(18) - bh;
-                    let cancel_w = s(96);
-                    let go_w = s(150);
 
                     if py >= y_path && py < y_path + fld_h {
                         if px >= pad + fld_w + s(8) && px < w - pad {
                             if let Some(picked) = pick_via_filedialog(
                                 false,
-                                "Select Setup File or Game Program",
+                                i18n::tr("Select Setup File or Game Program"),
                                 Some("Programs & Setups|*.exe;*.msi;*.sh;*.AppImage"),
                             ) {
                                 path_str = picked.to_string_lossy().into_owned();
@@ -5433,13 +6756,13 @@ fn show_installer_wizard_dialog(
                         focus_idx = 1;
                         dirty = true;
                     } else if py >= y_mode && py < y_mode + s(28) {
-                        if px >= pad && px < pad + s(120) {
+                        if px >= pad && px < pad + seg_w[0] {
                             mode = "install".into();
-                        } else if px >= pad + s(120) && px < pad + s(260) {
+                        } else if px >= pad + seg_w[0] && px < pad + seg_w[0] + seg_w[1] {
                             mode = "add".into();
-                        } else if px >= pad + s(260) && px < pad + s(380) {
+                        } else if px >= pad + seg_w[0] + seg_w[1] && px < pad + seg_sum {
                             mode = "run-once".into();
-                        } else if px >= pad + s(390) && !tools.is_empty() {
+                        } else if px >= pad + seg_sum + s(12) && !tools.is_empty() {
                             tool_idx = (tool_idx + 1) % tools.len();
                         }
                         dirty = true;
@@ -5469,14 +6792,14 @@ fn show_installer_wizard_dialog(
                                 Ok(_) => {
                                     st.reload_library();
                                     st.say_toast(
-                                        format!("Game '{}' added to library.", game_name.trim()),
+                                        format!("{} — {}", i18n::tr("Add Game"), game_name.trim()),
                                         4000,
                                         false,
                                     );
                                     open = false;
                                 }
                                 Err(e) => {
-                                    status_msg = e;
+                                    status_msg = i18n::tr_dyn(&e).into_owned();
                                     status_err = true;
                                     dirty = true;
                                 }
@@ -5532,7 +6855,13 @@ fn show_connect_steam_dialog(
     repaint_host: &mut dyn FnMut(),
 ) {
     let s = |v: i32| ((v as f32) * scale).round() as i32;
-    let dw = s(580) as u32;
+    let forget_lbl = i18n::tr("Forget Key");
+    let close_lbl = i18n::tr("Close");
+    let save_lbl = format!("{} & Steam", i18n::tr("Save"));
+    let forget_w = (text.measure_width(forget_lbl, 12.0, scale, FontRole::UiRegular) + s(24)).max(s(116));
+    let close_w = (text.measure_width(close_lbl, 12.0, scale, FontRole::UiRegular) + s(24)).max(s(90));
+    let save_w = (text.measure_width(&save_lbl, 12.0, scale, FontRole::UiBold) + s(28)).max(s(140));
+    let dw = (s(80) + forget_w + save_w + close_w).clamp(s(580), s(740)) as u32;
     let dh = s(360) as u32;
     let screen = &conn.setup().roots[screen_num];
     let dx = (screen.width_in_pixels as i32 - dw as i32) / 2;
@@ -5555,7 +6884,7 @@ fn show_connect_steam_dialog(
     ) else {
         return;
     };
-    window_geom::set_window_title(conn, win_h.window, "Connect Steam Library");
+    window_geom::set_window_title(conn, win_h.window, i18n::tr("Connect Steam Library"));
     window_geom::set_wm_class(conn, win_h.window, APP, APP);
     let pkeys = PhysicalKeys::from_connection(conn);
     let mut surf = ShmSurface::new(conn);
@@ -5568,9 +6897,9 @@ fn show_connect_steam_dialog(
     let mut focus_idx: usize = if account_str.is_empty() { 0 } else { 1 };
     let mut has_saved_key = webapi::has_key();
     let mut status_msg = if has_saved_key {
-        "A Steam Web API key is already stored securely in your keyring.".to_string()
+        i18n::tr("A Steam Web API key is already stored securely in your keyring.").to_string()
     } else {
-        format!("Get your key at {}", webapi::KEY_PAGE)
+        webapi::KEY_PAGE.to_string()
     };
     let mut status_err = false;
     let pal = st.palette();
@@ -5601,7 +6930,7 @@ fn show_connect_steam_dialog(
             pad,
             y + ha,
             w - pad,
-            "CONNECT STEAM LIBRARY",
+            i18n::tr("CONNECT STEAM LIBRARY"),
             15.0,
             scale,
             FontRole::UiBold,
@@ -5609,12 +6938,14 @@ fn show_connect_steam_dialog(
             pal.text,
         );
         y += hlh + s(10);
+        let fetch_lbl = i18n::tr("Fetch all owned Steam games & playtime via IPlayerService/GetOwnedGames.");
+        let fetch_el = text.elide_right(fetch_lbl, w - pad * 2, 11.5, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             pad,
             y + ra,
             w - pad,
-            "Fetch all owned Steam games & playtime via IPlayerService/GetOwnedGames.",
+            &fetch_el,
             11.5,
             scale,
             FontRole::UiRegular,
@@ -5628,7 +6959,7 @@ fn show_connect_steam_dialog(
             pad,
             y + ra,
             w - pad,
-            "SteamID64 or Vanity URL name",
+            i18n::tr("SteamID64 or Vanity URL name"),
             12.0,
             scale,
             FontRole::UiRegular,
@@ -5643,7 +6974,7 @@ fn show_connect_steam_dialog(
             w - pad * 2,
             fld_h,
             account_str,
-            "76561198... or custom URL name",
+            i18n::tr("76561198... or custom URL name"),
             focus_idx == 0,
             false,
             pal,
@@ -5653,12 +6984,14 @@ fn show_connect_steam_dialog(
         y += fld_h + s(14);
 
         // 2. Steam Web API key (masked)
+        let key_lbl = i18n::tr("Steam Web API key (32 hex chars; stored in keyring, never logged)");
+        let key_el = text.elide_right(key_lbl, w - pad * 2, 12.0, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             pad,
             y + ra,
             w - pad,
-            "Steam Web API key (32 hex chars; stored in keyring, never logged)",
+            &key_el,
             12.0,
             scale,
             FontRole::UiRegular,
@@ -5667,9 +7000,9 @@ fn show_connect_steam_dialog(
         y += rlh + s(6);
         let masked: String = "•".repeat(api_key_str.chars().count());
         let placeholder = if has_saved_key {
-            "(saved in keyring — enter new key to replace)"
+            i18n::tr("(saved in keyring — enter new key to replace)")
         } else {
-            "Paste 32-character Steam Web API key..."
+            i18n::tr("Paste 32-character Steam Web API key...")
         };
         draw_text_input(
             surf,
@@ -5706,9 +7039,6 @@ fn show_connect_steam_dialog(
         // Bottom buttons
         let bh = s(32);
         let by = h - s(18) - bh;
-        let close_w = s(90);
-        let save_w = s(140);
-        let forget_w = s(116);
         draw_push_button(
             surf,
             text,
@@ -5716,7 +7046,7 @@ fn show_connect_steam_dialog(
             by,
             forget_w,
             bh,
-            "Forget Key",
+            forget_lbl,
             false,
             false,
             has_saved_key,
@@ -5731,7 +7061,7 @@ fn show_connect_steam_dialog(
             by,
             close_w,
             bh,
-            "Close",
+            close_lbl,
             false,
             false,
             true,
@@ -5746,7 +7076,7 @@ fn show_connect_steam_dialog(
             by,
             save_w,
             bh,
-            "Save & Sync",
+            &save_lbl,
             true,
             false,
             has_saved_key || !api_key_str.trim().is_empty(),
@@ -5832,9 +7162,6 @@ fn show_connect_steam_dialog(
                     let y_key = y_acc + fld_h + s(14) + rlh + s(6);
                     let bh = s(32);
                     let by = h - s(18) - bh;
-                    let close_w = s(90);
-                    let save_w = s(140);
-                    let forget_w = s(116);
 
                     if py >= y_acc && py < y_acc + fld_h {
                         focus_idx = 0;
@@ -5848,12 +7175,12 @@ fn show_connect_steam_dialog(
                                 Ok(()) => {
                                     has_saved_key = false;
                                     api_key_str.clear();
-                                    status_msg = "Key removed and owned cache cleared.".into();
+                                    status_msg = i18n::tr("Key removed and owned cache cleared.").into();
                                     status_err = false;
                                     st.reload_library();
                                 }
                                 Err(e) => {
-                                    status_msg = e;
+                                    status_msg = i18n::tr_dyn(&e).into_owned();
                                     status_err = true;
                                 }
                             }
@@ -5866,14 +7193,14 @@ fn show_connect_steam_dialog(
                             let mut ok = true;
                             if !account_str.trim().is_empty() {
                                 if let Err(e) = webapi::save_account(&account_str) {
-                                    status_msg = e;
+                                    status_msg = i18n::tr_dyn(&e).into_owned();
                                     status_err = true;
                                     ok = false;
                                 }
                             }
                             if ok && !api_key_str.trim().is_empty() {
                                 if let Err(e) = webapi::save_key(&api_key_str) {
-                                    status_msg = e;
+                                    status_msg = i18n::tr_dyn(&e).into_owned();
                                     status_err = true;
                                     ok = false;
                                 } else {
@@ -5887,14 +7214,14 @@ fn show_connect_steam_dialog(
                                         let cnt = v["games"].as_array().map(Vec::len).unwrap_or(0);
                                         st.reload_library();
                                         st.say_toast(
-                                            format!("Steam library synced ({cnt} owned games)."),
+                                            format!("{} ({cnt})", i18n::tr("Steam library: connected ✓")),
                                             4500,
                                             false,
                                         );
                                         open = false;
                                     }
                                     Err(e) => {
-                                        status_msg = e;
+                                        status_msg = i18n::tr_dyn(&e).into_owned();
                                         status_err = true;
                                     }
                                 }
@@ -5937,6 +7264,7 @@ fn show_connect_steam_dialog(
 
 pub fn run_window(opts: RunOptions) -> i32 {
     let t0 = Instant::now();
+    i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     let sig_pipe = sig_wake_pipe();
     if let Some((rd, wr)) = sig_pipe {
@@ -6059,7 +7387,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
         eprintln!("{APP}: failed to create window");
         return 1;
     };
-    window_geom::set_window_title(&conn, win_h.window, DISPLAY_NAME);
+    window_geom::set_window_title(&conn, win_h.window, i18n::tr(DISPLAY_NAME));
     window_geom::set_wm_class(&conn, win_h.window, APP, APP);
 
     let mut surf = ShmSurface::new(&conn);
@@ -6097,12 +7425,20 @@ pub fn run_window(opts: RunOptions) -> i32 {
     let mut cur_w = ww;
     let mut cur_h = wh;
     let mut last_geom_save = Instant::now();
-    let key_table = store::key_table();
+    let mut key_table = store::key_table();
+    let mut locale_watcher = FileWatcher::new(&[i18n::locale_file()]).ok();
     // The links probe thread has no wakeup fd; poll for it only until it reports.
     let mut links_pending = opts.shot.is_none();
 
     while running && !STOP.load(Ordering::SeqCst) {
         let mut dirty = false;
+
+        if locale_watcher.as_mut().is_some_and(|w| !w.drain_changes().is_empty()) {
+            i18n::reload_active_locale();
+            key_table = store::key_table();
+            window_geom::set_window_title(&conn, win_h.window, i18n::tr(DISPLAY_NAME));
+            dirty = true;
+        }
 
         // Background links snapshot ready?
         if links_pending {
@@ -6231,10 +7567,15 @@ pub fn run_window(opts: RunOptions) -> i32 {
                     }
                 }
                 Event::LeaveNotify(_) => {
-                    if st.hover_tile.is_some() || st.hover_nav.is_some() || st.hover_play {
+                    if st.hover_tile.is_some()
+                        || st.hover_nav.is_some()
+                        || st.hover_play
+                        || st.hover_target != HoverTarget::None
+                    {
                         st.hover_tile = None;
                         st.hover_nav = None;
                         st.hover_play = false;
+                        st.hover_target = HoverTarget::None;
                         cursors.set(&conn, win_h.window, CursorKind::Arrow);
                         dirty = true;
                     }
@@ -6395,25 +7736,25 @@ pub fn run_window(opts: RunOptions) -> i32 {
                             scale,
                             light,
                             &AboutInfo {
-                                app_name: DISPLAY_NAME,
+                                app_name: i18n::tr(DISPLAY_NAME),
                                 version: VERSION,
-                                summary: "One launcher for Steam, Heroic, Lutris, and local games with per-game Game Mode, overlay, Proton, and 1-click Apply & Play.",
+                                summary: i18n::tr("One launcher for Steam, Heroic, Lutris, and local games with per-game Game Mode, overlay, Proton, and 1-click Apply & Play."),
                                 bullets: &[
-                                    "Native Steam VDF/ACF + appinfo + Heroic + Lutris scanner",
-                                    "What to play? weighted picker, optionally with not-installed games",
-                                    "1-click Apply & Play for pending Steam launch options",
-                                    "200% HiDPI Esports look with async cover art loading",
+                                    i18n::tr("Native Steam VDF/ACF + appinfo + Heroic + Lutris scanner"),
+                                    i18n::tr("What to play? weighted picker, optionally with not-installed games"),
+                                    i18n::tr("1-click Apply & Play for pending Steam launch options"),
+                                    i18n::tr("200% HiDPI Esports look with async cover art loading"),
                                 ],
                                 shortcuts: &[
-                                    ("Ctrl+F", "Focus search box"),
-                                    ("Enter", "Play / Apply & Play selected game"),
-                                    ("Arrows / Home / End", "Navigate game grid or list"),
-                                    ("Menu / Right-click", "Open game context menu"),
-                                    ("F5 / Ctrl+R", "Reload libraries"),
-                                    ("Esc", "Clear search"),
-                                    ("F1", "About Game Library"),
+                                    (i18n::tr("Ctrl+F"), i18n::tr("Focus search box")),
+                                    ("Enter", i18n::tr("Play / Apply & Play selected game")),
+                                    (i18n::tr("Arrows / Home / End"), i18n::tr("Navigate game grid or list")),
+                                    (i18n::tr("Menu / Right-click"), i18n::tr("Open game context menu")),
+                                    (i18n::tr("F5 / Ctrl+R"), i18n::tr("Reload libraries")),
+                                    ("Esc", i18n::tr("Clear search")),
+                                    ("F1", i18n::tr("About Game Library")),
                                 ],
-                                footer: "NFUA OS — Native Rust Game Library",
+                                footer: i18n::tr("NFUA OS — Native Rust Game Library"),
                             },
                             &mut repaint,
                         );
@@ -6504,7 +7845,7 @@ pub fn run_window(opts: RunOptions) -> i32 {
                                         let _ = surf.present(&conn, win_h.window, win_h.gc, depth);
                                         let _ = conn.flush();
                                     };
-                                    st.trigger_play(&gid, &conn, screen_num, win_h.window, &mut text, scale, &mut repaint);
+                                    st.trigger_play(&gid, (&conn, screen_num, win_h.window), &mut text, scale, &mut repaint);
                                     dirty = true;
                                 }
                             } else if sym == XK_MENU {
@@ -6563,10 +7904,18 @@ pub fn run_window(opts: RunOptions) -> i32 {
                 _ => None,
             });
             let new_hov_play = hit.is_some_and(|h| matches!(h.action, HitAction::PlayBtn));
-            if new_hov_tile != st.hover_tile || new_hov_nav != st.hover_nav || new_hov_play != st.hover_play {
+            let new_hov_target = hit
+                .map(|h| hover_target_for_action(&h.action))
+                .unwrap_or(HoverTarget::None);
+            if new_hov_tile != st.hover_tile
+                || new_hov_nav != st.hover_nav
+                || new_hov_play != st.hover_play
+                || new_hov_target != st.hover_target
+            {
                 st.hover_tile = new_hov_tile;
                 st.hover_nav = new_hov_nav;
                 st.hover_play = new_hov_play;
+                st.hover_target = new_hov_target;
                 dirty = true;
             }
         }
@@ -6594,6 +7943,13 @@ pub fn run_window(opts: RunOptions) -> i32 {
         if let Some((rd, _)) = sig_pipe {
             pfds.push(libc::pollfd {
                 fd: rd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if let Some(ref lw) = locale_watcher {
+            pfds.push(libc::pollfd {
+                fd: lw.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             });
@@ -6714,7 +8070,7 @@ fn handle_click_action(
             let items: Vec<MenuItem> = SORTS
                 .iter()
                 .map(|&(k, lbl)| {
-                    MenuItem::action(k, lbl).with_mark(if st.settings.sort == k {
+                    MenuItem::action(k, i18n::tr(lbl)).with_mark(if st.settings.sort == k {
                         MenuMark::Radio
                     } else {
                         MenuMark::None
@@ -6753,7 +8109,7 @@ fn handle_click_action(
             let items: Vec<MenuItem> = TILE_VIEWS
                 .iter()
                 .map(|&(k, lbl)| {
-                    MenuItem::action(k, lbl).with_mark(if cur == k {
+                    MenuItem::action(k, i18n::tr(lbl)).with_mark(if cur == k {
                         MenuMark::Radio
                     } else {
                         MenuMark::None
@@ -6793,8 +8149,8 @@ fn handle_click_action(
         }
         HitAction::AddGame(ax, ay) => {
             let items = vec![
-                MenuItem::action("file", "From a setup file or program..."),
-                MenuItem::action("folder", "From an unpacked game folder..."),
+                MenuItem::action("file", i18n::tr("From a setup file or program...")),
+                MenuItem::action("folder", i18n::tr("From an unpacked game folder...")),
             ];
             let mut repaint = || {
                 let _ = surf.present(conn, win, gc, depth);
@@ -6816,7 +8172,7 @@ fn handle_click_action(
                 if picked == "file" {
                     let chosen = pick_via_filedialog(
                         false,
-                        "Select Setup File or Game Program",
+                        i18n::tr("Select Setup File or Game Program"),
                         Some("Programs & Setups|*.exe;*.msi;*.sh;*.AppImage"),
                     );
                     show_installer_wizard_dialog(
@@ -6831,7 +8187,7 @@ fn handle_click_action(
                         &mut repaint,
                     );
                 } else {
-                    let chosen_dir = pick_via_filedialog(true, "Select Unpacked Game Folder", None);
+                    let chosen_dir = pick_via_filedialog(true, i18n::tr("Select Unpacked Game Folder"), None);
                     let exe_in_dir = chosen_dir
                         .as_deref()
                         .and_then(|d| setup::find_exe_candidates(d).into_iter().next())
@@ -6860,7 +8216,13 @@ fn handle_click_action(
         HitAction::Refresh => {
             st.reload_library();
             st.say_toast(
-                format!("Loaded {} games in {} ms.", st.scan.games.len(), st.scan.scan_ms),
+                format!(
+                    "{}: {} ({} {})",
+                    i18n::tr("Games"),
+                    st.scan.games.len(),
+                    st.scan.scan_ms,
+                    i18n::tr("ms")
+                ),
                 2500,
                 false,
             );
@@ -6881,7 +8243,7 @@ fn handle_click_action(
         }
         HitAction::SetupCardNo => {
             let _ = st.settings.save_key("steam_setup_asked", json!(true));
-            st.say_toast("You can set up your Steam games later at the bottom left.", 4000, false);
+            st.say_toast(i18n::tr("You can set up your Steam games later at the bottom left."), 4000, false);
         }
         HitAction::ConnectSteamBtn => {
             let mut repaint = || {
@@ -6898,7 +8260,7 @@ fn handle_click_action(
                 let _ = surf.present(conn, win, gc, depth);
                 let _ = conn.flush();
             };
-            st.trigger_play(&gid, conn, screen_num, win, text, scale, &mut repaint);
+            st.trigger_play(&gid, (conn, screen_num, win), text, scale, &mut repaint);
         }
         HitAction::PickSnooze(gid) => {
             let _ = store::snooze_game(&gid);
@@ -6909,7 +8271,7 @@ fn handle_click_action(
                 .find(|g| g.id == gid)
                 .map(|g| g.name.clone())
                 .unwrap_or_else(|| gid.clone());
-            st.say_toast(format!("{name} is left out of the picks for a month."), 3000, false);
+            st.say_toast(format!("{name} — {}", i18n::tr("Not this one")), 3000, false);
             let keep: Vec<String> = st
                 .picks
                 .iter()
@@ -6940,7 +8302,7 @@ fn handle_click_action(
                     let _ = surf.present(conn, win, gc, depth);
                     let _ = conn.flush();
                 };
-                st.trigger_play(&gid, conn, screen_num, win, text, scale, &mut repaint);
+                st.trigger_play(&gid, (conn, screen_num, win), text, scale, &mut repaint);
             }
         }
         HitAction::ListHeader(col) => {
@@ -6976,7 +8338,7 @@ fn handle_click_action(
                     let _ = surf.present(conn, win, gc, depth);
                     let _ = conn.flush();
                 };
-                st.trigger_play(&gid, conn, screen_num, win, text, scale, &mut repaint);
+                st.trigger_play(&gid, (conn, screen_num, win), text, scale, &mut repaint);
             }
         }
         HitAction::FavToggle => {
@@ -6985,16 +8347,16 @@ fn handle_click_action(
             }
         }
         HitAction::PendingApplyBtn => {
-            match library::apply_steam_options_to_disk(&st.scan, &st.settings, &st.profiles, true) {
+            match library::apply_steam_options_to_disk(&st.scan, &st.settings, &st.profiles, false) {
                 Ok(n) => {
                     st.reload_library();
                     st.say_toast(
-                        format!("Applied pending Steam settings ({n} updated)."),
+                        format!("{} ({n})", i18n::tr("Your Steam games are set up.")),
                         4000,
                         false,
                     );
                 }
-                Err(e) => st.say_toast(e, 6000, true),
+                Err(e) => st.say_toast(i18n::tr_dyn(&e).into_owned(), 6000, true),
             }
         }
         HitAction::GmSeg(val) => {
@@ -7010,11 +8372,11 @@ fn handle_click_action(
                     .map(|&(k, lbl)| {
                         let txt = if k == "default" {
                             match st.links.cpu_mode.as_deref() {
-                                Some(c) => format!("Leave as it is (now: {c})"),
-                                None => lbl.to_string(),
+                                Some(c) => format!("{} ({c})", i18n::tr("Leave as it is")),
+                                None => i18n::tr(lbl).to_string(),
                             }
                         } else {
-                            lbl.to_string()
+                            i18n::tr(lbl).to_string()
                         };
                         MenuItem::action(k, txt).with_mark(if cur == k {
                             MenuMark::Radio
@@ -7077,11 +8439,11 @@ fn handle_click_action(
                     .map(|&(k, lbl)| {
                         let txt = if k == "default" {
                             match st.links.hud.as_deref() {
-                                Some(h) => format!("Leave as it is (now: {h})"),
-                                None => lbl.to_string(),
+                                Some(h) => format!("{} ({})", i18n::tr("Leave as it is"), i18n::tr_dyn(h)),
+                                None => i18n::tr(lbl).to_string(),
                             }
                         } else {
-                            lbl.to_string()
+                            i18n::tr(lbl).to_string()
                         };
                         MenuItem::action(k, txt).with_mark(if cur == k {
                             MenuMark::Radio
@@ -7114,13 +8476,13 @@ fn handle_click_action(
         HitAction::PresetCombo(ax, ay) => {
             if let Some(gid) = st.selected_id.clone() {
                 let cur = st.profile_of(&gid).preset;
-                let mut items = vec![MenuItem::action("", "None").with_mark(if cur.is_empty() {
+                let mut items = vec![MenuItem::action("", i18n::tr("None")).with_mark(if cur.is_empty() {
                     MenuMark::Radio
                 } else {
                     MenuMark::None
                 })];
                 for p in &st.links.presets {
-                    items.push(MenuItem::action(&p.id, &p.name).with_mark(if cur == p.id {
+                    items.push(MenuItem::action(&p.id, i18n::tr_dyn(&p.name)).with_mark(if cur == p.id {
                         MenuMark::Radio
                     } else {
                         MenuMark::None
@@ -7175,7 +8537,7 @@ fn handle_click_action(
                 if let Err(e) = st.settings.save_key("ui_mode", json!(mode)) {
                     // A read-only config still switches the view for this window.
                     st.settings.ui_mode = mode;
-                    st.say_toast(format!("The view could not be saved: {e}"), 4000, true);
+                    st.say_toast(i18n::tr_dyn(&e).into_owned(), 4000, true);
                 }
                 st.panel_scroll = 0;
             }
@@ -7201,7 +8563,7 @@ fn handle_click_action(
                 if let Some(ref mut clip) = clipboard {
                     clip.set_text(conn, win, lo.clone());
                 }
-                st.say_toast(format!("Copied: {lo}"), 3000, false);
+                st.say_toast(format!("{}: {lo}", i18n::tr("Copied")), 3000, false);
             }
         }
         HitAction::EnvField => {
@@ -7223,7 +8585,7 @@ fn handle_click_action(
             if let Some(gid) = st.selected_id.clone() {
                 if let Some(src) = pick_via_filedialog(
                     false,
-                    "Choose Cover Image",
+                    i18n::tr("Choose Cover Image"),
                     Some("Images|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif"),
                 ) {
                     let ext = src
@@ -7245,10 +8607,10 @@ fn handle_click_action(
                             let dest_str = dest.to_string_lossy().into_owned();
                             st.update_profile(&gid, |p| p.cover = dest_str.clone());
                             st.reload_library();
-                            st.say_toast("Custom cover updated.", 3000, false);
+                            st.say_toast(i18n::tr("Custom cover updated."), 3000, false);
                         }
                         Err(e) => {
-                            st.say_toast(format!("Could not copy cover image: {e}"), 4500, true);
+                            st.say_toast(format!("{}: {e}", i18n::tr("Choose Cover Image")), 4500, true);
                         }
                     }
                 }
@@ -7268,18 +8630,16 @@ fn handle_click_action(
                     } else {
                         match setup::uninstall_plan(&g) {
                             Ok(plan) => {
-                                let title = format!("Uninstall {}", g.name);
-                                let heading = format!("Move {} to Trash?", g.name);
-                                let mut body = format!(
-                                    "The following will be moved to Trash:\n• {}",
-                                    plan.trash
-                                        .iter()
-                                        .map(|p| p.to_string_lossy().into_owned())
-                                        .collect::<Vec<_>>()
-                                        .join("\n• ")
-                                );
+                                let title = format!("{} — {}", i18n::tr("Uninstall"), g.name);
+                                let heading = format!("{} — {}?", i18n::tr("Uninstall"), g.name);
+                                let mut body = plan
+                                    .trash
+                                    .iter()
+                                    .map(|p| format!("• {}", p.to_string_lossy()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
                                 if !plan.keeps.is_empty() {
-                                    body.push_str("\n\nKept untouched:\n• ");
+                                    body.push_str(i18n::tr("\n\nKept untouched:\n• "));
                                     body.push_str(
                                         &plan
                                             .keeps
@@ -7304,8 +8664,8 @@ fn handle_click_action(
                                         title: &title,
                                         heading: &heading,
                                         body: &body,
-                                        confirm_label: "Uninstall",
-                                        cancel_label: "Cancel",
+                                        confirm_label: i18n::tr("Uninstall"),
+                                        cancel_label: i18n::tr("Cancel"),
                                         danger: true,
                                     },
                                     &mut repaint,
@@ -7315,16 +8675,16 @@ fn handle_click_action(
                                         Ok(_) => {
                                             st.reload_library();
                                             st.say_toast(
-                                                format!("{} moved to Trash.", g.name),
+                                                format!("{} — {}", g.name, i18n::tr("Uninstall")),
                                                 4000,
                                                 false,
                                             );
                                         }
-                                        Err(e) => st.say_toast(e, 5000, true),
+                                        Err(e) => st.say_toast(i18n::tr_dyn(&e).into_owned(), 5000, true),
                                     }
                                 }
                             }
-                            Err(e) => st.say_toast(e, 5000, true),
+                            Err(e) => st.say_toast(i18n::tr_dyn(&e).into_owned(), 5000, true),
                         }
                     }
                 }
@@ -7356,37 +8716,40 @@ fn open_game_context_menu(
     let pending = g.source == "steam" && !g.appid.is_empty() && st.pending_steam.contains(&g.appid);
     let mut items = Vec::new();
     if !g.installed && g.source == "steam" {
-        items.push(MenuItem::action("install", "Install...").with_enabled(!g.installing));
+        items.push(MenuItem::action("install", i18n::tr("Install...")).with_enabled(!g.installing));
     } else {
         items.push(
-            MenuItem::action("play", if pending { "Apply & Play" } else { "Play" })
-                .with_enabled(!g.running),
+            MenuItem::action(
+                "play",
+                if pending { i18n::tr("Apply & Play") } else { i18n::tr("Play") },
+            )
+            .with_enabled(!g.running),
         );
     }
     items.push(MenuItem::Separator);
     items.push(MenuItem::action(
         "fav",
         if prof.favourite {
-            "Remove from Favourites"
+            i18n::tr("Remove from Favourites")
         } else {
-            "Add to Favourites"
+            i18n::tr("Add to Favourites")
         },
     ));
     items.push(MenuItem::action(
         "hide",
-        if prof.hidden { "Show in the library" } else { "Hide" },
+        if prof.hidden { i18n::tr("Show in the library") } else { i18n::tr("Hide") },
     ));
     items.push(MenuItem::Separator);
-    items.push(MenuItem::action("tool:folder", "Open game folder").with_enabled(!g.folder.is_empty() && g.available));
-    items.push(MenuItem::action("tool:prefix", "Open prefix").with_enabled(!g.prefix.is_empty()));
-    items.push(MenuItem::action("tool:winecfg", "Wine settings").with_enabled(!g.prefix.is_empty() && !g.compat.is_empty()));
-    items.push(MenuItem::action("tool:logs", "Logs"));
+    items.push(MenuItem::action("tool:folder", i18n::tr("Open game folder")).with_enabled(!g.folder.is_empty() && g.available));
+    items.push(MenuItem::action("tool:prefix", i18n::tr("Open prefix")).with_enabled(!g.prefix.is_empty()));
+    items.push(MenuItem::action("tool:winecfg", i18n::tr("Wine settings")).with_enabled(!g.prefix.is_empty() && !g.compat.is_empty()));
+    items.push(MenuItem::action("tool:logs", i18n::tr("Logs")));
     if (g.source == "steam" && g.installed && g.available) || g.source == "local" {
-        items.push(MenuItem::action("uninstall", "Uninstall..."));
+        items.push(MenuItem::action("uninstall", i18n::tr("Uninstall...")));
     }
     if g.source == "steam" || g.source == "shortcut" {
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("copy_lo", "Copy the launch option"));
+        items.push(MenuItem::action("copy_lo", i18n::tr("Copy the launch option")));
     }
 
     let depth = conn.setup().roots[screen_num].root_depth;
@@ -7417,7 +8780,7 @@ fn open_game_context_menu(
                 let _ = surf.present(conn, win, gc, depth);
                 let _ = conn.flush();
             };
-            st.trigger_play(gid, conn, screen_num, win, text, scale, &mut rp);
+            st.trigger_play(gid, (conn, screen_num, win), text, scale, &mut rp);
         }
         "install" => st.trigger_steam_action(gid, "install"),
         "uninstall" => st.trigger_steam_action(gid, "uninstall"),
@@ -7428,7 +8791,7 @@ fn open_game_context_menu(
             if let Some(ref mut clip) = clipboard {
                 clip.set_text(conn, win, lo.clone());
             }
-            st.say_toast(format!("Copied: {lo}"), 3000, false);
+            st.say_toast(format!("{}: {lo}", i18n::tr("Copied")), 3000, false);
         }
         other if other.starts_with("tool:") => {
             st.trigger_tool(gid, &other[5..]);
@@ -7598,6 +8961,9 @@ fn wizard_name_after_path(current: &str, suggested: &str, user_named: bool) -> S
 #[cfg(test)]
 mod typed_text_tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TEST_I18N_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn lost_x_connection_is_reported_not_swallowed() {
@@ -7800,5 +9166,716 @@ mod typed_text_tests {
         for ks in [0x6d9u32, 0x6dc, 0x6df, 0x6f9, 0x6fc, 0x6ff] {
             assert_eq!(char_from_keysyms(&[ks], 0), None, "{ks:#x}");
         }
+    }
+
+    /// Convert a `ShmSurface` BGRA buffer into an RGBA PNG image (preserving alpha if requested).
+    fn save_bgra_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) {
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for (s, d) in bgra.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0.iter_mut()) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+        let img = image::RgbaImage::from_raw(w, h, rgba).expect("valid rgba buffer");
+        img.save(path).expect("save sample artwork png");
+    }
+
+    struct SamplePortraitStyle<'a> {
+        top_rgb: (u8, u8, u8),
+        bot_rgb: (u8, u8, u8),
+        glow_rgb: (u8, u8, u8),
+        accent_rgb: (u8, u8, u8),
+        title: &'a str,
+        sub: &'a str,
+    }
+
+    fn build_sample_portrait(path: &std::path::Path, text: &mut TextEngine, st: SamplePortraitStyle<'_>) {
+        let (w, h) = (368u32, 552u32);
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        let clip = ClipRect::full(&surf);
+        fill_chamfer_grad_v(&mut surf, 0, 0, w as i32, h as i32, 0, ChamferCorners::NONE, st.top_rgb, st.bot_rgb, clip);
+        blend_chamfer_radial_glow(
+            &mut surf,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            0,
+            ChamferCorners::NONE,
+            (w as i32) / 2,
+            (h as i32) * 35 / 100,
+            190,
+            st.glow_rgb,
+            165,
+            clip,
+        );
+        blend_chamfer_radial_glow(
+            &mut surf,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            0,
+            ChamferCorners::NONE,
+            (w as i32) * 72 / 100,
+            (h as i32) * 24 / 100,
+            120,
+            st.accent_rgb,
+            110,
+            clip,
+        );
+        // Geometric esports diamond crest
+        let cx = (w as i32) / 2;
+        let cy = (h as i32) * 35 / 100;
+        for dy in -64i32..=64 {
+            let span = 64 - dy.abs();
+            surf.blend_rect(cx - span, cy + dy, span * 2, 1, st.accent_rgb, 140);
+        }
+        for dy in -42i32..=42 {
+            let span = 42 - dy.abs();
+            surf.blend_rect(cx - span, cy + dy, span * 2, 1, (16, 22, 34), 210);
+        }
+        for dy in -22i32..=22 {
+            let span = 22 - dy.abs();
+            surf.blend_rect(cx - span, cy + dy, span * 2, 1, st.glow_rgb, 230);
+        }
+        surf.blend_rect(0, (h as i32) - 188, w as i32, 188, (8, 12, 18), 185);
+        let (s_asc, _, _) = text.line_metrics(11.0, 2.0, FontRole::UiBold);
+        let sw = measure_spaced_text(text, st.sub, 11.0, 2.0, FontRole::UiBold, 3);
+        draw_spaced_text(
+            &mut surf,
+            text,
+            (w as i32 - sw) / 2,
+            h as i32 - 144 + s_asc,
+            w as i32 - 16,
+            st.sub,
+            11.0,
+            2.0,
+            FontRole::UiBold,
+            3,
+            st.accent_rgb,
+        );
+        let (t_asc, _, _) = text.line_metrics(20.0, 2.0, FontRole::UiBold);
+        let tw = measure_spaced_text(text, st.title, 20.0, 2.0, FontRole::UiBold, 3);
+        draw_spaced_text(
+            &mut surf,
+            text,
+            (w as i32 - tw) / 2,
+            h as i32 - 110 + t_asc,
+            w as i32 - 16,
+            st.title,
+            20.0,
+            2.0,
+            FontRole::UiBold,
+            3,
+            (242, 246, 252),
+        );
+        let _ = surf.save_png(path);
+    }
+
+    fn build_sample_hero_and_logo(hero_path: &std::path::Path, logo_path: &std::path::Path, text: &mut TextEngine) {
+        let (hw, hh) = (928u32, 420u32);
+        let mut surf = ShmSurface::new_offscreen(hw, hh);
+        let clip = ClipRect::full(&surf);
+        fill_chamfer_grad_v(&mut surf, 0, 0, hw as i32, hh as i32, 0, ChamferCorners::NONE, (14, 34, 48), (10, 14, 24), clip);
+        blend_chamfer_radial_glow(&mut surf, 0, 0, hw as i32, hh as i32, 0, ChamferCorners::NONE, 270, 190, 320, (42, 168, 196), 130, clip);
+        blend_chamfer_radial_glow(&mut surf, 0, 0, hw as i32, hh as i32, 0, ChamferCorners::NONE, 680, 160, 290, (224, 92, 54), 145, clip);
+        blend_chamfer_radial_glow(&mut surf, 0, 0, hw as i32, hh as i32, 0, ChamferCorners::NONE, 490, 240, 200, (128, 224, 96), 75, clip);
+        // Subtle geometric horizon silhouette
+        for i in 0..8 {
+            let rx = 80 + i * 110;
+            let rh = 70 + ((i * 37) % 60);
+            surf.blend_rect(rx, hh as i32 - rh, 74, rh, (10, 16, 28), 120);
+        }
+        let _ = surf.save_png(hero_path);
+
+        // Transparent RGBA logo with crimson emblem + bold spaced wordmark
+        let (lw, lh) = (760u32, 132u32);
+        let mut lbuf = vec![0u8; (lw as usize) * (lh as usize) * 4];
+        // Draw crimson square emblem with diagonal slash (transparent around it)
+        for y in 20..112usize {
+            for x in 12..104usize {
+                let on_diag = (x as i32 - y as i32 - 8).abs() < 8;
+                let off = (y * lw as usize + x) * 4;
+                if !on_diag {
+                    lbuf[off] = 36;
+                    lbuf[off + 1] = 74;
+                    lbuf[off + 2] = 228;
+                    lbuf[off + 3] = 255;
+                } else {
+                    lbuf[off] = 48;
+                    lbuf[off + 1] = 191;
+                    lbuf[off + 2] = 251;
+                    lbuf[off + 3] = 255;
+                }
+            }
+        }
+        // Rasterize title onto an offscreen dark buffer then extract white glyph pixels into RGBA
+        let mut txt_surf = ShmSurface::new_offscreen(lw, lh);
+        txt_surf.clear((0, 0, 0));
+        let (asc, _, line_h) = text.line_metrics(25.0, 2.0, FontRole::UiBold);
+        draw_spaced_text(
+            &mut txt_surf,
+            text,
+            132,
+            (lh as i32 - line_h) / 2 + asc,
+            lw as i32 - 12,
+            "AETHER REALMS",
+            25.0,
+            2.0,
+            FontRole::UiBold,
+            4,
+            (255, 255, 255),
+        );
+        let tpx = txt_surf.pixels();
+        for i in 0..((lw as usize) * (lh as usize)) {
+            let off = i * 4;
+            let lum = tpx[off + 2];
+            if lum > 10 {
+                lbuf[off] = 238;
+                lbuf[off + 1] = 244;
+                lbuf[off + 2] = 252;
+                lbuf[off + 3] = lum;
+            }
+        }
+        save_bgra_png(logo_path, lw, lh, &lbuf);
+    }
+
+    fn build_sample_icons(
+        sky_icon_path: &std::path::Path,
+        mono_icon_path: &std::path::Path,
+        text: &mut TextEngine,
+    ) {
+        // 1. Chromatic opaque sky-blue + golden badge icon (tests colorful ambient radial glow)
+        let sz = 160u32;
+        let mut sky = ShmSurface::new_offscreen(sz, sz);
+        let clip = ClipRect::full(&sky);
+        fill_chamfer_grad_v(&mut sky, 0, 0, sz as i32, sz as i32, 0, ChamferCorners::NONE, (38, 152, 238), (22, 86, 178), clip);
+        blend_chamfer_radial_glow(&mut sky, 0, 0, sz as i32, sz as i32, 0, ChamferCorners::NONE, 80, 56, 78, (140, 222, 255), 140, clip);
+        // Bottom golden banner inside the square icon
+        sky.fill_rect(0, 108, sz as i32, 52, (242, 186, 36));
+        sky.fill_rect(0, 106, sz as i32, 2, (255, 232, 130));
+        let (asc, _, lh) = text.line_metrics(14.0, 2.0, FontRole::UiBold);
+        let tw = measure_spaced_text(text, "HORIZON", 14.0, 2.0, FontRole::UiBold, 2);
+        draw_spaced_text(
+            &mut sky,
+            text,
+            (sz as i32 - tw) / 2,
+            108 + (52 - lh) / 2 + asc,
+            sz as i32 - 6,
+            "HORIZON",
+            14.0,
+            2.0,
+            FontRole::UiBold,
+            2,
+            (20, 18, 12),
+        );
+        let _ = sky.save_png(sky_icon_path);
+
+        // 2. Monochrome transparent white-on-alpha "IV" emblem (tests studio spotlight glow)
+        let mut mono_surf = ShmSurface::new_offscreen(sz, sz);
+        mono_surf.clear((0, 0, 0));
+        mono_surf.stroke_rect(26, 26, 108, 108, 4, (255, 255, 255));
+        let (ia, _, ilh) = text.line_metrics(34.0, 2.0, FontRole::UiBold);
+        let iw = measure_spaced_text(text, "IV", 34.0, 2.0, FontRole::UiBold, 2);
+        draw_spaced_text(
+            &mut mono_surf,
+            text,
+            (sz as i32 - iw) / 2,
+            (sz as i32 - ilh) / 2 + ia,
+            sz as i32 - 8,
+            "IV",
+            34.0,
+            2.0,
+            FontRole::UiBold,
+            2,
+            (255, 255, 255),
+        );
+        let px = mono_surf.pixels();
+        let mut rgba_bgra = vec![0u8; (sz as usize) * (sz as usize) * 4];
+        for i in 0..((sz as usize) * (sz as usize)) {
+            let off = i * 4;
+            let lum = px[off + 2];
+            if lum > 8 {
+                rgba_bgra[off] = 246;
+                rgba_bgra[off + 1] = 248;
+                rgba_bgra[off + 2] = 252;
+                rgba_bgra[off + 3] = lum;
+            }
+        }
+        save_bgra_png(mono_icon_path, sz, sz, &rgba_bgra);
+    }
+
+    #[test]
+    fn render_200_preview_and_verify_layout() {
+        let _locale_g = TEST_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_loc = i18n::current_locale();
+        struct LocaleReset(&'static str);
+        impl Drop for LocaleReset {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(self.0);
+            }
+        }
+        let _reset = LocaleReset(prev_loc);
+        let _ = i18n::set_active_locale("en");
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        text.set_mode(TextMode::HardPixel);
+
+        let dir = std::env::temp_dir().join(format!("nfua-games-ui-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1_port = dir.join("g1_portrait.png");
+        let p1_hero = dir.join("g1_hero.png");
+        let p1_logo = dir.join("g1_logo.png");
+        let p2_port = dir.join("g2_portrait.png");
+        let p3_icon = dir.join("g3_icon.png");
+        let p4_icon = dir.join("g4_icon.png");
+
+        build_sample_portrait(
+            &p1_port,
+            &mut text,
+            SamplePortraitStyle {
+                top_rgb: (16, 46, 62),
+                bot_rgb: (10, 14, 24),
+                glow_rgb: (48, 178, 212),
+                accent_rgb: (224, 88, 52),
+                title: "AETHER",
+                sub: "SEASON FINALE",
+            },
+        );
+        build_sample_hero_and_logo(&p1_hero, &p1_logo, &mut text);
+        build_sample_portrait(
+            &p2_port,
+            &mut text,
+            SamplePortraitStyle {
+                top_rgb: (68, 22, 32),
+                bot_rgb: (14, 12, 20),
+                glow_rgb: (218, 62, 74),
+                accent_rgb: (245, 184, 52),
+                title: "VANGUARD",
+                sub: "CHAPTER 5",
+            },
+        );
+        build_sample_icons(&p3_icon, &p4_icon, &mut text);
+
+        let now = store::now_unix();
+        let mut g1 = Game::for_tests("steam", vec!["nfua-games".into()]);
+        g1.id = "steam:1001".into();
+        g1.appid = "1001".into();
+        g1.name = "Aether Realms".into();
+        g1.sort_name = "aether realms".into();
+        g1.folder = "/tmp/sample/aether".into();
+        g1.available = true;
+        g1.installed = true;
+        g1.size = 81_282_260_992; // ~75.7 GB
+        g1.playtime = 11841 * 60 + 58;
+        g1.playtime_2wks = 210;
+        g1.last_played = now;
+        g1.launch_options = "nfua-games --run %command%".into();
+        g1.covers = library::Covers {
+            portrait: Some(p1_port),
+            hero: Some(p1_hero),
+            logo: Some(p1_logo),
+            ..Default::default()
+        };
+
+        let mut g2 = Game::for_tests("steam", vec!["nfua-games".into()]);
+        g2.id = "steam:1002".into();
+        g2.appid = "1002".into();
+        g2.name = "Vanguard Zero".into();
+        g2.sort_name = "vanguard zero".into();
+        g2.folder = "/tmp/sample/vanguard".into();
+        g2.available = true;
+        g2.installed = true;
+        g2.size = 45_000_000_000;
+        g2.playtime = 150 * 60;
+        g2.last_played = now;
+        g2.covers = library::Covers {
+            portrait: Some(p2_port),
+            ..Default::default()
+        };
+
+        let mut g3 = Game::for_tests("epic", vec!["heroic://launch/horizon".into()]);
+        g3.id = "epic:horizon".into();
+        g3.name = "Horizon Drop".into();
+        g3.sort_name = "horizon drop".into();
+        g3.folder = "/tmp/sample/horizon".into();
+        g3.available = true;
+        g3.installed = true;
+        g3.last_played = now - 86400;
+        g3.covers = library::Covers {
+            icon: Some(p3_icon),
+            ..Default::default()
+        };
+
+        let mut g4 = Game::for_tests("local", vec!["/tmp/sample/sector4".into()]);
+        g4.id = "local:sector4".into();
+        g4.name = "Sector IV".into();
+        g4.sort_name = "sector iv".into();
+        g4.folder = "/tmp/sample/sector4".into();
+        g4.available = true;
+        g4.installed = true;
+        g4.playtime = 22;
+        g4.last_played = now - 3 * 86400;
+        g4.covers = library::Covers {
+            icon: Some(p4_icon),
+            ..Default::default()
+        };
+
+        let mut games = vec![g1, g2, g3, g4];
+        for i in 0..95 {
+            let mut ni = Game::for_tests("steam", Vec::new());
+            ni.id = format!("steam:{}", 2000 + i);
+            ni.appid = format!("{}", 2000 + i);
+            ni.name = format!("Sample Archive {i}");
+            ni.sort_name = format!("sample archive {i:02}");
+            ni.installed = false;
+            ni.available = true;
+            games.push(ni);
+        }
+
+        let settings = Settings {
+            show: "installed".into(),
+            steam_options_all: true,
+            steam_setup_asked: true,
+            steam_online: true,
+            ui_mode: "easy".into(),
+            theme: "dark".into(),
+            ..Default::default()
+        };
+
+        let mut profiles = HashMap::new();
+        let mut p1 = GameProfile::default();
+        enforce::apply_easy_profile(&mut p1, "smooth");
+        p1.hud = "minimal".into();
+        profiles.insert("steam:1001".to_string(), p1);
+
+        let scan = LibraryScan {
+            games,
+            steam: library::SteamInfo {
+                root: Some(dir.clone()),
+                running: false,
+                libraries: vec![
+                    library::SteamLibraryFolder {
+                        path: dir.join("lib1"),
+                        label: "Main".into(),
+                        available: true,
+                        apps: Vec::new(),
+                    },
+                    library::SteamLibraryFolder {
+                        path: dir.join("lib2"),
+                        label: "Drive 2".into(),
+                        available: true,
+                        apps: Vec::new(),
+                    },
+                ],
+                tools: Vec::new(),
+                program_installed: true,
+            },
+            counts: library::LibraryCounts::default(),
+            games_dir: dir.clone(),
+            scan_ms: 8,
+        };
+
+        let mut st = AppState {
+            settings,
+            scan,
+            profiles,
+            steam_records: HashMap::new(),
+            pending_steam: HashSet::new(),
+            links: LinksSnapshot {
+                has_gamemode: true,
+                has_presets: true,
+                has_overlay: true,
+                gamemode_on: false,
+                cpu_mode: Some("auto".into()),
+                hud: Some("custom".into()),
+                presets: vec![
+                    library::PresetItem { id: "max-fps".into(), name: "Max FPS".into() },
+                    library::PresetItem { id: "smooth".into(), name: "Smooth".into() },
+                    library::PresetItem { id: "normal".into(), name: "Normal".into() },
+                ],
+            },
+            view: "all".into(),
+            show_value: "installed".into(),
+            search_text: String::new(),
+            selected_id: Some("steam:1001".into()),
+            hover_tile: None,
+            hover_nav: None,
+            hover_play: false,
+            hover_target: HoverTarget::None,
+            focus: FocusField::Grid,
+            advanced_open: false,
+            env_edit_text: String::new(),
+            env_edit_gid: None,
+            picks_open: false,
+            picks: Vec::new(),
+            picks_sub: String::new(),
+            grid_scroll: 0,
+            grid_max_scroll: 0,
+            panel_scroll: 0,
+            panel_max_scroll: 0,
+            list_sort_col: "none".into(),
+            list_sort_desc: false,
+            toast: None,
+            last_click_gid: None,
+            last_click_time: Instant::now() - Duration::from_secs(10),
+            sync_covers: true,
+            pending_demo: false,
+            force_theme: Some("dark".into()),
+            drag_grid_sb: None,
+            drag_panel_sb: None,
+            mid_rect: (0, 0, 0, 0),
+            panel_rect: (0, 0, 0, 0),
+            fps_rect: (0, 0, 0, 0),
+            visible_cache: Vec::new(),
+            visible_cols: 3,
+            pressed: None,
+            refresh_hz: Some(144),
+            launch_status: HashMap::new(),
+            launch_status_mtime: None,
+            ge_installed: true,
+            status_watch_until: None,
+        };
+        st.rebuild_visible();
+
+        let scale = 2.0f32;
+        let w = ((DEFAULT_W as f32) * scale).round() as u32;
+        let h = ((DEFAULT_H as f32) * scale).round() as u32;
+        let mut surf = ShmSurface::new_offscreen(w, h);
+        let mut covers = CoverLoader::new();
+        let hits = render_all(&mut surf, &mut text, &mut covers, &mut st, scale);
+
+        // 1. Topbar: AddGame, Settings, Refresh all on row 1 with clean spacing & zero overlap
+        let add_hit = hits.iter().find(|r| matches!(r.action, HitAction::AddGame(_, _))).unwrap();
+        let set_hit = hits.iter().find(|r| matches!(r.action, HitAction::OpenSettings)).unwrap();
+        let ref_hit = hits.iter().find(|r| matches!(r.action, HitAction::Refresh)).unwrap();
+        assert_eq!(add_hit.y, set_hit.y);
+        assert_eq!(set_hit.y, ref_hit.y);
+        assert!(add_hit.x + add_hit.w < set_hit.x);
+        assert!(set_hit.x + set_hit.w < ref_hit.x);
+        assert!(add_hit.w > text.measure_width("Add a game...", 12.0, scale, FontRole::UiRegular) + 70);
+
+        // 2. Active Smooth profile & all 3 profile cards rendered cleanly
+        let prof_hits: Vec<&HitRect> = hits.iter().filter(|r| matches!(r.action, HitAction::EasyProfile(_))).collect();
+        assert_eq!(prof_hits.len(), 3);
+        assert_eq!(prof_hits[1].h, 116);
+
+        // 3. Bottom utility buttons: all 5 on ONE balanced single row (zero orphan row 2!)
+        let util_hits: Vec<&HitRect> = hits
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.action,
+                    HitAction::ToolBtn(_) | HitAction::ChooseCoverBtn | HitAction::HideToggle | HitAction::UninstallBtn
+                )
+            })
+            .collect();
+        assert_eq!(util_hits.len(), 5);
+        for u in &util_hits[1..] {
+            assert_eq!(u.y, util_hits[0].y, "all 5 utility buttons must share one single balanced row");
+        }
+
+        // 4. Bottom-left footer buttons cleanly below all nav rows
+        let max_nav_bottom = hits
+            .iter()
+            .filter(|r| matches!(r.action, HitAction::NavItem(_)))
+            .map(|r| r.y + r.h)
+            .max()
+            .unwrap();
+        let conn_hit = hits.iter().find(|r| matches!(r.action, HitAction::ConnectSteamBtn)).unwrap();
+        let undo_hit = hits.iter().find(|r| matches!(r.action, HitAction::SteamUndoBtn)).unwrap();
+        assert!(undo_hit.y > max_nav_bottom);
+        assert_eq!(undo_hit.x, conn_hit.x);
+        assert_eq!(undo_hit.w, conn_hit.w);
+
+        // 5. Ambient radial glow check on Horizon Drop (sky-blue tile 3) and Sector IV (tile 4)
+        let tile_hits: Vec<&HitRect> = hits.iter().filter(|r| matches!(r.action, HitAction::GridTile(_))).collect();
+        assert_eq!(tile_hits.len(), 4);
+        let h_tile = tile_hits[2];
+        let px = surf.pixels();
+        // Sample inside the upper-center aura just outside the icon square (ambient glow must brighten blue channel)
+        let gx = h_tile.x + h_tile.w / 2;
+        let gy = h_tile.y + 42;
+        let off = ((gy as usize) * (w as usize) + gx as usize) * 4;
+        assert!(px[off] > 0x26, "expected ambient sky-blue glow in icon cover backdrop, got b={}", px[off]);
+
+        if let Ok(out_path) = env::var("NFUA_GAMES_PREVIEW_PNG") {
+            if !out_path.trim().is_empty() {
+                let p = std::path::PathBuf::from(out_path.trim());
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                surf.save_png(&p).expect("save preview png");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn i18n_uk_and_de_render_layout_no_overlap() {
+        let _locale_g = TEST_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_loc = i18n::current_locale();
+        struct LocaleReset(&'static str);
+        impl Drop for LocaleReset {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(self.0);
+            }
+        }
+        let _reset = LocaleReset(prev_loc);
+
+        let _ = i18n::set_active_locale("uk");
+        assert_eq!(i18n::tr(DISPLAY_NAME), "Бібліотека ігор");
+        assert_eq!(i18n::tr("What to play?"), "У що пограти?");
+        assert_eq!(tr_plan_item("Game Mode ON"), "Ігровий режим УВІМК.");
+        assert_eq!(tr_plan_item("157 FPS Cap"), "Обмеження FPS: 157");
+
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        text.set_mode(TextMode::HardPixel);
+
+        let dir = std::env::temp_dir().join(format!("nfua-games-i18n-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut g1 = Game::for_tests("steam", vec!["nfua-games".into()]);
+        g1.id = "steam:1001".into();
+        g1.appid = "1001".into();
+        g1.name = "Aether Realms".into();
+        g1.sort_name = "aether realms".into();
+        g1.folder = "/tmp/sample/aether".into();
+        g1.prefix = "/tmp/sample/pfx".into();
+        g1.compat = "proton".into();
+        g1.available = true;
+        g1.installed = true;
+        g1.arch = Some("32-bit".into());
+        g1.sandboxed = true;
+        g1.playtime = 640;
+
+        let mut profiles = HashMap::new();
+        let mut p1 = GameProfile::default();
+        enforce::apply_easy_profile(&mut p1, "smooth");
+        p1.hud = "minimal".into();
+        profiles.insert("steam:1001".to_string(), p1);
+
+        let mut pending_steam = HashSet::new();
+        pending_steam.insert("1001".to_string());
+
+        let mut st = AppState {
+            settings: Settings {
+                show: "all".into(),
+                steam_options_all: false,
+                steam_setup_asked: false,
+                ui_mode: "easy".into(),
+                theme: "dark".into(),
+                ..Default::default()
+            },
+            scan: LibraryScan {
+                games: vec![g1],
+                steam: library::SteamInfo {
+                    root: Some(dir.clone()),
+                    running: true,
+                    program_installed: true,
+                    ..Default::default()
+                },
+                counts: library::LibraryCounts::default(),
+                games_dir: dir.clone(),
+                scan_ms: 4,
+            },
+            profiles,
+            steam_records: HashMap::new(),
+            pending_steam,
+            links: LinksSnapshot {
+                has_gamemode: true,
+                has_presets: true,
+                has_overlay: true,
+                gamemode_on: true,
+                cpu_mode: Some("auto".into()),
+                hud: Some("custom".into()),
+                presets: vec![library::PresetItem {
+                    id: "smooth".into(),
+                    name: "Smooth".into(),
+                }],
+            },
+            view: "all".into(),
+            show_value: "all".into(),
+            search_text: String::new(),
+            selected_id: Some("steam:1001".into()),
+            hover_tile: None,
+            hover_nav: None,
+            hover_play: false,
+            hover_target: HoverTarget::None,
+            focus: FocusField::Grid,
+            advanced_open: true,
+            env_edit_text: String::new(),
+            env_edit_gid: None,
+            picks_open: true,
+            picks: vec![PickEntry {
+                id: "steam:1001".into(),
+                name: "Aether Realms".into(),
+                why: "Never played".into(),
+                installed: true,
+            }],
+            picks_sub: "1".into(),
+            grid_scroll: 0,
+            grid_max_scroll: 0,
+            panel_scroll: 0,
+            panel_max_scroll: 0,
+            list_sort_col: "name".into(),
+            list_sort_desc: false,
+            toast: Some(ToastState {
+                text: i18n::tr("Steam launch options restored.").into(),
+                warn: false,
+                until: Instant::now() + Duration::from_secs(10),
+            }),
+            last_click_gid: None,
+            last_click_time: Instant::now(),
+            sync_covers: true,
+            pending_demo: false,
+            force_theme: Some("dark".into()),
+            drag_grid_sb: None,
+            drag_panel_sb: None,
+            mid_rect: (0, 0, 0, 0),
+            panel_rect: (0, 0, 0, 0),
+            fps_rect: (0, 0, 0, 0),
+            visible_cache: Vec::new(),
+            visible_cols: 3,
+            pressed: None,
+            refresh_hz: Some(160),
+            launch_status: HashMap::new(),
+            launch_status_mtime: None,
+            ge_installed: true,
+            status_watch_until: None,
+        };
+        st.rebuild_visible();
+
+        let scale = 2.0f32;
+        for loc in ["uk", "de"] {
+            let _ = i18n::set_active_locale(loc);
+            for (lw, lh) in [(DEFAULT_W, DEFAULT_H), (MIN_W, MIN_H)] {
+                for layout in ["tiles", "list"] {
+                    st.settings.layout = layout.into();
+                    st.settings.ui_mode = if layout == "tiles" { "easy" } else { "advanced" }.into();
+                    let w = ((lw as f32) * scale).round() as u32;
+                    let h = ((lh as f32) * scale).round() as u32;
+                    let mut surf = ShmSurface::new_offscreen(w, h);
+                    let mut covers = CoverLoader::new();
+                    let hits = render_all(&mut surf, &mut text, &mut covers, &mut st, scale);
+                    let ref_hit = hits.iter().find(|r| matches!(r.action, HitAction::Refresh)).unwrap();
+                    assert!(
+                        ref_hit.x + ref_hit.w <= w as i32,
+                        "{loc} {lw}x{lh} {layout}: Refresh clipped at right ({} > {w})",
+                        ref_hit.x + ref_hit.w
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

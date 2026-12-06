@@ -8,6 +8,32 @@ pub const MIN_ZOOM: f32 = 0.25;
 /// Smallest zoom of Fit Width / Fit Page, so a page still fits a small window.
 pub const MIN_FIT_ZOOM: f32 = 0.05;
 pub const MAX_ZOOM: f32 = 4.0;
+/// Hard ceiling on hits returned by a single document search to avoid OOM/UI stalls.
+pub const MAX_MATCHES: usize = 10_000;
+/// Maximum characters retained in sanitized PDF titles / window labels.
+pub const MAX_TITLE_CHARS: usize = 256;
+
+/// Sanitize an untrusted PDF metadata label: remove C0/C1 control chars and Unicode bidi
+/// override / isolate marks, trim surrounding whitespace, and cap length in characters.
+pub fn sanitize_pdf_label(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        }
+        out.push(ch);
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
 /// Largest page raster ever requested (a portrait A4/Letter page at 400 % on a 200 % desktop fits).
 pub const MAX_RASTER_PX: f32 = 60_000_000.0;
 /// Neighbour pages above this size are not prefetched.
@@ -94,8 +120,7 @@ pub fn parse_pdfinfo(out: &str) -> Option<PdfInfo> {
             }
         } else if title.is_none() {
             if let Some(v) = line.strip_prefix("Title:") {
-                let clean: String = v.trim().chars().filter(|c| !c.is_control()).collect();
-                title = Some(clean);
+                title = Some(sanitize_pdf_label(v, MAX_TITLE_CHARS));
             }
         }
     }
@@ -180,7 +205,7 @@ pub fn parse_ppm_p6(data: &[u8]) -> Option<Pixmap> {
     let rgb_len = w.checked_mul(h)?.checked_mul(3)?;
     let rgb = data.get(pos + 1..)?.get(..rgb_len)?;
     let mut bgra = vec![255u8; rgb_len / 3 * 4];
-    for (d, s) in bgra.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
+    for (d, s) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(rgb.as_chunks::<3>().0.iter()) {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -196,7 +221,7 @@ pub fn parse_ppm_p6(data: &[u8]) -> Option<Pixmap> {
 /// Flip the lightness of every pixel and keep its hue (white paper turns black, red stays red).
 /// Applying it twice restores the original exactly, so cached pages toggle in place.
 pub fn invert_bgra(buf: &mut [u8]) {
-    for p in buf.chunks_exact_mut(4) {
+    for p in buf.as_chunks_mut::<4>().0 {
         let hi = i32::from(p[0].max(p[1]).max(p[2]));
         let lo = i32::from(p[0].min(p[1]).min(p[2]));
         let shift = 255 - hi - lo; // keeps every channel inside 0..=255
@@ -215,7 +240,7 @@ pub fn rotate_cw(pix: Pixmap, quarters: u8) -> Pixmap {
     let (w, h) = (pix.w as usize, pix.h as usize);
     let (dw, dh) = if quarters == 2 { (w, h) } else { (h, w) };
     let mut out = vec![255u8; pix.bgra.len()];
-    for (i, dst) in out.chunks_exact_mut(4).enumerate() {
+    for (i, dst) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (dx, dy) = (i % dw, i / dw);
         let (sx, sy) = match quarters {
             1 => (dy, h - 1 - dx),
@@ -404,20 +429,34 @@ pub fn parse_bbox_pages(out: &str) -> Vec<PageWords> {
     pages
 }
 
-/// Every occurrence of `query` (case-insensitive, any whitespace matches any whitespace).
-pub fn search_words(pages: &[PageWords], query: &str) -> Vec<Match> {
+/// Every occurrence of `query` (case-insensitive, any whitespace matches any whitespace),
+/// bounded by [`MAX_MATCHES`] and cancellable between/within pages. Returns `None` if cancelled.
+pub fn search_words_cancellable(
+    pages: &[PageWords],
+    query: &str,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<Vec<Match>> {
     let needle = fold_text(query);
     if needle.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let mut hits = Vec::new();
     for (i, page) in pages.iter().enumerate() {
+        if cancelled() {
+            return None;
+        }
         for (start, _) in page.text.match_indices(&needle) {
+            if hits.len() >= MAX_MATCHES {
+                return Some(hits);
+            }
+            if hits.len() % 256 == 0 && cancelled() {
+                return None;
+            }
             let end = start + needle.len();
-            let rects = page
-                .words
+            let first = page.words.partition_point(|(_, e, _)| *e <= start);
+            let rects = page.words[first..]
                 .iter()
-                .filter(|(s, e, _)| *s < end && *e > start)
+                .take_while(|(s, _, _)| *s < end)
                 .map(|(_, _, r)| *r)
                 .collect();
             hits.push(Match {
@@ -426,7 +465,13 @@ pub fn search_words(pages: &[PageWords], query: &str) -> Vec<Match> {
             });
         }
     }
-    hits
+    Some(hits)
+}
+
+/// Every occurrence of `query` (case-insensitive, any whitespace matches any whitespace), capped
+/// at [`MAX_MATCHES`].
+pub fn search_words(pages: &[PageWords], query: &str) -> Vec<Match> {
+    search_words_cancellable(pages, query, || false).unwrap_or_default()
 }
 
 /// Map a box in points on a `page_pt`-sized page into `0.0..=1.0` page fractions after the
@@ -547,5 +592,49 @@ impl PageCache {
 
     fn bytes(&self) -> usize {
         self.entries.iter().map(|e| e.pix.bgra.len()).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_title_sanitization_caps_len_and_strips_bidi_overrides() {
+        let evil = format!("Safe\u{202e}fdp.exe\u{202c}\u{2066}\x07Title {}", "A".repeat(400));
+        let clean = sanitize_pdf_label(&evil, MAX_TITLE_CHARS);
+        assert!(!clean.chars().any(|c| c.is_control()));
+        assert!(!clean.contains('\u{202e}'));
+        assert!(!clean.contains('\u{202c}'));
+        assert!(!clean.contains('\u{2066}'));
+        assert_eq!(clean.chars().count(), MAX_TITLE_CHARS);
+
+        let dump = format!(
+            "Title:          \u{202e}evil.exe\u{202c} {}\nPages:          2\nPage size:      612 x 792 pts\n",
+            "B".repeat(300)
+        );
+        let info = parse_pdfinfo(&dump).unwrap();
+        assert_eq!(info.title.chars().count(), MAX_TITLE_CHARS);
+        assert!(!info.title.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn test_search_words_caps_matches_uses_partition_point_and_cancels() {
+        let mut pw = PageWords::default();
+        for n in 0..10_200 {
+            pw.push("hit", [n as f32, 0.0, n as f32 + 1.0, 10.0]);
+        }
+        let pages = [pw];
+        let hits = search_words(&pages, "hit");
+        assert_eq!(hits.len(), MAX_MATCHES);
+        assert_eq!(hits[0].rects, vec![[0.0, 0.0, 1.0, 10.0]]);
+        assert_eq!(hits[99].rects, vec![[99.0, 0.0, 100.0, 10.0]]);
+
+        let mut checks = 0usize;
+        let aborted = search_words_cancellable(&pages, "hit", || {
+            checks += 1;
+            checks > 2
+        });
+        assert!(aborted.is_none());
     }
 }

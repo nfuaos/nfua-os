@@ -1,10 +1,18 @@
 //! Text document buffer, cursor & selection model, multi-level undo/redo with typing
-//! coalescing, word boundaries, find/replace, atomic file I/O, and Super User Mode syntax tokens.
+//! coalescing, word boundaries, find/replace, atomic file I/O, and JSON formatting.
 
-use std::fs;
-use std::io::Write;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::syntax::{self, SyntaxLang};
+
+pub const MAX_DOC_BYTES: u64 = 128 * 1024 * 1024;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Pos {
@@ -245,16 +253,6 @@ struct UndoRecord {
     when: Instant,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokenKind {
-    Keyword,
-    String,
-    Comment,
-    Number,
-    TypeName,
-    Macro,
-}
-
 #[derive(Debug, Clone)]
 pub struct Document {
     pub lines: Vec<String>,
@@ -319,7 +317,7 @@ impl Document {
     }
 
     pub fn load_file(path: &Path, default_eol: Eol) -> Result<Self, String> {
-        let raw = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let raw = read_regular_capped(path, MAX_DOC_BYTES)?;
         Ok(Self::from_bytes(&raw, Some(path.to_path_buf()), default_eol))
     }
 
@@ -369,13 +367,17 @@ impl Document {
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .unwrap_or("Untitled")
-            .to_string()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| nfua_common_rs::i18n::tr("Untitled").to_string())
     }
 
     pub fn window_title(&self) -> String {
         let star = if self.is_modified() { "*" } else { "" };
-        format!("{star}{} - Notepad", self.title_name())
+        format!(
+            "{star}{} - {}",
+            self.title_name(),
+            nfua_common_rs::i18n::tr("Notepad")
+        )
     }
 
     pub fn is_modified(&self) -> bool {
@@ -456,9 +458,9 @@ impl Document {
         let mut out = String::new();
         let first = &self.lines[a.line];
         out.push_str(&first[char_to_byte(first, a.col)..]);
-        for l in (a.line + 1)..b.line {
+        for line in &self.lines[(a.line + 1)..b.line] {
             out.push('\n');
-            out.push_str(&self.lines[l]);
+            out.push_str(line);
         }
         out.push('\n');
         let last = &self.lines[b.line];
@@ -973,42 +975,36 @@ impl Document {
         }
     }
 
+    pub fn detected_lang(&self) -> SyntaxLang {
+        SyntaxLang::detect(self.path.as_deref(), self.lines.first().map(String::as_str))
+    }
+
+    pub fn is_explicit_code_file(&self) -> bool {
+        SyntaxLang::is_explicit_code_file(
+            self.path.as_deref(),
+            self.lines.first().map(String::as_str),
+        )
+    }
+
     pub fn detected_lang_name(&self) -> &'static str {
-        let ext = self
-            .path
-            .as_ref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        match ext.as_str() {
-            "rs" => "Rust",
-            "py" => "Python",
-            "c" | "h" => "C",
-            "cpp" | "cc" | "cxx" | "hpp" => "C++",
-            "js" | "mjs" | "jsx" => "JavaScript",
-            "ts" | "tsx" => "TypeScript",
-            "json" => "JSON",
-            "toml" | "ini" | "cfg" | "conf" => "INI",
-            "sh" | "bash" | "zsh" => "Shell",
-            "md" | "markdown" => "Markdown",
-            "xml" | "html" | "htm" | "svg" => "XML/HTML",
-            "yaml" | "yml" => "YAML",
-            _ => {
-                if let Some(first) = self.lines.first() {
-                    if first.starts_with("#!/") && first.contains("python") {
-                        return "Python";
-                    }
-                    if first.starts_with("#!/") {
-                        return "Shell";
-                    }
-                    if first.starts_with("# ") {
-                        return "Markdown";
-                    }
-                }
-                "Plain Text"
-            }
+        self.detected_lang().display_name()
+    }
+
+    /// Pretty-print document as 2-space indented JSON (undoable). Leaves buffer intact on parse error.
+    pub fn format_json_in_place(&mut self) -> Result<bool, String> {
+        let raw = self.lines.join("\n");
+        let pretty = syntax::format_json(&raw)
+            .map_err(|e| format!("Invalid JSON (Ln {}, Col {}): {}", e.line, e.column, e.message))?;
+        if pretty == raw {
+            return Ok(false);
         }
+        let prev_cur = self.cur;
+        let end = self.doc_end();
+        self.break_typing();
+        self.replace_range(Pos::new(0, 0), end, &pretty, TypingKind::Other);
+        self.break_typing();
+        self.set_cursor(prev_cur, false);
+        Ok(true)
     }
 }
 
@@ -1235,12 +1231,13 @@ fn encode_table(text: &str, table: &[u16; 128]) -> Vec<u8> {
 
 fn decode_utf16(bytes: &[u8], le: bool) -> String {
     let u16s: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>().0
+        .iter()
         .map(|c| {
             if le {
-                u16::from_le_bytes([c[0], c[1]])
+                u16::from_le_bytes(*c)
             } else {
-                u16::from_be_bytes([c[0], c[1]])
+                u16::from_be_bytes(*c)
             }
         })
         .collect();
@@ -1249,11 +1246,11 @@ fn decode_utf16(bytes: &[u8], le: bool) -> String {
 
 fn decode_utf32(bytes: &[u8], le: bool) -> String {
     let mut out = String::with_capacity(bytes.len() / 4);
-    for c in bytes.chunks_exact(4) {
+    for c in bytes.as_chunks::<4>().0 {
         let cp = if le {
-            u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+            u32::from_le_bytes(*c)
         } else {
-            u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+            u32::from_be_bytes(*c)
         };
         out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
     }
@@ -1262,11 +1259,11 @@ fn decode_utf32(bytes: &[u8], le: bool) -> String {
 
 fn utf32_strict_ok(bytes: &[u8], le: bool) -> bool {
     let n = bytes.len().min(65536) & !3;
-    for c in bytes[..n].chunks_exact(4) {
+    for c in bytes[..n].as_chunks::<4>().0 {
         let cp = if le {
-            u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+            u32::from_le_bytes(*c)
         } else {
-            u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+            u32::from_be_bytes(*c)
         };
         if char::from_u32(cp).is_none() {
             return false;
@@ -1282,7 +1279,7 @@ fn utf16_guess_nobom(sample: &[u8]) -> Option<Encoding> {
     }
     let mut even_nul = 0usize;
     let mut odd_nul = 0usize;
-    for c in sample[..n * 2].chunks_exact(2) {
+    for c in sample[..n * 2].as_chunks::<2>().0 {
         if c[0] == 0 {
             even_nul += 1;
         }
@@ -1435,13 +1432,13 @@ pub fn detect_encoding(raw: &[u8]) -> Encoding {
     }
     // Check UTF-32 BOMs BEFORE UTF-16 LE BOM because FF FE 00 00 starts with FF FE!
     if raw.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
-        && raw.len() % 4 == 0
+        && raw.len().is_multiple_of(4)
         && utf32_strict_ok(&raw[4..], true)
     {
         return Encoding::Utf32Le;
     }
     if raw.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
-        && raw.len() % 4 == 0
+        && raw.len().is_multiple_of(4)
         && utf32_strict_ok(&raw[4..], false)
     {
         return Encoding::Utf32Be;
@@ -1641,19 +1638,124 @@ fn split_lines_detect_eol(text: &str, default_eol: Eol) -> (Vec<String>, Eol, bo
     (lines, eol, kinds > 1)
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
+pub(crate) fn read_regular_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if meta.len() > cap {
+        return Err(format!(
+            "{}: file exceeds {} MiB limit",
+            path.display(),
+            cap / (1024 * 1024)
+        ));
+    }
+    let fd = f.as_raw_fd();
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, fl & !libc::O_NONBLOCK);
+        }
+    }
+    let mut raw = Vec::with_capacity(meta.len().min(cap) as usize);
+    f.take(cap + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() as u64 > cap {
+        return Err(format!(
+            "{}: file exceeds {} MiB limit",
+            path.display(),
+            cap / (1024 * 1024)
+        ));
+    }
+    Ok(raw)
+}
+
+pub(crate) struct TempGuard(pub(crate) Option<PathBuf>);
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+pub(crate) fn random_u64() -> u64 {
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let mut buf = [0u8; 8];
+        if f.read_exact(&mut buf).is_ok() {
+            return u64::from_ne_bytes(buf);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    nanos ^ ((std::process::id() as u64) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+pub(crate) fn create_unique_temp(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> Result<(PathBuf, fs::File), String> {
     let pid = std::process::id();
-    let tmp = parent.join(format!(".{fname}.{pid}.nptmp"));
-    let mut f = fs::File::create(&tmp).map_err(|e| format!("create temp: {e}"))?;
+    let clean_stem: String = stem
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '\0'))
+        .take(48)
+        .collect();
+    let base = if clean_stem.is_empty() { "doc" } else { &clean_stem };
+    for _ in 0..64 {
+        let name = format!(".{base}.{pid}.{:016x}.{ext}", random_u64());
+        let tmp = dir.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp: {e}")),
+        }
+    }
+    Err("create temp: failed to allocate unique filename".to_string())
+}
+
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
+    // Capture original regular-file permissions so saving ~/.ssh/* never widens 0600 -> 0664.
+    let orig_mode = fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.permissions().mode() & 0o7777);
+
+    let (tmp, mut f) = create_unique_temp(parent, fname, "nptmp")?;
+    let mut guard = TempGuard(Some(tmp.clone()));
     f.write_all(data).map_err(|e| format!("write: {e}"))?;
     f.sync_all().map_err(|e| format!("fsync: {e}"))?;
+    if let Some(mode) = orig_mode {
+        f.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("preserve permissions: {e}"))?;
+    }
     drop(f);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename: {e}")
-    })
+    fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))?;
+    guard.0 = None;
+    Ok(())
 }
 
 pub fn current_time_date() -> String {
@@ -1671,108 +1773,4 @@ pub fn current_time_date() -> String {
             tm.tm_year + 1900
         )
     }
-}
-
-/// Lightweight single-line syntax tokenizer for Super User Mode (`View > Super User Mode`).
-pub fn tokenize_line(line: &str, lang: &str) -> Vec<(usize, usize, TokenKind)> {
-    let mut spans = Vec::new();
-    let chars: Vec<char> = line.chars().collect();
-    let n = chars.len();
-    if n == 0 || lang == "Plain Text" {
-        return spans;
-    }
-
-    let hash_comment = matches!(lang, "Python" | "Shell" | "INI" | "YAML");
-    let slash_comment = matches!(lang, "Rust" | "C" | "C++" | "JavaScript" | "TypeScript");
-
-    if lang == "Markdown" && chars.first() == Some(&'#') {
-        spans.push((0, n, TokenKind::Keyword));
-        return spans;
-    }
-
-    let keywords: &[&str] = match lang {
-        "Rust" => &[
-            "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "for", "while", "loop",
-            "if", "else", "match", "return", "use", "mod", "const", "static", "true", "false",
-            "self", "Self", "as", "in", "where", "async", "await", "unsafe",
-        ],
-        "Python" => &[
-            "def", "class", "import", "from", "as", "if", "elif", "else", "for", "while", "return",
-            "yield", "try", "except", "finally", "with", "True", "False", "None", "and", "or",
-            "not", "in", "is", "lambda", "pass", "break", "continue",
-        ],
-        "C" | "C++" => &[
-            "int", "char", "void", "bool", "float", "double", "const", "static", "struct", "class",
-            "return", "if", "else", "for", "while", "switch", "case", "break", "continue",
-            "include", "define", "true", "false", "nullptr",
-        ],
-        "JavaScript" | "TypeScript" => &[
-            "function", "const", "let", "var", "return", "if", "else", "for", "while", "class",
-            "import", "export", "from", "true", "false", "null", "undefined", "async", "await",
-        ],
-        "Shell" => &[
-            "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "case",
-            "esac", "function", "local", "export", "return", "exit",
-        ],
-        "JSON" => &["true", "false", "null"],
-        _ => &[],
-    };
-
-    let mut i = 0usize;
-    while i < n {
-        let ch = chars[i];
-        if hash_comment && ch == '#' {
-            spans.push((i, n, TokenKind::Comment));
-            break;
-        }
-        if slash_comment && ch == '/' && i + 1 < n && chars[i + 1] == '/' {
-            spans.push((i, n, TokenKind::Comment));
-            break;
-        }
-        if ch == '"' || ch == '\'' {
-            let start = i;
-            let q = ch;
-            i += 1;
-            while i < n {
-                if chars[i] == '\\' && i + 1 < n {
-                    i += 2;
-                    continue;
-                }
-                if chars[i] == q {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            spans.push((start, i, TokenKind::String));
-            continue;
-        }
-        if ch.is_ascii_digit() {
-            let start = i;
-            while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '.' || chars[i] == '_')
-            {
-                i += 1;
-            }
-            spans.push((start, i, TokenKind::Number));
-            continue;
-        }
-        if ch.is_alphabetic() || ch == '_' {
-            let start = i;
-            while i < n && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            if keywords.contains(&word.as_str()) {
-                spans.push((start, i, TokenKind::Keyword));
-            } else if i < n && chars[i] == '!' {
-                spans.push((start, i + 1, TokenKind::Macro));
-                i += 1;
-            } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                spans.push((start, i, TokenKind::TypeName));
-            }
-            continue;
-        }
-        i += 1;
-    }
-    spans
 }

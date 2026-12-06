@@ -10,14 +10,16 @@
 //!     (crisp 8-bit greyscale AA + slight hinting, 1:1 with GTK/Qt).
 //! - Always shapes and lays out in physical device pixels (`phys_px = (logical_px * scale).round()`),
 //!   returning integer physical advances and hinted line widths so 200% HiDPI kerning stays exact.
-//! - Fixed-cap LRU glyph cache (512 entries) flushed cleanly on DPI or font-mode changes.
+//! - Fixed-cap Clock/LRU glyph cache (2048 entries) keyed by `(face_idx, glyph_id, phys_px, mode)`
+//!   with zero-copy `Arc<[u8]>` glyph alpha storage so switching `TextMode` preserves cached bitmaps.
 
 use crate::config;
 use crate::paths;
 use crate::theme::{self, FontSmoothing};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 // Verified FreeType x86_64 Linux ABI offsets & constants
 const FT_FACE_GLYPH_OFFSET: usize = 152;
@@ -41,7 +43,7 @@ const FT_PIXEL_MODE_MONO: u8 = 1;
 const FT_PIXEL_MODE_GRAY: u8 = 2;
 
 const FC_MATCH_PATTERN: libc::c_int = 0;
-const GLYPH_CACHE_CAP: usize = 512;
+const GLYPH_CACHE_CAP: usize = 2048;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -90,7 +92,23 @@ pub struct RasterGlyph {
     pub top: i32,
     pub advance_phys: i32,
     /// Alpha mask (`width * height` bytes). In `HardPixel` mode every byte is strictly `0` or `255`.
-    pub alpha: Vec<u8>,
+    pub alpha: Arc<[u8]>,
+}
+
+#[derive(Debug, Clone)]
+struct CacheSlot {
+    key: CacheKey,
+    glyph: RasterGlyph,
+    used: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ShapedChar {
+    ch: char,
+    face_idx: usize,
+    glyph_id: u32,
+    x_phys: i32,
+    raster: RasterGlyph,
 }
 
 #[derive(Debug, Clone)]
@@ -157,25 +175,39 @@ impl FcLib {
                 return None;
             }
             macro_rules! sym {
-                ($name:literal) => {{
+                ($name:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $name.as_ptr());
                     if p.is_null() {
                         libc::dlclose(h);
                         return None;
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut libc::c_void, $ty>(p)
                 }};
             }
             Some(Self {
                 handle: h,
-                init_load: sym!(c"FcInitLoadConfigAndFonts"),
-                name_parse: sym!(c"FcNameParse"),
-                config_sub: sym!(c"FcConfigSubstitute"),
-                default_sub: sym!(c"FcDefaultSubstitute"),
-                font_match: sym!(c"FcFontMatch"),
-                pattern_get_str: sym!(c"FcPatternGetString"),
-                pattern_destroy: sym!(c"FcPatternDestroy"),
-                config_destroy: sym!(c"FcConfigDestroy"),
+                init_load: sym!(c"FcInitLoadConfigAndFonts", unsafe extern "C" fn() -> *mut libc::c_void),
+                name_parse: sym!(c"FcNameParse", unsafe extern "C" fn(*const u8) -> *mut libc::c_void),
+                config_sub: sym!(
+                    c"FcConfigSubstitute",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, libc::c_int) -> libc::c_int
+                ),
+                default_sub: sym!(c"FcDefaultSubstitute", unsafe extern "C" fn(*mut libc::c_void)),
+                font_match: sym!(
+                    c"FcFontMatch",
+                    unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void, *mut libc::c_int) -> *mut libc::c_void
+                ),
+                pattern_get_str: sym!(
+                    c"FcPatternGetString",
+                    unsafe extern "C" fn(
+                        *const libc::c_void,
+                        *const libc::c_char,
+                        libc::c_int,
+                        *mut *const libc::c_char,
+                    ) -> libc::c_int
+                ),
+                pattern_destroy: sym!(c"FcPatternDestroy", unsafe extern "C" fn(*mut libc::c_void)),
+                config_destroy: sym!(c"FcConfigDestroy", unsafe extern "C" fn(*mut libc::c_void)),
             })
         }
     }
@@ -544,17 +576,19 @@ impl FtLib {
                 return None;
             }
             macro_rules! sym {
-                ($name:literal) => {{
+                ($name:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $name.as_ptr());
                     if p.is_null() {
                         libc::dlclose(h);
                         return None;
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut libc::c_void, $ty>(p)
                 }};
             }
-            let init_ft: unsafe extern "C" fn(*mut *mut libc::c_void) -> libc::c_int =
-                sym!(c"FT_Init_FreeType");
+            let init_ft = sym!(
+                c"FT_Init_FreeType",
+                unsafe extern "C" fn(*mut *mut libc::c_void) -> libc::c_int
+            );
             let mut library: *mut libc::c_void = std::ptr::null_mut();
             if init_ft(&mut library) != 0 || library.is_null() {
                 libc::dlclose(h);
@@ -563,13 +597,33 @@ impl FtLib {
             Some(Self {
                 handle: h,
                 library,
-                new_face: sym!(c"FT_New_Face"),
-                done_face: sym!(c"FT_Done_Face"),
-                done_ft: sym!(c"FT_Done_FreeType"),
-                set_pixel_sizes: sym!(c"FT_Set_Pixel_Sizes"),
-                get_char_index: sym!(c"FT_Get_Char_Index"),
-                load_glyph: sym!(c"FT_Load_Glyph"),
-                render_glyph: sym!(c"FT_Render_Glyph"),
+                new_face: sym!(
+                    c"FT_New_Face",
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        *const libc::c_char,
+                        libc::c_long,
+                        *mut *mut libc::c_void,
+                    ) -> libc::c_int
+                ),
+                done_face: sym!(c"FT_Done_Face", unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int),
+                done_ft: sym!(c"FT_Done_FreeType", unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int),
+                set_pixel_sizes: sym!(
+                    c"FT_Set_Pixel_Sizes",
+                    unsafe extern "C" fn(*mut libc::c_void, u32, u32) -> libc::c_int
+                ),
+                get_char_index: sym!(
+                    c"FT_Get_Char_Index",
+                    unsafe extern "C" fn(*mut libc::c_void, libc::c_ulong) -> u32
+                ),
+                load_glyph: sym!(
+                    c"FT_Load_Glyph",
+                    unsafe extern "C" fn(*mut libc::c_void, u32, i32) -> libc::c_int
+                ),
+                render_glyph: sym!(
+                    c"FT_Render_Glyph",
+                    unsafe extern "C" fn(*mut libc::c_void, u32) -> libc::c_int
+                ),
             })
         }
     }
@@ -603,8 +657,9 @@ pub struct TextEngine {
     override_ui_family: Option<String>,
     roles_sig: Option<crate::config::FileSig>,
     mode: TextMode,
-    cache: HashMap<CacheKey, RasterGlyph>,
-    lru: VecDeque<CacheKey>,
+    cache: HashMap<CacheKey, usize>,
+    slots: Vec<CacheSlot>,
+    clock_hand: usize,
 }
 
 impl TextEngine {
@@ -661,7 +716,8 @@ impl TextEngine {
             roles_sig,
             mode,
             cache: HashMap::with_capacity(GLYPH_CACHE_CAP),
-            lru: VecDeque::with_capacity(GLYPH_CACHE_CAP),
+            slots: Vec::with_capacity(GLYPH_CACHE_CAP),
+            clock_hand: 0,
         })
     }
 
@@ -669,16 +725,13 @@ impl TextEngine {
         self.mode
     }
 
-    /// Update rendering mode (flushing cache if changed).
+    /// Update rendering mode (`mode` is part of [`CacheKey`], so switching preserves cached glyphs).
     pub fn set_mode(&mut self, mode: TextMode) {
-        if self.mode != mode {
-            self.mode = mode;
-            self.flush_cache();
-        }
+        self.mode = mode;
     }
 
-    /// Re-read `~/.config/nfua/shell/fonts.json` and `font-roles.json`, reloading faces or
-    /// flushing the glyph cache if smoothing or configured system font families changed.
+    /// Re-read `~/.config/nfua/shell/fonts.json` and `font-roles.json`, reloading faces if
+    /// configured system font families changed.
     pub fn reload_smoothing(&mut self) {
         let cur_roles = crate::config::signature(&paths::shell_file("font-roles.json"));
         if cur_roles != self.roles_sig {
@@ -691,10 +744,11 @@ impl TextEngine {
         self.set_mode(TextMode::from(theme::font_smoothing()));
     }
 
-    /// Drop all cached glyph bitmaps (call on DPI/scale or `fonts.json` change).
+    /// Drop all cached glyph bitmaps (call on DPI/scale or font face change).
     pub fn flush_cache(&mut self) {
         self.cache.clear();
-        self.lru.clear();
+        self.slots.clear();
+        self.clock_hand = 0;
     }
 
     pub fn cache_len(&self) -> usize {
@@ -822,8 +876,9 @@ impl TextEngine {
             phys_px,
             mode: self.mode,
         };
-        if let Some(hit) = self.cache.get(&key) {
-            return hit.clone();
+        if let Some(&idx) = self.cache.get(&key) {
+            self.slots[idx].used = true;
+            return self.slots[idx].glyph.clone();
         }
 
         self.ensure_face_size(face_idx, phys_px);
@@ -844,7 +899,7 @@ impl TextEngine {
                     left: 0,
                     top: 0,
                     advance_phys: (phys_px / 2) as i32,
-                    alpha: Vec::new(),
+                    alpha: Arc::from([]),
                 }
             } else {
                 let slot_ptr = *(face_ptr.cast::<u8>().add(FT_FACE_GLYPH_OFFSET).cast::<*mut u8>());
@@ -895,18 +950,37 @@ impl TextEngine {
                     left,
                     top,
                     advance_phys,
-                    alpha,
+                    alpha: Arc::<[u8]>::from(alpha),
                 }
             }
         };
 
-        if self.cache.len() >= GLYPH_CACHE_CAP {
-            if let Some(evict) = self.lru.pop_front() {
-                self.cache.remove(&evict);
+        if self.slots.len() < GLYPH_CACHE_CAP {
+            let idx = self.slots.len();
+            self.slots.push(CacheSlot {
+                key,
+                glyph: glyph.clone(),
+                used: true,
+            });
+            self.cache.insert(key, idx);
+        } else {
+            loop {
+                if !self.slots[self.clock_hand].used {
+                    let old_key = self.slots[self.clock_hand].key;
+                    self.cache.remove(&old_key);
+                    self.slots[self.clock_hand] = CacheSlot {
+                        key,
+                        glyph: glyph.clone(),
+                        used: true,
+                    };
+                    self.cache.insert(key, self.clock_hand);
+                    self.clock_hand = (self.clock_hand + 1) % self.slots.len();
+                    break;
+                }
+                self.slots[self.clock_hand].used = false;
+                self.clock_hand = (self.clock_hand + 1) % self.slots.len();
             }
         }
-        self.lru.push_back(key);
-        self.cache.insert(key, glyph.clone());
         glyph
     }
 
@@ -922,20 +996,19 @@ impl TextEngine {
         self.layout_line(text, logical_px, scale, role).width_phys
     }
 
-    /// Layout a single line of text in physical device pixels (`phys_px = (logical_px * scale).round()`).
-    pub fn layout_line(
+    fn shape_line_chars(
         &mut self,
         text: &str,
         logical_px: f32,
         scale: f32,
         role: FontRole,
-    ) -> TextLayout {
+    ) -> (u32, f32, i32, i32, i32, i32, Vec<ShapedChar>) {
         let scale = scale.max(0.5);
         let phys_px = (logical_px * scale).round().max(1.0) as u32;
         let primary = self.role_face_idx(role);
         let (ascent_phys, descent_phys, line_height_phys) = self.face_metrics(primary, phys_px);
 
-        let mut glyphs = Vec::with_capacity(text.chars().count());
+        let mut chars = Vec::with_capacity(text.chars().count());
         let mut pen_x: i32 = 0;
         let mut max_right: i32 = 0;
 
@@ -946,23 +1019,55 @@ impl TextEngine {
             let ink_right = x_phys + rg.left + rg.width as i32;
             let adv_right = x_phys + rg.advance_phys;
             max_right = max_right.max(ink_right).max(adv_right);
-
-            glyphs.push(LayoutGlyph {
+            pen_x += rg.advance_phys;
+            chars.push(ShapedChar {
                 ch,
                 face_idx,
                 glyph_id,
                 x_phys,
-                x_logical: x_phys as f32 / scale,
-                advance_phys: rg.advance_phys,
-                left_phys: rg.left,
-                top_phys: rg.top,
-                width_phys: rg.width,
-                height_phys: rg.height,
+                raster: rg,
             });
-            pen_x += rg.advance_phys;
         }
 
         let width_phys = max_right.max(pen_x).max(0);
+        (
+            phys_px,
+            scale,
+            ascent_phys,
+            descent_phys,
+            line_height_phys,
+            width_phys,
+            chars,
+        )
+    }
+
+    /// Layout a single line of text in physical device pixels (`phys_px = (logical_px * scale).round()`).
+    pub fn layout_line(
+        &mut self,
+        text: &str,
+        logical_px: f32,
+        scale: f32,
+        role: FontRole,
+    ) -> TextLayout {
+        let (phys_px, scale, ascent_phys, descent_phys, line_height_phys, width_phys, chars) =
+            self.shape_line_chars(text, logical_px, scale, role);
+
+        let glyphs = chars
+            .into_iter()
+            .map(|sc| LayoutGlyph {
+                ch: sc.ch,
+                face_idx: sc.face_idx,
+                glyph_id: sc.glyph_id,
+                x_phys: sc.x_phys,
+                x_logical: sc.x_phys as f32 / scale,
+                advance_phys: sc.raster.advance_phys,
+                left_phys: sc.raster.left,
+                top_phys: sc.raster.top,
+                width_phys: sc.raster.width,
+                height_phys: sc.raster.height,
+            })
+            .collect();
+
         TextLayout {
             glyphs,
             phys_px,
@@ -1033,16 +1138,16 @@ impl TextEngine {
         role: FontRole,
         color_rgb: (u8, u8, u8),
     ) -> i32 {
-        let layout = self.layout_line(text, logical_px, scale, role);
+        let (_, _, _, _, _, width_phys, chars) = self.shape_line_chars(text, logical_px, scale, role);
         let (cr, cg, cb) = color_rgb;
         let max_x = clip_max_x.min(buf_w as i32);
 
-        for g in &layout.glyphs {
-            let rg = self.rasterize_cached(g.face_idx, g.glyph_id, layout.phys_px);
+        for sc in chars {
+            let rg = &sc.raster;
             if rg.width == 0 || rg.height == 0 {
                 continue;
             }
-            let gx0 = origin_x + g.x_phys + rg.left;
+            let gx0 = origin_x + sc.x_phys + rg.left;
             let gy0 = baseline_y - rg.top;
 
             for row in 0..rg.height as i32 {
@@ -1080,7 +1185,7 @@ impl TextEngine {
                 }
             }
         }
-        layout.width_phys
+        width_phys
     }
 }
 
@@ -1110,7 +1215,7 @@ mod tests {
         let mut total_ink = 0usize;
         for g in &layout.glyphs {
             let rg = eng.rasterize_cached(g.face_idx, g.glyph_id, layout.phys_px);
-            for &a in &rg.alpha {
+            for &a in rg.alpha.iter() {
                 assert!(
                     a == 0 || a == 255,
                     "HardPixel mode must emit strictly 0 or 255 alpha, got {a} on '{}'",
@@ -1132,7 +1237,7 @@ mod tests {
         let mut levels = HashSet::new();
         for g in &layout.glyphs {
             let rg = eng.rasterize_cached(g.face_idx, g.glyph_id, layout.phys_px);
-            for &a in &rg.alpha {
+            for &a in rg.alpha.iter() {
                 levels.insert(a);
             }
         }
@@ -1254,5 +1359,30 @@ mod tests {
                 mp.display()
             );
         }
+    }
+
+    #[test]
+    fn test_mode_switch_preserves_cache_and_arc_alpha_is_shared() {
+        let mut eng = TextEngine::new(None).expect("libfreetype + libfontconfig available");
+        eng.set_mode(TextMode::HardPixel);
+        let l1 = eng.layout_line("ABC", 12.0, 2.0, FontRole::UiRegular);
+        let n_hard = eng.cache_len();
+        assert!(n_hard >= 3);
+
+        // Switching mode does NOT flush cached HardPixel bitmaps; Smooth adds its own keys.
+        eng.set_mode(TextMode::Smooth);
+        assert_eq!(eng.cache_len(), n_hard);
+        let l2 = eng.layout_line("ABC", 12.0, 2.0, FontRole::UiRegular);
+        assert!(eng.cache_len() >= n_hard * 2);
+
+        // Arc<[u8]> shares the underlying allocation on repeated lookups.
+        let g_a = eng.rasterize_cached(l2.glyphs[0].face_idx, l2.glyphs[0].glyph_id, l2.phys_px);
+        let g_b = eng.rasterize_cached(l2.glyphs[0].face_idx, l2.glyphs[0].glyph_id, l2.phys_px);
+        assert!(Arc::ptr_eq(&g_a.alpha, &g_b.alpha));
+
+        eng.set_mode(TextMode::HardPixel);
+        let g_hard = eng.rasterize_cached(l1.glyphs[0].face_idx, l1.glyphs[0].glyph_id, l1.phys_px);
+        assert!(g_hard.alpha.iter().all(|&a| a == 0 || a == 255));
+        assert_eq!(GLYPH_CACHE_CAP, 2048);
     }
 }

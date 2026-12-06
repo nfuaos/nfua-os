@@ -509,7 +509,7 @@ impl CpuDraft {
     }
 
     /// Start Custom from what the current preset shows.
-    fn to_custom(&mut self, c: &CpuClockInfo) {
+    fn switch_to_custom(&mut self, c: &CpuClockInfo) {
         if self.mode != CpuMode::Custom {
             let (floor, cap, gov, epp, turbo) = self.resolve(c);
             *self = CpuDraft { mode: CpuMode::Custom, floor, cap, governor: gov, epp, turbo, persist: self.persist };
@@ -517,13 +517,13 @@ impl CpuDraft {
     }
 
     pub fn set_floor(&mut self, c: &CpuClockInfo, v: u32) {
-        self.to_custom(c);
+        self.switch_to_custom(c);
         self.floor = v.clamp(c.hw_min_mhz, c.hw_max_mhz.max(c.hw_min_mhz));
         self.cap = self.cap.max(self.floor);
     }
 
     pub fn set_cap(&mut self, c: &CpuClockInfo, v: u32) {
-        self.to_custom(c);
+        self.switch_to_custom(c);
         self.cap = v.clamp(c.hw_min_mhz, c.hw_max_mhz.max(c.hw_min_mhz));
         self.floor = self.floor.min(self.cap);
     }
@@ -539,18 +539,18 @@ impl CpuDraft {
     }
 
     pub fn set_governor(&mut self, c: &CpuClockInfo, g: &str) {
-        self.to_custom(c);
+        self.switch_to_custom(c);
         self.governor = g.to_string();
     }
 
     pub fn set_epp(&mut self, c: &CpuClockInfo, e: &str) {
-        self.to_custom(c);
+        self.switch_to_custom(c);
         self.epp = e.to_string();
     }
 
     pub fn toggle_turbo(&mut self, c: &CpuClockInfo) {
         let on = self.resolve(c).4;
-        self.to_custom(c);
+        self.switch_to_custom(c);
         self.turbo = !on;
     }
 

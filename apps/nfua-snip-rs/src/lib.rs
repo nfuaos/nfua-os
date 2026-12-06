@@ -25,6 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
@@ -57,6 +58,8 @@ const DRAG_MIN_LOGICAL: f32 = 4.0;
 const GRAB_RETRY_ATTEMPTS: usize = 5;
 const GRAB_RETRY_STEP_MS: u64 = 10;
 const GRAB_BG_RETRY_MS: u64 = 30;
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const OVERLAY_TIMEOUT: Duration = Duration::from_secs(120);
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -108,6 +111,30 @@ fn config_path() -> PathBuf {
     paths::xdg_base(XdgKind::Config)
         .join("snip")
         .join("settings.json")
+}
+
+fn lock_poll_due(last_poll: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    last_poll.is_none_or(|t| now.saturating_duration_since(t) >= interval)
+}
+
+fn overlay_timed_out(opened_at: Option<Instant>, now: Instant, max_age: Duration) -> bool {
+    opened_at.is_some_and(|at| now.saturating_duration_since(at) >= max_age)
+}
+
+fn absolutize_output_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--output FILE is needed".into());
+    }
+    if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err("--output FILE contains invalid control characters".into());
+    }
+    let expanded = expand_tilde(raw);
+    if expanded.is_absolute() {
+        return Ok(expanded);
+    }
+    std::path::absolute(&expanded)
+        .map_err(|e| format!("cannot resolve output path {raw:?}: {e}"))
 }
 
 fn session_locked() -> bool {
@@ -415,7 +442,7 @@ impl OverlayKeycodes {
         }
     }
 
-    fn from_keycode(&self, kc: u8) -> Option<OverlayKey> {
+    fn resolve_keycode(&self, kc: u8) -> Option<OverlayKey> {
         let m = Some(kc);
         if m == self.esc {
             Some(OverlayKey::Esc)
@@ -729,8 +756,10 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
         theme::theme_file(),
         theme::fonts_file(),
         config_path(),
+        i18n::locale_file(),
     ])
     .ok();
+    let mut active_locale = i18n::active_locale();
 
     let mut apps_theme = theme::current_theme().mode(ThemeTarget::Apps);
     let mut text_mode = match theme::font_smoothing() {
@@ -746,6 +775,8 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
 
     // Overlay state (all 4K frame memory dropped immediately on close!)
     let mut overlay_open = false;
+    let mut overlay_opened_at: Option<Instant> = None;
+    let mut lock_poll_at: Option<Instant> = None;
     let mut overlay_mode = OverlayMode::Region;
     let mut overlay_started = false;
     let mut overlay_open_in_paint = false;
@@ -806,6 +837,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                 let _ = conn.sync();
                 overlay_open = false;
             }
+            overlay_opened_at = None;
             drag_btn = None;
             dragged = false;
             overlay_started = false;
@@ -842,6 +874,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
             countdown_shoot_at = None;
             countdown_last_sec = secs;
             countdown_req = Some(req);
+            lock_poll_at = Some(Instant::now());
             let (cw, ch, lh) = draw::countdown_dims(&mut text_engine, scale);
             ov_surface.ensure_size(&conn, cw, ch);
             draw::render_countdown(&mut ov_surface, &mut text_engine, secs, scale);
@@ -949,6 +982,9 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                     );
                     let _ = conn.map_window(ov_win);
                     overlay_open = true;
+                    let now_open = Instant::now();
+                    overlay_opened_at = Some(now_open);
+                    lock_poll_at = Some(now_open);
                     let _ = ov_surface.present(&conn, ov_win, ov_gc, depth);
 
                     let cross_cur = cursors.cursor_id(&conn, CursorKind::Crosshair);
@@ -1011,7 +1047,12 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         Some(p)
                     }
                     Err(e) => {
-                        show_toast!(format!("Could not save screenshot: {e}"), 3500);
+                        let msg = if i18n::current_locale() == "en" {
+                            format!("Could not save screenshot: {e}")
+                        } else {
+                            format!("{}: {e}", i18n::tr("Saving failed"))
+                        };
+                        show_toast!(msg, 3500);
                         None
                     }
                 };
@@ -1070,11 +1111,16 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                     let saved = match capture::write_new_snip_file(&dir, prefix, &png_bytes) {
                         Ok(p) => {
                             last_saved = Some(p.to_string_lossy().into_owned());
-                            show_toast!("Saved & copied".into(), 1800);
+                            show_toast!(i18n::tr("Saved & copied").to_string(), 1800);
                             Some(p)
                         }
                         Err(e) => {
-                            show_toast!(format!("Could not save screenshot: {e}"), 3500);
+                            let msg = if i18n::current_locale() == "en" {
+                                format!("Could not save screenshot: {e}")
+                            } else {
+                                format!("{}: {e}", i18n::tr("Saving failed"))
+                            };
+                            show_toast!(msg, 3500);
                             None
                         }
                     };
@@ -1351,7 +1397,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                 }
                 Event::KeyPress(kp) => {
                     if kp.event == ov_win && overlay_open {
-                        if let Some(ok) = okc.from_keycode(kp.detail) {
+                        if let Some(ok) = okc.resolve_keycode(kp.detail) {
                             if !key_seen.contains(&ok) {
                                 key_seen.insert(ok);
                                 handle_overlay_key(
@@ -1365,6 +1411,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                                     scale,
                                     &settings,
                                     &mut overlay_open,
+                                    &mut overlay_opened_at,
                                     &mut overlay_mode,
                                     &mut overlay_started,
                                     &mut overlay_open_in_paint,
@@ -1444,12 +1491,12 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                                 }
                             }
                         }
-                    } else if pinned_wins.iter().any(|p| p.win == kp.event) {
-                        if phys_keys.is_keycode(kp.detail, XK_ESCAPE) {
-                            if let Some(idx) = pinned_wins.iter().position(|p| p.win == kp.event) {
-                                let pw = pinned_wins.remove(idx);
-                                pw.destroy(&conn);
-                            }
+                    } else if pinned_wins.iter().any(|p| p.win == kp.event)
+                        && phys_keys.is_keycode(kp.detail, XK_ESCAPE)
+                    {
+                        if let Some(idx) = pinned_wins.iter().position(|p| p.win == kp.event) {
+                            let pw = pinned_wins.remove(idx);
+                            pw.destroy(&conn);
                         }
                     }
                 }
@@ -1591,10 +1638,8 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         }
                     } else if let Some(idx) = pinned_wins.iter().position(|p| p.win == bp.event) {
                         let should_close = pinned_wins[idx].handle_button_press(
-                            bp.event_x as i32,
-                            bp.event_y as i32,
-                            bp.root_x as i32,
-                            bp.root_y as i32,
+                            (bp.event_x as i32, bp.event_y as i32),
+                            (bp.root_x as i32, bp.root_y as i32),
                             bp.detail,
                             bp.time,
                             &conn,
@@ -1649,7 +1694,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                                     ReleaseAction::PickColor(txt) => {
                                         close_overlay!();
                                         clipboard.set_text(&conn, clip_win, txt.clone());
-                                        show_toast!(format!("Copied {txt}"), 1600);
+                                        show_toast!(format!("{} {txt}", i18n::tr("Copied")), 1600);
                                         if !daemon_mode {
                                             instance_lock.take();
                                             standalone_delivered_at = Some(Instant::now());
@@ -1822,7 +1867,12 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                     OcrOutcome::Text(txt) => {
                         let n = txt.chars().count();
                         clipboard.set_text(&conn, clip_win, txt);
-                        show_toast!(format!("Text copied ({n} characters)"), 1600);
+                        let msg = if i18n::current_locale() == "en" {
+                            format!("Text copied ({n} characters)")
+                        } else {
+                            format!("{}: {n}", i18n::tr("Copied"))
+                        };
+                        show_toast!(msg, 1600);
                         if !daemon_mode {
                             instance_lock.take();
                             standalone_delivered_at = Some(Instant::now());
@@ -1830,7 +1880,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         }
                     }
                     OcrOutcome::NoText => {
-                        show_toast!("No text found".into(), 1600);
+                        show_toast!(i18n::tr("No text found").to_string(), 1600);
                         if ocr_quit_on_empty {
                             instance_lock.take();
                             standalone_clip_lost = true;
@@ -1838,7 +1888,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                     }
                     OcrOutcome::MissingTesseract => {
                         show_toast!(
-                            "Text recognition needs tesseract (not installed)".into(),
+                            i18n::tr("Text recognition needs tesseract (not installed)").to_string(),
                             2500
                         );
                         if ocr_quit_on_empty {
@@ -1847,14 +1897,14 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         }
                     }
                     OcrOutcome::TimedOut => {
-                        show_toast!("Text recognition timed out".into(), 1600);
+                        show_toast!(i18n::tr("Text recognition timed out").to_string(), 1600);
                         if ocr_quit_on_empty {
                             instance_lock.take();
                             standalone_clip_lost = true;
                         }
                     }
                     OcrOutcome::Failed(_) => {
-                        show_toast!("Text recognition failed".into(), 1600);
+                        show_toast!(i18n::tr("Text recognition failed").to_string(), 1600);
                         if ocr_quit_on_empty {
                             instance_lock.take();
                             standalone_clip_lost = true;
@@ -1864,7 +1914,34 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
             }
         }
 
-        // 5. Countdown timer & 150ms post-hide shoot delay (R12-safe!)
+        // 5. Security guard: poll lockwatch every 200 ms while overlay or countdown is active
+        //    and close/cancel immediately on session lock (+ 120s overlay safety timeout).
+        let lock_guard_active =
+            overlay_open || countdown_until.is_some() || countdown_shoot_at.is_some();
+        if lock_guard_active {
+            let now = Instant::now();
+            if lock_poll_due(lock_poll_at, now, LOCK_POLL_INTERVAL) {
+                lock_poll_at = Some(now);
+                if session_locked() {
+                    countdown_until = None;
+                    countdown_shoot_at = None;
+                    countdown_req = None;
+                    if !overlay_open {
+                        let _ = conn.unmap_window(ov_win);
+                        let _ = conn.sync();
+                        ov_surface.release(&conn);
+                    }
+                    close_overlay!();
+                }
+            }
+            if overlay_open && overlay_timed_out(overlay_opened_at, Instant::now(), OVERLAY_TIMEOUT) {
+                close_overlay!();
+            }
+        } else {
+            lock_poll_at = None;
+        }
+
+        // 5b. Countdown timer & 150ms post-hide shoot delay (R12-safe!)
         // When the timer expires (or countdown pill is clicked early), immediately capture
         // the full screen via MIT-SHM, save PNG to save_dir, push image/png to CLIPBOARD,
         // and show "Saved & copied" toast — never reopening the region overlay!
@@ -1950,6 +2027,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             scale,
                             &settings,
                             &mut overlay_open,
+                            &mut overlay_opened_at,
                             &mut overlay_mode,
                             &mut overlay_started,
                             &mut overlay_open_in_paint,
@@ -2090,7 +2168,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                                     ReleaseAction::PickColor(txt) => {
                                         close_overlay!();
                                         clipboard.set_text(&conn, clip_win, txt.clone());
-                                        show_toast!(format!("Copied {txt}"), 1600);
+                                        show_toast!(format!("{} {txt}", i18n::tr("Copied")), 1600);
                                         if !daemon_mode {
                                             instance_lock.take();
                                             standalone_delivered_at = Some(Instant::now());
@@ -2240,12 +2318,20 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             .to_string(),
                         )
                     }
-                    "full" if parts.len() == 4 => {
+                    "full" => {
+                        let full_parts: Vec<&str> = trimmed.splitn(4, ' ').collect();
+                        if full_parts.len() != 4 {
+                            return Some("ERR unknown command".into());
+                        }
                         if session_locked() {
                             return Some("ERR locked".into());
                         }
-                        let at_a = if parts[1] == "-" { None } else { Some(parts[1]) };
-                        let mon_a = if parts[2] == "-" { None } else { Some(parts[2]) };
+                        let out_p = Path::new(full_parts[3].trim());
+                        if full_parts[3].trim().is_empty() || !out_p.is_absolute() {
+                            return Some("ERR output path must be absolute".into());
+                        }
+                        let at_a = if full_parts[1] == "-" { None } else { Some(full_parts[1]) };
+                        let mon_a = if full_parts[2] == "-" { None } else { Some(full_parts[2]) };
                         let q = setting_i64(&settings, "png_quality", 80);
                         match capture::do_full_shot(
                             &conn,
@@ -2255,7 +2341,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             shm_ok,
                             at_a,
                             mon_a,
-                            Path::new(parts[3]),
+                            out_p,
                             q,
                         ) {
                             Ok(p) => Some(format!("ok {}", p.to_string_lossy())),
@@ -2353,7 +2439,8 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         }
                         let ms = parts[1].parse::<u64>().unwrap_or(200).clamp(50, 60_000);
                         close_overlay!();
-                        countdown_until = Some(Instant::now() + Duration::from_millis(ms));
+                        let now_delay = Instant::now();
+                        countdown_until = Some(now_delay + Duration::from_millis(ms));
                         countdown_shoot_at = None;
                         countdown_last_sec = (ms / 1000).max(1);
                         countdown_req = Some(SnipRequest {
@@ -2362,6 +2449,7 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                             force_bar: None,
                             ready_file: None,
                         });
+                        lock_poll_at = Some(now_delay);
                         Some("ok".into())
                     }
                     "cancel" => {
@@ -2399,10 +2487,15 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
             settings = keys.effective(&config::read(&config_path()));
         }
 
-        // 8. Live config / theme.json / fonts.json updates via inotify
+        // 8. Live config / theme.json / fonts.json / locale.json updates via inotify
         if let Some(ref mut w) = watcher {
             if !w.drain_changes().is_empty() {
                 settings = keys.effective(&config::read(&config_path()));
+                let new_locale = i18n::reload_active_locale();
+                let locale_changed = new_locale != active_locale;
+                if locale_changed {
+                    active_locale = new_locale;
+                }
                 let new_theme = theme::current_theme().mode(ThemeTarget::Apps);
                 if new_theme != apps_theme {
                     apps_theme = new_theme;
@@ -2413,6 +2506,17 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
                         b.mode = apps_theme;
                         b.render(&mut text_engine);
                         let _ = b.surface.present(&conn, b.win, b.gc, b.depth);
+                    }
+                }
+                if locale_changed {
+                    if let Some(ref mut ed) = editor_win {
+                        ed.refresh_locale(&conn, &mut text_engine);
+                    }
+                    if let Some(ref mut b) = post_bar {
+                        b.refresh_locale(&conn, &mut text_engine);
+                    }
+                    if overlay_open {
+                        need_full_repaint = true;
                     }
                 }
                 let new_mode = match theme::font_smoothing() {
@@ -2515,10 +2619,19 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
         } else {
             None
         };
+        let lock_deadline = (overlay_open || countdown_until.is_some() || countdown_shoot_at.is_some())
+            .then(|| lock_poll_at.map_or_else(Instant::now, |t| t + LOCK_POLL_INTERVAL));
+        let overlay_deadline = if overlay_open {
+            overlay_opened_at.map(|at| at + OVERLAY_TIMEOUT)
+        } else {
+            None
+        };
         let timeout_ms = poll_timeout_ms(
             Instant::now(),
             tick,
             &[
+                lock_deadline,
+                overlay_deadline,
                 countdown_shoot_at,
                 toast_win.as_ref().map(|t| t.expires_at),
                 post_bar.as_ref().and_then(|b| b.expires_at),
@@ -2547,6 +2660,17 @@ fn run_host(daemon_mode: bool, initial_req: Option<SnipRequest>) -> i32 {
             .into_iter()
             .filter(|p| p.fd >= 0)
             .collect();
+        if let Some(ref srv) = server {
+            for cfd in srv.client_fds() {
+                if cfd >= 0 {
+                    active_fds.push(libc::pollfd {
+                        fd: cfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                }
+            }
+        }
         unsafe {
             libc::poll(
                 active_fds.as_mut_ptr(),
@@ -2597,6 +2721,7 @@ fn handle_overlay_key(
     scale: f32,
     settings: &Map<String, Value>,
     overlay_open: &mut bool,
+    overlay_opened_at: &mut Option<Instant>,
     overlay_mode: &mut OverlayMode,
     overlay_started: &mut bool,
     overlay_open_in_paint: &mut bool,
@@ -2634,6 +2759,7 @@ fn handle_overlay_key(
                 let _ = conn.sync();
                 *overlay_open = false;
             }
+            *overlay_opened_at = None;
             *drag_btn = None;
             *dragged = false;
             *overlay_started = false;
@@ -2688,7 +2814,7 @@ fn handle_overlay_key(
             *overlay_force_bar = Some(!cur);
             *need_full_repaint = true;
         }
-        OverlayKey::K3 | OverlayKey::K5 | OverlayKey::K9 | OverlayKey::K0 => {
+            OverlayKey::K3 | OverlayKey::K5 | OverlayKey::K9 | OverlayKey::K0 => {
             let secs = match k {
                 OverlayKey::K3 => 3u64,
                 OverlayKey::K5 => 5u64,
@@ -2700,6 +2826,7 @@ fn handle_overlay_key(
                 let _ = conn.sync();
                 *overlay_open = false;
             }
+            *overlay_opened_at = None;
             *drag_btn = None;
             *dragged = false;
             *overlay_started = false;
@@ -3178,7 +3305,7 @@ fn parse_full_args(args: &[String]) -> Result<(Option<String>, Option<String>, P
     let mut flat: Vec<String> = Vec::new();
     for a in args {
         if let Some((k, v)) = a.split_once('=') {
-            if matches!(k, "--at" | "--monitor" | "--output") {
+            if matches!(k, "--at" | "--monitor" | "--output" | "-o") {
                 flat.push(k.to_string());
                 flat.push(v.to_string());
                 continue;
@@ -3213,7 +3340,7 @@ fn parse_full_args(args: &[String]) -> Result<(Option<String>, Option<String>, P
             }
             "--output" | "-o" => {
                 let v = flat.get(i + 1).ok_or("--output needs a value")?;
-                out_arg = Some(expand_tilde(v));
+                out_arg = Some(absolutize_output_path(v)?);
                 i += 2;
             }
             other => return Err(format!("unknown option {other:?}")),
@@ -3227,10 +3354,12 @@ fn parse_full_args(args: &[String]) -> Result<(Option<String>, Option<String>, P
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     let keys = key_table();
     let sock = socket_path();
@@ -3430,7 +3559,7 @@ mod tests {
     #[test]
     fn test_encode_bgra_png_roundtrip() {
         let mut bgra = vec![0u8; 4 * 4 * 4];
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px[0] = 0x10; // B
             px[1] = 0x20; // G
             px[2] = 0x30; // R
@@ -3661,5 +3790,80 @@ mod tests {
         );
         assert!(busy_status_fields(r#"{"overlay_open":false}"#).is_empty());
         assert!(busy_status_fields("not json").is_empty());
+    }
+
+    #[test]
+    fn test_i18n_uk_snip_labels() {
+        let prev = i18n::active_locale();
+        let _ = i18n::set_active_locale("uk");
+        let snip = i18n::tr("Snip");
+        let undo = i18n::tr("Undo");
+        let save = i18n::tr("Save");
+        let pin = i18n::tr("Pin on screen");
+        let bar = i18n::tr(" [Bar: ON]");
+        let _ = i18n::set_active_locale(&prev);
+        assert_eq!(snip, "Фрагмент");
+        assert_eq!(undo, "Скасувати");
+        assert_eq!(save, "Зберегти");
+        assert_eq!(pin, "Закріпити на екрані");
+        assert_eq!(bar, " [Панель: УВІМК.]");
+    }
+
+    #[test]
+    fn test_laser34_snip_security_guards() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Relative -o paths are absolutized against cwd
+        let a = vec!["--full".into(), "-o".into(), "rel_shot.png".into()];
+        let (_, _, out) = parse_full_args(&a).unwrap();
+        assert!(out.is_absolute(), "relative -o must be absolutized: {out:?}");
+        assert!(out.ends_with("rel_shot.png"));
+
+        let a_eq = vec!["--full".into(), "-o=eq_shot.png".into()];
+        let (_, _, out_eq) = parse_full_args(&a_eq).unwrap();
+        assert!(out_eq.is_absolute());
+        assert!(out_eq.ends_with("eq_shot.png"));
+
+        // Empty or control chars in -o rejected
+        assert!(absolutize_output_path("").is_err());
+        assert!(absolutize_output_path("/tmp/bad\n.png").is_err());
+
+        // 2. Editor resize dims capped safely (prevents huge ConfigureNotify SHM OOM)
+        assert_eq!(editor::clamp_editor_dims(0, 100, 3840, 2160), None);
+        assert_eq!(editor::clamp_editor_dims(65535, 65535, 3840, 2160), Some((3840, 2160)));
+        assert_eq!(editor::clamp_editor_dims(1200, 800, 3840, 2160), Some((1200, 800)));
+
+        // 3. Safe 0600 file creation, no clobber, and u32::MAX filename counter doesn't hang
+        let dir = env::temp_dir().join(format!("nfua-snip-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let atomic_p = dir.join("atomic.png");
+        capture::write_atomic_bytes(&atomic_p, b"pngdata").unwrap();
+        let mode_a = fs::metadata(&atomic_p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_a, 0o600);
+
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        unsafe { libc::localtime_r(&secs, &mut tm); }
+        let day = format!("{:04}{:02}{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+        let max_sentinel = dir.join(format!("Snip_{day}_000000_{}.png", u32::MAX));
+        fs::write(&max_sentinel, b"max").unwrap();
+        let saved = capture::write_new_snip_file(&dir, "Snip", b"png2").unwrap();
+        let mode_s = fs::metadata(&saved).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_s, 0o600);
+        assert_ne!(saved, max_sentinel);
+
+        // 4. Lockwatch poll + 120s overlay timeout helpers
+        let base = Instant::now();
+        assert!(lock_poll_due(None, base, LOCK_POLL_INTERVAL));
+        assert!(!lock_poll_due(Some(base), base + Duration::from_millis(199), LOCK_POLL_INTERVAL));
+        assert!(lock_poll_due(Some(base), base + Duration::from_millis(200), LOCK_POLL_INTERVAL));
+        assert!(!overlay_timed_out(Some(base), base + Duration::from_secs(119), OVERLAY_TIMEOUT));
+        assert!(overlay_timed_out(Some(base), base + Duration::from_secs(120), OVERLAY_TIMEOUT));
+
+        // 5. Invalid OCR lang flag rejected
+        assert_eq!(capture::resolve_ocr_langs("-badflag"), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 pub const APP_NAME: &str = "eventviewer";
 pub const SERVER_APP: &str = "nfua-eventviewer";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LaunchOpts {
     pub start_log: Option<String>,
     pub levels: Vec<u8>,
@@ -23,21 +23,6 @@ pub struct LaunchOpts {
     pub standalone: bool,
     pub shot_path: Option<PathBuf>,
     pub theme_override: Option<String>,
-}
-
-impl Default for LaunchOpts {
-    fn default() -> Self {
-        Self {
-            start_log: None,
-            levels: Vec::new(),
-            since_usec: None,
-            embed_into: None,
-            embed_top: None,
-            standalone: false,
-            shot_path: None,
-            theme_override: None,
-        }
-    }
 }
 
 pub fn watcher_config_path() -> PathBuf {

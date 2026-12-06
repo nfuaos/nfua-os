@@ -5,6 +5,7 @@
 //! disconnect warning), VPN/WireGuard cards, `Network & Internet settings` link, and Wi-Fi /
 //! Airplane mode quick tiles onto an offscreen MIT-SHM surface at any HiDPI scale (100–200%).
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN, XK_RIGHT, XK_UP,
@@ -550,20 +551,20 @@ impl FlyoutView {
                     }
                 }
                 let word = if up {
-                    if state.internet() { "Connected" } else { "No internet" }
+                    if state.internet() { i18n::tr("Connected") } else { i18n::tr("No internet") }
                 } else {
                     match d.state {
-                        crate::state::DeviceState::Connecting => "Connecting",
-                        crate::state::DeviceState::Disconnecting => "Disconnecting",
-                        _ => "Not connected",
+                        crate::state::DeviceState::Connecting => i18n::tr("Connecting"),
+                        crate::state::DeviceState::Disconnecting => i18n::tr("Disconnecting"),
+                        _ => i18n::tr("Not connected"),
                     }
                 };
                 let title = if d.connection.is_empty() {
-                    format!("Ethernet ({})", d.iface)
+                    format!("{} ({})", i18n::tr("Ethernet"), d.iface)
                 } else {
                     d.connection.clone()
                 };
-                let sub = format!("Ethernet — {word}");
+                let sub = format!("{} — {word}", i18n::tr("Ethernet"));
                 let icon = if up {
                     if state.internet() {
                         NetIcon::Wired
@@ -597,7 +598,7 @@ impl FlyoutView {
                         ey += s(12);
                         let (r_yes, r_no) = self.draw_two_buttons(
                             surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
-                            "Disconnect anyway", "Cancel",
+                            i18n::tr("Disconnect anyway"), i18n::tr("Cancel"),
                         );
                         self.hits.push(HitRegion { rect: r_yes, target: HitTarget::ConfirmYes });
                         self.hits.push(HitRegion { rect: r_no, target: HitTarget::ConfirmNo });
@@ -606,9 +607,9 @@ impl FlyoutView {
                     } else if !d.state.is_busy() {
                         ey += s(12);
                         let (lbl, name, target) = if up {
-                            ("Disconnect", "disconnect", HitTarget::RowDisconnect(rid.clone()))
+                            (i18n::tr("Disconnect"), "disconnect", HitTarget::RowDisconnect(rid.clone()))
                         } else {
-                            ("Connect", "connect", HitTarget::RowConnect(rid.clone()))
+                            (i18n::tr("Connect"), "connect", HitTarget::RowConnect(rid.clone()))
                         };
                         let br = self.draw_single_button(surf, text, &pal, content_right - pad_x, ey, btn_h, scale, lbl);
                         self.hits.push(HitRegion { rect: br, target });
@@ -678,16 +679,23 @@ impl FlyoutView {
                         }
                     }
 
-                    let mut sub = if ap.active {
-                        if state.internet() { "Connected" } else { "No internet" }.to_string()
+                    let sub = if ap.active {
+                        if ap.secure {
+                            if state.internet() {
+                                i18n::tr("Connected, secured").to_string()
+                            } else {
+                                i18n::tr("No internet, secured").to_string()
+                            }
+                        } else if state.internet() {
+                            i18n::tr("Connected").to_string()
+                        } else {
+                            i18n::tr("No internet").to_string()
+                        }
                     } else if ap.secure {
-                        "Secured".to_string()
+                        i18n::tr("Secured").to_string()
                     } else {
-                        "Open".to_string()
+                        i18n::tr("Open").to_string()
                     };
-                    if ap.active && ap.secure {
-                        sub.push_str(", secured");
-                    }
                     let icon = NetIcon::Wifi {
                         bars: flyout_bars(ap.signal),
                         locked: ap.secure,
@@ -719,7 +727,7 @@ impl FlyoutView {
                             ey += s(12);
                             let (r_yes, r_no) = self.draw_two_buttons(
                                 surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
-                                "Disconnect anyway", "Cancel",
+                                i18n::tr("Disconnect anyway"), i18n::tr("Cancel"),
                             );
                             self.hits.push(HitRegion { rect: r_yes, target: HitTarget::ConfirmYes });
                             self.hits.push(HitRegion { rect: r_no, target: HitTarget::ConfirmNo });
@@ -750,7 +758,7 @@ impl FlyoutView {
                             let ty = ey + (eh - dim_lh) / 2 + dim_asc;
                             if self.password.is_empty() {
                                 let ph_txt = text.elide_right(
-                                    "Enter the network security key",
+                                    i18n::tr("Enter the network security key"),
                                     (text_max_x - text_x).max(s(20)),
                                     12.0,
                                     scale,
@@ -791,7 +799,7 @@ impl FlyoutView {
                             ey += eh + s(12);
                             let (r_next, r_can) = self.draw_two_buttons(
                                 surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
-                                "Next", "Cancel",
+                                i18n::tr("Next"), i18n::tr("Cancel"),
                             );
                             self.hits.push(HitRegion {
                                 rect: r_next,
@@ -807,14 +815,14 @@ impl FlyoutView {
                             let cb_x = border + pad_x + icon_sz + icon_gap;
                             let cb_y = ey + (s(18) - cb_sz) / 2;
                             let checked = if ap.known { ap.autoconnect } else { self.pending_autoconnect };
-                            draw_checkbox(surf, cb_x, cb_y, cb_sz, checked, true, pal.accent, pal.light);
+                            draw_checkbox(surf, (cb_x, cb_y), cb_sz, checked, true, pal.accent, pal.light);
                             let lbl_x = cb_x + cb_sz + s(8);
                             surf.draw_text(
                                 text,
                                 lbl_x,
                                 ey + (s(18) - dim_lh) / 2 + dim_asc,
                                 content_right - pad_x,
-                                "Connect automatically",
+                                i18n::tr("Connect automatically"),
                                 12.0,
                                 scale,
                                 FontRole::UiRegular,
@@ -834,7 +842,7 @@ impl FlyoutView {
                             ey += s(18) + s(12);
 
                             // Action buttons: Connect/Disconnect (+ Forget if known)
-                            let primary_lbl = if ap.active { "Disconnect" } else { "Connect" };
+                            let primary_lbl = if ap.active { i18n::tr("Disconnect") } else { i18n::tr("Connect") };
                             let primary_name = if ap.active { "disconnect" } else { "connect" };
                             let primary_target = if ap.active {
                                 HitTarget::RowDisconnect(rid.clone())
@@ -844,7 +852,7 @@ impl FlyoutView {
                             if ap.known {
                                 let (r_pri, r_fgt) = self.draw_two_buttons(
                                     surf, text, &pal, content_right - pad_x, ey, btn_h, scale,
-                                    primary_lbl, "Forget",
+                                    primary_lbl, i18n::tr("Forget"),
                                 );
                                 self.hits.push(HitRegion { rect: r_pri, target: primary_target });
                                 self.hits.push(HitRegion {
@@ -893,13 +901,13 @@ impl FlyoutView {
 
         if !drew_rows {
             let empty_msg = if !state.ok {
-                "No information from NetworkManager"
+                i18n::tr("No information from NetworkManager")
             } else if state.wifi_hw && !state.wifi_on {
-                "Wi-Fi is turned off"
+                i18n::tr("Wi-Fi is turned off")
             } else if !state.wifi_hw {
-                "Ethernet cable unplugged"
+                i18n::tr("Ethernet cable unplugged")
             } else {
-                "No networks found"
+                i18n::tr("No networks found")
             };
             surf.draw_text(
                 text,
@@ -971,7 +979,7 @@ impl FlyoutView {
                 cy += s(12);
                 let (r_yes, r_no) = self.draw_two_buttons(
                     surf, text, &pal, pw - border - pad_x, cy, btn_h, scale,
-                    "Disconnect anyway", "Cancel",
+                    i18n::tr("Disconnect anyway"), i18n::tr("Cancel"),
                 );
                 self.hits.push(HitRegion { rect: r_yes, target: HitTarget::ConfirmYes });
                 self.hits.push(HitRegion { rect: r_no, target: HitTarget::ConfirmNo });
@@ -1004,7 +1012,7 @@ impl FlyoutView {
                     pal.light,
                 );
 
-                let btn_lbl = if v.active { "Disconnect" } else { "Connect" };
+                let btn_lbl = if v.active { i18n::tr("Disconnect") } else { i18n::tr("Connect") };
                 let blw = text.measure_width(btn_lbl, 12.0, scale, FontRole::UiRegular);
                 let bw = blw + s(24);
                 let bh = s(26);
@@ -1032,11 +1040,11 @@ impl FlyoutView {
                 let max_tw = (bx - s(8) - tx).max(s(40));
                 let kind_lbl = if v.kind == "wireguard" { "WireGuard" } else { "VPN" };
                 let sub = if v.state == "activating" {
-                    "Connecting...".to_string()
+                    i18n::tr("Connecting...").to_string()
                 } else if v.state == "deactivating" {
-                    "Disconnecting...".to_string()
+                    i18n::tr("Disconnecting...").to_string()
                 } else if v.active {
-                    format!("{kind_lbl} — Connected")
+                    format!("{kind_lbl} — {}", i18n::tr("Connected"))
                 } else {
                     kind_lbl.to_string()
                 };
@@ -1089,14 +1097,14 @@ impl FlyoutView {
                 border + pad_x,
                 fy + pad_y + link_asc,
                 pw - border - pad_x,
-                "Network & Internet settings",
+                i18n::tr("Network & Internet settings"),
                 13.3,
                 scale,
                 FontRole::UiRegular,
                 lcol,
             );
             let sub_txt = text.elide_right(
-                "Change settings, such as making a connection metered.",
+                i18n::tr("Change settings, such as making a connection metered."),
                 pw - border * 2 - pad_x * 2,
                 12.0,
                 scale,
@@ -1124,8 +1132,11 @@ impl FlyoutView {
         // --- 7. Wi-Fi & Airplane mode Quick Tiles ---
         if state.wifi_hw {
             let tm = s(4);
-            let air_w = text.measure_width("Airplane mode", 11.5, scale, FontRole::UiRegular) + s(18);
-            let tile_w = s(86).max(air_w);
+            let wifi_lbl = i18n::tr("Wi-Fi");
+            let air_lbl = i18n::tr("Airplane mode");
+            let air_w = text.measure_width(air_lbl, 11.5, scale, FontRole::UiRegular) + s(18);
+            let wifi_w = text.measure_width(wifi_lbl, 11.5, scale, FontRole::UiRegular) + s(18);
+            let tile_w = s(86).max(air_w).max(wifi_w);
             let tile_h = s(64);
             let ty = fy + tm;
 
@@ -1138,7 +1149,7 @@ impl FlyoutView {
                 &pal,
                 wifi_rect,
                 NetIcon::Wifi { bars: 4, locked: false, warn: false },
-                "Wi-Fi",
+                wifi_lbl,
                 state.wifi_on,
                 scale,
             );
@@ -1148,7 +1159,7 @@ impl FlyoutView {
                 &pal,
                 air_rect,
                 NetIcon::Airplane,
-                "Airplane mode",
+                air_lbl,
                 state.airplane,
                 scale,
             );
@@ -1336,7 +1347,7 @@ impl FlyoutView {
         let blpx = 12.0;
         let bw = [BTN_FIRST, BTN_AGAIN, BTN_RUNNING]
             .iter()
-            .map(|l| text.measure_width(l, blpx, scale, FontRole::UiBold))
+            .map(|l| text.measure_width(i18n::tr(l), blpx, scale, FontRole::UiBold))
             .max()
             .unwrap_or(0)
             + s(20);
@@ -1347,7 +1358,14 @@ impl FlyoutView {
         surf.fill_rect(ix, hy + (hh - link_sq) / 2, link_sq, link_sq, sq_col);
         let (hasc, hdesc, _) = text.line_metrics(12.5, scale, FontRole::UiBold);
         let lx = ix + link_sq + s(8);
-        let link_txt = text.elide_right(&card.link, brect.x - s(8) - lx, 12.5, scale, FontRole::UiBold);
+        let disp_link = if card.link == "No default route" {
+            i18n::tr("No default route").to_string()
+        } else if card.link == "Ethernet" {
+            i18n::tr("Ethernet").to_string()
+        } else {
+            card.link.clone()
+        };
+        let link_txt = text.elide_right(&disp_link, brect.x - s(8) - lx, 12.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             lx,
@@ -1374,7 +1392,8 @@ impl FlyoutView {
         };
         surf.fill_rect(brect.x, brect.y, brect.w, brect.h, bbg);
         surf.stroke_rect(brect.x, brect.y, brect.w, brect.h, one, bbd);
-        let btw = text.measure_width(card.button, blpx, scale, FontRole::UiBold);
+        let btn_tr = i18n::tr(card.button);
+        let btw = text.measure_width(btn_tr, blpx, scale, FontRole::UiBold);
         let (basc, bdesc, _) = text.line_metrics(blpx, scale, FontRole::UiBold);
         let off = if down { one } else { 0 };
         surf.draw_text(
@@ -1382,7 +1401,7 @@ impl FlyoutView {
             brect.x + (brect.w - btw) / 2,
             brect.y + (brect.h - basc - bdesc) / 2 + basc + off,
             brect.x + brect.w - s(2),
-            card.button,
+            btn_tr,
             blpx,
             scale,
             FontRole::UiBold,
@@ -1398,7 +1417,7 @@ impl FlyoutView {
         let (dasc, ddesc, _) = text.line_metrics(blab, scale, FontRole::UiBold);
         let (btxt, bcol) = match &card.summary {
             Some((t, tier)) => (t.as_str(), tier_col(Some(*tier))),
-            None => ("Jitter \u{2026} \u{b7} probing", pal.dim),
+            None => (i18n::tr("Jitter … · probing"), pal.dim),
         };
         let btw = text.measure_width(btxt, blab, scale, FontRole::UiBold).min(iw - s(12));
         surf.fill_rect(ix, by, btw + s(14), bdh, pal.bg);
@@ -1414,7 +1433,7 @@ impl FlyoutView {
             FontRole::UiBold,
             bcol,
         );
-        let via = "via DNS 1.1.1.1";
+        let via = i18n::tr("via DNS 1.1.1.1");
         let vlab = 11.0;
         let vw = text.measure_width(via, vlab, scale, FontRole::UiRegular);
         if btw + s(26) + vw <= iw {
@@ -1447,7 +1466,7 @@ impl FlyoutView {
                 .iter()
                 .skip(col)
                 .step_by(2)
-                .map(|r| text.measure_width(&r.label, glpx, scale, FontRole::UiRegular))
+                .map(|r| text.measure_width(&i18n::tr_dyn(&r.label), glpx, scale, FontRole::UiRegular))
                 .max()
                 .unwrap_or(0)
                 + ref_val
@@ -1486,7 +1505,7 @@ impl FlyoutView {
                 c,
             );
             let nx = x + s(6) + dot + s(6);
-            let name = text.elide_right(&row.label, (vx - s(4) - nx).max(s(20)), glpx, scale, FontRole::UiRegular);
+            let name = text.elide_right(&i18n::tr_dyn(&row.label), (vx - s(4) - nx).max(s(20)), glpx, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 nx,
@@ -1722,7 +1741,7 @@ impl FlyoutView {
             }
             HitTarget::PasswordNext(ssid) => {
                 if self.password.char_len() < 8 {
-                    state.error = "Network security key must be at least 8 characters.".into();
+                    state.error = i18n::tr("Network security key must be at least 8 characters.").into();
                     return (true, None, false);
                 }
                 let secret = SecretString::from_string(self.password.take_into_string());
@@ -1802,7 +1821,7 @@ impl FlyoutView {
         if let Some(ssid) = self.ask_password.clone() {
             if keysym == XK_RETURN {
                 if self.password.char_len() < 8 {
-                    state.error = "Network security key must be at least 8 characters.".into();
+                    state.error = i18n::tr("Network security key must be at least 8 characters.").into();
                     return (true, None, false);
                 }
                 let secret = SecretString::from_string(self.password.take_into_string());

@@ -259,8 +259,20 @@ impl Daemon {
         }
     }
 
+    /// Set Num Lock via XKB latch_lock_state when `"numlock"` is explicitly `"on"` or `"off"`.
+    fn apply_numlock(&mut self) {
+        if self.mode != Mode::Session || self.x_gone {
+            return;
+        }
+        if let Some(on) = self.cfg.numlock() {
+            if let Err(e) = self.switcher.apply_xkb_state(None, Some(on)) {
+                log(&format!("numlock: {e}"));
+            }
+        }
+    }
+
     /// Set the layouts of `keyboard.json` with `setxkbmap` (`force`: even when they were set already),
-    /// then bring the key repeat and the layout switcher in line.
+    /// then bring the key repeat and the layout switcher in line while preserving active layout group & Num Lock.
     fn apply_keyboard(&mut self, force: bool) -> Result<bool, String> {
         if self.mode != Mode::Session || self.x_gone {
             return Ok(false);
@@ -269,12 +281,22 @@ impl Daemon {
         let mut result = Ok(false);
         if force || self.keyboard_applied.as_ref() != Some(&self.keyboard) {
             let live = LiveNames::read(&self.conn, self.root);
+            let saved = if self.keyboard.layouts.is_empty() {
+                None
+            } else {
+                self.switcher.read_xkb_state()
+            };
             result = keyboard::apply(&self.keyboard, &live);
             match &result {
                 Ok(true) => {
                     self.keyboard_applied = Some(self.keyboard.clone());
-                    // setxkbmap may reset the repeat of the core keyboard.
+                    // setxkbmap may reset the repeat of the core keyboard and clear group/NumLock.
                     self.apply_key_repeat();
+                    let want_group = saved.map(|s| s.group);
+                    let want_numlock = self.cfg.numlock().or_else(|| saved.map(|s| s.numlock));
+                    if let Err(e) = self.switcher.apply_xkb_state(want_group, want_numlock) {
+                        log(&format!("keyboard state: {e}"));
+                    }
                 }
                 Ok(false) => self.keyboard_applied = Some(self.keyboard.clone()),
                 Err(e) => log(&format!("keyboard: {e}")),
@@ -389,6 +411,7 @@ impl Daemon {
         self.load_config();
         self.apply_key_repeat();
         self.apply_input();
+        self.apply_numlock();
         let a = self.reload_xsettings();
         let b = self.reload_hotkeys();
         let c = if self.mode == Mode::Session { self.reload_keyboard().map(|_| ()) } else { Ok(()) };
@@ -542,6 +565,7 @@ impl Daemon {
             self.load_config();
             self.apply_key_repeat();
             self.apply_input();
+            self.apply_numlock();
         }
         if cfg || changed.len() > usize::from(keys) {
             if let Err(e) = self.reload_xsettings() {
@@ -1123,6 +1147,7 @@ fn run_daemon(mode: Mode, replace: bool) -> Result<i32, AnyError> {
         if let Err(e) = daemon.apply_keyboard(true) {
             log(&e);
         }
+        daemon.apply_numlock();
         // Before the explicit switches of apply_input, which may turn some of these on again.
         log(&accessx::sign_in(&daemon.cfg));
         daemon.apply_key_repeat();

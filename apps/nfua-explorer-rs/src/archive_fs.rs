@@ -222,7 +222,7 @@ impl ArchiveIndex {
         if self.members.len() >= MAX_ENTRIES {
             return Err("The archive has too many entries to browse".into());
         }
-        self.ensure_dir(&split_member(&m.rel_path).0.to_string(), m.mtime);
+        self.ensure_dir(split_member(&m.rel_path).0, m.mtime);
         if let Some(&i) = self.by_path.get(&m.rel_path) {
             let old = &mut self.members[i];
             if m.is_dir || !old.is_dir {
@@ -260,7 +260,7 @@ impl ArchiveIndex {
                 self.children.entry(dir.to_string()).or_default();
             }
             None => {
-                self.ensure_dir(&split_member(dir).0.to_string(), mtime);
+                self.ensure_dir(split_member(dir).0, mtime);
                 self.push(ArchiveMember::dir(dir.to_string(), mtime));
             }
         }

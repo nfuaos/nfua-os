@@ -3,6 +3,7 @@
 
 use crate::audio_net::{self, AudioNetScan};
 use crate::eac::{self, EacGate, EacScan};
+use crate::esports_grade::{self, CheckState, EsportsGradeReport, Grade};
 use crate::gpu_display::{self, GpuDisplayScan};
 use crate::hw_audit::{self, HwAuditScan};
 use crate::processes::{self, ActionResult, ProcFinding, ProcessScan};
@@ -234,28 +235,28 @@ impl Palette {
     fn badge_colors(&self, sev: CheckSeverity) -> (&'static str, Rgb, Rgb, Rgb, Rgb) {
         match sev {
             CheckSeverity::Pass => (
-                "PASS",
+                crate::i18n::severity_badge("PASS"),
                 self.good_bg,
                 self.good_border,
                 self.good_fg,
                 self.tok.success,
             ),
             CheckSeverity::Warn => (
-                "WARN",
+                crate::i18n::severity_badge("WARN"),
                 self.warn_bg,
                 self.warn_border,
                 self.warn_fg,
                 self.tok.warning,
             ),
             CheckSeverity::Fail => (
-                "FAIL",
+                crate::i18n::severity_badge("FAIL"),
                 self.bad_bg,
                 self.bad_border,
                 self.bad_fg,
                 self.tok.danger,
             ),
             CheckSeverity::Info => (
-                "INFO",
+                crate::i18n::severity_badge("INFO"),
                 self.info_bg,
                 self.info_border,
                 self.info_fg,
@@ -298,6 +299,7 @@ enum HitId {
     HeroPill(FilterMode),
     OpenCheckTab(usize),
     RunAllChecks,
+    ScanEsports,
     ScanProcs,
     ProcRow(usize),
     CloseProc,
@@ -354,6 +356,7 @@ struct HitZone {
 }
 
 enum WorkerMsg {
+    Esports(u64, EsportsGradeReport),
     Tab1(u64, ProcessScan, HwAuditScan, EacScan),
     Tab2(u64, GpuDisplayScan),
     Tab3(u64, AudioNetScan),
@@ -1215,7 +1218,7 @@ fn draw_nav_icon(
             h: ic.h,
             rgba: ic.rgba.clone(),
         };
-        for px in tinted.rgba.chunks_exact_mut(4) {
+        for px in tinted.rgba.as_chunks_mut::<4>().0 {
             if px[3] > 0 {
                 px[0] = color.0;
                 px[1] = color.1;
@@ -1419,11 +1422,11 @@ fn show_info_modal(
         scale,
         light,
         &ConfirmOpts {
-            title: DISPLAY_NAME,
+            title: crate::i18n::tr(DISPLAY_NAME),
             heading,
             body,
-            confirm_label: "OK",
-            cancel_label: "Close",
+            confirm_label: crate::i18n::tr("OK"),
+            cancel_label: crate::i18n::tr("Close"),
             danger: false,
         },
         repaint_parent,
@@ -1436,12 +1439,13 @@ fn pick_save_report_path() -> Option<PathBuf> {
             return Some(PathBuf::from(over));
         }
     }
+    let title_arg = format!("--title={}", crate::i18n::tr("Save Support Report"));
     if let Ok(out) = Command::new("zenity")
         .args([
             "--file-selection",
             "--save",
             "--confirm-overwrite",
-            "--title=Save Support Report",
+            &title_arg,
             "--filename=nfua-syscheck-report.txt",
         ])
         .output()
@@ -1466,6 +1470,7 @@ struct AppState {
     data: FullReportData,
     gate_reason: Option<String>,
     tab_gen: [u64; 5],
+    esports_gen: u64,
     scans_inflight: usize,
     selected_proc_row: Option<usize>,
     proc_items: Vec<ProcFinding>,
@@ -1474,6 +1479,7 @@ struct AppState {
     eac_open: [bool; eac::GATE_COUNT],
     gpu_info_text: String,
     vram_text: String,
+    vram_res: Option<gpu_display::QuickVramTestResult>,
     vram_test_text: String,
     disp_rows: Vec<[String; 5]>,
     audio_text: String,
@@ -1481,6 +1487,7 @@ struct AppState {
     net_text: String,
     storage_text: String,
     ram_text: String,
+    ram_res: Option<storage_mem::QuickRamTestResult>,
     ram_test_text: String,
     ram_running: bool,
     ram_prog_cur: usize,
@@ -1516,31 +1523,35 @@ impl AppState {
             data: FullReportData::default(),
             gate_reason: safety::gate(false),
             tab_gen: [0; 5],
+            esports_gen: 0,
             scans_inflight: 0,
             selected_proc_row: None,
             proc_items: Vec::new(),
-            proc_summary:
-                "Click Scan Processes to inspect hidden GPU handles, Wine/Proton orphans, and wakeups."
-                    .into(),
+            proc_summary: crate::i18n::tr(
+                "Click Scan Processes to inspect hidden GPU handles, Wine/Proton orphans, and wakeups.",
+            )
+            .into(),
             hw_rows: Vec::new(),
             eac_open: [true; eac::GATE_COUNT],
             gpu_info_text: String::new(),
             vram_text: String::new(),
-            vram_test_text: "On-demand pattern check has not been run yet.".into(),
+            vram_res: None,
+            vram_test_text: crate::i18n::tr("On-demand pattern check has not been run yet.").into(),
             disp_rows: Vec::new(),
             audio_text: String::new(),
             bt_text: String::new(),
             net_text: String::new(),
             storage_text: String::new(),
             ram_text: String::new(),
-            ram_test_text: "Live RAM pattern test has not been run yet.".into(),
+            ram_res: None,
+            ram_test_text: crate::i18n::tr("Live RAM pattern test has not been run yet.").into(),
             ram_running: false,
             ram_prog_cur: 0,
             ram_prog_max: 5,
             ram_cancel: Arc::new(AtomicBool::new(false)),
             shell_text: String::new(),
             doctor_log: Vec::new(),
-            history_text: "Recent watchdog/cleanup history: none yet.".into(),
+            history_text: crate::i18n::tr("Recent watchdog/cleanup history: none yet.").into(),
             watchdog_combo_open: false,
             scroll_y: [0; TABS.len()],
             filtered_scroll_y: 0,
@@ -1627,23 +1638,57 @@ impl AppState {
 
     fn refresh_history_label(&mut self) {
         let hist = settings::load_history(5);
-        if hist.is_empty() {
-            self.history_text = "Recent watchdog/cleanup history: none yet.".into();
+        self.history_text = crate::i18n::format_history_ui(&hist);
+    }
+
+    fn retranslate_cached(&mut self) {
+        if let Some(ref proc) = self.data.processes {
+            self.proc_summary = crate::i18n::format_proc_summary_ui(proc);
         } else {
-            let mut lines = vec!["Recent watchdog/cleanup history:".to_string()];
-            for h in hist.iter().rev() {
-                let tm = h.get("time").and_then(Value::as_str).unwrap_or("?");
-                let act = h.get("action").and_then(Value::as_str).unwrap_or("?");
-                let detail = h
-                    .get("app")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| h.get("found").map(|v| v.to_string()))
-                    .unwrap_or_default();
-                lines.push(format!("{tm} — {act} ({detail})"));
-            }
-            self.history_text = lines.join("\n");
+            self.proc_summary = crate::i18n::tr(
+                "Click Scan Processes to inspect hidden GPU handles, Wine/Proton orphans, and wakeups.",
+            )
+            .into();
         }
+        if let Some(ref hw) = self.data.hw_audit {
+            self.hw_rows = crate::i18n::format_hw_rows_ui(hw);
+        }
+        if let Some(ref gd) = self.data.gpu_display {
+            self.gpu_info_text = crate::i18n::format_gpu_info_ui(gd);
+            self.vram_text = crate::i18n::format_vram_ui(gd);
+            self.disp_rows = crate::i18n::format_disp_rows_ui(gd);
+        } else if !self.gpu_info_text.is_empty() {
+            self.gpu_info_text =
+                crate::i18n::tr("Scanning graphics, display links, and VRAM health…").into();
+        }
+        if let Some(ref vr) = self.vram_res {
+            self.vram_test_text = crate::i18n::format_vram_test_result_ui(vr);
+        } else {
+            self.vram_test_text =
+                crate::i18n::tr("On-demand pattern check has not been run yet.").into();
+        }
+        if let Some(ref an) = self.data.audio_net {
+            self.audio_text = crate::i18n::format_audio_ui(an);
+            self.bt_text = crate::i18n::format_bt_ui(an);
+            self.net_text = crate::i18n::format_net_ui(an);
+        }
+        if let Some(ref sm) = self.data.storage_mem {
+            self.storage_text = crate::i18n::format_storage_ui(sm);
+            self.ram_text = crate::i18n::format_ram_ui(sm);
+        }
+        if self.ram_running {
+            self.ram_test_text =
+                crate::i18n::tr("Running live RAM pattern test (preserving OS headroom)…").into();
+        } else if let Some(ref rr) = self.ram_res {
+            self.ram_test_text = crate::i18n::format_ram_test_result_ui(rr);
+        } else {
+            self.ram_test_text =
+                crate::i18n::tr("Live RAM pattern test has not been run yet.").into();
+        }
+        if let Some(ref sh) = self.data.shell {
+            self.shell_text = crate::i18n::format_shell_ui(sh);
+        }
+        self.refresh_history_label();
     }
 
     fn apply_tab1(&mut self, gen: u64, proc: ProcessScan, hw_aud: HwAuditScan, eac: EacScan) {
@@ -1655,48 +1700,20 @@ impl AppState {
         items.extend(proc.orphans.clone());
         self.selected_proc_row = reselect_proc_row(&self.proc_items, self.selected_proc_row, &items);
         self.proc_items = items;
-        let mut parts = vec![
-            format!("{} stuck hidden GPU process(es)", proc.stuck_gpu.len()),
-            format!("{} orphaned Wine/Proton helper(s)", proc.orphans.len()),
-        ];
-        if proc.is_laptop {
-            parts.push(format!("{} high-wakeup process(es)", proc.high_wakeup.len()));
-        }
-        if !proc.ignore_list.is_empty() {
-            parts.push(format!("ignored: {}", proc.ignore_list.join(", ")));
-        }
-        self.proc_summary = parts.join(" · ");
-
-        let mut rows = Vec::new();
-        for u in &hw_aud.usb_peripherals {
-            let status = if u.issues.is_empty() {
-                "Clean".to_string()
-            } else {
-                u.issues.join(", ")
-            };
-            rows.push([
-                u.name.clone(),
-                u.controller_label.clone(),
-                status,
-                u.advice.clone(),
-            ]);
-        }
-        for p in &hw_aud.pcie_devices {
-            rows.push([
-                format!("{} ({})", p.dev_type, p.driver),
-                p.bdf.clone(),
-                p.note.clone(),
-                if p.advice.is_empty() {
-                    "Healthy link".into()
-                } else {
-                    p.advice.clone()
-                },
-            ]);
-        }
-        self.hw_rows = rows;
+        self.proc_summary = crate::i18n::format_proc_summary_ui(&proc);
+        self.hw_rows = crate::i18n::format_hw_rows_ui(&hw_aud);
         self.data.processes = Some(proc);
         self.data.hw_audit = Some(hw_aud);
         self.data.eac = Some(eac);
+        self.last_scan_time = Some(local_hms_now());
+    }
+
+    fn apply_esports(&mut self, gen: u64, report: EsportsGradeReport) {
+        self.scans_inflight = self.scans_inflight.saturating_sub(1);
+        if gen != self.esports_gen {
+            return;
+        }
+        self.data.esports_grade = Some(report);
         self.last_scan_time = Some(local_hms_now());
     }
 
@@ -1705,101 +1722,9 @@ impl AppState {
         if gen != self.tab_gen[1] {
             return;
         }
-        let card_names = if gd.cards.is_empty() {
-            "None".to_string()
-        } else {
-            gd.cards
-                .iter()
-                .map(|c| {
-                    format!(
-                        "{} ({})",
-                        c.name,
-                        if c.driver.is_empty() { "none" } else { &c.driver }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let comp = match gd.compositor_on {
-            Some(true) => "ON",
-            Some(false) => "OFF",
-            None => "Unknown",
-        };
-        let mut lines = vec![
-            format!(
-                "Cards: {} | Driver family: {} | Hybrid dual-GPU: {}",
-                card_names,
-                gd.driver_family,
-                if gd.hybrid_dual_gpu { "Yes" } else { "No" }
-            ),
-            format!(
-                "VA-API: {} | NVDEC: {} | {}",
-                if gd.vaapi_ready { "Ready" } else { "No" },
-                if gd.nvdec_ready { "Ready" } else { "No" },
-                gd.av1_status
-            ),
-            format!(
-                "Vulkan ICDs: {} | 32-bit multiarch libs: {} | Controller udev rules: {} | Compositor: {} | Scale: {:.1}x",
-                gd.vulkan_icds.len(),
-                if gd.has_32bit_libs { "Present" } else { "Missing" },
-                if gd.controller_udev_rules { "Present" } else { "Missing" },
-                comp,
-                gd.shell_scale
-            ),
-        ];
-        if !gd.issues.is_empty() {
-            lines.push(format!("Issues: {}", gd.issues.join("; ")));
-        }
-        self.gpu_info_text = lines.join("\n");
-
-        let mut vlines = Vec::new();
-        for vc in &gd.vram.cards {
-            if !vc.state.is_empty() && vc.state != "awake" {
-                vlines.push(format!("{}: {}", vc.name, vc.state));
-            } else {
-                let tot = vc
-                    .vram_total_mb
-                    .map(|v| format!("{v} MB"))
-                    .unwrap_or_else(|| "Unknown".into());
-                let usd = vc
-                    .vram_used_mb
-                    .map(|v| format!("{v} MB"))
-                    .unwrap_or_else(|| "?".into());
-                let ue = vc
-                    .ras_ue
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "n/a".into());
-                let ce = vc
-                    .ras_ce
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "n/a".into());
-                vlines.push(format!(
-                    "{}: VRAM {usd} used / {tot} total (RAS UE={ue} CE={ce})",
-                    vc.name
-                ));
-            }
-        }
-        if !gd.vram.errors.is_empty() {
-            vlines.push(format!("Kernel/VRAM Errors: {}", gd.vram.errors.join(" | ")));
-        } else {
-            vlines.push("Tier 1 kernel/DRM VRAM scan: No Xid, RAS, or GPU hang errors detected.".into());
-        }
-        self.vram_text = vlines.join("\n");
-
-        self.disp_rows = gd
-            .display_links
-            .connectors
-            .iter()
-            .map(|c| {
-                [
-                    format!("{} ({})", c.connector, c.monitor),
-                    c.mode.clone(),
-                    c.link.clone(),
-                    c.dsc_state.clone(),
-                    c.cable_health.clone(),
-                ]
-            })
-            .collect();
+        self.gpu_info_text = crate::i18n::format_gpu_info_ui(&gd);
+        self.vram_text = crate::i18n::format_vram_ui(&gd);
+        self.disp_rows = crate::i18n::format_disp_rows_ui(&gd);
         self.data.gpu_display = Some(gd);
         self.last_scan_time = Some(local_hms_now());
     }
@@ -1809,73 +1734,9 @@ impl AppState {
         if gen != self.tab_gen[2] {
             return;
         }
-        let svcs = if an.audio.services.is_empty() {
-            "none checked".to_string()
-        } else {
-            an.audio
-                .services
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let mut alines = vec![
-            format!(
-                "Default sink: {} | Dummy Output: {}",
-                an.audio.default_sink,
-                if an.audio.dummy_output {
-                    "YES (Problem)"
-                } else {
-                    "No"
-                }
-            ),
-            format!("Services: {svcs}"),
-        ];
-        if !an.audio.issues.is_empty() {
-            alines.push(format!("Issues: {}", an.audio.issues.join(" ")));
-        }
-        self.audio_text = alines.join("\n");
-
-        let mut blines = if an.bluetooth.ok {
-            vec!["Bluetooth controller: OK (no firmware download lockup detected)".into()]
-        } else {
-            vec!["Bluetooth controller: Firmware download lockup (-19) detected".into()]
-        };
-        if !an.bluetooth.issues.is_empty() {
-            blines.push(format!("Issues: {}", an.bluetooth.issues.join(" ")));
-        }
-        if !an.bluetooth.tip.is_empty() {
-            blines.push(format!("Recovery tip: {}", an.bluetooth.tip));
-        }
-        self.bt_text = blines.join("\n");
-
-        let mut nlines = vec![
-            format!(
-                "1. Link: {} ({} interface(s))",
-                if an.network.link_ok { "OK" } else { "DOWN" },
-                an.network.interfaces.len()
-            ),
-            format!(
-                "2. Router/Gateway: {} ({})",
-                if an.network.router_ok { "OK" } else { "Missing" },
-                an.network.gateway_iface.as_deref().unwrap_or("none")
-            ),
-            format!(
-                "3. DNS: {} ({} server(s)){}",
-                if an.network.dns_ok { "OK" } else { "Missing" },
-                an.network.nameservers.len(),
-                if an.network.stuck_vpn_dns {
-                    " [Stuck VPN DNS detected!]"
-                } else {
-                    ""
-                }
-            ),
-            format!("4. Internet: {}", an.network.internet_status),
-        ];
-        if !an.network.issues.is_empty() {
-            nlines.push(format!("Issues: {}", an.network.issues.join(" ")));
-        }
-        self.net_text = nlines.join("\n");
+        self.audio_text = crate::i18n::format_audio_ui(&an);
+        self.bt_text = crate::i18n::format_bt_ui(&an);
+        self.net_text = crate::i18n::format_net_ui(&an);
         self.data.audio_net = Some(an);
         self.last_scan_time = Some(local_hms_now());
     }
@@ -1885,76 +1746,8 @@ impl AppState {
         if gen != self.tab_gen[3] {
             return;
         }
-        let mut slines = Vec::new();
-        if let Some(ref rf) = sm.storage.root {
-            slines.push(format!(
-                "Root (/): {:.2} GB free ({:.1}% used)",
-                rf.free_gb, rf.used_pct
-            ));
-        }
-        if let Some(ref ef) = sm.storage.efi {
-            slines.push(format!(
-                "EFI (/boot/efi): {} MB free ({:.1}% used)",
-                ef.free_mb, ef.used_pct
-            ));
-        }
-        slines.push(format!(
-            "SSD TRIM timer: {} | NVMe devices: {} | Read-only NTFS mounts: {}",
-            sm.storage.trim_timer,
-            sm.storage.nvme.len(),
-            sm.storage.ntfs_ro.len()
-        ));
-        if !sm.storage.smart.is_empty() {
-            let s = sm
-                .storage
-                .smart
-                .iter()
-                .map(|x| {
-                    format!(
-                        "{} ({}, wear {})",
-                        x.device,
-                        if x.healthy { "OK" } else { "WARN" },
-                        x.wear
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            slines.push(format!("SMART: {s}"));
-        }
-        slines.push(format!(
-            "Packages (dpkg --audit / apt check): {}",
-            if sm.packages.ok { "OK" } else { "Needs Repair" }
-        ));
-        let mut all_notes = sm.storage.issues.clone();
-        all_notes.extend(sm.packages.issues.clone());
-        if !all_notes.is_empty() {
-            slines.push(format!("Notes: {}", all_notes.join(" ")));
-        }
-        self.storage_text = slines.join("\n");
-
-        let avail = sm
-            .ram
-            .available_mb
-            .map(|v| format!("{v} MB"))
-            .unwrap_or_else(|| "Unknown".into());
-        let mut rlines = vec![
-            format!(
-                "Total RAM: {} MB | Available: {avail} | Channel mode: {}",
-                sm.ram.total_mb, sm.ram.dmi.channel_mode
-            ),
-            format!(
-                "Tier 1 Health: EDAC CE={} UE={} | OOM kills={} | MCE logs={} | Boot memtest86+: {}",
-                sm.ram.edac_ce,
-                sm.ram.edac_ue,
-                sm.ram.oom_kills,
-                sm.ram.mce_errors.len(),
-                sm.ram.memtest_entry.as_deref().unwrap_or("Not installed")
-            ),
-        ];
-        if !sm.ram.issues.is_empty() {
-            rlines.push(format!("Warnings: {}", sm.ram.issues.join(" ")));
-        }
-        self.ram_text = rlines.join("\n");
+        self.storage_text = crate::i18n::format_storage_ui(&sm);
+        self.ram_text = crate::i18n::format_ram_ui(&sm);
         self.data.storage_mem = Some(sm);
         self.last_scan_time = Some(local_hms_now());
     }
@@ -1964,30 +1757,7 @@ impl AppState {
         if gen != self.tab_gen[4] {
             return;
         }
-        let fmt_list = |v: &[String]| -> String {
-            if v.is_empty() {
-                "none".into()
-            } else {
-                v.join(", ")
-            }
-        };
-        let lines = vec![
-            format!("nfua-shell --doctor: {}", sh.doctor.summary),
-            format!(
-                "Failed systemd units: user={} | system={}",
-                fmt_list(&sh.failed_units.user),
-                fmt_list(&sh.failed_units.system)
-            ),
-            format!(
-                "Stopped shell residents: {}",
-                fmt_list(&sh.doctor.stopped_residents)
-            ),
-            format!(
-                "Recent crash logs (~/.cache/nfua/*/crash.log): {} app(s)",
-                sh.crashes.len()
-            ),
-        ];
-        self.shell_text = lines.join("\n");
+        self.shell_text = crate::i18n::format_shell_ui(&sh);
         self.doctor_log = if sh.doctor.lines.is_empty() {
             vec![sh.doctor.summary.clone()]
         } else {
@@ -2104,11 +1874,23 @@ fn drain_pipe(fd: libc::c_int) {
     }
 }
 
+fn launch_esports(state: &mut AppState, tx: &mpsc::Sender<WorkerMsg>, wake_fd: libc::c_int) {
+    state.esports_gen += 1;
+    let gen = state.esports_gen;
+    state.scans_inflight += 1;
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let rep = esports_grade::audit_live();
+        let _ = tx.send(WorkerMsg::Esports(gen, rep));
+        wake_pipe(wake_fd);
+    });
+}
+
 fn launch_tab1(state: &mut AppState, tx: &mpsc::Sender<WorkerMsg>, wake_fd: libc::c_int) {
     state.tab_gen[0] += 1;
     let gen = state.tab_gen[0];
     state.scans_inflight += 1;
-    state.proc_summary = "Scanning processes and gaming hardware…".into();
+    state.proc_summary = crate::i18n::tr("Scanning processes and gaming hardware…").into();
     let tx = tx.clone();
     std::thread::spawn(move || {
         let p = processes::scan();
@@ -2124,7 +1906,8 @@ fn launch_tab2(state: &mut AppState, tx: &mpsc::Sender<WorkerMsg>, wake_fd: libc
     let gen = state.tab_gen[1];
     state.scans_inflight += 1;
     if state.gpu_info_text.is_empty() {
-        state.gpu_info_text = "Scanning graphics, display links, and VRAM health…".into();
+        state.gpu_info_text =
+            crate::i18n::tr("Scanning graphics, display links, and VRAM health…").into();
     }
     let tx = tx.clone();
     std::thread::spawn(move || {
@@ -2144,10 +1927,11 @@ fn launch_tab3(
     let gen = state.tab_gen[2];
     state.scans_inflight += 1;
     if probe_internet {
-        state.net_text = "Testing link, gateway, DNS, and internet reachability…".into();
+        state.net_text =
+            crate::i18n::tr("Testing link, gateway, DNS, and internet reachability…").into();
     } else if state.audio_text.is_empty() {
-        state.audio_text = "Scanning audio stack…".into();
-        state.net_text = "Scanning network configuration…".into();
+        state.audio_text = crate::i18n::tr("Scanning audio stack…").into();
+        state.net_text = crate::i18n::tr("Scanning network configuration…").into();
     }
     let tx = tx.clone();
     std::thread::spawn(move || {
@@ -2167,7 +1951,8 @@ fn launch_tab4(
     let gen = state.tab_gen[3];
     state.scans_inflight += 1;
     if run_smart || state.storage_text.is_empty() {
-        state.storage_text = "Scanning storage, SMART, and package health…".into();
+        state.storage_text =
+            crate::i18n::tr("Scanning storage, SMART, and package health…").into();
     }
     let tx = tx.clone();
     std::thread::spawn(move || {
@@ -2182,7 +1967,7 @@ fn launch_tab5(state: &mut AppState, tx: &mpsc::Sender<WorkerMsg>, wake_fd: libc
     let gen = state.tab_gen[4];
     state.scans_inflight += 1;
     if state.shell_text.is_empty() {
-        state.shell_text = "Running shell integrity checks…".into();
+        state.shell_text = crate::i18n::tr("Running shell integrity checks…").into();
     }
     let tx = tx.clone();
     std::thread::spawn(move || {
@@ -2193,6 +1978,7 @@ fn launch_tab5(state: &mut AppState, tx: &mpsc::Sender<WorkerMsg>, wake_fd: libc
 }
 
 fn launch_all_scans(state: &mut AppState, tx: &mpsc::Sender<WorkerMsg>, wake_fd: libc::c_int) {
+    launch_esports(state, tx, wake_fd);
     launch_tab1(state, tx, wake_fd);
     launch_tab2(state, tx, wake_fd);
     launch_tab3(state, tx, wake_fd, false);
@@ -2324,10 +2110,10 @@ fn draw_pill_button(
 
 fn measure_status_badge_w(text: &mut TextEngine, sev: CheckSeverity, scale: f32) -> i32 {
     let lbl = match sev {
-        CheckSeverity::Pass => "PASS",
-        CheckSeverity::Warn => "WARN",
-        CheckSeverity::Fail => "FAIL",
-        CheckSeverity::Info => "INFO",
+        CheckSeverity::Pass => crate::i18n::severity_badge("PASS"),
+        CheckSeverity::Warn => crate::i18n::severity_badge("WARN"),
+        CheckSeverity::Fail => crate::i18n::severity_badge("FAIL"),
+        CheckSeverity::Info => crate::i18n::severity_badge("INFO"),
     };
     let lw = text.layout_line(lbl, 10.5, scale, FontRole::UiBold).width_phys;
     px_i(10, scale) + px_i(6, scale) + px_i(6, scale) + lw + px_i(10, scale)
@@ -2771,6 +2557,7 @@ fn layout_table<const N: usize>(
     w: i32,
     min_h: i32,
     weights: [i32; N],
+    headers: [&str; N],
     rows: &[[String; N]],
 ) -> TableLayout<N> {
     let cell_px = px_i(8, scale);
@@ -2786,6 +2573,28 @@ fn layout_table<const N: usize>(
         used += col_w[i];
     }
     col_w[N - 1] = (w - used).max(px_i(44, scale));
+
+    // Grow any column whose translated header needs more room by trimming widest columns.
+    let min_col = px_i(44, scale);
+    let hdr_min: [i32; N] = std::array::from_fn(|i| {
+        let hw = text.layout_line(headers[i], 11.5, scale, FontRole::UiBold).width_phys;
+        (hw + cell_px * 2 + px_i(4, scale)).max(min_col)
+    });
+    for i in 0..N {
+        if col_w[i] < hdr_min[i] {
+            let mut need = hdr_min[i] - col_w[i];
+            for j in 0..N {
+                if j == i || need <= 0 {
+                    continue;
+                }
+                let spare = (col_w[j] - hdr_min[j]).max(0);
+                let take = spare.min(need);
+                col_w[j] -= take;
+                col_w[i] += take;
+                need -= take;
+            }
+        }
+    }
 
     let metrics = text.layout_line("Ag", 12.0, scale, FontRole::UiRegular);
     let lh = (metrics.line_height_phys + px_i(2, scale)).max(px_i(16, scale));
@@ -3046,6 +2855,7 @@ fn draw_hero_banner(
     hover: Option<HitId>,
     summary: &HealthSummary,
     active_filter: FilterMode,
+    esports_grade: Option<&EsportsGradeReport>,
     last_scan_time: Option<&str>,
     scans_inflight: usize,
     x: i32,
@@ -3065,35 +2875,19 @@ fn draw_hero_banner(
     let gap14 = px_i(14, scale);
 
     let rerun_label = if scans_inflight > 0 {
-        "Scanning…"
+        crate::i18n::tr("Scanning…")
     } else {
-        "Re-run Check"
+        crate::i18n::tr("Re-run Check")
     };
-    let export_label = "Export Report";
+    let export_label = crate::i18n::tr("Export Report");
     let bw_rerun = measure_btn_w(text, rerun_label, scale, true).max(px_i(132, scale));
     let bw_export = measure_btn_w(text, export_label, scale, false).max(px_i(132, scale));
     let right_col_w = bw_rerun.max(bw_export);
 
     let wide = inner_w >= px_i(570, scale);
-    let passed_lbl = format!("{} Passed", summary.passed);
-    let warn_lbl = format!(
-        "{} {}",
-        summary.warnings,
-        if summary.warnings == 1 {
-            "Warning"
-        } else {
-            "Warnings"
-        }
-    );
-    let err_lbl = format!(
-        "{} {}",
-        summary.errors,
-        if summary.errors == 1 {
-            "Error"
-        } else {
-            "Errors"
-        }
-    );
+    let passed_lbl = crate::i18n::hero_passed_pill(summary.passed);
+    let warn_lbl = crate::i18n::hero_warnings_pill(summary.warnings);
+    let err_lbl = crate::i18n::hero_errors_pill(summary.errors);
     let p1_w = measure_hero_stat_pill_w(text, &passed_lbl, scale);
     let p2_w = measure_hero_stat_pill_w(text, &warn_lbl, scale);
     let p3_w = measure_hero_stat_pill_w(text, &err_lbl, scale);
@@ -3111,10 +2905,50 @@ fn draw_hero_banner(
         pill_h
     };
 
-    let title_met = text.layout_line("Ag", 18.0, scale, FontRole::UiBold);
-    let sub_met = text.layout_line("Ag", 11.5, scale, FontRole::UiRegular);
-    let center_h =
-        title_met.line_height_phys + px_i(4, scale) + sub_met.line_height_phys + px_i(10, scale) + pills_h;
+    let (status_title, ring_col, score_str, sub_str, frac) = if summary.scanning {
+        (
+            crate::i18n::tr("Scanning System Health…"),
+            pal.info_vivid,
+            "…".to_string(),
+            crate::i18n::tr("SCAN").to_string(),
+            0.35f32,
+        )
+    } else {
+        let score_lbl = crate::i18n::tr("SCORE").to_string();
+        match summary.overall {
+            CheckSeverity::Fail => (
+                crate::i18n::tr("Issues Found"),
+                pal.tok.danger,
+                summary.score.to_string(),
+                score_lbl,
+                summary.score as f32 / 100.0,
+            ),
+            CheckSeverity::Warn => (
+                crate::i18n::tr("Attention Needed"),
+                pal.tok.warning,
+                summary.score.to_string(),
+                score_lbl,
+                summary.score as f32 / 100.0,
+            ),
+            _ => (
+                crate::i18n::tr("System Healthy"),
+                pal.tok.success,
+                summary.score.to_string(),
+                score_lbl,
+                summary.score as f32 / 100.0,
+            ),
+        }
+    };
+
+    let scan_meta = crate::i18n::hero_scan_meta(
+        scans_inflight,
+        last_scan_time,
+        summary.total,
+        esports_grade,
+    );
+    let title_h = measure_wrapped_height(text, status_title, center_avail_w, 18.0, scale, FontRole::UiBold);
+    let sub_h = measure_wrapped_height(text, &scan_meta, center_avail_w, 11.5, scale, FontRole::UiRegular);
+    let center_h = title_h + px_i(4, scale) + sub_h + px_i(10, scale) + pills_h;
     let right_stack_h = btn_h * 2 + gap8;
 
     let body_h = if wide {
@@ -3127,40 +2961,6 @@ fn draw_hero_banner(
     if y + card_h >= clip_y0 && y <= clip_y1 {
         draw_card(surf, x, y, w, card_h, scale, &pal.tok);
     }
-
-    let (status_title, ring_col, score_str, sub_str, frac) = if summary.scanning {
-        (
-            "Scanning System Health…",
-            pal.info_vivid,
-            "…".to_string(),
-            "SCAN".to_string(),
-            0.35f32,
-        )
-    } else {
-        match summary.overall {
-            CheckSeverity::Fail => (
-                "Issues Found",
-                pal.tok.danger,
-                summary.score.to_string(),
-                "SCORE".to_string(),
-                summary.score as f32 / 100.0,
-            ),
-            CheckSeverity::Warn => (
-                "Attention Needed",
-                pal.tok.warning,
-                summary.score.to_string(),
-                "SCORE".to_string(),
-                summary.score as f32 / 100.0,
-            ),
-            _ => (
-                "System Healthy",
-                pal.tok.success,
-                summary.score.to_string(),
-                "SCORE".to_string(),
-                summary.score as f32 / 100.0,
-            ),
-        }
-    };
 
     let top_row_h = if wide { body_h } else { ring_d.max(center_h) };
     let ring_cx = x + pad_x + ring_r;
@@ -3194,41 +2994,40 @@ fn draw_hero_banner(
     let cx0 = x + pad_x + ring_d + gap14;
     let mut cy = y + pad_y + ((top_row_h - center_h).max(0) / 2);
     if y + card_h >= clip_y0 && y <= clip_y1 {
-        surf.draw_text(
+        draw_wrapped_block(
+            surf,
             text,
-            cx0,
-            cy + title_met.ascent_phys,
-            cx0 + center_avail_w,
             status_title,
+            cx0,
+            cy,
+            center_avail_w,
             18.0,
             scale,
             FontRole::UiBold,
             pal.tok.text,
+            clip_y0,
+            clip_y1,
         );
     }
-    cy += title_met.line_height_phys + px_i(4, scale);
+    cy += title_h + px_i(4, scale);
 
-    let scan_meta = if scans_inflight > 0 {
-        format!("Running diagnostics ({scans_inflight} active)…")
-    } else if let Some(ts) = last_scan_time {
-        format!("Last scan: {ts} · {} checks verified", summary.total)
-    } else {
-        format!("{} diagnostic checks ready", summary.total)
-    };
     if y + card_h >= clip_y0 && y <= clip_y1 {
-        surf.draw_text(
+        draw_wrapped_block(
+            surf,
             text,
-            cx0,
-            cy + sub_met.ascent_phys,
-            cx0 + center_avail_w,
             &scan_meta,
+            cx0,
+            cy,
+            center_avail_w,
             11.5,
             scale,
             FontRole::UiRegular,
             pal.tok.muted,
+            clip_y0,
+            clip_y1,
         );
     }
-    cy += sub_met.line_height_phys + px_i(10, scale);
+    cy += sub_h + px_i(10, scale);
 
     // Clickable summary pills: N Passed | N Warnings | N Errors
     let mut px = cx0;
@@ -3370,20 +3169,20 @@ fn draw_filter_bar(
     let dot_d = px_i(6, scale);
 
     let chips: [(FilterMode, String, Option<Rgb>); 4] = [
-        (FilterMode::All, format!("All ({})", summary.total), None),
+        (FilterMode::All, crate::i18n::filter_chip_label("All", summary.total), None),
         (
             FilterMode::Issues,
-            format!("Issues ({})", summary.errors),
+            crate::i18n::filter_chip_label("Issues", summary.errors),
             Some(pal.tok.danger),
         ),
         (
             FilterMode::Warnings,
-            format!("Warnings ({})", summary.warnings),
+            crate::i18n::filter_chip_label("Warnings", summary.warnings),
             Some(pal.tok.warning),
         ),
         (
             FilterMode::Passed,
-            format!("Passed ({})", summary.passed),
+            crate::i18n::filter_chip_label("Passed", summary.passed),
             Some(pal.tok.success),
         ),
     ];
@@ -3469,9 +3268,9 @@ fn draw_filter_bar(
 
     // Right-aligned subtle context hint if it fits on the same line
     let hint = if active_filter == FilterMode::All {
-        format!("Tab: {}", TABS[active_tab])
+        crate::i18n::filter_tab_hint(TABS[active_tab])
     } else {
-        "Across all 5 diagnostic areas".to_string()
+        crate::i18n::tr("Across all 5 diagnostic areas").to_string()
     };
     let hmet = text.layout_line(&hint, 11.0, scale, FontRole::UiRegular);
     if cy == y && cx + px_i(12, scale) + hmet.width_phys <= x + w && y + chip_h >= clip_y0 && y <= clip_y1 {
@@ -3500,6 +3299,329 @@ fn eac_severity(gate: &EacGate) -> CheckSeverity {
     }
 }
 
+/// Draw the dedicated "Esports Latency Grade" hero card at the top of Tab 0.
+#[allow(clippy::too_many_arguments)]
+fn draw_esports_hero_card(
+    surf: &mut ShmSurface,
+    text: &mut TextEngine,
+    pal: &Palette,
+    scale: f32,
+    hits: &mut Vec<HitZone>,
+    hover: Option<HitId>,
+    report: Option<&EsportsGradeReport>,
+    x: i32,
+    y: i32,
+    w: i32,
+    clip_y0: i32,
+    clip_y1: i32,
+) -> i32 {
+    let pad_x = px_i(18, scale);
+    let pad_y = px_i(14, scale);
+    let gap = px_i(10, scale);
+    let inner_x = x + pad_x;
+    let inner_w = (w - pad_x * 2).max(160);
+    let px1 = px_i(1, scale);
+    let r10 = ModernTokens::radius_px(pal.tok.r_input, inner_w, px_i(60, scale), scale);
+    let r_card = ModernTokens::radius_px(pal.tok.r_card, w, px_i(200, scale), scale);
+
+    let grade_col = match report.map(|r| r.grade) {
+        Some(Grade::SPlus) => (0x38, 0xbd, 0xf8),
+        Some(Grade::S) => pal.tok.success,
+        Some(Grade::A) => pal.info_vivid,
+        Some(Grade::B) => pal.tok.warning,
+        Some(Grade::C) => pal.tok.danger,
+        None => pal.info_vivid,
+    };
+
+    let btn_label = crate::i18n::tr("Re-audit");
+    let bw = measure_btn_w(text, btn_label, scale, false);
+    let btn_h = px_i(30, scale);
+    let badge_sz = px_i(42, scale);
+    let hdr_gap = px_i(12, scale);
+
+    let title_str = crate::i18n::tr("Esports Latency Grade");
+    let sub_str = match report {
+        Some(r) => crate::i18n::esports_sub_tr(r),
+        None => crate::i18n::tr("Auditing direct scanout, display sync, idle RAM, timers, CPU governor & input…").into(),
+    };
+    let title_avail = (inner_w - badge_sz - hdr_gap - bw - hdr_gap).max(100);
+    let title_h = measure_wrapped_height(text, title_str, title_avail, 15.0, scale, FontRole::UiBold);
+    let sub_h = measure_wrapped_height(text, &sub_str, title_avail, 11.5, scale, FontRole::UiRegular);
+    let hdr_h = badge_sz.max(title_h + px_i(2, scale) + sub_h).max(btn_h);
+
+    let tile_pad_x = px_i(11, scale);
+    let tile_pad_y = px_i(9, scale);
+    let tile_gap = px_i(8, scale);
+    let two_cols = inner_w >= px_i(560, scale);
+    let col_w = if two_cols {
+        (inner_w - tile_gap) / 2
+    } else {
+        inner_w
+    };
+    let tile_inner_w = (col_w - tile_pad_x * 2 - px_i(8, scale)).max(80);
+
+    let mut tile_heights: Vec<i32> = Vec::new();
+    if let Some(r) = report {
+        for chk in &r.checks {
+            let pts_txt = format!("{}/{}", chk.points, chk.max_points);
+            let pts_w = text.layout_line(&pts_txt, 11.0, scale, FontRole::UiBold).width_phys
+                + px_i(8, scale);
+            let t_w = (tile_inner_w - pts_w).max(60);
+            let chk_title = crate::i18n::tr(chk.title);
+            let chk_metric = crate::i18n::esports_check_metric_tr(chk);
+            let chk_advice = crate::i18n::esports_check_advice_tr(chk);
+            let th = measure_wrapped_height(text, chk_title, t_w, 12.0, scale, FontRole::UiBold);
+            let mh = measure_wrapped_height(text, &chk_metric, tile_inner_w, 11.5, scale, FontRole::UiRegular);
+            let ah = if chk_advice.is_empty() {
+                0
+            } else {
+                px_i(3, scale)
+                    + measure_wrapped_height(text, &chk_advice, tile_inner_w, 10.5, scale, FontRole::UiRegular)
+            };
+            tile_heights.push(tile_pad_y * 2 + th + px_i(3, scale) + mh + ah);
+        }
+    }
+
+    let mut body_h = 0i32;
+    if !tile_heights.is_empty() {
+        if two_cols {
+            for chunk in tile_heights.chunks(2) {
+                let rh = chunk.iter().copied().max().unwrap_or(0);
+                if body_h > 0 {
+                    body_h += tile_gap;
+                }
+                body_h += rh;
+            }
+        } else {
+            for h in &tile_heights {
+                if body_h > 0 {
+                    body_h += tile_gap;
+                }
+                body_h += *h;
+            }
+        }
+    }
+
+    let card_h = pad_y * 2 + hdr_h + if body_h > 0 { gap + body_h } else { 0 };
+    if y + card_h >= clip_y0 && y <= clip_y1 {
+        draw_card(surf, x, y, w, card_h, scale, &pal.tok);
+        let rim = mix_rgb(pal.tok.border, grade_col, if pal.tok.is_light { 0.40 } else { 0.52 });
+        stroke_rounded_rect(surf, x, y, w, card_h, r_card, px1, rim);
+    }
+
+    let mut cy = y + pad_y;
+    if cy + hdr_h >= clip_y0 && cy <= clip_y1 {
+        // Vivid grade emblem tile
+        let r_badge = ModernTokens::radius_px(pal.tok.r_tile, badge_sz, badge_sz, scale);
+        let badge_bg = mix_rgb(pal.tok.card, grade_col, if pal.tok.is_light { 0.16 } else { 0.24 });
+        let badge_fg = if pal.tok.is_light {
+            mix_rgb(grade_col, (0, 0, 0), 0.28)
+        } else {
+            grade_col
+        };
+        let badge_y = cy + (hdr_h - badge_sz) / 2;
+        fill_rounded_rect(surf, inner_x, badge_y, badge_sz, badge_sz, r_badge, badge_bg);
+        stroke_rounded_rect(surf, inner_x, badge_y, badge_sz, badge_sz, r_badge, px1, grade_col);
+        let g_txt = report.map_or("…", |r| r.grade.as_str());
+        let gmet = text.layout_line(g_txt, 17.5, scale, FontRole::UiBold);
+        surf.draw_text(
+            text,
+            inner_x + (badge_sz - gmet.width_phys) / 2,
+            badge_y + (badge_sz + gmet.ascent_phys - gmet.descent_phys) / 2,
+            inner_x + badge_sz,
+            g_txt,
+            17.5,
+            scale,
+            FontRole::UiBold,
+            badge_fg,
+        );
+
+        let tx = inner_x + badge_sz + hdr_gap;
+        let ty = cy + (hdr_h - (title_h + px_i(2, scale) + sub_h)).max(0) / 2;
+        draw_wrapped_block(
+            surf,
+            text,
+            title_str,
+            tx,
+            ty,
+            title_avail,
+            15.0,
+            scale,
+            FontRole::UiBold,
+            pal.tok.text,
+            clip_y0,
+            clip_y1,
+        );
+        draw_wrapped_block(
+            surf,
+            text,
+            &sub_str,
+            tx,
+            ty + title_h + px_i(2, scale),
+            title_avail,
+            11.5,
+            scale,
+            FontRole::UiRegular,
+            pal.tok.muted,
+            clip_y0,
+            clip_y1,
+        );
+    }
+
+    let bx = inner_x + inner_w - bw;
+    let by = cy + (hdr_h - btn_h) / 2;
+    draw_pill_button(
+        surf,
+        text,
+        pal,
+        scale,
+        hits,
+        hover,
+        HitId::ScanEsports,
+        btn_label,
+        bx,
+        by,
+        bw,
+        btn_h,
+        BtnKind::Secondary,
+        true,
+        clip_y0,
+        clip_y1,
+    );
+
+    if let Some(r) = report {
+        cy += hdr_h + gap;
+        let step = if two_cols { 2 } else { 1 };
+        let mut idx = 0usize;
+        while idx < r.checks.len() {
+            let row_h = if two_cols {
+                let h0 = tile_heights[idx];
+                let h1 = tile_heights.get(idx + 1).copied().unwrap_or(0);
+                h0.max(h1)
+            } else {
+                tile_heights[idx]
+            };
+            for c_off in 0..step {
+                let ci = idx + c_off;
+                if ci >= r.checks.len() {
+                    break;
+                }
+                let chk = &r.checks[ci];
+                let tx = inner_x + (c_off as i32) * (col_w + tile_gap);
+                let tw = if two_cols && c_off == 1 {
+                    inner_x + inner_w - tx
+                } else {
+                    col_w
+                };
+                if cy + row_h >= clip_y0 && cy <= clip_y1 {
+                    let st_col = match chk.state {
+                        CheckState::Pass => pal.tok.success,
+                        CheckState::Warn => pal.tok.warning,
+                        CheckState::Fail => pal.tok.danger,
+                    };
+                    fill_rounded_rect(surf, tx, cy, tw, row_h, r10, pal.tok.card2);
+                    stroke_rounded_rect(
+                        surf,
+                        tx,
+                        cy,
+                        tw,
+                        row_h,
+                        r10,
+                        px1,
+                        mix_rgb(pal.tok.border, st_col, 0.30),
+                    );
+                    let bar_w = px_i(3, scale);
+                    fill_rounded_rect(
+                        surf,
+                        tx + px_i(4, scale),
+                        cy + tile_pad_y,
+                        bar_w,
+                        (row_h - tile_pad_y * 2).max(4),
+                        (bar_w / 2).max(1),
+                        st_col,
+                    );
+
+                    let in_x = tx + tile_pad_x + px_i(4, scale);
+                    let in_w = (tw - tile_pad_x * 2 - px_i(4, scale)).max(60);
+                    let pts_txt = format!("{}/{}", chk.points, chk.max_points);
+                    let pmet = text.layout_line(&pts_txt, 11.0, scale, FontRole::UiBold);
+                    let t_w = (in_w - pmet.width_phys - px_i(8, scale)).max(50);
+                    let chk_title = crate::i18n::tr(chk.title);
+                    let chk_metric = crate::i18n::esports_check_metric_tr(chk);
+                    let chk_advice = crate::i18n::esports_check_advice_tr(chk);
+                    let th = measure_wrapped_height(text, chk_title, t_w, 12.0, scale, FontRole::UiBold);
+                    let pcol = match chk.state {
+                        CheckState::Pass => pal.good_fg,
+                        CheckState::Warn => pal.warn_fg,
+                        CheckState::Fail => pal.bad_fg,
+                    };
+                    let tmet = text.layout_line("Ag", 12.0, scale, FontRole::UiBold);
+                    surf.draw_text(
+                        text,
+                        in_x + in_w - pmet.width_phys,
+                        cy + tile_pad_y + tmet.ascent_phys,
+                        in_x + in_w,
+                        &pts_txt,
+                        11.0,
+                        scale,
+                        FontRole::UiBold,
+                        pcol,
+                    );
+                    draw_wrapped_block(
+                        surf,
+                        text,
+                        chk_title,
+                        in_x,
+                        cy + tile_pad_y,
+                        t_w,
+                        12.0,
+                        scale,
+                        FontRole::UiBold,
+                        pal.tok.text,
+                        clip_y0,
+                        clip_y1,
+                    );
+                    let my = cy + tile_pad_y + th + px_i(3, scale);
+                    let mh = draw_wrapped_block(
+                        surf,
+                        text,
+                        &chk_metric,
+                        in_x,
+                        my,
+                        in_w,
+                        11.5,
+                        scale,
+                        FontRole::UiRegular,
+                        pcol,
+                        clip_y0,
+                        clip_y1,
+                    );
+                    if !chk_advice.is_empty() {
+                        draw_wrapped_block(
+                            surf,
+                            text,
+                            &chk_advice,
+                            in_x,
+                            my + mh + px_i(3, scale),
+                            in_w,
+                            10.5,
+                            scale,
+                            FontRole::UiRegular,
+                            pal.tok.muted,
+                            clip_y0,
+                            clip_y1,
+                        );
+                    }
+                }
+            }
+            cy += row_h + tile_gap;
+            idx += step;
+        }
+    }
+
+    card_h
+}
+
 /// Draw the EAC v2 readiness card: summary pill plus one expandable row per gate. Returns its height.
 #[allow(clippy::too_many_arguments)]
 fn draw_eac_card(
@@ -3524,28 +3646,31 @@ fn draw_eac_card(
     let px1 = px_i(1, scale);
     let inner_x = x + pad_x;
     let inner_w = (w - pad_x * 2).max(120);
+    let eac_title = crate::i18n::tr(eac::TITLE);
     let btns = [
         CardBtn {
             id: HitId::CopyEacFix,
-            label: "Copy Fix Command",
+            label: crate::i18n::tr("Copy Fix Command"),
             kind: BtnKind::Primary,
             enabled: scan.is_some_and(|s| s.fix_command().is_some()),
         },
         CardBtn {
             id: HitId::ScanProcs,
-            label: "Re-check",
+            label: crate::i18n::tr("Re-check"),
             kind: BtnKind::Secondary,
             enabled: true,
         },
     ];
     let note = if scan.is_some_and(|s| !s.ready) {
-        "Read-only check of this PC's boot security. Click a row to show or hide its fix."
+        crate::i18n::tr(
+            "Read-only check of this PC's boot security. Click a row to show or hide its fix.",
+        )
     } else {
-        "Read-only check of this PC's boot security."
+        crate::i18n::tr("Read-only check of this PC's boot security.")
     };
 
     // Measure
-    let hdr_h = measure_card_header_h(text, eac::TITLE, sev, &btns, inner_w, scale);
+    let hdr_h = measure_card_header_h(text, eac_title, sev, &btns, inner_w, scale);
     let pill_h = px_i(26, scale);
     let note_h = measure_wrapped_height(text, note, inner_w, 11.5, scale, FontRole::UiRegular);
     let row_pad = px_i(6, scale);
@@ -3560,18 +3685,21 @@ fn draw_eac_card(
     let body_w = (inner_w - row_pad - badge_col - chev_w).max(80);
     let mut rows = Vec::new();
     for (idx, g) in scan.iter().flat_map(|s| s.gates.iter()).enumerate() {
-        let title_h = measure_wrapped_height(text, g.title, body_w, 12.0, scale, FontRole::UiBold);
-        let mut body = g.detail.clone();
+        let gtitle = crate::i18n::tr(g.title);
+        let title_h = measure_wrapped_height(text, gtitle, body_w, 12.0, scale, FontRole::UiBold);
+        let mut body = crate::i18n::eac_gate_detail_tr(g).into_owned();
         if open.get(idx) == Some(&true) && !g.fix.is_empty() {
-            body.push_str("\nFix: ");
-            body.push_str(g.fix);
+            body.push_str(crate::i18n::eac_fix_prefix());
+            body.push_str(crate::i18n::tr(g.fix));
         }
         let body_h = measure_wrapped_height(text, &body, body_w, 11.5, scale, FontRole::UiRegular);
-        rows.push((g, title_h, body, (title_h + body_h).max(badge_h) + row_pad * 2));
+        rows.push((g, gtitle, title_h, body, (title_h + body_h).max(badge_h) + row_pad * 2));
     }
-    let rows_h: i32 = rows.iter().map(|r| r.3).sum();
+    let rows_h: i32 = rows.iter().map(|r| r.4).sum();
     // Red warning under the fix (e.g. lockdown with an out-of-tree GPU driver loaded).
-    let warn_text = scan.and_then(eac_warning_text);
+    let warn_text = scan
+        .and_then(eac_warning_text)
+        .map(|w| crate::i18n::eac_warning_tr(&w).into_owned());
     let warn_h = warn_text.as_deref().map_or(0, |w| {
         gap + measure_wrapped_height(text, w, inner_w, 11.5, scale, FontRole::UiBold)
     });
@@ -3583,27 +3711,30 @@ fn draw_eac_card(
     }
     let mut cy = y + pad_y;
     cy += draw_card_header(
-        surf, text, pal, scale, hits, hover, inner_x, cy, inner_w, eac::TITLE, sev, &btns, clip_y0,
+        surf, text, pal, scale, hits, hover, inner_x, cy, inner_w, eac_title, sev, &btns, clip_y0,
         clip_y1,
     ) + gap;
 
     if cy + pill_h >= clip_y0 && cy <= clip_y1 {
-        let label = scan.map_or("Checking…", |s| s.summary.as_str());
+        let label = scan.map_or_else(
+            || crate::i18n::tr("Checking…").to_string(),
+            crate::i18n::eac_summary_tr,
+        );
         let (_, bg, bdr, fg, dot) = pal.badge_colors(sev);
-        let pw = measure_hero_stat_pill_w(text, label, scale).min(inner_w);
+        let pw = measure_hero_stat_pill_w(text, &label, scale).min(inner_w);
         let r = ModernTokens::radius_px(pal.tok.r_pill, pw, pill_h, scale);
         fill_rounded_rect(surf, inner_x, cy, pw, pill_h, r, bg);
         stroke_rounded_rect(surf, inner_x, cy, pw, pill_h, r, px1, bdr);
         let d = px_i(7, scale);
         let dx = inner_x + px_i(10, scale);
         fill_rounded_rect(surf, dx, cy + (pill_h - d) / 2, d, d, d / 2, dot);
-        let met = text.layout_line(label, 11.5, scale, FontRole::UiBold);
+        let met = text.layout_line(&label, 11.5, scale, FontRole::UiBold);
         surf.draw_text(
             text,
             dx + d + px_i(6, scale),
             cy + (pill_h + met.ascent_phys - met.descent_phys) / 2,
             inner_x + pw - px_i(6, scale),
-            label,
+            &label,
             11.5,
             scale,
             FontRole::UiBold,
@@ -3626,7 +3757,7 @@ fn draw_eac_card(
         clip_y1,
     ) + gap;
 
-    for (idx, (g, title_h, body, row_h)) in rows.iter().enumerate() {
+    for (idx, (g, gtitle, title_h, body, row_h)) in rows.iter().enumerate() {
         let id = HitId::EacGate(idx);
         let expandable = !g.fix.is_empty();
         if cy + row_h >= clip_y0 && cy <= clip_y1 {
@@ -3666,7 +3797,7 @@ fn draw_eac_card(
         draw_wrapped_block(
             surf,
             text,
-            g.title,
+            gtitle,
             tx,
             cy + row_pad,
             body_w,
@@ -3755,10 +3886,30 @@ const NAV_ITEM_CHROME_W: i32 = 12 + 13 + 17 + 9 + 6 + 7 + 12 + 12 + 4; // + 4 ro
 fn sidebar_width(text: &mut TextEngine, scale: f32) -> i32 {
     let widest = TABS
         .iter()
-        .map(|t| text.layout_line(t, 12.0, scale, FontRole::UiBold).width_phys)
+        .map(|t| {
+            let w_en = text.layout_line(t, 12.0, scale, FontRole::UiBold).width_phys;
+            let w_tr = text
+                .layout_line(crate::i18n::tr(t), 12.0, scale, FontRole::UiBold)
+                .width_phys;
+            w_en.max(w_tr)
+        })
         .max()
         .unwrap_or(0);
-    px_i(SIDEBAR_MIN_W, scale).max(widest + px_i(NAV_ITEM_CHROME_W, scale))
+    let brand_w = text
+        .layout_line(crate::i18n::tr(DISPLAY_NAME), 14.0, scale, FontRole::UiBold)
+        .width_phys
+        .max(
+            text.layout_line(crate::i18n::tr("Health Diagnostics"), 10.5, scale, FontRole::UiRegular)
+                .width_phys,
+        );
+    let run_btn_w = text
+        .layout_line(crate::i18n::tr("Run Check Again"), 12.0, scale, FontRole::UiBold)
+        .width_phys
+        + px_i(56, scale);
+    px_i(SIDEBAR_MIN_W, scale)
+        .max(widest + px_i(NAV_ITEM_CHROME_W, scale))
+        .max(brand_w + px_i(12 + 30 + 10 + 14, scale))
+        .max(run_btn_w)
 }
 
 fn render_frame(
@@ -3793,12 +3944,13 @@ fn render_frame(
 
     // Reserve height for optional gate banner pinned at top of right column
     if let Some(ref why) = state.gate_reason {
+        let why_tr = crate::i18n::safety_tr(why);
         let gpad_x = px_i(14, scale);
         let gpad_y = px_i(8, scale);
         let gmargin = px_i(10, scale);
         let gh_text = measure_wrapped_height(
             text,
-            why,
+            &why_tr,
             (main_w - gmargin * 2 - gpad_x * 2).max(80),
             11.5,
             scale,
@@ -3836,6 +3988,7 @@ fn render_frame(
         state.hover_hit,
         &summary,
         state.filter_mode,
+        state.data.esports_grade.as_ref(),
         state.last_scan_time.as_deref(),
         state.scans_inflight,
         content_x,
@@ -3874,14 +4027,16 @@ fn render_frame(
 
         if matched.is_empty() {
             let empty_msg = match state.filter_mode {
-                FilterMode::Issues => {
-                    "No failing checks — all scanned diagnostics are clear of critical errors."
+                FilterMode::Issues => crate::i18n::tr(
+                    "No failing checks — all scanned diagnostics are clear of critical errors.",
+                ),
+                FilterMode::Warnings => crate::i18n::tr(
+                    "No warnings detected across processes, hardware, display, audio, storage, or shell.",
+                ),
+                FilterMode::Passed => {
+                    crate::i18n::tr("No checks have passed yet — diagnostics may still be scanning.")
                 }
-                FilterMode::Warnings => {
-                    "No warnings detected across processes, hardware, display, audio, storage, or shell."
-                }
-                FilterMode::Passed => "No checks have passed yet — diagnostics may still be scanning.",
-                FilterMode::All => "No diagnostic checks found.",
+                FilterMode::All => crate::i18n::tr("No diagnostic checks found."),
             };
             let mh = measure_wrapped_height(
                 text,
@@ -3922,7 +4077,8 @@ fn render_frame(
                 vp_y0,
                 vp_y1,
             ) + card_gap;
-            let bw_all = measure_btn_w(text, "Show All Checks", scale, true);
+            let show_all_lbl = crate::i18n::tr("Show All Checks");
+            let bw_all = measure_btn_w(text, show_all_lbl, scale, true);
             draw_pill_button(
                 surf,
                 text,
@@ -3931,7 +4087,7 @@ fn render_frame(
                 &mut state.hits,
                 state.hover_hit,
                 HitId::Filter(FilterMode::All),
-                "Show All Checks",
+                show_all_lbl,
                 content_x + card_pad_x,
                 cy,
                 bw_all,
@@ -3952,23 +4108,31 @@ fn render_frame(
                     };
                     btns.push(CardBtn {
                         id: aid,
-                        label: albl,
+                        label: crate::i18n::tr(albl),
                         kind: akind,
                         enabled,
                     });
                 }
                 btns.push(CardBtn {
                     id: HitId::OpenCheckTab(item.tab_idx),
-                    label: "Open…",
+                    label: crate::i18n::tr("Open…"),
                     kind: BtnKind::Secondary,
                     enabled: true,
                 });
 
-                let hdr_h = measure_card_header_h(text, item.title, item.severity, &btns, inner_w, scale);
+                let item_title = crate::i18n::tr(item.title);
+                let item_cat = crate::i18n::tr(item.category);
+                let item_detail = crate::i18n::diag_detail_tr(
+                    item.tab_idx,
+                    item.category,
+                    &state.data,
+                    &item.detail,
+                );
+                let hdr_h = measure_card_header_h(text, item_title, item.severity, &btns, inner_w, scale);
                 let cat_h = px_i(22, scale);
                 let det_h = measure_wrapped_height(
                     text,
-                    &item.detail,
+                    &item_detail,
                     inner_w,
                     12.0,
                     scale,
@@ -3989,7 +4153,7 @@ fn render_frame(
                     content_x + card_pad_x,
                     cy,
                     inner_w,
-                    item.title,
+                    item_title,
                     item.severity,
                     &btns,
                     vp_y0,
@@ -4003,14 +4167,14 @@ fn render_frame(
                         scale,
                         content_x + card_pad_x,
                         cy,
-                        item.category,
+                        item_cat,
                     );
                 }
                 cy += cat_h + px_i(8, scale);
                 draw_wrapped_block(
                     surf,
                     text,
-                    &item.detail,
+                    &item_detail,
                     content_x + card_pad_x,
                     cy,
                     inner_w,
@@ -4034,7 +4198,7 @@ fn render_frame(
                 content_x,
                 y + h1_metrics.ascent_phys,
                 content_x + content_w,
-                TAB_HEADINGS[state.active_tab],
+                crate::i18n::tr(TAB_HEADINGS[state.active_tab]),
                 17.5,
                 scale,
                 FontRole::UiBold,
@@ -4047,6 +4211,22 @@ fn render_frame(
 
         match state.active_tab {
             0 => {
+                // Hero Card: Esports Latency Grade (S+..C)
+                y += draw_esports_hero_card(
+                    surf,
+                    text,
+                    &pal,
+                    scale,
+                    &mut state.hits,
+                    state.hover_hit,
+                    state.data.esports_grade.as_ref(),
+                    content_x,
+                    y,
+                    content_w,
+                    vp_y0,
+                    vp_y1,
+                ) + gap;
+
                 // Card 0: Anti-Cheat Readiness (Kernel & Boot Security)
                 y += draw_eac_card(
                     surf,
@@ -4067,15 +4247,16 @@ fn render_frame(
 
                 // Card 1: Invisible GPU Processes & Game Leftovers
                 let sev0 = diag_items[0].severity;
+                let proc_card_title = crate::i18n::tr("Invisible GPU Processes & Game Leftovers");
                 let hdr_btns = [CardBtn {
                     id: HitId::ScanProcs,
-                    label: "Scan Processes",
+                    label: crate::i18n::tr("Scan Processes"),
                     kind: BtnKind::Secondary,
                     enabled: true,
                 }];
                 let hdr_h = measure_card_header_h(
                     text,
-                    "Invisible GPU Processes & Game Leftovers",
+                    proc_card_title,
                     sev0,
                     &hdr_btns,
                     inner_w,
@@ -4089,24 +4270,37 @@ fn render_frame(
                     scale,
                     FontRole::UiRegular,
                 );
+                let min_unit = if crate::i18n::is_uk() { "хв" } else { "m" };
                 let proc_rows: Vec<[String; 4]> = state
                     .proc_items
                     .iter()
                     .map(|it| {
+                        let reasons: Vec<String> = it
+                            .reasons
+                            .iter()
+                            .map(|r| crate::i18n::translate_proc_reason(r).into_owned())
+                            .collect();
                         [
                             it.name.clone(),
                             it.pid.to_string(),
-                            format!("{}m / {:.1}%", it.idle_min, it.cpu_pct),
-                            it.reasons.join("; "),
+                            format!("{}{min_unit} / {:.1}%", it.idle_min, it.cpu_pct),
+                            reasons.join("; "),
                         ]
                     })
                     .collect();
+                let proc_headers = [
+                    crate::i18n::tr("Process"),
+                    crate::i18n::tr("PID"),
+                    crate::i18n::tr("Idle / CPU"),
+                    crate::i18n::tr("Reason"),
+                ];
                 let proc_tbl = layout_table(
                     text,
                     scale,
                     inner_w,
                     px_i(124, scale),
                     [24, 11, 16, 49],
+                    proc_headers,
                     &proc_rows,
                 );
                 // Only offer the row actions when a flagged process is actually selected.
@@ -4116,13 +4310,13 @@ fn render_frame(
                 let foot_btns = [
                     CardBtn {
                         id: HitId::CloseProc,
-                        label: "Close Cleanly (SIGTERM)",
+                        label: crate::i18n::tr("Close Cleanly (SIGTERM)"),
                         kind: BtnKind::Danger,
                         enabled: has_sel,
                     },
                     CardBtn {
                         id: HitId::IgnoreProc,
-                        label: "Ignore App",
+                        label: crate::i18n::tr("Ignore App"),
                         kind: BtnKind::Secondary,
                         enabled: has_sel,
                     },
@@ -4150,7 +4344,7 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    "Invisible GPU Processes & Game Leftovers",
+                    proc_card_title,
                     sev0,
                     &hdr_btns,
                     vp_y0,
@@ -4178,12 +4372,12 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    ["Process", "PID", "Idle / CPU", "Reason"],
+                    proc_headers,
                     &proc_tbl,
                     state.selected_proc_row,
                     state.hover_hit,
                     Some(&HitId::ProcRow),
-                    "No stuck hidden GPU processes or orphaned helpers detected.",
+                    crate::i18n::tr("No stuck hidden GPU processes or orphaned helpers detected."),
                     &mut state.hits,
                     vp_y0,
                     vp_y1,
@@ -4206,20 +4400,29 @@ fn render_frame(
 
                 // Card 2: Gaming Hardware Path & Latency Audit (Read-Only)
                 let sev1 = diag_items[1].severity;
+                let hw_card_title =
+                    crate::i18n::tr("Gaming Hardware Path & Latency Audit (Read-Only)");
                 let hdr2_h = measure_card_header_h(
                     text,
-                    "Gaming Hardware Path & Latency Audit (Read-Only)",
+                    hw_card_title,
                     sev1,
                     &[],
                     inner_w,
                     scale,
                 );
+                let hw_headers = [
+                    crate::i18n::tr("Device"),
+                    crate::i18n::tr("Bus / Path"),
+                    crate::i18n::tr("Status"),
+                    crate::i18n::tr("Advice"),
+                ];
                 let hw_tbl = layout_table(
                     text,
                     scale,
                     inner_w,
                     px_i(150, scale),
                     [20, 22, 29, 29],
+                    hw_headers,
                     &state.hw_rows,
                 );
                 let c2_h = card_pad_y * 2 + hdr2_h + card_gap + hw_tbl.total_h;
@@ -4237,7 +4440,7 @@ fn render_frame(
                     bx0,
                     cy2,
                     inner_w,
-                    "Gaming Hardware Path & Latency Audit (Read-Only)",
+                    hw_card_title,
                     sev1,
                     &[],
                     vp_y0,
@@ -4251,12 +4454,12 @@ fn render_frame(
                     bx0,
                     cy2,
                     inner_w,
-                    ["Device", "Bus / Path", "Status", "Advice"],
+                    hw_headers,
                     &hw_tbl,
                     None,
                     None,
                     None,
-                    "No USB gaming peripherals or PCIe GPU/NVMe devices detected.",
+                    crate::i18n::tr("No USB gaming peripherals or PCIe GPU/NVMe devices detected."),
                     &mut state.hits,
                     vp_y0,
                     vp_y1,
@@ -4266,15 +4469,17 @@ fn render_frame(
             1 => {
                 // Card 1: GPU Driver, Decode, Vulkan & Environment
                 let sev2 = diag_items[2].severity;
+                let gpu_card_title =
+                    crate::i18n::tr("GPU Driver, Decode, Vulkan & Environment");
                 let btns1 = [CardBtn {
                     id: HitId::ScanGpu,
-                    label: "Scan Graphics",
+                    label: crate::i18n::tr("Scan Graphics"),
                     kind: BtnKind::Secondary,
                     enabled: true,
                 }];
                 let hdr1_h = measure_card_header_h(
                     text,
-                    "GPU Driver, Decode, Vulkan & Environment",
+                    gpu_card_title,
                     sev2,
                     &btns1,
                     inner_w,
@@ -4303,7 +4508,7 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    "GPU Driver, Decode, Vulkan & Environment",
+                    gpu_card_title,
                     sev2,
                     &btns1,
                     vp_y0,
@@ -4327,15 +4532,17 @@ fn render_frame(
 
                 // Card 2: 2-Tier GPU VRAM Health & Memory Test
                 let sev3 = diag_items[3].severity;
+                let vram_card_title =
+                    crate::i18n::tr("2-Tier GPU VRAM Health & Memory Test");
                 let btns2 = [CardBtn {
                     id: HitId::RunVramTest,
-                    label: "Run Quick VRAM Pattern Test",
+                    label: crate::i18n::tr("Run Quick VRAM Pattern Test"),
                     kind: BtnKind::Primary,
                     enabled: true,
                 }];
                 let hdr2_h = measure_card_header_h(
                     text,
-                    "2-Tier GPU VRAM Health & Memory Test",
+                    vram_card_title,
                     sev3,
                     &btns2,
                     inner_w,
@@ -4372,7 +4579,7 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    "2-Tier GPU VRAM Health & Memory Test",
+                    vram_card_title,
                     sev3,
                     &btns2,
                     vp_y0,
@@ -4410,20 +4617,30 @@ fn render_frame(
 
                 // Card 3: Live Display Link, DSC & Cable Health Telemetry
                 let sev4 = diag_items[4].severity;
+                let disp_card_title =
+                    crate::i18n::tr("Live Display Link, DSC & Cable Health Telemetry");
                 let hdr3_h = measure_card_header_h(
                     text,
-                    "Live Display Link, DSC & Cable Health Telemetry",
+                    disp_card_title,
                     sev4,
                     &[],
                     inner_w,
                     scale,
                 );
+                let disp_headers = [
+                    crate::i18n::tr("Output"),
+                    crate::i18n::tr("Mode"),
+                    crate::i18n::tr("Link Rate"),
+                    crate::i18n::tr("Compression"),
+                    crate::i18n::tr("Cable Health"),
+                ];
                 let disp_tbl = layout_table(
                     text,
                     scale,
                     inner_w,
                     px_i(118, scale),
                     [22, 17, 18, 17, 26],
+                    disp_headers,
                     &state.disp_rows,
                 );
                 let c3_h = card_pad_y * 2 + hdr3_h + card_gap + disp_tbl.total_h;
@@ -4441,7 +4658,7 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    "Live Display Link, DSC & Cable Health Telemetry",
+                    disp_card_title,
                     sev4,
                     &[],
                     vp_y0,
@@ -4455,12 +4672,12 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    ["Output", "Mode", "Link Rate", "Compression", "Cable Health"],
+                    disp_headers,
                     &disp_tbl,
                     None,
                     None,
                     None,
-                    "No active display connectors reported.",
+                    crate::i18n::tr("No active display connectors reported."),
                     &mut state.hits,
                     vp_y0,
                     vp_y1,
@@ -4470,15 +4687,17 @@ fn render_frame(
             2 => {
                 // Card 1: Audio Stack
                 let sev5 = diag_items[5].severity;
+                let audio_title =
+                    crate::i18n::tr("Audio Stack (PipeWire, WirePlumber, Dummy Output, BT HFP)");
                 let btns1 = [CardBtn {
                     id: HitId::RestartAudio,
-                    label: "Restart Audio Stack",
+                    label: crate::i18n::tr("Restart Audio Stack"),
                     kind: BtnKind::Secondary,
                     enabled: state.gate_reason.is_none(),
                 }];
                 let hdr1_h = measure_card_header_h(
                     text,
-                    "Audio Stack (PipeWire, WirePlumber, Dummy Output, BT HFP)",
+                    audio_title,
                     sev5,
                     &btns1,
                     inner_w,
@@ -4507,7 +4726,7 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    "Audio Stack (PipeWire, WirePlumber, Dummy Output, BT HFP)",
+                    audio_title,
                     sev5,
                     &btns1,
                     vp_y0,
@@ -4531,9 +4750,10 @@ fn render_frame(
 
                 // Card 2: Bluetooth Controller
                 let sev6 = diag_items[6].severity;
+                let bt_title = crate::i18n::tr("Bluetooth Controller (Firmware & USB Radio)");
                 let hdr2_h = measure_card_header_h(
                     text,
-                    "Bluetooth Controller (Firmware & USB Radio)",
+                    bt_title,
                     sev6,
                     &[],
                     inner_w,
@@ -4562,7 +4782,7 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    "Bluetooth Controller (Firmware & USB Radio)",
+                    bt_title,
                     sev6,
                     &[],
                     vp_y0,
@@ -4586,23 +4806,25 @@ fn render_frame(
 
                 // Card 3: Network Troubleshooter
                 let sev7 = diag_items[7].severity;
+                let net_title =
+                    crate::i18n::tr("Network Troubleshooter (Link → Router → DNS → Internet)");
                 let btns3 = [
                     CardBtn {
                         id: HitId::ProbeNet,
-                        label: "Test Internet Reachability",
+                        label: crate::i18n::tr("Test Internet Reachability"),
                         kind: BtnKind::Secondary,
                         enabled: true,
                     },
                     CardBtn {
                         id: HitId::FlushDns,
-                        label: "Flush DNS Cache",
+                        label: crate::i18n::tr("Flush DNS Cache"),
                         kind: BtnKind::Secondary,
                         enabled: state.gate_reason.is_none(),
                     },
                 ];
                 let hdr3_h = measure_card_header_h(
                     text,
-                    "Network Troubleshooter (Link → Router → DNS → Internet)",
+                    net_title,
                     sev7,
                     &btns3,
                     inner_w,
@@ -4631,7 +4853,7 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    "Network Troubleshooter (Link → Router → DNS → Internet)",
+                    net_title,
                     sev7,
                     &btns3,
                     vp_y0,
@@ -4656,23 +4878,24 @@ fn render_frame(
             3 => {
                 // Card 1: Storage, TRIM, NTFS & Packages
                 let sev8 = diag_items[8].severity;
+                let st_title = crate::i18n::tr("Storage, TRIM, NTFS & Packages");
                 let btns1 = [
                     CardBtn {
                         id: HitId::ScanStorageSmart,
-                        label: "Check SMART & Packages",
+                        label: crate::i18n::tr("Check SMART & Packages"),
                         kind: BtnKind::Secondary,
                         enabled: true,
                     },
                     CardBtn {
                         id: HitId::RepairPackages,
-                        label: "Repair Packages",
+                        label: crate::i18n::tr("Repair Packages"),
                         kind: BtnKind::Secondary,
                         enabled: true,
                     },
                 ];
                 let hdr1_h = measure_card_header_h(
                     text,
-                    "Storage, TRIM, NTFS & Packages",
+                    st_title,
                     sev8,
                     &btns1,
                     inner_w,
@@ -4701,7 +4924,7 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    "Storage, TRIM, NTFS & Packages",
+                    st_title,
                     sev8,
                     &btns1,
                     vp_y0,
@@ -4725,9 +4948,10 @@ fn render_frame(
 
                 // Card 2: 3-Tier RAM Diagnostics
                 let sev9 = diag_items[9].severity;
+                let ram_title = crate::i18n::tr("3-Tier RAM Diagnostics");
                 let hdr2_h = measure_card_header_h(
                     text,
-                    "3-Tier RAM Diagnostics",
+                    ram_title,
                     sev9,
                     &[],
                     inner_w,
@@ -4744,19 +4968,19 @@ fn render_frame(
                 let ram_btns = [
                     CardBtn {
                         id: HitId::StartRamTest,
-                        label: "Run Quick Live RAM Test",
+                        label: crate::i18n::tr("Run Quick Live RAM Test"),
                         kind: BtnKind::Primary,
                         enabled: !state.ram_running,
                     },
                     CardBtn {
                         id: HitId::CancelRamTest,
-                        label: "Cancel",
+                        label: crate::i18n::tr("Cancel"),
                         kind: BtnKind::Secondary,
                         enabled: state.ram_running,
                     },
                     CardBtn {
                         id: HitId::BootMemtest,
-                        label: "Boot Memory Test & Instructions",
+                        label: crate::i18n::tr("Boot Memory Test & Instructions"),
                         kind: BtnKind::Danger,
                         enabled: true,
                     },
@@ -4799,7 +5023,7 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    "3-Tier RAM Diagnostics",
+                    ram_title,
                     sev9,
                     &[],
                     vp_y0,
@@ -4910,23 +5134,25 @@ fn render_frame(
             _ => {
                 // Card 1: Shell Health (`nfua-shell --doctor`) & Failed Units
                 let sev10 = diag_items[10].severity;
+                let shell_card_title =
+                    crate::i18n::tr("Shell Health (nfua-shell --doctor) & Failed Units");
                 let btns1 = [
                     CardBtn {
                         id: HitId::RunDoctor,
-                        label: "Run Shell Doctor",
+                        label: crate::i18n::tr("Run Shell Doctor"),
                         kind: BtnKind::Secondary,
                         enabled: true,
                     },
                     CardBtn {
                         id: HitId::RestartShellSvc,
-                        label: "Restart Failed Shell Service",
+                        label: crate::i18n::tr("Restart Failed Shell Service"),
                         kind: BtnKind::Secondary,
                         enabled: state.gate_reason.is_none(),
                     },
                 ];
                 let hdr1_h = measure_card_header_h(
                     text,
-                    "Shell Health (nfua-shell --doctor) & Failed Units",
+                    shell_card_title,
                     sev10,
                     &btns1,
                     inner_w,
@@ -4956,7 +5182,7 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    "Shell Health (nfua-shell --doctor) & Failed Units",
+                    shell_card_title,
                     sev10,
                     &btns1,
                     vp_y0,
@@ -5023,16 +5249,56 @@ fn render_frame(
                 } else {
                     CheckSeverity::Info
                 };
+                let wd_title = crate::i18n::tr(
+                    "Opt-In Background Watchdog (0 MB Idle RAM via Systemd Timer)",
+                );
                 let hdr2_h = measure_card_header_h(
                     text,
-                    "Opt-In Background Watchdog (0 MB Idle RAM via Systemd Timer)",
+                    wd_title,
                     wd_sev,
                     &[],
                     inner_w,
                     scale,
                 );
-                let chk_h = px_i(26, scale);
+                let tog_w = px_i(42, scale);
+                let tog_h = px_i(22, scale);
+                let tog_lbl = crate::i18n::tr(
+                    "Enable background System Check timer (every 2-3 hours; skips fullscreen games)",
+                );
+                let tog_text_w = (inner_w - tog_w - px_i(10, scale)).max(80);
+                let tog_th = measure_wrapped_height(
+                    text,
+                    tog_lbl,
+                    tog_text_w,
+                    12.0,
+                    scale,
+                    FontRole::UiRegular,
+                );
+                let chk_h = px_i(26, scale).max(tog_th);
+                let mode_lbl = crate::i18n::tr("Watchdog mode:");
+                let lbl_w = text
+                    .layout_line(mode_lbl, 12.0, scale, FontRole::UiRegular)
+                    .width_phys
+                    + px_i(10, scale);
+                let max_mode_w = WATCHDOG_MODES
+                    .iter()
+                    .map(|(_, v)| {
+                        text.layout_line(crate::i18n::tr(v), 12.0, scale, FontRole::UiRegular)
+                            .width_phys
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    + px_i(40, scale);
                 let cmb_h = px_i(32, scale);
+                let cmb_wraps = lbl_w + max_mode_w > inner_w && lbl_w + px_i(180, scale) > inner_w;
+                let lbl_line_h = text
+                    .layout_line("Ag", 12.0, scale, FontRole::UiRegular)
+                    .line_height_phys;
+                let cmb_row_h = if cmb_wraps {
+                    lbl_line_h + px_i(6, scale) + cmb_h
+                } else {
+                    cmb_h
+                };
                 let hist_h = measure_wrapped_height(
                     text,
                     &state.history_text,
@@ -5046,7 +5312,7 @@ fn render_frame(
                     + card_gap
                     + chk_h
                     + card_gap
-                    + cmb_h
+                    + cmb_row_h
                     + card_gap
                     + hist_h;
                 if y + c2_h >= vp_y0 && y <= vp_y1 {
@@ -5063,7 +5329,7 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    "Opt-In Background Watchdog (0 MB Idle RAM via Systemd Timer)",
+                    wd_title,
                     wd_sev,
                     &[],
                     vp_y0,
@@ -5071,22 +5337,24 @@ fn render_frame(
                 ) + card_gap;
 
                 // Full-pill Toggle Switch row
-                let tog_w = px_i(42, scale);
-                let tog_h = px_i(22, scale);
                 let checked = state.watchdog_enabled();
                 let bmet = text.layout_line("Ag", 12.0, scale, FontRole::UiRegular);
                 if cy + chk_h >= vp_y0 && cy <= vp_y1 {
                     draw_toggle_switch(surf, bx0, cy + (chk_h - tog_h) / 2, tog_w, tog_h, checked, &pal.tok);
-                    surf.draw_text(
+                    let ty_text = cy + ((chk_h - tog_th) / 2).max(0);
+                    draw_wrapped_block(
+                        surf,
                         text,
+                        tog_lbl,
                         bx0 + tog_w + px_i(10, scale),
-                        cy + (chk_h + bmet.ascent_phys - bmet.descent_phys) / 2,
-                        bx0 + inner_w,
-                        "Enable background System Check timer (every 2-3 hours; skips fullscreen games)",
+                        ty_text,
+                        tog_text_w,
                         12.0,
                         scale,
                         FontRole::UiRegular,
                         pal.tok.text,
+                        vp_y0,
+                        vp_y1,
                     );
                 }
                 push_clipped_hit(
@@ -5100,25 +5368,39 @@ fn render_frame(
                 cy += chk_h + card_gap;
 
                 // Watchdog mode combobox (10 lpx Code C input)
-                let lbl_w = text
-                    .layout_line("Watchdog mode:", 12.0, scale, FontRole::UiRegular)
-                    .width_phys
-                    + px_i(10, scale);
                 let cur_mode_label = WATCHDOG_MODES
                     .iter()
                     .find(|(k, _)| *k == state.watchdog_mode())
-                    .map(|(_, v)| *v)
-                    .unwrap_or(WATCHDOG_MODES[0].1);
-                let cmb_w = px_i(330, scale).min((inner_w - lbl_w).max(160));
-                let cmb_x = bx0 + lbl_w;
+                    .map(|(_, v)| crate::i18n::tr(v))
+                    .unwrap_or_else(|| crate::i18n::tr(WATCHDOG_MODES[0].1));
+                let (cmb_x, cmb_y, cmb_w) = if cmb_wraps {
+                    (
+                        bx0,
+                        cy + lbl_line_h + px_i(6, scale),
+                        px_i(330, scale).max(max_mode_w).min(inner_w),
+                    )
+                } else {
+                    (
+                        bx0 + lbl_w,
+                        cy,
+                        px_i(330, scale)
+                            .max(max_mode_w)
+                            .min((inner_w - lbl_w).max(160)),
+                    )
+                };
                 let cmb_hov = state.hover_hit == Some(HitId::WatchdogCombo);
-                if cy + cmb_h >= vp_y0 && cy <= vp_y1 {
+                if cy + cmb_row_h >= vp_y0 && cy <= vp_y1 {
+                    let lbl_y = if cmb_wraps {
+                        cy + bmet.ascent_phys
+                    } else {
+                        cy + (cmb_h + bmet.ascent_phys - bmet.descent_phys) / 2
+                    };
                     surf.draw_text(
                         text,
                         bx0,
-                        cy + (cmb_h + bmet.ascent_phys - bmet.descent_phys) / 2,
-                        bx0 + lbl_w,
-                        "Watchdog mode:",
+                        lbl_y,
+                        bx0 + inner_w,
+                        mode_lbl,
                         12.0,
                         scale,
                         FontRole::UiRegular,
@@ -5132,12 +5414,12 @@ fn render_frame(
                     } else {
                         pal.tok.border
                     };
-                    fill_rounded_rect(surf, cmb_x, cy, cmb_w, cmb_h, r10, c_bg);
-                    stroke_rounded_rect(surf, cmb_x, cy, cmb_w, cmb_h, r10, px1, c_bdr);
+                    fill_rounded_rect(surf, cmb_x, cmb_y, cmb_w, cmb_h, r10, c_bg);
+                    stroke_rounded_rect(surf, cmb_x, cmb_y, cmb_w, cmb_h, r10, px1, c_bdr);
                     surf.draw_text(
                         text,
                         cmb_x + px_i(12, scale),
-                        cy + (cmb_h + bmet.ascent_phys - bmet.descent_phys) / 2,
+                        cmb_y + (cmb_h + bmet.ascent_phys - bmet.descent_phys) / 2,
                         cmb_x + cmb_w - px_i(24, scale),
                         cur_mode_label,
                         12.0,
@@ -5146,7 +5428,7 @@ fn render_frame(
                         pal.tok.text,
                     );
                     let ax = cmb_x + cmb_w - px_i(16, scale);
-                    let ay = cy + cmb_h / 2 - px_i(2, scale);
+                    let ay = cmb_y + cmb_h / 2 - px_i(2, scale);
                     draw_line_aa(
                         surf,
                         ax as f32,
@@ -5166,7 +5448,7 @@ fn render_frame(
                         pal.tok.muted,
                     );
                 }
-                state.combo_rect = Rect::new(cmb_x, cy, cmb_w, cmb_h);
+                state.combo_rect = Rect::new(cmb_x, cmb_y, cmb_w, cmb_h);
                 push_clipped_hit(
                     &mut state.hits,
                     HitId::WatchdogCombo,
@@ -5175,7 +5457,7 @@ fn render_frame(
                     vp_y0,
                     vp_y1,
                 );
-                cy += cmb_h + card_gap;
+                cy += cmb_row_h + card_gap;
 
                 draw_wrapped_block(
                     surf,
@@ -5194,29 +5476,32 @@ fn render_frame(
                 y += c2_h + gap;
 
                 // Card 3: Privacy-Scrubbed Support Report
+                let sup_title = crate::i18n::tr("Privacy-Scrubbed Support Report");
                 let btns3 = [
                     CardBtn {
                         id: HitId::CopyReport,
-                        label: "Copy Support Report",
+                        label: crate::i18n::tr("Copy Support Report"),
                         kind: BtnKind::Primary,
                         enabled: true,
                     },
                     CardBtn {
                         id: HitId::SaveReport,
-                        label: "Save Support Report (.txt)…",
+                        label: crate::i18n::tr("Save Support Report (.txt)…"),
                         kind: BtnKind::Secondary,
                         enabled: true,
                     },
                 ];
                 let hdr3_h = measure_card_header_h(
                     text,
-                    "Privacy-Scrubbed Support Report",
+                    sup_title,
                     CheckSeverity::Info,
                     &btns3,
                     inner_w,
                     scale,
                 );
-                let note_txt = "Automatically removes username, home path, hostname, LAN/host IPs, MACs, serials, UUIDs, and tokens.";
+                let note_txt = crate::i18n::tr(
+                    "Automatically removes username, home path, hostname, LAN/host IPs, MACs, serials, UUIDs, and tokens.",
+                );
                 let note_h = measure_wrapped_height(
                     text,
                     note_txt,
@@ -5240,7 +5525,7 @@ fn render_frame(
                     bx0,
                     cy,
                     inner_w,
-                    "Privacy-Scrubbed Support Report",
+                    sup_title,
                     CheckSeverity::Info,
                     &btns3,
                     vp_y0,
@@ -5308,13 +5593,14 @@ fn render_frame(
 
     // Repaint pinned gate banner on top so scrolled content never bleeds behind it
     if let Some(ref why) = state.gate_reason {
+        let why_tr = crate::i18n::safety_tr(why);
         let gpad_x = px_i(14, scale);
         let gpad_y = px_i(8, scale);
         let gmargin = px_i(10, scale);
         let gw = (main_w - gmargin * 2).max(120);
         let gh_text = measure_wrapped_height(
             text,
-            why,
+            &why_tr,
             (gw - gpad_x * 2).max(80),
             11.5,
             scale,
@@ -5336,7 +5622,7 @@ fn render_frame(
         draw_wrapped_block(
             surf,
             text,
-            why,
+            &why_tr,
             main_x + gmargin + gpad_x,
             gmargin + gpad_y,
             (gw - gpad_x * 2).max(80),
@@ -5389,7 +5675,7 @@ fn render_frame(
                 cr.x + px_i(12, scale),
                 iy + (item_h + bmet.ascent_phys - bmet.descent_phys) / 2,
                 cr.x + cr.w - px_i(10, scale),
-                label,
+                crate::i18n::tr(label),
                 12.0,
                 scale,
                 if sel {
@@ -5423,7 +5709,7 @@ fn render_frame(
         tx_brand,
         sb_top + btitle_met.ascent_phys,
         sb_w - sb_pad_x,
-        DISPLAY_NAME,
+        crate::i18n::tr(DISPLAY_NAME),
         14.0,
         scale,
         FontRole::UiBold,
@@ -5434,7 +5720,7 @@ fn render_frame(
         tx_brand,
         sb_top + btitle_met.line_height_phys + bsub_met.ascent_phys,
         sb_w - sb_pad_x,
-        "Health Diagnostics",
+        crate::i18n::tr("Health Diagnostics"),
         10.5,
         scale,
         FontRole::UiRegular,
@@ -5502,7 +5788,7 @@ fn render_frame(
             ix + nav_icon_sz + px_i(9, scale),
             ny + (nav_item_h + nav_met.ascent_phys - nav_met.descent_phys) / 2,
             dot_x - px_i(6, scale),
-            label,
+            crate::i18n::tr(label),
             12.0,
             scale,
             role,
@@ -5535,9 +5821,9 @@ fn render_frame(
 
     // Bottom Run Check Again full-pill primary button
     let run_label = if state.scans_inflight > 0 {
-        "Scanning…"
+        crate::i18n::tr("Scanning…")
     } else {
-        "Run Check Again"
+        crate::i18n::tr("Run Check Again")
     };
     let run_h = px_i(34, scale);
     let run_y = win_h - px_i(16, scale) - run_h;
@@ -5595,6 +5881,7 @@ fn hit_test(hits: &[HitZone], x: i32, y: i32) -> Option<HitId> {
 // ---------------------------------------------------------------------------
 
 pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
+    crate::i18n::reload();
     shm_surface::configure_glibc_allocator();
     let sock = ipc::socket_path(APP, false);
     let _instance_lock = if shot_dir.is_none() {
@@ -5686,7 +5973,7 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
             return 1;
         }
     };
-    window_geom::set_window_title(&conn, win.window, DISPLAY_NAME);
+    window_geom::set_window_title(&conn, win.window, crate::i18n::tr(DISPLAY_NAME));
     window_geom::set_wm_class(&conn, win.window, APP, APP);
 
     let mut surf = ShmSurface::new(&conn);
@@ -5746,14 +6033,16 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
     let mut theme_sig = config::signature(&theme::theme_file());
     let mut fonts_sig = config::signature(&theme::fonts_file());
     let mut cfg_sig = config::signature(&settings::settings_path());
+    let mut locale_sig = config::signature(&nfua_common_rs::i18n::locale_file());
     let mut last_cfg_check = Instant::now();
-    // Theme, fonts and settings changes arrive through inotify (zero idle wakeups); the
+    // Theme, fonts, locale and settings changes arrive through inotify (zero idle wakeups); the
     // 1 s signature poll is only the fallback when inotify is unavailable.
     let (watch_list, watch_complete) = split_watch_targets(
         &[
             theme::theme_file(),
             theme::fonts_file(),
             settings::settings_path(),
+            nfua_common_rs::i18n::locale_file(),
         ],
         safety::can_write_config,
     );
@@ -5777,6 +6066,7 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
         // 1. Drain worker messages
         while let Ok(msg) = rx.try_recv() {
             match msg {
+                WorkerMsg::Esports(gen, rep) => state.apply_esports(gen, rep),
                 WorkerMsg::Tab1(gen, p, h, e) => state.apply_tab1(gen, p, h, e),
                 WorkerMsg::Tab2(gen, gd) => state.apply_tab2(gen, gd),
                 WorkerMsg::Tab3(gen, an) => state.apply_tab3(gen, an),
@@ -5791,7 +6081,8 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                 WorkerMsg::CheckupDone(rep) => state.checkup.on_finished(*rep),
                 WorkerMsg::RamDone(res) => {
                     state.ram_running = false;
-                    state.ram_test_text = res.message;
+                    state.ram_test_text = crate::i18n::format_ram_test_result_ui(&res);
+                    state.ram_res = Some(res);
                 }
                 WorkerMsg::ActionDone(kind, res) => {
                     let light = state.effective_light();
@@ -5800,6 +6091,7 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                     let mut repaint = || {
                         let _ = surf.present(&conn, win.window, win.gc, win.depth);
                     };
+                    let msg_tr = crate::i18n::action_msg_tr(&res.message);
                     show_info_modal(
                         &conn,
                         screen_num,
@@ -5808,11 +6100,11 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                         scale,
                         light,
                         if res.ok {
-                            "Action Completed"
+                            crate::i18n::tr("Action Completed")
                         } else {
-                            "System Check"
+                            crate::i18n::tr("System Check")
                         },
-                        &res.message,
+                        &msg_tr,
                         &mut repaint,
                     );
                     if kind == "restart_audio" || kind == "flush_dns" {
@@ -5946,7 +6238,7 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
             }
         }
 
-        // 3. Hot-reload theme / fonts / settings (inotify, or the fallback poll)
+        // 3. Hot-reload theme / fonts / locale / settings (inotify, or the fallback poll)
         if let Some(ref mut w) = cfg_watch {
             if !w.drain_changes().is_empty() {
                 cfg_changed = true;
@@ -5961,10 +6253,21 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
             let ts = config::signature(&theme::theme_file());
             let fsig = config::signature(&theme::fonts_file());
             let cs = config::signature(&settings::settings_path());
-            if ts != theme_sig || fsig != fonts_sig || cs != cfg_sig {
+            let lsig = config::signature(&nfua_common_rs::i18n::locale_file());
+            if ts != theme_sig || fsig != fonts_sig || cs != cfg_sig || lsig != locale_sig {
                 theme_sig = ts;
                 fonts_sig = fsig;
                 cfg_sig = cs;
+                if lsig != locale_sig {
+                    locale_sig = lsig;
+                    crate::i18n::reload();
+                    window_geom::set_window_title(
+                        &conn,
+                        win.window,
+                        crate::i18n::tr(DISPLAY_NAME),
+                    );
+                    state.retranslate_cached();
+                }
                 state.cfg = settings::load();
                 text.reload_smoothing();
                 dirty = true;
@@ -6157,6 +6460,21 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                             let mut repaint = || {
                                 let _ = surf.present(&conn, win.window, win.gc, win.depth);
                             };
+                            let bullets = [
+                                crate::i18n::tr("Processes, GPU & Gaming latency audit ($NFUA_SYSROOT safe)"),
+                                crate::i18n::tr("2-tier GPU VRAM health & Live Display Link / DSC telemetry"),
+                                crate::i18n::tr("Audio, Bluetooth & 4-step Network troubleshooter"),
+                                crate::i18n::tr("3-tier RAM diagnostics, storage & privacy-scrubbed Support Export"),
+                                crate::i18n::tr("Stress & Stability Lab: CPU, RAM, GPU and combined power burn with thermal cutoffs"),
+                            ];
+                            let shortcuts = [
+                                (crate::i18n::tr("1 – 6"), crate::i18n::tr("Switch diagnostic tab")),
+                                (crate::i18n::tr("Esc"), crate::i18n::tr("Stop a running stress test")),
+                                (crate::i18n::tr("F5"), crate::i18n::tr("Run All Checks")),
+                                (crate::i18n::tr("PgUp / PgDn"), crate::i18n::tr("Scroll page")),
+                                (crate::i18n::tr("Esc"), crate::i18n::tr("Clear filter / close menu")),
+                                ("F1", crate::i18n::tr("About System Check")),
+                            ];
                             dialogs::show_about_dialog(
                                 &conn,
                                 screen_num,
@@ -6165,25 +6483,12 @@ pub fn run_gui(initial_tab: usize, shot_dir: Option<&Path>) -> i32 {
                                 scale,
                                 light,
                                 &AboutInfo {
-                                    app_name: DISPLAY_NAME,
+                                    app_name: crate::i18n::tr(DISPLAY_NAME),
                                     version: VERSION,
-                                    summary: "On-demand NFUA OS health diagnostics, hardware latency audit, and opt-in background watchdog.",
-                                    bullets: &[
-                                        "Processes, GPU & Gaming latency audit ($NFUA_SYSROOT safe)",
-                                        "2-tier GPU VRAM health & Live Display Link / DSC telemetry",
-                                        "Audio, Bluetooth & 4-step Network troubleshooter",
-                                        "3-tier RAM diagnostics, storage & privacy-scrubbed Support Export",
-                                        "Stress & Stability Lab: CPU, RAM, GPU and combined power burn with thermal cutoffs",
-                                    ],
-                                    shortcuts: &[
-                                        ("1 – 6", "Switch diagnostic tab"),
-                                        ("Esc", "Stop a running stress test"),
-                                        ("F5", "Run All Checks"),
-                                        ("PgUp / PgDn", "Scroll page"),
-                                        ("Esc", "Clear filter / close menu"),
-                                        ("F1", "About System Check"),
-                                    ],
-                                    footer: "NFUA OS",
+                                    summary: crate::i18n::tr("On-demand NFUA OS health diagnostics, hardware latency audit, and opt-in background watchdog."),
+                                    bullets: &bullets,
+                                    shortcuts: &shortcuts,
+                                    footer: crate::i18n::tr("NFUA OS"),
                                 },
                                 &mut repaint,
                             );
@@ -6406,6 +6711,9 @@ fn handle_click(
                 launch_all_scans(state, tx, wake_wr);
             }
         }
+        HitId::ScanEsports => {
+            launch_esports(state, tx, wake_wr);
+        }
         HitId::ScanProcs => {
             launch_tab1(state, tx, wake_wr);
         }
@@ -6426,13 +6734,14 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    "Select a flagged process row first.",
+                    crate::i18n::tr(DISPLAY_NAME),
+                    crate::i18n::tr("Select a flagged process row first."),
                     &mut repaint,
                 );
                 return;
             };
             if let Some(why) = safety::gate(false) {
+                let why_tr = crate::i18n::safety_tr(&why);
                 show_info_modal(
                     conn,
                     screen_num,
@@ -6440,16 +6749,13 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    &why,
+                    crate::i18n::tr(DISPLAY_NAME),
+                    &why_tr,
                     &mut repaint,
                 );
                 return;
             }
-            let prompt = format!(
-                "Send a clean shutdown signal (SIGTERM) to {} (PID {})?",
-                sel.name, sel.pid
-            );
+            let prompt = crate::i18n::confirm_close_proc(&sel.name, sel.pid);
             let ok = dialogs::show_confirm_dialog(
                 conn,
                 screen_num,
@@ -6458,17 +6764,18 @@ fn handle_click(
                 scale,
                 light,
                 &ConfirmOpts {
-                    title: DISPLAY_NAME,
-                    heading: "Close Cleanly (SIGTERM)",
+                    title: crate::i18n::tr(DISPLAY_NAME),
+                    heading: crate::i18n::tr("Close Cleanly (SIGTERM)"),
                     body: &prompt,
-                    confirm_label: "Close Cleanly",
-                    cancel_label: "Cancel",
+                    confirm_label: crate::i18n::tr("Close Cleanly"),
+                    cancel_label: crate::i18n::tr("Cancel"),
                     danger: true,
                 },
                 &mut repaint,
             );
             if ok {
                 let res = processes::close_cleanly(sel.pid, None, None);
+                let msg_tr = crate::i18n::action_msg_tr(&res.message);
                 show_info_modal(
                     conn,
                     screen_num,
@@ -6476,8 +6783,8 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    &res.message,
+                    crate::i18n::tr(DISPLAY_NAME),
+                    &msg_tr,
                     &mut repaint,
                 );
                 launch_tab1(state, tx, wake_wr);
@@ -6495,8 +6802,8 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    "Select a flagged process row first.",
+                    crate::i18n::tr(DISPLAY_NAME),
+                    crate::i18n::tr("Select a flagged process row first."),
                     &mut repaint,
                 );
                 return;
@@ -6504,6 +6811,7 @@ fn handle_click(
             match settings::add_ignore(&sel.key) {
                 Ok(_) => launch_tab1(state, tx, wake_wr),
                 Err(e) => {
+                    let e_tr = crate::i18n::action_msg_tr(&e);
                     show_info_modal(
                         conn,
                         screen_num,
@@ -6511,8 +6819,8 @@ fn handle_click(
                         text,
                         scale,
                         light,
-                        DISPLAY_NAME,
-                        &e,
+                        crate::i18n::tr(DISPLAY_NAME),
+                        &e_tr,
                         &mut repaint,
                     );
                 }
@@ -6523,24 +6831,12 @@ fn handle_click(
         }
         HitId::RunVramTest => {
             let res = gpu_display::run_quick_vram_test(8);
-            if !res.ran {
-                state.vram_test_text = res.skipped_reason;
-            } else if res.ok {
-                state.vram_test_text = format!(
-                    "PASSED ({}): tested {} MB VRAM buffer patterns with 0 errors.",
-                    res.renderer.as_deref().unwrap_or("GPU"),
-                    res.tested_mb.unwrap_or(0)
-                );
-            } else {
-                state.vram_test_text = format!(
-                    "FAILED ({}): {} mismatch(es) detected during VRAM pattern test!",
-                    res.renderer.as_deref().unwrap_or("GPU"),
-                    res.mismatches.unwrap_or(0)
-                );
-            }
+            state.vram_test_text = crate::i18n::format_vram_test_result_ui(&res);
+            state.vram_res = Some(res);
         }
         HitId::RestartAudio => {
             if let Some(why) = safety::gate(false) {
+                let why_tr = crate::i18n::safety_tr(&why);
                 show_info_modal(
                     conn,
                     screen_num,
@@ -6548,8 +6844,8 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    &why,
+                    crate::i18n::tr(DISPLAY_NAME),
+                    &why_tr,
                     &mut repaint,
                 );
                 return;
@@ -6562,11 +6858,13 @@ fn handle_click(
                 scale,
                 light,
                 &ConfirmOpts {
-                    title: DISPLAY_NAME,
-                    heading: "Restart Audio Stack",
-                    body: "Restart PipeWire and WirePlumber now? Active audio/calls may pause briefly.",
-                    confirm_label: "Restart",
-                    cancel_label: "Cancel",
+                    title: crate::i18n::tr(DISPLAY_NAME),
+                    heading: crate::i18n::tr("Restart Audio Stack"),
+                    body: crate::i18n::tr(
+                        "Restart PipeWire and WirePlumber now? Active audio/calls may pause briefly.",
+                    ),
+                    confirm_label: crate::i18n::tr("Restart"),
+                    cancel_label: crate::i18n::tr("Cancel"),
                     danger: false,
                 },
                 &mut repaint,
@@ -6585,6 +6883,7 @@ fn handle_click(
         }
         HitId::FlushDns => {
             if let Some(why) = safety::gate(false) {
+                let why_tr = crate::i18n::safety_tr(&why);
                 show_info_modal(
                     conn,
                     screen_num,
@@ -6592,8 +6891,8 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    &why,
+                    crate::i18n::tr(DISPLAY_NAME),
+                    &why_tr,
                     &mut repaint,
                 );
                 return;
@@ -6610,6 +6909,7 @@ fn handle_click(
         }
         HitId::RepairPackages => {
             let res = storage_mem::repair_packages();
+            let msg_tr = crate::i18n::action_msg_tr(&res.message);
             show_info_modal(
                 conn,
                 screen_num,
@@ -6617,8 +6917,8 @@ fn handle_click(
                 text,
                 scale,
                 light,
-                "Repair Packages",
-                &res.message,
+                crate::i18n::tr("Repair Packages"),
+                &msg_tr,
                 &mut repaint,
             );
         }
@@ -6629,9 +6929,10 @@ fn handle_click(
             state.ram_running = true;
             state.ram_prog_cur = 0;
             state.ram_prog_max = 5;
+            state.ram_res = None;
             state.ram_cancel.store(false, Ordering::Relaxed);
             state.ram_test_text =
-                "Running live RAM pattern test (preserving OS headroom)…".into();
+                crate::i18n::tr("Running live RAM pattern test (preserving OS headroom)…").into();
             let cancel = state.ram_cancel.clone();
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -6652,6 +6953,7 @@ fn handle_click(
         }
         HitId::BootMemtest => {
             let res = storage_mem::trigger_boot_memtest(true);
+            let msg_tr = crate::i18n::action_msg_tr(&res.message);
             show_info_modal(
                 conn,
                 screen_num,
@@ -6659,8 +6961,8 @@ fn handle_click(
                 text,
                 scale,
                 light,
-                "Boot Memory Test",
-                &res.message,
+                crate::i18n::tr("Boot Memory Test"),
+                &msg_tr,
                 &mut repaint,
             );
         }
@@ -6669,6 +6971,7 @@ fn handle_click(
         }
         HitId::RestartShellSvc => {
             if let Some(why) = safety::gate(false) {
+                let why_tr = crate::i18n::safety_tr(&why);
                 show_info_modal(
                     conn,
                     screen_num,
@@ -6676,20 +6979,20 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    &why,
+                    crate::i18n::tr(DISPLAY_NAME),
+                    &why_tr,
                     &mut repaint,
                 );
                 return;
             }
             let target_prompt = state.data.shell.as_ref().and_then(|sh| {
                 if let Some(u) = sh.failed_units.user.first() {
-                    Some((u.clone(), format!("Restart failed user unit '{u}'?")))
+                    Some((u.clone(), crate::i18n::confirm_restart_unit(u, true)))
                 } else {
                     sh.doctor
                         .stopped_residents
                         .first()
-                        .map(|r| (r.clone(), format!("Restart stopped shell service '{r}'?")))
+                        .map(|r| (r.clone(), crate::i18n::confirm_restart_unit(r, false)))
                 }
             });
             let Some((target, prompt)) = target_prompt else {
@@ -6700,8 +7003,8 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    "No failed user systemd units or stopped shell services detected.",
+                    crate::i18n::tr(DISPLAY_NAME),
+                    crate::i18n::tr("No failed user systemd units or stopped shell services detected."),
                     &mut repaint,
                 );
                 return;
@@ -6714,11 +7017,11 @@ fn handle_click(
                 scale,
                 light,
                 &ConfirmOpts {
-                    title: DISPLAY_NAME,
-                    heading: "Restart Failed Shell Service",
+                    title: crate::i18n::tr(DISPLAY_NAME),
+                    heading: crate::i18n::tr("Restart Failed Shell Service"),
                     body: &prompt,
-                    confirm_label: "Restart",
-                    cancel_label: "Cancel",
+                    confirm_label: crate::i18n::tr("Restart"),
+                    cancel_label: crate::i18n::tr("Cancel"),
                     danger: false,
                 },
                 &mut repaint,
@@ -6734,6 +7037,7 @@ fn handle_click(
         }
         HitId::ToggleWatchdog => {
             if let Some(why) = safety::gate(false) {
+                let why_tr = crate::i18n::safety_tr(&why);
                 show_info_modal(
                     conn,
                     screen_num,
@@ -6741,8 +7045,8 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    &why,
+                    crate::i18n::tr(DISPLAY_NAME),
+                    &why_tr,
                     &mut repaint,
                 );
                 return;
@@ -6752,6 +7056,7 @@ fn handle_click(
             if res.ok {
                 state.cfg.insert("watchdog_enabled".into(), json!(next));
             } else {
+                let msg_tr = crate::i18n::action_msg_tr(&res.message);
                 show_info_modal(
                     conn,
                     screen_num,
@@ -6759,8 +7064,8 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    &res.message,
+                    crate::i18n::tr(DISPLAY_NAME),
+                    &msg_tr,
                     &mut repaint,
                 );
             }
@@ -6778,6 +7083,7 @@ fn handle_click(
                         state.cfg.insert("watchdog_mode".into(), json!(mode_val));
                     }
                     Err(e) => {
+                        let e_tr = crate::i18n::action_msg_tr(&e);
                         show_info_modal(
                             conn,
                             screen_num,
@@ -6785,8 +7091,8 @@ fn handle_click(
                             text,
                             scale,
                             light,
-                            DISPLAY_NAME,
-                            &e,
+                            crate::i18n::tr(DISPLAY_NAME),
+                            &e_tr,
                             &mut repaint,
                         );
                     }
@@ -6802,15 +7108,19 @@ fn handle_click(
             let Some(cmd) = state.data.eac.as_ref().and_then(EacScan::fix_command) else {
                 return;
             };
-            let mut msg = if let Some(clip) = clipboard {
+            let copied = if let Some(clip) = clipboard {
                 clip.set_text(conn, win_id, cmd.to_string());
-                format!("Copied to clipboard. Close this message, paste the command into a terminal, then restart the PC:\n\n{cmd}")
+                true
             } else {
-                format!("The clipboard is not available. Run this in a terminal, then restart the PC:\n\n{cmd}")
+                false
             };
-            if let Some(e) = state.data.eac.as_ref() {
-                msg.push_str(&eac_copy_footer(e));
-            }
+            let footer = state
+                .data
+                .eac
+                .as_ref()
+                .map(eac_copy_footer)
+                .unwrap_or_default();
+            let msg = crate::i18n::clipboard_eac_msg(copied, cmd, &footer);
             show_info_modal(
                 conn,
                 screen_num,
@@ -6818,7 +7128,7 @@ fn handle_click(
                 text,
                 scale,
                 light,
-                DISPLAY_NAME,
+                crate::i18n::tr(DISPLAY_NAME),
                 &msg,
                 &mut repaint,
             );
@@ -6835,8 +7145,8 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    "Diagnostics are scanning; please try again in a moment.",
+                    crate::i18n::tr(DISPLAY_NAME),
+                    crate::i18n::tr("Diagnostics are scanning; please try again in a moment."),
                     &mut repaint,
                 );
                 return;
@@ -6852,8 +7162,8 @@ fn handle_click(
                 text,
                 scale,
                 light,
-                DISPLAY_NAME,
-                "Privacy-scrubbed Support Report copied to clipboard.",
+                crate::i18n::tr(DISPLAY_NAME),
+                crate::i18n::tr("Privacy-scrubbed Support Report copied to clipboard."),
                 &mut repaint,
             );
         }
@@ -6869,8 +7179,8 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    "Diagnostics are scanning; please try again in a moment.",
+                    crate::i18n::tr(DISPLAY_NAME),
+                    crate::i18n::tr("Diagnostics are scanning; please try again in a moment."),
                     &mut repaint,
                 );
                 return;
@@ -6887,8 +7197,8 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    &format!("Saved Support Report to {}", out_path.display()),
+                    crate::i18n::tr(DISPLAY_NAME),
+                    &crate::i18n::saved_report_msg(true, &out_path.display().to_string()),
                     &mut repaint,
                 ),
                 Err(e) => show_info_modal(
@@ -6898,8 +7208,8 @@ fn handle_click(
                     text,
                     scale,
                     light,
-                    DISPLAY_NAME,
-                    &format!("Could not save Support Report: {e}"),
+                    crate::i18n::tr(DISPLAY_NAME),
+                    &crate::i18n::saved_report_msg(false, &e.to_string()),
                     &mut repaint,
                 ),
             }
@@ -6960,6 +7270,13 @@ mod tests {
 
     #[test]
     fn test_modern_c6_palette_tokens() {
+        let _g = crate::tests_env_lock();
+        let old_cfg = env::var("XDG_CONFIG_HOME").ok();
+        let old_home = env::var("HOME").ok();
+        let fake_cfg = env::temp_dir().join(format!("nfua-c6-tok-{}", std::process::id()));
+        env::set_var("XDG_CONFIG_HOME", &fake_cfg);
+        env::set_var("HOME", &fake_cfg);
+
         let dark = Palette::from_mode(false, "#3898ff");
         assert_eq!(dark.tok.canvas, (0x06, 0x07, 0x09));
         assert_eq!(dark.tok.sidebar, (0x0c, 0x0e, 0x13));
@@ -6973,6 +7290,58 @@ mod tests {
         assert_eq!(light.tok.canvas, (0xf5, 0xf6, 0xf9));
         assert_eq!(light.tok.sidebar, (0xef, 0xf1, 0xf6));
         assert_eq!(light.tok.card, (0xff, 0xff, 0xff));
+
+        match old_cfg {
+            Some(v) => env::set_var("XDG_CONFIG_HOME", v),
+            None => env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match old_home {
+            Some(v) => env::set_var("HOME", v),
+            None => env::remove_var("HOME"),
+        }
+    }
+
+    #[test]
+    fn test_esports_hero_card_renders_offscreen() {
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut surf = ShmSurface::new_offscreen(1400, 900);
+        let pal = Palette::from_mode(false, "#3898ff");
+        let rep = esports_grade::evaluate(&esports_grade::EsportsInputs {
+            compositor_on: Some(false),
+            wm_name: Some("nfua-wm".into()),
+            primary_hz: Some(160.0),
+            primary_max_hz: Some(160.0),
+            mem_total_mb: Some(65536),
+            mem_avail_mb: Some(48000),
+            shell_rss_mb: Some(500.0),
+            shell_proc_count: 20,
+            active_timers: Some(10),
+            governor: Some("performance".into()),
+            clocksource: Some("tsc".into()),
+            scroll_daemon_active: Some(true),
+            scroll_factor: Some(3),
+            pointer_devices: vec![("Mouse".into(), true, 0.0)],
+            ..Default::default()
+        });
+        let mut hits = Vec::new();
+        let h_wide = draw_esports_hero_card(
+            &mut surf,
+            &mut text,
+            &pal,
+            2.0,
+            &mut hits,
+            None,
+            Some(&rep),
+            20,
+            20,
+            1320,
+            0,
+            900,
+        );
+        assert!(h_wide > 120);
+        assert!(hits.iter().any(|hz| hz.id == HitId::ScanEsports));
     }
 
     #[test]
@@ -7086,5 +7455,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ukrainian_render_and_sidebar_fit_without_overlap() {
+        const CHILD_ENV: &str = "NFUA_SYSCHECK_I18N_CHILD";
+        if env::var_os(CHILD_ENV).as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let cfg_home = env::temp_dir().join(format!("nfua-syscheck-uk-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&cfg_home);
+            std::fs::create_dir_all(cfg_home.join("nfua")).unwrap();
+            env::set_var("XDG_CONFIG_HOME", &cfg_home);
+            env::set_var("HOME", &cfg_home);
+
+            let locale_path = nfua_common_rs::i18n::locale_file();
+            let mut surf_en = ShmSurface::new_offscreen(1040, 660);
+            let mut surf_uk = ShmSurface::new_offscreen(1040, 660);
+            let mut icons = IconLoader::new();
+            let Some(mut text) = TextEngine::new(None) else {
+                let _ = std::fs::remove_dir_all(&cfg_home);
+                return;
+            };
+
+            nfua_common_rs::i18n::save_locale_to(&locale_path, "en").unwrap();
+            crate::i18n::reload();
+            assert_eq!(crate::i18n::locale(), "en");
+            let mut st_en = AppState::new(0);
+            st_en.watchdog_combo_open = true;
+            render_frame(&mut surf_en, &mut text, &mut icons, &mut st_en, 1.0);
+
+            nfua_common_rs::i18n::save_locale_to(&locale_path, "uk").unwrap();
+            crate::i18n::reload();
+            assert_eq!(crate::i18n::locale(), "uk");
+            assert_ne!(crate::i18n::tr(DISPLAY_NAME), DISPLAY_NAME);
+
+            for scale in [1.0f32, 2.0] {
+                let sb_w = sidebar_width(&mut text, scale);
+                let pad = px_i(12, scale);
+                let text_x = pad + px_i(13, scale) + px_i(17, scale) + px_i(9, scale);
+                let nav_w = sb_w - pad * 2;
+                let clip_x = pad + nav_w - px_i(12, scale) - px_i(7, scale) - px_i(6, scale);
+                for label in TABS {
+                    let tr_lbl = crate::i18n::tr(label);
+                    let w = text.layout_line(tr_lbl, 12.0, scale, FontRole::UiBold).width_phys;
+                    assert!(
+                        text_x + w <= clip_x,
+                        "uk nav label {tr_lbl:?} clipped at scale {scale}: {} > {clip_x}",
+                        text_x + w
+                    );
+                }
+            }
+
+            let mut st_uk = AppState::new(0);
+            render_frame(&mut surf_uk, &mut text, &mut icons, &mut st_uk, 1.0);
+            assert_ne!(surf_en.pixels(), surf_uk.pixels());
+
+            // Exercise every tab including Watchdog combo, Stress, Checkup, and filtered mode at 1x & narrow width.
+            for tab in 0..TABS.len() {
+                st_uk.set_tab(tab);
+                if tab == 4 {
+                    st_uk.watchdog_combo_open = true;
+                }
+                render_frame(&mut surf_uk, &mut text, &mut icons, &mut st_uk, 1.0);
+                // Verify no horizontal overlap between hit zones on the same row.
+                for i in 0..st_uk.hits.len() {
+                    for j in (i + 1)..st_uk.hits.len() {
+                        let a = st_uk.hits[i];
+                        let b = st_uk.hits[j];
+                        if matches!(a.id, HitId::WatchdogChoice(_)) || matches!(b.id, HitId::WatchdogChoice(_)) {
+                            continue;
+                        }
+                        if matches!(a.id, HitId::WatchdogCombo) && matches!(b.id, HitId::ToggleWatchdog) {
+                            continue;
+                        }
+                        let ox = a.rect.x.max(b.rect.x) < (a.rect.x + a.rect.w).min(b.rect.x + b.rect.w);
+                        let oy = a.rect.y.max(b.rect.y) < (a.rect.y + a.rect.h).min(b.rect.y + b.rect.h);
+                        assert!(!(ox && oy), "overlapping hits on tab {tab}: {:?} vs {:?}", a.id, b.id);
+                    }
+                }
+            }
+
+            let mut narrow = ShmSurface::new_offscreen(760, 520);
+            for tab in [0usize, 4, STRESS_TAB, CHECKUP_TAB] {
+                st_uk.set_tab(tab);
+                render_frame(&mut narrow, &mut text, &mut icons, &mut st_uk, 1.0);
+            }
+            let _ = std::fs::remove_dir_all(&cfg_home);
+            return;
+        }
+
+        let exe = env::current_exe().unwrap();
+        let out = Command::new(exe)
+            .args(["--exact", "ui::tests::ukrainian_render_and_sidebar_fit_without_overlap", "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child test failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

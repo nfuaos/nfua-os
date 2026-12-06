@@ -524,6 +524,9 @@ pub struct UserRow {
     pub groups: Vec<ProcGroup>,
 }
 
+type SessionUsersList = Vec<(u32, String, String)>;
+type DiskStatCounters = (u64, u64, u64, u64, u64, u64, u64);
+
 pub struct Telemetry {
     pub cpu_meta: CpuMeta,
     pub cpu_pct: f32,
@@ -582,6 +585,7 @@ pub struct Telemetry {
     /// sample (window shown) rescans at once instead of waiting for its 3-tick phase.
     hotplug_rescan_owed: bool,
     nvml: Option<NvmlReader>,
+    gpu_active: bool,
     drm: DrmScanner,
     uid_map: HashMap<u32, String>,
     desktop_reg: DesktopRegistry,
@@ -596,7 +600,7 @@ pub struct Telemetry {
     startup_loaded: bool,
     history_loaded: bool,
     session_users: Vec<(u32, String, String)>, // (uid, username, status) from loginctl
-    sessions_pending: Arc<Mutex<Option<Vec<(u32, String, String)>>>>,
+    sessions_pending: Arc<Mutex<Option<SessionUsersList>>>,
     sessions_in_flight: bool,
     sessions_at: Option<Instant>,
     saved_disk_names: HashMap<String, String>,
@@ -618,9 +622,8 @@ pub fn is_whole_disk(name: &str) -> bool {
         // nvme0n1 is whole; nvme0n1p1 is a partition
         return !name.contains('p') || name.rfind('p').unwrap_or(0) < name.find('n').unwrap_or(0);
     }
-    if name.starts_with("mmcblk") {
+    if let Some(tail) = name.strip_prefix("mmcblk") {
         // mmcblk0 is whole; mmcblk0p1, mmcblk0boot0, mmcblk0rpmb are not whole user disks
-        let tail = &name["mmcblk".len()..];
         return !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit());
     }
     !name.chars().last().is_some_and(|c| c.is_ascii_digit())
@@ -938,7 +941,7 @@ fn parse_cache_kb(s: &str) -> u64 {
 fn fmt_cache_kb(kb: u64) -> String {
     if kb == 0 {
         "—".into()
-    } else if kb >= 1024 && kb % 1024 == 0 {
+    } else if kb >= 1024 && kb.is_multiple_of(1024) {
         format!("{} MB", kb / 1024)
     } else if kb >= 1024 {
         format!("{:.1} MB", kb as f64 / 1024.0)
@@ -1321,24 +1324,42 @@ fn discover_disks() -> Vec<DiskInfo> {
     discover_disks_at(Path::new("/"))
 }
 
-fn read_wifi_signals_at(sysroot: &Path) -> HashMap<String, i32> {
-    let mut map = HashMap::new();
-    if let Ok(raw) = fs::read_to_string(sysroot.join("proc/net/wireless")) {
-        for ln in raw.lines().skip(2) {
-            if let Some((iface, rest)) = ln.split_once(':') {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if let Some(sig_s) = parts.get(2) {
-                    if let Ok(v) = sig_s.trim_end_matches('.').parse::<f32>() {
-                        let dbm = if v > 0.0 { (v as i32) - 256 } else { v as i32 };
-                        if (-120..=-10).contains(&dbm) {
-                            map.insert(iface.trim().to_string(), dbm);
-                        }
-                    }
-                }
-            }
+fn read_wifi_signals_at(_sysroot: &Path) -> HashMap<String, i32> {
+    // Do NOT read `/proc/net/wireless`: Linux emits WEXT deprecation warnings into dmesg on Wi-Fi 6/7 drivers.
+    // Signal strength is optional (`render.rs` omits it cleanly when `None`), while sysfs `operstate`/`speed` remains active.
+    HashMap::new()
+}
+
+/// True when `<sysroot>/sys/class/drm/card*` has at least one NVIDIA card whose kernel runtime PM
+/// state is literally `"active"`. Calling `nvmlInit` when all NVIDIA cards are `"suspended"` wakes an
+/// Optimus/hybrid dGPU unnecessarily.
+pub(crate) fn nvidia_drm_active_at(sysroot: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(sysroot.join("sys/class/drm")) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(fname) = name.to_str() else { continue };
+        if !crate::nvml::is_card_entry(fname) {
+            continue;
+        }
+        let dev = ent.path().join("device");
+        let vendor = crate::nvml::parse_hex_u32(
+            &fs::read_to_string(dev.join("vendor")).unwrap_or_default(),
+        );
+        let is_nvidia_drv = fs::read_link(dev.join("driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n == "nvidia"))
+            .unwrap_or(false);
+        if vendor != 0x10de && !is_nvidia_drv {
+            continue;
+        }
+        let rt = fs::read_to_string(dev.join("power/runtime_status")).unwrap_or_default();
+        if rt.trim() == "active" {
+            return true;
         }
     }
-    map
+    false
 }
 
 fn read_iface_ipv4(iface: &str) -> String {
@@ -1538,6 +1559,7 @@ impl Telemetry {
             tick_phase: 0,
             hotplug_rescan_owed: false,
             nvml: None,
+            gpu_active: false,
             drm,
             uid_map,
             desktop_reg: DesktopRegistry::default(),
@@ -1816,12 +1838,18 @@ impl Telemetry {
         self.startup_loaded = false;
         self.users.clear();
         self.users.shrink_to_fit();
+        for g in &mut self.gpus {
+            g.sample.util_3d = 0.0;
+        }
     }
 
     /// Enable or unload lazy NVML library (unloading when hidden keeps tray RSS `<= 5 MB`!).
+    /// Never initializes NVML unless at least one NVIDIA DRM card reports `runtime_status == "active"`,
+    /// so opening Task Manager does not wake a runtime-suspended Optimus dGPU unnecessarily.
     pub fn set_gpu_active(&mut self, active: bool) {
+        self.gpu_active = active;
         if active {
-            if self.nvml.is_none() {
+            if self.nvml.is_none() && nvidia_drm_active_at(&self.drm.sysroot) {
                 self.nvml = NvmlReader::try_open();
             }
         } else if self.nvml.is_some() {
@@ -1851,7 +1879,7 @@ impl Telemetry {
         self.tick_phase = self.tick_phase.wrapping_add(1);
 
         // Periodic live hot-plug / hot-unplug check for USB flash drives & network adapters (pure sysfs, zero statvfs!)
-        let rescan_phase = self.tick_phase > 1 && self.tick_phase % 3 == 0;
+        let rescan_phase = self.tick_phase > 1 && self.tick_phase.is_multiple_of(3);
         if light {
             self.hotplug_rescan_owed |= rescan_phase;
         } else if std::mem::take(&mut self.hotplug_rescan_owed) | rescan_phase {
@@ -1945,7 +1973,7 @@ impl Telemetry {
                 self.cpu_meta.base_ghz
             };
         }
-        if !light && self.tick_phase % 2 == 0 {
+        if !light && self.tick_phase.is_multiple_of(2) {
             self.cpu_temp_c = read_cpu_temp();
         }
 
@@ -2026,7 +2054,7 @@ impl Telemetry {
         if let Ok(raw) = fs::read_to_string("/proc/diskstats") {
             // Fields after dev name:
             // p[3]=rd_ios, p[5]=rd_sec, p[6]=rd_ms, p[7]=wr_ios, p[9]=wr_sec, p[10]=wr_ms, p[12]=io_ms
-            let mut map: HashMap<&str, (u64, u64, u64, u64, u64, u64, u64)> = HashMap::new();
+            let mut map: HashMap<&str, DiskStatCounters> = HashMap::new();
             for ln in raw.lines() {
                 let p: Vec<&str> = ln.split_whitespace().collect();
                 if p.len() >= 14 {
@@ -2101,35 +2129,45 @@ impl Telemetry {
             }
         }
 
-        // 5. Multi-GPU (DRM amdgpu/i915/xe + NVML when visible, zero waking sleeping dGPUs!)
-        let now_sec = self.started_at.elapsed().as_secs_f64();
-        let drm_cards = self.drm.sample_drm_cards(now_sec, include_procs, self.mem_total_kb);
-        let any_nv_asleep = drm_cards.iter().any(|c| c.driver == "nvidia" && c.asleep);
-        let nvml_devs = if !any_nv_asleep {
-            if let Some(ref mut nv) = self.nvml {
-                nv.sample_all(include_procs)
+        // 5. Multi-GPU (DRM amdgpu/i915/xe + NVML): skipped completely when hidden in tray (`light`)
+        // so discrete GPUs (Radeon 8670M / Optimus) can hit autosuspend and sleep in D3!
+        if !light {
+            let now_sec = self.started_at.elapsed().as_secs_f64();
+            let drm_cards = self.drm.sample_drm_cards(now_sec, include_procs, self.mem_total_kb);
+            let any_nv_drm = drm_cards.iter().any(|c| c.driver == "nvidia");
+            let any_nv_awake = drm_cards.iter().any(|c| c.driver == "nvidia" && !c.asleep);
+            let any_nv_asleep = drm_cards.iter().any(|c| c.driver == "nvidia" && c.asleep);
+            if self.gpu_active && any_nv_awake && self.nvml.is_none() {
+                self.nvml = NvmlReader::try_open();
+            } else if any_nv_drm && !any_nv_awake && self.nvml.is_some() {
+                self.nvml = None;
+            }
+            let nvml_devs = if !any_nv_asleep {
+                if let Some(ref mut nv) = self.nvml {
+                    nv.sample_all(include_procs)
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-        let merged_gpus = merge_gpus(drm_cards, nvml_devs);
-        let mut old_gpus: Vec<GpuState> = std::mem::take(&mut self.gpus);
-        let mut next_gpus = Vec::with_capacity(merged_gpus.len());
-        for sample in merged_gpus {
-            let match_pos = old_gpus
-                .iter()
-                .position(|g| (!sample.slot.is_empty() && g.sample.slot == sample.slot) || g.sample.id == sample.id);
-            let mut st = if let Some(pos) = match_pos {
-                old_gpus.remove(pos)
-            } else {
-                GpuState::new(sample.clone())
             };
-            st.push_sample(sample, self.mem_total_kb);
-            next_gpus.push(st);
+            let merged_gpus = merge_gpus(drm_cards, nvml_devs);
+            let mut old_gpus: Vec<GpuState> = std::mem::take(&mut self.gpus);
+            let mut next_gpus = Vec::with_capacity(merged_gpus.len());
+            for sample in merged_gpus {
+                let match_pos = old_gpus
+                    .iter()
+                    .position(|g| (!sample.slot.is_empty() && g.sample.slot == sample.slot) || g.sample.id == sample.id);
+                let mut st = if let Some(pos) = match_pos {
+                    old_gpus.remove(pos)
+                } else {
+                    GpuState::new(sample.clone())
+                };
+                st.push_sample(sample, self.mem_total_kb);
+                next_gpus.push(st);
+            }
+            self.gpus = next_gpus;
         }
-        self.gpus = next_gpus;
 
         if include_procs {
             if let Some(ap) = app_pids {
@@ -2628,7 +2666,7 @@ impl Telemetry {
                 }
             }
         }
-        items.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        items.sort_by_key(|a| a.name.to_ascii_lowercase());
         self.startup = items;
     }
 
@@ -3847,7 +3885,7 @@ pub fn md5_hex(data: &[u8]) -> String {
 
     let (mut a0, mut b0, mut c0, mut d0): (u32, u32, u32, u32) =
         (0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for i in 0..16 {
             m[i] = u32::from_le_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
@@ -4318,5 +4356,47 @@ mod tray_fast_path_tests {
         tel.sample_sys(false, None);
         assert!(tel.procs.is_empty());
         assert!(!tel.hotplug_rescan_owed);
+    }
+
+    #[test]
+    fn test_tray_tick_skips_drm_gpu_polling_and_never_reads_proc_net_wireless() {
+        let tmp = std::env::temp_dir().join(format!("nfua-tm-rtd3-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sys/class/drm/card0/device/hwmon/hwmon0")).unwrap();
+        fs::create_dir_all(tmp.join("sys/class/drm/card0/device/power")).unwrap();
+        fs::write(tmp.join("sys/class/drm/card0/device/vendor"), "0x1002\n").unwrap();
+        fs::write(tmp.join("sys/class/drm/card0/device/power/runtime_status"), "active\n").unwrap();
+        fs::write(tmp.join("sys/class/drm/card0/device/hwmon/hwmon0/temp1_input"), "55000\n").unwrap();
+
+        fs::create_dir_all(tmp.join("sys/class/drm/card1/device/power")).unwrap();
+        fs::write(tmp.join("sys/class/drm/card1/device/vendor"), "0x10de\n").unwrap();
+        fs::write(tmp.join("sys/class/drm/card1/device/power/runtime_status"), "suspended\n").unwrap();
+
+        // Suspended Optimus card must return false for nvidia_drm_active_at.
+        assert!(!nvidia_drm_active_at(&tmp));
+        // Awake Optimus card returns true.
+        fs::write(tmp.join("sys/class/drm/card1/device/power/runtime_status"), "active\n").unwrap();
+        assert!(nvidia_drm_active_at(&tmp));
+
+        // Poison /proc/net/wireless must never be parsed (zero WEXT warnings).
+        fs::create_dir_all(tmp.join("proc/net")).unwrap();
+        fs::write(
+            tmp.join("proc/net/wireless"),
+            "Inter-| sta-|   Quality        |   Discarded packets\n face | tus | link level noise\n wlan0: 0000 50. -45. -90.\n",
+        )
+        .unwrap();
+        assert!(read_wifi_signals_at(&tmp).is_empty());
+
+        let mut tel = Telemetry::new();
+        tel.drm = DrmScanner::with_sysroot(tmp.clone());
+        tel.gpus.clear();
+        // Tray tick (`light = true`) must skip all DRM card scans so Radeon/Optimus can autosuspend!
+        tel.sample_tray();
+        assert!(tel.gpus.is_empty(), "sample_tray() must not scan DRM GPUs");
+        // Visible tick (`sample_sys`) resumes DRM GPU scanning!
+        tel.sample_sys(false, None);
+        assert_eq!(tel.gpus.len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -230,7 +230,7 @@ impl JobLock {
             .append(true)
             .create(true)
             .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(dir.join("job.lock"))
             .map_err(failed)?;
         let end = Instant::now() + wait;
@@ -238,7 +238,8 @@ impl JobLock {
             match f.try_lock() {
                 Ok(()) => return Ok(Self(f)),
                 Err(fs::TryLockError::WouldBlock) if Instant::now() < end => {
-                    std::thread::sleep(Duration::from_millis(100));
+                    let left = end.saturating_duration_since(Instant::now());
+                    std::thread::sleep(left.min(Duration::from_millis(25)));
                 }
                 Err(fs::TryLockError::WouldBlock) => return busy(),
                 Err(fs::TryLockError::Error(e)) => return Err(failed(e)),
@@ -598,37 +599,78 @@ impl Points {
         v
     }
 
+    /// Delete a btrfs subvolume only after verifying it is a non-symlink directory (and inode 256 on real root or when checked).
+    fn delete_subvolume_checked(&self, path: &Path, require_subvol_ino: bool) -> Result<()> {
+        let meta = fs::symlink_metadata(path).map_err(failed)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(HelperError::failed(format!(
+                "refusing btrfs subvolume delete on non-directory {}",
+                path.display()
+            )));
+        }
+        if require_subvol_ino && meta.ino() != SUBVOLUME_INODE {
+            return Err(HelperError::failed(format!(
+                "refusing btrfs subvolume delete on {} (inode {} != {SUBVOLUME_INODE})",
+                path.display(),
+                meta.ino()
+            )));
+        }
+        self.must(Tool::Btrfs, &["subvolume", "delete", &path.to_string_lossy()]).map(drop)
+    }
+
+    fn delete_subvolume(&self, path: &Path) -> Result<()> {
+        self.delete_subvolume_checked(path, self.cfg.root == Path::new("/"))
+    }
+
     /// Enough room for a new point; only automatic points are given up for it.
     fn make_room(&self) -> Result<()> {
+        let mut skipped = BTreeSet::new();
         loop {
             let (total, free) = self.space()?;
             let floor = self.floor(total);
             if free >= floor + GB {
                 return Ok(());
             }
-            let Some((id, _)) = self.candidates("").into_iter().find(|c| c.1) else {
+            let Some((id, _)) = self
+                .candidates("")
+                .into_iter()
+                .find(|c| c.1 && !skipped.contains(&c.0))
+            else {
                 return error(
                     ErrorKind::NoSpace,
                     format!("not enough free space for a restore point: {} free, {} must stay free", gb(free), gb(floor)),
                 );
             };
-            self.delete(&id)?;
+            if self.delete(&id).is_err() {
+                skipped.insert(id);
+            }
         }
     }
 
     fn prune(&self, keep: &str) -> Result<()> {
-        while self.all().len() as u64 > self.number("keep_count") {
-            let Some((id, _)) = self.candidates(keep).into_iter().next() else { break };
-            self.delete(&id)?;
+        let mut skipped = BTreeSet::new();
+        while self.all().len() > self.number("keep_count") as usize {
+            let Some((id, _)) = self.candidates(keep).into_iter().find(|c| !skipped.contains(&c.0)) else {
+                break;
+            };
+            if self.delete(&id).is_err() {
+                skipped.insert(id);
+            }
         }
         let percent = self.number("max_percent");
         let used = read_json(&self.state("usage.json")).and_then(|u| u["bytes"].as_u64());
         let (Some(mut used), true) = (used, percent > 0 && self.kind == Kind::Copy) else { return Ok(()) };
         let limit = self.space()?.0 / 100 * percent;
         while used > limit && self.all().len() > 1 {
-            let Some((id, _)) = self.candidates(keep).into_iter().next() else { break };
-            used = used.saturating_sub(self.own_bytes(&id));
-            self.delete(&id)?;
+            let Some((id, _)) = self.candidates(keep).into_iter().find(|c| !skipped.contains(&c.0)) else {
+                break;
+            };
+            let reclaimed = self.own_bytes(&id);
+            if self.delete(&id).is_ok() {
+                used = used.saturating_sub(reclaimed);
+            } else {
+                skipped.insert(id);
+            }
         }
         Ok(())
     }
@@ -933,7 +975,7 @@ impl Points {
         };
         let done: Result<Value> = finish();
         if done.is_err() {
-            let _ = self.tool(Tool::Btrfs, &["subvolume", "delete", &tree.to_string_lossy()]);
+            let _ = self.delete_subvolume(&tree);
             dir.remove_tree(OsStr::new(&boot));
             self.drop_index(&id);
         }
@@ -968,7 +1010,7 @@ impl Points {
             let name = OsStr::new(id);
             if self.kind == Kind::Btrfs {
                 if dir.exists(name).map_err(failed)? {
-                    self.must(Tool::Btrfs, &["subvolume", "delete", &store_path.join(id).to_string_lossy()])?;
+                    self.delete_subvolume(&store_path.join(id))?;
                 }
                 dir.remove_tree(OsStr::new(&format!("{BOOT_ARCHIVE}-{id}")));
             } else if dir.exists(name).map_err(failed)? {
@@ -1251,8 +1293,64 @@ mod tests {
         assert_eq!(device_tag("/dev/disk/by-label/My\\040Disk"), Some(("label", "My Disk".into())));
         assert_eq!(device_tag("/dev/sda1"), None);
         assert_eq!(table_entry("UUID=1 none swap sw 0 0", true), Some(("swap".into(), "UUID=1".into(), true)));
-        assert_eq!(table_entry("UUID=1 /d ext4 rw,nofail 0 0", true).unwrap().2, false);
+        assert!(!table_entry("UUID=1 /d ext4 rw,nofail 0 0", true).unwrap().2);
         assert_eq!(table_entry("root UUID=1 none luks", false).unwrap().0, "root");
         assert_eq!(table_entry("# x y z w", true), None);
+    }
+
+    #[test]
+    fn btrfs_delete_requires_subvolume_inode_256_and_skips_failing_prune() {
+        let r = temp_root("pt-ino");
+        let run = MockRunner::new(|_, _| ok(""));
+        let p = Points::new(&r.config(), run.clone(), Arc::new(|| Ok((200 * GB, 100 * GB))));
+        let plain = r.path("/var/lib/nfua-restore/snapshots/plain-dir");
+        fs::create_dir_all(&plain).unwrap();
+        assert!(p.delete_subvolume_checked(&plain, true).unwrap_err().message.contains("256"));
+        let link = r.path("/var/lib/nfua-restore/snapshots/sym");
+        std::os::unix::fs::symlink(&plain, &link).unwrap();
+        assert!(p.delete_subvolume_checked(&link, false).unwrap_err().message.contains("non-directory"));
+        assert!(run.lines().is_empty());
+
+        // When deleting the oldest candidate fails during prune, prune skips it and continues to the next one.
+        let r2 = temp_root("pt-prune-skip");
+        r2.write(
+            "/proc/1/mountinfo",
+            "1 0 0:20 /@ / rw - btrfs /dev/sda1 rw\n2 1 0:20 /@home /home rw - btrfs /dev/sda1 rw\n",
+        );
+        r2.write("/etc/nfua-restore/restore.json", "{\"enabled\": true, \"keep_count\": 2}");
+        for f in ["etc/fstab", "usr/bin/x", "var/lib/dpkg/status"] {
+            r2.write(&format!("/run/nfua-restore/top/@/{f}"), "");
+            r2.write(&format!("/{f}"), "");
+        }
+        let fail_id = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let fail_id_cb = fail_id.clone();
+        let run2 = MockRunner::new(move |t, a| match (t, a.first().copied()) {
+            (Tool::Btrfs, Some("subvolume")) if a[1] == "snapshot" => {
+                fs::create_dir_all(a[a.len() - 1]).unwrap();
+                ok("")
+            }
+            (Tool::Btrfs, Some("subvolume")) if a[1] == "delete" => {
+                let locked = fail_id_cb.lock().unwrap();
+                if !locked.is_empty() && a.last().is_some_and(|p| p.ends_with(locked.as_str())) {
+                    return crate::testing::fail("subvolume busy");
+                }
+                let _ = fs::remove_dir_all(a[a.len() - 1]);
+                ok("")
+            }
+            _ => ok(""),
+        });
+        let p2 = Points::new(&r2.config(), run2, Arc::new(|| Ok((200 * GB, 100 * GB))));
+        let a = p2.create("A", "Install", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+        let b = p2.create("B", "Update", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+        let mut ma = p2.get(&a).unwrap();
+        ma["time"] = json!(1.0);
+        write_json(&p2.state(&format!("points/{a}/point.json")), &ma, 0o644).unwrap();
+        let mut mb = p2.get(&b).unwrap();
+        mb["time"] = json!(2.0);
+        write_json(&p2.state(&format!("points/{b}/point.json")), &mb, 0o644).unwrap();
+        *fail_id.lock().unwrap() = a.clone();
+        let c = p2.create("C", "Manual", false, &|_, _, _| {}, &|| false).unwrap()["id"].as_str().unwrap().to_string();
+        let ids: Vec<String> = p2.all().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(ids, [a, c], "failing delete on a is skipped so b is pruned instead");
     }
 }

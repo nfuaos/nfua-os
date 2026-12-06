@@ -241,11 +241,13 @@ fn try_mount(rem: &Map<String, Value>) {
         .output();
 }
 
+type ProgressCb<'a> = &'a mut dyn FnMut(&Map<String, Value>);
+
 /// Execute one backup run. Returns `(exit_code, result_map)`.
 pub fn run(
     scheduled: bool,
     anyway: bool,
-    mut progress_out: Option<&mut dyn FnMut(&Map<String, Value>)>,
+    mut progress_out: Option<ProgressCb<'_>>,
 ) -> (i32, Map<String, Value>) {
     if let Some(why) = safety::gate() {
         let mut r = Map::new();
@@ -333,7 +335,7 @@ fn run_inner(
     started: f64,
     pid: u32,
     result: &mut Map<String, Value>,
-    progress_out: &mut Option<&mut dyn FnMut(&Map<String, Value>)>,
+    progress_out: &mut Option<ProgressCb<'_>>,
 ) -> i32 {
     let deadline = now_unix() + 60.0 * if scheduled { s.wait_minutes as f64 } else { 0.0 };
     let mut tried_mount = false;

@@ -968,9 +968,9 @@ fn test_fast_held_right_left_navigation_never_sticks() {
         let p = dir.join(format!("{i:02}_img.png"));
         image::RgbaImage::from_fn(640, 480, |x, y| {
             image::Rgba([
-                ((x as u32 + i as u32 * 13) % 256) as u8,
-                ((y as u32 + i as u32 * 7) % 256) as u8,
-                (i * 12) as u8,
+                ((x + i as u32 * 13) % 256) as u8,
+                ((y + i as u32 * 7) % 256) as u8,
+                i * 12,
                 255,
             ])
         })

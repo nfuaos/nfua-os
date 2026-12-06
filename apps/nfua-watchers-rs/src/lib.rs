@@ -553,10 +553,9 @@ pub fn local_path_from_uri(uri: &str) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
     let raw_path = if rest.starts_with('/') {
         rest
-    } else if let Some(after_host) = rest.strip_prefix("localhost/") {
-        return Some(format!("/{}", percent_decode(after_host)));
     } else {
-        return None;
+        let after_host = rest.strip_prefix("localhost/")?;
+        return Some(format!("/{}", percent_decode(after_host)));
     };
     Some(percent_decode(raw_path))
 }
@@ -866,9 +865,7 @@ struct XssInfo {
 
 impl XssIdleProbe {
     pub fn open() -> Option<Self> {
-        if env::var("DISPLAY").ok().filter(|s| !s.is_empty()).is_none() {
-            return None;
-        }
+        env::var("DISPLAY").ok().filter(|s| !s.is_empty())?;
         unsafe {
             let x11_name = CString::new("libX11.so.6").ok()?;
             let xss_name = CString::new("libXss.so.1").ok()?;
@@ -1024,9 +1021,7 @@ impl Drop for ProbeReleaseGuard<'_> {
 
 impl XGrabProbe {
     pub fn open() -> Option<Self> {
-        if env::var("DISPLAY").ok().filter(|s| !s.is_empty()).is_none() {
-            return None;
-        }
+        env::var("DISPLAY").ok().filter(|s| !s.is_empty())?;
         unsafe {
             let x11_name = CString::new("libX11.so.6").ok()?;
             let h = libc::dlopen(x11_name.as_ptr(), libc::RTLD_LAZY);
@@ -1066,12 +1061,40 @@ impl XGrabProbe {
             Some(Self {
                 dpy,
                 root,
-                grab_kbd: std::mem::transmute(gk_sym),
-                ungrab_kbd: std::mem::transmute(uk_sym),
-                grab_ptr: std::mem::transmute(gp_sym),
-                ungrab_ptr: std::mem::transmute(up_sym),
-                sync_fn: std::mem::transmute(sync_sym),
-                close_fn: std::mem::transmute(close_sym),
+                grab_kbd: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void, u64, i32, i32, i32, u64) -> i32,
+                >(gk_sym),
+                ungrab_kbd: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void, u64) -> i32,
+                >(uk_sym),
+                grab_ptr: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        u64,
+                        i32,
+                        u32,
+                        i32,
+                        i32,
+                        u64,
+                        u64,
+                        u64,
+                    ) -> i32,
+                >(gp_sym),
+                ungrab_ptr: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void, u64) -> i32,
+                >(up_sym),
+                sync_fn: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void, i32) -> i32,
+                >(sync_sym),
+                close_fn: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void) -> i32,
+                >(close_sym),
                 _x11_handle: h,
             })
         }

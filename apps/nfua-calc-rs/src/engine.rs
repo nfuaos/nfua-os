@@ -2822,9 +2822,7 @@ impl CurrencyState {
         }
         if self.entry == "0" {
             self.entry = d.to_string();
-        } else if self.entry.chars().filter(|c| c.is_ascii_digit()).count() >= MAX_DIGITS {
-            return;
-        } else {
+        } else if self.entry.chars().filter(|c| c.is_ascii_digit()).count() < MAX_DIGITS {
             self.entry.push(d);
         }
     }

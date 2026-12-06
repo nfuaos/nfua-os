@@ -33,8 +33,8 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-/// A frame the client never finishes is shown after this long anyway.
-pub const FALLBACK: Duration = Duration::from_millis(50);
+/// A frame the client never finishes is shown after this long anyway (aligned with 40 ms resize sync timeout).
+pub const FALLBACK: Duration = Duration::from_millis(40);
 /// Without a frame signal: show once drawing pauses this long, at the latest after [`BUSY`].
 /// Web views clear an area and fill it up to several milliseconds later; a shorter pause shows the gap.
 const QUIET: Duration = Duration::from_millis(12);
@@ -151,6 +151,8 @@ pub struct Clock {
     finished: Option<Instant>,
     /// Counter value the client was asked to reach after a resize.
     expect: Option<(i64, Instant)>,
+    /// Highest `_NET_WM_SYNC_REQUEST` value issued so consecutive requests stay monotonic.
+    last_requested: Option<i64>,
 }
 
 impl Clock {
@@ -169,7 +171,7 @@ impl Clock {
     /// The counter moved. True when the finished frame has to be shown right away.
     pub fn counter(&mut self, value: i64, now: Instant) -> bool {
         self.value = value;
-        if self.expect.is_some_and(|(v, _)| value >= v) {
+        if self.expect.is_some_and(|(v, _)| crate::framesync::sync_reached(value, v, self.extended)) {
             self.expect = None;
         }
         if self.painting() {
@@ -198,8 +200,8 @@ impl Clock {
         if self.expect.is_some_and(|(_, since)| now < since + FALLBACK) {
             return None;
         }
-        // Extended counters also count frames: leave room for them and stay on a "not painting" value.
-        let next = if self.extended { (self.value + 240) & !1 } else { self.value + 1 };
+        let next = crate::framesync::next_sync_value(self.value, self.last_requested, self.extended);
+        self.last_requested = Some(next);
         self.expect = Some((next, now));
         Some(next)
     }
@@ -213,9 +215,11 @@ impl Clock {
         // An embedded child's frame can be waited for before anything was drawn.
         let (first, last) = (self.first.or(self.finished)?, self.last?);
         if self.painting() {
-            // From the start of this frame: an earlier one that still settles must not cut it in half.
-            let began = self.began.map_or(first, |t| t.max(first));
-            return Some((began + FALLBACK).min(first + 2 * FALLBACK));
+            // From the start of this frame (and at least any active resize sync request): an
+            // earlier unshown damage must not cut the resize fallback short.
+            let anchor = self.expect.map_or(first, |(_, at)| first.max(at));
+            let began = self.began.map_or(anchor, |t| t.max(anchor));
+            return Some((began + FALLBACK).min(anchor + 2 * FALLBACK));
         }
         let (since, pause) = if self.embedded { (self.finished.unwrap_or(first), SETTLE) } else { (first, QUIET) };
         if self.more {
@@ -307,6 +311,11 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// The server reports drawing (DAMAGE 1.1).
+    pub fn has_damage(&self) -> bool {
+        self.damage
+    }
+
     pub fn probe(x: &Ewmh, choice: Choice) -> Self {
         let c = &x.conn;
         let root = &c.setup().roots[x.screen];
@@ -780,6 +789,11 @@ impl Redirect {
         }
     }
 
+    /// Whether manual redirection currently tracks a frame counter for resize sync.
+    pub fn follows_sync(&self) -> bool {
+        self.manual.as_ref().is_some_and(|m| m.followed)
+    }
+
     /// `_NET_WM_SYNC_REQUEST` value for a resize that is about to happen, and whether it is meant for
     /// the extended counter.
     pub fn resize_request(&mut self, now: Instant) -> Option<(i64, bool)> {
@@ -828,15 +842,7 @@ impl Redirect {
     fn pixmap(&mut self, c: &RustConnection) -> Option<(Pixmap, (i32, i32))> {
         let (win, m) = (self.win, self.manual.as_mut()?);
         if m.pixmap.is_none() {
-            let name = || {
-                let p = c.generate_id().ok()?;
-                let named = composite::name_window_pixmap(c, win, p).ok()?;
-                let size = c.get_geometry(p).ok()?.reply();
-                named.check().ok()?;
-                let g = size.ok()?;
-                Some((p, (g.width.into(), g.height.into())))
-            };
-            m.pixmap = name();
+            m.pixmap = name_window_pixmap(c, win);
         }
         m.pixmap
     }
@@ -846,7 +852,7 @@ impl Redirect {
     fn collect(&mut self, c: &RustConnection, area: Rect) -> Option<Rect> {
         let size = self.size;
         let mut r = area.intersect(Rect::new(0, 0, size.0, size.1))?;
-        let (pixmap, _) = self.pixmap(c)?;
+        let (pixmap, real) = self.pixmap(c)?;
         let m = self.manual.as_mut()?;
         if m.front.as_ref().is_none_or(|f| f.size != size) {
             for p in m.front.replace(Front::new(size)).into_iter().flat_map(|f| f.pictures) {
@@ -883,10 +889,15 @@ impl Redirect {
             (None, _) => r = all,
             (_, None) => {}
         }
+        let r = clamp_copy_area(r, real)?;
+        let partial_pixmap = real.0 < size.0 || real.1 < size.1;
         let (x, y, w, h) = (r.x as i16, r.y as i16, r.w as u16, r.h as u16);
         let Some((from_format, to_format)) = m.formats else {
             c.copy_area(pixmap, to, m.gc, x, y, x, y, w, h).ok()?;
             front.wrote(i, r);
+            if partial_pixmap && before.is_none() {
+                front.pictures[i].stale = Some(all);
+            }
             return Some(r);
         };
         let convert = || -> Result<(), Box<dyn std::error::Error>> {
@@ -900,6 +911,9 @@ impl Redirect {
         };
         convert().ok()?;
         front.wrote(i, r);
+        if partial_pixmap && before.is_none() {
+            front.pictures[i].stale = Some(all);
+        }
         Some(r)
     }
 
@@ -969,6 +983,21 @@ impl Redirect {
             let _ = c.free_colormap(map);
         }
     }
+}
+
+fn name_window_pixmap(c: &RustConnection, win: Window) -> Option<(Pixmap, (i32, i32))> {
+    let p = c.generate_id().ok()?;
+    let named = composite::name_window_pixmap(c, win, p).ok()?;
+    let size = c.get_geometry(p).ok()?.reply();
+    named.check().ok()?;
+    let g = size.ok()?;
+    Some((p, (g.width.into(), g.height.into())))
+}
+
+/// Clamp a copy region `r` to the client pixmap's `real` size so uncopied padding in a freshly
+/// allocated `Front` pixmap never paints black strips onto the back target.
+fn clamp_copy_area(r: Rect, real: (i32, i32)) -> Option<Rect> {
+    r.intersect(Rect::new(0, 0, real.0, real.1))
 }
 
 #[cfg(test)]
@@ -1206,7 +1235,8 @@ mod tests {
         assert!(c.counter(8, t + ms(7)));
         c.take();
         assert_eq!(c.request(t + ms(8)), Some(9));
-        assert_eq!(c.request(t + ms(8) + FALLBACK), Some(9), "a client that never answers is asked again");
+        let retry = c.request(t + ms(8) + FALLBACK);
+        assert!(retry.is_some_and(|v| v > 9), "timeout fallback must advance monotonically past 9, got {retry:?}");
         let mut e = Clock::new(true, 5);
         let v = e.request(t).unwrap();
         assert!(v > 5 && v % 2 == 0);
@@ -1315,5 +1345,23 @@ mod tests {
         assert_eq!((r.shown_by(), r.due()), (Some(8), Some(t + ms(6) + SETTLE)));
         let plain = redirect(false);
         assert_eq!((plain.vblank(), plain.shown_by(), plain.due()), (false, None, None));
+    }
+
+    #[test]
+    fn expect_anchors_fallback_window_against_older_damage_and_clamps_partial_pixmap() {
+        let t = Instant::now();
+        let mut c = Clock::new(true, 4);
+        // Damage existed before the resize request at t + 35ms.
+        c.damage(A, false, t);
+        let v = c.request(t + ms(35)).unwrap();
+        assert!(v > 4 && v % 2 == 0);
+        // Full 50 ms fallback window must run from t + 35ms, not expire at t + 50ms.
+        assert_eq!(c.due(), Some(t + ms(35) + FALLBACK));
+
+        assert_eq!(
+            clamp_copy_area(Rect::new(0, 0, 1200, 900), (1000, 700)),
+            Some(Rect::new(0, 0, 1000, 700)),
+        );
+        assert_eq!(clamp_copy_area(Rect::new(1050, 0, 100, 100), (1000, 700)), None);
     }
 }

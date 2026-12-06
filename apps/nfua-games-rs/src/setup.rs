@@ -752,18 +752,32 @@ fn prebake_prefix_ini(prefix: &Path) -> Result<String, String> {
     })
 }
 
-pub fn launcher_text(
-    name: &str,
-    exe: &Path,
-    folder: &Path,
-    tool_path: Option<&Path>,
-    steam_root: Option<&Path>,
-    is_linux_native: bool,
-    sandbox_on: bool,
-    network: bool,
-    writable: &[PathBuf],
-    dlls: &[String],
-) -> Result<String, String> {
+pub struct LauncherSpec<'a> {
+    pub name: &'a str,
+    pub exe: &'a Path,
+    pub folder: &'a Path,
+    pub tool_path: Option<&'a Path>,
+    pub steam_root: Option<&'a Path>,
+    pub is_linux_native: bool,
+    pub sandbox_on: bool,
+    pub network: bool,
+    pub writable: &'a [PathBuf],
+    pub dlls: &'a [String],
+}
+
+pub fn launcher_text(spec: &LauncherSpec<'_>) -> Result<String, String> {
+    let LauncherSpec {
+        name,
+        exe,
+        folder,
+        tool_path,
+        steam_root,
+        is_linux_native,
+        sandbox_on,
+        network,
+        writable,
+        dlls,
+    } = *spec;
     let clean_name = name.replace(['\n', '\r'], " ");
     for d in dlls {
         if d.is_empty()
@@ -1196,18 +1210,18 @@ pub fn finish_setup(
         }
     }
 
-    let script = launcher_text(
-        &name,
-        &exe,
+    let script = launcher_text(&LauncherSpec {
+        name: &name,
+        exe: &exe,
         folder,
-        tool_path.as_deref(),
-        steam_root.as_deref(),
-        is_linux,
-        sb_on,
-        sb_net,
-        &writable,
-        &dlls,
-    )?;
+        tool_path: tool_path.as_deref(),
+        steam_root: steam_root.as_deref(),
+        is_linux_native: is_linux,
+        sandbox_on: sb_on,
+        network: sb_net,
+        writable: &writable,
+        dlls: &dlls,
+    })?;
     let launch_sh = folder.join("launch.sh");
     fs::write(&launch_sh, &script).map_err(|e| format!("write launch.sh: {e}"))?;
     fs::set_permissions(&launch_sh, fs::Permissions::from_mode(0o755))
@@ -1837,7 +1851,7 @@ mod tests {
 
         // bwrap command includes --unshare-net when network=false and omits it when network=true
         if find_exe("bwrap").is_some() {
-            let no_net = sandbox_base_argv(&[prefix.clone()], false, None, None, Some(&setup_exe)).unwrap();
+            let no_net = sandbox_base_argv(std::slice::from_ref(&prefix), false, None, None, Some(&setup_exe)).unwrap();
             assert!(no_net.iter().any(|w| w == "--unshare-net"));
             assert!(no_net.iter().any(|w| w == "--unshare-pid"));
             let with_net = sandbox_base_argv(&[prefix], true, None, None, Some(&setup_exe)).unwrap();
@@ -1900,35 +1914,35 @@ mod tests {
         let exe = gdir.join("game/alpha.exe");
         fs::write(&exe, b"MZ").unwrap();
 
-        let txt = launcher_text(
-            "Alpha Game",
-            &exe,
-            &gdir,
-            Some(Path::new("/opt/GE-Proton")),
-            Some(Path::new("/opt/steam")),
-            false,
-            false,
-            false,
-            &[gdir.join("prefix")],
-            &["dinput8".into()],
-        )
+        let txt = launcher_text(&LauncherSpec {
+            name: "Alpha Game",
+            exe: &exe,
+            folder: &gdir,
+            tool_path: Some(Path::new("/opt/GE-Proton")),
+            steam_root: Some(Path::new("/opt/steam")),
+            is_linux_native: false,
+            sandbox_on: false,
+            network: false,
+            writable: &[gdir.join("prefix")],
+            dlls: &["dinput8".into()],
+        })
         .unwrap();
         assert!(txt.contains("WINEDLLOVERRIDES=\"${WINEDLLOVERRIDES:-dinput8=n,b}\""));
         assert!(txt.contains("GAME_EXE=\"$DIR\"/game/alpha.exe"));
 
         // Unsafe DLL name refused
-        assert!(launcher_text(
-            "Alpha",
-            &exe,
-            &gdir,
-            None,
-            None,
-            false,
-            false,
-            false,
-            &[],
-            &["bad;rm -rf /".into()],
-        )
+        assert!(launcher_text(&LauncherSpec {
+            name: "Alpha",
+            exe: &exe,
+            folder: &gdir,
+            tool_path: None,
+            steam_root: None,
+            is_linux_native: false,
+            sandbox_on: false,
+            network: false,
+            writable: &[],
+            dlls: &["bad;rm -rf /".into()],
+        })
         .is_err());
 
         let _ = fs::remove_dir_all(&dir);

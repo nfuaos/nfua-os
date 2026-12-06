@@ -4,6 +4,7 @@
 //! both SMT threads of a physical core always land on the same side.
 //! Honors `$NFUA_GAMEMODE_SYS` (fake `/sys` tree in tests) and `$NFUA_GAMEMODE_CPUINFO`.
 
+use nfua_common_rs::i18n;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -248,7 +249,7 @@ impl Layout {
         if !pc.is_empty() && !ec.is_empty() {
             let wp = self.whole(&pc);
             let rest: BTreeSet<usize> = self.cpus.difference(&wp).copied().collect();
-            return (wp, rest, "core types".to_string());
+            return (wp, rest, i18n::tr("core types").to_string());
         }
         let has_core_types = core_dir.is_dir() && atom_dir.is_dir();
         let mut checks: Vec<(&str, &str, f64)> = vec![("cpu_capacity", "core capacity", 1.2)];
@@ -281,7 +282,7 @@ impl Layout {
             let p = self.whole(&raw_p);
             let e: BTreeSet<usize> = self.cpus.difference(&p).copied().collect();
             if !p.is_empty() && !e.is_empty() {
-                return (p, e, how.to_string());
+                return (p, e, i18n::tr(how).to_string());
             }
         }
         (BTreeSet::new(), BTreeSet::new(), String::new())
@@ -410,7 +411,7 @@ pub fn auto(lay: &Layout) -> Topology {
         }
         if ncores > 4 && e.len() >= 3 {
             let need_e = 6usize.saturating_sub(p.len()).max(1);
-            let bg_count = (e.len() - 1).min(e.len().saturating_sub(need_e).min(4).max(2));
+            let bg_count = (e.len() - 1).min(e.len().saturating_sub(need_e).clamp(2, 4));
             let mut rest = BTreeSet::new();
             for c in &e[e.len() - bg_count..] {
                 rest.extend(c.iter().copied());
@@ -521,18 +522,18 @@ pub fn auto(lay: &Layout) -> Topology {
     }
 
     if ncores > 4 {
-        let bg_count = 2.max((ncores + 3) / 4);
+        let bg_count = 2.max(ncores.div_ceil(4));
         let mut rest = BTreeSet::new();
         for c in &lay.cores[ncores - bg_count..] {
             rest.extend(c.iter().copied());
         }
         let game: BTreeSet<usize> = cpus.difference(&rest).copied().collect();
         let head = if lay.groups.len() <= 1 {
-            "One cache group".to_string()
+            i18n::tr("One cache group").to_string()
         } else {
             format!("{} small cache groups", lay.groups.len())
         };
-        let smt_note = if smt { ", both threads each" } else { "" };
+        let smt_note = if smt { i18n::tr(", both threads each") } else { "" };
         return Topology {
             low: low_cpus(lay, &rest),
             reason: format!(
@@ -561,7 +562,7 @@ pub fn auto(lay: &Layout) -> Topology {
         reason: format!(
             "{}{}: too few to split (Manual can still do it)",
             cores_text(ncores, "core"),
-            if smt { " with SMT" } else { "" },
+            if smt { i18n::tr(" with SMT") } else { "" },
         ),
         _layout: lay.clone(),
     }
@@ -600,7 +601,7 @@ pub fn choose(settings: &Value, ncpu: Option<usize>, layout: Option<Layout>) -> 
             low: a.low,
             split: false,
             kind: "off".into(),
-            reason: "Off: the game shares all CPUs".into(),
+            reason: i18n::tr("Off: the game shares all CPUs").into(),
             _layout: lay,
         };
     }
@@ -633,7 +634,7 @@ pub fn choose(settings: &Value, ncpu: Option<usize>, layout: Option<Layout>) -> 
                 low: a.low,
                 split: false,
                 kind: "manual".into(),
-                reason: "Manual: every core is ticked, so nothing is left for the background and the game shares all CPUs (untick at least one core)".into(),
+                reason: i18n::tr("Manual: every core is ticked, so nothing is left for the background and the game shares all CPUs (untick at least one core)").into(),
                 _layout: lay,
             };
         }
@@ -644,7 +645,7 @@ pub fn choose(settings: &Value, ncpu: Option<usize>, layout: Option<Layout>) -> 
             low: a.low,
             split: false,
             kind: "manual".into(),
-            reason: "Manual: no game cores chosen yet (tick them in the CPU map)".into(),
+            reason: i18n::tr("Manual: no game cores chosen yet (tick them in the CPU map)").into(),
             _layout: lay,
         };
     }

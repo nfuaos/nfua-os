@@ -280,15 +280,20 @@ impl ChargeLimit {
             .collect()
     }
 
+    /// Pick the charge-limit backend in hardware priority order.
+    ///
+    /// Vendor `lg-laptop/battery_care_limit` must be checked BEFORE generic
+    /// `charge_control_end_threshold` because the `lg-laptop` kernel driver exposes both and
+    /// its battery hook returns `-EINVAL` for any value other than `80` or `100`.
     fn find(&self) -> Option<(Kind, Vec<PathBuf>)> {
+        let f = self.cfg.path(DRIVER_FILE);
+        if f.is_file() {
+            return Some((Kind::Driver, vec![f]));
+        }
         let files: Vec<PathBuf> =
             self.batteries().into_iter().map(|d| d.join(END)).filter(|f| f.is_file()).collect();
         if !files.is_empty() {
             return Some((Kind::Standard, files));
-        }
-        let f = self.cfg.path(DRIVER_FILE);
-        if f.is_file() {
-            return Some((Kind::Driver, vec![f]));
         }
         if let Some(f) = in_device(&self.cfg.path(IDEAPAD_DIR), "VPC", "conservation_mode") {
             return Some((Kind::Conservation, vec![f]));
@@ -830,6 +835,53 @@ impl Service for ChargeLimit {
     }
 }
 
+/// Apply the kept charge limit at boot (`nfua-helperd --chargelimit-boot`), waiting up to `wait`
+/// for the sysfs attribute when the battery/laptop driver loads asynchronously during early boot.
+pub fn boot_apply(cfg: Config, runner: Arc<dyn Runner>, say: &dyn Fn(&str)) -> i32 {
+    boot_apply_with(cfg, runner, std::time::Duration::from_secs(30), std::thread::sleep, say)
+}
+
+fn boot_apply_with(
+    cfg: Config,
+    runner: Arc<dyn Runner>,
+    wait: std::time::Duration,
+    sleep: fn(std::time::Duration),
+    say: &dyn Fn(&str),
+) -> i32 {
+    let cl = ChargeLimit::new(cfg, runner);
+    let Some(raw) = cl.stored() else {
+        say(&format!("{} not written or holds no limit: nothing to do", cl.record().display()));
+        return 0;
+    };
+    let Ok(want) = u32::try_from(raw) else {
+        say(&format!("stored charge limit {raw} out of range"));
+        return 1;
+    };
+    let step = std::time::Duration::from_secs(1);
+    let deadline = std::time::Instant::now() + wait;
+    while cl.find().is_none() && std::time::Instant::now() < deadline {
+        sleep(step);
+    }
+    let (kind, files) = match cl.check(want) {
+        Ok(pair) => pair,
+        Err(e) => {
+            say(&e.message);
+            return 1;
+        }
+    };
+    match cl.write_all(kind, &files, want) {
+        Ok(_) => {
+            let names = cl.names(&files);
+            say(&format!("charge limit {want} % applied to {}", names.join(", ")));
+            0
+        }
+        Err(e) => {
+            say(&e.message);
+            1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,6 +969,43 @@ mod tests {
             assert_eq!(r.read(&format!("{BAT}/{END}")), "100\n");
             assert!(!r.path("/var/lib/nfua-settings/charge-limit.json").exists());
         }
+    }
+
+    #[test]
+    fn lg_laptop_prefers_battery_care_limit_over_generic_end_threshold() {
+        // LG Gram exposes both generic charge_control_end_threshold and lg-laptop/battery_care_limit.
+        let (r, run) = battery("cl-lg-both");
+        r.write(DRIVER_FILE, "100\n");
+        let b = bench(&r, &run);
+        let info = b.json("GetInfo", &());
+        assert_eq!((&info["kind"], &info["backend"], &info["choices"]), (&json!("vendor"), &json!("lg-laptop"), &json!([80, 100])));
+        assert_eq!(info["files"], json!([DRIVER_FILE]));
+        assert_eq!(b.error("SetChargeLimit", &(90u32,)), "Invalid");
+        let applied = b.json("SetChargeLimit", &(80u32,));
+        assert_eq!((&applied["backend"], &applied["applied"]), (&json!("lg-laptop"), &json!(80)));
+        assert_eq!(r.read(DRIVER_FILE), "80\n");
+        assert_eq!(r.read(&format!("{BAT}/{END}")), "100\n", "generic hook untouched");
+        // Boot helper applies the stored 80% through the LG backend cleanly.
+        r.write(DRIVER_FILE, "100\n");
+        let msgs = std::sync::Mutex::new(Vec::<String>::new());
+        assert_eq!(
+            boot_apply_with(r.config(), run, std::time::Duration::ZERO, |_| {}, &|m| msgs.lock().unwrap().push(m.to_string())),
+            0
+        );
+        assert_eq!(r.read(DRIVER_FILE), "80\n");
+        assert!(msgs.lock().unwrap().iter().any(|m| m.contains("80 %")));
+    }
+
+    #[test]
+    fn chargelimit_boot_handles_missing_record_missing_hw_and_all_backends() {
+        let r = temp_root("cl-boot-empty");
+        let run = MockRunner::new(|_, _| ok(""));
+        assert_eq!(boot_apply_with(r.config(), run.clone(), std::time::Duration::ZERO, |_| {}, &|_| {}), 0);
+        r.write("/var/lib/nfua-settings/charge-limit.json", r#"{"limit": 80}"#);
+        assert_eq!(boot_apply_with(r.config(), run.clone(), std::time::Duration::ZERO, |_| {}, &|_| {}), 1);
+        r.write("/sys/bus/platform/drivers/acer-wmi/acer-wmi/health_mode", "0\n");
+        assert_eq!(boot_apply_with(r.config(), run, std::time::Duration::ZERO, |_| {}, &|_| {}), 0);
+        assert_eq!(r.read("/sys/bus/platform/drivers/acer-wmi/acer-wmi/health_mode"), "1\n");
     }
 
     // ----- laptop page --------------------------------------------------------------------

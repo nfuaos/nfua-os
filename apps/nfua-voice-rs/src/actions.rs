@@ -6,7 +6,7 @@
 
 use crate::catalog::{norm, App, Catalog};
 use crate::{parse, wire};
-use nfua_common_rs::{paths, protected};
+use nfua_common_rs::{lockwatch, paths, protected};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::env;
@@ -466,6 +466,15 @@ impl<'a> Executor<'a> {
                 .unwrap_or("Not a command");
             return json!({ "ok": false, "say": say, "did": [] });
         }
+        let gate_lock = self.runner.is_none() && (!self.dry_run || paths::in_test());
+        if gate_lock && lockwatch::is_session_locked() {
+            return json!({
+                "ok": false,
+                "say": "Screen is locked",
+                "did": [],
+                "dry_run": self.dry_run,
+            });
+        }
         let mut say = plan
             .get("say")
             .and_then(Value::as_str)
@@ -473,7 +482,7 @@ impl<'a> Executor<'a> {
             .to_string();
         let mut ok = true;
         if let Some(acts) = plan.get("actions").and_then(Value::as_array) {
-            for act in acts {
+            for (idx, act) in acts.iter().enumerate() {
                 let kind = act.get("do").and_then(Value::as_str).unwrap_or("");
                 match self.dispatch(kind, act, cat) {
                     ActionResult::Ok => {}
@@ -489,6 +498,12 @@ impl<'a> Executor<'a> {
                             "did": self.did,
                         });
                     }
+                }
+                if kind == "lock" {
+                    if idx + 1 < acts.len() {
+                        say = "Locking the screen".to_string();
+                    }
+                    break;
                 }
             }
         }
@@ -999,9 +1014,11 @@ impl<'a> Executor<'a> {
             .and_then(Value::as_str)
             .map(String::from)
             .unwrap_or_else(|| format!("{secs} s"));
-        let title = if text.is_empty() { "Timer" } else { "Reminder" };
+        let title_en = if text.is_empty() { "Timer" } else { "Reminder" };
+        let title_ui = crate::i18n::tr(title_en);
+        let app_ui = crate::i18n::tr("Voice Commands");
         let body = if text.is_empty() {
-            format!("{human} are up")
+            crate::i18n::timer_up_body(&human)
         } else {
             text.to_string()
         };
@@ -1018,11 +1035,11 @@ impl<'a> Executor<'a> {
             format!("--unit={unit}"),
             format!("--on-active={secs}s"),
             "--timer-property=AccuracySec=1s".into(),
-            format!("--description=Voice Commands {}", title.to_ascii_lowercase()),
+            format!("--description=Voice Commands {}", title_en.to_ascii_lowercase()),
             "notify-send".into(),
-            "--app-name=Voice Commands".into(),
+            format!("--app-name={app_ui}"),
             "--urgency=critical".into(),
-            title.into(),
+            title_ui.into(),
             body,
         ];
         if self.call(&argv).is_none() {

@@ -97,9 +97,21 @@ pub struct SnapshotEntry {
 }
 
 pub fn read_manifest(snap: &Path) -> Map<String, Value> {
-    let Ok(bytes) = fs::read(snap.join("manifest.json")) else {
+    let mp = snap.join("manifest.json");
+    let Ok(mut f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&mp)
+    else {
         return Map::new();
     };
+    if !f.metadata().is_ok_and(|m| m.is_file() && m.len() <= 8 * 1024 * 1024) {
+        return Map::new();
+    }
+    let mut bytes = Vec::new();
+    if f.read_to_end(&mut bytes).is_err() {
+        return Map::new();
+    }
     serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|v| v.as_object().cloned())
@@ -162,7 +174,8 @@ pub fn prune_plan(
     for s in sorted.iter().take(last_n) {
         kept.insert(s.name.clone());
     }
-    let rules: [(i64, f64, fn(LocalTm) -> String); 3] = [
+    type RuleSpec = (i64, f64, fn(LocalTm) -> String);
+    let rules: [RuleSpec; 3] = [
         (keep_daily, 1.0, |tm| {
             format!("{:04}-{:02}-{:02}", tm.year, tm.month, tm.day)
         }),
@@ -361,7 +374,7 @@ fn parse_stat_num(text: &str, label: &str) -> u64 {
     let prefix = format!("{label}:");
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix(&prefix) {
-            let tok = rest.trim().split_whitespace().next().unwrap_or("");
+            let tok = rest.split_whitespace().next().unwrap_or("");
             let clean: String = tok
                 .split('.')
                 .next()
@@ -457,8 +470,9 @@ pub fn plan(s: &BackupSettings, target: &Path, latest: Option<&Path>) -> Map<Str
         out.insert("error".into(), json!("could not create temporary folder"));
         return out;
     }
+    chmod_private(&tmp_root, 0o700);
     let exf = tmp_root.join("excludes");
-    let _ = fs::write(&exf, format!("{}\n", ex.join("\n")));
+    let _ = write_private_synced(&exf, format!("{}\n", ex.join("\n")).as_bytes());
 
     let mut total_files = 0u64;
     let mut total_bytes = 0u64;
@@ -516,7 +530,15 @@ pub fn plan(s: &BackupSettings, target: &Path, latest: Option<&Path>) -> Map<Str
 }
 
 fn chmod_private(path: &Path, mode: u32) {
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    if let Ok(f) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        unsafe {
+            libc::fchmod(f.as_raw_fd(), mode as libc::mode_t);
+        }
+    }
 }
 
 fn write_private_synced(path: &Path, content: &[u8]) -> io::Result<()> {
@@ -524,12 +546,21 @@ fn write_private_synced(path: &Path, content: &[u8]) -> io::Result<()> {
         .write(true)
         .create(true)
         .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination is not a regular file",
+        ));
+    }
     f.write_all(content)?;
     f.flush()?;
     f.sync_all()?;
-    chmod_private(path, 0o600);
+    unsafe {
+        libc::fchmod(f.as_raw_fd(), 0o600);
+    }
     Ok(())
 }
 
@@ -570,6 +601,12 @@ pub fn run_backup(
     let sdir = set_dir(target);
     safety::check_write(&sdir)?;
     fs::create_dir_all(&sdir).map_err(|e| e.to_string())?;
+    if fs::symlink_metadata(&sdir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return Err(format!("backup folder is not a real directory: {}", sdir.display()));
+    }
     chmod_private(&sdir, 0o700);
     sweep(&sdir)?;
 

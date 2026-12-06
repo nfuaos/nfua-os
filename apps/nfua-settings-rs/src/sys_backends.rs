@@ -295,7 +295,6 @@ pub fn xfconf_set_ints(channel: &str, prop: &str, vals: &[i64]) -> Result<String
 pub struct VisualEffectsState {
     pub show_drag: bool,
     pub show_resize: bool,
-    pub compositor_on: bool,
     /// The shell's own window manager runs: the two switches do not exist there.
     pub own_wm: bool,
 }
@@ -305,7 +304,6 @@ impl Default for VisualEffectsState {
         Self {
             show_drag: true,
             show_resize: true,
-            compositor_on: false,
             own_wm: false,
         }
     }
@@ -317,16 +315,11 @@ pub fn load_visual_effects() -> VisualEffectsState {
 
 fn load_visual_effects_for(wm: &WmInfo) -> VisualEffectsState {
     if wm.is_own() {
-        return VisualEffectsState { compositor_on: wm.composited, own_wm: true, ..Default::default() };
+        return VisualEffectsState { own_wm: true, ..Default::default() };
     }
     VisualEffectsState {
         show_drag: !xfconf_get_bool("xfwm4", "/general/box_move", false),
         show_resize: !xfconf_get_bool("xfwm4", "/general/box_resize", false),
-        compositor_on: if xfconf_in_use() {
-            xfconf_get_bool("xfwm4", "/general/use_compositing", false)
-        } else {
-            wm.composited
-        },
         own_wm: false,
     }
 }
@@ -1403,26 +1396,55 @@ pub fn set_gpu_power_limit(watts: u32) -> Result<String, String> {
     Ok(format!("GPU power limit set to {watts} W."))
 }
 
-/// Propagate `WINIT_X11_SCALE_FACTOR` (and `QT_SCALE_FACTOR` / `GDK_SCALE`) to D-Bus / systemd
-/// activation environment when `display.scale` is saved. Strictly no-op when sandboxed!
-pub fn propagate_scale_env(scale: f64) -> Result<String, String> {
-    let scale_s = if (scale - scale.round()).abs() < 1e-6 {
-        format!("{}", scale.round() as i64)
+fn format_scale_num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{}", v.round() as i64)
     } else {
-        format!("{scale}")
-    };
-    let gdk_scale = (scale.round() as i64).max(1);
-    let pair_winit = format!("WINIT_X11_SCALE_FACTOR={scale_s}");
-    let pair_qt = format!("QT_SCALE_FACTOR={scale_s}");
-    let pair_gdk = format!("GDK_SCALE={gdk_scale}");
+        let s = format!("{v:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Exact X11/GTK/Qt scaling environment pairs for `display.scale`.
+///
+/// Never exports `GDK_SCALE=2` at fractional scales (GTK gets `GDK_SCALE=1` + `GDK_DPI_SCALE=<scale>`)
+/// and never exports `QT_SCALE_FACTOR` alongside `QT_SCREEN_SCALE_FACTORS` (avoids `1.5*1.5=2.25x`).
+pub fn scale_env_pairs(scale: f64) -> Vec<String> {
+    let scale_s = format_scale_num(scale);
+    let gdk_int = (scale.floor() as i64).max(1);
+    let gdk_dpi = (scale / gdk_int as f64).max(0.5);
+    let dpi_s = format_scale_num(gdk_dpi);
+    let qt_factors = std::iter::repeat_n(scale_s.as_str(), 8)
+        .collect::<Vec<_>>()
+        .join(";");
+    vec![
+        format!("WINIT_X11_SCALE_FACTOR={scale_s}"),
+        format!("QT_SCREEN_SCALE_FACTORS={qt_factors}"),
+        format!("GDK_SCALE={gdk_int}"),
+        format!("GDK_DPI_SCALE={dpi_s}"),
+    ]
+}
+
+/// Propagate `WINIT_X11_SCALE_FACTOR` / `QT_SCREEN_SCALE_FACTORS` / `GDK_SCALE` / `GDK_DPI_SCALE`
+/// to D-Bus / systemd activation environment when `display.scale` is saved. Strictly no-op when sandboxed!
+pub fn propagate_scale_env(scale: f64) -> Result<String, String> {
+    let pairs = scale_env_pairs(scale);
     if backends::is_sandboxed() {
         return Ok(format!(
-            "Dry-run: would run dbus-update-activation-environment --systemd {pair_winit}"
+            "Dry-run: would run dbus-update-activation-environment --systemd {}",
+            pairs.join(" ")
         ));
     }
+    let mut args = vec!["--systemd".to_string()];
+    args.extend(pairs);
+    backends::run_detached_owned("dbus-update-activation-environment".into(), args);
     backends::run_detached_owned(
-        "dbus-update-activation-environment".into(),
-        vec!["--systemd".into(), pair_winit, pair_qt, pair_gdk],
+        "systemctl".into(),
+        vec![
+            "--user".into(),
+            "unset-environment".into(),
+            "QT_SCALE_FACTOR".into(),
+        ],
     );
     Ok(format!("Saved scale ({:.0}%) and updated activation environment.", scale * 100.0))
 }
@@ -2685,8 +2707,11 @@ fn save_keyboard(doc: &Map<String, Value>, st: &TimeLangState, what: &str) -> Re
 
 pub fn set_xkb_layouts(layouts: &str) -> Result<String, String> {
     let lays: Vec<&str> = layouts.split(',').map(str::trim).filter(|l| !l.is_empty()).collect();
-    if lays.is_empty() || lays.len() > 4 || !lays.iter().all(|l| xkb_token(l)) {
-        return Err(format!("Not a layout list: {layouts}"));
+    if lays.is_empty()
+        || lays.len() > 4
+        || !lays.iter().all(|l| xkb_token(l) && !excluded_layout(l, ""))
+    {
+        return Err(format!("Not a supported layout list: {layouts}"));
     }
     let st = keyboard_state();
     let mut doc = keyboard_doc(&st);
@@ -2787,13 +2812,28 @@ pub const FALLBACK_XKB_LAYOUTS: &[(&str, &str)] = &[
     ("jp", "Japanese"),
     ("kr", "Korean"),
     ("cn", "Chinese"),
+    ("th", "Thai"),
+    ("vn", "Vietnamese"),
     ("in", "Indian"),
+    ("pk", "Urdu"),
+    ("ir", "Persian"),
+    ("az", "Azerbaijani"),
+    ("kz", "Kazakh"),
+    ("uz", "Uzbek"),
     ("ca", "Canadian"),
 ];
 
 /// Layouts the picker never offers: the user's no-Russian rule and evdev.lst's empty template.
 fn excluded_layout(code: &str, name: &str) -> bool {
-    code == "ru" || code == "custom" || name.to_ascii_lowercase().contains("russia")
+    let lc = code.trim().to_ascii_lowercase();
+    let ln = name.trim().to_ascii_lowercase();
+    lc == "ru"
+        || lc == "rus"
+        || lc.starts_with("ru_")
+        || lc.starts_with("ru-")
+        || lc == "custom"
+        || ln.contains("russia")
+        || ln.contains("рус")
 }
 
 /// The `! layout` section of an `evdev.lst`, sorted by name, without excluded layouts.
@@ -2919,8 +2959,8 @@ pub fn edit_layout_pairs(pairs: &[LayoutPair], edit: &LayoutEdit) -> Result<Vec<
         LayoutEdit::Remove(_) => return Err("No such layout.".into()),
         LayoutEdit::Add(code) => {
             let code = code.trim();
-            if !xkb_token(code) || code.contains(',') {
-                return Err(format!("Not a layout: {code}"));
+            if !xkb_token(code) || code.contains(',') || excluded_layout(code, "") {
+                return Err(format!("Not a supported layout: {code}"));
             }
             if v.iter().any(|(l, _)| l == code) {
                 return Err(format!("{} is already in the list.", xkb_layout_name(code, "")));
@@ -2936,8 +2976,13 @@ pub fn edit_layout_pairs(pairs: &[LayoutPair], edit: &LayoutEdit) -> Result<Vec<
 
 /// Save an edited list (layouts + their variants) to keyboard.json and set it live.
 pub fn set_xkb_layout_pairs(pairs: &[LayoutPair]) -> Result<String, String> {
-    if pairs.is_empty() || pairs.len() > MAX_XKB_GROUPS || !pairs.iter().all(|(l, v)| xkb_token(l) && (v.is_empty() || xkb_token(v))) {
-        return Err("Not a layout list.".into());
+    if pairs.is_empty()
+        || pairs.len() > MAX_XKB_GROUPS
+        || !pairs
+            .iter()
+            .all(|(l, v)| xkb_token(l) && !excluded_layout(l, "") && (v.is_empty() || xkb_token(v)))
+    {
+        return Err("Not a supported layout list.".into());
     }
     let st = keyboard_state();
     let mut doc = keyboard_doc(&st);
@@ -3854,6 +3899,43 @@ pub const TP_TAP: &str = "libinput Tapping Enabled";
 pub const TP_NATURAL: &str = "libinput Natural Scrolling Enabled";
 pub const TP_DWT: &str = "libinput Disable While Typing Enabled";
 
+fn touchpad_session_key(prop: &str) -> Option<&'static str> {
+    match prop {
+        TP_ENABLED => Some("touchpad_enabled"),
+        TP_TAP => Some("touchpad_tap_to_click"),
+        TP_NATURAL => Some("touchpad_natural_scroll"),
+        TP_DWT => Some("touchpad_disable_while_typing"),
+        _ => None,
+    }
+}
+
+fn is_udev_touchpad_at(root: &Path, props: &HashMap<String, String>) -> Option<bool> {
+    let node_raw = props.get("Device Node")?;
+    let node = node_raw.trim().trim_matches('"').trim();
+    let ev_name = node.strip_prefix("/dev/input/")?;
+    if ev_name.is_empty() || ev_name.contains('/') || ev_name == "." || ev_name == ".." {
+        return None;
+    }
+    let dev_num = fs::read_to_string(root.join("sys/class/input").join(ev_name).join("dev")).ok()?;
+    let maj_min = dev_num.trim();
+    if maj_min.is_empty() || maj_min.contains('/') {
+        return None;
+    }
+    let udev_txt = fs::read_to_string(root.join("run/udev/data").join(format!("c{maj_min}"))).ok()?;
+    Some(udev_txt.lines().any(|l| l.trim() == "E:ID_INPUT_TOUCHPAD=1"))
+}
+
+fn is_touchpad_pointer_at(root: &Path, dev: &XinputPointer) -> bool {
+    match is_udev_touchpad_at(root, &dev.props) {
+        Some(flag) => flag,
+        None => dev.props.contains_key(TP_TAP),
+    }
+}
+
+fn is_touchpad_pointer(dev: &XinputPointer) -> bool {
+    is_touchpad_pointer_at(&sys_root("/"), dev)
+}
+
 pub fn has_touchpad() -> bool {
     let base = sys_root("/run/udev/data");
     let Ok(rd) = fs::read_dir(base) else {
@@ -3886,7 +3968,7 @@ pub struct TouchpadState {
 
 pub fn load_touchpad_state() -> TouchpadState {
     let devs = list_xinput_pointers();
-    let Some(tp) = devs.iter().find(|d| d.props.contains_key(TP_TAP)) else {
+    let Some(tp) = devs.iter().find(|d| is_touchpad_pointer(d)) else {
         return TouchpadState::default();
     };
     let flag = |prop: &str, def: bool| -> bool {
@@ -3916,7 +3998,7 @@ pub fn set_touchpad_prop(prop: &str, on: bool) -> Result<String, String> {
     let devs = list_xinput_pointers();
     let pads: Vec<&XinputPointer> = devs
         .iter()
-        .filter(|d| d.props.contains_key(TP_TAP))
+        .filter(|d| is_touchpad_pointer(d))
         .collect();
     if pads.is_empty() {
         return Err("No touchpad is connected".into());
@@ -3929,8 +4011,8 @@ pub fn set_touchpad_prop(prop: &str, on: bool) -> Result<String, String> {
             let _ = xfconf_set_int("pointers", &format!("/{xn}/Properties/{prop_xf}"), v);
         }
     }
-    if prop == TP_ENABLED {
-        keep_in_session("touchpad_enabled", on_off(on))?;
+    if let Some(key) = touchpad_session_key(prop) {
+        keep_in_session(key, on_off(on))?;
     }
     Ok(format!("Touchpad updated ({prop})."))
 }
@@ -4427,12 +4509,12 @@ fn lt_charge(root: &Path) -> LaptopChargeInfo {
         percent,
         choices: choices.to_vec(),
     };
-    if let Some(f) = lt_batteries(root).into_iter().map(|d| d.join("charge_control_end_threshold")).find(|f| f.is_file()) {
-        return mk("standard", lt_num(&f).map(|n| n as u32), &[100, 90, 80, 70, 60]);
-    }
     let lg = root.join(LT_LG).join("battery_care_limit");
     if lg.is_file() {
         return mk("lg-laptop", lt_num(&lg).map(|n| n as u32), &[100, 80]);
+    }
+    if let Some(f) = lt_batteries(root).into_iter().map(|d| d.join("charge_control_end_threshold")).find(|f| f.is_file()) {
+        return mk("standard", lt_num(&f).map(|n| n as u32), &[100, 90, 80, 70, 60]);
     }
     let switch = |f: &Path, on: u32| match lt_text(f).as_deref() {
         Some("1") => Some(on),
@@ -4840,7 +4922,7 @@ mod tests {
     fn own_window_manager_reports_visual_effects_without_xfconf() {
         let wm = WmInfo { name: "nfua-wm".into(), composited: true };
         let v = load_visual_effects_for(&wm);
-        assert!(v.own_wm && v.compositor_on && v.show_drag && v.show_resize);
+        assert!(v.own_wm && v.show_drag && v.show_resize);
         assert!(!WmInfo::default().is_own());
         assert!(wm_info_on(Some(":59000")).is_none(), "no X server is no error");
     }
@@ -4876,7 +4958,7 @@ mod tests {
     fn no_xfconf_query_in_an_nfua_session() {
         let pages = || {
             let foreign_wm = WmInfo { name: "Other".into(), composited: true };
-            assert!(load_visual_effects_for(&foreign_wm).compositor_on);
+            assert!(!load_visual_effects_for(&foreign_wm).own_wm);
             load_mouse_state();
             load_touchpad_state();
             load_a11y_keyboard();
@@ -5261,6 +5343,9 @@ mod tests {
         assert!(edit_layout_pairs(&cur, &LayoutEdit::Add("de".into())).is_err(), "no duplicates");
         assert!(edit_layout_pairs(&cur, &LayoutEdit::Add("us,ua".into())).is_err());
         assert!(edit_layout_pairs(&cur, &LayoutEdit::Add("-x".into())).is_err());
+        assert!(edit_layout_pairs(&cur, &LayoutEdit::Add("ru".into())).is_err(), "zero Russian XKB");
+        assert!(set_xkb_layouts("us,ru").is_err(), "zero Russian XKB");
+        assert!(set_xkb_layout_pairs(&p(&[("us", ""), ("ru", "")])).is_err());
         assert_eq!(parse_layout_edit("up:2"), Some(LayoutEdit::Up(2)));
         assert_eq!(parse_layout_edit("rm:0"), Some(LayoutEdit::Remove(0)));
         assert_eq!(parse_layout_edit("add:fr"), Some(LayoutEdit::Add("fr".into())));
@@ -5294,5 +5379,79 @@ mod tests {
         for (lays, _) in KEYBOARD_LAYOUT_CHOICES {
             assert!(lays.split(',').all(|l| l.len() == 2 && xkb_token(l)), "{lays}");
         }
+    }
+
+    #[test]
+    fn scale_env_pairs_avoids_gtk_and_qt_fractional_double_scaling() {
+        assert_eq!(
+            scale_env_pairs(1.5),
+            vec![
+                "WINIT_X11_SCALE_FACTOR=1.5",
+                "QT_SCREEN_SCALE_FACTORS=1.5;1.5;1.5;1.5;1.5;1.5;1.5;1.5",
+                "GDK_SCALE=1",
+                "GDK_DPI_SCALE=1.5",
+            ]
+        );
+        assert_eq!(
+            scale_env_pairs(1.75),
+            vec![
+                "WINIT_X11_SCALE_FACTOR=1.75",
+                "QT_SCREEN_SCALE_FACTORS=1.75;1.75;1.75;1.75;1.75;1.75;1.75;1.75",
+                "GDK_SCALE=1",
+                "GDK_DPI_SCALE=1.75",
+            ]
+        );
+        assert_eq!(
+            scale_env_pairs(2.0),
+            vec![
+                "WINIT_X11_SCALE_FACTOR=2",
+                "QT_SCREEN_SCALE_FACTORS=2;2;2;2;2;2;2;2",
+                "GDK_SCALE=2",
+                "GDK_DPI_SCALE=1",
+            ]
+        );
+        assert!(scale_env_pairs(1.25).iter().all(|p| !p.starts_with("QT_SCALE_FACTOR=")));
+    }
+
+    #[test]
+    fn touchpad_session_keys_udev_detection_and_lg_charge_priority() {
+        assert_eq!(touchpad_session_key(TP_ENABLED), Some("touchpad_enabled"));
+        assert_eq!(touchpad_session_key(TP_TAP), Some("touchpad_tap_to_click"));
+        assert_eq!(touchpad_session_key(TP_NATURAL), Some("touchpad_natural_scroll"));
+        assert_eq!(touchpad_session_key(TP_DWT), Some("touchpad_disable_while_typing"));
+        assert_eq!(touchpad_session_key("Other"), None);
+
+        let r = FakeSys::new("tp-udev");
+        r.put("sys/class/input/event7/dev", "13:71\n");
+        r.put("run/udev/data/c13:71", "E:ID_INPUT=1\nE:ID_INPUT_TOUCHPAD=1\n");
+        r.put("sys/class/input/event8/dev", "13:72\n");
+        r.put("run/udev/data/c13:72", "E:ID_INPUT=1\nE:ID_INPUT_MOUSE=1\n");
+
+        let tp = XinputPointer {
+            id: "10".into(),
+            name: "SynPS/2".into(),
+            props: HashMap::from([("Device Node".into(), "\"/dev/input/event7\"".into())]),
+            floating: false,
+        };
+        let mouse_with_tap_prop = XinputPointer {
+            id: "11".into(),
+            name: "Gaming Mouse".into(),
+            props: HashMap::from([
+                ("Device Node".into(), "\"/dev/input/event8\"".into()),
+                (TP_TAP.into(), "0".into()),
+            ]),
+            floating: false,
+        };
+        assert!(is_touchpad_pointer_at(&r.0, &tp));
+        assert!(!is_touchpad_pointer_at(&r.0, &mouse_with_tap_prop));
+
+        // LG Gram exposes both lg-laptop/battery_care_limit and generic charge_control_end_threshold:
+        // lg-laptop MUST win so only [100, 80] are offered.
+        r.put("sys/class/power_supply/BAT0/type", "Battery\n");
+        r.put("sys/class/power_supply/BAT0/charge_control_end_threshold", "80\n");
+        r.put("sys/devices/platform/lg-laptop/battery_care_limit", "80\n");
+        let lg = lt_charge(&r.0);
+        assert_eq!(lg.kind, "lg-laptop");
+        assert_eq!(lg.choices, vec![100, 80]);
     }
 }

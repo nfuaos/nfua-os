@@ -22,7 +22,7 @@
 //! - Preserves `$NFUA_VOICE_FAKE_TEXT` for deterministic offline/CI testing.
 
 use crate::{actions, catalog, settings, uk, wire};
-use nfua_common_rs::paths;
+use nfua_common_rs::{lockwatch, paths};
 use serde_json::{json, Value};
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -177,7 +177,7 @@ pub fn pcm_s16le_rms(bytes: &[u8]) -> f32 {
         return 0.0;
     }
     let mut sum_sq = 0.0f64;
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
         sum_sq += s * s;
     }
@@ -627,12 +627,7 @@ pub fn discover_speech_python() -> Option<PathBuf> {
         }
     }
 
-    for cand in candidates {
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    candidates.into_iter().find(|cand| cand.is_file())
 }
 
 const FASTER_WHISPER_BRIDGE: &str = r#"
@@ -680,28 +675,54 @@ text = " ".join(s.text.strip() for s in segments if s.text.strip()).strip()
 print(json.dumps({"ok": True, "text": text}))
 "#;
 
+/// Whisper transcription model and decoding parameters.
+pub struct WhisperOpts<'a> {
+    pub model_name: &'a str,
+    pub cpu_model: &'a str,
+    pub device: &'a str,
+    pub lang: Option<&'a str>,
+    pub beam_size: i64,
+}
+
+fn build_faster_whisper_cmd(
+    python: &Path,
+    wav_path: &Path,
+    opts: &WhisperOpts<'_>,
+    prompt: &str,
+) -> Command {
+    let mut cmd = Command::new(python);
+    cmd.current_dir(Path::new("/"));
+    for key in [
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PYTHONUSERBASE",
+        "PYTHONINSPECT",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.args([
+        "-I",
+        "-c",
+        FASTER_WHISPER_BRIDGE,
+        &wav_path.to_string_lossy(),
+        opts.model_name,
+        opts.cpu_model,
+        opts.device,
+        opts.lang.unwrap_or(""),
+        &opts.beam_size.to_string(),
+        prompt,
+    ]);
+    cmd
+}
+
 fn transcribe_with_faster_whisper_venv(
     python: &Path,
     wav_path: &Path,
-    model_name: &str,
-    cpu_model: &str,
-    device: &str,
-    lang: Option<&str>,
-    beam_size: i64,
+    opts: &WhisperOpts<'_>,
     prompt: &str,
 ) -> Result<String, String> {
-    let out = Command::new(python)
-        .args([
-            "-c",
-            FASTER_WHISPER_BRIDGE,
-            &wav_path.to_string_lossy(),
-            model_name,
-            cpu_model,
-            device,
-            lang.unwrap_or(""),
-            &beam_size.to_string(),
-            prompt,
-        ])
+    let out = build_faster_whisper_cmd(python, wav_path, opts, prompt)
         .output()
         .map_err(|e| format!("speech python failed: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -745,12 +766,13 @@ pub fn transcribe_pcm(
     pcm: &[u8],
     cat: &catalog::Catalog,
     engine_pref: &str,
-    model_name: &str,
-    cpu_model: &str,
-    device: &str,
-    lang: Option<&str>,
-    beam_size: i64,
+    opts: &WhisperOpts<'_>,
 ) -> Result<(String, &'static str), String> {
+    let WhisperOpts {
+        lang,
+        beam_size,
+        ..
+    } = *opts;
     let prompt = build_prompt(cat, lang);
 
     // 1. Shared dictation speech engine socket when engine == "auto"
@@ -795,16 +817,7 @@ pub fn transcribe_pcm(
 
     // 4. Local faster-whisper Python venv
     if let Some(py) = discover_speech_python() {
-        let txt = transcribe_with_faster_whisper_venv(
-            &py,
-            &wav_guard.0,
-            model_name,
-            cpu_model,
-            device,
-            lang,
-            beam_size,
-            &prompt,
-        )?;
+        let txt = transcribe_with_faster_whisper_venv(&py, &wav_guard.0, opts, &prompt)?;
         return Ok((txt, "faster-whisper"));
     }
 
@@ -960,15 +973,17 @@ fn mark_idle(st: &mut DaemonState) {
 
 fn finish_session_error(shared: &Arc<Mutex<DaemonState>>, err_msg: &str) {
     let say = format!("Error: {err_msg}");
+    let osd_say = crate::i18n::osd_error_line(err_msg);
     append_log(&format!("session error: {err_msg}"));
-    let mut st = lock(&shared);
+    let mut st = lock(shared);
     st.model_error = err_msg.to_string();
-    st.osd.send(&format!("fail {say}"));
+    st.osd.send(&format!("fail {osd_say}"));
     st.last = json!({ "ok": false, "say": say, "text": "" });
     mark_idle(&mut st);
 }
 
 fn run_session(shared: Arc<Mutex<DaemonState>>) {
+    crate::i18n::reload();
     let (lang_setting, ctx, confirm_s, engine_pref, model_name, cpu_model, device, beam_size) = {
         let mut st = lock(&shared);
         st.osd.send("listening");
@@ -1025,7 +1040,7 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
         };
         if !rec.speech_seen || rec.pcm.is_empty() {
             let mut st = lock(&shared);
-            st.osd.send("fail Didn't hear a command");
+            st.osd.send(&format!("fail {}", crate::i18n::tr("Didn't hear a command")));
             st.last = json!({ "ok": false, "say": "Didn't hear a command", "text": "" });
             mark_idle(&mut st);
             return;
@@ -1039,11 +1054,13 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
             &rec.pcm,
             &cat,
             &engine_pref,
-            &model_name,
-            &cpu_model,
-            &device,
-            lang.as_deref(),
-            beam_size,
+            &WhisperOpts {
+                model_name: &model_name,
+                cpu_model: &cpu_model,
+                device: &device,
+                lang: lang.as_deref(),
+                beam_size,
+            },
         ) {
             Ok((txt, backend_used)) => {
                 if let Ok(mut st) = shared.lock() {
@@ -1065,7 +1082,7 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
     if text.trim().is_empty() {
         result["say"] = json!("Didn't hear a command");
         let mut st = lock(&shared);
-        st.osd.send("fail Didn't hear a command");
+        st.osd.send(&format!("fail {}", crate::i18n::tr("Didn't hear a command")));
         st.last = result;
         mark_idle(&mut st);
         return;
@@ -1076,7 +1093,7 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
         result["say"] = json!("Didn't catch a command");
         append_log(&format!("heard {text:?} in {ms} ms: ignored"));
         let mut st = lock(&shared);
-        st.osd.send("fail Didn't catch a command");
+        st.osd.send(&format!("fail {}", crate::i18n::tr("Didn't catch a command")));
         st.last = result;
         mark_idle(&mut st);
         return;
@@ -1085,6 +1102,7 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
     if ctx.as_deref() == Some("name") {
         let trimmed = text.trim().trim_end_matches('.');
         let say = format!("Heard \"{}\"", text.trim());
+        let osd_say = crate::i18n::osd_heard_name(text.trim());
         let ok = !trimmed.is_empty();
         result = json!({
             "ok": ok,
@@ -1095,8 +1113,19 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
         });
         append_log(&format!("heard a name {text:?} in {ms} ms"));
         let mut st = lock(&shared);
-        st.osd.send(&format!("{}{}", if ok { "ok " } else { "fail " }, say));
+        st.osd.send(&format!("{}{}", if ok { "ok " } else { "fail " }, osd_say));
         st.last = result;
+        mark_idle(&mut st);
+        return;
+    }
+
+    if session_locked() {
+        append_log(&format!("heard {text:?} in {ms} ms: blocked (session locked)"));
+        let msg = "Screen is locked";
+        let mut st = lock(&shared);
+        st.pending = None;
+        st.osd.send(&format!("fail {}", crate::i18n::tr(msg)));
+        st.last = json!({ "ok": false, "say": msg, "text": text, "did": [], "lang": lang });
         mark_idle(&mut st);
         return;
     }
@@ -1154,7 +1183,20 @@ fn run_session(shared: Arc<Mutex<DaemonState>>) {
     mark_idle(&mut st);
 }
 
+fn session_locked() -> bool {
+    lockwatch::is_session_locked()
+}
+
 fn run_confirm(shared: Arc<Mutex<DaemonState>>, text: String, ctx: Option<String>) {
+    if session_locked() {
+        append_log(&format!("confirmed {text:?}: blocked (session locked)"));
+        let msg = "Screen is locked";
+        let mut st = lock(&shared);
+        st.osd.send(&format!("fail {}", crate::i18n::tr(msg)));
+        st.last = json!({ "ok": false, "say": msg, "text": text, "did": [] });
+        mark_idle(&mut st);
+        return;
+    }
     let mut cat = catalog::Catalog::load(None);
     let result = actions::run_text(&text, &mut cat, None, None, ctx.as_deref());
     let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -1184,7 +1226,14 @@ fn handle_request(shared: &Arc<Mutex<DaemonState>>, req: &Value) -> Value {
     let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
     match cmd {
         "toggle" => {
-            let mut st = lock(&shared);
+            if session_locked() {
+                let mut st = lock(shared);
+                st.pending = None;
+                st.osd
+                    .send(&format!("fail {}", crate::i18n::tr("Screen is locked")));
+                return json!({ "ok": false, "state": "locked", "say": "Screen is locked" });
+            }
+            let mut st = lock(shared);
             let offer = st.pending.take();
             if st.state == "idle" {
                 if let Some(off) = offer {
@@ -1215,7 +1264,7 @@ fn handle_request(shared: &Arc<Mutex<DaemonState>>, req: &Value) -> Value {
             }
         }
         "status" => {
-            let st = lock(&shared);
+            let st = lock(shared);
             let offer = st
                 .pending
                 .as_ref()
@@ -1259,7 +1308,7 @@ fn handle_request(shared: &Arc<Mutex<DaemonState>>, req: &Value) -> Value {
             }
         }
         "quit" => {
-            let mut st = lock(&shared);
+            let mut st = lock(shared);
             st.stop_now = true;
             st.running = false;
             drop(st);
@@ -1364,6 +1413,7 @@ fn drain_fd(fd: RawFd) {
 }
 
 pub fn serve() -> i32 {
+    crate::i18n::reload();
     let path = wire::sock_path();
     if let Some(parent) = path.parent() {
         let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
@@ -1517,7 +1567,18 @@ mod tests {
         let prev_harness = env::var_os("NFUA_HARNESS");
         env::set_var("NFUA_HARNESS", "1");
         env::set_var("NFUA_VOICE_STT_CMD", "test -s {wav} && echo 'volume up'");
-        let res = transcribe_pcm(&pcm, &cat, "own", "base", "base", "cpu", Some("en"), 1);
+        let res = transcribe_pcm(
+            &pcm,
+            &cat,
+            "own",
+            &WhisperOpts {
+                model_name: "base",
+                cpu_model: "base",
+                device: "cpu",
+                lang: Some("en"),
+                beam_size: 1,
+            },
+        );
         env::remove_var("NFUA_VOICE_STT_CMD");
         match prev_harness {
             Some(v) => env::set_var("NFUA_HARNESS", v),
@@ -1629,5 +1690,72 @@ mod tests {
         // quit
         st.running = false;
         assert!(exit_or_sleep(&mut st, now).is_err());
+    }
+
+    #[test]
+    fn test_faster_whisper_cmd_uses_isolated_python_and_safe_cwd() {
+        let opts = WhisperOpts {
+            model_name: "base",
+            cpu_model: "base",
+            device: "cpu",
+            lang: Some("en"),
+            beam_size: 2,
+        };
+        let cmd = build_faster_whisper_cmd(
+            Path::new("/opt/venv/bin/python"),
+            Path::new("/tmp/sample.wav"),
+            &opts,
+            "Open Chrome.",
+        );
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(argv.first().map(String::as_str), Some("-I"));
+        assert_eq!(argv.get(1).map(String::as_str), Some("-c"));
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|x| x.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for key in ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "PYTHONINSPECT"] {
+            assert!(
+                envs.iter().any(|(k, v)| k == key && v.is_none()),
+                "expected {key} to be removed"
+            );
+        }
+    }
+
+    #[test]
+    fn test_toggle_refuses_when_lockwatch_reports_locked() {
+        let prev_test = env::var_os("NFUA_LOCK_TEST");
+        let prev_state = env::var_os("NFUA_LOCK_STATE");
+        env::set_var("NFUA_LOCK_TEST", "1");
+        env::set_var("NFUA_LOCK_STATE", "locked");
+
+        let shared = test_state();
+        lock(&shared).pending = Some(PendingOffer {
+            text: "open chrome".into(),
+            until: Instant::now() + Duration::from_secs(30),
+            context: None,
+        });
+        let resp = handle_request(&shared, &json!({ "cmd": "toggle" }));
+        assert_eq!(resp["ok"], json!(false));
+        assert_eq!(resp["state"], json!("locked"));
+        assert!(lock(&shared).pending.is_none());
+
+        match prev_test {
+            Some(v) => env::set_var("NFUA_LOCK_TEST", v),
+            None => env::remove_var("NFUA_LOCK_TEST"),
+        }
+        match prev_state {
+            Some(v) => env::set_var("NFUA_LOCK_STATE", v),
+            None => env::remove_var("NFUA_LOCK_STATE"),
+        }
     }
 }

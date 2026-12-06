@@ -1,4 +1,4 @@
-//! Step 5 "Apps & Update": the live NFUA OS update card.
+//! Step 3 "Apps & Updates": the live NFUA OS update card.
 //!
 //! The check is read-only and needs no password: installed versions from `dpkg-query`, the
 //! newest ones from the NFUA OS APT index (`curl`, 6 s limit), compared with
@@ -401,12 +401,50 @@ pub fn plan(c: &OsUpdateChoice) -> Value {
     })
 }
 
-/// `('{"ok": true, ...}',)` from `gdbus call` -> the JSON object.
+/// Parse one GVariant `(s,)` tuple printed by `gdbus call` strictly into a JSON object.
 pub fn parse_gdbus_reply(out: &str) -> Option<Value> {
-    let start = out.find('{')?;
-    let end = out.rfind('}')?;
-    let raw = out[start..=end].replace("\\\"", "\"").replace("\\'", "'");
-    serde_json::from_str(&raw).ok()
+    let trimmed = out.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))?
+        .trim()
+        .trim_end_matches(',')
+        .trim();
+    let b = inner.as_bytes();
+    if b.len() < 2 || (b[0] != b'\'' && b[0] != b'"') {
+        return None;
+    }
+    let quote = b[0];
+    let mut i = 1usize;
+    let mut decoded = String::new();
+    let mut closed = false;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            i += 1;
+            match b[i] {
+                b'n' => decoded.push('\n'),
+                b't' => decoded.push('\t'),
+                b'r' => decoded.push('\r'),
+                other => decoded.push(other as char),
+            }
+            i += 1;
+        } else if b[i] == quote {
+            i += 1;
+            closed = true;
+            break;
+        } else {
+            let ch = inner[i..].chars().next()?;
+            decoded.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if !closed || !inner[i..].trim().is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<Value>(&decoded) {
+        Ok(Value::Object(m)) => Some(Value::Object(m)),
+        _ => None,
+    }
 }
 
 fn friendly_error(raw: &str) -> String {
@@ -455,11 +493,16 @@ pub fn apply<F: FnMut(&str)>(c: &OsUpdateChoice, mut note: F) -> Result<Value, R
         if r.code != 0 {
             return Ok(json!({ "ok": false, "error": friendly_error(&r.stderr), "op": req["op"] }));
         }
-        if let Some(v) = parse_gdbus_reply(&r.stdout) {
-            if v.get("ok").and_then(Value::as_bool) == Some(false) {
-                let e = v.get("error").or_else(|| v.get("message")).and_then(Value::as_str).unwrap_or("");
-                return Ok(json!({ "ok": false, "error": friendly_error(e), "op": req["op"] }));
-            }
+        let Some(v) = parse_gdbus_reply(&r.stdout) else {
+            return Ok(json!({
+                "ok": false,
+                "error": friendly_error("The system update helper returned an unreadable reply."),
+                "op": req["op"],
+            }));
+        };
+        if v.get("ok").and_then(Value::as_bool) != Some(true) {
+            let e = v.get("error").or_else(|| v.get("message")).and_then(Value::as_str).unwrap_or("");
+            return Ok(json!({ "ok": false, "error": friendly_error(e), "op": req["op"] }));
         }
     }
     note("NFUA OS update: reloading the session settings...");

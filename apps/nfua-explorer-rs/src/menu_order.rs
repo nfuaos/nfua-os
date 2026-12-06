@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::MenuItem;
+use nfua_common_rs::i18n;
 use serde_json::{Map, Value};
 
 pub const MENU_SEP: &str = "---";
@@ -127,14 +128,24 @@ impl MenuCustomization {
 /// Stable key for a menu entry whose label may vary dynamically
 /// (`"Undo Delete"` -> `"Undo"`, `"Extract to \"foo/\""` -> `"Extract to"`, `"Rename..."` -> `"Rename"`).
 pub fn menu_item_key(item: &MenuItem) -> Option<String> {
+    if let MenuItem::Action { id, .. } = item {
+        if id.starts_with("edit_menu:") {
+            return Some(TOOL_EDIT.to_string());
+        }
+        if id.starts_with("arrange_menu:") {
+            return Some(TOOL_ARRANGE.to_string());
+        }
+    }
     let raw = match item {
         MenuItem::Separator => return None,
         MenuItem::Action { label, .. } | MenuItem::Submenu { label, .. } => label.trim(),
     };
-    if raw.starts_with("Undo ") || raw == "Undo" {
+    let undo_tr = i18n::tr("Undo");
+    if raw.starts_with("Undo ") || raw == "Undo" || raw.starts_with(&format!("{undo_tr} ")) || raw == undo_tr {
         return Some("Undo".to_string());
     }
-    if raw.starts_with("Redo ") || raw == "Redo" {
+    let redo_tr = i18n::tr("Redo");
+    if raw.starts_with("Redo ") || raw == "Redo" || raw.starts_with(&format!("{redo_tr} ")) || raw == redo_tr {
         return Some("Redo".to_string());
     }
     if let Some((prefix, _)) = raw.split_once('"') {
@@ -143,7 +154,7 @@ pub fn menu_item_key(item: &MenuItem) -> Option<String> {
             return Some(p.to_string());
         }
     }
-    if raw == "Rename..." {
+    if raw == "Rename..." || raw == i18n::tr("Rename...") {
         return Some("Rename".to_string());
     }
     Some(raw.to_string())
@@ -204,8 +215,24 @@ pub fn apply_menu_order(
     hidden: &[String],
     show_tools: bool,
 ) -> Vec<MenuItem> {
-    let hidden_set: HashSet<&str> = hidden.iter().map(String::as_str).collect();
-    let is_tool = |k: &str| k == TOOL_EDIT || k == TOOL_ARRANGE;
+    let mut hidden_set: HashSet<String> = HashSet::with_capacity(hidden.len() * 2);
+    for h in hidden {
+        hidden_set.insert(h.clone());
+        hidden_set.insert(i18n::tr_dyn(h).into_owned());
+    }
+    let tool_edit_tr = i18n::tr(TOOL_EDIT);
+    let tool_arrange_tr = i18n::tr(TOOL_ARRANGE);
+    let is_tool = |k: &str, it: &MenuItem| {
+        k == TOOL_EDIT
+            || k == TOOL_ARRANGE
+            || k == tool_edit_tr
+            || k == tool_arrange_tr
+            || matches!(
+                it,
+                MenuItem::Action { id, .. }
+                    if id.starts_with("edit_menu:") || id.starts_with("arrange_menu:")
+            )
+    };
 
     // 1. If no custom order, only filter hidden items and tidy separators
     if order.is_empty() {
@@ -215,7 +242,7 @@ pub fn apply_menu_order(
                 MenuItem::Separator => filtered.push(it),
                 _ => {
                     if let Some(k) = menu_item_key(&it) {
-                        if hidden_set.contains(k.as_str()) && !(show_tools && is_tool(&k)) {
+                        if hidden_set.contains(k.as_str()) && !(show_tools && is_tool(&k, &it)) {
                             continue;
                         }
                     }
@@ -226,14 +253,16 @@ pub fn apply_menu_order(
         return collapse_separators(filtered);
     }
 
-    // 2. Build rank map from custom order
-    let mut rank: HashMap<&str, usize> = HashMap::new();
+    // 2. Build rank map from custom order (supporting both canonical English and localized keys)
+    let mut rank: HashMap<String, usize> = HashMap::new();
     let mut sep_positions: Vec<usize> = Vec::new();
     for (i, k) in order.iter().enumerate() {
         if k == MENU_SEP {
             sep_positions.push(i);
         } else {
-            rank.entry(k.as_str()).or_insert(i);
+            rank.entry(k.clone()).or_insert(i);
+            let tr_k = i18n::tr_dyn(k).into_owned();
+            rank.entry(tr_k).or_insert(i);
         }
     }
 
@@ -248,7 +277,7 @@ pub fn apply_menu_order(
             continue;
         }
         let key = menu_item_key(&it).unwrap_or_default();
-        if hidden_set.contains(key.as_str()) && !(show_tools && is_tool(&key)) {
+        if hidden_set.contains(key.as_str()) && !(show_tools && is_tool(&key, &it)) {
             prev_was_sep = false;
             continue;
         }
@@ -291,10 +320,10 @@ pub fn apply_menu_order(
 fn collapse_separators(items: Vec<MenuItem>) -> Vec<MenuItem> {
     let mut out = Vec::with_capacity(items.len());
     for it in items {
-        if matches!(it, MenuItem::Separator) {
-            if out.is_empty() || matches!(out.last(), Some(MenuItem::Separator)) {
-                continue;
-            }
+        if matches!(it, MenuItem::Separator)
+            && (out.is_empty() || matches!(out.last(), Some(MenuItem::Separator)))
+        {
+            continue;
         }
         out.push(it);
     }

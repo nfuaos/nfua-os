@@ -34,6 +34,7 @@ use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{self, MenuItem};
 use nfua_common_rs::dialogs::{self, AboutInfo};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
@@ -548,28 +549,28 @@ fn show_about(
         return;
     };
     let info = AboutInfo {
-        app_name: "Clipboard",
+        app_name: i18n::tr("Clipboard"),
         version: env!("CARGO_PKG_VERSION"),
-        summary: "Instant XFixes clipboard history manager with live search, pinning, image previews, and file paste.",
+        summary: i18n::tr("Instant XFixes clipboard history manager with live search, pinning, image previews, and file paste."),
         bullets: &[
-            "Records text, PNG pictures, and copied files atomically to disk",
-            "Skips password-manager secret hints and excluded window classes",
-            "Survives source-app exit by keeping the newest item on CLIPBOARD",
-            "Zero-flicker 200% HiDPI rendering and < 6 MB idle memory when hidden",
+            i18n::tr("Records text, PNG pictures, and copied files atomically to disk"),
+            i18n::tr("Skips password-manager secret hints and excluded window classes"),
+            i18n::tr("Survives source-app exit by keeping the newest item on CLIPBOARD"),
+            i18n::tr("Zero-flicker 200% HiDPI rendering and < 6 MB idle memory when hidden"),
         ],
         shortcuts: &[
-            ("Win+V / Insert", "Open clipboard history"),
-            ("Up / Down / PgUp / PgDn", "Select history card"),
-            ("Enter / Space / Click", "Paste selected item"),
-            ("Shift+Enter / Shift+Click", "Paste as plain text"),
-            ("1 - 9", "Quick-paste visible card"),
-            ("Type / Backspace", "Live search filter"),
-            ("Delete", "Delete selected card"),
-            ("Menu / Shift+F10 / Right-click", "Card options menu"),
-            ("F1", "About Clipboard"),
-            ("Esc", "Close flyout"),
+            (i18n::tr("Win+V / Insert"), i18n::tr("Open clipboard history")),
+            (i18n::tr("Up / Down / PgUp / PgDn"), i18n::tr("Select history card")),
+            (i18n::tr("Enter / Space / Click"), i18n::tr("Paste selected item")),
+            (i18n::tr("Shift+Enter / Shift+Click"), i18n::tr("Paste as plain text")),
+            (i18n::tr("1 - 9"), i18n::tr("Quick-paste visible card")),
+            (i18n::tr("Type / Backspace"), i18n::tr("Live search filter")),
+            (i18n::tr("Delete"), i18n::tr("Delete selected card")),
+            (i18n::tr("Menu / Shift+F10 / Right-click"), i18n::tr("Card options menu")),
+            (i18n::tr("F1"), i18n::tr("About Clipboard")),
+            (i18n::tr("Esc"), i18n::tr("Close flyout")),
         ],
-        footer: "NFUA OS Desktop",
+        footer: i18n::tr("NFUA OS Desktop"),
     };
     dialogs::show_about_dialog(conn, screen_num, pop_win, eng, scale, light, &info, repaint_host);
 }
@@ -591,23 +592,23 @@ fn open_card_menu(
     let eng = text_engine.as_mut()?;
     let it = store.items.get(item_idx)?.clone();
     let mut items = Vec::new();
-    items.push(MenuItem::action("delete", "Delete"));
+    items.push(MenuItem::action("delete", i18n::tr("Delete")));
     items.push(
-        MenuItem::action("pin", if it.pinned { "Unpin" } else { "Pin" })
+        MenuItem::action("pin", i18n::tr(if it.pinned { "Unpin" } else { "Pin" }))
             .with_enabled(it.pinned || store.can_pin()),
     );
     if it.kind == ItemKind::Image {
         let found = store.find_screenshot_file(item_idx);
         let label = if found.is_some() {
-            "Copy file location"
+            i18n::tr("Copy file location")
         } else {
-            "Copy file location (not in Screenshots)"
+            i18n::tr("Copy file location (not in Screenshots)")
         };
         items.push(MenuItem::action("copy_path", label).with_enabled(found.is_some()));
     }
-    items.push(MenuItem::action("clear", "Clear all").with_enabled(store.has_unpinned()));
+    items.push(MenuItem::action("clear", i18n::tr("Clear all")).with_enabled(store.has_unpinned()));
     if matches!(it.kind, ItemKind::Text | ItemKind::Files) {
-        items.push(MenuItem::action("paste_plain", "Paste as plain text"));
+        items.push(MenuItem::action("paste_plain", i18n::tr("Paste as plain text")));
     }
     context_menu::show_context_menu_with_expose(
         conn,
@@ -687,6 +688,7 @@ fn run_runtime(
 ) -> i32 {
     shm_surface::configure_glibc_allocator();
     install_signals();
+    let mut locale_sig = i18n::reload_active_locale();
 
     let sock = socket_path();
     let _lock = if standalone {
@@ -755,7 +757,7 @@ fn run_runtime(
     );
 
     if !standalone && settings.get("persistence").and_then(Value::as_bool) == Some(false) {
-        store.clear_unpinned();
+        store.delete_unpinned_outright();
     }
 
     let init_w = sc(POPUP_W, scale).max(1) as u16;
@@ -775,7 +777,7 @@ fn run_runtime(
             return 1;
         }
     };
-    window_geom::set_window_title(&conn, pop_win, "Clipboard");
+    window_geom::set_window_title(&conn, pop_win, i18n::tr("Clipboard"));
     window_geom::set_wm_class(&conn, pop_win, APP, "Clipboard");
 
     let (owner_win, _) = match create_popup_window(
@@ -855,9 +857,11 @@ fn run_runtime(
     let mut watcher = FileWatcher::new(&[
         theme::theme_file(),
         theme::fonts_file(),
+        i18n::locale_file(),
         cfg_path.clone(),
         session_cfg_path.clone(),
         gtk3_cfg_path.clone(),
+        crate::tray::taskbar_config_path(),
     ])
     .ok();
 
@@ -1416,6 +1420,20 @@ fn run_runtime(
     } else {
         None
     };
+    if let Some(ref tr) = tray {
+        tr.refresh_theme_icon();
+    }
+
+    let persistence_on = |settings: &Map<String, Value>| -> bool {
+        standalone || settings.get("persistence").and_then(Value::as_bool) != Some(false)
+    };
+    let clear_history = |store: &mut ClipStore, settings: &Map<String, Value>| {
+        if persistence_on(settings) {
+            store.clear_unpinned();
+        } else {
+            store.delete_unpinned_outright();
+        }
+    };
 
     let sync_dbus_snap = |store: &ClipStore, tray: &Option<ClipboardTray>, cur_txt: String| {
         if let Some(ref tr) = tray {
@@ -1433,6 +1451,10 @@ fn run_runtime(
                                cursors: &mut Option<CursorManager>,
                                grabs: &mut Option<FlyoutGrabs<'_>>,
                                st: &mut FlyoutState| {
+        if !standalone && lockwatch::is_session_locked() {
+            hide_popup(conn, surface, thumbs, icons, cursors, grabs, st);
+            return;
+        }
         let Some(chosen) = emoji_st.shown_text(idx) else {
             return;
         };
@@ -1463,12 +1485,17 @@ fn run_runtime(
                          conn: &RustConnection,
                          clip: &mut Selection,
                          store: &mut ClipStore,
+                         tray: &Option<ClipboardTray>,
                          surface: &mut ShmSurface,
                          thumbs: &mut ThumbCache,
                          icons: &mut IconLoader,
                          cursors: &mut Option<CursorManager>,
                          grabs: &mut Option<FlyoutGrabs<'_>>,
                          st: &mut FlyoutState| {
+        if !standalone && lockwatch::is_session_locked() {
+            hide_popup(conn, surface, thumbs, icons, cursors, grabs, st);
+            return;
+        }
         let Some(card) = st.layout.cards.get(card_idx) else {
             return;
         };
@@ -1486,9 +1513,11 @@ fn run_runtime(
         hide_popup(conn, surface, thumbs, icons, cursors, grabs, st);
         if !ok {
             store.delete_index(item_idx);
+            sync_dbus_snap(store, tray, String::new());
             return;
         }
         store.touch(item_idx);
+        sync_dbus_snap(store, tray, String::new());
         if send_xtest_paste(
             conn,
             root,
@@ -1502,12 +1531,28 @@ fn run_runtime(
     };
 
     let mut standalone_serving = false;
+    let mut lock_check_at = Instant::now() + Duration::from_millis(500);
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         let mut need_repaint = false;
         let mut need_rebuild = false;
         let mut keep_top_on_rebuild = false;
         let mut quit_after = false;
+
+        if st.shown && !standalone && Instant::now() >= lock_check_at {
+            lock_check_at = Instant::now() + Duration::from_millis(500);
+            if lockwatch::is_session_locked() {
+                hide_popup(
+                    &conn,
+                    &mut surface,
+                    &mut thumbs,
+                    &mut icons,
+                    &mut cursors,
+                    &mut grabs,
+                    &mut st,
+                );
+            }
+        }
 
         while let Some(ev) = clip.next_event(&conn) {
             match ev {
@@ -1809,6 +1854,7 @@ fn run_runtime(
                             match action.as_deref() {
                                 Some("delete") => {
                                     store.delete_index(item_idx);
+                                    sync_dbus_snap(&store, &tray, String::new());
                                     need_rebuild = true;
                                     need_repaint = true;
                                 }
@@ -1816,11 +1862,13 @@ fn run_runtime(
                                     let cur = store.items.get(item_idx).is_some_and(|i| i.pinned);
                                     st.follow_id = store.items.get(item_idx).map(|i| i.id.clone());
                                     let _ = store.pin_index(item_idx, !cur);
+                                    sync_dbus_snap(&store, &tray, String::new());
                                     need_rebuild = true;
                                     need_repaint = true;
                                 }
                                 Some("clear") => {
-                                    store.clear_unpinned();
+                                    clear_history(&mut store, &settings);
+                                    sync_dbus_snap(&store, &tray, String::new());
                                     st.selected = 0;
                                     st.scroll = 0;
                                     need_rebuild = true;
@@ -1833,6 +1881,7 @@ fn run_runtime(
                                         &conn,
                                         &mut clip,
                                         &mut store,
+                                        &tray,
                                         &mut surface,
                                         &mut thumbs,
                                         &mut icons,
@@ -1851,6 +1900,7 @@ fn run_runtime(
                                     if let Some(p) = store.find_screenshot_file(item_idx) {
                                         clip.own_text(&conn, p.clone());
                                         store.add_text(&p);
+                                        sync_dbus_snap(&store, &tray, p);
                                         if standalone {
                                             standalone_serving = true;
                                         }
@@ -1969,6 +2019,7 @@ fn run_runtime(
                             match action.as_deref() {
                                 Some("delete") => {
                                     store.delete_index(item_idx);
+                                    sync_dbus_snap(&store, &tray, String::new());
                                     need_rebuild = true;
                                     need_repaint = true;
                                 }
@@ -1976,11 +2027,13 @@ fn run_runtime(
                                     let cur = store.items.get(item_idx).is_some_and(|i| i.pinned);
                                     st.follow_id = store.items.get(item_idx).map(|i| i.id.clone());
                                     let _ = store.pin_index(item_idx, !cur);
+                                    sync_dbus_snap(&store, &tray, String::new());
                                     need_rebuild = true;
                                     need_repaint = true;
                                 }
                                 Some("clear") => {
-                                    store.clear_unpinned();
+                                    clear_history(&mut store, &settings);
+                                    sync_dbus_snap(&store, &tray, String::new());
                                     st.selected = 0;
                                     st.scroll = 0;
                                     need_rebuild = true;
@@ -1993,6 +2046,7 @@ fn run_runtime(
                                         &conn,
                                         &mut clip,
                                         &mut store,
+                                        &tray,
                                         &mut surface,
                                         &mut thumbs,
                                         &mut icons,
@@ -2011,6 +2065,7 @@ fn run_runtime(
                                     if let Some(p) = store.find_screenshot_file(item_idx) {
                                         clip.own_text(&conn, p.clone());
                                         store.add_text(&p);
+                                        sync_dbus_snap(&store, &tray, p);
                                         if standalone {
                                             standalone_serving = true;
                                         }
@@ -2069,6 +2124,7 @@ fn run_runtime(
                                     &conn,
                                     &mut clip,
                                     &mut store,
+                                    &tray,
                                     &mut surface,
                                     &mut thumbs,
                                     &mut icons,
@@ -2089,7 +2145,9 @@ fn run_runtime(
                                     let item_idx = card.item_idx;
                                     let cur = store.items.get(item_idx).is_some_and(|i| i.pinned);
                                     st.follow_id = store.items.get(item_idx).map(|i| i.id.clone());
-                                    let _ = store.pin_index(item_idx, !cur);
+                                    if store.pin_index(item_idx, !cur).is_ok() {
+                                        sync_dbus_snap(&store, &tray, String::new());
+                                    }
                                     need_rebuild = true;
                                     keep_top_on_rebuild = true;
                                 }
@@ -2098,6 +2156,7 @@ fn run_runtime(
                                 if let Some(card) = st.layout.cards.get(ci) {
                                     let item_idx = card.item_idx;
                                     store.delete_index(item_idx);
+                                    sync_dbus_snap(&store, &tray, String::new());
                                     need_rebuild = true;
                                     keep_top_on_rebuild = true;
                                 }
@@ -2123,11 +2182,12 @@ fn run_runtime(
                                 }
                             }
                             Some(HitTarget::Clear) if st.layout.header_enabled => {
-                                if st.layout.header_label == "Restore" {
+                                if st.layout.header_is_restore {
                                     store.restore_cleared();
                                 } else {
-                                    store.clear_unpinned();
+                                    clear_history(&mut store, &settings);
                                 }
+                                sync_dbus_snap(&store, &tray, String::new());
                                 st.selected = 0;
                                 st.scroll = 0;
                                 need_rebuild = true;
@@ -2312,6 +2372,7 @@ fn run_runtime(
                                 &conn,
                                 &mut clip,
                                 &mut store,
+                                &tray,
                                 &mut surface,
                                 &mut thumbs,
                                 &mut icons,
@@ -2343,6 +2404,7 @@ fn run_runtime(
                                     &conn,
                                     &mut clip,
                                     &mut store,
+                                    &tray,
                                     &mut surface,
                                     &mut thumbs,
                                     &mut icons,
@@ -2411,6 +2473,7 @@ fn run_runtime(
                     } else if phys_keys.is_keycode(kc, XK_DELETE) && n > 0 {
                         let item_idx = st.layout.cards[st.selected].item_idx;
                         store.delete_index(item_idx);
+                        sync_dbus_snap(&store, &tray, String::new());
                         need_rebuild = true;
                         need_repaint = true;
                     } else if (phys_keys.is_keycode(kc, XK_MENU)
@@ -2464,6 +2527,7 @@ fn run_runtime(
                         match action.as_deref() {
                             Some("delete") => {
                                 store.delete_index(item_idx);
+                                sync_dbus_snap(&store, &tray, String::new());
                                 need_rebuild = true;
                                 need_repaint = true;
                             }
@@ -2471,11 +2535,13 @@ fn run_runtime(
                                 let cur = store.items.get(item_idx).is_some_and(|i| i.pinned);
                                 st.follow_id = store.items.get(item_idx).map(|i| i.id.clone());
                                 let _ = store.pin_index(item_idx, !cur);
+                                sync_dbus_snap(&store, &tray, String::new());
                                 need_rebuild = true;
                                 need_repaint = true;
                             }
                             Some("clear") => {
-                                store.clear_unpinned();
+                                clear_history(&mut store, &settings);
+                                sync_dbus_snap(&store, &tray, String::new());
                                 st.selected = 0;
                                 st.scroll = 0;
                                 need_rebuild = true;
@@ -2488,6 +2554,7 @@ fn run_runtime(
                                     &conn,
                                     &mut clip,
                                     &mut store,
+                                    &tray,
                                     &mut surface,
                                     &mut thumbs,
                                     &mut icons,
@@ -2506,6 +2573,7 @@ fn run_runtime(
                                 if let Some(p) = store.find_screenshot_file(item_idx) {
                                     clip.own_text(&conn, p.clone());
                                     store.add_text(&p);
+                                    sync_dbus_snap(&store, &tray, p);
                                     if standalone {
                                         standalone_serving = true;
                                     }
@@ -2757,7 +2825,8 @@ fn run_runtime(
                         )
                     }
                     "CLEAR" => {
-                        store.clear_unpinned();
+                        clear_history(&mut store, &settings);
+                        sync_dbus_snap(&store, &tray, String::new());
                         st.selected = 0;
                         st.scroll = 0;
                         if st.shown {
@@ -2768,6 +2837,9 @@ fn run_runtime(
                     }
                     "RESTORE" => {
                         let n = store.restore_cleared();
+                        if n > 0 {
+                            sync_dbus_snap(&store, &tray, String::new());
+                        }
                         if st.shown {
                             need_rebuild = true;
                             need_repaint = true;
@@ -2789,6 +2861,7 @@ fn run_runtime(
                             });
                         match res {
                             Ok(()) => {
+                                sync_dbus_snap(&store, &tray, String::new());
                                 if st.shown {
                                     need_rebuild = true;
                                     need_repaint = true;
@@ -2812,7 +2885,9 @@ fn run_runtime(
                     }
                     "ADD" if test_mode => {
                         let txt = parts.next().unwrap_or("");
-                        store.add_text(txt);
+                        if store.add_text(txt) {
+                            sync_dbus_snap(&store, &tray, String::new());
+                        }
                         if st.shown {
                             need_rebuild = true;
                             need_repaint = true;
@@ -2823,6 +2898,7 @@ fn run_runtime(
                         let p = parts.next().unwrap_or("");
                         match fs::read(p) {
                             Ok(bytes) if store.add_image_png(&bytes) => {
+                                sync_dbus_snap(&store, &tray, String::new());
                                 if st.shown {
                                     need_rebuild = true;
                                     need_repaint = true;
@@ -2874,9 +2950,9 @@ fn run_runtime(
                             let lx = (x as f32 / s).round() as i32;
                             let ly = (y as f32 / s).round() as i32;
                             let _ = fs::create_dir_all(&data_root);
-                            let _ = fs::write(
-                                data_root.join("tray.json"),
-                                json!({"x": lx, "y": ly}).to_string(),
+                            let _ = store::write_private_bytes(
+                                &data_root.join("tray.json"),
+                                json!({"x": lx, "y": ly}).to_string().as_bytes(),
                             );
                         }
                         if st.shown && !st.emoji_mode {
@@ -2990,7 +3066,7 @@ fn run_runtime(
                         );
                     }
                     TrayAction::DbusClear => {
-                        store.clear_unpinned();
+                        clear_history(&mut store, &settings);
                         sync_dbus_snap(&store, &tray, String::new());
                         st.selected = 0;
                         st.scroll = 0;
@@ -3039,8 +3115,12 @@ fn run_runtime(
                 .and_then(Value::as_u64)
                 .unwrap_or(256) as usize)
                 .saturating_mul(1024 * 1024);
+            if !persistence_on(&settings) {
+                store.delete_unpinned_outright();
+            }
             store.trim();
             store.save();
+            sync_dbus_snap(&store, &tray, String::new());
             if st.shown {
                 need_rebuild = true;
                 need_repaint = true;
@@ -3050,17 +3130,34 @@ fn run_runtime(
         if let Some(ref mut w) = watcher {
             if !w.drain_changes().is_empty() {
                 settings = keys.effective(&config::read(&cfg_path));
+                if !persistence_on(&settings) {
+                    store.delete_unpinned_outright();
+                    sync_dbus_snap(&store, &tray, String::new());
+                }
                 block_primary_paste =
                     !primary_paste_enabled_from(&session_cfg_path, &gtk3_cfg_path);
+                let next_locale = i18n::reload_active_locale();
+                let locale_changed = next_locale != locale_sig;
+                if locale_changed {
+                    locale_sig = next_locale;
+                    window_geom::set_window_title(&conn, pop_win, i18n::tr("Clipboard"));
+                    if let Some(ref tr) = tray {
+                        tr.refresh_locale();
+                    }
+                    let _ = conn.flush();
+                }
                 if theme_cache.refresh() {
                     let want_mode = smoothing_to_text_mode(theme_cache.snapshot().font_smoothing);
                     if let Some(ref mut eng) = text_engine {
                         eng.set_mode(want_mode);
                     }
                 }
-                if st.shown {
+                if let Some(ref tr) = tray {
+                    tr.refresh_theme_icon();
+                }
+                if st.shown || locale_changed {
                     need_rebuild = true;
-                    need_repaint = true;
+                    need_repaint = st.shown;
                 }
             }
         }
@@ -3124,17 +3221,29 @@ fn run_runtime(
                 revents: 0,
             });
         }
+        let mut poll_ms = clip.poll_timeout_ms();
+        if st.shown && !standalone {
+            let lock_ms = lock_check_at
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(10, 500) as i32;
+            poll_ms = if poll_ms < 0 {
+                lock_ms
+            } else {
+                poll_ms.min(lock_ms)
+            };
+        }
         unsafe {
             libc::poll(
                 pfds.as_mut_ptr(),
                 pfds.len() as libc::nfds_t,
-                clip.poll_timeout_ms(),
+                poll_ms,
             );
         }
     }
 
     if !standalone && settings.get("persistence").and_then(Value::as_bool) == Some(false) {
-        store.clear_unpinned();
+        store.delete_unpinned_outright();
     }
     if store.dirty {
         store.save();
@@ -3271,10 +3380,12 @@ fn cmd_restart(sock: &Path) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     let action = parse_cli_action(&args);
     let keys = key_table();
@@ -3404,6 +3515,14 @@ fn __nfua_orig_main() {
 }
 
 #[cfg(test)]
+pub(crate) fn test_locale_guard(code: &str) -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let g = TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = i18n::set_active_locale(code);
+    g
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3476,5 +3595,38 @@ mod tests {
         fs::write(&sess, r#"{"xsettings_extra":{"Gtk/EnablePrimaryPaste":0}}"#).unwrap();
         assert!(!primary_paste_enabled_from(&sess, &gtk3));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_i18n_uk_clipboard_and_emoji_labels() {
+        let _lg = crate::test_locale_guard("uk");
+        assert_eq!(i18n::tr("Clipboard"), "Буфер обміну");
+        assert_eq!(i18n::tr("Clipboard history"), "Журнал буфера обміну");
+        assert_eq!(FilterTab::All.label(), "Усі");
+        assert_eq!(FilterTab::Pinned.label(), "Закріплені");
+        assert_eq!(FilterTab::Images.label(), "Зображення");
+        assert_eq!(FilterTab::Files.label(), "Файли");
+        assert_eq!(i18n::tr("Type to filter clipboard…"), "Введіть текст для фільтрування буфера обміну…");
+
+        let dir = env::temp_dir().join(format!("nfua-clip-i18n-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = ClipStore::open(dir.clone(), 10, 10, 16);
+        let mut te = TextEngine::new(None);
+        st.add_text("alpha");
+        let lay = PopupLayout::build(&st, "", FilterTab::All, &mut te, 2.0, 2160, true);
+        assert_eq!(lay.header_label, "Очистити все");
+        assert!(!lay.header_is_restore);
+
+        st.clear_unpinned();
+        let lay_rest = PopupLayout::build(&st, "", FilterTab::All, &mut te, 2.0, 2160, true);
+        assert_eq!(lay_rest.header_label, "Відновити");
+        assert!(lay_rest.header_is_restore);
+
+        let est = EmojiPickerState::open(dir.clone());
+        let cats = est.cat_headers();
+        assert_eq!(cats[0].0.as_ref(), "Нещодавні");
+        assert_eq!(cats[1].0.as_ref(), "Смайлики");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = i18n::set_active_locale("en");
     }
 }

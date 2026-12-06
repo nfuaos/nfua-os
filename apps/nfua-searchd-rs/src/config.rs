@@ -1081,6 +1081,7 @@ pub fn is_secret_name(name: &str) -> bool {
             | "known_hosts"
             | "wallet.dat"
             | ".env"
+            | ".envrc"
             | ".netrc"
             | ".pgpass"
             | ".git-credentials"
@@ -1124,6 +1125,8 @@ pub fn is_secret_name(name: &str) -> bool {
             | "shadow"
             | "gshadow"
     ) || low.starts_with(".env.")
+        || low.starts_with(".envrc.")
+        || low.ends_with(".env")
         || low.starts_with("client_secret")
         || low.starts_with("service_account")
         || low.starts_with("service-account")
@@ -1231,6 +1234,10 @@ pub fn scrub_content(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
         let low = line.to_lowercase();
+        let assign_words = line
+            .find(['=', ':'])
+            .map(|pos| split_words(&line[..pos]))
+            .unwrap_or_default();
         let has_secret_assign = (low.contains("password")
             || low.contains("passwd")
             || low.contains("passphrase")
@@ -1240,11 +1247,20 @@ pub fn scrub_content(text: &str) -> Option<String> {
             || low.contains("client_secret")
             || low.contains("private_key")
             || low.contains("access_key")
+            || low.contains("db_pass")
+            || low.contains("mysql_pwd")
             || low.contains("secret")
             || low.contains("token")
             || low.contains("authorization")
             || low.contains("bearer")
-            || low.contains("пароль"))
+            || low.contains("пароль")
+            || assign_words.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "pass" | "pwd" | "passwd" | "password" | "passphrase" | "secret" | "token"
+                        | "apikey" | "credential" | "credentials" | "creds"
+                )
+            }))
             && (line.contains('=') || line.contains(':'));
 
         if has_secret_assign {
@@ -1331,6 +1347,9 @@ mod tests {
         assert!(is_secret_name("server.pem"));
         assert!(is_secret_name("мої_паролі.txt"));
         assert!(is_secret_name("recovery_codes.txt"));
+        assert!(is_secret_name(".envrc"));
+        assert!(is_secret_name("prod.env"));
+        assert!(is_secret_name(".env.production"));
         assert!(!is_secret_name("notes.txt"));
     }
 
@@ -1338,11 +1357,13 @@ mod tests {
     fn test_secret_scrubbing_and_lastgood() {
         assert!(scrub_content("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n").is_none());
         let scrubbed = scrub_content(
-            "Normal text\npassword = supersecret123\nghp_1234567890abcdef1234567890abcdef1234\n",
+            "Normal text\npassword = supersecret123\nDB_PASS=dbsecret99\nMYSQL_PWD=mysqlsecret88\nghp_1234567890abcdef1234567890abcdef1234\n",
         )
         .expect("normal doc");
         assert!(scrubbed.contains("Normal text"));
         assert!(!scrubbed.contains("supersecret123"));
+        assert!(!scrubbed.contains("dbsecret99"));
+        assert!(!scrubbed.contains("mysqlsecret88"));
         assert!(!scrubbed.contains("ghp_1234567890"));
 
         // Corrupt config.json falls back to .lastgood

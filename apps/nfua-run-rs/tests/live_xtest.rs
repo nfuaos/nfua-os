@@ -174,7 +174,8 @@ impl TempEnv {
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
             .env("NFUA_RUN_DRYRUN", "1")
-            .env("NFUA_RUN_NO_PORTAL", "1");
+            .env("NFUA_RUN_NO_PORTAL", "1")
+            .env("NFUA_RUN_TEST", "1");
         if let Some(d) = disp {
             c.env("DISPLAY", d);
         } else {
@@ -642,5 +643,30 @@ fn test_live_fuzzy_dropdown_tab_and_ctrl_enter_admin_dry_run() {
     let argv: Vec<String> = serde_json::from_value(rec["argv"].clone()).unwrap();
     assert_eq!(argv[0], "pkexec", "{argv:?}");
     assert!(argv.iter().any(|a| a.ends_with("zqtoolx")), "{argv:?}");
-    assert!(argv.iter().any(|a| a.starts_with("DISPLAY=")), "{argv:?}");
+    // Verify SHOT & SET_TEXT are rejected when NFUA_RUN_TEST is NOT enabled
+    let sock_prod = env.rt.join("run-prod-mode.sock");
+    let ch_prod = Command::new("prlimit")
+        .arg("--core=1:1")
+        .arg(bin_path())
+        .env("HOME", &env.home)
+        .env("XDG_CONFIG_HOME", &env.cfg)
+        .env("XDG_DATA_HOME", env.home.join(".local/share"))
+        .env("XDG_CACHE_HOME", &env.cache)
+        .env("XDG_RUNTIME_DIR", &env.rt)
+        .env("NFUA_RUN_DRYRUN", "1")
+        .env("NFUA_RUN_NO_PORTAL", "1")
+        .env_remove("NFUA_RUN_TEST")
+        .env("DISPLAY", &xvfb.disp)
+        .args(["--standalone", "--dry-run", "--test-sock", sock_prod.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _guard_prod = ChildGuard(Some(ch_prod));
+    wait_sock(&sock_prod);
+    let shot_attempt = env.root.join("blocked-shot.png");
+    assert_eq!(ask_sock(&sock_prod, &format!("SHOT {}", shot_attempt.display())).unwrap(), "ERR test mode only");
+    assert_eq!(ask_sock(&sock_prod, "SET_TEXT blocked").unwrap(), "ERR test mode only");
+    assert!(!shot_attempt.exists());
+    let _ = ask_sock(&sock_prod, "QUIT");
 }

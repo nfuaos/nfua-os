@@ -12,4 +12,3 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 x11rb = { workspace = true, features = ["xkb"] }
-zbus.workspace = true

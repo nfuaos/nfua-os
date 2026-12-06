@@ -183,11 +183,8 @@ fn parse_xml_attrs(tag_body: &str) -> HashMap<String, String> {
     attrs
 }
 
-/// Merge an xfconf XML channel file into `out` (nodes with `type="empty"` never hide a value).
-pub fn parse_channel_xml(path: &Path, out: &mut BTreeMap<String, String>) {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return;
-    };
+/// Parse Xfce perchannel XML text into `out` (nodes with `type="empty"` never hide a value).
+pub fn parse_channel_xml_str(raw: &str, out: &mut BTreeMap<String, String>) {
     let mut stack: Vec<String> = Vec::new();
     let bytes = raw.as_bytes();
     let mut i = 0usize;
@@ -267,6 +264,13 @@ pub fn parse_channel_xml(path: &Path, out: &mut BTreeMap<String, String>) {
     }
 }
 
+/// Merge an xfconf XML channel file into `out` (nodes with `type="empty"` never hide a value).
+pub fn parse_channel_xml(path: &Path, out: &mut BTreeMap<String, String>) {
+    if let Ok(raw) = fs::read_to_string(path) {
+        parse_channel_xml_str(&raw, out);
+    }
+}
+
 pub fn file_channel(channel: &str) -> (BTreeMap<String, String>, Vec<String>) {
     let mut vals = BTreeMap::new();
     let files = channel_files(channel);
@@ -300,13 +304,9 @@ pub fn read_channel() -> (BTreeMap<String, String>, String, Vec<String>) {
     (vals, "files".into(), files)
 }
 
-fn split_sets(
-    values: &BTreeMap<String, String>,
-    group: &str,
-) -> (
-    BTreeMap<String, BTreeMap<String, String>>,
-    BTreeMap<String, BTreeMap<String, String>>,
-) {
+type GroupBindings = BTreeMap<String, BTreeMap<String, String>>;
+
+fn split_sets(values: &BTreeMap<String, String>, group: &str) -> (GroupBindings, GroupBindings) {
     let mut custom: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut default: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (path, v) in values {

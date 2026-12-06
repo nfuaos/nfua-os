@@ -9,9 +9,9 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Cursor, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,8 +27,26 @@ pub const PREVIEW_CHARS: usize = 4000;
 pub const THUMB_MAX_W: u32 = 640;
 pub const THUMB_MAX_H: u32 = 240;
 pub const CLEARED_KEEP: usize = 5;
+#[allow(dead_code)]
 pub const CLEARED_DAYS: f64 = 7.0;
 pub const RESTORE_WINDOW_SECS: f64 = 3600.0;
+
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)
+}
+
+pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = create_private_file(path)?;
+    f.write_all(bytes)?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemKind {
@@ -205,18 +223,13 @@ pub fn parse_file_urls(uri_list: &[u8]) -> Option<Vec<String>> {
         // Strip optional host part (`file://localhost/path` or `file:///path`)
         let path_part = if rest.starts_with('/') {
             rest
-        } else if let Some(idx) = rest.find('/') {
-            &rest[idx..]
         } else {
-            return None;
+            let idx = rest.find('/')?;
+            &rest[idx..]
         };
         out.push(percent_decode(path_part));
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Read `(width, height)` from a PNG header without full decode.
@@ -306,7 +319,7 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
         png::ColorType::Rgb => {
-            for (d, s) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
+            for (d, s) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<3>().0.iter()) {
                 d[0] = s[0];
                 d[1] = s[1];
                 d[2] = s[2];
@@ -314,7 +327,7 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for (d, s) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(2)) {
+            for (d, s) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<2>().0.iter()) {
                 d[0] = s[0];
                 d[1] = s[0];
                 d[2] = s[0];
@@ -322,7 +335,7 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             }
         }
         png::ColorType::Grayscale => {
-            for (d, &g) in rgba.chunks_exact_mut(4).zip(src.iter()) {
+            for (d, &g) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
                 d[0] = g;
                 d[1] = g;
                 d[2] = g;
@@ -339,7 +352,7 @@ pub fn decode_png_thumb(bytes: &[u8]) -> Option<DecodedThumb> {
     let (w, h, rgba) = decode_png_rgba(bytes)?;
     let mut bgra = vec![0u8; rgba.len()];
     let mut has_alpha = false;
-    for (d, s) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+    for (d, s) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0.iter()) {
         d[0] = s[2];
         d[1] = s[1];
         d[2] = s[0];
@@ -556,6 +569,7 @@ impl ClipStore {
         if orphan_cleanup {
             self.drop_orphans();
         }
+        self.prune_cleared();
     }
 
     fn read_index_checked(&self, path: &Path) -> (Vec<ClipItem>, bool, bool) {
@@ -690,12 +704,11 @@ impl ClipStore {
         let bak = self.root.join("index.json.bak");
         let bak_tmp = self.root.join(format!("index.json.bak.tmp.{}", std::process::id()));
         let _ = fs::remove_file(&bak_tmp);
-        if fs::hard_link(&idx, &bak_tmp).is_ok() {
-            let _ = fs::rename(&bak_tmp, &bak);
-            return;
-        }
-        if let Ok(mut f) = File::create(&bak_tmp) {
+        // Write to a fresh private inode (never hard-link `idx`), so in-place
+        // truncation or corruption of `index.json` never corrupts `index.json.bak`.
+        if let Ok(mut f) = create_private_file(&bak_tmp) {
             if f.write_all(&raw).is_ok() && f.sync_all().is_ok() {
+                let _ = fs::set_permissions(&bak_tmp, fs::Permissions::from_mode(0o600));
                 let _ = fs::rename(&bak_tmp, &bak);
             } else {
                 let _ = fs::remove_file(&bak_tmp);
@@ -705,7 +718,8 @@ impl ClipStore {
 
     pub fn save(&mut self) {
         let _ = fs::create_dir_all(self.data_path());
-        self.backup_valid_index();
+        let _ = fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(self.data_path(), fs::Permissions::from_mode(0o700));
         let doc = json!({
             "version": INDEX_VERSION,
             "items": self.items.iter().map(ClipItem::to_json).collect::<Vec<_>>(),
@@ -713,12 +727,15 @@ impl ClipStore {
         let idx = self.index_path();
         let tmp = self.root.join(format!("index.json.tmp.{}", std::process::id()));
         if let Ok(bytes) = serde_json::to_vec(&doc) {
-            if let Ok(mut f) = File::create(&tmp) {
-                if f.write_all(&bytes).is_ok() && f.sync_all().is_ok() {
-                    if fs::rename(&tmp, &idx).is_ok() {
-                        self.dirty = false;
-                        return;
-                    }
+            if let Ok(mut f) = create_private_file(&tmp) {
+                if f.write_all(&bytes).is_ok()
+                    && f.sync_all().is_ok()
+                    && fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).is_ok()
+                    && fs::rename(&tmp, &idx).is_ok()
+                {
+                    self.backup_valid_index();
+                    self.dirty = false;
+                    return;
                 }
             }
             let _ = fs::remove_file(&tmp);
@@ -830,7 +847,7 @@ impl ClipStore {
         let mut fresh: Vec<(String, String, usize)> = Vec::new();
         for (mime, data) in payload {
             let name = free.next().unwrap_or_default();
-            if name.is_empty() || fs::write(dir.join(&name), &data).is_err() {
+            if name.is_empty() || write_private_bytes(&dir.join(&name), &data).is_err() {
                 let _ = fs::remove_file(dir.join(&name));
                 for (_, n, _) in &fresh {
                     let _ = fs::remove_file(dir.join(n));
@@ -909,7 +926,7 @@ impl ClipStore {
         item.formats.clear();
         for (n, (mime, data)) in payload.into_iter().enumerate() {
             let fname = format!("f{n}");
-            if fs::write(tmp_dir.join(&fname), &data).is_err() {
+            if write_private_bytes(&tmp_dir.join(&fname), &data).is_err() {
                 let _ = fs::remove_dir_all(&tmp_dir);
                 return false;
             }
@@ -917,7 +934,7 @@ impl ClipStore {
             item.formats.push((mime, fname, data.len()));
         }
         if let Some(tpng) = thumb_png {
-            if fs::write(tmp_dir.join("thumb.png"), tpng).is_ok() {
+            if write_private_bytes(&tmp_dir.join("thumb.png"), tpng).is_ok() {
                 item.thumb = "thumb.png".into();
             }
         }
@@ -1141,6 +1158,7 @@ impl ClipStore {
         let batch_dir = cleared_root.join(&stamp);
         let mut moved = Vec::new();
         if fs::create_dir_all(&batch_dir).is_ok() {
+            let _ = fs::set_permissions(&cleared_root, fs::Permissions::from_mode(0o700));
             let _ = fs::set_permissions(&batch_dir, fs::Permissions::from_mode(0o700));
             for it in &gone {
                 if let Some(src) = self.item_dir(&it.id) {
@@ -1158,7 +1176,7 @@ impl ClipStore {
             });
             let tmp = batch_dir.join("items.json.tmp");
             if let Ok(bytes) = serde_json::to_vec(&meta) {
-                if fs::write(&tmp, &bytes).is_ok() {
+                if write_private_bytes(&tmp, &bytes).is_ok() {
                     let _ = fs::rename(&tmp, batch_dir.join("items.json"));
                 }
             }
@@ -1173,6 +1191,33 @@ impl ClipStore {
         self.prune_cleared();
         self.save();
         gone.len()
+    }
+
+    /// Permanently delete all unpinned items and any `cleared/` batches without saving a restore copy.
+    pub fn delete_unpinned_outright(&mut self) -> usize {
+        let mut removed = 0usize;
+        let mut kept = Vec::new();
+        for it in std::mem::take(&mut self.items) {
+            if it.pinned {
+                kept.push(it);
+            } else {
+                if let Some(dir) = self.item_dir(&it.id) {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                removed += 1;
+            }
+        }
+        self.items = kept;
+        let cleared_root = self.root.join("cleared");
+        let cleared_existed = cleared_root.exists();
+        if cleared_existed {
+            let _ = fs::remove_dir_all(&cleared_root);
+        }
+        if removed > 0 || cleared_existed {
+            self.dirty = true;
+            self.save();
+        }
+        removed
     }
 
     pub fn cleared_batches(&self) -> Vec<ClearedBatch> {
@@ -1218,10 +1263,15 @@ impl ClipStore {
     }
 
     pub fn restore_cleared(&mut self) -> usize {
+        self.prune_cleared();
         let batches = self.cleared_batches();
         let Some(newest) = batches.first() else {
             return 0;
         };
+        if newest.count == 0 || newest.cleared_at <= now_secs_f64() - RESTORE_WINDOW_SECS {
+            let _ = fs::remove_dir_all(&newest.path);
+            return 0;
+        }
         let Ok(raw) = fs::read_to_string(newest.path.join("items.json")) else {
             return 0;
         };
@@ -1335,9 +1385,9 @@ impl ClipStore {
     }
 
     fn prune_cleared(&self) {
-        let cutoff = now_secs_f64() - CLEARED_DAYS * 86400.0;
+        let cutoff = now_secs_f64() - RESTORE_WINDOW_SECS;
         for (n, batch) in self.cleared_batches().into_iter().enumerate() {
-            if n >= CLEARED_KEEP || batch.cleared_at < cutoff {
+            if n >= CLEARED_KEEP || batch.cleared_at <= cutoff || batch.count == 0 {
                 let _ = fs::remove_dir_all(&batch.path);
             }
         }
@@ -1454,7 +1504,7 @@ mod tests {
             enc.set_depth(png::BitDepth::Eight);
             let mut wtr = enc.write_header().expect("png header");
             let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
-            for c in px.chunks_exact_mut(4) {
+            for c in px.as_chunks_mut::<4>().0 {
                 c[0] = r;
                 c[1] = g;
                 c[2] = b;
@@ -1626,6 +1676,87 @@ mod tests {
         huge.push(0);
         assert!(!st.add_image_png(&huge), "more is not");
         assert!(!st.add_image_png(b"not a picture at all, just text"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cleared_pruning_restore_window_persistence_bak_and_permissions() {
+        let dir = env::temp_dir().join(format!("nfua-rust-lab-store-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = ClipStore::open(dir.clone(), 10, 10, 64);
+
+        // 1. Add secret + keep item, verify 0600 permissions on store files
+        assert!(st.add_text("secret-to-delete"));
+        assert!(st.add_text("keep-me"));
+        assert!(st.add_image_png(&make_png(16, 16, 1, 2, 3)));
+        for p in [dir.join("index.json"), dir.join("index.json.bak")] {
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{p:?} mode {mode:o}");
+        }
+        for it in &st.items {
+            let idir = st.item_dir(&it.id).unwrap();
+            for ent in fs::read_dir(idir).unwrap().flatten() {
+                let mode = ent.metadata().unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{:?} mode {mode:o}", ent.path());
+            }
+        }
+
+        // 2. Delete updates index.json AND index.json.bak immediately (secret is purged from .bak too)
+        let del_idx = st
+            .items
+            .iter()
+            .position(|i| i.preview == "secret-to-delete")
+            .unwrap();
+        st.delete_index(del_idx);
+        let bak_txt = fs::read_to_string(dir.join("index.json.bak")).unwrap();
+        assert!(
+            !bak_txt.contains("secret-to-delete"),
+            "deleted item leaked into index.json.bak: {bak_txt}"
+        );
+
+        // 3. Clear creates 0600 items.json & refreshes index.json.bak immediately
+        assert!(st.pin_index(0, true).is_ok()); // pin image
+        assert_eq!(st.clear_unpinned(), 1);
+        let bak_after_clear = fs::read_to_string(dir.join("index.json.bak")).unwrap();
+        assert!(!bak_after_clear.contains("keep-me"));
+        let batches = st.cleared_batches();
+        assert_eq!(batches.len(), 1);
+        let bmode = fs::metadata(batches[0].path.join("items.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(bmode, 0o600);
+
+        // 4. Expired cleared batch (> 1h) cannot be restored AND is pruned on open()
+        let old_json = batches[0].path.join("items.json");
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&old_json).unwrap()).unwrap();
+        doc["cleared"] = json!(now_secs_f64() - RESTORE_WINDOW_SECS - 120.0);
+        write_private_bytes(&old_json, &serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(!st.is_restorable());
+        assert_eq!(st.restore_cleared(), 0);
+        assert!(st.cleared_batches().is_empty());
+
+        // Add another aged batch on disk and verify ClipStore::open() prunes it
+        assert!(st.add_text("temp-item"));
+        assert_eq!(st.clear_unpinned(), 1);
+        let b2 = &st.cleared_batches()[0];
+        let j2 = b2.path.join("items.json");
+        let mut doc2: Value = serde_json::from_str(&fs::read_to_string(&j2).unwrap()).unwrap();
+        doc2["cleared"] = json!(now_secs_f64() - RESTORE_WINDOW_SECS - 30.0);
+        write_private_bytes(&j2, &serde_json::to_vec(&doc2).unwrap()).unwrap();
+        let mut st_reopen = ClipStore::open(dir.clone(), 10, 10, 64);
+        assert!(st_reopen.cleared_batches().is_empty(), "open() must prune stale cleared/");
+
+        // 5. delete_unpinned_outright drops unpinned items + cleared/ without backup copies
+        assert!(st_reopen.add_text("ephemeral-secret"));
+        assert_eq!(st_reopen.delete_unpinned_outright(), 1);
+        assert_eq!(st_reopen.items.len(), 1); // only pinned image stays
+        assert!(!dir.join("cleared").exists());
+        assert!(!fs::read_to_string(dir.join("index.json.bak"))
+            .unwrap()
+            .contains("ephemeral-secret"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

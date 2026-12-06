@@ -198,7 +198,7 @@ const SHA_H0: [u32; 8] = [
 /// One SHA-256 compression round over a 64-byte block.
 pub fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (i, c) in block.chunks_exact(4).enumerate() {
+    for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
         w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
     }
     for i in 16..64 {
@@ -246,10 +246,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
-        let mut blk = [0u8; 64];
-        blk.copy_from_slice(chunk);
-        sha256_compress(&mut st, &blk);
+    for chunk in msg.as_chunks::<64>().0 {
+        sha256_compress(&mut st, chunk);
     }
     let mut out = [0u8; 32];
     for (i, v) in st.iter().enumerate() {
@@ -305,7 +303,7 @@ pub fn cpu_batch(seed: u64) -> u64 {
     let mut st = SHA_H0;
     let mut blk = [0u8; 64];
     for b in 0..SHA_BLOCKS as u64 {
-        for (j, c) in blk.chunks_exact_mut(8).enumerate() {
+        for (j, c) in blk.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let w = splitmix(&mut sm) ^ fold.rotate_left(j as u32) ^ h.wrapping_add(b);
             c.copy_from_slice(&w.to_le_bytes());
         }
@@ -571,7 +569,7 @@ pub fn run_pattern_on_chunk(
                     chunk[i] = addr_pattern(base_idx + i);
                     i += 8;
                     n += 1;
-                    if n % STOP_EVERY == 0 && stop.load(Ordering::Relaxed) {
+                    if n.is_multiple_of(STOP_EVERY) && stop.load(Ordering::Relaxed) {
                         return res;
                     }
                 }
@@ -590,7 +588,7 @@ pub fn run_pattern_on_chunk(
                     chunk[i] = !chunk[i];
                     i += 8;
                     n += 1;
-                    if n % STOP_EVERY == 0 && stop.load(Ordering::Relaxed) {
+                    if n.is_multiple_of(STOP_EVERY) && stop.load(Ordering::Relaxed) {
                         return res;
                     }
                 }
@@ -986,7 +984,7 @@ pub fn check_limits(
 
 pub fn fmt_duration(d: Duration) -> String {
     let s = d.as_secs();
-    if s >= 60 && s % 60 == 0 {
+    if s >= 60 && s.is_multiple_of(60) {
         format!("{} min", s / 60)
     } else if s >= 60 {
         format!("{}:{:02} min", s / 60, s % 60)
@@ -1758,48 +1756,48 @@ impl Gl {
     /// `get_proc` must return valid GL entry points (or null) for a current context.
     unsafe fn load(mut get_proc: impl FnMut(&CStr) -> *const libc::c_void) -> Option<Self> {
         macro_rules! p {
-            ($n:literal) => {{
+            ($n:literal, $ty:ty) => {{
                 let f = get_proc($n);
                 if f.is_null() {
                     return None;
                 }
-                std::mem::transmute::<*const libc::c_void, _>(f)
+                std::mem::transmute::<*const libc::c_void, $ty>(f)
             }};
         }
         Some(Self {
-            get_string: p!(c"glGetString"),
-            viewport: p!(c"glViewport"),
-            finish: p!(c"glFinish"),
-            draw_arrays: p!(c"glDrawArrays"),
-            create_shader: p!(c"glCreateShader"),
-            shader_source: p!(c"glShaderSource"),
-            compile_shader: p!(c"glCompileShader"),
-            get_shaderiv: p!(c"glGetShaderiv"),
-            delete_shader: p!(c"glDeleteShader"),
-            create_program: p!(c"glCreateProgram"),
-            attach_shader: p!(c"glAttachShader"),
-            link_program: p!(c"glLinkProgram"),
-            get_programiv: p!(c"glGetProgramiv"),
-            use_program: p!(c"glUseProgram"),
-            delete_program: p!(c"glDeleteProgram"),
-            get_attrib_location: p!(c"glGetAttribLocation"),
-            get_uniform_location: p!(c"glGetUniformLocation"),
-            uniform1f: p!(c"glUniform1f"),
-            enable_vertex_attrib_array: p!(c"glEnableVertexAttribArray"),
-            vertex_attrib_pointer: p!(c"glVertexAttribPointer"),
-            gen_buffers: p!(c"glGenBuffers"),
-            bind_buffer: p!(c"glBindBuffer"),
-            buffer_data: p!(c"glBufferData"),
-            delete_buffers: p!(c"glDeleteBuffers"),
-            gen_framebuffers: p!(c"glGenFramebuffers"),
-            bind_framebuffer: p!(c"glBindFramebuffer"),
-            delete_framebuffers: p!(c"glDeleteFramebuffers"),
-            gen_renderbuffers: p!(c"glGenRenderbuffers"),
-            bind_renderbuffer: p!(c"glBindRenderbuffer"),
-            renderbuffer_storage: p!(c"glRenderbufferStorage"),
-            framebuffer_renderbuffer: p!(c"glFramebufferRenderbuffer"),
-            check_framebuffer_status: p!(c"glCheckFramebufferStatus"),
-            delete_renderbuffers: p!(c"glDeleteRenderbuffers"),
+            get_string: p!(c"glGetString", unsafe extern "C" fn(GlEnum) -> *const u8),
+            viewport: p!(c"glViewport", unsafe extern "C" fn(GlInt, GlInt, GlSizei, GlSizei)),
+            finish: p!(c"glFinish", unsafe extern "C" fn()),
+            draw_arrays: p!(c"glDrawArrays", unsafe extern "C" fn(GlEnum, GlInt, GlSizei)),
+            create_shader: p!(c"glCreateShader", unsafe extern "C" fn(GlEnum) -> GlUint),
+            shader_source: p!(c"glShaderSource", unsafe extern "C" fn(GlUint, GlSizei, *const *const GlChar, *const GlInt)),
+            compile_shader: p!(c"glCompileShader", unsafe extern "C" fn(GlUint)),
+            get_shaderiv: p!(c"glGetShaderiv", unsafe extern "C" fn(GlUint, GlEnum, *mut GlInt)),
+            delete_shader: p!(c"glDeleteShader", unsafe extern "C" fn(GlUint)),
+            create_program: p!(c"glCreateProgram", unsafe extern "C" fn() -> GlUint),
+            attach_shader: p!(c"glAttachShader", unsafe extern "C" fn(GlUint, GlUint)),
+            link_program: p!(c"glLinkProgram", unsafe extern "C" fn(GlUint)),
+            get_programiv: p!(c"glGetProgramiv", unsafe extern "C" fn(GlUint, GlEnum, *mut GlInt)),
+            use_program: p!(c"glUseProgram", unsafe extern "C" fn(GlUint)),
+            delete_program: p!(c"glDeleteProgram", unsafe extern "C" fn(GlUint)),
+            get_attrib_location: p!(c"glGetAttribLocation", unsafe extern "C" fn(GlUint, *const GlChar) -> GlInt),
+            get_uniform_location: p!(c"glGetUniformLocation", unsafe extern "C" fn(GlUint, *const GlChar) -> GlInt),
+            uniform1f: p!(c"glUniform1f", unsafe extern "C" fn(GlInt, f32)),
+            enable_vertex_attrib_array: p!(c"glEnableVertexAttribArray", unsafe extern "C" fn(GlUint)),
+            vertex_attrib_pointer: p!(c"glVertexAttribPointer", unsafe extern "C" fn(GlUint, GlInt, GlEnum, u8, GlSizei, *const libc::c_void)),
+            gen_buffers: p!(c"glGenBuffers", unsafe extern "C" fn(GlSizei, *mut GlUint)),
+            bind_buffer: p!(c"glBindBuffer", unsafe extern "C" fn(GlEnum, GlUint)),
+            buffer_data: p!(c"glBufferData", unsafe extern "C" fn(GlEnum, isize, *const libc::c_void, GlEnum)),
+            delete_buffers: p!(c"glDeleteBuffers", unsafe extern "C" fn(GlSizei, *const GlUint)),
+            gen_framebuffers: p!(c"glGenFramebuffers", unsafe extern "C" fn(GlSizei, *mut GlUint)),
+            bind_framebuffer: p!(c"glBindFramebuffer", unsafe extern "C" fn(GlEnum, GlUint)),
+            delete_framebuffers: p!(c"glDeleteFramebuffers", unsafe extern "C" fn(GlSizei, *const GlUint)),
+            gen_renderbuffers: p!(c"glGenRenderbuffers", unsafe extern "C" fn(GlSizei, *mut GlUint)),
+            bind_renderbuffer: p!(c"glBindRenderbuffer", unsafe extern "C" fn(GlEnum, GlUint)),
+            renderbuffer_storage: p!(c"glRenderbufferStorage", unsafe extern "C" fn(GlEnum, GlEnum, GlSizei, GlSizei)),
+            framebuffer_renderbuffer: p!(c"glFramebufferRenderbuffer", unsafe extern "C" fn(GlEnum, GlEnum, GlEnum, GlUint)),
+            check_framebuffer_status: p!(c"glCheckFramebufferStatus", unsafe extern "C" fn(GlEnum) -> GlEnum),
+            delete_renderbuffers: p!(c"glDeleteRenderbuffers", unsafe extern "C" fn(GlSizei, *const GlUint)),
         })
     }
 }

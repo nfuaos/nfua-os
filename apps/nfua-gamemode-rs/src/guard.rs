@@ -5,6 +5,8 @@
 //! < 3 MB RSS, < 0.1% idle CPU, guaranteed rollback on crash/SIGTERM/lock/shutdown.
 
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
+use nfua_common_rs::i18n;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::paths;
 use serde_json::{json, Map, Value};
@@ -19,7 +21,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::dbus_mini::{self, DbusConn, DbusMessage};
-use crate::{core, feedback, sys, topo};
+use crate::{core, feedback, focus, sys, topo, x11_probe};
 
 const LOGIN: &str = "org.freedesktop.login1";
 const XFSM: &str = "org.xfce.SessionManager";
@@ -151,13 +153,6 @@ pub fn supervise(token: &str) -> i32 {
 
 // ------------------------------------------------------------------ --watch-loop
 
-struct FocusHold {
-    name: String,
-    path: String,
-    iface: String,
-    cookie: u32,
-}
-
 struct GuardLoop {
     token: String,
     interval: Duration,
@@ -165,7 +160,6 @@ struct GuardLoop {
     session: Option<DbusConn>,
     session_path: String,
     inhibit_fd: Option<OwnedFd>,
-    focus: Option<FocusHold>,
     reason: Option<String>,
 }
 
@@ -183,7 +177,6 @@ impl GuardLoop {
             session: None,
             session_path: String::new(),
             inhibit_fd: None,
-            focus: None,
             reason: None,
         }
     }
@@ -195,47 +188,8 @@ impl GuardLoop {
         let _ = bus.add_match(
             "type='signal',interface='org.xfce.Session.Manager',member='StateChanged',path='/org/xfce/SessionManager'",
         );
-        if core::read_settings()
-            .get("focus_assist")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-        {
-            self.hold_focus(&mut bus);
-        }
         let _ = bus.set_nonblocking(true);
         self.session = Some(bus);
-    }
-
-    fn hold_focus(&mut self, bus: &mut DbusConn) {
-        let candidates = [
-            (
-                "io.github.nfuaos.ActionCenter1",
-                "/io/github/nfuaos/ActionCenter1",
-                "io.github.nfuaos.ActionCenter1",
-            ),
-            (
-                "net.local.ActionCenter",
-                "/ActionCenter",
-                "net.local.ActionCenter",
-            ),
-        ];
-        let mut body = Vec::new();
-        dbus_mini::write_dbus_str(&mut body, "Game Mode");
-        for (name, path, iface) in candidates {
-            if let Ok(reply) =
-                bus.call_no_autostart(name, path, iface, "HoldFocusAssist", "s", &body)
-            {
-                if let Some((cookie, _)) = dbus_mini::read_dbus_u32(&reply.body, 0) {
-                    self.focus = Some(FocusHold {
-                        name: name.to_string(),
-                        path: path.to_string(),
-                        iface: iface.to_string(),
-                        cookie,
-                    });
-                    return;
-                }
-            }
-        }
     }
 
     fn setup_logind(&mut self) {
@@ -253,8 +207,8 @@ impl GuardLoop {
         // 1. Delay inhibitor for shutdown:sleep
         let mut inh_body = Vec::new();
         dbus_mini::write_dbus_str(&mut inh_body, "shutdown:sleep");
-        dbus_mini::write_dbus_str(&mut inh_body, "Game Mode");
-        dbus_mini::write_dbus_str(&mut inh_body, "Unfreezing the apps Game Mode froze");
+        dbus_mini::write_dbus_str(&mut inh_body, i18n::tr("Game Mode"));
+        dbus_mini::write_dbus_str(&mut inh_body, i18n::tr("Unfreezing the apps Game Mode froze"));
         dbus_mini::write_dbus_str(&mut inh_body, "delay");
         if let Ok(reply) = bus.call(
             LOGIN,
@@ -379,18 +333,6 @@ impl GuardLoop {
     }
 
     fn release(&mut self) {
-        if let (Some(fh), Some(bus)) = (self.focus.take(), self.session.as_mut()) {
-            let mut body = Vec::new();
-            dbus_mini::write_dbus_u32(&mut body, fh.cookie);
-            let _ = bus.call_no_autostart(
-                &fh.name,
-                &fh.path,
-                &fh.iface,
-                "ReleaseFocusAssist",
-                "u",
-                &body,
-            );
-        }
         self.inhibit_fd = None;
     }
 
@@ -547,6 +489,7 @@ impl Drop for GuardLoop {
 }
 
 pub fn watch_loop(token: &str) -> i32 {
+    i18n::reload_active_locale();
     sys::set_parent_death_sigterm();
     if let Ok(sup_s) = env::var("NFUA_GAMEMODE_SUPERVISOR") {
         if let Ok(sup) = sup_s.parse::<u32>() {
@@ -674,6 +617,7 @@ impl AutoScan {
 }
 
 pub fn auto_main() -> i32 {
+    i18n::reload_active_locale();
     let interval_s = env::var("NFUA_GAMEMODE_AUTO_INTERVAL")
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
@@ -733,12 +677,21 @@ pub fn key_table() -> KeyTable {
     let mut kt = KeyTable::new();
     kt.insert(
         "cpu_mode",
-        KeySpec::word("auto", topo::MODES, core::CPU_MODE_HELP),
+        KeySpec::word("auto", topo::MODES, i18n::tr(core::CPU_MODE_HELP)),
+    );
+    kt.insert(
+        "auto_focus_dnd",
+        KeySpec::bool(true, i18n::tr(core::AUTO_FOCUS_DND_HELP)),
+    );
+    kt.insert(
+        "auto_pause_wallpaper",
+        KeySpec::bool(true, i18n::tr(core::AUTO_PAUSE_WALLPAPER_HELP)),
     );
     kt
 }
 
 pub fn daemon_main() -> i32 {
+    i18n::reload_active_locale();
     let sock = ipc::socket_path(core::APP, false);
     let _inst_lock = match InstanceLock::acquire_app(core::APP) {
         Ok(Some(l)) => l,
@@ -758,9 +711,11 @@ pub fn daemon_main() -> i32 {
     };
 
     sys::install_signal_handlers(&[sys::SIGTERM, sys::SIGINT, sys::SIGHUP]);
-    let kt = key_table();
+    let mut locale_watcher = FileWatcher::new(&[i18n::locale_file()]).ok();
+    let mut kt = key_table();
     let mut scan = AutoScan::new();
     let mut declined: BTreeSet<u32> = BTreeSet::new();
+    let mut focus_declined: BTreeSet<u32> = BTreeSet::new();
     let mut was_on = core::read_state()
         .get("on")
         .and_then(Value::as_bool)
@@ -775,6 +730,16 @@ pub fn daemon_main() -> i32 {
             events: sys::POLLIN,
             revents: 0,
         }];
+        if let Some(ref lw) = locale_watcher {
+            let lfd = lw.as_raw_fd();
+            if lfd >= 0 {
+                pfds.push(sys::PollFd {
+                    fd: lfd,
+                    events: sys::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
         for cfd in server.client_fds() {
             pfds.push(sys::PollFd {
                 fd: cfd,
@@ -787,6 +752,13 @@ pub fn daemon_main() -> i32 {
             .as_millis()
             .min(250) as i32;
         let _ = sys::poll_fds(&mut pfds, wait_ms.max(10));
+
+        if let Some(ref mut lw) = locale_watcher {
+            if !lw.drain_changes().is_empty() {
+                i18n::reload_active_locale();
+                kt = key_table();
+            }
+        }
 
         server.poll_once(|line, _peer| {
             let trimmed = line.trim();
@@ -840,7 +812,15 @@ pub fn daemon_main() -> i32 {
                         .unwrap_or_default()
                 },
                 |k, v| {
-                    let val_s = v.as_str().ok_or_else(|| "expected string".to_string())?;
+                    let owned;
+                    let val_s = if let Some(s) = v.as_str() {
+                        s
+                    } else if let Some(b) = v.as_bool() {
+                        owned = if b { "true" } else { "false" }.to_string();
+                        &owned
+                    } else {
+                        return Err("expected string or bool".to_string());
+                    };
                     core::set_setting(k, val_s).map(|_| ())
                 },
                 || {
@@ -859,25 +839,60 @@ pub fn daemon_main() -> i32 {
                 .unwrap_or(false);
             if st_on {
                 let _ = core::tick(None);
-            } else if core::read_settings()
-                .get("auto_on")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                let games = scan.games();
-                if was_on && !st_on {
-                    declined.extend(games.iter().copied());
-                }
-                declined.retain(|p| games.contains(p));
-                if games.iter().any(|p| !declined.contains(p))
-                    && core::may_act()
-                    && core::bench_next(None) != Some("normal")
-                {
-                    let r = core::on(None, None, false);
-                    if r.get("on").and_then(Value::as_bool).unwrap_or(false) {
-                        owned_on = true;
-                        feedback::show(&r, None);
+            } else {
+                let settings = core::read_settings();
+                let auto_on = settings
+                    .get("auto_on")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let policy = focus::FocusPolicy::from_settings(&settings);
+                if auto_on {
+                    let games = scan.games();
+                    if was_on && !st_on {
+                        declined.extend(games.iter().copied());
                     }
+                    declined.retain(|p| games.contains(p));
+                    if games.iter().any(|p| !declined.contains(p))
+                        && core::may_act()
+                        && core::bench_next(None) != Some("normal")
+                    {
+                        let r = core::on(None, None, false);
+                        if r.get("on").and_then(Value::as_bool).unwrap_or(false) {
+                            owned_on = true;
+                            feedback::show(&r, None);
+                        }
+                    }
+                }
+                let st_after = core::read_state()
+                    .get("on")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !st_after
+                    && core::may_act()
+                    && (policy.auto_focus_dnd || policy.auto_pause_wallpaper)
+                {
+                    let procs = core::processes(true);
+                    let windows = x11_probe::window_details();
+                    let now = core::now_epoch();
+                    focus_declined.retain(|p| procs.contains_key(p));
+                    if was_on && !st_after {
+                        if let Some(t) =
+                            focus::detect_focus_target(&procs, &windows, &settings, false, now)
+                        {
+                            if let Some(pid) = t.pid {
+                                focus_declined.insert(pid);
+                            }
+                        }
+                    }
+                    let declined_vec: Vec<u32> = focus_declined.iter().copied().collect();
+                    let _ = focus::sync(
+                        &procs,
+                        &windows,
+                        &settings,
+                        false,
+                        &declined_vec,
+                        now,
+                    );
                 }
             }
             was_on = core::read_state()
@@ -890,6 +905,8 @@ pub fn daemon_main() -> i32 {
 
     if owned_on && core::may_act() {
         let _ = core::off("the daemon stopped", false);
+    } else if core::may_act() && focus::read_focus_state().active {
+        let _ = focus::disengage();
     }
     0
 }

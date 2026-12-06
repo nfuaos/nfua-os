@@ -15,6 +15,7 @@
 //! - Mode journal (`modes.log`, `mode_at`, `mode_between`), `--run` refcounting, reminders,
 //!   and `nfua-syscheck --preflight --json` advisory hook.
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::protected;
 use serde_json::{json, Map, Value};
@@ -30,7 +31,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::x11_probe::WindowMap;
-use crate::{feedback, jobs, mangolog, sys, tiers, topo, x11_probe};
+use crate::{feedback, focus, jobs, mangolog, sys, tiers, topo, x11_probe};
 
 pub const APP: &str = "nfua-gamemode";
 pub const ID: &str = "gamemode";
@@ -348,6 +349,8 @@ pub fn default_settings() -> Value {
         "bench": Value::Null,
         "osd": true,
         "focus_assist": true,
+        "auto_focus_dnd": true,
+        "auto_pause_wallpaper": true,
         "disable_compositor": true,
         "cpu_performance_governor": true,
         "process_nice": -10,
@@ -358,6 +361,10 @@ pub fn default_settings() -> Value {
 
 pub const CPU_MODE_HELP: &str =
     "CPUs for the game: auto (by the CPU's layout), manual (your CPU map), off (no split)";
+pub const AUTO_FOCUS_DND_HELP: &str =
+    "Automatically toggle Action Center Focus Mode for active games and fullscreen creator apps";
+pub const AUTO_PAUSE_WALLPAPER_HELP: &str =
+    "Pause animated desktop live wallpaper while Focus Mode is active";
 
 pub fn read_settings() -> Value {
     let raw_val: Value = fs::read_to_string(settings_path())
@@ -435,32 +442,52 @@ pub fn write_settings(d: &Value) {
     let _ = sys::write_atomic_fsync(&p, bytes.as_bytes());
 }
 
-pub fn get_setting(key: &str) -> Result<Value, String> {
-    if key != "cpu_mode" {
-        return Err(format!("unknown setting {key}"));
+fn parse_bool_word(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
     }
-    Ok(read_settings()
-        .get("cpu_mode")
-        .cloned()
-        .unwrap_or_else(|| json!("auto")))
+}
+
+pub fn get_setting(key: &str) -> Result<Value, String> {
+    let s = read_settings();
+    match key {
+        "cpu_mode" => Ok(s.get("cpu_mode").cloned().unwrap_or_else(|| json!("auto"))),
+        "auto_focus_dnd" | "auto_pause_wallpaper" => {
+            Ok(s.get(key).cloned().unwrap_or(Value::Bool(true)))
+        }
+        _ => Err(format!("unknown setting {key}")),
+    }
 }
 
 pub fn set_setting(key: &str, value: &str) -> Result<String, String> {
-    if key != "cpu_mode" {
-        return Err(format!("unknown setting {key}"));
-    }
-    if !topo::MODES.contains(&value) {
-        return Err(format!("{key}: one of {}", topo::MODES.join(", ")));
-    }
     let mut d = read_settings();
-    if let Some(obj) = d.as_object_mut() {
-        obj.insert(key.to_string(), json!(value));
-    }
-    write_settings(&d);
-    if read_state().get("on").and_then(Value::as_bool).unwrap_or(false) {
-        Ok("Game Mode is on: the new CPU choice applies the next time it turns on".into())
-    } else {
-        Ok("applies when Game Mode turns on".into())
+    match key {
+        "cpu_mode" => {
+            if !topo::MODES.contains(&value) {
+                return Err(format!("{key}: one of {}", topo::MODES.join(", ")));
+            }
+            if let Some(obj) = d.as_object_mut() {
+                obj.insert(key.to_string(), json!(value));
+            }
+            write_settings(&d);
+            if read_state().get("on").and_then(Value::as_bool).unwrap_or(false) {
+                Ok(i18n::tr("Game Mode is on: the new CPU choice applies the next time it turns on").into())
+            } else {
+                Ok(i18n::tr("applies when Game Mode turns on").into())
+            }
+        }
+        "auto_focus_dnd" | "auto_pause_wallpaper" => {
+            let b = parse_bool_word(value)
+                .ok_or_else(|| format!("{key}: expected true or false"))?;
+            if let Some(obj) = d.as_object_mut() {
+                obj.insert(key.to_string(), json!(b));
+            }
+            write_settings(&d);
+            Ok(i18n::tr("saved").into())
+        }
+        _ => Err(format!("unknown setting {key}")),
     }
 }
 
@@ -1291,8 +1318,8 @@ pub fn kept(p: &Proc) -> bool {
 pub fn sound_pids() -> BTreeMap<u32, String> {
     let mut out = BTreeMap::new();
     for (kind, why) in [
-        ("sink-inputs", "playing sound"),
-        ("source-outputs", "using the microphone"),
+        ("sink-inputs", i18n::tr("playing sound")),
+        ("source-outputs", i18n::tr("using the microphone")),
     ] {
         let Ok(r) = Command::new("pactl")
             .args(["-f", "json", "list", kind])
@@ -1332,7 +1359,7 @@ pub fn sound_pids() -> BTreeMap<u32, String> {
 pub fn clipboard_pids() -> BTreeMap<u32, String> {
     x11_probe::clipboard_owner_pids()
         .into_keys()
-        .map(|pid| (pid, "holds the clipboard".to_string()))
+        .map(|pid| (pid, i18n::tr("holds the clipboard").to_string()))
         .collect()
 }
 
@@ -1484,18 +1511,32 @@ fn busy_reason(pids: &BTreeSet<u32>, busy: &BTreeMap<u32, String>) -> String {
     String::new()
 }
 
-fn build_app_entry(
-    idx: &tiers::DesktopIndex,
+struct AppEntrySpec<'a> {
+    idx: &'a tiers::DesktopIndex,
     key: String,
-    cls: &str,
+    cls: &'a str,
     pids: BTreeSet<u32>,
     windows: usize,
-    busy: &BTreeMap<u32, String>,
-    procs: &BTreeMap<u32, Proc>,
+    busy: &'a BTreeMap<u32, String>,
+    procs: &'a BTreeMap<u32, Proc>,
     title: String,
-    names: &[String],
+    names: &'a [String],
     background: bool,
-) -> Value {
+}
+
+fn build_app_entry(spec: AppEntrySpec<'_>) -> Value {
+    let AppEntrySpec {
+        idx,
+        key,
+        cls,
+        pids,
+        windows,
+        busy,
+        procs,
+        title,
+        names,
+        background,
+    } = spec;
     let others: Vec<u32> = procs
         .keys()
         .copied()
@@ -1639,18 +1680,18 @@ pub fn apps(
             .find(|(_, t)| !t.is_empty())
             .map(|(_, t)| t.clone())
             .unwrap_or_default();
-        let entry = build_app_entry(
-            &idx,
-            key.clone(),
+        let entry = build_app_entry(AppEntrySpec {
+            idx: &idx,
+            key: key.clone(),
             cls,
             pids,
-            a.windows.len(),
-            &busy,
+            windows: a.windows.len(),
+            busy: &busy,
             procs,
             title,
-            &[cls.to_string(), key.clone()],
-            false,
-        );
+            names: &[cls.to_string(), key.clone()],
+            background: false,
+        });
         let i = out.len();
         if let Some(u) = entry.get("unit").and_then(Value::as_str) {
             if !u.is_empty() {
@@ -1713,7 +1754,7 @@ pub fn apps(
         .collect();
     for (scope, mut pids) in bg {
         let sc_l = scope.to_ascii_lowercase();
-        let meta = idx.app_meta(&[scope.clone()]);
+        let meta = idx.app_meta(std::slice::from_ref(&scope));
         let disp = friendly_name(&meta, &scope, &scope);
         let mut match_idx = name_to_idx.get(&sc_l).copied();
         if match_idx.is_none() && !disp.is_empty() {
@@ -1761,18 +1802,18 @@ pub fn apps(
             format!("{scope} (background)")
         };
         have.insert(bg_key.clone());
-        let entry = build_app_entry(
-            &idx,
-            bg_key,
-            &scope,
+        let entry = build_app_entry(AppEntrySpec {
+            idx: &idx,
+            key: bg_key,
+            cls: &scope,
             pids,
-            0,
-            &busy,
+            windows: 0,
+            busy: &busy,
             procs,
-            "running without a window".into(),
-            &[scope.clone()],
-            true,
-        );
+            title: i18n::tr("running without a window").into(),
+            names: std::slice::from_ref(&scope),
+            background: true,
+        });
         let i = out.len();
         name_to_idx.entry(sc_l).or_insert(i);
         if let Some(n) = entry.get("name").and_then(Value::as_str) {
@@ -2007,7 +2048,7 @@ pub fn split_now(state: &mut Value, procs: &BTreeMap<u32, Proc>, track: bool) ->
             }
             let key = tid.to_string();
             if !saved.contains_key(&key) {
-                let record = if own_sets.iter().any(|s| *s == &cur) && started_after(pid, tid, since)
+                let record = if own_sets.contains(&&cur) && started_after(pid, tid, since)
                 {
                     all_cpus.iter().copied().collect::<Vec<_>>()
                 } else {
@@ -2785,24 +2826,26 @@ pub fn off_if_token(token: &str, reason: &str) -> Value {
         return json!({
             "ok": false,
             "dry_run": true,
-            "say": "automation session: nothing changed",
+            "say": i18n::tr("automation session: nothing changed"),
         });
     }
-    let (res, paused) = {
+    let (res, paused, did_off) = {
         let _lk = sys::FileLock::lock_blocking(&lock_file_path());
         let st = read_state();
         if st.get("on").and_then(Value::as_bool).unwrap_or(false)
             && st.get("watch_token").and_then(Value::as_str) == Some(token)
         {
-            off_locked(reason)
+            let (r, p) = off_locked(reason);
+            (r, p, true)
         } else {
             (
                 json!({
                     "ok": true,
                     "on": st.get("on").and_then(Value::as_bool).unwrap_or(false),
-                    "say": "not this watcher's Game Mode",
+                    "say": i18n::tr("not this watcher's Game Mode"),
                 }),
                 None,
+                false,
             )
         }
     };
@@ -2810,6 +2853,9 @@ pub fn off_if_token(token: &str, reason: &str) -> Value {
         if !p.is_empty() {
             jobs::resume_all(&p, &read_settings());
         }
+    }
+    if did_off {
+        let _ = focus::disengage();
     }
     res
 }
@@ -2885,12 +2931,12 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         return json!({
             "ok": false,
             "dry_run": true,
-            "say": "automation session: planned only, nothing changed",
+            "say": i18n::tr("automation session: planned only, nothing changed"),
             "plan": p,
         });
     }
 
-    let (keys, low_keys, split_flag, n_frozen, moved) = {
+    let (keys, low_keys, split_flag, n_frozen, moved, focus_state) = {
         let _lk = sys::FileLock::lock_blocking(&lock_file_path());
         let mut st = read_state();
         let procs = processes(false);
@@ -3108,7 +3154,16 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         }
         write_state(&st);
 
-        (keys, low_keys, cpu.split, n, moved)
+        let win_details = x11_probe::window_details();
+        let focus_target = focus::detect_focus_target(&procs, &win_details, settings, true, now)
+            .unwrap_or(focus::FocusTarget {
+                profile: focus::FocusProfile::Manual,
+                app: "manual".to_string(),
+                pid: None,
+            });
+        let focus_state = focus::engage(&focus_target, settings);
+
+        (keys, low_keys, cpu.split, n, moved, focus_state)
     };
 
     let paused = jobs::pause_all(settings);
@@ -3138,7 +3193,7 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         parts.push(format!("{} lowered", low_keys.len()));
     }
     if split_flag {
-        parts.push("game on its own CPUs".to_string());
+        parts.push(i18n::tr("game on its own CPUs").to_string());
     }
     let mut out = json!({
         "ok": true,
@@ -3147,7 +3202,9 @@ pub fn on(settings_opt: Option<&Value>, freeze_keys_opt: Option<&[String]>, forc
         "apps": keys,
         "lowered": low_keys,
         "moved_threads": moved,
-        "say": format!("Game Mode on: {}", parts.join(", ")),
+        "focus_profile": focus_state.profile.map(focus::FocusProfile::as_str),
+        "auto_focus_active": focus_state.active,
+        "say": format!("{}: {}", i18n::tr("Game Mode on"), parts.join(", ")),
     });
     if let Some(pf) = preflight(Duration::from_millis(220)) {
         out["preflight"] = pf;
@@ -3196,10 +3253,11 @@ fn off_locked(reason: &str) -> (Value, Option<Map<String, Value>>) {
         );
     }
 
+    let display_reason = i18n::tr_dyn(reason).into_owned();
     let say = if reason == "user" {
-        "Game Mode off".to_string()
+        i18n::tr("Game Mode off").to_string()
     } else {
-        format!("Game Mode off ({reason})")
+        format!("{} ({display_reason})", i18n::tr("Game Mode off"))
     };
     let res = json!({
         "ok": true,
@@ -3207,7 +3265,7 @@ fn off_locked(reason: &str) -> (Value, Option<Map<String, Value>>) {
         "thawed": n,
         "restored_threads": back,
         "restored_nices": nices_back,
-        "reason": if reason == "user" { "" } else { reason },
+        "reason": if reason == "user" { String::new() } else { display_reason },
         "say": say,
     });
     (res, paused)
@@ -3218,7 +3276,7 @@ pub fn off(reason: &str, force_dry: bool) -> Value {
         return json!({
             "ok": false,
             "dry_run": true,
-            "say": "automation session: nothing changed",
+            "say": i18n::tr("automation session: nothing changed"),
         });
     }
     let (res, paused) = {
@@ -3230,6 +3288,7 @@ pub fn off(reason: &str, force_dry: bool) -> Value {
             jobs::resume_all(&p, &read_settings());
         }
     }
+    let _ = focus::disengage();
     res
 }
 
@@ -3268,12 +3327,14 @@ pub fn tick(full_override: Option<bool>) -> Value {
         let mut ts = TICK_STATE.lock().unwrap();
         ts.n += 1;
         let f = full_override
-            .unwrap_or_else(|| ts.n % FULL_EVERY == 0 || ts.games.as_ref() != Some(&games));
+            .unwrap_or_else(|| ts.n.is_multiple_of(FULL_EVERY) || ts.games.as_ref() != Some(&games));
         ts.games = Some(games.clone());
         f
     };
 
     let settings = read_settings();
+    let win_details = x11_probe::window_details();
+    let _ = focus::sync(&procs, &win_details, &settings, true, &[], now);
     if !games.is_empty() {
         let game_seen = st.get("game_seen").and_then(Value::as_bool).unwrap_or(false);
         let gwl = st.get("game_window_last").and_then(Value::as_f64).unwrap_or(0.0);
@@ -3461,7 +3522,7 @@ pub fn remind(st: &Value, settings: &Value, now_opt: Option<f64>, window_only: b
     let body = format!(
         "No game has run for {mins} minutes, and {n} process(es) are still frozen. Win+G or `{APP} --off` turns Game Mode off."
     );
-    notify("Game Mode is still on", &body);
+    notify(i18n::tr("Game Mode is still on"), &body);
     let _lk = sys::FileLock::lock_blocking(&lock_file_path());
     let mut st2 = read_state();
     if st2.get("on").and_then(Value::as_bool).unwrap_or(false) {
@@ -3472,9 +3533,10 @@ pub fn remind(st: &Value, settings: &Value, now_opt: Option<f64>, window_only: b
 }
 
 pub fn notify(title: &str, body: &str) {
+    let app_flag = format!("--app-name={}", i18n::tr("Game Mode"));
     let _ = Command::new("notify-send")
         .args([
-            "--app-name=Game Mode",
+            &app_flag,
             &format!("--icon={APP}"),
             title,
             body,
@@ -3487,11 +3549,14 @@ pub fn notify(title: &str, body: &str) {
 
 pub fn status() -> Value {
     let st = read_state();
-    let cpu_mode = read_settings()
+    let settings = read_settings();
+    let cpu_mode = settings
         .get("cpu_mode")
         .and_then(Value::as_str)
         .unwrap_or("auto")
         .to_string();
+    let policy = focus::FocusPolicy::from_settings(&settings);
+    let fstate = focus::read_focus_state();
     let frozen_n = st
         .get("frozen")
         .and_then(Value::as_array)
@@ -3531,7 +3596,7 @@ pub fn status() -> Value {
         "enforced_at": enf.get("at").cloned().unwrap_or(Value::Null),
         "nice_floor": floor,
         "nice_note": if floor > 0 {
-            "background apps keep their priority: this account may not undo a lowered priority (raise the nice limit to allow it)"
+            i18n::tr("background apps keep their priority: this account may not undo a lowered priority (raise the nice limit to allow it)")
         } else {
             ""
         },
@@ -3540,7 +3605,17 @@ pub fn status() -> Value {
         "frozen": frozen_n,
         "split": st.get("split").and_then(Value::as_bool).unwrap_or(false),
         "cpu_mode": cpu_mode,
-        "settings": {"cpu_mode": cpu_mode},
+        "focus_profile": fstate.profile.map(focus::FocusProfile::as_str),
+        "focus_profile_label": fstate.profile.map(focus::FocusProfile::label),
+        "auto_focus_active": fstate.active,
+        "auto_focus_app": if fstate.active && !fstate.app.is_empty() { Value::String(fstate.app) } else { Value::Null },
+        "auto_focus_dnd": policy.auto_focus_dnd,
+        "auto_pause_wallpaper": policy.auto_pause_wallpaper,
+        "settings": {
+            "cpu_mode": cpu_mode,
+            "auto_focus_dnd": policy.auto_focus_dnd,
+            "auto_pause_wallpaper": policy.auto_pause_wallpaper,
+        },
         "saved_masks": saved_masks,
         "may_act": may_act(),
         "kept": st.get("kept").cloned().unwrap_or_else(|| json!({})),

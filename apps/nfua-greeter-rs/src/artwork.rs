@@ -11,13 +11,18 @@
 
 use std::env;
 use std::f32::consts::PI;
-use std::fs;
+use std::fs::OpenOptions;
+use std::io::{Cursor, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use image::imageops::FilterType;
+use image::{ImageReader, Limits};
 use nfua_common_rs::shm_surface::{self, ShmSurface};
 
 const AVATAR_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const AVATAR_MAX_DIM: u32 = 4096;
+const AVATAR_MAX_ALLOC: u64 = 64 * 1024 * 1024;
 
 /// Compact RGB24 image buffer (3 bytes/pixel) for fast, low-RSS background layers.
 #[derive(Clone)]
@@ -31,12 +36,38 @@ impl RgbImage {
     /// Solid-color RGB24 image (e.g. `plain_signin` `#0063b1`).
     pub fn solid(w: u32, h: u32, rgb: (u8, u8, u8)) -> Self {
         let mut data = vec![0u8; (w as usize) * (h as usize) * 3];
-        for px in data.chunks_exact_mut(3) {
+        for px in data.as_chunks_mut::<3>().0 {
             px[0] = rgb.0;
             px[1] = rgb.1;
             px[2] = rgb.2;
         }
         Self { w, h, data }
+    }
+
+    /// True when the sampled average luminance indicates a bright Cozy Warm / Pastel backdrop.
+    pub fn is_light(&self) -> bool {
+        let w = self.w as usize;
+        let h = self.h as usize;
+        if w == 0 || h == 0 || self.data.len() < w * h * 3 {
+            return false;
+        }
+        let cols = w.min(16);
+        let rows = h.min(16);
+        let mut lum = 0.0f64;
+        let mut cnt = 0u32;
+        for ry in 0..rows {
+            let y = (ry * h) / rows;
+            for rx in 0..cols {
+                let x = (rx * w) / cols;
+                let off = (y * w + x) * 3;
+                let r = f64::from(self.data[off]) / 255.0;
+                let g = f64::from(self.data[off + 1]) / 255.0;
+                let b = f64::from(self.data[off + 2]) / 255.0;
+                lum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                cnt += 1;
+            }
+        }
+        cnt > 0 && (lum / f64::from(cnt)) >= 0.45
     }
 
     /// Exact 1:1 procedural default lock-screen picture from `lockui.py::default_picture`.
@@ -198,8 +229,8 @@ impl RgbImage {
         let im = image::open(path).ok()?;
         let iw = im.width().max(1);
         let ih = im.height().max(1);
-        let target_w = screen_w.min(1280).max(320);
-        let target_h = screen_h.min(720).max(180);
+        let target_w = screen_w.clamp(320, 1280);
+        let target_h = screen_h.clamp(180, 720);
 
         let scale = (target_w as f32 / iw as f32).max(target_h as f32 / ih as f32);
         let sw = ((iw as f32) * scale).round().max(target_w as f32) as u32;
@@ -347,7 +378,7 @@ impl RgbImage {
 
             // Step 2: horizontal lerp directly into BGRA u32 pixels
             let dst_row = &mut buf[(local_y as usize) * bw * 4..((local_y as usize) + 1) * bw * 4];
-            for (dst_px, &(i0, i1, wx)) in dst_row.chunks_exact_mut(4).zip(x_lut.iter()) {
+            for (dst_px, &(i0, i1, wx)) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(x_lut.iter()) {
                 let inv_wx = 256 - wx;
                 let r = (vrow[i0] as u32 * inv_wx + vrow[i1] as u32 * wx + 128) >> 8;
                 let g = (vrow[i0 + 1] as u32 * inv_wx + vrow[i1 + 1] as u32 * wx + 128) >> 8;
@@ -475,13 +506,36 @@ impl AvatarBitmap {
         candidates.extend(default_avatar_candidates(size));
 
         for cand in candidates {
-            let Ok(meta) = fs::metadata(&cand) else {
+            let Ok(file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&cand)
+            else {
+                continue;
+            };
+            let Ok(meta) = file.metadata() else {
                 continue;
             };
             if !meta.is_file() || meta.len() == 0 || meta.len() > AVATAR_MAX_BYTES {
                 continue;
             }
-            if let Ok(im) = image::open(&cand) {
+            let mut buf = Vec::with_capacity(meta.len().min(AVATAR_MAX_BYTES) as usize);
+            if file.take(AVATAR_MAX_BYTES + 1).read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            if buf.is_empty() || (buf.len() as u64) > AVATAR_MAX_BYTES {
+                continue;
+            }
+            let Ok(reader) = ImageReader::new(Cursor::new(&buf)).with_guessed_format() else {
+                continue;
+            };
+            let mut reader = reader;
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(AVATAR_MAX_DIM);
+            limits.max_image_height = Some(AVATAR_MAX_DIM);
+            limits.max_alloc = Some(AVATAR_MAX_ALLOC);
+            reader.limits(limits);
+            if let Ok(im) = reader.decode() {
                 let iw = im.width().max(1);
                 let ih = im.height().max(1);
                 let scale = (size as f32 / iw as f32).max(size as f32 / ih as f32);
@@ -813,9 +867,17 @@ pub fn draw_aa_arc(
 }
 
 /// Power button glyph (exact 1:1 with `lockui.py::paint_power`: 300° arc + vertical top stem).
-pub fn draw_power_glyph(surf: &mut ShmSurface, cx: f32, cy: f32, scale: f32, band_y: i32, opacity: u8) {
+pub fn draw_power_glyph_col(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    band_y: i32,
+    col: (u8, u8, u8),
+    opacity: u8,
+) {
     let w = (1.4 * scale).round().max(1.5);
-    draw_aa_arc(surf, cx, cy + 1.0 * scale, 8.0 * scale, w, 30.0, band_y, (255, 255, 255), opacity);
+    draw_aa_arc(surf, cx, cy + 1.0 * scale, 8.0 * scale, w, 30.0, band_y, col, opacity);
     draw_aa_line(
         surf,
         cx,
@@ -824,15 +886,27 @@ pub fn draw_power_glyph(surf: &mut ShmSurface, cx: f32, cy: f32, scale: f32, ban
         cy - 1.0 * scale,
         w,
         band_y,
-        (255, 255, 255),
+        col,
         opacity,
     );
 }
 
+#[allow(dead_code)]
+pub fn draw_power_glyph(surf: &mut ShmSurface, cx: f32, cy: f32, scale: f32, band_y: i32, opacity: u8) {
+    draw_power_glyph_col(surf, cx, cy, scale, band_y, (255, 255, 255), opacity);
+}
+
 /// Submit right arrow glyph `→` (exact 1:1 with `lockui.py::paint_field`).
-pub fn draw_submit_arrow(surf: &mut ShmSurface, cx: f32, cy: f32, scale: f32, band_y: i32, opacity: u8) {
+pub fn draw_submit_arrow_col(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    band_y: i32,
+    col: (u8, u8, u8),
+    opacity: u8,
+) {
     let w = (1.3 * scale).round().max(1.5);
-    let col = (255, 255, 255);
     draw_aa_line(surf, cx - 7.0 * scale, cy, cx + 7.0 * scale, cy, w, band_y, col, opacity);
     draw_aa_line(
         surf,
@@ -856,6 +930,11 @@ pub fn draw_submit_arrow(surf: &mut ShmSurface, cx: f32, cy: f32, scale: f32, ba
         col,
         opacity,
     );
+}
+
+#[allow(dead_code)]
+pub fn draw_submit_arrow(surf: &mut ShmSurface, cx: f32, cy: f32, scale: f32, band_y: i32, opacity: u8) {
+    draw_submit_arrow_col(surf, cx, cy, scale, band_y, (255, 255, 255), opacity);
 }
 
 /// Password reveal-eye glyph (inside right edge of password field).
@@ -904,16 +983,16 @@ pub fn draw_reveal_eye(
 }
 
 /// Crisp Accessibility (Ease of Access) icon matching NFUA / desktop login aesthetic.
-pub fn draw_accessibility_glyph(
+pub fn draw_accessibility_glyph_col(
     surf: &mut ShmSurface,
     cx: f32,
     cy: f32,
     scale: f32,
     band_y: i32,
+    col: (u8, u8, u8),
     opacity: u8,
 ) {
     let w = (1.35 * scale).round().max(1.5);
-    let col = (255, 255, 255);
     // Outer ring
     draw_aa_arc(surf, cx, cy, 9.0 * scale, w, 0.0, band_y, col, opacity);
     // Head dot
@@ -966,8 +1045,8 @@ pub fn draw_accessibility_glyph(
     );
 }
 
-/// Crisp Session / Desktop chooser glyph (clean monitor with stand).
-pub fn draw_session_glyph(
+#[allow(dead_code)]
+pub fn draw_accessibility_glyph(
     surf: &mut ShmSurface,
     cx: f32,
     cy: f32,
@@ -975,12 +1054,50 @@ pub fn draw_session_glyph(
     band_y: i32,
     opacity: u8,
 ) {
+    draw_accessibility_glyph_col(surf, cx, cy, scale, band_y, (255, 255, 255), opacity);
+}
+
+/// Crisp Globe glyph for the 111-Language Picker pill.
+pub fn draw_globe_glyph(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    band_y: i32,
+    col: (u8, u8, u8),
+    opacity: u8,
+) {
+    let w = (1.25 * scale).round().max(1.3);
+    let r = 7.6 * scale;
+    draw_aa_arc(surf, cx, cy, r, w, 0.0, band_y, col, opacity);
+    draw_aa_line(surf, cx - r * 0.9, cy, cx + r * 0.9, cy, w * 0.85, band_y, col, opacity);
+    draw_aa_line(surf, cx - r * 0.72, cy - r * 0.45, cx + r * 0.72, cy - r * 0.45, w * 0.8, band_y, col, opacity);
+    draw_aa_line(surf, cx - r * 0.72, cy + r * 0.45, cx + r * 0.72, cy + r * 0.45, w * 0.8, band_y, col, opacity);
+    draw_aa_line(surf, cx, cy - r * 0.92, cx, cy + r * 0.92, w * 0.85, band_y, col, opacity);
+    // Meridian curve segments left/right
+    let mx = 3.6 * scale;
+    let ry = r * 0.88;
+    draw_aa_line(surf, cx - mx * 0.7, cy - ry * 0.7, cx - mx, cy, w * 0.8, band_y, col, opacity);
+    draw_aa_line(surf, cx - mx, cy, cx - mx * 0.7, cy + ry * 0.7, w * 0.8, band_y, col, opacity);
+    draw_aa_line(surf, cx + mx * 0.7, cy - ry * 0.7, cx + mx, cy, w * 0.8, band_y, col, opacity);
+    draw_aa_line(surf, cx + mx, cy, cx + mx * 0.7, cy + ry * 0.7, w * 0.8, band_y, col, opacity);
+}
+
+/// Crisp Session / Desktop chooser glyph (clean monitor with stand).
+pub fn draw_session_glyph_col(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    band_y: i32,
+    col: (u8, u8, u8),
+    opacity: u8,
+) {
     let t = (1.35 * scale).round().max(1.0) as i32;
     let rw = (18.0 * scale).round() as i32;
     let rh = (12.0 * scale).round() as i32;
     let rx = (cx - (rw as f32) * 0.5).round() as i32;
     let ry = (cy - 8.0 * scale).round() as i32 - band_y;
-    let col = (255, 255, 255);
     // Crisp rectangular monitor frame
     surf.blend_rect(rx, ry, rw, t, col, opacity);
     surf.blend_rect(rx, ry + rh - t, rw, t, col, opacity);
@@ -997,14 +1114,28 @@ pub fn draw_session_glyph(
     surf.blend_rect(cx.round() as i32 - base_w / 2, ry + rh + stem_h, base_w, t, col, opacity);
 }
 
+#[allow(dead_code)]
+pub fn draw_session_glyph(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    band_y: i32,
+    opacity: u8,
+) {
+    draw_session_glyph_col(surf, cx, cy, scale, band_y, (255, 255, 255), opacity);
+}
+
 /// Ethernet network glyph (exact 1:1 with `lockui.py::paint_network`).
-pub fn draw_network_glyph(
+#[allow(clippy::too_many_arguments)]
+pub fn draw_network_glyph_col(
     surf: &mut ShmSurface,
     cx: f32,
     cy: f32,
     scale: f32,
     net_up: bool,
     band_y: i32,
+    col: (u8, u8, u8),
     opacity: u8,
 ) {
     let t = scale.round().max(1.0) as i32;
@@ -1012,7 +1143,6 @@ pub fn draw_network_glyph(
     let rh = (12.0 * scale).round() as i32;
     let rx = (cx - 9.0 * scale).round() as i32;
     let ry = (cy - 8.0 * scale).round() as i32 - band_y;
-    let col = (255, 255, 255);
     surf.blend_rect(rx, ry, rw, t, col, opacity);
     surf.blend_rect(rx, ry + rh - t, rw, t, col, opacity);
     surf.blend_rect(rx, ry, t, rh, col, opacity);
@@ -1029,6 +1159,19 @@ pub fn draw_network_glyph(
         draw_aa_line(surf, qx - 3.0 * scale, qy - 3.0 * scale, qx + 3.0 * scale, qy + 3.0 * scale, w, band_y, col, opacity);
         draw_aa_line(surf, qx - 3.0 * scale, qy + 3.0 * scale, qx + 3.0 * scale, qy - 3.0 * scale, w, band_y, col, opacity);
     }
+}
+
+#[allow(dead_code)]
+pub fn draw_network_glyph(
+    surf: &mut ShmSurface,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    net_up: bool,
+    band_y: i32,
+    opacity: u8,
+) {
+    draw_network_glyph_col(surf, cx, cy, scale, net_up, band_y, (255, 255, 255), opacity);
 }
 
 /// Ensure PI is referenced cleanly if needed in unit tests.

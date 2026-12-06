@@ -22,6 +22,7 @@ use crate::ui::{ClockTab, ClockUi, UiEffect, DEFAULT_H, DEFAULT_W};
 use crate::winstate::SavedGeometry;
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult};
@@ -110,15 +111,19 @@ fn automation_gate(standalone: bool) -> Option<String> {
         return None;
     }
     if env::var_os("NFUA_CLOCK_READONLY").is_some_and(|v| !v.is_empty()) {
-        return Some("Read-only mode ($NFUA_CLOCK_READONLY): nothing is changed.".into());
+        return Some(
+            i18n::tr("Read-only mode ($NFUA_CLOCK_READONLY): nothing is changed.").to_owned(),
+        );
     }
     for (k, v) in env::vars_os() {
         if !v.is_empty() {
             if let Some(ks) = k.to_str() {
                 if ks.starts_with("CLAUDE") {
                     return Some(
-                        "Started from an automation session (agent-session variables): Clock only shows here."
-                            .into(),
+                        i18n::tr(
+                            "Started from an automation session (agent-session variables): Clock only shows here.",
+                        )
+                        .to_owned(),
                     );
                 }
             }
@@ -525,6 +530,7 @@ struct RunOpts {
 fn run_app(opts: RunOpts) -> i32 {
     let t0 = Instant::now();
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
     unsafe {
         libc::signal(libc::SIGTERM, on_sig as *const () as usize as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_sig as *const () as usize as libc::sighandler_t);
@@ -748,12 +754,14 @@ fn run_app(opts: RunOpts) -> i32 {
     let mut geom_dirty_since: Option<Instant> = None;
     let mut theme_sig = config::signature(&theme::theme_file());
     let mut fonts_sig = config::signature(&theme::fonts_file());
+    let mut locale_sig = config::signature(&i18n::locale_file());
     let mut settings_sig = config::signature(&Settings::path());
     let mut engine_sig = config::signature(&Engine::state_path());
-    // inotify replaces the 500 ms stat polling of theme / fonts / settings / state files.
+    // inotify replaces the 500 ms stat polling of theme / fonts / locale / settings / state files.
     let mut watcher = FileWatcher::new(&[
         theme::theme_file(),
         theme::fonts_file(),
+        i18n::locale_file(),
         Settings::path(),
         Engine::state_path(),
     ])
@@ -949,12 +957,12 @@ fn run_app(opts: RunOpts) -> i32 {
                         UiEffect::StateChanged | UiEffect::SettingChanged => {
                             need_save = true;
                         }
-                        UiEffect::StateChangedSilence(key_opt) => {
-                            if alerts.sound.is_playing() || alerts.has_active_notes() || dirty {
-                                alerts.silence(key_opt.as_ref());
-                                need_save = true;
-                                need_repaint = true;
-                            }
+                        UiEffect::StateChangedSilence(key_opt)
+                            if alerts.sound.is_playing() || alerts.has_active_notes() || dirty =>
+                        {
+                            alerts.silence(key_opt.as_ref());
+                            need_save = true;
+                            need_repaint = true;
                         }
                         _ => {}
                     }
@@ -1063,12 +1071,20 @@ fn run_app(opts: RunOpts) -> i32 {
             last_theme_check = Instant::now();
             let ts = config::signature(&theme::theme_file());
             let fsig = config::signature(&theme::fonts_file());
+            let lsig = config::signature(&i18n::locale_file());
             let ssig = config::signature(&Settings::path());
+            if lsig != locale_sig {
+                locale_sig = lsig;
+                i18n::reload_active_locale();
+                ui.gated_reason = automation_gate(opts.standalone);
+                need_repaint = true;
+            }
             if ts != theme_sig || fsig != fonts_sig || ssig != settings_sig {
                 theme_sig = ts;
                 fonts_sig = fsig;
                 settings_sig = ssig;
                 settings = Settings::load();
+                eng.publish(settings.logo_progress, now);
                 dnd.sync(&eng, &settings, now, gated.is_some());
                 let (nl, na, ns) = effective_light_mode(&settings);
                 if nl != light || na != accent_hex || ns != smoothing {
@@ -1651,10 +1667,12 @@ fn send_op_or_apply_offline(op: &Value, sock: &Path, standalone: bool) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--version")
         || args.first().map(String::as_str) == Some("-V")
@@ -1813,6 +1831,71 @@ mod tests {
     use super::*;
     use crate::ui::{FocusField, HitId};
     use nfua_common_rs::shm_surface::{XK_ESCAPE, XK_RETURN, XK_TAB};
+    use std::sync::{Mutex, MutexGuard};
+
+    static TEST_LOCALE_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) struct TestLocaleGuard {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for TestLocaleGuard {
+        fn drop(&mut self) {
+            let _ = i18n::set_active_locale("en");
+        }
+    }
+
+    pub(crate) fn test_locale_guard(locale: &str) -> TestLocaleGuard {
+        let g = TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = i18n::set_active_locale(locale);
+        TestLocaleGuard { _guard: g }
+    }
+
+    #[test]
+    fn test_i18n_uk_clock_ui_and_notifications() {
+        let _guard = test_locale_guard("uk");
+        assert_eq!(ClockTab::Timer.title(), "Таймер");
+        assert_eq!(ClockTab::Stopwatch.title(), "Секундомір");
+        assert_eq!(ClockTab::Focus.title(), "Фокус");
+        assert_eq!(ClockTab::Alarm.title(), "Будильник");
+        assert_eq!(engine::days_label(&[]), "Одноразово");
+        assert_eq!(engine::days_label(&[0, 1, 2, 3, 4]), "Будні");
+        assert_eq!(durations::human_display(300.0), "5 хв");
+        assert_eq!(durations::human_display(90.0), "1 хв 30 с");
+
+        let settings = Settings::default();
+        let mut eng = Engine::default();
+        let mut loader = IconLoader::new();
+        let mut ui = ClockUi::new(ClockTab::Alarm, 2.0, &mut loader, false, false, None);
+        let t0 = 1_800_000_000.0;
+        let _ = eng.add_timer(300, Some("Tea"), true, t0);
+        let _ = eng.add_alarm("07:00", None, vec![0, 2], true, t0);
+
+        let mut text = TextEngine::new(None).expect("libfreetype + libfontconfig");
+        let pal = Palette::for_mode(false, "#0078d7");
+        for tab in ClockTab::ALL {
+            ui.tab = tab;
+            let mut surf = ShmSurface::new_offscreen(1280, 1120);
+            ui.render(&mut surf, &mut text, &mut eng, &settings, &pal, t0);
+            ui.popup = crate::ui::Popup::About;
+            ui.render(&mut surf, &mut text, &mut eng, &settings, &pal, t0);
+            ui.popup = crate::ui::Popup::None;
+        }
+        assert!(ui.window_title(&eng, t0).contains("Годинник"));
+
+        let ev = crate::engine::DueEvent::Focus {
+            phase_name: "Focus".into(),
+            next_name: "Short break".into(),
+            at: t0,
+            missed: false,
+            waiting: true,
+        };
+        let (sum, body, acts, _, _) = alerts::build_event_notification(&ev, &settings);
+        assert!(sum.contains("Фокус"));
+        assert!(body.contains("Коротка перерва"));
+        assert_eq!(acts[0].1, "Зупинити");
+        assert_eq!(acts.last().unwrap().1, "Відкрити");
+    }
 
     #[test]
     fn test_cli_op_parsing() {
@@ -1949,7 +2032,7 @@ mod tests {
         // 4. Persistence roundtrip
         let map = eng.to_map();
         let mut eng2 = Engine::default();
-        eng2.from_map(&map);
+        eng2.load_map(&map);
         assert_eq!(eng2.alarms.len(), 2);
         assert_eq!(eng2.alarms[0].id, orig_id);
         assert_eq!(eng2.alarms[0].time, "06:15");

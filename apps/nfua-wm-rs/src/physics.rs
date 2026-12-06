@@ -22,9 +22,9 @@ pub enum PhysicsMode {
     /// Instant placement, no animation at all (the default).
     #[default]
     Off,
-    /// Crisp springs: critically damped, no wobble, ~180 ms to settle visually.
+    /// Crisp springs: (just under) critically damped, no wobble, a visible ~240 ms glide.
     Springs,
-    /// Elastic: lightly underdamped, a small overshoot and momentum carry.
+    /// Elastic: underdamped, a lively ~6 % overshoot (~320 ms) and momentum carry with edge bounce.
     Elastic,
 }
 
@@ -65,10 +65,11 @@ pub struct SpringParams {
 }
 
 impl SpringParams {
-    /// Critically damped, fast: no overshoot.
-    pub const CRISP: Self = Self { omega: 26.0, zeta: 1.0 };
-    /// Lightly underdamped: about 4 % overshoot, then still.
-    pub const ELASTIC: Self = Self { omega: 22.0, zeta: 0.72 };
+    /// Just under critical damping: a silky glide whose overshoot (~2e-7 of the travel) never
+    /// reaches a pixel, so it reads as no wobble at all.
+    pub const CRISP: Self = Self { omega: 18.0, zeta: 0.98 };
+    /// Underdamped: about 6 % overshoot, one soft bounce, then still.
+    pub const ELASTIC: Self = Self { omega: 16.5, zeta: 0.66 };
     /// The open pop-in (scale and fade), ~150 ms.
     pub const APPEAR: Self = Self { omega: 34.0, zeta: 1.0 };
 
@@ -92,6 +93,12 @@ pub const MAX_SPEED: f64 = 12_000.0;
 pub const MAX_STEP: Duration = Duration::from_millis(250);
 /// Frame pace while something moves (160 Hz).
 pub const FRAME: Duration = Duration::from_micros(6_250);
+/// Hard safety ceiling on a single animated motion so a misbehaving target/bound pair can never spin forever.
+pub const MAX_GLIDE_DURATION: Duration = Duration::from_secs(4);
+
+fn sanitize_finite(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
 
 /// One damped axis.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -109,12 +116,17 @@ impl Spring1D {
     /// Advance by `dt` seconds with the exact solution of `y'' + 2 zeta omega y' + omega^2 y = 0`,
     /// `y = x - target`. Unconditionally stable: the displacement can only shrink in energy.
     pub fn step(&mut self, p: SpringParams, dt: f64) {
-        if !(dt > 0.0) || !dt.is_finite() {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        if !self.x.is_finite() || !self.target.is_finite() {
+            self.target = sanitize_finite(self.target);
+            self.settle();
             return;
         }
         let (w, z) = (p.omega.max(1e-3), p.zeta.max(0.0));
         let y0 = self.x - self.target;
-        let v0 = self.v.clamp(-MAX_SPEED, MAX_SPEED);
+        let v0 = sanitize_finite(self.v).clamp(-MAX_SPEED, MAX_SPEED);
         let (y, v) = if (z - 1.0).abs() < 1e-6 {
             let e = (-w * dt).exp();
             let b = v0 + w * y0;
@@ -134,8 +146,12 @@ impl Spring1D {
             let (e1, e2) = ((r1 * dt).exp(), (r2 * dt).exp());
             (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
         };
+        if !y.is_finite() || !v.is_finite() {
+            self.settle();
+            return;
+        }
         self.x = self.target + y;
-        self.v = v.clamp(-MAX_SPEED, MAX_SPEED);
+        self.v = sanitize_finite(v).clamp(-MAX_SPEED, MAX_SPEED);
     }
 
     /// Close enough and slow enough to stop.
@@ -231,18 +247,22 @@ impl RectSpring {
 pub const BOUNCE_RESTITUTION: f64 = 0.35;
 
 /// Keep an axis that was inside its range before the step (`was`) inside its range now (`now`): it
-/// bounces back softly instead of passing it.
-fn bounce(a: &mut Spring1D, before: f64, was: (f64, f64), now: (f64, f64)) {
+/// bounces back softly instead of passing it. Never bounces against a wall that separates the body
+/// from its steady-state target (`target_range`).
+fn bounce(a: &mut Spring1D, before: f64, was: (f64, f64), now: (f64, f64), target_range: (f64, f64)) {
     let (lo, hi) = now;
+    if !a.target.is_finite() || a.target < target_range.0 || a.target > target_range.1 {
+        return; // target is outside bounds: bouncing would trap and spin the window forever
+    }
     if lo > hi || was.0 > was.1 || before < was.0 - 0.5 || before > was.1 + 0.5 {
         return; // started outside (or no room): never pulled in with a jump
     }
     if a.x < lo {
         a.x = lo;
-        a.v = a.v.abs() * BOUNCE_RESTITUTION;
+        a.v = sanitize_finite(a.v).abs() * BOUNCE_RESTITUTION;
     } else if a.x > hi {
         a.x = hi;
-        a.v = -a.v.abs() * BOUNCE_RESTITUTION;
+        a.v = -sanitize_finite(a.v).abs() * BOUNCE_RESTITUTION;
     }
 }
 
@@ -255,6 +275,8 @@ pub struct Body {
     pub appear: Option<Spring1D>,
     /// The workarea the frame stays inside once it is in it (soft edge bounce).
     pub bounds: Option<Rect>,
+    /// When this motion started, used to enforce [`MAX_GLIDE_DURATION`].
+    pub started_at: Instant,
 }
 
 impl Body {
@@ -265,12 +287,13 @@ impl Body {
             let (bx, by, bw, bh) = (f64::from(b.x), f64::from(b.y), f64::from(b.w), f64::from(b.h));
             // Sizes first (never larger than the workarea), then the edges: a frame that grows and
             // moves at once is held at the edge it would pass, it grows away from it.
-            bounce(&mut self.rect.size.x, before.size.x.x, (1.0, bw), (1.0, bw));
-            bounce(&mut self.rect.size.y, before.size.y.x, (1.0, bh), (1.0, bh));
+            bounce(&mut self.rect.size.x, before.size.x.x, (1.0, bw), (1.0, bw), (1.0, bw));
+            bounce(&mut self.rect.size.y, before.size.y.x, (1.0, bh), (1.0, bh), (1.0, bh));
             let (w0, h0) = (before.size.x.x, before.size.y.x);
             let (w, h) = (self.rect.size.x.x, self.rect.size.y.x);
-            bounce(&mut self.rect.pos.x, before.pos.x.x, (bx, bx + bw - w0), (bx, bx + bw - w));
-            bounce(&mut self.rect.pos.y, before.pos.y.x, (by, by + bh - h0), (by, by + bh - h));
+            let (tw, th) = (self.rect.size.x.target, self.rect.size.y.target);
+            bounce(&mut self.rect.pos.x, before.pos.x.x, (bx, bx + bw - w0), (bx, bx + bw - w), (bx, bx + bw - tw));
+            bounce(&mut self.rect.pos.y, before.pos.y.x, (by, by + bh - h0), (by, by + bh - h), (by, by + bh - th));
         }
         if let Some(a) = self.appear.as_mut() {
             a.step(SpringParams::APPEAR, dt);
@@ -410,6 +433,10 @@ impl PhysicsWorld {
         if !self.enabled() {
             return false;
         }
+        let clamp_vel = |(vx, vy): (f64, f64)| {
+            (sanitize_finite(vx).clamp(-MAX_SPEED, MAX_SPEED), sanitize_finite(vy).clamp(-MAX_SPEED, MAX_SPEED))
+        };
+        let velocity = velocity.map(clamp_vel);
         if let Some(b) = self.body_mut(id) {
             b.rect.retarget(to);
             if let Some((vx, vy)) = velocity {
@@ -423,11 +450,11 @@ impl PhysicsWorld {
         }
         let mut rect = RectSpring::new(from, to);
         if let Some((vx, vy)) = velocity {
-            rect.pos.x.v = vx.clamp(-MAX_SPEED, MAX_SPEED);
-            rect.pos.y.v = vy.clamp(-MAX_SPEED, MAX_SPEED);
+            rect.pos.x.v = vx;
+            rect.pos.y.v = vy;
         }
         self.wake(now);
-        self.bodies.push(Body { id, rect, appear: None, bounds: None });
+        self.bodies.push(Body { id, rect, appear: None, bounds: None, started_at: now });
         true
     }
 
@@ -442,7 +469,13 @@ impl PhysicsWorld {
             return true;
         }
         self.wake(now);
-        self.bodies.push(Body { id, rect: RectSpring::new(at, at), appear: Some(spring), bounds: None });
+        self.bodies.push(Body {
+            id,
+            rect: RectSpring::new(at, at),
+            appear: Some(spring),
+            bounds: None,
+            started_at: now,
+        });
         true
     }
 
@@ -450,6 +483,13 @@ impl PhysicsWorld {
     pub fn set_bounds(&mut self, id: u32, area: Option<Rect>) {
         if let Some(b) = self.body_mut(id) {
             b.bounds = area;
+        }
+    }
+
+    /// Drop edge-bounce bounds on all active bodies (for example when monitor layout changes).
+    pub fn clear_bounds(&mut self) {
+        for b in &mut self.bodies {
+            b.bounds = None;
         }
     }
 
@@ -497,12 +537,20 @@ impl PhysicsWorld {
             self.last = None;
             return;
         };
-        let dt = self.last.map_or(Duration::ZERO, |t| now.saturating_duration_since(t)).min(MAX_STEP);
-        self.last = Some(now);
+        let prev = self.last;
+        let dt = prev.map_or(Duration::ZERO, |t| now.saturating_duration_since(t)).min(MAX_STEP);
+        let frame = self.frame();
+        // Phase-lock the cadence grid when waking at/after the due tick without advancing into the future
+        // if stepped early by high-rate tests.
+        self.last = Some(match prev {
+            Some(p_at) if p_at + frame <= now => (p_at + frame).max(now - frame),
+            _ => now,
+        });
         let dt = dt.as_secs_f64();
         for b in &mut self.bodies {
             b.step(p, dt);
-            if b.at_rest() {
+            let expired = now.saturating_duration_since(b.started_at) >= MAX_GLIDE_DURATION;
+            if expired || b.at_rest() {
                 b.settle();
                 settled.push(b.id);
             }
@@ -537,11 +585,20 @@ const SAMPLES: usize = 64;
 pub struct DragVelocity {
     samples: [(f64, f64, Option<Instant>); SAMPLES],
     next: usize,
+    x11_anchor: Option<(u32, Instant)>,
+    last_at: Option<Instant>,
+    release_at: Option<Instant>,
 }
 
 impl Default for DragVelocity {
     fn default() -> Self {
-        Self { samples: [(0.0, 0.0, None); SAMPLES], next: 0 }
+        Self {
+            samples: [(0.0, 0.0, None); SAMPLES],
+            next: 0,
+            x11_anchor: None,
+            last_at: None,
+            release_at: None,
+        }
     }
 }
 
@@ -550,9 +607,59 @@ impl DragVelocity {
         *self = Self::default();
     }
 
+    pub fn used_x11(&self) -> bool {
+        self.x11_anchor.is_some()
+    }
+
     pub fn push(&mut self, x: i32, y: i32, at: Instant) {
         self.samples[self.next] = (f64::from(x), f64::from(y), Some(at));
         self.next = (self.next + 1) % SAMPLES;
+        self.last_at = Some(match self.last_at {
+            Some(prev) => prev.max(at),
+            None => at,
+        });
+    }
+
+    fn resolve_x11(&mut self, time_ms: u32, wall_now: Instant) -> Instant {
+        if time_ms == 0 {
+            return wall_now;
+        }
+        if let Some((t0, w0)) = self.x11_anchor {
+            let delta = time_ms.wrapping_sub(t0);
+            if delta <= 60_000 {
+                return w0 + Duration::from_millis(u64::from(delta));
+            }
+        }
+        self.x11_anchor = Some((time_ms, wall_now));
+        wall_now
+    }
+
+    /// Record a pointer sample using the X11 server event timestamp (preserving burst spacing
+    /// even when multiple `MotionNotify` events drain together).
+    pub fn push_x11(&mut self, x: i32, y: i32, time_ms: u32, wall_now: Instant) {
+        let mut at = self.resolve_x11(time_ms, wall_now);
+        if let Some(prev) = self.last_at {
+            if at <= prev {
+                at = if wall_now > prev { wall_now } else { prev + Duration::from_micros(250) };
+            }
+        }
+        self.push(x, y, at);
+    }
+
+    /// Map a `ButtonRelease` X11 server timestamp onto the same timebase for stillness checks.
+    pub fn note_release_x11(&mut self, time_ms: u32, wall_now: Instant) {
+        let mapped = self.resolve_x11(time_ms, wall_now);
+        self.release_at = Some(mapped);
+    }
+
+    /// Velocity evaluated at the recorded X11 release timestamp (or `wall_now` if none).
+    pub fn release_velocity(&self, wall_now: Instant) -> (f64, f64) {
+        let at = match (self.release_at, self.last_at) {
+            (Some(r), Some(l)) if r < l && self.x11_anchor.is_some() => l,
+            (Some(r), _) => r,
+            (None, _) => wall_now,
+        };
+        self.velocity(at)
     }
 
     /// Least-squares speed (px/s) over the samples of the last [`THROW_WINDOW`] before `now`, at most
@@ -595,15 +702,37 @@ impl DragVelocity {
 /// Where a window thrown from `outer` at `velocity` comes to rest: carried `v * GLIDE_TAU` px by
 /// friction, then kept fully inside `area` (or with its top left corner in it when it is larger).
 pub fn glide_target(outer: Rect, velocity: (f64, f64), area: Rect) -> Rect {
-    let carry = |v: f64| (v.clamp(-MAX_THROW, MAX_THROW) * GLIDE_TAU).round() as i32;
+    let carry = |v: f64| {
+        let v = if v.is_finite() { v.clamp(-MAX_THROW, MAX_THROW) } else { 0.0 };
+        (v * GLIDE_TAU).round() as i32
+    };
     let (x, y) = (outer.x + carry(velocity.0), outer.y + carry(velocity.1));
     let fit = |p: i32, size: i32, lo: i32, len: i32| p.min(lo + len - size).max(lo);
     Rect { x: fit(x, outer.w, area.x, area.w), y: fit(y, outer.h, area.y, area.h), ..outer }
 }
 
+/// Free drag-release momentum: where a window flicked from `outer` at `velocity` comes to rest and
+/// the speed it starts with, or `None` when there is no glide (too slow to count, or a mode with no
+/// release momentum).
+///
+/// Only `elastic` carries a released window: the full [`GLIDE_TAU`] distance at the release speed,
+/// bouncing softly off the workarea edges. `springs` and `off` leave a dropped window exactly where
+/// the pointer let go of it: no carry and no pull back inside the workarea, so a window can be slid
+/// partly off-screen or placed precisely. Snap, tile, maximize and restore still glide on springs.
+pub fn flick(mode: PhysicsMode, outer: Rect, velocity: (f64, f64), area: Rect) -> Option<(Rect, (f64, f64))> {
+    if !is_throw(velocity) {
+        return None;
+    }
+    match mode {
+        PhysicsMode::Off | PhysicsMode::Springs => None,
+        PhysicsMode::Elastic => Some((glide_target(outer, velocity, area), velocity)),
+    }
+}
+
 /// True when a release speed is worth a glide.
 pub fn is_throw(velocity: (f64, f64)) -> bool {
-    velocity.0.hypot(velocity.1) >= MIN_THROW
+    let speed = velocity.0.hypot(velocity.1);
+    speed.is_finite() && speed >= MIN_THROW
 }
 
 #[cfg(test)]
@@ -643,10 +772,10 @@ mod tests {
         }
         assert!(PhysicsMode::Off.params().is_none());
         let crisp = PhysicsMode::Springs.params().unwrap();
-        assert!((crisp.zeta - 1.0).abs() < 1e-9 && (crisp.omega - 26.0).abs() < 1e-9);
+        assert!((crisp.zeta - 0.98).abs() < 1e-9 && (crisp.omega - 18.0).abs() < 1e-9);
         let el = PhysicsMode::Elastic.params().unwrap();
-        assert!((el.zeta - 0.72).abs() < 1e-9 && (el.omega - 22.0).abs() < 1e-9);
-        assert!((crisp.stiffness() - 676.0).abs() < 1e-9 && (crisp.damping() - 52.0).abs() < 1e-9);
+        assert!((el.zeta - 0.66).abs() < 1e-9 && (el.omega - 16.5).abs() < 1e-9);
+        assert!((crisp.stiffness() - 324.0).abs() < 1e-9 && (crisp.damping() - 35.28).abs() < 1e-9);
     }
 
     #[test]
@@ -710,8 +839,10 @@ mod tests {
             w.step(t0 + Duration::from_millis(250), &mut settled);
             let r = w.current(1).unwrap_or(rect(3000, 0, 10, 10));
             assert!(r.x > 0 && r.x <= 3200, "after one 250 ms stall: {r:?}");
-            w.step(t0 + Duration::from_secs(30), &mut settled);
-            w.step(t0 + Duration::from_secs(31), &mut settled);
+            // Each later step covers at most MAX_STEP: four of them (1 s of motion) settle any mode.
+            for s in [30, 31, 32] {
+                w.step(t0 + Duration::from_secs(s), &mut settled);
+            }
             assert!(!w.is_active() && settled == [1]);
         }
     }
@@ -734,10 +865,14 @@ mod tests {
                 assert!(b.x >= a.x && b.y <= a.y && b.right() >= a.right() && b.bottom() >= a.bottom(), "{a:?} -> {b:?}");
                 assert!(b.x <= to.x && b.y >= to.y && b.right() <= to.right() && b.bottom() <= to.bottom(), "overshoot {b:?}");
             }
-            // Visually settled (within 2 px) in about 180-250 ms.
+            // A glide the eye can follow, yet done fast: most of the way in ~240 ms, within 24 px of
+            // a 1620 px travel in well under 400 ms.
             let frame = Duration::from_secs_f64(1.0 / hz);
-            let close = shown.iter().position(|r| (r.x - to.x).abs() <= 24 && (r.w - to.w).abs() <= 24).unwrap();
-            assert!(frame * (close as u32 + 1) <= Duration::from_millis(260), "{hz} Hz: {close} frames");
+            let at = |px: i32| shown.iter().position(|r| (r.x - to.x).abs() <= px && (r.w - to.w).abs() <= px).unwrap();
+            let t = |n: usize| frame * (n as u32 + 1);
+            assert!(t(at(1620 / 10)) >= Duration::from_millis(120), "{hz} Hz: visible, not a jump");
+            assert!(t(at(1620 / 10)) <= Duration::from_millis(260), "{hz} Hz: 90 % in ~240 ms");
+            assert!(t(at(24)) <= Duration::from_millis(380), "{hz} Hz: {} frames", at(24));
         }
     }
 
@@ -750,8 +885,8 @@ mod tests {
         let (shown, _) = run(&mut w, t0, 160.0, Duration::from_secs(3));
         let peak = shown.iter().map(|r| r.x).max().unwrap();
         let overshoot = peak - to.x;
-        // zeta 0.72: exp(-pi zeta / sqrt(1 - zeta^2)) = 3.8 % of the travel.
-        assert!((20..=60).contains(&overshoot), "overshoot {overshoot} px");
+        // zeta 0.66: exp(-pi zeta / sqrt(1 - zeta^2)) = 6.3 % of the travel.
+        assert!((45..=85).contains(&overshoot), "overshoot {overshoot} px");
         assert!(!w.is_active());
         let mut settled = Vec::new();
         let mut w2 = PhysicsWorld::new(PhysicsMode::Elastic);
@@ -885,6 +1020,30 @@ mod tests {
     }
 
     #[test]
+    fn only_elastic_flicks_springs_drops_a_window_where_it_is_released() {
+        let area = rect(0, 0, 3840, 2088);
+        let start = rect(1000, 600, 800, 600);
+        // Off and springs never carry a released window, however hard it is thrown.
+        for v in [(4000.0, -2000.0), (-MAX_THROW, MAX_THROW), (MAX_SPEED, 0.0), (900.0, 300.0), (100.0, 0.0)] {
+            assert_eq!(flick(PhysicsMode::Off, start, v, area), None, "{v:?}");
+            assert_eq!(flick(PhysicsMode::Springs, start, v, area), None, "{v:?}");
+        }
+        // Springs never yanks a window slid partly off-screen back inside the workarea either.
+        for partly_off in [rect(-400, 600, 800, 600), rect(3400, 1800, 800, 600), rect(1000, -200, 800, 600)] {
+            for v in [(4000.0, 0.0), (-4000.0, 0.0), (0.0, 3000.0), (0.0, 0.0)] {
+                assert_eq!(flick(PhysicsMode::Springs, partly_off, v, area), None, "{partly_off:?} {v:?}");
+            }
+        }
+        // Elastic keeps its playful carry at full speed...
+        assert_eq!(flick(PhysicsMode::Elastic, start, (100.0, 0.0), area), None, "too slow");
+        let (el, ev) = flick(PhysicsMode::Elastic, start, (4000.0, -2000.0), area).unwrap();
+        assert_eq!((el.x, el.y, ev), (1360, 420, (4000.0, -2000.0)));
+        // ...and its workarea edge: a hard throw toward the right edge comes to rest inside it.
+        let (edge, _) = flick(PhysicsMode::Elastic, rect(2900, 1400, 900, 600), (MAX_THROW, MAX_THROW), area).unwrap();
+        assert!(edge.x >= area.x && edge.right() <= area.right() && edge.y >= area.y && edge.bottom() <= area.bottom());
+    }
+
+    #[test]
     fn an_elastic_snap_that_grows_and_moves_never_passes_the_workarea_edge() {
         let area = rect(0, 0, 3840, 2080);
         for (from, to) in [
@@ -992,5 +1151,79 @@ mod tests {
         assert_eq!(w.bodies.capacity(), cap);
         assert_eq!(settled.len(), 32);
         assert!(settled.capacity() == 64);
+    }
+
+    #[test]
+    fn bounce_with_target_outside_bounds_never_spins_and_max_duration_settles() {
+        let mut w = PhysicsWorld::new(PhysicsMode::Elastic);
+        let t0 = Instant::now();
+        // Window lives inside `bounds`, while its target sits outside (e.g. stale bounds on restore
+        // or monitor switch): it must converge monotonically to `to` rather than bouncing forever.
+        let bounds = rect(0, 0, 1920, 1080);
+        let from = rect(1100, 100, 800, 600);
+        let to = rect(2200, 100, 800, 600);
+        w.animate(1, from, to, Some((1500.0, 0.0)), t0);
+        w.set_bounds(1, Some(bounds));
+        let (shown, end) = run(&mut w, t0, 160.0, Duration::from_secs(3));
+        assert!(!w.is_active(), "target outside bounds must settle cleanly, got {:?}", shown.last());
+        assert!(end - t0 < Duration::from_secs(2));
+        // Clear bounds works cleanly too.
+        w.animate(2, from, to, None, t0);
+        w.set_bounds(2, Some(bounds));
+        w.clear_bounds();
+        assert_eq!(w.body(2).unwrap().bounds, None);
+
+        // Even if a body somehow never met `at_rest` (e.g. oscillating near boundary), MAX_GLIDE_DURATION
+        // settles it unconditionally.
+        let mut s_world = PhysicsWorld::new(PhysicsMode::Springs);
+        let s0 = Instant::now();
+        s_world.animate(9, rect(0, 0, 100, 100), rect(2000, 0, 100, 100), None, s0);
+        let mut settled = Vec::new();
+        // Force a tiny non-rest perturbation and step at the max-duration boundary.
+        s_world.body_mut(9).unwrap().rect.pos.x.x = 1000.0;
+        s_world.step(s0 + MAX_GLIDE_DURATION, &mut settled);
+        assert_eq!(settled, [9]);
+        assert!(!s_world.is_active());
+    }
+
+    #[test]
+    fn nan_velocity_sanitized_to_zero_and_cadence_locks_to_160_hz() {
+        let mut s = Spring1D { x: 10.0, v: f64::NAN, target: 100.0 };
+        s.step(SpringParams::ELASTIC, 0.00625);
+        assert!(s.x.is_finite() && s.v.is_finite());
+
+        let mut w = PhysicsWorld::new(PhysicsMode::Elastic);
+        let t0 = Instant::now();
+        assert!(w.animate(1, rect(0, 0, 400, 300), rect(500, 0, 400, 300), Some((f64::NAN, f64::INFINITY)), t0));
+        let b = w.body(1).unwrap();
+        assert_eq!((b.rect.pos.x.v, b.rect.pos.y.v), (0.0, 0.0));
+        // Retarget branch with NaN/inf velocity is also sanitized.
+        assert!(w.animate(1, rect(0, 0, 400, 300), rect(700, 0, 400, 300), Some((f64::NEG_INFINITY, f64::NAN)), t0));
+        let b = w.body(1).unwrap();
+        assert_eq!((b.rect.pos.x.v, b.rect.pos.y.v), (0.0, 0.0));
+        assert!(!is_throw((f64::NAN, 5000.0)));
+        assert_eq!(glide_target(rect(100, 100, 400, 300), (f64::NAN, f64::INFINITY), rect(0, 0, 1920, 1080)), rect(100, 100, 400, 300));
+
+        // 160 Hz cadence lock: slight 150 us timer wakeup jitter does NOT accumulate phase drift.
+        let mut locked = PhysicsWorld::new(PhysicsMode::Springs);
+        locked.set_refresh_hz(160.0);
+        let f = locked.frame();
+        assert_eq!(f, Duration::from_micros(6_250));
+        locked.animate(1, rect(0, 0, 400, 300), rect(1600, 0, 400, 300), None, t0);
+        let mut settled = Vec::new();
+        locked.step(t0 + f + Duration::from_micros(150), &mut settled);
+        assert_eq!(locked.next_frame(), Some(t0 + f * 2));
+
+        // X11-timestamped burst velocity survives coalescing and 45ms stillness check.
+        let mut dv = DragVelocity::default();
+        dv.push_x11(100, 100, 5000, t0);
+        dv.push_x11(120, 100, 5005, t0);
+        dv.push_x11(140, 100, 5010, t0);
+        dv.note_release_x11(5012, t0);
+        let (vx, vy) = dv.release_velocity(t0);
+        assert!((vx - 4000.0).abs() < 50.0 && vy.abs() < 1e-6, "vx={vx} vy={vy}");
+        // Still for 60 ms on X11 clock before release -> zero throw.
+        dv.note_release_x11(5080, t0);
+        assert_eq!(dv.release_velocity(t0), (0.0, 0.0));
     }
 }

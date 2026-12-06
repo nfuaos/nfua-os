@@ -18,25 +18,41 @@ use std::sync::Mutex;
 const PROMPT_SECRET: c_int = 1;
 const MESSAGE_ERROR: c_int = 1;
 
+const SECRET_MAX_CHARS: usize = 512;
+const SECRET_BUF_CAP: usize = SECRET_MAX_CHARS * 4 + 1;
+
 /// Secure UTF-8 password buffer that tracks per-character byte lengths for `Backspace`
-/// and wipes every byte via `ptr::write_volatile` on wipe / drop.
-#[derive(Default)]
+/// and wipes every byte via `write_volatile` on wipe / drop.
+/// Pre-allocates `512 * 4 + 1` bytes so typing or temporary NUL termination never reallocates
+/// and never leaves unwiped heap copies behind.
 pub struct SecretBuf {
     bytes: Vec<u8>,
     char_lens: Vec<usize>,
 }
 
+impl Default for SecretBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SecretBuf {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            bytes: Vec::with_capacity(SECRET_BUF_CAP),
+            char_lens: Vec::with_capacity(SECRET_MAX_CHARS),
+        }
     }
 
     pub fn push_char(&mut self, ch: char) {
-        if self.char_lens.len() >= 512 {
+        if self.char_lens.len() >= SECRET_MAX_CHARS {
             return;
         }
         let mut tmp = [0u8; 4];
         let s = ch.encode_utf8(&mut tmp);
+        if self.bytes.len() + s.len() + 1 > self.bytes.capacity() {
+            return;
+        }
         self.bytes.extend_from_slice(s.as_bytes());
         self.char_lens.push(s.len());
     }
@@ -996,6 +1012,8 @@ pub struct MockBackend {
     expecting_username: bool,
     pending_events: VecDeque<LdmEvent>,
     pub valid_password: String,
+    #[cfg(test)]
+    pub autologin_started: bool,
 }
 
 impl MockBackend {
@@ -1041,7 +1059,14 @@ impl MockBackend {
             expecting_username: false,
             pending_events: VecDeque::new(),
             valid_password: "nfua".to_string(),
+            #[cfg(test)]
+            autologin_started: false,
         }
+    }
+
+    #[cfg(test)]
+    pub fn push_test_event(&mut self, ev: LdmEvent) {
+        self.pending_events.push_back(ev);
     }
 }
 
@@ -1120,6 +1145,10 @@ impl GreeterBackend for MockBackend {
     }
 
     fn authenticate_autologin(&mut self) -> Result<(), LdmError> {
+        #[cfg(test)]
+        {
+            self.autologin_started = true;
+        }
         Ok(())
     }
 

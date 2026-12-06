@@ -11,6 +11,7 @@ use nfua_common_rs::ipc::{self, AskResult};
 use nfua_common_rs::shm_surface::PhysicalKeys;
 use serde_json::{json, Value};
 use x11rb::connection::Connection;
+use x11rb::wrapper::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ConnectionExt, CreateWindowAux, EventMask, GrabMode, GrabStatus, ImageFormat,
     MapState, WindowClass,
@@ -473,6 +474,72 @@ fn test_cad_full_live_x11_grabs_raw_mode_xtest_pick_and_hidden_games() {
         ipc::ask(&env.sock(), "QUIT", Duration::from_secs(2)),
         AskResult::Reply("OK".into())
     );
+    if let Some(mut d) = env.daemon.take() {
+        let _ = d.wait();
+    }
+
+    // 4. Without NFUA_CAD_TEST=1 (even with NFUA_COMMON_RESTART_TEST=1): test IPC commands are
+    // rejected AND a foreign fullscreen override-redirect window causes SHOW to refuse!
+    let child3 = env
+        .cmd()
+        .env_remove("NFUA_CAD_TEST")
+        .env("NFUA_COMMON_RESTART_TEST", "1")
+        .arg("--daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn non-test daemon");
+    env.daemon = Some(child3);
+    env.wait_ready();
+
+    assert_eq!(
+        ipc::ask(&env.sock(), "TEST_STATE {\"rows\":[]}", Duration::from_secs(2)),
+        AskResult::Reply("ERR unknown command".into())
+    );
+    assert_eq!(
+        ipc::ask(&env.sock(), "KEY force:0", Duration::from_secs(2)),
+        AskResult::Reply("ERR unknown command".into())
+    );
+    assert_eq!(
+        ipc::ask(&env.sock(), "SHOT /tmp/should-not-write.png", Duration::from_secs(2)),
+        AskResult::Reply("ERR unknown command".into())
+    );
+
+    let (c_ov, s_ov) = RustConnection::connect(Some(&env.display)).expect("connect x11");
+    let root_ov = c_ov.setup().roots[s_ov].root;
+    let scr_ov = &c_ov.setup().roots[s_ov];
+    let curtain = c_ov.generate_id().expect("wid");
+    c_ov.create_window(
+        scr_ov.root_depth,
+        curtain,
+        root_ov,
+        0,
+        0,
+        scr_ov.width_in_pixels,
+        scr_ov.height_in_pixels,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new()
+            .override_redirect(1)
+            .event_mask(EventMask::EXPOSURE),
+    )
+    .expect("create curtain");
+    c_ov.map_window(curtain).expect("map curtain");
+    c_ov.sync().expect("sync curtain");
+
+    assert_eq!(
+        ipc::ask(&env.sock(), "SHOW cli", Duration::from_secs(2)),
+        AskResult::Reply("REFUSED locked".into())
+    );
+    let _ = c_ov.destroy_window(curtain);
+    let _ = c_ov.sync();
+
+    assert_eq!(
+        ipc::ask(&env.sock(), "QUIT", Duration::from_secs(2)),
+        AskResult::Reply("OK".into())
+    );
 }
 
 #[test]
@@ -577,6 +644,72 @@ fn test_cad_lock_refusal_late_show_and_claude_dryrun_gate() {
     assert!(out.status.success());
     assert!(shot_path.exists());
     assert!(fs::metadata(&shot_path).expect("meta").len() > 10_000);
+
+    assert_eq!(
+        ipc::ask(&env.sock(), "QUIT", Duration::from_secs(2)),
+        AskResult::Reply("OK".into())
+    );
+    if let Some(mut d) = env.daemon.take() {
+        let _ = d.wait();
+    }
+
+    // 4. Without NFUA_CAD_TEST=1 (even with NFUA_COMMON_RESTART_TEST=1): test IPC commands are
+    // rejected AND a foreign fullscreen override-redirect window causes SHOW to refuse!
+    let child3 = env
+        .cmd()
+        .env_remove("NFUA_CAD_TEST")
+        .env("NFUA_COMMON_RESTART_TEST", "1")
+        .arg("--daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn non-test daemon");
+    env.daemon = Some(child3);
+    env.wait_ready();
+
+    assert_eq!(
+        ipc::ask(&env.sock(), "TEST_STATE {\"rows\":[]}", Duration::from_secs(2)),
+        AskResult::Reply("ERR unknown command".into())
+    );
+    assert_eq!(
+        ipc::ask(&env.sock(), "KEY force:0", Duration::from_secs(2)),
+        AskResult::Reply("ERR unknown command".into())
+    );
+    assert_eq!(
+        ipc::ask(&env.sock(), "SHOT /tmp/should-not-write.png", Duration::from_secs(2)),
+        AskResult::Reply("ERR unknown command".into())
+    );
+
+    let (c_ov, s_ov) = RustConnection::connect(Some(&env.display)).expect("connect x11");
+    let root_ov = c_ov.setup().roots[s_ov].root;
+    let scr_ov = &c_ov.setup().roots[s_ov];
+    let curtain = c_ov.generate_id().expect("wid");
+    c_ov.create_window(
+        scr_ov.root_depth,
+        curtain,
+        root_ov,
+        0,
+        0,
+        scr_ov.width_in_pixels,
+        scr_ov.height_in_pixels,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new()
+            .override_redirect(1)
+            .event_mask(EventMask::EXPOSURE),
+    )
+    .expect("create curtain");
+    c_ov.map_window(curtain).expect("map curtain");
+    c_ov.sync().expect("sync curtain");
+
+    assert_eq!(
+        ipc::ask(&env.sock(), "SHOW cli", Duration::from_secs(2)),
+        AskResult::Reply("REFUSED locked".into())
+    );
+    let _ = c_ov.destroy_window(curtain);
+    let _ = c_ov.sync();
 
     assert_eq!(
         ipc::ask(&env.sock(), "QUIT", Duration::from_secs(2)),
@@ -908,6 +1041,72 @@ fn test_cad_standalone_interactive_stays_open_navigates_and_exits_on_escape() {
     assert!(fs::metadata(&shot_path).expect("meta").len() > 10_000);
 
     // Daemon still alive & clean shutdown
+    assert_eq!(
+        ipc::ask(&env.sock(), "QUIT", Duration::from_secs(2)),
+        AskResult::Reply("OK".into())
+    );
+    if let Some(mut d) = env.daemon.take() {
+        let _ = d.wait();
+    }
+
+    // 4. Without NFUA_CAD_TEST=1 (even with NFUA_COMMON_RESTART_TEST=1): test IPC commands are
+    // rejected AND a foreign fullscreen override-redirect window causes SHOW to refuse!
+    let child3 = env
+        .cmd()
+        .env_remove("NFUA_CAD_TEST")
+        .env("NFUA_COMMON_RESTART_TEST", "1")
+        .arg("--daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn non-test daemon");
+    env.daemon = Some(child3);
+    env.wait_ready();
+
+    assert_eq!(
+        ipc::ask(&env.sock(), "TEST_STATE {\"rows\":[]}", Duration::from_secs(2)),
+        AskResult::Reply("ERR unknown command".into())
+    );
+    assert_eq!(
+        ipc::ask(&env.sock(), "KEY force:0", Duration::from_secs(2)),
+        AskResult::Reply("ERR unknown command".into())
+    );
+    assert_eq!(
+        ipc::ask(&env.sock(), "SHOT /tmp/should-not-write.png", Duration::from_secs(2)),
+        AskResult::Reply("ERR unknown command".into())
+    );
+
+    let (c_ov, s_ov) = RustConnection::connect(Some(&env.display)).expect("connect x11");
+    let root_ov = c_ov.setup().roots[s_ov].root;
+    let scr_ov = &c_ov.setup().roots[s_ov];
+    let curtain = c_ov.generate_id().expect("wid");
+    c_ov.create_window(
+        scr_ov.root_depth,
+        curtain,
+        root_ov,
+        0,
+        0,
+        scr_ov.width_in_pixels,
+        scr_ov.height_in_pixels,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new()
+            .override_redirect(1)
+            .event_mask(EventMask::EXPOSURE),
+    )
+    .expect("create curtain");
+    c_ov.map_window(curtain).expect("map curtain");
+    c_ov.sync().expect("sync curtain");
+
+    assert_eq!(
+        ipc::ask(&env.sock(), "SHOW cli", Duration::from_secs(2)),
+        AskResult::Reply("REFUSED locked".into())
+    );
+    let _ = c_ov.destroy_window(curtain);
+    let _ = c_ov.sync();
+
     assert_eq!(
         ipc::ask(&env.sock(), "QUIT", Duration::from_secs(2)),
         AskResult::Reply("OK".into())

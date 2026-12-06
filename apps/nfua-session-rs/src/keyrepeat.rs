@@ -25,7 +25,10 @@ impl KeyRepeat {
     /// Delay and interval in milliseconds, given the present ones.
     fn over(self, delay: u16, interval: u16) -> (u16, u16) {
         let or = |v: u16, old: u16| if v == 0 { old } else { v };
-        (or(self.delay, delay), if self.rate == 0 { interval } else { (1000 / self.rate).max(1) })
+        (
+            or(self.delay, delay),
+            1000u16.checked_div(self.rate).map_or(interval, |v| v.max(1)),
+        )
     }
 
     /// Set what differs. `Ok(true)` when something did.

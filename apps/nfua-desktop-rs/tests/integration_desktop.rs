@@ -150,6 +150,7 @@ impl HiddenXvfb {
             .env("QT_SCALE_FACTOR", "2")
             .env("NFUA_DESKTOP_SERVER", self.sock())
             .env("NFUA_DESKTOP_TEST", "1")
+            .env("NFUA_LOCK_STATE", "unlocked")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1");
         c
     }
@@ -852,7 +853,7 @@ fn grab_window(conn: &RustConnection, win: Window, w: u16, h: u16) -> Vec<u8> {
             .unwrap()
             .reply()
             .unwrap();
-        for p in img.data.chunks_exact(4) {
+        for p in img.data.as_chunks::<4>().0 {
             out.extend_from_slice(&p[..3]);
         }
         y += rows;
@@ -920,7 +921,7 @@ fn test_desktop_idle_park_releases_the_4k_surface_and_restores_it_pixel_exact() 
     assert_eq!(st["memory"]["surface_bytes"], json!(3840 * 2160 * 4));
     // Every tile under the icons is an opaque picture tile: three bytes per pixel, never four.
     let tiles = st["memory"]["tile_cache_bytes"].as_u64().unwrap();
-    assert!(tiles > 0 && tiles % 3 == 0, "RGB24 tiles, got {tiles} bytes");
+    assert!(tiles > 0 && tiles.is_multiple_of(3), "RGB24 tiles, got {tiles} bytes");
     let awake = grab_window(&conn, win, 3840, 2160);
 
     // 1. Quiet for longer than the park delay: the SHM surface is gone, the screen is unchanged.
@@ -988,14 +989,14 @@ fn surface_shot_bgr(env: &HiddenXvfb, name: &str) -> Vec<u8> {
     let mut reader = dec.read_info().unwrap();
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).unwrap();
-    buf[..info.buffer_size()].chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect()
+    buf[..info.buffer_size()].as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect()
 }
 
 /// Pixels differing by more than `tol` in any channel.
 fn count_diff(a: &[u8], b: &[u8], tol: i32) -> usize {
     assert_eq!(a.len(), b.len());
-    a.chunks_exact(3)
-        .zip(b.chunks_exact(3))
+    a.as_chunks::<3>().0.iter()
+        .zip(b.as_chunks::<3>().0.iter())
         .filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| (*x as i32 - *y as i32).abs() > tol))
         .count()
 }

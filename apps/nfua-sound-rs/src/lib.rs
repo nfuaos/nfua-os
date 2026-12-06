@@ -40,14 +40,16 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, InstanceLock};
 use nfua_common_rs::shm_surface::{
     self, detect_scale_strict, PhysicalKeys, ShmSurface, XK_DOWN, XK_ESCAPE, XK_RETURN, XK_SPACE,
     XK_TAB, XK_UP,
 };
 use nfua_common_rs::text::{TextEngine, TextMode};
-use nfua_common_rs::theme::{self as shell_theme, FontSmoothing};
+use nfua_common_rs::theme::{self as shell_theme, FontSmoothing, ThemeCache, UiStyle};
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, KeyButMask, Window};
@@ -60,10 +62,11 @@ use crate::pa::{Direction, Snapshot};
 use crate::sounds::{SchemeModel, SoundSettings};
 use crate::theme::{resolve_light, Palette};
 use crate::ui::{
-    render_main_dialog, render_props_dialog, shown_devices, slider_value_from_x, HitRect, MainHit,
-    MainLayout, MainTab, MainViewState, PropsHit, PropsLayout, PropsState, PropsTab,
-    MAIN_DEFAULT_H, MAIN_DEFAULT_W, MAIN_MIN_H, MAIN_MIN_W, PROPS_DEFAULT_H, PROPS_DEFAULT_W,
-    PROPS_MIN_H, PROPS_MIN_W,
+    effective_selected_device, render_main_dialog, render_props_dialog, shown_devices,
+    slider_value_from_x, tr_action_err, tr_props_title, tr_sound, HitRect, MainHit, MainLayout,
+    MainTab, MainViewState, PropsHit, PropsLayout, PropsState, PropsTab, MAIN_DEFAULT_H,
+    MAIN_DEFAULT_W, MAIN_MIN_H, MAIN_MIN_W, PROPS_DEFAULT_H, PROPS_DEFAULT_W, PROPS_MIN_H,
+    PROPS_MIN_W,
 };
 use crate::x11_util::{
     create_managed_window, is_window_iconic, load_saved_geom, query_outer_geom, raise_window,
@@ -181,6 +184,7 @@ impl Waker {
 // Async worker queue + subscribe + passive parec meters
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::large_enum_variant)]
 enum BgEvent {
     ReadDone(Result<Snapshot, String>),
     ActionDone {
@@ -528,8 +532,10 @@ fn stopped_status_extra() -> Map<String, Value> {
     extra.insert("visible".to_string(), json!(false));
     let st = shell_theme::current_theme();
     let light = resolve_light(theme_set, &st);
+    let style = shell_theme::effective_ui_style("sound");
     extra.insert("theme_setting".to_string(), json!(theme_set));
     extra.insert("theme".to_string(), json!(if light { "light" } else { "dark" }));
+    extra.insert("ui_style".to_string(), json!(style.as_str()));
     extra.insert("has_light".to_string(), json!(true));
     extra.insert("accent".to_string(), json!(st.accent));
     match pa::read() {
@@ -623,6 +629,7 @@ struct LaunchOpts {
     device: Option<String>,
     standalone: bool,
     theme_override: Option<String>,
+    style_override: Option<UiStyle>,
     shot: Option<PathBuf>,
     props_tab: Option<PropsTab>,
     balance: bool,
@@ -635,6 +642,7 @@ fn parse_launch_opts(args: &[String]) -> Result<LaunchOpts, (String, i32)> {
         device: None,
         standalone: false,
         theme_override: None,
+        style_override: None,
         shot: None,
         props_tab: None,
         balance: false,
@@ -679,6 +687,15 @@ fn parse_launch_opts(args: &[String]) -> Result<LaunchOpts, (String, i32)> {
             "--theme" => {
                 if let Some(v) = args.get(i + 1) {
                     opts.theme_override = Some(v.to_ascii_lowercase());
+                    i += 1;
+                }
+            }
+            "--style" => {
+                if let Some(v) = args.get(i + 1) {
+                    let Some(st) = UiStyle::from_str_opt(v) else {
+                        return Err((format!("{APP}: --style needs classic or modern"), 2));
+                    };
+                    opts.style_override = Some(st);
                     i += 1;
                 }
             }
@@ -746,6 +763,7 @@ struct AppRuntime {
     ctx_icons: IconLoader,
     settings: SoundSettings,
     theme_override: Option<String>,
+    style_override: Option<UiStyle>,
     pal: Palette,
     scheme_model: SchemeModel,
     snap: Option<Snapshot>,
@@ -802,11 +820,142 @@ impl AppRuntime {
             .as_deref()
             .unwrap_or(&self.settings.theme);
         let light = resolve_light(setting, &st);
-        self.pal = Palette::for_mode(light, &st.accent);
+        let style = self
+            .style_override
+            .unwrap_or_else(|| shell_theme::effective_ui_style("sound"));
+        self.pal = Palette::for_mode_style(light, &st.accent, style);
         self.text.set_mode(match shell_theme::font_smoothing() {
             FontSmoothing::Off => TextMode::HardPixel,
             FontSmoothing::On => TextMode::Smooth,
         });
+        for pw in &mut self.props_wins {
+            pw.dirty_paint = true;
+        }
+        self.main_dirty = true;
+    }
+
+    fn refresh_locale(&mut self) {
+        let title = tr_sound(TITLE);
+        set_window_title(&self.conn, self.main_win, &self.atoms, &title);
+        for pw in &mut self.props_wins {
+            let ptitle = tr_props_title(&pw.state.title);
+            set_window_title(&self.conn, pw.win, &self.atoms, &ptitle);
+            if pw.state.gone {
+                pw.state.message = tr_sound(GONE_MSG).into_owned();
+            }
+            pw.dirty_paint = true;
+        }
+        self.main_dirty = true;
+    }
+
+    fn open_configure_menu(&mut self, dir: Direction, anchor: HitRect) {
+        let Some(sn) = self.snap.as_ref().cloned() else {
+            return;
+        };
+        let Some((_, dev_ref)) = effective_selected_device(&self.main_state, &sn, dir, &self.settings) else {
+            return;
+        };
+        let dev = dev_ref.clone();
+        let dev_key = dev.key();
+        self.main_state.set_selected_key(dir, Some(dev_key.clone()));
+
+        let mut items = Vec::new();
+        if !dev.disabled && !dev.unplugged() {
+            if dir == Direction::Playback {
+                items.push(MenuItem::action("test", tr_sound("Test Speaker / Output")));
+            } else {
+                let listening = sn.loopback(&dev.name).is_some();
+                items.push(MenuItem::action(
+                    "listen",
+                    tr_sound(if listening { "Stop Listening" } else { "Listen to This Device" }),
+                ));
+            }
+        }
+        if !dev.disabled && dev.ports.len() > 1 {
+            let port_items: Vec<MenuItem> = dev
+                .ports
+                .iter()
+                .map(|p| {
+                    let lbl = if p.availability == "not available" {
+                        format!("{} ({})", p.description, tr_sound("unplugged"))
+                    } else {
+                        p.description.clone()
+                    };
+                    MenuItem::action(format!("port:{}", p.name), lbl).with_mark(
+                        if p.name == dev.active_port {
+                            MenuMark::Radio
+                        } else {
+                            MenuMark::None
+                        },
+                    )
+                })
+                .collect();
+            items.push(MenuItem::submenu(tr_sound("Connector / Port"), port_items));
+        }
+        if let Some(ref cn) = dev.card_name {
+            if let Some(card) = sn.cards.get(cn) {
+                let prof_items: Vec<MenuItem> = card
+                    .profiles
+                    .iter()
+                    .map(|p| {
+                        MenuItem::action(format!("prof:{}", p.name), p.description.clone())
+                            .with_enabled(p.available)
+                            .with_mark(if p.name == card.active_profile {
+                                MenuMark::Radio
+                            } else {
+                                MenuMark::None
+                            })
+                    })
+                    .collect();
+                items.push(MenuItem::submenu(tr_sound("Card Profile"), prof_items));
+                if self.devmgr_bin.is_some() && card.sysfs_path.is_some() {
+                    items.push(MenuItem::action("devmgr", tr_sound("Open in Device Manager...")));
+                }
+            }
+        }
+        if !items.is_empty() {
+            items.push(MenuItem::Separator);
+        }
+        items.push(MenuItem::action("profiles_tab", tr_sound("Open Profiles Tab...")));
+
+        let Some(picked) = self.show_dropdown_at(self.main_win, anchor, items) else {
+            return;
+        };
+        if picked == "test" {
+            let sig = self.scheme_model.test_signal.clone();
+            self.play_sound(sig.as_deref(), Some(&dev.name));
+        } else if picked == "listen" {
+            self.toggle_listen_by_key(&dev_key);
+        } else if let Some(pname) = picked.strip_prefix("port:") {
+            let pname = pname.to_string();
+            let d2 = dev.clone();
+            self.worker.add(None, move || BgEvent::ActionDone {
+                props_key: None,
+                what: "change connector".to_string(),
+                res: pa::set_port(&d2, &pname),
+            });
+        } else if let Some(prof_name) = picked.strip_prefix("prof:") {
+            if let Some(ref cn) = dev.card_name {
+                if let Some(card) = sn.cards.get(cn).cloned() {
+                    let pr = prof_name.to_string();
+                    self.worker.add(None, move || BgEvent::ActionDone {
+                        props_key: None,
+                        what: "switch profile".to_string(),
+                        res: pa::set_profile(&card, &pr),
+                    });
+                }
+            }
+        } else if picked == "devmgr" {
+            if let (Some(exe), Some(cn)) = (self.devmgr_bin.as_ref(), dev.card_name.as_deref()) {
+                if let Some(sysfs) = sn.cards.get(cn).and_then(|c| c.sysfs_path.as_ref()) {
+                    launch_devmgr(exe, sysfs);
+                }
+            }
+        } else if picked == "profiles_tab" {
+            self.main_state.tab = MainTab::Profiles;
+            self.sync_meters();
+            self.main_dirty = true;
+        }
     }
 
     fn request_read(&mut self) {
@@ -1077,7 +1226,7 @@ impl AppRuntime {
         if open_balance {
             ps.balance_open = true;
         }
-        let title = format!("{} Properties", ps.title);
+        let title = tr_props_title(&ps.title);
         let def_w = ((PROPS_DEFAULT_W as f32) * self.scale).round() as u32;
         let def_h = ((PROPS_DEFAULT_H as f32) * self.scale).round() as u32;
         let min_w = ((PROPS_MIN_W as f32) * self.scale).round() as u32;
@@ -1184,7 +1333,7 @@ impl AppRuntime {
                 pw.state.dragging_master = false;
                 pw.state.dragging_chan = None;
                 pw.vol_debounce = None;
-                pw.state.message = GONE_MSG.to_string();
+                pw.state.message = tr_sound(GONE_MSG).into_owned();
                 pw.dirty_paint = true;
             }
             return;
@@ -1205,13 +1354,13 @@ impl AppRuntime {
                 pw.state.dragging_master = false;
                 pw.state.dragging_chan = None;
                 pw.vol_debounce = None;
-                pw.state.message = GONE_MSG.to_string();
+                pw.state.message = tr_sound(GONE_MSG).into_owned();
                 pw.dirty_paint = true;
                 continue;
             };
             if pw.state.gone {
                 pw.state.gone = false;
-                if pw.state.message == GONE_MSG {
+                if pw.state.message == GONE_MSG || pw.state.message == tr_sound(GONE_MSG).as_ref() {
                     pw.state.message.clear();
                 }
             }
@@ -1221,7 +1370,7 @@ impl AppRuntime {
                 &self.conn,
                 pw.win,
                 &self.atoms,
-                &format!("{} Properties", pw.state.title),
+                &tr_props_title(&pw.state.title),
             );
             if !pw.state.dirty.contains("port") {
                 pw.state.selected_port = dev.active_port.clone();
@@ -1405,18 +1554,19 @@ impl AppRuntime {
         let remembered = sn.routes.get(&key);
         let mark = |on: bool| if on { MenuMark::Check } else { MenuMark::None };
         let mut items = vec![
-            MenuItem::action(routing::DEFAULT_SINK, "Default output (do not remember)")
+            MenuItem::action(routing::DEFAULT_SINK, tr_sound("Default output (do not remember)"))
                 .with_mark(mark(remembered.is_none())),
             MenuItem::Separator,
         ];
         for d in sn.playback.iter().filter(|d| !d.disabled) {
-            let lbl = format!("{} ({})", d.title(&sn.cards), d.controller(&sn.cards));
+            let lbl = format!("{} ({})", tr_sound(&d.title(&sn.cards)), d.controller(&sn.cards));
             let on = remembered.is_some() && current.as_deref() == Some(d.name.as_str());
             items.push(MenuItem::action(d.name.clone(), lbl).with_mark(mark(on)));
         }
         if let Some(gone) = remembered.filter(|r| sn.sink_title(r).is_none()) {
+            let nc_lbl = tr_sound("Not connected");
             items.push(
-                MenuItem::action(gone.clone(), format!("{gone} (not connected)"))
+                MenuItem::action(gone.clone(), format!("{gone} ({nc_lbl})"))
                     .with_mark(MenuMark::Check)
                     .with_enabled(false),
             );
@@ -1486,11 +1636,20 @@ impl AppRuntime {
             match pa::enable_profile(&card, dev.direction, mem.as_deref()) {
                 Some(t) => t,
                 None => {
-                    self.main_state.message = format!(
-                        "Could not enable {}: no available profile of {} has it.",
-                        dev.title(&sn.cards),
-                        card.description
-                    );
+                    let dt = dev.title(&sn.cards);
+                    self.main_state.message = if crate::ui::is_uk() {
+                        format!(
+                            "Не вдалося увімкнути {}: немає доступного профілю в {}.",
+                            tr_sound(&dt),
+                            card.description
+                        )
+                    } else {
+                        format!(
+                            "Could not enable {}: no available profile of {} has it.",
+                            dt,
+                            card.description
+                        )
+                    };
                     self.main_dirty = true;
                     return;
                 }
@@ -1693,22 +1852,25 @@ impl AppRuntime {
         let mut items = Vec::new();
         if let Some(ref dev) = dev_clone {
             if dir == Some(Direction::Playback) && !dev.disabled && !dev.unplugged() {
-                items.push(MenuItem::action("test", "Test"));
+                items.push(MenuItem::action("test", tr_sound("Test")));
             }
             if dev.card_name.is_some() {
                 if dev.disabled {
-                    items.push(MenuItem::action("enable", "Enable"));
+                    items.push(MenuItem::action("enable", tr_sound("Enable")));
                 } else {
-                    items.push(MenuItem::action("disable", "Disable"));
+                    items.push(MenuItem::action("disable", tr_sound("Disable")));
                 }
             }
             if !dev.disabled && !dev.unplugged() {
-                items.push(MenuItem::action("default", "Set as Default Device").with_enabled(!dev.default));
+                items.push(
+                    MenuItem::action("default", tr_sound("Set as Default Device"))
+                        .with_enabled(!dev.default),
+                );
             }
             items.push(MenuItem::Separator);
         }
         items.push(
-            MenuItem::action("show_disabled", "Show Disabled Devices").with_mark(
+            MenuItem::action("show_disabled", tr_sound("Show Disabled Devices")).with_mark(
                 if self.settings.show_disabled {
                     MenuMark::Check
                 } else {
@@ -1717,7 +1879,7 @@ impl AppRuntime {
             ),
         );
         items.push(
-            MenuItem::action("show_disconnected", "Show Disconnected Devices").with_mark(
+            MenuItem::action("show_disconnected", tr_sound("Show Disconnected Devices")).with_mark(
                 if self.settings.show_disconnected {
                     MenuMark::Check
                 } else {
@@ -1726,31 +1888,31 @@ impl AppRuntime {
             ),
         );
         let theme_sub = vec![
-            MenuItem::action("theme:follow", "Follow the shell").with_mark(
+            MenuItem::action("theme:follow", tr_sound("Follow the shell")).with_mark(
                 if self.settings.theme == "follow" {
                     MenuMark::Radio
                 } else {
                     MenuMark::None
                 },
             ),
-            MenuItem::action("theme:dark", "Dark").with_mark(if self.settings.theme == "dark" {
+            MenuItem::action("theme:dark", tr_sound("Dark")).with_mark(if self.settings.theme == "dark" {
                 MenuMark::Radio
             } else {
                 MenuMark::None
             }),
-            MenuItem::action("theme:light", "Light").with_mark(if self.settings.theme == "light" {
+            MenuItem::action("theme:light", tr_sound("Light")).with_mark(if self.settings.theme == "light" {
                 MenuMark::Radio
             } else {
                 MenuMark::None
             }),
         ];
-        items.push(MenuItem::submenu("Theme", theme_sub));
+        items.push(MenuItem::submenu(tr_sound("Theme"), theme_sub));
         if dev_clone.is_some() {
             items.push(MenuItem::Separator);
-            items.push(MenuItem::action("properties", "Properties"));
+            items.push(MenuItem::action("properties", tr_sound("Properties")));
         }
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("about", "About Sound...").with_shortcut("F1"));
+        items.push(MenuItem::action("about", tr_sound("About Sound...")).with_shortcut("F1"));
 
         let light = self.pal.light;
         let conn = &self.conn;
@@ -1880,6 +2042,7 @@ impl AppRuntime {
             "theme".to_string(),
             json!(if self.pal.light { "light" } else { "dark" }),
         );
+        st.insert("ui_style".to_string(), json!(self.pal.style.as_str()));
         st.insert("has_light".to_string(), json!(true));
         st
     }
@@ -1995,7 +2158,7 @@ impl AppRuntime {
                     self.update_props_from_snap();
                     self.sync_meters();
                     self.main_dirty = true;
-                    let waiting: Vec<String> = self.waiting_devices.drain(..).collect();
+                    let waiting: Vec<String> = std::mem::take(&mut self.waiting_devices);
                     for name in waiting {
                         let _ = self.open_device_by_name(&name, None, false);
                     }
@@ -2012,11 +2175,11 @@ impl AppRuntime {
                     if let Err(e) = res {
                         if let Some(pk) = props_key {
                             if let Some(pw) = self.props_wins.iter_mut().find(|p| p.state.device_key == pk) {
-                                pw.state.message = format!("Could not change it: {e}");
+                                pw.state.message = tr_action_err("change it", &e);
                                 pw.dirty_paint = true;
                             }
                         } else {
-                            self.main_state.message = format!("Could not {what}: {e}");
+                            self.main_state.message = tr_action_err(&what, &e);
                             self.main_dirty = true;
                         }
                     } else if props_key.is_none() {
@@ -2315,27 +2478,29 @@ impl AppRuntime {
                     }
                     Some(MainHit::ToggleBtStereoLock) => {
                         let next = !self.main_state.bt_stereo_lock;
-                        let cfg_dir = bt_stereo::default_config_dir();
-                        if nfua_common_rs::paths::in_automation()
-                            && pa::sandbox_dir().is_none()
-                        {
-                            self.main_state.message =
-                                "Read-only in automation session: WirePlumber config not modified."
-                                    .to_string();
-                        } else {
-                            match bt_stereo::set_bt_stereo_lock_and_reload(&cfg_dir, next) {
-                                Ok(()) => {
-                                    self.main_state.bt_stereo_lock = next;
-                                    self.main_state.message = if next {
-                                        "Bluetooth High-Quality Stereo (A2DP) lock enabled."
-                                            .to_string()
-                                    } else {
-                                        "Bluetooth High-Quality Stereo (A2DP) lock disabled."
-                                            .to_string()
-                                    };
-                                }
-                                Err(e) => {
-                                    self.main_state.message = format!("Bluetooth stereo lock: {e}");
+                        match pa::bt_stereo_config_dir_for_write() {
+                            Err(msg) => {
+                                self.main_state.message = tr_sound(&msg).into_owned();
+                            }
+                            Ok(cfg_dir) => {
+                                match bt_stereo::set_bt_stereo_lock_and_reload(&cfg_dir, next) {
+                                    Ok(()) => {
+                                        self.main_state.bt_stereo_lock = next;
+                                        self.main_state.message = if next {
+                                            tr_sound("Bluetooth High-Quality Stereo (A2DP) lock enabled.")
+                                                .into_owned()
+                                        } else {
+                                            tr_sound("Bluetooth High-Quality Stereo (A2DP) lock disabled.")
+                                                .into_owned()
+                                        };
+                                    }
+                                    Err(e) => {
+                                        self.main_state.message = if crate::ui::is_uk() {
+                                            format!("Фіксація стерео Bluetooth: {e}")
+                                        } else {
+                                            format!("Bluetooth stereo lock: {e}")
+                                        };
+                                    }
                                 }
                             }
                         }
@@ -2556,7 +2721,7 @@ impl AppRuntime {
                             let items: Vec<MenuItem> = schemes
                                 .iter()
                                 .map(|(sid, title)| {
-                                    MenuItem::action(sid.clone(), title.clone()).with_mark(
+                                    MenuItem::action(sid.clone(), tr_sound(title)).with_mark(
                                         if sid == &self.scheme_model.scheme {
                                             MenuMark::Check
                                         } else {
@@ -2632,15 +2797,16 @@ impl AppRuntime {
                                     let tx = self.bg_tx.clone();
                                     let waker = self.waker;
                                     let eid = ev.id.clone();
+                                    let pick_title = tr_sound("Choose Sound File").into_owned();
+                                    let pick_filter = tr_sound("Sound Files").into_owned();
                                     let spawned = thread::Builder::new()
                                         .name("nfua-sound-pick".to_string())
                                         .spawn(move || {
+                                            let title_arg = format!("--title={pick_title}");
+                                            let filter_arg =
+                                                format!("--file-filter={pick_filter} | *.wav *.oga *.ogg *.flac");
                                             let path = Command::new("zenity")
-                                                .args([
-                                                    "--file-selection",
-                                                    "--title=Choose Sound File",
-                                                    "--file-filter=Sound Files | *.wav *.oga *.ogg *.flac",
-                                                ])
+                                                .args(["--file-selection", &title_arg, &filter_arg])
                                                 .stdin(Stdio::null())
                                                 .stderr(Stdio::null())
                                                 .output()
@@ -2671,6 +2837,38 @@ impl AppRuntime {
                     }
                     Some(MainHit::CloseBtn) => {
                         self.running = false;
+                    }
+                    Some(MainHit::FooterSetDefault) => {
+                        if let Some(dir) = self.main_state.tab.direction() {
+                            let target_key = self.snap.as_ref().and_then(|sn| {
+                                effective_selected_device(&self.main_state, sn, dir, &self.settings)
+                                    .map(|(_, d)| d.key())
+                            });
+                            if let Some(k) = target_key {
+                                self.main_state.set_selected_key(dir, Some(k.clone()));
+                                self.set_default_by_key(dir, &k);
+                            }
+                        }
+                    }
+                    Some(MainHit::FooterProperties) => {
+                        if let Some(dir) = self.main_state.tab.direction() {
+                            let target_key = self.snap.as_ref().and_then(|sn| {
+                                effective_selected_device(&self.main_state, sn, dir, &self.settings)
+                                    .map(|(_, d)| d.key())
+                            });
+                            if let Some(k) = target_key {
+                                self.main_state.set_selected_key(dir, Some(k.clone()));
+                                self.open_props_by_key(&k, None, false);
+                            }
+                        }
+                    }
+                    Some(MainHit::FooterConfigure) => {
+                        if let (Some(dir), Some(anchor)) = (
+                            self.main_state.tab.direction(),
+                            self.main_layout.footer_configure_rect,
+                        ) {
+                            self.open_configure_menu(dir, anchor);
+                        }
                     }
                     _ => {}
                 }
@@ -2954,7 +3152,7 @@ impl AppRuntime {
                                 .iter()
                                 .map(|p| {
                                     let lbl = if p.availability == "not available" {
-                                        format!("{} (unplugged)", p.description)
+                                        format!("{} ({})", p.description, tr_sound("unplugged"))
                                     } else {
                                         p.description.clone()
                                     };
@@ -2994,7 +3192,7 @@ impl AppRuntime {
                                 .iter()
                                 .map(|p| {
                                     let lbl = if !p.available {
-                                        format!("{} (unavailable)", p.description)
+                                        format!("{} ({})", p.description, tr_sound("not available"))
                                     } else {
                                         p.description.clone()
                                     };
@@ -3032,14 +3230,14 @@ impl AppRuntime {
                             .cloned();
                         if let (Some(anchor), Some(c)) = (anchor, card) {
                             let items = vec![
-                                MenuItem::action("on", "Use this device (enable)").with_mark(
+                                MenuItem::action("on", tr_sound("Use this device (enable)")).with_mark(
                                     if cur_on {
                                         MenuMark::Check
                                     } else {
                                         MenuMark::None
                                     },
                                 ),
-                                MenuItem::action("off", "Don't use this device (disable)")
+                                MenuItem::action("off", tr_sound("Don't use this device (disable)"))
                                     .with_mark(if !cur_on {
                                         MenuMark::Check
                                     } else {
@@ -3149,7 +3347,10 @@ impl AppRuntime {
                         let anchor = self.props_wins[idx].layout.through_combo_rect;
                         let cur = self.props_wins[idx].state.through_sink.clone();
                         if let Some(anchor) = anchor {
-                            let mut items = vec![MenuItem::action("", "Default Playback Device")
+                            let mut items = vec![MenuItem::action(
+                                "",
+                                tr_sound("Default Playback Device"),
+                            )
                                 .with_mark(if cur.is_empty() {
                                     MenuMark::Check
                                 } else {
@@ -3160,7 +3361,11 @@ impl AppRuntime {
                                     if d.disabled {
                                         continue;
                                     }
-                                    let lbl = format!("{} ({})", d.title(&sn.cards), d.controller(&sn.cards));
+                                    let lbl = format!(
+                                        "{} ({})",
+                                        tr_sound(&d.title(&sn.cards)),
+                                        d.controller(&sn.cards)
+                                    );
                                     items.push(MenuItem::action(d.name.clone(), lbl).with_mark(
                                         if d.name == cur {
                                             MenuMark::Check
@@ -3228,14 +3433,14 @@ impl AppRuntime {
                                 self.props_wins[idx].state.slider_val.to_string();
                             self.props_wins[idx].dirty_paint = true;
                         }
-                    } else if (b'0' as u32..=b'9' as u32).contains(&ks) {
-                        if self.props_wins[idx].state.vol_text.len() < 3 {
-                            self.props_wins[idx]
-                                .state
-                                .vol_text
-                                .push((ks as u8) as char);
-                            self.props_wins[idx].dirty_paint = true;
-                        }
+                    } else if (b'0' as u32..=b'9' as u32).contains(&ks)
+                        && self.props_wins[idx].state.vol_text.len() < 3
+                    {
+                        self.props_wins[idx]
+                            .state
+                            .vol_text
+                            .push((ks as u8) as char);
+                        self.props_wins[idx].dirty_paint = true;
                     }
                     return;
                 }
@@ -3320,6 +3525,7 @@ fn merge_timeout(cur: i32, rem: i32) -> i32 {
 }
 
 fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     unsafe {
         libc::signal(libc::SIGTERM, on_sig as *const () as usize as libc::sighandler_t);
@@ -3399,7 +3605,10 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
         opts.theme_override.as_deref().unwrap_or(&settings.theme),
         &st_snap,
     );
-    let pal = Palette::for_mode(light, &st_snap.accent);
+    let init_style = opts
+        .style_override
+        .unwrap_or_else(|| shell_theme::effective_ui_style("sound"));
+    let pal = Palette::for_mode_style(light, &st_snap.accent, init_style);
     let scheme_model = sounds::read_scheme(&settings);
 
     let def_w = ((MAIN_DEFAULT_W as f32) * scale).round() as u32;
@@ -3408,8 +3617,9 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
     let min_h = ((MAIN_MIN_H as f32) * scale).round() as u32;
     let geom = load_saved_geom(&conn, screen_num, "main", def_w, def_h, min_w, min_h);
 
+    let title = tr_sound(TITLE);
     let (main_win, main_gc) = match create_managed_window(
-        &conn, screen_num, &atoms, geom, min_w, min_h, TITLE, None,
+        &conn, screen_num, &atoms, geom, min_w, min_h, &title, None,
     ) {
         Ok(wg) => wg,
         Err(e) => {
@@ -3435,8 +3645,12 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
     main_surf.ensure_size(&conn, geom.w, geom.h);
     let main_cursors = ThemedCursors::load(&conn, screen_num, scale);
 
-    let mut main_state = MainViewState::default();
-    main_state.bt_stereo_lock = bt_stereo::bt_stereo_lock_enabled(&bt_stereo::default_config_dir());
+    let mut main_state = MainViewState {
+        bt_stereo_lock: pa::bt_stereo_config_dir_for_read()
+            .map(|dir| bt_stereo::bt_stereo_lock_enabled(&dir))
+            .unwrap_or(false),
+        ..Default::default()
+    };
     if let Some(t) = opts.tab {
         main_state.tab = t;
     }
@@ -3448,9 +3662,8 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
         if let Some(p) = sock_path.parent() {
             let _ = fs::create_dir_all(p);
         }
-        UnixListener::bind(&sock_path).ok().map(|l| {
+        UnixListener::bind(&sock_path).ok().inspect(|l| {
             let _ = l.set_nonblocking(true);
-            l
         })
     } else {
         None
@@ -3478,6 +3691,7 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
         ctx_icons: IconLoader::new(),
         settings,
         theme_override: opts.theme_override,
+        style_override: opts.style_override,
         pal,
         scheme_model,
         snap: None,
@@ -3594,6 +3808,13 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
     let xfd = app.conn.stream().as_raw_fd();
     let wfd = wake.read_fd;
     let sfd = sock_listener.as_ref().map(|l| l.as_raw_fd()).unwrap_or(-1);
+    let mut theme_cache = ThemeCache::new();
+    let mut theme_watch = FileWatcher::new(&[
+        shell_theme::theme_file(),
+        shell_theme::fonts_file(),
+        i18n::locale_file(),
+    ])
+    .ok();
 
     while app.running && !STOP.load(Ordering::SeqCst) {
         // 1. Drain X11 events (coalesce MotionNotify for 160 Hz smoothness!)
@@ -3719,7 +3940,7 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
             timeout_ms = merge_timeout(timeout_ms, rem.max(5));
         }
 
-        let mut pfds = [
+        let mut pfds = vec![
             libc::pollfd {
                 fd: xfd,
                 events: libc::POLLIN,
@@ -3730,15 +3951,38 @@ fn run_gui(opts: LaunchOpts, keys: &KeyTable) -> i32 {
                 events: libc::POLLIN,
                 revents: 0,
             },
-            libc::pollfd {
+        ];
+        let sfd_idx = if sfd >= 0 {
+            pfds.push(libc::pollfd {
                 fd: sfd,
                 events: libc::POLLIN,
                 revents: 0,
-            },
-        ];
-        let nfds = if sfd >= 0 { 3 } else { 2 };
+            });
+            Some(pfds.len() - 1)
+        } else {
+            None
+        };
+        let tfd_idx = theme_watch.as_ref().map(|tw| {
+            pfds.push(libc::pollfd {
+                fd: tw.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            pfds.len() - 1
+        });
+        let _ = sfd_idx;
         unsafe {
-            libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms);
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+        }
+        if let (Some(ti), Some(tw)) = (tfd_idx, theme_watch.as_mut()) {
+            if pfds[ti].revents & libc::POLLIN != 0 && !tw.drain_changes().is_empty() {
+                let _ = theme_cache.refresh();
+                app.refresh_palette();
+                let prev_loc = i18n::current_locale();
+                if i18n::reload_active_locale() != prev_loc {
+                    app.refresh_locale();
+                }
+            }
         }
     }
 
@@ -3784,10 +4028,12 @@ NFUA OS Audio Center for PipeWire / PulseAudio.
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::Termination::report(())
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("nfua-sound-rs 0.1.0");
@@ -3911,6 +4157,15 @@ fn __nfua_orig_main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static LOCALE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct LocaleReset(String);
+    impl Drop for LocaleReset {
+        fn drop(&mut self) {
+            let _ = i18n::set_active_locale(&self.0);
+        }
+    }
 
     #[test]
     fn test_format_text_classic_wording() {
@@ -4080,6 +4335,9 @@ mod tests {
 
     #[test]
     fn test_disabled_row_has_exactly_one_enable_button() {
+        let _lg = LOCALE_LOCK.lock().unwrap();
+        let _lr = LocaleReset(i18n::active_locale());
+        let _ = i18n::set_active_locale("en");
         let sn = qa_snapshot();
         let Some(mut text) = TextEngine::new(None) else {
             return; // no font stack on this machine
@@ -4266,5 +4524,173 @@ mod tests {
         }
         assert!(sounds::find_theme("..").is_none());
         assert!(sounds::find_theme(".").is_none());
+    }
+
+    #[test]
+    fn test_sound_cards_corner_style_and_footer_actions() {
+        let _lg = LOCALE_LOCK.lock().unwrap();
+        let _lr = LocaleReset(i18n::active_locale());
+        let _ = i18n::set_active_locale("en");
+        let sn = qa_snapshot();
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = SoundIconCache::new();
+        let settings = SoundSettings::default();
+        let model = SchemeModel {
+            scheme: "none".into(),
+            enabled: true,
+            events: Vec::new(),
+            test_signal: None,
+        };
+        let state = MainViewState {
+            selected_playback: sn.playback.iter().find(|d| d.default).map(pa::Device::key),
+            ..Default::default()
+        };
+
+        for light in [false, true] {
+            for style in [UiStyle::Classic, UiStyle::Modern] {
+                let pal = Palette::for_mode_style(light, "#0078d7", style);
+                let mut surf = ShmSurface::new_offscreen(1520, 1120);
+                let layout = render_main_dialog(
+                    &mut surf,
+                    &mut text,
+                    &mut icons,
+                    &state,
+                    Some(&sn),
+                    &settings,
+                    &model,
+                    false,
+                    &pal,
+                    2.0,
+                );
+                // Top-left pixel of first device card (x=32, y=208 at 200% scale):
+                // Classic has sharp 0px corner (card color / border), Modern cuts corner cleanly to canvas.
+                let px = |x: i32, y: i32| {
+                    let i = ((y as usize) * 1520 + (x as usize)) * 4;
+                    let p = surf.pixels();
+                    (p[i + 2], p[i + 1], p[i])
+                };
+                let card_rect = layout
+                    .hits
+                    .iter()
+                    .find_map(|(r, h)| matches!(h, MainHit::DeviceCard(Direction::Playback, 0)).then_some(*r))
+                    .expect("card 0 hit rect");
+                let tl = px(card_rect.x, card_rect.y);
+                if style == UiStyle::Classic {
+                    assert_ne!(tl, pal.canvas, "Classic 0px corner must be sharp border/card, not canvas");
+                } else {
+                    assert_eq!(tl, pal.canvas, "Modern corner (0,0) must blend cleanly to canvas");
+                }
+                assert!(
+                    layout.hits.iter().any(|(_, h)| *h == MainHit::FooterProperties),
+                    "FooterProperties hit missing"
+                );
+                assert!(
+                    layout.hits.iter().any(|(_, h)| *h == MainHit::FooterConfigure),
+                    "FooterConfigure hit missing"
+                );
+                assert!(
+                    layout.hits.iter().any(|(_, h)| *h == MainHit::CloseBtn),
+                    "CloseBtn hit missing"
+                );
+                assert_eq!(
+                    layout.hits.iter().filter(|(_, h)| matches!(h, MainHit::Tab(_))).count(),
+                    5
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_i18n_ukrainian_render_all_tabs_and_props() {
+        let _lg = LOCALE_LOCK.lock().unwrap();
+        let _lr = LocaleReset(i18n::active_locale());
+        i18n::set_active_locale("uk").unwrap();
+
+        assert_eq!(tr_sound("Sound — Audio Center"), "Звук — Аудіоцентр");
+        assert_eq!(tr_props_title("Speakers"), "Властивості: Динаміки");
+
+        let sn = qa_snapshot();
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = SoundIconCache::new();
+        let settings = SoundSettings::default();
+        let model = sounds::read_scheme(&settings);
+        let pal = Palette::for_mode_style(false, "#0078d7", UiStyle::Modern);
+        let mut surf = ShmSurface::new_offscreen(1520, 1120);
+
+        for tab in [
+            MainTab::Playback,
+            MainTab::Recording,
+            MainTab::Mixer,
+            MainTab::Profiles,
+            MainTab::Sounds,
+            MainTab::Communications,
+        ] {
+            let state = MainViewState {
+                tab,
+                ..Default::default()
+            };
+            let layout = render_main_dialog(
+                &mut surf,
+                &mut text,
+                &mut icons,
+                &state,
+                Some(&sn),
+                &settings,
+                &model,
+                true,
+                &pal,
+                2.0,
+            );
+            assert_eq!(
+                layout.hits.iter().filter(|(_, h)| matches!(h, MainHit::Tab(_))).count(),
+                5
+            );
+            assert!(layout.hits.iter().any(|(_, h)| *h == MainHit::CloseBtn));
+            assert!(layout.hits.iter().any(|(_, h)| *h == MainHit::RefreshBtn));
+        }
+
+        let about_state = MainViewState {
+            show_about: true,
+            ..Default::default()
+        };
+        let al = render_main_dialog(
+            &mut surf,
+            &mut text,
+            &mut icons,
+            &about_state,
+            Some(&sn),
+            &settings,
+            &model,
+            true,
+            &pal,
+            2.0,
+        );
+        assert!(al.hits.iter().any(|(_, h)| *h == MainHit::AboutOk));
+
+        let dev = sn.playback.first().expect("playback dev");
+        let mut psurf = ShmSurface::new_offscreen(1000, 1000);
+        for ptab in [PropsTab::General, PropsTab::Levels, PropsTab::Advanced, PropsTab::Listen] {
+            let mut ps = PropsState::from_device(dev, &sn);
+            ps.tab = ptab;
+            ps.balance_open = ptab == PropsTab::Levels;
+            let pl = render_props_dialog(
+                &mut psurf,
+                &mut text,
+                &mut icons,
+                &ps,
+                Some(dev),
+                Some(&sn),
+                true,
+                &pal,
+                2.0,
+            );
+            assert!(pl.hits.iter().any(|(_, h)| *h == PropsHit::OkBtn));
+            assert!(pl.hits.iter().any(|(_, h)| *h == PropsHit::CancelBtn));
+            assert!(pl.hits.iter().any(|(_, h)| *h == PropsHit::ApplyBtn));
+        }
     }
 }

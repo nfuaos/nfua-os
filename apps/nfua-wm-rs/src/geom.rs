@@ -212,6 +212,36 @@ pub fn clamp_into(r: Rect, area: Rect) -> Rect {
     }
 }
 
+/// Most spots [`cascade_slot`] tries before giving up.
+pub const CASCADE_TRIES: usize = 64;
+
+/// First free spot for a frame that wants to start at `first`: while another frame's top-left
+/// (`taken`) lies within `near` px on both axes, step `step` px down-right. A step that would leave
+/// `area` wraps back to its top edge, one column further right each time. `first` itself is returned
+/// untouched when it is free, and when every spot tried is taken.
+pub fn cascade_slot(first: Rect, area: Rect, step: i32, near: i32, taken: &[(i32, i32)]) -> Rect {
+    let free = |r: Rect| !taken.iter().any(|&(x, y)| (x - r.x).abs() <= near && (y - r.y).abs() <= near);
+    if free(first) {
+        return first;
+    }
+    let step = step.max(1);
+    let mut r = clamp_into(first, area);
+    let mut wraps = 0;
+    for _ in 0..CASCADE_TRIES {
+        if free(r) {
+            return r;
+        }
+        let next = Rect { x: r.x + step, y: r.y + step, ..r };
+        r = if next.right() <= area.right() && next.bottom() <= area.bottom() {
+            next
+        } else {
+            wraps += 1;
+            clamp_into(Rect { x: area.x + wraps * step, y: area.y, ..r }, area)
+        };
+    }
+    first
+}
+
 /// Centre a `w` x `h` box on `over`.
 pub fn centred(w: i32, h: i32, over: Rect) -> Rect {
     Rect::new(over.x + (over.w - w) / 2, over.y + (over.h - h) / 2, w, h)
@@ -530,6 +560,54 @@ mod tests {
         // And back again with the opposite key.
         let (_, back) = monitor_step(&ms, areas[1], -1).unwrap();
         assert_eq!(back, 0);
+    }
+
+    #[test]
+    fn cascade_slot_keeps_a_free_spot() {
+        let area = Rect::new(0, 0, 3840, 2080);
+        let r = Rect::new(500, 400, 1000, 700);
+        assert_eq!(cascade_slot(r, area, 62, 32, &[]), r);
+        assert_eq!(cascade_slot(r, area, 62, 32, &[(600, 400), (500, 500)]), r, "far enough on one axis");
+        // Even outside the workarea: a free spot is the caller's business.
+        let off = Rect::new(-50, 3000, 100, 100);
+        assert_eq!(cascade_slot(off, area, 62, 32, &[]), off);
+    }
+
+    #[test]
+    fn cascade_slot_steps_down_right_past_near_misses() {
+        let area = Rect::new(0, 0, 3840, 2080);
+        let r = Rect::new(500, 400, 1000, 700);
+        let taken = [(500, 400), (570, 455), (624, 524)];
+        assert_eq!(cascade_slot(r, area, 62, 32, &taken), Rect::new(686, 586, 1000, 700));
+        // Five windows wanting the same spot all end up apart.
+        let mut taken = Vec::new();
+        for _ in 0..5 {
+            let s = cascade_slot(r, area, 62, 32, &taken);
+            assert!(area.x <= s.x && s.right() <= area.right() && area.y <= s.y && s.bottom() <= area.bottom());
+            taken.push((s.x, s.y));
+        }
+        assert_eq!(taken, [(500, 400), (562, 462), (624, 524), (686, 586), (748, 648)]);
+    }
+
+    #[test]
+    fn cascade_slot_wraps_to_the_top_and_gives_up_cleanly() {
+        let area = Rect::new(0, 0, 1000, 800);
+        let r = Rect::new(300, 400, 400, 400);
+        // (300,400) is taken and one step would cross the bottom: next column at the top.
+        assert_eq!(cascade_slot(r, area, 50, 10, &[(300, 400)]), Rect::new(50, 0, 400, 400));
+        let mut taken: Vec<(i32, i32)> = Vec::new();
+        for _ in 0..20 {
+            let s = cascade_slot(r, area, 50, 10, &taken);
+            assert!(s.x >= 0 && s.y >= 0 && s.right() <= area.right() && s.bottom() <= area.bottom());
+            taken.push((s.x, s.y));
+        }
+        let mut uniq = taken.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), taken.len(), "no two alike: {taken:?}");
+        // A frame as big as the area has nowhere else to go: it stays where it asked to be.
+        let full = Rect::new(0, 0, 1000, 800);
+        assert_eq!(cascade_slot(full, area, 50, 10, &[(0, 0)]), full);
     }
 }
 

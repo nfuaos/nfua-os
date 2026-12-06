@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch::{self, LockCheckOptions};
@@ -64,7 +65,7 @@ extern "C" fn on_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
     let fd = SIGNAL_WAKE_FD.load(Ordering::SeqCst);
     if fd >= 0 {
-        let b = [b's'];
+        let b = *b"s";
         // SAFETY: write(2) is async-signal-safe; the pipe is non-blocking.
         unsafe {
             let _ = libc::write(fd, b.as_ptr().cast(), 1);
@@ -177,29 +178,39 @@ fn read_command_overrides() -> Option<Map<String, Value>> {
 
 fn in_test_mode() -> bool {
     env::var("NFUA_CAD_TEST").as_deref() == Ok("1")
-        || env::var("NFUA_COMMON_RESTART_TEST")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
 }
 
-fn is_session_locked() -> bool {
-    if let Ok(ov) = env::var("NFUA_CAD_LOCKED") {
-        let low = ov.trim().to_ascii_lowercase();
-        if matches!(low.as_str(), "1" | "true") {
-            return true;
-        }
-        if matches!(low.as_str(), "0" | "false") {
-            return false;
+fn in_restart_test() -> bool {
+    env::var("NFUA_COMMON_RESTART_TEST")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+}
+
+fn is_session_locked_with(cad_test: bool, cad_locked_env: Option<&str>) -> bool {
+    if cad_test || paths::in_test() {
+        if let Some(ov) = cad_locked_env {
+            let low = ov.trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "1" | "true") {
+                return true;
+            }
+            if matches!(low.as_str(), "0" | "false") {
+                return false;
+            }
         }
     }
     let opts = LockCheckOptions {
-        fail_closed: false, // emergency Ctrl+Alt+Del stays reachable unless lock marker / logind confirms locked
+        fail_closed: true,
         override_var: "NFUA_LOCK_STATE",
         allow_test_override: None,
         marker_dir_override: None,
-        query_logind: !in_test_mode() && !paths::in_test(),
+        query_logind: !cad_test && !in_restart_test() && !paths::in_test(),
     };
     lockwatch::session_lock_state(&opts).is_locked()
+}
+
+fn is_session_locked() -> bool {
+    let ov = env::var("NFUA_CAD_LOCKED").ok();
+    is_session_locked_with(in_test_mode(), ov.as_deref())
 }
 
 fn monotonic_ms() -> f64 {
@@ -248,7 +259,7 @@ fn save_surface_png(surface: &ShmSurface, path: &Path) -> Result<(), String> {
     let mut writer = enc.write_header().map_err(|e| format!("png header: {e}"))?;
     let bgra = surface.pixels();
     let mut rgba = vec![0u8; bgra.len()];
-    for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+    for (dst, src) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(bgra.as_chunks::<4>().0) {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];
@@ -264,29 +275,29 @@ fn save_surface_png(surface: &ShmSurface, path: &Path) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 enum WorkerMsg {
-    EndTaskDone {
+    EndTask {
         gen: u64,
         key: RowKey,
         result: &'static str, // "closed" | "ended" | "still running" | "refused"
     },
-    ForceKillDone {
+    ForceKill {
         gen: u64,
         key: RowKey,
         refused: bool,
     },
-    KillGameDone {
+    KillGame {
         gen: u64,
         key: RowKey,
         refused: bool,
     },
-    SignoutDone {
+    Signout {
         gen: u64,
         code: Option<i32>,
     },
-    PowerDialogDone {
+    PowerDialog {
         code: Option<i32>,
     },
-    TroubleshootDone {
+    Troubleshoot {
         gen: u64,
         act: String,
         code: Option<i32>,
@@ -342,14 +353,29 @@ impl Drop for WakePipe {
 /// row actions' "Dry-run mode: …" text instead of reading like a failure.
 fn not_started_text(prefix: &str, detail: &str) -> String {
     if detail == "dry-run" {
-        "Dry-run mode: nothing was started.".to_string()
+        i18n::tr("Dry-run mode: nothing was started.").to_string()
     } else {
-        format!("{prefix}: {detail}")
+        format!("{}: {detail}", i18n::tr_dyn(prefix))
+    }
+}
+
+fn format_automation_refused() -> String {
+    if i18n::current_locale() == "en" {
+        format!(
+            "Refused in {}: no process was signalled.",
+            procs::automation_label()
+        )
+    } else {
+        format!(
+            "{}: {}",
+            i18n::tr("an automation session"),
+            i18n::tr("Dry-run mode: no process was signalled.")
+        )
     }
 }
 
 fn notify_wake(wfd: libc::c_int) {
-    let b = [b'w'];
+    let b = *b"w";
     unsafe {
         let _ = libc::write(wfd, b.as_ptr().cast(), 1);
     }
@@ -516,13 +542,28 @@ impl<'a> DaemonCtx<'a> {
         [self.win, self.banner_win]
     }
 
+    fn is_locked_or_obscured(&self) -> bool {
+        is_session_locked()
+            || x11_cad::has_foreign_fullscreen_override(
+                self.conn,
+                self.root,
+                &self.own_windows(),
+                self.model.mon,
+                (0, 0, self.scr_w, self.scr_h),
+            )
+    }
+
     fn active_history_vec(&self) -> Vec<Window> {
         self.active_history.iter().copied().collect()
     }
 
     fn banner_rect(&self) -> (i32, i32, i32, i32) {
         let (mx, my, mw, _mh) = self.model.mon;
-        let w = self.model.px(900).min(mw);
+        let w = if i18n::current_locale() == "en" {
+            self.model.px(900).min(mw)
+        } else {
+            self.model.px(1080).min(mw)
+        };
         let h = self.model.px(64);
         (mx + (mw - w) / 2, my + self.model.px(24), w, h)
     }
@@ -572,8 +613,7 @@ impl<'a> DaemonCtx<'a> {
                 .height(bh as u32)
                 .stack_mode(StackMode::ABOVE),
         );
-        let _ = self
-            .banner_surface
+        self.banner_surface
             .ensure_size(self.conn, bw as u32, bh as u32);
         let (lk, _, _) = self.current_look();
         render_banner(
@@ -683,7 +723,8 @@ impl<'a> DaemonCtx<'a> {
         initial_page: &str,
     ) -> String {
         *self.stats.sources.entry(source.to_string()).or_insert(0) += 1;
-        if is_session_locked() {
+        let _ = i18n::reload_active_locale();
+        if self.is_locked_or_obscured() {
             self.stats.blocked_locked = self.stats.blocked_locked.saturating_add(1);
             return "REFUSED locked".to_string();
         }
@@ -753,7 +794,7 @@ impl<'a> DaemonCtx<'a> {
         self.update_grab_mode();
 
         // Re-check lock & deadline right after paint
-        if is_session_locked() {
+        if self.is_locked_or_obscured() {
             self.stats.blocked_locked = self.stats.blocked_locked.saturating_add(1);
             self.hide();
             return "REFUSED locked".to_string();
@@ -796,6 +837,7 @@ impl<'a> DaemonCtx<'a> {
         self.ping.reset();
         self.model.reset();
         self.cands.clear();
+        self.keylog.clear();
         self.shown_at = None;
         self.keys_up_at = None;
         self.pointer = None;
@@ -908,7 +950,7 @@ impl<'a> DaemonCtx<'a> {
                     true,
                     Some(2.0),
                     Some(move |code, _detail| {
-                        let _ = tx.send(WorkerMsg::PowerDialogDone { code });
+                        let _ = tx.send(WorkerMsg::PowerDialog { code });
                         notify_wake(wfd);
                     }),
                 );
@@ -916,7 +958,7 @@ impl<'a> DaemonCtx<'a> {
             }
             "signout" => {
                 let gen = self.generation;
-                self.say("Signing out\u{2026}");
+                self.say(i18n::tr("Signing out\u{2026}"));
                 let tx = self.tx.clone();
                 let wfd = self.wfd;
                 let (ok, detail) = self.run_action_cmd(
@@ -924,7 +966,7 @@ impl<'a> DaemonCtx<'a> {
                     false,
                     Some(3.0),
                     Some(move |code, _detail| {
-                        let _ = tx.send(WorkerMsg::SignoutDone { gen, code });
+                        let _ = tx.send(WorkerMsg::Signout { gen, code });
                         notify_wake(wfd);
                     }),
                 );
@@ -965,7 +1007,7 @@ impl<'a> DaemonCtx<'a> {
                     false,
                     Some(15.0),
                     Some(move |code, detail| {
-                        let _ = tx.send(WorkerMsg::TroubleshootDone {
+                        let _ = tx.send(WorkerMsg::Troubleshoot {
                             gen,
                             act: act_s,
                             code,
@@ -999,10 +1041,18 @@ impl<'a> DaemonCtx<'a> {
 
     fn row_action(&mut self, verb: &str, row: Row, confirmed: bool) {
         if row.protection == Protection::Critical {
-            self.say(format!(
-                "{} is part of the system and can't be ended here.",
-                row.app
-            ));
+            if i18n::current_locale() == "en" {
+                self.say(format!(
+                    "{} is part of the system and can't be ended here.",
+                    row.app
+                ));
+            } else {
+                self.say(format!(
+                    "{}: {}",
+                    row.app,
+                    i18n::tr("part of the system: can't be ended here")
+                ));
+            }
             return;
         }
         if verb == "game" && !confirmed {
@@ -1014,14 +1064,11 @@ impl<'a> DaemonCtx<'a> {
             return;
         }
         if self.dry_run {
-            self.say("Dry-run mode: no process was signalled.");
+            self.say(i18n::tr("Dry-run mode: no process was signalled."));
             return;
         }
         if procs::automation_blocked() {
-            self.say(format!(
-                "Refused in {}: no process was signalled.",
-                procs::automation_label()
-            ));
+            self.say(format_automation_refused());
             return;
         }
         match verb {
@@ -1033,9 +1080,9 @@ impl<'a> DaemonCtx<'a> {
     }
 
     fn ask_confirm(&mut self, row: Row, why: &'static str) {
+        let is_en = i18n::current_locale() == "en";
         let mut lines = Vec::new();
-        let primary;
-        match why {
+        let primary = match why {
             "game" => {
                 let mut names = Vec::new();
                 let mut kept = Vec::new();
@@ -1057,56 +1104,90 @@ impl<'a> DaemonCtx<'a> {
                 } else {
                     names.join(", ")
                 };
-                lines.push(format!(
-                    "Kill game ends {} {}: {}",
-                    names.len(),
-                    if names.len() == 1 {
-                        "process"
-                    } else {
-                        "processes"
-                    },
-                    shown_names
-                ));
-                if !kept.is_empty() {
+                if is_en {
                     lines.push(format!(
-                        "Not ended (protected): {}",
-                        kept.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+                        "Kill game ends {} {}: {}",
+                        names.len(),
+                        if names.len() == 1 {
+                            "process"
+                        } else {
+                            "processes"
+                        },
+                        shown_names
                     ));
+                    if !kept.is_empty() {
+                        lines.push(format!(
+                            "Not ended (protected): {}",
+                            kept.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                } else {
+                    lines.push(format!(
+                        "{} ({} {}): {}",
+                        i18n::tr("Kill game"),
+                        names.len(),
+                        if names.len() == 1 {
+                            i18n::tr("Process")
+                        } else {
+                            i18n::tr("Processes")
+                        },
+                        shown_names
+                    ));
+                    if !kept.is_empty() {
+                        lines.push(format!(
+                            "{}: {}",
+                            i18n::tr("Protected"),
+                            kept.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
                 }
                 if row.window_hidden {
-                    lines.push("Window hidden: the game is still running in the background.".into());
+                    lines.push(i18n::tr("Window hidden: the game is still running in the background.").into());
                 }
-                lines.push("The game launcher itself keeps running.".into());
-                primary = "confirm:game";
+                lines.push(i18n::tr("The game launcher itself keeps running.").into());
+                "confirm:game"
             }
             "session" => {
-                lines.push(format!(
-                    "{} is part of the session. Ending it may make the session unstable.",
-                    row.app
-                ));
-                lines.push("It is usually started again by the session.".into());
-                primary = "confirm:end";
+                if is_en {
+                    lines.push(format!(
+                        "{} is part of the session. Ending it may make the session unstable.",
+                        row.app
+                    ));
+                    lines.push("It is usually started again by the session.".into());
+                } else {
+                    lines.push(format!(
+                        "{} \u{2014} {}",
+                        row.app,
+                        i18n::tr("Part of the session: ending it may make the session unstable.")
+                    ));
+                }
+                "confirm:end"
             }
             _ => {
                 lines.push(hang::row_detail(&row));
                 if row.protection == Protection::Session {
                     lines.push(
-                        "Part of the session: ending it may make the session unstable.".into(),
+                        i18n::tr("Part of the session: ending it may make the session unstable.").into(),
                     );
                 }
-                primary = "confirm:force";
+                "confirm:force"
             }
-        }
+        };
         let title_name = if !row.title.is_empty() {
             row.title.clone()
         } else {
             row.app.clone()
         };
         let has_group = !row.group.is_empty();
+        let confirm_title = if is_en {
+            format!("End {title_name}?")
+        } else {
+            format!("{} {title_name}?", i18n::tr("End task"))
+        };
         self.model.open_confirm(
             ConfirmState {
                 row,
-                title: format!("End {title_name}?"),
+                title: confirm_title,
                 lines,
                 has_group,
                 no_end: false,
@@ -1127,18 +1208,15 @@ impl<'a> DaemonCtx<'a> {
         }
         let mut row = cf.row;
         if row.protection == Protection::Critical {
-            self.say("That window belongs to a part of the system and can't be ended here.");
+            self.say(i18n::tr("That window belongs to a part of the system and can't be ended here."));
             return;
         }
         if self.dry_run {
-            self.say("Dry-run mode: no process was signalled.");
+            self.say(i18n::tr("Dry-run mode: no process was signalled."));
             return;
         }
         if procs::automation_blocked() {
-            self.say(format!(
-                "Refused in {}: no process was signalled.",
-                procs::automation_label()
-            ));
+            self.say(format_automation_refused());
             return;
         }
         if !self.model.rows.iter().any(|r| r.key() == row.key()) {
@@ -1159,19 +1237,17 @@ impl<'a> DaemonCtx<'a> {
 
     fn end_task(&mut self, row: Row) {
         if procs::automation_blocked() {
-            self.say(format!(
-                "Refused in {}: no process was signalled.",
-                procs::automation_label()
-            ));
+            self.say(format_automation_refused());
             return;
         }
         let key = row.key();
-        self.set_row_state(key, "Closing\u{2026}");
+        self.set_row_state(key, i18n::tr("Closing\u{2026}"));
         let wait_s = (self.setting_u64("end_wait_ms", 2000) as f64) / 1000.0;
         let gen = self.generation;
         let win = row.win;
         let pid = row.pid;
         let owner = row.owner;
+        let sure = row.sure;
         let pid_start = row.pid_start;
         let owner_start = row.owner_start;
         let hung = matches!(row.kind, "hung" | "slow");
@@ -1182,14 +1258,16 @@ impl<'a> DaemonCtx<'a> {
         thread::spawn(move || {
             let result = if procs::automation_blocked() {
                 "refused"
-            } else if hung && pid != 0 {
-                let mut starts = HashMap::new();
-                if let Some(ps) = pid_start {
-                    starts.insert(pid, ps);
+            } else if hung && ((sure && pid != 0) || win != 0) {
+                if sure && pid != 0 {
+                    let mut starts = HashMap::new();
+                    if let Some(ps) = pid_start {
+                        starts.insert(pid, ps);
+                    }
+                    procs::send_signal(pid, libc::SIGTERM, pid_start);
+                    procs::wait_gone(&[pid], wait_s.min(1.5), if starts.is_empty() { None } else { Some(&starts) });
                 }
-                procs::send_signal(pid, libc::SIGTERM, pid_start);
-                procs::wait_gone(&[pid], wait_s.min(1.5), if starts.is_empty() { None } else { Some(&starts) });
-                if kill_hard_worker(&act_lock, win, pid, owner, pid_start, owner_start) {
+                if kill_hard_worker(&act_lock, win, pid, owner, sure, pid_start, owner_start) {
                     "ended"
                 } else {
                     "still running"
@@ -1223,7 +1301,7 @@ impl<'a> DaemonCtx<'a> {
                 }
                 if closed_win {
                     "closed"
-                } else if pid != 0 && procs::send_signal(pid, libc::SIGTERM, pid_start) {
+                } else if sure && pid != 0 && procs::send_signal(pid, libc::SIGTERM, pid_start) {
                     let mut starts = HashMap::new();
                     if let Some(ps) = pid_start {
                         starts.insert(pid, ps);
@@ -1237,25 +1315,23 @@ impl<'a> DaemonCtx<'a> {
                     "still running"
                 }
             };
-            let _ = tx.send(WorkerMsg::EndTaskDone { gen, key, result });
+            let _ = tx.send(WorkerMsg::EndTask { gen, key, result });
             notify_wake(wfd);
         });
     }
 
     fn force_kill(&mut self, row: Row) {
         if procs::automation_blocked() {
-            self.say(format!(
-                "Refused in {}: no process was signalled.",
-                procs::automation_label()
-            ));
+            self.say(format_automation_refused());
             return;
         }
         let key = row.key();
-        self.set_row_state(key, "Ending\u{2026}");
+        self.set_row_state(key, i18n::tr("Ending\u{2026}"));
         let gen = self.generation;
         let win = row.win;
         let pid = row.pid;
         let owner = row.owner;
+        let sure = row.sure;
         let pid_start = row.pid_start;
         let owner_start = row.owner_start;
         let tx = self.tx.clone();
@@ -1265,8 +1341,8 @@ impl<'a> DaemonCtx<'a> {
         thread::spawn(move || {
             let refused = procs::automation_blocked();
             if !refused {
-                if pid != 0 {
-                    let _ = kill_hard_worker(&act_lock, win, pid, owner, pid_start, owner_start);
+                if sure && pid != 0 {
+                    let _ = kill_hard_worker(&act_lock, win, pid, owner, true, pid_start, owner_start);
                 } else if win != 0 {
                     if let Ok((wconn, _)) = RustConnection::connect(None) {
                         let _g = act_lock.lock();
@@ -1274,31 +1350,38 @@ impl<'a> DaemonCtx<'a> {
                     }
                 }
             }
-            let _ = tx.send(WorkerMsg::ForceKillDone { gen, key, refused });
+            let _ = tx.send(WorkerMsg::ForceKill { gen, key, refused });
             notify_wake(wfd);
         });
     }
 
     fn kill_game(&mut self, row: Row) {
         if procs::automation_blocked() {
-            self.say(format!(
-                "Refused in {}: no process was signalled.",
-                procs::automation_label()
-            ));
+            self.say(format_automation_refused());
             return;
         }
         let key = row.key();
-        self.set_row_state(key, "Ending the game\u{2026}");
+        self.set_row_state(key, i18n::tr("Ending the game\u{2026}"));
         let gen = self.generation;
         let win = row.win;
-        let members: Vec<u32> = row
-            .group
-            .iter()
-            .copied()
-            .filter(|&p| procs::protection(p) != Protection::Critical)
-            .collect();
-        let starts = row.group_starts.clone();
-        let root_pid = row.group_root;
+        let members: Vec<u32> = if row.sure {
+            row.group
+                .iter()
+                .copied()
+                .filter(|&p| {
+                    procs::signal_pid(p).is_some()
+                        && procs::protection(p) != Protection::Critical
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let starts = if row.sure {
+            row.group_starts.clone()
+        } else {
+            HashMap::new()
+        };
+        let root_pid = if row.sure { row.group_root } else { None };
         let root_start = root_pid.and_then(|r| starts.get(&r).copied());
         let tx = self.tx.clone();
         let wfd = self.wfd;
@@ -1312,7 +1395,7 @@ impl<'a> DaemonCtx<'a> {
                     x11_cad::kill_client(&wconn, win);
                 }
             }
-            let _ = tx.send(WorkerMsg::KillGameDone {
+            let _ = tx.send(WorkerMsg::KillGame {
                 gen,
                 key,
                 refused: res.refused,
@@ -1322,6 +1405,10 @@ impl<'a> DaemonCtx<'a> {
     }
 
     fn start_pick(&mut self) {
+        if self.is_locked_or_obscured() {
+            self.hide();
+            return;
+        }
         self.picking = true;
         self.model.page = "pick";
         // Release page grab & unmap page, map slim banner & grab pointer with HiDPI crosshair!
@@ -1370,33 +1457,34 @@ impl<'a> DaemonCtx<'a> {
         if hit_win == 0 {
             self.model.default_focus();
             if at.is_some() {
-                self.say("No window there.");
+                self.say(i18n::tr("No window there."));
             }
             self.repaint_page_opts(false, true);
             return;
         }
 
-        let (mut pid, sure) = x11_cad::window_pid(self.conn, &self.atoms, self.xres_ok, hit_win);
+        let (mut pid, mut sure) = x11_cad::window_pid(self.conn, &self.atoms, self.xres_ok, hit_win);
         let mut owner = pid;
         let claimed = x11_cad::claimed_pid(self.conn, &self.atoms, hit_win);
         if claimed != 0 && claimed != pid {
             let (rp, ro) = procs::resolve(if sure { pid } else { 0 }, claimed);
             pid = rp;
             owner = ro;
+            sure = sure && owner != 0;
         }
         let (title, name, mut klass) = x11_cad::window_text(self.conn, &self.atoms, hit_win);
-        if pid != 0 {
+        if sure && pid != 0 {
             let exe = procs::exe_name(pid);
             if !exe.is_empty() {
                 klass = exe;
             }
         }
-        let (root_g, members) = if pid != 0 {
+        let (root_g, members) = if sure && pid != 0 {
             procs::game_group(pid)
         } else {
             (None, Vec::new())
         };
-        let prot = if pid != 0 {
+        let prot = if sure && pid != 0 {
             procs::protection(pid)
         } else {
             Protection::None
@@ -1409,8 +1497,12 @@ impl<'a> DaemonCtx<'a> {
             format!("window 0x{hit_win:x}")
         };
         let row_app = if !klass.is_empty() { klass } else { name };
-        let group_starts = procs::snapshot_identities(&members);
-        let row_group = if members.len() > 1 || root_g.is_some() {
+        let group_starts = if sure {
+            procs::snapshot_identities(&members)
+        } else {
+            HashMap::new()
+        };
+        let row_group = if sure && (members.len() > 1 || root_g.is_some()) {
             members
         } else {
             Vec::new()
@@ -1419,15 +1511,19 @@ impl<'a> DaemonCtx<'a> {
             win: hit_win,
             title: row_title,
             app: row_app.clone(),
-            appid: if pid != 0 {
+            appid: if sure && pid != 0 {
                 procs::appid_of(pid)
             } else {
                 String::new()
             },
             pid,
-            pid_start: if pid != 0 { procs::pid_start(pid) } else { None },
+            pid_start: if sure && pid != 0 {
+                procs::pid_start(pid)
+            } else {
+                None
+            },
             owner,
-            owner_start: if owner != 0 {
+            owner_start: if sure && owner != 0 {
                 procs::pid_start(owner)
             } else {
                 None
@@ -1455,11 +1551,18 @@ impl<'a> DaemonCtx<'a> {
             } else if !row_app.is_empty() {
                 row_app
             } else {
-                "That window".to_string()
+                i18n::tr("That window").to_string()
             };
-            self.say(format!(
-                "{who} is part of the system and can't be ended here."
-            ));
+            if i18n::current_locale() == "en" {
+                self.say(format!(
+                    "{who} is part of the system and can't be ended here."
+                ));
+            } else {
+                self.say(format!(
+                    "{who}: {}",
+                    i18n::tr("part of the system: can't be ended here")
+                ));
+            }
             self.repaint_page_opts(false, true);
             return;
         }
@@ -1468,7 +1571,7 @@ impl<'a> DaemonCtx<'a> {
     }
 
     fn handle_key(&mut self, keycode: u8, down: bool) {
-        if is_session_locked() {
+        if self.is_locked_or_obscured() {
             self.hide();
             return;
         }
@@ -1481,7 +1584,7 @@ impl<'a> DaemonCtx<'a> {
         }
         let before = self.model.focus.clone();
         let act = self.model.key(ks, down);
-        if down {
+        if down && self.test_mode {
             self.keylog
                 .push(json!([format!("0x{ks:x}"), before, self.model.focus, act]));
             if self.keylog.len() > 12 {
@@ -1495,7 +1598,7 @@ impl<'a> DaemonCtx<'a> {
     }
 
     fn handle_button(&mut self, detail: u8, _time: u32, down: bool, x: i32, y: i32) {
-        if is_session_locked() {
+        if self.is_locked_or_obscured() {
             self.hide();
             return;
         }
@@ -1562,24 +1665,21 @@ impl<'a> DaemonCtx<'a> {
 
     fn handle_worker_msg(&mut self, msg: WorkerMsg) {
         match msg {
-            WorkerMsg::EndTaskDone { gen, key, result } => {
+            WorkerMsg::EndTask { gen, key, result } => {
                 if gen != self.generation || !self.shown {
                     return;
                 }
                 match result {
                     "refused" => {
                         self.set_row_state(key, "");
-                        self.say(format!(
-                            "Refused in {}: no process was signalled.",
-                            procs::automation_label()
-                        ));
+                        self.say(format_automation_refused());
                     }
                     "closed" | "ended" => {
                         self.stats.kills = self.stats.kills.saturating_add(1);
                         self.row_gone(key);
                     }
                     _ => {
-                        self.set_row_state(key, "didn't close: press F to force kill");
+                        self.set_row_state(key, i18n::tr("didn't close: press F to force kill"));
                         if let Some(pos) = self.model.rows.iter().position(|r| r.key() == key) {
                             self.model.focus_to(&format!("force:{pos}"), true);
                         }
@@ -1587,62 +1687,56 @@ impl<'a> DaemonCtx<'a> {
                 }
                 self.repaint_page();
             }
-            WorkerMsg::ForceKillDone { gen, key, refused } => {
+            WorkerMsg::ForceKill { gen, key, refused } => {
                 if gen != self.generation || !self.shown {
                     return;
                 }
                 if refused {
                     self.set_row_state(key, "");
-                    self.say(format!(
-                        "Refused in {}: no process was signalled.",
-                        procs::automation_label()
-                    ));
+                    self.say(format_automation_refused());
                 } else {
                     self.stats.kills = self.stats.kills.saturating_add(1);
                     self.row_gone(key);
                 }
                 self.repaint_page();
             }
-            WorkerMsg::KillGameDone { gen, key, refused } => {
+            WorkerMsg::KillGame { gen, key, refused } => {
                 if gen != self.generation || !self.shown {
                     return;
                 }
                 if refused {
                     self.set_row_state(key, "");
-                    self.say(format!(
-                        "Refused in {}: no process was signalled.",
-                        procs::automation_label()
-                    ));
+                    self.say(format_automation_refused());
                 } else {
                     self.stats.kills = self.stats.kills.saturating_add(1);
                     self.row_gone(key);
                 }
                 self.repaint_page();
             }
-            WorkerMsg::SignoutDone { gen, code } => {
+            WorkerMsg::Signout { gen, code } => {
                 if gen != self.generation || !self.shown {
                     return;
                 }
                 if code == Some(0) {
                     self.hide();
                 } else {
-                    self.say("The session didn't answer the sign-out request. Nothing was forced.");
+                    self.say(i18n::tr("The session didn't answer the sign-out request. Nothing was forced."));
                     self.repaint_page();
                 }
             }
-            WorkerMsg::PowerDialogDone { code } => {
+            WorkerMsg::PowerDialog { code } => {
                 self.pending_power_dialog = None;
-                if code != Some(0) && !is_session_locked() {
+                if code != Some(0) && !self.is_locked_or_obscured() {
                     let r = self.show("fallback", None, None);
                     if r.starts_with("OK") {
                         self.model.power_open = true;
                         self.model.focus_to(POWER_ROWS[0].0, true);
-                        self.say("The taskbar didn't answer. Use Shut down or Restart here.");
+                        self.say(i18n::tr("The taskbar didn't answer. Use Shut down or Restart here."));
                         self.repaint_page();
                     }
                 }
             }
-            WorkerMsg::TroubleshootDone {
+            WorkerMsg::Troubleshoot {
                 gen,
                 act,
                 code,
@@ -1657,16 +1751,33 @@ impl<'a> DaemonCtx<'a> {
                 } else {
                     raw.trim_end_matches('\u{2026}')
                 };
+                let is_en = i18n::current_locale() == "en";
                 let msg = match code {
-                    Some(0) => format!("{what}: done."),
-                    None => format!("{what}: no answer yet (still running)."),
+                    Some(0) => {
+                        if is_en {
+                            format!("{what}: done.")
+                        } else {
+                            format!("{what}: {}", i18n::tr("Done"))
+                        }
+                    }
+                    None => {
+                        if is_en {
+                            format!("{what}: no answer yet (still running).")
+                        } else {
+                            format!("{what}: {}", i18n::tr("still running"))
+                        }
+                    }
                     Some(c) => {
                         let d = if !detail.is_empty() {
                             detail
                         } else {
                             format!("exit {c}")
                         };
-                        format!("{what}: failed ({d}).")
+                        if is_en {
+                            format!("{what}: failed ({d}).")
+                        } else {
+                            format!("{what}: {} ({d})", i18n::tr("Failed"))
+                        }
                     }
                 };
                 self.say(msg);
@@ -1793,6 +1904,7 @@ fn kill_hard_worker(
     win: Window,
     pid: u32,
     owner: u32,
+    sure: bool,
     pid_start: Option<u64>,
     owner_start: Option<u64>,
 ) -> bool {
@@ -1800,39 +1912,51 @@ fn kill_hard_worker(
         return false;
     }
     let mut targets = Vec::new();
-    for p in [pid, owner] {
-        if p > 1 && !targets.contains(&p) && procs::protection(p) == Protection::None {
-            targets.push(p);
-        }
-    }
-    if targets.is_empty() && pid > 1 && procs::protection(pid) != Protection::Critical {
-        targets.push(pid);
-    }
     let mut starts = HashMap::new();
-    if pid != 0 {
-        if let Some(s) = pid_start {
-            starts.insert(pid, s);
+    let mut helpers = Vec::new();
+    let mut helper_starts = HashMap::new();
+    if sure {
+        for p in [pid, owner] {
+            if procs::signal_pid(p).is_some()
+                && !targets.contains(&p)
+                && procs::protection(p) == Protection::None
+            {
+                targets.push(p);
+            }
         }
-    }
-    if owner != 0 {
-        if let Some(s) = owner_start {
-            starts.insert(owner, s);
+        if targets.is_empty()
+            && procs::signal_pid(pid).is_some()
+            && procs::protection(pid) != Protection::Critical
+        {
+            targets.push(pid);
         }
-    }
-    for &p in &targets {
-        starts
-            .entry(p)
-            .or_insert_with(|| procs::pid_start(p).unwrap_or(0));
-    }
-    let helpers = if pid != 0 && procs::same_process(pid, starts.get(&pid).copied()) {
-        procs::wine_helpers(pid, &targets)
-    } else {
-        Vec::new()
-    };
-    let helper_starts = procs::snapshot_identities(&helpers);
+        if procs::signal_pid(pid).is_some() {
+            if let Some(s) = pid_start.filter(|&v| v > 0) {
+                starts.insert(pid, s);
+            }
+        }
+        if procs::signal_pid(owner).is_some() {
+            if let Some(s) = owner_start.filter(|&v| v > 0) {
+                starts.insert(owner, s);
+            }
+        }
+        for &p in &targets {
+            if let std::collections::hash_map::Entry::Vacant(e) = starts.entry(p) {
+                if let Some(s) = procs::pid_start(p).filter(|&v| v > 0) {
+                    e.insert(s);
+                }
+            }
+        }
+        if pid != 0 && procs::same_process(pid, starts.get(&pid).copied()) {
+            helpers = procs::wine_helpers(pid, &targets);
+        }
+        helper_starts = procs::snapshot_identities(&helpers);
 
-    for &p in &targets {
-        procs::send_signal(p, libc::SIGKILL, starts.get(&p).copied());
+        for &p in &targets {
+            if let Some(&s) = starts.get(&p) {
+                procs::send_signal(p, libc::SIGKILL, Some(s));
+            }
+        }
     }
     if win != 0 {
         if let Ok((wconn, _)) = RustConnection::connect(None) {
@@ -1840,11 +1964,10 @@ fn kill_hard_worker(
             x11_cad::kill_client(&wconn, win);
         }
     }
-    let gone = if targets.is_empty() {
-        true
-    } else {
-        procs::wait_gone(&targets, 2.0, Some(&starts))
-    };
+    if !sure || targets.is_empty() {
+        return true;
+    }
+    let gone = procs::wait_gone(&targets, 2.0, Some(&starts));
     if gone && pid != 0 && !helpers.is_empty() {
         let current_helpers = procs::wine_helpers(pid, &targets);
         let pid_dead = !procs::same_process(pid, starts.get(&pid).copied());
@@ -1853,7 +1976,9 @@ fn kill_hard_worker(
             .filter(|h| pid_dead || current_helpers.contains(h))
             .collect();
         for &h in &to_kill {
-            procs::send_signal(h, libc::SIGKILL, helper_starts.get(&h).copied());
+            if let Some(&s) = helper_starts.get(&h) {
+                procs::send_signal(h, libc::SIGKILL, Some(s));
+            }
         }
         procs::wait_gone(&to_kill, 1.0, Some(&helper_starts));
     }
@@ -1925,6 +2050,7 @@ fn run_daemon_once(initial_show: bool) -> i32 {
 }
 
 fn run_interactive(mode: RunMode) -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     install_signals();
@@ -2061,6 +2187,7 @@ fn run_interactive(mode: RunMode) -> i32 {
     let mut watcher = FileWatcher::new(&[
         paths::shell_file("theme.json"),
         paths::shell_file("fonts.json"),
+        i18n::locale_file(),
         config_path(),
     ])
     .ok();
@@ -2290,7 +2417,7 @@ fn run_interactive(mode: RunMode) -> i32 {
             let now = Instant::now();
             if now.saturating_duration_since(ctx.last_lock_check) >= Duration::from_millis(150) {
                 ctx.last_lock_check = now;
-                if is_session_locked() {
+                if ctx.is_locked_or_obscured() {
                     ctx.hide();
                 }
             }
@@ -2384,7 +2511,7 @@ fn run_interactive(mode: RunMode) -> i32 {
                             }
                         } else {
                             let mut tmp_surf = ShmSurface::new(&conn);
-                            let _ = tmp_surf.ensure_size(&conn, ctx.scr_w as u32, ctx.scr_h as u32);
+                            tmp_surf.ensure_size(&conn, ctx.scr_w as u32, ctx.scr_h as u32);
                             let (lk, _, _) = ctx.current_look();
                             render_page(
                                 &mut tmp_surf,
@@ -2430,9 +2557,10 @@ fn run_interactive(mode: RunMode) -> i32 {
             }
         }
 
-        // 5. Live inotify on shell theme/fonts + cad config
+        // 5. Live inotify on shell theme/fonts/locale + cad config
         if let Some(ref mut w) = watcher {
             if !w.drain_changes().is_empty() {
+                let _ = i18n::reload_active_locale();
                 ctx.settings = read_effective_settings(&keys);
                 ctx.model.footer = ctx.setting_bool("show_footer_limits", true);
                 let new_mode = match theme::font_smoothing() {
@@ -2482,30 +2610,29 @@ fn run_interactive(mode: RunMode) -> i32 {
             next_ms as libc::c_int
         };
 
-        let mut pfds = [libc::pollfd {
-            fd: -1,
-            events: 0,
-            revents: 0,
-        }; 4];
-        let mut nfds = 0usize;
+        let mut pfds = Vec::with_capacity(8);
         let mut push_fd = |fd: libc::c_int| {
-            if fd >= 0 && nfds < pfds.len() {
-                pfds[nfds] = libc::pollfd {
+            if fd >= 0 {
+                pfds.push(libc::pollfd {
                     fd,
                     events: libc::POLLIN,
                     revents: 0,
-                };
-                nfds += 1;
+                });
             }
         };
         push_fd(xfd);
         if let Some(fd) = sfd {
             push_fd(fd);
         }
+        if let Some(ref srv) = server {
+            for cfd in srv.client_fds() {
+                push_fd(cfd);
+            }
+        }
         push_fd(w_rfd);
         push_fd(ifd);
         unsafe {
-            libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms);
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
         }
     }
 
@@ -2844,6 +2971,7 @@ fn shot_row(win: u32, title: &str, pid: u32, kind: &'static str, culprit: bool, 
 }
 
 fn cmd_standalone(args: &[String]) -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     let t0 = Instant::now();
     let mut theme_arg: Option<String> = None;
@@ -2955,7 +3083,7 @@ fn cmd_standalone(args: &[String]) -> i32 {
     }
 
     let mut surface = ShmSurface::new(&conn);
-    let _ = surface.ensure_size(&conn, scr_w as u32, scr_h as u32);
+    surface.ensure_size(&conn, scr_w as u32, scr_h as u32);
     render_page(&mut surface, &mut text_engine, &model, &lk, None);
     let _ = conn.map_window(win);
     let _ = surface.present(&conn, win, gc, depth);
@@ -2980,10 +3108,12 @@ fn cmd_standalone(args: &[String]) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         println!(
@@ -3065,14 +3195,39 @@ fn __nfua_orig_main() {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_not_started_text_dry_run_wording() {
+        struct Restore(String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(&self.0);
+            }
+        }
+        let _lk = crate::TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = i18n::active_locale();
+        let _restore = Restore(prev);
+
+        let _ = i18n::set_active_locale("en");
         assert_eq!(not_started_text("Could not start", "dry-run"), "Dry-run mode: nothing was started.");
         assert_eq!(not_started_text("Sign out could not start", "dry-run"), "Dry-run mode: nothing was started.");
         assert_eq!(not_started_text("Could not start", "display-fix is not installed"), "Could not start: display-fix is not installed");
+
+        let _ = i18n::set_active_locale("uk");
+        assert_ne!(not_started_text("Could not start", "dry-run"), "Dry-run mode: nothing was started.");
+        let lock_uk = i18n::tr("Lock");
+        assert_ne!(lock_uk, "Lock");
+        let m = Model::new(1920, 1080, 1.0, None);
+        let items = m.layout();
+        assert_eq!(items.iter().find(|it| it.id == "lock").map(|it| it.label.as_str()), Some(lock_uk));
+        assert_eq!(items.iter().find(|it| it.id == "cancel").map(|it| it.label.as_str()), Some(i18n::tr("Cancel")));
+        assert_eq!(actions::done_text("ts:taskbar"), i18n::tr("Restarting the taskbar\u{2026}"));
+        assert_eq!(hang::kind_text("hung"), i18n::tr("Not responding"));
     }
 
     #[test]
@@ -3104,5 +3259,25 @@ mod tests {
         assert_eq!(eff.get("grab_settle_ms"), Some(&json!(150)));
         assert_eq!(eff.get("show_footer_limits"), Some(&json!(true)));
         assert_eq!(eff.get("end_wait_ms"), Some(&json!(2000)));
+    }
+
+    #[test]
+    fn test_lock_check_ignores_env_outside_test_and_test_mode_is_strict() {
+        // Outside test mode, NFUA_CAD_LOCKED=0 must never unlock (test override is only honoured in test mode),
+        // and lockwatch with fail_closed=true & query_logind=false fails closed when state is unknown.
+        let opts = LockCheckOptions {
+            fail_closed: true,
+            override_var: "NFUA_LOCK_STATE",
+            allow_test_override: Some(false),
+            marker_dir_override: Some(Path::new("/nonexistent-cad-lock-dir")),
+            query_logind: false,
+        };
+        assert_eq!(
+            lockwatch::session_lock_state(&opts),
+            lockwatch::LockState::UnknownFailClosed
+        );
+        assert!(lockwatch::session_lock_state(&opts).is_locked());
+        assert!(!is_session_locked_with(true, Some("0")));
+        assert!(is_session_locked_with(true, Some("1")));
     }
 }

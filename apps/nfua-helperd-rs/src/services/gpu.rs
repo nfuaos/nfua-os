@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use zbus::message::Body;
 
 const ACTION: &str = "io.github.nfuaos.gpu.set-power-limit";
+const PLAN_ACTION: &str = "io.github.nfuaos.gpu.apply-power-plan";
 const SERVICE_VERSION: &str = "1.5";
 
 const METHODS: &[Method] = &[
@@ -407,10 +408,11 @@ fn boot_plan(p: &Policy) -> &str {
 }
 
 /// The Intel graphics clock floor (GT min, MHz) of a plan, from the lowest (RPn) to the highest (RP0).
-fn intel_floor(plan: &str, battery: bool, rpn: u32, rp0: u32) -> u32 {
+/// On battery, power-saver, or laptop balanced, leaves `gt_min_freq_mhz` at hardware default (`RPn`).
+fn intel_floor(plan: &str, laptop: bool, battery: bool, rpn: u32, rp0: u32) -> u32 {
     let span = u64::from(rp0.saturating_sub(rpn));
     let up = |pct: u64| rpn.saturating_add(u32::try_from(span * pct / 100).unwrap_or(u32::MAX));
-    if battery || plan == "power-saver" {
+    if battery || plan == "power-saver" || (laptop && plan == "balanced") {
         return rpn;
     }
     match plan {
@@ -439,9 +441,8 @@ fn read_trim(p: &Path) -> Option<String> {
 pub struct Gpu {
     cfg: Config,
     runner: Arc<dyn Runner>,
-    /// One clock change at a time: `ApplyPowerPlan` is open and runs outside the service lock.
     clocks: Mutex<()>,
-    /// The same for the processor clocks (`ApplyCpuPowerPlan` is open too).
+    /// One processor clock change at a time.
     cpu: Mutex<()>,
 }
 
@@ -508,6 +509,19 @@ impl Gpu {
     }
 
     fn info_json(&self) -> Result<Value> {
+        if self.nvidia_rtd3_suspended() {
+            return Ok(json!({
+                "version": SERVICE_VERSION,
+                "nvidia_rtd3_suspended": true,
+                "limits": Value::Null,
+                "unit": UNIT,
+                "unit_value": Value::Null,
+                "unit_state": "missing",
+                "card": Value::Null,
+                "telemetry": Value::Null,
+                "clocks": self.clocks_json(None, Vec::new()),
+            }));
+        }
         let c = self.card()?;
         let l = self.limits(&c)?;
         let (state, watts) = match self.unit(&c) {
@@ -893,10 +907,11 @@ impl Gpu {
 
     /// Set the Intel GT floors of a plan: one reply entry per tile.
     fn apply_intel(&self, gts: &[IntelGt], plan: &str, battery: bool) -> Result<Vec<Value>> {
+        let laptop = self.is_laptop();
         let mut done = Vec::new();
         for g in gts {
             let max = read_trim(&g.max_file).and_then(|t| t.parse::<u32>().ok()).filter(|m| *m >= g.rpn);
-            let floor = intel_floor(plan, battery, g.rpn, g.rp0).min(max.unwrap_or(g.rp0));
+            let floor = intel_floor(plan, laptop, battery, g.rpn, g.rp0).min(max.unwrap_or(g.rp0));
             store::write_attr(&g.min_file, &floor.to_string())
                 .map_err(|e| HelperError::failed(format!("{} could not be set: {e}", g.min_file.display())))?;
             done.push(json!({
@@ -920,6 +935,15 @@ impl Gpu {
 
     /// The AMD and Intel part of a plan; `None` without such graphics.
     fn apply_integrated(&self, plan: &str, battery: bool) -> Result<Option<Value>> {
+        self.apply_integrated_inner(plan, battery, true)
+    }
+
+    fn apply_integrated_inner(
+        &self,
+        plan: &str,
+        battery: bool,
+        has_saved_policy: bool,
+    ) -> Result<Option<Value>> {
         let (amd, intel) = (self.amd_cards(), self.intel_gts());
         if amd.is_empty() && intel.is_empty() {
             return Ok(None);
@@ -930,7 +954,8 @@ impl Gpu {
             v["amd"] = json!({"level": level, "cards": self.apply_amd(&amd, level)?});
         }
         if !intel.is_empty() {
-            v["intel"] = json!(self.apply_intel(&intel, plan, battery)?);
+            let intel_plan = if has_saved_policy { plan } else { "power-saver" };
+            v["intel"] = json!(self.apply_intel(&intel, intel_plan, battery)?);
         }
         Ok(Some(v))
     }
@@ -998,8 +1023,8 @@ const INTEL_NO_TURBO: &str = "/sys/devices/system/cpu/intel_pstate/no_turbo";
 /// `1` = turbo (boost) on.
 const CPUFREQ_BOOST: &str = "/sys/devices/system/cpu/cpufreq/boost";
 /// SMBIOS chassis types of portable computers: portable, laptop, notebook, hand held, sub notebook,
-/// tablet, convertible.
-const LAPTOP_CHASSIS: &[u32] = &[8, 9, 10, 11, 14, 31, 32];
+/// tablet (30), convertible (31), detachable (32).
+const LAPTOP_CHASSIS: &[u32] = &[8, 9, 10, 11, 14, 30, 31, 32];
 const BIOS_LOCKED: &str = "CPU frequency scaling is locked in firmware/BIOS (fixed clock)";
 const NO_CPUFREQ: &str = "CPU frequency scaling is not exposed by the kernel (locked in BIOS/firmware)";
 /// Drivers that pick the frequency themselves from the energy preference (EPP): there `powersave` is
@@ -1599,7 +1624,9 @@ pub fn cpu_boot_apply(cfg: Config, runner: Arc<dyn Runner>, say: &dyn Fn(&str)) 
 /// is 1 only when a card refused the clocks.
 pub fn boot_apply(cfg: Config, runner: Arc<dyn Runner>, say: &dyn Fn(&str)) -> i32 {
     let g = Gpu::new(cfg, runner);
-    let p = g.policy().unwrap_or_else(Policy::boot_default);
+    let saved_policy = g.policy();
+    let has_saved = saved_policy.is_some();
+    let p = saved_policy.unwrap_or_else(Policy::boot_default);
     if g.on_battery() {
         say("NFUA OS GPU clocks: on battery power, the card keeps its stock clocks");
         return 0;
@@ -1629,7 +1656,7 @@ pub fn boot_apply(cfg: Config, runner: Arc<dyn Runner>, say: &dyn Fn(&str)) -> i
         }
     }
     let plan = boot_plan(&p);
-    match g.apply_integrated(plan, false) {
+    match g.apply_integrated_inner(plan, false, has_saved) {
         Ok(Some(v)) => say(&format!("NFUA OS GPU clocks: {plan} on the integrated graphics ({v})")),
         Ok(None) if nvidia.is_none() && !rtd3 => {
             say("NFUA OS GPU clocks: no NVIDIA card and no AMD or Intel graphics here, nothing to do")
@@ -1669,14 +1696,13 @@ impl Service for Gpu {
                 })
             }
             "ApplyPowerPlan" => {
-                // Open: only the four fixed plans, each within the card's own range.
                 let (plan,): (String,) = args(body)?;
                 if !PLANS.contains(&plan.as_str()) {
                     return Err(HelperError::invalid(format!(
                         "unknown power plan {:?}: one of {}", super::brief(&plan), PLANS.join(", ")
                     )));
                 }
-                Prepared::new(Access::Open, json!({"plan": plan}), move |_| {
+                Prepared::new(Access::Change(PLAN_ACTION), json!({"plan": plan}), move |_| {
                     self.apply_plan(&plan).map(|v| Reply::Text(v.to_string()))
                 })
             }
@@ -1696,14 +1722,13 @@ impl Service for Gpu {
                 })
             }
             "ApplyCpuPowerPlan" => {
-                // Open: only the four fixed presets, each within the processor's own range.
                 let (plan,): (String,) = args(body)?;
                 if !PLANS.contains(&plan.as_str()) {
                     return Err(HelperError::invalid(format!(
                         "unknown power plan {:?}: one of {}", super::brief(&plan), PLANS.join(", ")
                     )));
                 }
-                Prepared::new(Access::Open, json!({"plan": plan}), move |_| {
+                Prepared::new(Access::Change(PLAN_ACTION), json!({"plan": plan}), move |_| {
                     self.apply_cpu_plan(&plan).map(|v| Reply::Text(v.to_string()))
                 })
             }
@@ -2005,10 +2030,16 @@ mod tests {
             let v = b.json("ApplyPowerPlan", &(plan,));
             assert_eq!((&v["applied_mode"], &v["on_battery"]), (&json!(mode), &json!(false)), "{plan}");
             assert_eq!(clock_calls(&run), want.to_vec(), "{plan}");
-            // Open: no prompt.
-            assert!(b.auth.asked.lock().unwrap().is_empty());
+            assert_eq!(b.auth.asked.lock().unwrap().last().map(|a| a.0.as_str()), Some(PLAN_ACTION));
             let c = &b.json("GetInfo", &())["clocks"];
             assert_eq!((&c["mode"], &c["plan"], &c["follow_power_plan"]), (&json!(mode), &json!(plan), &json!(true)));
+        }
+        // Refused callers never change clocks on ApplyPowerPlan.
+        for (answer, gate, kind) in refusals() {
+            let (r, run) = rtx("gpu-plan-deny");
+            let b = Bench::with(&r.config(), Arc::new(Gpu::new(r.config(), run.clone())), answer, gate);
+            assert_eq!(b.error("ApplyPowerPlan", &("balanced",)), kind);
+            assert!(clock_calls(&run).is_empty());
         }
         // The user's core cap stays; a cap the card no longer has is dropped.
         for (cap, want) in [(2400, "-lgc 210,2400"), (9000, "-rgc")] {

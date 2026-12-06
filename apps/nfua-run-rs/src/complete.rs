@@ -710,9 +710,9 @@ fn lcs_match_count(a: &[char], b: &[char]) -> usize {
     let mut best_i = 0usize;
     let mut best_j = 0usize;
     let mut dp = vec![0usize; b.len() + 1];
-    for i in 0..a.len() {
+    for (i, &ca) in a.iter().enumerate() {
         for j in (0..b.len()).rev() {
-            if a[i] == b[j] {
+            if ca == b[j] {
                 dp[j + 1] = dp[j] + 1;
                 if dp[j + 1] > best_len {
                     best_len = dp[j + 1];

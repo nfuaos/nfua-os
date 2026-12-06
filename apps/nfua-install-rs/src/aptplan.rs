@@ -71,6 +71,25 @@ pub const REAL_OPTIONS: &[&str] = &[
     "APT::Color=0",
 ];
 
+/// Strictly validate a Flatpak application ID (`org.example.App`, no leading `-`).
+pub fn valid_flatpak_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 255 || id.starts_with('-') || !id.contains('.') {
+        return false;
+    }
+    let mut segs = 0usize;
+    for seg in id.split('.') {
+        if seg.is_empty()
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return false;
+        }
+        segs += 1;
+    }
+    segs >= 2
+}
+
 /// Validate a Debian package name (`name` or `name:arch`).
 pub fn valid_package(name: &str) -> bool {
     if name.is_empty() || name.len() > 160 {
@@ -156,6 +175,7 @@ pub struct PlanRequest {
     pub packages: Vec<String>,
     pub remove: Vec<String>,
     pub deb: Option<String>,
+    pub deb_sha256: Option<String>,
     pub accept_remove: Vec<String>,
     pub accept_downgrade: Vec<String>,
     /// The user ticked the publisher licence of a package that asks for one (see `licence`).
@@ -207,6 +227,10 @@ pub struct AptPlan {
     pub counts: PlanCounts,
     pub retried_after_refresh: bool,
     pub needs_i386: bool,
+    /// Every error is a stale local package list (see [`is_stale_cache_message`]): nothing is
+    /// broken, the lists just predate what is installed or published. Shown as a calm
+    /// "out of date" hint, and fixed by the next `apt-get update`.
+    pub stale_cache: bool,
 }
 
 impl AptPlan {
@@ -260,6 +284,7 @@ impl AptPlan {
             "warnings": self.warnings,
             "retried_after_refresh": self.retried_after_refresh,
             "needs_i386": self.needs_i386,
+            "stale_cache": self.stale_cache,
             "red": red,
             "counts": {
                 "upgraded": self.counts.upgraded,
@@ -292,6 +317,24 @@ pub fn build_command(req: &PlanRequest, simulate: bool) -> Result<Vec<String>, S
     }
     if !req.accept_downgrade.is_empty() {
         argv.push("--allow-downgrades".to_string());
+    }
+    match req.op.as_str() {
+        "install" | "remove" | "purge" | "update" | "reinstall" | "change" => {
+            if req.packages.is_empty() && req.remove.is_empty() {
+                return Err(format!("{} requires at least one package name", req.op));
+            }
+            for p in &req.packages {
+                if !valid_package(p) {
+                    return Err(format!("invalid package name {p:?}"));
+                }
+            }
+            for r in &req.remove {
+                if !valid_package(r) {
+                    return Err(format!("invalid package name {r:?}"));
+                }
+            }
+        }
+        _ => {}
     }
     match req.op.as_str() {
         "install" => {
@@ -512,6 +555,7 @@ pub fn parse_simulation(text: &str, rc: i32) -> AptPlan {
     }
 
     plan.ok = rc == 0 && plan.errors.is_empty();
+    plan.stale_cache = !plan.errors.is_empty() && plan.errors.iter().all(|e| is_stale_cache_message(e));
     if !plan.ok && plan.errors.is_empty() {
         let tail: Vec<String> = text
             .lines()
@@ -569,10 +613,8 @@ fn parse_inst_line(line: &str) -> Option<PlanEntry> {
 fn parse_remv_line(line: &str) -> Option<PlanEntry> {
     let (purge, rest) = if let Some(r) = line.strip_prefix("Remv ") {
         (false, r)
-    } else if let Some(r) = line.strip_prefix("Purg ") {
-        (true, r)
     } else {
-        return None;
+        (true, line.strip_prefix("Purg ")?)
     };
     let mut parts = rest.split_whitespace();
     let name = parts.next()?;
@@ -627,6 +669,21 @@ fn parse_already_line(line: &str) -> Option<(String, String)> {
     Some((pkg.to_string(), ver.to_string()))
 }
 
+/// True for APT messages that only mean the local package lists are out of date, e.g.
+/// `Can't find a source to download version '2.41.3-3ubuntu2.4' of 'eject:amd64'` (the lists
+/// name a version that no configured source offers any more) or a vanished list file.
+/// One `apt-get update` fixes them; they are never worth a red error.
+pub fn is_stale_cache_message(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("can't find a source to download version")
+        || low.contains("cannot find a source to download version")
+        || low.contains("package lists or status file could not be parsed or opened")
+        || (low.contains("the package lists") && low.contains("out of date"))
+        || (low.contains("failed to fetch") && low.contains("404"))
+        || low.contains("try running apt-get update")
+        || low.contains("you may want to run apt-get update")
+}
+
 /// R39: True when simulation failed due to missing candidate OR APT 3.0 `solver3` stale-cache
 /// dependency conflict (`unable to satisfy dependencies` / `reached two conflicting assignments`).
 pub fn needs_cache_refresh(plan: &AptPlan) -> bool {
@@ -641,6 +698,7 @@ pub fn needs_cache_refresh(plan: &AptPlan) -> bool {
             || low.contains("reached two conflicting assignments")
             || low.contains("but none of the choices are installable")
             || low.contains("but it is not installable")
+            || is_stale_cache_message(err)
         {
             return true;
         }

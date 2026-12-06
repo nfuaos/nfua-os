@@ -1,0 +1,8 @@
+# This file is sourced by Xsession(5), not executed.
+# nfua-live: the live session's display start (/usr/libexec/nfua-live/display-init): every monitor at its
+# native mode and highest refresh rate, laid out left to right, and the HiDPI scale (scale.json + Xft.dpi)
+# before 70nfua-session-start reads the scale and before the window manager, the desktop and the installer
+# start. Live session only (boot=casper; the installer removes nfua-live). It never stops the sign-in.
+if [ -x /usr/libexec/nfua-live/display-init ] && grep -qw 'boot=casper' /proc/cmdline 2>/dev/null; then
+    timeout 20 /usr/libexec/nfua-live/display-init >/dev/null 2>&1 || true
+fi

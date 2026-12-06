@@ -561,10 +561,10 @@ impl<B: AffinityBackend> Engine<B> {
                         Err(_) => errors += 1,
                     }
                 }
-                None if st.applied_cpus.is_some() => {
-                    if self.backend.set_affinity(tid, &st.orig_cpus).is_ok() {
-                        st.applied_cpus = None;
-                    }
+                None if st.applied_cpus.is_some()
+                    && self.backend.set_affinity(tid, &st.orig_cpus).is_ok() =>
+                {
+                    st.applied_cpus = None;
                 }
                 _ => {}
             }

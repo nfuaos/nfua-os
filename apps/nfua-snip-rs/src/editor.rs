@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::shm_surface::{create_popup_window, ShmSurface};
 use nfua_common_rs::scrollbar::clamp_len;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -55,6 +56,17 @@ enum EditorButton {
     Text,
     Save,
     Paint,
+}
+
+impl EditorButton {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Undo => i18n::tr("Undo"),
+            Self::Text => i18n::tr("Text"),
+            Self::Save => i18n::tr("Save"),
+            Self::Paint => i18n::tr("Paint"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -239,12 +251,27 @@ impl StrokeCanvas {
     }
 }
 
+pub const MAX_EDITOR_DIM: u32 = 8192;
+
+/// Clamp incoming X11 resize dimensions to valid bounds so an extreme `ConfigureNotify`
+/// cannot trigger multi-gigabyte SHM/pixel allocations.
+pub fn clamp_editor_dims(w: u32, h: u32, max_w: u32, max_h: u32) -> Option<(u32, u32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mw = max_w.clamp(1, MAX_EDITOR_DIM);
+    let mh = max_h.clamp(1, MAX_EDITOR_DIM);
+    Some((w.min(mw), h.min(mh)))
+}
+
 /// Native X11 Marker Editor window following `theme.json` `"apps"` mode live.
 pub struct EditorWin {
     pub zfw: ZeroFlickerWindow,
     pub surface: ShmSurface,
     pub width: u32,
     pub height: u32,
+    max_w: u32,
+    max_h: u32,
     pub scale: f32,
     pub mode: ThemeMode,
     pub img_w: u32,
@@ -298,9 +325,15 @@ impl EditorWin {
         let disp_w = ((img_w as f32 * k).ceil() as i32).max(1);
         let disp_h = ((img_h as f32 * k).ceil() as i32).max(1);
 
+        let min_btn_w = editor_button_width(text, scale);
+        let pad_x = (sw_sz / 3).max(6);
+        let gap = (sw_sz / 5).max(4);
+        let btn_gap = (6.0 * scale).round() as i32;
+        let dyn_toolbar_min = pad_x + 6 * (sw_sz + gap) + gap + 4 * min_btn_w + 3 * btn_gap + pad_x;
         let min_area_w = (10 * sw_sz)
             .max((520.0 * scale).round() as i32)
-            .max(editor_toolbar_min_width(sw_sz, scale));
+            .max(editor_toolbar_min_width(sw_sz, scale))
+            .max(dyn_toolbar_min);
         let min_area_h = 4 * sw_sz;
         // `clamp_len`: a screen smaller than the minimum shrinks the window instead of
         // wrapping a negative width into a 4-billion-pixel u32.
@@ -332,7 +365,7 @@ impl EditorWin {
             None,
             mask,
         )?;
-        window_geom::set_window_title(conn, zfw.window, "Snip");
+        window_geom::set_window_title(conn, zfw.window, i18n::tr("Snip"));
         window_geom::set_wm_class(conn, zfw.window, "nfua-snip", "Snip");
 
         let canvas = StrokeCanvas::new(
@@ -346,6 +379,8 @@ impl EditorWin {
             surface: ShmSurface::new(conn),
             width: win_w,
             height: win_h,
+            max_w: (scr_w.max(1920) as u32).min(MAX_EDITOR_DIM),
+            max_h: (scr_h.max(1080) as u32).min(MAX_EDITOR_DIM),
             scale,
             mode,
             img_w,
@@ -356,10 +391,10 @@ impl EditorWin {
             toolbar_h,
             swatch_rects: [PxRect::default(); 6],
             btn_rects: [
-                (PxRect::default(), EditorButton::Undo, "Undo"),
-                (PxRect::default(), EditorButton::Text, "Text"),
-                (PxRect::default(), EditorButton::Save, "Save"),
-                (PxRect::default(), EditorButton::Paint, "Paint"),
+                (PxRect::default(), EditorButton::Undo, EditorButton::Undo.label()),
+                (PxRect::default(), EditorButton::Text, EditorButton::Text.label()),
+                (PxRect::default(), EditorButton::Save, EditorButton::Save.label()),
+                (PxRect::default(), EditorButton::Paint, EditorButton::Paint.label()),
             ],
             hovered_btn: None,
             hovered_swatch: None,
@@ -395,9 +430,12 @@ impl EditorWin {
         }
 
         // 4 buttons on the right: Undo, Text, Save, Paint (matching 06_editor_dark.png)
+        for (_, kind, lbl) in &mut self.btn_rects {
+            *lbl = kind.label();
+        }
         let btn_h = (s - (2.0 * self.scale).round() as i32).max(lh + 8);
         let btn_y = (self.toolbar_h - btn_h) / 2;
-        let btn_w = (76.0 * self.scale).round() as i32;
+        let btn_w = editor_button_width(text, self.scale);
         let btn_gap = (6.0 * self.scale).round() as i32;
         let total_btns_w = 4 * btn_w + 3 * btn_gap;
         let mut bx = (self.width as i32 - pad_x - total_btns_w).max(sx + gap);
@@ -422,6 +460,14 @@ impl EditorWin {
         self.canvas_rect = PxRect::new(cx, cy, cw, ch);
     }
 
+    pub fn refresh_locale(&mut self, conn: &RustConnection, text: &mut Option<TextEngine>) {
+        window_geom::set_window_title(conn, self.zfw.window, i18n::tr("Snip"));
+        self.relayout(text);
+        self.render(text);
+        let _ = self.surface.present(conn, self.zfw.window, self.zfw.gc, self.zfw.depth);
+        let _ = conn.flush();
+    }
+
     pub fn set_theme(&mut self, mode: ThemeMode, conn: &RustConnection, text: &mut Option<TextEngine>) {
         if self.mode == mode {
             return;
@@ -433,7 +479,10 @@ impl EditorWin {
     }
 
     pub fn resize(&mut self, w: u32, h: u32, conn: &RustConnection, text: &mut Option<TextEngine>) {
-        if w == 0 || h == 0 || (w == self.width && h == self.height) {
+        let Some((w, h)) = clamp_editor_dims(w, h, self.max_w, self.max_h) else {
+            return;
+        };
+        if w == self.width && h == self.height {
             return;
         }
         self.width = w;
@@ -806,13 +855,47 @@ pub enum PostBarAction {
     Dismiss,
 }
 
-const POST_BAR_ITEMS: &[(&str, PostBarAction)] = &[
-    ("Pin on screen", PostBarAction::Pin),
-    ("Copy text (OCR)", PostBarAction::Ocr),
-    ("Annotate", PostBarAction::Annotate),
-    ("Show in folder", PostBarAction::ShowFolder),
-    ("×", PostBarAction::Dismiss),
+impl PostBarAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pin => i18n::tr("Pin on screen"),
+            Self::Ocr => i18n::tr("Copy text (OCR)"),
+            Self::Annotate => i18n::tr("Annotate"),
+            Self::ShowFolder => i18n::tr("Show in folder"),
+            Self::Dismiss => "×",
+            Self::None => "",
+        }
+    }
+}
+
+const POST_BAR_ACTIONS: &[PostBarAction] = &[
+    PostBarAction::Pin,
+    PostBarAction::Ocr,
+    PostBarAction::Annotate,
+    PostBarAction::ShowFolder,
+    PostBarAction::Dismiss,
 ];
+
+fn editor_button_width(text: &mut Option<TextEngine>, scale: f32) -> i32 {
+    let base = (76.0 * scale).round() as i32;
+    let pad = (18.0 * scale).round() as i32;
+    let Some(eng) = text.as_mut() else {
+        return base;
+    };
+    let mut best = base;
+    for kind in [
+        EditorButton::Undo,
+        EditorButton::Text,
+        EditorButton::Save,
+        EditorButton::Paint,
+    ] {
+        let w = eng.measure_width(kind.label(), UI_FONT_PX, scale, FontRole::UiRegular) + pad;
+        if w > best {
+            best = w;
+        }
+    }
+    best
+}
 
 pub struct PostBarWin {
     pub win: Window,
@@ -864,13 +947,14 @@ impl PostBarWin {
         let b_pad_y = (4.0 * scale).round() as i32;
         let btn_h = lh + 2 * b_pad_y;
 
-        let mut btn_rects = Vec::with_capacity(POST_BAR_ITEMS.len());
+        let mut btn_rects = Vec::with_capacity(POST_BAR_ACTIONS.len());
         let mut x = pad_x;
-        for &(label, act) in POST_BAR_ITEMS {
+        for &act in POST_BAR_ACTIONS {
+            let label = act.label();
             let tw = text
                 .as_mut()
                 .map(|e| e.measure_width(label, UI_FONT_PX, scale, FontRole::UiRegular))
-                .unwrap_or_else(|| (label.len() as i32) * ((8.0 * scale).round() as i32));
+                .unwrap_or_else(|| (label.chars().count() as i32) * ((8.0 * scale).round() as i32));
             let bw = tw + 2 * b_pad_x;
             btn_rects.push((PxRect::new(x, pad_y, bw, btn_h), act, label));
             x += bw + gap;
@@ -928,6 +1012,43 @@ impl PostBarWin {
         let _ = bar.surface.present(conn, win, gc, depth);
         let _ = conn.flush();
         Ok(bar)
+    }
+
+    pub fn refresh_locale(&mut self, conn: &RustConnection, text: &mut Option<TextEngine>) {
+        let lh = text
+            .as_mut()
+            .map(|e| e.line_metrics(UI_FONT_PX, self.scale, FontRole::UiRegular).2)
+            .unwrap_or_else(|| (16.0 * self.scale).round() as i32)
+            .max(16);
+        let pad_x = (8.0 * self.scale).round() as i32;
+        let pad_y = (6.0 * self.scale).round() as i32;
+        let gap = (6.0 * self.scale).round() as i32;
+        let b_pad_x = (8.0 * self.scale).round() as i32;
+        let b_pad_y = (4.0 * self.scale).round() as i32;
+        let btn_h = lh + 2 * b_pad_y;
+
+        self.btn_rects.clear();
+        let mut x = pad_x;
+        for &act in POST_BAR_ACTIONS {
+            let label = act.label();
+            let tw = text
+                .as_mut()
+                .map(|e| e.measure_width(label, UI_FONT_PX, self.scale, FontRole::UiRegular))
+                .unwrap_or_else(|| (label.chars().count() as i32) * ((8.0 * self.scale).round() as i32));
+            let bw = tw + 2 * b_pad_x;
+            self.btn_rects.push((PxRect::new(x, pad_y, bw, btn_h), act, label));
+            x += bw + gap;
+        }
+        self.width = (x - gap + pad_x).max(120) as u32;
+        self.height = (btn_h + 2 * pad_y).max(32) as u32;
+        let _ = conn.configure_window(
+            self.win,
+            &ConfigureWindowAux::new().width(self.width).height(self.height),
+        );
+        self.surface.ensure_size(conn, self.width, self.height);
+        self.render(text);
+        let _ = self.surface.present(conn, self.win, self.gc, self.depth);
+        let _ = conn.flush();
     }
 
     pub fn render(&mut self, text: &mut Option<TextEngine>) {
@@ -1182,15 +1303,15 @@ impl PinnedWin {
     /// Returns `true` if the pinned window should be closed.
     pub fn handle_button_press(
         &mut self,
-        x: i32,
-        y: i32,
-        root_x: i32,
-        root_y: i32,
+        pos: (i32, i32),
+        root_pos: (i32, i32),
         btn: u8,
         time: u32,
         conn: &RustConnection,
         text: &mut Option<TextEngine>,
     ) -> bool {
+        let (x, y) = pos;
+        let (root_x, root_y) = root_pos;
         if btn == 3 || (btn == 1 && self.close_rect.contains(x, y)) {
             return true;
         }

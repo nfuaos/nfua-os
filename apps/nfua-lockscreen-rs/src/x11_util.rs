@@ -244,9 +244,22 @@ impl XssIdleProbe {
                 display,
                 root,
                 info,
-                close_display: std::mem::transmute(close_disp),
-                xfree: std::mem::transmute(xfree),
-                query_info: std::mem::transmute(query_info),
+                close_display: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
+                >(close_disp),
+                xfree: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int,
+                >(xfree),
+                query_info: std::mem::transmute::<
+                    *mut libc::c_void,
+                    unsafe extern "C" fn(
+                        *mut libc::c_void,
+                        libc::c_ulong,
+                        *mut XScreenSaverInfoRaw,
+                    ) -> libc::c_int,
+                >(query_info),
             })
         }
     }
@@ -254,7 +267,7 @@ impl XssIdleProbe {
     pub fn idle_ms(&self) -> u64 {
         unsafe {
             if (self.query_info)(self.display, self.root, self.info) != 0 {
-                (*self.info).idle as u64
+                (*self.info).idle
             } else {
                 0
             }
@@ -322,32 +335,57 @@ impl XkbMonitor {
                 return None;
             }
             macro_rules! sym {
-                ($s:literal) => {{
+                ($s:literal, $ty:ty) => {{
                     let p = libc::dlsym(h, $s.as_ptr());
                     if p.is_null() {
                         libc::dlclose(h);
                         return None;
                     }
-                    std::mem::transmute(p)
+                    std::mem::transmute::<*mut libc::c_void, $ty>(p)
                 }};
             }
-            let open_disp: unsafe extern "C" fn(*const libc::c_char) -> *mut libc::c_void =
-                sym!(c"XOpenDisplay");
-            let conn_num: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int =
-                sym!(c"XConnectionNumber");
-            let select_details: unsafe extern "C" fn(
-                *mut libc::c_void,
-                libc::c_uint,
-                libc::c_uint,
-                libc::c_ulong,
-                libc::c_ulong,
-            ) -> libc::c_int = sym!(c"XkbSelectEventDetails");
-            let get_state = sym!(c"XkbGetState");
-            let lock_group = sym!(c"XkbLockGroup");
-            let flush: unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int = sym!(c"XFlush");
-            let pending = sym!(c"XPending");
-            let next_event = sym!(c"XNextEvent");
-            let close_display = sym!(c"XCloseDisplay");
+            let open_disp = sym!(
+                c"XOpenDisplay",
+                unsafe extern "C" fn(*const libc::c_char) -> *mut libc::c_void
+            );
+            let conn_num = sym!(
+                c"XConnectionNumber",
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+            );
+            let select_details = sym!(
+                c"XkbSelectEventDetails",
+                unsafe extern "C" fn(
+                    *mut libc::c_void,
+                    libc::c_uint,
+                    libc::c_uint,
+                    libc::c_ulong,
+                    libc::c_ulong,
+                ) -> libc::c_int
+            );
+            let get_state = sym!(
+                c"XkbGetState",
+                unsafe extern "C" fn(*mut libc::c_void, libc::c_uint, *mut XkbStateRec) -> libc::c_int
+            );
+            let lock_group = sym!(
+                c"XkbLockGroup",
+                unsafe extern "C" fn(*mut libc::c_void, libc::c_uint, libc::c_uint) -> libc::c_int
+            );
+            let flush = sym!(
+                c"XFlush",
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+            );
+            let pending = sym!(
+                c"XPending",
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+            );
+            let next_event = sym!(
+                c"XNextEvent",
+                unsafe extern "C" fn(*mut libc::c_void, *mut libc::c_void) -> libc::c_int
+            );
+            let close_display = sym!(
+                c"XCloseDisplay",
+                unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int
+            );
 
             let c_disp = display_name.and_then(|s| CString::new(s).ok());
             let disp = open_disp(
@@ -689,13 +727,14 @@ pub fn notify_desktop(body: &str) {
     if crate::settings::in_hidden_test() {
         return;
     }
+    let summary = nfua_common_rs::i18n::tr("Lock screen");
     let mut cmd = Command::new("notify-send");
     cmd.args([
         "-a",
-        "Lock screen",
+        summary,
         "-i",
         "system-lock-screen",
-        "Lock screen",
+        summary,
         body,
     ])
     .stdin(Stdio::null())

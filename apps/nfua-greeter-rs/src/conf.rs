@@ -11,7 +11,15 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use nfua_common_rs::config;
+use nfua_common_rs::i18n::{self};
+use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
+use nfua_common_rs::paths;
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
+use nfua_common_rs::themes_gallery;
 use serde_json::{json, Value};
+
+pub type Rgb = (u8, u8, u8);
 
 pub const APP: &str = "nfua-greeter";
 pub const INSTALL_DIR: &str = "/usr/local/share/nfua-greeter";
@@ -61,6 +69,8 @@ pub struct GreeterConfig {
     pub font_dir: String,
     pub session: String,
     pub resettable: bool,
+    pub accent: String,
+    pub ui_style: String,
 }
 
 impl Default for GreeterConfig {
@@ -83,6 +93,8 @@ impl Default for GreeterConfig {
             font_dir: String::new(),
             session: String::new(),
             resettable: false,
+            accent: String::new(),
+            ui_style: String::new(),
         }
     }
 }
@@ -270,6 +282,16 @@ impl GreeterConfig {
                 "resettable" => {
                     if let Some(b) = parse_bool(raw) {
                         cfg.resettable = b;
+                    }
+                }
+                "accent" => {
+                    if let Some(hex) = theme::parse_hex(raw) {
+                        cfg.accent = hex;
+                    }
+                }
+                "ui-style" | "ui_style" => {
+                    if let Some(st) = UiStyle::from_str_opt(raw) {
+                        cfg.ui_style = st.as_str().to_string();
                     }
                 }
                 _ => {}
@@ -494,4 +516,288 @@ pub fn network_up() -> bool {
         }
     }
     false
+}
+
+/// NFUA 5.0 visual theme tokens synced with `shell/theme.json` and `[greeter]` overrides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GreeterTheme {
+    pub is_light: bool,
+    pub rounded: bool,
+    pub accent: Rgb,
+    pub accent_ink: Rgb,
+    pub canvas: Rgb,
+    pub card: Rgb,
+    pub card2: Rgb,
+    pub hover: Rgb,
+    pub border: Rgb,
+    pub border_strong: Rgb,
+    pub text: Rgb,
+    pub muted: Rgb,
+    pub selection: Rgb,
+    pub active_preset: Option<String>,
+}
+
+impl Default for GreeterTheme {
+    fn default() -> Self {
+        let tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, theme::DEFAULT_ACCENT);
+        Self {
+            is_light: false,
+            rounded: false,
+            accent: tok.accent,
+            accent_ink: tok.accent_ink,
+            canvas: tok.canvas,
+            card: tok.card,
+            card2: tok.card2,
+            hover: tok.hover,
+            border: tok.border,
+            border_strong: tok.border_strong,
+            text: tok.text,
+            muted: tok.muted,
+            selection: tok.accent,
+            active_preset: None,
+        }
+    }
+}
+
+fn find_shell_theme_file() -> Option<PathBuf> {
+    if let Ok(p) = env::var("NFUA_SHELL_THEME_FILE") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            let pb = PathBuf::from(trimmed);
+            if pb.is_file() {
+                return Some(pb);
+            }
+            return None;
+        }
+    }
+    let user_theme = theme::theme_file();
+    if user_theme.is_file() {
+        return Some(user_theme);
+    }
+    if in_test_harness() || paths::in_test() {
+        return None;
+    }
+    [
+        PathBuf::from("/etc/xdg/nfua/shell/theme.json"),
+        PathBuf::from(INSTALL_DIR).join("theme.json"),
+    ]
+    .into_iter()
+    .find(|cand| cand.is_file())
+}
+
+impl GreeterTheme {
+    /// Load effective Greeter theme tokens from `shell/theme.json`, env pins, and `GreeterConfig`.
+    pub fn load(cfg: &GreeterConfig) -> Self {
+        let mode_pin = env::var("NFUA_SHELL_THEME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|pin| {
+                let (_, s) = match pin.split_once(':') {
+                    Some((a, s)) => (a, s),
+                    None => (pin.as_str(), pin.as_str()),
+                };
+                ThemeMode::from_str_opt(s).unwrap_or(ThemeMode::Dark)
+            });
+        let accent_pin = env::var("NFUA_SHELL_ACCENT")
+            .ok()
+            .and_then(|v| theme::parse_hex(&v));
+        let style_pin = env::var("NFUA_SHELL_UI_STYLE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .and_then(|v| UiStyle::from_str_opt(&v));
+        let path = find_shell_theme_file();
+        Self::from_paths(
+            path.as_deref(),
+            &cfg.accent,
+            &cfg.ui_style,
+            mode_pin,
+            accent_pin.as_deref(),
+            style_pin,
+        )
+    }
+
+    /// Resolve `GreeterTheme` purely from explicit path, config strings, and optional overrides.
+    pub fn from_paths(
+        theme_path: Option<&Path>,
+        cfg_accent: &str,
+        cfg_ui_style: &str,
+        mode_pin: Option<ThemeMode>,
+        accent_pin: Option<&str>,
+        style_pin: Option<UiStyle>,
+    ) -> Self {
+        let map = theme_path.map(config::read).unwrap_or_default();
+        let (_, shell_mode, file_accent) = theme_path
+            .map(theme::read_theme_from)
+            .unwrap_or((ThemeMode::Dark, ThemeMode::Dark, theme::DEFAULT_ACCENT.to_string()));
+
+        let is_light = mode_pin.unwrap_or(shell_mode) == ThemeMode::Light;
+        let accent_hex = accent_pin
+            .and_then(theme::parse_hex)
+            .or_else(|| theme::parse_hex(cfg_accent))
+            .unwrap_or(file_accent);
+
+        let ui_style = style_pin
+            .or_else(|| UiStyle::from_str_opt(cfg_ui_style))
+            .or_else(|| {
+                map.get("app_ui_styles")
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("greeter"))
+                    .and_then(Value::as_str)
+                    .and_then(UiStyle::from_str_opt)
+            })
+            .or_else(|| {
+                map.get("ui_style")
+                    .and_then(Value::as_str)
+                    .and_then(UiStyle::from_str_opt)
+            })
+            .unwrap_or(UiStyle::Classic);
+
+        let palette_id = map
+            .get("modern_palette")
+            .and_then(Value::as_str)
+            .and_then(ModernPaletteId::from_str_opt)
+            .unwrap_or(ModernPaletteId::TitaniumNeon);
+
+        let overrides = map
+            .get("modern_colors")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut tok = ModernTokens::for_palette(palette_id, is_light, &accent_hex);
+        tok.apply_overrides(&overrides);
+
+        let eff_accent = tok.accent;
+        let eff_text = tok.text;
+        let eff_muted = tok.muted;
+        let accent_ink = tok.accent_ink;
+        let active_preset = map
+            .get("active_preset")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        Self {
+            is_light,
+            rounded: ui_style.is_modern(),
+            accent: eff_accent,
+            accent_ink,
+            canvas: tok.canvas,
+            card: tok.card,
+            card2: tok.card2,
+            hover: tok.hover,
+            border: tok.border,
+            border_strong: tok.border_strong,
+            text: eff_text,
+            muted: eff_muted,
+            selection: eff_accent,
+            active_preset,
+        }
+    }
+}
+
+/// Resolve fallback `nfua-crimson-chevron-4k` wallpaper inside explicit search directories.
+#[cfg(test)]
+pub fn resolve_fallback_picture_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let resolved = themes_gallery::resolve_static_wallpaper_path_in("nfua-crimson-chevron-4k", dirs);
+    let p = PathBuf::from(resolved);
+    if p.is_file() { Some(p) } else { None }
+}
+
+/// Resolve active preset or `nfua-crimson-chevron-4k` fallback static wallpaper if installed.
+pub fn resolve_fallback_picture(theme: &GreeterTheme) -> Option<PathBuf> {
+    if let Some(ref pid) = theme.active_preset {
+        if let Some(preset) = themes_gallery::find_theme(pid) {
+            if let themes_gallery::WallpaperPresetHint::StaticAsset(asset) = preset.wallpaper_hint {
+                let p = PathBuf::from(themes_gallery::resolve_static_wallpaper_path(asset));
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let crimson = PathBuf::from(themes_gallery::resolve_static_wallpaper_path(
+        "nfua-crimson-chevron-4k",
+    ));
+    if crimson.is_file() {
+        return Some(crimson);
+    }
+    let distro = PathBuf::from(DISTRO_PICTURE);
+    if distro.is_file() {
+        return Some(distro);
+    }
+    None
+}
+
+fn raw_cache_dir() -> PathBuf {
+    let base = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join(".cache")
+        });
+    base.join(APP)
+}
+
+/// Load initial validated locale code (never returns `ru*`, falls back to `"en"`).
+pub fn load_initial_locale() -> String {
+    if let Ok(explicit) = env::var("NFUA_LOCALE_FILE") {
+        let t = explicit.trim();
+        if !t.is_empty() {
+            if let Some(code) = i18n::load_locale_from(Path::new(t)) {
+                return code;
+            }
+        }
+    }
+    let cache_loc = raw_cache_dir().join("locale.json");
+    if let Some(code) = i18n::load_locale_from(&cache_loc) {
+        return code;
+    }
+    if let Some(code) = i18n::load_locale_from(&i18n::locale_file()) {
+        return code;
+    }
+    let sys_loc = Path::new("/etc/xdg/nfua/locale.json");
+    if let Some(code) = i18n::load_locale_from(sys_loc) {
+        return code;
+    }
+    if in_test_harness() || paths::in_test() {
+        return i18n::DEFAULT_LOCALE.to_string();
+    }
+    i18n::detect_system_locale()
+}
+
+/// True only when persisting to `path` cannot mutate real system `/etc` or live user config
+/// during tests, automation, or preview runs.
+pub fn is_safe_locale_write_target(path: &Path, preview_mode: bool) -> bool {
+    let restricted = in_test_harness() || paths::in_test() || paths::in_automation() || preview_mode;
+    if !restricted {
+        return true;
+    }
+    let tmp_dir = env::temp_dir();
+    path.starts_with(&tmp_dir) || path.starts_with("/tmp/")
+}
+
+/// Persist the chosen locale cleanly (refusing unsafe paths in tests/preview, rejecting `ru*`).
+pub fn persist_locale_safe(code: &str, preview_mode: bool) -> bool {
+    let Some(meta) = i18n::try_resolve_locale(code) else {
+        return false;
+    };
+    let mut wrote = false;
+    let cache_loc = raw_cache_dir().join("locale.json");
+    if is_safe_locale_write_target(&cache_loc, preview_mode)
+        && i18n::save_locale_to(&cache_loc, meta.code).is_ok()
+    {
+        wrote = true;
+    }
+    let user_loc = i18n::locale_file();
+    if is_safe_locale_write_target(&user_loc, preview_mode)
+        && i18n::save_locale_to(&user_loc, meta.code).is_ok()
+    {
+        wrote = true;
+    }
+    wrote
 }

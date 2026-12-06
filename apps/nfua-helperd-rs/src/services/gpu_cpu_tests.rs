@@ -126,7 +126,7 @@ fn desktop_and_laptop_are_told_apart() {
     assert!(gpu(&r).is_laptop() && !gpu(&r).on_battery());
     // No battery entry: the chassis type of the firmware decides.
     for (chassis, is_laptop) in
-        [("3", false), ("4", false), ("8", true), ("9", true), ("10", true), ("11", true), ("14", true), ("31", true), ("32", true), ("x", false)]
+        [("3", false), ("4", false), ("8", true), ("9", true), ("10", true), ("11", true), ("14", true), ("30", true), ("31", true), ("32", true), ("x", false)]
     {
         let r = temp_root("cpu-ff-dmi");
         r.write("/sys/class/dmi/id/chassis_type", &format!("{chassis}\n"));
@@ -213,8 +213,8 @@ fn plans_on_a_desktop_write_the_ac_presets_to_every_core() {
         // The offline core and the non-core folders are not touched.
         assert_eq!(r.read(&format!("{CPU_DIR}/cpufreq/policy0/scaling_driver")), "x\n");
         assert!(!r.path(&format!("{CPU_DIR}/cpu99/cpufreq")).exists());
-        // Open: no prompt. Kept for the boot job, following the plans.
-        assert!(b.auth.asked.lock().unwrap().is_empty());
+        // Requires polkit authorization; kept for the boot job, following the plans.
+        assert_eq!(b.auth.asked.lock().unwrap().last().map(|a| a.0.as_str()), Some(PLAN_ACTION));
         let kept: Value = serde_json::from_str(&r.read(CPU_FILE)).unwrap();
         assert_eq!((&kept["mode"], &kept["follow_power_plan"]), (&json!(plan), &json!(true)));
         assert!(v["warnings"].as_array().unwrap().is_empty());
@@ -425,6 +425,7 @@ fn bad_cpu_values_never_reach_the_prompt() {
     for (answer, gate, kind) in refusals() {
         let b = Bench::with(&r.config(), Arc::new(Gpu::new(r.config(), no_tool())), answer, gate);
         assert_eq!(b.error("SetCpuClockPolicy", &("custom", 1200u32, 3000u32, "", "", true, true)), kind);
+        assert_eq!(b.error("ApplyCpuPowerPlan", &("balanced",)), kind);
     }
     assert_eq!(core(&r, 0), want(400_000, 5_000_000, "powersave", "balance_performance"));
     assert!(!r.path(CPU_FILE).exists() && !r.path(CPU_UNIT).exists());

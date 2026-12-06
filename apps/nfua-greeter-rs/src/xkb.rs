@@ -408,7 +408,7 @@ impl CtrlShiftChord {
         const XK_CTRL_L: u32 = 0xffe3;
         const XK_CTRL_R: u32 = 0xffe4;
 
-        let switched = match keysym {
+        match keysym {
             XK_CTRL_L | XK_CTRL_R => {
                 let fire = self.armed && !self.dirty;
                 self.armed = false;
@@ -428,8 +428,7 @@ impl CtrlShiftChord {
                 fire
             }
             _ => false,
-        };
-        switched
+        }
     }
 }
 
@@ -522,7 +521,7 @@ pub fn query_outputs(conn: &RustConnection, screen_num: usize) -> Vec<ScreenOutp
     for oid in res.outputs {
         let Ok(oinfo) = conn
             .randr_get_output_info(oid, res.config_timestamp)
-            .and_then(|c| Ok(c.reply()))
+            .map(|c| c.reply())
         else {
             continue;
         };
@@ -534,7 +533,7 @@ pub fn query_outputs(conn: &RustConnection, screen_num: usize) -> Vec<ScreenOutp
         }
         let Ok(cinfo) = conn
             .randr_get_crtc_info(oinfo.crtc, res.config_timestamp)
-            .and_then(|c| Ok(c.reply()))
+            .map(|c| c.reply())
         else {
             continue;
         };

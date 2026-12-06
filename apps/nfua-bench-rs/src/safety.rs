@@ -1,6 +1,7 @@
 //! Agent-session gate for external app launches, settings writes, and real history.
 //! Mirrors `nfua_bench/safety.py` + `nfua_common/automation.py` (reads prefix list from data file).
 
+use nfua_common_rs::i18n;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::CStr;
@@ -71,12 +72,13 @@ pub fn gate_message(keys: &[String]) -> String {
 
 pub fn dry_run_message(label: &str, cmd: &str) -> String {
     let (_, auto_lbl) = load_automation_meta();
-    let mut chars = auto_lbl.chars();
+    let auto_loc = i18n::tr_dyn(&auto_lbl);
+    let mut chars = auto_loc.chars();
     let cap = match chars.next() {
         Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
-        None => "Agent session".to_string(),
+        None => i18n::tr("Agent session").to_string(),
     };
-    format!("{cap} dry-run: would open {label} ({cmd}).")
+    format!("{cap}: {label} ({cmd}).")
 }
 
 pub fn is_marker_key(key: &str) -> bool {
@@ -114,7 +116,7 @@ pub fn gate_env(env_map: &HashMap<String, String>) -> Option<String> {
         .map(|v| !v.is_empty())
         .unwrap_or(false)
     {
-        return Some("Read-only mode ($NFUA_BENCH_READONLY): nothing is changed.".to_string());
+        return Some(i18n::tr("Read-only mode ($NFUA_BENCH_READONLY): nothing is changed.").to_string());
     }
     None
 }
@@ -194,7 +196,9 @@ pub fn can_save_history(history_path: &Path) -> bool {
 /// Fail-closed check of `/proc/<pid>/environ` for Unix socket callers.
 pub fn gate_pid(pid: u32) -> Option<String> {
     if pid == 0 {
-        return Some("Could not tell who asked (missing process id): nothing is changed.".into());
+        return Some(
+            i18n::tr("Could not tell who asked (missing process id): nothing is changed.").into(),
+        );
     }
     let raw = match fs::read(format!("/proc/{pid}/environ")) {
         Ok(b) => b,

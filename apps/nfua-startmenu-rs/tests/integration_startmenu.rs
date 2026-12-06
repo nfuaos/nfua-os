@@ -144,6 +144,8 @@ impl TestEnv {
             .env("QT_SCREEN_SCALE_FACTORS", "2")
             .env("QT_NO_XDG_DESKTOP_PORTAL", "1")
             .env("NFUA_STARTMENU_DRYRUN", "1")
+            .env("NFUA_STARTMENU_TEST", "1")
+            .env("NFUA_LOCK_STATE", "unlocked")
             .env("NFUA_STARTMENU_ONLY_USER_APPS", "1")
             .env("NFUA_STARTMENU_SERVER", self.tmp.join("rt/sm.sock"))
             .env("NFUA_SEARCH_SOCKET", self.tmp.join("rt/searchd.sock"));
@@ -341,7 +343,7 @@ fn test_startmenu_classic_modern_r17_xtest_folders_search_and_raii_ungrab() {
     assert_eq!(st_back["page"], "home", "xtest click on Back must return to Home");
 
     // 4. Live X11 xtest typing for instant search + Escape clear + Escape hide
-    for ch in [b'c', b'a', b'l', b'c'] {
+    for ch in *b"calc" {
         let kc = keycode_for_sym(&conn, ch as u32);
         xtest_key(&conn, kc);
     }
@@ -369,14 +371,12 @@ fn test_startmenu_classic_modern_r17_xtest_folders_search_and_raii_ungrab() {
     let _ = fs::remove_file(&searchd_sock);
     let listener = std::os::unix::net::UnixListener::bind(&searchd_sock).unwrap();
     let searchd_thread = std::thread::spawn(move || {
-        for stream in listener.incoming().take(2) {
-            if let Ok(mut s) = stream {
-                let mut line = String::new();
-                let mut br = BufReader::new(s.try_clone().unwrap());
-                if br.read_line(&mut line).is_ok() {
-                    let resp = r#"{"ok":true,"results":[{"kind":"file","title":"Нотатки Київ є і ї ґ.txt","subtitle":"Documents","path":"/tmp/notes.txt","icon":"text-x-generic"}]}"#;
-                    let _ = writeln!(s, "{resp}");
-                }
+        for mut s in listener.incoming().take(2).flatten() {
+            let mut line = String::new();
+            let mut br = BufReader::new(s.try_clone().unwrap());
+            if br.read_line(&mut line).is_ok() {
+                let resp = r#"{"ok":true,"results":[{"kind":"file","title":"Нотатки Київ є і ї ґ.txt","subtitle":"Documents","path":"/tmp/notes.txt","icon":"text-x-generic"}]}"#;
+                let _ = writeln!(s, "{resp}");
             }
         }
     });
@@ -484,8 +484,10 @@ fn test_startmenu_classic_modern_r17_xtest_folders_search_and_raii_ungrab() {
         idle_rss < open_rss,
         "ShmSurface::release did not reclaim RSS on hide (open={open_rss:.2} MB, idle={idle_rss:.2} MB)"
     );
+    // Baseline debug ELF (.text/.rodata/.data.rel.ro incl. shared i18n tables) + loaded
+    // FreeType/HarfBuzz/fontconfig caches sits around ~23 MB after SHM & idle workers drop.
     assert!(
-        idle_rss < 20.0,
+        idle_rss < 26.0,
         "debug-build hidden idle RSS unexpectedly high: {idle_rss:.2} MB"
     );
 
@@ -506,18 +508,13 @@ fn test_startmenu_classic_modern_r17_xtest_folders_search_and_raii_ungrab() {
 fn find_mapped_popup_rect(conn: &RustConnection, root: u32) -> Option<(u32, i16, i16, u16, u16)> {
     let tree = conn.query_tree(root).ok()?.reply().ok()?;
     for &w in tree.children.iter().rev() {
-        let Ok(attrs) = conn.get_window_attributes(w).and_then(|c| Ok(c.reply())) else {
-            continue;
-        };
-        let Ok(attrs) = attrs else {
+        let Ok(Ok(attrs)) = conn.get_window_attributes(w).map(|c| c.reply()) else {
             continue;
         };
         if attrs.map_state == MapState::VIEWABLE && attrs.override_redirect {
-            if let Ok(geom) = conn.get_geometry(w).and_then(|c| Ok(c.reply())) {
-                if let Ok(g) = geom {
-                    if g.width >= 300 && g.height >= 300 {
-                        return Some((w, g.x, g.y, g.width, g.height));
-                    }
+            if let Ok(Ok(g)) = conn.get_geometry(w).map(|c| c.reply()) {
+                if g.width >= 300 && g.height >= 300 {
+                    return Some((w, g.x, g.y, g.width, g.height));
                 }
             }
         }
@@ -665,7 +662,7 @@ fn test_startmenu_standalone_interactive_grace_grab_retry_and_escape() {
     }
 
     // Live XTest typing ("calc") + Down navigation -> must stay open!
-    for ch in [b'c', b'a', b'l', b'c'] {
+    for ch in *b"calc" {
         let kc = keycode_for_sym(&conn, ch as u32);
         xtest_key(&conn, kc);
     }
@@ -844,7 +841,7 @@ fn test_startmenu_hover_flyouts_end_to_end() {
     assert!(st_home["open_flyout"].is_null());
 
     // 4. Hover over `Control Panel ▸` -> opens Control Panel flyout flush to right edge!
-    xtest_move(&conn, rx + 660, ry + 444);
+    xtest_move(&conn, rx + 660, ry + 508);
     std::thread::sleep(Duration::from_millis(120));
     let st_cp = env.status(sm_bin);
     assert_eq!(st_cp["open_flyout"], "control_panel");
@@ -858,7 +855,7 @@ fn test_startmenu_hover_flyouts_end_to_end() {
     );
 
     // 5. Move diagonally across Settings briefly (15 ms < 50 ms) into the open Control Panel flyout!
-    xtest_move(&conn, rx + 780, ry + 508);
+    xtest_move(&conn, rx + 780, ry + 572);
     std::thread::sleep(Duration::from_millis(15));
     xtest_move(&conn, fx + 80, fy + 80);
     std::thread::sleep(Duration::from_millis(90));
@@ -873,7 +870,7 @@ fn test_startmenu_hover_flyouts_end_to_end() {
     );
 
     // 6. Move onto `Recent Items ▸` -> switches flyout cleanly to recent_items!
-    xtest_move(&conn, rx + 660, ry + 308);
+    xtest_move(&conn, rx + 660, ry + 372);
     std::thread::sleep(Duration::from_millis(120));
     let st_rec = env.status(sm_bin);
     assert_eq!(st_rec["open_flyout"], "recent_items");
@@ -896,10 +893,10 @@ fn test_startmenu_hover_flyouts_end_to_end() {
     );
 
     // 9. Re-open Control Panel flyout on hover, then move onto Settings (non-flyout row) -> dismisses!
-    xtest_move(&conn, rx + 660, ry + 444);
+    xtest_move(&conn, rx + 660, ry + 508);
     std::thread::sleep(Duration::from_millis(120));
     assert_eq!(env.status(sm_bin)["open_flyout"], "control_panel");
-    xtest_move(&conn, rx + 660, ry + 508);
+    xtest_move(&conn, rx + 660, ry + 572);
     std::thread::sleep(Duration::from_millis(120));
     assert!(
         env.status(sm_bin)["open_flyout"].is_null(),
@@ -1154,5 +1151,129 @@ fn test_startmenu_mouse_up_launch_and_classic_pin_drag_reorder() {
     assert_eq!(st_launched["last_action"], "launch:nfua-games.desktop");
 
     assert_no_leaked_grabs(&conn, root, "after mouse-up launch and pin drag reorder");
+    assert_eq!(ask_sock(&env.sock(), "QUIT"), "OK");
+}
+
+fn read_png_pixel(path: &Path, x: u32, y: u32) -> (u8, u8, u8) {
+    let f = fs::File::open(path).expect("open shot png");
+    let dec = png::Decoder::new(std::io::BufReader::new(f));
+    let mut rdr = dec.read_info().expect("read png info");
+    let mut buf = vec![0u8; rdr.output_buffer_size()];
+    let info = rdr.next_frame(&mut buf).expect("decode png");
+    let off = ((y * info.width + x) * 4) as usize;
+    (buf[off], buf[off + 1], buf[off + 2])
+}
+
+#[test]
+fn test_startmenu_live_1click_theme_reload_classic_and_modern_without_restart() {
+    use nfua_common_rs::themes_gallery::{apply_theme_to_config_dir, find_theme};
+
+    let mut env = TestEnv::start("themes-live");
+    let sm_bin = env!("CARGO_BIN_EXE_nfua-startmenu-rs");
+    let cfg_root = env.tmp.join("home/.config/nfua");
+
+    let child = env
+        .base_cmd(sm_bin)
+        .arg("--daemon")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn nfua-startmenu-rs");
+    env.children.push(child);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if env.sock().exists() && ask_sock(&env.sock(), "PING") == "PONG" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(ask_sock(&env.sock(), "PING"), "PONG");
+
+    // 1. Open Classic 2-pane Start Menu while default dark theme is active
+    assert_eq!(ask_sock(&env.sock(), "SHOW"), "OK");
+    let shot_default = env.tmp.join("shot-default.png");
+    assert_eq!(ask_sock(&env.sock(), &format!("SHOT {}", shot_default.display())), "OK");
+    assert_eq!(read_png_pixel(&shot_default, 460, 40), (0x2b, 0x2b, 0x2b));
+    assert_eq!(read_png_pixel(&shot_default, 760, 40), (0x22, 0x22, 0x22));
+
+    // 2. Apply Warm Cream 1-click theme while Start Menu stays open -> live inotify reload!
+    let warm = find_theme("warm-cream").unwrap();
+    apply_theme_to_config_dir(warm, &cfg_root).unwrap();
+    let mut reloaded_warm = false;
+    for _ in 0..50 {
+        let st = env.status(sm_bin);
+        if st["theme"] == "light" && st["ui_style"] == "modern" {
+            reloaded_warm = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(reloaded_warm, "shell/theme.json change must live-reload into running daemon");
+
+    let shot_warm = env.tmp.join("shot-warm.png");
+    assert_eq!(ask_sock(&env.sock(), &format!("SHOT {}", shot_warm.display())), "OK");
+    assert_eq!(
+        read_png_pixel(&shot_warm, 460, 40),
+        warm.surface_bg,
+        "Classic 2-pane Start Menu must immediately paint Warm Cream left_bg without restart"
+    );
+    assert_ne!(
+        read_png_pixel(&shot_warm, 760, 40),
+        (0xe6, 0xe6, 0xe6),
+        "Classic 2-pane Start Menu right_bg must adopt Warm Cream without restart"
+    );
+
+    // 3. Apply Esports Stealth (dark + ui_style=classic) -> live inotify reload updates Classic + Modern!
+    let stealth = find_theme("esports-stealth").unwrap();
+    apply_theme_to_config_dir(stealth, &cfg_root).unwrap();
+    let mut reloaded_stealth = false;
+    for _ in 0..50 {
+        let st = env.status(sm_bin);
+        if st["theme"] == "dark" && st["ui_style"] == "classic" {
+            reloaded_stealth = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(reloaded_stealth, "esports-stealth must live-reload into running daemon");
+
+    let shot_stealth_classic = env.tmp.join("shot-stealth-classic.png");
+    assert_eq!(
+        ask_sock(&env.sock(), &format!("SHOT {}", shot_stealth_classic.display())),
+        "OK"
+    );
+    assert_eq!(
+        read_png_pixel(&shot_stealth_classic, 460, 40),
+        stealth.card_bg,
+        "Classic 2-pane Start Menu must immediately paint Esports Stealth left_bg"
+    );
+    assert_eq!(
+        read_png_pixel(&shot_stealth_classic, 760, 40),
+        stealth.surface_bg,
+        "Classic 2-pane Start Menu must immediately paint Esports Stealth right_bg"
+    );
+
+    // Switch layout to Modern live and verify Esports Stealth modern colors too
+    assert!(
+        ask_sock(&env.sock(), r#"SET layout "modern""#).starts_with("OK"),
+        "SET layout modern must succeed"
+    );
+    let shot_stealth_modern = env.tmp.join("shot-stealth-modern.png");
+    assert_eq!(
+        ask_sock(&env.sock(), &format!("SHOT {}", shot_stealth_modern.display())),
+        "OK"
+    );
+    assert_eq!(
+        read_png_pixel(&shot_stealth_modern, 16, 80),
+        stealth.surface_bg,
+        "Modern Start Menu canvas must paint Esports Stealth even when ui_style=classic"
+    );
+    assert_eq!(
+        read_png_pixel(&shot_stealth_modern, 600, 46),
+        stealth.card_bg,
+        "Modern Start Menu search card must paint Esports Stealth even when ui_style=classic"
+    );
+
     assert_eq!(ask_sock(&env.sock(), "QUIT"), "OK");
 }

@@ -77,8 +77,7 @@ pub fn last_undoable() -> Option<Value> {
     let es = entries();
     effective(&es)
         .into_iter()
-        .filter(|e| e.get("partial_undo_of").is_none())
-        .last()
+        .rfind(|e| e.get("partial_undo_of").is_none())
 }
 
 pub fn changed_keys() -> Vec<String> {

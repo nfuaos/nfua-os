@@ -757,7 +757,7 @@ fn render_unsaved_inner(
     surf.fill_rect(0, top_h, w, h - top_h, pal.band_bg);
     surf.fill_rect(0, top_h, w, bdr_px, pal.divider);
 
-    let message = format!("Do you want to save changes to {doc_name}?");
+    let message = crate::i18n::tr("Do you want to save changes to {doc}?").replace("{doc}", doc_name);
     let msg_lpx = 11.5 * PT_TO_PX;
     let max_text_w = (w - s(40)).max(s(120));
     let lines = wrap_lines(text, &message, msg_lpx, scale, FontRole::UiRegular, max_text_w);
@@ -780,12 +780,20 @@ fn render_unsaved_inner(
         y += step_y;
     }
 
+    let labels = [
+        crate::i18n::tr("Save"),
+        crate::i18n::tr("Don't Save"),
+        crate::i18n::tr("Cancel"),
+    ];
     let bh = s(28);
     let by = top_h + (band_h - bh) / 2;
     let gap = s(8);
-    let w_cancel = s(80);
-    let w_dont = s(96);
-    let w_save = s(80);
+    let w_save = (text.measure_width(labels[0], UI_LPX, scale, FontRole::UiRegular) + s(28))
+        .max(s(80));
+    let w_dont = (text.measure_width(labels[1], UI_LPX, scale, FontRole::UiRegular) + s(28))
+        .max(s(96));
+    let w_cancel = (text.measure_width(labels[2], UI_LPX, scale, FontRole::UiRegular) + s(28))
+        .max(s(80));
     let x_cancel = w - s(16) - w_cancel;
     let x_dont = x_cancel - gap - w_dont;
     let x_save = x_dont - gap - w_save;
@@ -795,7 +803,6 @@ fn render_unsaved_inner(
         DlgRect::new(x_dont, by, w_dont, bh),
         DlgRect::new(x_cancel, by, w_cancel, bh),
     ];
-    let labels = ["Save", "Don't Save", "Cancel"];
     for i in 0..3 {
         draw_button(
             surf,
@@ -846,15 +853,22 @@ pub fn show_unsaved_changes_dialog(
 ) -> UnsavedChoice {
     let eff_scale = scale.max(0.5);
     let s = |v: i32| ((v as f32) * eff_scale).round() as i32;
-    let log_w = 436;
-    let msg = format!("Do you want to save changes to {doc_name}?");
+    let w_save = (text.measure_width(crate::i18n::tr("Save"), UI_LPX, eff_scale, FontRole::UiRegular) + s(28))
+        .max(s(80));
+    let w_dont = (text.measure_width(crate::i18n::tr("Don't Save"), UI_LPX, eff_scale, FontRole::UiRegular) + s(28))
+        .max(s(96));
+    let w_cancel = (text.measure_width(crate::i18n::tr("Cancel"), UI_LPX, eff_scale, FontRole::UiRegular) + s(28))
+        .max(s(80));
+    let min_btn_log_w = (((w_save + w_dont + w_cancel + s(16) + s(32)) as f32) / eff_scale).ceil() as i32;
+    let log_w = 436.max(min_btn_log_w);
+    let msg = crate::i18n::tr("Do you want to save changes to {doc}?").replace("{doc}", doc_name);
     let msg_lpx = 11.5 * PT_TO_PX;
     let lines = wrap_lines(text, &msg, msg_lpx, eff_scale, FontRole::UiRegular, s(log_w - 40));
     let (_, _, msg_lh) = text.line_metrics(msg_lpx, eff_scale, FontRole::UiRegular);
     let block_h = ((lines.len() as i32) * (msg_lh + s(4))).max(s(28));
     let log_h = ((block_h as f32 / eff_scale).ceil() as i32 + 104).clamp(150, 290);
 
-    let Ok(mut mw) = ModalWindow::create(conn, screen_num, parent, "Unsaved Changes", log_w, log_h, eff_scale) else {
+    let Ok(mut mw) = ModalWindow::create(conn, screen_num, parent, crate::i18n::tr("Unsaved Changes"), log_w, log_h, eff_scale) else {
         return UnsavedChoice::Cancel;
     };
 
@@ -1078,12 +1092,12 @@ fn render_confirm_inner(
     }
 
     let confirm_lbl = if opts.confirm_label.is_empty() {
-        "OK"
+        crate::i18n::tr("OK")
     } else {
         opts.confirm_label
     };
     let cancel_lbl = if opts.cancel_label.is_empty() {
-        "Cancel"
+        crate::i18n::tr("Cancel")
     } else {
         opts.cancel_label
     };
@@ -1186,7 +1200,7 @@ pub fn show_confirm_dialog(
     let log_h = ((content_px as f32 / eff_scale).ceil() as i32).clamp(160, 420);
 
     let title = if opts.title.is_empty() {
-        "Confirm"
+        crate::i18n::tr("Confirm")
     } else {
         opts.title
     };
@@ -1342,7 +1356,7 @@ fn render_about_inner(
     let title_lpx = 13.5 * PT_TO_PX;
     let (t_asc, t_desc, _) = text.line_metrics(title_lpx, scale, FontRole::UiBold);
     let app_label = if info.app_name.is_empty() {
-        "About"
+        crate::i18n::tr("About")
     } else {
         info.app_name
     };
@@ -1475,7 +1489,7 @@ fn render_about_inner(
             pad_x,
             y + sh_asc,
             w - pad_x,
-            "Keyboard Shortcuts",
+            crate::i18n::tr("Keyboard Shortcuts"),
             sec_lpx,
             scale,
             FontRole::UiBold,
@@ -1588,14 +1602,15 @@ fn render_about_inner(
         );
     }
 
-    let ok_w = s(84);
+    let ok_lbl = crate::i18n::tr("OK");
+    let ok_w = (text.measure_width(ok_lbl, UI_LPX, scale, FontRole::UiRegular) + s(28)).max(s(84));
     let ok_h = s(28);
     let ok_rect = DlgRect::new(w - pad_x - ok_w, h - s(16) - ok_h, ok_w, ok_h);
     draw_button(
         surf,
         text,
         ok_rect,
-        "OK",
+        ok_lbl,
         scale,
         &pal,
         BtnStyle::Primary,
@@ -1652,11 +1667,11 @@ pub fn show_about_dialog(
     let log_h = base_h.clamp(240, 680);
 
     let win_title = if info.app_name.is_empty() {
-        "About".to_string()
+        crate::i18n::tr("About").to_string()
     } else if info.app_name.to_ascii_lowercase().starts_with("about ") {
         info.app_name.to_string()
     } else {
-        format!("About {}", info.app_name)
+        format!("{} {}", crate::i18n::tr("About"), info.app_name)
     };
 
     let Ok(mut mw) = ModalWindow::create(conn, screen_num, parent, &win_title, log_w, log_h, eff_scale) else {
@@ -1802,11 +1817,9 @@ pub fn show_about_dialog(
                                 dirty = true;
                             }
                         }
-                        XK_END => {
-                            if scroll_px != info_r.max_scroll {
-                                scroll_px = info_r.max_scroll;
-                                dirty = true;
-                            }
+                        XK_END if scroll_px != info_r.max_scroll => {
+                            scroll_px = info_r.max_scroll;
+                            dirty = true;
                         }
                         _ => {}
                     }
@@ -1993,7 +2006,7 @@ fn render_shortcuts_inner(
     let title_lpx = 12.5 * PT_TO_PX;
     let (t_asc, _, _) = text.line_metrics(title_lpx, scale, FontRole::UiBold);
     let heading_txt = if title.is_empty() {
-        "Keyboard Shortcuts"
+        crate::i18n::tr("Keyboard Shortcuts")
     } else {
         title
     };
@@ -2015,14 +2028,15 @@ fn render_shortcuts_inner(
     surf.fill_rect(0, foot_y, w, footer_h, pal.bg);
     surf.fill_rect(pad_x, foot_y + s(2), w - pad_x * 2, bdr_px, pal.divider);
 
-    let ok_w = s(84);
+    let ok_lbl = crate::i18n::tr("OK");
+    let ok_w = (text.measure_width(ok_lbl, UI_LPX, scale, FontRole::UiRegular) + s(28)).max(s(84));
     let ok_h = s(28);
     let ok_rect = DlgRect::new(w - pad_x - ok_w, foot_y + (footer_h - ok_h) / 2, ok_w, ok_h);
     draw_button(
         surf,
         text,
         ok_rect,
-        "OK",
+        ok_lbl,
         scale,
         &pal,
         BtnStyle::Primary,
@@ -2076,7 +2090,7 @@ pub fn show_shortcuts_dialog(
     let log_w = 560;
     let log_h = (130 + row_count * 32).clamp(260, 640);
     let win_title = if title.is_empty() {
-        "Keyboard Shortcuts"
+        crate::i18n::tr("Keyboard Shortcuts")
     } else {
         title
     };
@@ -2234,11 +2248,9 @@ pub fn show_shortcuts_dialog(
                                 dirty = true;
                             }
                         }
-                        XK_END => {
-                            if scroll_px != info_r.max_scroll {
-                                scroll_px = info_r.max_scroll;
-                                dirty = true;
-                            }
+                        XK_END if scroll_px != info_r.max_scroll => {
+                            scroll_px = info_r.max_scroll;
+                            dirty = true;
                         }
                         _ => {}
                     }

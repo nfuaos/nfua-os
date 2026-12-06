@@ -10,8 +10,11 @@
 //! - Applies explicit `colors.*` overrides from `config.json` last so user/Studio
 //!   overrides always win over both Dark/Light and Accent defaults.
 
-use nfua_common_rs::modern_ui::{mix_rgb, ModernTokens};
-use nfua_common_rs::theme::{ThemeMode, UiStyle};
+use std::path::Path;
+
+use nfua_common_rs::config as common_cfg;
+use nfua_common_rs::modern_ui::{mix_rgb, ModernPaletteId, ModernTokens};
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
 use serde_json::{Map, Value};
 
 use crate::config::{read_nested, BarStyle};
@@ -100,6 +103,88 @@ pub fn parse_hex_color(s: &str) -> Option<Rgb> {
 
 pub fn rgb_to_hex(c: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2)
+}
+
+fn color_is_light(rgb: Rgb) -> bool {
+    (u32::from(rgb.0) * 299 + u32::from(rgb.1) * 587 + u32::from(rgb.2) * 114) >= 128_000
+}
+
+/// Resolve Code C `ModernTokens` honoring BOTH dark and Cozy Warm / Pastel light
+/// `modern_colors` overrides while preventing mismatched dark/light overrides from
+/// bleeding across modes and keeping default dark/light presets pixel-identical.
+pub fn resolve_modern_tokens_with(
+    palette: ModernPaletteId,
+    is_light: bool,
+    accent_hex: &str,
+    overrides: &Map<String, Value>,
+) -> ModernTokens {
+    let mut tok = ModernTokens::for_palette(palette, is_light, accent_hex);
+    if overrides.is_empty() {
+        return tok;
+    }
+    let get = |k: &str| {
+        overrides
+            .get(k)
+            .and_then(Value::as_str)
+            .and_then(theme::hex_to_rgb)
+    };
+    let override_light = get("canvas").or_else(|| get("card")).map(color_is_light);
+    if is_light {
+        if override_light == Some(true) {
+            if let Some(c) = get("canvas") { tok.canvas = c; }
+            if let Some(c) = get("sidebar") { tok.sidebar = c; }
+            if let Some(c) = get("card") { tok.card = c; }
+            if let Some(c) = get("card2") { tok.card2 = c; }
+            if let Some(c) = get("hover") { tok.hover = c; }
+            if let Some(c) = get("border") { tok.border = c; }
+            if let Some(c) = get("border_strong") { tok.border_strong = c; }
+            if let Some(c) = get("text") { tok.text = c; }
+            if let Some(c) = get("muted") { tok.muted = c; }
+            if let Some(c) = get("key_num") { tok.key_num = c; }
+            if let Some(c) = get("key_op") { tok.key_op = c; }
+            if let Some(c) = get("success") { tok.success = c; }
+            if let Some(c) = get("warning") { tok.warning = c; }
+            if let Some(c) = get("danger") { tok.danger = c; }
+            tok.accent = theme::ensure_visible_on_bg(tok.accent, tok.card, 3.5);
+            if theme::contrast_ratio_rgb(tok.accent, tok.canvas) < 3.5 {
+                tok.accent = theme::ensure_visible_on_bg(tok.accent, tok.canvas, 3.5);
+            }
+            tok.accent_ink = theme::contrast_ink(tok.accent);
+            tok.accent_soft = mix_rgb(tok.card, tok.accent, 0.14);
+            tok.text = theme::ensure_visible_on_bg(tok.text, tok.card, 4.5);
+            tok.muted = theme::ensure_visible_on_bg(tok.muted, tok.card, 4.5);
+        } else if override_light.is_none() {
+            tok.apply_overrides(overrides);
+        }
+    } else if override_light != Some(true) {
+        tok.apply_overrides(overrides);
+    }
+    tok
+}
+
+/// Resolve shell `ModernTokens` from an explicit `shell/theme.json` path.
+pub fn resolve_shell_modern_tokens_from(
+    theme_path: &Path,
+    is_light: bool,
+    accent_hex: &str,
+) -> ModernTokens {
+    let map = common_cfg::read(theme_path);
+    let palette = map
+        .get("modern_palette")
+        .and_then(Value::as_str)
+        .and_then(ModernPaletteId::from_str_opt)
+        .unwrap_or(ModernPaletteId::TitaniumNeon);
+    let overrides = map
+        .get("modern_colors")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    resolve_modern_tokens_with(palette, is_light, accent_hex, &overrides)
+}
+
+/// Resolve live shell `ModernTokens` from the active `shell/theme.json`.
+pub fn resolve_shell_modern_tokens(is_light: bool, accent_hex: &str) -> ModernTokens {
+    resolve_shell_modern_tokens_from(&theme::theme_file(), is_light, accent_hex)
 }
 
 impl TaskbarColors {
@@ -740,6 +825,105 @@ mod titanium_tests {
         c.clear(bar);
         c.fill_rect(0, 0, sz, sz, fill);
         assert_eq!(px(&c, 0, 0), fill);
+    }
+
+    #[test]
+    fn cozy_warm_and_pastel_modern_colors_propagate_while_preserving_obsidian_and_defaults() {
+        use nfua_common_rs::themes_gallery::{apply_theme_to_config_dir, find_theme};
+
+        let base = std::env::temp_dir().join(format!(
+            "nfua-tb-warm-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        for id in ["warm-cream", "latte-linen", "sakura-pastel", "sky-pastel"] {
+            let preset = find_theme(id).unwrap();
+            let dir = base.join(id);
+            apply_theme_to_config_dir(preset, &dir).unwrap();
+            let tok = resolve_shell_modern_tokens_from(
+                &dir.join("shell/theme.json"),
+                true,
+                preset.accent_hex,
+            );
+            assert!(tok.is_light, "{id} must stay light");
+            assert_eq!(tok.canvas, preset.surface_bg, "{id} canvas");
+            assert_eq!(tok.card, preset.card_bg, "{id} card");
+            assert_eq!(tok.text, preset.text_fg, "{id} ink");
+            assert_ne!(tok.canvas, (0xf5, 0xf6, 0xf9), "{id} must not revert to cold light white");
+            assert!(
+                contrast_f(rgbf(tok.accent), rgbf(tok.card)) >= 3.5,
+                "{id} accent contrast against card"
+            );
+            assert!(
+                contrast_f(rgbf(tok.text), rgbf(tok.card)) >= 4.5,
+                "{id} text contrast against card"
+            );
+
+            // When no explicit taskbar background override is set, Titanium Neon adopts warm paper.
+            let pal = ResolvedPalette::resolve_styled(
+                ThemeMode::Light,
+                BarStyle::Modern,
+                false,
+                tok.accent,
+                None,
+                &TaskbarColors::default(),
+                Some(&tok),
+            );
+            assert_eq!(pal.bar_bg, preset.surface_bg);
+            assert_eq!(pal.run_bg, preset.card_bg);
+            assert_eq!(pal.search_bg, preset.card_bg);
+            assert_eq!(pal.text_col, preset.text_fg);
+        }
+
+        // NFUA Obsidian preserves exact deep dark tokens & obsidian canvas/card.
+        let obs = find_theme("nfua-obsidian").unwrap();
+        let obs_dir = base.join("obsidian");
+        apply_theme_to_config_dir(obs, &obs_dir).unwrap();
+        let obs_tok = resolve_shell_modern_tokens_from(
+            &obs_dir.join("shell/theme.json"),
+            false,
+            obs.accent_hex,
+        );
+        assert!(!obs_tok.is_light);
+        assert_eq!(obs_tok.canvas, (0x0b, 0x10, 0x18));
+        assert_eq!(obs_tok.card, (0x10, 0x18, 0x26));
+
+        // Empty overrides preserve ModernTokens::for_palette pixel-for-pixel.
+        let empty = Map::new();
+        assert_eq!(
+            resolve_modern_tokens_with(ModernPaletteId::TitaniumNeon, false, "#0078d7", &empty),
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#0078d7")
+        );
+        assert_eq!(
+            resolve_modern_tokens_with(ModernPaletteId::TitaniumNeon, true, "#0078d7", &empty),
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, true, "#0078d7")
+        );
+
+        // Dark overrides must not leak into Light mode, and Light overrides must not leak into Dark.
+        let warm = find_theme("warm-cream").unwrap();
+        assert_eq!(
+            resolve_modern_tokens_with(
+                ModernPaletteId::TitaniumNeon,
+                true,
+                "#0078d7",
+                &obs.modern_colors_map()
+            ),
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, true, "#0078d7")
+        );
+        assert_eq!(
+            resolve_modern_tokens_with(
+                ModernPaletteId::TitaniumNeon,
+                false,
+                "#0078d7",
+                &warm.modern_colors_map()
+            ),
+            ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, "#0078d7")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn rgbf(c: Rgb) -> (f64, f64, f64) {

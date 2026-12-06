@@ -526,22 +526,8 @@ pub fn read_font_smoothing() -> bool {
 }
 
 pub fn write_font_smoothing(on: bool) -> Result<(), String> {
-    let val = if on { "on" } else { "off" };
-    let mut obj = Map::new();
-    obj.insert("smoothing".into(), json!(val));
-    config::merge_write(&theme::fonts_file(), &obj, &[], true).map_err(|e| e.to_string())?;
-    if !is_sandboxed() {
-        let arg = val.to_string();
-        std::thread::spawn(move || {
-            let _ = Command::new("nfua-fonts")
-                .args(["--smoothing", &arg])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        });
-    }
-    Ok(())
+    // `fonts.json` + the user's Fontconfig file always; X resources and shell reloads only live.
+    theme::apply_font_smoothing_in(on, &theme::fonts_file(), &theme::fontconfig_file(), !is_sandboxed())
 }
 
 /// Font roles the Fonts page edits in `font-roles.json` (`"ui"` and `"mono"`).

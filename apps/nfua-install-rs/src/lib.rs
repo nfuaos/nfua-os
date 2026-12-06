@@ -24,7 +24,7 @@ mod steam;
 mod ui;
 
 pub use autofix::{
-    apply_epic_nvidia_override, cleanup_removed_desktop_shortcuts, configure_discord_skip_host_update,
+    apply_epic_nvidia_override, cleanup_removed_desktop_shortcuts,
     configure_epic_gpu_rendering, epic_post_install, has_hardware_gpu, nvidia_driver_loaded,
     remove_epic_nvidia_override,
 };
@@ -292,6 +292,7 @@ fn run_packages_cli(argv: &[String]) -> i32 {
         packages: o.install.clone(),
         remove: o.remove.clone(),
         deb: None,
+        deb_sha256: None,
         accept_remove: o.accept_remove.clone(),
         accept_downgrade: o.accept_downgrade.clone(),
         licence_accepted: false,
@@ -406,7 +407,7 @@ fn run_packages_cli(argv: &[String]) -> i32 {
     });
     match deb::call_helper_method("Run", &payload) {
         Ok(res) => {
-            let ok = res.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(true);
+            let ok = deb::helper_ok(&res);
             if ok {
                 // Same Epic post-install step as the window's install button, and its undo.
                 let home = paths::home_dir();
@@ -481,7 +482,7 @@ fn run_maker_updates_cli(check: bool, notify: bool, sync: bool, want_json: bool)
                     title: it.title.clone(),
                     installed: it.installed_version.clone().unwrap_or_default(),
                     new_version: None,
-                    why: "up to date".to_string(),
+                    why: "not checked (open App Installer > Updates to check upstream)".to_string(),
                 });
             }
         }
@@ -501,23 +502,27 @@ fn run_maker_updates_cli(check: bool, notify: bool, sync: bool, want_json: bool)
                 "new": r.new_version,
                 "why": r.why,
             })).collect::<Vec<_>>(),
-            "problems": [],
+            "problems": if rows.is_empty() {
+                Vec::<String>::new()
+            } else {
+                vec!["Maker upstream .deb update check is not implemented in CLI mode.".to_string()]
+            },
         });
         if want_json {
             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
         } else if rows.is_empty() {
-            println!("No newer version found.");
+            println!("No maker .deb apps installed.");
         } else {
             for r in &rows {
                 println!(
-                    "{:<24} {:<16} -> {}",
+                    "{:<24} {:<16} ({})",
                     r.title,
                     r.installed,
-                    r.new_version.as_deref().unwrap_or("up to date")
+                    r.new_version.as_deref().unwrap_or(r.why.as_str())
                 );
             }
         }
-        return 0;
+        return if rows.is_empty() { 0 } else { 1 };
     }
     let saved = auto_updates::saved_maker_updates();
     if want_json {
@@ -634,7 +639,8 @@ fn build_updates_list_json() -> serde_json::Value {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 /// Exit code of a CLI run whose reader closed stdout / stderr early (128 + SIGPIPE, like a shell).
@@ -788,15 +794,35 @@ fn __nfua_orig_main() {
                 "token": tok,
             });
             match deb::call_helper_run(&req) {
-                Ok(_) => {
+                Ok(res) if deb::helper_ok(&res) => {
                     let doc = build_updates_list_json();
+                    let sim_ok = doc["ok"].as_bool() == Some(true);
                     if json {
                         println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-                    } else {
+                    } else if sim_ok {
                         let total = doc["counts"]["total"].as_u64().unwrap_or(0);
                         println!("Checked for updates: {total} waiting");
+                    } else {
+                        let errs = doc["errors"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            })
+                            .unwrap_or_else(|| "apt simulation failed".to_string());
+                        eprintln!("nfua-install --check: {errs}");
+                    }
+                    if !sim_ok {
+                        std::process::exit(1);
                     }
                     return;
+                }
+                Ok(res) => {
+                    let msg = deb::helper_error(&res, "Package list refresh failed.");
+                    eprintln!("nfua-install --check: {msg}");
+                    std::process::exit(1);
                 }
                 Err(e) => {
                     eprintln!("nfua-install --check: {e}");
@@ -903,10 +929,14 @@ fn __nfua_orig_main() {
                     if e.security { "  (security)" } else { "" }
                 );
             }
-            println!(
-                "{} update(s) waiting",
-                plan.updates_waiting()
-            );
+            if plan.stale_cache {
+                println!("Package list is out of date \u{2014} check for updates to refresh it.");
+            } else {
+                println!(
+                    "{} update(s) waiting",
+                    plan.updates_waiting()
+                );
+            }
         }
         std::process::exit(if plan.ok { 0 } else { 1 });
     }
@@ -1251,14 +1281,34 @@ fn __nfua_orig_main() {
                     "token": tok,
                 });
                 match deb::call_helper_run(&req) {
-                    Ok(_) => {
+                    Ok(res) if deb::helper_ok(&res) => {
                         let doc = build_updates_list_json();
+                        let sim_ok = doc["ok"].as_bool() == Some(true);
                         if want_json {
                             println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
-                        } else {
+                        } else if sim_ok {
                             println!("Checked: {} update(s) waiting", doc["counts"]["total"].as_u64().unwrap_or(0));
+                        } else {
+                            let errs = doc["errors"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("; ")
+                                })
+                                .unwrap_or_else(|| "apt simulation failed".to_string());
+                            eprintln!("nfua-install --updates check: {errs}");
+                        }
+                        if !sim_ok {
+                            std::process::exit(1);
                         }
                         return;
+                    }
+                    Ok(res) => {
+                        let msg = deb::helper_error(&res, "Package list refresh failed.");
+                        eprintln!("nfua-install --updates check: {msg}");
+                        std::process::exit(1);
                     }
                     Err(e) => {
                         eprintln!("nfua-install --updates check: {e}");
@@ -1964,6 +2014,53 @@ E: Unable to satisfy dependencies. Reached two conflicting assignments:
         assert_eq!(dpkg::format_size(2048), "2 KB");
         assert_eq!(dpkg::format_size(5 * 1024 * 1024), "5.0 MB");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stale_package_list_is_recognised_and_refreshed_before_installing() {
+        let stale = aptplan::parse_simulation(
+            "The following packages will be upgraded:\n  eject\n1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\nE: Can't find a source to download version '2.41.3-3ubuntu2.4' of 'eject:amd64'\n",
+            100,
+        );
+        assert!(!stale.ok);
+        assert!(stale.stale_cache, "only stale-list errors");
+        assert!(aptplan::is_stale_cache_message("E: Can't find a source to download version '1.0' of 'x:amd64'"));
+        assert!(aptplan::needs_cache_refresh(&stale));
+        assert_eq!(stale.to_json()["stale_cache"], serde_json::json!(true));
+
+        let mixed = aptplan::parse_simulation(
+            "E: Can't find a source to download version '1' of 'eject:amd64'\nE: Could not get lock /var/lib/dpkg/lock-frontend.\n",
+            100,
+        );
+        assert!(!mixed.stale_cache, "a real error is not hidden behind the stale hint");
+        let lock = aptplan::parse_simulation("E: Could not get lock /var/lib/dpkg/lock-frontend.\n", 100);
+        assert!(!lock.stale_cache && !aptplan::needs_cache_refresh(&lock));
+        let fine = aptplan::parse_simulation("0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n", 0);
+        assert!(fine.ok && !fine.stale_cache);
+
+        // Installing all updates on that list refreshes it once and then succeeds.
+        let req = PlanRequest { op: "update-all".to_string(), ..Default::default() };
+        let refreshes = AtomicUsize::new(0);
+        let plan = aptplan::plan_with_auto_refresh(
+            &req,
+            |_| {
+                if refreshes.load(Ordering::SeqCst) == 0 {
+                    stale.clone()
+                } else {
+                    aptplan::parse_simulation(
+                        "Inst eject [2.41.3-3ubuntu2.2] (2.41.3-3ubuntu2.4 Ubuntu:26.04/resolute-updates [amd64])\n1 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n",
+                        0,
+                    )
+                }
+            },
+            || {
+                refreshes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        assert!(plan.ok && plan.retried_after_refresh && !plan.stale_cache);
+        assert_eq!(plan.upgrade.len(), 1);
     }
 
     #[test]
@@ -3240,13 +3337,53 @@ End-Date: 2026-11-29  14:00:35
         let dkms_inst = catalog::check_obs_diagnostics_with(&inst, false, true, false);
         assert!(dkms_inst.v4l2_ready);
 
-        // Discord catalog detail note mentions Updates tab
+        // Discord catalog detail note keeps Discord's updater active (never SKIP_HOST_UPDATE).
         let cat = CatalogStore::load(&HashMap::new());
         let discord = cat.get("prog:discord").expect("discord in catalog");
         let note = discord.note.as_deref().unwrap_or("");
         assert!(
-            note.contains("Updates tab"),
-            "Discord note should mention Updates tab: {note}"
+            !note.contains("SKIP_HOST_UPDATE"),
+            "Discord note must not advertise SKIP_HOST_UPDATE: {note}"
         );
+    }
+
+    #[test]
+    fn test_laser26_security_hardening() {
+        // 1. Strict gdbus reply parsing: parse errors and omitted `ok` never default to true.
+        assert_eq!(deb::parse_gdbus_reply("garbage")["ok"], json!(false));
+        assert_eq!(deb::parse_gdbus_reply("('{}',)")["ok"], json!(false));
+        assert_eq!(deb::parse_gdbus_reply("('{\"ok\": true}', 'extra')")["ok"], json!(false));
+        assert_eq!(deb::parse_gdbus_reply("('{\"ok\": true, \"rc\": 0}',)")["ok"], json!(true));
+        assert_eq!(deb::parse_gdbus_reply("(\"{\\\"ok\\\": true}\",)")["ok"], json!(true));
+        assert!(!deb::helper_ok(&json!({})));
+        assert!(deb::helper_ok(&json!({"ok": true})));
+
+        // 2. Empty host allowlist rejected strictly.
+        assert!(deb::validate_https_url("https://dl.google.com/a.deb", &[]).is_err());
+
+        // 3. Flag injection rejected in aptplan::build_command and valid_flatpak_id.
+        let bad_pkg = PlanRequest {
+            op: "install".to_string(),
+            packages: vec!["-o=APT::Update::Pre-Invoke::=id".to_string()],
+            ..Default::default()
+        };
+        assert!(aptplan::build_command(&bad_pkg, false).is_err());
+        assert!(aptplan::valid_flatpak_id("org.mozilla.firefox"));
+        assert!(!aptplan::valid_flatpak_id("--filesystem=host"));
+        assert!(!aptplan::valid_flatpak_id("not-an-id"));
+
+        // 4. TOCTOU deb_sha256 check refuses modified file or missing pinned digest.
+        let tmp = env::temp_dir().join(format!("nfua-rust-lab-toctou-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let deb_path = tmp.join("pkg.deb");
+        fs::write(&deb_path, b"original deb bytes").unwrap();
+        let (_, orig_sha) = deb::sha256_file(&deb_path).unwrap();
+        let dpath = deb_path.to_str().unwrap();
+        assert!(ui::AppState::verify_pinned_deb_before_helper(dpath, None).is_err());
+        assert_eq!(ui::AppState::verify_pinned_deb_before_helper(dpath, Some(&orig_sha)).unwrap(), orig_sha);
+        fs::write(&deb_path, b"swapped evil bytes").unwrap();
+        assert!(ui::AppState::verify_pinned_deb_before_helper(dpath, Some(&orig_sha)).is_err());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

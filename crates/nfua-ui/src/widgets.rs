@@ -260,17 +260,12 @@ pub fn draw_scroll_thumb(
     fill_rounded_rect(surf, x + inset, y, tw, h, tw / 2, col);
 }
 
-/// Elevated Titanium Neon card (squircle, hairline border, top specular in dark).
+/// Elevated Titanium Neon card (squircle, hairline border).
 pub fn draw_card(surf: &mut ShmSurface, x: i32, y: i32, w: i32, h: i32, scale: f32, tok: &ModernTokens) {
     let r = ModernTokens::radius_px(tok.r_card, w, h, scale);
     let bw = hairline(scale);
     fill_squircle(surf, x, y, w, h, r, tok.card);
     stroke_squircle(surf, x, y, w, h, r, bw, tok.border);
-    // Crisp 1 px top specular highlight inside dark cards, kept clear of the curved corners.
-    if !tok.is_light && w > r * 2 + 4 {
-        let spec = mix_rgb(tok.card, (255, 255, 255), 0.12);
-        surf.fill_rect(x + r, y + bw, w - r * 2, bw, spec);
-    }
 }
 
 /// Card with explicit fill / border colours and logical radius.
@@ -450,6 +445,13 @@ mod tests {
         let r = ModernTokens::radius_px(tok.r_card, 200, 120, 1.0);
         assert_eq!(r, 12);
         assert_ne!(px(&s, 3, 3), tok.canvas, "squircle corner is fuller than a circle");
+        assert_eq!(px(&s, 100, hairline(1.0)), tok.card, "no top specular line");
+        // At 200% scale, no thick top grey specular bar inside dark card
+        let mut s2 = ShmSurface::new_offscreen(240, 140);
+        s2.clear(tok.canvas);
+        draw_card(&mut s2, 10, 10, 220, 120, 2.0, &tok);
+        assert_eq!(px(&s2, 120, 10), tok.border);
+        assert_eq!(px(&s2, 120, 10 + hairline(2.0)), tok.card);
         // Mirror symmetric.
         for y in 0..120 {
             for x in 0..200 {

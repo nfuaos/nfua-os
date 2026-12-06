@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use std::sync::Mutex;
 
-use nfua_common_rs::modern_ui::{mix_rgb, ModernPaletteId, ModernTokens};
+use nfua_common_rs::modern_ui::{
+    current_custom_colors, current_palette_id, mix_rgb, ModernPaletteId, ModernTokens,
+};
 use nfua_common_rs::paths::{self, XdgKind};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
@@ -70,20 +72,50 @@ fn classic_tokens(light: bool) -> ModernTokens {
     neon::tokens_for(ModernPaletteId::TitaniumNeon, light, "#0078d7")
 }
 
-/// Set the UI style used by [`TmPalette::current`] (re-reads accent / palette for Modern).
+/// Resolve Modern design tokens for `palette`, `is_light`, `accent_hex`, and optional
+/// `modern_colors` overrides from `shell/theme.json` (honouring both light and dark overrides
+/// without cross-contaminating mismatched light/dark pins).
+pub fn resolve_modern_tokens(
+    palette: ModernPaletteId,
+    is_light: bool,
+    accent_hex: &str,
+    overrides: &Map<String, Value>,
+) -> ModernTokens {
+    let mut tok = neon::tokens_for(palette, is_light, accent_hex);
+    tok.apply_overrides(overrides);
+    let raw_acc = theme::hex_to_rgb(accent_hex).unwrap_or(tok.accent);
+    tok.accent = neon::legible_accent(raw_acc, tok.card, tok.canvas);
+    tok.accent_ink = theme::contrast_ink(tok.accent);
+    tok.accent_soft = mix_rgb(tok.card, tok.accent, if is_light { 0.14 } else { 0.24 });
+    if theme::contrast_ratio_rgb(tok.muted, tok.card) < 4.5 {
+        tok.muted = theme::ensure_visible_on_bg(tok.muted, tok.card, 4.5);
+    }
+    tok
+}
+
+/// Set the UI style used by [`TmPalette::current`] (re-reads accent, palette, & `modern_colors`).
 pub fn set_ui_style(style: UiStyle) {
     let state = if style.is_modern() {
         let accent = theme::current_theme().accent;
-        Some((neon::tokens(false, &accent), neon::tokens(true, &accent)))
+        let palette = current_palette_id();
+        let overrides = current_custom_colors();
+        Some((
+            resolve_modern_tokens(palette, false, &accent, &overrides),
+            resolve_modern_tokens(palette, true, &accent, &overrides),
+        ))
     } else {
         None
     };
     *STYLE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = state;
 }
 
-/// Re-read `theme::effective_ui_style("taskmgr")` (startup and live theme reload).
-pub fn refresh_ui_style() -> UiStyle {
-    let style = theme::effective_ui_style(APP_STYLE_KEY);
+/// Apply Task Manager's per-app UI style mode (`"follow"` | `"classic"` | `"modern"`).
+pub fn refresh_ui_style_for(mode: &str) -> UiStyle {
+    let style = match mode {
+        "classic" => UiStyle::Classic,
+        "modern" => UiStyle::Modern,
+        _ => theme::effective_ui_style(APP_STYLE_KEY),
+    };
     set_ui_style(style);
     style
 }
@@ -192,6 +224,26 @@ impl TmPalette {
     pub fn for_style(light: bool, style: UiStyle, accent_hex: &str) -> Self {
         if style.is_modern() {
             Self::modern(neon::tokens_for(ModernPaletteId::TitaniumNeon, light, accent_hex))
+        } else {
+            Self::for_mode(light)
+        }
+    }
+
+    /// Palette for an explicit style with custom `modern_colors` overrides (tests).
+    #[cfg(test)]
+    pub fn for_style_with_overrides(
+        light: bool,
+        style: UiStyle,
+        accent_hex: &str,
+        overrides: &Map<String, Value>,
+    ) -> Self {
+        if style.is_modern() {
+            Self::modern(resolve_modern_tokens(
+                ModernPaletteId::TitaniumNeon,
+                light,
+                accent_hex,
+                overrides,
+            ))
         } else {
             Self::for_mode(light)
         }
@@ -363,6 +415,7 @@ pub fn normalize_span(n: usize) -> usize {
 #[derive(Debug, Clone)]
 pub struct TaskMgrConfig {
     pub theme_mode: String,        // "follow" | "dark" | "light"
+    pub ui_style_mode: String,     // "follow" | "classic" | "modern"
     pub always_on_top: bool,
     pub minimize_on_use: bool,
     pub hide_when_minimized: bool,
@@ -397,6 +450,7 @@ impl Default for TaskMgrConfig {
     fn default() -> Self {
         Self {
             theme_mode: "follow".into(),
+            ui_style_mode: "follow".into(),
             always_on_top: false,
             minimize_on_use: false,
             hide_when_minimized: false,
@@ -540,10 +594,8 @@ impl TaskMgrConfig {
                     if key == "tab" && !val.is_empty() {
                         cfg.last_tab = val.to_string();
                     }
-                } else if section == "perf/diskname" || section == "perf\\diskname" {
-                    if !val.is_empty() {
-                        cfg.disk_names.insert(key.to_ascii_lowercase(), val.to_string());
-                    }
+                } else if (section == "perf/diskname" || section == "perf\\diskname") && !val.is_empty() {
+                    cfg.disk_names.insert(key.to_ascii_lowercase(), val.to_string());
                 }
             }
         }
@@ -553,6 +605,11 @@ impl TaskMgrConfig {
                 if let Some(s) = m.get("themeMode").and_then(|v| v.as_str()) {
                     if matches!(s, "follow" | "dark" | "light" | "white") {
                         cfg.theme_mode = s.to_string();
+                    }
+                }
+                if let Some(s) = m.get("uiStyleMode").and_then(|v| v.as_str()) {
+                    if matches!(s, "follow" | "classic" | "modern") {
+                        cfg.ui_style_mode = s.to_string();
                     }
                 }
                 if let Some(b) = m.get("alwaysOnTop").and_then(|v| v.as_bool()) {
@@ -782,6 +839,7 @@ impl TaskMgrConfig {
             }
         }
         m.insert("themeMode".into(), json!(self.theme_mode));
+        m.insert("uiStyleMode".into(), json!(self.ui_style_mode));
         m.insert("alwaysOnTop".into(), json!(self.always_on_top));
         m.insert("minimizeOnUse".into(), json!(self.minimize_on_use));
         m.insert("hideWhenMinimized".into(), json!(self.hide_when_minimized));

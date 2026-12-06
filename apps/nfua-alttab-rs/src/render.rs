@@ -6,6 +6,7 @@ use crate::layout::{
     TITLE_H,
 };
 use crate::windows::{WinInfo, WindowTracker, ALL_DESKTOPS};
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
 use x11rb::rust_connection::RustConnection;
@@ -167,13 +168,13 @@ fn blit_bgra_clipped(
 fn blit_icon_fast(
     surface: &mut ShmSurface,
     src_bgra: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_x: i32,
-    dst_y: i32,
-    dst_w: u32,
-    dst_h: u32,
+    src_size: (u32, u32),
+    dst_pos: (i32, i32),
+    dst_size: (u32, u32),
 ) {
+    let (src_w, src_h) = src_size;
+    let (dst_x, dst_y) = dst_pos;
+    let (dst_w, dst_h) = dst_size;
     if src_w != dst_w || src_h != dst_h {
         surface.blit_bgra_scaled(src_bgra, src_w, src_h, dst_x, dst_y, dst_w, dst_h, true);
         return;
@@ -253,12 +254,9 @@ fn paint_tile(
         blit_icon_fast(
             surface,
             &ic.bgra,
-            ic.width,
-            ic.height,
-            ix,
-            iy,
-            icon_phys,
-            icon_phys,
+            (ic.width, ic.height),
+            (ix, iy),
+            (icon_phys, icon_phys),
         );
     }
 
@@ -269,14 +267,17 @@ fn paint_tile(
         // Keep the elided title (and its `…`) clear of the close button drawn on hover.
         text_w = text_w.min(scale_px(t.title_right(true), scale) - text_x).max(1);
     }
-    let clean_title: String = win
-        .title
-        .chars()
-        .take(300)
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let prefix = match win.title.char_indices().nth(300) {
+        Some((idx, _)) => &win.title[..idx],
+        None => win.title.as_str(),
+    };
+    let mut clean_title = String::with_capacity(prefix.len().min(64));
+    for word in prefix.split_whitespace() {
+        if !clean_title.is_empty() {
+            clean_title.push(' ');
+        }
+        clean_title.push_str(word);
+    }
 
     if let Some(ref mut eng) = text {
         let elided = eng.elide_right(&clean_title, text_w, font_px, scale, FontRole::UiRegular);
@@ -328,12 +329,9 @@ fn paint_tile(
             blit_icon_fast(
                 surface,
                 &ic.bgra,
-                ic.width,
-                ic.height,
-                dx,
-                dy,
-                icon_sz,
-                icon_sz,
+                (ic.width, ic.height),
+                (dx, dy),
+                (icon_sz, icon_sz),
             );
         }
     }
@@ -467,16 +465,17 @@ pub fn render_taskview(
     surface.fill_rect(cx - thick / 2, cy - arm, thick, arm * 2 + 1, pal.text);
 
     if let Some(ref mut eng) = text {
+        let new_desk_lbl = i18n::tr("New desktop");
         let label_x = nx + scale_px(40, scale);
         let label_w = (nw - scale_px(48, scale)).max(1);
-        let m = eng.layout_line("New desktop", font_px, scale, FontRole::UiRegular);
+        let m = eng.layout_line(new_desk_lbl, font_px, scale, FontRole::UiRegular);
         let baseline = ny + (nh + m.ascent_phys - m.descent_phys) / 2;
         surface.draw_text(
             eng,
             label_x,
             baseline,
             label_x + label_w,
-            "New desktop",
+            new_desk_lbl,
             font_px,
             scale,
             FontRole::UiRegular,
@@ -542,7 +541,7 @@ pub fn render_taskview(
             let lbl = desk_labels
                 .get(d)
                 .map(String::as_str)
-                .unwrap_or("Desktop");
+                .unwrap_or_else(|| i18n::t(MsgKey::Desktop));
             let elided = eng.elide_right(lbl, dnw, font_px, scale, FontRole::UiRegular);
             let m = eng.layout_line(&elided, font_px, scale, FontRole::UiRegular);
             let baseline = dny + (dnh + m.ascent_phys - m.descent_phys) / 2;

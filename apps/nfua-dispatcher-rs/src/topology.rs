@@ -133,7 +133,7 @@ impl Topology {
 pub fn fmt_kb(kb: u64) -> String {
     if kb == 0 {
         "?".into()
-    } else if kb % 1024 == 0 {
+    } else if kb.is_multiple_of(1024) {
         format!("{}MB", kb / 1024)
     } else {
         format!("{kb}KB")

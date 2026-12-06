@@ -534,8 +534,9 @@ impl Surface {
             return false;
         }
         if let Some(interval) = p.swap_interval {
+            // 0 = never block the 160 Hz WM event loop on a 60 Hz secondary monitor's vblank.
             // SAFETY: the extension is there and the window is current.
-            unsafe { interval(p.dpy, self.win, 1) };
+            unsafe { interval(p.dpy, self.win, 0) };
         }
         true
     }

@@ -284,6 +284,7 @@ fn apply_pending_sync_locked() -> bool {
         .create(true)
         .read(true)
         .write(true)
+        .truncate(false)
         .open(&lock_p)
         .ok();
     if let Some(ref f) = apply_lock {
@@ -342,7 +343,13 @@ fn watcher_status_json() -> Value {
     let lf = lock_path();
     let mut running = false;
     let mut pid: Option<u32> = None;
-    if let Ok(mut f) = OpenOptions::new().create(true).read(true).write(true).open(&lf) {
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lf)
+    {
         // SAFETY: Non-blocking flock probe.
         let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
@@ -400,7 +407,13 @@ fn stop_watcher() -> Value {
 fn run_watch(once: bool) -> i32 {
     let lf = lock_path();
     ensure_parent(&lf);
-    let Ok(f) = OpenOptions::new().create(true).read(true).write(true).open(&lf) else {
+    let Ok(f) = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lf)
+    else {
         eprintln!("nfua-steamwatch-rs: cannot open lock {}", lf.display());
         return 1;
     };
@@ -456,7 +469,8 @@ fn run_watch(once: bool) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {

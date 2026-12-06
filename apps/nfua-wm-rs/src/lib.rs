@@ -29,6 +29,7 @@ pub mod hung;
 pub mod icon;
 pub mod keys;
 pub mod memory;
+pub mod organize;
 pub mod physics;
 pub mod menu;
 pub mod snap;
@@ -175,9 +176,10 @@ fn serve(replace: bool, keys: &KeyTable) -> Result<(), String> {
 
     let mut server = LineServer::bind(&socket()).ok().flatten();
     let scale_file = paths::shell_file("scale.json");
+    let a11y_file = nfua_common_rs::a11y::a11y_file();
     let look_files = config::frame_look_paths();
     let mut watched = vec![
-        theme::theme_file(), theme::fonts_file(), theme::font_roles_file(), scale_file.clone(), config::path(),
+        theme::theme_file(), theme::fonts_file(), theme::font_roles_file(), scale_file.clone(), a11y_file, config::path(),
     ];
     watched.extend(look_files.iter().filter(|p| **p != config::path()).cloned());
     let mut watcher = FileWatcher::new(&watched).ok();
@@ -208,7 +210,17 @@ fn serve(replace: bool, keys: &KeyTable) -> Result<(), String> {
         }
         match flow {
             // After the events, so the newest size is the one that goes out.
-            Ok(Flow::Continue) => wm.flush_pending_drag(),
+            Ok(Flow::Continue) => {
+                let flushed_drag = wm.drag_flush_due_now();
+                wm.flush_pending_drag();
+                if flushed_drag || !wm.queue.is_empty() {
+                    match wm.drain_events(&mut ptr) {
+                        Ok(Flow::Continue) => {}
+                        Ok(Flow::Replaced) => break Ok(()),
+                        Err(e) => break Err(e),
+                    }
+                }
+            }
             Ok(Flow::Replaced) => break Ok(()),
             Err(e) => break Err(e),
         }
@@ -218,24 +230,25 @@ fn serve(replace: bool, keys: &KeyTable) -> Result<(), String> {
             fds.push(m.fd());
             fds.len() - 1
         });
-        let mut timeout = wm.next_deadline().map_or(-1, |t| {
-            // Rounded up, so the timer is really due when poll returns.
-            t.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000).min(60_000) as i32
+        let now = Instant::now();
+        let min_timeout = |cur: Option<std::time::Duration>, d: std::time::Duration| Some(cur.map_or(d, |c| c.min(d)));
+        let mut timeout: Option<std::time::Duration> = wm.next_deadline().map(|t| {
+            t.saturating_duration_since(now).min(std::time::Duration::from_secs(60))
         });
         // A move or resize held back by the drag pace goes out at the latest when the pace is over.
-        if let Some(wait) = wm.next_drag_wait_ms() {
-            timeout = if timeout < 0 { wait } else { timeout.min(wait) };
+        if let Some(wait) = wm.next_drag_wait() {
+            timeout = min_timeout(timeout, wait);
         }
         if let Some(every) = look_poll {
-            let poll_ms = every.saturating_sub(polled.elapsed()).as_millis().max(1) as i32;
-            timeout = if timeout < 0 { poll_ms } else { timeout.min(poll_ms) };
+            let poll_wait = every.saturating_sub(polled.elapsed());
+            timeout = min_timeout(timeout, poll_wait);
         }
         if let Some(s) = &server {
             fds.push(s.listener_fd());
             let clients = s.client_fds();
             if !clients.is_empty() {
                 // Lets the server drop a client that never finishes its line.
-                timeout = if timeout < 0 { 1000 } else { timeout.min(1000) };
+                timeout = min_timeout(timeout, std::time::Duration::from_secs(1));
             }
             fds.extend(clients);
         }
@@ -431,16 +444,21 @@ fn signal_fd() -> Result<OwnedFd, String> {
     }
 }
 
-/// `poll(2)` for input; a hang-up counts as readable so the reader notices it.
-fn wait_readable(fds: &[RawFd], timeout_ms: i32) -> Result<Vec<bool>, String> {
+/// `ppoll(2)` for input with nanosecond timeout precision; a hang-up counts as readable.
+fn wait_readable(fds: &[RawFd], timeout: Option<std::time::Duration>) -> Result<Vec<bool>, String> {
     let mut p: Vec<libc::pollfd> =
         fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
-    // SAFETY: `p` is a valid array of `p.len()` pollfd entries.
-    let rc = unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, timeout_ms) };
+    let ts = timeout.map(|d| libc::timespec {
+        tv_sec: d.as_secs() as libc::time_t,
+        tv_nsec: d.subsec_nanos() as libc::c_long,
+    });
+    let ts_ptr = ts.as_ref().map_or(std::ptr::null(), |t| t as *const libc::timespec);
+    // SAFETY: `p` is a valid array of `p.len()` pollfd entries and `ts_ptr` is null or a valid timespec.
+    let rc = unsafe { libc::ppoll(p.as_mut_ptr(), p.len() as libc::nfds_t, ts_ptr, std::ptr::null()) };
     if rc < 0 {
         let e = std::io::Error::last_os_error();
         if e.kind() != std::io::ErrorKind::Interrupted {
-            return Err(format!("poll: {e}"));
+            return Err(format!("ppoll: {e}"));
         }
         return Ok(vec![false; fds.len()]);
     }
@@ -491,6 +509,6 @@ mod tests {
         // The loop only adds the fallback interval to the poll timeout when there is one.
         let src = include_str!("lib.rs");
         assert!(src.contains("if let Some(every) = look_poll {"));
-        assert!(!src.contains(concat!("timeout = if timeout < 0 { poll_ms } else { timeout.min(poll_ms) };\n        if let")));
+        assert!(!src.contains("timeout = if timeout < 0 { poll_ms } else { timeout.min(poll_ms) };\n        if let"));
     }
 }

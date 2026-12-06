@@ -3,11 +3,12 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -137,6 +138,58 @@ pub fn repo_key(target: &Path) -> String {
         FOLDER,
         engine::set_name()
     )
+}
+
+/// Validate an untrusted `nfua-home:` snapshot tag: must be an absolute path
+/// with strictly normal components (no `..`, `.`, `\0`, `\`, or bare `/`).
+pub fn parse_safe_home_tag(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || !raw.starts_with('/') {
+        return None;
+    }
+    let p = Path::new(raw);
+    let mut normal_count = 0usize;
+    for comp in p.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(_) => normal_count += 1,
+            Component::ParentDir | Component::CurDir | Component::Prefix(_) => return None,
+        }
+    }
+    if normal_count == 0 {
+        None
+    } else {
+        Some(p.to_path_buf())
+    }
+}
+
+/// Validate and convert `home_str` into a strict relative path under `stage`
+/// (rejecting `..`, `.`, empty, `\0`, `\`, and non-stripped absolute paths).
+pub fn safe_stage_rel_home(home_str: &str) -> Option<PathBuf> {
+    if home_str.is_empty() || home_str.contains('\0') || home_str.contains('\\') {
+        return None;
+    }
+    let rel = home_str.trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return None;
+    }
+    let mut count = 0usize;
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(_) => count += 1,
+            Component::ParentDir | Component::CurDir | Component::RootDir | Component::Prefix(_) => {
+                return None;
+            }
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        Some(rel_path.to_path_buf())
+    }
 }
 
 pub fn to_view(abs_path: &str, home: &str) -> Option<String> {
@@ -384,9 +437,16 @@ impl FolderRepo {
         let Some(ref root) = v.path else {
             return Ok(Vec::new());
         };
-        let Ok(mut f) = fs::File::open(root.join(rel)) else {
+        let Ok(mut f) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root.join(rel))
+        else {
             return Ok(Vec::new());
         };
+        if !f.metadata().is_ok_and(|m| m.is_file()) {
+            return Ok(Vec::new());
+        }
         let mut buf = vec![0u8; limit];
         let n = f.read(&mut buf).unwrap_or(0);
         buf.truncate(n);
@@ -571,7 +631,7 @@ impl ResticRepo {
                 .unwrap_or_default();
             let home_dir = tags
                 .iter()
-                .find_map(|x| x.strip_prefix(HOME_TAG).map(PathBuf::from))
+                .find_map(|x| x.strip_prefix(HOME_TAG).and_then(parse_safe_home_tag))
                 .unwrap_or_else(settings::home);
             let warn = tags
                 .iter()
@@ -826,7 +886,16 @@ impl ResticRepo {
         let cache = settings::cache_dir();
         let _ = fs::create_dir_all(&cache);
         let exf = cache.join("restic-excludes");
-        let _ = fs::write(&exf, format!("{}\n", ex.join("\n")));
+        if let Ok(mut f) = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&exf)
+        {
+            let _ = f.write_all(format!("{}\n", ex.join("\n")).as_bytes());
+        }
 
         let mut argv: Vec<String> = Vec::new();
         if let Some(nice) = which("nice") {
@@ -1273,9 +1342,13 @@ impl ResticRepo {
             let _ = engine::rmtree(&base);
             return Err(e);
         }
-        let h_stage = stage.join(home_str.trim_start_matches('/'));
-        if h_stage.is_dir() {
-            let _ = fs::rename(&h_stage, view.join("home"));
+        if let Some(rel_home) = safe_stage_rel_home(&home_str) {
+            let h_stage = stage.join(&rel_home);
+            if fs::symlink_metadata(&h_stage)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                let _ = fs::rename(&h_stage, view.join("home"));
+            }
         }
         let _ = fs::rename(&stage, view.join("root"));
         Ok(OpenedView {

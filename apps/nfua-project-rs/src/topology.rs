@@ -12,6 +12,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths::{self, XdgKind};
 use serde_json::{json, Map, Value};
 use x11rb::protocol::randr::{self, Connection as RandrConnection};
@@ -44,10 +45,10 @@ pub enum RevertPayload {
 
 pub fn choice_title(choice: &str) -> &'static str {
     match choice {
-        "pc" => "PC screen only",
-        "duplicate" => "Duplicate",
-        "extend" => "Extend",
-        "second" => "Second screen only",
+        "pc" => i18n::tr("PC screen only"),
+        "duplicate" => i18n::tr("Duplicate"),
+        "extend" => i18n::tr("Extend"),
+        "second" => i18n::tr("Second screen only"),
         _ => "",
     }
 }
@@ -178,8 +179,8 @@ pub fn parse_xrandr_verbose(text: &str) -> Vec<OutputInfo> {
             let toks: Vec<&str> = line.split_whitespace().collect();
             if toks.len() >= 3 && toks[1].starts_with("(0x") {
                 if let Some((w, h, interlaced)) = parse_wh_token(toks[0]) {
-                    let is_cur = toks.iter().any(|&t| t == "*current");
-                    let is_pref = toks.iter().any(|&t| t == "+preferred");
+                    let is_cur = toks.contains(&"*current");
+                    let is_pref = toks.contains(&"+preferred");
                     pending_mode = Some((w, h, interlaced, is_cur, is_pref));
                     continue;
                 }
@@ -257,6 +258,20 @@ impl MonitorBadge {
             (Some((w, h)), Some(hz)) => format!("{}: {w}\u{d7}{h} @ {hz} Hz", self.output),
             (Some((w, h)), None) => format!("{}: {w}\u{d7}{h}", self.output),
             _ => format!("{}: off", self.output),
+        }
+    }
+
+    pub fn localized_label(&self) -> String {
+        match (self.mode, self.hz) {
+            (Some((w, h)), Some(hz)) => format!("{}: {w}\u{d7}{h} @ {hz} Hz", self.output),
+            (Some((w, h)), None) => format!("{}: {w}\u{d7}{h}", self.output),
+            _ => {
+                if i18n::current_locale() == "en" {
+                    format!("{}: off", self.output)
+                } else {
+                    format!("{}: {}", self.output, i18n::tr("Off"))
+                }
+            }
         }
     }
 }
@@ -565,11 +580,11 @@ pub fn choice_of(outs: &[OutputInfo], main: Option<&str>) -> Option<String> {
     }
 }
 
+/// Display name, active mode `(w, h)`, active rate, and candidate rates.
+pub type RateChoices = (Option<String>, Option<(u32, u32)>, Option<i32>, Vec<i32>);
+
 /// Supported clean refresh rates for the active/main display (1:1 with `project.rate_choices`).
-pub fn compute_rate_choices(
-    outs: &[OutputInfo],
-    main: Option<&str>,
-) -> (Option<String>, Option<(u32, u32)>, Option<i32>, Vec<i32>) {
+pub fn compute_rate_choices(outs: &[OutputInfo], main: Option<&str>) -> RateChoices {
     let m = main
         .and_then(|mn| outs.iter().find(|o| o.output == mn && o.current.is_some()))
         .or_else(|| outs.iter().find(|o| o.current.is_some()));
@@ -1423,7 +1438,7 @@ pub fn apply_rate(rate_hz: i32, snap: &TopologySnapshot) -> Result<ApplyOutcome,
     let out_name = snap
         .rate_output
         .as_deref()
-        .ok_or_else(|| "No active display output.".to_string())?;
+        .ok_or_else(|| i18n::tr("No active display output.").to_string())?;
     let (w, h) = snap
         .rate_mode
         .ok_or_else(|| format!("Could not read current mode for {out_name}."))?;

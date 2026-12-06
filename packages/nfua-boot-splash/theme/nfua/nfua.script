@@ -333,7 +333,7 @@ fun display_question_callback (prompt, entry)
         global.bullet_sprite[i].SetOpacity(0);
         i = i + 1;
     }
-    answer_sprite.SetImage(Image.Text(entry, 0, 0, 0));
+    answer_sprite.SetImage(Image.Text(entry, 0.92, 0.96, 1.0));
     answer_sprite.SetPosition(global.entry_x + 8, global.entry_y + Math.Int((entry_image.GetHeight() - 16) / 2), 31);
     answer_sprite.SetOpacity(1);
 }

@@ -7,21 +7,24 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n::{self, MsgKey};
+use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::session::Leave;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::modern_ui::ModernTokens;
-use nfua_common_rs::theme::{ThemeMode, ThemeTarget, UiStyle};
+use nfua_common_rs::theme::{ThemeMode, UiStyle};
 
 use crate::catalog::{
-    app_sub_entries, ordered_folder_apps, ControlPanelEntry, DesktopApp, IconCache, RecentFile,
+    app_sub_entries, ordered_folder_apps, ControlPanelEntry, DesktopApp, IconCache, RecentFile, recent_file_icon,
     Rgb, NFUA_OS_LINKS,
 };
 use crate::gfx::{
     blend_rgb, draw_app_icon, draw_link_icon, draw_rounded_rect, draw_text_centered_v,
     draw_vertical_gradient,
 };
-use crate::render_classic::{build_classic_palette, HitAction, HitBox, PageMode};
+use crate::render_classic::{
+    build_classic_palette_with_tokens, HitAction, HitBox, PageMode,
+};
 use crate::settings::{MenuLayout, MenuSettings};
 
 /// Power action definition shared by Start Menu main button & Power flyout.
@@ -56,7 +59,7 @@ pub const POWER_DEFS: &[PowerDef] = &[
     },
     PowerDef {
         key: "logoff",
-        label: "Log off",
+        label: "Sign out",
         first_group: true,
         run: PowerRun::Leave(Leave::Logout),
     },
@@ -79,6 +82,21 @@ pub const POWER_DEFS: &[PowerDef] = &[
         run: PowerRun::Command(&["systemctl", "suspend"]),
     },
 ];
+
+impl PowerDef {
+    /// Localized display label for this power entry honoring the active NFUA OS locale.
+    pub fn localized_label(&self) -> &'static str {
+        match self.key {
+            "switch" => i18n::tr("Switch user"),
+            "lock" => i18n::t(MsgKey::Lock),
+            "logoff" => i18n::t(MsgKey::SignOut),
+            "restart" => i18n::t(MsgKey::Restart),
+            "shutdown" => i18n::t(MsgKey::ShutDown),
+            "sleep" => i18n::t(MsgKey::Sleep),
+            _ => self.label,
+        }
+    }
+}
 
 /// Identifies which Start Menu trigger owns an open flyout popup window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -754,11 +772,11 @@ pub fn build_recent_items_flyout(recent_files: &[RecentFile]) -> Vec<FlyoutItem>
                 label,
                 FlyoutAction::OpenRecentFile(f.path.to_string_lossy().to_string()),
             )
-            .with_icon("text-x-generic")
+            .with_icon(recent_file_icon(&f.path))
         })
         .collect();
     if items.is_empty() {
-        items.push(FlyoutItem::disabled("(Empty)"));
+        items.push(FlyoutItem::disabled(i18n::tr("(Empty)")));
     }
     items
 }
@@ -767,12 +785,13 @@ pub fn build_control_panel_flyout(cp_items: &[ControlPanelEntry]) -> Vec<FlyoutI
     let mut items: Vec<FlyoutItem> = cp_items
         .iter()
         .map(|cp| {
-            FlyoutItem::action(&cp.name, FlyoutAction::RunControlPanel(cp.id.clone()))
+            let label = i18n::tr_dyn(&cp.name);
+            FlyoutItem::action(label.as_ref(), FlyoutAction::RunControlPanel(cp.id.clone()))
                 .with_icon(&cp.icon)
         })
         .collect();
     if items.is_empty() {
-        items.push(FlyoutItem::disabled("(Empty)"));
+        items.push(FlyoutItem::disabled(i18n::tr("(Empty)")));
     }
     items
 }
@@ -785,7 +804,7 @@ pub fn build_power_flyout(exclude_key: Option<&str>) -> Vec<FlyoutItem> {
             continue;
         }
         items.push(FlyoutItem::action(
-            d.label,
+            d.localized_label(),
             FlyoutAction::PowerAction(d.key.to_string()),
         ));
         had_first = true;
@@ -798,7 +817,10 @@ pub fn build_power_flyout(exclude_key: Option<&str>) -> Vec<FlyoutItem> {
         items.push(FlyoutItem::separator());
     }
     for d in second {
-        let mut it = FlyoutItem::action(d.label, FlyoutAction::PowerAction(d.key.to_string()));
+        let mut it = FlyoutItem::action(
+            d.localized_label(),
+            FlyoutAction::PowerAction(d.key.to_string()),
+        );
         if d.key == "shutdown" {
             it = it.with_danger();
         }
@@ -836,7 +858,7 @@ pub fn build_app_jump_list_flyout(app: &DesktopApp, all_apps: &[DesktopApp]) -> 
         );
     }
     if items.is_empty() {
-        items.push(FlyoutItem::disabled("(Empty)"));
+        items.push(FlyoutItem::disabled(i18n::tr("(Empty)")));
     }
     items
 }
@@ -851,7 +873,8 @@ pub fn build_folder_flyout(
             .iter()
             .enumerate()
             .map(|(idx, lk)| {
-                FlyoutItem::action(lk.label, FlyoutAction::OpenLink(lk.url)).with_link_idx(idx)
+                FlyoutItem::action(i18n::tr(lk.label), FlyoutAction::OpenLink(lk.url))
+                    .with_link_idx(idx)
             })
             .collect();
     }
@@ -862,7 +885,7 @@ pub fn build_folder_flyout(
         })
         .collect();
     if items.is_empty() {
-        items.push(FlyoutItem::disabled("(Empty)"));
+        items.push(FlyoutItem::disabled(i18n::tr("(Empty)")));
     }
     items
 }
@@ -991,7 +1014,11 @@ pub fn layout_flyout_styled(
     } else {
         p(205)
     };
-    let max_col_w = p(320);
+    let max_col_w = if matches!(kind, FlyoutKind::ControlPanel) {
+        p(400)
+    } else {
+        p(320)
+    };
 
     let mut col_w = min_col_w;
     for it in &items {
@@ -1121,6 +1148,7 @@ pub fn layout_flyout_styled(
 // 200% HiDPI Flyout Renderer (Exact Dark + Light + Left-Pane Theme Parity)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn paint_flyout(
     surface: &mut ShmSurface,
@@ -1133,61 +1161,64 @@ pub fn paint_flyout(
     accent: Rgb,
     scale: f32,
 ) {
+    paint_flyout_with_tokens(
+        surface, flyout, engine, icons, cfg, theme_mode, ui_style, accent, None, scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_flyout_with_tokens(
+    surface: &mut ShmSurface,
+    flyout: &OpenFlyout,
+    engine: &mut Option<TextEngine>,
+    icons: &mut IconCache,
+    cfg: &MenuSettings,
+    theme_mode: ThemeMode,
+    ui_style: UiStyle,
+    accent: Rgb,
+    tokens: Option<&ModernTokens>,
+    scale: f32,
+) {
     if flyout_uses_modern(cfg.layout, ui_style) {
-        let tok = ModernTokens::current(ThemeTarget::Shell);
-        paint_flyout_modern(surface, flyout, engine, icons, cfg, &tok, scale);
+        if let Some(tok) = tokens {
+            paint_flyout_modern(surface, flyout, engine, icons, cfg, tok, scale);
+        } else {
+            let accent_hex = crate::render_modern::rgb_to_hex(accent);
+            let tok = crate::render_modern::resolve_shell_modern_tokens(
+                theme_mode == ThemeMode::Light,
+                &accent_hex,
+            );
+            paint_flyout_modern(surface, flyout, engine, icons, cfg, &tok, scale);
+        }
         return;
     }
     let p = |v: i32| ((v as f32) * scale).round() as i32;
     let w = surface.width() as i32;
     let h = surface.height() as i32;
     let dark = theme_mode == ThemeMode::Dark;
-    let pal = build_classic_palette(theme_mode, &cfg.left_theme, accent);
+    let pal = build_classic_palette_with_tokens(theme_mode, &cfg.left_theme, accent, tokens);
 
-    // Exact Python RIGHT_LOOKS / LEFT_LOOKS menu colors
+    // Exact Python RIGHT_LOOKS / LEFT_LOOKS menu colors (with 1-click theme override support)
     let (bg, border, fg, dis_fg, sep_col, sel_bg, sel_border, light_grad) = if flyout.left_style {
-        let menu_border = if pal.is_light_left {
-            (0x97, 0x97, 0x97)
-        } else if cfg.left_theme == "black" {
-            (0xa0, 0xa0, 0xa0)
-        } else {
-            (0x4a, 0x4a, 0x4a)
-        };
-        let dis = if pal.is_light_left {
-            (0x8a, 0x8a, 0x8a)
-        } else {
-            (0x9a, 0x9a, 0x9a)
-        };
         (
             pal.left_bg,
-            menu_border,
+            pal.flyout_left_border,
             pal.left_text,
-            dis,
+            pal.flyout_left_dis,
             pal.left_line,
             pal.left_sel,
             pal.left_sel_border,
             pal.is_light_left,
         )
-    } else if dark {
-        (
-            (0x23, 0x23, 0x23),
-            (0x5a, 0x5a, 0x5a),
-            (0xff, 0xff, 0xff),
-            (0x8a, 0x8a, 0x8a),
-            (0x3c, 0x3c, 0x3c),
-            (0x38, 0x38, 0x38),
-            (0x7a, 0x7a, 0x7a),
-            false,
-        )
     } else {
         (
-            (0xff, 0xff, 0xff),
-            (0x97, 0x97, 0x97),
-            (0x00, 0x00, 0x00),
-            (0x6d, 0x6d, 0x6d),
-            (0xd0, 0xd0, 0xd0),
-            (0xcc, 0xe8, 0xff),
-            (0x99, 0xd1, 0xff),
+            pal.flyout_right_bg,
+            pal.flyout_right_border,
+            pal.flyout_right_fg,
+            pal.flyout_right_dis,
+            pal.flyout_right_sep,
+            pal.flyout_right_sel,
+            pal.flyout_right_sel_border,
             false,
         )
     };
@@ -1274,7 +1305,9 @@ pub fn paint_flyout(
         let text_col = if !item.enabled {
             dis_fg
         } else if item.danger && is_hot {
-            if dark {
+            if let Some(tok) = tokens {
+                nfua_common_rs::theme::ensure_visible_on_bg(tok.danger, sel_bg, 4.5)
+            } else if dark {
                 (0xff, 0x7b, 0x7b)
             } else {
                 (0xc4, 0x2b, 0x1c)
@@ -1721,7 +1754,7 @@ mod tests {
         assert!(fly.step_selection(true));
         assert_eq!(fly.selected_idx, Some(1)); // Lock
         assert!(fly.step_selection(true));
-        assert_eq!(fly.selected_idx, Some(2)); // Log off
+        assert_eq!(fly.selected_idx, Some(2)); // Sign out
         assert!(fly.step_selection(true));
         // Index 3 is Separator -> must skip directly to index 4 (Restart)!
         assert_eq!(fly.selected_idx, Some(4));
@@ -1740,10 +1773,30 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(items[0].is_selectable());
 
+        let mk = |p: &str| RecentFile {
+            path: PathBuf::from(p),
+            title: p.rsplit('/').next().unwrap_or(p).into(),
+            subtitle: String::new(),
+        };
+        let mixed = build_recent_items_flyout(&[
+            mk("/tmp/Snip_20261205_230401_109.png"),
+            mk("/tmp/clip.mp4"),
+            mk("/tmp/report.txt"),
+        ]);
+        assert_eq!(mixed[0].icon.as_deref(), Some("image-x-generic"));
+        assert_eq!(mixed[1].icon.as_deref(), Some("video-x-generic"));
+        assert_eq!(mixed[2].icon.as_deref(), Some("text-x-generic"));
+
+        let _lock = crate::settings::I18N_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_locale = i18n::active_locale();
+        let _ = i18n::set_active_locale("en");
         let empty = build_recent_items_flyout(&[]);
         assert_eq!(empty.len(), 1);
         assert!(!empty[0].is_selectable());
         assert_eq!(empty[0].label, "(Empty)");
+        let _ = i18n::set_active_locale(&prev_locale);
     }
 
     #[test]
@@ -2102,5 +2155,33 @@ mod tests {
         assert!(flyout.is_some());
         hc.reset();
         assert!(hc.safe_anchor.is_none() && hc.last_root_pos.is_none());
+    }
+
+    #[test]
+    fn control_panel_flyout_widens_up_to_400_lpx_for_long_ukrainian_labels() {
+        let long_items = vec![FlyoutItem::action(
+            "Центр мережевих підключень і спільного доступу",
+            FlyoutAction::RunControlPanel("net.desktop".into()),
+        )
+        .with_icon("control-center")];
+        let win_rect = [0, 500, 814, 980];
+        let mut no_eng = None;
+        let fly = layout_flyout(
+            FlyoutKind::ControlPanel,
+            long_items,
+            [400, 700, 320, 64],
+            win_rect,
+            3840,
+            2160,
+            1.0,
+            13,
+            24,
+            &mut no_eng,
+        );
+        assert!(
+            fly.col_w > 320 && fly.col_w <= 400,
+            "Control Panel flyout col_w should widen past 320 up to 400 lpx: {}",
+            fly.col_w
+        );
     }
 }

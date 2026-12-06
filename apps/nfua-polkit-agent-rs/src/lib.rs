@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
 use nfua_common_rs::paths::{self, XdgKind};
@@ -39,7 +40,8 @@ use nfua_common_rs::xkb;
 use serde_json::{json, Map, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, KeyButMask, PropMode,
+    AtomEnum, ConfigureWindowAux, ConnectionExt, EventMask, GrabMode, GrabStatus, KeyButMask,
+    PropMode,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -49,7 +51,7 @@ use crate::agent::{AgentQueue, AuthRequest, OBJECT_PATH};
 use crate::classify::RawIdentity;
 use crate::helper::{HelperEvent, HelperSession};
 use crate::kbd::KbdWatcher;
-use crate::secret::{harden_memory, is_test_mode};
+use crate::secret::{harden_memory, is_test_mode, wipe_slice, ZeroizedString};
 use crate::ui::{compute_layout, render_dialog, DialogState, HitTarget, Palette, DIALOG_LOGICAL_W};
 
 const APP: &str = "nfua-polkit-agent";
@@ -76,6 +78,12 @@ const XK_DELETE: u32 = 0xffff;
 const CARET_BLINK: Duration = ui::CARET_BLINK;
 /// How often an open dialog re-checks the theme snapshot.
 const THEME_CHECK: Duration = Duration::from_millis(500);
+/// Minimum delay after mapping before Enter or Approve is accepted (prevents accidental/race approval).
+const SUBMIT_ARM_DELAY: Duration = Duration::from_millis(400);
+/// Cooldown after closing one dialog before opening the next queued prompt.
+const INTER_PROMPT_DELAY: Duration = Duration::from_millis(750);
+/// Maximum time spent retrying an X11 keyboard grab immediately after map.
+const KBD_GRAB_RETRY_BUDGET: Duration = Duration::from_secs(1);
 
 /// Poll timeout for the earliest of `deadlines` (`None` = not armed), rounded up to whole
 /// milliseconds and kept within 1..=1000 so a stale clock can never spin or sleep forever.
@@ -363,6 +371,7 @@ struct ActiveDialog {
     cur_h: u32,
     last_theme_check: Instant,
     opened_at: Instant,
+    mapped_at: Instant,
     timeout_sec: u64,
 }
 
@@ -376,6 +385,7 @@ impl ActiveDialog {
         wake_pipe_w: i32,
         cached_text: Option<TextEngine>,
     ) -> Result<Self, String> {
+        let _ = i18n::reload_active_locale();
         let (conn, screen_num) =
             RustConnection::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
         let scale = detect_scale_strict(Some(&conn), screen_num);
@@ -388,7 +398,7 @@ impl ActiveDialog {
             None => {
                 let font_fam = theme::ui_font_family();
                 TextEngine::new(font_fam.as_deref())
-                    .ok_or_else(|| "Failed to initialize FreeType TextEngine".to_string())?
+                    .ok_or_else(|| i18n::tr("Failed to initialize FreeType TextEngine").to_string())?
             }
         };
         text.set_mode(match snap.font_smoothing {
@@ -446,7 +456,7 @@ impl ActiveDialog {
             ev_mask,
         )?;
 
-        window_geom::set_window_title(&conn, zf.window, "Authentication Required");
+        window_geom::set_window_title(&conn, zf.window, i18n::tr("Authentication Required"));
         window_geom::set_wm_class(&conn, zf.window, APP, APP);
         set_dialog_window_type(&conn, zf.window);
         window_geom::set_always_on_top(&conn, zf.root, zf.window, true);
@@ -462,7 +472,47 @@ impl ActiveDialog {
         let _ = conn.map_window(zf.window);
         let _ = surface.present(&conn, zf.window, zf.gc, zf.depth);
         window_geom::raise_and_activate(&conn, zf.root, zf.window);
+        let _ = conn.sync();
+
+        let mut kbd_grabbed = false;
+        if !demo {
+            let grab_deadline = Instant::now() + KBD_GRAB_RETRY_BUDGET;
+            loop {
+                let ok = conn
+                    .grab_keyboard(
+                        false,
+                        zf.window,
+                        x11rb::CURRENT_TIME,
+                        GrabMode::ASYNC,
+                        GrabMode::ASYNC,
+                    )
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .is_some_and(|r| r.status == GrabStatus::SUCCESS);
+                if ok {
+                    kbd_grabbed = true;
+                    break;
+                }
+                if Instant::now() >= grab_deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let has_x_focus = conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|r| r.focus == zf.window);
+        state.kbd_grabbed = kbd_grabbed;
+        state.has_x_focus = has_x_focus;
+        state.sync_focus();
+        if state.input_focused {
+            render_dialog(&mut surface, &mut text, &state, &pal, scale);
+            let _ = surface.present(&conn, zf.window, zf.gc, zf.depth);
+        }
         let _ = conn.flush();
+        let mapped_at = Instant::now();
 
         let cursors = CursorManager::new(&conn, screen_num, scale);
         let clipboard = ClipboardManager::new(&conn).ok();
@@ -489,7 +539,8 @@ impl ActiveDialog {
             cur_w: cw,
             cur_h: ch,
             last_theme_check: Instant::now(),
-            opened_at: Instant::now(),
+            opened_at: mapped_at,
+            mapped_at,
             timeout_sec,
         })
     }
@@ -582,6 +633,16 @@ impl ActiveDialog {
         let mut dirty = false;
         if self.last_theme_check.elapsed() >= THEME_CHECK {
             self.last_theme_check = Instant::now();
+            let prev_loc = i18n::active_locale();
+            let next_loc = i18n::reload_active_locale();
+            if next_loc != prev_loc {
+                window_geom::set_window_title(
+                    &self.conn,
+                    self.zf.window,
+                    i18n::tr("Authentication Required"),
+                );
+                dirty = true;
+            }
             if self.theme_cache.refresh() {
                 let sm = self.theme_cache.snapshot().font_smoothing;
                 self.text.set_mode(match sm {
@@ -623,12 +684,26 @@ impl ActiveDialog {
         next_wake_ms(&[blink, Some(theme), prompt])
     }
 
+    fn is_submit_armed(&self) -> bool {
+        self.mapped_at.elapsed() >= SUBMIT_ARM_DELAY
+    }
+
     fn submit_approve(&mut self) -> bool {
+        if !self.is_submit_armed() {
+            return false;
+        }
         if self.state.demo {
             self.state.error_text.clear();
             self.state.info_text =
-                "Preview mode: authorization dialog is ready (no system change).".into();
+                i18n::tr("Preview mode: authorization dialog is ready (no system change).").into();
             self.state.clear_secret();
+            return true;
+        }
+        if self.state.busy {
+            return false;
+        }
+        if !self.state.echo_on && self.state.secret.is_empty() {
+            self.state.error_text = i18n::tr("Please enter your password.").into();
             return true;
         }
         let secret_buf = self.state.secret.take_secret();
@@ -637,13 +712,9 @@ impl ActiveDialog {
 
         if self.state.awaiting_pam_prompt {
             self.state.awaiting_pam_prompt = false;
-            self.state.set_busy(true, "Verifying response...");
+            self.state.set_busy(true, i18n::tr("Verifying response..."));
             self.helper.submit_response(secret_buf);
             return true;
-        }
-        if self.state.busy {
-            // Drop zeroizes `secret_buf` immediately.
-            return false;
         }
         self.state.error_text.clear();
         let username = self
@@ -652,7 +723,7 @@ impl ActiveDialog {
             .map(|i| i.username.clone())
             .unwrap_or_default();
         let cookie = self.request.cookie.clone();
-        self.state.set_busy(true, "Verifying credentials...");
+        self.state.set_busy(true, i18n::tr("Verifying credentials..."));
         self.helper.start(&username, &cookie, Some(secret_buf));
         true
     }
@@ -667,11 +738,11 @@ impl ActiveDialog {
             match ev {
                 HelperEvent::PromptRequested { echo_on, prompt } => {
                     self.state.awaiting_pam_prompt = true;
-                    self.state.prompt_label = prompt;
+                    self.state.prompt_label = i18n::tr_dyn(&prompt).into_owned();
                     self.state.echo_on = echo_on;
                     self.state.revealed = false;
                     self.state.set_busy(false, "");
-                    self.state.input_focused = true;
+                    self.state.sync_focus();
                     dirty = true;
                 }
                 HelperEvent::InfoMessage(msg) => {
@@ -689,12 +760,12 @@ impl ActiveDialog {
                         return (DialogAction::FinishedOk, false);
                     }
                     self.state.set_busy(false, "");
-                    self.state.prompt_label = "Password:".into();
+                    self.state.prompt_label = i18n::tr("Password:").into();
                     self.state.echo_on = false;
                     self.state.revealed = false;
-                    self.state.input_focused = true;
+                    self.state.sync_focus();
                     self.state.error_text = if error.is_empty() {
-                        "Incorrect password. Please try again.".into()
+                        i18n::tr("Incorrect password. Please try again.").into()
                     } else {
                         error
                     };
@@ -728,11 +799,19 @@ impl ActiveDialog {
                     }
                 }
                 Event::FocusIn(_) => {
+                    self.state.has_x_focus = true;
+                    self.state.sync_focus();
+                    self.state.reset_caret_blink();
+                    dirty = true;
                     if self.kbd.refresh() {
                         self.state.kbd_label = self.kbd.layout_label();
                         self.state.caps_on = self.kbd.caps_on();
-                        dirty = true;
                     }
+                }
+                Event::FocusOut(_) => {
+                    self.state.has_x_focus = false;
+                    self.state.sync_focus();
+                    dirty = true;
                 }
                 Event::ClientMessage(cm) => {
                     if cm.type_ == self.zf.wm_protocols
@@ -741,7 +820,7 @@ impl ActiveDialog {
                         self.state.clear_secret();
                         return (
                             DialogAction::FinishedCancel(
-                                "Authentication dialog closed by user".into(),
+                                i18n::tr("Authentication dialog closed by user").into(),
                             ),
                             false,
                         );
@@ -781,8 +860,15 @@ impl ActiveDialog {
                         }
                         self.state.pressed = hit;
                         if hit == HitTarget::PasswordField && !self.state.busy {
-                            self.state.input_focused = true;
-                        self.state.reset_caret_blink();
+                            if !self.state.has_x_focus && !self.state.kbd_grabbed {
+                                window_geom::raise_and_activate(
+                                    &self.conn,
+                                    self.zf.root,
+                                    self.zf.window,
+                                );
+                            }
+                            self.state.sync_focus();
+                            self.state.reset_caret_blink();
                             dirty = true;
                         } else if matches!(hit, HitTarget::CancelBtn | HitTarget::ApproveBtn) {
                             dirty = true;
@@ -828,7 +914,7 @@ impl ActiveDialog {
                                     self.state.clear_secret();
                                     return (
                                         DialogAction::FinishedCancel(
-                                            "Authentication dialog was dismissed by the user"
+                                            i18n::tr("Authentication dialog was dismissed by the user")
                                                 .into(),
                                         ),
                                         false,
@@ -865,6 +951,9 @@ impl ActiveDialog {
                         dirty = true;
                     }
 
+                    if !self.state.input_focused {
+                        continue;
+                    }
                     if ks == XK_ESCAPE {
                         if self.state.dropdown_open {
                             self.state.dropdown_open = false;
@@ -873,7 +962,7 @@ impl ActiveDialog {
                             self.state.clear_secret();
                             return (
                                 DialogAction::FinishedCancel(
-                                    "Authentication dialog was dismissed by the user".into(),
+                                    i18n::tr("Authentication dialog was dismissed by the user").into(),
                                 ),
                                 false,
                             );
@@ -897,7 +986,7 @@ impl ActiveDialog {
                             dirty = true;
                         }
                     } else if ks == XK_TAB {
-                        self.state.input_focused = true;
+                        self.state.sync_focus();
                         self.state.reset_caret_blink();
                         dirty = true;
                     } else if ctrl && (ks == b'a' as u32 || ks == b'A' as u32) {
@@ -910,15 +999,12 @@ impl ActiveDialog {
                         dirty = true;
                     } else if ctrl && (ks == b'v' as u32 || ks == b'V' as u32) {
                         if let Some(ref mut cb) = self.clipboard {
-                            if let Some(mut pasted) =
+                            if let Some(raw_pasted) =
                                 cb.read_text(&self.conn, self.zf.window, false, Duration::from_millis(120))
                             {
+                                let pasted = ZeroizedString::from_string(raw_pasted);
                                 self.state.insert_text(&pasted);
                                 self.state.reset_caret_blink();
-                                // SAFETY: Best-effort wipe of temporary paste buffer.
-                                unsafe {
-                                    crate::secret::wipe_slice(pasted.as_bytes_mut());
-                                }
                                 dirty = true;
                             }
                         }
@@ -954,6 +1040,7 @@ impl ActiveDialog {
                         ) {
                             let mut buf = [0u8; 4];
                             self.state.insert_text(ch.encode_utf8(&mut buf));
+                            wipe_slice(&mut buf);
                             self.state.reset_caret_blink();
                             dirty = true;
                         }
@@ -990,7 +1077,7 @@ impl ActiveDialog {
         {
             self.state.clear_secret();
             return (
-                DialogAction::FinishedCancel("Authentication prompt timed out".into()),
+                DialogAction::FinishedCancel(i18n::tr("Authentication prompt timed out").into()),
                 false,
             );
         }
@@ -1001,6 +1088,11 @@ impl ActiveDialog {
     fn close(mut self) -> TextEngine {
         self.helper.cancel();
         self.state.clear_secret();
+        if self.state.kbd_grabbed {
+            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+            self.state.kbd_grabbed = false;
+            self.state.sync_focus();
+        }
         if self.mapped {
             let _ = self.conn.unmap_window(self.zf.window);
             self.mapped = false;
@@ -1035,6 +1127,7 @@ fn set_dialog_window_type(conn: &RustConnection, win: u32) {
 // ---------------------------------------------------------------------------
 
 fn run_daemon(standalone: bool) -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     let _ = harden_memory(false);
     install_signals();
@@ -1087,6 +1180,7 @@ fn run_daemon(standalone: bool) -> i32 {
     let mut cached_text: Option<TextEngine> = None;
     let mut trimmed_after_dbus = false;
     let mut prompts_handled: u64 = 0;
+    let mut last_dialog_closed_at: Option<Instant> = None;
 
     // Trim allocator before entering idle poll loop so idle RSS stays minimal.
     shm_surface::trim_heap();
@@ -1105,11 +1199,31 @@ fn run_daemon(standalone: bool) -> i32 {
             shm_surface::trim_heap();
         }
 
+        // Fail-closed: if the session locks on any tick, immediately cancel active/pending
+        // prompts and drop any X11 keyboard grab before xsecurelock needs the display.
+        let session_locked_now = if test_mode {
+            env::var("NFUA_LOCK_STATE").is_ok() && lockwatch::is_session_locked()
+        } else {
+            lockwatch::is_session_locked()
+        };
+        if session_locked_now {
+            if let Some(d) = active.take() {
+                d.request.cancel(i18n::tr("Session is locked"));
+                cached_text = Some(d.close());
+                shm_surface::trim_heap();
+                last_dialog_closed_at = Some(Instant::now());
+            }
+            if let Ok(mut g) = queue.lock() {
+                g.cancel_all(i18n::tr("Session is locked"));
+            }
+        }
+
         // 2. Process D-Bus cancellations & pending queue
         let mut next_req: Option<AuthRequest> = None;
+        let mut has_pending = false;
         let mut cancel_active = false;
         if let Ok(mut g) = queue.lock() {
-            let cancelled: Vec<String> = g.cancelled.drain(..).collect();
+            let cancelled = std::mem::take(&mut g.cancelled);
             for c in cancelled {
                 if active.as_ref().is_some_and(|d| d.request.cookie == c) {
                     cancel_active = true;
@@ -1117,19 +1231,27 @@ fn run_daemon(standalone: bool) -> i32 {
             }
             if cancel_active {
                 if let Some(dlg) = active.take() {
-                    dlg.request.cancel("Authentication canceled by PolicyKit daemon");
+                    dlg.request.cancel(i18n::tr("Authentication canceled by PolicyKit daemon"));
                     cached_text = Some(dlg.close());
                     shm_surface::trim_heap();
+                    last_dialog_closed_at = Some(Instant::now());
                 }
             }
-            if active.is_none() {
-                next_req = g.pending.pop_front();
+            if active.is_none() && !session_locked_now {
+                let cooled_down = last_dialog_closed_at
+                    .map(|t| t.elapsed() >= INTER_PROMPT_DELAY)
+                    .unwrap_or(true);
+                if cooled_down {
+                    next_req = g.pending.pop_front();
+                } else {
+                    has_pending = !g.pending.is_empty();
+                }
             }
         }
 
         if let Some(req) = next_req {
-            if !test_mode && lockwatch::is_session_locked() {
-                req.cancel("Session is locked");
+            if session_locked_now {
+                req.cancel(i18n::tr("Session is locked"));
             } else {
                 let eff = keys.effective(&config::read(&config_path()));
                 let def_det = eff
@@ -1155,7 +1277,7 @@ fn run_daemon(standalone: bool) -> i32 {
                     }
                     Err(e) => {
                         eprintln!("{APP}: dialog open failed: {e}");
-                        req.cancel("Failed to display authentication dialog");
+                        req.cancel(i18n::tr("Failed to display authentication dialog"));
                     }
                 }
             }
@@ -1186,11 +1308,11 @@ fn run_daemon(standalone: bool) -> i32 {
                         d.request.complete_ok();
                         cached_text = Some(d.close());
                         shm_surface::trim_heap();
+                        last_dialog_closed_at = Some(Instant::now());
                     }
-                    // Immediately wake next queued request if any
                     if let Ok(g) = queue.lock() {
                         if !g.pending.is_empty() {
-                            g.wake();
+                            has_pending = true;
                         }
                     }
                 }
@@ -1199,10 +1321,11 @@ fn run_daemon(standalone: bool) -> i32 {
                         d.request.cancel(&reason);
                         cached_text = Some(d.close());
                         shm_surface::trim_heap();
+                        last_dialog_closed_at = Some(Instant::now());
                     }
                     if let Ok(g) = queue.lock() {
                         if !g.pending.is_empty() {
-                            g.wake();
+                            has_pending = true;
                         }
                     }
                 }
@@ -1269,8 +1392,9 @@ fn run_daemon(standalone: bool) -> i32 {
                 "PING" => Some("PONG".into()),
                 "MOCK_PROMPT" if test_mode => {
                     if let Some(old) = active.take() {
-                        old.request.cancel("Replaced by mock prompt");
+                        old.request.cancel(i18n::tr("Replaced by mock prompt"));
                         cached_text = Some(old.close());
+                        last_dialog_closed_at = Some(Instant::now());
                     }
                     let mut details = HashMap::new();
                     details.insert("program".into(), "/usr/bin/nfua-settings".into());
@@ -1278,7 +1402,7 @@ fn run_daemon(standalone: bool) -> i32 {
                     let req = AuthRequest {
                         action_id: "io.github.nfuaos.settings.apply".into(),
                         message: if rest.is_empty() {
-                            "Authentication is required to apply system configuration changes"
+                            i18n::tr("Authentication is required to apply system configuration changes")
                                 .into()
                         } else {
                             rest.to_string()
@@ -1300,9 +1424,10 @@ fn run_daemon(standalone: bool) -> i32 {
                 }
                 "HIDE" => {
                     if let Some(d) = active.take() {
-                        d.request.cancel("Hidden via IPC");
+                        d.request.cancel(i18n::tr("Hidden via IPC"));
                         cached_text = Some(d.close());
                         shm_surface::trim_heap();
+                        last_dialog_closed_at = Some(Instant::now());
                     }
                     Some("OK".into())
                 }
@@ -1344,18 +1469,28 @@ fn run_daemon(standalone: bool) -> i32 {
             active.as_ref().map_or(-1, ActiveDialog::kbd_fd),
         ];
         fds.extend(server.client_fds());
-        let timeout_ms = active.as_ref().map_or(-1, ActiveDialog::poll_timeout_ms);
+        let timeout_ms = if let Some(ref dlg) = active {
+            dlg.poll_timeout_ms()
+        } else if has_pending {
+            let rem = last_dialog_closed_at
+                .map(|t| INTER_PROMPT_DELAY.saturating_sub(t.elapsed()))
+                .unwrap_or(Duration::ZERO);
+            let ms = rem.as_micros().div_ceil(1000);
+            i32::try_from(ms).unwrap_or(750).clamp(1, 750)
+        } else {
+            -1
+        };
         poll_readable(&fds, timeout_ms);
     }
 
     stop_flag.store(true, Ordering::SeqCst);
     dbus_thread.thread().unpark();
     if let Some(d) = active.take() {
-        d.request.cancel("Authentication agent shutting down");
+        d.request.cancel(i18n::tr("Authentication agent shutting down"));
         d.close();
     }
     if let Ok(mut g) = queue.lock() {
-        g.cancel_all("Authentication agent shutting down");
+        g.cancel_all(i18n::tr("Authentication agent shutting down"));
     }
     let _ = dbus_thread.join();
     // SAFETY: Closing our owned wake pipe fds.
@@ -1395,7 +1530,7 @@ fn build_demo_request(destructive: bool, multi_user: bool) -> AuthRequest {
         AuthRequest {
             action_id: "io.github.nfuaos.diskmgmt.format".into(),
             message:
-                "Format partition /dev/nvme0n1p3 as ext4 (all existing data on this volume will be erased)"
+                i18n::tr("Format partition /dev/nvme0n1p3 as ext4 (all existing data on this volume will be erased)")
                     .into(),
             details,
             cookie: "demo-destructive-cookie".into(),
@@ -1408,7 +1543,7 @@ fn build_demo_request(destructive: bool, multi_user: bool) -> AuthRequest {
         details.insert("unit".into(), "system-tuning".into());
         AuthRequest {
             action_id: "io.github.nfuaos.settings.apply".into(),
-            message: "Authentication is required to apply system configuration changes".into(),
+            message: i18n::tr("Authentication is required to apply system configuration changes").into(),
             details,
             cookie: "demo-standard-cookie".into(),
             identities: idents,
@@ -1418,6 +1553,7 @@ fn build_demo_request(destructive: bool, multi_user: bool) -> AuthRequest {
 }
 
 fn run_preview(opts: PreviewOpts) -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     install_signals();
 
@@ -1534,10 +1670,12 @@ fn print_help() {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
 
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
@@ -1653,8 +1791,50 @@ fn __nfua_orig_main() {
 }
 
 #[cfg(test)]
+pub(crate) struct TestLocaleGuard(String);
+
+#[cfg(test)]
+impl Drop for TestLocaleGuard {
+    fn drop(&mut self) {
+        let _ = i18n::set_active_locale(&self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_locale_guard(code: &str) -> (std::sync::MutexGuard<'static, ()>, TestLocaleGuard) {
+    static TEST_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lk = TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = i18n::active_locale();
+    let _ = i18n::set_active_locale(code);
+    (lk, TestLocaleGuard(prev))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_polkit_i18n_uk_and_en() {
+        let (_lk, _restore) = test_locale_guard("uk");
+        assert_ne!(i18n::tr("Approve"), "Approve");
+        assert_ne!(i18n::tr("Destructive Action — Confirm"), "Destructive Action — Confirm");
+        let st = DialogState::new(
+            "io.github.nfuaos.diskmgmt.format".into(),
+            "Authentication is required to apply system configuration changes".into(),
+            HashMap::new(),
+            &[RawIdentity::UnixUser(1000)],
+            true,
+        );
+        assert_eq!(st.prompt_label, i18n::tr("Password:"));
+        assert_eq!(st.app_badge, i18n::tr("Disk Management").to_uppercase());
+        assert_eq!(st.primary_msg, i18n::tr("Authentication is required to apply system configuration changes"));
+        if let Some(mut eng) = TextEngine::new(None) {
+            let mut st = st;
+            compute_layout(&mut st, &mut eng, 2.0);
+            assert_eq!(st.layout.width_px, 840);
+            assert!(st.layout.cancel_btn.x + st.layout.cancel_btn.w < st.layout.approve_btn.x);
+        }
+    }
 
     #[test]
     fn test_polkit_key_table() {

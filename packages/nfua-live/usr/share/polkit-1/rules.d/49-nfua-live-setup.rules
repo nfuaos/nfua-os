@@ -1,0 +1,9 @@
+// Live session only (nfua-live; the installer removes it): the live user starts the installer
+// (pkexec /usr/libexec/nfua/nfua-setup, action io.github.nfuaos.setup) without a password, like its
+// password-free sudo. Only that one action, only from an active local session.
+polkit.addRule(function(action, subject) {
+    if (action.id == "io.github.nfuaos.setup" &&
+        subject.user == "nfua" && subject.active == true && subject.local == true) {
+        return polkit.Result.YES;
+    }
+});

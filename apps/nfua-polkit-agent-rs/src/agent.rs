@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::paths;
 use zbus::blocking::connection::Builder as BusBuilder;
 use zbus::blocking::Connection as BlockingConnection;
@@ -231,27 +232,28 @@ impl PolkitAgentIface {
     fn check_sender(&self, hdr: &zbus::message::Header<'_>) -> Result<(), PolkitError> {
         let sender = hdr.sender().map(|s| s.as_str().to_string());
         let Ok(g) = self.q.lock() else {
-            return Err(PolkitError::Failed("Agent queue lock poisoned".into()));
+            return Err(PolkitError::Failed(i18n::tr("Agent queue lock poisoned").into()));
         };
         if let Some(ref owner) = g.authority_owner {
             if sender.as_deref() == Some(owner.as_str()) {
                 return Ok(());
             }
             return Err(PolkitError::Failed(
-                "Unauthorized D-Bus sender for PolicyKit AuthenticationAgent".into(),
+                i18n::tr("Unauthorized D-Bus sender for PolicyKit AuthenticationAgent").into(),
             ));
         }
         if g.allow_direct_test_calls {
             return Ok(());
         }
         Err(PolkitError::Failed(
-            "Unauthorized D-Bus sender for PolicyKit AuthenticationAgent".into(),
+            i18n::tr("Unauthorized D-Bus sender for PolicyKit AuthenticationAgent").into(),
         ))
     }
 }
 
 #[interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
 impl PolkitAgentIface {
+    #[allow(clippy::too_many_arguments)]
     async fn begin_authentication(
         &self,
         #[zbus(header)] hdr: zbus::message::Header<'_>,
@@ -267,7 +269,7 @@ impl PolkitAgentIface {
         let parsed_idents = parse_raw_identities(identities);
         {
             let Ok(mut g) = self.q.lock() else {
-                return Err(PolkitError::Failed("Agent queue unavailable".into()));
+                return Err(PolkitError::Failed(i18n::tr("Agent queue unavailable").into()));
             };
             g.pending.push_back(AuthRequest {
                 action_id,
@@ -305,7 +307,7 @@ impl PolkitAgentIface {
             }
             g.pending = kept;
             if let Some(req) = removed {
-                req.cancel("Authentication canceled by PolicyKit daemon");
+                req.cancel(i18n::tr("Authentication canceled by PolicyKit daemon"));
             }
             g.cancelled.push(cookie);
             g.wake();
@@ -521,6 +523,46 @@ fn unregister_from_authority(conn: &BlockingConnection, subject: &SubjectSpec) {
     );
 }
 
+/// True when `addr` refers to the real host system D-Bus socket or well-known system bus
+/// transport and must be refused in `NFUA_POLKIT_BUS_ADDRESS` test mode.
+pub fn is_real_system_bus_address(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "system" | "systemd:" | "kernel:") {
+        return true;
+    }
+    if lower.contains("/run/dbus/system_bus_socket") || lower.contains("/var/run/dbus/system_bus_socket") {
+        return true;
+    }
+    for part in trimmed.split(';') {
+        for kv in part.split(',') {
+            if let Some(val) = kv.strip_prefix("unix:path=").or_else(|| kv.strip_prefix("path=")) {
+                let p = std::path::Path::new(val);
+                if p == std::path::Path::new("/run/dbus/system_bus_socket")
+                    || p == std::path::Path::new("/var/run/dbus/system_bus_socket")
+                {
+                    return true;
+                }
+                if let Ok(canon) = std::fs::canonicalize(p) {
+                    if canon == std::path::Path::new("/run/dbus/system_bus_socket") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(sys_addr) = env::var("DBUS_SYSTEM_BUS_ADDRESS") {
+        let sys_t = sys_addr.trim();
+        if !sys_t.is_empty() && trimmed == sys_t {
+            return true;
+        }
+    }
+    false
+}
+
 /// Spawn the background D-Bus AuthenticationAgent thread.
 ///
 /// Safety rule: NEVER touches the host system bus in test or automation mode!
@@ -538,6 +580,16 @@ pub fn spawn_dbus_thread(
     } else {
         None
     };
+    if let Some(ref addr) = bus_override {
+        if is_real_system_bus_address(addr) {
+            if let Ok(mut g) = queue.lock() {
+                g.last_error =
+                    "Refusing real system bus address in NFUA_POLKIT_BUS_ADDRESS test mode".into();
+                g.wake();
+            }
+            return thread::spawn(|| {});
+        }
+    }
     let use_session_bus = bus_override.is_none()
         && (test_mode
             || env::var("NFUA_POLKIT_USE_SESSION_BUS").as_deref() == Ok("1")
@@ -627,7 +679,7 @@ pub fn spawn_dbus_thread(
                         if let Ok(mut g) = q_sig.lock() {
                             g.authority_owner = None;
                             g.registered = false;
-                            g.last_error = "PolicyKit daemon disconnected".into();
+                            g.last_error = i18n::tr("PolicyKit daemon disconnected").into();
                         }
                     } else {
                         let new_sub = register_with_authority(&conn_sig, &q_sig);
@@ -654,7 +706,7 @@ pub fn spawn_dbus_thread(
         }
         if let Ok(mut g) = queue.lock() {
             g.registered = false;
-            g.cancel_all("Authentication agent shutting down");
+            g.cancel_all(i18n::tr("Authentication agent shutting down"));
         }
         drop(conn);
     })
@@ -685,5 +737,13 @@ mod tests {
         assert_eq!(q.pending.len(), 1);
         q.cancel_all("shutdown");
         assert!(q.pending.is_empty());
+    }
+
+    #[test]
+    fn test_refuses_real_system_bus_address_in_override() {
+        assert!(is_real_system_bus_address("unix:path=/run/dbus/system_bus_socket"));
+        assert!(is_real_system_bus_address("unix:path=/var/run/dbus/system_bus_socket"));
+        assert!(is_real_system_bus_address("system"));
+        assert!(!is_real_system_bus_address("unix:path=/tmp/nfua-test-bus-123/bus"));
     }
 }

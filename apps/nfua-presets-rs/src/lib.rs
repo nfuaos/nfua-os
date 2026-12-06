@@ -29,6 +29,7 @@ use configurator::{ConfigAction, ConfigTab, Configurator};
 use model::{Ctx, Preset, APP, COLOUR_KEYS, VERSION};
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
@@ -42,8 +43,8 @@ use nfua_common_rs::theme::{self, FontSmoothing};
 use nfua_common_rs::window_geom;
 use serde_json::{json, Map, Value};
 use wheel_render::{
-    index_for_angle, render_wheel_into_surface, HoverTarget, WheelRenderOpts, OUTER_BOUND, R_IN,
-    SIDE_LOGICAL,
+    edit_pill_w_logical, index_for_angle, render_wheel_into_surface, HoverTarget, WheelRenderOpts,
+    EDIT_PILL_CY, EDIT_PILL_H, R_CHASSIS, R_IN, SIDE_LOGICAL,
 };
 use x11rb::connection::Connection;
 use x11rb::protocol::shape::{self, SK, SO};
@@ -121,7 +122,7 @@ fn key_table() -> KeyTable {
                 "",
                 16,
                 true,
-                &format!("colour of {pid} on the wheel and Start logo glow; empty = {def_hex}"),
+                format!("colour of {pid} on the wheel and Start logo glow; empty = {def_hex}"),
             ),
         );
     }
@@ -158,24 +159,40 @@ impl<'a> WheelGrabGuard<'a> {
     }
 
     fn retry(&mut self, win: Window) {
-        if !self.kbd {
-            if let Ok(ck) = self.conn.grab_keyboard(
+        if self.both_held() {
+            return;
+        }
+        // Always acquire keyboard + pointer atomically; never leave a half-grab dangling.
+        if self.kbd {
+            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+            self.kbd = false;
+        }
+        if self.ptr {
+            let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+            self.ptr = false;
+        }
+        let kbd_ok = self
+            .conn
+            .grab_keyboard(
                 true,
                 win,
                 x11rb::CURRENT_TIME,
                 GrabMode::ASYNC,
                 GrabMode::ASYNC,
-            ) {
-                if let Ok(rep) = ck.reply() {
-                    self.kbd = rep.status == GrabStatus::SUCCESS;
-                }
-            }
+            )
+            .ok()
+            .and_then(|ck| ck.reply().ok())
+            .is_some_and(|rep| rep.status == GrabStatus::SUCCESS);
+        if !kbd_ok {
+            let _ = self.conn.flush();
+            return;
         }
-        if !self.ptr {
-            let mask = EventMask::BUTTON_PRESS
-                | EventMask::BUTTON_RELEASE
-                | EventMask::POINTER_MOTION;
-            if let Ok(ck) = self.conn.grab_pointer(
+        let mask = EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION;
+        let ptr_ok = self
+            .conn
+            .grab_pointer(
                 true,
                 win,
                 mask,
@@ -184,12 +201,20 @@ impl<'a> WheelGrabGuard<'a> {
                 x11rb::NONE,
                 x11rb::NONE,
                 x11rb::CURRENT_TIME,
-            ) {
-                if let Ok(rep) = ck.reply() {
-                    self.ptr = rep.status == GrabStatus::SUCCESS;
-                }
-            }
+            )
+            .ok()
+            .and_then(|ck| ck.reply().ok())
+            .is_some_and(|rep| rep.status == GrabStatus::SUCCESS);
+        if !ptr_ok {
+            let _ = self.conn.ungrab_keyboard(x11rb::CURRENT_TIME);
+            let _ = self
+                .conn
+                .allow_events(Allow::ASYNC_BOTH, x11rb::CURRENT_TIME);
+            let _ = self.conn.flush();
+            return;
         }
+        self.kbd = true;
+        self.ptr = true;
         let _ = self.conn.flush();
     }
 
@@ -241,19 +266,23 @@ fn apply_circular_xshape(conn: &RustConnection, win: Window, side: u16) {
         }],
     );
     let _ = conn.change_gc(gc, &xproto::ChangeGCAux::new().foreground(1));
+    let r_px = ((R_CHASSIS / SIDE_LOGICAL) * side as f32).round() as u16;
+    let diam = r_px.saturating_mul(2).min(side).max(2);
+    let off = ((side - diam) / 2) as i16;
     let _ = conn.poly_fill_arc(
         pm,
         gc,
         &[xproto::Arc {
-            x: 0,
-            y: 0,
-            width: side,
-            height: side,
+            x: off,
+            y: off,
+            width: diam,
+            height: diam,
             angle1: 0,
             angle2: 360 * 64,
         }],
     );
     let _ = shape::mask(conn, SO::SET, SK::BOUNDING, win, 0, 0, pm);
+    let _ = shape::mask(conn, SO::SET, SK::INPUT, win, 0, 0, pm);
     let _ = conn.free_gc(gc);
     let _ = conn.free_pixmap(pm);
 }
@@ -285,15 +314,28 @@ fn resolve_self_binary() -> PathBuf {
 }
 
 /// Hit-test one point of the wheel window (window-relative pixels).
-/// `HoverTarget::None` = outside the blades (a click there closes the wheel).
-fn wheel_hit(side: u32, scale: f32, n: usize, rel_x: i32, rel_y: i32) -> HoverTarget {
+/// `HoverTarget::None` = outside the wheel chassis (a click there closes the wheel).
+fn wheel_hit(
+    side: u32,
+    scale: f32,
+    n: usize,
+    rel_x: i32,
+    rel_y: i32,
+    edit_pill_w: f32,
+) -> HoverTarget {
     let cx = (side as f32) * 0.5;
     let dx = rel_x as f32 - cx;
     let dy = rel_y as f32 - cx;
     let dist = (dx * dx + dy * dy).sqrt();
     if dist <= R_IN * scale {
-        HoverTarget::Centre
-    } else if dist <= (OUTER_BOUND + 150.0) * scale && n > 0 {
+        if dx.abs() <= (edit_pill_w * 0.5 + 2.0) * scale
+            && (dy - EDIT_PILL_CY * scale).abs() <= (EDIT_PILL_H * 0.5 + 2.0) * scale
+        {
+            HoverTarget::EditBtn
+        } else {
+            HoverTarget::Centre
+        }
+    } else if dist <= R_CHASSIS * scale && n > 0 {
         let ang = (-dy).atan2(dx).to_degrees().rem_euclid(360.0);
         HoverTarget::Slice(index_for_angle(n, ang))
     } else {
@@ -306,6 +348,8 @@ fn wheel_hit(side: u32, scale: f32, n: usize, rel_x: i32, rel_y: i32) -> HoverTa
 enum ReleaseAction {
     /// Press and release on the same blade: apply that preset.
     Choose(usize),
+    /// Press and release on the hub Edit pill: open the visual wheel customizer.
+    OpenEditor,
     /// Press and release on the hub or outside: close the wheel.
     Close(&'static str),
     /// Pressed on one target, released on another: the click is dropped, the wheel stays open.
@@ -319,6 +363,7 @@ fn wheel_release_action(pressed: Option<HoverTarget>, released: HoverTarget) -> 
         None => ReleaseAction::Ignore,
         Some(p) if p != released => ReleaseAction::DragOff,
         Some(HoverTarget::Slice(i)) => ReleaseAction::Choose(i),
+        Some(HoverTarget::EditBtn) => ReleaseAction::OpenEditor,
         Some(HoverTarget::Centre) => ReleaseAction::Close("centre"),
         Some(HoverTarget::None) => ReleaseAction::Close("outside"),
     }
@@ -368,6 +413,7 @@ fn spawn_apply_process(preset_id: &str, test_mode: bool) {
 
 fn run_app(initial: InitialMode) -> i32 {
     shm_surface::configure_glibc_allocator();
+    i18n::reload_active_locale();
     install_signals();
 
     let is_standalone = matches!(initial, InitialMode::StandaloneEditor(_));
@@ -429,7 +475,8 @@ fn run_app(initial: InitialMode) -> i32 {
             | EventMask::KEY_PRESS
             | EventMask::BUTTON_PRESS
             | EventMask::BUTTON_RELEASE
-            | EventMask::POINTER_MOTION,
+            | EventMask::POINTER_MOTION
+            | EventMask::FOCUS_CHANGE,
     ) {
         Ok(w) => w,
         Err(e) => {
@@ -460,6 +507,7 @@ fn run_app(initial: InitialMode) -> i32 {
         paths::shell_file("theme.json"),
         paths::shell_file("fonts.json"),
         model::config_path(),
+        i18n::locale_file(),
     ])
     .ok();
 
@@ -483,6 +531,7 @@ fn run_app(initial: InitialMode) -> i32 {
         .map(String::from);
     let mut wheel_hover = HoverTarget::None;
     let mut wheel_pressed: Option<HoverTarget> = None;
+    let mut wheel_edit_pill_w: f32 = edit_pill_w_logical(&mut text_engine, scale);
     let mut wheel_shown = false;
     let mut wheel_shown_at: Option<Instant> = None;
     let mut wheel_paints: u64 = 0;
@@ -504,8 +553,10 @@ fn run_app(initial: InitialMode) -> i32 {
                                 conn: &RustConnection,
                                 text: &mut Option<TextEngine>,
                                 icons: &mut IconLoader| {
+        i18n::reload_active_locale();
         if let Some(ref mut cfg) = ed {
             cfg.show_tab(tab);
+            cfg.on_locale_changed(conn);
             cfg.paint(conn, text, icons);
             window_geom::raise_and_activate(conn, root, cfg.win.window);
         } else {
@@ -536,8 +587,9 @@ fn run_app(initial: InitialMode) -> i32 {
             hover,
             selected_id: None,
             under_bgra: under,
-            bg_rgb: (24, 24, 28),
+            bg_rgb: (11, 16, 24),
             light_preview: false,
+            show_edit_btn: true,
             hz,
             vrr,
             target_side_px: side,
@@ -551,6 +603,7 @@ fn run_app(initial: InitialMode) -> i32 {
                          presets: &mut Vec<Preset>,
                          active_id: &mut Option<String>,
                          hover: &mut HoverTarget,
+                         edit_pill_w: &mut f32,
                          under_buf: &mut Option<Vec<u8>>,
                          win_x: &mut i32,
                          win_y: &mut i32,
@@ -558,6 +611,8 @@ fn run_app(initial: InitialMode) -> i32 {
                          shown_at: &mut Option<Instant>,
                          paints: &mut u64,
                          ctx: &mut Ctx| {
+        i18n::reload_active_locale();
+        *edit_pill_w = edit_pill_w_logical(text, scale);
         *presets = model::wheel_order(&model::load_presets().0);
         *active_id = disk_active();
         *hover = HoverTarget::None;
@@ -649,6 +704,7 @@ fn run_app(initial: InitialMode) -> i32 {
                 &mut wheel_presets,
                 &mut active_id,
                 &mut wheel_hover,
+                &mut wheel_edit_pill_w,
                 &mut under_buf,
                 &mut win_x,
                 &mut win_y,
@@ -796,6 +852,23 @@ fn run_app(initial: InitialMode) -> i32 {
                 Event::Expose(e) if e.window == wheel_win && e.count == 0 => {
                     need_wheel_repaint = true;
                 }
+                Event::FocusOut(e) if e.event == wheel_win => {
+                    if !matches!(
+                        e.mode,
+                        xproto::NotifyMode::GRAB | xproto::NotifyMode::WHILE_GRABBED
+                    ) {
+                        hide_wheel(
+                            "focus-out",
+                            &conn,
+                            &mut wheel_surface,
+                            &mut under_buf,
+                            &mut grab_guard,
+                            &mut wheel_shown,
+                            &mut wheel_shown_at,
+                            &mut last_event,
+                        );
+                    }
+                }
                 Event::MotionNotify(e) => {
                     let new_h = wheel_hit(
                         side,
@@ -803,6 +876,7 @@ fn run_app(initial: InitialMode) -> i32 {
                         wheel_presets.len(),
                         e.root_x as i32 - win_x,
                         e.root_y as i32 - win_y,
+                        wheel_edit_pill_w,
                     );
                     if new_h != wheel_hover {
                         wheel_hover = new_h;
@@ -832,6 +906,7 @@ fn run_app(initial: InitialMode) -> i32 {
                             wheel_presets.len(),
                             e.root_x as i32 - win_x,
                             e.root_y as i32 - win_y,
+                            wheel_edit_pill_w,
                         ));
                     }
                 }
@@ -842,6 +917,7 @@ fn run_app(initial: InitialMode) -> i32 {
                         wheel_presets.len(),
                         e.root_x as i32 - win_x,
                         e.root_y as i32 - win_y,
+                        wheel_edit_pill_w,
                     );
                     match wheel_release_action(wheel_pressed.take(), rel) {
                         ReleaseAction::Choose(idx) => {
@@ -860,6 +936,19 @@ fn run_app(initial: InitialMode) -> i32 {
                                 last_event = Some(("chosen".into(), pr.id.clone()));
                                 spawn_apply_process(&pr.id, test_mode);
                             }
+                        }
+                        ReleaseAction::OpenEditor => {
+                            hide_wheel(
+                                "edit",
+                                &conn,
+                                &mut wheel_surface,
+                                &mut under_buf,
+                                &mut grab_guard,
+                                &mut wheel_shown,
+                                &mut wheel_shown_at,
+                                &mut last_event,
+                            );
+                            open_editor_tab = Some(ConfigTab::Wheel);
                         }
                         ReleaseAction::Close(why) => {
                             hide_wheel(
@@ -917,6 +1006,18 @@ fn run_app(initial: InitialMode) -> i32 {
                             wheel_hover = HoverTarget::Slice(next);
                             need_wheel_repaint = true;
                         }
+                    } else if phys_keys.is_keycode(kc, b'e' as u32) {
+                        hide_wheel(
+                            "edit",
+                            &conn,
+                            &mut wheel_surface,
+                            &mut under_buf,
+                            &mut grab_guard,
+                            &mut wheel_shown,
+                            &mut wheel_shown_at,
+                            &mut last_event,
+                        );
+                        open_editor_tab = Some(ConfigTab::Wheel);
                     } else if phys_keys.is_keycode(kc, XK_RETURN)
                         || phys_keys.is_keycode(kc, XK_SPACE)
                     {
@@ -936,6 +1037,18 @@ fn run_app(initial: InitialMode) -> i32 {
                                 last_event = Some(("chosen".into(), pr.id.clone()));
                                 spawn_apply_process(&pr.id, test_mode);
                             }
+                        } else if wheel_hover == HoverTarget::EditBtn {
+                            hide_wheel(
+                                "edit",
+                                &conn,
+                                &mut wheel_surface,
+                                &mut under_buf,
+                                &mut grab_guard,
+                                &mut wheel_shown,
+                                &mut wheel_shown_at,
+                                &mut last_event,
+                            );
+                            open_editor_tab = Some(ConfigTab::Wheel);
                         } else {
                             hide_wheel(
                                 "centre",
@@ -1086,6 +1199,7 @@ fn run_app(initial: InitialMode) -> i32 {
                 match verb {
                     "PING" => Some("OK".into()),
                     "WHEEL" => {
+                        drop(grab_guard.take());
                         show_wheel_fn(
                             &mut wheel_surface,
                             &mut text_engine,
@@ -1093,6 +1207,7 @@ fn run_app(initial: InitialMode) -> i32 {
                             &mut wheel_presets,
                             &mut active_id,
                             &mut wheel_hover,
+                            &mut wheel_edit_pill_w,
                             &mut under_buf,
                             &mut win_x,
                             &mut win_y,
@@ -1106,6 +1221,16 @@ fn run_app(initial: InitialMode) -> i32 {
                         Some("OK".into())
                     }
                     "EDIT" => {
+                        hide_wheel(
+                            "edit",
+                            &conn,
+                            &mut wheel_surface,
+                            &mut under_buf,
+                            &mut grab_guard,
+                            &mut wheel_shown,
+                            &mut wheel_shown_at,
+                            &mut last_event,
+                        );
                         let tab = ConfigTab::from_str_opt(rest);
                         open_or_raise_editor(
                             &mut editor,
@@ -1185,9 +1310,14 @@ fn run_app(initial: InitialMode) -> i32 {
             }
         }
 
-        // Theme / font / config hot-reload
+        // Theme / font / config / locale hot-reload
         if let Some(ref mut w) = watcher {
             if !w.drain_changes().is_empty() {
+                let prev_locale = i18n::current_locale();
+                let locale_changed = i18n::reload_active_locale() != prev_locale;
+                if locale_changed {
+                    wheel_edit_pill_w = edit_pill_w_logical(&mut text_engine, scale);
+                }
                 let new_mode = match theme::font_smoothing() {
                     FontSmoothing::Off => TextMode::HardPixel,
                     FontSmoothing::On => TextMode::Smooth,
@@ -1200,6 +1330,9 @@ fn run_app(initial: InitialMode) -> i32 {
                 }
                 if let Some(ref mut ed) = editor {
                     ed.update_theme(&read_theme_setting());
+                    if locale_changed {
+                        ed.on_locale_changed(&conn);
+                    }
                 }
                 if wheel_shown {
                     need_wheel_repaint = true;
@@ -1354,9 +1487,9 @@ fn cmd_list(as_json: bool) -> i32 {
             let pid = p["id"].as_str().unwrap_or("");
             let mark = if active.as_deref() == Some(pid) { "*" } else { " " };
             let num = p["number"].as_u64().unwrap_or(0);
-            let name = p["name"].as_str().unwrap_or("");
+            let name = i18n::tr_dyn(p["name"].as_str().unwrap_or(""));
             let rest_note = if p["restore"].as_bool() == Some(true) {
-                "  (puts back the saved settings)"
+                i18n::tr("  (puts back the saved settings)")
             } else {
                 ""
             };
@@ -1486,8 +1619,17 @@ fn cmd_logo_patterns(as_json: bool) -> i32 {
         );
     } else {
         for p in data.builtins.iter().chain(data.patterns.iter()) {
-            let tag = if p.builtin { "[builtin]" } else { "[custom] " };
-            println!("{tag} {:<24} {}", p.id, p.name);
+            let tag = if p.builtin {
+                i18n::tr("[builtin]")
+            } else {
+                i18n::tr("[custom] ")
+            };
+            let pnm = if p.builtin {
+                i18n::tr_dyn(&p.name)
+            } else {
+                std::borrow::Cow::Borrowed(p.name.as_str())
+            };
+            println!("{tag} {:<24} {pnm}", p.id);
         }
     }
     0
@@ -1606,17 +1748,19 @@ fn cmd_logo_render(args: &[String]) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     let sock = socket_path();
 
     if args.is_empty() {
         match ipc::ask(&sock, "EDIT", Duration::from_secs(3)) {
             AskResult::Reply(_) => std::process::exit(0),
-            AskResult::NoReply => std::process::exit(fail("the running copy does not answer", 1)),
+            AskResult::NoReply => std::process::exit(fail(i18n::tr("the running copy does not answer"), 1)),
             AskResult::NoServer => {
                 std::process::exit(run_app(InitialMode::Editor(ConfigTab::Wheel)));
             }
@@ -1631,8 +1775,8 @@ fn __nfua_orig_main() {
         }
         "-h" | "--help" => {
             println!(
-                "Performance Presets (NFUA OS): Split Arc Blades radial wheel & Start button configurator.\n\
-                 usage: nfua-presets [--configure [wheel|start] | --standalone [wheel|start] | --wheel | --daemon | --restart |\n\
+                "Performance Presets (NFUA OS): Esports Obsidian radial wheel & Start button customizer.\n\
+                 usage: nfua-presets [--configure [wheel|start] | --edit [wheel|start] | --standalone [wheel|start] | --wheel | --daemon | --restart |\n\
                         --list [--json] | --apply NAME [--plan] [--quiet] [--force] | --restore [--plan] [--quiet] |\n\
                         --sync-fps [HZ] [--plan] [--force] | --game-env [--json] |\n\
                         --logo-patterns [--json] | --logo-check FILE | --logo-render PATTERN.json --size N --scale S --look dark|light --out FILE.png |\n\
@@ -1694,18 +1838,18 @@ fn __nfua_orig_main() {
         }
         "--wheel" => match ipc::ask(&sock, "WHEEL", Duration::from_secs(3)) {
             AskResult::Reply(_) => 0,
-            AskResult::NoReply => fail("the running copy does not answer", 1),
+            AskResult::NoReply => fail(i18n::tr("the running copy does not answer"), 1),
             AskResult::NoServer => run_app(InitialMode::Wheel),
         },
-        "--configure" => {
+        "--configure" | "--edit" => {
             let tab_s = args.get(1).map(String::as_str).unwrap_or("wheel");
             if tab_s != "wheel" && tab_s != "start" {
-                fail("--configure wheel or --configure start", 2)
+                fail(&format!("{a0} wheel or {a0} start"), 2)
             } else {
                 let tab = ConfigTab::from_str_opt(tab_s);
                 match ipc::ask(&sock, &format!("EDIT {tab_s}"), Duration::from_secs(3)) {
                     AskResult::Reply(_) => 0,
-                    AskResult::NoReply => fail("the running copy does not answer", 1),
+                    AskResult::NoReply => fail(i18n::tr("the running copy does not answer"), 1),
                     AskResult::NoServer => run_app(InitialMode::Editor(tab)),
                 }
             }
@@ -1747,7 +1891,7 @@ fn __nfua_orig_main() {
                     args.iter().any(|a| a == "--force"),
                 )
             } else {
-                fail("no preset puts back the saved settings", 1)
+                fail(i18n::tr("no preset puts back the saved settings"), 1)
             }
         }
         "--restart" => cmd_restart(&sock),
@@ -1857,8 +2001,35 @@ fn __nfua_orig_main() {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_LOCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct LocaleTestGuard<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
+    prev: String,
+}
+
+#[cfg(test)]
+impl Drop for LocaleTestGuard<'_> {
+    fn drop(&mut self) {
+        let _ = i18n::set_active_locale(&self.prev);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_locale_guard(code: &str) -> LocaleTestGuard<'static> {
+    let guard = TEST_LOCALE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = i18n::current_locale().to_string();
+    let _ = i18n::set_active_locale(code);
+    LocaleTestGuard { _guard: guard, prev }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wheel_render::EDIT_PILL_W;
 
     #[test]
     fn test_release_acts_only_where_it_was_pressed() {
@@ -1866,6 +2037,8 @@ mod tests {
         assert_eq!(wheel_release_action(Some(Slice(1)), Slice(1)), ReleaseAction::Choose(1));
         assert_eq!(wheel_release_action(Some(Slice(1)), Slice(2)), ReleaseAction::DragOff);
         assert_eq!(wheel_release_action(Some(Slice(0)), Centre), ReleaseAction::DragOff);
+        assert_eq!(wheel_release_action(Some(EditBtn), EditBtn), ReleaseAction::OpenEditor);
+        assert_eq!(wheel_release_action(Some(EditBtn), Centre), ReleaseAction::DragOff);
         assert_eq!(wheel_release_action(Some(Centre), Centre), ReleaseAction::Close("centre"));
         assert_eq!(wheel_release_action(Some(None), None), ReleaseAction::Close("outside"));
         assert_eq!(wheel_release_action(Option::None, Slice(0)), ReleaseAction::Ignore);
@@ -1875,11 +2048,40 @@ mod tests {
     fn test_wheel_hit_centre_slice_outside() {
         let side = (SIDE_LOGICAL * 2.0).round() as u32;
         let c = side as i32 / 2;
-        assert_eq!(wheel_hit(side, 2.0, 3, c, c), HoverTarget::Centre);
+        assert_eq!(wheel_hit(side, 2.0, 3, c, c, EDIT_PILL_W), HoverTarget::Centre);
+        assert_eq!(
+            wheel_hit(side, 2.0, 3, c, c + (EDIT_PILL_CY * 2.0).round() as i32, EDIT_PILL_W),
+            HoverTarget::EditBtn
+        );
         // The grabbed pointer can be far outside the window.
-        assert_eq!(wheel_hit(side, 2.0, 3, -1000, -1000), HoverTarget::None);
+        assert_eq!(wheel_hit(side, 2.0, 3, -1000, -1000, EDIT_PILL_W), HoverTarget::None);
+        assert_eq!(
+            wheel_hit(side, 2.0, 3, c + ((R_CHASSIS + 3.0) * 2.0) as i32, c, EDIT_PILL_W),
+            HoverTarget::None
+        );
         let r = ((R_IN + 40.0) * 2.0) as i32;
-        assert!(matches!(wheel_hit(side, 2.0, 3, c + r, c), HoverTarget::Slice(_)));
-        assert!(matches!(wheel_hit(side, 2.0, 0, c + r, c), HoverTarget::None));
+        assert!(matches!(wheel_hit(side, 2.0, 3, c + r, c, EDIT_PILL_W), HoverTarget::Slice(_)));
+        assert!(matches!(wheel_hit(side, 2.0, 0, c + r, c, EDIT_PILL_W), HoverTarget::None));
+    }
+
+    #[test]
+    fn test_presets_i18n_uk_and_en() {
+        let _g = test_locale_guard("uk");
+        assert_eq!(configurator::window_title(), "Кнопка «Пуск» і колесо");
+        assert_eq!(model::display_name(), "Профілі продуктивності");
+        assert_eq!(model::setting_title("fps_cap"), "Обмеження кадрів");
+        assert_eq!(model::plan_title("performance"), "Висока продуктивність");
+        assert_eq!(i18n::tr("ACTIVE"), "АКТИВНО");
+        assert_eq!(i18n::tr("Edit"), "Правка");
+        let defs = model::default_presets();
+        assert_eq!(model::wheel_subtitle(&defs[0], Some(160), false), "Без обмеження · V-Sync вимк.");
+        assert_eq!(model::wheel_subtitle(&defs[2], Some(160), false), "Відновити параметри");
+        assert_eq!(i18n::tr_dyn(&defs[0].name).as_ref(), "Макс. FPS");
+        let w = wheel_render::edit_pill_w_logical(&mut None, 2.0);
+        assert!((EDIT_PILL_W..=68.0).contains(&w));
+
+        let _ = i18n::set_active_locale("en");
+        assert_eq!(configurator::window_title(), "Start button & wheel");
+        assert_eq!(model::wheel_subtitle(&defs[0], Some(160), false), "Uncapped · V-Sync Off");
     }
 }

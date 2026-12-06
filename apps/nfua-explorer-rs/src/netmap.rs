@@ -429,8 +429,7 @@ fn last_meaningful_line(stderr: &str, stdout: &str) -> String {
     let pick = |s: &str| -> Option<String> {
         s.lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("Error creating proxy"))
-            .last()
+            .rfind(|l| !l.is_empty() && !l.starts_with("Error creating proxy"))
             .map(|l| {
                 if let Some(rest) = l.strip_prefix("gio: ") {
                     rest.split_once(": ").map(|(_, tail)| tail).unwrap_or(rest).to_string()

@@ -1,0 +1,15 @@
+Package: nfua-setup
+Version: 26.04~beta5.0
+Architecture: amd64
+Maintainer: NoobFromUA-YT <358082442+NoobFromUA-YT@users.noreply.github.com>
+Depends: libc6, libgcc-s1, libfontconfig1, libfreetype6, libxcursor1, squashfs-tools, rsync, dosfstools, e2fsprogs, btrfs-progs, cryptsetup, gdisk, parted, fdisk, util-linux-extra, grub2-common, grub-efi-amd64-bin, grub-pc-bin, grub-efi-amd64-signed, shim-signed, efibootmgr, os-prober, initramfs-tools
+Section: admin
+Priority: optional
+Description: NFUA OS installer
+ The native NFUA OS installer (nfua-setup): partitions the chosen disk (btrfs
+ subvolumes @, @home, @log, @restore, optional encryption), copies the live
+ system, sets up the language, keyboard, time zone and first user, runs the
+ NFUA install steps of nfua-live and installs the boot loader (UEFI with
+ Secure Boot, or BIOS). Also runs without a window from a JSON plan
+ (--unattended) for the virtual machine tests. Live session only: the
+ installer removes this package.

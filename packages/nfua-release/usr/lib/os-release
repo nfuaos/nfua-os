@@ -1,7 +1,7 @@
-PRETTY_NAME="NFUA OS 26.04 Beta"
+PRETTY_NAME="NFUA OS 26.04 Beta 5.0"
 NAME="NFUA OS"
 VERSION_ID="26.04"
-VERSION="26.04 Beta (resolute)"
+VERSION="26.04 Beta 5.0 (resolute)"
 VERSION_CODENAME=resolute
 ID=nfuaos
 ID_LIKE="ubuntu debian"

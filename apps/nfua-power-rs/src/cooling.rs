@@ -18,6 +18,11 @@ pub const SYSROOT_ENV: &str = "NFUA_POWER_SYSROOT";
 const ACPI_PROFILE: &str = "sys/firmware/acpi/platform_profile";
 const ACPI_CHOICES: &str = "sys/firmware/acpi/platform_profile_choices";
 const LG_FAN_MODE: &str = "sys/devices/platform/lg-laptop/fan_mode";
+const CHARGE_LIMIT_DEST: &str = "io.github.nfuaos.ChargeLimit1";
+const CHARGE_LIMIT_PATH: &str = "/io/github/nfuaos/ChargeLimit1";
+const CHARGE_LIMIT_IFACE: &str = "io.github.nfuaos.ChargeLimit1";
+const CHARGE_LIMIT_DBUS_SVC: &str =
+    "/usr/share/dbus-1/system-services/io.github.nfuaos.ChargeLimit1.service";
 
 #[derive(Debug, Clone)]
 pub struct PlatformProfileInfo {
@@ -139,14 +144,20 @@ pub fn sysroot(explicit: Option<&Path>) -> PathBuf {
 }
 
 pub fn in_automation() -> bool {
-    if env::var("NFUA_ALLOW_AUTOMATION_WRITE").ok().as_deref() == Some("1") {
+    if (cfg!(test) || crate::power::in_test())
+        && env::var("NFUA_ALLOW_AUTOMATION_WRITE").ok().as_deref() == Some("1")
+    {
         return false;
     }
     for (k, v) in env::vars() {
         if v.is_empty() {
             continue;
         }
-        if k.starts_with("CLAUDE") || k == "NFUA_AUTOMATION" {
+        if k.starts_with("CLAUDE")
+            || k.starts_with("ANTIGRAVITY_")
+            || k.starts_with("AGY_")
+            || (k == "NFUA_AUTOMATION" && v != "0")
+        {
             return true;
         }
     }
@@ -187,6 +198,107 @@ pub fn lg_fan_mode_name(mode: u32) -> Option<&'static str> {
         2 => Some("High / Performance"),
         3 => Some("No Noise"),
         _ => None,
+    }
+}
+
+/// Map `lg-laptop` numeric `fan_mode` to `io.github.nfuaos.ChargeLimit1.SetFanProfile` mode name.
+pub fn lg_fan_profile_name(mode: u32) -> Option<&'static str> {
+    match mode {
+        0 => Some("normal"),
+        1 => Some("silent"),
+        2 => Some("performance"),
+        3 => Some("no-noise"),
+        _ => None,
+    }
+}
+
+fn has_charge_limit_on_bus(bus: &zbus::blocking::Connection) -> bool {
+    if let Ok(rep) = bus.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "NameHasOwner",
+        &(CHARGE_LIMIT_DEST,),
+    ) {
+        if rep.body().deserialize::<bool>().unwrap_or(false) {
+            return true;
+        }
+    }
+    if let Ok(rep) = bus.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "ListActivatableNames",
+        &(),
+    ) {
+        if let Ok(names) = rep.body().deserialize::<Vec<String>>() {
+            if names.iter().any(|n| n == CHARGE_LIMIT_DEST) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn helperd_fan_available(explicit_root: Option<&Path>) -> bool {
+    let custom_sysroot = explicit_root.is_some()
+        || env::var_os(SYSROOT_ENV)
+            .filter(|v| !v.is_empty())
+            .is_some();
+    if custom_sysroot {
+        let test_bus = env::var("DBUS_SYSTEM_BUS_ADDRESS")
+            .ok()
+            .filter(|s| !s.is_empty() && !s.contains("/run/dbus"))
+            .is_some();
+        if !test_bus {
+            return false;
+        }
+        return crate::power::safe_system_bus()
+            .ok()
+            .is_some_and(|b| has_charge_limit_on_bus(&b));
+    }
+    if !crate::power::in_test() && Path::new(CHARGE_LIMIT_DBUS_SVC).is_file() {
+        return true;
+    }
+    crate::power::safe_system_bus()
+        .ok()
+        .is_some_and(|b| has_charge_limit_on_bus(&b))
+}
+
+fn set_vendor_fan_via_helper(val: u32) -> (bool, String) {
+    let Some(profile) = lg_fan_profile_name(val) else {
+        return (false, format!("unsupported lg-laptop fan mode {val}"));
+    };
+    let bus = match crate::power::safe_system_bus() {
+        Ok(b) => b,
+        Err(e) => return (false, format!("helper SetFanProfile({profile}) unavailable: {e}")),
+    };
+    match bus.call_method(
+        Some(CHARGE_LIMIT_DEST),
+        CHARGE_LIMIT_PATH,
+        Some(CHARGE_LIMIT_IFACE),
+        "SetFanProfile",
+        &(profile,),
+    ) {
+        Ok(reply) => {
+            if let Ok(raw) = reply.body().deserialize::<String>() {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+                        let msg = v
+                            .get("message")
+                            .or_else(|| v.get("error"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("SetFanProfile failed");
+                        return (false, msg.to_string());
+                    }
+                }
+            }
+            (
+                true,
+                format!("{val} ({})", lg_fan_mode_name(val).unwrap_or(profile)),
+            )
+        }
+        Err(e) => (false, format!("helper SetFanProfile({profile}) failed: {e}")),
     }
 }
 
@@ -541,12 +653,13 @@ pub fn vendor_fan_info(explicit_root: Option<&Path>) -> VendorFanInfo {
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&v| lg_fan_mode_name(v).is_some());
+    let writable = is_writable(&path) || helperd_fan_available(explicit_root);
     VendorFanInfo {
         driver: "lg-laptop",
         available: true,
         mode,
         mode_name: mode.and_then(lg_fan_mode_name).map(String::from),
-        writable: is_writable(&path),
+        writable,
         path,
     }
 }
@@ -562,6 +675,9 @@ pub fn set_vendor_fan_mode(mode_raw: &str, explicit_root: Option<&Path>) -> (boo
     let info = vendor_fan_info(explicit_root);
     if !info.available {
         return (false, "lg-laptop fan_mode is not present".into());
+    }
+    if !is_writable(&info.path) {
+        return set_vendor_fan_via_helper(val);
     }
     let val_str = val.to_string();
     if let Err(e) = write_text(&info.path, &val_str) {
@@ -719,8 +835,18 @@ pub fn sync_for_plan(
             Some(vendor_mode.to_string())
         };
         if let Some(tv) = target_v {
-            let (ok, detail) = set_vendor_fan_mode(&tv, Some(&root));
-            t3_res = json!({"ok": ok, "detail": detail});
+            if let Some(n) = normalize_vendor_fan_mode(&tv)
+                .ok()
+                .filter(|&n| !is_writable(&info.vendor_fan.path) && info.vendor_fan.mode == Some(n))
+            {
+                t3_res = json!({
+                    "ok": true,
+                    "detail": format!("{n} ({})", lg_fan_mode_name(n).unwrap_or("unknown")),
+                });
+            } else {
+                let (ok, detail) = set_vendor_fan_mode(&tv, Some(&root));
+                t3_res = json!({"ok": ok, "detail": detail});
+            }
         }
     }
 

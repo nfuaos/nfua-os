@@ -3,8 +3,10 @@
 //! & clean light surfaces) while preserving 100% of UFW / `io.github.nfuaos.Firewall1` behavior,
 //! polkit elevation, `CLAUDE*` read-only gating, and pixel-exact `TableGeom` clipping invariants.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{mix_rgb, ModernTokens};
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -58,11 +60,11 @@ impl CplPage {
 
     pub fn title(self) -> &'static str {
         match self {
-            Self::Status => "NFUA Firewall",
-            Self::Apps => "Allowed Apps",
-            Self::OnOff => "Policies & Alerts",
-            Self::Defaults => "Restore Default Settings",
-            Self::Troubleshoot => "Logs & Network Activity",
+            Self::Status => i18n::tr("NFUA Firewall"),
+            Self::Apps => i18n::tr("Allowed Apps"),
+            Self::OnOff => i18n::tr("Policies & Alerts"),
+            Self::Defaults => i18n::tr("Restore Default Settings"),
+            Self::Troubleshoot => i18n::tr("Logs & Network Activity"),
         }
     }
 }
@@ -432,7 +434,34 @@ impl CplView {
         surf.clear(pal.cp_page);
 
         // 1. Sleek Left Navigation Sidebar (#0c0e13 dark / #eff1f6 light)
-        let nav_w = px(236, scale).min(w / 3);
+        let nav_lbls = [
+            i18n::tr("Overview"),
+            i18n::tr("Inbound Rules"),
+            i18n::tr("Outbound Rules"),
+            i18n::tr("Allowed Apps"),
+            i18n::tr("Policies & Alerts"),
+            i18n::tr("Logs & Activity"),
+            i18n::tr("Restore Defaults"),
+            if i18n::current_locale() == "en" {
+                "Advanced Security"
+            } else {
+                i18n::tr("Advanced Security (wf.msc)")
+            },
+        ];
+        let max_nav_w = nav_lbls
+            .iter()
+            .map(|l| text.measure_width(l, 12.5, scale, FontRole::UiBold))
+            .max()
+            .unwrap_or(0);
+        let nav_w = px(236, scale)
+            .max(max_nav_w + px(88, scale))
+            .min(w * 2 / 5)
+            .min(w / 3);
+        let nav_w = if max_nav_w + px(88, scale) > px(236, scale) {
+            px(236, scale).max(max_nav_w + px(88, scale)).min((w * 2 / 5).max(px(236, scale)))
+        } else {
+            nav_w
+        };
         self.draw_nav(surf, text, icons, state, nav_w, 0, h, scale, pal);
 
         // 2. Right Content Area
@@ -462,9 +491,11 @@ impl CplView {
                 ic_sz as u32,
                 pal,
             );
-            let msg = format!(
-                "{bt}: waiting for your permission (administrator password prompt)\u{2026}"
-            );
+            let msg = if i18n::current_locale() == "en" {
+                format!("{bt}: waiting for your permission (administrator password prompt)\u{2026}")
+            } else {
+                format!("{bt}: {} ({})\u{2026}", i18n::tr("Permissions"), i18n::tr("Administrator"))
+            };
             draw_text_elided_cy_clipped(
                 surf,
                 text,
@@ -595,7 +626,7 @@ impl CplView {
             px(19, scale),
             btw,
             inner_clip,
-            "NFUA Firewall",
+            i18n::tr("NFUA Firewall"),
             14.5,
             scale,
             FontRole::UiBold,
@@ -609,7 +640,7 @@ impl CplView {
             px(16, scale),
             btw,
             inner_clip,
-            "UFW Protection",
+            i18n::tr("UFW Protection"),
             11.0,
             scale,
             FontRole::UiRegular,
@@ -621,27 +652,38 @@ impl CplView {
         let in_count = rows_for_direction(state, "in").len();
         let out_count = rows_for_direction(state, "out").len();
 
-        let items: &[(&str, &str, &str, Option<CplPage>, Option<usize>)] = &[
+        type SidebarNavItem<'a> = (&'a str, &'a str, &'a str, Option<CplPage>, Option<usize>);
+        let items: &[SidebarNavItem<'_>] = &[
             (
                 "status",
-                "Overview",
+                i18n::tr("Overview"),
                 if state.enabled { "shield_on" } else { "shield_amber" },
                 Some(CplPage::Status),
                 None,
             ),
-            ("adv_in", "Inbound Rules", "inbound", None, Some(in_count)),
-            ("adv_out", "Outbound Rules", "outbound", None, Some(out_count)),
-            ("apps", "Allowed Apps", "wall", Some(CplPage::Apps), None),
-            ("onoff", "Policies & Alerts", "bell", Some(CplPage::OnOff), None),
+            ("adv_in", i18n::tr("Inbound Rules"), "inbound", None, Some(in_count)),
+            ("adv_out", i18n::tr("Outbound Rules"), "outbound", None, Some(out_count)),
+            ("apps", i18n::tr("Allowed Apps"), "wall", Some(CplPage::Apps), None),
+            ("onoff", i18n::tr("Policies & Alerts"), "bell", Some(CplPage::OnOff), None),
             (
                 "troubleshoot",
-                "Logs & Activity",
+                i18n::tr("Logs & Activity"),
                 "activity",
                 Some(CplPage::Troubleshoot),
                 None,
             ),
-            ("defaults", "Restore Defaults", "restore", Some(CplPage::Defaults), None),
-            ("advanced", "Advanced Security", "shield_uac", None, None),
+            ("defaults", i18n::tr("Restore Defaults"), "restore", Some(CplPage::Defaults), None),
+            (
+                "advanced",
+                if i18n::current_locale() == "en" {
+                    "Advanced Security"
+                } else {
+                    i18n::tr("Advanced Security (wf.msc)")
+                },
+                "shield_uac",
+                None,
+                None,
+            ),
         ];
 
         let row_h = px(34, scale);
@@ -669,7 +711,13 @@ impl CplView {
                     bar_w,
                     bar_h,
                 );
-                fill_rounded_rect_clipped(surf, bar_r, bar_w / 2, nav_list_clip, pal.tok.accent);
+                fill_rounded_rect_clipped(
+                    surf,
+                    bar_r,
+                    if pal.corner_style.is_rounded() { bar_w / 2 } else { 0 },
+                    nav_list_clip,
+                    pal.tok.accent,
+                );
             } else if hov {
                 fill_rounded_rect_clipped(surf, r, pill_r, nav_list_clip, pal.tok.hover);
             }
@@ -708,6 +756,7 @@ impl CplView {
                     10.5,
                     true,
                     scale,
+                    pal.corner_style.is_rounded(),
                 );
                 bw + px(12, scale)
             } else {
@@ -732,7 +781,7 @@ impl CplView {
                 } else {
                     FontRole::UiRegular
                 },
-                if active { pal.tok.text } else if hov { pal.tok.text } else { pal.tok.muted },
+                if active || hov { pal.tok.text } else { pal.tok.muted },
             );
 
             self.push_hit(r, nav_list_clip, CplHit::Nav(href.into()), CplCursor::Pointer);
@@ -770,12 +819,18 @@ impl CplView {
             dot_sz,
             dot_sz,
         );
-        fill_rounded_rect_clipped(surf, dot_r, dot_sz / 2, inner_clip, st_col);
+        fill_rounded_rect_clipped(
+            surf,
+            dot_r,
+            if pal.corner_style.is_rounded() { dot_sz / 2 } else { 0 },
+            inner_clip,
+            st_col,
+        );
 
         let st_txt = if state.enabled {
-            "Firewall Active"
+            i18n::tr("Firewall Active")
         } else {
-            "Firewall Off"
+            i18n::tr("Firewall Off")
         };
         let ufw_w = text.measure_width("UFW", 10.0, scale, FontRole::UiBold) + px(10, scale);
         draw_text_elided_cy_clipped(
@@ -811,9 +866,12 @@ impl CplView {
         let link_y = badge_y + badge_h + px(14, scale);
         let link_h = px(24, scale);
         let half_w = (item_w - px(6, scale)) / 2;
-        for (idx, &(label, cmd)) in [("Services", "nfua-services"), ("Event Viewer", "nfua-eventviewer")]
-            .iter()
-            .enumerate()
+        for (idx, &(label, cmd)) in [
+            (i18n::tr("Services"), "nfua-services"),
+            (i18n::tr("Event Viewer"), "nfua-eventviewer"),
+        ]
+        .iter()
+        .enumerate()
         {
             let lx = pad_x + idx as i32 * (half_w + px(6, scale));
             let lw = if idx == 1 { pad_x + item_w - lx } else { half_w };
@@ -867,7 +925,8 @@ impl CplView {
         let btn_y = y + (hdr_h - btn_h) / 2;
 
         // Right-aligned Refresh pill
-        let ref_w = button_width(text, "Refresh", true, scale);
+        let ref_lbl = i18n::tr("Refresh");
+        let ref_w = button_width(text, ref_lbl, true, scale);
         let ref_r = UiRect::new(x + w - ref_w, btn_y, ref_w, btn_h);
         let ref_hov = ref_r.intersect(clip).contains(self.hover_x, self.hover_y);
         draw_button_clipped(
@@ -876,7 +935,7 @@ impl CplView {
             icons,
             ref_r,
             clip,
-            "Refresh",
+            ref_lbl,
             Some("refresh"),
             true,
             ref_hov,
@@ -891,7 +950,7 @@ impl CplView {
             let back_sz = btn_h;
             let back_r = UiRect::new(tx, btn_y, back_sz, back_sz);
             let bhov = back_r.intersect(clip).contains(self.hover_x, self.hover_y);
-            let rad = back_sz / 2;
+            let rad = pal.pill_radius(back_r.w, back_r.h, scale);
             fill_rounded_rect_clipped(
                 surf,
                 back_r,
@@ -956,7 +1015,7 @@ impl CplView {
         scale: f32,
         pal: &Palette,
     ) -> i32 {
-        let note = if let Some(err) = read_error {
+        let note_raw = if let Some(err) = read_error {
             if !state.note.is_empty() {
                 state.note.as_str()
             } else {
@@ -968,11 +1027,12 @@ impl CplView {
             return y;
         };
 
+        let note = i18n::tr_dyn(note_raw);
         let pad = px(12, scale);
         let ic_sz = px(16, scale);
         let tx = x + pad + ic_sz + px(10, scale);
         let tw = (w - pad * 2 - ic_sz - px(10, scale)).max(40);
-        let th = measure_wrapped_height(text, note, tw, 12.0, scale, FontRole::UiRegular);
+        let th = measure_wrapped_height(text, &note, tw, 12.0, scale, FontRole::UiRegular);
         let box_h = th.max(ic_sz) + pad * 2;
         let box_r = UiRect::new(x, y, w, box_h);
         if !box_r.intersect(clip).is_empty() {
@@ -993,7 +1053,7 @@ impl CplView {
                 y + pad,
                 tw,
                 clip,
-                note,
+                &note,
                 12.0,
                 scale,
                 FontRole::UiRegular,
@@ -1022,7 +1082,18 @@ impl CplView {
         scale: f32,
         pal: &Palette,
     ) -> i32 {
-        y = self.draw_page_header(surf, text, icons, "Firewall Overview", x, y, w, clip, scale, pal);
+        y = self.draw_page_header(
+            surf,
+            text,
+            icons,
+            i18n::tr("Firewall Overview"),
+            x,
+            y,
+            w,
+            clip,
+            scale,
+            pal,
+        );
 
         // 1. Hero Protection Card (12 lpx rounded card + master toggle + pill quick actions)
         y = self.draw_hero_card(surf, text, icons, state, gate, x, y, w, clip, scale, pal);
@@ -1031,22 +1102,51 @@ impl CplView {
         if state.kill_switch.active {
             let pad = px(12, scale);
             let ic_sz = px(18, scale);
-            let btn_lbl = "Turn off Kill Switch";
+            let btn_lbl = i18n::tr("Turn off Kill Switch");
             let bw = button_width(text, btn_lbl, false, scale);
             let bh = px(30, scale);
             let name = if state.kill_switch.vpn_name.is_empty() {
-                "VPN"
+                i18n::tr("VPN")
             } else {
                 state.kill_switch.vpn_name.as_str()
             };
             let lan_txt = if state.kill_switch.allow_lan {
-                "local network allowed"
+                i18n::tr("local network allowed")
             } else {
-                "local network blocked"
+                i18n::tr("local network blocked")
             };
-            let msg = format!(
-                "VPN Kill Switch is active ({name}; {lan_txt}): outgoing traffic outside the VPN is blocked."
-            );
+            let ks_enforcing = state.enabled;
+            let msg = if ks_enforcing {
+                if i18n::current_locale() == "en" {
+                    format!(
+                        "VPN Kill Switch is active ({name}; {lan_txt}): outgoing traffic outside the VPN is blocked."
+                    )
+                } else {
+                    format!(
+                        "{}: {name} ({lan_txt}). {}",
+                        i18n::tr("VPN Kill Switch"),
+                        i18n::tr("While the Kill Switch is active, all outgoing Internet traffic outside the VPN tunnel is blocked by NFUA Firewall.")
+                    )
+                }
+            } else if i18n::current_locale() == "en" {
+                format!(
+                    "VPN Kill Switch ({name}) is paused while NFUA Firewall is Off: traffic outside the VPN is NOT currently blocked."
+                )
+            } else {
+                format!(
+                    "{}: {name} — {}.",
+                    i18n::tr("VPN Kill Switch"),
+                    i18n::tr("Firewall Off")
+                )
+            };
+            let (bg_col, line_col) = if ks_enforcing {
+                (pal.cp_warn_bg, pal.cp_warn_line)
+            } else {
+                (
+                    mix_rgb(pal.tok.card, pal.tok.danger, if pal.is_light { 0.10 } else { 0.18 }),
+                    pal.tok.danger,
+                )
+            };
             let tw = (w - pad * 3 - ic_sz - bw - px(10, scale)).max(60);
             let th = measure_wrapped_height(text, &msg, tw, 12.0, scale, FontRole::UiRegular);
             let box_h = th.max(bh) + pad * 2;
@@ -1056,8 +1156,8 @@ impl CplView {
                     surf,
                     box_r,
                     clip,
-                    pal.cp_warn_bg,
-                    pal.cp_warn_line,
+                    bg_col,
+                    line_col,
                     scale,
                     &pal.tok,
                 );
@@ -1066,7 +1166,7 @@ impl CplView {
                     x + pad,
                     y + (box_h - ic_sz) / 2,
                     clip,
-                    "shield_uac",
+                    if ks_enforcing { "shield_uac" } else { "warning" },
                     ic_sz as u32,
                     pal,
                 );
@@ -1085,7 +1185,7 @@ impl CplView {
                     false,
                 );
                 let br = UiRect::new(x + w - pad - bw, y + (box_h - bh) / 2, bw, bh);
-                let en = gate.is_none();
+                let en = gate.is_none() && self.switch_pending.is_none();
                 let hov = en && br.intersect(clip).contains(self.hover_x, self.hover_y);
                 draw_danger_button_clipped(
                     surf, text, icons, br, clip, btn_lbl, None, en, hov, scale, pal,
@@ -1113,7 +1213,7 @@ impl CplView {
             x,
             y,
             UiRect::new(x, y, w, px(22, scale)).intersect(clip),
-            "Network Profiles",
+            i18n::tr("Network Profiles"),
             13.5,
             scale,
             FontRole::UiBold,
@@ -1122,9 +1222,14 @@ impl CplView {
         .1;
         y += sec_h + px(8, scale);
 
+        let pub_card_title = if i18n::current_locale() == "en" {
+            "Guest or Public Networks"
+        } else {
+            i18n::tr("Public Network")
+        };
         for &(prof, title) in &[
-            ("private", "Private Networks"),
-            ("public", "Guest or Public Networks"),
+            ("private", i18n::tr("Private Networks")),
+            ("public", pub_card_title),
         ] {
             y = self.draw_net_bar(
                 surf, text, icons, state, settings, net_info, prof, title,
@@ -1152,45 +1257,70 @@ impl CplView {
         let on = state.enabled;
         let status_col = if on { pal.tok.success } else { pal.tok.warning };
         let in_word = if state.block_all.any() {
-            "Block all inbound"
+            i18n::tr("Block all inbound")
         } else if state.defaults.incoming == "accept" {
-            "Allow inbound"
+            i18n::tr("Allow inbound")
         } else {
-            "Block inbound"
+            i18n::tr("Block inbound")
         };
-        let out_word = if state.defaults.outgoing == "accept" {
-            "Allow outbound"
+        let out_word = if on && state.kill_switch.active {
+            i18n::tr("VPN Kill Switch")
+        } else if state.defaults.outgoing == "accept" {
+            i18n::tr("Allow outbound")
         } else {
-            "Block outbound"
+            i18n::tr("Block outbound")
         };
         let policy_summary = format!("{in_word}  \u{00b7}  {out_word}");
         let detail_line = if on {
-            if state.block_all.any() {
-                "Strict mode active: blocking every new incoming connection on at least one profile.".to_string()
+            if state.kill_switch.active {
+                i18n::tr("While the Kill Switch is active, all outgoing Internet traffic outside the VPN tunnel is blocked by NFUA Firewall.").to_string()
+            } else if state.block_all.any() {
+                i18n::tr("Strict mode active: blocking every new incoming connection on at least one profile.").to_string()
             } else {
-                "Actively filtering unsolicited incoming traffic while permitting allowed apps and rules.".to_string()
+                i18n::tr("Actively filtering unsolicited incoming traffic while permitting allowed apps and rules.").to_string()
             }
         } else {
             match &state.rules {
                 Some(r) if r.is_empty() => {
-                    "Manual mode: incoming connections are unrestricted. Turning it on prompts which apps to allow.".to_string()
+                    i18n::tr("Manual mode: incoming connections are unrestricted. Turning it on prompts which apps to allow.").to_string()
                 }
-                Some(r) => format!(
-                    "Manual mode: incoming connections are unrestricted. {} configured rules are ready when turned on.",
-                    r.len()
-                ),
-                None => "Manual mode: every incoming connection is currently let in.".to_string(),
+                Some(r) => {
+                    if i18n::current_locale() == "en" {
+                        format!(
+                            "Manual mode: incoming connections are unrestricted. {} configured rules are ready when turned on.",
+                            r.len()
+                        )
+                    } else {
+                        format!(
+                            "{} ({}: {})",
+                            i18n::tr("Manual mode: every incoming connection is currently let in."),
+                            i18n::tr("Rule"),
+                            r.len()
+                        )
+                    }
+                }
+                None => i18n::tr("Manual mode: every incoming connection is currently let in.").to_string(),
             }
         };
 
+        let on_word = i18n::tr("On");
+        let off_word = i18n::tr("Off");
         let pad = px(18, scale);
         let halo_sz = px(52, scale);
         let ic_sz = px(32, scale);
         let uac_sz = px(16, scale);
         let sw_w = px(50, scale);
-        let sw_h = px(26, scale);
-        let lbl_w = px(30, scale);
-        let right_block_w = uac_sz + px(8, scale) + sw_w + px(8, scale) + lbl_w;
+        let sw_h = px(24, scale);
+        let lbl_w = px(28, scale).max(
+            text.measure_width(on_word, 12.5, scale, FontRole::UiBold)
+                .max(text.measure_width(off_word, 12.5, scale, FontRole::UiBold))
+                + px(4, scale),
+        );
+        let pill_pad_x = px(12, scale);
+        let pill_pad_y = px(6, scale);
+        let toggle_pill_w = pill_pad_x * 2 + uac_sz + px(8, scale) + sw_w + px(8, scale) + lbl_w;
+        let toggle_pill_h = sw_h + pill_pad_y * 2;
+        let right_block_w = toggle_pill_w;
 
         let text_x = x + pad + halo_sz + px(16, scale);
         let text_w = (w - (text_x - x) - right_block_w - pad - px(14, scale)).max(120);
@@ -1198,21 +1328,95 @@ impl CplView {
         let head_h = px(24, scale);
         let pol_h = measure_wrapped_height(text, &policy_summary, text_w, 12.5, scale, FontRole::UiBold);
         let det_h = measure_wrapped_height(text, &detail_line, text_w, 11.5, scale, FontRole::UiRegular);
-        let top_h = (head_h + px(4, scale) + pol_h + px(4, scale) + det_h).max(halo_sz);
+        let top_h = (head_h + px(4, scale) + pol_h + px(4, scale) + det_h).max(halo_sz).max(toggle_pill_h);
+
+        let can_add = gate.is_none() && state.rules.is_some();
+        let adv_btn_lbl = if i18n::current_locale() == "en" {
+            "Advanced Rules"
+        } else {
+            i18n::tr("Advanced Security (wf.msc)")
+        };
+        let actions: &[(&str, Option<&str>, bool, bool, CplHit)] = &[
+            (i18n::tr("+ Add Rule"), None, can_add, true, CplHit::AddRule),
+            (i18n::tr("Allow an App"), Some("wall"), true, false, CplHit::QuickTile("apps".into())),
+            (i18n::tr("Restore Defaults"), Some("restore"), true, false, CplHit::QuickTile("defaults".into())),
+            (adv_btn_lbl, Some("shield_uac"), true, false, CplHit::QuickTile("advanced".into())),
+        ];
+        struct LaidHeroAction<'a> {
+            lbl: &'a str,
+            ic: Option<&'a str>,
+            en: bool,
+            is_prim: bool,
+            hit: CplHit,
+            bx: i32,
+            row_idx: i32,
+            bw: i32,
+        }
+        let footer_btn_h = px(30, scale);
+        let btn_gap = px(8, scale);
+        let row_gap = px(6, scale);
+        let mut bx_sim = x + pad;
+        let mut row_idx = 0i32;
+        let mut laid_actions: Vec<LaidHeroAction<'_>> = Vec::with_capacity(actions.len());
+        for (lbl, ic, en, is_prim, hit) in actions {
+            let bw = button_width(text, lbl, ic.is_some(), scale);
+            if bx_sim + bw > x + w - pad && bx_sim > x + pad {
+                bx_sim = x + pad;
+                row_idx += 1;
+            }
+            laid_actions.push(LaidHeroAction {
+                lbl,
+                ic: *ic,
+                en: *en,
+                is_prim: *is_prim,
+                hit: hit.clone(),
+                bx: bx_sim,
+                row_idx,
+                bw,
+            });
+            bx_sim += bw + btn_gap;
+        }
+        let footer_rows_h = (row_idx + 1) * footer_btn_h + row_idx * row_gap;
 
         let line_t = px(1, scale).max(1);
-        let footer_btn_h = px(30, scale);
-        let card_h = pad + top_h + px(14, scale) + line_t + px(12, scale) + footer_btn_h + pad;
+        let card_h = pad + top_h + px(14, scale) + line_t + px(12, scale) + footer_rows_h + pad;
         let card_r = UiRect::new(x, y, w, card_h);
 
         if !card_r.intersect(clip).is_empty() {
-            draw_card_clipped(surf, card_r, clip, scale, &pal.tok);
+            // Active green shield card vs Off amber warning banner
+            let card_bg = if on {
+                mix_rgb(pal.tok.card, pal.tok.success, if pal.is_light { 0.04 } else { 0.07 })
+            } else {
+                mix_rgb(pal.tok.card, pal.tok.warning, if pal.is_light { 0.11 } else { 0.15 })
+            };
+            let card_border = if on {
+                mix_rgb(pal.tok.border, pal.tok.success, 0.45)
+            } else {
+                mix_rgb(pal.tok.border, pal.tok.warning, 0.58)
+            };
+            draw_card_tinted_clipped(surf, card_r, clip, card_bg, card_border, scale, &pal.tok);
+
+            // Left vertical semantic accent strip inside the hero card
+            let bar_w = px(4, scale).max(3);
+            let bar_r = UiRect::new(
+                card_r.x + px(4, scale),
+                card_r.y + pad,
+                bar_w,
+                top_h,
+            );
+            fill_rounded_rect_clipped(
+                surf,
+                bar_r,
+                if pal.corner_style.is_rounded() { bar_w / 2 } else { 0 },
+                clip,
+                status_col,
+            );
 
             // Soft tinted shield halo
             let halo_r = UiRect::new(x + pad, y + pad + (top_h - halo_sz) / 2, halo_sz, halo_sz);
-            let halo_bg = mix_rgb(pal.tok.card, status_col, if pal.is_light { 0.14 } else { 0.18 });
-            let halo_border = mix_rgb(pal.tok.border, status_col, 0.55);
-            let halo_rad = ModernTokens::radius_px(pal.tok.r_card, halo_sz, halo_sz, scale);
+            let halo_bg = mix_rgb(pal.tok.card, status_col, if pal.is_light { 0.16 } else { 0.22 });
+            let halo_border = mix_rgb(pal.tok.border, status_col, 0.60);
+            let halo_rad = pal.radius(pal.tok.r_card, halo_sz, halo_sz, scale);
             fill_rounded_rect_clipped(surf, halo_r, halo_rad, clip, halo_bg);
             stroke_rounded_rect_clipped(surf, halo_r, halo_rad, line_t, clip, halo_border);
             icons.blit_clipped(
@@ -1228,12 +1432,12 @@ impl CplView {
             // Title + inline status pill
             let mut ty = y + pad;
             let title_str = if on {
-                "Firewall Active"
+                i18n::tr("Firewall Active")
             } else {
-                "Firewall Off (Manual)"
+                i18n::tr("Firewall Off (Manual)")
             };
             let title_w = text.measure_width(title_str, 16.5, scale, FontRole::UiBold);
-            let badge_txt = if on { "ACTIVE" } else { "OFF" };
+            let badge_txt = if on { i18n::tr("ACTIVE") } else { i18n::tr("OFF") };
             let badge_w = text.measure_width(badge_txt, 10.0, scale, FontRole::UiBold) + px(16, scale);
             let badge_h = px(20, scale);
             let title_max = (text_w - badge_w - px(10, scale)).max(60);
@@ -1266,6 +1470,7 @@ impl CplView {
                     10.0,
                     true,
                     scale,
+                    pal.corner_style.is_rounded(),
                 );
             }
             ty += head_h + px(4, scale);
@@ -1301,24 +1506,40 @@ impl CplView {
                 false,
             );
 
-            // Right side: UAC shield + modern pill toggle switch + On/Off label
-            let rx = x + w - pad - right_block_w;
+            // Right side: clean toggle pill capsule [UAC shield + toggle switch + On/Off label]
+            let rx = x + w - pad - toggle_pill_w;
             let mid_y = y + pad + top_h / 2;
+            let pill_r = UiRect::new(rx, mid_y - toggle_pill_h / 2, toggle_pill_w, toggle_pill_h);
+            let pill_rad = pal.pill_radius(pill_r.w, pill_r.h, scale);
+            let enabled = gate.is_none() && state.rules.is_some() && self.switch_pending.is_none();
+            let hov = enabled && pill_r.intersect(clip).contains(self.hover_x, self.hover_y);
+            let shown_on = self.switch_pending.unwrap_or(on);
+            let pill_bg = if hov {
+                pal.tok.hover
+            } else {
+                mix_rgb(pal.tok.card2, status_col, if pal.is_light { 0.06 } else { 0.08 })
+            };
+            let pill_bdr = if hov {
+                pal.tok.accent
+            } else {
+                mix_rgb(pal.tok.border, status_col, 0.38)
+            };
+            fill_rounded_rect_clipped(surf, pill_r, pill_rad, clip, pill_bg);
+            stroke_rounded_rect_clipped(surf, pill_r, pill_rad, line_t, clip, pill_bdr);
+
+            let uac_x = pill_r.x + pill_pad_x;
             icons.blit_clipped(
                 surf,
-                rx,
+                uac_x,
                 mid_y - uac_sz / 2,
                 clip,
                 "shield_uac",
                 uac_sz as u32,
                 pal,
             );
-            let sw_x = rx + uac_sz + px(8, scale);
+            let sw_x = uac_x + uac_sz + px(8, scale);
             let sw_y = mid_y - sw_h / 2;
             let sw_r = UiRect::new(sw_x, sw_y, sw_w, sw_h);
-            let enabled = gate.is_none() && state.rules.is_some() && self.switch_pending.is_none();
-            let hov = enabled && sw_r.intersect(clip).contains(self.hover_x, self.hover_y);
-            let shown_on = self.switch_pending.unwrap_or(on);
             draw_toggle_switch_clipped(
                 surf,
                 sw_r.x,
@@ -1334,7 +1555,7 @@ impl CplView {
                 pal,
             );
             if enabled {
-                self.push_hit(sw_r, clip, CplHit::ToggleSwitch, CplCursor::Pointer);
+                self.push_hit(pill_r, clip, CplHit::ToggleSwitch, CplCursor::Pointer);
             }
             let lbl_x = sw_x + sw_w + px(8, scale);
             draw_text_centered_y_clipped(
@@ -1343,16 +1564,16 @@ impl CplView {
                 lbl_x,
                 mid_y - px(10, scale),
                 px(20, scale),
-                UiRect::new(lbl_x, mid_y - px(10, scale), lbl_w + px(8, scale), px(20, scale))
+                UiRect::new(lbl_x, mid_y - px(10, scale), lbl_w + px(4, scale), px(20, scale))
                     .intersect(clip),
-                if shown_on { "On" } else { "Off" },
+                if shown_on { on_word } else { off_word },
                 12.5,
                 scale,
                 FontRole::UiBold,
-                if shown_on { pal.tok.success } else { pal.tok.muted },
+                if shown_on { pal.tok.success } else { pal.tok.warning },
             );
 
-            // Divider + Quick Actions full-pill row
+            // Divider + Quick Actions full-pill row(s)
             let div_y = y + pad + top_h + px(14, scale);
             fill_rect_clipped(
                 surf,
@@ -1360,31 +1581,17 @@ impl CplView {
                 clip,
                 pal.tok.border,
             );
-            let by = div_y + line_t + px(12, scale);
-            let mut bx_cur = x + pad;
-            let btn_gap = px(8, scale);
-            let can_add = gate.is_none() && state.rules.is_some();
-
-            let actions: &[(&str, Option<&str>, bool, bool, CplHit)] = &[
-                ("+ Add Rule", None, can_add, true, CplHit::AddRule),
-                ("Allow an App", Some("wall"), true, false, CplHit::QuickTile("apps".into())),
-                ("Restore Defaults", Some("restore"), true, false, CplHit::QuickTile("defaults".into())),
-                ("Advanced Rules", Some("shield_uac"), true, false, CplHit::QuickTile("advanced".into())),
-            ];
-            for (lbl, ic, en, is_prim, hit) in actions {
-                let bw = button_width(text, lbl, ic.is_some(), scale);
-                if bx_cur + bw > x + w - pad && bx_cur > x + pad {
-                    break;
-                }
-                let br = UiRect::new(bx_cur, by, bw, footer_btn_h);
-                let bhov = *en && br.intersect(clip).contains(self.hover_x, self.hover_y);
+            let by0 = div_y + line_t + px(12, scale);
+            for act in laid_actions {
+                let by = by0 + act.row_idx * (footer_btn_h + row_gap);
+                let br = UiRect::new(act.bx, by, act.bw, footer_btn_h);
+                let bhov = act.en && br.intersect(clip).contains(self.hover_x, self.hover_y);
                 draw_button_clipped(
-                    surf, text, icons, br, clip, lbl, *ic, *en, bhov, *is_prim, scale, pal,
+                    surf, text, icons, br, clip, act.lbl, act.ic, act.en, bhov, act.is_prim, scale, pal,
                 );
-                if *en {
-                    self.push_hit(br, clip, hit.clone(), CplCursor::Pointer);
+                if act.en {
+                    self.push_hit(br, clip, act.hit, CplCursor::Pointer);
                 }
-                bx_cur += bw + btn_gap;
             }
         }
 
@@ -1418,19 +1625,23 @@ impl CplView {
         let cards: [(String, &str, &str, CplHit); 3] = [
             (
                 n_in.to_string(),
-                "Inbound Rules",
+                i18n::tr("Inbound Rules"),
                 "inbound",
                 CplHit::Nav("adv_in".into()),
             ),
             (
                 n_out.to_string(),
-                "Outbound Rules",
+                i18n::tr("Outbound Rules"),
                 "outbound",
                 CplHit::Nav("adv_out".into()),
             ),
             (
-                format!("Logging: {log_cap}"),
-                "Kernel Log Level",
+                if i18n::current_locale() == "en" {
+                    format!("Logging: {log_cap}")
+                } else {
+                    log_cap
+                },
+                i18n::tr("Kernel Log Level"),
                 "activity",
                 CplHit::OpenFwProps,
             ),
@@ -1526,7 +1737,7 @@ impl CplView {
         if !card_r.intersect(clip).is_empty() {
             draw_card_clipped(surf, card_r, clip, scale, &pal.tok);
 
-            let btn_lbl = "Customize";
+            let btn_lbl = i18n::tr("Customize");
             let btn_w = button_width(text, btn_lbl, false, scale);
             let btn_h = px(28, scale);
             let btn_r = UiRect::new(x + w - pad - btn_w, y + (card_h - btn_h) / 2, btn_w, btn_h);
@@ -1537,15 +1748,20 @@ impl CplView {
             self.push_hit(btn_r, clip, CplHit::Nav("onoff".into()), CplCursor::Pointer);
 
             let avail = (btn_r.x - (x + pad) - px(16, scale)).max(160);
-            let seg_w = px(136, scale);
+            let blk_lbl = i18n::tr("Block");
+            let alw_lbl = i18n::tr("Allow");
+            let seg_min_w = text.measure_width(blk_lbl, 11.0, scale, FontRole::UiBold)
+                + text.measure_width(alw_lbl, 11.0, scale, FontRole::UiBold)
+                + px(38, scale);
+            let seg_w = px(136, scale).max(seg_min_w);
             let seg_h = px(26, scale);
             let in_block = state.defaults.incoming != "accept" || state.block_all.any();
             let out_allow = state.defaults.outgoing == "accept";
 
             let col_w = (avail / 2).max(seg_w);
             let policies = [
-                ("Default Inbound", in_block, !in_block),
-                ("Default Outbound", !out_allow, out_allow),
+                (i18n::tr("Default Inbound"), in_block, !in_block),
+                (i18n::tr("Default Outbound"), !out_allow, out_allow),
             ];
             for (i, (lbl, is_block, is_allow)) in policies.iter().enumerate() {
                 let px_x = x + pad + i as i32 * col_w;
@@ -1616,17 +1832,25 @@ impl CplView {
         let header_h = px(28, scale);
         let ic_sz = px(20, scale);
         let sub_text = if prof == "private" {
-            "Home or work networks where you trust connected devices."
+            i18n::tr("Home or work networks where you trust connected devices.")
         } else {
-            "Public networks such as cafes or airports with stricter defaults."
+            i18n::tr("Public networks such as cafes or airports with stricter defaults.")
         };
-        let key_col_w = px(146, scale);
+        let fw_st_key = i18n::tr("Firewall state:");
+        let inc_tr_key = i18n::tr("Incoming traffic:");
+        let ntf_key = i18n::tr("Notifications:");
+        let key_w_max = [fw_st_key, inc_tr_key, ntf_key]
+            .iter()
+            .map(|k| text.measure_width(k, 12.0, scale, FontRole::UiRegular))
+            .max()
+            .unwrap_or(0);
+        let key_col_w = px(146, scale).max(key_w_max + px(12, scale)).min(px(230, scale));
         let indent = px(30, scale);
         let val_w = (w - pad_x * 2 - indent - key_col_w - px(14, scale)).max(80);
         let incoming_str = if blocked {
-            "Block all incoming connections, including allowed apps"
+            i18n::tr("Block all incoming connections, including allowed apps")
         } else {
-            "Block incoming connections not matching an allowed app or rule"
+            i18n::tr("Block incoming connections not matching an allowed app or rule")
         };
         let notify_on = if prof == "private" {
             settings.notify_private
@@ -1634,9 +1858,9 @@ impl CplView {
             settings.notify_public
         };
         let notify_str = if notify_on {
-            "Notify when NFUA Firewall blocks a new app"
+            i18n::tr("Notify when NFUA Firewall blocks a new app")
         } else {
-            "Do not notify when NFUA Firewall blocks a new app"
+            i18n::tr("Do not notify when NFUA Firewall blocks a new app")
         };
 
         let details_h = if expanded {
@@ -1678,7 +1902,8 @@ impl CplView {
             let chev_r = UiRect::new(x + w - pad_x - chev_w, row_y, chev_w, header_h);
             let chov = chev_r.intersect(clip).contains(self.hover_x, self.hover_y);
             if chov {
-                fill_rounded_rect_clipped(surf, chev_r, header_h / 2, clip, pal.tok.hover);
+                let crad = pal.pill_radius(chev_r.w, chev_r.h, scale);
+                fill_rounded_rect_clipped(surf, chev_r, crad, clip, pal.tok.hover);
             }
             draw_chevron_clipped(
                 surf,
@@ -1692,11 +1917,11 @@ impl CplView {
 
             // Right-side status pill badge
             let (st_label, st_col) = if !on {
-                ("Off", pal.tok.warning)
+                (i18n::tr("Off"), pal.tok.warning)
             } else if blocked {
-                ("Blocking All", pal.tok.danger)
+                (i18n::tr("Blocking All"), pal.tok.danger)
             } else {
-                ("Protected", pal.tok.success)
+                (i18n::tr("Protected"), pal.tok.success)
             };
             let st_w = text.measure_width(st_label, 11.0, scale, FontRole::UiBold) + px(18, scale);
             let st_h = px(22, scale);
@@ -1714,6 +1939,7 @@ impl CplView {
                 11.0,
                 true,
                 scale,
+                pal.corner_style.is_rounded(),
             );
 
             let left_max_x = (st_x - px(10, scale)).max(x + pad_x + ic_sz + px(16, scale));
@@ -1740,7 +1966,7 @@ impl CplView {
                     let nc_clip = UiRect::new(cx, row_y, (left_max_x - cx).max(0), header_h).intersect(clip);
                     draw_text_elided_cy_clipped(
                         surf, text, cx, row_y, header_h, (left_max_x - cx).max(0), nc_clip,
-                        "Not connected", 12.0, scale, FontRole::UiRegular, pal.cp_dim,
+                        i18n::tr("Not connected"), 12.0, scale, FontRole::UiRegular, pal.cp_dim,
                     );
                 } else {
                     for n in &active {
@@ -1772,6 +1998,7 @@ impl CplView {
                             11.5,
                             false,
                             scale,
+                            pal.corner_style.is_rounded(),
                         );
                         self.push_hit(lr, clip, CplHit::NetLink(n.name.clone()), CplCursor::Pointer);
                         cx += lw + px(8, scale);
@@ -1796,9 +2023,16 @@ impl CplView {
                 );
                 dy += sh + px(8, scale);
                 let rows_kv = [
-                    ("Firewall state:", if on { "Active (On)" } else { "Off (Manual)" }),
-                    ("Incoming traffic:", incoming_str),
-                    ("Notifications:", notify_str),
+                    (
+                        fw_st_key,
+                        if on {
+                            i18n::tr("Active (On)")
+                        } else {
+                            i18n::tr("Off (Manual)")
+                        },
+                    ),
+                    (inc_tr_key, incoming_str),
+                    (ntf_key, notify_str),
                 ];
                 for (k, v) in rows_kv {
                     let k_clip = UiRect::new(dx, dy, key_col_w, px(24, scale)).intersect(clip);
@@ -1833,20 +2067,31 @@ impl CplView {
         scale: f32,
         pal: &Palette,
     ) -> i32 {
-        y = self.draw_page_header(surf, text, icons, "Allowed Apps", x, y, w, clip, scale, pal);
+        y = self.draw_page_header(
+            surf,
+            text,
+            icons,
+            i18n::tr("Allowed Apps"),
+            x,
+            y,
+            w,
+            clip,
+            scale,
+            pal,
+        );
 
         // Subtitle + Unlock / Editing state pill
         let cs_lbl = if self.editing {
-            "Editing Unlocked"
+            i18n::tr("Editing Unlocked")
         } else {
-            "Unlock Changes"
+            i18n::tr("Unlock Changes")
         };
         let cs_w = button_width(text, cs_lbl, !self.editing, scale);
         let cs_h = px(30, scale);
         let sub_w = (w - cs_w - px(14, scale)).max(80);
         let sub_h = draw_wrapped_clipped(
             surf, text, x, y + px(2, scale), sub_w, clip,
-            "Choose which apps and network ports can accept incoming connections on Private or Public networks.",
+            i18n::tr("Choose which apps and network ports can accept incoming connections on Private or Public networks."),
             12.0, scale, FontRole::UiRegular, pal.cp_dim, false,
         );
         let cs_r = UiRect::new(x + w - cs_w, y, cs_w, cs_h);
@@ -1863,6 +2108,7 @@ impl CplView {
                 11.5,
                 true,
                 scale,
+                pal.corner_style.is_rounded(),
             );
         } else {
             let cs_en = gate.is_none();
@@ -1877,7 +2123,7 @@ impl CplView {
         y += sub_h.max(cs_h) + px(6, scale);
 
         // Risks link
-        let risks_txt = "What are the risks of allowing an app through the firewall?";
+        let risks_txt = i18n::tr("What are the risks of allowing an app through the firewall?");
         let rw = text.measure_width(risks_txt, 11.5, scale, FontRole::UiRegular);
         let rh = measure_wrapped_height(text, risks_txt, w, 11.5, scale, FontRole::UiRegular);
         let rr = UiRect::new(x, y, rw.min(w), rh);
@@ -1893,7 +2139,7 @@ impl CplView {
 
         // Top Search & Filter Toolbar (10 lpx search input + filter pills + "+ Allow App" pill)
         let bar_h = px(32, scale);
-        let add_lbl = "+ Allow App";
+        let add_lbl = i18n::tr("+ Allow App");
         let add_w = button_width(text, add_lbl, false, scale);
         let add_r = UiRect::new(x + w - add_w, y, add_w, bar_h);
         let add_hov = self.editing && add_r.intersect(clip).contains(self.hover_x, self.hover_y);
@@ -1904,7 +2150,7 @@ impl CplView {
             self.push_hit(add_r, clip, CplHit::AllowAnother, CplCursor::Pointer);
         }
 
-        let search_w = ((w - add_w - px(16, scale)) * 46 / 100).clamp(px(160, scale), px(280, scale));
+        let search_w = ((w - add_w - px(16, scale)) * 44 / 100).clamp(px(140, scale), px(250, scale));
         let search_r = UiRect::new(x, y, search_w, bar_h);
         let clear_r = draw_search_box_clipped(
             surf,
@@ -1913,7 +2159,7 @@ impl CplView {
             search_r,
             clip,
             &self.apps_search,
-            "Filter apps or ports...",
+            i18n::tr("Filter apps or ports..."),
             self.apps_search_focused,
             self.hover_x,
             self.hover_y,
@@ -1929,11 +2175,16 @@ impl CplView {
         let mut fx = search_r.right() + px(10, scale);
         let chip_h = px(28, scale);
         let chip_y = y + (bar_h - chip_h) / 2;
+        let pub_lbl = if i18n::current_locale() == "en" {
+            "Public"
+        } else {
+            i18n::tr("Public Network")
+        };
         let filters = [
-            (AppsFilter::All, "All"),
-            (AppsFilter::Allowed, "Allowed"),
-            (AppsFilter::Private, "Private"),
-            (AppsFilter::Public, "Public"),
+            (AppsFilter::All, i18n::tr("All")),
+            (AppsFilter::Allowed, i18n::tr("Allowed")),
+            (AppsFilter::Private, i18n::tr("Private")),
+            (AppsFilter::Public, pub_lbl),
         ];
         for (filt, flbl) in filters {
             let cw = text.measure_width(flbl, 11.5, scale, FontRole::UiBold) + px(20, scale);
@@ -1950,19 +2201,38 @@ impl CplView {
             } else {
                 (pal.tok.card2, Some(pal.tok.border), pal.tok.muted)
             };
-            draw_badge_pill_clipped(surf, text, fr, clip, flbl, bg, bcol, fg, 11.5, active, scale);
+            draw_badge_pill_clipped(
+                surf,
+                text,
+                fr,
+                clip,
+                flbl,
+                bg,
+                bcol,
+                fg,
+                11.5,
+                active,
+                scale,
+                pal.corner_style.is_rounded(),
+            );
             self.push_hit(fr, clip, CplHit::AppsFilterChip(filt), CplCursor::Pointer);
             fx += cw + px(6, scale);
         }
         y += bar_h + px(12, scale);
 
-        // Allowed Apps Table — strictly computed with `TableGeom`
+        // Allowed Apps Card-Wrapped Table — strictly computed with `TableGeom`
         let line_t = px(1, scale).max(1);
         let hdr_h = px(30, scale);
         let row_h = px(34, scale);
-        let table_h = hdr_h + 9 * row_h + 3 * line_t;
+        let card_pad_v = px(6, scale);
+        let card_pad_h = px(2, scale);
+        let table_h = hdr_h + 9 * row_h + 2 * line_t;
+        let card_h = table_h + card_pad_v * 2;
+        let card_r = UiRect::new(x, y, w, card_h);
+        draw_card_clipped(surf, card_r, clip, scale, &pal.tok);
+
         let sb_w = px(14, scale);
-        let table_r = UiRect::new(x, y, w, table_h);
+        let table_r = UiRect::new(x + card_pad_h, y + card_pad_v, (w - card_pad_h * 2).max(20), table_h);
 
         let q_low = self.apps_search.trim().to_lowercase();
         let rows: Vec<AllowedAppRow> = allowed_apps(state)
@@ -1983,10 +2253,10 @@ impl CplView {
             .collect();
 
         let total_h = (rows.len() as i32) * row_h;
-        let prelim_body_h = (table_h - hdr_h - 3 * line_t).max(0);
+        let prelim_body_h = (table_h - hdr_h - line_t).max(0);
         let has_vscroll = total_h > prelim_body_h;
         let vscroll_w = if has_vscroll { sb_w } else { 0 };
-        let geom = TableGeom::compute(table_r, hdr_h, line_t, line_t, vscroll_w, 0);
+        let geom = TableGeom::compute(table_r, hdr_h, 0, line_t, vscroll_w, 0);
         self.apps_table_rect = geom.outer.intersect(clip);
         self.apps_table_geom = geom;
         self.apps_content_h = total_h;
@@ -1997,11 +2267,30 @@ impl CplView {
 
         fill_rect_clipped(surf, geom.inner, clip, pal.tok.card);
 
-        let col_pub_w = px(82, scale).min(geom.body.w / 4);
-        let col_priv_w = px(82, scale).min(geom.body.w / 4);
-        let col_name_w = (geom.body.w - col_priv_w - col_pub_w).max(0);
+        let hdr_app = i18n::tr("App or Feature");
+        let hdr_act = i18n::tr("Action");
+        let hdr_priv = i18n::tr("Private");
+        let hdr_pub = pub_lbl;
+        let act_allow = i18n::tr("Allow");
+        let act_deny = i18n::tr("Deny");
+        let col_pub_w = px(74, scale)
+            .max(text.measure_width(hdr_pub, 11.5, scale, FontRole::UiBold) + px(16, scale))
+            .min(geom.body.w / 4);
+        let col_priv_w = px(74, scale)
+            .max(text.measure_width(hdr_priv, 11.5, scale, FontRole::UiBold) + px(16, scale))
+            .min(geom.body.w / 4);
+        let col_act_w = px(82, scale)
+            .max(
+                text.measure_width(hdr_act, 11.5, scale, FontRole::UiBold)
+                    .max(text.measure_width(act_allow, 10.5, scale, FontRole::UiBold))
+                    .max(text.measure_width(act_deny, 10.5, scale, FontRole::UiBold))
+                    + px(22, scale),
+            )
+            .min(geom.body.w / 4);
+        let col_name_w = (geom.body.w - col_act_w - col_priv_w - col_pub_w).max(0);
         let col0_x = geom.body.x;
-        let col1_x = col0_x + col_name_w;
+        let col_act_x = col0_x + col_name_w;
+        let col1_x = col_act_x + col_act_w;
         let col2_x = col1_x + col_priv_w;
 
         // Column headers
@@ -2018,9 +2307,13 @@ impl CplView {
             surf, text, col0_x + pad_cell, geom.header.y, geom.header.h,
             (col_name_w - pad_cell * 2).max(0),
             UiRect::new(col0_x, geom.header.y, col_name_w, geom.header.h).intersect(hdr_clip),
-            "App or Feature", 11.5, scale, FontRole::UiBold, pal.tok.muted,
+            hdr_app, 11.5, scale, FontRole::UiBold, pal.tok.muted,
         );
-        for (cx_col, cw_col, clbl) in [(col1_x, col_priv_w, "Private"), (col2_x, col_pub_w, "Public")] {
+        for (cx_col, cw_col, clbl) in [
+            (col_act_x, col_act_w, hdr_act),
+            (col1_x, col_priv_w, hdr_priv),
+            (col2_x, col_pub_w, hdr_pub),
+        ] {
             let tw = text.measure_width(clbl, 11.5, scale, FontRole::UiBold);
             draw_text_elided_cy_clipped(
                 surf, text, cx_col + ((cw_col - tw) / 2).max(4), geom.header.y, geom.header.h,
@@ -2038,14 +2331,14 @@ impl CplView {
             draw_text_elided_cy_clipped(
                 surf, text, col0_x + pad_cell, geom.body.y + px(8, scale), row_h,
                 (geom.body.w - pad_cell * 2).max(0), body_clip,
-                "Rules require the NFUA Firewall service.",
+                i18n::tr("Rules require the NFUA Firewall service."),
                 12.0, scale, FontRole::UiRegular, pal.tok.muted,
             );
         } else if rows.is_empty() {
             draw_text_elided_cy_clipped(
                 surf, text, col0_x + pad_cell, geom.body.y + px(8, scale), row_h,
                 (geom.body.w - pad_cell * 2).max(0), body_clip,
-                "No matching apps or features.",
+                i18n::tr("No matching apps or features."),
                 12.0, scale, FontRole::UiRegular, pal.tok.muted,
             );
         }
@@ -2076,7 +2369,7 @@ impl CplView {
                     surf,
                     row_r,
                     body_clip,
-                    mix_rgb(pal.tok.card, pal.tok.card2, 0.35),
+                    mix_rgb(pal.tok.card, pal.tok.card2, 0.45),
                 );
             }
             fill_rect_clipped(
@@ -2107,17 +2400,18 @@ impl CplView {
                 .as_ref()
                 .map(|p| (text.measure_width(p, 10.5, scale, FontRole::Mono) + px(14, scale)).min(col_name_w / 3))
                 .unwrap_or(0);
-            let name_avail = (col1_x - name_tx - pad_cell - if port_pill_w > 0 { port_pill_w + px(8, scale) } else { 0 }).max(24);
+            let name_avail = (col_act_x - name_tx - pad_cell - if port_pill_w > 0 { port_pill_w + px(8, scale) } else { 0 }).max(24);
+            let name_disp = i18n::tr_dyn(&a.name);
             draw_text_elided_cy_clipped(
                 surf, text, name_tx, ry, row_h, name_avail, name_cell_clip,
-                &a.name, 12.5, scale,
+                &name_disp, 12.5, scale,
                 if sel { FontRole::UiBold } else { FontRole::UiRegular },
                 pal.tok.text,
             );
             if let Some(pstr) = port_badge {
                 if port_pill_w > px(24, scale) {
                     let ph = px(20, scale);
-                    let pr = UiRect::new(col1_x - pad_cell - port_pill_w, ry + (row_h - ph) / 2, port_pill_w, ph);
+                    let pr = UiRect::new(col_act_x - pad_cell - port_pill_w, ry + (row_h - ph) / 2, port_pill_w, ph);
                     draw_badge_pill_clipped(
                         surf,
                         text,
@@ -2130,11 +2424,43 @@ impl CplView {
                         10.5,
                         false,
                         scale,
+                        pal.corner_style.is_rounded(),
                     );
                 }
             }
 
             let (pv, pb) = self.edits.get(&a.key).copied().unwrap_or((a.private, a.public));
+            let is_allowed = pv || pb;
+            let (act_lbl, act_col) = if is_allowed {
+                (act_allow, pal.tok.success)
+            } else {
+                (act_deny, pal.tok.danger)
+            };
+            let act_clip = UiRect::new(col_act_x, ry, col_act_w, row_h).intersect(body_clip);
+            let act_bw = (text.measure_width(act_lbl, 10.5, scale, FontRole::UiBold) + px(16, scale))
+                .min((col_act_w - px(8, scale)).max(24));
+            let act_bh = px(20, scale);
+            let act_br = UiRect::new(
+                col_act_x + (col_act_w - act_bw) / 2,
+                ry + (row_h - act_bh) / 2,
+                act_bw,
+                act_bh,
+            );
+            draw_badge_pill_clipped(
+                surf,
+                text,
+                act_br,
+                act_clip,
+                act_lbl,
+                mix_rgb(pal.tok.card, act_col, if pal.is_light { 0.14 } else { 0.22 }),
+                Some(mix_rgb(pal.tok.border, act_col, 0.55)),
+                act_col,
+                10.5,
+                true,
+                scale,
+                pal.corner_style.is_rounded(),
+            );
+
             let priv_clip = UiRect::new(col1_x, ry, col_priv_w, row_h).intersect(body_clip);
             let pub_clip = UiRect::new(col2_x, ry, col_pub_w, row_h).intersect(body_clip);
             let cb1_x = col1_x + (col_priv_w - cb_sz) / 2;
@@ -2176,25 +2502,27 @@ impl CplView {
                 surf, geom.vscroll, clip, total_h, geom.body.h, self.apps_scroll_y, hov, pal,
             );
         }
-        stroke_rect_clipped(surf, geom.outer, line_t, clip, pal.border);
 
-        y += table_h + px(14, scale);
+        y += card_h + px(14, scale);
 
         // Bottom Action Strip: Left (Details, Remove) | Right (Cancel, Save Changes)
+        let det_lbl = i18n::tr("Details...");
+        let rem_lbl = i18n::tr("Remove");
+        let cancel_lbl = i18n::tr("Cancel");
         let btn_h = px(30, scale);
-        let det_w = button_width(text, "Details...", false, scale);
-        let rem_w = button_width(text, "Remove", false, scale);
+        let det_w = button_width(text, det_lbl, false, scale);
+        let rem_w = button_width(text, rem_lbl, false, scale);
         let det_r = UiRect::new(x, y, det_w, btn_h);
         let rem_r = UiRect::new(det_r.right() + px(8, scale), y, rem_w, btn_h);
         let has_sel = self.selected_app_key.is_some();
 
         draw_button_clipped(
-            surf, text, icons, det_r, clip, "Details...", None, has_sel,
+            surf, text, icons, det_r, clip, det_lbl, None, has_sel,
             has_sel && det_r.intersect(clip).contains(self.hover_x, self.hover_y),
             false, scale, pal,
         );
         draw_danger_button_clipped(
-            surf, text, icons, rem_r, clip, "Remove", None, self.editing && has_sel,
+            surf, text, icons, rem_r, clip, rem_lbl, None, self.editing && has_sel,
             self.editing && has_sel && rem_r.intersect(clip).contains(self.hover_x, self.hover_y),
             scale, pal,
         );
@@ -2205,8 +2533,12 @@ impl CplView {
             self.push_hit(rem_r, clip, CplHit::AppRemove, CplCursor::Pointer);
         }
 
-        let cancel_w = button_width(text, "Cancel", false, scale);
-        let ok_lbl = if self.edits.is_empty() { "Done" } else { "Save Changes" };
+        let cancel_w = button_width(text, cancel_lbl, false, scale);
+        let ok_lbl = if self.edits.is_empty() {
+            i18n::tr("Done")
+        } else {
+            i18n::tr("Save Changes")
+        };
         let ok_w = button_width(text, ok_lbl, false, scale);
         let cancel_r = UiRect::new(x + w - cancel_w, y, cancel_w, btn_h);
         let ok_r = UiRect::new(cancel_r.x - px(8, scale) - ok_w, y, ok_w, btn_h);
@@ -2215,7 +2547,7 @@ impl CplView {
             ok_r.intersect(clip).contains(self.hover_x, self.hover_y), true, scale, pal,
         );
         draw_button_clipped(
-            surf, text, icons, cancel_r, clip, "Cancel", None, true,
+            surf, text, icons, cancel_r, clip, cancel_lbl, None, true,
             cancel_r.intersect(clip).contains(self.hover_x, self.hover_y), false, scale, pal,
         );
         self.push_hit(ok_r, clip, CplHit::AppsOk, CplCursor::Pointer);
@@ -2247,10 +2579,21 @@ impl CplView {
             notify_public: true,
         });
 
-        y = self.draw_page_header(surf, text, icons, "Policies & Alerts", x, y, w, clip, scale, pal);
+        y = self.draw_page_header(
+            surf,
+            text,
+            icons,
+            i18n::tr("Policies & Alerts"),
+            x,
+            y,
+            w,
+            clip,
+            scale,
+            pal,
+        );
         let sh = draw_wrapped_clipped(
             surf, text, x, y, w, clip,
-            "Configure firewall enforcement, strict incoming blocking, and blocked-app notifications for each network type.",
+            i18n::tr("Configure firewall enforcement, strict incoming blocking, and blocked-app notifications for each network type."),
             12.0, scale, FontRole::UiRegular, pal.cp_dim, false,
         );
         y += sh + px(12, scale);
@@ -2261,9 +2604,14 @@ impl CplView {
         let ic_sz = px(22, scale);
         let ctl_sz = px(16, scale);
         let pad = px(16, scale);
+        let pub_settings_title = if i18n::current_locale() == "en" {
+            "Public Network Settings"
+        } else {
+            i18n::tr("Public Network")
+        };
         for &(prof, title) in &[
-            ("private", "Private Network Settings"),
-            ("public", "Public Network Settings"),
+            ("private", i18n::tr("Private Network Settings")),
+            ("public", pub_settings_title),
         ] {
             let blk = if prof == "private" { draft.block_private } else { draft.block_public };
             let ntf = if prof == "private" { draft.notify_private } else { draft.notify_public };
@@ -2277,12 +2625,13 @@ impl CplView {
             let c_txt_w = (x + w - pad - c_txt_x).max(60);
             let min_row_h = px(22, scale);
 
-            let on_h = measure_wrapped_height(text, "Turn on NFUA Firewall", r_txt_w, 12.5, scale, FontRole::UiBold).max(ic_sz);
-            let blk_txt = "Block all incoming connections, including apps in the allowed list";
+            let on_txt = i18n::tr("Turn on NFUA Firewall");
+            let on_h = measure_wrapped_height(text, on_txt, r_txt_w, 12.5, scale, FontRole::UiBold).max(ic_sz);
+            let blk_txt = i18n::tr("Block all incoming connections, including apps in the allowed list");
             let blk_h = measure_wrapped_height(text, blk_txt, c_txt_w, 12.0, scale, FontRole::UiRegular).max(min_row_h);
-            let ntf_txt = "Notify me when NFUA Firewall blocks a new app";
+            let ntf_txt = i18n::tr("Notify me when NFUA Firewall blocks a new app");
             let ntf_h = measure_wrapped_height(text, ntf_txt, c_txt_w, 12.0, scale, FontRole::UiRegular).max(min_row_h);
-            let off_txt = "Turn off NFUA Firewall (manual mode)";
+            let off_txt = i18n::tr("Turn off NFUA Firewall (manual mode)");
             let off_h = measure_wrapped_height(text, off_txt, r_txt_w, 12.5, scale, FontRole::UiRegular).max(ic_sz);
 
             let card_h = pad + px(22, scale) + px(10, scale) + on_h + px(8, scale) + blk_h + px(6, scale) + ntf_h + px(10, scale) + off_h + pad;
@@ -2303,7 +2652,7 @@ impl CplView {
                 draw_radio_clipped(surf, rx, cy + (ic_sz - ctl_sz) / 2, ctl_sz, clip, draft.on, true, pal);
                 draw_wrapped_clipped(
                     surf, text, r_txt_x, cy + px(2, scale), r_txt_w, clip,
-                    "Turn on NFUA Firewall", 12.5, scale, FontRole::UiBold, pal.tok.text, false,
+                    on_txt, 12.5, scale, FontRole::UiBold, pal.tok.text, false,
                 );
                 self.push_hit(r_on_r, clip, CplHit::OnOffRadio(true), CplCursor::Pointer);
                 cy += on_h + px(8, scale);
@@ -2348,23 +2697,25 @@ impl CplView {
 
         let dim_h = draw_wrapped_clipped(
             surf, text, x, y, w, clip,
-            "UFW uses one global switch across network profiles: turning the firewall on or off here applies to both profiles. Notification preferences are saved locally.",
+            i18n::tr("UFW uses one global switch across network profiles: turning the firewall on or off here applies to both profiles. Notification preferences are saved locally."),
             11.5, scale, FontRole::UiRegular, pal.cp_dim, false,
         );
         y += dim_h + px(16, scale);
 
         let btn_h = px(30, scale);
-        let cancel_w = button_width(text, "Cancel", false, scale);
-        let ok_w = button_width(text, "Save Changes", true, scale);
+        let cancel_lbl = i18n::tr("Cancel");
+        let ok_lbl = i18n::tr("Save Changes");
+        let cancel_w = button_width(text, cancel_lbl, false, scale);
+        let ok_w = button_width(text, ok_lbl, true, scale);
         let cancel_r = UiRect::new(x + w - cancel_w, y, cancel_w, btn_h);
         let ok_r = UiRect::new(cancel_r.x - px(8, scale) - ok_w, y, ok_w, btn_h);
         let ok_en = gate.is_none();
         draw_button_clipped(
-            surf, text, icons, ok_r, clip, "Save Changes", Some("shield_uac"), ok_en,
+            surf, text, icons, ok_r, clip, ok_lbl, Some("shield_uac"), ok_en,
             ok_en && ok_r.intersect(clip).contains(self.hover_x, self.hover_y), true, scale, pal,
         );
         draw_button_clipped(
-            surf, text, icons, cancel_r, clip, "Cancel", None, true,
+            surf, text, icons, cancel_r, clip, cancel_lbl, None, true,
             cancel_r.intersect(clip).contains(self.hover_x, self.hover_y), false, scale, pal,
         );
         if ok_en {
@@ -2389,7 +2740,18 @@ impl CplView {
         scale: f32,
         pal: &Palette,
     ) -> i32 {
-        y = self.draw_page_header(surf, text, icons, "Restore Default Settings", x, y, w, clip, scale, pal);
+        y = self.draw_page_header(
+            surf,
+            text,
+            icons,
+            i18n::tr("Restore Default Settings"),
+            x,
+            y,
+            w,
+            clip,
+            scale,
+            pal,
+        );
 
         let dummy = FirewallState::default();
         y = self.draw_note_box(surf, text, icons, &dummy, gate, read_error, x, y, w, clip, scale, pal);
@@ -2398,10 +2760,19 @@ impl CplView {
         let ic_sz = px(28, scale);
         let tx = x + pad + ic_sz + px(14, scale);
         let tw = (w - (tx - x) - pad).max(80);
-        let t1 = "Restoring defaults removes all custom NFUA Firewall rules across every network profile. Some apps may stop accepting incoming connections until re-allowed.";
-        let t2 = format!(
-            "This runs ufw reset: an export of your current rules is saved first in {STATE_DIR}/backups, default policies return to /etc/default/ufw (block inbound, allow outbound), and the firewall is turned OFF."
-        );
+        let t1 = i18n::tr("Restoring defaults removes all custom NFUA Firewall rules across every network profile. Some apps may stop accepting incoming connections until re-allowed.");
+        let t2 = if i18n::current_locale() == "en" {
+            format!(
+                "This runs ufw reset: an export of your current rules is saved first in {STATE_DIR}/backups, default policies return to /etc/default/ufw (block inbound, allow outbound), and the firewall is turned OFF."
+            )
+        } else {
+            format!(
+                "ufw reset -> {STATE_DIR}/backups, /etc/default/ufw ({}, {}), {}",
+                i18n::tr("Block inbound"),
+                i18n::tr("Allow outbound"),
+                i18n::tr("Firewall Off")
+            )
+        };
         let h1 = measure_wrapped_height(text, t1, tw, 12.5, scale, FontRole::UiBold);
         let h2 = measure_wrapped_height(text, &t2, tw, 12.0, scale, FontRole::UiRegular);
         let card_h = pad + h1 + px(10, scale) + h2 + pad;
@@ -2428,17 +2799,19 @@ impl CplView {
         y += card_h + px(18, scale);
 
         let btn_h = px(30, scale);
-        let cancel_w = button_width(text, "Cancel", false, scale);
-        let res_w = button_width(text, "Restore Defaults", true, scale);
+        let cancel_lbl = i18n::tr("Cancel");
+        let res_lbl = i18n::tr("Restore Defaults");
+        let cancel_w = button_width(text, cancel_lbl, false, scale);
+        let res_w = button_width(text, res_lbl, true, scale);
         let cancel_r = UiRect::new(x + w - cancel_w, y, cancel_w, btn_h);
         let res_r = UiRect::new(cancel_r.x - px(8, scale) - res_w, y, res_w, btn_h);
         let en = gate.is_none();
         draw_danger_button_clipped(
-            surf, text, icons, res_r, clip, "Restore Defaults", Some("shield_uac"), en,
+            surf, text, icons, res_r, clip, res_lbl, Some("shield_uac"), en,
             en && res_r.intersect(clip).contains(self.hover_x, self.hover_y), scale, pal,
         );
         draw_button_clipped(
-            surf, text, icons, cancel_r, clip, "Cancel", None, true,
+            surf, text, icons, cancel_r, clip, cancel_lbl, None, true,
             cancel_r.intersect(clip).contains(self.hover_x, self.hover_y), false, scale, pal,
         );
         if en {
@@ -2465,7 +2838,7 @@ impl CplView {
         pal: &Palette,
     ) -> i32 {
         y = self.draw_page_header(
-            surf, text, icons, "Logs & Network Activity", x, y, w, clip, scale, pal,
+            surf, text, icons, i18n::tr("Logs & Network Activity"), x, y, w, clip, scale, pal,
         );
 
         // Elevated Summary Card (networks + firewall/logging state)
@@ -2473,8 +2846,17 @@ impl CplView {
         let mut net_lines: Vec<String> = Vec::new();
         for n in &state.networks {
             let info = net_info.get(&n.name);
-            let cat = if n.category == "private" { "Private" } else { "Public" };
-            let mut line = format!("{}: {}, {} network", n.name, n.state, cat);
+            let cat = if n.category == "private" {
+                i18n::tr("Private Network")
+            } else {
+                i18n::tr("Public Network")
+            };
+            let mut line = if i18n::current_locale() == "en" {
+                let short_cat = if n.category == "private" { "Private" } else { "Public" };
+                format!("{}: {}, {} network", n.name, n.state, short_cat)
+            } else {
+                format!("{}: {}, {cat}", n.name, n.state)
+            };
             if let Some(i) = info {
                 if !i.networks.is_empty() {
                     line.push_str("  \u{00b7}  ");
@@ -2487,13 +2869,27 @@ impl CplView {
             }
             net_lines.push(line);
         }
-        let summary = format!(
-            "Firewall: {}  \u{00b7}  Logging: {}  \u{00b7}  Inbound: {}  \u{00b7}  Outbound: {}  (read-only diagnostic view)",
-            if state.enabled { "Active" } else { "Off" },
-            state.logging,
-            state.defaults.incoming,
-            state.defaults.outgoing
-        );
+        let summary = if i18n::current_locale() == "en" {
+            format!(
+                "Firewall: {}  \u{00b7}  Logging: {}  \u{00b7}  Inbound: {}  \u{00b7}  Outbound: {}  (read-only diagnostic view)",
+                if state.enabled { "Active" } else { "Off" },
+                state.logging,
+                state.defaults.incoming,
+                state.defaults.outgoing
+            )
+        } else {
+            format!(
+                "{}: {}  \u{00b7}  {}: {}  \u{00b7}  {}: {}  \u{00b7}  {}: {}",
+                i18n::tr("Firewall"),
+                if state.enabled { i18n::tr("Active") } else { i18n::tr("Off") },
+                i18n::tr("Kernel Log Level"),
+                state.logging,
+                i18n::tr("Inbound"),
+                state.defaults.incoming,
+                i18n::tr("Outbound"),
+                state.defaults.outgoing
+            )
+        };
         let tw = (w - pad * 2).max(80);
         let mut card_inner_h = measure_wrapped_height(text, &summary, tw, 11.5, scale, FontRole::UiRegular);
         for nl in &net_lines {
@@ -2526,7 +2922,7 @@ impl CplView {
         let table_r = UiRect::new(x, y, w, table_h);
 
         let mut vs = verdicts(state, socks);
-        vs.sort_by(|a, b| (a.scope == "loopback", a.port).cmp(&(b.scope == "loopback", b.port)));
+        vs.sort_by_key(|a| (a.scope == "loopback", a.port));
 
         let total_h = (vs.len() as i32) * row_h;
         let prelim_body_h = (table_h - hdr_h - 3 * line_t).max(0);
@@ -2545,14 +2941,14 @@ impl CplView {
 
         let cols_w = compute_listen_col_widths(self.listen_col_widths, geom.body.w, scale);
         let hdr_labels = [
-            "Program",
-            "Protocol",
-            "Port",
-            "Address",
+            i18n::tr("Program"),
+            i18n::tr("Protocol"),
+            i18n::tr("Port"),
+            i18n::tr("Address"),
             if state.enabled {
-                "Firewall Now"
+                i18n::tr("Firewall Now")
             } else {
-                "When Turned On"
+                i18n::tr("When Turned On")
             },
         ];
 
@@ -2639,12 +3035,14 @@ impl CplView {
                 "allow_off"
             };
             let proc_name = if v.process.is_empty() {
-                "(system / other user)"
+                i18n::tr("(system / other user)")
             } else {
                 v.process.as_str()
             };
-            let v_cap = capitalize_first(&v.verdict);
-            let v_text = format!("{v_cap}: {}", v.why);
+            let verdict_ui = i18n::tr_dyn(&v.verdict);
+            let why_ui = i18n::tr_dyn(&v.why);
+            let v_cap = capitalize_first(&verdict_ui);
+            let v_text = format!("{v_cap}: {why_ui}");
             let port_s = v.port.to_string();
             let proto_s = v.proto.to_ascii_uppercase();
             let vals = [
@@ -2747,7 +3145,7 @@ fn draw_segmented_block_allow<S: PixelTarget>(
     if vis.is_empty() {
         return;
     }
-    let rad = rect.h / 2;
+    let rad = pal.pill_radius(rect.w, rect.h, scale);
     let bw = px(1, scale).max(1);
     fill_rounded_rect_clipped(surf, rect, rad, clip, pal.tok.card2);
     stroke_rounded_rect_clipped(surf, rect, rad, bw, clip, pal.tok.border);
@@ -2775,24 +3173,54 @@ fn draw_segmented_block_allow<S: PixelTarget>(
         (None, pal.tok.muted)
     };
 
+    let seg_rad = pal.pill_radius(half_w, inner_h, scale);
     if let Some(bg) = lb_bg {
-        fill_rounded_rect_clipped(surf, left_r, inner_h / 2, clip, bg);
+        fill_rounded_rect_clipped(surf, left_r, seg_rad, clip, bg);
     }
     if let Some(bg) = rb_bg {
-        fill_rounded_rect_clipped(surf, right_r, inner_h / 2, clip, bg);
+        fill_rounded_rect_clipped(surf, right_r, seg_rad, clip, bg);
     }
-    let tw1 = text.measure_width("Block", 11.0, scale, FontRole::UiBold);
+    let blk_lbl = i18n::tr("Block");
+    let alw_lbl = i18n::tr("Allow");
+    let tw1 = text.measure_width(blk_lbl, 11.0, scale, FontRole::UiBold);
     draw_text_centered_y_clipped(
         surf, text, left_r.x + ((left_r.w - tw1) / 2).max(2), left_r.y, left_r.h,
-        left_r.intersect(clip), "Block", 11.0, scale,
+        left_r.intersect(clip), blk_lbl, 11.0, scale,
         if block_active { FontRole::UiBold } else { FontRole::UiRegular }, lb_fg,
     );
-    let tw2 = text.measure_width("Allow", 11.0, scale, FontRole::UiBold);
+    let tw2 = text.measure_width(alw_lbl, 11.0, scale, FontRole::UiBold);
     draw_text_centered_y_clipped(
         surf, text, right_r.x + ((right_r.w - tw2) / 2).max(2), right_r.y, right_r.h,
-        right_r.intersect(clip), "Allow", 11.0, scale,
+        right_r.intersect(clip), alw_lbl, 11.0, scale,
         if allow_active { FontRole::UiBold } else { FontRole::UiRegular }, rb_fg,
     );
+}
+
+pub(crate) fn tr_profile_ui(s: &str) -> Cow<'_, str> {
+    if i18n::current_locale() == "en" {
+        return Cow::Borrowed(s);
+    }
+    match s {
+        "All" => Cow::Borrowed(i18n::tr("All")),
+        "Private" => Cow::Borrowed(i18n::tr("Private")),
+        "Public" => Cow::Borrowed(i18n::tr("Public Network")),
+        _ => {
+            if s.contains("Private") || s.contains("Public") {
+                Cow::Owned(
+                    s.split(", ")
+                        .map(|part| match part {
+                            "Private" => i18n::tr("Private"),
+                            "Public" => i18n::tr("Public Network"),
+                            other => other,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            } else {
+                i18n::tr_dyn(s)
+            }
+        }
+    }
 }
 
 /// Compute 5 physical column widths for the Listening table whose sum is ALWAYS `<= body_w`
@@ -2844,6 +3272,7 @@ fn capitalize_first(s: &str) -> String {
 /// so a Ukrainian query matches whatever case the user typed.
 pub(crate) fn app_matches_query(a: &AllowedAppRow, q_low: &str) -> bool {
     a.name.to_lowercase().contains(q_low)
+        || i18n::tr_dyn(&a.name).to_lowercase().contains(q_low)
         || a.ports.to_lowercase().contains(q_low)
         || a.description.to_lowercase().contains(q_low)
 }

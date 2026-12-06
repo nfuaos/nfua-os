@@ -7,8 +7,8 @@ use crate::draw::{self, RectF};
 use crate::kb_view::KeyboardCanvas;
 use crate::model::NAME;
 use crate::readers::CollectResult;
-use crate::xkb::Keymap;
-use crate::{gate, look, readers, store};
+use crate::xkb::{Keymap, XkbGroupReader};
+use crate::{gate, layouts, look, readers, store};
 use nfua_common_rs::ipc::{self, InstanceLock, LineServer};
 use nfua_common_rs::shm_surface::{self, ShmSurface};
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -308,10 +308,15 @@ pub fn run_overlay() -> i32 {
 
     let result = readers::collect();
     let cfg = settings();
-    let pal = look::palette_for(look::wanted(None));
+    let pal = look::effective_palette(None, None);
     let mut canvas = KeyboardCanvas::new();
     canvas.see_through = compositor;
     canvas.sync_keys(&result);
+    let group_reader = XkbGroupReader::new(&conn);
+    let max_group = result.spec.layouts().len().saturating_sub(1);
+    if let Some(gr) = group_reader.and_then(|r| r.current_group(&conn)) {
+        canvas.group = gr.min(max_group);
+    }
     let Some(mut text) = TextEngine::new(None) else {
         eprintln!("nfua-keybinder: FreeType text engine unavailable");
         let _ = conn.destroy_window(win);
@@ -365,13 +370,29 @@ pub fn run_overlay() -> i32 {
         } else {
             "release to close"
         };
-        let header = format!(
-            "{}  ·  {}: {}  ·  {}",
-            NAME.to_uppercase(),
-            layer_text(layer),
-            n_active,
-            hint
-        );
+        let layouts = result.spec.layouts();
+        let cur_badge = layouts
+            .get(canvas.group)
+            .map(|c| layouts::layout_badge(c))
+            .unwrap_or_else(|| "US".into());
+        let header = if layouts.len() > 1 {
+            format!(
+                "{}  ·  {}  ·  {}: {}  ·  {}",
+                NAME.to_uppercase(),
+                cur_badge,
+                layer_text(layer),
+                n_active,
+                hint
+            )
+        } else {
+            format!(
+                "{}  ·  {}: {}  ·  {}",
+                NAME.to_uppercase(),
+                layer_text(layer),
+                n_active,
+                hint
+            )
+        };
         let mut lpx = (hr_h * 0.5 / scale).max(10.0);
         while lpx > 9.0 {
             let tw = text.measure_width(&header, lpx, scale, FontRole::UiBold) as f32;
@@ -491,8 +512,13 @@ pub fn run_overlay() -> i32 {
         ticks = ticks.wrapping_add(1);
         let held = held_keycodes(&conn);
         let next_layer = layer_of(&held, result.keymap.as_ref());
-        if next_layer != cur_layer {
+        let next_group = group_reader
+            .and_then(|r| r.current_group(&conn))
+            .map(|g| g.min(max_group))
+            .unwrap_or(canvas.group);
+        if next_layer != cur_layer || next_group != canvas.group {
             cur_layer = next_layer;
+            canvas.group = next_group;
             render(&mut surf, &mut canvas, &mut text, &cur_layer, pal);
             if let Ok(mut g) = status_json.lock() {
                 g["layer"] = json!(layer_text(&cur_layer));
@@ -510,7 +536,7 @@ pub fn run_overlay() -> i32 {
             ended_why = "idle".into();
             break;
         }
-        if ticks % GUARD_EVERY == 0 {
+        if ticks.is_multiple_of(GUARD_EVERY) {
             if let Some(why) = guard_reason_conn(&conn, screen_num) {
                 ended_why = format!("guard: {why}");
                 break;

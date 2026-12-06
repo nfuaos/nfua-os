@@ -5,7 +5,11 @@
 
 use nfua_common_rs::cli::{KeySpec, KeyTable};
 use nfua_common_rs::config;
+use nfua_common_rs::i18n;
+use nfua_common_rs::modern_ui::{ModernPaletteId, ModernTokens};
 use nfua_common_rs::paths::{self, XdgKind};
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
+use nfua_common_rs::themes_gallery;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -310,6 +314,15 @@ pub fn distro_defaults(exe_path: Option<&Path>, picture: Option<&Path>) -> Map<S
 /// Normalize a power-profiles-daemon / Power Options plan name.
 pub fn normalize_power_plan(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "max"
+        | "max-performance"
+        | "max_performance"
+        | "maximum"
+        | "maximum-performance"
+        | "maximum_performance"
+        | "ultimate"
+        | "ultimate-performance"
+        | "ultimate_performance" => Some("max-performance"),
         "performance" | "high-performance" | "high_performance" => Some("performance"),
         "power-saver" | "power_saver" | "saver" | "powersaver" => Some("power-saver"),
         "balanced" => Some("balanced"),
@@ -321,6 +334,7 @@ pub fn normalize_power_plan(raw: &str) -> Option<&'static str> {
 /// `(display_off, sleep_after, display_off_battery, sleep_after_battery)` in minutes (`0` = Never).
 fn plan_timeout_defaults(plan: &str) -> (i64, i64, i64, i64) {
     match plan {
+        "max-performance" => (0, 0, 0, 0),
         "performance" => (0, 0, 30, 60),
         "power-saver" => (5, 15, 3, 10),
         _ => (10, 30, 5, 15),
@@ -391,13 +405,12 @@ pub fn is_on_battery_in(sys_power_supply: &Path) -> bool {
                     any_external_online = true;
                 }
             }
-            "usb" => {
+            "usb"
                 if fs::read_to_string(p.join("online"))
                     .map(|s| s.trim() == "1")
-                    .unwrap_or(false)
-                {
-                    any_external_online = true;
-                }
+                    .unwrap_or(false) =>
+            {
+                any_external_online = true;
             }
             _ => {}
         }
@@ -926,7 +939,7 @@ pub fn current_user_name() -> String {
             }
         }
     }
-    env::var("USER").unwrap_or_else(|_| "User".to_string())
+    env::var("USER").unwrap_or_else(|_| i18n::tr("User").to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1053,4 +1066,176 @@ pub fn file_signature(path: &Path) -> Option<(i64, i64, u64)> {
     let md = fs::metadata(path).ok()?;
     use std::os::unix::fs::MetadataExt;
     Some((md.mtime(), md.mtime_nsec(), md.len()))
+}
+
+pub type Rgb = (u8, u8, u8);
+
+/// Check whether `lockscreen/config.json` explicitly configures `"background"`.
+pub fn user_config_sets_background(cfg_path: &Path) -> bool {
+    config::read(cfg_path).contains_key("background")
+}
+
+/// Resolve the distro crimson-chevron static wallpaper if the asset file exists on disk.
+#[cfg(test)]
+pub fn resolve_fallback_picture_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    let cand = themes_gallery::resolve_static_wallpaper_path_in("nfua-crimson-chevron-4k", dirs);
+    let p = PathBuf::from(cand);
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Resolve the bundled `nfua-crimson-chevron-4k` wallpaper across standard & env-configured dirs.
+pub fn resolve_fallback_picture() -> Option<PathBuf> {
+    let resolved = themes_gallery::resolve_static_wallpaper_path("nfua-crimson-chevron-4k");
+    let p = PathBuf::from(resolved);
+    if p.is_file() {
+        return Some(p);
+    }
+    let distro = PathBuf::from(DISTRO_PICTURE);
+    if distro.is_file() {
+        return Some(distro);
+    }
+    None
+}
+
+/// Resolved NFUA 5.0 shell theme tokens for the Lock Screen UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockTheme {
+    pub is_light: bool,
+    pub rounded: bool,
+    pub accent: Rgb,
+    pub accent_ink: Rgb,
+    pub canvas: Rgb,
+    pub card: Rgb,
+    pub card2: Rgb,
+    pub hover: Rgb,
+    pub border: Rgb,
+    pub border_strong: Rgb,
+    pub text: Rgb,
+    pub muted: Rgb,
+    pub active_preset: Option<String>,
+}
+
+impl Default for LockTheme {
+    fn default() -> Self {
+        let tok = ModernTokens::for_palette(ModernPaletteId::TitaniumNeon, false, theme::DEFAULT_ACCENT);
+        Self {
+            is_light: false,
+            rounded: false,
+            accent: tok.accent,
+            accent_ink: tok.accent_ink,
+            canvas: tok.canvas,
+            card: tok.card,
+            card2: tok.card2,
+            hover: tok.hover,
+            border: tok.border,
+            border_strong: tok.border_strong,
+            text: tok.text,
+            muted: tok.muted,
+            active_preset: None,
+        }
+    }
+}
+
+impl LockTheme {
+    /// Load active `shell/theme.json` honoring environment overrides (`NFUA_SHELL_*`).
+    pub fn load() -> Self {
+        let mode_pin = env::var("NFUA_SHELL_THEME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|pin| {
+                let (_, s) = match pin.split_once(':') {
+                    Some((a, s)) => (a, s),
+                    None => (pin.as_str(), pin.as_str()),
+                };
+                ThemeMode::from_str_opt(s).unwrap_or(ThemeMode::Dark)
+            });
+        let accent_pin = env::var("NFUA_SHELL_ACCENT")
+            .ok()
+            .and_then(|v| theme::parse_hex(&v));
+        let style_pin = env::var("NFUA_SHELL_UI_STYLE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| UiStyle::from_str_opt(&v).unwrap_or(UiStyle::Classic));
+        Self::from_theme_path(
+            &theme::theme_file(),
+            style_pin,
+            accent_pin.as_deref(),
+            mode_pin,
+        )
+    }
+
+    /// Resolve `LockTheme` purely from an explicit `theme.json` path and optional pins.
+    pub fn from_theme_path(
+        path: &Path,
+        style_pin: Option<UiStyle>,
+        accent_pin: Option<&str>,
+        mode_pin: Option<ThemeMode>,
+    ) -> Self {
+        let map = config::read(path);
+        let (_, shell_mode, accent_file) = theme::read_theme_from(path);
+        let is_light = mode_pin.unwrap_or(shell_mode) == ThemeMode::Light;
+        let accent_hex = accent_pin
+            .and_then(theme::parse_hex)
+            .unwrap_or(accent_file);
+
+        let ui_style = style_pin.unwrap_or_else(|| {
+            map.get("app_ui_styles")
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("lockscreen"))
+                .and_then(Value::as_str)
+                .and_then(UiStyle::from_str_opt)
+                .or_else(|| {
+                    map.get("ui_style")
+                        .and_then(Value::as_str)
+                        .and_then(UiStyle::from_str_opt)
+                })
+                .unwrap_or(UiStyle::Classic)
+        });
+
+        let palette_id = map
+            .get("modern_palette")
+            .and_then(Value::as_str)
+            .and_then(ModernPaletteId::from_str_opt)
+            .unwrap_or(ModernPaletteId::TitaniumNeon);
+
+        let overrides = map
+            .get("modern_colors")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut tok = ModernTokens::for_palette(palette_id, is_light, &accent_hex);
+        tok.apply_overrides(&overrides);
+
+        let eff_accent = tok.accent;
+        let eff_text = tok.text;
+        let eff_muted = tok.muted;
+        let accent_ink = tok.accent_ink;
+        let active_preset = map
+            .get("active_preset")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        Self {
+            is_light,
+            rounded: ui_style.is_modern(),
+            accent: eff_accent,
+            accent_ink,
+            canvas: tok.canvas,
+            card: tok.card,
+            card2: tok.card2,
+            hover: tok.hover,
+            border: tok.border,
+            border_strong: tok.border_strong,
+            text: eff_text,
+            muted: eff_muted,
+            active_preset,
+        }
+    }
 }

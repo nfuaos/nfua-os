@@ -13,7 +13,7 @@
 //!   strictly refused inside automation, test harnesses, or unit tests.
 
 use crate::{dbus_ops, gate, removable};
-use nfua_common_rs::paths;
+use nfua_common_rs::{i18n, paths};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -310,13 +310,8 @@ fn is_phone_interface(iface_dir: &Path) -> bool {
 
     // Vendor interface string containing MTP, ADB, or PTP (case-insensitive)
     let iface_str = read_trimmed(&iface_dir.join("interface")).to_ascii_lowercase();
-    if !iface_str.is_empty()
+    !iface_str.is_empty()
         && (iface_str.contains("mtp") || iface_str.contains("adb") || iface_str.contains("ptp"))
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Scan `<root>/sys/bus/usb/devices/*` for connected MTP / PTP / Android / Apple mobile devices.
@@ -640,11 +635,14 @@ pub fn dispatch_toast(toast: &HotplugToast) -> bool {
     if !may_notify_live() {
         return false;
     }
+    let app_name = i18n::tr_dyn(toast.app_name);
+    let title = i18n::tr_dyn(&toast.title);
+    let body = i18n::tr_dyn(&toast.body);
     if dbus_ops::send_notification_with_icon(
-        toast.app_name,
+        app_name.as_ref(),
         toast.icon,
-        &toast.title,
-        &toast.body,
+        title.as_ref(),
+        body.as_ref(),
     ) > 0
     {
         return true;
@@ -652,11 +650,12 @@ pub fn dispatch_toast(toast: &HotplugToast) -> bool {
     let mut cmd = Command::new("notify-send");
     cmd.args([
         "-a",
-        toast.app_name,
+        app_name.as_ref(),
         "-i",
         toast.icon,
-        &toast.title,
-        &toast.body,
+        "--",
+        title.as_ref(),
+        body.as_ref(),
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::null())

@@ -1,8 +1,12 @@
 //! Pixel-perfect 1:1 NFUA File Explorer MIT-SHM renderer and hit-testing layout.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use nfua_common_rs::filmstrip;
+use nfua_common_rs::i18n::{self, MsgKey};
+use nfua_common_rs::paths;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -44,6 +48,92 @@ pub struct HitRect {
 impl HitRect {
     pub fn contains(&self, px: i32, py: i32) -> bool {
         px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+/// Resolve a sidebar special-section label (`"qa"`, `"recent"`, `"pc"`, `"net"`, `"trash"`)
+/// for an explicit BCP-47 `lang` tag, preserving `"My PC"` / `"Quick access"` / `"Recycle Bin"`
+/// in English (`"en"`) for full compatibility with existing tests.
+pub fn sidebar_special_label_for(lang: &str, kind: &str) -> &'static str {
+    let resolved = i18n::resolve_locale(lang).code;
+    if resolved == "en" {
+        return match kind {
+            "qa" => "Quick access",
+            "recent" => "Recent files",
+            "pc" => "My PC",
+            "net" => "Network",
+            "trash" => "Recycle Bin",
+            _ => "",
+        };
+    }
+    match kind {
+        "qa" => i18n::t_for(resolved, MsgKey::Home),
+        "recent" => i18n::t_for(resolved, MsgKey::Recent),
+        "pc" => i18n::t_for(resolved, MsgKey::ThisComputer),
+        "net" => i18n::t_for(resolved, MsgKey::Network),
+        "trash" => i18n::t_for(resolved, MsgKey::Trash),
+        _ => "",
+    }
+}
+
+/// Active-locale wrapper around [`sidebar_special_label_for`].
+pub fn sidebar_special_label(kind: &str) -> &'static str {
+    sidebar_special_label_for(&i18n::active_locale(), kind)
+}
+
+/// Resolve the display label for a pinned sidebar directory for an explicit `lang` tag
+/// and explicit `home` directory, translating standard folders (`Home`, `Desktop`,
+/// `Documents`, `Downloads`, `Pictures`, `Music`, `Videos`) via [`i18n::t_for`].
+pub fn sidebar_pin_label_for(lang: &str, path: &Path, home: &Path) -> String {
+    if path == home {
+        return i18n::t_for(lang, MsgKey::Home).to_string();
+    }
+    if path == home.join("Desktop") {
+        return i18n::t_for(lang, MsgKey::Desktop).to_string();
+    }
+    if path == home.join("Documents") {
+        return i18n::t_for(lang, MsgKey::Documents).to_string();
+    }
+    if path == home.join("Downloads") {
+        return i18n::t_for(lang, MsgKey::Downloads).to_string();
+    }
+    if path == home.join("Pictures") {
+        return i18n::t_for(lang, MsgKey::Pictures).to_string();
+    }
+    if path == home.join("Music") {
+        return i18n::t_for(lang, MsgKey::Music).to_string();
+    }
+    if path == home.join("Videos") {
+        return i18n::t_for(lang, MsgKey::Videos).to_string();
+    }
+    let resolved = i18n::resolve_locale(lang).code;
+    let fallback = if resolved == "en" {
+        "Folder"
+    } else {
+        i18n::tr_locale(resolved, "Folder")
+    };
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Active-locale wrapper around [`sidebar_pin_label_for`] using the user's home dir.
+pub fn sidebar_pin_label(path: &Path) -> String {
+    sidebar_pin_label_for(&i18n::active_locale(), path, &paths::home_dir())
+}
+
+pub fn menubar_tab_display(tname: &str) -> &str {
+    if i18n::active_locale() == "en" {
+        return tname;
+    }
+    match tname {
+        "File" => i18n::tr("File"),
+        "Home" => i18n::tr("Home"),
+        "Computer" => i18n::tr("Computer"),
+        "Share" => i18n::tr("Share"),
+        "View" => i18n::tr("View"),
+        _ => tname,
     }
 }
 
@@ -130,15 +220,15 @@ impl Location {
 
     pub fn title(&self) -> String {
         match self {
-            Self::ThisPc => "My PC".into(),
-            Self::QuickAccess => "Quick access".into(),
-            Self::Recent => "Recent files".into(),
-            Self::Network => "Network".into(),
+            Self::ThisPc => sidebar_special_label("pc").into(),
+            Self::QuickAccess => sidebar_special_label("qa").into(),
+            Self::Recent => sidebar_special_label("recent").into(),
+            Self::Network => sidebar_special_label("net").into(),
             Self::NetworkHost(h) => crate::netdisc::friendly_host(h),
-            Self::Trash => "Recycle Bin".into(),
+            Self::Trash => sidebar_special_label("trash").into(),
             Self::Dir(p) => {
                 if p == Path::new("/") {
-                    "Local Disk (C:)".into()
+                    format!("{} (C:)", i18n::tr("Local Disk"))
                 } else {
                     p.file_name()
                         .and_then(|s| s.to_str())
@@ -147,14 +237,24 @@ impl Location {
                 }
             }
             Self::Search { scope, query } => {
+                let pc_lbl = sidebar_special_label("pc");
                 let where_lbl = scope
                     .as_ref()
                     .and_then(|p| p.file_name().and_then(|s| s.to_str()))
-                    .unwrap_or("My PC");
-                if query.trim().is_empty() {
-                    format!("Search Results in {where_lbl}")
+                    .unwrap_or(pc_lbl);
+                if i18n::active_locale() == "en" {
+                    if query.trim().is_empty() {
+                        format!("Search Results in {where_lbl}")
+                    } else {
+                        format!("Search Results in {where_lbl}: {}", query.trim())
+                    }
                 } else {
-                    format!("Search Results in {where_lbl}: {}", query.trim())
+                    let sr = i18n::tr("Search Results");
+                    if query.trim().is_empty() {
+                        format!("{sr} ({where_lbl})")
+                    } else {
+                        format!("{sr} ({where_lbl}): {}", query.trim())
+                    }
                 }
             }
             Self::Archive { archive_path, inner_dir } => {
@@ -178,7 +278,7 @@ impl Location {
     pub fn title_with_drives(&self, local: &[DriveInfo], net: &[DriveInfo]) -> String {
         if let Self::Dir(p) = self {
             if let Some(d) = fs_ops::drive_at(p, local, net) {
-                return d.name.clone();
+                return d.display_name();
             }
         }
         self.title()
@@ -529,31 +629,31 @@ impl ExplorerTab {
     }
 
     /// What an empty content area says.
-    pub fn empty_message(&self, search_loading: bool) -> &str {
+    pub fn empty_message(&self, search_loading: bool) -> Cow<'_, str> {
         if let Some(e) = &self.load_error {
-            e
+            Cow::Borrowed(e.as_str())
         } else if self.archive_loading {
-            "Opening the archive..."
+            Cow::Borrowed(i18n::tr("Opening the archive..."))
         } else if search_loading && self.loc.is_search() {
-            "Searching..."
+            Cow::Borrowed(i18n::tr("Searching..."))
         } else if self.loc.is_search() || !self.filter.is_empty() || !self.quick_filter.is_empty() {
-            "No items match your search."
+            Cow::Borrowed(i18n::tr("No items match your search."))
         } else if self.loc == Location::Recent {
-            "No recent files yet."
+            Cow::Borrowed(i18n::tr("No recent files yet."))
         } else if self.loc == Location::Network {
             if crate::netdisc::is_scanning() {
-                "Scanning network..."
+                Cow::Borrowed(i18n::tr("Scanning network..."))
             } else {
-                "No network locations found."
+                Cow::Borrowed(i18n::tr("No network locations found."))
             }
         } else if let Location::NetworkHost(h) = &self.loc {
             if crate::netdisc::cached_shares(h).scanning {
-                "Looking for shared folders..."
+                Cow::Borrowed(i18n::tr("Looking for shared folders..."))
             } else {
-                "No shared folders found."
+                Cow::Borrowed(i18n::tr("No shared folders found."))
             }
         } else {
-            "This folder is empty."
+            Cow::Borrowed(i18n::tr("This folder is empty."))
         }
     }
 
@@ -1261,6 +1361,7 @@ pub struct RenderState<'a> {
     pub secondary_tab: Option<&'a ExplorerTab>,
     pub active_pane: usize,
     pub ntfs_banner: Option<&'a crate::panels_ui::NtfsBannerInfo>,
+    pub quick_look: Option<&'a crate::quicklook::QuickLookState>,
 }
 
 #[derive(Default)]
@@ -1286,6 +1387,9 @@ pub struct LayoutOutput {
     /// Filename-label rect per visible item `(idx, x, y, w, h)`: the only place a slow second
     /// click may start inline rename (never the icon / thumbnail body or the empty tile area).
     pub label_rects: Vec<(usize, i32, i32, i32, i32)>,
+    /// Details-view file-drag rects `(idx, x, y, w, h)` covering `[icon_x .. filename_end + pad]`
+    /// clamped inside the `Name` column. Empty in non-Details views.
+    pub details_drag_rects: Vec<(usize, i32, i32, i32, i32)>,
     pub pane2_item_rects: Vec<(usize, i32, i32, i32, i32)>,
     pub max_scroll: i32,
     pub pane2_max_scroll: i32,
@@ -1294,6 +1398,12 @@ pub struct LayoutOutput {
     pub pane2_visible_cols: i32,
     pub pane2_visible_rows: i32,
     pub title_h_px: i32,
+    /// Height of the frameless caption drag zone (title bar + menu tab row); 0 with a native frame.
+    pub caption_h_px: i32,
+    pub quicklook_rect: Option<(i32, i32, i32, i32)>,
+    pub quicklook_sb: Option<VScrollbar>,
+    pub quicklook_max_scroll: usize,
+    pub quicklook_page_rows: usize,
 }
 
 const FONT_LOGICAL_PX: f32 = 12.0; // 9pt @ 96 DPI -> 24px @ 200% HiDPI
@@ -1565,25 +1675,25 @@ pub fn build_breadcrumbs(
     net_drives: &[DriveInfo],
 ) -> Vec<(String, Location)> {
     match loc {
-        Location::ThisPc => vec![("My PC".into(), Location::ThisPc)],
-        Location::QuickAccess => vec![("Quick access".into(), Location::QuickAccess)],
-        Location::Recent => vec![("Recent files".into(), Location::Recent)],
-        Location::Network => vec![("Network".into(), Location::Network)],
+        Location::ThisPc => vec![(sidebar_special_label("pc").into(), Location::ThisPc)],
+        Location::QuickAccess => vec![(sidebar_special_label("qa").into(), Location::QuickAccess)],
+        Location::Recent => vec![(sidebar_special_label("recent").into(), Location::Recent)],
+        Location::Network => vec![(sidebar_special_label("net").into(), Location::Network)],
         Location::NetworkHost(h) => vec![
-            ("Network".into(), Location::Network),
+            (sidebar_special_label("net").into(), Location::Network),
             (crate::netdisc::friendly_host(h), Location::NetworkHost(h.clone())),
         ],
-        Location::Trash => vec![("Recycle Bin".into(), Location::Trash)],
+        Location::Trash => vec![(sidebar_special_label("trash").into(), Location::Trash)],
         Location::Dir(path) => {
             let norm = fs_ops::normalize_path(path);
-            let mut crumbs = vec![("My PC".into(), Location::ThisPc)];
+            let mut crumbs = vec![(sidebar_special_label("pc").into(), Location::ThisPc)];
             if let Some(drv) = fs_ops::drive_for(&norm, local_drives, net_drives) {
                 let mp = drv
                     .mount_point
                     .as_deref()
                     .map(fs_ops::normalize_path)
                     .unwrap_or_else(|| PathBuf::from("/"));
-                crumbs.push((drv.name.clone(), Location::Dir(mp.clone())));
+                crumbs.push((drv.display_name(), Location::Dir(mp.clone())));
                 if let Ok(rel) = norm.strip_prefix(&mp) {
                     let mut cur = mp;
                     for comp in rel.components() {
@@ -1610,12 +1720,12 @@ pub fn build_breadcrumbs(
             let mut crumbs = if let Some(dir) = scope {
                 build_breadcrumbs(&Location::Dir(dir.clone()), local_drives, net_drives)
             } else {
-                vec![("My PC".into(), Location::ThisPc)]
+                vec![(sidebar_special_label("pc").into(), Location::ThisPc)]
             };
             let lbl = if query.trim().is_empty() {
-                "Search Results".to_string()
+                i18n::tr("Search Results").to_owned()
             } else {
-                format!("Search: {}", query.trim())
+                format!("{}: {}", i18n::tr("Search"), query.trim())
             };
             crumbs.push((lbl, loc.clone()));
             crumbs
@@ -1842,9 +1952,10 @@ fn render_explorer_frame(
     };
     let mut mx = ix;
     for &tname in menu_tabs {
-        let lbl_w = text.measure_width(tname, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        let disp = menubar_tab_display(tname);
+        let lbl_w = text.measure_width(disp.as_ref(), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
         let tw = if tname == "File" {
-            sp(55, scale)
+            sp(55, scale).max(lbl_w + sp(20, scale))
         } else {
             lbl_w + sp(23, scale)
         };
@@ -1860,7 +1971,7 @@ fn render_explorer_frame(
             surf.fill_rect(mx, y, tw, tab_h, pal.tab_hover);
         }
         let tcol = if tname == "File" { theme::contrast_ink(pal.file) } else { pal.text };
-        draw_vcentered(surf, text, tname, mx + (tw - lbl_w) / 2, y, tab_h, mx + tw, scale, tcol);
+        draw_vcentered(surf, text, disp, mx + (tw - lbl_w) / 2, y, tab_h, mx + tw, scale, tcol);
         out.hits.push(HitRect { id, x: mx, y, w: tw, h: tab_h });
         out.menubar_rects.push((tname.to_string(), mx, y, tw, tab_h));
         mx += tw;
@@ -1878,6 +1989,8 @@ fn render_explorer_frame(
     draw_help_h(surf, help_x + (help_w - h_sz) / 2, y + (tab_h - h_sz) / 2, h_sz, help_col);
     out.hits.push(HitRect { id: "tab:?".into(), x: help_x, y, w: help_w, h: tab_h });
     y += tab_h;
+    // Empty space of the title bar and the menu tab row is window caption (drag / double-click).
+    out.caption_h_px = if st.native_frame { 0 } else { y };
 
     // ------------------------------------------------------------------
     // 3. Chrome / Address / Search Row (37px logical)
@@ -2092,7 +2205,7 @@ fn render_explorer_frame(
     out.hits.push(HitRect { id: "search:box".into(), x: search_x, y: box_y, w: search_w, h: box_h });
     if tab.filter.is_empty() {
         let search_txt_max = (search_w - sp(28, scale)).max(0);
-        let ph = format!("Search {}", tab.loc.title_with_drives(st.local_drives, st.net_drives));
+        let ph = format!("{} {}", i18n::t(MsgKey::Search), tab.loc.title_with_drives(st.local_drives, st.net_drives));
         let ph_e = text.elide_right(&ph, search_txt_max, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
         draw_vcentered(surf, text, &ph_e, search_x + sp(7, scale), box_y, box_h, search_x + search_w - sp(22, scale), scale, pal.disabled);
         if st.search_focused {
@@ -2201,29 +2314,29 @@ fn render_explorer_frame(
             cy_off += row_h;
         };
 
-        push_row("navitem:qa".into(), "Quick access".into(), "quick_access".into(), 0, tab.loc == Location::QuickAccess, false, 0);
+        push_row("navitem:qa".into(), sidebar_special_label("qa").into(), "quick_access".into(), 0, tab.loc == Location::QuickAccess, false, 0);
         if st.qa_expanded {
             for (i, p) in st.pins.iter().enumerate() {
                 if !p.is_dir() {
                     continue;
                 }
-                let lbl = p.file_name().and_then(|s| s.to_str()).unwrap_or("Folder").to_string();
+                let lbl = sidebar_pin_label(p);
                 let ic = fs_ops::qa_icon_name(p).to_string();
                 let is_cur = tab.loc == Location::Dir(p.clone());
                 push_row(format!("navpin:{i}"), lbl, ic, 1, is_cur, true, 0);
             }
         }
-        push_row("navitem:recent".into(), "Recent files".into(), "qa_recent".into(), 0, tab.loc == Location::Recent, false, 0);
-        push_row("navitem:pc".into(), "My PC".into(), "this_pc".into(), 0, tab.loc == Location::ThisPc, false, sep_gap);
+        push_row("navitem:recent".into(), sidebar_special_label("recent").into(), "qa_recent".into(), 0, tab.loc == Location::Recent, false, 0);
+        push_row("navitem:pc".into(), sidebar_special_label("pc").into(), "this_pc".into(), 0, tab.loc == Location::ThisPc, false, sep_gap);
         if st.pc_expanded {
             for (i, d) in st.local_drives.iter().chain(st.net_drives.iter()).enumerate() {
                 let is_cur = d.mount_point.as_ref().map(|mp| tab.loc == Location::Dir(mp.clone())).unwrap_or(false);
-                push_row(format!("navdrv:{i}"), d.name.clone(), d.icon_name().into(), 1, is_cur, false, 0);
+                push_row(format!("navdrv:{i}"), d.display_name(), d.icon_name().into(), 1, is_cur, false, 0);
             }
         }
-        push_row("navitem:net".into(), "Network".into(), "network".into(), 0, tab.loc == Location::Network, false, 0);
+        push_row("navitem:net".into(), sidebar_special_label("net").into(), "network".into(), 0, tab.loc == Location::Network, false, 0);
         let tr_icon = if fs_ops::trash_is_nonempty() { "trash_full" } else { "trash_empty" };
-        push_row("navitem:trash".into(), "Recycle Bin".into(), tr_icon.into(), 0, tab.loc == Location::Trash, false, 0);
+        push_row("navitem:trash".into(), sidebar_special_label("trash").into(), tr_icon.into(), 0, tab.loc == Location::Trash, false, 0);
 
         let total_nav_h = cy_off + bot_pad;
         out.nav_max_scroll = (total_nav_h - body_h).max(0);
@@ -2392,8 +2505,9 @@ fn render_explorer_frame(
         let qf_h = sp(28, scale);
         surf.fill_rect(content_x, pane_y, content_w, qf_h, pal.chrome);
         surf.fill_rect(content_x, pane_y + qf_h - thick1, content_w, thick1, pal.chrome_line);
+        let filter_lbl = i18n::tr("Filter:");
         let lbl_x = content_x + sp(10, scale);
-        let lbl_w = draw_vcentered(surf, text, "Filter:", lbl_x, pane_y, qf_h, content_x + content_w, scale, pal.dim);
+        let lbl_w = draw_vcentered(surf, text, filter_lbl, lbl_x, pane_y, qf_h, content_x + content_w, scale, pal.dim);
         let fx = lbl_x + lbl_w + sp(8, scale);
         let close_w = sp(24, scale);
         let fw = (content_w - (fx - content_x) - close_w - sp(12, scale)).max(sp(80, scale));
@@ -2406,8 +2520,9 @@ fn render_explorer_frame(
             surf.fill_rect(fx, fy, fw, fh, pal.nav);
             surf.stroke_rect(fx, fy, fw, fh, thick1, pal.field_focus);
         }
+        let qph = i18n::tr("Type to filter current folder (Esc to close)");
         let qdisp = if st.quick_filter.is_empty() {
-            "Type to filter current folder (Esc to close)"
+            qph
         } else {
             st.quick_filter
         };
@@ -2464,7 +2579,9 @@ fn render_explorer_frame(
         surf.fill_rect(content_x, pane_y + ban_h - thick1, main_content_w, thick1, ban_border);
 
         let close_w = sp(24, scale);
-        let dm_w = sp(154, scale);
+        let dm_lbl = i18n::tr("Open Disk Management");
+        let dtw = text.measure_width(dm_lbl.as_ref(), 11.0, scale, FontRole::UiRegular);
+        let dm_w = sp(154, scale).max(dtw + sp(16, scale));
         let close_x = content_x + main_content_w - close_w - sp(4, scale);
         let dm_x = close_x - dm_w - sp(6, scale);
         let dm_y = pane_y + sp(4, scale);
@@ -2476,8 +2593,7 @@ fn render_explorer_frame(
 
         surf.fill_rect(dm_x, dm_y, dm_w, dm_h, if st.hover_id == Some("ntfs:diskmgmt") { pal.button_hover } else { pal.button });
         surf.stroke_rect(dm_x, dm_y, dm_w, dm_h, thick1, ban_border);
-        let dtw = text.measure_width("Open Disk Management", 11.0, scale, FontRole::UiRegular);
-        draw_vcentered(surf, text, "Open Disk Management", dm_x + (dm_w - dtw) / 2, dm_y, dm_h, dm_x + dm_w - 2, scale, pal.text);
+        draw_vcentered(surf, text, dm_lbl, dm_x + (dm_w - dtw) / 2, dm_y, dm_h, dm_x + dm_w - 2, scale, pal.text);
         out.hits.push(HitRect { id: "ntfs:diskmgmt".into(), x: dm_x, y: dm_y, w: dm_w, h: dm_h });
 
         if st.hover_id == Some("ntfs:dismiss") {
@@ -2611,7 +2727,11 @@ fn render_explorer_frame(
     // Type-ahead floating prefix badge (bottom-right of content pane)
     if let Some(ta) = st.type_ahead_badge {
         if !ta.is_empty() {
-            let label = format!("Jump: {ta}");
+            let label = if i18n::active_locale() == "en" {
+                format!("Jump: {ta}")
+            } else {
+                format!("{}: {ta}", i18n::tr("Search"))
+            };
             let tw = text.measure_width(&label, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
             let bw = tw + sp(16, scale);
             let bh = sp(24, scale);
@@ -2625,11 +2745,11 @@ fn render_explorer_frame(
 
     // Rubber-band selection rectangle overlay
     if let Some((rx, ry, rw, rh)) = st.rubber_band {
-        if rw > 2 && rh > 2 {
+        if rw > 2 || rh > 2 {
             let x0 = rx.max(content_x);
             let y0 = ry.max(pane_y);
-            let x1 = (rx + rw).min(content_x + content_w);
-            let y1 = (ry + rh).min(pane_y + pane_h);
+            let x1 = (rx + rw.max(thick1)).min(content_x + main_content_w);
+            let y1 = (ry + rh.max(thick1)).min(pane_y + pane_h);
             if x1 > x0 && y1 > y0 {
                 surf.blend_rect(x0, y0, x1 - x0, y1 - y0, pal.accent, 55);
                 surf.stroke_rect(x0, y0, x1 - x0, y1 - y0, thick1, pal.accent);
@@ -2766,6 +2886,20 @@ fn render_explorer_frame(
         out.hits.push(HitRect { id: "status:large".into(), x: large_x, y: sy, w: btn_w, h: status_h });
     }
 
+    if let Some(ql) = st.quick_look {
+        crate::quicklook::render_quick_look_overlay(
+            surf,
+            text,
+            icons,
+            pal,
+            scale,
+            ql,
+            st.hover_id,
+            (ix, m, iw, (h - m * 2).max(1)),
+            &mut out,
+        );
+    }
+
     out
 }
 
@@ -2809,7 +2943,7 @@ fn render_this_pc(
         let gid = format!("pcgroup:{gname}");
         let h_cy = cy + sp(15, scale);
         draw_chevron(surf, rx + sp(14, scale), h_cy, if collapsed { 'r' } else { 'd' }, sp(3, scale), thick1, pal.group_chevron);
-        let htxt = format!("{gname} ({})", drives.len());
+        let htxt = format!("{} ({})", i18n::tr(gname), drives.len());
         let hcol = if st.hover_id == Some(gid.as_str()) { pal.group_hover } else { pal.text };
         let htw = draw_vcentered(surf, text, &htxt, rx + sp(25, scale), cy + sp(3, scale), sp(24, scale), rx + rw - sp(8, scale), scale, hcol);
         let line_x = rx + sp(25, scale) + htw + sp(8, scale);
@@ -2846,7 +2980,8 @@ fn render_this_pc(
             }
             let label_x = tx + sp(56, scale);
             let max_lw = sp(190, scale);
-            let dname = text.elide_right(&d.name, max_lw, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            let ddisp = d.display_name();
+            let dname = text.elide_right(&ddisp, max_lw, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
             draw_vcentered(surf, text, &dname, label_x, ty + sp(1, scale), sp(18, scale), label_x + max_lw, scale, pal.text);
 
             if let (Some(tot), Some(free)) = (d.total_bytes, d.free_bytes) {
@@ -2863,7 +2998,11 @@ fn render_this_pc(
                         let fcol = if d.is_almost_full() { pal.bar_full } else { pal.bar };
                         surf.fill_rect(bar_x + thick1, bar_y + thick1, fill_w, bar_h - thick1 * 2, fcol);
                     }
-                    let sub = format!("{} free of {}", fs_ops::fmt_size(free), fs_ops::fmt_size(tot));
+                    let sub = if i18n::active_locale() == "en" {
+                        format!("{} free of {}", fs_ops::fmt_size(free), fs_ops::fmt_size(tot))
+                    } else {
+                        format!("{} {} / {}", i18n::tr("Free space:"), fs_ops::fmt_size(free), fs_ops::fmt_size(tot))
+                    };
                     draw_vcentered(surf, text, &sub, label_x, ty + sp(35, scale), sp(17, scale), label_x + max_lw, scale, pal.dim);
                 }
             } else if d.locked {
@@ -2873,7 +3012,8 @@ fn render_this_pc(
                 draw_vcentered(surf, text, &s1e, label_x, ty + sp(18, scale), sp(17, scale), label_x + max_lw, scale, pal.dim);
                 draw_vcentered(surf, text, &s2e, label_x, ty + sp(35, scale), sp(17, scale), label_x + max_lw, scale, pal.note);
             } else if d.kind == "disconnected" {
-                draw_vcentered(surf, text, "Disconnected", label_x, ty + sp(18, scale), sp(17, scale), label_x + max_lw, scale, pal.dim);
+                let disc_lbl = i18n::tr("Disconnected");
+                draw_vcentered(surf, text, disc_lbl, label_x, ty + sp(18, scale), sp(17, scale), label_x + max_lw, scale, pal.dim);
             }
 
             out.hits.push(HitRect { id: did, x: tx, y: ty, w: tile_w, h: tile_h });
@@ -2898,7 +3038,8 @@ fn render_quick_access_page(
     surf.fill_rect(rx, ry, rw, rh, pal.bg);
     let thick1 = sp(1, scale).max(1);
 
-    let hw = draw_vcentered(surf, text, "Frequent folders", rx + sp(20, scale), ry + sp(6, scale), sp(24, scale), rx + rw, scale, pal.text);
+    let freq_lbl = i18n::tr("Frequent folders");
+    let hw = draw_vcentered(surf, text, freq_lbl, rx + sp(20, scale), ry + sp(6, scale), sp(24, scale), rx + rw, scale, pal.text);
     surf.fill_rect(rx + sp(28, scale) + hw, ry + sp(18, scale), (rw - sp(44, scale) - hw).max(0), thick1, pal.group_line);
 
     let tile_w = sp(220, scale);
@@ -2920,8 +3061,8 @@ fn render_quick_access_page(
         if let Some(pix) = icons.load(fs_ops::qa_icon_name(p), px48) {
             surf.blit_icon(tx + sp(4, scale), ty + sp(3, scale), &pix);
         }
-        let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("Folder");
-        draw_vcentered(surf, text, nm, tx + sp(58, scale), ty + sp(6, scale), sp(20, scale), tx + tile_w - sp(6, scale), scale, pal.text);
+        let nm = sidebar_pin_label(p);
+        draw_vcentered(surf, text, &nm, tx + sp(58, scale), ty + sp(6, scale), sp(20, scale), tx + tile_w - sp(6, scale), scale, pal.text);
         let par = p.parent().map(|x| x.display().to_string()).unwrap_or_default();
         let par_e = text.elide_right(&par, tile_w - sp(64, scale), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
         draw_vcentered(surf, text, &par_e, tx + sp(58, scale), ty + sp(26, scale), sp(18, scale), tx + tile_w - sp(6, scale), scale, pal.dim);
@@ -2980,19 +3121,19 @@ fn render_details_view(
     };
 
     let mut cols: Vec<(usize, &str, i32, bool)> = vec![
-        (0, "Name", c0, true),
-        (1, "Date modified", c1, true),
-        (2, "Type", c2, true),
-        (3, "Size", c3, true),
+        (0, i18n::t(MsgKey::Name), c0, true),
+        (1, i18n::t(MsgKey::DateModified), c1, true),
+        (2, i18n::tr("Type"), c2, true),
+        (3, i18n::tr("Size"), c3, true),
     ];
     if st.show_col_tags {
-        cols.push((5, "Tags", c_tags, true));
+        cols.push((5, i18n::tr("Tags"), c_tags, true));
     }
     if st.show_col_rating {
-        cols.push((6, "Rating", c_rating, true));
+        cols.push((6, i18n::tr("Rating"), c_rating, true));
     }
     if show_in_folder {
-        cols.push((4, "In folder", c4, false));
+        cols.push((4, i18n::tr("In folder"), c4, false));
     }
 
     let mut hx = rx;
@@ -3042,8 +3183,8 @@ fn render_details_view(
 
     if tab.filtered.is_empty() {
         let msg = tab.empty_message(st.search_loading);
-        let mw = text.measure_width(msg, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-        draw_vcentered(surf, text, msg, rx + (usable_w - mw) / 2, ry + head_h + sp(20, scale), sp(24, scale), rx + usable_w, scale, pal.empty_text);
+        let mw = text.measure_width(msg.as_ref(), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        draw_vcentered(surf, text, msg.as_ref(), rx + (usable_w - mw) / 2, ry + head_h + sp(20, scale), sp(24, scale), rx + usable_w, scale, pal.empty_text);
         return;
     }
 
@@ -3098,10 +3239,12 @@ fn render_details_view(
 
         let name_x = rx + sp(44, scale) + indent_px;
         let name_max_w = (c0 - sp(50, scale) - indent_px).max(sp(30, scale));
+        let name_col_right = (rx + c0).min(rx + usable_w);
+        let drag_x0 = ic_x.min(name_col_right);
         let txt_col = if is_cut { pal.disabled } else { pal.text };
         let dim_col = if is_cut { pal.disabled } else { pal.dim };
 
-        if let Some(ren) = active_rename(st, tab).filter(|r| r.idx == idx) {
+        let drag_x1 = if let Some(ren) = active_rename(st, tab).filter(|r| r.idx == idx) {
             let bw = name_max_w.max(sp(140, scale)).min((rx + usable_w - name_x).max(sp(60, scale)));
             draw_inline_rename_box(
                 surf,
@@ -3112,12 +3255,17 @@ fn render_details_view(
                 (name_x - sp(2, scale), row_y + thick1, bw, row_h - thick1 * 2),
                 out,
             );
+            (name_x + bw).min(name_col_right)
         } else {
             let disp_name = display_entry_name(e, st.show_ext);
             let n_e = text.elide_right(&disp_name, name_max_w, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
             draw_vcentered(surf, text, &n_e, name_x, row_y, row_h, rx + c0 - sp(4, scale), scale, txt_col);
             let nw = text.measure_width(&n_e, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
             out.label_rects.push((idx, name_x - sp(2, scale), row_y, nw + sp(4, scale), row_h));
+            (name_x + nw + sp(4, scale)).min(name_col_right)
+        };
+        if drag_x1 > drag_x0 {
+            out.details_drag_rects.push((idx, drag_x0, row_y, drag_x1 - drag_x0, row_h));
         }
 
         let x1 = rx + c0;
@@ -3129,7 +3277,8 @@ fn render_details_view(
 
         let x2 = x1 + c1;
         if x2 < rx + usable_w {
-            let ty_e = text.elide_right(&e.kind_label, (c2 - sp(10, scale)).max(0), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+            let kind_disp = i18n::tr_dyn(&e.kind_label);
+            let ty_e = text.elide_right(kind_disp.as_ref(), (c2 - sp(10, scale)).max(0), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
             draw_vcentered(surf, text, &ty_e, x2 + sp(6, scale), row_y, row_h, x2 + c2 - sp(4, scale), scale, dim_col);
         }
 
@@ -3248,8 +3397,8 @@ fn render_icon_view(
 
     if tab.filtered.is_empty() {
         let msg = tab.empty_message(st.search_loading);
-        let mw = text.measure_width(msg, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-        draw_vcentered(surf, text, msg, rx + (rw - mw) / 2, ry + sp(26, scale), sp(24, scale), rx + rw, scale, pal.empty_text);
+        let mw = text.measure_width(msg.as_ref(), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        draw_vcentered(surf, text, msg.as_ref(), rx + (rw - mw) / 2, ry + sp(26, scale), sp(24, scale), rx + rw, scale, pal.empty_text);
         return;
     }
 
@@ -3328,7 +3477,12 @@ fn render_icon_view(
                 icons
                     .load_folder_preview(&e.path, e.mtime, icon_px)
                     .or_else(|| icons.load(&e.icon_name, icon_px))
-            } else if (e.is_image || e.is_video || e.name_lower.ends_with(".pdf")) && icon_log >= 48 {
+            } else if e.is_video && icon_log >= 48 {
+                // Widescreen filmstrip across the whole cell (minus a hair of padding), centered
+                // over the icon area, instead of a 16:9 frame cramped into the square icon box.
+                let strip_w = filmstrip::strip_width_for_cell(bw.max(0) as u32, icon_px, scale);
+                icons.load_thumb(&e.path, strip_w).or_else(|| icons.load(&e.icon_name, icon_px))
+            } else if (e.is_image || e.name_lower.ends_with(".pdf")) && icon_log >= 48 {
                 icons.load_thumb(&e.path, icon_px).or_else(|| icons.load(&e.icon_name, icon_px))
             } else {
                 icons.load(&e.icon_name, icon_px)
@@ -3450,8 +3604,8 @@ fn render_tiles_view(
 
     if tab.filtered.is_empty() {
         let msg = tab.empty_message(st.search_loading);
-        let mw = text.measure_width(msg, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
-        draw_vcentered(surf, text, msg, rx + (rw - mw) / 2, ry + sp(26, scale), sp(24, scale), rx + rw, scale, pal.empty_text);
+        let mw = text.measure_width(msg.as_ref(), FONT_LOGICAL_PX, scale, FontRole::UiRegular);
+        draw_vcentered(surf, text, msg.as_ref(), rx + (rw - mw) / 2, ry + sp(26, scale), sp(24, scale), rx + rw, scale, pal.empty_text);
         return;
     }
 
@@ -3510,7 +3664,8 @@ fn render_tiles_view(
             let lw = text.measure_width(&lbl, FONT_LOGICAL_PX, scale, FontRole::UiRegular);
             out.label_rects.push((idx, tx - sp(2, scale), cy + sp(6, scale), lw + sp(4, scale), sp(18, scale)));
         }
-        let kind_e = text.elide_right(&e.kind_label, max_tw, 11.0, scale, FontRole::UiRegular);
+        let kind_disp = i18n::tr_dyn(&e.kind_label);
+        let kind_e = text.elide_right(kind_disp.as_ref(), max_tw, 11.0, scale, FontRole::UiRegular);
         let (asc, desc, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
         surf.draw_text(text, tx, cy + sp(24, scale) + (sp(16, scale) + asc - desc) / 2, cx + bw - sp(4, scale), &kind_e, 11.0, scale, FontRole::UiRegular, pal.dim);
         if !e.is_dir {

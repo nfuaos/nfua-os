@@ -192,23 +192,25 @@ pub fn gate(bus: &mut Bus) -> Option<String> {
     {
         return Some("Read-only mode ($NFUA_ACCOUNTS_READONLY): nothing is changed.".into());
     }
-    if bus.stand_in() {
-        return None;
-    }
-    if !A::is_real_bus(&bus.address) {
-        return Some(
-            "Only the real system bus or the tests' stand-in AccountsService can be changed."
-                .into(),
-        );
-    }
-    if in_harness() {
-        return Some("Inside a test harness only the stand-in AccountsService may be changed.".into());
-    }
-    if automation_in_tree() {
+    if automation_in_tree() && !in_harness() {
         return Some(
             "Started from an automation session: accounts are only shown here. Start User \
              Accounts from the desktop (Start menu, Control Panel, Run box netplwiz) to change \
              them."
+                .into(),
+        );
+    }
+    if in_harness() {
+        if bus.stand_in() {
+            return None;
+        }
+        return Some(
+            "Inside a test harness only the stand-in AccountsService may be changed.".into(),
+        );
+    }
+    if !A::is_real_bus(&bus.address) {
+        return Some(
+            "Only the real system bus or the tests' stand-in AccountsService can be changed."
                 .into(),
         );
     }
@@ -791,6 +793,16 @@ impl Changes {
     pub fn delete(&mut self, login: &str, files: &str) -> Result<ChangeResult, ChangeError> {
         let st = self.state()?;
         let u = self.user(&st, login)?.clone();
+        let mock_active = env::var_os("NFUA_ACCOUNTS_MOCK_JSON")
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        if !self.plan && !mock_active && A::user_has_running_processes(u.uid, st.stand_in) {
+            return Err(ChangeError::Refused(format!(
+                "{} still has running processes. Stop all processes for {} before deleting or moving files.",
+                u.display(),
+                u.display()
+            )));
+        }
         if files == "keep" {
             let v = self.check(rules::keep_files(&st, &u, st.helper))?;
             let me = st.me_name.clone().unwrap_or_default();
@@ -1099,7 +1111,7 @@ impl Changes {
             max,
             warn,
             inactive,
-            never_expires: max < 0 || max >= 99_999,
+            never_expires: !(0..99_999).contains(&max),
             cannot_change: min >= 99_999,
             must_change: last_change == 0,
         })
@@ -1547,5 +1559,12 @@ mod tests {
 
         let _ = fs::set_permissions(&sd_env, fs::Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_gate_blocks_non_harness_custom_bus_in_automation() {
+        let mut bus = Bus::new(Some("unix:path=/tmp/nonexistent-standin-accounts".into()));
+        let why = gate(&mut bus);
+        assert!(why.is_some());
     }
 }

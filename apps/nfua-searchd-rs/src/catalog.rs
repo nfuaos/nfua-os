@@ -12,7 +12,11 @@ use nfua_common_rs::paths;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::ffi::CString;
 use std::fs;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -138,8 +142,33 @@ fn unescape_desktop_val(v: &str) -> String {
     out
 }
 
+const MAX_DESKTOP_FILE_BYTES: u64 = 512 * 1024;
+
+fn read_regular_nonblock_bounded(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is valid NUL-terminated; O_NONBLOCK avoids hanging on FIFOs/pipes.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly opened valid file descriptor.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len().min(cap) as usize).min(65536));
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
 fn parse_desktop_groups(path: &Path) -> HashMap<String, HashMap<String, String>> {
-    let Ok(bytes) = fs::read(path) else {
+    let Some(bytes) = read_regular_nonblock_bounded(path, MAX_DESKTOP_FILE_BYTES) else {
         return HashMap::new();
     };
     let raw = String::from_utf8_lossy(&bytes);
@@ -228,12 +257,9 @@ fn strip_inline_field_codes(s: &str) -> String {
                     chars.next();
                     out.push('%');
                 }
-                Some(c)
-                    if matches!(
-                        c,
-                        'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' | 'k'
-                    ) =>
-                {
+                Some(
+                    'f' | 'F' | 'u' | 'U' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm' | 'k',
+                ) => {
                     chars.next();
                 }
                 _ => out.push('%'),

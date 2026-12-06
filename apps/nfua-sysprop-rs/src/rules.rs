@@ -384,7 +384,7 @@ pub fn session_source_rows(
             (k.clone(), display_value(k, v), from)
         })
         .collect();
-    rows.sort_by(|a, b| a.0.to_uppercase().cmp(&b.0.to_uppercase()));
+    rows.sort_by_key(|a| a.0.to_uppercase());
     rows
 }
 
@@ -425,7 +425,7 @@ pub fn sha256_bytes(data: &[u8]) -> String {
         0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
     msg.extend_from_slice(data);
     msg.push(0x80);
     while (msg.len() % 64) != 56 {
@@ -434,7 +434,7 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 64];
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
                 chunk[i * 4],

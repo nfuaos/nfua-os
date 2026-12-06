@@ -17,6 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::InstanceLock;
 use nfua_common_rs::lockwatch;
 use nfua_common_rs::paths;
@@ -259,6 +260,7 @@ fn live(args: &DialogArgs) -> bool {
 
 /// `--shutdown-dialog …` entry point. Returns the exit code.
 pub fn run(args: &DialogArgs) -> i32 {
+    let _ = i18n::reload_active_locale();
     // SAFETY: back to the default action; the bar's own handler only sets a flag nobody reads here.
     unsafe {
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
@@ -307,10 +309,11 @@ fn is_light(over: Option<bool>) -> bool {
 
 /// Older behaviour for a named way to end the session: one question, nothing without a click.
 fn confirm_named(act: Act, light: Option<bool>) -> Option<Act> {
+    let _ = i18n::reload_active_locale();
     let (label, question) = match act {
-        Act::Restart => ("Restart", "Restart this PC?"),
-        Act::SignOut => ("Sign out", "Sign out of this session?"),
-        _ => ("Shut down", "Shut down this PC?"),
+        Act::Restart => (i18n::tr("Restart"), i18n::tr("Restart this PC?")),
+        Act::SignOut => (i18n::tr("Sign out"), i18n::tr("Sign out of this session?")),
+        _ => (i18n::tr("Shut down"), i18n::tr("Shut down this PC?")),
     };
     let (conn, screen) = x11rb::connect(None).ok()?;
     let mut text = TextEngine::new(None)?;
@@ -319,9 +322,9 @@ fn confirm_named(act: Act, light: Option<bool>) -> Option<Act> {
     let opts = nfua_common_rs::dialogs::ConfirmOpts {
         title: label,
         heading: question,
-        body: "This closes all open programs. Save your work first.",
+        body: i18n::tr("This closes all open programs. Save your work first."),
         confirm_label: label,
-        cancel_label: "Cancel",
+        cancel_label: i18n::tr("Cancel"),
         danger: false,
     };
     nfua_common_rs::dialogs::show_confirm_dialog(&conn, screen, root, &mut text, scale, is_light(light), &opts, &mut || {})
@@ -496,9 +499,9 @@ impl View {
     /// The text of the line under the tiles: what the pointer is on, else the focused tile.
     pub fn description(&self) -> (Option<&'static str>, &'static str) {
         match self.hover {
-            Some(Hit::Cancel) => (None, CANCEL_DESC),
-            Some(Hit::Tile(i)) => (Some(TILES[i].label), TILES[i].desc),
-            None => (Some(TILES[self.focus].label), TILES[self.focus].desc),
+            Some(Hit::Cancel) => (None, i18n::tr(CANCEL_DESC)),
+            Some(Hit::Tile(i)) => (Some(i18n::tr(TILES[i].label)), i18n::tr(TILES[i].desc)),
+            None => (Some(i18n::tr(TILES[self.focus].label)), i18n::tr(TILES[self.focus].desc)),
         }
     }
 
@@ -579,9 +582,10 @@ pub fn render(surf: &mut ShmSurface, text: &mut TextEngine, scale: f32, view: &V
     surf.fill_rect(tx, mid - th / 2, tw + s(12), th, pal.key_bg);
     surf.stroke_rect(tx, mid - th / 2, tw + s(12), th, one, pal.key_bdr);
     text_at(surf, text, tx + s(6), mid, tx + tw + s(12), &view.version, tag_lpx, scale, FontRole::UiBold, pal.dim);
+    let hint = i18n::tr(HINT);
     let hint_lpx = 12.0;
-    let hw = text.measure_width(HINT, hint_lpx, scale, FontRole::UiRegular);
-    text_at(surf, text, l.w - s(PAD) - hw, mid, l.w, HINT, hint_lpx, scale, FontRole::UiRegular, pal.dim);
+    let hw = text.measure_width(hint, hint_lpx, scale, FontRole::UiRegular);
+    text_at(surf, text, l.w - s(PAD) - hw, mid, l.w, hint, hint_lpx, scale, FontRole::UiRegular, pal.dim);
     surf.fill_rect(0, s(HEADER_H), l.w, one, pal.divider);
 
     // Tiles.
@@ -600,14 +604,16 @@ pub fn render(surf: &mut ShmSurface, text: &mut TextEngine, scale: f32, view: &V
     if let (Some(t), Some(i)) = (label_text.as_deref(), view.described_tile()) {
         dx += text_at(surf, text, dx, cy, l.w - s(PAD), t, desc_lpx, scale, FontRole::UiBold, pal.tint(TILES[i].tint));
     }
-    text_at(surf, text, dx, cy, l.w - s(PAD), desc, desc_lpx, scale, FontRole::UiRegular, pal.fg);
+    let desc_el = text.elide_right(desc, (l.w - s(PAD) - dx).max(16), desc_lpx, scale, FontRole::UiRegular);
+    text_at(surf, text, dx, cy, l.w - s(PAD), &desc_el, desc_lpx, scale, FontRole::UiRegular, pal.fg);
 
     // Footer: key legend and Cancel.
     surf.fill_rect(0, s(FOOTER_Y), l.w, l.h - s(FOOTER_Y), pal.footer);
     surf.fill_rect(0, s(FOOTER_Y), l.w, one, pal.divider);
     let c = l.cancel;
     let fy = c.y + c.h / 2;
-    text_at(surf, text, s(PAD), fy, c.x - s(12), LEGEND, 11.5, scale, FontRole::UiRegular, pal.dim);
+    let legend = text.elide_right(i18n::tr(LEGEND), (c.x - s(12) - s(PAD)).max(24), 11.5, scale, FontRole::UiRegular);
+    text_at(surf, text, s(PAD), fy, c.x - s(12), &legend, 11.5, scale, FontRole::UiRegular, pal.dim);
     let hover = view.hover == Some(Hit::Cancel);
     let down = view.shows_pressed(Hit::Cancel);
     let bg = if down {
@@ -619,10 +625,11 @@ pub fn render(surf: &mut ShmSurface, text: &mut TextEngine, scale: f32, view: &V
     };
     surf.fill_rect(c.x, c.y, c.w, c.h, bg);
     surf.stroke_rect(c.x, c.y, c.w, c.h, one, if hover || down { pal.accent } else { pal.btn_bdr });
+    let cancel_lbl = i18n::tr("Cancel");
     let btn_lpx = 12.5;
-    let bw = text.measure_width("Cancel", btn_lpx, scale, FontRole::UiRegular);
+    let bw = text.measure_width(cancel_lbl, btn_lpx, scale, FontRole::UiRegular);
     let off = if down { one } else { 0 };
-    text_at(surf, text, c.x + (c.w - bw) / 2, fy + off, c.x + c.w, "Cancel", btn_lpx, scale, FontRole::UiRegular, pal.fg);
+    text_at(surf, text, c.x + (c.w - bw) / 2, fy + off, c.x + c.w, cancel_lbl, btn_lpx, scale, FontRole::UiRegular, pal.fg);
     l
 }
 
@@ -690,9 +697,11 @@ fn draw_tile(
     draw_icon(surf, tile.act, r.x + (r.w - ib) / 2, r.y + s(22) + off, ib, tint);
 
     // Label.
+    let lab_lbl = i18n::tr(tile.label);
     let lab_lpx = 13.0;
-    let lw = text.measure_width(tile.label, lab_lpx, scale, FontRole::UiBold);
-    text_at(surf, text, r.x + (r.w - lw) / 2, r.y + s(80) + off, r.x + r.w - one, tile.label, lab_lpx, scale, FontRole::UiBold, pal.fg);
+    let el_lab = text.elide_right(lab_lbl, (r.w - 2 * one).max(8), lab_lpx, scale, FontRole::UiBold);
+    let lw = text.measure_width(&el_lab, lab_lpx, scale, FontRole::UiBold);
+    text_at(surf, text, r.x + (r.w - lw) / 2, r.y + s(80) + off, r.x + r.w - one, &el_lab, lab_lpx, scale, FontRole::UiBold, pal.fg);
 }
 
 /// Clean geometric icon for `act` inside a `size` square at `(x, y)`.
@@ -703,9 +712,11 @@ fn draw_icon(surf: &mut ShmSurface, act: Act, x: i32, y: i32, size: i32, col: Rg
     let mut paint = Paint::default();
     paint.set_color_rgba8(col.0, col.1, col.2, 255);
     paint.anti_alias = true;
-    let mut clear = Paint::default();
-    clear.blend_mode = BlendMode::Clear;
-    clear.anti_alias = true;
+    let clear = Paint {
+        blend_mode: BlendMode::Clear,
+        anti_alias: true,
+        ..Paint::default()
+    };
     let stroke = Stroke {
         width: (b * 0.085).max(1.5),
         line_cap: LineCap::Butt,
@@ -971,7 +982,7 @@ fn show(focus: usize, light: Option<bool>) -> Option<Act> {
     let (w, h) = (l.w as u32, l.h as u32);
     let zw = window_geom::create_zero_flicker_window(&conn, screen_num, x, y, w, h, w, h, Some((w, h)), mask).ok()?;
     let win = zw.window;
-    window_geom::set_window_title(&conn, win, TITLE);
+    window_geom::set_window_title(&conn, win, i18n::tr(TITLE));
     window_geom::set_wm_class(&conn, win, WM_CLASS, WM_CLASS);
     window_geom::set_wm_pid(&conn, win);
     if let (Some(wt), Some(dlg)) = (atom(&conn, b"_NET_WM_WINDOW_TYPE"), atom(&conn, b"_NET_WM_WINDOW_TYPE_DIALOG")) {
@@ -992,8 +1003,7 @@ fn show(focus: usize, light: Option<bool>) -> Option<Act> {
     let _ = conn.flush();
 
     let mut chosen: Option<Act> = None;
-    'outer: loop {
-        let Ok(first) = conn.wait_for_event() else { break };
+    'outer: while let Ok(first) = conn.wait_for_event() {
         let mut ev = Some(first);
         let mut dirty = false;
         while let Some(e) = ev.take() {
@@ -1206,6 +1216,7 @@ mod tests {
 
     #[test]
     fn description_follows_hover_then_focus_and_drag_off_shows_released() {
+        let _lg = crate::tests::LocaleTestGuard::acquire("en");
         let mut v = View {
             focus: 0,
             hover: None,
@@ -1291,7 +1302,7 @@ mod tests {
             render(&mut surf, &mut text, 2.0, &view);
             let px = surf.pixels();
             let distinct: std::collections::HashSet<[u8; 4]> =
-                px.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+                px.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]).collect();
             assert!(distinct.len() > 20, "drawn something ({light})");
         }
     }

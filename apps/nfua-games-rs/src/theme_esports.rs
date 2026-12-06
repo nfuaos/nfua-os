@@ -229,7 +229,7 @@ fn row_chamfer_bounds(y_rel: i32, w: i32, h: i32, cut: i32, c: ChamferCorners) -
 }
 
 #[inline]
-fn lerp_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+pub fn lerp_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
     let u = t.clamp(0.0, 1.0);
     (
         (a.0 as f32 + (b.0 as f32 - a.0 as f32) * u).round() as u8,
@@ -251,14 +251,12 @@ fn blend_px(dst: &mut [u8], rgb: Rgb, alpha: u8) {
 /// Fill a rectangle with the exact 2×2 carbon-weave pattern of `look.carbon_brush(scale)`.
 pub fn fill_carbon_weave(
     surf: &mut ShmSurface,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: (i32, i32, i32, i32),
     scale: f32,
     pal: &EsportsPalette,
     clip: ClipRect,
 ) {
+    let (x, y, w, h) = rect;
     let cl = clip.intersect(ClipRect::full(surf));
     let x0 = x.max(cl.x0);
     let y0 = y.max(cl.y0);
@@ -1315,5 +1313,346 @@ pub fn draw_checkbox(
         let y3 = y + (sz * 28) / 100;
         draw_diag_line(surf, x1, y1, x2, y2, st, (255, 255, 255), cl);
         draw_diag_line(surf, x2, y2, x3, y3, st, (255, 255, 255), cl);
+    }
+}
+
+/// Derive a soft, low-saturation ambient backdrop color from an icon or banner image.
+/// Monochrome/grayscale icons fall back to a refined cool slate tint derived from `fallback`.
+pub fn extract_ambient_color(img: &DecodedImage, fallback: Rgb) -> Rgb {
+    let mono_fallback = lerp_rgb(fallback, (0x54, 0x71, 0x96), 0.60);
+    if img.w == 0 || img.h == 0 || img.bgra.len() < 4 {
+        return mono_fallback;
+    }
+    let total_px = (img.w as usize) * (img.h as usize);
+    let step = if total_px > 16384 { 2 } else { 1 };
+    let mut w_all = 0.0f64;
+    let mut sum_rc = 0.0f64;
+    let mut sum_gc = 0.0f64;
+    let mut sum_bc = 0.0f64;
+    let mut w_c = 0.0f64;
+    let mut chroma_sum = 0.0f64;
+
+    let stride = img.w as usize;
+    let mut y = 0usize;
+    while y < img.h as usize {
+        let row = y * stride;
+        let mut x = 0usize;
+        while x < stride {
+            let off = (row + x) * 4;
+            if off + 3 >= img.bgra.len() {
+                break;
+            }
+            let a = if img.has_alpha { img.bgra[off + 3] } else { 255 };
+            if a >= 32 {
+                let b = img.bgra[off] as f64;
+                let g = img.bgra[off + 1] as f64;
+                let r = img.bgra[off + 2] as f64;
+                let af = a as f64 / 255.0;
+                let mx = r.max(g).max(b);
+                let mn = r.min(g).min(b);
+                let chroma = mx - mn;
+
+                w_all += af;
+                chroma_sum += chroma * af;
+
+                if chroma > 20.0 && mx > 24.0 {
+                    let cw = af * (chroma / 255.0);
+                    sum_rc += r * cw;
+                    sum_gc += g * cw;
+                    sum_bc += b * cw;
+                    w_c += cw;
+                }
+            }
+            x += step;
+        }
+        y += step;
+    }
+
+    if w_all <= 1e-6 {
+        return mono_fallback;
+    }
+
+    let avg_chroma = chroma_sum / w_all;
+    if w_c <= 0.015 * w_all || avg_chroma < 14.0 {
+        return mono_fallback;
+    }
+
+    let raw_r = sum_rc / w_c;
+    let raw_g = sum_gc / w_c;
+    let raw_b = sum_bc / w_c;
+
+    // Soften saturation toward perceived luminance and normalize brightness into a comfortable
+    // luxury glow range (118..162) so overlaid icons and titles remain crisp and legible.
+    let luma = (0.2126 * raw_r + 0.7152 * raw_g + 0.0722 * raw_b).max(1.0);
+    let sr = luma + (raw_r - luma) * 0.62;
+    let sg = luma + (raw_g - luma) * 0.62;
+    let sb = luma + (raw_b - luma) * 0.62;
+    let target_luma = luma.clamp(118.0, 162.0);
+    let lum_scale = target_luma / luma;
+    (
+        (sr * lum_scale).round().clamp(0.0, 255.0) as u8,
+        (sg * lum_scale).round().clamp(0.0, 255.0) as u8,
+        (sb * lum_scale).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Blend a soft quadratic radial glow clipped cleanly to a chamfered box.
+#[allow(clippy::too_many_arguments)]
+pub fn blend_chamfer_radial_glow(
+    surf: &mut ShmSurface,
+    box_x: i32,
+    box_y: i32,
+    box_w: i32,
+    box_h: i32,
+    cut: i32,
+    corners: ChamferCorners,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    rgb: Rgb,
+    max_alpha: u8,
+    clip: ClipRect,
+) {
+    if radius <= 0 || max_alpha == 0 || box_w <= 0 || box_h <= 0 {
+        return;
+    }
+    let cl = clip.intersect(ClipRect::full(surf));
+    let y0 = box_y.max(cy - radius).max(cl.y0);
+    let y1 = (box_y + box_h).min(cy + radius + 1).min(cl.y1);
+    if y0 >= y1 {
+        return;
+    }
+    let r_f = radius as f32;
+    let r_sq = r_f * r_f;
+    let stride = surf.width() as usize;
+    let buf = surf.pixels_mut();
+    let max_a_f = max_alpha as f32;
+
+    for py in y0..y1 {
+        let dy = (py - cy) as f32;
+        let dy_sq = dy * dy;
+        if dy_sq >= r_sq {
+            continue;
+        }
+        let max_dx = (r_sq - dy_sq).sqrt().floor() as i32;
+        let yr = py - box_y;
+        let (lx, rx) = row_chamfer_bounds(yr, box_w, box_h, cut, corners);
+        let sx0 = (box_x + lx).max(cx - max_dx).max(cl.x0);
+        let sx1 = (box_x + rx).min(cx + max_dx + 1).min(cl.x1);
+        if sx0 >= sx1 {
+            continue;
+        }
+        let row_off = (py as usize) * stride;
+        for px in sx0..sx1 {
+            let dx = (px - cx) as f32;
+            let t = ((dx * dx + dy_sq).sqrt() / r_f).clamp(0.0, 1.0);
+            let falloff = (1.0 - t) * (1.0 - t);
+            let a = (max_a_f * falloff).round() as u8;
+            if a > 0 {
+                let off = (row_off + px as usize) * 4;
+                blend_px(&mut buf[off..off + 4], rgb, a);
+            }
+        }
+    }
+}
+
+/// Fill a crisp left accent stripe inside a chamfered box, hugging both chamfered and square corners.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_chamfer_left_stripe(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    cut: i32,
+    corners: ChamferCorners,
+    inset: i32,
+    stripe_w: i32,
+    rgb: Rgb,
+    clip: ClipRect,
+) {
+    if w <= 0 || h <= 0 || stripe_w <= 0 {
+        return;
+    }
+    let cl = clip.intersect(ClipRect::full(surf));
+    let y0 = (y + inset).max(cl.y0);
+    let y1 = (y + h - inset).min(cl.y1);
+    if y0 >= y1 {
+        return;
+    }
+    let stride = surf.width() as usize;
+    let buf = surf.pixels_mut();
+    for py in y0..y1 {
+        let yr = py - y;
+        let (lx, rx) = row_chamfer_bounds(yr, w, h, cut, corners);
+        let sx0 = (x + lx + inset).max(cl.x0);
+        let sx1 = (x + lx + inset + stripe_w).min(x + rx - inset).min(cl.x1);
+        if sx0 >= sx1 {
+            continue;
+        }
+        let row_off = (py as usize) * stride;
+        for px in sx0..sx1 {
+            let off = (row_off + px as usize) * 4;
+            buf[off] = rgb.2;
+            buf[off + 1] = rgb.1;
+            buf[off + 2] = rgb.0;
+            buf[off + 3] = 255;
+        }
+    }
+}
+
+/// Draw a subtle inner horizontal top sheen inside a chamfered box.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_chamfer_top_highlight(
+    surf: &mut ShmSurface,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    cut: i32,
+    corners: ChamferCorners,
+    inset: i32,
+    thickness: i32,
+    rgb: Rgb,
+    alpha: u8,
+    clip: ClipRect,
+) {
+    if w <= 0 || h <= 0 || alpha == 0 || thickness <= 0 {
+        return;
+    }
+    let cl = clip.intersect(ClipRect::full(surf));
+    let y0 = (y + inset).max(cl.y0);
+    let y1 = (y + inset + thickness).min(y + h - inset).min(cl.y1);
+    if y0 >= y1 {
+        return;
+    }
+    let stride = surf.width() as usize;
+    let buf = surf.pixels_mut();
+    for py in y0..y1 {
+        let yr = py - y;
+        let (lx, rx) = row_chamfer_bounds(yr, w, h, cut, corners);
+        let sx0 = (x + lx + inset).max(cl.x0);
+        let sx1 = (x + rx - inset).min(cl.x1);
+        if sx0 >= sx1 {
+            continue;
+        }
+        let row_off = (py as usize) * stride;
+        for px in sx0..sx1 {
+            let off = (row_off + px as usize) * 4;
+            blend_px(&mut buf[off..off + 4], rgb, alpha);
+        }
+    }
+}
+
+/// Draw a crisp anti-aliased filled circle (for status dots and halos).
+pub fn draw_filled_circle_aa(
+    surf: &mut ShmSurface,
+    cx: i32,
+    cy: i32,
+    radius: f32,
+    rgb: Rgb,
+    alpha: u8,
+    clip: ClipRect,
+) {
+    if radius <= 0.0 || alpha == 0 {
+        return;
+    }
+    let cl = clip.intersect(ClipRect::full(surf));
+    let r_ceil = (radius + 1.0).ceil() as i32;
+    let x0 = (cx - r_ceil).max(cl.x0);
+    let x1 = (cx + r_ceil + 1).min(cl.x1);
+    let y0 = (cy - r_ceil).max(cl.y0);
+    let y1 = (cy + r_ceil + 1).min(cl.y1);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let stride = surf.width() as usize;
+    let buf = surf.pixels_mut();
+    for py in y0..y1 {
+        let dy = py as f32 - cy as f32;
+        let row_off = (py as usize) * stride;
+        for px in x0..x1 {
+            let dx = px as f32 - cx as f32;
+            let d = (dx * dx + dy * dy).sqrt();
+            let cov = (radius + 0.5 - d).clamp(0.0, 1.0);
+            let a = (alpha as f32 * cov).round() as u8;
+            if a > 0 {
+                let off = (row_off + px as usize) * 4;
+                blend_px(&mut buf[off..off + 4], rgb, a);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambient_color_handles_monochrome_and_chromatic_icons() {
+        let fallback = (0x38, 0xbd, 0xf8);
+        // Empty / fully transparent -> mono fallback
+        let empty = DecodedImage {
+            w: 4,
+            h: 4,
+            bgra: vec![0; 64],
+            has_alpha: true,
+        };
+        let mc = extract_ambient_color(&empty, fallback);
+        // White-on-transparent monochrome icon -> cool slate fallback
+        let mut mono_bgra = vec![0u8; 64];
+        for px in mono_bgra.as_chunks_mut::<4>().0.iter_mut() {
+            *px = [240, 240, 240, 255];
+        }
+        let mono = DecodedImage {
+            w: 4,
+            h: 4,
+            bgra: mono_bgra,
+            has_alpha: true,
+        };
+        assert_eq!(extract_ambient_color(&mono, fallback), mc);
+
+        // Bright sky-blue square icon -> blue-dominant soft glow
+        let mut blue_bgra = vec![0u8; 64];
+        for px in blue_bgra.as_chunks_mut::<4>().0.iter_mut() {
+            *px = [245, 160, 20, 255]; // BGRA: vibrant sky blue
+        }
+        let blue = DecodedImage {
+            w: 4,
+            h: 4,
+            bgra: blue_bgra,
+            has_alpha: false,
+        };
+        let bc = extract_ambient_color(&blue, fallback);
+        assert!(bc.2 > bc.0 && bc.2 > bc.1, "expected blue-dominant ambient glow, got {bc:?}");
+    }
+
+    #[test]
+    fn radial_glow_stays_strictly_inside_chamfer_bounds() {
+        let mut surf = ShmSurface::new_offscreen(100, 100);
+        surf.clear((10, 14, 21));
+        let clip = ClipRect::full(&surf);
+        blend_chamfer_radial_glow(
+            &mut surf,
+            20,
+            20,
+            60,
+            60,
+            12,
+            ChamferCorners::TL_BR,
+            50,
+            50,
+            50,
+            (56, 189, 248),
+            120,
+            clip,
+        );
+        // Corner (20, 20) is cut off by TL chamfer -> must remain untouched background!
+        let px = surf.pixels();
+        let tl_off = (20 * 100 + 20) * 4;
+        assert_eq!((px[tl_off + 2], px[tl_off + 1], px[tl_off]), (10, 14, 21));
+        // Center (50, 50) must be tinted brighter than background!
+        let c_off = (50 * 100 + 50) * 4;
+        assert!(px[c_off] > 21, "center blue channel should be glowing");
     }
 }

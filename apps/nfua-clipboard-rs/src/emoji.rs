@@ -8,10 +8,14 @@
 //!   to copy & paste, Escape to clear search or close.
 //! - Atomic recents & skin-tone persistence in `~/.config/nfua/clipboard/emoji.json`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{self, mix_rgb, ModernTokens};
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -138,7 +142,16 @@ impl EmojiPickerState {
             "tone": self.tone,
         });
         let tmp = self.file.with_extension(format!("json.{}.tmp", std::process::id()));
-        if fs::write(&tmp, payload.to_string()).is_ok() {
+        let ok = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(payload.to_string().as_bytes()))
+            .is_ok();
+        if ok {
             let _ = fs::rename(&tmp, &self.file);
         } else {
             let _ = fs::remove_file(&tmp);
@@ -165,19 +178,19 @@ impl EmojiPickerState {
         self.rebuild();
     }
 
-    pub fn cat_headers(&self) -> Vec<(&'static str, &'static str)> {
+    pub fn cat_headers(&self) -> Vec<(Cow<'static, str>, &'static str)> {
         match self.tab {
             0 => {
-                let mut out = vec![("Recent", "\u{1F558}")];
+                let mut out = vec![(Cow::Borrowed(i18n::tr("Recent")), "\u{1F558}")];
                 for &(name, icon, _) in EMOJI_CATEGORIES {
-                    out.push((name, icon));
+                    out.push((i18n::tr_dyn(name), icon));
                 }
                 out
             }
             2 => {
-                let mut out = vec![("Recent", "\u{23F2}")];
+                let mut out = vec![(Cow::Borrowed(i18n::tr("Recent")), "\u{23F2}")];
                 for &(name, icon, _) in SYMBOL_CATEGORIES {
-                    out.push((name, icon));
+                    out.push((i18n::tr_dyn(name), icon));
                 }
                 out
             }
@@ -447,8 +460,7 @@ impl EmojiPickerState {
         let cats = self.cat_headers();
         if self.filter.is_empty()
             && !cats.is_empty()
-            && ly >= EMOJI_TAB_H + EMOJI_SEARCH_H
-            && ly < EMOJI_TAB_H + EMOJI_SEARCH_H + EMOJI_CAT_H
+            && (EMOJI_TAB_H + EMOJI_SEARCH_H..EMOJI_TAB_H + EMOJI_SEARCH_H + EMOJI_CAT_H).contains(&ly)
         {
             for i in 0..cats.len() {
                 if self.cat_rect(i).contains(lx, ly) {
@@ -502,10 +514,16 @@ fn draw_centered_text(
         return;
     }
     let (asc, _, lh) = e.line_metrics(px, scale, role);
-    let tw = e.measure_width(text, px, scale, role);
-    let tx = r_phys.x + (r_phys.w - tw) / 2;
+    let max_w = r_phys.w.max(8);
+    let shown = if e.measure_width(text, px, scale, role) > max_w {
+        Cow::Owned(e.elide_right(text, max_w, px, scale, role))
+    } else {
+        Cow::Borrowed(text)
+    };
+    let tw = e.measure_width(&shown, px, scale, role);
+    let tx = r_phys.x + ((r_phys.w - tw) / 2).max(0);
     let ty = r_phys.y + (r_phys.h - lh) / 2 + asc;
-    surf.draw_text(e, tx, ty, r_phys.right(), text, px, scale, role, color);
+    surf.draw_text(e, tx, ty, r_phys.right(), &shown, px, scale, role, color);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -562,11 +580,11 @@ pub fn render_emoji_picker(
     let vr_p = rect_phys(vr_l, scale);
     if st.items.is_empty() {
         let msg = if !st.filter.is_empty() {
-            "No matches"
+            i18n::tr("No matches")
         } else if st.tab != 1 && st.cat[st.tab] == 0 {
-            "No recent items yet"
+            i18n::tr("No recent items yet")
         } else {
-            "Empty"
+            i18n::tr("(Empty)")
         };
         draw_centered_text(surf, eng, vr_p, msg, 13.0, scale, FontRole::UiRegular, dim_col);
     } else {
@@ -636,7 +654,7 @@ pub fn render_emoji_picker(
             surf,
             eng,
             tr,
-            label,
+            i18n::tr(label),
             13.5,
             scale,
             if active { FontRole::UiBold } else { FontRole::UiRegular },
@@ -667,7 +685,7 @@ pub fn render_emoji_picker(
     }
     let text_area = Rect::new(sr.x + sc(10, scale), sr.y, (sr.w - sc(24, scale)).max(8), sr.h);
     if st.filter.is_empty() {
-        draw_left_text(surf, eng, text_area, "Search", 13.5, scale, FontRole::UiRegular, dim_col);
+        draw_left_text(surf, eng, text_area, i18n::tr("Search"), 13.5, scale, FontRole::UiRegular, dim_col);
     } else {
         draw_left_text(surf, eng, text_area, &st.filter, 13.5, scale, FontRole::UiRegular, text_col);
     }
@@ -700,7 +718,7 @@ pub fn render_emoji_picker(
                 eng,
                 cr,
                 icon,
-                if st.tab == 0 { 15.0 } else { 15.0 },
+                15.0,
                 scale,
                 FontRole::UiRegular,
                 if active { text_col } else { dim_col },
@@ -712,7 +730,7 @@ pub fn render_emoji_picker(
         }
     } else if !st.filter.is_empty() {
         let cr = rect_phys(Rect::new(EMOJI_PAD + 4, EMOJI_TAB_H + EMOJI_SEARCH_H, EMOJI_W - 2 * EMOJI_PAD - 8, EMOJI_CAT_H), scale);
-        let msg = format!("{} result{}", st.items.len(), if st.items.len() == 1 { "" } else { "s" });
+        let msg = format!("{}: {}", i18n::tr("Results"), st.items.len());
         draw_left_text(surf, eng, cr, &msg, 12.0, scale, FontRole::UiRegular, dim_col);
     }
 
@@ -728,16 +746,17 @@ pub fn render_emoji_picker(
         .and_then(|i| st.items.get(i))
         .map(|it| it.name.as_str())
         .filter(|s| !s.is_empty())
+        .map(i18n::tr_dyn)
         .or_else(|| {
             if st.filter.is_empty() && st.tab != 1 {
-                cats.get(st.cat[st.tab]).map(|(n, _)| *n)
+                cats.get(st.cat[st.tab]).map(|(n, _)| n.clone())
             } else {
                 None
             }
         })
-        .unwrap_or("");
+        .unwrap_or(Cow::Borrowed(""));
     let foot_r = Rect::new(sc(EMOJI_PAD + 4, scale), foot_y, pw - sc(2 * EMOJI_PAD + 8, scale), ph - foot_y);
-    draw_left_text(surf, eng, foot_r, footer_text, 12.0, scale, FontRole::UiRegular, dim_col);
+    draw_left_text(surf, eng, foot_r, &footer_text, 12.0, scale, FontRole::UiRegular, dim_col);
 
     // Outer frame
     if !modern {

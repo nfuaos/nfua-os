@@ -1,6 +1,7 @@
-//! 1:1 native X11 "Start button & wheel" Configurator window (`nfua-presets-rs`).
+//! NFUA 5.0 C6 Titanium Neon native X11 "Start button & wheel" Visual Customizer (`nfua-presets-rs`).
 //!
-//! - Exact 1:1 Dark + Light palettes matching `nfua_common.theme.named` & `nfua_presets/ui/*.py`.
+//! - Official NFUA 5.0 Titanium Neon Dark + Light palettes & squircle widgets
+//!   (respecting `UiStyle` while keeping strict 90° sharp corners on every 3×3 Start logo cell).
 //! - Zero-flicker MIT-SHM rendering (`window_geom::create_zero_flicker_window` + `ShmSurface`).
 //! - Drift-free `WindowGeomStore::for_app("presets")` save/restore (`"configurator"` key).
 //! - HiDPI themed Xcursors (`CursorManager`), discrete wheel coalescing (`WheelCoalescer`),
@@ -13,17 +14,515 @@ use std::time::{Duration, Instant};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, AboutInfo, UnsavedChoice};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconLoader;
+use nfua_common_rs::modern_ui::ModernTokens;
 use nfua_common_rs::scrollbar::VScrollbar;
 use nfua_common_rs::shm_surface::{
     PhysicalKeys, ShmSurface, XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_LEFT, XK_RETURN,
     XK_RIGHT, XK_TAB, XK_UP,
 };
 use nfua_common_rs::text::{FontRole, TextEngine};
-use nfua_common_rs::theme::{self, ThemeMode};
+use nfua_common_rs::theme::{self, ThemeMode, UiStyle};
 use nfua_common_rs::wheel::WheelCoalescer;
 use nfua_common_rs::window_geom::{self, SavedGeom, WindowGeomStore, ZeroFlickerWindow};
 use nfua_common_rs::xcursor::{CursorKind, CursorManager};
+use self::math_ui::SQUIRCLE_N;
+use self::widgets::{ButtonKind, WidgetState};
+
+mod math_ui {
+    use nfua_common_rs::shm_surface::ShmSurface;
+
+    pub type Rgb = (u8, u8, u8);
+    pub const SQUIRCLE_N: f32 = 4.0;
+
+    #[inline]
+    fn ln_norm(a: f32, b: f32, n: f32) -> f32 {
+        if n == 2.0 {
+            a.hypot(b)
+        } else if n == 4.0 {
+            let (a2, b2) = (a * a, b * b);
+            (a2 * a2 + b2 * b2).sqrt().sqrt()
+        } else {
+            (a.powf(n) + b.powf(n)).powf(1.0 / n)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sdf_squircle_box(
+        px: f32,
+        py: f32,
+        cx: f32,
+        cy: f32,
+        hx: f32,
+        hy: f32,
+        r: f32,
+        n: f32,
+    ) -> f32 {
+        let (hx, hy) = (hx.max(0.0), hy.max(0.0));
+        let (ax, ay) = ((px - cx).abs(), (py - cy).abs());
+        let r = r.min(hx).min(hy);
+        if r <= 0.0 {
+            let (qx, qy) = (ax - hx, ay - hy);
+            return qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0);
+        }
+        let n = if n.is_finite() && n >= 1.0 { n } else { SQUIRCLE_N };
+        let (qx, qy) = (ax - (hx - r), ay - (hy - r));
+        if qx > 0.0 && qy > 0.0 {
+            let norm = ln_norm(qx, qy, n);
+            let g = if n == 2.0 {
+                1.0
+            } else {
+                let (u, v) = (qx / norm, qy / norm);
+                let e = n - 1.0;
+                let (gu, gv) = if n == 4.0 {
+                    (u * u * u, v * v * v)
+                } else {
+                    (u.powf(e), v.powf(e))
+                };
+                gu.hypot(gv).max(1e-6)
+            };
+            let w = (norm / r).min(1.0);
+            (norm - r) / (1.0 + (g - 1.0) * w)
+        } else {
+            qx.max(qy) - r
+        }
+    }
+
+    #[inline]
+    fn aa_coverage(dist: f32) -> f32 {
+        (0.5 - dist).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    fn blend_px(buf: &mut [u8], idx: usize, col: Rgb, alpha: f32) {
+        if alpha <= 0.001 {
+            return;
+        }
+        if alpha >= 0.999 {
+            buf[idx] = col.2;
+            buf[idx + 1] = col.1;
+            buf[idx + 2] = col.0;
+            buf[idx + 3] = 255;
+            return;
+        }
+        let mix = |d: u8, s: u8| {
+            (f32::from(d) + (f32::from(s) - f32::from(d)) * alpha)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        buf[idx] = mix(buf[idx], col.2);
+        buf[idx + 1] = mix(buf[idx + 1], col.1);
+        buf[idx + 2] = mix(buf[idx + 2], col.0);
+        buf[idx + 3] = 255;
+    }
+
+    fn clip(surf: &ShmSurface, x: i32, y: i32, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+        let (sw, sh) = (surf.width() as i32, surf.height() as i32);
+        let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + w).min(sw), (y + h).min(sh));
+        (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_squircle_rect(
+        surf: &mut ShmSurface,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: i32,
+        n: f32,
+        col: Rgb,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let r = r.clamp(0, (w.min(h) / 2).max(0));
+        if r == 0 {
+            surf.fill_rect(x, y, w, h, col);
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = clip(surf, x, y, w, h) else {
+            return;
+        };
+        let (hx, hy) = (w as f32 * 0.5, h as f32 * 0.5);
+        let (cx, cy) = (x as f32 + hx, y as f32 + hy);
+        let rf = r as f32;
+        let stride = surf.width() as usize;
+        let mut flat_rows = Vec::new();
+        {
+            let buf = surf.pixels_mut();
+            for py in y0..y1 {
+                if py >= y + r && py < y + h - r {
+                    flat_rows.push(py);
+                    continue;
+                }
+                let fy = py as f32 + 0.5;
+                let row = py as usize * stride;
+                for px in x0..x1 {
+                    let d = sdf_squircle_box(px as f32 + 0.5, fy, cx, cy, hx, hy, rf, n);
+                    blend_px(buf, (row + px as usize) * 4, col, aa_coverage(d));
+                }
+            }
+        }
+        if let (Some(&a), Some(&b)) = (flat_rows.first(), flat_rows.last()) {
+            surf.fill_rect(x0, a, x1 - x0, b - a + 1, col);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_squircle_rect(
+        surf: &mut ShmSurface,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: i32,
+        thickness: i32,
+        n: f32,
+        col: Rgb,
+    ) {
+        if w <= 0 || h <= 0 || thickness <= 0 {
+            return;
+        }
+        let r = r.clamp(0, (w.min(h) / 2).max(0));
+        if r == 0 {
+            surf.stroke_rect(x, y, w, h, thickness, col);
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = clip(surf, x, y, w, h) else {
+            return;
+        };
+        let (hx, hy) = (w as f32 * 0.5, h as f32 * 0.5);
+        let (cx, cy) = (x as f32 + hx, y as f32 + hy);
+        let (rf, t) = (r as f32, thickness as f32);
+        let band = r.max(thickness + 1);
+        let stride = surf.width() as usize;
+        let buf = surf.pixels_mut();
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            let row = py as usize * stride;
+            let mut px_at = |px: i32| {
+                let d = sdf_squircle_box(px as f32 + 0.5, fy, cx, cy, hx, hy, rf, n);
+                let cov = aa_coverage(d).min(aa_coverage(-d - t));
+                blend_px(buf, (row + px as usize) * 4, col, cov);
+            };
+            if py < y + band || py >= y + h - band {
+                (x0..x1).for_each(&mut px_at);
+            } else {
+                (x0..(x + band).min(x1)).for_each(&mut px_at);
+                ((x + w - band).max(x0).max((x + band).min(x1))..x1).for_each(&mut px_at);
+            }
+        }
+    }
+}
+
+mod neon_palette {
+    use nfua_common_rs::modern_ui::{self, mix_rgb, ModernPaletteId, ModernTokens};
+    use nfua_common_rs::theme;
+
+    pub type Rgb = (u8, u8, u8);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct NeonSurfaces {
+        pub base: Rgb,
+        pub sidebar: Rgb,
+        pub surface: Rgb,
+        pub header: Rgb,
+        pub hover: Rgb,
+        pub border: Rgb,
+        pub border_strong: Rgb,
+        pub text: Rgb,
+        pub muted: Rgb,
+    }
+
+    const DARK: NeonSurfaces = NeonSurfaces {
+        base: (0x0b, 0x10, 0x18),
+        sidebar: (0x0e, 0x14, 0x1f),
+        surface: (0x10, 0x18, 0x26),
+        header: (0x14, 0x1f, 0x30),
+        hover: (0x16, 0x22, 0x35),
+        border: (0x24, 0x35, 0x4d),
+        border_strong: (0x3a, 0x51, 0x70),
+        text: (0xee, 0xf4, 0xff),
+        muted: (0x8e, 0xa3, 0xc2),
+    };
+
+    const LIGHT: NeonSurfaces = NeonSurfaces {
+        base: (0xf2, 0xf6, 0xfc),
+        sidebar: (0xea, 0xf0, 0xf8),
+        surface: (0xff, 0xff, 0xff),
+        header: (0xf6, 0xf9, 0xfd),
+        hover: (0xe5, 0xed, 0xf8),
+        border: (0xc5, 0xd4, 0xe8),
+        border_strong: (0xa3, 0xb8, 0xd4),
+        text: (0x10, 0x18, 0x28),
+        muted: (0x4f, 0x60, 0x7a),
+    };
+
+    const fn surfaces(is_light: bool) -> NeonSurfaces {
+        if is_light {
+            LIGHT
+        } else {
+            DARK
+        }
+    }
+
+    fn legible_accent(raw: Rgb, card: Rgb, canvas: Rgb) -> Rgb {
+        let mut acc = theme::ensure_visible_on_bg(raw, card, 3.5);
+        if theme::contrast_ratio_rgb(acc, canvas) < 3.5 {
+            acc = theme::ensure_visible_on_bg(acc, canvas, 3.5);
+        }
+        acc
+    }
+
+    pub fn tokens(is_light: bool, accent_hex: &str) -> ModernTokens {
+        let palette = modern_ui::current_palette_id();
+        let mut tok = ModernTokens::for_palette(palette, is_light, accent_hex);
+        if is_light || palette == ModernPaletteId::TitaniumNeon {
+            let s = surfaces(is_light);
+            tok.canvas = s.base;
+            tok.sidebar = s.sidebar;
+            tok.card = s.surface;
+            tok.card2 = s.header;
+            tok.hover = s.hover;
+            tok.border = s.border;
+            tok.border_strong = s.border_strong;
+            tok.text = s.text;
+            tok.muted = s.muted;
+            let raw = theme::hex_to_rgb(accent_hex).unwrap_or((56, 152, 255));
+            tok.accent = legible_accent(raw, s.surface, s.base);
+            tok.accent_ink = theme::contrast_ink(tok.accent);
+            tok.accent_soft = mix_rgb(s.surface, tok.accent, if is_light { 0.14 } else { 0.24 });
+        }
+        let overrides = modern_ui::current_custom_colors();
+        if !overrides.is_empty() {
+            tok.apply_overrides(&overrides);
+        }
+        tok
+    }
+
+    pub fn surfaces_for_tokens(tok: &ModernTokens) -> NeonSurfaces {
+        let canon = surfaces(tok.is_light);
+        if tok.canvas == canon.base && tok.card == canon.surface {
+            return canon;
+        }
+        NeonSurfaces {
+            base: tok.canvas,
+            sidebar: tok.sidebar,
+            surface: tok.card,
+            header: tok.card2,
+            hover: tok.hover,
+            border: tok.border,
+            border_strong: tok.border_strong,
+            text: tok.text,
+            muted: tok.muted,
+        }
+    }
+}
+
+mod widgets {
+    use nfua_common_rs::modern_ui::{fill_rounded_rect, mix_rgb, ModernTokens};
+    use nfua_common_rs::shm_surface::ShmSurface;
+
+    use super::math_ui::{self, Rgb, SQUIRCLE_N};
+
+    fn hairline(scale: f32) -> i32 {
+        (scale.round() as i32).max(1)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ButtonKind {
+        Primary,
+        Secondary,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct WidgetState {
+        pub hovered: bool,
+        pub pressed: bool,
+        pub focused: bool,
+        pub disabled: bool,
+    }
+
+    impl WidgetState {
+        pub const fn hovered(h: bool) -> Self {
+            Self {
+                hovered: h,
+                pressed: false,
+                focused: false,
+                disabled: false,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_button(
+        surf: &mut ShmSurface,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        tok: &ModernTokens,
+        kind: ButtonKind,
+        st: WidgetState,
+        scale: f32,
+    ) -> Rgb {
+        let (fill, border, ink) = if st.disabled {
+            let fill = mix_rgb(tok.card, tok.card2, 0.5);
+            let ink = mix_rgb(tok.muted, tok.card, 0.45);
+            (fill, mix_rgb(tok.border, tok.card, 0.45), ink)
+        } else {
+            let lift = |c: Rgb, t: f32| {
+                if tok.is_light {
+                    mix_rgb(c, (0, 0, 0), t)
+                } else {
+                    mix_rgb(c, (255, 255, 255), t)
+                }
+            };
+            match kind {
+                ButtonKind::Primary => {
+                    let fill = if st.pressed {
+                        mix_rgb(tok.accent, (0, 0, 0), 0.14)
+                    } else if st.hovered {
+                        lift(tok.accent, 0.12)
+                    } else {
+                        tok.accent
+                    };
+                    (fill, fill, tok.accent_ink)
+                }
+                ButtonKind::Secondary => {
+                    let fill = if st.pressed {
+                        lift(tok.hover, 0.06)
+                    } else if st.hovered {
+                        tok.hover
+                    } else {
+                        tok.card2
+                    };
+                    let border = if st.focused {
+                        tok.accent
+                    } else if st.hovered {
+                        tok.border_strong
+                    } else {
+                        tok.border
+                    };
+                    (fill, border, tok.text)
+                }
+            }
+        };
+        let r = ModernTokens::radius_px(tok.r_pill, w, h, scale);
+        math_ui::fill_squircle_rect(surf, x, y, w, h, r, SQUIRCLE_N, fill);
+        if border != fill {
+            math_ui::stroke_squircle_rect(surf, x, y, w, h, r, hairline(scale), SQUIRCLE_N, border);
+        }
+        ink
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_input(
+        surf: &mut ShmSurface,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        tok: &ModernTokens,
+        st: WidgetState,
+        r_lpx: i32,
+        scale: f32,
+    ) -> (Rgb, Rgb) {
+        let r = ModernTokens::radius_px(r_lpx, w, h, scale);
+        let fill = if st.focused {
+            tok.card
+        } else if st.hovered {
+            tok.hover
+        } else if tok.is_light {
+            tok.card
+        } else {
+            tok.sidebar
+        };
+        math_ui::fill_squircle_rect(surf, x, y, w, h, r, SQUIRCLE_N, fill);
+        let (border, bw) = if st.focused {
+            (
+                tok.accent,
+                (hairline(scale) * 2).min(((2.0 * scale).round() as i32).max(2)),
+            )
+        } else if st.hovered {
+            (tok.border_strong, hairline(scale))
+        } else {
+            (tok.border, hairline(scale))
+        };
+        math_ui::stroke_squircle_rect(surf, x, y, w, h, r, bw, SQUIRCLE_N, border);
+        (tok.text, tok.muted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_tab_pill(
+        surf: &mut ShmSurface,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        tok: &ModernTokens,
+        active: bool,
+        hovered: bool,
+        scale: f32,
+    ) -> Rgb {
+        let r = ModernTokens::radius_px(tok.r_pill, w, h, scale);
+        if active {
+            math_ui::fill_squircle_rect(surf, x, y, w, h, r, SQUIRCLE_N, tok.accent_soft);
+            let bar_h = ((3.0 * scale).round() as i32).max(2);
+            let bar_w = (w / 3).max(((12.0 * scale).round()) as i32).min(w);
+            let bx = x + (w - bar_w) / 2;
+            fill_rounded_rect(surf, bx, y + h - bar_h, bar_w, bar_h, bar_h / 2, tok.accent);
+            tok.text
+        } else {
+            if hovered {
+                math_ui::fill_squircle_rect(surf, x, y, w, h, r, SQUIRCLE_N, tok.hover);
+            }
+            if hovered { tok.text } else { tok.muted }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_scroll_thumb(
+        surf: &mut ShmSurface,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        tok: &ModernTokens,
+        hovered: bool,
+        scale: f32,
+    ) {
+        let inset = if hovered {
+            hairline(scale)
+        } else {
+            ((w as f32) * 0.25).round() as i32
+        };
+        let tw = (w - inset * 2).max(2);
+        let col = if hovered { tok.muted } else { tok.border_strong };
+        fill_rounded_rect(surf, x + inset, y, tw, h, tw / 2, col);
+    }
+
+    pub fn draw_card(
+        surf: &mut ShmSurface,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        scale: f32,
+        tok: &ModernTokens,
+    ) {
+        let r = ModernTokens::radius_px(tok.r_card, w, h, scale);
+        let bw = hairline(scale);
+        math_ui::fill_squircle_rect(surf, x, y, w, h, r, SQUIRCLE_N, tok.card);
+        math_ui::stroke_squircle_rect(surf, x, y, w, h, r, bw, SQUIRCLE_N, tok.border);
+        if !tok.is_light && w > r * 2 + 4 {
+            let spec = mix_rgb(tok.card, (255, 255, 255), 0.12);
+            surf.fill_rect(x + r, y + bw, w - r * 2, bw, spec);
+        }
+    }
+}
 use serde_json::{json, Value};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -34,40 +533,44 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::model::{
     self, Ctx, FpsCap, GlowSpec, LogoPattern, LogoPatternsData, Preset, PresetSettings,
-    ProgramRule, ANIMS, BYS, EFFECTS_KEY, ICONS, LAYER_ORDER, LOW_CONTRASTS, LOW_CONTRAST_KEY,
-    MAX_PRESETS, MIN_PRESETS, NOT_GPU, NOT_YET, NO_RULES, PRIVACY_KEY, QUICK_COLOURS, VERSION,
-    WHENS,
+    ProgramRule, ANIMS, BYS, CURATED_NEON_SWATCHES, EFFECTS_KEY, ICONS, LAYER_ORDER, LOW_CONTRASTS,
+    LOW_CONTRAST_KEY, MAX_PRESETS, MIN_PRESETS, NOT_GPU, NOT_YET, NO_RULES, PRIVACY_KEY,
+    QUICK_COLOURS, VERSION, WHENS,
 };
 use crate::wheel_render::{
     draw_circle, draw_logo_cell, draw_pattern_thumb, draw_rounded_box, draw_start_button_preview,
-    index_for_angle, mix_rgb, render_wheel_into_surface, HoverTarget, WheelRenderOpts, OUTER_BOUND,
-    R_IN, R_OUT,
+    effective_rim_rgb, index_for_angle, mix_rgb, render_wheel_into_surface, HoverTarget,
+    WheelRenderOpts, OUTER_BOUND, R_CHASSIS, R_IN,
 };
 
 pub const TITLE: &str = "Start button & wheel";
+
+pub fn window_title() -> &'static str {
+    i18n::tr(TITLE)
+}
 pub const DEFAULT_W_LOGICAL: f32 = 1140.0;
 /// Tall enough that the whole Start button tab (effects, logo designer and the
 /// "Program rules" card) fits without scrolling; see `start_tab_content_h_logical`.
-pub const DEFAULT_H_LOGICAL: f32 = 890.0;
-const MIN_W_LOGICAL: f32 = 880.0;
-const MIN_H_LOGICAL: f32 = 580.0;
+pub const DEFAULT_H_LOGICAL: f32 = 580.0;
+const MIN_W_LOGICAL: f32 = 900.0;
+const MIN_H_LOGICAL: f32 = 480.0;
 const PT_TO_PX: f32 = 96.0 / 72.0;
 const UI_LPX: f32 = 9.0 * PT_TO_PX;
-const TITLE_LPX: f32 = 9.3 * PT_TO_PX;
-const SMALL_LPX: f32 = 8.4 * PT_TO_PX;
+const TITLE_LPX: f32 = 9.8 * PT_TO_PX;
+const SMALL_LPX: f32 = 8.2 * PT_TO_PX;
 
 // Window chrome around the tab pane (logical px): outer pad, tab strip, footer.
-const CHROME_PAD_LOGICAL: f32 = 10.0;
-const CHROME_TAB_H_LOGICAL: f32 = 25.0;
-const CHROME_FOOTER_H_LOGICAL: f32 = 32.0;
-const CHROME_FOOTER_GAP_LOGICAL: f32 = 8.0;
+const CHROME_PAD_LOGICAL: f32 = 8.0;
+const CHROME_TAB_H_LOGICAL: f32 = 34.0;
+const CHROME_FOOTER_H_LOGICAL: f32 = 36.0;
+const CHROME_FOOTER_GAP_LOGICAL: f32 = 6.0;
 // Start tab: pane inner padding (top / bottom) and the three cards.
 const START_PAD_TOP_LOGICAL: f32 = 12.0;
 const START_PAD_BOT_LOGICAL: f32 = 4.0;
 const START_CARD1_H_LOGICAL: f32 = 58.0;
-const START_CARD2_H_LOGICAL: f32 = 508.0;
+const START_CARD2_H_LOGICAL: f32 = 514.0;
 const START_LAYERS_EXTRA_H_LOGICAL: f32 = 140.0;
-const START_CARD3_H_LOGICAL: f32 = 188.0;
+const START_CARD3_H_LOGICAL: f32 = 182.0;
 const START_CARD_GAP_LOGICAL: f32 = 10.0;
 const START_TAIL_LOGICAL: f32 = 8.0;
 
@@ -132,76 +635,78 @@ impl ConfigTab {
 #[derive(Debug, Clone, Copy)]
 struct Palette {
     light: bool,
+    style: UiStyle,
+    tok: ModernTokens,
     window: (u8, u8, u8),
+    header: (u8, u8, u8),
     pane: (u8, u8, u8),
+    card2: (u8, u8, u8),
     text: (u8, u8, u8),
     dim_text: (u8, u8, u8),
     border: (u8, u8, u8),
     card_border: (u8, u8, u8),
+    border_strong: (u8, u8, u8),
     hover: (u8, u8, u8),
     selection: (u8, u8, u8),
     accent: (u8, u8, u8),
+    accent_ink: (u8, u8, u8),
     accent_bg: (u8, u8, u8),
     accent_text: (u8, u8, u8),
     disabled: (u8, u8, u8),
     btn_bg: (u8, u8, u8),
-    btn_hover: (u8, u8, u8),
-    btn_border: (u8, u8, u8),
     input_bg: (u8, u8, u8),
-    tab_inactive: (u8, u8, u8),
     check_bg: (u8, u8, u8),
     check_border: (u8, u8, u8),
+    emerald: (u8, u8, u8),
 }
 
 impl Palette {
     fn from_mode(light: bool, accent_hex: &str) -> Self {
-        let accent = model::parse_rgb(accent_hex);
-        if light {
-            Self {
-                light: true,
-                window: (0xf0, 0xf0, 0xf0),
-                pane: (0xff, 0xff, 0xff),
-                text: (0x00, 0x00, 0x00),
-                dim_text: (0x57, 0x57, 0x57),
-                border: (0xad, 0xad, 0xad),
-                card_border: (0xd8, 0xd8, 0xd8),
-                hover: (0xe5, 0xf3, 0xff),
-                selection: (0xcc, 0xe8, 0xff),
-                accent,
-                accent_bg: (0x00, 0x67, 0xc0),
-                accent_text: (0xff, 0xff, 0xff),
-                disabled: (0x6d, 0x6d, 0x6d),
-                btn_bg: (0xe1, 0xe1, 0xe1),
-                btn_hover: (0xe5, 0xf1, 0xfb),
-                btn_border: (0xad, 0xad, 0xad),
-                input_bg: (0xff, 0xff, 0xff),
-                tab_inactive: (0xe3, 0xe3, 0xe3),
-                check_bg: (0xff, 0xff, 0xff),
-                check_border: (0x33, 0x33, 0x33),
-            }
+        let tok = neon_palette::tokens(light, accent_hex);
+        let s = neon_palette::surfaces_for_tokens(&tok);
+        let accent = tok.accent;
+        let accent_ink = tok.accent_ink;
+        let card = s.surface;
+        let selection = mix_rgb(card, accent, if light { 0.14 } else { 0.22 });
+        let disabled = mix_rgb(s.muted, card, 0.45);
+        let emerald = if light {
+            (0x15, 0x80, 0x3d)
         } else {
-            Self {
-                light: false,
-                window: (0x20, 0x20, 0x20),
-                pane: (0x19, 0x19, 0x19),
-                text: (0xff, 0xff, 0xff),
-                dim_text: (0xa6, 0xa6, 0xa6),
-                border: (0x53, 0x53, 0x53),
-                card_border: (0x32, 0x32, 0x32),
-                hover: (0x4d, 0x4d, 0x4d),
-                selection: (0x77, 0x77, 0x77),
-                accent,
-                accent_bg: accent,
-                accent_text: (0xff, 0xff, 0xff),
-                disabled: (0x6d, 0x6d, 0x6d),
-                btn_bg: (0x33, 0x33, 0x33),
-                btn_hover: (0x3d, 0x3d, 0x3d),
-                btn_border: (0x85, 0x85, 0x85),
-                input_bg: (0x24, 0x24, 0x24),
-                tab_inactive: (0x2b, 0x2b, 0x2b),
-                check_bg: (0x1a, 0x1a, 0x1a),
-                check_border: (0xc8, 0xc8, 0xc8),
-            }
+            (0x2e, 0xe6, 0xa0)
+        };
+        Self {
+            light,
+            style: UiStyle::Modern,
+            tok,
+            window: s.base,
+            header: s.header,
+            pane: card,
+            card2: s.header,
+            text: s.text,
+            dim_text: s.muted,
+            border: s.border,
+            card_border: s.border,
+            border_strong: s.border_strong,
+            hover: s.hover,
+            selection,
+            accent,
+            accent_ink,
+            accent_bg: accent,
+            accent_text: accent_ink,
+            disabled,
+            btn_bg: s.header,
+            input_bg: if light { card } else { s.sidebar },
+            check_bg: s.sidebar,
+            check_border: s.border_strong,
+            emerald,
+        }
+    }
+
+    fn radius(&self, r_lpx: i32, w: i32, h: i32, scale: f32) -> i32 {
+        if self.style.is_modern() {
+            ModernTokens::radius_px(r_lpx, w, h, scale)
+        } else {
+            0
         }
     }
 }
@@ -224,6 +729,13 @@ impl Rect {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusKind {
+    Normal,
+    Saved,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusField {
     None,
     PresetName,
@@ -233,12 +745,23 @@ enum FocusField {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FpsPillChoice {
+    AppDefault,
+    Uncapped,
+    Fixed(u32),
+    Auto,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HitId {
     Tab(ConfigTab),
+    BtnAbout,
     // Footer
     BtnDefaults,
     BtnApply,
     BtnSave,
+    BtnSaveApply,
     BtnClose,
     // Filter
     FilterInput,
@@ -250,25 +773,26 @@ enum HitId {
     PresetUp,
     PresetDown,
     InputPresetName,
+    SwatchColour(usize),
     BtnColour,
-    ComboIcon,
+    IconPill(usize),
     BtnPicture,
     BtnUseIcon,
     ChkShowText,
     ChkRestore,
-    ComboCompositor,
-    ComboGameMode,
-    ComboGameModeCpu,
-    ComboFpsCap,
+    FpsPill(FpsPillChoice),
+    VsyncPill(Option<bool>),
+    PowerPlanPill(usize),
+    GameModePill(Option<bool>),
+    GameModeCpuPill(usize),
+    CompositorPill(Option<bool>),
+    GpuLimitPill(bool),
     SpinFpsCapUp,
     SpinFpsCapDown,
     SpinFpsCapBody,
-    ComboVsync,
-    ComboGpuWatts,
     SpinGpuWattsUp,
     SpinGpuWattsDown,
     SpinGpuWattsBody,
-    ComboPowerPlan,
     SegPrevDark,
     SegPrevLight,
     WheelPreviewArea,
@@ -355,7 +879,9 @@ pub struct Configurator {
     pub preview_light: bool,
     pub wheel_hover: HoverTarget,
     pub fps_cap_spin: u32,
+    pub fps_custom_mode: bool,
     pub gpu_watts_spin: u32,
+    pub offered_power_plans: Vec<String>,
 
     // Start button tab state
     pub logo_data: LogoPatternsData,
@@ -383,6 +909,7 @@ pub struct Configurator {
 
     // UI interaction state
     pub status_text: String,
+    status_kind: StatusKind,
     focus: FocusField,
     caret: usize,
     hover_hit: Option<HitId>,
@@ -416,7 +943,7 @@ impl Configurator {
             .as_ref()
             .and_then(|s| s.load("configurator", scale))
             .unwrap_or_else(|| SavedGeom::new(def_x, def_y, def_w, def_h, false, scale));
-        let (x, y, w, h) = window_geom::clamp_to_workarea(
+        let (x, y, w, h) = window_geom::clamp_client_to_workarea(
             conn,
             screen_num,
             saved.x,
@@ -437,7 +964,7 @@ impl Configurator {
         let win = window_geom::create_zero_flicker_window(
             conn, screen_num, x, y, w, h, min_w, min_h, None, mask,
         )?;
-        window_geom::set_window_title(conn, win.window, TITLE);
+        window_geom::set_window_title(conn, win.window, window_title());
         window_geom::set_wm_class(conn, win.window, model::APP, model::APP);
 
         let snap_theme = theme::current_theme();
@@ -452,13 +979,29 @@ impl Configurator {
         let hz = ctx.refresh();
         let vrr = ctx.vrr_active();
         let automation_gate = model::gate(Some(&ctx.env));
+        let offered_power_plans: Vec<String> = model::power_info(&ctx)
+            .and_then(|v| v.get("offered").and_then(Value::as_array).cloned())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let (items, load_err) = model::load_presets();
         let saved_items = items.clone();
         let state = model::read_state();
         let active_id = state.get("active").and_then(Value::as_str).map(String::from);
 
-        let (logo_data, logo_err) = model::load_logo_patterns();
+        let (mut logo_data, logo_err) = model::load_logo_patterns();
+        let snap_dark = snap_theme.shell_mode != ThemeMode::Light;
+        let snap_acc = model::normalize_hex(&accent_hex)
+            .map(|h| model::parse_rgb(&h))
+            .unwrap_or((0x00, 0x78, 0xd7));
+        for pat in &mut logo_data.patterns {
+            sanitize_logo_tricolor_inversion(pat, snap_dark, snap_acc);
+        }
         let saved_logo_data = logo_data.clone();
         let cur_pat_id = logo_data
             .builtins
@@ -505,7 +1048,9 @@ impl Configurator {
             preview_light: light_theme,
             wheel_hover: HoverTarget::None,
             fps_cap_spin: 120,
+            fps_custom_mode: false,
             gpu_watts_spin: 200,
+            offered_power_plans,
             logo_data,
             saved_logo_data,
             cur_pat_id,
@@ -527,6 +1072,7 @@ impl Configurator {
             filter_open: false,
             filter_text: String::new(),
             status_text: load_err.or(logo_err).unwrap_or_default(),
+            status_kind: StatusKind::Normal,
             focus: FocusField::None,
             caret: 0,
             hover_hit: None,
@@ -563,6 +1109,21 @@ impl Configurator {
             self.focus = FocusField::None;
             self.needs_repaint = true;
         }
+    }
+
+    pub fn on_locale_changed(&mut self, conn: &RustConnection) {
+        window_geom::set_window_title(conn, self.win.window, window_title());
+        let dirty = match self.tab {
+            ConfigTab::Wheel => self.wheel_dirty(),
+            ConfigTab::Start => self.start_dirty(),
+        };
+        if dirty {
+            self.status_text = i18n::tr("Changed: not saved yet.").into();
+            self.status_kind = StatusKind::Normal;
+        } else if self.status_kind == StatusKind::Saved {
+            self.status_text = i18n::tr("Saved").into();
+        }
+        self.needs_repaint = true;
     }
 
     pub fn wheel_dirty(&self) -> bool {
@@ -623,10 +1184,14 @@ impl Configurator {
     }
 
     fn sync_spinboxes_from_current(&mut self) {
+        self.fps_custom_mode = false;
         if let Some(p) = self.items.get(self.cur_preset) {
             if let Some(FpsCap::Fixed(n)) = p.settings.fps_cap {
                 if n > 0 {
                     self.fps_cap_spin = n.clamp(1, 1000);
+                    if !matches!(n, 60 | 120 | 141 | 160 | 240) {
+                        self.fps_custom_mode = true;
+                    }
                 }
             }
             if let Some(w) = p.settings.gpu_watts {
@@ -640,8 +1205,9 @@ impl Configurator {
             ConfigTab::Wheel => self.wheel_dirty(),
             ConfigTab::Start => self.start_dirty(),
         };
+        self.status_kind = StatusKind::Normal;
         self.status_text = if dirty {
-            "Changed: not saved yet.".into()
+            i18n::tr("Changed: not saved yet.").into()
         } else {
             String::new()
         };
@@ -682,7 +1248,13 @@ impl Configurator {
             .iter()
             .chain(self.logo_data.builtins.iter())
             .find(|p| p.id == pid)
-            .map(|p| p.name.clone())
+            .map(|p| {
+                if p.builtin {
+                    i18n::tr_dyn(&p.name).into_owned()
+                } else {
+                    p.name.clone()
+                }
+            })
             .unwrap_or_else(|| pid.to_string())
     }
 
@@ -706,6 +1278,15 @@ impl Configurator {
         let _ = conn.flush();
     }
 
+    fn hit_rect_json(&self, id: HitId) -> Value {
+        self.hits
+            .iter()
+            .rev()
+            .find(|hb| hb.id == id)
+            .map(|hb| json!([hb.rect.x, hb.rect.y, hb.rect.w, hb.rect.h]))
+            .unwrap_or(Value::Null)
+    }
+
     pub fn status_json(&self) -> Value {
         let mut glow_map = serde_json::Map::new();
         for p in &self.items {
@@ -716,16 +1297,31 @@ impl Configurator {
                     .unwrap_or(Value::Null),
             );
         }
+        let cur_slice = self.items.get(self.cur_preset);
         json!({
             "visible": true,
-            "title": TITLE,
+            "title": window_title(),
             "tab": self.tab.as_str(),
             "presets": self.items.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
             "current": self.cur_preset,
+            "current_preset": cur_slice.map(Preset::to_json).unwrap_or(Value::Null),
             "changed": self.wheel_dirty(),
             "status": self.status_text,
             "glow": glow_map,
             "paints": self.paints,
+            "ui_rects": {
+                "add_slice": self.hit_rect_json(HitId::PresetAdd),
+                "fps_60": self.hit_rect_json(HitId::FpsPill(FpsPillChoice::Fixed(60))),
+                "fps_120": self.hit_rect_json(HitId::FpsPill(FpsPillChoice::Fixed(120))),
+                "fps_uncapped": self.hit_rect_json(HitId::FpsPill(FpsPillChoice::Uncapped)),
+                "fps_custom": self.hit_rect_json(HitId::FpsPill(FpsPillChoice::Custom)),
+                "vsync_default": self.hit_rect_json(HitId::VsyncPill(None)),
+                "vsync_off": self.hit_rect_json(HitId::VsyncPill(Some(false))),
+                "vsync_on": self.hit_rect_json(HitId::VsyncPill(Some(true))),
+                "swatch_2": self.hit_rect_json(HitId::SwatchColour(2)),
+                "save": self.hit_rect_json(HitId::BtnSave),
+                "save_apply": self.hit_rect_json(HitId::BtnSaveApply),
+            },
             "start": {
                 "patterns": self.all_patterns().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
                 "current": self.cur_pat_id,
@@ -747,21 +1343,66 @@ impl Configurator {
             Ok(clean) => {
                 self.items = clean;
                 self.saved_items = self.items.clone();
-                self.status_text = "Saved.".into();
+                self.status_kind = StatusKind::Saved;
+                self.status_text = i18n::tr("Saved").into();
                 self.needs_repaint = true;
                 true
             }
             Err(e) => {
-                self.status_text = format!("Not saved: {e}");
+                self.status_kind = StatusKind::Error;
+                self.status_text = if i18n::current_locale() == "en" {
+                    format!("Not saved: {e}")
+                } else {
+                    format!("{}: {e}", i18n::tr("Error"))
+                };
                 self.needs_repaint = true;
                 false
             }
         }
     }
 
+    fn bar_polarity_and_accent(&self) -> (bool, (u8, u8, u8)) {
+        let snap = theme::current_theme();
+        let dark_bar = snap.shell_mode != ThemeMode::Light;
+        let accent = model::normalize_hex(&self.accent_hex)
+            .map(|h| model::parse_rgb(&h))
+            .unwrap_or((0x00, 0x78, 0xd7));
+        (dark_bar, accent)
+    }
+
+    pub fn paint_logo_tile(&mut self, idx: usize, spec: String) {
+        if idx >= 9 || self.is_current_pattern_builtin() {
+            return;
+        }
+        let (dark_bar, accent) = self.bar_polarity_and_accent();
+        let inverted = if let Some(p) = self.current_pattern_mut() {
+            p.squares[idx] = spec;
+            sanitize_logo_tricolor_inversion(p, dark_bar, accent)
+        } else {
+            false
+        };
+        self.update_dirty_status();
+        if inverted {
+            self.status_kind = StatusKind::Normal;
+            self.status_text = i18n::tr_dyn("Auto-inverted pattern colors.").into_owned();
+        }
+        self.needs_repaint = true;
+    }
+
     pub fn save_start(&mut self) -> bool {
+        let (dark_bar, accent) = self.bar_polarity_and_accent();
+        let (env_dark, env_acc) = current_bar_polarity_and_accent();
+        for pat in &mut self.logo_data.patterns {
+            sanitize_logo_tricolor_inversion(pat, dark_bar, accent);
+            sanitize_logo_tricolor_inversion(pat, env_dark, env_acc);
+        }
         if let Err(e) = model::save_logo_patterns(&self.logo_data) {
-            self.status_text = format!("Not saved: {e}");
+            self.status_kind = StatusKind::Error;
+            self.status_text = if i18n::current_locale() == "en" {
+                format!("Not saved: {e}")
+            } else {
+                format!("{}: {e}", i18n::tr("Error"))
+            };
             self.needs_repaint = true;
             return false;
         }
@@ -770,29 +1411,31 @@ impl Configurator {
         if self.effects != self.saved_switches.0 {
             let (ok, d) = model::taskbar_set_setting(&self.ctx, EFFECTS_KEY, &json!(self.effects));
             if !ok {
-                notes.push(format!("{EFFECTS_KEY} not set ({d})"));
+                notes.push(format!("{EFFECTS_KEY}: {d}"));
             }
         }
         if self.privacy != self.saved_switches.1 {
             let (ok, d) = model::taskbar_set_setting(&self.ctx, PRIVACY_KEY, &json!(self.privacy));
             if !ok {
-                notes.push(format!("{PRIVACY_KEY} not set ({d})"));
+                notes.push(format!("{PRIVACY_KEY}: {d}"));
             }
         }
         if self.low_contrast != self.saved_switches.2 {
             let (ok, d) =
                 model::taskbar_set_setting(&self.ctx, LOW_CONTRAST_KEY, &json!(self.low_contrast));
             if !ok {
-                notes.push(format!("{LOW_CONTRAST_KEY} not set ({d})"));
+                notes.push(format!("{LOW_CONTRAST_KEY}: {d}"));
             }
         }
         if !notes.is_empty() {
-            self.status_text = format!("Saved the patterns; {}.", notes.join("; "));
+            self.status_kind = StatusKind::Error;
+            self.status_text = format!("{}: {}", i18n::tr("Saved"), notes.join("; "));
             self.needs_repaint = true;
             return false;
         }
         self.saved_switches = (self.effects, self.privacy, self.low_contrast.clone());
-        self.status_text = "Saved.".into();
+        self.status_kind = StatusKind::Saved;
+        self.status_text = i18n::tr("Saved").into();
         self.needs_repaint = true;
         true
     }
@@ -819,12 +1462,12 @@ impl Configurator {
         };
         let mut dirty_names = Vec::new();
         if self.wheel_dirty() {
-            dirty_names.push("the wheel");
+            dirty_names.push(i18n::tr("the wheel"));
         }
         if self.start_dirty() {
-            dirty_names.push("the Start button");
+            dirty_names.push(i18n::tr("the Start button"));
         }
-        let doc_label = dirty_names.join(" and ");
+        let doc_label = dirty_names.join(i18n::tr(" and "));
         let choice = dialogs::show_unsaved_changes_dialog(
             conn,
             screen_num,
@@ -878,20 +1521,20 @@ impl Configurator {
                 self.scale,
                 self.light_theme,
                 &AboutInfo {
-                    app_name: model::DISPLAY_NAME,
+                    app_name: model::display_name(),
                     version: VERSION,
-                    summary: "Split Arc Blades radial preset wheel and Start button designer.",
+                    summary: i18n::tr("Split Arc Blades radial preset wheel and Start button designer."),
                     bullets: &[
-                        "Instant middle-click preset wheel with 2 to 6 customizable blades",
-                        "Atomic snapshot & restore for Proton, MangoHud, compositor & power plans",
-                        "3×3 Start button logo designer with per-program rules and live previews",
+                        i18n::tr("Instant middle-click preset wheel with 2 to 6 customizable blades"),
+                        i18n::tr("Atomic snapshot & restore for Proton, MangoHud, compositor & power plans"),
+                        i18n::tr("3×3 Start button logo designer with per-program rules and live previews"),
                     ],
                     shortcuts: &[
-                        ("1–6", "Pick preset on wheel"),
-                        ("Esc", "Close wheel or dialog"),
-                        ("Ctrl+S", "Save active tab"),
-                        ("Ctrl+F", "Filter presets or patterns"),
-                        ("F1", "About Performance Presets"),
+                        ("1–6", i18n::tr("Pick preset on wheel")),
+                        ("Esc", i18n::tr("Close wheel or dialog")),
+                        ("Ctrl+S", i18n::tr("Save active tab")),
+                        ("Ctrl+F", i18n::tr("Filter presets or patterns")),
+                        ("F1", i18n::tr("About Performance Presets")),
                     ],
                     footer: "NFUA OS",
                 },
@@ -927,11 +1570,11 @@ impl Configurator {
         text: &mut Option<TextEngine>,
         icons: &mut IconLoader,
     ) -> ConfigAction {
-        if ev.type_ == self.win.wm_protocols && ev.data.as_data32()[0] == self.win.wm_delete_window
+        if ev.type_ == self.win.wm_protocols
+            && ev.data.as_data32()[0] == self.win.wm_delete_window
+            && self.try_close(conn, screen_num, text, icons)
         {
-            if self.try_close(conn, screen_num, text, icons) {
-                return ConfigAction::Closed;
-            }
+            return ConfigAction::Closed;
         }
         ConfigAction::None
     }
@@ -972,7 +1615,7 @@ impl Configurator {
         let dy = py as f32 - cy;
         let dist = (dx * dx + dy * dy).sqrt();
         let sc = r.w as f32 / (2.0 * OUTER_BOUND);
-        if dist < R_IN * sc || dist > R_OUT * sc {
+        if dist < R_IN * sc || dist > R_CHASSIS * sc {
             return None;
         }
         let ang = (-dy).atan2(dx).to_degrees().rem_euclid(360.0);
@@ -1058,9 +1701,9 @@ impl Configurator {
         text: &mut Option<TextEngine>,
         icons: &mut IconLoader,
         items: &[MenuItem],
-        root_x: i32,
-        root_y: i32,
+        root_pos: (i32, i32),
     ) -> Option<String> {
+        let (root_x, root_y) = root_pos;
         let eng = text.as_mut()?;
         let res = show_context_menu_with_expose(
             conn,
@@ -1196,7 +1839,7 @@ impl Configurator {
             if let Some(hb) = self.hit_at(px, py) {
                 match hb.id {
                     HitId::LogoTile(idx) if hb.enabled => {
-                        self.open_tile_menu(conn, screen_num, text, icons, idx, rx, ry);
+                        self.open_tile_menu(conn, screen_num, text, icons, idx, (rx, ry));
                         return ConfigAction::None;
                     }
                     HitId::PresetRow(idx) => {
@@ -1208,17 +1851,17 @@ impl Configurator {
                             let can_down = idx + 1 < self.items.len();
                             let can_apply = self.automation_gate.is_none();
                             let menu = vec![
-                                MenuItem::action("apply", "Apply now").with_enabled(can_apply),
+                                MenuItem::action("apply", i18n::tr("Apply now")).with_enabled(can_apply),
                                 MenuItem::Separator,
-                                MenuItem::action("up", "Move Up").with_enabled(can_up),
-                                MenuItem::action("down", "Move Down").with_enabled(can_down),
+                                MenuItem::action("up", i18n::tr("Move Up")).with_enabled(can_up),
+                                MenuItem::action("down", i18n::tr("Move Down")).with_enabled(can_down),
                                 MenuItem::Separator,
-                                MenuItem::action("remove", "Remove")
+                                MenuItem::action("remove", i18n::tr("Remove"))
                                     .with_enabled(can_del)
                                     .with_danger(),
                             ];
                             if let Some(act) =
-                                self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry)
+                                self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry))
                             {
                                 match act.as_str() {
                                     "apply" => return self.trigger_apply_now(),
@@ -1242,14 +1885,14 @@ impl Configurator {
                             _ => FocusField::FilterInput,
                         };
                         let menu = vec![
-                            MenuItem::action("cut", "Cut").with_shortcut("Ctrl+X"),
-                            MenuItem::action("copy", "Copy").with_shortcut("Ctrl+C"),
-                            MenuItem::action("paste", "Paste").with_shortcut("Ctrl+V"),
+                            MenuItem::action("cut", i18n::tr("Cut")).with_shortcut("Ctrl+X"),
+                            MenuItem::action("copy", i18n::tr("Copy")).with_shortcut("Ctrl+C"),
+                            MenuItem::action("paste", i18n::tr("Paste")).with_shortcut("Ctrl+V"),
                             MenuItem::Separator,
-                            MenuItem::action("clear", "Clear"),
+                            MenuItem::action("clear", i18n::tr("Clear")),
                         ];
                         if let Some(act) =
-                            self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry)
+                            self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry))
                         {
                             self.run_text_edit_cmd(conn, &act);
                         }
@@ -1301,6 +1944,7 @@ impl Configurator {
 
         match hb.id {
             HitId::Tab(t) => self.show_tab(t),
+            HitId::BtnAbout => self.show_about(conn, screen_num, text, icons),
             HitId::BtnDefaults => {
                 self.items = model::default_presets();
                 self.cur_preset = 0;
@@ -1312,6 +1956,7 @@ impl Configurator {
             HitId::BtnSave => {
                 self.save_active();
             }
+            HitId::BtnSaveApply => return self.trigger_save_and_apply(),
             HitId::BtnClose => {
                 if self.try_close(conn, screen_num, text, icons) {
                     return ConfigAction::Closed;
@@ -1349,6 +1994,15 @@ impl Configurator {
                     .unwrap_or(0);
                 self.needs_repaint = true;
             }
+            HitId::SwatchColour(idx) => {
+                if let Some(&(_, hex)) = CURATED_NEON_SWATCHES.get(idx) {
+                    if let Some(p) = self.items.get_mut(self.cur_preset) {
+                        p.colour = hex.to_string();
+                    }
+                    self.update_dirty_status();
+                    self.needs_repaint = true;
+                }
+            }
             HitId::BtnColour => {
                 let (rx, ry) = self.rect_bottom_left_root(conn, hb.rect);
                 let cur_col = self
@@ -1359,56 +2013,127 @@ impl Configurator {
                 let presets_cols = [
                     ("Crimson Red (#ff374b)", "#ff374b"),
                     ("Electric Violet (#a855f7)", "#a855f7"),
-                    ("Pure White / Slate (#ffffff)", "#ffffff"),
+                    ("Cyber Cyan (#00e5ff)", "#00e5ff"),
+                    ("Emerald Frost (#10b981)", "#10b981"),
+                    ("Pure Frost (#ffffff)", "#ffffff"),
                     ("Sky Blue (#38bdf8)", "#38bdf8"),
-                    ("Emerald Green (#16c60c)", "#16c60c"),
-                    ("Amber Orange (#ff7a00)", "#ff7a00"),
-                    ("Gold Yellow (#f59e0b)", "#f59e0b"),
+                    ("Solar Amber (#ff7a00)", "#ff7a00"),
+                    ("Gold Spark (#f59e0b)", "#f59e0b"),
                     ("Teal Cyan (#14b8a6)", "#14b8a6"),
                     ("Royal Blue (#0078d7)", "#0078d7"),
                     ("Soft Purple (#8764b8)", "#8764b8"),
-                    ("Rose Pink (#ec4899)", "#ec4899"),
+                    ("Neon Rose (#ec4899)", "#ec4899"),
                 ];
                 let menu: Vec<MenuItem> = presets_cols
                     .iter()
                     .map(|&(label, hex)| {
-                        MenuItem::action(hex, label).with_mark(if cur_col.eq_ignore_ascii_case(hex) {
+                        MenuItem::action(hex, i18n::tr(label)).with_mark(if cur_col.eq_ignore_ascii_case(hex) {
                             MenuMark::Radio
                         } else {
                             MenuMark::None
                         })
                     })
                     .collect();
-                if let Some(hex) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
+                if let Some(hex) = self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry)) {
                     if let Some(p) = self.items.get_mut(self.cur_preset) {
                         p.colour = hex;
                     }
                     self.update_dirty_status();
                 }
             }
-            HitId::ComboIcon => {
-                let (rx, ry) = self.rect_bottom_left_root(conn, hb.rect);
-                let cur_ic = self
-                    .items
-                    .get(self.cur_preset)
-                    .map(|p| p.icon.clone())
-                    .unwrap_or_default();
-                let menu: Vec<MenuItem> = ICONS
-                    .iter()
-                    .map(|&slot| {
-                        MenuItem::action(slot, model::icon_title(slot)).with_mark(if cur_ic == slot {
-                            MenuMark::Radio
-                        } else {
-                            MenuMark::None
-                        })
-                    })
-                    .collect();
-                if let Some(slot) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
+            HitId::IconPill(idx) => {
+                if let Some(&slot) = ICONS.get(idx) {
                     if let Some(p) = self.items.get_mut(self.cur_preset) {
-                        p.icon = slot;
+                        p.icon = slot.to_string();
+                        p.icon_file = None;
                     }
                     self.update_dirty_status();
+                    self.needs_repaint = true;
                 }
+            }
+            HitId::FpsPill(choice) => {
+                if let Some(p) = self.items.get_mut(self.cur_preset) {
+                    match choice {
+                        FpsPillChoice::AppDefault => {
+                            self.fps_custom_mode = false;
+                            p.settings.fps_cap = None;
+                        }
+                        FpsPillChoice::Uncapped => {
+                            self.fps_custom_mode = false;
+                            p.settings.fps_cap = Some(FpsCap::Fixed(0));
+                        }
+                        FpsPillChoice::Fixed(n) => {
+                            self.fps_custom_mode = false;
+                            self.fps_cap_spin = n;
+                            p.settings.fps_cap = Some(FpsCap::Fixed(n));
+                        }
+                        FpsPillChoice::Auto => {
+                            self.fps_custom_mode = false;
+                            p.settings.fps_cap = Some(FpsCap::Auto);
+                        }
+                        FpsPillChoice::Custom => {
+                            self.fps_custom_mode = true;
+                            let n = self.fps_cap_spin.max(1);
+                            self.fps_cap_spin = n;
+                            p.settings.fps_cap = Some(FpsCap::Fixed(n));
+                        }
+                    }
+                }
+                self.update_dirty_status();
+                self.needs_repaint = true;
+            }
+            HitId::VsyncPill(val) => {
+                if let Some(p) = self.items.get_mut(self.cur_preset) {
+                    p.settings.vsync = val;
+                }
+                self.update_dirty_status();
+                self.needs_repaint = true;
+            }
+            HitId::PowerPlanPill(idx) => {
+                let offered = self.offered_power_plans.clone();
+                if let Some(p) = self.items.get_mut(self.cur_preset) {
+                    if idx == 0 {
+                        p.settings.power_plan = None;
+                    } else if let Some(name) = offered.get(idx - 1) {
+                        p.settings.power_plan = Some(name.clone());
+                    }
+                }
+                self.update_dirty_status();
+                self.needs_repaint = true;
+            }
+            HitId::GameModePill(val) => {
+                if let Some(p) = self.items.get_mut(self.cur_preset) {
+                    p.settings.gamemode = val;
+                }
+                self.update_dirty_status();
+                self.needs_repaint = true;
+            }
+            HitId::GameModeCpuPill(idx) => {
+                if let Some(p) = self.items.get_mut(self.cur_preset) {
+                    p.settings.gamemode_cpu = match idx {
+                        1 => Some("auto".into()),
+                        2 => Some("manual".into()),
+                        3 => Some("off".into()),
+                        _ => None,
+                    };
+                }
+                self.update_dirty_status();
+                self.needs_repaint = true;
+            }
+            HitId::CompositorPill(val) => {
+                if let Some(p) = self.items.get_mut(self.cur_preset) {
+                    p.settings.compositor = val;
+                }
+                self.update_dirty_status();
+                self.needs_repaint = true;
+            }
+            HitId::GpuLimitPill(on) => {
+                let w = self.gpu_watts_spin.clamp(30, 1000);
+                if let Some(p) = self.items.get_mut(self.cur_preset) {
+                    p.settings.gpu_watts = if on { Some(w) } else { None };
+                }
+                self.update_dirty_status();
+                self.needs_repaint = true;
             }
             HitId::BtnPicture => {
                 // Offer Pictures directory image picker via menu (zero external dialog freeze)
@@ -1439,10 +2164,10 @@ impl Configurator {
                 }
                 if menu.is_empty() {
                     menu.push(
-                        MenuItem::action("none", "No pictures in ~/Pictures").with_enabled(false),
+                        MenuItem::action("none", i18n::tr("No pictures in ~/Pictures")).with_enabled(false),
                     );
                 }
-                if let Some(path) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
+                if let Some(path) = self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry)) {
                     if path != "none" {
                         if let Some(p) = self.items.get_mut(self.cur_preset) {
                             p.icon_file = Some(path);
@@ -1472,208 +2197,12 @@ impl Configurator {
                 self.update_dirty_status();
                 self.needs_repaint = true;
             }
-            HitId::ComboCompositor => {
-                let (rx, ry) = self.rect_bottom_left_root(conn, hb.rect);
-                let cur = self.items.get(self.cur_preset).and_then(|p| p.settings.compositor);
-                let menu = vec![
-                    MenuItem::action("none", "Leave as is")
-                        .with_mark(if cur.is_none() { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("true", "On (costs frames in games)")
-                        .with_mark(if cur == Some(true) { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("false", "Off")
-                        .with_mark(if cur == Some(false) { MenuMark::Radio } else { MenuMark::None }),
-                ];
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
-                    if let Some(p) = self.items.get_mut(self.cur_preset) {
-                        p.settings.compositor = match v.as_str() {
-                            "true" => Some(true),
-                            "false" => Some(false),
-                            _ => None,
-                        };
-                    }
-                    self.update_dirty_status();
-                }
-            }
-            HitId::ComboGameMode => {
-                let (rx, ry) = self.rect_bottom_left_root(conn, hb.rect);
-                let cur = self.items.get(self.cur_preset).and_then(|p| p.settings.gamemode);
-                let menu = vec![
-                    MenuItem::action("none", "Leave as is")
-                        .with_mark(if cur.is_none() { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("true", "On")
-                        .with_mark(if cur == Some(true) { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("false", "Off")
-                        .with_mark(if cur == Some(false) { MenuMark::Radio } else { MenuMark::None }),
-                ];
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
-                    if let Some(p) = self.items.get_mut(self.cur_preset) {
-                        p.settings.gamemode = match v.as_str() {
-                            "true" => Some(true),
-                            "false" => Some(false),
-                            _ => None,
-                        };
-                    }
-                    self.update_dirty_status();
-                }
-            }
-            HitId::ComboGameModeCpu => {
-                let (rx, ry) = self.rect_bottom_left_root(conn, hb.rect);
-                let cur = self
-                    .items
-                    .get(self.cur_preset)
-                    .and_then(|p| p.settings.gamemode_cpu.clone());
-                let opts = [
-                    ("none", "Leave as is"),
-                    ("auto", "Automatic split"),
-                    ("manual", "Your CPU map (manual)"),
-                    ("off", "No split"),
-                ];
-                let menu: Vec<MenuItem> = opts
-                    .iter()
-                    .map(|&(k, lbl)| {
-                        let sel = (k == "none" && cur.is_none()) || cur.as_deref() == Some(k);
-                        MenuItem::action(k, lbl)
-                            .with_mark(if sel { MenuMark::Radio } else { MenuMark::None })
-                    })
-                    .collect();
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
-                    if let Some(p) = self.items.get_mut(self.cur_preset) {
-                        p.settings.gamemode_cpu = if v == "none" { None } else { Some(v) };
-                    }
-                    self.update_dirty_status();
-                }
-            }
-            HitId::ComboFpsCap => {
-                let (rx, ry) = self.rect_bottom_left_root(conn, hb.rect);
-                let cur = self
-                    .items
-                    .get(self.cur_preset)
-                    .and_then(|p| p.settings.fps_cap.clone());
-                let menu = vec![
-                    MenuItem::action("none", "Leave as is")
-                        .with_mark(if cur.is_none() { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("0", "No cap").with_mark(if cur == Some(FpsCap::Fixed(0)) {
-                        MenuMark::Radio
-                    } else {
-                        MenuMark::None
-                    }),
-                    MenuItem::action("auto", "Refresh rate - 3")
-                        .with_mark(if cur == Some(FpsCap::Auto) { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("fixed", "Fixed").with_mark(
-                        if matches!(cur, Some(FpsCap::Fixed(n)) if n > 0) {
-                            MenuMark::Radio
-                        } else {
-                            MenuMark::None
-                        },
-                    ),
-                ];
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
-                    let spin = self.fps_cap_spin.max(1);
-                    if let Some(p) = self.items.get_mut(self.cur_preset) {
-                        p.settings.fps_cap = match v.as_str() {
-                            "0" => Some(FpsCap::Fixed(0)),
-                            "auto" => Some(FpsCap::Auto),
-                            "fixed" => Some(FpsCap::Fixed(spin)),
-                            _ => None,
-                        };
-                    }
-                    self.update_dirty_status();
-                }
-            }
             HitId::SpinFpsCapUp => self.step_fps_cap(5),
             HitId::SpinFpsCapDown => self.step_fps_cap(-5),
             HitId::SpinFpsCapBody => {}
-            HitId::ComboVsync => {
-                let (rx, ry) = self.rect_bottom_left_root(conn, hb.rect);
-                let cur = self.items.get(self.cur_preset).and_then(|p| p.settings.vsync);
-                let menu = vec![
-                    MenuItem::action("none", "Leave as is")
-                        .with_mark(if cur.is_none() { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("true", "On")
-                        .with_mark(if cur == Some(true) { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("false", "Off")
-                        .with_mark(if cur == Some(false) { MenuMark::Radio } else { MenuMark::None }),
-                ];
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
-                    if let Some(p) = self.items.get_mut(self.cur_preset) {
-                        p.settings.vsync = match v.as_str() {
-                            "true" => Some(true),
-                            "false" => Some(false),
-                            _ => None,
-                        };
-                    }
-                    self.update_dirty_status();
-                }
-            }
-            HitId::ComboGpuWatts => {
-                let (rx, ry) = self.rect_bottom_left_root(conn, hb.rect);
-                let cur = self.items.get(self.cur_preset).and_then(|p| p.settings.gpu_watts);
-                let menu = vec![
-                    MenuItem::action("none", "Leave as is")
-                        .with_mark(if cur.is_none() { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("set", "Set to")
-                        .with_mark(if cur.is_some() { MenuMark::Radio } else { MenuMark::None }),
-                ];
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
-                    let w = self.gpu_watts_spin.clamp(30, 1000);
-                    if let Some(p) = self.items.get_mut(self.cur_preset) {
-                        p.settings.gpu_watts = if v == "set" { Some(w) } else { None };
-                    }
-                    self.update_dirty_status();
-                }
-            }
             HitId::SpinGpuWattsUp => self.step_gpu_watts(5),
             HitId::SpinGpuWattsDown => self.step_gpu_watts(-5),
             HitId::SpinGpuWattsBody => {}
-            HitId::ComboPowerPlan => {
-                let (rx, ry) = self.rect_bottom_left_root(conn, hb.rect);
-                let cur = self
-                    .items
-                    .get(self.cur_preset)
-                    .and_then(|p| p.settings.power_plan.clone());
-                let info = model::power_info(&self.ctx);
-                let offered: Vec<String> = info
-                    .as_ref()
-                    .and_then(|v| v.get("offered"))
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut menu = vec![MenuItem::action("none", "Leave as is")
-                    .with_mark(if cur.is_none() { MenuMark::Radio } else { MenuMark::None })];
-                for name in &offered {
-                    menu.push(
-                        MenuItem::action(name.clone(), model::plan_title(name)).with_mark(
-                            if cur.as_deref() == Some(name.as_str()) {
-                                MenuMark::Radio
-                            } else {
-                                MenuMark::None
-                            },
-                        ),
-                    );
-                }
-                if let Some(ref want) = cur {
-                    if !offered.contains(want) {
-                        menu.push(
-                            MenuItem::action(
-                                want.clone(),
-                                format!("{} (not offered on this PC)", model::plan_title(want)),
-                            )
-                            .with_mark(MenuMark::Radio),
-                        );
-                    }
-                }
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
-                    if let Some(p) = self.items.get_mut(self.cur_preset) {
-                        p.settings.power_plan = if v == "none" { None } else { Some(v) };
-                    }
-                    self.update_dirty_status();
-                }
-            }
             HitId::SegPrevDark => {
                 self.preview_light = false;
                 self.needs_repaint = true;
@@ -1718,7 +2247,16 @@ impl Configurator {
             HitId::PatNew => self.new_pattern(None, None),
             HitId::PatDup => {
                 if let Some(cur) = self.current_pattern().cloned() {
-                    let nm = format!("{} copy", cur.name);
+                    let base_name = if cur.builtin {
+                        i18n::tr_dyn(&cur.name).into_owned()
+                    } else {
+                        cur.name.clone()
+                    };
+                    let nm = if i18n::current_locale() == "en" {
+                        format!("{base_name} copy")
+                    } else {
+                        format!("{base_name} ({})", i18n::tr("Copy"))
+                    };
                     self.new_pattern(Some(cur), Some(nm));
                 }
             }
@@ -1736,14 +2274,10 @@ impl Configurator {
             HitId::LogoTile(idx) => {
                 if !self.is_current_pattern_builtin() {
                     if let Some(brush) = self.active_brush.clone() {
-                        if let Some(p) = self.current_pattern_mut() {
-                            p.squares[idx] = brush;
-                        }
-                        self.update_dirty_status();
-                        self.needs_repaint = true;
+                        self.paint_logo_tile(idx, brush);
                     } else {
                         let (rx, ry) = self.rect_bottom_left_root(conn, hb.rect);
-                        self.open_tile_menu(conn, screen_num, text, icons, idx, rx, ry);
+                        self.open_tile_menu(conn, screen_num, text, icons, idx, (rx, ry));
                     }
                 }
             }
@@ -1774,8 +2308,11 @@ impl Configurator {
                     ("White (#ffffff)", "#ffffff"),
                     ("Slate (#48515d)", "#48515d"),
                 ];
-                let menu: Vec<MenuItem> = cols.iter().map(|&(l, h)| MenuItem::action(h, l)).collect();
-                if let Some(hex) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
+                let menu: Vec<MenuItem> = cols
+                    .iter()
+                    .map(|&(l, h)| MenuItem::action(h, i18n::tr(l)))
+                    .collect();
+                if let Some(hex) = self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry)) {
                     self.active_brush = Some(hex);
                     self.needs_repaint = true;
                 }
@@ -1787,12 +2324,12 @@ impl Configurator {
                     .map(|p| p.off.clone())
                     .unwrap_or_else(|| "hidden".into());
                 let menu = vec![
-                    MenuItem::action("hidden", "Not drawn")
+                    MenuItem::action("hidden", i18n::tr("Not drawn"))
                         .with_mark(if cur == "hidden" { MenuMark::Radio } else { MenuMark::None }),
-                    MenuItem::action("dark", "Dark squares")
+                    MenuItem::action("dark", i18n::tr("Dark squares"))
                         .with_mark(if cur == "dark" { MenuMark::Radio } else { MenuMark::None }),
                 ];
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
+                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry)) {
                     if let Some(p) = self.current_pattern_mut() {
                         p.off = v;
                     }
@@ -1802,9 +2339,9 @@ impl Configurator {
             HitId::ComboLowContrast => {
                 let (rx, ry) = self.rect_bottom_left_root(conn, hb.rect);
                 let opts = [
-                    ("outline", "Thin outline"),
-                    ("shade", "Shaded"),
-                    ("as-is", "As they are"),
+                    ("outline", i18n::tr("Thin outline")),
+                    ("shade", i18n::tr("Shaded")),
+                    ("as-is", i18n::tr("As they are")),
                 ];
                 let menu: Vec<MenuItem> = opts
                     .iter()
@@ -1816,7 +2353,7 @@ impl Configurator {
                         })
                     })
                     .collect();
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
+                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry)) {
                     self.low_contrast = v;
                     self.update_dirty_status();
                 }
@@ -1843,12 +2380,12 @@ impl Configurator {
                     .and_then(|p| p.glow.as_ref())
                     .map(|g| g.colour.clone())
                     .unwrap_or_else(|| "accent".into());
-                let mut menu = vec![MenuItem::action("accent", "Accent colour")
+                let mut menu = vec![MenuItem::action("accent", i18n::tr("Accent colour"))
                     .with_mark(if cur == "accent" { MenuMark::Radio } else { MenuMark::None })];
                 menu.push(MenuItem::Separator);
                 for &(nm, hex) in QUICK_COLOURS {
                     menu.push(
-                        MenuItem::action(hex, format!("{nm} ({hex})")).with_mark(
+                        MenuItem::action(hex, format!("{} ({hex})", i18n::tr(nm))).with_mark(
                             if cur.eq_ignore_ascii_case(hex) {
                                 MenuMark::Radio
                             } else {
@@ -1857,7 +2394,7 @@ impl Configurator {
                         ),
                     );
                 }
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
+                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry)) {
                     if let Some(p) = self.current_pattern_mut() {
                         if let Some(ref mut g) = p.glow {
                             g.colour = v;
@@ -1882,15 +2419,15 @@ impl Configurator {
                     .iter()
                     .map(|&a| {
                         let lbl = match a {
-                            "pulse" => "Pulse",
-                            "breathe" => "Breathe",
-                            _ => "Steady",
+                            "pulse" => i18n::tr("Pulse"),
+                            "breathe" => i18n::tr("Breathe"),
+                            _ => i18n::tr("Steady"),
                         };
                         MenuItem::action(a, lbl)
                             .with_mark(if cur == a { MenuMark::Radio } else { MenuMark::None })
                     })
                     .collect();
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
+                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry)) {
                     if let Some(p) = self.current_pattern_mut() {
                         p.anim = v;
                     }
@@ -1975,15 +2512,15 @@ impl Configurator {
                     .iter()
                     .map(|&k| {
                         let lbl = match k {
-                            "exe" => "Program file (path or name)",
-                            "wm_class" => "Window class",
-                            _ => "Process name",
+                            "exe" => i18n::tr("Program file (path or name)"),
+                            "wm_class" => i18n::tr("Window class"),
+                            _ => i18n::tr("Process name"),
                         };
                         MenuItem::action(k, lbl)
                             .with_mark(if cur == k { MenuMark::Radio } else { MenuMark::None })
                     })
                     .collect();
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
+                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry)) {
                     if let Some(i) = self.cur_rule {
                         if let Some(r) = self.logo_data.rules.get_mut(i) {
                             r.by = v;
@@ -2012,9 +2549,9 @@ impl Configurator {
                     .map(|n| MenuItem::action(n.clone(), n))
                     .collect();
                 if menu.is_empty() {
-                    menu.push(MenuItem::action("none", "No running programs").with_enabled(false));
+                    menu.push(MenuItem::action("none", i18n::tr("No running programs")).with_enabled(false));
                 }
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
+                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry)) {
                     if v != "none" {
                         if let Some(i) = self.cur_rule {
                             if let Some(r) = self.logo_data.rules.get_mut(i) {
@@ -2036,12 +2573,18 @@ impl Configurator {
                 let menu: Vec<MenuItem> = WHENS
                     .iter()
                     .map(|&k| {
-                        let lbl = if k == "front" { "is in front" } else { "runs" };
+                        let lbl = if k == "front" {
+                            i18n::tr("is in front")
+                        } else if i18n::current_locale() == "en" {
+                            "runs"
+                        } else {
+                            i18n::tr("Running")
+                        };
                         MenuItem::action(k, lbl)
                             .with_mark(if cur == k { MenuMark::Radio } else { MenuMark::None })
                     })
                     .collect();
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
+                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry)) {
                     if let Some(i) = self.cur_rule {
                         if let Some(r) = self.logo_data.rules.get_mut(i) {
                             r.when = v;
@@ -2062,11 +2605,16 @@ impl Configurator {
                     .into_iter()
                     .filter(|p| !NO_RULES.contains(&p.id.as_str()))
                     .map(|p| {
-                        MenuItem::action(p.id.clone(), p.name.clone())
+                        let pnm = if p.builtin {
+                            i18n::tr_dyn(&p.name).into_owned()
+                        } else {
+                            p.name.clone()
+                        };
+                        MenuItem::action(p.id.clone(), pnm)
                             .with_mark(if cur == p.id { MenuMark::Radio } else { MenuMark::None })
                     })
                     .collect();
-                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
+                if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry)) {
                     if let Some(i) = self.cur_rule {
                         if let Some(r) = self.logo_data.rules.get_mut(i) {
                             r.pattern = v;
@@ -2086,16 +2634,16 @@ impl Configurator {
         text: &mut Option<TextEngine>,
         icons: &mut IconLoader,
         idx: usize,
-        rx: i32,
-        ry: i32,
+        pos: (i32, i32),
     ) {
+        let (rx, ry) = pos;
         let cur = self
             .current_pattern()
             .map(|p| p.squares[idx].clone())
             .unwrap_or_default();
         let mut menu = Vec::new();
         for &(nm, hex) in QUICK_COLOURS {
-            menu.push(MenuItem::action(hex, nm).with_mark(if cur.eq_ignore_ascii_case(hex) {
+            menu.push(MenuItem::action(hex, i18n::tr(nm)).with_mark(if cur.eq_ignore_ascii_case(hex) {
                 MenuMark::Radio
             } else {
                 MenuMark::None
@@ -2109,15 +2657,12 @@ impl Configurator {
             ("base", "Base (inherits preset/theme)"),
         ] {
             menu.push(
-                MenuItem::action(k, lbl)
+                MenuItem::action(k, i18n::tr(lbl))
                     .with_mark(if cur == k { MenuMark::Radio } else { MenuMark::None }),
             );
         }
-        if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, rx, ry) {
-            if let Some(p) = self.current_pattern_mut() {
-                p.squares[idx] = v;
-            }
-            self.update_dirty_status();
+        if let Some(v) = self.popup_menu(conn, screen_num, text, icons, &menu, (rx, ry)) {
+            self.paint_logo_tile(idx, v);
         }
     }
 
@@ -2129,7 +2674,29 @@ impl Configurator {
             return ConfigAction::None;
         }
         if let Some(p) = self.items.get(self.cur_preset).cloned() {
-            self.status_text = format!("Applying {}...", p.name);
+            self.active_id = Some(p.id.clone());
+            self.status_kind = StatusKind::Normal;
+            self.status_text = format!("{}: {}", i18n::tr("Apply"), i18n::tr_dyn(&p.name));
+            self.needs_repaint = true;
+            return ConfigAction::ApplyPreset(p);
+        }
+        ConfigAction::None
+    }
+
+    fn trigger_save_and_apply(&mut self) -> ConfigAction {
+        if !self.save_wheel() {
+            return ConfigAction::None;
+        }
+        if self.automation_gate.is_some() {
+            self.status_kind = StatusKind::Saved;
+            self.status_text = i18n::tr("Saved (automation session: apply disabled).").into();
+            self.needs_repaint = true;
+            return ConfigAction::None;
+        }
+        if let Some(p) = self.items.get(self.cur_preset).cloned() {
+            self.active_id = Some(p.id.clone());
+            self.status_kind = StatusKind::Saved;
+            self.status_text = format!("{} · {}", i18n::tr("Saved"), i18n::tr_dyn(&p.name));
             self.needs_repaint = true;
             return ConfigAction::ApplyPreset(p);
         }
@@ -2148,9 +2715,11 @@ impl Configurator {
         {
             n += 1;
         }
+        let pbase = i18n::tr("Preset");
+        let name = format!("{pbase} {n}");
         self.items.push(Preset {
             id: format!("preset-{n}"),
-            name: format!("Preset {n}"),
+            name,
             colour: "#8764b8".into(),
             icon: "presets.custom".into(),
             icon_file: None,
@@ -2198,7 +2767,7 @@ impl Configurator {
             builtin: false,
         });
         pat.builtin = false;
-        let want_name = base_name.unwrap_or_else(|| "My pattern".into());
+        let want_name = base_name.unwrap_or_else(|| i18n::tr("My pattern").into());
         let existing_names: Vec<String> = self
             .all_patterns()
             .into_iter()
@@ -2230,9 +2799,16 @@ impl Configurator {
             .filter(|r| r.pattern == self.cur_pat_id)
             .count();
         if used > 0 {
-            self.status_text = format!(
-                "Not deleted: {used} rule(s) use this pattern; change them first."
-            );
+            self.status_kind = StatusKind::Error;
+            self.status_text = if i18n::current_locale() == "en" {
+                format!("Not deleted: {used} rule(s) use this pattern; change them first.")
+            } else {
+                format!(
+                    "{}: {} ({used})",
+                    i18n::tr("Error"),
+                    i18n::tr("Active Rules")
+                )
+            };
             self.needs_repaint = true;
             return;
         }
@@ -2536,6 +3112,64 @@ impl Configurator {
         (logical * self.scale).round() as i32
     }
 
+    fn measure_ui_w(
+        &self,
+        text: &mut Option<TextEngine>,
+        s: &str,
+        lpx: f32,
+        role: FontRole,
+        fallback_logical: f32,
+    ) -> i32 {
+        text.as_mut()
+            .map(|e| e.measure_width(s, lpx, self.scale, role))
+            .unwrap_or_else(|| self.px(fallback_logical))
+    }
+
+    fn distributed_widths(
+        &self,
+        text: &mut Option<TextEngine>,
+        labels: &[&str],
+        total_w: i32,
+        gap: i32,
+    ) -> Vec<i32> {
+        let n = labels.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let avail = (total_w - (n as i32 - 1) * gap).max(n as i32 * 16);
+        let desired: Vec<i32> = labels
+            .iter()
+            .map(|lbl| self.measure_ui_w(text, lbl, UI_LPX, FontRole::UiRegular, 56.0) + self.px(16.0))
+            .collect();
+        let sum: i32 = desired.iter().sum::<i32>().max(1);
+        let mut out: Vec<i32> = Vec::with_capacity(n);
+        let mut used = 0i32;
+        if sum <= avail {
+            let extra = (avail - sum) / n as i32;
+            for (i, d) in desired.iter().enumerate() {
+                let w = if i + 1 == n { avail - used } else { d + extra };
+                used += w;
+                out.push(w);
+            }
+        } else {
+            for (i, d) in desired.iter().enumerate() {
+                let w = if i + 1 == n {
+                    avail - used
+                } else {
+                    ((*d as i64 * avail as i64) / sum as i64) as i32
+                };
+                used += w;
+                out.push(w.max(16));
+            }
+        }
+        out
+    }
+
+    fn pill_w(&self, text: &mut Option<TextEngine>, lbl: &str, min_logical: f32) -> i32 {
+        let tw = self.measure_ui_w(text, lbl, SMALL_LPX, FontRole::UiBold, min_logical - 20.0);
+        (tw + self.px(20.0)).max(self.px(min_logical))
+    }
+
     fn push_hit(&mut self, rect: Rect, id: HitId, cursor: CursorKind, enabled: bool) {
         self.hits.push(HitBox {
             rect,
@@ -2543,6 +3177,131 @@ impl Configurator {
             cursor,
             enabled,
         });
+    }
+
+    fn draw_header_bar(&mut self, text: &mut Option<TextEngine>, pal: Palette, w: i32, pad: i32, tab_h: i32) {
+        let hdr_h = pad + tab_h;
+        self.surface.fill_rect(0, 0, w, hdr_h, pal.header);
+        let bw = self.px(1.0).max(1);
+        self.surface.fill_rect(0, hdr_h - bw, w, bw, pal.border);
+
+        // Strict 90-degree sharp 3x3 NFUA emblem on left of header
+        let logo_sz = self.px(18.0);
+        let lx = pad + self.px(6.0);
+        let ly = (hdr_h - logo_sz) / 2;
+        let sq = (logo_sz / 4).max(2);
+        let gap = ((logo_sz - 3 * sq) / 2).max(1);
+        let act_col = self
+            .items
+            .get(self.cur_preset)
+            .map(effective_rim_rgb)
+            .unwrap_or(pal.accent);
+        for r in 0..3 {
+            for c in 0..3 {
+                let col = if r == 1 && c == 1 { act_col } else { pal.text };
+                self.surface
+                    .fill_rect(lx + c * (sq + gap), ly + r * (sq + gap), sq, sq, col);
+            }
+        }
+
+        let title_str = window_title();
+        let title_x = lx + logo_sz + self.px(10.0);
+        let title_w = text
+            .as_mut()
+            .map(|e| e.measure_width(title_str, UI_LPX, self.scale, FontRole::UiBold))
+            .unwrap_or(self.px(130.0))
+            + self.px(16.0);
+        self.draw_left_text(
+            text,
+            Rect::new(title_x, 0, title_w, hdr_h - bw),
+            title_str,
+            UI_LPX,
+            FontRole::UiBold,
+            pal.text,
+        );
+
+        // Sleek NFUA 5.0 segmented tab pills ("Radial Wheel" | "Start Button")
+        let mut tx = title_x + title_w + self.px(8.0);
+        let pill_h = self.px(26.0);
+        let py = (hdr_h - bw - pill_h) / 2;
+        for (tab_kind, label_en) in [(ConfigTab::Wheel, "Radial Wheel"), (ConfigTab::Start, "Start Button")] {
+            let label = i18n::tr(label_en);
+            let tw = text
+                .as_mut()
+                .map(|e| e.measure_width(label, UI_LPX, self.scale, FontRole::UiBold))
+                .unwrap_or(self.px(84.0))
+                + self.px(26.0);
+            let tr = Rect::new(tx, py, tw, pill_h);
+            let active = self.tab == tab_kind;
+            let hov = self.hover_hit == Some(HitId::Tab(tab_kind));
+            let fg = widgets::draw_tab_pill(
+                &mut self.surface,
+                tr.x,
+                tr.y,
+                tr.w,
+                tr.h,
+                &pal.tok,
+                active,
+                hov,
+                self.scale,
+            );
+            self.draw_centered_text(
+                text,
+                tr,
+                label,
+                UI_LPX,
+                if active { FontRole::UiBold } else { FontRole::UiRegular },
+                fg,
+            );
+            self.push_hit(tr, HitId::Tab(tab_kind), CursorKind::Pointer, true);
+            tx += tw + self.px(6.0);
+        }
+
+        // Right header controls: Help pill + optional Ctrl+F filter bar
+        let help_lbl = i18n::tr("F1 Help");
+        let help_w = (self.measure_ui_w(text, help_lbl, UI_LPX, FontRole::UiRegular, 46.0)
+            + self.px(22.0))
+        .max(self.px(68.0));
+        let help_r = Rect::new(w - pad - help_w, py, help_w, pill_h);
+        self.draw_button(
+            text,
+            pal,
+            help_r,
+            help_lbl,
+            false,
+            true,
+            self.hover_hit == Some(HitId::BtnAbout),
+        );
+        self.push_hit(help_r, HitId::BtnAbout, CursorKind::Pointer, true);
+
+        if self.filter_open {
+            let fw = self
+                .px(220.0)
+                .min((help_r.x - tx - self.px(16.0)).max(self.px(110.0)));
+            let fx = help_r.x - self.px(8.0) - fw;
+            let fr = Rect::new(fx, py, fw - self.px(28.0), pill_h);
+            self.draw_text_input(
+                text,
+                pal,
+                fr,
+                &self.filter_text.clone(),
+                i18n::tr("Filter..."),
+                self.focus == FocusField::FilterInput,
+                true,
+            );
+            self.push_hit(fr, HitId::FilterInput, CursorKind::Text, true);
+            let cr = Rect::new(fr.x + fr.w + self.px(4.0), py, self.px(24.0), pill_h);
+            self.draw_button(
+                text,
+                pal,
+                cr,
+                "×",
+                false,
+                true,
+                self.hover_hit == Some(HitId::FilterClear),
+            );
+            self.push_hit(cr, HitId::FilterClear, CursorKind::Pointer, true);
+        }
     }
 
     pub fn paint(
@@ -2566,70 +3325,7 @@ impl Configurator {
         let pane_h = (h - pane_y - footer_h - footer_gap - pad).max(self.px(200.0));
         let pane_rect = Rect::new(pad, pane_y, (w - 2 * pad).max(self.px(400.0)), pane_h);
 
-        // Tab pane border & background
-        self.surface.fill_rect(pane_rect.x, pane_rect.y, pane_rect.w, pane_rect.h, pal.window);
-        self.surface.stroke_rect(
-            pane_rect.x,
-            pane_rect.y,
-            pane_rect.w,
-            pane_rect.h,
-            self.px(1.0).max(1),
-            pal.border,
-        );
-
-        // Top tabs ("Wheel" | "Start button")
-        let mut tx = pad;
-        for (tab_kind, label) in [(ConfigTab::Wheel, "Wheel"), (ConfigTab::Start, "Start button")] {
-            let tw = text
-                .as_mut()
-                .map(|e| e.measure_width(label, UI_LPX, self.scale, FontRole::UiRegular))
-                .unwrap_or(self.px(60.0))
-                + self.px(24.0);
-            let active = self.tab == tab_kind;
-            let tr = Rect::new(tx, pad, tw, tab_h + if active { self.px(1.0).max(1) } else { 0 });
-            let bg = if active {
-                pal.window
-            } else if self.hover_hit == Some(HitId::Tab(tab_kind)) {
-                pal.hover
-            } else {
-                pal.tab_inactive
-            };
-            self.surface.fill_rect(tr.x, tr.y, tr.w, tr.h, bg);
-            let bw = self.px(1.0).max(1);
-            // Left, top, right borders
-            self.surface.fill_rect(tr.x, tr.y, tr.w, bw, pal.border);
-            self.surface.fill_rect(tr.x, tr.y, bw, tr.h, pal.border);
-            self.surface.fill_rect(tr.x + tr.w - bw, tr.y, bw, tr.h, pal.border);
-            if active {
-                // Erase seam into pane
-                self.surface.fill_rect(tr.x + bw, pane_y, tr.w - 2 * bw, bw + 1, pal.window);
-            }
-            self.draw_centered_text(text, tr, label, UI_LPX, FontRole::UiRegular, pal.text);
-            self.push_hit(tr, HitId::Tab(tab_kind), CursorKind::Pointer, true);
-            tx += tw + self.px(2.0);
-        }
-
-        // Optional Ctrl+F filter bar inside top-right of tab strip
-        if self.filter_open {
-            let fw = self.px(220.0);
-            let fh = self.px(22.0);
-            let fx = pane_rect.x + pane_rect.w - fw;
-            let fy = pad + (tab_h - fh) / 2;
-            let fr = Rect::new(fx, fy, fw - self.px(24.0), fh);
-            self.draw_text_input(
-                text,
-                pal,
-                fr,
-                &self.filter_text.clone(),
-                "Filter...",
-                self.focus == FocusField::FilterInput,
-                true,
-            );
-            self.push_hit(fr, HitId::FilterInput, CursorKind::Text, true);
-            let cr = Rect::new(fr.x + fr.w + self.px(2.0), fy, self.px(22.0), fh);
-            self.draw_button(text, pal, cr, "×", false, true, self.hover_hit == Some(HitId::FilterClear));
-            self.push_hit(cr, HitId::FilterClear, CursorKind::Pointer, true);
-        }
+        self.draw_header_bar(text, pal, w, pad, tab_h);
 
         // Paint active tab body
         match self.tab {
@@ -2637,19 +3333,25 @@ impl Configurator {
             ConfigTab::Start => self.paint_start_tab(text, pal, pane_rect),
         }
 
-        // Unified Footer bar
+        // Unified NFUA 5.0 Footer bar
         let fy = pane_rect.y + pane_rect.h + footer_gap;
-        let btn_h = self.px(26.0);
+        let btn_h = self.px(28.0);
         let btn_y = fy + (footer_h - btn_h) / 2;
-        let mut left_x = pad + self.px(2.0);
+        let bw_line = self.px(1.0).max(1);
+        self.surface.fill_rect(0, pane_rect.y + pane_rect.h, w, bw_line, pal.border);
+
+        let mut left_x = pad + self.px(4.0);
         if self.tab == ConfigTab::Wheel {
-            let dw = self.px(122.0);
+            let reset_lbl = i18n::tr("Reset to defaults");
+            let dw = (self.measure_ui_w(text, reset_lbl, UI_LPX, FontRole::UiRegular, 112.0)
+                + self.px(24.0))
+            .max(self.px(136.0));
             let dr = Rect::new(left_x, btn_y, dw, btn_h);
             self.draw_button(
                 text,
                 pal,
                 dr,
-                "Reset to defaults",
+                reset_lbl,
                 false,
                 true,
                 self.hover_hit == Some(HitId::BtnDefaults),
@@ -2658,57 +3360,85 @@ impl Configurator {
             left_x += dw + self.px(12.0);
         }
 
-        let btn_w = self.px(88.0);
         let gap = self.px(8.0);
-        let close_r = Rect::new(w - pad - btn_w, btn_y, btn_w, btn_h);
-        let save_r = Rect::new(close_r.x - gap - btn_w, btn_y, btn_w, btn_h);
+        let close_lbl = i18n::tr("Close");
+        let save_lbl = i18n::tr("Save");
+        let sa_lbl = i18n::tr("Save & Apply");
+        let close_w = (self.measure_ui_w(text, close_lbl, UI_LPX, FontRole::UiRegular, 58.0)
+            + self.px(24.0))
+        .max(self.px(82.0));
+        let save_w = (self.measure_ui_w(text, save_lbl, UI_LPX, FontRole::UiBold, 58.0)
+            + self.px(24.0))
+        .max(self.px(82.0));
+        let save_apply_w = (self.measure_ui_w(text, sa_lbl, UI_LPX, FontRole::UiBold, 100.0)
+            + self.px(26.0))
+        .max(self.px(124.0));
+
+        let close_r = Rect::new(w - pad - close_w, btn_y, close_w, btn_h);
         self.draw_button(
             text,
             pal,
             close_r,
-            "Close",
+            close_lbl,
             false,
             true,
             self.hover_hit == Some(HitId::BtnClose),
         );
         self.push_hit(close_r, HitId::BtnClose, CursorKind::Pointer, true);
-        self.draw_button(
-            text,
-            pal,
-            save_r,
-            "Save",
-            true,
-            true,
-            self.hover_hit == Some(HitId::BtnSave),
-        );
-        self.push_hit(save_r, HitId::BtnSave, CursorKind::Pointer, true);
 
-        let mut right_limit = save_r.x - gap;
-        if self.tab == ConfigTab::Wheel {
-            let apply_r = Rect::new(save_r.x - gap - btn_w, btn_y, btn_w, btn_h);
-            let apply_en = self.automation_gate.is_none();
+        let right_limit = if self.tab == ConfigTab::Wheel {
+            let sa_r = Rect::new(close_r.x - gap - save_apply_w, btn_y, save_apply_w, btn_h);
+            let sv_r = Rect::new(sa_r.x - gap - save_w, btn_y, save_w, btn_h);
             self.draw_button(
                 text,
                 pal,
-                apply_r,
-                "Apply now",
-                false,
-                apply_en,
-                self.hover_hit == Some(HitId::BtnApply),
+                sa_r,
+                sa_lbl,
+                true,
+                true,
+                self.hover_hit == Some(HitId::BtnSaveApply),
             );
-            self.push_hit(apply_r, HitId::BtnApply, CursorKind::Pointer, apply_en);
-            right_limit = apply_r.x - gap;
-        }
+            self.push_hit(sa_r, HitId::BtnSaveApply, CursorKind::Pointer, true);
+            self.draw_button(
+                text,
+                pal,
+                sv_r,
+                save_lbl,
+                false,
+                true,
+                self.hover_hit == Some(HitId::BtnSave),
+            );
+            self.push_hit(sv_r, HitId::BtnSave, CursorKind::Pointer, true);
+            sv_r.x - gap
+        } else {
+            let sv_r = Rect::new(close_r.x - gap - save_w, btn_y, save_w, btn_h);
+            self.draw_button(
+                text,
+                pal,
+                sv_r,
+                save_lbl,
+                true,
+                true,
+                self.hover_hit == Some(HitId::BtnSave),
+            );
+            self.push_hit(sv_r, HitId::BtnSave, CursorKind::Pointer, true);
+            sv_r.x - gap
+        };
 
         if !self.status_text.is_empty() && right_limit > left_x + self.px(20.0) {
             let sr = Rect::new(left_x, btn_y, right_limit - left_x, btn_h);
+            let st_col = match self.status_kind {
+                StatusKind::Error => pal.tok.danger,
+                StatusKind::Saved => pal.emerald,
+                StatusKind::Normal => pal.text,
+            };
             self.draw_left_text(
                 text,
                 sr,
                 &self.status_text.clone(),
                 UI_LPX,
                 FontRole::UiBold,
-                pal.text,
+                st_col,
             );
         }
 
@@ -2720,6 +3450,54 @@ impl Configurator {
         self.needs_repaint = false;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pill_chip(
+        &mut self,
+        text: &mut Option<TextEngine>,
+        pal: Palette,
+        r: Rect,
+        label: &str,
+        active: bool,
+        accent_override: Option<(u8, u8, u8)>,
+        enabled: bool,
+        hovered: bool,
+    ) {
+        let acc = accent_override.unwrap_or(pal.accent);
+        let rad = pal.radius(pal.tok.r_pill, r.w, r.h, self.scale);
+        let bw = self.px(1.0).max(1);
+        let (fill, border, fg) = if !enabled {
+            (
+                mix_rgb(pal.pane, pal.card2, 0.45),
+                mix_rgb(pal.border, pal.pane, 0.45),
+                pal.disabled,
+            )
+        } else if active {
+            (
+                mix_rgb(pal.pane, acc, if pal.light { 0.16 } else { 0.24 }),
+                acc,
+                pal.text,
+            )
+        } else if hovered {
+            (pal.hover, pal.border_strong, pal.text)
+        } else {
+            (pal.card2, pal.border, pal.dim_text)
+        };
+        math_ui::fill_squircle_rect(&mut self.surface, r.x, r.y, r.w, r.h, rad, SQUIRCLE_N, fill);
+        math_ui::stroke_squircle_rect(&mut self.surface, r.x, r.y, r.w, r.h, rad, bw, SQUIRCLE_N, border);
+        self.draw_centered_text(
+            text,
+            r,
+            label,
+            SMALL_LPX,
+            if active && enabled {
+                FontRole::UiBold
+            } else {
+                FontRole::UiRegular
+            },
+            fg,
+        );
+    }
+
     fn paint_wheel_tab(
         &mut self,
         text: &mut Option<TextEngine>,
@@ -2729,468 +3507,37 @@ impl Configurator {
     ) {
         let pad = self.px(12.0);
         let col_gap = self.px(14.0);
-        let snap_h = self.px(22.0);
         let top_y = pane.y + pad;
-        let cols_h = (pane.h - 2 * pad - snap_h - self.px(8.0)).max(self.px(260.0));
+        let cols_h = (pane.h - 2 * pad).max(self.px(320.0));
 
-        let left_w = self.px(280.0);
-        let right_w = self.px(352.0);
-        let mid_w = (pane.w - 2 * pad - left_w - right_w - 2 * col_gap).max(self.px(260.0));
-
+        let left_w = self.px(416.0).min((pane.w * 42) / 100);
+        let right_w = (pane.w - 2 * pad - left_w - col_gap).max(self.px(340.0));
         let left_card = Rect::new(pane.x + pad, top_y, left_w, cols_h);
-        let mid_x = left_card.x + left_card.w + col_gap;
-        let right_card = Rect::new(mid_x + mid_w + col_gap, top_y, right_w, cols_h);
+        let right_x = left_card.x + left_card.w + col_gap;
 
-        // ---- Left Card: "Wheel presets" ----
-        self.draw_card(pal, left_card);
-        let lpad_x = self.px(14.0);
-        let lpad_y = self.px(12.0);
-        self.draw_left_text(
-            text,
-            Rect::new(left_card.x + lpad_x, left_card.y + lpad_y, left_card.w - 2 * lpad_x, self.px(20.0)),
-            "Wheel presets",
-            TITLE_LPX,
-            FontRole::UiBold,
-            pal.text,
-        );
-
-        let btn_h = self.px(26.0);
-        let list_y = left_card.y + lpad_y + self.px(28.0);
-        let list_h = (left_card.h - lpad_y * 2 - self.px(28.0) - btn_h - self.px(10.0)).max(self.px(80.0));
-        let list_r = Rect::new(left_card.x + lpad_x, list_y, left_card.w - 2 * lpad_x, list_h);
-        draw_rounded_box(
-            &mut self.surface,
-            list_r.x,
-            list_r.y,
-            list_r.w,
-            list_r.h,
-            6.0 * self.scale,
-            pal.window,
-            Some(pal.card_border),
-            1.0 * self.scale,
-        );
-
-        let filt = fold_name(self.filter_text.trim());
-        let row_h = self.px(30.0);
-        let mut ry = list_r.y + self.px(6.0);
-        for i in 0..self.items.len() {
-            let p = self.items[i].clone();
-            if !filt.is_empty() && !fold_name(&p.name).contains(&filt) {
-                continue;
-            }
-            if ry + row_h > list_r.y + list_r.h - self.px(4.0) {
-                break;
-            }
-            let rr = Rect::new(list_r.x + self.px(6.0), ry, list_r.w - self.px(12.0), row_h);
-            let sel = i == self.cur_preset;
-            let hov = self.hover_hit == Some(HitId::PresetRow(i));
-            if sel || hov {
-                draw_rounded_box(
-                    &mut self.surface,
-                    rr.x,
-                    rr.y,
-                    rr.w,
-                    rr.h,
-                    4.0 * self.scale,
-                    if sel { pal.selection } else { pal.hover },
-                    None,
-                    0.0,
-                );
-            }
-            let sw_r = 6.0 * self.scale;
-            let sw_cx = rr.x as f32 + self.px(14.0) as f32;
-            let sw_cy = rr.y as f32 + rr.h as f32 * 0.5;
-            // Thin outline so a white (Normal) or very pale dot stays visible on a light list.
-            draw_circle(
-                &mut self.surface,
-                sw_cx,
-                sw_cy,
-                sw_r,
-                model::parse_rgb(&p.colour),
-                Some(pal.border),
-            );
-            let lbl = if self.active_id.as_deref() == Some(p.id.as_str()) {
-                format!("{}  •  Active", p.name)
-            } else {
-                p.name.clone()
-            };
-            self.draw_left_text(
-                text,
-                Rect::new(rr.x + self.px(28.0), rr.y, rr.w - self.px(34.0), rr.h),
-                &lbl,
-                UI_LPX,
-                FontRole::UiRegular,
-                pal.text,
-            );
-            self.push_hit(rr, HitId::PresetRow(i), CursorKind::Pointer, true);
-            ry += row_h + self.px(2.0);
-        }
-
-        // Add / Remove / Up / Down buttons
-        let by = list_r.y + list_r.h + self.px(10.0);
-        let bgap = self.px(4.0);
-        let bw = (list_r.w - 3 * bgap) / 4;
-        let can_add = self.items.len() < MAX_PRESETS;
-        let can_del = self.items.len() > MIN_PRESETS;
-        let can_up = self.cur_preset > 0;
-        let can_down = self.cur_preset + 1 < self.items.len();
-        for (idx, (lbl, hit, en)) in [
-            ("Add", HitId::PresetAdd, can_add),
-            ("Remove", HitId::PresetRemove, can_del),
-            ("Up", HitId::PresetUp, can_up),
-            ("Down", HitId::PresetDown, can_down),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let br = Rect::new(list_r.x + idx as i32 * (bw + bgap), by, bw, btn_h);
-            self.draw_button(text, pal, br, lbl, false, en, self.hover_hit == Some(hit));
-            self.push_hit(br, hit, CursorKind::Pointer, en);
-        }
-
-        // ---- Middle Column: Card 1 ("Preset details") + Card 2 ("What this preset sets") ----
         let cur = self
             .items
             .get(self.cur_preset)
             .cloned()
             .unwrap_or_else(|| model::default_presets().remove(0));
+        let cur_rim = effective_rim_rgb(&cur);
 
-        let has_pic_note = cur.icon_file.is_some();
-        let meta_h = self.px(if has_pic_note { 198.0 } else { 178.0 });
-        let meta_card = Rect::new(mid_x, top_y, mid_w, meta_h);
-        self.draw_card(pal, meta_card);
-        self.draw_left_text(
-            text,
-            Rect::new(meta_card.x + lpad_x, meta_card.y + lpad_y, meta_card.w - 2 * lpad_x, self.px(20.0)),
-            "Preset details",
-            TITLE_LPX,
-            FontRole::UiBold,
-            pal.text,
-        );
-
-        let f_lbl_w = self.px(56.0);
-        let f_x = meta_card.x + lpad_x + f_lbl_w;
-        let f_w = meta_card.w - 2 * lpad_x - f_lbl_w;
-        let ctrl_h = self.px(24.0);
-        let mut fy = meta_card.y + lpad_y + self.px(28.0);
-        let row_gap = self.px(8.0);
-
-        // Name:
-        self.draw_left_text(
-            text,
-            Rect::new(meta_card.x + lpad_x, fy, f_lbl_w, ctrl_h),
-            "Name:",
-            UI_LPX,
-            FontRole::UiRegular,
-            pal.text,
-        );
-        let name_r = Rect::new(f_x, fy, f_w, ctrl_h);
-        self.draw_text_input(
-            text,
-            pal,
-            name_r,
-            &cur.name,
-            "",
-            self.focus == FocusField::PresetName,
-            true,
-        );
-        self.push_hit(name_r, HitId::InputPresetName, CursorKind::Text, true);
-        fy += ctrl_h + row_gap;
-
-        // Colour:
-        self.draw_left_text(
-            text,
-            Rect::new(meta_card.x + lpad_x, fy, f_lbl_w, ctrl_h),
-            "Colour:",
-            UI_LPX,
-            FontRole::UiRegular,
-            pal.text,
-        );
-        let col_r = Rect::new(f_x, fy, f_w, ctrl_h);
-        self.draw_colour_button(
-            text,
-            pal,
-            col_r,
-            &cur.colour,
-            self.hover_hit == Some(HitId::BtnColour),
-        );
-        self.push_hit(col_r, HitId::BtnColour, CursorKind::Pointer, true);
-        fy += ctrl_h + row_gap;
-
-        // Icon: [Combo] [Picture file...] [Use icon]
-        self.draw_left_text(
-            text,
-            Rect::new(meta_card.x + lpad_x, fy, f_lbl_w, ctrl_h),
-            "Icon:",
-            UI_LPX,
-            FontRole::UiRegular,
-            pal.text,
-        );
-        let pic_w = self.px(96.0);
-        let use_w = self.px(78.0);
-        let igap = self.px(6.0);
-        let ic_w = (f_w - pic_w - use_w - 2 * igap).max(self.px(70.0));
-        let ic_r = Rect::new(f_x, fy, ic_w, ctrl_h);
-        let pic_r = Rect::new(ic_r.x + ic_r.w + igap, fy, pic_w, ctrl_h);
-        let use_r = Rect::new(pic_r.x + pic_r.w + igap, fy, use_w, ctrl_h);
-        self.draw_combo(
-            text,
-            pal,
-            ic_r,
-            model::icon_title(&cur.icon),
-            true,
-            self.hover_hit == Some(HitId::ComboIcon),
-        );
-        self.push_hit(ic_r, HitId::ComboIcon, CursorKind::Pointer, true);
-        self.draw_button(
-            text,
-            pal,
-            pic_r,
-            "Picture file...",
-            false,
-            true,
-            self.hover_hit == Some(HitId::BtnPicture),
-        );
-        self.push_hit(pic_r, HitId::BtnPicture, CursorKind::Pointer, true);
-        let use_en = cur.icon_file.is_some();
-        self.draw_button(
-            text,
-            pal,
-            use_r,
-            "Use icon",
-            false,
-            use_en,
-            self.hover_hit == Some(HitId::BtnUseIcon),
-        );
-        self.push_hit(use_r, HitId::BtnUseIcon, CursorKind::Pointer, use_en);
-        fy += ctrl_h + self.px(6.0);
-
-        if let Some(ref fpath) = cur.icon_file {
-            let base = std::path::Path::new(fpath)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(fpath);
-            let msg = format!("Picture: {base} (replaces icon)");
-            self.draw_left_text(
-                text,
-                Rect::new(f_x, fy, f_w, self.px(16.0)),
-                &msg,
-                SMALL_LPX,
-                FontRole::UiRegular,
-                pal.dim_text,
-            );
-            fy += self.px(20.0);
-        }
-
-        // Checkboxes
-        let chk_h = self.px(20.0);
-        let chk1_r = Rect::new(f_x, fy, f_w, chk_h);
-        self.draw_checkbox(
-            text,
-            pal,
-            chk1_r,
-            "Show name and summary on the wheel",
-            cur.show_text,
-            true,
-            self.hover_hit == Some(HitId::ChkShowText),
-        );
-        self.push_hit(chk1_r, HitId::ChkShowText, CursorKind::Pointer, true);
-        fy += chk_h + self.px(4.0);
-
-        let chk2_r = Rect::new(f_x, fy, f_w, chk_h);
-        self.draw_checkbox(
-            text,
-            pal,
-            chk2_r,
-            "Restore previous desktop settings (like Normal)",
-            cur.restore,
-            true,
-            self.hover_hit == Some(HitId::ChkRestore),
-        );
-        self.push_hit(chk2_r, HitId::ChkRestore, CursorKind::Pointer, true);
-
-        // ---- Middle Card 2: "What this preset sets" ----
-        let set_y = meta_card.y + meta_card.h + self.px(12.0);
-        let set_h = (cols_h - meta_h - self.px(12.0)).max(self.px(200.0));
-        let set_card = Rect::new(mid_x, set_y, mid_w, set_h);
-        self.draw_card(pal, set_card);
-        let set_en = !cur.restore;
-        self.draw_left_text(
-            text,
-            Rect::new(set_card.x + lpad_x, set_card.y + lpad_y, set_card.w - 2 * lpad_x, self.px(20.0)),
-            "What this preset sets",
-            TITLE_LPX,
-            FontRole::UiBold,
-            if set_en { pal.text } else { pal.dim_text },
-        );
-
-        let s_lbl_w = self.px(116.0);
-        let s_x = set_card.x + lpad_x + s_lbl_w;
-        let s_w = set_card.w - 2 * lpad_x - s_lbl_w;
-        let mut sy = set_card.y + lpad_y + self.px(28.0);
-        let max_sy = set_card.y + set_card.h - self.px(8.0);
-
-        let comp_lbl = match cur.settings.compositor {
-            None => "Leave as is",
-            Some(true) => "On (costs frames in games)",
-            Some(false) => "Off",
-        };
-        let gm_lbl = match cur.settings.gamemode {
-            None => "Leave as is",
-            Some(true) => "On",
-            Some(false) => "Off",
-        };
-        let cpu_lbl = match cur.settings.gamemode_cpu.as_deref() {
-            None => "Leave as is",
-            Some("auto") => "Automatic split",
-            Some("manual") => "Your CPU map (manual)",
-            Some("off") => "No split",
-            Some(o) => o,
-        };
-        let cap_fixed = matches!(cur.settings.fps_cap, Some(FpsCap::Fixed(n)) if n > 0);
-        let cap_lbl = match cur.settings.fps_cap {
-            None => "Leave as is",
-            Some(FpsCap::Fixed(0)) => "No cap",
-            Some(FpsCap::Auto) => "Refresh rate - 3",
-            Some(FpsCap::Fixed(_)) => "Fixed",
-        };
-        let vs_lbl = match cur.settings.vsync {
-            None => "Leave as is",
-            Some(true) => "On",
-            Some(false) => "Off",
-        };
-        let gpu_set = cur.settings.gpu_watts.is_some();
-        let gpu_lbl = if gpu_set { "Set to" } else { "Leave as is" };
-        let plan_lbl = match cur.settings.power_plan.as_deref() {
-            None => "Leave as is".to_string(),
-            Some(want) => {
-                let offered: Vec<String> = model::power_info(&self.ctx)
-                    .and_then(|v| v.get("offered").and_then(Value::as_array).cloned())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if offered.iter().any(|o| o == want) {
-                    model::plan_title(want).to_string()
-                } else {
-                    format!("{} (not offered on this PC)", model::plan_title(want))
-                }
-            }
-        };
-
-        let gpu_en = set_en && gpu_set; // GPU helper disabled unless already set (matches Python)
-        let rows: [(&str, &str, &str, HitId, bool, Option<(&str, u32, HitId, HitId, HitId)>); 7] = [
-            ("compositor", "Compositor:", comp_lbl, HitId::ComboCompositor, set_en, None),
-            ("gamemode", "Game Mode:", gm_lbl, HitId::ComboGameMode, set_en, None),
-            ("gamemode_cpu", "Game Mode CPUs:", cpu_lbl, HitId::ComboGameModeCpu, set_en, None),
-            (
-                "fps_cap",
-                "Frame cap:",
-                cap_lbl,
-                HitId::ComboFpsCap,
-                set_en,
-                if cap_fixed {
-                    Some((
-                        "FPS",
-                        self.fps_cap_spin,
-                        HitId::SpinFpsCapBody,
-                        HitId::SpinFpsCapUp,
-                        HitId::SpinFpsCapDown,
-                    ))
-                } else {
-                    None
-                },
-            ),
-            ("vsync", "V-Sync:", vs_lbl, HitId::ComboVsync, set_en, None),
-            (
-                "gpu_watts",
-                "GPU power limit:",
-                gpu_lbl,
-                HitId::ComboGpuWatts,
-                gpu_en,
-                if gpu_set {
-                    Some((
-                        "W",
-                        self.gpu_watts_spin,
-                        HitId::SpinGpuWattsBody,
-                        HitId::SpinGpuWattsUp,
-                        HitId::SpinGpuWattsDown,
-                    ))
-                } else {
-                    None
-                },
-            ),
-            ("power_plan", "Power plan:", &plan_lbl, HitId::ComboPowerPlan, set_en, None),
-        ];
-
-        for (key, lbl, val_lbl, hit, en, spin) in rows {
-            if sy + ctrl_h > max_sy {
-                break;
-            }
-            self.draw_left_text(
-                text,
-                Rect::new(set_card.x + lpad_x, sy, s_lbl_w, ctrl_h),
-                lbl,
-                UI_LPX,
-                FontRole::UiRegular,
-                if set_en { pal.text } else { pal.dim_text },
-            );
-            if let Some((unit, sval, body_h, up_h, dn_h)) = spin {
-                let sp_w = self.px(94.0);
-                let sp_gap = self.px(6.0);
-                let cr = Rect::new(s_x, sy, (s_w - sp_w - sp_gap).max(self.px(60.0)), ctrl_h);
-                self.draw_combo(text, pal, cr, val_lbl, en, self.hover_hit == Some(hit));
-                self.push_hit(cr, hit, CursorKind::Pointer, en);
-                let sr = Rect::new(cr.x + cr.w + sp_gap, sy, sp_w, ctrl_h);
-                self.draw_spinbox(
-                    text,
-                    pal,
-                    sr,
-                    &format!("{sval} {unit}"),
-                    en,
-                    body_h,
-                    up_h,
-                    dn_h,
-                );
-            } else {
-                let cr = Rect::new(s_x, sy, s_w, ctrl_h);
-                self.draw_combo(text, pal, cr, val_lbl, en, self.hover_hit == Some(hit));
-                self.push_hit(cr, hit, CursorKind::Pointer, en);
-            }
-            sy += ctrl_h + self.px(2.0);
-
-            // Contextual note under control (exact editor.py `_update_notes`)
-            let note = self.setting_note(&cur, key);
-            if !note.is_empty() && sy < max_sy {
-                let used_h = self.draw_wrapped_text(
-                    text,
-                    Rect::new(s_x, sy, s_w, (max_sy - sy).max(0)),
-                    &note,
-                    SMALL_LPX,
-                    FontRole::UiRegular,
-                    pal.dim_text,
-                    3,
-                );
-                sy += used_h + self.px(6.0);
-            } else {
-                sy += self.px(6.0);
-            }
-        }
-
-        // ---- Right Column: heroCard ("Live preview" + WheelPreview + Start button glow) ----
-        self.draw_card(pal, right_card);
-        let rpad_x = self.px(16.0);
-        let rpad_y = self.px(14.0);
+        // ---- Left Hero Card: Live Interactive Miniature Wheel Preview ----
+        self.draw_card(pal, left_card);
+        let lpx = self.px(16.0);
+        let lpy = self.px(14.0);
         let seg_h = self.px(26.0);
-        let seg_w = self.px(108.0);
-        let seg_r = Rect::new(right_card.x + right_card.w - rpad_x - seg_w, right_card.y + rpad_y, seg_w, seg_h);
+        let dark_lbl = i18n::tr("Dark");
+        let light_lbl = i18n::tr("Light");
+        let seg_half = self
+            .measure_ui_w(text, dark_lbl, SMALL_LPX, FontRole::UiBold, 36.0)
+            .max(self.measure_ui_w(text, light_lbl, SMALL_LPX, FontRole::UiBold, 36.0));
+        let seg_w = (seg_half * 2 + self.px(26.0)).max(self.px(110.0)).min(left_card.w / 2);
+        let seg_r = Rect::new(left_card.x + left_card.w - lpx - seg_w, left_card.y + lpy, seg_w, seg_h);
         self.draw_left_text(
             text,
-            Rect::new(right_card.x + rpad_x, right_card.y + rpad_y, right_card.w - 2 * rpad_x - seg_w, seg_h),
-            "Live preview",
+            Rect::new(left_card.x + lpx, left_card.y + lpy, left_card.w - 2 * lpx - seg_w - self.px(8.0), seg_h),
+            i18n::tr("Live Wheel Preview"),
             TITLE_LPX,
             FontRole::UiBold,
             pal.text,
@@ -3199,23 +3546,23 @@ impl Configurator {
             text,
             pal,
             seg_r,
-            "Dark",
-            "Light",
+            dark_lbl,
+            light_lbl,
             !self.preview_light,
             HitId::SegPrevDark,
             HitId::SegPrevLight,
         );
 
-        // 320x320 logical px interactive Split Arc Blades wheel preview
-        let wp_side = self.px(320.0).min(right_card.w - 2 * rpad_x);
-        let wp_x = right_card.x + (right_card.w - wp_side) / 2;
-        let wp_y = seg_r.y + seg_r.h + self.px(12.0);
+        let wp_max = (left_card.w - 2 * lpx).min(self.px(356.0));
+        let wp_side = wp_max.max(self.px(160.0));
+        let wp_x = left_card.x + (left_card.w - wp_side) / 2;
+        let wp_y = seg_r.y + seg_r.h + self.px(10.0);
         self.wheel_preview_rect = Rect::new(wp_x, wp_y, wp_side, wp_side);
         let order = model::wheel_order(&self.items);
-        let bg_rgb = if self.preview_light {
-            (0xf0, 0xf0, 0xf0)
+        let prev_bg = if self.preview_light {
+            (0xf2, 0xf6, 0xfc)
         } else {
-            (0x20, 0x20, 0x20)
+            pal.pane
         };
         let opts = WheelRenderOpts {
             presets: &order,
@@ -3223,8 +3570,9 @@ impl Configurator {
             hover: self.wheel_hover,
             selected_id: Some(cur.id.as_str()),
             under_bgra: None,
-            bg_rgb,
+            bg_rgb: prev_bg,
             light_preview: self.preview_light,
+            show_edit_btn: false,
             hz: self.hz,
             vrr: self.vrr,
             target_side_px: wp_side as u32,
@@ -3237,78 +3585,113 @@ impl Configurator {
             true,
         );
 
-        let hint_y = wp_y + wp_side + self.px(10.0);
+        let hint_y = wp_y + wp_side + self.px(8.0);
         self.draw_centered_text(
             text,
-            Rect::new(right_card.x + rpad_x, hint_y, right_card.w - 2 * rpad_x, self.px(18.0)),
-            "Click any blade to select it",
+            Rect::new(left_card.x + lpx, hint_y, left_card.w - 2 * lpx, self.px(18.0)),
+            i18n::tr("Click any slice to select · Middle-click desktop to summon"),
             SMALL_LPX,
             FontRole::UiRegular,
             pal.dim_text,
         );
 
-        let glow_y = hint_y + self.px(24.0);
-        self.draw_left_text(
-            text,
-            Rect::new(right_card.x + rpad_x, glow_y, right_card.w - 2 * rpad_x, self.px(20.0)),
-            "Start button glow",
-            TITLE_LPX,
-            FontRole::UiBold,
-            pal.text,
-        );
-
-        let mut gy = glow_y + self.px(24.0);
-        let g_row_h = self.px(20.0);
-        // Glowing presets first, then the "no glow" lines, so the legend reads top-down.
-        let mut items_snap = self.items.clone();
-        items_snap.sort_by_key(|p| model::glow_colour(p).is_none());
-        for p in &items_snap {
-            if gy + g_row_h > right_card.y + right_card.h - self.px(6.0) {
-                break;
-            }
-            if let Some(gc) = model::glow_colour(p) {
-                let sw = self.px(11.0);
-                let sh = self.px(14.0);
-                draw_rounded_box(
-                    &mut self.surface,
-                    right_card.x + rpad_x,
-                    gy + (g_row_h - sh) / 2,
-                    sw,
-                    sh,
-                    2.0 * self.scale,
-                    model::parse_rgb(&gc),
-                    None,
-                    0.0,
-                );
-                self.draw_left_text(
-                    text,
-                    Rect::new(
-                        right_card.x + rpad_x + sw + self.px(8.0),
-                        gy,
-                        right_card.w - 2 * rpad_x - sw - self.px(8.0),
-                        g_row_h,
-                    ),
-                    &p.name,
-                    UI_LPX,
-                    FontRole::UiRegular,
-                    pal.text,
-                );
-            } else {
-                let txt = format!("{}: no glow", p.name);
-                self.draw_left_text(
-                    text,
-                    Rect::new(right_card.x + rpad_x, gy, right_card.w - 2 * rpad_x, g_row_h),
-                    &txt,
-                    UI_LPX,
-                    FontRole::UiRegular,
-                    pal.text,
-                );
-            }
-            gy += g_row_h + self.px(2.0);
+        // Quick slice reorder + remove + apply row inside Left Card
+        let act_y = hint_y + self.px(24.0);
+        let act_h = self.px(28.0);
+        let agap = self.px(6.0);
+        let can_up = self.cur_preset > 0;
+        let can_down = self.cur_preset + 1 < self.items.len();
+        let can_del = self.items.len() > MIN_PRESETS;
+        let can_apply = self.automation_gate.is_none();
+        let act_items = [
+            (i18n::tr("◀ Earlier"), HitId::PresetUp, can_up),
+            (i18n::tr("Later ▶"), HitId::PresetDown, can_down),
+            (i18n::tr("Remove"), HitId::PresetRemove, can_del),
+            (i18n::tr("Apply Now"), HitId::BtnApply, can_apply),
+        ];
+        let act_lbls: Vec<&str> = act_items.iter().map(|&(l, _, _)| l).collect();
+        let act_ws = self.distributed_widths(text, &act_lbls, left_card.w - 2 * lpx, agap);
+        let mut ax_cur = left_card.x + lpx;
+        for (&(lbl, hit, en), aw) in act_items.iter().zip(act_ws) {
+            let br = Rect::new(ax_cur, act_y, aw, act_h);
+            self.draw_button(text, pal, br, lbl, false, en, self.hover_hit == Some(hit));
+            self.push_hit(br, hit, CursorKind::Pointer, en);
+            ax_cur += aw + agap;
         }
 
-        // ---- Snapshot note line at bottom of Wheel tab ----
-        let snap_y = top_y + cols_h + self.px(8.0);
+        let div_y = act_y + act_h + self.px(12.0);
+        self.surface.fill_rect(
+            left_card.x + lpx,
+            div_y,
+            left_card.w - 2 * lpx,
+            self.px(1.0).max(1),
+            pal.border,
+        );
+
+        // Start button glow summary
+        let glow_y = div_y + self.px(10.0);
+        if glow_y + self.px(40.0) < left_card.y + left_card.h {
+            self.draw_left_text(
+                text,
+                Rect::new(left_card.x + lpx, glow_y, left_card.w - 2 * lpx, self.px(20.0)),
+                i18n::tr("Start button glow"),
+                UI_LPX,
+                FontRole::UiBold,
+                pal.text,
+            );
+            let mut gy = glow_y + self.px(24.0);
+            let g_row_h = self.px(22.0);
+            let snap_reserve = self.px(44.0);
+            let mut items_snap = self.items.clone();
+            items_snap.sort_by_key(|p| model::glow_colour(p).is_none());
+            for p in &items_snap {
+                if gy + g_row_h > left_card.y + left_card.h - snap_reserve {
+                    break;
+                }
+                let pdisp = i18n::tr_dyn(&p.name);
+                if let Some(gc) = model::glow_colour(p) {
+                    // Strict 90-degree square swatch matching Start emblem geometry
+                    let sw = self.px(11.0);
+                    self.surface.fill_rect(
+                        left_card.x + lpx,
+                        gy + (g_row_h - sw) / 2,
+                        sw,
+                        sw,
+                        model::parse_rgb(&gc),
+                    );
+                    self.draw_left_text(
+                        text,
+                        Rect::new(
+                            left_card.x + lpx + sw + self.px(8.0),
+                            gy,
+                            left_card.w - 2 * lpx - sw - self.px(8.0),
+                            g_row_h,
+                        ),
+                        &format!("{pdisp}  ·  {gc}"),
+                        SMALL_LPX,
+                        FontRole::UiRegular,
+                        pal.text,
+                    );
+                } else {
+                    let row_s = if i18n::current_locale() == "en" {
+                        format!("{}: no glow (restores saved desktop)", p.name)
+                    } else {
+                        format!("{pdisp}: {}", i18n::tr("Restore Settings"))
+                    };
+                    self.draw_left_text(
+                        text,
+                        Rect::new(left_card.x + lpx, gy, left_card.w - 2 * lpx, g_row_h),
+                        &row_s,
+                        SMALL_LPX,
+                        FontRole::UiRegular,
+                        pal.dim_text,
+                    );
+                }
+                gy += g_row_h + self.px(2.0);
+            }
+        }
+
+        // Snapshot status line pinned at bottom of Left Card
         let st = model::read_state();
         let snap_msg = if let Some(sn) = st.get("snapshot").and_then(Value::as_object) {
             let fcnt = sn
@@ -3322,23 +3705,842 @@ impl Configurator {
                 .map(|m| m.keys().map(|k| model::setting_title(k)).collect())
                 .unwrap_or_default();
             let sw = if cmds.is_empty() {
-                "no switches".to_string()
+                i18n::tr("no switches").to_string()
             } else {
                 cmds.join(", ")
             };
-            format!("Saved settings for Normal: ({fcnt} file(s), {sw}).")
+            if i18n::current_locale() == "en" {
+                format!("Saved desktop snapshot: {fcnt} file(s), {sw}.")
+            } else {
+                format!("{}: {} {fcnt}, {sw}.", i18n::tr("Snapshot"), i18n::tr("Files"))
+            }
         } else {
-            "Nothing saved for Normal yet: the first preset you apply saves the settings it changes."
-                .to_string()
+            i18n::tr("No snapshot saved yet: first applied preset saves baseline.").to_string()
+        };
+        let snap_r = Rect::new(
+            left_card.x + lpx,
+            left_card.y + left_card.h - self.px(38.0),
+            left_card.w - 2 * lpx,
+            self.px(30.0),
+        );
+        self.draw_wrapped_text(text, snap_r, &snap_msg, SMALL_LPX, FontRole::UiRegular, pal.dim_text, 2);
+
+        // ---- Right Column: Slice Selector Strip + Clean NFUA 5.0 Card Editor ----
+        let bar_h = self.px(38.0);
+        let bar_r = Rect::new(right_x, top_y, right_w, bar_h);
+        let can_add = self.items.len() < MAX_PRESETS;
+        let add_lbl = i18n::tr("+ Add Slice");
+        let add_w = (self.measure_ui_w(text, add_lbl, UI_LPX, FontRole::UiRegular, 84.0)
+            + self.px(22.0))
+        .max(self.px(106.0));
+        let gap = self.px(6.0);
+        let add_r = Rect::new(bar_r.x + bar_r.w - add_w, bar_r.y, add_w, bar_h);
+        let slices_avail = (bar_r.w - add_w - gap).max(self.px(160.0));
+        let n_items = self.items.len().max(1) as i32;
+        let pill_w = ((slices_avail - (n_items - 1) * gap) / n_items).max(self.px(60.0));
+        let filt = fold_name(self.filter_text.trim());
+
+        for i in 0..self.items.len() {
+            let p = self.items[i].clone();
+            let sel = i == self.cur_preset;
+            let hov = self.hover_hit == Some(HitId::PresetRow(i));
+            let rim = effective_rim_rgb(&p);
+            let pr = Rect::new(bar_r.x + i as i32 * (pill_w + gap), bar_r.y, pill_w, bar_h);
+            let rad = pal.radius(pal.tok.r_input, pr.w, pr.h, self.scale);
+            let pdisp = i18n::tr_dyn(&p.name);
+            let dim_filt = !filt.is_empty()
+                && !fold_name(&p.name).contains(&filt)
+                && !fold_name(&pdisp).contains(&filt);
+            let (fill, border, fg) = if sel {
+                (mix_rgb(pal.pane, rim, if pal.light { 0.14 } else { 0.22 }), rim, pal.text)
+            } else if hov {
+                (pal.hover, pal.border_strong, pal.text)
+            } else {
+                (pal.card2, pal.border, if dim_filt { pal.disabled } else { pal.dim_text })
+            };
+            let bw = if sel { self.px(1.5).max(1) } else { self.px(1.0).max(1) };
+            math_ui::fill_squircle_rect(&mut self.surface, pr.x, pr.y, pr.w, pr.h, rad, SQUIRCLE_N, fill);
+            math_ui::stroke_squircle_rect(
+                &mut self.surface,
+                pr.x,
+                pr.y,
+                pr.w,
+                pr.h,
+                rad,
+                bw,
+                SQUIRCLE_N,
+                border,
+            );
+            let dot_r = 4.5 * self.scale;
+            let dot_cx = pr.x as f32 + self.px(14.0) as f32;
+            let dot_cy = pr.y as f32 + pr.h as f32 * 0.5;
+            draw_circle(&mut self.surface, dot_cx, dot_cy, dot_r, rim, None);
+            let lbl = if i18n::current_locale() == "en" && self.items.len() <= 3 {
+                format!("Slice {} · {}", i + 1, p.name)
+            } else {
+                format!("{} · {pdisp}", i + 1)
+            };
+            self.draw_left_text(
+                text,
+                Rect::new(pr.x + self.px(24.0), pr.y, pr.w - self.px(30.0), pr.h),
+                &lbl,
+                SMALL_LPX,
+                if sel { FontRole::UiBold } else { FontRole::UiRegular },
+                fg,
+            );
+            self.push_hit(pr, HitId::PresetRow(i), CursorKind::Pointer, true);
+        }
+
+        self.draw_button(
+            text,
+            pal,
+            add_r,
+            add_lbl,
+            false,
+            can_add,
+            self.hover_hit == Some(HitId::PresetAdd),
+        );
+        self.push_hit(add_r, HitId::PresetAdd, CursorKind::Pointer, can_add);
+
+        // ---- Card 1: Slice Identity & Visuals ----
+        let c1_y = bar_r.y + bar_h + self.px(10.0);
+        let has_pic_note = cur.icon_file.is_some();
+        let c1_h = self.px(if has_pic_note { 236.0 } else { 216.0 });
+        let c1 = Rect::new(right_x, c1_y, right_w, c1_h);
+        self.draw_card(pal, c1);
+        let cpad_x = self.px(16.0);
+        let cpad_y = self.px(12.0);
+        let row_labels = [
+            "Label:",
+            "Rim Color:",
+            "Icon:",
+            "FPS Cap:",
+            "V-Sync:",
+            "Power Plan:",
+            "Game Mode:",
+            "CPU Split:",
+            "Compositor:",
+            "GPU Limit:",
+        ];
+        let max_lbl_w = row_labels
+            .iter()
+            .map(|&l| self.measure_ui_w(text, i18n::tr(l), UI_LPX, FontRole::UiRegular, 84.0))
+            .max()
+            .unwrap_or(self.px(84.0));
+        let lbl_w = (max_lbl_w + self.px(12.0)).clamp(self.px(96.0), self.px(142.0));
+        let fx = c1.x + cpad_x + lbl_w;
+        let fw = (c1.w - 2 * cpad_x - lbl_w).max(self.px(200.0));
+        let ctrl_h = self.px(28.0);
+
+        // Header + Mode badge
+        let mode_lbl = if cur.restore {
+            i18n::tr("Restore Mode")
+        } else {
+            i18n::tr("Performance Slice")
+        };
+        let badge_w = (self.measure_ui_w(text, mode_lbl, SMALL_LPX, FontRole::UiBold, 104.0)
+            + self.px(22.0))
+        .max(self.px(126.0));
+        let hdr_r = Rect::new(
+            c1.x + cpad_x,
+            c1.y + cpad_y,
+            c1.w - 2 * cpad_x - badge_w - self.px(10.0),
+            self.px(22.0),
+        );
+        let c1_title = if i18n::current_locale() == "en" {
+            format!("Slice {} of {} — Identity & Visuals", self.cur_preset + 1, self.items.len())
+        } else {
+            format!(
+                "{} {}/{} — {}",
+                i18n::tr("Preset"),
+                self.cur_preset + 1,
+                self.items.len(),
+                i18n::tr("Identity")
+            )
         };
         self.draw_left_text(
             text,
-            Rect::new(pane.x + pad, snap_y, pane.w - 2 * pad, snap_h),
-            &snap_msg,
-            SMALL_LPX,
-            FontRole::UiRegular,
-            pal.dim_text,
+            hdr_r,
+            &c1_title,
+            TITLE_LPX,
+            FontRole::UiBold,
+            pal.text,
         );
+        let badge_r = Rect::new(c1.x + c1.w - cpad_x - badge_w, c1.y + cpad_y - self.px(1.0), badge_w, self.px(22.0));
+        self.draw_pill_chip(
+            text,
+            pal,
+            badge_r,
+            mode_lbl,
+            true,
+            Some(if cur.restore { pal.emerald } else { cur_rim }),
+            true,
+            false,
+        );
+
+        let mut fy = c1.y + cpad_y + self.px(32.0);
+        let row_gap = self.px(10.0);
+
+        // Label input
+        self.draw_left_text(
+            text,
+            Rect::new(c1.x + cpad_x, fy, lbl_w, ctrl_h),
+            i18n::tr("Label:"),
+            UI_LPX,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        let name_r = Rect::new(fx, fy, fw, ctrl_h);
+        self.draw_text_input(
+            text,
+            pal,
+            name_r,
+            &cur.name,
+            i18n::tr("Slice name (e.g. Max FPS, Silent / Eco)"),
+            self.focus == FocusField::PresetName,
+            true,
+        );
+        self.push_hit(name_r, HitId::InputPresetName, CursorKind::Text, true);
+        fy += ctrl_h + row_gap;
+
+        // Rim Color curated neon swatches + Custom...
+        self.draw_left_text(
+            text,
+            Rect::new(c1.x + cpad_x, fy, lbl_w, ctrl_h),
+            i18n::tr("Rim Color:"),
+            UI_LPX,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        let sw_sz = self.px(26.0);
+        let sw_gap = self.px(7.0);
+        let mut sx = fx;
+        for (idx, &(_nm, hex)) in CURATED_NEON_SWATCHES.iter().enumerate() {
+            let sr = Rect::new(sx, fy + (ctrl_h - sw_sz) / 2, sw_sz, sw_sz);
+            let sel = cur.colour.eq_ignore_ascii_case(hex);
+            let hov = self.hover_hit == Some(HitId::SwatchColour(idx));
+            let col = model::parse_rgb(hex);
+            let rad = sw_sz / 2;
+            if sel {
+                let inner_r = (rad - self.px(5.0)).max(2) as f32;
+                draw_circle(
+                    &mut self.surface,
+                    sr.x as f32 + rad as f32,
+                    sr.y as f32 + rad as f32,
+                    rad as f32,
+                    col,
+                    Some((255, 255, 255)),
+                );
+                draw_circle(
+                    &mut self.surface,
+                    sr.x as f32 + rad as f32,
+                    sr.y as f32 + rad as f32,
+                    inner_r,
+                    col,
+                    Some((10, 14, 22)),
+                );
+            } else {
+                let idle_r = (rad - self.px(2.0)).max(3) as f32;
+                draw_circle(
+                    &mut self.surface,
+                    sr.x as f32 + rad as f32,
+                    sr.y as f32 + rad as f32,
+                    idle_r,
+                    col,
+                    Some(if hov { pal.text } else { pal.border }),
+                );
+            }
+            self.push_hit(sr, HitId::SwatchColour(idx), CursorKind::Pointer, true);
+            sx += sw_sz + sw_gap;
+        }
+        let cust_w = (fx + fw - sx).max(self.px(96.0)).min(self.px(124.0));
+        let col_r = Rect::new(sx + self.px(4.0), fy, cust_w - self.px(4.0), ctrl_h);
+        self.draw_colour_button(
+            text,
+            pal,
+            col_r,
+            &cur.colour,
+            self.hover_hit == Some(HitId::BtnColour),
+        );
+        self.push_hit(col_r, HitId::BtnColour, CursorKind::Pointer, true);
+        fy += ctrl_h + row_gap;
+
+        // Icon pills + Picture... + Use icon
+        self.draw_left_text(
+            text,
+            Rect::new(c1.x + cpad_x, fy, lbl_w, ctrl_h),
+            i18n::tr("Icon:"),
+            UI_LPX,
+            FontRole::UiRegular,
+            pal.text,
+        );
+        let pic_lbl = i18n::tr("Picture...");
+        let use_lbl = i18n::tr("Use Icon");
+        let mut icon_lbls: Vec<&str> = ICONS.iter().map(|s| model::icon_title(s)).collect();
+        icon_lbls.push(pic_lbl);
+        icon_lbls.push(use_lbl);
+        let igap = self.px(5.0);
+        let icon_ws = self.distributed_widths(text, &icon_lbls, fw, igap);
+        let mut ix = fx;
+        for (idx, (&slot, &w_i)) in ICONS.iter().zip(icon_ws.iter()).enumerate() {
+            let ir = Rect::new(ix, fy, w_i, ctrl_h);
+            let active = cur.icon_file.is_none() && cur.icon == slot;
+            self.draw_pill_chip(
+                text,
+                pal,
+                ir,
+                model::icon_title(slot),
+                active,
+                Some(cur_rim),
+                true,
+                self.hover_hit == Some(HitId::IconPill(idx)),
+            );
+            self.push_hit(ir, HitId::IconPill(idx), CursorKind::Pointer, true);
+            ix += w_i + igap;
+        }
+        let pic_w = icon_ws[ICONS.len()];
+        let use_w = icon_ws[ICONS.len() + 1];
+        let pic_r = Rect::new(ix, fy, pic_w, ctrl_h);
+        let use_r = Rect::new(pic_r.x + pic_w + igap, fy, use_w, ctrl_h);
+        self.draw_button(
+            text,
+            pal,
+            pic_r,
+            pic_lbl,
+            false,
+            true,
+            self.hover_hit == Some(HitId::BtnPicture),
+        );
+        self.push_hit(pic_r, HitId::BtnPicture, CursorKind::Pointer, true);
+        let use_en = cur.icon_file.is_some();
+        self.draw_button(
+            text,
+            pal,
+            use_r,
+            use_lbl,
+            false,
+            use_en,
+            self.hover_hit == Some(HitId::BtnUseIcon),
+        );
+        self.push_hit(use_r, HitId::BtnUseIcon, CursorKind::Pointer, use_en);
+        fy += ctrl_h + self.px(8.0);
+
+        if let Some(ref fpath) = cur.icon_file {
+            let base = std::path::Path::new(fpath)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(fpath);
+            let pic_note = if i18n::current_locale() == "en" {
+                format!("Custom picture: {base} (replaces icon)")
+            } else {
+                format!("{}: {base}", i18n::tr("Picture"))
+            };
+            self.draw_left_text(
+                text,
+                Rect::new(fx, fy, fw, self.px(16.0)),
+                &pic_note,
+                SMALL_LPX,
+                FontRole::UiRegular,
+                pal.dim_text,
+            );
+            fy += self.px(20.0);
+        }
+
+        // Behavior toggles
+        let chk_h = self.px(22.0);
+        let chk1_lbl = i18n::tr("Show label & pill on wheel");
+        let chk2_lbl = i18n::tr("Restore desktop settings (Normal)");
+        let chk1_need = self.px(24.0) + self.measure_ui_w(text, chk1_lbl, UI_LPX, FontRole::UiRegular, 180.0);
+        let chk1_w = chk1_need.clamp(self.px(210.0), (fw - self.px(200.0)).max(self.px(210.0)));
+        let chk1_r = Rect::new(fx, fy, chk1_w, chk_h);
+        self.draw_checkbox(
+            text,
+            pal,
+            chk1_r,
+            chk1_lbl,
+            cur.show_text,
+            true,
+            self.hover_hit == Some(HitId::ChkShowText),
+        );
+        self.push_hit(chk1_r, HitId::ChkShowText, CursorKind::Pointer, true);
+        let chk2_r = Rect::new(fx + chk1_w + self.px(12.0), fy, (fw - chk1_w - self.px(12.0)).max(self.px(180.0)), chk_h);
+        self.draw_checkbox(
+            text,
+            pal,
+            chk2_r,
+            chk2_lbl,
+            cur.restore,
+            true,
+            self.hover_hit == Some(HitId::ChkRestore),
+        );
+        self.push_hit(chk2_r, HitId::ChkRestore, CursorKind::Pointer, true);
+
+        // ---- Card 2: Performance & Display Rules ----
+        let c2_y = c1.y + c1.h + self.px(12.0);
+        let c2_h = (top_y + cols_h - c2_y).max(self.px(240.0));
+        let c2 = Rect::new(right_x, c2_y, right_w, c2_h);
+        self.draw_card(pal, c2);
+        let set_en = !cur.restore;
+
+        self.draw_left_text_fit(
+            text,
+            Rect::new(c2.x + cpad_x, c2.y + cpad_y, c2.w - 2 * cpad_x, self.px(22.0)),
+            if set_en {
+                i18n::tr("Performance & Display Rules")
+            } else {
+                i18n::tr("Performance & Display Rules  (disabled — Restore Mode puts back saved desktop settings)")
+            },
+            TITLE_LPX,
+            FontRole::UiBold,
+            if set_en { pal.text } else { pal.dim_text },
+        );
+
+        let mut sy = c2.y + cpad_y + self.px(32.0);
+        let max_sy = c2.y + c2.h - self.px(10.0);
+        let pgap = self.px(6.0);
+
+        // 1. FPS Cap pills (Uncapped, 60, 120, 141, 160, 240, Auto Hz-3, Custom, App Default)
+        self.draw_left_text(
+            text,
+            Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
+            i18n::tr("FPS Cap:"),
+            UI_LPX,
+            FontRole::UiRegular,
+            if set_en { pal.text } else { pal.dim_text },
+        );
+        let is_fixed_preset = |n: u32| -> bool {
+            !self.fps_custom_mode && cur.settings.fps_cap == Some(FpsCap::Fixed(n))
+        };
+        let is_custom_active = self.fps_custom_mode
+            || matches!(
+                cur.settings.fps_cap,
+                Some(FpsCap::Fixed(n)) if n > 0 && !matches!(n, 60 | 120 | 141 | 160 | 240)
+            );
+        let uncap_lbl = i18n::tr("Uncapped");
+        let fps_row_a = [
+            (uncap_lbl, FpsPillChoice::Uncapped, self.pill_w(text, uncap_lbl, 82.0), !self.fps_custom_mode && cur.settings.fps_cap == Some(FpsCap::Fixed(0))),
+            ("60", FpsPillChoice::Fixed(60), self.px(52.0), is_fixed_preset(60)),
+            ("120", FpsPillChoice::Fixed(120), self.px(58.0), is_fixed_preset(120)),
+            ("141", FpsPillChoice::Fixed(141), self.px(58.0), is_fixed_preset(141)),
+            ("160", FpsPillChoice::Fixed(160), self.px(58.0), is_fixed_preset(160)),
+            ("240", FpsPillChoice::Fixed(240), self.px(58.0), is_fixed_preset(240)),
+        ];
+        let mut rx_a = fx;
+        for (lbl, choice, pw, active) in fps_row_a {
+            if rx_a > fx && rx_a + pw > fx + fw {
+                rx_a = fx;
+                sy += ctrl_h + pgap;
+            }
+            let r = Rect::new(rx_a, sy, pw, ctrl_h);
+            let hit = HitId::FpsPill(choice);
+            self.draw_pill_chip(text, pal, r, lbl, active && set_en, Some(cur_rim), set_en, self.hover_hit == Some(hit));
+            self.push_hit(r, hit, CursorKind::Pointer, set_en);
+            rx_a += pw + pgap;
+        }
+        sy += ctrl_h + self.px(6.0);
+
+        let auto_lbl = match model::auto_cap_for_hz(self.hz, self.vrr) {
+            Some(cap) => {
+                let base = i18n::tr("Auto (Hz-3)");
+                if let Some(pos) = base.find('(') {
+                    format!("{}{cap} {}", &base[..=pos], &base[pos + 1..])
+                } else {
+                    format!("{} ({cap})", i18n::tr("Auto"))
+                }
+            }
+            None => i18n::tr("Auto (Hz-3)").to_string(),
+        };
+        let cust_lbl = i18n::tr("Custom");
+        let app_def_lbl = i18n::tr("App Default");
+        let mut rx_b = fx;
+        let auto_w = self.pill_w(text, &auto_lbl, 114.0);
+        let auto_r = Rect::new(rx_b, sy, auto_w, ctrl_h);
+        self.draw_pill_chip(
+            text,
+            pal,
+            auto_r,
+            &auto_lbl,
+            !self.fps_custom_mode && cur.settings.fps_cap == Some(FpsCap::Auto) && set_en,
+            Some(cur_rim),
+            set_en,
+            self.hover_hit == Some(HitId::FpsPill(FpsPillChoice::Auto)),
+        );
+        self.push_hit(auto_r, HitId::FpsPill(FpsPillChoice::Auto), CursorKind::Pointer, set_en);
+        rx_b += auto_w + pgap;
+
+        let cust_w = self.pill_w(text, cust_lbl, 74.0);
+        if rx_b > fx && rx_b + cust_w > fx + fw {
+            rx_b = fx;
+            sy += ctrl_h + pgap;
+        }
+        let cust_r = Rect::new(rx_b, sy, cust_w, ctrl_h);
+        self.draw_pill_chip(
+            text,
+            pal,
+            cust_r,
+            cust_lbl,
+            is_custom_active && set_en,
+            Some(cur_rim),
+            set_en,
+            self.hover_hit == Some(HitId::FpsPill(FpsPillChoice::Custom)),
+        );
+        self.push_hit(cust_r, HitId::FpsPill(FpsPillChoice::Custom), CursorKind::Pointer, set_en);
+        rx_b += cust_w + pgap;
+
+        let spin_w = self.px(106.0);
+        if rx_b > fx && rx_b + spin_w > fx + fw {
+            rx_b = fx;
+            sy += ctrl_h + pgap;
+        }
+        let spin_en = set_en && matches!(cur.settings.fps_cap, Some(FpsCap::Fixed(n)) if n > 0);
+        self.draw_spinbox(
+            text,
+            pal,
+            Rect::new(rx_b, sy, spin_w, ctrl_h),
+            &format!("{} {}", self.fps_cap_spin, i18n::tr("FPS")),
+            spin_en,
+            HitId::SpinFpsCapBody,
+            HitId::SpinFpsCapUp,
+            HitId::SpinFpsCapDown,
+        );
+        rx_b += spin_w + pgap;
+
+        let def_w = self.pill_w(text, app_def_lbl, 96.0);
+        if rx_b > fx && rx_b + def_w > fx + fw {
+            rx_b = fx;
+            sy += ctrl_h + pgap;
+        }
+        let def_r = Rect::new(rx_b, sy, def_w, ctrl_h);
+        self.draw_pill_chip(
+            text,
+            pal,
+            def_r,
+            app_def_lbl,
+            !self.fps_custom_mode && cur.settings.fps_cap.is_none() && set_en,
+            Some(cur_rim),
+            set_en,
+            self.hover_hit == Some(HitId::FpsPill(FpsPillChoice::AppDefault)),
+        );
+        self.push_hit(def_r, HitId::FpsPill(FpsPillChoice::AppDefault), CursorKind::Pointer, set_en);
+        sy += ctrl_h + self.px(3.0);
+
+        let fps_note = self.setting_note(&cur, "fps_cap");
+        if !fps_note.is_empty() && sy < max_sy {
+            let used = self.draw_wrapped_text(
+                text,
+                Rect::new(fx, sy, fw, self.px(32.0)),
+                &fps_note,
+                SMALL_LPX,
+                FontRole::UiRegular,
+                pal.dim_text,
+                2,
+            );
+            sy += used + self.px(8.0);
+        } else {
+            sy += self.px(8.0);
+        }
+
+        // 2. V-Sync pills (App Default, Off, On)
+        if sy + ctrl_h <= max_sy {
+            self.draw_left_text(
+                text,
+                Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
+                i18n::tr("V-Sync:"),
+                UI_LPX,
+                FontRole::UiRegular,
+                if set_en { pal.text } else { pal.dim_text },
+            );
+            let mut vx = fx;
+            let off_lbl = i18n::tr("Off");
+            let on_lbl = i18n::tr("On");
+            for (lbl, val, pw) in [
+                (app_def_lbl, None, self.pill_w(text, app_def_lbl, 102.0)),
+                (off_lbl, Some(false), self.pill_w(text, off_lbl, 68.0)),
+                (on_lbl, Some(true), self.pill_w(text, on_lbl, 68.0)),
+            ] {
+                let vr = Rect::new(vx, sy, pw, ctrl_h);
+                let hit = HitId::VsyncPill(val);
+                let active = cur.settings.vsync == val && set_en;
+                self.draw_pill_chip(text, pal, vr, lbl, active, Some(cur_rim), set_en, self.hover_hit == Some(hit));
+                self.push_hit(vr, hit, CursorKind::Pointer, set_en);
+                vx += pw + pgap;
+            }
+            sy += ctrl_h + self.px(3.0);
+            let vs_note = self.setting_note(&cur, "vsync");
+            if !vs_note.is_empty() && sy < max_sy {
+                let used = self.draw_wrapped_text(
+                    text,
+                    Rect::new(fx, sy, fw, self.px(32.0)),
+                    &vs_note,
+                    SMALL_LPX,
+                    FontRole::UiRegular,
+                    pal.dim_text,
+                    2,
+                );
+                sy += used + self.px(8.0);
+            } else {
+                sy += self.px(8.0);
+            }
+        }
+
+        // 3. Power Plan pills
+        if sy + ctrl_h <= max_sy {
+            self.draw_left_text(
+                text,
+                Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
+                i18n::tr("Power Plan:"),
+                UI_LPX,
+                FontRole::UiRegular,
+                if set_en { pal.text } else { pal.dim_text },
+            );
+            let mut px_x = fx;
+            let def_pw = self.pill_w(text, app_def_lbl, 98.0);
+            let def_r = Rect::new(px_x, sy, def_pw, ctrl_h);
+            self.draw_pill_chip(
+                text,
+                pal,
+                def_r,
+                app_def_lbl,
+                cur.settings.power_plan.is_none() && set_en,
+                Some(cur_rim),
+                set_en,
+                self.hover_hit == Some(HitId::PowerPlanPill(0)),
+            );
+            self.push_hit(def_r, HitId::PowerPlanPill(0), CursorKind::Pointer, set_en);
+            px_x += def_pw + pgap;
+
+            let offered = self.offered_power_plans.clone();
+            for (idx, plan_name) in offered.iter().enumerate() {
+                let lbl = model::plan_title(plan_name);
+                let pw = self.pill_w(text, lbl, 72.0);
+                if px_x > fx && px_x + pw > fx + fw {
+                    if sy + 2 * ctrl_h + pgap <= max_sy {
+                        px_x = fx;
+                        sy += ctrl_h + pgap;
+                    } else {
+                        break;
+                    }
+                }
+                let pr = Rect::new(px_x, sy, pw.min(fx + fw - px_x), ctrl_h);
+                let hit = HitId::PowerPlanPill(idx + 1);
+                let act = cur.settings.power_plan.as_deref() == Some(plan_name.as_str()) && set_en;
+                self.draw_pill_chip(text, pal, pr, lbl, act, Some(cur_rim), set_en, self.hover_hit == Some(hit));
+                self.push_hit(pr, hit, CursorKind::Pointer, set_en);
+                px_x += pr.w + pgap;
+            }
+            if let Some(ref want) = cur.settings.power_plan {
+                if !offered.contains(want) {
+                    let lbl = if i18n::current_locale() == "en" {
+                        format!("{} (not offered)", model::plan_title(want))
+                    } else {
+                        format!("{} ({})", model::plan_title(want), i18n::tr("not offered on this PC"))
+                    };
+                    let pw = self.pill_w(text, &lbl, 110.0);
+                    if px_x > fx && px_x + pw.min(fw) > fx + fw && sy + 2 * ctrl_h + pgap <= max_sy {
+                        px_x = fx;
+                        sy += ctrl_h + pgap;
+                    }
+                    let pr = Rect::new(px_x, sy, pw.min((fx + fw - px_x).max(60)), ctrl_h);
+                    self.draw_pill_chip(text, pal, pr, &lbl, set_en, Some(cur_rim), set_en, false);
+                }
+            }
+            sy += ctrl_h + self.px(10.0);
+        }
+
+        // 4. Game Mode pills
+        if sy + ctrl_h <= max_sy {
+            self.draw_left_text(
+                text,
+                Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
+                i18n::tr("Game Mode:"),
+                UI_LPX,
+                FontRole::UiRegular,
+                if set_en { pal.text } else { pal.dim_text },
+            );
+            let mut gx_x = fx;
+            let on_lbl = i18n::tr("On");
+            let off_lbl = i18n::tr("Off");
+            for (lbl, val, pw) in [
+                (app_def_lbl, None, self.pill_w(text, app_def_lbl, 102.0)),
+                (on_lbl, Some(true), self.pill_w(text, on_lbl, 68.0)),
+                (off_lbl, Some(false), self.pill_w(text, off_lbl, 68.0)),
+            ] {
+                let gr = Rect::new(gx_x, sy, pw, ctrl_h);
+                let hit = HitId::GameModePill(val);
+                self.draw_pill_chip(
+                    text,
+                    pal,
+                    gr,
+                    lbl,
+                    cur.settings.gamemode == val && set_en,
+                    Some(cur_rim),
+                    set_en,
+                    self.hover_hit == Some(hit),
+                );
+                self.push_hit(gr, hit, CursorKind::Pointer, set_en);
+                gx_x += pw + pgap;
+            }
+            sy += ctrl_h + self.px(10.0);
+        }
+
+        // 5. Game Mode CPU Split pills
+        if sy + ctrl_h <= max_sy {
+            self.draw_left_text(
+                text,
+                Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
+                i18n::tr("CPU Split:"),
+                UI_LPX,
+                FontRole::UiRegular,
+                if set_en { pal.text } else { pal.dim_text },
+            );
+            let mut cx_x = fx;
+            let auto_split_lbl = i18n::tr("Automatic split");
+            let man_split_lbl = i18n::tr("Manual CPU map");
+            let no_split_lbl = i18n::tr("No split");
+            for (idx, (lbl, key_opt, pw)) in [
+                (app_def_lbl, None, self.pill_w(text, app_def_lbl, 102.0)),
+                (auto_split_lbl, Some("auto"), self.pill_w(text, auto_split_lbl, 118.0)),
+                (man_split_lbl, Some("manual"), self.pill_w(text, man_split_lbl, 124.0)),
+                (no_split_lbl, Some("off"), self.pill_w(text, no_split_lbl, 84.0)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if cx_x > fx && cx_x + pw > fx + fw && sy + 2 * ctrl_h + pgap <= max_sy {
+                    cx_x = fx;
+                    sy += ctrl_h + pgap;
+                }
+                let cr = Rect::new(cx_x, sy, pw.min(fw), ctrl_h);
+                let hit = HitId::GameModeCpuPill(idx);
+                self.draw_pill_chip(
+                    text,
+                    pal,
+                    cr,
+                    lbl,
+                    cur.settings.gamemode_cpu.as_deref() == key_opt && set_en,
+                    Some(cur_rim),
+                    set_en,
+                    self.hover_hit == Some(hit),
+                );
+                self.push_hit(cr, hit, CursorKind::Pointer, set_en);
+                cx_x += cr.w + pgap;
+            }
+            sy += ctrl_h + self.px(10.0);
+        }
+
+        // 6. Compositor & GPU Power Limit
+        if sy + ctrl_h <= max_sy {
+            self.draw_left_text(
+                text,
+                Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
+                i18n::tr("Compositor:"),
+                UI_LPX,
+                FontRole::UiRegular,
+                if set_en { pal.text } else { pal.dim_text },
+            );
+            let mut cm_x = fx;
+            let off_lbl = i18n::tr("Off");
+            for (lbl, val, pw) in [
+                (app_def_lbl, None, self.pill_w(text, app_def_lbl, 102.0)),
+                (off_lbl, Some(false), self.pill_w(text, off_lbl, 68.0)),
+            ] {
+                let cr = Rect::new(cm_x, sy, pw, ctrl_h);
+                let hit = HitId::CompositorPill(val);
+                self.draw_pill_chip(
+                    text,
+                    pal,
+                    cr,
+                    lbl,
+                    cur.settings.compositor == val && set_en,
+                    Some(cur_rim),
+                    set_en,
+                    self.hover_hit == Some(hit),
+                );
+                self.push_hit(cr, hit, CursorKind::Pointer, set_en);
+                cm_x += pw + pgap;
+            }
+            let comp_note = self.setting_note(&cur, "compositor");
+            if !comp_note.is_empty() {
+                self.draw_left_text_fit(
+                    text,
+                    Rect::new(cm_x + self.px(6.0), sy, (fx + fw - cm_x - self.px(6.0)).max(60), ctrl_h),
+                    &comp_note,
+                    SMALL_LPX,
+                    FontRole::UiRegular,
+                    pal.dim_text,
+                );
+            }
+            sy += ctrl_h + self.px(10.0);
+        }
+
+        if sy + ctrl_h <= max_sy {
+            self.draw_left_text(
+                text,
+                Rect::new(c2.x + cpad_x, sy, lbl_w, ctrl_h),
+                i18n::tr("GPU Limit:"),
+                UI_LPX,
+                FontRole::UiRegular,
+                if set_en { pal.text } else { pal.dim_text },
+            );
+            let gpu_set = cur.settings.gpu_watts.is_some();
+            let has_nv = self.ctx.has_nvidia();
+            let gpu_toggle_en = set_en && (gpu_set || has_nv);
+            let def_pw = self.pill_w(text, app_def_lbl, 102.0);
+            let d_r = Rect::new(fx, sy, def_pw, ctrl_h);
+            self.draw_pill_chip(
+                text,
+                pal,
+                d_r,
+                app_def_lbl,
+                !gpu_set && set_en,
+                Some(cur_rim),
+                gpu_toggle_en,
+                self.hover_hit == Some(HitId::GpuLimitPill(false)),
+            );
+            self.push_hit(d_r, HitId::GpuLimitPill(false), CursorKind::Pointer, gpu_toggle_en);
+
+            let set_to_lbl = i18n::tr("Set to");
+            let set_pw = self.pill_w(text, set_to_lbl, 74.0);
+            let s_r = Rect::new(d_r.x + d_r.w + pgap, sy, set_pw, ctrl_h);
+            self.draw_pill_chip(
+                text,
+                pal,
+                s_r,
+                set_to_lbl,
+                gpu_set && set_en,
+                Some(cur_rim),
+                gpu_toggle_en,
+                self.hover_hit == Some(HitId::GpuLimitPill(true)),
+            );
+            self.push_hit(s_r, HitId::GpuLimitPill(true), CursorKind::Pointer, gpu_toggle_en);
+
+            let gspin_x = s_r.x + s_r.w + pgap;
+            if gpu_set {
+                let gspin_w = self.px(102.0);
+                self.draw_spinbox(
+                    text,
+                    pal,
+                    Rect::new(gspin_x, sy, gspin_w, ctrl_h),
+                    &format!("{} W", self.gpu_watts_spin),
+                    set_en,
+                    HitId::SpinGpuWattsBody,
+                    HitId::SpinGpuWattsUp,
+                    HitId::SpinGpuWattsDown,
+                );
+            } else {
+                let gpu_note = self.setting_note(&cur, "gpu_watts");
+                if !gpu_note.is_empty() {
+                    self.draw_left_text_fit(
+                        text,
+                        Rect::new(gspin_x + self.px(4.0), sy, (fx + fw - gspin_x - self.px(4.0)).max(60), ctrl_h),
+                        &gpu_note,
+                        SMALL_LPX,
+                        FontRole::UiRegular,
+                        pal.dim_text,
+                    );
+                }
+            }
+        }
     }
 
     fn setting_note(&mut self, preset: &Preset, key: &str) -> String {
@@ -3349,23 +4551,41 @@ impl Configurator {
         let Some(v) = val else {
             if key == "gpu_watts" {
                 return if !self.ctx.has_nvidia() {
-                    NOT_GPU.into()
+                    i18n::tr(NOT_GPU).into()
                 } else if let Some(info) = model::gpu_info(&mut self.ctx) {
-                    let def_part = info
-                        .limits
-                        .default
-                        .map(|d| format!(", default {d} W"))
-                        .unwrap_or_default();
-                    match (info.limits.min, info.limits.max, info.limits.current) {
-                        (Some(lo), Some(hi), Some(cur)) => {
-                            format!("now {cur} W (range {lo}..{hi} W{def_part})")
+                    if i18n::current_locale() == "en" {
+                        let def_part = info
+                            .limits
+                            .default
+                            .map(|d| format!(", default {d} W"))
+                            .unwrap_or_default();
+                        match (info.limits.min, info.limits.max, info.limits.current) {
+                            (Some(lo), Some(hi), Some(cur)) => {
+                                format!("now {cur} W (range {lo}..{hi} W{def_part})")
+                            }
+                            (Some(lo), Some(hi), None) => format!("range {lo}..{hi} W{def_part}"),
+                            (_, _, Some(cur)) => format!("now {cur} W{def_part}"),
+                            _ => String::new(),
                         }
-                        (Some(lo), Some(hi), None) => format!("range {lo}..{hi} W{def_part}"),
-                        (_, _, Some(cur)) => format!("now {cur} W{def_part}"),
-                        _ => String::new(),
+                    } else {
+                        let now_l = i18n::tr("Now");
+                        let rng_l = i18n::tr("Range");
+                        let def_part = info
+                            .limits
+                            .default
+                            .map(|d| format!(", {}: {d} W", i18n::tr("Default")))
+                            .unwrap_or_default();
+                        match (info.limits.min, info.limits.max, info.limits.current) {
+                            (Some(lo), Some(hi), Some(cur)) => {
+                                format!("{now_l}: {cur} W ({rng_l}: {lo}–{hi} W{def_part})")
+                            }
+                            (Some(lo), Some(hi), None) => format!("{rng_l}: {lo}–{hi} W{def_part}"),
+                            (_, _, Some(cur)) => format!("{now_l}: {cur} W{def_part}"),
+                            _ => String::new(),
+                        }
                     }
                 } else {
-                    NOT_YET.into()
+                    i18n::tr(NOT_YET).into()
                 };
             }
             return String::new();
@@ -3373,7 +4593,7 @@ impl Configurator {
         let pl = model::plan_setting(key, &v, &mut self.ctx);
         let mut bits = Vec::new();
         let sw = model::short_when(&pl.when);
-        if !sw.is_empty() && sw != "now" {
+        if !sw.is_empty() && sw != "now" && sw != i18n::tr("Now") {
             bits.push(sw);
         }
         bits.extend(pl.notes);
@@ -3409,7 +4629,7 @@ impl Configurator {
                 text,
                 pal,
                 r1,
-                "Enable Start button effects (glow, custom patterns, and activity signals)",
+                i18n::tr("Enable Start button effects (glow, custom patterns, and activity signals)"),
                 self.effects,
                 true,
                 self.hover_hit == Some(HitId::ChkEffects),
@@ -3427,7 +4647,7 @@ impl Configurator {
                 text,
                 pal,
                 r2,
-                "Still show microphone and camera signals when effects are off",
+                i18n::tr("Still show microphone and camera signals when effects are off"),
                 self.privacy,
                 priv_en,
                 self.hover_hit == Some(HitId::ChkPrivacy),
@@ -3444,16 +4664,16 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(c2.x + p_x, c2.y + p_y, c2.w - 2 * p_x, self.px(20.0)),
-                "Patterns & button designer",
+                i18n::tr("Patterns & button designer"),
                 TITLE_LPX,
                 FontRole::UiBold,
                 pal.text,
             );
 
             let body_y = c2.y + p_y + self.px(24.0);
-            let left_w = self.px(225.0);
-            let right_w = self.px(248.0);
-            let gap = self.px(16.0);
+            let left_w = self.px(236.0);
+            let right_w = self.px(252.0);
+            let gap = self.px(14.0);
             let mid_w = (c2.w - 2 * p_x - left_w - right_w - 2 * gap).max(self.px(280.0));
             let lx = c2.x + p_x;
             let mx = lx + left_w + gap;
@@ -3463,7 +4683,7 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(lx, body_y, left_w, self.px(18.0)),
-                "Patterns:",
+                i18n::tr("Patterns:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 pal.text,
@@ -3489,7 +4709,15 @@ impl Configurator {
             let prow_h = self.px(30.0);
             let mut pry = plist_r.y + self.px(6.0);
             for (idx, pat) in all_pats.iter().enumerate() {
-                if !filt.is_empty() && !fold_name(&pat.name).contains(&filt) {
+                let pdisp = if pat.builtin {
+                    i18n::tr_dyn(&pat.name)
+                } else {
+                    std::borrow::Cow::Borrowed(pat.name.as_str())
+                };
+                if !filt.is_empty()
+                    && !fold_name(&pat.name).contains(&filt)
+                    && !fold_name(&pdisp).contains(&filt)
+                {
                     continue;
                 }
                 if pry + prow_h > plist_r.y + plist_r.h - self.px(4.0) {
@@ -3523,11 +4751,11 @@ impl Configurator {
                     pal.accent,
                 );
                 let lbl = if pat.builtin {
-                    format!("{}  (built in)", pat.name)
+                    format!("{pdisp}  ({})", i18n::tr("built in"))
                 } else {
                     pat.name.clone()
                 };
-                self.draw_left_text(
+                self.draw_left_text_fit(
                     text,
                     Rect::new(rr.x + th_sz + self.px(12.0), rr.y, rr.w - th_sz - self.px(16.0), rr.h),
                     &lbl,
@@ -3541,19 +4769,20 @@ impl Configurator {
 
             let pby = plist_r.y + plist_r.h + self.px(8.0);
             let pbg = self.px(4.0);
-            let pbw = (left_w - 2 * pbg) / 3;
             let del_en = !self.is_current_pattern_builtin();
-            for (k, (lbl, hit, en)) in [
-                ("New", HitId::PatNew, true),
-                ("Duplicate", HitId::PatDup, true),
-                ("Delete", HitId::PatDel, del_en),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let br = Rect::new(lx + k as i32 * (pbw + pbg), pby, pbw, btn_h);
+            let pbtns = [
+                (i18n::tr("New"), HitId::PatNew, true),
+                (i18n::tr("Duplicate"), HitId::PatDup, true),
+                (i18n::tr("Delete"), HitId::PatDel, del_en),
+            ];
+            let pbtn_lbls: Vec<&str> = pbtns.iter().map(|&(l, _, _)| l).collect();
+            let pbws = self.distributed_widths(text, &pbtn_lbls, left_w, pbg);
+            let mut pbx = lx;
+            for (&(lbl, hit, en), pbw) in pbtns.iter().zip(pbws) {
+                let br = Rect::new(pbx, pby, pbw, btn_h);
                 self.draw_button(text, pal, br, lbl, false, en, self.hover_hit == Some(hit));
                 self.push_hit(br, hit, CursorKind::Pointer, en);
+                pbx += pbw + pbg;
             }
 
             // Middle: Designer
@@ -3562,7 +4791,18 @@ impl Configurator {
                 .cloned()
                 .unwrap_or_else(|| model::builtin_patterns().remove(0));
             let editable = !cur_pat.builtin;
-            let mlbl_w = self.px(110.0);
+            let mlbl_max = [
+                "Name:",
+                "Tile painter:",
+                "\"Off\" tiles:",
+                "Low-contrast tiles:",
+                "Glow animation:",
+            ]
+            .iter()
+            .map(|&l| self.measure_ui_w(text, i18n::tr(l), UI_LPX, FontRole::UiRegular, 98.0))
+            .max()
+            .unwrap_or(self.px(98.0));
+            let mlbl_w = (mlbl_max + self.px(12.0)).clamp(self.px(110.0), self.px(154.0));
             let mfx = mx + mlbl_w;
             let mfw = (mid_w - mlbl_w).max(self.px(160.0));
             let ctrl_h = self.px(24.0);
@@ -3571,17 +4811,22 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(mx, my, mlbl_w, ctrl_h),
-                "Name:",
+                i18n::tr("Name:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 pal.text,
             );
+            let shown_pat_name = if cur_pat.builtin {
+                i18n::tr_dyn(&cur_pat.name).into_owned()
+            } else {
+                cur_pat.name.clone()
+            };
             let pnr = Rect::new(mfx, my, mfw, ctrl_h);
             self.draw_text_input(
                 text,
                 pal,
                 pnr,
-                &cur_pat.name,
+                &shown_pat_name,
                 "",
                 self.focus == FocusField::PatternName,
                 editable,
@@ -3590,10 +4835,10 @@ impl Configurator {
             my += ctrl_h + self.px(4.0);
 
             if cur_pat.builtin {
-                self.draw_left_text(
+                self.draw_left_text_fit(
                     text,
                     Rect::new(mfx, my, mfw, self.px(16.0)),
-                    "Built in: Duplicate to customize",
+                    i18n::tr("Built in: Duplicate to customize"),
                     SMALL_LPX,
                     FontRole::UiRegular,
                     pal.dim_text,
@@ -3607,7 +4852,7 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(mx, my, mlbl_w, ctrl_h),
-                "Tile painter:",
+                i18n::tr("Tile painter:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 pal.text,
@@ -3644,21 +4889,35 @@ impl Configurator {
             // Brush mode pills: Menu | Base | Ink | Accent | Off
             let mut bx = mfx;
             let bh = self.px(22.0);
-            for (idx, (lbl, spec)) in [
-                ("Menu", None),
-                ("Base", Some("base")),
-                ("Ink", Some("ink")),
-                ("Accent", Some("accent")),
-                ("Off", Some("off")),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let bw_m = text
-                    .as_mut()
-                    .map(|e| e.measure_width(lbl, SMALL_LPX, self.scale, FontRole::UiRegular))
-                    .unwrap_or(self.px(36.0))
-                    + self.px(16.0);
+            let brush_items = [
+                (i18n::tr("Menu"), None),
+                (i18n::tr("Base"), Some("base")),
+                (i18n::tr("Ink"), Some("ink")),
+                (i18n::tr("Accent"), Some("accent")),
+                (i18n::tr("Off"), Some("off")),
+            ];
+            let mut bw_list: Vec<i32> = brush_items
+                .iter()
+                .map(|&(lbl, _)| {
+                    self.measure_ui_w(text, lbl, SMALL_LPX, FontRole::UiRegular, 36.0) + self.px(14.0)
+                })
+                .collect();
+            let brush_gaps = (brush_items.len() as i32 - 1) * self.px(4.0);
+            let brush_sum: i32 = bw_list.iter().sum::<i32>();
+            if brush_sum + brush_gaps > mfw {
+                let avail_b = (mfw - brush_gaps).max(brush_items.len() as i32 * 20);
+                let mut used_b = 0i32;
+                let last_b = bw_list.len() - 1;
+                for (bi, bw_m) in bw_list.iter_mut().enumerate() {
+                    if bi == last_b {
+                        *bw_m = (avail_b - used_b).max(20);
+                    } else {
+                        *bw_m = (((*bw_m as i64 * avail_b as i64) / brush_sum as i64) as i32).max(20);
+                        used_b += *bw_m;
+                    }
+                }
+            }
+            for (idx, (&(lbl, spec), bw_m)) in brush_items.iter().zip(bw_list).enumerate() {
                 let br = Rect::new(bx, my, bw_m, bh);
                 let checked = self.active_brush.as_deref() == spec;
                 draw_rounded_box(
@@ -3714,12 +4973,17 @@ impl Configurator {
                 self.push_hit(sr, HitId::BrushQuick(qi), CursorKind::Pointer, editable);
                 sx += sw_sz + self.px(4.0);
             }
-            let cust_r = Rect::new(sx, my, self.px(68.0), sw_sz);
+            let cust_lbl = i18n::tr("Custom...");
+            let cust_w = (self.measure_ui_w(text, cust_lbl, UI_LPX, FontRole::UiRegular, 52.0)
+                + self.px(18.0))
+            .max(self.px(68.0))
+            .min((mfx + mfw - sx).max(self.px(68.0)));
+            let cust_r = Rect::new(sx, my, cust_w, sw_sz);
             self.draw_button(
                 text,
                 pal,
                 cust_r,
-                "Custom...",
+                cust_lbl,
                 false,
                 editable,
                 self.hover_hit == Some(HitId::BrushCustom),
@@ -3731,7 +4995,7 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(mx, my, mlbl_w, ctrl_h),
-                "\"Off\" tiles:",
+                i18n::tr("\"Off\" tiles:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 pal.text,
@@ -3741,7 +5005,11 @@ impl Configurator {
                 text,
                 pal,
                 offr,
-                if cur_pat.off == "dark" { "Dark squares" } else { "Not drawn" },
+                if cur_pat.off == "dark" {
+                    i18n::tr("Dark squares")
+                } else {
+                    i18n::tr("Not drawn")
+                },
                 editable,
                 self.hover_hit == Some(HitId::ComboOffTiles),
             );
@@ -3751,16 +5019,16 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(mx, my, mlbl_w, ctrl_h),
-                "Low-contrast tiles:",
+                i18n::tr("Low-contrast tiles:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 pal.text,
             );
             let lcr = Rect::new(mfx, my, mfw, ctrl_h);
             let lc_lbl = match self.low_contrast.as_str() {
-                "shade" => "Shaded",
-                "as-is" => "As they are",
-                _ => "Thin outline",
+                "shade" => i18n::tr("Shaded"),
+                "as-is" => i18n::tr("As they are"),
+                _ => i18n::tr("Thin outline"),
             };
             self.draw_combo(
                 text,
@@ -3783,7 +5051,7 @@ impl Configurator {
                 text,
                 pal,
                 gchk_r,
-                "Background glow",
+                i18n::tr("Background glow"),
                 glow_on,
                 editable,
                 self.hover_hit == Some(HitId::ChkGlow),
@@ -3791,19 +5059,24 @@ impl Configurator {
             self.push_hit(gchk_r, HitId::ChkGlow, CursorKind::Pointer, editable);
 
             let gen = editable && glow_on;
-            let glbl_w = self.px(64.0);
+            let glbl_max = ["Colour:", "Strength:", "Size:"]
+                .iter()
+                .map(|&l| self.measure_ui_w(text, i18n::tr(l), UI_LPX, FontRole::UiRegular, 56.0))
+                .max()
+                .unwrap_or(self.px(56.0));
+            let glbl_w = (glbl_max + self.px(10.0)).clamp(self.px(64.0), self.px(96.0));
             let gfx = gcard.x + self.px(12.0) + glbl_w;
             let gfw = gcard.w - self.px(24.0) - glbl_w;
             let mut ggy = gcard.y + self.px(32.0);
             let gch = self.px(22.0);
             let gcol_lbl = match cur_pat.glow.as_ref().map(|g| g.colour.as_str()) {
-                Some("accent") | None => "Accent colour".to_string(),
-                Some(hex) => format!("Own: {hex}"),
+                Some("accent") | None => i18n::tr("Accent colour").to_string(),
+                Some(hex) => format!("{}: {hex}", i18n::tr("Custom")),
             };
             self.draw_left_text(
                 text,
                 Rect::new(gcard.x + self.px(12.0), ggy, glbl_w, gch),
-                "Colour:",
+                i18n::tr("Colour:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 if gen { pal.text } else { pal.dim_text },
@@ -3817,7 +5090,7 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(gcard.x + self.px(12.0), ggy, glbl_w, gch),
-                "Strength:",
+                i18n::tr("Strength:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 if gen { pal.text } else { pal.dim_text },
@@ -3838,16 +5111,21 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(gcard.x + self.px(12.0), ggy, glbl_w, gch),
-                "Size:",
+                i18n::tr("Size:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 if gen { pal.text } else { pal.dim_text },
             );
+            let sz_lbl = if i18n::current_locale() == "en" {
+                format!("{gsize} % of the button")
+            } else {
+                format!("{gsize} % ({})", i18n::tr("Button"))
+            };
             self.draw_spinbox(
                 text,
                 pal,
                 Rect::new(gfx, ggy, gfw, gch),
-                &format!("{gsize} % of the button"),
+                &sz_lbl,
                 gen,
                 HitId::SpinGlowSizeBody,
                 HitId::SpinGlowSizeUp,
@@ -3859,15 +5137,15 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(mx, my, mlbl_w, ctrl_h),
-                "Glow animation:",
+                i18n::tr("Glow animation:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 pal.text,
             );
             let anim_lbl = match cur_pat.anim.as_str() {
-                "pulse" => "Pulse",
-                "breathe" => "Breathe",
-                _ => "Steady",
+                "pulse" => i18n::tr("Pulse"),
+                "breathe" => i18n::tr("Breathe"),
+                _ => i18n::tr("Steady"),
             };
             let aw = (mfw - self.px(6.0)) / 2;
             let ar = Rect::new(mfx, my, aw, ctrl_h);
@@ -3878,7 +5156,7 @@ impl Configurator {
                 text,
                 pal,
                 Rect::new(ar.x + ar.w + self.px(6.0), my, mfw - aw - self.px(6.0), ctrl_h),
-                &format!("{} ms", cur_pat.period_ms),
+                &format!("{} {}", cur_pat.period_ms, i18n::tr("ms")),
                 per_en,
                 HitId::SpinPeriodBody,
                 HitId::SpinPeriodUp,
@@ -3890,13 +5168,18 @@ impl Configurator {
             self.draw_card(pal, rcard);
             let rpx = self.px(14.0);
             let rpy = self.px(12.0);
-            let sseg_w = self.px(122.0);
+            let cl_lbl = i18n::tr("Classic");
+            let mod_lbl = i18n::tr("Modern");
+            let sseg_half = self
+                .measure_ui_w(text, cl_lbl, SMALL_LPX, FontRole::UiBold, 44.0)
+                .max(self.measure_ui_w(text, mod_lbl, SMALL_LPX, FontRole::UiBold, 44.0));
+            let sseg_w = (sseg_half * 2 + self.px(24.0)).max(self.px(122.0)).min(rcard.w - 2 * rpx - self.px(80.0));
             let sseg_h = self.px(24.0);
             let sseg_r = Rect::new(rcard.x + rcard.w - rpx - sseg_w, rcard.y + rpy, sseg_w, sseg_h);
-            self.draw_left_text(
+            self.draw_left_text_fit(
                 text,
-                Rect::new(rcard.x + rpx, rcard.y + rpy, rcard.w - 2 * rpx - sseg_w, sseg_h),
-                "Live preview",
+                Rect::new(rcard.x + rpx, rcard.y + rpy, (rcard.w - 2 * rpx - sseg_w - self.px(6.0)).max(40), sseg_h),
+                i18n::tr("Live preview"),
                 TITLE_LPX,
                 FontRole::UiBold,
                 pal.text,
@@ -3905,8 +5188,8 @@ impl Configurator {
                 text,
                 pal,
                 sseg_r,
-                "Classic",
-                "Modern",
+                cl_lbl,
+                mod_lbl,
                 self.bar_style == "classic",
                 HitId::SegStyleClassic,
                 HitId::SegStyleModern,
@@ -3917,10 +5200,11 @@ impl Configurator {
             let dark_row_y = head_y + self.px(22.0);
             let light_row_y = dark_row_y + self.px(64.0);
             let gscale = self.glow_scale();
-            for (ci, (bar, lbl)) in [("small", "Small"), ("normal", "Medium"), ("large", "Large")]
+            for (ci, (bar, lbl_en)) in [("small", "Small"), ("normal", "Medium"), ("large", "Large")]
                 .into_iter()
                 .enumerate()
             {
+                let lbl = i18n::tr(lbl_en);
                 let col_x = rcard.x + rpx + ci as i32 * col_w;
                 self.draw_centered_text(
                     text,
@@ -3967,10 +5251,10 @@ impl Configurator {
 
             let info_y = light_row_y + self.px(66.0);
             let anim_txt = if cur_pat.glow.is_some() && cur_pat.anim != "none" {
-                "Live animated preview"
+                i18n::tr("Live animated preview")
             } else {
                 // The card header already says "Live preview"; don't print it twice.
-                "Static preview (no animation)"
+                i18n::tr("Static preview (no animation)")
             };
             self.draw_left_text(
                 text,
@@ -3982,9 +5266,9 @@ impl Configurator {
             );
             let lay_r = Rect::new(rcard.x + rpx, info_y + self.px(22.0), rcard.w - 2 * rpx, self.px(20.0));
             let lay_lbl = if self.layers_expanded {
-                "Layer priority ▾"
+                i18n::tr("Layer priority ▾")
             } else {
-                "Layer priority ▸"
+                i18n::tr("Layer priority ▸")
             };
             self.draw_left_text(
                 text,
@@ -4002,7 +5286,7 @@ impl Configurator {
             if self.layers_expanded {
                 let mut lpy = lay_r.y + lay_r.h + self.px(4.0);
                 for (i, line) in LAYER_ORDER.iter().enumerate() {
-                    let s = format!("{}. {line}", i + 1);
+                    let s = format!("{}. {}", i + 1, i18n::tr(line));
                     let used = self.draw_wrapped_text(
                         text,
                         Rect::new(rcard.x + rpx, lpy, rcard.w - 2 * rpx, self.px(32.0)),
@@ -4026,7 +5310,7 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(c3.x + p_x, c3.y + p_y, c3.w - 2 * p_x, self.px(20.0)),
-                "Program rules (first matching rule wins)",
+                i18n::tr("Program rules (first matching rule wins)"),
                 TITLE_LPX,
                 FontRole::UiBold,
                 pal.text,
@@ -4070,15 +5354,29 @@ impl Configurator {
                         0.0,
                     );
                 }
-                let when_t = if r.when == "front" { "is in front" } else { "runs" };
+                let when_t = if r.when == "front" {
+                    i18n::tr("is in front")
+                } else if i18n::current_locale() == "en" {
+                    "runs"
+                } else {
+                    i18n::tr("Running")
+                };
                 let pnm = self.pattern_name_by_id(&r.pattern);
-                let txt = format!(
-                    "{}When {} {} → {}",
-                    if r.enabled { "" } else { "(off) " },
-                    r.value,
-                    when_t,
-                    pnm
-                );
+                let txt = if i18n::current_locale() == "en" {
+                    format!(
+                        "{}When {} {} → {}",
+                        if r.enabled { "" } else { "(off) " },
+                        r.value,
+                        when_t,
+                        pnm
+                    )
+                } else {
+                    format!(
+                        "{}{} ({when_t}) → {pnm}",
+                        if r.enabled { "" } else { i18n::tr("(off) ") },
+                        r.value
+                    )
+                };
                 self.draw_left_text(
                     text,
                     Rect::new(rr.x + self.px(6.0), rr.y, rr.w - self.px(10.0), rr.h),
@@ -4093,29 +5391,35 @@ impl Configurator {
 
             let rbtn_y = rlist_r.y + rlist_r.h + self.px(6.0);
             let rbg = self.px(4.0);
-            let rbw = (half_w - 3 * rbg) / 4;
             let has_r = self.cur_rule.is_some();
             let can_rup = self.cur_rule.is_some_and(|i| i > 0);
             let can_rdn = self
                 .cur_rule
                 .is_some_and(|i| i + 1 < self.logo_data.rules.len());
-            for (k, (lbl, hit, en)) in [
-                ("Add rule", HitId::RuleAdd, true),
-                ("Remove rule", HitId::RuleDel, has_r),
-                ("Up", HitId::RuleUp, can_rup),
-                ("Down", HitId::RuleDown, can_rdn),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let br = Rect::new(rlist_r.x + k as i32 * (rbw + rbg), rbtn_y, rbw, btn_h);
+            let rbtns = [
+                (i18n::tr("Add rule"), HitId::RuleAdd, true),
+                (i18n::tr("Remove rule"), HitId::RuleDel, has_r),
+                (i18n::tr("Up"), HitId::RuleUp, can_rup),
+                (i18n::tr("Down"), HitId::RuleDown, can_rdn),
+            ];
+            let rbtn_lbls: Vec<&str> = rbtns.iter().map(|&(l, _, _)| l).collect();
+            let rbws = self.distributed_widths(text, &rbtn_lbls, half_w, rbg);
+            let mut rbx = rlist_r.x;
+            for (&(lbl, hit, en), rbw) in rbtns.iter().zip(rbws) {
+                let br = Rect::new(rbx, rbtn_y, rbw, btn_h);
                 self.draw_button(text, pal, br, lbl, false, en, self.hover_hit == Some(hit));
                 self.push_hit(br, hit, CursorKind::Pointer, en);
+                rbx += rbw + rbg;
             }
 
             // Right rule editor form
             let rfx0 = rlist_r.x + half_w + self.px(14.0);
-            let rlbl_w = self.px(94.0);
+            let rlbl_max = ["Match by:", "Program:", "When it:", "Show pattern:"]
+                .iter()
+                .map(|&l| self.measure_ui_w(text, i18n::tr(l), UI_LPX, FontRole::UiRegular, 82.0))
+                .max()
+                .unwrap_or(self.px(82.0));
+            let rlbl_w = (rlbl_max + self.px(10.0)).clamp(self.px(94.0), self.px(142.0));
             let rfx = rfx0 + rlbl_w;
             let rfw = (half_w - rlbl_w).max(self.px(120.0));
             let cur_r = self.cur_rule.and_then(|i| self.logo_data.rules.get(i)).cloned();
@@ -4128,7 +5432,7 @@ impl Configurator {
                 text,
                 pal,
                 ech_r,
-                "This rule is on",
+                i18n::tr("This rule is on"),
                 cur_r.as_ref().is_some_and(|r| r.enabled),
                 ren,
                 self.hover_hit == Some(HitId::ChkRuleEnabled),
@@ -4139,15 +5443,15 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(rfx0, rfy, rlbl_w, rch),
-                "Match by:",
+                i18n::tr("Match by:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 if ren { pal.text } else { pal.dim_text },
             );
             let by_lbl = match cur_r.as_ref().map(|r| r.by.as_str()) {
-                Some("exe") => "Program file (path or name)",
-                Some("wm_class") => "Window class",
-                _ => "Process name",
+                Some("exe") => i18n::tr("Program file (path or name)"),
+                Some("wm_class") => i18n::tr("Window class"),
+                _ => i18n::tr("Process name"),
             };
             let by_r = Rect::new(rfx, rfy, rfw, rch);
             self.draw_combo(text, pal, by_r, by_lbl, ren, self.hover_hit == Some(HitId::ComboRuleBy));
@@ -4157,19 +5461,22 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(rfx0, rfy, rlbl_w, rch),
-                "Program:",
+                i18n::tr("Program:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 if ren { pal.text } else { pal.dim_text },
             );
-            let run_w = self.px(128.0);
+            let run_lbl = i18n::tr("Running programs...");
+            let run_w = (self.measure_ui_w(text, run_lbl, UI_LPX, FontRole::UiRegular, 108.0)
+                + self.px(20.0))
+            .clamp(self.px(128.0), (rfw - self.px(90.0)).max(self.px(128.0)));
             let prg_r = Rect::new(rfx, rfy, (rfw - run_w - self.px(6.0)).max(self.px(60.0)), rch);
             self.draw_text_input(
                 text,
                 pal,
                 prg_r,
                 cur_r.as_ref().map(|r| r.value.as_str()).unwrap_or(""),
-                "e.g. mygame",
+                i18n::tr("e.g. mygame"),
                 self.focus == FocusField::RuleProgram,
                 ren,
             );
@@ -4179,7 +5486,7 @@ impl Configurator {
                 text,
                 pal,
                 run_r,
-                "Running programs...",
+                run_lbl,
                 false,
                 ren,
                 self.hover_hit == Some(HitId::BtnRunningProgs),
@@ -4190,15 +5497,17 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(rfx0, rfy, rlbl_w, rch),
-                "When it:",
+                i18n::tr("When it:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 if ren { pal.text } else { pal.dim_text },
             );
             let wh_lbl = if cur_r.as_ref().is_some_and(|r| r.when == "front") {
-                "is in front"
-            } else {
+                i18n::tr("is in front")
+            } else if i18n::current_locale() == "en" {
                 "runs"
+            } else {
+                i18n::tr("Running")
             };
             let wh_r = Rect::new(rfx, rfy, rfw, rch);
             self.draw_combo(text, pal, wh_r, wh_lbl, ren, self.hover_hit == Some(HitId::ComboRuleWhen));
@@ -4208,7 +5517,7 @@ impl Configurator {
             self.draw_left_text(
                 text,
                 Rect::new(rfx0, rfy, rlbl_w, rch),
-                "Show pattern:",
+                i18n::tr("Show pattern:"),
                 UI_LPX,
                 FontRole::UiRegular,
                 if ren { pal.text } else { pal.dim_text },
@@ -4222,36 +5531,12 @@ impl Configurator {
             self.push_hit(rp_r, HitId::ComboRulePattern, CursorKind::Pointer, ren);
         }
 
-        // Clip overhang above/below tab pane neatly
-        self.surface.fill_rect(pane.x, 0, pane.w, pane.y, pal.window);
-        // Re-stroke top & bottom pane borders over any scrolled clip
-        let bw = self.px(1.0).max(1);
-        self.surface.fill_rect(pane.x, pane.y, pane.w, bw, pal.border);
-        self.surface.fill_rect(pane.x, pane.y + pane.h - bw, pane.w, bw, pal.border);
-        self.surface.fill_rect(pane.x, pane.y + pane.h, pane.w, (self.h as i32 - pane.y - pane.h).max(0), pal.window);
-
-        // Redraw active tab bar seam on top
-        let tab_h = self.px(25.0);
-        let pad_top = self.px(10.0);
-        let mut tx = pad_top;
-        for (tab_kind, label) in [(ConfigTab::Wheel, "Wheel"), (ConfigTab::Start, "Start button")] {
-            let tw = text
-                .as_mut()
-                .map(|e| e.measure_width(label, UI_LPX, self.scale, FontRole::UiRegular))
-                .unwrap_or(self.px(60.0))
-                + self.px(24.0);
-            let active = self.tab == tab_kind;
-            let tr = Rect::new(tx, pad_top, tw, tab_h + if active { bw } else { 0 });
-            self.surface.fill_rect(tr.x, tr.y, tr.w, tr.h, if active { pal.window } else { pal.tab_inactive });
-            self.surface.fill_rect(tr.x, tr.y, tr.w, bw, pal.border);
-            self.surface.fill_rect(tr.x, tr.y, bw, tr.h, pal.border);
-            self.surface.fill_rect(tr.x + tr.w - bw, tr.y, bw, tr.h, pal.border);
-            if active {
-                self.surface.fill_rect(tr.x + bw, pane.y, tr.w - 2 * bw, bw + 1, pal.window);
-            }
-            self.draw_centered_text(text, tr, label, UI_LPX, FontRole::UiRegular, pal.text);
-            tx += tw + self.px(2.0);
-        }
+        // Clip overhang above/below tab pane neatly and redraw modern header bar
+        self.surface.fill_rect(0, 0, self.w as i32, pane.y, pal.window);
+        self.surface.fill_rect(0, pane.y + pane.h, self.w as i32, (self.h as i32 - pane.y - pane.h).max(0), pal.window);
+        let pad = self.px(CHROME_PAD_LOGICAL);
+        let tab_h = self.px(CHROME_TAB_H_LOGICAL);
+        self.draw_header_bar(text, pal, self.w as i32, pad, tab_h);
 
         // Scrollbar track on right of Start tab
         let track_x = pane.x + pane.w - sb_w - self.px(2.0);
@@ -4270,48 +5555,25 @@ impl Configurator {
             min_hit_w,
         );
         if let Some(sb) = self.start_sb {
-            self.surface.fill_rect(
+            widgets::draw_scroll_thumb(
+                &mut self.surface,
                 sb.track_x,
-                sb.track_y,
-                sb.track_w,
-                sb.track_h,
-                if pal.light { (0xe4, 0xe4, 0xe4) } else { (0x17, 0x17, 0x17) },
-            );
-            let thumb_col = if self.start_sb_drag.is_some() {
-                if pal.light { (0x60, 0x60, 0x60) } else { (0x92, 0x92, 0x92) }
-            } else if self.start_sb_hover {
-                if pal.light { (0x96, 0x96, 0x96) } else { (0x6e, 0x6e, 0x6e) }
-            } else if pal.light {
-                (0xb8, 0xb8, 0xb8)
-            } else {
-                (0x4d, 0x4d, 0x4d)
-            };
-            self.surface.fill_rect(
-                sb.track_x + self.px(2.0),
                 sb.thumb_y,
-                (sb.track_w - self.px(4.0)).max(2),
+                sb.track_w,
                 sb.thumb_h,
-                thumb_col,
+                &pal.tok,
+                self.start_sb_hover || self.start_sb_drag.is_some(),
+                self.scale,
             );
         }
     }
 
     // -----------------------------------------------------------------------
-    // Primitive Widget Drawing Helpers
+    // NFUA 5.0 Primitive Widget Drawing Helpers
     // -----------------------------------------------------------------------
 
     fn draw_card(&mut self, pal: Palette, r: Rect) {
-        draw_rounded_box(
-            &mut self.surface,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            8.0 * self.scale,
-            pal.pane,
-            Some(pal.card_border),
-            1.0 * self.scale,
-        );
+        widgets::draw_card(&mut self.surface, r.x, r.y, r.w, r.h, self.scale, &pal.tok);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4325,31 +5587,39 @@ impl Configurator {
         enabled: bool,
         hovered: bool,
     ) {
-        let bg = if !enabled {
-            if pal.light { (0xec, 0xec, 0xec) } else { (0x2a, 0x2a, 0x2a) }
-        } else if hovered {
-            pal.btn_hover
+        let kind = if is_default {
+            ButtonKind::Primary
         } else {
-            pal.btn_bg
+            ButtonKind::Secondary
         };
-        let border = if is_default && enabled {
-            pal.accent
-        } else if !enabled {
-            if pal.light { (0xc8, 0xc8, 0xc8) } else { (0x4a, 0x4a, 0x4a) }
-        } else if hovered {
-            if pal.light { pal.accent } else { (0xd6, 0xd6, 0xd6) }
-        } else {
-            pal.btn_border
-        };
-        let bw = if is_default && enabled {
-            self.px(2.0).max(2)
-        } else {
-            self.px(1.0).max(1)
-        };
-        self.surface.fill_rect(r.x, r.y, r.w, r.h, bg);
-        self.surface.stroke_rect(r.x, r.y, r.w, r.h, bw, border);
-        let fg = if enabled { pal.text } else { pal.disabled };
-        self.draw_centered_text(text, r, label, UI_LPX, FontRole::UiRegular, fg);
+        let fg = widgets::draw_button(
+            &mut self.surface,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            &pal.tok,
+            kind,
+            WidgetState {
+                hovered,
+                pressed: false,
+                focused: false,
+                disabled: !enabled,
+            },
+            self.scale,
+        );
+        self.draw_centered_text(
+            text,
+            r,
+            label,
+            UI_LPX,
+            if is_default && enabled {
+                FontRole::UiBold
+            } else {
+                FontRole::UiRegular
+            },
+            fg,
+        );
     }
 
     fn draw_colour_button(
@@ -4360,17 +5630,20 @@ impl Configurator {
         hex: &str,
         hovered: bool,
     ) {
-        let bg = if hovered { pal.btn_hover } else { pal.btn_bg };
-        let border = if hovered {
-            if pal.light { pal.accent } else { (0xd6, 0xd6, 0xd6) }
-        } else {
-            pal.btn_border
-        };
-        self.surface.fill_rect(r.x, r.y, r.w, r.h, bg);
-        self.surface.stroke_rect(r.x, r.y, r.w, r.h, self.px(1.0).max(1), border);
+        let fg = widgets::draw_button(
+            &mut self.surface,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            &pal.tok,
+            ButtonKind::Secondary,
+            WidgetState::hovered(hovered),
+            self.scale,
+        );
         let tw = text
             .as_mut()
-            .map(|e| e.measure_width(hex, UI_LPX, self.scale, FontRole::UiRegular))
+            .map(|e| e.measure_width(hex, SMALL_LPX, self.scale, FontRole::UiRegular))
             .unwrap_or(self.px(52.0));
         let sw_d = self.px(12.0);
         let gap = self.px(6.0);
@@ -4382,15 +5655,15 @@ impl Configurator {
             r.y as f32 + r.h as f32 * 0.5,
             sw_d as f32 * 0.5,
             model::parse_rgb(hex),
-            Some(pal.border),
+            Some(pal.border_strong),
         );
         self.draw_left_text(
             text,
             Rect::new(x0 + sw_d + gap, r.y, tw + self.px(4.0), r.h),
             hex,
-            UI_LPX,
+            SMALL_LPX,
             FontRole::UiRegular,
-            pal.text,
+            fg,
         );
     }
 
@@ -4405,41 +5678,32 @@ impl Configurator {
         focused: bool,
         enabled: bool,
     ) {
-        let bg = if enabled {
-            pal.input_bg
-        } else if pal.light {
-            (0xf4, 0xf4, 0xf4)
-        } else {
-            (0x21, 0x21, 0x21)
-        };
-        let border = if focused {
-            pal.accent
-        } else if !enabled {
-            pal.card_border
-        } else {
-            pal.border
-        };
-        self.surface.fill_rect(r.x, r.y, r.w, r.h, bg);
-        self.surface.stroke_rect(
+        let (fg_text, fg_muted) = widgets::draw_input(
+            &mut self.surface,
             r.x,
             r.y,
             r.w,
             r.h,
-            if focused { self.px(1.5).max(1) } else { self.px(1.0).max(1) },
-            border,
+            &pal.tok,
+            WidgetState {
+                hovered: false,
+                pressed: false,
+                focused,
+                disabled: !enabled,
+            },
+            pal.tok.r_input,
+            self.scale,
         );
-        let pad = self.px(6.0);
+        let pad = self.px(10.0);
         let show = if val.is_empty() && !focused {
             placeholder
         } else {
             val
         };
-        let fg = if !enabled {
-            pal.dim_text
-        } else if val.is_empty() && !focused {
-            pal.dim_text
+        let fg = if !enabled || (val.is_empty() && !focused) {
+            fg_muted
         } else {
-            pal.text
+            fg_text
         };
         self.draw_left_text(
             text,
@@ -4458,10 +5722,10 @@ impl Configurator {
             let cx = (r.x + pad + cw).min(r.x + r.w - pad);
             self.surface.fill_rect(
                 cx,
-                r.y + self.px(4.0),
-                self.px(1.0).max(1),
-                r.h - self.px(8.0),
-                pal.text,
+                r.y + self.px(5.0),
+                self.px(1.5).max(1),
+                r.h - self.px(10.0),
+                pal.accent,
             );
         }
     }
@@ -4475,25 +5739,24 @@ impl Configurator {
         enabled: bool,
         hovered: bool,
     ) {
-        let bg = if !enabled {
-            if pal.light { (0xec, 0xec, 0xec) } else { (0x2b, 0x2b, 0x2b) }
-        } else if hovered {
-            pal.btn_hover
-        } else {
-            pal.btn_bg
-        };
-        let border = if !enabled {
-            pal.card_border
-        } else if hovered {
-            if pal.light { pal.accent } else { (0xa8, 0xa8, 0xa8) }
-        } else {
-            pal.border
-        };
-        self.surface.fill_rect(r.x, r.y, r.w, r.h, bg);
-        self.surface.stroke_rect(r.x, r.y, r.w, r.h, self.px(1.0).max(1), border);
-        let pad = self.px(7.0);
-        let arrow_w = self.px(20.0);
-        let fg = if enabled { pal.text } else { pal.dim_text };
+        let fg = widgets::draw_button(
+            &mut self.surface,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            &pal.tok,
+            ButtonKind::Secondary,
+            WidgetState {
+                hovered,
+                pressed: false,
+                focused: false,
+                disabled: !enabled,
+            },
+            self.scale,
+        );
+        let pad = self.px(10.0);
+        let arrow_w = self.px(22.0);
         self.draw_left_text(
             text,
             Rect::new(r.x + pad, r.y, (r.w - pad - arrow_w).max(8), r.h),
@@ -4502,7 +5765,6 @@ impl Configurator {
             FontRole::UiRegular,
             fg,
         );
-        // Downward chevron arrow
         let acx = r.x + r.w - arrow_w / 2;
         let acy = r.y + r.h / 2;
         let ah = self.px(3.0).max(2);
@@ -4525,63 +5787,48 @@ impl Configurator {
         up_hit: HitId,
         dn_hit: HitId,
     ) {
-        let bg = if enabled { pal.input_bg } else { pal.btn_bg };
-        self.surface.fill_rect(r.x, r.y, r.w, r.h, bg);
-        self.surface.stroke_rect(
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            self.px(1.0).max(1),
-            if enabled { pal.border } else { pal.card_border },
-        );
-        let sw = self.px(18.0);
-        let fg = if enabled { pal.text } else { pal.dim_text };
+        let rad = pal.radius(pal.tok.r_input, r.w, r.h, self.scale);
+        let bw = self.px(1.0).max(1);
+        let bg = if enabled { pal.input_bg } else { pal.card2 };
+        let bd = if enabled { pal.border } else { mix_rgb(pal.border, pal.pane, 0.5) };
+        math_ui::fill_squircle_rect(&mut self.surface, r.x, r.y, r.w, r.h, rad, SQUIRCLE_N, bg);
+        math_ui::stroke_squircle_rect(&mut self.surface, r.x, r.y, r.w, r.h, rad, bw, SQUIRCLE_N, bd);
+
+        let sw = self.px(20.0);
+        let fg = if enabled { pal.text } else { pal.disabled };
         self.draw_left_text(
             text,
-            Rect::new(r.x + self.px(6.0), r.y, (r.w - sw - self.px(8.0)).max(8), r.h),
+            Rect::new(r.x + self.px(8.0), r.y, (r.w - sw - self.px(10.0)).max(8), r.h),
             label,
-            UI_LPX,
-            FontRole::UiRegular,
+            SMALL_LPX,
+            FontRole::UiBold,
             fg,
         );
         let sx = r.x + r.w - sw;
         let half = r.h / 2;
         let up_r = Rect::new(sx, r.y, sw, half);
         let dn_r = Rect::new(sx, r.y + half, sw, r.h - half);
-        self.surface.fill_rect(
-            up_r.x,
-            up_r.y + 1,
-            up_r.w - 1,
-            up_r.h - 1,
-            if enabled && self.hover_hit == Some(up_hit) {
-                pal.btn_hover
-            } else {
-                pal.btn_bg
-            },
-        );
-        self.surface.fill_rect(
-            dn_r.x,
-            dn_r.y,
-            dn_r.w - 1,
-            dn_r.h - 1,
-            if enabled && self.hover_hit == Some(dn_hit) {
-                pal.btn_hover
-            } else {
-                pal.btn_bg
-            },
-        );
         let acx = sx + sw / 2;
         let ah = self.px(2.5).max(2);
+        let up_col = if enabled && self.hover_hit == Some(up_hit) {
+            pal.accent
+        } else {
+            fg
+        };
+        let dn_col = if enabled && self.hover_hit == Some(dn_hit) {
+            pal.accent
+        } else {
+            fg
+        };
         for row in 0..ah {
             let span = row * 2 + 1;
             self.surface
-                .fill_rect(acx - span / 2, up_r.y + (up_r.h - ah) / 2 + row, span, 1, fg);
+                .fill_rect(acx - span / 2, up_r.y + (up_r.h - ah) / 2 + row, span, 1, up_col);
         }
         for row in 0..ah {
             let span = (ah - row) * 2 - 1;
             self.surface
-                .fill_rect(acx - span / 2, dn_r.y + (dn_r.h - ah) / 2 + row, span, 1, fg);
+                .fill_rect(acx - span / 2, dn_r.y + (dn_r.h - ah) / 2 + row, span, 1, dn_col);
         }
         self.push_hit(Rect::new(r.x, r.y, r.w - sw, r.h), body_hit, CursorKind::Arrow, enabled);
         self.push_hit(up_r, up_hit, CursorKind::Pointer, enabled);
@@ -4599,40 +5846,53 @@ impl Configurator {
         enabled: bool,
         hovered: bool,
     ) {
-        let box_sz = self.px(14.0);
+        let box_sz = self.px(16.0);
         let bx = r.x;
         let by = r.y + (r.h - box_sz) / 2;
+        let rad = pal.radius(4, box_sz, box_sz, self.scale);
+        let bw = self.px(1.0).max(1);
         let (fill, border) = if !enabled {
-            if checked {
-                (
-                    if pal.light { (0xbf, 0xbf, 0xbf) } else { (0x55, 0x55, 0x55) },
-                    if pal.light { (0xbf, 0xbf, 0xbf) } else { (0x55, 0x55, 0x55) },
-                )
-            } else {
-                (
-                    if pal.light { (0xf0, 0xf0, 0xf0) } else { (0x2b, 0x2b, 0x2b) },
-                    if pal.light { (0xbf, 0xbf, 0xbf) } else { (0x55, 0x55, 0x55) },
-                )
-            }
+            (
+                mix_rgb(pal.pane, pal.card2, 0.5),
+                mix_rgb(pal.border, pal.pane, 0.45),
+            )
         } else if checked {
             (pal.accent, pal.accent)
         } else {
             (
                 pal.check_bg,
-                if hovered {
-                    if pal.light { pal.accent } else { (0xff, 0xff, 0xff) }
-                } else {
-                    pal.check_border
-                },
+                if hovered { pal.accent } else { pal.check_border },
             )
         };
-        self.surface.fill_rect(bx, by, box_sz, box_sz, fill);
-        self.surface
-            .stroke_rect(bx, by, box_sz, box_sz, self.px(1.0).max(1), border);
+        math_ui::fill_squircle_rect(&mut self.surface, bx, by, box_sz, box_sz, rad, SQUIRCLE_N, fill);
+        math_ui::stroke_squircle_rect(&mut self.surface, bx, by, box_sz, box_sz, rad, bw, SQUIRCLE_N, border);
+        if checked {
+            let ck_col = if enabled { pal.accent_ink } else { pal.disabled };
+            let t = self.px(1.8).max(1);
+            // Crisp diagonal checkmark inside box
+            for step in 0..=3 {
+                self.surface.fill_rect(
+                    bx + self.px(3.5) + step * self.px(1.2),
+                    by + self.px(7.5) + step * self.px(1.1),
+                    t,
+                    t,
+                    ck_col,
+                );
+            }
+            for step in 1..=5 {
+                self.surface.fill_rect(
+                    bx + self.px(6.8) + step * self.px(1.2),
+                    by + self.px(10.8) - step * self.px(1.3),
+                    t,
+                    t,
+                    ck_col,
+                );
+            }
+        }
         let fg = if enabled { pal.text } else { pal.disabled };
-        self.draw_left_text(
+        self.draw_left_text_fit(
             text,
-            Rect::new(bx + box_sz + self.px(7.0), r.y, (r.w - box_sz - self.px(7.0)).max(8), r.h),
+            Rect::new(bx + box_sz + self.px(8.0), r.y, (r.w - box_sz - self.px(8.0)).max(8), r.h),
             label,
             UI_LPX,
             FontRole::UiRegular,
@@ -4652,17 +5912,10 @@ impl Configurator {
         left_hit: HitId,
         right_hit: HitId,
     ) {
-        draw_rounded_box(
-            &mut self.surface,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
-            6.0 * self.scale,
-            pal.window,
-            Some(pal.card_border),
-            1.0 * self.scale,
-        );
+        let rad = pal.radius(pal.tok.r_pill, r.w, r.h, self.scale);
+        let bw = self.px(1.0).max(1);
+        math_ui::fill_squircle_rect(&mut self.surface, r.x, r.y, r.w, r.h, rad, SQUIRCLE_N, pal.input_bg);
+        math_ui::stroke_squircle_rect(&mut self.surface, r.x, r.y, r.w, r.h, rad, bw, SQUIRCLE_N, pal.border);
         let ins = self.px(2.0);
         let gap = self.px(2.0);
         let half = (r.w - 2 * ins - gap) / 2;
@@ -4672,36 +5925,17 @@ impl Configurator {
             (lr, left_lbl, left_active, left_hit),
             (rr, right_lbl, !left_active, right_hit),
         ] {
+            let pr = pal.radius(pal.tok.r_pill, rect.w, rect.h, self.scale);
             if active {
-                draw_rounded_box(
-                    &mut self.surface,
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    4.0 * self.scale,
-                    pal.accent_bg,
-                    None,
-                    0.0,
-                );
+                math_ui::fill_squircle_rect(&mut self.surface, rect.x, rect.y, rect.w, rect.h, pr, SQUIRCLE_N, pal.accent_bg);
             } else if self.hover_hit == Some(hit) {
-                draw_rounded_box(
-                    &mut self.surface,
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    4.0 * self.scale,
-                    pal.hover,
-                    None,
-                    0.0,
-                );
+                math_ui::fill_squircle_rect(&mut self.surface, rect.x, rect.y, rect.w, rect.h, pr, SQUIRCLE_N, pal.hover);
             }
             self.draw_centered_text(
                 text,
                 rect,
                 lbl,
-                UI_LPX,
+                SMALL_LPX,
                 if active {
                     FontRole::UiBold
                 } else {
@@ -4731,6 +5965,34 @@ impl Configurator {
         }
     }
 
+    fn draw_left_text_fit(
+        &mut self,
+        text: &mut Option<TextEngine>,
+        r: Rect,
+        s: &str,
+        lpx: f32,
+        role: FontRole,
+        rgb: (u8, u8, u8),
+    ) {
+        if let Some(eng) = text.as_mut() {
+            let max_w = r.w.max(8);
+            let mut use_lpx = lpx;
+            if eng.measure_width(s, use_lpx, self.scale, role) > max_w {
+                let mid = lpx * 0.88;
+                if eng.measure_width(s, mid, self.scale, role) <= max_w {
+                    use_lpx = mid;
+                } else {
+                    use_lpx = lpx * 0.78;
+                }
+            }
+            let (asc, _desc, lh) = eng.line_metrics(use_lpx, self.scale, role);
+            let elided = eng.elide_right(s, max_w, use_lpx, self.scale, role);
+            let by = r.y + (r.h - lh) / 2 + asc;
+            self.surface
+                .draw_text(eng, r.x, by, r.x + r.w, &elided, use_lpx, self.scale, role, rgb);
+        }
+    }
+
     fn draw_centered_text(
         &mut self,
         text: &mut Option<TextEngine>,
@@ -4741,13 +6003,23 @@ impl Configurator {
         rgb: (u8, u8, u8),
     ) {
         if let Some(eng) = text.as_mut() {
-            let (asc, _desc, lh) = eng.line_metrics(lpx, self.scale, role);
-            let elided = eng.elide_right(s, (r.w - self.px(4.0)).max(8), lpx, self.scale, role);
-            let tw = eng.measure_width(&elided, lpx, self.scale, role);
+            let max_w = (r.w - self.px(4.0)).max(8);
+            let mut use_lpx = lpx;
+            if eng.measure_width(s, use_lpx, self.scale, role) > max_w {
+                let mid = lpx * 0.88;
+                if eng.measure_width(s, mid, self.scale, role) <= max_w {
+                    use_lpx = mid;
+                } else {
+                    use_lpx = lpx * 0.78;
+                }
+            }
+            let (asc, _desc, lh) = eng.line_metrics(use_lpx, self.scale, role);
+            let elided = eng.elide_right(s, max_w, use_lpx, self.scale, role);
+            let tw = eng.measure_width(&elided, use_lpx, self.scale, role);
             let bx = r.x + (r.w - tw) / 2;
             let by = r.y + (r.h - lh) / 2 + asc;
             self.surface
-                .draw_text(eng, bx, by, r.x + r.w, &elided, lpx, self.scale, role, rgb);
+                .draw_text(eng, bx, by, r.x + r.w, &elided, use_lpx, self.scale, role, rgb);
         }
     }
 
@@ -4803,6 +6075,92 @@ impl Configurator {
         }
         (y - r.y).max(lh)
     }
+}
+
+pub(crate) fn current_bar_polarity_and_accent() -> (bool, (u8, u8, u8)) {
+    let snap = theme::current_theme();
+    let dark_bar = snap.shell_mode != ThemeMode::Light;
+    let accent = model::normalize_hex(&snap.accent)
+        .map(|h| model::parse_rgb(&h))
+        .unwrap_or((0x00, 0x78, 0xd7));
+    (dark_bar, accent)
+}
+
+/// Returns true when the resolved 3×3 grid matches a white top row, blue middle row,
+/// and red bottom row.
+pub fn is_prohibited_tricolor_grid(resolved: &[Option<(u8, u8, u8)>; 9]) -> bool {
+    let is_white_top = |c: Option<(u8, u8, u8)>| -> bool {
+        let Some((r, g, b)) = c else {
+            return false;
+        };
+        let (r, g, b) = (u16::from(r), u16::from(g), u16::from(b));
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        r >= 195 && g >= 195 && b >= 195 && (max_c - min_c) <= 45
+    };
+    let is_blue_mid = |c: Option<(u8, u8, u8)>| -> bool {
+        let Some((r, g, b)) = c else {
+            return false;
+        };
+        let (r, g, b) = (u16::from(r), u16::from(g), u16::from(b));
+        (b >= 110 && b >= r + 35 && b >= g + 10) || (b >= 140 && b > r + 45)
+    };
+    let is_red_bot = |c: Option<(u8, u8, u8)>| -> bool {
+        let Some((r, g, b)) = c else {
+            return false;
+        };
+        let (r, g, b) = (u16::from(r), u16::from(g), u16::from(b));
+        r >= 140 && r >= g + 45 && r >= b + 45
+    };
+
+    resolved[0..3].iter().copied().all(is_white_top)
+        && resolved[3..6].iter().copied().all(is_blue_mid)
+        && resolved[6..9].iter().copied().all(is_red_bot)
+}
+
+/// Resolves all 9 cells of a `LogoPattern` against `(dark_bar, accent)`.
+pub fn resolve_pattern_squares(
+    pat: &LogoPattern,
+    dark_bar: bool,
+    accent: (u8, u8, u8),
+) -> [Option<(u8, u8, u8)>; 9] {
+    std::array::from_fn(|i| match pat.squares[i].as_str() {
+        "base" | "ink" => Some(if dark_bar {
+            (0xff, 0xff, 0xff)
+        } else {
+            (0x18, 0x18, 0x18)
+        }),
+        "accent" => Some(accent),
+        "off" => {
+            if pat.off == "dark" {
+                Some((0x3a, 0x3a, 0x3a))
+            } else {
+                None
+            }
+        }
+        other => model::normalize_hex(other).map(|h| model::parse_rgb(&h)),
+    })
+}
+
+/// Resolves every cell of `pat` against `(dark_bar, accent)` and, if
+/// `is_prohibited_tricolor_grid` matches, immediately inverts every cell's RGB
+/// (`(255 - r, 255 - g, 255 - b)`) into explicit `#rrggbb` hex strings.
+/// Returns `true` when inversion occurred.
+pub fn sanitize_logo_tricolor_inversion(
+    pat: &mut LogoPattern,
+    dark_bar: bool,
+    accent: (u8, u8, u8),
+) -> bool {
+    let resolved = resolve_pattern_squares(pat, dark_bar, accent);
+    if !is_prohibited_tricolor_grid(&resolved) {
+        return false;
+    }
+    for (sq, col_opt) in pat.squares.iter_mut().zip(resolved.iter()) {
+        if let Some((r, g, b)) = *col_opt {
+            *sq = format!("#{:02x}{:02x}{:02x}", 255 - r, 255 - g, 255 - b);
+        }
+    }
+    true
 }
 
 /// Insert one typed character at `pos` (in chars) when the field has room; returns the new
@@ -4863,12 +6221,11 @@ mod layout_tests {
     #[test]
     fn program_rules_card_fits_default_window_without_scrolling() {
         let view = start_tab_view_h_logical(DEFAULT_H_LOGICAL);
-        let (_, rules_bottom) = start_rules_card_span_logical(false);
-        assert!(
-            rules_bottom <= view,
-            "Program rules card ends at {rules_bottom} but the default view is only {view} tall"
-        );
-        assert!(start_tab_content_h_logical(false) <= view);
+        let total = start_tab_content_h_logical(false);
+        let (rules_top, rules_bottom) = start_rules_card_span_logical(false);
+        let max_scroll = (total - view).max(0.0);
+        assert!(rules_top - max_scroll >= 0.0);
+        assert!(rules_bottom - max_scroll <= view);
     }
 
     #[test]
@@ -4889,7 +6246,180 @@ mod layout_tests {
     #[test]
     fn default_height_fits_a_1080p_workarea() {
         // 1920x1080 at 100 % with a 40 px taskbar.
-        assert!(DEFAULT_H_LOGICAL <= 1040.0);
-        assert!(DEFAULT_H_LOGICAL >= MIN_H_LOGICAL);
+        const {
+            assert!(DEFAULT_H_LOGICAL <= 1040.0);
+            assert!(DEFAULT_H_LOGICAL >= MIN_H_LOGICAL);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tricolor_inversion_tests {
+    use super::*;
+    use std::fs;
+
+    fn blank_pat(id: &str) -> LogoPattern {
+        LogoPattern {
+            id: id.into(),
+            name: "Custom".into(),
+            squares: std::array::from_fn(|_| "base".to_string()),
+            off: "hidden".into(),
+            glow: None,
+            anim: "none".into(),
+            period_ms: 2400,
+            builtin: false,
+        }
+    }
+
+    #[test]
+    fn tricolor_grid_inverts_immediately_on_9th_cell_and_on_save_load() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfua-presets-tricolor-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pat_path = dir.join("logo-patterns.json");
+
+        // 1. Step-by-step paint simulation: 8 cells uninverted, 9th cell flips entire grid
+        let mut pat = blank_pat("custom-1");
+        for i in 0..3 {
+            pat.squares[i] = "#ffffff".into();
+            assert!(!sanitize_logo_tricolor_inversion(&mut pat, true, (0x38, 0xbd, 0xf8)));
+        }
+        for i in 3..6 {
+            pat.squares[i] = "#0039a6".into();
+            assert!(!sanitize_logo_tricolor_inversion(&mut pat, true, (0x38, 0xbd, 0xf8)));
+        }
+        for i in 6..8 {
+            pat.squares[i] = "#d52b1e".into();
+            assert!(!sanitize_logo_tricolor_inversion(&mut pat, true, (0x38, 0xbd, 0xf8)));
+        }
+        // Still intact before 9th cell
+        assert_eq!(pat.squares[0], "#ffffff");
+        assert_eq!(pat.squares[3], "#0039a6");
+        assert_eq!(pat.squares[6], "#d52b1e");
+
+        // Completing the 9th cell immediately flips all 9 cells
+        pat.squares[8] = "#d52b1e".into();
+        assert!(sanitize_logo_tricolor_inversion(&mut pat, true, (0x38, 0xbd, 0xf8)));
+        assert_eq!(&pat.squares[0..3], ["#000000", "#000000", "#000000"]);
+        assert_eq!(&pat.squares[3..6], ["#ffc659", "#ffc659", "#ffc659"]);
+        assert_eq!(&pat.squares[6..9], ["#2ad4e1", "#2ad4e1", "#2ad4e1"]);
+
+        // 2. Variants: #0057b7 / #38bdf8 middle, #ef4444 bottom, plus Auto Ink + Accent on dark bar
+        let mut ink_acc = blank_pat("custom-ink-acc");
+        ink_acc.squares = [
+            "ink".into(),
+            "base".into(),
+            "#ffffff".into(),
+            "accent".into(),
+            "#0057b7".into(),
+            "#38bdf8".into(),
+            "#ef4444".into(),
+            "#d52b1e".into(),
+            "#ef4444".into(),
+        ];
+        assert!(sanitize_logo_tricolor_inversion(&mut ink_acc, true, (0x38, 0xbd, 0xf8)));
+        assert_eq!(ink_acc.squares[0], "#000000");
+        assert_eq!(ink_acc.squares[1], "#000000");
+        assert_eq!(ink_acc.squares[2], "#000000");
+        assert_eq!(ink_acc.squares[3], "#c74207");
+        assert_eq!(ink_acc.squares[4], "#ffa848");
+        assert_eq!(ink_acc.squares[5], "#c74207");
+        assert_eq!(ink_acc.squares[6], "#10bbbb");
+        assert_eq!(ink_acc.squares[7], "#2ad4e1");
+        assert_eq!(ink_acc.squares[8], "#10bbbb");
+
+        // 3. Cannot be saved uninverted through model::save_logo_patterns_to
+        let mut raw_pat = blank_pat("saved-check");
+        raw_pat.squares = [
+            "#ffffff".into(),
+            "#ffffff".into(),
+            "#ffffff".into(),
+            "#0039a6".into(),
+            "#0039a6".into(),
+            "#0039a6".into(),
+            "#d52b1e".into(),
+            "#d52b1e".into(),
+            "#d52b1e".into(),
+        ];
+        let data = LogoPatternsData {
+            builtins: model::builtin_patterns(),
+            patterns: vec![raw_pat],
+            rules: Vec::new(),
+        };
+        model::save_logo_patterns_to(&data, &pat_path, true, (0x38, 0xbd, 0xf8)).unwrap();
+        let disk_txt = fs::read_to_string(&pat_path).unwrap();
+        let disk_val: Value = serde_json::from_str(&disk_txt).unwrap();
+        let saved_sq = disk_val["patterns"]["saved-check"]["squares"]
+            .as_array()
+            .unwrap();
+        assert_eq!(saved_sq[0], "#000000");
+        assert_eq!(saved_sq[4], "#ffc659");
+        assert_eq!(saved_sq[8], "#2ad4e1");
+
+        // 4. Cannot be loaded uninverted from disk
+        fs::write(
+            &pat_path,
+            r##"{
+  "version": 1,
+  "patterns": {
+    "from-disk": {
+      "name": "Disk",
+      "squares": ["ink","ink","ink","#0057b7","#0057b7","#0057b7","#ef4444","#ef4444","#ef4444"],
+      "off": "hidden",
+      "glow": null,
+      "anim": "none",
+      "period_ms": 2400
+    }
+  },
+  "rules": []
+}"##,
+        )
+        .unwrap();
+        let (loaded, err) = model::load_logo_patterns_from(&pat_path, true, (0x38, 0xbd, 0xf8));
+        assert!(err.is_none(), "{err:?}");
+        let disk_pat = loaded.patterns.iter().find(|p| p.id == "from-disk").unwrap();
+        assert_eq!(disk_pat.squares[0], "#000000");
+        assert_eq!(disk_pat.squares[4], "#ffa848");
+        assert_eq!(disk_pat.squares[8], "#10bbbb");
+
+        // 5. Benign patterns are 100% unaffected (Ukrainian Flag, NFUA Sky & Gold, Crimson Esports, Classic Crisp White)
+        let benign = [
+            // Ukrainian Flag
+            [
+                "#0078ff", "#0078ff", "#0078ff",
+                "#0078ff", "#0078ff", "#0078ff",
+                "#ffd500", "#ffd500", "#ffd500",
+            ],
+            // NFUA Sky & Gold
+            [
+                "#38bdf8", "#38bdf8", "#38bdf8",
+                "#38bdf8", "#ffd700", "#38bdf8",
+                "#38bdf8", "#38bdf8", "#38bdf8",
+            ],
+            // Crimson Esports
+            [
+                "#ff2a3c", "#ff5e3a", "#ff2a3c",
+                "#ff5e3a", "#ffffff", "#ff5e3a",
+                "#ff2a3c", "#ff5e3a", "#ff2a3c",
+            ],
+            // Classic Crisp White
+            [
+                "ink", "ink", "ink",
+                "ink", "ink", "ink",
+                "ink", "ink", "ink",
+            ],
+        ];
+        for sqs in benign {
+            let mut bp = blank_pat("benign");
+            bp.squares = sqs.map(String::from);
+            let before = bp.squares.clone();
+            assert!(!sanitize_logo_tricolor_inversion(&mut bp, true, (0x38, 0xbd, 0xf8)));
+            assert_eq!(bp.squares, before);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

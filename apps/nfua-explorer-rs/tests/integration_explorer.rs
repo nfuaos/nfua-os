@@ -852,6 +852,28 @@ fn test_explorer_live_archive_browsing_open_copy_and_read_only() {
     let _ = ipc::ask(&sock, &format!("OPEN\t{at_docs}"), Duration::from_secs(2));
     wait_status(&sock, "address", |j| j["address"] == at_docs.as_str() && j["entries"] == 1);
 
+    // 8. Live XTEST Spacebar Quick-Look open -> Arrow stepping -> Esc / Space close
+    let _ = ipc::ask(&sock, &format!("OPEN\t{}", dest.display()), Duration::from_secs(2));
+    wait_status(&sock, "dest open", |j| j["location"] == "dir" && j["entries"] == 2);
+    let _ = conn.set_input_focus(InputFocus::PARENT, win_id, x11rb::CURRENT_TIME);
+    let _ = conn.flush();
+    std::thread::sleep(Duration::from_millis(40));
+    xtest_key(&conn, down);
+    wait_status(&sock, "select first item", |j| j["selection_count"] == 1);
+    let kc_space = key(0x0020);
+    let kc_esc = key(0xff1b);
+    xtest_key(&conn, kc_space);
+    wait_status(&sock, "quick look open on Space", |j| j["quick_look_open"] == true);
+    xtest_key(&conn, down);
+    let j_ql = wait_status(&sock, "quick look arrow down", |j| j["quick_look_open"] == true && j["selection_count"] == 1);
+    assert_eq!(j_ql["quick_look_open"], true);
+    xtest_key(&conn, kc_esc);
+    wait_status(&sock, "quick look closed on Esc", |j| j["quick_look_open"] == false);
+    xtest_key(&conn, kc_space);
+    wait_status(&sock, "quick look reopened on Space", |j| j["quick_look_open"] == true);
+    xtest_key(&conn, kc_space);
+    wait_status(&sock, "quick look toggled off on Space", |j| j["quick_look_open"] == false);
+
     let _ = ipc::ask(&sock, "QUIT", Duration::from_secs(2));
     if let Some(mut c) = daemon.0.take() {
         let _ = c.wait();

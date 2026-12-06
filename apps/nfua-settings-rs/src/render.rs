@@ -29,7 +29,7 @@ use crate::sys_backends;
 use crate::sysdata::{self, BenchElo, HardwareInfo, StorageDrive, UpdateSnapshot};
 
 pub const FIRST_W: i32 = 1130;
-pub const FIRST_H: i32 = 800;
+pub const FIRST_H: i32 = 680;
 pub const CLASSIC_W: i32 = 1090;
 pub const CLASSIC_H: i32 = 600;
 pub const NAV_W: i32 = 320;
@@ -277,6 +277,22 @@ pub struct RenderView<'a> {
     pub font_lists: Option<&'a crate::backends::FontLists>,
     /// Engine drawing the Fonts page previews in the chosen families (`None` = main engine).
     pub font_preview: Option<&'a FontPreviewCell>,
+    /// Display page: "Pin GPU sync to fastest display" toggle state (default true).
+    pub mixed_hz_pin_enabled: bool,
+    /// Display page: current active GPU sync target report from X11 / environment.d.
+    pub mixed_hz_sync_status: Option<&'a crate::mixed_hz::ActiveSyncStatus>,
+    /// Language page: live search query for the 50-language global picker.
+    pub lang_query: &'a str,
+    /// Language page: selected (not yet applied) BCP-47 locale tag.
+    pub lang_draft: Option<&'a str>,
+    /// Language page: first visible row index inside the 50-language picker list.
+    pub lang_scroll: usize,
+    /// Currently persisted / active NFUA OS BCP-47 locale code (from `nfua_common_rs::i18n`).
+    pub active_locale: &'a str,
+    /// Accessibility & Color Filters live state (`~/.config/nfua/shell/a11y.json`).
+    pub a11y_cfg: nfua_common_rs::a11y::A11yConfig,
+    /// Whether the optional `orca` screen-reader binary is installed on `PATH`.
+    pub a11y_orca_installed: bool,
     pub page_items: &'a [PageItem],
 }
 
@@ -320,6 +336,8 @@ pub struct FrameLayout {
     pub sidebar_scrollbar: Option<VScrollbar>,
     /// Geometry of the open dropdown popup drawn this frame.
     pub dropdown: Option<crate::dropdown::DropdownGeom>,
+    /// Scrollbar for the 50-language global picker card when filtered list overflows.
+    pub lang_scrollbar: Option<VScrollbar>,
 }
 
 /// Compute the minimal clamped scroll offset that ensures row `row_idx` is fully visible
@@ -448,16 +466,27 @@ fn draw_display_question(
     let (w, h) = (s(430).min(pw - s(16)), s(150));
     let (x, y) = ((pw - w) / 2, ((ph - h) / 2).max(0));
     draw_styled_card(surf, &at, x, y, w, h, pal.popup, pal.accent);
+    let loc = crate::l10n::view_locale(view.active_locale);
     let (ix, right) = (x + s(20), x + w - s(20));
     let (a, _, lh) = text.line_metrics(18.0, scale, FontRole::UiRegular);
-    surf.draw_text(text, ix, y + s(18) + a, right, "Keep these display settings?", 18.0, scale, FontRole::UiRegular, pal.text);
-    let left = format!("Going back to the previous settings in {secs} second{}.", if secs == 1 { "" } else { "s" });
+    surf.draw_text(
+        text,
+        ix,
+        y + s(18) + a,
+        right,
+        crate::l10n::tr_for(loc, "Keep these display settings?"),
+        18.0,
+        scale,
+        FontRole::UiRegular,
+        pal.text,
+    );
+    let left = crate::l10n::format_revert_msg(loc, secs);
     let (a2, _, _) = text.line_metrics(13.5, scale, FontRole::UiRegular);
     surf.draw_text(text, ix, y + s(18) + lh + s(8) + a2, right, &left, 13.5, scale, FontRole::UiRegular, pal.dim);
     let (bw, bh) = ((right - ix - s(10)) / 2, s(32));
     let by = y + h - bh - s(18);
-    draw_styled_btn(surf, text, hits, &at, "display:keep", "Keep changes", ix, by, bw, bh, false, true, view.hover_id, scale);
-    draw_styled_btn(surf, text, hits, &at, "display:revert", "Revert", ix + bw + s(10), by, bw, bh, true, true, view.hover_id, scale);
+    draw_styled_btn(surf, text, hits, &at, "display:keep", crate::l10n::tr_for(loc, "Keep changes"), ix, by, bw, bh, false, true, view.hover_id, scale);
+    draw_styled_btn(surf, text, hits, &at, "display:revert", crate::l10n::tr_for(loc, "Revert"), ix + bw + s(10), by, bw, bh, true, true, view.hover_id, scale);
 }
 
 // ===========================================================================
@@ -479,8 +508,9 @@ fn render_home(
     surf.clear(pal.bg);
     let mut hits = Vec::new();
 
+    let loc = crate::l10n::view_locale(view.active_locale);
     // "Settings" centered title at y = 34 logical
-    let title = "Settings";
+    let title = crate::l10n::tr_for(loc, "Settings");
     let tw = text.measure_width(title, 28.0, scale, FontRole::UiRegular);
     let (ta, _, th) = text.line_metrics(28.0, scale, FontRole::UiRegular);
     surf.draw_text(
@@ -500,7 +530,19 @@ fn render_home(
     let sb_h = s(36);
     let sb_x = (pw - sb_w) / 2;
     let sb_y = s(34) + th + s(22);
-    draw_search_box(surf, text, &mut hits, &pal, sb_x, sb_y, sb_w, sb_h, view, scale, "Find a setting");
+    draw_search_box(
+        surf,
+        text,
+        &mut hits,
+        &pal,
+        sb_x,
+        sb_y,
+        sb_w,
+        sb_h,
+        view,
+        scale,
+        crate::l10n::tr_for(loc, "Find a setting"),
+    );
 
     // TileGrid (40px below search box)
     let grid_top = sb_y + sb_h + s(40);
@@ -534,6 +576,8 @@ fn render_home(
             surf.stroke_rect(tx + 1, ty + 1, tile_w - 2, tile_h - 2, s(2).max(2), pal.tile_border);
         }
 
+        let cat_title = crate::l10n::tr_for(loc, cat.title);
+        let cat_desc = crate::l10n::tr_for(loc, cat.desc);
         if stacked {
             // Exact stacked layout: 64px icon centered at y+8, title at y+77, 2-line desc (170px) at y+100
             let ico_px = s(64);
@@ -542,13 +586,14 @@ fn render_home(
             assets.blit_settings_icon(surf, ix, iy, view.icon_style, cat.icon, ico_px as u32, pal.accent);
 
             let (a1, _, _) = text.line_metrics(15.0, scale, FontRole::UiRegular);
-            let cw = text.measure_width(cat.title, 15.0, scale, FontRole::UiRegular);
+            let ct_el = text.elide_right(cat_title, tile_w - s(10), 15.0, scale, FontRole::UiRegular);
+            let cw = text.measure_width(&ct_el, 15.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 tx + (tile_w - cw) / 2,
                 ty + s(8 + 69) + a1,
                 tx + tile_w - s(4),
-                cat.title,
+                &ct_el,
                 15.0,
                 scale,
                 FontRole::UiRegular,
@@ -556,7 +601,7 @@ fn render_home(
             );
 
             let (a2, _, lh2) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-            let desc_lines = wrap_lines(text, cat.desc, s(170), 12.0, scale, FontRole::UiRegular, 2);
+            let desc_lines = wrap_lines(text, cat_desc, (tile_w - s(24)).max(s(170)), 12.0, scale, FontRole::UiRegular, 2);
             let mut dy = ty + s(8 + 69 + 23);
             for dl in &desc_lines {
                 let dw = text.measure_width(dl, 12.0, scale, FontRole::UiRegular);
@@ -580,9 +625,10 @@ fn render_home(
             let rx = tx + s(12 + 48 + 14);
             let rw = tile_w - s(12 + 48 + 14 + 8);
             let (a1, _, lh1) = text.line_metrics(15.0, scale, FontRole::UiRegular);
-            surf.draw_text(text, rx, ty + s(12) + a1, tx + tile_w - s(8), cat.title, 15.0, scale, FontRole::UiRegular, pal.text);
+            let ct_el = text.elide_right(cat_title, rw, 15.0, scale, FontRole::UiRegular);
+            surf.draw_text(text, rx, ty + s(12) + a1, tx + tile_w - s(8), &ct_el, 15.0, scale, FontRole::UiRegular, pal.text);
             let (a2, _, lh2) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-            let desc_lines = wrap_lines(text, cat.desc, rw, 12.0, scale, FontRole::UiRegular, 2);
+            let desc_lines = wrap_lines(text, cat_desc, rw, 12.0, scale, FontRole::UiRegular, 2);
             let mut dy = ty + s(14) + lh1;
             for dl in &desc_lines {
                 surf.draw_text(text, rx, dy + a2, tx + tile_w - s(8), dl, 12.0, scale, FontRole::UiRegular, pal.dim);
@@ -649,6 +695,7 @@ fn render_home(
         sidebar_nav_w: 0,
         sidebar_scrollbar: None,
         dropdown: None,
+        lang_scrollbar: None,
     }
 }
 
@@ -756,10 +803,7 @@ pub fn status_toast_layout(text: &mut TextEngine, msg: &str, toast_w: i32, pane_
 
 /// Whether a status message reports a failure (drawn with the error stripe).
 pub fn status_is_error(msg: &str) -> bool {
-    let m = msg.to_ascii_lowercase();
-    ["could not", "couldn't", "failed", "not saved", "error", "invalid", "refused", "not a valid"]
-        .iter()
-        .any(|k| m.contains(k))
+    crate::l10n::status_is_error(msg)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -800,6 +844,7 @@ fn draw_status_toast(
     hits.push(HitRect { id: "toast:dismiss".into(), x, y, w, h, cursor: CursorKind::Pointer });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_search_box(
     surf: &mut ShmSurface,
     text: &mut TextEngine,
@@ -839,7 +884,7 @@ fn draw_search_box(
     if all_sel {
         let tw = text.measure_width(view.search_text, 14.5, scale, FontRole::UiRegular);
         surf.fill_rect(text_x - s(1), y + s(6), (tw + s(2)).min(w - s(44)), h - s(12), pal.accent);
-        ink = (0xff, 0xff, 0xff);
+        ink = theme::contrast_ink(pal.accent);
     }
     surf.draw_text(text, text_x, text_y, x + w - s(34), shown, 14.5, scale, FontRole::UiRegular, ink);
 
@@ -886,7 +931,8 @@ fn draw_search_results(
 
     let (a, _, lh) = text.line_metrics(13.5, scale, FontRole::UiRegular);
     if view.search_hits.is_empty() {
-        let msg = format!("No results for {}", view.search_text.trim());
+        let loc = crate::l10n::view_locale(view.active_locale);
+        let msg = crate::l10n::format_no_results(loc, view.search_text.trim());
         surf.draw_text(text, x + s(12), y + s(2) + (row_h - lh) / 2 + a, x + w - s(10), &msg, 13.5, scale, FontRole::UiRegular, pal.dim);
         return;
     }
@@ -931,19 +977,22 @@ fn render_category_page(
     surf.clear(pal.bg);
     let mut hits = Vec::new();
     let mut sliders = Vec::new();
+    let mut lang_scrollbar: Option<VScrollbar> = None;
 
     // ---- Content Pane (rendered first so scroll never bleeds over left nav) ----
     let content_x = nav_w + s(24);
     let content_w = (pw - nav_w - s(48)).min(s(680)).max(s(260));
     let mut y = s(34) - view.scroll_y;
 
+    let loc = crate::l10n::view_locale(view.active_locale);
     let page_def = catalog::find_page(page_id).unwrap_or(&catalog::PAGES[0]);
     let cat_def = catalog::find_category(page_def.cat_id).unwrap_or(&CATEGORIES[0]);
 
     // Page Title (28px Regular)
     let (ta, _, th) = text.line_metrics(28.0, scale, FontRole::UiRegular);
     if y + th > 0 && y < ph {
-        surf.draw_text(text, content_x, y + ta, content_x + content_w, page_def.title, 28.0, scale, FontRole::UiRegular, pal.text);
+        let page_title = crate::l10n::tr_for(loc, page_def.title);
+        surf.draw_text(text, content_x, y + ta, content_x + content_w, page_title, 28.0, scale, FontRole::UiRegular, pal.text);
     }
     y += th + s(16);
 
@@ -959,6 +1008,7 @@ fn render_category_page(
             assets,
             &mut hits,
             &mut sliders,
+            &mut lang_scrollbar,
             &pal,
             view,
             item,
@@ -1113,7 +1163,8 @@ fn render_category_page(
                     pal.accent,
                 );
             }
-            let el = text.elide_right(p.title, nav_w - s(56) - sb_pad_r, 14.0, scale, FontRole::UiRegular);
+            let p_title = crate::l10n::tr_for(loc, p.title);
+            let el = text.elide_right(p_title, nav_w - s(56) - sb_pad_r, 14.0, scale, FontRole::UiRegular);
             surf.draw_text(
                 text,
                 s(52),
@@ -1183,7 +1234,7 @@ fn render_category_page(
         draw_arrow_icon(surf, s(24), back_h / 2, s(14), 0, pal.text);
     }
     let (ba, _, blh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-    surf.draw_text(text, s(52), (back_h - blh) / 2 + ba, nav_w - s(8), "Settings", 12.0, scale, FontRole::UiRegular, pal.text);
+    surf.draw_text(text, s(52), (back_h - blh) / 2 + ba, nav_w - s(8), crate::l10n::tr_for(loc, "Settings"), 12.0, scale, FontRole::UiRegular, pal.text);
     hits.push(HitRect { id: "nav:back".into(), x: 0, y: 0, w: nav_w, h: back_h, cursor: CursorKind::Pointer });
 
     // Home row (44px, 10px below Back)
@@ -1192,14 +1243,14 @@ fn render_category_page(
     }
     assets.blit_settings_icon(surf, s(16), home_y + (home_h - s(20)) / 2, view.icon_style, "ui-home", s(20) as u32, pal.accent);
     let (ha, _, hlh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
-    surf.draw_text(text, s(52), home_y + (home_h - hlh) / 2 + ha, nav_w - s(8), "Home", 14.0, scale, FontRole::UiRegular, pal.text);
+    surf.draw_text(text, s(52), home_y + (home_h - hlh) / 2 + ha, nav_w - s(8), crate::l10n::tr_for(loc, "Home"), 14.0, scale, FontRole::UiRegular, pal.text);
     hits.push(HitRect { id: "nav:home".into(), x: 0, y: home_y, w: nav_w, h: home_h, cursor: CursorKind::Pointer });
 
     // Nav search box (6px below Home, 16px L/R margin)
-    draw_search_box(surf, text, &mut hits, &pal, sb_x, sb_y, sb_w, sb_h, view, scale, "Find a setting");
+    draw_search_box(surf, text, &mut hits, &pal, sb_x, sb_y, sb_w, sb_h, view, scale, crate::l10n::tr_for(loc, "Find a setting"));
 
     // Category Title (22px below SearchBox, 15px Bold)
-    surf.draw_text(text, s(16), ct_y + ca, nav_w - s(12), cat_def.title, 15.0, scale, FontRole::UiBold, pal.text);
+    surf.draw_text(text, s(16), ct_y + ca, nav_w - s(12), crate::l10n::tr_for(loc, cat_def.title), 15.0, scale, FontRole::UiBold, pal.text);
 
     // Floating dropdown popup if open (rendered on top!)
     let dropdown = view
@@ -1221,6 +1272,7 @@ fn render_category_page(
         sidebar_nav_w: nav_w,
         sidebar_scrollbar,
         dropdown,
+        lang_scrollbar,
     }
 }
 
@@ -1251,6 +1303,7 @@ fn draw_dropdown_popup(
     hits.push(HitRect { id: "dd_body".into(), x: g.x, y: g.y, w: g.w, h: g.h, cursor: CursorKind::Arrow });
     let (a, _, lh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
 
+    let loc = crate::l10n::view_locale(view.active_locale);
     if let Some((sx, sy, sw, sh)) = g.search {
         surf.fill_rect(sx, sy, sw, sh, pal.field);
         surf.stroke_rect(sx, sy, sw, sh, bw, pal.accent);
@@ -1258,7 +1311,7 @@ fn draw_dropdown_popup(
         let tx = sx + s(8);
         let ty = sy + (sh - lh) / 2;
         let caret_x = if view.dropdown_query.is_empty() {
-            surf.draw_text(text, tx, ty + a, sx + sw - s(8), "Search...", 14.0, scale, FontRole::UiRegular, pal.dim);
+            surf.draw_text(text, tx, ty + a, sx + sw - s(8), crate::l10n::tr_for(loc, "Search..."), 14.0, scale, FontRole::UiRegular, pal.dim);
             tx
         } else {
             // Long queries keep their end (and the caret) in view.
@@ -1277,7 +1330,7 @@ fn draw_dropdown_popup(
 
     if filtered.is_empty() {
         let ry = g.list_y;
-        surf.draw_text(text, g.x + s(10), ry + (g.row_h - lh) / 2 + a, g.x + g.w - s(8), "No matches", 14.0, scale, FontRole::UiRegular, pal.dim);
+        surf.draw_text(text, g.x + s(10), ry + (g.row_h - lh) / 2 + a, g.x + g.w - s(8), crate::l10n::tr_for(loc, "No matches"), 14.0, scale, FontRole::UiRegular, pal.dim);
         hits.push(HitRect { id: "dd_empty".into(), x: g.x, y: ry, w: g.w, h: g.row_h, cursor: CursorKind::Arrow });
     }
     for slot in 0..g.rows {
@@ -1318,6 +1371,7 @@ fn render_page_item(
     assets: &mut SettingsAssets,
     hits: &mut Vec<HitRect>,
     sliders: &mut Vec<SliderTrack>,
+    lang_sb: &mut Option<VScrollbar>,
     pal: &Palette,
     view: &RenderView<'_>,
     item: &PageItem,
@@ -1329,30 +1383,31 @@ fn render_page_item(
 ) -> i32 {
     let s = |v: i32| sc(v, scale);
     let vis = |yy: i32, hh: i32| yy + hh > 0 && yy < ph;
+    let loc = crate::l10n::view_locale(view.active_locale);
 
     match &item.kind {
         ItemKind::Header { desc } => {
             y += s(18);
             let (a, _, lh) = text.line_metrics(20.0, scale, FontRole::UiRegular);
             if vis(y, lh) {
-                surf.draw_text(text, x, y + a, x + w, item.label, 20.0, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, x, y + a, x + w, &crate::l10n::tr_dyn_for(loc, item.label), 20.0, scale, FontRole::UiRegular, pal.text);
             }
             y += lh + s(4);
             if !desc.is_empty() {
-                y = draw_wrapped_dim(surf, text, x, y, w, ph, desc, 13.0, pal.dim, scale);
+                y = draw_wrapped_dim(surf, text, x, y, w, ph, &crate::l10n::tr_dyn_for(loc, desc), 13.0, pal.dim, scale);
             }
             y + s(6)
         }
         ItemKind::Note { tone } => {
             let col = if *tone == NoteTone::Warn { pal.warn } else { pal.dim };
-            y = draw_wrapped_dim(surf, text, x, y + s(4), w, ph, item.label, 13.0, col, scale);
+            y = draw_wrapped_dim(surf, text, x, y + s(4), w, ph, &crate::l10n::tr_dyn_for(loc, item.label), 13.0, col, scale);
             y + s(6)
         }
         ItemKind::Expander { desc } => {
             y += s(14);
             let open = view.open_expanders.contains(item.key);
             let prefix = if open { "▾  " } else { "▸  " };
-            let txt = format!("{prefix}{}", item.label);
+            let txt = format!("{prefix}{}", crate::l10n::tr_dyn_for(loc, item.label));
             let (a, _, lh) = text.line_metrics(18.0, scale, FontRole::UiRegular);
             let hid = format!("exp:{}", item.key);
             if vis(y, lh + s(8)) {
@@ -1361,7 +1416,7 @@ fn render_page_item(
             }
             y += lh + s(6);
             if !desc.is_empty() {
-                y = draw_wrapped_dim(surf, text, x, y, w, ph, desc, 13.0, pal.dim, scale);
+                y = draw_wrapped_dim(surf, text, x, y, w, ph, &crate::l10n::tr_dyn_for(loc, desc), 13.0, pal.dim, scale);
             }
             y + s(4)
         }
@@ -1369,7 +1424,7 @@ fn render_page_item(
             y += s(8);
             let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
             if vis(y, llh) {
-                surf.draw_text(text, x, y + la, x + w, item.label, 15.0, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, x, y + la, x + w, &crate::l10n::tr_dyn_for(loc, item.label), 15.0, scale, FontRole::UiRegular, pal.text);
             }
             y += llh + s(6);
             let on = binding.read_bool();
@@ -1379,49 +1434,55 @@ fn render_page_item(
             if vis(y, sw_h + s(4)) {
                 draw_toggle_switch(surf, x, y, scale, on, true, pal.accent, pal.text, pal.light);
                 let (sa, _, slh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
-                surf.draw_text(text, x + sw_w + s(12), y + (sw_h - slh) / 2 + sa, x + w, if on { "On" } else { "Off" }, 14.5, scale, FontRole::UiRegular, pal.text);
-                hits.push(HitRect { id: hid, x, y: y - s(2), w: sw_w + s(48), h: sw_h + s(4), cursor: CursorKind::Pointer });
+                let on_off_lbl = crate::l10n::on_off(loc, on);
+                let lbl_w = text.measure_width(on_off_lbl, 14.5, scale, FontRole::UiRegular);
+                surf.draw_text(text, x + sw_w + s(12), y + (sw_h - slh) / 2 + sa, x + w, on_off_lbl, 14.5, scale, FontRole::UiRegular, pal.text);
+                hits.push(HitRect { id: hid, x, y: y - s(2), w: (sw_w + s(18) + lbl_w).max(sw_w + s(48)), h: sw_h + s(4), cursor: CursorKind::Pointer });
             }
             y += sw_h + s(6);
-            y = draw_item_footer(surf, text, x, y, w, ph, item, view.show_details, pal, scale);
+            y = draw_item_footer(surf, text, x, y, w, ph, loc, item, view.show_details, pal, scale);
             y + s(8)
         }
         ItemKind::Choice { options, binding } => {
             y += s(8);
             let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
             if vis(y, llh) {
-                surf.draw_text(text, x, y + la, x + w, item.label, 15.0, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, x, y + la, x + w, &crate::l10n::tr_dyn_for(loc, item.label), 15.0, scale, FontRole::UiRegular, pal.text);
             }
             y += llh + s(6);
             let cur = binding.read_choice_str(options);
-            let cur_lbl = options
+            let raw_lbl = options
                 .iter()
                 .find(|(k, _)| *k == cur)
                 .map(|(_, l)| l.as_str())
                 .unwrap_or(&cur);
+            let cur_lbl = crate::l10n::tr_choice_label(loc, raw_lbl);
             // Grow past the standard width when an option would otherwise be cut off
             // (label + padding + chevron), but never past the content column.
             let longest = options
                 .iter()
-                .map(|(_, l)| text.measure_width(l, 14.0, scale, FontRole::UiRegular))
+                .map(|(_, l)| {
+                    let tr_l = crate::l10n::tr_choice_label(loc, l);
+                    text.measure_width(&tr_l, 14.0, scale, FontRole::UiRegular)
+                })
                 .max()
                 .unwrap_or(0);
             let cw = s(260).max(longest + s(52)).min(w);
             let ch = s(32);
             let hid = format!("choice:{}", item.key);
             if vis(y, ch) {
-                draw_combo_box(surf, text, pal, x, y, cw, ch, cur_lbl, view.hover_id == Some(hid.as_str()), scale);
+                draw_combo_box(surf, text, pal, x, y, cw, ch, &cur_lbl, view.hover_id == Some(hid.as_str()), scale);
                 hits.push(HitRect { id: hid, x, y, w: cw, h: ch, cursor: CursorKind::Pointer });
             }
             y += ch + s(6);
-            y = draw_item_footer(surf, text, x, y, w, ph, item, view.show_details, pal, scale);
+            y = draw_item_footer(surf, text, x, y, w, ph, loc, item, view.show_details, pal, scale);
             y + s(8)
         }
         ItemKind::Slider { min, max, step, suffix, binding } => {
             y += s(8);
             let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
             if vis(y, llh) {
-                surf.draw_text(text, x, y + la, x + w, item.label, 15.0, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, x, y + la, x + w, &crate::l10n::tr_dyn_for(loc, item.label), 15.0, scale, FontRole::UiRegular, pal.text);
             }
             y += llh + s(8);
             let val = binding.read_i64().clamp(*min, *max);
@@ -1440,10 +1501,11 @@ fn render_page_item(
                 surf.fill_rect(x, cy - s(1).max(1), fill_w, s(2).max(2), pal.accent);
                 let kx = x + fill_w;
                 fill_round_rect(surf, kx - s(4), cy - s(11), s(8), s(22), s(4) as f32, pal.accent, 255);
+                let sfx_tr = crate::l10n::tr_dyn_for(loc, suffix);
                 let val_s = if suffix.is_empty() {
                     format!("{val}")
                 } else {
-                    format!("{val} {suffix}")
+                    format!("{val} {sfx_tr}")
                 };
                 let (va, _, vlh) = text.line_metrics(13.5, scale, FontRole::UiRegular);
                 surf.draw_text(text, x + tw + s(14), y + (th - vlh) / 2 + va, x + w, &val_s, 13.5, scale, FontRole::UiRegular, pal.dim);
@@ -1458,14 +1520,14 @@ fn render_page_item(
                 });
             }
             y += th + s(6);
-            y = draw_item_footer(surf, text, x, y, w, ph, item, view.show_details, pal, scale);
+            y = draw_item_footer(surf, text, x, y, w, ph, loc, item, view.show_details, pal, scale);
             y + s(8)
         }
         ItemKind::Number { suffix, binding, .. } => {
             y += s(8);
             let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
             if vis(y, llh) {
-                surf.draw_text(text, x, y + la, x + w, item.label, 15.0, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, x, y + la, x + w, &crate::l10n::tr_dyn_for(loc, item.label), 15.0, scale, FontRole::UiRegular, pal.text);
             }
             y += llh + s(6);
             let val = binding.read_i64();
@@ -1483,18 +1545,19 @@ fn render_page_item(
                 surf.draw_text(text, vx + (box_w - vw) / 2, y + (bh - vlh) / 2 + va, vx + box_w - s(4), &vs, 14.0, scale, FontRole::UiRegular, pal.text);
                 draw_flat_btn(surf, text, hits, pal, &format!("num_inc:{}", item.key), "+", vx + box_w + s(4), y, btn_s, bh, false, view.hover_id, scale);
                 if !suffix.is_empty() {
-                    surf.draw_text(text, vx + box_w + btn_s + s(12), y + (bh - vlh) / 2 + va, x + w, suffix, 14.0, scale, FontRole::UiRegular, pal.dim);
+                    let sfx_tr = crate::l10n::tr_dyn_for(loc, suffix);
+                    surf.draw_text(text, vx + box_w + btn_s + s(12), y + (bh - vlh) / 2 + va, x + w, &sfx_tr, 14.0, scale, FontRole::UiRegular, pal.dim);
                 }
             }
             y += bh + s(6);
-            y = draw_item_footer(surf, text, x, y, w, ph, item, view.show_details, pal, scale);
+            y = draw_item_footer(surf, text, x, y, w, ph, loc, item, view.show_details, pal, scale);
             y + s(8)
         }
         ItemKind::Text { placeholder, binding } => {
             y += s(8);
             let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
             if vis(y, llh) {
-                surf.draw_text(text, x, y + la, x + w, item.label, 15.0, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, x, y + la, x + w, &crate::l10n::tr_dyn_for(loc, item.label), 15.0, scale, FontRole::UiRegular, pal.text);
             }
             y += llh + s(6);
             let focused = view.focused_text_key == Some(item.key);
@@ -1509,7 +1572,8 @@ fn render_page_item(
             if vis(y, th) {
                 surf.fill_rect(x, y, tw, th, pal.field);
                 surf.stroke_rect(x, y, tw, th, s(2).max(2), if focused { pal.accent } else { pal.field_border });
-                let shown = if val.is_empty() { *placeholder } else { &val };
+                let ph_tr = crate::l10n::tr_dyn_for(loc, placeholder);
+                let shown = if val.is_empty() { ph_tr.as_ref() } else { val.as_str() };
                 let mut ink = if val.is_empty() { pal.dim } else { pal.text };
                 let (va, _, vlh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
                 let tx = x + s(8);
@@ -1517,7 +1581,7 @@ fn render_page_item(
                 if focused && view.focused_text_all && !val.is_empty() {
                     // Whole value selected (Ctrl+A): accent highlight, the next key replaces it.
                     surf.fill_rect(tx - s(1), y + s(6), (val_w + s(2)).min(tw - s(14)), th - s(12), pal.accent);
-                    ink = (0xff, 0xff, 0xff);
+                    ink = theme::contrast_ink(pal.accent);
                 }
                 surf.draw_text(text, tx, y + (th - vlh) / 2 + va, x + tw - s(8), shown, 14.0, scale, FontRole::UiRegular, ink);
                 if focused && !view.focused_text_all {
@@ -1527,17 +1591,18 @@ fn render_page_item(
                 hits.push(HitRect { id: hid, x, y, w: tw, h: th, cursor: CursorKind::Text });
             }
             y += th + s(6);
-            y = draw_item_footer(surf, text, x, y, w, ph, item, view.show_details, pal, scale);
+            y = draw_item_footer(surf, text, x, y, w, ph, loc, item, view.show_details, pal, scale);
             y + s(8)
         }
         ItemKind::Value { text: val_txt } => {
             y += s(6);
             let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
             if vis(y, llh) {
-                surf.draw_text(text, x, y + la, x + w, item.label, 15.0, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, x, y + la, x + w, &crate::l10n::tr_dyn_for(loc, item.label), 15.0, scale, FontRole::UiRegular, pal.text);
             }
             y += llh + s(3);
-            y = draw_wrapped_dim(surf, text, x, y, w, ph, val_txt, 14.0, pal.dim, scale);
+            let val_tr = crate::l10n::tr_dyn_for(loc, val_txt);
+            y = draw_wrapped_dim(surf, text, x, y, w, ph, &val_tr, 14.0, pal.dim, scale);
             y + s(6)
         }
         ItemKind::Button { button_text, .. } => {
@@ -1545,17 +1610,20 @@ fn render_page_item(
             if !item.label.is_empty() {
                 let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
                 if vis(y, llh) {
-                    surf.draw_text(text, x, y + la, x + w, item.label, 15.0, scale, FontRole::UiRegular, pal.text);
+                    surf.draw_text(text, x, y + la, x + w, &crate::l10n::tr_dyn_for(loc, item.label), 15.0, scale, FontRole::UiRegular, pal.text);
                 }
                 y += llh + s(6);
             }
-            let bw = (text.measure_width(button_text, 14.5, scale, FontRole::UiRegular) + s(36)).max(s(120));
+            let btn_lbl = crate::l10n::tr_dyn_for(loc, button_text);
+            let bw = (text.measure_width(&btn_lbl, 14.5, scale, FontRole::UiRegular) + s(36))
+                .max(s(120))
+                .min(w);
             let bh = s(32);
             if vis(y, bh) {
-                draw_flat_btn(surf, text, hits, pal, &format!("action:{}", item.key), button_text, x, y, bw, bh, false, view.hover_id, scale);
+                draw_flat_btn(surf, text, hits, pal, &format!("action:{}", item.key), &btn_lbl, x, y, bw, bh, false, view.hover_id, scale);
             }
             y += bh + s(6);
-            y = draw_item_footer(surf, text, x, y, w, ph, item, view.show_details, pal, scale);
+            y = draw_item_footer(surf, text, x, y, w, ph, loc, item, view.show_details, pal, scale);
             y + s(8)
         }
         ItemKind::Link { .. } => {
@@ -1563,18 +1631,19 @@ fn render_page_item(
             let (la, _, llh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
             let hid = format!("action:{}", item.key);
             let hov = view.hover_id == Some(hid.as_str());
-            let lw = text.measure_width(item.label, 14.5, scale, FontRole::UiRegular).min(w);
+            let link_lbl = crate::l10n::tr_dyn_for(loc, item.label);
+            let lw = text.measure_width(&link_lbl, 14.5, scale, FontRole::UiRegular).min(w);
             if vis(y, llh + s(4)) {
-                surf.draw_text(text, x, y + la, x + w, item.label, 14.5, scale, FontRole::UiRegular, if hov { pal.dim } else { pal.link });
+                surf.draw_text(text, x, y + la, x + w, &link_lbl, 14.5, scale, FontRole::UiRegular, if hov { pal.dim } else { pal.link });
                 hits.push(HitRect { id: hid, x, y, w: lw + s(8), h: llh + s(4), cursor: CursorKind::Pointer });
             }
             y += llh + s(4);
             if !item.desc.is_empty() {
-                y = draw_wrapped_dim(surf, text, x, y, w, ph, item.desc, 13.0, pal.dim, scale);
+                y = draw_wrapped_dim(surf, text, x, y, w, ph, &crate::l10n::tr_dyn_for(loc, item.desc), 13.0, pal.dim, scale);
             }
             y + s(6)
         }
-        ItemKind::Custom { kind } => render_custom_widget(surf, text, assets, hits, sliders, pal, view, *kind, x, y, w, ph, scale),
+        ItemKind::Custom { kind } => render_custom_widget(surf, text, assets, hits, sliders, lang_sb, pal, view, *kind, x, y, w, ph, scale),
     }
 }
 
@@ -1586,20 +1655,18 @@ fn draw_item_footer(
     mut y: i32,
     w: i32,
     ph: i32,
+    loc: &str,
     item: &PageItem,
     show_details: bool,
     pal: &Palette,
     scale: f32,
 ) -> i32 {
     if !item.desc.is_empty() {
-        y = draw_wrapped_dim(surf, text, x, y, w, ph, item.desc, 13.0, pal.dim, scale);
+        y = draw_wrapped_dim(surf, text, x, y, w, ph, &crate::l10n::tr_dyn_for(loc, item.desc), 13.0, pal.dim, scale);
     }
     if show_details && !item.stored.is_empty() {
-        let line = if item.reload.is_empty() {
-            format!("Stored in: {}", item.stored)
-        } else {
-            format!("Stored in: {}   ·   Applied by: {}", item.stored, item.reload)
-        };
+        let reload_tr = crate::l10n::tr_dyn_for(loc, item.reload);
+        let line = crate::l10n::format_stored_line(loc, item.stored, &reload_tr);
         y = draw_wrapped_dim(surf, text, x, y, w, ph, &line, 12.0, pal.dim, scale);
     }
     y
@@ -1696,6 +1763,7 @@ fn render_custom_widget(
     _assets: &mut SettingsAssets,
     hits: &mut Vec<HitRect>,
     sliders: &mut Vec<SliderTrack>,
+    lang_sb: &mut Option<VScrollbar>,
     pal: &Palette,
     view: &RenderView<'_>,
     kind: CustomKind,
@@ -1707,6 +1775,7 @@ fn render_custom_widget(
 ) -> i32 {
     let s = |v: i32| sc(v, scale);
     let vis = |yy: i32, hh: i32| yy + hh > 0 && yy < ph;
+    let loc = crate::l10n::view_locale(view.active_locale);
 
     match kind {
         CustomKind::ColourModePreview => {
@@ -1743,7 +1812,9 @@ fn render_custom_widget(
                 surf.fill_rect(wx, wy, ww, wh, a_win);
                 surf.fill_rect(wx, wy, s(52), wh, a_pane);
                 let (sa, _, _) = text.line_metrics(13.0, scale, FontRole::UiRegular);
-                surf.draw_text(text, wx + s(62), wy + s(10) + sa, wx + ww - s(4), "Sample Text", 13.0, scale, FontRole::UiRegular, a_txt);
+                let sample_txt = crate::l10n::tr_for(loc, "Sample Text");
+                let sample_el = text.elide_right(sample_txt, ww - s(68), 13.0, scale, FontRole::UiRegular);
+                surf.draw_text(text, wx + s(62), wy + s(10) + sa, wx + ww - s(4), &sample_el, 13.0, scale, FontRole::UiRegular, a_txt);
                 for i in 0..3 {
                     surf.fill_rect(wx + s(62), wy + s(40) + i * s(12), s(108) - i * s(22), s(3), a_dim);
                     surf.fill_rect(wx + s(8), wy + s(12) + i * s(14), s(34), s(3), a_dim);
@@ -1756,17 +1827,18 @@ fn render_custom_widget(
             // "Choose your colour" dropdown
             let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
             if vis(y, llh) {
-                surf.draw_text(text, x, y + la, x + w, "Choose your colour", 15.0, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, x, y + la, x + w, crate::l10n::tr_for(loc, "Choose your colour"), 15.0, scale, FontRole::UiRegular, pal.text);
             }
             y += llh + s(6);
-            let cur_mode = if view.custom_colour_mode || view.shell_light != view.apps_light {
+            let cur_mode_key = if view.custom_colour_mode || view.shell_light != view.apps_light {
                 "Custom"
             } else if view.apps_light {
                 "Light"
             } else {
                 "Dark"
             };
-            let cw = s(230);
+            let cur_mode = crate::l10n::tr_for(loc, cur_mode_key);
+            let cw = s(240).min(w);
             let ch = s(32);
             if vis(y, ch) {
                 draw_combo_box(surf, text, pal, x, y, cw, ch, cur_mode, view.hover_id == Some("choice:colour_mode"), scale);
@@ -1775,26 +1847,30 @@ fn render_custom_widget(
             y += ch + s(10);
 
             if view.custom_colour_mode || view.shell_light != view.apps_light {
+                let light_lbl = crate::l10n::tr_for(loc, "Light");
+                let dark_lbl = crate::l10n::tr_for(loc, "Dark");
+                let light_w = (text.measure_width(light_lbl, 14.5, scale, FontRole::UiRegular) + s(32)).max(s(90));
+                let dark_w = (text.measure_width(dark_lbl, 14.5, scale, FontRole::UiRegular) + s(32)).max(s(90));
                 for (which, title, desc, is_light) in [
                     ("shell", "Choose your default shell mode", "Taskbar, Start menu, Notification Center, Search", view.shell_light),
                     ("apps", "Choose your default app mode", "The windows of the shell's programs, their dialogs and menus", view.apps_light),
                 ] {
                     if vis(y, llh) {
-                        surf.draw_text(text, x, y + la, x + w, title, 15.0, scale, FontRole::UiRegular, pal.text);
+                        surf.draw_text(text, x, y + la, x + w, crate::l10n::tr_for(loc, title), 15.0, scale, FontRole::UiRegular, pal.text);
                     }
                     y += llh + s(2);
-                    y = draw_wrapped_dim(surf, text, x, y, w, ph, desc, 13.0, pal.dim, scale);
+                    y = draw_wrapped_dim(surf, text, x, y, w, ph, crate::l10n::tr_for(loc, desc), 13.0, pal.dim, scale);
                     let r_h = s(26);
                     if vis(y, r_h) {
                         let (ra, _, rlh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
                         draw_radio_circle(surf, x, y + s(4), scale, is_light, pal.accent, pal.field_border);
-                        surf.draw_text(text, x + s(24), y + (r_h - rlh) / 2 + ra, x + s(100), "Light", 14.5, scale, FontRole::UiRegular, pal.text);
-                        hits.push(HitRect { id: format!("mode:{which}:light"), x, y, w: s(90), h: r_h, cursor: CursorKind::Pointer });
+                        surf.draw_text(text, x + s(24), y + (r_h - rlh) / 2 + ra, x + light_w, light_lbl, 14.5, scale, FontRole::UiRegular, pal.text);
+                        hits.push(HitRect { id: format!("mode:{which}:light"), x, y, w: light_w, h: r_h, cursor: CursorKind::Pointer });
 
-                        let dx = x + s(110);
+                        let dx = x + light_w + s(20);
                         draw_radio_circle(surf, dx, y + s(4), scale, !is_light, pal.accent, pal.field_border);
-                        surf.draw_text(text, dx + s(24), y + (r_h - rlh) / 2 + ra, dx + s(100), "Dark", 14.5, scale, FontRole::UiRegular, pal.text);
-                        hits.push(HitRect { id: format!("mode:{which}:dark"), x: dx, y, w: s(90), h: r_h, cursor: CursorKind::Pointer });
+                        surf.draw_text(text, dx + s(24), y + (r_h - rlh) / 2 + ra, dx + dark_w, dark_lbl, 14.5, scale, FontRole::UiRegular, pal.text);
+                        hits.push(HitRect { id: format!("mode:{which}:dark"), x: dx, y, w: dark_w, h: r_h, cursor: CursorKind::Pointer });
                     }
                     y += r_h + s(10);
                 }
@@ -1811,7 +1887,7 @@ fn render_custom_widget(
                     x,
                     y + ha,
                     x + w,
-                    "Shell & Menu Style",
+                    crate::l10n::tr_for(loc, "Shell & Menu Style"),
                     20.0,
                     scale,
                     FontRole::UiRegular,
@@ -1826,7 +1902,10 @@ fn render_custom_widget(
                 y,
                 w,
                 ph,
-                "Switch between Classic sharp 90° menus and Modern (Soft Fluent) rounded floating surfaces. Applies live across the shell.",
+                crate::l10n::tr_for(
+                    loc,
+                    "Switch between Classic sharp 90° menus and Modern (Soft Fluent) rounded floating surfaces. Applies live across the shell.",
+                ),
                 13.0,
                 pal.dim,
                 scale,
@@ -1837,18 +1916,19 @@ fn render_custom_widget(
             let card_w = ((w - card_gap) / 2).max(s(120));
             let card_h = s(124);
             if vis(y, card_h) {
+                let active_lbl = crate::l10n::tr_for(loc, "Active");
                 let cards = [
                     (
                         theme::UiStyle::Classic,
                         "ui_style:classic",
-                        "Classic",
-                        "Sharp classic flyouts, Search, Action Center & menus",
+                        crate::l10n::tr_for(loc, "Classic"),
+                        crate::l10n::tr_for(loc, "Sharp classic flyouts, Search, Action Center & menus"),
                     ),
                     (
                         theme::UiStyle::Modern,
                         "ui_style:modern",
-                        "Modern (Soft Fluent)",
-                        "Rounded floating cards, pill buttons & soft surfaces",
+                        crate::l10n::tr_for(loc, "Modern (Soft Fluent)"),
+                        crate::l10n::tr_for(loc, "Rounded floating cards, pill buttons & soft surfaces"),
                     ),
                 ];
 
@@ -1964,7 +2044,7 @@ fn render_custom_widget(
                         pal.field_border,
                     );
                     let badge_w = if active {
-                        text.measure_width("Active", 10.5, scale, FontRole::UiBold) + s(14)
+                        text.measure_width(active_lbl, 10.5, scale, FontRole::UiBold) + s(14)
                     } else {
                         0
                     };
@@ -1992,13 +2072,13 @@ fn render_custom_widget(
                         } else {
                             surf.fill_rect(bdg_x, bdg_y, badge_w, bdg_h, pal.accent);
                         }
-                        let bw_t = text.measure_width("Active", 10.5, scale, FontRole::UiBold);
+                        let bw_t = text.measure_width(active_lbl, 10.5, scale, FontRole::UiBold);
                         surf.draw_text(
                             text,
                             bdg_x + (badge_w - bw_t) / 2,
                             bdg_y + (bdg_h - blh) / 2 + ba,
                             bdg_x + badge_w - s(2),
-                            "Active",
+                            active_lbl,
                             10.5,
                             scale,
                             FontRole::UiBold,
@@ -2044,7 +2124,10 @@ fn render_custom_widget(
                     y,
                     w,
                     ph,
-                    "Stored in: ~/.config/nfua/shell/theme.json → ui_style   ·   Applied by: all running shell daemons switch live",
+                    crate::l10n::tr_for(
+                        loc,
+                        "Stored in: ~/.config/nfua/shell/theme.json → ui_style   ·   Applied by: all running shell daemons switch live",
+                    ),
                     12.0,
                     pal.dim,
                     scale,
@@ -2062,7 +2145,7 @@ fn render_custom_widget(
                     x,
                     y + ha,
                     x + w,
-                    "Modern Color Palette",
+                    crate::l10n::tr_for(loc, "Modern Color Palette"),
                     20.0,
                     scale,
                     FontRole::UiRegular,
@@ -2077,7 +2160,10 @@ fn render_custom_widget(
                 y,
                 w,
                 ph,
-                "Choose a dark surface palette for Modern UI apps & shell menus, or fine-tune individual color slots in NFUA Studio.",
+                crate::l10n::tr_for(
+                    loc,
+                    "Choose a dark surface palette for Modern UI apps & shell menus, or fine-tune individual color slots in NFUA Studio.",
+                ),
                 13.0,
                 pal.dim,
                 scale,
@@ -2218,14 +2304,16 @@ fn render_custom_widget(
                     pal.accent,
                     pal.field_border,
                 );
+                let active_lbl = crate::l10n::tr_for(loc, "Active");
                 let badge_w = if active {
-                    text.measure_width("Active", 9.5, scale, FontRole::UiBold) + s(12)
+                    text.measure_width(active_lbl, 9.5, scale, FontRole::UiBold) + s(12)
                 } else {
                     0
                 };
                 let title_x = cx + s(33);
                 let title_max_w = (card_w - s(43) - if active { badge_w + s(4) } else { 0 }).max(s(40));
-                let title_el = text.elide_right(pid.display_name(), title_max_w, 13.0, scale, FontRole::UiBold);
+                let title_txt = crate::l10n::tr_for(loc, pid.display_name());
+                let title_el = text.elide_right(title_txt, title_max_w, 13.0, scale, FontRole::UiBold);
                 surf.draw_text(
                     text,
                     title_x,
@@ -2252,13 +2340,13 @@ fn render_custom_widget(
                         pal.accent,
                         255,
                     );
-                    let bw_t = text.measure_width("Active", 9.5, scale, FontRole::UiBold);
+                    let bw_t = text.measure_width(active_lbl, 9.5, scale, FontRole::UiBold);
                     surf.draw_text(
                         text,
                         bdg_x + (badge_w - bw_t) / 2,
                         bdg_y + (bdg_h - blh) / 2 + ba,
                         bdg_x + badge_w - s(2),
-                        "Active",
+                        active_lbl,
                         9.5,
                         scale,
                         FontRole::UiBold,
@@ -2267,7 +2355,7 @@ fn render_custom_widget(
                 }
 
                 // Tone caption under title
-                let caption = match pid {
+                let caption_en = match pid {
                     ModernPaletteId::TitaniumNeon => "Official default · crisp steel",
                     ModernPaletteId::OledObsidian => "Deep OLED dark · balanced",
                     ModernPaletteId::MidnightCobalt => "Cool navy slate · high focus",
@@ -2275,6 +2363,7 @@ fn render_custom_widget(
                     ModernPaletteId::VelvetAbyss => "Subtle indigo · twilight dark",
                     ModernPaletteId::HighSepGraphite => "Elevated cards · max contrast",
                 };
+                let caption = crate::l10n::tr_for(loc, caption_en);
                 let sub_y = title_y + tlh + s(4);
                 let sub_el = text.elide_right(caption, (card_w - s(20)).max(s(40)), 11.0, scale, FontRole::UiRegular);
                 surf.draw_text(
@@ -2302,7 +2391,7 @@ fn render_custom_widget(
             y += rows * card_h + (rows - 1).max(0) * card_gap + s(12);
 
             // Prominent pill button opening NFUA Studio to fine-tune individual color slots
-            let btn_lbl = "Customize palette colors in NFUA Studio →";
+            let btn_lbl = crate::l10n::tr_for(loc, "Customize palette colors in NFUA Studio →");
             let (pa, _, plh) = text.line_metrics(13.5, scale, FontRole::UiBold);
             let pill_w = (text.measure_width(btn_lbl, 13.5, scale, FontRole::UiBold) + s(36)).min(w);
             let pill_h = s(36);
@@ -2353,7 +2442,10 @@ fn render_custom_widget(
                     y,
                     w,
                     ph,
-                    "Stored in: ~/.config/nfua/shell/theme.json → modern_palette   ·   Applied by: all running shell daemons switch live",
+                    crate::l10n::tr_for(
+                        loc,
+                        "Stored in: ~/.config/nfua/shell/theme.json → modern_palette   ·   Applied by: all running shell daemons switch live",
+                    ),
                     12.0,
                     pal.dim,
                     scale,
@@ -2367,21 +2459,47 @@ fn render_custom_widget(
             y += s(8);
             let (ha, _, hlh) = text.line_metrics(20.0, scale, FontRole::UiRegular);
             if vis(y, hlh) {
-                surf.draw_text(text, x, y + ha, x + w, "Choose your colour palette", 20.0, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(
+                    text,
+                    x,
+                    y + ha,
+                    x + w,
+                    crate::l10n::tr_for(loc, "Choose your colour palette"),
+                    20.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
             }
             y += hlh + s(4);
-            y = draw_wrapped_dim(surf, text, x, y, w, ph, "Choose the shell accent colour, active window titlebar colour, or taskbar tint.", 13.0, pal.dim, scale);
+            y = draw_wrapped_dim(
+                surf,
+                text,
+                x,
+                y,
+                w,
+                ph,
+                crate::l10n::tr_for(loc, "Choose the shell accent colour, active window titlebar colour, or taskbar tint."),
+                13.0,
+                pal.dim,
+                scale,
+            );
             y += s(6);
 
-            // 3 target selector buttons with 8px left color bar
+            // 3 target selector buttons with 8px left color bar (wraps cleanly if pane is narrow)
             let bh = s(34);
             let mut bx = x;
-            for (tid, lbl, bar_col) in [
+            for (tid, lbl_en, bar_col) in [
                 ("accent", "Accent colour", pal.accent),
                 ("frames", "Window frames", (0x10, 0x10, 0x10)),
                 ("taskbar", "Taskbar", (0x10, 0x10, 0x10)),
             ] {
-                let bw = text.measure_width(lbl, 14.0, scale, FontRole::UiRegular) + s(32);
+                let lbl = crate::l10n::tr_for(loc, lbl_en);
+                let bw = (text.measure_width(lbl, 14.0, scale, FontRole::UiRegular) + s(32)).min(w);
+                if bx > x && bx + bw > x + w {
+                    bx = x;
+                    y += bh + s(6);
+                }
                 let hid = format!("ptarget:{tid}");
                 let active = view.palette_target == tid;
                 if vis(y, bh) {
@@ -2397,7 +2515,7 @@ fn render_custom_widget(
             }
             y += bh + s(8);
 
-            let info_s = format!("Shell accent ({}): controls highlights, links, switches, and Settings icons.", view.accent_hex);
+            let info_s = crate::l10n::format_accent_info(loc, view.accent_hex);
             y = draw_wrapped_dim(surf, text, x, y, w, ph, &info_s, 13.0, pal.dim, scale);
             y += s(6);
 
@@ -2439,10 +2557,13 @@ fn render_custom_widget(
             y += 4 * (sw + gap) + s(8);
 
             // Reset to default button
-            let rbw = s(156);
+            let reset_lbl = crate::l10n::tr_for(loc, "Reset to default");
+            let rbw = (text.measure_width(reset_lbl, 14.0, scale, FontRole::UiRegular) + s(28))
+                .max(s(156))
+                .min(w);
             let rbh = s(32);
             if vis(y, rbh) {
-                draw_flat_btn(surf, text, hits, pal, "accent_reset", "Reset to default", x, y, rbw, rbh, false, view.hover_id, scale);
+                draw_flat_btn(surf, text, hits, pal, "accent_reset", reset_lbl, x, y, rbw, rbh, false, view.hover_id, scale);
             }
             y + rbh + s(12)
         }
@@ -2453,9 +2574,6 @@ fn render_custom_widget(
             let cur_wp = backends::read_dotted(&d_path, "wallpaper.live")
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_else(|| "off".into());
-            let cur_fps = backends::read_dotted(&d_path, "wallpaper.live_fps")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(20);
             let pause_cov = backends::read_dotted(&d_path, "wallpaper.pause_on_covered")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
@@ -2470,7 +2588,8 @@ fn render_custom_widget(
             let mut row1_btns: Vec<(String, &str, i32, i32, i32, bool)> = Vec::new();
             let mut wx = x + s(12);
             let mut wy = y + s(12);
-            for &(id, lbl) in LIVE_WALLPAPER_CHOICES {
+            for &(id, raw_lbl) in LIVE_WALLPAPER_CHOICES {
+                let lbl = crate::l10n::tr_for(loc, raw_lbl);
                 let bw = (text.measure_width(lbl, 13.5, scale, FontRole::UiRegular) + s(26)).min(max_btn_w);
                 if wx > x + s(12) && wx + bw > right_lim {
                     wx = x + s(12);
@@ -2481,27 +2600,12 @@ fn render_custom_widget(
                 wx += bw + s(6);
             }
 
-            let fps_row_y = wy + s(46);
-            let mut ry = fps_row_y;
-            let fps_lbl_w = text.measure_width("Target FPS:", 13.0, scale, FontRole::UiRegular);
-            let mut fx = (x + s(12) + fps_lbl_w + s(10)).max(x + s(96));
+            // Animation speed and frame rate cap are their own Choice rows below this card.
+            let mut ry = wy + s(46);
+            let mut fx = x + s(12);
             let mut row2_btns: Vec<(String, String, i32, i32, i32, bool)> = Vec::new();
-            for fps in [15, 20, 30, 60, 144] {
-                let lbl = format!("{fps} FPS");
-                let bw = (text.measure_width(&lbl, 13.0, scale, FontRole::UiRegular) + s(20))
-                    .max(s(62))
-                    .min(max_btn_w);
-                if fx > x + s(12) && fx + bw > right_lim {
-                    fx = x + s(12);
-                    ry += s(38);
-                }
-                row2_btns.push((format!("livefps:{fps}"), lbl, fx, ry, bw, cur_fps == fps));
-                fx += bw + s(6);
-            }
-
-            fx += s(6);
-            let pause_cov_lbl = if pause_cov { "Pause Covered: On" } else { "Pause Covered: Off" };
-            let pause_bat_lbl = if pause_bat { "Battery Pause: On" } else { "Battery Pause: Off" };
+            let pause_cov_lbl = crate::l10n::tr_for(loc, if pause_cov { "Pause Covered: On" } else { "Pause Covered: Off" });
+            let pause_bat_lbl = crate::l10n::tr_for(loc, if pause_bat { "Battery Pause: On" } else { "Battery Pause: Off" });
             for (hid, lbl, active) in [
                 ("livewp_pause_cov", pause_cov_lbl, pause_cov),
                 ("livewp_pause_bat", pause_bat_lbl, pause_bat),
@@ -2522,18 +2626,6 @@ fn render_custom_widget(
                 for (hid, lbl, bx, by, bw, act) in &row1_btns {
                     draw_flat_btn(surf, text, hits, pal, hid, lbl, *bx, *by, *bw, s(32), *act, view.hover_id, scale);
                 }
-                let (la, _, lh) = text.line_metrics(13.0, scale, FontRole::UiRegular);
-                surf.draw_text(
-                    text,
-                    x + s(12),
-                    fps_row_y + (s(30) - lh) / 2 + la,
-                    x + s(12) + fps_lbl_w + s(8),
-                    "Target FPS:",
-                    13.0,
-                    scale,
-                    FontRole::UiRegular,
-                    pal.dim,
-                );
                 for (hid, lbl, bx, by, bw, act) in &row2_btns {
                     draw_flat_btn(surf, text, hits, pal, hid, lbl, *bx, *by, *bw, s(30), *act, view.hover_id, scale);
                 }
@@ -2547,21 +2639,37 @@ fn render_custom_widget(
                 .unwrap_or_else(|| "classic".into());
             let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
             if vis(y, llh) {
-                surf.draw_text(text, x, y + la, x + w, "Start menu layout", 15.0, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(
+                    text,
+                    x,
+                    y + la,
+                    x + w,
+                    crate::l10n::tr_for(loc, "Start menu layout"),
+                    15.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
             }
             y += llh + s(6);
             let bh = s(32);
-            if vis(y, bh) {
-                draw_flat_btn(surf, text, hits, pal, "start_layout:classic", "Classic 2-column", x, y, s(158), bh, cur == "classic", view.hover_id, scale);
-                draw_flat_btn(surf, text, hits, pal, "start_layout:modern", "Modern grid", x + s(164), y, s(130), bh, cur == "modern", view.hover_id, scale);
+            let lbl1 = crate::l10n::tr_for(loc, "Classic 2-column");
+            let lbl2 = crate::l10n::tr_for(loc, "Modern grid");
+            let bw1 = (text.measure_width(lbl1, 14.0, scale, FontRole::UiRegular) + s(28)).max(s(158)).min(w);
+            let bw2 = (text.measure_width(lbl2, 14.0, scale, FontRole::UiRegular) + s(28)).max(s(130)).min(w);
+            let wrap = bw1 + s(8) + bw2 > w;
+            if vis(y, bh + if wrap { bh + s(6) } else { 0 }) {
+                draw_flat_btn(surf, text, hits, pal, "start_layout:classic", lbl1, x, y, bw1, bh, cur == "classic", view.hover_id, scale);
+                let (x2, y2) = if wrap { (x, y + bh + s(6)) } else { (x + bw1 + s(8), y) };
+                draw_flat_btn(surf, text, hits, pal, "start_layout:modern", lbl2, x2, y2, bw2, bh, cur == "modern", view.hover_id, scale);
             }
-            y += bh + s(6);
-            let summary = if cur == "modern" {
+            y += bh + if wrap { bh + s(6) } else { 0 } + s(6);
+            let summary_en = if cur == "modern" {
                 "Modern pinned app grid with folders and an optional Recent row."
             } else {
                 "Classic two-column layout: pinned & most-used programs on the left, folders & power on the right."
             };
-            y = draw_wrapped_dim(surf, text, x, y, w, ph, summary, 13.0, pal.dim, scale);
+            y = draw_wrapped_dim(surf, text, x, y, w, ph, crate::l10n::tr_for(loc, summary_en), 13.0, pal.dim, scale);
             y + s(8)
         }
 
@@ -2571,24 +2679,35 @@ fn render_custom_widget(
                 .unwrap_or_else(|| "normal".into());
             let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
             if vis(y, llh) {
-                surf.draw_text(text, x, y + la, x + w, "Start menu size", 15.0, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(
+                    text,
+                    x,
+                    y + la,
+                    x + w,
+                    crate::l10n::tr_for(loc, "Start menu size"),
+                    15.0,
+                    scale,
+                    FontRole::UiRegular,
+                    pal.text,
+                );
             }
             y += llh + s(6);
             let bh = s(32);
-            if vis(y, bh) {
-                let mut bx = x;
-                for (id, lbl) in [("compact", "Compact"), ("normal", "Normal"), ("large", "Large")] {
-                    let bw = s(100);
-                    draw_flat_btn(surf, text, hits, pal, &format!("start_size:{id}"), lbl, bx, y, bw, bh, cur == id, view.hover_id, scale);
-                    bx += bw + s(6);
+            let mut bx = x;
+            for (id, lbl_en) in [("compact", "Compact"), ("normal", "Normal"), ("large", "Large")] {
+                let lbl = crate::l10n::tr_for(loc, lbl_en);
+                let bw = (text.measure_width(lbl, 14.0, scale, FontRole::UiRegular) + s(26)).max(s(100)).min(w);
+                if bx > x && bx + bw > x + w {
+                    bx = x;
+                    y += bh + s(6);
                 }
+                if vis(y, bh) {
+                    draw_flat_btn(surf, text, hits, pal, &format!("start_size:{id}"), lbl, bx, y, bw, bh, cur == id, view.hover_id, scale);
+                }
+                bx += bw + s(6);
             }
             y += bh + s(6);
-            let dims = match cur.as_str() {
-                "compact" => "407 × 443 px  ·  rows 28 px  ·  icons 22 px  ·  text 12 px",
-                "large" => "470 × 560 px  ·  rows 38 px  ·  icons 30 px  ·  text 15 px",
-                _ => "407 × 490 px  ·  rows 32 px  ·  icons 24 px  ·  text 13 px",
-            };
+            let dims = crate::l10n::tr_start_size_dims(loc, cur.as_str());
             y = draw_wrapped_dim(surf, text, x, y, w, ph, dims, 13.0, pal.dim, scale);
             y + s(8)
         }
@@ -2596,42 +2715,8 @@ fn render_custom_widget(
         CustomKind::UpdateCard => {
             // Exact 1:1 updatepage.py:UpdateCard + R11 Patch Notes link!
             let glyph_sz = s(44);
-            let (up_to_date, headline, sub, ch_nfua, ch_ubuntu) = if let Some(up) = view.updates {
-                if up.pending_updates == 0 {
-                    (
-                        true,
-                        "You're up to date".to_string(),
-                        format!(
-                            "Last checked: {}   ·   {} packages scanned in {:.1} ms",
-                            up.last_checked, up.installed_packages, up.parse_ms
-                        ),
-                        "NFUA OS (Native Rust Shell) — No updates waiting.".to_string(),
-                        format!("{} — No updates waiting.", up.os_channel),
-                    )
-                } else {
-                    (
-                        false,
-                        "Updates available".to_string(),
-                        format!(
-                            "{} update{} waiting.   Last checked: {}   ({:.1} ms)",
-                            up.pending_updates,
-                            if up.pending_updates == 1 { "" } else { "s" },
-                            up.last_checked,
-                            up.parse_ms
-                        ),
-                        "NFUA OS — Ready".to_string(),
-                        format!("{} — {} package update(s) waiting", up.os_channel, up.pending_updates),
-                    )
-                }
-            } else {
-                (
-                    false,
-                    "Reading the update state…".into(),
-                    "Scanning /var/lib/dpkg/status asynchronously…".into(),
-                    String::new(),
-                    String::new(),
-                )
-            };
+            let (up_to_date, headline, sub, ch_nfua, ch_ubuntu) =
+                crate::l10n::format_update_card(loc, view.updates);
 
             if vis(y, s(56)) {
                 let gcol = if view.updates.is_none() {
@@ -2653,13 +2738,20 @@ fn render_custom_widget(
 
             // Check for updates (+ Install now when pending > 0)
             let bh = s(32);
-            if vis(y, bh) {
-                draw_flat_btn(surf, text, hits, pal, "update:check", "Check for updates", x, y, s(168), bh, false, view.hover_id, scale);
-                if view.updates.is_some_and(|u| u.pending_updates > 0) {
-                    draw_flat_btn(surf, text, hits, pal, "update:install", "Install now", x + s(176), y, s(120), bh, true, view.hover_id, scale);
+            let check_lbl = crate::l10n::tr_for(loc, "Check for updates");
+            let check_w = (text.measure_width(check_lbl, 14.0, scale, FontRole::UiRegular) + s(28)).max(s(168)).min(w);
+            let inst_lbl = crate::l10n::tr_for(loc, "Install now");
+            let inst_w = (text.measure_width(inst_lbl, 14.0, scale, FontRole::UiRegular) + s(28)).max(s(120)).min(w);
+            let has_pending = view.updates.is_some_and(|u| u.pending_updates > 0);
+            let wrap_inst = has_pending && check_w + s(8) + inst_w > w;
+            if vis(y, bh + if wrap_inst { bh + s(6) } else { 0 }) {
+                draw_flat_btn(surf, text, hits, pal, "update:check", check_lbl, x, y, check_w, bh, false, view.hover_id, scale);
+                if has_pending {
+                    let (ix, iy) = if wrap_inst { (x, y + bh + s(6)) } else { (x + check_w + s(8), y) };
+                    draw_flat_btn(surf, text, hits, pal, "update:install", inst_lbl, ix, iy, inst_w, bh, true, view.hover_id, scale);
                 }
             }
-            y += bh + s(16);
+            y += bh + if wrap_inst { bh + s(6) } else { 0 } + s(16);
 
             // Featured clickable Patch Notes card (sharp 90° 3x3 NFUA emblem + accent CTA)
             {
@@ -2689,7 +2781,7 @@ fn render_custom_widget(
                     surf.draw_nfua_logo_3x3(logo_x, logo_y, logo_sz);
 
                     // Right CTA pill button
-                    let cta_lbl = "Read notes  \u{2192}";
+                    let cta_lbl = crate::l10n::tr_for(loc, "Read notes  \u{2192}");
                     let cta_tw = text.measure_width(cta_lbl, 13.5, scale, FontRole::UiBold);
                     let cta_w = cta_tw + s(24);
                     let cta_h = s(34);
@@ -2726,8 +2818,22 @@ fn render_custom_widget(
                     let (sa, _, slh) = text.line_metrics(12.5, scale, FontRole::UiRegular);
                     let block_h = tlh + s(4) + slh;
                     let ty = y + (card_h - block_h) / 2;
-                    surf.draw_text(text, tx, ty + ta, tmax, "What's New in NFUA OS \u{2014} Patch Notes", 15.0, scale, FontRole::UiBold, pal.text);
-                    surf.draw_text(text, tx, ty + tlh + s(4) + sa, tmax, "Release highlights, speedups & changelog \u{00B7} nfuaos.org/patches", 12.5, scale, FontRole::UiRegular, pal.dim);
+                    let pn_title = text.elide_right(
+                        crate::l10n::tr_for(loc, "What's New in NFUA OS \u{2014} Patch Notes"),
+                        tmax - tx,
+                        15.0,
+                        scale,
+                        FontRole::UiBold,
+                    );
+                    let pn_sub = text.elide_right(
+                        crate::l10n::tr_for(loc, "Release highlights, speedups & changelog \u{00B7} nfuaos.org/patches"),
+                        tmax - tx,
+                        12.5,
+                        scale,
+                        FontRole::UiRegular,
+                    );
+                    surf.draw_text(text, tx, ty + ta, tmax, &pn_title, 15.0, scale, FontRole::UiBold, pal.text);
+                    surf.draw_text(text, tx, ty + tlh + s(4) + sa, tmax, &pn_sub, 12.5, scale, FontRole::UiRegular, pal.dim);
 
                     hits.push(HitRect {
                         id: "update:patch_notes".into(),
@@ -2745,14 +2851,14 @@ fn render_custom_widget(
             if !ch_nfua.is_empty() {
                 let (cha, _, chlh) = text.line_metrics(16.0, scale, FontRole::UiBold);
                 if vis(y, chlh) {
-                    surf.draw_text(text, x, y + cha, x + w, "NFUA OS", 16.0, scale, FontRole::UiBold, pal.text);
+                    surf.draw_text(text, x, y + cha, x + w, crate::l10n::tr_for(loc, "NFUA OS"), 16.0, scale, FontRole::UiBold, pal.text);
                 }
                 y += chlh + s(2);
                 y = draw_wrapped_dim(surf, text, x, y, w, ph, &ch_nfua, 13.5, pal.dim, scale);
                 y += s(6);
 
                 if vis(y, chlh) {
-                    surf.draw_text(text, x, y + cha, x + w, "Ubuntu", 16.0, scale, FontRole::UiBold, pal.text);
+                    surf.draw_text(text, x, y + cha, x + w, crate::l10n::tr_for(loc, "Ubuntu"), 16.0, scale, FontRole::UiBold, pal.text);
                 }
                 y += chlh + s(2);
                 y = draw_wrapped_dim(surf, text, x, y, w, ph, &ch_ubuntu, 13.5, pal.dim, scale);
@@ -2766,11 +2872,12 @@ fn render_custom_widget(
 
             // Secondary update action links
             let (la, _, llh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
-            for (hid, lbl) in [
+            for (hid, lbl_en) in [
                 ("update:toggle_history", "View update history"),
                 ("update:clean", "Remove old updates"),
                 ("update:open_app", "Open App Installer"),
             ] {
+                let lbl = crate::l10n::tr_for(loc, lbl_en);
                 let hov = view.hover_id == Some(hid);
                 let lw = text.measure_width(lbl, 14.5, scale, FontRole::UiRegular);
                 if vis(y, llh + s(4)) {
@@ -2785,10 +2892,21 @@ fn render_custom_widget(
                 y += s(6);
                 if let Some(up) = view.updates {
                     if up.history.is_empty() {
-                        y = draw_wrapped_dim(surf, text, x + s(12), y, w - s(12), ph, "No recent apt history entries.", 13.0, pal.dim, scale);
+                        y = draw_wrapped_dim(
+                            surf,
+                            text,
+                            x + s(12),
+                            y,
+                            w - s(12),
+                            ph,
+                            crate::l10n::tr_for(loc, "No recent apt history entries."),
+                            13.0,
+                            pal.dim,
+                            scale,
+                        );
                     } else {
                         for h in up.history.iter().take(6) {
-                            let line = format!("{}  ·  {} ({})", h.date, h.action, h.summary);
+                            let line = crate::l10n::format_update_history_line(loc, h);
                             y = draw_wrapped_dim(surf, text, x + s(12), y, w - s(12), ph, &line, 12.5, pal.dim, scale);
                         }
                     }
@@ -2807,14 +2925,24 @@ fn render_custom_widget(
                 let mut ry = y + s(12);
                 let (la, _, llh) = text.line_metrics(14.0, scale, FontRole::UiRegular);
                 let (da, _, _) = text.line_metrics(13.0, scale, FontRole::UiRegular);
-                for (slug, title, _url, desc) in COMMUNITY_LINKS {
+                let max_title_w = COMMUNITY_LINKS
+                    .iter()
+                    .map(|(_, t, _, _)| text.measure_width(crate::l10n::tr_for(loc, t), 14.0, scale, FontRole::UiRegular))
+                    .max()
+                    .unwrap_or(s(120));
+                let title_col_w = (max_title_w + s(24)).max(s(144)).min((w / 2).max(s(144)));
+                let desc_x = x + s(16) + title_col_w;
+                for (slug, title_en, _url, desc_en) in COMMUNITY_LINKS {
+                    let title = crate::l10n::tr_for(loc, title_en);
+                    let desc = crate::l10n::tr_for(loc, desc_en);
                     let hid = format!("community:{slug}");
                     let hov = view.hover_id == Some(hid.as_str());
                     let lw = text.measure_width(title, 14.0, scale, FontRole::UiRegular);
-                    surf.draw_text(text, x + s(16), ry + (row_h - llh) / 2 + la, x + s(160), title, 14.0, scale, FontRole::UiRegular, if hov { pal.dim } else { pal.link });
-                    let el = text.elide_right(desc, w - s(170), 13.0, scale, FontRole::UiRegular);
-                    surf.draw_text(text, x + s(156), ry + (row_h - llh) / 2 + da, x + w - s(14), &el, 13.0, scale, FontRole::UiRegular, pal.dim);
-                    hits.push(HitRect { id: hid, x: x + s(16), y: ry, w: lw + s(12), h: row_h, cursor: CursorKind::Pointer });
+                    let title_el = text.elide_right(title, title_col_w - s(8), 14.0, scale, FontRole::UiRegular);
+                    surf.draw_text(text, x + s(16), ry + (row_h - llh) / 2 + la, desc_x - s(6), &title_el, 14.0, scale, FontRole::UiRegular, if hov { pal.dim } else { pal.link });
+                    let el = text.elide_right(desc, (x + w - s(14) - desc_x).max(s(60)), 13.0, scale, FontRole::UiRegular);
+                    surf.draw_text(text, desc_x, ry + (row_h - llh) / 2 + da, x + w - s(14), &el, 13.0, scale, FontRole::UiRegular, pal.dim);
+                    hits.push(HitRect { id: hid, x: x + s(16), y: ry, w: lw.min(title_col_w) + s(12), h: row_h, cursor: CursorKind::Pointer });
                     ry += row_h;
                 }
             }
@@ -2823,7 +2951,8 @@ fn render_custom_widget(
 
         CustomKind::DisplayInfo => {
             let modern = view.ui_style == theme::UiStyle::Modern;
-            let mtok = ModernTokens::for_palette(view.modern_palette, view.apps_light, view.accent_hex);
+            let mut mtok = ModernTokens::for_palette(view.modern_palette, view.apps_light, view.accent_hex);
+            mtok.apply_overrides(&nfua_common_rs::modern_ui::current_custom_colors());
             let card_bg = if modern { mtok.card } else { pal.card };
             let card_bdr = if modern { mtok.border } else { pal.popup_border };
             let txt_col = theme::ensure_visible_on_bg(if modern { mtok.text } else { pal.text }, card_bg, 4.5);
@@ -2838,25 +2967,32 @@ fn render_custom_widget(
                         o.output.clone()
                     };
                     if let Some(ref c) = o.current {
-                        summary_lines.push(format!(
-                            "{mon} — {} × {} @ {}",
+                        summary_lines.push(crate::l10n::format_display_mode_line(
+                            loc,
+                            &mon,
                             c.w,
                             c.h,
-                            adv_display::format_rate(c.rate)
+                            &adv_display::format_rate(c.rate),
                         ));
                     } else {
-                        summary_lines.push(format!("{mon} — no active mode"));
+                        summary_lines.push(crate::l10n::format_display_no_mode(loc, &mon));
                     }
                     if !info.link.badge.is_empty() {
-                        summary_lines.push(format!("Link: {} · {}", info.link.badge, info.link.summary));
+                        summary_lines.push(crate::l10n::format_display_link_line(
+                            loc,
+                            &info.link.badge,
+                            &info.link.summary,
+                        ));
                     }
                 }
             }
             if summary_lines.is_empty() {
                 if view.randr_displays.is_empty() {
-                    summary_lines.push("Reading connected displays…".into());
+                    summary_lines.push(crate::l10n::tr_for(loc, "Reading connected displays…").into());
                 } else {
-                    summary_lines.extend(view.randr_displays.iter().cloned());
+                    for d in view.randr_displays {
+                        summary_lines.push(crate::l10n::tr_dyn_for(loc, d).into_owned());
+                    }
                 }
             }
             let rows = summary_lines.len().max(1) as i32;
@@ -2905,11 +3041,15 @@ fn render_custom_widget(
                 if vis(y, dh) {
                     surf.fill_rect(x, y, w, dh, pal.card);
                     surf.stroke_rect(x, y, w, dh, 1, pal.popup_border);
-                    let line = format!(
-                        "{} ({}) — {:.1} GB free of {:.1} GB",
-                        drv.label, drv.fstype, drv.free_gb, drv.total_gb
+                    let line = crate::l10n::format_drive_line(
+                        loc,
+                        &drv.label,
+                        &drv.fstype,
+                        drv.free_gb,
+                        drv.total_gb,
                     );
-                    surf.draw_text(text, x + s(14), y + s(8) + a, x + w - s(14), &line, 13.5, scale, FontRole::UiRegular, pal.text);
+                    let el = text.elide_right(&line, w - s(28), 13.5, scale, FontRole::UiRegular);
+                    surf.draw_text(text, x + s(14), y + s(8) + a, x + w - s(14), &el, 13.5, scale, FontRole::UiRegular, pal.text);
                     let bw = w - s(28);
                     surf.fill_rect(x + s(14), y + s(34), bw, s(8), pal.bar_bg);
                     let fw = ((bw as f32) * drv.used_frac).round() as i32;
@@ -2932,14 +3072,14 @@ fn render_custom_widget(
                 (
                     FontRoleKey::Ui,
                     "font_ui",
-                    "System UI font",
+                    crate::l10n::tr_for(loc, "System UI font"),
                     "The quick brown fox jumps over the lazy dog. Швидка бура лисиця. 0123456789",
                     FontRole::UiRegular,
                 ),
                 (
                     FontRoleKey::Mono,
                     "font_mono",
-                    "Monospace font",
+                    crate::l10n::tr_for(loc, "Monospace font"),
                     "fn main() { let x = 0O1lI; } // Привіт, ґ є і ї {}[]()",
                     FontRole::Mono,
                 ),
@@ -2953,9 +3093,12 @@ fn render_custom_widget(
                 }
                 y += llh + s(6);
                 let label = if loading && cur.is_none() {
-                    format!("{} — loading fonts…", be::FONT_AUTO_LABEL)
+                    crate::l10n::tr_font_loading(loc)
                 } else {
-                    be::font_picker_label(installed, role, cur.as_deref())
+                    crate::l10n::tr_font_picker_label(
+                        loc,
+                        &be::font_picker_label(installed, role, cur.as_deref()),
+                    )
                 };
                 let ch = s(32);
                 let hid = format!("choice:{key}");
@@ -2967,7 +3110,7 @@ fn render_custom_widget(
                 if role == FontRoleKey::Mono && !loading && installed.is_empty() {
                     y = draw_wrapped_dim(
                         surf, text, x, y, w, ph,
-                        "No monospace fonts were found; Automatic uses the system's monospace alias.",
+                        crate::l10n::tr_for(loc, "No monospace fonts were found; Automatic uses the system's monospace alias."),
                         12.5, pal.dim, scale,
                     );
                     y += s(4);
@@ -2987,15 +3130,16 @@ fn render_custom_widget(
                 }
                 y += card_h + s(14);
             }
-            let bw = s(160);
+            let reset_lbl = crate::l10n::tr_for(loc, "Reset to default");
+            let bw = (text.measure_width(reset_lbl, 14.0, scale, FontRole::UiRegular) + s(28)).max(s(160)).min(w);
             let bh = s(32);
             if vis(y, bh) {
-                draw_flat_btn(surf, text, hits, pal, "live:font_roles_reset", "Reset to default", x, y, bw, bh, false, view.hover_id, scale);
+                draw_flat_btn(surf, text, hits, pal, "live:font_roles_reset", reset_lbl, x, y, bw, bh, false, view.hover_id, scale);
             }
             y += bh + s(8);
             y = draw_wrapped_dim(
                 surf, text, x, y, w, ph,
-                "Saved shell-wide; the taskbar, menus, NFUA apps and GTK / Qt apps follow it. Some apps pick it up at their next start.",
+                crate::l10n::tr_for(loc, "Saved shell-wide; the taskbar, menus, NFUA apps and GTK / Qt apps follow it. Some apps pick it up at their next start."),
                 13.0, pal.dim, scale,
             );
             y + s(14)
@@ -3005,37 +3149,39 @@ fn render_custom_widget(
             let on = backends::read_font_smoothing();
             let (la, _, llh) = text.line_metrics(15.0, scale, FontRole::UiRegular);
             if vis(y, llh) {
-                surf.draw_text(text, x, y + la, x + w, "Smooth edges of screen fonts", 15.0, scale, FontRole::UiRegular, pal.text);
+                surf.draw_text(text, x, y + la, x + w, crate::l10n::tr_for(loc, "Smooth edges of screen fonts"), 15.0, scale, FontRole::UiRegular, pal.text);
             }
             y += llh + s(6);
             let sw_w = s(44);
             let sw_h = s(20);
+            let state_lbl = crate::l10n::on_off(loc, on);
+            let state_w = text.measure_width(state_lbl, 14.5, scale, FontRole::UiRegular);
             if vis(y, sw_h + s(4)) {
                 draw_toggle_switch(surf, x, y, scale, on, true, pal.accent, pal.text, pal.light);
                 let (sa, _, slh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
-                surf.draw_text(text, x + sw_w + s(12), y + (sw_h - slh) / 2 + sa, x + w, if on { "On" } else { "Off" }, 14.5, scale, FontRole::UiRegular, pal.text);
-                hits.push(HitRect { id: "font_smoothing_toggle".into(), x, y: y - s(2), w: sw_w + s(48), h: sw_h + s(4), cursor: CursorKind::Pointer });
+                surf.draw_text(text, x + sw_w + s(12), y + (sw_h - slh) / 2 + sa, x + w, state_lbl, 14.5, scale, FontRole::UiRegular, pal.text);
+                hits.push(HitRect { id: "font_smoothing_toggle".into(), x, y: y - s(2), w: sw_w + s(18) + state_w, h: sw_h + s(4), cursor: CursorKind::Pointer });
             }
             y += sw_h + s(8);
             y = draw_wrapped_dim(
                 surf, text, x, y, w, ph,
-                "Off: hard pixels, every letter in whole screen pixels (this desktop's look). On: grey-scale smoothing.",
+                crate::l10n::tr_for(loc, "Off: hard pixels, every letter in whole screen pixels (this desktop's look). On: grey-scale smoothing."),
                 13.0, pal.dim, scale,
             );
-            let prefix = if view.show_font_details { "▾  Details" } else { "▸  Details" };
+            let prefix = crate::l10n::tr_for(loc, if view.show_font_details { "▾  Details" } else { "▸  Details" });
             let (ea, _, elh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
+            let pw_det = (text.measure_width(prefix, 14.5, scale, FontRole::UiRegular) + s(16)).max(s(120)).min(w);
             if vis(y + s(6), elh + s(6)) {
                 surf.draw_text(text, x, y + s(6) + ea, x + w, prefix, 14.5, scale, FontRole::UiRegular, pal.text);
-                hits.push(HitRect { id: "font_details_toggle".into(), x, y: y + s(6), w: s(120), h: elh + s(6), cursor: CursorKind::Pointer });
+                hits.push(HitRect { id: "font_details_toggle".into(), x, y: y + s(6), w: pw_det, h: elh + s(6), cursor: CursorKind::Pointer });
             }
             y += elh + s(12);
             if view.show_font_details {
-                let state_s = if on { "Smooth" } else { "Hard pixels" };
                 for l in [
-                    format!("Shell-wide setting (~/.config/nfua/shell/fonts.json): {state_s}"),
-                    "fontconfig (~/.config/fontconfig/fonts.conf): synced via nfua-fonts".into(),
-                    "Font families (~/.config/nfua/shell/font-roles.json): \"ui\" and \"mono\"; empty = Automatic".into(),
-                    "Xfce xsettings: GTK live · Xft X resources: Qt next start".into(),
+                    crate::l10n::format_font_smoothing_state_line(loc, on),
+                    crate::l10n::tr_for(loc, "fontconfig (~/.config/fontconfig/fonts.conf): synced natively by NFUA OS").into(),
+                    crate::l10n::tr_for(loc, "Font families (~/.config/nfua/shell/font-roles.json): \"ui\" and \"mono\"; empty = Automatic").into(),
+                    crate::l10n::tr_for(loc, "Xfce xsettings: GTK live · Xft X resources: Qt next start").into(),
                 ] {
                     y = draw_wrapped_dim(surf, text, x + s(18), y, w - s(18), ph, &l, 12.5, pal.dim, scale);
                 }
@@ -3045,7 +3191,7 @@ fn render_custom_widget(
 
         CustomKind::InstalledApps => {
             if let Some((total, list)) = view.apps_cache {
-                let hdr = format!("{total} installed packages (dpkg)");
+                let hdr = crate::l10n::format_installed_apps_hdr(loc, *total);
                 y = draw_wrapped_dim(surf, text, x, y, w, ph, &hdr, 14.0, pal.dim, scale);
                 y += s(4);
                 let (a, _, _) = text.line_metrics(13.0, scale, FontRole::UiRegular);
@@ -3060,13 +3206,24 @@ fn render_custom_widget(
                     y += rh + s(3);
                 }
             } else {
-                y = draw_wrapped_dim(surf, text, x, y, w, ph, "Scanning /var/lib/dpkg/status asynchronously…", 13.5, pal.dim, scale);
+                y = draw_wrapped_dim(
+                    surf,
+                    text,
+                    x,
+                    y,
+                    w,
+                    ph,
+                    crate::l10n::tr_for(loc, "Scanning /var/lib/dpkg/status asynchronously…"),
+                    13.5,
+                    pal.dim,
+                    scale,
+                );
             }
             y + s(8)
         }
 
         other => crate::render_live::render_live_custom(
-            surf, text, hits, sliders, pal, view, other, x, y, w, ph, scale,
+            surf, text, hits, sliders, lang_sb, pal, view, other, x, y, w, ph, scale,
         ),
     }
 }
@@ -3086,6 +3243,7 @@ fn render_classic_system(
     let pw = surf.width() as i32;
     let ph = surf.height() as i32;
     let light = view.apps_light;
+    let loc = crate::l10n::view_locale(view.active_locale);
 
     let c_page = if light { (0xff, 0xff, 0xff) } else { (0x20, 0x20, 0x20) };
     let pane = if light { (0xff, 0xff, 0xff) } else { (0x19, 0x19, 0x19) };
@@ -3146,7 +3304,11 @@ fn render_classic_system(
     surf.fill_rect(srch_x, srch_y, srch_w, srch_h, pane);
     surf.stroke_rect(srch_x, srch_y, srch_w, srch_h, 1, if view.search_focused { accent } else { border });
     let (sa, _, slh) = text.line_metrics(12.0, scale, FontRole::UiRegular);
-    let s_shown = if view.search_text.is_empty() { "Search Control Panel" } else { view.search_text };
+    let s_shown = if view.search_text.is_empty() {
+        crate::l10n::tr_for(loc, "Search Control Panel")
+    } else {
+        view.search_text
+    };
     surf.draw_text(
         text,
         srch_x + s(7),
@@ -3170,11 +3332,12 @@ fn render_classic_system(
     let mut cx = addr_x + s(26);
     let addr_right_lim = addr_x + addr_w - s(44);
     let crumb_ty = srch_y + (srch_h - slh) / 2 + sa;
-    for (crumb, hit_id) in [
+    for (crumb_en, hit_id) in [
         ("Control Panel", Some("classic:home")),
         ("System and Security", Some("cat:system")),
         ("System", None),
     ] {
+        let crumb = crate::l10n::tr_for(loc, crumb_en);
         draw_chevron_right(surf, cx + s(5), srch_y + srch_h / 2, s(8), dim);
         cx += s(14);
         let cw = text.measure_width(crumb, 12.0, scale, FontRole::UiRegular);
@@ -3211,7 +3374,8 @@ fn render_classic_system(
                 });
             }
         } else {
-            surf.draw_text(text, cx, crumb_ty, addr_right_lim, crumb, 12.0, scale, FontRole::UiRegular, fg);
+            let el = text.elide_right(crumb, (addr_right_lim - cx).max(s(24)), 12.0, scale, FontRole::UiRegular);
+            surf.draw_text(text, cx, crumb_ty, addr_right_lim, &el, 12.0, scale, FontRole::UiRegular, fg);
         }
         cx += cw + s(4);
     }
@@ -3254,14 +3418,14 @@ fn render_classic_system(
         });
     };
 
-    draw_cp_link(surf, text, assets, &mut hits, "classic:home", "Control Panel Home", s(16), sy, sb_w - s(8), false);
+    draw_cp_link(surf, text, assets, &mut hits, "classic:home", crate::l10n::tr_for(loc, "Control Panel Home"), s(16), sy, sb_w - s(8), false);
     sy += llh + s(17);
 
     for (id, lbl) in [
-        ("classic:device", "Device Manager"),
-        ("classic:remote", "Remote settings"),
-        ("classic:protection", "System protection"),
-        ("classic:advanced", "Advanced system settings"),
+        ("classic:device", crate::l10n::tr_for(loc, "Device Manager")),
+        ("classic:remote", crate::l10n::tr_for(loc, "Remote settings")),
+        ("classic:protection", crate::l10n::tr_for(loc, "System protection")),
+        ("classic:advanced", crate::l10n::tr_for(loc, "Advanced system settings")),
     ] {
         draw_cp_link(surf, text, assets, &mut hits, id, lbl, s(16), sy, sb_w - s(8), true);
         sy += llh + s(10);
@@ -3269,12 +3433,12 @@ fn render_classic_system(
 
     // Bottom "See also"
     let mut by = ph - s(104);
-    surf.draw_text(text, s(16), by + la, sb_w - s(8), "See also", 12.0, scale, FontRole::UiRegular, dim);
+    surf.draw_text(text, s(16), by + la, sb_w - s(8), crate::l10n::tr_for(loc, "See also"), 12.0, scale, FontRole::UiRegular, dim);
     by += llh + s(8);
     for (id, lbl) in [
-        ("classic:security", "Security and Maintenance"),
-        ("classic:perfinfo", "Performance Information and Tools"),
-        ("classic:syscheck", "System Check"),
+        ("classic:security", crate::l10n::tr_for(loc, "Security and Maintenance")),
+        ("classic:perfinfo", crate::l10n::tr_for(loc, "Performance Information and Tools")),
+        ("classic:syscheck", crate::l10n::tr_for(loc, "System Check")),
     ] {
         draw_cp_link(surf, text, assets, &mut hits, id, lbl, s(16), by, sb_w - s(6), false);
         by += llh + s(8);
@@ -3286,7 +3450,17 @@ fn render_classic_system(
     let mut y = bar_h + s(15);
 
     let (ta, _, tlh) = text.line_metrics(16.0, scale, FontRole::UiRegular);
-    surf.draw_text(text, mx, y + ta, mx + mw, "View basic information about your computer", 16.0, scale, FontRole::UiRegular, fg);
+    surf.draw_text(
+        text,
+        mx,
+        y + ta,
+        mx + mw,
+        crate::l10n::tr_for(loc, "View basic information about your computer"),
+        16.0,
+        scale,
+        FontRole::UiRegular,
+        fg,
+    );
     y += tlh + s(14);
 
     let draw_section = |surf: &mut ShmSurface, text: &mut TextEngine, title: &str, yy: i32| -> i32 {
@@ -3300,10 +3474,10 @@ fn render_classic_system(
     };
 
     // Section 1: NFUA OS edition + STRICT 90° SHARP 3x3 NFUA LOGO (54px) + "NFUA OS" (38px)!
-    y = draw_section(surf, text, "NFUA OS edition", y);
+    y = draw_section(surf, text, crate::l10n::tr_for(loc, "NFUA OS edition"), y);
     let ed_y = y;
     surf.draw_text(text, mx + s(16), ed_y + la, mx + mw - s(270), &view.hw.edition, 12.0, scale, FontRole::UiRegular, fg);
-    let based = format!("Based on {}", view.hw.real_system);
+    let based = crate::l10n::format_based_on(loc, &view.hw.real_system);
     surf.draw_text(text, mx + s(16), ed_y + llh + s(7) + la, mx + mw - s(270), &based, 12.0, scale, FontRole::UiRegular, dim);
 
     // Right brand lockup: 54px strict 90° sharp 3x3 NFUA cyan+gold emblem + "NFUA OS" wordmark
@@ -3317,7 +3491,7 @@ fn render_classic_system(
         lx + logo_box + s(14),
         ed_y - s(2) + (logo_box - wlh) / 2 + wa,
         mx + mw,
-        "NFUA OS",
+        crate::l10n::tr_for(loc, "NFUA OS"),
         36.0,
         scale,
         FontRole::UiRegular,
@@ -3326,22 +3500,43 @@ fn render_classic_system(
     y = ed_y + s(58) + s(12);
 
     // Section 2: System + Iconic NFUA Performance Index ELO Card!
-    y = draw_section(surf, text, "System", y);
+    y = draw_section(surf, text, crate::l10n::tr_for(loc, "System"), y);
     let sys_top = y;
     let card_w = s(316).min((mw - s(360)).max(s(264)));
     let card_x = mx + mw - card_w;
     let lbl_x = mx + s(16);
-    let val_x = lbl_x + s(176);
+    let max_lbl_w = [
+        "Rating:",
+        "Processor:",
+        "Installed memory (RAM):",
+        "Graphics:",
+        "System type:",
+        "Pen and Touch:",
+        "Computer name:",
+        "Full computer name:",
+        "Computer description:",
+        "Workgroup:",
+        "Machine ID:",
+        "Installed on:",
+    ]
+    .iter()
+    .map(|l| text.measure_width(crate::l10n::tr_for(loc, l), 12.0, scale, FontRole::UiRegular))
+    .max()
+    .unwrap_or(s(160));
+    let val_x = lbl_x + (max_lbl_w + s(12)).max(s(176)).min((card_x - lbl_x - s(190)).max(s(176)));
     let val_max = card_x - s(12);
 
     // Rating row: "Rating:" | "NFUA Performance Index" link + tinted rounded pill badge!
-    surf.draw_text(text, lbl_x, y + la, val_x - s(8), "Rating:", 12.0, scale, FontRole::UiRegular, fg);
-    draw_cp_link(surf, text, assets, &mut hits, "classic:perfinfo", "NFUA Performance Index", val_x, y, val_max, false);
-    let rlink_w = text.measure_width("NFUA Performance Index", 12.0, scale, FontRole::UiRegular);
+    let rating_lbl = text.elide_right(crate::l10n::tr_for(loc, "Rating:"), val_x - lbl_x - s(8), 12.0, scale, FontRole::UiRegular);
+    let perf_lbl = crate::l10n::tr_for(loc, "NFUA Performance Index");
+    surf.draw_text(text, lbl_x, y + la, val_x - s(8), &rating_lbl, 12.0, scale, FontRole::UiRegular, fg);
+    draw_cp_link(surf, text, assets, &mut hits, "classic:perfinfo", perf_lbl, val_x, y, val_max, false);
+    let rlink_w = text.measure_width(perf_lbl, 12.0, scale, FontRole::UiRegular);
     let badge_x = val_x + rlink_w + s(8);
     if view.bench.rated {
         let score_val = if view.bench.is_v3 { view.bench.elo } else { view.bench.points };
-        let badge_txt = format!("{} · {}", sysdata::format_thousands(score_val), view.bench.tier.name);
+        let tier_name = crate::l10n::tr_bench_tier_name(loc, view.bench.tier.id, view.bench.tier.name);
+        let badge_txt = format!("{} · {}", sysdata::format_thousands(score_val), tier_name);
         let bw = (text.measure_width(&badge_txt, 12.0, scale, FontRole::UiBold) + s(18)).min((val_max - badge_x).max(s(60)));
         let bh = s(20);
         let tc = view.bench.tier.color;
@@ -3352,20 +3547,28 @@ fn render_classic_system(
         stroke_round_rect(surf, badge_x, y - s(2), bw, bh, s(4) as f32, 1.0, bdr);
         let (ba, _, blh) = text.line_metrics(11.5, scale, FontRole::UiBold);
         surf.draw_text(text, badge_x + s(8), y - s(2) + (bh - blh) / 2 + ba, badge_x + bw - s(4), &badge_txt, 11.5, scale, FontRole::UiBold, ink);
-    } else {
-        surf.draw_text(text, badge_x, y + la, val_max, "System rating is not available", 12.0, scale, FontRole::UiRegular, dim);
+    } else if badge_x < val_max - s(24) {
+        let unavail = text.elide_right(
+            crate::l10n::tr_for(loc, "System rating is not available"),
+            val_max - badge_x,
+            12.0,
+            scale,
+            FontRole::UiRegular,
+        );
+        surf.draw_text(text, badge_x, y + la, val_max, &unavail, 12.0, scale, FontRole::UiRegular, dim);
     }
     y += llh + s(9);
 
     let sys_rows = [
-        ("Processor:", view.hw.processor_line()),
-        ("Installed memory (RAM):", view.hw.memory_line()),
-        ("Graphics:", view.hw.gpu_name.clone()),
-        ("System type:", view.hw.arch.clone()),
-        ("Pen and Touch:", view.hw.pen_touch.clone()),
+        (crate::l10n::tr_for(loc, "Processor:"), crate::l10n::tr_hw_processor(loc, view.hw)),
+        (crate::l10n::tr_for(loc, "Installed memory (RAM):"), crate::l10n::tr_hw_memory(loc, view.hw)),
+        (crate::l10n::tr_for(loc, "Graphics:"), view.hw.gpu_name.clone()),
+        (crate::l10n::tr_for(loc, "System type:"), crate::l10n::tr_hw_arch(loc, &view.hw.arch).into_owned()),
+        (crate::l10n::tr_for(loc, "Pen and Touch:"), crate::l10n::tr_hw_pen_touch(loc, &view.hw.pen_touch).into_owned()),
     ];
     for (k, v) in sys_rows {
-        surf.draw_text(text, lbl_x, y + la, val_x - s(8), k, 12.0, scale, FontRole::UiRegular, fg);
+        let kel = text.elide_right(k, val_x - lbl_x - s(8), 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, lbl_x, y + la, val_x - s(8), &kel, 12.0, scale, FontRole::UiRegular, fg);
         let vel = text.elide_right(&v, (val_max - val_x).max(s(80)), 12.0, scale, FontRole::UiRegular);
         surf.draw_text(text, val_x, y + la, val_max, &vel, 12.0, scale, FontRole::UiRegular, fg);
         y += llh + s(9);
@@ -3379,6 +3582,7 @@ fn render_classic_system(
         assets,
         &mut hits,
         view.bench,
+        loc,
         card_x,
         sys_top - s(2),
         card_w,
@@ -3393,35 +3597,46 @@ fn render_classic_system(
     y = y.max(sys_top + card_h + s(6)) + s(10);
 
     // Section 3: Computer name, domain, and workgroup settings
-    y = draw_section(surf, text, "Computer name, domain, and workgroup settings", y);
+    y = draw_section(surf, text, crate::l10n::tr_for(loc, "Computer name, domain, and workgroup settings"), y);
     let cn_top = y;
-    for (k, v) in [
+    let chg_lbl = crate::l10n::tr_for(loc, "Change settings");
+    let chg_w = text.measure_width(chg_lbl, 12.0, scale, FontRole::UiRegular) + s(28);
+    for (k_en, v) in [
         ("Computer name:", view.hw.hostname.as_str()),
         ("Full computer name:", view.hw.hostname.as_str()),
         ("Computer description:", view.hw.description.as_str()),
         ("Workgroup:", view.hw.workgroup.as_str()),
     ] {
-        surf.draw_text(text, lbl_x, y + la, val_x - s(8), k, 12.0, scale, FontRole::UiRegular, fg);
-        surf.draw_text(text, val_x, y + la, mx + mw - s(140), v, 12.0, scale, FontRole::UiRegular, fg);
+        let kel = text.elide_right(crate::l10n::tr_for(loc, k_en), val_x - lbl_x - s(8), 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, lbl_x, y + la, val_x - s(8), &kel, 12.0, scale, FontRole::UiRegular, fg);
+        let vel = text.elide_right(v, (mx + mw - chg_w - s(16) - val_x).max(s(80)), 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, val_x, y + la, mx + mw - chg_w - s(12), &vel, 12.0, scale, FontRole::UiRegular, fg);
         y += llh + s(8);
     }
-    let chg_w = text.measure_width("Change settings", 12.0, scale, FontRole::UiRegular) + s(24);
-    draw_cp_link(surf, text, assets, &mut hits, "classic:change", "Change settings", mx + mw - chg_w, cn_top, mx + mw, true);
+    draw_cp_link(surf, text, assets, &mut hits, "classic:change", chg_lbl, mx + mw - chg_w, cn_top, mx + mw, true);
 
     y += s(8);
 
     // Section 4: Licence
-    y = draw_section(surf, text, "Licence", y);
-    let lic = "Free to use, change and share: the code under the Unlicense, the art under CC0 1.0. No licence key, nothing to activate.";
-    surf.draw_text(text, lbl_x, y + la, mx + mw, lic, 12.0, scale, FontRole::UiRegular, fg);
-    y += llh + s(10);
+    y = draw_section(surf, text, crate::l10n::tr_for(loc, "Licence"), y);
+    let lic = crate::l10n::tr_for(
+        loc,
+        "Free to use, change and share: the code under the Unlicense, the art under CC0 1.0. No licence key, nothing to activate.",
+    );
+    for ln in wrap_lines(text, lic, (mw - s(16)).max(s(120)), 12.0, scale, FontRole::UiRegular, 2) {
+        surf.draw_text(text, lbl_x, y + la, mx + mw, &ln, 12.0, scale, FontRole::UiRegular, fg);
+        y += llh + s(4);
+    }
+    y += s(6);
     if !view.hw.machine_id_short.is_empty() {
-        surf.draw_text(text, lbl_x, y + la, val_x - s(8), "Machine ID:", 12.0, scale, FontRole::UiRegular, fg);
+        let mid_lbl = text.elide_right(crate::l10n::tr_for(loc, "Machine ID:"), val_x - lbl_x - s(8), 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, lbl_x, y + la, val_x - s(8), &mid_lbl, 12.0, scale, FontRole::UiRegular, fg);
         surf.draw_text(text, val_x, y + la, mx + mw, &view.hw.machine_id_short, 12.0, scale, FontRole::UiRegular, fg);
         y += llh + s(8);
     }
     if !view.hw.installed_on.is_empty() {
-        surf.draw_text(text, lbl_x, y + la, val_x - s(8), "Installed on:", 12.0, scale, FontRole::UiRegular, fg);
+        let inst_lbl = text.elide_right(crate::l10n::tr_for(loc, "Installed on:"), val_x - lbl_x - s(8), 12.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, lbl_x, y + la, val_x - s(8), &inst_lbl, 12.0, scale, FontRole::UiRegular, fg);
         surf.draw_text(text, val_x, y + la, mx + mw, &view.hw.installed_on, 12.0, scale, FontRole::UiRegular, fg);
     }
 
@@ -3435,6 +3650,7 @@ fn render_classic_system(
         sidebar_nav_w: 0,
         sidebar_scrollbar: None,
         dropdown: None,
+        lang_scrollbar: None,
     }
 }
 
@@ -3445,6 +3661,7 @@ fn render_perf_index_card(
     assets: &mut SettingsAssets,
     hits: &mut Vec<HitRect>,
     bench: &BenchElo,
+    loc: &str,
     x: i32,
     y: i32,
     w: i32,
@@ -3517,7 +3734,7 @@ fn render_perf_index_card(
         let y0 = y + (h - s(102)) / 2 + s(2);
         let score_val = if bench.is_v3 { bench.elo } else { bench.points };
         let score_s = sysdata::format_thousands(score_val);
-        let unit_s = if bench.is_v3 { "ELO" } else { "PTS" };
+        let unit_s = crate::l10n::tr_bench_unit(loc, bench.is_v3);
 
         let (sa, _, _) = text.line_metrics(28.0, scale, FontRole::UiBold);
         let sw = text.measure_width(&score_s, 28.0, scale, FontRole::UiBold);
@@ -3550,7 +3767,7 @@ fn render_perf_index_card(
 
         // Uppercase rounded tier pill
         let y1 = y0 + s(38);
-        let pill_txt = bench.tier.name.to_ascii_uppercase();
+        let pill_txt = crate::l10n::tr_bench_tier_name(loc, bench.tier.id, bench.tier.name).to_uppercase();
         let pill_w = (text.measure_width(&pill_txt, 10.0, scale, FontRole::UiBold) + s(18)).min(rw);
         let pill_h = s(22);
         let pill_fill = blend_rgb(tier_col, card_bg, if light { 0.14 } else { 0.22 });
@@ -3559,12 +3776,13 @@ fn render_perf_index_card(
         stroke_round_rect(surf, rx, y1, pill_w, pill_h, s(6) as f32, 1.0, border_col);
         let (pa, _, plh) = text.line_metrics(10.0, scale, FontRole::UiBold);
         let pw_t = text.measure_width(&pill_txt, 10.0, scale, FontRole::UiBold);
+        let pill_el = text.elide_right(&pill_txt, (pill_w - s(8)).max(s(16)), 10.0, scale, FontRole::UiBold);
         surf.draw_text(
             text,
-            rx + (pill_w - pw_t) / 2,
+            rx + ((pill_w - pw_t) / 2).max(s(4)),
             y1 + (pill_h - plh) / 2 + pa,
             rx + pill_w - s(4),
-            &pill_txt,
+            &pill_el,
             10.0,
             scale,
             FontRole::UiBold,
@@ -3577,9 +3795,10 @@ fn render_perf_index_card(
         let rest_col = if light { (0x37, 0x41, 0x51) } else { (0xd1, 0xd5, 0xdb) };
         let (ga, _, _) = text.line_metrics(12.0, scale, FontRole::UiBold);
         let (ra, _, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
-        if let Some(idx) = bench.top_pct_label.find('%') {
-            let head = &bench.top_pct_label[..=idx];
-            let tail = &bench.top_pct_label[idx + 1..];
+        let top_lbl = crate::l10n::tr_bench_top_pct(loc, &bench.top_pct_label);
+        if let Some(idx) = top_lbl.find('%') {
+            let head = &top_lbl[..=idx];
+            let tail = &top_lbl[idx + 1..];
             let hw = text.measure_width(head, 12.0, scale, FontRole::UiBold);
             surf.draw_text(text, rx, y2 + ga, rx + rw, head, 12.0, scale, FontRole::UiBold, gold_col);
             if !tail.is_empty() && rx + hw < rx + rw {
@@ -3587,7 +3806,8 @@ fn render_perf_index_card(
                 surf.draw_text(text, rx + hw, y2 + s(1) + ra, rx + rw, &el, 11.0, scale, FontRole::UiRegular, rest_col);
             }
         } else {
-            surf.draw_text(text, rx, y2 + ga, rx + rw, &bench.top_pct_label, 12.0, scale, FontRole::UiBold, gold_col);
+            let el = text.elide_right(&top_lbl, rw, 12.0, scale, FontRole::UiBold);
+            surf.draw_text(text, rx, y2 + ga, rx + rw, &el, 12.0, scale, FontRole::UiBold, gold_col);
         }
 
         // Percentile progress bar: (100 - world_percentile)% filled
@@ -3603,10 +3823,13 @@ fn render_perf_index_card(
     } else {
         let y0 = y + (h - s(80)) / 2;
         let (a1, _, _) = text.line_metrics(14.0, scale, FontRole::UiBold);
-        surf.draw_text(text, rx, y0 + a1, rx + rw, "Not yet assessed", 14.0, scale, FontRole::UiBold, if light { (0x11, 0x18, 0x27) } else { (0xf3, 0xf6, 0xfc) });
+        let l1 = text.elide_right(crate::l10n::tr_for(loc, "Not yet assessed"), rw, 14.0, scale, FontRole::UiBold);
+        surf.draw_text(text, rx, y0 + a1, rx + rw, &l1, 14.0, scale, FontRole::UiBold, if light { (0x11, 0x18, 0x27) } else { (0xf3, 0xf6, 0xfc) });
         let (a2, _, _) = text.line_metrics(11.0, scale, FontRole::UiRegular);
-        surf.draw_text(text, rx, y0 + s(24) + a2, rx + rw, "Assess CPU, RAM, GPU & storage", 11.0, scale, FontRole::UiRegular, if light { (0x4b, 0x55, 0x63) } else { (0x9c, 0xa3, 0xaf) });
-        surf.draw_text(text, rx, y0 + s(52) + a2, rx + rw, "Run NFUA Performance Index", 11.5, scale, FontRole::UiBold, link);
+        let l2 = text.elide_right(crate::l10n::tr_for(loc, "Assess CPU, RAM, GPU & storage"), rw, 11.0, scale, FontRole::UiRegular);
+        surf.draw_text(text, rx, y0 + s(24) + a2, rx + rw, &l2, 11.0, scale, FontRole::UiRegular, if light { (0x4b, 0x55, 0x63) } else { (0x9c, 0xa3, 0xaf) });
+        let l3 = text.elide_right(crate::l10n::tr_for(loc, "Run NFUA Performance Index"), rw, 11.5, scale, FontRole::UiBold);
+        surf.draw_text(text, rx, y0 + s(52) + a2, rx + rw, &l3, 11.5, scale, FontRole::UiBold, link);
     }
 
     hits.push(HitRect {
@@ -3656,7 +3879,8 @@ impl AdvTheme {
         let modern = view.ui_style == theme::UiStyle::Modern;
         let light = view.apps_light;
         if modern {
-            let mtok = ModernTokens::for_palette(view.modern_palette, light, view.accent_hex);
+            let mut mtok = ModernTokens::for_palette(view.modern_palette, light, view.accent_hex);
+            mtok.apply_overrides(&nfua_common_rs::modern_ui::current_custom_colors());
             let card_bg = mtok.card;
             let card_alt = mtok.card2;
             let accent = theme::ensure_visible_on_bg(mtok.accent, card_bg, 3.5);
@@ -3676,7 +3900,7 @@ impl AdvTheme {
                 err: theme::ensure_visible_on_bg(mtok.danger, card_bg, 4.5),
                 btn_bg: mtok.card2,
                 btn_hover: mtok.hover,
-                field_bg: if light { (0xff, 0xff, 0xff) } else { mtok.canvas },
+                field_bg: mtok.canvas,
                 field_border: mtok.border_strong,
                 r_card: s(mtok.r_card) as f32,
                 r_input: s(mtok.r_input) as f32,
@@ -3724,6 +3948,7 @@ impl AdvTheme {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_styled_card(surf: &mut ShmSurface, at: &AdvTheme, x: i32, y: i32, w: i32, h: i32, bg: (u8, u8, u8), bdr: (u8, u8, u8)) {
     if at.modern {
         fill_round_rect(surf, x, y, w, h, at.r_card, bg, 255);
@@ -3768,9 +3993,7 @@ pub(crate) fn draw_styled_btn(
     };
     let border = if !enabled {
         at.divider
-    } else if primary {
-        at.accent
-    } else if hov {
+    } else if primary || hov {
         at.accent
     } else {
         at.border
@@ -3868,6 +4091,7 @@ fn render_adv_display_info(
 ) -> i32 {
     let s = |v: i32| sc(v, scale);
     let vis = |yy: i32, hh: i32| yy + hh > 0 && yy < ph;
+    let loc = crate::l10n::view_locale(view.active_locale);
     let at = AdvTheme::from_view(pal, view, scale);
 
     let Some(info) = view.adv_display else {
@@ -3880,7 +4104,7 @@ fn render_adv_display_info(
                 x + s(16),
                 y + (ch - lh) / 2 + a,
                 x + w - s(16),
-                "Reading display, driver, EDID, and link health…",
+                crate::l10n::tr_for(loc, "Reading display, driver, EDID, and link health…"),
                 13.5,
                 scale,
                 FontRole::UiRegular,
@@ -3903,12 +4127,13 @@ fn render_adv_display_info(
 
     let mut banner_lines: Vec<String> = Vec::new();
     let max_bw = (w - s(38)).max(s(120));
-    for para in info.lag_summary.lines() {
+    let lag_summary = crate::l10n::tr_adv_lag_summary(loc, &info.lag_summary);
+    for para in lag_summary.lines() {
         let wrapped = wrap_lines(text, para, max_bw, 13.5, scale, FontRole::UiBold, 3);
         banner_lines.extend(wrapped);
     }
     if banner_lines.is_empty() {
-        banner_lines.push(adv_display::NO_LAG_TEXT.to_string());
+        banner_lines.push(crate::l10n::tr_adv_lag_summary(loc, adv_display::NO_LAG_TEXT));
     }
     let (ba, _, blh) = text.line_metrics(13.5, scale, FontRole::UiBold);
     let line_step = blh + s(4);
@@ -3951,7 +4176,7 @@ fn render_adv_display_info(
     y += banner_h + s(12);
 
     // 2. 18-Row Display Information Table Card
-    let label_w = s(212).min(w / 2);
+    let label_w = s(228).min(w / 2);
     let val_x = x + s(16) + label_w;
     let val_w = (w - label_w - s(32)).max(s(120));
     let (ra, _, rlh) = text.line_metrics(13.0, scale, FontRole::UiRegular);
@@ -3966,14 +4191,15 @@ fn render_adv_display_info(
     let mut row_layouts = Vec::with_capacity(info.rows.len());
     let mut card_h = s(8);
     for r in &info.rows {
-        let mut wrapped = wrap_lines(text, &r.value, val_w, 13.0, scale, FontRole::UiRegular, 3);
+        let val_txt = crate::l10n::tr_adv_value(loc, r.key, &r.value);
+        let mut wrapped = wrap_lines(text, &val_txt, val_w, 13.0, scale, FontRole::UiRegular, 3);
         if wrapped.is_empty() {
-            wrapped.push(adv_display::NA_TEXT.to_string());
+            wrapped.push(crate::l10n::tr_for(loc, adv_display::NA_TEXT).to_string());
         }
         let rh = ((wrapped.len() as i32) * v_step - s(2) + s(12)).max(s(28));
         card_h += rh;
         row_layouts.push(RowLayout {
-            label: r.label,
+            label: crate::l10n::tr_for(loc, r.label),
             lines: wrapped,
             tone: r.tone,
             row_h: rh,
@@ -4056,11 +4282,19 @@ fn render_adv_display_info(
     y += card_h + s(10);
 
     // 3. Refresh + Verify link buttons + telemetry badge
-    let btn_w = s(104);
-    let ver_w = s(112);
+    let lbl = crate::l10n::tr_for(
+        loc,
+        if view.adv_loading { "Refreshing…" } else { "Refresh" },
+    );
+    let ver_lbl = crate::l10n::tr_for(loc, "Verify link");
+    let btn_w = (text.measure_width(lbl, 13.5, scale, FontRole::UiRegular) + s(24)).max(s(104));
+    let ver_w = (text.measure_width(ver_lbl, 13.5, scale, FontRole::UiRegular) + s(24)).max(s(112));
     let btn_h = s(30);
+    let meta_txt = crate::l10n::format_probed_fields(loc, info.rows.len(), info.collect_ms);
+    let meta_w = text.measure_width(&meta_txt, 12.5, scale, FontRole::UiRegular);
+    let meta_x = x + btn_w + s(8) + ver_w + s(14);
+    let meta_inline = meta_x + meta_w <= x + w;
     if vis(y, btn_h) {
-        let lbl = if view.adv_loading { "Refreshing…" } else { "Refresh" };
         draw_styled_btn(
             surf,
             text,
@@ -4083,7 +4317,7 @@ fn render_adv_display_info(
             hits,
             &at,
             "advdisp:verify_link",
-            "Verify link",
+            ver_lbl,
             x + btn_w + s(8),
             y,
             ver_w,
@@ -4093,28 +4327,28 @@ fn render_adv_display_info(
             view.hover_id,
             scale,
         );
-        let ms_txt = if info.collect_ms < 1.0 {
-            "< 1 ms".to_string()
-        } else {
-            format!("{:.0} ms", info.collect_ms)
-        };
-        let meta_txt = format!("{} fields · probed in {ms_txt}", info.rows.len());
-        let (ma, _, mlh) = text.line_metrics(12.5, scale, FontRole::UiRegular);
-        surf.draw_text(
-            text,
-            x + btn_w + s(8) + ver_w + s(14),
-            y + (btn_h - mlh) / 2 + ma,
-            x + w,
-            &meta_txt,
-            12.5,
-            scale,
-            FontRole::UiRegular,
-            pal.dim,
-        );
+        if meta_inline {
+            let (ma, _, mlh) = text.line_metrics(12.5, scale, FontRole::UiRegular);
+            surf.draw_text(
+                text,
+                meta_x,
+                y + (btn_h - mlh) / 2 + ma,
+                x + w,
+                &meta_txt,
+                12.5,
+                scale,
+                FontRole::UiRegular,
+                pal.dim,
+            );
+        }
     }
     y += btn_h + s(6);
+    if !meta_inline {
+        y = draw_wrapped_dim(surf, text, x, y, w, ph, &meta_txt, 12.5, pal.dim, scale);
+    }
     if info.link.permission_denied && !info.link.verify_detail.is_empty() {
-        y = draw_wrapped_dim(surf, text, x, y, w, ph, &info.link.verify_detail, 12.5, pal.warn, scale);
+        let det = crate::l10n::translate_backend_message(loc, &info.link.verify_detail);
+        y = draw_wrapped_dim(surf, text, x, y, w, ph, &det, 12.5, pal.warn, scale);
     }
     y + s(6)
 }
@@ -4134,6 +4368,7 @@ fn render_adv_display_mode(
 ) -> i32 {
     let s = |v: i32| sc(v, scale);
     let vis = |yy: i32, hh: i32| yy + hh > 0 && yy < ph;
+    let loc = crate::l10n::view_locale(view.active_locale);
     let at = AdvTheme::from_view(pal, view, scale);
 
     let Some(info) = view.adv_display else {
@@ -4158,7 +4393,7 @@ fn render_adv_display_mode(
             y,
             w,
             ph,
-            "No connected display output found for mode switching.",
+            crate::l10n::tr_for(loc, "No connected display output found for mode switching."),
             13.0,
             pal.dim,
             scale,
@@ -4208,7 +4443,17 @@ fn render_adv_display_mode(
     // Optional multi-monitor selector
     if active_outs.len() > 1 {
         if vis(y, llh) {
-            surf.draw_text(text, x, y + la, x + w, "Select a display", 14.5, scale, FontRole::UiRegular, pal.text);
+            surf.draw_text(
+                text,
+                x,
+                y + la,
+                x + w,
+                crate::l10n::tr_for(loc, "Select a display"),
+                14.5,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
         }
         y += llh + s(6);
         let cw = s(320).min(w);
@@ -4228,7 +4473,17 @@ fn render_adv_display_mode(
     // Scale of this one monitor
     if let Some(m) = view.monitors.iter().find(|m| m.output == out.output) {
         if vis(y, llh) {
-            surf.draw_text(text, x, y + la, x + w, "Scale of this display", 14.5, scale, FontRole::UiRegular, pal.text);
+            surf.draw_text(
+                text,
+                x,
+                y + la,
+                x + w,
+                crate::l10n::tr_for(loc, "Scale of this display"),
+                14.5,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
         }
         y += llh + s(6);
         if vis(y, combo_h) {
@@ -4239,35 +4494,107 @@ fn render_adv_display_mode(
             hits.push(HitRect { id: hid.into(), x, y, w: cw, h: combo_h, cursor: CursorKind::Pointer });
         }
         y += combo_h + s(6);
-        let note = "The desktop is drawn at the largest scale; displays with a smaller one are scaled down by the graphics card.";
+        let note = crate::l10n::tr_for(
+            loc,
+            "The desktop is drawn at the largest scale; displays with a smaller one are scaled down by the graphics card.",
+        );
         y = draw_wrapped_dim(surf, text, x, y, w, ph, note, 12.5, pal.dim, scale) + s(10);
     }
 
     // Resolution & Refresh Rate side-by-side when wide enough
     let res_w = s(270).min(w);
     let rate_w = s(170).min(w);
-    let side_by_side = w >= res_w + rate_w + s(130);
+    let apply_lbl = crate::l10n::tr_for(loc, "Apply");
+    let apply_w = (text.measure_width(apply_lbl, 13.5, scale, FontRole::UiRegular) + s(28)).max(s(92));
+    let has_dsc_pill = info.link.dsc_active || !info.link.badge.is_empty();
+    let dsc_txt = crate::l10n::tr_for(loc, if info.link.dsc_active { "DSC" } else { "No DSC" });
+    let dsc_w = if has_dsc_pill {
+        (text.measure_width(dsc_txt, 11.5, scale, FontRole::UiBold) + s(18))
+            .max(s(if info.link.dsc_active { 52 } else { 68 }))
+    } else {
+        0
+    };
+    let dsc_slot = if has_dsc_pill { dsc_w + s(10) } else { 0 };
+    let side_by_side = w >= res_w + s(16) + rate_w + s(12) + dsc_slot + apply_w;
 
     let best_res = res_list.first().copied();
     let res_lbl = match sel_res {
-        Some((rw, rh)) => {
-            if Some((rw, rh)) == best_res {
-                format!("{rw} × {rh} (Recommended)")
-            } else {
-                format!("{rw} × {rh}")
-            }
-        }
-        None => adv_display::NA_TEXT.into(),
+        Some((rw, rh)) => crate::l10n::format_resolution_label(loc, rw, rh, Some((rw, rh)) == best_res),
+        None => crate::l10n::tr_for(loc, adv_display::NA_TEXT).into(),
     };
     let rate_lbl = sel_rate
-        .map(adv_display::format_rate)
-        .unwrap_or_else(|| adv_display::NA_TEXT.into());
+        .map(|r| {
+            let raw = adv_display::format_rate(r);
+            if crate::l10n::is_uk(loc) {
+                raw.replace(" Hz", " Гц")
+            } else {
+                raw
+            }
+        })
+        .unwrap_or_else(|| crate::l10n::tr_for(loc, adv_display::NA_TEXT).into());
+    let draw_dsc_pill = |surf: &mut ShmSurface, text: &mut TextEngine, px: i32, py: i32| {
+        if info.link.dsc_active {
+            let pill_bg = blend_rgb(at.warn, at.card_bg, 0.22);
+            let pill_ink = theme::ensure_visible_on_bg(at.warn, pill_bg, 4.5);
+            fill_round_rect(surf, px, py + s(5), dsc_w, s(22), s(6) as f32, pill_bg, 255);
+            let (pa, _, plh) = text.line_metrics(11.5, scale, FontRole::UiBold);
+            let pw_t = text.measure_width(dsc_txt, 11.5, scale, FontRole::UiBold);
+            surf.draw_text(
+                text,
+                px + (dsc_w - pw_t) / 2,
+                py + s(5) + (s(22) - plh) / 2 + pa,
+                px + dsc_w,
+                dsc_txt,
+                11.5,
+                scale,
+                FontRole::UiBold,
+                pill_ink,
+            );
+        } else if !info.link.badge.is_empty() {
+            let pill_bg = blend_rgb(at.ok, at.card_bg, 0.22);
+            let pill_ink = theme::ensure_visible_on_bg(at.ok, pill_bg, 4.5);
+            fill_round_rect(surf, px, py + s(5), dsc_w, s(22), s(6) as f32, pill_bg, 255);
+            let (pa, _, plh) = text.line_metrics(11.5, scale, FontRole::UiBold);
+            let pw_t = text.measure_width(dsc_txt, 11.5, scale, FontRole::UiBold);
+            surf.draw_text(
+                text,
+                px + (dsc_w - pw_t) / 2,
+                py + s(5) + (s(22) - plh) / 2 + pa,
+                px + dsc_w,
+                dsc_txt,
+                11.5,
+                scale,
+                FontRole::UiBold,
+                pill_ink,
+            );
+        }
+    };
 
     if side_by_side {
         let rx2 = x + res_w + s(16);
         if vis(y, llh) {
-            surf.draw_text(text, x, y + la, x + res_w, "Display resolution", 14.5, scale, FontRole::UiRegular, pal.text);
-            surf.draw_text(text, rx2, y + la, x + w, "Refresh rate", 14.5, scale, FontRole::UiRegular, pal.text);
+            surf.draw_text(
+                text,
+                x,
+                y + la,
+                x + res_w,
+                crate::l10n::tr_for(loc, "Display resolution"),
+                14.5,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
+            surf.draw_text(
+                text,
+                rx2,
+                y + la,
+                x + w,
+                crate::l10n::tr_for(loc, "Refresh rate"),
+                14.5,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
         }
         y += llh + s(6);
         if vis(y, combo_h) {
@@ -4280,24 +4607,17 @@ fn render_adv_display_mode(
             hits.push(HitRect { id: hid_rate.into(), x: rx2, y, w: rate_w, h: combo_h, cursor: CursorKind::Pointer });
 
             let mut next_x = rx2 + rate_w + s(12);
-            if info.link.dsc_active {
-                let dsc_w = s(52);
-                let pill_bg = blend_rgb(at.warn, at.card_bg, 0.22);
-                let pill_ink = theme::ensure_visible_on_bg(at.warn, pill_bg, 4.5);
-                fill_round_rect(surf, next_x, y + s(5), dsc_w, s(22), s(6) as f32, pill_bg, 255);
-                let (pa, _, plh) = text.line_metrics(11.5, scale, FontRole::UiBold);
-                let pw_t = text.measure_width("DSC", 11.5, scale, FontRole::UiBold);
-                surf.draw_text(text, next_x + (dsc_w - pw_t) / 2, y + s(5) + (s(22) - plh) / 2 + pa, next_x + dsc_w, "DSC", 11.5, scale, FontRole::UiBold, pill_ink);
+            if has_dsc_pill {
+                draw_dsc_pill(surf, text, next_x, y);
                 next_x += dsc_w + s(10);
             }
-            let apply_w = s(92);
             draw_styled_btn(
                 surf,
                 text,
                 hits,
                 &at,
                 "advdisp:apply_mode",
-                "Apply",
+                apply_lbl,
                 next_x,
                 y,
                 apply_w,
@@ -4311,7 +4631,17 @@ fn render_adv_display_mode(
         y += combo_h + s(10);
     } else {
         if vis(y, llh) {
-            surf.draw_text(text, x, y + la, x + w, "Display resolution", 14.5, scale, FontRole::UiRegular, pal.text);
+            surf.draw_text(
+                text,
+                x,
+                y + la,
+                x + w,
+                crate::l10n::tr_for(loc, "Display resolution"),
+                14.5,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
         }
         y += llh + s(6);
         if vis(y, combo_h) {
@@ -4321,56 +4651,96 @@ fn render_adv_display_mode(
         }
         y += combo_h + s(10);
         if vis(y, llh) {
-            surf.draw_text(text, x, y + la, x + w, "Refresh rate", 14.5, scale, FontRole::UiRegular, pal.text);
+            surf.draw_text(
+                text,
+                x,
+                y + la,
+                x + w,
+                crate::l10n::tr_for(loc, "Refresh rate"),
+                14.5,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
         }
         y += llh + s(6);
+        let can_inline_apply = if has_dsc_pill && x + rate_w + s(12) + dsc_w <= x + w {
+            x + rate_w + s(12) + dsc_w + s(10) + apply_w <= x + w
+        } else {
+            x + rate_w + s(12) + apply_w <= x + w
+        };
         if vis(y, combo_h) {
             let hid_rate = "choice:advdisp_rate";
             draw_styled_combo(surf, text, &at, x, y, rate_w, combo_h, &rate_lbl, view.hover_id == Some(hid_rate), scale);
             hits.push(HitRect { id: hid_rate.into(), x, y, w: rate_w, h: combo_h, cursor: CursorKind::Pointer });
-            draw_styled_btn(
-                surf,
-                text,
-                hits,
-                &at,
-                "advdisp:apply_mode",
-                "Apply",
-                x + rate_w + s(12),
-                y,
-                s(92),
-                combo_h,
-                is_changed,
-                is_changed,
-                view.hover_id,
-                scale,
-            );
+            let mut nx = x + rate_w + s(12);
+            if has_dsc_pill && nx + dsc_w <= x + w {
+                draw_dsc_pill(surf, text, nx, y);
+                nx += dsc_w + s(10);
+            }
+            if can_inline_apply && nx + apply_w <= x + w {
+                draw_styled_btn(
+                    surf,
+                    text,
+                    hits,
+                    &at,
+                    "advdisp:apply_mode",
+                    apply_lbl,
+                    nx,
+                    y,
+                    apply_w,
+                    combo_h,
+                    is_changed,
+                    is_changed,
+                    view.hover_id,
+                    scale,
+                );
+            }
         }
         y += combo_h + s(10);
+        if !can_inline_apply {
+            if vis(y, combo_h) {
+                draw_styled_btn(
+                    surf,
+                    text,
+                    hits,
+                    &at,
+                    "advdisp:apply_mode",
+                    apply_lbl,
+                    x,
+                    y,
+                    apply_w.min(w),
+                    combo_h,
+                    is_changed,
+                    is_changed,
+                    view.hover_id,
+                    scale,
+                );
+            }
+            y += combo_h + s(10);
+        }
     }
 
-    let note_txt = if info.backend == "nvidia" {
-        "Applied via CurrentMetaMode (preserving rotation and AllowGSYNCCompatible=Off while VRR is off)."
-    } else {
-        "Applied via xrandr for the selected display output."
-    };
+    let note_txt = crate::l10n::tr_for(
+        loc,
+        if info.backend == "nvidia" {
+            "Applied via CurrentMetaMode (preserving rotation and AllowGSYNCCompatible=Off while VRR is off)."
+        } else {
+            "Applied via xrandr for the selected display output."
+        },
+    );
     y = draw_wrapped_dim(surf, text, x, y, w, ph, note_txt, 12.5, pal.dim, scale);
 
     if !view.adv_mode_msg.is_empty() {
-        let msg_col = if view.adv_mode_msg.starts_with("Applied")
-            || view.adv_mode_msg.starts_with("The previous display settings are")
-            || view.adv_mode_msg.starts_with("Link verified")
-        {
+        let adv_msg = crate::l10n::translate_backend_message(loc, view.adv_mode_msg);
+        let msg_col = if crate::l10n::adv_mode_is_ok(&adv_msg) {
             pal.ok
-        } else if view.adv_mode_msg.starts_with("Dry-run")
-            || view.adv_mode_msg.starts_with("Link probe:")
-            || view.adv_mode_msg.starts_with("Link status:")
-            || view.adv_mode_msg.contains("EDID verified on /dev/i2c-")
-        {
+        } else if crate::l10n::adv_mode_is_warn(&adv_msg) {
             pal.warn
         } else {
             pal.err
         };
-        y = draw_wrapped_dim(surf, text, x, y + s(4), w, ph, view.adv_mode_msg, 13.0, msg_col, scale);
+        y = draw_wrapped_dim(surf, text, x, y + s(4), w, ph, &adv_msg, 13.0, msg_col, scale);
     }
     y + s(8)
 }
@@ -4381,6 +4751,7 @@ pub(crate) fn draw_live_toggle_block(
     text: &mut TextEngine,
     hits: &mut Vec<HitRect>,
     pal: &Palette,
+    loc: &str,
     x: i32,
     mut y: i32,
     w: i32,
@@ -4405,23 +4776,25 @@ pub(crate) fn draw_live_toggle_block(
     let sw_h = s(20);
     if vis(y, sw_h + s(4)) {
         draw_toggle_switch(surf, x, y, scale, on, true, pal.accent, pal.text, pal.light);
+        let state_lbl = crate::l10n::on_off(loc, on);
         let (sa, _, slh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
         surf.draw_text(
             text,
             x + sw_w + s(12),
             y + (sw_h - slh) / 2 + sa,
             x + w,
-            if on { "On" } else { "Off" },
+            state_lbl,
             14.5,
             scale,
             FontRole::UiRegular,
             pal.text,
         );
+        let state_w = text.measure_width(state_lbl, 14.5, scale, FontRole::UiRegular);
         hits.push(HitRect {
             id: hit_id.into(),
             x,
             y: y - s(2),
-            w: sw_w + s(56),
+            w: (sw_w + s(18) + state_w).max(sw_w + s(56)).min(w),
             h: sw_h + s(4),
             cursor: CursorKind::Pointer,
         });
@@ -4453,6 +4826,7 @@ fn render_adv_display_driver(
 ) -> i32 {
     let s = |v: i32| sc(v, scale);
     let vis = |yy: i32, hh: i32| yy + hh > 0 && yy < ph;
+    let loc = crate::l10n::view_locale(view.active_locale);
     let Some(info) = view.adv_display else {
         return y;
     };
@@ -4461,27 +4835,44 @@ fn render_adv_display_driver(
         y += s(14);
         let (ha, _, hlh) = text.line_metrics(20.0, scale, FontRole::UiRegular);
         if vis(y, hlh) {
-            surf.draw_text(text, x, y + ha, x + w, "Variable refresh rate", 20.0, scale, FontRole::UiRegular, pal.text);
+            surf.draw_text(
+                text,
+                x,
+                y + ha,
+                x + w,
+                crate::l10n::tr_for(loc, "Variable refresh rate"),
+                20.0,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
         }
         y += hlh + s(6);
-        let vrr_det = if info.xorg_vrr_blocked {
-            "Stored in: X server state (blocked at startup by xorg.conf.d) · Applied by: gsync on | off"
-        } else {
-            "Stored in: X server / display driver VRR state · Applied at once"
-        };
+        let vrr_det = crate::l10n::tr_for(
+            loc,
+            if info.xorg_vrr_blocked {
+                "Stored in: X server state (blocked at startup by xorg.conf.d) · Applied by: gsync on | off"
+            } else {
+                "Stored in: X server / display driver VRR state · Applied at once"
+            },
+        );
         y = draw_live_toggle_block(
             surf,
             text,
             hits,
             pal,
+            loc,
             x,
             y,
             w,
             ph,
             "advdisp:toggle_vrr",
-            "Variable refresh rate",
+            crate::l10n::tr_for(loc, "Variable refresh rate"),
             info.vrr_on,
-            "Match your monitor's Adaptive-Sync / VRR menu switch. Tip: on uncomposited Linux with stable high FPS, keeping VRR Off usually gives smooth motion with the lowest possible input lag.",
+            crate::l10n::tr_for(
+                loc,
+                "Match your monitor's Adaptive-Sync / VRR menu switch. Tip: on uncomposited Linux with stable high FPS, keeping VRR Off usually gives smooth motion with the lowest possible input lag.",
+            ),
             Some(vrr_det),
             view.show_details,
             scale,
@@ -4492,49 +4883,70 @@ fn render_adv_display_driver(
         y += s(14);
         let (ha, _, hlh) = text.line_metrics(20.0, scale, FontRole::UiRegular);
         if vis(y, hlh) {
-            surf.draw_text(text, x, y + ha, x + w, "Driver", 20.0, scale, FontRole::UiRegular, pal.text);
+            surf.draw_text(
+                text,
+                x,
+                y + ha,
+                x + w,
+                crate::l10n::tr_for(loc, "Driver"),
+                20.0,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
         }
         y += hlh + s(6);
 
-        let vsync_det = format!(
-            "Stored in: X server state (nvidia-settings -a SyncToVBlank) · {}",
-            info.nv_persistence_note
-        );
+        let persist_note = crate::l10n::tr_nv_persistence_note(loc, &info.nv_persistence_note);
+        let vsync_det = if crate::l10n::is_uk(loc) {
+            format!("Зберігається в: стані X-сервера (nvidia-settings -a SyncToVBlank) · {persist_note}")
+        } else {
+            format!("Stored in: X server state (nvidia-settings -a SyncToVBlank) · {persist_note}")
+        };
         y = draw_live_toggle_block(
             surf,
             text,
             hits,
             pal,
+            loc,
             x,
             y,
             w,
             ph,
             "advdisp:toggle_vsync",
-            "Sync to VBlank",
+            crate::l10n::tr_for(loc, "Sync to VBlank"),
             info.sync_to_vblank.unwrap_or(false),
-            "The driver's V-Sync for OpenGL programs that leave the choice to the driver. A program's or game's own V-Sync setting wins.",
+            crate::l10n::tr_for(
+                loc,
+                "The driver's V-Sync for OpenGL programs that leave the choice to the driver. A program's or game's own V-Sync setting wins.",
+            ),
             Some(&vsync_det),
             view.show_details,
             scale,
         );
 
-        let flip_det = format!(
-            "Stored in: X server state (nvidia-settings -a AllowFlipping) · {}",
-            info.nv_persistence_note
-        );
+        let flip_det = if crate::l10n::is_uk(loc) {
+            format!("Зберігається в: стані X-сервера (nvidia-settings -a AllowFlipping) · {persist_note}")
+        } else {
+            format!("Stored in: X server state (nvidia-settings -a AllowFlipping) · {persist_note}")
+        };
         y = draw_live_toggle_block(
             surf,
             text,
             hits,
             pal,
+            loc,
             x,
             y,
             w,
             ph,
             "advdisp:toggle_flipping",
-            "Allow Flipping",
+            crate::l10n::tr_for(loc, "Allow Flipping"),
             info.allow_flipping.unwrap_or(true),
-            "Lets full-screen OpenGL programs hand their frames straight to the screen (page flipping) instead of copying them: less lag. Leave it on.",
+            crate::l10n::tr_for(
+                loc,
+                "Lets full-screen OpenGL programs hand their frames straight to the screen (page flipping) instead of copying them: less lag. Leave it on.",
+            ),
             Some(&flip_det),
             view.show_details,
             scale,
@@ -4547,7 +4959,17 @@ fn render_adv_display_driver(
         y += s(14);
         let (ha, _, hlh) = text.line_metrics(20.0, scale, FontRole::UiRegular);
         if vis(y, hlh) {
-            surf.draw_text(text, x, y + ha, x + w, "Colour & Bit Depth", 20.0, scale, FontRole::UiRegular, pal.text);
+            surf.draw_text(
+                text,
+                x,
+                y + ha,
+                x + w,
+                crate::l10n::tr_for(loc, "Colour & Bit Depth"),
+                20.0,
+                scale,
+                FontRole::UiRegular,
+                pal.text,
+            );
         }
         y += hlh + s(6);
         let (la, _, llh) = text.line_metrics(14.5, scale, FontRole::UiRegular);
@@ -4576,16 +4998,21 @@ fn render_adv_display_driver(
         };
 
         for (hid, title, cur_lbl) in [
-            ("choice:advdisp_colorspace", "Colour space", cs_lbl),
-            ("choice:advdisp_colorrange", "Colour range", cr_lbl),
-            ("choice:advdisp_bitdepth", "Bit depth / Dithering depth", bd_lbl.as_str()),
+            ("choice:advdisp_colorspace", crate::l10n::tr_for(loc, "Colour space"), cs_lbl),
+            ("choice:advdisp_colorrange", crate::l10n::tr_for(loc, "Colour range"), cr_lbl),
+            (
+                "choice:advdisp_bitdepth",
+                crate::l10n::tr_for(loc, "Bit depth / Dithering depth"),
+                bd_lbl.as_str(),
+            ),
         ] {
+            let shown_cur = crate::l10n::tr_choice_label(loc, cur_lbl);
             if vis(y, llh) {
                 surf.draw_text(text, x, y + la, x + w, title, 14.5, scale, FontRole::UiRegular, pal.text);
             }
             y += llh + s(6);
             if vis(y, ch) {
-                draw_styled_combo(surf, text, &at, x, y, cw, ch, cur_lbl, view.hover_id == Some(hid), scale);
+                draw_styled_combo(surf, text, &at, x, y, cw, ch, &shown_cur, view.hover_id == Some(hid), scale);
                 hits.push(HitRect { id: hid.into(), x, y, w: cw, h: ch, cursor: CursorKind::Pointer });
             }
             y += ch + s(10);
@@ -4610,6 +5037,7 @@ fn render_proton_frame_cap(
 ) -> i32 {
     let s = |v: i32| sc(v, scale);
     let vis = |yy: i32, hh: i32| yy + hh > 0 && yy < ph;
+    let loc = crate::l10n::view_locale(view.active_locale);
     let at = AdvTheme::from_view(pal, view, scale);
 
     y += s(8);
@@ -4620,7 +5048,7 @@ fn render_proton_frame_cap(
             x,
             y + la,
             x + w,
-            "Frame cap for games (Proton)",
+            crate::l10n::tr_for(loc, "Frame cap for games (Proton)"),
             15.0,
             scale,
             FontRole::UiRegular,
@@ -4633,7 +5061,8 @@ fn render_proton_frame_cap(
     let bh = s(30);
     let btn10_w = s(40);
     let btn1_w = s(30);
-    let box_w = s(96);
+    let zero_lbl = crate::l10n::tr_for(loc, "0 (Off)");
+    let box_w = (text.measure_width(zero_lbl, 13.5, scale, FontRole::UiRegular) + s(20)).max(s(96));
 
     if vis(y, bh) {
         let mut cx = x;
@@ -4650,7 +5079,7 @@ fn render_proton_frame_cap(
             surf.stroke_rect(cx, y, box_w, bh, s(2).max(2), at.field_border);
         }
         let val_s = if cap_val == 0 {
-            "0 (Off)".to_string()
+            zero_lbl.to_string()
         } else {
             format!("{cap_val}")
         };
@@ -4680,7 +5109,7 @@ fn render_proton_frame_cap(
             cx,
             y + (bh - vlh) / 2 + va,
             x + w,
-            "fps",
+            crate::l10n::tr_for(loc, "fps"),
             13.5,
             scale,
             FontRole::UiRegular,
@@ -4695,7 +5124,10 @@ fn render_proton_frame_cap(
         y,
         w,
         ph,
-        "For games run through Proton (DXVK and VKD3D); native Linux games are not affected. 0 = no cap; otherwise 30 to 1000.",
+        crate::l10n::tr_for(
+            loc,
+            "For games run through Proton (DXVK and VKD3D); native Linux games are not affected. 0 = no cap; otherwise 30 to 1000.",
+        ),
         13.0,
         pal.dim,
         scale,
@@ -4708,7 +5140,10 @@ fn render_proton_frame_cap(
             y,
             w,
             ph,
-            "Stored in: ~/.config/environment.d/proton-fps-limit.conf → DXVK_FRAME_RATE, VKD3D_FRAME_RATE · Applied to games started after the next login",
+            crate::l10n::tr_for(
+                loc,
+                "Stored in: ~/.config/environment.d/proton-fps-limit.conf → DXVK_FRAME_RATE, VKD3D_FRAME_RATE · Applied to games started after the next login",
+            ),
             12.0,
             pal.dim,
             scale,

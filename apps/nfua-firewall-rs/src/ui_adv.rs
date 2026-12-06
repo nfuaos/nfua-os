@@ -5,8 +5,10 @@
 //! inline `Enable/Disable` + `Delete` action pills), while preserving 100% of MMC
 //! workflows, sorting, multi-select, splitter/column drag, and strict `TableGeom` clipping.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::modern_ui::{mix_rgb, ModernTokens};
 use nfua_common_rs::scrollbar::{clamp_len, HScrollbar, VScrollbar};
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -14,11 +16,13 @@ use nfua_common_rs::text::{FontRole, TextEngine};
 use crate::icons::FirewallIcons;
 use crate::model::{rows_for_direction, sorted_rule_rows, FirewallState, RuleRow, Settings};
 use crate::theme::{px, Palette, Rgb};
+use crate::ui_cpl::tr_profile_ui;
 use crate::ui_draw::{
     button_width, draw_badge_pill_clipped, draw_button_clipped, draw_card_clipped,
-    draw_hscrollbar, draw_search_box_clipped, draw_sort_triangle_clipped,
-    draw_text_centered_y_clipped, draw_text_elided_cy_clipped, draw_triangle_clipped,
-    draw_vscrollbar_clipped, draw_wrapped_clipped, fill_rect_clipped, fill_rounded_rect_clipped,
+    draw_card_tinted_clipped, draw_danger_button_clipped, draw_hscrollbar,
+    draw_search_box_clipped, draw_sort_triangle_clipped, draw_text_centered_y_clipped,
+    draw_text_elided_cy_clipped, draw_triangle_clipped, draw_vscrollbar_clipped,
+    draw_wrapped_clipped, fill_rect_clipped, fill_rounded_rect_clipped,
     stroke_rounded_rect_clipped, PixelTarget, TableGeom, UiRect,
 };
 
@@ -183,8 +187,8 @@ impl AdvView {
             node: AdvNode::Root,
             show_tree: true,
             show_actions,
-            tree_w_logical: 236,
-            actions_w_logical: 210,
+            tree_w_logical: if i18n::current_locale() == "en" { 236 } else { 268 },
+            actions_w_logical: if i18n::current_locale() == "en" { 210 } else { 244 },
             sort_col: 0,
             sort_asc: true,
             selected_ids: HashSet::new(),
@@ -393,13 +397,16 @@ impl AdvView {
             return true;
         }
         r.name.to_lowercase().contains(&q)
+            || i18n::tr_dyn(&r.name).to_lowercase().contains(&q)
             || r.group.to_lowercase().contains(&q)
+            || i18n::tr_dyn(&r.group).to_lowercase().contains(&q)
             || r.local_port.to_lowercase().contains(&q)
             || r.remote_port.to_lowercase().contains(&q)
             || r.protocol.to_lowercase().contains(&q)
             || r.program.to_lowercase().contains(&q)
             || r.remote_address.to_lowercase().contains(&q)
             || r.action.to_lowercase().contains(&q)
+            || i18n::tr_dyn(&r.action).to_lowercase().contains(&q)
     }
 
     pub fn visible_rows_for(&self, state: &FirewallState, settings: &Settings) -> Vec<RuleRow> {
@@ -477,6 +484,39 @@ impl AdvView {
         }
     }
 
+    pub fn filter_suffix_ui(&self, settings: &Settings) -> String {
+        if i18n::current_locale() == "en" {
+            return self.filter_suffix(settings);
+        }
+        if !matches!(self.node, AdvNode::Inbound | AdvNode::Outbound) {
+            return String::new();
+        }
+        let f = &settings.filters;
+        let mut parts = Vec::new();
+        if !f.profile.is_empty() {
+            parts.push(if f.profile == "private" {
+                i18n::tr("Filter by Private Profile").into()
+            } else {
+                format!("{}: {}", i18n::tr("Profile"), i18n::tr("Public Network"))
+            });
+        }
+        if !f.state.is_empty() {
+            parts.push(if f.state == "enabled" {
+                i18n::tr("Filter by Enabled").into()
+            } else {
+                i18n::tr("Filter by Disabled").into()
+            });
+        }
+        if !f.group.is_empty() {
+            parts.push(format!("{}: {}", i18n::tr("Group"), i18n::tr_dyn(&f.group)));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("    {}", parts.join("; "))
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render<S: PixelTarget>(
         &mut self,
@@ -536,9 +576,11 @@ impl AdvView {
                 ic_sz as u32,
                 pal,
             );
-            let msg = format!(
-                "{bt}: waiting for your permission (administrator password prompt)\u{2026}"
-            );
+            let msg = if i18n::current_locale() == "en" {
+                format!("{bt}: waiting for your permission (administrator password prompt)\u{2026}")
+            } else {
+                format!("{bt}: {} ({})\u{2026}", i18n::tr("Permissions"), i18n::tr("Administrator"))
+            };
             draw_text_elided_cy_clipped(
                 surf,
                 text,
@@ -635,7 +677,12 @@ impl AdvView {
     ) {
         let mb_clip = UiRect::new(0, 0, w, mb_h);
         fill_rect_clipped(surf, mb_clip, mb_clip, pal.tok.sidebar);
-        let labels = ["File", "Action", "View", "Help"];
+        let labels = [
+            i18n::tr("File"),
+            i18n::tr("Action"),
+            i18n::tr("View"),
+            i18n::tr("Help"),
+        ];
         let pad_x = px(10, scale);
         let mut cx = px(6, scale);
         let pill_h = (mb_h - px(6, scale)).max(px(16, scale));
@@ -646,7 +693,8 @@ impl AdvView {
             let r = UiRect::new(cx, pill_y, rw, pill_h);
             let hov = r.intersect(mb_clip).contains(self.hover_x, self.hover_y);
             if hov {
-                fill_rounded_rect_clipped(surf, r, pill_h / 2, mb_clip, pal.tok.hover);
+                let rad = pal.pill_radius(r.w, r.h, scale);
+                fill_rounded_rect_clipped(surf, r, rad, mb_clip, pal.tok.hover);
             }
             draw_text_centered_y_clipped(
                 surf, text, r.x + pad_x, r.y, r.h, r.intersect(mb_clip),
@@ -712,7 +760,7 @@ impl AdvView {
             };
             let r = UiRect::new(cx, btn_y, btn_sz, btn_sz);
             let hov = en && r.intersect(tb_clip).contains(self.hover_x, self.hover_y);
-            let rad = btn_sz / 2;
+            let rad = pal.pill_radius(r.w, r.h, scale);
             if checked {
                 fill_rounded_rect_clipped(surf, r, rad, tb_clip, pal.tok.accent_soft);
                 stroke_rounded_rect_clipped(surf, r, rad, line_t, tb_clip, pal.tok.accent);
@@ -767,14 +815,14 @@ impl AdvView {
         let items: &[(AdvNode, &str, &str, Option<usize>)] = &[
             (
                 AdvNode::Root,
-                "Overview",
+                i18n::tr("Overview"),
                 if state.enabled { "shield_on" } else { "shield_amber" },
                 None,
             ),
-            (AdvNode::Inbound, "Inbound Rules", "inbound", Some(in_count)),
-            (AdvNode::Outbound, "Outbound Rules", "outbound", Some(out_count)),
-            (AdvNode::Monitoring, "Monitoring", "activity", None),
-            (AdvNode::MonitorFw, "Active Rules", "wall", None),
+            (AdvNode::Inbound, i18n::tr("Inbound Rules"), "inbound", Some(in_count)),
+            (AdvNode::Outbound, i18n::tr("Outbound Rules"), "outbound", Some(out_count)),
+            (AdvNode::Monitoring, i18n::tr("Monitoring"), "activity", None),
+            (AdvNode::MonitorFw, i18n::tr("Active Rules"), "wall", None),
         ];
 
         let footer_h = px(62, scale);
@@ -799,7 +847,13 @@ impl AdvView {
                     bar_w,
                     bar_h,
                 );
-                fill_rounded_rect_clipped(surf, bar_r, bar_w / 2, list_clip, pal.tok.accent);
+                fill_rounded_rect_clipped(
+                    surf,
+                    bar_r,
+                    if pal.corner_style.is_rounded() { bar_w / 2 } else { 0 },
+                    list_clip,
+                    pal.tok.accent,
+                );
             } else if hov {
                 fill_rounded_rect_clipped(surf, r, pill_r, list_clip, pal.tok.hover);
             }
@@ -838,6 +892,7 @@ impl AdvView {
                     10.5,
                     true,
                     scale,
+                    pal.corner_style.is_rounded(),
                 );
                 bw + px(12, scale)
             } else {
@@ -891,11 +946,17 @@ impl AdvView {
             dot_sz,
             dot_sz,
         );
-        fill_rounded_rect_clipped(surf, dot_r, dot_sz / 2, tree_clip, st_col);
+        fill_rounded_rect_clipped(
+            surf,
+            dot_r,
+            if pal.corner_style.is_rounded() { dot_sz / 2 } else { 0 },
+            tree_clip,
+            st_col,
+        );
         let st_txt = if state.enabled {
-            "Firewall Active"
+            i18n::tr("Firewall Active")
         } else {
-            "Firewall Off"
+            i18n::tr("Firewall Off")
         };
         draw_text_elided_cy_clipped(
             surf,
@@ -941,19 +1002,31 @@ impl AdvView {
         );
 
         let title = match self.node {
-            AdvNode::Root => ROOT_TEXT.to_string(),
-            AdvNode::Inbound => format!("Inbound Rules{}", self.filter_suffix(settings)),
-            AdvNode::Outbound => format!("Outbound Rules{}", self.filter_suffix(settings)),
-            AdvNode::Monitoring => "Monitoring & Logs".to_string(),
-            AdvNode::MonitorFw => "Active Firewall Rules".to_string(),
+            AdvNode::Root => i18n::tr(ROOT_TEXT).to_string(),
+            AdvNode::Inbound => format!("{}{}", i18n::tr("Inbound Rules"), self.filter_suffix_ui(settings)),
+            AdvNode::Outbound => format!("{}{}", i18n::tr("Outbound Rules"), self.filter_suffix_ui(settings)),
+            AdvNode::Monitoring => i18n::tr("Monitoring & Logs").to_string(),
+            AdvNode::MonitorFw => i18n::tr("Active Firewall Rules").to_string(),
         };
+        let dir_badge: Option<(&str, Rgb)> = match self.node {
+            AdvNode::Inbound => Some((i18n::tr("Inbound"), pal.tok.accent)),
+            AdvNode::Outbound => Some((i18n::tr("Outbound"), pal.shield_blue)),
+            AdvNode::MonitorFw => Some((i18n::tr("Active"), pal.tok.success)),
+            _ => None,
+        };
+        let title_x = x + px(14, scale);
+        let badge_w = dir_badge
+            .map(|(lbl, _)| text.measure_width(lbl, 10.5, scale, FontRole::UiBold) + px(16, scale))
+            .unwrap_or(0);
+        let max_title_w = (w - px(28, scale) - if badge_w > 0 { badge_w + px(10, scale) } else { 0 }).max(40);
+        let title_w = text.measure_width(&title, 13.5, scale, FontRole::UiBold).min(max_title_w);
         draw_text_elided_cy_clipped(
             surf,
             text,
-            x + px(14, scale),
+            title_x,
             y,
             head_h,
-            (w - px(28, scale)).max(0),
+            max_title_w,
             head_clip,
             &title,
             13.5,
@@ -961,6 +1034,24 @@ impl AdvView {
             FontRole::UiBold,
             pal.tok.text,
         );
+        if let Some((dlbl, dcol)) = dir_badge {
+            let bh = px(20, scale);
+            let br = UiRect::new(title_x + title_w + px(10, scale), y + (head_h - bh) / 2, badge_w, bh);
+            draw_badge_pill_clipped(
+                surf,
+                text,
+                br,
+                head_clip,
+                dlbl,
+                mix_rgb(pal.tok.card, dcol, if pal.is_light { 0.14 } else { 0.22 }),
+                Some(mix_rgb(pal.tok.border, dcol, 0.55)),
+                dcol,
+                10.5,
+                true,
+                scale,
+                pal.corner_style.is_rounded(),
+            );
+        }
 
         let body_y = y + head_h;
         let body_h = (h - head_h).max(1);
@@ -1004,7 +1095,13 @@ impl AdvView {
         let hero_h = px(74, scale);
         let hero_r = UiRect::new(inner_x, cy, inner_w, hero_h);
         if !hero_r.intersect(ov_clip).is_empty() {
-            draw_card_clipped(surf, hero_r, ov_clip, scale, &pal.tok);
+            let hero_bg = if on {
+                mix_rgb(pal.tok.card, st_col, if pal.is_light { 0.04 } else { 0.07 })
+            } else {
+                mix_rgb(pal.tok.card, st_col, if pal.is_light { 0.11 } else { 0.15 })
+            };
+            let hero_bdr = mix_rgb(pal.tok.border, st_col, if on { 0.45 } else { 0.58 });
+            draw_card_tinted_clipped(surf, hero_r, ov_clip, hero_bg, hero_bdr, scale, &pal.tok);
             let ic_box = px(42, scale);
             let ic_r = UiRect::new(
                 inner_x + px(14, scale),
@@ -1031,7 +1128,7 @@ impl AdvView {
                 pal,
             );
             let tx = ic_r.right() + px(14, scale);
-            let props_lbl = "Firewall Properties";
+            let props_lbl = i18n::tr("Firewall Properties");
             let props_w = button_width(text, props_lbl, false, scale);
             let props_h = px(30, scale);
             let props_r = UiRect::new(
@@ -1063,9 +1160,9 @@ impl AdvView {
 
             let tw = (props_r.x - tx - px(12, scale)).max(60);
             let headline = if on {
-                "Firewall Active"
+                i18n::tr("Firewall Active")
             } else {
-                "Firewall Off (Manual)"
+                i18n::tr("Firewall Off (Manual)")
             };
             draw_text_elided_cy_clipped(
                 surf,
@@ -1081,10 +1178,23 @@ impl AdvView {
                 FontRole::UiBold,
                 pal.tok.text,
             );
-            let sub = format!(
-                "Default: {} inbound  \u{00b7}  {} outbound  \u{00b7}  Logging: {}",
-                state.defaults.incoming, state.defaults.outgoing, state.logging
-            );
+            let sub = if i18n::current_locale() == "en" {
+                format!(
+                    "Default: {} inbound  \u{00b7}  {} outbound  \u{00b7}  Logging: {}",
+                    state.defaults.incoming, state.defaults.outgoing, state.logging
+                )
+            } else {
+                format!(
+                    "{}: {} ({})  \u{00b7}  {} ({})  \u{00b7}  {}: {}",
+                    i18n::tr("Default"),
+                    state.defaults.incoming,
+                    i18n::tr("Inbound"),
+                    state.defaults.outgoing,
+                    i18n::tr("Outbound"),
+                    i18n::tr("Kernel Log Level"),
+                    state.logging
+                )
+            };
             draw_text_elided_cy_clipped(
                 surf,
                 text,
@@ -1107,7 +1217,15 @@ impl AdvView {
         let box_head_h = px(30, scale);
         let item_row_h = px(24, scale);
         let line_t = px(1, scale).max(1);
-        for &(prof, title) in &[("private", "Private Profile"), ("public", "Public Profile")] {
+        let prof_titles = if i18n::current_locale() == "en" {
+            [("private", "Private Profile"), ("public", "Public Profile")]
+        } else {
+            [
+                ("private", i18n::tr("Private Network")),
+                ("public", i18n::tr("Public Network")),
+            ]
+        };
+        for &(prof, title) in &prof_titles {
             let active_names: Vec<&str> = state
                 .networks
                 .iter()
@@ -1124,7 +1242,7 @@ impl AdvView {
             let head_title = if active_names.is_empty() {
                 title.to_string()
             } else {
-                format!("{title} — Active")
+                format!("{title} — {}", i18n::tr("Active"))
             };
             let box_h = box_head_h + line_t + px(8, scale) + item_row_h * 4 + px(10, scale);
             let box_r = UiRect::new(inner_x, cy, inner_w, box_h);
@@ -1153,30 +1271,37 @@ impl AdvView {
                 );
 
                 let in_txt = if state.block_all.get(prof) {
-                    "All inbound connections are blocked, including allowed rules."
+                    i18n::tr("All inbound connections are blocked, including allowed rules.")
                 } else if state.defaults.incoming != "accept" {
-                    "Inbound connections not matching a rule are blocked."
+                    i18n::tr("Inbound connections not matching a rule are blocked.")
                 } else {
-                    "Inbound connections not matching a rule are allowed."
+                    i18n::tr("Inbound connections not matching a rule are allowed.")
                 };
                 let out_allow = state.defaults.outgoing == "accept";
                 let out_txt = if out_allow {
-                    "Outbound connections not matching a rule are allowed."
+                    i18n::tr("Outbound connections not matching a rule are allowed.")
                 } else {
-                    "Outbound connections not matching a rule are blocked."
+                    i18n::tr("Outbound connections not matching a rule are blocked.")
                 };
                 let net_txt = format!(
-                    "Networks: {}",
+                    "{}: {}",
+                    i18n::tr("Networks"),
                     if active_names.is_empty() {
-                        "none connected".to_string()
+                        i18n::tr("none connected").to_string()
                     } else {
                         active_names.join(", ")
                     }
                 );
-                let state_txt = format!(
-                    "NFUA Firewall is {}.",
-                    if state.enabled { "active" } else { "off" }
-                );
+                let state_txt = if i18n::current_locale() == "en" {
+                    format!(
+                        "NFUA Firewall is {}.",
+                        if state.enabled { "active" } else { "off" }
+                    )
+                } else if state.enabled {
+                    i18n::tr("Firewall Active").to_string()
+                } else {
+                    i18n::tr("Firewall Off").to_string()
+                };
 
                 let rows = [
                     (if state.enabled { "shield_on" } else { "shield_amber" }, state_txt.as_str()),
@@ -1223,9 +1348,9 @@ impl AdvView {
         let gap = px(8, scale);
         if self.node == AdvNode::Root {
             for &(key, lbl, ic) in &[
-                ("in", "Inbound Rules", "inbound"),
-                ("out", "Outbound Rules", "outbound"),
-                ("monitoring", "Monitoring", "activity"),
+                ("in", i18n::tr("Inbound Rules"), "inbound"),
+                ("out", i18n::tr("Outbound Rules"), "outbound"),
+                ("monitoring", i18n::tr("Monitoring"), "activity"),
             ] {
                 let bw = button_width(text, lbl, true, scale);
                 let r = UiRect::new(bx, cy, bw, btn_h);
@@ -1243,17 +1368,28 @@ impl AdvView {
                 .iter()
                 .filter(|r| r.enabled && r.status == "active")
                 .count();
-            let info_s = format!(
-                "Active rules: {n_active} (+ {} built-in Core Networking rules)  \u{00b7}  IPv6: {}  \u{00b7}  Kernel logs: [UFW BLOCK] via Event Viewer or journalctl -k.",
-                state.builtin.len(),
-                if state.ipv6 { "On" } else { "Off" }
-            );
+            let info_s = if i18n::current_locale() == "en" {
+                format!(
+                    "Active rules: {n_active} (+ {} built-in Core Networking rules)  \u{00b7}  IPv6: {}  \u{00b7}  Kernel logs: [UFW BLOCK] via Event Viewer or journalctl -k.",
+                    state.builtin.len(),
+                    if state.ipv6 { "On" } else { "Off" }
+                )
+            } else {
+                format!(
+                    "{}: {n_active} (+ {} {})  \u{00b7}  IPv6: {}  \u{00b7}  [UFW BLOCK]: {}",
+                    i18n::tr("Active Rules"),
+                    state.builtin.len(),
+                    i18n::tr("Core Networking (ufw before.rules)"),
+                    if state.ipv6 { i18n::tr("On") } else { i18n::tr("Off") },
+                    i18n::tr("Event Viewer")
+                )
+            };
             let ih = draw_wrapped_clipped(
                 surf, text, inner_x, cy, inner_w, ov_clip, &info_s, 12.0, scale,
                 FontRole::UiRegular, pal.tok.muted, false,
             );
             cy += ih + px(12, scale);
-            let lbl = "Inspect Raw Ruleset (ufw status verbose)";
+            let lbl = i18n::tr("Inspect Raw Ruleset (ufw status verbose)");
             let bw = button_width(text, lbl, true, scale);
             let r = UiRect::new(inner_x, cy, bw, btn_h);
             let hov = r.intersect(ov_clip).contains(self.hover_x, self.hover_y);
@@ -1324,7 +1460,7 @@ impl AdvView {
         let can_edit = gate.is_none();
         let rules_ok = state.rules.is_some();
         let right_edge = if !is_monitor {
-            let new_lbl = "+ New Rule";
+            let new_lbl = i18n::tr("+ New Rule");
             let nw = button_width(text, new_lbl, false, scale);
             let nr = UiRect::new(x + w - pad_x - nw, ctl_y, nw, ctl_h);
             let en = can_edit && rules_ok;
@@ -1350,7 +1486,7 @@ impl AdvView {
             search_r,
             bar_clip,
             &self.search_query,
-            "Filter by app, port, protocol...",
+            i18n::tr("Filter by app, port, protocol..."),
             self.search_focused,
             self.hover_x,
             self.hover_y,
@@ -1367,9 +1503,9 @@ impl AdvView {
         let chip_h = px(26, scale);
         let chip_y = y + (bar_h - chip_h) / 2;
         let chips = [
-            (AdvQuickFilter::All, "All"),
-            (AdvQuickFilter::Allow, "Allow"),
-            (AdvQuickFilter::Deny, "Deny"),
+            (AdvQuickFilter::All, i18n::tr("All")),
+            (AdvQuickFilter::Allow, i18n::tr("Allow")),
+            (AdvQuickFilter::Deny, i18n::tr("Deny")),
             (AdvQuickFilter::Tcp, "TCP"),
             (AdvQuickFilter::Udp, "UDP"),
         ];
@@ -1388,16 +1524,120 @@ impl AdvView {
             } else {
                 (pal.tok.card2, Some(pal.tok.border), pal.tok.muted)
             };
-            draw_badge_pill_clipped(surf, text, fr, bar_clip, qlbl, bg, bcol, fg, 11.5, active, scale);
+            draw_badge_pill_clipped(
+                surf,
+                text,
+                fr,
+                bar_clip,
+                qlbl,
+                bg,
+                bcol,
+                fg,
+                11.5,
+                active,
+                scale,
+                pal.corner_style.is_rounded(),
+            );
             self.push_hit(fr, bar_clip, AdvHit::QuickFilter(qf), AdvCursor::Pointer);
             fx += cw + px(6, scale);
         }
 
-        let table_y = y + bar_h;
-        let table_h = (h - bar_h).max(1);
+        // Card-wrapped rules table + clean bottom action bar
+        let card_pad_x = px(12, scale);
+        let card_pad_top = px(12, scale);
+        let footer_h = px(48, scale);
+        let card_x = x + card_pad_x;
+        let card_y = y + bar_h + card_pad_top;
+        let card_w = (w - card_pad_x * 2).max(px(120, scale));
+        let card_h = (h - bar_h - card_pad_top - footer_h).max(px(90, scale));
+        let card_r = UiRect::new(card_x, card_y, card_w, card_h);
+        let pane_clip = UiRect::new(x, y + bar_h, w, (h - bar_h).max(1));
+        fill_rect_clipped(surf, pane_clip, pane_clip, pal.tok.canvas);
+        draw_card_clipped(surf, card_r, pane_clip, scale, &pal.tok);
+
+        let inset_x = px(2, scale);
+        let inset_y = px(6, scale);
         self.draw_rules_table(
-            surf, text, icons, state, gate, x, table_y, w, table_h, scale, pal,
+            surf,
+            text,
+            icons,
+            state,
+            gate,
+            card_r.x + inset_x,
+            card_r.y + inset_y,
+            (card_r.w - inset_x * 2).max(40),
+            (card_r.h - inset_y * 2).max(40),
+            scale,
+            pal,
         );
+
+        // Bottom action strip below the card-wrapped rules table
+        let bot_y = card_r.bottom();
+        let bot_clip = UiRect::new(x, bot_y, w, (y + h - bot_y).max(0));
+        if !bot_clip.is_empty() {
+            let btn_h = px(30, scale);
+            let by = bot_y + (bot_clip.h - btn_h) / 2;
+            let gap = px(8, scale);
+            let sel_rows: Vec<RuleRow> = self.selected_rows().into_iter().cloned().collect();
+            let editable: Vec<&RuleRow> = sel_rows.iter().filter(|r| !r.readonly).collect();
+            let can_new = can_edit && rules_ok && !is_monitor;
+            let can_en = can_edit && !is_monitor && editable.iter().any(|r| r.enabled == "No");
+            let can_dis = can_edit && !is_monitor && editable.iter().any(|r| r.enabled == "Yes");
+            let can_del = can_edit && !is_monitor && !editable.is_empty();
+            let can_props = sel_rows.len() == 1;
+
+            let mut bx = card_x;
+            if !is_monitor {
+                type BottomActionItem<'a> = (&'a str, &'a str, Option<&'a str>, bool, bool, bool);
+                let items: &[BottomActionItem<'_>] = &[
+                    ("new", i18n::tr("+ New Rule"), None, can_new, true, false),
+                    ("enable", i18n::tr("Enable"), Some("enable"), can_en, false, false),
+                    ("disable", i18n::tr("Disable"), Some("disable"), can_dis, false, false),
+                    ("delete", i18n::tr("Delete"), Some("delete"), can_del, false, true),
+                    ("properties", i18n::tr("Properties"), Some("properties"), can_props, false, false),
+                ];
+                for &(key, lbl, ic, en, is_prim, is_danger) in items {
+                    let bw = button_width(text, lbl, ic.is_some(), scale);
+                    if bx + bw > card_r.right() && bx > card_x {
+                        break;
+                    }
+                    let br = UiRect::new(bx, by, bw, btn_h);
+                    let hov = en && br.intersect(bot_clip).contains(self.hover_x, self.hover_y);
+                    if is_danger {
+                        draw_danger_button_clipped(surf, text, icons, br, bot_clip, lbl, ic, en, hov, scale, pal);
+                    } else {
+                        draw_button_clipped(surf, text, icons, br, bot_clip, lbl, ic, en, hov, is_prim, scale, pal);
+                    }
+                    if en {
+                        self.push_hit(br, bot_clip, AdvHit::Toolbar(key.into()), AdvCursor::Pointer);
+                    }
+                    bx += bw + gap;
+                }
+            } else {
+                let p_lbl = i18n::tr("Properties");
+                let pw = button_width(text, p_lbl, Some("properties").is_some(), scale);
+                let pr = UiRect::new(bx, by, pw, btn_h);
+                let hov = can_props && pr.intersect(bot_clip).contains(self.hover_x, self.hover_y);
+                draw_button_clipped(
+                    surf, text, icons, pr, bot_clip, p_lbl, Some("properties"), can_props, hov, false, scale, pal,
+                );
+                if can_props {
+                    self.push_hit(pr, bot_clip, AdvHit::Toolbar("properties".into()), AdvCursor::Pointer);
+                }
+            }
+
+            // Right-aligned Export List button
+            let exp_lbl = i18n::tr("Export List");
+            let exp_w = button_width(text, exp_lbl, true, scale);
+            if card_r.right() - exp_w >= bx + gap {
+                let exp_r = UiRect::new(card_r.right() - exp_w, by, exp_w, btn_h);
+                let ehov = exp_r.intersect(bot_clip).contains(self.hover_x, self.hover_y);
+                draw_button_clipped(
+                    surf, text, icons, exp_r, bot_clip, exp_lbl, Some("export"), true, ehov, false, scale, pal,
+                );
+                self.push_hit(exp_r, bot_clip, AdvHit::Toolbar("export_list".into()), AdvCursor::Pointer);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1429,8 +1669,10 @@ impl AdvView {
                 .iter()
                 .enumerate()
                 .map(|(i, &(t, def_w))| {
+                    let lbl = i18n::tr(t);
+                    let hdr_need = text.measure_width(lbl, 11.5, scale, FontRole::UiBold) + px(28, scale);
                     let lw = self.monitor_col_widths.get(i).copied().unwrap_or(def_w);
-                    (t, px(lw, scale))
+                    (lbl, px(lw, scale).max(hdr_need))
                 })
                 .collect()
         } else {
@@ -1438,8 +1680,10 @@ impl AdvView {
                 .iter()
                 .enumerate()
                 .map(|(i, &(_, t, def_w))| {
+                    let lbl = i18n::tr(t);
+                    let hdr_need = text.measure_width(lbl, 11.5, scale, FontRole::UiBold) + px(28, scale);
                     let lw = self.col_widths.get(i).copied().unwrap_or(def_w);
-                    (t, px(lw, scale))
+                    (lbl, px(lw, scale).max(hdr_need))
                 })
                 .collect()
         };
@@ -1575,9 +1819,9 @@ impl AdvView {
             let note = format!(
                 "({})",
                 if state.note.is_empty() {
-                    "rules not readable"
+                    Cow::Borrowed(i18n::tr("rules not readable"))
                 } else {
-                    state.note.as_str()
+                    i18n::tr_dyn(&state.note)
                 }
             );
             draw_text_elided_cy_clipped(
@@ -1603,7 +1847,7 @@ impl AdvView {
                 row_h,
                 (geom.body.w - px(28, scale)).max(0),
                 body_clip,
-                "No firewall rules match the current filter.",
+                i18n::tr("No firewall rules match the current filter."),
                 12.0,
                 scale,
                 FontRole::UiRegular,
@@ -1632,7 +1876,7 @@ impl AdvView {
                 } else if hov {
                     pal.tok.hover
                 } else if idx % 2 == 1 {
-                    mix_rgb(pal.tok.card, pal.tok.card2, 0.32)
+                    mix_rgb(pal.tok.card, pal.tok.card2, 0.45)
                 } else {
                     pal.tok.card
                 };
@@ -1653,49 +1897,60 @@ impl AdvView {
                 );
 
                 let enabled_str = match r.status.as_str() {
-                    "missing" => "Yes (missing)".to_string(),
-                    "stale" => "Yes (re-apply)".to_string(),
-                    "waiting" => "Yes (no net)".to_string(),
-                    _ => r.enabled.clone(),
+                    "missing" => i18n::tr("Yes (missing)").to_string(),
+                    "stale" => i18n::tr("Yes (re-apply)").to_string(),
+                    "waiting" => i18n::tr("Yes (no net)").to_string(),
+                    _ => i18n::tr_dyn(&r.enabled).into_owned(),
                 };
-                let dir_str = if state
+                let is_inbound = state
                     .rules
                     .as_deref()
                     .and_then(|rs| rs.iter().find(|x| x.id == r.id))
                     .map(|x| x.direction.as_str())
-                    == Some("out")
-                {
-                    "Outbound"
+                    != Some("out");
+                let dir_str = if is_inbound {
+                    i18n::tr("Inbound")
                 } else {
-                    "Inbound"
+                    i18n::tr("Outbound")
                 };
+                let name_ui = i18n::tr_dyn(&r.name);
+                let group_ui = i18n::tr_dyn(&r.group);
+                let profile_ui = tr_profile_ui(&r.profile);
+                let program_ui = i18n::tr_dyn(&r.program);
+                let laddr_ui = i18n::tr_dyn(&r.local_address);
+                let raddr_ui = i18n::tr_dyn(&r.remote_address);
+                let proto_raw_is_any = r.protocol.is_empty() || r.protocol == "Any";
+                let proto_ui = i18n::tr_dyn(&r.protocol);
+                let lport_raw_is_any = r.local_port.is_empty() || r.local_port == "Any";
+                let lport_ui = i18n::tr_dyn(&r.local_port);
+                let rport_ui = i18n::tr_dyn(&r.remote_port);
 
                 let vals: Vec<&str> = if is_monitor {
                     vec![
-                        &r.name,
+                        &name_ui,
                         dir_str,
-                        &r.profile,
+                        &profile_ui,
                         &r.action,
-                        &r.protocol,
-                        &r.local_port,
-                        &r.remote_address,
-                        &r.remote_port,
-                        &r.program,
+                        &proto_ui,
+                        &lport_ui,
+                        &raddr_ui,
+                        &rport_ui,
+                        &program_ui,
                         &r.interface,
                     ]
                 } else {
                     vec![
-                        &r.name,
-                        &r.group,
-                        &r.profile,
+                        &name_ui,
+                        &group_ui,
+                        &profile_ui,
                         &enabled_str,
                         &r.action,
-                        &r.program,
-                        &r.local_address,
-                        &r.remote_address,
-                        &r.protocol,
-                        &r.local_port,
-                        &r.remote_port,
+                        &program_ui,
+                        &laddr_ui,
+                        &raddr_ui,
+                        &proto_ui,
+                        &lport_ui,
+                        &rport_ui,
                         &r.interface,
                     ]
                 };
@@ -1727,6 +1982,33 @@ impl AdvView {
                                 10.5,
                                 true,
                                 scale,
+                                pal.corner_style.is_rounded(),
+                            );
+                        } else if is_monitor && ci == 1 {
+                            let d_col = if is_inbound {
+                                pal.tok.accent
+                            } else {
+                                pal.shield_blue
+                            };
+                            let bw = (text.measure_width(dir_str, 10.5, scale, FontRole::UiBold)
+                                + px(16, scale))
+                            .min(cw - pad_cell * 2)
+                            .max(px(44, scale));
+                            let bh = px(20, scale);
+                            let br = UiRect::new(rx + pad_cell, ry + (row_h - bh) / 2, bw, bh);
+                            draw_badge_pill_clipped(
+                                surf,
+                                text,
+                                br,
+                                cell_clip,
+                                dir_str,
+                                mix_rgb(pal.tok.card, d_col, if pal.is_light { 0.13 } else { 0.20 }),
+                                Some(mix_rgb(pal.tok.border, d_col, 0.50)),
+                                d_col,
+                                10.5,
+                                true,
+                                scale,
+                                pal.corner_style.is_rounded(),
                             );
                         } else if ci == enabled_col_idx {
                             let is_en = r.enabled == "Yes";
@@ -1749,10 +2031,12 @@ impl AdvView {
                                 10.5,
                                 is_en,
                                 scale,
+                                pal.corner_style.is_rounded(),
                             );
                         } else if ci == proto_col_idx || ci == port_col_idx {
                             let val_s = vals[ci];
-                            if !val_s.is_empty() && val_s != "Any" {
+                            let is_any = if ci == proto_col_idx { proto_raw_is_any } else { lport_raw_is_any };
+                            if !is_any {
                                 let bw = (text.measure_width(val_s, 11.0, scale, FontRole::UiBold)
                                     + px(14, scale))
                                 .min(cw - pad_cell * 2)
@@ -1771,6 +2055,7 @@ impl AdvView {
                                     11.0,
                                     true,
                                     scale,
+                                    pal.corner_style.is_rounded(),
                                 );
                             } else {
                                 draw_text_elided_cy_clipped(
@@ -1849,8 +2134,8 @@ impl AdvView {
 
                 if !is_monitor && !r.readonly && can_edit && (hov || sel) && geom.body.w > px(260, scale) {
                     let is_en = r.enabled == "Yes";
-                    let tog_lbl = if is_en { "Disable" } else { "Enable" };
-                    let del_lbl = "Delete";
+                    let tog_lbl = if is_en { i18n::tr("Disable") } else { i18n::tr("Enable") };
+                    let del_lbl = i18n::tr("Delete");
                     let pill_h = px(24, scale);
                     let py_pill = ry + (row_h - pill_h) / 2;
                     let del_w = text.measure_width(del_lbl, 11.0, scale, FontRole::UiBold) + px(18, scale);
@@ -1878,6 +2163,7 @@ impl AdvView {
                         11.0,
                         true,
                         scale,
+                        pal.corner_style.is_rounded(),
                     );
                     draw_badge_pill_clipped(
                         surf,
@@ -1901,6 +2187,7 @@ impl AdvView {
                         11.0,
                         true,
                         scale,
+                        pal.corner_style.is_rounded(),
                     );
                     self.push_hit(
                         tog_r,
@@ -1980,58 +2267,63 @@ impl AdvView {
         );
         draw_text_elided_cy_clipped(
             surf, text, x + px(12, scale), y, head_h, (w - px(20, scale)).max(0),
-            head_clip, "Actions", 12.5, scale, FontRole::UiBold, pal.tok.text,
+            head_clip, i18n::tr("Actions"), 12.5, scale, FontRole::UiBold, pal.tok.text,
         );
 
         let rules_ok = state.rules.is_some();
         let can_edit = gate.is_none();
-        let mut sections: Vec<(String, Vec<(&'static str, &'static str, &'static str, bool)>)> = Vec::new();
+        type ActionItemSpec = (&'static str, &'static str, &'static str, bool);
+        type ActionSectionSpec = (&'static str, String, Vec<ActionItemSpec>);
+        let mut sections: Vec<ActionSectionSpec> = Vec::new();
         match self.node {
             AdvNode::Root => {
                 sections.push((
-                    "Firewall".to_string(),
+                    "root",
+                    i18n::tr("Firewall").to_string(),
                     vec![
-                        ("import_policy", "Import Policy...", "import", can_edit),
-                        ("export_policy", "Export Policy...", "export", rules_ok),
-                        ("restore", "Restore Default Policy", "restore", can_edit),
-                        ("refresh", "Refresh", "refresh", true),
-                        ("fw_properties", "Properties", "properties", true),
-                        ("help", "Help", "help", true),
+                        ("import_policy", i18n::tr("Import Policy..."), "import", can_edit),
+                        ("export_policy", i18n::tr("Export Policy..."), "export", rules_ok),
+                        ("restore", i18n::tr("Restore Default Policy"), "restore", can_edit),
+                        ("refresh", i18n::tr("Refresh"), "refresh", true),
+                        ("fw_properties", i18n::tr("Properties"), "properties", true),
+                        ("help", i18n::tr("Help"), "help", true),
                     ],
                 ));
             }
             AdvNode::Inbound | AdvNode::Outbound => {
                 let title = if self.node == AdvNode::Inbound {
-                    "Inbound Rules"
+                    i18n::tr("Inbound Rules")
                 } else {
-                    "Outbound Rules"
+                    i18n::tr("Outbound Rules")
                 };
                 sections.push((
+                    "dir",
                     title.to_string(),
                     vec![
-                        ("new", "New Rule...", "new", can_edit && rules_ok),
-                        ("filter_profile", "Filter by Profile", "filter", true),
-                        ("filter_state", "Filter by State", "filter", true),
-                        ("filter_group", "Filter by Group", "filter", true),
-                        ("refresh", "Refresh", "refresh", true),
-                        ("export_list", "Export List...", "export", true),
-                        ("help", "Help", "help", true),
+                        ("new", i18n::tr("New Rule..."), "new", can_edit && rules_ok),
+                        ("filter_profile", i18n::tr("Filter by Profile"), "filter", true),
+                        ("filter_state", i18n::tr("Filter by State"), "filter", true),
+                        ("filter_group", i18n::tr("Filter by Group"), "filter", true),
+                        ("refresh", i18n::tr("Refresh"), "refresh", true),
+                        ("export_list", i18n::tr("Export List..."), "export", true),
+                        ("help", i18n::tr("Help"), "help", true),
                     ],
                 ));
             }
             AdvNode::Monitoring | AdvNode::MonitorFw => {
                 let title = if self.node == AdvNode::Monitoring {
-                    "Monitoring"
+                    i18n::tr("Monitoring")
                 } else {
-                    "Active Rules"
+                    i18n::tr("Active Rules")
                 };
                 sections.push((
+                    "mon",
                     title.to_string(),
                     vec![
-                        ("refresh", "Refresh", "refresh", true),
-                        ("ruleset", "Show Ruleset", "properties", rules_ok),
-                        ("export_list", "Export List...", "export", self.node == AdvNode::MonitorFw),
-                        ("help", "Help", "help", true),
+                        ("refresh", i18n::tr("Refresh"), "refresh", true),
+                        ("ruleset", i18n::tr("Show Ruleset"), "properties", rules_ok),
+                        ("export_list", i18n::tr("Export List..."), "export", self.node == AdvNode::MonitorFw),
+                        ("help", i18n::tr("Help"), "help", true),
                     ],
                 ));
             }
@@ -2042,24 +2334,26 @@ impl AdvView {
             && matches!(self.node, AdvNode::Inbound | AdvNode::Outbound | AdvNode::MonitorFw)
         {
             let title = if sel_rows.len() == 1 {
-                sel_rows[0].name.clone()
-            } else {
+                i18n::tr_dyn(&sel_rows[0].name).into_owned()
+            } else if i18n::current_locale() == "en" {
                 format!("{} rules", sel_rows.len())
+            } else {
+                format!("{}: {}", i18n::tr("Rule"), sel_rows.len())
             };
             let editable: Vec<&RuleRow> = sel_rows.iter().filter(|r| !r.readonly).collect();
             let mut items = Vec::new();
             if matches!(self.node, AdvNode::Inbound | AdvNode::Outbound) {
                 if editable.iter().any(|r| r.enabled == "Yes") {
-                    items.push(("disable", "Disable Rule", "disable", can_edit));
+                    items.push(("disable", i18n::tr("Disable Rule"), "disable", can_edit));
                 }
                 if editable.iter().any(|r| r.enabled == "No") {
-                    items.push(("enable", "Enable Rule", "enable", can_edit));
+                    items.push(("enable", i18n::tr("Enable Rule"), "enable", can_edit));
                 }
-                items.push(("delete", "Delete", "delete", can_edit && !editable.is_empty()));
+                items.push(("delete", i18n::tr("Delete"), "delete", can_edit && !editable.is_empty()));
             }
-            items.push(("properties", "Properties", "properties", sel_rows.len() == 1));
-            items.push(("help", "Help", "help", true));
-            sections.push((title, items));
+            items.push(("properties", i18n::tr("Properties"), "properties", sel_rows.len() == 1));
+            items.push(("help", i18n::tr("Help"), "help", true));
+            sections.push(("sel", title, items));
         }
 
         let body_clip = UiRect::new(x, y + head_h, w, (h - head_h).max(0));
@@ -2069,13 +2363,13 @@ impl AdvView {
         let ic_sz = px(15, scale);
         let mut cy = y + head_h + px(8, scale);
 
-        for (title, items) in sections {
+        for (sec_key, title, items) in sections {
             if cy >= body_clip.bottom() {
                 break;
             }
             let sr = UiRect::new(x + pad_x, cy, (w - pad_x * 2).max(0), sec_h);
             let sr_clip = sr.intersect(body_clip);
-            let collapsed = self.collapsed_sections.contains(&title);
+            let collapsed = self.collapsed_sections.contains(sec_key);
             let shov = sr_clip.contains(self.hover_x, self.hover_y);
             let srad = ModernTokens::radius_px(pal.tok.r_input, sr.w, sr.h, scale);
             fill_rounded_rect_clipped(
@@ -2109,7 +2403,7 @@ impl AdvView {
                 FontRole::UiBold,
                 pal.tok.text,
             );
-            self.push_hit(sr, body_clip, AdvHit::ActionSection(title.clone()), AdvCursor::Pointer);
+            self.push_hit(sr, body_clip, AdvHit::ActionSection(sec_key.to_string()), AdvCursor::Pointer);
             cy += sec_h + px(4, scale);
 
             if collapsed {
@@ -2123,7 +2417,7 @@ impl AdvView {
                 let ir_clip = ir.intersect(body_clip);
                 let hov = en && ir_clip.contains(self.hover_x, self.hover_y);
                 if hov {
-                    let rad = item_h / 2;
+                    let rad = pal.pill_radius(ir.w, ir.h, scale);
                     fill_rounded_rect_clipped(surf, ir, rad, body_clip, pal.tok.hover);
                 }
                 icons.blit_clipped(
@@ -2170,12 +2464,12 @@ impl AdvView {
 fn action_badge_style(action: &str, pal: &Palette) -> (&'static str, Rgb) {
     let low = action.to_ascii_lowercase();
     if low.contains("rate") || low.contains("limit") {
-        ("LIMIT", pal.tok.warning)
+        (i18n::tr("Limit"), pal.tok.warning)
     } else if low.contains("reject") {
-        ("REJECT", pal.tok.danger)
+        (i18n::tr("Reject"), pal.tok.danger)
     } else if low.contains("block") || low.contains("deny") {
-        ("DENY", pal.tok.danger)
+        (i18n::tr("Deny"), pal.tok.danger)
     } else {
-        ("ALLOW", pal.tok.success)
+        (i18n::tr("Allow"), pal.tok.success)
     }
 }

@@ -1752,7 +1752,8 @@ impl Engine {
     }
 
     fn send_alert(&mut self, ev: &LogEvent, sess: Option<&Connection>) {
-        let title = format!("Critical: {}", ev.source);
+        nfua_common_rs::i18n::reload_active_locale();
+        let title = format!("{}: {}", nfua_common_rs::i18n::tr("Critical"), ev.source);
         let text = redact_first_line(&ev.message, 300, &self.secret_values);
         if let Ok(log_p) = env::var("NFUA_EVENTVIEWER_NOTIFY_LOG") {
             if !log_p.is_empty() {
@@ -1775,7 +1776,7 @@ impl Engine {
         if let Some(c) = sess {
             let nid = send_notification_on(
                 c,
-                "Event Viewer",
+                nfua_common_rs::i18n::tr("Event Viewer"),
                 "nfua-eventviewer",
                 &title,
                 &text,
@@ -2284,6 +2285,9 @@ impl EventSniObject {
     }
 }
 
+type TrayIconPix = (i32, i32, Vec<u8>);
+type DbusMenuItem = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+
 #[interface(name = "org.kde.StatusNotifierItem")]
 impl EventSniObject {
     #[zbus(property)]
@@ -2364,7 +2368,7 @@ impl EventSniObject {
     }
 
     #[zbus(property)]
-    fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
+    fn tool_tip(&self) -> (String, Vec<TrayIconPix>, String, String) {
         let s = self.current();
         (String::new(), Vec::new(), s.tooltip, String::new())
     }
@@ -2426,7 +2430,7 @@ impl EventDbusMenu {
         _parent_id: i32,
         _recursion_depth: i32,
         _property_names: Vec<String>,
-    ) -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+    ) -> (u32, DbusMenuItem) {
         let rev = self.revision.lock().map(|g| *g).unwrap_or(1);
         let snap = self
             .snap
@@ -2856,7 +2860,13 @@ fn restart_watcher() -> i32 {
 fn run_daemon(opts: DaemonOpts) -> i32 {
     let lp = lock_path();
     ensure_parent(&lp);
-    let Ok(lock_f) = OpenOptions::new().create(true).read(true).write(true).open(&lp) else {
+    let Ok(lock_f) = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lp)
+    else {
         eprintln!("{APP}: cannot open lock {}", lp.display());
         return 1;
     };
@@ -2999,11 +3009,11 @@ fn run_daemon(opts: DaemonOpts) -> i32 {
             }
         }
         if let Some(ri) = jrot_idx {
-            if pfds[ri].revents & libc::POLLIN != 0 {
-                if journal.as_ref().is_some_and(SdJournal::check_rotation) {
-                    if let Some(reopened) = SdJournal::open_tail() {
-                        journal = Some(reopened);
-                    }
+            if pfds[ri].revents & libc::POLLIN != 0
+                && journal.as_ref().is_some_and(SdJournal::check_rotation)
+            {
+                if let Some(reopened) = SdJournal::open_tail() {
+                    journal = Some(reopened);
                 }
             }
         }
@@ -3065,7 +3075,8 @@ fn run_daemon(opts: DaemonOpts) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -3183,7 +3194,7 @@ mod tests {
         let a = compute_event_id(None, "kernel", "segfault at 0xdeadbeef ip 12345 in foo");
         let b = compute_event_id(None, "kernel", "segfault at 0x11223344 ip 99999 in foo");
         assert_eq!(a, b);
-        assert!(a >= 1 && a <= 65535);
+        assert!((1..=65535).contains(&a));
         // Different error messages produce distinct event IDs
         let c = compute_event_id(None, "kernel", "ext4 filesystem read error on sda");
         assert_ne!(a, c);

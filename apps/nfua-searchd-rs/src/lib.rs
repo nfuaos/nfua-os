@@ -4,6 +4,7 @@ mod calc;
 mod catalog;
 mod config;
 mod index;
+mod power_cmd;
 mod query;
 mod server;
 mod textutil;
@@ -134,7 +135,8 @@ fn run_cli(args: &[String]) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {

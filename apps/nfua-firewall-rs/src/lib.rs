@@ -148,6 +148,7 @@ use nfua_common_rs::context_menu::{
     show_context_menu_with_expose, show_menubar_menu_with_expose, MenuItem, MenuOutcome,
 };
 use nfua_common_rs::dialogs::{self, AboutInfo, ConfirmOpts};
+use nfua_common_rs::i18n;
 use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::shm_surface::{self, PhysicalKeys, ShmSurface};
@@ -476,6 +477,7 @@ fn parse_launch_args(args: &[String]) -> Result<LaunchArgs, String> {
 // Background worker messages
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::large_enum_variant)]
 enum WorkerMsg {
     ReadDone {
         state: FirewallState,
@@ -588,8 +590,8 @@ impl ManagedWin {
         Ok(Self {
             win,
             surf,
-            width: w as u32,
-            height: h as u32,
+            width: w,
+            height: h,
             dirty: true,
             mapped: false,
         })
@@ -655,6 +657,7 @@ struct FirewallApp {
 
 impl FirewallApp {
     fn new(launch: &LaunchArgs) -> Result<Self, String> {
+        i18n::reload_active_locale();
         shm_surface::configure_glibc_allocator();
         let (conn, screen_num) =
             RustConnection::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
@@ -743,7 +746,8 @@ impl FirewallApp {
         }
         if !self.installed {
             return Some(
-                "The firewall service is not installed: re-run the NFUA OS system setup.".into(),
+                i18n::tr("The firewall service is not installed: re-run the NFUA OS system setup.")
+                    .into(),
             );
         }
         None
@@ -755,7 +759,10 @@ impl FirewallApp {
             .as_deref()
             .unwrap_or(self.settings.theme.as_str());
         let next = Palette::resolve(pin);
-        if next.is_light != self.pal.is_light || next.accent != self.pal.accent {
+        if next.is_light != self.pal.is_light
+            || next.accent != self.pal.accent
+            || next.corner_style != self.pal.corner_style
+        {
             self.pal = next;
             self.icons.clear();
             self.mark_all_dirty();
@@ -818,7 +825,7 @@ impl FirewallApp {
             self.screen_num,
             self.geom_store.as_ref(),
             "advanced",
-            ADV_TITLE,
+            i18n::tr(ADV_TITLE),
             (1220, 680),
             (760, 500),
             self.scale,
@@ -932,12 +939,16 @@ impl FirewallApp {
         if let Some(reason) = self.effective_gate() {
             self.history.push((title.clone(), "refused".into(), reason.clone()));
             log_change(&title, "refused", &reason);
-            self.show_alert("NFUA Firewall", &format!("{title}\n\n{reason}"), "warning");
+            self.show_alert(i18n::tr("NFUA Firewall"), &format!("{title}\n\n{reason}"), "warning");
             return;
         }
         if let Some(ref cur) = self.busy_title {
-            let msg = format!("Another change is still waiting: {cur}");
-            self.show_alert("NFUA Firewall", &msg, "warning");
+            let msg = if i18n::current_locale() == "uk" {
+                format!("Інша зміна ще виконується: {cur}")
+            } else {
+                format!("Another change is still waiting: {cur}")
+            };
+            self.show_alert(i18n::tr("NFUA Firewall"), &msg, "warning");
             return;
         }
         self.busy_title = Some(title.clone());
@@ -1018,7 +1029,7 @@ impl FirewallApp {
                 heading,
                 body,
                 confirm_label: confirm_lbl,
-                cancel_label: "Cancel",
+                cancel_label: i18n::tr("Cancel"),
                 danger,
             },
             &mut repaint,
@@ -1048,19 +1059,19 @@ impl FirewallApp {
             self.scale,
             self.pal.is_light,
             &AboutInfo {
-                app_name: "NFUA Firewall",
+                app_name: i18n::tr("NFUA Firewall"),
                 version: "1.0.0",
-                summary: "Manage ufw firewall rules, profiles, and policies for this desktop.",
+                summary: i18n::tr("Manage ufw firewall rules, profiles, and policies for this desktop."),
                 bullets: &[
-                    "Control Panel overview (firewall.cpl) + Advanced Security console (wf.msc).",
-                    "Root D-Bus service io.github.nfuaos.Firewall1 with polkit authentication.",
-                    "Strict read-only gate under automation / test-harness sessions.",
+                    i18n::tr("Control Panel overview (firewall.cpl) + Advanced Security console (wf.msc)."),
+                    i18n::tr("Root D-Bus service io.github.nfuaos.Firewall1 with polkit authentication."),
+                    i18n::tr("Strict read-only gate under automation / test-harness sessions."),
                 ],
                 shortcuts: &[
-                    ("Enter", "Open Properties for selected rule"),
-                    ("Delete", "Delete selected rule(s)"),
-                    ("F5", "Refresh firewall state"),
-                    ("Ctrl+C", "Copy selected rule(s)"),
+                    ("Enter", i18n::tr("Open Properties for selected rule")),
+                    ("Delete", i18n::tr("Delete selected rule(s)")),
+                    ("F5", i18n::tr("Refresh firewall state")),
+                    ("Ctrl+C", i18n::tr("Copy selected rule(s)")),
                 ],
                 footer: "NFUA OS",
             },
@@ -1082,6 +1093,13 @@ impl FirewallApp {
                 let _ = aw.surf.present(conn, aw.win.window, aw.win.gc, aw.win.depth);
             }
         };
+        let close_dlg_desc = if i18n::current_locale() == "en" {
+            "Close active dialog"
+        } else if i18n::current_locale() == "uk" {
+            "Закрити активне діалогове вікно"
+        } else {
+            i18n::tr("Close")
+        };
         dialogs::show_shortcuts_dialog(
             &self.conn,
             self.screen_num,
@@ -1089,29 +1107,50 @@ impl FirewallApp {
             &mut self.text,
             self.scale,
             self.pal.is_light,
-            "NFUA Firewall Keyboard Shortcuts",
+            i18n::tr("NFUA Firewall Keyboard Shortcuts"),
             &[
                 (
-                    "General",
+                    i18n::tr("General"),
                     &[
-                        ("F5", "Refresh firewall state"),
-                        ("Alt+Left", "Back (Control Panel)"),
-                        ("Esc", "Close active dialog"),
+                        ("F5", i18n::tr("Refresh firewall state")),
+                        ("Alt+Left", i18n::tr("Back (Control Panel)")),
+                        ("Esc", close_dlg_desc),
                     ],
                 ),
                 (
-                    "Advanced Security (wf.msc)",
+                    i18n::tr("Advanced Security (wf.msc)"),
                     &[
-                        ("Enter", "Open Properties for selected rule"),
-                        ("Delete", "Delete selected rule(s)"),
-                        ("Ctrl+C", "Copy selected rule(s) to clipboard"),
-                        ("Up / Down", "Select rule row"),
+                        ("Enter", i18n::tr("Open Properties for selected rule")),
+                        ("Delete", i18n::tr("Delete selected rule(s)")),
+                        ("Ctrl+C", i18n::tr("Copy selected rule(s) to clipboard")),
+                        ("Up / Down", i18n::tr("Select rule row")),
                     ],
                 ),
             ],
             &mut repaint,
         );
         self.mark_all_dirty();
+    }
+
+    fn confirm_disable_with_kill_switch(&mut self) -> Option<bool> {
+        let ks_active = self.state.kill_switch.active;
+        if ks_active {
+            let msg = if i18n::current_locale() == "uk" {
+                "Вимкнення Брандмауера NFUA також вимкне блокування без VPN (Kill Switch), дозволивши прямий вихідний трафік."
+            } else {
+                "Turning off NFUA Firewall will also turn off the VPN Kill Switch, allowing direct outbound traffic."
+            };
+            if !self.confirm(
+                i18n::tr("Turn off NFUA Firewall"),
+                i18n::tr("VPN Kill Switch"),
+                msg,
+                i18n::tr("Turn off NFUA Firewall"),
+                true,
+            ) {
+                return None;
+            }
+        }
+        Some(ks_active)
     }
 
     fn run_turn_on_flow(
@@ -1149,7 +1188,7 @@ impl FirewallApp {
         self.mark_all_dirty();
         if let Some(rules) = chosen_rules {
             self.cpl_view.switch_pending = Some(true);
-            self.dispatch_change("Turn on NFUA Firewall", back_to, None, move |c| {
+            self.dispatch_change(i18n::tr("Turn on NFUA Firewall"), back_to, None, move |c| {
                 c.set_enabled(true, &rules)?;
                 for (p, v) in then_block {
                     c.set_block_all(&p, v)?;
@@ -1168,6 +1207,12 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| nfua_common_rs::paths::home_dir().to_string_lossy().to_string());
     let mode = if save { "--save" } else { "--open" };
+    let json_filter = if i18n::current_locale() == "uk" {
+        "Політика брандмауера (*.json)|*.json".to_string()
+    } else {
+        "Firewall policy (*.json)|*.json".to_string()
+    };
+    let all_filter = format!("{}|*", i18n::tr("All files"));
     let mut cmd = Command::new("nfua-filedialog");
     cmd.args([
         mode,
@@ -1176,9 +1221,9 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
         "--dir",
         &dir,
         "--filter",
-        "Firewall policy (*.json)|*.json",
+        &json_filter,
         "--filter",
-        "All files|*",
+        &all_filter,
     ]);
     if save && !default_name.is_empty() {
         cmd.args(["--name", default_name]);
@@ -1253,6 +1298,7 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
         self.mark_all_dirty();
         if let Some(fields) = res {
             let name = fields["name"].as_str().unwrap_or("app").to_string();
+            let allow_lbl = i18n::tr("Allow");
             if let Some(app_key) = fields.get("app_key").and_then(Value::as_str) {
                 let key = app_key.to_string();
                 let want_priv = fields["private"].as_bool().unwrap_or(false);
@@ -1262,12 +1308,12 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                     .find(|a| a.key == key);
                 let pv = want_priv || cur.as_ref().map(|a| a.private).unwrap_or(false);
                 let pb = want_pub || cur.as_ref().map(|a| a.public).unwrap_or(false);
-                self.dispatch_change(format!("Allow {name}"), None, None, move |c| {
+                self.dispatch_change(format!("{allow_lbl} {name}"), None, None, move |c| {
                     c.set_allowed_app(&key, pv, pb)?;
                     Ok(None)
                 });
             } else {
-                self.dispatch_change(format!("Allow {name}"), None, None, move |c| {
+                self.dispatch_change(format!("{allow_lbl} {name}"), None, None, move |c| {
                     c.add_rule(&fields)?;
                     Ok(None)
                 });
@@ -1312,6 +1358,7 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
         self.mark_all_dirty();
         if let Some(fields) = res {
             let name = fields["name"].as_str().unwrap_or("app").to_string();
+            let allow_lbl = i18n::tr("Allow");
             if let Some(app_key) = fields.get("app_key").and_then(Value::as_str) {
                 let key = app_key.to_string();
                 let want_priv = fields["private"].as_bool().unwrap_or(false);
@@ -1321,12 +1368,12 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                     .find(|a| a.key == key);
                 let pv = want_priv || cur.as_ref().map(|a| a.private).unwrap_or(false);
                 let pb = want_pub || cur.as_ref().map(|a| a.public).unwrap_or(false);
-                self.dispatch_change(format!("Allow {name}"), None, None, move |c| {
+                self.dispatch_change(format!("{allow_lbl} {name}"), None, None, move |c| {
                     c.set_allowed_app(&key, pv, pb)?;
                     Ok(None)
                 });
             } else {
-                self.dispatch_change(format!("Allow {name}"), None, None, move |c| {
+                self.dispatch_change(format!("{allow_lbl} {name}"), None, None, move |c| {
                     c.add_rule(&fields)?;
                     Ok(None)
                 });
@@ -1393,8 +1440,12 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                     &mut repaint,
                 );
                 if let Some(fields) = res {
-                    let name = fields["name"].as_str().unwrap_or("Rule").to_string();
-                    self.dispatch_change(format!("New Rule \u{201c}{name}\u{201d}"), None, None, move |c| {
+                    let name = fields["name"]
+                        .as_str()
+                        .unwrap_or_else(|| i18n::tr("Rule"))
+                        .to_string();
+                    let new_prefix = i18n::tr("New Rule...").trim_end_matches("...");
+                    self.dispatch_change(format!("{new_prefix} \u{201c}{name}\u{201d}"), None, None, move |c| {
                         c.add_rule(&fields)?;
                         Ok(None)
                     });
@@ -1424,8 +1475,14 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                     return;
                 }
                 if self.state.enabled {
+                    let Some(ks_active) = self.confirm_disable_with_kill_switch() else {
+                        return;
+                    };
                     self.cpl_view.switch_pending = Some(false);
-                    self.dispatch_change("Turn off NFUA Firewall", None, None, |c| {
+                    self.dispatch_change(i18n::tr("Turn off NFUA Firewall"), None, None, move |c| {
+                        if ks_active {
+                            c.set_vpn_kill_switch(false)?;
+                        }
                         c.set_enabled(false, &[])?;
                         Ok(None)
                     });
@@ -1437,7 +1494,7 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                     .unwrap_or(false)
                 {
                     self.cpl_view.switch_pending = Some(true);
-                    self.dispatch_change("Turn on NFUA Firewall", None, None, |c| {
+                    self.dispatch_change(i18n::tr("Turn on NFUA Firewall"), None, None, |c| {
                         c.set_enabled(true, &[])?;
                         Ok(None)
                     });
@@ -1446,7 +1503,10 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                 }
             }
             CplHit::KillSwitchOff => {
-                self.dispatch_change("Turn off VPN Kill Switch", None, None, |c| {
+                if self.effective_gate().is_some() || self.busy_title.is_some() {
+                    return;
+                }
+                self.dispatch_change(i18n::tr("Turn off Kill Switch"), None, None, |c| {
                     c.set_vpn_kill_switch(false)?;
                     Ok(None)
                 });
@@ -1487,8 +1547,13 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                 if let Some(cat) = picked {
                     if cat != cur_cat {
                         let ifc = iface.clone();
+                        let chg_title = if i18n::current_locale() == "uk" {
+                            format!("Профіль мережі {iface}")
+                        } else {
+                            format!("Network profile of {iface}")
+                        };
                         self.dispatch_change(
-                            format!("Network profile of {iface}"),
+                            chg_title,
                             None,
                             None,
                             move |c| {
@@ -1518,11 +1583,12 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                 }
             }
             CplHit::RisksLink => {
-                self.show_alert(
-                    "Allowing apps",
-                    "An allowed app's ports accept connections from other computers. Allow only apps you know, and on Private networks only when you can. ufw allows ports, not programs: any program that listens on an allowed port is reachable.",
-                    "info",
-                );
+                let body = if i18n::current_locale() == "uk" {
+                    "Порти дозволеної програми приймають підключення з інших комп’ютерів. Дозволяйте лише відомі вам програми й у приватних мережах, коли це можливо. ufw відкриває порти, а не окремі програми: будь-яка програма, що слухає дозволений порт, буде доступною."
+                } else {
+                    "An allowed app's ports accept connections from other computers. Allow only apps you know, and on Private networks only when you can. ufw allows ports, not programs: any program that listens on an allowed port is reachable."
+                };
+                self.show_alert(i18n::tr("Allowing apps"), body, "info");
             }
             CplHit::AppRow(key) => {
                 self.cpl_view.selected_app_key = Some(key);
@@ -1578,10 +1644,21 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                         if a.rules.is_empty() {
                             return;
                         }
-                        let msg = format!("Are you sure you want to remove the rules for \u{201c}{}\u{201d}?", a.name);
-                        if self.confirm("Remove an app", "Remove allowed app?", &msg, "Remove", true) {
+                        let app_disp = i18n::tr_dyn(&a.name);
+                        let msg = if i18n::current_locale() == "uk" {
+                            format!("Ви справді хочете вилучити правила для «{app_disp}»?")
+                        } else {
+                            format!("Are you sure you want to remove the rules for \u{201c}{app_disp}\u{201d}?")
+                        };
+                        if self.confirm(
+                            i18n::tr("Remove an app"),
+                            i18n::tr("Remove allowed app?"),
+                            &msg,
+                            i18n::tr("Remove"),
+                            true,
+                        ) {
                             let ids = a.rules;
-                            self.dispatch_change(format!("Remove {}", a.name), None, None, move |c| {
+                            self.dispatch_change(format!("{} {app_disp}", i18n::tr("Remove")), None, None, move |c| {
                                 c.delete_rules(&ids)?;
                                 Ok(None)
                             });
@@ -1600,7 +1677,7 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                 }
                 let names: Vec<String> = todo.iter().map(|t| t.3.clone()).collect();
                 self.dispatch_change(
-                    format!("Allowed apps ({})", names.join(", ")),
+                    format!("{} ({})", i18n::tr("Allowed apps"), names.join(", ")),
                     Some(CplPage::Status),
                     None,
                     move |c| {
@@ -1658,18 +1735,25 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                 if d.on && !self.state.enabled {
                     self.run_turn_on_flow(steps, None, Some(CplPage::Status));
                 } else if !d.on && self.state.enabled {
+                    let Some(ks_active) = self.confirm_disable_with_kill_switch() else {
+                        return;
+                    };
+                    self.cpl_view.switch_pending = Some(false);
                     self.dispatch_change(
-                        "Turn off NFUA Firewall",
+                        i18n::tr("Turn off NFUA Firewall"),
                         Some(CplPage::Status),
                         None,
-                        |c| {
+                        move |c| {
+                            if ks_active {
+                                c.set_vpn_kill_switch(false)?;
+                            }
                             c.set_enabled(false, &[])?;
                             Ok(None)
                         },
                     );
                 } else if !steps.is_empty() {
                     self.dispatch_change(
-                        "Block all incoming connections",
+                        i18n::tr("Block all incoming connections, including allowed apps"),
                         Some(CplPage::Status),
                         None,
                         move |c| {
@@ -1685,16 +1769,16 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
             }
             CplHit::RestoreDefaults => {
                 if self.confirm(
-                    "Restore Defaults Confirmation",
-                    "Restore default settings?",
-                    "Are you sure you want to restore your NFUA Firewall default settings? Every rule will be removed and ufw will be turned off.",
-                    "Restore defaults",
+                    i18n::tr("Restore Defaults Confirmation"),
+                    i18n::tr("Restore default settings?"),
+                    i18n::tr("Are you sure you want to restore your NFUA Firewall default settings? Every rule will be removed and ufw will be turned off."),
+                    i18n::tr("Restore defaults"),
                     true,
                 ) {
                     self.dispatch_change(
-                        "Restore defaults",
+                        i18n::tr("Restore defaults"),
                         Some(CplPage::Status),
-                        Some("Default settings restored.".into()),
+                        Some(i18n::tr("Default settings restored.").into()),
                         |c| Ok(Some(c.restore_defaults()?)),
                     );
                 }
@@ -1778,8 +1862,12 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                     &mut repaint,
                 );
                 if let Some(fields) = res {
-                    let name = fields["name"].as_str().unwrap_or("Rule").to_string();
-                    self.dispatch_change(format!("New Rule \u{201c}{name}\u{201d}"), None, None, move |c| {
+                    let name = fields["name"]
+                        .as_str()
+                        .unwrap_or_else(|| i18n::tr("Rule"))
+                        .to_string();
+                    let new_prefix = i18n::tr("New Rule...").trim_end_matches("...");
+                    self.dispatch_change(format!("{new_prefix} \u{201c}{name}\u{201d}"), None, None, move |c| {
                         c.add_rule(&fields)?;
                         Ok(None)
                     });
@@ -1797,10 +1885,13 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                 if sel.is_empty() {
                     return;
                 }
+                let verb = if on { i18n::tr("Enable") } else { i18n::tr("Disable") };
                 let title = if sel.len() == 1 {
-                    format!("{} {}", if on { "Enable" } else { "Disable" }, sel[0].1)
+                    format!("{verb} {}", sel[0].1)
+                } else if i18n::current_locale() == "uk" {
+                    format!("{verb} ({})", sel.len())
                 } else {
-                    format!("{} {} rules", if on { "Enable" } else { "Disable" }, sel.len())
+                    format!("{verb} {} rules", sel.len())
                 };
                 let ids: Vec<String> = sel.into_iter().map(|(id, _)| id).collect();
                 self.dispatch_change(title, None, None, move |c| {
@@ -1819,16 +1910,29 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                 if sel.is_empty() {
                     return;
                 }
-                let desc = if sel.len() == 1 {
-                    format!("Are you sure you want to delete the rule \u{201c}{}\u{201d}?", sel[0].1)
-                } else {
-                    format!("Are you sure you want to delete these {} rules?", sel.len())
-                };
-                if self.confirm("Delete Rule", "Delete selected rule(s)?", &desc, "Delete", true) {
-                    let title = if sel.len() == 1 {
-                        format!("Delete {}", sel[0].1)
+                let (head, desc) = if sel.len() == 1 {
+                    let d = if i18n::current_locale() == "uk" {
+                        format!("Ви справді хочете видалити правило «{}»?", sel[0].1)
                     } else {
-                        format!("Delete {} rules", sel.len())
+                        format!("Are you sure you want to delete the rule \u{201c}{}\u{201d}?", sel[0].1)
+                    };
+                    (i18n::tr("Delete selected rule?"), d)
+                } else {
+                    let d = if i18n::current_locale() == "uk" {
+                        format!("Ви справді хочете видалити вибрані правила ({})?", sel.len())
+                    } else {
+                        format!("Are you sure you want to delete these {} rules?", sel.len())
+                    };
+                    (i18n::tr("Delete selected rule(s)?"), d)
+                };
+                if self.confirm(i18n::tr("Delete Rule"), head, &desc, i18n::tr("Delete"), true) {
+                    let del_lbl = i18n::tr("Delete");
+                    let title = if sel.len() == 1 {
+                        format!("{del_lbl} {}", sel[0].1)
+                    } else if i18n::current_locale() == "uk" {
+                        format!("{del_lbl} ({})", sel.len())
+                    } else {
+                        format!("{del_lbl} {} rules", sel.len())
                     };
                     let ids: Vec<String> = sel.into_iter().map(|(id, _)| id).collect();
                     self.dispatch_change(title, None, None, move |c| {
@@ -1856,8 +1960,12 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                         self.state.builtin.iter().find(|b| format!("builtin:{}", b.name) == rid).map(|b| FwRule {
                             id: rid.clone(),
                             name: b.name.clone(),
-                            group: "Core Networking (ufw before.rules)".into(),
-                            description: format!("Always allowed by {}:\n{}", b.file, b.raw),
+                            group: i18n::tr("Core Networking (ufw before.rules)").into(),
+                            description: if i18n::current_locale() == "uk" {
+                                format!("Завжди дозволено в {}:\n{}", b.file, b.raw)
+                            } else {
+                                format!("Always allowed by {}:\n{}", b.file, b.raw)
+                            },
                             direction: "in".into(),
                             action: "allow".into(),
                             protocol: b.protocol.clone(),
@@ -1867,7 +1975,7 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                             remote_addresses: Vec::new(),
                             profiles: vec!["private".into(), "public".into()],
                             app: String::new(),
-                            program: "System".into(),
+                            program: i18n::tr("System").into(),
                             interface: String::new(),
                             origin: "builtin".into(),
                             enabled: true,
@@ -1904,9 +2012,27 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                         &self.pal,
                         &mut repaint,
                     );
-                    if let Some(fields) = edited {
+                    if self.adv_win.is_some() {
+                        if let Some(fields) = edited {
+                            let name = fields["name"].as_str().unwrap_or(&r.name).to_string();
+                            let chg = if i18n::current_locale() == "uk" {
+                                format!("Змінити «{name}»")
+                            } else {
+                                format!("Change \u{201c}{name}\u{201d}")
+                            };
+                            self.dispatch_change(chg, None, None, move |c| {
+                                c.update_rule(&rid, &fields)?;
+                                Ok(None)
+                            });
+                        }
+                    } else if let Some(fields) = edited {
                         let name = fields["name"].as_str().unwrap_or(&r.name).to_string();
-                        self.dispatch_change(format!("Change \u{201c}{name}\u{201d}"), None, None, move |c| {
+                        let chg = if i18n::current_locale() == "uk" {
+                            format!("Змінити «{name}»")
+                        } else {
+                            format!("Change \u{201c}{name}\u{201d}")
+                        };
+                        self.dispatch_change(chg, None, None, move |c| {
                             c.update_rule(&rid, &fields)?;
                             Ok(None)
                         });
@@ -1955,7 +2081,14 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                     if want.enabled && !self.state.enabled {
                         self.run_turn_on_flow(block, log, None);
                     } else if !want.enabled && self.state.enabled {
-                        self.dispatch_change("Turn off NFUA Firewall", None, None, move |c| {
+                        let Some(ks_active) = self.confirm_disable_with_kill_switch() else {
+                            return;
+                        };
+                        self.cpl_view.switch_pending = Some(false);
+                        self.dispatch_change(i18n::tr("Turn off NFUA Firewall"), None, None, move |c| {
+                            if ks_active {
+                                c.set_vpn_kill_switch(false)?;
+                            }
                             c.set_enabled(false, &[])?;
                             if let Some(l) = log {
                                 c.set_logging(&l)?;
@@ -1963,7 +2096,7 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                             Ok(None)
                         });
                     } else if !block.is_empty() || log.is_some() {
-                        self.dispatch_change("Firewall Properties", None, None, move |c| {
+                        self.dispatch_change(i18n::tr("Firewall Properties"), None, None, move |c| {
                             for (p, v) in block {
                                 c.set_block_all(&p, v)?;
                             }
@@ -1978,7 +2111,11 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
             "ruleset" => {
                 let content = match self.client.get_ruleset() {
                     Ok(txt) => txt,
-                    Err(e) => format!("Could not read the ruleset: {}", e.message),
+                    Err(e) => if i18n::current_locale() == "uk" {
+                        format!("Не вдалося прочитати набір правил: {}", e.message)
+                    } else {
+                        format!("Could not read the ruleset: {}", e.message)
+                    },
                 };
                 let parent = self.active_parent_window();
                 let conn = &self.conn;
@@ -1999,7 +2136,7 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                     &mut self.text,
                     &mut self.icons,
                     &mut self.clipboard,
-                    "Current ruleset",
+                    i18n::tr("Current ruleset"),
                     &content,
                     self.scale,
                     &self.pal,
@@ -2007,7 +2144,7 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                 );
             }
             "export_list" => {
-                let cols: Vec<&str> = COLUMNS.iter().map(|c| c.1).collect();
+                let cols: Vec<&str> = COLUMNS.iter().map(|c| i18n::tr(c.1)).collect();
                 let rows: Vec<Vec<String>> = self
                     .adv_view
                     .visible_row_cache
@@ -2039,72 +2176,128 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                     }
                 ));
                 match fs::write(&out_path, txt) {
-                    Ok(()) => self.show_alert(
-                        "Export List",
-                        &format!("Exported {} rules to {}.", rows.len(), out_path.display()),
-                        "info",
-                    ),
-                    Err(e) => self.show_alert("Export List", &format!("Could not write file: {e}"), "error"),
+                    Ok(()) => {
+                        let msg = if i18n::current_locale() == "uk" {
+                            format!("Експортовано {} правил до {}.", rows.len(), out_path.display())
+                        } else {
+                            format!("Exported {} rules to {}.", rows.len(), out_path.display())
+                        };
+                        self.show_alert(i18n::tr("Export List"), &msg, "info");
+                    }
+                    Err(e) => {
+                        let msg = if i18n::current_locale() == "uk" {
+                            format!("Не вдалося записати файл: {e}")
+                        } else {
+                            format!("Could not write file: {e}")
+                        };
+                        self.show_alert(i18n::tr("Export List"), &msg, "error");
+                    }
                 }
             }
             "export_policy" => match self.client.export_policy() {
                 Ok(txt) => {
                     let fallback = nfua_common_rs::paths::home_dir().join("firewall-policy.json");
-                    let Some(out_path) =
-                        Self::pick_policy_file(true, "Export Firewall Policy", "firewall-policy.json", fallback)
-                    else {
+                    let Some(out_path) = Self::pick_policy_file(
+                        true,
+                        i18n::tr("Export Firewall Policy"),
+                        "firewall-policy.json",
+                        fallback,
+                    ) else {
                         return;
                     };
                     match fs::write(&out_path, txt) {
-                        Ok(()) => self.show_alert(
-                            "Export Policy",
-                            &format!("Policy successfully exported to {}.", out_path.display()),
-                            "info",
-                        ),
-                        Err(e) => self.show_alert("Export Policy", &format!("Write failed: {e}"), "error"),
+                        Ok(()) => {
+                            let msg = if i18n::current_locale() == "uk" {
+                                format!("Політику успішно експортовано до {}.", out_path.display())
+                            } else {
+                                format!("Policy successfully exported to {}.", out_path.display())
+                            };
+                            self.show_alert(i18n::tr("Export Policy"), &msg, "info");
+                        }
+                        Err(e) => {
+                            let msg = if i18n::current_locale() == "uk" {
+                                format!("Помилка запису: {e}")
+                            } else {
+                                format!("Write failed: {e}")
+                            };
+                            self.show_alert(i18n::tr("Export Policy"), &msg, "error");
+                        }
                     }
                 }
-                Err(e) => self.show_alert("Export Policy", &format!("Could not export: {}", e.message), "error"),
+                Err(e) => {
+                    let msg = if i18n::current_locale() == "uk" {
+                        format!("Не вдалося експортувати: {}", e.message)
+                    } else {
+                        format!("Could not export: {}", e.message)
+                    };
+                    self.show_alert(i18n::tr("Export Policy"), &msg, "error");
+                }
             },
             "import_policy" => {
                 let fallback = nfua_common_rs::paths::home_dir().join("firewall-policy.json");
-                let Some(path) =
-                    Self::pick_policy_file(false, "Import Firewall Policy", "firewall-policy.json", fallback)
-                else {
+                let Some(path) = Self::pick_policy_file(
+                    false,
+                    i18n::tr("Import Firewall Policy"),
+                    "firewall-policy.json",
+                    fallback,
+                ) else {
                     return;
                 };
                 match model::read_text_capped(&path, model::POLICY_MAX_BYTES) {
                     Ok(txt) => match serde_json::from_str::<Value>(&txt) {
                         Ok(pol) => {
                             let n = pol["rules"].as_array().map(|a| a.len()).unwrap_or(0);
-                            let msg = format!(
-                                "Importing {} will overwrite all current firewall rules ({n} rules; current rules are exported first). Continue?",
-                                path.display()
-                            );
-                            if self.confirm(ADV_TITLE, "Import Firewall Policy?", &msg, "Import", true) {
-                                self.dispatch_change("Import Policy", None, None, move |c| {
+                            let msg = if i18n::current_locale() == "uk" {
+                                format!(
+                                    "Імпорт {} перезапише всі поточні правила брандмауера ({n} правил; поточні правила спочатку експортуються). Продовжити?",
+                                    path.display()
+                                )
+                            } else {
+                                format!(
+                                    "Importing {} will overwrite all current firewall rules ({n} rules; current rules are exported first). Continue?",
+                                    path.display()
+                                )
+                            };
+                            if self.confirm(
+                                i18n::tr(ADV_TITLE),
+                                i18n::tr("Import Firewall Policy?"),
+                                &msg,
+                                i18n::tr("Import"),
+                                true,
+                            ) {
+                                self.dispatch_change(i18n::tr("Import Policy"), None, None, move |c| {
                                     Ok(Some(c.import_policy(&txt)?))
                                 });
                             }
                         }
-                        Err(e) => self.show_alert("Import Policy", &format!("Not a valid policy file: {e}"), "error"),
+                        Err(e) => {
+                            let msg = if i18n::current_locale() == "uk" {
+                                format!("Некоректний файл політики: {e}")
+                            } else {
+                                format!("Not a valid policy file: {e}")
+                            };
+                            self.show_alert(i18n::tr("Import Policy"), &msg, "error");
+                        }
                     },
-                    Err(e) => self.show_alert(
-                        "Import Policy",
-                        &format!("Could not read {}: {e}", path.display()),
-                        "error",
-                    ),
+                    Err(e) => {
+                        let msg = if i18n::current_locale() == "uk" {
+                            format!("Не вдалося прочитати {}: {e}", path.display())
+                        } else {
+                            format!("Could not read {}: {e}", path.display())
+                        };
+                        self.show_alert(i18n::tr("Import Policy"), &msg, "error");
+                    }
                 }
             }
             "restore" => {
                 if self.confirm(
-                    ADV_TITLE,
-                    "Restore Default Policy?",
-                    "Restoring the default policy will remove every firewall rule and turn the firewall off (ufw reset). An export of the rules is saved first. Are you sure?",
-                    "Restore",
+                    i18n::tr(ADV_TITLE),
+                    i18n::tr("Restore Default Policy?"),
+                    i18n::tr("Restoring the default policy will remove every firewall rule and turn the firewall off (ufw reset). An export of the rules is saved first. Are you sure?"),
+                    i18n::tr("Restore"),
                     true,
                 ) {
-                    self.dispatch_change("Restore Default Policy", None, None, |c| {
+                    self.dispatch_change(i18n::tr("Restore Default Policy"), None, None, |c| {
                         Ok(Some(c.restore_defaults()?))
                     });
                 }
@@ -2125,42 +2318,69 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
         match which {
             "profile" => {
                 let p = self.settings.filters.profile.as_str();
-                items.push(MenuItem::action(
-                    "private",
-                    if p == "private" { "\u{2713} Filter by Private Profile" } else { "Filter by Private Profile" },
-                ));
-                items.push(MenuItem::action(
-                    "public",
-                    if p == "public" { "\u{2713} Filter by Public Profile" } else { "Filter by Public Profile" },
-                ));
+                let priv_lbl = if p == "private" {
+                    i18n::tr("✓ Filter by Private Profile").to_string()
+                } else {
+                    i18n::tr("Filter by Private Profile").to_string()
+                };
+                let pub_base = if i18n::current_locale() == "uk" {
+                    "Фільтр: публічний профіль".to_string()
+                } else if i18n::current_locale() == "en" {
+                    "Filter by Public Profile".to_string()
+                } else {
+                    format!("{} ({})", i18n::tr("Filter by Profile"), i18n::tr("Public Network"))
+                };
+                let pub_lbl = if p == "public" {
+                    format!("\u{2713} {pub_base}")
+                } else {
+                    pub_base
+                };
+                items.push(MenuItem::action("private", priv_lbl));
+                items.push(MenuItem::action("public", pub_lbl));
             }
             "state" => {
                 let s = self.settings.filters.state.as_str();
                 items.push(MenuItem::action(
                     "enabled",
-                    if s == "enabled" { "\u{2713} Filter by Enabled" } else { "Filter by Enabled" },
+                    if s == "enabled" {
+                        i18n::tr("✓ Filter by Enabled")
+                    } else {
+                        i18n::tr("Filter by Enabled")
+                    },
                 ));
                 items.push(MenuItem::action(
                     "disabled",
-                    if s == "disabled" { "\u{2713} Filter by Disabled" } else { "Filter by Disabled" },
+                    if s == "disabled" {
+                        i18n::tr("✓ Filter by Disabled")
+                    } else {
+                        i18n::tr("Filter by Disabled")
+                    },
                 ));
             }
             _ => {
                 let dir = if self.adv_view.node == AdvNode::Outbound { "out" } else { "in" };
                 let groups = group_list(&rows_for_direction(&self.state, dir));
                 let cur = self.settings.filters.group.as_str();
+                let grp_prefix = i18n::tr("Filter by Group");
                 for g in groups {
+                    let g_disp = i18n::tr_dyn(&g);
                     let lbl = if cur == g {
-                        format!("\u{2713} Filter by {g}")
+                        if i18n::current_locale() == "en" {
+                            format!("\u{2713} Filter by {g_disp}")
+                        } else {
+                            format!("\u{2713} {grp_prefix}: {g_disp}")
+                        }
+                    } else if i18n::current_locale() == "en" {
+                        format!("Filter by {g_disp}")
                     } else {
-                        format!("Filter by {g}")
+                        format!("{grp_prefix}: {g_disp}")
                     };
                     items.push(MenuItem::action(format!("grp:{g}"), lbl));
                 }
             }
         }
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("clear", "Clear All Filters"));
+        items.push(MenuItem::action("clear", i18n::tr("Clear All Filters")));
 
         let conn = &self.conn;
         let cpl_ref = self.cpl_win.as_ref();
@@ -2223,53 +2443,88 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
             let sel = self.adv_view.selected_rows();
             let editable = sel.iter().any(|r| !r.readonly);
             let items: Vec<MenuItem> = match idx {
-                0 => vec![MenuItem::action("exit", "Exit").with_shortcut("Alt+F4")],
+                0 => vec![MenuItem::action("exit", i18n::tr("Exit")).with_shortcut("Alt+F4")],
                 1 => {
                     let mut v = Vec::new();
                     if matches!(self.adv_view.node, AdvNode::Inbound | AdvNode::Outbound) {
-                        v.push(MenuItem::action("new", "New Rule...").with_enabled(gate_none && rules_ok));
+                        v.push(MenuItem::action("new", i18n::tr("New Rule...")).with_enabled(gate_none && rules_ok));
                         v.push(MenuItem::Separator);
-                        v.push(MenuItem::action("enable", "Enable Rule").with_enabled(editable && gate_none));
-                        v.push(MenuItem::action("disable", "Disable Rule").with_enabled(editable && gate_none));
-                        v.push(MenuItem::action("delete", "Delete").with_shortcut("Del").with_enabled(editable && gate_none));
+                        v.push(MenuItem::action("enable", i18n::tr("Enable Rule")).with_enabled(editable && gate_none));
+                        v.push(MenuItem::action("disable", i18n::tr("Disable Rule")).with_enabled(editable && gate_none));
+                        v.push(MenuItem::action("delete", i18n::tr("Delete")).with_shortcut("Del").with_enabled(editable && gate_none));
                         v.push(MenuItem::Separator);
                     }
                     if self.adv_view.node == AdvNode::Root {
-                        v.push(MenuItem::action("import_policy", "Import Policy...").with_enabled(gate_none));
-                        v.push(MenuItem::action("export_policy", "Export Policy...").with_enabled(rules_ok));
-                        v.push(MenuItem::action("restore", "Restore Default Policy").with_enabled(gate_none));
+                        v.push(MenuItem::action("import_policy", i18n::tr("Import Policy...")).with_enabled(gate_none));
+                        v.push(MenuItem::action("export_policy", i18n::tr("Export Policy...")).with_enabled(rules_ok));
+                        v.push(MenuItem::action("restore", i18n::tr("Restore Default Policy")).with_enabled(gate_none));
                         v.push(MenuItem::Separator);
                     }
-                    v.push(MenuItem::action("refresh", "Refresh").with_shortcut("F5"));
-                    v.push(MenuItem::action("export_list", "Export List..."));
+                    v.push(MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"));
+                    v.push(MenuItem::action("export_list", i18n::tr("Export List...")));
                     v.push(MenuItem::Separator);
                     v.push(
-                        MenuItem::action("properties", "Properties")
+                        MenuItem::action("properties", i18n::tr("Properties"))
                             .with_shortcut("Enter")
                             .with_enabled(self.adv_view.node == AdvNode::Root || sel.len() == 1),
                     );
-                    v.push(MenuItem::action("help", "Help"));
+                    v.push(MenuItem::action("help", i18n::tr("Help")));
                     v
                 }
                 2 => {
                     let cur = self.settings.theme.as_str();
                     let theme_sub = vec![
-                        MenuItem::action("theme_follow", if cur == "follow" { "\u{2713} Follow the Shell" } else { "Follow the Shell" }),
-                        MenuItem::action("theme_dark", if cur == "dark" { "\u{2713} Dark" } else { "Dark" }),
-                        MenuItem::action("theme_light", if cur == "light" { "\u{2713} Light" } else { "Light" }),
+                        MenuItem::action(
+                            "theme_follow",
+                            if cur == "follow" {
+                                format!("\u{2713} {}", i18n::tr("Follow the Shell"))
+                            } else {
+                                i18n::tr("Follow the Shell").into()
+                            },
+                        ),
+                        MenuItem::action(
+                            "theme_dark",
+                            if cur == "dark" {
+                                format!("\u{2713} {}", i18n::tr("Dark"))
+                            } else {
+                                i18n::tr("Dark").into()
+                            },
+                        ),
+                        MenuItem::action(
+                            "theme_light",
+                            if cur == "light" {
+                                format!("\u{2713} {}", i18n::tr("Light"))
+                            } else {
+                                i18n::tr("Light").into()
+                            },
+                        ),
                     ];
                     vec![
-                        MenuItem::action("pane", if self.adv_view.show_actions { "\u{2713} Action Pane" } else { "Action Pane" }),
-                        MenuItem::action("tree", if self.adv_view.show_tree { "\u{2713} Show/Hide Console Tree" } else { "Show/Hide Console Tree" }),
-                        MenuItem::submenu("Theme", theme_sub),
+                        MenuItem::action(
+                            "pane",
+                            if self.adv_view.show_actions {
+                                format!("\u{2713} {}", i18n::tr("Action Pane"))
+                            } else {
+                                i18n::tr("Action Pane").into()
+                            },
+                        ),
+                        MenuItem::action(
+                            "tree",
+                            if self.adv_view.show_tree {
+                                format!("\u{2713} {}", i18n::tr("Show/Hide Console Tree"))
+                            } else {
+                                i18n::tr("Show/Hide Console Tree").into()
+                            },
+                        ),
+                        MenuItem::submenu(i18n::tr("Theme"), theme_sub),
                         MenuItem::Separator,
-                        MenuItem::action("refresh", "Refresh").with_shortcut("F5"),
+                        MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"),
                     ]
                 }
                 _ => vec![
-                    MenuItem::action("shortcuts", "Keyboard Shortcuts"),
+                    MenuItem::action("shortcuts", i18n::tr("Keyboard Shortcuts")),
                     MenuItem::Separator,
-                    MenuItem::action("about", "About NFUA Firewall"),
+                    MenuItem::action("about", i18n::tr("About NFUA Firewall")),
                 ],
             };
 
@@ -2319,18 +2574,18 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
         let editable = sel.iter().any(|r| !r.readonly);
         let mut items = Vec::new();
         if matches!(self.adv_view.node, AdvNode::Inbound | AdvNode::Outbound) {
-            items.push(MenuItem::action("new", "New Rule...").with_enabled(gate_none && rules_ok));
+            items.push(MenuItem::action("new", i18n::tr("New Rule...")).with_enabled(gate_none && rules_ok));
             items.push(MenuItem::Separator);
-            items.push(MenuItem::action("enable", "Enable Rule").with_enabled(editable && gate_none));
-            items.push(MenuItem::action("disable", "Disable Rule").with_enabled(editable && gate_none));
-            items.push(MenuItem::action("delete", "Delete").with_shortcut("Del").with_enabled(editable && gate_none));
+            items.push(MenuItem::action("enable", i18n::tr("Enable Rule")).with_enabled(editable && gate_none));
+            items.push(MenuItem::action("disable", i18n::tr("Disable Rule")).with_enabled(editable && gate_none));
+            items.push(MenuItem::action("delete", i18n::tr("Delete")).with_shortcut("Del").with_enabled(editable && gate_none));
             items.push(MenuItem::Separator);
         }
-        items.push(MenuItem::action("copy", "Copy").with_shortcut("Ctrl+C").with_enabled(!sel.is_empty()));
-        items.push(MenuItem::action("refresh", "Refresh").with_shortcut("F5"));
+        items.push(MenuItem::action("copy", i18n::tr("Copy")).with_shortcut("Ctrl+C").with_enabled(!sel.is_empty()));
+        items.push(MenuItem::action("refresh", i18n::tr("Refresh")).with_shortcut("F5"));
         items.push(MenuItem::Separator);
-        items.push(MenuItem::action("properties", "Properties").with_shortcut("Enter").with_enabled(sel.len() == 1));
-        items.push(MenuItem::action("help", "Help"));
+        items.push(MenuItem::action("properties", i18n::tr("Properties")).with_shortcut("Enter").with_enabled(sel.len() == 1));
+        items.push(MenuItem::action("help", i18n::tr("Help")));
 
         let conn = &self.conn;
         let cpl_ref = self.cpl_win.as_ref();
@@ -2410,9 +2665,7 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                 }
             }
             Event::Expose(e) if e.count == 0 => {
-                if Some(e.window) == cpl_id {
-                    self.present_both_if_exposed();
-                } else if Some(e.window) == adv_id {
+                if Some(e.window) == cpl_id || Some(e.window) == adv_id {
                     self.present_both_if_exposed();
                 }
             }
@@ -2534,7 +2787,6 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                         if let Some(ref mut cw) = self.cpl_win {
                             cw.dirty = true;
                         }
-                        return;
                     }
                 } else if Some(b.event) == adv_id && b.detail == 1 {
                     let (mx, my) = (b.event_x as i32, b.event_y as i32);
@@ -2628,7 +2880,7 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                                     .unwrap_or_else(|| id.clone());
                                 let title = format!(
                                     "{} {}",
-                                    if target_on { "Enable" } else { "Disable" },
+                                    if target_on { i18n::tr("Enable") } else { i18n::tr("Disable") },
                                     name
                                 );
                                 self.dispatch_change(title, None, None, move |c| {
@@ -2644,11 +2896,20 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                                     .find(|r| r.id == id)
                                     .map(|r| r.name.clone())
                                     .unwrap_or_else(|| id.clone());
-                                let desc = format!(
-                                    "Are you sure you want to delete the rule \u{201c}{name}\u{201d}?"
-                                );
-                                if self.confirm("Delete Rule", "Delete selected rule?", &desc, "Delete", true) {
-                                    self.dispatch_change(format!("Delete {name}"), None, None, move |c| {
+                                let desc = if i18n::current_locale() == "uk" {
+                                    format!("Ви справді хочете видалити правило «{name}»?")
+                                } else {
+                                    format!("Are you sure you want to delete the rule \u{201c}{name}\u{201d}?")
+                                };
+                                if self.confirm(
+                                    i18n::tr("Delete Rule"),
+                                    i18n::tr("Delete selected rule?"),
+                                    &desc,
+                                    i18n::tr("Delete"),
+                                    true,
+                                ) {
+                                    let del_lbl = i18n::tr("Delete");
+                                    self.dispatch_change(format!("{del_lbl} {name}"), None, None, move |c| {
                                         c.delete_rules(&[id])?;
                                         Ok(None)
                                     });
@@ -2755,6 +3016,13 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                         }
                     } else if alt && self.keys.is_keycode(kc, shm_surface::XK_LEFT) {
                         self.cpl_view.go_back();
+                        if let Some(ref cw) = self.cpl_win {
+                            window_geom::set_window_title(
+                                &self.conn,
+                                cw.win.window,
+                                self.cpl_view.page.title(),
+                            );
+                        }
                         self.mark_all_dirty();
                     }
                 } else if Some(k.event) == adv_id {
@@ -2856,11 +3124,15 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                             }
                             if let Some(notice) = ok_notice {
                                 let msg = if let Some(path) = val {
-                                    format!("{notice} The old rules were saved in {path}.")
+                                    if i18n::current_locale() == "uk" {
+                                        format!("{notice} Попередні правила збережено в {path}.")
+                                    } else {
+                                        format!("{notice} The old rules were saved in {path}.")
+                                    }
                                 } else {
                                     notice
                                 };
-                                self.show_alert("NFUA Firewall", &msg, "info");
+                                self.show_alert(i18n::tr("NFUA Firewall"), &msg, "info");
                             }
                         }
                         Err((kind, raw)) => {
@@ -2872,13 +3144,14 @@ fn pick_policy_file(save: bool, title: &str, default_name: &str, fallback: PathB
                             };
                             log_change(&title, log_res, &raw);
                             if kind != "Dismissed" {
-                                let text = result_message(&kind, &raw);
+                                let raw_text = result_message(&kind, &raw);
+                                let text = i18n::tr_dyn(&raw_text);
                                 let icon = if matches!(kind.as_str(), "Failed" | "Invalid" | "Bus" | "NoReply") {
                                     "error"
                                 } else {
                                     "warning"
                                 };
-                                self.show_alert("NFUA Firewall", &format!("{title}\n\n{text}"), icon);
+                                self.show_alert(i18n::tr("NFUA Firewall"), &format!("{title}\n\n{text}"), icon);
                             }
                         }
                     }
@@ -3099,7 +3372,8 @@ pub fn __nfua_applet_main() -> std::process::ExitCode {
     std::process::Termination::report(__nfua_orig_main())
 }
 
-fn __nfua_orig_main() -> ExitCode  {
+fn __nfua_orig_main() -> ExitCode {
+    i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!("{USAGE}");
@@ -3376,7 +3650,7 @@ fn __nfua_orig_main() -> ExitCode  {
         }
         // Without a wake pipe (pipe2 failed) keep a slow tick so worker results still land.
         let timeout_ms = match (&wake, idle_poll_timeout_ms(pending_ufw_reload, Instant::now())) {
-            (None, t) if t < 0 || t > 100 => 100,
+            (None, t) if !(0..=100).contains(&t) => 100,
             (_, t) => t,
         };
         unsafe {
@@ -4103,6 +4377,124 @@ mod tests {
         assert!(do_action_arg(&v(&["--do"])).is_err());
         assert!(do_action_arg(&v(&["--do", "refresh", "x"])).is_err());
         assert!(do_action_arg(&v(&["--do", "reset\nQUIT"])).is_err(), "no IPC line injection");
+    }
+
+    #[test]
+    fn test_corner_style_rounded_and_sharp_hero_and_apps() {
+        use crate::theme::CornerStyle;
+        use crate::ui_draw::MemSurface;
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = FirewallIcons::new();
+        let st_on = model::demo_mock_state(true);
+        let st_off = model::demo_mock_state(false);
+        let settings = Settings::default();
+        let net_info = HashMap::new();
+
+        for is_light in [false, true] {
+            for corners in [CornerStyle::Rounded, CornerStyle::Sharp] {
+                let pal = Palette::from_mode_with_corners(is_light, "#3898ff", corners);
+                assert_eq!(pal.corner_style, corners);
+                if corners == CornerStyle::Sharp {
+                    assert_eq!(pal.tok.r_card, 0);
+                    assert_eq!(pal.tok.r_pill, 0);
+                } else {
+                    assert!(pal.tok.r_card > 0);
+                }
+                let scale = 2.0f32;
+                let mut surf = MemSurface::new(px(1020, scale) as u32, px(680, scale) as u32);
+                let mut view = CplView::new(CplPage::Status);
+                for st in [&st_on, &st_off] {
+                    view.render(
+                        &mut surf,
+                        &mut text,
+                        &mut icons,
+                        st,
+                        &settings,
+                        &net_info,
+                        &[],
+                        None,
+                        None,
+                        None,
+                        scale,
+                        &pal,
+                    );
+                    assert!(view.hits.iter().any(|h| matches!(h.hit, CplHit::ToggleSwitch)));
+                    assert!(view.hits.iter().any(|h| matches!(h.hit, CplHit::AddRule)));
+                    // Hero card top-left corner pixel: Sharp paints border, Rounded leaves cp_page
+                    let nav_w = view.content_rect.x;
+                    let hero_x = nav_w + px(24, scale);
+                    let hero_y = px(18, scale) + px(32, scale) + px(14, scale);
+                    let corner_px = surf.pixel_rgb(hero_x, hero_y);
+                    if corners == CornerStyle::Sharp {
+                        assert_ne!(corner_px, pal.cp_page, "sharp hero card corner must be drawn");
+                    } else {
+                        assert_eq!(corner_px, pal.cp_page, "rounded hero card outer corner must remain canvas");
+                    }
+                }
+
+                let mut apps_view = CplView::new(CplPage::Apps);
+                apps_view.editing = true;
+                apps_view.render(
+                    &mut surf,
+                    &mut text,
+                    &mut icons,
+                    &st_on,
+                    &settings,
+                    &net_info,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    scale,
+                    &pal,
+                );
+                assert!(apps_view.hits.iter().any(|h| matches!(h.hit, CplHit::AppsOk)));
+                assert!(apps_view.hits.iter().any(|h| matches!(h.hit, CplHit::AppsCancel)));
+                assert!(apps_view.hits.iter().any(|h| matches!(h.hit, CplHit::AppRow(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn test_adv_card_wrapped_rules_table_badges_and_bottom_actions() {
+        use crate::theme::CornerStyle;
+        use crate::ui_draw::MemSurface;
+        let Some(mut text) = TextEngine::new(None) else {
+            return;
+        };
+        let mut icons = FirewallIcons::new();
+        let st = model::demo_mock_state(true);
+        let settings = Settings::default();
+        let scale = 2.0f32;
+
+        for corners in [CornerStyle::Rounded, CornerStyle::Sharp] {
+            let pal = Palette::from_mode_with_corners(false, "#3898ff", corners);
+            let mut surf = MemSurface::new(px(1220, scale) as u32, px(680, scale) as u32);
+            let mut adv = AdvView::new(true);
+            adv.select_node(AdvNode::Inbound);
+            adv.render(&mut surf, &mut text, &mut icons, &st, &settings, None, None, scale, &pal);
+
+            let first_id = adv
+                .visible_row_cache
+                .iter()
+                .find(|r| !r.readonly)
+                .expect("at least one editable rule")
+                .id
+                .clone();
+            adv.selected_ids.insert(first_id);
+            adv.render(&mut surf, &mut text, &mut icons, &st, &settings, None, None, scale, &pal);
+
+            assert!(adv.hits.iter().any(|h| matches!(&h.hit, AdvHit::Toolbar(k) if k == "new")));
+            assert!(adv.hits.iter().any(|h| matches!(&h.hit, AdvHit::Toolbar(k) if k == "delete")));
+            assert!(adv.hits.iter().any(|h| matches!(&h.hit, AdvHit::Toolbar(k) if k == "export_list")));
+            assert!(adv.hits.iter().any(|h| matches!(&h.hit, AdvHit::Toolbar(k) if k == "properties")));
+
+            adv.select_node(AdvNode::MonitorFw);
+            adv.render(&mut surf, &mut text, &mut icons, &st, &settings, None, None, scale, &pal);
+            assert!(!adv.visible_row_cache.is_empty());
+        }
     }
 }
 

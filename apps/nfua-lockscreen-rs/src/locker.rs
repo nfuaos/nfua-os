@@ -14,6 +14,7 @@
 
 use crate::settings::{self, APP};
 use crate::x11_util::{self, SignalPipe};
+use nfua_common_rs::i18n;
 use nfua_common_rs::ipc::InstanceLock;
 use nfua_common_rs::paths;
 use nfua_common_rs::text;
@@ -330,6 +331,7 @@ fn finish_unlocked(by: &str) -> i32 {
 
 /// Run the fail-closed lock runner (`--run-locker`).
 pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
+    let _ = i18n::reload_active_locale();
     let sig_pipe = match SignalPipe::install(false, true) {
         Ok(p) => p,
         Err(_) => return 1,
@@ -538,7 +540,7 @@ pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
                 settings::write_state_patch(patch);
                 eprintln!("{APP}: NOT LOCKED: {msg}");
                 x11_util::notify_desktop(
-                    "The PC is NOT locked yet: another program holds the keyboard or mouse. It locks as soon as that ends.",
+                    i18n::tr("The PC is NOT locked yet: another program holds the keyboard or mouse. It locks as soon as that ends."),
                 );
             }
             let backoff = (0.25 * (1u64 << fails.saturating_sub(1).min(3)) as f64).min(2.0);
@@ -563,7 +565,7 @@ pub fn run_locker(test_mode: bool, max_wait_secs: f64) -> i32 {
         );
         settings::write_state_patch(patch);
         x11_util::notify_desktop(
-            "Couldn't lock the PC: another program holds the keyboard or mouse.",
+            i18n::tr("Couldn't lock the PC: another program holds the keyboard or mouse."),
         );
         break 1;
     };

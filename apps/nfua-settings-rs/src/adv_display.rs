@@ -420,11 +420,11 @@ pub fn decode_hex(hex: &str) -> Vec<u8> {
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if clean.len() % 2 != 0 {
+    if !clean.len().is_multiple_of(2) {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
-    for pair in clean.chunks_exact(2) {
+    for pair in clean.as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16);
         let lo = (pair[1] as char).to_digit(16);
         if let (Some(h), Some(l)) = (hi, lo) {
@@ -1439,6 +1439,7 @@ impl ScdcProbe {
 /// 1. `<conn>/scdc` sysfs fixture (if present)
 /// 2. `<conn>/ddc/i2c-dev/i2c-*`
 /// 3. GPU-PCI `<conn>/device/device/i2c-*` matched by EDID 0x50 bytes (NVIDIA DRM)
+///
 /// Never globs arbitrary `/dev/i2c-*` buses!
 fn probe_connector_scdc(dc: &DrmConnector) -> ScdcProbe {
     if let Ok(raw) = fs::read(dc.path.join("scdc")) {

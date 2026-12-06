@@ -186,8 +186,8 @@ fn decode_octal_escapes(s: &str) -> String {
             && i + 3 < bytes.len()
             && bytes[i + 1..i + 4].iter().all(|b| (b'0'..=b'7').contains(b))
         {
-            let val = ((bytes[i + 1] - b'0') as u8) * 64
-                + ((bytes[i + 2] - b'0') as u8) * 8
+            let val = (bytes[i + 1] - b'0') * 64
+                + (bytes[i + 2] - b'0') * 8
                 + (bytes[i + 3] - b'0');
             out.push(val);
             i += 4;

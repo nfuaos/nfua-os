@@ -9,18 +9,29 @@
 //!      `HoldFocusAssist`, `ReleaseFocusAssist`.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File};
-use std::io::BufWriter;
+use std::fs::{self, OpenOptions};
+use std::io::{BufWriter, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use crate::store::{trim_clean, MAX_ACTIONS, MAX_ACTION_CHARS, MAX_APP_CHARS, MAX_ICON_CHARS};
 use zbus::blocking::Connection as DbusConnection;
 use zbus::interface;
+use zbus::message::Header as DbusHeader;
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedValue, Structure, Value as ZValue};
+
+pub const MAX_EVENT_QUEUE: usize = 512;
+pub const MAX_COOKIES_TOTAL: usize = 32;
+pub const MAX_COOKIES_PER_CALLER: usize = 4;
+pub const MAX_IMAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_PNG_DIM: u32 = 4096;
+pub const MAX_RAW_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_IMAGE_PATH_CHARS: usize = 4096;
 
 pub const NOTIF_SERVICE: &str = "org.freedesktop.Notifications";
 pub const NOTIF_PATH: &str = "/org/freedesktop/Notifications";
@@ -48,6 +59,8 @@ pub struct IncomingNotification {
     pub sender_pid: u32,
     pub value: Option<i32>,
     pub image_path: String,
+    pub image_icon: String,
+    pub image_bytes: Option<Vec<u8>>,
     pub image_data: Option<RawImageData>,
     pub expire_timeout: i32,
 }
@@ -63,7 +76,7 @@ pub struct RawImageData {
 }
 
 pub enum DbusToMain {
-    Notify(IncomingNotification),
+    Notify(Box<IncomingNotification>),
     CloseByApp(u32),
     InhibitChanged(bool),
     AcToggle,
@@ -85,13 +98,19 @@ pub enum MainToDbus {
     },
 }
 
+#[derive(Debug, Clone)]
+struct CookieEntry {
+    caller: String,
+    value: String,
+}
+
 pub struct SharedQueue {
     events: Mutex<VecDeque<DbusToMain>>,
     wake_fd: libc::c_int,
     next_id: AtomicU32,
     next_cookie: AtomicU32,
-    inhibits: Mutex<HashMap<u32, String>>,
-    holds: Mutex<HashMap<u32, String>>,
+    inhibits: Mutex<HashMap<u32, CookieEntry>>,
+    holds: Mutex<HashMap<u32, CookieEntry>>,
     owner: Mutex<String>,
     props: Mutex<AcProps>,
 }
@@ -118,14 +137,38 @@ impl SharedQueue {
         }
     }
 
-    pub fn push(&self, ev: DbusToMain) {
+    pub fn is_notify_full(&self) -> bool {
+        self.events
+            .lock()
+            .map(|q| q.len() >= MAX_EVENT_QUEUE)
+            .unwrap_or(true)
+    }
+
+    pub fn push(&self, ev: DbusToMain) -> bool {
         if let Ok(mut q) = self.events.lock() {
+            if q.len() >= MAX_EVENT_QUEUE {
+                match ev {
+                    DbusToMain::Notify(_) => return false,
+                    _ => {
+                        if let Some(pos) = q.iter().position(|x| matches!(x, DbusToMain::Notify(_))) {
+                            q.remove(pos);
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+            }
             q.push_back(ev);
+        } else {
+            return false;
         }
-        let b = [1u8];
-        unsafe {
-            libc::write(self.wake_fd, b.as_ptr().cast(), 1);
+        if self.wake_fd >= 0 {
+            let b = [1u8];
+            unsafe {
+                libc::write(self.wake_fd, b.as_ptr().cast(), 1);
+            }
         }
+        true
     }
 
     pub fn drain(&self) -> Vec<DbusToMain> {
@@ -150,10 +193,200 @@ impl SharedQueue {
         let Ok(m) = self.holds.lock() else {
             return Vec::new();
         };
-        let mut pairs: Vec<(u32, String)> = m.iter().map(|(&k, v)| (k, v.clone())).collect();
+        let mut pairs: Vec<(u32, String)> = m
+            .iter()
+            .map(|(&k, v)| (k, v.value.clone()))
+            .collect();
         pairs.sort_by_key(|(k, _)| *k);
         pairs.into_iter().map(|(_, v)| v).collect()
     }
+
+    fn alloc_cookie(&self) -> u32 {
+        loop {
+            let c = self.next_cookie.fetch_add(1, Ordering::Relaxed);
+            if c != 0 {
+                return c;
+            }
+        }
+    }
+
+    fn insert_cookie(
+        &self,
+        map: &Mutex<HashMap<u32, CookieEntry>>,
+        caller: &str,
+        value: String,
+    ) -> u32 {
+        if caller.is_empty() {
+            return 0;
+        }
+        let Ok(mut m) = map.lock() else {
+            return 0;
+        };
+        if m.len() >= MAX_COOKIES_TOTAL {
+            return 0;
+        }
+        let per_caller = m.values().filter(|e| e.caller == caller).count();
+        if per_caller >= MAX_COOKIES_PER_CALLER {
+            return 0;
+        }
+        let mut cookie = self.alloc_cookie();
+        while m.contains_key(&cookie) {
+            cookie = self.alloc_cookie();
+        }
+        m.insert(
+            cookie,
+            CookieEntry {
+                caller: caller.to_string(),
+                value,
+            },
+        );
+        cookie
+    }
+
+    fn remove_cookie(
+        &self,
+        map: &Mutex<HashMap<u32, CookieEntry>>,
+        caller: &str,
+        cookie: u32,
+    ) -> bool {
+        if cookie == 0 || caller.is_empty() {
+            return false;
+        }
+        let Ok(mut m) = map.lock() else {
+            return false;
+        };
+        if m.get(&cookie).is_some_and(|e| e.caller == caller) {
+            m.remove(&cookie).is_some()
+        } else {
+            false
+        }
+    }
+
+    pub fn add_inhibit(&self, caller: &str, reason: &str) -> u32 {
+        let clean = trim_clean(reason, 256, true);
+        let cookie = self.insert_cookie(&self.inhibits, caller, clean);
+        if cookie != 0 {
+            let _ = self.push(DbusToMain::InhibitChanged(self.inhibited()));
+        }
+        cookie
+    }
+
+    pub fn remove_inhibit(&self, caller: &str, cookie: u32) -> bool {
+        let removed = self.remove_cookie(&self.inhibits, caller, cookie);
+        if removed {
+            let _ = self.push(DbusToMain::InhibitChanged(self.inhibited()));
+        }
+        removed
+    }
+
+    pub fn add_hold(&self, caller: &str, who: &str) -> u32 {
+        let clean = trim_clean(who, 64, true);
+        let label = if clean.is_empty() {
+            "unknown".to_string()
+        } else {
+            clean
+        };
+        let cookie = self.insert_cookie(&self.holds, caller, label);
+        if cookie != 0 {
+            let _ = self.push(DbusToMain::AcHoldsChanged(self.hold_names()));
+        }
+        cookie
+    }
+
+    pub fn remove_hold(&self, caller: &str, cookie: u32) -> bool {
+        let removed = self.remove_cookie(&self.holds, caller, cookie);
+        if removed {
+            let _ = self.push(DbusToMain::AcHoldsChanged(self.hold_names()));
+        }
+        removed
+    }
+
+    pub fn drop_caller(&self, caller: &str) {
+        if caller.is_empty() {
+            return;
+        }
+        let mut inh_changed = false;
+        if let Ok(mut m) = self.inhibits.lock() {
+            let before = m.len();
+            m.retain(|_, e| e.caller != caller);
+            inh_changed = m.len() != before;
+        }
+        if inh_changed {
+            let _ = self.push(DbusToMain::InhibitChanged(self.inhibited()));
+        }
+        let mut hold_changed = false;
+        if let Ok(mut m) = self.holds.lock() {
+            let before = m.len();
+            m.retain(|_, e| e.caller != caller);
+            hold_changed = m.len() != before;
+        }
+        if hold_changed {
+            let _ = self.push(DbusToMain::AcHoldsChanged(self.hold_names()));
+        }
+    }
+}
+
+fn is_pseudo_fs_path(p: &Path) -> bool {
+    p.starts_with("/proc") || p.starts_with("/sys") || p.starts_with("/dev")
+}
+
+/// Parse PNG signature + IHDR chunk dimensions (`(width, height)`), rejecting invalid/huge images.
+pub fn parse_png_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if ihdr_len != 13 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if (1..=MAX_PNG_DIM).contains(&w) && (1..=MAX_PNG_DIM).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Safely read a bounded (`1..=16 MiB`), non-blocking regular PNG file with dims `<= 4096`.
+/// Blocks `/proc`, `/sys`, `/dev`, FIFOs/devices (via `O_NONBLOCK` + `fstat`), and PNG header bombs.
+pub fn read_image_file_bounded(path: &Path) -> Option<Vec<u8>> {
+    if !path.is_absolute() || is_pseudo_fs_path(path) {
+        return None;
+    }
+    let sm = fs::symlink_metadata(path).ok()?;
+    let ft = sm.file_type();
+    if !ft.is_file() && !ft.is_symlink() {
+        return None;
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        if is_pseudo_fs_path(&canon) {
+            return None;
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if !(1..=MAX_IMAGE_FILE_BYTES).contains(&len) {
+        return None;
+    }
+    let cap = (len as usize).min(MAX_IMAGE_FILE_BYTES as usize);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(MAX_IMAGE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() || buf.len() > MAX_IMAGE_FILE_BYTES as usize {
+        return None;
+    }
+    parse_png_dims(&buf)?;
+    Some(buf)
 }
 
 fn hint_str(hints: &HashMap<String, OwnedValue>, key: &str) -> String {
@@ -222,17 +455,10 @@ fn parse_raw_image(hints: &HashMap<String, OwnedValue>) -> Option<RawImageData> 
     let has_alpha = bool::try_from(&f[3]).ok()?;
     let bits_per_sample = i32::try_from(&f[4]).ok()?;
     let channels = i32::try_from(&f[5]).ok()?;
-    let data: Vec<u8> = match &f[6] {
-        ZValue::Array(arr) => arr
-            .iter()
-            .filter_map(|x| u8::try_from(x).ok())
-            .collect(),
-        _ => return None,
-    };
     if width <= 0
-        || width > 4096
+        || width > MAX_PNG_DIM as i32
         || height <= 0
-        || height > 4096
+        || height > MAX_PNG_DIM as i32
         || bits_per_sample != 8
         || (channels != 3 && channels != 4)
     {
@@ -240,12 +466,25 @@ fn parse_raw_image(hints: &HashMap<String, OwnedValue>) -> Option<RawImageData> 
     }
     // GdkPixbuf-style buffers pad every row to `rowstride` except the last one,
     // so the minimum valid size is `rowstride * (h - 1) + w * channels`.
-    let row_bytes = (width as usize) * (channels as usize);
-    if rowstride <= 0
-        || (rowstride as usize) < row_bytes
-        || (rowstride as usize) * (height as usize - 1) + row_bytes > data.len()
-    {
+    let row_bytes = (width as usize).checked_mul(channels as usize)?;
+    if rowstride <= 0 || (rowstride as usize) < row_bytes {
         return None;
+    }
+    let needed = (rowstride as usize)
+        .checked_mul(height as usize - 1)?
+        .checked_add(row_bytes)?;
+    if needed > MAX_RAW_IMAGE_BYTES {
+        return None;
+    }
+    let ZValue::Array(arr) = &f[6] else {
+        return None;
+    };
+    if arr.len() < needed || arr.len() > MAX_RAW_IMAGE_BYTES {
+        return None;
+    }
+    let mut data = Vec::with_capacity(arr.len());
+    for x in arr.iter() {
+        data.push(u8::try_from(x).ok()?);
     }
     Some(RawImageData {
         width: width as u32,
@@ -302,7 +541,14 @@ pub fn save_raw_image_png(raw: &RawImageData, dest_png: &Path) -> bool {
     if let Some(p) = dest_png.parent() {
         let _ = fs::create_dir_all(p);
     }
-    let Ok(f) = File::create(dest_png) else {
+    let Ok(f) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(dest_png)
+    else {
         return false;
     };
     let mut enc = png::Encoder::new(BufWriter::new(f), ow, oh);
@@ -312,6 +558,12 @@ pub fn save_raw_image_png(raw: &RawImageData, dest_png: &Path) -> bool {
         return false;
     };
     writer.write_image_data(&out_buf).is_ok()
+}
+
+fn caller_bus_name(hdr: &DbusHeader<'_>) -> String {
+    hdr.sender()
+        .map(|s| s.as_str().to_string())
+        .unwrap_or_default()
 }
 
 struct NotifServer {
@@ -349,6 +601,9 @@ impl NotifServer {
         hints: HashMap<String, OwnedValue>,
         expire_timeout: i32,
     ) -> u32 {
+        if self.queue.is_notify_full() {
+            return 0;
+        }
         let nid = if replaces_id != 0 {
             replaces_id
         } else {
@@ -359,13 +614,17 @@ impl NotifServer {
             }
             id
         };
+        let app_name = trim_clean(&app_name, MAX_APP_CHARS, true);
+        let app_icon = trim_clean(&app_icon, MAX_ICON_CHARS, true);
+        let summary = trim_clean(&summary, 4096, false);
+        let body = trim_clean(&body, 20_000, false);
         let urgency = hint_i32(&hints, "urgency").unwrap_or(1).clamp(0, 2) as u8;
-        let desktop_entry = hint_str(&hints, "desktop-entry");
+        let desktop_entry = trim_clean(&hint_str(&hints, "desktop-entry"), MAX_APP_CHARS, true);
         let transient = hint_bool(&hints, "transient");
         let resident = hint_bool(&hints, "resident");
         let sender_pid = hint_i32(&hints, "sender-pid").unwrap_or(0).max(0) as u32;
         let value = hint_i32(&hints, "value").map(|v| v.clamp(0, 100));
-        let image_path = {
+        let raw_img_path = {
             let p = hint_str(&hints, "image-path");
             if p.is_empty() {
                 hint_str(&hints, "image_path")
@@ -373,15 +632,33 @@ impl NotifServer {
                 p
             }
         };
+        let image_path = trim_clean(&raw_img_path, MAX_IMAGE_PATH_CHARS, true);
         let image_data = parse_raw_image(&hints);
+        let mut image_bytes = None;
+        let mut image_icon = String::new();
+        if image_data.is_none() && !image_path.is_empty() {
+            let p = image_path.strip_prefix("file://").unwrap_or(&image_path);
+            if p.starts_with('/') {
+                image_bytes = read_image_file_bounded(Path::new(p));
+            } else {
+                image_icon = trim_clean(p, MAX_ICON_CHARS, true);
+            }
+        }
 
         let mut act_pairs = Vec::new();
         let mut it = actions.into_iter();
         while let (Some(k), Some(label)) = (it.next(), it.next()) {
-            act_pairs.push((k, label));
+            let k = trim_clean(&k, MAX_ACTION_CHARS, true);
+            let label = trim_clean(&label, MAX_ACTION_CHARS, true);
+            if !k.is_empty() {
+                act_pairs.push((k, label));
+                if act_pairs.len() >= MAX_ACTIONS {
+                    break;
+                }
+            }
         }
 
-        self.queue.push(DbusToMain::Notify(IncomingNotification {
+        if self.queue.push(DbusToMain::Notify(Box::new(IncomingNotification {
             nid,
             replaces_id,
             owner: self.queue.owner_name(),
@@ -397,10 +674,15 @@ impl NotifServer {
             sender_pid,
             value,
             image_path,
+            image_icon,
+            image_bytes,
             image_data,
             expire_timeout,
-        }));
-        nid
+        }))) {
+            nid
+        } else {
+            0
+        }
     }
 
     async fn close_notification(
@@ -414,30 +696,18 @@ impl NotifServer {
 
     fn inhibit(
         &self,
+        #[zbus(header)] hdr: DbusHeader<'_>,
         _desktop_entry: String,
         reason: String,
         _hints: HashMap<String, OwnedValue>,
     ) -> u32 {
-        let cookie = self.queue.next_cookie.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut m) = self.queue.inhibits.lock() {
-            m.insert(cookie, reason);
-        }
-        self.queue
-            .push(DbusToMain::InhibitChanged(self.queue.inhibited()));
-        cookie
+        let caller = caller_bus_name(&hdr);
+        self.queue.add_inhibit(&caller, &reason)
     }
 
-    fn un_inhibit(&self, cookie: u32) {
-        let removed = self
-            .queue
-            .inhibits
-            .lock()
-            .map(|mut m| m.remove(&cookie).is_some())
-            .unwrap_or(false);
-        if removed {
-            self.queue
-                .push(DbusToMain::InhibitChanged(self.queue.inhibited()));
-        }
+    fn un_inhibit(&self, #[zbus(header)] hdr: DbusHeader<'_>, cookie: u32) {
+        let caller = caller_bus_name(&hdr);
+        self.queue.remove_inhibit(&caller, cookie);
     }
 
     #[zbus(signal)]
@@ -520,36 +790,14 @@ impl AcControlService {
         self.queue.push(DbusToMain::AcSetDnd(on));
     }
 
-    fn hold_focus_assist(&self, who: String) -> u32 {
-        let clean: String = who.trim().chars().take(64).collect();
-        let label = if clean.is_empty() {
-            "unknown".to_string()
-        } else {
-            clean
-        };
-        let cookie = self.queue.next_cookie.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut m) = self.queue.holds.lock() {
-            if m.len() >= 64 {
-                return 0;
-            }
-            m.insert(cookie, label);
-        }
-        self.queue
-            .push(DbusToMain::AcHoldsChanged(self.queue.hold_names()));
-        cookie
+    fn hold_focus_assist(&self, #[zbus(header)] hdr: DbusHeader<'_>, who: String) -> u32 {
+        let caller = caller_bus_name(&hdr);
+        self.queue.add_hold(&caller, &who)
     }
 
-    fn release_focus_assist(&self, cookie: u32) {
-        let removed = self
-            .queue
-            .holds
-            .lock()
-            .map(|mut m| m.remove(&cookie).is_some())
-            .unwrap_or(false);
-        if removed {
-            self.queue
-                .push(DbusToMain::AcHoldsChanged(self.queue.hold_names()));
-        }
+    fn release_focus_assist(&self, #[zbus(header)] hdr: DbusHeader<'_>, cookie: u32) {
+        let caller = caller_bus_name(&hdr);
+        self.queue.remove_hold(&caller, cookie);
     }
 }
 
@@ -622,6 +870,45 @@ pub fn spawn_dbus_thread(
         let _ = bus.request_name(AC_OLD_SERVICE);
         if ok_new {
             ac_ok_c.store(true, Ordering::SeqCst);
+        }
+
+        // 3. Reap Inhibit / FocusAssist cookies automatically when a caller disconnects.
+        if let Ok(rule) = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.freedesktop.DBus")
+            .and_then(|b| b.interface("org.freedesktop.DBus"))
+            .and_then(|b| b.member("NameOwnerChanged"))
+            .map(|b| b.build())
+        {
+            let bus_sig = bus.clone();
+            let q_sig = Arc::clone(&queue);
+            let stop_sig = Arc::clone(&stop);
+            thread::spawn(move || {
+                let Ok(iter) =
+                    zbus::blocking::MessageIterator::for_match_rule(rule, &bus_sig, Some(128))
+                else {
+                    return;
+                };
+                for item in iter {
+                    if stop_sig.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(msg) = item else {
+                        break;
+                    };
+                    let hdr = msg.header();
+                    if hdr.sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus") {
+                        continue;
+                    }
+                    if let Ok((name, _old_owner, new_owner)) =
+                        msg.body().deserialize::<(String, String, String)>()
+                    {
+                        if new_owner.is_empty() && name.starts_with(':') {
+                            q_sig.drop_caller(&name);
+                        }
+                    }
+                }
+            });
         }
 
         while !stop.load(Ordering::Relaxed) {
@@ -737,5 +1024,140 @@ mod tests {
         assert!(save_raw_image_png(&raw, &dest));
         assert!(dest.is_file());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_image_file_bounded_rejects_proc_fifo_empty_oversized_and_png_bombs() {
+        // 1. Pseudo-fs paths such as /proc/self/pagemap (st_size == 0, 256 GiB read hazard)
+        assert!(read_image_file_bounded(Path::new("/proc/self/pagemap")).is_none());
+        assert!(read_image_file_bounded(Path::new("/proc/self/stat")).is_none());
+        assert!(read_image_file_bounded(Path::new("relative/img.png")).is_none());
+
+        let dir = std::env::temp_dir().join(format!("nfua-ac-imgbnd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 2. Empty file & random non-PNG file
+        let empty = dir.join("empty.png");
+        fs::write(&empty, b"").unwrap();
+        assert!(read_image_file_bounded(&empty).is_none());
+        let non_png = dir.join("text.png");
+        fs::write(&non_png, b"not a png image").unwrap();
+        assert!(read_image_file_bounded(&non_png).is_none());
+
+        // 3. Oversized > 16 MiB file
+        let big = dir.join("big.png");
+        fs::write(&big, vec![0u8; (MAX_IMAGE_FILE_BYTES as usize) + 1]).unwrap();
+        assert!(read_image_file_bounded(&big).is_none());
+
+        // 4. PNG bomb (> 4096 dims in IHDR)
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bomb.extend_from_slice(&13u32.to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&5000u32.to_be_bytes());
+        bomb.extend_from_slice(&16u32.to_be_bytes());
+        bomb.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let bomb_p = dir.join("bomb.png");
+        fs::write(&bomb_p, &bomb).unwrap();
+        assert!(read_image_file_bounded(&bomb_p).is_none());
+
+        // 5. FIFO (must return None immediately via O_NONBLOCK without hanging)
+        let fifo = dir.join("pipe.png");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let t0 = std::time::Instant::now();
+        assert!(read_image_file_bounded(&fifo).is_none());
+        assert!(t0.elapsed() < Duration::from_secs(1));
+
+        // 6. Symlink to /proc/self/pagemap
+        let sym = dir.join("sym.png");
+        std::os::unix::fs::symlink("/proc/self/pagemap", &sym).unwrap();
+        assert!(read_image_file_bounded(&sym).is_none());
+
+        // 7. Valid 2x2 PNG passes cleanly
+        let mut good_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut good_png, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[255u8; 2 * 2 * 4]).unwrap();
+        }
+        let good_p = dir.join("ok.png");
+        fs::write(&good_p, &good_png).unwrap();
+        assert_eq!(read_image_file_bounded(&good_p).as_deref(), Some(good_png.as_slice()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_queue_caps_events_and_binds_cookies_to_caller() {
+        let q = SharedQueue::new(-1);
+
+        // Event queue capped at 512 Notify events
+        for i in 0..600u32 {
+            let ok = q.push(DbusToMain::Notify(Box::new(IncomingNotification {
+                nid: i + 1,
+                replaces_id: 0,
+                owner: ":1.1".into(),
+                app_name: "app".into(),
+                app_icon: String::new(),
+                desktop_entry: String::new(),
+                summary: "s".into(),
+                body: "b".into(),
+                actions: Vec::new(),
+                urgency: 1,
+                transient: false,
+                resident: false,
+                sender_pid: 0,
+                value: None,
+                image_path: String::new(),
+                image_icon: String::new(),
+                image_bytes: None,
+                image_data: None,
+                expire_timeout: 5000,
+            })));
+            assert_eq!(ok, i < MAX_EVENT_QUEUE as u32);
+        }
+        assert_eq!(q.drain().len(), MAX_EVENT_QUEUE);
+
+        // Inhibit cookies: max 4 per caller, max 32 total, caller mismatch cannot uninhibit,
+        // disconnect drops all caller cookies.
+        let mut first_caller_cookies = Vec::new();
+        for _ in 0..4 {
+            let c = q.add_inhibit(":1.100", "meeting");
+            assert_ne!(c, 0);
+            first_caller_cookies.push(c);
+        }
+        assert_eq!(q.add_inhibit(":1.100", "extra"), 0);
+        // Mismatched caller cannot release :1.100's cookie
+        assert!(!q.remove_inhibit(":1.999", first_caller_cookies[0]));
+        assert!(q.inhibited());
+
+        // Fill remaining 28 slots across callers :1.200..:1.206 (4 each = 28 -> total 32)
+        for i in 0..7u32 {
+            let caller = format!(":1.{}", 200 + i);
+            for _ in 0..4 {
+                assert_ne!(q.add_inhibit(&caller, "work"), 0);
+            }
+        }
+        assert_eq!(q.add_inhibit(":1.300", "overflow"), 0);
+        // Disconnect of :1.100 releases all 4 of its inhibit cookies
+        q.drop_caller(":1.100");
+        assert_ne!(q.add_inhibit(":1.300", "now-fits"), 0);
+
+        // Focus-assist holds follow the same 4-per-caller / 32-total / disconnect rules
+        let mut holds = Vec::new();
+        for i in 0..4 {
+            let c = q.add_hold(":1.50", &format!("Game {i}"));
+            assert_ne!(c, 0);
+            holds.push(c);
+        }
+        assert_eq!(q.add_hold(":1.50", "5th"), 0);
+        assert!(!q.remove_hold(":1.51", holds[0]));
+        assert_eq!(q.hold_names().len(), 4);
+        q.drop_caller(":1.50");
+        assert!(q.hold_names().is_empty());
     }
 }

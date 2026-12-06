@@ -325,7 +325,9 @@ pub fn resolve_name(text: &str) -> Option<String> {
     if let Some((_, right)) = t.split_once('\\') {
         t = right.trim();
     }
-    if t.eq_ignore_ascii_case("everyone") {
+    if t.eq_ignore_ascii_case("everyone")
+        || t.to_lowercase() == nfua_common_rs::i18n::tr("Everyone").to_lowercase()
+    {
         return Some(EVERYONE.to_string());
     }
     if is_valid_sid(t) {
@@ -716,6 +718,9 @@ pub fn name_problem(
     if name != name.trim() {
         return Some("A share name can't start or end with a space.".to_string());
     }
+    if name.starts_with('-') {
+        return Some("A share name can't start with '-'.".to_string());
+    }
     if name.chars().count() > NAME_MAX {
         return Some(format!(
             "A share name can have at most {NAME_MAX} characters."
@@ -755,9 +760,19 @@ pub fn clean_name(folder_name: &str) -> String {
         .chars()
         .filter(|&c| !BAD_NAME_CHARS.contains(c) && c != ',' && !c.is_control())
         .collect();
-    let trimmed = cleaned.trim();
+    let trimmed = cleaned.trim().trim_start_matches('-').trim();
     let base = if trimmed.is_empty() { "Share" } else { trimmed };
     base.chars().take(NAME_MAX).collect::<String>().trim().to_string()
+}
+
+pub fn comment_problem(comment: &str) -> Option<String> {
+    if comment.chars().any(char::is_control) || comment.chars().count() > 256 {
+        return Some("The comment must be one line of at most 256 characters.".to_string());
+    }
+    if comment.starts_with('-') {
+        return Some("The comment can't start with '-'.".to_string());
+    }
+    None
 }
 
 pub fn unique_name(path: &Path, conf: &Conf, existing: &[Share]) -> String {
@@ -1364,8 +1379,8 @@ pub fn add_share(
     if guest_ok && conf.password_protected() {
         return Err("Password protected sharing is on: guests can't be let in.".to_string());
     }
-    if comment.chars().any(char::is_control) || comment.chars().count() > 256 {
-        return Err("The comment must be one line of at most 256 characters.".to_string());
+    if let Some(prob) = comment_problem(comment) {
+        return Err(prob);
     }
     let rp = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let rp_str = share_path_arg(&rp)?;
@@ -1382,6 +1397,9 @@ pub fn add_share(
 pub fn delete_share(name: &str, conf: &Conf) -> Result<(), String> {
     if let Some(why) = write_gate() {
         return Err(why);
+    }
+    if name.starts_with('-') {
+        return Err("A share name can't start with '-'.".to_string());
     }
     if !read_shares(conf)
         .iter()
@@ -1424,6 +1442,12 @@ pub fn set_guest_flags(guest_ok: bool, conf: &Conf) -> Result<Vec<String>, Strin
         }
         let acl_s = acl_text(&acl);
         let guest_arg = format!("guest_ok={}", if guest_ok { "y" } else { "n" });
+        if s.name.starts_with('-') {
+            return Err("A share name can't start with '-'.".to_string());
+        }
+        if let Some(prob) = comment_problem(&s.comment) {
+            return Err(prob);
+        }
         run_net(&["add", &s.name, &s.path, &s.comment, &acl_s, &guest_arg])?;
         done.push(s.name);
     }

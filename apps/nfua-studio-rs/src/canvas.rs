@@ -6,6 +6,7 @@
 
 use crate::scene::Scene;
 use crate::theme::{hex, Rgb};
+use nfua_common_rs::i18n;
 use nfua_common_rs::icon_loader::IconPixmap;
 use nfua_common_rs::shm_surface::ShmSurface;
 use nfua_common_rs::text::{FontRole, TextEngine};
@@ -552,7 +553,7 @@ impl CanvasState {
             if let Some(wp) = &self.cached_wp {
                 // Draw scaled wallpaper into screen_px
                 let mut bgra = Vec::with_capacity((wp.w * wp.h * 4) as usize);
-                for px in wp.rgba.chunks_exact(4) {
+                for px in wp.rgba.as_chunks::<4>().0 {
                     bgra.push(px[2]);
                     bgra.push(px[1]);
                     bgra.push(px[0]);
@@ -574,10 +575,11 @@ impl CanvasState {
         // Desktop icons
         let acc = hex(&scene.accent());
         let icon_font_px = (13.0 * k).max(8.0);
-        for ((ic_r, nm_r), &label) in Self::desktop_icon_rects(scene)
+        for ((ic_r, nm_r), &raw_label) in Self::desktop_icon_rects(scene)
             .into_iter()
             .zip(DESKTOP_NAMES.iter())
         {
+            let label = i18n::tr(raw_label);
             let (ix, iy, iw, ih) = map_rect(ic_r);
             surf.fill_rect(ix, iy, iw, ih, acc);
             surf.fill_rect(
@@ -588,12 +590,13 @@ impl CanvasState {
                 (255, 255, 255),
             );
             let (nx, ny, nw, _) = map_rect(nm_r);
-            let tw = text.measure_width(label, icon_font_px, 1.0, FontRole::UiRegular);
+            let el = text.elide_right(label, nw.max(8), icon_font_px, 1.0, FontRole::UiRegular);
+            let tw = text.measure_width(&el, icon_font_px, 1.0, FontRole::UiRegular);
             let tx = nx + ((nw - tw) / 2).max(0);
             if scene.get_bool("desktop", "label.shadow", true) {
-                crate::theme::draw_txt(surf,text, tx + 1, ny + 1, label, icon_font_px, 1.0, FontRole::UiRegular, (0, 0, 0));
+                crate::theme::draw_txt(surf, text, tx + 1, ny + 1, &el, icon_font_px, 1.0, FontRole::UiRegular, (0, 0, 0));
             }
-            crate::theme::draw_txt(surf,text, tx, ny, label, icon_font_px, 1.0, FontRole::UiRegular, (255, 255, 255));
+            crate::theme::draw_txt(surf, text, tx, ny, &el, icon_font_px, 1.0, FontRole::UiRegular, (255, 255, 255));
         }
 
         // Windows (inactive, then active)
@@ -613,7 +616,7 @@ impl CanvasState {
                 text,
                 nr.0 + (20.0 * k) as i32,
                 nr.1 + (20.0 * k) as i32,
-                "Notifications",
+                i18n::tr("Notifications"),
                 (15.0 * k).max(9.0),
                 1.0,
                 FontRole::UiRegular,
@@ -637,11 +640,13 @@ impl CanvasState {
                 };
                 let pr = map_rect(tr);
                 surf.fill_rect(pr.0, pr.1, pr.2, pr.3, bg);
+                let act_lbl = format!("{} {}", i18n::tr("Action"), i + 1);
+                let act_el = text.elide_right(&act_lbl, (pr.2 - (8.0 * k) as i32).max(8), (11.0 * k).max(7.0), 1.0, FontRole::UiRegular);
                 crate::theme::draw_txt(surf,
                     text,
                     pr.0 + (4.0 * k).max(2.0) as i32,
                     pr.1 + pr.3 - (14.0 * k).max(9.0) as i32,
-                    &format!("Action {}", i + 1),
+                    &act_el,
                     (11.0 * k).max(7.0),
                     1.0,
                     FontRole::UiRegular,
@@ -652,11 +657,18 @@ impl CanvasState {
             let tr = map_rect(Self::toast_rect(scene));
             surf.fill_rect(tr.0, tr.1, tr.2, tr.3, shell_win);
             surf.stroke_rect(tr.0, tr.1, tr.2, tr.3, 1, shell_dim);
+            let toast_el = text.elide_right(
+                i18n::tr("A notification pops up here"),
+                (tr.2 - (24.0 * k) as i32).max(16),
+                (13.0 * k).max(8.0),
+                1.0,
+                FontRole::UiRegular,
+            );
             crate::theme::draw_txt(surf,
                 text,
                 tr.0 + (14.0 * k) as i32,
                 tr.1 + (12.0 * k) as i32,
-                "A notification pops up here",
+                &toast_el,
                 (13.0 * k).max(8.0),
                 1.0,
                 FontRole::UiRegular,
@@ -699,7 +711,7 @@ impl CanvasState {
                     text,
                     map_x(lr.x + 16.0 + ic),
                     map_y(y + rh * 0.2),
-                    &format!("Program {}", n + 1),
+                    &format!("{} {}", i18n::tr("Program"), n + 1),
                     fp,
                     1.0,
                     FontRole::UiRegular,
@@ -720,11 +732,18 @@ impl CanvasState {
             .enumerate()
             {
                 let py_s = sr.y + 12.0 + i as f32 * (scene.get_i64("startmenu", "font_px", 13) as f32 + 18.0);
+                let place_el = text.elide_right(
+                    i18n::tr(place),
+                    ((rw - 20.0) * k).round().max(12.0) as i32,
+                    fp,
+                    1.0,
+                    FontRole::UiRegular,
+                );
                 crate::theme::draw_txt(surf,
                     text,
                     map_x(lr.right() + 12.0),
                     map_y(py_s),
-                    place,
+                    &place_el,
                     fp,
                     1.0,
                     FontRole::UiRegular,
@@ -807,7 +826,7 @@ impl CanvasState {
                     text,
                     tp.0,
                     tp.1 - (18.0 * k).max(11.0) as i32,
-                    &format!("Window {}", i + 1),
+                    &format!("{} {}", i18n::tr("Window"), i + 1),
                     (13.0 * k).max(8.0),
                     1.0,
                     FontRole::UiRegular,
@@ -872,7 +891,7 @@ fn draw_mini_window<F>(
         if active { "#ffffff" } else { "#aaaaaa" },
     ));
     let bw = (CanvasState::title_h(scene) * 1.53).floor();
-    let title_str = if active { "Active window" } else { "Inactive window" };
+    let title_str = i18n::tr(if active { "Active window" } else { "Inactive window" });
     let font_pt = scene.get_i64("frames", "title_font_size", 9) as f32;
     let role = if scene.get_bool("frames", "title_font_bold", true) {
         FontRole::UiBold
@@ -880,18 +899,19 @@ fn draw_mini_window<F>(
         FontRole::UiRegular
     };
     let fpx = (font_pt * 96.0 / 72.0 * k).max(8.0);
-    let tw = text.measure_width(title_str, fpx, 1.0, role);
-    let (_, _, th) = text.line_metrics(fpx, 1.0, role);
     let pad_l = (30.0 * k) as i32;
     let pad_r = (3.0 * bw * k + 12.0 * k) as i32;
     let avail = (tr_px.2 - pad_l - pad_r).max(1);
+    let title_el = text.elide_right(title_str, avail, fpx, 1.0, role);
+    let tw = text.measure_width(&title_el, fpx, 1.0, role);
+    let (_, _, th) = text.line_metrics(fpx, 1.0, role);
     let tx = match scene.get_str("frames", "title_alignment", "left").as_str() {
         "center" => tr_px.0 + pad_l + ((avail - tw) / 2).max(0),
         "right" => tr_px.0 + pad_l + (avail - tw).max(0),
         _ => tr_px.0 + pad_l,
     };
     let ty = tr_px.1 + ((tr_px.3 - th) / 2).max(0);
-    crate::theme::draw_txt(surf,text, tx, ty, title_str, fpx, 1.0, role, text_c);
+    crate::theme::draw_txt(surf, text, tx, ty, &title_el, fpx, 1.0, role, text_c);
 
     // Close / Max / Min buttons, in the `button_style` nfua-wm uses (classic / modern / dots).
     let style = crate::scene::normalize_button_style(&scene.get_str("frames", "button_style", "classic"));
@@ -906,7 +926,7 @@ fn draw_mini_window<F>(
             text,
             inner.0 + (20.0 * k) as i32,
             tr_px.1 + tr_px.3 + (18.0 * k) as i32,
-            "Program window",
+            i18n::tr("Program window"),
             (14.0 * k).max(8.0),
             1.0,
             FontRole::UiRegular,

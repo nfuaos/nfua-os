@@ -427,8 +427,8 @@ fn cmd_profiles(a: &Args) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     println!(
-        "{:<28} {:>9} {:>7} {:>8} {:>6}  {:<18} {}",
-        "EXECUTABLE", "PLAYED", "THREADS", "PEAK%", "SPILLS", "LEARNED", "RULE"
+        "{:<28} {:>9} {:>7} {:>8} {:>6}  {:<18} RULE",
+        "EXECUTABLE", "PLAYED", "THREADS", "PEAK%", "SPILLS", "LEARNED"
     );
     for (k, p) in &profiles {
         let hint = match p.hint {

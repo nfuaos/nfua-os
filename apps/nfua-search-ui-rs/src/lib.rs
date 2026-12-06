@@ -10,6 +10,8 @@ mod glyphs;
 mod keymap;
 mod model;
 mod placement;
+#[path = "../../nfua-searchd-rs/src/power_cmd.rs"]
+mod power_cmd;
 mod protocol;
 mod render;
 
@@ -25,6 +27,8 @@ use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config as common_cfg;
 use nfua_common_rs::context_menu::{show_context_menu_with_expose, MenuItem, MenuMark};
+use nfua_common_rs::i18n;
+use nfua_common_rs::inotify::FileWatcher;
 use nfua_common_rs::icon_loader::IconLoader;
 use nfua_common_rs::ipc::{self, AskResult, InstanceLock, LineServer};
 use nfua_common_rs::lockwatch;
@@ -113,21 +117,37 @@ fn read_taskbar_pill_style() -> (Option<(u8, u8, u8)>, String) {
         .join("taskbar")
         .join("config.json");
     let map = common_cfg::read(&p);
-    let bg_override = map
+    let tb_bg = map
         .get("colors")
         .and_then(Value::as_object)
         .and_then(|c| c.get("background"))
         .and_then(Value::as_str)
         .and_then(theme::hex_to_rgb);
+    let shell_bg = if tb_bg.is_none() {
+        common_cfg::read(&theme::theme_file())
+            .get("taskbar_bg")
+            .and_then(Value::as_str)
+            .and_then(theme::hex_to_rgb)
+    } else {
+        None
+    };
     let placeholder = map
         .get("search")
         .and_then(Value::as_object)
         .and_then(|s| s.get("box_text"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Type here to search")
-        .to_string();
-    (bg_override, placeholder)
+        .map(|s| i18n::tr_dyn(s).into_owned())
+        .unwrap_or_else(|| i18n::tr("Type here to search").to_string());
+    (tb_bg.or(shell_bg), placeholder)
+}
+
+fn read_theme_custom_colors() -> Map<String, Value> {
+    common_cfg::read(&theme::theme_file())
+        .get("modern_colors")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// A left press on an activatable target (row, home tile, preview action) waiting for its release.
@@ -361,6 +381,9 @@ struct FlyoutApp {
 
     // Subsystems
     theme_cache: ThemeCache,
+    theme_file_sig: Option<common_cfg::FileSig>,
+    locale_file_sig: Option<common_cfg::FileSig>,
+    custom_colors: Map<String, Value>,
     link: SearchdLink,
     launcher: Launcher,
     prev_focus: Option<Window>,
@@ -392,7 +415,7 @@ impl FlyoutApp {
             pill_rect: None,
             pill_mapped: false,
             taskbar_bg_override: None,
-            pill_placeholder: "Type here to search".into(),
+            pill_placeholder: i18n::tr("Type here to search").into(),
             visible: false,
             hidden_at: None,
             light_override: None,
@@ -433,6 +456,9 @@ impl FlyoutApp {
             show_ms: 0.0,
             query_ms: 0.0,
             theme_cache: ThemeCache::new(),
+            theme_file_sig: common_cfg::signature(&theme::theme_file()),
+            locale_file_sig: common_cfg::signature(&i18n::locale_file()),
+            custom_colors: read_theme_custom_colors(),
             link: SearchdLink::new(),
             launcher: Launcher::new(dryrun),
             prev_focus: None,
@@ -443,6 +469,31 @@ impl FlyoutApp {
 
     fn ui_style(&self) -> UiStyle {
         self.theme_cache.ui_style()
+    }
+
+    fn refresh_theme_state(&mut self) -> bool {
+        let sig = common_cfg::signature(&theme::theme_file());
+        let loc_sig = common_cfg::signature(&i18n::locale_file());
+        let file_changed = sig != self.theme_file_sig;
+        let loc_changed = loc_sig != self.locale_file_sig;
+        if loc_changed {
+            self.locale_file_sig = loc_sig;
+            let _ = i18n::reload_active_locale();
+        }
+        let cache_changed = self.theme_cache.refresh();
+        if file_changed || cache_changed || loc_changed {
+            self.theme_file_sig = sig;
+            self.custom_colors = read_theme_custom_colors();
+            if self.pill_rect.is_some() {
+                let (bg_ov, ph_txt) = read_taskbar_pill_style();
+                self.taskbar_bg_override = bg_ov;
+                self.pill_placeholder = ph_txt;
+            } else {
+                self.pill_placeholder = i18n::tr("Type here to search").into();
+            }
+            return true;
+        }
+        false
     }
 
     fn is_modern(&self) -> bool {
@@ -537,24 +588,7 @@ impl FlyoutApp {
                 item_type: "search".into(),
                 key: format!("search:{}", r.title),
                 name: r.title.clone(),
-                sub: String::new(),
-                icon: String::new(),
-                path: String::new(),
-                dir: String::new(),
-                kind: String::new(),
-                cat: String::new(),
-                size: 0,
-                mtime: 0,
-                match_how: String::new(),
-                content: false,
-                network: false,
-                url: String::new(),
-                value: String::new(),
-                desktop: String::new(),
-                terminal: false,
-                install: false,
-                argv: Vec::new(),
-                actions: Vec::new(),
+                ..Default::default()
             }),
             _ => r.item.clone(),
         }
@@ -811,7 +845,7 @@ impl FlyoutApp {
                         } else {
                             String::new()
                         };
-                        self.res = Some(resp);
+                        self.res = Some(*resp);
                         self.relayout(keep.as_deref());
                         changed = true;
                     }
@@ -1151,7 +1185,8 @@ impl FlyoutApp {
                 ok = self.launcher.run(&it.argv, None);
             }
             "copy" => {
-                let payload = if it.item_type == "calc" {
+                let is_val_copy = matches!(it.item_type.as_str(), "calc" | "color");
+                let payload = if is_val_copy {
                     it.value.clone()
                 } else if !it.path.is_empty() {
                     it.path.clone()
@@ -1161,10 +1196,50 @@ impl FlyoutApp {
                     it.name.clone()
                 };
                 clip.set_text(conn, win, payload);
-                ok = it.item_type == "calc";
+                ok = is_val_copy;
                 if !close {
                     return false;
                 }
+            }
+            "copy_alt" => {
+                if it.alt_value.is_empty() {
+                    return false;
+                }
+                clip.set_text(conn, win, it.alt_value.clone());
+                ok = true;
+                if !close {
+                    return false;
+                }
+            }
+            "copy_third" => {
+                if it.third_value.is_empty() {
+                    return false;
+                }
+                clip.set_text(conn, win, it.third_value.clone());
+                ok = true;
+                if !close {
+                    return false;
+                }
+            }
+            "apply" => {
+                if it.item_type != "command" {
+                    return false;
+                }
+                ok = self.launcher.execute_power(&it.cmd_kind, &it.cmd_target);
+                if ok && it.cmd_kind == "theme" {
+                    self.refresh_theme_state();
+                }
+            }
+            "open_settings" => {
+                let page = match it.cmd_kind.as_str() {
+                    "theme" | "wallpaper" => "personalization",
+                    "lang" => "date-time",
+                    _ => return false,
+                };
+                ok = self.launcher.run(
+                    &["nfua-settings".into(), "--page".into(), page.into()],
+                    None,
+                );
             }
             "admin" => {
                 if it.item_type != "app" || it.install {
@@ -1211,7 +1286,7 @@ impl FlyoutApp {
             self.link
                 .send_opened(&it.key, &it.name, self.query.trim());
         }
-        if close && aid != "copy" {
+        if close && !matches!(aid, "copy" | "copy_alt" | "copy_third") {
             self.prev_focus = None;
         }
         close
@@ -1227,8 +1302,11 @@ impl FlyoutApp {
         let Some(it) = self.selected_item() else {
             return false;
         };
-        if it.item_type == "calc" {
+        if matches!(it.item_type.as_str(), "calc" | "color") {
             return self.do_action("copy", true, conn, win, clip);
+        }
+        if it.item_type == "command" {
+            return self.do_action("apply", true, conn, win, clip);
         }
         if it.item_type == "search" {
             self.query = it.name;
@@ -1331,6 +1409,7 @@ struct StandaloneOpts {
 }
 
 fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
+    let _ = i18n::reload_active_locale();
     shm_surface::configure_glibc_allocator();
     install_signals();
 
@@ -1449,6 +1528,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
     if let Some(ref so) = standalone {
         app.light_override = so.theme_override;
     }
+    let mut live_watcher = FileWatcher::new(&[theme::theme_file(), i18n::locale_file()]).ok();
 
     let keys = key_table();
     let cfg_path = UiConfig::config_path();
@@ -1510,6 +1590,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                     light_override: app.light_override,
                     ui_style,
                     theme: app.theme_cache.snapshot(),
+                    custom_colors: Some(&app.custom_colors),
                 };
                 render_flyout(surface, eng, icons, thumbs, &ctx)
             };
@@ -1548,6 +1629,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                 theme: app.theme_cache.snapshot(),
                 taskbar_bg_override: app.taskbar_bg_override,
                 placeholder: &app.pill_placeholder,
+                custom_colors: Some(&app.custom_colors),
             };
             render_pill_overlay(pill_surface, eng, icons, &ctx);
         }
@@ -1641,7 +1723,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
             return false;
         }
         let t0 = Instant::now();
-        app.theme_cache.refresh();
+        app.refresh_theme_state();
         app.box_state = None;
         app.pill_rect = pill_rect;
         if pill_rect.is_some() {
@@ -2052,7 +2134,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                         } else {
                                             MenuMark::None
                                         };
-                                        MenuItem::action(format!("tab:{ti}"), TABS[ti].1)
+                                        MenuItem::action(format!("tab:{ti}"), i18n::tr(TABS[ti].1))
                                             .with_mark(m)
                                     })
                                     .collect();
@@ -2099,17 +2181,20 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         HitKind::More if left_btn => {
                             let paused = app.status.manual_pause;
                             let menu_items = vec![
-                                MenuItem::action("settings", "Search settings"),
+                                MenuItem::action("settings", i18n::tr("Search settings")),
                                 MenuItem::action(
                                     "pause",
                                     if paused {
-                                        "Resume indexing"
+                                        i18n::tr("Resume indexing")
                                     } else {
-                                        "Pause indexing"
+                                        i18n::tr("Pause indexing")
                                     },
                                 ),
                                 MenuItem::Separator,
-                                MenuItem::action("clear_history", "Clear search history"),
+                                MenuItem::action(
+                                    "clear_history",
+                                    i18n::tr("Clear search history"),
+                                ),
                             ];
                             kbd_grab.take();
                             ptr_grab.take();
@@ -2218,7 +2303,12 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                         let menu_items: Vec<MenuItem> = app
                                             .actions
                                             .iter()
-                                            .map(|a| MenuItem::action(&a.id, &a.label))
+                                            .map(|a| {
+                                                MenuItem::action(
+                                                    &a.id,
+                                                    i18n::tr_dyn(&a.label).into_owned(),
+                                                )
+                                            })
                                             .collect();
                                         kbd_grab.take();
                                         ptr_grab.take();
@@ -2306,7 +2396,9 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                                 let menu_items: Vec<MenuItem> = app
                                     .actions
                                     .iter()
-                                    .map(|a| MenuItem::action(&a.id, &a.label))
+                                    .map(|a| {
+                                        MenuItem::action(&a.id, i18n::tr_dyn(&a.label).into_owned())
+                                    })
                                     .collect();
                                 kbd_grab.take();
                                 ptr_grab.take();
@@ -2711,7 +2803,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                 match verb.as_str() {
                     "PING" => Some("PONG".into()),
                     "STATS" => {
-                        if app.theme_cache.refresh() && app.visible {
+                        if app.refresh_theme_state() && app.visible {
                             let layout_changed = app.choose_layout_and_place();
                             if layout_changed {
                                 app.relayout(app.selected_key().as_deref());
@@ -2870,7 +2962,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                         }
                         app.pill_rect = None;
                         pill_surface.release(&conn);
-                        app.theme_cache.refresh();
+                        app.refresh_theme_state();
                         app.box_state = Some(BoxState { rect, edge, monitor: mon });
                         app.query.clear();
                         app.cur = 0;
@@ -3000,7 +3092,7 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                     "SHOT" if app.test_mode && !rest.is_empty() => {
                         // Ensure latest async replies & theme are rendered before saving PNG
                         app.process_search_replies();
-                        if app.theme_cache.refresh() && app.visible {
+                        if app.refresh_theme_state() && app.visible {
                             let layout_changed = app.choose_layout_and_place();
                             if layout_changed {
                                 app.relayout(app.selected_key().as_deref());
@@ -3067,8 +3159,31 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
             break;
         }
 
-        // 4. Live reload theme.json / ui_style + blink caret while visible (0 wakeups when hidden!)
-        if app.visible && app.theme_cache.refresh() {
+        // 4. Live reload theme.json / locale.json / ui_style + blink caret while visible (0 wakeups when hidden!)
+        if let Some(ref mut w) = live_watcher {
+            if !app.visible {
+                let _ = w.drain_changes();
+            } else if !w.drain_changes().is_empty() && app.refresh_theme_state() {
+                let old_geom = (app.win_x, app.win_y, app.w, app.h, app.box_top);
+                let layout_changed = app.choose_layout_and_place();
+                if layout_changed {
+                    app.relayout(app.selected_key().as_deref());
+                }
+                if old_geom != (app.win_x, app.win_y, app.w, app.h, app.box_top) {
+                    need_resize_win = true;
+                } else {
+                    apply_window_shape(
+                        &conn,
+                        win,
+                        app.phys_w() as i32,
+                        app.phys_h() as i32,
+                        app.window_shape_radius_px(),
+                    );
+                }
+                need_repaint = true;
+            }
+        }
+        if app.visible && app.refresh_theme_state() {
             let old_geom = (app.win_x, app.win_y, app.w, app.h, app.box_top);
             let layout_changed = app.choose_layout_and_place();
             if layout_changed {
@@ -3162,6 +3277,15 @@ fn run_event_loop(standalone: Option<StandaloneOpts>) -> i32 {
                 revents: 0,
             });
         }
+        if app.visible {
+            if let Some(ref w) = live_watcher {
+                pfds.push(libc::pollfd {
+                    fd: w.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
         let timeout_ms: libc::c_int = if app.link.has_pending_local() {
             0
         } else if app.visible && app.owns_input() {
@@ -3233,10 +3357,12 @@ fn run_hooks(args: &[String]) -> i32 {
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
+    let _ = i18n::reload_active_locale();
     let args: Vec<String> = env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -3578,5 +3704,23 @@ mod tests {
         assert!(!app.pill_contains_root(107, 2078));
         assert!(!app.pill_contains_root(108 + 592, 2078));
         assert!(!app.pill_contains_root(108, 2078 + 68));
+    }
+
+    fn test_locale_guard(lang: &str) -> std::sync::MutexGuard<'static, ()> {
+        static LOCALE_MTX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCALE_MTX.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = nfua_common_rs::i18n::set_active_locale(lang);
+        guard
+    }
+
+    #[test]
+    fn test_i18n_uk_search_ui_labels() {
+        let _lg = test_locale_guard("uk");
+        assert_eq!(i18n::tr("Type here to search"), "Введіть текст для пошуку");
+        assert_eq!(i18n::tr("Best match"), "Найкращий збіг");
+        assert_eq!(i18n::tr("Search the web"), "Шукати в інтернеті");
+        assert_eq!(i18n::tr("More"), "Більше");
+        assert_eq!(i18n::tr("Clear search history"), "Очистити історію пошуку");
+        let _ = i18n::set_active_locale("en");
     }
 }

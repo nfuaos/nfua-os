@@ -6,6 +6,7 @@ use std::env;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use nfua_common_rs::i18n;
 use nfua_common_rs::protected::Protection;
 use serde_json::{json, Value};
 use x11rb::connection::Connection;
@@ -167,26 +168,31 @@ pub fn app_name(c: &Candidate) -> String {
         if !d.comm.is_empty() {
             return d.comm;
         }
-        return format!("process {}", c.pid);
+        return if i18n::current_locale() == "en" {
+            format!("process {}", c.pid)
+        } else {
+            format!("{} {}", i18n::tr("Process"), c.pid)
+        };
     }
-    "unknown program".to_string()
+    i18n::tr("unknown program").to_string()
 }
 
 pub fn kind_text(kind: &str) -> &'static str {
     match kind {
-        "hung" => "Not responding",
-        "slow" => "Not answering yet",
-        "hidden_game" => "Window hidden",
-        "focused" => "Last active window",
-        "fullscreen" => "Full screen",
-        "popup" => "Popup window",
-        "window" => "Running",
+        "hung" => i18n::tr("Not responding"),
+        "slow" => i18n::tr("Not answering yet"),
+        "hidden_game" => i18n::tr("Window hidden"),
+        "focused" => i18n::tr("Last active window"),
+        "fullscreen" => i18n::tr("Full screen"),
+        "popup" => i18n::tr("Popup window"),
+        "window" => i18n::tr("Running"),
         _ => "",
     }
 }
 
 /// Exact subtitle line matching `nfua_cad/page.py:row_detail(r)`.
 pub fn row_detail(r: &Row) -> String {
+    let is_en = i18n::current_locale() == "en";
     let mut bits: Vec<String> = Vec::new();
     if !r.app.is_empty()
         && r.app != r.title
@@ -201,15 +207,33 @@ pub fn row_detail(r: &Row) -> String {
             bits.push(format!("pid {} (claimed)", r.pid));
         }
     } else {
-        bits.push("unknown process".to_string());
+        bits.push(i18n::tr("unknown process").to_string());
     }
     if !r.hint.is_empty() {
         bits.push(r.hint.clone());
     }
     if r.kind == "hung" && r.age > 0.0 {
-        bits.push(format!("Not responding for {} s", r.age as i64));
+        if is_en {
+            bits.push(format!("Not responding for {} s", r.age as i64));
+        } else {
+            bits.push(format!(
+                "{}: {} {}",
+                i18n::tr("Not responding"),
+                r.age as i64,
+                i18n::tr("s")
+            ));
+        }
     } else if r.kind == "slow" {
-        bits.push(format!("Not answering for {} s", (r.age as i64).max(1)));
+        if is_en {
+            bits.push(format!("Not answering for {} s", (r.age as i64).max(1)));
+        } else {
+            bits.push(format!(
+                "{}: {} {}",
+                i18n::tr("Not answering yet"),
+                (r.age as i64).max(1),
+                i18n::tr("s")
+            ));
+        }
     } else {
         let kt = kind_text(r.kind);
         if !kt.is_empty() {
@@ -217,17 +241,30 @@ pub fn row_detail(r: &Row) -> String {
         }
     }
     match r.protection {
-        Protection::Critical => bits.push("part of the system: can't be ended here".to_string()),
-        Protection::Session => bits.push("part of the session".to_string()),
+        Protection::Critical => bits.push(i18n::tr("part of the system: can't be ended here").to_string()),
+        Protection::Session => bits.push(i18n::tr("part of the session").to_string()),
         Protection::None => {}
     }
     if !r.group.is_empty() {
         let n = r.group.len();
-        bits.push(format!(
-            "game: {} {}",
-            n,
-            if n == 1 { "process" } else { "processes" }
-        ));
+        if is_en {
+            bits.push(format!(
+                "game: {} {}",
+                n,
+                if n == 1 { "process" } else { "processes" }
+            ));
+        } else {
+            bits.push(format!(
+                "{}: {} {}",
+                i18n::tr("Game"),
+                n,
+                if n == 1 {
+                    i18n::tr("Process")
+                } else {
+                    i18n::tr("Processes")
+                }
+            ));
+        }
     }
     if !r.state.is_empty() {
         bits.push(r.state.clone());
@@ -412,7 +449,9 @@ where
         let c = &cands[idx];
         let pid = c.pid;
         let owner = if c.owner != 0 { c.owner } else { pid };
-        let (root, members, starts, row_group) = if c.window_hidden {
+        let (root, members, starts, row_group) = if !c.sure {
+            (None, Vec::new(), HashMap::new(), Vec::new())
+        } else if c.window_hidden {
             let mems = if !c.group.is_empty() {
                 c.group.clone()
             } else if pid != 0 {
@@ -445,10 +484,13 @@ where
             (r, mems, st, rg)
         };
         let _ = members;
-        let pid_start = c
-            .pid_start
-            .or_else(|| if pid != 0 { procs::pid_start(pid) } else { None });
-        let owner_start = if owner != 0 {
+        let pid_start = if c.sure {
+            c.pid_start
+                .or_else(|| if pid != 0 { procs::pid_start(pid) } else { None })
+        } else {
+            None
+        };
+        let owner_start = if c.sure && owner != 0 {
             procs::pid_start(owner)
         } else {
             None
@@ -1027,6 +1069,17 @@ mod tests {
 
     #[test]
     fn test_build_rows_culprit_order_and_hidden_games() {
+        struct Restore(String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = i18n::set_active_locale(&self.0);
+            }
+        }
+        let _lk = crate::TEST_LOCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = i18n::active_locale();
+        let _ = i18n::set_active_locale("en");
+        let _restore = Restore(prev);
+
         let mut normal = mk_cand(10, "Browser", 1010);
         normal.answered = true;
 

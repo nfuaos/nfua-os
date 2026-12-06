@@ -1,37 +1,34 @@
 #!/bin/sh
-# Start the installer as root. The live user has password-free sudo in the live session; where it
-# has not (a changed live system), polkit asks for the administrator password (pkexec, through the
-# session's authentication agent). When neither works the user is told so, never left with nothing.
-xdg_dirs="${XDG_CONFIG_DIRS:-/etc/xdg/xdg-nfua:/etc/xdg}"
+# "Install NFUA OS": start the installer (nfua-setup, /usr/libexec/nfua/nfua-setup) as root. The live user
+# has password-free sudo in the live session (the display, language, scale and cursor settings go along);
+# where it has not (a changed live system), pkexec starts it: nfua-live's polkit rule lets the live user do
+# that without a password, anyone else is asked for the administrator password by the session's
+# authentication agent. When neither works the user is told so, never left with nothing.
+setup="${NFUA_INSTALL_SETUP:-/usr/libexec/nfua/nfua-setup}"
+tell() {
+    msg="The installer could not start: $1.
+
+$2"
+    echo "install-os: $msg" >&2
+    xmessage -center -title "Install NFUA OS" -buttons OK:0 -default OK "$msg" 2>/dev/null || true
+    exit 1
+}
+[ -x "$setup" ] || tell "the installer program $setup is missing" \
+    "This live system is damaged: download the NFUA OS ISO again and check it."
 if sudo -n true 2>/dev/null; then
-    XDG_CONFIG_DIRS="$xdg_dirs"
-    export XDG_CONFIG_DIRS
-    exec sudo -n --preserve-env=DISPLAY,XAUTHORITY,LANG,LC_ALL,QT_SCREEN_SCALE_FACTORS,QT_FONT_DPI,QT_AUTO_SCREEN_SCALE_FACTOR,QT_QPA_PLATFORMTHEME,XDG_CONFIG_DIRS,XCURSOR_SIZE calamares "$@"
+    exec sudo -n --preserve-env=DISPLAY,XAUTHORITY,LANG,LANGUAGE,LC_ALL,GDK_SCALE,GDK_DPI_SCALE,XCURSOR_SIZE,XCURSOR_THEME,NFUA_SHELL_THEME,NFUA_SHELL_ACCENT \
+        "$setup" "$@"
 fi
 why="no password-free sudo, and pkexec is missing"
 if command -v pkexec >/dev/null 2>&1; then
     rc=0
-    set -- calamares "$@"
-    [ -n "${XCURSOR_SIZE:-}" ] && set -- "XCURSOR_SIZE=$XCURSOR_SIZE" "$@"
-    [ -n "${QT_QPA_PLATFORMTHEME:-}" ] && set -- "QT_QPA_PLATFORMTHEME=$QT_QPA_PLATFORMTHEME" "$@"
-    [ -n "${QT_AUTO_SCREEN_SCALE_FACTOR:-}" ] && set -- "QT_AUTO_SCREEN_SCALE_FACTOR=$QT_AUTO_SCREEN_SCALE_FACTOR" "$@"
-    [ -n "${QT_FONT_DPI:-}" ] && set -- "QT_FONT_DPI=$QT_FONT_DPI" "$@"
-    [ -n "${QT_SCREEN_SCALE_FACTORS:-}" ] && set -- "QT_SCREEN_SCALE_FACTORS=$QT_SCREEN_SCALE_FACTORS" "$@"
-    pkexec env \
-        DISPLAY="${DISPLAY:-}" \
-        XAUTHORITY="${XAUTHORITY:-}" \
-        LANG="${LANG:-C.UTF-8}" \
-        XDG_CONFIG_DIRS="$xdg_dirs" \
-        "$@" || rc=$?
+    # the program itself (no env wrapper): polkit matches the action io.github.nfuaos.setup by its path
+    pkexec "$setup" "$@" || rc=$?
     case "$rc" in
     126) why="the password prompt was closed" ;;
     127) why="the administrator password was not given (or no password prompt could be shown)" ;;
     *) exit "$rc" ;;
     esac
 fi
-msg="The installer needs administrator rights and could not get them: $why.
-
-Start \"Install NFUA OS\" again and enter the administrator password when asked."
-echo "install-os: $msg" >&2
-xmessage -center -title "Install NFUA OS" -buttons OK:0 -default OK "$msg" 2>/dev/null || true
-exit 1
+tell "it needs administrator rights and could not get them: $why" \
+    "Start \"Install NFUA OS\" again and enter the administrator password when asked."

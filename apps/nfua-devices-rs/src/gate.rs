@@ -10,7 +10,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-const AUTOMATION_PREFIXES: &[&str] = &["CLAUDE", "ANTHROPIC_AGENT", "CODEX_SANDBOX"];
+const AUTOMATION_PREFIXES: &[&str] = &["CLAUDE", "ANTHROPIC_AGENT", "CODEX_SANDBOX", "ANTIGRAVITY"];
 const HARNESS_VARS: &[&str] = &[
     "NFUA_HARNESS",
     "NFUA_COMMON_RESTART_TEST",
@@ -159,14 +159,17 @@ pub fn in_harness() -> bool {
 /// Check whether this process is allowed to mutate the target (`fake == true` means stand-in).
 /// Returns `None` when allowed, or a user-facing refusal sentence.
 pub fn check(fake: bool) -> Option<String> {
-    if fake {
-        return None;
-    }
     if env::var("NFUA_DEVICES_READONLY")
         .map(|v| !v.is_empty())
         .unwrap_or(false)
     {
         return Some("read-only mode ($NFUA_DEVICES_READONLY): nothing is changed".to_string());
+    }
+    if fake {
+        if in_harness() {
+            return None;
+        }
+        return Some("stand-ins may only be mutated inside a test harness".to_string());
     }
     if let Some(who) = automation_in_chain(None, Path::new("/proc")) {
         return Some(format!(
@@ -197,8 +200,33 @@ mod tests {
     }
 
     #[test]
-    fn test_fake_always_allowed() {
+    fn test_fake_requires_harness_and_respects_readonly() {
+        static GATE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = GATE_ENV_LOCK.lock().unwrap();
+        let prev_ro = env::var_os("NFUA_DEVICES_READONLY");
+        let prev_h = env::var_os("NFUA_HARNESS");
+
+        env::remove_var("NFUA_DEVICES_READONLY");
+        env::remove_var("NFUA_HARNESS");
+        assert!(check(true).is_some(), "stand-in outside harness must be rejected");
+
+        env::set_var("NFUA_HARNESS", "1");
         assert_eq!(check(true), None);
+        assert!(check(false).is_some());
+
+        env::set_var("NFUA_DEVICES_READONLY", "1");
+        assert!(check(true).is_some(), "readonly must block even fake stand-ins");
+
+        if let Some(v) = prev_ro {
+            env::set_var("NFUA_DEVICES_READONLY", v);
+        } else {
+            env::remove_var("NFUA_DEVICES_READONLY");
+        }
+        if let Some(v) = prev_h {
+            env::set_var("NFUA_HARNESS", v);
+        } else {
+            env::remove_var("NFUA_HARNESS");
+        }
     }
 
     #[test]

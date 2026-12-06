@@ -287,7 +287,7 @@ pub fn xres_pid(conn: &RustConnection, xres_ok: bool, win: Window) -> Option<u32
     let rep = res::query_client_ids(conn, &[spec]).ok()?.reply().ok()?;
     for item in rep.ids {
         if let Some(&pid) = item.value.first() {
-            if pid > 0 {
+            if crate::procs::signal_pid(pid).is_some() {
                 return Some(pid);
             }
         }
@@ -304,6 +304,7 @@ pub fn claimed_pid(conn: &RustConnection, atoms: &Atoms, win: Window) -> u32 {
         .and_then(|c| c.reply().ok())
         .filter(|r| r.format == 32)
         .and_then(|r| r.value32().and_then(|mut it| it.next()))
+        .filter(|&p| crate::procs::signal_pid(p).is_some())
         .unwrap_or(0)
 }
 
@@ -689,6 +690,24 @@ pub fn keys_down(conn: &RustConnection) -> Vec<u8> {
         }
     }
     out
+}
+
+/// True when any viewable foreign `override_redirect` window covers `mon` or `screen_rect`.
+/// Used to keep Ctrl+Alt+Del hidden and ungrabbed while another fullscreen lock/curtain is active.
+pub fn has_foreign_fullscreen_override(
+    conn: &RustConnection,
+    root: Window,
+    own_windows: &[Window],
+    mon: (i32, i32, i32, i32),
+    screen_rect: (i32, i32, i32, i32),
+) -> bool {
+    for w in overrides(conn, root, own_windows) {
+        let geo = geometry(conn, root, w);
+        if crate::hang::covers(geo, mon) || crate::hang::covers(geo, screen_rect) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Set UTF-8 window title (`_NET_WM_NAME` + `WM_NAME`) on our own window.

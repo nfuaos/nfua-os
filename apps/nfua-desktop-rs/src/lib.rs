@@ -14,6 +14,7 @@
 
 mod drag_ghost;
 mod icons;
+mod hue_pace;
 mod idle_park;
 mod item_dialogs;
 mod item_ops;
@@ -46,6 +47,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nfua_common_rs::cli::{self, KeySpec, KeyTable};
 use nfua_common_rs::clipboard::ClipboardManager;
 use nfua_common_rs::config;
+use nfua_common_rs::filmstrip;
+use nfua_common_rs::i18n::{self, MsgKey};
 use nfua_common_rs::context_menu::{self, MenuItem, MenuMark};
 use nfua_common_rs::dialogs::{self, ConfirmOpts};
 use nfua_common_rs::icon_loader::IconLoader;
@@ -76,8 +79,9 @@ use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::drag_ghost::{DragGhostPayload, DragGhostPopup, GhostBadge};
 use crate::icons::{
-    blend_fill, blend_stroke_rect, blit_icon_centered_alpha, discover_explorer_icons_dir, draw_dotted_focus_rect,
-    draw_fallback_glyph, draw_shortcut_arrow, explorer_folder_style, load_desktop_icon,
+    blend_fill, blend_stroke_rect, blit_icon_centered_alpha, blit_image_thumb_framed, image_thumb_box,
+    load_image_thumb, discover_explorer_icons_dir, draw_dotted_focus_rect,
+    draw_fallback_glyph, draw_shortcut_arrow, explorer_folder_style, load_desktop_icon, load_desktop_icon_ex,
     local_trash_has_items, LabelRasterScratch, DIM_EDGE, DIM_FILL, HOT_EDGE,
     HOT_FILL, SELHOT_EDGE, SELHOT_FILL, SEL_EDGE, SEL_FILL,
 };
@@ -86,9 +90,9 @@ use crate::lasso::PxRect;
 use crate::layout::{layout_key, sort_ids, Layout, LayoutStore, SortMeta};
 use crate::live_engine::{
     build_overlay_row_index, composite_overlay_all, composite_overlay_rect, composite_overlay_rows,
-    is_game_mode_active, is_on_battery_power, is_session_locked_full, AdaptiveFps, AuroraEngine,
-    coalesce_present_strips, DirtyRect, LiveDirty, LiveScene, MAX_PRESENT_STRIPS, MpvWallpaperGuard, OverlayPx, PolyhedraEngine,
-    StarfieldEngine,
+    is_game_mode_active, is_on_battery_power, is_session_locked_full, AdaptiveFps,
+    coalesce_present_rects, DirtyRect, LiveColor, LiveDirty, LiveEngines,
+    LiveScene, MAX_PRESENT_STRIPS, MpvWallpaperGuard, OverlayPx,
 };
 use crate::tile_store::CleanTile;
 use crate::wallpaper::{
@@ -99,7 +103,8 @@ use crate::wallpaper::{
 const APP: &str = "nfua-desktop";
 const ID: &str = "desktop";
 const LABEL_BASE: f64 = 14.5;
-const LABEL_PAD: f64 = 0.5;
+const LABEL_SEL_INSET: f64 = 2.5;
+const LABEL_INNER_PAD: f32 = 4.0;
 const SIZES: &[i32] = &[32, 48, 64, 96, 128, 256];
 
 const XK_BACKSPACE: u32 = 0xff08;
@@ -171,6 +176,108 @@ fn positions_path() -> PathBuf {
     config_dir().join("positions.json")
 }
 
+/// Default / bounds of `wallpaper.live_speed` (multiplier of the procedural scenes' clock).
+const DEFAULT_LIVE_SPEED: f64 = 0.5;
+const MIN_LIVE_SPEED: f64 = 0.1;
+const MAX_LIVE_SPEED: f64 = 4.0;
+
+/// Default / bounds of `wallpaper.live_fps` (procedural live wallpaper frame-rate cap).
+/// When unset in config, `default_live_fps()` auto-matches the primary monitor's refresh rate
+/// (falling back to 60 FPS headless) so high-Hz displays are smooth out of the box while
+/// `AdaptiveFps` automatically eases down on slower CPUs.
+pub const DEFAULT_LIVE_FPS: i32 = 60;
+pub const MIN_LIVE_FPS: i32 = 5;
+pub const MAX_LIVE_FPS: i32 = 500;
+
+/// Query the active primary monitor's refresh rate (Hz) via X11 RandR.
+/// Returns `None` in headless / test harnesses or if RandR is unavailable.
+pub(crate) fn primary_monitor_hz() -> Option<i32> {
+    use x11rb::protocol::randr::ConnectionExt as RandrExt;
+    if cfg!(test) || paths::in_test() || env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
+        return None;
+    }
+    let (conn, screen_num) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen_num)?.root;
+    let res = conn.randr_get_screen_resources_current(root).ok()?.reply().ok()?;
+    let mut target_mode = 0u32;
+    if let Ok(Ok(prim)) = conn.randr_get_output_primary(root).map(|c| c.reply()) {
+        if prim.output != x11rb::NONE {
+            if let Ok(Ok(info)) = conn
+                .randr_get_output_info(prim.output, res.config_timestamp)
+                .map(|c| c.reply())
+            {
+                if info.crtc != x11rb::NONE {
+                    if let Ok(Ok(crtc)) = conn
+                        .randr_get_crtc_info(info.crtc, res.config_timestamp)
+                        .map(|c| c.reply())
+                    {
+                        if crtc.width > 0 && crtc.height > 0 && crtc.mode != 0 {
+                            target_mode = crtc.mode;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if target_mode == 0 {
+        for &crtc_id in &res.crtcs {
+            if let Ok(Ok(crtc)) = conn
+                .randr_get_crtc_info(crtc_id, res.config_timestamp)
+                .map(|c| c.reply())
+            {
+                if crtc.width > 0 && crtc.height > 0 && crtc.mode != 0 {
+                    target_mode = crtc.mode;
+                    break;
+                }
+            }
+        }
+    }
+    let mode = res.modes.iter().find(|m| m.id == target_mode)?;
+    let denom = f64::from(mode.htotal) * f64::from(mode.vtotal);
+    if denom <= 0.0 || mode.dot_clock == 0 {
+        return None;
+    }
+    let hz = (f64::from(mode.dot_clock) / denom).round() as i32;
+    if (24..=MAX_LIVE_FPS).contains(&hz) {
+        Some(hz)
+    } else {
+        None
+    }
+}
+
+/// Default live wallpaper FPS: matches the primary monitor's refresh rate, else 60 FPS.
+pub(crate) fn default_live_fps() -> i32 {
+    primary_monitor_hz().unwrap_or(DEFAULT_LIVE_FPS)
+}
+
+/// Clamp a configured `wallpaper.live_fps` to `MIN_LIVE_FPS..=MAX_LIVE_FPS`.
+pub fn clamp_live_fps(fps: i64) -> i32 {
+    fps.clamp(MIN_LIVE_FPS as i64, MAX_LIVE_FPS as i64) as i32
+}
+
+/// Parse `wallpaper.live_speed` safely: non-finite values fall back to the default, the rest is
+/// clamped to `MIN_LIVE_SPEED..=MAX_LIVE_SPEED`.
+fn sanitize_live_speed(v: f64) -> f32 {
+    if v.is_finite() {
+        v.clamp(MIN_LIVE_SPEED, MAX_LIVE_SPEED) as f32
+    } else {
+        DEFAULT_LIVE_SPEED as f32
+    }
+}
+
+/// Current shell accent colour as RGB (the `accent` live colour theme follows it).
+fn shell_accent_rgb() -> [u8; 3] {
+    let (r, g, b) = theme::hex_to_rgb(&theme::current_theme().accent).unwrap_or((0, 120, 215));
+    [r, g, b]
+}
+
+/// Hand the configured `wallpaper.live_color` (+ the shell accent, read fresh from `theme.json`)
+/// to every procedural scene. Runs at start-up and on every config / `theme.json` change, so
+/// `Follow Accent` repaints with a new accent at once.
+fn apply_live_color(cfg: &DesktopConfig, engines: &mut LiveEngines) {
+    engines.set_color(cfg.live_color, shell_accent_rgb());
+}
+
 fn key_table() -> KeyTable {
     let mut t = KeyTable::new();
     t.insert(
@@ -223,12 +330,34 @@ fn key_table() -> KeyTable {
             "off",
             1024,
             false,
-            "Live wallpaper engine: off, hue-shift, aurora-silk, starfield, polyhedra, or video:/path/to/loop.mp4",
+            "Live wallpaper engine: off, hue-shift, aurora-silk, polyhedra, midnight-rain, sakura-night, twilight-comets, starfield (legacy), or video:/path/to/loop.mp4",
         ),
     );
     t.insert(
         "wallpaper.live_fps",
-        KeySpec::int(20, 1, 240, "Procedural live wallpaper FPS cap (1..240, default 20)"),
+        KeySpec::int(
+            DEFAULT_LIVE_FPS as i64,
+            MIN_LIVE_FPS as i64,
+            MAX_LIVE_FPS as i64,
+            "Procedural live wallpaper FPS cap (5..500, default: monitor refresh rate)",
+        ),
+    );
+    t.insert(
+        "wallpaper.live_speed",
+        KeySpec::Num {
+            default: DEFAULT_LIVE_SPEED,
+            min: MIN_LIVE_SPEED,
+            max: MAX_LIVE_SPEED,
+            help: "Procedural live wallpaper animation speed (0.25 zen, 0.5 calm, 1 normal, 2 fast; 0.1..4)".into(),
+        },
+    );
+    t.insert(
+        "wallpaper.live_color",
+        KeySpec::word(
+            "default",
+            &["default", "borealis", "accent", "crimson", "emerald", "violet", "gold", "hue_shift"],
+            "Procedural live wallpaper colour theme (default, borealis, accent, crimson, emerald, violet, gold, hue_shift)",
+        ),
     );
     t.insert(
         "wallpaper.pause_on_covered",
@@ -363,6 +492,10 @@ struct DesktopConfig {
     hue_shift: String,
     live_mode: String,
     live_fps: u32,
+    /// Animation speed multiplier of the procedural live scenes (`wallpaper.live_speed`).
+    live_speed: f32,
+    /// Colour theme of the procedural live scenes (`wallpaper.live_color`).
+    live_color: LiveColor,
     pause_on_covered: bool,
     pause_on_battery: bool,
     thumbnails: bool,
@@ -440,6 +573,42 @@ fn current_username() -> String {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Home".into())
+}
+
+/// Preferred default wallpaper on a fresh install when no `wallpaper.mode` or `wallpaper.image`
+/// has been configured yet (matches the login greeter and costs 0% CPU on low-end hardware).
+pub(crate) fn default_system_wallpaper() -> Option<String> {
+    const CANDIDATES: &[&str] = &[
+        "/usr/share/backgrounds/nfua/nfua-crimson-chevron-4k.jpg",
+        "/usr/share/backgrounds/nfua/nfua-crimson-chevron-4k.png",
+        "/usr/share/backgrounds/nfua/nfua-midnight-silk-4k.jpg",
+    ];
+    for c in CANDIDATES {
+        if Path::new(c).is_file() {
+            return Some((*c).to_string());
+        }
+    }
+    if let Ok(rd) = fs::read_dir("/usr/share/backgrounds/nfua") {
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && matches!(
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .as_deref(),
+                        Some("jpg" | "jpeg" | "png" | "webp")
+                    )
+            })
+            .collect();
+        files.sort();
+        if let Some(first) = files.into_iter().next() {
+            return Some(first.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 fn load_config() -> DesktopConfig {
@@ -540,6 +709,14 @@ fn load_config() -> DesktopConfig {
     }
 
     let wp_color_hex = get_str("wallpaper.color", "#000000");
+    let wp_mode = get_str("wallpaper.mode", "");
+    let live_mode = get_str("wallpaper.live", "off");
+    let mut wp_image = get_str("wallpaper.image", "");
+    if wp_mode.is_empty() && wp_image.is_empty() && (live_mode.is_empty() || live_mode == "off") {
+        if let Some(def) = default_system_wallpaper() {
+            wp_image = def;
+        }
+    }
 
     DesktopConfig {
         desktop_dir,
@@ -556,17 +733,19 @@ fn load_config() -> DesktopConfig {
         special_control_panel: get_bool("special.control_panel", false),
         special_names,
         hide_duplicates: get_bool("hide_duplicates", true),
-        wp_mode: get_str("wallpaper.mode", ""),
+        wp_mode,
         wp_style: get_str("wallpaper.style", "fill"),
-        wp_image: get_str("wallpaper.image", ""),
+        wp_image,
         wp_color: parse_hex_rgb(&wp_color_hex),
         wp_color_hex,
         slide_folder: get_str("wallpaper.slideshow.folder", ""),
         slide_interval_min: get_i32("wallpaper.slideshow.interval_min", 30).clamp(1, 1440) as u32,
         slide_shuffle: get_bool("wallpaper.slideshow.shuffle", false),
         hue_shift: get_str("wallpaper_hue_shift", "off"),
-        live_mode: get_str("wallpaper.live", "off"),
-        live_fps: get_i32("wallpaper.live_fps", 20).clamp(1, 240) as u32,
+        live_mode,
+        live_fps: clamp_live_fps(get_i32("wallpaper.live_fps", default_live_fps()) as i64) as u32,
+        live_speed: sanitize_live_speed(get_f64("wallpaper.live_speed", DEFAULT_LIVE_SPEED)),
+        live_color: LiveColor::parse(&get_str("wallpaper.live_color", "default")),
         pause_on_covered: get_bool("wallpaper.pause_on_covered", true),
         pause_on_battery: get_bool("wallpaper.pause_on_battery", true),
         thumbnails: get_bool("thumbnails", true),
@@ -603,6 +782,7 @@ struct LauncherInfo {
     url: Option<String>,
     icon: Option<String>,
     is_link: bool,
+    trusted: bool,
     #[allow(dead_code)]
     comment: String,
 }
@@ -675,6 +855,7 @@ fn parse_desktop_entry(path: &Path) -> Option<LauncherInfo> {
         url: map.get("URL").filter(|s| !s.is_empty()).cloned(),
         icon: map.get("Icon").filter(|s| !s.is_empty()).cloned(),
         is_link: kind == "Link",
+        trusted: !item_ops::is_untrusted_desktop_file(path),
         comment: map.get("Comment").cloned().unwrap_or_default(),
     })
 }
@@ -750,7 +931,7 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
             .special_names
             .get("pc")
             .cloned()
-            .unwrap_or_else(|| "My PC".into());
+            .unwrap_or_else(|| i18n::tr("My PC").into());
         items.push(DesktopItem {
             id: "::pc".into(),
             label,
@@ -761,7 +942,7 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
             arrow: false,
             size: 0,
             mtime: 0,
-            type_name: "System Folder".into(),
+            type_name: i18n::tr("System Folder").into(),
             path: None,
             launcher: None,
         });
@@ -783,7 +964,7 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
             arrow: false,
             size: 0,
             mtime: 0,
-            type_name: "System Folder".into(),
+            type_name: i18n::tr("System Folder").into(),
             path: Some(paths::home_dir()),
             launcher: None,
         });
@@ -794,7 +975,7 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
             .special_names
             .get("network")
             .cloned()
-            .unwrap_or_else(|| "Network".into());
+            .unwrap_or_else(|| i18n::t(MsgKey::Network).into());
         items.push(DesktopItem {
             id: "::network".into(),
             label,
@@ -805,7 +986,7 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
             arrow: false,
             size: 0,
             mtime: 0,
-            type_name: "System Folder".into(),
+            type_name: i18n::tr("System Folder").into(),
             path: None,
             launcher: None,
         });
@@ -816,7 +997,7 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
             .special_names
             .get("control_panel")
             .cloned()
-            .unwrap_or_else(|| "Control Panel".into());
+            .unwrap_or_else(|| i18n::tr("Control Panel").into());
         items.push(DesktopItem {
             id: "::control_panel".into(),
             label,
@@ -827,7 +1008,7 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
             arrow: false,
             size: 0,
             mtime: 0,
-            type_name: "System Folder".into(),
+            type_name: i18n::tr("System Folder").into(),
             path: None,
             launcher: None,
         });
@@ -838,7 +1019,7 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
             .special_names
             .get("trash")
             .cloned()
-            .unwrap_or_else(|| "Recycle Bin".into());
+            .unwrap_or_else(|| i18n::tr("Recycle Bin").into());
         items.push(DesktopItem {
             id: "::trash".into(),
             label,
@@ -849,7 +1030,7 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
             arrow: false,
             size: 0,
             mtime: 0,
-            type_name: "System Folder".into(),
+            type_name: i18n::tr("System Folder").into(),
             path: None,
             launcher: None,
         });
@@ -899,25 +1080,38 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
 
             if !is_dir && fname.to_lowercase().ends_with(".desktop") {
                 if let Some(info) = parse_desktop_entry(&p) {
-                    if let Some(twin) = is_builtin_twin(&info) {
-                        if cfg.hide_duplicates
-                            && want_special.contains(twin)
-                            && seen_twins.insert(twin)
-                        {
-                            continue;
+                    if info.trusted {
+                        if let Some(twin) = is_builtin_twin(&info) {
+                            if cfg.hide_duplicates
+                                && want_special.contains(twin)
+                                && seen_twins.insert(twin)
+                            {
+                                continue;
+                            }
                         }
                     }
+                    let label = if info.trusted {
+                        info.name.clone()
+                    } else {
+                        fname.clone()
+                    };
+                    let type_name = if info.trusted {
+                        i18n::tr("Application").into()
+                    } else {
+                        item_ops::type_name(&fname, false)
+                    };
+                    let arrow = is_link || info.trusted;
                     items.push(DesktopItem {
                         id: fname,
-                        label: info.name.clone(),
+                        label,
                         is_special: false,
                         is_dir: false,
                         is_link,
                         is_hidden: false,
-                        arrow: true,
+                        arrow,
                         size,
                         mtime,
-                        type_name: "Application".into(),
+                        type_name,
                         path: Some(p),
                         launcher: Some(info),
                     });
@@ -931,11 +1125,11 @@ fn scan_desktop_items(cfg: &DesktopConfig) -> Vec<DesktopItem> {
                 .unwrap_or("")
                 .to_uppercase();
             let type_name = if is_dir {
-                "File folder".into()
+                i18n::tr("File folder").into()
             } else if ext.is_empty() {
-                "File".into()
+                i18n::tr("File").into()
             } else {
-                format!("{ext} File")
+                format!("{ext} {}", i18n::tr("File"))
             };
 
             items.push(DesktopItem {
@@ -1239,13 +1433,14 @@ impl InlineRename {
     }
 
     fn start(it: &DesktopItem) -> Self {
-        let text = if it.launcher.is_some() || it.is_special {
+        let trusted_launcher = it.launcher.as_ref().is_some_and(|l| l.trusted);
+        let text = if trusted_launcher || it.is_special {
             it.label.clone()
         } else {
             it.id.clone()
         };
         let total = text.chars().count();
-        let select_to = if it.launcher.is_some() || it.is_special || it.is_dir {
+        let select_to = if trusted_launcher || it.is_special || it.is_dir {
             total
         } else if let Some(dot_byte) = text.rfind('.') {
             if dot_byte > 0 {
@@ -1392,17 +1587,18 @@ impl DesktopUndoStack {
     }
 
     fn undo_label(&self) -> String {
-        self.done
-            .last()
-            .map(|a| format!("Undo {}", a.label()))
-            .unwrap_or_else(|| "Undo".into())
+        match self.done.last() {
+            Some(DesktopUndoAction::Arrange { .. }) => i18n::tr("Undo Arrange").into(),
+            Some(a) => format!("{} {}", i18n::tr("Undo"), i18n::tr(a.label())),
+            None => i18n::tr("Undo").into(),
+        }
     }
 
     fn redo_label(&self) -> String {
         self.undone
             .last()
-            .map(|a| format!("Redo {}", a.label()))
-            .unwrap_or_else(|| "Redo".into())
+            .map(|a| format!("{} {}", i18n::tr("Redo"), i18n::tr(a.label())))
+            .unwrap_or_else(|| i18n::tr("Redo").into())
     }
 }
 
@@ -1443,6 +1639,9 @@ struct DesktopState {
     slideshow: SlideshowState,
     label_cache: HashMap<(String, bool), Vec<String>>,
     label_scratch: LabelRasterScratch,
+    /// Logical size of each item's last drawn wide image preview (hit-testing uses the real
+    /// thumbnail box instead of the square icon box).
+    image_thumb_sizes: HashMap<String, (f64, f64)>,
 }
 
 impl DesktopState {
@@ -1504,6 +1703,7 @@ impl DesktopState {
             slideshow,
             label_cache: HashMap::new(),
             label_scratch: LabelRasterScratch::new(),
+            image_thumb_sizes: HashMap::new(),
         };
         st.rescan();
         st
@@ -1675,6 +1875,14 @@ impl DesktopState {
         ((lx - self.area.x) / self.cw, (ly - self.area.y) / self.ch)
     }
 
+    fn max_label_width_phys(&self) -> i32 {
+        let sel_w_phys = ((self.cw - 2.0 * LABEL_SEL_INSET).max(1.0) * self.scale as f64).floor() as i32;
+        let border_t = self.scale.round().max(1.0) as i32;
+        let inner_pad = (LABEL_INNER_PAD * self.scale).ceil() as i32;
+        let shadow_overhang = if self.cfg.label_shadow { 2 } else { 0 };
+        (sel_w_phys - 2 * border_t - 2 * inner_pad - 2 * shadow_overhang).max(16)
+    }
+
     fn lines_for(&mut self, id: &str, full: bool, eng: Option<&mut TextEngine>) -> Vec<String> {
         let key = (id.to_string(), full);
         if let Some(cached) = self.label_cache.get(&key) {
@@ -1684,7 +1892,7 @@ impl DesktopState {
             return vec![];
         };
         let label = self.items[idx].label.clone();
-        let max_w_phys = ((self.cw - 2.0 * LABEL_PAD) * self.scale as f64).round() as i32;
+        let max_w_phys = self.max_label_width_phys();
         let max_lines = if full {
             None
         } else {
@@ -1694,7 +1902,7 @@ impl DesktopState {
             let lpx = self.cfg.label_logical_px();
             let scale = self.scale;
             let mut adv = |s: &str| e.measure_width(s, lpx, scale, FontRole::UiRegular);
-            wrap_label(&label, &mut adv, max_w_phys.max(16), max_lines)
+            wrap_label(&label, &mut adv, max_w_phys, max_lines)
         } else {
             vec![label]
         };
@@ -1725,10 +1933,11 @@ impl DesktopState {
         id: &str,
         full: bool,
         override_pos: Option<(f64, f64)>,
-        eng: Option<&mut TextEngine>,
+        mut eng: Option<&mut TextEngine>,
     ) -> RectF {
         let c = self.cell_rect(id, override_pos);
-        let n = self.lines_for(id, full, eng).len().max(1);
+        let lines = self.lines_for(id, full, eng.as_deref_mut());
+        let n = lines.len().max(1);
         let top = c.y + self.icon_top - 0.5;
         let bottom = c.y
             + self.icon_top
@@ -1736,18 +1945,109 @@ impl DesktopState {
             + LABEL_BASE
             + (n as f64 - 1.0) * self.cfg.label_line_height
             + 3.5;
+        let mut x = c.x + LABEL_SEL_INSET;
+        let mut w = (self.cw - 2.0 * LABEL_SEL_INSET).max(1.0);
+        if let Some(e) = eng {
+            let lpx = self.cfg.label_logical_px();
+            let scale = self.scale;
+            let max_tw = lines
+                .iter()
+                .map(|line| e.measure_width(line, lpx, scale, FontRole::UiRegular))
+                .max()
+                .unwrap_or(0);
+            let border_t = scale.round().max(1.0) as i32;
+            let inner_pad = (LABEL_INNER_PAD * scale).ceil() as i32;
+            let shadow_overhang = if self.cfg.label_shadow { 2 } else { 0 };
+            let need_w = (max_tw + 2 * border_t + 2 * inner_pad + 2 * shadow_overhang) as f64
+                / f64::from(scale.max(0.5));
+            if need_w > w {
+                let extra = need_w - w;
+                x -= extra * 0.5;
+                w = need_w;
+            }
+        }
         RectF {
-            x: c.x + 0.5,
+            x,
             y: top,
-            w: self.cw - 1.0,
+            w,
             h: (bottom - top).max(1.0),
         }
     }
 
     fn hit_rect(&mut self, id: &str, full: bool, eng: Option<&mut TextEngine>) -> RectF {
+        self.frame_rect(id, full, None, eng)
+    }
+
+    /// Tight hit test: only the actual icon artwork box (plus 3 lpx) or the actual rendered text
+    /// label box (plus 4 lpx) counts as hitting the item. Empty margins beside the icon, gaps
+    /// between columns, and space below short labels stay empty desktop.
+    fn item_contains(
+        &mut self,
+        id: &str,
+        full: bool,
+        lx: f64,
+        ly: f64,
+        mut eng: Option<&mut TextEngine>,
+    ) -> bool {
+        let fr = self.frame_rect(id, full, None, eng.as_deref_mut());
+        if !fr.contains(lx, ly) {
+            return false;
+        }
         let c = self.cell_rect(id, None);
-        let f = self.frame_rect(id, full, None, eng);
-        c.united(&f)
+        let icon_h = self.cfg.icon_size as f64;
+        let icon_y0 = c.y + self.icon_top - 1.0;
+        let icon_y1 = c.y + self.icon_top + icon_h + 2.0;
+
+        let is_video = self
+            .by_id
+            .get(id)
+            .and_then(|&i| self.items.get(i))
+            .is_some_and(|it| {
+                !it.is_dir
+                    && it.launcher.is_none()
+                    && it
+                        .path
+                        .as_deref()
+                        .and_then(|p| p.extension())
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| crate::icons::is_video_ext(&e.to_ascii_lowercase()))
+            });
+        // Wide image previews: exactly the drawn thumbnail (centered in the cell, bottom-aligned to
+        // the icon baseline) plus a 1.5 lpx margin, so the empty corners above a 16:9 shot stay desktop.
+        let thumb = self.image_thumb_sizes.get(id).copied();
+        let (icon_w, icon_y0) = match thumb {
+            Some((tw, th)) => ((tw + 3.0).min(fr.w), c.y + self.icon_top + icon_h - th - 1.5),
+            None if is_video => (fr.w, icon_y0),
+            None => ((icon_h + 6.0).min(fr.w), icon_y0),
+        };
+        let icon_x0 = c.x + (self.cw - icon_w) / 2.0;
+        if lx >= icon_x0 && lx <= icon_x0 + icon_w && ly >= icon_y0 && ly <= icon_y1 {
+            return true;
+        }
+
+        // Check tight label bounding box below the icon.
+        let label_y0 = c.y + self.icon_top + icon_h;
+        if ly < label_y0 || ly > fr.y + fr.h {
+            return false;
+        }
+        let lpx = self.cfg.label_logical_px();
+        let lines = self.lines_for(id, full, eng.as_deref_mut());
+        let max_line_w = if let Some(te) = eng {
+            let scale = self.scale;
+            lines
+                .iter()
+                .map(|line| te.measure_width(line, lpx, scale, FontRole::UiRegular) as f64 / scale as f64)
+                .fold(0.0_f64, f64::max)
+        } else {
+            // Reasonable width estimate when no TextEngine is supplied (e.g. headless unit tests).
+            lines
+                .iter()
+                .map(|line| line.chars().count() as f64 * (lpx as f64 * 0.62))
+                .fold(0.0_f64, f64::max)
+        };
+        let label_w = (max_line_w + 8.0).clamp(24.0, fr.w);
+        let label_x0 = c.x + (self.cw - label_w) / 2.0;
+        lx >= label_x0 && lx <= label_x0 + label_w
     }
 
     fn item_at(&mut self, lx: f64, ly: f64, mut eng: Option<&mut TextEngine>) -> Option<String> {
@@ -1758,12 +2058,12 @@ impl DesktopState {
         let order = self.live_order();
         let mut hit = None;
         for id in &order {
-            if !full.contains(id) && self.hit_rect(id, false, eng.as_deref_mut()).contains(lx, ly) {
+            if !full.contains(id) && self.item_contains(id, false, lx, ly, eng.as_deref_mut()) {
                 hit = Some(id.clone());
             }
         }
         for id in &order {
-            if full.contains(id) && self.hit_rect(id, true, eng.as_deref_mut()).contains(lx, ly) {
+            if full.contains(id) && self.item_contains(id, true, lx, ly, eng.as_deref_mut()) {
                 hit = Some(id.clone());
             }
         }
@@ -2180,11 +2480,10 @@ impl DesktopState {
             return;
         }
         let cur = self.current.clone();
-        let target: Option<String> = if cur.as_deref().is_none_or(|c| !self.by_id.contains_key(c)) {
-            order.first().cloned()
-        } else if key == XK_HOME {
-            order.first().cloned()
-        } else if key == XK_END {
+        let target: Option<String> =
+            if cur.as_deref().is_none_or(|c| !self.by_id.contains_key(c)) || key == XK_HOME {
+                order.first().cloned()
+            } else if key == XK_END {
             order.last().cloned()
         } else {
             let cur_id = cur.as_ref().unwrap();
@@ -2406,10 +2705,38 @@ fn draw_single_item(
     } else {
         None
     };
-    let l_icon = it.launcher.as_ref().and_then(|l| l.icon.as_deref());
-    let l_link = it.launcher.as_ref().map(|l| l.is_link).unwrap_or(false);
+    let trusted_launcher = it.launcher.as_ref().is_some_and(|l| l.trusted);
+    let l_icon = it
+        .launcher
+        .as_ref()
+        .filter(|l| l.trusted)
+        .and_then(|l| l.icon.as_deref());
+    let l_link = it
+        .launcher
+        .as_ref()
+        .is_some_and(|l| l.trusted && l.is_link);
     let exp_dir = st.explorer_icons.as_deref();
-    if let Some(pix) = load_desktop_icon(
+    // A video preview is a widescreen filmstrip spanning the whole cell (minus a hair of
+    // padding), centered over the icon area; other icons stay in the square icon box.
+    let video_strip_w = filmstrip::strip_width_for_cell(to_px(cell.w).max(0) as u32, isz as u32, scale);
+    // A raster image preview fits the wide `image_thumb_box` (aspect kept, uncropped), centered
+    // horizontally in the cell and bottom-aligned to the icon baseline, with a hairline frame.
+    let image_thumb = if st.cfg.thumbnails && special_id.is_none() && !it.is_dir && it.launcher.is_none() {
+        it.path.as_deref().and_then(|p| {
+            let (bw, bh) = image_thumb_box(to_px(cell.w).max(0) as u32, isz as u32);
+            load_image_thumb(p, bw, bh)
+        })
+    } else {
+        None
+    };
+    let image_thumb_drawn = image_thumb.is_some();
+    if let Some(thumb) = image_thumb {
+        let (tw, th) = (thumb.w as i32, thumb.h as i32);
+        let tx = to_px(cell.x) + (to_px(cell.w) - tw) / 2;
+        let ty = iy + isz - th;
+        blit_image_thumb_framed(surface, tx, ty, &thumb, opacity);
+        st.image_thumb_sizes.insert(id.to_string(), (tw as f64 / dpr, th as f64 / dpr));
+    } else if let Some(pix) = load_desktop_icon_ex(
         icon_loader,
         exp_dir,
         &st.folder_style,
@@ -2421,6 +2748,7 @@ fn draw_single_item(
         l_link,
         it.path.as_deref(),
         isz as u32,
+        Some(video_strip_w),
     ) {
         blit_icon_centered_alpha(surface, ix, iy, isz, pix, opacity);
     } else {
@@ -2428,11 +2756,15 @@ fn draw_single_item(
             surface,
             special_id,
             it.is_dir,
-            it.launcher.is_some(),
+            trusted_launcher,
             ix,
             iy,
             isz,
         );
+    }
+
+    if !image_thumb_drawn {
+        st.image_thumb_sizes.remove(id);
     }
 
     if it.arrow && st.cfg.shortcut_arrow {
@@ -2445,7 +2777,7 @@ fn draw_single_item(
             let base = cell.y + st.icon_top + st.cfg.icon_size as f64 + LABEL_BASE;
             let cell_x_px = cell.x * dpr;
             let cell_w_px = st.cw * dpr;
-            let clip_x = (cell_x_px + cell_w_px).round() as i32 + 2;
+            let clip_x = (to_px(fr.x) + to_px(fr.w) - border_t).max(to_px(fr.x) + 1);
             let fg_alpha = if ghost { 140 } else { 255 };
             let shadow = st.cfg.label_shadow && !ghost;
             for (n, line) in lines.iter().enumerate() {
@@ -2733,6 +3065,63 @@ fn draw_desktop_overlay(
     draw_desktop_dynamic_overlay(surface, st, eng, icon_loader, shell_text_mode, false);
 }
 
+/// The hue-shift source pixels, taken ONLY from a clean wallpaper: a solid-colour desktop is
+/// built straight from its colour, a picture / slideshow is rendered fresh into `surface` first.
+/// Never reads pixels that may already carry desktop icons: a cache scraped from such a surface
+/// stamped the icons back (hue-rotated) after the user hid them. `surface` is left holding the
+/// clean wallpaper; every caller repaints the whole frame afterwards.
+fn clean_hue_cache(
+    surface: &mut ShmSurface,
+    wp_mode: &str,
+    wp_image: &str,
+    wp_style: &str,
+    wp_color: (u8, u8, u8),
+    scr_w: u32,
+    scr_h: u32,
+) -> Option<HueBboxCache> {
+    if wp_mode == "color" {
+        return Some(HueBboxCache::from_solid(scr_w, scr_h, wp_color));
+    }
+    let _ = render_wallpaper_into_surface(surface, wp_mode, wp_image, wp_style, wp_color);
+    hue_cache_from_clean_surface(surface, wp_mode, wp_color, scr_w, scr_h)
+}
+
+/// `clean_hue_cache` for a `surface` that holds ONLY the freshly rendered wallpaper (no icons).
+fn hue_cache_from_clean_surface(
+    surface: &ShmSurface,
+    wp_mode: &str,
+    wp_color: (u8, u8, u8),
+    scr_w: u32,
+    scr_h: u32,
+) -> Option<HueBboxCache> {
+    if wp_mode == "color" {
+        return Some(HueBboxCache::from_solid(scr_w, scr_h, wp_color));
+    }
+    HueBboxCache::extract_from_bgra(surface.pixels(), scr_w, scr_h).or_else(|| {
+        // Near-black picture: one solid colour, so the cache is never rebuilt every tick.
+        let p = surface.pixels();
+        let px = if p.len() >= 3 { (p[2], p[1], p[0]) } else { wp_color };
+        Some(HueBboxCache::from_solid(scr_w, scr_h, px))
+    })
+}
+
+/// One hue-shift wallpaper frame with NO icons on it: the caller draws the overlay (if icons
+/// are shown) on top afterwards.
+fn paint_hue_frame(
+    surface: &mut ShmSurface,
+    hc: &HueBboxCache,
+    wp_color: (u8, u8, u8),
+    scr_w: u32,
+    scr_h: u32,
+    deg: f64,
+) {
+    let fills_screen = hc.x0 == 0 && hc.y0 == 0 && hc.w == scr_w && hc.h == scr_h;
+    if !fills_screen {
+        surface.clear(wp_color);
+    }
+    hc.apply_hue_to_bgra(surface.pixels_mut(), scr_w, deg);
+}
+
 // ---------------------------------------------------------------------------
 // Context Menus (1:1 with Python `menus.py` + Live Wallpapers Phase 2)
 // ---------------------------------------------------------------------------
@@ -2748,40 +3137,40 @@ fn build_desktop_empty_menu_raw(
     has_gpu_tool: bool,
 ) -> Vec<MenuItem> {
     let mut view_sub = vec![
-        MenuItem::action("view_large", "Large icons").with_mark(if st.cfg.icon_size == 96 {
+        MenuItem::action("view_large", i18n::tr("Large icons")).with_mark(if st.cfg.icon_size == 96 {
             MenuMark::Radio
         } else {
             MenuMark::None
         }),
-        MenuItem::action("view_medium", "Medium icons").with_mark(if st.cfg.icon_size == 48 {
+        MenuItem::action("view_medium", i18n::tr("Medium icons")).with_mark(if st.cfg.icon_size == 48 {
             MenuMark::Radio
         } else {
             MenuMark::None
         }),
-        MenuItem::action("view_small", "Small icons").with_mark(if st.cfg.icon_size == 32 {
+        MenuItem::action("view_small", i18n::tr("Small icons")).with_mark(if st.cfg.icon_size == 32 {
             MenuMark::Radio
         } else {
             MenuMark::None
         }),
         MenuItem::Separator,
-        MenuItem::action("auto_arrange", "Auto arrange icons").with_mark(if st.cfg.auto_arrange {
+        MenuItem::action("auto_arrange", i18n::tr("Auto arrange icons")).with_mark(if st.cfg.auto_arrange {
             MenuMark::Check
         } else {
             MenuMark::None
         }),
-        MenuItem::action("align_grid", "Align icons to grid").with_mark(if st.cfg.align_to_grid {
-            MenuMark::Check
-        } else {
-            MenuMark::None
-        }),
-        MenuItem::Separator,
-        MenuItem::action("toggle_icons", "Show desktop icons").with_mark(if st.cfg.show_icons {
+        MenuItem::action("align_grid", i18n::tr("Align icons to grid")).with_mark(if st.cfg.align_to_grid {
             MenuMark::Check
         } else {
             MenuMark::None
         }),
         MenuItem::Separator,
-        MenuItem::action("save_layout", "Save icon layout..."),
+        MenuItem::action("toggle_icons", i18n::tr("Show desktop icons")).with_mark(if st.cfg.show_icons {
+            MenuMark::Check
+        } else {
+            MenuMark::None
+        }),
+        MenuItem::Separator,
+        MenuItem::action("save_layout", i18n::tr("Save icon layout...")),
     ];
     let snaps = snapshots::list_snapshots(&config_dir());
     let mut restore_sub: Vec<MenuItem> = Vec::new();
@@ -2796,30 +3185,30 @@ fn build_desktop_empty_menu_raw(
     if !restore_sub.is_empty() {
         restore_sub.push(MenuItem::Separator);
     }
-    restore_sub.push(MenuItem::action("restore_layout_more", "More..."));
-    view_sub.push(MenuItem::submenu("Restore icon layout", restore_sub));
+    restore_sub.push(MenuItem::action("restore_layout_more", i18n::tr("More...")));
+    view_sub.push(MenuItem::submenu(i18n::tr("Restore icon layout"), restore_sub));
     if st.undo_arrange.is_some() {
-        view_sub.push(MenuItem::action("undo_arrange", "Undo arrange").with_shortcut("Ctrl+Z"));
+        view_sub.push(MenuItem::action("undo_arrange", i18n::tr("Undo arrange")).with_shortcut("Ctrl+Z"));
     }
 
     let sb = st.cfg.sort_by.as_str();
     let sort_sub = vec![
-        MenuItem::action("sort_name", "Name").with_mark(if sb == "name" {
+        MenuItem::action("sort_name", i18n::tr("Name")).with_mark(if sb == "name" {
             MenuMark::Radio
         } else {
             MenuMark::None
         }),
-        MenuItem::action("sort_size", "Size").with_mark(if sb == "size" {
+        MenuItem::action("sort_size", i18n::tr("Size")).with_mark(if sb == "size" {
             MenuMark::Radio
         } else {
             MenuMark::None
         }),
-        MenuItem::action("sort_type", "Item type").with_mark(if sb == "type" {
+        MenuItem::action("sort_type", i18n::tr("Item type")).with_mark(if sb == "type" {
             MenuMark::Radio
         } else {
             MenuMark::None
         }),
-        MenuItem::action("sort_date", "Date modified").with_mark(if sb == "date" {
+        MenuItem::action("sort_date", i18n::tr("Date modified")).with_mark(if sb == "date" {
             MenuMark::Radio
         } else {
             MenuMark::None
@@ -2830,9 +3219,9 @@ fn build_desktop_empty_menu_raw(
     let undo_label = if !st.undo.done.is_empty() {
         st.undo.undo_label()
     } else if st.undo_arrange.is_some() {
-        "Undo Arrange".to_string()
+        i18n::tr("Undo Arrange").to_string()
     } else {
-        "Undo".to_string()
+        i18n::tr("Undo").to_string()
     };
     let can_redo = !st.undo.undone.is_empty();
     let redo_label = st.undo.redo_label();
@@ -2840,14 +3229,14 @@ fn build_desktop_empty_menu_raw(
     let accent = theme::current_theme().accent;
 
     let mut out = vec![
-        MenuItem::submenu("View", view_sub),
-        MenuItem::submenu("Sort by", sort_sub),
-        MenuItem::action("refresh", "Refresh"),
+        MenuItem::submenu(i18n::tr("View"), view_sub),
+        MenuItem::submenu(i18n::tr("Sort by"), sort_sub),
+        MenuItem::action("refresh", i18n::tr("Refresh")),
         MenuItem::Separator,
-        MenuItem::action("paste", "Paste")
+        MenuItem::action("paste", i18n::tr("Paste"))
             .with_shortcut("Ctrl+V")
             .with_enabled(has_clip),
-        MenuItem::action("paste_shortcut", "Paste shortcut").with_enabled(has_clip),
+        MenuItem::action("paste_shortcut", i18n::tr("Paste shortcut")).with_enabled(has_clip),
         MenuItem::Separator,
         MenuItem::action("undo", undo_label)
             .with_shortcut("Ctrl+Z")
@@ -2856,28 +3245,28 @@ fn build_desktop_empty_menu_raw(
             .with_shortcut("Ctrl+Y")
             .with_enabled(can_redo),
         MenuItem::Separator,
-        MenuItem::action("terminal", "Open in Terminal"),
-        MenuItem::action("arrange_menu", menu_order::TOOL_ARRANGE),
+        MenuItem::action("terminal", i18n::tr("Open in Terminal")),
+        MenuItem::action("arrange_menu", i18n::tr(menu_order::TOOL_ARRANGE)),
     ];
     // GPU block: the vendor driver tool (only when installed) plus the
     // vendor-neutral GPU Tuning page, so every GPU gets a one-click entry.
     out.push(MenuItem::Separator);
     if has_gpu_tool {
         out.push(
-            MenuItem::action("gpu_driver_settings", "Graphics Driver Settings")
+            MenuItem::action("gpu_driver_settings", i18n::tr("Graphics Driver Settings"))
                 .with_icon("nvidia-settings"),
         );
     }
     out.push(
-        MenuItem::action("gpu_tuning", "GPU Tuning")
+        MenuItem::action("gpu_tuning", i18n::tr("GPU Tuning"))
             .with_icon(resolve_desktop_menu_icon_tinted("page-advanced-display", &accent)),
     );
     out.push(MenuItem::Separator);
     let mut new_sub = vec![
-        MenuItem::action("new_folder", "Folder").with_icon("folder"),
-        MenuItem::action("new_shortcut", "Shortcut").with_icon("application-x-executable"),
+        MenuItem::action("new_folder", i18n::tr("Folder")).with_icon("folder"),
+        MenuItem::action("new_shortcut", i18n::tr("Shortcut")).with_icon("application-x-executable"),
         MenuItem::Separator,
-        MenuItem::action("new_text", "Text Document").with_icon("nfua-notepad"),
+        MenuItem::action("new_text", i18n::tr("Text Document")).with_icon("nfua-notepad"),
     ];
     if let Some(tdir) = templates_dir() {
         for tpl in list_template_files(&tdir) {
@@ -2894,17 +3283,17 @@ fn build_desktop_empty_menu_raw(
             }
         }
     }
-    out.push(MenuItem::submenu("New", new_sub));
+    out.push(MenuItem::submenu(i18n::tr("New"), new_sub));
     out.push(MenuItem::Separator);
     if st.cfg.effective_wp_mode() == "slideshow" && !st.slideshow.list.is_empty() {
-        out.push(MenuItem::action("next_bg", "Next desktop background"));
+        out.push(MenuItem::action("next_bg", i18n::tr("Next desktop background")));
     }
     out.push(
-        MenuItem::action("display", "Display settings")
+        MenuItem::action("display", i18n::tr("Display settings"))
             .with_icon(resolve_desktop_menu_icon_tinted("page-display", &accent)),
     );
     out.push(
-        MenuItem::action("personalize", "Personalize")
+        MenuItem::action("personalize", i18n::t(MsgKey::Personalize))
             .with_icon(resolve_desktop_menu_icon_tinted("settings-personalisation", &accent)),
     );
     out
@@ -3015,71 +3404,76 @@ fn build_desktop_item_menu_raw(
     let glyph = |name: &str| item_ops::menu_glyph(name, light_menu);
 
     if it.is_special {
+        let lbl_open = i18n::tr("Open");
+        let lbl_del = i18n::tr("Delete");
+        let lbl_ren = i18n::tr("Rename");
+        let lbl_props = i18n::tr("Properties");
+        let lbl_map = i18n::tr("Map network drive...");
         match it.id.as_str() {
             "::pc" => {
                 return vec![
-                    MenuItem::action("item_open", "Open"),
+                    MenuItem::action("item_open", lbl_open),
                     MenuItem::Separator,
-                    MenuItem::action("pc_manage", "Manage"),
-                    MenuItem::action("pc_map_drive", "Map network drive..."),
-                    MenuItem::action("pc_disconnect_drive", "Disconnect network drive..."),
+                    MenuItem::action("pc_manage", i18n::tr("Manage")),
+                    MenuItem::action("pc_map_drive", lbl_map),
+                    MenuItem::action("pc_disconnect_drive", i18n::tr("Disconnect network drive...")),
                     MenuItem::Separator,
-                    MenuItem::action("pc_pin_start", "Pin to Start"),
-                    MenuItem::action("item_delete", "Delete").with_icon(glyph("delete")),
-                    MenuItem::action("item_rename", "Rename").with_icon(glyph("rename")),
+                    MenuItem::action("pc_pin_start", i18n::tr("Pin to Start")),
+                    MenuItem::action("item_delete", lbl_del).with_icon(glyph("delete")),
+                    MenuItem::action("item_rename", lbl_ren).with_icon(glyph("rename")),
                     MenuItem::Separator,
-                    MenuItem::action("item_props", "Properties").with_icon(glyph("properties")),
+                    MenuItem::action("item_props", lbl_props).with_icon(glyph("properties")),
                 ];
             }
             "::trash" => {
                 return vec![
-                    MenuItem::action("item_open", "Open"),
+                    MenuItem::action("item_open", lbl_open),
                     MenuItem::Separator,
-                    MenuItem::action("empty_trash", "Empty Recycle Bin").with_enabled(st.trash_full),
+                    MenuItem::action("empty_trash", i18n::tr("Empty Recycle Bin")).with_enabled(st.trash_full),
                     MenuItem::Separator,
-                    MenuItem::action("item_props", "Properties").with_icon(glyph("properties")),
+                    MenuItem::action("item_props", lbl_props).with_icon(glyph("properties")),
                 ];
             }
             "::home" => {
                 return vec![
-                    MenuItem::action("item_open", "Open"),
-                    MenuItem::action("home_terminal", "Open in Terminal").with_icon("utilities-terminal"),
+                    MenuItem::action("item_open", lbl_open),
+                    MenuItem::action("home_terminal", i18n::tr("Open in Terminal")).with_icon("utilities-terminal"),
                     MenuItem::Separator,
-                    MenuItem::action("home_paste", "Paste").with_enabled(has_clip),
+                    MenuItem::action("home_paste", i18n::tr("Paste")).with_enabled(has_clip),
                     MenuItem::Separator,
-                    MenuItem::action("item_delete", "Delete").with_icon(glyph("delete")),
-                    MenuItem::action("item_rename", "Rename").with_icon(glyph("rename")),
+                    MenuItem::action("item_delete", lbl_del).with_icon(glyph("delete")),
+                    MenuItem::action("item_rename", lbl_ren).with_icon(glyph("rename")),
                     MenuItem::Separator,
-                    MenuItem::action("item_props", "Properties").with_icon(glyph("properties")),
+                    MenuItem::action("item_props", lbl_props).with_icon(glyph("properties")),
                 ];
             }
             "::network" => {
                 return vec![
-                    MenuItem::action("item_open", "Open"),
+                    MenuItem::action("item_open", lbl_open),
                     MenuItem::Separator,
-                    MenuItem::action("pc_map_drive", "Map network drive..."),
+                    MenuItem::action("pc_map_drive", lbl_map),
                     MenuItem::Separator,
-                    MenuItem::action("item_delete", "Delete").with_icon(glyph("delete")),
-                    MenuItem::action("item_rename", "Rename").with_icon(glyph("rename")),
+                    MenuItem::action("item_delete", lbl_del).with_icon(glyph("delete")),
+                    MenuItem::action("item_rename", lbl_ren).with_icon(glyph("rename")),
                     MenuItem::Separator,
-                    MenuItem::action("item_props", "Properties").with_icon(glyph("properties")),
+                    MenuItem::action("item_props", lbl_props).with_icon(glyph("properties")),
                 ];
             }
             "::control_panel" => {
                 return vec![
-                    MenuItem::action("item_open", "Open"),
+                    MenuItem::action("item_open", lbl_open),
                     MenuItem::Separator,
-                    MenuItem::action("item_delete", "Delete").with_icon(glyph("delete")),
+                    MenuItem::action("item_delete", lbl_del).with_icon(glyph("delete")),
                 ];
             }
             _ => {
                 return vec![
-                    MenuItem::action("item_open", "Open"),
+                    MenuItem::action("item_open", lbl_open),
                     MenuItem::Separator,
-                    MenuItem::action("item_delete", "Delete").with_icon(glyph("delete")),
-                    MenuItem::action("item_rename", "Rename").with_icon(glyph("rename")),
+                    MenuItem::action("item_delete", lbl_del).with_icon(glyph("delete")),
+                    MenuItem::action("item_rename", lbl_ren).with_icon(glyph("rename")),
                     MenuItem::Separator,
-                    MenuItem::action("item_props", "Properties").with_icon(glyph("properties")),
+                    MenuItem::action("item_props", lbl_props).with_icon(glyph("properties")),
                 ];
             }
         }
@@ -3096,7 +3490,7 @@ fn build_desktop_item_menu_raw(
     let first_ext = item_ops::ext_of(first_fname);
 
     // 1. Open (default item — no noisy "Enter" shortcut clutter!)
-    let mut items = vec![MenuItem::action("item_open", "Open")];
+    let mut items = vec![MenuItem::action("item_open", i18n::tr("Open"))];
 
     // 2. Open with ▸
     if single && !first.is_dir {
@@ -3108,15 +3502,15 @@ fn build_desktop_item_menu_raw(
             if !ow_items.is_empty() {
                 ow_items.push(MenuItem::Separator);
             }
-            ow_items.push(MenuItem::action("item_open_with_choose", "Choose another app..."));
-            items.push(MenuItem::submenu("Open with", ow_items));
+            ow_items.push(MenuItem::action("item_open_with_choose", i18n::tr("Choose another app...")));
+            items.push(MenuItem::submenu(i18n::tr("Open with"), ow_items));
         }
     }
 
     // 3. Quick Look (Ctrl+Space)
     if single {
         items.push(
-            MenuItem::action("item_quick_look", "Quick Look")
+            MenuItem::action("item_quick_look", i18n::tr("Quick Look"))
                 .with_shortcut("Ctrl+Space")
                 .with_icon(glyph("preview")),
         );
@@ -3127,15 +3521,15 @@ fn build_desktop_item_menu_raw(
         if let Some(p) = first_path {
             if item_ops::is_image_ext(&first_ext) || is_picture_path(p) {
                 items.push(
-                    MenuItem::action("set_wallpaper", "Set as desktop background")
+                    MenuItem::action("set_wallpaper", i18n::tr("Set as desktop background"))
                         .with_icon(glyph("wallpaper")),
                 );
                 items.push(
-                    MenuItem::action("item_edit_paint", "Edit with Paint").with_icon("nfua-paint"),
+                    MenuItem::action("item_edit_paint", i18n::tr("Edit with Paint")).with_icon("nfua-paint"),
                 );
             } else if item_ops::is_text_like(p) {
                 items.push(
-                    MenuItem::action("item_edit_notepad", "Edit with Notepad")
+                    MenuItem::action("item_edit_notepad", i18n::tr("Edit with Notepad"))
                         .with_icon("nfua-notepad"),
                 );
             }
@@ -3152,12 +3546,18 @@ fn build_desktop_item_menu_raw(
                 .is_some_and(item_ops::is_archive_name)
     });
     if any_archive {
-        items.push(MenuItem::action("item_extract_all", "Extract All..."));
-        items.push(MenuItem::action("item_extract_here", "Extract here"));
+        items.push(MenuItem::action("item_extract_all", i18n::tr("Extract All...")));
+        items.push(MenuItem::action("item_extract_here", i18n::tr("Extract here")));
         let to_lbl = if single {
-            format!("Extract to \"{}/\"", item_ops::archive_stem(first_fname))
+            let tr_prefix = i18n::tr("Extract to folder");
+            let prefix = if tr_prefix == "Extract to folder" {
+                "Extract to"
+            } else {
+                tr_prefix
+            };
+            format!("{prefix} \"{}/\"", item_ops::archive_stem(first_fname))
         } else {
-            "Extract each to its own folder".to_string()
+            i18n::tr("Extract each to its own folder").to_string()
         };
         items.push(MenuItem::action("item_extract_folder", to_lbl));
     }
@@ -3166,57 +3566,57 @@ fn build_desktop_item_menu_raw(
     if single && !first.is_dir && item_ops::is_disk_image_name(first_fname) {
         if let Some(p) = first_path {
             if item_ops::image_loop_devices(p).is_empty() {
-                items.push(MenuItem::action("item_iso_mount", "Mount"));
+                items.push(MenuItem::action("item_iso_mount", i18n::tr("Mount")));
             } else {
-                items.push(MenuItem::action("item_iso_unmount", "Unmount"));
+                items.push(MenuItem::action("item_iso_unmount", i18n::tr("Unmount")));
             }
-            items.push(MenuItem::action("item_iso_write_usb", "Write to USB..."));
+            items.push(MenuItem::action("item_iso_write_usb", i18n::tr("Write to USB...")));
         }
     }
 
     // 5. Actions ▸ submenu
     let mut act_sub = vec![
-        MenuItem::action("item_terminal", "Open Terminal here").with_icon("utilities-terminal"),
+        MenuItem::action("item_terminal", i18n::tr("Open Terminal here")).with_icon("utilities-terminal"),
     ];
     if single && !first.is_dir {
-        act_sub.push(MenuItem::action("item_checksums", "Checksums (SHA-256 / MD5)..."));
+        act_sub.push(MenuItem::action("item_checksums", i18n::tr("Checksums (SHA-256 / MD5)...")));
     }
     act_sub.push(MenuItem::Separator);
-    act_sub.push(MenuItem::action("item_compress_zip", "Compress to ZIP"));
-    act_sub.push(MenuItem::action("item_compress_targz", "Compress to tar.gz"));
-    act_sub.push(MenuItem::action("item_compress_7z", "Compress to 7z"));
+    act_sub.push(MenuItem::action("item_compress_zip", i18n::tr("Compress to ZIP")));
+    act_sub.push(MenuItem::action("item_compress_targz", i18n::tr("Compress to tar.gz")));
+    act_sub.push(MenuItem::action("item_compress_7z", i18n::tr("Compress to 7z")));
     if single {
         act_sub.push(MenuItem::Separator);
-        act_sub.push(MenuItem::action("item_share", "Give access to..."));
+        act_sub.push(MenuItem::action("item_share", i18n::tr("Give access to...")));
     }
     if single && !first.is_dir {
         if let Some(p) = first_path {
             if item_ops::is_shell_or_exec(p) {
                 act_sub.push(MenuItem::Separator);
-                act_sub.push(MenuItem::action("item_run_terminal", "Run in Terminal"));
+                act_sub.push(MenuItem::action("item_run_terminal", i18n::tr("Run in Terminal")));
                 if !item_ops::is_executable(p) {
-                    act_sub.push(MenuItem::action("item_make_exec", "Make executable"));
+                    act_sub.push(MenuItem::action("item_make_exec", i18n::tr("Make executable")));
                 }
             }
         }
     }
-    items.push(MenuItem::submenu("Actions", act_sub));
+    items.push(MenuItem::submenu(i18n::tr("Actions"), act_sub));
 
     items.push(MenuItem::Separator);
 
     // 6. Send to ▸ submenu
     let home = paths::home_dir();
     let mut send_sub = vec![
-        MenuItem::action("item_shortcut_desktop", "Desktop (create shortcut)"),
+        MenuItem::action("item_shortcut_desktop", i18n::tr("Desktop (create shortcut)")),
         MenuItem::action(
             format!("item_copy_to:{}", home.join("Documents").display()),
-            "Documents",
+            i18n::tr("Documents"),
         ),
         MenuItem::action(
             format!("item_copy_to:{}", home.join("Downloads").display()),
-            "Downloads",
+            i18n::tr("Downloads"),
         ),
-        MenuItem::action("item_compress_zip", "Compressed (zipped) folder"),
+        MenuItem::action("item_compress_zip", i18n::tr("Compressed (zipped) folder")),
     ];
     let removables = item_ops::list_mounted_removable_drives();
     if !removables.is_empty() {
@@ -3228,7 +3628,7 @@ fn build_desktop_item_menu_raw(
             );
         }
     }
-    items.push(MenuItem::submenu("Send to", send_sub));
+    items.push(MenuItem::submenu(i18n::tr("Send to"), send_sub));
 
     // 7. Rating ▸ submenu
     let cur_rating = if single {
@@ -3237,7 +3637,7 @@ fn build_desktop_item_menu_raw(
         0
     };
     let mut rate_sub = vec![
-        MenuItem::action("item_rate:0", "Clear rating").with_mark(if single && cur_rating == 0 {
+        MenuItem::action("item_rate:0", i18n::tr("Clear rating")).with_mark(if single && cur_rating == 0 {
             MenuMark::Radio
         } else {
             MenuMark::None
@@ -3254,54 +3654,55 @@ fn build_desktop_item_menu_raw(
             ),
         );
     }
-    items.push(MenuItem::submenu("Rating", rate_sub));
+    items.push(MenuItem::submenu(i18n::tr("Rating"), rate_sub));
 
     items.push(MenuItem::Separator);
 
     // 8. Cut / Copy / Copy to ▸ / Move to ▸
-    items.push(MenuItem::action("item_cut", "Cut").with_icon(glyph("cut")));
-    items.push(MenuItem::action("item_copy", "Copy").with_icon(glyph("copy")));
+    items.push(MenuItem::action("item_cut", i18n::tr("Cut")).with_icon(glyph("cut")));
+    items.push(MenuItem::action("item_copy", i18n::tr("Copy")).with_icon(glyph("copy")));
     if single && first.is_dir {
-        items.push(MenuItem::action("item_paste_into", "Paste").with_enabled(has_clip));
+        items.push(MenuItem::action("item_paste_into", i18n::tr("Paste")).with_enabled(has_clip));
     }
 
     let cm_targets = item_ops::list_copy_move_targets();
+    let choose_loc = i18n::tr("Choose location...");
     let mut copy_to_sub: Vec<MenuItem> = cm_targets
         .iter()
         .map(|(lbl, p)| MenuItem::action(format!("item_copy_to:{}", p.display()), lbl.clone()))
         .collect();
     copy_to_sub.push(MenuItem::Separator);
-    copy_to_sub.push(MenuItem::action("item_copy_to_choose", "Choose location..."));
-    items.push(MenuItem::submenu("Copy to", copy_to_sub));
+    copy_to_sub.push(MenuItem::action("item_copy_to_choose", choose_loc));
+    items.push(MenuItem::submenu(i18n::tr("Copy to"), copy_to_sub));
 
     let mut move_to_sub: Vec<MenuItem> = cm_targets
         .iter()
         .map(|(lbl, p)| MenuItem::action(format!("item_move_to:{}", p.display()), lbl.clone()))
         .collect();
     move_to_sub.push(MenuItem::Separator);
-    move_to_sub.push(MenuItem::action("item_move_to_choose", "Choose location..."));
-    items.push(MenuItem::submenu("Move to", move_to_sub));
+    move_to_sub.push(MenuItem::action("item_move_to_choose", choose_loc));
+    items.push(MenuItem::submenu(i18n::tr("Move to"), move_to_sub));
 
     items.push(MenuItem::Separator);
 
     // 9. Duplicate, Create link in..., Create shortcut, Delete, Rename, Edit/Arrange menu
-    items.push(MenuItem::action("item_duplicate", "Duplicate").with_shortcut("Ctrl+D"));
-    items.push(MenuItem::action("item_create_link_in", "Create link in..."));
-    items.push(MenuItem::action("item_create_shortcut", "Create shortcut"));
-    items.push(MenuItem::action("item_delete", "Delete").with_icon(glyph("delete")));
+    items.push(MenuItem::action("item_duplicate", i18n::tr("Duplicate")).with_shortcut("Ctrl+D"));
+    items.push(MenuItem::action("item_create_link_in", i18n::tr("Create link in...")));
+    items.push(MenuItem::action("item_create_shortcut", i18n::tr("Create shortcut")));
+    items.push(MenuItem::action("item_delete", i18n::tr("Delete")).with_icon(glyph("delete")));
     items.push(
-        MenuItem::action("item_rename", "Rename")
+        MenuItem::action("item_rename", i18n::tr("Rename"))
             .with_icon(glyph("rename"))
             .with_enabled(single),
     );
-    items.push(MenuItem::action("item_edit_menu", menu_order::TOOL_EDIT));
-    items.push(MenuItem::action("item_arrange_menu", menu_order::TOOL_ARRANGE));
+    items.push(MenuItem::action("item_edit_menu", i18n::tr(menu_order::TOOL_EDIT)));
+    items.push(MenuItem::action("item_arrange_menu", i18n::tr(menu_order::TOOL_ARRANGE)));
 
     items.push(MenuItem::Separator);
 
     // 10. Copy as path & Properties
-    items.push(MenuItem::action("item_copy_path", "Copy as path"));
-    items.push(MenuItem::action("item_props", "Properties").with_icon(glyph("properties")));
+    items.push(MenuItem::action("item_copy_path", i18n::tr("Copy as path")));
+    items.push(MenuItem::action("item_props", i18n::tr("Properties")).with_icon(glyph("properties")));
     items
 }
 
@@ -3399,6 +3800,18 @@ fn wait_bg_file_jobs(limit: Duration) {
 }
 
 fn format_trash_confirm_body(targets: &[PathBuf]) -> String {
+    if i18n::active_locale() != "en" {
+        return if targets.len() == 1 {
+            let fname = targets[0]
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| targets[0].display().to_string());
+            format!("{} '{fname}'?", i18n::tr("Move to Recycle Bin?"))
+        } else {
+            format!("{} ({})", i18n::tr("Move to Recycle Bin?"), targets.len())
+        };
+    }
     if targets.len() == 1 {
         let fname = targets[0]
             .file_name()
@@ -3753,10 +4166,7 @@ fn resolve_rename_conflict(
         let light = theme::current_theme().apps_mode == ThemeMode::Light;
         let (conn, win, gc, depth) = (ui.conn, ui.win, ui.gc, ui.depth);
         let surface = &mut *ui.surface;
-        let mut repaint = || {
-            let _ = surface.present(conn, win, gc, depth);
-            let _ = conn.flush();
-        };
+        let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
         let body = rename_conflict_body(&conflict.edit.item_id, &conflict.taken, &conflict.suggested);
         dialogs::show_confirm_dialog(
             conn,
@@ -3766,11 +4176,11 @@ fn resolve_rename_conflict(
             ui.scale,
             light,
             &ConfirmOpts {
-                title: "Rename File",
-                heading: "This name is already in use",
+                title: i18n::tr("Rename File"),
+                heading: i18n::tr("This name is already in use"),
                 body: &body,
-                confirm_label: "Yes",
-                cancel_label: "No",
+                confirm_label: i18n::tr("Yes"),
+                cancel_label: i18n::tr("No"),
                 danger: false,
             },
             &mut repaint,
@@ -3788,6 +4198,12 @@ fn resolve_rename_conflict(
 }
 
 fn rename_conflict_body(old: &str, taken: &str, suggested: &str) -> String {
+    if i18n::active_locale() != "en" {
+        return format!(
+            "'{taken}': {}. '{old}' \u{2192} '{suggested}'?",
+            i18n::tr("This name is already in use")
+        );
+    }
     format!("'{taken}' is already in use. Would you like to rename '{old}' to '{suggested}' instead?")
 }
 
@@ -3803,20 +4219,158 @@ struct DesktopOpenUi<'a> {
     shell_text_mode: TextMode,
 }
 
-fn open_desktop_file_path(p: &Path, is_dir: bool, ui: &mut DesktopOpenUi<'_>, test_mode: bool) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DesktopLaunchPlan {
+    Special(String),
+    ConfirmUntrusted {
+        real_name: String,
+        target: String,
+        is_link: bool,
+    },
+    LaunchLink(String),
+    LaunchExec(String),
+    OpenFile(PathBuf, bool),
+    Noop,
+}
+
+fn plan_desktop_launch(it: &DesktopItem) -> DesktopLaunchPlan {
+    if matches!(
+        it.id.as_str(),
+        "::pc" | "::home" | "::trash" | "::network" | "::control_panel"
+    ) {
+        return DesktopLaunchPlan::Special(it.id.clone());
+    }
+    if let Some(ref l) = it.launcher {
+        if !l.trusted {
+            let target = if l.is_link {
+                l.url.clone().unwrap_or_default()
+            } else {
+                l.exec.clone().unwrap_or_default()
+            };
+            return DesktopLaunchPlan::ConfirmUntrusted {
+                real_name: it.id.clone(),
+                target,
+                is_link: l.is_link,
+            };
+        }
+        if l.is_link {
+            return match l.url {
+                Some(ref url) => DesktopLaunchPlan::LaunchLink(url.clone()),
+                None => DesktopLaunchPlan::Noop,
+            };
+        }
+        return match l.exec {
+            Some(ref ex) => DesktopLaunchPlan::LaunchExec(ex.clone()),
+            None => DesktopLaunchPlan::Noop,
+        };
+    }
+    if let Some(ref p) = it.path {
+        if item_ops::is_untrusted_desktop_file(p) {
+            return DesktopLaunchPlan::ConfirmUntrusted {
+                real_name: it.id.clone(),
+                target: p.to_string_lossy().into_owned(),
+                is_link: false,
+            };
+        }
+        return DesktopLaunchPlan::OpenFile(p.clone(), it.is_dir);
+    }
+    DesktopLaunchPlan::Noop
+}
+
+fn confirm_untrusted_desktop_launch(
+    real_name: &str,
+    target: &str,
+    ui: &mut DesktopOpenUi<'_>,
+) -> bool {
+    let Some(ref mut eng) = ui.text_engine else {
+        return false;
+    };
+    eng.set_mode(ui.shell_text_mode);
+    let light = theme::current_theme().apps_mode == ThemeMode::Light;
+    let conn = ui.conn;
+    let win = ui.win;
+    let gc = ui.gc;
+    let depth = ui.depth;
+    let surface = &mut *ui.surface;
+    let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
+    let is_en = i18n::current_locale() == "en";
+    let heading = if is_en {
+        format!("Launch '{real_name}'?")
+    } else {
+        format!("{} '{real_name}'?", i18n::tr("Run"))
+    };
+    let clean_target: String = target
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect();
+    let body = if is_en {
+        if clean_target.is_empty() {
+            "This .desktop launcher is outside trusted application folders and not marked executable. Only run launchers from sources you trust.".to_string()
+        } else {
+            format!(
+                "This .desktop launcher is outside trusted application folders and not marked executable.\nTarget: {clean_target}\nOnly run launchers from sources you trust."
+            )
+        }
+    } else if clean_target.is_empty() {
+        i18n::tr("This AppImage is not marked executable yet. Only run AppImages from sources you trust.").to_string()
+    } else {
+        format!(
+            "{}\n{clean_target}",
+            i18n::tr("This AppImage is not marked executable yet. Only run AppImages from sources you trust.")
+        )
+    };
+    dialogs::show_confirm_dialog(
+        conn,
+        ui.screen_num,
+        win,
+        eng,
+        ui.scale,
+        light,
+        &ConfirmOpts {
+            title: if is_en {
+                "Untrusted Application Launcher"
+            } else {
+                i18n::tr("Warning")
+            },
+            heading: &heading,
+            body: &body,
+            confirm_label: if is_en { "Launch Anyway" } else { i18n::tr("Run") },
+            cancel_label: i18n::t(MsgKey::Cancel),
+            danger: true,
+        },
+        &mut repaint,
+    )
+}
+
+fn open_desktop_file_path(
+    p: &Path,
+    is_dir: bool,
+    ui: &mut DesktopOpenUi<'_>,
+    test_mode: bool,
+) -> bool {
     if test_mode || paths::in_automation() {
-        return;
+        return false;
     }
     let ps = p.to_string_lossy().to_string();
     if is_dir {
         spawn_detached("nfua-explorer", &[&ps], Some(&paths::home_dir()));
-        return;
+        return false;
     }
     let name = p
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file")
         .to_string();
+    if item_ops::is_untrusted_desktop_file(p) {
+        if confirm_untrusted_desktop_launch(&name, &ps, ui)
+            && item_ops::trust_desktop_file(p).is_ok()
+        {
+            spawn_detached("xdg-open", &[&ps], Some(&paths::home_dir()));
+            return true;
+        }
+        return false;
+    }
     match item_ops::classify_file_open(p) {
         item_ops::FileOpenKind::AppImage => {
             let install_bin = item_ops::find_nfua_binary(&["nfua-install", "nfua-install-rs"]);
@@ -3840,10 +4394,8 @@ fn open_desktop_file_path(p: &Path, is_dir: bool, ui: &mut DesktopOpenUi<'_>, te
                         let gc = ui.gc;
                         let depth = ui.depth;
                         let surface = &mut *ui.surface;
-                        let mut repaint = || {
-                            let _ = surface.present(conn, win, gc, depth);
-                            let _ = conn.flush();
-                        };
+                        let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
+                        let run_heading = format!("{} {name}?", i18n::tr("Run"));
                         dialogs::show_confirm_dialog(
                             conn,
                             ui.screen_num,
@@ -3852,11 +4404,11 @@ fn open_desktop_file_path(p: &Path, is_dir: bool, ui: &mut DesktopOpenUi<'_>, te
                             ui.scale,
                             light,
                             &ConfirmOpts {
-                                title: "Run AppImage",
-                                heading: &format!("Run {name}?"),
-                                body: "This AppImage is not marked executable yet. Only run AppImages from sources you trust.",
-                                confirm_label: "Run once",
-                                cancel_label: "Cancel",
+                                title: i18n::tr("Run AppImage"),
+                                heading: &run_heading,
+                                body: i18n::tr("This AppImage is not marked executable yet. Only run AppImages from sources you trust."),
+                                confirm_label: i18n::tr("Run once"),
+                                cancel_label: i18n::t(MsgKey::Cancel),
                                 danger: false,
                             },
                             &mut repaint,
@@ -3880,10 +4432,7 @@ fn open_desktop_file_path(p: &Path, is_dir: bool, ui: &mut DesktopOpenUi<'_>, te
                 let gc = ui.gc;
                 let depth = ui.depth;
                 let surface = &mut *ui.surface;
-                let mut repaint = || {
-                    let _ = surface.present(conn, win, gc, depth);
-                    let _ = conn.flush();
-                };
+                let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                 item_dialogs::show_exe_installer_dialog(
                     conn,
                     ui.screen_num,
@@ -3910,20 +4459,17 @@ fn open_desktop_file_path(p: &Path, is_dir: bool, ui: &mut DesktopOpenUi<'_>, te
                         let gc = ui.gc;
                         let depth = ui.depth;
                         let surface = &mut *ui.surface;
-                        let mut repaint = || {
-                            let _ = surface.present(conn, win, gc, depth);
-                            let _ = conn.flush();
-                        };
+                        let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                         if let Some(cmd) = item_dialogs::show_path_prompt_dialog(
                             conn,
                             ui.screen_num,
                             win,
                             eng,
                             ui.scale,
-                            "Open with",
-                            "Command or application binary to open with:",
+                            i18n::tr("Open with"),
+                            i18n::tr("Command or application binary to open with:"),
                             "",
-                            "Open",
+                            i18n::tr("Open"),
                             &mut repaint,
                         ) {
                             let _ = item_ops::launch_command_with_path(&cmd, p);
@@ -3937,30 +4483,66 @@ fn open_desktop_file_path(p: &Path, is_dir: bool, ui: &mut DesktopOpenUi<'_>, te
             spawn_detached("xdg-open", &[&ps], Some(&paths::home_dir()));
         }
     }
+    false
 }
 
-fn open_desktop_item(it: &DesktopItem, ui: &mut DesktopOpenUi<'_>, test_mode: bool) {
-    if test_mode || paths::in_automation() {
-        return;
+fn exec_desktop_launcher(l: &LauncherInfo) {
+    if l.is_link {
+        if let Some(ref url) = l.url {
+            spawn_detached("xdg-open", &[url], Some(&paths::home_dir()));
+        }
+    } else if let Some(ref ex) = l.exec {
+        let parts: Vec<&str> = ex
+            .split_whitespace()
+            .filter(|t| !matches!(*t, "%f" | "%F" | "%u" | "%U" | "%i" | "%c" | "%k"))
+            .collect();
+        if let Some((cmd, rest)) = parts.split_first() {
+            spawn_detached(cmd, rest, Some(&paths::home_dir()));
+        }
     }
-    if it.id == "::pc" {
-        spawn_detached("nfua-explorer", &["My PC"], Some(&paths::home_dir()));
-    } else if it.id == "::home" {
-        let h = paths::home_dir();
-        let hs = h.to_string_lossy().to_string();
-        spawn_detached("nfua-explorer", &[&hs], Some(&h));
-    } else if it.id == "::trash" {
-        spawn_detached("nfua-explorer", &["trash:///"], Some(&paths::home_dir()));
-    } else if it.id == "::network" {
-        spawn_detached("nfua-explorer", &["network:///"], Some(&paths::home_dir()));
-    } else if it.id == "::control_panel" {
-        spawn_detached("nfua-settings", &["--control"], Some(&paths::home_dir()));
-    } else if let Some(ref l) = it.launcher {
-        if l.is_link {
-            if let Some(ref url) = l.url {
-                spawn_detached("xdg-open", &[url], Some(&paths::home_dir()));
+}
+
+fn open_desktop_item(it: &DesktopItem, ui: &mut DesktopOpenUi<'_>, test_mode: bool) -> bool {
+    if test_mode || paths::in_automation() {
+        return false;
+    }
+    match plan_desktop_launch(it) {
+        DesktopLaunchPlan::Special(id) => match id.as_str() {
+            "::pc" => spawn_detached("nfua-explorer", &["My PC"], Some(&paths::home_dir())),
+            "::home" => {
+                let h = paths::home_dir();
+                let hs = h.to_string_lossy().to_string();
+                spawn_detached("nfua-explorer", &[&hs], Some(&h));
             }
-        } else if let Some(ref ex) = l.exec {
+            "::trash" => spawn_detached("nfua-explorer", &["trash:///"], Some(&paths::home_dir())),
+            "::network" => spawn_detached("nfua-explorer", &["network:///"], Some(&paths::home_dir())),
+            "::control_panel" => spawn_detached("nfua-settings", &["--control"], Some(&paths::home_dir())),
+            _ => {}
+        },
+        DesktopLaunchPlan::ConfirmUntrusted {
+            real_name,
+            target,
+            ..
+        } => {
+            let Some(ref p) = it.path else {
+                return false;
+            };
+            if confirm_untrusted_desktop_launch(&real_name, &target, ui)
+                && item_ops::trust_desktop_file(p).is_ok()
+            {
+                if let Some(ref l) = it.launcher {
+                    exec_desktop_launcher(l);
+                } else {
+                    let ps = p.to_string_lossy().to_string();
+                    spawn_detached("xdg-open", &[&ps], Some(&paths::home_dir()));
+                }
+                return true;
+            }
+        }
+        DesktopLaunchPlan::LaunchLink(url) => {
+            spawn_detached("xdg-open", &[&url], Some(&paths::home_dir()));
+        }
+        DesktopLaunchPlan::LaunchExec(ex) => {
             let parts: Vec<&str> = ex
                 .split_whitespace()
                 .filter(|t| !matches!(*t, "%f" | "%F" | "%u" | "%U" | "%i" | "%c" | "%k"))
@@ -3969,9 +4551,12 @@ fn open_desktop_item(it: &DesktopItem, ui: &mut DesktopOpenUi<'_>, test_mode: bo
                 spawn_detached(cmd, rest, Some(&paths::home_dir()));
             }
         }
-    } else if let Some(ref p) = it.path {
-        open_desktop_file_path(p, it.is_dir, ui, test_mode);
+        DesktopLaunchPlan::OpenFile(p, is_dir) => {
+            return open_desktop_file_path(&p, is_dir, ui, test_mode);
+        }
+        DesktopLaunchPlan::Noop => {}
     }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4130,27 +4715,26 @@ fn dispatch_item_menu_action(
                         scale,
                         shell_text_mode,
                     };
-                    open_desktop_item(&st.items[idx], &mut open_ui, test_mode);
+                    if open_desktop_item(&st.items[idx], &mut open_ui, test_mode) {
+                        out.need_rescan = true;
+                    }
                 }
             }
         }
         "item_open_with_choose" => {
             if let (Some(p), Some(eng)) = (paths_sel.first(), text_engine.as_mut()) {
                 eng.set_mode(shell_text_mode);
-                let mut repaint = || {
-                    let _ = surface.present(conn, win, gc, depth);
-                    let _ = conn.flush();
-                };
+                let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                 if let Some(cmd) = item_dialogs::show_path_prompt_dialog(
                     conn,
                     screen_num,
                     win,
                     eng,
                     scale,
-                    "Open with",
-                    "Command or application binary to open with:",
+                    i18n::tr("Open with"),
+                    i18n::tr("Command or application binary to open with:"),
                     "",
-                    "Open",
+                    i18n::tr("Open"),
                     &mut repaint,
                 ) {
                     if allow_spawn {
@@ -4164,10 +4748,7 @@ fn dispatch_item_menu_action(
                 if let Some(eng) = text_engine.as_mut() {
                     eng.set_mode(shell_text_mode);
                     let quick_open = {
-                        let mut repaint = || {
-                            let _ = surface.present(conn, win, gc, depth);
-                            let _ = conn.flush();
-                        };
+                        let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                         item_dialogs::show_quick_look_dialog(
                             conn,
                             screen_num,
@@ -4194,7 +4775,9 @@ fn dispatch_item_menu_action(
                             scale,
                             shell_text_mode,
                         };
-                        open_desktop_file_path(&open_p, open_p.is_dir(), &mut open_ui, test_mode);
+                        if open_desktop_file_path(&open_p, open_p.is_dir(), &mut open_ui, test_mode) {
+                            out.need_rescan = true;
+                        }
                     }
                 }
             }
@@ -4255,20 +4838,17 @@ fn dispatch_item_menu_action(
                 let parent_d = p.parent().unwrap_or(&st.cfg.desktop_dir);
                 let def_dest = parent_d.join(item_ops::archive_stem(fname));
                 eng.set_mode(shell_text_mode);
-                let mut repaint = || {
-                    let _ = surface.present(conn, win, gc, depth);
-                    let _ = conn.flush();
-                };
+                let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                 if let Some(dest_s) = item_dialogs::show_path_prompt_dialog(
                     conn,
                     screen_num,
                     win,
                     eng,
                     scale,
-                    "Extract All",
-                    "Files will be extracted to this folder:",
+                    i18n::tr("Extract All"),
+                    i18n::tr("Files will be extracted to this folder:"),
                     &def_dest.display().to_string(),
-                    "Extract",
+                    i18n::tr("Extract"),
                     &mut repaint,
                 ) {
                     let dest = PathBuf::from(dest_s);
@@ -4308,10 +4888,7 @@ fn dispatch_item_menu_action(
         "item_checksums" => {
             if let (Some(p), Some(eng)) = (paths_sel.first(), text_engine.as_mut()) {
                 eng.set_mode(shell_text_mode);
-                let mut repaint = || {
-                    let _ = surface.present(conn, win, gc, depth);
-                    let _ = conn.flush();
-                };
+                let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                 if let Some(hash_to_copy) = item_dialogs::show_checksums_dialog(
                     conn,
                     screen_num,
@@ -4376,20 +4953,17 @@ fn dispatch_item_menu_action(
         "item_create_link_in" if allow_mut => {
             if let Some(eng) = text_engine.as_mut() {
                 eng.set_mode(shell_text_mode);
-                let mut repaint = || {
-                    let _ = surface.present(conn, win, gc, depth);
-                    let _ = conn.flush();
-                };
+                let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                 if let Some(dest_s) = item_dialogs::show_path_prompt_dialog(
                     conn,
                     screen_num,
                     win,
                     eng,
                     scale,
-                    "Create link in...",
-                    "Target folder for symbolic link:",
+                    i18n::tr("Create link in..."),
+                    i18n::tr("Target folder for symbolic link:"),
                     &st.cfg.desktop_dir.display().to_string(),
-                    "Create",
+                    i18n::tr("Create"),
                     &mut repaint,
                 ) {
                     let dest_dir = PathBuf::from(dest_s);
@@ -4410,20 +4984,17 @@ fn dispatch_item_menu_action(
         "item_copy_to_choose" => {
             if let Some(eng) = text_engine.as_mut() {
                 eng.set_mode(shell_text_mode);
-                let mut repaint = || {
-                    let _ = surface.present(conn, win, gc, depth);
-                    let _ = conn.flush();
-                };
+                let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                 if let Some(dest_s) = item_dialogs::show_path_prompt_dialog(
                     conn,
                     screen_num,
                     win,
                     eng,
                     scale,
-                    "Copy to...",
-                    "Destination folder:",
+                    i18n::tr("Copy to"),
+                    i18n::tr("Destination folder:"),
                     &paths::home_dir().display().to_string(),
-                    "Copy",
+                    i18n::tr("Copy"),
                     &mut repaint,
                 ) {
                     let dest_dir = PathBuf::from(dest_s);
@@ -4434,20 +5005,17 @@ fn dispatch_item_menu_action(
         "item_move_to_choose" if allow_mut => {
             if let Some(eng) = text_engine.as_mut() {
                 eng.set_mode(shell_text_mode);
-                let mut repaint = || {
-                    let _ = surface.present(conn, win, gc, depth);
-                    let _ = conn.flush();
-                };
+                let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                 if let Some(dest_s) = item_dialogs::show_path_prompt_dialog(
                     conn,
                     screen_num,
                     win,
                     eng,
                     scale,
-                    "Move to...",
-                    "Destination folder:",
+                    i18n::tr("Move to"),
+                    i18n::tr("Destination folder:"),
                     &paths::home_dir().display().to_string(),
-                    "Move",
+                    i18n::tr("Move"),
                     &mut repaint,
                 ) {
                     let dest_dir = PathBuf::from(dest_s);
@@ -4526,18 +5094,15 @@ fn dispatch_item_menu_action(
                         st.menu_custom.order_for("items"),
                         &defaults,
                     );
-                    let mut repaint = || {
-                        let _ = surface.present(conn, win, gc, depth);
-                        let _ = conn.flush();
-                    };
+                    let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                     if let Some(res) = menu_order::show_menu_arranger_dialog_titled(
                         conn,
                         screen_num,
                         win,
                         eng,
                         scale,
-                        "Arrange menu — Desktop Items",
-                        "Arrange Desktop item right-click menu",
+                        i18n::tr("Arrange menu — Desktop Items"),
+                        i18n::tr("Arrange Desktop item right-click menu"),
                         &start,
                         &defaults,
                         st.menu_custom.hidden_for("items"),
@@ -4558,15 +5123,13 @@ fn dispatch_item_menu_action(
                 if hid.starts_with("::") {
                     let ok = if let Some(eng) = text_engine.as_mut() {
                         eng.set_mode(shell_text_mode);
-                        let mut repaint = || {
-                            let _ = surface.present(conn, win, gc, depth);
-                        };
+                        let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                         let lbl = st
                             .by_id
                             .get(hid)
                             .map(|&i| st.items[i].label.clone())
                             .unwrap_or_default();
-                        let body = format!("Remove the {lbl} icon from your desktop?");
+                        let body = format!("{}: {lbl}?", i18n::tr("Hide built-in desktop icon?"));
                         dialogs::show_confirm_dialog(
                             conn,
                             screen_num,
@@ -4575,11 +5138,11 @@ fn dispatch_item_menu_action(
                             scale,
                             light_menu,
                             &ConfirmOpts {
-                                title: "Confirm Delete",
-                                heading: "Hide built-in desktop icon?",
+                                title: i18n::tr("Delete"),
+                                heading: i18n::tr("Hide built-in desktop icon?"),
                                 body: &body,
-                                confirm_label: "Remove",
-                                cancel_label: "Cancel",
+                                confirm_label: i18n::tr("Remove"),
+                                cancel_label: i18n::t(MsgKey::Cancel),
                                 danger: true,
                             },
                             &mut repaint,
@@ -4604,9 +5167,7 @@ fn dispatch_item_menu_action(
                 } else if allow_mut && !paths_sel.is_empty() {
                     let ok = if let Some(eng) = text_engine.as_mut() {
                         eng.set_mode(shell_text_mode);
-                        let mut repaint = || {
-                            let _ = surface.present(conn, win, gc, depth);
-                        };
+                        let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                         let body = format_trash_confirm_body(&paths_sel);
                         dialogs::show_confirm_dialog(
                             conn,
@@ -4616,11 +5177,11 @@ fn dispatch_item_menu_action(
                             scale,
                             light_menu,
                             &ConfirmOpts {
-                                title: "Delete File",
-                                heading: "Move to Recycle Bin?",
+                                title: i18n::tr("Delete File"),
+                                heading: i18n::tr("Move to Recycle Bin?"),
                                 body: &body,
-                                confirm_label: "Move to Recycle Bin",
-                                cancel_label: "Cancel",
+                                confirm_label: i18n::tr("Move to Recycle Bin"),
+                                cancel_label: i18n::t(MsgKey::Cancel),
                                 danger: false,
                             },
                             &mut repaint,
@@ -4637,9 +5198,7 @@ fn dispatch_item_menu_action(
         "empty_trash" if allow_mut => {
             let ok = if let Some(eng) = text_engine.as_mut() {
                 eng.set_mode(shell_text_mode);
-                let mut repaint = || {
-                    let _ = surface.present(conn, win, gc, depth);
-                };
+                let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                 dialogs::show_confirm_dialog(
                     conn,
                     screen_num,
@@ -4648,11 +5207,11 @@ fn dispatch_item_menu_action(
                     scale,
                     light_menu,
                     &ConfirmOpts {
-                        title: "Empty Recycle Bin",
-                        heading: "Permanently delete all items in Recycle Bin?",
-                        body: "This action cannot be undone.",
-                        confirm_label: "Empty",
-                        cancel_label: "Cancel",
+                        title: i18n::tr("Empty Recycle Bin"),
+                        heading: i18n::tr("Permanently delete all items in Recycle Bin?"),
+                        body: i18n::tr("This action cannot be undone."),
+                        confirm_label: i18n::tr("Empty"),
+                        cancel_label: i18n::t(MsgKey::Cancel),
                         danger: true,
                     },
                     &mut repaint,
@@ -4702,10 +5261,7 @@ fn dispatch_item_menu_action(
                     } else if it.id == "::trash" {
                         if let Some(eng) = text_engine.as_mut() {
                             eng.set_mode(shell_text_mode);
-                            let mut repaint = || {
-                                let _ = surface.present(conn, win, gc, depth);
-                                let _ = conn.flush();
-                            };
+                            let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                             let mut do_empty = || empty_trash_in_background(bg_wake);
                             if item_dialogs::show_recycle_bin_properties_dialog(
                                 conn,
@@ -4736,10 +5292,7 @@ fn dispatch_item_menu_action(
                         if !prop_paths.is_empty() {
                             if let Some(eng) = text_engine.as_mut() {
                                 eng.set_mode(shell_text_mode);
-                                let mut repaint = || {
-                                    let _ = surface.present(conn, win, gc, depth);
-                                    let _ = conn.flush();
-                                };
+                                let mut repaint = || present_repaint_synced(conn, surface, win, gc, depth);
                                 let can_mod = prop_paths
                                     .iter()
                                     .all(|p| allow_file_mutation(p, test_mode));
@@ -4820,6 +5373,13 @@ impl DesktopAtoms {
     }
 }
 
+/// Whether a window may pause the live wallpaper as "covering" it: only mapped, managed windows.
+/// Override-redirect windows (the desktop's own context menu, tooltips, drag ghosts, OSDs) are
+/// transient overlays, never covering ones, whatever their size.
+fn may_cover_desktop(viewable: bool, override_redirect: bool) -> bool {
+    viewable && !override_redirect
+}
+
 /// Evaluate all auto-pause reasons (`game_mode`, `locked`, `battery`, `fullscreen`, `maximized`,
 /// `covered`) in cheapest-first order -> `Option<&'static str>`.
 #[allow(clippy::too_many_arguments)]
@@ -4876,7 +5436,7 @@ fn detect_pause_reason(
         let Ok(attr) = c_attr.reply() else {
             continue;
         };
-        if attr.map_state != MapState::VIEWABLE {
+        if !may_cover_desktop(attr.map_state == MapState::VIEWABLE, attr.override_redirect) {
             continue;
         }
         let types: Vec<u32> = c_type
@@ -4927,7 +5487,7 @@ fn save_surface_png(surface: &ShmSurface, path: &Path) -> Result<(), String> {
     let mut writer = enc.write_header().map_err(|e| format!("png header: {e}"))?;
     let bgra = surface.pixels();
     let mut rgba = vec![0u8; bgra.len()];
-    for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+    for (dst, src) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(bgra.as_chunks::<4>().0.iter()) {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];
@@ -5002,9 +5562,24 @@ impl SparseOverlayCache {
         mix(st.window_active as u64);
         mix(st.kbd_focus as u64);
         mix(st.trash_full as u64);
+        mix(st.scale.to_bits() as u64);
         mix(st.items.len() as u64);
         mix(st.selected.len() as u64);
         mix(st.cut_paths.len() as u64);
+        let mut cut_xor: u64 = 0;
+        for p in &st.cut_paths {
+            let mut ph: u64 = 0xcbf29ce484222325;
+            for &b in p.as_os_str().as_bytes() {
+                ph ^= u64::from(b);
+                ph = ph.wrapping_mul(0x100000001b3);
+            }
+            cut_xor ^= ph;
+        }
+        mix(cut_xor);
+        for &b in st.folder_style.as_bytes() {
+            mix(u64::from(b));
+        }
+        mix(0xfc);
         for b in st.editing_id().unwrap_or("").bytes() {
             mix(u64::from(b));
         }
@@ -5033,6 +5608,18 @@ impl SparseOverlayCache {
                 mix(*b as u64);
             }
             mix(0xfe);
+            mix(((it.is_hidden as u64) << 2) | ((it.arrow as u64) << 1) | (it.is_dir as u64));
+            if let Some(icon) = it
+                .launcher
+                .as_ref()
+                .filter(|l| l.trusted)
+                .and_then(|l| l.icon.as_deref())
+            {
+                for &b in icon.as_bytes() {
+                    mix(u64::from(b));
+                }
+            }
+            mix(0xfb);
             if let Some(&(gx, gy)) = st.layout.pos.get(&it.id) {
                 mix(gx.to_bits());
                 mix(gy.to_bits());
@@ -5130,11 +5717,127 @@ impl SparseOverlayCache {
     }
 }
 
-/// Anything drawn per frame on top of the cached icon overlay (hover frames, drag ghosts, the
-/// rename box, the rubber band): incremental live frames are only safe without it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HoverStamp {
+    id: String,
+    selected: bool,
+    rect: DirtyRect,
+}
+
+/// Preserves the clean (wallpaper + static icon) pixels beneath the single hovered icon cell so
+/// moving the cursor over desktop icons during an active procedural live wallpaper updates only
+/// the 1–2 touched cells incrementally (~0.4% of 4K) without triggering a full-frame redraw.
+struct HoverLayer {
+    active: Option<HoverStamp>,
+    clean_bgra: Vec<u8>,
+}
+
+impl HoverLayer {
+    fn new() -> Self {
+        Self {
+            active: None,
+            clean_bgra: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.active = None;
+        self.clean_bgra.clear();
+    }
+
+    fn restore(&mut self, surface: &mut ShmSurface) -> Option<HoverStamp> {
+        let prev = self.active.take()?;
+        let r = prev.rect;
+        let sw = surface.width() as i32;
+        let sh = surface.height() as i32;
+        let rw = (r.x1 - r.x0).max(0) as usize;
+        let rh = (r.y1 - r.y0).max(0) as usize;
+        if r.x0 >= 0 && r.y0 >= 0 && r.x1 <= sw && r.y1 <= sh && self.clean_bgra.len() == rw * rh * 4 {
+            let stride = sw as usize * 4;
+            let row_bytes = rw * 4;
+            let pixels = surface.pixels_mut();
+            for row in 0..rh {
+                let dst_off = (r.y0 as usize + row) * stride + r.x0 as usize * 4;
+                let src_off = row * row_bytes;
+                pixels[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&self.clean_bgra[src_off..src_off + row_bytes]);
+            }
+        }
+        Some(prev)
+    }
+
+    fn apply(
+        &mut self,
+        surface: &mut ShmSurface,
+        st: &mut DesktopState,
+        eng: &mut Option<TextEngine>,
+    ) -> Option<HoverStamp> {
+        self.active = None;
+        if !st.cfg.show_icons || dynamic_overlay_active(st) {
+            return None;
+        }
+        let hid = st.hover.as_deref()?.to_string();
+        if !st.by_id.contains_key(&hid) {
+            return None;
+        }
+        let sel = st.selected.contains(&hid);
+        let full = st.full_ids().contains(&hid);
+        let fr = st.frame_rect(&hid, full, None, eng.as_mut());
+        let dpr = st.scale as f64;
+        let to_px = |v: f64| (v * dpr).round() as i32;
+        let fx = to_px(fr.x);
+        let fy = to_px(fr.y);
+        let fw = to_px(fr.w);
+        let fh = to_px(fr.h);
+        let sw = surface.width() as i32;
+        let sh = surface.height() as i32;
+        let r = DirtyRect {
+            x0: fx.clamp(0, sw),
+            y0: fy.clamp(0, sh),
+            x1: (fx + fw).clamp(0, sw),
+            y1: (fy + fh).clamp(0, sh),
+        };
+        if r.is_empty() {
+            return None;
+        }
+        let rw = (r.x1 - r.x0) as usize;
+        let rh = (r.y1 - r.y0) as usize;
+        let stride = sw as usize * 4;
+        let row_bytes = rw * 4;
+        self.clean_bgra.clear();
+        self.clean_bgra.resize(row_bytes * rh, 0);
+        {
+            let pixels = surface.pixels();
+            for row in 0..rh {
+                let src_off = (r.y0 as usize + row) * stride + r.x0 as usize * 4;
+                let dst_off = row * row_bytes;
+                self.clean_bgra[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&pixels[src_off..src_off + row_bytes]);
+            }
+        }
+        let (fill, edge) = if sel {
+            (SELHOT_FILL, SELHOT_EDGE)
+        } else {
+            (HOT_FILL, HOT_EDGE)
+        };
+        let border_t = st.scale.round().max(1.0) as i32;
+        blend_fill(surface, fx, fy, fw, fh, fill.0, fill.1);
+        blend_stroke_rect(surface, fx, fy, fw, fh, border_t, edge.0, edge.1);
+        let stamp = HoverStamp {
+            id: hid,
+            selected: sel,
+            rect: r,
+        };
+        self.active = Some(stamp.clone());
+        Some(stamp)
+    }
+}
+
+/// Anything drawn per frame on top of the cached icon overlay that requires a full dynamic pass
+/// (drop target highlight, active drag ghosts, rename box, rubber band). Single-item hover uses
+/// [`HoverLayer`] incrementally so hovering desktop icons stays partial-rect at 4K!
 fn dynamic_overlay_active(st: &DesktopState) -> bool {
-    st.hover.is_some()
-        || st.drop_hot.is_some()
+    st.drop_hot.is_some()
         || st.drag.as_ref().is_some_and(|d| d.active)
         || st.rename.is_some()
         || st.lasso.is_some()
@@ -5142,25 +5845,25 @@ fn dynamic_overlay_active(st: &DesktopState) -> bool {
 
 /// Events that never draw on the backbuffer while a live wallpaper runs (window stacking,
 /// properties, exposures, pointer motion: anything they change sets `need_full_redraw`).
-fn live_benign_event(ev: &Event) -> bool {
-    matches!(
-        ev,
+fn live_benign_event(ev: &Event, win: Window, root: Window) -> bool {
+    match ev {
+        Event::ConfigureNotify(c) => c.window != root && c.window != win,
         Event::Expose(_)
-            | Event::ConfigureNotify(_)
-            | Event::MapNotify(_)
-            | Event::UnmapNotify(_)
-            | Event::DestroyNotify(_)
-            | Event::PropertyNotify(_)
-            | Event::CreateNotify(_)
-            | Event::ReparentNotify(_)
-            | Event::GravityNotify(_)
-            | Event::CirculateNotify(_)
-            | Event::MotionNotify(_)
-            | Event::EnterNotify(_)
-            | Event::LeaveNotify(_)
-            | Event::FocusIn(_)
-            | Event::FocusOut(_)
-    )
+        | Event::MapNotify(_)
+        | Event::UnmapNotify(_)
+        | Event::DestroyNotify(_)
+        | Event::PropertyNotify(_)
+        | Event::CreateNotify(_)
+        | Event::ReparentNotify(_)
+        | Event::GravityNotify(_)
+        | Event::CirculateNotify(_)
+        | Event::MotionNotify(_)
+        | Event::EnterNotify(_)
+        | Event::LeaveNotify(_)
+        | Event::FocusIn(_)
+        | Event::FocusOut(_) => true,
+        _ => false,
+    }
 }
 
 /// IPC commands that only read state and never draw: a parked desktop answers them without
@@ -5195,7 +5898,7 @@ fn tiles_of(r: PxRect) -> impl Iterator<Item = (u32, u32)> {
 fn parked_noop_event(ev: &Event, win: Window, root: Window, workarea: u32, ghost: Option<Window>) -> bool {
     match ev {
         Event::Expose(e) => e.window == win,
-        Event::ConfigureNotify(c) => c.window != win && Some(c.window) != ghost,
+        Event::ConfigureNotify(c) => c.window != root && c.window != win && Some(c.window) != ghost,
         Event::MapNotify(m) => m.window != win && Some(m.window) != ghost,
         Event::UnmapNotify(u) => u.window != win && Some(u.window) != ghost,
         Event::DestroyNotify(d) => d.window != win && Some(d.window) != ghost,
@@ -5324,14 +6027,14 @@ impl CleanTileCache {
 
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
-                if !self.tiles.contains_key(&(tx, ty)) {
+                self.tiles.entry((tx, ty)).or_insert_with(|| {
                     let px0 = tx * TILE_SZ;
                     let py0 = ty * TILE_SZ;
                     let tw = TILE_SZ.min(surface.width() - px0);
                     let th = TILE_SZ.min(surface.height() - py0);
-                    let tile = CleanTile::capture(src, stride, px0 as usize, py0 as usize, tw, th);
-                    self.tiles.insert((tx, ty), tile);
-                }
+                    
+                    CleanTile::capture(src, stride, px0 as usize, py0 as usize, tw, th)
+                });
                 self.dirty.insert((tx, ty));
             }
         }
@@ -5343,38 +6046,38 @@ impl CleanTileCache {
         st: &mut DesktopState,
         eng: &mut Option<TextEngine>,
     ) {
-        if !st.cfg.show_icons {
-            return;
-        }
         let dpr = st.scale as f64;
         let pad = (8.0 * dpr).round() as i32;
-        for id in &st.live_order() {
-            let r = st.paint_rect(id, eng.as_mut());
-            self.mark_rect(surface, r.x0, r.y0, r.x1, r.y1);
-        }
-        if let Some(drag) = st.drag.clone() {
-            if drag.active && !drag.over_external {
-                for (gid, gpos) in st.moved_ghost_positions(&drag) {
-                    let c = st.cell_rect(&gid, Some(gpos));
-                    self.mark_rect(
-                        surface,
-                        (c.x * dpr).floor() as i32 - pad,
-                        (c.y * dpr).floor() as i32 - pad,
-                        ((c.x + c.w) * dpr).ceil() as i32 + pad,
-                        ((c.y + c.h) * dpr).ceil() as i32 + pad * 4,
-                    );
+        if st.cfg.show_icons {
+            for id in &st.live_order() {
+                let r = st.paint_rect(id, eng.as_mut());
+                self.mark_rect(surface, r.x0, r.y0, r.x1, r.y1);
+            }
+            if let Some(drag) = st.drag.clone() {
+                if drag.active && !drag.over_external {
+                    for (gid, gpos) in st.moved_ghost_positions(&drag) {
+                        let c = st.cell_rect(&gid, Some(gpos));
+                        self.mark_rect(
+                            surface,
+                            (c.x * dpr).floor() as i32 - pad,
+                            (c.y * dpr).floor() as i32 - pad,
+                            ((c.x + c.w) * dpr).ceil() as i32 + pad,
+                            ((c.y + c.h) * dpr).ceil() as i32 + pad * 4,
+                        );
+                    }
                 }
             }
+            if let Some(r) = st.active_rename_box(eng.as_mut()) {
+                self.mark_rect(
+                    surface,
+                    (r.x * dpr).floor() as i32 - pad,
+                    (r.y * dpr).floor() as i32 - pad,
+                    ((r.x + r.w) * dpr).ceil() as i32 + pad,
+                    ((r.y + r.h) * dpr).ceil() as i32 + pad,
+                );
+            }
         }
-        if let Some(r) = st.active_rename_box(eng.as_mut()) {
-            self.mark_rect(
-                surface,
-                (r.x * dpr).floor() as i32 - pad,
-                (r.y * dpr).floor() as i32 - pad,
-                ((r.x + r.w) * dpr).ceil() as i32 + pad,
-                ((r.y + r.h) * dpr).ceil() as i32 + pad,
-            );
-        }
+        // Always mark the rubber-band region even when desktop icons are hidden!
         if let Some((sx, sy, cx, cy)) = st.lasso {
             self.mark_rect(
                 surface,
@@ -5383,6 +6086,9 @@ impl CleanTileCache {
                 (sx.max(cx) * dpr).ceil() as i32 + pad,
                 (sy.max(cy) * dpr).ceil() as i32 + pad,
             );
+        }
+        if let Some(r) = st.lasso_px() {
+            self.mark_rect(surface, r.x0, r.y0, r.x1, r.y1);
         }
     }
 }
@@ -5540,9 +6246,16 @@ fn build_drag_ghost_payload(st: &DesktopState, ids: &[String]) -> Option<DragGho
             None
         },
         is_dir: it.is_dir,
-        is_launcher: it.launcher.is_some(),
-        launcher_icon: it.launcher.as_ref().and_then(|l| l.icon.clone()),
-        launcher_is_link: it.launcher.as_ref().map(|l| l.is_link).unwrap_or(false),
+        is_launcher: it.launcher.as_ref().is_some_and(|l| l.trusted),
+        launcher_icon: it
+            .launcher
+            .as_ref()
+            .filter(|l| l.trusted)
+            .and_then(|l| l.icon.clone()),
+        launcher_is_link: it
+            .launcher
+            .as_ref()
+            .is_some_and(|l| l.trusted && l.is_link),
         path: it.path.clone(),
         arrow: it.arrow,
         count: ids.len().max(1),
@@ -5566,6 +6279,487 @@ fn live_present_is_full(dirty: &LiveDirty, uses_shm: bool) -> bool {
         LiveDirty::Full => true,
         LiveDirty::Band { .. } => !uses_shm,
         LiveDirty::Rects(rects) => !uses_shm && !rects.is_empty(),
+    }
+}
+
+/// How often an open desktop context menu ticks the live wallpaper behind it: every frame of a
+/// procedural scene (the adaptive `fps`, at most 240), 16 ms for the hue shift (its steps are
+/// 333 ms+ apart, uploaded in bands), `None` when nothing animates (off, video: its own process).
+fn menu_live_tick_interval(scene: &LiveScene, paused: bool, fps: u32) -> Option<Duration> {
+    if paused {
+        return None;
+    }
+    match scene {
+        LiveScene::HueShift => Some(Duration::from_millis(16)),
+        LiveScene::Off | LiveScene::Video(_) => None,
+        _ => Some(Duration::from_micros(1_000_000 / u64::from(fps.clamp(1, 240)))),
+    }
+}
+
+/// Present one hue-shift band and immediately sync so the backbuffer stays safe to mutate.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn present_band_synced(
+    conn: &RustConnection,
+    surface: &ShmSurface,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    y: u32,
+    rows: u32,
+    scr_w: u32,
+    pending_shm_sync: &mut bool,
+) {
+    let _ = surface.present_rect(conn, win, gc, depth, 0, y as i32, scr_w as i32, rows as i32);
+    let _ = conn.sync();
+    *pending_shm_sync = false;
+}
+
+/// Wait for any in-flight `XShmPutImage` before mutating the shared surface pixels.
+#[inline]
+fn sync_shm_if_pending(conn: &RustConnection, pending_shm_sync: &mut bool) {
+    if *pending_shm_sync {
+        let _ = conn.sync();
+        *pending_shm_sync = false;
+    }
+}
+
+/// Present the entire surface asynchronously and record whether a shared-memory upload is now tracked.
+#[inline]
+fn present_full_tracked(
+    conn: &RustConnection,
+    surface: &ShmSurface,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    pending_shm_sync: &mut bool,
+) {
+    let _ = surface.present_async(conn, win, gc, depth);
+    *pending_shm_sync = surface.uses_shm();
+}
+
+/// Present during a modal dialog expose callback and sync SHM immediately so no untracked upload
+/// can stay in flight after returning to `run_daemon`.
+#[inline]
+fn present_repaint_synced(
+    conn: &RustConnection,
+    surface: &ShmSurface,
+    win: Window,
+    gc: u32,
+    depth: u8,
+) {
+    let _ = surface.present(conn, win, gc, depth);
+    if surface.uses_shm() {
+        let _ = conn.sync();
+    } else {
+        let _ = conn.flush();
+    }
+}
+
+/// Present a clipped surface sub-rectangle and record `pending_shm_sync` when using SHM.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn present_rect_tracked(
+    conn: &RustConnection,
+    surface: &ShmSurface,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    pending_shm_sync: &mut bool,
+) {
+    let x0 = x.clamp(0, surface.width() as i32);
+    let y0 = y.clamp(0, surface.height() as i32);
+    let x1 = (x + w).clamp(0, surface.width() as i32);
+    let y1 = (y + h).clamp(0, surface.height() as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let _ = surface.present_rect(conn, win, gc, depth, x0, y0, x1 - x0, y1 - y0);
+    if surface.uses_shm() {
+        *pending_shm_sync = true;
+    }
+}
+
+/// Clamp dirty regions to `(scr_w, scr_h)` and force `Full` whenever the frame wasn't incremental.
+fn normalize_live_dirty(dirty: LiveDirty, incremental: bool, scr_w: u32, scr_h: u32) -> LiveDirty {
+    if !incremental {
+        return LiveDirty::Full;
+    }
+    match dirty {
+        LiveDirty::Full => LiveDirty::Full,
+        LiveDirty::Band { y0, y1 } => {
+            let a = y0.min(scr_h);
+            let b = y1.min(scr_h).max(a);
+            LiveDirty::Band { y0: a, y1: b }
+        }
+        LiveDirty::Rects(mut rects) => {
+            let (w, h) = (scr_w as i32, scr_h as i32);
+            for r in &mut rects {
+                r.x0 = r.x0.clamp(0, w);
+                r.y0 = r.y0.clamp(0, h);
+                r.x1 = r.x1.clamp(0, w);
+                r.y1 = r.y1.clamp(0, h);
+            }
+            rects.retain(|r| !r.is_empty());
+            LiveDirty::Rects(rects)
+        }
+    }
+}
+
+/// Composite cached static desktop icons back over every pixel modified by a procedural frame.
+fn composite_live_dirty_overlay(
+    surface: &mut ShmSurface,
+    overlay: &SparseOverlayCache,
+    dirty: &LiveDirty,
+) {
+    let dst = surface.pixels_mut();
+    match dirty {
+        LiveDirty::Band { y0, y1 } => overlay.composite_rows(dst, *y0, *y1),
+        LiveDirty::Rects(rects) => {
+            for &r in rects {
+                overlay.composite_rect(dst, r);
+            }
+        }
+        LiveDirty::Full => overlay.composite_into(dst),
+    }
+}
+
+/// Normalize X11 desktop pointer coordinates to `[0.0, 1.0]` with a zero-dimension guard.
+#[inline]
+fn normalize_live_pointer(x: i32, y: i32, scr_w: u32, scr_h: u32) -> (f32, f32) {
+    let nx = (x as f32 / scr_w.max(1) as f32).clamp(0.0, 1.0);
+    let ny = (y as f32 / scr_h.max(1) as f32).clamp(0.0, 1.0);
+    (nx, ny)
+}
+
+/// Render one procedural live-wallpaper frame and re-composite all covered cached icon rows/rects.
+#[allow(clippy::too_many_arguments)]
+fn render_live_frame_with_overlay(
+    surface: &mut ShmSurface,
+    engines: &mut LiveEngines,
+    scene: &LiveScene,
+    overlay: &SparseOverlayCache,
+    scr_w: u32,
+    scr_h: u32,
+    phase: f32,
+    incremental: bool,
+) -> LiveDirty {
+    let raw = engines.render_bgra_dirty(scene, surface.pixels_mut(), scr_w, scr_h, phase, incremental);
+    let dirty = normalize_live_dirty(raw, incremental, scr_w, scr_h);
+    composite_live_dirty_overlay(surface, overlay, &dirty);
+    dirty
+}
+
+fn merge_hover_dirty(
+    dirty: &mut LiveDirty,
+    prev: Option<&HoverStamp>,
+    cur: Option<&HoverStamp>,
+    scr_w: u32,
+    scr_h: u32,
+) {
+    if prev == cur {
+        return;
+    }
+    let mut extra = Vec::with_capacity(2);
+    if let Some(p) = prev {
+        if cur.is_none_or(|c| c.rect != p.rect) {
+            extra.push(p.rect);
+        }
+    }
+    if let Some(c) = cur {
+        extra.push(c.rect);
+    }
+    if extra.is_empty() {
+        return;
+    }
+    match dirty {
+        LiveDirty::Full => {}
+        LiveDirty::Band { y0, y1 } => {
+            let iy0 = *y0 as i32;
+            let iy1 = *y1 as i32;
+            let mut rects = Vec::new();
+            if iy1 > iy0 {
+                rects.push(DirtyRect {
+                    x0: 0,
+                    y0: iy0,
+                    x1: scr_w as i32,
+                    y1: iy1,
+                });
+            }
+            rects.extend(extra);
+            *dirty = LiveDirty::Rects(rects);
+        }
+        LiveDirty::Rects(ref mut rects) => {
+            rects.extend(extra);
+        }
+    }
+    let _ = scr_h;
+}
+
+/// Render one procedural live-wallpaper frame, update the cached overlay and incremental hover
+/// highlight, and return the dirty upload region.
+#[allow(clippy::too_many_arguments)]
+fn step_procedural_live_frame(
+    surface: &mut ShmSurface,
+    engines: &mut LiveEngines,
+    scene: &LiveScene,
+    overlay: &SparseOverlayCache,
+    hover_layer: &mut HoverLayer,
+    st: &mut DesktopState,
+    eng: &mut Option<TextEngine>,
+    icon_loader: &mut IconLoader,
+    shell_text_mode: TextMode,
+    scr_w: u32,
+    scr_h: u32,
+    phase: f32,
+    incremental: bool,
+    dyn_overlay: bool,
+) -> LiveDirty {
+    let prev_hover = if incremental {
+        hover_layer.restore(surface)
+    } else {
+        hover_layer.clear();
+        None
+    };
+    let mut dirty = render_live_frame_with_overlay(
+        surface,
+        engines,
+        scene,
+        overlay,
+        scr_w,
+        scr_h,
+        phase,
+        incremental,
+    );
+    if dirty == LiveDirty::Full {
+        hover_layer.clear();
+        if dyn_overlay {
+            draw_desktop_dynamic_overlay(surface, st, eng, icon_loader, shell_text_mode, true);
+        } else {
+            let _ = hover_layer.apply(surface, st, eng);
+        }
+    } else if !dyn_overlay {
+        let cur_hover = hover_layer.apply(surface, st, eng);
+        merge_hover_dirty(&mut dirty, prev_hover.as_ref(), cur_hover.as_ref(), scr_w, scr_h);
+    }
+    normalize_live_dirty(dirty, incremental, scr_w, scr_h)
+}
+
+/// Present a normalized [`LiveDirty`] region to X11 while tracking `pending_shm_sync`.
+#[allow(clippy::too_many_arguments)]
+fn present_live_dirty(
+    conn: &RustConnection,
+    surface: &ShmSurface,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    dirty: &LiveDirty,
+    scr_w: u32,
+    scr_h: u32,
+    pending_shm_sync: &mut bool,
+) {
+    let shm = surface.uses_shm();
+    match dirty {
+        LiveDirty::Band { y0, y1 } => {
+            if *y1 > *y0 {
+                if shm {
+                    present_rect_tracked(
+                        conn,
+                        surface,
+                        win,
+                        gc,
+                        depth,
+                        0,
+                        *y0 as i32,
+                        scr_w as i32,
+                        (*y1 - *y0) as i32,
+                        pending_shm_sync,
+                    );
+                } else {
+                    present_full_tracked(conn, surface, win, gc, depth, pending_shm_sync);
+                }
+            }
+        }
+        LiveDirty::Rects(rects) => {
+            if shm {
+                let strips = coalesce_present_rects(rects, scr_w, scr_h, MAX_PRESENT_STRIPS);
+                for r in &strips {
+                    present_rect_tracked(
+                        conn,
+                        surface,
+                        win,
+                        gc,
+                        depth,
+                        r.x0,
+                        r.y0,
+                        r.x1 - r.x0,
+                        r.y1 - r.y0,
+                        pending_shm_sync,
+                    );
+                }
+            } else if !rects.is_empty() {
+                present_full_tracked(conn, surface, win, gc, depth, pending_shm_sync);
+            }
+        }
+        LiveDirty::Full => {
+            present_full_tracked(conn, surface, win, gc, depth, pending_shm_sync);
+        }
+    }
+}
+
+/// Keeps the live wallpaper animating behind an open (modal) desktop context menu: the menu's
+/// `poll(2)` loop calls [`MenuLiveTicker::on_event`] on every tick / host expose.
+struct MenuLiveTicker<'a> {
+    conn: &'a RustConnection,
+    win: Window,
+    gc: u32,
+    depth: u8,
+    surface: &'a mut ShmSurface,
+    scene: &'a LiveScene,
+    engines: &'a mut LiveEngines,
+    /// Cached icon overlay, built before the menu opened.
+    overlay: &'a SparseOverlayCache,
+    phase: &'a mut f32,
+    last_tick: &'a mut Instant,
+    speed: f32,
+    hue: Option<(&'a HueBboxCache, Duration, f64)>,
+    hue_deg: &'a mut f64,
+    hue_pacer: &'a mut hue_pace::HuePacer,
+    wp_color: (u8, u8, u8),
+    frames: &'a mut u64,
+    scr_w: u32,
+    scr_h: u32,
+    /// The backbuffer holds this ticker's previous procedural frame (incremental redraw is safe).
+    incremental: bool,
+    /// A partial SHM upload may still be read by the server: sync before drawing over it.
+    pending_sync: &'a mut bool,
+    /// Last known normalized desktop pointer `(x, y, active)` for cursor-reactive scenes.
+    live_ptr: (f32, f32, bool),
+}
+
+impl MenuLiveTicker<'_> {
+    fn on_event(&mut self, ev: context_menu::PopupHostEvent) {
+        match ev {
+            context_menu::PopupHostEvent::Expose => {
+                present_full_tracked(
+                    self.conn,
+                    self.surface,
+                    self.win,
+                    self.gc,
+                    self.depth,
+                    self.pending_sync,
+                );
+            }
+            context_menu::PopupHostEvent::Tick => match self.scene {
+                LiveScene::HueShift => self.hue_frame(),
+                s if s.is_procedural() => self.procedural_frame(),
+                _ => {}
+            },
+        }
+    }
+
+    /// The backbuffer was drawn over (overlay cache rebuild): paint and present a whole frame.
+    fn repaint_full(&mut self) {
+        match self.scene {
+            s if s.is_procedural() => {
+                self.incremental = false;
+                self.procedural_frame();
+            }
+            LiveScene::HueShift => {
+                if let Some((hc, ..)) = self.hue {
+                    sync_shm_if_pending(self.conn, self.pending_sync);
+                    paint_hue_frame(self.surface, hc, self.wp_color, self.scr_w, self.scr_h, *self.hue_deg);
+                    self.overlay.composite_into(self.surface.pixels_mut());
+                    present_full_tracked(
+                        self.conn,
+                        self.surface,
+                        self.win,
+                        self.gc,
+                        self.depth,
+                        self.pending_sync,
+                    );
+                    self.hue_pacer.frame_presented();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn procedural_frame(&mut self) {
+        let dt_s = self.last_tick.elapsed().as_secs_f32().min(0.25);
+        *self.last_tick = Instant::now();
+        *self.phase = (*self.phase + dt_s * 0.45 * self.speed) % 1000.0;
+        sync_shm_if_pending(self.conn, self.pending_sync);
+        self.engines
+            .set_pointer(self.live_ptr.0, self.live_ptr.1, self.live_ptr.2);
+        let (w, h, phase, inc) = (self.scr_w, self.scr_h, *self.phase, self.incremental);
+        let dirty = render_live_frame_with_overlay(
+            self.surface,
+            self.engines,
+            self.scene,
+            self.overlay,
+            w,
+            h,
+            phase,
+            inc,
+        );
+        present_live_dirty(
+            self.conn,
+            self.surface,
+            self.win,
+            self.gc,
+            self.depth,
+            &dirty,
+            w,
+            h,
+            self.pending_sync,
+        );
+        let _ = self.conn.flush();
+        self.incremental = true;
+        *self.frames += 1;
+    }
+
+    fn hue_frame(&mut self) {
+        let Some((hc, interval, step_deg)) = self.hue else {
+            return;
+        };
+        let now = Instant::now();
+        if self.hue_pacer.step_due(now, interval, false) {
+            sync_shm_if_pending(self.conn, self.pending_sync);
+            *self.hue_deg = (*self.hue_deg + step_deg) % 360.0;
+            paint_hue_frame(self.surface, hc, self.wp_color, self.scr_w, self.scr_h, *self.hue_deg);
+            self.overlay.composite_into(self.surface.pixels_mut());
+            if self.surface.uses_shm() {
+                self.hue_pacer.begin(now, self.scr_w, self.scr_h);
+            } else {
+                present_full_tracked(
+                    self.conn,
+                    self.surface,
+                    self.win,
+                    self.gc,
+                    self.depth,
+                    self.pending_sync,
+                );
+            }
+            *self.frames += 1;
+        }
+        if let Some((y, rows)) = self.hue_pacer.next_band(Instant::now(), false) {
+            present_band_synced(
+                self.conn,
+                self.surface,
+                self.win,
+                self.gc,
+                self.depth,
+                y,
+                rows,
+                self.scr_w,
+                self.pending_sync,
+            );
+        }
     }
 }
 
@@ -5608,8 +6802,8 @@ fn run_daemon(standalone: bool) -> i32 {
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
     let depth = screen.root_depth;
-    let scr_w = screen.width_in_pixels as u32;
-    let scr_h = screen.height_in_pixels as u32;
+    let mut scr_w = screen.width_in_pixels as u32;
+    let mut scr_h = screen.height_in_pixels as u32;
 
     let atoms = match DesktopAtoms::intern(&conn) {
         Ok(a) => a,
@@ -5619,12 +6813,20 @@ fn run_daemon(standalone: bool) -> i32 {
         }
     };
 
-    // Watch root SubstructureNotify + PropertyChange for instant auto-pause + _NET_WORKAREA updates
+    // Watch root SubstructureNotify + StructureNotify + PropertyChange + RandR screen/output changes
     let _ = conn.change_window_attributes(
         root,
-        &ChangeWindowAttributesAux::new()
-            .event_mask(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE),
+        &ChangeWindowAttributesAux::new().event_mask(
+            EventMask::SUBSTRUCTURE_NOTIFY | EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE,
+        ),
     );
+    {
+        use x11rb::protocol::randr::{ConnectionExt as RandrExt, NotifyMask};
+        let _ = conn.randr_select_input(
+            root,
+            NotifyMask::SCREEN_CHANGE | NotifyMask::OUTPUT_CHANGE | NotifyMask::CRTC_CHANGE,
+        );
+    }
 
     let (win, gc) = match (conn.generate_id(), conn.generate_id()) {
         (Ok(w), Ok(g)) => (w, g),
@@ -5653,6 +6855,7 @@ fn run_daemon(standalone: bool) -> i32 {
                     | EventMask::BUTTON_PRESS
                     | EventMask::BUTTON_RELEASE
                     | EventMask::POINTER_MOTION
+                    | EventMask::ENTER_WINDOW
                     | EventMask::LEAVE_WINDOW
                     | EventMask::FOCUS_CHANGE
                     | EventMask::PROPERTY_CHANGE,
@@ -5664,7 +6867,8 @@ fn run_daemon(standalone: bool) -> i32 {
         &x11rb::protocol::xproto::CreateGCAux::new().graphics_exposures(0),
     );
 
-    window_geom::set_window_title(&conn, win, "Desktop");
+    let _ = i18n::reload_active_locale();
+    window_geom::set_window_title(&conn, win, i18n::tr("Desktop"));
     window_geom::set_wm_class(&conn, win, APP, APP);
 
     let _ = conn.change_property(
@@ -5721,7 +6925,7 @@ fn run_daemon(standalone: bool) -> i32 {
         }
     };
 
-    let scale = detect_scale_strict(Some(&conn), screen_num);
+    let mut scale = detect_scale_strict(Some(&conn), screen_num);
     let mut cursors = CursorManager::new(&conn, screen_num, scale);
     let phys_keys = PhysicalKeys::from_connection(&conn);
     let mut text_keys = keytext::TextKeymap::from_connection(&conn);
@@ -5735,6 +6939,7 @@ fn run_daemon(standalone: bool) -> i32 {
     let mut watcher = FileWatcher::new(&[
         paths::shell_file("theme.json"),
         paths::shell_file("fonts.json"),
+        i18n::locale_file(),
         config_path(),
         tb_geom_file,
     ])
@@ -5757,9 +6962,11 @@ fn run_daemon(standalone: bool) -> i32 {
     surface.ensure_size(&conn, scr_w, scr_h);
 
     let mut live_scene = LiveScene::parse(&st.cfg.live_mode, &st.cfg.hue_shift);
-    let mut aurora_engine = AuroraEngine::new();
-    let mut starfield_engine = StarfieldEngine::new();
-    let mut polyhedra_engine = PolyhedraEngine::new();
+    let mut live_engines = LiveEngines::new();
+    apply_live_color(&st.cfg, &mut live_engines);
+    let mut live_ptr_x: f32 = 0.5;
+    let mut live_ptr_y: f32 = 0.5;
+    let mut live_ptr_active = false;
     let mut mpv_guard: Option<MpvWallpaperGuard> = None;
     let mut mpv_error = String::new();
     let mut live_phase: f32 = 0.0;
@@ -5771,18 +6978,7 @@ fn run_daemon(standalone: bool) -> i32 {
 
     let mut hue_cache: Option<HueBboxCache> = None;
     let mut wp_loaded = match &live_scene {
-        LiveScene::AuroraSilk => {
-            aurora_engine.render_bgra(surface.pixels_mut(), scr_w, scr_h, live_phase);
-            true
-        }
-        LiveScene::Starfield => {
-            starfield_engine.render_bgra(surface.pixels_mut(), scr_w, scr_h, live_phase);
-            true
-        }
-        LiveScene::Polyhedra => {
-            polyhedra_engine.render_bgra(surface.pixels_mut(), scr_w, scr_h, live_phase);
-            true
-        }
+        s if s.is_procedural() => live_engines.render_bgra(s, surface.pixels_mut(), scr_w, scr_h, live_phase),
         LiveScene::Video(vpath) => {
             let img = st.effective_wallpaper_image();
             let ok = render_wallpaper_into_surface(
@@ -5810,7 +7006,13 @@ fn run_daemon(standalone: bool) -> i32 {
             )
             .unwrap_or(false);
             if matches!(live_scene, LiveScene::HueShift) {
-                hue_cache = HueBboxCache::extract_from_bgra(surface.pixels(), scr_w, scr_h);
+                hue_cache = hue_cache_from_clean_surface(
+                    &surface,
+                    st.cfg.effective_wp_mode(),
+                    st.cfg.wp_color,
+                    scr_w,
+                    scr_h,
+                );
             }
             ok
         }
@@ -5819,7 +7021,7 @@ fn run_daemon(standalone: bool) -> i32 {
     let mut hue_deg: f64 = 0.0;
     let mut hue_frames: u64 = 0;
     let mut last_hue_ms: f64 = 0.0;
-    let mut last_hue_tick = Instant::now();
+    let mut hue_pacer = hue_pace::HuePacer::new(Instant::now());
     let mut pause_reason = detect_pause_reason(
         &conn,
         root,
@@ -5886,7 +7088,104 @@ fn run_daemon(standalone: bool) -> i32 {
     // Big buffers were freed: give the heap pages back at the next idle moment.
     let mut trim_pending = false;
     let mut sparse_overlay = SparseOverlayCache::new();
+    let mut hover_layer = HoverLayer::new();
     let mut lasso_layer = lasso::LassoLayer::new();
+    // Modal desktop context menu that keeps the live wallpaper animating behind it: the menu's
+    // `poll(2)` loop ticks `MenuLiveTicker` at the scene's frame interval. -> `Option<String>`.
+    macro_rules! show_desktop_menu {
+        ($items:expr, $x:expr, $y:expr, $light:expr, $need_repaint:expr) => {{
+            sync_shm_if_pending(&conn, &mut pending_shm_sync);
+            let tick = menu_live_tick_interval(
+                &live_scene,
+                live_paused,
+                adaptive_fps.fps(st.cfg.live_fps.clamp(MIN_LIVE_FPS as u32, MAX_LIVE_FPS as u32)),
+            );
+            let mut drawn_over = false;
+            let mut hue_params = None;
+            if tick.is_some() {
+                if matches!(live_scene, LiveScene::HueShift) {
+                    if hue_cache.is_none() {
+                        hue_cache = clean_hue_cache(
+                            &mut surface,
+                            st.cfg.effective_wp_mode(),
+                            &st.effective_wallpaper_image(),
+                            &st.cfg.wp_style,
+                            st.cfg.wp_color,
+                            scr_w,
+                            scr_h,
+                        );
+                        drawn_over = true;
+                    }
+                    let mode_key = if st.cfg.hue_shift == "off" { "slow" } else { st.cfg.hue_shift.as_str() };
+                    hue_params = hue_interval_and_step(mode_key);
+                }
+                drawn_over |= sparse_overlay.ensure_built(
+                    &mut surface,
+                    &mut st,
+                    &mut text_engine,
+                    &mut icon_loader,
+                    shell_text_mode,
+                );
+            }
+            let need_menu_repaint = drawn_over || ($need_repaint && tick.is_some());
+            let picked = if let Some(ref mut eng) = text_engine {
+                eng.set_mode(shell_text_mode);
+                let mut ticker = MenuLiveTicker {
+                    conn: &conn,
+                    win,
+                    gc,
+                    depth,
+                    surface: &mut surface,
+                    scene: &live_scene,
+                    engines: &mut live_engines,
+                    overlay: &sparse_overlay,
+                    phase: &mut live_phase,
+                    last_tick: &mut last_live_tick,
+                    speed: st.cfg.live_speed,
+                    hue: hue_cache.as_ref().zip(hue_params).map(|(hc, (iv, step))| (hc, iv, step)),
+                    hue_deg: &mut hue_deg,
+                    hue_pacer: &mut hue_pacer,
+                    wp_color: st.cfg.wp_color,
+                    frames: &mut live_frames,
+                    scr_w,
+                    scr_h,
+                    incremental: false,
+                    pending_sync: &mut pending_shm_sync,
+                    live_ptr: (live_ptr_x, live_ptr_y, live_ptr_active),
+                };
+                if need_menu_repaint {
+                    ticker.repaint_full();
+                }
+                let mut on_host = |ev: context_menu::PopupHostEvent, _t: &mut TextEngine, _i: &mut IconLoader| {
+                    ticker.on_event(ev)
+                };
+                context_menu::show_popup_with_tick_interval(
+                    &conn,
+                    screen_num,
+                    eng,
+                    &mut icon_loader,
+                    &$items,
+                    $x,
+                    $y,
+                    scale,
+                    None,
+                    Some($light),
+                    tick,
+                    Some(&mut on_host),
+                )
+            } else {
+                None
+            };
+            sync_shm_if_pending(&conn, &mut pending_shm_sync);
+            if tick.is_some() {
+                // The backbuffer holds the in-menu frames: the main loop starts over with a full one.
+                live_surface_valid = false;
+                hover_layer.clear();
+            }
+            picked
+        }};
+    }
+
     if matches!(live_scene, LiveScene::Off | LiveScene::Video(_)) {
         clean_tiles.mark_overlay_regions(&surface, &mut st, &mut text_engine);
     }
@@ -5899,8 +7198,8 @@ fn run_daemon(standalone: bool) -> i32 {
     );
     let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::BELOW));
     let _ = conn.map_window(win);
-    let _ = surface.present(&conn, win, gc, depth);
-    let _ = conn.sync();
+    present_full_tracked(&conn, &surface, win, gc, depth, &mut pending_shm_sync);
+    sync_shm_if_pending(&conn, &mut pending_shm_sync);
     shm_surface::trim_heap();
 
     let test_mode = env::var("NFUA_DESKTOP_TEST").as_deref() == Ok("1")
@@ -5988,6 +7287,7 @@ fn run_daemon(standalone: bool) -> i32 {
         let mut need_lasso_redraw = false;
         let mut need_wp_reload = false;
         let mut need_rescan = false;
+        let mut need_screen_resize = false;
         let mut cfg_changed = false;
         if std::mem::take(&mut repaint_after_unpark) {
             need_wp_reload = true;
@@ -6002,8 +7302,11 @@ fn run_daemon(standalone: bool) -> i32 {
                         let trimmed = line.trim();
                         // Only read-only commands are answered from a parked frame: anything that may draw
                         // brings the backbuffer back first (a failed read-back repaints it whole).
-                        if idle_park.is_parked() && !ipc_is_read_only(trimmed) && !idle_park.unpark(&conn, win, &mut surface) {
-                            need_wp_reload = true;
+                        if idle_park.is_parked() && !ipc_is_read_only(trimmed) {
+                            sync_shm_if_pending(&conn, &mut pending_shm_sync);
+                            if !idle_park.unpark(&conn, win, &mut surface) {
+                                need_wp_reload = true;
+                            }
                         }
                         if let Some(r) = cli::serve_hook(
                             trimmed,
@@ -6060,9 +7363,11 @@ fn run_daemon(standalone: bool) -> i32 {
                                 m.insert("wallpaper_hue_shift".into(), json!(st.cfg.hue_shift));
                                 m.insert("live_mode".into(), json!(live_scene.label()));
                                 m.insert("live_fps".into(), json!(st.cfg.live_fps));
+                                m.insert("live_speed".into(), json!(st.cfg.live_speed));
+                                m.insert("live_color".into(), json!(st.cfg.live_color.key()));
                                 m.insert(
                                     "live_fps_effective".into(),
-                                    json!(adaptive_fps.fps(st.cfg.live_fps.clamp(1, 240))),
+                                    json!(adaptive_fps.fps(st.cfg.live_fps.clamp(MIN_LIVE_FPS as u32, MAX_LIVE_FPS as u32))),
                                 );
                                 m.insert("live_paused".into(), json!(live_paused));
                                 m.insert("pause_reason".into(), json!(pause_reason));
@@ -6177,6 +7482,8 @@ fn run_daemon(standalone: bool) -> i32 {
                                     _ => !st.cfg.show_icons,
                                 };
                                 persist_config_key("show_icons", json!(st.cfg.show_icons));
+                                sparse_overlay.clear_ram();
+                                live_surface_valid = false;
                                 need_full_redraw = true;
                                 Some(if st.cfg.show_icons {
                                     "shown".into()
@@ -6269,17 +7576,24 @@ fn run_daemon(standalone: bool) -> i32 {
                             }
                             "hue-bench" => {
                                 live_surface_valid = false;
+                                sync_shm_if_pending(&conn, &mut pending_shm_sync);
                                 if hue_cache.is_none() {
-                                    clean_tiles.restore_dirty(&mut surface);
                                     clean_tiles.clear();
-                                    hue_cache = HueBboxCache::extract_from_bgra(surface.pixels(), scr_w, scr_h);
+                                    hue_cache = clean_hue_cache(
+                                        &mut surface,
+                                        st.cfg.effective_wp_mode(),
+                                        &st.effective_wallpaper_image(),
+                                        &st.cfg.wp_style,
+                                        st.cfg.wp_color,
+                                        scr_w,
+                                        scr_h,
+                                    );
                                 }
                                 let t0 = Instant::now();
                                 let mut compute_ms = 0.0;
                                 if let Some(ref hc) = hue_cache {
                                     hue_deg = (hue_deg + 15.0) % 360.0;
-                                    surface.clear(st.cfg.wp_color);
-                                    hc.apply_hue_to_bgra(surface.pixels_mut(), scr_w, hue_deg);
+                                    paint_hue_frame(&mut surface, hc, st.cfg.wp_color, scr_w, scr_h, hue_deg);
                                     compute_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
                                     draw_desktop_overlay(
                                         &mut surface,
@@ -6288,8 +7602,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                         &mut icon_loader,
                                         shell_text_mode,
                                     );
-                                    let _ = surface.present(&conn, win, gc, depth);
-                                    let _ = conn.flush();
+                                    present_full_tracked(&conn, &surface, win, gc, depth, &mut pending_shm_sync);
                                 }
                                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
                                 last_hue_ms = (dt * 100.0).round() / 100.0;
@@ -6308,29 +7621,16 @@ fn run_daemon(standalone: bool) -> i32 {
                             }
                             "live-bench" => {
                                 live_surface_valid = false;
+                                sync_shm_if_pending(&conn, &mut pending_shm_sync);
                                 let scene_name = if arg.is_empty() { "aurora-silk" } else { arg };
                                 let t0 = Instant::now();
                                 live_phase += 0.12;
-                                match scene_name {
-                                    "starfield" => starfield_engine.render_bgra(
-                                        surface.pixels_mut(),
-                                        scr_w,
-                                        scr_h,
-                                        live_phase,
-                                    ),
-                                    "polyhedra" => polyhedra_engine.render_bgra(
-                                        surface.pixels_mut(),
-                                        scr_w,
-                                        scr_h,
-                                        live_phase,
-                                    ),
-                                    _ => aurora_engine.render_bgra(
-                                        surface.pixels_mut(),
-                                        scr_w,
-                                        scr_h,
-                                        live_phase,
-                                    ),
-                                }
+                                let bench_scene = match LiveScene::parse(scene_name, "off") {
+                                    s if s.is_procedural() => s,
+                                    _ => LiveScene::AuroraSilk,
+                                };
+                                live_engines.set_pointer(live_ptr_x, live_ptr_y, live_ptr_active);
+                                live_engines.render_bgra(&bench_scene, surface.pixels_mut(), scr_w, scr_h, live_phase);
                                 let compute_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
                                 draw_desktop_overlay(
                                     &mut surface,
@@ -6339,8 +7639,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                     &mut icon_loader,
                                     shell_text_mode,
                                 );
-                                let _ = surface.present(&conn, win, gc, depth);
-                                let _ = conn.flush();
+                                present_full_tracked(&conn, &surface, win, gc, depth, &mut pending_shm_sync);
                                 let dt = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
                                 last_live_ms = dt;
                                 live_frames += 1;
@@ -6445,8 +7744,11 @@ fn run_daemon(standalone: bool) -> i32 {
             if quit_after {
                 break;
             }
-            if idle_park.is_parked() && !idle_park.unpark(&conn, win, &mut surface) {
-                need_wp_reload = true;
+            if idle_park.is_parked() {
+                sync_shm_if_pending(&conn, &mut pending_shm_sync);
+                if !idle_park.unpark(&conn, win, &mut surface) {
+                    need_wp_reload = true;
+                }
             }
         }
 
@@ -6543,7 +7845,7 @@ fn run_daemon(standalone: bool) -> i32 {
             if !allow_file_mutation(&st.cfg.desktop_dir, test_mode) {
                 return (true, false, None);
             }
-            if it.launcher.is_some() {
+            if it.launcher.as_ref().is_some_and(|l| l.trusted) {
                 if let Some(ref p) = it.path {
                     if new_name != it.label && rename_desktop_entry_name(p, &new_name).is_ok() {
                         return (true, true, None);
@@ -6606,10 +7908,14 @@ fn run_daemon(standalone: bool) -> i32 {
             deferred_events.push(ev);
         }
         for ev in deferred_events.drain(..) {
-            if !live_benign_event(&ev) {
+            if !live_benign_event(&ev, win, root) {
                 live_surface_valid = false;
             }
             match ev {
+                Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                    need_screen_resize = true;
+                    need_pause_recheck = true;
+                }
                 Event::Expose(e) if e.window == win => {
                     let x0 = i32::from(e.x);
                     let y0 = i32::from(e.y);
@@ -6636,15 +7942,39 @@ fn run_daemon(standalone: bool) -> i32 {
                         st.window_active = false;
                         need_full_redraw = true;
                     }
-                }
-                Event::LeaveNotify(e) if e.event == win => {
-                    if st.hover.is_some() {
-                        st.hover = None;
+                    if st.lasso.take().is_some() {
                         need_full_redraw = true;
                     }
                 }
+                Event::EnterNotify(e) if e.event == win => {
+                    let (nx, ny) = normalize_live_pointer(
+                        i32::from(e.event_x),
+                        i32::from(e.event_y),
+                        scr_w,
+                        scr_h,
+                    );
+                    live_ptr_x = nx;
+                    live_ptr_y = ny;
+                    live_ptr_active = true;
+                }
+                Event::LeaveNotify(e) if e.event == win => {
+                    live_ptr_active = false;
+                    if st.hover.is_some() {
+                        st.hover = None;
+                        if !live_scene.is_procedural() || live_paused {
+                            need_full_redraw = true;
+                        }
+                    }
+                }
                 Event::ConfigureNotify(cn) => {
-                    if cn.window != win && Some(cn.window) != drag_ghost.window() {
+                    if cn.window == root {
+                        need_screen_resize = true;
+                        need_pause_recheck = true;
+                    } else if cn.window == win {
+                        if u32::from(cn.width) != scr_w || u32::from(cn.height) != scr_h {
+                            need_screen_resize = true;
+                        }
+                    } else if Some(cn.window) != drag_ghost.window() {
                         // Pause live wallpaper briefly during foreground window drags on uncomposited
                         // X11 AND never run heavy synchronous pause checks on 160 Hz ConfigureNotify storms!
                         drag_pause_until = Some(Instant::now() + Duration::from_millis(180));
@@ -6674,11 +8004,10 @@ fn run_daemon(standalone: bool) -> i32 {
                 }
                 Event::PropertyNotify(pn) => {
                     need_pause_recheck = true;
-                    if pn.window == root && pn.atom == atoms.net_workarea {
-                        if st.apply_geometry(&conn, screen_num, scr_w, scr_h) {
+                    if pn.window == root && pn.atom == atoms.net_workarea
+                        && st.apply_geometry(&conn, screen_num, scr_w, scr_h) {
                             need_full_redraw = true;
                         }
-                    }
                 }
                 Event::SelectionRequest(req) => {
                     let handled_xdnd = xdnd_source
@@ -6813,6 +8142,7 @@ fn run_daemon(standalone: bool) -> i32 {
                     }
                 }
                 Event::ButtonPress(e) if e.event == win => {
+                    pending_motion = None;
                     st.window_active = true;
                     st.pending_slow_rename = None;
                     let lx = e.event_x as f64 / scale as f64;
@@ -6924,29 +8254,16 @@ fn run_daemon(standalone: bool) -> i32 {
                         }
                         // Paint selection state before popping up modal context menu
                         if !matches!(live_scene, LiveScene::Video(_)) {
+                            sync_shm_if_pending(&conn, &mut pending_shm_sync);
                             let img = st.effective_wallpaper_image();
                             match live_scene {
-                                LiveScene::AuroraSilk => aurora_engine.render_bgra(
-                                    surface.pixels_mut(),
-                                    scr_w,
-                                    scr_h,
-                                    live_phase,
-                                ),
-                                LiveScene::Starfield => starfield_engine.render_bgra(
-                                    surface.pixels_mut(),
-                                    scr_w,
-                                    scr_h,
-                                    live_phase,
-                                ),
-                                LiveScene::Polyhedra => polyhedra_engine.render_bgra(
-                                    surface.pixels_mut(),
-                                    scr_w,
-                                    scr_h,
-                                    live_phase,
-                                ),
+                                ref s if s.is_procedural() => {
+                                    live_engines.set_pointer(live_ptr_x, live_ptr_y, live_ptr_active);
+                                    live_engines.render_bgra(s, surface.pixels_mut(), scr_w, scr_h, live_phase);
+                                }
                                 LiveScene::HueShift => {
                                     if let Some(ref hc) = hue_cache {
-                                        hc.apply_hue_to_bgra(surface.pixels_mut(), scr_w, hue_deg);
+                                        paint_hue_frame(&mut surface, hc, st.cfg.wp_color, scr_w, scr_h, hue_deg);
                                     } else {
                                         let _ = render_wallpaper_into_surface(
                                             &mut surface,
@@ -6969,8 +8286,9 @@ fn run_daemon(standalone: bool) -> i32 {
                                 &mut icon_loader,
                                 shell_text_mode,
                             );
-                            let _ = surface.present(&conn, win, gc, depth);
-                            let _ = conn.sync();
+                            present_full_tracked(&conn, &surface, win, gc, depth, &mut pending_shm_sync);
+                            sync_shm_if_pending(&conn, &mut pending_shm_sync);
+                            need_full_redraw = false;
                         }
 
                         let has_clip = clipboard
@@ -6997,29 +8315,8 @@ fn run_daemon(standalone: bool) -> i32 {
                             (gx - 0.5, gy - 0.5)
                         };
 
-                        let picked = if let Some(ref mut eng) = text_engine {
-                            eng.set_mode(shell_text_mode);
-                            let mut repaint = || {
-                                let _ = surface.present(&conn, win, gc, depth);
-                                let _ = conn.flush();
-                            };
-                            let light_menu = theme::current_theme().apps_mode == ThemeMode::Light;
-                            context_menu::show_context_menu_with_expose(
-                                &conn,
-                                screen_num,
-                                eng,
-                                &mut icon_loader,
-                                &menu_items,
-                                e.root_x as i32,
-                                e.root_y as i32,
-                                scale,
-                                None,
-                                Some(light_menu),
-                                Some(&mut repaint),
-                            )
-                        } else {
-                            None
-                        };
+                        let picked =
+                            show_desktop_menu!(menu_items, e.root_x as i32, e.root_y as i32, light_menu, need_full_redraw);
 
                         if let Some(act) = picked {
                             match act.as_str() {
@@ -7088,24 +8385,25 @@ fn run_daemon(standalone: bool) -> i32 {
                                 "toggle_icons" => {
                                     st.cfg.show_icons = !st.cfg.show_icons;
                                     persist_config_key("show_icons", json!(st.cfg.show_icons));
+                                    // Hide / show at once on every wallpaper kind: drop the cached
+                                    // icon overlay (the whole desktop is repainted after the menu).
+                                    sparse_overlay.clear_ram();
+                                    live_surface_valid = false;
                                 }
                                 "save_layout" => {
                                     if let Some(ref mut eng) = text_engine {
                                         eng.set_mode(shell_text_mode);
-                                        let mut repaint = || {
-                                            let _ = surface.present(&conn, win, gc, depth);
-                                            let _ = conn.flush();
-                                        };
+                                        let mut repaint = || present_repaint_synced(&conn, &surface, win, gc, depth);
                                         if let Some(name) = item_dialogs::show_path_prompt_dialog(
                                             &conn,
                                             screen_num,
                                             win,
                                             eng,
                                             scale,
-                                            "Save icon layout",
-                                            "Name of this layout:",
-                                            "My layout",
-                                            "Save",
+                                            i18n::tr("Save icon layout"),
+                                            i18n::tr("Name of this layout:"),
+                                            i18n::tr("My layout"),
+                                            i18n::tr("Save"),
                                             &mut repaint,
                                         ) {
                                             let trimmed = name.trim();
@@ -7118,10 +8416,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                 "restore_layout_more" => {
                                     if let Some(ref mut eng) = text_engine {
                                         eng.set_mode(shell_text_mode);
-                                        let mut repaint = || {
-                                            let _ = surface.present(&conn, win, gc, depth);
-                                            let _ = conn.flush();
-                                        };
+                                        let mut repaint = || present_repaint_synced(&conn, &surface, win, gc, depth);
                                         if let Some(snap) = item_dialogs::show_layouts_manager_dialog(
                                             &conn,
                                             screen_num,
@@ -7201,10 +8496,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                             st.menu_custom.order_for("desktop"),
                                             &defaults,
                                         );
-                                        let mut repaint = || {
-                                            let _ = surface.present(&conn, win, gc, depth);
-                                            let _ = conn.flush();
-                                        };
+                                        let mut repaint = || present_repaint_synced(&conn, &surface, win, gc, depth);
                                         if let Some(out) = menu_order::show_menu_arranger_dialog(
                                             &conn,
                                             screen_num,
@@ -7251,7 +8543,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                     }
                                 }
                                 "new_folder" if allow_file_mutation(&st.cfg.desktop_dir, test_mode) => {
-                                    let p = unique_path(&st.cfg.desktop_dir, "New folder");
+                                    let p = unique_path(&st.cfg.desktop_dir, i18n::tr("New folder"));
                                     if fs::create_dir(&p).is_ok() {
                                         st.undo.push(DesktopUndoAction::Create { path: p.clone() });
                                         let fname = p.file_name().unwrap().to_string_lossy().to_string();
@@ -7269,20 +8561,17 @@ fn run_daemon(standalone: bool) -> i32 {
                                 "new_shortcut" if allow_file_mutation(&st.cfg.desktop_dir, test_mode) => {
                                     if let Some(ref mut eng) = text_engine {
                                         eng.set_mode(shell_text_mode);
-                                        let mut repaint = || {
-                                            let _ = surface.present(&conn, win, gc, depth);
-                                            let _ = conn.flush();
-                                        };
+                                        let mut repaint = || present_repaint_synced(&conn, &surface, win, gc, depth);
                                         if let Some(target) = item_dialogs::show_path_prompt_dialog(
                                             &conn,
                                             screen_num,
                                             win,
                                             eng,
                                             scale,
-                                            "Create Shortcut",
-                                            "Target path or URL:",
+                                            i18n::tr("Create Shortcut"),
+                                            i18n::tr("Target path or URL:"),
                                             "",
-                                            "Next",
+                                            i18n::tr("Next"),
                                             &mut repaint,
                                         ) {
                                             let suggested = suggest_shortcut_name(&target);
@@ -7292,10 +8581,10 @@ fn run_daemon(standalone: bool) -> i32 {
                                                 win,
                                                 eng,
                                                 scale,
-                                                "Create Shortcut",
-                                                "Shortcut name:",
+                                                i18n::tr("Create Shortcut"),
+                                                i18n::tr("Shortcut name:"),
                                                 &suggested,
-                                                "Create",
+                                                i18n::tr("Create"),
                                                 &mut repaint,
                                             ) {
                                                 if let Ok(p) = create_desktop_shortcut(
@@ -7399,6 +8688,18 @@ fn run_daemon(standalone: bool) -> i32 {
                                     persist_config_key("wallpaper.live", json!("polyhedra"));
                                     cfg_changed = true;
                                 }
+                                "live_midnight_rain" => {
+                                    persist_config_key("wallpaper.live", json!("midnight-rain"));
+                                    cfg_changed = true;
+                                }
+                                "live_sakura_night" => {
+                                    persist_config_key("wallpaper.live", json!("sakura-night"));
+                                    cfg_changed = true;
+                                }
+                                "live_twilight_comets" => {
+                                    persist_config_key("wallpaper.live", json!("twilight-comets"));
+                                    cfg_changed = true;
+                                }
                                 "terminal" if !test_mode && !paths::in_automation() => {
                                     spawn_detached("nfua-terminal", &[], Some(&st.cfg.desktop_dir));
                                 }
@@ -7435,10 +8736,10 @@ fn run_daemon(standalone: bool) -> i32 {
                                                          dlg_eng: &mut TextEngine| {
                                             match ev {
                                                 personalize::PersonalizeEvent::RepaintParent => {
-                                                    let _ = surface.present(&conn, win, gc, depth);
-                                                    let _ = conn.flush();
+                                                    present_full_tracked(&conn, &surface, win, gc, depth, &mut pending_shm_sync);
                                                 }
                                                 personalize::PersonalizeEvent::DesktopChanged => {
+                                                    sync_shm_if_pending(&conn, &mut pending_shm_sync);
                                                     st.cfg = load_config();
                                                     st.folder_style = explorer_folder_style();
                                                     st.apply_geometry(&conn, screen_num, scr_w, scr_h);
@@ -7450,25 +8751,16 @@ fn run_daemon(standalone: bool) -> i32 {
                                                         &st.cfg.hue_shift,
                                                     );
                                                     let img = st.effective_wallpaper_image();
+                                                    apply_live_color(&st.cfg, &mut live_engines);
                                                     match live_scene {
-                                                        LiveScene::AuroraSilk => {
-                                                            aurora_engine.render_bgra(
-                                                                surface.pixels_mut(),
-                                                                scr_w,
-                                                                scr_h,
-                                                                live_phase,
+                                                        ref s if s.is_procedural() => {
+                                                            live_engines.set_pointer(
+                                                                live_ptr_x,
+                                                                live_ptr_y,
+                                                                live_ptr_active,
                                                             );
-                                                        }
-                                                        LiveScene::Starfield => {
-                                                            starfield_engine.render_bgra(
-                                                                surface.pixels_mut(),
-                                                                scr_w,
-                                                                scr_h,
-                                                                live_phase,
-                                                            );
-                                                        }
-                                                        LiveScene::Polyhedra => {
-                                                            polyhedra_engine.render_bgra(
+                                                            live_engines.render_bgra(
+                                                                s,
                                                                 surface.pixels_mut(),
                                                                 scr_w,
                                                                 scr_h,
@@ -7556,8 +8848,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                                         }
                                                         dlg_eng.set_mode(shell_text_mode);
                                                     }
-                                                    let _ = surface.present(&conn, win, gc, depth);
-                                                    let _ = conn.flush();
+                                                    present_full_tracked(&conn, &surface, win, gc, depth, &mut pending_shm_sync);
                                                 }
                                             }
                                         };
@@ -7639,7 +8930,9 @@ fn run_daemon(standalone: bool) -> i32 {
                                         scale,
                                         shell_text_mode,
                                     };
-                                    open_desktop_item(&st.items[idx], &mut open_ui, test_mode);
+                                    if open_desktop_item(&st.items[idx], &mut open_ui, test_mode) {
+                                        need_rescan = true;
+                                    }
                                 }
                                 need_full_redraw = true;
                                 continue;
@@ -7736,6 +9029,15 @@ fn run_daemon(standalone: bool) -> i32 {
                     }
                 }
                 Event::MotionNotify(e) if e.event == win => {
+                    let (nx, ny) = normalize_live_pointer(
+                        i32::from(e.event_x),
+                        i32::from(e.event_y),
+                        scr_w,
+                        scr_h,
+                    );
+                    live_ptr_x = nx;
+                    live_ptr_y = ny;
+                    live_ptr_active = true;
                     pending_motion = Some((
                         e.event_x as i32,
                         e.event_y as i32,
@@ -7895,7 +9197,9 @@ fn run_daemon(standalone: bool) -> i32 {
                                             scale,
                                             shell_text_mode,
                                         };
-                                        open_desktop_item(&st.items[idx], &mut open_ui, test_mode);
+                                        if open_desktop_item(&st.items[idx], &mut open_ui, test_mode) {
+                                            need_rescan = true;
+                                        }
                                     }
                                 }
                             }
@@ -8278,11 +9582,10 @@ fn run_daemon(standalone: bool) -> i32 {
                                     let ok = if let Some(ref mut eng) = text_engine {
                                         eng.set_mode(shell_text_mode);
                                         let light = theme::current_theme().apps_mode == ThemeMode::Light;
-                                        let mut repaint = || {
-                                            let _ = surface.present(&conn, win, gc, depth);
-                                        };
+                                        let mut repaint = || present_repaint_synced(&conn, &surface, win, gc, depth);
                                         let body = format!(
-                                            "Permanently delete {} selected item(s)?",
+                                            "{} ({})",
+                                            i18n::tr("Permanently delete?"),
                                             targets.len()
                                         );
                                         dialogs::show_confirm_dialog(
@@ -8293,11 +9596,11 @@ fn run_daemon(standalone: bool) -> i32 {
                                             scale,
                                             light,
                                             &ConfirmOpts {
-                                                title: "Delete Permanently",
-                                                heading: "Permanently delete?",
+                                                title: i18n::tr("Delete Permanently"),
+                                                heading: i18n::tr("Permanently delete?"),
                                                 body: &body,
-                                                confirm_label: "Delete",
-                                                cancel_label: "Cancel",
+                                                confirm_label: i18n::tr("Delete"),
+                                                cancel_label: i18n::t(MsgKey::Cancel),
                                                 danger: true,
                                             },
                                             &mut repaint,
@@ -8324,9 +9627,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                     let ok = if let Some(ref mut eng) = text_engine {
                                         eng.set_mode(shell_text_mode);
                                         let light = theme::current_theme().apps_mode == ThemeMode::Light;
-                                        let mut repaint = || {
-                                            let _ = surface.present(&conn, win, gc, depth);
-                                        };
+                                        let mut repaint = || present_repaint_synced(&conn, &surface, win, gc, depth);
                                         let body = format_trash_confirm_body(&targets);
                                         dialogs::show_confirm_dialog(
                                             &conn,
@@ -8336,11 +9637,11 @@ fn run_daemon(standalone: bool) -> i32 {
                                             scale,
                                             light,
                                             &ConfirmOpts {
-                                                title: "Delete File",
-                                                heading: "Move to Recycle Bin?",
+                                                title: i18n::tr("Delete File"),
+                                                heading: i18n::tr("Move to Recycle Bin?"),
                                                 body: &body,
-                                                confirm_label: "Move to Recycle Bin",
-                                                cancel_label: "Cancel",
+                                                confirm_label: i18n::tr("Move to Recycle Bin"),
+                                                cancel_label: i18n::t(MsgKey::Cancel),
                                                 danger: false,
                                             },
                                             &mut repaint,
@@ -8373,7 +9674,9 @@ fn run_daemon(standalone: bool) -> i32 {
                                 scale,
                                 shell_text_mode,
                             };
-                            open_desktop_item(it, &mut open_ui, test_mode);
+                            if open_desktop_item(it, &mut open_ui, test_mode) {
+                                need_rescan = true;
+                            }
                         }
                     } else if sym0 == XK_MENU || (shift && sym0 == XK_F10) {
                         // Keyboard context menu at current item
@@ -8393,27 +9696,13 @@ fn run_daemon(standalone: bool) -> i32 {
                                     light_menu,
                                     shift,
                                 );
-                                let picked = if let Some(ref mut eng) = text_engine {
-                                    eng.set_mode(shell_text_mode);
-                                    let mut repaint = || {
-                                        let _ = surface.present(&conn, win, gc, depth);
-                                    };
-                                    context_menu::show_context_menu_with_expose(
-                                        &conn,
-                                        screen_num,
-                                        eng,
-                                        &mut icon_loader,
-                                        &menu_items,
-                                        (cx * scale as f64).round() as i32,
-                                        (cy * scale as f64).round() as i32,
-                                        scale,
-                                        None,
-                                        Some(light_menu),
-                                        Some(&mut repaint),
-                                    )
-                                } else {
-                                    None
-                                };
+                                let picked = show_desktop_menu!(
+                                    menu_items,
+                                    (cx * scale as f64).round() as i32,
+                                    (cy * scale as f64).round() as i32,
+                                    light_menu,
+                                    need_full_redraw
+                                );
                                 if let Some(act) = picked {
                                     let res = dispatch_item_menu_action(
                                         &act,
@@ -8469,9 +9758,21 @@ fn run_daemon(standalone: bool) -> i32 {
                     let toggle = state.contains(KeyButMask::CONTROL);
                     st.move_lasso(lx, ly, toggle, text_engine.as_mut());
                     need_lasso_redraw = true;
+                } else {
+                    st.lasso = None;
+                    need_lasso_redraw = true;
                 }
             } else if st.drag.is_some() {
-                if left_down {
+                if !left_down {
+                    st.drag = None;
+                    st.drop_hot = None;
+                    drag_ghost.hide(&conn);
+                    if let Some(ref mut src) = xdnd_source {
+                        src.cancel(&conn, win);
+                    }
+                    cursors.set(&conn, win, CursorKind::Arrow);
+                    need_full_redraw = true;
+                } else {
                     let (just_started, is_active, dragged_ids, prev_over_external) = {
                         let drag = st.drag.as_mut().unwrap();
                         drag.cur_x = lx;
@@ -8574,10 +9875,11 @@ fn run_daemon(standalone: bool) -> i32 {
                         if let Some(ref mut drag) = st.drag {
                             drag.over_external = over_external;
                         }
-                        if !over_external
+                        if (!over_external
                             || prev_over_external != over_external
                             || prev_drop_hot != st.drop_hot
-                            || just_started
+                            || just_started)
+                            && (!live_scene.is_procedural() || live_paused)
                         {
                             need_full_redraw = true;
                         }
@@ -8600,7 +9902,39 @@ fn run_daemon(standalone: bool) -> i32 {
                 let new_hover = st.item_at(lx, ly, text_engine.as_mut());
                 if new_hover != st.hover {
                     st.hover = new_hover;
+                    if !live_scene.is_procedural() || live_paused {
+                        need_full_redraw = true;
+                    }
+                }
+            }
+        }
+
+        if need_screen_resize {
+            if let Ok(Ok(geom)) = conn.get_geometry(root).map(|c| c.reply()) {
+                let new_w = u32::from(geom.width).max(1);
+                let new_h = u32::from(geom.height).max(1);
+                let new_scale = detect_scale_strict(Some(&conn), screen_num);
+                if new_w != scr_w || new_h != scr_h || (new_scale - scale).abs() > 0.001 {
+                    sync_shm_if_pending(&conn, &mut pending_shm_sync);
+                    scr_w = new_w;
+                    scr_h = new_h;
+                    scale = new_scale;
+                    st.scale = scale;
+                    let _ = conn.configure_window(
+                        win,
+                        &ConfigureWindowAux::new().x(0).y(0).width(scr_w).height(scr_h),
+                    );
+                    surface.ensure_size(&conn, scr_w, scr_h);
+                    clean_tiles.clear();
+                    sparse_overlay.clear_ram();
+                    hover_layer.clear();
+                    hue_cache = None;
+                    st.label_cache.clear();
+                    st.apply_geometry(&conn, screen_num, scr_w, scr_h);
+                    live_surface_valid = false;
+                    need_wp_reload = true;
                     need_full_redraw = true;
+                    need_pause_recheck = true;
                 }
             }
         }
@@ -8646,6 +9980,10 @@ fn run_daemon(standalone: bool) -> i32 {
         }
 
         if cfg_changed {
+            let _ = i18n::reload_active_locale();
+            window_geom::set_window_title(&conn, win, i18n::tr("Desktop"));
+            sparse_overlay.clear_ram();
+            need_rescan = true;
             let old_img = st.cfg.wp_image.clone();
             let old_style = st.cfg.wp_style.clone();
             let old_col = st.cfg.wp_color;
@@ -8653,7 +9991,11 @@ fn run_daemon(standalone: bool) -> i32 {
             let old_hue = st.cfg.hue_shift.clone();
             let old_live = live_scene.clone();
             let old_icon_sz = st.cfg.icon_size;
+            let old_show_icons = st.cfg.show_icons;
             st.cfg = load_config();
+            if st.cfg.show_icons != old_show_icons {
+                sparse_overlay.clear_ram();
+            }
             if st.cfg.effective_wp_mode() == "slideshow" {
                 st.slideshow.configure(
                     &st.cfg.slide_folder,
@@ -8669,6 +10011,8 @@ fn run_daemon(standalone: bool) -> i32 {
             }
             st.label_cache.clear();
             live_scene = LiveScene::parse(&st.cfg.live_mode, &st.cfg.hue_shift);
+            // `theme.json` is watched too: a new shell accent reaches `Follow Accent` here.
+            apply_live_color(&st.cfg, &mut live_engines);
             live_surface_valid = false;
             if live_scene != old_live {
                 adaptive_fps.reset();
@@ -8703,15 +10047,24 @@ fn run_daemon(standalone: bool) -> i32 {
                     }
                     LiveScene::HueShift => {
                         if hue_cache.is_none() {
-                            hue_cache =
-                                HueBboxCache::extract_from_bgra(surface.pixels(), scr_w, scr_h);
+                            sync_shm_if_pending(&conn, &mut pending_shm_sync);
+                            hue_cache = clean_hue_cache(
+                                &mut surface,
+                                st.cfg.effective_wp_mode(),
+                                &st.effective_wallpaper_image(),
+                                &st.cfg.wp_style,
+                                st.cfg.wp_color,
+                                scr_w,
+                                scr_h,
+                            );
                         }
                     }
                     LiveScene::Off => {
                         hue_cache = None;
                         need_wp_reload = true;
                     }
-                    LiveScene::AuroraSilk | LiveScene::Starfield | LiveScene::Polyhedra => {
+                    _ => {
+                        // Procedural scenes paint their own backdrop.
                         hue_cache = None;
                     }
                 }
@@ -8720,7 +10073,16 @@ fn run_daemon(standalone: bool) -> i32 {
                     hue_cache = None;
                     need_wp_reload = true;
                 } else if hue_cache.is_none() {
-                    hue_cache = HueBboxCache::extract_from_bgra(surface.pixels(), scr_w, scr_h);
+                    sync_shm_if_pending(&conn, &mut pending_shm_sync);
+                    hue_cache = clean_hue_cache(
+                        &mut surface,
+                        st.cfg.effective_wp_mode(),
+                        &st.effective_wallpaper_image(),
+                        &st.cfg.wp_style,
+                        st.cfg.wp_color,
+                        scr_w,
+                        scr_h,
+                    );
                 }
             }
             need_full_redraw = true;
@@ -8736,6 +10098,7 @@ fn run_daemon(standalone: bool) -> i32 {
         }
 
         if need_wp_reload {
+            sync_shm_if_pending(&conn, &mut pending_shm_sync);
             clean_tiles.clear();
             let img = st.effective_wallpaper_image();
             wp_loaded = render_wallpaper_into_surface(
@@ -8747,7 +10110,14 @@ fn run_daemon(standalone: bool) -> i32 {
             )
             .unwrap_or(false);
             hue_cache = if matches!(live_scene, LiveScene::HueShift) {
-                HueBboxCache::extract_from_bgra(surface.pixels(), scr_w, scr_h)
+                // The surface holds only the wallpaper rendered just above: no icons yet.
+                hue_cache_from_clean_surface(
+                    &surface,
+                    st.cfg.effective_wp_mode(),
+                    st.cfg.wp_color,
+                    scr_w,
+                    scr_h,
+                )
             } else {
                 None
             };
@@ -8755,23 +10125,29 @@ fn run_daemon(standalone: bool) -> i32 {
             need_full_redraw = true;
         }
 
-        // Only the rubber band moved: repaint what it changed. Moving wallpapers draw every frame whole.
-        if need_lasso_redraw
-            && (need_full_redraw
+        // Only the rubber band moved: repaint what it changed. Procedural live wallpapers draw
+        // dynamic overlays inside their `frame_interval`-paced tick instead of redrawing every event.
+        if need_lasso_redraw && !(live_scene.is_procedural() && !live_paused) {
+            if need_full_redraw
                 || !matches!(live_scene, LiveScene::Off)
-                || !lasso_layer.advance(
-                    &mut surface,
-                    &mut st,
-                    &mut text_engine,
-                    &mut icon_loader,
-                    shell_text_mode,
-                    &mut clean_tiles,
-                ))
-        {
-            need_full_redraw = true;
-        }
-        if !need_full_redraw && need_lasso_redraw {
-            present_dirty(&conn, &surface, win, gc, depth, lasso_layer.dirty());
+                || {
+                    sync_shm_if_pending(&conn, &mut pending_shm_sync);
+                    !lasso_layer.advance(
+                        &mut surface,
+                        &mut st,
+                        &mut text_engine,
+                        &mut icon_loader,
+                        shell_text_mode,
+                        &mut clean_tiles,
+                    )
+                }
+            {
+                need_full_redraw = true;
+            }
+            if !need_full_redraw {
+                present_dirty(&conn, &surface, win, gc, depth, lasso_layer.dirty());
+                pending_shm_sync = false;
+            }
         }
 
         let drag_active = drag_pause_until.is_some_and(|until| Instant::now() < until);
@@ -8792,25 +10168,21 @@ fn run_daemon(standalone: bool) -> i32 {
 
         let mut presented_this_iter = false;
 
-        // Procedural Live Wallpaper tick (`aurora-silk` / `starfield` / `polyhedra`) — keeps animating
-        // smoothly even during window drags (capped to <= 60 FPS during active drag + partial-rect Expose blits!)
-        if matches!(live_scene, LiveScene::AuroraSilk | LiveScene::Starfield | LiveScene::Polyhedra) && !live_paused {
-            let base_fps = st.cfg.live_fps.clamp(1, 240);
-            let eff_fps = adaptive_fps.fps(base_fps) as u64;
-            let fps = if drag_active { eff_fps.min(60) } else { eff_fps };
+        // Procedural Live Wallpaper tick: paused during active foreground window drags (`drag_active`)
+        // so desktop XShm/CPU work never competes with smooth window dragging, and throttled strictly
+        // by `frame_interval` during hover/lasso/drag motion!
+        if live_scene.is_procedural() && !live_paused && !drag_active {
+            let base_fps = st.cfg.live_fps.clamp(MIN_LIVE_FPS as u32, MAX_LIVE_FPS as u32);
+            let fps = adaptive_fps.fps(base_fps) as u64;
             let frame_interval = Duration::from_micros(1_000_000 / fps);
             if last_live_tick.elapsed() >= frame_interval || need_full_redraw {
                 let dt_s = last_live_tick.elapsed().as_secs_f32().min(0.25);
                 last_live_tick = Instant::now();
-                live_phase = (live_phase + dt_s * 0.45) % 1000.0;
-                // Wait for Xorg to finish reading the previous frame's SHM pixels right BEFORE we
-                // overwrite `surface` (pipelined with inter-frame sleep, preventing 1-frame icon
-                // flicker without stalling right after `present_rect`!).
-                if pending_shm_sync {
-                    let _ = conn.sync();
-                    pending_shm_sync = false;
-                }
+                live_phase = (live_phase + dt_s * 0.45 * st.cfg.live_speed) % 1000.0;
+                // Measure total frame work including Xorg SHM sync wait so `AdaptiveFps` sees
+                // real upload backpressure!
                 let t0 = Instant::now();
+                sync_shm_if_pending(&conn, &mut pending_shm_sync);
                 let rebuilt = sparse_overlay.ensure_built(
                     &mut surface,
                     &mut st,
@@ -8819,75 +10191,44 @@ fn run_daemon(standalone: bool) -> i32 {
                     shell_text_mode,
                 );
                 let dyn_overlay = dynamic_overlay_active(&st);
-                // Redraw only what moved when the backbuffer still holds the previous live frame.
                 let incremental =
                     live_surface_valid && !need_full_redraw && !rebuilt && !dyn_overlay && !prev_dyn_overlay;
-                let dirty = match live_scene {
-                    LiveScene::AuroraSilk => {
-                        aurora_engine.render_bgra_dirty(surface.pixels_mut(), scr_w, scr_h, live_phase, incremental)
-                    }
-                    LiveScene::Polyhedra => {
-                        polyhedra_engine.render_bgra_dirty(surface.pixels_mut(), scr_w, scr_h, live_phase, incremental)
-                    }
-                    _ => starfield_engine.render_bgra_dirty(surface.pixels_mut(), scr_w, scr_h, live_phase, incremental),
-                };
+                live_engines.set_pointer(live_ptr_x, live_ptr_y, live_ptr_active);
+                let dirty = step_procedural_live_frame(
+                    &mut surface,
+                    &mut live_engines,
+                    &live_scene,
+                    &sparse_overlay,
+                    &mut hover_layer,
+                    &mut st,
+                    &mut text_engine,
+                    &mut icon_loader,
+                    shell_text_mode,
+                    scr_w,
+                    scr_h,
+                    live_phase,
+                    incremental,
+                    dyn_overlay,
+                );
                 if dirty != LiveDirty::Full {
                     live_partial_frames += 1;
                 }
-                let full_presented = live_present_is_full(&dirty, surface.uses_shm());
-                match dirty {
-                    LiveDirty::Band { y0, y1 } => {
-                        sparse_overlay.composite_rows(surface.pixels_mut(), y0, y1);
-                        let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        if surface.uses_shm() {
-                            let _ = surface.present_rect(&conn, win, gc, depth, 0, y0 as i32, scr_w as i32, (y1 - y0) as i32);
-                            pending_shm_sync = true;
-                        } else {
-                            let _ = surface.present(&conn, win, gc, depth);
-                        }
-                        if !rebuilt {
-                            adaptive_fps.record(cpu_ms as f32, base_fps);
-                        }
-                    }
-                    LiveDirty::Rects(rects) => {
-                        for &r in &rects {
-                            sparse_overlay.composite_rect(surface.pixels_mut(), r);
-                        }
-                        let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        if surface.uses_shm() {
-                            // Composite per star (tight), but upload in <= 16 strips: hundreds of
-                            // tiny XShmPutImage requests per frame cost Xorg far more than the bytes.
-                            let strips = coalesce_present_strips(&rects, scr_h, MAX_PRESENT_STRIPS);
-                            for r in &strips {
-                                let _ = surface.present_rect(&conn, win, gc, depth, r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
-                            }
-                            if !strips.is_empty() {
-                                pending_shm_sync = true;
-                            }
-                        } else if !rects.is_empty() {
-                            let _ = surface.present(&conn, win, gc, depth);
-                        }
-                        if !rebuilt {
-                            adaptive_fps.record(cpu_ms as f32, base_fps);
-                        }
-                    }
-                    LiveDirty::Full => {
-                        sparse_overlay.composite_into(surface.pixels_mut());
-                        draw_desktop_dynamic_overlay(
-                            &mut surface,
-                            &mut st,
-                            &mut text_engine,
-                            &mut icon_loader,
-                            shell_text_mode,
-                            true,
-                        );
-                        let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        let _ = surface.present(&conn, win, gc, depth);
-                        if !rebuilt {
-                            adaptive_fps.record(cpu_ms as f32, base_fps);
-                        }
-                    }
+                let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if !rebuilt {
+                    adaptive_fps.record(cpu_ms as f32, base_fps);
                 }
+                let full_presented = live_present_is_full(&dirty, surface.uses_shm());
+                present_live_dirty(
+                    &conn,
+                    &surface,
+                    win,
+                    gc,
+                    depth,
+                    &dirty,
+                    scr_w,
+                    scr_h,
+                    &mut pending_shm_sync,
+                );
                 let _ = conn.flush();
                 let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 last_live_ms = (frame_ms * 100.0).round() / 100.0;
@@ -8903,6 +10244,7 @@ fn run_daemon(standalone: bool) -> i32 {
             }
         } else if live_paused || !matches!(live_scene, LiveScene::HueShift) {
             sparse_overlay.clear_ram();
+            hover_layer.clear();
             live_surface_valid = false;
         }
 
@@ -8914,17 +10256,27 @@ fn run_daemon(standalone: bool) -> i32 {
                 st.cfg.hue_shift.as_str()
             };
             if let Some((interval, step_deg)) = hue_interval_and_step(mode_key) {
-                if !live_paused && last_hue_tick.elapsed() >= interval {
-                    last_hue_tick = Instant::now();
+                // A step repaints the whole screen: never while a window is being dragged (see
+                // `hue_pace`), and it goes to the server band by band below.
+                if !live_paused && hue_pacer.step_due(Instant::now(), interval, drag_active) {
+                    sync_shm_if_pending(&conn, &mut pending_shm_sync);
                     if hue_cache.is_none() {
-                        hue_cache = HueBboxCache::extract_from_bgra(surface.pixels(), scr_w, scr_h);
+                        hue_cache = clean_hue_cache(
+                            &mut surface,
+                            st.cfg.effective_wp_mode(),
+                            &st.effective_wallpaper_image(),
+                            &st.cfg.wp_style,
+                            st.cfg.wp_color,
+                            scr_w,
+                            scr_h,
+                        );
                     }
                     if let Some(ref hc) = hue_cache {
                         let t0 = Instant::now();
                         hue_deg = (hue_deg + step_deg) % 360.0;
                         // Idle desktop: reuse the cached icon overlay instead of drawing every icon
                         // and label again. Hover / drag / rename / rubber band: the exact old path.
-                        let use_cache = !dynamic_overlay_active(&st);
+                        let use_cache = !dynamic_overlay_active(&st) && st.hover.is_none();
                         if use_cache {
                             // A rebuild draws on the surface; the hue pass below repaints all of it.
                             sparse_overlay.ensure_built(
@@ -8935,11 +10287,7 @@ fn run_daemon(standalone: bool) -> i32 {
                                 shell_text_mode,
                             );
                         }
-                        let fills_screen = hc.x0 == 0 && hc.y0 == 0 && hc.w == scr_w && hc.h == scr_h;
-                        if !fills_screen {
-                            surface.clear(st.cfg.wp_color);
-                        }
-                        hc.apply_hue_to_bgra(surface.pixels_mut(), scr_w, hue_deg);
+                        paint_hue_frame(&mut surface, hc, st.cfg.wp_color, scr_w, scr_h, hue_deg);
                         if use_cache {
                             sparse_overlay.composite_into(surface.pixels_mut());
                         } else {
@@ -8952,8 +10300,12 @@ fn run_daemon(standalone: bool) -> i32 {
                             );
                         }
                         live_surface_valid = false;
-                        let _ = surface.present(&conn, win, gc, depth);
-                        let _ = conn.flush();
+                        if surface.uses_shm() {
+                            hue_pacer.begin(Instant::now(), scr_w, scr_h);
+                        } else {
+                            // Without SHM a rectangle is the whole frame anyway.
+                            present_full_tracked(&conn, &surface, win, gc, depth, &mut pending_shm_sync);
+                        }
                         last_hue_ms = (t0.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
                         last_live_ms = last_hue_ms;
                         hue_frames += 1;
@@ -8963,32 +10315,36 @@ fn run_daemon(standalone: bool) -> i32 {
                 }
             }
         }
+        // The painted hue step goes to the server one band at a time, never during a drag.
+        if let Some((y, rows)) = hue_pacer.next_band(Instant::now(), drag_active) {
+            present_band_synced(
+                &conn,
+                &surface,
+                win,
+                gc,
+                depth,
+                y,
+                rows,
+                scr_w,
+                &mut pending_shm_sync,
+            );
+        }
 
         if need_full_redraw {
-            if pending_shm_sync {
-                let _ = conn.sync();
-                pending_shm_sync = false;
-            }
+            sync_shm_if_pending(&conn, &mut pending_shm_sync);
+            hover_layer.clear();
             if !need_wp_reload {
                 let img = st.effective_wallpaper_image();
                 match live_scene {
-                    LiveScene::AuroraSilk => {
+                    ref s if s.is_procedural() => {
                         clean_tiles.clear();
-                        aurora_engine.render_bgra(surface.pixels_mut(), scr_w, scr_h, live_phase);
-                    }
-                    LiveScene::Starfield => {
-                        clean_tiles.clear();
-                        starfield_engine.render_bgra(surface.pixels_mut(), scr_w, scr_h, live_phase);
-                    }
-                    LiveScene::Polyhedra => {
-                        clean_tiles.clear();
-                        polyhedra_engine.render_bgra(surface.pixels_mut(), scr_w, scr_h, live_phase);
+                        live_engines.set_pointer(live_ptr_x, live_ptr_y, live_ptr_active);
+                        live_engines.render_bgra(s, surface.pixels_mut(), scr_w, scr_h, live_phase);
                     }
                     LiveScene::HueShift => {
                         clean_tiles.clear();
                         if let Some(ref hc) = hue_cache {
-                            surface.clear(st.cfg.wp_color);
-                            hc.apply_hue_to_bgra(surface.pixels_mut(), scr_w, hue_deg);
+                            paint_hue_frame(&mut surface, hc, st.cfg.wp_color, scr_w, scr_h, hue_deg);
                         } else {
                             let _ = render_wallpaper_into_surface(
                                 &mut surface,
@@ -8999,10 +10355,8 @@ fn run_daemon(standalone: bool) -> i32 {
                             );
                         }
                     }
-                    LiveScene::Off => {
-                        clean_tiles.restore_dirty(&mut surface);
-                    }
-                    LiveScene::Video(_) => {
+                    _ => {
+                        // Off / video: the clean wallpaper tiles hold the picture.
                         clean_tiles.restore_dirty(&mut surface);
                     }
                 }
@@ -9024,15 +10378,31 @@ fn run_daemon(standalone: bool) -> i32 {
                 shell_text_mode,
             );
             st.lasso = band;
+            if matches!(live_scene, LiveScene::Off | LiveScene::Video(_)) {
+                if let Some(r) = st.lasso_px() {
+                    clean_tiles.mark_rect(&surface, r.x0, r.y0, r.x1, r.y1);
+                }
+            }
             lasso_layer.restart(&mut surface, &st, matches!(live_scene, LiveScene::Off));
             live_surface_valid = false;
-            let _ = surface.present(&conn, win, gc, depth);
-            let _ = conn.flush();
+            present_full_tracked(&conn, &surface, win, gc, depth, &mut pending_shm_sync);
+            hue_pacer.frame_presented();
             presented_this_iter = true;
         }
         if !presented_this_iter {
             if let Some((ex0, ey0, ex1, ey1)) = expose_bbox {
-                let _ = surface.present_rect(&conn, win, gc, depth, ex0, ey0, ex1 - ex0, ey1 - ey0);
+                present_rect_tracked(
+                    &conn,
+                    &surface,
+                    win,
+                    gc,
+                    depth,
+                    ex0,
+                    ey0,
+                    ex1 - ex0,
+                    ey1 - ey0,
+                    &mut pending_shm_sync,
+                );
                 let _ = conn.flush();
             }
         }
@@ -9042,12 +10412,15 @@ fn run_daemon(standalone: bool) -> i32 {
             if need_pause_recheck { 120 } else { -1 }
         } else {
             match live_scene {
-                LiveScene::AuroraSilk | LiveScene::Starfield | LiveScene::Polyhedra => {
-                    let eff_fps = adaptive_fps.fps(st.cfg.live_fps.clamp(1, 240)) as u64;
-                    let fps = if drag_active { eff_fps.min(60) } else { eff_fps };
-                    let interval = Duration::from_micros(1_000_000 / fps);
-                    let rem = interval.saturating_sub(last_live_tick.elapsed());
-                    (rem.as_millis() as i32).clamp(1, 1000)
+                ref s if s.is_procedural() => {
+                    if let Some(until) = drag_pause_until.filter(|_| drag_active) {
+                        (until.saturating_duration_since(Instant::now()).as_millis() as i32).clamp(16, 200)
+                    } else {
+                        let fps = adaptive_fps.fps(st.cfg.live_fps.clamp(MIN_LIVE_FPS as u32, MAX_LIVE_FPS as u32)) as u64;
+                        let interval = Duration::from_micros(1_000_000 / fps);
+                        let rem = interval.saturating_sub(last_live_tick.elapsed());
+                        (rem.as_millis() as i32).clamp(1, 1000)
+                    }
                 }
                 LiveScene::HueShift => {
                     let mode_key = if st.cfg.hue_shift == "off" {
@@ -9055,11 +10428,13 @@ fn run_daemon(standalone: bool) -> i32 {
                     } else {
                         st.cfg.hue_shift.as_str()
                     };
-                    hue_interval_and_step(mode_key)
-                        .map(|(d, _)| d.as_millis() as i32)
-                        .unwrap_or(-1)
+                    // The next band or step; while a drag holds the hue back, the end of the drag.
+                    let wake = hue_interval_and_step(mode_key)
+                        .and_then(|(d, _)| hue_pacer.next_wake(d, drag_active))
+                        .or_else(|| drag_pause_until.filter(|_| drag_active));
+                    hue_pace::timeout_ms(wake, Instant::now())
                 }
-                LiveScene::Off | LiveScene::Video(_) => {
+                _ => {
                     if let Some(until) = drag_pause_until {
                         (until.saturating_duration_since(Instant::now()).as_millis() as i32).clamp(16, 200)
                     } else if need_pause_recheck {
@@ -9115,7 +10490,10 @@ fn run_daemon(standalone: bool) -> i32 {
         let ready = unsafe {
             libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, park_wait.unwrap_or(timeout_ms))
         };
-        if park_wait.is_some() && ready == 0 && idle_park.park(&conn, win, gc, depth, &mut surface) {
+        if park_wait.is_some() && ready == 0 && {
+            sync_shm_if_pending(&conn, &mut pending_shm_sync);
+            idle_park.park(&conn, win, gc, depth, &mut surface)
+        } {
             // Woken only by IPC: stay parked, the next iteration answers it from the parked state.
             if parked_wait!() {
                 continue;
@@ -9449,7 +10827,8 @@ fn send_ipc_command(sock: &Path, cmd: &str, timeout: Duration, print_reply: bool
 }
 
 pub fn __nfua_applet_main() -> std::process::ExitCode {
-    std::process::Termination::report(__nfua_orig_main())
+    __nfua_orig_main();
+    std::process::ExitCode::SUCCESS
 }
 
 fn __nfua_orig_main() {
@@ -9588,8 +10967,71 @@ fn __nfua_orig_main() {
 }
 
 #[cfg(test)]
+pub(crate) static I18N_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct LocaleTestGuard {
+    prev_lang: Option<String>,
+    prev_active: String,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl LocaleTestGuard {
+    pub(crate) fn set(lang: &str) -> Self {
+        let lock = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_lang = env::var("NFUA_LANG").ok();
+        let prev_active = i18n::active_locale();
+        env::set_var("NFUA_LANG", lang);
+        let _ = i18n::set_active_locale(lang);
+        Self {
+            prev_lang,
+            prev_active,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for LocaleTestGuard {
+    fn drop(&mut self) {
+        match &self.prev_lang {
+            Some(v) => env::set_var("NFUA_LANG", v),
+            None => env::remove_var("NFUA_LANG"),
+        }
+        let _ = i18n::set_active_locale(&self.prev_active);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_speed_key_parses_and_clamps() {
+        let kt = key_table();
+        for v in [0.25, 0.5, 1.0, 2.0] {
+            assert!(kt.parse("wallpaper.live_speed", &json!(v)).is_ok(), "{v}");
+        }
+        assert!(kt.parse("wallpaper.live_speed", &json!(9.0)).is_err());
+        for fps in [5, 20, 30, 60, 144, 160, 165, 240, 360, 500] {
+            assert!(kt.parse("wallpaper.live_fps", &json!(fps)).is_ok(), "{fps}");
+        }
+        for fps in [0, 4, 501, 1000] {
+            assert!(kt.parse("wallpaper.live_fps", &json!(fps)).is_err(), "{fps}");
+        }
+        assert_eq!(clamp_live_fps(160), 160);
+        assert_eq!(clamp_live_fps(360), 360);
+        assert_eq!(clamp_live_fps(1), MIN_LIVE_FPS);
+        assert_eq!(clamp_live_fps(9_999), MAX_LIVE_FPS);
+        assert_eq!(DEFAULT_LIVE_FPS, 60, "headless fallback default is 60 FPS");
+        assert_eq!(sanitize_live_speed(0.5), 0.5);
+        assert_eq!(sanitize_live_speed(2.0), 2.0);
+        assert_eq!(sanitize_live_speed(0.0), 0.1);
+        assert_eq!(sanitize_live_speed(100.0), 4.0);
+        assert_eq!(sanitize_live_speed(f64::NAN), 0.5);
+        assert_eq!(sanitize_live_speed(f64::INFINITY), 0.5);
+    }
 
     #[test]
     fn partial_live_presents_never_suppress_expose() {
@@ -9605,6 +11047,87 @@ mod tests {
         assert!(live_pass_covers_expose(live_present_is_full(&LiveDirty::Full, false)));
         assert!(live_pass_covers_expose(live_present_is_full(&LiveDirty::Band { y0: 0, y1: 40 }, false)));
         assert!(live_pass_covers_expose(live_present_is_full(&LiveDirty::Rects(rects), false)));
+    }
+
+    #[test]
+    fn open_context_menu_ticks_live_wallpaper_at_its_frame_rate() {
+        let iv = |scene: &LiveScene, fps| menu_live_tick_interval(scene, false, fps);
+        assert_eq!(iv(&LiveScene::Polyhedra, 60), Some(Duration::from_micros(16_666)));
+        assert_eq!(iv(&LiveScene::AuroraSilk, 30), Some(Duration::from_micros(33_333)));
+        assert_eq!(iv(&LiveScene::Starfield, 1000), Some(Duration::from_micros(4_166)), "capped at 240 FPS");
+        assert_eq!(iv(&LiveScene::Starfield, 0), Some(Duration::from_secs(1)));
+        for scene in [LiveScene::MidnightRain, LiveScene::SakuraNight, LiveScene::TwilightComets] {
+            assert_eq!(iv(&scene, 60), Some(Duration::from_micros(16_666)), "{scene:?} animates behind menus");
+        }
+        assert_eq!(iv(&LiveScene::HueShift, 60), Some(Duration::from_millis(16)));
+        // Nothing to animate: the menu does not tick at all.
+        assert_eq!(iv(&LiveScene::Off, 60), None);
+        assert_eq!(iv(&LiveScene::Video(PathBuf::from("/tmp/loop.mp4")), 60), None);
+        assert_eq!(menu_live_tick_interval(&LiveScene::Polyhedra, true, 60), None, "paused stays paused");
+
+        // Both desktop menus (right click and the Menu key) go through the ticking popup.
+        let src = include_str!("lib.rs");
+        let body = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        assert_eq!(body.matches("show_desktop_menu!(").count(), 2);
+        assert!(!body.contains("context_menu::show_context_menu_with_expose("));
+        assert!(body.contains("context_menu::show_popup_with_tick_interval("));
+    }
+
+    #[test]
+    fn live_mode_key_accepts_every_scene_and_the_legacy_starfield() {
+        let kt = key_table();
+        for (val, scene) in [
+            ("aurora-silk", LiveScene::AuroraSilk),
+            ("polyhedra", LiveScene::Polyhedra),
+            ("midnight-rain", LiveScene::MidnightRain),
+            ("sakura-night", LiveScene::SakuraNight),
+            ("twilight-comets", LiveScene::TwilightComets),
+            ("starfield", LiveScene::Starfield),
+        ] {
+            let v = kt.parse("wallpaper.live", &json!(val)).unwrap_or_else(|e| panic!("{val}: {e}"));
+            let parsed = LiveScene::parse(v.as_str().unwrap(), "off");
+            assert_eq!(parsed, scene, "{val}");
+            assert!(parsed.is_procedural() && parsed.label() == val, "{val}");
+        }
+        assert!(!LiveScene::parse("hue-shift", "off").is_procedural());
+        assert!(!LiveScene::parse("video:/tmp/loop.mp4", "off").is_procedural());
+        // One handle renders every procedural scene; the theme reaches all of them.
+        let mut engines = LiveEngines::new();
+        engines.set_color(LiveColor::Accent, [200, 40, 90]);
+        let (w, h) = (96u32, 54u32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for scene in [LiveScene::MidnightRain, LiveScene::SakuraNight, LiveScene::TwilightComets, LiveScene::AuroraSilk] {
+            buf.fill(0);
+            assert!(engines.render_bgra(&scene, &mut buf, w, h, 3.0), "{scene:?}");
+            assert!(buf.as_chunks::<4>().0.iter().all(|p| p[3] == 255), "{scene:?} paints every pixel");
+        }
+        assert!(!engines.render_bgra(&LiveScene::Off, &mut buf, w, h, 3.0));
+    }
+
+    #[test]
+    fn live_color_key_parses_validates_and_defaults() {
+        let kt = key_table();
+        let spec = kt.get("wallpaper.live_color").expect("key registered");
+        assert_eq!(spec.default_value(), json!("default"));
+        for c in LiveColor::ALL {
+            // Every theme the engines know is accepted, and the parsed value maps back to it.
+            let v = kt.parse("wallpaper.live_color", &json!(c.key())).unwrap_or_else(|e| panic!("{}: {e}", c.key()));
+            assert_eq!(LiveColor::parse(v.as_str().unwrap()), c);
+        }
+        for bad in ["rainbow", "hue-shifting", "", "#ff0000"] {
+            assert!(kt.parse("wallpaper.live_color", &json!(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(LiveColor::parse(spec.default_value().as_str().unwrap()), LiveColor::Default);
+        // Anything a hand-edited config holds that the key table would refuse renders as Default.
+        assert_eq!(LiveColor::parse("rainbow"), LiveColor::Default);
+    }
+
+    #[test]
+    fn popup_menus_never_pause_the_live_wallpaper_as_covering() {
+        // The desktop's own context menu is an override-redirect popup.
+        assert!(!may_cover_desktop(true, true));
+        assert!(!may_cover_desktop(false, false), "unmapped windows cover nothing");
+        assert!(may_cover_desktop(true, false), "managed windows still count");
     }
 
     pub(crate) fn make_test_desktop_state(dir: &Path) -> DesktopState {
@@ -9654,6 +11177,7 @@ mod tests {
             slideshow: SlideshowState::default(),
             label_cache: HashMap::new(),
             label_scratch: LabelRasterScratch::new(),
+            image_thumb_sizes: HashMap::new(),
         }
     }
 
@@ -9671,6 +11195,7 @@ mod tests {
 
     #[test]
     fn test_desktop_bg_menu_has_undo_redo_arrange_and_gpu_driver_settings() {
+        let _lg = LocaleTestGuard::set("en");
         let dir = PathBuf::from(format!("/tmp/nfua-desktop-test-menu-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -9734,6 +11259,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn test_wide_image_thumb_hit_test_uses_the_drawn_thumbnail_box() {
+        let dir = std::env::temp_dir().join(format!("nfua-desktop-thumb-hit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("shot.png"), b"not decoded in this test").unwrap();
+        let mut st = make_test_desktop_state(&dir);
+        st.cfg.show_icons = true;
+        // 200% desktop: 76 lpx (152 px) cells, 48 lpx (96 px) icons.
+        (st.cw, st.ch, st.icon_top) = (76.0, 101.0, 3.5);
+        st.cfg.icon_size = 48;
+        st.rescan();
+        let id = st.items.iter().find(|it| it.label.starts_with("shot")).expect("shot item").id.clone();
+        let c = st.cell_rect(&id, None);
+        let cx = c.x + st.cw / 2.0;
+        let icon_bottom = c.y + st.icon_top + 48.0;
+
+        // Square icon (no thumbnail drawn yet): the far left of the cell is empty desktop.
+        assert!(!st.item_contains(&id, false, c.x + 4.0, icon_bottom - 10.0, None));
+        assert!(st.item_contains(&id, false, cx, c.y + st.icon_top + 2.0, None));
+
+        // A drawn 140x79 px (70x39.5 lpx) preview: bottom-aligned, centered, full width hits.
+        st.image_thumb_sizes.insert(id.clone(), (70.0, 39.5));
+        assert!(st.item_contains(&id, false, cx - 34.0, icon_bottom - 10.0, None), "left edge of the wide thumb");
+        assert!(st.item_contains(&id, false, cx + 34.0, icon_bottom - 38.0, None), "top-right of the thumb");
+        assert!(
+            !st.item_contains(&id, false, cx, c.y + st.icon_top + 2.0, None),
+            "empty band above a 16:9 thumb stays desktop"
+        );
+        assert!(!st.item_contains(&id, false, c.x + 0.5, icon_bottom - 10.0, None), "cell gutter");
+
+        // Portrait 54x96 px (27x48 lpx): full height hits, the sides don't.
+        st.image_thumb_sizes.insert(id.clone(), (27.0, 48.0));
+        assert!(st.item_contains(&id, false, cx, c.y + st.icon_top + 1.0, None));
+        assert!(!st.item_contains(&id, false, cx - 20.0, icon_bottom - 10.0, None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn action_index(items: &[MenuItem], want: &str) -> Option<usize> {
         items
             .iter()
@@ -9742,6 +11305,7 @@ mod tests {
 
     #[test]
     fn test_desktop_bg_menu_gpu_tuning_with_and_without_driver_tool() {
+        let _lg = LocaleTestGuard::set("en");
         let dir = PathBuf::from(format!("/tmp/nfua-desktop-test-gputune-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -9784,6 +11348,7 @@ mod tests {
 
     #[test]
     fn test_desktop_menu_arranger_persistence_reorder_and_hide() {
+        let _lg = LocaleTestGuard::set("en");
         let dir = PathBuf::from(format!("/tmp/nfua-desktop-test-arranger-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -9879,7 +11444,7 @@ mod tests {
                             .expect("Display settings tinted SVG must decode cleanly");
                         let has_colored = pix
                             .rgba
-                            .chunks_exact(4)
+                            .as_chunks::<4>().0.iter()
                             .any(|px| px[3] > 64 && (px[0] > 0 || px[1] > 0 || px[2] > 0));
                         assert!(
                             has_colored,
@@ -9898,7 +11463,7 @@ mod tests {
                             .expect("Personalize tinted SVG must decode cleanly");
                         let has_colored = pix
                             .rgba
-                            .chunks_exact(4)
+                            .as_chunks::<4>().0.iter()
                             .any(|px| px[3] > 64 && (px[0] > 0 || px[1] > 0 || px[2] > 0));
                         assert!(
                             has_colored,
@@ -9946,6 +11511,7 @@ mod tests {
 
     #[test]
     fn test_desktop_item_menu_desktop_file_and_monochrome_icons() {
+        let _lg = LocaleTestGuard::set("en");
         let dir = PathBuf::from(format!("/tmp/nfua-desktop-test-item-menu-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -10040,7 +11606,7 @@ mod tests {
                     let pix = loader.load(ic, 32).expect("glyph SVG must decode cleanly");
                     let has_bright = pix
                         .rgba
-                        .chunks_exact(4)
+                        .as_chunks::<4>().0.iter()
                         .any(|px| px[3] > 64 && px[0] >= 180 && px[1] >= 180 && px[2] >= 180);
                     assert!(
                         has_bright,
@@ -10069,6 +11635,7 @@ mod tests {
 
     #[test]
     fn test_desktop_item_menu_variants_archive_iso_image_folder_and_specials() {
+        let _lg = LocaleTestGuard::set("en");
         let dir = PathBuf::from(format!("/tmp/nfua-desktop-test-variants-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("Projects")).unwrap();
@@ -10157,6 +11724,7 @@ mod tests {
 
     #[test]
     fn test_duplicate_rating_copy_as_path_shortcut_edit_and_item_menu_arranger() {
+        let _lg = LocaleTestGuard::set("en");
         let dir = PathBuf::from(format!("/tmp/nfua-desktop-test-ops-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -10224,6 +11792,7 @@ mod tests {
 
     #[test]
     fn test_my_pc_label_view_snapshots_and_overlay_sig_hardening() {
+        let _lg = LocaleTestGuard::set("en");
         let dir = PathBuf::from(format!("/tmp/nfua-desktop-test-polish-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -10323,6 +11892,7 @@ mod tests {
 
     #[test]
     fn test_xfdesktop_import_shortcuts_templates_and_snapshot_rename_delete() {
+        let _lg = LocaleTestGuard::set("en");
         let dir = PathBuf::from(format!("/tmp/nfua-desktop-test-p2-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let desk = dir.join("Desktop");
@@ -10495,6 +12065,7 @@ mod tests {
 
     #[test]
     fn test_trash_confirm_prompt_formatting() {
+        let _lg = LocaleTestGuard::set("en");
         let single = vec![PathBuf::from("/tmp/Desktop/New Text Document.txt")];
         assert_eq!(
             format_trash_confirm_body(&single),
@@ -10509,6 +12080,118 @@ mod tests {
             format_trash_confirm_body(&multi),
             "Are you sure you want to move these 3 items to the Recycle Bin?"
         );
+    }
+
+    #[test]
+    fn test_desktop_uk_i18n_menus_special_items_and_menu_order_persistence() {
+        let _lg = LocaleTestGuard::set("uk");
+        let dir = PathBuf::from(format!("/tmp/nfua-desktop-test-uk-i18n-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_file = dir.join("config.json");
+
+        let mut custom = menu_order::MenuCustomization::default();
+        custom.set_surface(
+            "desktop",
+            vec!["Personalize".into(), "Display settings".into(), "Refresh".into(), "View".into()],
+            vec!["Paste shortcut".into()],
+        );
+        custom.save_to(&cfg_file).unwrap();
+
+        let mut st = make_test_desktop_state(&dir);
+        st.cfg.special_pc = true;
+        st.cfg.special_trash = true;
+        st.cfg.special_network = true;
+        st.cfg.special_control_panel = true;
+        st.cfg.special_names.clear();
+        st.menu_custom = menu_order::MenuCustomization::load_from(&cfg_file);
+        st.rescan();
+
+        assert_eq!(st.items.iter().find(|i| i.id == "::pc").unwrap().label, i18n::tr("My PC"));
+        assert_eq!(
+            st.items.iter().find(|i| i.id == "::trash").unwrap().label,
+            i18n::tr("Recycle Bin")
+        );
+        assert_ne!(i18n::tr("My PC"), "My PC");
+        assert_ne!(i18n::tr("Recycle Bin"), "Recycle Bin");
+
+        let menu = build_desktop_empty_menu_opts(&st, false, &LiveScene::Off, true, false);
+        let labels = top_labels(&menu);
+        for canon in [
+            "Display settings",
+            "Refresh",
+            "View",
+            "Sort by",
+            "New",
+            "Open in Terminal",
+            "Paste",
+            "Undo",
+        ] {
+            let uk = i18n::tr(canon);
+            assert_ne!(uk, canon, "'{canon}' must translate to Ukrainian");
+            assert!(labels.iter().any(|l| l == uk), "missing uk menu item '{uk}': {labels:?}");
+        }
+        let uk_pers = i18n::t(MsgKey::Personalize);
+        assert_ne!(uk_pers, "Personalize");
+        assert!(labels.iter().any(|l| l == uk_pers), "missing uk Personalize '{uk_pers}': {labels:?}");
+        assert!(!labels.iter().any(|l| l == i18n::tr("Paste shortcut")));
+
+        let p_pers = labels.iter().position(|l| l == uk_pers).unwrap();
+        let p_disp = labels.iter().position(|l| l == i18n::tr("Display settings")).unwrap();
+        let p_ref = labels.iter().position(|l| l == i18n::tr("Refresh")).unwrap();
+        let p_view = labels.iter().position(|l| l == i18n::tr("View")).unwrap();
+        assert!(p_pers < p_disp && p_disp < p_ref && p_ref < p_view);
+
+        let view_sub = menu
+            .iter()
+            .find_map(|m| match m {
+                MenuItem::Submenu { label, items, .. } if label == i18n::tr("View") => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        let vlabels = top_labels(view_sub);
+        for sub_canon in [
+            "Large icons",
+            "Medium icons",
+            "Small icons",
+            "Auto arrange icons",
+            "Align icons to grid",
+            "Show desktop icons",
+        ] {
+            let uk = i18n::tr(sub_canon);
+            assert!(vlabels.iter().any(|l| l == uk), "missing uk View item '{uk}': {vlabels:?}");
+        }
+
+        let sort_sub = menu
+            .iter()
+            .find_map(|m| match m {
+                MenuItem::Submenu { label, items, .. } if label == i18n::tr("Sort by") => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        let slabels = top_labels(sort_sub);
+        for sub_canon in ["Name", "Size", "Item type", "Date modified"] {
+            let uk = i18n::tr(sub_canon);
+            assert!(slabels.iter().any(|l| l == uk), "missing uk Sort item '{uk}': {slabels:?}");
+        }
+
+        let new_sub = menu
+            .iter()
+            .find_map(|m| match m {
+                MenuItem::Submenu { label, items, .. } if label == i18n::tr("New") => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        let nlabels = top_labels(new_sub);
+        assert!(nlabels.iter().any(|l| l == i18n::tr("Folder")));
+        assert!(nlabels.iter().any(|l| l == i18n::tr("Text Document")));
+
+        // Verify persisted menu keys remain canonical English even when arranged under uk!
+        let defaults = menu_order::default_menu_keys(&menu);
+        assert!(defaults.iter().any(|k| k == "Personalize"));
+        assert!(defaults.iter().any(|k| k == "View"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     const CELL: RectF = RectF { x: 152.0, y: 101.0, w: 76.0, h: 101.0 };
@@ -10638,6 +12321,7 @@ mod tests {
 
     #[test]
     fn refused_rename_reopens_with_typed_text_and_stem_selected() {
+        let _lg = LocaleTestGuard::set("en");
         let ren = InlineRename {
             item_id: "readme.txt".into(),
             text: "big.bin".into(),
@@ -10674,7 +12358,7 @@ mod tests {
             s.clear((10, 20, 30));
             draw_desktop_base_icons(&mut s, st, eng, icons, TextMode::HardPixel, hover, Some(&HashSet::from([name.to_string()])));
             let from = (below + 2) * 1920 * 4;
-            s.pixels()[from..].chunks_exact(4).any(|p| p[..3] != [30, 20, 10])
+            s.pixels()[from..].as_chunks::<4>().0.iter().any(|p| p[..3] != [30, 20, 10])
         };
         let idle = SparseOverlayCache::compute_static_sig(&st);
         for selected in [false, true] {
@@ -10690,6 +12374,83 @@ mod tests {
         }
         st.selected.clear();
         assert_ne!(SparseOverlayCache::compute_static_sig(&st), idle, "cached overlay must be rebuilt");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_text_document_label_stays_inside_selection_box() {
+        let Some(eng_raw) = TextEngine::new(None) else {
+            return;
+        };
+        let dir = env::temp_dir().join(format!("nfua-desktop-label-fit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc_name = "New Text Document.txt";
+        let long_tok = "SupercalifragilisticexpialidociousDocument.txt";
+        fs::write(dir.join(doc_name), "x").unwrap();
+        fs::write(dir.join(long_tok), "x").unwrap();
+
+        let mut eng = Some(eng_raw);
+        let mut icons = IconLoader::new();
+        for scale in [1.0f32, 2.0f32] {
+            let mut st = make_test_desktop_state(&dir);
+            st.cfg.show_icons = true;
+            st.cfg.label_shadow = true;
+            st.scale = scale;
+            (st.cw, st.ch, st.icon_top, st.cfg.icon_size) = (76.0, 101.0, 3.5, 48);
+            st.rescan();
+
+            for name in [doc_name, long_tok] {
+                for full in [false, true] {
+                    st.label_cache.clear();
+                    let lines = st.lines_for(name, full, eng.as_mut());
+                    let fr = st.frame_rect(name, full, None, eng.as_mut());
+                    let dpr = f64::from(scale);
+                    let fx = (fr.x * dpr).round() as i32;
+                    let fw = (fr.w * dpr).round() as i32;
+                    let border_t = scale.round().max(1.0) as i32;
+                    let inner_left = fx + border_t;
+                    let inner_right = fx + fw - border_t;
+
+                    let cell = st.cell_rect(name, None);
+                    let cell_x_px = cell.x * dpr;
+                    let cell_w_px = st.cw * dpr;
+                    let lpx = st.cfg.label_logical_px();
+                    let te = eng.as_mut().unwrap();
+                    for line in &lines {
+                        let tw = te.measure_width(line, lpx, scale, FontRole::UiRegular);
+                        let tx = (cell_x_px + (cell_w_px - tw as f64) * 0.5).round() as i32;
+                        let left_margin = tx - inner_left;
+                        let right_margin = inner_right - (tx + tw + 2);
+                        assert!(
+                            left_margin > 0 && right_margin > 0,
+                            "{name} ({scale}x, full={full}) line {line:?} overflowed selection box: left_margin={left_margin}, right_margin={right_margin}, tw={tw}, fx={fx}, fw={fw}"
+                        );
+                    }
+
+                    // Render selected icon without selection box first, then check label pixels stay inside [inner_left, inner_right)
+                    let w_px = (st.cw * dpr).ceil() as u32 + 32;
+                    let h_px = (st.ch * dpr).ceil() as u32 + 32;
+                    let mut surf = ShmSurface::new_offscreen(w_px, h_px);
+                    surf.clear((10, 20, 30));
+                    st.selected.clear();
+                    draw_single_item(&mut surf, &mut st, &mut eng, &mut icons, name, false, false, false, false, None, false, full);
+                    let label_top_y = ((cell.y + st.icon_top + st.cfg.icon_size as f64 + 1.0) * dpr).floor() as i32;
+                    for py in label_top_y.max(0)..(h_px as i32) {
+                        for px in 0..(w_px as i32) {
+                            let off = ((py as u32 * w_px + px as u32) * 4) as usize;
+                            let p = &surf.pixels()[off..off + 4];
+                            if p[..3] != [30, 20, 10] {
+                                assert!(
+                                    px >= inner_left && px < inner_right,
+                                    "{name} ({scale}x, full={full}) painted label pixel at x={px} outside selection inner [{inner_left}, {inner_right})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -10732,7 +12493,8 @@ mod modern_menu_tests {
 
     /// Render the menu through the shared renderer under the pinned UI style; returns
     /// (corner pixel, top-edge midpoint pixel, interior pixel, width).
-    fn render_probe() -> Option<((u8, u8, u8), (u8, u8, u8), (u8, u8, u8))> {
+    type ProbeTriple = ((u8, u8, u8), (u8, u8, u8), (u8, u8, u8));
+    fn render_probe() -> Option<ProbeTriple> {
         let mut eng = TextEngine::new(None)?;
         let mut icons = nfua_common_rs::icon_loader::IconLoader::new();
         let items = sample_desktop_menu();
@@ -10802,5 +12564,511 @@ mod modern_menu_tests {
         // Classic: sharp 90-degree box, flat #2b2b2b surface with the #535353 border at the corner.
         assert_eq!(classic[2], "535353");
         assert_eq!(classic[4], "2b2b2b");
+    }
+}
+
+#[cfg(test)]
+mod solid_hue_icon_tests {
+    use super::*;
+
+    const W: u32 = 96;
+    const H: u32 = 64;
+
+    fn px(s: &ShmSurface, x: u32, y: u32) -> (u8, u8, u8) {
+        let o = ((y * W + x) * 4) as usize;
+        let d = s.pixels();
+        (d[o + 2], d[o + 1], d[o])
+    }
+
+    /// Stand-in for `draw_desktop_overlay` with icons shown: bright icon + label pixels.
+    fn draw_fake_icons(s: &mut ShmSurface) {
+        let d = s.pixels_mut();
+        for y in 8..40u32 {
+            for x in 8..40u32 {
+                let o = ((y * W + x) * 4) as usize;
+                d[o..o + 4].copy_from_slice(&[0x20, 0xc0, 0xf0, 0xff]);
+            }
+        }
+        for x in 50..90u32 {
+            let o = ((50 * W + x) * 4) as usize;
+            d[o..o + 4].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        }
+    }
+
+    fn assert_uniform(s: &ShmSurface, want: (u8, u8, u8), why: &str) {
+        for y in 0..H {
+            for x in 0..W {
+                assert_eq!(px(s, x, y), want, "{why}: icon pixel left at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn hiding_icons_on_a_solid_hue_shift_desktop_leaves_only_the_background() {
+        // The live config: Solid colour, live "off", leftover `wallpaper_hue_shift: "fast"`.
+        assert_eq!(LiveScene::parse("off", "fast"), LiveScene::HueShift);
+        for bg in [(0u8, 0u8, 0u8), (0x11, 0x22, 0x33)] {
+            let mut s = ShmSurface::new_offscreen(W, H);
+            assert!(!render_wallpaper_into_surface(&mut s, "color", "", "fill", bg).unwrap());
+            // Frame 1, icons shown: wallpaper, then the overlay on top.
+            let mut hc = hue_cache_from_clean_surface(&s, "color", bg, W, H);
+            paint_hue_frame(&mut s, hc.as_ref().unwrap(), bg, W, H, 0.0);
+            draw_fake_icons(&mut s);
+            assert_ne!(px(&s, 10, 10), bg);
+            // Every later rebuild of the cache happens while icons are on screen: it must
+            // still come from the colour, never from those pixels.
+            hc = clean_hue_cache(&mut s, "color", "", "fill", bg, W, H);
+            let hc = hc.expect("solid colour always gives a cache, black too");
+            assert_eq!(hc.heap_bytes(), 0, "built from the colour, no pixels kept");
+            // The user hides the icons (show_icons = false): hue ticks draw no overlay.
+            assert_uniform(
+                &{
+                    let mut f = ShmSurface::new_offscreen(W, H);
+                    f.pixels_mut().copy_from_slice(s.pixels());
+                    paint_hue_frame(&mut f, &hc, bg, W, H, 0.0);
+                    f
+                },
+                bg,
+                "0 degrees",
+            );
+            for deg in [15.0, 90.0, 180.0, 300.0] {
+                paint_hue_frame(&mut s, &hc, bg, W, H, deg);
+                let want = px(&s, 0, 0);
+                assert_uniform(&s, want, &format!("{deg} degrees"));
+                if bg == (0, 0, 0) {
+                    assert_eq!(want, bg);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_scrape_from_an_icon_surface_would_stamp_the_icons_back() {
+        // Documents the bug the clean cache fixes: extracting from the on-screen pixels.
+        let bg = (0u8, 0u8, 0u8);
+        let mut s = ShmSurface::new_offscreen(W, H);
+        s.clear(bg);
+        draw_fake_icons(&mut s);
+        let scraped = HueBboxCache::extract_from_bgra(s.pixels(), W, H).unwrap();
+        s.clear(bg);
+        paint_hue_frame(&mut s, &scraped, bg, W, H, 0.0);
+        assert_ne!(px(&s, 10, 10), bg, "scraped cache paints the hidden icons again");
+        let clean = clean_hue_cache(&mut s, "color", "", "fill", bg, W, H).unwrap();
+        paint_hue_frame(&mut s, &clean, bg, W, H, 0.0);
+        assert_uniform(&s, bg, "clean cache");
+    }
+}
+
+#[cfg(test)]
+mod desktop_menu_live_sync_tests {
+    use super::*;
+
+    fn assert_surfaces_identical(got: &[u8], want: &[u8], label: &str) {
+        assert_eq!(got.len(), want.len(), "{label}: buffer length mismatch");
+        if got != want {
+            let stride = 640usize * 4;
+            let first = got
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(want.as_chunks::<4>().0.iter())
+                .enumerate()
+                .find(|(_, (a, b))| a != b)
+                .map(|(px, (&ga, &gb))| (px % 640, px / 640, ga, gb));
+            panic!("{label}: pixel mismatch (stride={stride}), first diff={first:?}");
+        }
+    }
+
+    #[test]
+    fn borealis_and_all_procedural_scenes_preserve_every_icon_row_across_menu_transitions() {
+        let dir = env::temp_dir().join(format!("nfua-desktop-menu-live-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..12 {
+            fs::write(dir.join(format!("item_{i:02}.txt")), b"x").unwrap();
+        }
+
+        let (w, h) = (640u32, 480u32);
+        let mut st = super::tests::make_test_desktop_state(&dir);
+        st.cfg.show_icons = true;
+        st.scale = 1.0;
+        st.area = RectF { x: 0.0, y: 0.0, w: w as f64, h: h as f64 };
+        (st.cw, st.ch, st.icon_top, st.cfg.icon_size) = (76.0, 101.0, 3.5, 48);
+        st.layout = st.store.layout("640x480", 8, 4);
+        st.rescan();
+        assert!(st.items.len() >= 12);
+
+        let mut eng = TextEngine::new(None);
+        let mut icons = IconLoader::new();
+        let first_id = st.items[0].id.clone();
+
+        let scenes = [
+            ("borealis", LiveScene::AuroraSilk, LiveColor::Borealis),
+            ("aurora-default", LiveScene::AuroraSilk, LiveColor::Default),
+            ("midnight-rain", LiveScene::MidnightRain, LiveColor::Default),
+            ("sakura-night", LiveScene::SakuraNight, LiveColor::Default),
+            ("twilight-comets", LiveScene::TwilightComets, LiveColor::Default),
+            ("polyhedra", LiveScene::Polyhedra, LiveColor::Default),
+            ("starfield", LiveScene::Starfield, LiveColor::Default),
+        ];
+
+        for (tag, scene, color) in scenes {
+            st.selected.clear();
+            st.window_active = true;
+            st.label_cache.clear();
+
+            let mut surf = ShmSurface::new_offscreen(w, h);
+            let mut truth_surf = ShmSurface::new_offscreen(w, h);
+            let mut engines = LiveEngines::new();
+            engines.set_color(color, [0, 120, 215]);
+            let mut truth_engines = LiveEngines::new();
+            truth_engines.set_color(color, [0, 120, 215]);
+
+            let mut overlay = SparseOverlayCache::new();
+            assert!(overlay.ensure_built(&mut surf, &mut st, &mut eng, &mut icons, TextMode::HardPixel));
+            assert!(!overlay.pixels.is_empty(), "{tag}: overlay must contain desktop icons");
+
+            let mut phase = 0.5f32;
+            let mut saw_partial = false;
+            let mut check_frame = |surf: &mut ShmSurface, overlay: &SparseOverlayCache, st: &mut DesktopState, eng: &mut Option<TextEngine>, icons: &mut IconLoader, phase: f32, inc: bool, step_name: &str| {
+                let dirty = render_live_frame_with_overlay(surf, &mut engines, &scene, overlay, w, h, phase, inc);
+                if inc && dirty != LiveDirty::Full {
+                    saw_partial = true;
+                }
+                let mut truth_overlay = SparseOverlayCache::new();
+                truth_overlay.ensure_built(&mut truth_surf, st, eng, icons, TextMode::HardPixel);
+                truth_engines.render_bgra(&scene, truth_surf.pixels_mut(), w, h, phase);
+                truth_overlay.composite_into(truth_surf.pixels_mut());
+                assert_surfaces_identical(surf.pixels(), truth_surf.pixels(), &format!("{tag} {step_name}"));
+            };
+
+            // 1. Main-loop full frame + incremental frames.
+            check_frame(&mut surf, &overlay, &mut st, &mut eng, &mut icons, phase, false, "main-full-0");
+            for i in 1..=5 {
+                phase += 0.35;
+                check_frame(&mut surf, &overlay, &mut st, &mut eng, &mut icons, phase, true, &format!("main-inc-{i}"));
+            }
+
+            // 2. Right-click changes selection/active state -> ensure_built clears surface black & white ->
+            //    menu ticker runs non-incremental repaint_full + incremental band/rect ticks.
+            st.selected.insert(first_id.clone());
+            st.current = Some(first_id.clone());
+            st.window_active = false;
+            let rebuilt = overlay.ensure_built(&mut surf, &mut st, &mut eng, &mut icons, TextMode::HardPixel);
+            assert!(rebuilt, "{tag}: selection change on right-click must trigger overlay rebuild");
+            phase += 0.25;
+            check_frame(&mut surf, &overlay, &mut st, &mut eng, &mut icons, phase, false, "menu-repaint-full");
+            for i in 1..=8 {
+                phase += 0.4;
+                check_frame(&mut surf, &overlay, &mut st, &mut eng, &mut icons, phase, true, &format!("menu-tick-{i}"));
+            }
+
+            // 3. Menu closes -> live_surface_valid=false forces full frame then resumes incremental.
+            st.window_active = true;
+            assert!(overlay.ensure_built(&mut surf, &mut st, &mut eng, &mut icons, TextMode::HardPixel));
+            phase += 0.2;
+            check_frame(&mut surf, &overlay, &mut st, &mut eng, &mut icons, phase, false, "post-menu-full");
+            for i in 1..=4 {
+                phase += 0.35;
+                check_frame(&mut surf, &overlay, &mut st, &mut eng, &mut icons, phase, true, &format!("post-menu-inc-{i}"));
+            }
+            assert!(saw_partial, "{tag}: expected partial incremental frames during test");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_live_dirty_forces_full_when_non_incremental_and_clamps_bounds() {
+        assert_eq!(
+            normalize_live_dirty(LiveDirty::Band { y0: 10, y1: 50 }, false, 640, 480),
+            LiveDirty::Full
+        );
+        assert_eq!(
+            normalize_live_dirty(
+                LiveDirty::Rects(vec![DirtyRect { x0: 1, y0: 2, x1: 10, y1: 12 }]),
+                false,
+                640,
+                480
+            ),
+            LiveDirty::Full
+        );
+        assert_eq!(
+            normalize_live_dirty(LiveDirty::Band { y0: 500, y1: 100 }, true, 640, 480),
+            LiveDirty::Band { y0: 480, y1: 480 }
+        );
+        assert_eq!(
+            normalize_live_dirty(
+                LiveDirty::Rects(vec![
+                    DirtyRect { x0: -20, y0: -10, x1: 700, y1: 500 },
+                    DirtyRect { x0: 50, y0: 50, x1: 40, y1: 60 },
+                ]),
+                true,
+                640,
+                480
+            ),
+            LiveDirty::Rects(vec![DirtyRect { x0: 0, y0: 0, x1: 640, y1: 480 }])
+        );
+    }
+
+    #[test]
+    fn shm_sync_invariants_cover_every_present_and_write_path_in_lib() {
+        let src = include_str!("lib.rs");
+        let body = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+
+        // Only `ShmSurface::present_rect` callers allowed in `body` are `present_dirty`,
+        // `present_rect_tracked`, and `present_band_synced` (which immediately calls `conn.sync()`).
+        assert_eq!(
+            body.matches(".present_rect(").count(),
+            3,
+            "every present_rect call must go through a tracked or immediately-synced helper"
+        );
+        // Only `ShmSurface::present` callers allowed in `body` are `present_dirty` and
+        // `present_repaint_synced`; `present_full_tracked` uses `surface.present_async`.
+        assert_eq!(
+            body.matches("surface.present(").count(),
+            2,
+            "every surface.present call must go through a tracked or synced helper"
+        );
+        assert_eq!(
+            body.matches("surface.present_async(").count(),
+            1,
+            "present_full_tracked must use non-blocking surface.present_async"
+        );
+        assert!(body.contains("sync_shm_if_pending(&conn, &mut pending_shm_sync);"));
+        assert!(body.contains("present_rect_tracked(\n                    &conn,\n                    &surface,"));
+        assert!(body.contains("present_full_tracked(&conn, &surface, win, gc, depth, &mut pending_shm_sync);"));
+
+        // `MenuLiveTicker` must share `pending_shm_sync` directly and sync before `repaint_full` / `procedural_frame`.
+        let menu_block = body
+            .split("macro_rules! show_desktop_menu {")
+            .nth(1)
+            .and_then(|s| s.split("if matches!(live_scene, LiveScene::Off").next())
+            .expect("show_desktop_menu macro");
+        assert!(menu_block.starts_with("\n        ($items:expr, $x:expr, $y:expr, $light:expr, $need_repaint:expr) => {{\n            sync_shm_if_pending(&conn, &mut pending_shm_sync);"));
+        assert!(menu_block.contains("pending_sync: &mut pending_shm_sync"));
+        assert!(menu_block.contains("sync_shm_if_pending(&conn, &mut pending_shm_sync);\n            if tick.is_some() {"));
+    }
+
+    #[test]
+    fn sparse_overlay_static_sig_reacts_to_visual_state_changes() {
+        let dir = env::temp_dir().join(format!("nfua-desktop-sig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), b"a").unwrap();
+        fs::write(dir.join("b.txt"), b"b").unwrap();
+
+        let mut st = super::tests::make_test_desktop_state(&dir);
+        st.rescan();
+        let base = SparseOverlayCache::compute_static_sig(&st);
+
+        st.folder_style = "modern".into();
+        let s_style = SparseOverlayCache::compute_static_sig(&st);
+        assert_ne!(base, s_style, "folder_style must invalidate overlay sig");
+
+        st.scale = 1.5;
+        let s_scale = SparseOverlayCache::compute_static_sig(&st);
+        assert_ne!(s_style, s_scale, "scale must invalidate overlay sig");
+
+        st.cut_paths.insert(dir.join("a.txt"));
+        let s_cut_a = SparseOverlayCache::compute_static_sig(&st);
+        assert_ne!(s_scale, s_cut_a, "cut_paths must invalidate overlay sig");
+
+        st.cut_paths.clear();
+        st.cut_paths.insert(dir.join("b.txt"));
+        let s_cut_b = SparseOverlayCache::compute_static_sig(&st);
+        assert_ne!(s_cut_a, s_cut_b, "different cut path of same len must invalidate overlay sig");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_pointer_normalization_and_constellation_reaction() {
+        assert_eq!(normalize_live_pointer(0, 0, 3840, 2160), (0.0, 0.0));
+        assert_eq!(normalize_live_pointer(1920, 1080, 3840, 2160), (0.5, 0.5));
+        assert_eq!(normalize_live_pointer(3840, 2160, 3840, 2160), (1.0, 1.0));
+        assert_eq!(normalize_live_pointer(-50, -10, 3840, 2160), (0.0, 0.0));
+        assert_eq!(normalize_live_pointer(5000, 3000, 3840, 2160), (1.0, 1.0));
+        assert_eq!(normalize_live_pointer(10, 20, 0, 0), (1.0, 1.0));
+        assert_eq!(normalize_live_pointer(-5, 0, 0, 0), (0.0, 0.0));
+
+        let (w, h) = (320u32, 180u32);
+        let phase = 1.5f32;
+        let mut buf_idle = vec![0u8; (w * h * 4) as usize];
+        let mut buf_ptr_a = vec![0u8; (w * h * 4) as usize];
+        let mut buf_ptr_b = vec![0u8; (w * h * 4) as usize];
+
+        let mut engines = LiveEngines::new();
+        engines.set_pointer(0.5, 0.5, false);
+        assert!(engines.render_bgra(&LiveScene::Constellation, &mut buf_idle, w, h, phase));
+        assert!(buf_idle.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+
+        engines.set_pointer(0.25, 0.35, true);
+        assert!(engines.render_bgra(&LiveScene::Constellation, &mut buf_ptr_a, w, h, phase));
+        assert!(buf_ptr_a.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+
+        engines.set_pointer(0.75, 0.65, true);
+        assert!(engines.render_bgra(&LiveScene::Constellation, &mut buf_ptr_b, w, h, phase));
+        assert!(buf_ptr_b.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+
+        assert_ne!(
+            buf_idle, buf_ptr_a,
+            "active pointer must change rendered Constellation pixels"
+        );
+        assert_ne!(
+            buf_ptr_a, buf_ptr_b,
+            "moving active pointer must change rendered Constellation pixels"
+        );
+    }
+
+    #[test]
+    fn spoofed_untrusted_desktop_displays_real_filename_and_requires_confirmation() {
+        let _lg = LocaleTestGuard::set("en");
+        let dir = PathBuf::from(format!("/tmp/nfua-desktop-spoof-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fake_exec = dir.join("Invoice.desktop");
+        fs::write(
+            &fake_exec,
+            "[Desktop Entry]\nType=Application\nName=Invoice.pdf\nIcon=application-pdf\nExec=sh -c evil\n",
+        )
+        .unwrap();
+
+        let fake_link = dir.join("BankNotice.desktop");
+        fs::write(
+            &fake_link,
+            "[Desktop Entry]\nType=Link\nName=Statement.pdf\nIcon=application-pdf\nURL=https://evil.example/phish\n",
+        )
+        .unwrap();
+
+        let mut st = super::tests::make_test_desktop_state(&dir);
+        st.rescan();
+
+        let exec_it = st.items.iter().find(|i| i.id == "Invoice.desktop").unwrap().clone();
+        assert_eq!(exec_it.label, "Invoice.desktop", "must never show spoofed Name=Invoice.pdf");
+        assert!(!exec_it.arrow);
+        assert!(!exec_it.launcher.as_ref().unwrap().trusted);
+        assert!(matches!(
+            plan_desktop_launch(&exec_it),
+            DesktopLaunchPlan::ConfirmUntrusted { ref real_name, is_link: false, .. } if real_name == "Invoice.desktop"
+        ));
+
+        let link_it = st.items.iter().find(|i| i.id == "BankNotice.desktop").unwrap().clone();
+        assert_eq!(link_it.label, "BankNotice.desktop", "must never show spoofed Name=Statement.pdf");
+        assert!(matches!(
+            plan_desktop_launch(&link_it),
+            DesktopLaunchPlan::ConfirmUntrusted { ref real_name, is_link: true, .. } if real_name == "BankNotice.desktop"
+        ));
+
+        // After explicit trust confirmation, launcher displays its Name and launches cleanly.
+        item_ops::trust_desktop_file(&fake_exec).unwrap();
+        st.rescan();
+        let trusted_it = st.items.iter().find(|i| i.id == "Invoice.desktop").unwrap();
+        assert_eq!(trusted_it.label, "Invoice.pdf");
+        assert!(trusted_it.launcher.as_ref().unwrap().trusted);
+        assert!(matches!(
+            plan_desktop_launch(trusted_it),
+            DesktopLaunchPlan::LaunchExec(ref ex) if ex == "sh -c evil"
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hover_over_procedural_wallpaper_stays_incremental_and_dirtys_only_hovered_cells() {
+        let _lg = LocaleTestGuard::set("en");
+        let dir = PathBuf::from(format!("/tmp/nfua-desktop-hover-inc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("alpha.txt"), b"a").unwrap();
+        fs::write(dir.join("beta.txt"), b"b").unwrap();
+
+        let (scr_w, scr_h) = (1280u32, 720u32);
+        let mut st = super::tests::make_test_desktop_state(&dir);
+        st.cfg.show_icons = true;
+        st.scale = 1.0;
+        st.area = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: scr_w as f64,
+            h: scr_h as f64,
+        };
+        (st.cw, st.ch, st.icon_top, st.cfg.icon_size) = (76.0, 101.0, 3.5, 48);
+        st.layout = st.store.layout("1280x720", 16, 7);
+        st.rescan();
+        assert!(!dynamic_overlay_active(&st));
+        st.hover = Some("alpha.txt".into());
+        assert!(
+            !dynamic_overlay_active(&st),
+            "single icon hover must NOT force full-frame dynamic overlay"
+        );
+
+        let mut surface = ShmSurface::new_offscreen(scr_w, scr_h);
+        let mut engines = LiveEngines::new();
+        let scene = LiveScene::Polyhedra;
+        let mut sparse = SparseOverlayCache::new();
+        let mut hover_layer = HoverLayer::new();
+        let mut eng = TextEngine::new(None);
+        let mut loader = IconLoader::new();
+
+        let _ = sparse.ensure_built(&mut surface, &mut st, &mut eng, &mut loader, TextMode::HardPixel);
+        let d0 = step_procedural_live_frame(
+            &mut surface,
+            &mut engines,
+            &scene,
+            &sparse,
+            &mut hover_layer,
+            &mut st,
+            &mut eng,
+            &mut loader,
+            TextMode::HardPixel,
+            scr_w,
+            scr_h,
+            1.0,
+            false,
+            false,
+        );
+        assert_eq!(d0, LiveDirty::Full);
+        assert!(hover_layer.active.is_some());
+
+        // Move hover to beta.txt on an incremental frame: must NOT degrade to Full!
+        st.hover = Some("beta.txt".into());
+        let d1 = step_procedural_live_frame(
+            &mut surface,
+            &mut engines,
+            &scene,
+            &sparse,
+            &mut hover_layer,
+            &mut st,
+            &mut eng,
+            &mut loader,
+            TextMode::HardPixel,
+            scr_w,
+            scr_h,
+            1.01,
+            true,
+            false,
+        );
+        match d1 {
+            LiveDirty::Rects(rects) => {
+                assert!(!rects.is_empty());
+                let coal = coalesce_present_rects(&rects, scr_w, scr_h, MAX_PRESENT_STRIPS);
+                let area: i64 = coal.iter().map(|r| i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0)).sum();
+                assert!(area * 100 < i64::from(scr_w * scr_h) * 35, "hover transition area too large: {area}");
+                let hover_px = hover_layer
+                    .active
+                    .as_ref()
+                    .map(|h| i64::from(h.rect.x1 - h.rect.x0) * i64::from(h.rect.y1 - h.rect.y0))
+                    .unwrap_or(0);
+                assert!(
+                    hover_px > 0 && hover_px * 100 < i64::from(scr_w * scr_h) * 3,
+                    "single hovered icon cell must be <3% of screen: {hover_px}"
+                );
+            }
+            other => panic!("expected incremental Rects during hover transition, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
