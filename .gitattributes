@@ -1,0 +1,7 @@
+# Exclude dev/test/packaging Python harnesses from GitHub language stats
+# (NFUA OS desktop & system runtime is Rust + C eBPF/X11 + Shell packaging)
+**/bench/** linguist-vendored
+**/tests/** linguist-vendored
+**/tools/** linguist-vendored
+**/scripts/** linguist-vendored
+*.py linguist-vendored
