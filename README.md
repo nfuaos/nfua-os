@@ -6,15 +6,15 @@
 
 ### A fast, familiar X11 gaming desktop built from scratch in Rust. Low input latency, real uncomposited fullscreen, ~0.7 GB idle RAM, and 1-click updates.
 
-**[Website &amp; Downloads](https://nfuaos.org)** · **[Desktop Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Beta 6.0 Patch Notes](https://nfuaos.org/patches#beta-6.0)** · **[Community Themes](https://nfuaos.org/themes)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
+**[Website &amp; Downloads](https://nfuaos.org)** · **[Desktop Source](https://github.com/nfuaos/nfua-shell-rs)** · **[All 86 Apps](https://nfuaos.org/inside)** · **[Beta 7.0 Patch Notes](https://nfuaos.org/patches#beta-7.0)** · **[Community Themes](https://nfuaos.org/themes)** · **[Bench Leaderboard](https://nfuaos.org/leaderboard)** · **[Discord](https://nfuaos.org/discord)** · **[Support](https://nfuaos.org/support)**
 
-[![Release](https://img.shields.io/badge/release-26.04%20Beta%206.0-1f6feb?style=flat-square)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta6.0)
-[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%206.0-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-6.0)
+[![Release](https://img.shields.io/badge/release-26.04%20Beta%207.0-1f6feb?style=flat-square)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta7.0)
+[![Patch Notes](https://img.shields.io/badge/patch%20notes-Beta%207.0-0ea5e9?style=flat-square)](https://nfuaos.org/patches#beta-7.0)
 [![Downloads](https://img.shields.io/github/downloads/nfuaos/nfua-os/total?label=downloads&style=flat-square&color=2ea043)](https://github.com/nfuaos/nfua-os/releases)
 [![Last Commit](https://img.shields.io/github/last-commit/nfuaos/nfua-os?style=flat-square&color=0ea5e9)](https://github.com/nfuaos/nfua-os/commits/main)
-[![Velocity](https://img.shields.io/badge/velocity-1%2C138%20commits%20%2F%207%20days-38bdf8?style=flat-square)](#engineering-velocity)
-[![Codebase](https://img.shields.io/badge/codebase-1.60M%20LOC%20%C2%B7%2084%20crates-f97316?style=flat-square)](#engineering-velocity)
-[![Tests](https://img.shields.io/badge/tests-4%2C795%20automated-10b981?style=flat-square)](#engineering-velocity)
+[![Velocity](https://img.shields.io/badge/velocity-1%2C179%20commits%20%2F%207%20days-38bdf8?style=flat-square)](#engineering-velocity)
+[![Codebase](https://img.shields.io/badge/codebase-1.68M%20LOC%20%C2%B7%2084%20crates-f97316?style=flat-square)](#engineering-velocity)
+[![Tests](https://img.shields.io/badge/tests-4%2C996%20automated-10b981?style=flat-square)](#engineering-velocity)
 [![License](https://img.shields.io/badge/license-Unlicense%20%2F%20GPL--2.0-2ea043?style=flat-square)](LICENSE)
 [![Discord](https://img.shields.io/badge/community-Discord-5865F2?style=flat-square)](https://nfuaos.org/discord)
 
@@ -27,23 +27,23 @@
 </div>
 
 > [!IMPORTANT]
-> **NFUA OS 26.04 Beta 6.0** (`v26.04-beta6.0`) is live with signed **Standard** and **NVIDIA** ISOs on [GitHub Releases](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta6.0), `dl.nfuaos.org/beta6.0`, and 1-click GPG-signed OTA updates ([read the Patch Notes](https://nfuaos.org/patches#beta-6.0)):
-> - **35 full offline languages (~330 KB packs):** 13 built-in flagship languages + 22 preinstalled Zstd-19 `.nfualang` packs (`15,374` UI strings each — covering every non-Russian Steam language plus Arabic, Hebrew, Persian, Hindi, Bengali, Tamil, Slovak, Icelandic &amp; Estonian), `< 1 ms` live switching, and 1-click downloads from `dl.nfuaos.org/locales/`.
-> - **Zero-tofu HarfBuzz RTL &amp; Indic shaping:** Lazy per-script Fontconfig fallback (Regular + Bold) and OpenType shaping across all 111 scripts — connected right-to-left Arabic/Persian/Hebrew and crisp Indic scripts in both Hard-Pixel and Smooth modes.
-> - **Airtight CCD0 esports isolation (`nfua-sched` v7.3):** Zero `kworker` watchdog stalls, NVIDIA GPU &amp; IRQ VIP priority, sealed CCD0 isolation (`0` OBS/Resolve/Chrome spills), and automatic Live Wallpaper pause (`0.00%` CPU in games).
-> - **Explorer &amp; 4K Live Wallpaper polish:** Full caret + mouse click-drag substring highlight &amp; word select in Explorer's Search Box and Address Bar, full `Name`-column drag zones, Hubble-sharp 4K Constellation stars, and flicker-free atomic minimize transitions.
-> - **Hardened &amp; laptop-ready:** `ufw` firewall on by default, 61 security audits across all 84 crates, hybrid-GPU laptop polish, and the [Community Themes Hub](https://nfuaos.org/themes).
+> **NFUA OS 26.04 Beta 7.0** (`v26.04-beta7.0`) is live with signed **Standard** and **NVIDIA** ISOs on [GitHub Releases](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta7.0), `dl.nfuaos.org/beta7.0`, and 1-click GPG-signed OTA updates ([read the Patch Notes](https://nfuaos.org/patches#beta-7.0)):
+> - **6-VM cybersecurity hardening &amp; silent boot:** Verified across 6 air-gapped KVM/QEMU VMs (Secure Boot + `[integrity]` lockdown, LUKS2 + dual-boot survival, 1-core / 2 GB low-spec + Legacy BIOS, 100% disk-full chaos, hostile archives, and sudden power loss). Closed Polkit EFI mount guard, hardened VPN Kill Switch (`conntrack` + IPv6 DHCP scoping), hardened kernel sysctls, systemd sandboxing on all 7 root units, `ntfs-3g` SUID removal, socket-only `cups`, silent boot, LUKS2 `cryptsetup close` retry, and safe `OutTree` extraction.
+> - **Universal Drag-and-Drop (XDND v5):** Fixed Chromium, Chrome, and Google Drive file drops from both Desktop and Explorer (`XdndStatus` flow-control, `InputOnly`/XShape hit-testing, click-through drag ghost, and `MULTIPLE` + `INCR` support).
+> - **4K 144/160 Hz Live Wallpapers (`0.36%`–`2.20%` CPU):** Up to 50× lower CPU across all 11 procedural scenes, native-4K Milky Way dust lanes &amp; **Show orbit rings** toggle on Solar System, nanosecond `ppoll` drift-free pacing, and a 1-click **`Sync (<Hz>)`** button for high-refresh monitors.
+> - **Esports input defaults &amp; everyday polish:** Out-of-the-box `250 ms / 40 Hz` key repeat, middle-click primary paste off, opt-in zero-lag animations, full mouse caret/drag/word/triple-click editing across every everyday app &amp; installer field, **`Win+Space`** language overlay + new window hotkeys, Chrome-style middle-click autoscroll &amp; **`Fast Access`** in Explorer, zero-sudo monitor Hz switching, and `Alt+Shift+Z` default Overlay (freeing `Alt+Z` for VS Code).
+> - **35 full offline languages &amp; CCD0 esports isolation:** Built on Beta 6.0's 35 full offline languages, zero-tofu HarfBuzz RTL/Indic shaping, `nfua-sched` v7.3 CCD0 sanctuary, and on-disk reference docs at `/usr/share/doc/nfua-os/AGENTS.md` and `/etc/xdg/nfua/README.md`.
 >
 > Found a bug or hardware quirk? [Open an issue](https://github.com/nfuaos/nfua-os/issues/new/choose) or stop by [Discord](https://nfuaos.org/discord).
 
 <a id="engineering-velocity"></a>
 
-## Engineering Velocity — 1,138 Commits &amp; 1.60M LOC in 7 Days
+## Engineering Velocity — 1,179 Commits &amp; 1.68M LOC in 7 Days
 
 Public releases are mirrored as clean squashed snapshots, so GitHub's Pulse tab only counts one commit per Beta. Here is the live telemetry straight from the development workspace:
 
 <p align="center">
-  <img src="docs/assets/dev-velocity.svg" alt="NFUA OS Engineering Velocity: 1,138 commits in 7 days, 1.60M lines of code, 4,795 automated tests, 14 public releases" width="100%">
+  <img src="docs/assets/dev-velocity.svg" alt="NFUA OS Engineering Velocity: 1,179 commits in 7 days, 1.68M lines of code, 4,996 automated tests, 16 public releases" width="100%">
 </p>
 
 ---
@@ -127,14 +127,14 @@ The window manager, desktop shell, OS installer, and 86 built-in apps are native
 
 ---
 
-## Two Signed Sub-2 GiB ISO Editions (Beta 6.0)
+## Two Signed Sub-2 GiB ISO Editions (Beta 7.0)
 
-Both ISOs are hosted on **[GitHub Releases (`v26.04-beta6.0`)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta6.0)**, **`dl.nfuaos.org/beta6.0`**, and **[nfuaos.org](https://nfuaos.org/#download)**:
+Both ISOs are hosted on **[GitHub Releases (`v26.04-beta7.0`)](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta7.0)**, **`dl.nfuaos.org/beta7.0`**, and **[nfuaos.org](https://nfuaos.org/#download)**:
 
 | Edition | Filename &amp; Mirrors | Size | SHA-256 | Best For |
 | :--- | :--- | :---: | :--- | :--- |
-| **NVIDIA Edition** | `nfua-os-nvidia-26.04-beta6.0-amd64.iso`<br>[GitHub Release](https://github.com/nfuaos/nfua-os/releases/download/v26.04-beta6.0/nfua-os-nvidia-26.04-beta6.0-amd64.iso) · [R2 Mirror](https://dl.nfuaos.org/beta6.0/nfua-os-nvidia-26.04-beta6.0-amd64.iso) | `2.09 GB (1.94 GiB)` | `5aa2758b67e0b3992c77bf529ef1563d154c7a6e9180a710e8dd7aa6fbebd30b` | NVIDIA GTX 16 / RTX 20–50 — Canonical-signed `nvidia-driver-595-open` (Secure Boot ready), RTD3 hybrid-GPU idle, 32-bit Vulkan/Steam libs, EAC v2 boot flags, and GPU power-cap support |
-| **AMD &amp; Intel Edition** | `nfua-os-26.04-beta6.0-amd64.iso`<br>[GitHub Release](https://github.com/nfuaos/nfua-os/releases/download/v26.04-beta6.0/nfua-os-26.04-beta6.0-amd64.iso) · [R2 Mirror](https://dl.nfuaos.org/beta6.0/nfua-os-26.04-beta6.0-amd64.iso) | `1.76 GB (1.64 GiB)` | `4a8505223d15a93bc689ee5f9aaaa9490fc0a1e9ce8fd6554953e9ba3ce0d7e6` | AMD Radeon, Intel Iris Xe / Arc, GTX 10 &amp; older GPUs, laptops, and VMs — open-source Mesa / Vulkan drivers |
+| **NVIDIA Edition** | `nfua-os-nvidia-26.04-beta7.0-amd64.iso`<br>[GitHub Release](https://github.com/nfuaos/nfua-os/releases/download/v26.04-beta7.0/nfua-os-nvidia-26.04-beta7.0-amd64.iso) · [R2 Mirror](https://dl.nfuaos.org/beta7.0/nfua-os-nvidia-26.04-beta7.0-amd64.iso) | `2.09 GB (1.94 GiB)` | `b37a2da291e833e4ab15d3dbaf68f9a26749d03bb64e463a62a1466034b00c71` | NVIDIA GTX 16 / RTX 20–50 — Canonical-signed `nvidia-driver-595-open` (Secure Boot ready), RTD3 hybrid-GPU idle, 32-bit Vulkan/Steam libs, EAC v2 boot flags, and GPU power-cap support |
+| **AMD &amp; Intel Edition** | `nfua-os-26.04-beta7.0-amd64.iso`<br>[GitHub Release](https://github.com/nfuaos/nfua-os/releases/download/v26.04-beta7.0/nfua-os-26.04-beta7.0-amd64.iso) · [R2 Mirror](https://dl.nfuaos.org/beta7.0/nfua-os-26.04-beta7.0-amd64.iso) | `1.76 GB (1.64 GiB)` | `bf69c50c12780004256badf38d4a5868a65ff6b6df9232bc0deefb9371a25ecb` | AMD Radeon, Intel Iris Xe / Arc, GTX 10 &amp; older GPUs, laptops, and VMs — open-source Mesa / Vulkan drivers |
 
 ---
 
@@ -157,13 +157,13 @@ Tested a game, anti-cheat title, or GPU setup? Share it in [Issues](https://gith
 
 Checked December 2026. If anything below goes out of date, [open an issue](https://github.com/nfuaos/nfua-os/issues) and we'll update it.
 
-| | **NFUA OS (Beta 6.0)** | **CachyOS** | **Bazzite** | **Linux Mint** |
+| | **NFUA OS (Beta 7.0)** | **CachyOS** | **Bazzite** | **Linux Mint** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Base** | Ubuntu 26.04 LTS | Arch (rolling) | Fedora Atomic (immutable) | Ubuntu LTS |
 | **Display Stack** | Custom native stack on uncomposited **X11** (no Xfce/KDE/GNOME) | KDE / GNOME / Wayland | KDE / GNOME / Wayland | Cinnamon / Xfce / MATE |
 | **Idle RAM (4 GB Laptop)** | **`0.69 GB`** (`0.8 GB` w/ 16 apps open) | ~1.2–1.6 GB | ~1.5–2.0 GB | ~0.9–1.2 GB |
 | **Desktop &amp; Apps** | ~30s native installer, 86 built-in apps (111 languages), 4K 160 Hz live wallpapers, Classic &amp; Modern UI | Upstream DE + gaming tweaks | Steam Deck / console-first | Classic Linux desktop |
-| **Gaming &amp; Anti-Cheat** | 1-click Steam (`GE-Proton10-34`) &amp; Epic/Fortnite Beta (Secure Boot ready), Game Mode, `Alt+Z` HUD, `linux-gamecapture` | Custom kernels &amp; schedulers | Gamescope session, pre-tuned Steam | General purpose (manual setup) |
+| **Gaming &amp; Anti-Cheat** | 1-click Steam (`GE-Proton10-34`) &amp; Epic/Fortnite Beta (Secure Boot ready), Game Mode, `Alt+Shift+Z` HUD, `linux-gamecapture` | Custom kernels &amp; schedulers | Gamescope session, pre-tuned Steam | General purpose (manual setup) |
 | **Built-in Benchmark** | **NFUA-IDX v3.0** (6-channel ELO + web leaderboard) | None built-in | None built-in | None built-in |
 | **Best Fit** | Competitive PC gamers &amp; speed-focused desktop users | Arch tinkerers on rolling updates | Handhelds, HTPCs, immutable setups | General desktop beginners |
 
@@ -185,7 +185,7 @@ The entire desktop workspace is open source in [`nfuaos/nfua-shell-rs`](https://
 **Included apps &amp; utilities:**
 - **Shell &amp; Workspace:** Taskbar, Start Menu, Desktop &amp; Live Wallpapers, Personalization Studio, File Explorer (tabs, dual pane `F3`, inline archive browsing, network shares), File Dialog, Copy Progress, Instant Search (`Win+S`), Alt+Tab, Action Center, Clipboard History (`Win+V`), Run Box, OSD, Lockscreen, Login Greeter, and fullscreen-proof `Ctrl+Alt+Del`.
 - **Everyday Apps:** App Installer, Welcome, PDF Viewer (`nfua-pdf`), Voice Recorder (`nfua-recorder`), Paint, Photo Viewer, Notepad, Calculator, Clock, Sticky Notes, Terminal, Snip (`Print`), and Studio.
-- **Gaming &amp; Performance:** Game Mode (`Win+G`), Game Library, Presets Wheel, `Alt+Z` Overlay, NFUA-IDX v3.0 Benchmark, and Keybinder.
+- **Gaming &amp; Performance:** Game Mode (`Win+G`), Game Library, Presets Wheel, `Alt+Shift+Z` Overlay, NFUA-IDX v3.0 Benchmark, and Keybinder.
 - **System &amp; Admin:** Task Manager, Resource Monitor, Settings, Device Manager, Disk Management, Services, Event Viewer, Task Scheduler, Registry Editor (with undo history), Computer Management, System Info, Firewall, Folder Sharing, User Accounts, System Properties, Power (`nfua-power`), Sound, Network, Startup, Security, System Restore, Backup, Cleanup, Health Check, and Polkit Agent.
 
 ---
@@ -206,12 +206,12 @@ The entire desktop workspace is open source in [`nfuaos/nfua-shell-rs`](https://
 
 ### 1. Download &amp; Verify GPG + SHA-256
 
-Download `SHA256SUMS`, `SHA256SUMS.asc`, and `NFUA-RELEASE-KEY.asc` from [`release/`](release/), the [GitHub Release `v26.04-beta6.0`](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta6.0), or `https://dl.nfuaos.org/beta6.0/`:
+Download `SHA256SUMS`, `SHA256SUMS.asc`, and `NFUA-RELEASE-KEY.asc` from [`release/`](release/), the [GitHub Release `v26.04-beta7.0`](https://github.com/nfuaos/nfua-os/releases/tag/v26.04-beta7.0), or `https://dl.nfuaos.org/beta7.0/`:
 
 ```bash
-curl -LO https://dl.nfuaos.org/beta6.0/NFUA-RELEASE-KEY.asc
-curl -LO https://dl.nfuaos.org/beta6.0/SHA256SUMS
-curl -LO https://dl.nfuaos.org/beta6.0/SHA256SUMS.asc
+curl -LO https://dl.nfuaos.org/beta7.0/NFUA-RELEASE-KEY.asc
+curl -LO https://dl.nfuaos.org/beta7.0/SHA256SUMS
+curl -LO https://dl.nfuaos.org/beta7.0/SHA256SUMS.asc
 gpg --import NFUA-RELEASE-KEY.asc
 # Expected offline primary key fingerprint:
 # DEF0 17D6 768B 0C7F 5D27 7037 815B 6BD8 8CD3 15D2
@@ -225,7 +225,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 - **Rufus** or **balenaEtcher** on another PC
 - **Linux CLI** (replace `/dev/sdX` with your USB device):
   ```bash
-  sudo dd if=nfua-os-nvidia-26.04-beta6.0-amd64.iso of=/dev/sdX bs=4M status=progress oflag=sync
+  sudo dd if=nfua-os-nvidia-26.04-beta7.0-amd64.iso of=/dev/sdX bs=4M status=progress oflag=sync
   ```
 
 Updates are always **manual** — NFUA OS never silently reboots or forces background upgrades while you play.
